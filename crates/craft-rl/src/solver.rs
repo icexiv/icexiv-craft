@@ -1,0 +1,6894 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::neural::{
+    MlpPolicyValueEvaluator, RL_NUM_ACTIONS, StaticFeatureContext, UtilityWeights,
+    WEIGHTS_FORMAT_VERSION_V2, action_index, effective_target_quality, masked_log_softmax,
+    rl_terminal_reward, speed_pref_to_lambda, terminal_winrate, unified_terminal_reward,
+};
+use craft_sim::{
+    CraftCondition, ExpertAction, ExpertCombo, ExpertRecipeSpec, ExpertSim, ExpertState,
+};
+
+/// 高难/通用在线求解引擎模式
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExpertSolverEngine {
+    /// RL 策略价值网 + Time-Adaptive Sequential Halving (`SH-Det`, `c_visit=50, c_scale=0.10`, `CompletedQVisitMatch`) + 校准 HMM 转移先验（有权重时默认优先）
+    RlShDet,
+    /// RL 策略价值网 + 标准 Chance-Node PUCT + 确定性斩杀 + 低耐生存护栏
+    RlPuct,
+    /// 零搜索 RL 策略 Argmax + 低耐生存护栏（< 50μs 极速响应）
+    PureRl,
+    /// 启发式 Expecti-MCTS（无权重时自动平滑回退）
+    #[default]
+    HeuristicMcts,
+}
+
+impl ExpertSolverEngine {
+    pub const ALL: [Self; 4] = [
+        Self::RlShDet,
+        Self::RlPuct,
+        Self::PureRl,
+        Self::HeuristicMcts,
+    ];
+
+    pub const fn default_for_weights(has_rl_weights: bool) -> Self {
+        if has_rl_weights {
+            Self::RlShDet
+        } else {
+            Self::HeuristicMcts
+        }
+    }
+
+    pub const fn name_cn(self) -> &'static str {
+        match self {
+            Self::RlShDet => "RL + SH-Det",
+            Self::RlPuct => "RL + PUCT",
+            Self::PureRl => "纯 RL 极速",
+            Self::HeuristicMcts => "启发式 MCTS",
+        }
+    }
+
+    pub const fn short_badge(self) -> &'static str {
+        match self {
+            Self::RlShDet => "RL-SH",
+            Self::RlPuct => "RL-PUCT",
+            Self::PureRl => "Pure-RL",
+            Self::HeuristicMcts => "Heuristic",
+        }
+    }
+
+    pub const fn description_cn(self) -> &'static str {
+        match self {
+            Self::RlShDet => {
+                "策略价值网 + 时间自适应 Sequential Halving (SH-Det) + 校准 HMM 转移先验（50~150ms 推荐默认）"
+            }
+            Self::RlPuct => "策略价值网引导标准 PUCT + 斩杀线 + 低耐护栏（50~150ms）",
+            Self::PureRl => "零搜索策略 Argmax + 低耐护栏（< 50μs 极速响应）",
+            Self::HeuristicMcts => "纯启发式 Expecti-MCTS（无 RL 权重时自动回退）",
+        }
+    }
+
+    pub const fn requires_rl_weights(self) -> bool {
+        matches!(self, Self::RlShDet | Self::RlPuct | Self::PureRl)
+    }
+}
+
+/// `SH-Det`（Gumbel AlphaZero / Sequential Halving）内部非根节点动作选择策略
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GumbelInteriorSelection {
+    /// Danihelka et al. (ICLR 2022) Eq. 14 确定性 Completed-Q 访问匹配：
+    /// `argmax_a [ pi_improved(a) - N(a) / (1 + sum_b N(b)) ]`
+    #[default]
+    CompletedQVisitMatch,
+    /// 双轨无偏 Chance-Node PUCT 内部节点选择：
+    /// `Q(a) + c_puct * P(a) * sqrt(N) / (1 + N(a))`
+    DualPuct,
+}
+
+/// Time-Adaptive Sequential Halving (`SH-Det`) 超参数配置
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ShDetConfig {
+    /// 根节点 Sequential Halving 初始候选动作数上限 `m`（默认 `8`）
+    pub max_considered_actions: usize,
+    /// `sigma(q) = (c_visit + max_b N(b)) * c_scale * q` 中的访问偏置 `c_visit`（默认 `50.0`）
+    pub c_visit: f32,
+    /// `sigma(q)` 中的价值缩放 `c_scale`（默认 `0.10`）
+    pub c_scale: f32,
+    /// 是否在计算 `sigma(q)` 前将 `completedQ` 做 min-max 归一化到 `[0, 1]`（默认 `false`）
+    pub rescale_q: bool,
+    /// 非根节点（内部决策节点）选择策略（默认 `CompletedQVisitMatch`）
+    pub interior_selection: GumbelInteriorSelection,
+    /// 可选固定模拟预算（`Some(B)` 走精确固定预算 Sequential Halving，`None` 走时间自适应分阶段 Halving）
+    pub max_sims: Option<u32>,
+}
+
+impl Default for ShDetConfig {
+    fn default() -> Self {
+        Self {
+            max_considered_actions: 8,
+            c_visit: 50.0,
+            c_scale: 0.10,
+            rescale_q: false,
+            interior_selection: GumbelInteriorSelection::CompletedQVisitMatch,
+            max_sims: None,
+        }
+    }
+}
+
+/// Sequential Halving 对 `m` 个候选动作执行完整减半（`m -> ceil(m/2) -> ... -> 2`）且每阶段每动作至少 1 次访问所需的最小模拟数
+#[inline]
+pub fn min_sims_for_sequential_halving(m: usize) -> u32 {
+    if m <= 1 {
+        return 0;
+    }
+    let mut k = m;
+    let mut total = 0u32;
+    while k > 1 {
+        total += k as u32;
+        k = if k == 2 { 1 } else { k.div_ceil(2) };
+    }
+    total
+}
+
+/// 为固定总模拟预算 `total_sims` 计算精确 Sequential Halving 阶段排期 `(active_k, sims_in_phase)`。
+///
+/// 保证：
+/// - 有效 `m <= min(num_legal, max_considered)` 自动收紧，使每阶段至少给每个活跃候选分配 1 次模拟；
+/// - 各阶段 `sims_in_phase` 之和严格等于 `total_sims`（零预算浪费）；
+/// - 当 `m >= 2` 时阶段数严格等于 `ceil(log2(m))`。
+pub fn compute_sequential_halving_schedule(
+    num_legal: usize,
+    max_considered: usize,
+    total_sims: u32,
+) -> Vec<(usize, u32)> {
+    if num_legal == 0 || total_sims == 0 {
+        return Vec::new();
+    }
+    if num_legal == 1 {
+        return vec![(1, total_sims)];
+    }
+
+    let mut m = num_legal.min(max_considered.max(1));
+    while m > 2 && min_sims_for_sequential_halving(m) > total_sims {
+        m -= 1;
+    }
+    if m <= 1 || (m == 2 && total_sims < 2) {
+        return vec![(1, total_sims)];
+    }
+
+    let mut ks = Vec::with_capacity(6);
+    let mut k = m;
+    while k > 1 {
+        ks.push(k);
+        k = if k == 2 { 1 } else { k.div_ceil(2) };
+    }
+
+    let num_phases = ks.len();
+    let mut schedule = Vec::with_capacity(num_phases);
+    let mut rem_sims = total_sims;
+    for (p_idx, &active_k) in ks.iter().enumerate() {
+        let rem_phases = (num_phases - p_idx) as u32;
+        let phase_sims = if rem_phases == 1 {
+            rem_sims
+        } else {
+            let extra = (rem_sims / (rem_phases * active_k as u32)).max(1);
+            extra * active_k as u32
+        };
+        rem_sims = rem_sims.saturating_sub(phase_sims);
+        schedule.push((active_k, phase_sims));
+    }
+    schedule
+}
+
+/// 零堆分配 Completed-Q + 单调 `sigma(q)` + 严格策略改进分布 `pi_improved` 计算
+/// （Danihelka et al., ICLR 2022, Sections 3.3 & 4）：
+///
+/// - `v_mix = (v_pi + N_tot * sum_{b: N(b)>0} pi(b) q(b) / sum_{b: N(b)>0} pi(b)) / (1 + N_tot)`
+/// - `completedQ(a) = q(a)` if `N(a) > 0` else `v_mix`
+/// - `sigma(q) = (c_visit + max_b N(b)) * c_scale * q_eff`
+/// - `pi_improved(a) = softmax(log_prob(a) + sigma(completedQ(a)))`
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn compute_completed_q_and_policy(
+    log_probs: &[f32],
+    priors: &[f32],
+    visits: &[u32],
+    q_vals: &[f32],
+    v_pi: f32,
+    c_visit: f32,
+    c_scale: f32,
+    rescale_q: bool,
+    out_completed_q: &mut [f32],
+    out_sigma: &mut [f32],
+    out_improved_probs: &mut [f32],
+) -> f32 {
+    let n = log_probs.len();
+    debug_assert_eq!(priors.len(), n);
+    debug_assert_eq!(visits.len(), n);
+    debug_assert_eq!(q_vals.len(), n);
+    debug_assert_eq!(out_completed_q.len(), n);
+    debug_assert_eq!(out_sigma.len(), n);
+    debug_assert_eq!(out_improved_probs.len(), n);
+    if n == 0 {
+        return v_pi;
+    }
+
+    let mut total_visits = 0u32;
+    let mut max_visits = 0u32;
+    let mut sum_pi_vis = 0.0f32;
+    let mut sum_pi_q = 0.0f32;
+    let mut sum_v_q = 0.0f32;
+    for i in 0..n {
+        let v = visits[i];
+        if v > 0 {
+            total_visits = total_visits.saturating_add(v);
+            if v > max_visits {
+                max_visits = v;
+            }
+            let q = q_vals[i];
+            sum_pi_vis += priors[i];
+            sum_pi_q += priors[i] * q;
+            sum_v_q += (v as f32) * q;
+        }
+    }
+
+    let v_mix = if total_visits == 0 {
+        v_pi
+    } else {
+        let q_bar = if sum_pi_vis > 1e-7 {
+            sum_pi_q / sum_pi_vis
+        } else {
+            sum_v_q / (total_visits as f32)
+        };
+        let tv = total_visits as f32;
+        (v_pi + tv * q_bar) / (1.0 + tv)
+    };
+
+    for i in 0..n {
+        out_completed_q[i] = if visits[i] > 0 { q_vals[i] } else { v_mix };
+    }
+
+    let scale = (c_visit + max_visits as f32) * c_scale;
+    if rescale_q {
+        let mut q_min = v_pi;
+        let mut q_max = v_pi;
+        for &cq in out_completed_q.iter() {
+            if cq < q_min {
+                q_min = cq;
+            }
+            if cq > q_max {
+                q_max = cq;
+            }
+        }
+        let inv_span = 1.0 / (q_max - q_min).max(1e-6);
+        for i in 0..n {
+            out_sigma[i] = scale * ((out_completed_q[i] - q_min) * inv_span);
+        }
+    } else {
+        for i in 0..n {
+            out_sigma[i] = scale * out_completed_q[i];
+        }
+    }
+
+    let mut max_logit = f32::NEG_INFINITY;
+    for i in 0..n {
+        let l = log_probs[i] + out_sigma[i];
+        if l > max_logit {
+            max_logit = l;
+        }
+    }
+    let mut sum_exp = 0.0f32;
+    for i in 0..n {
+        let e = (log_probs[i] + out_sigma[i] - max_logit).exp();
+        out_improved_probs[i] = e;
+        sum_exp += e;
+    }
+    if sum_exp > 1e-12 {
+        let inv = 1.0 / sum_exp;
+        for p in out_improved_probs.iter_mut() {
+            *p *= inv;
+        }
+    } else {
+        let unif = 1.0 / n as f32;
+        for p in out_improved_probs.iter_mut() {
+            *p = unif;
+        }
+    }
+
+    v_mix
+}
+
+/// 策略/价值评估器输出（`value ∈ [0.0, 1.0]`，`priors` 为合法动作先验概率分布）
+#[derive(Debug, Clone)]
+pub struct PolicyValue {
+    pub value: f32,
+    pub priors: Vec<(ExpertAction, f32)>,
+}
+
+/// 策略/价值评估器抽象插槽：
+/// 默认实现为 [`HeuristicEvaluator`]，未来可直接挂载轻量级神经网络推理器（零重构）。
+pub trait PolicyValueEvaluator: Send + Sync {
+    fn evaluate(
+        &self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        legal_actions: &[ExpertAction],
+    ) -> PolicyValue;
+}
+
+/// `EXPV v1`（56 维）RL-PUCT 树回传默认 Bellman 折扣因子
+pub const DEFAULT_RL_DISCOUNT_GAMMA_V1: f32 = 0.992;
+
+/// `EXPV v2`（60 维通用基座 v3）RL-PUCT 树回传默认 Bellman 折扣因子
+pub const DEFAULT_RL_DISCOUNT_GAMMA_V2: f32 = 0.993;
+
+/// RL-PUCT 树回传默认 Bellman 折扣因子（保持 `0.992` 配置默认；对 `EXPV v2` 模型自动匹配 `0.993`）
+pub const DEFAULT_RL_DISCOUNT_GAMMA: f32 = DEFAULT_RL_DISCOUNT_GAMMA_V1;
+
+#[inline]
+const fn default_rl_discount_gamma() -> f32 {
+    DEFAULT_RL_DISCOUNT_GAMMA
+}
+
+/// 求解器「稳健 ↔ 省步」策略调度模式（支持持久化到配置文件）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "value", rename_all = "snake_case")]
+pub enum SpeedPreferenceMode {
+    /// 自动动态调节：逆风严守胜率（u=0），大优顺风自动提速，并叠加根节点硬安全线护栏
+    #[default]
+    Auto,
+    /// 手动指定稳健↔省步偏好 `u ∈ [0.0, 1.0]`（0.0 = 极限稳健，0.5 = 均衡，1.0 = 极速省步）
+    Manual(f32),
+}
+
+impl SpeedPreferenceMode {
+    #[inline]
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Auto => Self::Auto,
+            Self::Manual(u) => Self::Manual(if u.is_finite() {
+                u.clamp(0.0, 1.0)
+            } else {
+                0.5
+            }),
+        }
+    }
+
+    #[inline]
+    pub const fn is_auto(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    #[inline]
+    pub fn manual_u(self) -> Option<f32> {
+        match self {
+            Self::Auto => None,
+            Self::Manual(u) => Some(if u.is_finite() {
+                u.clamp(0.0, 1.0)
+            } else {
+                0.5
+            }),
+        }
+    }
+
+    /// 面向 UI 与 Overlay HUD 的紧凑姿态简标
+    #[inline]
+    pub fn stance_label_cn(self, effective_u: f32) -> &'static str {
+        let u = if effective_u.is_finite() {
+            effective_u.clamp(0.0, 1.0)
+        } else {
+            0.38
+        };
+        match self {
+            Self::Auto => {
+                if u <= 0.42 {
+                    "自动·求稳"
+                } else if u <= 0.72 {
+                    "自动·均衡"
+                } else {
+                    "自动·提速"
+                }
+            }
+            Self::Manual(_) => {
+                if u < 0.20 {
+                    "手动·求稳"
+                } else if u < 0.70 {
+                    "手动·均衡"
+                } else {
+                    "手动·省步"
+                }
+            }
+        }
+    }
+
+    /// 稳定哈希签名（用于判断 UI 滑条/开关是否变化以触发实时重算）
+    #[inline]
+    pub fn signature_bits(self) -> (bool, u32) {
+        match self.normalized() {
+            Self::Auto => (true, 0),
+            Self::Manual(u) => (false, (u * 1000.0).round() as u32),
+        }
+    }
+}
+
+/// Auto 调度逆风区稳健下限（840 局实测：u=0.38 / λ≈0.0018 兼顾最高满品率与杜绝极限长局 Observe 钓球超时）
+pub const AUTO_SPEED_PREF_FLOOR: f32 = 0.38;
+/// Auto 调度大顺风上限（保留安全裕度，Manual 滑条仍开放完整 0.0..=1.0）
+pub const AUTO_SPEED_PREF_CEIL: f32 = 0.92;
+
+/// 防抖单调自动调度公式：由保守前向评估的安全基线 `p_cur ∈ [0, 1]` 映射为有效速度偏好 `u_eff ∈ [0.38, 0.92]`：
+/// - `p_cur < 0.92` → `0.38`（λ ≈ 0.0018，稳健推进并杜绝无意义钓球超时）
+/// - `0.92 <= p_cur < 0.98` → 平滑线性从 `0.38` 过渡至 `0.65`
+/// - `0.98 <= p_cur <= 1.00` → 平滑线性从 `0.65` 过渡至 `0.92`
+#[inline]
+pub fn compute_auto_speed_pref(p_cur: f32) -> f32 {
+    if !p_cur.is_finite() || p_cur < 0.92 {
+        AUTO_SPEED_PREF_FLOOR
+    } else if p_cur >= 1.0 - 1e-6 {
+        AUTO_SPEED_PREF_CEIL
+    } else if p_cur < 0.98 {
+        (AUTO_SPEED_PREF_FLOOR + ((p_cur - 0.92) / 0.06) * (0.65 - AUTO_SPEED_PREF_FLOOR))
+            .clamp(AUTO_SPEED_PREF_FLOOR, 0.65)
+    } else {
+        (0.65 + ((p_cur - 0.98) / 0.02).clamp(0.0, 1.0) * (AUTO_SPEED_PREF_CEIL - 0.65))
+            .clamp(0.65, AUTO_SPEED_PREF_CEIL)
+    }
+}
+
+/// 根节点硬安全线护栏阈值（防止为了省步把优势局贪进逆风）：
+/// - `u_best < 0.95` → `u_best - 0.002`（仅允许同胜率破平局）
+/// - `0.95 <= u_best < 0.98` → `max(0.95, u_best - 0.005)`
+/// - `u_best >= 0.98` → `max(0.975, u_best - 0.008)`
+#[inline]
+pub fn root_safety_floor(u_best: f32) -> f32 {
+    if !u_best.is_finite() || u_best <= 0.0 {
+        return 0.0;
+    }
+    let ub = u_best.clamp(0.0, 1.0);
+    if ub < 0.95 {
+        (ub - 0.002).max(0.0)
+    } else if ub < 0.98 {
+        0.95_f32.max(ub - 0.005)
+    } else {
+        0.975_f32.max(ub - 0.008)
+    }
+}
+
+/// 实时求解配置
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExpertSolverConfig {
+    /// 单次求解时间预算（毫秒，默认 300ms）
+    pub budget_ms: u64,
+    /// 并行根搜索线程数（默认 4，兼顾多核速度与内存占用）
+    pub num_threads: usize,
+    /// PUCT 探索系数
+    pub c_puct: f32,
+    /// 叶节点快速引导展开最大步数（覆盖完整 100 级高难 40-55 步流程）
+    pub rollout_depth: u8,
+    /// 返回 Top-K 推荐条数（默认 3）
+    pub top_k: usize,
+    /// 随机种子基准（保证离线单测可复现）
+    pub seed: u64,
+    /// RL-PUCT 树回传 Bellman 折扣因子 γ（仅作用于神经 `RlPuct` 路径，默认 0.992；设为 1.0 关闭折扣）
+    #[serde(default = "default_rl_discount_gamma")]
+    pub rl_discount_gamma: f32,
+    /// 「稳健 ↔ 省步」实时策略调度模式（默认 `Auto`）
+    #[serde(default)]
+    pub speed_preference: SpeedPreferenceMode,
+}
+
+impl Default for ExpertSolverConfig {
+    fn default() -> Self {
+        Self {
+            budget_ms: 300,
+            num_threads: 4,
+            c_puct: 1.25,
+            rollout_depth: 56,
+            top_k: 3,
+            seed: 0x5EED_CAFE_1234_5678,
+            rl_discount_gamma: DEFAULT_RL_DISCOUNT_GAMMA,
+            speed_preference: SpeedPreferenceMode::Auto,
+        }
+    }
+}
+
+/// 单条推荐动作详情
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionRecommendation {
+    pub action: ExpertAction,
+    pub name_cn: String,
+    /// 期望最终品质
+    pub expected_quality: u32,
+    /// 预计满品质达标概率（0.0..=1.0）
+    pub max_quality_prob: f32,
+    /// 预计成功完工（不炸炉）概率（0.0..=1.0）
+    pub completion_prob: f32,
+    /// MCTS 访问次数
+    pub visits: u64,
+    /// 预计本步 CP 净变化（消耗为负，秘诀回蓝为正）
+    pub delta_cp: i32,
+    /// 预计本步耐久净变化（消耗为负，精修/掌握回复为正）
+    pub delta_durability: i32,
+    /// 简明策略标签（如「斩杀收尾」「高效省蓝」「良兆预铺」「安定赌高速」）
+    pub strategy_tag: String,
+    /// 可选：RL 策略网络原始合法动作先验概率 `π_θ(a|s)`（`0.0..=1.0`）
+    #[serde(default)]
+    pub policy_prior: Option<f32>,
+    /// 可选：选择该动作后预计剩余推进步数（`EXPV v5` 四头预测 / 确定性斩杀 / 收尾树样本）
+    #[serde(default)]
+    pub expected_remaining_steps: Option<f32>,
+}
+
+/// 实时在线求解输出
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExpertSolveOutput {
+    pub recommendations: Vec<ActionRecommendation>,
+    pub simulations: u64,
+    pub elapsed_ms: u64,
+    pub in_deterministic_kill_zone: bool,
+    /// 本次求解实际生效的引擎模式（若无 RL 权重会自动回退为 `HeuristicMcts`）
+    #[serde(default)]
+    pub engine_used: ExpertSolverEngine,
+    /// 本次求解精细耗时（微秒），便于展示 `PureRl` 的 `< 50μs` 响应速度
+    #[serde(default)]
+    pub elapsed_us: u64,
+    /// 综合预估胜率 / 满品达标概率（`0.0..=1.0`，供围棋风胜率曲线与 Overlay Sparkline 使用）
+    #[serde(default)]
+    pub win_prob: f32,
+    /// 预测顺利完工（不炸炉）概率（`0.0..=1.0`）
+    #[serde(default)]
+    pub predicted_completion_prob: f32,
+    /// 预测达到满品/目标品质概率（`0.0..=1.0`）
+    #[serde(default)]
+    pub predicted_max_quality_prob: f32,
+    /// 可选：当前局面 Top-1 路线预计剩余推进步数（`EXPV v5` 或确定性斩杀/终局树样本）
+    #[serde(default)]
+    pub expected_remaining_steps: Option<f32>,
+    /// 本次求解实际生效的速度偏好 `u_eff ∈ [0.0, 1.0]`
+    #[serde(default)]
+    pub effective_speed_pref: f32,
+    /// 本次求解实际生效的步数汇率 `λ = speed_pref_to_lambda(u_eff)`
+    #[serde(default)]
+    pub effective_lambda: f32,
+    /// 本次求解策略姿态简标（如 `自动·求稳` / `自动·均衡` / `自动·提速` / `手动·省步`）
+    #[serde(default)]
+    pub auto_stance_label: String,
+}
+
+/// 默认启发式策略/价值评估器（针对 FF14 100 级高难全状态球深度调优）
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HeuristicEvaluator;
+
+impl PolicyValueEvaluator for HeuristicEvaluator {
+    fn evaluate(
+        &self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        legal_actions: &[ExpertAction],
+    ) -> PolicyValue {
+        let value = estimate_state_value(state, spec);
+        let priors = compute_action_priors(state, spec, legal_actions);
+        PolicyValue { value, priors }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+// 确定性收尾预留、禁止过早低品完工与非线性品质奖励核心
+// ═══════════════════════════════════════════════════════════
+
+/// 收尾剩余进展所需的确定性最小资源预留（按最坏白球估计）
+#[derive(Debug, Clone, Copy)]
+struct FinishReserve {
+    /// 启动收尾链所需的最小当前耐久（含最后一步 >= 1 耐久及坯料满威力的耐久要求）
+    min_dur: u16,
+    /// 确定性收尾所需最小 CP
+    min_cp: u16,
+    /// 至少需要的进度步数
+    min_steps: u8,
+}
+
+#[inline]
+fn base_normal_synth_potencies(spec: &ExpertRecipeSpec) -> (u32, u32, u32) {
+    let bp = spec.base_progress.max(1);
+    let basic_pot = if spec.job_level < 31 { 100 } else { 120 };
+    let careful_pot = if spec.job_level < 82 { 150 } else { 180 };
+    let ground_pot = if spec.job_level < 86 { 300 } else { 360 };
+    (
+        bp * basic_pot / 100,
+        bp * careful_pot / 100,
+        bp * ground_pot / 100,
+    )
+}
+
+/// 计算当前状态在「后续全白球 + 100% 确定性动作」下收尾剩余进展的最少耐久与 CP 预留
+fn compute_finish_reserve(state: &ExpertState, spec: &ExpertRecipeSpec) -> FinishReserve {
+    let prog_rem = spec.max_progress.saturating_sub(state.progress);
+    if prog_rem == 0 {
+        return FinishReserve {
+            min_dur: 0,
+            min_cp: 0,
+            min_steps: 0,
+        };
+    }
+
+    let (p_basic, p_careful, p_ground) = base_normal_synth_potencies(spec);
+    let p_vene_basic = (p_basic * 150) / 100;
+    let p_vene_careful = (p_careful * 150) / 100;
+    let p_vene_ground = (p_ground * 150) / 100;
+
+    // 1. 1 步 0CP 制作即可完工
+    if prog_rem <= p_basic {
+        return FinishReserve {
+            min_dur: 1,
+            min_cp: 0,
+            min_steps: 1,
+        };
+    }
+    // 2. 1 步模范制作 (7 CP) 或已有崇敬下 1 步制作 (0 CP)
+    if state.buffs.veneration >= 1 && prog_rem <= p_vene_basic {
+        return FinishReserve {
+            min_dur: 1,
+            min_cp: 0,
+            min_steps: 1,
+        };
+    }
+    if prog_rem <= p_careful {
+        return FinishReserve {
+            min_dur: 1,
+            min_cp: 7,
+            min_steps: 1,
+        };
+    }
+    // 3. 2 步制作 (0 CP, 11 dur) 或 崇敬+模范 (25 CP, 1 dur)
+    if prog_rem <= p_basic * 2 {
+        return FinishReserve {
+            min_dur: if state.buffs.veneration >= 1 && prog_rem <= p_vene_careful {
+                1
+            } else if state.buffs.waste_not >= 1 {
+                6
+            } else {
+                11
+            },
+            min_cp: if state.buffs.veneration >= 1 && prog_rem <= p_vene_careful {
+                7
+            } else {
+                0
+            },
+            min_steps: 2,
+        };
+    }
+    // 4. 崇敬+模范 (1 步耐久)
+    if prog_rem <= p_vene_careful {
+        let cp = if state.buffs.veneration >= 1 { 7 } else { 25 };
+        return FinishReserve {
+            min_dur: 1,
+            min_cp: cp,
+            min_steps: if state.buffs.veneration >= 1 { 1 } else { 2 },
+        };
+    }
+    // 5. 2 步模范制作 (14 CP, 11 dur) — 等同于满威力坯料但更省耐久和 CP
+    if prog_rem <= p_careful * 2 {
+        return FinishReserve {
+            min_dur: if state.buffs.waste_not >= 1 { 6 } else { 11 },
+            min_cp: 14,
+            min_steps: 2,
+        };
+    }
+    // 6. 崇敬 + 坯料制作 或 崇敬 + 2 步模范
+    if prog_rem <= p_vene_ground.max(p_vene_careful * 2) {
+        let vene_cp = if state.buffs.veneration >= 2 { 0 } else { 18 };
+        if prog_rem <= p_vene_careful * 2 {
+            return FinishReserve {
+                min_dur: if state.buffs.waste_not >= 2 { 6 } else { 11 },
+                min_cp: vene_cp + 14,
+                min_steps: 3,
+            };
+        }
+        return FinishReserve {
+            min_dur: if state.buffs.trained_perfection_active {
+                1
+            } else if state.buffs.waste_not >= 1 {
+                10
+            } else {
+                20
+            },
+            min_cp: vene_cp + 18,
+            min_steps: 2,
+        };
+    }
+
+    // 7. 较大剩余进展：按崇敬 + 坯料/模范估算确定性收尾资源
+    let unit_p = p_vene_ground.max(1);
+    let gw_steps = prog_rem.div_ceil(unit_p).min(12) as u16;
+    let vene_casts = gw_steps.div_ceil(4);
+    let vene_cp = if state.buffs.veneration >= 2 {
+        vene_casts.saturating_sub(1) * 18
+    } else {
+        vene_casts * 18
+    };
+    let min_dur = (gw_steps * 20).saturating_sub(if state.buffs.trained_perfection_active {
+        20
+    } else {
+        0
+    });
+    let min_cp = vene_cp + gw_steps * 18;
+    FinishReserve {
+        min_dur: min_dur.max(1),
+        min_cp,
+        min_steps: (gw_steps + vene_casts).min(20) as u8,
+    }
+}
+
+/// 判断给定状态是否仍可在后续全白球下以确定性动作稳妥完工（允许包含精修/巧夺天工/掌握回耐）
+fn can_finish_deterministically(state: &ExpertState, spec: &ExpertRecipeSpec) -> bool {
+    if state.is_completed(spec) {
+        return true;
+    }
+    if state.durability == 0 {
+        return false;
+    }
+
+    let prog_rem = spec.max_progress.saturating_sub(state.progress);
+    let (p_basic, p_careful, p_ground) = base_normal_synth_potencies(spec);
+    let p_vene_careful = (p_careful * 150) / 100;
+    let p_vene_ground = (p_ground * 150) / 100;
+
+    // 立即一步确定性完工检查
+    if prog_rem <= p_basic {
+        return true;
+    }
+    if prog_rem <= p_careful && state.cp >= 7 {
+        return true;
+    }
+    if state.buffs.veneration >= 1 && prog_rem <= (p_basic * 150) / 100 {
+        return true;
+    }
+    if state.buffs.veneration >= 1 && prog_rem <= p_vene_careful && state.cp >= 7 {
+        return true;
+    }
+    if prog_rem <= p_vene_careful && state.cp >= 25 {
+        return true;
+    }
+    if prog_rem <= p_ground
+        && state.cp >= 18
+        && (state.durability >= ExpertSim::durability_cost(state, ExpertAction::Groundwork)
+            || state.buffs.trained_perfection_available)
+    {
+        return true;
+    }
+
+    // 计入现有持续回复与可用回耐技能后的有效耐久和剩余 CP
+    let res = compute_finish_reserve(state, spec);
+    let manip_dur = if state.durability > 10 {
+        u16::from(state.buffs.manipulation).min(u16::from(res.min_steps)) * 5
+    } else {
+        0
+    };
+    let tp_dur =
+        if state.buffs.trained_perfection_active || state.buffs.trained_perfection_available {
+            20
+        } else {
+            0
+        };
+    let direct_dur = state
+        .durability
+        .saturating_add(manip_dur)
+        .saturating_add(tp_dur);
+    if direct_dur >= res.min_dur && state.cp >= res.min_cp {
+        return true;
+    }
+
+    // 尝试用巧夺天工 / 精修 / 掌握补足收尾耐久
+    let need_extra_dur = res.min_dur.saturating_sub(direct_dur);
+    let mut rem_cp = state.cp;
+    let mut gained_dur = 0u16;
+    while gained_dur < need_extra_dur {
+        if spec.job_level >= 98 && spec.max_durability >= 40 && rem_cp >= 112 + res.min_cp {
+            rem_cp -= 112;
+            gained_dur = gained_dur.saturating_add(spec.max_durability.saturating_sub(10).max(25));
+        } else if rem_cp >= 88 + res.min_cp {
+            rem_cp -= 88;
+            gained_dur = gained_dur.saturating_add(30);
+        } else if spec.manipulation_unlocked && state.durability > 10 && rem_cp >= 96 + res.min_cp {
+            rem_cp -= 96;
+            gained_dur = gained_dur.saturating_add(35);
+        } else {
+            break;
+        }
+    }
+    if gained_dur >= need_extra_dur && rem_cp >= res.min_cp {
+        return true;
+    }
+
+    // 补充检查：崇敬+坯料直接收尾
+    if prog_rem <= p_vene_ground && state.cp >= 36 && direct_dur >= 20 {
+        return true;
+    }
+
+    false
+}
+
+/// 检查给定状态是否能安全执行至少一步「直接提升品质」的动作且之后仍能确定性完工
+fn can_do_direct_quality_step_safely(state: &ExpertState, spec: &ExpertRecipeSpec) -> bool {
+    if state.quality >= spec.max_quality || state.is_terminal(spec) {
+        return false;
+    }
+    const DIRECT_QUAL_ACTIONS: &[ExpertAction] = &[
+        ExpertAction::ByregotsBlessing,
+        ExpertAction::TrainedFinesse,
+        ExpertAction::PreciseTouch,
+        ExpertAction::RefinedTouch,
+        ExpertAction::AdvancedTouch,
+        ExpertAction::StandardTouch,
+        ExpertAction::BasicTouch,
+        ExpertAction::PrudentTouch,
+        ExpertAction::PreparatoryTouch,
+        ExpertAction::DaringTouch,
+        ExpertAction::HastyTouch,
+        ExpertAction::Reflect,
+    ];
+    for &act in DIRECT_QUAL_ACTIONS {
+        if !ExpertSim::is_legal(state, spec, act) {
+            continue;
+        }
+        // 对于有失败概率的仓促/冒进，必须保证失败后也不炸炉且依然能稳妥完工
+        let Some(ok_out) = ExpertSim::apply_step(state, spec, act, true, CraftCondition::Normal)
+        else {
+            continue;
+        };
+        if ok_out.next_state.is_broken(spec) {
+            continue;
+        }
+        if !can_finish_deterministically(&ok_out.next_state, spec) {
+            continue;
+        }
+        if ExpertSim::success_rate(state, act) < 100 {
+            let Some(fail_out) =
+                ExpertSim::apply_step(state, spec, act, false, CraftCondition::Normal)
+            else {
+                continue;
+            };
+            if fail_out.next_state.is_broken(spec)
+                || !can_finish_deterministically(&fail_out.next_state, spec)
+            {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// 判断当前状态在品质未满时，是否仍存在「不提前完工、可继续安全推品质/续航并最终完工」的可行路径
+fn has_safe_quality_continuation(state: &ExpertState, spec: &ExpertRecipeSpec) -> bool {
+    if state.quality >= spec.max_quality || state.is_terminal(spec) {
+        return false;
+    }
+    // 1. 直接就能安全打一步品质技能并保持可完工
+    if can_do_direct_quality_step_safely(state, spec) {
+        return true;
+    }
+
+    // 2. 通过补耐久/回蓝/省耐/绝技/专心等续航动作打开新的安全推品质空间
+    const ENABLERS: &[ExpertAction] = &[
+        ExpertAction::ImmaculateMend,
+        ExpertAction::MasterMend,
+        ExpertAction::Manipulation,
+        ExpertAction::TrainedPerfection,
+        ExpertAction::TricksOfTheTrade,
+        ExpertAction::WasteNot,
+        ExpertAction::WasteNot2,
+        ExpertAction::HeartAndSoul,
+    ];
+    for &act in ENABLERS {
+        if !ExpertSim::is_legal(state, spec, act) {
+            continue;
+        }
+        // 避免把满耐久/满蓝无意义空放算作有效延续
+        match act {
+            ExpertAction::ImmaculateMend | ExpertAction::MasterMend
+                if state.durability >= spec.max_durability =>
+            {
+                continue;
+            }
+            ExpertAction::Manipulation if state.buffs.manipulation >= 2 => continue,
+            ExpertAction::WasteNot | ExpertAction::WasteNot2 if state.buffs.waste_not >= 2 => {
+                continue;
+            }
+            ExpertAction::TricksOfTheTrade if state.cp >= spec.max_cp => continue,
+            _ => {}
+        }
+        let Some(out) = ExpertSim::apply_step(state, spec, act, true, CraftCondition::Normal)
+        else {
+            continue;
+        };
+        let ns = out.next_state;
+        if !ns.is_terminal(spec) && can_do_direct_quality_step_safely(&ns, spec) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// 判断某个动作是否属于「品质仍未满且明明还能继续推品质/续航，却直接把进展推满提前结束制作」
+fn is_premature_completion(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    action: ExpertAction,
+) -> bool {
+    let p_gain = ExpertSim::progress_gain(state, spec, action);
+    if p_gain == 0 || state.progress.saturating_add(p_gain) < spec.max_progress {
+        return false;
+    }
+    let q_gain = ExpertSim::quality_gain(state, spec, action);
+    if state.quality.saturating_add(q_gain) >= spec.max_quality {
+        return false;
+    }
+    has_safe_quality_continuation(state, spec)
+}
+
+/// 判断动作是否属于「当前同类 Buff 仍有剩余回合，无意义重复刷新浪费回合与 CP」的退化操作
+#[inline]
+fn is_redundant_buff_refresh(state: &ExpertState, action: ExpertAction) -> bool {
+    let special_buff_window = matches!(
+        state.condition,
+        CraftCondition::Primed | CraftCondition::Pliant
+    );
+    match action {
+        // 崇敬 / 改革：剩余 >= 2 回合绝不重开；剩余 == 1 回合时，非长持续/高效球重开必亏 1 回合增益与 18 CP
+        ExpertAction::Veneration => {
+            state.buffs.veneration >= 2 || (state.buffs.veneration >= 1 && !special_buff_window)
+        }
+        ExpertAction::Innovation => {
+            state.buffs.innovation >= 2 || (state.buffs.innovation >= 1 && !special_buff_window)
+        }
+        // 阔步：剩余 >= 2 绝不重开；剩余 == 1 仅「良兆」保底延续给下回合红球时有意义
+        ExpertAction::GreatStrides => {
+            state.buffs.great_strides >= 2
+                || (state.buffs.great_strides >= 1 && state.condition != CraftCondition::GoodOmen)
+        }
+        // 掌握：剩余 >= 3 绝不重开（且重开当回合不会触发旧掌握 +5 回耐）
+        ExpertAction::Manipulation => {
+            state.buffs.manipulation >= 3 || (state.buffs.manipulation >= 2 && !special_buff_window)
+        }
+        // 俭约 / 长期俭约：剩余 >= 2~3 回合绝不重开
+        ExpertAction::WasteNot => {
+            state.buffs.waste_not >= 2 || (state.buffs.waste_not >= 1 && !special_buff_window)
+        }
+        ExpertAction::WasteNot2 => {
+            state.buffs.waste_not >= 3 || (state.buffs.waste_not >= 2 && !special_buff_window)
+        }
+        // 宇宙稳手：剩余 >= 2 回合绝不重开；剩余 == 1 仅在 Primed 延长至 5 回合时允许考虑
+        ExpertAction::StellarSteadyHand => {
+            state.steady_hand_left >= 2
+                || (state.steady_hand_left >= 1 && state.condition != CraftCondition::Primed)
+        }
+        _ => false,
+    }
+}
+
+/// 判断动作是否会在当前回合确定性导致耐久归零炸炉
+#[inline]
+fn is_instant_break(state: &ExpertState, spec: &ExpertRecipeSpec, action: ExpertAction) -> bool {
+    let d_cost = ExpertSim::durability_cost(state, action);
+    if d_cost == 0 || d_cost < state.durability {
+        return false;
+    }
+    let p_gain = ExpertSim::progress_gain(state, spec, action);
+    state.progress.saturating_add(p_gain) < spec.max_progress
+}
+
+/// 判断动作是否属于「带失败概率（<100%）且一旦失手立即耐久归零炸炉」的赌命动作
+/// （例如 dur<=10 时的 50%/75% 高速制作，即便成功可能完工，失手就是 100% 炸炉！）
+#[inline]
+fn is_rng_lethal_gamble(
+    state: &ExpertState,
+    _spec: &ExpertRecipeSpec,
+    action: ExpertAction,
+) -> bool {
+    if ExpertSim::success_rate(state, action) >= 100 {
+        return false;
+    }
+    let d_cost = ExpertSim::durability_cost(state, action);
+    d_cost > 0 && d_cost >= state.durability
+}
+
+/// 判断动作是否属于低耐久下会把耐久压进极危线（剩余 <= 5）的高风险随机动作
+#[inline]
+fn is_low_dur_rng_hazard(state: &ExpertState, action: ExpertAction) -> bool {
+    if ExpertSim::success_rate(state, action) >= 100 {
+        return false;
+    }
+    let d_cost = ExpertSim::durability_cost(state, action);
+    d_cost > 0 && state.durability.saturating_sub(d_cost) <= 5
+}
+
+/// 判断当前状态是否具备可用的安全修耐/续航手段（精修回满 / 精修 / 绝技 / 安全耐久下的掌握）
+#[inline]
+fn has_safe_durability_recovery(state: &ExpertState, spec: &ExpertRecipeSpec) -> bool {
+    if state.durability >= spec.max_durability {
+        return false;
+    }
+    if ExpertSim::is_legal(state, spec, ExpertAction::ImmaculateMend)
+        || ExpertSim::is_legal(state, spec, ExpertAction::MasterMend)
+    {
+        return true;
+    }
+    if state.durability <= 15 && ExpertSim::is_legal(state, spec, ExpertAction::TrainedPerfection) {
+        return true;
+    }
+    state.durability > 10
+        && state.buffs.manipulation <= 1
+        && ExpertSim::is_legal(state, spec, ExpertAction::Manipulation)
+}
+
+/// 判断动作是否属于「当前可安全修耐时仍低耐久（<=15）硬赌随机耗耐动作（高速/仓促/冒进）」
+#[inline]
+fn is_unsafe_low_dur_gamble(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    action: ExpertAction,
+) -> bool {
+    if is_rng_lethal_gamble(state, spec, action) {
+        return true;
+    }
+    if ExpertSim::success_rate(state, action) >= 100 {
+        return false;
+    }
+    let d_cost = ExpertSim::durability_cost(state, action);
+    d_cost > 0 && state.durability <= 15 && has_safe_durability_recovery(state, spec)
+}
+
+/// 检查是否存在「100% 确定性一步完工」的动作（用于区分真正安全的最后一步收尾与低耐久赌命）
+#[inline]
+fn has_deterministic_one_step_finish(state: &ExpertState, spec: &ExpertRecipeSpec) -> bool {
+    const DET_FINISHERS: &[ExpertAction] = &[
+        ExpertAction::BasicSynthesis,
+        ExpertAction::CarefulSynthesis,
+        ExpertAction::IntensiveSynthesis,
+        ExpertAction::PrudentSynthesis,
+        ExpertAction::Groundwork,
+        ExpertAction::DelicateSynthesis,
+        ExpertAction::RapidSynthesis,
+    ];
+    DET_FINISHERS.iter().any(|&a| {
+        ExpertSim::is_legal(state, spec, a)
+            && ExpertSim::success_rate(state, a) >= 100
+            && state
+                .progress
+                .saturating_add(ExpertSim::progress_gain(state, spec, a))
+                >= spec.max_progress
+    })
+}
+
+/// 强非线性完工价值曲线：
+/// - 0 品质提前完工仅得极低保底分（0.02），绝不会高于“保留进展继续推品质”的中间态评估；
+/// - 品质越高边际回报越陡峭（高难 `q^2.2`），达到满品质额外跃升至 `1.0`。
+#[inline]
+fn completed_quality_value(quality: u32, max_quality: u32, is_expert: bool) -> f32 {
+    if max_quality == 0 {
+        return 1.0;
+    }
+    let q = (quality as f32 / max_quality as f32).clamp(0.0, 1.0);
+    let full_bonus = if quality >= max_quality { 0.14 } else { 0.0 };
+    if is_expert {
+        (0.02 + 0.84 * q.powf(2.2) + full_bonus).min(1.0)
+    } else {
+        (0.05 + 0.81 * q.powf(1.8) + full_bonus).min(1.0)
+    }
+}
+
+/// 快速确定性斩杀检测器：
+/// 判断当前状态在「后续全白球 + 100% 确定性动作」下是否已可稳保满品质收尾。
+/// 若在斩杀线内，返回 `(首步稳健动作, 预计收尾步数)`。
+pub fn detect_deterministic_kill_zone(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+) -> Option<(ExpertAction, usize)> {
+    if state.is_terminal(spec) {
+        return None;
+    }
+
+    // 限制步数与节点数，保证耗时 < 3ms
+    const MAX_DEPTH: usize = 12;
+    const BEAM_WIDTH: usize = 40;
+
+    // 若当前品质差距远超剩余 CP/耐久可产生的上限，快速剪枝退出
+    let qual_rem = spec.max_quality.saturating_sub(state.quality);
+    if qual_rem > 0 && estimate_max_reachable_quality(state, spec) < spec.max_quality {
+        return None;
+    }
+
+    // 仅使用 100% 成功率的收尾相关动作
+    const FINISH_ACTIONS: &[ExpertAction] = &[
+        ExpertAction::ByregotsBlessing,
+        ExpertAction::GreatStrides,
+        ExpertAction::Innovation,
+        ExpertAction::QuickInnovation,
+        ExpertAction::TrainedFinesse,
+        ExpertAction::BasicTouch,
+        ExpertAction::StandardTouch,
+        ExpertAction::AdvancedTouch,
+        ExpertAction::PrudentTouch,
+        ExpertAction::PreparatoryTouch,
+        ExpertAction::PreciseTouch,
+        ExpertAction::RefinedTouch,
+        ExpertAction::DelicateSynthesis,
+        ExpertAction::Veneration,
+        ExpertAction::Groundwork,
+        ExpertAction::CarefulSynthesis,
+        ExpertAction::BasicSynthesis,
+        ExpertAction::PrudentSynthesis,
+        ExpertAction::IntensiveSynthesis,
+        ExpertAction::MasterMend,
+        ExpertAction::ImmaculateMend,
+        ExpertAction::TrainedPerfection,
+        ExpertAction::TricksOfTheTrade,
+        ExpertAction::HeartAndSoul,
+        ExpertAction::Observe,
+        ExpertAction::StellarSteadyHand,
+        ExpertAction::RapidSynthesis,
+        ExpertAction::HastyTouch,
+        ExpertAction::DaringTouch,
+    ];
+
+    type KillBeamKey = (u16, u32, u32, u16, u8, u8, u8, u8, u8);
+    let mut frontier: Vec<(ExpertState, Option<ExpertAction>, f32)> = vec![(*state, None, 0.0)];
+
+    for depth in 1..=MAX_DEPTH {
+        let mut next_layer: Vec<(ExpertState, Option<ExpertAction>, f32)> = Vec::new();
+        let mut seen: HashMap<KillBeamKey, usize> = HashMap::new();
+
+        for (cur, first_act, _) in &frontier {
+            let cond_next = match cur.condition {
+                CraftCondition::GoodOmen => CraftCondition::Good,
+                CraftCondition::Excellent => CraftCondition::Poor,
+                _ => CraftCondition::Normal,
+            };
+            for &act in FINISH_ACTIONS {
+                if !ExpertSim::is_legal(cur, spec, act)
+                    || ExpertSim::success_rate(cur, act) < 100
+                    || is_redundant_buff_refresh(cur, act)
+                {
+                    continue;
+                }
+                let Some(out) = ExpertSim::apply_step(cur, spec, act, true, cond_next) else {
+                    continue;
+                };
+                let ns = out.next_state;
+                let fa = first_act.or(Some(act));
+                if ns.is_completed(spec) {
+                    if ns.quality >= spec.max_quality {
+                        return Some((fa?, depth));
+                    }
+                    continue;
+                }
+                if ns.is_broken(spec) {
+                    continue;
+                }
+
+                // 快速剪枝：若当前分支已无可能满品质则丢弃
+                if ns.quality < spec.max_quality
+                    && estimate_max_reachable_quality(&ns, spec) < spec.max_quality
+                {
+                    continue;
+                }
+
+                let key = (
+                    ns.durability,
+                    ns.progress / 32,
+                    ns.quality / 64,
+                    ns.cp,
+                    ns.buffs.inner_quiet,
+                    ns.buffs.innovation,
+                    ns.buffs.great_strides,
+                    ns.buffs.veneration,
+                    ns.steady_hand_left,
+                );
+                if seen.contains_key(&key) {
+                    continue;
+                }
+                seen.insert(key, next_layer.len());
+
+                let q_ratio = if spec.max_quality == 0 {
+                    1.0
+                } else {
+                    ns.quality as f32 / spec.max_quality as f32
+                };
+                let p_ratio = ns.progress as f32 / spec.max_progress.max(1) as f32;
+                let score = q_ratio * 2.2
+                    + p_ratio * 0.9
+                    + f32::from(ns.cp) * 0.0015
+                    + f32::from(ns.durability) * 0.008
+                    + if ns.buffs.great_strides > 0 && ns.buffs.inner_quiet >= 6 {
+                        0.18
+                    } else {
+                        0.0
+                    }
+                    + if ns.buffs.innovation > 0 && ns.quality < spec.max_quality {
+                        0.12
+                    } else {
+                        0.0
+                    };
+                next_layer.push((ns, fa, score));
+            }
+        }
+
+        if next_layer.is_empty() {
+            break;
+        }
+        next_layer.sort_by(|a, b| b.2.total_cmp(&a.2));
+        next_layer.truncate(BEAM_WIDTH);
+        frontier = next_layer;
+    }
+
+    None
+}
+
+/// 快速上界估计：当前状态在剩余 CP 与耐久下最多还可获得多少品质（用于斩杀线剪枝）
+fn estimate_max_reachable_quality(state: &ExpertState, spec: &ExpertRecipeSpec) -> u32 {
+    if state.quality >= spec.max_quality {
+        return spec.max_quality;
+    }
+    let eff_dur = u32::from(state.durability)
+        + u32::from(state.buffs.manipulation) * 5
+        + if state.buffs.trained_perfection_active || state.buffs.trained_perfection_available {
+            20
+        } else {
+            0
+        }
+        + if state.cp >= 112 {
+            u32::from(spec.max_durability)
+        } else if state.cp >= 88 {
+            30
+        } else {
+            0
+        };
+    let iq = u32::from(state.buffs.inner_quiet).min(10);
+    let best_iq = (iq + (eff_dur / 10).min(4)).min(10);
+    let byregot_pot = 100 + 20 * best_iq;
+    let byregot_cap = (u64::from(spec.base_quality)
+        * u64::from(byregot_pot)
+        * u64::from(100 + 10 * best_iq)
+        * 250
+        / 1_000_000) as u32;
+    let extra_touches = (u32::from(state.cp) / 18).min(eff_dur / 5 + 2);
+    let touch_cap = extra_touches * spec.base_quality * 3;
+    state
+        .quality
+        .saturating_add(byregot_cap)
+        .saturating_add(touch_cap)
+}
+
+/// 多线程 Chance-Node Expecti-MCTS / RL-SH-Det / RL-PUCT / Pure-RL 实时在线高难求解器
+pub struct ExpertOnlineSolver {
+    evaluator: Arc<dyn PolicyValueEvaluator>,
+    neural: Option<Arc<MlpPolicyValueEvaluator>>,
+    engine: ExpertSolverEngine,
+    config: ExpertSolverConfig,
+    sh_det: ShDetConfig,
+}
+
+impl Default for ExpertOnlineSolver {
+    fn default() -> Self {
+        Self::new(Arc::new(HeuristicEvaluator), ExpertSolverConfig::default())
+    }
+}
+
+impl ExpertOnlineSolver {
+    pub fn new(evaluator: Arc<dyn PolicyValueEvaluator>, config: ExpertSolverConfig) -> Self {
+        Self {
+            evaluator,
+            neural: None,
+            engine: ExpertSolverEngine::HeuristicMcts,
+            config,
+            sh_det: ShDetConfig::default(),
+        }
+    }
+
+    /// 构造指定引擎模式的求解器；当选择 RL 模式但未提供权重时，自动平滑回退到 `HeuristicMcts`
+    pub fn with_engine(
+        engine: ExpertSolverEngine,
+        neural: Option<Arc<MlpPolicyValueEvaluator>>,
+        config: ExpertSolverConfig,
+    ) -> Self {
+        let evaluator: Arc<dyn PolicyValueEvaluator> = Arc::new(HeuristicEvaluator);
+        Self {
+            evaluator,
+            neural,
+            engine,
+            config,
+            sh_det: ShDetConfig::default(),
+        }
+    }
+
+    /// 构造默认优先的 Time-Adaptive Sequential Halving (`SH-Det`) 实时求解器
+    pub fn rl_sh_det(neural: Arc<MlpPolicyValueEvaluator>, config: ExpertSolverConfig) -> Self {
+        Self::with_engine(ExpertSolverEngine::RlShDet, Some(neural), config)
+    }
+
+    pub fn rl_puct(neural: Arc<MlpPolicyValueEvaluator>, config: ExpertSolverConfig) -> Self {
+        Self::with_engine(ExpertSolverEngine::RlPuct, Some(neural), config)
+    }
+
+    pub fn pure_rl(neural: Arc<MlpPolicyValueEvaluator>, config: ExpertSolverConfig) -> Self {
+        Self::with_engine(ExpertSolverEngine::PureRl, Some(neural), config)
+    }
+
+    pub fn heuristic(config: ExpertSolverConfig) -> Self {
+        Self::with_engine(ExpertSolverEngine::HeuristicMcts, None, config)
+    }
+
+    /// 返回当前实际生效的求解引擎（RL 权重缺失时自动回退至 `HeuristicMcts`）
+    pub fn effective_engine(&self) -> ExpertSolverEngine {
+        match self.engine {
+            ExpertSolverEngine::RlShDet if self.neural.is_some() => ExpertSolverEngine::RlShDet,
+            ExpertSolverEngine::RlPuct if self.neural.is_some() => ExpertSolverEngine::RlPuct,
+            ExpertSolverEngine::PureRl if self.neural.is_some() => ExpertSolverEngine::PureRl,
+            _ => ExpertSolverEngine::HeuristicMcts,
+        }
+    }
+
+    pub fn with_sh_det_config(mut self, sh_det: ShDetConfig) -> Self {
+        self.sh_det = sh_det;
+        self
+    }
+
+    pub fn sh_det_config(&self) -> &ShDetConfig {
+        &self.sh_det
+    }
+
+    pub fn with_budget_ms(mut self, budget_ms: u64) -> Self {
+        self.config.budget_ms = budget_ms.max(20);
+        self
+    }
+
+    pub fn with_rl_discount_gamma(mut self, gamma: f32) -> Self {
+        if gamma.is_finite() {
+            self.config.rl_discount_gamma = gamma.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    pub fn with_speed_preference(mut self, mode: SpeedPreferenceMode) -> Self {
+        self.config.speed_preference = mode.normalized();
+        self
+    }
+
+    pub fn config(&self) -> &ExpertSolverConfig {
+        &self.config
+    }
+
+    /// 在配置的时间预算内实时求解当前高难状态，返回 Top-K 最优推荐动作与统计指标
+    pub fn solve(&self, state: &ExpertState, spec: &ExpertRecipeSpec) -> ExpertSolveOutput {
+        // 防御性对齐上限：当画面实测 CP/耐久高于 profile 默认上限时，
+        // 自动放宽局部求解规格上限，避免秘诀截断或非法状态导致求解异常。
+        let mut eff_spec = spec.clone();
+        eff_spec.max_cp = eff_spec.max_cp.max(state.cp);
+        eff_spec.max_durability = eff_spec.max_durability.max(state.durability);
+
+        match self.effective_engine() {
+            ExpertSolverEngine::RlShDet => {
+                if let Some(ref neural) = self.neural {
+                    return self.solve_rl_sh_det(state, &eff_spec, neural);
+                }
+            }
+            ExpertSolverEngine::PureRl => {
+                if let Some(ref neural) = self.neural {
+                    return self.solve_pure_rl(state, &eff_spec, neural.as_ref());
+                }
+            }
+            ExpertSolverEngine::RlPuct => {
+                if let Some(ref neural) = self.neural {
+                    return self.solve_rl_puct(state, &eff_spec, neural);
+                }
+            }
+            ExpertSolverEngine::HeuristicMcts => {}
+        }
+
+        self.solve_heuristic_mcts(state, &eff_spec)
+    }
+
+    /// 模式 2：纯 RL 策略 Argmax + 低耐生存护栏（零搜索，`< 50μs` 极速响应）
+    fn solve_pure_rl(
+        &self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        neural: &MlpPolicyValueEvaluator,
+    ) -> ExpertSolveOutput {
+        let start = Instant::now();
+        let legal = ExpertSim::legal_actions(state, spec);
+        let tiers = spec.effective_quality_tiers();
+        let weights = spec.effective_utility_weights();
+        let target_q = weights.effective_max_quality_goal(spec, tiers);
+        if legal.is_empty() {
+            let elapsed_us = start.elapsed().as_micros() as u64;
+            let completed = state.is_completed(spec);
+            let term_win = terminal_winrate(state, spec).unwrap_or(0.0);
+            let (u_eff, lambda_eff, stance_label) =
+                resolve_effective_speed_schedule(self.config.speed_preference, term_win);
+            return ExpertSolveOutput {
+                recommendations: Vec::new(),
+                simulations: 0,
+                elapsed_ms: elapsed_us / 1000,
+                in_deterministic_kill_zone: false,
+                engine_used: ExpertSolverEngine::PureRl,
+                elapsed_us,
+                win_prob: term_win,
+                predicted_completion_prob: if completed { 1.0 } else { 0.0 },
+                predicted_max_quality_prob: term_win,
+                expected_remaining_steps: completed.then_some(0.0),
+                effective_speed_pref: u_eff,
+                effective_lambda: lambda_eff,
+                auto_stance_label: stance_label,
+            };
+        }
+
+        let probe_u =
+            if neural.model().is_conditioned_v5() && self.config.speed_preference.is_auto() {
+                AUTO_SPEED_PREF_FLOOR
+            } else {
+                0.0
+            };
+        let cons_eval = neural.evaluate_detailed_with_speed(state, spec, &legal, probe_u);
+        let p_cur = if neural.model().is_conditioned_v5() {
+            cons_eval.value
+        } else if target_q > 0 {
+            cons_eval.max_quality_prob
+        } else {
+            cons_eval.completion_prob
+        };
+        let (u_eff, lambda_eff, stance_label) =
+            resolve_effective_speed_schedule(self.config.speed_preference, p_cur);
+        let eval = if neural.model().is_conditioned_v5() && (u_eff - probe_u).abs() > 1e-4 {
+            neural.evaluate_detailed_with_speed(state, spec, &legal, u_eff)
+        } else {
+            cons_eval
+        };
+        let has_recovery = has_safe_durability_recovery(state, spec);
+        let safe_continuation = target_q > 0 && has_safe_quality_continuation(state, spec);
+
+        // 对所有合法动作按低耐生存护栏分级，确保致死动作与低耐赌命动作永远排在安全动作之后
+        let mut ranked: Vec<(bool, bool, f32, ExpertAction)> = eval
+            .priors
+            .iter()
+            .map(|&(action, prior)| {
+                let lethal_or_gamble = is_rl_guarded_hazard(state, spec, action, has_recovery);
+                let p_gain = ExpertSim::progress_gain(state, spec, action);
+                let q_gain = ExpertSim::quality_gain(state, spec, action);
+                let det_finish = ExpertSim::success_rate(state, action) >= 100
+                    && p_gain > 0
+                    && state.progress.saturating_add(p_gain) >= spec.max_progress;
+                let premature = safe_continuation
+                    && det_finish
+                    && state.quality.saturating_add(q_gain) < target_q;
+                (lethal_or_gamble, premature, prior, action)
+            })
+            .collect();
+
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| b.2.total_cmp(&a.2))
+        });
+
+        let expected_q_base =
+            estimate_expected_quality_from_rl(state, spec, eval.value, eval.max_quality_prob);
+        let recs: Vec<ActionRecommendation> = ranked
+            .into_iter()
+            .take(self.config.top_k.max(1))
+            .map(|(lethal, _, prior, action)| {
+                let (delta_cp, delta_dur) = expected_immediate_deltas(state, spec, action);
+                let p_gain = ExpertSim::progress_gain(state, spec, action);
+                let q_gain = ExpertSim::quality_gain(state, spec, action);
+                let det_finish = ExpertSim::success_rate(state, action) >= 100
+                    && p_gain > 0
+                    && state.progress.saturating_add(p_gain) >= spec.max_progress;
+                let expected_quality = if lethal {
+                    0
+                } else if det_finish {
+                    state.quality.saturating_add(q_gain).min(spec.max_quality)
+                } else {
+                    expected_q_base
+                };
+                let completion_prob = if lethal {
+                    0.0
+                } else if det_finish {
+                    1.0
+                } else {
+                    eval.completion_prob
+                };
+                let max_quality_prob = if lethal {
+                    0.0
+                } else if det_finish {
+                    if expected_quality >= target_q {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                } else {
+                    eval.max_quality_prob
+                };
+                let expected_remaining_steps = if det_finish {
+                    Some(1.0)
+                } else {
+                    eval.expected_steps
+                };
+                ActionRecommendation {
+                    action,
+                    name_cn: action.name_cn().to_string(),
+                    expected_quality,
+                    max_quality_prob,
+                    completion_prob,
+                    visits: 0,
+                    delta_cp,
+                    delta_durability: delta_dur,
+                    strategy_tag: classify_strategy_tag_with_ctx(
+                        state,
+                        spec,
+                        action,
+                        safe_continuation,
+                    )
+                    .to_string(),
+                    policy_prior: Some(prior),
+                    expected_remaining_steps,
+                }
+            })
+            .collect();
+
+        let elapsed_us = start.elapsed().as_micros() as u64;
+        let win_prob = if target_q > 0 {
+            eval.max_quality_prob
+        } else {
+            eval.completion_prob
+        };
+        let top_steps = recs
+            .first()
+            .and_then(|r| r.expected_remaining_steps)
+            .or(eval.expected_steps);
+        ExpertSolveOutput {
+            recommendations: recs,
+            simulations: 0,
+            elapsed_ms: elapsed_us / 1000,
+            in_deterministic_kill_zone: false,
+            engine_used: ExpertSolverEngine::PureRl,
+            elapsed_us,
+            win_prob,
+            predicted_completion_prob: eval.completion_prob,
+            predicted_max_quality_prob: eval.max_quality_prob,
+            expected_remaining_steps: top_steps,
+            effective_speed_pref: u_eff,
+            effective_lambda: lambda_eff,
+            auto_stance_label: stance_label,
+        }
+    }
+
+    /// 模式 0（默认推荐）：RL 策略价值网 + Time-Adaptive Sequential Halving (`SH-Det`) + Completed-Q + 校准 HMM 转移先验
+    fn solve_rl_sh_det(
+        &self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        neural: &Arc<MlpPolicyValueEvaluator>,
+    ) -> ExpertSolveOutput {
+        let start = Instant::now();
+        let legal = ExpertSim::legal_actions(state, spec);
+        if legal.is_empty() {
+            let elapsed_us = start.elapsed().as_micros() as u64;
+            let completed = state.is_completed(spec);
+            let term_win = terminal_winrate(state, spec).unwrap_or(0.0);
+            let (u_eff, lambda_eff, stance_label) =
+                resolve_effective_speed_schedule(self.config.speed_preference, term_win);
+            return ExpertSolveOutput {
+                recommendations: Vec::new(),
+                simulations: 0,
+                elapsed_ms: elapsed_us / 1000,
+                in_deterministic_kill_zone: false,
+                engine_used: ExpertSolverEngine::RlShDet,
+                elapsed_us,
+                win_prob: term_win,
+                predicted_completion_prob: if completed { 1.0 } else { 0.0 },
+                predicted_max_quality_prob: term_win,
+                expected_remaining_steps: completed.then_some(0.0),
+                effective_speed_pref: u_eff,
+                effective_lambda: lambda_eff,
+                auto_stance_label: stance_label,
+            };
+        }
+
+        let tiers = spec.effective_quality_tiers();
+        let weights = spec.effective_utility_weights();
+        let target_q = weights.effective_max_quality_goal(spec, tiers);
+        let safe_continuation = target_q > 0 && has_safe_quality_continuation(state, spec);
+        let has_recovery = has_safe_durability_recovery(state, spec);
+        let is_conditioned_v5 = neural.model().is_conditioned_v5();
+
+        // 1. 极速确定性满品斩杀检测器
+        let mut kz_spec = spec.clone();
+        kz_spec.max_quality = target_q;
+        let kill_hit = detect_deterministic_kill_zone(state, &kz_spec)
+            .filter(|&(act, _)| !is_instant_break(state, spec, act));
+        if let Some((kill_act, kill_steps)) = kill_hit {
+            let (u_eff, lambda_eff, stance_label) =
+                resolve_effective_speed_schedule(self.config.speed_preference, 1.0);
+            let eval = neural.evaluate_detailed_with_speed(state, spec, &legal, u_eff);
+            let prior_map: HashMap<ExpertAction, f32> = eval.priors.iter().copied().collect();
+            let mut recs = Vec::with_capacity(self.config.top_k.max(1));
+            let (dcp, ddur) = expected_immediate_deltas(state, spec, kill_act);
+            recs.push(ActionRecommendation {
+                action: kill_act,
+                name_cn: kill_act.name_cn().to_string(),
+                expected_quality: state.quality.max(target_q).min(spec.max_quality),
+                max_quality_prob: 1.0,
+                completion_prob: 1.0,
+                visits: 1,
+                delta_cp: dcp,
+                delta_durability: ddur,
+                strategy_tag: "斩杀收尾".to_string(),
+                policy_prior: prior_map.get(&kill_act).copied(),
+                expected_remaining_steps: Some(kill_steps as f32),
+            });
+
+            let mut alts: Vec<(bool, f32, ExpertAction)> = eval
+                .priors
+                .into_iter()
+                .filter(|(a, _)| *a != kill_act)
+                .map(|(a, p)| (is_rl_guarded_hazard(state, spec, a, has_recovery), p, a))
+                .collect();
+            alts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+            let expected_q_base =
+                estimate_expected_quality_from_rl(state, spec, eval.value, eval.max_quality_prob);
+            for (lethal, prior, act) in alts.into_iter().take(self.config.top_k.saturating_sub(1)) {
+                let (adcp, addur) = expected_immediate_deltas(state, spec, act);
+                recs.push(ActionRecommendation {
+                    action: act,
+                    name_cn: act.name_cn().to_string(),
+                    expected_quality: if lethal { 0 } else { expected_q_base },
+                    max_quality_prob: if lethal { 0.0 } else { eval.max_quality_prob },
+                    completion_prob: if lethal { 0.0 } else { eval.completion_prob },
+                    visits: 0,
+                    delta_cp: adcp,
+                    delta_durability: addur,
+                    strategy_tag: classify_strategy_tag_with_ctx(
+                        state,
+                        spec,
+                        act,
+                        safe_continuation,
+                    )
+                    .to_string(),
+                    policy_prior: Some(prior),
+                    expected_remaining_steps: eval.expected_steps,
+                });
+            }
+
+            let elapsed_us = start.elapsed().as_micros() as u64;
+            return ExpertSolveOutput {
+                recommendations: recs,
+                simulations: 1,
+                elapsed_ms: elapsed_us / 1000,
+                in_deterministic_kill_zone: true,
+                engine_used: ExpertSolverEngine::RlShDet,
+                elapsed_us,
+                win_prob: 1.0,
+                predicted_completion_prob: 1.0,
+                predicted_max_quality_prob: 1.0,
+                expected_remaining_steps: Some(kill_steps as f32),
+                effective_speed_pref: u_eff,
+                effective_lambda: lambda_eff,
+                auto_stance_label: stance_label,
+            };
+        }
+
+        let probe_u = if is_conditioned_v5 && self.config.speed_preference.is_auto() {
+            AUTO_SPEED_PREF_FLOOR
+        } else {
+            0.0
+        };
+        let conservative_eval = neural.evaluate_detailed_with_speed(state, spec, &legal, probe_u);
+        let p_cur = if is_conditioned_v5 {
+            conservative_eval.value
+        } else if target_q > 0 {
+            conservative_eval.max_quality_prob
+        } else {
+            conservative_eval.completion_prob
+        };
+        let (u_eff, lambda_eff, stance_label) =
+            resolve_effective_speed_schedule(self.config.speed_preference, p_cur);
+
+        if legal.len() == 1 {
+            let act = legal[0];
+            let eval = if is_conditioned_v5 && (u_eff - probe_u).abs() > 1e-4 {
+                neural.evaluate_detailed_with_speed(state, spec, &legal, u_eff)
+            } else {
+                conservative_eval
+            };
+            let (dcp, ddur) = expected_immediate_deltas(state, spec, act);
+            let expected_q =
+                estimate_expected_quality_from_rl(state, spec, eval.value, eval.max_quality_prob);
+            let elapsed_us = start.elapsed().as_micros() as u64;
+            return ExpertSolveOutput {
+                recommendations: vec![ActionRecommendation {
+                    action: act,
+                    name_cn: act.name_cn().to_string(),
+                    expected_quality: expected_q,
+                    max_quality_prob: eval.max_quality_prob,
+                    completion_prob: eval.completion_prob,
+                    visits: 1,
+                    delta_cp: dcp,
+                    delta_durability: ddur,
+                    strategy_tag: classify_strategy_tag_with_ctx(
+                        state,
+                        spec,
+                        act,
+                        safe_continuation,
+                    )
+                    .to_string(),
+                    policy_prior: Some(1.0),
+                    expected_remaining_steps: eval.expected_steps,
+                }],
+                simulations: 1,
+                elapsed_ms: elapsed_us / 1000,
+                in_deterministic_kill_zone: false,
+                engine_used: ExpertSolverEngine::RlShDet,
+                elapsed_us,
+                win_prob: if target_q > 0 {
+                    eval.max_quality_prob
+                } else {
+                    eval.completion_prob
+                },
+                predicted_completion_prob: eval.completion_prob,
+                predicted_max_quality_prob: eval.max_quality_prob,
+                expected_remaining_steps: eval.expected_steps,
+                effective_speed_pref: u_eff,
+                effective_lambda: lambda_eff,
+                auto_stance_label: stance_label,
+            };
+        }
+
+        // 2. 多线程根并行 Time-Adaptive Sequential Halving (`SH-Det`) 搜索
+        let effective_budget_ms = self.config.budget_ms.max(20);
+        let deadline = start + Duration::from_millis(effective_budget_ms);
+        let num_threads = if self.sh_det.max_sims.is_some() {
+            1
+        } else {
+            self.config.num_threads.clamp(1, 4)
+        };
+
+        let mut merged: HashMap<ExpertAction, RlRootActionStats> = HashMap::new();
+        let mut total_sims = 0u64;
+        let mut root_val_sum = 0.0f64;
+        let mut root_comp_sum = 0.0f64;
+        let mut root_mq_sum = 0.0f64;
+        let mut root_steps_sum = 0.0f64;
+        let mut root_visits_total = 0u64;
+        let mut root_v_pi_sum = 0.0f64;
+        let mut worker_cnt = 0u64;
+
+        if num_threads == 1 {
+            let res = run_rl_sh_det_worker_with_speed(
+                *state,
+                spec,
+                neural.as_ref(),
+                &self.config,
+                &self.sh_det,
+                u_eff,
+                lambda_eff,
+                deadline,
+                self.config.seed,
+            );
+            total_sims = res.sims;
+            root_visits_total = res.root_visits;
+            root_val_sum = res.root_value_sum;
+            root_comp_sum = res.root_completed_sum;
+            root_mq_sum = res.root_max_qual_sum;
+            root_steps_sum = res.root_steps_sum;
+            root_v_pi_sum = f64::from(res.root_v_pi);
+            worker_cnt = 1;
+            for (act, st) in res.edge_stats {
+                merged.insert(act, st);
+            }
+        } else {
+            thread::scope(|s| {
+                let mut handles = Vec::with_capacity(num_threads);
+                for tid in 0..num_threads {
+                    let net = Arc::clone(neural);
+                    let cfg = self.config.clone();
+                    let sh_cfg = self.sh_det;
+                    let root_state = *state;
+                    let seed = cfg
+                        .seed
+                        .wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    handles.push(s.spawn(move || {
+                        run_rl_sh_det_worker_with_speed(
+                            root_state,
+                            spec,
+                            net.as_ref(),
+                            &cfg,
+                            &sh_cfg,
+                            u_eff,
+                            lambda_eff,
+                            deadline,
+                            seed,
+                        )
+                    }));
+                }
+                for h in handles {
+                    if let Ok(res) = h.join() {
+                        total_sims += res.sims;
+                        root_visits_total += res.root_visits;
+                        root_val_sum += res.root_value_sum;
+                        root_comp_sum += res.root_completed_sum;
+                        root_mq_sum += res.root_max_qual_sum;
+                        root_steps_sum += res.root_steps_sum;
+                        root_v_pi_sum += f64::from(res.root_v_pi);
+                        worker_cnt += 1;
+                        for (act, st) in res.edge_stats {
+                            let entry = merged.entry(act).or_default();
+                            entry.visits += st.visits;
+                            entry.prior = st.prior;
+                            entry.log_prob = st.log_prob;
+                            entry.value_sum += st.value_sum;
+                            entry.undisc_sum += st.undisc_sum;
+                            entry.undisc_raw_sum += st.undisc_raw_sum;
+                            entry.steps_sum += st.steps_sum;
+                            entry.terminal_steps_sum += st.terminal_steps_sum;
+                            entry.terminal_samples += st.terminal_samples;
+                            entry.completed_sum += st.completed_sum;
+                            entry.max_qual_sum += st.max_qual_sum;
+                        }
+                    }
+                }
+            });
+        }
+
+        if merged.is_empty() {
+            return self.solve_pure_rl(state, spec, neural.as_ref());
+        }
+
+        // 3. 在合并后的全部根节点边上计算全局 Completed-Q 与 sigma 改进分数，同时叠加低耐与 Auto 安全护栏
+        let is_auto_mode = self.config.speed_preference.is_auto();
+        let is_universal_v2 = neural.model().is_universal_v2();
+        let legacy_disc_w = if is_universal_v2 {
+            f64::from(0.15 + 0.85 * u_eff)
+        } else if is_auto_mode {
+            1.0
+        } else {
+            f64::from(0.50 + 0.50 * u_eff)
+        };
+
+        let mut entries: Vec<(ExpertAction, RlRootActionStats)> = merged
+            .into_iter()
+            .filter(|(_, st)| st.visits > 0 || st.prior > 0.0)
+            .collect();
+        entries.sort_by_key(|(act, _)| action_index(*act));
+
+        let n = entries.len();
+        let mut log_probs = vec![0.0f32; n];
+        let mut priors = vec![0.0f32; n];
+        let mut visits_u32 = vec![0u32; n];
+        let mut q_vals = vec![0.0f32; n];
+        let mut completed_q = vec![0.0f32; n];
+        let mut sigma = vec![0.0f32; n];
+        let mut improved_probs = vec![0.0f32; n];
+
+        for (i, (_, st)) in entries.iter().enumerate() {
+            log_probs[i] = st.log_prob;
+            priors[i] = st.prior;
+            visits_u32[i] = st.visits.min(u64::from(u32::MAX)) as u32;
+            if st.visits > 0 {
+                let v = st.visits as f64;
+                q_vals[i] = if is_conditioned_v5 {
+                    ((st.value_sum - f64::from(lambda_eff) * st.steps_sum) / v) as f32
+                } else {
+                    (((1.0 - legacy_disc_w) * st.undisc_sum + legacy_disc_w * st.value_sum) / v)
+                        as f32
+                };
+            }
+        }
+        let root_v_pi = if worker_cnt > 0 {
+            (root_v_pi_sum / worker_cnt as f64) as f32
+        } else {
+            0.0
+        };
+        compute_completed_q_and_policy(
+            &log_probs,
+            &priors,
+            &visits_u32,
+            &q_vals,
+            root_v_pi,
+            self.sh_det.c_visit,
+            self.sh_det.c_scale,
+            self.sh_det.rescale_q,
+            &mut completed_q,
+            &mut sigma,
+            &mut improved_probs,
+        );
+
+        let max_safe_visits = entries
+            .iter()
+            .filter(|&(act, _)| !is_rl_guarded_hazard(state, spec, *act, has_recovery))
+            .map(|(_, st)| st.visits)
+            .max()
+            .unwrap_or(0);
+        let min_trusted_visits = (max_safe_visits / 4).max(1);
+
+        let u_best: f64 = entries
+            .iter()
+            .filter(|&(act, st)| {
+                st.visits >= min_trusted_visits
+                    && !is_rl_guarded_hazard(state, spec, *act, has_recovery)
+            })
+            .map(|(_, st)| {
+                let v = st.visits.max(1) as f64;
+                if is_conditioned_v5 {
+                    (st.value_sum / v).clamp(0.0, 1.0)
+                } else {
+                    (st.undisc_raw_sum / v).clamp(0.0, 1.0)
+                }
+            })
+            .fold(0.0f64, f64::max);
+        let safety_floor = f64::from(root_safety_floor(u_best as f32));
+
+        struct ShRootCandidate {
+            lethal_or_gamble: bool,
+            in_primary_band: bool,
+            was_visited: bool,
+            sh_score: f64,
+            objective_score: f64,
+            q_win: f64,
+            rec: ActionRecommendation,
+        }
+
+        let mut recs: Vec<ShRootCandidate> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, (action, st))| {
+                let v = st.visits.max(1) as f64;
+                let mean_val = if st.visits > 0 {
+                    (st.value_sum / v).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let completion_prob = if st.visits > 0 {
+                    (st.completed_sum / v).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let max_quality_prob = if st.visits > 0 {
+                    (st.max_qual_sum / v).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let q_win = if st.visits > 0 {
+                    if is_conditioned_v5 {
+                        mean_val
+                    } else {
+                        (st.undisc_raw_sum / v).clamp(0.0, 1.0)
+                    }
+                } else {
+                    0.0
+                };
+                let objective_score = if st.visits > 0 {
+                    f64::from(q_vals[i])
+                } else {
+                    f64::NEG_INFINITY
+                };
+                let sh_score = f64::from(log_probs[i] + sigma[i]);
+                let expected_remaining_steps = if st.visits > 0 && is_conditioned_v5 {
+                    Some((st.steps_sum / v).max(0.0) as f32)
+                } else if st.visits > 0 && st.terminal_samples >= (st.visits / 3).max(2) {
+                    Some((st.terminal_steps_sum / st.terminal_samples as f64).max(0.0) as f32)
+                } else {
+                    None
+                };
+
+                let lethal_or_gamble = is_rl_guarded_hazard(state, spec, action, has_recovery);
+                let in_primary_band = if lethal_or_gamble || st.visits < min_trusted_visits {
+                    false
+                } else if is_auto_mode {
+                    q_win >= safety_floor - 1e-6
+                } else {
+                    true
+                };
+                let (delta_cp, delta_dur) = expected_immediate_deltas(state, spec, action);
+                let expected_quality = estimate_expected_quality_from_rl(
+                    state,
+                    spec,
+                    mean_val as f32,
+                    max_quality_prob,
+                );
+                ShRootCandidate {
+                    lethal_or_gamble,
+                    in_primary_band,
+                    was_visited: st.visits > 0,
+                    sh_score,
+                    objective_score,
+                    q_win,
+                    rec: ActionRecommendation {
+                        action,
+                        name_cn: action.name_cn().to_string(),
+                        expected_quality,
+                        max_quality_prob,
+                        completion_prob,
+                        visits: st.visits,
+                        delta_cp,
+                        delta_durability: delta_dur,
+                        strategy_tag: classify_strategy_tag_with_ctx(
+                            state,
+                            spec,
+                            action,
+                            safe_continuation,
+                        )
+                        .to_string(),
+                        policy_prior: Some(st.prior),
+                        expected_remaining_steps,
+                    },
+                }
+            })
+            .collect();
+
+        recs.sort_by(|a, b| {
+            a.lethal_or_gamble
+                .cmp(&b.lethal_or_gamble)
+                .then_with(|| b.in_primary_band.cmp(&a.in_primary_band))
+                .then_with(|| b.was_visited.cmp(&a.was_visited))
+                .then_with(|| b.sh_score.total_cmp(&a.sh_score))
+                .then_with(|| b.objective_score.total_cmp(&a.objective_score))
+                .then_with(|| b.rec.visits.cmp(&a.rec.visits))
+                .then_with(|| b.q_win.total_cmp(&a.q_win))
+        });
+
+        let final_recs: Vec<ActionRecommendation> = recs
+            .into_iter()
+            .take(self.config.top_k.max(1))
+            .map(|c| c.rec)
+            .collect();
+
+        if final_recs.is_empty() {
+            return self.solve_pure_rl(state, spec, neural.as_ref());
+        }
+
+        let rv = root_visits_total.max(1) as f64;
+        let root_comp = (root_comp_sum / rv).clamp(0.0, 1.0) as f32;
+        let root_mq = (root_mq_sum / rv).clamp(0.0, 1.0) as f32;
+        let root_val = (root_val_sum / rv).clamp(0.0, 1.0) as f32;
+        let top1_visits = final_recs[0].visits;
+        let top1_comp = final_recs[0].completion_prob;
+        let top1_mq = final_recs[0].max_quality_prob;
+        let win_prob = if target_q > 0 {
+            if top1_visits > 0 {
+                top1_mq
+            } else {
+                root_mq.max(root_val)
+            }
+        } else if top1_visits > 0 {
+            top1_comp
+        } else {
+            root_comp
+        };
+        let pred_comp = if top1_visits > 0 {
+            top1_comp
+        } else {
+            root_comp
+        };
+        let pred_mq = if top1_visits > 0 { top1_mq } else { root_mq };
+        let expected_remaining_steps = final_recs[0]
+            .expected_remaining_steps
+            .or_else(|| is_conditioned_v5.then_some((root_steps_sum / rv).max(0.0) as f32));
+        let elapsed_us = start.elapsed().as_micros() as u64;
+
+        ExpertSolveOutput {
+            recommendations: final_recs,
+            simulations: total_sims,
+            elapsed_ms: elapsed_us / 1000,
+            in_deterministic_kill_zone: false,
+            engine_used: ExpertSolverEngine::RlShDet,
+            elapsed_us,
+            win_prob,
+            predicted_completion_prob: pred_comp,
+            predicted_max_quality_prob: pred_mq,
+            expected_remaining_steps,
+            effective_speed_pref: u_eff,
+            effective_lambda: lambda_eff,
+            auto_stance_label: stance_label,
+        }
+    }
+
+    /// 模式 1：RL 策略价值网 + Chance-Node PUCT + 确定性斩杀 + 低耐生存护栏 + 稳健↔省步调度
+    fn solve_rl_puct(
+        &self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        neural: &Arc<MlpPolicyValueEvaluator>,
+    ) -> ExpertSolveOutput {
+        let start = Instant::now();
+        let legal = ExpertSim::legal_actions(state, spec);
+        if legal.is_empty() {
+            let elapsed_us = start.elapsed().as_micros() as u64;
+            let completed = state.is_completed(spec);
+            let term_win = terminal_winrate(state, spec).unwrap_or(0.0);
+            let (u_eff, lambda_eff, stance_label) =
+                resolve_effective_speed_schedule(self.config.speed_preference, term_win);
+            return ExpertSolveOutput {
+                recommendations: Vec::new(),
+                simulations: 0,
+                elapsed_ms: elapsed_us / 1000,
+                in_deterministic_kill_zone: false,
+                engine_used: ExpertSolverEngine::RlPuct,
+                elapsed_us,
+                win_prob: term_win,
+                predicted_completion_prob: if completed { 1.0 } else { 0.0 },
+                predicted_max_quality_prob: term_win,
+                expected_remaining_steps: completed.then_some(0.0),
+                effective_speed_pref: u_eff,
+                effective_lambda: lambda_eff,
+                auto_stance_label: stance_label,
+            };
+        }
+
+        let tiers = spec.effective_quality_tiers();
+        let weights = spec.effective_utility_weights();
+        let target_q = weights.effective_max_quality_goal(spec, tiers);
+        let safe_continuation = target_q > 0 && has_safe_quality_continuation(state, spec);
+        let has_recovery = has_safe_durability_recovery(state, spec);
+        let is_conditioned_v5 = neural.model().is_conditioned_v5();
+
+        // 1. 极速确定性满品斩杀检测器（按统一效用目标 `target_q` 判定，命中直接稳保收尾，不再做多余树搜索）
+        let mut kz_spec = spec.clone();
+        kz_spec.max_quality = target_q;
+        let kill_hit = detect_deterministic_kill_zone(state, &kz_spec)
+            .filter(|&(act, _)| !is_instant_break(state, spec, act));
+        if let Some((kill_act, kill_steps)) = kill_hit {
+            let (u_eff, lambda_eff, stance_label) =
+                resolve_effective_speed_schedule(self.config.speed_preference, 1.0);
+            let eval = neural.evaluate_detailed_with_speed(state, spec, &legal, u_eff);
+            let prior_map: HashMap<ExpertAction, f32> = eval.priors.iter().copied().collect();
+            let mut recs = Vec::with_capacity(self.config.top_k.max(1));
+            let (dcp, ddur) = expected_immediate_deltas(state, spec, kill_act);
+            recs.push(ActionRecommendation {
+                action: kill_act,
+                name_cn: kill_act.name_cn().to_string(),
+                expected_quality: state.quality.max(target_q).min(spec.max_quality),
+                max_quality_prob: 1.0,
+                completion_prob: 1.0,
+                visits: 1,
+                delta_cp: dcp,
+                delta_durability: ddur,
+                strategy_tag: "斩杀收尾".to_string(),
+                policy_prior: prior_map.get(&kill_act).copied(),
+                expected_remaining_steps: Some(kill_steps as f32),
+            });
+
+            // 附带 Top-2/3 神经网络备选动作供界面参考
+            let mut alts: Vec<(bool, f32, ExpertAction)> = eval
+                .priors
+                .into_iter()
+                .filter(|(a, _)| *a != kill_act)
+                .map(|(a, p)| (is_rl_guarded_hazard(state, spec, a, has_recovery), p, a))
+                .collect();
+            alts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+            let expected_q_base =
+                estimate_expected_quality_from_rl(state, spec, eval.value, eval.max_quality_prob);
+            for (lethal, prior, act) in alts.into_iter().take(self.config.top_k.saturating_sub(1)) {
+                let (adcp, addur) = expected_immediate_deltas(state, spec, act);
+                recs.push(ActionRecommendation {
+                    action: act,
+                    name_cn: act.name_cn().to_string(),
+                    expected_quality: if lethal { 0 } else { expected_q_base },
+                    max_quality_prob: if lethal { 0.0 } else { eval.max_quality_prob },
+                    completion_prob: if lethal { 0.0 } else { eval.completion_prob },
+                    visits: 0,
+                    delta_cp: adcp,
+                    delta_durability: addur,
+                    strategy_tag: classify_strategy_tag_with_ctx(
+                        state,
+                        spec,
+                        act,
+                        safe_continuation,
+                    )
+                    .to_string(),
+                    policy_prior: Some(prior),
+                    expected_remaining_steps: eval.expected_steps,
+                });
+            }
+
+            let elapsed_us = start.elapsed().as_micros() as u64;
+            return ExpertSolveOutput {
+                recommendations: recs,
+                simulations: 1,
+                elapsed_ms: elapsed_us / 1000,
+                in_deterministic_kill_zone: true,
+                engine_used: ExpertSolverEngine::RlPuct,
+                elapsed_us,
+                win_prob: 1.0,
+                predicted_completion_prob: 1.0,
+                predicted_max_quality_prob: 1.0,
+                expected_remaining_steps: Some(kill_steps as f32),
+                effective_speed_pref: u_eff,
+                effective_lambda: lambda_eff,
+                auto_stance_label: stance_label,
+            };
+        }
+
+        // 先执行一次保守前向评估（EXPV v5 Auto 在 u=0.38 稳健基准点评估），读取当前局面安全基线 p_cur 并确定 (u_eff, λ, stance_label)
+        let probe_u = if is_conditioned_v5 && self.config.speed_preference.is_auto() {
+            AUTO_SPEED_PREF_FLOOR
+        } else {
+            0.0
+        };
+        let conservative_eval = neural.evaluate_detailed_with_speed(state, spec, &legal, probe_u);
+        let p_cur = if is_conditioned_v5 {
+            conservative_eval.value
+        } else if target_q > 0 {
+            conservative_eval.max_quality_prob
+        } else {
+            conservative_eval.completion_prob
+        };
+        let (u_eff, lambda_eff, stance_label) =
+            resolve_effective_speed_schedule(self.config.speed_preference, p_cur);
+
+        // 若仅剩唯一合法动作，直接由神经网络评估价值返回
+        if legal.len() == 1 {
+            let act = legal[0];
+            let eval = if is_conditioned_v5 && (u_eff - probe_u).abs() > 1e-4 {
+                neural.evaluate_detailed_with_speed(state, spec, &legal, u_eff)
+            } else {
+                conservative_eval
+            };
+            let (dcp, ddur) = expected_immediate_deltas(state, spec, act);
+            let expected_q =
+                estimate_expected_quality_from_rl(state, spec, eval.value, eval.max_quality_prob);
+            let elapsed_us = start.elapsed().as_micros() as u64;
+            return ExpertSolveOutput {
+                recommendations: vec![ActionRecommendation {
+                    action: act,
+                    name_cn: act.name_cn().to_string(),
+                    expected_quality: expected_q,
+                    max_quality_prob: eval.max_quality_prob,
+                    completion_prob: eval.completion_prob,
+                    visits: 1,
+                    delta_cp: dcp,
+                    delta_durability: ddur,
+                    strategy_tag: classify_strategy_tag_with_ctx(
+                        state,
+                        spec,
+                        act,
+                        safe_continuation,
+                    )
+                    .to_string(),
+                    policy_prior: Some(1.0),
+                    expected_remaining_steps: eval.expected_steps,
+                }],
+                simulations: 1,
+                elapsed_ms: elapsed_us / 1000,
+                in_deterministic_kill_zone: false,
+                engine_used: ExpertSolverEngine::RlPuct,
+                elapsed_us,
+                win_prob: if target_q > 0 {
+                    eval.max_quality_prob
+                } else {
+                    eval.completion_prob
+                },
+                predicted_completion_prob: eval.completion_prob,
+                predicted_max_quality_prob: eval.max_quality_prob,
+                expected_remaining_steps: eval.expected_steps,
+                effective_speed_pref: u_eff,
+                effective_lambda: lambda_eff,
+                auto_stance_label: stance_label,
+            };
+        }
+
+        // 2. 多线程根并行纯神经 Chance-Node PUCT 搜索（叶节点纯神经网络评估，无启发式 rollout）
+        let effective_budget_ms = self.config.budget_ms.max(20);
+        let deadline = start + Duration::from_millis(effective_budget_ms);
+        let num_threads = self.config.num_threads.clamp(1, 4);
+
+        let mut merged: HashMap<ExpertAction, RlRootActionStats> = HashMap::new();
+        let mut total_sims = 0u64;
+        let mut root_val_sum = 0.0f64;
+        let mut root_comp_sum = 0.0f64;
+        let mut root_mq_sum = 0.0f64;
+        let mut root_steps_sum = 0.0f64;
+        let mut root_visits_total = 0u64;
+
+        if num_threads == 1 {
+            let res = run_rl_puct_worker_with_speed(
+                *state,
+                spec,
+                neural.as_ref(),
+                &self.config,
+                u_eff,
+                lambda_eff,
+                deadline,
+                self.config.seed,
+            );
+            total_sims = res.sims;
+            root_visits_total = res.root_visits;
+            root_val_sum = res.root_value_sum;
+            root_comp_sum = res.root_completed_sum;
+            root_mq_sum = res.root_max_qual_sum;
+            root_steps_sum = res.root_steps_sum;
+            for (act, st) in res.edge_stats {
+                merged.insert(act, st);
+            }
+        } else {
+            thread::scope(|s| {
+                let mut handles = Vec::with_capacity(num_threads);
+                for tid in 0..num_threads {
+                    let net = Arc::clone(neural);
+                    let cfg = self.config.clone();
+                    let root_state = *state;
+                    let seed = cfg
+                        .seed
+                        .wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    handles.push(s.spawn(move || {
+                        run_rl_puct_worker_with_speed(
+                            root_state,
+                            spec,
+                            net.as_ref(),
+                            &cfg,
+                            u_eff,
+                            lambda_eff,
+                            deadline,
+                            seed,
+                        )
+                    }));
+                }
+                for h in handles {
+                    if let Ok(res) = h.join() {
+                        total_sims += res.sims;
+                        root_visits_total += res.root_visits;
+                        root_val_sum += res.root_value_sum;
+                        root_comp_sum += res.root_completed_sum;
+                        root_mq_sum += res.root_max_qual_sum;
+                        root_steps_sum += res.root_steps_sum;
+                        for (act, st) in res.edge_stats {
+                            let entry = merged.entry(act).or_default();
+                            entry.visits += st.visits;
+                            entry.prior = st.prior;
+                            entry.value_sum += st.value_sum;
+                            entry.undisc_sum += st.undisc_sum;
+                            entry.undisc_raw_sum += st.undisc_raw_sum;
+                            entry.steps_sum += st.steps_sum;
+                            entry.terminal_steps_sum += st.terminal_steps_sum;
+                            entry.terminal_samples += st.terminal_samples;
+                            entry.completed_sum += st.completed_sum;
+                            entry.max_qual_sum += st.max_qual_sum;
+                        }
+                    }
+                }
+            });
+        }
+
+        // 3. 根节点硬安全线护栏排序：计算安全候选动作最优胜率 u_best，防止为省步把自己贪进逆风
+        struct RootCandidate {
+            lethal_or_gamble: bool,
+            in_primary_band: bool,
+            objective_score: f64,
+            q_win: f64,
+            rec: ActionRecommendation,
+        }
+
+        let max_safe_visits = merged
+            .iter()
+            .filter(|&(&act, _)| !is_rl_guarded_hazard(state, spec, act, has_recovery))
+            .map(|(_, st)| st.visits)
+            .max()
+            .unwrap_or(0);
+        // 仅允许充分探索的候选（至少达到最大访问量的 25%）参与 u_best 与主安全带，
+        // 彻底杜绝 2~3 次随机样本的噪声虚高劫持 Top-1。
+        let min_trusted_visits = (max_safe_visits / 4).max(1);
+
+        let u_best: f64 = merged
+            .iter()
+            .filter(|&(&act, st)| {
+                st.visits >= min_trusted_visits
+                    && !is_rl_guarded_hazard(state, spec, act, has_recovery)
+            })
+            .map(|(_, st)| {
+                let v = st.visits.max(1) as f64;
+                if is_conditioned_v5 {
+                    (st.value_sum / v).clamp(0.0, 1.0)
+                } else {
+                    (st.undisc_raw_sum / v).clamp(0.0, 1.0)
+                }
+            })
+            .fold(0.0f64, f64::max);
+
+        let safety_floor = f64::from(root_safety_floor(u_best as f32));
+        let is_auto_mode = self.config.speed_preference.is_auto();
+        let is_universal_v2 = neural.model().is_universal_v2();
+        let legacy_disc_w = if is_universal_v2 {
+            f64::from(0.15 + 0.85 * u_eff)
+        } else if is_auto_mode {
+            1.0
+        } else {
+            f64::from(0.50 + 0.50 * u_eff)
+        };
+
+        let mut recs: Vec<RootCandidate> = merged
+            .into_iter()
+            .filter(|(_, st)| st.visits > 0 || st.prior > 0.0)
+            .map(|(action, st)| {
+                let v = st.visits.max(1) as f64;
+                let mean_val = if st.visits > 0 {
+                    (st.value_sum / v).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let completion_prob = if st.visits > 0 {
+                    (st.completed_sum / v).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let max_quality_prob = if st.visits > 0 {
+                    (st.max_qual_sum / v).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let q_win = if st.visits > 0 {
+                    if is_conditioned_v5 {
+                        mean_val
+                    } else {
+                        (st.undisc_raw_sum / v).clamp(0.0, 1.0)
+                    }
+                } else {
+                    0.0
+                };
+                let objective_score = if st.visits > 0 {
+                    if is_conditioned_v5 {
+                        let q_steps = st.steps_sum / v;
+                        mean_val - f64::from(lambda_eff) * q_steps
+                    } else {
+                        let q_undisc = st.undisc_sum / v;
+                        let q_disc = st.value_sum / v;
+                        (1.0 - legacy_disc_w) * q_undisc + legacy_disc_w * q_disc
+                    }
+                } else {
+                    f64::NEG_INFINITY
+                };
+                let expected_remaining_steps = if st.visits > 0 && is_conditioned_v5 {
+                    Some((st.steps_sum / v).max(0.0) as f32)
+                } else if st.visits > 0 && st.terminal_samples >= (st.visits / 3).max(2) {
+                    Some((st.terminal_steps_sum / st.terminal_samples as f64).max(0.0) as f32)
+                } else {
+                    None
+                };
+
+                let lethal_or_gamble = is_rl_guarded_hazard(state, spec, action, has_recovery);
+                let in_primary_band = if lethal_or_gamble || st.visits < min_trusted_visits {
+                    false
+                } else if is_auto_mode {
+                    q_win >= safety_floor - 1e-6
+                } else {
+                    true
+                };
+                let (delta_cp, delta_dur) = expected_immediate_deltas(state, spec, action);
+                let expected_quality = estimate_expected_quality_from_rl(
+                    state,
+                    spec,
+                    mean_val as f32,
+                    max_quality_prob,
+                );
+                RootCandidate {
+                    lethal_or_gamble,
+                    in_primary_band,
+                    objective_score,
+                    q_win,
+                    rec: ActionRecommendation {
+                        action,
+                        name_cn: action.name_cn().to_string(),
+                        expected_quality,
+                        max_quality_prob,
+                        completion_prob,
+                        visits: st.visits,
+                        delta_cp,
+                        delta_durability: delta_dur,
+                        strategy_tag: classify_strategy_tag_with_ctx(
+                            state,
+                            spec,
+                            action,
+                            safe_continuation,
+                        )
+                        .to_string(),
+                        policy_prior: Some(st.prior),
+                        expected_remaining_steps,
+                    },
+                }
+            })
+            .collect();
+
+        recs.sort_by(|a, b| {
+            a.lethal_or_gamble
+                .cmp(&b.lethal_or_gamble)
+                .then_with(|| b.in_primary_band.cmp(&a.in_primary_band))
+                .then_with(|| {
+                    if is_universal_v2 {
+                        b.objective_score
+                            .total_cmp(&a.objective_score)
+                            .then_with(|| b.rec.visits.cmp(&a.rec.visits))
+                    } else {
+                        b.rec
+                            .visits
+                            .cmp(&a.rec.visits)
+                            .then_with(|| b.objective_score.total_cmp(&a.objective_score))
+                    }
+                })
+                .then_with(|| b.q_win.total_cmp(&a.q_win))
+                .then_with(|| {
+                    b.rec
+                        .policy_prior
+                        .unwrap_or(0.0)
+                        .total_cmp(&a.rec.policy_prior.unwrap_or(0.0))
+                })
+        });
+
+        let final_recs: Vec<ActionRecommendation> = recs
+            .into_iter()
+            .take(self.config.top_k.max(1))
+            .map(|c| c.rec)
+            .collect();
+
+        if final_recs.is_empty() {
+            return self.solve_pure_rl(state, spec, neural.as_ref());
+        }
+
+        let rv = root_visits_total.max(1) as f64;
+        let root_comp = (root_comp_sum / rv).clamp(0.0, 1.0) as f32;
+        let root_mq = (root_mq_sum / rv).clamp(0.0, 1.0) as f32;
+        let root_val = (root_val_sum / rv).clamp(0.0, 1.0) as f32;
+        let top1_visits = final_recs[0].visits;
+        let top1_comp = final_recs[0].completion_prob;
+        let top1_mq = final_recs[0].max_quality_prob;
+        let win_prob = if target_q > 0 {
+            if top1_visits > 0 {
+                top1_mq
+            } else {
+                root_mq.max(root_val)
+            }
+        } else if top1_visits > 0 {
+            top1_comp
+        } else {
+            root_comp
+        };
+        let pred_comp = if top1_visits > 0 {
+            top1_comp
+        } else {
+            root_comp
+        };
+        let pred_mq = if top1_visits > 0 { top1_mq } else { root_mq };
+        let expected_remaining_steps = final_recs[0]
+            .expected_remaining_steps
+            .or_else(|| is_conditioned_v5.then_some((root_steps_sum / rv).max(0.0) as f32));
+        let elapsed_us = start.elapsed().as_micros() as u64;
+
+        ExpertSolveOutput {
+            recommendations: final_recs,
+            simulations: total_sims,
+            elapsed_ms: elapsed_us / 1000,
+            in_deterministic_kill_zone: false,
+            engine_used: ExpertSolverEngine::RlPuct,
+            elapsed_us,
+            win_prob,
+            predicted_completion_prob: pred_comp,
+            predicted_max_quality_prob: pred_mq,
+            expected_remaining_steps,
+            effective_speed_pref: u_eff,
+            effective_lambda: lambda_eff,
+            auto_stance_label: stance_label,
+        }
+    }
+
+    /// 模式 3：原有启发式 Expecti-MCTS 求解器
+    fn solve_heuristic_mcts(
+        &self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+    ) -> ExpertSolveOutput {
+        let start = Instant::now();
+        let legal = ExpertSim::legal_actions(state, spec);
+        if legal.is_empty() {
+            let elapsed_us = start.elapsed().as_micros() as u64;
+            let completed = state.is_completed(spec);
+            let term_win = terminal_winrate(state, spec).unwrap_or(0.0);
+            let (u_eff, lambda_eff, stance_label) =
+                resolve_effective_speed_schedule(self.config.speed_preference, term_win);
+            return ExpertSolveOutput {
+                recommendations: Vec::new(),
+                simulations: 0,
+                elapsed_ms: elapsed_us / 1000,
+                in_deterministic_kill_zone: false,
+                engine_used: ExpertSolverEngine::HeuristicMcts,
+                elapsed_us,
+                win_prob: term_win,
+                predicted_completion_prob: if completed { 1.0 } else { 0.0 },
+                predicted_max_quality_prob: term_win,
+                expected_remaining_steps: completed.then_some(0.0),
+                effective_speed_pref: u_eff,
+                effective_lambda: lambda_eff,
+                auto_stance_label: stance_label,
+            };
+        }
+
+        // 1. 先跑极速确定性斩杀检测器
+        let kill_hit = detect_deterministic_kill_zone(state, spec);
+        let in_kill_zone = kill_hit.is_some();
+
+        // 若已在斩杀线内，用较短时间预算（最多 60ms）补充 Top-2/3 备选对比，减少延迟
+        let effective_budget_ms = if in_kill_zone {
+            self.config.budget_ms.min(60)
+        } else {
+            self.config.budget_ms.max(25)
+        };
+        let deadline = start + Duration::from_millis(effective_budget_ms);
+
+        let num_threads = self.config.num_threads.clamp(1, 8);
+        let mut merged: HashMap<ExpertAction, RootActionStats> = HashMap::new();
+        let mut total_sims = 0u64;
+
+        thread::scope(|s| {
+            let mut handles = Vec::with_capacity(num_threads);
+            for tid in 0..num_threads {
+                let eval = Arc::clone(&self.evaluator);
+                let cfg = self.config.clone();
+                let root_state = *state;
+                let seed = cfg
+                    .seed
+                    .wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                handles.push(s.spawn(move || {
+                    run_mcts_worker(root_state, spec, eval.as_ref(), &cfg, deadline, seed)
+                }));
+            }
+
+            for h in handles {
+                if let Ok((sims, worker_stats)) = h.join() {
+                    total_sims += sims;
+                    for (act, st) in worker_stats {
+                        let entry = merged.entry(act).or_default();
+                        entry.visits += st.visits;
+                        entry.value_sum += st.value_sum;
+                        entry.quality_sum += st.quality_sum;
+                        entry.completed_sum += st.completed_sum;
+                        entry.max_qual_sum += st.max_qual_sum;
+                    }
+                }
+            }
+        });
+
+        let safe_continuation = has_safe_quality_continuation(state, spec);
+        let has_recovery = has_safe_durability_recovery(state, spec);
+        let mut recs: Vec<(bool, bool, f64, ActionRecommendation)> = legal
+            .iter()
+            .filter_map(|&action| {
+                let st = merged.get(&action).copied().unwrap_or_default();
+                let is_kill_act = kill_hit.is_some_and(|(a, _)| a == action);
+                if st.visits == 0 && !is_kill_act {
+                    return None;
+                }
+                let v = st.visits.max(1) as f64;
+                let (delta_cp, delta_dur) = expected_immediate_deltas(state, spec, action);
+                let p_gain = ExpertSim::progress_gain(state, spec, action);
+                let q_gain = ExpertSim::quality_gain(state, spec, action);
+                let det_finish = ExpertSim::success_rate(state, action) >= 100
+                    && p_gain > 0
+                    && state.progress.saturating_add(p_gain) >= spec.max_progress;
+                let premature = safe_continuation
+                    && det_finish
+                    && state.quality.saturating_add(q_gain) < spec.max_quality;
+                let broken_or_gamble = is_instant_break(state, spec, action)
+                    || is_rng_lethal_gamble(state, spec, action)
+                    || (has_recovery && is_unsafe_low_dur_gamble(state, spec, action))
+                    || is_redundant_buff_refresh(state, action);
+
+                let expected_quality = if is_kill_act {
+                    spec.max_quality
+                } else {
+                    (st.quality_sum / v)
+                        .round()
+                        .clamp(0.0, spec.max_quality as f64) as u32
+                };
+                let max_quality_prob = if is_kill_act {
+                    1.0
+                } else {
+                    (st.max_qual_sum / v).clamp(0.0, 1.0) as f32
+                };
+                let completion_prob = if is_kill_act {
+                    1.0
+                } else {
+                    (st.completed_sum / v).clamp(0.0, 1.0) as f32
+                };
+                let mean_value = if is_kill_act { 1.0 } else { st.value_sum / v };
+                let tag = if is_kill_act {
+                    "斩杀收尾"
+                } else {
+                    classify_strategy_tag_with_ctx(state, spec, action, safe_continuation)
+                };
+
+                Some((
+                    premature || broken_or_gamble,
+                    is_kill_act,
+                    mean_value,
+                    ActionRecommendation {
+                        action,
+                        name_cn: action.name_cn().to_string(),
+                        expected_quality,
+                        max_quality_prob,
+                        completion_prob,
+                        visits: st.visits,
+                        delta_cp,
+                        delta_durability: delta_dur,
+                        strategy_tag: tag.to_string(),
+                        policy_prior: None,
+                        expected_remaining_steps: is_kill_act
+                            .then(|| kill_hit.map(|(_, s)| s as f32))
+                            .flatten(),
+                    },
+                ))
+            })
+            .collect();
+
+        // 排序：
+        // 1. 确定性满品斩杀动作稳居 Top-1；
+        // 2. 禁止「过早低品完工 / 即刻炸炉」排在安全可行动作之前（绝不进入 Top-1）；
+        // 3. 按访问次数与平均价值综合排序。
+        recs.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| b.3.visits.cmp(&a.3.visits))
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| b.3.expected_quality.cmp(&a.3.expected_quality))
+        });
+
+        let mut final_recs: Vec<ActionRecommendation> = recs
+            .into_iter()
+            .take(self.config.top_k.max(1))
+            .map(|(_, _, _, r)| r)
+            .collect();
+
+        // 兜底：极端短预算时若 recs 为空，至少按先验返回 Top-K 合法动作
+        if final_recs.is_empty() {
+            let mut pv = self.evaluator.evaluate(state, spec, &legal);
+            pv.priors.sort_by(|a, b| {
+                let a_bad = is_premature_completion(state, spec, a.0)
+                    || is_instant_break(state, spec, a.0)
+                    || is_unsafe_low_dur_gamble(state, spec, a.0)
+                    || is_redundant_buff_refresh(state, a.0);
+                let b_bad = is_premature_completion(state, spec, b.0)
+                    || is_instant_break(state, spec, b.0)
+                    || is_unsafe_low_dur_gamble(state, spec, b.0)
+                    || is_redundant_buff_refresh(state, b.0);
+                a_bad.cmp(&b_bad).then_with(|| b.1.total_cmp(&a.1))
+            });
+            for (act, _) in pv.priors.into_iter().take(self.config.top_k.max(1)) {
+                let (delta_cp, delta_dur) = expected_immediate_deltas(state, spec, act);
+                final_recs.push(ActionRecommendation {
+                    action: act,
+                    name_cn: act.name_cn().to_string(),
+                    expected_quality: state.quality,
+                    max_quality_prob: 0.0,
+                    completion_prob: 0.5,
+                    visits: 0,
+                    delta_cp,
+                    delta_durability: delta_dur,
+                    strategy_tag: classify_strategy_tag_with_ctx(
+                        state,
+                        spec,
+                        act,
+                        safe_continuation,
+                    )
+                    .to_string(),
+                    policy_prior: None,
+                    expected_remaining_steps: None,
+                });
+            }
+        }
+
+        let elapsed_us = start.elapsed().as_micros() as u64;
+        let target_q = effective_target_quality(spec);
+        let (win_prob, pred_comp, pred_mq) = if in_kill_zone {
+            (1.0, 1.0, 1.0)
+        } else if let Some(top1) = final_recs.first() {
+            let wp = if target_q > 0 {
+                if top1.max_quality_prob >= 0.01 {
+                    top1.max_quality_prob
+                } else {
+                    (top1.expected_quality as f32 / target_q as f32).clamp(0.0, 1.0)
+                        * top1.completion_prob
+                }
+            } else {
+                top1.completion_prob
+            };
+            (
+                wp.clamp(0.0, 1.0),
+                top1.completion_prob,
+                top1.max_quality_prob,
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let (u_eff, lambda_eff, stance_label) =
+            resolve_effective_speed_schedule(self.config.speed_preference, win_prob);
+
+        ExpertSolveOutput {
+            recommendations: final_recs,
+            simulations: total_sims,
+            elapsed_ms: elapsed_us / 1000,
+            in_deterministic_kill_zone: in_kill_zone,
+            engine_used: ExpertSolverEngine::HeuristicMcts,
+            elapsed_us,
+            win_prob,
+            predicted_completion_prob: pred_comp,
+            predicted_max_quality_prob: pred_mq,
+            expected_remaining_steps: kill_hit.map(|(_, s)| s as f32),
+            effective_speed_pref: u_eff,
+            effective_lambda: lambda_eff,
+            auto_stance_label: stance_label,
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+// 纯神经 Chance-Node PUCT 搜索核心（叶节点纯 MlpPolicyValueEvaluator）
+// ═══════════════════════════════════════════════════════════
+
+/// RL 低耐生存安全护栏判定：拦截即刻炸炉、低耐失败即炸炉与可安全修耐时的低耐随机赌命动作
+#[inline]
+fn is_rl_guarded_hazard(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    action: ExpertAction,
+    has_recovery: bool,
+) -> bool {
+    is_instant_break(state, spec, action)
+        || is_rng_lethal_gamble(state, spec, action)
+        || (has_recovery && is_unsafe_low_dur_gamble(state, spec, action))
+}
+
+/// 由 RL 价值头 `V(s)` 与满品率反推用于 UI/HUD 展示的期望终局品质
+#[inline]
+fn estimate_expected_quality_from_rl(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    value: f32,
+    max_quality_prob: f32,
+) -> u32 {
+    let target_q = effective_target_quality(spec);
+    if target_q == 0 {
+        return state.quality.min(spec.max_quality);
+    }
+    // RL 奖励曲线为 `0.02 + 0.68 * q^3 + 0.30 * I[q>=q_target]`
+    let q_frac = if max_quality_prob >= 0.995 {
+        1.0
+    } else {
+        let non_hit_v = (value - 0.30 * max_quality_prob - 0.02).max(0.0) / 0.68;
+        let q_non_hit = non_hit_v.clamp(0.0, 1.0).cbrt();
+        (max_quality_prob + (1.0 - max_quality_prob) * q_non_hit).clamp(0.0, 1.0)
+    };
+    let est = (target_q as f32 * q_frac).round() as u32;
+    est.clamp(state.quality.min(spec.max_quality), spec.max_quality)
+}
+
+#[inline]
+fn resolve_effective_speed_schedule(mode: SpeedPreferenceMode, p_cur: f32) -> (f32, f32, String) {
+    let u_eff = match mode.normalized() {
+        SpeedPreferenceMode::Auto => compute_auto_speed_pref(p_cur),
+        SpeedPreferenceMode::Manual(u) => u,
+    };
+    let lambda = speed_pref_to_lambda(u_eff);
+    let label = mode.stance_label_cn(u_eff).to_string();
+    (u_eff, lambda, label)
+}
+
+#[inline]
+fn is_graded_or_hq_recipe(spec: &ExpertRecipeSpec) -> bool {
+    let tiers = spec.effective_quality_tiers();
+    let weights = spec.effective_utility_weights();
+    if weights.w_hq > 1e-5 {
+        return true;
+    }
+    let pos_tiers = weights.w_tiers.iter().filter(|&&w| w > 1e-5).count();
+    pos_tiers >= 2 || (tiers[2] > 0 && tiers[0] < tiers[2])
+}
+
+#[inline]
+fn legacy_undiscounted_leaf_value_with_ctx(
+    eval_ctx: &RlStaticEvalContext,
+    value: f32,
+    completed: f32,
+    max_qual: f32,
+) -> f32 {
+    if eval_ctx.goal_q == 0 {
+        completed
+    } else if !eval_ctx.is_universal_v2 {
+        // 旧版 EXPV v1 的主价值头带有连续 q^3 梯度，混合保留避免中盘停滞
+        (0.60 * max_qual + 0.40 * value).clamp(0.0, 1.0)
+    } else if eval_ctx.is_graded_or_hq {
+        // 对常规 HQ 与多档收藏适当混合连续/多档效用与满品概率，保留银/铜档保底意识
+        (0.5 * max_qual + 0.5 * value).clamp(0.0, 1.0)
+    } else {
+        // 对硬门槛/满品目标优先用不打折满品概率 P_full 回传
+        max_qual
+    }
+}
+
+/// 单次 RL-PUCT 搜索入口一次性预计算的静态特征与终局评估上下文，消除叶节点重复计算。
+struct RlStaticEvalContext {
+    feat_ctx: StaticFeatureContext,
+    quality_tiers: [u32; 3],
+    weights: UtilityWeights,
+    goal_q: u32,
+    is_graded_or_hq: bool,
+    is_universal_v2: bool,
+    is_conditioned_v5: bool,
+    model_num_actions: usize,
+}
+
+impl RlStaticEvalContext {
+    #[inline]
+    fn new(spec: &ExpertRecipeSpec, neural: &MlpPolicyValueEvaluator, u_eff: f32) -> Self {
+        let quality_tiers = spec.effective_quality_tiers();
+        let weights = spec.effective_utility_weights();
+        let goal_q = weights.effective_max_quality_goal(spec, quality_tiers);
+        let feat_ctx = StaticFeatureContext::new(spec, quality_tiers, weights, u_eff);
+        let model = neural.model();
+        Self {
+            feat_ctx,
+            quality_tiers,
+            weights,
+            goal_q,
+            is_graded_or_hq: is_graded_or_hq_recipe(spec),
+            is_universal_v2: model.is_universal_v2(),
+            is_conditioned_v5: model.is_conditioned_v5(),
+            model_num_actions: model.num_actions(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct RlRootActionStats {
+    visits: u64,
+    prior: f32,
+    log_prob: f32,
+    value_sum: f64,
+    undisc_sum: f64,
+    undisc_raw_sum: f64,
+    steps_sum: f64,
+    terminal_steps_sum: f64,
+    terminal_samples: u64,
+    completed_sum: f64,
+    max_qual_sum: f64,
+}
+
+struct RlPuctWorkerResult {
+    sims: u64,
+    root_visits: u64,
+    root_value_sum: f64,
+    root_completed_sum: f64,
+    root_max_qual_sum: f64,
+    root_steps_sum: f64,
+    root_v_pi: f32,
+    edge_stats: Vec<(ExpertAction, RlRootActionStats)>,
+}
+
+const NO_RL_CHILD: u32 = u32::MAX;
+
+struct RlActionEdge {
+    action: ExpertAction,
+    prior: f32,
+    log_prob: f32,
+    visits: u32,
+    value_sum: f32,
+    undisc_sum: f32,
+    undisc_raw_sum: f32,
+    steps_sum: f32,
+    terminal_steps_sum: f32,
+    terminal_samples: u32,
+    completed_sum: f32,
+    max_qual_sum: f32,
+    first_child: u32,
+}
+
+struct RlChildSlot {
+    state: ExpertState,
+    node_idx: u32,
+    next_sibling: u32,
+}
+
+struct RlDecisionNode {
+    state: ExpertState,
+    visits: u32,
+    value_sum: f32,
+    undisc_sum: f32,
+    steps_sum: f32,
+    completed_sum: f32,
+    max_qual_sum: f32,
+    nn_value: f32,
+    nn_undisc_raw: f32,
+    nn_completed: f32,
+    nn_max_qual: f32,
+    nn_expected_steps: Option<f32>,
+    edge_start: u32,
+    edge_len: u8,
+}
+
+/// 平坦复用的 RL-PUCT 搜索树 Arena：所有节点、边、概率分支与回溯路径均平铺于连续 `Vec` 中，
+/// 每次搜索仅 `clear()` 复用容量，消除逐节点与逐边的堆分配碎片。
+struct RlPuctArena {
+    nodes: Vec<RlDecisionNode>,
+    edges: Vec<RlActionEdge>,
+    children: Vec<RlChildSlot>,
+    path: Vec<(u32, u32, f32, f32)>,
+}
+
+impl RlPuctArena {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::with_capacity(2048),
+            edges: Vec::with_capacity(16_384),
+            children: Vec::with_capacity(2048),
+            path: Vec::with_capacity(64),
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self, init_cap: usize, max_depth: usize) {
+        self.nodes.clear();
+        self.edges.clear();
+        self.children.clear();
+        self.path.clear();
+        if self.nodes.capacity() < init_cap {
+            self.nodes.reserve(init_cap - self.nodes.capacity());
+        }
+        let edge_cap = init_cap.saturating_mul(8);
+        if self.edges.capacity() < edge_cap {
+            self.edges.reserve(edge_cap - self.edges.capacity());
+        }
+        if self.children.capacity() < init_cap {
+            self.children.reserve(init_cap - self.children.capacity());
+        }
+        if self.path.capacity() < max_depth + 2 {
+            self.path.reserve(max_depth + 2 - self.path.capacity());
+        }
+    }
+}
+
+thread_local! {
+    static RL_PUCT_ARENA: RefCell<RlPuctArena> = RefCell::new(RlPuctArena::new());
+}
+
+#[derive(Clone, Copy)]
+struct RlLeafEval {
+    value: f32,
+    undisc_raw: f32,
+    completed: f32,
+    max_qual: f32,
+    expected_steps: Option<f32>,
+    is_terminal: bool,
+}
+
+/// 零堆分配栈上合法动作枚举 + 低耐生存护栏过滤：
+/// 若存在安全动作则剪除即刻炸炉与低耐赌命分支，否则完整保留合法动作。
+#[inline]
+fn legal_safe_actions_stack(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+) -> (
+    [ExpertAction; RL_NUM_ACTIONS],
+    usize,
+    [bool; RL_NUM_ACTIONS],
+) {
+    let has_recovery = has_safe_durability_recovery(state, spec);
+    let mut all_legal = [ExpertAction::MuscleMemory; RL_NUM_ACTIONS];
+    let mut all_len = 0usize;
+    let mut all_mask = [false; RL_NUM_ACTIONS];
+
+    let mut safe_legal = [ExpertAction::MuscleMemory; RL_NUM_ACTIONS];
+    let mut safe_len = 0usize;
+    let mut safe_mask = [false; RL_NUM_ACTIONS];
+
+    for (i, &act) in ExpertAction::ALL.iter().enumerate() {
+        if ExpertSim::is_legal(state, spec, act) {
+            all_legal[all_len] = act;
+            all_len += 1;
+            all_mask[i] = true;
+            if !is_rl_guarded_hazard(state, spec, act, has_recovery) {
+                safe_legal[safe_len] = act;
+                safe_len += 1;
+                safe_mask[i] = true;
+            }
+        }
+    }
+
+    if safe_len > 0 {
+        (safe_legal, safe_len, safe_mask)
+    } else {
+        (all_legal, all_len, all_mask)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_rl_node(
+    state: ExpertState,
+    spec: &ExpertRecipeSpec,
+    eval_ctx: &RlStaticEvalContext,
+    neural: &MlpPolicyValueEvaluator,
+    max_actions: usize,
+    prior_temp: f32,
+    arena: &mut RlPuctArena,
+) -> (usize, RlLeafEval) {
+    let (candidates, cand_len, mask) = legal_safe_actions_stack(&state, spec);
+    if cand_len == 0 {
+        let idx = arena.nodes.len();
+        arena.nodes.push(RlDecisionNode {
+            state,
+            visits: 0,
+            value_sum: 0.0,
+            undisc_sum: 0.0,
+            steps_sum: 0.0,
+            completed_sum: 0.0,
+            max_qual_sum: 0.0,
+            nn_value: 0.0,
+            nn_undisc_raw: 0.0,
+            nn_completed: 0.0,
+            nn_max_qual: 0.0,
+            nn_expected_steps: Some(0.0),
+            edge_start: arena.edges.len() as u32,
+            edge_len: 0,
+        });
+        return (
+            idx,
+            RlLeafEval {
+                value: 0.0,
+                undisc_raw: 0.0,
+                completed: 0.0,
+                max_qual: 0.0,
+                expected_steps: Some(0.0),
+                is_terminal: true,
+            },
+        );
+    }
+
+    let features = eval_ctx.feat_ctx.encode(&state);
+    let (mut logits, vp) = neural.model().forward_infer_full(&features);
+    if (prior_temp - 1.0).abs() > 1e-4 && prior_temp > 0.05 {
+        let inv_t = 1.0 / prior_temp;
+        for l in &mut logits[..eval_ctx.model_num_actions] {
+            *l *= inv_t;
+        }
+    }
+    let (mut probs, mut log_probs) = masked_log_softmax(&logits, &mask);
+    // 兼容 34 动作旧权重（EXPV v1/v2/v3）：当本炉拥有宇宙稳手充能且未激活时，为动作 34 注入合理先验以便搜索充分评估
+    let steady_idx = action_index(ExpertAction::StellarSteadyHand);
+    if eval_ctx.model_num_actions <= steady_idx
+        && mask[steady_idx]
+        && state.steady_hand_charges > 0
+        && state.steady_hand_left == 0
+    {
+        let fallback_prior = if state.step == 1 {
+            0.03f32
+        } else if state.condition == CraftCondition::Primed {
+            0.22f32
+        } else {
+            0.14f32
+        };
+        let scale = 1.0 - fallback_prior;
+        for (i, p) in probs.iter_mut().enumerate() {
+            if i != steady_idx {
+                *p *= scale;
+            }
+        }
+        probs[steady_idx] = fallback_prior;
+        for i in 0..RL_NUM_ACTIONS {
+            if mask[i] {
+                log_probs[i] = probs[i].max(1e-12).ln();
+            }
+        }
+    }
+    let val = vp.value.clamp(0.0, 1.0);
+    let comp = vp.p_complete.clamp(0.0, 1.0);
+    let mq = vp.p_full_quality.clamp(0.0, 1.0);
+    let undisc_raw = if eval_ctx.is_conditioned_v5 {
+        val
+    } else {
+        legacy_undiscounted_leaf_value_with_ctx(eval_ctx, val, comp, mq)
+    };
+    let eval = RlLeafEval {
+        value: val,
+        undisc_raw,
+        completed: comp,
+        max_qual: mq,
+        expected_steps: vp.expected_steps,
+        is_terminal: false,
+    };
+
+    let edge_start = arena.edges.len() as u32;
+    let edge_len = if cand_len > max_actions {
+        let mut ranked = [(ExpertAction::MuscleMemory, 0.0f32, f32::NEG_INFINITY); RL_NUM_ACTIONS];
+        for i in 0..cand_len {
+            let act = candidates[i];
+            let ai = action_index(act);
+            ranked[i] = (act, probs[ai], log_probs[ai]);
+        }
+        ranked[..cand_len].sort_by(|a, b| b.1.total_cmp(&a.1));
+        let keep = max_actions;
+        let mut sum_p = 0.0f32;
+        for &(_, p, _) in &ranked[..keep] {
+            sum_p += p;
+        }
+        let (inv_sum, log_norm) = if sum_p > 1e-6 {
+            (1.0 / sum_p, sum_p.ln())
+        } else {
+            (1.0, 0.0)
+        };
+        for &(act, p, lp) in &ranked[..keep] {
+            arena.edges.push(RlActionEdge {
+                action: act,
+                prior: p * inv_sum,
+                log_prob: lp - log_norm,
+                visits: 0,
+                value_sum: 0.0,
+                undisc_sum: 0.0,
+                undisc_raw_sum: 0.0,
+                steps_sum: 0.0,
+                terminal_steps_sum: 0.0,
+                terminal_samples: 0,
+                completed_sum: 0.0,
+                max_qual_sum: 0.0,
+                first_child: NO_RL_CHILD,
+            });
+        }
+        keep
+    } else {
+        for &act in &candidates[..cand_len] {
+            let ai = action_index(act);
+            arena.edges.push(RlActionEdge {
+                action: act,
+                prior: probs[ai],
+                log_prob: log_probs[ai],
+                visits: 0,
+                value_sum: 0.0,
+                undisc_sum: 0.0,
+                undisc_raw_sum: 0.0,
+                steps_sum: 0.0,
+                terminal_steps_sum: 0.0,
+                terminal_samples: 0,
+                completed_sum: 0.0,
+                max_qual_sum: 0.0,
+                first_child: NO_RL_CHILD,
+            });
+        }
+        cand_len
+    };
+
+    let idx = arena.nodes.len();
+    arena.nodes.push(RlDecisionNode {
+        state,
+        visits: 0,
+        value_sum: 0.0,
+        undisc_sum: 0.0,
+        steps_sum: 0.0,
+        completed_sum: 0.0,
+        max_qual_sum: 0.0,
+        nn_value: eval.value,
+        nn_undisc_raw: eval.undisc_raw,
+        nn_completed: eval.completed,
+        nn_max_qual: eval.max_qual,
+        nn_expected_steps: eval.expected_steps,
+        edge_start,
+        edge_len: edge_len as u8,
+    });
+    (idx, eval)
+}
+
+#[inline]
+fn rl_terminal_eval(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    eval_ctx: &RlStaticEvalContext,
+) -> RlLeafEval {
+    if state.is_completed(spec) {
+        let value = if eval_ctx.is_universal_v2 {
+            unified_terminal_reward(state, spec, eval_ctx.quality_tiers, eval_ctx.weights)
+        } else {
+            rl_terminal_reward(state, spec)
+        };
+        let max_qual = if state.quality >= eval_ctx.goal_q {
+            1.0
+        } else {
+            0.0
+        };
+        let undisc_raw = if eval_ctx.is_conditioned_v5 {
+            value
+        } else {
+            legacy_undiscounted_leaf_value_with_ctx(eval_ctx, value, 1.0, max_qual)
+        };
+        RlLeafEval {
+            value,
+            undisc_raw,
+            completed: 1.0,
+            max_qual,
+            expected_steps: Some(0.0),
+            is_terminal: true,
+        }
+    } else {
+        RlLeafEval {
+            value: 0.0,
+            undisc_raw: 0.0,
+            completed: 0.0,
+            max_qual: 0.0,
+            expected_steps: Some(0.0),
+            is_terminal: true,
+        }
+    }
+}
+
+#[inline]
+fn effective_rl_discount_gamma_for_model(cfg: &ExpertSolverConfig, model_version: u32) -> f32 {
+    let default_gamma = if model_version >= WEIGHTS_FORMAT_VERSION_V2 {
+        DEFAULT_RL_DISCOUNT_GAMMA_V2
+    } else {
+        DEFAULT_RL_DISCOUNT_GAMMA_V1
+    };
+    if !cfg.rl_discount_gamma.is_finite() {
+        return default_gamma;
+    }
+    if model_version >= WEIGHTS_FORMAT_VERSION_V2
+        && (cfg.rl_discount_gamma - DEFAULT_RL_DISCOUNT_GAMMA).abs() < 1e-6
+    {
+        return DEFAULT_RL_DISCOUNT_GAMMA_V2;
+    }
+    cfg.rl_discount_gamma.clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+#[inline]
+fn effective_rl_discount_gamma(cfg: &ExpertSolverConfig) -> f32 {
+    effective_rl_discount_gamma_for_model(cfg, 1)
+}
+
+/// 单条转移边的 RL-PUCT Bellman 折扣系数：
+/// - 0 工次技能（专心致志/快捷改革/设计变动）不推进工次，不额外折损；
+/// - 直接进入终局的转移立即结算终局奖励 `r_t = R(s_{t+1})`，不额外折损；
+/// - 其余推进工次的非终局转移按 `gamma` 折损。
+#[inline]
+fn rl_step_discount(action: ExpertAction, next_is_terminal: bool, gamma: f32) -> f32 {
+    if next_is_terminal || !action.advances_step() {
+        1.0
+    } else {
+        gamma
+    }
+}
+
+#[cfg(test)]
+fn run_rl_puct_worker(
+    root_state: ExpertState,
+    spec: &ExpertRecipeSpec,
+    neural: &MlpPolicyValueEvaluator,
+    cfg: &ExpertSolverConfig,
+    deadline: Instant,
+    seed: u64,
+) -> RlPuctWorkerResult {
+    let u = cfg.speed_preference.manual_u().unwrap_or(1.0);
+    run_rl_puct_worker_with_speed(
+        root_state,
+        spec,
+        neural,
+        cfg,
+        u,
+        speed_pref_to_lambda(u),
+        deadline,
+        seed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rl_puct_worker_with_speed(
+    root_state: ExpertState,
+    spec: &ExpertRecipeSpec,
+    neural: &MlpPolicyValueEvaluator,
+    cfg: &ExpertSolverConfig,
+    u_eff: f32,
+    lambda_eff: f32,
+    deadline: Instant,
+    seed: u64,
+) -> RlPuctWorkerResult {
+    RL_PUCT_ARENA.with(|cell| {
+        if let Ok(mut arena) = cell.try_borrow_mut() {
+            run_rl_puct_worker_with_arena(
+                &mut arena, root_state, spec, neural, cfg, u_eff, lambda_eff, deadline, seed,
+            )
+        } else {
+            let mut local = RlPuctArena::new();
+            run_rl_puct_worker_with_arena(
+                &mut local, root_state, spec, neural, cfg, u_eff, lambda_eff, deadline, seed,
+            )
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rl_puct_worker_with_arena(
+    arena: &mut RlPuctArena,
+    root_state: ExpertState,
+    spec: &ExpertRecipeSpec,
+    neural: &MlpPolicyValueEvaluator,
+    cfg: &ExpertSolverConfig,
+    u_eff: f32,
+    lambda_eff: f32,
+    deadline: Instant,
+    seed: u64,
+) -> RlPuctWorkerResult {
+    const MAX_ACTIONS_PER_NODE: usize = 12;
+    const MAX_DEPTH: usize = 48;
+    const MAX_NODES: usize = 60_000;
+
+    let eval_ctx = RlStaticEvalContext::new(spec, neural, u_eff);
+    let model_version = neural.model().format_version();
+    let is_universal_v2 = eval_ctx.is_universal_v2;
+    let is_conditioned_v5 = eval_ctx.is_conditioned_v5;
+    let gamma = effective_rl_discount_gamma_for_model(cfg, model_version);
+    // `EXPV v2+` 通用模型搜索参数：
+    // 对 `EXPV v2+` 通用基座启用温和根先验温度（1.15）+ 2% 均匀保底与 FPU=0.08，防止过锐先验饿死备选检查
+    let (fpu_reduction, root_prior_temp, root_prior_floor, eff_c_puct) = if is_universal_v2 {
+        let c = if (cfg.c_puct - 1.25).abs() < 1e-6 {
+            1.35
+        } else {
+            cfg.c_puct
+        };
+        (0.08f32, 1.15f32, 0.02f32, c)
+    } else {
+        (0.10f32, 1.0f32, 0.0f32, cfg.c_puct)
+    };
+    let legacy_disc_w = if is_universal_v2 {
+        0.15 + 0.85 * u_eff
+    } else if cfg.speed_preference.is_auto() {
+        1.0
+    } else {
+        0.50 + 0.50 * u_eff
+    };
+
+    let mut rng = FastRng::new(seed);
+    arena.reset(2048, MAX_DEPTH);
+
+    let (root_idx, root_eval) = expand_rl_node(
+        root_state,
+        spec,
+        &eval_ctx,
+        neural,
+        MAX_ACTIONS_PER_NODE,
+        root_prior_temp,
+        arena,
+    );
+    arena.nodes[root_idx].visits = 1;
+    arena.nodes[root_idx].value_sum = root_eval.value;
+    arena.nodes[root_idx].undisc_sum = root_eval.undisc_raw;
+    arena.nodes[root_idx].steps_sum = root_eval.expected_steps.unwrap_or(0.0);
+    arena.nodes[root_idx].completed_sum = root_eval.completed;
+    arena.nodes[root_idx].max_qual_sum = root_eval.max_qual;
+
+    let root_edge_start = arena.nodes[root_idx].edge_start as usize;
+    let num_root_edges = usize::from(arena.nodes[root_idx].edge_len);
+    if num_root_edges > 1 && root_prior_floor > 0.0 {
+        let floor = root_prior_floor.clamp(0.0, 0.5);
+        let unif = 1.0 / num_root_edges as f32;
+        for edge in &mut arena.edges[root_edge_start..root_edge_start + num_root_edges] {
+            edge.prior = (1.0 - floor) * edge.prior + floor * unif;
+        }
+    }
+
+    let mut sims = 0u64;
+
+    loop {
+        if sims >= 16 && sims.is_multiple_of(16) && Instant::now() >= deadline {
+            break;
+        }
+        if arena.nodes.len() >= MAX_NODES {
+            break;
+        }
+
+        arena.path.clear();
+        let mut cur_idx = root_idx;
+        let leaf = loop {
+            if arena.path.len() >= MAX_DEPTH {
+                let n = &arena.nodes[cur_idx];
+                break RlLeafEval {
+                    value: n.nn_value,
+                    undisc_raw: n.nn_undisc_raw,
+                    completed: n.nn_completed,
+                    max_qual: n.nn_max_qual,
+                    expected_steps: n.nn_expected_steps,
+                    is_terminal: false,
+                };
+            }
+            let cur_state = arena.nodes[cur_idx].state;
+            if cur_state.is_terminal(spec) {
+                break rl_terminal_eval(&cur_state, spec, &eval_ctx);
+            }
+            let edge_start = arena.nodes[cur_idx].edge_start as usize;
+            let edge_len = usize::from(arena.nodes[cur_idx].edge_len);
+            if edge_len == 0 {
+                break RlLeafEval {
+                    value: 0.0,
+                    undisc_raw: 0.0,
+                    completed: 0.0,
+                    max_qual: 0.0,
+                    expected_steps: Some(0.0),
+                    is_terminal: true,
+                };
+            }
+
+            let parent_visits = arena.nodes[cur_idx].visits.max(1) as f32;
+            let parent_q = if is_conditioned_v5 {
+                (arena.nodes[cur_idx].value_sum - lambda_eff * arena.nodes[cur_idx].steps_sum)
+                    / parent_visits
+            } else {
+                ((1.0 - legacy_disc_w) * arena.nodes[cur_idx].undisc_sum
+                    + legacy_disc_w * arena.nodes[cur_idx].value_sum)
+                    / parent_visits
+            };
+            let fpu_q = if is_conditioned_v5 {
+                parent_q - fpu_reduction
+            } else {
+                (parent_q - fpu_reduction).clamp(0.0, 1.0)
+            };
+            let sqrt_n = parent_visits.sqrt();
+
+            let mut best_edge_idx = edge_start;
+            let mut best_score = f32::NEG_INFINITY;
+            for (offset, edge) in arena.edges[edge_start..edge_start + edge_len]
+                .iter()
+                .enumerate()
+            {
+                let q = if edge.visits == 0 {
+                    fpu_q
+                } else if is_conditioned_v5 {
+                    (edge.value_sum - lambda_eff * edge.steps_sum) / edge.visits as f32
+                } else {
+                    ((1.0 - legacy_disc_w) * edge.undisc_sum + legacy_disc_w * edge.value_sum)
+                        / edge.visits as f32
+                };
+                let u = eff_c_puct * edge.prior * sqrt_n / (1.0 + edge.visits as f32);
+                let score = q + u;
+                if score > best_score {
+                    best_score = score;
+                    best_edge_idx = edge_start + offset;
+                }
+            }
+
+            let action = arena.edges[best_edge_idx].action;
+            let next_state = sample_next_state(&cur_state, spec, action, &mut rng);
+            let is_terminal = next_state.is_terminal(spec);
+            let step_discount = rl_step_discount(action, is_terminal, gamma);
+            let step_inc = if action.advances_step() {
+                1.0f32
+            } else {
+                0.0f32
+            };
+            arena.path.push((
+                cur_idx as u32,
+                best_edge_idx as u32,
+                step_discount,
+                step_inc,
+            ));
+
+            if is_terminal {
+                break rl_terminal_eval(&next_state, spec, &eval_ctx);
+            }
+
+            let mut existing = None;
+            let mut slot_idx = arena.edges[best_edge_idx].first_child;
+            while slot_idx != NO_RL_CHILD {
+                let slot = &arena.children[slot_idx as usize];
+                if slot.state == next_state {
+                    existing = Some(slot.node_idx as usize);
+                    break;
+                }
+                slot_idx = slot.next_sibling;
+            }
+
+            if let Some(child_idx) = existing {
+                cur_idx = child_idx;
+            } else {
+                let (child_idx, child_eval) = expand_rl_node(
+                    next_state,
+                    spec,
+                    &eval_ctx,
+                    neural,
+                    MAX_ACTIONS_PER_NODE,
+                    1.0,
+                    arena,
+                );
+                let prev_head = arena.edges[best_edge_idx].first_child;
+                let new_slot = arena.children.len() as u32;
+                arena.children.push(RlChildSlot {
+                    state: next_state,
+                    node_idx: child_idx as u32,
+                    next_sibling: prev_head,
+                });
+                arena.edges[best_edge_idx].first_child = new_slot;
+
+                let child = &mut arena.nodes[child_idx];
+                child.visits = 1;
+                child.value_sum = child_eval.value;
+                child.undisc_sum = child_eval.undisc_raw;
+                child.steps_sum = child_eval.expected_steps.unwrap_or(0.0);
+                child.completed_sum = child_eval.completed;
+                child.max_qual_sum = child_eval.max_qual;
+                break child_eval;
+            }
+        };
+
+        if arena.path.is_empty() {
+            let root = &mut arena.nodes[root_idx];
+            root.visits += 1;
+            root.value_sum += leaf.value;
+            root.undisc_sum += leaf.undisc_raw;
+            root.steps_sum += leaf.expected_steps.unwrap_or(0.0);
+            root.completed_sum += leaf.completed;
+            root.max_qual_sum += leaf.max_qual;
+        } else {
+            let mut backed_value = leaf.value;
+            let mut backed_steps = leaf.expected_steps.unwrap_or(0.0);
+            let mut depth_steps = 0.0f32;
+            for &(node_idx_u32, edge_idx_u32, step_discount, step_inc) in arena.path.iter().rev() {
+                let node_idx = node_idx_u32 as usize;
+                let edge_idx = edge_idx_u32 as usize;
+                depth_steps += step_inc;
+                backed_steps += step_inc;
+
+                if is_conditioned_v5 {
+                    let node = &mut arena.nodes[node_idx];
+                    node.visits += 1;
+                    node.value_sum += leaf.value;
+                    node.undisc_sum += leaf.value;
+                    node.steps_sum += backed_steps;
+                    node.completed_sum += leaf.completed;
+                    node.max_qual_sum += leaf.max_qual;
+
+                    let edge = &mut arena.edges[edge_idx];
+                    edge.visits += 1;
+                    edge.value_sum += leaf.value;
+                    edge.undisc_sum += leaf.value;
+                    edge.undisc_raw_sum += leaf.value;
+                    edge.steps_sum += backed_steps;
+                    edge.completed_sum += leaf.completed;
+                    edge.max_qual_sum += leaf.max_qual;
+                } else {
+                    backed_value *= step_discount;
+                    let undisc_tie = (leaf.undisc_raw - 0.0005 * depth_steps).clamp(0.0, 1.0);
+                    let node = &mut arena.nodes[node_idx];
+                    node.visits += 1;
+                    node.value_sum += backed_value;
+                    node.undisc_sum += undisc_tie;
+                    node.completed_sum += leaf.completed;
+                    node.max_qual_sum += leaf.max_qual;
+
+                    let edge = &mut arena.edges[edge_idx];
+                    edge.visits += 1;
+                    edge.value_sum += backed_value;
+                    edge.undisc_sum += undisc_tie;
+                    edge.undisc_raw_sum += leaf.undisc_raw;
+                    edge.completed_sum += leaf.completed;
+                    edge.max_qual_sum += leaf.max_qual;
+                    if leaf.is_terminal {
+                        edge.terminal_steps_sum += depth_steps;
+                        edge.terminal_samples += 1;
+                    }
+                }
+            }
+        }
+
+        sims += 1;
+    }
+
+    let edge_stats = arena.edges[root_edge_start..root_edge_start + num_root_edges]
+        .iter()
+        .map(|e| {
+            (
+                e.action,
+                RlRootActionStats {
+                    visits: u64::from(e.visits),
+                    prior: e.prior,
+                    log_prob: e.log_prob,
+                    value_sum: f64::from(e.value_sum),
+                    undisc_sum: f64::from(e.undisc_sum),
+                    undisc_raw_sum: f64::from(e.undisc_raw_sum),
+                    steps_sum: f64::from(e.steps_sum),
+                    terminal_steps_sum: f64::from(e.terminal_steps_sum),
+                    terminal_samples: u64::from(e.terminal_samples),
+                    completed_sum: f64::from(e.completed_sum),
+                    max_qual_sum: f64::from(e.max_qual_sum),
+                },
+            )
+        })
+        .collect();
+
+    let root = &arena.nodes[root_idx];
+    let root_v_pi = if is_conditioned_v5 {
+        root_eval.value - lambda_eff * root_eval.expected_steps.unwrap_or(0.0)
+    } else {
+        (1.0 - legacy_disc_w) * root_eval.undisc_raw + legacy_disc_w * root_eval.value
+    };
+    RlPuctWorkerResult {
+        sims,
+        root_visits: u64::from(root.visits),
+        root_value_sum: f64::from(root.value_sum),
+        root_completed_sum: f64::from(root.completed_sum),
+        root_max_qual_sum: f64::from(root.max_qual_sum),
+        root_steps_sum: f64::from(root.steps_sum),
+        root_v_pi,
+        edge_stats,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rl_sh_det_worker_with_speed(
+    root_state: ExpertState,
+    spec: &ExpertRecipeSpec,
+    neural: &MlpPolicyValueEvaluator,
+    cfg: &ExpertSolverConfig,
+    sh_cfg: &ShDetConfig,
+    u_eff: f32,
+    lambda_eff: f32,
+    deadline: Instant,
+    seed: u64,
+) -> RlPuctWorkerResult {
+    RL_PUCT_ARENA.with(|cell| {
+        if let Ok(mut arena) = cell.try_borrow_mut() {
+            run_rl_sh_det_worker_with_arena(
+                &mut arena, root_state, spec, neural, cfg, sh_cfg, u_eff, lambda_eff, deadline,
+                seed,
+            )
+        } else {
+            let mut local = RlPuctArena::new();
+            run_rl_sh_det_worker_with_arena(
+                &mut local, root_state, spec, neural, cfg, sh_cfg, u_eff, lambda_eff, deadline,
+                seed,
+            )
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rl_sh_det_simulation_from_root_edge(
+    arena: &mut RlPuctArena,
+    root_idx: usize,
+    forced_root_edge_abs: usize,
+    spec: &ExpertRecipeSpec,
+    eval_ctx: &RlStaticEvalContext,
+    neural: &MlpPolicyValueEvaluator,
+    sh_cfg: &ShDetConfig,
+    eff_c_puct: f32,
+    fpu_reduction: f32,
+    lambda_eff: f32,
+    legacy_disc_w: f32,
+    gamma: f32,
+    max_actions_per_node: usize,
+    max_depth: usize,
+    rng: &mut FastRng,
+) {
+    let is_conditioned_v5 = eval_ctx.is_conditioned_v5;
+    arena.path.clear();
+    let mut cur_idx = root_idx;
+    let mut forced_edge = Some(forced_root_edge_abs);
+
+    // 零堆分配栈上 Completed-Q 缓冲
+    let mut int_log_probs = [0.0f32; RL_NUM_ACTIONS];
+    let mut int_priors = [0.0f32; RL_NUM_ACTIONS];
+    let mut int_visits = [0u32; RL_NUM_ACTIONS];
+    let mut int_q_vals = [0.0f32; RL_NUM_ACTIONS];
+    let mut int_completed_q = [0.0f32; RL_NUM_ACTIONS];
+    let mut int_sigma = [0.0f32; RL_NUM_ACTIONS];
+    let mut int_pi = [0.0f32; RL_NUM_ACTIONS];
+
+    let leaf = loop {
+        if arena.path.len() >= max_depth {
+            let n = &arena.nodes[cur_idx];
+            break RlLeafEval {
+                value: n.nn_value,
+                undisc_raw: n.nn_undisc_raw,
+                completed: n.nn_completed,
+                max_qual: n.nn_max_qual,
+                expected_steps: n.nn_expected_steps,
+                is_terminal: false,
+            };
+        }
+        let cur_state = arena.nodes[cur_idx].state;
+        if cur_state.is_terminal(spec) {
+            break rl_terminal_eval(&cur_state, spec, eval_ctx);
+        }
+
+        let best_edge_idx = if let Some(forced) = forced_edge.take() {
+            forced
+        } else {
+            let edge_start = arena.nodes[cur_idx].edge_start as usize;
+            let edge_len = usize::from(arena.nodes[cur_idx].edge_len);
+            if edge_len == 0 {
+                break RlLeafEval {
+                    value: 0.0,
+                    undisc_raw: 0.0,
+                    completed: 0.0,
+                    max_qual: 0.0,
+                    expected_steps: Some(0.0),
+                    is_terminal: true,
+                };
+            }
+            match sh_cfg.interior_selection {
+                GumbelInteriorSelection::CompletedQVisitMatch => {
+                    let cur_node = &arena.nodes[cur_idx];
+                    let v_pi = if is_conditioned_v5 {
+                        cur_node.nn_value - lambda_eff * cur_node.nn_expected_steps.unwrap_or(0.0)
+                    } else {
+                        (1.0 - legacy_disc_w) * cur_node.nn_undisc_raw
+                            + legacy_disc_w * cur_node.nn_value
+                    };
+                    let mut sum_visits = 0u32;
+                    for (ei, edge) in arena.edges[edge_start..edge_start + edge_len]
+                        .iter()
+                        .enumerate()
+                    {
+                        int_log_probs[ei] = edge.log_prob;
+                        int_priors[ei] = edge.prior;
+                        int_visits[ei] = edge.visits;
+                        sum_visits = sum_visits.saturating_add(edge.visits);
+                        int_q_vals[ei] = if edge.visits > 0 {
+                            if is_conditioned_v5 {
+                                (edge.value_sum - lambda_eff * edge.steps_sum) / edge.visits as f32
+                            } else {
+                                ((1.0 - legacy_disc_w) * edge.undisc_sum
+                                    + legacy_disc_w * edge.value_sum)
+                                    / edge.visits as f32
+                            }
+                        } else {
+                            0.0
+                        };
+                    }
+                    compute_completed_q_and_policy(
+                        &int_log_probs[..edge_len],
+                        &int_priors[..edge_len],
+                        &int_visits[..edge_len],
+                        &int_q_vals[..edge_len],
+                        v_pi,
+                        sh_cfg.c_visit,
+                        sh_cfg.c_scale,
+                        sh_cfg.rescale_q,
+                        &mut int_completed_q[..edge_len],
+                        &mut int_sigma[..edge_len],
+                        &mut int_pi[..edge_len],
+                    );
+                    let denom = 1.0 + sum_visits as f32;
+                    let mut best_abs = edge_start;
+                    let mut best_gap = f32::NEG_INFINITY;
+                    for ei in 0..edge_len {
+                        let gap = int_pi[ei] - (int_visits[ei] as f32) / denom;
+                        if gap > best_gap {
+                            best_gap = gap;
+                            best_abs = edge_start + ei;
+                        }
+                    }
+                    best_abs
+                }
+                GumbelInteriorSelection::DualPuct => {
+                    let parent_visits = arena.nodes[cur_idx].visits.max(1) as f32;
+                    let parent_q = if is_conditioned_v5 {
+                        (arena.nodes[cur_idx].value_sum
+                            - lambda_eff * arena.nodes[cur_idx].steps_sum)
+                            / parent_visits
+                    } else {
+                        ((1.0 - legacy_disc_w) * arena.nodes[cur_idx].undisc_sum
+                            + legacy_disc_w * arena.nodes[cur_idx].value_sum)
+                            / parent_visits
+                    };
+                    let fpu_q = if is_conditioned_v5 {
+                        parent_q - fpu_reduction
+                    } else {
+                        (parent_q - fpu_reduction).clamp(0.0, 1.0)
+                    };
+                    let sqrt_n = parent_visits.sqrt();
+                    let mut best_abs = edge_start;
+                    let mut best_score = f32::NEG_INFINITY;
+                    for (offset, edge) in arena.edges[edge_start..edge_start + edge_len]
+                        .iter()
+                        .enumerate()
+                    {
+                        let q = if edge.visits == 0 {
+                            fpu_q
+                        } else if is_conditioned_v5 {
+                            (edge.value_sum - lambda_eff * edge.steps_sum) / edge.visits as f32
+                        } else {
+                            ((1.0 - legacy_disc_w) * edge.undisc_sum
+                                + legacy_disc_w * edge.value_sum)
+                                / edge.visits as f32
+                        };
+                        let u = eff_c_puct * edge.prior * sqrt_n / (1.0 + edge.visits as f32);
+                        let score = q + u;
+                        if score > best_score {
+                            best_score = score;
+                            best_abs = edge_start + offset;
+                        }
+                    }
+                    best_abs
+                }
+            }
+        };
+
+        let action = arena.edges[best_edge_idx].action;
+        let next_state = sample_next_state(&cur_state, spec, action, rng);
+        let is_terminal = next_state.is_terminal(spec);
+        let step_discount = rl_step_discount(action, is_terminal, gamma);
+        let step_inc = if action.advances_step() {
+            1.0f32
+        } else {
+            0.0f32
+        };
+        arena.path.push((
+            cur_idx as u32,
+            best_edge_idx as u32,
+            step_discount,
+            step_inc,
+        ));
+
+        if is_terminal {
+            break rl_terminal_eval(&next_state, spec, eval_ctx);
+        }
+
+        let mut existing = None;
+        let mut slot_idx = arena.edges[best_edge_idx].first_child;
+        while slot_idx != NO_RL_CHILD {
+            let slot = &arena.children[slot_idx as usize];
+            if slot.state == next_state {
+                existing = Some(slot.node_idx as usize);
+                break;
+            }
+            slot_idx = slot.next_sibling;
+        }
+
+        if let Some(child_idx) = existing {
+            cur_idx = child_idx;
+        } else {
+            let (child_idx, child_eval) = expand_rl_node(
+                next_state,
+                spec,
+                eval_ctx,
+                neural,
+                max_actions_per_node,
+                1.0,
+                arena,
+            );
+            let prev_head = arena.edges[best_edge_idx].first_child;
+            let new_slot = arena.children.len() as u32;
+            arena.children.push(RlChildSlot {
+                state: next_state,
+                node_idx: child_idx as u32,
+                next_sibling: prev_head,
+            });
+            arena.edges[best_edge_idx].first_child = new_slot;
+
+            let child = &mut arena.nodes[child_idx];
+            child.visits = 1;
+            child.value_sum = child_eval.value;
+            child.undisc_sum = child_eval.undisc_raw;
+            child.steps_sum = child_eval.expected_steps.unwrap_or(0.0);
+            child.completed_sum = child_eval.completed;
+            child.max_qual_sum = child_eval.max_qual;
+            break child_eval;
+        }
+    };
+
+    if arena.path.is_empty() {
+        let root = &mut arena.nodes[root_idx];
+        root.visits += 1;
+        root.value_sum += leaf.value;
+        root.undisc_sum += leaf.undisc_raw;
+        root.steps_sum += leaf.expected_steps.unwrap_or(0.0);
+        root.completed_sum += leaf.completed;
+        root.max_qual_sum += leaf.max_qual;
+    } else {
+        let mut backed_value = leaf.value;
+        let mut backed_steps = leaf.expected_steps.unwrap_or(0.0);
+        let mut depth_steps = 0.0f32;
+        for &(node_idx_u32, edge_idx_u32, step_discount, step_inc) in arena.path.iter().rev() {
+            let node_idx = node_idx_u32 as usize;
+            let edge_idx = edge_idx_u32 as usize;
+            depth_steps += step_inc;
+            backed_steps += step_inc;
+
+            if is_conditioned_v5 {
+                let node = &mut arena.nodes[node_idx];
+                node.visits += 1;
+                node.value_sum += leaf.value;
+                node.undisc_sum += leaf.value;
+                node.steps_sum += backed_steps;
+                node.completed_sum += leaf.completed;
+                node.max_qual_sum += leaf.max_qual;
+
+                let edge = &mut arena.edges[edge_idx];
+                edge.visits += 1;
+                edge.value_sum += leaf.value;
+                edge.undisc_sum += leaf.value;
+                edge.undisc_raw_sum += leaf.value;
+                edge.steps_sum += backed_steps;
+                edge.completed_sum += leaf.completed;
+                edge.max_qual_sum += leaf.max_qual;
+            } else {
+                backed_value *= step_discount;
+                let undisc_tie = (leaf.undisc_raw - 0.0005 * depth_steps).clamp(0.0, 1.0);
+                let node = &mut arena.nodes[node_idx];
+                node.visits += 1;
+                node.value_sum += backed_value;
+                node.undisc_sum += undisc_tie;
+                node.completed_sum += leaf.completed;
+                node.max_qual_sum += leaf.max_qual;
+
+                let edge = &mut arena.edges[edge_idx];
+                edge.visits += 1;
+                edge.value_sum += backed_value;
+                edge.undisc_sum += undisc_tie;
+                edge.undisc_raw_sum += leaf.undisc_raw;
+                edge.completed_sum += leaf.completed;
+                edge.max_qual_sum += leaf.max_qual;
+                if leaf.is_terminal {
+                    edge.terminal_steps_sum += depth_steps;
+                    edge.terminal_samples += 1;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rl_sh_det_worker_with_arena(
+    arena: &mut RlPuctArena,
+    root_state: ExpertState,
+    spec: &ExpertRecipeSpec,
+    neural: &MlpPolicyValueEvaluator,
+    cfg: &ExpertSolverConfig,
+    sh_cfg: &ShDetConfig,
+    u_eff: f32,
+    lambda_eff: f32,
+    deadline: Instant,
+    seed: u64,
+) -> RlPuctWorkerResult {
+    const MAX_ACTIONS_PER_NODE: usize = 12;
+    const MAX_DEPTH: usize = 48;
+    const MAX_NODES: usize = 60_000;
+
+    let eval_ctx = RlStaticEvalContext::new(spec, neural, u_eff);
+    let model_version = neural.model().format_version();
+    let is_universal_v2 = eval_ctx.is_universal_v2;
+    let is_conditioned_v5 = eval_ctx.is_conditioned_v5;
+    let gamma = effective_rl_discount_gamma_for_model(cfg, model_version);
+    let (fpu_reduction, eff_c_puct) = if is_universal_v2 {
+        let c = if (cfg.c_puct - 1.25).abs() < 1e-6 {
+            1.35
+        } else {
+            cfg.c_puct
+        };
+        (0.08f32, c)
+    } else {
+        (0.10f32, cfg.c_puct)
+    };
+    let legacy_disc_w = if is_universal_v2 {
+        0.15 + 0.85 * u_eff
+    } else if cfg.speed_preference.is_auto() {
+        1.0
+    } else {
+        0.50 + 0.50 * u_eff
+    };
+
+    let mut rng = FastRng::new(seed);
+    arena.reset(2048, MAX_DEPTH);
+
+    // 根节点展开全部安全合法动作（不截断先验），保证 Sequential Halving 与 Completed-Q 完整覆盖
+    let (root_idx, root_eval) = expand_rl_node(
+        root_state,
+        spec,
+        &eval_ctx,
+        neural,
+        RL_NUM_ACTIONS,
+        1.0,
+        arena,
+    );
+    arena.nodes[root_idx].visits = 1;
+    arena.nodes[root_idx].value_sum = root_eval.value;
+    arena.nodes[root_idx].undisc_sum = root_eval.undisc_raw;
+    arena.nodes[root_idx].steps_sum = root_eval.expected_steps.unwrap_or(0.0);
+    arena.nodes[root_idx].completed_sum = root_eval.completed;
+    arena.nodes[root_idx].max_qual_sum = root_eval.max_qual;
+
+    let root_edge_start = arena.nodes[root_idx].edge_start as usize;
+    let num_root_edges = usize::from(arena.nodes[root_idx].edge_len);
+    let root_v_pi = if is_conditioned_v5 {
+        root_eval.value - lambda_eff * root_eval.expected_steps.unwrap_or(0.0)
+    } else {
+        (1.0 - legacy_disc_w) * root_eval.undisc_raw + legacy_disc_w * root_eval.value
+    };
+
+    let mut root_log_probs = [0.0f32; RL_NUM_ACTIONS];
+    let mut root_priors = [0.0f32; RL_NUM_ACTIONS];
+    let mut active = [0usize; RL_NUM_ACTIONS];
+    for i in 0..num_root_edges {
+        let edge = &arena.edges[root_edge_start + i];
+        root_log_probs[i] = edge.log_prob;
+        root_priors[i] = edge.prior;
+        active[i] = i;
+    }
+
+    // 确定性 SH-Det 初始 Top-m 排序（按先验 log_prob 降序，零 Gumbel 噪声）
+    active[..num_root_edges].sort_by(|&a, &b| root_log_probs[b].total_cmp(&root_log_probs[a]));
+
+    let mut root_visits = [0u32; RL_NUM_ACTIONS];
+    let mut root_q_vals = [0.0f32; RL_NUM_ACTIONS];
+    let mut root_completed_q = [0.0f32; RL_NUM_ACTIONS];
+    let mut root_sigma = [0.0f32; RL_NUM_ACTIONS];
+    let mut root_improved = [0.0f32; RL_NUM_ACTIONS];
+
+    let rank_active_by_completed_q =
+        |arena: &RlPuctArena,
+         active_slice: &mut [usize],
+         root_visits: &mut [u32; RL_NUM_ACTIONS],
+         root_q_vals: &mut [f32; RL_NUM_ACTIONS],
+         root_completed_q: &mut [f32; RL_NUM_ACTIONS],
+         root_sigma: &mut [f32; RL_NUM_ACTIONS],
+         root_improved: &mut [f32; RL_NUM_ACTIONS]| {
+            for i in 0..num_root_edges {
+                let e = &arena.edges[root_edge_start + i];
+                root_visits[i] = e.visits;
+                root_q_vals[i] = if e.visits > 0 {
+                    if is_conditioned_v5 {
+                        (e.value_sum - lambda_eff * e.steps_sum) / e.visits as f32
+                    } else {
+                        ((1.0 - legacy_disc_w) * e.undisc_sum + legacy_disc_w * e.value_sum)
+                            / e.visits as f32
+                    }
+                } else {
+                    0.0
+                };
+            }
+            compute_completed_q_and_policy(
+                &root_log_probs[..num_root_edges],
+                &root_priors[..num_root_edges],
+                &root_visits[..num_root_edges],
+                &root_q_vals[..num_root_edges],
+                root_v_pi,
+                sh_cfg.c_visit,
+                sh_cfg.c_scale,
+                sh_cfg.rescale_q,
+                &mut root_completed_q[..num_root_edges],
+                &mut root_sigma[..num_root_edges],
+                &mut root_improved[..num_root_edges],
+            );
+            active_slice.sort_by(|&a, &b| {
+                let sa = root_log_probs[a] + root_sigma[a];
+                let sb = root_log_probs[b] + root_sigma[b];
+                sb.total_cmp(&sa)
+            });
+        };
+
+    let mut sims = 0u64;
+    if num_root_edges > 0 {
+        if let Some(total_sims) = sh_cfg.max_sims {
+            let schedule = compute_sequential_halving_schedule(
+                num_root_edges,
+                sh_cfg.max_considered_actions,
+                total_sims,
+            );
+            'sim_phases: for &(active_k, phase_sims) in &schedule {
+                for s in 0..phase_sims {
+                    if arena.nodes.len() >= MAX_NODES {
+                        break 'sim_phases;
+                    }
+                    let local_edge_idx = active[(s as usize) % active_k];
+                    run_rl_sh_det_simulation_from_root_edge(
+                        arena,
+                        root_idx,
+                        root_edge_start + local_edge_idx,
+                        spec,
+                        &eval_ctx,
+                        neural,
+                        sh_cfg,
+                        eff_c_puct,
+                        fpu_reduction,
+                        lambda_eff,
+                        legacy_disc_w,
+                        gamma,
+                        MAX_ACTIONS_PER_NODE,
+                        MAX_DEPTH,
+                        &mut rng,
+                    );
+                    sims += 1;
+                }
+                rank_active_by_completed_q(
+                    arena,
+                    &mut active[..active_k],
+                    &mut root_visits,
+                    &mut root_q_vals,
+                    &mut root_completed_q,
+                    &mut root_sigma,
+                    &mut root_improved,
+                );
+            }
+        } else {
+            // Time-Adaptive Sequential Halving：将剩余墙钟预算均分至 ceil(log2(m)) 个减半阶段，每阶段内按活跃集合均衡轮询
+            let m = num_root_edges.min(sh_cfg.max_considered_actions.max(1));
+            let mut ks = [0usize; 8];
+            let mut num_phases = 0usize;
+            if m <= 1 {
+                ks[0] = 1;
+                num_phases = 1;
+            } else {
+                let mut k = m;
+                while k > 1 {
+                    ks[num_phases] = k;
+                    num_phases += 1;
+                    k = if k == 2 { 1 } else { k.div_ceil(2) };
+                }
+            }
+            'time_phases: for (p_idx, &active_k) in ks[..num_phases].iter().enumerate() {
+                let rem_phases = (num_phases - p_idx) as u32;
+                let now = Instant::now();
+                let rem_dur = deadline.saturating_duration_since(now);
+                let phase_dl = if rem_phases <= 1 {
+                    deadline
+                } else {
+                    now + rem_dur / rem_phases
+                };
+
+                let mut sweep_count = 0u32;
+                loop {
+                    for &local_edge_idx in &active[..active_k] {
+                        if arena.nodes.len() >= MAX_NODES {
+                            break 'time_phases;
+                        }
+                        run_rl_sh_det_simulation_from_root_edge(
+                            arena,
+                            root_idx,
+                            root_edge_start + local_edge_idx,
+                            spec,
+                            &eval_ctx,
+                            neural,
+                            sh_cfg,
+                            eff_c_puct,
+                            fpu_reduction,
+                            lambda_eff,
+                            legacy_disc_w,
+                            gamma,
+                            MAX_ACTIONS_PER_NODE,
+                            MAX_DEPTH,
+                            &mut rng,
+                        );
+                        sims += 1;
+                    }
+                    sweep_count += 1;
+                    if sweep_count >= 1 && Instant::now() >= phase_dl {
+                        break;
+                    }
+                }
+                rank_active_by_completed_q(
+                    arena,
+                    &mut active[..active_k],
+                    &mut root_visits,
+                    &mut root_q_vals,
+                    &mut root_completed_q,
+                    &mut root_sigma,
+                    &mut root_improved,
+                );
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+        }
+    }
+
+    let edge_stats = arena.edges[root_edge_start..root_edge_start + num_root_edges]
+        .iter()
+        .map(|e| {
+            (
+                e.action,
+                RlRootActionStats {
+                    visits: u64::from(e.visits),
+                    prior: e.prior,
+                    log_prob: e.log_prob,
+                    value_sum: f64::from(e.value_sum),
+                    undisc_sum: f64::from(e.undisc_sum),
+                    undisc_raw_sum: f64::from(e.undisc_raw_sum),
+                    steps_sum: f64::from(e.steps_sum),
+                    terminal_steps_sum: f64::from(e.terminal_steps_sum),
+                    terminal_samples: u64::from(e.terminal_samples),
+                    completed_sum: f64::from(e.completed_sum),
+                    max_qual_sum: f64::from(e.max_qual_sum),
+                },
+            )
+        })
+        .collect();
+
+    let root = &arena.nodes[root_idx];
+    RlPuctWorkerResult {
+        sims,
+        root_visits: u64::from(root.visits),
+        root_value_sum: f64::from(root.value_sum),
+        root_completed_sum: f64::from(root.completed_sum),
+        root_max_qual_sum: f64::from(root.max_qual_sum),
+        root_steps_sum: f64::from(root.steps_sum),
+        root_v_pi,
+        edge_stats,
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+// Chance-Node Expecti-MCTS 核心实现（零锁单线程 Arena，多核根并行合并）
+// ═══════════════════════════════════════════════════════════
+
+#[derive(Debug, Default, Clone, Copy)]
+struct RootActionStats {
+    visits: u64,
+    value_sum: f64,
+    quality_sum: f64,
+    completed_sum: f64,
+    max_qual_sum: f64,
+}
+
+struct DecisionNode {
+    state: ExpertState,
+    visits: u32,
+    value_sum: f32,
+    actions: Vec<ActionEdge>,
+}
+
+struct ActionEdge {
+    action: ExpertAction,
+    prior: f32,
+    visits: u32,
+    value_sum: f32,
+    quality_sum: f64,
+    completed_sum: f64,
+    max_qual_sum: f64,
+    /// 机会节点采样到的后继状态 -> DecisionNode 索引
+    outcomes: Vec<(ExpertState, usize)>,
+}
+
+#[derive(Clone, Copy)]
+struct RolloutOutcome {
+    value: f32,
+    final_quality: u32,
+    completed: bool,
+    reached_max_quality: bool,
+}
+
+fn run_mcts_worker(
+    root_state: ExpertState,
+    spec: &ExpertRecipeSpec,
+    evaluator: &dyn PolicyValueEvaluator,
+    cfg: &ExpertSolverConfig,
+    deadline: Instant,
+    seed: u64,
+) -> (u64, Vec<(ExpertAction, RootActionStats)>) {
+    let mut rng = FastRng::new(seed);
+    let mut nodes: Vec<DecisionNode> = Vec::with_capacity(4096);
+
+    let root_idx = create_decision_node(root_state, spec, evaluator, &mut nodes);
+    let mut sims = 0u64;
+
+    loop {
+        if sims >= 32 && sims.is_multiple_of(16) && Instant::now() >= deadline {
+            break;
+        }
+        if nodes.len() >= 20_000 && Instant::now() >= deadline {
+            break;
+        }
+
+        let mut path: Vec<(usize, usize)> = Vec::with_capacity(32);
+        let mut cur_idx = root_idx;
+        let outcome = loop {
+            let cur_state = nodes[cur_idx].state;
+            if cur_state.is_terminal(spec) {
+                break terminal_outcome(&cur_state, spec);
+            }
+            if nodes[cur_idx].actions.is_empty() {
+                break RolloutOutcome {
+                    value: 0.0,
+                    final_quality: cur_state.quality,
+                    completed: false,
+                    reached_max_quality: false,
+                };
+            }
+
+            // 1. PUCT 选择决策边（采用父节点相对 FPU，避免对冷门低先验边盲目乐观）
+            let parent_visits = nodes[cur_idx].visits;
+            let parent_visits_sqrt = ((parent_visits.max(1)) as f32).sqrt();
+            let fpu_q = if parent_visits > 0 {
+                (nodes[cur_idx].value_sum / parent_visits as f32 - 0.08).clamp(0.05, 0.90)
+            } else {
+                0.50
+            };
+
+            let mut best_edge = 0usize;
+            let mut best_puct = f32::NEG_INFINITY;
+            for (ei, edge) in nodes[cur_idx].actions.iter().enumerate() {
+                let q = if edge.visits == 0 {
+                    fpu_q
+                } else {
+                    edge.value_sum / edge.visits as f32
+                };
+                let u = cfg.c_puct * edge.prior * parent_visits_sqrt / (1.0 + edge.visits as f32);
+                let score = q + u;
+                if score > best_puct {
+                    best_puct = score;
+                    best_edge = ei;
+                }
+            }
+
+            path.push((cur_idx, best_edge));
+            let action = nodes[cur_idx].actions[best_edge].action;
+
+            // 2. 机会节点采样（按精确成功率 × 球色概率分布采样后继状态）
+            let next_state = sample_next_state(&cur_state, spec, action, &mut rng);
+
+            if next_state.is_terminal(spec) {
+                break terminal_outcome(&next_state, spec);
+            }
+
+            let existing_child = nodes[cur_idx].actions[best_edge]
+                .outcomes
+                .iter()
+                .find(|(st, _)| *st == next_state)
+                .map(|(_, idx)| *idx);
+
+            if let Some(child_idx) = existing_child {
+                cur_idx = child_idx;
+            } else if nodes.len() < 20_000 {
+                let child_idx = create_decision_node(next_state, spec, evaluator, &mut nodes);
+                nodes[cur_idx].actions[best_edge]
+                    .outcomes
+                    .push((next_state, child_idx));
+                break guided_rollout(next_state, spec, cfg.rollout_depth, &mut rng);
+            } else {
+                break guided_rollout(next_state, spec, cfg.rollout_depth, &mut rng);
+            }
+        };
+
+        // 3. 回传更新路径统计
+        nodes[root_idx].visits += 1;
+        nodes[root_idx].value_sum += outcome.value;
+        for &(node_idx, edge_idx) in &path {
+            if node_idx != root_idx {
+                nodes[node_idx].visits += 1;
+                nodes[node_idx].value_sum += outcome.value;
+            }
+            let edge = &mut nodes[node_idx].actions[edge_idx];
+            edge.visits += 1;
+            edge.value_sum += outcome.value;
+            edge.quality_sum += f64::from(outcome.final_quality);
+            if outcome.completed {
+                edge.completed_sum += 1.0;
+            }
+            if outcome.reached_max_quality {
+                edge.max_qual_sum += 1.0;
+            }
+        }
+
+        sims += 1;
+    }
+
+    let stats: Vec<(ExpertAction, RootActionStats)> = nodes[root_idx]
+        .actions
+        .iter()
+        .map(|e| {
+            (
+                e.action,
+                RootActionStats {
+                    visits: u64::from(e.visits),
+                    value_sum: f64::from(e.value_sum),
+                    quality_sum: e.quality_sum,
+                    completed_sum: e.completed_sum,
+                    max_qual_sum: e.max_qual_sum,
+                },
+            )
+        })
+        .collect();
+
+    (sims, stats)
+}
+
+fn create_decision_node(
+    state: ExpertState,
+    spec: &ExpertRecipeSpec,
+    evaluator: &dyn PolicyValueEvaluator,
+    nodes: &mut Vec<DecisionNode>,
+) -> usize {
+    let legal = ExpertSim::legal_actions(&state, spec);
+    let safe_cont = has_safe_quality_continuation(&state, spec);
+
+    // 若存在不炸炉、不赌命、不重复刷新活跃 Buff、不过早低品完工的动作，则直接在搜索树节点中剪除明显退化分支，
+    // 让全部 MCTS 算力集中在安全修耐/品质/收尾分支上。
+    let filtered: Vec<ExpertAction> = legal
+        .iter()
+        .copied()
+        .filter(|&act| {
+            if is_instant_break(&state, spec, act)
+                || is_unsafe_low_dur_gamble(&state, spec, act)
+                || is_redundant_buff_refresh(&state, act)
+            {
+                return false;
+            }
+            if safe_cont {
+                let p_gain = ExpertSim::progress_gain(&state, spec, act);
+                let q_gain = ExpertSim::quality_gain(&state, spec, act);
+                if ExpertSim::success_rate(&state, act) >= 100
+                    && p_gain > 0
+                    && state.progress.saturating_add(p_gain) >= spec.max_progress
+                    && state.quality.saturating_add(q_gain) < spec.max_quality
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    let candidates = if filtered.is_empty() {
+        &legal
+    } else {
+        &filtered
+    };
+    let pv = evaluator.evaluate(&state, spec, candidates);
+
+    let mut actions: Vec<ActionEdge> = pv
+        .priors
+        .into_iter()
+        .map(|(action, prior)| ActionEdge {
+            action,
+            prior,
+            visits: 0,
+            value_sum: 0.0,
+            quality_sum: 0.0,
+            completed_sum: 0.0,
+            max_qual_sum: 0.0,
+            outcomes: Vec::new(),
+        })
+        .collect();
+
+    // 保留前 10 个高先验分支，显著提升树搜索有效深度
+    actions.sort_by(|a, b| b.prior.total_cmp(&a.prior));
+    actions.truncate(10);
+    let sum_p: f32 = actions.iter().map(|a| a.prior).sum();
+    if sum_p > 1e-6 {
+        for a in &mut actions {
+            a.prior /= sum_p;
+        }
+    }
+
+    let idx = nodes.len();
+    nodes.push(DecisionNode {
+        state,
+        visits: 0,
+        value_sum: 0.0,
+        actions,
+    });
+    idx
+}
+
+fn sample_next_state(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    action: ExpertAction,
+    rng: &mut FastRng,
+) -> ExpertState {
+    let succ_rate = ExpertSim::success_rate(state, action);
+    let succeeded = succ_rate >= 100 || (rng.next_f32() * 100.0) < f32::from(succ_rate);
+    let next_cond = if action == ExpertAction::CarefulObservation {
+        spec.conditions.sample_fresh(rng.next_f32())
+    } else if !action.advances_step() {
+        state.condition
+    } else {
+        spec.conditions.sample_next_with_streak(
+            state.condition,
+            state.sturdy_streak,
+            rng.next_f32(),
+        )
+    };
+    ExpertSim::apply_step(state, spec, action, succeeded, next_cond)
+        .map(|o| o.next_state)
+        .unwrap_or(*state)
+}
+
+fn guided_rollout(
+    mut state: ExpertState,
+    spec: &ExpertRecipeSpec,
+    max_steps: u8,
+    rng: &mut FastRng,
+) -> RolloutOutcome {
+    for _ in 0..max_steps {
+        if state.is_terminal(spec) {
+            return terminal_outcome(&state, spec);
+        }
+        let Some(action) = pick_expert_rollout_action(&state, spec, rng) else {
+            break;
+        };
+        state = sample_next_state(&state, spec, action, rng);
+    }
+
+    if state.is_terminal(spec) {
+        return terminal_outcome(&state, spec);
+    }
+
+    let (est_qual, est_val, likely_complete) = estimate_state_projection(&state, spec);
+    RolloutOutcome {
+        value: est_val,
+        final_quality: est_qual.min(spec.max_quality),
+        completed: likely_complete,
+        reached_max_quality: likely_complete && est_qual >= spec.max_quality,
+    }
+}
+
+fn terminal_outcome(state: &ExpertState, spec: &ExpertRecipeSpec) -> RolloutOutcome {
+    if state.is_completed(spec) {
+        let value = completed_quality_value(state.quality, spec.max_quality, spec.is_expert);
+        RolloutOutcome {
+            value,
+            final_quality: state.quality.min(spec.max_quality),
+            completed: true,
+            reached_max_quality: state.quality >= spec.max_quality,
+        }
+    } else {
+        RolloutOutcome {
+            value: 0.0,
+            final_quality: 0,
+            completed: false,
+            reached_max_quality: false,
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+// FF14 高难叶评估器（平滑建模内静 + CP/耐久转化品质 + 阔步改革比尔格终结潜力）
+// ═══════════════════════════════════════════════════════════
+
+/// 返回 `(预计最终品质, 归一化状态价值 [0..1], 预计能否顺利完工)`
+fn estimate_state_projection(state: &ExpertState, spec: &ExpertRecipeSpec) -> (u32, f32, bool) {
+    if state.is_completed(spec) {
+        let val = completed_quality_value(state.quality, spec.max_quality, spec.is_expert);
+        return (state.quality.min(spec.max_quality), val, true);
+    }
+    if state.is_broken(spec) {
+        return (0, 0.0, false);
+    }
+
+    if !can_finish_deterministically(state, spec) {
+        // 处于高炸炉危险状态
+        return (0, 0.03, false);
+    }
+
+    let res = compute_finish_reserve(state, spec);
+    let qual_rem = spec.max_quality.saturating_sub(state.quality);
+    if qual_rem == 0 {
+        // 已满品质且可确定性完工
+        return (spec.max_quality, 0.99, true);
+    }
+
+    // 计算扣除收尾预留后可用于推品质的净 CP 与耐久
+    // 注意：耐久 <= 10 时掌握无法在 10 耐久技能扣耐前救活，不计入直接可用耐久
+    let manip_usable_dur = if state.durability > 10 {
+        f32::from(state.buffs.manipulation) * 5.0
+    } else {
+        0.0
+    };
+    let base_eff_dur = f32::from(state.durability)
+        + manip_usable_dur
+        + f32::from(state.buffs.waste_not) * 4.5
+        + if state.buffs.trained_perfection_active || state.buffs.trained_perfection_available {
+            20.0
+        } else {
+            0.0
+        };
+    let mut spare_cp = f32::from(state.cp.saturating_sub(res.min_cp));
+    // 专心致志 / 设计变动等专家资源折算少量额外期望收益
+    if spec.specialist
+        && (state.buffs.heart_and_soul_available || state.buffs.heart_and_soul_active)
+    {
+        spare_cp += 12.0;
+    }
+
+    let mut spare_dur = base_eff_dur - f32::from(res.min_dur);
+    // 若收尾本身需要消耗当前耐久之外的回耐 CP，先扣除回耐成本（约 2.3 CP / 耐久）
+    if spare_dur < 0.0 {
+        let mend_cp = (-spare_dur) * 2.35;
+        spare_cp = (spare_cp - mend_cp).max(0.0);
+        spare_dur = 0.0;
+    }
+
+    let iq = f32::from(state.buffs.inner_quiet);
+    let bq = spec.base_quality as f32;
+
+    // 1. 预留阔步 + (改革) + 比尔格终结器潜力（即使当前 IQ == 0 也能规划满内静后收尾！）
+    let gs_cost = if state.buffs.great_strides > 0 {
+        0.0
+    } else {
+        32.0
+    };
+    let inno_fin_cost = if state.buffs.innovation > 0
+        || (spec.specialist && state.buffs.quick_innovation_available)
+    {
+        0.0
+    } else {
+        18.0
+    };
+    let finisher_cp = gs_cost + inno_fin_cost + 24.0;
+    let finisher_dur = 10.0;
+
+    // 把剩余 CP 在「回耐 (~2.4 CP/dur)」与「改革+加工 (~22 CP/步 + 10 dur/步)」间做连续均衡分配
+    let (touch_cp_pool, touch_dur_pool, use_finisher) = if spare_cp >= finisher_cp
+        && (spare_dur + (spare_cp - finisher_cp) / 2.4) >= finisher_dur
+    {
+        (spare_cp - finisher_cp, spare_dur - finisher_dur, true)
+    } else {
+        (spare_cp, spare_dur, false)
+    };
+
+    // 解方程：给回耐分 x CP -> dur = touch_dur_pool + x/2.4，剩余 (touch_cp_pool - x) 打加工 (21 CP / 10 dur)
+    // 均衡点：touch_dur_pool + x/2.4 = (touch_cp_pool - x) * (10 / 21)
+    // => x * (1/2.4 + 10/21) = touch_cp_pool*(10/21) - touch_dur_pool
+    let x_mend = ((touch_cp_pool * (10.0 / 21.0) - touch_dur_pool) / (1.0 / 2.4 + 10.0 / 21.0))
+        .clamp(0.0, touch_cp_pool);
+    let eff_touch_dur = (touch_dur_pool + x_mend / 2.4).max(0.0);
+    let eff_touch_cp = (touch_cp_pool - x_mend).max(0.0);
+
+    // 估算可执行的有效加工步数（含部分 0 CP 仓促/冒进/集中/精炼连击收益）
+    let touch_steps = (eff_touch_cp / 21.0).min(eff_touch_dur / 9.0).max(0.0);
+    let iq_gain = (touch_steps * 1.35).min(10.0 - iq);
+    let iq_end = (iq + iq_gain).min(10.0);
+    let avg_iq = 0.5 * (iq + iq_end);
+
+    // 加工阶段产出（改革 1.5x + 平均威力 1.38x）
+    let touch_quality = touch_steps * bq * 1.38 * (1.0 + 0.1 * avg_iq) * 1.42;
+
+    // 阔步 + 改革 + 比尔格终结产出
+    let byregot_quality = if use_finisher && iq_end >= 2.0 {
+        let mult = if state.buffs.great_strides > 0 || spare_cp >= finisher_cp {
+            2.5
+        } else {
+            1.5
+        };
+        bq * (1.0 + 0.2 * iq_end) * (1.0 + 0.1 * iq_end) * mult
+    } else if iq >= 2.0 && spare_cp >= 24.0 && spare_dur >= 5.0 {
+        bq * (1.0 + 0.2 * iq) * (1.0 + 0.1 * iq) * 1.5
+    } else {
+        0.0
+    };
+
+    // 额外小幅平滑增益：奖励已经建立的内静层数与当前有效增益，避免高估未兑现潜力
+    let buff_bonus = iq * bq * 0.35
+        + if state.buffs.innovation > 0 {
+            bq * 0.6
+        } else {
+            0.0
+        }
+        + if state.buffs.great_strides > 0 && iq >= 7.0 {
+            bq * 1.2
+        } else {
+            0.0
+        };
+
+    let projected_quality = (state.quality as f32 + touch_quality + byregot_quality + buff_bonus)
+        .min(spec.max_quality as f32);
+    let est_qual_u32 = projected_quality
+        .round()
+        .clamp(0.0, spec.max_quality as f32) as u32;
+
+    // 对未完工中间态施加轻微风险折扣（0.96），确保确定性满品终局略优于等品质中间态
+    let raw_val = completed_quality_value(est_qual_u32, spec.max_quality, spec.is_expert);
+    let val = (raw_val * 0.96).clamp(0.03, 0.97);
+    (est_qual_u32, val, true)
+}
+
+fn estimate_state_value(state: &ExpertState, spec: &ExpertRecipeSpec) -> f32 {
+    estimate_state_projection(state, spec).1
+}
+
+// ═══════════════════════════════════════════════════════════
+// 领域启发式先验（用于 MCTS 树展开指导）
+// ═══════════════════════════════════════════════════════════
+
+/// 判断当前是否已进入「阔步 + 改革 + 比尔格」收尾品质窗口
+fn should_enter_byregot_finisher(state: &ExpertState, spec: &ExpertRecipeSpec) -> bool {
+    let iq = state.buffs.inner_quiet;
+    if iq < 7 || state.quality >= spec.max_quality {
+        return false;
+    }
+
+    // 估算在「阔步 + 改革」下打比尔格的品质收益（若良兆则按红球 1.5x 算，当前红球也按 1.5x 算）
+    let mut probe = *state;
+    probe.buffs.great_strides = 1;
+    probe.buffs.innovation = 1;
+    if probe.condition == CraftCondition::GoodOmen {
+        probe.condition = CraftCondition::Good;
+    }
+    let bb_best = ExpertSim::quality_gain(&probe, spec, ExpertAction::ByregotsBlessing);
+    if state.quality.saturating_add(bb_best) >= spec.max_quality {
+        return true;
+    }
+
+    // 只有在内静叠满（>=9）且扣除「阔步+改革+比尔格+收尾进展」后剩余 CP/耐久不足以继续高效推品时，才提前收口
+    if iq < 9 {
+        return false;
+    }
+    let res = compute_finish_reserve(state, spec);
+    let gs_cp = if state.buffs.great_strides > 0 { 0 } else { 32 };
+    let inno_cp = if state.buffs.innovation > 0
+        || (spec.specialist && state.buffs.quick_innovation_available)
+    {
+        0
+    } else {
+        18
+    };
+    let fin_cp = res
+        .min_cp
+        .saturating_add(gs_cp)
+        .saturating_add(inno_cp)
+        .saturating_add(24);
+    let spare_cp = state.cp.saturating_sub(fin_cp);
+    let eff_dur = state
+        .durability
+        .saturating_add(u16::from(state.buffs.manipulation) * 5)
+        .saturating_add(
+            if state.buffs.trained_perfection_active || state.buffs.trained_perfection_available {
+                20
+            } else {
+                0
+            },
+        );
+    let spare_dur = eff_dur.saturating_sub(res.min_dur.saturating_add(10));
+
+    // 仅当剩余耐久也不足以继续 0 CP 仓促/冒进提品且剩余 CP 不足时，才提前进入比尔格收官；
+    // 若仍有充裕耐久（spare_dur >= 15），应先用 0 CP 仓促/冒进在结实/安定球上免费推高品质再开比尔格！
+    (spare_dur < 15 && spare_cp < 38) || (spare_dur <= 5 && spare_cp < 88)
+}
+
+fn compute_action_priors(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    legal: &[ExpertAction],
+) -> Vec<(ExpertAction, f32)> {
+    let prog_rem = spec.max_progress.saturating_sub(state.progress);
+    let qual_rem = spec.max_quality.saturating_sub(state.quality);
+    let (_p_basic, p_careful, p_ground) = base_normal_synth_potencies(spec);
+    // 当剩余进展已压到 1 个坯料（或 2 个模范）以内且无活跃崇敬/坚信时，直接进入品质/续航阶段，
+    // 避免白球无谓浪费耐久再磨小额进展（品质期可用精密制作或收尾 2 步作业干净落袋）。
+    let progress_ready = prog_rem <= p_careful
+        || (prog_rem <= p_ground && state.buffs.veneration == 0 && state.buffs.muscle_memory == 0);
+    let need_major_prog = prog_rem > p_ground;
+    let missing_dur = spec.max_durability.saturating_sub(state.durability);
+    let cond = state.condition;
+    let safe_cont = has_safe_quality_continuation(state, spec);
+    let in_byregot_window = should_enter_byregot_finisher(state, spec);
+    let res = compute_finish_reserve(state, spec);
+
+    let mut raw: Vec<(ExpertAction, f32)> = Vec::with_capacity(legal.len());
+    for &act in legal {
+        let mut w = 1.0f32;
+
+        // 1. 开炉首手：高难首选坚信，次选闲静
+        if state.step == 1 {
+            match act {
+                ExpertAction::MuscleMemory => {
+                    w = if spec.max_progress >= 5000 { 16.0 } else { 9.0 }
+                }
+                ExpertAction::Reflect => w = 9.0,
+                _ => w = 0.15,
+            }
+            raw.push((act, w));
+            continue;
+        }
+
+        let p_gain = ExpertSim::progress_gain(state, spec, act);
+        let q_gain = ExpertSim::quality_gain(state, spec, act);
+        let is_det = ExpertSim::success_rate(state, act) >= 100;
+        let would_finish =
+            is_det && p_gain > 0 && state.progress.saturating_add(p_gain) >= spec.max_progress;
+        let d_cost = ExpertSim::durability_cost(state, act);
+        let instant_break =
+            is_instant_break(state, spec, act) || is_rng_lethal_gamble(state, spec, act);
+        let low_dur_gamble = is_unsafe_low_dur_gamble(state, spec, act);
+
+        // 2. 严格抑制即刻炸炉、低耐久随机赌命、无意义重复刷新活跃 Buff 与过早低品质完工
+        if instant_break {
+            raw.push((act, 0.0002));
+            continue;
+        }
+        if low_dur_gamble || is_redundant_buff_refresh(state, act) {
+            raw.push((act, 0.0005));
+            continue;
+        }
+        if would_finish {
+            if qual_rem == 0
+                || state.quality.saturating_add(q_gain) >= spec.max_quality
+                || !safe_cont
+            {
+                // 品质已满或资源耗尽保底收尾：强力优先完工
+                w = 24.0;
+                if act == ExpertAction::BasicSynthesis {
+                    w *= 1.4;
+                }
+                raw.push((act, w));
+                continue;
+            } else {
+                // 过早低品质完工：极严惩罚
+                raw.push((act, 0.0005));
+                continue;
+            }
+        }
+
+        // 2.5 极低耐久（<= 15）且尚未到一步确定性完工/比尔格收官时，强力拉升安全修耐/续航先验
+        let low_dur_emergency = state.durability <= 15
+            && !in_byregot_window
+            && !has_deterministic_one_step_finish(state, spec);
+        let has_recovery = has_safe_durability_recovery(state, spec);
+
+        // 3. 品质已满：全力确定性推满进展收尾
+        if qual_rem == 0 {
+            match act {
+                ExpertAction::Veneration if state.buffs.veneration == 0 && prog_rem > p_ground => {
+                    w = 10.0;
+                }
+                ExpertAction::Groundwork if d_cost <= state.durability => w = 9.0,
+                ExpertAction::RapidSynthesis if state.steady_hand_left > 0 => w = 13.0,
+                ExpertAction::StellarSteadyHand
+                    if state.steady_hand_left == 0 && prog_rem > p_ground =>
+                {
+                    w = 11.0;
+                }
+                ExpertAction::IntensiveSynthesis => w = 10.0,
+                ExpertAction::CarefulSynthesis => w = 7.0,
+                ExpertAction::BasicSynthesis => w = 6.0,
+                ExpertAction::PrudentSynthesis => w = 5.0,
+                ExpertAction::ImmaculateMend if state.durability <= 15 && missing_dur >= 25 => {
+                    w = 12.0;
+                }
+                ExpertAction::MasterMend if state.durability <= 15 => w = 10.0,
+                ExpertAction::TrainedPerfection if state.durability <= 20 => w = 8.0,
+                _ => w = 0.08,
+            }
+            raw.push((act, w));
+            continue;
+        }
+
+        // 4. 避免浪费 Buff、避免掌握/巧夺天工互撞溢出、避免改革期间切回去开崇敬
+        match act {
+            ExpertAction::StellarSteadyHand => {
+                if state.steady_hand_left > 0 {
+                    w *= 0.02;
+                } else if state.condition == CraftCondition::Primed {
+                    w *= 8.5;
+                } else if need_major_prog || state.cp < res.min_cp.saturating_add(120) {
+                    w *= 6.8;
+                } else {
+                    w *= 3.8;
+                }
+            }
+            ExpertAction::RapidSynthesis if state.steady_hand_left > 0 && !progress_ready => {
+                w *= 10.5;
+            }
+            ExpertAction::HastyTouch | ExpertAction::DaringTouch if state.steady_hand_left > 0 => {
+                w *= 6.2;
+            }
+            ExpertAction::Manipulation => {
+                if state.buffs.manipulation >= 2 {
+                    w *= 0.02;
+                } else if state.durability <= 10 {
+                    // 耐久 <= 10 时掌握无法在下一击扣耐前救活，应优先精修回满/精修
+                    w *= 0.25;
+                } else if low_dur_emergency && state.durability > 10 {
+                    w *= 7.5;
+                } else if state.cp < res.min_cp.saturating_add(130) {
+                    w *= 0.25;
+                } else {
+                    w *= 4.6;
+                }
+            }
+            ExpertAction::WasteNot | ExpertAction::WasteNot2 => {
+                if state.buffs.waste_not >= 2 {
+                    w *= 0.02;
+                } else if state.durability <= 10 && has_recovery {
+                    w *= 0.25;
+                } else if state.durability >= spec.max_durability.saturating_sub(5)
+                    && state.buffs.manipulation >= 4
+                {
+                    // 满耐久且掌握还很久时开长俭约容易溢出浪费
+                    w *= 0.25;
+                } else if state.buffs.waste_not == 0 && state.cp >= res.min_cp.saturating_add(160) {
+                    w *= 2.2;
+                } else {
+                    w *= 0.4;
+                }
+            }
+            ExpertAction::ImmaculateMend => {
+                if low_dur_emergency && state.durability <= 10 && missing_dur >= 25 {
+                    w *= 18.0;
+                } else if low_dur_emergency && missing_dur >= 30 && state.buffs.manipulation <= 1 {
+                    w *= 14.0;
+                } else if missing_dur >= 40 && state.buffs.manipulation <= 1 {
+                    w *= 7.5;
+                } else if missing_dur >= 30 && state.buffs.manipulation <= 2 {
+                    w *= 4.5;
+                } else if state.buffs.manipulation >= 3 && state.durability >= 20 {
+                    // 避免掌握未走完就满修导致耐久严重溢出
+                    w *= 0.05;
+                } else if missing_dur <= 20 {
+                    w *= 0.03;
+                }
+            }
+            ExpertAction::MasterMend => {
+                if low_dur_emergency && state.durability <= 10 && missing_dur >= 20 {
+                    w *= 12.0;
+                } else if low_dur_emergency && missing_dur >= 25 && state.buffs.manipulation <= 1 {
+                    w *= 8.0;
+                } else if state.durability <= 15
+                    && missing_dur >= 25
+                    && state.buffs.manipulation <= 1
+                {
+                    w *= 5.0;
+                } else if missing_dur >= 30 && state.buffs.manipulation == 0 {
+                    w *= 3.2;
+                } else {
+                    w *= 0.06;
+                }
+            }
+            ExpertAction::Veneration => {
+                if state.buffs.veneration >= 1 || progress_ready || state.buffs.innovation > 0 {
+                    w *= 0.03;
+                } else if low_dur_emergency && has_recovery {
+                    // 低耐久应先修耐再开 4 回合崇敬，避免白白浪费 1 回合增益
+                    w *= 0.20;
+                } else if state.buffs.muscle_memory > 0 || need_major_prog {
+                    w *= 5.2;
+                } else {
+                    w *= 0.25;
+                }
+            }
+            ExpertAction::Innovation => {
+                if state.buffs.innovation >= 1
+                    || state.buffs.veneration > 0
+                    || state.buffs.muscle_memory > 0
+                {
+                    w *= 0.04;
+                } else if low_dur_emergency && has_recovery {
+                    w *= 0.20;
+                } else if progress_ready || state.buffs.inner_quiet >= 2 || in_byregot_window {
+                    w *= 5.8;
+                } else {
+                    w *= 1.6;
+                }
+            }
+            ExpertAction::QuickInnovation => {
+                if state.buffs.innovation == 0
+                    && (in_byregot_window
+                        || (state.buffs.great_strides > 0 && state.buffs.inner_quiet >= 8)
+                        || (cond == CraftCondition::Good && state.buffs.inner_quiet >= 6))
+                {
+                    w *= 8.0;
+                } else {
+                    w *= 0.15;
+                }
+            }
+            ExpertAction::GreatStrides => {
+                if state.buffs.great_strides > 0 {
+                    w *= 0.02;
+                } else if in_byregot_window {
+                    w *= 9.5;
+                } else if cond == CraftCondition::GoodOmen
+                    && state.buffs.inner_quiet >= 8
+                    && state.buffs.innovation >= 2
+                {
+                    w *= 3.5;
+                } else {
+                    w *= 0.15;
+                }
+            }
+            ExpertAction::ByregotsBlessing => {
+                if in_byregot_window && state.buffs.great_strides > 0 && state.buffs.innovation > 0
+                {
+                    w *= 18.0;
+                } else if in_byregot_window
+                    && (state.buffs.great_strides > 0 || state.buffs.innovation > 0)
+                {
+                    w *= 10.0;
+                } else if state.quality.saturating_add(q_gain) >= spec.max_quality {
+                    w *= 20.0;
+                } else {
+                    // 未到收尾窗口严禁提前把 10 层内静清零！
+                    w *= 0.03;
+                }
+            }
+            ExpertAction::Groundwork => {
+                if !progress_ready
+                    && state.buffs.innovation == 0
+                    && state.buffs.great_strides == 0
+                    && d_cost <= state.durability
+                {
+                    w *= if state.buffs.muscle_memory > 0 || state.buffs.veneration > 0 {
+                        5.8
+                    } else if need_major_prog {
+                        2.0
+                    } else {
+                        0.4
+                    };
+                } else {
+                    w *= 0.06;
+                }
+            }
+            ExpertAction::RapidSynthesis => {
+                if !progress_ready
+                    && state.durability > 15
+                    && state.durability.saturating_sub(d_cost) > 5
+                    && state.buffs.innovation == 0
+                    && state.buffs.great_strides == 0
+                    && prog_rem > p_ground * 2
+                {
+                    w *= if state.buffs.muscle_memory > 0 || state.buffs.veneration > 0 {
+                        4.8
+                    } else if matches!(cond, CraftCondition::Centered | CraftCondition::Malleable) {
+                        1.5
+                    } else {
+                        // 无坚信/无崇敬且非安定/大进展球时，不盲目硬赌 50% 高速制作
+                        0.30
+                    };
+                } else {
+                    w *= 0.03;
+                }
+            }
+            ExpertAction::CarefulSynthesis => {
+                if !progress_ready && state.buffs.innovation == 0 && state.buffs.great_strides == 0
+                {
+                    w *= if state.buffs.veneration > 0 { 3.6 } else { 0.8 };
+                } else {
+                    w *= 0.04;
+                }
+            }
+            ExpertAction::BasicSynthesis | ExpertAction::PrudentSynthesis => {
+                if !progress_ready
+                    && state.buffs.veneration > 0
+                    && state.buffs.innovation == 0
+                    && state.buffs.great_strides == 0
+                {
+                    w *= 1.5;
+                } else {
+                    w *= 0.04;
+                }
+            }
+            ExpertAction::DelicateSynthesis => {
+                if prog_rem > p_careful
+                    && state.buffs.innovation > 0
+                    && state.buffs.inner_quiet >= 4
+                {
+                    w *= 3.4;
+                } else {
+                    w *= 0.35;
+                }
+            }
+            ExpertAction::BasicTouch => {
+                if progress_ready || state.buffs.innovation > 0 {
+                    w *= 3.4;
+                } else {
+                    w *= 1.4;
+                }
+            }
+            ExpertAction::StandardTouch => {
+                let is_combo = state.buffs.combo == ExpertCombo::BasicTouch;
+                if is_combo {
+                    w *= if state.buffs.inner_quiet >= 9 || state.buffs.innovation > 0 {
+                        5.2
+                    } else {
+                        3.4
+                    };
+                } else {
+                    w *= 0.25;
+                }
+            }
+            ExpertAction::AdvancedTouch => {
+                let is_combo = state.buffs.combo == ExpertCombo::StandardTouch;
+                w *= if is_combo { 6.2 } else { 0.2 };
+            }
+            ExpertAction::RefinedTouch => {
+                if state.buffs.inner_quiet <= 8 {
+                    w *= 5.6;
+                } else {
+                    w *= 0.15;
+                }
+            }
+            ExpertAction::PrudentTouch => {
+                if state.buffs.innovation > 0 || progress_ready {
+                    w *= if state.durability <= 25 { 4.2 } else { 3.0 };
+                } else {
+                    w *= 1.5;
+                }
+            }
+            ExpertAction::PreparatoryTouch => {
+                if state.buffs.trained_perfection_active {
+                    // 绝技激活 + 坯料加工 = 0 耐久 200% 品质 + 2 内静，顶级收益！
+                    w *= if state.buffs.innovation > 0 {
+                        11.0
+                    } else {
+                        6.5
+                    };
+                } else if state.durability > d_cost.saturating_add(5) {
+                    w *= if d_cost <= 10 {
+                        4.8
+                    } else if state.buffs.inner_quiet <= 6 {
+                        2.4
+                    } else {
+                        1.4
+                    };
+                } else {
+                    w *= 0.05;
+                }
+            }
+            ExpertAction::TrainedFinesse => {
+                if state.buffs.inner_quiet >= 10 && !in_byregot_window {
+                    w *= if state.durability <= 20 { 5.5 } else { 2.8 };
+                } else {
+                    w *= 0.15;
+                }
+            }
+            ExpertAction::HastyTouch => {
+                if state.buffs.combo == ExpertCombo::None && state.durability > 10 {
+                    w *= if state.cp < res.min_cp.saturating_add(120) {
+                        3.4
+                    } else {
+                        1.1
+                    };
+                } else {
+                    w *= 0.2;
+                }
+            }
+            ExpertAction::DaringTouch => {
+                // 冒进预备仅持续 1 回合（0 CP / 150% 品质 / +1 内静），安全耐久下给予充分高先验权重
+                if state.durability > d_cost.saturating_add(5) && !in_byregot_window {
+                    w *= if state.buffs.innovation > 0 {
+                        6.8
+                    } else if state.cp < res.min_cp.saturating_add(160) {
+                        5.6
+                    } else {
+                        4.0
+                    };
+                } else {
+                    w *= 0.1;
+                }
+            }
+            ExpertAction::TrainedPerfection => {
+                if state.buffs.innovation > 0 && state.cp >= res.min_cp.saturating_add(96) {
+                    w *= 4.6;
+                } else if state.durability <= 25 {
+                    w *= 3.8;
+                } else {
+                    w *= 1.8;
+                }
+            }
+            ExpertAction::HeartAndSoul => {
+                if low_dur_emergency && has_recovery {
+                    // 低耐久紧急态应先安全修耐再考虑交出一次性专心致志
+                    w *= 0.2;
+                } else if cond == CraftCondition::Normal
+                    && (state.buffs.inner_quiet <= 8 || state.buffs.veneration > 0)
+                {
+                    w *= 2.4;
+                } else {
+                    w *= 0.4;
+                }
+            }
+            ExpertAction::Observe => {
+                w *= if cond == CraftCondition::GoodOmen && !in_byregot_window {
+                    3.0
+                } else {
+                    0.2
+                };
+            }
+            ExpertAction::CarefulObservation => {
+                if cond == CraftCondition::Normal
+                    && state.buffs.great_strides > 0
+                    && in_byregot_window
+                {
+                    // 阔步已就绪且白球时用设计变动摸红球打比尔格（+2600 免费品质）
+                    w *= 7.5;
+                } else if cond == CraftCondition::Normal && state.buffs.inner_quiet >= 8 {
+                    w *= 0.6;
+                } else {
+                    w *= 0.04;
+                }
+            }
+            _ => {}
+        }
+
+        // 5. 高难特殊状态球精准加成
+        match cond {
+            CraftCondition::Pliant => match act {
+                ExpertAction::Manipulation
+                    if state.buffs.manipulation <= 1
+                        && state.cp >= res.min_cp.saturating_add(120) =>
+                {
+                    w *= 5.5;
+                }
+                ExpertAction::ImmaculateMend
+                    if missing_dur >= 30 && state.buffs.manipulation <= 1 =>
+                {
+                    w *= 5.5;
+                }
+                ExpertAction::MasterMend if missing_dur >= 25 && state.buffs.manipulation <= 1 => {
+                    w *= 3.2;
+                }
+                ExpertAction::WasteNot2
+                    if state.buffs.waste_not == 0
+                        && state.buffs.manipulation <= 2
+                        && state.cp >= res.min_cp.saturating_add(180) =>
+                {
+                    w *= 3.6;
+                }
+                ExpertAction::PreparatoryTouch
+                    if state.durability > d_cost.saturating_add(5) && !in_byregot_window =>
+                {
+                    w *= 3.0;
+                }
+                _ => {}
+            },
+            CraftCondition::Primed => match act {
+                ExpertAction::Manipulation
+                    if state.buffs.manipulation <= 1
+                        && state.durability >= 15
+                        && state.cp >= res.min_cp.saturating_add(150) =>
+                {
+                    w *= 5.0;
+                }
+                ExpertAction::Innovation
+                    if state.buffs.innovation <= 1
+                        && state.buffs.veneration == 0
+                        && (progress_ready || state.buffs.inner_quiet >= 2) =>
+                {
+                    w *= 4.5;
+                }
+                ExpertAction::WasteNot2
+                    if state.buffs.waste_not == 0
+                        && state.buffs.manipulation <= 2
+                        && state.cp >= res.min_cp.saturating_add(200) =>
+                {
+                    w *= 3.5;
+                }
+                ExpertAction::Veneration
+                    if !progress_ready
+                        && need_major_prog
+                        && state.buffs.veneration == 0
+                        && state.buffs.innovation == 0 =>
+                {
+                    w *= 3.8;
+                }
+                _ => {}
+            },
+            CraftCondition::Centered => match act {
+                ExpertAction::RapidSynthesis
+                    if !progress_ready
+                        && state.durability > 15
+                        && prog_rem > p_ground * 2
+                        && state.buffs.innovation == 0 =>
+                {
+                    w *= 4.5;
+                }
+                ExpertAction::DaringTouch
+                    if state.durability > d_cost.saturating_add(5) && !in_byregot_window =>
+                {
+                    // 安定 + 冒进预备：0 CP / 85% 成功率 / 150% 品质效率，极高收益
+                    w *= 7.5;
+                }
+                ExpertAction::HastyTouch
+                    if state.durability > 15
+                        && state.buffs.combo == ExpertCombo::None
+                        && !in_byregot_window =>
+                {
+                    w *= 3.6;
+                }
+                _ => {}
+            },
+            CraftCondition::Malleable => match act {
+                ExpertAction::RapidSynthesis
+                    if !progress_ready && state.durability > 15 && state.buffs.innovation == 0 =>
+                {
+                    w *= 3.8;
+                }
+                ExpertAction::Groundwork
+                | ExpertAction::IntensiveSynthesis
+                | ExpertAction::CarefulSynthesis
+                    if !progress_ready
+                        && !(low_dur_emergency && has_recovery)
+                        && state.buffs.innovation == 0 =>
+                {
+                    w *= 3.8;
+                }
+                _ => {}
+            },
+            CraftCondition::Sturdy => match act {
+                ExpertAction::DaringTouch
+                    if state.durability > d_cost.saturating_add(5) && !in_byregot_window =>
+                {
+                    // 结实 + 冒进预备：0 CP / 5 耐久 / 150% 品质效率，高结实配方极高性价比
+                    w *= 7.0;
+                }
+                ExpertAction::HastyTouch
+                    if state.durability > 15
+                        && state.buffs.combo == ExpertCombo::None
+                        && !in_byregot_window =>
+                {
+                    // 结实仓促仅耗 5 耐久且 0 CP，并触发冒进预备，大幅省蓝
+                    w *= 4.6;
+                }
+                ExpertAction::Groundwork
+                    if !progress_ready
+                        && !(low_dur_emergency && has_recovery)
+                        && state.buffs.innovation == 0
+                        && (state.buffs.veneration > 0 || state.buffs.muscle_memory > 0) =>
+                {
+                    w *= 3.0;
+                }
+                _ => {}
+            },
+            CraftCondition::Good | CraftCondition::Excellent => match act {
+                ExpertAction::ByregotsBlessing
+                    if (in_byregot_window
+                        || state.quality.saturating_add(q_gain) >= spec.max_quality)
+                        && state.buffs.great_strides > 0 =>
+                {
+                    w *= 8.0;
+                }
+                ExpertAction::PreciseTouch
+                    if state.durability > 10
+                        && !in_byregot_window
+                        && (state.buffs.inner_quiet < 10 || state.buffs.innovation > 0) =>
+                {
+                    w *= 6.0;
+                }
+                ExpertAction::TricksOfTheTrade if state.cp >= spec.max_cp => {
+                    // 满蓝状态下秘诀只能回 +0 CP，压低先验杜绝空挥
+                    w *= 0.02;
+                }
+                ExpertAction::TricksOfTheTrade if state.cp.saturating_add(15) <= spec.max_cp => {
+                    w *= if state.buffs.inner_quiet >= 10 && state.buffs.innovation == 0 {
+                        7.0
+                    } else {
+                        4.8
+                    };
+                }
+                ExpertAction::IntensiveSynthesis
+                    if !progress_ready
+                        && state.buffs.innovation == 0
+                        && (state.buffs.veneration > 0 || state.buffs.muscle_memory > 0) =>
+                {
+                    w *= 4.5;
+                }
+                _ => {}
+            },
+            CraftCondition::GoodOmen => match act {
+                ExpertAction::GreatStrides
+                    if in_byregot_window && state.buffs.great_strides == 0 =>
+                {
+                    w *= 8.5;
+                }
+                ExpertAction::Innovation
+                    if state.buffs.innovation == 0
+                        && (progress_ready || state.buffs.inner_quiet >= 2) =>
+                {
+                    w *= 5.0;
+                }
+                ExpertAction::TrainedPerfection if !in_byregot_window => w *= 3.5,
+                ExpertAction::Observe if !in_byregot_window => w *= 2.6,
+                ExpertAction::Veneration
+                    if !progress_ready && need_major_prog && state.buffs.veneration == 0 =>
+                {
+                    w *= 3.0;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+
+        // 低耐久应急保护（dur <= 15 且缺失耐久 >= 30 且无持续掌握托底或 dur <= 10）：
+        // 压低所有仍会消耗耐久的非收尾动作，确保先修耐/续航再行动，避免落入 dur <= 10 高危区。
+        if low_dur_emergency
+            && has_recovery
+            && missing_dur >= 30
+            && (state.durability <= 10 || state.buffs.manipulation <= 1)
+            && d_cost > 0
+        {
+            w *= 0.12;
+        }
+
+        raw.push((act, w.max(0.005)));
+    }
+
+    let sum: f32 = raw.iter().map(|(_, w)| *w).sum();
+    if sum > 0.0 {
+        for (_, w) in &mut raw {
+            *w /= sum;
+        }
+    }
+    raw
+}
+
+// ═══════════════════════════════════════════════════════════
+// 零堆分配高速高难专家 Rollout 策略（进展留一线 → 叠满内静 → 续航提品 → 阔步比尔格 → 作业完工）
+// ═══════════════════════════════════════════════════════════
+
+/// 检查动作在 rollout 中是否安全合法（合法、不即刻炸炉、且不触发过早低品完工）
+#[inline]
+fn rollout_action_ok(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    act: ExpertAction,
+    allow_finish: bool,
+) -> bool {
+    if !ExpertSim::is_legal(state, spec, act) {
+        return false;
+    }
+    let p_gain = ExpertSim::progress_gain(state, spec, act);
+    let is_det = ExpertSim::success_rate(state, act) >= 100;
+    let would_finish =
+        is_det && p_gain > 0 && state.progress.saturating_add(p_gain) >= spec.max_progress;
+    let d_cost = ExpertSim::durability_cost(state, act);
+    if d_cost > 0 && d_cost >= state.durability && !would_finish {
+        return false;
+    }
+    if would_finish && !allow_finish {
+        let q_gain = ExpertSim::quality_gain(state, spec, act);
+        if state.quality.saturating_add(q_gain) < spec.max_quality {
+            return false;
+        }
+    }
+    true
+}
+
+/// 辅助：检查执行该动作（按白球）后是否仍能留足确定性收尾空间
+#[inline]
+fn rollout_keeps_finishable(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    act: ExpertAction,
+) -> bool {
+    let Some(out) = ExpertSim::apply_step(state, spec, act, true, CraftCondition::Normal) else {
+        return false;
+    };
+    if out.next_state.is_broken(spec) {
+        return false;
+    }
+    if !can_finish_deterministically(&out.next_state, spec) {
+        return false;
+    }
+    if act.success_rate(state.condition) < 100
+        && let Some(fail_out) =
+            ExpertSim::apply_step(state, spec, act, false, CraftCondition::Normal)
+        && (fail_out.next_state.is_broken(spec)
+            || !can_finish_deterministically(&fail_out.next_state, spec))
+    {
+        return false;
+    }
+    true
+}
+
+fn pick_finish_progress_action(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+) -> Option<ExpertAction> {
+    let prog_rem = spec.max_progress.saturating_sub(state.progress);
+    let (_, _, p_ground) = base_normal_synth_potencies(spec);
+
+    // 1. 尝试一步直接完工（优先 0 CP 制作 -> 稳手必中高速 -> 模范 -> 集中 -> 坯料 -> 俭约制作）
+    for act in [
+        ExpertAction::BasicSynthesis,
+        ExpertAction::RapidSynthesis,
+        ExpertAction::CarefulSynthesis,
+        ExpertAction::IntensiveSynthesis,
+        ExpertAction::PrudentSynthesis,
+        ExpertAction::Groundwork,
+    ] {
+        if ExpertSim::is_legal(state, spec, act)
+            && ExpertSim::success_rate(state, act) >= 100
+            && state
+                .progress
+                .saturating_add(ExpertSim::progress_gain(state, spec, act))
+                >= spec.max_progress
+        {
+            return Some(act);
+        }
+    }
+
+    // 2. 耐久极低（<= 15）且一步确定性完不了工：优先修耐久再推进展，绝不低耐硬赌高速制作！
+    if state.durability <= 15 {
+        let missing_dur = spec.max_durability.saturating_sub(state.durability);
+        if missing_dur >= 30 && ExpertSim::is_legal(state, spec, ExpertAction::ImmaculateMend) {
+            return Some(ExpertAction::ImmaculateMend);
+        }
+        if missing_dur >= 20 && ExpertSim::is_legal(state, spec, ExpertAction::MasterMend) {
+            return Some(ExpertAction::MasterMend);
+        }
+        if state.durability > 10
+            && state.buffs.manipulation == 0
+            && ExpertSim::is_legal(state, spec, ExpertAction::Manipulation)
+        {
+            return Some(ExpertAction::Manipulation);
+        }
+        if ExpertSim::is_legal(state, spec, ExpertAction::TrainedPerfection) {
+            return Some(ExpertAction::TrainedPerfection);
+        }
+    }
+
+    // 3. 剩余进展大时补崇敬再推
+    if state.buffs.veneration == 0
+        && prog_rem > p_ground
+        && ExpertSim::is_legal(state, spec, ExpertAction::Veneration)
+        && state.cp >= 18
+    {
+        return Some(ExpertAction::Veneration);
+    }
+
+    // 3.5 高耐久（>= 25）且 CP 不足以纯靠确定性技能推完大额进展时，在高耐缓冲期安全尝试 0 CP 高速制作
+    let (p_basic, _, _) = base_normal_synth_potencies(spec);
+    let max_basic_total = p_basic.saturating_mul(u32::from(state.durability.div_ceil(10)));
+    if state.durability >= 25
+        && prog_rem > max_basic_total
+        && state.cp < 18
+        && rollout_action_ok(state, spec, ExpertAction::RapidSynthesis, true)
+    {
+        return Some(ExpertAction::RapidSynthesis);
+    }
+
+    for act in [
+        ExpertAction::IntensiveSynthesis,
+        ExpertAction::Groundwork,
+        ExpertAction::CarefulSynthesis,
+        ExpertAction::PrudentSynthesis,
+        ExpertAction::BasicSynthesis,
+        ExpertAction::RapidSynthesis,
+    ] {
+        if act == ExpertAction::RapidSynthesis && state.durability <= 15 {
+            continue;
+        }
+        if rollout_action_ok(state, spec, act, true) {
+            if act == ExpertAction::Groundwork
+                && ExpertSim::durability_cost(state, act) > state.durability
+            {
+                continue;
+            }
+            return Some(act);
+        }
+    }
+    // 终极兜底：完全无蓝修耐且无确定性动作可用时才允许最后尝试剩余合法动作
+    [
+        ExpertAction::CarefulSynthesis,
+        ExpertAction::BasicSynthesis,
+        ExpertAction::RapidSynthesis,
+    ]
+    .into_iter()
+    .find(|&act| ExpertSim::is_legal(state, spec, act))
+}
+
+/// 零堆分配高难专家 Rollout 策略（含轻量随机扰动以平滑期望估计）
+fn pick_expert_rollout_action(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    rng: &mut FastRng,
+) -> Option<ExpertAction> {
+    let prog_rem = spec.max_progress.saturating_sub(state.progress);
+    let qual_rem = spec.max_quality.saturating_sub(state.quality);
+    let (_, p_careful, p_ground) = base_normal_synth_potencies(spec);
+    let cond = state.condition;
+    let missing_dur = spec.max_durability.saturating_sub(state.durability);
+
+    // 0. 开炉第 1 步
+    if state.step == 1 {
+        if spec.max_progress >= 5000 && ExpertSim::is_legal(state, spec, ExpertAction::MuscleMemory)
+        {
+            if rng.next_f32() < 0.85 || !ExpertSim::is_legal(state, spec, ExpertAction::Reflect) {
+                return Some(ExpertAction::MuscleMemory);
+            }
+            return Some(ExpertAction::Reflect);
+        }
+        if ExpertSim::is_legal(state, spec, ExpertAction::Reflect) {
+            return Some(ExpertAction::Reflect);
+        }
+    }
+
+    // 1. 品质已满 -> 立即收尾完工
+    if qual_rem == 0 {
+        return pick_finish_progress_action(state, spec);
+    }
+
+    // 2. 检查是否还能继续安全推品质；若资源枯竭则保底收尾完工
+    if !has_safe_quality_continuation(state, spec) {
+        return pick_finish_progress_action(state, spec);
+    }
+
+    let res = compute_finish_reserve(state, spec);
+    let progress_ready = prog_rem <= p_careful
+        || (prog_rem <= p_ground && state.buffs.veneration == 0 && state.buffs.muscle_memory == 0);
+    let in_byregot = should_enter_byregot_finisher(state, spec);
+
+    // 3. 紧急耐久保护（防止后续断耐炸炉：dur <= 10 无视掌握层数立即修耐，dur <= 15 优先回耐）
+    if state.durability <= 15 && !in_byregot {
+        let urgent_break = state.durability <= 10;
+        if missing_dur >= 30
+            && (urgent_break || state.buffs.manipulation <= 1)
+            && rollout_action_ok(state, spec, ExpertAction::ImmaculateMend, false)
+            && (urgent_break
+                || state.cp >= ExpertSim::cp_cost(state, ExpertAction::ImmaculateMend) + 20)
+        {
+            return Some(ExpertAction::ImmaculateMend);
+        }
+        if (urgent_break || state.buffs.manipulation == 0)
+            && missing_dur >= 20
+            && rollout_action_ok(state, spec, ExpertAction::MasterMend, false)
+            && (urgent_break
+                || state.cp >= ExpertSim::cp_cost(state, ExpertAction::MasterMend) + 20)
+        {
+            return Some(ExpertAction::MasterMend);
+        }
+        if state.buffs.manipulation == 0
+            && state.durability > 10
+            && rollout_action_ok(state, spec, ExpertAction::Manipulation, false)
+            && state.cp >= ExpertSim::cp_cost(state, ExpertAction::Manipulation) + 40
+        {
+            return Some(ExpertAction::Manipulation);
+        }
+        if rollout_action_ok(state, spec, ExpertAction::TrainedPerfection, false) {
+            return Some(ExpertAction::TrainedPerfection);
+        }
+    }
+
+    // 4. 顶级状态球跨阶段优先（高效掌握/巧夺天工、长持续掌握）
+    if !in_byregot {
+        if cond == CraftCondition::Pliant {
+            if state.buffs.manipulation <= 1
+                && state.cp >= res.min_cp + 160
+                && rollout_action_ok(state, spec, ExpertAction::Manipulation, false)
+            {
+                return Some(ExpertAction::Manipulation);
+            }
+            if missing_dur >= 35
+                && state.buffs.manipulation <= 1
+                && state.cp >= res.min_cp + 140
+                && rollout_action_ok(state, spec, ExpertAction::ImmaculateMend, false)
+            {
+                return Some(ExpertAction::ImmaculateMend);
+            }
+        }
+        if cond == CraftCondition::Primed
+            && state.buffs.manipulation <= 1
+            && state.durability >= 15
+            && state.cp >= res.min_cp + 220
+            && rollout_action_ok(state, spec, ExpertAction::Manipulation, false)
+        {
+            return Some(ExpertAction::Manipulation);
+        }
+    }
+
+    // 5. 进展留一线阶段（推到 prog_rem <= p_careful 且绝不提前完工）
+    if !progress_ready && state.buffs.innovation == 0 && state.buffs.great_strides == 0 {
+        // 进展期遇红球：优先秘诀/集中加工/集中制作
+        if matches!(cond, CraftCondition::Good | CraftCondition::Excellent) {
+            if (state.buffs.muscle_memory > 0 || state.buffs.veneration > 0)
+                && rollout_action_ok(state, spec, ExpertAction::IntensiveSynthesis, false)
+                && rollout_keeps_finishable(state, spec, ExpertAction::IntensiveSynthesis)
+            {
+                return Some(ExpertAction::IntensiveSynthesis);
+            }
+            if state.buffs.inner_quiet < 10
+                && state.durability > 15
+                && rollout_action_ok(state, spec, ExpertAction::PreciseTouch, false)
+                && rollout_keeps_finishable(state, spec, ExpertAction::PreciseTouch)
+            {
+                return Some(ExpertAction::PreciseTouch);
+            }
+            if state.cp + 20 <= spec.max_cp
+                && rollout_action_ok(state, spec, ExpertAction::TricksOfTheTrade, false)
+            {
+                return Some(ExpertAction::TricksOfTheTrade);
+            }
+        }
+
+        // 坚信或大额进展期开崇敬
+        if state.buffs.veneration == 0
+            && prog_rem > p_ground
+            && state.cp >= res.min_cp + 60
+            && rollout_action_ok(state, spec, ExpertAction::Veneration, false)
+        {
+            return Some(ExpertAction::Veneration);
+        }
+
+        // 坚信/崇敬下高效推进展（严格保证不提前完工且绝不低耐久赌高速制作）
+        if state.buffs.muscle_memory > 0 || state.buffs.veneration > 0 {
+            if state.durability > 15
+                && (cond == CraftCondition::Centered
+                    || cond == CraftCondition::Malleable
+                    || prog_rem > p_ground * 3)
+                && rollout_action_ok(state, spec, ExpertAction::RapidSynthesis, false)
+                && rollout_keeps_finishable(state, spec, ExpertAction::RapidSynthesis)
+            {
+                return Some(ExpertAction::RapidSynthesis);
+            }
+            if rollout_action_ok(state, spec, ExpertAction::Groundwork, false)
+                && ExpertSim::durability_cost(state, ExpertAction::Groundwork) <= state.durability
+                && rollout_keeps_finishable(state, spec, ExpertAction::Groundwork)
+            {
+                return Some(ExpertAction::Groundwork);
+            }
+            if rollout_action_ok(state, spec, ExpertAction::CarefulSynthesis, false)
+                && rollout_keeps_finishable(state, spec, ExpertAction::CarefulSynthesis)
+            {
+                return Some(ExpertAction::CarefulSynthesis);
+            }
+        }
+    }
+
+    // 6. 阔步 + 改革 + 比尔格收尾品质窗口
+    if in_byregot {
+        // 先看当前一发比尔格是否已直接满品或阔步+改革均齐备
+        if state.buffs.great_strides > 0 {
+            if state.buffs.innovation == 0
+                && rollout_action_ok(state, spec, ExpertAction::QuickInnovation, false)
+            {
+                return Some(ExpertAction::QuickInnovation);
+            }
+            if state.buffs.innovation == 0
+                && state.buffs.great_strides >= 2
+                && state.cp >= res.min_cp + 42
+                && rollout_action_ok(state, spec, ExpertAction::Innovation, false)
+            {
+                return Some(ExpertAction::Innovation);
+            }
+            // 白球且有设计变动且当前比尔格未直接满品：0 耗摸红球
+            if cond == CraftCondition::Normal
+                && state.buffs.careful_observation_charges > 0
+                && state.quality.saturating_add(ExpertSim::quality_gain(
+                    state,
+                    spec,
+                    ExpertAction::ByregotsBlessing,
+                )) < spec.max_quality
+                && rollout_action_ok(state, spec, ExpertAction::CarefulObservation, false)
+            {
+                return Some(ExpertAction::CarefulObservation);
+            }
+            if rollout_action_ok(state, spec, ExpertAction::ByregotsBlessing, false)
+                && rollout_keeps_finishable(state, spec, ExpertAction::ByregotsBlessing)
+            {
+                return Some(ExpertAction::ByregotsBlessing);
+            }
+        } else {
+            // 良兆直接开阔步 -> 下回合必红球打比尔格！
+            if cond == CraftCondition::GoodOmen
+                && state.cp >= res.min_cp + 56
+                && rollout_action_ok(state, spec, ExpertAction::GreatStrides, false)
+            {
+                return Some(ExpertAction::GreatStrides);
+            }
+            // 先保证有改革再开阔步
+            if state.buffs.innovation == 0 {
+                if state.cp >= res.min_cp + 74
+                    && rollout_action_ok(state, spec, ExpertAction::Innovation, false)
+                {
+                    return Some(ExpertAction::Innovation);
+                }
+                if rollout_action_ok(state, spec, ExpertAction::QuickInnovation, false) {
+                    return Some(ExpertAction::QuickInnovation);
+                }
+            }
+            if state.cp >= res.min_cp + 56
+                && rollout_action_ok(state, spec, ExpertAction::GreatStrides, false)
+            {
+                return Some(ExpertAction::GreatStrides);
+            }
+            if rollout_action_ok(state, spec, ExpertAction::ByregotsBlessing, false)
+                && rollout_keeps_finishable(state, spec, ExpertAction::ByregotsBlessing)
+            {
+                return Some(ExpertAction::ByregotsBlessing);
+            }
+        }
+    }
+
+    // 7. 品质推进主循环（续航 + 改革 + 叠内静至 10 + 满内静高性价比提品）
+    // 7a. 绝技激活时：先确保改革，再白嫖 0 耐久坯料加工！
+    if state.buffs.trained_perfection_active {
+        if state.buffs.innovation == 0
+            && state.cp >= res.min_cp + 58
+            && rollout_action_ok(state, spec, ExpertAction::Innovation, false)
+        {
+            return Some(ExpertAction::Innovation);
+        }
+        if rollout_action_ok(state, spec, ExpertAction::PreparatoryTouch, false)
+            && rollout_keeps_finishable(state, spec, ExpertAction::PreparatoryTouch)
+        {
+            return Some(ExpertAction::PreparatoryTouch);
+        }
+    }
+
+    // 7b. 状态球特化动作
+    match cond {
+        CraftCondition::Good | CraftCondition::Excellent => {
+            if state.buffs.inner_quiet < 10
+                && state.durability > 15
+                && rollout_action_ok(state, spec, ExpertAction::PreciseTouch, false)
+                && rollout_keeps_finishable(state, spec, ExpertAction::PreciseTouch)
+            {
+                return Some(ExpertAction::PreciseTouch);
+            }
+            if state.buffs.innovation > 0
+                && state.durability > 15
+                && state.cp >= res.min_cp + 80
+                && rollout_action_ok(state, spec, ExpertAction::PreciseTouch, false)
+                && rollout_keeps_finishable(state, spec, ExpertAction::PreciseTouch)
+                && rng.next_f32() < 0.70
+            {
+                return Some(ExpertAction::PreciseTouch);
+            }
+            if state.cp + 15 <= spec.max_cp
+                && rollout_action_ok(state, spec, ExpertAction::TricksOfTheTrade, false)
+            {
+                return Some(ExpertAction::TricksOfTheTrade);
+            }
+            if rollout_action_ok(state, spec, ExpertAction::PreciseTouch, false)
+                && rollout_keeps_finishable(state, spec, ExpertAction::PreciseTouch)
+            {
+                return Some(ExpertAction::PreciseTouch);
+            }
+        }
+        CraftCondition::Pliant => {
+            if state.buffs.waste_not == 0
+                && state.buffs.manipulation == 0
+                && state.cp >= res.min_cp + 220
+                && rollout_action_ok(state, spec, ExpertAction::WasteNot2, false)
+            {
+                return Some(ExpertAction::WasteNot2);
+            }
+            if state.durability
+                > ExpertSim::durability_cost(state, ExpertAction::PreparatoryTouch) + 5
+                && rollout_action_ok(state, spec, ExpertAction::PreparatoryTouch, false)
+                && rollout_keeps_finishable(state, spec, ExpertAction::PreparatoryTouch)
+            {
+                return Some(ExpertAction::PreparatoryTouch);
+            }
+        }
+        CraftCondition::Primed => {
+            if state.buffs.innovation <= 1
+                && state.cp >= res.min_cp + 100
+                && rollout_action_ok(state, spec, ExpertAction::Innovation, false)
+            {
+                return Some(ExpertAction::Innovation);
+            }
+        }
+        CraftCondition::Centered => {
+            if state.buffs.expedience
+                && rollout_action_ok(state, spec, ExpertAction::DaringTouch, false)
+                && rollout_keeps_finishable(state, spec, ExpertAction::DaringTouch)
+            {
+                return Some(ExpertAction::DaringTouch);
+            }
+            if state.buffs.combo == ExpertCombo::None
+                && rollout_action_ok(state, spec, ExpertAction::HastyTouch, false)
+                && rollout_keeps_finishable(state, spec, ExpertAction::HastyTouch)
+            {
+                return Some(ExpertAction::HastyTouch);
+            }
+        }
+        CraftCondition::Sturdy => {
+            if state.buffs.expedience
+                && state.durability
+                    > ExpertSim::durability_cost(state, ExpertAction::DaringTouch) + 5
+                && rollout_action_ok(state, spec, ExpertAction::DaringTouch, false)
+                && rollout_keeps_finishable(state, spec, ExpertAction::DaringTouch)
+            {
+                return Some(ExpertAction::DaringTouch);
+            }
+            if state.buffs.combo == ExpertCombo::None
+                && state.durability > 15
+                && rollout_action_ok(state, spec, ExpertAction::HastyTouch, false)
+                && rollout_keeps_finishable(state, spec, ExpertAction::HastyTouch)
+            {
+                return Some(ExpertAction::HastyTouch);
+            }
+            if state.buffs.innovation > 0
+                && state.cp >= res.min_cp + 220
+                && rollout_action_ok(state, spec, ExpertAction::PreparatoryTouch, false)
+                && rollout_keeps_finishable(state, spec, ExpertAction::PreparatoryTouch)
+            {
+                return Some(ExpertAction::PreparatoryTouch);
+            }
+        }
+        CraftCondition::GoodOmen => {
+            if state.buffs.innovation == 0
+                && state.cp >= res.min_cp + 80
+                && rollout_action_ok(state, spec, ExpertAction::Innovation, false)
+            {
+                return Some(ExpertAction::Innovation);
+            }
+            if state.buffs.trained_perfection_available
+                && state.cp >= res.min_cp + 96
+                && rollout_action_ok(state, spec, ExpertAction::TrainedPerfection, false)
+            {
+                return Some(ExpertAction::TrainedPerfection);
+            }
+        }
+        _ => {}
+    }
+
+    // 7c. 常规续航（保持掌握覆盖、在合适耐久用巧夺天工）
+    if state.buffs.manipulation == 0
+        && state.buffs.innovation == 0
+        && state.durability >= 15
+        && state.cp >= res.min_cp + 240
+        && rollout_action_ok(state, spec, ExpertAction::Manipulation, false)
+    {
+        return Some(ExpertAction::Manipulation);
+    }
+    if missing_dur >= 40
+        && state.buffs.manipulation <= 1
+        && state.cp >= res.min_cp + 220
+        && rollout_action_ok(state, spec, ExpertAction::ImmaculateMend, false)
+    {
+        return Some(ExpertAction::ImmaculateMend);
+    }
+
+    // 7d. 保持改革覆盖
+    if state.buffs.innovation == 0
+        && (state.buffs.inner_quiet >= 2 || state.cp >= res.min_cp + 140)
+        && state.cp >= res.min_cp + 80
+        && rollout_action_ok(state, spec, ExpertAction::Innovation, false)
+    {
+        return Some(ExpertAction::Innovation);
+    }
+
+    // 7e. 改革下用绝技白嫖一次坯料加工
+    if state.buffs.trained_perfection_available
+        && state.buffs.innovation >= 2
+        && state.cp >= res.min_cp + 96
+        && rollout_action_ok(state, spec, ExpertAction::TrainedPerfection, false)
+    {
+        return Some(ExpertAction::TrainedPerfection);
+    }
+
+    // 7e-2. 挂着「冒进预备」且处于改革省蓝/高内静区间时，优先打出 0 CP 150% 品质的「冒进」
+    if state.buffs.expedience
+        && ((state.buffs.innovation > 0 && state.buffs.inner_quiet >= 8)
+            || state.cp < res.min_cp + 160)
+        && state.durability > ExpertSim::durability_cost(state, ExpertAction::DaringTouch) + 5
+        && rollout_action_ok(state, spec, ExpertAction::DaringTouch, false)
+        && rollout_keeps_finishable(state, spec, ExpertAction::DaringTouch)
+    {
+        return Some(ExpertAction::DaringTouch);
+    }
+
+    // 7f. 高性价比连击与加工动作
+    if state.buffs.combo == ExpertCombo::StandardTouch
+        && rollout_action_ok(state, spec, ExpertAction::AdvancedTouch, false)
+        && rollout_keeps_finishable(state, spec, ExpertAction::AdvancedTouch)
+    {
+        return Some(ExpertAction::AdvancedTouch);
+    }
+    if state.buffs.combo == ExpertCombo::BasicTouch {
+        if state.buffs.inner_quiet <= 8
+            && state.cp >= res.min_cp + 80
+            && rollout_action_ok(state, spec, ExpertAction::RefinedTouch, false)
+            && rollout_keeps_finishable(state, spec, ExpertAction::RefinedTouch)
+        {
+            return Some(ExpertAction::RefinedTouch);
+        }
+        if rollout_action_ok(state, spec, ExpertAction::StandardTouch, false)
+            && rollout_keeps_finishable(state, spec, ExpertAction::StandardTouch)
+        {
+            return Some(ExpertAction::StandardTouch);
+        }
+    }
+
+    // 满内静且耐久紧时用 0 耐久工匠的神技
+    if state.buffs.inner_quiet >= 10
+        && state.durability <= 15
+        && state.cp >= res.min_cp + 88
+        && rollout_action_ok(state, spec, ExpertAction::TrainedFinesse, false)
+        && rollout_keeps_finishable(state, spec, ExpertAction::TrainedFinesse)
+    {
+        return Some(ExpertAction::TrainedFinesse);
+    }
+
+    // 耐久偏低且无俭约时用 5 耐久俭约加工
+    if state.buffs.waste_not == 0
+        && state.durability <= 20
+        && state.cp >= res.min_cp + 81
+        && rollout_action_ok(state, spec, ExpertAction::PrudentTouch, false)
+        && rollout_keeps_finishable(state, spec, ExpertAction::PrudentTouch)
+    {
+        return Some(ExpertAction::PrudentTouch);
+    }
+
+    // 改革+高内静下若进展还差 1 个模范以上，可用精密制作一石二鸟同步推品+落入单步作业收尾区
+    if prog_rem > p_careful
+        && state.buffs.innovation > 0
+        && state.buffs.inner_quiet >= 6
+        && state.cp >= res.min_cp + 110
+        && rollout_action_ok(state, spec, ExpertAction::DelicateSynthesis, false)
+        && rollout_keeps_finishable(state, spec, ExpertAction::DelicateSynthesis)
+    {
+        return Some(ExpertAction::DelicateSynthesis);
+    }
+
+    // 标准 1-2-3 连击起手（54 CP 换 375% 品质，极高 CP 效率）
+    if state.cp >= res.min_cp + 74
+        && rollout_action_ok(state, spec, ExpertAction::BasicTouch, false)
+        && rollout_keeps_finishable(state, spec, ExpertAction::BasicTouch)
+    {
+        return Some(ExpertAction::BasicTouch);
+    }
+
+    // 剩余少量 CP / 耐久时继续安全榨干最后品质
+    for act in [
+        ExpertAction::TrainedFinesse,
+        ExpertAction::PrudentTouch,
+        ExpertAction::BasicTouch,
+        ExpertAction::DaringTouch,
+        ExpertAction::HastyTouch,
+        ExpertAction::ByregotsBlessing,
+    ] {
+        if rollout_action_ok(state, spec, act, false) && rollout_keeps_finishable(state, spec, act)
+        {
+            return Some(act);
+        }
+    }
+
+    // 实在无安全提品动作，转入确定性收尾
+    pick_finish_progress_action(state, spec)
+}
+
+fn expected_immediate_deltas(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    action: ExpertAction,
+) -> (i32, i32) {
+    let Some(out) = ExpertSim::apply_step(state, spec, action, true, CraftCondition::Normal) else {
+        return (0, 0);
+    };
+    let dcp = i32::from(out.next_state.cp) - i32::from(state.cp);
+    let ddur = i32::from(out.next_state.durability) - i32::from(state.durability);
+    (dcp, ddur)
+}
+
+fn classify_strategy_tag_with_ctx(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    action: ExpertAction,
+    safe_continuation: bool,
+) -> &'static str {
+    if state.step == 1 {
+        return match action {
+            ExpertAction::MuscleMemory => "坚信起手",
+            ExpertAction::Reflect => "闲静起手",
+            _ => "开炉铺垫",
+        };
+    }
+
+    if is_instant_break(state, spec, action) {
+        return "危险:耐久归零炸炉";
+    }
+    if is_rng_lethal_gamble(state, spec, action) {
+        return "危险:失败即炸炉";
+    }
+    if is_low_dur_rng_hazard(state, action) {
+        return "警告:低耐赌命";
+    }
+
+    let p_gain = ExpertSim::progress_gain(state, spec, action);
+    let q_gain = ExpertSim::quality_gain(state, spec, action);
+    if ExpertSim::success_rate(state, action) >= 100
+        && p_gain > 0
+        && state.progress.saturating_add(p_gain) >= spec.max_progress
+    {
+        let final_q = state.quality.saturating_add(q_gain);
+        if final_q >= spec.max_quality {
+            return "满品收尾";
+        }
+        if safe_continuation && final_q * 10 < spec.max_quality * 8 {
+            return "警告:低品提前完工";
+        }
+        if safe_continuation {
+            return "警告:提前完工";
+        }
+        return "保底完工";
+    }
+
+    match state.condition {
+        CraftCondition::Pliant => "高效省蓝",
+        CraftCondition::Primed => "长持续续Buff",
+        CraftCondition::GoodOmen => "良兆预铺",
+        CraftCondition::Centered if action == ExpertAction::RapidSynthesis => "安定赌高速",
+        CraftCondition::Centered
+            if matches!(action, ExpertAction::HastyTouch | ExpertAction::DaringTouch) =>
+        {
+            "安定搏加工"
+        }
+        CraftCondition::Malleable if action.is_progress_action() => "大进展推进",
+        CraftCondition::Sturdy if ExpertSim::base_durability_cost(action) >= 10 => "结实省耐",
+        CraftCondition::Good | CraftCondition::Excellent => match action {
+            ExpertAction::TricksOfTheTrade => "秘诀回蓝",
+            ExpertAction::PreciseTouch => "红球集中提品",
+            ExpertAction::ByregotsBlessing => "红球比尔格爆发",
+            ExpertAction::IntensiveSynthesis => "红球集中推进",
+            _ => "抓红球收益",
+        },
+        _ => match action {
+            ExpertAction::ByregotsBlessing => "比尔格爆发",
+            ExpertAction::ImmaculateMend
+            | ExpertAction::MasterMend
+            | ExpertAction::Manipulation => "续航回耐",
+            ExpertAction::Veneration | ExpertAction::Innovation | ExpertAction::GreatStrides => {
+                "增益铺垫"
+            }
+            ExpertAction::StellarSteadyHand => "稳手必中",
+            ExpertAction::WasteNot | ExpertAction::WasteNot2 | ExpertAction::TrainedPerfection => {
+                "省耐保护"
+            }
+            a if a.is_progress_action() => "稳健推进",
+            a if a.is_quality_action() => "稳健提品",
+            _ => "节奏调整",
+        },
+    }
+}
+
+/// 零外部依赖极速 SplitMix64 伪随机数生成器（确定性可复现）
+struct FastRng {
+    state: u64,
+}
+
+impl FastRng {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
+        }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) * (1.0 / ((1u32 << 24) as f32))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::neural::{
+        ResMlpModel, UtilityWeights, WEIGHTS_FORMAT_VERSION_V1, WEIGHTS_FORMAT_VERSION_V3,
+        WEIGHTS_FORMAT_VERSION_V4, WEIGHTS_FORMAT_VERSION_V5,
+    };
+    use craft_sim::{ConditionWeights, RecipeMatchSource};
+
+    fn test_recipe_spec(max_progress: u32, max_quality: u32) -> ExpertRecipeSpec {
+        let (quality_tiers, utility_weights) = if max_quality == 0 {
+            ([0, 0, 0], UtilityWeights::pure_completion())
+        } else {
+            (
+                [max_quality, max_quality, max_quality],
+                UtilityWeights::hard_threshold(),
+            )
+        };
+        ExpertRecipeSpec {
+            name_cn: "BellmanUnitTest".to_string(),
+            recipe_level: 776,
+            max_progress,
+            max_quality,
+            max_durability: 60,
+            base_progress: 300,
+            base_quality: 300,
+            req_craftsmanship: 0,
+            job_level: 100,
+            max_cp: 600,
+            is_expert: true,
+            manipulation_unlocked: true,
+            specialist: true,
+            conditions: ConditionWeights::from_entries(vec![(CraftCondition::Normal, 1.0)]),
+            recipe_id: None,
+            target_quality: None,
+            stellar_steady_hand_charges: 0,
+            match_source: RecipeMatchSource::ManualPreset,
+            splendorous_good_bonus: false,
+            quality_tiers,
+            utility_weights,
+        }
+    }
+
+    fn zero_neural_evaluator() -> Arc<MlpPolicyValueEvaluator> {
+        Arc::new(MlpPolicyValueEvaluator::new(
+            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V4, 16, 0),
+            None,
+        ))
+    }
+
+    #[test]
+    fn expv_v5_unbiased_additive_puct_and_auto_safety_guardrails() {
+        // 1. 验证 Auto 调度单调性（0.38 -> 0.65 -> 0.92）、逆风稳健下限与文案阈值
+        assert!((compute_auto_speed_pref(0.0) - 0.38).abs() < 1e-6);
+        assert!((compute_auto_speed_pref(0.85) - 0.38).abs() < 1e-6);
+        assert!((compute_auto_speed_pref(0.9199) - 0.38).abs() < 1e-6);
+        assert!((compute_auto_speed_pref(0.92) - 0.38).abs() < 1e-6);
+        assert!((compute_auto_speed_pref(0.95) - 0.515).abs() < 1e-5);
+        assert!((compute_auto_speed_pref(0.98) - 0.65).abs() < 1e-5);
+        assert!((compute_auto_speed_pref(0.99) - 0.785).abs() < 1e-5);
+        assert!((compute_auto_speed_pref(1.0) - 0.92).abs() < 1e-6);
+        assert!((compute_auto_speed_pref(f32::NAN) - 0.38).abs() < 1e-6);
+
+        assert_eq!(SpeedPreferenceMode::Auto.stance_label_cn(0.38), "自动·求稳");
+        assert_eq!(SpeedPreferenceMode::Auto.stance_label_cn(0.42), "自动·求稳");
+        assert_eq!(SpeedPreferenceMode::Auto.stance_label_cn(0.55), "自动·均衡");
+        assert_eq!(SpeedPreferenceMode::Auto.stance_label_cn(0.72), "自动·均衡");
+        assert_eq!(SpeedPreferenceMode::Auto.stance_label_cn(0.73), "自动·提速");
+        assert_eq!(SpeedPreferenceMode::Auto.stance_label_cn(0.92), "自动·提速");
+
+        // 2. 验证根节点三段硬安全线护栏
+        assert!((root_safety_floor(0.80) - 0.798).abs() < 1e-6);
+        assert!((root_safety_floor(0.949) - 0.947).abs() < 1e-6);
+        assert!((root_safety_floor(0.951) - 0.95).abs() < 1e-6);
+        assert!((root_safety_floor(0.97) - 0.965).abs() < 1e-6);
+        assert!((root_safety_floor(0.981) - 0.975).abs() < 1e-6);
+        assert!((root_safety_floor(0.995) - 0.987).abs() < 1e-6);
+
+        // 3. 验证 EXPV v5 (4 头) PUCT 回传：U_raw 完全不打折、步数常规+1 / 0工次+0
+        let spec = test_recipe_spec(12000, 30000);
+        let mut state = ExpertState::initial(&spec);
+        state.step = 2;
+        state.cp = 7;
+        state.durability = 60;
+        state.buffs.trained_perfection_available = false;
+        state.buffs.heart_and_soul_available = true;
+        state.buffs.quick_innovation_available = true;
+        state.buffs.careful_observation_charges = 1;
+
+        let v5_net = Arc::new(MlpPolicyValueEvaluator::new(
+            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 16, 0),
+            None,
+        ));
+        assert!(v5_net.model().is_conditioned_v5());
+        let cfg = ExpertSolverConfig {
+            c_puct: 6.0,
+            rl_discount_gamma: 0.5, // 对 EXPV v5 必须完全无视 gamma，严禁打折 U_raw！
+            speed_preference: SpeedPreferenceMode::Manual(0.5),
+            ..Default::default()
+        };
+        let res = run_rl_puct_worker_with_speed(
+            state,
+            &spec,
+            v5_net.as_ref(),
+            &cfg,
+            0.5,
+            speed_pref_to_lambda(0.5),
+            Instant::now(),
+            2026,
+        );
+        let map: HashMap<ExpertAction, RlRootActionStats> = res.edge_stats.into_iter().collect();
+        // 零权重 v5 网络 sigmoid(0) = 0.5 -> U_raw = 0.5，E_steps = 0.5 * 80 = 40.0
+        for zero_step in [ExpertAction::HeartAndSoul, ExpertAction::QuickInnovation] {
+            let st = map.get(&zero_step).expect("0工次技能应在根边");
+            let mean_u = st.value_sum / st.visits.max(1) as f64;
+            let mean_steps = st.steps_sum / st.visits.max(1) as f64;
+            assert!(
+                (mean_u - 0.5).abs() < 1e-4,
+                "v5 U_raw 不得被 gamma 打折，实际 {mean_u}"
+            );
+            assert!(
+                mean_steps >= 40.0 - 1e-3,
+                "0 工次技能首步不加步数，后续步数应 >= 40.0，实际 {mean_steps}"
+            );
+        }
+        let obs_st = map.get(&ExpertAction::Observe).expect("Observe 应在根边");
+        let obs_u = obs_st.value_sum / obs_st.visits.max(1) as f64;
+        let obs_steps = obs_st.steps_sum / obs_st.visits.max(1) as f64;
+        assert!(
+            (obs_u - 0.5).abs() < 1e-4,
+            "v5 推进步 U_raw 不得被 gamma 打折，实际 {obs_u}"
+        );
+        assert!(
+            obs_steps >= 41.0 - 1e-3,
+            "推进 1 工次的 Observe 预计剩余步数应 >= 41.0，实际 {obs_steps}"
+        );
+    }
+
+    #[test]
+    fn rl_discount_config_default_clamp_and_serde_compat() {
+        let cfg = ExpertSolverConfig::default();
+        assert!((cfg.rl_discount_gamma - 0.992).abs() < 1e-6);
+        assert!((DEFAULT_RL_DISCOUNT_GAMMA - 0.992).abs() < 1e-6);
+
+        // 旧版 JSON 缺少 rl_discount_gamma 字段时自动回落至默认值 0.992
+        let legacy_json = r#"{
+            "budget_ms": 120,
+            "num_threads": 2,
+            "c_puct": 1.25,
+            "rollout_depth": 56,
+            "top_k": 3,
+            "seed": 42
+        }"#;
+        let parsed: ExpertSolverConfig =
+            serde_json::from_str(legacy_json).expect("deserialize legacy config");
+        assert!((parsed.rl_discount_gamma - DEFAULT_RL_DISCOUNT_GAMMA).abs() < 1e-6);
+
+        // 自定义折扣可序列化/反序列化往返
+        let custom = ExpertSolverConfig {
+            rl_discount_gamma: 0.985,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&custom).expect("serialize custom config");
+        let decoded: ExpertSolverConfig =
+            serde_json::from_str(&encoded).expect("deserialize custom config");
+        assert!((decoded.rl_discount_gamma - 0.985).abs() < 1e-6);
+
+        // 边界防御夹紧
+        assert_eq!(
+            effective_rl_discount_gamma(&ExpertSolverConfig {
+                rl_discount_gamma: -0.5,
+                ..Default::default()
+            }),
+            0.0
+        );
+        assert_eq!(
+            effective_rl_discount_gamma(&ExpertSolverConfig {
+                rl_discount_gamma: 1.5,
+                ..Default::default()
+            }),
+            1.0
+        );
+        assert!(
+            (effective_rl_discount_gamma(&ExpertSolverConfig {
+                rl_discount_gamma: f32::NAN,
+                ..Default::default()
+            }) - DEFAULT_RL_DISCOUNT_GAMMA)
+                .abs()
+                < 1e-6
+        );
+
+        let solver = ExpertOnlineSolver::rl_puct(zero_neural_evaluator(), Default::default())
+            .with_rl_discount_gamma(0.995);
+        assert!((solver.config().rl_discount_gamma - 0.995).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rl_step_discount_exempts_zero_step_skills_and_terminal_transitions() {
+        let gamma = 0.992;
+        for zero_step in [
+            ExpertAction::HeartAndSoul,
+            ExpertAction::QuickInnovation,
+            ExpertAction::CarefulObservation,
+        ] {
+            assert!(!zero_step.advances_step());
+            assert_eq!(rl_step_discount(zero_step, false, gamma), 1.0);
+            assert_eq!(rl_step_discount(zero_step, true, gamma), 1.0);
+        }
+
+        for advancing in [
+            ExpertAction::BasicSynthesis,
+            ExpertAction::BasicTouch,
+            ExpertAction::Innovation,
+            ExpertAction::Observe,
+            ExpertAction::ByregotsBlessing,
+        ] {
+            assert!(advancing.advances_step());
+            assert!((rl_step_discount(advancing, false, gamma) - gamma).abs() < 1e-6);
+            assert_eq!(rl_step_discount(advancing, true, gamma), 1.0);
+        }
+    }
+
+    #[test]
+    fn rl_puct_backup_applies_bellman_gamma_only_to_value_not_probabilities() {
+        let spec = test_recipe_spec(12000, 30000);
+        let mut state = ExpertState::initial(&spec);
+        state.step = 2;
+        state.cp = 7;
+        state.durability = 60;
+        state.buffs.heart_and_soul_available = false;
+        state.buffs.quick_innovation_available = false;
+        state.buffs.careful_observation_charges = 0;
+        state.buffs.trained_perfection_available = false;
+
+        let neural = zero_neural_evaluator();
+        let deadline = Instant::now(); // 恰好执行 16 次确定性模拟
+
+        let cfg_no_disc = ExpertSolverConfig {
+            c_puct: 2.0,
+            rl_discount_gamma: 1.0,
+            ..Default::default()
+        };
+        let res_no_disc =
+            run_rl_puct_worker(state, &spec, neural.as_ref(), &cfg_no_disc, deadline, 12345);
+        assert_eq!(res_no_disc.sims, 16);
+
+        let cfg_disc = ExpertSolverConfig {
+            c_puct: 2.0,
+            rl_discount_gamma: 0.8,
+            ..Default::default()
+        };
+        let res_disc =
+            run_rl_puct_worker(state, &spec, neural.as_ref(), &cfg_disc, deadline, 12345);
+        assert_eq!(res_disc.sims, 16);
+
+        // gamma = 1.0 时，常数 0.5 网络回传均值恒为 0.5
+        for (_, st) in &res_no_disc.edge_stats {
+            if st.visits > 0 {
+                let mean_v = st.value_sum / st.visits as f64;
+                assert!(
+                    (mean_v - 0.5).abs() < 1e-5,
+                    "gamma=1.0 回传均值应为 0.5，实际 {mean_v}"
+                );
+            }
+        }
+
+        // gamma = 0.8 时，所有推进工次的非终局边均按 γ^d 折损（均值 <= 0.8 * 0.5 = 0.4），
+        // 而完工概率与满品概率保持不折损（仍为 0.5）
+        let mut checked_any = false;
+        for (_, st) in &res_disc.edge_stats {
+            if st.visits > 0 {
+                checked_any = true;
+                let mean_v = st.value_sum / st.visits as f64;
+                let mean_comp = st.completed_sum / st.visits as f64;
+                let mean_mq = st.max_qual_sum / st.visits as f64;
+                assert!(
+                    mean_v <= 0.4 + 1e-5,
+                    "gamma=0.8 非终局推进边均值应 <= 0.4，实际 {mean_v}"
+                );
+                assert!(
+                    (mean_comp - 0.5).abs() < 1e-5,
+                    "完工概率不得被 gamma 折损，实际 {mean_comp}"
+                );
+                assert!(
+                    (mean_mq - 0.5).abs() < 1e-5,
+                    "满品概率不得被 gamma 折损，实际 {mean_mq}"
+                );
+            }
+        }
+        assert!(checked_any);
+        assert!(
+            res_disc.root_value_sum < res_no_disc.root_value_sum - 1.0,
+            "gamma=0.8 根节点累计价值应显著低于 gamma=1.0"
+        );
+    }
+
+    #[test]
+    fn rl_puct_backup_does_not_discount_zero_step_skills_or_terminal_finish() {
+        let neural = zero_neural_evaluator();
+
+        // 1. 0 工次技能（专心致志 / 快捷改革 / 设计变动）在深度 1 展开时保持原始叶价值 0.5，
+        //    而推进工次技能（观察 / 仓促等）被折损为 gamma * 0.5 = 0.25
+        let spec_mid = test_recipe_spec(12000, 30000);
+        let mut mid_state = ExpertState::initial(&spec_mid);
+        mid_state.step = 2;
+        mid_state.cp = 7;
+        mid_state.durability = 60;
+        mid_state.buffs.trained_perfection_available = false;
+        mid_state.buffs.heart_and_soul_available = true;
+        mid_state.buffs.quick_innovation_available = true;
+        mid_state.buffs.careful_observation_charges = 1;
+
+        let cfg = ExpertSolverConfig {
+            c_puct: 6.0,
+            rl_discount_gamma: 0.5,
+            ..Default::default()
+        };
+        let res_mid = run_rl_puct_worker(
+            mid_state,
+            &spec_mid,
+            neural.as_ref(),
+            &cfg,
+            Instant::now(),
+            99,
+        );
+        let mid_map: HashMap<ExpertAction, RlRootActionStats> =
+            res_mid.edge_stats.into_iter().collect();
+
+        for zero_step in [
+            ExpertAction::HeartAndSoul,
+            ExpertAction::QuickInnovation,
+            ExpertAction::CarefulObservation,
+        ] {
+            let st = mid_map
+                .get(&zero_step)
+                .unwrap_or_else(|| panic!("缺少 0 工次技能边 {zero_step:?}"));
+            assert!(st.visits >= 1, "{zero_step:?} 至少应被访问 1 次");
+            let mean_v = st.value_sum / st.visits as f64;
+            assert!(
+                mean_v > 0.30,
+                "0 工次技能 {zero_step:?} 不应按推进工次折损至 <= 0.25，实际均值={mean_v:.4} (visits={})",
+                st.visits
+            );
+        }
+        let obs_st = mid_map
+            .get(&ExpertAction::Observe)
+            .expect("Observe 应存在于根边");
+        assert!(obs_st.visits >= 1);
+        let obs_mean = obs_st.value_sum / obs_st.visits as f64;
+        assert!(
+            obs_mean <= 0.25 + 1e-5,
+            "推进工次非终局技能 Observe 应被折损至 <= 0.25，实际={obs_mean:.4}"
+        );
+
+        // 2. 一步满品终局转移（BasicSynthesis 直接完工）结算 R = 1.0 不被错误额外折损；
+        //    同期推进工次的拖延动作（Observe）被 gamma = 0.5 折损，均值严格 <= 0.5
+        let spec_fin = test_recipe_spec(1000, 1000);
+        let mut fin_state = ExpertState::initial(&spec_fin);
+        fin_state.step = 10;
+        fin_state.progress = 900;
+        fin_state.quality = 1000;
+        fin_state.durability = 20;
+        fin_state.cp = 7;
+        fin_state.buffs.trained_perfection_available = false;
+        fin_state.buffs.heart_and_soul_available = false;
+        fin_state.buffs.quick_innovation_available = false;
+        fin_state.buffs.careful_observation_charges = 0;
+
+        let res_fin = run_rl_puct_worker(
+            fin_state,
+            &spec_fin,
+            neural.as_ref(),
+            &cfg,
+            Instant::now(),
+            77,
+        );
+        let fin_map: HashMap<ExpertAction, RlRootActionStats> =
+            res_fin.edge_stats.into_iter().collect();
+        let basic_st = fin_map
+            .get(&ExpertAction::BasicSynthesis)
+            .expect("BasicSynthesis 应存在于根边");
+        assert!(basic_st.visits >= 1);
+        let basic_mean = basic_st.value_sum / basic_st.visits as f64;
+        assert!(
+            (basic_mean - 1.0).abs() < 1e-5,
+            "一步满品终局边价值应严格为 1.0，不得额外折损，实际={basic_mean:.4}"
+        );
+
+        let obs_fin = fin_map
+            .get(&ExpertAction::Observe)
+            .expect("Observe 应存在于终局前根边");
+        assert!(obs_fin.visits >= 1);
+        let obs_fin_mean = obs_fin.value_sum / obs_fin.visits as f64;
+        assert!(
+            obs_fin_mean <= 0.5 + 1e-5,
+            "拖延一步的 Observe 价值应受 gamma=0.5 折损（<=0.5），实际={obs_fin_mean:.4}"
+        );
+
+        // 3. solve_rl_puct 命中确定性斩杀路径时直接返回满品 1.0，不折损
+        let solver = ExpertOnlineSolver::rl_puct(neural, cfg);
+        let out = solver.solve(&fin_state, &spec_fin);
+        assert!(out.in_deterministic_kill_zone);
+        assert_eq!(out.win_prob, 1.0);
+        assert_eq!(out.predicted_completion_prob, 1.0);
+        assert_eq!(out.predicted_max_quality_prob, 1.0);
+        assert_eq!(
+            out.recommendations[0].expected_quality,
+            spec_fin.max_quality
+        );
+        assert_eq!(out.recommendations[0].max_quality_prob, 1.0);
+        assert_eq!(out.recommendations[0].completion_prob, 1.0);
+    }
+
+    #[test]
+    fn heuristic_mcts_worker_is_bit_identical_regardless_of_rl_discount_gamma() {
+        let spec = test_recipe_spec(5000, 12000);
+        let state = ExpertState::initial(&spec);
+        let eval = HeuristicEvaluator;
+        let deadline = Instant::now(); // 恰好执行 32 次确定性模拟
+
+        let cfg_a = ExpertSolverConfig {
+            rl_discount_gamma: 0.5,
+            ..Default::default()
+        };
+        let cfg_b = ExpertSolverConfig {
+            rl_discount_gamma: 1.0,
+            ..Default::default()
+        };
+
+        let (sims_a, stats_a) = run_mcts_worker(state, &spec, &eval, &cfg_a, deadline, 2026);
+        let (sims_b, stats_b) = run_mcts_worker(state, &spec, &eval, &cfg_b, deadline, 2026);
+
+        assert_eq!(sims_a, 32);
+        assert_eq!(sims_a, sims_b);
+        assert_eq!(stats_a.len(), stats_b.len());
+        for ((act_a, st_a), (act_b, st_b)) in stats_a.iter().zip(stats_b.iter()) {
+            assert_eq!(act_a, act_b);
+            assert_eq!(st_a.visits, st_b.visits);
+            assert_eq!(st_a.value_sum.to_bits(), st_b.value_sum.to_bits());
+            assert_eq!(st_a.quality_sum.to_bits(), st_b.quality_sum.to_bits());
+            assert_eq!(st_a.completed_sum.to_bits(), st_b.completed_sum.to_bits());
+            assert_eq!(st_a.max_qual_sum.to_bits(), st_b.max_qual_sum.to_bits());
+        }
+    }
+
+    #[test]
+    fn rl_puct_v2_uses_gamma_0993_and_unified_terminal_reward() {
+        let default_cfg = ExpertSolverConfig::default();
+        assert!(
+            (effective_rl_discount_gamma_for_model(&default_cfg, 1) - 0.992).abs() < 1e-6,
+            "EXPV v1 默认折扣应为 0.992"
+        );
+        assert!(
+            (effective_rl_discount_gamma_for_model(&default_cfg, 2) - 0.993).abs() < 1e-6,
+            "EXPV v2 默认折扣应自动匹配 0.993"
+        );
+        assert!(
+            (effective_rl_discount_gamma_for_model(&default_cfg, 3) - 0.993).abs() < 1e-6,
+            "EXPV v3 默认折扣应自动匹配 0.993"
+        );
+        let custom_cfg = ExpertSolverConfig {
+            rl_discount_gamma: 0.985,
+            ..Default::default()
+        };
+        assert!((effective_rl_discount_gamma_for_model(&custom_cfg, 1) - 0.985).abs() < 1e-6);
+        assert!((effective_rl_discount_gamma_for_model(&custom_cfg, 2) - 0.985).abs() < 1e-6);
+        assert!((effective_rl_discount_gamma_for_model(&custom_cfg, 3) - 0.985).abs() < 1e-6);
+        let nan_cfg = ExpertSolverConfig {
+            rl_discount_gamma: f32::NAN,
+            ..Default::default()
+        };
+        assert!((effective_rl_discount_gamma_for_model(&nan_cfg, 1) - 0.992).abs() < 1e-6);
+        assert!((effective_rl_discount_gamma_for_model(&nan_cfg, 2) - 0.993).abs() < 1e-6);
+        assert!((effective_rl_discount_gamma_for_model(&nan_cfg, 3) - 0.993).abs() < 1e-6);
+
+        // 验证 v2 使用 unified_terminal_reward，而 v1 保留 rl_terminal_reward
+        let eval_net_v1 = MlpPolicyValueEvaluator::new(
+            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V1, 32, 1),
+            None,
+        );
+        let eval_net_v2 = MlpPolicyValueEvaluator::new(
+            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V2, 32, 1),
+            None,
+        );
+        let mut spec_hard = test_recipe_spec(1000, 10000);
+        spec_hard.quality_tiers = [10000, 10000, 10000];
+        spec_hard.utility_weights = UtilityWeights::hard_threshold();
+        let mut half_done = ExpertState::initial(&spec_hard);
+        half_done.progress = 1000;
+        half_done.quality = 5000;
+
+        let ctx_hard_v1 = RlStaticEvalContext::new(&spec_hard, &eval_net_v1, 0.0);
+        let ctx_hard_v2 = RlStaticEvalContext::new(&spec_hard, &eval_net_v2, 0.0);
+        let eval_v1 = rl_terminal_eval(&half_done, &spec_hard, &ctx_hard_v1);
+        let eval_v2 = rl_terminal_eval(&half_done, &spec_hard, &ctx_hard_v2);
+        assert!(eval_v1.value > 0.0, "EXPV v1 应沿用连续三次方保底奖励");
+        assert_eq!(
+            eval_v2.value, 0.0,
+            "EXPV v2 硬门槛未达标终局效用应严格为 0.0"
+        );
+
+        // 多档收藏：达二档未达三档应精确返回 w_1 + w_2
+        let mut spec_tier = test_recipe_spec(1000, 10000);
+        spec_tier.quality_tiers = [5000, 7500, 10000];
+        spec_tier.utility_weights = UtilityWeights::multi_tier(0.25, 0.30, 0.45);
+        let mut tier2_done = ExpertState::initial(&spec_tier);
+        tier2_done.progress = 1000;
+        tier2_done.quality = 8000;
+        let ctx_tier_v2 = RlStaticEvalContext::new(&spec_tier, &eval_net_v2, 0.0);
+        let eval_tier2 = rl_terminal_eval(&tier2_done, &spec_tier, &ctx_tier_v2);
+        assert!((eval_tier2.value - 0.55).abs() < 1e-5);
+        assert_eq!(eval_tier2.completed, 1.0);
+        assert_eq!(eval_tier2.max_qual, 0.0);
+
+        // 纯完工：0 品质完工即得 1.0
+        let mut spec_pure = test_recipe_spec(1000, 10000);
+        spec_pure.quality_tiers = [0, 0, 0];
+        spec_pure.utility_weights = UtilityWeights::pure_completion();
+        let mut pure_done = ExpertState::initial(&spec_pure);
+        pure_done.progress = 1000;
+        pure_done.quality = 0;
+        let ctx_pure_v2 = RlStaticEvalContext::new(&spec_pure, &eval_net_v2, 0.0);
+        let eval_pure = rl_terminal_eval(&pure_done, &spec_pure, &ctx_pure_v2);
+        assert_eq!(eval_pure.value, 1.0);
+        assert_eq!(eval_pure.max_qual, 1.0);
+    }
+
+    #[test]
+    fn flat_arena_puct_reuses_capacity_deterministically_across_expv_versions() {
+        let mut spec = test_recipe_spec(5000, 12000);
+        spec.stellar_steady_hand_charges = 2;
+        let mut state = ExpertState::initial(&spec);
+        state.step = 3;
+        state.durability = 40;
+        state.cp = 500;
+        state.condition = CraftCondition::Centered;
+
+        let net_v3 = Arc::new(MlpPolicyValueEvaluator::new(
+            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V3, 32, 1),
+            None,
+        ));
+        let net_v5 = Arc::new(MlpPolicyValueEvaluator::new(
+            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 32, 1),
+            None,
+        ));
+
+        let cfg_auto = ExpertSolverConfig {
+            budget_ms: 20,
+            num_threads: 1,
+            speed_preference: SpeedPreferenceMode::Auto,
+            seed: 4242,
+            ..Default::default()
+        };
+        let cfg_fast = ExpertSolverConfig {
+            speed_preference: SpeedPreferenceMode::Manual(1.0),
+            ..cfg_auto.clone()
+        };
+
+        // 1. 同一线程连续多次复用 Arena（含 34a 旧版稳手先验注入 + 35a v5 四头模式）均无残留状态且结果确定
+        let deadline = Instant::now(); // 恰好跑满 16 次模拟以校验确定性
+        let r1 = run_rl_puct_worker_with_speed(
+            state,
+            &spec,
+            net_v5.as_ref(),
+            &cfg_auto,
+            0.38,
+            speed_pref_to_lambda(0.38),
+            deadline,
+            4242,
+        );
+        let r2 = run_rl_puct_worker_with_speed(
+            state,
+            &spec,
+            net_v5.as_ref(),
+            &cfg_auto,
+            0.38,
+            speed_pref_to_lambda(0.38),
+            deadline,
+            4242,
+        );
+        assert_eq!(r1.sims, 16);
+        assert_eq!(r1.sims, r2.sims);
+        assert_eq!(r1.root_visits, r2.root_visits);
+        assert_eq!(r1.root_value_sum.to_bits(), r2.root_value_sum.to_bits());
+        assert_eq!(r1.root_steps_sum.to_bits(), r2.root_steps_sum.to_bits());
+        assert_eq!(r1.edge_stats.len(), r2.edge_stats.len());
+        for ((a1, s1), (a2, s2)) in r1.edge_stats.iter().zip(r2.edge_stats.iter()) {
+            assert_eq!(a1, a2);
+            assert_eq!(s1.visits, s2.visits);
+            assert_eq!(s1.value_sum.to_bits(), s2.value_sum.to_bits());
+            assert_eq!(s1.steps_sum.to_bits(), s2.steps_sum.to_bits());
+        }
+
+        // 2. 34a 旧权重遇到宇宙稳手充能时仍正确注入 StellarSteadyHand 候选边
+        let r_v3 = run_rl_puct_worker_with_speed(
+            state,
+            &spec,
+            net_v3.as_ref(),
+            &cfg_fast,
+            1.0,
+            speed_pref_to_lambda(1.0),
+            deadline,
+            777,
+        );
+        assert!(
+            r_v3.edge_stats
+                .iter()
+                .any(|(act, st)| *act == ExpertAction::StellarSteadyHand && st.prior > 0.05),
+            "34a 旧权重在平铺 Arena 下应继续为 StellarSteadyHand 注入先验"
+        );
+
+        // 3. 低耐生存硬护栏在栈上过滤中完整保留
+        let mut low_dur = state;
+        low_dur.durability = 5;
+        low_dur.cp = 200;
+        let solver = ExpertOnlineSolver::rl_puct(net_v5, cfg_auto);
+        let out = solver.solve(&low_dur, &spec);
+        let top1 = out.recommendations[0].action;
+        let next = ExpertSim::apply_step(&low_dur, &spec, top1, true, CraftCondition::Normal)
+            .expect("apply low_dur top1");
+        assert!(
+            !next.next_state.is_broken(&spec),
+            "平坦 Arena 栈上护栏不得推荐 dur=5 致死技能: {top1:?}"
+        );
+    }
+}

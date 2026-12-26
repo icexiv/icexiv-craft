@@ -1,0 +1,19 @@
+[package]
+name = "overlay"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+description = "Backend-independent pure-CPU tiny-skia 2D overlay scene IR and offscreen RGBA8888 renderer"
+
+[dependencies]
+ab_glyph.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tiny-skia.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

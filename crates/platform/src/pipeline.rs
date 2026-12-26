@@ -1,0 +1,1505 @@
+//! Shared cross-platform window selection, frame post-processing, pluggable capture pipeline,
+//! and unified overlay coordinator built on top of [`crate::primitives`].
+
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use image::RgbaImage;
+use overlay::{
+    LayerMask, OverlayHostStatus, OverlayRenderer, OverlayScene, OverlayViewport, RenderedFrame,
+};
+
+use crate::primitives::{
+    CropRect, FrameSource, OverlaySurface, PixelFormat, RawFrame, WindowInspector, WindowSnapshot,
+};
+use crate::{
+    CapturedFrame, OverlayBackend, PlatformError, PlatformHostConfig, TargetWindowGeometry,
+    WindowCapturer, WindowInfo, WindowSelector,
+};
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 1. Cross-platform window priority matching & browser filtering
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// Common browser executable/class tokens filtered out on title-only matches so guide web pages
+/// never steal capture or overlay attachment from the target game window.
+const BROWSER_TOKENS: &[&str] = &[
+    "chrome",
+    "google-chrome",
+    "chromium",
+    "msedge",
+    "edge",
+    "firefox",
+    "firefox-esr",
+    "librewolf",
+    "waterfox",
+    "zen",
+    "zen-browser",
+    "brave",
+    "brave-browser",
+    "vivaldi",
+    "opera",
+    "safari",
+    "webkit",
+    "arc",
+    "floorp",
+    "thorium",
+    "qqbrowser",
+    "360chrome",
+    "360se",
+    "sogouexplorer",
+    "ucbrowser",
+    "quark",
+    "2345explorer",
+    "maxthon",
+    "yandex",
+    "yandex-browser",
+    "msedgewebview2",
+    "edgewebview2",
+    "mozillawindowclass",
+];
+
+fn normalize_exec_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let basename = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    basename
+        .strip_suffix(".exe")
+        .unwrap_or(&basename)
+        .to_string()
+}
+
+fn token_is_browser(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("chrome_widgetwin") || lower.starts_with("mozilla") {
+        return true;
+    }
+    let norm = normalize_exec_token(trimmed);
+    BROWSER_TOKENS.contains(&norm.as_str())
+}
+
+/// Returns `true` if the window class or process name belongs to a known web browser.
+pub fn is_browser_window(class: &str, process_name: Option<&str>) -> bool {
+    token_is_browser(class) || process_name.is_some_and(token_is_browser)
+}
+
+fn parse_hex_id(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))?;
+    u64::from_str_radix(hex, 16).ok()
+}
+
+fn native_id_matches(a: &str, b: &str) -> bool {
+    let ta = a.trim();
+    let tb = b.trim();
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    if ta.eq_ignore_ascii_case(tb) {
+        return true;
+    }
+    matches!((parse_hex_id(ta), parse_hex_id(tb)), (Some(x), Some(y)) if x == y)
+}
+
+fn identity_matches_needle(needle: &str, class: &str, process_name: Option<&str>) -> bool {
+    let n = needle.trim();
+    if n.is_empty() {
+        return false;
+    }
+    if class.eq_ignore_ascii_case(n) {
+        return true;
+    }
+    let norm_needle = normalize_exec_token(n);
+    if !norm_needle.is_empty() && normalize_exec_token(class) == norm_needle {
+        return true;
+    }
+    if let Some(proc_name) = process_name {
+        if proc_name.eq_ignore_ascii_case(n) {
+            return true;
+        }
+        if !norm_needle.is_empty() && normalize_exec_token(proc_name) == norm_needle {
+            return true;
+        }
+    }
+    false
+}
+
+fn title_match_tier(needle: &str, title: &str) -> Option<i32> {
+    let n = needle.trim();
+    if n.is_empty() || title.is_empty() {
+        return None;
+    }
+    if title.eq_ignore_ascii_case(n) {
+        Some(300)
+    } else if title.contains(n) || title.to_ascii_lowercase().contains(&n.to_ascii_lowercase()) {
+        Some(100)
+    } else {
+        None
+    }
+}
+
+/// Score a candidate window against a [`WindowSelector`].
+///
+/// Priority order:
+/// 1. Exact `NativeId` (`10_000+`)
+/// 2. Process name / window class match (`1_000+`, e.g. `ffxiv_dx11.exe`, `FFXIVGAME`)
+/// 3. Exact title match (`300+`) > Title substring match (`100+`)
+///
+/// Browser windows (Chrome/Edge/Firefox/etc.) are filtered out (`None`) for title-only matches
+/// so opening a web guide with the game title does not hijack capture or overlay attachment.
+pub fn score_window_candidate(window: &WindowInfo, selector: &WindowSelector) -> Option<i32> {
+    let browser = is_browser_window(&window.class, window.process_name.as_deref());
+    let has_area = window.width > 0 && window.height > 0;
+    let vis_bonus = if window.visible && has_area {
+        100
+    } else if window.visible {
+        40
+    } else {
+        0
+    };
+    let area_bonus =
+        ((u64::from(window.width) * u64::from(window.height)).min(8_000_000) / 100_000) as i32;
+
+    match selector {
+        WindowSelector::NativeId(id) => {
+            native_id_matches(&window.native_id, id).then_some(10_000 + vis_bonus + area_bonus)
+        }
+        WindowSelector::Class(needle) => {
+            if !window.visible && !has_area {
+                return None;
+            }
+            identity_matches_needle(needle, &window.class, window.process_name.as_deref())
+                .then_some(1_000 + vis_bonus + area_bonus)
+        }
+        WindowSelector::Title(needle) => {
+            if browser || (!window.visible && !has_area) {
+                return None;
+            }
+            title_match_tier(needle, &window.title).map(|base| base + vis_bonus + area_bonus)
+        }
+        WindowSelector::Any { classes, titles } => {
+            if !window.visible && !has_area {
+                return None;
+            }
+            let class_hit = classes
+                .iter()
+                .any(|c| identity_matches_needle(c, &window.class, window.process_name.as_deref()));
+            let title_score = titles
+                .iter()
+                .filter_map(|t| title_match_tier(t, &window.title))
+                .max();
+
+            if class_hit {
+                let title_bonus = title_score.map(|s| s / 2).unwrap_or(0);
+                Some(1_000 + title_bonus + vis_bonus + area_bonus)
+            } else if !browser {
+                title_score.map(|base| base + vis_bonus + area_bonus)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Select the highest-priority matching window from `windows`.
+pub fn select_best_window<'a>(
+    windows: &'a [WindowInfo],
+    selector: &WindowSelector,
+) -> Option<&'a WindowInfo> {
+    windows
+        .iter()
+        .filter_map(|w| score_window_candidate(w, selector).map(|score| (score, w)))
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, w)| w)
+}
+
+/// Check if a candidate title/class matches a [`WindowSelector`] using the shared priority matcher.
+pub fn matches_window_selector(selector: &WindowSelector, class: &str, title: &str) -> bool {
+    let synthetic = WindowInfo {
+        native_id: String::new(),
+        class: class.to_string(),
+        title: title.to_string(),
+        process_name: None,
+        width: 1,
+        height: 1,
+        visible: true,
+    };
+    score_window_candidate(&synthetic, selector).is_some()
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 2. Unified pixel post-processing (client crop + BGRA->RGBA + scratch buffer reuse)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// Compute pure client-area [`CropRect`] inside a frame captured from outer window bounds
+/// (for example Windows `DWMWA_EXTENDED_FRAME_BOUNDS` captured by WGC).
+///
+/// Returns `None` when the client rect already matches the full captured frame or is empty.
+pub fn compute_client_crop(
+    frame_origin: (i32, i32),
+    frame_size: (u32, u32),
+    client_origin: (i32, i32),
+    client_size: (u32, u32),
+) -> Option<CropRect> {
+    let (fw, fh) = frame_size;
+    let (cw, ch) = client_size;
+    if fw == 0 || fh == 0 || cw == 0 || ch == 0 {
+        return None;
+    }
+    let dx = (client_origin.0 - frame_origin.0).max(0) as u32;
+    let dy = (client_origin.1 - frame_origin.1).max(0) as u32;
+    if dx >= fw || dy >= fh {
+        return None;
+    }
+    let width = cw.min(fw - dx);
+    let height = ch.min(fh - dy);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    if dx == 0 && dy == 0 && width == fw && height == fh {
+        return None;
+    }
+    Some(CropRect {
+        x: dx,
+        y: dy,
+        width,
+        height,
+    })
+}
+
+/// Shared pixel post-processor that crops pure client regions, converts `Bgra8` -> `Rgba8`,
+/// and reuses an internal scratch buffer across frames.
+#[derive(Debug, Default)]
+pub struct FramePostProcessor {
+    scratch_rgba: Vec<u8>,
+}
+
+impl FramePostProcessor {
+    pub fn new() -> Self {
+        Self {
+            scratch_rgba: Vec::new(),
+        }
+    }
+
+    /// Return current capacity of the reusable scratch buffer (useful for allocation tests).
+    pub fn scratch_capacity(&self) -> usize {
+        self.scratch_rgba.capacity()
+    }
+
+    /// Return raw pointer of the reusable scratch buffer (useful for buffer-reuse assertions).
+    pub fn scratch_ptr(&self) -> *const u8 {
+        self.scratch_rgba.as_ptr()
+    }
+
+    /// Resolve and validate the effective crop rectangle within `(raw.width, raw.height)`.
+    fn resolve_crop(raw: &RawFrame) -> Result<CropRect, PlatformError> {
+        if raw.width == 0 || raw.height == 0 {
+            return Err(PlatformError::CaptureFailed("原始帧尺寸为空".to_string()));
+        }
+        let min_stride = raw
+            .width
+            .checked_mul(4)
+            .ok_or_else(|| PlatformError::CaptureFailed("原始帧行跨度溢出".to_string()))?;
+        if raw.stride < min_stride {
+            return Err(PlatformError::CaptureFailed(format!(
+                "原始帧行跨度无效: {} < {}",
+                raw.stride, min_stride
+            )));
+        }
+        let required = (raw.stride as usize)
+            .checked_mul(raw.height as usize)
+            .ok_or_else(|| PlatformError::CaptureFailed("原始帧字节大小溢出".to_string()))?;
+        if raw.bytes.len() < required {
+            return Err(PlatformError::CaptureFailed(format!(
+                "原始帧缓冲不足: {} < {}",
+                raw.bytes.len(),
+                required
+            )));
+        }
+
+        let crop = match raw.client_crop {
+            Some(c) => {
+                let x = c.x.min(raw.width);
+                let y = c.y.min(raw.height);
+                let width = c.width.min(raw.width.saturating_sub(x));
+                let height = c.height.min(raw.height.saturating_sub(y));
+                CropRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                }
+            }
+            None => CropRect {
+                x: 0,
+                y: 0,
+                width: raw.width,
+                height: raw.height,
+            },
+        };
+        if crop.width == 0 || crop.height == 0 {
+            return Err(PlatformError::CaptureFailed(
+                "客户区裁切结果尺寸为空".to_string(),
+            ));
+        }
+        Ok(crop)
+    }
+
+    /// Crop and convert `raw` into the internal reusable RGBA8 scratch buffer without reallocating
+    /// once warmed up for a given frame size.
+    pub fn process_into_scratch(
+        &mut self,
+        raw: &RawFrame,
+    ) -> Result<(u32, u32, &[u8]), PlatformError> {
+        let crop = Self::resolve_crop(raw)?;
+        let out_row_bytes = (crop.width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| PlatformError::CaptureFailed("输出行宽溢出".to_string()))?;
+        let out_len = out_row_bytes
+            .checked_mul(crop.height as usize)
+            .ok_or_else(|| PlatformError::CaptureFailed("输出缓冲大小溢出".to_string()))?;
+
+        if self.scratch_rgba.len() != out_len {
+            self.scratch_rgba.resize(out_len, 0);
+        }
+
+        let stride = raw.stride as usize;
+        let x_off = (crop.x as usize) * 4;
+
+        for row in 0..(crop.height as usize) {
+            let src_start = (crop.y as usize + row) * stride + x_off;
+            let src_row = &raw.bytes[src_start..src_start + out_row_bytes];
+            let dst_start = row * out_row_bytes;
+            let dst_row = &mut self.scratch_rgba[dst_start..dst_start + out_row_bytes];
+
+            match raw.format {
+                PixelFormat::Rgba8 => {
+                    dst_row.copy_from_slice(src_row);
+                }
+                PixelFormat::Bgra8 => {
+                    let (src_px, _) = src_row.as_chunks::<4>();
+                    let (dst_px, _) = dst_row.as_chunks_mut::<4>();
+                    for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = 255;
+                    }
+                }
+            }
+        }
+
+        Ok((crop.width, crop.height, &self.scratch_rgba))
+    }
+
+    /// Convert a [`RawFrame`] into an owned [`RgbaImage`].
+    ///
+    /// Fast path moves `raw.bytes` directly without copying when the frame is already tightly
+    /// packed `Rgba8` without cropping.
+    pub fn process(&mut self, raw: RawFrame) -> Result<RgbaImage, PlatformError> {
+        let tight_stride = raw.width.saturating_mul(4);
+        let exact_len = (tight_stride as usize).saturating_mul(raw.height as usize);
+        if raw.format == PixelFormat::Rgba8
+            && raw.client_crop.is_none()
+            && raw.width > 0
+            && raw.height > 0
+            && raw.stride == tight_stride
+            && raw.bytes.len() == exact_len
+        {
+            return RgbaImage::from_raw(raw.width, raw.height, raw.bytes).ok_or_else(|| {
+                PlatformError::CaptureFailed("RGBA 图像缓冲尺寸不匹配".to_string())
+            });
+        }
+
+        let (w, h, slice) = self.process_into_scratch(&raw)?;
+        RgbaImage::from_raw(w, h, slice.to_vec())
+            .ok_or_else(|| PlatformError::CaptureFailed("RGBA 图像缓冲尺寸不匹配".to_string()))
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 3. Pluggable CapturePipeline (auto-open, priority fallback, self-heal)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// Pluggable read-only window capture pipeline shared across all operating systems.
+pub struct CapturePipeline<I: WindowInspector> {
+    inspector: I,
+    sources: Vec<Box<dyn FrameSource>>,
+    pipeline_name: &'static str,
+    active_source_idx: Option<usize>,
+    bound_selector: Option<WindowSelector>,
+    bound_window: Option<WindowInfo>,
+    last_backend_id: Option<&'static str>,
+    last_backend_name: Option<&'static str>,
+    last_elapsed: Option<Duration>,
+    last_buffer_to_game_scale: f32,
+    post_processor: FramePostProcessor,
+}
+
+impl<I: WindowInspector> CapturePipeline<I> {
+    pub fn new(
+        pipeline_name: &'static str,
+        inspector: I,
+        sources: Vec<Box<dyn FrameSource>>,
+    ) -> Self {
+        Self {
+            inspector,
+            sources,
+            pipeline_name,
+            active_source_idx: None,
+            bound_selector: None,
+            bound_window: None,
+            last_backend_id: None,
+            last_backend_name: None,
+            last_elapsed: None,
+            last_buffer_to_game_scale: 1.0,
+            post_processor: FramePostProcessor::new(),
+        }
+    }
+
+    pub fn inspector(&self) -> &I {
+        &self.inspector
+    }
+
+    pub fn active_backend_id(&self) -> Option<&'static str> {
+        self.last_backend_id
+            .or_else(|| self.active_source_idx.map(|i| self.sources[i].backend_id()))
+    }
+
+    pub fn active_backend_display_name(&self) -> Option<&'static str> {
+        self.last_backend_name.or_else(|| {
+            self.active_source_idx
+                .map(|i| self.sources[i].display_name())
+        })
+    }
+
+    pub fn last_elapsed(&self) -> Option<Duration> {
+        self.last_elapsed
+    }
+
+    pub fn last_buffer_to_game_scale(&self) -> f32 {
+        self.last_buffer_to_game_scale
+    }
+
+    fn close_active_source(&mut self) {
+        if let Some(idx) = self.active_source_idx.take()
+            && let Some(src) = self.sources.get_mut(idx)
+        {
+            src.close();
+        }
+    }
+
+    fn open_first_available_from(
+        &mut self,
+        start_idx: usize,
+        native_id: &str,
+    ) -> Result<usize, PlatformError> {
+        if self.sources.is_empty() {
+            return Err(PlatformError::Unsupported(
+                "未配置可用的抓帧后端".to_string(),
+            ));
+        }
+        let mut last_err: Option<PlatformError> = None;
+        for idx in start_idx..self.sources.len() {
+            match self.sources[idx].open(native_id) {
+                Ok(()) => {
+                    self.active_source_idx = Some(idx);
+                    self.last_backend_id = Some(self.sources[idx].backend_id());
+                    self.last_backend_name = Some(self.sources[idx].display_name());
+                    return Ok(idx);
+                }
+                Err(err @ PlatformError::PermissionDenied(_)) => return Err(err),
+                Err(err) => {
+                    self.sources[idx].close();
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| PlatformError::CaptureFailed("所有抓帧后端均打开失败".to_string())))
+    }
+
+    fn grab_with_fallback(
+        &mut self,
+        native_id: &str,
+    ) -> Result<(RawFrame, &'static str, &'static str), PlatformError> {
+        if self.sources.is_empty() {
+            return Err(PlatformError::Unsupported(
+                "未配置可用的抓帧后端".to_string(),
+            ));
+        }
+
+        let start_idx = match self.active_source_idx {
+            Some(idx) => idx,
+            None => self.open_first_available_from(0, native_id)?,
+        };
+
+        // Try current active source first.
+        match self.sources[start_idx].grab() {
+            Ok(raw) => {
+                let id = self.sources[start_idx].backend_id();
+                let name = self.sources[start_idx].display_name();
+                Ok((raw, id, name))
+            }
+            Err(err @ PlatformError::PermissionDenied(_)) => Err(err),
+            Err(first_err) => {
+                self.sources[start_idx].close();
+                self.active_source_idx = None;
+                let mut last_err = first_err;
+
+                // Automatically fall back to lower-priority sources.
+                for idx in (start_idx + 1)..self.sources.len() {
+                    match self.sources[idx].open(native_id) {
+                        Ok(()) => match self.sources[idx].grab() {
+                            Ok(raw) => {
+                                self.active_source_idx = Some(idx);
+                                let id = self.sources[idx].backend_id();
+                                let name = self.sources[idx].display_name();
+                                return Ok((raw, id, name));
+                            }
+                            Err(err @ PlatformError::PermissionDenied(_)) => {
+                                self.sources[idx].close();
+                                return Err(err);
+                            }
+                            Err(err) => {
+                                self.sources[idx].close();
+                                last_err = err;
+                            }
+                        },
+                        Err(err @ PlatformError::PermissionDenied(_)) => return Err(err),
+                        Err(err) => {
+                            self.sources[idx].close();
+                            last_err = err;
+                        }
+                    }
+                }
+                Err(last_err)
+            }
+        }
+    }
+}
+
+impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
+    fn backend_name(&self) -> &'static str {
+        self.active_backend_id().unwrap_or(self.pipeline_name)
+    }
+
+    fn list_candidate_windows(&self) -> Result<Vec<WindowInfo>, PlatformError> {
+        self.inspector.list_windows()
+    }
+
+    fn connect(&mut self, selector: &WindowSelector) -> Result<WindowInfo, PlatformError> {
+        let windows = self.inspector.list_windows()?;
+        let matched = select_best_window(&windows, selector)
+            .cloned()
+            .ok_or_else(|| PlatformError::WindowNotFound(selector.display_label()))?;
+
+        self.close_active_source();
+        self.open_first_available_from(0, &matched.native_id)?;
+        self.bound_selector = Some(selector.clone());
+        self.bound_window = Some(matched.clone());
+        Ok(matched)
+    }
+
+    fn capture_frame(&mut self) -> Result<CapturedFrame, PlatformError> {
+        let bound = self
+            .bound_window
+            .clone()
+            .ok_or_else(|| PlatformError::WindowNotFound("尚未连接目标窗口".to_string()))?;
+        let start = Instant::now();
+
+        let (raw, backend_id, display_name) = match self.grab_with_fallback(&bound.native_id) {
+            Ok(res) => res,
+            Err(err @ PlatformError::PermissionDenied(_)) => return Err(err),
+            Err(first_err) => {
+                // Self-heal once if the window handle/address changed.
+                if let Some(selector) = self.bound_selector.clone()
+                    && self.connect(&selector).is_ok()
+                    && let Some(rebound) = self.bound_window.clone()
+                    && let Ok(res) = self.grab_with_fallback(&rebound.native_id)
+                {
+                    res
+                } else {
+                    return Err(first_err);
+                }
+            }
+        };
+
+        let scale = if raw.buffer_to_game_scale.is_finite() && raw.buffer_to_game_scale > 0.0 {
+            raw.buffer_to_game_scale
+        } else {
+            1.0
+        };
+        let image = self.post_processor.process(raw)?;
+        let elapsed = start.elapsed();
+
+        self.last_backend_id = Some(backend_id);
+        self.last_backend_name = Some(display_name);
+        self.last_elapsed = Some(elapsed);
+        self.last_buffer_to_game_scale = scale;
+
+        Ok(CapturedFrame {
+            image,
+            backend: backend_id,
+            backend_name: Cow::Borrowed(display_name),
+            elapsed,
+            buffer_to_game_scale: scale,
+        })
+    }
+
+    fn target_geometry(&self) -> Result<Option<TargetWindowGeometry>, PlatformError> {
+        let Some(bound) = &self.bound_window else {
+            return Ok(None);
+        };
+        match self.inspector.query_window(&bound.native_id) {
+            Ok(snap) => Ok(Some(snap.client_rect)),
+            Err(PlatformError::WindowNotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn disconnect(&mut self) {
+        self.close_active_source();
+        self.bound_window = None;
+        self.bound_selector = None;
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 4. Unified OverlayCoordinator (renderer + dirty check + focus/minimize hide)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// Optional platform event watcher to wake the overlay coordinator immediately on geometry changes
+/// (for example Hyprland `socket2`).
+pub trait OverlayEventWatcher: Send {
+    fn poll_geometry_changed(&mut self) -> Result<bool, PlatformError>;
+}
+
+/// Snapshot of user/application inputs fed into [`OverlayCoordinatorCore::step`].
+#[derive(Debug, Clone)]
+pub struct OverlayCoordinatorInput {
+    pub enabled: bool,
+    pub target_selector: WindowSelector,
+    pub scene: OverlayScene,
+    pub scene_generation: u64,
+    pub opacity: f32,
+    pub layer_mask: LayerMask,
+    pub frame_size_hint: Option<(u32, u32)>,
+    pub target_foreground_hint: Option<bool>,
+    pub font_bytes: Option<Arc<[u8]>>,
+    pub font_generation: u64,
+}
+
+impl Default for OverlayCoordinatorInput {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target_selector: WindowSelector::default(),
+            scene: OverlayScene::new(),
+            scene_generation: 0,
+            opacity: 0.88,
+            layer_mask: LayerMask::all(),
+            frame_size_hint: None,
+            target_foreground_hint: None,
+            font_bytes: None,
+            font_generation: 0,
+        }
+    }
+}
+
+/// Synchronous, headlessly testable core state machine for the cross-platform overlay coordinator.
+///
+/// Owns `OverlayRenderer`, dirty tracking, focus/minimize hiding (`!is_foreground || is_minimized`),
+/// and viewport computation, and delegates only `set_rect` / `set_visible` / `present` to `OverlaySurface`.
+pub struct OverlayCoordinatorCore {
+    renderer: OverlayRenderer,
+    applied_font_gen: u64,
+    bound_selector: Option<WindowSelector>,
+    bound_native_id: Option<String>,
+    last_discovery_attempt: Option<Instant>,
+    last_rendered_key: Option<(u64, RenderViewportKey, (u32, u32))>,
+    surface_visible: bool,
+    frame_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RenderViewportKey {
+    win_x: i32,
+    win_y: i32,
+    win_w: u32,
+    win_h: u32,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+    scale_bits: u32,
+    frame_w: u32,
+    frame_h: u32,
+}
+
+impl RenderViewportKey {
+    fn from_viewport(vp: &OverlayViewport, rect: TargetWindowGeometry) -> Self {
+        Self {
+            win_x: rect.x,
+            win_y: rect.y,
+            win_w: rect.width,
+            win_h: rect.height,
+            mon_x: vp.mon_x.round() as i32,
+            mon_y: vp.mon_y.round() as i32,
+            mon_w: vp.mon_w.round() as u32,
+            mon_h: vp.mon_h.round() as u32,
+            scale_bits: (vp.mon_scale as f32).to_bits(),
+            frame_w: vp.frame_w,
+            frame_h: vp.frame_h,
+        }
+    }
+}
+
+impl OverlayCoordinatorCore {
+    pub fn new(renderer: OverlayRenderer) -> Self {
+        Self {
+            renderer,
+            applied_font_gen: 0,
+            bound_selector: None,
+            bound_native_id: None,
+            last_discovery_attempt: None,
+            last_rendered_key: None,
+            surface_visible: false,
+            frame_count: 0,
+        }
+    }
+
+    pub fn reset_render_cache(&mut self) {
+        self.last_rendered_key = None;
+        self.surface_visible = false;
+    }
+
+    fn resolve_snapshot(
+        &mut self,
+        inspector: &dyn WindowInspector,
+        selector: &WindowSelector,
+        discovery_backoff: Duration,
+    ) -> Result<Option<WindowSnapshot>, PlatformError> {
+        if self.bound_selector.as_ref() != Some(selector) {
+            self.bound_selector = Some(selector.clone());
+            self.bound_native_id = None;
+            self.last_discovery_attempt = None;
+            self.last_rendered_key = None;
+        }
+
+        // Fast path: query the bound window directly without re-enumerating all OS windows.
+        if let Some(ref native_id) = self.bound_native_id {
+            match inspector.query_window(native_id) {
+                Ok(snap) => return Ok(Some(snap)),
+                Err(PlatformError::WindowNotFound(_)) => {
+                    self.bound_native_id = None;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if let Some(last) = self.last_discovery_attempt
+            && last.elapsed() < discovery_backoff
+        {
+            return Ok(None);
+        }
+        self.last_discovery_attempt = Some(Instant::now());
+
+        let windows = inspector.list_windows()?;
+        let Some(matched) = select_best_window(&windows, selector) else {
+            return Ok(None);
+        };
+        let native_id = matched.native_id.clone();
+        match inspector.query_window(&native_id) {
+            Ok(snap) => {
+                self.bound_native_id = Some(native_id);
+                Ok(Some(snap))
+            }
+            Err(PlatformError::WindowNotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn build_viewport_and_canvas(
+        snapshot: &WindowSnapshot,
+        frame_size_hint: Option<(u32, u32)>,
+        surface: &mut dyn OverlaySurface,
+    ) -> Result<(OverlayViewport, (u32, u32)), PlatformError> {
+        let rect = snapshot.client_rect;
+        let dpi_scale = if snapshot.dpi_scale.is_finite() && snapshot.dpi_scale > 0.0 {
+            snapshot.dpi_scale
+        } else if rect.dpi_scale.is_finite() && rect.dpi_scale > 0.0 {
+            rect.dpi_scale
+        } else {
+            1.0
+        };
+        let (fw_hint, fh_hint) = frame_size_hint.unwrap_or((0, 0));
+
+        if surface.is_output_bound()
+            && let Some(ref mon) = snapshot.monitor
+        {
+            let base = OverlayViewport::from_target_and_frame(
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                mon.scale as f32,
+                fw_hint,
+                fh_hint,
+            );
+            let vp = base.with_monitor_bounds(
+                f64::from(mon.x),
+                f64::from(mon.y),
+                mon.logical_width,
+                mon.logical_height,
+                mon.scale,
+                true,
+            );
+            let fallback_size = vp.logical_canvas_size();
+            surface.set_output(Some(&mon.name), fallback_size)?;
+            let canvas_size = surface.status().canvas_size.unwrap_or(fallback_size);
+            return Ok((vp, canvas_size));
+        }
+
+        if surface.uses_physical_pixels() {
+            // Surface coordinates and pixel buffer are physical pixels (e.g. Win32 Per-Monitor V2).
+            // Compute logical window dimensions for HUD UI scaling while rendering at exact physical size.
+            let logical_w = (f64::from(rect.width) / f64::from(dpi_scale))
+                .round()
+                .max(1.0) as u32;
+            let logical_h = (f64::from(rect.height) / f64::from(dpi_scale))
+                .round()
+                .max(1.0) as u32;
+            let vp = OverlayViewport::from_target_and_frame(
+                rect.x, rect.y, logical_w, logical_h, dpi_scale, fw_hint, fh_hint,
+            );
+            let canvas_size = (rect.width.max(1), rect.height.max(1));
+            return Ok((vp, canvas_size));
+        }
+
+        let vp = OverlayViewport::from_target_and_frame(
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            dpi_scale,
+            fw_hint,
+            fh_hint,
+        );
+        let canvas_size = surface
+            .status()
+            .canvas_size
+            .unwrap_or_else(|| vp.logical_canvas_size());
+        Ok((vp, canvas_size))
+    }
+
+    /// Execute one coordination tick and return the updated [`OverlayHostStatus`].
+    pub fn step(
+        &mut self,
+        inspector: &dyn WindowInspector,
+        surface: &mut dyn OverlaySurface,
+        input: &OverlayCoordinatorInput,
+        discovery_backoff: Duration,
+    ) -> OverlayHostStatus {
+        let backend = surface.backend_name();
+        let target_label = input.target_selector.display_label();
+
+        if input.font_generation != self.applied_font_gen {
+            if let Some(bytes) = &input.font_bytes {
+                self.renderer.set_font_bytes(bytes);
+            }
+            self.applied_font_gen = input.font_generation;
+            self.last_rendered_key = None;
+        }
+
+        if !input.enabled {
+            if self.surface_visible {
+                let _ = surface.set_visible(false);
+                self.surface_visible = false;
+            }
+            self.last_rendered_key = None;
+            let st = surface.status();
+            return OverlayHostStatus {
+                enabled: false,
+                backend,
+                connected: st.connected,
+                surface_active: false,
+                target_window_class: target_label,
+                target_found: false,
+                target_visible: false,
+                bound_output: st.bound_output,
+                viewport: None,
+                last_error: st.last_error,
+                frame_count: self.frame_count,
+            };
+        }
+
+        if let Err(err) = surface.poll_events() {
+            let st = surface.status();
+            return OverlayHostStatus {
+                enabled: true,
+                backend,
+                connected: st.connected,
+                surface_active: st.surface_active,
+                target_window_class: target_label,
+                target_found: false,
+                target_visible: false,
+                bound_output: st.bound_output,
+                viewport: None,
+                last_error: Some(err.to_string()),
+                frame_count: self.frame_count,
+            };
+        }
+
+        let snapshot =
+            match self.resolve_snapshot(inspector, &input.target_selector, discovery_backoff) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    if self.surface_visible {
+                        let _ = surface.set_visible(false);
+                        self.surface_visible = false;
+                        self.last_rendered_key = None;
+                    }
+                    let st = surface.status();
+                    return OverlayHostStatus {
+                        enabled: true,
+                        backend,
+                        connected: st.connected,
+                        surface_active: st.surface_active,
+                        target_window_class: target_label,
+                        target_found: false,
+                        target_visible: false,
+                        bound_output: st.bound_output,
+                        viewport: None,
+                        last_error: Some(err.to_string()),
+                        frame_count: self.frame_count,
+                    };
+                }
+            };
+
+        let Some(snap) = snapshot else {
+            if self.surface_visible {
+                let _ = surface.set_visible(false);
+                self.surface_visible = false;
+                self.last_rendered_key = None;
+                self.frame_count = self.frame_count.saturating_add(1);
+            }
+            let st = surface.status();
+            return OverlayHostStatus {
+                enabled: true,
+                backend,
+                connected: st.connected,
+                surface_active: st.surface_active && self.surface_visible,
+                target_window_class: target_label,
+                target_found: false,
+                target_visible: false,
+                bound_output: st.bound_output,
+                viewport: None,
+                last_error: st.last_error,
+                frame_count: self.frame_count,
+            };
+        };
+
+        let app_fg_ok = input.target_foreground_hint.unwrap_or(true);
+        let should_show = snap.client_rect.visible
+            && snap.is_foreground
+            && !snap.is_minimized
+            && app_fg_ok
+            && snap.client_rect.width > 0
+            && snap.client_rect.height > 0;
+
+        if !should_show {
+            if self.surface_visible {
+                let _ = surface.set_visible(false);
+                self.surface_visible = false;
+                self.last_rendered_key = None;
+                self.frame_count = self.frame_count.saturating_add(1);
+            }
+            let st = surface.status();
+            return OverlayHostStatus {
+                enabled: true,
+                backend,
+                connected: st.connected,
+                surface_active: st.surface_active && self.surface_visible,
+                target_window_class: target_label,
+                target_found: true,
+                target_visible: false,
+                bound_output: st.bound_output,
+                viewport: None,
+                last_error: st.last_error,
+                frame_count: self.frame_count,
+            };
+        }
+
+        let (vp, canvas_size) =
+            match Self::build_viewport_and_canvas(&snap, input.frame_size_hint, surface) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let st = surface.status();
+                    return OverlayHostStatus {
+                        enabled: true,
+                        backend,
+                        connected: st.connected,
+                        surface_active: st.surface_active,
+                        target_window_class: target_label,
+                        target_found: true,
+                        target_visible: false,
+                        bound_output: st.bound_output,
+                        viewport: None,
+                        last_error: Some(err.to_string()),
+                        frame_count: self.frame_count,
+                    };
+                }
+            };
+
+        if !vp.visible {
+            if self.surface_visible {
+                let _ = surface.set_visible(false);
+                self.surface_visible = false;
+                self.last_rendered_key = None;
+                self.frame_count = self.frame_count.saturating_add(1);
+            }
+            let st = surface.status();
+            return OverlayHostStatus {
+                enabled: true,
+                backend,
+                connected: st.connected,
+                surface_active: st.surface_active && self.surface_visible,
+                target_window_class: target_label,
+                target_found: true,
+                target_visible: false,
+                bound_output: st.bound_output,
+                viewport: Some(vp),
+                last_error: st.last_error,
+                frame_count: self.frame_count,
+            };
+        }
+
+        let render_key = (
+            input.scene_generation,
+            RenderViewportKey::from_viewport(&vp, snap.client_rect),
+            canvas_size,
+        );
+        let mut last_error = None;
+
+        if self.last_rendered_key.as_ref() != Some(&render_key) || !self.surface_visible {
+            let mut scene = input.scene.clone();
+            scene.opacity = (scene.opacity * input.opacity).clamp(0.0, 1.0);
+            let frame: RenderedFrame =
+                self.renderer
+                    .render_to_size(&scene, input.layer_mask, &vp, canvas_size);
+
+            if let Err(err) = surface
+                .set_rect(snap.client_rect)
+                .and_then(|()| surface.set_visible(true))
+                .and_then(|()| surface.present(&frame))
+            {
+                last_error = Some(err.to_string());
+            } else {
+                self.last_rendered_key = Some(render_key);
+                self.surface_visible = true;
+                self.frame_count = self.frame_count.saturating_add(1);
+            }
+        }
+
+        let st = surface.status();
+        OverlayHostStatus {
+            enabled: true,
+            backend,
+            connected: st.connected,
+            surface_active: st.surface_active && self.surface_visible,
+            target_window_class: target_label,
+            target_found: true,
+            target_visible: true,
+            bound_output: st.bound_output,
+            viewport: Some(vp),
+            last_error: last_error.or(st.last_error),
+            frame_count: self.frame_count,
+        }
+    }
+}
+
+type InspectorFactory = Box<dyn Fn() -> Box<dyn WindowInspector> + Send + Sync>;
+type SurfaceFactory = Box<
+    dyn Fn(&PlatformHostConfig) -> Result<Box<dyn OverlaySurface>, PlatformError> + Send + Sync,
+>;
+type EventWatcherFactory =
+    Box<dyn Fn() -> Result<Box<dyn OverlayEventWatcher>, PlatformError> + Send + Sync>;
+
+struct CoordinatorShared {
+    config: PlatformHostConfig,
+    input: OverlayCoordinatorInput,
+    shutdown: bool,
+    status: OverlayHostStatus,
+}
+
+/// Thread-safe [`OverlayBackend`] powered by [`OverlayCoordinatorCore`], [`WindowInspector`],
+/// and [`OverlaySurface`].
+///
+/// Safe by default: starts disabled and never instantiates an OS surface or spawns a background
+/// thread until `set_enabled(true)` is called.
+pub struct OverlayCoordinator {
+    backend: &'static str,
+    tick_interval: Duration,
+    discovery_backoff: Duration,
+    shared: Arc<Mutex<CoordinatorShared>>,
+    inspector_factory: Arc<InspectorFactory>,
+    surface_factory: Arc<SurfaceFactory>,
+    watcher_factory: Option<Arc<EventWatcherFactory>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl OverlayCoordinator {
+    pub fn new(
+        backend: &'static str,
+        config: PlatformHostConfig,
+        inspector_factory: InspectorFactory,
+        surface_factory: SurfaceFactory,
+    ) -> Self {
+        let initial_target = config.initial_target.clone().unwrap_or_default();
+        let target_label = initial_target.display_label();
+        let input = OverlayCoordinatorInput {
+            target_selector: initial_target,
+            ..OverlayCoordinatorInput::default()
+        };
+        let status = OverlayHostStatus {
+            backend,
+            target_window_class: target_label,
+            ..OverlayHostStatus::default()
+        };
+        Self {
+            backend,
+            tick_interval: Duration::from_millis(33),
+            discovery_backoff: Duration::from_millis(250),
+            shared: Arc::new(Mutex::new(CoordinatorShared {
+                config,
+                input,
+                shutdown: false,
+                status,
+            })),
+            inspector_factory: Arc::new(inspector_factory),
+            surface_factory: Arc::new(surface_factory),
+            watcher_factory: None,
+            worker: Mutex::new(None),
+        }
+    }
+
+    pub fn with_tick_interval(mut self, interval: Duration) -> Self {
+        self.tick_interval = interval;
+        self
+    }
+
+    pub fn with_discovery_backoff(mut self, backoff: Duration) -> Self {
+        self.discovery_backoff = backoff;
+        self
+    }
+
+    pub fn with_event_watcher(mut self, watcher_factory: EventWatcherFactory) -> Self {
+        self.watcher_factory = Some(Arc::new(watcher_factory));
+        self
+    }
+
+    fn ensure_worker_started(&self) {
+        let Ok(mut guard) = self.worker.lock() else {
+            return;
+        };
+        if guard.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let inspector_factory = Arc::clone(&self.inspector_factory);
+        let surface_factory = Arc::clone(&self.surface_factory);
+        let watcher_factory = self.watcher_factory.clone();
+        let tick = self.tick_interval;
+        let discovery_backoff = self.discovery_backoff;
+
+        let thread_name = self
+            .shared
+            .lock()
+            .map(|g| {
+                let ns = g.config.overlay_namespace.trim();
+                if ns.is_empty() {
+                    "desktop-overlay".to_string()
+                } else {
+                    ns.to_string()
+                }
+            })
+            .unwrap_or_else(|_| "desktop-overlay".to_string());
+
+        if let Ok(handle) = thread::Builder::new().name(thread_name).spawn(move || {
+            run_coordinator_loop(
+                shared,
+                inspector_factory,
+                surface_factory,
+                watcher_factory,
+                tick,
+                discovery_backoff,
+            );
+        }) {
+            *guard = Some(handle);
+        }
+    }
+}
+
+impl Drop for OverlayCoordinator {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl OverlayBackend for OverlayCoordinator {
+    fn backend_name(&self) -> &'static str {
+        self.backend
+    }
+
+    fn set_enabled(&self, enabled: bool) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.input.enabled = enabled;
+            g.status.enabled = enabled;
+            if !enabled {
+                g.status.connected = false;
+                g.status.surface_active = false;
+                g.status.bound_output = None;
+                g.status.target_visible = false;
+                g.status.last_error = None;
+            }
+        }
+        if enabled {
+            self.ensure_worker_started();
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.shared.lock().map(|g| g.input.enabled).unwrap_or(false)
+    }
+
+    fn set_target(&self, selector: WindowSelector) {
+        if let Ok(mut g) = self.shared.lock()
+            && g.input.target_selector != selector
+        {
+            g.status.target_window_class = selector.display_label();
+            g.input.target_selector = selector;
+            g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+        }
+    }
+
+    fn update_scene(&self, scene: OverlayScene) {
+        if let Ok(mut g) = self.shared.lock()
+            && g.input.scene != scene
+        {
+            g.input.scene = scene;
+            g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+        }
+    }
+
+    fn set_opacity(&self, opacity: f32) {
+        let clamped = opacity.clamp(0.0, 1.0);
+        if let Ok(mut g) = self.shared.lock()
+            && (g.input.opacity - clamped).abs() > 1e-4
+        {
+            g.input.opacity = clamped;
+            g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+        }
+    }
+
+    fn set_layer_mask(&self, mask: LayerMask) {
+        if let Ok(mut g) = self.shared.lock()
+            && g.input.layer_mask != mask
+        {
+            g.input.layer_mask = mask;
+            g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+        }
+    }
+
+    fn set_frame_size_hint(&self, frame_size: Option<(u32, u32)>) {
+        if let Ok(mut g) = self.shared.lock()
+            && g.input.frame_size_hint != frame_size
+        {
+            g.input.frame_size_hint = frame_size;
+            g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+        }
+    }
+
+    fn set_font_bytes(&self, bytes: Option<Arc<[u8]>>) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.input.font_bytes = bytes;
+            g.input.font_generation = g.input.font_generation.wrapping_add(1);
+            g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+        }
+    }
+
+    fn set_target_foreground(&self, is_foreground: bool) {
+        if let Ok(mut g) = self.shared.lock()
+            && g.input.target_foreground_hint != Some(is_foreground)
+        {
+            g.input.target_foreground_hint = Some(is_foreground);
+            g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+        }
+    }
+
+    fn status(&self) -> OverlayHostStatus {
+        self.shared
+            .lock()
+            .map(|g| g.status.clone())
+            .unwrap_or_default()
+    }
+
+    fn shutdown(&self) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.input.enabled = false;
+            g.shutdown = true;
+            g.status.enabled = false;
+            g.status.connected = false;
+            g.status.surface_active = false;
+            g.status.bound_output = None;
+            g.status.target_visible = false;
+        }
+        if let Ok(mut worker) = self.worker.lock()
+            && let Some(handle) = worker.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_coordinator_loop(
+    shared: Arc<Mutex<CoordinatorShared>>,
+    inspector_factory: Arc<InspectorFactory>,
+    surface_factory: Arc<SurfaceFactory>,
+    watcher_factory: Option<Arc<EventWatcherFactory>>,
+    tick: Duration,
+    discovery_backoff: Duration,
+) {
+    const RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
+    const EVENT_FALLBACK_POLL: Duration = Duration::from_millis(200);
+
+    let inspector = (inspector_factory)();
+    let mut core = OverlayCoordinatorCore::new(OverlayRenderer::new_with_system_fonts());
+    let mut surface: Option<Box<dyn OverlaySurface>> = None;
+    let mut watcher: Option<Box<dyn OverlayEventWatcher>> = None;
+    let mut last_connect_attempt = Instant::now() - RECONNECT_BACKOFF;
+    let mut last_geo_poll = Instant::now() - EVENT_FALLBACK_POLL;
+    let mut last_scene_gen = u64::MAX;
+
+    loop {
+        let (config, input, shutdown) = {
+            let Ok(g) = shared.lock() else {
+                break;
+            };
+            (g.config.clone(), g.input.clone(), g.shutdown)
+        };
+        if shutdown {
+            break;
+        }
+
+        if !input.enabled {
+            if let Some(mut s) = surface.take() {
+                s.shutdown();
+            }
+            watcher = None;
+            core.reset_render_cache();
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+
+        if surface.is_none() {
+            if last_connect_attempt.elapsed() < RECONNECT_BACKOFF {
+                thread::sleep(tick);
+                continue;
+            }
+            last_connect_attempt = Instant::now();
+            match (surface_factory)(&config) {
+                Ok(s) => {
+                    surface = Some(s);
+                    watcher = watcher_factory.as_ref().and_then(|f| (f)().ok());
+                    core.reset_render_cache();
+                    last_geo_poll = Instant::now() - EVENT_FALLBACK_POLL;
+                }
+                Err(err) => {
+                    if let Ok(mut g) = shared.lock() {
+                        g.status.connected = false;
+                        g.status.surface_active = false;
+                        g.status.last_error = Some(err.to_string());
+                    }
+                    thread::sleep(tick);
+                    continue;
+                }
+            }
+        }
+
+        let Some(surf) = surface.as_deref_mut() else {
+            thread::sleep(tick);
+            continue;
+        };
+
+        // When an event watcher is configured (e.g. Hyprland socket2), throttle inspector queries
+        // unless an event arrived, the scene changed, or the fallback timer expired.
+        let mut should_step = watcher_factory.is_none()
+            || last_geo_poll.elapsed() >= EVENT_FALLBACK_POLL
+            || input.scene_generation != last_scene_gen;
+
+        if let Some(w) = watcher.as_mut() {
+            match w.poll_geometry_changed() {
+                Ok(true) => should_step = true,
+                Ok(false) => {}
+                Err(_) => {
+                    watcher = watcher_factory.as_ref().and_then(|f| (f)().ok());
+                    should_step = true;
+                }
+            }
+        }
+
+        if !should_step {
+            if let Err(err) = surf.poll_events() {
+                surf.shutdown();
+                surface = None;
+                watcher = None;
+                if let Ok(mut g) = shared.lock() {
+                    g.status.connected = false;
+                    g.status.surface_active = false;
+                    g.status.bound_output = None;
+                    g.status.last_error = Some(err.to_string());
+                }
+                continue;
+            }
+            thread::sleep(tick);
+            continue;
+        }
+
+        last_geo_poll = Instant::now();
+        last_scene_gen = input.scene_generation;
+
+        let status = core.step(inspector.as_ref(), surf, &input, discovery_backoff);
+        let disconnected = !status.connected && status.last_error.is_some();
+
+        if let Ok(mut g) = shared.lock()
+            && g.input.enabled
+        {
+            g.status = status;
+        }
+
+        if disconnected {
+            surf.shutdown();
+            surface = None;
+            watcher = None;
+            core.reset_render_cache();
+        }
+
+        thread::sleep(tick);
+    }
+
+    if let Some(mut s) = surface.take() {
+        s.shutdown();
+    }
+}

@@ -1,0 +1,317 @@
+name: Release Client
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish_dev:
+        description: Publish dev build from main
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-client-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      channel: ${{ steps.plan.outputs.channel }}
+      publish: ${{ steps.plan.outputs.publish }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - id: plan
+        env:
+          PUBLISH_DEV: ${{ inputs.publish_dev }}
+        run: |
+          # Historical migration offset: legacy repo icexiv/icexiv-craft-helper already
+          # published dev build 3 to https://icexiv.top/downloads/icexiv-craft-helper.json.
+          # Because github.run_number restarted at 1 in icexiv/icexiv-craft, add a fixed
+          # +10 offset so effective build numbers remain strictly greater than legacy
+          # builds and monotonically increasing for mirror_release.py and client updater.
+          legacy_build_offset=10
+          build_number=$((GITHUB_RUN_NUMBER + legacy_build_offset))
+          channel=none
+          publish=false
+          version="dev-${GITHUB_SHA::7}-${build_number}-${GITHUB_RUN_ATTEMPT}"
+          tag=dev-build
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+            channel=stable
+            publish=true
+            version="${GITHUB_REF_NAME#v}"
+            tag="$GITHUB_REF_NAME"
+          elif [ "$GITHUB_REF" = refs/heads/main ] && { [ "$GITHUB_EVENT_NAME" = push ] || [ "$PUBLISH_DEV" = true ]; }; then
+            channel=dev
+            publish=true
+          fi
+          {
+            echo "channel=$channel"
+            echo "publish=$publish"
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "build=$build_number"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            name: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            experimental: false
+          - os: windows-latest
+            name: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            experimental: false
+    continue-on-error: ${{ matrix.experimental }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test release tooling
+        if: runner.os == 'Linux'
+        run: python3 -m unittest discover -s scripts/tests -v
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install Linux dependencies (eframe/egui)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
+      - name: Build icexiv-craft-helper release binary
+        env:
+          ICEXIV_CRAFT_HELPER_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+          ICEXIV_CRAFT_HELPER_BUILD_CHANNEL: ${{ needs.plan.outputs.channel }}
+          ICEXIV_CRAFT_HELPER_BUILD_COMMIT: ${{ github.sha }}
+          ICEXIV_CRAFT_HELPER_BUILD_NUMBER: ${{ needs.plan.outputs.build }}
+          ICEXIV_CRAFT_HELPER_BUILD_ATTEMPT: ${{ github.run_attempt }}
+          ICEXIV_CRAFT_HELPER_BUILD_DISTRIBUTION: ${{ needs.plan.outputs.publish == 'true' && 'portable' || 'source' }}
+        run: cargo build --release --locked --target ${{ matrix.target }} -p icexiv-craft-helper
+      - name: Package platform archive
+        shell: bash
+        env:
+          BUILD_VERSION: ${{ needs.plan.outputs.version }}
+          BUILD_NUMBER: ${{ needs.plan.outputs.build }}
+          BUILD_PLATFORM: ${{ matrix.name }}
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          python3 scripts/release.py package \
+            --target "target/$BUILD_TARGET/release" \
+            --platform "$BUILD_PLATFORM" \
+            --version "$BUILD_VERSION" \
+            --output dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos:
+    name: build (macos-latest, macos-aarch64 + macos-x86_64)
+    needs: plan
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-aarch64-x86_64
+      - name: Configure macOS cross-compilation environment
+        run: |
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          echo "SDKROOT=$SDKROOT" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
+          rustup target list --installed
+      - name: Build, verify, and package macos-aarch64
+        env:
+          ICEXIV_CRAFT_HELPER_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+          ICEXIV_CRAFT_HELPER_BUILD_CHANNEL: ${{ needs.plan.outputs.channel }}
+          ICEXIV_CRAFT_HELPER_BUILD_COMMIT: ${{ github.sha }}
+          ICEXIV_CRAFT_HELPER_BUILD_NUMBER: ${{ needs.plan.outputs.build }}
+          ICEXIV_CRAFT_HELPER_BUILD_ATTEMPT: ${{ github.run_attempt }}
+          ICEXIV_CRAFT_HELPER_BUILD_DISTRIBUTION: ${{ needs.plan.outputs.publish == 'true' && 'portable' || 'source' }}
+          BUILD_VERSION: ${{ needs.plan.outputs.version }}
+          BUILD_NUMBER: ${{ needs.plan.outputs.build }}
+          BUILD_PLATFORM: macos-aarch64
+          BUILD_TARGET: aarch64-apple-darwin
+          EXPECTED_ARCH: arm64
+        run: |
+          cargo build --release --locked --target "$BUILD_TARGET" -p icexiv-craft-helper
+          BIN="target/$BUILD_TARGET/release/icexiv-craft-helper"
+          file "$BIN"
+          ARCHS="$(lipo -archs "$BIN")"
+          if [ "$ARCHS" != "$EXPECTED_ARCH" ]; then
+            echo "error: expected Mach-O arch '$EXPECTED_ARCH' for $BUILD_TARGET, got '$ARCHS'" >&2
+            exit 1
+          fi
+          python3 scripts/release.py package \
+            --target "target/$BUILD_TARGET/release" \
+            --platform "$BUILD_PLATFORM" \
+            --version "$BUILD_VERSION" \
+            --output dist
+          shopt -s nullglob
+          archives=(dist/*-"$BUILD_PLATFORM".app.tar.gz)
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "error: expected 1 macOS app archive for $BUILD_PLATFORM, found ${#archives[@]}" >&2
+            exit 1
+          fi
+          entries="$(tar -tzf "${archives[0]}")"
+          printf '%s\n' "$entries" | grep -Fx "icexiv-craft-helper.app/Contents/Info.plist" >/dev/null
+          printf '%s\n' "$entries" | grep -Fx "icexiv-craft-helper.app/Contents/MacOS/icexiv-craft-helper" >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-aarch64
+          path: dist/*-macos-aarch64.app.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+      - name: Build, verify, and package macos-x86_64
+        env:
+          ICEXIV_CRAFT_HELPER_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+          ICEXIV_CRAFT_HELPER_BUILD_CHANNEL: ${{ needs.plan.outputs.channel }}
+          ICEXIV_CRAFT_HELPER_BUILD_COMMIT: ${{ github.sha }}
+          ICEXIV_CRAFT_HELPER_BUILD_NUMBER: ${{ needs.plan.outputs.build }}
+          ICEXIV_CRAFT_HELPER_BUILD_ATTEMPT: ${{ github.run_attempt }}
+          ICEXIV_CRAFT_HELPER_BUILD_DISTRIBUTION: ${{ needs.plan.outputs.publish == 'true' && 'portable' || 'source' }}
+          BUILD_VERSION: ${{ needs.plan.outputs.version }}
+          BUILD_NUMBER: ${{ needs.plan.outputs.build }}
+          BUILD_PLATFORM: macos-x86_64
+          BUILD_TARGET: x86_64-apple-darwin
+          EXPECTED_ARCH: x86_64
+        run: |
+          cargo build --release --locked --target "$BUILD_TARGET" -p icexiv-craft-helper
+          BIN="target/$BUILD_TARGET/release/icexiv-craft-helper"
+          file "$BIN"
+          ARCHS="$(lipo -archs "$BIN")"
+          if [ "$ARCHS" != "$EXPECTED_ARCH" ]; then
+            echo "error: expected Mach-O arch '$EXPECTED_ARCH' for $BUILD_TARGET, got '$ARCHS'" >&2
+            exit 1
+          fi
+          python3 scripts/release.py package \
+            --target "target/$BUILD_TARGET/release" \
+            --platform "$BUILD_PLATFORM" \
+            --version "$BUILD_VERSION" \
+            --output dist
+          shopt -s nullglob
+          archives=(dist/*-"$BUILD_PLATFORM".app.tar.gz)
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "error: expected 1 macOS app archive for $BUILD_PLATFORM, found ${#archives[@]}" >&2
+            exit 1
+          fi
+          entries="$(tar -tzf "${archives[0]}")"
+          printf '%s\n' "$entries" | grep -Fx "icexiv-craft-helper.app/Contents/Info.plist" >/dev/null
+          printf '%s\n' "$entries" | grep -Fx "icexiv-craft-helper.app/Contents/MacOS/icexiv-craft-helper" >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-x86_64
+          path: dist/*-macos-x86_64.app.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: [plan, build, build-macos]
+    if: always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.publish == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate eorzea.json-aligned release manifest
+        run: |
+          mkdir -p manifest
+          python3 scripts/release.py manifest \
+            --directory dist \
+            --channel "${{ needs.plan.outputs.channel }}" \
+            --commit "$GITHUB_SHA" \
+            --version "${{ needs.plan.outputs.version }}" \
+            --tag "${{ needs.plan.outputs.tag }}" \
+            --build "${{ needs.plan.outputs.build }}" \
+            --output manifest/manifest.json
+          cp manifest/manifest.json dist/icexiv-craft-helper.json
+      - name: Update rolling dev tag
+        if: needs.plan.outputs.channel == 'dev'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const ref = 'tags/dev-build';
+            try {
+              await github.rest.git.getRef({ ...context.repo, ref });
+            } catch (error) {
+              if (error.status !== 404) throw error;
+              await github.rest.git.createRef({ ...context.repo, ref: `refs/${ref}`, sha: context.sha });
+              return;
+            }
+            await github.rest.git.updateRef({ ...context.repo, ref, sha: context.sha, force: true });
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.plan.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: icexiv-craft-helper ${{ needs.plan.outputs.version }}
+          prerelease: ${{ needs.plan.outputs.channel == 'dev' || contains(github.ref_name, '-') }}
+          make_latest: ${{ needs.plan.outputs.channel == 'stable' && !contains(github.ref_name, '-') && 'true' || 'false' }}
+          generate_release_notes: ${{ needs.plan.outputs.channel == 'stable' }}
+          files: dist/*
+          fail_on_unmatched_files: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest
+          path: manifest/manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
+  mirror:
+    name: Mirror to TOS CDN & publish icexiv-craft-helper.json
+    needs: [plan, release]
+    if: needs.plan.outputs.publish == 'true' && (needs.plan.outputs.channel == 'dev' || !contains(github.ref_name, '-'))
+    uses: icexiv/.github/.github/workflows/mirror-release.yml@main
+    with:
+      repo: icexiv-craft
+      tag: ${{ needs.plan.outputs.tag }}
+      manifest-artifact: release-manifest
+      manifest-file: manifest.json
+      manifest-name: icexiv-craft-helper
+      merge-channel: ${{ needs.plan.outputs.channel }}
+    secrets: inherit

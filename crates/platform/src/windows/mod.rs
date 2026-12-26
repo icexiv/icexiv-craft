@@ -1,0 +1,190 @@
+//! Strictly read-only Windows platform backend (Win32 + Windows.Graphics.Capture).
+//!
+//! - Per-Monitor V2 DPI awareness via [`ensure_per_monitor_v2_dpi_awareness`].
+//! - Window discovery and pure client-area inspection via [`WindowsInspector`].
+//! - Pluggable capture chain via [`CapturePipeline`]:
+//!   1. [`WgcFrameSource`] (`Windows.Graphics.Capture` + D3D11 staging texture + DWM client crop)
+//!   2. [`PrintWindowFrameSource`] (`PW_CLIENTONLY | PW_RENDERFULLCONTENT`, cached GDI resources)
+//!   3. [`BitBltFrameSource`] (cached GDI resources)
+//! - Dumb click-through transparent layered window via [`WindowsOverlaySurface`] driven by
+//!   the shared [`OverlayCoordinator`].
+//! - ZERO keyboard/mouse input APIs.
+
+pub mod capture;
+pub mod inspector;
+pub mod overlay;
+
+use std::sync::{Arc, Once};
+use std::time::Duration;
+
+use ::overlay::{LayerMask, OverlayHostStatus, OverlayScene};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+
+pub use capture::{BitBltFrameSource, PrintWindowFrameSource, WgcFrameSource};
+pub use inspector::WindowsInspector;
+pub use overlay::WindowsOverlaySurface;
+
+use crate::pipeline::{CapturePipeline, OverlayCoordinator};
+use crate::primitives::FrameSource;
+use crate::{
+    CapturedFrame, OverlayBackend, PlatformError, PlatformHostConfig, TargetWindowGeometry,
+    WindowCapturer, WindowInfo, WindowSelector,
+};
+
+static DPI_AWARENESS_INIT: Once = Once::new();
+
+/// Idempotently enable Per-Monitor V2 DPI awareness for the current Windows process.
+///
+/// Safe to invoke multiple times (from `main()`, inspector creation, or capturer initialization);
+/// if DPI awareness was already configured by a manifest or UI framework, the OS return error
+/// is ignored cleanly.
+pub fn ensure_per_monitor_v2_dpi_awareness() {
+    DPI_AWARENESS_INIT.call_once(|| unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    });
+}
+
+/// Strictly read-only Windows capturer backed by [`CapturePipeline`].
+///
+/// Fallback priority chain: WGC -> PrintWindow (client-only full content) -> BitBlt.
+pub struct WindowsCapturer {
+    pipeline: CapturePipeline<WindowsInspector>,
+}
+
+impl Default for WindowsCapturer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WindowsCapturer {
+    pub fn new() -> Self {
+        ensure_per_monitor_v2_dpi_awareness();
+        let sources: Vec<Box<dyn FrameSource>> = vec![
+            Box::new(WgcFrameSource::new()),
+            Box::new(PrintWindowFrameSource::new()),
+            Box::new(BitBltFrameSource::new()),
+        ];
+        Self {
+            pipeline: CapturePipeline::new(
+                "windows-capture-pipeline",
+                WindowsInspector::new(),
+                sources,
+            ),
+        }
+    }
+}
+
+impl WindowCapturer for WindowsCapturer {
+    fn backend_name(&self) -> &'static str {
+        self.pipeline.backend_name()
+    }
+
+    fn list_candidate_windows(&self) -> Result<Vec<WindowInfo>, PlatformError> {
+        self.pipeline.list_candidate_windows()
+    }
+
+    fn connect(&mut self, selector: &WindowSelector) -> Result<WindowInfo, PlatformError> {
+        self.pipeline.connect(selector)
+    }
+
+    fn capture_frame(&mut self) -> Result<CapturedFrame, PlatformError> {
+        self.pipeline.capture_frame()
+    }
+
+    fn target_geometry(&self) -> Result<Option<TargetWindowGeometry>, PlatformError> {
+        self.pipeline.target_geometry()
+    }
+
+    fn disconnect(&mut self) {
+        self.pipeline.disconnect();
+    }
+}
+
+/// Win32 click-through transparent layered window overlay backend backed by [`OverlayCoordinator`].
+///
+/// Lazy worker: never creates an OS window or background thread until `set_enabled(true)`.
+pub struct WindowsOverlayBackend {
+    coordinator: OverlayCoordinator,
+}
+
+impl Default for WindowsOverlayBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WindowsOverlayBackend {
+    pub fn new() -> Self {
+        Self::with_config(PlatformHostConfig::default())
+    }
+
+    pub fn with_config(config: PlatformHostConfig) -> Self {
+        ensure_per_monitor_v2_dpi_awareness();
+        let coordinator = OverlayCoordinator::new(
+            "win32-layered-window",
+            config,
+            Box::new(|| Box::new(WindowsInspector::new())),
+            Box::new(|cfg| {
+                let surface = WindowsOverlaySurface::create(&cfg.overlay_namespace)?;
+                Ok(Box::new(surface))
+            }),
+        )
+        .with_tick_interval(Duration::from_millis(33))
+        .with_discovery_backoff(Duration::from_millis(500));
+
+        Self { coordinator }
+    }
+}
+
+impl OverlayBackend for WindowsOverlayBackend {
+    fn backend_name(&self) -> &'static str {
+        self.coordinator.backend_name()
+    }
+
+    fn set_enabled(&self, enabled: bool) {
+        self.coordinator.set_enabled(enabled);
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.coordinator.is_enabled()
+    }
+
+    fn set_target(&self, selector: WindowSelector) {
+        self.coordinator.set_target(selector);
+    }
+
+    fn update_scene(&self, scene: OverlayScene) {
+        self.coordinator.update_scene(scene);
+    }
+
+    fn set_opacity(&self, opacity: f32) {
+        self.coordinator.set_opacity(opacity);
+    }
+
+    fn set_layer_mask(&self, mask: LayerMask) {
+        self.coordinator.set_layer_mask(mask);
+    }
+
+    fn set_frame_size_hint(&self, frame_size: Option<(u32, u32)>) {
+        self.coordinator.set_frame_size_hint(frame_size);
+    }
+
+    fn set_font_bytes(&self, bytes: Option<Arc<[u8]>>) {
+        self.coordinator.set_font_bytes(bytes);
+    }
+
+    fn set_target_foreground(&self, is_foreground: bool) {
+        self.coordinator.set_target_foreground(is_foreground);
+    }
+
+    fn status(&self) -> OverlayHostStatus {
+        self.coordinator.status()
+    }
+
+    fn shutdown(&self) {
+        self.coordinator.shutdown();
+    }
+}

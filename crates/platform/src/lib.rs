@@ -1,0 +1,370 @@
+//! Cross-platform strictly read-only window capture and click-through overlay host layer.
+//!
+//! Security & compliance invariant:
+//! - Provides ONLY read-only window discovery/capture (`WindowCapturer`) and
+//!   click-through transparent HUD display (`OverlayBackend`).
+//! - Contains ZERO keyboard/mouse input injection code or crates on every OS.
+//! - Contains ZERO application-specific hardcoding: app names, overlay namespaces,
+//!   target window selectors, and OS permission prompts are injected via [`PlatformHostConfig`].
+
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use image::RgbaImage;
+use overlay::{LayerMask, OverlayHostStatus, OverlayScene, OverlayViewport};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub mod pipeline;
+pub mod primitives;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(target_os = "windows")]
+pub mod windows;
+
+pub use pipeline::{
+    CapturePipeline, FramePostProcessor, OverlayCoordinator, OverlayCoordinatorCore,
+    OverlayCoordinatorInput, OverlayEventWatcher, compute_client_crop, is_browser_window,
+    matches_window_selector, score_window_candidate, select_best_window,
+};
+pub use primitives::{
+    CropRect, FrameSource, MonitorSnapshot, OverlaySurface, OverlaySurfaceStatus, PixelFormat,
+    RawFrame, WindowInspector, WindowSnapshot,
+};
+
+fn default_dpi_scale() -> f32 {
+    1.0
+}
+
+fn default_is_foreground() -> bool {
+    true
+}
+
+/// Application-injected platform host configuration (zero hardcoded app identity in `platform`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformHostConfig {
+    /// Human-readable application display name (used in OS permission prompts if no custom hint is given).
+    pub app_name: String,
+    /// Overlay namespace / Win32 window class / background thread name prefix.
+    pub overlay_namespace: String,
+    /// Optional custom permission hint returned when OS screen-capture access is denied (e.g. macOS).
+    pub screen_capture_permission_hint: Option<String>,
+    /// Optional initial target window selector for overlay hosts.
+    pub initial_target: Option<WindowSelector>,
+}
+
+impl Default for PlatformHostConfig {
+    fn default() -> Self {
+        Self {
+            app_name: "desktop-overlay".to_string(),
+            overlay_namespace: "desktop-overlay".to_string(),
+            screen_capture_permission_hint: None,
+            initial_target: None,
+        }
+    }
+}
+
+impl PlatformHostConfig {
+    pub fn permission_denied_message(&self) -> String {
+        if let Some(hint) = self
+            .screen_capture_permission_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return hint.to_string();
+        }
+        format!("请在系统屏幕录制权限设置中授权 {}", self.app_name.trim())
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum PlatformError {
+    #[error("未找到匹配的目标窗口: {0}")]
+    WindowNotFound(String),
+    #[error("窗口抓帧失败: {0}")]
+    CaptureFailed(String),
+    #[error("平台浮层不可用: {0}")]
+    OverlayUnavailable(String),
+    #[error("缺少系统权限: {0}")]
+    PermissionDenied(String),
+    #[error("当前平台或编译特性不支持该能力: {0}")]
+    Unsupported(String),
+    #[error("底层平台 I/O 错误: {0}")]
+    Io(String),
+}
+
+/// Target window matching rule (read-only, application-defined).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowSelector {
+    /// Match by window class or process name (`WM_CLASS` / Hyprland `class` / Win32 class / executable name).
+    Class(String),
+    /// Match by window title substring or exact title.
+    Title(String),
+    /// Match by platform-specific window identifier (Hyprland hex address / Win32 HWND / macOS CGWindowID).
+    NativeId(String),
+    /// Match if any configured class/process or title matches (cross-platform multi-rule matcher).
+    Any {
+        classes: Vec<String>,
+        titles: Vec<String>,
+    },
+}
+
+impl Default for WindowSelector {
+    fn default() -> Self {
+        Self::Class(String::new())
+    }
+}
+
+impl WindowSelector {
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Class(c) => c.clone(),
+            Self::Title(t) => t.clone(),
+            Self::NativeId(id) => id.clone(),
+            Self::Any { classes, titles } => classes
+                .first()
+                .or_else(|| titles.first())
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Metadata for a discovered desktop window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub native_id: String,
+    pub class: String,
+    pub title: String,
+    #[serde(default)]
+    pub process_name: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub visible: bool,
+}
+
+/// Target window pure client-area geometry in screen coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TargetWindowGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub visible: bool,
+    #[serde(default = "default_dpi_scale")]
+    pub dpi_scale: f32,
+    #[serde(default = "default_is_foreground")]
+    pub is_foreground: bool,
+}
+
+impl Default for TargetWindowGeometry {
+    fn default() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            visible: false,
+            dpi_scale: 1.0,
+            is_foreground: true,
+        }
+    }
+}
+
+/// Read-only captured RGBA8 frame from a target window.
+#[derive(Debug, Clone)]
+pub struct CapturedFrame {
+    pub image: RgbaImage,
+    pub backend: &'static str,
+    pub backend_name: Cow<'static, str>,
+    pub elapsed: Duration,
+    pub buffer_to_game_scale: f32,
+}
+
+/// Strictly read-only desktop window capturer trait.
+pub trait WindowCapturer: Send {
+    fn backend_name(&self) -> &'static str;
+    fn list_candidate_windows(&self) -> Result<Vec<WindowInfo>, PlatformError>;
+    fn connect(&mut self, selector: &WindowSelector) -> Result<WindowInfo, PlatformError>;
+    fn capture_frame(&mut self) -> Result<CapturedFrame, PlatformError>;
+    fn target_geometry(&self) -> Result<Option<TargetWindowGeometry>, PlatformError>;
+    fn disconnect(&mut self);
+}
+
+/// Click-through transparent overlay host trait consuming `overlay` scenes.
+pub trait OverlayBackend: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+    fn set_enabled(&self, enabled: bool);
+    fn is_enabled(&self) -> bool;
+    fn set_target(&self, selector: WindowSelector);
+    fn update_scene(&self, scene: OverlayScene);
+    fn set_opacity(&self, opacity: f32);
+    fn set_layer_mask(&self, mask: LayerMask);
+    fn set_frame_size_hint(&self, frame_size: Option<(u32, u32)>);
+    fn set_font_bytes(&self, bytes: Option<Arc<[u8]>>);
+    /// Optionally push foreground state observed from [`TargetWindowGeometry::is_foreground`].
+    fn set_target_foreground(&self, _is_foreground: bool) {}
+    fn status(&self) -> OverlayHostStatus;
+    fn shutdown(&self);
+}
+
+/// Platform-neutral no-op overlay backend (used in headless tests or unsupported compositors).
+pub struct NoopOverlayBackend {
+    state: Mutex<NoopOverlayState>,
+}
+
+#[derive(Default)]
+struct NoopOverlayState {
+    enabled: bool,
+    selector: WindowSelector,
+    opacity: f32,
+    layer_mask: LayerMask,
+    frame_size_hint: Option<(u32, u32)>,
+    target_foreground: bool,
+    viewport: Option<OverlayViewport>,
+}
+
+impl Default for NoopOverlayBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NoopOverlayBackend {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(NoopOverlayState {
+                enabled: false,
+                selector: WindowSelector::default(),
+                opacity: 0.88,
+                layer_mask: LayerMask::all(),
+                frame_size_hint: None,
+                target_foreground: true,
+                viewport: None,
+            }),
+        }
+    }
+}
+
+impl OverlayBackend for NoopOverlayBackend {
+    fn backend_name(&self) -> &'static str {
+        "noop"
+    }
+
+    fn set_enabled(&self, enabled: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.enabled = enabled;
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.state.lock().map(|g| g.enabled).unwrap_or(false)
+    }
+
+    fn set_target(&self, selector: WindowSelector) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.selector = selector;
+        }
+    }
+
+    fn update_scene(&self, _scene: OverlayScene) {}
+
+    fn set_opacity(&self, opacity: f32) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.opacity = opacity.clamp(0.0, 1.0);
+        }
+    }
+
+    fn set_layer_mask(&self, mask: LayerMask) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.layer_mask = mask;
+        }
+    }
+
+    fn set_frame_size_hint(&self, frame_size: Option<(u32, u32)>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.frame_size_hint = frame_size;
+        }
+    }
+
+    fn set_font_bytes(&self, _bytes: Option<Arc<[u8]>>) {}
+
+    fn set_target_foreground(&self, is_foreground: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.target_foreground = is_foreground;
+        }
+    }
+
+    fn status(&self) -> OverlayHostStatus {
+        let guard = self.state.lock().ok();
+        OverlayHostStatus {
+            enabled: guard.as_ref().is_some_and(|g| g.enabled),
+            backend: self.backend_name(),
+            connected: false,
+            surface_active: false,
+            target_window_class: guard
+                .as_ref()
+                .map(|g| g.selector.display_label())
+                .unwrap_or_default(),
+            target_found: false,
+            target_visible: false,
+            bound_output: None,
+            viewport: guard.and_then(|g| g.viewport),
+            last_error: None,
+            frame_count: 0,
+        }
+    }
+
+    fn shutdown(&self) {
+        self.set_enabled(false);
+    }
+}
+
+/// Construct the default platform-native read-only window capturer using default host configuration.
+pub fn default_window_capturer() -> Box<dyn WindowCapturer> {
+    default_window_capturer_with_config(PlatformHostConfig::default())
+}
+
+/// Construct the platform-native read-only window capturer with explicit [`PlatformHostConfig`].
+pub fn default_window_capturer_with_config(config: PlatformHostConfig) -> Box<dyn WindowCapturer> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = config;
+        Box::new(linux::LinuxWindowCapturer::new())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = config;
+        Box::new(windows::WindowsCapturer::new())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos::MacosCapturer::with_config(config))
+    }
+}
+
+/// Construct the default platform-native click-through overlay backend (defaults disabled).
+pub fn default_overlay_backend() -> Box<dyn OverlayBackend> {
+    default_overlay_backend_with_config(PlatformHostConfig::default())
+}
+
+/// Construct the platform-native click-through overlay backend with explicit [`PlatformHostConfig`].
+pub fn default_overlay_backend_with_config(config: PlatformHostConfig) -> Box<dyn OverlayBackend> {
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux::LinuxOverlayBackend::with_config(config))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(windows::WindowsOverlayBackend::with_config(config))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos::MacosOverlayBackend::with_config(config))
+    }
+}

@@ -1,0 +1,1991 @@
+use std::collections::VecDeque;
+
+use craft_sim::{
+    CraftCondition, ExpertAction, ExpertBuffs, ExpertCombo, ExpertRecipeSpec, ExpertSim,
+    ExpertState, RecipeMatchSource, infer_utility_profile,
+};
+use serde::{Deserialize, Serialize};
+use vision::{CraftingBuffKind, ObservedCraftingBuffs, SynthesisObservation};
+
+/// 配方三维上限签名：`(max_progress, max_quality, max_durability)`
+pub type RecipeLimits = (u32, u32, u16);
+
+/// 配方上限稳定校验器判定结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitsDecision {
+    /// 尚未读到任何有效的配方上限
+    NoneYet,
+    /// 维持当前已锁定的配方上限（未切换）
+    Keep { limits: RecipeLimits },
+    /// 首次锁定或经 2 帧稳定校验确认切换至新配方上限
+    Switch {
+        limits: RecipeLimits,
+        is_initial: bool,
+    },
+    /// 检测到单帧上限抖动（如 `11250` 误读成 `1125`），忽略本帧以防误切配方与误清空 Buff
+    IgnoreGlitch { committed: RecipeLimits },
+}
+
+/// 配方上限 2 帧多数票/稳定校验器
+///
+/// - 冷启动（尚未锁定配方）时，首帧有效上限立即提交，确保开炉/中途接入零延迟；
+/// - 已锁定配方后，若出现与当前锁定上限不同的读数，需在最近 3 帧内至少出现 2 次相同的新上限
+///   （即连续 2 帧一致或 3 帧中 2 帧多数票一致）才确认切换配方；单帧 OCR 抖动直接丢弃。
+#[derive(Debug, Clone, Default)]
+pub struct RecipeLimitsStabilizer {
+    committed: Option<RecipeLimits>,
+    recent_mismatches: VecDeque<RecipeLimits>,
+}
+
+impl RecipeLimitsStabilizer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn committed(&self) -> Option<RecipeLimits> {
+        self.committed
+    }
+
+    pub fn clear(&mut self) {
+        self.committed = None;
+        self.recent_mismatches.clear();
+    }
+
+    pub fn observe(&mut self, observed: Option<RecipeLimits>) -> LimitsDecision {
+        let Some(lim) = observed else {
+            return match self.committed {
+                Some(limits) => LimitsDecision::Keep { limits },
+                None => LimitsDecision::NoneYet,
+            };
+        };
+
+        // 合理范围保护：进展上限与耐久上限必须非零且耐久不超过 120
+        if lim.0 == 0 || lim.2 == 0 || lim.2 > 120 {
+            return match self.committed {
+                Some(committed) => LimitsDecision::IgnoreGlitch { committed },
+                None => LimitsDecision::NoneYet,
+            };
+        }
+
+        let Some(cur) = self.committed else {
+            self.committed = Some(lim);
+            self.recent_mismatches.clear();
+            return LimitsDecision::Switch {
+                limits: lim,
+                is_initial: true,
+            };
+        };
+
+        if lim == cur {
+            self.recent_mismatches.clear();
+            return LimitsDecision::Keep { limits: cur };
+        }
+
+        // 记录最近 3 帧异常/候选上限，满足 2 票即确认切换
+        if self.recent_mismatches.len() >= 3 {
+            self.recent_mismatches.pop_front();
+        }
+        self.recent_mismatches.push_back(lim);
+        let votes = self
+            .recent_mismatches
+            .iter()
+            .filter(|&&candidate| candidate == lim)
+            .count();
+        if votes >= 2 {
+            self.committed = Some(lim);
+            self.recent_mismatches.clear();
+            LimitsDecision::Switch {
+                limits: lim,
+                is_initial: false,
+            }
+        } else {
+            LimitsDecision::IgnoreGlitch { committed: cur }
+        }
+    }
+}
+
+/// 自动检测到肝武 / 宇宙工具主手高品质 1.75× 被动时的友好提示文案
+pub const SPLENDOROUS_GOOD_DETECTED_HINT_CN: &str = "✓ 检测到主手高品质 1.75× 被动";
+
+/// 实测基础进展 / 基础品质与模型预测的偏差诊断与在线微调记录
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EfficiencyCalibrationAlert {
+    /// 依据实测 Δprogress 反推的 `base_progress`
+    pub observed_base_progress: Option<u32>,
+    /// 模型按面板 + rLvl 计算的原始 `base_progress`
+    pub expected_base_progress: u32,
+    /// 进展相对偏差百分比（正值表示实测高于模型）
+    pub progress_deviation_pct: Option<f32>,
+    /// 依据实测 Δquality 反推的 `base_quality`
+    pub observed_base_quality: Option<u32>,
+    /// 模型按面板 + rLvl 计算的原始 `base_quality`
+    pub expected_base_quality: u32,
+    /// 品质相对偏差百分比（正值表示实测高于模型）
+    pub quality_deviation_pct: Option<f32>,
+    /// 是否已在线微调当前 `spec.base_progress / base_quality`
+    pub auto_calibrated: bool,
+    /// 偏差超过 5% 时的醒目中文告警文案（用于 UI / Overlay HUD）
+    pub warning_cn: Option<String>,
+    /// 是否在本炉 `Good` 加工步中自动检测到了肝武 / 宇宙主手高品质 1.75× 被动
+    #[serde(default)]
+    pub splendorous_good_detected: bool,
+    /// 友好状态提示文案（如检测到主手高品质 1.75× 被动，用于绿色提示，绝不触发红色告警）
+    #[serde(default)]
+    pub info_cn: Option<String>,
+}
+
+/// 跟踪器自动推断出的单步历史记录
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InferredStep {
+    pub from_step: u16,
+    pub to_step: u16,
+    pub action: ExpertAction,
+    pub succeeded: bool,
+    /// 匹配残差（0 表示与模拟器数值完全吻合）
+    pub residual: i64,
+}
+
+/// 连续视觉观测的增量状态跟踪器
+///
+/// 接收连续帧的 `SynthesisObservation`，自动完成：
+/// - 开炉（`step <= 1` 或配方上限变化）自动重置 Buff；
+/// - 工次推进时通过 `(Δdur, Δprog, Δqual, Δcp)` 匹配最可能的刚执行技能（区分高速/仓促成败）
+///   并同步推进内部 Buff（内静/掌握/俭约/崇敬/改革/阔步/坚信等）；
+/// - 检测到首次实际 `Δprogress` / `Δquality`（排除失手 0 增量）时自动校验并在线微调/告警
+///   `base_progress` / `base_quality` 偏差，防止错估步数推爆炉子；
+/// - 始终将数值字段（耐久/进展/品质/CP/球色/工次）对齐到实机视觉真值；
+/// - 支持用户在 UI 中手动微调 Buff 或一键清零重同步。
+#[derive(Debug, Clone)]
+pub struct ExpertStateTracker {
+    spec: ExpertRecipeSpec,
+    model_base_progress: u32,
+    model_base_quality: u32,
+    model_splendorous_good_bonus: bool,
+    /// 本炉是否已通过非 `Good` 加工步验证过 `base_quality` 准确（相对残差 < 2%）；
+    /// 验证通过后绝不允许后续单步 `Good` 球反向污染 `base_quality`。
+    quality_verified_non_good: bool,
+    state: ExpertState,
+    last_recipe_sig: Option<RecipeLimits>,
+    history: Vec<InferredStep>,
+    last_window_open: bool,
+    joined_mid_craft: bool,
+    join_step: u16,
+    efficiency_alert: Option<EfficiencyCalibrationAlert>,
+    /// 记录最近一次推测出 0-CP 技能（「绝技」或「宇宙稳手」）前的状态快照，
+    /// 若下一帧同工次内 CP 延迟下降（HUD 异步刷新）或 Buff 面板明确否定，可自动回滚误判并恢复充能。
+    speculative_zero_cp_prev: Option<(ExpertAction, ExpertState)>,
+    /// 本炉开炉无消耗态自动锁定的实际满蓝上限（若后续实测 `obs.cp.current` 更高仅向上抬升，不回落）
+    session_max_cp_locked: Option<u16>,
+}
+
+impl ExpertStateTracker {
+    pub fn new(spec: ExpertRecipeSpec) -> Self {
+        let state = ExpertState::initial(&spec);
+        Self {
+            last_recipe_sig: Some((spec.max_progress, spec.max_quality, spec.max_durability)),
+            model_base_progress: spec.base_progress,
+            model_base_quality: spec.base_quality,
+            model_splendorous_good_bonus: spec.splendorous_good_bonus,
+            quality_verified_non_good: false,
+            spec,
+            state,
+            history: Vec::new(),
+            last_window_open: false,
+            joined_mid_craft: false,
+            join_step: 1,
+            efficiency_alert: None,
+            speculative_zero_cp_prev: None,
+            session_max_cp_locked: None,
+        }
+    }
+
+    pub fn spec(&self) -> &ExpertRecipeSpec {
+        &self.spec
+    }
+
+    pub fn state(&self) -> &ExpertState {
+        &self.state
+    }
+
+    pub fn buffs_mut(&mut self) -> &mut ExpertBuffs {
+        &mut self.state.buffs
+    }
+
+    /// 手动微调当前炉剩余宇宙稳手充能次数（同时同步 spec 初始充能上限，供 UI 抽屉调节）
+    pub fn set_steady_hand_charges(&mut self, charges: u8) {
+        let clamped = charges.min(4);
+        self.state.steady_hand_charges = clamped;
+        if clamped > self.spec.stellar_steady_hand_charges {
+            self.spec.stellar_steady_hand_charges = clamped;
+        }
+    }
+
+    /// 手动微调当前宇宙稳手 Buff 剩余回合数（供诊断抽屉纠偏）
+    pub fn set_steady_hand_left(&mut self, left: u8) {
+        self.state.steady_hand_left = left.min(5);
+    }
+
+    pub fn history(&self) -> &[InferredStep] {
+        &self.history
+    }
+
+    pub fn efficiency_alert(&self) -> Option<&EfficiencyCalibrationAlert> {
+        self.efficiency_alert.as_ref()
+    }
+
+    /// 本炉是否在 `Good` 加工步中自动检测到了主手高品质 1.75× 被动
+    pub fn splendorous_good_detected(&self) -> bool {
+        self.efficiency_alert
+            .as_ref()
+            .is_some_and(|a| a.splendorous_good_detected)
+    }
+
+    /// 若本炉自动检测到主手高品质 1.75× 被动，返回绿色友好提示文案
+    pub fn splendorous_good_hint_cn(&self) -> Option<&str> {
+        self.efficiency_alert
+            .as_ref()
+            .and_then(|a| a.info_cn.as_deref())
+    }
+
+    /// 返回本炉开炉自动锁定的实际满蓝上限（尚未开炉锁定时为 `None`）
+    pub fn locked_session_max_cp(&self) -> Option<u16> {
+        self.session_max_cp_locked
+    }
+
+    /// 供 UI 镜像同步后台线程已锁定的本炉满蓝上限
+    pub fn set_locked_session_max_cp(&mut self, locked: Option<u16>) {
+        self.session_max_cp_locked = locked;
+        if let Some(cp) = locked {
+            self.spec.max_cp = cp.max(self.state.cp);
+        }
+    }
+
+    /// 若本炉实测满蓝低于档案 `max_cp` 超过 10 点，返回柔和提示文案（绝不修改持久化档案）
+    pub fn low_session_cp_hint_cn(&self, profile_max_cp: u16) -> Option<String> {
+        let locked = self.session_max_cp_locked?;
+        if locked.saturating_add(10) < profile_max_cp {
+            Some(format!(
+                "提示: 本炉满蓝 {locked} < 档案 {profile_max_cp}（未吃食物/药水？）"
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// 更换配方规格（若配方上限变化则自动重置内部 Buff；未变化时保留本炉锁定 `max_cp`、已校准效率与自动检测的 1.75× 主手被动）
+    pub fn set_spec(&mut self, mut spec: ExpertRecipeSpec) {
+        let new_sig = (spec.max_progress, spec.max_quality, spec.max_durability);
+        let changed = self.last_recipe_sig != Some(new_sig);
+        if changed {
+            self.model_base_progress = spec.base_progress;
+            self.model_base_quality = spec.base_quality;
+            self.model_splendorous_good_bonus = spec.splendorous_good_bonus;
+            self.spec = spec;
+            self.reset();
+            return;
+        }
+
+        if let Some(locked) = self.session_max_cp_locked {
+            let eff = locked.max(self.state.cp);
+            self.session_max_cp_locked = Some(eff);
+            spec.max_cp = eff;
+        } else {
+            spec.max_cp = spec.max_cp.max(self.state.cp);
+        }
+        let model_changed = spec.base_progress != self.model_base_progress
+            || spec.base_quality != self.model_base_quality;
+        let splendorous_model_changed =
+            spec.splendorous_good_bonus != self.model_splendorous_good_bonus;
+        let prev_charges_spec = self.spec.stellar_steady_hand_charges;
+        let prev_specialist = self.spec.specialist;
+        if model_changed {
+            self.model_base_progress = spec.base_progress;
+            self.model_base_quality = spec.base_quality;
+            self.model_splendorous_good_bonus = spec.splendorous_good_bonus;
+            self.quality_verified_non_good = false;
+            self.efficiency_alert = None;
+            self.spec = spec;
+        } else {
+            let calibrated_p = self.spec.base_progress;
+            let calibrated_q = self.spec.base_quality;
+            let keep_cal = self
+                .efficiency_alert
+                .as_ref()
+                .is_some_and(|a| a.auto_calibrated);
+            let keep_splendorous = !splendorous_model_changed
+                && self
+                    .efficiency_alert
+                    .as_ref()
+                    .is_some_and(|a| a.splendorous_good_detected);
+            if splendorous_model_changed {
+                self.model_splendorous_good_bonus = spec.splendorous_good_bonus;
+                if let Some(ref mut alert) = self.efficiency_alert {
+                    alert.splendorous_good_detected = false;
+                    alert.info_cn = None;
+                    if !alert.auto_calibrated && alert.warning_cn.is_none() {
+                        self.efficiency_alert = None;
+                    }
+                }
+            }
+            self.spec = spec;
+            if keep_cal {
+                self.spec.base_progress = calibrated_p;
+                self.spec.base_quality = calibrated_q;
+            }
+            if keep_splendorous {
+                self.spec.splendorous_good_bonus = true;
+            }
+        }
+        // 若配方同上限但宇宙稳手初始充能从 0 变更为正数（如从未知配方升级为精确宇宙任务），在开炉态补齐剩余充能
+        if prev_charges_spec == 0
+            && self.spec.stellar_steady_hand_charges > 0
+            && self.state.step <= 1
+            && self.state.steady_hand_charges == 0
+        {
+            self.state.steady_hand_charges = self.spec.stellar_steady_hand_charges;
+        }
+        // 同步专家证开关变更：关闭时立刻清零专家可用次数，开启时按职业等级补齐可用次数
+        if !self.spec.specialist {
+            self.state.buffs.heart_and_soul_available = false;
+            self.state.buffs.heart_and_soul_active = false;
+            self.state.buffs.quick_innovation_available = false;
+            self.state.buffs.careful_observation_charges = 0;
+        } else if !prev_specialist {
+            self.state.buffs.heart_and_soul_available = self.spec.job_level >= 86;
+            self.state.buffs.quick_innovation_available = self.spec.job_level >= 96;
+            self.state.buffs.careful_observation_charges =
+                if self.spec.job_level >= 55 { 3 } else { 0 };
+        }
+    }
+
+    /// 原子同步后台线程已经计算好的权威状态快照（避免 UI 线程重复执行 `ingest_observation` 导致 Buff 错推）
+    pub fn sync_from_snapshot(
+        &mut self,
+        mut spec: ExpertRecipeSpec,
+        state: ExpertState,
+        history: Vec<InferredStep>,
+        window_open: bool,
+        efficiency_alert: Option<EfficiencyCalibrationAlert>,
+    ) {
+        spec.max_cp = spec.max_cp.max(state.cp);
+        spec.max_durability = spec.max_durability.max(state.durability);
+        self.last_recipe_sig = Some((spec.max_progress, spec.max_quality, spec.max_durability));
+        if let Some(ref alert) = efficiency_alert {
+            self.model_base_progress = alert.expected_base_progress;
+            self.model_base_quality = alert.expected_base_quality;
+            self.model_splendorous_good_bonus = if alert.splendorous_good_detected {
+                false
+            } else {
+                spec.splendorous_good_bonus
+            };
+        } else {
+            self.model_base_progress = spec.base_progress;
+            self.model_base_quality = spec.base_quality;
+            self.model_splendorous_good_bonus = spec.splendorous_good_bonus;
+        }
+        self.spec = spec;
+        self.state = state;
+        self.history = history;
+        self.last_window_open = window_open;
+        self.efficiency_alert = efficiency_alert;
+        self.speculative_zero_cp_prev = None;
+    }
+
+    /// 一键重置为开炉初始状态
+    pub fn reset(&mut self) {
+        self.spec.base_progress = self.model_base_progress;
+        self.spec.base_quality = self.model_base_quality;
+        self.spec.splendorous_good_bonus = self.model_splendorous_good_bonus;
+        self.state = ExpertState::initial(&self.spec);
+        self.last_recipe_sig = Some((
+            self.spec.max_progress,
+            self.spec.max_quality,
+            self.spec.max_durability,
+        ));
+        self.history.clear();
+        self.joined_mid_craft = false;
+        self.join_step = 1;
+        self.quality_verified_non_good = false;
+        self.efficiency_alert = None;
+        self.speculative_zero_cp_prev = None;
+        self.session_max_cp_locked = None;
+    }
+
+    /// 对视觉观测执行轻量化物理一致性校验，兜底修正 `1`↔`7` 误读（开炉工次、连续工次跳变、内静层数）
+    pub fn sanitize_observation(&self, obs: &SynthesisObservation) -> SynthesisObservation {
+        if !obs.window_open {
+            return obs.clone();
+        }
+        let mut out = obs.clone();
+
+        let at_zero_pq_full_dur = out.progress.is_some_and(|p| p.current == 0)
+            && out.quality.is_some_and(|q| q.current == 0)
+            && out
+                .durability
+                .is_some_and(|d| d.max > 0 && d.current == d.max);
+        let confirmed_empty_buffs = out
+            .observed_buffs
+            .as_ref()
+            .is_some_and(|b| b.is_high_confidence() && b.is_empty());
+
+        // 1. 开炉物理一致性：进展=0、品质=0、满耐久且 Buff 面板确认空时，物理上必为开炉第 1 步
+        if at_zero_pq_full_dur && confirmed_empty_buffs {
+            out.step = Some(1);
+        } else if self.last_window_open {
+            // 2. 连续追踪工次 `1`→`7` 跳变兜底（如 S#10 -> 77 实际为 11，S#20 -> 27 实际为 21）
+            let obs_sig = match (out.progress, out.quality, out.durability) {
+                (Some(p), Some(q), Some(d)) => Some((p.max, q.max, d.max as u16)),
+                _ => None,
+            };
+            let same_recipe = obs_sig.is_none() || obs_sig == self.last_recipe_sig;
+            if same_recipe
+                && let Some(raw_step) = out.step
+                && let Some(fixed) = correct_step_one_to_seven_jump(self.state.step, raw_step)
+            {
+                out.step = Some(fixed);
+            }
+        }
+
+        // 3. 进展 / 品质单调不减物理守恒 + 粘连/丢位 OCR 纠偏：
+        //    同一炉内（非重新开炉）FF14 的进展与品质严格单调不减，绝不可能倒退（例如 `4410` 被 OCR 粘连读成 `410`）。
+        //    若检测到观测值小于前态，优先结合本步 `(Δdur, Δcp, 另一轴)` 与模拟器反推丢位候选（精确复原 `410 -> 4410`），
+        //    无唯一动作吻合时则保守钳制不低于前态，彻底杜绝进展倒退误导求解器重复推进度导致提前爆炉！
+        if self.last_window_open {
+            let obs_sig = match (out.progress, out.quality, out.durability) {
+                (Some(p), Some(q), Some(d)) => Some((p.max, q.max, d.max as u16)),
+                _ => None,
+            };
+            let same_recipe = obs_sig.is_none() || obs_sig == self.last_recipe_sig;
+            let eff_step = out.step.unwrap_or(self.state.step);
+            let restarted = eff_step <= 1
+                && (self.state.step > 1 || self.state.progress > 0 || self.state.quality > 0);
+            if same_recipe && !restarted && eff_step >= self.state.step {
+                if let Some(p) = out.progress
+                    && p.current < self.state.progress
+                {
+                    let recovered = if eff_step == self.state.step + 1 {
+                        self.recover_regressed_progress(&out, p.current)
+                    } else {
+                        self.state.progress
+                    };
+                    out.progress = Some(vision::ValuePair::new(recovered.min(p.max), p.max));
+                }
+                if let Some(q) = out.quality
+                    && q.current < self.state.quality
+                {
+                    let recovered = if eff_step == self.state.step + 1 {
+                        self.recover_regressed_quality(&out, q.current)
+                    } else {
+                        self.state.quality
+                    };
+                    out.quality = Some(vision::ValuePair::new(recovered.min(q.max), q.max));
+                }
+            }
+        }
+
+        // 4. 「内静」物理一致性校验：
+        //    - 品质为 0 时物理上不可能有内静（强制 IQ = 0）；
+        //    - 常规步进内静单步最多 +2，若低置信（< 0.85）读出 7 且超出前序内静物理可达上限
+        //      （如 0->7 或保持 1 期间连续误读为 7），优先按物理合法值（1 或 0）纠正。
+        let obs_quality = out.quality.map(|q| q.current);
+        if let Some(ref mut ob) = out.observed_buffs {
+            if obs_quality == Some(0) && ob.inner_quiet > 0 {
+                ob.inner_quiet = 0;
+                ob.slots.retain(|s| s.kind != CraftingBuffKind::InnerQuiet);
+            } else if ob.inner_quiet == 7 && self.last_window_open {
+                let obs_sig = match (out.progress, out.quality, out.durability) {
+                    (Some(p), Some(q), Some(d)) => Some((p.max, q.max, d.max as u16)),
+                    _ => None,
+                };
+                let same_recipe = obs_sig.is_none() || obs_sig == self.last_recipe_sig;
+                let eff_step = out.step.unwrap_or(self.state.step);
+                let restarted = eff_step <= 1
+                    && (self.state.step > 1 || self.state.progress > 0 || self.state.quality > 0);
+                if same_recipe && !restarted {
+                    let iq_conf = ob
+                        .slots
+                        .iter()
+                        .find(|s| s.kind == CraftingBuffKind::InnerQuiet)
+                        .map(|s| s.value_confidence)
+                        .unwrap_or(ob.confidence);
+                    let step_diff = eff_step.saturating_sub(self.state.step);
+                    let prev_iq = self.state.buffs.inner_quiet;
+                    let max_reachable_iq =
+                        prev_iq.saturating_add((step_diff.min(5) as u8).saturating_mul(2));
+                    if iq_conf < 0.85 && step_diff <= 2 && 7 > max_reachable_iq {
+                        let actual_dq = obs_quality
+                            .map(|q| q.saturating_sub(self.state.quality))
+                            .unwrap_or(0);
+                        let corrected_iq = if actual_dq == 0 {
+                            prev_iq.min(1)
+                        } else if prev_iq == 0 {
+                            1
+                        } else {
+                            prev_iq.saturating_add(1).min(max_reachable_iq)
+                        };
+                        ob.inner_quiet = corrected_iq;
+                        for slot in &mut ob.slots {
+                            if slot.kind == CraftingBuffKind::InnerQuiet {
+                                slot.value = Some(corrected_iq);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    /// 当视觉确认制作窗口下半区 Buff 列表为空时，立即清空全部可显示的活跃 Buff，杜绝幻觉减耐/掌握残留
+    pub fn notify_buff_panel_empty(&mut self) {
+        let b = &mut self.state.buffs;
+        b.inner_quiet = 0;
+        b.waste_not = 0;
+        b.innovation = 0;
+        b.veneration = 0;
+        b.great_strides = 0;
+        b.muscle_memory = 0;
+        b.manipulation = 0;
+        b.trained_perfection_active = false;
+        b.heart_and_soul_active = false;
+        b.expedience = false;
+        self.speculative_zero_cp_prev = None;
+    }
+
+    /// 吸收一帧新的视觉观测，返回是否发生了有意义的制作状态变化（用于触发重求解）
+    pub fn ingest_observation(&mut self, raw_obs: &SynthesisObservation) -> bool {
+        if !raw_obs.window_open {
+            let changed = self.last_window_open;
+            self.last_window_open = false;
+            return changed;
+        }
+
+        let sanitized = self.sanitize_observation(raw_obs);
+        let obs = &sanitized;
+
+        let prev_state = self.state;
+        let prev_max_cp = self.spec.max_cp;
+        let was_closed = !self.last_window_open;
+        self.last_window_open = true;
+
+        // 1. 检测新配方或重新开炉
+        let obs_sig = match (obs.progress, obs.quality, obs.durability) {
+            (Some(p), Some(q), Some(d)) => Some((p.max, q.max, d.max as u16)),
+            _ => None,
+        };
+        let recipe_changed = obs_sig.is_some() && obs_sig != self.last_recipe_sig;
+        let obs_step = obs.step.unwrap_or(self.state.step);
+        let is_unconsumed_opening = obs.progress.is_some_and(|p| p.current == 0)
+            && obs.quality.is_some_and(|q| q.current == 0)
+            && obs
+                .durability
+                .is_some_and(|d| d.max > 0 && d.current == d.max)
+            && obs.observed_buffs.as_ref().is_none_or(|b| b.is_empty());
+        let restarted = obs_step <= 1
+            && (self.state.step > 1 || self.state.progress > 0 || self.state.quality > 0);
+        let lock_opening_cp =
+            obs_step == 1 || ((was_closed || recipe_changed || restarted) && is_unconsumed_opening);
+
+        if recipe_changed || restarted {
+            if let Some((mp, mq, md)) = obs_sig {
+                let quality_changed = self.spec.max_quality != mq;
+                self.spec.max_progress = mp;
+                self.spec.max_quality = mq;
+                self.spec.max_durability = md;
+                if quality_changed {
+                    let (tiers, weights) = infer_utility_profile(
+                        mq,
+                        self.spec.target_quality.filter(|&q| q <= mq),
+                        self.spec.is_expert,
+                        false,
+                        self.spec.stellar_steady_hand_charges > 0,
+                    );
+                    self.spec.quality_tiers = tiers;
+                    self.spec.utility_weights = weights;
+                }
+            }
+            self.reset();
+            self.snap_observed_fields(obs, lock_opening_cp);
+            self.state.sturdy_streak = if self.spec.conditions.tracks_sturdy_streak()
+                && self.state.condition == CraftCondition::Sturdy
+            {
+                1
+            } else {
+                0
+            };
+            return true;
+        }
+
+        // 1.5 中途接入正在进行的制作（窗口此前未观测且直接落在工次 > 1）：
+        // 绝不拿虚拟初始 step=1 与当前中盘画面做差值反推，避免凭空编造「绝技激活」等错误 Buff；
+        // 直接对齐全部实机可见字段并保持干净无活跃 Buff，同时返回 true 立即触发首帧求解。
+        if was_closed && obs_step > 1 {
+            self.reset();
+            self.joined_mid_craft = true;
+            self.join_step = obs_step;
+            self.snap_observed_fields(obs, lock_opening_cp);
+            // 中途接入未知历史连续结实次数，置 0 以自动启用精确平稳后验 P(h=1 | y=Sturdy)
+            self.state.sturdy_streak = 0;
+            return true;
+        }
+
+        // 若原始视觉观测出现同炉进展/品质倒退（说明本帧 OCR 发生了粘连或丢位，已由 sanitize_observation 物理纠偏），
+        // 严禁该帧触发在线效率自校准，彻底防止错把精密制作当标准加工而污染准确的三围基础效率！
+        let raw_pq_regressed = !was_closed
+            && !recipe_changed
+            && !restarted
+            && (raw_obs
+                .progress
+                .is_some_and(|p| p.current < prev_state.progress)
+                || raw_obs
+                    .quality
+                    .is_some_and(|q| q.current < prev_state.quality));
+
+        // 2. 若工次递增：尝试精确匹配单步或两步动作以推进内部 Buff
+        let mut calibrated_this_step = false;
+        if obs_step > self.state.step {
+            self.speculative_zero_cp_prev = None;
+            let step_diff = obs_step - self.state.step;
+            if step_diff == 1 {
+                let normal_match = self.match_single_step(obs);
+                // 若当前状态带有减耐/掌握/绝技 Buff，但单步匹配出现耐久误差（或直接失配），
+                // 优先对比「清空高危减耐 Buff 后」的匹配残差：若清掉后明显更吻合，立刻自愈纠正！
+                let dur_mismatched = normal_match.as_ref().is_some_and(|(_, ns)| {
+                    obs.durability
+                        .is_some_and(|d| d.current as u16 != ns.durability)
+                });
+                let healed_match = if normal_match.is_none() || dur_mismatched {
+                    self.try_match_without_durability_buffs(obs)
+                } else {
+                    None
+                };
+                let chosen = match (normal_match, healed_match) {
+                    (Some((ns_step, _ns_state)), Some((h_step, h_state)))
+                        if h_step.residual < ns_step.residual =>
+                    {
+                        Some((h_step, h_state))
+                    }
+                    (Some(m), _) => Some(m),
+                    (None, Some(h)) => Some(h),
+                    (None, None) => None,
+                };
+
+                if let Some((best_step, next_state)) = chosen {
+                    if matches!(
+                        best_step.action,
+                        ExpertAction::TrainedPerfection | ExpertAction::StellarSteadyHand
+                    ) {
+                        self.speculative_zero_cp_prev = Some((best_step.action, prev_state));
+                    }
+                    let act = best_step.action;
+                    let succ = best_step.succeeded;
+                    self.state = next_state;
+                    self.history.push(best_step);
+                    let folded_zero_step = (prev_state.buffs.quick_innovation_available
+                        && !self.state.buffs.quick_innovation_available)
+                        || (prev_state.buffs.heart_and_soul_available
+                            && !self.state.buffs.heart_and_soul_available);
+                    if !raw_pq_regressed && !folded_zero_step {
+                        calibrated_this_step =
+                            self.check_and_calibrate_efficiency(&prev_state, act, succ, obs);
+                    }
+                } else if let Some((struct_step, next_state)) =
+                    self.match_single_step_structural(obs)
+                {
+                    // 当面板/食物/职业或未收录配方估算 rLvl 导致 Δprogress/Δquality 与模型偏差较大
+                    // （残差 > 140）时，利用精确的 (Δdur, Δcp, 进展/品质方向) 仍可锁定真实技能并完成在线校准。
+                    let act = struct_step.action;
+                    let succ = struct_step.succeeded;
+                    self.state = next_state;
+                    self.history.push(struct_step);
+                    if !raw_pq_regressed {
+                        calibrated_this_step =
+                            self.check_and_calibrate_efficiency(&prev_state, act, succ, obs);
+                    }
+                } else {
+                    self.fallback_advance_ticks(1);
+                    self.reconcile_durability_buff_contradictions(&prev_state, obs);
+                    self.update_sturdy_streak_for_fallback(prev_state.sturdy_streak, 1, obs);
+                }
+            } else if step_diff == 2 {
+                // 支持跳帧（如实机两帧间隔 1.5s，从工次 2 跳到工次 4：掌握 + 崇敬）
+                if let Some((steps, next_state)) = self.match_two_steps(obs) {
+                    self.state = next_state;
+                    self.history.extend(steps);
+                } else {
+                    self.fallback_advance_ticks(step_diff);
+                    self.update_sturdy_streak_for_fallback(
+                        prev_state.sturdy_streak,
+                        step_diff,
+                        obs,
+                    );
+                }
+            } else {
+                self.fallback_advance_ticks(step_diff);
+                self.update_sturdy_streak_for_fallback(prev_state.sturdy_streak, step_diff, obs);
+            }
+        } else if obs_step == self.state.step {
+            // 若上一帧工次递增时因 CP HUD 延迟刷新被误判为 0 蓝的「绝技」或「宇宙稳手」，而本帧同工次内 CP 补降，
+            // 自动回滚该误判并恢复充能，再按真实 CP 差值重匹配（例如「崇敬」「改革」「掌握」「阔步」）。
+            if let Some((spec_act, prev_before_zero_cp)) = self.speculative_zero_cp_prev
+                && let Some(c) = obs.cp
+                && (c.current as u16) < prev_before_zero_cp.cp
+            {
+                self.speculative_zero_cp_prev = None;
+                self.state = prev_before_zero_cp;
+                if self.history.last().is_some_and(|h| h.action == spec_act) {
+                    self.history.pop();
+                }
+                if let Some((revised_step, revised_state)) = self.match_single_step(obs) {
+                    let act = revised_step.action;
+                    let succ = revised_step.succeeded;
+                    self.state = revised_state;
+                    self.history.push(revised_step);
+                    calibrated_this_step =
+                        self.check_and_calibrate_efficiency(&prev_before_zero_cp, act, succ, obs);
+                } else {
+                    self.fallback_advance_ticks(1);
+                    self.update_sturdy_streak_for_fallback(
+                        prev_before_zero_cp.sturdy_streak,
+                        1,
+                        obs,
+                    );
+                }
+            }
+            // 同工次内可能使用了不推进工次的技能（专心致志 / 快速改革 / 设计变动）
+            self.detect_non_advancing_action(obs);
+        }
+
+        // 3. 始终将数值、球色与高置信直读 Buff 对齐到视觉观测真值
+        self.snap_observed_fields(obs, lock_opening_cp);
+
+        was_closed
+            || calibrated_this_step
+            || self.spec.max_cp != prev_max_cp
+            || self.state.step != prev_state.step
+            || self.state.condition != prev_state.condition
+            || self.state.progress != prev_state.progress
+            || self.state.quality != prev_state.quality
+            || self.state.durability != prev_state.durability
+            || self.state.cp != prev_state.cp
+            || self.state.buffs != prev_state.buffs
+            || self.state.steady_hand_left != prev_state.steady_hand_left
+            || self.state.steady_hand_charges != prev_state.steady_hand_charges
+            || self.state.sturdy_streak != prev_state.sturdy_streak
+    }
+
+    fn snap_observed_fields(&mut self, obs: &SynthesisObservation, lock_opening_cp: bool) {
+        if let Some(step) = obs.step {
+            self.state.step = step;
+        }
+        if let Some(d) = obs.durability {
+            self.state.durability = (d.current as u16).min(self.spec.max_durability);
+        }
+        if let Some(p) = obs.progress {
+            self.state.progress = p.current.min(self.spec.max_progress);
+        }
+        if let Some(q) = obs.quality {
+            self.state.quality = q.current.min(self.spec.max_quality);
+        }
+        if let Some(c) = obs.cp {
+            let cur_cp = (c.current as u16).min(3000);
+            self.state.cp = cur_cp;
+            if lock_opening_cp && cur_cp > 0 {
+                // 开炉首步 / 无消耗态锁定本炉实际满蓝（后续若实测更高则自动抬升，绝不被档案旧 max_cp 覆盖回 764）
+                let eff_max = self.session_max_cp_locked.map_or(cur_cp, |l| l.max(cur_cp));
+                self.session_max_cp_locked = Some(eff_max);
+                self.spec.max_cp = eff_max;
+            } else if let Some(locked) = self.session_max_cp_locked {
+                let eff_max = locked.max(cur_cp);
+                self.session_max_cp_locked = Some(eff_max);
+                self.spec.max_cp = eff_max;
+            } else {
+                let max_cp = (c.max as u16).min(3000).max(cur_cp);
+                if max_cp > self.spec.max_cp {
+                    self.spec.max_cp = max_cp;
+                }
+            }
+        }
+        if let Some(cond) = obs.condition {
+            self.state.condition = cond;
+            if !self.spec.conditions.tracks_sturdy_streak() || cond != CraftCondition::Sturdy {
+                self.state.sturdy_streak = 0;
+            }
+        } else if !self.spec.conditions.tracks_sturdy_streak() {
+            self.state.sturdy_streak = 0;
+        }
+        if let Some(ref ob) = obs.observed_buffs {
+            self.sync_observed_buffs(ob);
+        }
+        // 终极物理兜底：品质为 0 时绝不允许残留内静层数
+        if self.state.quality == 0 {
+            self.state.buffs.inner_quiet = 0;
+        }
+    }
+
+    /// 以制作窗口 Buff 面板无状态直读结果为真源同步内部 Buff：
+    /// - 高置信整面板可读（含空面板）：全量对齐所有可见 Buff（彻底根治猜错崇敬/改革、CP 延迟漏判与中途接入漂移）；
+    /// - 局部槽位受遮挡（存在未识别槽位）：仅同步已高置信读出的具体槽位，不盲目清零其余 Buff。
+    fn sync_observed_buffs(&mut self, ob: &ObservedCraftingBuffs) {
+        let prev_innovation = self.state.buffs.innovation;
+        if ob.is_high_confidence() {
+            let prev_steady_left = self.state.steady_hand_left;
+            let obs_steady = ob.cosmic_steady_hand.min(5);
+            {
+                let b = &mut self.state.buffs;
+                b.inner_quiet = ob.inner_quiet.min(10);
+                b.muscle_memory = ob.muscle_memory;
+                b.manipulation = ob.manipulation;
+                b.waste_not = ob.waste_not;
+                b.veneration = ob.veneration;
+                b.innovation = ob.innovation;
+                b.great_strides = ob.great_strides;
+                b.heart_and_soul_active = ob.heart_and_soul_active;
+                b.trained_perfection_active = ob.trained_perfection_active;
+                b.expedience = ob.expedience;
+                if ob.observed && b.combo == ExpertCombo::None {
+                    b.combo = ExpertCombo::StandardTouch;
+                }
+                if ob.trained_perfection_active {
+                    b.trained_perfection_available = false;
+                }
+                if ob.heart_and_soul_active {
+                    b.heart_and_soul_available = false;
+                }
+                // 快速改革（0 步 0 CP，赋予 1 回合「改革」）：
+                // 1) 开炉第 1 步出现任意「改革」（常规改革必定推进至第 2 步）；
+                // 2) 非中途接入时改革从 0 直接跳至 1（常规改革赋予 4/6 回合，绝不会从 0 直接变 1）。
+                if (self.state.step <= 1 && ob.innovation > 0)
+                    || (prev_innovation == 0 && ob.innovation == 1 && !self.joined_mid_craft)
+                {
+                    b.quick_innovation_available = false;
+                }
+            }
+            if obs_steady == 0 {
+                // 若上一帧仅靠 0-CP 猜了「宇宙稳手」，而本帧高置信 Buff 面板无此状态，撤销误扣的充能
+                if let Some((ExpertAction::StellarSteadyHand, prev_st)) =
+                    self.speculative_zero_cp_prev
+                {
+                    self.state.steady_hand_charges = prev_st.steady_hand_charges;
+                }
+                self.state.steady_hand_left = 0;
+            } else {
+                // Buff 面板新出现「宇宙稳手」或回合数向上刷新（且单步推断未提前扣减）时自动扣减 1 次充能
+                if obs_steady > prev_steady_left {
+                    self.state.steady_hand_charges =
+                        self.state.steady_hand_charges.saturating_sub(1);
+                }
+                self.state.steady_hand_left = obs_steady;
+            }
+            self.speculative_zero_cp_prev = None;
+            return;
+        }
+
+        // 部分遮挡降级路径：仅同步已明确读出的高置信单槽
+        for slot in &ob.slots {
+            if slot.name_score < 0.55 {
+                continue;
+            }
+            match slot.kind {
+                CraftingBuffKind::InnerQuiet => {
+                    if let Some(v) = slot.value {
+                        self.state.buffs.inner_quiet = v.min(10);
+                    }
+                }
+                CraftingBuffKind::MuscleMemory => {
+                    if let Some(v) = slot.value {
+                        self.state.buffs.muscle_memory = v;
+                    }
+                }
+                CraftingBuffKind::Manipulation => {
+                    if let Some(v) = slot.value {
+                        self.state.buffs.manipulation = v;
+                    }
+                }
+                CraftingBuffKind::WasteNot | CraftingBuffKind::WasteNot2 => {
+                    if let Some(v) = slot.value {
+                        self.state.buffs.waste_not = v;
+                    }
+                }
+                CraftingBuffKind::Veneration => {
+                    if let Some(v) = slot.value {
+                        self.state.buffs.veneration = v;
+                    }
+                }
+                CraftingBuffKind::Innovation => {
+                    if let Some(v) = slot.value {
+                        if (self.state.step <= 1 && v > 0)
+                            || (prev_innovation == 0 && v == 1 && !self.joined_mid_craft)
+                        {
+                            self.state.buffs.quick_innovation_available = false;
+                        }
+                        self.state.buffs.innovation = v;
+                    }
+                }
+                CraftingBuffKind::GreatStrides => {
+                    if let Some(v) = slot.value {
+                        self.state.buffs.great_strides = v;
+                    }
+                }
+                CraftingBuffKind::Observed => {
+                    if self.state.buffs.combo == ExpertCombo::None {
+                        self.state.buffs.combo = ExpertCombo::StandardTouch;
+                    }
+                }
+                CraftingBuffKind::HeartAndSoul => {
+                    self.state.buffs.heart_and_soul_active = true;
+                    self.state.buffs.heart_and_soul_available = false;
+                }
+                CraftingBuffKind::TrainedPerfection => {
+                    self.state.buffs.trained_perfection_active = true;
+                    self.state.buffs.trained_perfection_available = false;
+                }
+                CraftingBuffKind::Expedience => {
+                    self.state.buffs.expedience = true;
+                }
+                CraftingBuffKind::CosmicSteadyHand => {
+                    let obs_v = slot.value.unwrap_or(1).clamp(1, 5);
+                    if obs_v > self.state.steady_hand_left {
+                        self.state.steady_hand_charges =
+                            self.state.steady_hand_charges.saturating_sub(1);
+                    }
+                    self.state.steady_hand_left = obs_v;
+                }
+                CraftingBuffKind::FinalAppraisal => {}
+            }
+        }
+    }
+
+    fn recover_regressed_progress(&self, obs: &SynthesisObservation, raw_p: u32) -> u32 {
+        let next_cond = obs.condition.unwrap_or(CraftCondition::Normal);
+        let mut best_drop: Option<(i64, u32)> = None;
+        let mut best_any: Option<(i64, u32)> = None;
+
+        for &action in ExpertAction::ALL {
+            if !action.advances_step() || !ExpertSim::is_legal(&self.state, &self.spec, action) {
+                continue;
+            }
+            let outcomes: &[bool] = if ExpertSim::success_rate(&self.state, action) < 100 {
+                &[true, false]
+            } else {
+                &[true]
+            };
+            for &succeeded in outcomes {
+                let Some(out) =
+                    ExpertSim::apply_step(&self.state, &self.spec, action, succeeded, next_cond)
+                else {
+                    continue;
+                };
+                if let Some(d) = obs.durability
+                    && i64::from(out.next_state.durability) != i64::from(d.current)
+                {
+                    continue;
+                }
+                if let Some(c) = obs.cp
+                    && (i64::from(out.next_state.cp) - i64::from(c.current)).abs() > 2
+                {
+                    continue;
+                }
+                let qual_err = obs
+                    .quality
+                    .filter(|q| q.current >= self.state.quality)
+                    .map(|q| (i64::from(out.next_state.quality) - i64::from(q.current)).abs())
+                    .unwrap_or(0);
+                let cp_err = obs
+                    .cp
+                    .map(|c| (i64::from(out.next_state.cp) - i64::from(c.current)).abs())
+                    .unwrap_or(0);
+                let non_prog_res = qual_err + cp_err * 8;
+                let cand_p = out.next_state.progress.max(self.state.progress);
+
+                if is_digit_drop_of(raw_p, cand_p)
+                    && best_drop.is_none_or(|(br, _)| non_prog_res < br)
+                {
+                    best_drop = Some((non_prog_res, cand_p));
+                }
+                if best_any.is_none_or(|(br, _)| non_prog_res < br) {
+                    best_any = Some((non_prog_res, cand_p));
+                }
+            }
+        }
+
+        if let Some((res, p)) = best_drop
+            && res <= 40
+        {
+            return p;
+        }
+        if let Some((res, p)) = best_any
+            && res <= 12
+        {
+            return p;
+        }
+        self.state.progress
+    }
+
+    fn recover_regressed_quality(&self, obs: &SynthesisObservation, raw_q: u32) -> u32 {
+        let next_cond = obs.condition.unwrap_or(CraftCondition::Normal);
+        let mut best_drop: Option<(i64, u32)> = None;
+        let mut best_any: Option<(i64, u32)> = None;
+
+        for &action in ExpertAction::ALL {
+            if !action.advances_step() || !ExpertSim::is_legal(&self.state, &self.spec, action) {
+                continue;
+            }
+            let outcomes: &[bool] = if ExpertSim::success_rate(&self.state, action) < 100 {
+                &[true, false]
+            } else {
+                &[true]
+            };
+            for &succeeded in outcomes {
+                let Some(out) =
+                    ExpertSim::apply_step(&self.state, &self.spec, action, succeeded, next_cond)
+                else {
+                    continue;
+                };
+                if let Some(d) = obs.durability
+                    && i64::from(out.next_state.durability) != i64::from(d.current)
+                {
+                    continue;
+                }
+                if let Some(c) = obs.cp
+                    && (i64::from(out.next_state.cp) - i64::from(c.current)).abs() > 2
+                {
+                    continue;
+                }
+                let prog_err = obs
+                    .progress
+                    .filter(|p| p.current >= self.state.progress)
+                    .map(|p| (i64::from(out.next_state.progress) - i64::from(p.current)).abs())
+                    .unwrap_or(0);
+                let cp_err = obs
+                    .cp
+                    .map(|c| (i64::from(out.next_state.cp) - i64::from(c.current)).abs())
+                    .unwrap_or(0);
+                let non_qual_res = prog_err + cp_err * 8;
+                let cand_q = out.next_state.quality.max(self.state.quality);
+
+                if is_digit_drop_of(raw_q, cand_q)
+                    && best_drop.is_none_or(|(br, _)| non_qual_res < br)
+                {
+                    best_drop = Some((non_qual_res, cand_q));
+                }
+                if best_any.is_none_or(|(br, _)| non_qual_res < br) {
+                    best_any = Some((non_qual_res, cand_q));
+                }
+            }
+        }
+
+        if let Some((res, q)) = best_drop
+            && res <= 40
+        {
+            return q;
+        }
+        if let Some((res, q)) = best_any
+            && res <= 12
+        {
+            return q;
+        }
+        self.state.quality
+    }
+
+    fn match_single_step(&self, obs: &SynthesisObservation) -> Option<(InferredStep, ExpertState)> {
+        let next_cond = obs.condition.unwrap_or(CraftCondition::Normal);
+        let mut best: Option<(i64, InferredStep, ExpertState)> = None;
+
+        for &action in ExpertAction::ALL {
+            if !action.advances_step() || !ExpertSim::is_legal(&self.state, &self.spec, action) {
+                continue;
+            }
+            let outcomes: &[bool] = if ExpertSim::success_rate(&self.state, action) < 100 {
+                &[true, false]
+            } else {
+                &[true]
+            };
+            for &succeeded in outcomes {
+                let Some(out) =
+                    ExpertSim::apply_step(&self.state, &self.spec, action, succeeded, next_cond)
+                else {
+                    continue;
+                };
+                let res = score_observation_match(&out.next_state, obs);
+                // 原则：绝不轻易臆造减耐/保命 Buff（俭约/长期俭约/掌握/绝技），防止低耐久动作看起来不致命！
+                // 推断此类 Buff 必须同时具备有效 CP 与耐久观测，且 CP 与耐久均完全零误差吻合。
+                if is_durability_saving_action(action) {
+                    let (Some(c), Some(d)) = (obs.cp, obs.durability) else {
+                        continue;
+                    };
+                    if i64::from(out.next_state.cp) != i64::from(c.current)
+                        || i64::from(out.next_state.durability) != i64::from(d.current)
+                    {
+                        continue;
+                    }
+                    if matches!(
+                        action,
+                        ExpertAction::TrainedPerfection | ExpertAction::StellarSteadyHand
+                    ) && res != 0
+                    {
+                        continue;
+                    }
+                }
+                // 宇宙稳手同样为 0 蓝 0 耗耐动作：若 Buff 面板高置信可读但无稳手，严禁猜测；
+                // 无 Buff 面板时需精确吻合 CP 与耐久（res == 0）。
+                if action == ExpertAction::StellarSteadyHand {
+                    let buff_confirmed = obs
+                        .observed_buffs
+                        .as_ref()
+                        .is_some_and(|ob| ob.cosmic_steady_hand > 0);
+                    let buff_denied = obs
+                        .observed_buffs
+                        .as_ref()
+                        .is_some_and(|ob| ob.is_high_confidence() && ob.cosmic_steady_hand == 0);
+                    if buff_denied
+                        || (!buff_confirmed
+                            && (obs.cp.is_none() || obs.durability.is_none() || res != 0))
+                    {
+                        continue;
+                    }
+                }
+                // 纯 Buff/观察类（无耐久/进展/品质变化）：缺少 CP 观测时禁止凭空猜 Buff，有 CP 时要求 ±2 内
+                let no_numeric_delta = out.progress_gain == 0
+                    && out.quality_gain == 0
+                    && out.durability_cost == 0
+                    && out.next_state.durability == self.state.durability;
+                if no_numeric_delta {
+                    let Some(c) = obs.cp else {
+                        continue;
+                    };
+                    if (i64::from(out.next_state.cp) - i64::from(c.current)).abs() > 2 {
+                        continue;
+                    }
+                }
+                let replace = match &best {
+                    None => true,
+                    Some((best_res, _, _)) => res < *best_res,
+                };
+                if replace {
+                    best = Some((
+                        res,
+                        InferredStep {
+                            from_step: self.state.step,
+                            to_step: out.next_state.step,
+                            action,
+                            succeeded,
+                            residual: res,
+                        },
+                        out.next_state,
+                    ));
+                }
+            }
+        }
+
+        // 兜底 1：玩家在单帧抓帧间隔内连按「快速改革 + 加工类技能」（跳过同工次 innovation=1 中间帧）
+        if self.spec.specialist
+            && self.state.buffs.quick_innovation_available
+            && self.state.buffs.innovation == 0
+            && obs.quality.is_some_and(|q| q.current > self.state.quality)
+            && let Some(qi_out) = ExpertSim::apply_step(
+                &self.state,
+                &self.spec,
+                ExpertAction::QuickInnovation,
+                true,
+                self.state.condition,
+            )
+        {
+            let normal_best_res = best.as_ref().map(|(r, _, _)| *r).unwrap_or(i64::MAX);
+            let mut qi_best: Option<(i64, InferredStep, ExpertState)> = None;
+            for &action in ExpertAction::ALL {
+                if !action.advances_step()
+                    || !ExpertSim::is_legal(&qi_out.next_state, &self.spec, action)
+                {
+                    continue;
+                }
+                let Some(out) =
+                    ExpertSim::apply_step(&qi_out.next_state, &self.spec, action, true, next_cond)
+                else {
+                    continue;
+                };
+                if out.quality_gain == 0 {
+                    continue;
+                }
+                let res = score_observation_match(&out.next_state, obs);
+                if qi_best.as_ref().is_none_or(|(br, _, _)| res < *br) {
+                    qi_best = Some((
+                        res,
+                        InferredStep {
+                            from_step: self.state.step,
+                            to_step: out.next_state.step,
+                            action,
+                            succeeded: true,
+                            residual: res,
+                        },
+                        out.next_state,
+                    ));
+                }
+            }
+            if let Some((qi_res, qi_step, qi_st)) = qi_best
+                && qi_res <= 30
+                && qi_res.saturating_add(80) < normal_best_res
+            {
+                best = Some((qi_res, qi_step, qi_st));
+            }
+        }
+
+        // 兜底 2：玩家在非红/彩球单帧抓帧间隔内连按「专心致志 + 集中加工/集中制作/秘诀」
+        if self.spec.specialist
+            && self.state.buffs.heart_and_soul_available
+            && !self.state.buffs.heart_and_soul_active
+            && !matches!(
+                self.state.condition,
+                CraftCondition::Good | CraftCondition::Excellent
+            )
+            && let Some(hs_out) = ExpertSim::apply_step(
+                &self.state,
+                &self.spec,
+                ExpertAction::HeartAndSoul,
+                true,
+                self.state.condition,
+            )
+        {
+            let normal_best_res = best.as_ref().map(|(r, _, _)| *r).unwrap_or(i64::MAX);
+            let mut hs_best: Option<(i64, InferredStep, ExpertState)> = None;
+            for action in [
+                ExpertAction::PreciseTouch,
+                ExpertAction::IntensiveSynthesis,
+                ExpertAction::TricksOfTheTrade,
+            ] {
+                if !ExpertSim::is_legal(&hs_out.next_state, &self.spec, action) {
+                    continue;
+                }
+                let Some(out) =
+                    ExpertSim::apply_step(&hs_out.next_state, &self.spec, action, true, next_cond)
+                else {
+                    continue;
+                };
+                let res = score_observation_match(&out.next_state, obs);
+                if hs_best.as_ref().is_none_or(|(br, _, _)| res < *br) {
+                    hs_best = Some((
+                        res,
+                        InferredStep {
+                            from_step: self.state.step,
+                            to_step: out.next_state.step,
+                            action,
+                            succeeded: true,
+                            residual: res,
+                        },
+                        out.next_state,
+                    ));
+                }
+            }
+            if let Some((hs_res, hs_step, hs_st)) = hs_best
+                && hs_res <= 20
+                && hs_res.saturating_add(60) < normal_best_res
+            {
+                best = Some((hs_res, hs_step, hs_st));
+            }
+        }
+
+        // 残差过大说明可能状态脱同步，退回保守推进或结构匹配而非强行套用无关 Buff
+        best.and_then(|(res, step, st)| (res <= 140).then_some((step, st)))
+    }
+
+    /// 结构化单步匹配（仅在常规数值匹配残差 > 140 且观测到实际非零 `Δprogress`/`Δquality` 时启用）：
+    /// 依赖精确 `(Δdurability, Δcp, 进展/品质方向)` 识别刚按下的技能，防止因基础效率偏差过大导致 Buff 跟踪失效。
+    fn match_single_step_structural(
+        &self,
+        obs: &SynthesisObservation,
+    ) -> Option<(InferredStep, ExpertState)> {
+        let actual_dp = obs
+            .progress
+            .map(|p| p.current.saturating_sub(self.state.progress))
+            .unwrap_or(0);
+        let actual_dq = obs
+            .quality
+            .map(|q| q.current.saturating_sub(self.state.quality))
+            .unwrap_or(0);
+        if actual_dp == 0 && actual_dq == 0 {
+            return None;
+        }
+        let prog_capped = obs
+            .progress
+            .is_some_and(|p| p.current >= self.spec.max_progress);
+        let qual_capped = obs
+            .quality
+            .is_some_and(|q| self.spec.max_quality > 0 && q.current >= self.spec.max_quality);
+        let next_cond = obs.condition.unwrap_or(CraftCondition::Normal);
+
+        let mut best: Option<(f64, InferredStep, ExpertState)> = None;
+        for &action in ExpertAction::ALL {
+            if !action.advances_step() || !ExpertSim::is_legal(&self.state, &self.spec, action) {
+                continue;
+            }
+            let Some(out) = ExpertSim::apply_step(&self.state, &self.spec, action, true, next_cond)
+            else {
+                continue;
+            };
+            if let Some(d) = obs.durability
+                && i64::from(out.next_state.durability) != i64::from(d.current)
+            {
+                continue;
+            }
+            if let Some(c) = obs.cp
+                && (i64::from(out.next_state.cp) - i64::from(c.current)).abs() > 2
+            {
+                continue;
+            }
+            if !prog_capped && (actual_dp > 0) != (out.progress_gain > 0) {
+                continue;
+            }
+            if !qual_capped && (actual_dq > 0) != (out.quality_gain > 0) {
+                continue;
+            }
+
+            let mut log_err = 0.0f64;
+            let mut terms = 0u32;
+            if actual_dp > 0 && !prog_capped && out.progress_gain > 0 {
+                let ratio = actual_dp as f64 / out.progress_gain as f64;
+                if !(0.35..=3.0).contains(&ratio) {
+                    continue;
+                }
+                log_err += ratio.ln().abs();
+                terms += 1;
+            }
+            if actual_dq > 0 && !qual_capped && out.quality_gain > 0 {
+                let ratio = actual_dq as f64 / out.quality_gain as f64;
+                if !(0.35..=3.0).contains(&ratio) {
+                    continue;
+                }
+                log_err += ratio.ln().abs();
+                terms += 1;
+            }
+            if terms == 0 {
+                continue;
+            }
+            let score = log_err / f64::from(terms);
+            let res = score_observation_match(&out.next_state, obs);
+            if best.as_ref().is_none_or(|(b_score, _, _)| score < *b_score) {
+                best = Some((
+                    score,
+                    InferredStep {
+                        from_step: self.state.step,
+                        to_step: out.next_state.step,
+                        action,
+                        succeeded: true,
+                        residual: res,
+                    },
+                    out.next_state,
+                ));
+            }
+        }
+        best.map(|(_, step, st)| (step, st))
+    }
+
+    /// 校验实测非零 `Δprogress` / `Δquality`（排除失手 0 增量与满条截断），发现偏差时自动在线校准与告警。
+    fn check_and_calibrate_efficiency(
+        &mut self,
+        prev_state: &ExpertState,
+        action: ExpertAction,
+        succeeded: bool,
+        obs: &SynthesisObservation,
+    ) -> bool {
+        if !succeeded {
+            return false;
+        }
+        let actual_dp = obs
+            .progress
+            .map(|p| p.current.saturating_sub(prev_state.progress))
+            .unwrap_or(0);
+        let actual_dq = obs
+            .quality
+            .map(|q| q.current.saturating_sub(prev_state.quality))
+            .unwrap_or(0);
+        let prog_capped = obs
+            .progress
+            .is_some_and(|p| p.current >= self.spec.max_progress);
+        let qual_capped = obs
+            .quality
+            .is_some_and(|q| self.spec.max_quality > 0 && q.current >= self.spec.max_quality);
+        if (actual_dp == 0 || prog_capped) && (actual_dq == 0 || qual_capped) {
+            return false;
+        }
+
+        let mut model_spec = self.spec.clone();
+        model_spec.base_progress = self.model_base_progress;
+        model_spec.base_quality = self.model_base_quality;
+        let next_cond = obs.condition.unwrap_or(CraftCondition::Normal);
+        let Some(model_out) =
+            ExpertSim::apply_step(prev_state, &model_spec, action, true, next_cond)
+        else {
+            return false;
+        };
+
+        let is_fallback = matches!(
+            self.spec.match_source,
+            RecipeMatchSource::AutoFallbackEstimated { .. }
+        );
+        let has_direct_buffs = obs
+            .observed_buffs
+            .as_ref()
+            .is_some_and(|b| b.is_high_confidence());
+        let early_mid_join = !has_direct_buffs
+            && self.joined_mid_craft
+            && prev_state.step.saturating_sub(self.join_step) < 5;
+        // 统一收紧至 5% 阈值，彻底封死 4900/4800 默认三围 +14.96% 偏差漏网盲区
+        let calibrate_threshold = 0.05;
+
+        let mut changed = false;
+        let mut alert = self
+            .efficiency_alert
+            .clone()
+            .unwrap_or(EfficiencyCalibrationAlert {
+                observed_base_progress: None,
+                expected_base_progress: self.model_base_progress,
+                progress_deviation_pct: None,
+                observed_base_quality: None,
+                expected_base_quality: self.model_base_quality,
+                quality_deviation_pct: None,
+                auto_calibrated: false,
+                warning_cn: None,
+                splendorous_good_detected: false,
+                info_cn: None,
+            });
+
+        if actual_dp > 0 && !prog_capped && model_out.progress_gain > 0 {
+            let ratio = actual_dp as f64 / model_out.progress_gain as f64;
+            let looks_like_prejoin_buff = early_mid_join
+                && !is_fallback
+                && ((ratio - 1.5).abs() < 0.06
+                    || (ratio - 2.0).abs() < 0.06
+                    || (ratio - 2.5).abs() < 0.06);
+            if !looks_like_prejoin_buff && (0.35..=3.0).contains(&ratio) {
+                let implied = (ratio * f64::from(self.model_base_progress))
+                    .round()
+                    .clamp(1.0, 20_000.0) as u32;
+                let dev = (f64::from(implied) - f64::from(self.model_base_progress))
+                    / f64::from(self.model_base_progress.max(1));
+                if dev.abs() > calibrate_threshold {
+                    alert.observed_base_progress = Some(implied);
+                    alert.progress_deviation_pct = Some((dev * 100.0) as f32);
+                    alert.auto_calibrated = true;
+                    if self.spec.base_progress != implied {
+                        self.spec.base_progress = implied;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if actual_dq > 0 && !qual_capped && model_out.quality_gain > 0 {
+            let ratio = actual_dq as f64 / model_out.quality_gain as f64;
+            let looks_like_prejoin_buff = early_mid_join && !is_fallback && ratio > 1.08;
+            let is_good_step = prev_state.condition == CraftCondition::Good;
+
+            if is_good_step {
+                // 1. 高品质步自动检测肝武 / 宇宙工具主手 1.75× 被动（1.75 / 1.50 = 7/6 ≈ 1.1667，区间 1.14..=1.19）：
+                //    绝不篡改 base_quality，直接启用本炉 splendorous_good_bonus 并输出绿色友好提示。
+                let mut handled_splendorous = false;
+                if !self.spec.splendorous_good_bonus && !looks_like_prejoin_buff {
+                    let cur_expected_dq = ExpertSim::quality_gain(prev_state, &self.spec, action);
+                    if cur_expected_dq > 0 {
+                        let good_ratio = actual_dq as f64 / cur_expected_dq as f64;
+                        if (1.14..=1.19).contains(&good_ratio) {
+                            self.spec.splendorous_good_bonus = true;
+                            alert.splendorous_good_detected = true;
+                            alert.info_cn = Some(SPLENDOROUS_GOOD_DETECTED_HINT_CN.to_string());
+                            changed = true;
+                            handled_splendorous = true;
+                        }
+                    }
+                }
+                // 2. 保护：若本炉已通过非 Good 步验证过 base_quality 准确（残差 < 2%），
+                //    或已通过非 Good 步校准过 base_quality，后续绝不因单步 Good 球篡改 base_quality。
+                if !handled_splendorous
+                    && !self.quality_verified_non_good
+                    && alert.observed_base_quality.is_none()
+                    && !looks_like_prejoin_buff
+                    && (0.35..=3.0).contains(&ratio)
+                {
+                    let implied = (ratio * f64::from(self.model_base_quality))
+                        .round()
+                        .clamp(1.0, 20_000.0) as u32;
+                    let dev = (f64::from(implied) - f64::from(self.model_base_quality))
+                        / f64::from(self.model_base_quality.max(1));
+                    if dev.abs() > calibrate_threshold {
+                        alert.observed_base_quality = Some(implied);
+                        alert.quality_deviation_pct = Some((dev * 100.0) as f32);
+                        alert.auto_calibrated = true;
+                        if self.spec.base_quality != implied {
+                            self.spec.base_quality = implied;
+                            changed = true;
+                        }
+                    }
+                }
+            } else {
+                // 非 Good 加工步：残差 < 2% 即确认模型 base_quality 准确
+                if (ratio - 1.0).abs() < 0.02 {
+                    self.quality_verified_non_good = true;
+                }
+                if !looks_like_prejoin_buff && (0.35..=3.0).contains(&ratio) {
+                    let implied = (ratio * f64::from(self.model_base_quality))
+                        .round()
+                        .clamp(1.0, 20_000.0) as u32;
+                    let dev = (f64::from(implied) - f64::from(self.model_base_quality))
+                        / f64::from(self.model_base_quality.max(1));
+                    if dev.abs() > calibrate_threshold {
+                        alert.observed_base_quality = Some(implied);
+                        alert.quality_deviation_pct = Some((dev * 100.0) as f32);
+                        alert.auto_calibrated = true;
+                        if self.spec.base_quality != implied {
+                            self.spec.base_quality = implied;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 偏差 > 5% 时生成醒目中文告警（防止三围/食物未同步导致整炉估算偏移）
+        let p_warn = alert
+            .progress_deviation_pct
+            .filter(|pct| pct.abs() > 5.0)
+            .map(|pct| {
+                let obs_p = alert
+                    .observed_base_progress
+                    .unwrap_or(self.spec.base_progress);
+                format!(
+                    "基础进展偏差 ({pct:+.1}%，实测≈{obs_p} vs 模型{})",
+                    alert.expected_base_progress
+                )
+            });
+        let q_warn = alert
+            .quality_deviation_pct
+            .filter(|pct| pct.abs() > 5.0)
+            .map(|pct| {
+                let obs_q = alert
+                    .observed_base_quality
+                    .unwrap_or(self.spec.base_quality);
+                format!(
+                    "基础品质偏差 ({pct:+.1}%，实测≈{obs_q} vs 模型{})",
+                    alert.expected_base_quality
+                )
+            });
+
+        alert.warning_cn = match (p_warn, q_warn) {
+            (Some(pw), Some(qw)) => Some(format!("{pw}；{qw}，已在线校准，请核对职业/三围/食物")),
+            (Some(pw), None) => Some(format!("{pw}，已在线校准，请核对职业/三围/食物")),
+            (None, Some(qw)) => Some(format!("{qw}，已在线校准，请核对职业/三围/食物")),
+            (None, None) => None,
+        };
+
+        if alert.auto_calibrated
+            || alert.warning_cn.is_some()
+            || alert.splendorous_good_detected
+            || alert.info_cn.is_some()
+        {
+            self.efficiency_alert = Some(alert);
+        }
+
+        changed
+    }
+
+    /// 常见双步跳帧匹配（如 2Hz 抓帧间隔内连按了两个 2 秒 Buff：掌握 + 崇敬）
+    fn match_two_steps(
+        &self,
+        obs: &SynthesisObservation,
+    ) -> Option<(Vec<InferredStep>, ExpertState)> {
+        // 限制第一手仅枚举最常见的核心技能，保证耗时 < 0.5ms
+        const COMMON_ACTIONS: &[ExpertAction] = &[
+            ExpertAction::MuscleMemory,
+            ExpertAction::Reflect,
+            ExpertAction::Manipulation,
+            ExpertAction::Veneration,
+            ExpertAction::Innovation,
+            ExpertAction::WasteNot,
+            ExpertAction::WasteNot2,
+            ExpertAction::GreatStrides,
+            ExpertAction::Groundwork,
+            ExpertAction::CarefulSynthesis,
+            ExpertAction::BasicSynthesis,
+            ExpertAction::BasicTouch,
+            ExpertAction::StandardTouch,
+            ExpertAction::AdvancedTouch,
+            ExpertAction::PrudentTouch,
+            ExpertAction::PreparatoryTouch,
+            ExpertAction::MasterMend,
+            ExpertAction::ImmaculateMend,
+            ExpertAction::TricksOfTheTrade,
+            ExpertAction::Observe,
+            ExpertAction::TrainedPerfection,
+            ExpertAction::StellarSteadyHand,
+        ];
+
+        let next_cond = obs.condition.unwrap_or(CraftCondition::Normal);
+        let mut best: Option<(i64, Vec<InferredStep>, ExpertState)> = None;
+
+        for &a1 in COMMON_ACTIONS {
+            if !ExpertSim::is_legal(&self.state, &self.spec, a1) {
+                continue;
+            }
+            let Some(o1) =
+                ExpertSim::apply_step(&self.state, &self.spec, a1, true, CraftCondition::Normal)
+            else {
+                continue;
+            };
+            if o1.next_state.is_terminal(&self.spec) {
+                continue;
+            }
+            for &a2 in COMMON_ACTIONS {
+                if !ExpertSim::is_legal(&o1.next_state, &self.spec, a2) {
+                    continue;
+                }
+                let Some(o2) =
+                    ExpertSim::apply_step(&o1.next_state, &self.spec, a2, true, next_cond)
+                else {
+                    continue;
+                };
+                let res = score_observation_match(&o2.next_state, obs);
+                // 双步跳帧中，任何会引入减耐/保命 Buff（绝技/俭约/长期俭约/掌握）的组合，
+                // 必须同时具备有效 CP 与耐久观测且四项数值完全零残差吻合，杜绝跳帧幻觉出保命 Buff。
+                let introduces_dur_buff = is_durability_saving_action(a1)
+                    || is_durability_saving_action(a2)
+                    || a1 == ExpertAction::StellarSteadyHand
+                    || a2 == ExpertAction::StellarSteadyHand;
+                if introduces_dur_buff && (obs.cp.is_none() || obs.durability.is_none() || res != 0)
+                {
+                    continue;
+                }
+                let replace = match &best {
+                    None => true,
+                    Some((best_res, _, _)) => res < *best_res,
+                };
+                if replace {
+                    best = Some((
+                        res,
+                        vec![
+                            InferredStep {
+                                from_step: self.state.step,
+                                to_step: o1.next_state.step,
+                                action: a1,
+                                succeeded: true,
+                                residual: res,
+                            },
+                            InferredStep {
+                                from_step: o1.next_state.step,
+                                to_step: o2.next_state.step,
+                                action: a2,
+                                succeeded: true,
+                                residual: res,
+                            },
+                        ],
+                        o2.next_state,
+                    ));
+                }
+            }
+        }
+
+        best.and_then(|(res, steps, st)| (res <= 60).then_some((steps, st)))
+    }
+
+    fn detect_non_advancing_action(&mut self, obs: &SynthesisObservation) {
+        if let Some(cond) = obs.condition
+            && cond != self.state.condition
+            && self.state.buffs.careful_observation_charges > 0
+        {
+            // 同一工次内球色发生变化 → 推断使用了「慎重观察 / 设计变动」
+            self.state.buffs.careful_observation_charges = self
+                .state
+                .buffs
+                .careful_observation_charges
+                .saturating_sub(1);
+            self.history.push(InferredStep {
+                from_step: self.state.step,
+                to_step: self.state.step,
+                action: ExpertAction::CarefulObservation,
+                succeeded: true,
+                residual: 0,
+            });
+            // 设计变动为 h=0 新鲜重随：若新球为结实则置 streak = 1，否则清 0
+            self.state.sturdy_streak =
+                if self.spec.conditions.tracks_sturdy_streak() && cond == CraftCondition::Sturdy {
+                    1
+                } else {
+                    0
+                };
+        }
+
+        let Some(ref ob) = obs.observed_buffs else {
+            return;
+        };
+        let obs_innovation = if ob.is_high_confidence() {
+            Some(ob.innovation)
+        } else {
+            ob.slots
+                .iter()
+                .find(|s| s.kind == CraftingBuffKind::Innovation && s.name_score >= 0.55)
+                .and_then(|s| s.value)
+        };
+        let obs_heart_and_soul = if ob.is_high_confidence() {
+            ob.heart_and_soul_active
+        } else {
+            ob.slots
+                .iter()
+                .any(|s| s.kind == CraftingBuffKind::HeartAndSoul && s.name_score >= 0.55)
+        };
+        let cp_unchanged = obs
+            .cp
+            .is_none_or(|c| (i64::from(c.current) - i64::from(self.state.cp)).abs() <= 2);
+
+        // 同工次内改革从 0 跃迁为正数且无常规改革 CP 扣减 → 精确扣除「快速改革」一次性次数
+        if let Some(inno) = obs_innovation
+            && self.state.buffs.innovation == 0
+            && inno > 0
+            && cp_unchanged
+        {
+            self.state.buffs.innovation = inno;
+            self.state.buffs.quick_innovation_available = false;
+            self.history.push(InferredStep {
+                from_step: self.state.step,
+                to_step: self.state.step,
+                action: ExpertAction::QuickInnovation,
+                succeeded: true,
+                residual: 0,
+            });
+        }
+
+        // 同工次内出现「专心致志」Buff → 精确扣除「专心致志」一次性次数
+        if obs_heart_and_soul && !self.state.buffs.heart_and_soul_active {
+            self.state.buffs.heart_and_soul_active = true;
+            self.state.buffs.heart_and_soul_available = false;
+            self.history.push(InferredStep {
+                from_step: self.state.step,
+                to_step: self.state.step,
+                action: ExpertAction::HeartAndSoul,
+                succeeded: true,
+                residual: 0,
+            });
+        }
+    }
+
+    fn update_sturdy_streak_for_fallback(
+        &mut self,
+        prev_streak: u8,
+        step_diff: u16,
+        obs: &SynthesisObservation,
+    ) {
+        if !self.spec.conditions.tracks_sturdy_streak() {
+            self.state.sturdy_streak = 0;
+            return;
+        }
+        let next_cond = obs.condition.unwrap_or(CraftCondition::Normal);
+        if next_cond != CraftCondition::Sturdy {
+            self.state.sturdy_streak = 0;
+        } else if step_diff == 1 {
+            self.state.sturdy_streak = prev_streak.saturating_add(1).min(12);
+        } else {
+            // 多步跳帧未观测中间球色，置 0 以回退精确平稳后验 P(h=1 | y=Sturdy)
+            self.state.sturdy_streak = 0;
+        }
+    }
+
+    fn fallback_advance_ticks(&mut self, steps: u16) {
+        let dec = steps.min(255) as u8;
+        self.state.buffs.waste_not = self.state.buffs.waste_not.saturating_sub(dec);
+        self.state.buffs.innovation = self.state.buffs.innovation.saturating_sub(dec);
+        self.state.buffs.veneration = self.state.buffs.veneration.saturating_sub(dec);
+        self.state.buffs.great_strides = self.state.buffs.great_strides.saturating_sub(dec);
+        self.state.buffs.muscle_memory = self.state.buffs.muscle_memory.saturating_sub(dec);
+        self.state.buffs.manipulation = self.state.buffs.manipulation.saturating_sub(dec);
+        self.state.steady_hand_left = self.state.steady_hand_left.saturating_sub(dec);
+        self.state.buffs.expedience = false;
+    }
+
+    /// 当当前追踪状态带有减耐/掌握 Buff 却无法匹配单步观测时，尝试清空这些高危 Buff 后重新匹配，
+    /// 若残差极低（<= 40）说明原有减耐 Buff 为脱同步幻觉，立刻自愈纠正。
+    fn try_match_without_durability_buffs(
+        &self,
+        obs: &SynthesisObservation,
+    ) -> Option<(InferredStep, ExpertState)> {
+        let b = self.state.buffs;
+        if b.waste_not == 0 && b.manipulation == 0 && !b.trained_perfection_active {
+            return None;
+        }
+        let mut clean = self.clone();
+        clean.state.buffs.waste_not = 0;
+        clean.state.buffs.manipulation = 0;
+        clean.state.buffs.trained_perfection_active = false;
+        let (step, next_state) = clean.match_single_step(obs)?;
+        (step.residual <= 40).then_some((step, next_state))
+    }
+
+    /// 回退推进后按实测耐久变化清理与事实直接矛盾的减耐/掌握 Buff
+    fn reconcile_durability_buff_contradictions(
+        &mut self,
+        prev_state: &ExpertState,
+        obs: &SynthesisObservation,
+    ) {
+        let Some(d) = obs.durability else {
+            return;
+        };
+        let obs_dur = d.current as u16;
+        if prev_state.buffs.trained_perfection_active && obs_dur < prev_state.durability {
+            self.state.buffs.trained_perfection_active = false;
+        }
+        let dur_drop = prev_state.durability.saturating_sub(obs_dur);
+        // 单步掉耐 >= 10 且非减半，说明不存在俭约/掌握/绝技（至少在常规 10 耐动作下直接矛盾）
+        if dur_drop >= 10 {
+            self.state.buffs.waste_not = 0;
+            self.state.buffs.manipulation = 0;
+            self.state.buffs.trained_perfection_active = false;
+        } else if dur_drop == 0 && obs_dur == prev_state.durability {
+            let no_pq = obs
+                .progress
+                .is_none_or(|p| p.current == prev_state.progress)
+                && obs.quality.is_none_or(|q| q.current == prev_state.quality);
+            if no_pq && prev_state.durability < self.spec.max_durability {
+                // 0 耗耐动作却没有获得掌握 +5 回耐，说明掌握并未生效
+                self.state.buffs.manipulation = 0;
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_one_to_seven_confusion(expected: u16, observed: u16) -> bool {
+    if expected == observed {
+        return false;
+    }
+    let exp_s = expected.to_string();
+    let obs_s = observed.to_string();
+    if exp_s.len() != obs_s.len() {
+        return false;
+    }
+    let mut saw_1_to_7 = false;
+    for (e, o) in exp_s.bytes().zip(obs_s.bytes()) {
+        if e == o {
+            continue;
+        }
+        if e == b'1' && o == b'7' {
+            saw_1_to_7 = true;
+        } else {
+            return false;
+        }
+    }
+    saw_1_to_7
+}
+
+#[inline]
+fn correct_step_one_to_seven_jump(prev_step: u16, raw_step: u16) -> Option<u16> {
+    if raw_step <= prev_step.saturating_add(2) {
+        return None;
+    }
+    for delta in [1u16, 2u16] {
+        let cand = prev_step.saturating_add(delta);
+        if is_one_to_seven_confusion(cand, raw_step) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[inline]
+fn is_durability_saving_action(action: ExpertAction) -> bool {
+    matches!(
+        action,
+        ExpertAction::WasteNot
+            | ExpertAction::WasteNot2
+            | ExpertAction::Manipulation
+            | ExpertAction::TrainedPerfection
+    )
+}
+
+fn score_observation_match(candidate: &ExpertState, obs: &SynthesisObservation) -> i64 {
+    let mut err = 0i64;
+    if let Some(d) = obs.durability {
+        err += (i64::from(candidate.durability) - i64::from(d.current)).abs() * 14;
+    }
+    if let Some(c) = obs.cp {
+        err += (i64::from(candidate.cp) - i64::from(c.current)).abs() * 12;
+    }
+    if let Some(p) = obs.progress {
+        let dp = (i64::from(candidate.progress) - i64::from(p.current)).abs();
+        // 允许极小浮点取整偏差（±2）
+        err += (dp - 2).max(0);
+    }
+    if let Some(q) = obs.quality {
+        let dq = (i64::from(candidate.quality) - i64::from(q.current)).abs();
+        err += (dq - 2).max(0);
+    }
+    if let Some(ref ob) = obs.observed_buffs
+        && ob.is_high_confidence()
+    {
+        let b = &candidate.buffs;
+        err += (i64::from(b.inner_quiet) - i64::from(ob.inner_quiet)).abs() * 30;
+        err += (i64::from(b.muscle_memory) - i64::from(ob.muscle_memory)).abs() * 35;
+        err += (i64::from(b.manipulation) - i64::from(ob.manipulation)).abs() * 35;
+        err += (i64::from(b.waste_not) - i64::from(ob.waste_not)).abs() * 35;
+        err += (i64::from(b.veneration) - i64::from(ob.veneration)).abs() * 40;
+        err += (i64::from(b.innovation) - i64::from(ob.innovation)).abs() * 40;
+        err += (i64::from(b.great_strides) - i64::from(ob.great_strides)).abs() * 35;
+        if b.heart_and_soul_active != ob.heart_and_soul_active {
+            err += 40;
+        }
+        if b.trained_perfection_active != ob.trained_perfection_active {
+            err += 40;
+        }
+        if b.expedience != ob.expedience {
+            err += 35;
+        }
+        err +=
+            (i64::from(candidate.steady_hand_left) - i64::from(ob.cosmic_steady_hand)).abs() * 40;
+    }
+    err
+}
+
+fn u32_to_ascii_digits(mut val: u32) -> ([u8; 10], usize) {
+    let mut rev = [0u8; 10];
+    let mut len = 0usize;
+    if val == 0 {
+        rev[0] = b'0';
+        return (rev, 1);
+    }
+    while val > 0 && len < rev.len() {
+        rev[len] = b'0' + (val % 10) as u8;
+        val /= 10;
+        len += 1;
+    }
+    let mut out = [0u8; 10];
+    for i in 0..len {
+        out[i] = rev[len - 1 - i];
+    }
+    (out, len)
+}
+
+/// 判断 `raw` 是否是 `candidate` 在 OCR 丢高位（如 `4410 -> 410`、`11250 -> 1250`）
+/// 或粘连吞掉任意 1 位数字（如 `3440 -> 340`、`14410 -> 1410`）后的结果。
+fn is_digit_drop_of(raw: u32, candidate: u32) -> bool {
+    if candidate <= raw {
+        return false;
+    }
+    let (raw_buf, raw_len) = u32_to_ascii_digits(raw);
+    let (cand_buf, cand_len) = u32_to_ascii_digits(candidate);
+    let r = &raw_buf[..raw_len];
+    let c = &cand_buf[..cand_len];
+    if cand_len > raw_len && c.ends_with(r) {
+        return true;
+    }
+    if cand_len == raw_len + 1 {
+        let mut ri = 0usize;
+        let mut skipped = false;
+        for &ch in c {
+            if ri < raw_len && ch == r[ri] {
+                ri += 1;
+            } else if !skipped {
+                skipped = true;
+            } else {
+                return false;
+            }
+        }
+        return ri == raw_len;
+    }
+    false
+}

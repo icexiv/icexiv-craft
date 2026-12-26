@@ -1,0 +1,21 @@
+[package]
+name = "rl-models"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+description = "RL model manifest v1 discovery, dual-mirror download, SHA-256/EXPV verification, and ABI gating"
+
+[dependencies]
+craft-rl.workspace = true
+dirs.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

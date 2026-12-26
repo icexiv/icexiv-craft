@@ -1,0 +1,14 @@
+[package]
+name = "craft-sim"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+description = "Pure FFXIV crafting rules, physics simulator, calibrated orb HMM, presets, and crafter profiles"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

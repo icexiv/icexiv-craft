@@ -1,0 +1,146 @@
+name: Release Models
+
+on:
+  push:
+    tags: ["model-*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: RL model release tag (e.g. model-v1, model-v1.1, model-v1-1226, model-v2)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-models-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - id: plan
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="$INPUT_TAG"
+          fi
+          if [[ ! "$tag" =~ ^model-v[1-9][0-9]*(\.[1-9][0-9]*)?(-(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01]))?$ ]]; then
+            echo "error: RL model release tag must match model-v<major>[.<minor>][-MMDD] (e.g. model-v1, model-v1.1, model-v1-1226), got '$tag'" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Verify EXPV weights, tests, and stage dist
+    needs: plan
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting and Clippy (RL crates & CLI)
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy -p craft-sim -p craft-rl -p rl-models -p icexiv-craft-rl --all-targets --locked -- -D warnings
+      - name: Run Rust unit & integration tests (RL crates & CLI)
+        run: cargo test -p craft-sim -p craft-rl -p rl-models -p icexiv-craft-rl --locked -- --test-threads=4
+      - name: Fetch pre-uploaded checkpoint assets for tag (if not in local artifacts/)
+        run: |
+          mkdir -p staged-weights
+          if gh release download "$RELEASE_TAG" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern 'craft-rl-*.bin' \
+            --dir staged-weights \
+            --clobber; then
+            ls -lh staged-weights
+          else
+            echo "error: no pre-uploaded craft-rl-*.bin assets found on release $RELEASE_TAG (upload .bin checkpoints to the draft release for $RELEASE_TAG before triggering)" >&2
+            exit 1
+          fi
+      - name: Verify models/manifest.json with Rust EXPV validator
+        run: |
+          cargo run --locked -p icexiv-craft-rl --bin model_manifest -- \
+            --verify models/manifest.json \
+            --weights-dir staged-weights
+      - name: Stage release artifacts and verify publish tooling
+        run: |
+          python3 -m unittest discover -s scripts/tests -v
+          python3 scripts/publish_models.py \
+            --tag "$RELEASE_TAG" \
+            --manifest models/manifest.json \
+            --weights-dir staged-weights \
+            --dist dist \
+            --run-id "$GITHUB_RUN_ID"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: model-release-dist
+          path: |
+            dist/craft-rl-*.bin
+            dist/manifest.json
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rl-release-manifest
+          path: dist/manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release (${{ needs.plan.outputs.tag }})
+    needs: [plan, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: model-release-dist
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.plan.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: "RL Models ${{ needs.plan.outputs.tag }}"
+          make_latest: false
+          generate_release_notes: true
+          files: |
+            dist/craft-rl-*.bin
+            dist/manifest.json
+          fail_on_unmatched_files: true
+          body: |
+            `icexiv-craft` canonical EXPV checkpoints and `manifest.json` (schema v1) for tag `${{ needs.plan.outputs.tag }}`.
+            Verify integrity with SHA-256 and trailing EXPV FNV-1a 64 checksums before loading.
+            Commit: ${{ github.sha }}
+
+  mirror:
+    name: Mirror to TOS CDN & publish icexiv-craft-rl.json
+    needs: [plan, release]
+    uses: icexiv/.github/.github/workflows/mirror-release.yml@main
+    with:
+      repo: icexiv-craft
+      tag: ${{ needs.plan.outputs.tag }}
+      manifest-artifact: rl-release-manifest
+      manifest-file: manifest.json
+      manifest-name: icexiv-craft-rl
+    secrets: inherit

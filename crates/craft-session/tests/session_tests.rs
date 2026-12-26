@@ -1,0 +1,425 @@
+use craft_rl::{ExpertOnlineSolver, ExpertSolverConfig, ExpertSolverEngine};
+use craft_session::{
+    ExpertStateTracker, LimitsDecision, RecipeDatabase, RecipeLimitsStabilizer,
+    identify_recipe_from_limits, identify_recipe_from_limits_with_layout, recipe_spec_from_id,
+    recipe_spec_from_observation,
+};
+use craft_sim::{
+    CraftCondition, CrafterProfile, DoHJob, ExpertAction, ExpertRecipePreset, ExpertSim,
+    LowWinrateSeverity, RecipeMatchSource, damaged_waterway_component_preset,
+    evaluate_low_winrate_alert, handle_material_preset,
+};
+use vision::{ObservedCraftingBuffs, SynthesisObservation, ValuePair};
+
+fn owner_wvr_profile() -> CrafterProfile {
+    CrafterProfile {
+        level: 100,
+        craftsmanship: 5634,
+        control: 5629,
+        cp: 764,
+        manipulation: true,
+        heart_and_soul: true,
+        quick_innovation: true,
+        food: None,
+        potion: None,
+        splendorous_good_bonus: false,
+    }
+}
+
+#[test]
+fn state_tracker_matches_steps_failures_and_live_frame_jump() {
+    let profile = owner_wvr_profile();
+    let spec = handle_material_preset(&profile);
+
+    let obs_f1 = SynthesisObservation {
+        window_open: true,
+        step: Some(2),
+        durability: Some(ValuePair::new(25, 35)),
+        progress: Some(ValuePair::new(900, 5622)),
+        quality: Some(ValuePair::new(0, 14204)),
+        cp: Some(ValuePair::new(758, 764)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: None,
+        confidence: 0.92,
+    };
+    let auto_spec = recipe_spec_from_observation(&obs_f1, &profile, Some(DoHJob::Wvr), true)
+        .expect("auto spec from obs");
+    assert_eq!(auto_spec.max_progress, 5622);
+    assert_eq!(auto_spec.max_quality, 14204);
+    assert_eq!(auto_spec.max_durability, 35);
+
+    let mut tracker = ExpertStateTracker::new(spec);
+    let obs_open = SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(35, 35)),
+        progress: Some(ValuePair::new(0, 5622)),
+        quality: Some(ValuePair::new(0, 14204)),
+        cp: Some(ValuePair::new(764, 764)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: None,
+        confidence: 0.95,
+    };
+    assert!(tracker.ingest_observation(&obs_open));
+    assert!(tracker.ingest_observation(&obs_f1));
+    assert_eq!(
+        tracker.history().last().unwrap().action,
+        ExpertAction::MuscleMemory
+    );
+    assert_eq!(tracker.state().buffs.muscle_memory, 5);
+
+    let obs_f2 = SynthesisObservation {
+        window_open: true,
+        step: Some(4),
+        durability: Some(ValuePair::new(30, 35)),
+        progress: Some(ValuePair::new(900, 5622)),
+        quality: Some(ValuePair::new(0, 14204)),
+        cp: Some(ValuePair::new(644, 764)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: None,
+        confidence: 0.93,
+    };
+    assert!(tracker.ingest_observation(&obs_f2));
+    assert_eq!(tracker.state().buffs.muscle_memory, 3);
+    assert_eq!(tracker.state().buffs.manipulation, 7);
+    assert_eq!(tracker.state().buffs.veneration, 4);
+
+    let obs_fail_rapid = SynthesisObservation {
+        window_open: true,
+        step: Some(5),
+        durability: Some(ValuePair::new(25, 35)),
+        progress: Some(ValuePair::new(900, 5622)),
+        quality: Some(ValuePair::new(0, 14204)),
+        cp: Some(ValuePair::new(644, 764)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: None,
+        confidence: 0.94,
+    };
+    assert!(tracker.ingest_observation(&obs_fail_rapid));
+    let last = tracker.history().last().unwrap();
+    assert!(!last.succeeded);
+    assert!(matches!(
+        last.action,
+        ExpertAction::RapidSynthesis | ExpertAction::HastyTouch
+    ));
+}
+
+#[test]
+fn auto_reverse_lookup_identifies_expert_standard_cosmic_and_collectable_layout() {
+    let profile = owner_wvr_profile();
+    assert_eq!(
+        ExpertRecipePreset::default(),
+        ExpertRecipePreset::AutoFromObservation
+    );
+
+    // 1. Expert waterway recipe
+    let waterway = identify_recipe_from_limits(
+        (11250, 31520, 60),
+        &profile,
+        Some(DoHJob::Wvr),
+        Some(ValuePair::new(634, 764)),
+        Some(CraftCondition::Sturdy),
+        true,
+    )
+    .expect("11250/31520/60 must match");
+    assert_eq!(waterway.recipe_level, 776);
+    assert!(waterway.is_expert);
+    assert_eq!(waterway.base_progress, 315);
+    assert_eq!(waterway.base_quality, 347);
+    assert!(waterway.name_cn.contains("损毁的水道部件"));
+    assert!(matches!(
+        waterway.match_source,
+        RecipeMatchSource::AutoExactJob {
+            recipe_id: Some(38251),
+            ..
+        }
+    ));
+
+    // 2. Cosmic level-synced recipe 37506
+    let cosmic_by_id = recipe_spec_from_id(37506, &profile).expect("recipe 37506");
+    let cosmic_limits = (
+        cosmic_by_id.max_progress,
+        cosmic_by_id.max_quality,
+        cosmic_by_id.max_durability,
+    );
+    let cosmic_auto = identify_recipe_from_limits(
+        cosmic_limits,
+        &profile,
+        Some(DoHJob::Crp),
+        Some(ValuePair::new(764, 764)),
+        Some(CraftCondition::Normal),
+        true,
+    )
+    .expect("cosmic synced recipe must match");
+    assert_eq!(cosmic_auto.recipe_level, cosmic_by_id.recipe_level);
+    assert!(cosmic_auto.source_badge_cn().contains("宇宙同步 Lv.100"));
+
+    // 3. Collectable layout disambiguation on GSM (5622, 14204, 35)
+    let spec_col = identify_recipe_from_limits_with_layout(
+        (5622, 14204, 35),
+        &profile,
+        Some(DoHJob::Gsm),
+        Some(ValuePair::new(764, 764)),
+        Some(CraftCondition::Normal),
+        true,
+        Some(true),
+    )
+    .expect("collectable match");
+    assert!(spec_col.name_cn.contains("强化菜刀用的合金"));
+    assert_eq!(spec_col.target_quality, Some(14200));
+
+    let spec_hq = identify_recipe_from_limits_with_layout(
+        (5622, 14204, 35),
+        &profile,
+        Some(DoHJob::Gsm),
+        Some(ValuePair::new(764, 764)),
+        Some(CraftCondition::Normal),
+        true,
+        Some(false),
+    )
+    .expect("normal hq match");
+    assert_eq!(spec_hq.target_quality, None);
+
+    // 4. Fallback + low-winrate alert
+    let fallback = identify_recipe_from_limits(
+        (12345, 34567, 65),
+        &profile,
+        Some(DoHJob::Wvr),
+        Some(ValuePair::new(764, 764)),
+        Some(CraftCondition::Sturdy),
+        false,
+    )
+    .expect("fallback spec");
+    assert!(fallback.is_expert);
+    assert!(matches!(
+        fallback.match_source,
+        RecipeMatchSource::AutoFallbackEstimated { .. }
+    ));
+
+    let open_alert = evaluate_low_winrate_alert(1, true, false, 0.0, 0.37).expect("alert");
+    assert_eq!(open_alert.severity, LowWinrateSeverity::OpeningCritical);
+}
+
+#[test]
+fn recipe_limits_stabilizer_and_efficiency_calibration_5pct_threshold() {
+    let mut stab = RecipeLimitsStabilizer::new();
+    let recipe_a = (11250, 31520, 60);
+    let glitch = (1125, 31520, 60);
+    let recipe_b = (5622, 14204, 35);
+
+    assert_eq!(
+        stab.observe(Some(recipe_a)),
+        LimitsDecision::Switch {
+            limits: recipe_a,
+            is_initial: true
+        }
+    );
+    assert_eq!(
+        stab.observe(Some(glitch)),
+        LimitsDecision::IgnoreGlitch {
+            committed: recipe_a
+        }
+    );
+    assert_eq!(
+        stab.observe(Some(recipe_a)),
+        LimitsDecision::Keep { limits: recipe_a }
+    );
+    assert_eq!(
+        stab.observe(Some(recipe_b)),
+        LimitsDecision::IgnoreGlitch {
+            committed: recipe_a
+        }
+    );
+    assert_eq!(
+        stab.observe(Some(recipe_b)),
+        LimitsDecision::Switch {
+            limits: recipe_b,
+            is_initial: false
+        }
+    );
+
+    // 5% efficiency calibration threshold catches 4900 -> 5634 profile mismatch
+    let default_profile = CrafterProfile::default();
+    let spec = identify_recipe_from_limits(
+        (11250, 31520, 60),
+        &default_profile,
+        Some(DoHJob::Wvr),
+        Some(ValuePair::new(764, 764)),
+        Some(CraftCondition::Normal),
+        true,
+    )
+    .expect("identify waterway");
+    assert_eq!(spec.base_progress, 274);
+
+    let mut tracker = ExpertStateTracker::new(spec);
+    let obs1 = SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(60, 60)),
+        progress: Some(ValuePair::new(0, 11250)),
+        quality: Some(ValuePair::new(0, 31520)),
+        cp: Some(ValuePair::new(764, 764)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: None,
+        confidence: 0.96,
+    };
+    assert!(tracker.ingest_observation(&obs1));
+
+    let obs2 = SynthesisObservation {
+        window_open: true,
+        step: Some(2),
+        durability: Some(ValuePair::new(50, 60)),
+        progress: Some(ValuePair::new(945, 11250)),
+        quality: Some(ValuePair::new(0, 31520)),
+        cp: Some(ValuePair::new(758, 764)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: None,
+        confidence: 0.96,
+    };
+    assert!(tracker.ingest_observation(&obs2));
+    let alert = tracker
+        .efficiency_alert()
+        .expect("+14.96% mismatch must trigger calibration");
+    assert!(alert.auto_calibrated);
+    assert_eq!(tracker.spec().base_progress, 315);
+}
+
+#[test]
+fn tracker_buff_sync_sturdy_streak_and_zero_step_specialist_consumption() {
+    let mut prof = owner_wvr_profile();
+    prof.set_specialist(true);
+    let spec = damaged_waterway_component_preset(&prof);
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+
+    let obs_step1 = SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(60, 60)),
+        progress: Some(ValuePair::new(0, spec.max_progress)),
+        quality: Some(ValuePair::new(0, spec.max_quality)),
+        cp: Some(ValuePair::new(
+            u32::from(spec.max_cp),
+            u32::from(spec.max_cp),
+        )),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+        confidence: 0.99,
+    };
+    assert!(tracker.ingest_observation(&obs_step1));
+    assert_eq!(tracker.state().sturdy_streak, 0);
+    assert!(tracker.state().buffs.quick_innovation_available);
+
+    // Same-step QuickInnovation permanently consumes availability
+    let obs_qi = SynthesisObservation {
+        observed_buffs: Some(ObservedCraftingBuffs {
+            innovation: 1,
+            confidence: 0.96,
+            ..Default::default()
+        }),
+        ..obs_step1.clone()
+    };
+    assert!(tracker.ingest_observation(&obs_qi));
+    assert_eq!(tracker.state().buffs.innovation, 1);
+    assert!(!tracker.state().buffs.quick_innovation_available);
+
+    // Next step with Sturdy -> sturdy_streak = 1
+    let reflect_out = ExpertSim::apply_step(
+        tracker.state(),
+        tracker.spec(),
+        ExpertAction::Reflect,
+        true,
+        CraftCondition::Sturdy,
+    )
+    .expect("reflect");
+    let obs_step2 = SynthesisObservation {
+        window_open: true,
+        step: Some(2),
+        durability: Some(ValuePair::new(
+            u32::from(reflect_out.next_state.durability),
+            60,
+        )),
+        progress: Some(ValuePair::new(
+            reflect_out.next_state.progress,
+            spec.max_progress,
+        )),
+        quality: Some(ValuePair::new(
+            reflect_out.next_state.quality,
+            spec.max_quality,
+        )),
+        cp: Some(ValuePair::new(
+            u32::from(reflect_out.next_state.cp),
+            u32::from(spec.max_cp),
+        )),
+        condition: Some(CraftCondition::Sturdy),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            inner_quiet: 2,
+            innovation: 0,
+            confidence: 0.96,
+            ..Default::default()
+        }),
+        confidence: 0.99,
+    };
+    assert!(tracker.ingest_observation(&obs_step2));
+    assert_eq!(tracker.state().sturdy_streak, 1);
+    assert!(!tracker.state().buffs.quick_innovation_available);
+
+    let solver = ExpertOnlineSolver::with_engine(
+        ExpertSolverEngine::HeuristicMcts,
+        None,
+        ExpertSolverConfig {
+            budget_ms: 40,
+            num_threads: 1,
+            ..Default::default()
+        },
+    );
+    let out = solver.solve(tracker.state(), tracker.spec());
+    assert!(
+        out.recommendations
+            .iter()
+            .all(|r| r.action != ExpertAction::QuickInnovation)
+    );
+}
+
+#[test]
+fn embedded_icexiv_data_recipe_database_counts_and_gzip_roundtrip() {
+    let db = RecipeDatabase::embedded();
+    assert_eq!(db.recipes().len(), 13_892);
+    assert_eq!(db.rlvls().len(), 800);
+    assert!(!db.items().is_empty());
+    let cosmic = db.recipes().iter().filter(|r| r.is_cosmic).count();
+    let cosmic_ssh = db
+        .recipes()
+        .iter()
+        .filter(|r| r.stellar_steady_hand_charges > 0)
+        .count();
+    assert_eq!(cosmic, 1_584);
+    assert_eq!(cosmic_ssh, 184);
+
+    let r38251 = db.recipe(38251).expect("waterway recipe 38251");
+    assert!(r38251.is_expert);
+    assert_eq!(r38251.recipe_level, 776);
+    assert_eq!(db.item_name(r38251.item_id), Some("损毁的水道部件"));
+    assert!(
+        db.recipe_icon_id(38251).is_some_and(|id| id > 0),
+        "waterway recipe 38251 must carry a real Item.Icon ID"
+    );
+    assert_eq!(
+        db.icon_id_by_item_name("损毁的水道部件"),
+        db.recipe_icon_id(38251)
+    );
+
+    let gz = db.to_gzip_bytes().expect("encode gzip");
+    let decoded = RecipeDatabase::from_gzip_bytes(&gz).expect("decode gzip");
+    assert_eq!(decoded.recipes().len(), db.recipes().len());
+    assert_eq!(decoded.rlvls().len(), db.rlvls().len());
+    assert_eq!(decoded.items().len(), db.items().len());
+    assert_eq!(decoded.recipe_icon_id(38251), db.recipe_icon_id(38251));
+}

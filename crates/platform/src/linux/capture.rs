@@ -1,0 +1,289 @@
+//! Strictly read-only Linux Wayland / Hyprland window inspection and capture primitives.
+//!
+//! - Window discovery & geometry via Hyprland Unix socket IPC (`j/clients`, `j/monitors`).
+//! - Single-window background capture via `ext_image_copy_capture_v1` (with exact
+//!   64-bit address matching via `hyprland_toplevel_mapping_v1`), falling back to
+//!   `hyprland_toplevel_export_v1` through the shared [`CapturePipeline`].
+//! - Zero input injection protocols, zero key/mouse simulation.
+
+use crate::linux::overlay_hyprland::{HyprlandClient, ipc as hypr_ipc};
+#[cfg(feature = "wayland")]
+use crate::linux::wayland_capture::{CaptureBackend, capture_window_frame};
+use crate::pipeline::CapturePipeline;
+use crate::primitives::{FrameSource, MonitorSnapshot, WindowInspector, WindowSnapshot};
+#[cfg(feature = "wayland")]
+use crate::primitives::{PixelFormat, RawFrame};
+use crate::{
+    CapturedFrame, PlatformError, TargetWindowGeometry, WindowCapturer, WindowInfo, WindowSelector,
+};
+
+fn parse_address_u64(raw: &str) -> Result<u64, PlatformError> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u64::from_str_radix(hex, 16).map_err(|e| {
+        PlatformError::WindowNotFound(format!("无效的 Hyprland 窗口地址 `{raw}`: {e}"))
+    })
+}
+
+fn address_matches(client_addr: &str, target_addr: &str) -> bool {
+    match (
+        parse_address_u64(client_addr),
+        parse_address_u64(target_addr),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => client_addr.eq_ignore_ascii_case(target_addr.trim()),
+    }
+}
+
+fn client_process_name(client: &HyprlandClient) -> Option<String> {
+    if !client.initial_class.trim().is_empty() {
+        Some(client.initial_class.clone())
+    } else if !client.class.trim().is_empty() {
+        Some(client.class.clone())
+    } else {
+        None
+    }
+}
+
+fn to_window_info(client: &HyprlandClient) -> WindowInfo {
+    WindowInfo {
+        native_id: client.address.clone(),
+        class: client.class.clone(),
+        title: client.title.clone(),
+        process_name: client_process_name(client),
+        width: u32::try_from(client.size[0]).unwrap_or(0),
+        height: u32::try_from(client.size[1]).unwrap_or(0),
+        visible: client.mapped && !client.hidden,
+    }
+}
+
+/// Hyprland IPC implementation of [`WindowInspector`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HyprlandWindowInspector;
+
+impl HyprlandWindowInspector {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl WindowInspector for HyprlandWindowInspector {
+    fn list_windows(&self) -> Result<Vec<WindowInfo>, PlatformError> {
+        let clients =
+            hypr_ipc::query_clients().map_err(|e| PlatformError::CaptureFailed(e.to_string()))?;
+        Ok(clients
+            .iter()
+            .filter(|c| c.mapped)
+            .map(to_window_info)
+            .collect())
+    }
+
+    fn query_window(&self, native_id: &str) -> Result<WindowSnapshot, PlatformError> {
+        let clients =
+            hypr_ipc::query_clients().map_err(|e| PlatformError::CaptureFailed(e.to_string()))?;
+        let client = clients
+            .into_iter()
+            .find(|c| address_matches(&c.address, native_id))
+            .ok_or_else(|| PlatformError::WindowNotFound(native_id.to_string()))?;
+
+        let monitors = hypr_ipc::query_monitors().ok();
+        let monitor = monitors.as_ref().and_then(|list| {
+            list.iter()
+                .find(|m| !m.disabled && m.id == client.monitor)
+                .cloned()
+        });
+
+        let (dpi_scale, workspace_visible, monitor_snap) = if let Some(mon) = monitor {
+            let mon_geo = mon.to_monitor_geometry();
+            let (lw, lh) = mon_geo.logical_size();
+            let ws_vis = mon_geo.is_workspace_visible(client.workspace.id);
+            let scale = if mon.scale.is_finite() && mon.scale > 0.0 {
+                mon.scale
+            } else {
+                1.0
+            };
+            (
+                scale as f32,
+                ws_vis,
+                Some(MonitorSnapshot {
+                    name: mon.name,
+                    x: mon.x,
+                    y: mon.y,
+                    logical_width: lw,
+                    logical_height: lh,
+                    scale,
+                }),
+            )
+        } else {
+            (1.0f32, true, None)
+        };
+
+        let width = u32::try_from(client.size[0]).unwrap_or(0);
+        let height = u32::try_from(client.size[1]).unwrap_or(0);
+        let is_minimized = !client.mapped || client.hidden;
+        let is_foreground = !is_minimized && workspace_visible;
+        let visible = is_foreground && width > 0 && height > 0;
+
+        Ok(WindowSnapshot {
+            native_id: client.address.clone(),
+            client_rect: TargetWindowGeometry {
+                x: client.at[0],
+                y: client.at[1],
+                width,
+                height,
+                visible,
+                dpi_scale,
+                is_foreground,
+            },
+            dpi_scale,
+            is_foreground,
+            is_minimized,
+            process_name: client_process_name(&client),
+            class_name: client.class,
+            title: client.title,
+            monitor: monitor_snap,
+        })
+    }
+}
+
+#[cfg(feature = "wayland")]
+struct WaylandToplevelFrameSource {
+    backend: CaptureBackend,
+    address_u64: Option<u64>,
+    class_hint: String,
+    title_hint: String,
+}
+
+#[cfg(feature = "wayland")]
+impl WaylandToplevelFrameSource {
+    fn new(backend: CaptureBackend) -> Self {
+        Self {
+            backend,
+            address_u64: None,
+            class_hint: String::new(),
+            title_hint: String::new(),
+        }
+    }
+}
+
+#[cfg(feature = "wayland")]
+impl FrameSource for WaylandToplevelFrameSource {
+    fn backend_id(&self) -> &'static str {
+        match self.backend {
+            CaptureBackend::ExtImageCopyCapture => "ext-image-copy-capture-v1",
+            CaptureBackend::HyprlandToplevelExport => "hyprland-toplevel-export-v1",
+            CaptureBackend::Auto => "linux-wayland-hyprland",
+        }
+    }
+
+    fn display_name(&self) -> &'static str {
+        self.backend_id()
+    }
+
+    fn open(&mut self, native_id: &str) -> Result<(), PlatformError> {
+        let addr = parse_address_u64(native_id)?;
+        let (class_hint, title_hint) = hypr_ipc::query_clients()
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|c| address_matches(&c.address, native_id))
+                    .map(|c| (c.class, c.title))
+            })
+            .unwrap_or_default();
+        self.address_u64 = Some(addr);
+        self.class_hint = class_hint;
+        self.title_hint = title_hint;
+        Ok(())
+    }
+
+    fn grab(&mut self) -> Result<RawFrame, PlatformError> {
+        let addr = self.address_u64.ok_or_else(|| {
+            PlatformError::WindowNotFound("尚未打开 Wayland 抓帧目标".to_string())
+        })?;
+        let (img, _meta) =
+            capture_window_frame(addr, &self.class_hint, &self.title_hint, self.backend)
+                .map_err(|e| PlatformError::CaptureFailed(e.to_string()))?;
+        let (w, h) = img.dimensions();
+        Ok(RawFrame::packed(w, h, PixelFormat::Rgba8, img.into_raw()))
+    }
+
+    fn close(&mut self) {
+        self.address_u64 = None;
+        self.class_hint.clear();
+        self.title_hint.clear();
+    }
+}
+
+/// Read-only Linux Hyprland/Wayland window capturer backed by [`CapturePipeline`].
+pub struct LinuxWindowCapturer {
+    pipeline: CapturePipeline<HyprlandWindowInspector>,
+}
+
+impl Default for LinuxWindowCapturer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinuxWindowCapturer {
+    pub fn new() -> Self {
+        #[cfg(feature = "wayland")]
+        let (name, sources): (&'static str, Vec<Box<dyn FrameSource>>) = (
+            "linux-wayland-hyprland",
+            vec![
+                Box::new(WaylandToplevelFrameSource::new(
+                    CaptureBackend::ExtImageCopyCapture,
+                )),
+                Box::new(WaylandToplevelFrameSource::new(
+                    CaptureBackend::HyprlandToplevelExport,
+                )),
+            ],
+        );
+
+        #[cfg(not(feature = "wayland"))]
+        let (name, sources): (&'static str, Vec<Box<dyn FrameSource>>) =
+            ("linux-disabled", Vec::new());
+
+        Self {
+            pipeline: CapturePipeline::new(name, HyprlandWindowInspector::new(), sources),
+        }
+    }
+}
+
+impl WindowCapturer for LinuxWindowCapturer {
+    fn backend_name(&self) -> &'static str {
+        self.pipeline.backend_name()
+    }
+
+    fn list_candidate_windows(&self) -> Result<Vec<WindowInfo>, PlatformError> {
+        self.pipeline.list_candidate_windows()
+    }
+
+    fn connect(&mut self, selector: &WindowSelector) -> Result<WindowInfo, PlatformError> {
+        self.pipeline.connect(selector)
+    }
+
+    fn capture_frame(&mut self) -> Result<CapturedFrame, PlatformError> {
+        #[cfg(not(feature = "wayland"))]
+        {
+            Err(PlatformError::Unsupported(
+                "未启用 wayland feature，无法执行 Wayland 抓帧".to_string(),
+            ))
+        }
+        #[cfg(feature = "wayland")]
+        {
+            self.pipeline.capture_frame()
+        }
+    }
+
+    fn target_geometry(&self) -> Result<Option<TargetWindowGeometry>, PlatformError> {
+        self.pipeline.target_geometry()
+    }
+
+    fn disconnect(&mut self) {
+        self.pipeline.disconnect();
+    }
+}

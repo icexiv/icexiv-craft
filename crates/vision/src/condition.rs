@@ -1,0 +1,1135 @@
+use std::sync::OnceLock;
+
+use ab_glyph::FontArc;
+use craft_sim::CraftCondition;
+use image::RgbaImage;
+use serde::{Deserialize, Serialize};
+
+use crate::text_match::{
+    best_shift_zncc, rasterize_text_template, resample_bilinear, shared_cjk_font,
+};
+
+/// 全部 10 种 FF14 标准与高难制作状态（固定索引顺序，便于向量化打分）
+pub const ALL_CONDITIONS: [CraftCondition; 10] = [
+    CraftCondition::Normal,
+    CraftCondition::Good,
+    CraftCondition::Excellent,
+    CraftCondition::Poor,
+    CraftCondition::Centered,
+    CraftCondition::Sturdy,
+    CraftCondition::Pliant,
+    CraftCondition::Malleable,
+    CraftCondition::Primed,
+    CraftCondition::GoodOmen,
+];
+
+fn condition_index(cond: CraftCondition) -> usize {
+    match cond {
+        CraftCondition::Normal => 0,
+        CraftCondition::Good => 1,
+        CraftCondition::Excellent => 2,
+        CraftCondition::Poor => 3,
+        CraftCondition::Centered => 4,
+        CraftCondition::Sturdy => 5,
+        CraftCondition::Pliant => 6,
+        CraftCondition::Malleable => 7,
+        CraftCondition::Primed => 8,
+        CraftCondition::GoodOmen => 9,
+    }
+}
+
+/// FF14 国服状态封闭词表条目（`GoodOmen` 同时兼容「良兆」与「好兆头」两种译名）
+#[derive(Debug, Clone, Copy)]
+struct VocabEntry {
+    condition: CraftCondition,
+    label: &'static str,
+    char_count: u8,
+}
+
+const CONDITION_VOCAB: &[VocabEntry] = &[
+    VocabEntry {
+        condition: CraftCondition::Normal,
+        label: "通常",
+        char_count: 2,
+    },
+    VocabEntry {
+        condition: CraftCondition::Centered,
+        label: "安定",
+        char_count: 2,
+    },
+    VocabEntry {
+        condition: CraftCondition::Sturdy,
+        label: "结实",
+        char_count: 2,
+    },
+    VocabEntry {
+        condition: CraftCondition::Pliant,
+        label: "高效",
+        char_count: 2,
+    },
+    VocabEntry {
+        condition: CraftCondition::GoodOmen,
+        label: "良兆",
+        char_count: 2,
+    },
+    VocabEntry {
+        condition: CraftCondition::GoodOmen,
+        label: "好兆头",
+        char_count: 3,
+    },
+    VocabEntry {
+        condition: CraftCondition::Good,
+        label: "高品质",
+        char_count: 3,
+    },
+    VocabEntry {
+        condition: CraftCondition::Poor,
+        label: "低品质",
+        char_count: 3,
+    },
+    VocabEntry {
+        condition: CraftCondition::Malleable,
+        label: "大进展",
+        char_count: 3,
+    },
+    VocabEntry {
+        condition: CraftCondition::Primed,
+        label: "长持续",
+        char_count: 3,
+    },
+    VocabEntry {
+        condition: CraftCondition::Excellent,
+        label: "最高品质",
+        char_count: 4,
+    },
+];
+
+/// 状态球 HSV 特征摘要（便于诊断日志、离线校准与阈值调优）
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OrbHsvStats {
+    /// 亮区主色相（0..360°，环形均值；已抑制中心过曝泛白/泛青偏色）
+    pub mean_hue_deg: f32,
+    /// 亮区平均饱和度（0..=1）
+    pub mean_saturation: f32,
+    /// 亮区平均明度（0..=1）
+    pub mean_value: f32,
+    /// 中心核心峰值明度（0..=1）
+    pub peak_value: f32,
+    /// 亮像素占比（`V >= 0.45`）
+    pub bright_ratio: f32,
+    /// 高饱和亮像素色相环形离散度（度，用于区分彩虹 `Excellent` 最高品质）
+    pub hue_dispersion_deg: f32,
+    /// 亮且高饱和像素覆盖的 60° 色相扇区数量（0..=6）
+    pub distinct_hue_sectors: u8,
+}
+
+/// 状态球分类结果
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OrbClassification {
+    pub condition: CraftCondition,
+    pub confidence: f32,
+    pub stats: OrbHsvStats,
+}
+
+/// `condition_text` 封闭词表模板匹配单条候选
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConditionTextCandidate {
+    pub condition: CraftCondition,
+    pub label: String,
+    /// 零均值归一化互相关（ZNCC，`[-1.0, 1.0]`，越大越匹配）
+    pub score: f32,
+}
+
+/// `condition_text` ROI 视觉分析特征（字符数/宽长比 + 可选中文模板 ZNCC）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConditionTextAnalysis {
+    /// 估计中文字符数（通常为 2 / 3 / 4）
+    pub estimated_char_count: u8,
+    /// 竖向投影合并后的连通字块数
+    pub block_count: u8,
+    /// 紧致前景包围盒宽高比（`width / height`，2字≈2.0, 3字≈3.0, 4字≈4.1）
+    pub aspect_ratio: f32,
+    /// 紧致前景包围盒像素尺寸 `(width, height)`
+    pub bbox_size: (u32, u32),
+    /// 字数估计置信度（0..=1）
+    pub char_count_confidence: f32,
+    /// 封闭词表中文模板匹配 Top-1 候选（无可用 CJK 字体时为 `None`）
+    pub top_candidate: Option<ConditionTextCandidate>,
+    /// 封闭词表中文模板匹配 Top-2 候选
+    pub second_candidate: Option<ConditionTextCandidate>,
+    /// 是否启用了 CJK 字体模板匹配（`false` 表示平滑降级为纯字数 + 宽长比模式）
+    pub used_template_matching: bool,
+    /// 按 `ALL_CONDITIONS` 顺序存储的各状态最佳模板 ZNCC 分数（无模板时为 0）
+    #[serde(skip)]
+    pub condition_template_scores: [f32; 10],
+}
+
+/// 状态球 HSV + 状态文字视觉特征（字数/宽长比 + CJK 模板匹配）联合分类结果
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConditionClassification {
+    pub condition: CraftCondition,
+    pub confidence: f32,
+    pub orb: OrbClassification,
+    pub text: Option<ConditionTextAnalysis>,
+}
+
+impl ConditionClassification {
+    /// 供 UI / 诊断日志使用的单行紧凑摘要，例如：
+    /// `球 HSV(206°, S0.75, V0.88) · 字形 ~2字(w/h=2.00) 模板=结实(0.76)`
+    pub fn diagnostic_summary(&self) -> String {
+        let s = self.orb.stats;
+        let orb_part = format!(
+            "球 HSV({:.0}°, S{:.2}, V{:.2})",
+            s.mean_hue_deg, s.mean_saturation, s.mean_value
+        );
+        match &self.text {
+            Some(t) => {
+                if let Some(top) = &t.top_candidate {
+                    format!(
+                        "{orb_part} · 字形 ~{}字(w/h={:.2}) 模板={}({:.2})",
+                        t.estimated_char_count, t.aspect_ratio, top.label, top.score
+                    )
+                } else {
+                    format!(
+                        "{orb_part} · 字形 ~{}字(w/h={:.2}, 无模板降级)",
+                        t.estimated_char_count, t.aspect_ratio
+                    )
+                }
+            }
+            None => format!("{orb_part} · 字形未检出"),
+        }
+    }
+}
+
+/// 可选的状态文字 OCR 双校验输入（由外部文字识别或测试注入）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConditionTextHint {
+    pub raw_text: String,
+    pub parsed: Option<CraftCondition>,
+    pub confidence: f32,
+}
+
+impl ConditionTextHint {
+    /// 解析 FF14 国服/英文常见制作状态文本
+    pub fn from_text(raw_text: impl Into<String>, confidence: f32) -> Self {
+        let raw_text = raw_text.into();
+        let parsed = parse_condition_text(&raw_text);
+        Self {
+            raw_text,
+            parsed,
+            confidence: confidence.clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// 从中文或英文状态名解析 `CraftCondition`
+pub fn parse_condition_text(text: &str) -> Option<CraftCondition> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    if t.contains("最高品质") || lower.contains("excellent") {
+        Some(CraftCondition::Excellent)
+    } else if t.contains("高品质") || lower == "good" {
+        Some(CraftCondition::Good)
+    } else if t.contains("低品质") || lower.contains("poor") {
+        Some(CraftCondition::Poor)
+    } else if t.contains("通常") || lower.contains("normal") {
+        Some(CraftCondition::Normal)
+    } else if t.contains("安定") || lower.contains("centered") {
+        Some(CraftCondition::Centered)
+    } else if t.contains("结实") || lower.contains("sturdy") {
+        Some(CraftCondition::Sturdy)
+    } else if t.contains("高效") || lower.contains("pliant") {
+        Some(CraftCondition::Pliant)
+    } else if t.contains("大进展") || lower.contains("malleable") {
+        Some(CraftCondition::Malleable)
+    } else if t.contains("长持续") || lower.contains("primed") {
+        Some(CraftCondition::Primed)
+    } else if t.contains("好兆头") || t.contains("良兆") || lower.contains("good omen") {
+        Some(CraftCondition::GoodOmen)
+    } else {
+        None
+    }
+}
+
+/// 基于 `condition_orb` ROI 亮区 HSV 颜色分布分类全部 10 种 FF14 标准与高难状态球。
+///
+/// 实机校准说明：
+/// - `Normal`（通常 / 白球）：高亮低饱和（实测 `S≈0.14, V≈0.89`）
+/// - `Poor`（低品质 / 黑紫球）：极暗或暗紫低亮（`peak_value < 0.56` 或 `bright_ratio < 0.06`）
+/// - `Excellent`（最高品质 / 彩虹球）：高饱和像素覆盖 `>= 3` 个 60° 色相扇区且色相离散度 `>= 42°`
+/// - `Good`（高品质 / 红球）：红/绯红色相 `H ∈ [335°, 360°) ∪ [0°, 18°)`
+/// - `GoodOmen`（良兆 / 好兆头）：暖橙珊瑚色相 `H ∈ [18°, 42°)`
+/// - `Centered`（安定 / 黄球）：明黄色相 `H ∈ [42°, 78°)`
+/// - `Pliant`（高效 / 绿球）：翠绿色相 `H ∈ [78°, 160°)`
+/// - `Sturdy`（结实 / 天蓝青蓝球）：实机实测亮核过曝至 `RGB(137,255,255) H=180°`，外圈光晕主色相
+///   `H≈205°..214°`（抑制过曝像素后均值约 `205°..209°`），分区 `H ∈ [160°, 218°)`
+/// - `Malleable`（大进展 / 深钴蓝球）：深蓝色相 `H ∈ [218°, 258°)`（蓝系相邻球色由联合分类器结合字数/模板彻底消歧）
+/// - `Primed`（长持续 / 紫球）：紫/品红色相 `H ∈ [258°, 335°)`
+pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
+    let (w, h) = orb_rgba.dimensions();
+    if w == 0 || h == 0 {
+        return OrbClassification {
+            condition: CraftCondition::Normal,
+            confidence: 0.0,
+            stats: OrbHsvStats {
+                mean_hue_deg: 0.0,
+                mean_saturation: 0.0,
+                mean_value: 0.0,
+                peak_value: 0.0,
+                bright_ratio: 0.0,
+                hue_dispersion_deg: 0.0,
+                distinct_hue_sectors: 0,
+            },
+        };
+    }
+
+    let cx = (w as f32 - 1.0) * 0.5;
+    let cy = (h as f32 - 1.0) * 0.5;
+    let max_r = (w.min(h) as f32 * 0.5).max(1.0);
+
+    let mut total_pixels = 0u32;
+    let mut bright_pixels = 0u32;
+    let mut peak_value = 0.0f32;
+
+    let mut sum_w = 0.0f32;
+    let mut sum_s = 0.0f32;
+    let mut sum_v = 0.0f32;
+
+    // 色相环形统计：仅统计中高饱和彩色像素，并对双通道满溢过曝像素（如 bloom 核心 RGB(137,255,255)）
+    // 降权，避免核心剪裁把真实天蓝外晕（205°..214°）拉偏至 180°。
+    let mut hue_w = 0.0f32;
+    let mut hue_cos = 0.0f32;
+    let mut hue_sin = 0.0f32;
+    let mut sector_counts = [0u32; 6];
+    let mut sat_pixels = 0u32;
+
+    for y in 0..h {
+        for x in 0..w {
+            let px = orb_rgba.get_pixel(x, y);
+            let (hue, sat, val) = rgb_to_hsv(px[0], px[1], px[2]);
+
+            let dx = (x as f32 - cx) / max_r;
+            let dy = (y as f32 - cy) / max_r;
+            let r = (dx * dx + dy * dy).sqrt();
+            if r > 1.15 {
+                continue;
+            }
+            total_pixels += 1;
+
+            if r <= 0.65 && val > peak_value {
+                peak_value = val;
+            }
+
+            if val >= 0.45 {
+                bright_pixels += 1;
+                let radial_w = (1.15 - r * 0.55).clamp(0.35, 1.15);
+                let w_val = radial_w * val;
+                sum_w += w_val;
+                sum_s += sat * w_val;
+                sum_v += val * w_val;
+
+                if sat >= 0.30 {
+                    sat_pixels += 1;
+                    let mut ch = [px[0], px[1], px[2]];
+                    ch.sort_unstable();
+                    // 双通道同时接近 255 时存在明显 bloom 通道剪裁，大幅降低其对色相均值的影响
+                    let bloom_clipped = ch[2] >= 252 && ch[1] >= 246;
+                    let clip_w = if bloom_clipped { 0.15 } else { 1.0 };
+                    // 外圈高饱和光晕保留真实球色，色相权重更偏重高饱和非剪裁区域
+                    let halo_w = (0.55 + r * 0.55).clamp(0.55, 1.15);
+                    let rad = hue.to_radians();
+                    let hw = halo_w * clip_w * sat * sat * val;
+                    hue_w += hw;
+                    hue_cos += rad.cos() * hw;
+                    hue_sin += rad.sin() * hw;
+                    let sector = ((hue / 60.0).floor() as usize).min(5);
+                    sector_counts[sector] += 1;
+                }
+            }
+        }
+    }
+
+    let bright_ratio = if total_pixels > 0 {
+        bright_pixels as f32 / total_pixels as f32
+    } else {
+        0.0
+    };
+    let mean_saturation = if sum_w > 0.0 { sum_s / sum_w } else { 0.0 };
+    let mean_value = if sum_w > 0.0 { sum_v / sum_w } else { 0.0 };
+
+    let (mean_hue_deg, hue_dispersion_deg) = if hue_w > 0.0 {
+        let mean_rad = hue_sin.atan2(hue_cos);
+        let mut deg = mean_rad.to_degrees();
+        if deg < 0.0 {
+            deg += 360.0;
+        }
+        let r_bar = ((hue_cos / hue_w).powi(2) + (hue_sin / hue_w).powi(2))
+            .sqrt()
+            .clamp(0.0, 1.0);
+        let circ_std = if r_bar >= 0.9999 {
+            0.0
+        } else {
+            (-2.0 * r_bar.max(1e-4).ln()).sqrt().to_degrees()
+        };
+        (deg, circ_std)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let min_sector_px = (sat_pixels / 10).max(2);
+    let distinct_hue_sectors = sector_counts
+        .iter()
+        .filter(|&&c| c >= min_sector_px)
+        .count() as u8;
+
+    let stats = OrbHsvStats {
+        mean_hue_deg,
+        mean_saturation,
+        mean_value,
+        peak_value,
+        bright_ratio,
+        hue_dispersion_deg,
+        distinct_hue_sectors,
+    };
+
+    // 1. 低品质（黑球 / 暗紫球）
+    if peak_value < 0.56 || bright_ratio < 0.06 {
+        let conf = (1.0 - peak_value).clamp(0.55, 0.95);
+        return OrbClassification {
+            condition: CraftCondition::Poor,
+            confidence: conf,
+            stats,
+        };
+    }
+
+    // 2. 最高品质（彩虹球）
+    if distinct_hue_sectors >= 3 && hue_dispersion_deg >= 42.0 && sat_pixels >= 12 {
+        let conf = (0.72 + (f32::from(distinct_hue_sectors) - 2.0) * 0.07).clamp(0.72, 0.97);
+        return OrbClassification {
+            condition: CraftCondition::Excellent,
+            confidence: conf,
+            stats,
+        };
+    }
+
+    // 3. 通常（白球）
+    let sat_ratio = if bright_pixels > 0 {
+        sat_pixels as f32 / bright_pixels as f32
+    } else {
+        0.0
+    };
+    if mean_saturation < 0.23 || (mean_saturation < 0.27 && sat_ratio < 0.35) {
+        let conf = (0.98 - mean_saturation * 1.1).clamp(0.74, 0.98);
+        return OrbClassification {
+            condition: CraftCondition::Normal,
+            confidence: conf,
+            stats,
+        };
+    }
+
+    // 4. 其余彩色状态球按校准后主色相 H 分区
+    let (condition, center_hue, half_width) = if !(18.0..335.0).contains(&mean_hue_deg) {
+        let dist = circular_hue_distance(mean_hue_deg, 356.0);
+        return OrbClassification {
+            condition: CraftCondition::Good,
+            confidence: hue_confidence(dist, 22.0, mean_saturation),
+            stats,
+        };
+    } else if mean_hue_deg < 42.0 {
+        (CraftCondition::GoodOmen, 30.0, 14.0)
+    } else if mean_hue_deg < 78.0 {
+        (CraftCondition::Centered, 58.0, 18.0)
+    } else if mean_hue_deg < 160.0 {
+        (CraftCondition::Pliant, 122.0, 42.0)
+    } else if mean_hue_deg < 218.0 {
+        // 实机实测「结实 (Sturdy)」为天蓝/青蓝球（外晕 205°..214°）
+        (CraftCondition::Sturdy, 202.0, 24.0)
+    } else if mean_hue_deg < 258.0 {
+        // 「大进展 (Malleable)」为更深的钴蓝/靛蓝球
+        (CraftCondition::Malleable, 236.0, 22.0)
+    } else {
+        (CraftCondition::Primed, 294.0, 40.0)
+    };
+
+    let dist = circular_hue_distance(mean_hue_deg, center_hue);
+    OrbClassification {
+        condition,
+        confidence: hue_confidence(dist, half_width, mean_saturation),
+        stats,
+    }
+}
+
+/// 根据状态球 HSV 特征计算全部 10 种状态的连续软似然分数（`[0.0, 1.0]`）。
+/// 相邻色相（如蓝系的 `Sturdy` / `Malleable`、暖色系的 `GoodOmen` / `Centered`）保留平滑重叠权重，
+/// 供联合分类器结合 `condition_text` 字数与模板匹配精准消歧。
+pub fn orb_condition_likelihoods(orb: &OrbClassification) -> [f32; 10] {
+    let s = orb.stats;
+    let mut scores = [0.02f32; 10];
+
+    // 1. 低品质（暗球）
+    let poor_score = if s.peak_value < 0.56 || s.bright_ratio < 0.06 {
+        (1.0 - s.peak_value).clamp(0.70, 0.98)
+    } else if s.peak_value < 0.68 {
+        ((0.68 - s.peak_value) / 0.12 * 0.45).clamp(0.02, 0.45)
+    } else {
+        0.02
+    };
+    scores[condition_index(CraftCondition::Poor)] = poor_score;
+
+    // 2. 最高品质（彩虹球）
+    let exc_score = if s.distinct_hue_sectors >= 3 && s.hue_dispersion_deg >= 42.0 {
+        (0.78 + (f32::from(s.distinct_hue_sectors) - 3.0) * 0.08).clamp(0.78, 0.98)
+    } else if s.distinct_hue_sectors >= 2 && s.hue_dispersion_deg >= 30.0 {
+        0.35
+    } else {
+        0.02
+    };
+    scores[condition_index(CraftCondition::Excellent)] = exc_score;
+
+    // 3. 通常（低饱和白球）
+    let normal_score = if s.peak_value >= 0.62 {
+        if s.mean_saturation <= 0.22 {
+            (0.96 - s.mean_saturation * 0.8).clamp(0.75, 0.96)
+        } else if s.mean_saturation <= 0.36 {
+            ((0.36 - s.mean_saturation) / 0.14 * 0.55).clamp(0.03, 0.55)
+        } else {
+            0.02
+        }
+    } else {
+        0.03
+    };
+    scores[condition_index(CraftCondition::Normal)] = normal_score;
+
+    // 4. 其余 7 种彩色状态球：饱和度因子 × 色相高斯核（蓝系刻意给予较宽容 sigma 便于文字消歧）
+    let chromatic_gate = if s.peak_value < 0.52 || s.bright_ratio < 0.05 {
+        0.08
+    } else if exc_score >= 0.78 {
+        0.22
+    } else {
+        ((s.mean_saturation - 0.16) / 0.24).clamp(0.05, 1.0)
+    };
+
+    let hue_protos: &[(CraftCondition, f32, f32)] = &[
+        (CraftCondition::Good, 356.0, 22.0),
+        (CraftCondition::GoodOmen, 30.0, 18.0),
+        (CraftCondition::Centered, 58.0, 20.0),
+        (CraftCondition::Pliant, 122.0, 34.0),
+        (CraftCondition::Sturdy, 202.0, 28.0),
+        (CraftCondition::Malleable, 232.0, 28.0),
+        (CraftCondition::Primed, 294.0, 34.0),
+    ];
+
+    for &(cond, center, sigma) in hue_protos {
+        let d = circular_hue_distance(s.mean_hue_deg, center);
+        let gauss = (-0.5 * (d / sigma).powi(2)).exp();
+        let sc = (chromatic_gate * (0.04 + 0.94 * gauss)).clamp(0.02, 0.98);
+        scores[condition_index(cond)] = sc;
+    }
+
+    // 保证主分类胜出者在球色似然中不低于其置信度下界
+    let primary_idx = condition_index(orb.condition);
+    scores[primary_idx] = scores[primary_idx].max(orb.confidence * 0.92);
+    scores
+}
+
+/// 分析 `condition_text` ROI 的字形结构（字符数、宽长比）并结合封闭词表中文模板匹配（ZNCC）。
+/// 当本机无可用 CJK 字体时自动平滑降级为纯字数 + 宽长比分析。
+pub fn analyze_condition_text(text_rgba: &RgbaImage) -> Option<ConditionTextAnalysis> {
+    analyze_condition_text_inner(text_rgba, true)
+}
+
+/// 无 CJK 字体模板降级路径（供单元测试显式验证无系统字体时的鲁棒性）
+pub fn analyze_condition_text_without_templates(
+    text_rgba: &RgbaImage,
+) -> Option<ConditionTextAnalysis> {
+    analyze_condition_text_inner(text_rgba, false)
+}
+
+fn analyze_condition_text_inner(
+    text_rgba: &RgbaImage,
+    enable_templates: bool,
+) -> Option<ConditionTextAnalysis> {
+    let (w, h) = text_rgba.dimensions();
+    if w < 12 || h < 8 {
+        return None;
+    }
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+
+    // 1. 估计面板暗底背景色（各通道 25% 分位数，兼容任意颜色文字：白/金黄/红/青/绿/紫）
+    let mut rs = Vec::with_capacity(w_usize * h_usize);
+    let mut gs = Vec::with_capacity(w_usize * h_usize);
+    let mut bs = Vec::with_capacity(w_usize * h_usize);
+    for px in text_rgba.pixels() {
+        rs.push(px[0]);
+        gs.push(px[1]);
+        bs.push(px[2]);
+    }
+    let q25 = rs.len() / 4;
+    let (_, bg_r_ref, _) = rs.select_nth_unstable(q25);
+    let (_, bg_g_ref, _) = gs.select_nth_unstable(q25);
+    let (_, bg_b_ref, _) = bs.select_nth_unstable(q25);
+    let bg_r = f32::from(*bg_r_ref);
+    let bg_g = f32::from(*bg_g_ref);
+    let bg_b = f32::from(*bg_b_ref);
+    let bg_lum = 0.299 * bg_r + 0.587 * bg_g + 0.114 * bg_b;
+
+    // 2. 计算前景对比度图（同时覆盖高亮白字与高饱和彩色字）
+    let mut sig = vec![0.0f32; w_usize * h_usize];
+    let mut peak_sig = 0.0f32;
+    for y in 0..h_usize {
+        for x in 0..w_usize {
+            let px = text_rgba.get_pixel(x as u32, y as u32);
+            let r = f32::from(px[0]);
+            let g = f32::from(px[1]);
+            let b = f32::from(px[2]);
+            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            let lum_diff = (lum - bg_lum).max(0.0);
+            let ch_diff = (r - bg_r).max(g - bg_g).max(b - bg_b).max(0.0);
+            let val = lum_diff.max(ch_diff);
+            sig[y * w_usize + x] = val;
+            if val > peak_sig {
+                peak_sig = val;
+            }
+        }
+    }
+
+    if peak_sig < 45.0 {
+        return None;
+    }
+
+    // 3. 自适应二值化并提取水平主文字行（过滤边缘零星噪点）
+    let thr = (peak_sig * 0.34).max(38.0);
+    let mut row_counts = vec![0usize; h_usize];
+    for y in 0..h_usize {
+        let mut cnt = 0usize;
+        for x in 0..w_usize {
+            if sig[y * w_usize + x] >= thr {
+                cnt += 1;
+            }
+        }
+        row_counts[y] = cnt;
+    }
+
+    // 找出像素最密集的主文字水平带
+    let (best_y0, best_y1) = find_dominant_row_band(&row_counts)?;
+    let line_h = (best_y1 - best_y0 + 1) as f32;
+    if line_h < 6.0 {
+        return None;
+    }
+
+    // 计算主文字带内的竖向列投影
+    let mut col_counts = vec![0usize; w_usize];
+    for x in 0..w_usize {
+        let mut cnt = 0usize;
+        for y in best_y0..=best_y1 {
+            if sig[y * w_usize + x] >= thr {
+                cnt += 1;
+            }
+        }
+        col_counts[x] = cnt;
+    }
+
+    // 找出有效文字列的紧致水平边界（忽略孤立单列单像素噪点）
+    let (min_x, max_x) = find_text_horizontal_bounds(&col_counts, line_h)?;
+    let bbox_w = (max_x - min_x + 1) as u32;
+    let bbox_h = (best_y1 - best_y0 + 1) as u32;
+    if bbox_w < 8 || bbox_h < 6 {
+        return None;
+    }
+
+    let aspect_ratio = bbox_w as f32 / bbox_h as f32;
+
+    // 4. 统计中文字符块数量（合并同字左右偏旁微缝，切分异常宽粘连块）
+    let block_count = count_cjk_glyph_blocks(&col_counts[min_x..=max_x], line_h);
+
+    // 结合宽高比与字块数得到稳健字数估计（FF14 中文状态均为 2 / 3 / 4 字）
+    let ratio_est = estimate_chars_from_aspect(aspect_ratio);
+    let (estimated_char_count, char_count_confidence) = if block_count == ratio_est {
+        (ratio_est, 0.94)
+    } else if (i16::from(block_count) - i16::from(ratio_est)).abs() == 1 {
+        // 若宽高比明显落在某档中心区间内，优先信任物理宽高比（避免左右偏旁极宽拆分干扰）
+        let dist_to_ratio_center = (aspect_ratio - f32::from(ratio_est) * 1.02).abs();
+        if dist_to_ratio_center <= 0.30 {
+            (ratio_est, 0.84)
+        } else {
+            (block_count.clamp(1, 5), 0.72)
+        }
+    } else {
+        (ratio_est, 0.76)
+    };
+
+    // 5. 封闭词表中文模板归一化互相关（ZNCC）
+    let mut top_candidate = None;
+    let mut second_candidate = None;
+    let mut condition_template_scores = [0.0f32; 10];
+    let mut used_template_matching = false;
+
+    if enable_templates && let Some(bank) = get_template_bank() {
+        used_template_matching = true;
+        // 构造紧致包围盒归一化灰度图 [0..1]
+        let bw = bbox_w as usize;
+        let bh = bbox_h as usize;
+        let mut crop_gray = vec![0.0f32; bw * bh];
+        for dy in 0..bh {
+            for dx in 0..bw {
+                let v = sig[(best_y0 + dy) * w_usize + (min_x + dx)] / peak_sig;
+                crop_gray[dy * bw + dx] = if v >= 0.18 { v.clamp(0.0, 1.0) } else { 0.0 };
+            }
+        }
+
+        // 预采样 2 / 3 / 4 字对应的标准模板网格，每帧仅做 3 次轻量双线性重采样
+        let mut resampled: [Option<Vec<f32>>; 5] = [None, None, None, None, None];
+        let mut scored: Vec<(CraftCondition, &'static str, f32)> =
+            Vec::with_capacity(bank.templates.len());
+
+        for tmpl in &bank.templates {
+            let cc = tmpl.char_count as usize;
+            // 若物理宽长比与该模板字数差距过大（> 1.35 字），跳过避免拉伸伪高分
+            let expected_ar = f32::from(tmpl.char_count) * 1.02;
+            if (aspect_ratio - expected_ar).abs() > 1.35 {
+                continue;
+            }
+            let obs_vec = resampled[cc].get_or_insert_with(|| {
+                resample_bilinear(&crop_gray, bw, bh, tmpl.width, tmpl.height)
+            });
+            let raw_zncc = best_shift_zncc(obs_vec, &tmpl.norm_pixels, tmpl.width, tmpl.height);
+            // 温和的宽长比一致性惩罚，防止 2 字强行拉伸匹配 3 字模板
+            let ar_diff = (aspect_ratio - expected_ar).abs();
+            let ar_penalty = if ar_diff > 0.55 {
+                (ar_diff - 0.55) * 0.25
+            } else {
+                0.0
+            };
+            let adj_score = (raw_zncc - ar_penalty).clamp(-1.0, 1.0);
+            scored.push((tmpl.condition, tmpl.label, adj_score));
+
+            let idx = condition_index(tmpl.condition);
+            if adj_score > condition_template_scores[idx] {
+                condition_template_scores[idx] = adj_score;
+            }
+        }
+
+        scored.sort_by(|a, b| b.2.total_cmp(&a.2));
+        if let Some(&(cond, label, score)) = scored.first() {
+            top_candidate = Some(ConditionTextCandidate {
+                condition: cond,
+                label: label.to_string(),
+                score,
+            });
+        }
+        if let Some(&(cond, label, score)) = scored.get(1) {
+            second_candidate = Some(ConditionTextCandidate {
+                condition: cond,
+                label: label.to_string(),
+                score,
+            });
+        }
+    }
+
+    Some(ConditionTextAnalysis {
+        estimated_char_count,
+        block_count,
+        aspect_ratio,
+        bbox_size: (bbox_w, bbox_h),
+        char_count_confidence,
+        top_candidate,
+        second_candidate,
+        used_template_matching,
+        condition_template_scores,
+    })
+}
+
+/// 联合分类器：融合 `condition_orb` HSV + `condition_text` 视觉特征（字数/宽长比 + 封闭词表中文模板 ZNCC）
+/// + 可选外部 `ConditionTextHint`，输出全部 10 种 FF14 状态的高置信识别结果。
+pub fn classify_condition_joint(
+    orb_rgba: &RgbaImage,
+    text_rgba: Option<&RgbaImage>,
+    text_hint: Option<&ConditionTextHint>,
+) -> ConditionClassification {
+    let orb = classify_condition_orb(orb_rgba);
+    let text = text_rgba.and_then(analyze_condition_text);
+    fuse_condition_signals(orb, text, text_hint)
+}
+
+/// 融合已提取的状态球分类、文字视觉分析与可选外部文本提示（便于离线与无字体降级测试直接调用）
+pub fn fuse_condition_signals(
+    orb: OrbClassification,
+    text: Option<ConditionTextAnalysis>,
+    text_hint: Option<&ConditionTextHint>,
+) -> ConditionClassification {
+    let Some(ref text_analysis) = text else {
+        let (cond, conf) = verify_condition_with_text(orb, text_hint);
+        return ConditionClassification {
+            condition: cond,
+            confidence: conf,
+            orb,
+            text: None,
+        };
+    };
+
+    let orb_scores = orb_condition_likelihoods(&orb);
+    let len_scores = char_count_likelihoods(text_analysis);
+
+    // 判断模板匹配置信度（Top-1 与 Top-2 的边际越大、绝对分越高，模板权重越大）
+    let tmpl_margin = match (
+        &text_analysis.top_candidate,
+        &text_analysis.second_candidate,
+    ) {
+        (Some(t1), Some(t2)) => (t1.score - t2.score).max(0.0),
+        (Some(t1), None) => t1.score.max(0.0),
+        _ => 0.0,
+    };
+    let top_tmpl_score = text_analysis
+        .top_candidate
+        .as_ref()
+        .map(|c| c.score)
+        .unwrap_or(0.0);
+    let has_strong_tmpl = text_analysis.used_template_matching && top_tmpl_score >= 0.35;
+
+    let mut combined = [0.0f32; 10];
+    for (idx, &cond) in ALL_CONDITIONS.iter().enumerate() {
+        let o = orb_scores[idx];
+        let l = len_scores[idx];
+
+        let mut score = if has_strong_tmpl {
+            let raw_t = text_analysis.condition_template_scores[idx];
+            // 将 ZNCC 映射到 [0.02, 1.0]
+            let t = ((raw_t - 0.10) / 0.72).clamp(0.02, 1.0);
+            // 球色 × 字数结构门控 + 中文模板 ZNCC（三者相辅相成：蓝系相邻球色由字数与模板一锤定音）
+            let orb_len = o * (0.28 + 0.72 * l);
+            let tmpl_w = if top_tmpl_score >= 0.58 && tmpl_margin >= 0.08 {
+                0.48
+            } else {
+                0.34
+            };
+            (1.0 - tmpl_w) * orb_len + tmpl_w * t * (0.35 + 0.65 * l)
+        } else {
+            // 无系统 CJK 字体时的平滑降级路径：球色软似然 × 字数/宽长比结构似然
+            o * (0.18 + 0.82 * l)
+        };
+
+        // 外部显式文本提示（如单元测试或外部 OCR 注入）
+        if let Some(hint) = text_hint
+            && let Some(hint_cond) = hint.parsed
+            && hint_cond == cond
+        {
+            score += hint.confidence * 0.45;
+        }
+        combined[idx] = score;
+    }
+
+    let mut best_idx = 0usize;
+    let mut second_score = 0.0f32;
+    for (i, &sc) in combined.iter().enumerate() {
+        if sc > combined[best_idx] {
+            second_score = combined[best_idx];
+            best_idx = i;
+        } else if i != best_idx && sc > second_score {
+            second_score = sc;
+        }
+    }
+
+    let best_cond = ALL_CONDITIONS[best_idx];
+    let best_score = combined[best_idx];
+    let margin = (best_score - second_score).max(0.0);
+    let mut conf = (0.55 + best_score * 0.30 + margin * 0.45).clamp(0.45, 0.99);
+    if best_cond == orb.condition && len_scores[best_idx] >= 0.85 {
+        conf = (conf + 0.05).clamp(0.45, 0.99);
+    }
+
+    ConditionClassification {
+        condition: best_cond,
+        confidence: conf,
+        orb,
+        text,
+    }
+}
+
+/// 根据 `condition_text` 观测到的字数与物理宽长比，计算 10 种状态的字长结构兼容性（`[0.03, 1.0]`）
+fn char_count_likelihoods(text: &ConditionTextAnalysis) -> [f32; 10] {
+    let mut out = [0.05f32; 10];
+    let est = text.estimated_char_count;
+    let ar = text.aspect_ratio;
+    let conf = text.char_count_confidence;
+
+    for (idx, &cond) in ALL_CONDITIONS.iter().enumerate() {
+        // 允许的合法中文字符数（`GoodOmen` 同时支持 2 字「良兆」与 3 字「好兆头」）
+        let allowed: &[u8] = match cond {
+            CraftCondition::Normal
+            | CraftCondition::Centered
+            | CraftCondition::Sturdy
+            | CraftCondition::Pliant => &[2],
+            CraftCondition::GoodOmen => &[2, 3],
+            CraftCondition::Good
+            | CraftCondition::Poor
+            | CraftCondition::Malleable
+            | CraftCondition::Primed => &[3],
+            CraftCondition::Excellent => &[4],
+        };
+
+        let mut best_compat = 0.03f32;
+        for &target in allowed {
+            let diff = (i16::from(est) - i16::from(target)).abs();
+            let ar_dist = (ar - f32::from(target) * 1.02).abs();
+            let ar_gauss = (-0.5 * (ar_dist / 0.42).powi(2)).exp();
+            let count_factor = match diff {
+                0 => 1.0,
+                1 => (0.22 * (1.0 - conf * 0.55)).max(0.08),
+                _ => 0.03,
+            };
+            let compat = (count_factor * (0.40 + 0.60 * ar_gauss)).clamp(0.03, 1.0);
+            if compat > best_compat {
+                best_compat = compat;
+            }
+        }
+        out[idx] = best_compat;
+    }
+    out
+}
+
+/// 融合状态球 HSV 分类与可选 `condition_text` OCR 提示（双校验接口）
+pub fn verify_condition_with_text(
+    orb: OrbClassification,
+    text_hint: Option<&ConditionTextHint>,
+) -> (CraftCondition, f32) {
+    let Some(hint) = text_hint else {
+        return (orb.condition, orb.confidence);
+    };
+    let Some(text_cond) = hint.parsed else {
+        return (orb.condition, orb.confidence);
+    };
+
+    if text_cond == orb.condition {
+        let fused = (orb.confidence.max(hint.confidence) + 0.08).clamp(0.0, 0.99);
+        (orb.condition, fused)
+    } else if hint.confidence >= orb.confidence + 0.15 {
+        (text_cond, hint.confidence * 0.92)
+    } else {
+        (orb.condition, (orb.confidence * 0.82).clamp(0.35, 0.95))
+    }
+}
+
+fn hue_confidence(dist_deg: f32, half_width: f32, mean_sat: f32) -> f32 {
+    let hue_score = (1.0 - (dist_deg / (half_width * 1.4)).min(1.0)) * 0.30;
+    let sat_score = (mean_sat * 0.55).min(0.30);
+    (0.45 + hue_score + sat_score).clamp(0.50, 0.97)
+}
+
+fn circular_hue_distance(a: f32, b: f32) -> f32 {
+    let d = (a - b).abs() % 360.0;
+    if d > 180.0 { 360.0 - d } else { d }
+}
+
+/// 将 8-bit RGB 转为 HSV（`H ∈ [0, 360)`, `S ∈ [0, 1]`, `V ∈ [0, 1]`）
+pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = f32::from(r) / 255.0;
+    let gf = f32::from(g) / 255.0;
+    let bf = f32::from(b) / 255.0;
+
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+
+    let h = if delta < 1e-6 {
+        0.0
+    } else if (max - rf).abs() < 1e-6 {
+        60.0 * (((gf - bf) / delta) % 6.0)
+    } else if (max - gf).abs() < 1e-6 {
+        60.0 * (((bf - rf) / delta) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / delta) + 4.0)
+    };
+    let h = if h < 0.0 { h + 360.0 } else { h };
+    let s = if max > 1e-6 { delta / max } else { 0.0 };
+    (h, s, max)
+}
+
+// ═══════════════════════════════════════════════════════════
+// 文字行检测、字块计数与封闭词表 CJK 模板库（进程内 OnceLock 单次初始化）
+// ═══════════════════════════════════════════════════════════
+
+fn find_dominant_row_band(row_counts: &[usize]) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize, usize)> = None; // (total_px, y0, y1)
+    let mut y = 0usize;
+    while y < row_counts.len() {
+        if row_counts[y] >= 2 {
+            let start = y;
+            let mut sum = 0usize;
+            while y < row_counts.len() && row_counts[y] >= 2 {
+                sum += row_counts[y];
+                y += 1;
+            }
+            let end = y - 1;
+            let span = end - start + 1;
+            if span >= 5 {
+                let replace = match best {
+                    None => true,
+                    Some((best_sum, _, _)) => sum > best_sum,
+                };
+                if replace {
+                    best = Some((sum, start, end));
+                }
+            }
+        } else {
+            y += 1;
+        }
+    }
+    best.map(|(_, y0, y1)| (y0, y1))
+}
+
+fn find_text_horizontal_bounds(col_counts: &[usize], line_h: f32) -> Option<(usize, usize)> {
+    // 提取水平连续非空列段，丢弃孤立 1px 噪点
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    let mut x = 0usize;
+    while x < col_counts.len() {
+        if col_counts[x] > 0 {
+            let start = x;
+            let mut sum = 0usize;
+            while x < col_counts.len() && col_counts[x] > 0 {
+                sum += col_counts[x];
+                x += 1;
+            }
+            let end = x - 1;
+            let rw = end - start + 1;
+            if rw >= 2 || sum >= 3 {
+                runs.push((start, end, sum));
+            }
+        } else {
+            x += 1;
+        }
+    }
+    if runs.is_empty() {
+        return None;
+    }
+
+    // FF14 状态文字靠左紧贴状态球排列，去除右侧远离主串的无关边框/杂点
+    let max_inter_gap = (line_h * 0.85).ceil() as usize;
+    let first_start = runs[0].0;
+    let mut last_end = runs[0].1;
+    for &(rs, re, _) in runs.iter().skip(1) {
+        if rs.saturating_sub(last_end) <= max_inter_gap {
+            last_end = re;
+        } else {
+            break;
+        }
+    }
+    Some((first_start, last_end))
+}
+
+fn count_cjk_glyph_blocks(col_counts: &[usize], line_h: f32) -> u8 {
+    if col_counts.is_empty() || line_h < 4.0 {
+        return 0;
+    }
+
+    // 1. 提取原始非空列段
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < col_counts.len() {
+        if col_counts[i] > 0 {
+            let s = i;
+            while i < col_counts.len() && col_counts[i] > 0 {
+                i += 1;
+            }
+            segments.push((s, i - 1));
+        } else {
+            i += 1;
+        }
+    }
+    if segments.is_empty() {
+        return 0;
+    }
+
+    // 2. 合并同一汉字内部偏旁造成的 1~2px 微缝（合并后总宽不超过单个汉字上限 1.15*line_h）
+    let max_char_w = (line_h * 1.16).round() as usize;
+    let max_radical_gap = ((line_h * 0.16).round() as usize).max(1);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(segments.len());
+    for seg in segments {
+        if let Some(last) = merged.last_mut() {
+            let gap = seg.0.saturating_sub(last.1 + 1);
+            let combined_w = seg.1 - last.0 + 1;
+            if gap <= max_radical_gap && combined_w <= max_char_w {
+                last.1 = seg.1;
+                continue;
+            }
+        }
+        merged.push(seg);
+    }
+
+    // 3. 若相邻汉字因粗体/缩放轻微粘连（单段宽度 > 1.55*line_h），按比例拆分为多字
+    let mut total_blocks = 0usize;
+    for (s, e) in merged {
+        let seg_w = (e - s + 1) as f32;
+        if seg_w > line_h * 1.55 {
+            total_blocks += (seg_w / (line_h * 1.02)).round().max(2.0) as usize;
+        } else if seg_w >= line_h * 0.35 {
+            total_blocks += 1;
+        }
+    }
+    total_blocks.clamp(1, 6) as u8
+}
+
+fn estimate_chars_from_aspect(aspect_ratio: f32) -> u8 {
+    // FF14 实测：2 字 ≈ 1.95..2.05，3 字 ≈ 2.95..3.15，4 字 ≈ 4.00..4.25
+    if aspect_ratio < 2.52 {
+        2
+    } else if aspect_ratio < 3.58 {
+        3
+    } else {
+        4
+    }
+}
+
+struct ConditionTemplate {
+    condition: CraftCondition,
+    label: &'static str,
+    char_count: u8,
+    width: usize,
+    height: usize,
+    /// 已做零均值单位 L2 范数归一化的灰度模板
+    norm_pixels: Vec<f32>,
+}
+
+struct TemplateBank {
+    templates: Vec<ConditionTemplate>,
+}
+
+static TEMPLATE_BANK: OnceLock<Option<TemplateBank>> = OnceLock::new();
+
+fn get_template_bank() -> Option<&'static TemplateBank> {
+    TEMPLATE_BANK.get_or_init(build_template_bank).as_ref()
+}
+
+fn build_template_bank() -> Option<TemplateBank> {
+    let font = shared_cjk_font()?;
+    let mut templates = Vec::with_capacity(CONDITION_VOCAB.len());
+    for entry in CONDITION_VOCAB {
+        if let Some(t) = rasterize_label_template(font, *entry) {
+            templates.push(t);
+        }
+    }
+    if templates.len() >= 10 {
+        Some(TemplateBank { templates })
+    } else {
+        None
+    }
+}
+
+fn rasterize_label_template(font: &FontArc, entry: VocabEntry) -> Option<ConditionTemplate> {
+    // 统一归一化到 `(char_count * 16, 16)` 模板网格，保证单帧匹配 < 0.15ms
+    let target_h = 16usize;
+    let target_w = usize::from(entry.char_count) * 16;
+    let norm_pixels = rasterize_text_template(font, entry.label, target_w, target_h)?;
+
+    Some(ConditionTemplate {
+        condition: entry.condition,
+        label: entry.label,
+        char_count: entry.char_count,
+        width: target_w,
+        height: target_h,
+        norm_pixels,
+    })
+}

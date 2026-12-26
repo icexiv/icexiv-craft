@@ -1,0 +1,632 @@
+use std::path::PathBuf;
+
+use craft_sim::{DoHJob, ExpertAction as Action};
+use ffprofile::{
+    AddonGeometryProjector, DatFile, FfxivProfileSnapshot, FileTimestamps, GeometryCalibration,
+};
+use icexiv_data::dat::{
+    AddonAnchor, AddonData, CommonDat, FfxivCfg, HotbarCommandType, HotbarData, HotbarGridLayout,
+    KeyModifiers, KeybindData, Shortcut, XivKeyCode, addon_name_crc,
+};
+use vision::{ActionDispatch, SkillDispatchTable, action_binding_id, resolve_hotbar_action};
+
+fn build_synthetic_hotbar(entries: &[(u32, u8, u8, u8, HotbarCommandType)]) -> Vec<u8> {
+    let payload_len = entries.len() * 8;
+    let mut raw = Vec::with_capacity(16 + payload_len);
+    raw.extend_from_slice(&0x0004_0002u32.to_le_bytes());
+    raw.extend_from_slice(&(payload_len as u32).to_le_bytes());
+    raw.extend_from_slice(&(payload_len as u32).to_le_bytes());
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    for &(cmd_id, job_id, bar_id, slot_id, cmd_type) in entries {
+        let mut slot = [0u8; 8];
+        slot[0..4].copy_from_slice(&cmd_id.to_le_bytes());
+        slot[4] = job_id;
+        slot[5] = bar_id;
+        slot[6] = slot_id;
+        slot[7] = cmd_type.to_raw();
+        for b in &mut slot {
+            *b ^= 0x31;
+        }
+        raw.extend_from_slice(&slot);
+    }
+    raw
+}
+
+fn build_synthetic_keybind(entries: &[(&str, &str)]) -> Vec<u8> {
+    let mut plain = Vec::new();
+    for &(name, val) in entries {
+        plain.push(b'T');
+        let name_len = (name.len() + 1) as u16;
+        plain.extend_from_slice(&name_len.to_le_bytes());
+        plain.extend_from_slice(name.as_bytes());
+        plain.push(0);
+
+        plain.push(b'C');
+        let val_len = (val.len() + 1) as u16;
+        plain.extend_from_slice(&val_len.to_le_bytes());
+        plain.extend_from_slice(val.as_bytes());
+        plain.push(0);
+    }
+
+    let mut raw = Vec::with_capacity(17 + plain.len());
+    raw.extend_from_slice(&0x0065_0003u32.to_le_bytes());
+    raw.extend_from_slice(&0x6000u32.to_le_bytes());
+    raw.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw.push(0xFF);
+    for b in plain {
+        raw.push(b ^ 0x73);
+    }
+    raw
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_addon_entry(
+    name: &str,
+    x_pct: f32,
+    y_pct: f32,
+    scale: f32,
+    flags: u32,
+    width: u16,
+    height: u16,
+    anchor: AddonAnchor,
+    vis: u8,
+) -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    buf[0..4].copy_from_slice(&addon_name_crc(name).to_le_bytes());
+    buf[4..8].copy_from_slice(&x_pct.to_le_bytes());
+    buf[8..12].copy_from_slice(&y_pct.to_le_bytes());
+    buf[12..16].copy_from_slice(&scale.to_le_bytes());
+    buf[16..20].copy_from_slice(&flags.to_le_bytes());
+    buf[20..22].copy_from_slice(&width.to_le_bytes());
+    buf[22..24].copy_from_slice(&height.to_le_bytes());
+    buf[24] = anchor as u8;
+    buf[25] = vis;
+    buf[27] = 255;
+    buf
+}
+
+fn build_synthetic_addon(entries: &[[u8; 32]]) -> Vec<u8> {
+    let mut raw = vec![0u8; 0x70];
+    raw[16..20].copy_from_slice(b"ADDN");
+    raw[0x60..0x64].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    for entry in entries {
+        raw.extend_from_slice(entry);
+    }
+    raw.extend_from_slice(&16u32.to_le_bytes());
+    raw.extend_from_slice(&1u32.to_le_bytes());
+    raw.extend_from_slice(&2u16.to_le_bytes());
+    raw.extend_from_slice(&4u16.to_le_bytes());
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    for _ in 0..4 {
+        raw.extend_from_slice(&[0u8; 0x40]);
+        raw.extend_from_slice(&entries[0]);
+    }
+    raw
+}
+
+#[test]
+fn synthetic_hotbar_keybind_addon_and_dispatch_end_to_end() {
+    let cfg = FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t0\n").expect("cfg parse");
+    let common = CommonDat::parse("HotbarCommon01\t0\nHotbarCommon02\t0\nHotbarCommon05\t1\n")
+        .expect("common parse");
+
+    let (t_syn, id_syn) = action_binding_id(DoHJob::Crp, Action::BasicSynthesis).unwrap();
+    let (t_inno, id_inno) = action_binding_id(DoHJob::Crp, Action::Innovation).unwrap();
+    let (t_hasty, id_hasty) = action_binding_id(DoHJob::Crp, Action::HastyTouch).unwrap();
+
+    let hotbar_bytes = build_synthetic_hotbar(&[
+        (id_syn, DoHJob::Crp.class_job_id(), 0, 0, t_syn),
+        (id_inno, DoHJob::Crp.class_job_id(), 1, 0, t_inno),
+        (id_hasty, DoHJob::Crp.class_job_id(), 1, 5, t_hasty),
+        (100002, 0, 4, 2, HotbarCommandType::CraftAction),
+    ]);
+    let hotbar = HotbarData::parse(&hotbar_bytes).expect("hotbar parse");
+
+    let keybind_bytes = build_synthetic_keybind(&[
+        ("HOTBAR_1_1", "31.00,00.00,"),
+        ("HOTBAR_2_1", "31.02,00.00,"),
+        ("HOTBAR_3_1", "31.04,00.00,"),
+        ("HOTBAR_3_0", "52.01,00.00,"),
+        ("OK", "60.00,85.00,"),
+    ]);
+    let keybind = KeybindData::parse(&keybind_bytes).expect("keybind parse");
+
+    assert_eq!(keybind.hotbar_shortcut(0, 0).unwrap().to_string(), "1");
+    assert_eq!(keybind.hotbar_shortcut(1, 0).unwrap().to_string(), "Ctrl+1");
+    assert_eq!(keybind.hotbar_shortcut(2, 0).unwrap().to_string(), "Alt+1");
+    assert_eq!(
+        keybind.hotbar_shortcut(2, 9).unwrap().to_string(),
+        "Shift+R"
+    );
+    assert_eq!(
+        keybind
+            .confirm_binding()
+            .unwrap()
+            .primary
+            .unwrap()
+            .modifiers,
+        KeyModifiers::default()
+    );
+    assert_eq!(
+        keybind.confirm_binding().unwrap().secondary.unwrap().key,
+        XivKeyCode(0x85)
+    );
+
+    let addon_bytes = build_synthetic_addon(&[
+        encode_addon_entry(
+            "Synthesis",
+            50.0,
+            20.0,
+            1.0,
+            0,
+            480,
+            380,
+            AddonAnchor::TopCenter,
+            1,
+        ),
+        encode_addon_entry(
+            "_ActionBar",
+            50.0,
+            95.0,
+            1.0,
+            0x0100,
+            624,
+            72,
+            AddonAnchor::BottomCenter,
+            1,
+        ),
+        encode_addon_entry(
+            "_ActionBar01",
+            50.0,
+            85.0,
+            1.0,
+            0x0201,
+            331,
+            121,
+            AddonAnchor::BottomCenter,
+            1,
+        ),
+        encode_addon_entry(
+            "_ActionBar04",
+            80.0,
+            90.0,
+            1.0,
+            0x0504,
+            120,
+            330,
+            AddonAnchor::BottomRight,
+            1,
+        ),
+    ]);
+    let addon = AddonData::parse(&addon_bytes).expect("addon parse");
+    assert_eq!(addon.current_hud_layout, 2);
+    assert_eq!(
+        addon.action_bar(0).unwrap().hotbar_layout(),
+        Some(HotbarGridLayout::Grid1x12)
+    );
+    assert_eq!(
+        addon.action_bar(1).unwrap().hotbar_layout(),
+        Some(HotbarGridLayout::Grid2x6)
+    );
+    assert_eq!(
+        addon.action_bar(4).unwrap().hotbar_layout(),
+        Some(HotbarGridLayout::Grid6x2)
+    );
+
+    let projector = AddonGeometryProjector::new(
+        &addon,
+        &cfg,
+        (1920, 1080),
+        GeometryCalibration {
+            dx: 10.0,
+            dy: -5.0,
+            eff_scale: 1.0,
+        },
+    );
+    let syn_rect = projector.project_addon("Synthesis").unwrap();
+    assert!((syn_rect.x - (960.0 + 10.0 - 240.0)).abs() < 0.01);
+    assert!((syn_rect.y - (216.0 - 5.0)).abs() < 0.01);
+
+    let slot0 = projector.project_hotbar_slot(1, 0).unwrap();
+    let slot6 = projector.project_hotbar_slot(1, 6).unwrap();
+    assert!(slot6.y > slot0.y);
+    assert!((slot6.x - slot0.x).abs() < 0.01);
+
+    let snapshot = FfxivProfileSnapshot {
+        config_dir: Default::default(),
+        character_id: "SYNTHETIC".to_string(),
+        character_dir: Default::default(),
+        cfg,
+        common,
+        hotbar,
+        keybind,
+        addon,
+        file_timestamps: FileTimestamps::default(),
+        loaded_at: std::time::SystemTime::now(),
+    };
+
+    let table = SkillDispatchTable::build(
+        DoHJob::Crp,
+        &snapshot,
+        (1920, 1080),
+        GeometryCalibration::default(),
+    );
+    assert!(matches!(
+        table.get(Action::BasicSynthesis),
+        ActionDispatch::Keybind {
+            bar: 0,
+            slot: 0,
+            ..
+        }
+    ));
+    assert!(matches!(
+        table.get(Action::Innovation),
+        ActionDispatch::Keybind {
+            bar: 1,
+            slot: 0,
+            ..
+        }
+    ));
+    assert!(matches!(
+        table.get(Action::HastyTouch),
+        ActionDispatch::HotbarClick {
+            bar: 1,
+            slot: 5,
+            ..
+        }
+    ));
+    assert!(matches!(
+        table.get(Action::DaringTouch),
+        ActionDispatch::HotbarClick {
+            bar: 1,
+            slot: 5,
+            ..
+        }
+    ));
+    assert!(matches!(
+        table.get(Action::BasicTouch),
+        ActionDispatch::HotbarClick {
+            bar: 4,
+            slot: 2,
+            ..
+        }
+    ));
+
+    let mask = table.action_mask();
+    assert!(mask.has(Action::BasicSynthesis));
+    assert!(mask.has(Action::Innovation));
+    assert!(mask.has(Action::HastyTouch));
+    assert!(mask.has(Action::DaringTouch));
+    assert!(mask.has(Action::BasicTouch));
+    assert!(!mask.has(Action::ByregotsBlessing));
+
+    let mask_lv95 = table.action_mask_for_level(95);
+    assert!(mask_lv95.has(Action::HastyTouch));
+    assert!(!mask_lv95.has(Action::DaringTouch));
+    let mask_lv96 = table.action_mask_for_level(96);
+    assert!(mask_lv96.has(Action::HastyTouch));
+    assert!(mask_lv96.has(Action::DaringTouch));
+}
+
+#[test]
+fn geometry_projector_applies_ui_high_scale_and_hotbar_grid_centers() {
+    let addon_bytes = build_synthetic_addon(&[
+        encode_addon_entry(
+            "Synthesis",
+            46.0624,
+            5.2352,
+            1.0,
+            0,
+            476,
+            379,
+            AddonAnchor::TopCenter,
+            0,
+        ),
+        encode_addon_entry(
+            "_ActionBar",
+            50.1337,
+            94.9924,
+            0.9,
+            0x0100,
+            624,
+            72,
+            AddonAnchor::BottomCenter,
+            1,
+        ),
+        encode_addon_entry(
+            "_ActionBar04",
+            77.2965,
+            101.4706,
+            0.8,
+            0x0404,
+            162,
+            260,
+            AddonAnchor::BottomRight,
+            1,
+        ),
+        encode_addon_entry(
+            "_ActionBar09",
+            100.2616,
+            61.2491,
+            1.0,
+            0x0609,
+            72,
+            618,
+            AddonAnchor::MiddleRight,
+            1,
+        ),
+        encode_addon_entry(
+            "ChatLog",
+            0.0,
+            99.6206,
+            2.0 / 3.0,
+            0,
+            689,
+            401,
+            AddonAnchor::BottomLeft,
+            0,
+        ),
+    ]);
+    let addon = AddonData::parse(&addon_bytes).expect("addon parse");
+
+    // 各档 UiHighScale 需在满足 FF14 最低分辨率门槛的画面上生效（150% >= 1750x984, 200% >= 2790x1570, 300% >= 3840x2160）
+    for (ui_high, frame_size, expected_mult) in [
+        (0u32, (3366u32, 1319u32), 1.0f32),
+        (1, (3366, 1319), 1.5),
+        (2, (2880, 1620), 2.0),
+        (3, (3840, 2160), 3.0),
+        // 分屏窄窗 1671×1319 低于 150% 门槛 (1750×984)，自动回退至 1.0
+        (1, (1671, 1319), 1.0),
+    ] {
+        let cfg = FfxivCfg::parse(&format!("UiBaseScale\t2\nUiHighScale\t{ui_high}\n"))
+            .expect("cfg parse");
+        let proj =
+            AddonGeometryProjector::new(&addon, &cfg, frame_size, GeometryCalibration::default());
+
+        let syn = proj.project_addon("Synthesis").unwrap();
+        assert!((syn.width - 476.0 * expected_mult).abs() < 0.05);
+        assert!((syn.height - 379.0 * expected_mult).abs() < 0.05);
+        let (syn_cx, _) = syn.center();
+        assert!((syn_cx - 0.460624 * frame_size.0 as f32).abs() < 0.05);
+        assert!((syn.y - 0.052352 * frame_size.1 as f32).abs() < 0.05);
+
+        let s0 = proj.project_hotbar_slot(0, 0).unwrap();
+        let s11 = proj.project_hotbar_slot(0, 11).unwrap();
+        let eff_hb1 = 0.9 * expected_mult;
+        assert!((s0.width - 45.0 * eff_hb1).abs() < 0.05);
+        assert!((s11.center().0 - s0.center().0 - 11.0 * 45.0 * eff_hb1).abs() < 0.1);
+        assert!((s11.center().1 - s0.center().1).abs() < 0.01);
+
+        let b4_0 = proj.project_hotbar_slot(4, 0).unwrap();
+        let b4_1 = proj.project_hotbar_slot(4, 1).unwrap();
+        let b4_3 = proj.project_hotbar_slot(4, 3).unwrap();
+        let eff_hb5 = 0.8 * expected_mult;
+        assert!((b4_1.center().0 - b4_0.center().0 - 45.0 * eff_hb5).abs() < 0.05);
+        assert!((b4_3.center().1 - b4_0.center().1 - 49.0 * eff_hb5).abs() < 0.05);
+    }
+
+    let cfg_150 = FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t1\n").expect("cfg parse");
+    let proj_150 = AddonGeometryProjector::new(
+        &addon,
+        &cfg_150,
+        (3366, 1319),
+        GeometryCalibration::default(),
+    );
+    let chat = proj_150.project_addon("ChatLog").unwrap();
+    assert!((chat.width - 689.0).abs() < 0.1);
+    assert!((chat.height - 401.0).abs() < 0.1);
+
+    for layout in [
+        HotbarGridLayout::Grid1x12,
+        HotbarGridLayout::Grid2x6,
+        HotbarGridLayout::Grid3x4,
+        HotbarGridLayout::Grid4x3,
+        HotbarGridLayout::Grid6x2,
+        HotbarGridLayout::Grid12x1,
+    ] {
+        let (pl, pr, pt, pb) = layout.grid_padding_fractions();
+        assert!(pl >= 0.0 && pr >= 0.0 && pt >= 0.0 && pb >= 0.0);
+        assert!(pl + pr < 1.0 && pt + pb < 1.0);
+    }
+}
+
+#[test]
+fn all_eight_doh_jobs_action_ids_roundtrip() {
+    for job in DoHJob::ALL {
+        for action in [
+            Action::BasicSynthesis,
+            Action::BasicTouch,
+            Action::MasterMend,
+            Action::Observe,
+            Action::TricksOfTheTrade,
+            Action::WasteNot,
+            Action::Veneration,
+            Action::StandardTouch,
+            Action::GreatStrides,
+            Action::Innovation,
+            Action::WasteNot2,
+            Action::ByregotsBlessing,
+            Action::PreciseTouch,
+            Action::MuscleMemory,
+            Action::CarefulSynthesis,
+            Action::Manipulation,
+            Action::PrudentTouch,
+            Action::AdvancedTouch,
+            Action::Reflect,
+            Action::PreparatoryTouch,
+            Action::Groundwork,
+            Action::DelicateSynthesis,
+            Action::IntensiveSynthesis,
+            Action::CarefulObservation,
+            Action::HeartAndSoul,
+            Action::PrudentSynthesis,
+            Action::TrainedFinesse,
+            Action::RefinedTouch,
+            Action::QuickInnovation,
+            Action::ImmaculateMend,
+            Action::TrainedPerfection,
+            Action::RapidSynthesis,
+            Action::HastyTouch,
+        ] {
+            let (cmd_type, cmd_id) = action_binding_id(job, action).expect("mapping exists");
+            assert_eq!(
+                resolve_hotbar_action(job, cmd_type, cmd_id),
+                Some(action),
+                "roundtrip mismatch for {job:?} {action:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn serde_roundtrip_preserves_dat_types_and_dispatch() {
+    let cfg = FfxivCfg::parse("Language\t4\nUiBaseScale\t2\nUiHighScale\t1\n").expect("cfg");
+    let cfg_json = serde_json::to_string(&cfg).expect("serialize cfg");
+    let cfg_back: FfxivCfg = serde_json::from_str(&cfg_json).expect("deserialize cfg");
+    assert_eq!(cfg_back, cfg);
+
+    let common = CommonDat::parse("HotbarLock\t1\nHotbarCommon01\t1\n").expect("common");
+    let common_json = serde_json::to_string(&common).expect("serialize common");
+    let common_back: CommonDat = serde_json::from_str(&common_json).expect("deserialize common");
+    assert_eq!(common_back, common);
+
+    let addon_bytes = build_synthetic_addon(&[encode_addon_entry(
+        "Synthesis",
+        50.0,
+        20.0,
+        1.0,
+        0,
+        480,
+        380,
+        AddonAnchor::TopCenter,
+        1,
+    )]);
+    let addon = AddonData::parse(&addon_bytes).expect("addon");
+    let addon_json = serde_json::to_string(&addon).expect("serialize addon");
+    let addon_back: AddonData = serde_json::from_str(&addon_json).expect("deserialize addon");
+    assert_eq!(addon_back, addon);
+    assert_eq!(
+        addon_back.get_by_name("Synthesis"),
+        addon.get_by_name("Synthesis")
+    );
+
+    let dispatch = ActionDispatch::Keybind {
+        shortcut: Shortcut {
+            key: XivKeyCode(b'1'),
+            modifiers: KeyModifiers {
+                shift: false,
+                ctrl: true,
+                alt: false,
+            },
+        },
+        bar: 1,
+        slot: 0,
+        projected_rect: None,
+    };
+    let dispatch_json = serde_json::to_string(&dispatch).expect("serialize dispatch");
+    let dispatch_back: ActionDispatch =
+        serde_json::from_str(&dispatch_json).expect("deserialize dispatch");
+    assert_eq!(dispatch_back, dispatch);
+}
+
+#[test]
+fn snapshot_load_and_from_file_roundtrip() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let char_dir = dir.path().join("FFXIV_CHR0040000000000001");
+    std::fs::create_dir_all(&char_dir).expect("create char dir");
+
+    let cfg_path = dir.path().join("FFXIV.cfg");
+    std::fs::write(
+        &cfg_path,
+        "Language\t4\nScreenWidth\t1920\nScreenHeight\t1080\n",
+    )
+    .unwrap();
+    std::fs::write(char_dir.join("COMMON.DAT"), "HotbarCommon01\t0\n").unwrap();
+    std::fs::write(
+        char_dir.join("HOTBAR.DAT"),
+        build_synthetic_hotbar(&[(
+            100001,
+            DoHJob::Crp.class_job_id(),
+            0,
+            0,
+            HotbarCommandType::CraftAction,
+        )]),
+    )
+    .unwrap();
+    std::fs::write(
+        char_dir.join("KEYBIND.DAT"),
+        build_synthetic_keybind(&[("HOTBAR_1_1", "31.00,00.00,")]),
+    )
+    .unwrap();
+    std::fs::write(
+        char_dir.join("ADDON.DAT"),
+        build_synthetic_addon(&[encode_addon_entry(
+            "Synthesis",
+            50.0,
+            20.0,
+            1.0,
+            0,
+            480,
+            380,
+            AddonAnchor::TopCenter,
+            1,
+        )]),
+    )
+    .unwrap();
+
+    let direct_cfg = FfxivCfg::from_file(&cfg_path).expect("cfg from_file");
+    assert_eq!(direct_cfg.language, Some(4));
+
+    let mut snap =
+        FfxivProfileSnapshot::load(dir.path(), "FFXIV_CHR0040000000000001").expect("snapshot load");
+    assert_eq!(snap.cfg.screen_width, 1920);
+    assert!(!snap.has_any_file_changed());
+    assert!(!snap.reload_if_changed().expect("no-op reload"));
+    assert!(snap.timestamps().ffxiv_cfg.is_some());
+}
+
+#[test]
+fn real_local_ffxiv_config_read_only_verification() {
+    let Some(config_dir) = std::env::var_os("ICEXIV_TEST_FFXIV_CONFIG_DIR").map(PathBuf::from)
+    else {
+        return;
+    };
+    if !config_dir.is_dir() {
+        return;
+    }
+
+    let mut char_ids: Vec<String> = std::fs::read_dir(&config_dir)
+        .expect("read config dir")
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|n| n.starts_with("FFXIV_CHR"))
+        .collect();
+    char_ids.sort();
+    assert!(!char_ids.is_empty(), "应至少发现一个 FFXIV_CHR 角色目录");
+
+    let snapshot =
+        FfxivProfileSnapshot::load(&config_dir, &char_ids[0]).expect("load local snapshot");
+    assert_eq!(snapshot.cfg.language, Some(4));
+    assert_eq!(snapshot.cfg.region, Some(4));
+
+    let frame_size = (snapshot.cfg.screen_width, snapshot.cfg.screen_height);
+    for job in DoHJob::ALL {
+        let table =
+            SkillDispatchTable::build(job, &snapshot, frame_size, GeometryCalibration::default());
+        let (kb, click, _missing) = table.summary_counts();
+        let missing_core = table.missing_core_actions(100);
+        assert!(
+            kb + click >= 30,
+            "{} 仅解析出 {} 个技能（期望 >= 30）",
+            job.name_cn(),
+            kb + click
+        );
+        assert!(
+            missing_core.is_empty(),
+            "{} 缺失核心制作技能: {missing_core:?}",
+            job.name_cn()
+        );
+    }
+}

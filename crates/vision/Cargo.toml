@@ -1,0 +1,24 @@
+[package]
+name = "vision"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+description = "FFXIV crafting window OCR, 10-condition orb/text classifier, buff & hotbar GCD detector, and hotbar skill dispatch"
+
+[dependencies]
+ab_glyph.workspace = true
+craft-sim.workspace = true
+ffprofile.workspace = true
+image.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+icexiv-data.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde_json.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,4616 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use craft_rl::{
+    ExpertSolveOutput, ExpertSolverEngine, RlModelMetadata, compute_auto_speed_pref,
+    speed_pref_to_lambda,
+};
+#[cfg(test)]
+use craft_sim::infer_utility_profile;
+use craft_sim::{
+    CraftCondition, CraftSessionOutcome, CrafterProfile, DoHJob, ExpertAction, ExpertRecipeSpec,
+    ExpertState, STANDARD_CONDITIONS_FLAG, conditions_flag_for_rlvl, evaluate_low_winrate_alert,
+    terminal_winrate,
+};
+use eframe::egui;
+use ffprofile::{
+    CharacterDir, FfxivProfileSnapshot, LocatedPath, PixelRect, default_data_locator,
+    discover_characters,
+};
+use local_api::LocalApiServer;
+use overlay::{HudAnchor, OverlayHostStatus, OverlayScene};
+use platform::{OverlayBackend, default_overlay_backend_with_config};
+use rl_models::{
+    APP_MAX_ABI, ActiveModelStore, CompatibilityStatus, InstalledModel,
+    MirrorSource as ModelMirror, ModelArch, ModelBenchmarks, ModelCapabilities, ModelCapability,
+    ModelEntry, ModelManager, ModelManagerConfig, ModelManifest, ModelUrls,
+};
+#[cfg(test)]
+use telemetry::CraftLogSession;
+use telemetry::{
+    HistoryDb, HistoryOutcome, HistoryProgressUpdate, HistorySessionRecord, HistorySessionSummary,
+    HistoryStep, HistoryStorageStats, HistoryTopAction, NewHistorySession, RetentionPolicy,
+    TelemetryClientStatus, TelemetryConfig, TelemetryCrafterInfo, TelemetryManager,
+    TelemetryModelInfo, TelemetryOutcomeStatus, TelemetrySolverInfo, TelemetrySolverMode,
+    TelemetrySolverStrategy, current_platform_slug, encode_buffs_mask, generate_session_id,
+    sample_report_preview_json, unix_now_secs, unix_timestamp_ms,
+};
+use updater::{
+    BuildIdentity, ChannelRelease, Distribution, MirrorSource as UpdaterMirror, PlatformAsset,
+    UpdateAvailable, UpdateChannel, UpdateCheckOutcome, Updater, current_platform_key,
+};
+use vision::{
+    ActionDispatch, SkillDispatchTable, SynthesisWindowRois, ValuePair, WindowCalibration,
+};
+
+use crate::app_meta::{
+    app_platform_host_config, app_updater_config, current_build_identity, ffxiv_window_selector,
+};
+use crate::chart::{ChartPoint, ChartSourceMode};
+use crate::config::{
+    AppConfig, ManualStatsOverride, MirrorPreference, OverlayPresetMode, ThemeMode,
+};
+use crate::icon_cache::{ItemIconCache, default_icon_cache_dir, resolve_recipe_icon_id};
+use crate::local_api_bridge;
+use crate::overlay_builders::{
+    CalibrationOffset, ExpertHudRecommendation, ExpertHudSnapshot,
+    build_addon_layout_scene_with_scale, build_craft_sparkline, build_expert_copilot_scene,
+    build_vision_roi_scene,
+};
+use crate::runtime::{
+    ACTIVE_BUFFS_BITS_MASK, CLOSED_WINDOW_CLEAR_STREAK, CraftOpeningBaseline, ExpJobLevelDebouncer,
+    HistoryStepKey, LiveCraftRuntime, LiveCraftTerminalEvent, RuntimeSamplePayload, RuntimeUpdate,
+    SharedWorkerConfig, has_craft_action_started,
+};
+use crate::sim_sandbox::{
+    SimFrameOutput, SimRecipeKind, SimSandbox, SimScene, populate_sim_history_db,
+};
+use crate::theme::Palette;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavPage {
+    Live,
+    Settings,
+}
+
+impl NavPage {
+    #[allow(dead_code)]
+    pub const ALL: [Self; 2] = [Self::Live, Self::Settings];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Live => "实时助手",
+            Self::Settings => "设置",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecipeCategory {
+    NormalHq,
+    Collectable,
+    Cosmic,
+    Expert,
+}
+
+impl RecipeCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NormalHq => "普通HQ",
+            Self::Collectable => "收藏品",
+            Self::Cosmic => "宇宙探索",
+            Self::Expert => "高难配方",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecommendationView {
+    pub action: ExpertAction,
+    pub name_cn: String,
+    pub keybind: Option<String>,
+    pub hotbar_slot_rect: Option<PixelRect>,
+    /// True when `.DAT` is loaded (`dat_snapshot.is_some()`) and this skill is not found on any current-job hotbar.
+    pub missing_from_hotbar: bool,
+    pub reason_tag: String,
+    pub win_prob: f32,
+    pub expected_quality: u32,
+    pub completion_prob: f32,
+    pub delta_cp: i32,
+    pub delta_durability: i32,
+    pub expected_remaining_steps: Option<f32>,
+}
+
+/// Terminal crafting outcome captured directly while the synthesis window is open.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveTerminalOutcome {
+    pub completed: bool,
+    pub reached_goal: bool,
+    pub pure_completion: bool,
+    pub win_prob: f32,
+}
+
+impl LiveTerminalOutcome {
+    pub fn from_state(state: &ExpertState, spec: &ExpertRecipeSpec) -> Option<Self> {
+        let win_prob = terminal_winrate(state, spec)?;
+        let completed = state.is_completed(spec);
+        let tiers = spec.effective_quality_tiers();
+        let weights = spec.effective_utility_weights();
+        let goal_q = weights.effective_max_quality_goal(spec, tiers);
+        let pure_completion = goal_q == 0;
+        let reached_goal = completed && (pure_completion || state.quality >= goal_q);
+        Some(Self {
+            completed,
+            reached_goal,
+            pure_completion,
+            win_prob,
+        })
+    }
+
+    pub fn chart_action_label(self) -> &'static str {
+        if !self.completed {
+            "制作失败（炸炉）"
+        } else if self.pure_completion {
+            "制作完成（已完工）"
+        } else if self.reached_goal {
+            "制作完成（满品）"
+        } else {
+            "制作完成（已完工）"
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveCraftView {
+    pub monitoring: bool,
+    pub window_connected: bool,
+    pub window_status_text: String,
+    pub frame_size: Option<(u32, u32)>,
+    pub buffer_to_game_scale: f32,
+    pub capture_ms: Option<f32>,
+    pub capture_backend_label: String,
+    pub is_crafting: bool,
+    pub is_settling: bool,
+    pub settling_detail: Option<String>,
+    pub terminal_outcome: Option<LiveTerminalOutcome>,
+    pub in_deterministic_kill_zone: bool,
+    pub engine_badge: String,
+    pub recipe_id: Option<u32>,
+    pub item_icon_id: Option<u32>,
+    pub recipe_name: String,
+    pub recipe_category: RecipeCategory,
+    pub cosmic_steady_hand_charges: u8,
+    pub step: u16,
+    pub condition: CraftCondition,
+    pub progress: ValuePair,
+    pub quality: ValuePair,
+    pub target_quality: u32,
+    pub durability: ValuePair,
+    pub cp: ValuePair,
+    pub active_buffs: Vec<String>,
+    pub splendorous_auto_detected: bool,
+    pub solve_elapsed_ms: f32,
+    pub solve_elapsed_us: u64,
+    pub simulations: u64,
+    pub effective_speed_u: Option<f32>,
+    pub auto_stance_label: Option<String>,
+    pub expected_remaining_steps: Option<f32>,
+    pub recommendations: Vec<RecommendationView>,
+    pub low_winrate_warning: Option<String>,
+    pub last_error: Option<String>,
+    pub synthesis_window_rect: Option<PixelRect>,
+    pub synthesis_rois: SynthesisWindowRois,
+}
+
+impl LiveCraftView {
+    /// Clean real idle state (zero hardcoded waterway demo values).
+    pub fn idle(backend_label: &str, max_cp: u32) -> Self {
+        Self {
+            monitoring: false,
+            window_connected: false,
+            window_status_text: "监控已暂停，点击「开始监控」自动连接 FF14 窗口".to_string(),
+            frame_size: None,
+            buffer_to_game_scale: 1.0,
+            capture_ms: None,
+            capture_backend_label: backend_label.to_string(),
+            is_crafting: false,
+            is_settling: false,
+            settling_detail: None,
+            terminal_outcome: None,
+            in_deterministic_kill_zone: false,
+            engine_badge: "RL-SH".to_string(),
+            recipe_id: None,
+            item_icon_id: None,
+            recipe_name: String::new(),
+            recipe_category: RecipeCategory::NormalHq,
+            cosmic_steady_hand_charges: 0,
+            step: 0,
+            condition: CraftCondition::Normal,
+            progress: ValuePair { current: 0, max: 0 },
+            quality: ValuePair { current: 0, max: 0 },
+            target_quality: 0,
+            durability: ValuePair { current: 0, max: 0 },
+            cp: ValuePair {
+                current: max_cp,
+                max: max_cp,
+            },
+            active_buffs: Vec::new(),
+            splendorous_auto_detected: false,
+            solve_elapsed_ms: 0.0,
+            solve_elapsed_us: 0,
+            simulations: 0,
+            effective_speed_u: None,
+            auto_stance_label: None,
+            expected_remaining_steps: None,
+            recommendations: Vec::new(),
+            low_winrate_warning: None,
+            last_error: None,
+            synthesis_window_rect: None,
+            synthesis_rois: SynthesisWindowRois::default(),
+        }
+    }
+
+    pub fn top1(&self) -> Option<&RecommendationView> {
+        self.recommendations.first()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveModelInfo {
+    pub id: String,
+    pub display_name: String,
+    pub version: String,
+    pub abi_version: u32,
+    pub feature_dim: usize,
+    pub action_dim: usize,
+    pub value_heads: usize,
+    pub hidden_dim: usize,
+    pub num_res_blocks: usize,
+    pub param_count: usize,
+    pub size_bytes: u64,
+    #[allow(dead_code)]
+    pub sha256_verified: bool,
+    pub sha256_short: String,
+    pub loaded_in_memory: bool,
+    #[allow(dead_code)]
+    pub path: Option<PathBuf>,
+    pub capabilities: ModelCapabilities,
+}
+
+impl ActiveModelInfo {
+    pub fn from_entry(entry: &ModelEntry, path: Option<PathBuf>, loaded_in_memory: bool) -> Self {
+        Self {
+            id: entry.id.clone(),
+            display_name: entry.display_name.clone(),
+            version: entry.version.clone(),
+            abi_version: entry.abi_version,
+            feature_dim: entry.arch.feature_dim,
+            action_dim: entry.arch.action_dim,
+            value_heads: entry.arch.value_heads,
+            hidden_dim: entry.arch.hidden_dim,
+            num_res_blocks: entry.arch.num_res_blocks,
+            param_count: entry.arch.param_count,
+            size_bytes: entry.size_bytes,
+            sha256_verified: true,
+            sha256_short: entry.sha256.chars().take(12).collect(),
+            loaded_in_memory,
+            path,
+            capabilities: entry.effective_capabilities(),
+        }
+    }
+
+    pub fn from_installed(inst: &InstalledModel) -> Self {
+        Self {
+            id: inst.id.clone(),
+            display_name: inst.display_name.clone(),
+            version: format!("abi-v{}", inst.abi_version),
+            abi_version: inst.abi_version,
+            feature_dim: inst.metadata.feature_dim,
+            action_dim: inst.metadata.num_actions,
+            value_heads: inst.metadata.num_value_heads,
+            hidden_dim: inst.metadata.hidden_dim,
+            num_res_blocks: inst.metadata.num_res_blocks,
+            param_count: inst.metadata.num_params,
+            size_bytes: inst.size_bytes,
+            sha256_verified: true,
+            sha256_short: inst.sha256.chars().take(12).collect(),
+            loaded_in_memory: true,
+            path: Some(inst.path.clone()),
+            capabilities: inst.capabilities.clone(),
+        }
+    }
+
+    pub fn unloaded_heuristic() -> Self {
+        Self {
+            id: "heuristic-mcts".to_string(),
+            display_name: "启发式 MCTS（未加载 RL 权重）".to_string(),
+            version: "builtin".to_string(),
+            abi_version: 0,
+            feature_dim: 0,
+            action_dim: 35,
+            value_heads: 0,
+            hidden_dim: 0,
+            num_res_blocks: 0,
+            param_count: 0,
+            size_bytes: 0,
+            sha256_verified: false,
+            sha256_short: String::new(),
+            loaded_in_memory: false,
+            path: None,
+            capabilities: ModelCapabilities::from_abi_version(1),
+        }
+    }
+
+    pub fn compact_badge(&self) -> String {
+        if !self.loaded_in_memory || self.abi_version == 0 {
+            "Heuristic · 无权重".to_string()
+        } else {
+            let short_ver = self
+                .id
+                .strip_prefix("craft-rl-")
+                .or_else(|| self.id.strip_prefix("dev-craft-rl-"))
+                .or_else(|| self.id.strip_prefix("dev-"))
+                .unwrap_or(&self.version);
+            format!(
+                "RL-SH · {short_ver} ({}d/{}a)",
+                self.feature_dim, self.action_dim
+            )
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdaterUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        version: String,
+        notes: String,
+        filename: String,
+        size_bytes: u64,
+        source_label: String,
+        archive_url_label: String,
+    },
+    Downloading {
+        version: String,
+        progress: u8,
+        source_label: String,
+    },
+    Staged {
+        version: String,
+        sha256_verified: bool,
+    },
+    ManualOnly {
+        version: String,
+        reason: String,
+    },
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalModelOption {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DatDiagnosticRow {
+    pub action_cn: String,
+    pub hotbar: String,
+    pub keybind: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Navigate(NavPage),
+    SelectLiveSession,
+    ToggleThemeQuick,
+    ToggleMonitoring,
+    ToggleOverlay,
+    SetOverlayPreset(OverlayPresetMode),
+    ToggleOverlayLayer {
+        layer: &'static str,
+        enabled: bool,
+    },
+    SetOverlayOpacity(f32),
+    AdjustRoiOffset {
+        dx: f32,
+        dy: f32,
+    },
+    ResetRoiOffset,
+    SetSpeedAuto(bool),
+    SetSpeedManualU(f32),
+    // Crafter stats manual override & strategy specialist skill toggle
+    EnterManualStatsOverride,
+    ResetManualStatsOverride,
+    UpdateStatCraftsmanship(String),
+    UpdateStatControl(String),
+    UpdateStatMaxCp(String),
+    UpdateStatLevel(String),
+    ToggleSpecialist(bool),
+    ToggleSplendorous(bool),
+    // Chart & History Replay
+    #[allow(dead_code)]
+    SetChartMode(ChartSourceMode),
+    ToggleChartDurability(bool),
+    ToggleChartCp(bool),
+    ClearChart,
+    SelectReplaySession(String),
+    #[allow(dead_code)]
+    RefreshHistoryList,
+    // Models (in Settings)
+    RefreshModelManifest,
+    ActivateModel(String),
+    DownloadModel(String),
+    SetLocalImportPath(String),
+    ImportLocalModel,
+    // Local API (in Settings)
+    ToggleLocalApi(bool),
+    // Settings, Paths, History Storage & Updater
+    SetThemeMode(ThemeMode),
+    SelectCharacter(String),
+    SetConfigDirOverride(String),
+    SetGameDirOverride(String),
+    ApplyDataPaths,
+    SetUpdateChannel(UpdateChannel),
+    SetMirrorPreference(MirrorPreference),
+    CheckForUpdates,
+    StartDownloadUpdate,
+    ApplyStagedUpdate,
+    SetHistoryEnabled(bool),
+    SetHistoryMaxDays(Option<u32>),
+    SetHistoryMaxMb(Option<u32>),
+    ClearHistoryDb,
+    SetTelemetryOptIn(bool),
+    ToggleTelemetryPreview,
+    DismissBanner,
+    // Interactive --sim sandbox controls (only emitted when state.sim_mode == true)
+    SimSelectScene(SimScene),
+    SimStepRecommended,
+    SimNewCraft(SimRecipeKind),
+    SimSetCondition(CraftCondition),
+}
+
+#[derive(Debug, Clone)]
+struct PendingHistorySession {
+    started_at: i64,
+    started_ms: u64,
+    recipe_sig: (Option<u32>, u32, u32, u16),
+    baseline: CraftOpeningBaseline,
+    steps: Vec<HistoryStep>,
+    last_key: Option<HistoryStepKey>,
+}
+
+pub struct AppState {
+    pub page: NavPage,
+    pub config: AppConfig,
+    pub config_path: PathBuf,
+    pub identity: BuildIdentity,
+    pub live: LiveCraftView,
+    pub runtime: LiveCraftRuntime,
+    pub model_store: Arc<ActiveModelStore>,
+    pub active_model: ActiveModelInfo,
+    pub model_manifest: Option<ModelManifest>,
+    pub local_model_paths: HashMap<String, PathBuf>,
+    pub installed_models_meta: HashMap<String, ActiveModelInfo>,
+    pub local_import_input: String,
+    pub model_status_banner: Option<String>,
+    pub model_rev: u64,
+    pub solver_rev: u64,
+    // Real FFXIV .DAT state
+    pub detected_config_dirs: Vec<LocatedPath>,
+    pub detected_game_dirs: Vec<LocatedPath>,
+    pub active_config_dir: Option<PathBuf>,
+    pub characters: Vec<CharacterDir>,
+    pub active_character_id: Option<String>,
+    pub dat_snapshot: Option<FfxivProfileSnapshot>,
+    pub dat_snapshot_rev: u64,
+    pub dat_mapped_skill_count: usize,
+    pub dat_status_summary: String,
+    pub dat_diagnostics: Vec<DatDiagnosticRow>,
+    pub config_dir_input: String,
+    pub game_dir_input: String,
+    // Character stats inputs & feedback
+    pub stats_level_input: String,
+    pub stats_craft_input: String,
+    pub stats_control_input: String,
+    pub stats_cp_input: String,
+    pub stats_sync_status: Option<String>,
+    pub auto_splendorous_jobs: HashSet<DoHJob>,
+    // Live pipeline state & chart/replay
+    pub reset_seq: u64,
+    pub exp_debouncer: ExpJobLevelDebouncer,
+    pub last_chart_step_key: Option<(u16, u32, u32)>,
+    pub chart_mode: ChartSourceMode,
+    pub live_points: Vec<ChartPoint>,
+    pub replay_points: Vec<ChartPoint>,
+    // Local SQLite history (`history.db`) & Replay cache
+    pub history_db: Arc<HistoryDb>,
+    pub history_stats: HistoryStorageStats,
+    pub history_recent: Vec<HistorySessionSummary>,
+    pub selected_replay_id: Option<String>,
+    pub selected_replay_summary: Option<HistorySessionSummary>,
+    pub selected_replay_record: Option<HistorySessionRecord>,
+    pending_history_session: Option<PendingHistorySession>,
+    pending_history_closed_streak: u8,
+    active_history_session_id: Option<String>,
+    active_history_started_ms: Option<u64>,
+    active_history_steps: Vec<HistoryStep>,
+    active_history_last_key: Option<HistoryStepKey>,
+    // Overlay & Local API
+    pub overlay_backend: Box<dyn OverlayBackend>,
+    pub overlay_enabled: bool,
+    pub local_api_server: Option<Arc<LocalApiServer>>,
+    pub local_api_status: String,
+    // Updater & Telemetry
+    pub updater_state: UpdaterUiState,
+    pub last_available_update: Option<UpdateAvailable>,
+    pub telemetry: TelemetryManager,
+    pub telemetry_preview_expanded: bool,
+    pub pending_terminal_events: Arc<Mutex<Vec<LiveCraftTerminalEvent>>>,
+    pub notice_banner: Option<String>,
+    // Async CDN + disk + memory FFXIV item icon cache
+    pub icon_cache: ItemIconCache,
+    // Strictly isolated mode (tests / --render-audit / --render-qa): never touches user XDG dirs
+    pub isolated_mode: bool,
+    // Pure-local interactive UI sandbox mode (`--sim` only; false/None in production)
+    pub sim_mode: bool,
+    pub sim_sandbox: Option<SimSandbox>,
+}
+
+impl AppState {
+    /// Headless-safe real state constructor: loads real `.DAT` and real RL models,
+    /// NEVER populates fake demo crafting data, and does not spawn background OS threads
+    /// until `start_monitoring()` is invoked.
+    pub fn new(updated_from: Option<String>) -> Self {
+        Self::new_internal(updated_from, false, false)
+    }
+
+    /// Headless-safe isolated constructor (used by `--render-audit` / `--render-qa` and unit tests):
+    /// identical to [`Self::new`] except it uses an in-memory SQLite `HistoryDb` and disables
+    /// network telemetry so audit/test runs never touch `~/.local/share/icexiv-craft-helper/history.db`.
+    pub fn new_isolated(updated_from: Option<String>) -> Self {
+        Self::new_internal(updated_from, false, true)
+    }
+
+    fn new_internal(updated_from: Option<String>, sim_mode: bool, isolated_history: bool) -> Self {
+        let isolated_mode = isolated_history || crate::config::is_cargo_test_process();
+        let (config_path, mut config) = if isolated_history && !sim_mode {
+            let iso_cfg = crate::config::test_isolated_root_dir()
+                .join("config")
+                .join("config.json");
+            (iso_cfg, AppConfig::default())
+        } else if sim_mode && isolated_history {
+            let iso_cfg = crate::config::test_isolated_root_dir()
+                .join("sim")
+                .join("config.json");
+            (iso_cfg, AppConfig::default())
+        } else {
+            let cfg_path = AppConfig::default_config_path();
+            let cfg = AppConfig::load_from(&cfg_path);
+            (cfg_path, cfg)
+        };
+        if sim_mode {
+            // Preserve user's theme/model/job preferences read-only, while ensuring the in-memory
+            // active crafter profile meets 7.55 food+syrup endgame stats for waterway expert crafts
+            // (never written back to disk `config.json`).
+            config.manual_stats_override = None;
+            let p = config.active_profile_mut();
+            p.level = p.level.max(100);
+            p.craftsmanship = p.craftsmanship.max(5634);
+            p.control = p.control.max(5629);
+            p.cp = p.cp.max(764);
+            p.manipulation = true;
+        }
+        let identity = current_build_identity();
+
+        let overlay_backend = default_overlay_backend_with_config(app_platform_host_config());
+        overlay_backend.set_target(ffxiv_window_selector());
+        overlay_backend.set_opacity(config.overlay_opacity);
+        overlay_backend.set_layer_mask(config.overlay_layers.to_mask());
+        overlay_backend.set_font_bytes(crate::theme::overlay_cjk_font_bytes());
+
+        let model_store = Arc::new(ActiveModelStore::new());
+        let mut runtime = LiveCraftRuntime::new(Arc::clone(&model_store));
+        let pending_terminal_events: Arc<Mutex<Vec<LiveCraftTerminalEvent>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let terminal_sink = Arc::clone(&pending_terminal_events);
+        runtime.set_craft_ended_callback(move |ev| {
+            if let Ok(mut buf) = terminal_sink.lock() {
+                buf.push(ev);
+            }
+        });
+
+        let history_db = if sim_mode {
+            let db = HistoryDb::open_in_memory().expect("open isolated in-memory sandbox history");
+            populate_sim_history_db(&db);
+            Arc::new(db)
+        } else if isolated_history {
+            Arc::new(HistoryDb::open_in_memory().expect("open isolated in-memory history"))
+        } else {
+            Arc::new(HistoryDb::open_default().unwrap_or_else(|_| {
+                let fallback = std::env::temp_dir().join(format!(
+                    "icexiv-craft-helper-history-{}.db",
+                    std::process::id()
+                ));
+                HistoryDb::open(&fallback).expect("open fallback history.db")
+            }))
+        };
+        if !sim_mode && !isolated_history {
+            let _ = history_db.apply_retention(&config.history_retention_policy(), unix_now_secs());
+        }
+        let history_stats = history_db.storage_stats().unwrap_or_default();
+        let history_recent = history_db.list_recent_sessions(30).unwrap_or_default();
+
+        let telemetry_cfg = TelemetryConfig {
+            opt_in: config.telemetry_opt_in,
+            endpoint_override: config.telemetry_endpoint_override.clone(),
+            disable_network: sim_mode || isolated_history,
+            ..TelemetryConfig::default()
+        };
+        let telemetry = TelemetryManager::new(Arc::clone(&history_db), telemetry_cfg)
+            .unwrap_or_else(|_| {
+                TelemetryManager::new(
+                    Arc::clone(&history_db),
+                    TelemetryConfig {
+                        opt_in: false,
+                        disable_network: sim_mode || isolated_history,
+                        ..TelemetryConfig::default()
+                    },
+                )
+                .expect("fallback default telemetry manager")
+            });
+
+        let eff_prof = config.effective_profile(false);
+        let live = LiveCraftView::idle(runtime.backend_label(), u32::from(eff_prof.cp));
+
+        let mut state = Self {
+            page: NavPage::Live,
+            stats_level_input: eff_prof.level.to_string(),
+            stats_craft_input: eff_prof.craftsmanship.to_string(),
+            stats_control_input: eff_prof.control.to_string(),
+            stats_cp_input: eff_prof.cp.to_string(),
+            stats_sync_status: None,
+            auto_splendorous_jobs: HashSet::new(),
+            config_dir_input: config
+                .ffxiv_config_dir_override
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            game_dir_input: config
+                .ffxiv_game_dir_override
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            config,
+            config_path,
+            identity,
+            live,
+            runtime,
+            model_store,
+            active_model: ActiveModelInfo::unloaded_heuristic(),
+            model_manifest: None,
+            local_model_paths: HashMap::new(),
+            installed_models_meta: HashMap::new(),
+            local_import_input: String::new(),
+            model_status_banner: None,
+            model_rev: 0,
+            solver_rev: 0,
+            detected_config_dirs: Vec::new(),
+            detected_game_dirs: Vec::new(),
+            active_config_dir: None,
+            characters: Vec::new(),
+            active_character_id: None,
+            dat_snapshot: None,
+            dat_snapshot_rev: 0,
+            dat_mapped_skill_count: 0,
+            dat_status_summary: "尚未检测到 FF14 角色配置目录".to_string(),
+            dat_diagnostics: Vec::new(),
+            reset_seq: 0,
+            exp_debouncer: ExpJobLevelDebouncer::default(),
+            last_chart_step_key: None,
+            chart_mode: ChartSourceMode::Live,
+            live_points: Vec::new(),
+            replay_points: Vec::new(),
+            history_db,
+            history_stats,
+            history_recent,
+            selected_replay_id: None,
+            selected_replay_summary: None,
+            selected_replay_record: None,
+            pending_history_session: None,
+            pending_history_closed_streak: 0,
+            active_history_session_id: None,
+            active_history_started_ms: None,
+            active_history_steps: Vec::new(),
+            active_history_last_key: None,
+            overlay_backend,
+            overlay_enabled: false,
+            local_api_server: None,
+            local_api_status: "已关闭（仅 127.0.0.1 回环，需手动开启）".to_string(),
+            updater_state: UpdaterUiState::Idle,
+            last_available_update: None,
+            telemetry,
+            telemetry_preview_expanded: false,
+            pending_terminal_events,
+            notice_banner: updated_from.map(|v| format!("已从 v{v} 原子更新至当前版本")),
+            icon_cache: if isolated_mode {
+                ItemIconCache::with_dir(
+                    crate::config::test_isolated_root_dir()
+                        .join("cache")
+                        .join("icons"),
+                    false,
+                )
+            } else {
+                ItemIconCache::with_dir(default_icon_cache_dir(), true)
+            },
+            isolated_mode,
+            sim_mode,
+            sim_sandbox: sim_mode.then(SimSandbox::new),
+        };
+
+        state.load_local_models_catalog();
+        if sim_mode {
+            state.dat_status_summary = "SIM 沙盒 · 模拟快捷栏已就绪".to_string();
+        } else {
+            state.refresh_data_paths_and_load_dat();
+            if state.config.local_api_enabled {
+                state.start_local_api();
+            }
+        }
+        state
+    }
+
+    /// Interactive pure-local UI debugging sandbox constructor (`--sim`).
+    /// Strictly isolated: reads user config read-only (never writes `config.json`), uses an
+    /// in-memory SQLite history DB pre-populated with 4 realistic sessions, disables all real
+    /// telemetry network uploads, and drives the real `ExpertOnlineSolver` + `ExpertSim`.
+    pub fn new_for_sim(scene: SimScene) -> Self {
+        let mut state = Self::new_internal(None, true, true);
+        state.apply_sim_scene(scene);
+        state
+    }
+
+    /// GUI startup constructor: loads real `.DAT` + models AND starts live FF14 window monitoring
+    /// immediately (showing clean waiting state if game is not yet running, zero fake data).
+    pub fn new_for_gui(updated_from: Option<String>) -> Self {
+        let mut state = Self::new(updated_from);
+        state.start_monitoring();
+        state
+    }
+
+    pub fn palette(&self) -> Palette {
+        Palette::for_dark(self.config.theme_mode.is_dark())
+    }
+
+    pub fn active_profile(&self) -> &CrafterProfile {
+        self.config.active_profile()
+    }
+
+    pub fn is_manual_stats_override(&self) -> bool {
+        self.config.manual_stats_override.is_some()
+    }
+
+    pub fn is_splendorous_auto_detected(&self) -> bool {
+        self.auto_splendorous_jobs
+            .contains(&self.config.selected_job)
+    }
+
+    pub fn effective_profile(&self) -> CrafterProfile {
+        self.config
+            .effective_profile(self.is_splendorous_auto_detected())
+    }
+
+    /// List all locally installed ABI-compatible models for the topbar inline dropdown selector.
+    pub fn local_compatible_models(&self) -> Vec<LocalModelOption> {
+        let mut out: Vec<LocalModelOption> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        if let Some(ref manifest) = self.model_manifest {
+            for entry in manifest.compatible_models_by_released_at_desc() {
+                if !self.local_model_paths.contains_key(&entry.id)
+                    && self.active_model.id != entry.id
+                {
+                    continue;
+                }
+                if seen.insert(entry.id.clone()) {
+                    let info = ActiveModelInfo::from_entry(entry, None, true);
+                    out.push(LocalModelOption {
+                        id: entry.id.clone(),
+                        label: format!("{} · {}", info.compact_badge(), entry.display_name),
+                    });
+                }
+            }
+        }
+
+        let mut extra_ids: Vec<String> = self
+            .local_model_paths
+            .keys()
+            .filter(|id| !seen.contains(*id))
+            .cloned()
+            .collect();
+        extra_ids.sort();
+        for id in extra_ids {
+            if let Some(meta) = self.installed_models_meta.get(&id)
+                && meta.abi_version <= APP_MAX_ABI
+                && seen.insert(id.clone())
+            {
+                out.push(LocalModelOption {
+                    id,
+                    label: format!("{} · {}", meta.compact_badge(), meta.display_name),
+                });
+            }
+        }
+
+        if self.active_model.loaded_in_memory
+            && self.active_model.abi_version > 0
+            && self.active_model.abi_version <= APP_MAX_ABI
+            && seen.insert(self.active_model.id.clone())
+        {
+            out.push(LocalModelOption {
+                id: self.active_model.id.clone(),
+                label: format!(
+                    "{} · {}",
+                    self.active_model.compact_badge(),
+                    self.active_model.display_name
+                ),
+            });
+        }
+        out
+    }
+
+    #[allow(dead_code)]
+    pub fn active_chart_points(&self) -> &[ChartPoint] {
+        match self.chart_mode {
+            ChartSourceMode::Live => &self.live_points,
+            ChartSourceMode::Replay => &self.replay_points,
+        }
+    }
+
+    pub fn effective_speed_u(&self) -> f32 {
+        if self.config.speed_auto {
+            self.live.effective_speed_u.unwrap_or_else(|| {
+                let win_prob = self
+                    .live
+                    .top1()
+                    .map(|r| r.win_prob)
+                    .or_else(|| self.live.terminal_outcome.map(|t| t.win_prob))
+                    .unwrap_or(0.90);
+                compute_auto_speed_pref(win_prob)
+            })
+        } else {
+            self.config.speed_manual_u.clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn stance_label(&self) -> String {
+        if self.config.speed_auto
+            && let Some(ref lbl) = self.live.auto_stance_label
+            && !lbl.is_empty()
+        {
+            return lbl.clone();
+        }
+        let u = self.effective_speed_u();
+        if self.config.speed_auto {
+            if u < 0.20 {
+                "自动·求稳".to_string()
+            } else if u < 0.65 {
+                "自动·均衡".to_string()
+            } else {
+                "自动·提速".to_string()
+            }
+        } else if u < 0.25 {
+            "手动·求稳".to_string()
+        } else if u < 0.70 {
+            "手动·均衡".to_string()
+        } else {
+            "手动·极速".to_string()
+        }
+    }
+
+    pub fn current_lambda_pct_per_step(&self) -> f32 {
+        speed_pref_to_lambda(self.effective_speed_u()) * 100.0
+    }
+
+    pub fn overlay_status(&self) -> OverlayHostStatus {
+        self.overlay_backend.status()
+    }
+
+    fn persist_config(&self) {
+        if self.sim_mode {
+            return;
+        }
+        let _ = self.config.save_to(&self.config_path);
+    }
+
+    fn sync_stats_inputs_from_profile(&mut self) {
+        let p = self.effective_profile();
+        self.stats_level_input = p.level.to_string();
+        self.stats_craft_input = p.craftsmanship.to_string();
+        self.stats_control_input = p.control.to_string();
+        self.stats_cp_input = p.cp.to_string();
+    }
+
+    fn ensure_manual_override_mut(&mut self) -> &mut ManualStatsOverride {
+        if self.config.manual_stats_override.is_none() {
+            let eff = self.effective_profile();
+            self.config.manual_stats_override = Some(ManualStatsOverride {
+                level: eff.level.clamp(1, 100),
+                craftsmanship: eff.craftsmanship,
+                control: eff.control,
+                cp: eff.cp,
+                splendorous_good_bonus: eff.splendorous_good_bonus,
+            });
+        }
+        self.config
+            .manual_stats_override
+            .as_mut()
+            .expect("manual_stats_override initialized")
+    }
+
+    fn build_worker_config(&self) -> SharedWorkerConfig {
+        SharedWorkerConfig {
+            job: self.config.selected_job,
+            profile: self.effective_profile(),
+            pinned_spec: None,
+            speed_preference: self.config.speed_mode(),
+            calibration: self.config.roi_calibration,
+            snapshot: self.dat_snapshot.clone(),
+            snapshot_rev: self.dat_snapshot_rev,
+            model_rev: self.model_rev,
+            solver_rev: self.solver_rev,
+            reset_seq: self.reset_seq,
+            local_api: self.local_api_server.clone(),
+        }
+    }
+
+    fn push_worker_config(&self) {
+        self.runtime.sync_config(self.build_worker_config());
+    }
+
+    /// Start background read-only FF14 window monitoring & real-time solver thread.
+    pub fn start_monitoring(&mut self) {
+        if self.sim_mode {
+            self.live.monitoring = true;
+            return;
+        }
+        self.live.monitoring = true;
+        self.live.last_error = None;
+        self.live.window_status_text = "正在连接 FF14 游戏窗口…".to_string();
+        let cfg = self.build_worker_config();
+        self.runtime.start_worker(cfg);
+        self.sync_local_api_health_and_bindings();
+    }
+
+    /// Stop background monitoring thread cleanly.
+    pub fn stop_monitoring(&mut self) {
+        if self.sim_mode {
+            self.live.monitoring = false;
+            return;
+        }
+        self.runtime.stop_worker();
+        self.live.monitoring = false;
+        self.live.window_connected = false;
+        self.live.is_crafting = false;
+        self.live.is_settling = false;
+        self.live.settling_detail = None;
+        self.live.terminal_outcome = None;
+        self.live.recommendations.clear();
+        self.pending_history_session = None;
+        self.pending_history_closed_streak = 0;
+        self.live.window_status_text = "监控已暂停，点击「开始监控」恢复实机识别".to_string();
+        self.overlay_backend.set_target_foreground(true);
+        self.sync_live_overlay_if_enabled();
+        self.sync_local_api_health_and_bindings();
+    }
+
+    /// Poll background item icon loads and request repaint whenever a new icon decodes.
+    pub fn poll_icon_updates(&mut self, ctx: &egui::Context) {
+        if self.icon_cache.poll() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Collect visible recipe item icon IDs (active live craft + recent history + selected replay)
+    /// and synchronously prefetch them from disk cache / CDN for headless QA screenshots.
+    pub fn prefetch_visible_icons_blocking(&mut self, timeout: Duration) {
+        let mut ids: Vec<u32> = Vec::new();
+        if let Some(id) = self
+            .live
+            .item_icon_id
+            .or_else(|| resolve_recipe_icon_id(self.live.recipe_id, &self.live.recipe_name))
+        {
+            ids.push(id);
+        }
+        if let Some(ref rec) = self.selected_replay_record
+            && let Some(id) = resolve_recipe_icon_id(rec.recipe_id, &rec.recipe_name)
+        {
+            ids.push(id);
+        }
+        for row in self.history_recent.iter().take(12) {
+            if let Some(id) = resolve_recipe_icon_id(row.recipe_id, &row.recipe_name) {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        self.icon_cache.prefetch_blocking(&ids, timeout);
+    }
+
+    /// Poll background worker updates, `_Exp` auto job/level switching, and telemetry callbacks.
+    /// Must be called from `eframe::App::update`.
+    pub fn poll_live_updates(&mut self, ctx: &egui::Context) {
+        if self.sim_mode {
+            return;
+        }
+        let updates = self.runtime.drain_updates();
+        for upd in updates {
+            match upd {
+                RuntimeUpdate::WindowStatus {
+                    connected,
+                    backend,
+                    window_size,
+                    detail,
+                } => {
+                    self.live.window_connected = connected;
+                    self.live.capture_backend_label = backend;
+                    if let Some(sz) = window_size {
+                        self.live.frame_size = Some(sz);
+                        self.overlay_backend.set_frame_size_hint(Some(sz));
+                    }
+                    self.live.window_status_text = detail;
+                    if !connected {
+                        self.live.is_crafting = false;
+                        self.live.is_settling = false;
+                        self.live.terminal_outcome = None;
+                        self.live.recommendations.clear();
+                        self.sync_live_overlay_if_enabled();
+                    }
+                }
+                RuntimeUpdate::PendingSolve { step } => {
+                    self.live.is_settling = true;
+                    self.live.settling_detail = Some(format!("正在求解工次 #{step}…"));
+                    self.sync_live_overlay_if_enabled();
+                }
+                RuntimeUpdate::AutoSyncedCharacterStats { job, stats } => {
+                    self.apply_auto_synced_character_stats(job, stats);
+                }
+                RuntimeUpdate::Sampled(payload) => {
+                    self.apply_runtime_sample(*payload);
+                }
+                RuntimeUpdate::Error(err) => {
+                    self.live.last_error = Some(err);
+                }
+            }
+        }
+
+        let _ = self.poll_runtime_events();
+
+        if self.live.monitoring && self.runtime.is_running() {
+            let hidden = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+            let interval_ms = if hidden || !self.live.is_crafting {
+                250
+            } else {
+                60
+            };
+            ctx.request_repaint_after(Duration::from_millis(interval_ms));
+        }
+    }
+
+    /// Apply 2-frame debounced background Character (`C`) OCR stats to the target job's
+    /// independent auto-synced profile slot (never overwrites an active manual override).
+    pub fn apply_auto_synced_character_stats(
+        &mut self,
+        job: DoHJob,
+        res: crate::runtime::CharacterStatsSyncResult,
+    ) {
+        let prof = self.config.crafter_profiles.get_mut(job);
+        let changed = prof.craftsmanship != res.craftsmanship
+            || prof.control != res.control
+            || prof.cp != res.max_cp;
+        prof.craftsmanship = res.craftsmanship;
+        prof.control = res.control;
+        prof.cp = res.max_cp;
+        let lv = prof.level;
+
+        self.stats_sync_status = Some(format!(
+            "已自动同步 {} Lv.{lv}：作业 {} / 加工 {} / CP {}",
+            job.full_name_cn(),
+            res.craftsmanship,
+            res.control,
+            res.max_cp,
+        ));
+
+        if !self.is_manual_stats_override() {
+            if self.config.selected_job == job {
+                self.sync_stats_inputs_from_profile();
+                self.live.cp.max = u32::from(res.max_cp);
+            }
+            if changed {
+                self.solver_rev = self.solver_rev.wrapping_add(1);
+                self.push_worker_config();
+            }
+        }
+        if changed {
+            self.persist_config();
+        }
+    }
+
+    /// Re-resolve keycaps and missing-from-hotbar flags for active recommendations after `.DAT` / job updates.
+    pub fn refresh_recommendation_keybinds(&mut self) {
+        let dat_loaded = self.dat_snapshot.is_some();
+        let frame_size = self.live.frame_size.unwrap_or_else(|| {
+            self.dat_snapshot
+                .as_ref()
+                .map(|s| (s.cfg.screen_width.max(640), s.cfg.screen_height.max(480)))
+                .unwrap_or((1920, 1080))
+        });
+        let dispatch_table = self.dat_snapshot.as_ref().map(|snap| {
+            SkillDispatchTable::build_with_scale(
+                self.config.selected_job,
+                snap,
+                frame_size,
+                self.config.roi_calibration,
+                self.live.buffer_to_game_scale,
+            )
+        });
+        for rec in &mut self.live.recommendations {
+            let (kb, rect) = resolve_action_keybind_and_rect(rec.action, dispatch_table.as_ref());
+            rec.missing_from_hotbar = dat_loaded && kb.is_none();
+            rec.keybind = kb;
+            rec.hotbar_slot_rect = rect;
+        }
+    }
+
+    /// Apply a single real/test `RuntimeSamplePayload` to UI state, Overlay, Local API, and Telemetry.
+    pub fn apply_runtime_sample(&mut self, payload: RuntimeSamplePayload) {
+        self.live.window_connected = true;
+        self.live.capture_backend_label = payload.backend_name.clone();
+        self.live.capture_ms = Some(payload.capture_ms);
+        self.live.frame_size = Some(payload.frame_size);
+        self.live.buffer_to_game_scale = payload.buffer_to_game_scale;
+        self.live.last_error = None;
+        self.live.synthesis_window_rect = payload.synthesis_window_rect;
+        self.live.synthesis_rois = payload.synthesis_rois;
+        self.overlay_backend
+            .set_frame_size_hint(Some(payload.frame_size));
+        self.overlay_backend
+            .set_target_foreground(payload.target_is_foreground);
+
+        // Hot-reload `.DAT` snapshot back to UI if background thread detected mtime change.
+        if payload.dat_reloaded
+            && let Some(reloaded) = payload.reloaded_snapshot
+        {
+            self.dat_snapshot = Some(reloaded);
+            self.rebuild_dat_diagnostics();
+        }
+
+        // 2-frame debounced `_Exp` job & level auto-switching (never overwrites manual override).
+        if let Some((detected_job, detected_level)) = self.exp_debouncer.observe(&payload.exp_bar) {
+            let mut changed = false;
+            if self.config.selected_job != detected_job {
+                self.config.selected_job = detected_job;
+                changed = true;
+            }
+            if let Some(lv) = detected_level {
+                let prof = self.config.active_profile_mut();
+                if prof.level != lv {
+                    prof.level = lv;
+                    changed = true;
+                }
+            }
+            if changed {
+                if !self.is_manual_stats_override() {
+                    self.sync_stats_inputs_from_profile();
+                }
+                self.rebuild_dat_diagnostics();
+                self.persist_config();
+                self.push_worker_config();
+            }
+        }
+
+        // Propagate tracker's first Good-orb 1.75x auto-detection signal to AppState & future solves.
+        if payload.splendorous_good_detected {
+            let newly_detected = self.auto_splendorous_jobs.insert(self.config.selected_job);
+            self.live.splendorous_auto_detected = true;
+            if newly_detected && !self.is_manual_stats_override() {
+                self.push_worker_config();
+            }
+        } else {
+            self.live.splendorous_auto_detected = self.is_splendorous_auto_detected();
+        }
+
+        if !payload.observation.window_open {
+            if let Some((outcome, final_st)) = payload.finished_session {
+                if matches!(
+                    outcome,
+                    CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
+                ) {
+                    let fallback_win = Some(if outcome == CraftSessionOutcome::Completed {
+                        100.0
+                    } else {
+                        0.0
+                    });
+                    let pt = build_chart_point(&final_st, &payload.spec, None, None, fallback_win);
+                    upsert_chart_point(&mut self.live_points, pt);
+                }
+                self.finalize_active_history_session(
+                    outcome,
+                    &final_st,
+                    &payload.spec,
+                    payload.physics_residual_ok,
+                    payload.inferred_action,
+                );
+                self.pending_history_closed_streak = 0;
+            } else if let Some(ev) = payload.terminal_event {
+                self.runtime.emit_terminal_event(ev);
+                self.pending_history_closed_streak = 0;
+            } else if self.active_history_session_id.is_none() {
+                self.pending_history_closed_streak =
+                    self.pending_history_closed_streak.saturating_add(1);
+                if self.pending_history_closed_streak >= CLOSED_WINDOW_CLEAR_STREAK {
+                    self.pending_history_session = None;
+                }
+            }
+            self.live.is_crafting = false;
+            self.live.is_settling = false;
+            self.live.settling_detail = None;
+            self.live.terminal_outcome = None;
+            self.live.in_deterministic_kill_zone = false;
+            self.live.expected_remaining_steps = None;
+            self.live.recommendations.clear();
+            self.live.low_winrate_warning = None;
+            self.live.window_status_text = format!(
+                "已连接 FF14（{}×{} · {:.1}ms）· 等待进入制作界面…",
+                payload.frame_size.0, payload.frame_size.1, payload.capture_ms
+            );
+            self.last_chart_step_key = None;
+            self.sync_live_overlay_if_enabled();
+            return;
+        }
+
+        // Crafting window is open! Populate live state from real observation + tracker + solver.
+        self.pending_history_closed_streak = 0;
+        let st = payload.tracked_state;
+        let spec = &payload.spec;
+        self.live.is_crafting = true;
+        self.live.is_settling = payload.casting_transition.is_casting_transition;
+        self.live.settling_detail = payload.casting_transition.badge_detail.clone();
+        self.live.terminal_outcome = LiveTerminalOutcome::from_state(&st, spec);
+        self.live.window_status_text = format!(
+            "已连接 FF14（{}×{} · {:.1}ms）",
+            payload.frame_size.0, payload.frame_size.1, payload.capture_ms
+        );
+        self.live.recipe_id = spec.recipe_id;
+        self.live.item_icon_id = resolve_recipe_icon_id(spec.recipe_id, &spec.name_cn);
+        self.live.recipe_name = spec.name_cn.clone();
+        self.live.recipe_category = if spec.stellar_steady_hand_charges > 0 {
+            RecipeCategory::Cosmic
+        } else if spec.is_expert {
+            RecipeCategory::Expert
+        } else if spec.target_quality.is_some() || spec.quality_tiers[0] > 0 {
+            RecipeCategory::Collectable
+        } else {
+            RecipeCategory::NormalHq
+        };
+        self.live.cosmic_steady_hand_charges = st.steady_hand_charges;
+        self.live.step = st.step;
+        self.live.condition = st.condition;
+        self.live.progress = ValuePair {
+            current: st.progress,
+            max: spec.max_progress,
+        };
+        self.live.quality = ValuePair {
+            current: st.quality,
+            max: spec.max_quality,
+        };
+        self.live.target_quality = spec.target_quality.unwrap_or(spec.max_quality);
+        self.live.durability = ValuePair {
+            current: u32::from(st.durability),
+            max: u32::from(spec.max_durability),
+        };
+        self.live.cp = ValuePair {
+            current: u32::from(st.cp),
+            max: u32::from(spec.max_cp),
+        };
+        self.live.active_buffs = st.buffs.active_capsules();
+
+        // Build real SkillDispatchTable for keycaps + Overlay hotbar highlight rects.
+        let dat_loaded = self.dat_snapshot.is_some();
+        let dispatch_table = self.dat_snapshot.as_ref().map(|snap| {
+            SkillDispatchTable::build(
+                self.config.selected_job,
+                snap,
+                payload.frame_size,
+                self.config.roi_calibration,
+            )
+        });
+        if let Some(ref out) = payload.solve_output {
+            self.live.in_deterministic_kill_zone = out.in_deterministic_kill_zone;
+            self.live.engine_badge = out.engine_used.short_badge().to_string();
+            self.live.solve_elapsed_us = out.elapsed_us;
+            self.live.solve_elapsed_ms = if out.elapsed_us > 0 {
+                out.elapsed_us as f32 / 1000.0
+            } else {
+                out.elapsed_ms as f32
+            };
+            self.live.simulations = out.simulations;
+            self.live.effective_speed_u = Some(out.effective_speed_pref);
+            self.live.auto_stance_label =
+                (!out.auto_stance_label.is_empty()).then(|| out.auto_stance_label.clone());
+            self.live.expected_remaining_steps = out.expected_remaining_steps;
+
+            self.live.recommendations = out
+                .recommendations
+                .iter()
+                .take(3)
+                .map(|r| {
+                    let (kb, rect) =
+                        resolve_action_keybind_and_rect(r.action, dispatch_table.as_ref());
+                    let missing_from_hotbar = dat_loaded && kb.is_none();
+                    RecommendationView {
+                        action: r.action,
+                        name_cn: r.name_cn.clone(),
+                        keybind: kb,
+                        hotbar_slot_rect: rect,
+                        missing_from_hotbar,
+                        reason_tag: r.strategy_tag.clone(),
+                        win_prob: r.max_quality_prob,
+                        expected_quality: r.expected_quality,
+                        completion_prob: r.completion_prob,
+                        delta_cp: r.delta_cp,
+                        delta_durability: r.delta_durability,
+                        expected_remaining_steps: r.expected_remaining_steps,
+                    }
+                })
+                .collect();
+
+            let top1_p_full = out
+                .recommendations
+                .first()
+                .map(|r| r.max_quality_prob.max(out.win_prob))
+                .unwrap_or(out.win_prob);
+            let top1_comp = out
+                .recommendations
+                .first()
+                .map(|r| r.completion_prob)
+                .unwrap_or(out.predicted_completion_prob);
+            self.live.low_winrate_warning = evaluate_low_winrate_alert(
+                st.step,
+                spec.max_quality > 0,
+                out.in_deterministic_kill_zone,
+                top1_p_full,
+                top1_comp,
+            )
+            .map(|a| a.message);
+        } else {
+            self.live.recommendations.clear();
+            self.live.low_winrate_warning = None;
+            self.live.in_deterministic_kill_zone = false;
+            self.live.expected_remaining_steps = None;
+        }
+
+        // Update live Go-style telemetry chart curve (reset on new craft step <= 1).
+        if st.step <= 1
+            && self
+                .live_points
+                .last()
+                .is_some_and(|last| last.step > 1 || last.progress_pct > 1.0)
+        {
+            self.live_points.clear();
+            self.last_chart_step_key = None;
+        }
+        let step_key = (st.step, st.progress, st.quality);
+        if !self.live.is_settling && self.last_chart_step_key != Some(step_key) {
+            self.last_chart_step_key = Some(step_key);
+            let top1_win = self
+                .live
+                .top1()
+                .map(|r| r.win_prob)
+                .or_else(|| payload.solve_output.as_ref().map(|o| o.win_prob));
+            let top1_act = self.live.top1().map(|r| r.name_cn.as_str());
+            let fallback_win = self.live_points.last().map(|p| p.winrate_pct);
+            let pt = build_chart_point(&st, spec, top1_win, top1_act, fallback_win);
+            upsert_chart_point(&mut self.live_points, pt);
+        }
+
+        // Crash-safe local SQLite recording (`history.db`, WAL):
+        // open row on first step, persist `trace_gz` on every step, finalize on terminal frame.
+        if !self.live.is_settling {
+            self.record_live_history_step(
+                &st,
+                spec,
+                payload.solve_output.as_ref(),
+                payload.physics_residual_ok,
+                payload.inferred_action,
+            );
+            if let Some((outcome, final_st)) = payload.finished_session {
+                self.finalize_active_history_session(
+                    outcome,
+                    &final_st,
+                    spec,
+                    payload.physics_residual_ok,
+                    payload.inferred_action,
+                );
+            }
+        }
+
+        self.sync_live_overlay_if_enabled();
+    }
+
+    /// Re-scan FFXIV directories via `FfxivDataLocator` and load the real `FfxivProfileSnapshot`.
+    pub fn refresh_data_paths_and_load_dat(&mut self) {
+        let locator = default_data_locator();
+        self.detected_config_dirs =
+            locator.locate_config_dirs(self.config.ffxiv_config_dir_override.as_deref());
+        self.detected_game_dirs =
+            locator.locate_game_installs(self.config.ffxiv_game_dir_override.as_deref());
+
+        let Some(best_dir) = self.detected_config_dirs.first().map(|lp| lp.path.clone()) else {
+            self.active_config_dir = None;
+            self.characters.clear();
+            self.active_character_id = None;
+            self.dat_snapshot = None;
+            self.dat_mapped_skill_count = 0;
+            self.dat_diagnostics.clear();
+            self.dat_status_summary =
+                "未自动检测到 FFXIV_CHR* 目录（可在下方手动指定）".to_string();
+            self.dat_snapshot_rev = self.dat_snapshot_rev.wrapping_add(1);
+            self.push_worker_config();
+            return;
+        };
+
+        self.active_config_dir = Some(best_dir.clone());
+        match discover_characters(&best_dir) {
+            Ok(chars) => {
+                self.characters = chars;
+                let chosen = self
+                    .config
+                    .selected_character_id
+                    .as_deref()
+                    .and_then(|pref| {
+                        self.characters
+                            .iter()
+                            .find(|c| c.id == pref)
+                            .map(|c| c.id.clone())
+                    })
+                    .or_else(|| self.characters.first().map(|c| c.id.clone()));
+                if let Some(char_id) = chosen {
+                    let _ = self.load_dat_snapshot(&best_dir, &char_id);
+                } else {
+                    self.dat_snapshot = None;
+                    self.dat_diagnostics.clear();
+                    self.dat_mapped_skill_count = 0;
+                    self.dat_status_summary = "配置目录下未找到 FFXIV_CHR* 角色目录".to_string();
+                }
+            }
+            Err(e) => {
+                self.characters.clear();
+                self.dat_snapshot = None;
+                self.dat_diagnostics.clear();
+                self.dat_mapped_skill_count = 0;
+                self.dat_status_summary = format!("扫描角色目录失败: {e}");
+            }
+        }
+    }
+
+    pub fn load_dat_snapshot(&mut self, dir: &Path, char_id: &str) -> Result<(), String> {
+        let snap = FfxivProfileSnapshot::load(dir, char_id).map_err(|e| e.to_string())?;
+        self.active_character_id = Some(char_id.to_string());
+        self.config.selected_character_id = Some(char_id.to_string());
+        self.dat_snapshot = Some(snap);
+        self.dat_snapshot_rev = self.dat_snapshot_rev.wrapping_add(1);
+        self.rebuild_dat_diagnostics();
+        self.refresh_recommendation_keybinds();
+        self.push_worker_config();
+        self.sync_local_api_health_and_bindings();
+        Ok(())
+    }
+
+    pub fn rebuild_dat_diagnostics(&mut self) {
+        let Some(ref snap) = self.dat_snapshot else {
+            self.dat_diagnostics.clear();
+            self.dat_mapped_skill_count = 0;
+            return;
+        };
+        let frame_size = self.live.frame_size.unwrap_or((
+            snap.cfg.screen_width.max(640),
+            snap.cfg.screen_height.max(480),
+        ));
+        let job = self.config.selected_job;
+        let table = SkillDispatchTable::build_with_scale(
+            job,
+            snap,
+            frame_size,
+            self.config.roi_calibration,
+            self.live.buffer_to_game_scale,
+        );
+        let mapped_count = ExpertAction::ALL
+            .iter()
+            .filter(|a| table.get(**a).is_available())
+            .count();
+        self.dat_mapped_skill_count = mapped_count;
+
+        let char_short = self.active_character_id.as_deref().unwrap_or("FFXIV_CHR");
+        self.dat_status_summary = format!(
+            "已加载 {char_short} · {} 已映射 {mapped_count} 技能 · {}×{}",
+            job.full_name_cn(),
+            snap.cfg.screen_width,
+            snap.cfg.screen_height
+        );
+
+        let mut rows = Vec::new();
+        for act in [
+            ExpertAction::MuscleMemory,
+            ExpertAction::Veneration,
+            ExpertAction::Innovation,
+            ExpertAction::Manipulation,
+            ExpertAction::ImmaculateMend,
+            ExpertAction::PreparatoryTouch,
+            ExpertAction::PrudentTouch,
+            ExpertAction::ByregotsBlessing,
+        ] {
+            let (hb, kb, st) = match table.get(act) {
+                ActionDispatch::Keybind {
+                    shortcut,
+                    bar,
+                    slot,
+                    ..
+                } => (
+                    format!("HB{}:{}", bar + 1, slot + 1),
+                    shortcut.to_string(),
+                    "已绑定".to_string(),
+                ),
+                ActionDispatch::HotbarClick { bar, slot, .. } => (
+                    format!("HB{}:{}", bar + 1, slot + 1),
+                    "无键位".to_string(),
+                    "仅热键栏".to_string(),
+                ),
+                ActionDispatch::Missing => ("—".to_string(), "—".to_string(), "未放置".to_string()),
+            };
+            rows.push(DatDiagnosticRow {
+                action_cn: act.name_cn().to_string(),
+                hotbar: hb,
+                keybind: kb,
+                status: st,
+            });
+        }
+        self.dat_diagnostics = rows;
+    }
+
+    pub fn load_local_models_catalog(&mut self) {
+        let Ok(mgr) = self.build_model_manager() else {
+            return;
+        };
+        let discovered = mgr.discover_local_dev_models();
+        for inst in &discovered {
+            self.local_model_paths
+                .insert(inst.id.clone(), inst.path.clone());
+            self.installed_models_meta
+                .insert(inst.id.clone(), ActiveModelInfo::from_installed(inst));
+        }
+
+        if let Some(manifest) = mgr.load_local_dev_manifest() {
+            for entry in &manifest.models {
+                if let Some(local_path) = mgr.resolve_local_file_for_entry(entry) {
+                    self.local_model_paths.insert(entry.id.clone(), local_path);
+                }
+            }
+            let target_id = self
+                .config
+                .active_model_id
+                .clone()
+                .unwrap_or_else(|| manifest.default_model_id.clone());
+            if let Some(entry) = manifest
+                .find_model(&target_id)
+                .filter(|m| m.compatibility().is_compatible())
+                .or_else(|| manifest.default_compatible_model())
+            {
+                let local_path = self.local_model_paths.get(&entry.id).cloned();
+                let mut loaded_ok = false;
+                if let Some(ref p) = local_path
+                    && let Ok(inst) = mgr.import_local_file(p)
+                    && self.model_store.hot_swap_installed(&inst).is_ok()
+                {
+                    loaded_ok = true;
+                    self.model_rev = self.model_rev.wrapping_add(1);
+                }
+                self.active_model = ActiveModelInfo::from_entry(entry, local_path, loaded_ok);
+            }
+            self.model_manifest = Some(manifest);
+        } else if let Some(first) = discovered.first()
+            && self.model_store.hot_swap_installed(first).is_ok()
+        {
+            self.active_model = ActiveModelInfo::from_installed(first);
+            self.model_rev = self.model_rev.wrapping_add(1);
+        }
+        self.live.engine_badge =
+            ExpertSolverEngine::default_for_weights(self.model_store.current().is_some())
+                .short_badge()
+                .to_string();
+    }
+
+    pub fn build_overlay_hud_snapshot(&self) -> ExpertHudSnapshot {
+        let recs: Vec<ExpertHudRecommendation> = self
+            .live
+            .recommendations
+            .iter()
+            .map(|r| ExpertHudRecommendation {
+                action: r.action,
+                name_cn: r.name_cn.clone(),
+                shortcut_label: r.keybind.clone(),
+                hotbar_slot_rect: if self.config.overlay_layers.hotbar_highlight {
+                    r.hotbar_slot_rect
+                } else {
+                    None
+                },
+                expected_quality: r.expected_quality,
+                max_quality_prob: r.win_prob,
+                completion_prob: r.completion_prob,
+                delta_cp: r.delta_cp,
+                delta_durability: r.delta_durability,
+                strategy_tag: r.reason_tag.clone(),
+            })
+            .collect();
+
+        let progress_series: Vec<f32> = self
+            .live_points
+            .iter()
+            .map(|p| p.progress_pct / 100.0)
+            .collect();
+        let quality_series: Vec<f32> = self
+            .live_points
+            .iter()
+            .map(|p| p.quality_pct / 100.0)
+            .collect();
+        let winrate_series: Vec<f32> = self
+            .live_points
+            .iter()
+            .map(|p| p.winrate_pct / 100.0)
+            .collect();
+
+        let recipe_source_tag = if self.live.is_crafting {
+            Some(format!("自动识别 · {}", self.live.recipe_category.label()))
+        } else {
+            None
+        };
+
+        ExpertHudSnapshot {
+            recipe_name: if self.live.is_crafting {
+                self.live.recipe_name.clone()
+            } else {
+                "等待制作".to_string()
+            },
+            recipe_source_tag,
+            target_quality: (self.live.target_quality > 0).then_some(self.live.target_quality),
+            warning_banner: self.live.low_winrate_warning.clone(),
+            info_hint: (!self.live.is_crafting).then(|| self.live.window_status_text.clone()),
+            is_casting_transition: self.live.is_settling,
+            is_pending_solve: self.live.is_settling,
+            casting_transition_badge: self.live.settling_detail.clone(),
+            job: self.config.selected_job,
+            is_crafting: self.live.is_crafting,
+            capture_latency_ms: self.live.capture_ms,
+            step: self.live.is_crafting.then_some(self.live.step),
+            durability: self.live.is_crafting.then_some(self.live.durability),
+            progress: self.live.is_crafting.then_some(self.live.progress),
+            quality: self.live.is_crafting.then_some(self.live.quality),
+            cp: self.live.is_crafting.then_some(self.live.cp),
+            condition: self.live.is_crafting.then_some(self.live.condition),
+            buff_capsules: self.live.active_buffs.clone(),
+            recommendations: if self.live.is_settling {
+                Vec::new()
+            } else {
+                recs
+            },
+            simulations: self.live.simulations,
+            solve_elapsed_ms: self.live.solve_elapsed_ms.round() as u64,
+            solve_elapsed_us: self.live.solve_elapsed_us,
+            engine_badge: Some(self.live.engine_badge.clone()),
+            stance_badge: self
+                .active_model
+                .capabilities
+                .supports_step_penalty_slider()
+                .then(|| self.stance_label()),
+            expected_remaining_steps: self
+                .active_model
+                .capabilities
+                .supports_expected_steps()
+                .then_some(self.live.expected_remaining_steps)
+                .flatten(),
+            win_prob: self
+                .live
+                .terminal_outcome
+                .map(|t| t.win_prob)
+                .or_else(|| self.live.top1().map(|r| r.win_prob)),
+            in_deterministic_kill_zone: self.live.in_deterministic_kill_zone,
+            anchor: HudAnchor::TopRight,
+            show_sparkline: !self.live_points.is_empty(),
+            sparkline: build_craft_sparkline(progress_series, quality_series, winrate_series),
+        }
+    }
+
+    pub fn build_live_overlay_scene(&self) -> OverlayScene {
+        let mut scene = OverlayScene::new().with_opacity(self.config.overlay_opacity);
+        let frame_size = self.live.frame_size.unwrap_or((1920, 1080));
+
+        if let Some(ref snap) = self.dat_snapshot {
+            scene.extend_from(build_addon_layout_scene_with_scale(
+                snap,
+                self.config.selected_job,
+                frame_size,
+                &self.config.roi_calibration,
+                self.live.buffer_to_game_scale,
+            ));
+        }
+
+        if let Some(locked_rect) = self.live.synthesis_window_rect {
+            let locked_cal = WindowCalibration {
+                origin_x: locked_rect.x,
+                origin_y: locked_rect.y,
+                eff_scale: (locked_rect.width / 476.0 + locked_rect.height / 379.0) * 0.5,
+                base_width: 476.0,
+                base_height: 379.0,
+            };
+            scene.extend_from(build_vision_roi_scene(
+                &locked_cal,
+                &self.live.synthesis_rois,
+                None,
+            ));
+        }
+
+        scene.extend_from(build_expert_copilot_scene(
+            &self.build_overlay_hud_snapshot(),
+        ));
+        scene
+    }
+
+    pub fn sync_live_overlay_if_enabled(&self) {
+        if !self.overlay_enabled {
+            return;
+        }
+        if let Some(sz) = self.live.frame_size {
+            self.overlay_backend.set_frame_size_hint(Some(sz));
+        }
+        self.overlay_backend
+            .update_scene(self.build_live_overlay_scene());
+    }
+
+    fn start_local_api(&mut self) {
+        match LocalApiServer::start(self.config.local_api_port) {
+            Ok(server) => {
+                let addr = server.bound_addr();
+                self.local_api_server = Some(Arc::new(server));
+                self.config.local_api_enabled = true;
+                self.local_api_status = format!("运行中：http://{addr}/v1/health（仅回环只读）");
+                self.sync_local_api_health_and_bindings();
+                self.push_worker_config();
+            }
+            Err(e) => {
+                self.local_api_server = None;
+                self.config.local_api_enabled = false;
+                self.local_api_status = format!("启动失败: {e}");
+            }
+        }
+    }
+
+    pub fn sync_local_api_health_and_bindings(&self) {
+        let Some(ref api) = self.local_api_server else {
+            return;
+        };
+        let loaded_meta = self.model_store.current().map(|m| {
+            let arch = &self.active_model;
+            RlModelMetadata {
+                path: m.path.clone(),
+                file_name: m
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("model.bin")
+                    .to_string(),
+                format_version: m.abi_version,
+                feature_dim: arch.feature_dim,
+                num_actions: arch.action_dim,
+                num_value_heads: arch.value_heads,
+                hidden_dim: arch.hidden_dim,
+                num_res_blocks: arch.num_res_blocks,
+                num_params: arch.param_count,
+                file_size_bytes: arch.size_bytes,
+                modified_unix_ms: None,
+            }
+        });
+        let engine = ExpertSolverEngine::default_for_weights(self.model_store.current().is_some());
+        let model_info = local_api_bridge::build_model_info(engine, loaded_meta.as_ref());
+        api.update_health(self.live.monitoring, model_info);
+
+        let frame_size = self.live.frame_size.unwrap_or((1920, 1080));
+        let bindings = local_api_bridge::build_bindings_snapshot_with_scale(
+            self.config.selected_job,
+            self.dat_snapshot.as_ref(),
+            frame_size,
+            self.config.roi_calibration,
+            self.live.buffer_to_game_scale,
+        );
+        api.update_bindings(bindings);
+    }
+
+    pub fn update(&mut self, msg: Message) {
+        match msg {
+            Message::Navigate(page) => {
+                self.page = page;
+                if page == NavPage::Live {
+                    self.chart_mode = ChartSourceMode::Live;
+                    self.selected_replay_id = None;
+                    self.selected_replay_summary = None;
+                    self.selected_replay_record = None;
+                } else if page == NavPage::Settings {
+                    self.refresh_history_cache();
+                }
+            }
+            Message::SelectLiveSession => {
+                self.page = NavPage::Live;
+                self.chart_mode = ChartSourceMode::Live;
+                self.selected_replay_id = None;
+                self.selected_replay_summary = None;
+                self.selected_replay_record = None;
+            }
+            Message::ToggleThemeQuick => {
+                self.config.theme_mode = if self.config.theme_mode.is_dark() {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                };
+                self.persist_config();
+            }
+            Message::ToggleMonitoring => {
+                if self.live.monitoring {
+                    self.stop_monitoring();
+                } else {
+                    self.start_monitoring();
+                }
+            }
+            Message::ToggleOverlay => {
+                self.overlay_enabled = !self.overlay_enabled;
+                self.overlay_backend.set_enabled(self.overlay_enabled);
+                if self.overlay_enabled {
+                    self.sync_live_overlay_if_enabled();
+                }
+            }
+            Message::SetOverlayPreset(preset) => {
+                self.config.overlay_preset = preset;
+                self.config.overlay_layers = crate::config::OverlayLayerFlags::from_preset(preset);
+                self.overlay_backend
+                    .set_layer_mask(self.config.overlay_layers.to_mask());
+                self.sync_live_overlay_if_enabled();
+                self.persist_config();
+            }
+            Message::ToggleOverlayLayer { layer, enabled } => {
+                match layer {
+                    "craft_hud" => self.config.overlay_layers.craft_hud = enabled,
+                    "hotbar_highlight" => self.config.overlay_layers.hotbar_highlight = enabled,
+                    "addon_layout" => self.config.overlay_layers.addon_layout = enabled,
+                    "vision_roi" => self.config.overlay_layers.vision_roi = enabled,
+                    "custom_rect" => self.config.overlay_layers.custom_rect = enabled,
+                    _ => {}
+                }
+                self.config.overlay_preset = if self.config.overlay_layers.addon_layout
+                    || self.config.overlay_layers.vision_roi
+                    || self.config.overlay_layers.custom_rect
+                {
+                    OverlayPresetMode::Debug
+                } else {
+                    OverlayPresetMode::Clean
+                };
+                self.overlay_backend
+                    .set_layer_mask(self.config.overlay_layers.to_mask());
+                self.sync_live_overlay_if_enabled();
+                self.persist_config();
+            }
+            Message::SetOverlayOpacity(v) => {
+                self.config.overlay_opacity = v.clamp(0.25, 1.0);
+                self.overlay_backend
+                    .set_opacity(self.config.overlay_opacity);
+                self.sync_live_overlay_if_enabled();
+                self.persist_config();
+            }
+            Message::AdjustRoiOffset { dx, dy } => {
+                self.config.roi_calibration.dx += dx;
+                self.config.roi_calibration.dy += dy;
+                self.rebuild_dat_diagnostics();
+                self.push_worker_config();
+                self.sync_live_overlay_if_enabled();
+                self.persist_config();
+            }
+            Message::ResetRoiOffset => {
+                self.config.roi_calibration = CalibrationOffset::default();
+                self.rebuild_dat_diagnostics();
+                self.push_worker_config();
+                self.sync_live_overlay_if_enabled();
+                self.persist_config();
+            }
+            Message::SetSpeedAuto(is_auto) => {
+                self.config.speed_auto = is_auto;
+                self.push_worker_config();
+                self.persist_config();
+                if self.sim_mode {
+                    self.sim_sync_config_and_resolve();
+                }
+            }
+            Message::SetSpeedManualU(u) => {
+                self.config.speed_auto = false;
+                self.config.speed_manual_u = u.clamp(0.0, 1.0);
+                self.push_worker_config();
+                self.persist_config();
+                if self.sim_mode {
+                    self.sim_sync_config_and_resolve();
+                }
+            }
+            Message::EnterManualStatsOverride => {
+                let _ = self.ensure_manual_override_mut();
+                self.sync_stats_inputs_from_profile();
+                self.solver_rev = self.solver_rev.wrapping_add(1);
+                self.push_worker_config();
+                self.persist_config();
+                if self.sim_mode {
+                    self.sim_sync_config_and_resolve();
+                }
+            }
+            Message::ResetManualStatsOverride => {
+                self.config.manual_stats_override = None;
+                self.sync_stats_inputs_from_profile();
+                let eff = self.effective_profile();
+                if !self.live.is_crafting {
+                    self.live.cp.max = u32::from(eff.cp);
+                    self.live.cp.current = u32::from(eff.cp);
+                } else {
+                    self.live.cp.max = u32::from(eff.cp);
+                }
+                self.solver_rev = self.solver_rev.wrapping_add(1);
+                self.push_worker_config();
+                self.persist_config();
+                if self.sim_mode {
+                    self.sim_sync_config_and_resolve();
+                }
+            }
+            Message::UpdateStatLevel(s) => {
+                self.stats_level_input = s.clone();
+                if let Ok(v) = s.trim().parse::<u8>()
+                    && (1..=100).contains(&v)
+                {
+                    self.ensure_manual_override_mut().level = v;
+                    self.solver_rev = self.solver_rev.wrapping_add(1);
+                    self.push_worker_config();
+                    self.persist_config();
+                    if self.sim_mode {
+                        self.sim_sync_config_and_resolve();
+                    }
+                }
+            }
+            Message::UpdateStatCraftsmanship(s) => {
+                self.stats_craft_input = s.clone();
+                if let Ok(v) = s.trim().parse::<u16>()
+                    && v >= 100
+                {
+                    self.ensure_manual_override_mut().craftsmanship = v;
+                    self.solver_rev = self.solver_rev.wrapping_add(1);
+                    self.push_worker_config();
+                    self.persist_config();
+                    if self.sim_mode {
+                        self.sim_sync_config_and_resolve();
+                    }
+                }
+            }
+            Message::UpdateStatControl(s) => {
+                self.stats_control_input = s.clone();
+                if let Ok(v) = s.trim().parse::<u16>()
+                    && v >= 100
+                {
+                    self.ensure_manual_override_mut().control = v;
+                    self.solver_rev = self.solver_rev.wrapping_add(1);
+                    self.push_worker_config();
+                    self.persist_config();
+                    if self.sim_mode {
+                        self.sim_sync_config_and_resolve();
+                    }
+                }
+            }
+            Message::UpdateStatMaxCp(s) => {
+                self.stats_cp_input = s.clone();
+                if let Ok(v) = s.trim().parse::<u16>()
+                    && v >= 100
+                {
+                    self.ensure_manual_override_mut().cp = v;
+                    self.live.cp.max = u32::from(v);
+                    self.solver_rev = self.solver_rev.wrapping_add(1);
+                    self.push_worker_config();
+                    self.persist_config();
+                    if self.sim_mode {
+                        self.sim_sync_config_and_resolve();
+                    }
+                }
+            }
+            Message::ToggleSpecialist(v) => {
+                let p = self.config.active_profile_mut();
+                p.set_specialist(v);
+                self.solver_rev = self.solver_rev.wrapping_add(1);
+                self.push_worker_config();
+                self.persist_config();
+                if self.sim_mode {
+                    self.sim_sync_config_and_resolve();
+                }
+            }
+            Message::ToggleSplendorous(v) => {
+                self.ensure_manual_override_mut().splendorous_good_bonus = v;
+                self.solver_rev = self.solver_rev.wrapping_add(1);
+                self.push_worker_config();
+                self.persist_config();
+                if self.sim_mode {
+                    self.sim_sync_config_and_resolve();
+                }
+            }
+            Message::SetChartMode(m) => {
+                self.chart_mode = m;
+                if m == ChartSourceMode::Replay {
+                    self.refresh_history_cache();
+                    if self.selected_replay_id.is_none()
+                        && let Some(first_id) = self.history_recent.first().map(|s| s.id.clone())
+                    {
+                        self.select_replay_session(&first_id);
+                    }
+                }
+            }
+            Message::ToggleChartDurability(v) => {
+                self.config.chart_show_durability = v;
+                self.persist_config();
+            }
+            Message::ToggleChartCp(v) => {
+                self.config.chart_show_cp = v;
+                self.persist_config();
+            }
+            Message::ClearChart => match self.chart_mode {
+                ChartSourceMode::Live => {
+                    self.live_points.clear();
+                    self.last_chart_step_key = None;
+                }
+                ChartSourceMode::Replay => {
+                    self.replay_points.clear();
+                    self.selected_replay_id = None;
+                    self.selected_replay_summary = None;
+                    self.selected_replay_record = None;
+                }
+            },
+            Message::SelectReplaySession(id) => {
+                self.select_replay_session(&id);
+            }
+            Message::RefreshHistoryList => {
+                self.refresh_history_cache();
+            }
+            Message::RefreshModelManifest => {
+                if let Ok(mgr) = self.build_model_manager() {
+                    match mgr.fetch_manifest(true) {
+                        Ok(fetched) => {
+                            for entry in &fetched.manifest.models {
+                                if let Some(p) = mgr.resolve_local_file_for_entry(entry) {
+                                    self.local_model_paths.insert(entry.id.clone(), p);
+                                }
+                            }
+                            self.model_manifest = Some(fetched.manifest);
+                            self.model_status_banner = Some(format!(
+                                "已同步模型清单（来源：{}）",
+                                fetched.source.label()
+                            ));
+                        }
+                        Err(err) => {
+                            self.load_local_models_catalog();
+                            self.model_status_banner =
+                                Some(format!("远端拉取失败（已使用本地目录）: {err}"));
+                        }
+                    }
+                }
+            }
+            Message::ActivateModel(model_id) => {
+                self.activate_model_by_id(&model_id);
+            }
+            Message::DownloadModel(model_id) => {
+                self.download_and_activate_model(&model_id);
+            }
+            Message::SetLocalImportPath(s) => {
+                self.local_import_input = s;
+            }
+            Message::ImportLocalModel => {
+                let path = PathBuf::from(self.local_import_input.trim());
+                if let Ok(mgr) = self.build_model_manager() {
+                    match mgr.import_local_file(&path) {
+                        Ok(inst) => match self.model_store.hot_swap_installed(&inst) {
+                            Ok(_) => {
+                                self.local_model_paths
+                                    .insert(inst.id.clone(), inst.path.clone());
+                                let info = ActiveModelInfo::from_installed(&inst);
+                                self.installed_models_meta
+                                    .insert(inst.id.clone(), info.clone());
+                                self.active_model = info;
+                                self.config.active_model_id = Some(inst.id);
+                                self.model_rev = self.model_rev.wrapping_add(1);
+                                self.live.engine_badge =
+                                    ExpertSolverEngine::RlShDet.short_badge().to_string();
+                                self.push_worker_config();
+                                self.sync_local_api_health_and_bindings();
+                                self.persist_config();
+                                if self.sim_mode {
+                                    self.sim_sync_config_and_resolve();
+                                }
+                                self.model_status_banner = Some(format!(
+                                    "已导入并热切换本地模型：{}",
+                                    self.active_model.display_name
+                                ));
+                            }
+                            Err(e) => {
+                                self.model_status_banner = Some(format!("加载模型失败: {e}"));
+                            }
+                        },
+                        Err(e) => {
+                            self.model_status_banner = Some(format!("导入模型失败: {e}"));
+                        }
+                    }
+                }
+            }
+            Message::ToggleLocalApi(enable) => {
+                if enable {
+                    self.start_local_api();
+                    self.persist_config();
+                } else {
+                    if let Some(srv) = self.local_api_server.take() {
+                        srv.shutdown();
+                    }
+                    self.config.local_api_enabled = false;
+                    self.local_api_status = "已关闭（仅 127.0.0.1 回环，需手动开启）".to_string();
+                    self.push_worker_config();
+                    self.persist_config();
+                }
+            }
+            Message::SetThemeMode(mode) => {
+                self.config.theme_mode = mode;
+                self.persist_config();
+            }
+            Message::SelectCharacter(char_id) => {
+                if let Some(dir) = self.active_config_dir.clone() {
+                    match self.load_dat_snapshot(&dir, &char_id) {
+                        Ok(()) => {
+                            self.persist_config();
+                            self.notice_banner = Some(format!("已切换角色配置：{char_id}"));
+                        }
+                        Err(e) => {
+                            self.notice_banner = Some(format!("加载角色配置失败: {e}"));
+                        }
+                    }
+                }
+            }
+            Message::SetConfigDirOverride(s) => {
+                self.config_dir_input = s;
+            }
+            Message::SetGameDirOverride(s) => {
+                self.game_dir_input = s;
+            }
+            Message::ApplyDataPaths => {
+                self.config.ffxiv_config_dir_override = non_empty_path(&self.config_dir_input);
+                self.config.ffxiv_game_dir_override = non_empty_path(&self.game_dir_input);
+                self.refresh_data_paths_and_load_dat();
+                self.persist_config();
+                self.notice_banner = Some("已更新 FFXIV 目录定位并重载 .DAT 快照".to_string());
+            }
+            Message::SetUpdateChannel(ch) => {
+                self.config.update_channel = ch;
+                self.persist_config();
+            }
+            Message::SetMirrorPreference(pref) => {
+                self.config.mirror_preference = pref;
+                self.persist_config();
+            }
+            Message::CheckForUpdates => {
+                self.run_update_check();
+            }
+            Message::StartDownloadUpdate => {
+                if let Some(avail) = self.last_available_update.clone() {
+                    self.updater_state = UpdaterUiState::Downloading {
+                        version: avail.release.version.clone(),
+                        progress: 0,
+                        source_label: avail.manifest_source.label().to_string(),
+                    };
+                    if let Ok(updater) = self.build_updater() {
+                        match updater.download_and_stage(&avail, |_| {}) {
+                            Ok(staged) => {
+                                self.updater_state = UpdaterUiState::Staged {
+                                    version: staged.version,
+                                    sha256_verified: true,
+                                };
+                            }
+                            Err(e) => {
+                                self.updater_state = UpdaterUiState::Error(e.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Message::ApplyStagedUpdate => {
+                self.notice_banner = Some(
+                    "更新包已通过 SHA-256 校验，真实发行包下点击将原子替换并重启。".to_string(),
+                );
+            }
+            Message::SetHistoryEnabled(enabled) => {
+                self.config.history_enabled = enabled;
+                self.persist_config();
+            }
+            Message::SetHistoryMaxDays(days) => {
+                self.config.history_max_days = days;
+                let _ = self
+                    .history_db
+                    .apply_retention(&self.config.history_retention_policy(), unix_now_secs());
+                self.refresh_history_cache();
+                self.persist_config();
+            }
+            Message::SetHistoryMaxMb(mb) => {
+                self.config.history_max_mb = mb;
+                let _ = self
+                    .history_db
+                    .apply_retention(&self.config.history_retention_policy(), unix_now_secs());
+                self.refresh_history_cache();
+                self.persist_config();
+            }
+            Message::ClearHistoryDb => match self.history_db.clear_all() {
+                Ok(removed) => {
+                    self.replay_points.clear();
+                    self.selected_replay_id = None;
+                    self.selected_replay_summary = None;
+                    self.selected_replay_record = None;
+                    self.chart_mode = ChartSourceMode::Live;
+                    self.refresh_history_cache();
+                    self.notice_banner = Some(if removed > 0 {
+                        format!("已清空 {removed} 炉本地制作记录并压缩 history.db")
+                    } else {
+                        "本地制作记录库已为空".to_string()
+                    });
+                }
+                Err(e) => {
+                    self.notice_banner = Some(format!("清空历史记录失败: {e}"));
+                }
+            },
+            Message::SetTelemetryOptIn(enabled) => {
+                self.config.telemetry_opt_in = enabled;
+                self.telemetry.set_opt_in(enabled);
+                self.refresh_history_cache();
+                self.persist_config();
+            }
+            Message::ToggleTelemetryPreview => {
+                self.telemetry_preview_expanded = !self.telemetry_preview_expanded;
+            }
+            Message::DismissBanner => {
+                self.notice_banner = None;
+            }
+            Message::SimSelectScene(scene) => {
+                if self.sim_mode {
+                    self.apply_sim_scene(scene);
+                }
+            }
+            Message::SimStepRecommended => {
+                if self.sim_mode {
+                    self.sim_step_recommended();
+                }
+            }
+            Message::SimNewCraft(kind) => {
+                if self.sim_mode {
+                    self.sim_start_new_craft(kind);
+                }
+            }
+            Message::SimSetCondition(cond) => {
+                if self.sim_mode {
+                    self.sim_set_condition(cond);
+                }
+            }
+        }
+    }
+
+    pub fn apply_sim_scene(&mut self, scene: SimScene) {
+        let Some(mut sandbox) = self.sim_sandbox.take() else {
+            return;
+        };
+        let job = self.config.selected_job;
+        let profile = self.effective_profile();
+        let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
+        let speed_pref = self.config.speed_mode();
+        let out = sandbox.load_scene(scene, job, &profile, rl_model, speed_pref);
+        self.sim_sandbox = Some(sandbox);
+        self.page = NavPage::Live;
+        self.chart_mode = ChartSourceMode::Live;
+        self.selected_replay_id = None;
+        self.selected_replay_summary = None;
+        self.selected_replay_record = None;
+        self.apply_sim_frame_output(out);
+    }
+
+    pub fn sim_step_recommended(&mut self) {
+        let Some(mut sandbox) = self.sim_sandbox.take() else {
+            return;
+        };
+        let profile = self.effective_profile();
+        let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
+        let speed_pref = self.config.speed_mode();
+        let out = sandbox.step_recommended(&profile, rl_model, speed_pref);
+        self.sim_sandbox = Some(sandbox);
+        self.apply_sim_frame_output(out);
+    }
+
+    pub fn sim_start_new_craft(&mut self, kind: SimRecipeKind) {
+        let Some(mut sandbox) = self.sim_sandbox.take() else {
+            return;
+        };
+        let job = self.config.selected_job;
+        let profile = self.effective_profile();
+        let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
+        let speed_pref = self.config.speed_mode();
+        let out = sandbox.start_new_craft(kind, job, &profile, rl_model, speed_pref);
+        self.sim_sandbox = Some(sandbox);
+        self.page = NavPage::Live;
+        self.chart_mode = ChartSourceMode::Live;
+        self.selected_replay_id = None;
+        self.selected_replay_summary = None;
+        self.selected_replay_record = None;
+        self.apply_sim_frame_output(out);
+    }
+
+    pub fn sim_set_condition(&mut self, cond: CraftCondition) {
+        let Some(mut sandbox) = self.sim_sandbox.take() else {
+            return;
+        };
+        let profile = self.effective_profile();
+        let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
+        let speed_pref = self.config.speed_mode();
+        let out = sandbox.set_condition(cond, &profile, rl_model, speed_pref);
+        self.sim_sandbox = Some(sandbox);
+        self.apply_sim_frame_output(out);
+    }
+
+    pub fn sim_sync_config_and_resolve(&mut self) {
+        let Some(mut sandbox) = self.sim_sandbox.take() else {
+            return;
+        };
+        let profile = self.effective_profile();
+        let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
+        let speed_pref = self.config.speed_mode();
+        let out = sandbox.sync_config_and_resolve(&profile, rl_model, speed_pref);
+        self.sim_sandbox = Some(sandbox);
+        self.apply_sim_frame_output(out);
+    }
+
+    fn apply_sim_frame_output(&mut self, out: SimFrameOutput) {
+        self.live = out.live;
+        self.live.splendorous_auto_detected = self.is_splendorous_auto_detected();
+        self.live_points = out.chart_points;
+        self.last_chart_step_key = None;
+
+        if let Some(fin) = out.terminal_to_record
+            && self.config.history_enabled
+        {
+            let new_sess =
+                self.build_new_history_session(generate_session_id(), fin.started_at, &fin.spec);
+            let _ = self.history_db.insert_completed_session(
+                &new_sess,
+                fin.outcome,
+                fin.ended_at,
+                &fin.steps,
+                fin.final_progress,
+                fin.final_quality,
+                fin.total_steps,
+                &self.config.history_retention_policy(),
+            );
+            self.refresh_history_cache();
+        }
+        self.sync_live_overlay_if_enabled();
+    }
+
+    pub fn refresh_history_cache(&mut self) {
+        self.history_stats = self.history_db.storage_stats().unwrap_or_default();
+        self.history_recent = self.history_db.list_recent_sessions(30).unwrap_or_default();
+        if let Some(ref sel_id) = self.selected_replay_id {
+            self.selected_replay_summary = self
+                .history_recent
+                .iter()
+                .find(|s| s.id == *sel_id)
+                .cloned();
+        }
+    }
+
+    pub fn select_replay_session(&mut self, id: &str) {
+        match self.history_db.load_session(id) {
+            Ok(Some(rec)) => {
+                self.replay_points = chart_points_from_history_session(&rec);
+                self.selected_replay_id = Some(rec.id.clone());
+                self.selected_replay_summary =
+                    self.history_recent.iter().find(|s| s.id == rec.id).cloned();
+                self.selected_replay_record = Some(rec);
+                self.chart_mode = ChartSourceMode::Replay;
+                self.page = NavPage::Live;
+            }
+            Ok(None) => {
+                self.notice_banner = Some("未找到该制作记录（可能已被裁剪或清空）".to_string());
+            }
+            Err(e) => {
+                self.notice_banner = Some(format!("加载历史复盘失败: {e}"));
+            }
+        }
+    }
+
+    fn build_new_history_session(
+        &self,
+        id: String,
+        started_at: i64,
+        spec: &ExpertRecipeSpec,
+    ) -> NewHistorySession {
+        let model = self.telemetry_model_info();
+        let crafter = self.telemetry_crafter_info();
+        let solver = self.telemetry_solver_info();
+        NewHistorySession {
+            id,
+            started_at,
+            recipe_id: spec.recipe_id,
+            recipe_name: if spec.name_cn.trim().is_empty() {
+                "未知配方".to_string()
+            } else {
+                spec.name_cn.clone()
+            },
+            conditions_flag: conditions_flag_for_rlvl(spec.recipe_level)
+                .unwrap_or(STANDARD_CONDITIONS_FLAG),
+            rlvl: spec.recipe_level,
+            is_expert: spec.is_expert,
+            is_collectable: spec.target_quality.is_some() || spec.quality_tiers[0] > 0,
+            splendorous_175: spec.splendorous_good_bonus,
+            cosmic_steady_hand_charges: spec.stellar_steady_hand_charges,
+            max_progress: spec.max_progress,
+            max_quality: spec.max_quality,
+            target_quality: spec.target_quality,
+            max_durability: spec.max_durability,
+            job_id: crafter.job_id,
+            job_level: crafter.level,
+            craftsmanship: crafter.craftsmanship,
+            control: crafter.control,
+            cp: crafter.cp,
+            specialist: crafter.specialist,
+            model_id: model.model_id,
+            model_abi: model.abi_version,
+            model_sha256: model.sha256_prefix,
+            engine: self.live.engine_badge.clone(),
+            solver_mode: solver.mode,
+            solver_strategy: solver.strategy,
+            speed_pref: solver.speed_pref,
+            budget_ms: solver.budget_ms,
+            app_version: self.identity.version.clone(),
+            platform: current_platform_slug(),
+        }
+    }
+
+    fn build_history_step(
+        &self,
+        st: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        solve_output: Option<&ExpertSolveOutput>,
+        physics_residual_ok: bool,
+        inferred_action: Option<ExpertAction>,
+        dt: u32,
+    ) -> HistoryStep {
+        let top3: Vec<HistoryTopAction> = solve_output
+            .map(|o| {
+                o.recommendations
+                    .iter()
+                    .take(3)
+                    .map(|r| HistoryTopAction {
+                        action: r.action,
+                        winrate: r.max_quality_prob,
+                        expected_quality: r.expected_quality,
+                        completion_prob: r.completion_prob,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let winrate = terminal_winrate(st, spec)
+            .or_else(|| top3.first().map(|r| r.winrate))
+            .or_else(|| solve_output.map(|o| o.win_prob));
+        let mode_str = if self.config.speed_auto {
+            "auto".to_string()
+        } else {
+            "manual".to_string()
+        };
+        let speed_pref = solve_output
+            .map(|o| o.effective_speed_pref)
+            .or(Some(self.effective_speed_u()));
+
+        HistoryStep {
+            step: st.step,
+            dt,
+            condition: st.condition,
+            progress: st.progress,
+            quality: st.quality,
+            durability: st.durability,
+            cp: st.cp,
+            buffs_mask: encode_buffs_mask(&st.buffs, st.steady_hand_left),
+            sturdy_streak: st.sturdy_streak,
+            physics_residual_ok,
+            inferred_action,
+            mode: Some(mode_str),
+            speed_pref,
+            top3,
+            winrate,
+        }
+    }
+
+    fn record_live_history_step(
+        &mut self,
+        st: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        solve_output: Option<&ExpertSolveOutput>,
+        physics_residual_ok: bool,
+        inferred_action: Option<ExpertAction>,
+    ) {
+        if !self.config.history_enabled {
+            return;
+        }
+
+        let recipe_sig = (
+            spec.recipe_id,
+            spec.max_progress,
+            spec.max_quality,
+            spec.max_durability,
+        );
+        let active_buffs_mask =
+            encode_buffs_mask(&st.buffs, st.steady_hand_left) & ACTIVE_BUFFS_BITS_MASK;
+        let step_key: HistoryStepKey = (
+            st.step,
+            st.progress,
+            st.quality,
+            st.durability,
+            st.cp,
+            st.condition,
+            active_buffs_mask,
+            inferred_action,
+        );
+
+        // 1. If an active (already persisted) session exists and step rolled back to a new craft,
+        //    finalize the previous started craft cleanly before tracking the new one.
+        if self.active_history_session_id.is_some() {
+            let rolled_back = self
+                .active_history_steps
+                .last()
+                .is_some_and(|prev| st.step < prev.step || (st.step <= 1 && prev.step > 1));
+            if rolled_back && let Some(prev_id) = self.active_history_session_id.take() {
+                let prev_steps = std::mem::take(&mut self.active_history_steps);
+                self.active_history_started_ms = None;
+                self.active_history_last_key = None;
+                let last = prev_steps.last();
+                let _ = self.history_db.finish_session(
+                    &prev_id,
+                    HistoryOutcome::Aborted,
+                    unix_now_secs(),
+                    &HistoryProgressUpdate {
+                        steps: &prev_steps,
+                        final_progress: last.map_or(0, |s| s.progress),
+                        final_quality: last.map_or(0, |s| s.quality),
+                        total_steps: last.map_or(0, |s| s.step),
+                    },
+                    &self.config.history_retention_policy(),
+                );
+                self.refresh_history_cache();
+                self.telemetry.notify_session_finalized();
+            }
+        }
+
+        // 2. Defer creating a `history.db` row until the player genuinely executes at least one
+        //    crafting action (step >= 2 or real progress/quality/durability/CP/buff/action change).
+        //    While sitting idle on step #1, buffer the opening snapshot purely in memory.
+        if self.active_history_session_id.is_none() {
+            if self
+                .pending_history_session
+                .as_ref()
+                .is_some_and(|p| p.recipe_sig != recipe_sig && st.step <= 1)
+            {
+                self.pending_history_session = None;
+            }
+            if let Some(ref mut pending) = self.pending_history_session {
+                pending.baseline.sync_opening_full_cp(st, spec);
+            }
+
+            let baseline = self.pending_history_session.as_ref().map(|p| p.baseline);
+            if !has_craft_action_started(st, spec, inferred_action, baseline) {
+                let now_ms = unix_timestamp_ms();
+                let pending_dt = self
+                    .pending_history_session
+                    .as_ref()
+                    .map(|p| now_ms.saturating_sub(p.started_ms).min(u64::from(u32::MAX)) as u32)
+                    .unwrap_or(0);
+                if self
+                    .pending_history_session
+                    .as_ref()
+                    .is_some_and(|p| p.last_key == Some(step_key))
+                {
+                    return;
+                }
+                let hstep = self.build_history_step(
+                    st,
+                    spec,
+                    solve_output,
+                    physics_residual_ok,
+                    inferred_action,
+                    pending_dt,
+                );
+                let pending =
+                    self.pending_history_session
+                        .get_or_insert_with(|| PendingHistorySession {
+                            started_at: unix_now_secs(),
+                            started_ms: now_ms,
+                            recipe_sig,
+                            baseline: CraftOpeningBaseline::from_state(st),
+                            steps: Vec::new(),
+                            last_key: None,
+                        });
+                pending.last_key = Some(step_key);
+                if let Some(last) = pending.steps.last_mut()
+                    && last.step == hstep.step
+                {
+                    *last = hstep;
+                } else {
+                    pending.steps.push(hstep);
+                }
+                return;
+            }
+
+            // Crafting genuinely started! Materialize the session in `history.db`,
+            // preserving the opening timestamp & any buffered step #1 snapshot.
+            let pending = self.pending_history_session.take();
+            let started_at = pending
+                .as_ref()
+                .map(|p| p.started_at)
+                .unwrap_or_else(unix_now_secs);
+            let started_ms = pending
+                .as_ref()
+                .map(|p| p.started_ms)
+                .unwrap_or_else(unix_timestamp_ms);
+            let new_id = generate_session_id();
+            let new_sess = self.build_new_history_session(new_id.clone(), started_at, spec);
+            if self.history_db.begin_session(&new_sess).is_ok() {
+                self.active_history_session_id = Some(new_id);
+                self.active_history_started_ms = Some(started_ms);
+                self.active_history_steps = pending.map(|p| p.steps).unwrap_or_default();
+                self.active_history_last_key = None;
+            }
+        }
+
+        let Some(session_id) = self.active_history_session_id.clone() else {
+            return;
+        };
+        if self.active_history_last_key == Some(step_key) {
+            return;
+        }
+        self.active_history_last_key = Some(step_key);
+
+        let dt = self
+            .active_history_started_ms
+            .map(|start| {
+                unix_timestamp_ms()
+                    .saturating_sub(start)
+                    .min(u64::from(u32::MAX)) as u32
+            })
+            .unwrap_or(0);
+        let hstep = self.build_history_step(
+            st,
+            spec,
+            solve_output,
+            physics_residual_ok,
+            inferred_action,
+            dt,
+        );
+        if let Some(last) = self.active_history_steps.last_mut()
+            && last.step == hstep.step
+        {
+            *last = hstep;
+        } else {
+            self.active_history_steps.push(hstep);
+        }
+
+        let _ = self.history_db.update_session_progress(
+            &session_id,
+            &HistoryProgressUpdate {
+                steps: &self.active_history_steps,
+                final_progress: st.progress,
+                final_quality: st.quality,
+                total_steps: st.step,
+            },
+        );
+        self.refresh_history_cache();
+    }
+
+    fn finalize_active_history_session(
+        &mut self,
+        outcome: CraftSessionOutcome,
+        final_st: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        physics_residual_ok: bool,
+        inferred_action: Option<ExpertAction>,
+    ) {
+        let (session_id, started_ms, mut steps) = if let Some(session_id) =
+            self.active_history_session_id.take()
+        {
+            let started_ms = self.active_history_started_ms.take();
+            let steps = std::mem::take(&mut self.active_history_steps);
+            self.active_history_last_key = None;
+            self.pending_history_session = None;
+            (session_id, started_ms, steps)
+        } else if let Some(pending) = self.pending_history_session.take() {
+            // An unstarted opening session that closed without reaching a real terminal
+            // outcome (e.g. player just opened the craft window and quit at step #1) must
+            // be discarded without writing to `history.db`, recent list, or telemetry.
+            if !matches!(
+                outcome,
+                CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
+            ) || !self.config.history_enabled
+            {
+                return;
+            }
+            let new_id = generate_session_id();
+            let new_sess = self.build_new_history_session(new_id.clone(), pending.started_at, spec);
+            if self.history_db.begin_session(&new_sess).is_err() {
+                return;
+            }
+            (new_id, Some(pending.started_ms), pending.steps)
+        } else {
+            return;
+        };
+
+        if matches!(
+            outcome,
+            CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
+        ) {
+            let need_terminal_step = steps.last().is_none_or(|last| {
+                last.step != final_st.step
+                    || last.progress != final_st.progress
+                    || last.quality != final_st.quality
+            });
+            if need_terminal_step {
+                let dt = started_ms
+                    .map(|start| {
+                        unix_timestamp_ms()
+                            .saturating_sub(start)
+                            .min(u64::from(u32::MAX)) as u32
+                    })
+                    .unwrap_or(0);
+                let term_step = HistoryStep {
+                    step: final_st.step,
+                    dt,
+                    condition: final_st.condition,
+                    progress: final_st.progress,
+                    quality: final_st.quality,
+                    durability: final_st.durability,
+                    cp: final_st.cp,
+                    buffs_mask: encode_buffs_mask(&final_st.buffs, final_st.steady_hand_left),
+                    sturdy_streak: final_st.sturdy_streak,
+                    physics_residual_ok,
+                    inferred_action,
+                    mode: None,
+                    speed_pref: None,
+                    top3: Vec::new(),
+                    winrate: terminal_winrate(final_st, spec),
+                };
+                if let Some(last) = steps.last_mut()
+                    && last.step == term_step.step
+                {
+                    *last = term_step;
+                } else {
+                    steps.push(term_step);
+                }
+            }
+        }
+
+        let hist_outcome = match outcome {
+            CraftSessionOutcome::Completed => HistoryOutcome::Completed,
+            CraftSessionOutcome::Failed => HistoryOutcome::Broken,
+            CraftSessionOutcome::AbortedOrUnknown => HistoryOutcome::Aborted,
+        };
+        let _ = self.history_db.finish_session(
+            &session_id,
+            hist_outcome,
+            unix_now_secs(),
+            &HistoryProgressUpdate {
+                steps: &steps,
+                final_progress: final_st.progress,
+                final_quality: final_st.quality,
+                total_steps: final_st.step,
+            },
+            &self.config.history_retention_policy(),
+        );
+        self.refresh_history_cache();
+        self.telemetry.notify_session_finalized();
+    }
+
+    fn build_model_manager(&self) -> Result<ModelManager, rl_models::ModelError> {
+        let mut cfg = ModelManagerConfig::default();
+        if self.isolated_mode {
+            let root = crate::config::test_isolated_root_dir();
+            cfg.models_dir = root.join("config").join("models");
+            cfg.cache_dir = root.join("cache").join("models");
+        }
+        if self.config.mirror_preference == MirrorPreference::GithubFirst {
+            cfg.manifest_endpoints = vec![
+                (
+                    ModelMirror::Github,
+                    rl_models::DEFAULT_GITHUB_MANIFEST_URL.to_string(),
+                ),
+                (
+                    ModelMirror::CnCdn,
+                    rl_models::DEFAULT_CN_MANIFEST_URL.to_string(),
+                ),
+            ];
+        }
+        ModelManager::new(cfg)
+    }
+
+    fn build_updater(&self) -> Result<Updater, updater::UpdaterError> {
+        let mut cfg =
+            app_updater_config(self.config.mirror_preference == MirrorPreference::GithubFirst);
+        if self.isolated_mode {
+            cfg.staging_root = crate::config::test_isolated_root_dir()
+                .join("cache")
+                .join("updater")
+                .join("staging");
+        }
+        Updater::new(cfg)
+    }
+
+    fn run_update_check(&mut self) {
+        self.updater_state = UpdaterUiState::Checking;
+        let Ok(updater) = self.build_updater() else {
+            self.updater_state = UpdaterUiState::Error("初始化更新器失败".to_string());
+            return;
+        };
+        match updater.check_for_updates(self.config.update_channel) {
+            Ok(UpdateCheckOutcome::UpToDate { .. }) => {
+                self.last_available_update = None;
+                self.updater_state = UpdaterUiState::UpToDate;
+            }
+            Ok(UpdateCheckOutcome::UnpublishedChannel(ch)) => {
+                self.last_available_update = None;
+                self.updater_state =
+                    UpdaterUiState::Error(format!("{}通道尚未发布版本", ch.label()));
+            }
+            Ok(UpdateCheckOutcome::Available(avail)) => {
+                let st = UpdaterUiState::Available {
+                    version: avail.release.version.clone(),
+                    notes: avail.release.release_notes.clone(),
+                    filename: avail.asset.filename.clone(),
+                    size_bytes: avail.asset.size,
+                    source_label: avail.manifest_source.label().to_string(),
+                    archive_url_label: if avail.asset.url.is_empty() {
+                        avail.asset.fallback_url.clone().unwrap_or_default()
+                    } else {
+                        avail.asset.url.clone()
+                    },
+                };
+                self.last_available_update = Some(*avail);
+                self.updater_state = st;
+            }
+            Ok(UpdateCheckOutcome::ManualUpdateOnly { release, reason }) => {
+                self.last_available_update = None;
+                self.updater_state = UpdaterUiState::ManualOnly {
+                    version: release.version,
+                    reason: reason.message(),
+                };
+            }
+            Err(e) => {
+                self.updater_state = UpdaterUiState::Error(e.to_string());
+            }
+        }
+    }
+
+    pub fn activate_model_by_id(&mut self, model_id: &str) {
+        if let Some(entry) = self
+            .model_manifest
+            .as_ref()
+            .and_then(|m| m.find_model(model_id))
+            .cloned()
+        {
+            if let CompatibilityStatus::IncompatibleAppTooOld {
+                required_app_version,
+                abi_version,
+                ..
+            } = entry.compatibility()
+            {
+                self.model_status_banner = Some(format!(
+                    "模型 ABI v{abi_version} 超出上限（需升级 icexiv-craft-helper >= v{required_app_version}）"
+                ));
+                return;
+            }
+            let local_path = self.local_model_paths.get(&entry.id).cloned();
+            let mut loaded_ok = false;
+            if let Some(ref p) = local_path
+                && let Ok(mgr) = self.build_model_manager()
+                && let Ok(inst) = mgr.import_local_file(p)
+                && self.model_store.hot_swap_installed(&inst).is_ok()
+            {
+                loaded_ok = true;
+            }
+            self.active_model = ActiveModelInfo::from_entry(&entry, local_path, loaded_ok);
+            self.config.active_model_id = Some(entry.id.clone());
+            self.model_rev = self.model_rev.wrapping_add(1);
+            self.live.engine_badge =
+                ExpertSolverEngine::default_for_weights(self.model_store.current().is_some())
+                    .short_badge()
+                    .to_string();
+            self.push_worker_config();
+            self.sync_local_api_health_and_bindings();
+            self.persist_config();
+            if self.sim_mode {
+                self.sim_sync_config_and_resolve();
+            }
+            self.model_status_banner = Some(format!(
+                "已零重启热切换至 {}（{}）",
+                entry.display_name,
+                self.active_model.compact_badge()
+            ));
+            return;
+        }
+
+        // Fallback: locally discovered/imported model not present in manifest
+        if let Some(local_path) = self.local_model_paths.get(model_id).cloned()
+            && let Ok(mgr) = self.build_model_manager()
+            && let Ok(inst) = mgr.import_local_file(&local_path)
+            && inst.abi_version <= APP_MAX_ABI
+            && self.model_store.hot_swap_installed(&inst).is_ok()
+        {
+            let info = ActiveModelInfo::from_installed(&inst);
+            self.installed_models_meta
+                .insert(inst.id.clone(), info.clone());
+            self.active_model = info;
+            self.config.active_model_id = Some(inst.id);
+            self.model_rev = self.model_rev.wrapping_add(1);
+            self.live.engine_badge =
+                ExpertSolverEngine::default_for_weights(self.model_store.current().is_some())
+                    .short_badge()
+                    .to_string();
+            self.push_worker_config();
+            self.sync_local_api_health_and_bindings();
+            self.persist_config();
+            if self.sim_mode {
+                self.sim_sync_config_and_resolve();
+            }
+            self.model_status_banner = Some(format!(
+                "已零重启热切换至 {}（{}）",
+                self.active_model.display_name,
+                self.active_model.compact_badge()
+            ));
+        }
+    }
+
+    fn download_and_activate_model(&mut self, model_id: &str) {
+        let Some(entry) = self
+            .model_manifest
+            .as_ref()
+            .and_then(|m| m.find_model(model_id))
+            .cloned()
+        else {
+            return;
+        };
+        let Ok(mgr) = self.build_model_manager() else {
+            return;
+        };
+        match mgr.download_and_install(&entry, |_| {}) {
+            Ok((inst, src)) => {
+                let loaded_ok = self.model_store.hot_swap_installed(&inst).is_ok();
+                self.local_model_paths
+                    .insert(entry.id.clone(), inst.path.clone());
+                self.active_model = ActiveModelInfo::from_entry(&entry, Some(inst.path), loaded_ok);
+                self.config.active_model_id = Some(entry.id);
+                self.model_rev = self.model_rev.wrapping_add(1);
+                self.live.engine_badge =
+                    ExpertSolverEngine::default_for_weights(self.model_store.current().is_some())
+                        .short_badge()
+                        .to_string();
+                self.push_worker_config();
+                self.sync_local_api_health_and_bindings();
+                self.persist_config();
+                self.model_status_banner = Some(format!(
+                    "已从 {} 下载校验并激活 {}",
+                    src.label(),
+                    self.active_model.display_name
+                ));
+            }
+            Err(e) => {
+                self.model_status_banner = Some(format!("下载模型失败: {e}"));
+            }
+        }
+    }
+
+    pub fn telemetry_status(&self) -> TelemetryClientStatus {
+        TelemetryClientStatus {
+            opt_in: self.telemetry.is_opt_in(),
+            pending_count: self.history_stats.pending_upload_count,
+            uploaded_count: self.history_stats.uploaded_count,
+            endpoint: self.telemetry.endpoint().to_string(),
+        }
+    }
+
+    pub fn telemetry_model_info(&self) -> TelemetryModelInfo {
+        TelemetryModelInfo::sanitized(
+            &self.active_model.id,
+            self.active_model.abi_version,
+            &self.active_model.sha256_short,
+        )
+    }
+
+    pub fn telemetry_crafter_info(&self) -> TelemetryCrafterInfo {
+        let p = self.effective_profile();
+        TelemetryCrafterInfo {
+            job_id: self.config.selected_job.class_job_id(),
+            level: p.level,
+            craftsmanship: p.craftsmanship,
+            control: p.control,
+            cp: p.cp,
+            specialist: p.heart_and_soul || p.quick_innovation,
+        }
+    }
+
+    pub fn telemetry_solver_info(&self) -> TelemetrySolverInfo {
+        TelemetrySolverInfo {
+            mode: if self.model_store.current().is_some() {
+                TelemetrySolverMode::RlPuct
+            } else {
+                TelemetrySolverMode::Heuristic
+            },
+            strategy: if self.config.speed_auto {
+                TelemetrySolverStrategy::Auto
+            } else {
+                TelemetrySolverStrategy::Manual
+            },
+            speed_pref: self.effective_speed_u(),
+            budget_ms: 50,
+        }
+    }
+
+    pub fn telemetry_preview_json(&self) -> String {
+        sample_report_preview_json(
+            &self.identity.version,
+            self.telemetry_model_info(),
+            self.telemetry_crafter_info(),
+            self.telemetry_solver_info(),
+        )
+    }
+
+    pub fn handle_live_craft_ended(&mut self, event: LiveCraftTerminalEvent) -> bool {
+        if !self.config.history_enabled || !event.has_crafting_activity() {
+            return false;
+        }
+        let model = self.telemetry_model_info();
+        let crafter = self.telemetry_crafter_info();
+        let solver = self.telemetry_solver_info();
+        let new_sess = NewHistorySession {
+            id: generate_session_id(),
+            started_at: event.started_at,
+            recipe_id: event.recipe.recipe_id,
+            recipe_name: event.recipe_name,
+            conditions_flag: event.recipe.conditions_flag,
+            rlvl: event.recipe.rlvl,
+            is_expert: event.recipe.is_expert,
+            is_collectable: event.recipe.is_collectable,
+            splendorous_175: event.recipe.splendorous_175,
+            cosmic_steady_hand_charges: event.recipe.cosmic_steady_hand_charges,
+            max_progress: event.max_progress,
+            max_quality: event.max_quality,
+            target_quality: event.target_quality,
+            max_durability: event.max_durability,
+            job_id: crafter.job_id,
+            job_level: crafter.level,
+            craftsmanship: crafter.craftsmanship,
+            control: crafter.control,
+            cp: crafter.cp,
+            specialist: crafter.specialist,
+            model_id: model.model_id,
+            model_abi: model.abi_version,
+            model_sha256: model.sha256_prefix,
+            engine: self.live.engine_badge.clone(),
+            solver_mode: solver.mode,
+            solver_strategy: solver.strategy,
+            speed_pref: solver.speed_pref,
+            budget_ms: solver.budget_ms,
+            app_version: self.identity.version.clone(),
+            platform: current_platform_slug(),
+        };
+        let recorded = self
+            .history_db
+            .insert_completed_session(
+                &new_sess,
+                HistoryOutcome::from(event.status),
+                event.ended_at,
+                &event.steps,
+                event.final_progress,
+                event.final_quality,
+                event.total_steps,
+                &self.config.history_retention_policy(),
+            )
+            .is_ok();
+        self.refresh_history_cache();
+        if recorded && self.config.telemetry_opt_in {
+            self.telemetry.notify_session_finalized();
+        }
+        recorded
+    }
+
+    pub fn poll_runtime_events(&mut self) -> Vec<bool> {
+        let events: Vec<LiveCraftTerminalEvent> = self
+            .pending_terminal_events
+            .lock()
+            .map(|mut buf| std::mem::take(&mut *buf))
+            .unwrap_or_default();
+        events
+            .into_iter()
+            .map(|ev| self.handle_live_craft_ended(ev))
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn finish_live_craft(
+        &mut self,
+        status: TelemetryOutcomeStatus,
+        final_progress: u32,
+        final_quality: u32,
+        total_steps: u16,
+    ) -> Option<bool> {
+        let _ = self.runtime.complete_craft_session(
+            status,
+            final_progress,
+            final_quality,
+            total_steps,
+        )?;
+        self.poll_runtime_events().into_iter().last()
+    }
+
+    pub fn install_update_mode_label(&self) -> &'static str {
+        match self.identity.distribution {
+            Distribution::Nix => "NixOS 只读包 · 仅检查提示",
+            Distribution::Portable => "官方发行包 · 支持原地原子更新",
+            Distribution::Source => {
+                if std::env::current_exe()
+                    .ok()
+                    .is_some_and(|p| updater::is_nix_store_path(&p))
+                {
+                    "NixOS 只读包 · 仅检查提示"
+                } else {
+                    "开发/便携构建 · 支持原地原子更新"
+                }
+            }
+        }
+    }
+
+    pub fn has_update_badge(&self) -> Option<String> {
+        match &self.updater_state {
+            UpdaterUiState::Available { version, .. }
+            | UpdaterUiState::Staged { version, .. }
+            | UpdaterUiState::ManualOnly { version, .. } => Some(format!("新版 v{version}")),
+            _ => None,
+        }
+    }
+
+    // ── Dedicated Offline Render-Audit Constructors (NEVER used during real startup!) ──
+
+    pub fn audit_live_state(dark: bool, abi3_compat: bool) -> Self {
+        let mut s = Self::new_isolated(None);
+        s.config_path = std::env::temp_dir().join("icexiv-craft-helper-audit-config.json");
+        s.config.theme_mode = if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        s.config.selected_job = DoHJob::Wvr;
+        s.config.manual_stats_override = None;
+        {
+            let p = s.config.active_profile_mut();
+            p.level = 100;
+            p.craftsmanship = 5634;
+            p.control = 5629;
+            p.cp = 764;
+            p.heart_and_soul = true;
+            p.quick_innovation = true;
+            p.splendorous_good_bonus = false;
+        }
+        s.auto_splendorous_jobs.insert(DoHJob::Wvr);
+        s.sync_stats_inputs_from_profile();
+        s.stats_sync_status =
+            Some("已同步 裁衣匠 Lv.100：作业 5634 / 加工 5629 / CP 764".to_string());
+        s.page = NavPage::Live;
+        s.live = LiveCraftView {
+            monitoring: true,
+            window_connected: true,
+            window_status_text: "已连接 FF14（3366×1319 · 11.4ms）".to_string(),
+            frame_size: Some((3366, 1319)),
+            buffer_to_game_scale: 1.0,
+            capture_ms: Some(11.4),
+            capture_backend_label: "ext-image-copy-capture-v1".to_string(),
+            is_crafting: true,
+            is_settling: false,
+            settling_detail: None,
+            terminal_outcome: None,
+            in_deterministic_kill_zone: false,
+            engine_badge: "RL-SH".to_string(),
+            recipe_id: Some(38251),
+            item_icon_id: resolve_recipe_icon_id(Some(38251), "损毁的水道部件"),
+            recipe_name: "损毁的水道部件".to_string(),
+            recipe_category: RecipeCategory::Expert,
+            cosmic_steady_hand_charges: 0,
+            step: 14,
+            condition: CraftCondition::Sturdy,
+            progress: ValuePair {
+                current: 6840,
+                max: 11250,
+            },
+            quality: ValuePair {
+                current: 17420,
+                max: 31520,
+            },
+            target_quality: 31500,
+            durability: ValuePair {
+                current: 35,
+                max: 60,
+            },
+            cp: ValuePair {
+                current: 446,
+                max: 764,
+            },
+            active_buffs: vec![
+                "内静 7".to_string(),
+                "改革 3".to_string(),
+                "掌握 5".to_string(),
+            ],
+            splendorous_auto_detected: true,
+            solve_elapsed_ms: 50.1,
+            solve_elapsed_us: 50_100,
+            simulations: 10_840,
+            effective_speed_u: Some(0.48),
+            auto_stance_label: Some("自动·均衡".to_string()),
+            expected_remaining_steps: Some(18.0),
+            recommendations: vec![
+                RecommendationView {
+                    action: ExpertAction::PreparatoryTouch,
+                    name_cn: ExpertAction::PreparatoryTouch.name_cn().to_string(),
+                    keybind: Some("HB2:6".to_string()),
+                    hotbar_slot_rect: None,
+                    missing_from_hotbar: false,
+                    reason_tag: "结实省耐 · 改革叠品".to_string(),
+                    win_prob: 0.942,
+                    expected_quality: 31520,
+                    completion_prob: 0.986,
+                    delta_cp: -40,
+                    delta_durability: -10,
+                    expected_remaining_steps: Some(18.0),
+                },
+                RecommendationView {
+                    action: ExpertAction::PrudentTouch,
+                    name_cn: ExpertAction::PrudentTouch.name_cn().to_string(),
+                    keybind: Some("6".to_string()),
+                    hotbar_slot_rect: None,
+                    missing_from_hotbar: false,
+                    reason_tag: "稳健低耗推品".to_string(),
+                    win_prob: 0.918,
+                    expected_quality: 31180,
+                    completion_prob: 0.991,
+                    delta_cp: -25,
+                    delta_durability: -3,
+                    expected_remaining_steps: Some(19.0),
+                },
+                RecommendationView {
+                    action: ExpertAction::StandardTouch,
+                    name_cn: ExpertAction::StandardTouch.name_cn().to_string(),
+                    keybind: Some("Alt+1".to_string()),
+                    hotbar_slot_rect: None,
+                    missing_from_hotbar: false,
+                    reason_tag: "低蓝平推".to_string(),
+                    win_prob: 0.889,
+                    expected_quality: 30640,
+                    completion_prob: 0.988,
+                    delta_cp: -32,
+                    delta_durability: -5,
+                    expected_remaining_steps: Some(20.0),
+                },
+            ],
+            low_winrate_warning: None,
+            last_error: None,
+            synthesis_window_rect: None,
+            synthesis_rois: SynthesisWindowRois::default(),
+        };
+        s.live_points = audit_waterway_curve();
+        s.config.chart_show_durability = false;
+        s.config.chart_show_cp = false;
+        if let Ok(db) = HistoryDb::open_in_memory() {
+            populate_audit_history_db(&db);
+            let db = Arc::new(db);
+            s.history_db = Arc::clone(&db);
+            if let Ok(mgr) = TelemetryManager::new(
+                db,
+                TelemetryConfig {
+                    opt_in: false,
+                    disable_network: true,
+                    ..TelemetryConfig::default()
+                },
+            ) {
+                s.telemetry = mgr;
+            }
+            s.refresh_history_cache();
+        }
+        if s.model_manifest.is_none() {
+            s.model_manifest = Some(audit_sample_manifest());
+        }
+        if abi3_compat {
+            s.active_model = ActiveModelInfo {
+                id: "craft-rl-v4-universal".to_string(),
+                display_name: "Universal Craft RL v4 (1.75x 辉煌主手)".to_string(),
+                version: "4.0.0".to_string(),
+                abi_version: 3,
+                feature_dim: 62,
+                action_dim: 34,
+                value_heads: 3,
+                hidden_dim: 128,
+                num_res_blocks: 3,
+                param_count: 113_957,
+                size_bytes: 456_334,
+                sha256_verified: true,
+                sha256_short: "4beff02d177e".to_string(),
+                loaded_in_memory: true,
+                path: None,
+                capabilities: ModelCapabilities::from_abi_version(3),
+            };
+        } else {
+            s.active_model = audit_v1_model_info();
+        }
+        s
+    }
+
+    #[allow(dead_code)]
+    pub fn audit_live_override_state(dark: bool) -> Self {
+        let mut s = Self::audit_live_state(dark, false);
+        s.update(Message::EnterManualStatsOverride);
+        s
+    }
+
+    pub fn audit_live_replay_state(dark: bool) -> Self {
+        let mut s = Self::audit_live_state(dark, false);
+        if let Some(first_id) = s.history_recent.first().map(|r| r.id.clone()) {
+            s.select_replay_session(&first_id);
+        }
+        s
+    }
+
+    #[allow(dead_code)]
+    pub fn audit_live_idle_state(dark: bool) -> Self {
+        let mut s = Self::new_isolated(None);
+        s.config_path = std::env::temp_dir().join("icexiv-craft-helper-audit-config.json");
+        s.config.theme_mode = if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        s.page = NavPage::Live;
+        s.live.monitoring = true;
+        s.live.window_connected = true;
+        s.live.frame_size = Some((3366, 1319));
+        s.live.capture_ms = Some(10.8);
+        s.live.is_crafting = false;
+        s.live.recommendations.clear();
+        s.live.window_status_text =
+            "已连接 FF14（3366×1319 · 10.8ms）· 等待进入制作界面…".to_string();
+        s.live_points.clear();
+        s.config.chart_show_durability = false;
+        s.config.chart_show_cp = false;
+        s.active_model = audit_v1_model_info();
+        s
+    }
+
+    #[allow(dead_code)]
+    pub fn audit_settings_state(dark: bool) -> Self {
+        let mut s = Self::new_isolated(None);
+        s.config_path = std::env::temp_dir().join("icexiv-craft-helper-audit-config.json");
+        s.config.theme_mode = if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        s.config.history_enabled = true;
+        s.config.history_max_days = Some(90);
+        s.config.history_max_mb = Some(50);
+        s.config.telemetry_opt_in = false;
+        let audit_db_path = crate::config::test_isolated_root_dir().join("audit-settings.db");
+        let _ = std::fs::remove_file(&audit_db_path);
+        let _ = std::fs::remove_file(audit_db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(audit_db_path.with_extension("db-shm"));
+        if let Ok(db) = HistoryDb::open(&audit_db_path) {
+            populate_audit_history_db(&db);
+            let _ = db.mark_uploaded(&["audit_sess_01".to_string()], 1_798_200_000);
+            let db = Arc::new(db);
+            s.history_db = Arc::clone(&db);
+            if let Ok(mgr) = TelemetryManager::new(
+                db,
+                TelemetryConfig {
+                    opt_in: false,
+                    ..TelemetryConfig::default()
+                },
+            ) {
+                s.telemetry = mgr;
+            }
+            s.refresh_history_cache();
+        }
+        s.telemetry_preview_expanded = false;
+        s.page = NavPage::Settings;
+
+        let mut manifest = s
+            .model_manifest
+            .clone()
+            .unwrap_or_else(audit_sample_manifest);
+        if !manifest.models.iter().any(|m| m.abi_version > APP_MAX_ABI) {
+            manifest.models.push(ModelEntry {
+                id: "craft-rl-v99-nextgen".to_string(),
+                version: "v99".to_string(),
+                display_name: "NextGen Craft RL v99 (未来架构预览)".to_string(),
+                summary: "实验性多步前瞻编码，需升级新版客户端。".to_string(),
+                released_at: "2027-06-01T00:00:00Z".to_string(),
+                abi_version: 99,
+                format: "expv".to_string(),
+                arch: ModelArch {
+                    feature_dim: 96,
+                    hidden_dim: 256,
+                    num_res_blocks: 6,
+                    action_dim: 40,
+                    value_heads: 6,
+                    param_count: 820_000,
+                },
+                capabilities: ModelCapabilities::new([
+                    ModelCapability::ExpertPuct,
+                    ModelCapability::StepPenaltySlider,
+                    ModelCapability::ExpectedSteps,
+                    ModelCapability::Unknown("multi_step_lookahead".to_string()),
+                ]),
+                sha256: "a".repeat(64),
+                fnv1a_64: None,
+                size_bytes: 3_280_000,
+                filename: "craft-rl-v99.bin".to_string(),
+                urls: ModelUrls {
+                    cn_cdn: Some(
+                        "https://cdn.icexiv.top/releases/icexiv-craft/model-v99/craft-rl-v99.bin"
+                            .to_string(),
+                    ),
+                    github_release: Some(
+                        "https://github.com/icexiv/icexiv-craft/releases/download/model-v99/craft-rl-v99.bin"
+                            .to_string(),
+                    ),
+                },
+                benchmarks: ModelBenchmarks::default(),
+                min_app_version: "0.3.0".to_string(),
+                deprecated: false,
+            });
+        }
+        if !manifest
+            .models
+            .iter()
+            .any(|m| m.id == "craft-rl-v4-universal")
+            && let Some(v4) = audit_sample_manifest()
+                .models
+                .into_iter()
+                .find(|m| m.id == "craft-rl-v4-universal")
+        {
+            manifest.models.push(v4);
+        }
+        s.model_manifest = Some(manifest);
+        s.active_model = audit_v1_model_info();
+
+        s.updater_state = UpdaterUiState::Available {
+            version: "0.2.0".to_string(),
+            notes: "1. 完整接通后台实机抓帧、.DAT 热重载与 RL-SH 在线求解\n2. 极简优雅双页界面，对齐游戏内进展/品质视觉结构".to_string(),
+            filename: "icexiv-craft-helper-v0.2.0-linux-x86_64.tar.gz".to_string(),
+            size_bytes: 14_620_000,
+            source_label: "国内镜像 (cdn.icexiv.top)".to_string(),
+            archive_url_label: "https://cdn.icexiv.top/releases/icexiv-craft/v0.2.0/icexiv-craft-helper-v0.2.0-linux-x86_64.tar.gz".to_string(),
+        };
+        let mut assets = std::collections::BTreeMap::new();
+        assets.insert(
+            current_platform_key().unwrap_or("linux-x86_64").to_string(),
+            PlatformAsset {
+                filename: "icexiv-craft-helper-v0.2.0-linux-x86_64.tar.gz".to_string(),
+                url: "https://cdn.icexiv.top/releases/icexiv-craft/v0.2.0/icexiv-craft-helper-v0.2.0-linux-x86_64.tar.gz"
+                    .to_string(),
+                fallback_url: Some(
+                    "https://github.com/icexiv/icexiv-craft/releases/download/v0.2.0/icexiv-craft-helper-v0.2.0-linux-x86_64.tar.gz"
+                        .to_string(),
+                ),
+                sha256: "1".repeat(64),
+                size: 14_620_000,
+                experimental: false,
+            },
+        );
+        s.last_available_update = Some(UpdateAvailable {
+            channel: UpdateChannel::Stable,
+            release: ChannelRelease {
+                version: "0.2.0".to_string(),
+                tag: "v0.2.0".to_string(),
+                commit: "b".repeat(40),
+                build: Some(88),
+                published_at: "2027-01-15T08:00:00Z".to_string(),
+                release_notes: "优化与实机管线升级".to_string(),
+                release_notes_url: None,
+                min_updater_version: "0.1.0".to_string(),
+                assets,
+            },
+            asset: PlatformAsset {
+                filename: "icexiv-craft-helper-v0.2.0-linux-x86_64.tar.gz".to_string(),
+                url: "https://cdn.icexiv.top/releases/icexiv-craft/v0.2.0/icexiv-craft-helper-v0.2.0-linux-x86_64.tar.gz"
+                    .to_string(),
+                fallback_url: None,
+                sha256: "1".repeat(64),
+                size: 14_620_000,
+                experimental: false,
+            },
+            manifest_source: UpdaterMirror::CnCdn,
+        });
+        s
+    }
+}
+
+pub(crate) fn build_chart_point(
+    st: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    top1_win_prob: Option<f32>,
+    top1_action_cn: Option<&str>,
+    fallback_win_pct: Option<f32>,
+) -> ChartPoint {
+    let max_p = spec.max_progress.max(1) as f32;
+    let max_q = spec
+        .target_quality
+        .filter(|&q| q > 0)
+        .unwrap_or(spec.max_quality)
+        .max(1) as f32;
+    let max_d = spec.max_durability.max(1) as f32;
+    let max_c = spec.max_cp.max(1) as f32;
+    let term = LiveTerminalOutcome::from_state(st, spec);
+    let win_pct = if let Some(t) = term {
+        t.win_prob * 100.0
+    } else if let Some(w) = top1_win_prob {
+        w * 100.0
+    } else {
+        fallback_win_pct.unwrap_or(0.0)
+    };
+    let action_cn = if let Some(t) = term {
+        t.chart_action_label().to_string()
+    } else {
+        top1_action_cn.unwrap_or_default().to_string()
+    };
+    ChartPoint {
+        step: st.step,
+        progress_pct: (st.progress as f32 / max_p * 100.0).clamp(0.0, 100.0),
+        quality_pct: (st.quality as f32 / max_q * 100.0).clamp(0.0, 100.0),
+        winrate_pct: win_pct.clamp(0.0, 100.0),
+        durability_pct: (f32::from(st.durability) / max_d * 100.0).clamp(0.0, 100.0),
+        cp_pct: (f32::from(st.cp) / max_c * 100.0).clamp(0.0, 100.0),
+        condition: st.condition,
+        action_cn,
+    }
+}
+
+pub(crate) fn upsert_chart_point(points: &mut Vec<ChartPoint>, pt: ChartPoint) {
+    if let Some(last) = points.last_mut()
+        && last.step == pt.step
+    {
+        *last = pt;
+    } else {
+        points.push(pt);
+    }
+}
+
+/// Convert a parsed JSONL `CraftLogSession` into chart points using the exact same
+/// terminal winrate / utility semantics as live capture and overlay sparkline.
+#[cfg(test)]
+pub fn chart_points_from_craft_log(session: &CraftLogSession) -> Vec<ChartPoint> {
+    let mut pts: Vec<ChartPoint> = Vec::new();
+    for snap in &session.snapshots {
+        let spec = session.reconstruct_spec(snap);
+        let mut st = snap.solver_input.state;
+        st.step = snap.step;
+        if let Some(p) = snap.observation.progress {
+            st.progress = p.current;
+        }
+        if let Some(q) = snap.observation.quality {
+            st.quality = q.current;
+        }
+        if let Some(d) = snap.observation.durability {
+            st.durability = d.current.min(u32::from(u16::MAX)) as u16;
+        }
+        if let Some(c) = snap.observation.cp {
+            st.cp = c.current.min(u32::from(u16::MAX)) as u16;
+        }
+        if let Some(cond) = snap.observation.condition {
+            st.condition = cond;
+        }
+        let top1_win = snap.solver_output.as_ref().and_then(|o| {
+            o.recommendations
+                .first()
+                .map(|r| r.max_quality_prob)
+                .or(o.win_prob)
+        });
+        let top1_act = snap
+            .solver_output
+            .as_ref()
+            .and_then(|o| o.recommendations.first())
+            .map(|r| r.name_cn.as_str());
+        let fallback_win = pts.last().map(|p| p.winrate_pct).or(Some(50.0));
+        let pt = build_chart_point(&st, &spec, top1_win, top1_act, fallback_win);
+        upsert_chart_point(&mut pts, pt);
+    }
+
+    if let Some(ref end) = session.end
+        && matches!(
+            end.outcome,
+            CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
+        )
+    {
+        let spec = session
+            .snapshots
+            .last()
+            .map(|s| session.reconstruct_spec(s))
+            .unwrap_or_else(|| {
+                let r = &session.start.recipe;
+                let (quality_tiers, utility_weights) = infer_utility_profile(
+                    r.max_quality,
+                    r.target_quality,
+                    r.is_expert,
+                    r.target_quality.is_some() && !r.is_expert,
+                    r.stellar_steady_hand_charges > 0,
+                );
+                ExpertRecipeSpec {
+                    name_cn: r.name.clone(),
+                    recipe_level: r.rlvl,
+                    max_progress: r.max_progress,
+                    max_quality: r.max_quality,
+                    max_durability: r.max_durability,
+                    base_progress: 1,
+                    base_quality: 1,
+                    req_craftsmanship: r.req_craftsmanship,
+                    job_level: session.start.level,
+                    max_cp: session.start.crafter_stats.max_cp,
+                    is_expert: r.is_expert,
+                    manipulation_unlocked: session.start.crafter_stats.manipulation,
+                    specialist: session.start.crafter_stats.specialist,
+                    conditions: r.conditions.clone(),
+                    recipe_id: r.recipe_id,
+                    target_quality: r.target_quality,
+                    stellar_steady_hand_charges: r.stellar_steady_hand_charges,
+                    match_source: r.detect_source.clone(),
+                    splendorous_good_bonus: session.start.crafter_stats.splendorous_good_bonus,
+                    quality_tiers,
+                    utility_weights,
+                }
+            });
+        let mut final_st = session
+            .snapshots
+            .last()
+            .map(|s| s.solver_input.state)
+            .unwrap_or_else(|| ExpertState::initial(&spec));
+        final_st.step = end.total_steps;
+        final_st.progress = end.final_progress;
+        final_st.quality = end.final_quality;
+        final_st.durability = end.final_durability;
+        final_st.cp = end.final_cp;
+        let fallback_win = Some(if end.outcome == CraftSessionOutcome::Completed {
+            100.0
+        } else {
+            0.0
+        });
+        let pt = build_chart_point(&final_st, &spec, None, None, fallback_win);
+        upsert_chart_point(&mut pts, pt);
+    }
+
+    pts
+}
+
+fn resolve_action_keybind_and_rect(
+    action: ExpertAction,
+    table: Option<&SkillDispatchTable>,
+) -> (Option<String>, Option<PixelRect>) {
+    if action == ExpertAction::StellarSteadyHand {
+        return (Some("任务指令2".to_string()), None);
+    }
+    let disp = table.map(|t| t.get(action));
+    match disp {
+        Some(ActionDispatch::Keybind {
+            shortcut,
+            projected_rect,
+            ..
+        }) => (Some(shortcut.to_string()), *projected_rect),
+        Some(ActionDispatch::HotbarClick {
+            bar,
+            slot,
+            projected_rect,
+        }) => (
+            Some(format!("HB{}:{}", bar + 1, slot + 1)),
+            Some(*projected_rect),
+        ),
+        _ => (None, None),
+    }
+}
+
+fn non_empty_path(s: &str) -> Option<PathBuf> {
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(t))
+    }
+}
+
+fn audit_v1_model_info() -> ActiveModelInfo {
+    ActiveModelInfo {
+        id: "craft-rl-v1".to_string(),
+        display_name: "Craft RL v1 (H=192/3B · Gumbel SH-Det · 国服实机校准)".to_string(),
+        version: "v1".to_string(),
+        abi_version: 5,
+        feature_dim: 64,
+        action_dim: 35,
+        value_heads: 4,
+        hidden_dim: 192,
+        num_res_blocks: 3,
+        param_count: 245_415,
+        size_bytes: 982_184,
+        sha256_verified: true,
+        sha256_short: "c9c7585772ba".to_string(),
+        loaded_in_memory: true,
+        path: None,
+        capabilities: ModelCapabilities::from_abi_version(5),
+    }
+}
+
+fn audit_sample_manifest() -> ModelManifest {
+    ModelManifest {
+        schema_version: 1,
+        generated_at: "2026-12-25T14:30:00Z".to_string(),
+        base_mirrors: Default::default(),
+        default_model_id: "craft-rl-v1".to_string(),
+        models: vec![
+            ModelEntry {
+                id: "craft-rl-v1".to_string(),
+                version: "v1".to_string(),
+                display_name: "Craft RL v1 (H=192/3B · Gumbel SH-Det · 国服实机校准)".to_string(),
+                summary: "64d/35a/4h · 3x ResBlock · 国服 7.55 实机校准".to_string(),
+                released_at: "2026-12-25T14:30:00Z".to_string(),
+                abi_version: 5,
+                format: "expv".to_string(),
+                arch: ModelArch {
+                    feature_dim: 64,
+                    hidden_dim: 192,
+                    num_res_blocks: 3,
+                    action_dim: 35,
+                    value_heads: 4,
+                    param_count: 245_415,
+                },
+                capabilities: ModelCapabilities::from_abi_version(5),
+                sha256: "c9c7585772ba8d5e7ce2a031f04cba3f3f15683568f04afdd3ea356c2821e36b".to_string(),
+                fnv1a_64: None,
+                size_bytes: 982_184,
+                filename: "craft-rl-v1.bin".to_string(),
+                urls: ModelUrls {
+                    cn_cdn: Some(
+                        "https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.bin"
+                            .to_string(),
+                    ),
+                    github_release: Some(
+                        "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.bin"
+                            .to_string(),
+                    ),
+                },
+                benchmarks: ModelBenchmarks::default(),
+                min_app_version: "0.1.0".to_string(),
+                deprecated: false,
+            },
+            ModelEntry {
+                id: "craft-rl-v4-universal".to_string(),
+                version: "v1-1220".to_string(),
+                display_name: "Universal Craft RL v4 (1.75x 辉煌主手)".to_string(),
+                summary: "62d/34a/3h · 3x ResBlock · 历史 ABI v3 兼容测试".to_string(),
+                released_at: "2026-12-20T00:00:00Z".to_string(),
+                abi_version: 3,
+                format: "expv".to_string(),
+                arch: ModelArch {
+                    feature_dim: 62,
+                    hidden_dim: 128,
+                    num_res_blocks: 3,
+                    action_dim: 34,
+                    value_heads: 3,
+                    param_count: 113_957,
+                },
+                capabilities: ModelCapabilities::from_abi_version(3),
+                sha256: "4beff02d177e8d5e7ce2a031f04cba3f3f15683568f04afdd3ea356c2821e36b".to_string(),
+                fnv1a_64: None,
+                size_bytes: 456_334,
+                filename: "craft-rl-v4-universal.bin".to_string(),
+                urls: ModelUrls {
+                    cn_cdn: None,
+                    github_release: None,
+                },
+                benchmarks: ModelBenchmarks::default(),
+                min_app_version: "0.1.0".to_string(),
+                deprecated: true,
+            },
+        ],
+    }
+}
+
+type SamplePointRow = (u16, f32, f32, f32, f32, f32, CraftCondition, &'static str);
+
+fn audit_waterway_curve() -> Vec<ChartPoint> {
+    let raw: &[SamplePointRow] = &[
+        (
+            1,
+            0.0,
+            0.0,
+            86.0,
+            100.0,
+            100.0,
+            CraftCondition::Normal,
+            "坚信",
+        ),
+        (
+            2,
+            24.0,
+            0.0,
+            87.5,
+            83.3,
+            99.2,
+            CraftCondition::Malleable,
+            "崇敬",
+        ),
+        (
+            3,
+            52.0,
+            0.0,
+            91.2,
+            66.7,
+            96.8,
+            CraftCondition::Normal,
+            "高速制作",
+        ),
+        (
+            4,
+            60.8,
+            0.0,
+            90.4,
+            50.0,
+            96.8,
+            CraftCondition::Pliant,
+            "掌握",
+        ),
+        (
+            5,
+            60.8,
+            0.0,
+            92.8,
+            50.0,
+            90.5,
+            CraftCondition::Normal,
+            "长期俭约",
+        ),
+        (
+            6,
+            60.8,
+            8.2,
+            91.9,
+            50.0,
+            81.2,
+            CraftCondition::Good,
+            "集中加工",
+        ),
+        (
+            7,
+            60.8,
+            17.5,
+            93.4,
+            41.7,
+            78.8,
+            CraftCondition::Normal,
+            "改革",
+        ),
+        (
+            8,
+            60.8,
+            25.0,
+            92.6,
+            50.0,
+            76.4,
+            CraftCondition::Sturdy,
+            "坯料加工",
+        ),
+        (
+            9,
+            60.8,
+            36.2,
+            94.1,
+            41.7,
+            71.2,
+            CraftCondition::Centered,
+            "仓促",
+        ),
+        (
+            10,
+            60.8,
+            42.8,
+            93.5,
+            41.7,
+            71.2,
+            CraftCondition::GoodOmen,
+            "精修",
+        ),
+        (
+            11,
+            60.8,
+            42.8,
+            95.0,
+            91.7,
+            59.7,
+            CraftCondition::Good,
+            "集中加工",
+        ),
+        (
+            12,
+            60.8,
+            50.6,
+            94.8,
+            83.3,
+            57.3,
+            CraftCondition::Primed,
+            "改革",
+        ),
+        (
+            13,
+            60.8,
+            55.3,
+            93.9,
+            66.7,
+            58.4,
+            CraftCondition::Normal,
+            "俭约加工",
+        ),
+        (
+            14,
+            60.8,
+            55.3,
+            94.2,
+            58.3,
+            58.4,
+            CraftCondition::Sturdy,
+            "坯料加工",
+        ),
+    ];
+    raw.iter()
+        .map(|&(step, prog, qual, win, dur, cp, cond, act)| ChartPoint {
+            step,
+            progress_pct: prog,
+            quality_pct: qual,
+            winrate_pct: win,
+            durability_pct: dur,
+            cp_pct: cp,
+            condition: cond,
+            action_cn: act.to_string(),
+        })
+        .collect()
+}
+
+/// Convert a hydrated `HistorySessionRecord` (decompressed from `history.db` `trace_gz`)
+/// into pure-vector Go-style `ChartPoint`s for instant replay.
+pub fn chart_points_from_history_session(rec: &HistorySessionRecord) -> Vec<ChartPoint> {
+    if rec.steps.is_empty() {
+        return Vec::new();
+    }
+    let max_step_prog = rec.steps.iter().map(|s| s.progress).max().unwrap_or(0);
+    let max_p = rec
+        .max_progress
+        .max(rec.final_progress)
+        .max(max_step_prog)
+        .max(1) as f32;
+    let has_quality_goal = rec.max_quality > 0 || rec.target_quality.is_some_and(|q| q > 0);
+    let max_q = rec
+        .target_quality
+        .filter(|&q| q > 0)
+        .unwrap_or(rec.max_quality)
+        .max(1) as f32;
+    let max_step_dur = rec.steps.iter().map(|s| s.durability).max().unwrap_or(0);
+    let max_d = rec.max_durability.max(max_step_dur).max(1) as f32;
+    let max_step_cp = rec.steps.iter().map(|s| s.cp).max().unwrap_or(0);
+    let max_c = rec.cp.max(max_step_cp).max(1) as f32;
+
+    // Preserve chronological order while sorting any out-of-order steps and deduplicating same-step rows.
+    let mut ordered: Vec<&HistoryStep> = rec.steps.iter().collect();
+    if ordered.windows(2).any(|w| w[1].step < w[0].step) {
+        ordered.sort_by_key(|s| s.step);
+    }
+
+    let mut last_win = 50.0_f32;
+    let mut pts: Vec<ChartPoint> = Vec::with_capacity(ordered.len());
+    for s in ordered {
+        let win_pct = s
+            .effective_winrate()
+            .map(|w| (w * 100.0).clamp(0.0, 100.0))
+            .unwrap_or(last_win);
+        last_win = win_pct;
+        let action_cn = s
+            .inferred_action
+            .or_else(|| s.top3.first().map(|a| a.action))
+            .map(|a| a.name_cn().to_string())
+            .unwrap_or_else(|| match rec.outcome {
+                HistoryOutcome::Completed => "制作完成".to_string(),
+                HistoryOutcome::Broken => "制作失败（炸炉）".to_string(),
+                HistoryOutcome::Aborted => "制作中断".to_string(),
+                HistoryOutcome::InProgress => "进行中".to_string(),
+            });
+        let quality_pct = if has_quality_goal {
+            (s.quality as f32 / max_q * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let pt = ChartPoint {
+            step: s.step,
+            progress_pct: (s.progress as f32 / max_p * 100.0).clamp(0.0, 100.0),
+            quality_pct,
+            winrate_pct: win_pct,
+            durability_pct: (f32::from(s.durability) / max_d * 100.0).clamp(0.0, 100.0),
+            cp_pct: (f32::from(s.cp) / max_c * 100.0).clamp(0.0, 100.0),
+            condition: s.condition,
+            action_cn,
+        };
+        upsert_chart_point(&mut pts, pt);
+    }
+    pts
+}
+
+/// Format a Unix epoch timestamp (seconds) as a compact `MM-DD HH:MM` local-friendly (+08:00) string
+/// with zero external date-time crate dependency.
+pub fn format_history_timestamp(unix_secs: i64) -> String {
+    let local = unix_secs.saturating_add(8 * 3600);
+    let days = local.div_euclid(86_400);
+    let secs_of_day = local.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+
+    // Howard Hinnant's civil_from_days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+fn populate_audit_history_db(db: &HistoryDb) {
+    let unlimited = RetentionPolicy {
+        enabled: true,
+        max_days: None,
+        max_mb: None,
+    };
+    let mk_session = |id: &str,
+                      started_at: i64,
+                      recipe_id: u32,
+                      recipe_name: &str,
+                      max_p: u32,
+                      max_q: u32,
+                      target_q: Option<u32>,
+                      max_d: u16| NewHistorySession {
+        id: id.to_string(),
+        started_at,
+        recipe_id: Some(recipe_id),
+        recipe_name: recipe_name.to_string(),
+        conditions_flag: 0b11_1111_0011,
+        rlvl: 776,
+        is_expert: true,
+        is_collectable: true,
+        splendorous_175: false,
+        cosmic_steady_hand_charges: 0,
+        max_progress: max_p,
+        max_quality: max_q,
+        target_quality: target_q,
+        max_durability: max_d,
+        job_id: DoHJob::Wvr.class_job_id(),
+        job_level: 100,
+        craftsmanship: 5634,
+        control: 5629,
+        cp: 764,
+        specialist: true,
+        model_id: "craft-rl-v1".to_string(),
+        model_abi: 5,
+        model_sha256: "c9c7585772ba".to_string(),
+        engine: "RL-SH".to_string(),
+        solver_mode: TelemetrySolverMode::RlPuct,
+        solver_strategy: TelemetrySolverStrategy::Auto,
+        speed_pref: 0.48,
+        budget_ms: 50,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: current_platform_slug(),
+    };
+
+    // 1. Most recent: Full-quality 18-step completion of Waterway Component
+    type AuditStepRow = (u16, u32, u32, u16, u16, CraftCondition, ExpertAction, f32);
+    let full_curve: &[AuditStepRow] = &[
+        (
+            1,
+            0,
+            0,
+            60,
+            764,
+            CraftCondition::Normal,
+            ExpertAction::MuscleMemory,
+            0.86,
+        ),
+        (
+            2,
+            2700,
+            0,
+            50,
+            758,
+            CraftCondition::Malleable,
+            ExpertAction::Veneration,
+            0.88,
+        ),
+        (
+            3,
+            5850,
+            0,
+            40,
+            740,
+            CraftCondition::Normal,
+            ExpertAction::RapidSynthesis,
+            0.91,
+        ),
+        (
+            4,
+            6840,
+            0,
+            30,
+            740,
+            CraftCondition::Pliant,
+            ExpertAction::Manipulation,
+            0.90,
+        ),
+        (
+            5,
+            6840,
+            0,
+            30,
+            692,
+            CraftCondition::Normal,
+            ExpertAction::WasteNot2,
+            0.92,
+        ),
+        (
+            6,
+            6840,
+            2600,
+            30,
+            622,
+            CraftCondition::Good,
+            ExpertAction::PreciseTouch,
+            0.93,
+        ),
+        (
+            7,
+            6840,
+            5600,
+            25,
+            604,
+            CraftCondition::Normal,
+            ExpertAction::Innovation,
+            0.94,
+        ),
+        (
+            8,
+            6840,
+            8900,
+            30,
+            586,
+            CraftCondition::Sturdy,
+            ExpertAction::PreparatoryTouch,
+            0.95,
+        ),
+        (
+            9,
+            6840,
+            12600,
+            25,
+            546,
+            CraftCondition::Centered,
+            ExpertAction::HastyTouch,
+            0.94,
+        ),
+        (
+            10,
+            6840,
+            15200,
+            25,
+            546,
+            CraftCondition::GoodOmen,
+            ExpertAction::MasterMend,
+            0.95,
+        ),
+        (
+            11,
+            6840,
+            15200,
+            55,
+            458,
+            CraftCondition::Good,
+            ExpertAction::PreciseTouch,
+            0.96,
+        ),
+        (
+            12,
+            6840,
+            19800,
+            50,
+            440,
+            CraftCondition::Primed,
+            ExpertAction::Innovation,
+            0.97,
+        ),
+        (
+            13,
+            6840,
+            23200,
+            40,
+            422,
+            CraftCondition::Normal,
+            ExpertAction::PrudentTouch,
+            0.96,
+        ),
+        (
+            14,
+            6840,
+            26800,
+            35,
+            397,
+            CraftCondition::Sturdy,
+            ExpertAction::PreparatoryTouch,
+            0.98,
+        ),
+        (
+            15,
+            6840,
+            29400,
+            30,
+            357,
+            CraftCondition::Normal,
+            ExpertAction::GreatStrides,
+            0.99,
+        ),
+        (
+            16,
+            6840,
+            31520,
+            25,
+            301,
+            CraftCondition::Good,
+            ExpertAction::ByregotsBlessing,
+            1.00,
+        ),
+        (
+            17,
+            9400,
+            31520,
+            20,
+            283,
+            CraftCondition::Normal,
+            ExpertAction::Veneration,
+            1.00,
+        ),
+        (
+            18,
+            11250,
+            31520,
+            10,
+            265,
+            CraftCondition::Normal,
+            ExpertAction::CarefulSynthesis,
+            1.00,
+        ),
+    ];
+    let steps_full: Vec<HistoryStep> = full_curve
+        .iter()
+        .enumerate()
+        .map(|(i, &(st, p, q, d, cp, cond, act, win))| HistoryStep {
+            step: st,
+            dt: (i as u32) * 2300,
+            condition: cond,
+            progress: p,
+            quality: q,
+            durability: d,
+            cp,
+            buffs_mask: 0,
+            sturdy_streak: u8::from(cond == CraftCondition::Sturdy),
+            physics_residual_ok: true,
+            inferred_action: Some(act),
+            mode: Some("auto".to_string()),
+            speed_pref: Some(0.48),
+            top3: vec![HistoryTopAction {
+                action: act,
+                winrate: win,
+                expected_quality: 31520,
+                completion_prob: 0.99,
+            }],
+            winrate: Some(win),
+        })
+        .collect();
+    let _ = db.insert_completed_session(
+        &mk_session(
+            "audit_sess_04",
+            1_798_218_600,
+            38251,
+            "损毁的水道部件",
+            11250,
+            31520,
+            Some(31500),
+            60,
+        ),
+        HistoryOutcome::Completed,
+        1_798_218_648,
+        &steps_full,
+        11250,
+        31520,
+        18,
+        &unlimited,
+    );
+
+    // 2. Completed (non-max quality collectable with authentic non-linear trajectory)
+    let partial_curve: &[AuditStepRow] = &[
+        (
+            1,
+            0,
+            0,
+            60,
+            764,
+            CraftCondition::Normal,
+            ExpertAction::MuscleMemory,
+            0.84,
+        ),
+        (
+            2,
+            2450,
+            0,
+            50,
+            758,
+            CraftCondition::Normal,
+            ExpertAction::Veneration,
+            0.83,
+        ),
+        (
+            3,
+            5400,
+            0,
+            40,
+            740,
+            CraftCondition::Sturdy,
+            ExpertAction::Groundwork,
+            0.85,
+        ),
+        (
+            4,
+            7850,
+            0,
+            30,
+            722,
+            CraftCondition::Normal,
+            ExpertAction::Manipulation,
+            0.82,
+        ),
+        (
+            5,
+            7850,
+            2100,
+            25,
+            626,
+            CraftCondition::Normal,
+            ExpertAction::Innovation,
+            0.80,
+        ),
+        (
+            6,
+            7850,
+            4900,
+            25,
+            608,
+            CraftCondition::Normal,
+            ExpertAction::PreparatoryTouch,
+            0.78,
+        ),
+        (
+            7,
+            7850,
+            8200,
+            20,
+            568,
+            CraftCondition::Poor,
+            ExpertAction::PrudentTouch,
+            0.71,
+        ),
+        (
+            8,
+            7850,
+            10400,
+            20,
+            543,
+            CraftCondition::Normal,
+            ExpertAction::MasterMend,
+            0.69,
+        ),
+        (
+            9,
+            7850,
+            10400,
+            50,
+            455,
+            CraftCondition::Normal,
+            ExpertAction::Innovation,
+            0.66,
+        ),
+        (
+            10,
+            7850,
+            13600,
+            45,
+            437,
+            CraftCondition::Good,
+            ExpertAction::PreciseTouch,
+            0.74,
+        ),
+        (
+            11,
+            7850,
+            17200,
+            35,
+            419,
+            CraftCondition::Normal,
+            ExpertAction::PrudentTouch,
+            0.64,
+        ),
+        (
+            12,
+            7850,
+            19500,
+            30,
+            394,
+            CraftCondition::Normal,
+            ExpertAction::GreatStrides,
+            0.52,
+        ),
+        (
+            13,
+            7850,
+            21400,
+            20,
+            338,
+            CraftCondition::Normal,
+            ExpertAction::ByregotsBlessing,
+            0.35,
+        ),
+        (
+            14,
+            8900,
+            21400,
+            15,
+            314,
+            CraftCondition::Normal,
+            ExpertAction::CarefulSynthesis,
+            0.22,
+        ),
+        (
+            15,
+            9800,
+            21400,
+            10,
+            307,
+            CraftCondition::Normal,
+            ExpertAction::BasicSynthesis,
+            0.0,
+        ),
+    ];
+    let steps_partial: Vec<HistoryStep> = partial_curve
+        .iter()
+        .enumerate()
+        .map(|(i, &(st, p, q, d, cp, cond, act, win))| HistoryStep {
+            step: st,
+            dt: (i as u32) * 2300,
+            condition: cond,
+            progress: p,
+            quality: q,
+            durability: d,
+            cp,
+            buffs_mask: 0,
+            sturdy_streak: u8::from(cond == CraftCondition::Sturdy),
+            physics_residual_ok: true,
+            inferred_action: Some(act),
+            mode: Some("auto".to_string()),
+            speed_pref: Some(0.48),
+            top3: vec![HistoryTopAction {
+                action: act,
+                winrate: win,
+                expected_quality: 21400,
+                completion_prob: 0.99,
+            }],
+            winrate: Some(win),
+        })
+        .collect();
+    let _ = db.insert_completed_session(
+        &mk_session(
+            "audit_sess_03",
+            1_798_217_400,
+            36405,
+            "无人机用的微型齿轮",
+            9800,
+            26000,
+            Some(24500),
+            60,
+        ),
+        HistoryOutcome::Completed,
+        1_798_217_442,
+        &steps_partial,
+        9800,
+        21400,
+        15,
+        &unlimited,
+    );
+
+    // 3. Broken (durability 0)
+    let mut broken_steps = steps_full[..9].to_vec();
+    if let Some(last) = broken_steps.last_mut() {
+        last.durability = 0;
+        last.winrate = Some(0.0);
+    }
+    let _ = db.insert_completed_session(
+        &mk_session(
+            "audit_sess_02",
+            1_798_215_900,
+            38251,
+            "损毁的水道部件",
+            11250,
+            31520,
+            Some(31500),
+            60,
+        ),
+        HistoryOutcome::Broken,
+        1_798_215_928,
+        &broken_steps,
+        6840,
+        12600,
+        9,
+        &unlimited,
+    );
+
+    // 4. Aborted mid-craft
+    let _ = db.insert_completed_session(
+        &mk_session(
+            "audit_sess_01",
+            1_798_212_300,
+            36412,
+            "宇宙球粒陨石齿轮",
+            10500,
+            28800,
+            Some(28800),
+            70,
+        ),
+        HistoryOutcome::Aborted,
+        1_798_212_316,
+        &steps_full[..6],
+        6840,
+        2600,
+        6,
+        &unlimited,
+    );
+}

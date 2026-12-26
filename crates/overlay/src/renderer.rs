@@ -1,0 +1,1950 @@
+use std::path::Path as FsPath;
+use std::sync::Arc;
+
+use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
+use tiny_skia::{
+    Color as SkiaColor, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke,
+    StrokeDash, Transform,
+};
+
+use crate::scene::{
+    Color, HudAnchor, HudRowStyle, LayerMask, OverlayPrimitive, OverlayScene, SparklineSeries,
+    StrokeStyle,
+};
+use crate::viewport::OverlayViewport;
+
+/// HUD 卡片实测几何布局（用于无头回归断言卡片高度与底部 Sparkline 垂直坐标零跳动）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HudCardLayoutMetrics {
+    pub card_x: f32,
+    pub card_y: f32,
+    pub card_w: f32,
+    pub card_h: f32,
+    pub sparkline_plot_y: Option<f32>,
+    pub sparkline_plot_h: Option<f32>,
+}
+
+/// 软件光栅化输出帧（Premultiplied RGBA8888，天然适配 egui 与 Wayland `wl_shm`）
+#[derive(Debug, Clone)]
+pub struct RenderedFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Premultiplied RGBA8888 字节缓冲，长度恒为 `width * height * 4`
+    pub rgba_premul: Vec<u8>,
+    /// 本帧是否全透明（可用于宿主快速判断或统计）
+    pub is_fully_transparent: bool,
+}
+
+impl RenderedFrame {
+    /// 构造全透明空帧（所有像素 `[0, 0, 0, 0]`）
+    pub fn transparent(width: u32, height: u32) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        Self {
+            width: w,
+            height: h,
+            rgba_premul: vec![0u8; (w as usize) * (h as usize) * 4],
+            is_fully_transparent: true,
+        }
+    }
+
+    /// 转换为小端 `wl_shm::Format::Argb8888`（内存字节序 Premultiplied BGRA8888）
+    pub fn to_bgra_premul(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.rgba_premul.len()];
+        self.write_bgra_premul_into(&mut out);
+        out
+    }
+
+    /// 将当前帧以 Premultiplied BGRA8888 写入目标缓冲（供双缓冲 `wl_shm` 复用，避免额外分配）
+    pub fn write_bgra_premul_into(&self, dst: &mut [u8]) {
+        let len = self.rgba_premul.len().min(dst.len());
+        let (src_chunks, _) = self.rgba_premul[..len].as_chunks::<4>();
+        let (dst_chunks, _) = dst[..len].as_chunks_mut::<4>();
+        for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            d[0] = s[2]; // B
+            d[1] = s[1]; // G
+            d[2] = s[0]; // R
+            d[3] = s[3]; // A
+        }
+    }
+
+    /// 读取 `(x, y)` 处像素的 Premultiplied `[R, G, B, A]`
+    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        Some([
+            self.rgba_premul[idx],
+            self.rgba_premul[idx + 1],
+            self.rgba_premul[idx + 2],
+            self.rgba_premul[idx + 3],
+        ])
+    }
+}
+
+/// 后端无关软件渲染器（基于 `tiny-skia` + `ab_glyph` + 内置 5×7 位图 ASCII 回退）
+#[derive(Clone)]
+pub struct OverlayRenderer {
+    font: Option<FontArc>,
+}
+
+impl Default for OverlayRenderer {
+    fn default() -> Self {
+        Self::new_with_system_fonts()
+    }
+}
+
+impl OverlayRenderer {
+    /// 创建渲染器并尝试自动探测本机常见无衬线 / CJK 字体；未找到时静默回退至内置位图字体
+    pub fn new_with_system_fonts() -> Self {
+        let font = discover_system_font();
+        Self { font }
+    }
+
+    /// 创建仅使用内置 5×7 位图 ASCII 字体的零外部依赖渲染器（适合确定性离线单测）
+    pub fn new_bitmap_only() -> Self {
+        Self { font: None }
+    }
+
+    /// 使用调用方提供的 TTF/OTF 字体字节构造渲染器（如应用内嵌的无衬线 CJK 字体）
+    pub fn with_font_bytes(bytes: Arc<[u8]>) -> Self {
+        let font = FontArc::try_from_vec(bytes.to_vec()).ok();
+        Self { font }
+    }
+
+    /// 运行时替换字体数据
+    pub fn set_font_bytes(&mut self, bytes: &[u8]) -> bool {
+        match FontArc::try_from_vec(bytes.to_vec()) {
+            Ok(f) => {
+                self.font = Some(f);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn has_vector_font(&self) -> bool {
+        self.font.is_some()
+    }
+
+    /// 使用视口默认的逻辑画布尺寸渲染场景
+    pub fn render(
+        &self,
+        scene: &OverlayScene,
+        mask: LayerMask,
+        viewport: &OverlayViewport,
+    ) -> RenderedFrame {
+        let canvas_size = viewport.logical_canvas_size();
+        self.render_to_size(scene, mask, viewport, canvas_size)
+    }
+
+    /// 将场景光栅化到指定像素尺寸 `(canvas_w, canvas_h)`（供 Wayland `configure` 与 egui 预览共用）
+    pub fn render_to_size(
+        &self,
+        scene: &OverlayScene,
+        mask: LayerMask,
+        viewport: &OverlayViewport,
+        canvas_size: (u32, u32),
+    ) -> RenderedFrame {
+        let w = canvas_size.0.max(1);
+        let h = canvas_size.1.max(1);
+        let opacity = scene.opacity.clamp(0.0, 1.0);
+
+        if !viewport.visible || opacity <= 0.0 || !mask.any() {
+            return RenderedFrame::transparent(w, h);
+        }
+
+        let visible_items: Vec<&OverlayPrimitive> = scene
+            .items
+            .iter()
+            .filter(|item| mask.is_enabled(item.layer))
+            .map(|item| &item.primitive)
+            .collect();
+
+        if visible_items.is_empty() {
+            return RenderedFrame::transparent(w, h);
+        }
+
+        let Some(mut pixmap) = Pixmap::new(w, h) else {
+            return RenderedFrame::transparent(w, h);
+        };
+
+        let render_scale = if viewport.mon_w > 0.0 {
+            f64::from(w) / viewport.mon_w
+        } else {
+            1.0
+        };
+        let ui_scale = (render_scale as f32).clamp(0.45, 2.5);
+
+        for prim in visible_items {
+            self.draw_primitive(&mut pixmap, prim, viewport, render_scale, ui_scale, opacity);
+        }
+
+        let data = pixmap.take();
+        let is_fully_transparent = data.as_chunks::<4>().0.iter().all(|px| px[3] == 0);
+        RenderedFrame {
+            width: w,
+            height: h,
+            rgba_premul: data,
+            is_fully_transparent,
+        }
+    }
+
+    /// 精确测量场景中首个 `HudCard` 的卡片外框与底部 Sparkline 绘图区垂直位置（与实际渲染共用完全一致的几何公式）
+    pub fn measure_hud_card_layout(
+        &self,
+        scene: &OverlayScene,
+        mask: LayerMask,
+        viewport: &OverlayViewport,
+        target_size: (u32, u32),
+    ) -> Option<HudCardLayoutMetrics> {
+        let (w, h) = target_size;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let render_scale = if viewport.mon_w > 0.0 {
+            f64::from(w) / viewport.mon_w
+        } else {
+            1.0
+        };
+        let ui_scale = (render_scale as f32).clamp(0.45, 2.5);
+        let (wx, wy, ww, wh) = viewport.clipped_window_rect_logical()?;
+        let rs = render_scale as f32;
+        let vx = wx * rs;
+        let vy = wy * rs;
+        let vw = ww * rs;
+        let vh = wh * rs;
+
+        for item in &scene.items {
+            if !mask.is_enabled(item.layer) {
+                continue;
+            }
+            if let OverlayPrimitive::HudCard {
+                anchor,
+                margin,
+                title,
+                rows,
+                width,
+                sparkline,
+                ..
+            } = &item.primitive
+            {
+                let title_sz = (16.5 * ui_scale).clamp(12.0, 26.0);
+                let hero_sz = (21.5 * ui_scale).clamp(15.0, 32.0);
+                let keycap_sz = (13.5 * ui_scale).clamp(10.0, 20.0);
+                let row_sz = (14.0 * ui_scale).clamp(10.5, 22.0);
+                let muted_sz = (12.5 * ui_scale).clamp(9.5, 19.0);
+                let legend_sz = (11.5 * ui_scale).clamp(9.0, 18.0);
+                let pad_x = 16.0 * ui_scale;
+                let pad_y = 14.0 * ui_scale;
+                let row_gap = 7.0 * ui_scale;
+
+                let (title_w, title_h) = self.measure_text(title, title_sz);
+                let (_, hero_h) = self.measure_text("Ag", hero_sz);
+                let (_, keycap_h) = self.measure_text("Ag", keycap_sz);
+                let (_, row_h) = self.measure_text("Ag", row_sz);
+                let (_, muted_h) = self.measure_text("Ag", muted_sz);
+                let (_, legend_h) = self.measure_text("Ag", legend_sz);
+
+                let mut needed_w = title_w + pad_x * 2.0;
+                let mut row_heights = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let rh = match &row.style {
+                        HudRowStyle::HeroAction {
+                            action_name,
+                            keycap,
+                            strategy_tag,
+                            ..
+                        } => {
+                            let (aw, _) = self.measure_text(action_name, hero_sz);
+                            let kc_w = keycap
+                                .as_deref()
+                                .map(|k| self.measure_text(k, keycap_sz).0 + 18.0 * ui_scale)
+                                .unwrap_or(0.0);
+                            let tag_w = strategy_tag
+                                .as_deref()
+                                .map(|t| self.measure_text(t, legend_sz).0 + 16.0 * ui_scale)
+                                .unwrap_or(0.0);
+                            needed_w =
+                                needed_w.max(pad_x * 2.0 + aw + kc_w + tag_w + 34.0 * ui_scale);
+                            hero_h.max(keycap_h + 8.0 * ui_scale) + 16.0 * ui_scale
+                        }
+                        HudRowStyle::ProgressBar { .. } => {
+                            let (lw, _) = self.measure_text(&row.label, muted_sz);
+                            let (vw_row, _) = self.measure_text(&row.value, muted_sz);
+                            needed_w = needed_w.max(pad_x * 2.0 + lw + vw_row + 18.0 * ui_scale);
+                            muted_h + 11.0 * ui_scale
+                        }
+                        HudRowStyle::Banner => {
+                            let (vw_row, _) = self.measure_text(&row.value, muted_sz);
+                            needed_w = needed_w.max(pad_x * 2.0 + vw_row + 20.0 * ui_scale);
+                            muted_h + 10.0 * ui_scale
+                        }
+                        HudRowStyle::Muted => {
+                            let key_text = format!("{} ", row.label);
+                            let (kw, _) = self.measure_text(&key_text, muted_sz);
+                            let (vw_row, _) = self.measure_text(&row.value, muted_sz);
+                            needed_w = needed_w.max(pad_x * 2.0 + kw + vw_row + 10.0 * ui_scale);
+                            muted_h
+                        }
+                        HudRowStyle::Standard => {
+                            let key_text = format!("{}:", row.label);
+                            let (kw, _) = self.measure_text(&key_text, row_sz);
+                            let (vw_row, _) = self.measure_text(&row.value, row_sz);
+                            needed_w = needed_w
+                                .max(pad_x * 2.0 + kw + 8.0 * ui_scale + vw_row + 6.0 * ui_scale);
+                            row_h
+                        }
+                    };
+                    row_heights.push(rh);
+                }
+
+                let card_w = (*width * ui_scale)
+                    .max(needed_w)
+                    .clamp(200.0, (vw - 24.0).max(200.0));
+                let header_h = title_h + 10.0 * ui_scale;
+                let body_h: f32 = if row_heights.is_empty() {
+                    0.0
+                } else {
+                    row_heights.iter().sum::<f32>()
+                        + (row_heights.len().saturating_sub(1) as f32) * row_gap
+                        + 6.0 * ui_scale
+                };
+                let active_spark = sparkline
+                    .as_ref()
+                    .filter(|sp| sp.series.iter().any(|s| !s.values.is_empty()));
+                let spark_plot_h = active_spark
+                    .map(|sp| (sp.height * ui_scale).clamp(32.0, 96.0))
+                    .unwrap_or(0.0);
+                let spark_section_h = if active_spark.is_some() {
+                    12.0 * ui_scale + legend_h + 7.0 * ui_scale + spark_plot_h + 4.0 * ui_scale
+                } else {
+                    0.0
+                };
+                let card_h =
+                    (pad_y * 2.0 + header_h + body_h + spark_section_h).min((vh - 20.0).max(56.0));
+                let mx = margin.0 * ui_scale;
+                let my = margin.1 * ui_scale;
+                let (cx, cy) = match anchor {
+                    HudAnchor::TopLeft => (vx + mx, vy + my),
+                    HudAnchor::TopRight => (vx + vw - card_w - mx, vy + my),
+                    HudAnchor::BottomLeft => (vx + mx, vy + vh - card_h - my),
+                    HudAnchor::BottomRight => (vx + vw - card_w - mx, vy + vh - card_h - my),
+                };
+                let card_x = cx.clamp(6.0, (w as f32 - card_w - 6.0).max(6.0));
+                let card_y = cy.clamp(6.0, (h as f32 - card_h - 6.0).max(6.0));
+
+                let sep_y = card_y + pad_y + title_h + 7.0 * ui_scale;
+                let rows_limit_y = card_y + card_h - pad_y * 0.6 - spark_section_h;
+                let mut cur_y = sep_y + 8.0 * ui_scale;
+                for &rh in &row_heights {
+                    if cur_y + rh > rows_limit_y + 1.0 {
+                        break;
+                    }
+                    cur_y += rh + row_gap;
+                }
+                let (sparkline_plot_y, sparkline_plot_h) = if active_spark.is_some() {
+                    let spark_sep_y = cur_y + 3.0 * ui_scale;
+                    let leg_y = spark_sep_y + 7.0 * ui_scale;
+                    let plot_y = leg_y + legend_h + 6.0 * ui_scale;
+                    (Some(plot_y), Some(spark_plot_h))
+                } else {
+                    (None, None)
+                };
+                return Some(HudCardLayoutMetrics {
+                    card_x,
+                    card_y,
+                    card_w,
+                    card_h,
+                    sparkline_plot_y,
+                    sparkline_plot_h,
+                });
+            }
+        }
+        None
+    }
+
+    fn draw_primitive(
+        &self,
+        pixmap: &mut Pixmap,
+        prim: &OverlayPrimitive,
+        viewport: &OverlayViewport,
+        render_scale: f64,
+        ui_scale: f32,
+        opacity: f32,
+    ) {
+        match prim {
+            OverlayPrimitive::Rect {
+                space,
+                x,
+                y,
+                width,
+                height,
+                fill,
+                stroke,
+                radius,
+            } => {
+                let (rx, ry, rw, rh) =
+                    viewport.map_rect(*space, *x, *y, *width, *height, render_scale);
+                if !is_finite_rect(rx, ry, rw, rh) || rw <= 0.0 || rh <= 0.0 {
+                    return;
+                }
+                let r = (*radius * ui_scale).max(0.0);
+                if let Some(fill_col) = fill {
+                    fill_rounded_rect(pixmap, rx, ry, rw, rh, r, fill_col.scale_alpha(opacity));
+                }
+                if let Some((stroke_col, stroke_w, style)) = stroke {
+                    stroke_rounded_rect(
+                        pixmap,
+                        rx,
+                        ry,
+                        rw,
+                        rh,
+                        r,
+                        stroke_col.scale_alpha(opacity),
+                        (*stroke_w * ui_scale).max(1.0),
+                        *style,
+                    );
+                }
+            }
+
+            OverlayPrimitive::Crosshair {
+                space,
+                x,
+                y,
+                radius,
+                color,
+                stroke_width,
+            } => {
+                let (cx, cy) = viewport.map_point(*space, *x, *y, render_scale);
+                if !cx.is_finite() || !cy.is_finite() {
+                    return;
+                }
+                let r = (*radius * ui_scale).max(3.0);
+                let sw = (*stroke_width * ui_scale).max(1.0);
+                let col = color.scale_alpha(opacity);
+                draw_line(pixmap, cx - r, cy, cx + r, cy, col, sw, StrokeStyle::Solid);
+                draw_line(pixmap, cx, cy - r, cx, cy + r, col, sw, StrokeStyle::Solid);
+                // 中心小方框增强锚点可读性
+                let dot = (r * 0.25).clamp(2.0, 5.0);
+                stroke_rounded_rect(
+                    pixmap,
+                    cx - dot,
+                    cy - dot,
+                    dot * 2.0,
+                    dot * 2.0,
+                    dot,
+                    col,
+                    sw,
+                    StrokeStyle::Solid,
+                );
+            }
+
+            OverlayPrimitive::Line {
+                space,
+                x0,
+                y0,
+                x1,
+                y1,
+                color,
+                stroke_width,
+                style,
+            } => {
+                let (ax, ay) = viewport.map_point(*space, *x0, *y0, render_scale);
+                let (bx, by) = viewport.map_point(*space, *x1, *y1, render_scale);
+                if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
+                    return;
+                }
+                draw_line(
+                    pixmap,
+                    ax,
+                    ay,
+                    bx,
+                    by,
+                    color.scale_alpha(opacity),
+                    (*stroke_width * ui_scale).max(1.0),
+                    *style,
+                );
+            }
+
+            OverlayPrimitive::Polyline {
+                space,
+                points,
+                color,
+                stroke_width,
+                fill_bottom,
+            } => {
+                if points.is_empty() {
+                    return;
+                }
+                let mapped: Vec<(f32, f32)> = points
+                    .iter()
+                    .filter_map(|&(px, py)| {
+                        let (mx, my) = viewport.map_point(*space, px, py, render_scale);
+                        (mx.is_finite() && my.is_finite()).then_some((mx, my))
+                    })
+                    .collect();
+                if mapped.is_empty() {
+                    return;
+                }
+                let mapped_fill = fill_bottom.and_then(|(by, fc)| {
+                    let (_, my) = viewport.map_point(*space, 0.0, by, render_scale);
+                    my.is_finite().then_some((my, fc.scale_alpha(opacity)))
+                });
+                draw_polyline(
+                    pixmap,
+                    &mapped,
+                    color.scale_alpha(opacity),
+                    (*stroke_width * ui_scale).max(1.0),
+                    mapped_fill,
+                );
+            }
+
+            OverlayPrimitive::Sparkline {
+                space,
+                x,
+                y,
+                width,
+                height,
+                bg_color,
+                border_color,
+                series,
+            } => {
+                let (sx, sy, sw, sh) =
+                    viewport.map_rect(*space, *x, *y, *width, *height, render_scale);
+                if !is_finite_rect(sx, sy, sw, sh) || sw <= 4.0 || sh <= 4.0 {
+                    return;
+                }
+                draw_sparkline_box(
+                    pixmap,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    bg_color.map(|c| c.scale_alpha(opacity)),
+                    border_color.map(|c| c.scale_alpha(opacity)),
+                    series,
+                    ui_scale,
+                    opacity,
+                );
+            }
+
+            OverlayPrimitive::Label {
+                space,
+                x,
+                y,
+                text,
+                text_color,
+                bg_color,
+                font_size,
+                padding,
+                radius,
+            } => {
+                if text.is_empty() {
+                    return;
+                }
+                let (lx, ly) = viewport.map_point(*space, *x, *y, render_scale);
+                if !lx.is_finite() || !ly.is_finite() {
+                    return;
+                }
+                let px_size = (*font_size * ui_scale).clamp(8.0, 48.0);
+                let pad_x = (padding.0 * ui_scale).max(2.0);
+                let pad_y = (padding.1 * ui_scale).max(1.0);
+                let (tw, th) = self.measure_text(text, px_size);
+                let box_w = tw + pad_x * 2.0;
+                let box_h = th + pad_y * 2.0;
+
+                // 贴边时自动向画布内部留安全边距，避免文字被屏幕任意边缘裁切
+                let cw = pixmap.width() as f32;
+                let ch = pixmap.height() as f32;
+                let edge_pad = (6.0 * ui_scale).max(4.0);
+                let bx = lx.clamp(edge_pad, (cw - box_w - edge_pad).max(edge_pad));
+                let by = ly.clamp(edge_pad, (ch - box_h - edge_pad).max(edge_pad));
+
+                let r = (*radius * ui_scale).max(0.0);
+                fill_rounded_rect(
+                    pixmap,
+                    bx,
+                    by,
+                    box_w,
+                    box_h,
+                    r,
+                    bg_color.scale_alpha(opacity),
+                );
+                stroke_rounded_rect(
+                    pixmap,
+                    bx,
+                    by,
+                    box_w,
+                    box_h,
+                    r,
+                    text_color.with_alpha(175).scale_alpha(opacity),
+                    (1.2 * ui_scale).max(1.0),
+                    StrokeStyle::Solid,
+                );
+                self.draw_text(
+                    pixmap,
+                    text,
+                    bx + pad_x,
+                    by + pad_y,
+                    px_size,
+                    text_color.scale_alpha(opacity),
+                );
+            }
+
+            OverlayPrimitive::Grid {
+                space,
+                x,
+                y,
+                width,
+                height,
+                rows,
+                cols,
+                stroke_color,
+                stroke_width,
+                fill,
+                cell_labels,
+                cell_highlights,
+            } => {
+                let rows = (*rows).max(1);
+                let cols = (*cols).max(1);
+                let (gx, gy, gw, gh) =
+                    viewport.map_rect(*space, *x, *y, *width, *height, render_scale);
+                if !is_finite_rect(gx, gy, gw, gh) || gw <= 1.0 || gh <= 1.0 {
+                    return;
+                }
+                let sw = (*stroke_width * ui_scale).max(1.0);
+                if let Some(fill_col) = fill {
+                    fill_rounded_rect(
+                        pixmap,
+                        gx,
+                        gy,
+                        gw,
+                        gh,
+                        2.0 * ui_scale,
+                        fill_col.scale_alpha(opacity),
+                    );
+                }
+
+                let cell_w = gw / f32::from(cols);
+                let cell_h = gh / f32::from(rows);
+
+                // 先画高亮单元格背景
+                for &(idx, hl_col) in cell_highlights {
+                    let total = rows.saturating_mul(cols);
+                    if idx >= total {
+                        continue;
+                    }
+                    let r = idx / cols;
+                    let c = idx % cols;
+                    let cx = gx + f32::from(c) * cell_w;
+                    let cy = gy + f32::from(r) * cell_h;
+                    fill_rounded_rect(
+                        pixmap,
+                        cx + 1.0,
+                        cy + 1.0,
+                        (cell_w - 2.0).max(1.0),
+                        (cell_h - 2.0).max(1.0),
+                        1.5 * ui_scale,
+                        hl_col.scale_alpha(opacity),
+                    );
+                }
+
+                // 网格分割线与外框
+                let line_col = stroke_color.scale_alpha(opacity);
+                for c in 1..cols {
+                    let lx = gx + f32::from(c) * cell_w;
+                    draw_line(
+                        pixmap,
+                        lx,
+                        gy,
+                        lx,
+                        gy + gh,
+                        line_col,
+                        sw,
+                        StrokeStyle::Solid,
+                    );
+                }
+                for r in 1..rows {
+                    let ly = gy + f32::from(r) * cell_h;
+                    draw_line(
+                        pixmap,
+                        gx,
+                        ly,
+                        gx + gw,
+                        ly,
+                        line_col,
+                        sw,
+                        StrokeStyle::Solid,
+                    );
+                }
+                stroke_rounded_rect(
+                    pixmap,
+                    gx,
+                    gy,
+                    gw,
+                    gh,
+                    2.0 * ui_scale,
+                    line_col,
+                    sw,
+                    StrokeStyle::Solid,
+                );
+
+                // 单元格角标（仅当单元格足够容纳时绘制，保持简洁）
+                if cell_w >= 14.0 && cell_h >= 12.0 {
+                    let font_sz = (cell_h * 0.28).clamp(8.5, 13.0);
+                    let label_fg = Color::WHITE.scale_alpha(opacity);
+                    let label_bg = Color::rgba(10, 14, 20, 196).scale_alpha(opacity);
+                    let total = usize::from(rows) * usize::from(cols);
+                    for (idx, text) in cell_labels.iter().take(total).enumerate() {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let r = (idx / usize::from(cols)) as f32;
+                        let c = (idx % usize::from(cols)) as f32;
+                        let cx = gx + c * cell_w + 2.0;
+                        let cy = gy + r * cell_h + 2.0;
+                        let (tw, th) = self.measure_text(text, font_sz);
+                        let pill_w = (tw + 4.0).min((cell_w - 4.0).max(4.0));
+                        let pill_h = (th + 2.0).min((cell_h - 4.0).max(4.0));
+                        fill_rounded_rect(pixmap, cx, cy, pill_w, pill_h, 2.0, label_bg);
+                        self.draw_text(pixmap, text, cx + 2.0, cy + 1.0, font_sz, label_fg);
+                    }
+                }
+            }
+
+            OverlayPrimitive::HudCard {
+                anchor,
+                margin,
+                title,
+                rows,
+                bg_color,
+                border_color,
+                title_color,
+                width,
+                sparkline,
+            } => {
+                let Some((wx, wy, ww, wh)) = viewport.clipped_window_rect_logical() else {
+                    return;
+                };
+                let rs = render_scale as f32;
+                let vx = wx * rs;
+                let vy = wy * rs;
+                let vw = ww * rs;
+                let vh = wh * rs;
+
+                let title_sz = (16.5 * ui_scale).clamp(12.0, 26.0);
+                let hero_sz = (21.5 * ui_scale).clamp(15.0, 32.0);
+                let keycap_sz = (13.5 * ui_scale).clamp(10.0, 20.0);
+                let row_sz = (14.0 * ui_scale).clamp(10.5, 22.0);
+                let muted_sz = (12.5 * ui_scale).clamp(9.5, 19.0);
+                let legend_sz = (11.5 * ui_scale).clamp(9.0, 18.0);
+                let pad_x = 16.0 * ui_scale;
+                let pad_y = 14.0 * ui_scale;
+                let row_gap = 7.0 * ui_scale;
+
+                let (title_w, title_h) = self.measure_text(title, title_sz);
+                let (_, hero_h) = self.measure_text("Ag", hero_sz);
+                let (_, keycap_h) = self.measure_text("Ag", keycap_sz);
+                let (_, row_h) = self.measure_text("Ag", row_sz);
+                let (_, muted_h) = self.measure_text("Ag", muted_sz);
+                let (_, legend_h) = self.measure_text("Ag", legend_sz);
+
+                // 计算每行所需高度与最小宽度
+                let mut needed_w = title_w + pad_x * 2.0;
+                let mut row_heights = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let h = match &row.style {
+                        HudRowStyle::HeroAction {
+                            action_name,
+                            keycap,
+                            strategy_tag,
+                            ..
+                        } => {
+                            let (aw, _) = self.measure_text(action_name, hero_sz);
+                            let kc_w = keycap
+                                .as_deref()
+                                .map(|k| self.measure_text(k, keycap_sz).0 + 18.0 * ui_scale)
+                                .unwrap_or(0.0);
+                            let tag_w = strategy_tag
+                                .as_deref()
+                                .map(|t| self.measure_text(t, legend_sz).0 + 16.0 * ui_scale)
+                                .unwrap_or(0.0);
+                            needed_w =
+                                needed_w.max(pad_x * 2.0 + aw + kc_w + tag_w + 34.0 * ui_scale);
+                            hero_h.max(keycap_h + 8.0 * ui_scale) + 16.0 * ui_scale
+                        }
+                        HudRowStyle::ProgressBar { .. } => {
+                            let (lw, _) = self.measure_text(&row.label, muted_sz);
+                            let (vw_row, _) = self.measure_text(&row.value, muted_sz);
+                            needed_w = needed_w.max(pad_x * 2.0 + lw + vw_row + 18.0 * ui_scale);
+                            muted_h + 11.0 * ui_scale
+                        }
+                        HudRowStyle::Banner => {
+                            let (vw_row, _) = self.measure_text(&row.value, muted_sz);
+                            needed_w = needed_w.max(pad_x * 2.0 + vw_row + 20.0 * ui_scale);
+                            muted_h + 10.0 * ui_scale
+                        }
+                        HudRowStyle::Muted => {
+                            let key_text = format!("{} ", row.label);
+                            let (kw, _) = self.measure_text(&key_text, muted_sz);
+                            let (vw_row, _) = self.measure_text(&row.value, muted_sz);
+                            needed_w = needed_w.max(pad_x * 2.0 + kw + vw_row + 10.0 * ui_scale);
+                            muted_h
+                        }
+                        HudRowStyle::Standard => {
+                            let key_text = format!("{}:", row.label);
+                            let (kw, _) = self.measure_text(&key_text, row_sz);
+                            let (vw_row, _) = self.measure_text(&row.value, row_sz);
+                            needed_w = needed_w
+                                .max(pad_x * 2.0 + kw + 8.0 * ui_scale + vw_row + 6.0 * ui_scale);
+                            row_h
+                        }
+                    };
+                    row_heights.push(h);
+                }
+
+                let card_w = (*width * ui_scale)
+                    .max(needed_w)
+                    .clamp(200.0, (vw - 24.0).max(200.0));
+                let header_h = title_h + 10.0 * ui_scale;
+                let body_h: f32 = if row_heights.is_empty() {
+                    0.0
+                } else {
+                    row_heights.iter().sum::<f32>()
+                        + (row_heights.len().saturating_sub(1) as f32) * row_gap
+                        + 6.0 * ui_scale
+                };
+                let active_spark = sparkline
+                    .as_ref()
+                    .filter(|sp| sp.series.iter().any(|s| !s.values.is_empty()));
+                let spark_plot_h = active_spark
+                    .map(|sp| (sp.height * ui_scale).clamp(32.0, 96.0))
+                    .unwrap_or(0.0);
+                let spark_section_h = if active_spark.is_some() {
+                    12.0 * ui_scale + legend_h + 7.0 * ui_scale + spark_plot_h + 4.0 * ui_scale
+                } else {
+                    0.0
+                };
+                let card_h =
+                    (pad_y * 2.0 + header_h + body_h + spark_section_h).min((vh - 20.0).max(56.0));
+
+                let mx = margin.0 * ui_scale;
+                let my = margin.1 * ui_scale;
+                let (cx, cy) = match anchor {
+                    HudAnchor::TopLeft => (vx + mx, vy + my),
+                    HudAnchor::TopRight => (vx + vw - card_w - mx, vy + my),
+                    HudAnchor::BottomLeft => (vx + mx, vy + vh - card_h - my),
+                    HudAnchor::BottomRight => (vx + vw - card_w - mx, vy + vh - card_h - my),
+                };
+
+                let cw = pixmap.width() as f32;
+                let ch = pixmap.height() as f32;
+                let x = cx.clamp(6.0, (cw - card_w - 6.0).max(6.0));
+                let y = cy.clamp(6.0, (ch - card_h - 6.0).max(6.0));
+                let radius = 9.0 * ui_scale;
+
+                // 柔和暗玻璃底板 + 极细 1px 外边框 + 顶部柔和 1px 高光描边
+                fill_rounded_rect(
+                    pixmap,
+                    x,
+                    y,
+                    card_w,
+                    card_h,
+                    radius,
+                    bg_color.scale_alpha(opacity),
+                );
+                stroke_rounded_rect(
+                    pixmap,
+                    x,
+                    y,
+                    card_w,
+                    card_h,
+                    radius,
+                    border_color.scale_alpha(opacity),
+                    (1.1 * ui_scale).max(1.0),
+                    StrokeStyle::Solid,
+                );
+                draw_line(
+                    pixmap,
+                    x + radius,
+                    y + (1.0 * ui_scale).max(1.0),
+                    x + card_w - radius,
+                    y + (1.0 * ui_scale).max(1.0),
+                    Color::rgba(255, 255, 255, 34).scale_alpha(opacity),
+                    (1.0 * ui_scale).max(1.0),
+                    StrokeStyle::Solid,
+                );
+
+                // 标题与极细分隔线
+                self.draw_text(
+                    pixmap,
+                    title,
+                    x + pad_x,
+                    y + pad_y,
+                    title_sz,
+                    title_color.scale_alpha(opacity),
+                );
+                let sep_y = y + pad_y + title_h + 7.0 * ui_scale;
+                draw_line(
+                    pixmap,
+                    x + pad_x,
+                    sep_y,
+                    x + card_w - pad_x,
+                    sep_y,
+                    Color::rgba(255, 255, 255, 26).scale_alpha(opacity),
+                    (1.0 * ui_scale).max(1.0),
+                    StrokeStyle::Solid,
+                );
+
+                // 渲染各样式行（为底部 Sparkline 预留专属空间，绝不重叠贴死）
+                let rows_limit_y = y + card_h - pad_y * 0.6 - spark_section_h;
+                let mut cur_y = sep_y + 8.0 * ui_scale;
+                let key_col = Color::rgba(154, 166, 186, 232).scale_alpha(opacity);
+                let default_val_col = Color::rgb(236, 240, 248).scale_alpha(opacity);
+                let inner_w = card_w - pad_x * 2.0;
+
+                for (row, &rh) in rows.iter().zip(row_heights.iter()) {
+                    if cur_y + rh > rows_limit_y + 1.0 {
+                        break;
+                    }
+                    match &row.style {
+                        HudRowStyle::HeroAction {
+                            action_name,
+                            keycap,
+                            strategy_tag,
+                            kill_zone,
+                        } => {
+                            let accent = if *kill_zone {
+                                Color::GREEN
+                            } else {
+                                Color::rgb(248, 198, 76)
+                            };
+                            let box_r = 6.0 * ui_scale;
+                            fill_rounded_rect(
+                                pixmap,
+                                x + pad_x,
+                                cur_y,
+                                inner_w,
+                                rh,
+                                box_r,
+                                Color::rgba(255, 255, 255, 14).scale_alpha(opacity),
+                            );
+                            stroke_rounded_rect(
+                                pixmap,
+                                x + pad_x,
+                                cur_y,
+                                inner_w,
+                                rh,
+                                box_r,
+                                accent.with_alpha(128).scale_alpha(opacity),
+                                (1.1 * ui_scale).max(1.0),
+                                StrokeStyle::Solid,
+                            );
+                            // 左侧精致强调色细条
+                            fill_rounded_rect(
+                                pixmap,
+                                x + pad_x + 2.0 * ui_scale,
+                                cur_y + 5.0 * ui_scale,
+                                (3.0 * ui_scale).max(2.0),
+                                (rh - 10.0 * ui_scale).max(4.0),
+                                1.5 * ui_scale,
+                                accent.scale_alpha(opacity),
+                            );
+
+                            let text_x = x + pad_x + 11.0 * ui_scale;
+                            let name_y = cur_y + (rh - hero_h) * 0.5;
+                            let name_col = Color::rgb(252, 254, 255).scale_alpha(opacity);
+                            // 轻微半像素双描增强大号推荐技能清晰度
+                            self.draw_text(pixmap, action_name, text_x, name_y, hero_sz, name_col);
+                            self.draw_text(
+                                pixmap,
+                                action_name,
+                                text_x + 0.5,
+                                name_y,
+                                hero_sz,
+                                name_col.with_alpha((f32::from(name_col.a) * 0.65) as u8),
+                            );
+
+                            // 右侧独立高对比键帽 + 策略标签
+                            let mut right_cursor = x + card_w - pad_x - 8.0 * ui_scale;
+                            if let Some(kc) = keycap.as_deref().filter(|s| !s.is_empty()) {
+                                let (kw, _) = self.measure_text(kc, keycap_sz);
+                                let kc_pad_x = 8.0 * ui_scale;
+                                let kc_w = kw + kc_pad_x * 2.0;
+                                let kc_h = keycap_h + 7.0 * ui_scale;
+                                let kc_x = right_cursor - kc_w;
+                                let kc_y = cur_y + (rh - kc_h) * 0.5;
+                                fill_rounded_rect(
+                                    pixmap,
+                                    kc_x,
+                                    kc_y,
+                                    kc_w,
+                                    kc_h,
+                                    4.0 * ui_scale,
+                                    Color::rgba(32, 40, 56, 248).scale_alpha(opacity),
+                                );
+                                stroke_rounded_rect(
+                                    pixmap,
+                                    kc_x,
+                                    kc_y,
+                                    kc_w,
+                                    kc_h,
+                                    4.0 * ui_scale,
+                                    accent.with_alpha(220).scale_alpha(opacity),
+                                    (1.2 * ui_scale).max(1.0),
+                                    StrokeStyle::Solid,
+                                );
+                                self.draw_text(
+                                    pixmap,
+                                    kc,
+                                    kc_x + kc_pad_x,
+                                    kc_y + 3.5 * ui_scale,
+                                    keycap_sz,
+                                    accent.scale_alpha(opacity),
+                                );
+                                right_cursor = kc_x - 6.0 * ui_scale;
+                            }
+
+                            if let Some(tag) = strategy_tag.as_deref().filter(|s| !s.is_empty()) {
+                                let (tw, _) = self.measure_text(tag, legend_sz);
+                                let (aw, _) = self.measure_text(action_name, hero_sz);
+                                let tag_pad_x = 6.0 * ui_scale;
+                                let tag_w = tw + tag_pad_x * 2.0;
+                                let tag_x = right_cursor - tag_w;
+                                if tag_x > text_x + aw + 6.0 * ui_scale {
+                                    let tag_h = legend_h + 5.0 * ui_scale;
+                                    let tag_y = cur_y + (rh - tag_h) * 0.5;
+                                    fill_rounded_rect(
+                                        pixmap,
+                                        tag_x,
+                                        tag_y,
+                                        tag_w,
+                                        tag_h,
+                                        3.5 * ui_scale,
+                                        accent.with_alpha(34).scale_alpha(opacity),
+                                    );
+                                    self.draw_text(
+                                        pixmap,
+                                        tag,
+                                        tag_x + tag_pad_x,
+                                        tag_y + 2.5 * ui_scale,
+                                        legend_sz,
+                                        accent.scale_alpha(opacity),
+                                    );
+                                }
+                            }
+                        }
+
+                        HudRowStyle::ProgressBar {
+                            ratio,
+                            bar_color,
+                            target_ratio,
+                        } => {
+                            self.draw_text(pixmap, &row.label, x + pad_x, cur_y, muted_sz, key_col);
+                            let (vw_txt, _) = self.measure_text(&row.value, muted_sz);
+                            let val_x =
+                                (x + card_w - pad_x - vw_txt).max(x + pad_x + 42.0 * ui_scale);
+                            self.draw_text(
+                                pixmap,
+                                &row.value,
+                                val_x,
+                                cur_y,
+                                muted_sz,
+                                Color::rgb(226, 232, 242).scale_alpha(opacity),
+                            );
+
+                            let bar_y = cur_y + muted_h + 4.0 * ui_scale;
+                            let bar_h = (5.0 * ui_scale).max(4.0);
+                            let bar_r = bar_h * 0.5;
+                            fill_rounded_rect(
+                                pixmap,
+                                x + pad_x,
+                                bar_y,
+                                inner_w,
+                                bar_h,
+                                bar_r,
+                                Color::rgba(255, 255, 255, 24).scale_alpha(opacity),
+                            );
+                            let f = ratio.clamp(0.0, 1.0);
+                            if f > 0.002 {
+                                let fw = (inner_w * f).max(bar_h).min(inner_w);
+                                fill_rounded_rect(
+                                    pixmap,
+                                    x + pad_x,
+                                    bar_y,
+                                    fw,
+                                    bar_h,
+                                    bar_r,
+                                    bar_color.scale_alpha(opacity),
+                                );
+                            }
+                            if let Some(tr) = target_ratio.filter(|&r| r > 0.0 && r < 0.999) {
+                                let tx = x + pad_x + inner_w * tr.clamp(0.0, 1.0);
+                                draw_line(
+                                    pixmap,
+                                    tx,
+                                    bar_y - 1.5 * ui_scale,
+                                    tx,
+                                    bar_y + bar_h + 1.5 * ui_scale,
+                                    Color::AMBER.scale_alpha(opacity),
+                                    (1.5 * ui_scale).max(1.2),
+                                    StrokeStyle::Solid,
+                                );
+                            }
+                        }
+
+                        HudRowStyle::Banner => {
+                            let col = row.value_color.unwrap_or(Color::AMBER);
+                            fill_rounded_rect(
+                                pixmap,
+                                x + pad_x,
+                                cur_y,
+                                inner_w,
+                                rh,
+                                5.0 * ui_scale,
+                                col.with_alpha(30).scale_alpha(opacity),
+                            );
+                            stroke_rounded_rect(
+                                pixmap,
+                                x + pad_x,
+                                cur_y,
+                                inner_w,
+                                rh,
+                                5.0 * ui_scale,
+                                col.with_alpha(120).scale_alpha(opacity),
+                                (1.0 * ui_scale).max(1.0),
+                                StrokeStyle::Solid,
+                            );
+                            self.draw_text(
+                                pixmap,
+                                &row.value,
+                                x + pad_x + 8.0 * ui_scale,
+                                cur_y + 5.0 * ui_scale,
+                                muted_sz,
+                                col.scale_alpha(opacity),
+                            );
+                        }
+
+                        HudRowStyle::Muted => {
+                            let key_text = row.label.as_str();
+                            self.draw_text(
+                                pixmap,
+                                key_text,
+                                x + pad_x,
+                                cur_y,
+                                muted_sz,
+                                Color::rgba(134, 146, 168, 225).scale_alpha(opacity),
+                            );
+                            let (kw, _) = self.measure_text(key_text, muted_sz);
+                            let val_x = x + pad_x + kw + 8.0 * ui_scale;
+                            let val_col = row
+                                .value_color
+                                .unwrap_or(Color::rgb(176, 186, 202))
+                                .scale_alpha(opacity);
+                            self.draw_text(pixmap, &row.value, val_x, cur_y, muted_sz, val_col);
+                        }
+
+                        HudRowStyle::Standard => {
+                            let key_text = format!("{}:", row.label);
+                            self.draw_text(pixmap, &key_text, x + pad_x, cur_y, row_sz, key_col);
+                            let (kw, _) = self.measure_text(&key_text, row_sz);
+                            let val_x = x + pad_x + kw + 8.0 * ui_scale;
+                            let val_col = row
+                                .value_color
+                                .map(|c| c.scale_alpha(opacity))
+                                .unwrap_or(default_val_col);
+                            self.draw_text(pixmap, &row.value, val_x, cur_y, row_sz, val_col);
+                        }
+                    }
+                    cur_y += rh + row_gap;
+                }
+
+                // 底部迷你走势图（Sparkline：舒适留白，绝不与上方文字或卡片底边贴死）
+                if let Some(sp) = active_spark {
+                    let spark_sep_y = cur_y + 3.0 * ui_scale;
+                    if spark_sep_y + legend_h + spark_plot_h <= y + card_h - pad_y * 0.4 {
+                        draw_line(
+                            pixmap,
+                            x + pad_x,
+                            spark_sep_y,
+                            x + card_w - pad_x,
+                            spark_sep_y,
+                            Color::rgba(255, 255, 255, 24).scale_alpha(opacity),
+                            (1.0 * ui_scale).max(1.0),
+                            StrokeStyle::Solid,
+                        );
+
+                        // 图例行（左：颜色小短线 + 序列名；右：步数与胜率摘要）
+                        let leg_y = spark_sep_y + 7.0 * ui_scale;
+                        let mut leg_x = x + pad_x;
+                        let swatch_w = 10.0 * ui_scale;
+                        let line_mid_y = leg_y + legend_h * 0.52;
+                        for s in &sp.series {
+                            if s.label.is_empty() {
+                                continue;
+                            }
+                            draw_line(
+                                pixmap,
+                                leg_x,
+                                line_mid_y,
+                                leg_x + swatch_w,
+                                line_mid_y,
+                                s.color.scale_alpha(opacity),
+                                (2.2 * ui_scale).max(1.6),
+                                StrokeStyle::Solid,
+                            );
+                            leg_x += swatch_w + 4.0 * ui_scale;
+                            self.draw_text(
+                                pixmap,
+                                &s.label,
+                                leg_x,
+                                leg_y,
+                                legend_sz,
+                                Color::rgba(196, 206, 222, 232).scale_alpha(opacity),
+                            );
+                            let (lw, _) = self.measure_text(&s.label, legend_sz);
+                            leg_x += lw + 10.0 * ui_scale;
+                        }
+
+                        if let Some(ref summary) = sp.summary_label {
+                            let (sw_txt, _) = self.measure_text(summary, legend_sz);
+                            let right_x = (x + card_w - pad_x - sw_txt).max(leg_x + 4.0 * ui_scale);
+                            if right_x + sw_txt <= x + card_w - pad_x + 1.0 {
+                                self.draw_text(
+                                    pixmap,
+                                    summary,
+                                    right_x,
+                                    leg_y,
+                                    legend_sz,
+                                    Color::AMBER.scale_alpha(opacity),
+                                );
+                            }
+                        }
+
+                        let plot_y = leg_y + legend_h + 6.0 * ui_scale;
+                        let plot_w = inner_w.max(40.0);
+                        draw_sparkline_box(
+                            pixmap,
+                            x + pad_x,
+                            plot_y,
+                            plot_w,
+                            spark_plot_h,
+                            Some(Color::rgba(6, 9, 15, 218).scale_alpha(opacity)),
+                            Some(Color::rgba(255, 255, 255, 28).scale_alpha(opacity)),
+                            &sp.series,
+                            ui_scale,
+                            opacity,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn measure_text(&self, text: &str, px_size: f32) -> (f32, f32) {
+        if let Some(font) = &self.font {
+            let scaled = font.as_scaled(PxScale::from(px_size));
+            let mut width = 0.0f32;
+            let mut prev = None;
+            for ch in text.chars() {
+                let gid = scaled.glyph_id(ch);
+                if let Some(p) = prev {
+                    width += scaled.kern(p, gid);
+                }
+                width += scaled.h_advance(gid);
+                prev = Some(gid);
+            }
+            let height = (scaled.ascent() - scaled.descent()).max(px_size);
+            (width.max(1.0), height)
+        } else {
+            let scale = bitmap_scale(px_size);
+            let char_w = 6.0 * scale;
+            let char_h = 7.0 * scale;
+            let count = text.chars().count().max(1) as f32;
+            (count * char_w, char_h)
+        }
+    }
+
+    fn draw_text(
+        &self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        x: f32,
+        y: f32,
+        px_size: f32,
+        color: Color,
+    ) {
+        if color.a == 0 || text.is_empty() {
+            return;
+        }
+        if let Some(font) = &self.font {
+            let scaled = font.as_scaled(PxScale::from(px_size));
+            let baseline = y + scaled.ascent();
+            let mut caret_x = x;
+            let mut prev = None;
+            let pw = pixmap.width() as i32;
+            let ph = pixmap.height() as i32;
+            let buf = pixmap.data_mut();
+
+            for ch in text.chars() {
+                let gid = scaled.glyph_id(ch);
+                if let Some(p) = prev {
+                    caret_x += scaled.kern(p, gid);
+                }
+                let glyph =
+                    gid.with_scale_and_position(PxScale::from(px_size), point(caret_x, baseline));
+                if let Some(outlined) = font.outline_glyph(glyph) {
+                    let bounds = outlined.px_bounds();
+                    let min_x = bounds.min.x.floor() as i32;
+                    let min_y = bounds.min.y.floor() as i32;
+                    outlined.draw(|gx, gy, cov| {
+                        if cov <= 0.01 {
+                            return;
+                        }
+                        let px = min_x + gx as i32;
+                        let py = min_y + gy as i32;
+                        if px >= 0 && py >= 0 && px < pw && py < ph {
+                            let idx = ((py as usize) * (pw as usize) + (px as usize)) * 4;
+                            blend_premul_pixel(&mut buf[idx..idx + 4], color, cov.clamp(0.0, 1.0));
+                        }
+                    });
+                }
+                caret_x += scaled.h_advance(gid);
+                prev = Some(gid);
+            }
+        } else {
+            draw_bitmap_text(pixmap, text, x, y, px_size, color);
+        }
+    }
+}
+
+fn is_finite_rect(x: f32, y: f32, w: f32, h: f32) -> bool {
+    x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()
+}
+
+fn to_skia_paint(color: Color) -> Paint<'static> {
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    paint.set_color(SkiaColor::from_rgba8(color.r, color.g, color.b, color.a));
+    paint
+}
+
+fn build_rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = radius.clamp(0.0, (w.min(h) * 0.5).max(0.0));
+    let mut pb = PathBuilder::new();
+    if r <= 0.25 {
+        pb.move_to(x, y);
+        pb.line_to(x + w, y);
+        pb.line_to(x + w, y + h);
+        pb.line_to(x, y + h);
+        pb.close();
+    } else {
+        // 标准四分之一圆三次贝塞尔控制点比例
+        let k = 0.552_284_8 * r;
+        let x0 = x;
+        let y0 = y;
+        let x1 = x + w;
+        let y1 = y + h;
+
+        pb.move_to(x0 + r, y0);
+        pb.line_to(x1 - r, y0);
+        pb.cubic_to(x1 - r + k, y0, x1, y0 + r - k, x1, y0 + r);
+        pb.line_to(x1, y1 - r);
+        pb.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
+        pb.line_to(x0 + r, y1);
+        pb.cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r);
+        pb.line_to(x0, y0 + r);
+        pb.cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0);
+        pb.close();
+    }
+    pb.finish()
+}
+
+fn fill_rounded_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    color: Color,
+) {
+    if color.a == 0 {
+        return;
+    }
+    let Some(path) = build_rounded_rect_path(x, y, w, h, radius) else {
+        return;
+    };
+    let paint = to_skia_paint(color);
+    pixmap.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_rounded_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    color: Color,
+    width: f32,
+    style: StrokeStyle,
+) {
+    if color.a == 0 || width <= 0.0 {
+        return;
+    }
+    let Some(path) = build_rounded_rect_path(x, y, w, h, radius) else {
+        return;
+    };
+    let paint = to_skia_paint(color);
+    let mut stroke = Stroke {
+        width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    if let StrokeStyle::Dashed { dash, gap } = style {
+        stroke.dash = StrokeDash::new(vec![dash.max(1.0), gap.max(1.0)], 0.0);
+    }
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_line(
+    pixmap: &mut Pixmap,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    color: Color,
+    width: f32,
+    style: StrokeStyle,
+) {
+    if color.a == 0 || width <= 0.0 {
+        return;
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
+    let Some(path) = pb.finish() else {
+        return;
+    };
+    let paint = to_skia_paint(color);
+    let mut stroke = Stroke {
+        width,
+        line_cap: LineCap::Square,
+        ..Stroke::default()
+    };
+    if let StrokeStyle::Dashed { dash, gap } = style {
+        stroke.dash = StrokeDash::new(vec![dash.max(1.0), gap.max(1.0)], 0.0);
+    }
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+
+fn draw_polyline(
+    pixmap: &mut Pixmap,
+    points: &[(f32, f32)],
+    color: Color,
+    width: f32,
+    fill_bottom: Option<(f32, Color)>,
+) {
+    if points.is_empty() || (color.a == 0 && fill_bottom.is_none_or(|(_, c)| c.a == 0)) {
+        return;
+    }
+
+    if let Some((bottom_y, fill_col)) = fill_bottom
+        && fill_col.a > 0
+        && points.len() >= 2
+    {
+        let mut fpb = PathBuilder::new();
+        fpb.move_to(points[0].0, bottom_y);
+        for &(px, py) in points {
+            fpb.line_to(px, py);
+        }
+        if let Some(&(last_x, _)) = points.last() {
+            fpb.line_to(last_x, bottom_y);
+        }
+        fpb.close();
+        if let Some(fill_path) = fpb.finish() {
+            let paint = to_skia_paint(fill_col);
+            pixmap.fill_path(
+                &fill_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    if color.a == 0 || width <= 0.0 {
+        return;
+    }
+    if points.len() == 1 {
+        let (px, py) = points[0];
+        let r = (width * 1.1).clamp(1.5, 4.0);
+        fill_rounded_rect(pixmap, px - r, py - r, r * 2.0, r * 2.0, r, color);
+        return;
+    }
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(points[0].0, points[0].1);
+    for &(px, py) in &points[1..] {
+        pb.line_to(px, py);
+    }
+    let Some(path) = pb.finish() else {
+        return;
+    };
+    let paint = to_skia_paint(color);
+    let stroke = Stroke {
+        width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_sparkline_box(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    bg_color: Option<Color>,
+    border_color: Option<Color>,
+    series: &[SparklineSeries],
+    ui_scale: f32,
+    opacity: f32,
+) {
+    let radius = 5.0 * ui_scale;
+    if let Some(bg) = bg_color {
+        fill_rounded_rect(pixmap, x, y, w, h, radius, bg);
+    }
+
+    let pad_x = 6.0 * ui_scale;
+    let pad_y = 6.0 * ui_scale;
+    let inner_x = x + pad_x;
+    let inner_y = y + pad_y;
+    let inner_w = (w - pad_x * 2.0).max(2.0);
+    let inner_h = (h - pad_y * 2.0).max(2.0);
+    let bottom_y = inner_y + inner_h;
+
+    // 淡色 50% 中线与 25%/75% 辅助微线
+    let grid_50 = Color::rgba(148, 164, 188, 62).scale_alpha(opacity);
+    let grid_25 = Color::rgba(148, 164, 188, 30).scale_alpha(opacity);
+    draw_line(
+        pixmap,
+        inner_x,
+        inner_y + inner_h * 0.5,
+        inner_x + inner_w,
+        inner_y + inner_h * 0.5,
+        grid_50,
+        (1.0 * ui_scale).max(0.8),
+        StrokeStyle::Dashed {
+            dash: 4.0 * ui_scale,
+            gap: 3.0 * ui_scale,
+        },
+    );
+    for frac in [0.25f32, 0.75] {
+        let gy = inner_y + inner_h * frac;
+        draw_line(
+            pixmap,
+            inner_x,
+            gy,
+            inner_x + inner_w,
+            gy,
+            grid_25,
+            (0.8 * ui_scale).max(0.7),
+            StrokeStyle::Solid,
+        );
+    }
+
+    let max_len = series.iter().map(|s| s.values.len()).max().unwrap_or(0);
+    if max_len == 0 {
+        if let Some(border) = border_color {
+            stroke_rounded_rect(
+                pixmap,
+                x,
+                y,
+                w,
+                h,
+                radius,
+                border,
+                (1.0 * ui_scale).max(1.0),
+                StrokeStyle::Solid,
+            );
+        }
+        return;
+    }
+
+    // 先绘制带柔和面积填充的底曲线（如琥珀金胜率面积），再绘制清晰折线与末点高亮
+    for s in series {
+        if s.values.is_empty() {
+            continue;
+        }
+        let n = s.values.len();
+        let denom = max_len.saturating_sub(1).max(1) as f32;
+        let pts: Vec<(f32, f32)> = if n == 1 {
+            let v = s.values[0].clamp(0.0, 1.0);
+            let py = bottom_y - v * inner_h;
+            vec![(inner_x, py), (inner_x + inner_w * 0.12, py)]
+        } else {
+            s.values
+                .iter()
+                .enumerate()
+                .map(|(i, &raw)| {
+                    let t = (i as f32 / denom).clamp(0.0, 1.0);
+                    let v = raw.clamp(0.0, 1.0);
+                    (inner_x + t * inner_w, bottom_y - v * inner_h)
+                })
+                .collect()
+        };
+
+        let fill_opt = s.fill_color.map(|fc| (bottom_y, fc.scale_alpha(opacity)));
+        let stroke_col = s.color.scale_alpha(opacity);
+        let sw = (s.stroke_width * ui_scale).max(1.2);
+        draw_polyline(pixmap, &pts, stroke_col, sw, fill_opt);
+
+        if let Some(&(lx, ly)) = pts.last() {
+            let dot_r = (2.2 * ui_scale).clamp(1.8, 3.8);
+            fill_rounded_rect(
+                pixmap,
+                lx - dot_r,
+                ly - dot_r,
+                dot_r * 2.0,
+                dot_r * 2.0,
+                dot_r,
+                stroke_col,
+            );
+        }
+    }
+
+    if let Some(border) = border_color {
+        stroke_rounded_rect(
+            pixmap,
+            x,
+            y,
+            w,
+            h,
+            radius,
+            border,
+            (1.0 * ui_scale).max(1.0),
+            StrokeStyle::Solid,
+        );
+    }
+}
+
+/// Premultiplied RGBA8888 Source-Over 像素混合（严格维持 `r,g,b <= a` 预乘不变量）
+fn blend_premul_pixel(dst: &mut [u8], src: Color, coverage: f32) {
+    let sa = (f32::from(src.a) / 255.0) * coverage;
+    if sa <= 0.0 {
+        return;
+    }
+    let sr = (f32::from(src.r) / 255.0) * sa;
+    let sg = (f32::from(src.g) / 255.0) * sa;
+    let sb = (f32::from(src.b) / 255.0) * sa;
+
+    let inv_sa = 1.0 - sa;
+    let dr = f32::from(dst[0]) / 255.0;
+    let dg = f32::from(dst[1]) / 255.0;
+    let db = f32::from(dst[2]) / 255.0;
+    let da = f32::from(dst[3]) / 255.0;
+
+    let out_a = (sa + da * inv_sa).clamp(0.0, 1.0);
+    let out_a_u8 = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    let out_r_u8 = ((sr + dr * inv_sa) * 255.0)
+        .round()
+        .clamp(0.0, f32::from(out_a_u8)) as u8;
+    let out_g_u8 = ((sg + dg * inv_sa) * 255.0)
+        .round()
+        .clamp(0.0, f32::from(out_a_u8)) as u8;
+    let out_b_u8 = ((sb + db * inv_sa) * 255.0)
+        .round()
+        .clamp(0.0, f32::from(out_a_u8)) as u8;
+
+    dst[0] = out_r_u8;
+    dst[1] = out_g_u8;
+    dst[2] = out_b_u8;
+    dst[3] = out_a_u8;
+}
+
+/// 探测本机常见无衬线 / CJK TrueType 字体路径（纯文件只读，无外部进程调用）
+fn discover_system_font() -> Option<FontArc> {
+    let mut dynamic_candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        let h = std::path::PathBuf::from(&home);
+        dynamic_candidates.push(h.join(".local/share/fonts/HarmonyOS_Sans_SC_Regular.ttf"));
+        dynamic_candidates
+            .push(h.join(".nix-profile/share/fonts/truetype/HarmonyOS_Sans_SC_Regular.ttf"));
+    }
+    if let Ok(user) = std::env::var("USER") {
+        dynamic_candidates.push(
+            std::path::PathBuf::from("/etc/profiles/per-user")
+                .join(user)
+                .join("share/fonts/truetype/HarmonyOS_Sans_SC_Regular.ttf"),
+        );
+    }
+    if let Some(sys_root) = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(std::path::PathBuf::from)
+        .or_else(|| cfg!(target_os = "windows").then(|| std::path::PathBuf::from(r"C:\Windows")))
+    {
+        let fonts_dir = sys_root.join("Fonts");
+        dynamic_candidates.push(fonts_dir.join("msyh.ttc"));
+        dynamic_candidates.push(fonts_dir.join("simhei.ttf"));
+        dynamic_candidates.push(fonts_dir.join("msyhbd.ttc"));
+    }
+    for path in &dynamic_candidates {
+        if let Some(font) = try_load_font_path(path) {
+            return Some(font);
+        }
+    }
+
+    const CANDIDATES: &[&str] = &[
+        // NixOS / Linux 常见 CJK 与无衬线单面 TTF 字体路径
+        "/run/current-system/sw/share/X11/fonts/HarmonyOS_Sans_SC_Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansCJKsc-Regular.otf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        // macOS 常见回退路径
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/Library/Fonts/Arial Unicode.ttf",
+    ];
+    for path in CANDIDATES {
+        if let Some(font) = try_load_font_path(FsPath::new(path)) {
+            return Some(font);
+        }
+    }
+    None
+}
+
+fn try_load_font_path(path: &FsPath) -> Option<FontArc> {
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    FontArc::try_from_vec(bytes).ok()
+}
+
+// ═══════════════════════════════════════════════════════════
+// 内置微型 5×7 位图 ASCII 回退字体（零外部依赖，确保任意环境下单测与显示可用）
+// ═══════════════════════════════════════════════════════════
+
+fn bitmap_scale(px_size: f32) -> f32 {
+    (px_size / 8.0).clamp(1.0, 5.0).round()
+}
+
+fn draw_bitmap_text(pixmap: &mut Pixmap, text: &str, x: f32, y: f32, px_size: f32, color: Color) {
+    let scale = bitmap_scale(px_size) as i32;
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let buf = pixmap.data_mut();
+    let base_y = y.round() as i32;
+    let mut cur_x = x.round() as i32;
+
+    for ch in text.chars() {
+        let rows = bitmap_glyph_5x7(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5 {
+                if (bits & (1 << (4 - rx))) == 0 {
+                    continue;
+                }
+                for sy in 0..scale {
+                    let py = base_y + (ry as i32) * scale + sy;
+                    if py < 0 || py >= ph {
+                        continue;
+                    }
+                    for sx in 0..scale {
+                        let px = cur_x + rx * scale + sx;
+                        if px < 0 || px >= pw {
+                            continue;
+                        }
+                        let idx = ((py as usize) * (pw as usize) + (px as usize)) * 4;
+                        blend_premul_pixel(&mut buf[idx..idx + 4], color, 1.0);
+                    }
+                }
+            }
+        }
+        cur_x += 6 * scale;
+    }
+}
+
+fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        ' ' => [0, 0, 0, 0, 0, 0, 0],
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'J' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+        ],
+        '+' => [
+            0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000,
+        ],
+        '-' => [
+            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+        ],
+        ':' => [
+            0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000,
+        ],
+        '.' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100,
+        ],
+        '/' => [
+            0b00001, 0b00010, 0b00100, 0b00100, 0b01000, 0b10000, 0b00000,
+        ],
+        '%' => [
+            0b11001, 0b11010, 0b00100, 0b00100, 0b01011, 0b10011, 0b00000,
+        ],
+        '[' => [
+            0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110,
+        ],
+        ']' => [
+            0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110,
+        ],
+        '(' => [
+            0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010,
+        ],
+        ')' => [
+            0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000,
+        ],
+        '#' => [
+            0b01010, 0b11111, 0b01010, 0b01010, 0b11111, 0b01010, 0b00000,
+        ],
+        '|' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        '_' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111,
+        ],
+        '=' => [
+            0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000,
+        ],
+        _ => [
+            0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111,
+        ],
+    }
+}

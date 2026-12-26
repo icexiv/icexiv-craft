@@ -1,0 +1,15 @@
+[package]
+name = "local-api"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+description = "Local read-only HTTP/1.1 + RFC 6455 WebSocket v1 server and protocol schema for icexiv-craft"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

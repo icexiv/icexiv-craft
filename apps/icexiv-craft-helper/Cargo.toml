@@ -1,0 +1,41 @@
+[package]
+name = "icexiv-craft-helper"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+description = "icexiv-craft-helper: Pure-Rust cross-platform FFXIV read-only crafting assistant (egui shell)"
+
+[features]
+default = []
+nix-package = ["updater/nix-package"]
+
+[dependencies]
+craft-rl.workspace = true
+craft-sim.workspace = true
+craft-session.workspace = true
+dirs.workspace = true
+eframe.workspace = true
+ffprofile.workspace = true
+fontdb.workspace = true
+icexiv-data.workspace = true
+image.workspace = true
+local-api.workspace = true
+overlay.workspace = true
+platform.workspace = true
+reqwest.workspace = true
+rl-models.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+telemetry.workspace = true
+tiny-skia.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+updater.workspace = true
+vision.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = ["Win32_System_Console"] }

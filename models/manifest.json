@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-25T14:30:00Z",
+  "base_mirrors": {
+    "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft",
+    "github_release": "https://github.com/icexiv/icexiv-craft/releases/download"
+  },
+  "default_model_id": "craft-rl-v1",
+  "models": [
+    {
+      "id": "craft-rl-v1",
+      "version": "v1",
+      "display_name": "Craft RL v1 (H=192/3B · Gumbel SH-Det · 国服实机校准)",
+      "summary": "EXPV v5 通用制作模型（64d/192h/3B/35a/4vh，959.2 KB），支持常规配方、高难配方与收藏品，结合 Gumbel AlphaZero / SH-Det 与国服 7.55 实机 2-Turn Robust HMM 及 Lv100 86/12/2% 校准。",
+      "released_at": "2026-12-25T14:30:00Z",
+      "abi_version": 5,
+      "format": "expv",
+      "arch": {
+        "feature_dim": 64,
+        "hidden_dim": 192,
+        "num_res_blocks": 3,
+        "action_dim": 35,
+        "value_heads": 4,
+        "param_count": 245415
+      },
+      "capabilities": [
+        "expert_puct",
+        "unified_utility",
+        "splendorous_175",
+        "cosmic_steady_hand",
+        "step_penalty_slider",
+        "expected_steps",
+        "auto_speed_mode"
+      ],
+      "sha256": "c9c7585772ba8d5e7ce2a031f04cba3f3f15683568f04afdd3ea356c2821e36b",
+      "fnv1a_64": "5b06d9d8ad9b8bbb",
+      "size_bytes": 982184,
+      "filename": "craft-rl-v1.bin",
+      "urls": {
+        "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.bin",
+        "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.bin"
+      },
+      "benchmarks": {
+        "suite": "cn-755-calibrated-840-6track",
+        "pure_latency_us": 8.49,
+        "puct_50ms_utility": 0.9204,
+        "puct_50ms_completion_pct": 95.5,
+        "puct_50ms_full_quality_pct": 89.3,
+        "puct_50ms_mean_steps": 44.02,
+        "notes": "CN-7.55 实机校准 840 局独立 eval（SH-Det 50ms [Auto]，22.9k sims/step）：U=0.9204 (P_comp=95.5%, P_full=89.3%, 2b-664=72.5%, 2d-664=77.5%, U_MAE=0.1111)；多流派横向 bench-solvers 50ms 批次（22.3k sims/step）U=0.9135 (P_comp=94.6%, P_full=88.6%)；单核纯推理 8.49 us。"
+      },
+      "min_app_version": "0.1.0",
+      "deprecated": false
+    }
+  ]
+}

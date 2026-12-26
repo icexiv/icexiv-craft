@@ -1,0 +1,416 @@
+#![forbid(unsafe_code)]
+
+use std::env;
+use std::path::PathBuf;
+
+use craft_session::recipe_db::RecipeDatabase;
+use icexiv_craft_rl::bench_solvers::run_bench_solvers;
+use icexiv_craft_rl::eval::run_dual_env_eval;
+use icexiv_craft_rl::metrics::StepCostMode;
+use icexiv_craft_rl::perf_bench::run_perf_bench;
+use icexiv_craft_rl::train::{TrainConfig, run_train};
+
+const DEFAULT_WEIGHTS: &str = "artifacts/v1/craft-rl-v1.bin";
+
+fn print_usage() {
+    eprintln!(
+        "Usage:
+  icexiv-craft-rl train [options]
+    Train an EXPV v5 model using Gumbel AlphaZero self-play (cold-start by default).
+    --init-weights <FILE>   Optional EXPV v5 checkpoint for warm-start / Net2WiderNet widening
+    --out <FILE>            Output checkpoint path (default: artifacts/train/craft-rl.bin)
+    --metrics <FILE>        JSONL training log path (default: artifacts/train/train_metrics.jsonl)
+    --hidden <H>            Hidden width (default: 192)
+    --blocks <B>            Number of ResBlocks (default: 3)
+    --align-episodes <N>    Phase-1 warm-start alignment rollouts (default: 4500)
+    --align-epochs <E>      Phase-1 warm-start alignment epochs (default: 6)
+    --orb-cal-mix <P>       Calibrated CN 7.55 orb physics mix ratio in [0, 1] (default: 0.65)
+    --iters <N>             Self-play training iterations (default: 48)
+    --episodes <N>          Self-play episodes per iteration (default: 192)
+    --sims-start <N>        Initial Gumbel search simulations per step (default: 192)
+    --sims-end <N>          Final Gumbel search simulations per step (default: 384)
+    --m <N>                 Gumbel top-m considered actions (default: 8)
+    --c-scale <F>           Gumbel Q-transformation scale (default: 0.12)
+    --lr-start <F>          Initial learning rate (default: 3e-5)
+    --lr-end <F>            Final learning rate (default: 5e-6)
+    --sgd <N>               SGD steps per iteration (default: 24)
+    --batch-size <N>        Minibatch size (default: 512)
+    --anchor-kl <F>         KL anchor coefficient when warm-starting (default: 0.04)
+    --eval-interval <N>     Validation interval in iterations, 0 to skip (default: 4)
+    --cal-episodes <N>      Phase-3 value calibration episodes, 0 to skip (default: 6000)
+    --threads <N>           CPU threads, capped at 16 (default: 12)
+    --seed <S>              RNG seed (default: 20261225)
+
+  icexiv-craft-rl eval [options]
+    Evaluate a checkpoint across the 840-episode dual-environment benchmark
+    (CN-7.55-Calibrated-840 and Original-Frozen-840).
+    --weights <FILE>        Checkpoint to evaluate (default: artifacts/v1/craft-rl-v1.bin)
+    --baseline <FILE>       Optional second checkpoint for side-by-side comparison
+    --budget-ms <M>         Search time budget per step in ms, 0 for Pure RL only (default: 50)
+    --threads <N>           CPU threads, capped at 16 (default: 12)
+    --out-json <FILE>       Optional JSON output path
+    --out-md <FILE>         Optional Markdown report output path
+
+  icexiv-craft-rl bench-solvers [options]
+    Benchmark RL (Pure, SH-Det, PUCT) against Craftimizer MCTS, Heuristic Expert,
+    and Raphaël static macros on the 840-episode suite.
+    --weights <FILE>        EXPV v5 checkpoint (default: artifacts/v1/craft-rl-v1.bin)
+    --calibrated            Use CN 7.55 calibrated orb physics (default)
+    --original-env          Use uncalibrated EXD orb weights
+    --quick                 Run stratified 120-episode quick preview
+    --mode <auto|F>         Step-cost mode: auto or fixed u in [0, 1] (default: auto)
+    --fast-ms <M>           Fast SH-Det time budget in ms (default: 10)
+    --budget-ms <M>         Main search time budget in ms (default: 50)
+    --threads <N>           CPU threads, capped at 16 (default: 12)
+    --out-json <FILE>       JSON output path (default: artifacts/v1/solver_benchmark.json)
+    --out-md <FILE>         Markdown report path (default: artifacts/v1/solver_benchmark_report.md)
+
+  icexiv-craft-rl perf-bench [options]
+    Measure single-core inference latency, batch forward/backward throughput,
+    PUCT search speed, and a short Gumbel AlphaZero round.
+    --weights <FILE>        EXPV v5 checkpoint (default: artifacts/v1/craft-rl-v1.bin)
+    --threads <N>           CPU threads, capped at 16 (default: 16)
+
+  icexiv-craft-rl export-recipes --sqpack <DIR> [--out <FILE>]
+    Extract FFXIV Recipe / RecipeLevelTable / GathererCrafterLvAdjustTable / Item / WKS
+    Excel tables via icexiv-data from a local game/sqpack directory into a compact gzipped
+    offline recipe snapshot (default: crates/craft-session/data/recipes.icexiv.gz).
+"
+    );
+}
+
+fn next_val<'a>(args: &'a [String], idx: &mut usize, key: &str) -> Result<&'a str, String> {
+    *idx += 1;
+    args.get(*idx)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {key}"))
+}
+
+fn run_train_cmd(args: &[String]) -> Result<(), String> {
+    let mut cfg = TrainConfig::default();
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--threads" => {
+                cfg.num_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--seed" => {
+                cfg.seed = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--init-weights" => {
+                cfg.init_weights_path = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--out" => cfg.output_path = PathBuf::from(next_val(args, &mut i, key)?),
+            "--metrics" => cfg.metrics_path = PathBuf::from(next_val(args, &mut i, key)?),
+            "--hidden" => {
+                cfg.target_hidden = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--blocks" => {
+                cfg.target_blocks = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--align-episodes" => {
+                cfg.align_episodes = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--align-epochs" => {
+                cfg.align_epochs = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--orb-cal-mix" => {
+                cfg.orb_cal_mix = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--iters" => {
+                cfg.iters = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--episodes" => {
+                cfg.episodes_per_iter = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--sims-start" => {
+                cfg.sims_start = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--sims-end" => {
+                cfg.sims_end = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--m" => {
+                cfg.gumbel_m = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--c-scale" => {
+                cfg.gumbel_c_scale = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--lr-start" => {
+                cfg.lr_start = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--lr-end" => {
+                cfg.lr_end = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--sgd" => {
+                cfg.sgd_steps_per_iter = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--batch-size" => {
+                cfg.batch_size = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--anchor-kl" => {
+                cfg.anchor_kl_coef = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--eval-interval" => {
+                cfg.eval_interval = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--cal-episodes" => {
+                cfg.cal_episodes = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            other => return Err(format!("unknown train argument: {other}")),
+        }
+        i += 1;
+    }
+    cfg.num_threads = cfg.num_threads.clamp(1, 16);
+    run_train(&cfg).map(|_| ())
+}
+
+fn run_eval_cmd(args: &[String]) -> Result<(), String> {
+    let mut weights = PathBuf::from(DEFAULT_WEIGHTS);
+    let mut baseline: Option<PathBuf> = None;
+    let mut budget_ms = 50u64;
+    let mut num_threads = 12usize;
+    let mut out_json: Option<PathBuf> = None;
+    let mut out_md: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--weights" => weights = PathBuf::from(next_val(args, &mut i, key)?),
+            "--baseline" => baseline = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            "--budget-ms" => {
+                budget_ms = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--threads" => {
+                num_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--out-json" => out_json = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            "--out-md" => out_md = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            other => return Err(format!("unknown eval argument: {other}")),
+        }
+        i += 1;
+    }
+    num_threads = num_threads.clamp(1, 16);
+    run_dual_env_eval(
+        &weights,
+        baseline.as_deref(),
+        budget_ms,
+        num_threads,
+        out_json.as_deref(),
+        out_md.as_deref(),
+    )
+    .map(|_| ())
+}
+
+fn run_bench_solvers_cmd(args: &[String]) -> Result<(), String> {
+    let mut weights = PathBuf::from(DEFAULT_WEIGHTS);
+    let mut calibrated = true;
+    let mut quick = false;
+    let mut mode = StepCostMode::Auto;
+    let mut fast_budget_ms = 10u64;
+    let mut main_budget_ms = 50u64;
+    let mut num_threads = 12usize;
+    let mut out_json: Option<PathBuf> = Some(PathBuf::from("artifacts/v1/solver_benchmark.json"));
+    let mut out_md: Option<PathBuf> =
+        Some(PathBuf::from("artifacts/v1/solver_benchmark_report.md"));
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--weights" => weights = PathBuf::from(next_val(args, &mut i, key)?),
+            "--original-env" => calibrated = false,
+            "--calibrated" => calibrated = true,
+            "--quick" => quick = true,
+            "--mode" => {
+                let m = next_val(args, &mut i, key)?;
+                mode = if m.eq_ignore_ascii_case("auto") {
+                    StepCostMode::Auto
+                } else {
+                    StepCostMode::Fixed(m.parse().map_err(|e| format!("{e}"))?)
+                };
+            }
+            "--fast-ms" => {
+                fast_budget_ms = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--budget-ms" => {
+                main_budget_ms = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--threads" => {
+                num_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--out-json" => out_json = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            "--out-md" => out_md = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            other => return Err(format!("unknown bench-solvers argument: {other}")),
+        }
+        i += 1;
+    }
+    num_threads = num_threads.clamp(1, 16);
+    run_bench_solvers(
+        &weights,
+        calibrated,
+        quick,
+        mode,
+        fast_budget_ms,
+        main_budget_ms,
+        num_threads,
+        out_json.as_deref(),
+        out_md.as_deref(),
+    )
+    .map(|_| ())
+}
+
+fn run_perf_bench_cmd(args: &[String]) -> Result<(), String> {
+    let mut weights_path = PathBuf::from(DEFAULT_WEIGHTS);
+    let mut num_threads = 16usize;
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--weights" => weights_path = PathBuf::from(next_val(args, &mut i, key)?),
+            "--threads" => {
+                num_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            other => return Err(format!("unknown perf-bench argument: {other}")),
+        }
+        i += 1;
+    }
+    num_threads = num_threads.clamp(1, 16);
+    run_perf_bench(&weights_path, num_threads)
+}
+
+fn run_export_recipes_cmd(args: &[String]) -> Result<(), String> {
+    let mut sqpack_dir: Option<PathBuf> = None;
+    let mut out_path = PathBuf::from("crates/craft-session/data/recipes.icexiv.gz");
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--sqpack" => sqpack_dir = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            "--out" => out_path = PathBuf::from(next_val(args, &mut i, key)?),
+            other => return Err(format!("unknown export-recipes argument: {other}")),
+        }
+        i += 1;
+    }
+    let sqpack = sqpack_dir
+        .ok_or_else(|| "missing required argument: --sqpack <path/to/game/sqpack>".to_string())?;
+    let db = RecipeDatabase::from_sqpack_dir(&sqpack)
+        .map_err(|e| format!("failed to decode FFXIV SqPack at {}: {e}", sqpack.display()))?;
+    let written = db
+        .write_gzip_file(&out_path)
+        .map_err(|e| format!("failed to write snapshot {}: {e}", out_path.display()))?;
+    let cosmic_count = db.recipes().iter().filter(|r| r.is_cosmic).count();
+    let ssh_count = db
+        .recipes()
+        .iter()
+        .filter(|r| r.stellar_steady_hand_charges > 0)
+        .count();
+    println!(
+        "Exported {} ({written} bytes gzipped): game_version={}, recipes={}, rlvls={}, items={}, cosmic={}, cosmic_ssh={}",
+        out_path.display(),
+        db.game_version(),
+        db.recipes().len(),
+        db.rlvls().len(),
+        db.items().len(),
+        cosmic_count,
+        ssh_count,
+    );
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        print_usage();
+        std::process::exit(1);
+    };
+
+    let res = match cmd {
+        "train" => run_train_cmd(&args[1..]),
+        "eval" => run_eval_cmd(&args[1..]),
+        "bench-solvers" => run_bench_solvers_cmd(&args[1..]),
+        "perf-bench" => run_perf_bench_cmd(&args[1..]),
+        "export-recipes" => run_export_recipes_cmd(&args[1..]),
+        "-h" | "--help" => {
+            print_usage();
+            Ok(())
+        }
+        other => Err(format!("unknown subcommand: {other}")),
+    };
+
+    if let Err(err) = res {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}

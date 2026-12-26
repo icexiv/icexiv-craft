@@ -1,0 +1,748 @@
+#![forbid(unsafe_code)]
+
+//! Pure `ModelManifest` v1 schema, version validation (`v<major>[.<minor>][-MMDD]`),
+//! ABI compatibility checks, and RFC 3339 UTC timestamp sorting.
+//!
+//! Zero network, filesystem, or host-path dependencies.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::neural::{ExpvMetadata, WEIGHTS_FORMAT_VERSION_V5};
+
+/// Canonical manifest JSON schema version.
+pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+/// Upper bound on manifest JSON payload size (256 KiB).
+pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+
+/// Canonical model binary format tag.
+pub const CANONICAL_FORMAT: &str = "expv";
+
+/// Highest `EXPV` binary ABI version supported by this crate.
+pub const APP_MAX_ABI: u32 = WEIGHTS_FORMAT_VERSION_V5;
+
+/// Upper bound on a single RL model checkpoint download (64 MiB).
+pub const MAX_MODEL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Canonical GitHub Release tag prefix for RL model releases (`model-v1`, `model-v1.1`, `model-v1-1226`).
+pub const MODEL_RELEASE_TAG_PREFIX: &str = "model-";
+
+/// Default domestic CDN release mirror base URL.
+pub const DEFAULT_CN_CDN_BASE: &str = "https://cdn.icexiv.top/releases/icexiv-craft";
+
+/// Default GitHub Release download mirror base URL.
+pub const DEFAULT_GITHUB_RELEASE_BASE: &str =
+    "https://github.com/icexiv/icexiv-craft/releases/download";
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ManifestValidationError {
+    #[error("不支持的模型清单 schema_version: {0}")]
+    UnsupportedSchema(u32),
+    #[error("模型清单无效: {0}")]
+    InvalidManifest(String),
+}
+
+/// Forward-compatible model capability enum.
+///
+/// Unknown capability strings introduced by future manifests deserialize into `Unknown(String)`
+/// instead of failing deserialization. Variant declaration order matches the canonical JSON order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ModelCapability {
+    ExpertPuct,
+    UnifiedUtility,
+    Splendorous175,
+    CosmicSteadyHand,
+    StepPenaltySlider,
+    ExpectedSteps,
+    AutoSpeedMode,
+    Unknown(String),
+}
+
+impl ModelCapability {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::ExpertPuct => "expert_puct",
+            Self::UnifiedUtility => "unified_utility",
+            Self::Splendorous175 => "splendorous_175",
+            Self::CosmicSteadyHand => "cosmic_steady_hand",
+            Self::StepPenaltySlider => "step_penalty_slider",
+            Self::ExpectedSteps => "expected_steps",
+            Self::AutoSpeedMode => "auto_speed_mode",
+            Self::Unknown(s) => s.as_str(),
+        }
+    }
+}
+
+impl From<String> for ModelCapability {
+    fn from(s: String) -> Self {
+        match s.as_str() {
+            "expert_puct" => Self::ExpertPuct,
+            "unified_utility" => Self::UnifiedUtility,
+            "splendorous_175" => Self::Splendorous175,
+            "cosmic_steady_hand" => Self::CosmicSteadyHand,
+            "step_penalty_slider" => Self::StepPenaltySlider,
+            "expected_steps" => Self::ExpectedSteps,
+            "auto_speed_mode" => Self::AutoSpeedMode,
+            _ => Self::Unknown(s),
+        }
+    }
+}
+
+impl From<&str> for ModelCapability {
+    fn from(s: &str) -> Self {
+        match s {
+            "expert_puct" => Self::ExpertPuct,
+            "unified_utility" => Self::UnifiedUtility,
+            "splendorous_175" => Self::Splendorous175,
+            "cosmic_steady_hand" => Self::CosmicSteadyHand,
+            "step_penalty_slider" => Self::StepPenaltySlider,
+            "expected_steps" => Self::ExpectedSteps,
+            "auto_speed_mode" => Self::AutoSpeedMode,
+            _ => Self::Unknown(s.to_string()),
+        }
+    }
+}
+
+impl Serialize for ModelCapability {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelCapability {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from(raw))
+    }
+}
+
+/// Typed capability set driving dynamic UI widget gating.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ModelCapabilities {
+    inner: BTreeSet<ModelCapability>,
+}
+
+impl ModelCapabilities {
+    pub fn new(caps: impl IntoIterator<Item = ModelCapability>) -> Self {
+        Self {
+            inner: caps.into_iter().collect(),
+        }
+    }
+
+    /// Derive baseline capabilities purely from an `EXPV` header `abi_version` (for local `.bin` imports).
+    pub fn from_abi_version(abi_version: u32) -> Self {
+        let mut caps = BTreeSet::new();
+        caps.insert(ModelCapability::ExpertPuct);
+        if abi_version >= 2 {
+            caps.insert(ModelCapability::UnifiedUtility);
+        }
+        if abi_version >= 3 {
+            caps.insert(ModelCapability::Splendorous175);
+        }
+        if abi_version >= 4 {
+            caps.insert(ModelCapability::CosmicSteadyHand);
+        }
+        if abi_version >= 5 {
+            caps.insert(ModelCapability::StepPenaltySlider);
+            caps.insert(ModelCapability::ExpectedSteps);
+            caps.insert(ModelCapability::AutoSpeedMode);
+        }
+        Self { inner: caps }
+    }
+
+    pub fn contains(&self, cap: &ModelCapability) -> bool {
+        self.inner.contains(cap)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ModelCapability> {
+        self.inner.iter()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn supports_unified_utility(&self) -> bool {
+        self.contains(&ModelCapability::UnifiedUtility)
+    }
+
+    pub fn supports_splendorous_175(&self) -> bool {
+        self.contains(&ModelCapability::Splendorous175)
+    }
+
+    pub fn supports_cosmic_steady_hand(&self) -> bool {
+        self.contains(&ModelCapability::CosmicSteadyHand)
+    }
+
+    pub fn supports_step_penalty_slider(&self) -> bool {
+        self.contains(&ModelCapability::StepPenaltySlider)
+    }
+
+    pub fn supports_expected_steps(&self) -> bool {
+        self.contains(&ModelCapability::ExpectedSteps)
+    }
+
+    pub fn supports_auto_speed_mode(&self) -> bool {
+        self.contains(&ModelCapability::AutoSpeedMode)
+    }
+}
+
+/// Compatibility state of a manifest entry against the supported `EXPV` ABI version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompatibilityStatus {
+    Compatible,
+    IncompatibleAppTooOld {
+        required_app_version: String,
+        abi_version: u32,
+        max_supported_abi: u32,
+    },
+}
+
+impl CompatibilityStatus {
+    pub fn is_compatible(&self) -> bool {
+        matches!(self, Self::Compatible)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseMirrors {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cn_cdn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_release: Option<String>,
+}
+
+impl BaseMirrors {
+    /// Canonical default mirrors for `icexiv-craft-rl` releases.
+    pub fn default_mirrors() -> Self {
+        Self {
+            cn_cdn: Some(DEFAULT_CN_CDN_BASE.to_string()),
+            github_release: Some(DEFAULT_GITHUB_RELEASE_BASE.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelArch {
+    pub feature_dim: usize,
+    pub hidden_dim: usize,
+    pub num_res_blocks: usize,
+    pub action_dim: usize,
+    pub value_heads: usize,
+    pub param_count: usize,
+}
+
+impl From<&ExpvMetadata> for ModelArch {
+    fn from(meta: &ExpvMetadata) -> Self {
+        Self {
+            feature_dim: meta.feature_dim,
+            hidden_dim: meta.hidden_dim,
+            num_res_blocks: meta.num_res_blocks,
+            action_dim: meta.num_actions,
+            value_heads: meta.num_value_heads,
+            param_count: meta.param_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUrls {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cn_cdn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_release: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelBenchmarks {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pure_latency_us: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub puct_50ms_utility: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub puct_50ms_completion_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub puct_50ms_full_quality_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub puct_50ms_mean_steps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelEntry {
+    pub id: String,
+    pub version: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub summary: String,
+    pub released_at: String,
+    pub abi_version: u32,
+    pub format: String,
+    pub arch: ModelArch,
+    #[serde(default)]
+    pub capabilities: ModelCapabilities,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fnv1a_64: Option<String>,
+    pub size_bytes: u64,
+    pub filename: String,
+    pub urls: ModelUrls,
+    #[serde(default)]
+    pub benchmarks: ModelBenchmarks,
+    #[serde(default = "default_min_app_version")]
+    pub min_app_version: String,
+    #[serde(default)]
+    pub deprecated: bool,
+}
+
+fn default_min_app_version() -> String {
+    "0.1.0".to_string()
+}
+
+impl ModelEntry {
+    pub fn compatibility(&self) -> CompatibilityStatus {
+        self.compatibility_against(APP_MAX_ABI)
+    }
+
+    pub fn compatibility_against(&self, max_supported_abi: u32) -> CompatibilityStatus {
+        if self.abi_version > max_supported_abi {
+            CompatibilityStatus::IncompatibleAppTooOld {
+                required_app_version: self.min_app_version.clone(),
+                abi_version: self.abi_version,
+                max_supported_abi,
+            }
+        } else {
+            CompatibilityStatus::Compatible
+        }
+    }
+
+    /// Return effective capabilities combining manifest declarations with ABI baseline (for compatible entries).
+    pub fn effective_capabilities(&self) -> ModelCapabilities {
+        if self.capabilities.iter().next().is_some() {
+            self.capabilities.clone()
+        } else {
+            ModelCapabilities::from_abi_version(self.abi_version)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelManifest {
+    pub schema_version: u32,
+    pub generated_at: String,
+    #[serde(default)]
+    pub base_mirrors: BaseMirrors,
+    pub default_model_id: String,
+    pub models: Vec<ModelEntry>,
+}
+
+impl ModelManifest {
+    pub fn validate(&self) -> Result<(), ManifestValidationError> {
+        if self.schema_version != MANIFEST_SCHEMA_VERSION {
+            return Err(ManifestValidationError::UnsupportedSchema(
+                self.schema_version,
+            ));
+        }
+        if self.models.is_empty() {
+            return Err(ManifestValidationError::InvalidManifest(
+                "models 列表为空".to_string(),
+            ));
+        }
+        for m in &self.models {
+            if !is_safe_token(&m.id) || !is_safe_token(&m.filename) {
+                return Err(ManifestValidationError::InvalidManifest(format!(
+                    "非法的模型 ID 或文件名: {} / {}",
+                    m.id, m.filename
+                )));
+            }
+            if !is_valid_sha256(&m.sha256) {
+                return Err(ManifestValidationError::InvalidManifest(format!(
+                    "模型 {} 的 sha256 格式无效",
+                    m.id
+                )));
+            }
+            if m.size_bytes == 0 || m.size_bytes > MAX_MODEL_BYTES {
+                return Err(ManifestValidationError::InvalidManifest(format!(
+                    "模型 {} 的 size_bytes 无效: {}",
+                    m.id, m.size_bytes
+                )));
+            }
+            if m.format != CANONICAL_FORMAT {
+                return Err(ManifestValidationError::InvalidManifest(format!(
+                    "模型 {} 的格式不受支持: {}",
+                    m.id, m.format
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn find_model(&self, id: &str) -> Option<&ModelEntry> {
+        self.models.iter().find(|m| m.id == id)
+    }
+
+    /// Return all models ordered by `released_at` UTC timestamp descending (newest first).
+    pub fn models_by_released_at_desc(&self) -> Vec<&ModelEntry> {
+        let mut entries: Vec<&ModelEntry> = self.models.iter().collect();
+        entries.sort_by(|a, b| compare_models_by_released_at_desc(a, b));
+        entries
+    }
+
+    /// Return ABI-compatible models ordered by `released_at` UTC timestamp descending.
+    pub fn compatible_models_by_released_at_desc(&self) -> Vec<&ModelEntry> {
+        let mut entries: Vec<&ModelEntry> = self
+            .models
+            .iter()
+            .filter(|m| m.compatibility().is_compatible())
+            .collect();
+        entries.sort_by(|a, b| compare_models_by_released_at_desc(a, b));
+        entries
+    }
+
+    pub fn default_compatible_model(&self) -> Option<&ModelEntry> {
+        self.find_model(&self.default_model_id)
+            .filter(|m| m.compatibility().is_compatible())
+            .or_else(|| {
+                let compatible = self.compatible_models_by_released_at_desc();
+                compatible
+                    .iter()
+                    .copied()
+                    .find(|m| !m.deprecated)
+                    .or_else(|| compatible.into_iter().next())
+            })
+    }
+}
+
+fn is_positive_decimal(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    !bytes.is_empty() && matches!(bytes[0], b'1'..=b'9') && bytes.iter().all(u8::is_ascii_digit)
+}
+
+fn max_days_in_month_any_year(month: u8) -> Option<u8> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(29),
+        _ => None,
+    }
+}
+
+/// Validate the two-segment + optional 4-digit `-MMDD` model version/tag format:
+/// `^v[1-9][0-9]*(\.[1-9][0-9]*)?(-(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01]))?$`
+/// (with calendar month-day bounds).
+pub fn validate_model_version(version: &str) -> Result<(), String> {
+    let err = || {
+        format!(
+            "invalid model version/tag {version:?}: expected v<major>[.<minor>][-MMDD] (e.g. v1, v1.1, v1-1226, v1.1-0115)"
+        )
+    };
+    let Some(rest) = version.strip_prefix('v') else {
+        return Err(err());
+    };
+    let (core, date_opt) = match rest.split_once('-') {
+        Some((c, d)) => (c, Some(d)),
+        None => (rest, None),
+    };
+    let mut parts = core.split('.');
+    let Some(major) = parts.next() else {
+        return Err(err());
+    };
+    if !is_positive_decimal(major) {
+        return Err(err());
+    }
+    if let Some(minor) = parts.next()
+        && !is_positive_decimal(minor)
+    {
+        return Err(err());
+    }
+    if parts.next().is_some() {
+        return Err(err());
+    }
+    if let Some(mmdd) = date_opt {
+        let b = mmdd.as_bytes();
+        if b.len() != 4 || !b.iter().all(u8::is_ascii_digit) {
+            return Err(err());
+        }
+        let month = (b[0] - b'0') * 10 + (b[1] - b'0');
+        let day = (b[2] - b'0') * 10 + (b[3] - b'0');
+        let Some(max_day) = max_days_in_month_any_year(month) else {
+            return Err(err());
+        };
+        if day == 0 || day > max_day {
+            return Err(err());
+        }
+    }
+    Ok(())
+}
+
+/// Validate a GitHub Release tag for RL model releases (`model-v<major>[.<minor>][-MMDD]`,
+/// e.g. `model-v1`, `model-v1.1`, `model-v1-1226`, `model-v2`).
+pub fn validate_model_release_tag(tag: &str) -> Result<(), String> {
+    model_version_from_release_tag(tag).map(|_| ())
+}
+
+/// Extract the canonical model version (`v<major>[.<minor>][-MMDD]`) from a `model-*` release tag.
+pub fn model_version_from_release_tag(tag: &str) -> Result<&str, String> {
+    let Some(version) = tag.strip_prefix(MODEL_RELEASE_TAG_PREFIX) else {
+        return Err(format!(
+            "invalid model release tag {tag:?}: expected {MODEL_RELEASE_TAG_PREFIX}v<major>[.<minor>][-MMDD] (e.g. model-v1, model-v1.1, model-v1-1226)"
+        ));
+    };
+    validate_model_version(version).map_err(|_| {
+        format!(
+            "invalid model release tag {tag:?}: expected {MODEL_RELEASE_TAG_PREFIX}v<major>[.<minor>][-MMDD] (e.g. model-v1, model-v1.1, model-v1-1226)"
+        )
+    })?;
+    Ok(version)
+}
+
+/// Build the canonical `model-*` GitHub Release tag from a validated model version (`v1` -> `model-v1`).
+pub fn release_tag_from_model_version(version: &str) -> Result<String, String> {
+    validate_model_version(version)?;
+    Ok(format!("{MODEL_RELEASE_TAG_PREFIX}{version}"))
+}
+
+/// Parse an RFC 3339 / ISO-8601 timestamp (e.g. `2026-12-26T14:30:00Z` or `+08:00`)
+/// into `(unix_secs, nanos)` in UTC for reliable cross-year ordering.
+pub fn parse_rfc3339_utc(ts: &str) -> Option<(i64, u32)> {
+    let s = ts.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u32 = s[11..13].parse().ok()?;
+    let minute: u32 = s[14..16].parse().ok()?;
+    let second: u32 = s[17..19].parse().ok()?;
+
+    let max_day = days_in_month(year, month)?;
+    if day == 0 || day > max_day || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+
+    let mut rest = &s[19..];
+    let mut nanos: u32 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return None;
+        }
+        let frac = &after_dot[..frac_len];
+        let mut scale = 100_000_000u32;
+        for b in frac.bytes().take(9) {
+            nanos += u32::from(b - b'0') * scale;
+            scale /= 10;
+        }
+        rest = &after_dot[frac_len..];
+    }
+
+    let tz_offset_secs: i64 = if matches!(rest, "Z" | "z") {
+        0
+    } else if rest.len() == 6
+        && matches!(rest.as_bytes()[0], b'+' | b'-')
+        && rest.as_bytes()[3] == b':'
+    {
+        let tz_h: i64 = rest[1..3].parse().ok()?;
+        let tz_m: i64 = rest[4..6].parse().ok()?;
+        if !(0..=23).contains(&tz_h) || !(0..=59).contains(&tz_m) {
+            return None;
+        }
+        let mag = tz_h * 3600 + tz_m * 60;
+        if rest.as_bytes()[0] == b'+' {
+            mag
+        } else {
+            -mag
+        }
+    } else {
+        return None;
+    };
+
+    let days = days_from_civil(year, month, day);
+    let local_secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?;
+    let utc_secs = local_secs.checked_sub(tz_offset_secs)?;
+    Some((utc_secs, nanos))
+}
+
+/// Compare two models by `released_at` UTC timestamp descending (newest first).
+pub fn compare_models_by_released_at_desc(a: &ModelEntry, b: &ModelEntry) -> std::cmp::Ordering {
+    match (
+        parse_rfc3339_utc(&a.released_at),
+        parse_rfc3339_utc(&b.released_at),
+    ) {
+        (Some(ta), Some(tb)) => tb.cmp(&ta),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+    .then_with(|| a.id.cmp(&b.id))
+}
+
+pub fn is_safe_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.contains("..")
+        && !s.contains('/')
+        && !s.contains('\\')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
+pub fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(year) { 29 } else { 28 }),
+        _ => None,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        model_version_from_release_tag, parse_rfc3339_utc, release_tag_from_model_version,
+        validate_model_release_tag, validate_model_version,
+    };
+
+    #[test]
+    fn test_validate_model_release_tag_and_mapping() {
+        for (tag, version) in [
+            ("model-v1", "v1"),
+            ("model-v2", "v2"),
+            ("model-v1.1", "v1.1"),
+            ("model-v1-1226", "v1-1226"),
+            ("model-v1.1-0115", "v1.1-0115"),
+        ] {
+            assert!(validate_model_release_tag(tag).is_ok(), "tag={tag}");
+            assert_eq!(model_version_from_release_tag(tag).unwrap(), version);
+            assert_eq!(release_tag_from_model_version(version).unwrap(), tag);
+        }
+        for bad in [
+            "",
+            "v1",
+            "v0.1.0",
+            "rl-v1",
+            "model-",
+            "model-1",
+            "model-v0",
+            "model-v1.0.0",
+            "model-v1-1301",
+            "models-v1",
+            "dev-build",
+        ] {
+            assert!(
+                validate_model_release_tag(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_model_version_accepts_canonical_formats() {
+        for valid in [
+            "v1",
+            "v2",
+            "v10",
+            "v1.1",
+            "v1.12",
+            "v1-1226",
+            "v1.1-0115",
+            "v2-0229",
+            "v2.3-0430",
+        ] {
+            assert!(
+                validate_model_version(valid).is_ok(),
+                "expected {valid:?} to be valid"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_model_version_rejects_invalid_formats() {
+        for invalid in [
+            "",
+            "1",
+            "1.0.0",
+            "v0",
+            "v01",
+            "v1.0",
+            "v1.01",
+            "v1.0.0",
+            "v1.1.1",
+            "models-v1",
+            "models-v1.0.0",
+            "v1-",
+            "v1.",
+            "v1-122",
+            "v1-12266",
+            "v1-0015",
+            "v1-1301",
+            "v1-1399",
+            "v1-0100",
+            "v1-0132",
+            "v1-0230",
+            "v1-0431",
+            "v1-12-26",
+            "v1 1226",
+            "V1",
+        ] {
+            assert!(
+                validate_model_version(invalid).is_err(),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_rfc3339_utc_handles_cross_year_and_offsets() {
+        let dec = parse_rfc3339_utc("2026-12-26T14:30:00Z").expect("dec");
+        let jan = parse_rfc3339_utc("2027-01-15T00:00:00Z").expect("jan");
+        assert!(jan > dec);
+
+        let utc = parse_rfc3339_utc("2026-12-26T06:30:00Z").expect("utc");
+        let cst = parse_rfc3339_utc("2026-12-26T14:30:00+08:00").expect("cst");
+        assert_eq!(utc, cst);
+    }
+}

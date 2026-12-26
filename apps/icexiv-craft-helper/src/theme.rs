@@ -1,0 +1,1486 @@
+use std::sync::{Arc, OnceLock};
+
+use craft_sim::CraftCondition;
+use eframe::egui;
+
+use crate::config::ThemeMode;
+
+pub const RADIUS_CARD: u8 = 9;
+pub const RADIUS_CONTROL: u8 = 6;
+pub const RADIUS_PILL: u8 = 5;
+
+/// Precision-instrument color tokens meeting WCAG AA (>= 4.5:1) contrast in both themes.
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub dark: bool,
+    pub bg: egui::Color32,
+    pub sidebar_bg: egui::Color32,
+    pub surface: egui::Color32,
+    pub surface_alt: egui::Color32,
+    pub surface_hover: egui::Color32,
+    pub border: egui::Color32,
+    pub border_strong: egui::Color32,
+    pub text: egui::Color32,
+    pub text_secondary: egui::Color32,
+    pub text_muted: egui::Color32,
+    pub accent: egui::Color32,
+    pub accent_solid: egui::Color32,
+    pub accent_soft: egui::Color32,
+    pub accent_text: egui::Color32,
+    pub progress: egui::Color32,
+    pub progress_soft: egui::Color32,
+    pub quality: egui::Color32,
+    pub quality_soft: egui::Color32,
+    pub winrate: egui::Color32,
+    pub winrate_soft: egui::Color32,
+    pub danger: egui::Color32,
+    pub danger_soft: egui::Color32,
+    pub warning_bg: egui::Color32,
+    pub warning_border: egui::Color32,
+    pub warning_text: egui::Color32,
+    pub warning_solid: egui::Color32,
+    pub keycap_bg: egui::Color32,
+    pub keycap_border: egui::Color32,
+    pub keycap_text: egui::Color32,
+    pub disabled_bg: egui::Color32,
+    pub disabled_text: egui::Color32,
+    pub track_bg: egui::Color32,
+    pub chart_bg: egui::Color32,
+    pub chart_grid: egui::Color32,
+    pub chart_winrate: egui::Color32,
+    pub chart_durability: egui::Color32,
+    pub chart_cp: egui::Color32,
+}
+
+impl Palette {
+    pub const LIGHT: Self = Self {
+        dark: false,
+        bg: egui::Color32::from_rgb(0xF5, 0xF7, 0xFB),
+        sidebar_bg: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        surface: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        surface_alt: egui::Color32::from_rgb(0xF1, 0xF5, 0xFA),
+        surface_hover: egui::Color32::from_rgb(0xE6, 0xEC, 0xF5),
+        border: egui::Color32::from_rgb(0xDC, 0xE2, 0xEC),
+        border_strong: egui::Color32::from_rgb(0xB8, 0xC4, 0xD6),
+        text: egui::Color32::from_rgb(0x11, 0x18, 0x27),
+        text_secondary: egui::Color32::from_rgb(0x37, 0x41, 0x51),
+        text_muted: egui::Color32::from_rgb(0x4B, 0x55, 0x63),
+        accent: egui::Color32::from_rgb(0x1D, 0x4E, 0xD8),
+        accent_solid: egui::Color32::from_rgb(0x1D, 0x4E, 0xD8),
+        accent_soft: egui::Color32::from_rgb(0xEB, 0xF2, 0xFF),
+        accent_text: egui::Color32::from_rgb(0x1E, 0x40, 0xAF),
+        progress: egui::Color32::from_rgb(0x11, 0x76, 0x40),
+        progress_soft: egui::Color32::from_rgb(0xE8, 0xFA, 0xEE),
+        quality: egui::Color32::from_rgb(0x74, 0x34, 0xCE),
+        quality_soft: egui::Color32::from_rgb(0xF3, 0xEE, 0xFF),
+        winrate: egui::Color32::from_rgb(0x9A, 0x5C, 0x06),
+        winrate_soft: egui::Color32::from_rgb(0xFF, 0xFB, 0xEB),
+        danger: egui::Color32::from_rgb(0xB9, 0x1C, 0x1C),
+        danger_soft: egui::Color32::from_rgb(0xFD, 0xEC, 0xEC),
+        warning_bg: egui::Color32::from_rgb(0xFE, 0xF3, 0xC7),
+        warning_border: egui::Color32::from_rgb(0xD9, 0x77, 0x06),
+        warning_text: egui::Color32::from_rgb(0x9A, 0x34, 0x12),
+        warning_solid: egui::Color32::from_rgb(0xC2, 0x41, 0x0C),
+        keycap_bg: egui::Color32::from_rgb(0x11, 0x18, 0x27),
+        keycap_border: egui::Color32::from_rgb(0x1F, 0x29, 0x37),
+        keycap_text: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        disabled_bg: egui::Color32::from_rgb(0xF3, 0xF4, 0xF6),
+        disabled_text: egui::Color32::from_rgb(0x52, 0x5A, 0x66),
+        track_bg: egui::Color32::from_rgb(0xE5, 0xEA, 0xF2),
+        chart_bg: egui::Color32::from_rgb(0xFA, 0xFB, 0xFD),
+        chart_grid: egui::Color32::from_rgba_premultiplied(0xCB, 0xD5, 0xE1, 0xB8),
+        chart_winrate: egui::Color32::from_rgb(0x9A, 0x5C, 0x06),
+        chart_durability: egui::Color32::from_rgb(0x0E, 0x74, 0x90),
+        chart_cp: egui::Color32::from_rgb(0x43, 0x38, 0xCA),
+    };
+
+    pub const DARK: Self = Self {
+        dark: true,
+        bg: egui::Color32::from_rgb(0x0D, 0x11, 0x17),
+        sidebar_bg: egui::Color32::from_rgb(0x12, 0x17, 0x1F),
+        surface: egui::Color32::from_rgb(0x16, 0x1B, 0x22),
+        surface_alt: egui::Color32::from_rgb(0x1E, 0x25, 0x30),
+        surface_hover: egui::Color32::from_rgb(0x28, 0x31, 0x40),
+        border: egui::Color32::from_rgb(0x2B, 0x34, 0x42),
+        border_strong: egui::Color32::from_rgb(0x3D, 0x4A, 0x5E),
+        text: egui::Color32::from_rgb(0xE6, 0xED, 0xF3),
+        text_secondary: egui::Color32::from_rgb(0xB8, 0xC4, 0xD2),
+        text_muted: egui::Color32::from_rgb(0x9A, 0xA4, 0xB2),
+        accent: egui::Color32::from_rgb(0x60, 0xA5, 0xFA),
+        accent_solid: egui::Color32::from_rgb(0x1D, 0x4E, 0xD8),
+        accent_soft: egui::Color32::from_rgb(0x17, 0x28, 0x44),
+        accent_text: egui::Color32::from_rgb(0x93, 0xC5, 0xFD),
+        progress: egui::Color32::from_rgb(0x4A, 0xDA, 0x80),
+        progress_soft: egui::Color32::from_rgb(0x13, 0x2D, 0x20),
+        quality: egui::Color32::from_rgb(0xC0, 0x8A, 0xFC),
+        quality_soft: egui::Color32::from_rgb(0x24, 0x1B, 0x3F),
+        winrate: egui::Color32::from_rgb(0xF4, 0xBA, 0x44),
+        winrate_soft: egui::Color32::from_rgb(0x33, 0x24, 0x0E),
+        danger: egui::Color32::from_rgb(0xFC, 0xA5, 0xA5),
+        danger_soft: egui::Color32::from_rgb(0x38, 0x18, 0x1A),
+        warning_bg: egui::Color32::from_rgb(0x45, 0x1A, 0x03),
+        warning_border: egui::Color32::from_rgb(0xF5, 0x9E, 0x0B),
+        warning_text: egui::Color32::from_rgb(0xFD, 0xE6, 0x8A),
+        warning_solid: egui::Color32::from_rgb(0xC2, 0x41, 0x0C),
+        keycap_bg: egui::Color32::from_rgb(0x1D, 0x4E, 0xD8),
+        keycap_border: egui::Color32::from_rgb(0x60, 0xA5, 0xFA),
+        keycap_text: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        disabled_bg: egui::Color32::from_rgb(0x1A, 0x20, 0x29),
+        disabled_text: egui::Color32::from_rgb(0x8E, 0x98, 0xA6),
+        track_bg: egui::Color32::from_rgb(0x26, 0x2E, 0x3B),
+        chart_bg: egui::Color32::from_rgb(0x11, 0x16, 0x1D),
+        chart_grid: egui::Color32::from_rgba_premultiplied(0x3B, 0x46, 0x57, 0x90),
+        chart_winrate: egui::Color32::from_rgb(0xF4, 0xBA, 0x44),
+        chart_durability: egui::Color32::from_rgb(0x38, 0xBD, 0xF8),
+        chart_cp: egui::Color32::from_rgb(0x81, 0x8C, 0xF8),
+    };
+
+    pub fn for_dark(dark: bool) -> Self {
+        if dark { Self::DARK } else { Self::LIGHT }
+    }
+}
+
+static OVERLAY_CJK_FONT: OnceLock<Option<Arc<[u8]>>> = OnceLock::new();
+static CACHED_FONTS: OnceLock<LoadedSystemFonts> = OnceLock::new();
+
+struct LoadedFontFace {
+    bytes: Arc<[u8]>,
+    face_index: u32,
+}
+
+struct LoadedSystemFonts {
+    cjk: Option<LoadedFontFace>,
+    mono: Option<LoadedFontFace>,
+}
+
+pub fn overlay_cjk_font_bytes() -> Option<Arc<[u8]>> {
+    let _ = loaded_system_fonts();
+    OVERLAY_CJK_FONT.get().cloned().flatten()
+}
+
+fn loaded_system_fonts() -> &'static LoadedSystemFonts {
+    CACHED_FONTS.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        let explicit = std::env::var_os("ICEXIV_CRAFT_HELPER_FONT")
+            .or_else(|| std::env::var_os("ICEXIV_APP_FONT"))
+            .and_then(|p| std::fs::read(p).ok());
+        if let Some(bytes) = explicit {
+            db.load_font_data(bytes);
+        } else {
+            db.load_system_fonts();
+        }
+
+        // Prefer static single-face Regular CJK TTFs ahead of variable OTF-TTC fonts
+        // (such as NotoSansCJK-VF.otf.ttc) to avoid bold overlap / shaping artifacts
+        // and share the exact same crisp CJK face with `overlay` (`ab_glyph`).
+        let cjk_candidates = [
+            "HarmonyOS Sans SC",
+            "Noto Sans SC",
+            "Source Han Sans SC",
+            "Microsoft YaHei",
+            "PingFang SC",
+            "WenQuanYi Micro Hei",
+            "WenQuanYi Zen Hei",
+            "Noto Sans CJK SC",
+        ];
+
+        let find_clean_regular = |db: &fontdb::Database, family: &str| -> Option<fontdb::ID> {
+            let mut matching: Vec<(i32, fontdb::ID)> = db
+                .faces()
+                .filter(|face| {
+                    face.families
+                        .iter()
+                        .any(|(f, _)| f.eq_ignore_ascii_case(family))
+                })
+                .filter(|face| face.style == fontdb::Style::Normal)
+                .map(|face| {
+                    let path_str = match &face.source {
+                        fontdb::Source::File(p) => p.to_string_lossy().to_ascii_lowercase(),
+                        _ => String::new(),
+                    };
+                    let mut score = 0;
+                    if face.weight == fontdb::Weight::NORMAL {
+                        score += 100;
+                    } else if face.weight == fontdb::Weight::MEDIUM {
+                        score += 60;
+                    }
+                    if path_str.ends_with(".ttf") {
+                        score += 40;
+                    }
+                    if path_str.contains("regular") {
+                        score += 30;
+                    }
+                    if path_str.contains("-vf") || path_str.contains("variable") {
+                        score -= 80;
+                    }
+                    if path_str.contains("thin")
+                        || path_str.contains("light")
+                        || path_str.contains("black")
+                        || path_str.contains("bold")
+                    {
+                        score -= 60;
+                    }
+                    (score, face.id)
+                })
+                .collect();
+            matching.sort_by_key(|b| std::cmp::Reverse(b.0));
+            matching.first().map(|(_, id)| *id)
+        };
+
+        let cjk_id = cjk_candidates
+            .iter()
+            .find_map(|name| find_clean_regular(&db, name))
+            .or_else(|| {
+                std::env::var_os("ICEXIV_CRAFT_HELPER_FONT")
+                    .and_then(|_| db.faces().next().map(|f| f.id))
+            });
+
+        let cjk: Option<LoadedFontFace> = cjk_id
+            .and_then(|id| {
+                db.with_face_data(id, |d, face_index| LoadedFontFace {
+                    bytes: Arc::<[u8]>::from(d),
+                    face_index,
+                })
+            })
+            .inspect(|face| {
+                let _ = OVERLAY_CJK_FONT.set(Some(Arc::clone(&face.bytes)));
+            });
+
+        let mono_candidates = [
+            "JetBrains Mono",
+            "Cascadia Mono",
+            "SF Mono",
+            "Noto Sans Mono",
+            "DejaVu Sans Mono",
+        ];
+        let mono_id = mono_candidates
+            .iter()
+            .find_map(|name| find_clean_regular(&db, name));
+        let mono: Option<LoadedFontFace> = mono_id.and_then(|id| {
+            db.with_face_data(id, |d, face_index| LoadedFontFace {
+                bytes: Arc::<[u8]>::from(d),
+                face_index,
+            })
+        });
+
+        LoadedSystemFonts { cjk, mono }
+    })
+}
+
+/// Install crisp system CJK + monospace fonts into `egui::Context` (preserving `.ttc` `face_index`).
+pub fn setup_fonts(ctx: &egui::Context) {
+    let loaded = loaded_system_fonts();
+    let mut fonts = egui::FontDefinitions::default();
+
+    if let Some(ref cjk) = loaded.cjk {
+        let mut data = egui::FontData::from_owned(cjk.bytes.to_vec());
+        data.index = cjk.face_index;
+        fonts
+            .font_data
+            .insert("icexiv_cjk".to_string(), Arc::new(data));
+        if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            prop.insert(0, "icexiv_cjk".to_string());
+        }
+        if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+            mono.push("icexiv_cjk".to_string());
+        }
+    }
+
+    if let Some(ref mono_face) = loaded.mono {
+        let mut data = egui::FontData::from_owned(mono_face.bytes.to_vec());
+        data.index = mono_face.face_index;
+        fonts
+            .font_data
+            .insert("icexiv_mono".to_string(), Arc::new(data));
+        if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+            mono.insert(0, "icexiv_mono".to_string());
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+/// Install both Light and Dark precision-instrument styles into `egui::Context`.
+pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
+    ctx.options_mut(|opts| {
+        opts.fallback_theme = egui::Theme::Light;
+    });
+    ctx.set_style_of(egui::Theme::Light, build_style(false));
+    ctx.set_style_of(egui::Theme::Dark, build_style(true));
+
+    let pref = match mode {
+        ThemeMode::Light => egui::ThemePreference::Light,
+        ThemeMode::Dark => egui::ThemePreference::Dark,
+        ThemeMode::System => {
+            if mode.is_dark() {
+                egui::ThemePreference::Dark
+            } else {
+                egui::ThemePreference::Light
+            }
+        }
+    };
+    ctx.set_theme(pref);
+}
+
+fn build_style(dark: bool) -> egui::Style {
+    let p = Palette::for_dark(dark);
+    let mut style = egui::Style {
+        visuals: build_visuals(p),
+        ..Default::default()
+    };
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.indent = 14.0;
+    style.spacing.interact_size = egui::vec2(38.0, 24.0);
+    style.spacing.window_margin = egui::Margin::same(12);
+    style.spacing.slider_width = 140.0;
+    style
+}
+
+fn build_visuals(p: Palette) -> egui::Visuals {
+    let mut v = if p.dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+
+    let ctrl_r = egui::CornerRadius::same(RADIUS_CONTROL);
+    let card_r = egui::CornerRadius::same(RADIUS_CARD);
+
+    v.override_text_color = Some(p.text);
+    v.panel_fill = p.bg;
+    v.window_fill = p.surface;
+    v.faint_bg_color = p.surface_alt;
+    v.extreme_bg_color = p.surface;
+    v.code_bg_color = p.surface_alt;
+    v.hyperlink_color = p.accent;
+    v.warn_fg_color = p.winrate;
+    v.error_fg_color = p.danger;
+    v.window_corner_radius = card_r;
+    v.window_stroke = egui::Stroke::new(1.0_f32, p.border);
+    v.menu_corner_radius = ctrl_r;
+
+    v.selection.bg_fill = p.accent_soft;
+    v.selection.stroke = egui::Stroke::new(1.0_f32, p.accent);
+
+    v.widgets.noninteractive.bg_fill = p.surface;
+    v.widgets.noninteractive.weak_bg_fill = p.surface_alt;
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, p.text_secondary);
+    v.widgets.noninteractive.corner_radius = ctrl_r;
+
+    v.widgets.inactive.bg_fill = p.surface_alt;
+    v.widgets.inactive.weak_bg_fill = p.surface_alt;
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+    v.widgets.inactive.corner_radius = ctrl_r;
+
+    v.widgets.hovered.bg_fill = p.surface_hover;
+    v.widgets.hovered.weak_bg_fill = p.surface_hover;
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.border_strong);
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+    v.widgets.hovered.corner_radius = ctrl_r;
+    v.widgets.hovered.expansion = 0.0;
+
+    v.widgets.active.bg_fill = p.accent_soft;
+    v.widgets.active.weak_bg_fill = p.accent_soft;
+    v.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, p.accent_text);
+    v.widgets.active.corner_radius = ctrl_r;
+    v.widgets.active.expansion = 0.0;
+
+    v
+}
+
+pub fn condition_label_cn(cond: CraftCondition) -> &'static str {
+    match cond {
+        CraftCondition::Normal => "普通",
+        CraftCondition::Good => "高品质",
+        CraftCondition::Excellent => "最高品质",
+        CraftCondition::Poor => "低品质",
+        CraftCondition::Centered => "安定",
+        CraftCondition::Sturdy => "结实",
+        CraftCondition::Pliant => "高效",
+        CraftCondition::Malleable => "大进展",
+        CraftCondition::Primed => "长持续",
+        CraftCondition::GoodOmen => "良兆",
+    }
+}
+
+pub fn condition_effect_cn(cond: CraftCondition) -> &'static str {
+    match cond {
+        CraftCondition::Normal => "无特殊效果",
+        CraftCondition::Good => "品质提升变为 1.5 倍（装备辉煌/宇宙肝武主手为 1.75 倍）",
+        CraftCondition::Excellent => "品质提升变为 4.0 倍",
+        CraftCondition::Poor => "品质提升变为 0.5 倍",
+        CraftCondition::Centered => "作业与加工技能成功率 +25%",
+        CraftCondition::Sturdy => "耐久消耗减半",
+        CraftCondition::Pliant => "制作力 (CP) 消耗减半",
+        CraftCondition::Primed => "本次附加的增益状态持续回合 +2",
+        CraftCondition::Malleable => "进展提升变为 1.5 倍",
+        CraftCondition::GoodOmen => "下一回合必定变为「高品质」",
+    }
+}
+
+pub fn condition_colors(cond: CraftCondition, dark: bool) -> (egui::Color32, egui::Color32) {
+    // Returns (background, foreground) meeting WCAG AA >= 4.5:1
+    match cond {
+        CraftCondition::Normal => {
+            if dark {
+                (
+                    egui::Color32::from_rgb(0x23, 0x2B, 0x36),
+                    egui::Color32::from_rgb(0xE6, 0xED, 0xF3),
+                )
+            } else {
+                (
+                    egui::Color32::from_rgb(0xEC, 0xF0, 0xF5),
+                    egui::Color32::from_rgb(0x1F, 0x29, 0x37),
+                )
+            }
+        }
+        CraftCondition::Good => (
+            egui::Color32::from_rgb(0xB9, 0x1C, 0x1C),
+            egui::Color32::WHITE,
+        ),
+        CraftCondition::Excellent => (
+            egui::Color32::from_rgb(0x7E, 0x22, 0xCE),
+            egui::Color32::WHITE,
+        ),
+        CraftCondition::Poor => (
+            egui::Color32::from_rgb(0x37, 0x41, 0x51),
+            egui::Color32::WHITE,
+        ),
+        CraftCondition::Centered => (
+            egui::Color32::from_rgb(0x9A, 0x4E, 0x05),
+            egui::Color32::WHITE,
+        ),
+        CraftCondition::Sturdy => (
+            egui::Color32::from_rgb(0x1D, 0x4E, 0xD8),
+            egui::Color32::WHITE,
+        ),
+        CraftCondition::Pliant => (
+            egui::Color32::from_rgb(0x04, 0x78, 0x57),
+            egui::Color32::WHITE,
+        ),
+        CraftCondition::Malleable => (
+            egui::Color32::from_rgb(0x0F, 0x76, 0x6E),
+            egui::Color32::WHITE,
+        ),
+        CraftCondition::Primed => (
+            egui::Color32::from_rgb(0x6D, 0x28, 0xD9),
+            egui::Color32::WHITE,
+        ),
+        CraftCondition::GoodOmen => (
+            egui::Color32::from_rgb(0xB8, 0x40, 0x06),
+            egui::Color32::WHITE,
+        ),
+    }
+}
+
+pub fn condition_dot_color(cond: CraftCondition) -> egui::Color32 {
+    match cond {
+        CraftCondition::Normal => egui::Color32::from_rgb(0x94, 0xA3, 0xB8),
+        CraftCondition::Good => egui::Color32::from_rgb(0xEF, 0x44, 0x44),
+        CraftCondition::Excellent => egui::Color32::from_rgb(0xC0, 0x26, 0xD3),
+        CraftCondition::Poor => egui::Color32::from_rgb(0x47, 0x55, 0x69),
+        CraftCondition::Centered => egui::Color32::from_rgb(0xF5, 0x9E, 0x0B),
+        CraftCondition::Sturdy => egui::Color32::from_rgb(0x3B, 0x82, 0xF6),
+        CraftCondition::Pliant => egui::Color32::from_rgb(0x10, 0xB9, 0x81),
+        CraftCondition::Malleable => egui::Color32::from_rgb(0x14, 0xB8, 0xA6),
+        CraftCondition::Primed => egui::Color32::from_rgb(0x8B, 0x5C, 0xF6),
+        CraftCondition::GoodOmen => egui::Color32::from_rgb(0xF9, 0x73, 0x16),
+    }
+}
+
+// --- Reusable Styled Primitives (Zero-Jitter & Anti-Vertical-Collapse) ---
+
+pub fn card_frame(p: Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.surface)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
+        .corner_radius(egui::CornerRadius::same(RADIUS_CARD))
+        .inner_margin(egui::Margin::symmetric(14, 11))
+}
+
+pub fn alt_frame(p: Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.surface_alt)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
+        .corner_radius(egui::CornerRadius::same(RADIUS_CONTROL))
+        .inner_margin(egui::Margin::symmetric(10, 7))
+}
+
+pub fn accent_frame(p: Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.accent_soft)
+        .stroke(egui::Stroke::new(1.0_f32, p.accent))
+        .corner_radius(egui::CornerRadius::same(RADIUS_CONTROL))
+        .inner_margin(egui::Margin::symmetric(12, 9))
+}
+
+pub fn danger_frame(p: Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.danger_soft)
+        .stroke(egui::Stroke::new(1.0_f32, p.danger))
+        .corner_radius(egui::CornerRadius::same(RADIUS_CONTROL))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+}
+
+pub fn disabled_frame(p: Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.disabled_bg)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
+        .corner_radius(egui::CornerRadius::same(RADIUS_CONTROL))
+        .inner_margin(egui::Margin::symmetric(12, 9))
+}
+
+/// Atomic single-line pill badge (exact measured width, never collapses vertically in wrapped rows).
+pub fn pill_badge(
+    ui: &mut egui::Ui,
+    text: &str,
+    fg: egui::Color32,
+    bg: egui::Color32,
+) -> egui::Response {
+    let font_id = egui::FontId::proportional(11.5);
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
+    let pad_x = 8.0;
+    let pad_y = 3.0;
+    let desired = egui::vec2(
+        (galley.size().x + pad_x * 2.0).ceil(),
+        (galley.size().y + pad_y * 2.0).ceil().max(20.0),
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(RADIUS_PILL), bg);
+        let pos = egui::pos2(rect.min.x + pad_x, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(pos, galley, fg);
+    }
+    resp
+}
+
+/// Atomic single-line dot + text status badge.
+pub fn dot_badge(
+    ui: &mut egui::Ui,
+    text: &str,
+    dot_color: egui::Color32,
+    fg: egui::Color32,
+    bg: egui::Color32,
+) -> egui::Response {
+    let font_id = egui::FontId::proportional(11.5);
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
+    let pad_x = 8.0;
+    let pad_y = 3.0;
+    let dot_d = 7.0;
+    let gap = 5.0;
+    let desired = egui::vec2(
+        (pad_x * 2.0 + dot_d + gap + galley.size().x).ceil(),
+        (galley.size().y + pad_y * 2.0).ceil().max(22.0),
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(RADIUS_PILL), bg);
+        let center = egui::pos2(rect.min.x + pad_x + dot_d * 0.5, rect.center().y);
+        ui.painter().circle_filled(center, 3.3, dot_color);
+        let pos = egui::pos2(
+            rect.min.x + pad_x + dot_d + gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(pos, galley, fg);
+    }
+    resp
+}
+
+/// Atomic single-line monospace keycap badge.
+pub fn keycap_badge(ui: &mut egui::Ui, text: &str, p: Palette, prominent: bool) -> egui::Response {
+    let (bg, border, fg, font_size, pad_x, pad_y) = if prominent {
+        (p.keycap_bg, p.keycap_border, p.keycap_text, 13.0, 9.0, 4.0)
+    } else {
+        (p.surface, p.border_strong, p.text_secondary, 11.5, 6.0, 2.5)
+    };
+    let font_id = egui::FontId::monospace(font_size);
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
+    let desired = egui::vec2(
+        (galley.size().x + pad_x * 2.0).ceil(),
+        (galley.size().y + pad_y * 2.0).ceil().max(20.0),
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(RADIUS_PILL),
+            bg,
+            egui::Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        let pos = egui::pos2(rect.min.x + pad_x, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(pos, galley, fg);
+    }
+    resp
+}
+
+/// Atomic high-contrast amber/orange-red pill indicating a recommended skill is missing from hotbars.
+pub fn missing_hotbar_badge(ui: &mut egui::Ui, p: Palette, prominent: bool) -> egui::Response {
+    let (bg, border, fg, font_size, pad_x, pad_y) = if prominent {
+        (
+            p.warning_solid,
+            p.warning_border,
+            egui::Color32::WHITE,
+            12.0,
+            8.0,
+            3.5,
+        )
+    } else {
+        (
+            p.warning_bg,
+            p.warning_border,
+            p.warning_text,
+            11.0,
+            6.0,
+            2.5,
+        )
+    };
+    let font_id = egui::FontId::proportional(font_size);
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap("未在快捷栏".to_string(), font_id, fg));
+    let desired = egui::vec2(
+        (galley.size().x + pad_x * 2.0).ceil(),
+        (galley.size().y + pad_y * 2.0).ceil().max(20.0),
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(RADIUS_PILL),
+            bg,
+            egui::Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        let pos = egui::pos2(rect.min.x + pad_x, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(pos, galley, fg);
+    }
+    resp
+}
+
+/// Atomic 2-option segmented toggle (exact width, never wraps internally).
+pub fn segmented_toggle_2(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    left_label: &str,
+    right_label: &str,
+    left_selected: bool,
+    height: f32,
+    p: Palette,
+) -> (egui::Response, egui::Response) {
+    let font_id = egui::FontId::proportional(12.0);
+    let measure = |label: &str| -> f32 {
+        ui.fonts_mut(|f| {
+            f.layout_no_wrap(label.to_string(), font_id.clone(), p.text)
+                .size()
+                .x
+        })
+    };
+    let seg_pad_x = 10.0;
+    let gap = 2.0;
+    let outer_pad = 2.0;
+    let left_w = (measure(left_label) + seg_pad_x * 2.0).ceil().max(42.0);
+    let right_w = (measure(right_label) + seg_pad_x * 2.0).ceil().max(42.0);
+    let total_w = outer_pad * 2.0 + left_w + gap + right_w;
+    let inner_h = (height - outer_pad * 2.0).max(20.0);
+
+    let (outer_rect, _) = ui.allocate_exact_size(egui::vec2(total_w, height), egui::Sense::hover());
+    if ui.is_rect_visible(outer_rect) {
+        ui.painter().rect(
+            outer_rect,
+            egui::CornerRadius::same(RADIUS_CONTROL),
+            p.surface_alt,
+            egui::Stroke::new(1.0_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let left_rect = egui::Rect::from_min_size(
+        egui::pos2(outer_rect.min.x + outer_pad, outer_rect.min.y + outer_pad),
+        egui::vec2(left_w, inner_h),
+    );
+    let right_rect = egui::Rect::from_min_size(
+        egui::pos2(left_rect.max.x + gap, outer_rect.min.y + outer_pad),
+        egui::vec2(right_w, inner_h),
+    );
+
+    let paint_seg = |ui: &mut egui::Ui, rect: egui::Rect, label: &str, active: bool, part: &str| {
+        let id = ui.make_persistent_id(("seg2", id_salt, part));
+        let resp = ui.interact(rect, id, egui::Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if ui.is_rect_visible(rect) {
+            let (fill, text_col) = if active {
+                (p.accent_solid, egui::Color32::WHITE)
+            } else if resp.hovered() {
+                (p.surface_hover, p.text)
+            } else {
+                (egui::Color32::TRANSPARENT, p.text_muted)
+            };
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(RADIUS_PILL), fill);
+            let galley =
+                ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id.clone(), text_col));
+            let pos = egui::pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(pos, galley, text_col);
+        }
+        resp
+    };
+
+    let l = paint_seg(ui, left_rect, left_label, left_selected, "l");
+    let r = paint_seg(ui, right_rect, right_label, !left_selected, "r");
+    (l, r)
+}
+
+/// Atomic 3-option segmented toggle (for Light / Dark / System).
+pub fn segmented_toggle_3(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    labels: [&str; 3],
+    active_idx: usize,
+    height: f32,
+    p: Palette,
+) -> Option<usize> {
+    let font_id = egui::FontId::proportional(12.0);
+    let seg_pad_x = 11.0;
+    let gap = 2.0;
+    let outer_pad = 2.0;
+    let widths: [f32; 3] = labels.map(|lbl| {
+        let w = ui.fonts_mut(|f| {
+            f.layout_no_wrap(lbl.to_string(), font_id.clone(), p.text)
+                .size()
+                .x
+        });
+        (w + seg_pad_x * 2.0).ceil().max(48.0)
+    });
+    let total_w = outer_pad * 2.0 + widths[0] + widths[1] + widths[2] + gap * 2.0;
+    let inner_h = (height - outer_pad * 2.0).max(20.0);
+
+    let (outer_rect, _) = ui.allocate_exact_size(egui::vec2(total_w, height), egui::Sense::hover());
+    if ui.is_rect_visible(outer_rect) {
+        ui.painter().rect(
+            outer_rect,
+            egui::CornerRadius::same(RADIUS_CONTROL),
+            p.surface_alt,
+            egui::Stroke::new(1.0_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let mut clicked = None;
+    let mut x = outer_rect.min.x + outer_pad;
+    for (idx, (lbl, &w)) in labels.iter().zip(widths.iter()).enumerate() {
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(x, outer_rect.min.y + outer_pad),
+            egui::vec2(w, inner_h),
+        );
+        x += w + gap;
+        let id = ui.make_persistent_id(("seg3", id_salt, idx));
+        let resp = ui.interact(rect, id, egui::Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            clicked = Some(idx);
+        }
+        if ui.is_rect_visible(rect) {
+            let active = idx == active_idx;
+            let (fill, text_col) = if active {
+                (p.accent_solid, egui::Color32::WHITE)
+            } else if resp.hovered() {
+                (p.surface_hover, p.text)
+            } else {
+                (egui::Color32::TRANSPARENT, p.text_muted)
+            };
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(RADIUS_PILL), fill);
+            let galley =
+                ui.fonts_mut(|f| f.layout_no_wrap((*lbl).to_string(), font_id.clone(), text_col));
+            let pos = egui::pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(pos, galley, text_col);
+        }
+    }
+    clicked
+}
+
+/// Atomic 4-option segmented toggle (for retention days / capacity cap in Settings).
+pub fn segmented_toggle_4(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    labels: [&str; 4],
+    active_idx: usize,
+    height: f32,
+    p: Palette,
+) -> Option<usize> {
+    let font_id = egui::FontId::proportional(12.0);
+    let seg_pad_x = 10.0;
+    let gap = 2.0;
+    let outer_pad = 2.0;
+    let widths: [f32; 4] = labels.map(|lbl| {
+        let w = ui.fonts_mut(|f| {
+            f.layout_no_wrap(lbl.to_string(), font_id.clone(), p.text)
+                .size()
+                .x
+        });
+        (w + seg_pad_x * 2.0).ceil().max(48.0)
+    });
+    let total_w = outer_pad * 2.0 + widths[0] + widths[1] + widths[2] + widths[3] + gap * 3.0;
+    let inner_h = (height - outer_pad * 2.0).max(20.0);
+
+    let (outer_rect, _) = ui.allocate_exact_size(egui::vec2(total_w, height), egui::Sense::hover());
+    if ui.is_rect_visible(outer_rect) {
+        ui.painter().rect(
+            outer_rect,
+            egui::CornerRadius::same(RADIUS_CONTROL),
+            p.surface_alt,
+            egui::Stroke::new(1.0_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let mut clicked = None;
+    let mut x = outer_rect.min.x + outer_pad;
+    for (idx, (lbl, &w)) in labels.iter().zip(widths.iter()).enumerate() {
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(x, outer_rect.min.y + outer_pad),
+            egui::vec2(w, inner_h),
+        );
+        x += w + gap;
+        let id = ui.make_persistent_id(("seg4", id_salt, idx));
+        let resp = ui.interact(rect, id, egui::Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            clicked = Some(idx);
+        }
+        if ui.is_rect_visible(rect) {
+            let active = idx == active_idx;
+            let (fill, text_col) = if active {
+                (p.accent_solid, egui::Color32::WHITE)
+            } else if resp.hovered() {
+                (p.surface_hover, p.text)
+            } else {
+                (egui::Color32::TRANSPARENT, p.text_muted)
+            };
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(RADIUS_PILL), fill);
+            let galley =
+                ui.fonts_mut(|f| f.layout_no_wrap((*lbl).to_string(), font_id.clone(), text_col));
+            let pos = egui::pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(pos, galley, text_col);
+        }
+    }
+    clicked
+}
+
+/// Atomic single-line primary button (solid accent fill, white text).
+pub fn primary_button(ui: &mut egui::Ui, label: &str, p: Palette) -> egui::Response {
+    atomic_button(
+        ui,
+        label,
+        12.5,
+        p.accent_solid,
+        egui::Stroke::NONE,
+        egui::Color32::WHITE,
+        true,
+        false,
+    )
+}
+
+/// Atomic single-line secondary button (surface fill, crisp 1px border).
+pub fn secondary_button(ui: &mut egui::Ui, label: &str, p: Palette) -> egui::Response {
+    atomic_button(
+        ui,
+        label,
+        12.0,
+        p.surface,
+        egui::Stroke::new(1.0_f32, p.border),
+        p.text,
+        true,
+        false,
+    )
+}
+
+/// Atomic single-line compact chip button (used for filters, model badge, etc.).
+pub fn chip_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    bg: egui::Color32,
+    border: egui::Color32,
+    fg: egui::Color32,
+    mono: bool,
+) -> egui::Response {
+    atomic_button(
+        ui,
+        label,
+        11.5,
+        bg,
+        egui::Stroke::new(1.0_f32, border),
+        fg,
+        true,
+        mono,
+    )
+}
+
+/// Atomic disabled button (non-interactive, greyed out).
+pub fn disabled_button(ui: &mut egui::Ui, label: &str, p: Palette) -> egui::Response {
+    atomic_button(
+        ui,
+        label,
+        12.0,
+        p.disabled_bg,
+        egui::Stroke::new(1.0_f32, p.border),
+        p.disabled_text,
+        false,
+        false,
+    )
+}
+
+/// Modern minimalist pill toggle switch with optional adjacent label (zero layout jitter).
+pub fn toggle_switch(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    checked: bool,
+    label: &str,
+    p: Palette,
+) -> egui::Response {
+    let track_w = 34.0_f32;
+    let track_h = 19.0_f32;
+    let gap = if label.is_empty() { 0.0 } else { 7.0 };
+    let font_id = egui::FontId::proportional(12.0);
+    let text_col = if checked { p.text } else { p.text_secondary };
+    let galley = (!label.is_empty())
+        .then(|| ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, text_col)));
+    let label_w = galley.as_ref().map_or(0.0, |g| g.size().x.ceil());
+    let total_w = track_w + gap + label_w;
+    let total_h = galley
+        .as_ref()
+        .map_or(track_h, |g| g.size().y.ceil())
+        .max(24.0);
+
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    if ui.is_rect_visible(rect) {
+        let id = ui.make_persistent_id(("toggle_switch", id_salt));
+        let t = ui.ctx().animate_bool_responsive(id, checked);
+
+        let track_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.min.x, rect.center().y - track_h * 0.5),
+            egui::vec2(track_w, track_h),
+        );
+        let on_fill = if p.dark {
+            egui::Color32::from_rgb(0x25, 0x63, 0xEB)
+        } else {
+            p.accent_solid
+        };
+        let off_fill = if p.dark {
+            if resp.hovered() {
+                egui::Color32::from_rgb(0x43, 0x51, 0x68)
+            } else {
+                egui::Color32::from_rgb(0x31, 0x3D, 0x4F)
+            }
+        } else if resp.hovered() {
+            egui::Color32::from_rgb(0xAE, 0xBB, 0xD0)
+        } else {
+            egui::Color32::from_rgb(0xC8, 0xD2, 0xE0)
+        };
+        let track_fill = lerp_color(off_fill, on_fill, t);
+        let track_stroke = if checked {
+            egui::Stroke::NONE
+        } else {
+            egui::Stroke::new(1.0_f32, p.border_strong.gamma_multiply(0.55))
+        };
+
+        ui.painter().rect(
+            track_rect,
+            egui::CornerRadius::same(10),
+            track_fill,
+            track_stroke,
+            egui::StrokeKind::Inside,
+        );
+
+        let thumb_r = 6.5_f32;
+        let thumb_min_x = track_rect.min.x + 3.0 + thumb_r;
+        let thumb_max_x = track_rect.max.x - 3.0 - thumb_r;
+        let thumb_x = egui::lerp(thumb_min_x..=thumb_max_x, t);
+        let thumb_center = egui::pos2(thumb_x, track_rect.center().y);
+        let thumb_fill = if checked || !p.dark {
+            egui::Color32::WHITE
+        } else {
+            egui::Color32::from_rgb(0xE2, 0xE8, 0xF0)
+        };
+        if !p.dark {
+            ui.painter().circle_filled(
+                egui::pos2(thumb_center.x, thumb_center.y + 0.6),
+                thumb_r + 0.3,
+                egui::Color32::from_black_alpha(26),
+            );
+        }
+        ui.painter()
+            .circle_filled(thumb_center, thumb_r, thumb_fill);
+
+        if let Some(g) = galley {
+            let pos = egui::pos2(track_rect.max.x + gap, rect.center().y - g.size().y * 0.5);
+            ui.painter().galley(pos, g, text_col);
+        }
+    }
+    resp
+}
+
+#[inline]
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |ca: u8, cb: u8| -> u8 {
+        (f32::from(ca) + (f32::from(cb) - f32::from(ca)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    egui::Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+/// Vector icon variants painted with `egui::Painter` (zero font-glyph dependency).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarIconKind {
+    SettingsGear,
+    Sun,
+    Moon,
+}
+
+/// Compact square vector icon button painted at an explicit `rect` (pixel-exact alignment).
+pub fn sidebar_icon_button_at(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    id_salt: &str,
+    kind: SidebarIconKind,
+    active: bool,
+    tooltip: &str,
+    p: Palette,
+) -> egui::Response {
+    let id = ui.make_persistent_id(("sidebar_icon_btn", id_salt));
+    let resp = ui.interact(rect, id, egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    if ui.is_rect_visible(rect) {
+        let (bg, effective_bg, stroke, fg) = if active {
+            (
+                p.accent_soft,
+                p.accent_soft,
+                egui::Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)),
+                p.accent_text,
+            )
+        } else if resp.hovered() {
+            (
+                p.surface_hover,
+                p.surface_hover,
+                egui::Stroke::new(1.0_f32, p.border),
+                p.text,
+            )
+        } else {
+            (
+                egui::Color32::TRANSPARENT,
+                p.sidebar_bg,
+                egui::Stroke::NONE,
+                p.text_secondary,
+            )
+        };
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(RADIUS_CONTROL),
+            bg,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+
+        let painter = ui.painter();
+        let c = rect.center();
+        match kind {
+            SidebarIconKind::SettingsGear => {
+                // Symmetric 8-tooth gear centered strictly on `c` (outer r = 6.5px)
+                for i in 0..8 {
+                    let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                    let (sin_a, cos_a) = angle.sin_cos();
+                    let p0 = egui::pos2(c.x + cos_a * 4.0, c.y + sin_a * 4.0);
+                    let p1 = egui::pos2(c.x + cos_a * 6.5, c.y + sin_a * 6.5);
+                    painter.line_segment([p0, p1], egui::Stroke::new(1.9_f32, fg));
+                }
+                painter.circle_filled(c, 4.8, fg);
+                painter.circle_filled(c, 2.2, effective_bg);
+            }
+            SidebarIconKind::Sun => {
+                // Symmetric 8-ray sun centered strictly on `c` (outer r = 6.5px)
+                painter.circle_stroke(c, 2.9, egui::Stroke::new(1.5_f32, fg));
+                for i in 0..8 {
+                    let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                    let (sin_a, cos_a) = angle.sin_cos();
+                    let p0 = egui::pos2(c.x + cos_a * 4.7, c.y + sin_a * 4.7);
+                    let p1 = egui::pos2(c.x + cos_a * 6.5, c.y + sin_a * 6.5);
+                    painter.line_segment([p0, p1], egui::Stroke::new(1.4_f32, fg));
+                }
+            }
+            SidebarIconKind::Moon => {
+                // Optically balanced crescent moon whose bounding midpoint & visual centroid
+                // align strictly with `c.y` (matching Gear & Sun outer diameter ~12.4px).
+                let outer = egui::pos2(c.x + 1.0, c.y - 0.35);
+                let cutout = egui::pos2(outer.x + 3.1, outer.y - 0.9);
+                painter.circle_filled(outer, 6.2, fg);
+                painter.circle_filled(cutout, 5.1, effective_bg);
+            }
+        }
+    }
+
+    resp.on_hover_text(tooltip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn atomic_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    font_size: f32,
+    fill: egui::Color32,
+    stroke: egui::Stroke,
+    fg: egui::Color32,
+    enabled: bool,
+    mono: bool,
+) -> egui::Response {
+    let font_id = if mono {
+        egui::FontId::monospace(font_size)
+    } else {
+        egui::FontId::proportional(font_size)
+    };
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, fg));
+    let pad_x = 11.0;
+    let pad_y = 5.0;
+    let desired = egui::vec2(
+        (galley.size().x + pad_x * 2.0).ceil(),
+        (galley.size().y + pad_y * 2.0).ceil().max(26.0),
+    );
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let actual_fill = if enabled && resp.hovered() {
+            egui::Color32::from_rgb(
+                fill.r().saturating_sub(10),
+                fill.g().saturating_sub(10),
+                fill.b().saturating_sub(8),
+            )
+        } else {
+            fill
+        };
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(RADIUS_CONTROL),
+            actual_fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(pos, galley, fg);
+    }
+    resp
+}
+
+/// Crisp flat progress bar with left label, right monospace ratio, and optional target quality tick.
+pub fn metric_progress_bar(
+    ui: &mut egui::Ui,
+    label: &str,
+    value_text: &str,
+    ratio: f32,
+    target_ratio: Option<f32>,
+    fill_color: egui::Color32,
+    p: Palette,
+) {
+    let frac = ratio.clamp(0.0, 1.0);
+    let avail_w = ui.available_width().max(80.0);
+    let (header_rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, 16.0), egui::Sense::hover());
+    if ui.is_rect_visible(header_rect) {
+        let l_galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(
+                label.to_string(),
+                egui::FontId::proportional(12.0),
+                p.text_muted,
+            )
+        });
+        let r_galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(
+                value_text.to_string(),
+                egui::FontId::monospace(12.0),
+                p.text,
+            )
+        });
+        let painter = ui.painter();
+        painter.galley(
+            egui::pos2(
+                header_rect.min.x,
+                header_rect.center().y - l_galley.size().y * 0.5,
+            ),
+            l_galley,
+            p.text_muted,
+        );
+        painter.galley(
+            egui::pos2(
+                (header_rect.max.x - r_galley.size().x).max(header_rect.min.x + 36.0),
+                header_rect.center().y - r_galley.size().y * 0.5,
+            ),
+            r_galley,
+            p.text,
+        );
+    }
+
+    ui.add_space(3.0);
+    let bar_h = 8.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, bar_h), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let radius = egui::CornerRadius::same(4);
+        painter.rect_filled(rect, radius, p.track_bg);
+        if frac > 0.001 {
+            let fill_w = (rect.width() * frac).max(6.0).min(rect.width());
+            let fill_rect = egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, bar_h));
+            painter.rect_filled(fill_rect, radius, fill_color);
+        }
+        if let Some(tr) = target_ratio.filter(|&r| r > 0.0 && r < 0.999) {
+            let tx = rect.left() + rect.width() * tr.clamp(0.0, 1.0);
+            painter.line_segment(
+                [
+                    egui::pos2(tx, rect.top() - 1.5),
+                    egui::pos2(tx, rect.bottom() + 1.5),
+                ],
+                egui::Stroke::new(1.5_f32, p.winrate),
+            );
+        }
+    }
+}
+
+/// Borderless inline KPI block (label above monospace value, minimalist flat style, zero nested boxes).
+pub fn draw_kpi_block(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    value_color: egui::Color32,
+    p: Palette,
+) {
+    let label_font = egui::FontId::proportional(11.0);
+    let value_font = egui::FontId::monospace(14.0);
+    let label_galley =
+        ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), label_font, p.text_muted));
+    let value_galley =
+        ui.fonts_mut(|f| f.layout_no_wrap(value.to_string(), value_font, value_color));
+    let w = label_galley.size().x.max(value_galley.size().x).ceil();
+    let gap = 2.0;
+    let h = (label_galley.size().y + gap + value_galley.size().y).ceil();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let val_y = rect.min.y + label_galley.size().y + gap;
+        ui.painter().galley(rect.min, label_galley, p.text_muted);
+        ui.painter()
+            .galley(egui::pos2(rect.min.x, val_y), value_galley, value_color);
+    }
+}
+
+/// Clean collapsible drawer card (default collapsed summary row, click anywhere on header to toggle).
+#[allow(dead_code)]
+pub fn collapsible_drawer<R>(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    title: &str,
+    summary: &str,
+    default_open: bool,
+    p: Palette,
+    add_body: impl FnOnce(&mut egui::Ui) -> R,
+) {
+    let id = ui.make_persistent_id(id_salt);
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        id,
+        default_open,
+    );
+
+    card_frame(p)
+        .inner_margin(egui::Margin::symmetric(13, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let header_resp = ui
+                .horizontal(|ui| {
+                    let (caret_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 12.0), egui::Sense::hover());
+                    if ui.is_rect_visible(caret_rect) {
+                        let c = caret_rect.center();
+                        let pts = if state.is_open() {
+                            vec![
+                                egui::pos2(c.x - 3.5, c.y - 2.0),
+                                egui::pos2(c.x + 3.5, c.y - 2.0),
+                                egui::pos2(c.x, c.y + 3.0),
+                            ]
+                        } else {
+                            vec![
+                                egui::pos2(c.x - 2.0, c.y - 3.5),
+                                egui::pos2(c.x + 3.0, c.y),
+                                egui::pos2(c.x - 2.0, c.y + 3.5),
+                            ]
+                        };
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            pts,
+                            p.text_muted,
+                            egui::Stroke::NONE,
+                        ));
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(title).size(13.0).strong().color(p.text),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                    if !summary.is_empty() {
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(summary).size(11.5).color(p.text_muted),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    ui.allocate_space(egui::vec2(ui.available_width().max(0.0), 16.0));
+                })
+                .response
+                .interact(egui::Sense::click());
+
+            if header_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if header_resp.clicked() {
+                state.toggle(ui);
+            }
+
+            state.show_body_unindented(ui, |ui| {
+                ui.add_space(7.0);
+                let sep = ui
+                    .allocate_exact_size(
+                        egui::vec2(ui.available_width(), 1.0),
+                        egui::Sense::hover(),
+                    )
+                    .0;
+                ui.painter().hline(
+                    sep.x_range(),
+                    sep.center().y,
+                    egui::Stroke::new(1.0_f32, p.border),
+                );
+                ui.add_space(8.0);
+                add_body(ui);
+            });
+        });
+}
+
+/// WCAG 2.1 contrast ratio (`1.0..=21.0`); AA normal text requires `>= 4.5`.
+#[allow(dead_code)]
+pub fn wcag_contrast_ratio(fg: egui::Color32, bg: egui::Color32) -> f32 {
+    fn channel_lin(c: u8) -> f32 {
+        let s = f32::from(c) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    fn rel_luminance(col: egui::Color32) -> f32 {
+        0.2126 * channel_lin(col.r())
+            + 0.7152 * channel_lin(col.g())
+            + 0.0722 * channel_lin(col.b())
+    }
+    let l1 = rel_luminance(fg);
+    let l2 = rel_luminance(bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_and_dark_palettes_meet_wcag_aa_contrast() {
+        let all_conds = [
+            CraftCondition::Normal,
+            CraftCondition::Good,
+            CraftCondition::Excellent,
+            CraftCondition::Poor,
+            CraftCondition::Centered,
+            CraftCondition::Sturdy,
+            CraftCondition::Pliant,
+            CraftCondition::Malleable,
+            CraftCondition::Primed,
+            CraftCondition::GoodOmen,
+        ];
+
+        for p in [Palette::LIGHT, Palette::DARK] {
+            let tag = if p.dark { "dark" } else { "light" };
+            for (name, fg, bg) in [
+                ("text/surface", p.text, p.surface),
+                ("text_secondary/surface", p.text_secondary, p.surface),
+                ("text_muted/surface", p.text_muted, p.surface),
+                ("text_muted/surface_alt", p.text_muted, p.surface_alt),
+                ("white/accent_solid", egui::Color32::WHITE, p.accent_solid),
+                ("accent_text/accent_soft", p.accent_text, p.accent_soft),
+                ("progress/progress_soft", p.progress, p.progress_soft),
+                ("progress/surface", p.progress, p.surface),
+                ("quality/quality_soft", p.quality, p.quality_soft),
+                ("quality/surface", p.quality, p.surface),
+                ("winrate/winrate_soft", p.winrate, p.winrate_soft),
+                ("winrate/surface", p.winrate, p.surface),
+                ("danger/danger_soft", p.danger, p.danger_soft),
+                ("warning_text/warning_bg", p.warning_text, p.warning_bg),
+                ("white/warning_solid", egui::Color32::WHITE, p.warning_solid),
+                ("keycap_text/keycap_bg", p.keycap_text, p.keycap_bg),
+                ("disabled_text/disabled_bg", p.disabled_text, p.disabled_bg),
+            ] {
+                let ratio = wcag_contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "[{tag}] {name} contrast {ratio:.2} < 4.5 (fg={fg:?}, bg={bg:?})"
+                );
+            }
+            for cond in all_conds {
+                let (bg, fg) = condition_colors(cond, p.dark);
+                let ratio = wcag_contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "[{tag}] condition {cond:?} contrast {ratio:.2} < 4.5"
+                );
+            }
+        }
+    }
+}

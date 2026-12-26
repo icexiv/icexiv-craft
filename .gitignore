@@ -1,0 +1,36 @@
+# Build outputs
+/target/
+/result
+/result-*
+
+# Staging and release artifacts (generated on demand)
+/dist/
+/published/
+/publication/
+/release-assets/
+/release-info.json
+/release-state.json
+
+# Model checkpoints, training logs, and local verification weights (never commit binaries)
+/artifacts/
+
+# Docs build outputs
+/docs/dist/
+/docs/.notist/
+/docs/notist-output/
+
+# Tooling, environment, Python caches, and editor files
+/.direnv/
+/.celestite/
+/.nsh/
+*.log
+.env
+__pycache__/
+*.py[cod]
+**/*.rs.bk
+*.swp
+*.sw?
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+.idea

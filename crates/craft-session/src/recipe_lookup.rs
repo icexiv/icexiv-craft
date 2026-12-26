@@ -1,0 +1,757 @@
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+use craft_sim::{
+    CalibratedOrbModel, ConditionWeights, CraftCondition, CrafterProfile, DoHJob, EXPERT_PRESETS,
+    ExpertRecipeSpec, RecipeMatchSource, UtilityWeights, conditions_flag_for_rlvl,
+    infer_utility_profile, resolve_condition_weights,
+};
+use vision::{SynthesisObservation, ValuePair};
+
+use crate::recipe_db::RecipeDatabase;
+
+/// 根据配方 rlvl 与工匠三围计算 `(base_progress, base_quality)`（查 `icexiv-data` 配方库 `RecipeLevelTable`）。
+pub fn base_efficiency_for_rlvl(rlvl: u16, profile: &CrafterProfile) -> (u32, u32) {
+    let db = RecipeDatabase::global();
+    let (craftsmanship, control, _) = profile.effective_stats();
+    let row = db
+        .rlvl(rlvl)
+        .or_else(|| db.rlvl(776))
+        .expect("RecipeLevelTable must contain fallback rlvl 776");
+    ExpertRecipeSpec::compute_base_efficiency(
+        craftsmanship,
+        control,
+        profile.level.clamp(1, 100),
+        row.job_level,
+        row.progress_div,
+        row.quality_div,
+        row.progress_mod,
+        row.quality_mod,
+    )
+}
+
+/// 按精确 `recipe_id` 从 `RecipeDatabase`（由 `icexiv-data` 解码真实 FFXIV 数据）构造完整 `ExpertRecipeSpec`。
+pub fn recipe_spec_from_id(recipe_id: u32, profile: &CrafterProfile) -> Option<ExpertRecipeSpec> {
+    let db = RecipeDatabase::global();
+    let r = db.recipe(recipe_id)?;
+    let crafter_level = profile.level.clamp(1, 100);
+    let (craftsmanship, control, cp) = profile.effective_stats();
+    let (effective_rlvl, base_dur, level_synced_to) = if r.max_level_scaling != 0 {
+        let synced_lv = crafter_level.min(r.max_level_scaling);
+        let rlvl_id = db.level_adjust(synced_lv)?;
+        (rlvl_id, 80u16, Some(synced_lv))
+    } else {
+        let rlvl_rec = db.rlvl(r.recipe_level)?;
+        (r.recipe_level, rlvl_rec.max_durability, None)
+    };
+    let rlvl = db.rlvl(effective_rlvl)?;
+    let max_progress = rlvl.max_progress * u32::from(r.progress_factor) / 100;
+    let max_quality = rlvl.max_quality * u32::from(r.quality_factor) / 100;
+    let max_durability = (u32::from(base_dur) * u32::from(r.durability_factor) / 100) as u16;
+    if max_progress == 0 || max_durability == 0 {
+        return None;
+    }
+
+    let (base_progress, base_quality) = ExpertRecipeSpec::compute_base_efficiency(
+        craftsmanship,
+        control,
+        crafter_level,
+        rlvl.job_level,
+        rlvl.progress_div,
+        rlvl.quality_div,
+        rlvl.progress_mod,
+        rlvl.quality_mod,
+    );
+    let name_cn = db.item_name(r.item_id).unwrap_or("实机配方").to_string();
+    let is_cosmic = r.is_cosmic;
+    let stellar_steady_hand_charges = r.stellar_steady_hand_charges;
+    let is_collectable = db.is_item_collectable(r.item_id);
+    let builtin_hit = EXPERT_PRESETS
+        .iter()
+        .find(|entry| entry.recipe_id == Some(recipe_id));
+    let target_quality = builtin_hit
+        .and_then(|e| e.target_quality)
+        .or_else(|| (r.required_quality > 0).then_some(r.required_quality));
+    let conditions_flag = builtin_hit
+        .and_then(|e| e.conditions_flag)
+        .or_else(|| {
+            (rlvl.conditions_flag != 0 && rlvl.conditions_flag != 15)
+                .then_some(rlvl.conditions_flag)
+        })
+        .or_else(|| conditions_flag_for_rlvl(effective_rlvl));
+    let (quality_tiers, utility_weights) = infer_utility_profile(
+        max_quality,
+        target_quality,
+        r.is_expert,
+        is_collectable,
+        is_cosmic,
+    );
+
+    Some(ExpertRecipeSpec {
+        name_cn,
+        recipe_level: effective_rlvl,
+        max_progress,
+        max_quality,
+        max_durability,
+        base_progress,
+        base_quality,
+        req_craftsmanship: r.req_craftsmanship,
+        job_level: crafter_level,
+        max_cp: cp,
+        is_expert: r.is_expert,
+        manipulation_unlocked: profile.manipulation,
+        specialist: profile.heart_and_soul || profile.quick_innovation,
+        conditions: resolve_condition_weights(
+            effective_rlvl,
+            crafter_level,
+            r.is_expert,
+            conditions_flag,
+        ),
+        recipe_id: Some(recipe_id),
+        target_quality,
+        stellar_steady_hand_charges,
+        match_source: RecipeMatchSource::AutoExactJob {
+            recipe_id: Some(recipe_id),
+            matched_count: 1,
+            level_synced_to,
+            stellar_steady_hand_charges,
+        },
+        splendorous_good_bonus: profile.splendorous_good_bonus,
+        quality_tiers,
+        utility_weights,
+    })
+}
+
+/// 选取一个真实 Lv100 常规 750 HQ 配方（70 耐久，标准 4 球模型），供 `--sim` 调试沙盒使用
+pub fn normal_750_recipe_preset(job: DoHJob, profile: &CrafterProfile) -> ExpertRecipeSpec {
+    let db = RecipeDatabase::global();
+    let job_id = job.job_index();
+    let find_recipe = |target_rlvl: u16, match_job: bool| -> Option<u32> {
+        for r in db.recipes() {
+            if r.is_expert || r.max_level_scaling != 0 || r.recipe_level != target_rlvl {
+                continue;
+            }
+            if match_job && r.job_id != job_id {
+                continue;
+            }
+            if db.is_item_collectable(r.item_id) || r.required_quality > 0 {
+                continue;
+            }
+            let Some(rlvl) = db.rlvl(r.recipe_level) else {
+                continue;
+            };
+            let dur = u32::from(rlvl.max_durability) * u32::from(r.durability_factor) / 100;
+            let qual = rlvl.max_quality * u32::from(r.quality_factor) / 100;
+            if dur >= 70 && qual > 0 {
+                return Some(r.id);
+            }
+        }
+        None
+    };
+
+    for target_rlvl in [750u16, 740, 745, 730, 710] {
+        if let Some(rid) =
+            find_recipe(target_rlvl, true).or_else(|| find_recipe(target_rlvl, false))
+            && let Some(spec) = recipe_spec_from_id(rid, profile)
+        {
+            return spec;
+        }
+    }
+
+    let (craftsmanship, control, cp) = profile.effective_stats();
+    let rlvl_id = if db.rlvl(750).is_some() { 750 } else { 740 };
+    let rlvl = db.rlvl(rlvl_id).expect("fallback rlvl must exist");
+    let (base_progress, base_quality) = ExpertRecipeSpec::compute_base_efficiency(
+        craftsmanship,
+        control,
+        profile.level.clamp(1, 100),
+        rlvl.job_level,
+        rlvl.progress_div,
+        rlvl.quality_div,
+        rlvl.progress_mod,
+        rlvl.quality_mod,
+    );
+    let max_quality = rlvl.max_quality.max(16500);
+    ExpertRecipeSpec {
+        name_cn: "750级常规制作配方".to_string(),
+        recipe_level: rlvl_id,
+        max_progress: rlvl.max_progress.max(7500),
+        max_quality,
+        max_durability: 70,
+        base_progress,
+        base_quality,
+        req_craftsmanship: 5380,
+        job_level: profile.level.clamp(1, 100),
+        max_cp: cp,
+        is_expert: false,
+        manipulation_unlocked: profile.manipulation,
+        specialist: profile.is_specialist(),
+        conditions: ConditionWeights::calibrated_standard_for_level(
+            profile.level.clamp(1, 100),
+            rlvl_id,
+            &CalibratedOrbModel::cn_live_755(),
+        ),
+        recipe_id: None,
+        target_quality: None,
+        stellar_steady_hand_charges: 0,
+        match_source: RecipeMatchSource::ManualPreset,
+        splendorous_good_bonus: profile.splendorous_good_bonus,
+        quality_tiers: [max_quality, max_quality, max_quality],
+        utility_weights: UtilityWeights::hq_with_full_bonus(0.25),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MatchedRecipeCandidate {
+    recipe_id: Option<u32>,
+    name_cn: String,
+    job: DoHJob,
+    effective_rlvl: u16,
+    rlvl_job_level: u8,
+    req_craftsmanship: u16,
+    is_expert: bool,
+    is_collectable: bool,
+    is_cosmic: bool,
+    conditions_flag: Option<u16>,
+    target_quality: Option<u32>,
+    level_synced_to: Option<u8>,
+    stellar_steady_hand_charges: u8,
+    is_builtin_preset: bool,
+}
+
+/// 自动根据视觉观测到的 `(max_progress, max_quality, max_durability)` 反查识别当前配方。
+pub fn recipe_spec_from_observation(
+    obs: &SynthesisObservation,
+    profile: &CrafterProfile,
+    job: Option<DoHJob>,
+    treat_unknown_as_expert: bool,
+) -> Option<ExpertRecipeSpec> {
+    recipe_spec_from_observation_with_layout(obs, profile, job, treat_unknown_as_expert, None)
+}
+
+/// 同 [`recipe_spec_from_observation`]，额外接入视觉版式信号（`Some(true)` = 收藏/硬门槛橙框版式，`Some(false)` = 普通 HQ 版式）。
+pub fn recipe_spec_from_observation_with_layout(
+    obs: &SynthesisObservation,
+    profile: &CrafterProfile,
+    job: Option<DoHJob>,
+    treat_unknown_as_expert: bool,
+    is_collectable_layout: Option<bool>,
+) -> Option<ExpertRecipeSpec> {
+    let max_progress = obs.progress?.max;
+    let max_quality = obs.quality?.max;
+    let max_durability = obs.durability?.max as u16;
+    identify_recipe_from_limits_with_layout(
+        (max_progress, max_quality, max_durability),
+        profile,
+        job,
+        obs.cp,
+        obs.condition,
+        treat_unknown_as_expert,
+        is_collectable_layout,
+    )
+}
+
+/// 基于实机画面上限 `(max_progress, max_quality, max_durability)` + 职业 + 等级执行 3 级反查识别。
+pub fn identify_recipe_from_limits(
+    limits: (u32, u32, u16),
+    profile: &CrafterProfile,
+    job: Option<DoHJob>,
+    obs_cp: Option<ValuePair>,
+    obs_condition: Option<CraftCondition>,
+    treat_unknown_as_expert: bool,
+) -> Option<ExpertRecipeSpec> {
+    identify_recipe_from_limits_with_layout(
+        limits,
+        profile,
+        job,
+        obs_cp,
+        obs_condition,
+        treat_unknown_as_expert,
+        None,
+    )
+}
+
+/// 同 [`identify_recipe_from_limits`]，额外传入视觉版式信号 `is_collectable_layout`。
+#[allow(clippy::too_many_arguments)]
+pub fn identify_recipe_from_limits_with_layout(
+    limits: (u32, u32, u16),
+    profile: &CrafterProfile,
+    job: Option<DoHJob>,
+    obs_cp: Option<ValuePair>,
+    obs_condition: Option<CraftCondition>,
+    treat_unknown_as_expert: bool,
+    is_collectable_layout: Option<bool>,
+) -> Option<ExpertRecipeSpec> {
+    let (max_progress, max_quality, max_durability) = limits;
+    if max_progress == 0 || max_durability == 0 {
+        return None;
+    }
+
+    let db = RecipeDatabase::global();
+    let crafter_level = profile.level.clamp(1, 100);
+    let (craftsmanship, control, cp) = profile.effective_stats();
+    let effective_max_cp = cp.max(
+        obs_cp
+            .map(|c| (c.max.max(c.current) as u16).min(3000))
+            .unwrap_or(0),
+    );
+    let target_job_id = job.map(DoHJob::job_index);
+    let obs_implies_expert = obs_condition.is_some_and(ExpertRecipeSpec::is_expert_only_condition);
+
+    let mut exact_job_matches: Vec<MatchedRecipeCandidate> = Vec::new();
+    let mut cross_job_matches: Vec<MatchedRecipeCandidate> = Vec::new();
+    let mut seen_recipe_ids: HashSet<u32> = HashSet::new();
+
+    // 1. 扫描全量 `RecipeDatabase`（包含普通配方、高难配方、宇宙探索等级同步配方）
+    for r in db.recipes() {
+        let (effective_rlvl, base_dur, level_synced_to) = if r.max_level_scaling != 0 {
+            let synced_lv = crafter_level.min(r.max_level_scaling);
+            let Some(rlvl_id) = db.level_adjust(synced_lv) else {
+                continue;
+            };
+            (rlvl_id, 80u16, Some(synced_lv))
+        } else {
+            let Some(rlvl_rec) = db.rlvl(r.recipe_level) else {
+                continue;
+            };
+            (r.recipe_level, rlvl_rec.max_durability, None)
+        };
+
+        let Some(rlvl_rec) = db.rlvl(effective_rlvl) else {
+            continue;
+        };
+        let p = rlvl_rec.max_progress * u32::from(r.progress_factor) / 100;
+        let q = rlvl_rec.max_quality * u32::from(r.quality_factor) / 100;
+        let d = (u32::from(base_dur) * u32::from(r.durability_factor) / 100) as u16;
+        if p != max_progress || q != max_quality || d != max_durability {
+            continue;
+        }
+
+        let Some(matched_job) = DoHJob::from_job_index(r.job_id) else {
+            continue;
+        };
+        let name_cn = db
+            .item_name(r.item_id)
+            .unwrap_or("实机识别配方")
+            .to_string();
+        let is_cosmic = r.is_cosmic;
+        let stellar_steady_hand_charges = r.stellar_steady_hand_charges;
+        let is_collectable = db.is_item_collectable(r.item_id);
+        let builtin_hit = EXPERT_PRESETS.iter().find(|entry| {
+            entry.max_progress == max_progress
+                && entry.max_quality == max_quality
+                && entry.max_durability == max_durability
+                && entry.name_cn == name_cn
+                && (entry.job_ids.is_empty() || entry.job_ids.contains(&r.job_id))
+        });
+        let is_builtin_preset = builtin_hit.is_some();
+        let target_quality = builtin_hit
+            .and_then(|e| e.target_quality)
+            .or_else(|| (r.required_quality > 0).then_some(r.required_quality));
+        let conditions_flag = builtin_hit
+            .and_then(|e| e.conditions_flag)
+            .or_else(|| {
+                (rlvl_rec.conditions_flag != 0 && rlvl_rec.conditions_flag != 15)
+                    .then_some(rlvl_rec.conditions_flag)
+            })
+            .or_else(|| conditions_flag_for_rlvl(effective_rlvl));
+
+        seen_recipe_ids.insert(r.id);
+        let cand = MatchedRecipeCandidate {
+            recipe_id: Some(r.id),
+            name_cn,
+            job: matched_job,
+            effective_rlvl,
+            rlvl_job_level: rlvl_rec.job_level,
+            req_craftsmanship: r.req_craftsmanship,
+            is_expert: r.is_expert,
+            is_collectable,
+            is_cosmic,
+            conditions_flag,
+            target_quality,
+            level_synced_to,
+            stellar_steady_hand_charges,
+            is_builtin_preset,
+        };
+
+        let is_same_job = target_job_id.is_none_or(|jid| jid == r.job_id);
+        if is_same_job {
+            exact_job_matches.push(cand);
+        } else {
+            cross_job_matches.push(cand);
+        }
+    }
+
+    // 2. 补充扫描内置 `EXPERT_PRESETS`（确保尚未更新快照的新版本高难同样精确命中）
+    for entry in EXPERT_PRESETS {
+        if entry.max_progress != max_progress
+            || entry.max_quality != max_quality
+            || entry.max_durability != max_durability
+        {
+            continue;
+        }
+        if entry
+            .recipe_id
+            .is_some_and(|rid| seen_recipe_ids.contains(&rid))
+        {
+            continue;
+        }
+        let Some(rlvl_rec) = db.rlvl(entry.recipe_level) else {
+            continue;
+        };
+        let same_job = match target_job_id {
+            None => true,
+            Some(jid) => entry.job_ids.is_empty() || entry.job_ids.contains(&jid),
+        };
+        let matched_job = if same_job {
+            job.or_else(|| {
+                entry
+                    .job_ids
+                    .first()
+                    .copied()
+                    .and_then(DoHJob::from_job_index)
+            })
+            .unwrap_or(DoHJob::Wvr)
+        } else {
+            entry
+                .job_ids
+                .first()
+                .copied()
+                .and_then(DoHJob::from_job_index)
+                .unwrap_or(DoHJob::Wvr)
+        };
+        let cand = MatchedRecipeCandidate {
+            recipe_id: entry.recipe_id,
+            name_cn: entry.name_cn.to_string(),
+            job: matched_job,
+            effective_rlvl: entry.recipe_level,
+            rlvl_job_level: rlvl_rec.job_level,
+            req_craftsmanship: entry.req_craftsmanship,
+            is_expert: entry.is_expert,
+            is_collectable: false,
+            is_cosmic: entry.stellar_steady_hand_charges > 0,
+            conditions_flag: entry
+                .conditions_flag
+                .or_else(|| conditions_flag_for_rlvl(entry.recipe_level)),
+            target_quality: entry.target_quality,
+            level_synced_to: None,
+            stellar_steady_hand_charges: entry.stellar_steady_hand_charges,
+            is_builtin_preset: true,
+        };
+        if same_job {
+            exact_job_matches.push(cand);
+        } else {
+            cross_job_matches.push(cand);
+        }
+    }
+
+    // 优先级 1：同职业精确命中
+    if !exact_job_matches.is_empty() {
+        sort_candidates(
+            &mut exact_job_matches,
+            crafter_level,
+            obs_implies_expert,
+            is_collectable_layout,
+        );
+        let matched_count = exact_job_matches.len();
+        let primary = &exact_job_matches[0];
+        return Some(build_matched_spec(
+            &db,
+            primary,
+            matched_count,
+            false,
+            limits,
+            profile,
+            craftsmanship,
+            control,
+            effective_max_cp,
+            is_collectable_layout,
+        ));
+    }
+
+    // 优先级 2：跨职业精确命中
+    if !cross_job_matches.is_empty() {
+        sort_candidates(
+            &mut cross_job_matches,
+            crafter_level,
+            obs_implies_expert,
+            is_collectable_layout,
+        );
+        let matched_count = cross_job_matches.len();
+        let primary = &cross_job_matches[0];
+        return Some(build_matched_spec(
+            &db,
+            primary,
+            matched_count,
+            true,
+            limits,
+            profile,
+            craftsmanship,
+            control,
+            effective_max_cp,
+            is_collectable_layout,
+        ));
+    }
+
+    // 优先级 3：新版本未收录配方兜底（保留实读上限，按最接近同等级段 rLvl 估算）
+    let is_expert = obs_implies_expert || treat_unknown_as_expert;
+    let estimated_rlvl = select_closest_rlvl(
+        &db,
+        crafter_level,
+        max_progress,
+        max_quality,
+        max_durability,
+        is_expert,
+    );
+    let rlvl = db
+        .rlvl(estimated_rlvl)
+        .or_else(|| db.rlvl(776))
+        .expect("fallback rlvl must exist");
+    let (base_progress, base_quality) = ExpertRecipeSpec::compute_base_efficiency(
+        craftsmanship,
+        control,
+        crafter_level,
+        rlvl.job_level,
+        rlvl.progress_div,
+        rlvl.quality_div,
+        rlvl.progress_mod,
+        rlvl.quality_mod,
+    );
+    let fallback_collectable = is_collectable_layout == Some(true) && !is_expert && max_quality > 0;
+    let (quality_tiers, utility_weights) =
+        infer_utility_profile(max_quality, None, is_expert, fallback_collectable, false);
+    Some(ExpertRecipeSpec {
+        name_cn: format!("未收录配方 ({max_progress}/{max_quality}/{max_durability})"),
+        recipe_level: estimated_rlvl,
+        max_progress,
+        max_quality,
+        max_durability,
+        base_progress,
+        base_quality,
+        req_craftsmanship: 0,
+        job_level: crafter_level,
+        max_cp: effective_max_cp,
+        is_expert,
+        manipulation_unlocked: profile.manipulation,
+        specialist: profile.heart_and_soul || profile.quick_innovation,
+        conditions: resolve_condition_weights(estimated_rlvl, crafter_level, is_expert, None),
+        recipe_id: None,
+        target_quality: None,
+        stellar_steady_hand_charges: 0,
+        match_source: RecipeMatchSource::AutoFallbackEstimated { estimated_rlvl },
+        splendorous_good_bonus: profile.splendorous_good_bonus,
+        quality_tiers,
+        utility_weights,
+    })
+}
+
+fn sort_candidates(
+    candidates: &mut [MatchedRecipeCandidate],
+    crafter_level: u8,
+    obs_implies_expert: bool,
+    is_collectable_layout: Option<bool>,
+) {
+    candidates.sort_by(|a, b| {
+        let expert_match_a = !obs_implies_expert || a.is_expert;
+        let expert_match_b = !obs_implies_expert || b.is_expert;
+        let layout_match_a = match is_collectable_layout {
+            Some(vis_collectable) => {
+                let cand_compact = a.is_collectable || a.target_quality.is_some();
+                cand_compact == vis_collectable
+            }
+            None => true,
+        };
+        let layout_match_b = match is_collectable_layout {
+            Some(vis_collectable) => {
+                let cand_compact = b.is_collectable || b.target_quality.is_some();
+                cand_compact == vis_collectable
+            }
+            None => true,
+        };
+        let reachable_a = a.rlvl_job_level <= crafter_level;
+        let reachable_b = b.rlvl_job_level <= crafter_level;
+        let lvl_gap_a = a.rlvl_job_level.abs_diff(crafter_level);
+        let lvl_gap_b = b.rlvl_job_level.abs_diff(crafter_level);
+
+        expert_match_b
+            .cmp(&expert_match_a)
+            .then_with(|| reachable_b.cmp(&reachable_a))
+            .then_with(|| layout_match_b.cmp(&layout_match_a))
+            .then_with(|| lvl_gap_a.cmp(&lvl_gap_b))
+            .then_with(|| b.is_builtin_preset.cmp(&a.is_builtin_preset))
+            .then_with(|| b.effective_rlvl.cmp(&a.effective_rlvl))
+            .then_with(|| b.recipe_id.cmp(&a.recipe_id))
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_matched_spec(
+    db: &RecipeDatabase,
+    primary: &MatchedRecipeCandidate,
+    matched_count: usize,
+    is_cross_job: bool,
+    limits: (u32, u32, u16),
+    profile: &CrafterProfile,
+    craftsmanship: u16,
+    control: u16,
+    effective_max_cp: u16,
+    is_collectable_layout: Option<bool>,
+) -> ExpertRecipeSpec {
+    let (max_progress, max_quality, max_durability) = limits;
+    let rlvl = db
+        .rlvl(primary.effective_rlvl)
+        .expect("matched candidate rlvl must exist");
+    let crafter_level = profile.level.clamp(1, 100);
+    let (base_progress, base_quality) = ExpertRecipeSpec::compute_base_efficiency(
+        craftsmanship,
+        control,
+        crafter_level,
+        rlvl.job_level,
+        rlvl.progress_div,
+        rlvl.quality_div,
+        rlvl.progress_mod,
+        rlvl.quality_mod,
+    );
+
+    let name_cn = if matched_count > 1 {
+        format!("{} 等 {matched_count} 个同参配方", primary.name_cn)
+    } else {
+        primary.name_cn.clone()
+    };
+
+    let match_source = if is_cross_job {
+        RecipeMatchSource::AutoCrossJob {
+            recipe_id: primary.recipe_id,
+            matched_job: primary.job,
+            matched_count,
+            level_synced_to: primary.level_synced_to,
+            stellar_steady_hand_charges: primary.stellar_steady_hand_charges,
+        }
+    } else {
+        RecipeMatchSource::AutoExactJob {
+            recipe_id: primary.recipe_id,
+            matched_count,
+            level_synced_to: primary.level_synced_to,
+            stellar_steady_hand_charges: primary.stellar_steady_hand_charges,
+        }
+    };
+
+    let effective_is_collectable = primary.is_collectable
+        || (is_collectable_layout == Some(true)
+            && max_quality > 0
+            && primary.target_quality.is_none()
+            && !primary.is_expert
+            && !primary.is_cosmic);
+    let effective_target_quality = if is_collectable_layout == Some(false) && !primary.is_expert {
+        None
+    } else {
+        primary.target_quality
+    };
+    let (quality_tiers, utility_weights) = infer_utility_profile(
+        max_quality,
+        effective_target_quality,
+        primary.is_expert,
+        effective_is_collectable,
+        primary.is_cosmic,
+    );
+
+    ExpertRecipeSpec {
+        name_cn,
+        recipe_level: primary.effective_rlvl,
+        max_progress,
+        max_quality,
+        max_durability,
+        base_progress,
+        base_quality,
+        req_craftsmanship: primary.req_craftsmanship,
+        job_level: crafter_level,
+        max_cp: effective_max_cp,
+        is_expert: primary.is_expert,
+        manipulation_unlocked: profile.manipulation,
+        specialist: profile.heart_and_soul || profile.quick_innovation,
+        conditions: resolve_condition_weights(
+            primary.effective_rlvl,
+            crafter_level,
+            primary.is_expert,
+            primary.conditions_flag,
+        ),
+        recipe_id: primary.recipe_id,
+        target_quality: effective_target_quality,
+        stellar_steady_hand_charges: primary.stellar_steady_hand_charges,
+        match_source,
+        splendorous_good_bonus: profile.splendorous_good_bonus,
+        quality_tiers,
+        utility_weights,
+    }
+}
+
+fn active_recipe_levels(db: &RecipeDatabase) -> &'static [(u16, bool)] {
+    static CACHE: OnceLock<Vec<(u16, bool)>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut seen = vec![(false, false); db.rlvls().len()];
+        for r in db.recipes() {
+            let idx = usize::from(r.recipe_level);
+            if idx < seen.len() {
+                seen[idx].0 = true;
+                seen[idx].1 |= r.is_expert;
+            }
+        }
+        for entry in EXPERT_PRESETS {
+            let idx = usize::from(entry.recipe_level);
+            if idx < seen.len() {
+                seen[idx].0 = true;
+                seen[idx].1 |= entry.is_expert;
+            }
+        }
+        seen.into_iter()
+            .enumerate()
+            .filter_map(|(idx, (used, has_expert))| used.then_some((idx as u16, has_expert)))
+            .collect()
+    })
+}
+
+fn select_closest_rlvl(
+    db: &RecipeDatabase,
+    crafter_level: u8,
+    max_progress: u32,
+    max_quality: u32,
+    max_durability: u16,
+    is_expert: bool,
+) -> u16 {
+    let mut best: Option<(f64, u16)> = None;
+    let is_short_dur = max_durability <= 40;
+
+    for &(rlvl_id, has_expert) in active_recipe_levels(db) {
+        let Some(rlvl) = db.rlvl(rlvl_id) else {
+            continue;
+        };
+        if rlvl.job_level > crafter_level || rlvl.max_progress == 0 {
+            continue;
+        }
+        let (exp_p, exp_q) = if is_short_dur && rlvl.max_durability >= 60 {
+            (
+                rlvl.max_progress as f64 * 0.56,
+                rlvl.max_quality as f64 * 0.67,
+            )
+        } else {
+            (rlvl.max_progress as f64, rlvl.max_quality as f64)
+        };
+
+        let p_err = ((max_progress as f64 - exp_p) / exp_p.max(1.0)).abs();
+        let q_err = if max_quality > 0 && exp_q > 0.0 {
+            ((max_quality as f64 - exp_q) / exp_q).abs()
+        } else {
+            0.0
+        };
+        let level_penalty = f64::from(crafter_level.saturating_sub(rlvl.job_level)) * 0.04;
+        let expert_penalty = if is_expert && !has_expert { 0.12 } else { 0.0 };
+        let score = p_err + q_err + level_penalty + expert_penalty;
+
+        if best.is_none_or(|(best_score, _)| score < best_score) {
+            best = Some((score, rlvl_id));
+        }
+    }
+
+    best.map(|(_, id)| id)
+        .unwrap_or(if is_expert { 776 } else { 770 })
+}

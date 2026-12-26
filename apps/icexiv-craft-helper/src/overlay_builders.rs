@@ -1,0 +1,1299 @@
+use craft_sim::{
+    CraftCondition, DoHJob, ExpertAction, LowWinrateSeverity, evaluate_low_winrate_alert,
+};
+use ffprofile::{AddonGeometryProjector, FfxivProfileSnapshot, GeometryCalibration, PixelRect};
+use icexiv_data::dat::{HotbarGridLayout, Shortcut};
+use overlay::{
+    Color, CoordSpace, HudAnchor, HudRow, HudRowStyle, HudSparkline, OverlayLayer,
+    OverlayPrimitive, OverlayScene, SparklineSeries, StrokeStyle,
+};
+use vision::{
+    ActionDispatch, SkillDispatchTable, SynthesisObservation, SynthesisWindowRois, ValuePair,
+    WindowCalibration, resolve_hotbar_action,
+};
+
+/// 业务图层常量（映射至通用 `overlay::OverlayLayer(u8)` 编号）
+pub const LAYER_ADDON_LAYOUT: OverlayLayer = OverlayLayer::new(0);
+pub const LAYER_VISION_ROIS: OverlayLayer = OverlayLayer::new(1);
+pub const LAYER_CRAFT_HUD: OverlayLayer = OverlayLayer::new(2);
+pub const LAYER_CUSTOM: OverlayLayer = OverlayLayer::new(3);
+
+/// `FfxivProfileSnapshot` 语义别名
+pub type DatSnapshot = FfxivProfileSnapshot;
+/// `GeometryCalibration` 语义别名
+pub type CalibrationOffset = GeometryCalibration;
+
+/// 需要叠加显示的重点制作 / 宇宙探索窗口及其视觉配色
+const TRACKED_CRAFT_WINDOWS: &[(&str, &str, Color, bool)] = &[
+    ("Synthesis", "制作作业 (Synthesis)", Color::GREEN, false),
+    ("RecipeNote", "制作笔记 (RecipeNote)", Color::CYAN, false),
+    ("WKSRecipeNotebook", "宇宙制作笔记", Color::VIOLET, true),
+    ("WKSMission", "宇宙任务面板", Color::VIOLET, true),
+    ("WKSMissionInfomation", "宇宙任务追踪", Color::VIOLET, true),
+];
+
+/// 将 `ADDON.DAT` 中的制作/宇宙探索窗口、当前职业热键栏 12 格网格及快捷键标签构建为 `OverlayScene`
+#[allow(dead_code)]
+pub fn build_addon_layout_scene(
+    snapshot: &DatSnapshot,
+    job: DoHJob,
+    frame_size: (u32, u32),
+    calibration: &CalibrationOffset,
+) -> OverlayScene {
+    build_addon_layout_scene_with_scale(snapshot, job, frame_size, calibration, 1.0)
+}
+
+/// 使用显式 `buffer_to_game_scale` 构建 `ADDON.DAT` 布局调试场景
+pub fn build_addon_layout_scene_with_scale(
+    snapshot: &DatSnapshot,
+    job: DoHJob,
+    frame_size: (u32, u32),
+    calibration: &CalibrationOffset,
+    buffer_to_game_scale: f32,
+) -> OverlayScene {
+    let mut scene = OverlayScene::new();
+    let projector =
+        AddonGeometryProjector::new(&snapshot.addon, &snapshot.cfg, frame_size, *calibration)
+            .with_buffer_to_game_scale(buffer_to_game_scale);
+
+    // 1. 制作与宇宙探索关键窗口预测框
+    for &(addon_name, label, color, dashed) in TRACKED_CRAFT_WINDOWS {
+        let Some(entry) = snapshot.addon.get_by_name(addon_name) else {
+            continue;
+        };
+        let rect = projector.project_entry(entry);
+        let style = if dashed {
+            StrokeStyle::Dashed {
+                dash: 6.0,
+                gap: 4.0,
+            }
+        } else {
+            StrokeStyle::Solid
+        };
+        scene.push(
+            LAYER_ADDON_LAYOUT,
+            OverlayPrimitive::Rect {
+                space: CoordSpace::WindowFramePixel,
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                fill: Some(color.with_alpha(26)),
+                stroke: Some((color.with_alpha(225), 2.0, style)),
+                radius: 3.0,
+            },
+        );
+        let eff_pct = projector.effective_entry_scale(entry) * 100.0;
+        scene.push(
+            LAYER_ADDON_LAYOUT,
+            OverlayPrimitive::Label {
+                space: CoordSpace::WindowFramePixel,
+                x: rect.x + 4.0,
+                y: rect.y + 4.0,
+                text: format!("{label}  {eff_pct:.0}%"),
+                text_color: color,
+                bg_color: Color::LABEL_BG,
+                font_size: 12.0,
+                padding: (5.0, 2.5),
+                radius: 3.0,
+            },
+        );
+    }
+
+    // 2. 当前职业生效热键栏 12 格网格 + 快捷键/技能槽位高亮
+    let effective_slots = snapshot
+        .hotbar
+        .effective_slots_for_job(job.class_job_id(), &snapshot.common);
+    let dispatch_table = SkillDispatchTable::build_with_scale(
+        job,
+        snapshot,
+        frame_size,
+        *calibration,
+        buffer_to_game_scale,
+    );
+
+    for bar in 0..10u8 {
+        let Some(entry) = snapshot.addon.action_bar(bar) else {
+            continue;
+        };
+
+        let mut bar_has_craft_skill = false;
+        let mut cell_labels = vec![String::new(); 12];
+        let mut cell_highlights = Vec::new();
+
+        for slot in 0..12u8 {
+            let shortcut = snapshot.keybind.hotbar_shortcut(bar, slot);
+            let slot_entry = effective_slots
+                .iter()
+                .find(|s| s.hotbar_id == bar && s.slot_id == slot);
+            let craft_action =
+                slot_entry.and_then(|s| resolve_hotbar_action(job, s.cmd_type, s.cmd_id));
+
+            if let Some(action) = craft_action {
+                bar_has_craft_skill = true;
+                let hl_color = match dispatch_table.get(action) {
+                    ActionDispatch::Keybind { .. } => Color::GREEN.with_alpha(64),
+                    ActionDispatch::HotbarClick { .. } => Color::AMBER.with_alpha(78),
+                    ActionDispatch::Missing => Color::CORAL.with_alpha(64),
+                };
+                cell_highlights.push((slot, hl_color));
+            }
+
+            if let Some(sc) = shortcut {
+                cell_labels[usize::from(slot)] = format_compact_shortcut(sc);
+            } else if craft_action.is_some() {
+                cell_labels[usize::from(slot)] = format!("#{}", slot + 1);
+            }
+        }
+
+        // 仅绘制 HUD 可见或包含当前职业制作技能的热键栏
+        if !entry.is_hud_visible() && !bar_has_craft_skill {
+            continue;
+        }
+
+        let bar_rect = projector.project_entry(entry);
+        let layout = entry.hotbar_layout().unwrap_or(HotbarGridLayout::Grid1x12);
+        let (rows, cols) = layout.dimensions();
+        let grid_rect = AddonGeometryProjector::hotbar_grid_rect(bar_rect, layout);
+        let shared = snapshot.common.is_hotbar_shared(bar);
+
+        let bar_color = if bar_has_craft_skill {
+            Color::CYAN
+        } else {
+            Color::rgb(126, 152, 186)
+        };
+
+        // 热键栏外框（淡色）+ 12 格精确网格
+        scene.push(
+            LAYER_ADDON_LAYOUT,
+            OverlayPrimitive::Rect {
+                space: CoordSpace::WindowFramePixel,
+                x: bar_rect.x,
+                y: bar_rect.y,
+                width: bar_rect.width,
+                height: bar_rect.height,
+                fill: None,
+                stroke: Some((
+                    bar_color.with_alpha(110),
+                    1.0,
+                    StrokeStyle::Dashed {
+                        dash: 4.0,
+                        gap: 3.0,
+                    },
+                )),
+                radius: 2.0,
+            },
+        );
+        scene.push(
+            LAYER_ADDON_LAYOUT,
+            OverlayPrimitive::Grid {
+                space: CoordSpace::WindowFramePixel,
+                x: grid_rect.x,
+                y: grid_rect.y,
+                width: grid_rect.width,
+                height: grid_rect.height,
+                rows,
+                cols,
+                stroke_color: bar_color.with_alpha(215),
+                stroke_width: 1.4,
+                fill: Some(bar_color.with_alpha(20)),
+                cell_labels,
+                cell_highlights,
+            },
+        );
+
+        let shared_tag = if shared { " 共享" } else { "" };
+        scene.push(
+            LAYER_ADDON_LAYOUT,
+            OverlayPrimitive::Label {
+                space: CoordSpace::WindowFramePixel,
+                x: bar_rect.x,
+                y: (bar_rect.y - 19.0).max(2.0),
+                text: format!("HB{} {}{}", bar + 1, layout.label(), shared_tag),
+                text_color: bar_color,
+                bg_color: Color::LABEL_BG,
+                font_size: 11.0,
+                padding: (4.0, 2.0),
+                radius: 3.0,
+            },
+        );
+    }
+
+    scene
+}
+
+/// 将 `WindowCalibration` 标定框、`SynthesisWindowRois` 归一化子区域与可选实时视觉观测构建为 `OverlayScene`
+pub fn build_vision_roi_scene(
+    calibration: &WindowCalibration,
+    rois: &SynthesisWindowRois,
+    observation: Option<&SynthesisObservation>,
+) -> OverlayScene {
+    let mut scene = OverlayScene::new();
+    let win = calibration.window_rect();
+
+    // 1. 标定后的 Synthesis 窗口外框与左上锚点准星
+    let border_col = match observation {
+        Some(obs) if obs.is_broken() => Color::CORAL,
+        Some(obs) if obs.window_open => Color::GREEN,
+        _ => Color::AMBER,
+    };
+
+    scene.push(
+        LAYER_VISION_ROIS,
+        OverlayPrimitive::Rect {
+            space: CoordSpace::WindowFramePixel,
+            x: win.x,
+            y: win.y,
+            width: win.width,
+            height: win.height,
+            fill: Some(border_col.with_alpha(18)),
+            stroke: Some((border_col.with_alpha(235), 2.2, StrokeStyle::Solid)),
+            radius: 3.0,
+        },
+    );
+    scene.push(
+        LAYER_VISION_ROIS,
+        OverlayPrimitive::Crosshair {
+            space: CoordSpace::WindowFramePixel,
+            x: win.x,
+            y: win.y,
+            radius: 9.0,
+            color: Color::AMBER,
+            stroke_width: 1.8,
+        },
+    );
+
+    let header_text = if let Some(obs) = observation {
+        let cp_str = obs
+            .cp
+            .map(|c| format!(" | CP {}/{}", c.current, c.max))
+            .unwrap_or_default();
+        let state_str = if obs.window_open {
+            "已识别"
+        } else {
+            "未开启"
+        };
+        format!(
+            "视觉标定 {state_str} · scale {:.2} · 置信度 {:.0}%{cp_str}",
+            calibration.eff_scale,
+            obs.confidence.clamp(0.0, 1.0) * 100.0
+        )
+    } else {
+        format!("视觉标定先验 · scale {:.2}", calibration.eff_scale)
+    };
+
+    scene.push(
+        LAYER_VISION_ROIS,
+        OverlayPrimitive::Label {
+            space: CoordSpace::WindowFramePixel,
+            x: win.x + 12.0,
+            y: (win.y - 22.0).max(2.0),
+            text: header_text,
+            text_color: border_col,
+            bg_color: Color::LABEL_BG,
+            font_size: 12.0,
+            padding: (6.0, 2.5),
+            radius: 3.0,
+        },
+    );
+
+    // 2. 锚点按钮（作业中止）+ 中心十字准星
+    let abort_rect = calibration.to_pixel_rect(rois.abort_button);
+    let (acx, acy) = abort_rect.center();
+    push_roi_box(
+        &mut scene,
+        abort_rect,
+        "锚点: 作业中止",
+        Color::AMBER,
+        StrokeStyle::Dashed {
+            dash: 5.0,
+            gap: 3.0,
+        },
+    );
+    scene.push(
+        LAYER_VISION_ROIS,
+        OverlayPrimitive::Crosshair {
+            space: CoordSpace::WindowFramePixel,
+            x: acx,
+            y: acy,
+            radius: 7.0,
+            color: Color::AMBER,
+            stroke_width: 1.5,
+        },
+    );
+
+    // 3. 耐久 / 进展 / 品质 / HQ率 / 状态球 / 步数子 ROI
+    let dur_label = observation
+        .and_then(|o| o.durability)
+        .map(|d| format!("耐久 {}/{}", d.current, d.max))
+        .unwrap_or_else(|| "ROI: 耐久".to_string());
+    push_roi_box(
+        &mut scene,
+        calibration.to_pixel_rect(rois.durability),
+        &dur_label,
+        Color::CYAN,
+        StrokeStyle::Solid,
+    );
+
+    let prog_label = observation
+        .and_then(|o| o.progress)
+        .map(|p| format!("进展 {}/{}", p.current, p.max))
+        .unwrap_or_else(|| "ROI: 进展".to_string());
+    push_roi_box(
+        &mut scene,
+        calibration.to_pixel_rect(rois.progress),
+        &prog_label,
+        Color::GREEN,
+        StrokeStyle::Solid,
+    );
+
+    let qual_label = observation
+        .and_then(|o| o.quality)
+        .map(|q| format!("品质 {}/{}", q.current, q.max))
+        .unwrap_or_else(|| "ROI: 品质".to_string());
+    push_roi_box(
+        &mut scene,
+        calibration.to_pixel_rect(rois.quality),
+        &qual_label,
+        Color::VIOLET,
+        StrokeStyle::Solid,
+    );
+
+    push_roi_box(
+        &mut scene,
+        calibration.to_pixel_rect(rois.hq_rate),
+        "ROI: HQ%",
+        Color::rgb(110, 178, 250),
+        StrokeStyle::Dashed {
+            dash: 4.0,
+            gap: 3.0,
+        },
+    );
+
+    let (cond_label, cond_color) = match observation.and_then(|o| o.condition) {
+        Some(cond) => (format!("状态: {}", cond.name_cn()), condition_color(cond)),
+        None => ("ROI: 状态文字".to_string(), Color::WHITE),
+    };
+    let orb_rect = calibration.to_pixel_rect(rois.condition_orb);
+    let (ocx, ocy) = orb_rect.center();
+    push_roi_box_below(
+        &mut scene,
+        orb_rect,
+        "状态球",
+        cond_color,
+        StrokeStyle::Solid,
+    );
+    scene.push(
+        LAYER_VISION_ROIS,
+        OverlayPrimitive::Crosshair {
+            space: CoordSpace::WindowFramePixel,
+            x: ocx,
+            y: ocy,
+            radius: 5.0,
+            color: cond_color,
+            stroke_width: 1.2,
+        },
+    );
+    push_roi_box(
+        &mut scene,
+        calibration.to_pixel_rect(rois.condition_text),
+        &cond_label,
+        cond_color,
+        StrokeStyle::Solid,
+    );
+
+    let step_label = observation
+        .and_then(|o| o.step)
+        .map(|s| format!("步数 #{s}"))
+        .unwrap_or_else(|| "ROI: 步数".to_string());
+    push_roi_box(
+        &mut scene,
+        calibration.to_pixel_rect(rois.step_count),
+        &step_label,
+        Color::AMBER,
+        StrokeStyle::Solid,
+    );
+
+    scene
+}
+
+/// 构造高难实时助手 HUD 底部迷你走势图（进展绿 + 品质紫 + 胜率金带柔和面积填充）
+pub fn build_craft_sparkline(
+    progress_series: Vec<f32>,
+    quality_series: Vec<f32>,
+    winrate_series: Vec<f32>,
+) -> Option<HudSparkline> {
+    let steps = progress_series
+        .len()
+        .max(quality_series.len())
+        .max(winrate_series.len());
+    if steps == 0 {
+        return None;
+    }
+
+    let latest_win = winrate_series
+        .last()
+        .copied()
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let summary = format!("{}步 · 胜率 {:.0}%", steps, latest_win * 100.0);
+
+    // 胜率放首位先渲染底部柔和琥珀金面积填充，再叠画进展翠绿与品质亮紫折线
+    let mut series = Vec::with_capacity(3);
+    if !winrate_series.is_empty() {
+        series.push(
+            SparklineSeries::new("胜率", winrate_series, Color::AMBER)
+                .with_stroke_width(2.2)
+                .with_fill(Color::AMBER.with_alpha(44)),
+        );
+    }
+    if !progress_series.is_empty() {
+        series.push(
+            SparklineSeries::new("进展", progress_series, Color::GREEN).with_stroke_width(1.8),
+        );
+    }
+    if !quality_series.is_empty() {
+        series.push(
+            SparklineSeries::new("品质", quality_series, Color::VIOLET).with_stroke_width(1.8),
+        );
+    }
+
+    Some(
+        HudSparkline::new(series)
+            .with_height(56.0)
+            .with_summary(summary),
+    )
+}
+
+/// 高难实时助手单条推荐动作的 HUD 展示结构
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExpertHudRecommendation {
+    pub action: ExpertAction,
+    pub name_cn: String,
+    pub shortcut_label: Option<String>,
+    pub hotbar_slot_rect: Option<PixelRect>,
+    pub expected_quality: u32,
+    pub max_quality_prob: f32,
+    pub completion_prob: f32,
+    pub delta_cp: i32,
+    pub delta_durability: i32,
+    pub strategy_tag: String,
+}
+
+/// 高难实时助手 HUD 完整快照（纯数据，便于实时抓帧与离线预览共用）
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExpertHudSnapshot {
+    pub recipe_name: String,
+    /// 配方识别来源标签（如 `自动识别 · rLvl 776 高难`、`自动识别 · 宇宙同步 Lv.100`）
+    pub recipe_source_tag: Option<String>,
+    /// 可选：游戏内「完成所需品质」门槛（如高难「损毁的水道部件」为 `Some(31500)`）
+    pub target_quality: Option<u32>,
+    /// 醒目异常提示条（如基础进展偏差 >5%、跨职业提示、手动预设上限与画面不符）
+    pub warning_banner: Option<String>,
+    /// 柔和状态提示条（如本炉实测满蓝低于档案 max_cp 或自动检测到主手 1.75× 被动，不触发红色警示边框）
+    pub info_hint: Option<String>,
+    /// 是否正处于施法/GCD 动画结算门控期（为 true 时立刻熄灭热键栏金框，绝不残留上一步高亮）
+    pub is_casting_transition: bool,
+    /// 是否正在等待新工次求解返回（为 true 时立刻熄灭热键栏金框，HUD 推荐行灰显等待提示）
+    pub is_pending_solve: bool,
+    /// 施法/GCD 结算期防撕裂门控状态提示（`Some(diag)` 时 HUD 顶部显示温和徽章）
+    pub casting_transition_badge: Option<String>,
+    pub job: DoHJob,
+    pub is_crafting: bool,
+    pub capture_latency_ms: Option<f32>,
+    pub step: Option<u16>,
+    pub durability: Option<ValuePair>,
+    pub progress: Option<ValuePair>,
+    pub quality: Option<ValuePair>,
+    pub cp: Option<ValuePair>,
+    pub condition: Option<CraftCondition>,
+    pub buff_capsules: Vec<String>,
+    pub recommendations: Vec<ExpertHudRecommendation>,
+    pub simulations: u64,
+    pub solve_elapsed_ms: u64,
+    pub solve_elapsed_us: u64,
+    pub engine_badge: Option<String>,
+    /// 本次求解策略倾向简标（如 `自动·提速` / `自动·求稳` / `手动·省步`）
+    pub stance_badge: Option<String>,
+    /// 预计剩余推进步数（`EXPV v5` 四头或确定性斩杀/终局树样本）
+    pub expected_remaining_steps: Option<f32>,
+    pub win_prob: Option<f32>,
+    pub in_deterministic_kill_zone: bool,
+    pub anchor: HudAnchor,
+    /// HUD 卡片底部迷你走势图独立开关（默认开启）
+    pub show_sparkline: bool,
+    /// 当前炉的迷你走势图数据（进展 / 品质 / 胜率）
+    pub sparkline: Option<HudSparkline>,
+}
+
+/// 将实时助手 HUD 卡片 + Top-1 推荐技能热键栏格子联动高亮构建为 `CraftHud` 图层场景。
+///
+/// 采用严格固定 10 槽位骨架（`HeroAction` + `预估` + `#2` + `#3` + `进展` + `品质` + `态势` + `增益` + `提示` + `引擎`），
+/// 保证在待机、施法/求解中、1~3 个候选、0~N 个 Buff、有无告警等所有状态下，HUD 卡片总高与底部 Sparkline 垂直坐标 `0.0px` 零跳动。
+pub fn build_expert_copilot_scene(hud: &ExpertHudSnapshot) -> OverlayScene {
+    let mut scene = OverlayScene::new();
+    let mut rows = Vec::with_capacity(10);
+
+    // 施法/GCD 动画结算门控期或新工次求解中：严格熄灭旧热键栏金框
+    let suppress_hotbar_and_recs =
+        hud.is_casting_transition || hud.is_pending_solve || hud.casting_transition_badge.is_some();
+
+    let placeholder_col = Color::rgba(136, 148, 168, 170);
+
+    // 终局状态判定（直接抓到完工/炸炉帧且无合法推荐动作时，不回退到「待机」）
+    let is_terminal_completed = hud.is_crafting
+        && hud
+            .progress
+            .is_some_and(|p| p.max > 0 && p.current >= p.max);
+    let is_terminal_broken = hud.is_crafting
+        && !is_terminal_completed
+        && hud.durability.is_some_and(|d| d.max > 0 && d.current == 0);
+
+    // 槽位 0..=3：HeroAction + 预估 + #2 + #3（恒定 4 行，绝不因推荐数量或施法态增减行数）
+    if suppress_hotbar_and_recs {
+        let hero_name = if hud.is_casting_transition || hud.casting_transition_badge.is_some() {
+            "结算中…".to_string()
+        } else {
+            "求解中…".to_string()
+        };
+        rows.push(
+            HudRow::new("推荐", format!("{hero_name} (暂隐高亮)"))
+                .with_color(Color::AMBER)
+                .with_style(HudRowStyle::HeroAction {
+                    action_name: hero_name,
+                    keycap: None,
+                    strategy_tag: Some("暂隐高亮".to_string()),
+                    kill_zone: false,
+                }),
+        );
+        rows.push(
+            HudRow::new("预估", "⏳ 等待新工次求解…")
+                .with_color(Color::AMBER)
+                .with_style(HudRowStyle::Muted),
+        );
+        rows.push(
+            HudRow::new("#2", "—")
+                .with_color(placeholder_col)
+                .with_style(HudRowStyle::Muted),
+        );
+        rows.push(
+            HudRow::new("#3", "—")
+                .with_color(placeholder_col)
+                .with_style(HudRowStyle::Muted),
+        );
+    } else if let Some(top1) = hud.recommendations.first() {
+        let keycap_text = top1
+            .shortcut_label
+            .as_deref()
+            .map(compact_keycap_from_label);
+        let key_tag = top1
+            .shortcut_label
+            .as_deref()
+            .map(|k| format!(" [{k}]"))
+            .unwrap_or_default();
+        let kill_tag = if hud.in_deterministic_kill_zone {
+            " ★稳斩"
+        } else {
+            ""
+        };
+        rows.push(
+            HudRow::new(
+                "推荐",
+                format!(
+                    "{}{key_tag}  ({}){kill_tag}",
+                    top1.name_cn, top1.strategy_tag
+                ),
+            )
+            .with_color(if hud.in_deterministic_kill_zone {
+                Color::GREEN
+            } else {
+                Color::AMBER
+            })
+            .with_style(HudRowStyle::HeroAction {
+                action_name: top1.name_cn.clone(),
+                keycap: keycap_text.clone(),
+                strategy_tag: Some(if hud.in_deterministic_kill_zone {
+                    "确定性斩杀".to_string()
+                } else {
+                    top1.strategy_tag.clone()
+                }),
+                kill_zone: hud.in_deterministic_kill_zone,
+            }),
+        );
+
+        let steps_suffix = hud
+            .expected_remaining_steps
+            .filter(|s| s.is_finite() && *s >= 0.5)
+            .map(|s| format!(" · 约剩 {:.0} 步", s.round()))
+            .unwrap_or_default();
+        let eval_text = if hud.in_deterministic_kill_zone {
+            format!(
+                "稳斩满品 {} · CP {:+} · 耐 {:+}{steps_suffix}",
+                top1.expected_quality, top1.delta_cp, top1.delta_durability
+            )
+        } else if top1.max_quality_prob >= 0.05 {
+            format!(
+                "满品 {:.0}% · 均品 {} · 完工 {:.0}% · CP {:+} 耐 {:+}{steps_suffix}",
+                top1.max_quality_prob * 100.0,
+                top1.expected_quality,
+                top1.completion_prob * 100.0,
+                top1.delta_cp,
+                top1.delta_durability,
+            )
+        } else {
+            format!(
+                "均品 {} · 完工 {:.0}% · CP {:+} 耐 {:+}{steps_suffix}",
+                top1.expected_quality,
+                top1.completion_prob * 100.0,
+                top1.delta_cp,
+                top1.delta_durability,
+            )
+        };
+        rows.push(
+            HudRow::new("预估", eval_text)
+                .with_color(Color::rgb(232, 206, 134))
+                .with_style(HudRowStyle::Muted),
+        );
+
+        // 备选 #2 / #3（恒定占两行，不足时静默占位，锁死 Sparkline 位置）
+        for slot_idx in 0..2 {
+            let label = format!("#{}", slot_idx + 2);
+            if let Some(alt) = hud.recommendations.get(slot_idx + 1) {
+                let alt_key = alt
+                    .shortcut_label
+                    .as_deref()
+                    .map(|k| format!(" [{}]", compact_keycap_from_label(k)))
+                    .unwrap_or_default();
+                rows.push(
+                    HudRow::new(
+                        label,
+                        format!(
+                            "{}{alt_key} · {} · 品{}",
+                            alt.name_cn, alt.strategy_tag, alt.expected_quality
+                        ),
+                    )
+                    .with_color(Color::rgb(184, 194, 210))
+                    .with_style(HudRowStyle::Muted),
+                );
+            } else {
+                rows.push(
+                    HudRow::new(label, "—")
+                        .with_color(placeholder_col)
+                        .with_style(HudRowStyle::Muted),
+                );
+            }
+        }
+
+        // Top-1 热键栏格子精修双层金框 + 防溢出角标
+        if let Some(rect) = top1.hotbar_slot_rect {
+            let hl_color = if hud.in_deterministic_kill_zone {
+                Color::GREEN
+            } else {
+                Color::rgb(248, 198, 76)
+            };
+            // 外圈双层精致金框 + 极轻暖底（确保技能图标清晰可见）
+            scene.push(
+                LAYER_CRAFT_HUD,
+                OverlayPrimitive::Rect {
+                    space: CoordSpace::WindowFramePixel,
+                    x: rect.x - 3.5,
+                    y: rect.y - 3.5,
+                    width: rect.width + 7.0,
+                    height: rect.height + 7.0,
+                    fill: Some(hl_color.with_alpha(32)),
+                    stroke: Some((hl_color.with_alpha(248), 3.0, StrokeStyle::Solid)),
+                    radius: 6.0,
+                },
+            );
+            // 内圈精致高光细线
+            scene.push(
+                LAYER_CRAFT_HUD,
+                OverlayPrimitive::Rect {
+                    space: CoordSpace::WindowFramePixel,
+                    x: rect.x - 1.0,
+                    y: rect.y - 1.0,
+                    width: rect.width + 2.0,
+                    height: rect.height + 2.0,
+                    fill: None,
+                    stroke: Some((Color::rgba(255, 248, 224, 232), 1.3, StrokeStyle::Solid)),
+                    radius: 4.0,
+                },
+            );
+            // 自动防溢出标签定位：靠近顶部时自动翻至格子下方，左右与底边由渲染器自动夹紧防裁切
+            let badge_text = match keycap_text.as_deref() {
+                Some(kc) if !kc.is_empty() => format!("{}  [{}]", top1.name_cn, kc),
+                _ => top1.name_cn.clone(),
+            };
+            let label_y = if rect.y >= 46.0 {
+                rect.y - 34.0
+            } else {
+                rect.y + rect.height + 8.0
+            };
+            scene.push(
+                LAYER_CRAFT_HUD,
+                OverlayPrimitive::Label {
+                    space: CoordSpace::WindowFramePixel,
+                    x: (rect.x - 6.0).max(6.0),
+                    y: label_y,
+                    text: badge_text,
+                    text_color: hl_color,
+                    bg_color: Color::rgba(13, 17, 25, 242),
+                    font_size: 15.0,
+                    padding: (9.0, 4.5),
+                    radius: 5.0,
+                },
+            );
+        }
+
+        // Top-2 不同格时仅画克制细虚线框
+        if let Some(top2) = hud.recommendations.get(1)
+            && let Some(rect2) = top2.hotbar_slot_rect
+        {
+            let distinct = top1
+                .hotbar_slot_rect
+                .is_none_or(|r1| (r1.x - rect2.x).abs() > 4.0 || (r1.y - rect2.y).abs() > 4.0);
+            if distinct {
+                scene.push(
+                    LAYER_CRAFT_HUD,
+                    OverlayPrimitive::Rect {
+                        space: CoordSpace::WindowFramePixel,
+                        x: rect2.x - 2.0,
+                        y: rect2.y - 2.0,
+                        width: rect2.width + 4.0,
+                        height: rect2.height + 4.0,
+                        fill: None,
+                        stroke: Some((
+                            Color::CYAN.with_alpha(150),
+                            1.6,
+                            StrokeStyle::Dashed {
+                                dash: 4.0,
+                                gap: 3.0,
+                            },
+                        )),
+                        radius: 5.0,
+                    },
+                );
+            }
+        }
+    } else if is_terminal_completed {
+        let pure_completion = hud.quality.is_none_or(|q| q.max == 0);
+        let reached_goal = hud.win_prob.map(|w| w >= 0.999).unwrap_or_else(|| {
+            pure_completion
+                || hud.quality.is_some_and(|q| {
+                    let goal = hud
+                        .target_quality
+                        .filter(|&t| t > 0)
+                        .unwrap_or(q.max)
+                        .min(q.max);
+                    q.current >= goal
+                })
+        });
+        let win_pct = hud
+            .win_prob
+            .unwrap_or(if reached_goal { 1.0 } else { 0.0 })
+            .clamp(0.0, 1.0)
+            * 100.0;
+        let tag = if pure_completion {
+            "已完工"
+        } else if reached_goal {
+            "满品完工"
+        } else if win_pct <= 0.01 {
+            "未达门槛"
+        } else {
+            "已完工"
+        };
+        let hero_col = if reached_goal || pure_completion {
+            Color::GREEN
+        } else if win_pct > 0.01 {
+            Color::AMBER
+        } else {
+            Color::CORAL
+        };
+        rows.push(
+            HudRow::new("推荐", format!("制作完成 ({tag})"))
+                .with_color(hero_col)
+                .with_style(HudRowStyle::HeroAction {
+                    action_name: "制作完成".to_string(),
+                    keycap: None,
+                    strategy_tag: Some(tag.to_string()),
+                    kill_zone: reached_goal || pure_completion,
+                }),
+        );
+        let eval_text = match hud.quality {
+            Some(q) if q.max > 0 => {
+                format!(
+                    "已完工 · 品质 {}/{} · 终局胜率 {:.0}%",
+                    q.current, q.max, win_pct
+                )
+            }
+            _ => format!("已完工 · 纯完工配方 · 终局胜率 {win_pct:.0}%"),
+        };
+        rows.push(
+            HudRow::new("预估", eval_text)
+                .with_color(hero_col)
+                .with_style(HudRowStyle::Muted),
+        );
+        rows.push(
+            HudRow::new("#2", "—")
+                .with_color(placeholder_col)
+                .with_style(HudRowStyle::Muted),
+        );
+        rows.push(
+            HudRow::new("#3", "—")
+                .with_color(placeholder_col)
+                .with_style(HudRowStyle::Muted),
+        );
+    } else if is_terminal_broken {
+        rows.push(
+            HudRow::new("推荐", "制作失败 (耐久归零)")
+                .with_color(Color::CORAL)
+                .with_style(HudRowStyle::HeroAction {
+                    action_name: "制作失败".to_string(),
+                    keycap: None,
+                    strategy_tag: Some("耐久归零".to_string()),
+                    kill_zone: false,
+                }),
+        );
+        let prog_part = hud
+            .progress
+            .map(|p| format!("进展 {}/{} · ", p.current, p.max))
+            .unwrap_or_default();
+        rows.push(
+            HudRow::new("预估", format!("耐久归零炸炉 · {prog_part}终局胜率 0%"))
+                .with_color(Color::CORAL)
+                .with_style(HudRowStyle::Muted),
+        );
+        rows.push(
+            HudRow::new("#2", "—")
+                .with_color(placeholder_col)
+                .with_style(HudRowStyle::Muted),
+        );
+        rows.push(
+            HudRow::new("#3", "—")
+                .with_color(placeholder_col)
+                .with_style(HudRowStyle::Muted),
+        );
+    } else {
+        rows.push(
+            HudRow::new("推荐", "待机中")
+                .with_color(Color::rgb(176, 186, 202))
+                .with_style(HudRowStyle::HeroAction {
+                    action_name: "待机".to_string(),
+                    keycap: None,
+                    strategy_tag: Some("等待开炉".to_string()),
+                    kill_zone: false,
+                }),
+        );
+        rows.push(
+            HudRow::new("预估", "等待开启制作或触发求解")
+                .with_color(Color::rgb(176, 186, 202))
+                .with_style(HudRowStyle::Muted),
+        );
+        rows.push(
+            HudRow::new("#2", "—")
+                .with_color(placeholder_col)
+                .with_style(HudRowStyle::Muted),
+        );
+        rows.push(
+            HudRow::new("#3", "—")
+                .with_color(placeholder_col)
+                .with_style(HudRowStyle::Muted),
+        );
+    }
+
+    // 槽位 4..=5：进展 & 品质双进度条（恒定两行）
+    let (p_val, p_ratio) = match hud.progress {
+        Some(p) => {
+            let ratio = if p.max > 0 {
+                (p.current as f32 / p.max as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (
+                format!("{} / {}  ({:.0}%)", p.current, p.max, ratio * 100.0),
+                ratio,
+            )
+        }
+        None => ("— / —  (0%)".to_string(), 0.0),
+    };
+    rows.push(
+        HudRow::new("进展", p_val)
+            .with_color(Color::GREEN)
+            .with_style(HudRowStyle::ProgressBar {
+                ratio: p_ratio,
+                bar_color: Color::GREEN,
+                target_ratio: None,
+            }),
+    );
+
+    let (q_val, q_ratio, q_target_ratio) = match hud.quality {
+        Some(q) => {
+            let ratio = if q.max > 0 {
+                (q.current as f32 / q.max as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let target_ratio = hud.target_quality.and_then(|tq| {
+                (q.max > 0 && tq > 0 && tq < q.max).then_some(tq as f32 / q.max as f32)
+            });
+            let target_tag = hud
+                .target_quality
+                .filter(|&tq| tq > 0)
+                .map(|tq| format!(" · 门槛 {tq}"))
+                .unwrap_or_default();
+            (
+                format!(
+                    "{} / {}  ({:.0}%){target_tag}",
+                    q.current,
+                    q.max,
+                    ratio * 100.0
+                ),
+                ratio,
+                target_ratio,
+            )
+        }
+        None => ("— / —  (0%)".to_string(), 0.0, None),
+    };
+    rows.push(
+        HudRow::new("品质", q_val)
+            .with_color(Color::VIOLET)
+            .with_style(HudRowStyle::ProgressBar {
+                ratio: q_ratio,
+                bar_color: Color::VIOLET,
+                target_ratio: q_target_ratio,
+            }),
+    );
+
+    // 槽位 6：工次 · 球色 · 耐久 · CP 紧凑态势行（恒定一行）
+    let step_str = hud
+        .step
+        .map(|s| format!("#{s}"))
+        .unwrap_or_else(|| "—".to_string());
+    let (cond_str, cond_col) = match hud.condition {
+        Some(c) => (format!("● {}", c.name_cn()), condition_color(c)),
+        None => ("● 未知".to_string(), Color::WHITE),
+    };
+    let dur_str = hud
+        .durability
+        .map(|d| format!("{}/{}", d.current, d.max))
+        .unwrap_or_else(|| "—".to_string());
+    let cp_str = hud
+        .cp
+        .map(|c| format!("{}/{}", c.current, c.max))
+        .unwrap_or_else(|| "—".to_string());
+    let dur_low = hud.durability.is_some_and(|d| d.current <= 10);
+    rows.push(
+        HudRow::new(
+            "态势",
+            format!("{step_str} · {cond_str} · 耐 {dur_str} · CP {cp_str}"),
+        )
+        .with_color(if dur_low { Color::CORAL } else { cond_col }),
+    );
+
+    // 槽位 7：增益（恒定一行，无 Buff 时静默占位，杜绝 Sparkline 上下跳动）
+    if hud.buff_capsules.is_empty() {
+        rows.push(
+            HudRow::new("增益", "无活跃增益")
+                .with_color(placeholder_col)
+                .with_style(HudRowStyle::Muted),
+        );
+    } else {
+        rows.push(
+            HudRow::new("增益", hud.buff_capsules.join(" · "))
+                .with_color(Color::rgb(130, 206, 245))
+                .with_style(HudRowStyle::Muted),
+        );
+    }
+
+    // 槽位 8：状态提示（恒定一行，统一承载告警 / 低胜率红警 / 提示 / 门控信息，有无告警零高度变化）
+    let low_winrate_alert = if hud.is_crafting && !suppress_hotbar_and_recs {
+        hud.recommendations.first().and_then(|top1| {
+            let has_quality_goal = hud.quality.is_some_and(|q| q.max > 0);
+            let step = hud.step.unwrap_or(1);
+            let p_full = top1.max_quality_prob.max(hud.win_prob.unwrap_or(0.0));
+            evaluate_low_winrate_alert(
+                step,
+                has_quality_goal,
+                hud.in_deterministic_kill_zone,
+                p_full,
+                top1.completion_prob,
+            )
+        })
+    } else {
+        None
+    };
+
+    let (notice_text, notice_col) = if let Some(ref warn) = hud.warning_banner {
+        (warn.clone(), Color::CORAL)
+    } else if let Some(ref alert) = low_winrate_alert {
+        let col = match alert.severity {
+            LowWinrateSeverity::OpeningCritical => Color::CORAL,
+            LowWinrateSeverity::MidCraftWarning => Color::AMBER,
+        };
+        (alert.message.clone(), col)
+    } else if let Some(ref hint) = hud.info_hint {
+        let col = if hint.starts_with('✓') {
+            Color::GREEN
+        } else {
+            Color::AMBER
+        };
+        (hint.clone(), col)
+    } else if hud.is_casting_transition || hud.casting_transition_badge.is_some() {
+        let diag = hud.casting_transition_badge.as_deref().unwrap_or("");
+        let msg = if diag.is_empty() {
+            "⏳ 施法/GCD 结算中…".to_string()
+        } else {
+            format!("⏳ 施法/GCD 结算中… ({diag})")
+        };
+        (msg, Color::AMBER)
+    } else {
+        ("状态正常".to_string(), placeholder_col)
+    };
+    rows.push(
+        HudRow::new("提示", notice_text)
+            .with_color(notice_col)
+            .with_style(HudRowStyle::Muted),
+    );
+
+    // 槽位 9：次要引擎状态（恒定一行）
+
+    let state_line = if hud.is_crafting {
+        let eng_prefix = hud
+            .engine_badge
+            .as_deref()
+            .map(|b| format!("{b} · "))
+            .unwrap_or_default();
+        let solve_str = if suppress_hotbar_and_recs {
+            "等待求解…".to_string()
+        } else if hud.simulations > 0 {
+            format!("{eng_prefix}{}ms", hud.solve_elapsed_ms)
+        } else if hud.solve_elapsed_us > 0 {
+            if hud.solve_elapsed_us < 1000 {
+                format!("{eng_prefix}{}μs", hud.solve_elapsed_us)
+            } else {
+                format!("{eng_prefix}{:.1}ms", hud.solve_elapsed_us as f32 / 1000.0)
+            }
+        } else {
+            format!("{eng_prefix}就绪")
+        };
+        let cap_str = hud
+            .capture_latency_ms
+            .map(|ms| format!(" · {:.0}ms", ms))
+            .unwrap_or_default();
+        let stance_str = hud
+            .stance_badge
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" · {s}"))
+            .unwrap_or_default();
+        format!("{} · {solve_str}{cap_str}{stance_str}", hud.job.name_cn())
+    } else {
+        format!("待机 · {}", hud.job.name_cn())
+    };
+    rows.push(
+        HudRow::new("引擎", state_line)
+            .with_color(Color::rgb(154, 166, 186))
+            .with_style(HudRowStyle::Muted),
+    );
+
+    let title = match hud.recipe_source_tag.as_deref() {
+        Some(tag) if !tag.is_empty() => format!("{}  [{tag}]", hud.recipe_name),
+        _ => hud.recipe_name.clone(),
+    };
+    let border_col = if is_terminal_broken
+        || hud.warning_banner.is_some()
+        || low_winrate_alert
+            .as_ref()
+            .is_some_and(|a| a.severity == LowWinrateSeverity::OpeningCritical)
+    {
+        Color::CORAL.with_alpha(225)
+    } else if low_winrate_alert.is_some() {
+        Color::AMBER.with_alpha(200)
+    } else if suppress_hotbar_and_recs {
+        Color::AMBER.with_alpha(165)
+    } else if is_terminal_completed || hud.in_deterministic_kill_zone {
+        Color::GREEN.with_alpha(180)
+    } else {
+        Color::rgba(148, 166, 198, 128)
+    };
+
+    scene.push(
+        LAYER_CRAFT_HUD,
+        OverlayPrimitive::HudCard {
+            anchor: hud.anchor,
+            margin: (20.0, 20.0),
+            title,
+            rows,
+            bg_color: Color::rgba(11, 15, 23, 246),
+            border_color: border_col,
+            title_color: Color::rgb(242, 246, 252),
+            width: 396.0,
+            sparkline: hud.show_sparkline.then(|| hud.sparkline.clone()).flatten(),
+        },
+    );
+
+    scene
+}
+
+fn compact_keycap_from_label(label: &str) -> String {
+    label
+        .split('·')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(label)
+        .to_string()
+}
+
+/// 供区域调试或其他外部模块快速构造 `Custom` 图层的调试框场景
+#[allow(dead_code)]
+pub fn build_custom_rect_scene(name: &str, rect: PixelRect, color: Color) -> OverlayScene {
+    let mut scene = OverlayScene::new();
+    let (cx, cy) = rect.center();
+    scene.push(
+        LAYER_CUSTOM,
+        OverlayPrimitive::Rect {
+            space: CoordSpace::WindowFramePixel,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            fill: Some(color.with_alpha(32)),
+            stroke: Some((
+                color.with_alpha(235),
+                2.0,
+                StrokeStyle::Dashed {
+                    dash: 6.0,
+                    gap: 4.0,
+                },
+            )),
+            radius: 2.0,
+        },
+    );
+    scene.push(
+        LAYER_CUSTOM,
+        OverlayPrimitive::Crosshair {
+            space: CoordSpace::WindowFramePixel,
+            x: cx,
+            y: cy,
+            radius: 6.0,
+            color,
+            stroke_width: 1.5,
+        },
+    );
+    scene.push(
+        LAYER_CUSTOM,
+        OverlayPrimitive::Label {
+            space: CoordSpace::WindowFramePixel,
+            x: rect.x + 3.0,
+            y: (rect.y - 20.0).max(2.0),
+            text: format!(
+                "{name} ({:.0},{:.0}) {:.0}×{:.0}",
+                rect.x, rect.y, rect.width, rect.height
+            ),
+            text_color: color,
+            bg_color: Color::LABEL_BG,
+            font_size: 11.5,
+            padding: (4.5, 2.0),
+            radius: 3.0,
+        },
+    );
+    scene
+}
+
+fn push_roi_box(
+    scene: &mut OverlayScene,
+    rect: PixelRect,
+    label: &str,
+    color: Color,
+    style: StrokeStyle,
+) {
+    push_roi_box_with_label_y(scene, rect, label, color, style, (rect.y - 17.0).max(2.0));
+}
+
+fn push_roi_box_below(
+    scene: &mut OverlayScene,
+    rect: PixelRect,
+    label: &str,
+    color: Color,
+    style: StrokeStyle,
+) {
+    push_roi_box_with_label_y(scene, rect, label, color, style, rect.y + rect.height + 2.0);
+}
+
+fn push_roi_box_with_label_y(
+    scene: &mut OverlayScene,
+    rect: PixelRect,
+    label: &str,
+    color: Color,
+    style: StrokeStyle,
+    label_y: f32,
+) {
+    scene.push(
+        LAYER_VISION_ROIS,
+        OverlayPrimitive::Rect {
+            space: CoordSpace::WindowFramePixel,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            fill: Some(color.with_alpha(20)),
+            stroke: Some((color.with_alpha(235), 1.6, style)),
+            radius: 2.0,
+        },
+    );
+    scene.push(
+        LAYER_VISION_ROIS,
+        OverlayPrimitive::Label {
+            space: CoordSpace::WindowFramePixel,
+            x: rect.x,
+            y: label_y,
+            text: label.to_string(),
+            text_color: color,
+            bg_color: Color::LABEL_BG,
+            font_size: 11.0,
+            padding: (3.5, 1.5),
+            radius: 2.5,
+        },
+    );
+}
+
+fn format_compact_shortcut(sc: Shortcut) -> String {
+    let mut prefix = String::new();
+    if sc.modifiers.ctrl {
+        prefix.push_str("C+");
+    }
+    if sc.modifiers.alt {
+        prefix.push_str("A+");
+    }
+    if sc.modifiers.shift {
+        prefix.push_str("S+");
+    }
+    let key = sc.key.display_name();
+    let short_key = match key.as_str() {
+        "Mouse1" => "M1",
+        "Mouse2" => "M2",
+        "Mouse3" => "M3",
+        "Mouse4" => "M4",
+        "Mouse5" => "M5",
+        "Space" => "Spc",
+        "Backspace" => "Bksp",
+        other => other,
+    };
+    format!("{prefix}{short_key}")
+}
+
+fn condition_color(cond: CraftCondition) -> Color {
+    match cond {
+        CraftCondition::Normal => Color::WHITE,
+        CraftCondition::Good => Color::CORAL,
+        CraftCondition::Excellent => Color::rgb(238, 120, 255),
+        CraftCondition::Poor => Color::rgb(142, 134, 168),
+        CraftCondition::Centered => Color::AMBER,
+        CraftCondition::Sturdy => Color::CYAN,
+        CraftCondition::Pliant => Color::GREEN,
+        CraftCondition::Malleable => Color::rgb(120, 200, 255),
+        CraftCondition::Primed => Color::VIOLET,
+        CraftCondition::GoodOmen => Color::rgb(255, 166, 102),
+    }
+}

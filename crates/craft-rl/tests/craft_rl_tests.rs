@@ -1,0 +1,254 @@
+use std::sync::Arc;
+
+use craft_rl::{
+    ExpertOnlineSolver, ExpertSolverConfig, ExpertSolverEngine, GumbelInteriorSelection,
+    HeuristicEvaluator, MlpPolicyValueEvaluator, ResMlpModel, ShDetConfig,
+    WEIGHTS_FORMAT_VERSION_V1, WEIGHTS_FORMAT_VERSION_V3, WEIGHTS_FORMAT_VERSION_V4,
+    WEIGHTS_FORMAT_VERSION_V5, compute_completed_q_and_policy, compute_sequential_halving_schedule,
+    detect_deterministic_kill_zone, min_sims_for_sequential_halving,
+    model_version_from_release_tag, release_tag_from_model_version, validate_model_release_tag,
+};
+use craft_sim::{
+    CraftCondition, CrafterProfile, ExpertAction, ExpertSim, ExpertState,
+    damaged_waterway_component_preset, handle_material_preset,
+};
+
+fn owner_wvr_profile() -> CrafterProfile {
+    CrafterProfile {
+        level: 100,
+        craftsmanship: 5634,
+        control: 5629,
+        cp: 764,
+        manipulation: true,
+        heart_and_soul: true,
+        quick_innovation: true,
+        food: None,
+        potion: None,
+        splendorous_good_bonus: false,
+    }
+}
+
+#[test]
+fn deterministic_kill_zone_detects_guaranteed_finish() {
+    let profile = owner_wvr_profile();
+    let spec = damaged_waterway_component_preset(&profile);
+
+    let mut state = ExpertState::initial(&spec);
+    state.step = 20;
+    state.durability = 30;
+    state.progress = 10800;
+    state.quality = 27500;
+    state.cp = 160;
+    state.buffs.inner_quiet = 10;
+    state.buffs.innovation = 3;
+    state.buffs.great_strides = 2;
+
+    let (act, steps) =
+        detect_deterministic_kill_zone(&state, &spec).expect("must detect kill zone");
+    assert!(ExpertSim::is_legal(&state, &spec, act));
+    assert!(steps <= 4);
+
+    let solver = ExpertOnlineSolver::new(
+        Arc::new(HeuristicEvaluator),
+        ExpertSolverConfig {
+            budget_ms: 80,
+            num_threads: 2,
+            ..Default::default()
+        },
+    );
+    let out = solver.solve(&state, &spec);
+    assert!(out.in_deterministic_kill_zone);
+    assert_eq!(out.recommendations[0].action, act);
+    assert_eq!(out.recommendations[0].strategy_tag, "斩杀收尾");
+    assert_eq!(out.recommendations[0].expected_quality, spec.max_quality);
+}
+
+#[test]
+fn daring_touch_mutual_exclusion_and_low_durability_guardrails() {
+    let profile = owner_wvr_profile();
+    let spec = damaged_waterway_component_preset(&profile);
+
+    let mut s = ExpertState::initial(&spec);
+    s.step = 18;
+    s.durability = 40;
+    s.progress = 10900;
+    s.quality = 12000;
+    s.cp = 220;
+    s.buffs.inner_quiet = 8;
+    s.buffs.innovation = 3;
+    assert!(ExpertSim::is_legal(&s, &spec, ExpertAction::HastyTouch));
+    assert!(!ExpertSim::is_legal(&s, &spec, ExpertAction::DaringTouch));
+
+    let exp_state = ExpertSim::apply_step(
+        &s,
+        &spec,
+        ExpertAction::HastyTouch,
+        true,
+        CraftCondition::Centered,
+    )
+    .expect("HastyTouch")
+    .next_state;
+    assert!(exp_state.buffs.expedience);
+    assert!(!ExpertSim::is_legal(
+        &exp_state,
+        &spec,
+        ExpertAction::HastyTouch
+    ));
+    assert!(ExpertSim::is_legal(
+        &exp_state,
+        &spec,
+        ExpertAction::DaringTouch
+    ));
+
+    let solver = ExpertOnlineSolver::new(
+        Arc::new(HeuristicEvaluator),
+        ExpertSolverConfig {
+            budget_ms: 100,
+            num_threads: 2,
+            ..Default::default()
+        },
+    );
+    let out = solver.solve(&exp_state, &spec);
+    assert!(
+        out.recommendations
+            .iter()
+            .all(|r| r.action != ExpertAction::HastyTouch)
+    );
+    assert_eq!(out.recommendations[0].action, ExpertAction::DaringTouch);
+
+    // dur=5, cp=2 with expedience must finish safely with BasicSynthesis
+    let mut h_spec = handle_material_preset(&profile);
+    h_spec.base_progress = 300;
+    h_spec.base_quality = 538;
+    h_spec.target_quality = Some(14200);
+    let mut end_st = ExpertState::initial(&h_spec);
+    end_st.step = 28;
+    end_st.durability = 5;
+    end_st.progress = 5400;
+    end_st.quality = 13920;
+    end_st.cp = 2;
+    end_st.buffs.inner_quiet = 5;
+    end_st.buffs.innovation = 2;
+    end_st.buffs.expedience = true;
+    end_st.buffs.trained_perfection_available = false;
+    end_st.buffs.heart_and_soul_available = false;
+    end_st.buffs.quick_innovation_available = false;
+    end_st.buffs.careful_observation_charges = 0;
+
+    let out_end = solver.solve(&end_st, &h_spec);
+    assert_eq!(
+        out_end.recommendations[0].action,
+        ExpertAction::BasicSynthesis
+    );
+    assert!(out_end.recommendations[0].completion_prob >= 0.99);
+}
+
+#[test]
+fn expv_v1_to_v5_roundtrip_sh_det_conservation_and_specialist_blocking() {
+    for ver in [
+        WEIGHTS_FORMAT_VERSION_V1,
+        WEIGHTS_FORMAT_VERSION_V3,
+        WEIGHTS_FORMAT_VERSION_V4,
+        WEIGHTS_FORMAT_VERSION_V5,
+    ] {
+        let model = ResMlpModel::zeros_with_version(ver, 16, 1);
+        let bytes = model.to_bytes();
+        let parsed = ResMlpModel::from_bytes(&bytes).expect("parse EXPV bytes");
+        assert_eq!(parsed.format_version(), ver);
+        assert_eq!(parsed.hidden_dim(), 16);
+        assert_eq!(parsed.num_res_blocks(), 1);
+    }
+
+    assert_eq!(
+        ExpertSolverEngine::default_for_weights(true),
+        ExpertSolverEngine::RlShDet
+    );
+    assert_eq!(
+        ExpertSolverEngine::default_for_weights(false),
+        ExpertSolverEngine::HeuristicMcts
+    );
+
+    for num_legal in [1usize, 4, 12, 35] {
+        for total_sims in [1u32, 8, 32, 64] {
+            let sched = compute_sequential_halving_schedule(num_legal, 16, total_sims);
+            let sum: u32 = sched.iter().map(|&(_, s)| s).sum();
+            assert_eq!(sum, total_sims);
+            if sched[0].0 >= 2 {
+                assert!(min_sims_for_sequential_halving(sched[0].0) <= total_sims);
+            }
+        }
+    }
+
+    let priors = [0.5f32, 0.3, 0.2];
+    let log_probs = priors.map(f32::ln);
+    let visits = [10u32, 4, 0];
+    let q_vals = [0.70f32, 0.85, 0.0];
+    let mut cq = [0.0f32; 3];
+    let mut sig = [0.0f32; 3];
+    let mut pi_imp = [0.0f32; 3];
+    let v_mix = compute_completed_q_and_policy(
+        &log_probs,
+        &priors,
+        &visits,
+        &q_vals,
+        0.65,
+        50.0,
+        0.10,
+        false,
+        &mut cq,
+        &mut sig,
+        &mut pi_imp,
+    );
+    assert!(v_mix.is_finite());
+    assert!((pi_imp.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    let e_before: f32 = priors.iter().zip(cq.iter()).map(|(p, q)| p * q).sum();
+    let e_after: f32 = pi_imp.iter().zip(cq.iter()).map(|(p, q)| p * q).sum();
+    assert!(e_after + 1e-5 >= e_before);
+
+    let default_prof = CrafterProfile::default();
+    let spec = damaged_waterway_component_preset(&default_prof);
+    let init = ExpertState::initial(&spec);
+
+    let net = Arc::new(MlpPolicyValueEvaluator::new(
+        ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 16, 1),
+        None,
+    ));
+    let sh_solver = ExpertOnlineSolver::rl_sh_det(
+        net,
+        ExpertSolverConfig {
+            budget_ms: 40,
+            num_threads: 1,
+            top_k: 3,
+            ..Default::default()
+        },
+    )
+    .with_sh_det_config(ShDetConfig {
+        max_considered_actions: 8,
+        c_visit: 50.0,
+        c_scale: 0.10,
+        rescale_q: false,
+        interior_selection: GumbelInteriorSelection::CompletedQVisitMatch,
+        max_sims: Some(32),
+    });
+    let out = sh_solver.solve(&init, &spec);
+    assert_eq!(out.engine_used, ExpertSolverEngine::RlShDet);
+    assert_eq!(out.simulations, 32);
+    for rec in &out.recommendations {
+        assert!(!matches!(
+            rec.action,
+            ExpertAction::QuickInnovation
+                | ExpertAction::HeartAndSoul
+                | ExpertAction::CarefulObservation
+        ));
+    }
+
+    assert!(validate_model_release_tag("model-v1").is_ok());
+    assert_eq!(
+        model_version_from_release_tag("model-v1-1226").unwrap(),
+        "v1-1226"
+    );
+    assert_eq!(
+        release_tag_from_model_version("v1.1").unwrap(),
+        "model-v1.1"
+    );
+}

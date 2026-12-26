@@ -1,0 +1,3219 @@
+// Prevent an extra console window on Windows release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app_meta;
+mod chart;
+mod config;
+mod icon_cache;
+mod local_api_bridge;
+mod overlay_builders;
+mod render_audit;
+mod runtime;
+mod sim_sandbox;
+mod state;
+mod theme;
+mod ui;
+
+use std::path::PathBuf;
+
+use eframe::egui;
+use ffprofile::default_data_locator;
+use platform::default_overlay_backend_with_config;
+use rl_models::{APP_MAX_ABI, ModelManager};
+use telemetry::{HistoryDb, resolve_history_db_path};
+use updater::{BuildIdentity, UpdateChannel, UpdateCheckOutcome, Updater, cleanup_old_binary};
+
+use crate::app_meta::{
+    CN_LATEST_URL, app_platform_host_config, app_updater_config, current_build_identity,
+};
+
+use crate::config::ThemeMode;
+use crate::sim_sandbox::SimScene;
+use crate::state::AppState;
+use crate::theme::{apply_theme, setup_fonts};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliAction {
+    RunGui {
+        cleanup_old: Option<PathBuf>,
+        updated_from: Option<String>,
+        sim_mode: bool,
+        sim_scene: SimScene,
+    },
+    PrintHelp,
+    PrintVersion,
+    CheckUpdate {
+        channel: UpdateChannel,
+    },
+    SelfCheck,
+    CleanupOnly(PathBuf),
+    RenderAudit(PathBuf),
+    RenderSimQa(PathBuf),
+    ExportJsonl {
+        out: Option<PathBuf>,
+        days: Option<u32>,
+        db: Option<PathBuf>,
+    },
+}
+
+fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction, String> {
+    let list: Vec<String> = args.into_iter().collect();
+    let mut i = 0;
+    let mut cleanup_old: Option<PathBuf> = None;
+    let mut updated_from: Option<String> = None;
+    let mut exit_after_cleanup = false;
+    let mut sim_mode = false;
+    let mut sim_scene = SimScene::Live;
+
+    while i < list.len() {
+        let arg = list[i].as_str();
+        if let Some(val) = arg.strip_prefix("--sim-scene=") {
+            sim_scene = SimScene::from_cli(val)?;
+            sim_mode = true;
+            i += 1;
+            continue;
+        }
+        match arg {
+            "--help" | "-h" => return Ok(CliAction::PrintHelp),
+            "--version" | "-V" => return Ok(CliAction::PrintVersion),
+            "--self-check" => return Ok(CliAction::SelfCheck),
+            "--sim" => {
+                sim_mode = true;
+            }
+            "--sim-scene" => {
+                let val = list.get(i + 1).ok_or_else(|| {
+                    "--sim-scene 需要提供场景参数 (live|idle|complete|broken|missing-hotbar)"
+                        .to_string()
+                })?;
+                sim_scene = SimScene::from_cli(val)?;
+                sim_mode = true;
+                i += 1;
+            }
+            "--render-audit" => {
+                let dir = list
+                    .get(i + 1)
+                    .ok_or_else(|| "--render-audit 需要提供输出目录参数".to_string())?;
+                return Ok(CliAction::RenderAudit(PathBuf::from(dir)));
+            }
+            "--render-qa" | "--render-sim-qa" => {
+                let dir = list
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{arg} 需要提供输出目录参数"))?;
+                return Ok(CliAction::RenderSimQa(PathBuf::from(dir)));
+            }
+            "export-jsonl" => {
+                let mut out: Option<PathBuf> = None;
+                let mut days: Option<u32> = None;
+                let mut db: Option<PathBuf> = None;
+                let mut j = i + 1;
+                while j < list.len() {
+                    match list[j].as_str() {
+                        "--out" | "-o" => {
+                            let val = list
+                                .get(j + 1)
+                                .ok_or_else(|| "--out 需要提供输出文件路径".to_string())?;
+                            out = Some(PathBuf::from(val));
+                            j += 2;
+                        }
+                        "--days" => {
+                            let val = list
+                                .get(j + 1)
+                                .ok_or_else(|| "--days 需要提供正整数天数".to_string())?;
+                            let parsed = val
+                                .parse::<u32>()
+                                .map_err(|_| format!("无效的天数参数: {val}"))?;
+                            days = Some(parsed);
+                            j += 2;
+                        }
+                        "--db" => {
+                            let val = list
+                                .get(j + 1)
+                                .ok_or_else(|| "--db 需要提供 SQLite 路径".to_string())?;
+                            db = Some(PathBuf::from(val));
+                            j += 2;
+                        }
+                        other => return Err(format!("export-jsonl 未知参数: {other}")),
+                    }
+                }
+                return Ok(CliAction::ExportJsonl { out, days, db });
+            }
+            "--check-update" => {
+                let mut channel = UpdateChannel::Stable;
+                if i + 2 < list.len() && list[i + 1] == "--channel" {
+                    channel = match list[i + 2].as_str() {
+                        "stable" => UpdateChannel::Stable,
+                        "dev" | "nightly" => UpdateChannel::Dev,
+                        other => return Err(format!("未知更新通道: {other}")),
+                    };
+                }
+                return Ok(CliAction::CheckUpdate { channel });
+            }
+            "--cleanup-old-binary" => {
+                let val = list
+                    .get(i + 1)
+                    .ok_or_else(|| "--cleanup-old-binary 需要提供路径参数".to_string())?;
+                cleanup_old = Some(PathBuf::from(val));
+                i += 1;
+            }
+            "--exit-after-cleanup" => {
+                exit_after_cleanup = true;
+            }
+            "--updated-from" => {
+                let val = list
+                    .get(i + 1)
+                    .ok_or_else(|| "--updated-from 需要提供版本参数".to_string())?;
+                updated_from = Some(val.clone());
+                i += 1;
+            }
+            other => return Err(format!("未知命令行参数: {other}")),
+        }
+        i += 1;
+    }
+
+    if exit_after_cleanup {
+        let path = cleanup_old
+            .ok_or_else(|| "--exit-after-cleanup 必须配合 --cleanup-old-binary 使用".to_string())?;
+        return Ok(CliAction::CleanupOnly(path));
+    }
+
+    Ok(CliAction::RunGui {
+        cleanup_old,
+        updated_from,
+        sim_mode,
+        sim_scene,
+    })
+}
+
+fn format_help_text() -> String {
+    let ver = current_build_identity().version;
+    format!(
+        "\
+icexiv-craft-helper {ver}
+Pure-Rust 100% external read-only FFXIV RL crafting assistant
+
+USAGE:
+  icexiv-craft-helper [OPTIONS]
+  icexiv-craft-helper export-jsonl [--out <path>] [--days <N>] [--db <path>]
+
+OPTIONS:
+  -h, --help
+      显示此帮助信息并退出
+  -V, --version
+      显示版本、构建通道与更新端点信息
+  --sim
+      启动纯本地交互式 UI 调试沙盒模式（无需启动 FF14；复用真实 SH-Det 求解器与
+      CN 7.55 球表模拟器，隔离内存 SQLite 历史库，绝不写回用户 config.json / history.db，
+      且禁用一切真实遥测网络上传）
+  --sim-scene <live|idle|complete|broken|missing-hotbar>
+      指定 --sim 启动时的初始场景预设（默认: live）
+        live            制作中（高难水道部件中盘，带真实历史曲线与球色点）
+        idle            待机等待制作界面态
+        complete        100% 满品终态
+        broken          耐久归零炸炉终态
+        missing-hotbar  模拟 Hero 推荐技能未放置快捷栏告警态
+  --self-check
+      无头自检（平台后端、浮层渲染器、本地模型库与自动更新配置）
+  --check-update [--channel <stable|dev>]
+      检查上游更新清单（默认 stable）
+  --render-audit <out_dir>
+      无头软件渲染核心页面 QA 截图（不弹出窗口）
+  --render-qa <out_dir>
+      无头软件渲染 --sim 沙盒与正常模式对比 QA 截图（不弹出窗口）
+
+SUBCOMMANDS:
+  export-jsonl [--out <path>] [--days <N>] [--db <path>]
+      从本地 history.db 导出零 PII JSONL 制作记录（默认输出至 stdout）"
+    )
+}
+
+fn format_version_banner(identity: &BuildIdentity) -> String {
+    let mut out = format!(
+        "icexiv-craft-helper {} ({} / {})\nUI shell: egui (eframe)\nEXPV max ABI: v{}\nUpdate endpoint: {}",
+        identity.version,
+        identity.channel.label(),
+        identity.distribution.label(),
+        APP_MAX_ABI,
+        CN_LATEST_URL,
+    );
+    if let Some(commit) = &identity.commit {
+        out.push_str(&format!("\ncommit: {commit}"));
+    }
+    out
+}
+
+fn run_headless_self_check() -> Result<String, String> {
+    let identity = current_build_identity();
+    let locator = default_data_locator();
+    let cfg_dirs = locator.locate_config_dirs(None);
+    let overlay = default_overlay_backend_with_config(app_platform_host_config());
+    let overlay_status = overlay.status();
+    overlay.shutdown();
+
+    let mgr = ModelManager::with_defaults().map_err(|e| e.to_string())?;
+    let local_dev_models = mgr.discover_local_dev_models();
+
+    Ok(format!(
+        "icexiv-craft-helper self-check OK\n  version: {} ({})\n  ui_shell: egui (eframe)\n  expv_max_abi: v{}\n  overlay_backend: {} (enabled={}, connected={})\n  ffxiv_config_dirs_found: {}\n  local_dev_models_found: {}\n  local_api_default_port: {} (disabled by default)",
+        identity.version,
+        identity.distribution.label(),
+        APP_MAX_ABI,
+        overlay_status.backend,
+        overlay_status.enabled,
+        overlay_status.connected,
+        cfg_dirs.len(),
+        local_dev_models.len(),
+        local_api::DEFAULT_LOCAL_API_PORT,
+    ))
+}
+
+fn run_export_jsonl(
+    out: Option<&std::path::Path>,
+    days: Option<u32>,
+    db_override: Option<&std::path::Path>,
+) -> Result<usize, String> {
+    let db_path = resolve_history_db_path(db_override);
+    let db = HistoryDb::open(&db_path).map_err(|e| e.to_string())?;
+    if let Some(out_path) = out {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp_path = out_path.with_extension("jsonl.tmp");
+        let file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+        let mut writer = std::io::BufWriter::new(file);
+        let count = db
+            .export_jsonl(days, None, &mut writer)
+            .map_err(|e| e.to_string())?;
+        drop(writer);
+        std::fs::rename(&tmp_path, out_path).map_err(|e| e.to_string())?;
+        Ok(count)
+    } else {
+        let stdout = std::io::stdout();
+        let mut handle = std::io::BufWriter::new(stdout.lock());
+        db.export_jsonl(days, None, &mut handle)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Wayland/Hyprland anti-ANR `eframe::NativeOptions`:
+/// - `vsync: false` prevents `eglSwapBuffers` from blocking `xdg_wm_base.ping` on hidden workspaces.
+/// - Explicit `app_id = "icexiv-craft-helper"` and clean window title `"icexiv-craft-helper"`.
+#[cfg(test)]
+fn build_native_options() -> eframe::NativeOptions {
+    build_native_options_for_mode(false)
+}
+
+fn build_native_options_for_mode(sim_mode: bool) -> eframe::NativeOptions {
+    let title = if sim_mode {
+        "icexiv-craft-helper [SIM 沙盒]"
+    } else {
+        "icexiv-craft-helper"
+    };
+    eframe::NativeOptions {
+        vsync: false,
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id("icexiv-craft-helper")
+            .with_title(title)
+            .with_inner_size([1180.0, 820.0])
+            .with_min_inner_size([960.0, 680.0]),
+        ..Default::default()
+    }
+}
+
+struct DesktopApp {
+    state: AppState,
+    last_theme: ThemeMode,
+}
+
+impl DesktopApp {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        updated_from: Option<String>,
+        sim_mode: bool,
+        sim_scene: SimScene,
+    ) -> Self {
+        setup_fonts(&cc.egui_ctx);
+        let state = if sim_mode {
+            AppState::new_for_sim(sim_scene)
+        } else {
+            AppState::new_for_gui(updated_from)
+        };
+        let last_theme = state.config.theme_mode;
+        apply_theme(&cc.egui_ctx, last_theme);
+        Self { state, last_theme }
+    }
+}
+
+impl eframe::App for DesktopApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.state.poll_live_updates(ctx);
+        self.state.poll_icon_updates(ctx);
+        if self.state.config.theme_mode != self.last_theme {
+            self.last_theme = self.state.config.theme_mode;
+            apply_theme(ctx, self.last_theme);
+        }
+        ui::show(ctx, &mut self.state);
+    }
+}
+
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
+fn attach_parent_console_if_needed() {
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+fn main() {
+    #[cfg(target_os = "windows")]
+    platform::windows::ensure_per_monitor_v2_dpi_awareness();
+
+    let action = match parse_cli_args(std::env::args().skip(1)) {
+        Ok(act) => act,
+        Err(err) => {
+            #[cfg(all(target_os = "windows", not(debug_assertions)))]
+            attach_parent_console_if_needed();
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    if !matches!(action, CliAction::RunGui { .. }) {
+        attach_parent_console_if_needed();
+    }
+
+    match action {
+        CliAction::PrintHelp => {
+            println!("{}", format_help_text());
+        }
+        CliAction::PrintVersion => {
+            println!("{}", format_version_banner(&current_build_identity()));
+        }
+        CliAction::SelfCheck => match run_headless_self_check() {
+            Ok(report) => println!("{report}"),
+            Err(err) => {
+                eprintln!("self-check failed: {err}");
+                std::process::exit(1);
+            }
+        },
+        CliAction::CleanupOnly(path) => match cleanup_old_binary(&path) {
+            Ok(removed) => println!("cleanup_old_binary: removed={removed}"),
+            Err(err) => {
+                eprintln!("cleanup failed: {err}");
+                std::process::exit(1);
+            }
+        },
+        CliAction::RenderAudit(out_dir) => match render_audit::run_render_audit(&out_dir) {
+            Ok(files) => {
+                println!("render-audit OK ({} PNGs):", files.len());
+                for f in files {
+                    println!("  {}", f.display());
+                }
+            }
+            Err(err) => {
+                eprintln!("render-audit failed: {err}");
+                std::process::exit(1);
+            }
+        },
+        CliAction::RenderSimQa(out_dir) => match render_audit::run_sim_qa(&out_dir) {
+            Ok(files) => {
+                println!("render-qa OK ({} PNGs):", files.len());
+                for f in files {
+                    println!("  {}", f.display());
+                }
+            }
+            Err(err) => {
+                eprintln!("render-qa failed: {err}");
+                std::process::exit(1);
+            }
+        },
+        CliAction::ExportJsonl { out, days, db } => {
+            match run_export_jsonl(out.as_deref(), days, db.as_deref()) {
+                Ok(count) => {
+                    if let Some(path) = out {
+                        println!(
+                            "export-jsonl OK: exported {count} zero-PII sessions to {}",
+                            path.display()
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!("export-jsonl failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        CliAction::CheckUpdate { channel } => {
+            match Updater::new(app_updater_config(false)).and_then(|u| u.check_for_updates(channel))
+            {
+                Ok(UpdateCheckOutcome::UpToDate { current_version }) => {
+                    println!("icexiv-craft-helper {current_version} 已是最新。");
+                }
+                Ok(UpdateCheckOutcome::UnpublishedChannel(ch)) => {
+                    println!("{}通道尚未发布版本。", ch.label());
+                }
+                Ok(UpdateCheckOutcome::Available(avail)) => {
+                    println!(
+                        "发现新版本: {} ({}, 来源: {})\n{}",
+                        avail.release.version,
+                        avail.asset.filename,
+                        avail.manifest_source.label(),
+                        avail.release.release_notes
+                    );
+                }
+                Ok(UpdateCheckOutcome::ManualUpdateOnly { release, reason }) => {
+                    println!("发现新版本 {}：{}", release.version, reason.message());
+                }
+                Err(err) => {
+                    eprintln!("检查更新失败: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        CliAction::RunGui {
+            cleanup_old,
+            updated_from,
+            sim_mode,
+            sim_scene,
+        } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                )
+                .init();
+
+            if !sim_mode && let Some(old_path) = cleanup_old {
+                let _ = cleanup_old_binary(&old_path);
+            }
+
+            let options = build_native_options_for_mode(sim_mode);
+            let app_name = if sim_mode {
+                "icexiv-craft-helper [SIM 沙盒]"
+            } else {
+                "icexiv-craft-helper"
+            };
+            if let Err(err) = eframe::run_native(
+                app_name,
+                options,
+                Box::new(move |cc| {
+                    Ok(Box::new(DesktopApp::new(
+                        cc,
+                        updated_from,
+                        sim_mode,
+                        sim_scene,
+                    )))
+                }),
+            ) {
+                eprintln!("GUI error: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::config::{AppConfig, OverlayPresetMode, ThemeMode};
+    use crate::runtime::{
+        CharacterStatsDebouncer, LiveCopilotPipeline, SharedWorkerConfig,
+        validate_character_stats_for_level, validate_character_stats_sanity,
+    };
+    use crate::state::{Message, NavPage};
+    use craft_rl::SpeedPreferenceMode;
+    use craft_sim::{
+        CraftCondition, CraftSessionOutcome, CrafterProfile, DoHJob, ExpertAction,
+        damaged_waterway_component_preset,
+    };
+    use ffprofile::GeometryCalibration;
+    use local_api::{LocalApiServer, http_get_raw};
+    use vision::{
+        CharacterStatsReading, ExpBarReading, HotbarGcdReading, ObservedCraftingBuffs,
+        SynthesisObservation, SynthesisWindowRois, ValuePair,
+    };
+
+    #[test]
+    fn cli_arg_parsing_covers_all_headless_flags() {
+        assert_eq!(
+            parse_cli_args(["--version".to_string()]).expect("version"),
+            CliAction::PrintVersion
+        );
+        assert_eq!(
+            parse_cli_args(["--self-check".to_string()]).expect("self-check"),
+            CliAction::SelfCheck
+        );
+        assert_eq!(
+            parse_cli_args(["--render-audit".to_string(), "/tmp/qa".to_string()])
+                .expect("render-audit"),
+            CliAction::RenderAudit(PathBuf::from("/tmp/qa"))
+        );
+        assert_eq!(
+            parse_cli_args([
+                "--check-update".to_string(),
+                "--channel".to_string(),
+                "dev".to_string(),
+            ])
+            .expect("check-update"),
+            CliAction::CheckUpdate {
+                channel: UpdateChannel::Dev,
+            }
+        );
+        assert_eq!(
+            parse_cli_args([
+                "--cleanup-old-binary".to_string(),
+                "/tmp/icexiv-craft-helper.old.exe".to_string(),
+                "--exit-after-cleanup".to_string(),
+            ])
+            .expect("cleanup"),
+            CliAction::CleanupOnly(PathBuf::from("/tmp/icexiv-craft-helper.old.exe"))
+        );
+        assert_eq!(
+            parse_cli_args([
+                "export-jsonl".to_string(),
+                "--out".to_string(),
+                "/tmp/out.jsonl".to_string(),
+                "--days".to_string(),
+                "30".to_string(),
+            ])
+            .expect("export-jsonl"),
+            CliAction::ExportJsonl {
+                out: Some(PathBuf::from("/tmp/out.jsonl")),
+                days: Some(30),
+                db: None,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(["--help".to_string()]).expect("help"),
+            CliAction::PrintHelp
+        );
+        assert_eq!(
+            parse_cli_args(["-h".to_string()]).expect("short help"),
+            CliAction::PrintHelp
+        );
+        assert_eq!(
+            parse_cli_args(["--sim".to_string()]).expect("sim default"),
+            CliAction::RunGui {
+                cleanup_old: None,
+                updated_from: None,
+                sim_mode: true,
+                sim_scene: SimScene::Live,
+            }
+        );
+        assert_eq!(
+            parse_cli_args([
+                "--sim".to_string(),
+                "--sim-scene".to_string(),
+                "missing-hotbar".to_string(),
+            ])
+            .expect("sim missing-hotbar"),
+            CliAction::RunGui {
+                cleanup_old: None,
+                updated_from: None,
+                sim_mode: true,
+                sim_scene: SimScene::MissingHotbar,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(["--sim-scene=broken".to_string()]).expect("sim-scene="),
+            CliAction::RunGui {
+                cleanup_old: None,
+                updated_from: None,
+                sim_mode: true,
+                sim_scene: SimScene::Broken,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(["--render-qa".to_string(), "/tmp/sim-qa".to_string()])
+                .expect("render-qa"),
+            CliAction::RenderSimQa(PathBuf::from("/tmp/sim-qa"))
+        );
+        assert!(
+            parse_cli_args(["--sim-scene".to_string(), "invalid-scene".to_string()]).is_err(),
+            "unknown --sim-scene must return error"
+        );
+        let help = format_help_text();
+        assert!(help.contains("--sim"));
+        assert!(help.contains("--sim-scene"));
+        assert!(help.contains("missing-hotbar"));
+    }
+
+    #[test]
+    fn headless_self_check_succeeds_without_display() {
+        let report = run_headless_self_check().expect("self check");
+        assert!(report.contains("icexiv-craft-helper self-check OK"));
+        assert!(report.contains("enabled=false, connected=false"));
+    }
+
+    #[test]
+    fn version_banner_advertises_craft_helper_and_endpoint() {
+        let banner = format_version_banner(&current_build_identity());
+        assert!(banner.contains("icexiv-craft-helper "));
+        assert!(banner.contains("https://icexiv.top/downloads/icexiv-craft-helper.json"));
+    }
+
+    #[test]
+    fn native_options_prevent_wayland_anr() {
+        let opts = build_native_options();
+        assert!(!opts.vsync, "Wayland anti-ANR requires vsync = false");
+        assert_eq!(opts.viewport.app_id.as_deref(), Some("icexiv-craft-helper"));
+        assert_eq!(opts.viewport.title.as_deref(), Some("icexiv-craft-helper"));
+    }
+
+    #[test]
+    fn app_state_new_has_zero_hardcoded_demo_craft_data() {
+        let state = AppState::new_isolated(None);
+        assert!(!state.live.is_crafting);
+        assert!(state.live.recipe_name.is_empty());
+        assert!(state.live.recommendations.is_empty());
+        assert!(state.live_points.is_empty());
+        assert_eq!(NavPage::ALL.len(), 2);
+        assert_eq!(NavPage::ALL, [NavPage::Live, NavPage::Settings]);
+    }
+
+    #[test]
+    fn theme_and_overlay_preset_persist_and_sync() {
+        let tmp = std::env::temp_dir().join(format!(
+            "icexiv_craft_helper_cfg_test_{}.json",
+            std::process::id()
+        ));
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.theme_mode, ThemeMode::Light);
+        assert_eq!(cfg.overlay_preset, OverlayPresetMode::Clean);
+        assert!(
+            !cfg.chart_show_durability && !cfg.chart_show_cp,
+            "chart durability% and CP% overlays must default to false"
+        );
+        assert!(cfg.history_enabled);
+        assert_eq!(cfg.history_max_days, None);
+        assert_eq!(cfg.history_max_mb, Some(50));
+
+        cfg.theme_mode = ThemeMode::Dark;
+        cfg.overlay_preset = OverlayPresetMode::Debug;
+        cfg.selected_job = DoHJob::Cul;
+        cfg.history_max_days = Some(90);
+        cfg.history_max_mb = Some(200);
+        cfg.save_to(&tmp).expect("save config");
+
+        let reloaded = AppConfig::load_from(&tmp);
+        assert_eq!(reloaded.theme_mode, ThemeMode::Dark);
+        assert_eq!(reloaded.overlay_preset, OverlayPresetMode::Debug);
+        assert_eq!(reloaded.selected_job, DoHJob::Cul);
+        assert_eq!(reloaded.history_max_days, Some(90));
+        assert_eq!(reloaded.history_max_mb, Some(200));
+
+        // Backward compatibility with legacy config.json missing history_* fields
+        std::fs::write(&tmp, r#"{"theme_mode":"dark","telemetry_opt_in":false}"#)
+            .expect("write legacy config");
+        let legacy = AppConfig::load_from(&tmp);
+        assert_eq!(legacy.theme_mode, ThemeMode::Dark);
+        assert!(legacy.history_enabled);
+        assert_eq!(legacy.history_max_days, None);
+        assert_eq!(legacy.history_max_mb, Some(50));
+        assert!(!legacy.chart_show_durability);
+        assert!(!legacy.chart_show_cp);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn character_stats_sanity_blocks_dropped_digit_ocr() {
+        assert!(validate_character_stats_sanity(5633, 559, 748).is_err());
+        assert!(validate_character_stats_sanity(5633, 5594, 748).is_ok());
+        assert!(validate_character_stats_sanity(480, 420, 310).is_ok());
+        assert!(validate_character_stats_for_level(50, 480, 420, 310).is_ok());
+        assert!(validate_character_stats_for_level(100, 563, 551, 664).is_err());
+        assert!(validate_character_stats_for_level(100, 5634, 5514, 1664).is_err());
+        assert!(validate_character_stats_for_level(100, 5634, 5514, 664).is_ok());
+    }
+
+    #[test]
+    fn character_stats_debouncer_requires_two_identical_valid_frames() {
+        let mut debouncer = CharacterStatsDebouncer::default();
+        let mk = |craft: u16, ctrl: u16, cp: u16| CharacterStatsReading {
+            window_open: true,
+            craftsmanship: Some(craft),
+            control: Some(ctrl),
+            max_cp: Some(cp),
+            confidence: 0.96,
+            relocation_offset: (0.0, 0.0),
+            elapsed_ms: 2.0,
+        };
+
+        // 1. Single-frame glitch never triggers
+        assert!(
+            debouncer
+                .observe(DoHJob::Gsm, 100, &mk(5634, 5514, 664))
+                .is_none()
+        );
+        assert!(
+            debouncer
+                .observe(DoHJob::Gsm, 100, &mk(5634, 5594, 664))
+                .is_none()
+        );
+
+        // 2. Two consecutive invalid Lv.100 readings (double dropped digit) are blocked
+        assert!(
+            debouncer
+                .observe(DoHJob::Gsm, 100, &mk(563, 551, 664))
+                .is_none()
+        );
+        assert!(
+            debouncer
+                .observe(DoHJob::Gsm, 100, &mk(563, 551, 664))
+                .is_none()
+        );
+
+        // 3. Two consecutive identical valid frames trigger auto-sync
+        assert!(
+            debouncer
+                .observe(DoHJob::Gsm, 100, &mk(5634, 5514, 664))
+                .is_none()
+        );
+        let synced = debouncer
+            .observe(DoHJob::Gsm, 100, &mk(5634, 5514, 664))
+            .expect("2 consecutive identical valid frames must trigger sync");
+        assert_eq!(synced.craftsmanship, 5634);
+        assert_eq!(synced.control, 5514);
+        assert_eq!(synced.max_cp, 664);
+
+        // 4. 3rd consecutive identical frame while window stays open does NOT duplicate
+        assert!(
+            debouncer
+                .observe(DoHJob::Gsm, 100, &mk(5634, 5514, 664))
+                .is_none()
+        );
+
+        // 5. Eating food while window stays open triggers after 2 matching new frames
+        assert!(
+            debouncer
+                .observe(DoHJob::Gsm, 100, &mk(5634, 5629, 764))
+                .is_none()
+        );
+        let food_synced = debouncer
+            .observe(DoHJob::Gsm, 100, &mk(5634, 5629, 764))
+            .expect("new stats after food must trigger after 2 frames");
+        assert_eq!(food_synced.max_cp, 764);
+
+        // 6. Job switch between frames resets streak and does not mix jobs
+        assert!(
+            debouncer
+                .observe(DoHJob::Wvr, 100, &mk(5634, 5629, 764))
+                .is_none()
+        );
+        let wvr_synced = debouncer
+            .observe(DoHJob::Wvr, 100, &mk(5634, 5629, 764))
+            .expect("same stats on different job must sync after 2 frames");
+        assert_eq!(wvr_synced.craftsmanship, 5634);
+
+        // 7. Apply to AppState updates profile, inputs, and user-facing status banner
+        let mut state = AppState::new_isolated(None);
+        state.config_path = std::env::temp_dir().join(format!(
+            "icexiv_craft_helper_autosync_test_{}.json",
+            std::process::id()
+        ));
+        state.config.selected_job = DoHJob::Gsm;
+        let rev_before = state.solver_rev;
+        state.apply_auto_synced_character_stats(DoHJob::Gsm, synced);
+        assert_eq!(
+            state.config.crafter_profiles.get(DoHJob::Gsm).craftsmanship,
+            5634
+        );
+        assert_eq!(state.config.crafter_profiles.get(DoHJob::Gsm).control, 5514);
+        assert_eq!(state.config.crafter_profiles.get(DoHJob::Gsm).cp, 664);
+        assert_eq!(state.stats_craft_input, "5634");
+        assert!(state.solver_rev > rev_before);
+        let status = state.stats_sync_status.as_deref().unwrap_or("");
+        assert!(
+            status.contains("已自动同步") && status.contains("雕金匠") && status.contains("5634"),
+            "unexpected auto-sync status: {status}"
+        );
+        let _ = std::fs::remove_file(&state.config_path);
+    }
+
+    #[test]
+    fn specialist_toggle_syncs_and_triggers_pipeline_resolve_and_zero_step_qi() {
+        // 1. Default AppConfig must have specialist = false for all 8 jobs
+        let cfg = AppConfig::default();
+        for job in DoHJob::ALL {
+            assert!(
+                !cfg.crafter_profiles.get(job).is_specialist(),
+                "AppConfig::default() must disable specialist for {job:?}"
+            );
+        }
+
+        // 2. Toggling specialist bumps solver_rev and persists
+        let mut state = AppState::new_isolated(None);
+        state.config_path = std::env::temp_dir().join(format!(
+            "icexiv_craft_helper_spec_toggle_{}.json",
+            std::process::id()
+        ));
+        state.config = AppConfig::default();
+        let rev0 = state.solver_rev;
+        state.update(Message::ToggleSpecialist(true));
+        assert!(state.active_profile().is_specialist());
+        assert_eq!(state.solver_rev, rev0 + 1);
+        let reloaded = AppConfig::load_from(&state.config_path);
+        assert!(reloaded.active_profile().is_specialist());
+
+        // 3. Pipeline consumes same-step QuickInnovation even when hotbar GCD dims,
+        //    and immediately re-solves when specialist is toggled off
+        let mut prof = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+        prof.set_specialist(true);
+        let init_spec = damaged_waterway_component_preset(&prof);
+        let mut pipeline = LiveCopilotPipeline::new(init_spec, 0);
+        let mut worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile: prof.clone(),
+            pinned_spec: None,
+            speed_preference: SpeedPreferenceMode::Auto,
+            calibration: GeometryCalibration::default(),
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 1,
+            reset_seq: 0,
+            local_api: None,
+        };
+        let obs1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(60, 60)),
+            progress: Some(ValuePair::new(0, 11250)),
+            quality: Some(ValuePair::new(0, 31520)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let p1 = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs1.clone(),
+                None,
+                None,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("step 1");
+        assert!(p1.tracked_state.buffs.quick_innovation_available);
+
+        // Same step #1: QuickInnovation cast while GCD is active -> must bypass tear gate and consume availability
+        let obs1_qi = SynthesisObservation {
+            observed_buffs: Some(ObservedCraftingBuffs {
+                innovation: 1,
+                confidence: 0.96,
+                ..Default::default()
+            }),
+            ..obs1.clone()
+        };
+        let gcd_dim = Some(HotbarGcdReading {
+            gcd_active: true,
+            dimmed_slots: 12,
+            eligible_slots: 14,
+            dimmed_ratio: 12.0 / 14.0,
+            median_v_ratio: 0.55,
+            baseline_ready: true,
+            elapsed_ms: 0.5,
+        });
+        let p1_qi = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs1_qi,
+                None,
+                gcd_dim,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_250,
+                None,
+            )
+            .expect("step 1 quick innovation");
+        assert!(!p1_qi.casting_transition.is_casting_transition);
+        assert_eq!(p1_qi.tracked_state.buffs.innovation, 1);
+        assert!(!p1_qi.tracked_state.buffs.quick_innovation_available);
+        assert!(
+            p1_qi
+                .solve_output
+                .as_ref()
+                .expect("solved")
+                .recommendations
+                .iter()
+                .all(|r| r.action != ExpertAction::QuickInnovation)
+        );
+
+        // Toggle specialist OFF -> solver_rev bumps and pipeline re-solves immediately with zero specialist skills
+        worker_cfg.profile.set_specialist(false);
+        worker_cfg.solver_rev += 1;
+        let p_off = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs1,
+                None,
+                None,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_600,
+                None,
+            )
+            .expect("specialist off resolve");
+        assert!(!p_off.spec.specialist);
+        assert!(!p_off.tracked_state.buffs.heart_and_soul_available);
+        assert!(!p_off.tracked_state.buffs.quick_innovation_available);
+        assert_eq!(p_off.tracked_state.buffs.careful_observation_charges, 0);
+        for rec in &p_off.solve_output.as_ref().expect("solved").recommendations {
+            assert!(!matches!(
+                rec.action,
+                ExpertAction::QuickInnovation
+                    | ExpertAction::HeartAndSoul
+                    | ExpertAction::CarefulObservation
+            ));
+        }
+
+        let _ = std::fs::remove_file(&state.config_path);
+    }
+
+    #[test]
+    fn missing_from_hotbar_renders_warning_and_clears_after_hotbar_bind() {
+        for dark in [false, true] {
+            let mut s = AppState::audit_live_state(dark, false);
+            // Simulate Top-1 & #2 missing from hotbar while .DAT is loaded
+            s.live.recommendations[0].keybind = None;
+            s.live.recommendations[0].missing_from_hotbar = true;
+            s.live.recommendations[1].keybind = None;
+            s.live.recommendations[1].missing_from_hotbar = true;
+
+            let (_, out_missing) = render_audit::render_state_to_image(&mut s, 1180, 820);
+            let texts = render_audit::collect_text_shapes(&out_missing);
+            assert!(
+                texts.iter().any(|t| t.text == "未在快捷栏"),
+                "dark={dark}: missing-from-hotbar pill must be rendered"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.text.contains("未在当前职业快捷栏找到")),
+                "dark={dark}: Hero missing-from-hotbar warning strip must be rendered"
+            );
+            assert!(
+                texts.iter().any(|t| t.text == "专家技"),
+                "dark={dark}: Strategy row compact specialist toggle must be rendered"
+            );
+            assert!(
+                texts.iter().all(|t| !t.text.contains("同步三围 (C)")),
+                "dark={dark}: manual topbar sync button must be removed"
+            );
+            for t in &texts {
+                assert!(
+                    !(t.rect.width() < 30.0 && t.rect.height() > 72.0),
+                    "dark={dark}: vertical text collapse on {:?} rect={:?}",
+                    t.text,
+                    t.rect
+                );
+                assert!(
+                    t.rect.max.x <= 1182.0,
+                    "dark={dark}: right-edge overflow on {:?} rect={:?}",
+                    t.text,
+                    t.rect
+                );
+            }
+
+            // Simulate hot-reload after dragging skill onto hotbar: warning disappears & keybind shows
+            s.live.recommendations[0].keybind = Some("HB2:6".to_string());
+            s.live.recommendations[0].missing_from_hotbar = false;
+            s.live.recommendations[1].keybind = Some("6".to_string());
+            s.live.recommendations[1].missing_from_hotbar = false;
+
+            let (_, out_bound) = render_audit::render_state_to_image(&mut s, 1180, 820);
+            let bound_texts = render_audit::collect_text_shapes(&out_bound);
+            assert!(
+                bound_texts.iter().all(|t| t.text != "未在快捷栏"),
+                "dark={dark}: missing pill must clear once bound on hotbar"
+            );
+            assert!(
+                bound_texts
+                    .iter()
+                    .all(|t| !t.text.contains("未在当前职业快捷栏找到")),
+                "dark={dark}: Hero warning strip must clear once bound on hotbar"
+            );
+            assert!(
+                bound_texts.iter().any(|t| t.text == "HB2:6"),
+                "dark={dark}: real keybind badge must appear once bound"
+            );
+        }
+    }
+
+    #[test]
+    fn model_hot_switch_gates_capabilities_and_blocks_future_abi() {
+        let mut state = AppState::audit_settings_state(false);
+        assert!(
+            state
+                .active_model
+                .capabilities
+                .supports_step_penalty_slider()
+        );
+        assert!(state.active_model.capabilities.supports_expected_steps());
+
+        // Attempting to activate ABI v99 future model must be blocked safely
+        state.update(Message::ActivateModel("craft-rl-v99-nextgen".to_string()));
+        assert_eq!(state.active_model.abi_version, 5);
+
+        // Switching to ABI v3 disables step_penalty_slider and expected_steps dynamically
+        state.update(Message::ActivateModel("craft-rl-v4-universal".to_string()));
+        assert_eq!(state.active_model.abi_version, 3);
+        assert!(
+            !state
+                .active_model
+                .capabilities
+                .supports_step_penalty_slider()
+        );
+        assert!(!state.active_model.capabilities.supports_expected_steps());
+        assert!(state.active_model.capabilities.supports_splendorous_175());
+    }
+
+    #[test]
+    fn e2e_headless_pipeline_updates_app_state_overlay_and_local_api() {
+        let mut state = AppState::new_isolated(None);
+        let server = Arc::new(LocalApiServer::start(0).expect("ephemeral local api"));
+        let addr = server.bound_addr();
+        state.local_api_server = Some(Arc::clone(&server));
+        state.config.local_api_enabled = true;
+        state.live.monitoring = true;
+        state.sync_local_api_health_and_bindings();
+
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            heart_and_soul: true,
+            quick_innovation: true,
+            ..CrafterProfile::default()
+        };
+        let init_spec = damaged_waterway_component_preset(&profile);
+        let mut pipeline = LiveCopilotPipeline::new(init_spec, 0);
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile: profile.clone(),
+            pinned_spec: None,
+            speed_preference: SpeedPreferenceMode::Auto,
+            calibration: GeometryCalibration::default(),
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 1,
+            solver_rev: 0,
+            reset_seq: 0,
+            local_api: Some(Arc::clone(&server)),
+        };
+
+        let obs = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair {
+                current: 60,
+                max: 60,
+            }),
+            progress: Some(ValuePair {
+                current: 0,
+                max: 11250,
+            }),
+            quality: Some(ValuePair {
+                current: 0,
+                max: 31520,
+            }),
+            cp: Some(ValuePair {
+                current: 764,
+                max: 764,
+            }),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.99,
+        };
+
+        let rl_eval = state
+            .model_store
+            .current()
+            .map(|m| Arc::clone(&m.evaluator));
+        let payload = pipeline
+            .ingest_sample(
+                "headless-test",
+                "FFXIV",
+                obs,
+                None,
+                None,
+                8.5,
+                6.2,
+                (3366, 1319),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading {
+                    job: Some(DoHJob::Wvr),
+                    level: Some(100),
+                    ..Default::default()
+                },
+                false,
+                None,
+                &worker_cfg,
+                rl_eval,
+                1_700_000_000_000,
+                None,
+            )
+            .expect("pipeline ingest");
+
+        // Publish state to Local API just like the background thread does
+        let bindings = crate::local_api_bridge::build_bindings_snapshot(
+            DoHJob::Wvr,
+            state.dat_snapshot.as_ref(),
+            payload.frame_size,
+            GeometryCalibration::default(),
+        );
+        server.update_bindings(bindings.clone());
+        let (api_snap, ended) = crate::local_api_bridge::build_state_snapshot(
+            true,
+            payload.observation.window_open,
+            DoHJob::Wvr,
+            &profile,
+            &payload.spec,
+            &payload.tracked_state,
+            payload.solve_output.as_ref(),
+            false,
+            false,
+            payload.finished_session,
+            &bindings,
+        );
+        server.publish_state(api_snap, ended);
+
+        // Apply to AppState
+        state.apply_runtime_sample(payload);
+        assert!(state.live.is_crafting);
+        assert_eq!(state.live.step, 1);
+        assert_eq!(state.live.progress.max, 11250);
+        assert_eq!(state.live.quality.max, 31520);
+        assert!(!state.live.recommendations.is_empty());
+        assert_eq!(state.live_points.len(), 1);
+
+        // Overlay scene reflects real live state
+        let hud = state.build_overlay_hud_snapshot();
+        assert!(hud.is_crafting);
+        assert_eq!(hud.step, Some(1));
+        assert!(!hud.recommendations.is_empty());
+
+        // Local API serves the live solved state cleanly
+        let (st_code, body) = http_get_raw(addr, "/v1/state", None).expect("http /v1/state");
+        assert_eq!(st_code, 200);
+        assert!(body.contains("\"window_open\":true"));
+        assert!(body.contains("\"is_settled\":true"));
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn headless_egui_geometry_and_pixel_regression_across_pages() {
+        let mut light = AppState::audit_live_state(false, false);
+        let mut dark = AppState::audit_live_state(true, false);
+        let (img_light, _) = render_audit::render_state_to_image(&mut light, 1180, 820);
+        assert!(
+            light.config.speed_auto,
+            "rendering slider must not unexpectedly flip Auto speed mode to Manual"
+        );
+        let (img_dark, _) = render_audit::render_state_to_image(&mut dark, 1180, 820);
+
+        let avg_luma = |img: &image::RgbaImage| -> f64 {
+            let sum: f64 = img
+                .pixels()
+                .map(|px| f64::from(px[0]) + f64::from(px[1]) + f64::from(px[2]))
+                .sum();
+            sum / (img.pixels().len() as f64 * 3.0)
+        };
+        let light_luma = avg_luma(&img_light);
+        let dark_luma = avg_luma(&img_dark);
+        assert!(light_luma > 180.0, "light theme too dark: {light_luma}");
+        assert!(dark_luma < 65.0, "dark theme too bright: {dark_luma}");
+
+        // Geometry regression across both pages (Live active, Live replay, Live idle, Settings Light/Dark)
+        let mut states = [
+            AppState::audit_live_state(false, false),
+            AppState::audit_live_replay_state(false),
+            AppState::audit_live_idle_state(false),
+            AppState::audit_settings_state(false),
+            AppState::audit_settings_state(true),
+        ];
+        for s in &mut states {
+            let (img, out) = render_audit::render_state_to_image(s, 1180, 820);
+            assert_eq!((img.width(), img.height()), (1180, 820));
+            let texts = render_audit::collect_text_shapes(&out);
+            assert!(!texts.is_empty());
+            if s.page == NavPage::Live {
+                assert!(
+                    texts.iter().all(|t| !t.text.contains("手动配方")),
+                    "manual recipe drawer must be completely removed from Live page"
+                );
+            }
+            if s.page == NavPage::Settings {
+                assert!(
+                    texts.iter().any(|t| t.text.contains("本地制作记录")),
+                    "Settings page must render Local History (SQLite) card"
+                );
+                assert!(
+                    texts.iter().any(|t| t.text.contains("匿名制作遥测")),
+                    "Settings page must render unified Anonymous Telemetry card"
+                );
+            }
+            for t in &texts {
+                assert!(
+                    !(t.rect.width() < 30.0 && t.rect.height() > 72.0),
+                    "vertical text collapse on {:?}: {:?} rect={:?}",
+                    s.page,
+                    t.text,
+                    t.rect
+                );
+                assert!(
+                    t.rect.max.x <= 1182.0,
+                    "right-edge overflow on {:?}: {:?} rect={:?}",
+                    s.page,
+                    t.text,
+                    t.rect
+                );
+            }
+        }
+
+        // Verify Hero decision card vertical stability (0.0px jitter when numbers update between steps)
+        let mut s1 = AppState::audit_live_state(false, false);
+        let (_, out1) = render_audit::render_state_to_image(&mut s1, 1180, 820);
+        let strategy_y1 = render_audit::collect_text_shapes(&out1)
+            .into_iter()
+            .find(|t| t.text == "策略")
+            .map(|t| t.rect.min.y)
+            .expect("strategy label present");
+
+        s1.live.step = 15;
+        s1.live.solve_elapsed_ms = 41.7;
+        s1.live.simulations = 12_300;
+        if let Some(top1) = s1.live.recommendations.first_mut() {
+            top1.win_prob = 0.873;
+            top1.expected_quality = 30980;
+        }
+        let (_, out2) = render_audit::render_state_to_image(&mut s1, 1180, 820);
+        let strategy_y2 = render_audit::collect_text_shapes(&out2)
+            .into_iter()
+            .find(|t| t.text == "策略")
+            .map(|t| t.rect.min.y)
+            .expect("strategy label present");
+
+        assert!(
+            (strategy_y1 - strategy_y2).abs() < 0.5,
+            "Hero decision card jittered vertically: {strategy_y1} vs {strategy_y2}"
+        );
+    }
+
+    #[test]
+    fn telemetry_opt_in_default_false_persists_and_wires_sqlite_history_and_export() {
+        let tmp_cfg = std::env::temp_dir().join(format!(
+            "icexiv_craft_helper_tel_cfg_{}.json",
+            std::process::id()
+        ));
+        let tmp_db = std::env::temp_dir().join(format!(
+            "icexiv_craft_helper_tel_hist_{}.db",
+            std::process::id()
+        ));
+        let tmp_export = std::env::temp_dir().join(format!(
+            "icexiv_craft_helper_tel_export_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(&tmp_export);
+
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.telemetry_opt_in);
+        cfg.telemetry_opt_in = true;
+        cfg.save_to(&tmp_cfg).expect("save telemetry config");
+        let reloaded = AppConfig::load_from(&tmp_cfg);
+        assert!(reloaded.telemetry_opt_in);
+        let _ = std::fs::remove_file(&tmp_cfg);
+
+        let mut state = AppState::audit_settings_state(false);
+        state.config_path = tmp_cfg.clone();
+        state.config.history_enabled = true;
+        state.config.telemetry_opt_in = false;
+        let db = Arc::new(HistoryDb::open(&tmp_db).expect("open isolated history.db"));
+        state.history_db = Arc::clone(&db);
+        state.telemetry = telemetry::TelemetryManager::new(
+            Arc::clone(&db),
+            telemetry::TelemetryConfig {
+                opt_in: false,
+                endpoint_override: Some("http://127.0.0.1:1/v1/craft-telemetry".to_string()),
+                allow_insecure_http: true,
+                connect_timeout: std::time::Duration::from_millis(100),
+                request_timeout: std::time::Duration::from_millis(200),
+                ..telemetry::TelemetryConfig::default()
+            },
+        )
+        .expect("isolated telemetry manager");
+        state.refresh_history_cache();
+
+        let recipe = telemetry::TelemetryRecipeInfo {
+            recipe_id: Some(36401),
+            rlvl: 776,
+            conditions_flag: 0b11_1111_0011,
+            is_expert: true,
+            is_collectable: true,
+            splendorous_175: false,
+            cosmic_steady_hand_charges: 0,
+        };
+        let mk_step = |step: u16| telemetry::HistoryStep {
+            step,
+            dt: u32::from(step) * 2000,
+            condition: CraftCondition::Normal,
+            progress: u32::from(step) * 2500,
+            quality: u32::from(step) * 6000,
+            durability: 60u16.saturating_sub(step * 5),
+            cp: 764u16.saturating_sub(step * 18),
+            buffs_mask: 0,
+            sturdy_streak: 0,
+            physics_residual_ok: true,
+            inferred_action: Some(ExpertAction::MuscleMemory),
+            mode: Some("auto".to_string()),
+            speed_pref: Some(0.48),
+            top3: vec![telemetry::HistoryTopAction {
+                action: ExpertAction::MuscleMemory,
+                winrate: 0.91,
+                expected_quality: 31520,
+                completion_prob: 0.99,
+            }],
+            winrate: Some(0.91),
+        };
+
+        state.runtime.begin_craft_session(recipe);
+        for s in 1..=4 {
+            state.runtime.record_craft_step(mk_step(s));
+        }
+        let recorded = state.finish_live_craft(
+            telemetry::TelemetryOutcomeStatus::Completed,
+            11250,
+            31520,
+            4,
+        );
+        assert_eq!(recorded, Some(true));
+        assert_eq!(state.history_stats.total_sessions, 1);
+        assert_eq!(state.telemetry_status().pending_count, 1);
+        assert_eq!(state.telemetry_status().uploaded_count, 0);
+
+        // CLI export-jsonl produces lossless zero-PII JSONL
+        let exported =
+            run_export_jsonl(Some(&tmp_export), None, Some(&tmp_db)).expect("export jsonl");
+        assert_eq!(exported, 1);
+        let exported_text = std::fs::read_to_string(&tmp_export).expect("read exported jsonl");
+        for line in exported_text.lines() {
+            telemetry::validate_zero_pii_json(line).expect("exported line zero PII");
+        }
+
+        // Switching to Replay selects the session and loads its curve
+        state.update(Message::SetChartMode(crate::chart::ChartSourceMode::Replay));
+        assert_eq!(state.replay_points.len(), 4);
+
+        let preview = state.telemetry_preview_json();
+        telemetry::validate_zero_pii_json(&preview).expect("preview zero PII");
+
+        state.update(Message::ClearHistoryDb);
+        assert_eq!(state.history_stats.total_sessions, 0);
+        assert_eq!(state.telemetry_status().pending_count, 0);
+
+        let _ = std::fs::remove_file(&tmp_cfg);
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(tmp_db.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp_db.with_extension("db-shm"));
+        let _ = std::fs::remove_file(&tmp_export);
+    }
+
+    #[test]
+    fn terminal_completed_full_quality_frame_keeps_winrate_100_across_chart_overlay_and_ui() {
+        let mut state = AppState::new_isolated(None);
+        state.live.monitoring = true;
+
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+        let init_spec = damaged_waterway_component_preset(&profile);
+        let mut pipeline = LiveCopilotPipeline::new(init_spec.clone(), 0);
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: Some(init_spec.clone()),
+            speed_preference: SpeedPreferenceMode::Auto,
+            calibration: GeometryCalibration::default(),
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 0,
+            reset_seq: 0,
+            local_api: None,
+        };
+
+        let obs1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(60, 60)),
+            progress: Some(ValuePair::new(0, 11250)),
+            quality: Some(ValuePair::new(0, 31520)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let p1 = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs1,
+                None,
+                None,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("step 1");
+        state.apply_runtime_sample(p1);
+
+        // Terminal frame #22: progress 100% + quality 100%, no legal actions (recommendations empty)
+        let obs22 = SynthesisObservation {
+            window_open: true,
+            step: Some(22),
+            durability: Some(ValuePair::new(20, 60)),
+            progress: Some(ValuePair::new(11250, 11250)),
+            quality: Some(ValuePair::new(31520, 31520)),
+            cp: Some(ValuePair::new(112, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let p22 = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs22,
+                None,
+                None,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                2_000,
+                None,
+            )
+            .expect("step 22 terminal");
+        assert!(p22.solve_output.is_none());
+        assert_eq!(
+            p22.terminal_event
+                .as_ref()
+                .and_then(|ev| ev.steps.last())
+                .and_then(|s| s.effective_winrate()),
+            Some(1.0)
+        );
+
+        state.apply_runtime_sample(p22);
+        let last_pt = state
+            .live_points
+            .last()
+            .expect("terminal chart point must exist");
+        assert_eq!(last_pt.step, 22);
+        assert!((last_pt.progress_pct - 100.0).abs() < 1e-3);
+        assert!((last_pt.quality_pct - 100.0).abs() < 1e-3);
+        assert!(
+            (last_pt.winrate_pct - 100.0).abs() < 1e-3,
+            "completed full-quality terminal point must stay at 100%, got {}",
+            last_pt.winrate_pct
+        );
+        assert_eq!(last_pt.action_cn, "制作完成（满品）");
+
+        let term = state
+            .live
+            .terminal_outcome
+            .expect("terminal outcome must be recorded");
+        assert!(term.completed && term.reached_goal);
+        assert!((term.win_prob - 1.0).abs() < 1e-6);
+
+        // Overlay HUD & sparkline parity
+        let hud = state.build_overlay_hud_snapshot();
+        assert_eq!(hud.win_prob, Some(1.0));
+        let spark = hud.sparkline.as_ref().expect("sparkline must exist");
+        assert_eq!(spark.series[0].label, "胜率");
+        assert!((spark.series[0].values.last().copied().unwrap_or(0.0) - 1.0).abs() < 1e-6);
+        assert!(
+            spark
+                .summary_label
+                .as_deref()
+                .unwrap_or("")
+                .contains("胜率 100%")
+        );
+        let ovl_scene = crate::overlay_builders::build_expert_copilot_scene(&hud);
+        assert!(ovl_scene.items.iter().any(|item| matches!(
+            &item.primitive,
+            overlay::OverlayPrimitive::HudCard { rows, .. }
+                if rows.iter().any(|r| r.value.contains("制作完成"))
+                    && rows.iter().all(|r| !r.value.contains("待机中"))
+        )));
+
+        // Main UI headless render check in both Light and Dark themes
+        for dark in [false, true] {
+            state.config.theme_mode = if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            let (_, out) = render_audit::render_state_to_image(&mut state, 1180, 820);
+            let texts = render_audit::collect_text_shapes(&out);
+            assert!(
+                texts.iter().any(|t| t.text == "制作完成"),
+                "dark={dark}: decision card must display 制作完成"
+            );
+            assert!(
+                texts.iter().any(|t| t.text == "满品完工"),
+                "dark={dark}: decision card must display 满品完工"
+            );
+            assert!(
+                texts.iter().any(|t| t.text.contains("制作完成（满品）")),
+                "dark={dark}: topbar badge must display 制作完成（满品）"
+            );
+            assert!(
+                texts.iter().all(|t| !t.text.contains("等待进入制作界面")),
+                "dark={dark}: completed terminal frame must never fall back to idle text"
+            );
+        }
+    }
+
+    #[test]
+    fn closed_window_inferred_completion_writes_terminal_point_with_winrate_100() {
+        let mut state = AppState::new_isolated(None);
+        state.live.monitoring = true;
+
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+        let init_spec = damaged_waterway_component_preset(&profile);
+        let mut pipeline = LiveCopilotPipeline::new(init_spec.clone(), 0);
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: Some(init_spec.clone()),
+            speed_preference: SpeedPreferenceMode::Auto,
+            calibration: GeometryCalibration::default(),
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 0,
+            reset_seq: 0,
+            local_api: None,
+        };
+
+        // Step #21: quality already maxed, 1 BasicSynthesis away from finishing
+        let obs21 = SynthesisObservation {
+            window_open: true,
+            step: Some(21),
+            durability: Some(ValuePair::new(20, 60)),
+            progress: Some(ValuePair::new(10900, 11250)),
+            quality: Some(ValuePair::new(31520, 31520)),
+            cp: Some(ValuePair::new(180, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let p21 = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs21.clone(),
+                None,
+                None,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("step 21");
+        state.apply_runtime_sample(p21);
+
+        // Trigger casting signal right before synthesis window closes
+        let gcd_dim = Some(HotbarGcdReading {
+            gcd_active: true,
+            dimmed_slots: 12,
+            eligible_slots: 14,
+            dimmed_ratio: 12.0 / 14.0,
+            median_v_ratio: 0.55,
+            baseline_ready: true,
+            elapsed_ms: 0.5,
+        });
+        let p_cast = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs21,
+                None,
+                gcd_dim,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_200,
+                None,
+            )
+            .expect("casting");
+        state.apply_runtime_sample(p_cast);
+
+        // 3 consecutive closed frames -> inferred Completed
+        let closed_obs = SynthesisObservation {
+            window_open: false,
+            ..Default::default()
+        };
+        let mut saw_completed = false;
+        for i in 0..3 {
+            let p_closed = pipeline
+                .ingest_sample(
+                    "test",
+                    "FFXIV",
+                    closed_obs.clone(),
+                    None,
+                    None,
+                    5.0,
+                    3.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    None,
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    1_450 + i * 220,
+                    None,
+                )
+                .expect("closed frame");
+            if matches!(
+                p_closed.finished_session,
+                Some((CraftSessionOutcome::Completed, _))
+            ) {
+                saw_completed = true;
+            }
+            state.apply_runtime_sample(p_closed);
+        }
+        assert!(
+            saw_completed,
+            "pipeline must infer Completed after closed streak"
+        );
+
+        let last_pt = state
+            .live_points
+            .last()
+            .expect("inferred terminal point must be written to live_points");
+        assert_eq!(last_pt.step, 22);
+        assert!((last_pt.progress_pct - 100.0).abs() < 1e-3);
+        assert!((last_pt.quality_pct - 100.0).abs() < 1e-3);
+        assert!(
+            (last_pt.winrate_pct - 100.0).abs() < 1e-3,
+            "closed-window inferred completion must write 100% winrate, got {}",
+            last_pt.winrate_pct
+        );
+
+        let hud = state.build_overlay_hud_snapshot();
+        let spark = hud.sparkline.as_ref().expect("sparkline must persist");
+        assert!((spark.series[0].values.last().copied().unwrap_or(0.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn broken_durability_zero_terminal_point_writes_winrate_0() {
+        let mut state = AppState::new_isolated(None);
+        state.live.monitoring = true;
+
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+        let init_spec = damaged_waterway_component_preset(&profile);
+        let mut pipeline = LiveCopilotPipeline::new(init_spec.clone(), 0);
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: Some(init_spec.clone()),
+            speed_preference: SpeedPreferenceMode::Auto,
+            calibration: GeometryCalibration::default(),
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 0,
+            reset_seq: 0,
+            local_api: None,
+        };
+
+        let obs1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(60, 60)),
+            progress: Some(ValuePair::new(0, 11250)),
+            quality: Some(ValuePair::new(0, 31520)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let p1 = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs1,
+                None,
+                None,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("step 1");
+        state.apply_runtime_sample(p1);
+
+        // Durability hits 0 before progress reaches max_progress -> Broken
+        let obs_broken = SynthesisObservation {
+            window_open: true,
+            step: Some(12),
+            durability: Some(ValuePair::new(0, 60)),
+            progress: Some(ValuePair::new(6200, 11250)),
+            quality: Some(ValuePair::new(18000, 31520)),
+            cp: Some(ValuePair::new(120, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let p_broken = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs_broken,
+                None,
+                None,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                2_000,
+                None,
+            )
+            .expect("broken step");
+        state.apply_runtime_sample(p_broken);
+
+        let last_pt = state.live_points.last().expect("broken point");
+        assert_eq!(last_pt.step, 12);
+        assert!(last_pt.progress_pct < 100.0);
+        assert_eq!(last_pt.winrate_pct, 0.0);
+        assert_eq!(last_pt.action_cn, "制作失败（炸炉）");
+
+        let hud = state.build_overlay_hud_snapshot();
+        assert_eq!(hud.win_prob, Some(0.0));
+        let spark = hud.sparkline.as_ref().expect("sparkline");
+        assert_eq!(spark.series[0].values.last().copied(), Some(0.0));
+        let ovl_scene = crate::overlay_builders::build_expert_copilot_scene(&hud);
+        assert!(ovl_scene.items.iter().any(|item| matches!(
+            &item.primitive,
+            overlay::OverlayPrimitive::HudCard { rows, .. }
+                if rows.iter().any(|r| r.value.contains("制作失败"))
+        )));
+
+        let (_, out) = render_audit::render_state_to_image(&mut state, 1180, 820);
+        let texts = render_audit::collect_text_shapes(&out);
+        assert!(texts.iter().any(|t| t.text == "制作失败"));
+        assert!(texts.iter().any(|t| t.text == "耐久归零 · 炸炉"));
+    }
+
+    #[test]
+    fn terminal_winrate_utility_and_jsonl_replay_parity() {
+        use craft_rl::{ExpertOnlineSolver, ExpertSolverConfig, ExpertSolverEngine};
+        use craft_sim::{
+            ExpertRecipeSpec, ExpertState, UtilityWeights, terminal_winrate,
+            unified_terminal_reward,
+        };
+        use std::collections::BTreeMap;
+        use telemetry::{
+            CraftLogSession, SessionEndEvent, SessionStartEvent, StepSnapshotEvent,
+            TELEMETRY_SCHEMA_VERSION, TelemetryCrafterStats, TelemetryObservation,
+            TelemetryRecipeMeta, TelemetrySolverInput,
+        };
+        use vision::SynthesisLayoutKind;
+
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+
+        // 1. Expert hard threshold: hit => 1.0, miss => 0.0, broken => 0.0
+        let expert_spec = damaged_waterway_component_preset(&profile);
+        let mut st_hit = ExpertState::initial(&expert_spec);
+        st_hit.step = 22;
+        st_hit.progress = expert_spec.max_progress;
+        st_hit.quality = expert_spec.target_quality.unwrap();
+        assert_eq!(terminal_winrate(&st_hit, &expert_spec), Some(1.0));
+        let solver = ExpertOnlineSolver::with_engine(
+            ExpertSolverEngine::HeuristicMcts,
+            None,
+            ExpertSolverConfig::default(),
+        );
+        let solved_term = solver.solve(&st_hit, &expert_spec);
+        assert_eq!(solved_term.win_prob, 1.0);
+        assert_eq!(solved_term.predicted_completion_prob, 1.0);
+
+        let mut st_miss = st_hit;
+        st_miss.quality = expert_spec.target_quality.unwrap() - 1;
+        assert_eq!(terminal_winrate(&st_miss, &expert_spec), Some(0.0));
+
+        let mut st_broken = ExpertState::initial(&expert_spec);
+        st_broken.durability = 0;
+        st_broken.progress = expert_spec.max_progress / 2;
+        assert_eq!(terminal_winrate(&st_broken, &expert_spec), Some(0.0));
+
+        // 2. Normal HQ: maxed => 1.0, partial => actual unified_terminal_reward in (0, 1)
+        let mut hq_spec: ExpertRecipeSpec = damaged_waterway_component_preset(&profile);
+        hq_spec.is_expert = false;
+        hq_spec.target_quality = None;
+        hq_spec.max_quality = 10_000;
+        hq_spec.quality_tiers = [10_000, 10_000, 10_000];
+        hq_spec.utility_weights = UtilityWeights::hq_with_full_bonus(0.25);
+
+        let mut st_hq_full = ExpertState::initial(&hq_spec);
+        st_hq_full.progress = hq_spec.max_progress;
+        st_hq_full.quality = 10_000;
+        assert_eq!(terminal_winrate(&st_hq_full, &hq_spec), Some(1.0));
+
+        let mut st_hq_part = st_hq_full;
+        st_hq_part.quality = 7_500;
+        let expected_part = unified_terminal_reward(
+            &st_hq_part,
+            &hq_spec,
+            hq_spec.effective_quality_tiers(),
+            hq_spec.effective_utility_weights(),
+        );
+        assert!(expected_part > 0.0 && expected_part < 1.0);
+        assert_eq!(terminal_winrate(&st_hq_part, &hq_spec), Some(expected_part));
+
+        // 3. JSONL replay parity: closed-window SessionEnd(Completed) & Broken
+        let make_session =
+            |end_outcome: CraftSessionOutcome, end_prog: u32, end_qual: u32, end_dur: u16| {
+                let mut snap_st = ExpertState::initial(&expert_spec);
+                snap_st.step = 21;
+                snap_st.progress = 10900;
+                snap_st.quality = 31520;
+                snap_st.durability = 20;
+                snap_st.cp = 140;
+                CraftLogSession {
+                    path: None,
+                    schema_version: TELEMETRY_SCHEMA_VERSION,
+                    start: SessionStartEvent {
+                        ts_ms: 1_000,
+                        session_id: "replay-test".to_string(),
+                        job: DoHJob::Wvr,
+                        level: 100,
+                        crafter_stats: TelemetryCrafterStats::from_profile(
+                            &profile,
+                            expert_spec.max_cp,
+                        ),
+                        recipe: TelemetryRecipeMeta::from_spec(&expert_spec),
+                        action_mask_bits: 0,
+                    },
+                    snapshots: vec![StepSnapshotEvent {
+                        ts_ms: 1_500,
+                        seq: 1,
+                        step: 21,
+                        observation: TelemetryObservation {
+                            durability: Some(ValuePair::new(20, 60)),
+                            progress: Some(ValuePair::new(10900, 11250)),
+                            quality: Some(ValuePair::new(31520, 31520)),
+                            cp: Some(ValuePair::new(140, 764)),
+                            condition: Some(CraftCondition::Normal),
+                            condition_confidence: Some(0.99),
+                            orb_hsv: None,
+                            text_match_diag: None,
+                            observed_buffs: None,
+                            hotbar_gcd: None,
+                            layout_kind: SynthesisLayoutKind::Collectable,
+                            relocation_offset: (0.0, 0.0),
+                            capture_ms: 5.0,
+                            read_ms: 3.0,
+                        },
+                        solver_input: TelemetrySolverInput {
+                            state: snap_st,
+                            base_progress: expert_spec.base_progress,
+                            base_quality: expert_spec.base_quality,
+                            max_cp: expert_spec.max_cp,
+                            auto_calibrated: false,
+                            splendorous_good_bonus: false,
+                        },
+                        solver_output: None,
+                    }],
+                    transitions: Vec::new(),
+                    end: Some(SessionEndEvent {
+                        ts_ms: 2_000,
+                        outcome: end_outcome,
+                        total_steps: 22,
+                        final_progress: end_prog,
+                        final_quality: end_qual,
+                        target_quality: expert_spec.target_quality,
+                        reached_target_quality: end_qual >= expert_spec.target_quality.unwrap(),
+                        final_durability: end_dur,
+                        final_cp: 120,
+                        duration_secs: 10.0,
+                        followed_top1_steps: 20,
+                        total_transition_steps: 21,
+                        condition_counts: BTreeMap::new(),
+                    }),
+                }
+            };
+
+        let pts_ok = crate::state::chart_points_from_craft_log(&make_session(
+            CraftSessionOutcome::Completed,
+            11250,
+            31520,
+            10,
+        ));
+        let last_ok = pts_ok.last().expect("replay completed point");
+        assert_eq!(last_ok.step, 22);
+        assert!((last_ok.winrate_pct - 100.0).abs() < 1e-3);
+
+        let pts_fail = crate::state::chart_points_from_craft_log(&make_session(
+            CraftSessionOutcome::Failed,
+            10900,
+            31520,
+            0,
+        ));
+        let last_fail = pts_fail.last().expect("replay broken point");
+        assert_eq!(last_fail.step, 22);
+        assert_eq!(last_fail.winrate_pct, 0.0);
+    }
+
+    #[test]
+    fn sim_sandbox_five_scene_presets_and_zero_production_pollution() {
+        use crate::sim_sandbox::SimScene;
+
+        // 1. Live (default): midgame waterway craft with real chart points, buffs, and simulated keybinds
+        let mut s = AppState::new_for_sim(SimScene::Live);
+        assert!(s.sim_mode);
+        assert_eq!(s.history_db.path(), std::path::Path::new(":memory:"));
+        assert_eq!(
+            s.history_recent.len(),
+            4,
+            "sandbox must pre-populate 4 realistic history sessions"
+        );
+        assert!(s.live.is_crafting);
+        assert_eq!(s.live.recipe_name, "损毁的水道部件");
+        assert!(
+            s.live.step >= 8,
+            "live preset should pre-roll into midgame, got step {}",
+            s.live.step
+        );
+        assert!(
+            s.live_points.len() >= 8,
+            "live preset should accumulate real chart history points"
+        );
+        assert!(!s.live.recommendations.is_empty());
+        assert!(
+            s.live.recommendations[0].keybind.is_some()
+                && !s.live.recommendations[0].missing_from_hotbar
+        );
+        assert!(s.live.terminal_outcome.is_none());
+
+        // Render sim Light & Dark and verify bottom sandbox bar renders cleanly without overflow/collapse
+        for dark in [false, true] {
+            s.config.theme_mode = if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            let (_, out) = render_audit::render_state_to_image(&mut s, 1180, 820);
+            let texts = render_audit::collect_text_shapes(&out);
+            assert!(
+                texts.iter().any(|t| t.text == "SIM 沙盒"),
+                "dark={dark}: --sim must render bottom sandbox bar"
+            );
+            assert!(
+                texts.iter().any(|t| t.text == "▶ 执行推荐"),
+                "dark={dark}: --sim must render step button"
+            );
+            for t in &texts {
+                assert!(
+                    !(t.rect.width() < 30.0 && t.rect.height() > 72.0),
+                    "dark={dark}: vertical collapse on {:?} rect={:?}",
+                    t.text,
+                    t.rect
+                );
+                assert!(
+                    t.rect.max.x <= 1182.0,
+                    "dark={dark}: right-edge overflow on {:?} rect={:?}",
+                    t.text,
+                    t.rect
+                );
+            }
+        }
+
+        // 2. Idle preset: waiting state, empty live chart
+        s.update(Message::SimSelectScene(SimScene::Idle));
+        assert!(!s.live.is_crafting);
+        assert!(s.live.recommendations.is_empty());
+        assert!(s.live_points.is_empty());
+
+        // 3. Complete preset: 100% full-quality terminal state with 100% winrate
+        s.update(Message::SimSelectScene(SimScene::Complete));
+        assert!(s.live.is_crafting);
+        assert!(s.live.recommendations.is_empty());
+        let term_ok = s
+            .live
+            .terminal_outcome
+            .expect("complete preset must set terminal_outcome");
+        assert!(term_ok.completed && term_ok.reached_goal);
+        assert!((term_ok.win_prob - 1.0).abs() < 1e-6);
+        assert!(
+            s.live_points
+                .last()
+                .is_some_and(|p| (p.winrate_pct - 100.0).abs() < 1e-3),
+            "complete preset chart must terminate at 100% winrate"
+        );
+
+        // 4. Broken preset: durability 0 terminal state with 0% winrate
+        s.update(Message::SimSelectScene(SimScene::Broken));
+        assert!(s.live.is_crafting);
+        assert_eq!(s.live.durability.current, 0);
+        let term_fail = s
+            .live
+            .terminal_outcome
+            .expect("broken preset must set terminal_outcome");
+        assert!(!term_fail.completed);
+        assert_eq!(term_fail.win_prob, 0.0);
+        assert!(
+            s.live_points.last().is_some_and(|p| p.winrate_pct == 0.0),
+            "broken preset chart must terminate at 0% winrate"
+        );
+
+        // 5. Missing-hotbar preset: Hero Top-1 removed from simulated hotbar -> warning rendered
+        s.update(Message::SimSelectScene(SimScene::MissingHotbar));
+        assert!(s.live.is_crafting);
+        let top1 = s.live.top1().expect("missing-hotbar must have Top-1 rec");
+        assert!(top1.keybind.is_none());
+        assert!(top1.missing_from_hotbar);
+        s.config.theme_mode = ThemeMode::Light;
+        let (_, out_miss) = render_audit::render_state_to_image(&mut s, 1180, 820);
+        let miss_texts = render_audit::collect_text_shapes(&out_miss);
+        assert!(miss_texts.iter().any(|t| t.text == "未在快捷栏"));
+        assert!(
+            miss_texts
+                .iter()
+                .any(|t| t.text.contains("未在当前职业快捷栏找到"))
+        );
+
+        // 6. Normal production mode MUST have zero sandbox bar pollution
+        let mut normal = AppState::audit_live_state(false, false);
+        assert!(!normal.sim_mode);
+        let (_, out_norm) = render_audit::render_state_to_image(&mut normal, 1180, 820);
+        let norm_texts = render_audit::collect_text_shapes(&out_norm);
+        assert!(
+            norm_texts
+                .iter()
+                .all(|t| t.text != "SIM 沙盒" && t.text != "▶ 执行推荐"),
+            "production mode must never render sandbox bar controls"
+        );
+    }
+
+    #[test]
+    fn sim_sandbox_step_to_terminal_writes_isolated_db_never_touches_real_config_or_db() {
+        use crate::sim_sandbox::{SimRecipeKind, SimScene};
+
+        // Sentinel config path that does NOT exist -> persist_config in --sim must NEVER create it!
+        let sentinel_cfg = std::env::temp_dir().join(format!(
+            "icexiv_craft_helper_sim_never_write_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sentinel_cfg);
+
+        // Record real default history.db metadata (if present) before sandbox runs
+        let real_db_path = telemetry::default_history_db_path();
+        let real_db_meta_before = std::fs::metadata(&real_db_path)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+
+        let mut s = AppState::new_for_sim(SimScene::Live);
+        s.config_path = sentinel_cfg.clone();
+        s.config.history_enabled = true;
+        // Enable telemetry opt-in in sandbox -> disable_network must still send 0 real HTTP requests
+        s.update(Message::SetTelemetryOptIn(true));
+        s.update(Message::SetThemeMode(ThemeMode::Dark));
+        s.update(Message::ToggleSpecialist(true));
+        s.update(Message::SetSpeedManualU(0.80));
+
+        assert!(
+            !sentinel_cfg.exists(),
+            "--sim mode must never write config.json to disk"
+        );
+        assert_eq!(
+            s.telemetry.flush_blocking().attempted,
+            0,
+            "--sim mode must completely suppress real telemetry network uploads"
+        );
+
+        let initial_sessions = s.history_stats.total_sessions;
+        assert_eq!(initial_sessions, 4);
+
+        // Start a Normal 750 craft from Step #1 and step recommended until terminal
+        s.update(Message::SimNewCraft(SimRecipeKind::Normal750));
+        assert!(s.live.is_crafting);
+        assert_eq!(s.live.step, 1);
+        assert!(!s.live.recommendations.is_empty());
+
+        let mut reached_terminal = false;
+        for _ in 0..64 {
+            if s.live.terminal_outcome.is_some() {
+                reached_terminal = true;
+                break;
+            }
+            s.update(Message::SimStepRecommended);
+        }
+        assert!(
+            reached_terminal,
+            "stepping recommended actions must reach terminal state cleanly"
+        );
+        assert_eq!(
+            s.history_stats.total_sessions,
+            initial_sessions + 1,
+            "completed sandbox craft must be persisted into isolated in-memory SQLite DB"
+        );
+        assert_eq!(
+            s.history_recent.len(),
+            5,
+            "newly finished craft must appear immediately in history replay list"
+        );
+        // Selecting the newly recorded session loads its replay curve cleanly
+        let newest_id = s.history_recent[0].id.clone();
+        s.update(Message::SelectReplaySession(newest_id));
+        assert!(
+            !s.replay_points.is_empty(),
+            "replay curve for newly finished sandbox session must be non-empty"
+        );
+
+        // Verify zero writes to disk config or real history.db
+        assert!(
+            !sentinel_cfg.exists(),
+            "--sim mode must never write config.json even after full craft"
+        );
+        let real_db_meta_after = std::fs::metadata(&real_db_path)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        assert_eq!(
+            real_db_meta_before, real_db_meta_after,
+            "--sim mode must never touch real ~/.local/share/icexiv-craft-helper/history.db"
+        );
+    }
+
+    #[test]
+    fn sim_sandbox_condition_switch_updates_state_chart_and_solver_immediately() {
+        use crate::sim_sandbox::{SIM_CONDITIONS, SimScene};
+
+        let mut s = AppState::new_for_sim(SimScene::Live);
+        assert!(s.live.is_crafting);
+        assert!(s.live.terminal_outcome.is_none());
+
+        for cond in SIM_CONDITIONS {
+            s.update(Message::SimSetCondition(cond));
+            assert_eq!(
+                s.live.condition, cond,
+                "live condition must update immediately to {cond:?}"
+            );
+            assert_eq!(
+                s.live_points.last().map(|p| p.condition),
+                Some(cond),
+                "latest chart point orb condition must sync immediately to {cond:?}"
+            );
+            assert!(
+                !s.live.recommendations.is_empty(),
+                "solver must produce live recommendations after switching to {cond:?}"
+            );
+            // Switching to Pliant (高效) must halve CP costs (or stay <= normal)
+            if cond == CraftCondition::Sturdy {
+                assert_eq!(
+                    s.sim_sandbox
+                        .as_ref()
+                        .and_then(|sb| sb.state)
+                        .map(|st| st.sturdy_streak),
+                    Some(1),
+                    "switching to Sturdy on CN 7.55 waterway must sync sturdy_streak = 1"
+                );
+            }
+        }
+
+        // Verify strategy slider & specialist toggle immediately re-solve
+        s.update(Message::ToggleSpecialist(false));
+        assert!(s.live.recommendations.iter().all(|r| !matches!(
+            r.action,
+            ExpertAction::HeartAndSoul
+                | ExpertAction::QuickInnovation
+                | ExpertAction::CarefulObservation
+        )));
+        s.update(Message::SetSpeedManualU(0.90));
+        assert!(!s.config.speed_auto);
+        assert!(!s.live.recommendations.is_empty());
+        assert!(
+            s.live
+                .effective_speed_u
+                .is_some_and(|u| (u - 0.90).abs() < 0.02),
+            "manual speed slider must immediately propagate into sandbox solve output"
+        );
+    }
+
+    #[test]
+    fn v4_ui_refinements_decoupled_override_sidebar_history_buff_row_and_condition_tooltips() {
+        use crate::chart::ChartSourceMode;
+        use crate::runtime::CharacterStatsSyncResult;
+        use crate::theme::{condition_effect_cn, condition_label_cn};
+
+        // 1. All 10 craft conditions have exact CN labels & mechanism hover descriptions
+        let all_conds = [
+            CraftCondition::Normal,
+            CraftCondition::Good,
+            CraftCondition::Excellent,
+            CraftCondition::Poor,
+            CraftCondition::Centered,
+            CraftCondition::Sturdy,
+            CraftCondition::Pliant,
+            CraftCondition::Malleable,
+            CraftCondition::Primed,
+            CraftCondition::GoodOmen,
+        ];
+        for c in all_conds {
+            assert!(!condition_label_cn(c).is_empty());
+            assert!(!condition_effect_cn(c).is_empty());
+        }
+        assert_eq!(condition_label_cn(CraftCondition::Normal), "普通");
+        assert_eq!(condition_label_cn(CraftCondition::GoodOmen), "良兆");
+        assert!(condition_effect_cn(CraftCondition::Good).contains("1.75"));
+        assert!(condition_effect_cn(CraftCondition::GoodOmen).contains("高品质"));
+
+        // 2. Manual stats override is strictly decoupled from background auto-sync
+        let mut s = AppState::audit_live_state(false, false);
+        let tmp_cfg = std::env::temp_dir().join(format!(
+            "icexiv_craft_helper_v4_override_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_cfg);
+        s.config_path = tmp_cfg.clone();
+
+        assert!(!s.is_manual_stats_override());
+        assert!(s.is_splendorous_auto_detected());
+        assert!(s.effective_profile().splendorous_good_bonus);
+
+        // Enter manual override and customize values
+        s.update(Message::EnterManualStatsOverride);
+        assert!(s.is_manual_stats_override());
+        s.update(Message::UpdateStatCraftsmanship("5700".to_string()));
+        s.update(Message::UpdateStatControl("5680".to_string()));
+        s.update(Message::UpdateStatMaxCp("772".to_string()));
+        s.update(Message::ToggleSplendorous(false));
+
+        let eff = s.effective_profile();
+        assert_eq!(eff.craftsmanship, 5700);
+        assert_eq!(eff.control, 5680);
+        assert_eq!(eff.cp, 772);
+        assert!(!eff.splendorous_good_bonus);
+
+        // Background OCR auto-sync updates the auto slot silently WITHOUT overwriting manual override!
+        s.apply_auto_synced_character_stats(
+            DoHJob::Wvr,
+            CharacterStatsSyncResult {
+                craftsmanship: 5610,
+                control: 5590,
+                max_cp: 740,
+                confidence: 0.98,
+            },
+        );
+        assert_eq!(s.config.active_profile().craftsmanship, 5610);
+        assert_eq!(s.config.active_profile().control, 5590);
+        assert_eq!(s.config.active_profile().cp, 740);
+        let eff_still = s.effective_profile();
+        assert_eq!(eff_still.craftsmanship, 5700);
+        assert_eq!(eff_still.control, 5680);
+        assert_eq!(eff_still.cp, 772);
+        assert!(!eff_still.splendorous_good_bonus);
+
+        // Reset clears manual override and immediately restores auto-synced values + auto-detected 1.75x
+        s.update(Message::ResetManualStatsOverride);
+        assert!(!s.is_manual_stats_override());
+        let eff_reset = s.effective_profile();
+        assert_eq!(eff_reset.craftsmanship, 5610);
+        assert_eq!(eff_reset.control, 5590);
+        assert_eq!(eff_reset.cp, 740);
+        assert!(eff_reset.splendorous_good_bonus);
+        let _ = std::fs::remove_file(&tmp_cfg);
+
+        // 3. Layout regression: Buff pills sit strictly on a lower row than Durability/CP,
+        //    no [实时走势|历史复盘] toggle in chart header, no 专家证 checkbox in stats bar,
+        //    and sidebar history navigation switches seamlessly between Live, Replay, and Settings.
+        let mut live_s = AppState::audit_live_state(false, false);
+        let (_, out_live) = render_audit::render_state_to_image(&mut live_s, 1180, 820);
+        let live_texts = render_audit::collect_text_shapes(&out_live);
+        assert!(live_texts.iter().any(|t| t.text == "当前实时"));
+        assert!(live_texts.iter().any(|t| t.text == "最近记录"));
+        assert!(live_texts.iter().any(|t| t.text == "修正"));
+        assert!(live_texts.iter().any(|t| t.text == "红球 1.75x (自动检出)"));
+        assert!(
+            live_texts
+                .iter()
+                .all(|t| t.text != "历史复盘" && t.text != "实时走势" && t.text != "专家证"),
+            "old chart replay toggle and duplicate 专家证 checkbox must be removed"
+        );
+        let dur_y = live_texts
+            .iter()
+            .find(|t| t.text.starts_with("耐久 "))
+            .map(|t| t.rect.min.y)
+            .expect("durability pill");
+        let buff_y = live_texts
+            .iter()
+            .find(|t| t.text.starts_with("内静"))
+            .map(|t| t.rect.min.y)
+            .expect("buff pill");
+        assert!(
+            buff_y > dur_y + 14.0,
+            "buff row (y={buff_y}) must be strictly below durability/CP row (y={dur_y})"
+        );
+
+        // Override mode renders inline edit controls & Reset button without overflow
+        let mut ov_s = AppState::audit_live_override_state(false);
+        let (_, out_ov) = render_audit::render_state_to_image(&mut ov_s, 1180, 820);
+        let ov_texts = render_audit::collect_text_shapes(&out_ov);
+        assert!(ov_texts.iter().any(|t| t.text == "手动修正"));
+        assert!(ov_texts.iter().any(|t| t.text == "重置"));
+        assert!(ov_texts.iter().any(|t| t.text == "1.75x 肝武"));
+        assert!(ov_texts.iter().all(|t| t.text != "专家证"));
+
+        // History detail view from Settings switches back to main area & renders Return button
+        let mut rep_s = AppState::audit_live_state(false, false);
+        rep_s.update(Message::Navigate(NavPage::Settings));
+        assert_eq!(rep_s.page, NavPage::Settings);
+        let first_id = rep_s.history_recent[0].id.clone();
+        rep_s.update(Message::SelectReplaySession(first_id));
+        assert_eq!(rep_s.page, NavPage::Live);
+        assert_eq!(rep_s.chart_mode, ChartSourceMode::Replay);
+        let (_, out_rep) = render_audit::render_state_to_image(&mut rep_s, 1180, 820);
+        let rep_texts = render_audit::collect_text_shapes(&out_rep);
+        assert!(rep_texts.iter().any(|t| t.text == "返回当前实时"));
+        rep_s.update(Message::SelectLiveSession);
+        assert_eq!(rep_s.chart_mode, ChartSourceMode::Live);
+    }
+
+    #[test]
+    fn ui_polish_no_duplicate_idle_card_scroll_drag_off_switches_icons_and_nonlinear_history_curves()
+     {
+        use crate::chart::{ChartPoint, compute_chart_x_positions};
+        use crate::icon_cache::{cdn_icon_url, resolve_recipe_icon_id};
+        use crate::state::chart_points_from_history_session;
+        use crate::ui::DESKTOP_SCROLL_SOURCE;
+
+        // 1. Scroll source strictly disables mouse left-click drag-to-scroll on desktop
+        const {
+            assert!(!DESKTOP_SCROLL_SOURCE.drag);
+            assert!(DESKTOP_SCROLL_SOURCE.mouse_wheel);
+            assert!(DESKTOP_SCROLL_SOURCE.scroll_bar);
+        }
+
+        // 2. Idle Live page has ZERO duplicate status/stats text inside left card
+        let mut idle = AppState::audit_live_idle_state(false);
+        let (_, out_idle) = render_audit::render_state_to_image(&mut idle, 1180, 820);
+        let idle_texts = render_audit::collect_text_shapes(&out_idle);
+        assert!(
+            idle_texts
+                .iter()
+                .all(|t| !t.text.contains("按 C 打开角色页")),
+            "duplicate crafter stats/sync prompt must be removed from idle left card"
+        );
+        let conn_count = idle_texts
+            .iter()
+            .filter(|t| t.text.contains("已连接 FF14"))
+            .count();
+        assert_eq!(
+            conn_count, 1,
+            "FF14 connection status should appear once (right hero card), not duplicated in left card"
+        );
+        // Bottom text buttons "设置" / "深色外观" / "浅色外观" replaced by top-left icon buttons
+        assert!(
+            idle_texts
+                .iter()
+                .all(|t| t.text != "设置" && t.text != "深色外观" && t.text != "浅色外观"),
+            "sidebar bottom text buttons must be replaced by header icon buttons"
+        );
+
+        // 3. Overlay toggle switch has zero horizontal width jitter between OFF and ON
+        let mut live = AppState::audit_live_state(false, false);
+        live.overlay_enabled = false;
+        let (_, out_off) = render_audit::render_state_to_image(&mut live, 1180, 820);
+        let preset_x_off = render_audit::collect_text_shapes(&out_off)
+            .into_iter()
+            .find(|t| t.text == "简洁")
+            .map(|t| t.rect.min.x)
+            .expect("preset toggle visible when overlay off");
+
+        live.overlay_enabled = true;
+        let (_, out_on) = render_audit::render_state_to_image(&mut live, 1180, 820);
+        let preset_x_on = render_audit::collect_text_shapes(&out_on)
+            .into_iter()
+            .find(|t| t.text == "简洁")
+            .map(|t| t.rect.min.x)
+            .expect("preset toggle visible when overlay on");
+        assert!(
+            (preset_x_off - preset_x_on).abs() < 0.5,
+            "overlay toggle switch must not shift neighboring controls: off={preset_x_off}, on={preset_x_on}"
+        );
+
+        // 4. Multi-step history chart curves: proportional step X mapping, food CP normalization,
+        //    and non-linear real craft progression in --sim seed history
+        let sparse_pts = vec![
+            ChartPoint {
+                step: 1,
+                progress_pct: 0.0,
+                quality_pct: 0.0,
+                winrate_pct: 80.0,
+                durability_pct: 100.0,
+                cp_pct: 100.0,
+                condition: CraftCondition::Normal,
+                action_cn: "坚信".to_string(),
+            },
+            ChartPoint {
+                step: 5,
+                progress_pct: 40.0,
+                quality_pct: 10.0,
+                winrate_pct: 85.0,
+                durability_pct: 70.0,
+                cp_pct: 82.0,
+                condition: CraftCondition::Sturdy,
+                action_cn: "高速制作".to_string(),
+            },
+            ChartPoint {
+                step: 11,
+                progress_pct: 100.0,
+                quality_pct: 100.0,
+                winrate_pct: 100.0,
+                durability_pct: 30.0,
+                cp_pct: 45.0,
+                condition: CraftCondition::Good,
+                action_cn: "模范制作".to_string(),
+            },
+        ];
+        let xs = compute_chart_x_positions(&sparse_pts, 100.0, 500.0);
+        assert_eq!(xs.len(), 3);
+        assert!((xs[0] - 100.0).abs() < 1e-3);
+        assert!((xs[1] - 300.0).abs() < 1e-3); // (5-1)/(11-1) = 0.4 -> 100 + 200
+        assert!((xs[2] - 600.0).abs() < 1e-3);
+
+        // Verify --sim top history session (`sim_seed_04`) is NOT a degenerate straight diagonal line
+        let mut sim = AppState::new_for_sim(crate::sim_sandbox::SimScene::Live);
+        let top_id = sim.history_recent[0].id.clone();
+        sim.select_replay_session(&top_id);
+        assert!(sim.replay_points.len() >= 10);
+        let diverges = sim
+            .replay_points
+            .iter()
+            .any(|pt| (pt.progress_pct - pt.quality_pct).abs() > 25.0);
+        assert!(
+            diverges,
+            "history replay progress and quality curves must diverge realistically across craft phases"
+        );
+
+        // Verify food-boosted CP (step.cp = 764 > rec.cp = 664) normalizes cleanly instead of pegging flat
+        let mut rec = sim.selected_replay_record.clone().expect("replay record");
+        rec.cp = 664;
+        rec.steps[0].cp = 764;
+        rec.steps[1].cp = 700;
+        let pts = chart_points_from_history_session(&rec);
+        assert!((pts[0].cp_pct - 100.0).abs() < 1e-2);
+        assert!(
+            pts[1].cp_pct < 95.0 && pts[1].cp_pct > 85.0,
+            "step 2 CP% should scale against max observed CP (764), got {}",
+            pts[1].cp_pct
+        );
+
+        // Verify merged crafter stats footer sits inside upper left card (above telemetry chart)
+        // and job/level is NOT duplicated in the idle card title bar
+        let idle_job_count = idle_texts
+            .iter()
+            .filter(|t| t.text.starts_with("裁衣匠 Lv."))
+            .count();
+        assert_eq!(
+            idle_job_count, 1,
+            "job/level should appear once in merged stats footer, not duplicated in idle header"
+        );
+        let idle_fix_y = idle_texts
+            .iter()
+            .find(|t| t.text == "修正")
+            .map(|t| t.rect.min.y)
+            .expect("merged 修正 button present in idle left card");
+        let idle_chart_y = idle_texts
+            .iter()
+            .find(|t| t.text == "进展 · 品质 · 胜率走势")
+            .map(|t| t.rect.min.y)
+            .expect("telemetry chart header present");
+        assert!(
+            idle_fix_y < idle_chart_y,
+            "merged crafter stats footer (y={idle_fix_y}) must be inside upper left card above chart (y={idle_chart_y})"
+        );
+
+        // 5. Real FFXIV item icon resolution & CDN URL formatting + cached icon render
+        let icon_id = resolve_recipe_icon_id(Some(38251), "损毁的水道部件")
+            .expect("waterway recipe 38251 must resolve real item icon_id");
+        assert!(icon_id > 0);
+        assert_eq!(
+            cdn_icon_url(icon_id),
+            format!("https://cdn.icexiv.top/assets/icons/{icon_id}.webp")
+        );
+        live.icon_cache.insert_decoded(
+            icon_id,
+            egui::ColorImage::filled([32, 32], egui::Color32::from_rgb(0x3B, 0x82, 0xF6)),
+        );
+        let (img_with_icon, _) = render_audit::render_state_to_image(&mut live, 1180, 820);
+        assert_eq!((img_with_icon.width(), img_with_icon.height()), (1180, 820));
+    }
+
+    #[test]
+    fn cargo_test_default_paths_are_strictly_isolated_in_temp_dir() {
+        let tmp = std::env::temp_dir();
+        let real_xdg_roots: Vec<PathBuf> = [
+            dirs::data_local_dir().map(|d| d.join("icexiv-craft-helper")),
+            dirs::config_dir().map(|d| d.join("icexiv-craft-helper")),
+            dirs::cache_dir().map(|d| d.join("icexiv-craft-helper")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        let paths: Vec<(&str, PathBuf)> = vec![
+            (
+                "telemetry::default_history_db_path",
+                telemetry::default_history_db_path(),
+            ),
+            (
+                "AppConfig::default_config_path",
+                AppConfig::default_config_path(),
+            ),
+            (
+                "icon_cache::default_icon_cache_dir",
+                crate::icon_cache::default_icon_cache_dir(),
+            ),
+            (
+                "rl_models::default_models_dir",
+                rl_models::default_models_dir().expect("isolated models dir"),
+            ),
+            (
+                "ModelManagerConfig::default().cache_dir",
+                rl_models::ModelManagerConfig::default().cache_dir,
+            ),
+            (
+                "app_updater_config().staging_root",
+                app_updater_config(false).staging_root,
+            ),
+        ];
+
+        for (label, path) in &paths {
+            assert!(
+                path.starts_with(&tmp),
+                "{label} must live under temp_dir ({}), got {}",
+                tmp.display(),
+                path.display()
+            );
+            for real in &real_xdg_roots {
+                assert!(
+                    !path.starts_with(real),
+                    "{label} must never resolve inside real user dir ({}), got {}",
+                    real.display(),
+                    path.display()
+                );
+            }
+        }
+
+        let iso = AppState::new_isolated(None);
+        assert!(iso.isolated_mode);
+        assert!(iso.config_path.starts_with(&tmp));
+        assert_eq!(iso.history_db.path(), std::path::Path::new(":memory:"));
+    }
+
+    #[test]
+    fn recent_history_records_only_after_crafting_actually_starts() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "icexiv_craft_helper_history_trigger_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create isolated temp dir");
+        let tmp_db = tmp_dir.join("history.db");
+
+        let mut state = AppState::new_isolated(None);
+        state.config.history_enabled = true;
+        state.live.monitoring = true;
+        let db = Arc::new(HistoryDb::open(&tmp_db).expect("open isolated history.db"));
+        state.history_db = Arc::clone(&db);
+        state.telemetry = telemetry::TelemetryManager::new(
+            Arc::clone(&db),
+            telemetry::TelemetryConfig {
+                opt_in: false,
+                disable_network: true,
+                ..telemetry::TelemetryConfig::default()
+            },
+        )
+        .expect("isolated telemetry manager");
+        state.refresh_history_cache();
+        assert!(state.history_recent.is_empty());
+        assert_eq!(state.history_stats.total_sessions, 0);
+
+        let mut profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+        profile.set_specialist(true);
+        let spec = damaged_waterway_component_preset(&profile);
+        let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 0);
+        let mut worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile: profile.clone(),
+            pinned_spec: Some(spec.clone()),
+            speed_preference: SpeedPreferenceMode::Auto,
+            calibration: GeometryCalibration::default(),
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 0,
+            reset_seq: 0,
+            local_api: None,
+        };
+
+        let ingest = |pl: &mut LiveCopilotPipeline,
+                      cfg: &SharedWorkerConfig,
+                      obs: SynthesisObservation,
+                      buff_empty: Option<bool>,
+                      ts_ms: u64| {
+            pl.ingest_sample(
+                "test",
+                "FFXIV",
+                obs,
+                None,
+                None,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                buff_empty,
+                ExpBarReading::default(),
+                false,
+                None,
+                cfg,
+                None,
+                ts_ms,
+                None,
+            )
+            .expect("pipeline ingest")
+        };
+
+        let obs_step1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(60, 60)),
+            progress: Some(ValuePair::new(0, 11250)),
+            quality: Some(ValuePair::new(0, 31520)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let obs_closed = SynthesisObservation {
+            window_open: false,
+            ..Default::default()
+        };
+
+        // ── Scenario 1: Open synthesis window at Step #1 without taking any action ──
+        // Multiple frames (and toggling specialist checkbox before acting) must NOT write to history.db
+        let p_open1 = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_step1.clone(),
+            Some(true),
+            1_000,
+        );
+        state.apply_runtime_sample(p_open1);
+        assert!(state.live.is_crafting);
+        assert_eq!(state.live.step, 1);
+        assert_eq!(state.history_db.storage_stats().unwrap().total_sessions, 0);
+        assert!(state.history_recent.is_empty());
+
+        // Toggling specialist UI flag while sitting idle on step #1 must still NOT trigger recording
+        worker_cfg.profile.set_specialist(false);
+        worker_cfg.solver_rev += 1;
+        let p_open2 = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_step1.clone(),
+            Some(true),
+            1_400,
+        );
+        state.apply_runtime_sample(p_open2);
+        state.refresh_history_cache();
+        assert_eq!(state.history_db.storage_stats().unwrap().total_sessions, 0);
+        assert!(state.history_recent.is_empty());
+
+        // ── Scenario 2: Close / abort synthesis window directly from Step #1 without acting ──
+        for i in 0..3 {
+            let p_close = ingest(
+                &mut pipeline,
+                &worker_cfg,
+                obs_closed.clone(),
+                None,
+                2_000 + i * 250,
+            );
+            assert!(
+                p_close.finished_session.is_none(),
+                "unstarted step #1 close must not emit finished_session"
+            );
+            assert!(
+                p_close.terminal_event.is_none(),
+                "unstarted step #1 close must not emit telemetry terminal_event"
+            );
+            state.apply_runtime_sample(p_close);
+        }
+        assert!(!state.live.is_crafting);
+        assert_eq!(state.history_db.storage_stats().unwrap().total_sessions, 0);
+        assert!(state.history_recent.is_empty());
+        assert_eq!(state.telemetry_status().pending_count, 0);
+
+        // Even opening with HQ starting quality (> 0 at step #1) and closing without acting must NOT record
+        let obs_step1_hq = SynthesisObservation {
+            quality: Some(ValuePair::new(4200, 31520)),
+            ..obs_step1.clone()
+        };
+        let p_hq1 = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_step1_hq.clone(),
+            Some(true),
+            4_000,
+        );
+        state.apply_runtime_sample(p_hq1);
+        let p_hq2 = ingest(&mut pipeline, &worker_cfg, obs_step1_hq, Some(true), 4_300);
+        state.apply_runtime_sample(p_hq2);
+        assert_eq!(state.history_db.storage_stats().unwrap().total_sessions, 0);
+        assert!(state.history_recent.is_empty());
+        for i in 0..3 {
+            let p_close = ingest(
+                &mut pipeline,
+                &worker_cfg,
+                obs_closed.clone(),
+                None,
+                4_600 + i * 250,
+            );
+            assert!(p_close.finished_session.is_none());
+            assert!(p_close.terminal_event.is_none());
+            state.apply_runtime_sample(p_close);
+        }
+        assert_eq!(state.history_db.storage_stats().unwrap().total_sessions, 0);
+        assert!(state.history_recent.is_empty());
+
+        // ── Scenario 3a: Start crafting (Step #1 -> Step #2+) and abort mid-craft ──
+        let p_a1 = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_step1.clone(),
+            Some(true),
+            6_000,
+        );
+        state.apply_runtime_sample(p_a1);
+        assert_eq!(state.history_db.storage_stats().unwrap().total_sessions, 0);
+        assert!(state.history_recent.is_empty());
+
+        // Execute first crafting action (e.g. Muscle Memory -> Step #2, progress gained, durability/CP spent)
+        let obs_step2 = SynthesisObservation {
+            window_open: true,
+            step: Some(2),
+            durability: Some(ValuePair::new(50, 60)),
+            progress: Some(ValuePair::new(2700, 11250)),
+            quality: Some(ValuePair::new(0, 31520)),
+            cp: Some(ValuePair::new(758, 764)),
+            condition: Some(CraftCondition::Malleable),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs {
+                muscle_memory: 5,
+                confidence: 0.98,
+                ..Default::default()
+            }),
+            confidence: 0.99,
+        };
+        let p_a2 = ingest(&mut pipeline, &worker_cfg, obs_step2, Some(false), 6_500);
+        state.apply_runtime_sample(p_a2);
+        assert_eq!(
+            state.history_db.storage_stats().unwrap().total_sessions,
+            1,
+            "stepping to #2 must materialize the session in history.db"
+        );
+        assert_eq!(state.history_recent.len(), 1);
+        assert_eq!(
+            state.history_recent[0].outcome,
+            telemetry::HistoryOutcome::InProgress
+        );
+        assert_eq!(state.history_recent[0].total_steps, 2);
+
+        // Close window mid-craft -> must finalize as Aborted with full [step #1, step #2] trajectory
+        for i in 0..3 {
+            let p_close = ingest(
+                &mut pipeline,
+                &worker_cfg,
+                obs_closed.clone(),
+                None,
+                7_000 + i * 250,
+            );
+            state.apply_runtime_sample(p_close);
+        }
+        assert_eq!(state.history_recent.len(), 1);
+        assert_eq!(
+            state.history_recent[0].outcome,
+            telemetry::HistoryOutcome::Aborted
+        );
+        assert_eq!(state.history_recent[0].total_steps, 2);
+        let aborted_rec = state
+            .history_db
+            .load_session(&state.history_recent[0].id)
+            .expect("load aborted session")
+            .expect("aborted session exists");
+        assert_eq!(aborted_rec.steps.len(), 2);
+        assert_eq!(aborted_rec.steps[0].step, 1);
+        assert_eq!(aborted_rec.steps[1].step, 2);
+
+        // ── Scenario 3b: Start crafting (Step #1 -> Step #2 -> Completed) ──
+        let p_c1 = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_step1.clone(),
+            Some(true),
+            10_000,
+        );
+        state.apply_runtime_sample(p_c1);
+        // Still only the 1 previous aborted session until an action is taken in the new craft
+        assert_eq!(state.history_recent.len(), 1);
+
+        let obs_c2 = SynthesisObservation {
+            window_open: true,
+            step: Some(2),
+            durability: Some(ValuePair::new(50, 60)),
+            progress: Some(ValuePair::new(2700, 11250)),
+            quality: Some(ValuePair::new(0, 31520)),
+            cp: Some(ValuePair::new(758, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs {
+                muscle_memory: 5,
+                confidence: 0.98,
+                ..Default::default()
+            }),
+            confidence: 0.99,
+        };
+        let p_c2 = ingest(&mut pipeline, &worker_cfg, obs_c2, Some(false), 10_500);
+        state.apply_runtime_sample(p_c2);
+        assert_eq!(state.history_recent.len(), 2);
+        assert_eq!(
+            state.history_recent[0].outcome,
+            telemetry::HistoryOutcome::InProgress
+        );
+
+        let obs_c_done = SynthesisObservation {
+            window_open: true,
+            step: Some(18),
+            durability: Some(ValuePair::new(15, 60)),
+            progress: Some(ValuePair::new(11250, 11250)),
+            quality: Some(ValuePair::new(31520, 31520)),
+            cp: Some(ValuePair::new(140, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let p_c_done = ingest(&mut pipeline, &worker_cfg, obs_c_done, Some(true), 12_000);
+        state.apply_runtime_sample(p_c_done);
+        assert_eq!(state.history_recent.len(), 2);
+        assert_eq!(
+            state.history_recent[0].outcome,
+            telemetry::HistoryOutcome::Completed
+        );
+        assert!(state.history_recent[0].reached_full_quality());
+        assert_eq!(state.history_recent[0].total_steps, 18);
+
+        let done_id = state.history_recent[0].id.clone();
+        let done_rec = state
+            .history_db
+            .load_session(&done_id)
+            .expect("load completed session")
+            .expect("completed session exists");
+        assert_eq!(done_rec.steps.len(), 3);
+        assert_eq!(done_rec.steps[0].step, 1);
+        assert_eq!(done_rec.steps[1].step, 2);
+        assert_eq!(done_rec.steps[2].step, 18);
+        assert_eq!(done_rec.steps[2].effective_winrate(), Some(1.0));
+
+        // Selecting replay works seamlessly for the completed session
+        state.update(Message::SelectReplaySession(done_id));
+        assert_eq!(state.replay_points.len(), 3);
+
+        // ── Scenario 3c: Same-step 0-step specialist action (QuickInnovation) on Step #1 ──
+        for i in 0..3 {
+            let p_close = ingest(
+                &mut pipeline,
+                &worker_cfg,
+                obs_closed.clone(),
+                None,
+                14_000 + i * 250,
+            );
+            state.apply_runtime_sample(p_close);
+        }
+        worker_cfg.profile.set_specialist(true);
+        worker_cfg.solver_rev += 1;
+        let p_s1 = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_step1.clone(),
+            Some(true),
+            16_000,
+        );
+        state.apply_runtime_sample(p_s1);
+        assert_eq!(state.history_recent.len(), 2);
+
+        let obs_s1_qi = SynthesisObservation {
+            observed_buffs: Some(ObservedCraftingBuffs {
+                innovation: 1,
+                confidence: 0.97,
+                ..Default::default()
+            }),
+            ..obs_step1
+        };
+        let p_s1_qi = ingest(&mut pipeline, &worker_cfg, obs_s1_qi, Some(false), 16_400);
+        state.apply_runtime_sample(p_s1_qi);
+        assert_eq!(
+            state.history_recent.len(),
+            3,
+            "same-step QuickInnovation is a real crafting action and must start recording"
+        );
+        assert_eq!(
+            state.history_recent[0].outcome,
+            telemetry::HistoryOutcome::InProgress
+        );
+
+        for i in 0..3 {
+            let p_close = ingest(
+                &mut pipeline,
+                &worker_cfg,
+                obs_closed.clone(),
+                None,
+                17_000 + i * 250,
+            );
+            state.apply_runtime_sample(p_close);
+        }
+        assert_eq!(state.history_recent.len(), 3);
+        assert_eq!(
+            state.history_recent[0].outcome,
+            telemetry::HistoryOutcome::Aborted
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    #[ignore = "requires live running FF14 window (strictly read-only headless probe)"]
+    fn live_ffxiv_readonly_worker_probe() {
+        let mut state = AppState::new(None);
+        // 1. Verify zero hardcoded fake startup data
+        assert!(!state.live.is_crafting);
+        assert!(state.live.recipe_name.is_empty());
+        assert!(state.live.recommendations.is_empty());
+
+        // 2. Verify real .DAT and real RL model auto-loaded
+        assert!(
+            state.dat_snapshot.is_some(),
+            "AppState::new must auto-load real FFXIV .DAT snapshot"
+        );
+        assert!(
+            state.dat_mapped_skill_count >= 25,
+            "expected real mapped crafting skills, got {}",
+            state.dat_mapped_skill_count
+        );
+        assert!(
+            state.model_store.current().is_some(),
+            "AppState::new must auto-load local RL model into ActiveModelStore"
+        );
+        println!(
+            "[LIVE PROBE] DAT={} ({} skills), Model={} (abi v{})",
+            state.dat_status_summary,
+            state.dat_mapped_skill_count,
+            state.active_model.id,
+            state.active_model.abi_version
+        );
+
+        // 3. Single-frame direct read-only probe
+        let snap = state.dat_snapshot.as_ref().unwrap();
+        let probe = crate::runtime::LiveCraftRuntime::probe_live_frame_once(
+            snap,
+            state.config.roi_calibration,
+            u32::from(state.active_profile().cp),
+        )
+        .expect("live probe must capture real FF14 frame");
+        assert!(probe.frame_size.0 > 640 && probe.frame_size.1 > 480);
+        assert!(
+            probe.mean_luma > 1.0,
+            "frame must contain real non-black pixels"
+        );
+        println!(
+            "[LIVE PROBE] Single-frame OK: backend={} window={}({}) dims={}x{} capture={:.1}ms luma={:.1} exp={:?} window_open={} read={:.1}ms",
+            probe.backend,
+            probe.window_native_id,
+            probe.window_class,
+            probe.frame_size.0,
+            probe.frame_size.1,
+            probe.capture_ms,
+            probe.mean_luma,
+            probe.exp_bar,
+            probe.window_open,
+            probe.read_ms
+        );
+
+        // 4. Full background worker thread -> AppState channel integration check (headless)
+        state.start_monitoring();
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && !state.live.window_connected {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            state.poll_live_updates(&ctx);
+        }
+        assert!(
+            state.live.window_connected,
+            "background worker did not report connected FF14 window: {}",
+            state.live.window_status_text
+        );
+        assert!(state.live.frame_size.is_some());
+        println!(
+            "[LIVE PROBE] Background worker OK: connected={} status='{}' is_crafting={}",
+            state.live.window_connected, state.live.window_status_text, state.live.is_crafting
+        );
+        state.stop_monitoring();
+    }
+}

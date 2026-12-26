@@ -1,0 +1,27 @@
+[package]
+name = "craft-session"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+description = "Live FFXIV crafting state tracker and icexiv-data-backed recipe database / reverse lookup"
+
+[features]
+default = ["vision"]
+vision = ["dep:vision"]
+
+[dependencies]
+craft-sim.workspace = true
+flate2.workspace = true
+icexiv-data = { git = "https://github.com/icexiv/icexiv-data", rev = "26e173331ce5c612af1585422165bad0ab55a285", default-features = false, features = ["local", "serde"] }
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+vision = { workspace = true, optional = true }
+
+[dev-dependencies]
+craft-rl.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,684 @@
+#![forbid(unsafe_code)]
+
+//! Model release registry loading, `manifest.json` generation, and strict disk/EXPV verification.
+//!
+//! Pure `ModelManifest` schema types, version/tag validation, and UTC timestamp sorting are
+//! re-exported directly from [`craft_rl::manifest`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::nn::{ExpvMetadata, ResMlp};
+
+pub use craft_rl::manifest::{
+    APP_MAX_ABI as MAX_SUPPORTED_ABI, BaseMirrors, CANONICAL_FORMAT, CompatibilityStatus,
+    DEFAULT_CN_CDN_BASE, DEFAULT_GITHUB_RELEASE_BASE, MANIFEST_SCHEMA_VERSION, MAX_MANIFEST_BYTES,
+    MAX_MODEL_BYTES, MODEL_RELEASE_TAG_PREFIX, ManifestValidationError, ModelArch, ModelBenchmarks,
+    ModelCapabilities, ModelCapability, ModelEntry as ManifestModel, ModelEntry, ModelManifest,
+    ModelUrls, compare_models_by_released_at_desc, is_safe_token, is_valid_sha256,
+    model_version_from_release_tag, parse_rfc3339_utc, release_tag_from_model_version,
+    validate_model_release_tag, validate_model_version,
+};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegistryConfig {
+    pub schema_version: u32,
+    pub release_tag: String,
+    pub generated_at: String,
+    #[serde(default = "BaseMirrors::default_mirrors")]
+    pub base_mirrors: BaseMirrors,
+    pub models: Vec<RegistryModelEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegistryModelEntry {
+    pub id: String,
+    pub version: String,
+    pub display_name: String,
+    pub summary: String,
+    pub released_at: String,
+    pub source_path: String,
+    pub published_filename: String,
+    pub capabilities: Vec<String>,
+    pub min_app_version: String,
+    pub benchmarks: ModelBenchmarks,
+    #[serde(default)]
+    pub deprecated: bool,
+    #[serde(default)]
+    pub default: bool,
+}
+
+/// Compute lowercase 64-character SHA-256 hex digest.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn format_fnv1a_64(checksum: u64) -> String {
+    format!("{checksum:016x}")
+}
+
+fn validate_https_url(label: &str, url: &str) -> Result<(), String> {
+    if !url.starts_with("https://")
+        || url.len() <= "https://".len()
+        || url.contains(char::is_whitespace)
+    {
+        return Err(format!("{label} must be a valid https:// URL, got {url:?}"));
+    }
+    Ok(())
+}
+
+fn require_mirror_urls(mirrors: &BaseMirrors) -> Result<(&str, &str), String> {
+    let cn_cdn = mirrors
+        .cn_cdn
+        .as_deref()
+        .ok_or_else(|| "base_mirrors.cn_cdn is required".to_string())?;
+    let github_release = mirrors
+        .github_release
+        .as_deref()
+        .ok_or_else(|| "base_mirrors.github_release is required".to_string())?;
+    validate_https_url("base_mirrors.cn_cdn", cn_cdn)?;
+    validate_https_url("base_mirrors.github_release", github_release)?;
+    Ok((cn_cdn, github_release))
+}
+
+fn validate_filename(filename: &str) -> Result<(), String> {
+    if filename.is_empty()
+        || !filename.ends_with(".bin")
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+    {
+        return Err(format!(
+            "invalid published filename {filename:?}: must be a flat *.bin basename"
+        ));
+    }
+    Ok(())
+}
+
+pub fn build_model_urls(
+    mirrors: &BaseMirrors,
+    release_tag: &str,
+    filename: &str,
+) -> Result<ModelUrls, String> {
+    let (cn_cdn, github_release) = require_mirror_urls(mirrors)?;
+    validate_model_release_tag(release_tag)?;
+    validate_filename(filename)?;
+    let cn_cdn_base = cn_cdn.trim_end_matches('/');
+    let gh_base = github_release.trim_end_matches('/');
+    Ok(ModelUrls {
+        cn_cdn: Some(format!("{cn_cdn_base}/{release_tag}/{filename}")),
+        github_release: Some(format!("{gh_base}/{release_tag}/{filename}")),
+    })
+}
+
+/// Strictly validate declared capabilities against parsed `EXPV` binary header dimensions and ABI.
+pub fn validate_capabilities_against_binary(
+    model_id: &str,
+    capabilities: &[String],
+    meta: &ExpvMetadata,
+) -> Result<(), String> {
+    if capabilities.is_empty() {
+        return Err(format!(
+            "model {model_id:?}: capabilities list must not be empty"
+        ));
+    }
+    if meta.abi_version == 0 || meta.abi_version > MAX_SUPPORTED_ABI {
+        return Err(format!(
+            "model {model_id:?}: unsupported EXPV abi_version {} (supported 1..={MAX_SUPPORTED_ABI})",
+            meta.abi_version
+        ));
+    }
+
+    let mut seen = BTreeSet::new();
+    for cap in capabilities {
+        if !seen.insert(cap.as_str()) {
+            return Err(format!("model {model_id:?}: duplicate capability {cap:?}"));
+        }
+        match cap.as_str() {
+            "expert_puct" => {
+                if meta.abi_version < 1
+                    || meta.feature_dim < 56
+                    || meta.num_actions < 34
+                    || meta.num_value_heads < 3
+                {
+                    return Err(format!(
+                        "model {model_id:?}: capability 'expert_puct' incompatible with binary (abi={}, f={}, a={}, vh={})",
+                        meta.abi_version, meta.feature_dim, meta.num_actions, meta.num_value_heads
+                    ));
+                }
+            }
+            "unified_utility" => {
+                if meta.abi_version < 2 || meta.feature_dim < 60 {
+                    return Err(format!(
+                        "model {model_id:?}: capability 'unified_utility' requires EXPV abi_version >= 2 and feature_dim >= 60, but binary has abi_version={} feature_dim={}",
+                        meta.abi_version, meta.feature_dim
+                    ));
+                }
+            }
+            "splendorous_175" => {
+                if meta.abi_version < 3 || meta.feature_dim < 62 {
+                    return Err(format!(
+                        "model {model_id:?}: capability 'splendorous_175' requires EXPV abi_version >= 3 and feature_dim >= 62, but binary has abi_version={} feature_dim={}",
+                        meta.abi_version, meta.feature_dim
+                    ));
+                }
+            }
+            "cosmic_steady_hand" => {
+                if meta.abi_version < 4 || meta.feature_dim < 63 || meta.num_actions < 35 {
+                    return Err(format!(
+                        "model {model_id:?}: capability 'cosmic_steady_hand' requires EXPV abi_version >= 4, feature_dim >= 63, action_dim >= 35, but binary has abi_version={} feature_dim={} action_dim={}",
+                        meta.abi_version, meta.feature_dim, meta.num_actions
+                    ));
+                }
+            }
+            "step_penalty_slider" | "expected_steps" | "auto_speed_mode" => {
+                if meta.abi_version < 5 || meta.feature_dim < 64 || meta.num_value_heads < 4 {
+                    return Err(format!(
+                        "model {model_id:?}: capability '{cap}' requires EXPV abi_version >= 5, feature_dim >= 64, value_heads >= 4, but binary has abi_version={} feature_dim={} value_heads={}",
+                        meta.abi_version, meta.feature_dim, meta.num_value_heads
+                    ));
+                }
+            }
+            unknown => {
+                return Err(format!(
+                    "model {model_id:?}: unknown capability {unknown:?} in registry"
+                ));
+            }
+        }
+    }
+
+    if !seen.contains("expert_puct") {
+        return Err(format!(
+            "model {model_id:?}: base capability 'expert_puct' is required"
+        ));
+    }
+
+    Ok(())
+}
+
+pub fn load_registry(path: &Path) -> Result<RegistryConfig, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read registry {}: {e}", path.display()))?;
+    toml::from_str::<RegistryConfig>(&raw)
+        .map_err(|e| format!("failed to parse registry {}: {e}", path.display()))
+}
+
+pub fn generate_manifest(
+    registry: &RegistryConfig,
+    repo_root: &Path,
+    release_tag_override: Option<&str>,
+) -> Result<ModelManifest, String> {
+    if registry.schema_version != MANIFEST_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported registry schema_version {}, expected {MANIFEST_SCHEMA_VERSION}",
+            registry.schema_version
+        ));
+    }
+    require_mirror_urls(&registry.base_mirrors)?;
+    if registry.models.is_empty() {
+        return Err("registry contains no models".to_string());
+    }
+
+    let release_tag = release_tag_override.unwrap_or(&registry.release_tag);
+    validate_model_release_tag(release_tag)?;
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_filenames = BTreeSet::new();
+    let mut default_ids = Vec::new();
+    let mut models = Vec::with_capacity(registry.models.len());
+
+    for entry in &registry.models {
+        if entry.id.trim().is_empty() {
+            return Err("registry contains a model with an empty id".to_string());
+        }
+        if !seen_ids.insert(entry.id.as_str()) {
+            return Err(format!("duplicate model id {:?} in registry", entry.id));
+        }
+        validate_model_version(&entry.version)?;
+        validate_filename(&entry.published_filename)?;
+        if !seen_filenames.insert(entry.published_filename.as_str()) {
+            return Err(format!(
+                "duplicate published_filename {:?} in registry",
+                entry.published_filename
+            ));
+        }
+        if entry.default {
+            if entry.deprecated {
+                return Err(format!(
+                    "default model {:?} must not be marked deprecated",
+                    entry.id
+                ));
+            }
+            default_ids.push(entry.id.clone());
+        }
+
+        let bin_path = resolve_repo_path(repo_root, &entry.source_path);
+        let bytes = fs::read(&bin_path).map_err(|e| {
+            format!(
+                "failed to read weights for {:?} at {}: {e}",
+                entry.id,
+                bin_path.display()
+            )
+        })?;
+        let meta = ResMlp::inspect_bytes(&bytes).map_err(|e| {
+            format!(
+                "EXPV validation failed for {:?} ({}): {e}",
+                entry.id,
+                bin_path.display()
+            )
+        })?;
+        validate_capabilities_against_binary(&entry.id, &entry.capabilities, &meta)?;
+
+        let sha256 = sha256_hex(&bytes);
+        let urls = build_model_urls(
+            &registry.base_mirrors,
+            release_tag,
+            &entry.published_filename,
+        )?;
+        let capabilities = ModelCapabilities::new(
+            entry
+                .capabilities
+                .iter()
+                .map(|s| ModelCapability::from(s.as_str())),
+        );
+
+        models.push(ModelEntry {
+            id: entry.id.clone(),
+            version: entry.version.clone(),
+            display_name: entry.display_name.clone(),
+            summary: entry.summary.clone(),
+            released_at: entry.released_at.clone(),
+            abi_version: meta.abi_version,
+            format: CANONICAL_FORMAT.to_string(),
+            arch: ModelArch::from(&meta),
+            capabilities,
+            sha256,
+            fnv1a_64: Some(format_fnv1a_64(meta.fnv1a_64)),
+            size_bytes: meta.size_bytes,
+            filename: entry.published_filename.clone(),
+            urls,
+            benchmarks: entry.benchmarks.clone(),
+            min_app_version: entry.min_app_version.clone(),
+            deprecated: entry.deprecated,
+        });
+    }
+
+    if default_ids.len() != 1 {
+        return Err(format!(
+            "registry must designate exactly one default model, found {}",
+            default_ids.len()
+        ));
+    }
+
+    let manifest = ModelManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        generated_at: registry.generated_at.clone(),
+        base_mirrors: registry.base_mirrors.clone(),
+        default_model_id: default_ids.remove(0),
+        models,
+    };
+
+    let serialized = serialize_manifest(&manifest)?;
+    if serialized.len() > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "generated manifest is {} bytes, exceeding the {} byte contract limit",
+            serialized.len(),
+            MAX_MANIFEST_BYTES
+        ));
+    }
+    Ok(manifest)
+}
+
+pub fn serialize_manifest(manifest: &ModelManifest) -> Result<String, String> {
+    let mut json = serde_json::to_string_pretty(manifest)
+        .map_err(|e| format!("failed to serialize manifest JSON: {e}"))?;
+    json.push('\n');
+    Ok(json)
+}
+
+pub fn write_manifest(manifest: &ModelManifest, output_path: &Path) -> Result<(), String> {
+    let json = serialize_manifest(manifest)?;
+    if json.len() > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "manifest size {} exceeds limit {}",
+            json.len(),
+            MAX_MANIFEST_BYTES
+        ));
+    }
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+    }
+    let tmp = output_path.with_extension("json.tmp");
+    fs::write(&tmp, json.as_bytes())
+        .map_err(|e| format!("failed to write temporary manifest {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, output_path).map_err(|e| {
+        format!(
+            "failed to atomically replace {}: {e}",
+            output_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Strictly verify an existing `manifest.json` against the schema, registry metadata,
+/// and the actual `.bin` checkpoints on disk (EXPV header, FNV-1a 64, SHA-256, exact size,
+/// capability/ABI rules, and mirror URLs).
+pub fn verify_manifest_file(
+    manifest_path: &Path,
+    registry: &RegistryConfig,
+    repo_root: &Path,
+    weights_dir_override: Option<&Path>,
+) -> Result<ModelManifest, String> {
+    verify_manifest_file_with_options(
+        manifest_path,
+        registry,
+        repo_root,
+        weights_dir_override,
+        true,
+    )
+}
+
+pub fn verify_manifest_file_with_options(
+    manifest_path: &Path,
+    registry: &RegistryConfig,
+    repo_root: &Path,
+    weights_dir_override: Option<&Path>,
+    verify_weights: bool,
+) -> Result<ModelManifest, String> {
+    let raw = fs::read(manifest_path)
+        .map_err(|e| format!("failed to read manifest {}: {e}", manifest_path.display()))?;
+    if raw.len() > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "manifest {} is {} bytes, exceeding {} byte limit",
+            manifest_path.display(),
+            raw.len(),
+            MAX_MANIFEST_BYTES
+        ));
+    }
+    let manifest: ModelManifest = serde_json::from_slice(&raw).map_err(|e| {
+        format!(
+            "failed to parse manifest JSON {}: {e}",
+            manifest_path.display()
+        )
+    })?;
+
+    verify_manifest_struct_with_options(
+        &manifest,
+        registry,
+        repo_root,
+        weights_dir_override,
+        verify_weights,
+    )?;
+    Ok(manifest)
+}
+
+pub fn verify_manifest_struct(
+    manifest: &ModelManifest,
+    registry: &RegistryConfig,
+    repo_root: &Path,
+    weights_dir_override: Option<&Path>,
+) -> Result<(), String> {
+    verify_manifest_struct_with_options(manifest, registry, repo_root, weights_dir_override, true)
+}
+
+pub fn verify_manifest_struct_with_options(
+    manifest: &ModelManifest,
+    registry: &RegistryConfig,
+    repo_root: &Path,
+    weights_dir_override: Option<&Path>,
+    verify_weights: bool,
+) -> Result<(), String> {
+    if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
+        return Err(format!(
+            "manifest schema_version mismatch: got {}, expected {MANIFEST_SCHEMA_VERSION}",
+            manifest.schema_version
+        ));
+    }
+    let (base_cn_cdn, base_gh_release) = require_mirror_urls(&manifest.base_mirrors)?;
+    if manifest.base_mirrors != registry.base_mirrors {
+        return Err("manifest base_mirrors do not match registry base_mirrors".to_string());
+    }
+    if manifest.models.is_empty() {
+        return Err("manifest contains no models".to_string());
+    }
+    validate_model_release_tag(&registry.release_tag)?;
+
+    let mut manifest_by_id = BTreeMap::new();
+    let mut seen_filenames = BTreeSet::new();
+    for m in &manifest.models {
+        if manifest_by_id.insert(m.id.as_str(), m).is_some() {
+            return Err(format!("duplicate model id {:?} in manifest", m.id));
+        }
+        validate_filename(&m.filename)?;
+        if !seen_filenames.insert(m.filename.as_str()) {
+            return Err(format!("duplicate filename {:?} in manifest", m.filename));
+        }
+    }
+
+    let Some(default_model) = manifest_by_id.get(manifest.default_model_id.as_str()) else {
+        return Err(format!(
+            "default_model_id {:?} does not exist in manifest models",
+            manifest.default_model_id
+        ));
+    };
+    if default_model.deprecated {
+        return Err(format!(
+            "default_model_id {:?} is marked deprecated",
+            manifest.default_model_id
+        ));
+    }
+
+    if manifest.models.len() != registry.models.len() {
+        return Err(format!(
+            "manifest model count ({}) does not match registry count ({})",
+            manifest.models.len(),
+            registry.models.len()
+        ));
+    }
+
+    let mut expected_default = None;
+    for reg in &registry.models {
+        if reg.default && expected_default.replace(reg.id.as_str()).is_some() {
+            return Err("registry designates more than one default model".to_string());
+        }
+        let Some(entry) = manifest_by_id.get(reg.id.as_str()) else {
+            return Err(format!("registry model {:?} missing from manifest", reg.id));
+        };
+
+        if entry.format != CANONICAL_FORMAT {
+            return Err(format!(
+                "model {:?}: unexpected format {:?}, expected {:?}",
+                entry.id, entry.format, CANONICAL_FORMAT
+            ));
+        }
+        validate_model_version(&entry.version)?;
+        if entry.version != reg.version {
+            return Err(format!(
+                "model {:?}: version mismatch (manifest {:?} vs registry {:?})",
+                entry.id, entry.version, reg.version
+            ));
+        }
+        if entry.filename != reg.published_filename {
+            return Err(format!(
+                "model {:?}: filename mismatch (manifest {:?} vs registry {:?})",
+                entry.id, entry.filename, reg.published_filename
+            ));
+        }
+        let reg_caps = ModelCapabilities::new(
+            reg.capabilities
+                .iter()
+                .map(|s| ModelCapability::from(s.as_str())),
+        );
+        if entry.capabilities != reg_caps {
+            return Err(format!(
+                "model {:?}: capabilities mismatch between manifest and registry",
+                entry.id
+            ));
+        }
+        if entry.min_app_version != reg.min_app_version {
+            return Err(format!(
+                "model {:?}: min_app_version mismatch (manifest {:?} vs registry {:?})",
+                entry.id, entry.min_app_version, reg.min_app_version
+            ));
+        }
+        if entry.deprecated != reg.deprecated {
+            return Err(format!(
+                "model {:?}: deprecated flag mismatch (manifest {} vs registry {})",
+                entry.id, entry.deprecated, reg.deprecated
+            ));
+        }
+
+        if !is_valid_sha256(&entry.sha256) {
+            return Err(format!(
+                "model {:?}: invalid sha256 {:?}",
+                entry.id, entry.sha256
+            ));
+        }
+        if entry.size_bytes == 0 || entry.size_bytes > MAX_MODEL_BYTES {
+            return Err(format!(
+                "model {:?}: invalid size_bytes {}",
+                entry.id, entry.size_bytes
+            ));
+        }
+
+        if verify_weights {
+            let bin_path = match weights_dir_override {
+                Some(dir) => dir.join(&entry.filename),
+                None => resolve_repo_path(repo_root, &reg.source_path),
+            };
+            let bytes = fs::read(&bin_path).map_err(|e| {
+                format!(
+                    "model {:?}: failed to read weights at {}: {e}",
+                    entry.id,
+                    bin_path.display()
+                )
+            })?;
+            let meta = ResMlp::inspect_bytes(&bytes).map_err(|e| {
+                format!(
+                    "model {:?}: EXPV validation failed for {}: {e}",
+                    entry.id,
+                    bin_path.display()
+                )
+            })?;
+            let entry_cap_strings: Vec<String> = entry
+                .capabilities
+                .iter()
+                .map(|c| c.as_str().to_string())
+                .collect();
+            validate_capabilities_against_binary(&entry.id, &entry_cap_strings, &meta)?;
+
+            if entry.abi_version != meta.abi_version {
+                return Err(format!(
+                    "model {:?}: abi_version mismatch (manifest {} vs binary {})",
+                    entry.id, entry.abi_version, meta.abi_version
+                ));
+            }
+            let actual_arch = ModelArch::from(&meta);
+            if entry.arch != actual_arch {
+                return Err(format!(
+                    "model {:?}: arch mismatch (manifest {:?} vs binary {:?})",
+                    entry.id, entry.arch, actual_arch
+                ));
+            }
+            if entry.size_bytes != meta.size_bytes {
+                return Err(format!(
+                    "model {:?}: size_bytes mismatch (manifest {} vs binary {})",
+                    entry.id, entry.size_bytes, meta.size_bytes
+                ));
+            }
+            let actual_fnv = format_fnv1a_64(meta.fnv1a_64);
+            if entry.fnv1a_64.as_deref() != Some(actual_fnv.as_str()) {
+                return Err(format!(
+                    "model {:?}: fnv1a_64 mismatch (manifest {:?} vs binary {})",
+                    entry.id, entry.fnv1a_64, actual_fnv
+                ));
+            }
+            let actual_sha = sha256_hex(&bytes);
+            if entry.sha256 != actual_sha {
+                return Err(format!(
+                    "model {:?}: sha256 mismatch (manifest {} vs binary {})",
+                    entry.id, entry.sha256, actual_sha
+                ));
+            }
+        }
+
+        let cn_url = entry
+            .urls
+            .cn_cdn
+            .as_deref()
+            .ok_or_else(|| format!("model {:?}: urls.cn_cdn is required", entry.id))?;
+        let gh_url = entry
+            .urls
+            .github_release
+            .as_deref()
+            .ok_or_else(|| format!("model {:?}: urls.github_release is required", entry.id))?;
+        validate_https_url("urls.cn_cdn", cn_url)?;
+        validate_https_url("urls.github_release", gh_url)?;
+
+        let cn_prefix = format!("{}/", base_cn_cdn.trim_end_matches('/'));
+        let gh_prefix = format!("{}/", base_gh_release.trim_end_matches('/'));
+        let expected_suffix = format!("/{}", entry.filename);
+        let Some(cn_rel) = cn_url.strip_prefix(&cn_prefix) else {
+            return Err(format!(
+                "model {:?}: urls.cn_cdn {:?} does not match base_mirrors.cn_cdn",
+                entry.id, cn_url
+            ));
+        };
+        let Some(gh_rel) = gh_url.strip_prefix(&gh_prefix) else {
+            return Err(format!(
+                "model {:?}: urls.github_release {:?} does not match base_mirrors.github_release",
+                entry.id, gh_url
+            ));
+        };
+        if !cn_rel.ends_with(&expected_suffix)
+            || !gh_rel.ends_with(&expected_suffix)
+            || cn_rel != gh_rel
+            || cn_rel.matches('/').count() != 1
+        {
+            return Err(format!(
+                "model {:?}: urls.cn_cdn ({:?}) and urls.github_release ({:?}) must share an exact 1:1 <tag>/{} path",
+                entry.id, cn_url, gh_url, entry.filename
+            ));
+        }
+        let url_tag = cn_rel.split('/').next().unwrap_or("");
+        let tag_version = model_version_from_release_tag(url_tag)?;
+        let tag_base = tag_version.split('-').next().unwrap_or("");
+        let entry_base = entry.version.split('-').next().unwrap_or("");
+        if tag_base != entry_base {
+            return Err(format!(
+                "model {:?}: release URL tag {:?} (version {:?}) conflicts with manifest version {:?}",
+                entry.id, url_tag, tag_version, entry.version
+            ));
+        }
+    }
+
+    if expected_default != Some(manifest.default_model_id.as_str()) {
+        return Err(format!(
+            "manifest default_model_id {:?} does not match registry default {:?}",
+            manifest.default_model_id, expected_default
+        ));
+    }
+
+    Ok(())
+}
+
+fn resolve_repo_path(repo_root: &Path, relative_or_abs: &str) -> PathBuf {
+    let p = Path::new(relative_or_abs);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        repo_root.join(p)
+    }
+}

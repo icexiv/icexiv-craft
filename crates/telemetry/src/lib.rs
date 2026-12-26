@@ -1,0 +1,39 @@
+#![forbid(unsafe_code)]
+
+//! Unified local SQLite crafting history store (`history.db`, WAL mode),
+//! offline JSONL session replay/comparison, and opt-in zero-PII incremental anonymous telemetry uploader.
+
+pub mod client;
+pub mod history;
+pub mod replay;
+pub mod schema;
+
+pub use client::{
+    DEFAULT_HTTP_TIMEOUT_SECS, DEFAULT_TELEMETRY_ENDPOINT, DEFAULT_UPLOAD_BATCH_SIZE, FlushStats,
+    TELEMETRY_URL_ENV_VAR, TelemetryClientStatus, TelemetryConfig, TelemetryError,
+    TelemetryManager, resolve_telemetry_endpoint,
+};
+pub use history::{
+    DEFAULT_HISTORY_MAX_MB, HISTORY_DB_ENV_VAR, HistoryDb, HistoryError, HistoryExportRecordV1,
+    HistoryOutcome, HistoryProgressUpdate, HistorySessionRecord, HistorySessionSummary,
+    HistoryStep, HistoryStorageStats, HistoryTopAction, MIN_UPLOAD_STEPS, NewHistorySession,
+    RetentionPolicy, RetentionStats, compress_trace, decompress_trace, default_history_db_path,
+    generate_session_id, resolve_history_db_path, unix_now_secs,
+};
+pub use replay::{
+    CraftLogCorpusSummary, CraftLogError, CraftLogEvent, CraftLogRecord, CraftLogSession,
+    ReplayComparisonReport, ReplayStepComparison, ResidualSummary, SessionEndEvent,
+    SessionStartEvent, StepSnapshotEvent, StepTransitionEvent, TELEMETRY_SCHEMA_VERSION,
+    TelemetryCrafterStats, TelemetryObservation, TelemetryRecipeMeta, TelemetryRecommendation,
+    TelemetrySolverInput, TelemetrySolverOutput, TelemetryTextMatchDiag, TransitionResidual,
+    condition_key, parse_craft_log_str, read_craft_log, replay_and_compare, summarize_craft_logs,
+    unix_timestamp_ms,
+};
+pub use schema::{
+    CraftTelemetryBatchV1, CraftTelemetryReportV1, FORBIDDEN_PII_KEYS, MIN_TELEMETRY_STEPS,
+    TELEMETRY_REPORT_SCHEMA_VERSION, TelemetryCrafterInfo, TelemetryModelInfo, TelemetryOutcome,
+    TelemetryOutcomeStatus, TelemetryRecipeInfo, TelemetryReportInput, TelemetrySolverInfo,
+    TelemetrySolverMode, TelemetrySolverStrategy, TelemetryStep, current_platform_slug,
+    decode_buffs_mask, encode_buffs_mask, sample_default_report_preview_json,
+    sample_report_preview_json, validate_zero_pii_json,
+};

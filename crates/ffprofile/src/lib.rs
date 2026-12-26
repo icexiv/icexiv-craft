@@ -1,0 +1,26 @@
+#![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
+
+//! Cross-platform FFXIV profile utilities:
+//! - Installation and `FFXIV_CHR*` character directory locator ([`FfxivDataLocator`])
+//! - Read-only `.DAT` / `FFXIV.cfg` snapshot loader ([`FfxivProfileSnapshot`])
+//! - `ADDON.DAT` + `FFXIV.cfg` UI geometry projector ([`AddonGeometryProjector`])
+
+pub mod geometry;
+pub mod locator;
+pub mod profile;
+
+pub use geometry::{AddonGeometryProjector, GeometryCalibration, PixelRect};
+pub use icexiv_data::dat::{HotbarCommandType, Shortcut};
+#[cfg(target_os = "linux")]
+pub use locator::LinuxDataLocator;
+#[cfg(target_os = "macos")]
+pub use locator::MacosDataLocator;
+#[cfg(target_os = "windows")]
+pub use locator::WindowsDataLocator;
+pub use locator::{
+    CharacterDir, EorzeaConfigSnippet, FfxivDataLocator, LocatedPath, LocationSource,
+    default_data_locator, discover_characters, find_ffxiv_config_in_wine_prefix,
+    is_valid_config_dir, parse_eorzea_config, parse_steam_libraryfolders_vdf,
+    parse_xivlauncher_game_path,
+};
+pub use profile::{DatFile, FfxivProfileSnapshot, FileTimestamps, ProfileLoadError, ProfileResult};

@@ -1,0 +1,20 @@
+[package]
+name = "icexiv-craft-docs"
+
+[dependencies]
+katex = { git = "https://github.com/AzurIce/notist-components" }
+mermaid = { git = "https://github.com/AzurIce/notist-components" }
+pele = { git = "https://github.com/AzurIce/notist-components" }
+typst = { git = "https://github.com/AzurIce/notist-components" }
+
+[site]
+title = "icexiv-craft 文档"
+content = "."
+output = "dist"
+theme = "builtins.book"
+directory_urls = true
+copy_content_assets = false
+exclude = ["dist/**", ".notist/**", "notist-output/**"]
+
+[site.extensions.builtins.book]
+select = true

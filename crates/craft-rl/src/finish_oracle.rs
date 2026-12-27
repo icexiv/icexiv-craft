@@ -23,6 +23,7 @@ pub const FINISH_CACHE_SLOTS: usize = 8192;
 const FINISH_CACHE_MASK: usize = FINISH_CACHE_SLOTS - 1;
 const FINISH_CACHE_GEN_MASK: u16 = 0x0FFF; // 12-bit generation (1..=4095) folded into key[52..64]
 const FINISH_CACHE_GEN_SHIFT: u32 = 52;
+#[cfg(test)]
 const FINISH_CACHE_K52_MASK: u64 = (1u64 << FINISH_CACHE_GEN_SHIFT) - 1;
 const FINISH_CACHE_OK_REM_MASK: u32 = 0x03FF_FFFF; // 26-bit prog_rem (up to 67M)
 const FINISH_CACHE_ACTION_SHIFT: u32 = 26;
@@ -366,7 +367,6 @@ impl ProgressFinishOracle {
             | (hs << 38)
             | (step1 << 40)
             | (is_good << 41)
-<<<<<<< HEAD
             | (sr << 42);
         let k52 = k49 | (fa << 49);
         k52 | ((u64::from(generation) & u64::from(FINISH_CACHE_GEN_MASK)) << FINISH_CACHE_GEN_SHIFT)

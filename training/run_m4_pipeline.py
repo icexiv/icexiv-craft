@@ -335,21 +335,42 @@ def estimate_peak_disk_bytes(cfg: M4Config) -> int:
     return int(peak_shards + peak_trajs + ckpt_overhead)
 
 
+def _dir_size_bytes(root: Path) -> int:
+    """Return total bytes of regular files already stored under `root` (0 if absent)."""
+    if not root.exists():
+        return 0
+    total = 0
+    for p in root.rglob("*"):
+        try:
+            if p.is_file() and not p.is_symlink():
+                total += p.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
 def check_disk_space(run_dir: Path, cfg: M4Config) -> Tuple[int, int]:
-    """Verify sufficient free disk space on `run_dir`'s mount; return `(free_bytes, est_bytes)`."""
+    """Verify sufficient free disk space on `run_dir`'s mount, crediting existing `run_dir` bytes.
+
+    Returns `(free_bytes, net_needed_bytes)` where `net_needed_bytes = max(0, est_peak - existing)`.
+    """
     probe = run_dir
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
     free_bytes = int(shutil.disk_usage(probe).free)
     est_bytes = estimate_peak_disk_bytes(cfg)
-    if free_bytes < est_bytes:
+    existing_bytes = _dir_size_bytes(run_dir)
+    net_needed = max(0, est_bytes - existing_bytes)
+    if free_bytes < net_needed:
         raise RuntimeError(
             f"insufficient free disk space at {probe}: "
             f"{free_bytes / (1024**3):.2f} GiB available < "
-            f"{est_bytes / (1024**3):.2f} GiB estimated peak for preset={cfg.preset}. "
+            f"{net_needed / (1024**3):.2f} GiB net needed "
+            f"(est_peak={est_bytes / (1024**3):.2f} GiB, "
+            f"existing={existing_bytes / (1024**3):.2f} GiB) for preset={cfg.preset}. "
             f"Pass --run-dir on a larger mount or reduce --replay-window / --episodes-per-round."
         )
-    return free_bytes, est_bytes
+    return free_bytes, net_needed
 
 
 def prune_expired_round_artifacts(
@@ -695,14 +716,6 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
             "build with `cargo build --release -p icexiv-craft-rl`"
         )
 
-    free_bytes, est_bytes = check_disk_space(run_dir, cfg)
-    print(
-        f"[M4 Preflight] run_dir={run_dir} | free={free_bytes / (1024**3):.2f} GiB | "
-        f"est_peak={est_bytes / (1024**3):.2f} GiB | auto_prune={not cfg.keep_all_shards}",
-        flush=True,
-    )
-
-    run_dir.mkdir(parents=True, exist_ok=True)
     state_path = run_dir / "pipeline_state.json"
     metrics_jsonl = run_dir / "pipeline_metrics.jsonl"
     state = _load_state(state_path) if cfg.resume else {
@@ -717,6 +730,17 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
     if cfg.resume and state.get("final_done") and summary_path.exists():
         print(f"[M4 Resume] Pipeline already complete -> {summary_path}", flush=True)
         return json.loads(summary_path.read_text(encoding="utf-8"))
+
+    free_bytes, net_needed = check_disk_space(run_dir, cfg)
+    est_bytes = estimate_peak_disk_bytes(cfg)
+    print(
+        f"[M4 Preflight] run_dir={run_dir} | free={free_bytes / (1024**3):.2f} GiB | "
+        f"net_needed={net_needed / (1024**3):.2f} GiB (est_peak={est_bytes / (1024**3):.2f} GiB) | "
+        f"auto_prune={not cfg.keep_all_shards}",
+        flush=True,
+    )
+
+    run_dir.mkdir(parents=True, exist_ok=True)
 
     if not cfg.resume and metrics_jsonl.exists():
         metrics_jsonl.unlink()

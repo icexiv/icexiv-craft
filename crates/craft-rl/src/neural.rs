@@ -4,6 +4,9 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
+use crate::features_v1::{CraftStateExtView, StaticFeatureContextV1};
+use crate::icxv::ICXV_MAGIC;
+use crate::model_v1::{IcxvModel, SIM_ACTION_COUNT};
 use crate::simd_ops::{
     layer_norm_add_infer_simd, layer_norm_silu_infer_simd, linear_forward_vec,
     linear_forward_vec_aligned, sigmoid_scalar,
@@ -1558,20 +1561,157 @@ pub struct NeuralEvalOutput {
     pub priors: Vec<(ExpertAction, f32)>,
 }
 
-/// 实现 `PolicyValueEvaluator` 的纯 Rust 策略-价值神经网络评估器
+/// 统一两代神经网络权重枚举：兼容旧版 `EXPV v1..v5` 与新版 `ICXV abi=1`
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum RlModel {
+    Expv(ResMlpModel),
+    Icxv(IcxvModel),
+}
+
+impl RlModel {
+    /// 按文件前 4 字节魔数（`b"ICXV"` vs `b"EXPV"`）自动加载对应代模型
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 4 {
+            return Err("权重文件过短（不足 4 字节魔数）".to_string());
+        }
+        if bytes[..4] == ICXV_MAGIC {
+            IcxvModel::from_bytes(bytes)
+                .map(Self::Icxv)
+                .map_err(|e| format!("ICXV v1 模型解析失败: {e}"))
+        } else if bytes[..4] == WEIGHTS_MAGIC {
+            ResMlpModel::from_bytes(bytes).map(Self::Expv)
+        } else {
+            Err(format!(
+                "未知模型魔数: {:?}（仅支持 EXPV 与 ICXV）",
+                &bytes[..4]
+            ))
+        }
+    }
+
+    #[inline]
+    pub fn is_icxv(&self) -> bool {
+        matches!(self, Self::Icxv(_))
+    }
+
+    #[inline]
+    pub fn as_expv(&self) -> Option<&ResMlpModel> {
+        match self {
+            Self::Expv(m) => Some(m),
+            Self::Icxv(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_icxv(&self) -> Option<&IcxvModel> {
+        match self {
+            Self::Icxv(m) => Some(m),
+            Self::Expv(_) => None,
+        }
+    }
+
+    /// 统一版本号：`EXPV` 返回 `1..=5`，`ICXV` 返回 `100 + abi_version`（例如 `101`）
+    #[inline]
+    pub fn format_version(&self) -> u32 {
+        match self {
+            Self::Expv(m) => m.format_version(),
+            Self::Icxv(m) => 100 + u32::from(m.header().abi_version),
+        }
+    }
+
+    #[inline]
+    pub fn is_universal_v2(&self) -> bool {
+        match self {
+            Self::Expv(m) => m.is_universal_v2(),
+            Self::Icxv(_) => true,
+        }
+    }
+
+    #[inline]
+    pub fn is_conditioned_v5(&self) -> bool {
+        match self {
+            Self::Expv(m) => m.is_conditioned_v5(),
+            Self::Icxv(_) => true,
+        }
+    }
+
+    #[inline]
+    pub fn feature_dim(&self) -> usize {
+        match self {
+            Self::Expv(m) => m.feature_dim(),
+            Self::Icxv(m) => usize::from(m.header().feature_dim),
+        }
+    }
+
+    #[inline]
+    pub fn num_actions(&self) -> usize {
+        match self {
+            Self::Expv(m) => m.num_actions(),
+            Self::Icxv(_) => SIM_ACTION_COUNT,
+        }
+    }
+
+    #[inline]
+    pub fn num_value_heads(&self) -> usize {
+        match self {
+            Self::Expv(m) => m.num_value_heads(),
+            Self::Icxv(m) => usize::from(m.header().num_value_logits),
+        }
+    }
+
+    #[inline]
+    pub fn hidden_dim(&self) -> usize {
+        match self {
+            Self::Expv(m) => m.hidden_dim(),
+            Self::Icxv(m) => usize::from(m.header().hidden_dim),
+        }
+    }
+
+    #[inline]
+    pub fn num_res_blocks(&self) -> usize {
+        match self {
+            Self::Expv(m) => m.num_res_blocks(),
+            Self::Icxv(m) => usize::from(m.header().num_blocks),
+        }
+    }
+
+    #[inline]
+    pub fn num_params(&self) -> usize {
+        match self {
+            Self::Expv(m) => m.num_params(),
+            Self::Icxv(m) => m.num_params(),
+        }
+    }
+}
+
+/// 实现 `PolicyValueEvaluator` 的纯 Rust 策略-价值神经网络评估器（透明支持 `EXPV v1..v5` 与 `ICXV abi=1`）
 #[derive(Debug, Clone)]
 pub struct MlpPolicyValueEvaluator {
-    model: ResMlpModel,
+    model: RlModel,
     metadata: Option<RlModelMetadata>,
 }
 
 impl MlpPolicyValueEvaluator {
     pub fn new(model: ResMlpModel, metadata: Option<RlModelMetadata>) -> Self {
+        Self {
+            model: RlModel::Expv(model),
+            metadata,
+        }
+    }
+
+    pub fn from_icxv(model: IcxvModel, metadata: Option<RlModelMetadata>) -> Self {
+        Self {
+            model: RlModel::Icxv(model),
+            metadata,
+        }
+    }
+
+    pub fn from_rl_model(model: RlModel, metadata: Option<RlModelMetadata>) -> Self {
         Self { model, metadata }
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let model = ResMlpModel::from_bytes(bytes)?;
+        let model = RlModel::from_bytes(bytes)?;
         Ok(Self {
             model,
             metadata: None,
@@ -1581,7 +1721,7 @@ impl MlpPolicyValueEvaluator {
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
         let bytes =
             fs::read(path).map_err(|e| format!("读取权重文件失败 ({}): {e}", path.display()))?;
-        let model = ResMlpModel::from_bytes(&bytes)?;
+        let model = RlModel::from_bytes(&bytes)?;
         let fs_meta = fs::metadata(path).ok();
         let modified_unix_ms = fs_meta
             .as_ref()
@@ -1612,45 +1752,94 @@ impl MlpPolicyValueEvaluator {
         })
     }
 
-    pub fn model(&self) -> &ResMlpModel {
+    pub fn model(&self) -> &RlModel {
         &self.model
+    }
+
+    pub fn expv_model(&self) -> Option<&ResMlpModel> {
+        self.model.as_expv()
+    }
+
+    pub fn icxv_model(&self) -> Option<&IcxvModel> {
+        self.model.as_icxv()
     }
 
     pub fn metadata(&self) -> Option<&RlModelMetadata> {
         self.metadata.as_ref()
     }
 
-    /// 零分配快速原始推理，返回 `(masked_probs, [V(s), P(complete), P(target_quality)])`
+    /// 零分配快速原始推理（`EXPV` 专用），返回 `(masked_probs, [V(s), P(complete), P(target_quality)])`
     #[inline]
     pub fn evaluate_raw(
         &self,
         features: &[f32],
         mask: &[bool; RL_NUM_ACTIONS],
     ) -> ([f32; RL_NUM_ACTIONS], [f32; RL_NUM_VALUE_HEADS]) {
-        let (logits, values) = self.model.forward_infer(features);
-        let probs = masked_softmax(&logits, mask);
-        (probs, values)
+        match &self.model {
+            RlModel::Expv(m) => {
+                let (logits, values) = m.forward_infer(features);
+                let probs = masked_softmax(&logits, mask);
+                (probs, values)
+            }
+            RlModel::Icxv(m) => {
+                let root_ctx = m.prepare_root_from_features(features);
+                let out = m.infer(&root_ctx, features, mask);
+                let mut probs = [0.0f32; RL_NUM_ACTIONS];
+                for i in 0..RL_NUM_ACTIONS {
+                    let lp = out.policy_log_probs[i];
+                    if mask[i] && lp.is_finite() {
+                        probs[i] = lp.exp();
+                    }
+                }
+                (probs, [out.u_mean, out.p_comp, out.p_full])
+            }
+        }
     }
 
-    /// 零分配完整原始推理（含 `EXPV v5` 第四头 `expected_steps`）
+    /// 零分配完整原始推理（含 `EXPV v5` 第四头 `expected_steps` / `ICXV` 解码值）
     #[inline]
     pub fn evaluate_raw_full(
         &self,
         features: &[f32],
         mask: &[bool; RL_NUM_ACTIONS],
     ) -> ([f32; RL_NUM_ACTIONS], ValuePrediction) {
-        let (logits, vp) = self.model.forward_infer_full(features);
-        let probs = masked_softmax(&logits, mask);
-        (probs, vp)
+        match &self.model {
+            RlModel::Expv(m) => {
+                let (logits, vp) = m.forward_infer_full(features);
+                let probs = masked_softmax(&logits, mask);
+                (probs, vp)
+            }
+            RlModel::Icxv(m) => {
+                let root_ctx = m.prepare_root_from_features(features);
+                let out = m.infer(&root_ctx, features, mask);
+                let mut probs = [0.0f32; RL_NUM_ACTIONS];
+                for i in 0..RL_NUM_ACTIONS {
+                    let lp = out.policy_log_probs[i];
+                    if mask[i] && lp.is_finite() {
+                        probs[i] = lp.exp();
+                    }
+                }
+                (
+                    probs,
+                    ValuePrediction {
+                        value: out.u_mean,
+                        p_complete: out.p_comp,
+                        p_full_quality: out.p_full,
+                        expected_steps: Some(out.steps_mean.max(0.0)),
+                    },
+                )
+            }
+        }
     }
 
-    /// 详细评估当前状态（指定稳健↔省步条件化偏好 `speed_pref_u ∈ [0, 1]`）
-    pub fn evaluate_detailed_with_speed(
+    /// 详细评估当前状态（指定稳健↔省步条件化偏好 `speed_pref_u ∈ [0, 1]` 与可选步数截断上限）
+    pub fn evaluate_detailed_with_speed_and_horizon(
         &self,
         state: &ExpertState,
         spec: &ExpertRecipeSpec,
         legal_actions: &[ExpertAction],
         speed_pref_u: f32,
+        max_steps_limit: Option<u16>,
     ) -> NeuralEvalOutput {
         if legal_actions.is_empty() {
             return NeuralEvalOutput {
@@ -1661,20 +1850,72 @@ impl MlpPolicyValueEvaluator {
                 priors: Vec::new(),
             };
         }
-        let features = encode_features_with_speed(state, spec, speed_pref_u);
         let mask = mask_from_slice(legal_actions);
-        let (probs, vp) = self.evaluate_raw_full(&features, &mask);
-        let priors = legal_actions
-            .iter()
-            .map(|&act| (act, probs[action_index(act)]))
-            .collect();
-        NeuralEvalOutput {
-            value: vp.value.clamp(0.0, 1.0),
-            completion_prob: vp.p_complete.clamp(0.0, 1.0),
-            max_quality_prob: vp.p_full_quality.clamp(0.0, 1.0),
-            expected_steps: vp.expected_steps,
-            priors,
+        match &self.model {
+            RlModel::Expv(_) => {
+                let features = encode_features_with_speed(state, spec, speed_pref_u);
+                let (probs, vp) = self.evaluate_raw_full(&features, &mask);
+                let priors = legal_actions
+                    .iter()
+                    .map(|&act| (act, probs[action_index(act)]))
+                    .collect();
+                NeuralEvalOutput {
+                    value: vp.value.clamp(0.0, 1.0),
+                    completion_prob: vp.p_complete.clamp(0.0, 1.0),
+                    max_quality_prob: vp.p_full_quality.clamp(0.0, 1.0),
+                    expected_steps: vp.expected_steps,
+                    priors,
+                }
+            }
+            RlModel::Icxv(icxv) => {
+                let horizon_rem = max_steps_limit.map(|lim| {
+                    let elapsed = state.step.saturating_sub(1);
+                    lim.saturating_sub(elapsed)
+                });
+                let feat_ctx = StaticFeatureContextV1::new(
+                    spec,
+                    spec.effective_quality_tiers(),
+                    spec.effective_utility_weights(),
+                    speed_pref_u,
+                    max_steps_limit.is_some(),
+                );
+                let root_ctx = icxv.prepare_root_from_features(feat_ctx.root_template());
+                let features =
+                    feat_ctx.encode(CraftStateExtView::from_state(state).with_horizon(horizon_rem));
+                let out = icxv.infer(&root_ctx, &features, &mask);
+                let priors = legal_actions
+                    .iter()
+                    .map(|&act| {
+                        let lp = out.policy_log_probs[action_index(act)];
+                        (act, if lp.is_finite() { lp.exp() } else { 0.0 })
+                    })
+                    .collect();
+                NeuralEvalOutput {
+                    value: out.u_mean.clamp(0.0, 1.0),
+                    completion_prob: out.p_comp.clamp(0.0, 1.0),
+                    max_quality_prob: out.p_full.clamp(0.0, 1.0),
+                    expected_steps: Some(out.steps_mean.max(0.0)),
+                    priors,
+                }
+            }
         }
+    }
+
+    /// 详细评估当前状态（指定稳健↔省步条件化偏好 `speed_pref_u ∈ [0, 1]`）
+    pub fn evaluate_detailed_with_speed(
+        &self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        legal_actions: &[ExpertAction],
+        speed_pref_u: f32,
+    ) -> NeuralEvalOutput {
+        self.evaluate_detailed_with_speed_and_horizon(
+            state,
+            spec,
+            legal_actions,
+            speed_pref_u,
+            None,
+        )
     }
 
     /// 详细评估当前状态（默认 `speed_pref_u = 0.0` 保守基准）

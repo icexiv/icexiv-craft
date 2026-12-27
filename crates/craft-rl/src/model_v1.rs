@@ -10,7 +10,11 @@
 //! - Weight-reusing 4-wide SIMD micro-batch inference (`infer_batch4`)
 
 use craft_sim::{EXPERT_ACTION_COUNT, ExpertAction, ExpertRecipeSpec, UtilityWeights};
-use wide::{f32x8, f32x16};
+use wide::f32x4;
+#[cfg(any(target_feature = "avx512f", target_feature = "avx2"))]
+use wide::f32x8;
+#[cfg(target_feature = "avx512f")]
+use wide::f32x16;
 
 use crate::features_v1::{ICXV_FEATURE_DIM_V1, StaticFeatureContextV1};
 use crate::icxv::{
@@ -19,10 +23,15 @@ use crate::icxv::{
     IcxvHeader, LayerNormParams, LinearParams, TLV_TAG_FEATURE_SCHEMA,
 };
 use crate::neural::action_canonical_name;
+#[cfg(any(target_feature = "avx512f", target_feature = "avx2"))]
+use crate::simd_ops::fast_exp_f32x8;
+#[cfg(target_feature = "avx512f")]
+use crate::simd_ops::fast_exp_f32x16;
 use crate::simd_ops::{
-    add_assign_slice_simd, apply_silu_simd, layer_norm_forward_infer_simd,
-    layer_norm_silu_infer_simd, linear_forward_vec, linear_forward_vec_aligned, sigmoid_f32x16,
-    sigmoid_scalar,
+    add_assign_slice_simd, apply_silu_simd, fast_exp_f32x4, layer_norm_forward_infer_simd,
+    layer_norm_silu_infer_simd, linear_forward_batch4_aligned, linear_forward_vec,
+    linear_forward_vec_aligned, linear_preln_fused_aligned, linear_resadd_preln_fused_aligned,
+    linear_silu_fused_aligned, sigmoid_scalar,
 };
 
 /// Number of simulator actions in `craft_sim::ExpertAction::ALL`.
@@ -156,6 +165,154 @@ impl AlignedLinear {
                 &self.bias,
                 &x_pad,
                 output,
+                self.padded_in_dim,
+                self.out_dim,
+            );
+        }
+    }
+
+    #[inline]
+    fn forward_silu(&self, input: &[f32], output: &mut [f32]) {
+        debug_assert_eq!(input.len(), self.in_dim);
+        debug_assert_eq!(output.len(), self.out_dim);
+        if self.padded_in_dim == self.in_dim {
+            linear_silu_fused_aligned(
+                &self.weight_aligned,
+                &self.bias,
+                input,
+                output,
+                self.in_dim,
+                self.out_dim,
+            );
+        } else if self.padded_in_dim <= ICXV_MAX_STACK_BUF {
+            let mut x_pad = [0.0f32; ICXV_MAX_STACK_BUF];
+            x_pad[..self.in_dim].copy_from_slice(input);
+            linear_silu_fused_aligned(
+                &self.weight_aligned,
+                &self.bias,
+                &x_pad[..self.padded_in_dim],
+                output,
+                self.padded_in_dim,
+                self.out_dim,
+            );
+        } else {
+            let mut x_pad = vec![0.0f32; self.padded_in_dim];
+            x_pad[..self.in_dim].copy_from_slice(input);
+            linear_silu_fused_aligned(
+                &self.weight_aligned,
+                &self.bias,
+                &x_pad,
+                output,
+                self.padded_in_dim,
+                self.out_dim,
+            );
+        }
+    }
+
+    #[inline]
+    fn forward_preln(
+        &self,
+        input: &[f32],
+        hidden_out: &mut [f32],
+        gamma: &[f32],
+        beta: &[f32],
+        norm_out: &mut [f32],
+    ) {
+        debug_assert_eq!(input.len(), self.in_dim);
+        debug_assert_eq!(hidden_out.len(), self.out_dim);
+        debug_assert_eq!(norm_out.len(), self.out_dim);
+        if self.padded_in_dim == self.in_dim {
+            linear_preln_fused_aligned(
+                &self.weight_aligned,
+                &self.bias,
+                input,
+                hidden_out,
+                gamma,
+                beta,
+                norm_out,
+                self.in_dim,
+                self.out_dim,
+            );
+        } else if self.padded_in_dim <= ICXV_MAX_STACK_BUF {
+            let mut x_pad = [0.0f32; ICXV_MAX_STACK_BUF];
+            x_pad[..self.in_dim].copy_from_slice(input);
+            linear_preln_fused_aligned(
+                &self.weight_aligned,
+                &self.bias,
+                &x_pad[..self.padded_in_dim],
+                hidden_out,
+                gamma,
+                beta,
+                norm_out,
+                self.padded_in_dim,
+                self.out_dim,
+            );
+        } else {
+            let mut x_pad = vec![0.0f32; self.padded_in_dim];
+            x_pad[..self.in_dim].copy_from_slice(input);
+            linear_preln_fused_aligned(
+                &self.weight_aligned,
+                &self.bias,
+                &x_pad,
+                hidden_out,
+                gamma,
+                beta,
+                norm_out,
+                self.padded_in_dim,
+                self.out_dim,
+            );
+        }
+    }
+
+    #[inline]
+    fn forward_resadd_preln(
+        &self,
+        input: &[f32],
+        residual: &mut [f32],
+        next_gamma: &[f32],
+        next_beta: &[f32],
+        norm_out: &mut [f32],
+    ) {
+        debug_assert_eq!(input.len(), self.in_dim);
+        debug_assert_eq!(residual.len(), self.out_dim);
+        debug_assert_eq!(norm_out.len(), self.out_dim);
+        if self.padded_in_dim == self.in_dim {
+            linear_resadd_preln_fused_aligned(
+                &self.weight_aligned,
+                &self.bias,
+                input,
+                residual,
+                next_gamma,
+                next_beta,
+                norm_out,
+                self.in_dim,
+                self.out_dim,
+            );
+        } else if self.padded_in_dim <= ICXV_MAX_STACK_BUF {
+            let mut x_pad = [0.0f32; ICXV_MAX_STACK_BUF];
+            x_pad[..self.in_dim].copy_from_slice(input);
+            linear_resadd_preln_fused_aligned(
+                &self.weight_aligned,
+                &self.bias,
+                &x_pad[..self.padded_in_dim],
+                residual,
+                next_gamma,
+                next_beta,
+                norm_out,
+                self.padded_in_dim,
+                self.out_dim,
+            );
+        } else {
+            let mut x_pad = vec![0.0f32; self.padded_in_dim];
+            x_pad[..self.in_dim].copy_from_slice(input);
+            linear_resadd_preln_fused_aligned(
+                &self.weight_aligned,
+                &self.bias,
+                &x_pad,
+                residual,
+                next_gamma,
+                next_beta,
+                norm_out,
                 self.padded_in_dim,
                 self.out_dim,
             );
@@ -362,6 +519,41 @@ impl IcxvModel {
     #[inline]
     pub const fn sim_to_model(&self) -> &[Option<u16>; SIM_ACTION_COUNT] {
         &self.sim_to_model
+    }
+
+    /// Exact trainable parameter count (excluding alignment padding).
+    pub fn num_params(&self) -> usize {
+        let mut n = self.stem.in_dim * self.stem.out_dim + self.stem.out_dim;
+        if let Some(ref f) = self.film {
+            n += f.fc1_weight.len() + f.fc1_bias.len() + f.fc2_weight.len() + f.fc2_bias.len();
+        }
+        for blk in &self.blocks {
+            match blk {
+                RuntimeBlock::PreLnSilu { ln, fc1, fc2 } => {
+                    n += ln.gamma.len()
+                        + ln.beta.len()
+                        + fc1.in_dim * fc1.out_dim
+                        + fc1.out_dim
+                        + fc2.in_dim * fc2.out_dim
+                        + fc2.out_dim;
+                }
+                RuntimeBlock::PreLnSwiGlu { ln, gate_up, down } => {
+                    n += ln.gamma.len()
+                        + ln.beta.len()
+                        + gate_up.in_dim * gate_up.out_dim
+                        + gate_up.out_dim
+                        + down.in_dim * down.out_dim
+                        + down.out_dim;
+                }
+            }
+        }
+        n += self.head_ln.gamma.len()
+            + self.head_ln.beta.len()
+            + self.policy.in_dim * self.policy.out_dim
+            + self.policy.out_dim
+            + self.value.in_dim * self.value.out_dim
+            + self.value.out_dim;
+        n
     }
 
     /// Map an arbitrary slice of canonical PascalCase action names to model policy indices.
@@ -818,53 +1010,63 @@ impl IcxvModel {
         let d = usize::from(self.header.feature_dim);
         let h = usize::from(self.header.hidden_dim);
         let ff = usize::from(self.header.ff_dim);
+        let num_blocks = self.blocks.len();
 
         let mut x = [0.0f32; ICXV_MAX_STACK_BUF];
         let mut u = [0.0f32; ICXV_MAX_STACK_BUF];
         let mut z = [0.0f32; ICXV_MAX_STACK_BUF];
-        let mut delta = [0.0f32; ICXV_MAX_STACK_BUF];
+
+        let (first_g, first_b) = if num_blocks > 0 {
+            root_ctx.block_ln(self, 0)
+        } else {
+            root_ctx.head_ln(self)
+        };
 
         if features.len() >= d {
-            self.stem.forward(&features[..d], &mut x[..h]);
+            self.stem
+                .forward_preln(&features[..d], &mut x[..h], first_g, first_b, &mut u[..h]);
         } else if d <= ICXV_MAX_STACK_BUF {
             let mut f_pad = [0.0f32; ICXV_MAX_STACK_BUF];
             f_pad[..features.len()].copy_from_slice(features);
-            self.stem.forward(&f_pad[..d], &mut x[..h]);
+            self.stem
+                .forward_preln(&f_pad[..d], &mut x[..h], first_g, first_b, &mut u[..h]);
         } else {
             let mut f_pad = vec![0.0f32; d];
             f_pad[..features.len()].copy_from_slice(features);
-            self.stem.forward(&f_pad, &mut x[..h]);
+            self.stem
+                .forward_preln(&f_pad, &mut x[..h], first_g, first_b, &mut u[..h]);
         }
 
         for (blk_idx, blk) in self.blocks.iter().enumerate() {
-            let (eff_g, eff_b) = root_ctx.block_ln(self, blk_idx);
-            layer_norm_forward_infer_simd(&x[..h], eff_g, eff_b, &mut u[..h]);
+            let (next_g, next_b) = if blk_idx + 1 < num_blocks {
+                root_ctx.block_ln(self, blk_idx + 1)
+            } else {
+                root_ctx.head_ln(self)
+            };
 
             match blk {
                 RuntimeBlock::PreLnSilu { fc1, fc2, .. } => {
-                    fc1.forward(&u[..h], &mut z[..h]);
-                    apply_silu_simd(&z[..h], &mut u[..h]);
-                    fc2.forward(&u[..h], &mut delta[..h]);
+                    fc1.forward_silu(&u[..h], &mut z[..h]);
+                    fc2.forward_resadd_preln(&z[..h], &mut x[..h], next_g, next_b, &mut u[..h]);
                 }
                 RuntimeBlock::PreLnSwiGlu { gate_up, down, .. } => {
                     let gu_dim = 2 * ff;
+                    let mut act = [0.0f32; ICXV_MAX_STACK_BUF];
                     gate_up.forward(&u[..h], &mut z[..gu_dim]);
-                    apply_swiglu_simd(&z[..ff], &z[ff..gu_dim], &mut u[..ff]);
-                    down.forward(&u[..ff], &mut delta[..h]);
+                    apply_swiglu_simd(&z[..ff], &z[ff..gu_dim], &mut act[..ff]);
+                    down.forward_resadd_preln(&act[..ff], &mut x[..h], next_g, next_b, &mut u[..h]);
                 }
             }
-            add_assign_slice_simd(&mut x[..h], &delta[..h]);
         }
 
-        let (head_g, head_b) = root_ctx.head_ln(self);
         if self.header.has_head_act() {
-            layer_norm_silu_infer_simd(&x[..h], head_g, head_b, &mut u[..h]);
+            apply_silu_simd(&u[..h], &mut z[..h]);
+            self.policy.forward(&z[..h], policy_out);
+            self.value.forward(&z[..h], value_out);
         } else {
-            layer_norm_forward_infer_simd(&x[..h], head_g, head_b, &mut u[..h]);
+            self.policy.forward(&u[..h], policy_out);
+            self.value.forward(&u[..h], value_out);
         }
-
-        self.policy.forward(&u[..h], policy_out);
-        self.value.forward(&u[..h], value_out);
     }
 
     fn forward_raw_heap(
@@ -877,51 +1079,59 @@ impl IcxvModel {
         let d = usize::from(self.header.feature_dim);
         let h = usize::from(self.header.hidden_dim);
         let ff = usize::from(self.header.ff_dim);
+        let num_blocks = self.blocks.len();
 
         let mut x = vec![0.0f32; h];
         let mut u = vec![0.0f32; h];
-        let mut delta = vec![0.0f32; h];
+
+        let (first_g, first_b) = if num_blocks > 0 {
+            root_ctx.block_ln(self, 0)
+        } else {
+            root_ctx.head_ln(self)
+        };
 
         if features.len() >= d {
-            self.stem.forward(&features[..d], &mut x);
+            self.stem
+                .forward_preln(&features[..d], &mut x, first_g, first_b, &mut u);
         } else {
             let mut f_pad = vec![0.0f32; d];
             f_pad[..features.len()].copy_from_slice(features);
-            self.stem.forward(&f_pad, &mut x);
+            self.stem
+                .forward_preln(&f_pad, &mut x, first_g, first_b, &mut u);
         }
 
         for (blk_idx, blk) in self.blocks.iter().enumerate() {
-            let (eff_g, eff_b) = root_ctx.block_ln(self, blk_idx);
-            layer_norm_forward_infer_simd(&x, eff_g, eff_b, &mut u);
+            let (next_g, next_b) = if blk_idx + 1 < num_blocks {
+                root_ctx.block_ln(self, blk_idx + 1)
+            } else {
+                root_ctx.head_ln(self)
+            };
 
             match blk {
                 RuntimeBlock::PreLnSilu { fc1, fc2, .. } => {
-                    let mut z = vec![0.0f32; h];
                     let mut act = vec![0.0f32; h];
-                    fc1.forward(&u, &mut z);
-                    apply_silu_simd(&z, &mut act);
-                    fc2.forward(&act, &mut delta);
+                    fc1.forward_silu(&u, &mut act);
+                    fc2.forward_resadd_preln(&act, &mut x, next_g, next_b, &mut u);
                 }
                 RuntimeBlock::PreLnSwiGlu { gate_up, down, .. } => {
                     let mut gu = vec![0.0f32; 2 * ff];
                     let mut swiglu = vec![0.0f32; ff];
                     gate_up.forward(&u, &mut gu);
                     apply_swiglu_simd(&gu[..ff], &gu[ff..2 * ff], &mut swiglu);
-                    down.forward(&swiglu, &mut delta);
+                    down.forward_resadd_preln(&swiglu, &mut x, next_g, next_b, &mut u);
                 }
             }
-            add_assign_slice_simd(&mut x, &delta);
         }
 
-        let (head_g, head_b) = root_ctx.head_ln(self);
         if self.header.has_head_act() {
-            layer_norm_silu_infer_simd(&x, head_g, head_b, &mut u);
+            let mut z = vec![0.0f32; h];
+            apply_silu_simd(&u, &mut z);
+            self.policy.forward(&z, policy_out);
+            self.value.forward(&z, value_out);
         } else {
-            layer_norm_forward_infer_simd(&x, head_g, head_b, &mut u);
+            self.policy.forward(&u, policy_out);
+            self.value.forward(&u, value_out);
         }
-
-        self.policy.forward(&u, policy_out);
-        self.value.forward(&u, value_out);
     }
 
     fn decode_output(
@@ -1198,77 +1408,40 @@ fn decode_mapped_log_softmax(
     log_probs
 }
 
-/// Vectorized SwiGLU activation: `out[i] = SiLU(gate[i]) * up[i]`.
+/// Target-adaptive zero-spill vectorized SwiGLU activation: `out[i] = SiLU(gate[i]) * up[i]`
+/// using 4th-order Remez minimax `fast_exp`.
 #[inline]
 fn apply_swiglu_simd(gate: &[f32], up: &[f32], out: &mut [f32]) {
     debug_assert_eq!(gate.len(), up.len());
     debug_assert_eq!(gate.len(), out.len());
     let n = gate.len();
-    let full_16 = (n / 16) * 16;
     let mut i = 0usize;
-    while i < full_16 {
+    #[cfg(target_feature = "avx512f")]
+    while i + 16 <= n {
         let g = f32x16::from_array(gate[i..i + 16].try_into().unwrap());
         let u = f32x16::from_array(up[i..i + 16].try_into().unwrap());
-        let y = (g * sigmoid_f32x16(g)) * u;
+        let y = (g / (f32x16::ONE + fast_exp_f32x16(-g))) * u;
         out[i..i + 16].copy_from_slice(&y.to_array());
         i += 16;
+    }
+    #[cfg(any(target_feature = "avx512f", target_feature = "avx2"))]
+    while i + 8 <= n {
+        let g = f32x8::from_array(gate[i..i + 8].try_into().unwrap());
+        let u = f32x8::from_array(up[i..i + 8].try_into().unwrap());
+        let y = (g / (f32x8::ONE + fast_exp_f32x8(-g))) * u;
+        out[i..i + 8].copy_from_slice(&y.to_array());
+        i += 8;
+    }
+    while i + 4 <= n {
+        let g = f32x4::from_array(gate[i..i + 4].try_into().unwrap());
+        let u = f32x4::from_array(up[i..i + 4].try_into().unwrap());
+        let y = (g / (f32x4::ONE + fast_exp_f32x4(-g))) * u;
+        out[i..i + 4].copy_from_slice(&y.to_array());
+        i += 4;
     }
     while i < n {
         let g = gate[i];
         out[i] = (g * sigmoid_scalar(g)) * up[i];
         i += 1;
-    }
-}
-
-/// Pure-safe SIMD 4-sample micro-batch matrix-matrix multiply (`Y[b, o] = bias[o] + dot(W[o], X[b])`).
-///
-/// Reuses each loaded `f32x8` weight chunk across all 4 batch inputs simultaneously (4 independent
-/// accumulator chains with low register pressure so SSE2, AVX2, and AVX-512 all stay spill-free).
-#[inline]
-fn linear_forward_batch4_aligned(
-    weight: &[f32],
-    bias: &[f32],
-    inputs: [&[f32]; 4],
-    outputs: [&mut [f32]; 4],
-    padded_in_dim: usize,
-    out_dim: usize,
-) {
-    debug_assert_eq!(padded_in_dim % 16, 0);
-    debug_assert_eq!(weight.len(), out_dim * padded_in_dim);
-    debug_assert_eq!(bias.len(), out_dim);
-
-    let x0 = inputs[0];
-    let x1 = inputs[1];
-    let x2 = inputs[2];
-    let x3 = inputs[3];
-
-    for o in 0..out_dim {
-        let r0 = &weight[o * padded_in_dim..(o + 1) * padded_in_dim];
-        let mut a0 = f32x8::ZERO;
-        let mut a1 = f32x8::ZERO;
-        let mut a2 = f32x8::ZERO;
-        let mut a3 = f32x8::ZERO;
-
-        let mut k = 0usize;
-        while k < padded_in_dim {
-            let w = f32x8::from_array(r0[k..k + 8].try_into().unwrap());
-            a0 = w.mul_add(f32x8::from_array(x0[k..k + 8].try_into().unwrap()), a0);
-            a1 = w.mul_add(f32x8::from_array(x1[k..k + 8].try_into().unwrap()), a1);
-            a2 = w.mul_add(f32x8::from_array(x2[k..k + 8].try_into().unwrap()), a2);
-            a3 = w.mul_add(f32x8::from_array(x3[k..k + 8].try_into().unwrap()), a3);
-
-            let w_hi = f32x8::from_array(r0[k + 8..k + 16].try_into().unwrap());
-            a0 = w_hi.mul_add(f32x8::from_array(x0[k + 8..k + 16].try_into().unwrap()), a0);
-            a1 = w_hi.mul_add(f32x8::from_array(x1[k + 8..k + 16].try_into().unwrap()), a1);
-            a2 = w_hi.mul_add(f32x8::from_array(x2[k + 8..k + 16].try_into().unwrap()), a2);
-            a3 = w_hi.mul_add(f32x8::from_array(x3[k + 8..k + 16].try_into().unwrap()), a3);
-            k += 16;
-        }
-
-        let b0 = bias[o];
-        outputs[0][o] = b0 + a0.reduce_add();
-        outputs[1][o] = b0 + a1.reduce_add();
-        outputs[2][o] = b0 + a2.reduce_add();
-        outputs[3][o] = b0 + a3.reduce_add();
     }
 }

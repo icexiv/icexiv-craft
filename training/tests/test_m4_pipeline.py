@@ -422,6 +422,62 @@ class TestM4Pipeline(unittest.TestCase):
         self.assertAlmostEqual(parsed["sims_per_sec"], 185718.0, places=1)
         self.assertAlmostEqual(parsed["full_goal_rate"], 0.3281, places=4)
 
+    def test_p2_disk_preflight_after_final_done_and_credits_existing_bytes(self) -> None:
+        import json
+        from collections import namedtuple
+        from unittest import mock
+        from training.run_m4_pipeline import check_disk_space, estimate_peak_disk_bytes
+
+        DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+
+        with tempfile.TemporaryDirectory(prefix="m4_disk_p2_") as td:
+            run_dir = Path(td)
+            fake_bin = run_dir / "fake_bin"
+            fake_bin.write_bytes(b"bin")
+            # 1. Completed resume must short-circuit BEFORE check_disk_space even with 0 free bytes
+            (run_dir / "pipeline_state.json").write_text(
+                json.dumps({"final_done": True}), encoding="utf-8"
+            )
+            expected_summary = {"preset": "smoke", "status": "already_done"}
+            (run_dir / "pipeline_summary.json").write_text(
+                json.dumps(expected_summary), encoding="utf-8"
+            )
+            cfg = M4Config(
+                run_dir=str(run_dir),
+                bin_path=str(fake_bin),
+                preset="smoke",
+                resume=True,
+            )
+            with mock.patch(
+                "training.run_m4_pipeline.shutil.disk_usage",
+                return_value=DiskUsage(total=100, used=100, free=0),
+            ):
+                got = run_m4_pipeline(cfg)
+            self.assertEqual(got, expected_summary)
+
+            # 2. Existing run_dir bytes are credited against est_peak
+            est = estimate_peak_disk_bytes(cfg)
+            payload = run_dir / "existing.bin"
+            payload.write_bytes(b"X" * (2 * 1024 * 1024))
+            existing_total = sum(p.stat().st_size for p in run_dir.rglob("*") if p.is_file())
+            net_needed = max(0, est - existing_total)
+
+            with mock.patch(
+                "training.run_m4_pipeline.shutil.disk_usage",
+                return_value=DiskUsage(total=est * 2, used=est, free=net_needed),
+            ):
+                free_b, needed_b = check_disk_space(run_dir, cfg)
+                self.assertEqual(free_b, net_needed)
+                self.assertEqual(needed_b, net_needed)
+
+            with mock.patch(
+                "training.run_m4_pipeline.shutil.disk_usage",
+                return_value=DiskUsage(total=est * 2, used=est, free=max(0, net_needed - 1)),
+            ):
+                if net_needed > 0:
+                    with self.assertRaises(RuntimeError):
+                        check_disk_space(run_dir, cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

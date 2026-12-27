@@ -1807,3 +1807,332 @@ fn p2_action_table_head_spec_features_and_hl_gauss_edge_cases() {
         assert!(s_max < 1e-6);
     }
 }
+
+fn scalar_linear(w: &[f32], b: &[f32], x: &[f32], in_dim: usize, out_dim: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; out_dim];
+    for o in 0..out_dim {
+        let mut acc = f64::from(b[o]);
+        let row = &w[o * in_dim..(o + 1) * in_dim];
+        for i in 0..in_dim {
+            acc += f64::from(row[i]) * f64::from(x[i]);
+        }
+        out[o] = acc;
+    }
+    out
+}
+
+fn scalar_linear_f64(w: &[f32], b: &[f32], x: &[f64], in_dim: usize, out_dim: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; out_dim];
+    for o in 0..out_dim {
+        let mut acc = f64::from(b[o]);
+        let row = &w[o * in_dim..(o + 1) * in_dim];
+        for i in 0..in_dim {
+            acc += f64::from(row[i]) * x[i];
+        }
+        out[o] = acc;
+    }
+    out
+}
+
+fn scalar_layer_norm(x: &[f64], gamma: &[f32], beta: &[f32]) -> Vec<f64> {
+    let n = x.len() as f64;
+    let mean = x.iter().sum::<f64>() / n;
+    let var = x
+        .iter()
+        .map(|&v| {
+            let d = v - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    let inv_std = 1.0 / (var + 1e-5f64).sqrt();
+    x.iter()
+        .enumerate()
+        .map(|(i, &v)| f64::from(gamma[i]) * (v - mean) * inv_std + f64::from(beta[i]))
+        .collect()
+}
+
+fn scalar_silu(v: f64) -> f64 {
+    v / (1.0 + (-v).exp())
+}
+
+fn scalar_reference_forward(
+    ckpt: &IcxvCheckpoint,
+    features: &[f32],
+    legal_mask: &[bool; SIM_ACTION_COUNT],
+) -> (Vec<f32>, f32, f32, f32, f32, f32) {
+    let d = usize::from(ckpt.header.feature_dim);
+    let h = usize::from(ckpt.header.hidden_dim);
+    let ff = usize::from(ckpt.header.ff_dim);
+    let a = usize::from(ckpt.header.num_actions);
+    let v = usize::from(ckpt.header.num_value_logits);
+
+    let film_deltas = match (&ckpt.film_spec, &ckpt.weights.film) {
+        (Some(spec), Some(fp)) => {
+            let cond: Vec<f32> = spec
+                .cond_indices
+                .iter()
+                .map(|&idx| features.get(usize::from(idx)).copied().unwrap_or(0.0))
+                .collect();
+            let h1: Vec<f64> = scalar_linear(
+                &fp.fc1.weight,
+                &fp.fc1.bias,
+                &cond,
+                usize::from(spec.cond_dim),
+                usize::from(spec.film_hidden),
+            )
+            .into_iter()
+            .map(scalar_silu)
+            .collect();
+            let raw = scalar_linear_f64(
+                &fp.fc2.weight,
+                &fp.fc2.bias,
+                &h1,
+                usize::from(spec.film_hidden),
+                fp.fc2.bias.len(),
+            );
+            let bound = f64::from(spec.scale_bound);
+            Some((
+                spec.apply_mask,
+                raw.into_iter()
+                    .map(|z| bound * z.tanh())
+                    .collect::<Vec<_>>(),
+            ))
+        }
+        _ => None,
+    };
+
+    let mut x = scalar_linear(
+        &ckpt.weights.stem.weight,
+        &ckpt.weights.stem.bias,
+        &features[..d],
+        d,
+        h,
+    );
+    let mut film_slot = 0usize;
+
+    for (blk_idx, blk) in ckpt.weights.blocks.iter().enumerate() {
+        let ln = match blk {
+            craft_rl::BlockParams::PreLnSilu { ln, .. }
+            | craft_rl::BlockParams::PreLnSwiGlu { ln, .. } => ln,
+        };
+        let mut u = scalar_layer_norm(&x, &ln.gamma, &ln.beta);
+        if let Some((mask, ref deltas)) = film_deltas
+            && blk_idx < 32
+            && (mask & (1u32 << blk_idx)) != 0
+        {
+            let dg = &deltas[film_slot * 2 * h..film_slot * 2 * h + h];
+            let db = &deltas[film_slot * 2 * h + h..(film_slot + 1) * 2 * h];
+            for i in 0..h {
+                u[i] = (1.0 + dg[i]) * u[i] + db[i];
+            }
+            film_slot += 1;
+        }
+        let delta = match blk {
+            craft_rl::BlockParams::PreLnSilu { fc1, fc2, .. } => {
+                let mid: Vec<f64> = scalar_linear_f64(&fc1.weight, &fc1.bias, &u, h, h)
+                    .into_iter()
+                    .map(scalar_silu)
+                    .collect();
+                scalar_linear_f64(&fc2.weight, &fc2.bias, &mid, h, h)
+            }
+            craft_rl::BlockParams::PreLnSwiGlu { gate_up, down, .. } => {
+                let gu = scalar_linear_f64(&gate_up.weight, &gate_up.bias, &u, h, 2 * ff);
+                let act: Vec<f64> = (0..ff).map(|i| scalar_silu(gu[i]) * gu[ff + i]).collect();
+                scalar_linear_f64(&down.weight, &down.bias, &act, ff, h)
+            }
+        };
+        for i in 0..h {
+            x[i] += delta[i];
+        }
+    }
+
+    let mut head_in =
+        scalar_layer_norm(&x, &ckpt.weights.head_ln.gamma, &ckpt.weights.head_ln.beta);
+    let b = ckpt.weights.blocks.len();
+    if let Some((mask, ref deltas)) = film_deltas
+        && b < 32
+        && (mask & (1u32 << b)) != 0
+    {
+        let dg = &deltas[film_slot * 2 * h..film_slot * 2 * h + h];
+        let db = &deltas[film_slot * 2 * h + h..(film_slot + 1) * 2 * h];
+        for i in 0..h {
+            head_in[i] = (1.0 + dg[i]) * head_in[i] + db[i];
+        }
+    }
+    if ckpt.header.has_head_act() {
+        for v_elem in &mut head_in {
+            *v_elem = scalar_silu(*v_elem);
+        }
+    }
+
+    let pol_logits: Vec<f32> = scalar_linear_f64(
+        &ckpt.weights.policy.weight,
+        &ckpt.weights.policy.bias,
+        &head_in,
+        h,
+        a,
+    )
+    .into_iter()
+    .map(|z| z as f32)
+    .collect();
+    let val_logits: Vec<f32> = scalar_linear_f64(
+        &ckpt.weights.value.weight,
+        &ckpt.weights.value.bias,
+        &head_in,
+        h,
+        v,
+    )
+    .into_iter()
+    .map(|z| z as f32)
+    .collect();
+
+    let mut max_l = f32::NEG_INFINITY;
+    for i in 0..SIM_ACTION_COUNT {
+        if legal_mask[i] && pol_logits[i] > max_l {
+            max_l = pol_logits[i];
+        }
+    }
+    let sum_exp: f32 = (0..SIM_ACTION_COUNT)
+        .filter(|&i| legal_mask[i])
+        .map(|i| (pol_logits[i] - max_l).exp())
+        .sum();
+    let log_z = max_l + sum_exp.ln();
+    let log_probs: Vec<f32> = (0..SIM_ACTION_COUNT)
+        .map(|i| {
+            if legal_mask[i] {
+                pol_logits[i] - log_z
+            } else {
+                f32::NEG_INFINITY
+            }
+        })
+        .collect();
+
+    let mut u_mean = 0.0f32;
+    let mut u_std = 0.0f32;
+    let mut steps_mean = 0.0f32;
+    let mut p_comp = 0.0f32;
+    let mut p_full = 0.0f32;
+    for entry in &ckpt.head_spec.entries {
+        let off = usize::from(entry.offset);
+        let dim = usize::from(entry.dim);
+        let (mean, std_opt) = craft_rl::decode_head_slice(
+            &val_logits[off..off + dim],
+            entry.transform,
+            entry.range_min,
+            entry.range_max,
+        );
+        match entry.head_kind {
+            HeadKind::URaw => {
+                u_mean = mean;
+                u_std = std_opt.unwrap_or(0.0);
+            }
+            HeadKind::ESteps => steps_mean = mean,
+            HeadKind::PComp => p_comp = mean,
+            HeadKind::PFull => p_full = mean,
+            _ => {}
+        }
+    }
+    (log_probs, u_mean, u_std, steps_mean, p_comp, p_full)
+}
+
+#[test]
+fn icxv_simd_fused_infer_and_batch4_match_scalar_reference_within_1e4() {
+    let profile = CrafterProfile::default();
+    let spec = damaged_waterway_component_preset(&profile);
+    let mut states = [ExpertState::initial(&spec); 4];
+    states[1].step = 7;
+    states[1].durability = 40;
+    states[1].progress = 2600;
+    states[1].condition = CraftCondition::Good;
+    states[2].step = 15;
+    states[2].durability = 25;
+    states[2].quality = 17500;
+    states[2].buffs.inner_quiet = 6;
+    states[2].condition = CraftCondition::Pliant;
+    states[3].step = 24;
+    states[3].durability = 15;
+    states[3].progress = 8800;
+    states[3].quality = 27000;
+    states[3].cp = 135;
+    states[3].condition = CraftCondition::Sturdy;
+
+    let weights = UtilityWeights::multi_tier(0.2, 0.3, 0.5);
+    let u = 0.65;
+    let feats_arr: [[f32; ICXV_FEATURE_DIM_V1]; 4] = std::array::from_fn(|i| {
+        encode_icxv_features_v1(
+            CraftStateExtView::from_state(&states[i]).with_horizon(Some(28)),
+            &spec,
+            spec.effective_quality_tiers(),
+            weights,
+            u,
+        )
+    });
+    let masks: [[bool; SIM_ACTION_COUNT]; 4] =
+        std::array::from_fn(|i| legal_action_mask(&states[i], &spec));
+
+    for (backbone, ff_dim, film_mask, head_act) in [
+        (BackboneId::PreLnSilu, 256u16, None, true),
+        (BackboneId::PreLnSilu, 256u16, Some(0x1Fu32), false),
+        (BackboneId::PreLnSwiGlu, 176u16, Some(0x1Fu32), true),
+        (BackboneId::PreLnSwiGlu, 176u16, None, false),
+    ] {
+        let ckpt = build_synthetic_checkpoint(
+            909,
+            WeightDtype::Fp32,
+            backbone,
+            256,
+            ff_dim,
+            4,
+            true,
+            film_mask,
+            head_act,
+            canonical_action_table_v1(),
+        );
+        let model = IcxvModel::from_checkpoint(ckpt.clone());
+        let root_ctx = model.prepare_root(&spec, &weights, u, true);
+        let batch_out = model.infer_batch4(
+            &root_ctx,
+            &[&feats_arr[0], &feats_arr[1], &feats_arr[2], &feats_arr[3]],
+            &masks,
+        );
+
+        for b in 0..4 {
+            let (ref_lp, ref_u, ref_ustd, ref_steps, ref_comp, ref_full) =
+                scalar_reference_forward(&ckpt, &feats_arr[b], &masks[b]);
+            let single = model.infer(&root_ctx, &feats_arr[b], &masks[b]);
+
+            for (label, out) in [("infer", &single), ("infer_batch4", &batch_out[b])] {
+                for (a, &is_legal) in masks[b].iter().enumerate() {
+                    if is_legal {
+                        let diff = (out.policy_log_probs[a] - ref_lp[a]).abs();
+                        assert!(
+                            diff < 1e-4,
+                            "{label} policy[{a}] diff {diff} >= 1e-4 (backbone={backbone:?}, film={film_mask:?}, head_act={head_act})"
+                        );
+                    } else {
+                        assert_eq!(out.policy_log_probs[a], f32::NEG_INFINITY);
+                    }
+                }
+                assert!(
+                    (out.u_mean - ref_u).abs() < 1e-4,
+                    "{label} u_mean diff {}",
+                    (out.u_mean - ref_u).abs()
+                );
+                assert!(
+                    (out.u_std.unwrap() - ref_ustd).abs() < 1e-4,
+                    "{label} u_std diff {}",
+                    (out.u_std.unwrap() - ref_ustd).abs()
+                );
+                // steps_mean is scaled by [0, 160]; relative diff < 1e-4 (abs < 1.6e-2, actually ~1e-4)
+                assert!(
+                    ((out.steps_mean - ref_steps) / 160.0).abs() < 1e-4,
+                    "{label} steps_mean rel diff {}",
+                    ((out.steps_mean - ref_steps) / 160.0).abs()
+                );
+                assert!((out.p_comp - ref_comp).abs() < 1e-4);
+                assert!((out.p_full - ref_full).abs() < 1e-4);
+            }
+        }
+    }
+}

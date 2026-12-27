@@ -59,6 +59,8 @@ jobs:
     name: Verify ICXV weights, tests, and stage dist
     needs: plan
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ needs.plan.outputs.tag }}

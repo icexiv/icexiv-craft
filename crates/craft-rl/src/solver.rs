@@ -1232,29 +1232,25 @@ fn completed_quality_value(quality: u32, max_quality: u32, is_expert: bool) -> f
 }
 
 /// 计算剩余步数上限（`None` 表示真实游戏无步数截断，使用 `UNLIMITED_FINISH_HORIZON` 作为纯进展查找上界）
+/// 若设置了显式单炉步数上限，返回 `Some(rem)`（`step > limit` 或 `Some(0)` 统一映射为 `Some(0)`），否则返回 `None`
 #[inline]
 fn remaining_steps_horizon(state: &ExpertState, max_steps_limit: Option<u16>) -> u8 {
     match max_steps_limit {
-        None | Some(0) => UNLIMITED_FINISH_HORIZON,
+        None => UNLIMITED_FINISH_HORIZON,
         Some(limit) => limit
-            .saturating_sub(state.step)
-            .saturating_add(1)
+            .saturating_sub(state.step.saturating_sub(1))
             .min(UNLIMITED_FINISH_HORIZON as u16) as u8,
     }
 }
 
-/// 若设置了显式单炉步数上限，返回 `Some(rem)`，否则返回 `None`
+/// 若设置了显式单炉步数上限，返回 `Some(rem)`（`step > limit` 或 `Some(0)` 统一映射为 `Some(0)` 且 `horizon_active = true`），否则返回 `None`
 #[inline]
 fn explicit_remaining_steps(state: &ExpertState, max_steps_limit: Option<u16>) -> Option<u8> {
-    match max_steps_limit {
-        None | Some(0) => None,
-        Some(limit) => Some(
-            limit
-                .saturating_sub(state.step)
-                .saturating_add(1)
-                .min(UNLIMITED_FINISH_HORIZON as u16) as u8,
-        ),
-    }
+    max_steps_limit.map(|limit| {
+        limit
+            .saturating_sub(state.step.saturating_sub(1))
+            .min(UNLIMITED_FINISH_HORIZON as u16) as u8
+    })
 }
 
 /// 检查常规 4 球配方（可出 `Excellent -> Poor`）下候选斩杀序列是否具备最坏黑球免疫性：
@@ -1845,9 +1841,13 @@ impl ExpertOnlineSolver {
         }
     }
 
-    /// 更新搜索 RNG 种子（供持久化复用 Arena 的调用方在新对局开始时重置随机流）
+    /// 更新搜索 RNG 种子并同步清空持久化搜索缓存（1T `search_cache` + 4T `par_pool.shared_vl_tree`），
+    /// 杜绝跨局复用旧随机流或同配方 step 1 误命中旧 TT 节点。
     pub fn set_seed(&mut self, seed: u64) {
-        self.config.seed = seed;
+        if self.config.seed != seed {
+            self.config.seed = seed;
+            self.reset_search_cache();
+        }
     }
 
     pub fn config(&self) -> &ExpertSolverConfig {
@@ -3824,8 +3824,9 @@ impl RlStaticEvalContext {
                 (probs, log_probs, eval)
             }
             (RlEvalBackend::Icxv { feat_ctx, root_ctx }, RlModel::Icxv(icxv)) => {
-                let horizon_rem =
-                    explicit_remaining_steps(state, self.max_steps_limit).map(u16::from);
+                let horizon_rem = self
+                    .max_steps_limit
+                    .map(|lim| lim.saturating_sub(state.step.saturating_sub(1)));
                 let features =
                     feat_ctx.encode(CraftStateExtView::from_state(state).with_horizon(horizon_rem));
                 let out = icxv.infer(root_ctx, &features, mask);
@@ -4524,6 +4525,7 @@ struct PersistentRlTree {
     cached_u_eff: f32,
     cached_backup_mode: DecisionBackupMode,
     cached_max_steps_limit: Option<u16>,
+    cached_seed: u64,
     initialized: bool,
     /// 零负债动态时间银行（每炉重置为 `0.0`，恒保证 `>= 0.0` 且 `mean_ms <= budget_ms`）
     time_bank_ms: f64,
@@ -4537,6 +4539,7 @@ impl PersistentRlTree {
             cached_u_eff: f32::NAN,
             cached_backup_mode: DecisionBackupMode::SampleMean,
             cached_max_steps_limit: None,
+            cached_seed: 0,
             initialized: false,
             time_bank_ms: 0.0,
         }
@@ -4915,14 +4918,14 @@ const NEYMAN_STD_NEUTRAL: f32 = 0.30;
 #[inline(always)]
 fn chance_branches_have_neyman_std(branches: &[RlChanceBranch], node_u_std: &[f32]) -> bool {
     for b in branches {
-        if b.child_node != NO_RL_CHILD
-            && node_u_std
+        if b.child_node != NO_RL_CHILD {
+            let s = node_u_std
                 .get(b.child_node as usize)
                 .copied()
-                .unwrap_or(0.0)
-                > 1e-6
-        {
-            return true;
+                .unwrap_or(0.0);
+            if s.is_finite() && s > 1e-6 {
+                return true;
+            }
         }
     }
     false
@@ -4931,11 +4934,15 @@ fn chance_branches_have_neyman_std(branches: &[RlChanceBranch], node_u_std: &[f3
 #[inline(always)]
 fn neyman_branch_weight(b: &RlChanceBranch, node_u_std: &[f32], fallback_std: f32) -> f32 {
     let sigma = if b.child_node != NO_RL_CHILD {
-        node_u_std
+        let raw = node_u_std
             .get(b.child_node as usize)
             .copied()
-            .unwrap_or(0.0)
-            .clamp(NEYMAN_STD_MIN, NEYMAN_STD_MAX)
+            .unwrap_or(0.0);
+        if raw.is_finite() {
+            raw.clamp(NEYMAN_STD_MIN, NEYMAN_STD_MAX)
+        } else {
+            fallback_std
+        }
     } else {
         fallback_std
     };
@@ -4960,7 +4967,7 @@ fn select_chance_branch_deficit(
     rng: &mut FastRng,
 ) -> usize {
     let has_neyman = chance_branches_have_neyman_std(branches, node_u_std);
-    let fallback_std = if parent_u_std > 1e-6 {
+    let fallback_std = if parent_u_std.is_finite() && parent_u_std > 1e-6 {
         parent_u_std
     } else {
         NEYMAN_STD_NEUTRAL
@@ -5697,7 +5704,9 @@ fn prepare_persistent_root_with_cap(
 
     let compatible = allow_reuse
         && tree.initialized
+        && root_state.step > 1
         && tree.spec_fp == spec_fp
+        && tree.cached_seed == cfg.seed
         && (tree.cached_u_eff - u_eff).abs() <= 0.03
         && tree.cached_backup_mode == cfg.decision_backup_mode
         && tree.cached_max_steps_limit == cfg.max_steps_limit;
@@ -5747,6 +5756,7 @@ fn prepare_persistent_root_with_cap(
     tree.cached_u_eff = u_eff;
     tree.cached_backup_mode = cfg.decision_backup_mode;
     tree.cached_max_steps_limit = cfg.max_steps_limit;
+    tree.cached_seed = cfg.seed;
     tree.initialized = true;
     let (root_idx, _) = expand_rl_node(
         root_state,
@@ -6711,7 +6721,7 @@ fn select_chance_branch_deficit_vl(
     rng: &mut FastRng,
 ) -> usize {
     let has_neyman = chance_branches_have_neyman_std(branches, node_u_std);
-    let fallback_std = if parent_u_std > 1e-6 {
+    let fallback_std = if parent_u_std.is_finite() && parent_u_std > 1e-6 {
         parent_u_std
     } else {
         NEYMAN_STD_NEUTRAL
@@ -11740,5 +11750,247 @@ mod tests {
         let expv_out = expv_solver.solve(&state, &spec);
         assert_eq!(expv_out.engine_used, ExpertSolverEngine::RlPuct);
         assert!(!expv_out.recommendations.is_empty());
+    }
+
+    #[test]
+    fn set_seed_clears_1t_and_4t_caches_and_step1_never_reuses_prior_craft_tt() {
+        let spec = test_recipe_spec(3500, 9000);
+        let init_state = ExpertState::initial(&spec);
+        assert_eq!(init_state.step, 1);
+
+        let net = Arc::new(MlpPolicyValueEvaluator::new(
+            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 32, 1),
+            None,
+        ));
+
+        // 1. Same recipe step 1 on 2nd craft must NOT reuse 1st craft's step-1 TT node
+        let mut tree = PersistentRlTree::new();
+        let cfg_s1 = ExpertSolverConfig {
+            budget_ms: 10,
+            num_threads: 1,
+            seed: 1001,
+            enable_tree_reuse: true,
+            ..Default::default()
+        };
+        let ctx = RlStaticEvalContext::new(&spec, net.as_ref(), 0.0, None);
+        let r1 = prepare_persistent_root_with_cap(
+            &mut tree,
+            init_state,
+            &spec,
+            &ctx,
+            net.as_ref(),
+            &cfg_s1,
+            false,
+            0.0,
+            12,
+            1.15,
+            0.02,
+            None,
+            RL_MAX_NODES_SINGLE,
+            RL_MAX_EDGES,
+            RL_MAX_BRANCHES,
+            true,
+        );
+        // Simulate visits accumulated in craft #1 at step 1
+        tree.arena.nodes[r1].visits = 555;
+
+        // Calling prepare_persistent_root_with_cap again at step 1 MUST reset the arena
+        let r2 = prepare_persistent_root_with_cap(
+            &mut tree,
+            init_state,
+            &spec,
+            &ctx,
+            net.as_ref(),
+            &cfg_s1,
+            false,
+            0.0,
+            12,
+            1.15,
+            0.02,
+            None,
+            RL_MAX_NODES_SINGLE,
+            RL_MAX_EDGES,
+            RL_MAX_BRANCHES,
+            true,
+        );
+        assert_eq!(
+            tree.arena.nodes[r2].visits, 1,
+            "step 1 of a new craft must never reuse prior craft step-1 TT visits"
+        );
+
+        // Step 2 with same seed DOES reuse when present in TT, whereas changed seed MUST NOT reuse
+        let mut step2 = init_state;
+        step2.step = 2;
+        step2.cp = step2.cp.saturating_sub(18);
+        let (s2_idx, _) = expand_rl_node(
+            step2,
+            &spec,
+            &ctx,
+            net.as_ref(),
+            12,
+            1.0,
+            None,
+            &mut tree.arena,
+        );
+        tree.arena.nodes[s2_idx].visits = 77;
+        let hit_same_seed = prepare_persistent_root_with_cap(
+            &mut tree,
+            step2,
+            &spec,
+            &ctx,
+            net.as_ref(),
+            &cfg_s1,
+            false,
+            0.0,
+            12,
+            1.15,
+            0.02,
+            None,
+            RL_MAX_NODES_SINGLE,
+            RL_MAX_EDGES,
+            RL_MAX_BRANCHES,
+            true,
+        );
+        assert_eq!(tree.arena.nodes[hit_same_seed].visits, 77);
+
+        let cfg_s2 = ExpertSolverConfig {
+            seed: 2002,
+            ..cfg_s1.clone()
+        };
+        let miss_new_seed = prepare_persistent_root_with_cap(
+            &mut tree,
+            step2,
+            &spec,
+            &ctx,
+            net.as_ref(),
+            &cfg_s2,
+            false,
+            0.0,
+            12,
+            1.15,
+            0.02,
+            None,
+            RL_MAX_NODES_SINGLE,
+            RL_MAX_EDGES,
+            RL_MAX_BRANCHES,
+            true,
+        );
+        assert_eq!(
+            tree.arena.nodes[miss_new_seed].visits, 1,
+            "changing seed must invalidate persistent TT reuse"
+        );
+
+        // 2. ExpertOnlineSolver::set_seed must clear both 1T search_cache and 4T shared_vl_tree
+        let mut solver_1t = ExpertOnlineSolver::rl_puct(Arc::clone(&net), cfg_s1);
+        let _ = solver_1t.solve(&init_state, &spec);
+        assert!(
+            solver_1t
+                .search_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|t| t.initialized)
+        );
+        solver_1t.set_seed(9999);
+        assert!(
+            solver_1t
+                .search_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|t| !t.initialized && t.arena.nodes.is_empty()),
+            "set_seed must clear 1T search_cache"
+        );
+
+        let mut solver_4t = ExpertOnlineSolver::rl_puct(
+            Arc::clone(&net),
+            ExpertSolverConfig {
+                budget_ms: 15,
+                num_threads: 4,
+                seed: 1001,
+                enable_tree_reuse: true,
+                ..Default::default()
+            },
+        );
+        let _ = solver_4t.solve(&init_state, &spec);
+        assert!(
+            solver_4t
+                .par_pool
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|p| p.shared_vl_tree.lock().unwrap().initialized)
+        );
+        solver_4t.set_seed(8888);
+        assert!(
+            solver_4t
+                .par_pool
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|p| {
+                    let t = p.shared_vl_tree.lock().unwrap();
+                    !t.initialized && t.arena.nodes.is_empty()
+                }),
+            "set_seed must clear 4T shared_vl_tree"
+        );
+
+        // 3. A-P2-1: NaN/Inf node_u_std in neyman_branch_weight falls back cleanly without NaN
+        let br = RlChanceBranch {
+            prob: 0.5,
+            visits: 1,
+            child_node: 0,
+            vloss: 0,
+            next_cond: CraftCondition::Normal,
+            succeeded: true,
+        };
+        let w_nan = neyman_branch_weight(&br, &[f32::NAN], NEYMAN_STD_NEUTRAL);
+        let w_inf = neyman_branch_weight(&br, &[f32::INFINITY], NEYMAN_STD_NEUTRAL);
+        assert!(w_nan.is_finite() && (w_nan - 0.5 * NEYMAN_STD_NEUTRAL).abs() < 1e-6);
+        assert!(w_inf.is_finite() && (w_inf - 0.5 * NEYMAN_STD_NEUTRAL).abs() < 1e-6);
+
+        // 4. A-P2-2: Unified horizon semantics for step > limit and Some(0)
+        let mut late_state = init_state;
+        late_state.step = 15;
+        assert_eq!(explicit_remaining_steps(&late_state, Some(10)), Some(0));
+        assert_eq!(remaining_steps_horizon(&late_state, Some(10)), 0);
+        assert_eq!(explicit_remaining_steps(&init_state, Some(0)), Some(0));
+        assert_eq!(remaining_steps_horizon(&init_state, Some(0)), 0);
+        assert_eq!(explicit_remaining_steps(&init_state, Some(10)), Some(10));
+        assert_eq!(explicit_remaining_steps(&init_state, None), None);
+
+        // 5. A-P2-3: RlModelMetadata::compact_summary prints ICXV v1 prefix for ICXV models
+        let icxv_meta = crate::RlModelMetadata {
+            path: std::path::PathBuf::from("model_v1_fp16.icxv"),
+            file_name: "model_v1_fp16.icxv".to_string(),
+            format_version: 101,
+            feature_dim: 128,
+            num_actions: 38,
+            num_value_heads: 38,
+            hidden_dim: 256,
+            num_res_blocks: 4,
+            num_params: 700_000,
+            file_size_bytes: 1_512_728,
+            modified_unix_ms: None,
+        };
+        assert!(
+            icxv_meta
+                .compact_summary()
+                .starts_with("ICXV v1 (128d/38a/38v)")
+        );
+        let expv_meta = crate::RlModelMetadata {
+            format_version: WEIGHTS_FORMAT_VERSION_V5,
+            feature_dim: 64,
+            num_actions: 35,
+            num_value_heads: 4,
+            hidden_dim: 128,
+            num_res_blocks: 3,
+            ..icxv_meta
+        };
+        assert!(
+            expv_meta
+                .compact_summary()
+                .starts_with("EXPV v5 (64d/35a/4h)")
+        );
     }
 }

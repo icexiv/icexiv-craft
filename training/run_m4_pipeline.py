@@ -95,7 +95,7 @@ PRESETS: Dict[str, M4Preset] = {
         cooldown_branches=2,
         cooldown_epochs=4,
         cooldown_steps=0,
-        val_pure_sims=1,
+        val_pure_sims=0,
         val_search_sims=32,
         latest_policy_share=0.45,
     ),
@@ -109,12 +109,12 @@ PRESETS: Dict[str, M4Preset] = {
         replay_window=4,
         reanalyze_rounds=1,
         reanalyze_sims=96,
-        epochs_per_round=10,
+        epochs_per_round=8,
         batch_size=2048,
         cooldown_branches=3,
         cooldown_epochs=6,
         cooldown_steps=0,
-        val_pure_sims=1,
+        val_pure_sims=0,
         val_search_sims=64,
         latest_policy_share=0.45,
     ),
@@ -128,12 +128,12 @@ PRESETS: Dict[str, M4Preset] = {
         replay_window=6,
         reanalyze_rounds=1,
         reanalyze_sims=128,
-        epochs_per_round=10,
+        epochs_per_round=5,
         batch_size=2048,
         cooldown_branches=4,
         cooldown_epochs=8,
         cooldown_steps=0,
-        val_pure_sims=1,
+        val_pure_sims=0,
         val_search_sims=64,
         latest_policy_share=0.45,
     ),
@@ -170,7 +170,7 @@ class M4Config:
     cooldown_branches: int = 2
     cooldown_epochs: int = 4
     cooldown_steps: int = 0  # 0 = auto exact `cooldown_epochs * steps_per_epoch`
-    val_pure_sims: int = 1
+    val_pure_sims: int = 0
     val_search_sims: int = 32
     val_holdout_frac: float = 0.05
     latest_policy_share: float = 0.45
@@ -288,15 +288,16 @@ def compute_shard_policy_weights(
     shard_full_counts: Sequence[int],
     *,
     latest_target_share: float = 0.45,
+    hist_decay: float = 0.7,
 ) -> Tuple[float, ...]:
-    """Compute per-shard policy KL multipliers so the newest self-play shard keeps
-    at least `latest_target_share` of total policy gradient weight.
+    """Compute per-shard policy KL multipliers with recency exponential decay so the
+    newest self-play shard keeps at least `latest_target_share` of total policy gradient weight.
 
-    Because historical Reanalyze shards have 100% `is_full_search == 1` while the
-    newest self-play shard has ~25% `is_full_search == 1`, unweighted pooling across
-    a multi-round window would dilute the newest self-play policy gradient to <10%.
-    Scaling historical policy weights preserves full value/steps/aux variance reduction
-    while pinning the newest round's policy gradient share to `latest_target_share`.
+    Shards are ordered oldest (`idx = 0`) to newest (`idx = n - 1`).
+    Historical shards (`0 .. n-2`) receive exponential age decay `hist_decay ** (age - 1)`
+    (with `age = (n - 1) - idx >= 1`, so `r-1` has decay `1.0`, `r-2` has `0.7`, `r-3` has `0.49`, ...),
+    then uniformly rescaled if needed so the newest self-play shard (`idx = n - 1`, weight `1.0`)
+    holds at least `latest_target_share` of the total weighted policy gradient.
     """
     n = len(shard_full_counts)
     if n <= 1:
@@ -304,62 +305,76 @@ def compute_shard_policy_weights(
     target = float(latest_target_share)
     if not (0.0 < target < 1.0):
         raise ValueError(f"latest_target_share must be in (0, 1), got {target}")
+    decay = float(hist_decay)
+    if not (0.0 < decay <= 1.0):
+        raise ValueError(f"hist_decay must be in (0, 1], got {decay}")
 
     n_latest = max(0, int(shard_full_counts[-1]))
-    n_hist = sum(max(0, int(c)) for c in shard_full_counts[:-1])
-    if n_latest == 0 or n_hist == 0:
+    hist_counts = [max(0, int(c)) for c in shard_full_counts[:-1]]
+    if n_latest == 0 or sum(hist_counts) == 0:
         return tuple(1.0 for _ in range(n))
 
-    raw_share = n_latest / float(n_latest + n_hist)
+    # Relative age decay: idx = n-2 (age=1) -> 1.0, idx = n-3 (age=2) -> decay, ...
+    decays = [decay ** ((n - 2) - i) for i in range(n - 1)]
+    eff_hist = sum(c * d for c, d in zip(hist_counts, decays))
+    if eff_hist <= 0.0:
+        return tuple(1.0 for _ in range(n))
+
+    raw_share = n_latest / float(n_latest + eff_hist)
     if raw_share >= target:
-        return tuple(1.0 for _ in range(n))
+        scale = 1.0
+    else:
+        scale = ((1.0 - target) / target) * (float(n_latest) / float(eff_hist))
 
-    w_hist = ((1.0 - target) / target) * (float(n_latest) / float(n_hist))
-    w_hist = max(1e-4, min(1.0, w_hist))
-    return tuple([w_hist] * (n - 1) + [1.0])
+    hist_weights = [max(1e-4, min(1.0, scale * d)) for d in decays]
+    return tuple(hist_weights + [1.0])
 
 
 def estimate_peak_disk_bytes(cfg: M4Config) -> int:
     """Conservative peak disk estimate (bytes) with active sliding-window pruning."""
     est_steps_per_ep = 40
     shard_bytes = cfg.episodes_per_round * est_steps_per_ep * 720
-    # JSONL trajectory with full states is roughly ~10 KB/step -> ~400 KB/episode
-    traj_bytes = cfg.episodes_per_round * est_steps_per_ep * 10_000
+    # JSONL trajectory averages ~620 B/step; budget 1,200 B/step (~2x headroom)
+    traj_bytes = cfg.episodes_per_round * est_steps_per_ep * 1_200
     if cfg.keep_all_shards:
         peak_shards = cfg.rounds * 2 * shard_bytes
         peak_trajs = cfg.rounds * traj_bytes
     else:
         peak_shards = (cfg.replay_window + 2) * shard_bytes
         peak_trajs = (max(1, cfg.reanalyze_rounds) + 1) * traj_bytes
-    ckpt_overhead = 256 * 1024 * 1024  # checkpoints + ICXV + logs
+    ckpt_overhead = 512 * 1024 * 1024  # checkpoints + ICXV + logs (512 MiB)
     return int(peak_shards + peak_trajs + ckpt_overhead)
 
 
-def _dir_size_bytes(root: Path) -> int:
-    """Return total bytes of regular files already stored under `root` (0 if absent)."""
-    if not root.exists():
-        return 0
+def _pipeline_existing_bytes(run_dir: Path) -> int:
+    """Return total bytes of regular files inside M4-owned subdirs (`rounds`, `cooldown`, `final`)."""
     total = 0
-    for p in root.rglob("*"):
-        try:
-            if p.is_file() and not p.is_symlink():
-                total += p.stat().st_size
-        except OSError:
+    for sub in ("rounds", "cooldown", "final"):
+        root = run_dir / sub
+        if not root.exists():
             continue
+        for p in root.rglob("*"):
+            try:
+                if p.is_file() and not p.is_symlink():
+                    total += p.stat().st_size
+            except OSError:
+                continue
     return total
 
 
 def check_disk_space(run_dir: Path, cfg: M4Config) -> Tuple[int, int]:
-    """Verify sufficient free disk space on `run_dir`'s mount, crediting existing `run_dir` bytes.
+    """Verify sufficient free disk space on `run_dir`'s mount.
 
-    Returns `(free_bytes, net_needed_bytes)` where `net_needed_bytes = max(0, est_peak - existing)`.
+    Credits existing M4 artifact bytes (`run_dir/{rounds,cooldown,final}`) ONLY when
+    `cfg.resume` is True so unrelated files or fresh runs never under-estimate space needed.
+    Returns `(free_bytes, net_needed_bytes)`.
     """
     probe = run_dir
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
     free_bytes = int(shutil.disk_usage(probe).free)
     est_bytes = estimate_peak_disk_bytes(cfg)
-    existing_bytes = _dir_size_bytes(run_dir)
+    existing_bytes = _pipeline_existing_bytes(run_dir) if cfg.resume else 0
     net_needed = max(0, est_bytes - existing_bytes)
     if free_bytes < net_needed:
         raise RuntimeError(
@@ -367,7 +382,8 @@ def check_disk_space(run_dir: Path, cfg: M4Config) -> Tuple[int, int]:
             f"{free_bytes / (1024**3):.2f} GiB available < "
             f"{net_needed / (1024**3):.2f} GiB net needed "
             f"(est_peak={est_bytes / (1024**3):.2f} GiB, "
-            f"existing={existing_bytes / (1024**3):.2f} GiB) for preset={cfg.preset}. "
+            f"existing_credited={existing_bytes / (1024**3):.2f} GiB, resume={cfg.resume}) "
+            f"for preset={cfg.preset}. "
             f"Pass --run-dir on a larger mount or reduce --replay-window / --episodes-per-round."
         )
     return free_bytes, net_needed
@@ -859,7 +875,9 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
         total_recs, shard_full_counts, window_bytes = _inspect_shards(replay_shards)
         n_train_eff = _effective_train_records(replay_shards, cfg.val_holdout_frac)
         steps_per_epoch = max(1, (n_train_eff + cfg.batch_size - 1) // cfg.batch_size)
-        round_steps = steps_per_epoch * cfg.epochs_per_round
+        # Round 0 uses at least 8 epochs so cold-start converges cleanly even when full uses 5 ep/round
+        round_epochs = max(cfg.epochs_per_round, 8) if r == 0 else cfg.epochs_per_round
+        round_steps = steps_per_epoch * round_epochs
         shard_pol_weights = compute_shard_policy_weights(
             shard_full_counts, latest_target_share=cfg.latest_policy_share
         )
@@ -883,7 +901,7 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
             num_blocks=cfg.num_blocks,
             has_film=True,
             has_head_act=True,
-            epochs=cfg.epochs_per_round,
+            epochs=round_epochs,
             batch_size=cfg.batch_size,
             muon_lr=cfg.muon_lr,
             adamw_lr=cfg.adamw_lr,

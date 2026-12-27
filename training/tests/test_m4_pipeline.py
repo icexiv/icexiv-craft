@@ -63,9 +63,10 @@ class TestM4Pipeline(unittest.TestCase):
             cfg = parse_args(["--preset", name, "--run-dir", f"/tmp/test_m4_{name}"])
             self.assertEqual(cfg.preset, name)
             self.assertEqual(cfg.rounds, PRESETS[name].rounds)
-            self.assertEqual(cfg.val_pure_sims, 1)
+            self.assertEqual(cfg.val_pure_sims, 0)
             self.assertEqual(cfg.cooldown_steps, 0)  # auto exact cooldown steps
             self.assertIsNone(cfg.preload_to_gpu)  # auto < 4 GiB
+        self.assertEqual(PRESETS["full"].epochs_per_round, 5)
 
         custom = parse_args(
             [
@@ -130,18 +131,27 @@ class TestM4Pipeline(unittest.TestCase):
             ],
         )
 
-        # Policy-gradient balancing: 4 historical 100%-full Reanalyze shards (4000 each) +
-        # 1 newest 25%-full selfplay shard (1000 full) -> exact target share 0.45!
+        # Policy-gradient balancing with exponential recency decay (0.7 ** age):
+        # 4 historical 100%-full Reanalyze shards (4000 each) +
+        # 1 newest 25%-full selfplay shard (1000 full) -> exact target share 0.45 AND strict monotonicity!
         counts = [4000, 4000, 4000, 4000, 1000]
-        weights = compute_shard_policy_weights(counts, latest_target_share=0.45)
+        weights = compute_shard_policy_weights(counts, latest_target_share=0.45, hist_decay=0.7)
         self.assertEqual(len(weights), 5)
         self.assertAlmostEqual(weights[-1], 1.0, places=6)
+        for i in range(3):
+            self.assertLess(weights[i], weights[i + 1])
+            self.assertAlmostEqual(weights[i] / weights[i + 1], 0.7, places=5)
         weighted_latest = counts[-1] * weights[-1]
         weighted_total = sum(c * w for c, w in zip(counts, weights))
         self.assertAlmostEqual(weighted_latest / weighted_total, 0.45, places=6)
 
-        # If latest shard already has >= target share, weights stay 1.0
+        # If latest shard already has >= target share, 2-shard weights stay (1.0, 1.0),
+        # while multi-historical shards still apply recency decay (0.7, 1.0, 1.0)
         self.assertEqual(compute_shard_policy_weights([500, 1000], latest_target_share=0.45), (1.0, 1.0))
+        w_no_scale = compute_shard_policy_weights([200, 200, 2000], latest_target_share=0.45, hist_decay=0.7)
+        self.assertAlmostEqual(w_no_scale[0], 0.7, places=6)
+        self.assertAlmostEqual(w_no_scale[1], 1.0, places=6)
+        self.assertAlmostEqual(w_no_scale[2], 1.0, places=6)
 
     def test_p0_stable_exports_online_ema_and_cooldown_exports_tail_swa(self) -> None:
         with tempfile.TemporaryDirectory(prefix="m4_p0_test_") as td:
@@ -455,28 +465,53 @@ class TestM4Pipeline(unittest.TestCase):
                 got = run_m4_pipeline(cfg)
             self.assertEqual(got, expected_summary)
 
-            # 2. Existing run_dir bytes are credited against est_peak
+            # 2. Only run_dir/{rounds,cooldown,final} bytes are credited, and ONLY when resume=True
             est = estimate_peak_disk_bytes(cfg)
-            payload = run_dir / "existing.bin"
-            payload.write_bytes(b"X" * (2 * 1024 * 1024))
-            existing_total = sum(p.stat().st_size for p in run_dir.rglob("*") if p.is_file())
-            net_needed = max(0, est - existing_total)
+            unrelated = run_dir / "unrelated.bin"
+            unrelated.write_bytes(b"U" * (5 * 1024 * 1024))
+            rounds_dir = run_dir / "rounds" / "r00"
+            rounds_dir.mkdir(parents=True, exist_ok=True)
+            pipeline_blob = rounds_dir / "selfplay.azshard"
+            pipeline_blob.write_bytes(b"X" * (2 * 1024 * 1024))
+            credited_total = pipeline_blob.stat().st_size
+            net_needed_resume = max(0, est - credited_total)
 
+            # With resume=True: credits rounds/r00/selfplay.azshard, ignores unrelated.bin
             with mock.patch(
                 "training.run_m4_pipeline.shutil.disk_usage",
-                return_value=DiskUsage(total=est * 2, used=est, free=net_needed),
+                return_value=DiskUsage(total=est * 2, used=est, free=net_needed_resume),
             ):
                 free_b, needed_b = check_disk_space(run_dir, cfg)
-                self.assertEqual(free_b, net_needed)
-                self.assertEqual(needed_b, net_needed)
+                self.assertEqual(free_b, net_needed_resume)
+                self.assertEqual(needed_b, net_needed_resume)
 
             with mock.patch(
                 "training.run_m4_pipeline.shutil.disk_usage",
-                return_value=DiskUsage(total=est * 2, used=est, free=max(0, net_needed - 1)),
+                return_value=DiskUsage(total=est * 2, used=est, free=max(0, net_needed_resume - 1)),
             ):
-                if net_needed > 0:
+                if net_needed_resume > 0:
                     with self.assertRaises(RuntimeError):
                         check_disk_space(run_dir, cfg)
+
+            # With resume=False: does NOT credit any existing bytes (net_needed == est)
+            cfg_fresh = M4Config(
+                run_dir=str(run_dir),
+                bin_path=str(fake_bin),
+                preset="smoke",
+                resume=False,
+            )
+            with mock.patch(
+                "training.run_m4_pipeline.shutil.disk_usage",
+                return_value=DiskUsage(total=est * 2, used=est, free=net_needed_resume),
+            ):
+                with self.assertRaises(RuntimeError):
+                    check_disk_space(run_dir, cfg_fresh)
+            with mock.patch(
+                "training.run_m4_pipeline.shutil.disk_usage",
+                return_value=DiskUsage(total=est * 2, used=est, free=est),
+            ):
+                _, needed_fresh = check_disk_space(run_dir, cfg_fresh)
+                self.assertEqual(needed_fresh, est)
 
 
 if __name__ == "__main__":

@@ -1523,10 +1523,22 @@ const fn default_meta_num_value_heads() -> usize {
 }
 
 impl RlModelMetadata {
-    /// 紧凑结构摘要（如 `EXPV v5 (64d/35a/4h) · H=128×3B · 448KB` 或 `EXPV v4 (63d/35a) · H=128×3B · 446KB`）
+    /// 紧凑结构摘要（如 `ICXV v1 (128d/38a/38v) · H=256×4B · 1477KB` 或 `EXPV v5 (64d/35a/4h) · H=128×3B · 448KB`）
     pub fn compact_summary(&self) -> String {
         let size_kb = self.file_size_bytes / 1024;
-        if self.num_value_heads > RL_NUM_VALUE_HEADS {
+        if self.format_version >= 100 {
+            let abi = self.format_version - 100;
+            format!(
+                "ICXV v{} ({}d/{}a/{}v) · H={}×{}B · {}KB",
+                abi,
+                self.feature_dim,
+                self.num_actions,
+                self.num_value_heads,
+                self.hidden_dim,
+                self.num_res_blocks,
+                size_kb
+            )
+        } else if self.num_value_heads > RL_NUM_VALUE_HEADS {
             format!(
                 "EXPV v{} ({}d/{}a/{}h) · H={}×{}B · {}KB",
                 self.format_version,

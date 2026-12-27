@@ -790,20 +790,25 @@ impl ExpertStateTracker {
         }
         if let Some(c) = obs.cp {
             let cur_cp = (c.current as u16).min(3000);
-            self.state.cp = cur_cp;
             if lock_opening_cp && cur_cp > 0 {
-                // 开炉首步 / 无消耗态锁定本炉实际满蓝（后续若实测更高则自动抬升，绝不被档案旧 max_cp 覆盖回 764）
-                let eff_max = self.session_max_cp_locked.map_or(cur_cp, |l| l.max(cur_cp));
-                self.session_max_cp_locked = Some(eff_max);
-                self.spec.max_cp = eff_max;
-            } else if let Some(locked) = self.session_max_cp_locked {
-                let eff_max = locked.max(cur_cp);
-                self.session_max_cp_locked = Some(eff_max);
-                self.spec.max_cp = eff_max;
+                // 开炉首步 / 无消耗态锁定本炉实际满蓝（拦截 < 80 CP 的明显 OCR 噪点如 `12`，避免锁死成 `CP 12/12`）
+                if cur_cp >= 80 || self.spec.max_cp < 200 {
+                    self.state.cp = cur_cp;
+                    let eff_max = self.session_max_cp_locked.map_or(cur_cp, |l| l.max(cur_cp));
+                    self.session_max_cp_locked = Some(eff_max);
+                    self.spec.max_cp = eff_max;
+                }
             } else {
-                let max_cp = (c.max as u16).min(3000).max(cur_cp);
-                if max_cp > self.spec.max_cp {
-                    self.spec.max_cp = max_cp;
+                self.state.cp = cur_cp;
+                if let Some(locked) = self.session_max_cp_locked {
+                    let eff_max = locked.max(cur_cp);
+                    self.session_max_cp_locked = Some(eff_max);
+                    self.spec.max_cp = eff_max;
+                } else {
+                    let max_cp = (c.max as u16).min(3000).max(cur_cp);
+                    if max_cp > self.spec.max_cp {
+                        self.spec.max_cp = max_cp;
+                    }
                 }
             }
         }

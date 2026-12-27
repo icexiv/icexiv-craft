@@ -390,6 +390,7 @@ pub fn run_render_audit(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     home_nodat.overlay_enabled = false;
 
     let mut winfix_settings = AppState::audit_settings_state(false);
+    winfix_settings.settings_tab = crate::state::SettingsTab::Game;
     winfix_settings.overlay_enabled = true;
     winfix_settings.dat_snapshot = None;
     winfix_settings.detected_config_dirs.clear();
@@ -399,7 +400,42 @@ pub fn run_render_audit(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     winfix_settings.dat_mapped_skill_count = 0;
     winfix_settings.dat_status_summary = "未检测到角色配置目录".to_string();
     winfix_settings.dat_load_error = None;
+    winfix_settings.sync_detected_path_inputs();
     winfix_settings.scroll_to_ffxiv_paths = true;
+
+    let mut winfix2_settings = AppState::audit_settings_state(false);
+    winfix2_settings.settings_tab = crate::state::SettingsTab::Game;
+    winfix2_settings.overlay_enabled = true;
+    winfix2_settings.config.ffxiv_config_dir_override = None;
+    winfix2_settings.config.ffxiv_game_dir_override = None;
+    let sample_cfg_root = PathBuf::from(
+        r"D:\WeGameApps\最终幻想XIV\game\My Games\FINAL FANTASY XIV - A Realm Reborn",
+    );
+    winfix2_settings.active_config_dir = Some(sample_cfg_root.clone());
+    winfix2_settings.detected_config_dirs = vec![ffprofile::LocatedPath {
+        path: sample_cfg_root.clone(),
+        source: ffprofile::LocationSource::RunningProcess,
+    }];
+    winfix2_settings.detected_game_dirs = vec![ffprofile::LocatedPath {
+        path: PathBuf::from(r"D:\WeGameApps\最终幻想XIV"),
+        source: ffprofile::LocationSource::RunningProcess,
+    }];
+    winfix2_settings.characters = vec![
+        ffprofile::CharacterDir {
+            id: "FFXIV_CHR0040000001".to_string(),
+            path: sample_cfg_root.join("FFXIV_CHR0040000001"),
+            modified: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_798_218_600)),
+        },
+        ffprofile::CharacterDir {
+            id: "FFXIV_CHR0040000002".to_string(),
+            path: sample_cfg_root.join("FFXIV_CHR0040000002"),
+            modified: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_797_850_000)),
+        },
+    ];
+    winfix2_settings.active_character_id = Some("FFXIV_CHR0040000001".to_string());
+    winfix2_settings.sync_detected_path_inputs();
+    winfix2_settings.dat_status_summary =
+        "已加载 角色 1 (…00001) · 裁衣匠 已映射 31 技能 · 1626×828".to_string();
 
     let mut ui_cases: Vec<(&str, AppState, u32, u32)> = vec![
         ("ui-verify-live-light.png", live_light, 1180, 820),
@@ -411,6 +447,7 @@ pub fn run_render_audit(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
         ("ui-verify-sim-history-light.png", sim_history, 1180, 820),
         ("ui-winfix-home-nodat.png", home_nodat, 1180, 820),
         ("ui-winfix-settings.png", winfix_settings, 1180, 960),
+        ("winfix2-settings-merged.png", winfix2_settings, 1180, 960),
     ];
 
     for (name, state, w, h) in &mut ui_cases {
@@ -433,7 +470,136 @@ pub fn run_render_audit(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
         }
     }
 
+    let overlay_path = out_dir.join("winfix2-debug-overlay-merged.png");
+    render_winfix2_debug_overlay_png(&overlay_path)?;
+    written.push(overlay_path);
+
     Ok(written)
+}
+
+/// Headless render of Debug Overlay (`1626×828` Windows 11 windowed client frame) verifying:
+/// - `Synthesis` live-followed box after in-game drag + Normal HQ ROIs
+/// - `Character` outer frame + 作业精度/加工精度/制作力/CP条/状态页角标 ROIs
+/// - `_ParameterWidget` outer frame + CP条/CP数值 ROIs
+/// - `_Exp` outer frame + 职业/等级 ROI
+/// - Expert Copilot HUD Card on TopRight
+fn render_winfix2_debug_overlay_png(out_path: &Path) -> Result<(), String> {
+    let mk_entry = |name: &str, x_pct: f32, y_pct: f32, w: u16, h: u16, scale: f32| {
+        let mut b = [0u8; 32];
+        b[0..4].copy_from_slice(&icexiv_data::dat::addon::addon_name_crc(name).to_le_bytes());
+        b[4..8].copy_from_slice(&x_pct.to_le_bytes());
+        b[8..12].copy_from_slice(&y_pct.to_le_bytes());
+        b[12..16].copy_from_slice(&scale.to_le_bytes());
+        b[16..20].copy_from_slice(&0u32.to_le_bytes());
+        b[20..22].copy_from_slice(&w.to_le_bytes());
+        b[22..24].copy_from_slice(&h.to_le_bytes());
+        b[24] = icexiv_data::dat::AddonAnchor::Center as u8;
+        b[25] = 0;
+        b[27] = 255;
+        b
+    };
+    let entries = [
+        mk_entry("Synthesis", 50.0, 42.0, 476, 379, 1.0),
+        mk_entry("Character", 22.0, 46.0, 736, 622, 0.85),
+        mk_entry("_ParameterWidget", 50.0, 86.0, 512, 44, 1.0),
+        mk_entry("_Exp", 50.0, 95.0, 486, 44, 1.0),
+    ];
+    let mut raw_addon = vec![0u8; 0x70];
+    raw_addon[16..20].copy_from_slice(b"ADDN");
+    raw_addon[0x60..0x64].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    for eb in &entries {
+        raw_addon.extend_from_slice(eb);
+    }
+    raw_addon.extend_from_slice(&16u32.to_le_bytes());
+    raw_addon.extend_from_slice(&1u32.to_le_bytes());
+    raw_addon.extend_from_slice(&2u16.to_le_bytes());
+    raw_addon.extend_from_slice(&4u16.to_le_bytes());
+    raw_addon.extend_from_slice(&0u32.to_le_bytes());
+    for _ in 0..4 {
+        raw_addon.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let addon = icexiv_data::dat::AddonData::parse(&raw_addon).map_err(|e| e.to_string())?;
+    let cfg = icexiv_data::dat::FfxivCfg {
+        screen_width: 1626,
+        screen_height: 828,
+        ..Default::default()
+    };
+    let snap = ffprofile::FfxivProfileSnapshot {
+        config_dir: PathBuf::from("mock"),
+        character_dir: PathBuf::from("mock/FFXIV_CHR_WINFIX2"),
+        character_id: "FFXIV_CHR_WINFIX2".to_string(),
+        cfg,
+        addon,
+        hotbar: icexiv_data::dat::HotbarData::default(),
+        common: icexiv_data::dat::CommonDat::default(),
+        keybind: icexiv_data::dat::KeybindData::default(),
+        file_timestamps: Default::default(),
+        loaded_at: std::time::SystemTime::now(),
+    };
+
+    let mut state = AppState::audit_live_state(false, false);
+    state.config.overlay_anchor = crate::config::OverlayAnchor::TopRight;
+    state.dat_snapshot = Some(snap);
+    state.live.frame_size = Some((1626, 828));
+    state.live.recipe_id = Some(38124);
+    state.live.recipe_name = "统一规格的强化绳索".to_string();
+    state.live.recipe_category = crate::state::RecipeCategory::Cosmic;
+    state.live.step = 21;
+    state.live.progress = vision::ValuePair::new(2430, 4500);
+    state.live.quality = vision::ValuePair::new(10500, 10500);
+    state.live.target_quality = 10500;
+    state.live.durability = vision::ValuePair::new(30, 80);
+    state.live.cp = vision::ValuePair::new(210, 664);
+    state.live.synthesis_window_rect = Some(ffprofile::PixelRect::new(695.0, 225.0, 476.0, 379.0));
+    state.live.synthesis_relocation_offset = (120.0, 65.0);
+    state.live.synthesis_rois = vision::SynthesisWindowRois::default().with_normal_hq_offset();
+    state.live.last_observation = Some(vision::SynthesisObservation {
+        window_open: true,
+        step: Some(21),
+        durability: Some(vision::ValuePair::new(30, 80)),
+        progress: Some(vision::ValuePair::new(2430, 4500)),
+        quality: Some(vision::ValuePair::new(10500, 10500)),
+        cp: Some(vision::ValuePair::new(210, 664)),
+        condition: Some(craft_sim::CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: None,
+        confidence: 0.98,
+    });
+    state.live.last_exp_bar = Some(vision::ExpBarReading {
+        job: Some(craft_sim::DoHJob::Wvr),
+        level: Some(100),
+        job_score: 0.97,
+        level_confidence: 0.96,
+        ..Default::default()
+    });
+
+    let scene = state.build_live_overlay_scene();
+    let renderer = match crate::theme::overlay_cjk_font_bytes() {
+        Some(bytes) => overlay::OverlayRenderer::with_font_bytes(bytes),
+        None => overlay::OverlayRenderer::new_with_system_fonts(),
+    };
+    let viewport = overlay::OverlayViewport::for_offline_preview(1626, 828, 1626, 828);
+    let rendered =
+        renderer.render_to_size(&scene, overlay::LayerMask::all(), &viewport, (1626, 828));
+
+    // Composite premultiplied RGBA overlay onto a dark game-like backdrop so every stroke & label is crisp.
+    let mut canvas = RgbaImage::from_pixel(1626, 828, image::Rgba([22, 27, 36, 255]));
+    for y in 0..828u32 {
+        for x in 0..1626u32 {
+            let idx = ((y * 1626 + x) * 4) as usize;
+            let sr = rendered.rgba_premul[idx] as f32;
+            let sg = rendered.rgba_premul[idx + 1] as f32;
+            let sb = rendered.rgba_premul[idx + 2] as f32;
+            let sa = rendered.rgba_premul[idx + 3] as f32 / 255.0;
+            let bg = canvas.get_pixel(x, y).0;
+            let inv = 1.0 - sa;
+            let or = (sr + bg[0] as f32 * inv).clamp(0.0, 255.0) as u8;
+            let og = (sg + bg[1] as f32 * inv).clamp(0.0, 255.0) as u8;
+            let ob = (sb + bg[2] as f32 * inv).clamp(0.0, 255.0) as u8;
+            canvas.put_pixel(x, y, image::Rgba([or, og, ob, 255]));
+        }
+    }
+    canvas.save(out_path).map_err(|e| e.to_string())
 }
 
 /// Generate the 4 `--sim` vs production headless QA PNGs completely headlessly into `out_dir`:

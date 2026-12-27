@@ -30,7 +30,8 @@ pub mod windows;
 pub use pipeline::{
     CapturePipeline, FramePostProcessor, OverlayCoordinator, OverlayCoordinatorCore,
     OverlayCoordinatorInput, OverlayEventWatcher, compute_client_crop, is_browser_window,
-    matches_window_selector, score_window_candidate, select_best_window,
+    matches_window_selector, resolve_windows_client_crop, score_window_candidate,
+    select_best_window,
 };
 pub use primitives::{
     CropRect, FrameSource, MonitorSnapshot, OverlaySurface, OverlaySurfaceStatus, PixelFormat,

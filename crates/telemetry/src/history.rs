@@ -680,6 +680,49 @@ impl HistoryDb {
         Ok(())
     }
 
+    /// Reopen a recently aborted session back to `in_progress` and update its trace,
+    /// allowing seamless continuity when a synthesis window briefly disappeared (e.g. dragged
+    /// or occluded) without splitting one craft into duplicate rows.
+    pub fn reopen_session(
+        &self,
+        id: &str,
+        update: &HistoryProgressUpdate<'_>,
+    ) -> Result<(), HistoryError> {
+        let trace_gz = compress_trace(update.steps)?;
+        let trace_bytes = trace_gz.len() as i64;
+        let (advancing_steps, clean_transitions) = compute_step_counters(update.steps);
+        let total_steps = update
+            .total_steps
+            .max(update.steps.last().map_or(0, |s| s.step))
+            .max(update.steps.len().min(u16::MAX as usize) as u16);
+
+        let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
+        conn.execute(
+            "UPDATE sessions
+             SET outcome = 'in_progress',
+                 ended_at = NULL,
+                 final_progress = ?2,
+                 final_quality = ?3,
+                 total_steps = ?4,
+                 advancing_steps = ?5,
+                 clean_transitions = ?6,
+                 trace_gz = ?7,
+                 trace_bytes = ?8
+             WHERE id = ?1",
+            params![
+                id,
+                i64::from(update.final_progress),
+                i64::from(update.final_quality),
+                i64::from(total_steps),
+                i64::from(advancing_steps),
+                i64::from(clean_transitions),
+                trace_gz,
+                trace_bytes,
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Finalize an active session with its terminal outcome, `ended_at`, compressed trace,
     /// and apply optional age/size retention pruning.
     pub fn finish_session(

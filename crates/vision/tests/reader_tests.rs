@@ -2797,3 +2797,191 @@ fn digit_ocr_splits_touching_character_panel_four_digit_stats() {
         );
     }
 }
+
+/// 构造贴近 Windows 11 100% UI 缩放（476×379）的合成普通 HQ 制作作业窗口（含分隔线、耐久、步数、
+/// 位于 `with_normal_hq_offset()` 纵向位置的 `0/4500` 进展与 `0/10500` 品质，以及独立 `_ParameterWidget` CP 满条）
+fn draw_synthetic_normal_hq_100pct_frame(
+    frame_w: u32,
+    frame_h: u32,
+    syn_origin: (u32, u32),
+    param_origin: (u32, u32),
+    corrupt_cp_text: Option<&str>,
+) -> RgbaImage {
+    let mut img = RgbaImage::from_pixel(frame_w, frame_h, Rgba([54, 62, 70, 255]));
+    let (ox, oy) = syn_origin;
+    let sw = 476u32;
+    let sh = 379u32;
+
+    // 暗灰面板主体（典型 FF14 制作窗 luma ~42）
+    for y in oy..(oy + sh).min(frame_h) {
+        for x in ox..(ox + sw).min(frame_w) {
+            img.put_pixel(x, y, Rgba([42, 42, 46, 255]));
+        }
+    }
+
+    // 100% 缩放水平金色分隔线（位于 y = 0.289 * 379 ≈ 109.5，luma ~92，抗锯齿后比 150% 稍暗）
+    let div_y = oy + (0.289 * sh as f32).round() as u32;
+    let x0 = ox + (0.04 * sw as f32).round() as u32;
+    let x1 = ox + (0.96 * sw as f32).round() as u32;
+    for x in x0..x1.min(frame_w) {
+        if div_y < frame_h {
+            img.put_pixel(x, div_y, Rgba([98, 92, 82, 255]));
+        }
+        if div_y + 1 < frame_h {
+            img.put_pixel(x, div_y + 1, Rgba([78, 74, 68, 255]));
+        }
+    }
+
+    let cal = WindowCalibration {
+        origin_x: ox as f32,
+        origin_y: oy as f32,
+        eff_scale: 1.0,
+        base_width: 476.0,
+        base_height: 379.0,
+    };
+    let normal_rois = SynthesisWindowRois::default().with_normal_hq_offset();
+    let fg = Rgba([234, 234, 232, 255]);
+
+    let draw_text_centered_in_roi =
+        |dst: &mut RgbaImage, roi: vision::NormalizedRect, txt: &str| {
+            let r = cal.to_pixel_rect(roi);
+            let rx = r.x.round() as u32;
+            let ry = r.y.round() as u32;
+            let rw = r.width.round() as u32;
+            let rh = r.height.round() as u32;
+            let gh = (rh as f32 * 0.56).round().clamp(10.0, 15.0) as u32;
+            let gw = (gh as f32 * 0.62).round().max(6.0) as u32;
+            let gap = 2u32;
+            let total_w: u32 = txt
+            .chars()
+            .map(|c| match c {
+                '1' => (gw / 2).max(4),
+                '/' => (gw * 2 / 3).max(5),
+                ' ' => 4,
+                _ => gw,
+            } + gap)
+            .sum();
+            let start_x = rx + rw.saturating_sub(total_w) / 2;
+            let start_y = ry + rh.saturating_sub(gh) / 2;
+            let mut cx = start_x;
+            for ch in txt.chars() {
+                if ch == ' ' {
+                    cx += 4;
+                    continue;
+                }
+                let cw = match ch {
+                    '1' => (gw / 2).max(4),
+                    '/' => (gw * 2 / 3).max(5),
+                    _ => gw,
+                };
+                draw_stroke_glyph(dst, ch, cx, start_y, cw, gh, 2, fg);
+                cx += cw + gap;
+            }
+        };
+
+    // 绘制耐久 `80 / 80`、步数 `1`、进展 `0/4500`、品质 `0/10500`（严格位于普通 HQ 位置）
+    draw_text_centered_in_roi(&mut img, normal_rois.durability, "80/80");
+    draw_text_centered_in_roi(&mut img, normal_rois.step_count, "1");
+    draw_text_centered_in_roi(&mut img, normal_rois.progress, "0/4500");
+    draw_text_centered_in_roi(&mut img, normal_rois.quality, "0/10500");
+
+    // 绘制状态球（白色通常态）
+    let orb = cal.to_pixel_rect(normal_rois.condition_orb);
+    let ocx = (orb.x + orb.width * 0.5) as i32;
+    let ocy = (orb.y + orb.height * 0.5) as i32;
+    for dy in -5..=5 {
+        for dx in -5..=5 {
+            if dx * dx + dy * dy <= 25 {
+                let px = (ocx + dx).clamp(0, frame_w as i32 - 1) as u32;
+                let py = (ocy + dy).clamp(0, frame_h as i32 - 1) as u32;
+                img.put_pixel(px, py, Rgba([228, 232, 238, 255]));
+            }
+        }
+    }
+
+    // 绘制底部「作业中止」按钮暗色块
+    let ab = cal.to_pixel_rect(normal_rois.abort_button);
+    for y in (ab.y as u32)..((ab.y + ab.height) as u32).min(frame_h) {
+        for x in (ab.x as u32)..((ab.x + ab.width) as u32).min(frame_w) {
+            img.put_pixel(x, y, Rgba([66, 68, 74, 255]));
+        }
+    }
+
+    // 绘制独立 `_ParameterWidget`（512×44 @ 1.0x）：满紫 CP 条 + 可选故障 CP 文本
+    let (px0, py0) = param_origin;
+    for y in py0..(py0 + 44).min(frame_h) {
+        for x in px0..(px0 + 512).min(frame_w) {
+            img.put_pixel(x, y, Rgba([34, 34, 38, 255]));
+        }
+    }
+    let pcal = WindowCalibration {
+        origin_x: px0 as f32,
+        origin_y: py0 as f32,
+        eff_scale: 1.0,
+        base_width: 512.0,
+        base_height: 44.0,
+    };
+    let prois = ParameterWidgetRois::default();
+    let bar = pcal.to_pixel_rect(prois.cp_bar);
+    for y in (bar.y as u32)..((bar.y + bar.height) as u32).min(frame_h) {
+        for x in (bar.x as u32)..((bar.x + bar.width) as u32).min(frame_w) {
+            img.put_pixel(x, y, Rgba([185, 84, 235, 255]));
+        }
+    }
+    if let Some(cp_txt) = corrupt_cp_text {
+        let r = pcal.to_pixel_rect(prois.cp_value);
+        let mut cx = r.x.round() as u32 + 12;
+        let cy = r.y.round() as u32 + 3;
+        for ch in cp_txt.chars() {
+            let cw = if ch == '1' { 4 } else { 7 };
+            draw_stroke_glyph(&mut img, ch, cx, cy, cw, 11, 2, fg);
+            cx += cw + 2;
+        }
+    }
+
+    img
+}
+
+#[test]
+fn normal_hq_100pct_layout_aligns_progress_quality_and_guards_full_bar_cp12() {
+    let img = draw_synthetic_normal_hq_100pct_frame(1626, 828, (540, 220), (550, 740), Some("12"));
+    let syn_cal = WindowCalibration {
+        origin_x: 540.0,
+        origin_y: 220.0,
+        eff_scale: 1.0,
+        base_width: 476.0,
+        base_height: 379.0,
+    };
+    let param_cal = WindowCalibration {
+        origin_x: 550.0,
+        origin_y: 740.0,
+        eff_scale: 1.0,
+        base_width: 512.0,
+        base_height: 44.0,
+    };
+    let reader = SynthesisFrameReader::default().with_max_cp(664);
+    let out = reader.read_frame_calibrated(&img, &syn_cal, Some(&param_cal), None);
+
+    assert!(out.observation.window_open);
+    assert!(
+        (out.effective_rois.progress.y - SynthesisWindowRois::default().progress.y).abs()
+            >= SynthesisWindowRois::NORMAL_HQ_PQ_DY * 0.5,
+        "100% 缩放普通 HQ 配方必须选中 Normal HQ ROI 偏移，而不是误回退到收藏品偏移: {:?}",
+        out.effective_rois.progress
+    );
+    assert_eq!(
+        out.observation.progress,
+        Some(ValuePair::new(0, 4500)),
+        "进展不得被切底误读为 2/6522"
+    );
+    assert_eq!(
+        out.observation.quality,
+        Some(ValuePair::new(0, 10500)),
+        "品质不得被切底误读为 2/12522"
+    );
+    assert_eq!(out.observation.durability, Some(ValuePair::new(80, 80)));
+    assert_eq!(
+        out.observation.cp, None,
+        "紫色满条 CP (bar_fill>=0.70) 下绝不能接受 OCR 噪声 12/664"
+    );
+}

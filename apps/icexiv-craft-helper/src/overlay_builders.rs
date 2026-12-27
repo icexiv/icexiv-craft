@@ -8,7 +8,8 @@ use overlay::{
     OverlayPrimitive, OverlayScene, SparklineSeries, StrokeStyle,
 };
 use vision::{
-    ActionDispatch, SkillDispatchTable, SynthesisObservation, SynthesisWindowRois, ValuePair,
+    ActionDispatch, AnchorPrior, CharacterWindowRois, ExpBarReading, ExpBarRois,
+    ParameterWidgetRois, SkillDispatchTable, SynthesisObservation, SynthesisWindowRois, ValuePair,
     WindowCalibration, resolve_hotbar_action,
 };
 
@@ -24,10 +25,18 @@ pub type DatSnapshot = FfxivProfileSnapshot;
 /// `GeometryCalibration` 语义别名
 pub type CalibrationOffset = GeometryCalibration;
 
-/// 需要叠加显示的重点制作 / 宇宙探索窗口及其视觉配色
+/// 需要叠加显示的重点制作 / 宇宙探索 / 角色与状态栏窗口及其视觉配色
 const TRACKED_CRAFT_WINDOWS: &[(&str, &str, Color, bool)] = &[
     ("Synthesis", "制作作业 (Synthesis)", Color::GREEN, false),
     ("RecipeNote", "制作笔记 (RecipeNote)", Color::CYAN, false),
+    ("Character", "角色面板 (Character)", Color::AMBER, false),
+    (
+        "_ParameterWidget",
+        "状态栏 (_ParameterWidget)",
+        Color::rgb(176, 132, 255),
+        false,
+    ),
+    ("_Exp", "经验条 (_Exp)", Color::rgb(110, 178, 250), false),
     ("WKSRecipeNotebook", "宇宙制作笔记", Color::VIOLET, true),
     ("WKSMission", "宇宙任务面板", Color::VIOLET, true),
     ("WKSMissionInfomation", "宇宙任务追踪", Color::VIOLET, true),
@@ -52,17 +61,44 @@ pub fn build_addon_layout_scene_with_scale(
     calibration: &CalibrationOffset,
     buffer_to_game_scale: f32,
 ) -> OverlayScene {
+    build_addon_layout_scene_with_live_synthesis(
+        snapshot,
+        job,
+        frame_size,
+        calibration,
+        buffer_to_game_scale,
+        None,
+        (0.0, 0.0),
+    )
+}
+
+/// 构建 `ADDON.DAT` 布局调试场景；当实时视觉已跟踪到拖动后的 `Synthesis` 窗口时，
+/// 同步将制作作业绿框跟随到 `live_synthesis_rect`（不再死钉在未落盘的旧 `ADDON.DAT` 坐标上）。
+pub fn build_addon_layout_scene_with_live_synthesis(
+    snapshot: &DatSnapshot,
+    job: DoHJob,
+    frame_size: (u32, u32),
+    calibration: &CalibrationOffset,
+    buffer_to_game_scale: f32,
+    live_synthesis_rect: Option<PixelRect>,
+    live_relocation_offset: (f32, f32),
+) -> OverlayScene {
     let mut scene = OverlayScene::new();
     let projector =
         AddonGeometryProjector::new(&snapshot.addon, &snapshot.cfg, frame_size, *calibration)
             .with_buffer_to_game_scale(buffer_to_game_scale);
 
-    // 1. 制作与宇宙探索关键窗口预测框
+    // 1. 制作、角色、状态栏与宇宙探索关键窗口预测框
     for &(addon_name, label, color, dashed) in TRACKED_CRAFT_WINDOWS {
         let Some(entry) = snapshot.addon.get_by_name(addon_name) else {
             continue;
         };
-        let rect = projector.project_entry(entry);
+        let is_live_followed = addon_name == "Synthesis" && live_synthesis_rect.is_some();
+        let rect = if is_live_followed {
+            live_synthesis_rect.expect("checked is_some")
+        } else {
+            projector.project_entry(entry)
+        };
         let style = if dashed {
             StrokeStyle::Dashed {
                 dash: 6.0,
@@ -85,13 +121,23 @@ pub fn build_addon_layout_scene_with_scale(
             },
         );
         let eff_pct = projector.effective_entry_scale(entry) * 100.0;
+        let offset_tag = if is_live_followed
+            && (live_relocation_offset.0.abs() > 3.0 || live_relocation_offset.1.abs() > 3.0)
+        {
+            format!(
+                " · 已跟随({:+.0},{:+.0})",
+                live_relocation_offset.0, live_relocation_offset.1
+            )
+        } else {
+            String::new()
+        };
         scene.push(
             LAYER_ADDON_LAYOUT,
             OverlayPrimitive::Label {
                 space: CoordSpace::WindowFramePixel,
                 x: rect.x + 4.0,
                 y: rect.y + 4.0,
-                text: format!("{label}  {eff_pct:.0}%"),
+                text: format!("{label}  {eff_pct:.0}%{offset_tag}"),
                 text_color: color,
                 bg_color: Color::LABEL_BG,
                 font_size: 12.0,
@@ -414,6 +460,230 @@ pub fn build_vision_roi_scene(
         Color::AMBER,
         StrokeStyle::Solid,
     );
+
+    scene
+}
+
+/// 在 `LAYER_VISION_ROIS` 图层绘制辅助 OCR 窗口调试框：
+/// - 角色面板 (`Character`) 外框 + 作业精度 / 加工精度 / 制作力 / CP条 / 状态页角标 ROI
+/// - 状态栏 (`_ParameterWidget`) 外框 + CP条 / CP数值 ROI
+/// - 经验条 (`_Exp`) 外框 + 职业/等级 OCR ROI
+pub fn build_auxiliary_vision_roi_scene(
+    snapshot: &DatSnapshot,
+    frame_size: (u32, u32),
+    calibration: &CalibrationOffset,
+    buffer_to_game_scale: f32,
+    cp_reading: Option<ValuePair>,
+    exp_bar: Option<&ExpBarReading>,
+) -> OverlayScene {
+    let mut scene = OverlayScene::new();
+    let projector =
+        AddonGeometryProjector::new(&snapshot.addon, &snapshot.cfg, frame_size, *calibration)
+            .with_buffer_to_game_scale(buffer_to_game_scale);
+
+    // 1. 状态栏 (_ParameterWidget): CP 进度条 + CP 数值 OCR ROI
+    if let Some(entry) = snapshot.addon.get_by_name("_ParameterWidget") {
+        let projected = projector.project_entry(entry);
+        let cal = WindowCalibration::from_prior(AnchorPrior {
+            projected_window: projected,
+            base_width: f32::from(entry.width.max(1)),
+            base_height: f32::from(entry.height.max(1)),
+        });
+        let rois = ParameterWidgetRois::default();
+        let accent = Color::rgb(176, 132, 255);
+
+        scene.push(
+            LAYER_VISION_ROIS,
+            OverlayPrimitive::Rect {
+                space: CoordSpace::WindowFramePixel,
+                x: projected.x,
+                y: projected.y,
+                width: projected.width,
+                height: projected.height,
+                fill: Some(accent.with_alpha(14)),
+                stroke: Some((
+                    accent.with_alpha(220),
+                    1.8,
+                    StrokeStyle::Dashed {
+                        dash: 5.0,
+                        gap: 3.0,
+                    },
+                )),
+                radius: 3.0,
+            },
+        );
+        scene.push(
+            LAYER_VISION_ROIS,
+            OverlayPrimitive::Label {
+                space: CoordSpace::WindowFramePixel,
+                x: projected.x + 2.0,
+                y: (projected.y - 20.0).max(2.0),
+                text: format!("状态栏 (_ParameterWidget) · scale {:.2}", cal.eff_scale),
+                text_color: accent,
+                bg_color: Color::LABEL_BG,
+                font_size: 11.5,
+                padding: (4.5, 2.0),
+                radius: 3.0,
+            },
+        );
+
+        push_roi_box(
+            &mut scene,
+            cal.to_pixel_rect(rois.cp_bar),
+            "ROI: CP条",
+            Color::VIOLET,
+            StrokeStyle::Dashed {
+                dash: 4.0,
+                gap: 3.0,
+            },
+        );
+        let cp_label = cp_reading
+            .map(|cp| format!("CP {}/{}", cp.current, cp.max))
+            .unwrap_or_else(|| "ROI: CP数值".to_string());
+        push_roi_box_below(
+            &mut scene,
+            cal.to_pixel_rect(rois.cp_value),
+            &cp_label,
+            Color::rgb(206, 168, 255),
+            StrokeStyle::Solid,
+        );
+    }
+
+    // 2. 角色面板 (Character): 三围 OCR ROI（作业精度 / 加工精度 / 制作力 + 辅助锚点）
+    if let Some(entry) = snapshot.addon.get_by_name("Character") {
+        let projected = projector.project_entry(entry);
+        let cal = WindowCalibration::from_prior(AnchorPrior {
+            projected_window: projected,
+            base_width: f32::from(entry.width.max(1)),
+            base_height: f32::from(entry.height.max(1)),
+        });
+        let rois = CharacterWindowRois::default();
+
+        scene.push(
+            LAYER_VISION_ROIS,
+            OverlayPrimitive::Rect {
+                space: CoordSpace::WindowFramePixel,
+                x: projected.x,
+                y: projected.y,
+                width: projected.width,
+                height: projected.height,
+                fill: Some(Color::AMBER.with_alpha(12)),
+                stroke: Some((
+                    Color::AMBER.with_alpha(220),
+                    1.8,
+                    StrokeStyle::Dashed {
+                        dash: 6.0,
+                        gap: 4.0,
+                    },
+                )),
+                radius: 3.0,
+            },
+        );
+        scene.push(
+            LAYER_VISION_ROIS,
+            OverlayPrimitive::Label {
+                space: CoordSpace::WindowFramePixel,
+                x: projected.x + 2.0,
+                y: (projected.y - 20.0).max(2.0),
+                text: format!(
+                    "角色面板 (Character) · 三围 OCR · scale {:.2}",
+                    cal.eff_scale
+                ),
+                text_color: Color::AMBER,
+                bg_color: Color::LABEL_BG,
+                font_size: 11.5,
+                padding: (4.5, 2.0),
+                radius: 3.0,
+            },
+        );
+
+        push_roi_box(
+            &mut scene,
+            cal.to_pixel_rect(rois.stats_tab_indicator),
+            "状态页角标",
+            Color::AMBER,
+            StrokeStyle::Dashed {
+                dash: 3.0,
+                gap: 2.0,
+            },
+        );
+        push_roi_box(
+            &mut scene,
+            cal.to_pixel_rect(rois.cp_bar),
+            "ROI: CP条",
+            Color::VIOLET,
+            StrokeStyle::Dashed {
+                dash: 4.0,
+                gap: 3.0,
+            },
+        );
+        push_roi_box_below(
+            &mut scene,
+            cal.to_pixel_rect(rois.max_cp),
+            "ROI: 制作力",
+            Color::rgb(206, 168, 255),
+            StrokeStyle::Solid,
+        );
+        push_roi_box(
+            &mut scene,
+            cal.to_pixel_rect(rois.craftsmanship),
+            "ROI: 作业精度",
+            Color::GREEN,
+            StrokeStyle::Solid,
+        );
+        push_roi_box_below(
+            &mut scene,
+            cal.to_pixel_rect(rois.control),
+            "ROI: 加工精度",
+            Color::CYAN,
+            StrokeStyle::Solid,
+        );
+    }
+
+    // 3. 经验条 (_Exp): 职业名 + 等级识别 ROI
+    if let Some(entry) = snapshot.addon.get_by_name("_Exp") {
+        let projected = projector.project_entry(entry);
+        let cal = WindowCalibration::from_prior(AnchorPrior {
+            projected_window: projected,
+            base_width: f32::from(entry.width.max(1)),
+            base_height: f32::from(entry.height.max(1)),
+        });
+        let rois = ExpBarRois::default();
+        let accent = Color::rgb(110, 178, 250);
+
+        scene.push(
+            LAYER_VISION_ROIS,
+            OverlayPrimitive::Rect {
+                space: CoordSpace::WindowFramePixel,
+                x: projected.x,
+                y: projected.y,
+                width: projected.width,
+                height: projected.height,
+                fill: Some(accent.with_alpha(14)),
+                stroke: Some((
+                    accent.with_alpha(220),
+                    1.6,
+                    StrokeStyle::Dashed {
+                        dash: 5.0,
+                        gap: 3.0,
+                    },
+                )),
+                radius: 3.0,
+            },
+        );
+        let exp_label = match exp_bar.and_then(|e| e.job.map(|j| (j, e.level))) {
+            Some((job, Some(lv))) => format!("经验条: {} Lv.{lv}", job.full_name_cn()),
+            Some((job, None)) => format!("经验条: {}", job.full_name_cn()),
+            None => "ROI: 职业/等级 (_Exp)".to_string(),
+        };
+        push_roi_box_below(
+            &mut scene,
+            cal.to_pixel_rect(rois.job_level_row),
+            &exp_label,
+            accent,
+            StrokeStyle::Solid,
+        );
+    }
 
     scene
 }

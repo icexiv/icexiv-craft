@@ -13,7 +13,7 @@ use crate::calibration::{
 use crate::condition::{
     ConditionClassification, ConditionTextHint, OrbClassification, classify_condition_joint,
 };
-use crate::digit_ocr::{DigitReadMode, read_fraction, read_uint};
+use crate::digit_ocr::{DigitReadMode, binarize_roi, extract_components, read_fraction, read_uint};
 use crate::{SynthesisObservation, ValuePair};
 
 /// `Synthesis` 窗口底部居中金色双箭头展开钮（`▲▲`）的实机标定归一化质心
@@ -53,6 +53,15 @@ pub struct FrameReadOutput {
     pub buff_panel_empty: Option<bool>,
 }
 
+/// 制作窗口暂时失锁（如玩家在游戏内拖动面板）时，保留上次 `live_offset` 的宽容帧数
+const LIVE_OFFSET_MISS_LIMIT: u8 = 8;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct LiveOffsetState {
+    offset: Option<(f32, f32)>,
+    miss_streak: u8,
+}
+
 /// FF14 制作窗口 + `_ParameterWidget` 无头实时状态读取器
 #[derive(Debug)]
 pub struct SynthesisFrameReader {
@@ -62,8 +71,8 @@ pub struct SynthesisFrameReader {
     pub known_max_cp: Option<u32>,
     /// 先验框读不到制作窗时，是否启用整帧轻量化自动重定位（默认开启）
     pub auto_relocate: bool,
-    /// 最近一次锁定成功的实时窗口偏移 `(live_dx, live_dy)`（热路径零开销直接命中）
-    live_offset: Mutex<Option<(f32, f32)>>,
+    /// 最近一次锁定成功的实时窗口偏移 `(live_dx, live_dy)` 与宽容失锁计数（热路径零开销直接命中）
+    live_offset: Mutex<LiveOffsetState>,
 }
 
 impl Default for SynthesisFrameReader {
@@ -73,14 +82,14 @@ impl Default for SynthesisFrameReader {
             parameter_rois: ParameterWidgetRois::default(),
             known_max_cp: None,
             auto_relocate: true,
-            live_offset: Mutex::new(None),
+            live_offset: Mutex::new(LiveOffsetState::default()),
         }
     }
 }
 
 impl Clone for SynthesisFrameReader {
     fn clone(&self) -> Self {
-        let cached = self.live_offset.lock().ok().and_then(|g| *g);
+        let cached = self.live_offset.lock().ok().map(|g| *g).unwrap_or_default();
         Self {
             synthesis_rois: self.synthesis_rois,
             parameter_rois: self.parameter_rois,
@@ -104,19 +113,32 @@ impl SynthesisFrameReader {
 
     /// 读取当前锁定的实时自动重定位偏移（相对 `ADDON.DAT` 先验框）
     pub fn live_offset(&self) -> Option<(f32, f32)> {
-        self.live_offset.lock().ok().and_then(|g| *g)
+        self.live_offset.lock().ok().and_then(|g| g.offset)
     }
 
     /// 清空已锁定的自动重定位偏移（例如切换角色或手动重置时）
     pub fn reset_live_offset(&self) {
         if let Ok(mut g) = self.live_offset.lock() {
-            *g = None;
+            *g = LiveOffsetState::default();
         }
     }
 
     fn set_live_offset(&self, offset: Option<(f32, f32)>) {
         if let Ok(mut g) = self.live_offset.lock() {
-            *g = offset;
+            g.offset = offset;
+            g.miss_streak = 0;
+        }
+    }
+
+    fn record_live_offset_miss(&self) {
+        if let Ok(mut g) = self.live_offset.lock()
+            && g.offset.is_some()
+        {
+            g.miss_streak = g.miss_streak.saturating_add(1);
+            if g.miss_streak >= LIVE_OFFSET_MISS_LIMIT {
+                g.offset = None;
+                g.miss_streak = 0;
+            }
         }
     }
 
@@ -195,21 +217,33 @@ impl SynthesisFrameReader {
             if cur > 2000 {
                 return None;
             }
-            let max_cp = self.known_max_cp.unwrap_or_else(|| {
-                let bar_rect = pc.to_clamped_pixel_rect(self.parameter_rois.cp_bar, fw, fh);
-                estimate_max_cp_from_bar(frame, bar_rect, cur).unwrap_or(cur)
-            });
+            let bar_rect = pc.to_clamped_pixel_rect(self.parameter_rois.cp_bar, fw, fh);
+            let bar_fill = measure_cp_bar_fill_ratio(frame, bar_rect);
+            if let Some(known) = self.known_max_cp {
+                // 防止 _ParameterWidget 轻微偏移或背景噪点把满蓝 664 误读成 12（导致 CP 12/12 与 Signal B 误触）
+                if known >= 150 && cur < 40 && conf < 0.72 {
+                    return None;
+                }
+                if known >= 150 && bar_fill.is_some_and(|r| r >= 0.70) && cur * 3 < known {
+                    return None;
+                }
+            }
+            let max_cp = self
+                .known_max_cp
+                .unwrap_or_else(|| estimate_max_cp_from_bar_ratio(bar_fill, cur).unwrap_or(cur));
             Some((ValuePair::new(cur, max_cp.max(cur)), conf))
         });
 
         let scale_ratio = (syn_cal.eff_scale / 1.5).max(0.5);
-        let local_search_y = (28.0 * scale_ratio).max(18.0);
+        let local_search_y = (36.0 * scale_ratio).max(28.0);
+        let drag_search_y = (96.0 * scale_ratio).max(76.0);
 
         // 1. 热路径：若已锁定实时偏移 `(live_dx, live_dy)`，先用 `工次` 下方水平分割线做 1px 精对准再读取
         let cached_offset = self.live_offset();
         if let Some((dx, dy)) = cached_offset {
             let shifted_cal = shift_calibration(syn_cal, dx, dy);
             let aligned_cal = refine_origin_via_divider(frame, &shifted_cal, local_search_y)
+                .or_else(|| refine_origin_via_divider(frame, &shifted_cal, drag_search_y))
                 .unwrap_or(shifted_cal);
             if let Some(fields) = self.read_core_fields_at(frame, &aligned_cal) {
                 let live_dx = aligned_cal.origin_x - syn_cal.origin_x;
@@ -218,9 +252,7 @@ impl SynthesisFrameReader {
                     self.set_live_offset(None);
                     (0.0, 0.0)
                 } else {
-                    if (live_dx - dx).abs() >= 0.5 || (live_dy - dy).abs() >= 0.5 {
-                        self.set_live_offset(Some((live_dx, live_dy)));
-                    }
+                    self.set_live_offset(Some((live_dx, live_dy)));
                     (live_dx, live_dy)
                 };
                 return self.finalize_open_output(
@@ -235,7 +267,7 @@ impl SynthesisFrameReader {
             }
         }
 
-        // 2. 尝试原始 `ADDON.DAT` 先验位置（先以水平分割线 1px 精对准收束 ±28px 内的锚点/拖动/练习窗偏差）
+        // 2. 尝试原始 `ADDON.DAT` 先验位置（先以水平分割线 1px 精对准收束 ±36px 内的锚点/拖动/练习窗偏差）
         let prior_aligned = refine_origin_via_divider(frame, syn_cal, local_search_y);
         if let Some(aligned_cal) = prior_aligned {
             if let Some(fields) = self.read_core_fields_at(frame, &aligned_cal) {
@@ -293,10 +325,8 @@ impl SynthesisFrameReader {
             );
         }
 
-        // 确认制作窗口当前未开启
-        if cached_offset.is_some() {
-            self.set_live_offset(None);
-        }
+        // 确认制作窗口当前未开启（拖动/遮挡期间短暂保留上次偏移，避免单帧失锁导致丢失追踪）
+        self.record_live_offset_miss();
         FrameReadOutput {
             observation: SynthesisObservation {
                 window_open: false,
@@ -543,10 +573,10 @@ impl SynthesisFrameReader {
 
         let r_upper = rect_ds(0.04, 0.96, 0.04, 0.48);
         let r_lower = rect_ds(0.06, 0.94, 0.56, 0.80);
-        let r_abort = rect_ds(0.73, 0.97, 0.88, 0.95);
-        let r_chev = rect_ds(0.44, 0.56, 0.85, 0.96);
-        let r_flank_l = rect_ds(0.32, 0.42, 0.85, 0.96);
-        let r_flank_r = rect_ds(0.58, 0.68, 0.85, 0.96);
+        let r_abort = rect_ds(0.72, 0.98, 0.86, 0.98);
+        let r_chev = rect_ds(0.42, 0.58, 0.84, 0.98);
+        let r_flank_l = rect_ds(0.30, 0.40, 0.84, 0.98);
+        let r_flank_r = rect_ds(0.60, 0.70, 0.84, 0.98);
 
         let box_ratio =
             |sat: &[u32], ox: usize, oy: usize, r: (usize, usize, usize, usize, f32)| -> f32 {
@@ -560,33 +590,38 @@ impl SynthesisFrameReader {
                 sum as f32 / r.4
             };
 
-        // 2. 以 2×4 = 8px 步长整帧初筛
+        // 2. 以 2×DS 步长整帧初筛（允许 100% 缩放下更细的金色双箭头通过初筛）
         let max_ox = dw - win_dw;
         let max_oy = dh - win_dh;
         let mut peaks: Vec<(f32, f32, f32)> = Vec::new();
+        let min_chev_ratio = if prior.eff_scale <= 1.15 {
+            0.015
+        } else {
+            0.025
+        };
 
         for oy in (0..=max_oy).step_by(2) {
             for ox in (0..=max_ox).step_by(2) {
                 let chev = box_ratio(&sat_gold, ox, oy, r_chev);
-                if chev < 0.03 {
+                if chev < min_chev_ratio {
                     continue;
                 }
                 let lower = box_ratio(&sat_vdark, ox, oy, r_lower);
-                if lower < 0.45 {
+                if lower < 0.42 {
                     continue;
                 }
                 let upper = box_ratio(&sat_dark, ox, oy, r_upper);
-                if upper < 0.40 {
+                if upper < 0.38 {
                     continue;
                 }
                 let abort = box_ratio(&sat_dark, ox, oy, r_abort);
-                if abort < 0.40 {
+                if abort < 0.35 {
                     continue;
                 }
                 let flank = 0.5
                     * (box_ratio(&sat_gold, ox, oy, r_flank_l)
                         + box_ratio(&sat_gold, ox, oy, r_flank_r));
-                if flank > chev * 0.70 {
+                if flank > chev * 0.75 {
                     continue;
                 }
 
@@ -595,22 +630,18 @@ impl SynthesisFrameReader {
             }
         }
 
-        if peaks.is_empty() {
-            return None;
-        }
-
         if !peaks.is_empty() {
             peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
         }
         let nms_dist_sq = (win_w * 0.22).max(40.0).powi(2);
-        let mut selected: Vec<(f32, f32)> = Vec::with_capacity(4);
+        let mut selected: Vec<(f32, f32)> = Vec::with_capacity(6);
         for &(_, cx, cy) in &peaks {
             let too_close = selected
                 .iter()
                 .any(|&(sx, sy)| (cx - sx).powi(2) + (cy - sy).powi(2) < nms_dist_sq);
             if !too_close {
                 selected.push((cx, cy));
-                if selected.len() >= 4 {
+                if selected.len() >= 6 {
                     break;
                 }
             }
@@ -626,7 +657,7 @@ impl SynthesisFrameReader {
             (0.0, -12.0),
             (0.0, 12.0),
         ];
-        let relocate_divider_search_y = (42.0 * (prior.eff_scale / 1.5).max(0.5)).max(24.0);
+        let relocate_divider_search_y = (48.0 * (prior.eff_scale / 1.5).max(0.5)).max(28.0);
 
         for (cx, cy) in selected {
             let (base_x, base_y) =
@@ -642,8 +673,8 @@ impl SynthesisFrameReader {
             // 优先通过横贯全窗的水平分割线将原点直接收束到 ≤ 1px，避免降采样或双箭头偏差导致子 ROI 切字
             if let Some(aligned_cal) =
                 refine_origin_via_divider(frame, &base_cal, relocate_divider_search_y)
-                && detect_synthesis_panel_signature(frame, &aligned_cal, &self.synthesis_rois)
                 && let Some(fields) = self.read_core_fields_at(frame, &aligned_cal)
+                && detect_synthesis_panel_signature(frame, &aligned_cal, &fields.effective_rois)
                 && fields.dur_read.is_some()
                 && fields.prog_read.is_some()
             {
@@ -660,15 +691,67 @@ impl SynthesisFrameReader {
                     base_width: prior.base_width,
                     base_height: prior.base_height,
                 };
-                if !detect_synthesis_panel_signature(frame, &cand_cal, &self.synthesis_rois) {
-                    continue;
-                }
                 if let Some(fields) = self.read_core_fields_at(frame, &cand_cal) {
-                    // 自动重定位必须同时通过耐久 + 进展 OCR 交叉验证，杜绝任何非制作窗误锁定
-                    if fields.dur_read.is_some() && fields.prog_read.is_some() {
+                    // 自动重定位必须同时通过面板签名 + 耐久 + 进展 OCR 交叉验证，杜绝任何非制作窗误锁定
+                    if detect_synthesis_panel_signature(frame, &cand_cal, &fields.effective_rois)
+                        && fields.dur_read.is_some()
+                        && fields.prog_read.is_some()
+                    {
                         return Some((cand_cal, fields));
                     }
                 }
+            }
+        }
+
+        // 4. 兜底路径：当底部双箭头被鼠标/弹窗遮挡或在 100% 缩放下降采样漏检时，
+        //    直接基于暗灰面板双区域（上半区 + 下半极暗 Buff 区）初筛 + 水平分割线 1px 精对准重定位。
+        let mut dark_peaks: Vec<(f32, f32, f32)> = Vec::new();
+        for oy in (0..=max_oy).step_by(3) {
+            for ox in (0..=max_ox).step_by(3) {
+                let lower = box_ratio(&sat_vdark, ox, oy, r_lower);
+                if lower < 0.58 {
+                    continue;
+                }
+                let upper = box_ratio(&sat_dark, ox, oy, r_upper);
+                if upper < 0.52 {
+                    continue;
+                }
+                let abort = box_ratio(&sat_dark, ox, oy, r_abort);
+                if abort < 0.42 {
+                    continue;
+                }
+                let score = upper + 1.5 * lower + abort;
+                dark_peaks.push((score, (ox * DS) as f32, (oy * DS) as f32));
+            }
+        }
+        dark_peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut dark_selected: Vec<(f32, f32)> = Vec::with_capacity(4);
+        for &(_, cx, cy) in &dark_peaks {
+            let too_close = dark_selected
+                .iter()
+                .any(|&(sx, sy)| (cx - sx).powi(2) + (cy - sy).powi(2) < nms_dist_sq);
+            if !too_close {
+                dark_selected.push((cx, cy));
+                if dark_selected.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        for (cx, cy) in dark_selected {
+            let base_cal = WindowCalibration {
+                origin_x: cx.clamp(0.0, (fw as f32 - win_w).max(0.0)),
+                origin_y: cy.clamp(0.0, (fh as f32 - win_h).max(0.0)),
+                eff_scale: prior.eff_scale,
+                base_width: prior.base_width,
+                base_height: prior.base_height,
+            };
+            if let Some(aligned_cal) =
+                refine_origin_via_divider(frame, &base_cal, relocate_divider_search_y)
+                && let Some(fields) = self.read_core_fields_at(frame, &aligned_cal)
+                && fields.dur_read.is_some()
+                && fields.prog_read.is_some()
+            {
+                return Some((aligned_cal, fields));
             }
         }
 
@@ -739,6 +822,14 @@ fn refine_origin_via_divider(
     let mut best_ridge_luma = 0.0f32;
     let mut best_bg_luma = 0.0f32;
 
+    let is_low_scale = cal.eff_scale <= 1.15;
+    let min_l_mid = if is_low_scale { 68.0 } else { 80.0 };
+    let max_l_up = if is_low_scale { 68.0 } else { 62.0 };
+    let max_l_dn = if is_low_scale { 76.0 } else { 72.0 };
+    let min_diff_up = if is_low_scale { 24.0 } else { 40.0 };
+    let min_diff_dn = if is_low_scale { 16.0 } else { 26.0 };
+    let min_coverage = if is_low_scale { 0.65 } else { 0.72 };
+
     for y in y_min..=y_max {
         let yu = y as u32;
         let y_up = (y - groove_dy) as u32;
@@ -765,13 +856,13 @@ fn refine_origin_via_divider(
             let diff_up = l_mid - l_up;
             let diff_dn = l_mid - l_dn;
             total += 1;
-            if l_mid >= 80.0
-                && c_mid <= 24
-                && c_dn <= 26
-                && l_up <= 62.0
-                && l_dn <= 72.0
-                && diff_up >= 40.0
-                && diff_dn >= 26.0
+            if l_mid >= min_l_mid
+                && c_mid <= 26
+                && c_dn <= 28
+                && l_up <= max_l_up
+                && l_dn <= max_l_dn
+                && diff_up >= min_diff_up
+                && diff_dn >= min_diff_dn
             {
                 passed += 1;
                 contrast_sum += diff_up + diff_dn;
@@ -785,7 +876,7 @@ fn refine_origin_via_divider(
             continue;
         }
         let coverage = passed as f32 / total as f32;
-        if coverage < 0.72 {
+        if coverage < min_coverage {
             continue;
         }
         let score = (contrast_sum / passed as f32) * coverage;
@@ -893,7 +984,7 @@ fn resolve_effective_rois(
     let warm_border_ratio = |norm_y: f32| -> f32 {
         let cy = (syn_cal.origin_y + norm_y * win_h).round() as i32;
         let mut best_ratio = 0.0f32;
-        for dy in -1..=1 {
+        for dy in -2..=2 {
             let yi = cy + dy;
             if yi < 0 || yi >= fh as i32 {
                 continue;
@@ -973,11 +1064,94 @@ fn resolve_effective_rois(
 
     let col_rim = rim_contrast(QUALITY_BAR_RIM_COLLECTABLE_NORM_Y);
     let nor_rim = rim_contrast(QUALITY_BAR_RIM_NORMAL_HQ_NORM_Y);
-    if nor_rim >= 22.0 && nor_rim > col_rim + 12.0 {
-        base_rois.with_normal_hq_offset()
+    let (rim_min, rim_margin) = if syn_cal.eff_scale <= 1.15 {
+        (14.0, 6.0)
+    } else {
+        (20.0, 10.0)
+    };
+    if nor_rim >= rim_min && nor_rim > col_rim + rim_margin {
+        return base_rois.with_normal_hq_offset();
+    }
+    if col_rim >= rim_min && col_rim > nor_rim + rim_margin {
+        return base_rois;
+    }
+
+    // 信号 3（100% 缩放 / 满品质蓝条兜底）：直接对比收藏品位与普通 HQ 位下 `进展`/`品质` 数字的
+    // 垂直居中度、切边惩罚与 OCR 置信度，杜绝普通 HQ 配方（如宇宙探索「统一规格的强化绳索」）
+    // 被误判为收藏品位而把 `0/4500`、`0/10500` 下半截切掉误读为 `2/6522`、`2/12522`！
+    let normal_rois = base_rois.with_normal_hq_offset();
+    let score_col = score_pq_roi_alignment(frame, syn_cal, &base_rois);
+    let score_nor = score_pq_roi_alignment(frame, syn_cal, &normal_rois);
+    if score_nor > score_col + 0.15 {
+        normal_rois
     } else {
         base_rois
     }
+}
+
+/// 评估候选 `SynthesisWindowRois` 在当前帧上对 `进展`/`品质` 数字串的垂直贴合质量
+/// （重罚上下边缘触边截断，奖励完整分数识别与垂直居中）。
+fn score_pq_roi_alignment(
+    frame: &RgbaImage,
+    syn_cal: &WindowCalibration,
+    rois: &SynthesisWindowRois,
+) -> f32 {
+    let (fw, fh) = frame.dimensions();
+    let mut total = 0.0f32;
+    for roi in [rois.progress, rois.quality] {
+        let rect = syn_cal.to_clamped_pixel_rect(roi, fw, fh);
+        let Some(crop) = crop_rect(frame, rect) else {
+            continue;
+        };
+        let (cw, ch) = crop.dimensions();
+        if cw < 8 || ch < 8 {
+            continue;
+        }
+        if let Some((pair, conf)) = read_fraction(&crop, DigitReadMode::DarkPanel)
+            && pair.max > 0
+            && pair.max <= 200_000
+        {
+            total += 1.0 + conf.clamp(0.0, 1.0) * 0.5;
+        }
+        let Some(mask) = binarize_roi(&crop, DigitReadMode::DarkPanel) else {
+            continue;
+        };
+        let comps = extract_components(&mask, cw as usize, ch as usize);
+        if comps.is_empty() {
+            continue;
+        }
+        let mut min_y = ch as usize;
+        let mut max_y = 0usize;
+        let mut sum_cy = 0.0f32;
+        let mut cnt = 0u32;
+        for c in &comps {
+            if c.height() >= 4 {
+                min_y = min_y.min(c.min_y);
+                max_y = max_y.max(c.max_y);
+                sum_cy += c.center_y();
+                cnt += 1;
+            }
+        }
+        if cnt == 0 {
+            continue;
+        }
+        let ch_u = ch as usize;
+        // 严厉惩罚数字底边或顶边紧贴裁剪框（切字直接导致 0->2、4->6 误读）
+        if max_y + 1 >= ch_u {
+            total -= 0.90;
+        } else if max_y + 2 >= ch_u {
+            total -= 0.30;
+        }
+        if min_y == 0 {
+            total -= 0.90;
+        } else if min_y == 1 {
+            total -= 0.30;
+        }
+        let mean_cy_norm = (sum_cy / cnt as f32) / ch as f32;
+        let centering = (1.0 - (mean_cy_norm - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+        total += centering * 0.45;
+    }
+    total
 }
 
 #[inline]
@@ -1150,15 +1324,8 @@ fn detect_synthesis_panel_signature(
     dark_ratio >= 0.55 && bright_ratio >= 0.015
 }
 
-/// 当未提供 `known_max_cp` 时，尝试根据 `_ParameterWidget` 紫色 CP 条的填充比例反推最大 CP
-fn estimate_max_cp_from_bar(
-    frame: &RgbaImage,
-    bar_rect: PixelRect,
-    current_cp: u32,
-) -> Option<u32> {
-    if current_cp == 0 {
-        return None;
-    }
+/// 测量 `_ParameterWidget` 紫色 CP 进度条的填充比例（`0.0..=1.0`）
+fn measure_cp_bar_fill_ratio(frame: &RgbaImage, bar_rect: PixelRect) -> Option<f32> {
     let crop = crop_rect(frame, bar_rect)?;
     let (w, h) = crop.dimensions();
     if w < 16 || h < 3 {
@@ -1175,9 +1342,15 @@ fn estimate_max_cp_from_bar(
     }
     let usable_w = (w - 4) as f32;
     let ratio = filled_cols as f32 / usable_w;
-    if !(0.08..=1.0).contains(&ratio) {
+    (0.08..=1.0).contains(&ratio).then_some(ratio)
+}
+
+/// 当未提供 `known_max_cp` 时，尝试根据 `_ParameterWidget` 紫色 CP 条的填充比例反推最大 CP
+fn estimate_max_cp_from_bar_ratio(ratio: Option<f32>, current_cp: u32) -> Option<u32> {
+    if current_cp == 0 {
         return None;
     }
+    let ratio = ratio?;
     if ratio >= 0.96 {
         return Some(current_cp);
     }

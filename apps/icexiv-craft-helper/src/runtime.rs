@@ -97,41 +97,65 @@ impl CraftOpeningBaseline {
 }
 
 /// Returns `true` iff the player has genuinely started crafting (executed at least one
-/// crafting action, joined mid-craft at `step >= 2`, or reached a terminal state).
+/// crafting action, joined mid-craft at `step >= 2` with consistent non-opening state,
+/// or activated a 0-step specialist buff relative to the opening baseline).
+///
+/// Crucially, at `step <= 1`, raw `progress > 0`, `quality > 0`, or CP jitter alone are
+/// NEVER treated as started because OCR noise on step #1 (e.g. `0/4500` misread as `2/6522`
+/// or CP jitter `664 -> 12`) must never create phantom 1-step rows in `history.db`.
 pub(crate) fn has_craft_action_started(
     st: &ExpertState,
     spec: &ExpertRecipeSpec,
     inferred_action: Option<ExpertAction>,
     baseline: Option<CraftOpeningBaseline>,
 ) -> bool {
-    if st.step >= 2 || inferred_action.is_some() || st.is_terminal(spec) {
-        return true;
-    }
-    if st.progress > 0 || (spec.max_durability > 0 && st.durability < spec.max_durability) {
-        return true;
-    }
     let active_buffs = encode_buffs_mask(&st.buffs, st.steady_hand_left) & ACTIVE_BUFFS_BITS_MASK;
-    if active_buffs != 0 {
+    if inferred_action.is_some() {
         return true;
     }
-    if let Some(base) = baseline
-        && (st.progress > base.progress
-            || st.quality > base.quality
-            || st.durability < base.durability
-            || (st.cp < base.cp && st.cp < spec.max_cp)
-            || active_buffs != base.active_buffs_mask)
+
+    if st.step <= 1 {
+        // At step #1 in FF14, only 0-step specialist buffs (Heart and Soul / Quick Innovation)
+        // can legitimately activate before step advances to #2.
+        if active_buffs != 0 && baseline.is_none_or(|b| active_buffs != b.active_buffs_mask) {
+            return true;
+        }
+        return false;
+    }
+
+    // `step >= 2`: genuine mid-craft progress, durability consumption, active buff, terminal,
+    // or consistent state change relative to the step #1 opening baseline.
+    if st.is_terminal(spec)
+        || st.progress > 0
+        || (spec.max_durability > 0 && st.durability < spec.max_durability)
+        || active_buffs != 0
     {
         return true;
     }
-    false
+    match baseline {
+        None => true,
+        Some(base) => {
+            st.progress > base.progress
+                || st.quality > base.quality
+                || st.durability < base.durability
+                || (st.cp < base.cp && st.cp < spec.max_cp)
+                || active_buffs != base.active_buffs_mask
+        }
+    }
 }
 
-/// Consecutive closed-window frames before clearing cached recommendations.
+/// Consecutive closed-window frames before clearing unstarted/terminal cached recommendations.
 pub(crate) const CLOSED_WINDOW_CLEAR_STREAK: u8 = 3;
+/// Grace period (ms) before finalizing an active mid-craft session as `Aborted` when the
+/// synthesis panel temporarily disappears (e.g. being dragged in-game or occluded), preventing
+/// premature abort and session splitting.
+pub(crate) const MID_CRAFT_LOST_GRACE_MS: u64 = 4_500;
 /// Safety timeout for dual-signal casting/GCD tear-prevention gate (ms).
 const CASTING_GATE_TIMEOUT_MS: u64 = 3_200;
-/// Minimum same-step CP delta to trigger Signal B tear gate.
-const SIGNAL_B_CP_DELTA_THRESHOLD: i64 = 4;
+/// Plausible single-skill CP expenditure bounds for Signal B tear gate (min 6 CP for
+/// Muscle Memory / Reflect; max 112 CP for Immaculate Mend, with small margin to 120 CP).
+const MIN_SIGNAL_B_CP_SPEND: i64 = 6;
+const MAX_SIGNAL_B_CP_SPEND: i64 = 120;
 /// `.DAT` / `FFXIV.cfg` `mtime` hot-reload interval.
 const DAT_MTIME_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Background capture polling interval.
@@ -161,23 +185,27 @@ pub struct LiveCraftTerminalEvent {
 
 impl LiveCraftTerminalEvent {
     /// Returns `true` iff this session contains at least one genuine crafting action
-    /// (terminal completion/failure, step >= 2, inferred action, progress/durability change,
-    /// or an active crafting buff).
+    /// (step >= 2, inferred action, active crafting buff, or real multi-step terminal).
+    /// Step #1 OCR noise (e.g. `progress = 2` with 0 real actions) is rejected.
     pub fn has_crafting_activity(&self) -> bool {
+        if self.total_steps >= 2 {
+            return true;
+        }
         if matches!(
             self.status,
             TelemetryOutcomeStatus::Completed | TelemetryOutcomeStatus::Broken
-        ) {
-            return true;
-        }
-        if self.total_steps >= 2 || self.final_progress > 0 {
+        ) && (self.steps.len() >= 2
+            || self.steps.iter().any(|s| {
+                s.step >= 2
+                    || s.inferred_action.is_some()
+                    || (self.max_durability > 0 && s.durability < self.max_durability)
+            }))
+        {
             return true;
         }
         self.steps.iter().any(|s| {
             s.step >= 2
                 || s.inferred_action.is_some()
-                || s.progress > 0
-                || (self.max_durability > 0 && s.durability < self.max_durability)
                 || (s.buffs_mask & ACTIVE_BUFFS_BITS_MASK) != 0
         })
     }
@@ -337,6 +365,7 @@ pub struct RuntimeSamplePayload {
     pub condition_classification: Option<ConditionClassification>,
     pub exp_bar: ExpBarReading,
     pub synthesis_window_rect: Option<PixelRect>,
+    pub synthesis_relocation_offset: (f32, f32),
     pub synthesis_rois: SynthesisWindowRois,
     pub spec: ExpertRecipeSpec,
     pub tracked_state: ExpertState,
@@ -414,6 +443,7 @@ pub struct LiveCopilotPipeline {
     cached_solve: Option<ExpertSolveOutput>,
     cached_solve_step: Option<u16>,
     closed_streak: u8,
+    closed_since_ts_ms: Option<u64>,
     last_reset_seq: u64,
     last_solve_cfg_sig: Option<SolveConfigSignature>,
     settled_anchor: Option<SettledCraftAnchor>,
@@ -446,6 +476,7 @@ impl LiveCopilotPipeline {
             cached_solve: None,
             cached_solve_step: None,
             closed_streak: 0,
+            closed_since_ts_ms: None,
             last_reset_seq: init_reset_seq,
             last_solve_cfg_sig: None,
             settled_anchor: None,
@@ -573,6 +604,7 @@ impl LiveCopilotPipeline {
             self.cached_solve = None;
             self.cached_solve_step = None;
             self.closed_streak = 0;
+            self.closed_since_ts_ms = None;
             self.last_solve_cfg_sig = None;
             self.recent_casting_ts_ms = None;
             self.active_session_seen = false;
@@ -593,6 +625,8 @@ impl LiveCopilotPipeline {
 
         if !obs.window_open {
             self.closed_streak = self.closed_streak.saturating_add(1);
+            let closed_since = *self.closed_since_ts_ms.get_or_insert(ts_ms);
+            let closed_elapsed_ms = ts_ms.saturating_sub(closed_since);
             let mut finished_session = None;
             let mut terminal_event = None;
             let pre_close_state = *self.tracker.state();
@@ -608,18 +642,37 @@ impl LiveCopilotPipeline {
 
             let mut tracked_state_out = *self.tracker.state();
             if self.closed_streak >= CLOSED_WINDOW_CLEAR_STREAK {
-                if self.active_session_seen && !self.terminal_finalized_in_window {
-                    let (outcome, inferred_st) = infer_closed_session_outcome(
-                        &pre_close_state,
-                        &pre_close_spec,
-                        pre_close_top1,
-                        had_recent_casting,
-                    );
-                    let inferred_terminal = matches!(
-                        outcome,
-                        CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
-                    ) && inferred_st.is_some();
-                    if self.active_session_started || inferred_terminal {
+                let (outcome, inferred_st) =
+                    if self.active_session_seen && !self.terminal_finalized_in_window {
+                        infer_closed_session_outcome(
+                            &pre_close_state,
+                            &pre_close_spec,
+                            pre_close_top1,
+                            had_recent_casting,
+                        )
+                    } else {
+                        (CraftSessionOutcome::AbortedOrUnknown, None)
+                    };
+                let inferred_terminal = matches!(
+                    outcome,
+                    CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
+                ) && inferred_st.is_some();
+
+                // If an active started craft temporarily loses its window (e.g. player dragging
+                // the Synthesis panel in-game before ADDON.DAT flushes, or brief occlusion),
+                // hold state across the grace window (`MID_CRAFT_LOST_GRACE_MS`) so relocating
+                // the panel seamlessly resumes the exact same session without aborting/splitting!
+                let hold_for_drag_grace = self.active_session_seen
+                    && self.active_session_started
+                    && !self.terminal_finalized_in_window
+                    && !inferred_terminal
+                    && closed_elapsed_ms < MID_CRAFT_LOST_GRACE_MS;
+
+                if !hold_for_drag_grace {
+                    if self.active_session_seen
+                        && !self.terminal_finalized_in_window
+                        && (self.active_session_started || inferred_terminal)
+                    {
                         let final_st = inferred_st.unwrap_or(pre_close_state);
                         if inferred_terminal {
                             self.active_session_started = true;
@@ -674,24 +727,25 @@ impl LiveCopilotPipeline {
                             tracked_state_out = final_st;
                         }
                     }
+                    let _ = self.tracker.ingest_observation(&obs);
+                    self.limits_stabilizer.clear();
+                    self.cached_solve = None;
+                    self.cached_solve_step = None;
+                    self.last_solve_cfg_sig = None;
+                    self.active_session_seen = false;
+                    self.active_session_started = false;
+                    self.active_opening_baseline = None;
+                    self.active_recipe_sig = None;
+                    self.terminal_finalized_in_window = false;
+                    self.recent_casting_ts_ms = None;
+                    self.active_telemetry_recipe = None;
+                    self.active_recipe_name.clear();
+                    self.active_session_start_ts_ms = None;
+                    self.recorded_steps.clear();
+                    self.last_recorded_step_key = None;
+                    self.closed_since_ts_ms = None;
+                    self.clear_casting_gate(true);
                 }
-                let _ = self.tracker.ingest_observation(&obs);
-                self.limits_stabilizer.clear();
-                self.cached_solve = None;
-                self.cached_solve_step = None;
-                self.last_solve_cfg_sig = None;
-                self.active_session_seen = false;
-                self.active_session_started = false;
-                self.active_opening_baseline = None;
-                self.active_recipe_sig = None;
-                self.terminal_finalized_in_window = false;
-                self.recent_casting_ts_ms = None;
-                self.active_telemetry_recipe = None;
-                self.active_recipe_name.clear();
-                self.active_session_start_ts_ms = None;
-                self.recorded_steps.clear();
-                self.last_recorded_step_key = None;
-                self.clear_casting_gate(true);
             }
 
             return Ok(RuntimeSamplePayload {
@@ -706,6 +760,7 @@ impl LiveCopilotPipeline {
                 condition_classification,
                 exp_bar,
                 synthesis_window_rect,
+                synthesis_relocation_offset: (0.0, 0.0),
                 synthesis_rois,
                 spec: self.tracker.spec().clone(),
                 tracked_state: tracked_state_out,
@@ -723,6 +778,7 @@ impl LiveCopilotPipeline {
         }
 
         self.closed_streak = 0;
+        self.closed_since_ts_ms = None;
 
         // 1. Stabilize recipe limits across frames (2-frame majority filter).
         let raw_limits = match (obs.progress, obs.quality, obs.durability) {
@@ -745,6 +801,7 @@ impl LiveCopilotPipeline {
                 condition_classification,
                 exp_bar,
                 synthesis_window_rect,
+                synthesis_relocation_offset: (0.0, 0.0),
                 synthesis_rois,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
@@ -835,7 +892,15 @@ impl LiveCopilotPipeline {
                         .cp
                         .map(|c| i64::from(c.current) - i64::from(anchor.cp))
                         .unwrap_or(0);
-                    let cp_changed = cp_delta.abs() >= SIGNAL_B_CP_DELTA_THRESHOLD;
+                    // Only genuine crafting CP expenditure (-6..-120 CP, or +15..+25 Tricks of the Trade
+                    // on Good/Excellent) may trigger Signal B; ignore upward OCR jitter, < 6 CP noise,
+                    // and physically impossible drops (> 120 CP like 664 -> 12).
+                    let cp_changed = (-MAX_SIGNAL_B_CP_SPEND..=-MIN_SIGNAL_B_CP_SPEND)
+                        .contains(&cp_delta)
+                        || (matches!(
+                            anchor.condition,
+                            Some(CraftCondition::Good | CraftCondition::Excellent)
+                        ) && (15..=25).contains(&cp_delta));
                     let zero_step_specialist_changed = {
                         let buff_changed = obs.observed_buffs.as_ref().is_some_and(|b| {
                             if b.is_high_confidence() {
@@ -927,6 +992,7 @@ impl LiveCopilotPipeline {
                     condition_classification,
                     exp_bar,
                     synthesis_window_rect,
+                    synthesis_relocation_offset: (0.0, 0.0),
                     synthesis_rois,
                     spec: self.tracker.spec().clone(),
                     tracked_state: *self.tracker.state(),
@@ -1219,6 +1285,7 @@ impl LiveCopilotPipeline {
             condition_classification,
             exp_bar,
             synthesis_window_rect,
+            synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois,
             spec: self.tracker.spec().clone(),
             tracked_state: *self.tracker.state(),
@@ -1823,6 +1890,7 @@ fn run_worker_loop(
             .map(|(_, t, _)| t.as_str())
             .unwrap_or("FFXIV");
 
+        let read_relocation_offset = read_out.relocation_offset;
         match pipeline.ingest_sample(
             captured.backend_name.as_ref(),
             win_title,
@@ -1846,6 +1914,7 @@ fn run_worker_loop(
             Ok(mut payload) => {
                 payload.buffer_to_game_scale = buffer_to_game_scale;
                 payload.target_is_foreground = target_is_foreground;
+                payload.synthesis_relocation_offset = read_relocation_offset;
                 if pipeline.take_need_gcd_baseline_reset()
                     && let Some(det) = gcd_detector.as_mut()
                 {

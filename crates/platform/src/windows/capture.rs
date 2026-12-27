@@ -35,10 +35,10 @@ use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::core::Interface;
 
 use crate::PlatformError;
-use crate::pipeline::compute_client_crop;
+use crate::pipeline::resolve_windows_client_crop;
 use crate::primitives::{FrameSource, PixelFormat, RawFrame};
 use crate::windows::inspector::{
-    parse_hwnd, query_client_rect_screen, query_extended_frame_bounds,
+    parse_hwnd, query_client_rect_screen, query_extended_frame_bounds, query_window_rect,
 };
 
 const PW_CLIENTONLY: u32 = 0x0000_0001;
@@ -301,14 +301,16 @@ impl WgcSession {
         }
         let _ = frame.Close();
 
-        let client_crop = query_extended_frame_bounds(hwnd).and_then(|dwm| {
-            compute_client_crop(
-                (dwm.left, dwm.top),
-                (width, height),
-                (client_geo.x, client_geo.y),
-                (client_geo.width, client_geo.height),
-            )
-        });
+        let dwm_bounds =
+            query_extended_frame_bounds(hwnd).map(|r| (r.left, r.top, r.right, r.bottom));
+        let win_rect = query_window_rect(hwnd).map(|r| (r.left, r.top, r.right, r.bottom));
+        let client_crop = resolve_windows_client_crop(
+            (width, height),
+            dwm_bounds,
+            win_rect,
+            (client_geo.x, client_geo.y),
+            (client_geo.width, client_geo.height),
+        );
 
         Ok(RawFrame {
             width,

@@ -419,12 +419,14 @@ fn ffxiv_paths_and_dat_card(
         .ffxiv_config_dir_override
         .as_ref()
         .map(|p| p.display().to_string())
+        .or_else(|| detected_cfg.map(|d| d.path.display().to_string()))
         .unwrap_or_default();
     let saved_game_str = state
         .config
         .ffxiv_game_dir_override
         .as_ref()
         .map(|p| p.display().to_string())
+        .or_else(|| detected_game.map(|d| d.path.display().to_string()))
         .unwrap_or_default();
     let has_unsaved = state.config_dir_input.trim() != saved_cfg_str.trim()
         || state.game_dir_input.trim() != saved_game_str.trim();
@@ -502,7 +504,14 @@ fn ffxiv_paths_and_dat_card(
             if state.config.ffxiv_config_dir_override.is_some() {
                 pill_badge(ui, "手动指定", p.accent_text, p.accent_soft);
             } else if let Some(det) = detected_cfg {
-                pill_badge(ui, det.source.label_cn(), p.progress, p.progress_soft);
+                pill_badge(
+                    ui,
+                    &format!("自动探测 · {}", det.source.label_cn()),
+                    p.progress,
+                    p.progress_soft,
+                );
+            } else {
+                pill_badge(ui, "未探测到", p.warning_text, p.warning_bg);
             }
             ui.label(
                 egui::RichText::new(
@@ -513,29 +522,18 @@ fn ffxiv_paths_and_dat_card(
             );
         });
         ui.add_space(3.0);
-        let cfg_placeholder = if state.config.ffxiv_config_dir_override.is_none()
-            && let Some(det) = detected_cfg
-        {
-            det.path.display().to_string()
-        } else {
-            r"如 D:\最终幻想XIV\game\My Games\FINAL FANTASY XIV - A Realm Reborn（留空自动探测）"
-                .to_string()
-        };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let mut cfg_in = state.config_dir_input.clone();
             let cfg_resp = ui.add(
                 egui::TextEdit::singleline(&mut cfg_in)
                     .desired_width(input_w)
-                    .hint_text(egui::RichText::new(&cfg_placeholder).color(
-                        if state.config.ffxiv_config_dir_override.is_none()
-                            && detected_cfg.is_some()
-                        {
-                            p.text_secondary
-                        } else {
-                            p.text_muted
-                        },
-                    )),
+                    .hint_text(
+                        egui::RichText::new(
+                            "未自动探测到，请点击右侧「浏览…」或粘贴游戏/配置目录路径",
+                        )
+                        .color(p.text_muted),
+                    ),
             );
             if cfg_resp.changed() {
                 actions.push(Message::SetConfigDirOverride(cfg_in));
@@ -565,36 +563,32 @@ fn ffxiv_paths_and_dat_card(
             if state.config.ffxiv_game_dir_override.is_some() {
                 pill_badge(ui, "手动指定", p.accent_text, p.accent_soft);
             } else if let Some(det) = detected_game {
-                pill_badge(ui, det.source.label_cn(), p.progress, p.progress_soft);
+                pill_badge(
+                    ui,
+                    &format!("自动探测 · {}", det.source.label_cn()),
+                    p.progress,
+                    p.progress_soft,
+                );
+            } else {
+                pill_badge(ui, "未探测到（可选）", p.text_muted, p.surface_alt);
             }
             ui.label(
-                egui::RichText::new("用于辅助定位国服配置目录")
+                egui::RichText::new("用于辅助定位国服配置目录，清空后保存即可恢复自动探测")
                     .size(11.5)
                     .color(p.text_muted),
             );
         });
         ui.add_space(3.0);
-        let game_placeholder = if state.config.ffxiv_game_dir_override.is_none()
-            && let Some(det) = detected_game
-        {
-            det.path.display().to_string()
-        } else {
-            r"如 D:\最终幻想XIV（留空自动探测）".to_string()
-        };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let mut game_in = state.game_dir_input.clone();
             let game_resp = ui.add(
                 egui::TextEdit::singleline(&mut game_in)
                     .desired_width(input_w)
-                    .hint_text(egui::RichText::new(&game_placeholder).color(
-                        if state.config.ffxiv_game_dir_override.is_none() && detected_game.is_some()
-                        {
-                            p.text_secondary
-                        } else {
-                            p.text_muted
-                        },
-                    )),
+                    .hint_text(
+                        egui::RichText::new("未自动探测到（可选），留空将仅使用上方角色配置目录")
+                            .color(p.text_muted),
+                    ),
             );
             if game_resp.changed() {
                 actions.push(Message::SetGameDirOverride(game_in));

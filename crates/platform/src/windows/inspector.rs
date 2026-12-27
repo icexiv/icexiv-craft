@@ -10,7 +10,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindowTextW,
+    EnumWindows, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
 };
 use windows::core::{BOOL, PWSTR};
@@ -92,6 +92,14 @@ pub(crate) fn query_extended_frame_bounds(hwnd: HWND) -> Option<RECT> {
     }
 }
 
+pub(crate) fn query_window_rect(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        let mut rect = RECT::default();
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        Some(rect)
+    }
+}
+
 pub(crate) fn query_client_rect_screen(hwnd: HWND) -> Option<TargetWindowGeometry> {
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() {
@@ -101,10 +109,31 @@ pub(crate) fn query_client_rect_screen(hwnd: HWND) -> Option<TargetWindowGeometr
         let visible_flag = IsWindowVisible(hwnd).as_bool() && !minimized;
         let mut rect = RECT::default();
         GetClientRect(hwnd, &mut rect).ok()?;
-        let mut origin = POINT { x: 0, y: 0 };
-        let _ = ClientToScreen(hwnd, &mut origin);
-        let width = (rect.right - rect.left).max(0) as u32;
-        let height = (rect.bottom - rect.top).max(0) as u32;
+        let mut origin = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        let mut bottom_right = POINT {
+            x: rect.right,
+            y: rect.bottom,
+        };
+        if !ClientToScreen(hwnd, &mut origin).as_bool() {
+            return None;
+        }
+        let (width, height) = if ClientToScreen(hwnd, &mut bottom_right).as_bool()
+            && bottom_right.x >= origin.x
+            && bottom_right.y >= origin.y
+        {
+            (
+                (bottom_right.x - origin.x) as u32,
+                (bottom_right.y - origin.y) as u32,
+            )
+        } else {
+            (
+                (rect.right - rect.left).max(0) as u32,
+                (rect.bottom - rect.top).max(0) as u32,
+            )
+        };
         let dpi_scale = query_dpi_scale(hwnd);
         let is_foreground = GetForegroundWindow() == hwnd;
 

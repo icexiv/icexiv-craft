@@ -848,7 +848,10 @@ impl SimSandbox {
             low_winrate_warning: None,
             last_error: None,
             synthesis_window_rect: None,
+            synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois: SynthesisWindowRois::default(),
+            last_observation: None,
+            last_exp_bar: None,
         };
 
         if let Some(ref out) = self.last_solve {

@@ -47,7 +47,8 @@ use updater::{
     current_platform_key,
 };
 use vision::{
-    ActionDispatch, SkillDispatchTable, SynthesisWindowRois, ValuePair, WindowCalibration,
+    ActionDispatch, ExpBarReading, SkillDispatchTable, SynthesisObservation, SynthesisWindowRois,
+    ValuePair, WindowCalibration,
 };
 
 use crate::app_meta::{
@@ -61,8 +62,8 @@ use crate::icon_cache::{ItemIconCache, default_icon_cache_dir, resolve_recipe_ic
 use crate::local_api_bridge;
 use crate::overlay_builders::{
     CalibrationOffset, ExpertHudRecommendation, ExpertHudSnapshot,
-    build_addon_layout_scene_with_scale, build_craft_sparkline, build_expert_copilot_scene,
-    build_vision_roi_scene,
+    build_addon_layout_scene_with_live_synthesis, build_auxiliary_vision_roi_scene,
+    build_craft_sparkline, build_expert_copilot_scene, build_vision_roi_scene,
 };
 use crate::runtime::{
     ACTIVE_BUFFS_BITS_MASK, CLOSED_WINDOW_CLEAR_STREAK, CraftOpeningBaseline, ExpJobLevelDebouncer,
@@ -301,7 +302,10 @@ pub struct LiveCraftView {
     pub low_winrate_warning: Option<String>,
     pub last_error: Option<String>,
     pub synthesis_window_rect: Option<PixelRect>,
+    pub synthesis_relocation_offset: (f32, f32),
     pub synthesis_rois: SynthesisWindowRois,
+    pub last_observation: Option<SynthesisObservation>,
+    pub last_exp_bar: Option<ExpBarReading>,
 }
 
 impl LiveCraftView {
@@ -349,7 +353,10 @@ impl LiveCraftView {
             low_winrate_warning: None,
             last_error: None,
             synthesis_window_rect: None,
+            synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois: SynthesisWindowRois::default(),
+            last_observation: None,
+            last_exp_bar: None,
         }
     }
 
@@ -700,6 +707,10 @@ pub enum Message {
     SimSetCondition(CraftCondition),
 }
 
+/// 15 秒宽容窗口：当玩家在游戏内拖动制作作业面板耗时超过 4.5s 导致短暂结炉为 `Aborted`
+/// 后又在同一炉上恢复识别时，自动重开并续接原 `history.db` 记录，避免同一炉劈裂成多条重复历史。
+const RECENT_ABORT_REOPEN_WINDOW_MS: u64 = 15_000;
+
 #[derive(Debug, Clone)]
 struct PendingHistorySession {
     started_at: i64,
@@ -708,6 +719,18 @@ struct PendingHistorySession {
     baseline: CraftOpeningBaseline,
     steps: Vec<HistoryStep>,
     last_key: Option<HistoryStepKey>,
+}
+
+#[derive(Debug, Clone)]
+struct RecentlyAbortedHistory {
+    session_id: String,
+    started_ms: Option<u64>,
+    aborted_at_ms: u64,
+    recipe_sig: (Option<u32>, u32, u32, u16),
+    steps: Vec<HistoryStep>,
+    last_step: u16,
+    last_progress: u32,
+    last_quality: u32,
 }
 
 pub struct AppState {
@@ -777,6 +800,7 @@ pub struct AppState {
     active_history_started_ms: Option<u64>,
     active_history_steps: Vec<HistoryStep>,
     active_history_last_key: Option<HistoryStepKey>,
+    last_aborted_history: Option<RecentlyAbortedHistory>,
     // Overlay & Local API
     pub overlay_backend: Box<dyn OverlayBackend>,
     pub overlay_enabled: bool,
@@ -995,6 +1019,7 @@ impl AppState {
             active_history_started_ms: None,
             active_history_steps: Vec::new(),
             active_history_last_key: None,
+            last_aborted_history: None,
             overlay_backend,
             overlay_enabled: initial_overlay_enabled,
             local_api_server: None,
@@ -1308,6 +1333,10 @@ impl AppState {
         self.live.recommendations.clear();
         self.pending_history_session = None;
         self.pending_history_closed_streak = 0;
+        self.last_aborted_history = None;
+        self.live.synthesis_relocation_offset = (0.0, 0.0);
+        self.live.last_observation = None;
+        self.live.last_exp_bar = None;
         self.live.window_status_text = "监控已暂停，点击「开始监控」恢复实机识别".to_string();
         self.overlay_backend.set_target_foreground(true);
         self.sync_live_overlay_if_enabled();
@@ -1567,7 +1596,10 @@ impl AppState {
         self.live.buffer_to_game_scale = payload.buffer_to_game_scale;
         self.live.last_error = None;
         self.live.synthesis_window_rect = payload.synthesis_window_rect;
+        self.live.synthesis_relocation_offset = payload.synthesis_relocation_offset;
         self.live.synthesis_rois = payload.synthesis_rois;
+        self.live.last_observation = Some(payload.observation.clone());
+        self.live.last_exp_bar = Some(payload.exp_bar.clone());
         self.overlay_backend
             .set_frame_size_hint(Some(payload.frame_size));
         self.overlay_backend
@@ -1686,7 +1718,12 @@ impl AppState {
         self.live.recipe_id = spec.recipe_id;
         self.live.item_icon_id = resolve_recipe_icon_id(spec.recipe_id, &spec.name_cn);
         self.live.recipe_name = spec.name_cn.clone();
-        self.live.recipe_category = if spec.stellar_steady_hand_charges > 0 {
+        let is_cosmic_recipe = spec.stellar_steady_hand_charges > 0
+            || spec
+                .recipe_id
+                .and_then(|id| craft_session::RecipeDatabase::global().recipe(id))
+                .is_some_and(|r| r.is_cosmic);
+        self.live.recipe_category = if is_cosmic_recipe {
             RecipeCategory::Cosmic
         } else if spec.is_expert {
             RecipeCategory::Expert
@@ -1889,12 +1926,34 @@ impl AppState {
             );
         }
 
+        self.sync_detected_path_inputs();
         if self
             .load_first_valid_character_in_dir(&cfg_dir, None)
             .is_ok()
         {
             self.dat_load_error = None;
         }
+    }
+
+    /// Keep `config_dir_input` / `game_dir_input` directly showing the real auto-detected
+    /// paths whenever the user has not explicitly specified a manual override.
+    pub fn sync_detected_path_inputs(&mut self) {
+        self.config_dir_input = if let Some(ref ov) = self.config.ffxiv_config_dir_override {
+            ov.display().to_string()
+        } else {
+            self.detected_config_dirs
+                .first()
+                .map(|d| d.path.display().to_string())
+                .unwrap_or_default()
+        };
+        self.game_dir_input = if let Some(ref ov) = self.config.ffxiv_game_dir_override {
+            ov.display().to_string()
+        } else {
+            self.detected_game_dirs
+                .first()
+                .map(|d| d.path.display().to_string())
+                .unwrap_or_default()
+        };
     }
 
     fn clear_dat_snapshot(&mut self, summary: String, error: Option<String>) {
@@ -2017,6 +2076,7 @@ impl AppState {
                         path: norm_dir.clone(),
                         source: LocationSource::ExplicitOverride,
                     }];
+                    self.sync_detected_path_inputs();
                     return self.load_first_valid_character_in_dir(
                         &norm_dir,
                         resolved.preferred_character_id.as_deref(),
@@ -2027,6 +2087,7 @@ impl AppState {
                     self.detected_config_dirs.clear();
                     self.active_config_dir = None;
                     self.characters.clear();
+                    self.sync_detected_path_inputs();
                     self.clear_dat_snapshot("指定配置目录无效".to_string(), Some(msg.clone()));
                     return Err(msg);
                 }
@@ -2040,6 +2101,7 @@ impl AppState {
                 self.detected_config_dirs.clear();
                 self.active_config_dir = None;
                 self.characters.clear();
+                self.sync_detected_path_inputs();
                 self.clear_dat_snapshot("游戏安装目录不存在".to_string(), Some(msg.clone()));
                 return Err(msg);
             }
@@ -2048,6 +2110,7 @@ impl AppState {
                 self.detected_config_dirs.clear();
                 self.active_config_dir = None;
                 self.characters.clear();
+                self.sync_detected_path_inputs();
                 self.clear_dat_snapshot("游戏安装目录无效".to_string(), Some(msg.clone()));
                 return Err(msg);
             }
@@ -2065,6 +2128,7 @@ impl AppState {
                 }
             }
             self.detected_config_dirs = found;
+            self.sync_detected_path_inputs();
             let Some(best_dir) = self.detected_config_dirs.first().map(|lp| lp.path.clone()) else {
                 let msg = format!(
                     "在游戏安装目录 {} 下未找到角色配置目录（如 game/My Games/FINAL FANTASY XIV - A Realm Reborn），请直接填写角色配置目录",
@@ -2106,6 +2170,7 @@ impl AppState {
                 });
             }
         }
+        self.sync_detected_path_inputs();
 
         let Some(best_dir) = self.detected_config_dirs.first().map(|lp| lp.path.clone()) else {
             self.active_config_dir = None;
@@ -2506,27 +2571,55 @@ impl AppState {
         let frame_size = self.live.frame_size.unwrap_or((1920, 1080));
 
         if let Some(ref snap) = self.dat_snapshot {
-            scene.extend_from(build_addon_layout_scene_with_scale(
+            scene.extend_from(build_addon_layout_scene_with_live_synthesis(
                 snap,
                 self.config.selected_job,
                 frame_size,
                 &self.config.roi_calibration,
                 self.live.buffer_to_game_scale,
+                self.live.synthesis_window_rect,
+                self.live.synthesis_relocation_offset,
+            ));
+            let cp_reading = self
+                .live
+                .last_observation
+                .as_ref()
+                .and_then(|o| o.cp)
+                .or_else(|| self.live.is_crafting.then_some(self.live.cp));
+            scene.extend_from(build_auxiliary_vision_roi_scene(
+                snap,
+                frame_size,
+                &self.config.roi_calibration,
+                self.live.buffer_to_game_scale,
+                cp_reading,
+                self.live.last_exp_bar.as_ref(),
             ));
         }
 
         if let Some(locked_rect) = self.live.synthesis_window_rect {
+            let (base_width, base_height) = self
+                .dat_snapshot
+                .as_ref()
+                .and_then(|snap| snap.addon.get_by_name("Synthesis"))
+                .map(|entry| {
+                    (
+                        f32::from(entry.width.max(1)),
+                        f32::from(entry.height.max(1)),
+                    )
+                })
+                .unwrap_or((476.0, 379.0));
             let locked_cal = WindowCalibration {
                 origin_x: locked_rect.x,
                 origin_y: locked_rect.y,
-                eff_scale: (locked_rect.width / 476.0 + locked_rect.height / 379.0) * 0.5,
-                base_width: 476.0,
-                base_height: 379.0,
+                eff_scale: (locked_rect.width / base_width + locked_rect.height / base_height)
+                    * 0.5,
+                base_width,
+                base_height,
             };
             scene.extend_from(build_vision_roi_scene(
                 &locked_cal,
                 &self.live.synthesis_rois,
-                None,
+                self.live.last_observation.as_ref(),
             ));
         }
 
@@ -3174,20 +3267,30 @@ impl AppState {
                 self.spawn_file_picker(FilePickTarget::GameDir);
             }
             Message::ApplyDataPaths => {
-                self.config.ffxiv_config_dir_override = sanitize_path_input(&self.config_dir_input);
-                self.config.ffxiv_game_dir_override = sanitize_path_input(&self.game_dir_input);
-                self.config_dir_input = self
-                    .config
-                    .ffxiv_config_dir_override
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                self.game_dir_input = self
-                    .config
-                    .ffxiv_game_dir_override
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
+                let cfg_sanitized = sanitize_path_input(&self.config_dir_input);
+                let game_sanitized = sanitize_path_input(&self.game_dir_input);
+
+                // If the input still matches the auto-detected path and wasn't previously overridden,
+                // keep `override = None` so auto-detection remains active rather than freezing it.
+                let auto_cfg = self.detected_config_dirs.first().map(|d| &d.path);
+                let auto_game = self.detected_game_dirs.first().map(|d| &d.path);
+                self.config.ffxiv_config_dir_override =
+                    if self.config.ffxiv_config_dir_override.is_none()
+                        && cfg_sanitized.as_ref() == auto_cfg
+                    {
+                        None
+                    } else {
+                        cfg_sanitized
+                    };
+                self.config.ffxiv_game_dir_override =
+                    if self.config.ffxiv_game_dir_override.is_none()
+                        && game_sanitized.as_ref() == auto_game
+                    {
+                        None
+                    } else {
+                        game_sanitized
+                    };
+
                 match self.refresh_data_paths_and_load_dat() {
                     Ok(()) => {
                         self.persist_config();
@@ -3318,6 +3421,7 @@ impl AppState {
                         self.selected_replay_summary = None;
                         self.selected_replay_record = None;
                         self.hovered_replay_step = None;
+                        self.last_aborted_history = None;
                         self.chart_mode = ChartSourceMode::Live;
                         self.refresh_history_cache();
                         self.set_notice(if removed > 0 {
@@ -3680,6 +3784,11 @@ impl AppState {
 
             let baseline = self.pending_history_session.as_ref().map(|p| p.baseline);
             if !has_craft_action_started(st, spec, inferred_action, baseline) {
+                // Seeing a brand-new craft opening at step #1 proves any previously aborted
+                // mid-craft session is definitely over — never stitch a new craft into it.
+                if st.step <= 1 {
+                    self.last_aborted_history = None;
+                }
                 let now_ms = unix_timestamp_ms();
                 let pending_dt = self
                     .pending_history_session
@@ -3722,17 +3831,82 @@ impl AppState {
                 return;
             }
 
-            // Crafting genuinely started! Materialize the session in `history.db`,
+            // Crafting genuinely started!
+            // First check whether this is a continuation of a mid-craft session that was briefly
+            // marked `Aborted` (e.g. player dragged the in-game Synthesis panel for > 4.5s).
+            // If step/progress/quality/recipe limits are contiguous within 15s, reopen and stitch
+            // the SAME `history.db` row instead of splitting one craft into duplicate records.
+            let now_ms = unix_timestamp_ms();
+            let can_stitch_aborted = self.last_aborted_history.as_ref().is_some_and(|prev| {
+                let same_limits = prev.recipe_sig.1 == recipe_sig.1
+                    && prev.recipe_sig.2 == recipe_sig.2
+                    && prev.recipe_sig.3 == recipe_sig.3
+                    && (prev.recipe_sig.0 == recipe_sig.0
+                        || prev.recipe_sig.0.is_none()
+                        || recipe_sig.0.is_none());
+                now_ms.saturating_sub(prev.aborted_at_ms) <= RECENT_ABORT_REOPEN_WINDOW_MS
+                    && same_limits
+                    && st.step >= 2
+                    && st.step >= prev.last_step
+                    && st.step <= prev.last_step.saturating_add(4)
+                    && st.progress >= prev.last_progress
+                    && st.quality >= prev.last_quality
+            });
+
+            if can_stitch_aborted && let Some(prev) = self.last_aborted_history.take() {
+                self.pending_history_session = None;
+                let mut merged_steps = prev.steps;
+                let dt = prev
+                    .started_ms
+                    .map(|start| now_ms.saturating_sub(start).min(u64::from(u32::MAX)) as u32)
+                    .unwrap_or(0);
+                let hstep = self.build_history_step(
+                    st,
+                    spec,
+                    solve_output,
+                    physics_residual_ok,
+                    inferred_action,
+                    dt,
+                );
+                if let Some(last) = merged_steps.last_mut()
+                    && last.step == hstep.step
+                {
+                    *last = hstep;
+                } else {
+                    merged_steps.push(hstep);
+                }
+                if self
+                    .history_db
+                    .reopen_session(
+                        &prev.session_id,
+                        &HistoryProgressUpdate {
+                            steps: &merged_steps,
+                            final_progress: st.progress,
+                            final_quality: st.quality,
+                            total_steps: st.step,
+                        },
+                    )
+                    .is_ok()
+                {
+                    self.active_history_session_id = Some(prev.session_id);
+                    self.active_history_started_ms = prev.started_ms;
+                    self.active_history_steps = merged_steps;
+                    self.active_history_last_key = Some(step_key);
+                    self.refresh_history_cache();
+                    return;
+                }
+            } else if st.step <= 1 {
+                self.last_aborted_history = None;
+            }
+
+            // Otherwise materialize a fresh session in `history.db`,
             // preserving the opening timestamp & any buffered step #1 snapshot.
             let pending = self.pending_history_session.take();
             let started_at = pending
                 .as_ref()
                 .map(|p| p.started_at)
                 .unwrap_or_else(unix_now_secs);
-            let started_ms = pending
-                .as_ref()
-                .map(|p| p.started_ms)
-                .unwrap_or_else(unix_timestamp_ms);
+            let started_ms = pending.as_ref().map(|p| p.started_ms).unwrap_or(now_ms);
             let new_id = generate_session_id();
             let new_sess = self.build_new_history_session(new_id.clone(), started_at, spec);
             if self.history_db.begin_session(&new_sess).is_ok() {
@@ -3885,6 +4059,25 @@ impl AppState {
             },
             &self.config.history_retention_policy(),
         );
+        if outcome == CraftSessionOutcome::AbortedOrUnknown && final_st.step >= 2 {
+            self.last_aborted_history = Some(RecentlyAbortedHistory {
+                session_id,
+                started_ms,
+                aborted_at_ms: unix_timestamp_ms(),
+                recipe_sig: (
+                    spec.recipe_id,
+                    spec.max_progress,
+                    spec.max_quality,
+                    spec.max_durability,
+                ),
+                steps,
+                last_step: final_st.step,
+                last_progress: final_st.progress,
+                last_quality: final_st.quality,
+            });
+        } else {
+            self.last_aborted_history = None;
+        }
         self.refresh_history_cache();
         self.telemetry.notify_session_finalized();
     }
@@ -4899,7 +5092,10 @@ impl AppState {
             low_winrate_warning: None,
             last_error: None,
             synthesis_window_rect: None,
+            synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois: SynthesisWindowRois::default(),
+            last_observation: None,
+            last_exp_bar: None,
         };
         s.live_points = audit_waterway_curve();
         s.config.chart_show_durability = false;
@@ -5001,7 +5197,11 @@ impl AppState {
         s.config.history_max_days = Some(90);
         s.config.history_max_mb = Some(50);
         s.config.telemetry_opt_in = false;
-        let audit_db_path = crate::config::test_isolated_root_dir().join("audit-settings.db");
+        static AUDIT_SETTINGS_DB_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let db_seq = AUDIT_SETTINGS_DB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let audit_db_path =
+            crate::config::test_isolated_root_dir().join(format!("audit-settings-{db_seq}.db"));
         let _ = std::fs::remove_file(&audit_db_path);
         let _ = std::fs::remove_file(audit_db_path.with_extension("db-wal"));
         let _ = std::fs::remove_file(audit_db_path.with_extension("db-shm"));
@@ -5044,26 +5244,27 @@ impl AppState {
                 path: PathBuf::from(r"D:\最终幻想XIV"),
                 source: LocationSource::StandardPath,
             }];
+            s.sync_detected_path_inputs();
             s.characters = vec![
                 CharacterDir {
-                    id: "FFXIV_CHR0000000000021D92".to_string(),
-                    path: sample_root.join("FFXIV_CHR0000000000021D92"),
+                    id: "FFXIV_CHR0040000001".to_string(),
+                    path: sample_root.join("FFXIV_CHR0040000001"),
                     modified: Some(
                         std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_798_218_600),
                     ),
                 },
                 CharacterDir {
-                    id: "FFXIV_CHR0000000000021D93".to_string(),
-                    path: sample_root.join("FFXIV_CHR0000000000021D93"),
+                    id: "FFXIV_CHR0040000002".to_string(),
+                    path: sample_root.join("FFXIV_CHR0040000002"),
                     modified: Some(
                         std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_797_850_000),
                     ),
                 },
             ];
-            s.active_character_id = Some("FFXIV_CHR0000000000021D92".to_string());
+            s.active_character_id = Some("FFXIV_CHR0040000001".to_string());
             s.dat_mapped_skill_count = 34;
             s.dat_status_summary =
-                "已加载 角色 1 (…21D92) · 裁衣匠 已映射 34 技能 · 1920×1080".to_string();
+                "已加载 角色 1 (…00001) · 裁衣匠 已映射 34 技能 · 1920×1080".to_string();
             s.dat_diagnostics = vec![
                 DatDiagnosticRow {
                     action_cn: "坚信".to_string(),

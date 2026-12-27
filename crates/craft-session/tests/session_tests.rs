@@ -423,3 +423,87 @@ fn embedded_icexiv_data_recipe_database_counts_and_gzip_roundtrip() {
     assert_eq!(decoded.items().len(), db.items().len());
     assert_eq!(decoded.recipe_icon_id(38251), db.recipe_icon_id(38251));
 }
+
+#[test]
+fn cosmic_rope_recipe_4500_10500_80_matches_and_step21_not_terminal_and_cp12_not_locked() {
+    let db = RecipeDatabase::embedded();
+    let rec = db.recipe(38124).expect("cosmic rope recipe 38124");
+    assert!(rec.is_cosmic, "38124 must be marked is_cosmic");
+    assert_eq!(db.item_name(rec.item_id), Some("统一规格的强化绳索"));
+
+    let profile = CrafterProfile {
+        level: 100,
+        craftsmanship: 5300,
+        control: 5100,
+        cp: 664,
+        manipulation: true,
+        heart_and_soul: false,
+        quick_innovation: false,
+        food: None,
+        potion: None,
+        splendorous_good_bonus: false,
+    };
+
+    let matched = identify_recipe_from_limits_with_layout(
+        (4500, 10500, 80),
+        &profile,
+        Some(DoHJob::Wvr),
+        None,
+        Some(CraftCondition::Normal),
+        false,
+        Some(false),
+    )
+    .expect("4500/10500/80 WVR Normal HQ must match cosmic rope recipe");
+    assert_eq!(matched.recipe_id, Some(38124));
+    assert!(
+        matched.name_cn.starts_with("统一规格的强化绳索"),
+        "expected name starting with 统一规格的强化绳索, got: {}",
+        matched.name_cn
+    );
+    assert_eq!(matched.recipe_level, 701);
+    assert!(!matched.is_expert);
+
+    let spec = recipe_spec_from_id(38124, &profile).expect("build spec for 38124");
+    assert_eq!(spec.max_progress, 4500);
+    assert_eq!(spec.max_quality, 10500);
+    assert_eq!(spec.max_durability, 80);
+    assert_eq!(spec.max_cp, 664);
+
+    // Opening frame with corrupted CP=12/12 must NOT lock spec.max_cp down to 12!
+    let mut tracker = ExpertStateTracker::new(spec);
+    assert!(tracker.ingest_observation(&SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(80, 80)),
+        progress: Some(ValuePair::new(0, 4500)),
+        quality: Some(ValuePair::new(0, 10500)),
+        cp: Some(ValuePair::new(12, 12)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: None,
+        confidence: 0.90,
+    }));
+    assert_eq!(
+        tracker.spec().max_cp,
+        664,
+        "opening OCR noise CP=12/12 must never overwrite max_cp=664"
+    );
+
+    // Step 21 (2430/4500 progress, 10500/10500 quality, 30/80 durability) must NOT be falsely terminal!
+    assert!(tracker.ingest_observation(&SynthesisObservation {
+        window_open: true,
+        step: Some(21),
+        durability: Some(ValuePair::new(30, 80)),
+        progress: Some(ValuePair::new(2430, 4500)),
+        quality: Some(ValuePair::new(10500, 10500)),
+        cp: Some(ValuePair::new(210, 664)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: None,
+        confidence: 0.95,
+    }));
+    assert!(!tracker.state().is_completed(tracker.spec()));
+    assert!(!tracker.state().is_terminal(tracker.spec()));
+    assert_eq!(tracker.state().progress, 2430);
+    assert_eq!(tracker.state().quality, 10500);
+}

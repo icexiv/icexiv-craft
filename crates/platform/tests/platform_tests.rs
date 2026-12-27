@@ -12,7 +12,7 @@ use platform::{
     TargetWindowGeometry, WindowCapturer, WindowInfo, WindowInspector, WindowSelector,
     WindowSnapshot, available_capture_backends, compute_client_crop,
     default_overlay_backend_with_config, is_browser_window, matches_window_selector,
-    score_window_candidate, select_best_window,
+    resolve_windows_client_crop, score_window_candidate, select_best_window,
 };
 
 const LAYER_A: OverlayLayer = OverlayLayer::new(0);
@@ -842,4 +842,190 @@ fn capture_backend_preference_serde_and_pipeline_selection_and_hotswitch() {
         .capture_frame()
         .expect("auto fallback to printwindow");
     assert_eq!(f3.backend, "windows-printwindow");
+}
+
+#[test]
+fn resolve_windows_client_crop_handles_windowed_titlebar_dpi_and_fallbacks() {
+    // DWM outer rect: left=100, top=50, right=1742, bottom=917 (size 1642x867)
+    // GetWindowRect (with 7px invisible shadow): left=93, top=50, right=1749, bottom=924 (size 1656x874)
+    // Client rect: origin=(108, 81), size=1626x828 (8px left/right/bottom border + 31px titlebar)
+    let dwm = Some((100, 50, 100 + 1642, 50 + 867));
+    let win = Some((93, 50, 93 + 1656, 50 + 874));
+
+    // 1. Classic Windows 11 windowed FFXIV (WGC matches DWM frame 1642x867)
+    assert_eq!(
+        resolve_windows_client_crop((1642, 867), dwm, win, (108, 81), (1626, 828)),
+        Some(CropRect {
+            x: 8,
+            y: 31,
+            width: 1626,
+            height: 828,
+        })
+    );
+
+    // 2. When WGC captures GetWindowRect bounds (including 7px invisible shadow), pick GetWindowRect over DWM
+    assert_eq!(
+        resolve_windows_client_crop((1656, 874), dwm, win, (108, 81), (1626, 828)),
+        Some(CropRect {
+            x: 15,
+            y: 31,
+            width: 1626,
+            height: 828,
+        })
+    );
+
+    // 3. Client-only capture (borderless or already cropped) -> None
+    assert_eq!(
+        resolve_windows_client_crop((1626, 828), dwm, win, (108, 81), (1626, 828)),
+        None
+    );
+
+    // 4. Mixed-DPI proportional mapping (WGC captures 1.25x physical texture while Win32 reports logical coords)
+    let dpi_crop = resolve_windows_client_crop((2052, 1084), dwm, None, (108, 81), (1626, 828))
+        .expect("mixed-DPI crop must be computed");
+    assert!((dpi_crop.x as i32 - 10).abs() <= 1);
+    assert!((dpi_crop.y as i32 - 39).abs() <= 1);
+    assert!((dpi_crop.width as i32 - 2032).abs() <= 2);
+    assert!((dpi_crop.height as i32 - 1035).abs() <= 2);
+
+    // 5. Fallback when both DWM and GetWindowRect fail: derives centered horizontal border & top titlebar offset
+    assert_eq!(
+        resolve_windows_client_crop((1642, 867), None, None, (108, 81), (1626, 828)),
+        Some(CropRect {
+            x: 8,
+            y: 31,
+            width: 1626,
+            height: 828,
+        })
+    );
+}
+
+struct MockPhysicalOverlaySurface {
+    last_frame_dims: Arc<Mutex<Option<(u32, u32)>>>,
+    last_frame: Arc<Mutex<Option<RenderedFrame>>>,
+    visible: bool,
+}
+
+impl OverlaySurface for MockPhysicalOverlaySurface {
+    fn backend_name(&self) -> &'static str {
+        "mock-windows-physical"
+    }
+
+    fn uses_physical_pixels(&self) -> bool {
+        true
+    }
+
+    fn set_rect(&mut self, _geom: TargetWindowGeometry) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn set_visible(&mut self, visible: bool) -> Result<(), PlatformError> {
+        self.visible = visible;
+        Ok(())
+    }
+
+    fn present(&mut self, frame: &RenderedFrame) -> Result<(), PlatformError> {
+        *self.last_frame_dims.lock().unwrap() = Some((frame.width, frame.height));
+        *self.last_frame.lock().unwrap() = Some(frame.clone());
+        Ok(())
+    }
+
+    fn shutdown(&mut self) {
+        self.visible = false;
+    }
+
+    fn status(&self) -> OverlaySurfaceStatus {
+        OverlaySurfaceStatus {
+            connected: true,
+            surface_active: self.visible,
+            visible: self.visible,
+            bound_output: None,
+            canvas_size: *self.last_frame_dims.lock().unwrap(),
+            last_error: None,
+        }
+    }
+}
+
+#[test]
+fn overlay_coordinator_physical_pixel_surface_keeps_exact_1to1_mapping_across_dpi() {
+    for dpi in [1.0f32, 1.25, 1.5] {
+        let dims_slot = Arc::new(Mutex::new(None));
+        let frame_slot = Arc::new(Mutex::new(None));
+        let mut surface = MockPhysicalOverlaySurface {
+            last_frame_dims: Arc::clone(&dims_slot),
+            last_frame: Arc::clone(&frame_slot),
+            visible: false,
+        };
+        let win = mk_window(
+            "0x77",
+            "FFXIVGAME",
+            Some("ffxiv_dx11.exe"),
+            "最终幻想XIV",
+            1626,
+            828,
+            true,
+        );
+        let snap = WindowSnapshot {
+            native_id: "0x77".to_string(),
+            client_rect: TargetWindowGeometry {
+                x: 108,
+                y: 81,
+                width: 1626,
+                height: 828,
+                dpi_scale: dpi,
+                is_foreground: true,
+                visible: true,
+            },
+            dpi_scale: dpi,
+            is_foreground: true,
+            is_minimized: false,
+            process_name: Some("ffxiv_dx11.exe".to_string()),
+            process_path: None,
+            class_name: "FFXIVGAME".to_string(),
+            title: "最终幻想XIV".to_string(),
+            monitor: None,
+        };
+        let inspector = MockInspector {
+            state: Arc::new(Mutex::new((vec![win], vec![snap]))),
+        };
+        let mut core = OverlayCoordinatorCore::new(OverlayRenderer::new_bitmap_only());
+
+        // Place a solid red dot at WindowFramePixel (800, 600) in a 1626x828 client frame.
+        let mut scene = OverlayScene::new();
+        scene.push(
+            LAYER_A,
+            OverlayPrimitive::Rect {
+                space: CoordSpace::WindowFramePixel,
+                x: 800.0,
+                y: 600.0,
+                width: 24.0,
+                height: 24.0,
+                fill: Some(Color::rgba(255, 0, 0, 255)),
+                stroke: None,
+                radius: 0.0,
+            },
+        );
+        let input = OverlayCoordinatorInput {
+            enabled: true,
+            target_selector: WindowSelector::Class("FFXIVGAME".to_string()),
+            scene,
+            scene_generation: 1,
+            opacity: 1.0,
+            layer_mask: LayerMask::only(LAYER_A),
+            frame_size_hint: Some((1626, 828)),
+            target_foreground_hint: Some(true),
+            font_bytes: None,
+            font_generation: 0,
+        };
+        let st = core.step(&inspector, &mut surface, &input, Duration::ZERO);
+        assert!(st.surface_active);
+        assert_eq!(*dims_slot.lock().unwrap(), Some((1626, 828)));
+        let rendered = frame_slot.lock().unwrap().clone().expect("rendered frame");
+        let idx = ((612 * 1626 + 812) * 4) as usize;
+        assert!(
+            rendered.rgba_premul[idx] > 200 && rendered.rgba_premul[idx + 3] > 200,
+            "dpi={dpi}: pixel at (812,612) must hit exact 1:1 WindowFramePixel rect without DPI drift, got {:?}",
+            &rendered.rgba_premul[idx..idx + 4]
+        );
+    }
 }

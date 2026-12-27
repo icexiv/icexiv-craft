@@ -176,6 +176,8 @@ struct TrackedSlot {
 pub struct HotbarGcdDetector {
     config: HotbarGcdConfig,
     slots: Vec<TrackedSlot>,
+    /// 强制重置基线后需额外稳定 1 帧再激活检测（防止 3.2s 超时重置后在抖动画面上立刻二次误触发）
+    min_idle_samples_required: u32,
 }
 
 impl HotbarGcdDetector {
@@ -194,6 +196,7 @@ impl HotbarGcdDetector {
         Self {
             config,
             slots: tracked,
+            min_idle_samples_required: 1,
         }
     }
 
@@ -289,6 +292,8 @@ impl HotbarGcdDetector {
             slot.last_v = None;
             slot.idle_samples = 0;
         }
+        // 重置后要求至少连续 2 帧稳定样本再允许触发 GCD，避免超时解冻后瞬间反复抽搐
+        self.min_idle_samples_required = 2;
     }
 
     /// 分析单帧热键栏亮度，返回本帧是否处于 GCD 大面积变灰状态与诊断统计。
@@ -313,6 +318,7 @@ impl HotbarGcdDetector {
         let mut ratios: Vec<f32> = Vec::with_capacity(self.slots.len());
         let mut eligible_slots: usize = 0;
         let mut dimmed_slots: usize = 0;
+        let mut brightened_slots: usize = 0;
 
         for (idx, tracked) in self.slots.iter_mut().enumerate() {
             // 仅观察当前够蓝理应完全亮着的技能格
@@ -329,12 +335,15 @@ impl HotbarGcdDetector {
 
             if let Some(base) = tracked.baseline_v
                 && base >= cfg.min_valid_baseline_v
+                && tracked.idle_samples >= self.min_idle_samples_required
             {
                 let ratio = (mean_v / base).clamp(0.0, 2.0);
                 ratios.push(ratio);
                 eligible_slots += 1;
                 if ratio < cfg.dim_ratio_threshold && (base - mean_v) >= cfg.min_abs_v_drop {
                     dimmed_slots += 1;
+                } else if ratio > 1.15 && (mean_v - base) >= cfg.min_abs_v_drop {
+                    brightened_slots += 1;
                 }
             }
         }
@@ -345,7 +354,11 @@ impl HotbarGcdDetector {
         } else {
             0.0
         };
+        // 真实 FF14 GCD 扫暗会使所有可用技能同步压暗，不会同时出现其他技能格明显变亮；
+        // 若出现双向亮度跳变（典型表现为热键栏错位采到 3D 场景/人物走动），抑制误判。
+        let coherent_dim = brightened_slots == 0 || dimmed_ratio >= 0.85;
         let gcd_active = baseline_ready
+            && coherent_dim
             && dimmed_slots >= cfg.min_dimmed_slots
             && dimmed_ratio >= cfg.min_dimmed_fraction;
 
@@ -635,6 +648,48 @@ mod tests {
                 ExpertAction::BasicTouch,
                 ExpertAction::Veneration,
             ]
+        );
+    }
+
+    #[test]
+    fn hotbar_gcd_detector_suppresses_bidirectional_motion_and_post_reset_flicker() {
+        let base_vals = vec![200u8; 6];
+        let (base_frame, slots) = make_synthetic_hotbar_frame(&base_vals);
+        let mut detector = HotbarGcdDetector::new(slots, HotbarGcdConfig::default());
+
+        // Learn idle baseline on 2 clean frames
+        assert!(!detector.observe_frame(&base_frame, Some(664)).gcd_active);
+        assert!(!detector.observe_frame(&base_frame, Some(664)).gcd_active);
+
+        // Bidirectional brightness change (4 slots dim, 2 slots brighten) = 3D background motion under
+        // a misaligned hotbar, NOT a uniform UI GCD sweep -> must be suppressed!
+        let mixed_vals = vec![100u8, 100, 100, 100, 245, 245];
+        let (mixed_frame, _) = make_synthetic_hotbar_frame(&mixed_vals);
+        let r_mixed = detector.observe_frame(&mixed_frame, Some(664));
+        assert!(
+            !r_mixed.gcd_active,
+            "mixed dim+brighten motion must NOT trigger GCD: {r_mixed:?}"
+        );
+
+        // After reset_baselines() (e.g. 3.2s safety timeout), 1 idle frame followed by a dip must NOT
+        // immediately re-trigger GCD until 2 stable idle frames have re-warmed the baseline.
+        detector.reset_baselines();
+        assert!(!detector.observe_frame(&base_frame, Some(664)).gcd_active);
+        let dimmed_vals = vec![110u8; 6];
+        let (dimmed_frame, _) = make_synthetic_hotbar_frame(&dimmed_vals);
+        let r_after_1 = detector.observe_frame(&dimmed_frame, Some(664));
+        assert!(
+            !r_after_1.gcd_active,
+            "1-frame post-reset dip must wait for 2-frame baseline warmup: {r_after_1:?}"
+        );
+
+        // Once 2 clean idle frames re-warm the baseline, a uniform GCD sweep triggers cleanly
+        assert!(!detector.observe_frame(&base_frame, Some(664)).gcd_active);
+        assert!(!detector.observe_frame(&base_frame, Some(664)).gcd_active);
+        let r_real_gcd = detector.observe_frame(&dimmed_frame, Some(664));
+        assert!(
+            r_real_gcd.gcd_active,
+            "uniform GCD sweep after warmup must trigger: {r_real_gcd:?}"
         );
     }
 }

@@ -3019,14 +3019,15 @@ mod tests {
         );
         assert_eq!(state.history_recent[0].total_steps, 2);
 
-        // Close window mid-craft -> must finalize as Aborted with full [step #1, step #2] trajectory
-        for i in 0..3 {
+        // Close window mid-craft beyond the 4.5s drag-grace window -> must finalize as Aborted
+        // with full [step #1, step #2] trajectory
+        for i in 0..4 {
             let p_close = ingest(
                 &mut pipeline,
                 &worker_cfg,
                 obs_closed.clone(),
                 None,
-                7_000 + i * 250,
+                7_000 + i * 2_000,
             );
             state.apply_runtime_sample(p_close);
         }
@@ -3051,7 +3052,7 @@ mod tests {
             &worker_cfg,
             obs_step1.clone(),
             Some(true),
-            10_000,
+            16_000,
         );
         state.apply_runtime_sample(p_c1);
         // Still only the 1 previous aborted session until an action is taken in the new craft
@@ -3073,7 +3074,7 @@ mod tests {
             }),
             confidence: 0.99,
         };
-        let p_c2 = ingest(&mut pipeline, &worker_cfg, obs_c2, Some(false), 10_500);
+        let p_c2 = ingest(&mut pipeline, &worker_cfg, obs_c2, Some(false), 16_500);
         state.apply_runtime_sample(p_c2);
         assert_eq!(state.history_recent.len(), 2);
         assert_eq!(
@@ -3093,7 +3094,7 @@ mod tests {
             observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
             confidence: 0.99,
         };
-        let p_c_done = ingest(&mut pipeline, &worker_cfg, obs_c_done, Some(true), 12_000);
+        let p_c_done = ingest(&mut pipeline, &worker_cfg, obs_c_done, Some(true), 18_000);
         state.apply_runtime_sample(p_c_done);
         assert_eq!(state.history_recent.len(), 2);
         assert_eq!(
@@ -3126,7 +3127,7 @@ mod tests {
                 &worker_cfg,
                 obs_closed.clone(),
                 None,
-                14_000 + i * 250,
+                20_000 + i * 250,
             );
             state.apply_runtime_sample(p_close);
         }
@@ -3137,7 +3138,7 @@ mod tests {
             &worker_cfg,
             obs_step1.clone(),
             Some(true),
-            16_000,
+            22_000,
         );
         state.apply_runtime_sample(p_s1);
         assert_eq!(state.history_recent.len(), 2);
@@ -3150,7 +3151,7 @@ mod tests {
             }),
             ..obs_step1
         };
-        let p_s1_qi = ingest(&mut pipeline, &worker_cfg, obs_s1_qi, Some(false), 16_400);
+        let p_s1_qi = ingest(&mut pipeline, &worker_cfg, obs_s1_qi, Some(false), 22_400);
         state.apply_runtime_sample(p_s1_qi);
         assert_eq!(
             state.history_recent.len(),
@@ -3162,13 +3163,13 @@ mod tests {
             telemetry::HistoryOutcome::InProgress
         );
 
-        for i in 0..3 {
+        for i in 0..4 {
             let p_close = ingest(
                 &mut pipeline,
                 &worker_cfg,
                 obs_closed.clone(),
                 None,
-                17_000 + i * 250,
+                23_000 + i * 2_000,
             );
             state.apply_runtime_sample(p_close);
         }
@@ -3345,12 +3346,22 @@ mod tests {
             state.notice_banner
         );
 
-        // 3. ResetDataPathsToAuto clears manual overrides
+        // 3. ResetDataPathsToAuto clears manual overrides and re-syncs inputs to auto-detected paths
         state.update(Message::ResetDataPathsToAuto);
         assert!(state.config.ffxiv_config_dir_override.is_none());
         assert!(state.config.ffxiv_game_dir_override.is_none());
-        assert!(state.config_dir_input.is_empty());
-        assert!(state.game_dir_input.is_empty());
+        let expected_cfg = state
+            .detected_config_dirs
+            .first()
+            .map(|d| d.path.display().to_string())
+            .unwrap_or_default();
+        let expected_game = state
+            .detected_game_dirs
+            .first()
+            .map(|d| d.path.display().to_string())
+            .unwrap_or_default();
+        assert_eq!(state.config_dir_input, expected_cfg);
+        assert_eq!(state.game_dir_input, expected_game);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -3811,5 +3822,484 @@ mod tests {
         }
         live.tick_ephemeral_timers(&ctx);
         assert!(live.notice_banner.is_some());
+    }
+
+    #[test]
+    fn winfix2_step1_ocr_noise_never_writes_history_and_cp_jitter_never_triggers_signal_b() {
+        let mut state = AppState::new_isolated(None);
+        state.config.selected_job = DoHJob::Wvr;
+        state.config.active_profile_mut().cp = 664;
+        state.config.active_profile_mut().craftsmanship = 5300;
+        state.config.active_profile_mut().control = 5100;
+
+        let profile = state.effective_profile();
+        let spec =
+            craft_session::recipe_spec_from_id(38124, &profile).expect("cosmic rope spec 38124");
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: None,
+            speed_preference: SpeedPreferenceMode::Auto,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 0,
+            reset_seq: 0,
+            local_api: None,
+        };
+        let mut pipeline = LiveCopilotPipeline::new(spec, 0);
+        let obs_closed = SynthesisObservation {
+            window_open: false,
+            ..Default::default()
+        };
+
+        let ingest = |pl: &mut LiveCopilotPipeline, obs: SynthesisObservation, ts_ms: u64| {
+            pl.ingest_sample(
+                "mock-win",
+                "FFXIV",
+                obs,
+                None,
+                None,
+                2.0,
+                1.0,
+                (1626, 828),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                true,
+                None,
+                &worker_cfg,
+                None,
+                ts_ms,
+                None,
+            )
+            .expect("ingest")
+        };
+
+        // 1. Reproduce Video 3: Step #1 with OCR-clipped 2/6522 progress & 2/12522 quality & CP=12/12
+        let obs_noise_1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(80, 80)),
+            progress: Some(ValuePair::new(2, 6522)),
+            quality: Some(ValuePair::new(2, 12522)),
+            cp: Some(ValuePair::new(12, 12)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.85,
+        };
+        for ts in [1_000u64, 1_300, 1_600] {
+            let p = ingest(&mut pipeline, obs_noise_1.clone(), ts);
+            state.apply_runtime_sample(p);
+        }
+        assert_eq!(
+            state.history_db.storage_stats().unwrap().total_sessions,
+            0,
+            "step #1 OCR noise (progress=2/6522, quality=2/12522, cp=12/12) must NEVER write to history.db"
+        );
+
+        // 2. Reproduce Video 1: Idle CP OCR jitter (664 -> 666, 664 -> 660, 664 -> 12) must NOT trigger Signal B
+        for (idx, cp_val) in [664u32, 666, 664, 660, 664, 12, 664].iter().enumerate() {
+            let obs_cp = SynthesisObservation {
+                window_open: true,
+                step: Some(1),
+                durability: Some(ValuePair::new(80, 80)),
+                progress: Some(ValuePair::new(0, 4500)),
+                quality: Some(ValuePair::new(0, 10500)),
+                cp: Some(ValuePair::new(*cp_val, 664)),
+                condition: Some(CraftCondition::Normal),
+                crafter_level: Some(100),
+                observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+                confidence: 0.90,
+            };
+            let p = ingest(&mut pipeline, obs_cp, 2_000 + idx as u64 * 200);
+            assert!(
+                !p.casting_transition.is_casting_transition,
+                "idle CP jitter ({cp_val}) must NOT trigger Signal B settling: {:?}",
+                p.casting_transition
+            );
+            state.apply_runtime_sample(p);
+        }
+
+        // Close without executing any skill -> still 0 rows in history.db
+        for i in 0..4 {
+            let p_close = ingest(&mut pipeline, obs_closed.clone(), 4_000 + i * 250);
+            state.apply_runtime_sample(p_close);
+        }
+        assert_eq!(
+            state.history_db.storage_stats().unwrap().total_sessions,
+            0,
+            "closing an unstarted noisy craft must leave history.db completely empty"
+        );
+    }
+
+    #[test]
+    fn winfix2_panel_drag_grace_and_reopen_stitching_never_splits_history() {
+        let mut state = AppState::new_isolated(None);
+        state.config.selected_job = DoHJob::Wvr;
+        state.config.active_profile_mut().cp = 664;
+        state.config.active_profile_mut().craftsmanship = 5300;
+        state.config.active_profile_mut().control = 5100;
+
+        let profile = state.effective_profile();
+        let spec =
+            craft_session::recipe_spec_from_id(38124, &profile).expect("cosmic rope spec 38124");
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: None,
+            speed_preference: SpeedPreferenceMode::Auto,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 0,
+            reset_seq: 0,
+            local_api: None,
+        };
+        let mut pipeline = LiveCopilotPipeline::new(spec, 0);
+        let obs_closed = SynthesisObservation {
+            window_open: false,
+            ..Default::default()
+        };
+
+        let feed = |pipeline: &mut LiveCopilotPipeline,
+                    state: &mut AppState,
+                    obs: SynthesisObservation,
+                    offset: (f32, f32),
+                    ts: u64| {
+            let mut p = pipeline
+                .ingest_sample(
+                    "mock-win",
+                    "FFXIV",
+                    obs,
+                    None,
+                    None,
+                    2.0,
+                    1.0,
+                    (1626, 828),
+                    None,
+                    SynthesisWindowRois::default().with_normal_hq_offset(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    true,
+                    None,
+                    &worker_cfg,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("ingest");
+            p.synthesis_relocation_offset = offset;
+            state.apply_runtime_sample(p);
+        };
+
+        // Start cosmic rope craft (4500/10500/80) -> Step 1 -> Step 21
+        let obs_s1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(80, 80)),
+            progress: Some(ValuePair::new(0, 4500)),
+            quality: Some(ValuePair::new(0, 10500)),
+            cp: Some(ValuePair::new(664, 664)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.96,
+        };
+        let obs_s21 = SynthesisObservation {
+            window_open: true,
+            step: Some(21),
+            durability: Some(ValuePair::new(30, 80)),
+            progress: Some(ValuePair::new(2430, 4500)),
+            quality: Some(ValuePair::new(10500, 10500)),
+            cp: Some(ValuePair::new(210, 664)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.96,
+        };
+        feed(&mut pipeline, &mut state, obs_s1, (0.0, 0.0), 1_000);
+        feed(
+            &mut pipeline,
+            &mut state,
+            obs_s21.clone(),
+            (0.0, 0.0),
+            2_000,
+        );
+        assert_eq!(state.history_recent.len(), 1);
+        assert_eq!(state.live.recipe_id, Some(38124));
+        assert_eq!(
+            state.live.recipe_category,
+            crate::state::RecipeCategory::Cosmic
+        );
+        let original_session_id = state.history_recent[0].id.clone();
+
+        // Phase A: Short 2.4s panel drag (< 4.5s grace window) -> must NOT finalize or split!
+        for i in 0..8 {
+            feed(
+                &mut pipeline,
+                &mut state,
+                obs_closed.clone(),
+                (0.0, 0.0),
+                2_500 + i * 300,
+            );
+        }
+        assert_eq!(state.history_recent.len(), 1);
+        assert_eq!(
+            state.history_recent[0].outcome,
+            telemetry::HistoryOutcome::InProgress,
+            "2.4s drag dropout must stay InProgress during grace window"
+        );
+        feed(
+            &mut pipeline,
+            &mut state,
+            obs_s21.clone(),
+            (180.0, 90.0),
+            5_200,
+        );
+        assert_eq!(state.history_recent.len(), 1);
+        assert_eq!(state.history_recent[0].id, original_session_id);
+        assert_eq!(state.live.synthesis_relocation_offset, (180.0, 90.0));
+
+        // Phase B: Long 6.0s panel drag (> 4.5s grace -> briefly Aborted), then resume at step 22
+        // within 15s -> Tier-2 reopen_session must stitch back into the SAME history.db row!
+        for i in 0..4 {
+            feed(
+                &mut pipeline,
+                &mut state,
+                obs_closed.clone(),
+                (0.0, 0.0),
+                6_000 + i * 2_000,
+            );
+        }
+        assert_eq!(state.history_recent.len(), 1);
+        assert_eq!(
+            state.history_recent[0].outcome,
+            telemetry::HistoryOutcome::Aborted
+        );
+
+        let obs_s22 = SynthesisObservation {
+            step: Some(22),
+            durability: Some(ValuePair::new(20, 80)),
+            progress: Some(ValuePair::new(3600, 4500)),
+            cp: Some(ValuePair::new(192, 664)),
+            ..obs_s21
+        };
+        feed(&mut pipeline, &mut state, obs_s22, (210.0, 110.0), 13_000);
+        assert_eq!(
+            state.history_recent.len(),
+            1,
+            "re-acquiring dragged craft must stitch into the SAME row, never split duplicates"
+        );
+        assert_eq!(state.history_recent[0].id, original_session_id);
+        assert_eq!(
+            state.history_recent[0].outcome,
+            telemetry::HistoryOutcome::InProgress
+        );
+        assert_eq!(state.history_recent[0].total_steps, 22);
+    }
+
+    #[test]
+    fn winfix2_debug_overlay_includes_character_parameter_exp_and_live_followed_synthesis() {
+        let mk_entry_bytes = |name: &str, x_pct: f32, y_pct: f32, w: u16, h: u16, scale: f32| {
+            let mut b = [0u8; 32];
+            b[0..4].copy_from_slice(&icexiv_data::dat::addon::addon_name_crc(name).to_le_bytes());
+            b[4..8].copy_from_slice(&x_pct.to_le_bytes());
+            b[8..12].copy_from_slice(&y_pct.to_le_bytes());
+            b[12..16].copy_from_slice(&scale.to_le_bytes());
+            b[16..20].copy_from_slice(&0u32.to_le_bytes());
+            b[20..22].copy_from_slice(&w.to_le_bytes());
+            b[22..24].copy_from_slice(&h.to_le_bytes());
+            b[24] = icexiv_data::dat::AddonAnchor::Center as u8;
+            b[25] = 0;
+            b[27] = 255;
+            b
+        };
+        let entries = [
+            mk_entry_bytes("Synthesis", 50.0, 45.0, 476, 379, 1.0),
+            mk_entry_bytes("Character", 22.0, 48.0, 736, 622, 0.85),
+            mk_entry_bytes("_ParameterWidget", 50.0, 88.0, 512, 44, 1.0),
+            mk_entry_bytes("_Exp", 50.0, 95.0, 486, 44, 1.0),
+        ];
+        let mut raw_addon = vec![0u8; 0x70];
+        raw_addon[16..20].copy_from_slice(b"ADDN");
+        raw_addon[0x60..0x64].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        for eb in &entries {
+            raw_addon.extend_from_slice(eb);
+        }
+        raw_addon.extend_from_slice(&16u32.to_le_bytes());
+        raw_addon.extend_from_slice(&1u32.to_le_bytes());
+        raw_addon.extend_from_slice(&2u16.to_le_bytes());
+        raw_addon.extend_from_slice(&4u16.to_le_bytes());
+        raw_addon.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..4 {
+            raw_addon.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let addon =
+            icexiv_data::dat::AddonData::parse(&raw_addon).expect("parse synthetic ADDON.DAT");
+
+        let cfg = icexiv_data::dat::FfxivCfg {
+            screen_width: 1626,
+            screen_height: 828,
+            ..Default::default()
+        };
+
+        let snap = ffprofile::FfxivProfileSnapshot {
+            config_dir: PathBuf::from("mock"),
+            character_dir: PathBuf::from("mock/FFXIV_CHR_TEST"),
+            character_id: "FFXIV_CHR_TEST".to_string(),
+            cfg,
+            addon,
+            hotbar: icexiv_data::dat::HotbarData::default(),
+            common: icexiv_data::dat::CommonDat::default(),
+            keybind: icexiv_data::dat::KeybindData::default(),
+            file_timestamps: Default::default(),
+            loaded_at: std::time::SystemTime::now(),
+        };
+
+        let mut state = AppState::new_isolated(None);
+        state.dat_snapshot = Some(snap);
+        state.live.frame_size = Some((1626, 828));
+        state.live.is_crafting = true;
+        state.live.recipe_name = "统一规格的强化绳索".to_string();
+        state.live.cp = ValuePair::new(580, 664);
+        let dragged_rect = ffprofile::PixelRect::new(720.0, 260.0, 476.0, 379.0);
+        state.live.synthesis_window_rect = Some(dragged_rect);
+        state.live.synthesis_relocation_offset = (140.0, 85.0);
+        state.live.synthesis_rois = SynthesisWindowRois::default().with_normal_hq_offset();
+        state.live.last_observation = Some(SynthesisObservation {
+            window_open: true,
+            step: Some(12),
+            durability: Some(ValuePair::new(50, 80)),
+            progress: Some(ValuePair::new(1500, 4500)),
+            quality: Some(ValuePair::new(6200, 10500)),
+            cp: Some(ValuePair::new(580, 664)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.97,
+        });
+        state.live.last_exp_bar = Some(ExpBarReading {
+            job: Some(DoHJob::Wvr),
+            level: Some(100),
+            job_score: 0.96,
+            level_confidence: 0.95,
+            ..Default::default()
+        });
+
+        let scene = state.build_live_overlay_scene();
+        let layout_labels: Vec<&str> = scene
+            .items
+            .iter()
+            .filter(|i| i.layer == crate::overlay_builders::LAYER_ADDON_LAYOUT)
+            .filter_map(|i| match &i.primitive {
+                overlay::OverlayPrimitive::Label { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            layout_labels
+                .iter()
+                .any(|t| t.contains("制作作业 (Synthesis)") && t.contains("已跟随(+140,+85)")),
+            "Synthesis layout box must follow dragged rect and show offset, got: {layout_labels:?}"
+        );
+        assert!(
+            layout_labels
+                .iter()
+                .any(|t| t.contains("角色面板 (Character)")),
+            "missing Character layout box: {layout_labels:?}"
+        );
+        assert!(
+            layout_labels
+                .iter()
+                .any(|t| t.contains("状态栏 (_ParameterWidget)")),
+            "missing _ParameterWidget layout box: {layout_labels:?}"
+        );
+        assert!(
+            layout_labels.iter().any(|t| t.contains("经验条 (_Exp)")),
+            "missing _Exp layout box: {layout_labels:?}"
+        );
+
+        let roi_labels: Vec<&str> = scene
+            .items
+            .iter()
+            .filter(|i| i.layer == crate::overlay_builders::LAYER_VISION_ROIS)
+            .filter_map(|i| match &i.primitive {
+                overlay::OverlayPrimitive::Label { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        for expected in [
+            "ROI: 作业精度",
+            "ROI: 加工精度",
+            "ROI: 制作力",
+            "CP 580/664",
+            "经验条: 裁衣匠 Lv.100",
+        ] {
+            assert!(
+                roi_labels.iter().any(|t| t.contains(expected)),
+                "missing auxiliary Vision ROI label '{expected}' in {roi_labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn winfix2_settings_path_inputs_display_detected_paths_without_fake_examples() {
+        let mut state = AppState::audit_settings_state(false);
+        state.settings_tab = crate::state::SettingsTab::Game;
+        state.config.ffxiv_config_dir_override = None;
+        state.config.ffxiv_game_dir_override = None;
+        let detected_cfg = PathBuf::from(
+            r"D:\WeGameApps\最终幻想XIV\game\My Games\FINAL FANTASY XIV - A Realm Reborn",
+        );
+        let detected_game = PathBuf::from(r"D:\WeGameApps\最终幻想XIV");
+        state.detected_config_dirs = vec![ffprofile::LocatedPath {
+            path: detected_cfg.clone(),
+            source: ffprofile::LocationSource::RunningProcess,
+        }];
+        state.detected_game_dirs = vec![ffprofile::LocatedPath {
+            path: detected_game.clone(),
+            source: ffprofile::LocationSource::RunningProcess,
+        }];
+        state.sync_detected_path_inputs();
+
+        assert_eq!(state.config_dir_input, detected_cfg.display().to_string());
+        assert_eq!(state.game_dir_input, detected_game.display().to_string());
+        assert!(state.config.ffxiv_config_dir_override.is_none());
+        assert!(state.config.ffxiv_game_dir_override.is_none());
+
+        let (_, out) = render_audit::render_state_to_image(&mut state, 1180, 960);
+        let texts = render_audit::collect_text_shapes(&out);
+        assert!(
+            texts.iter().any(|t| t.text.contains("自动探测")),
+            "expected '自动探测' badge next to auto-detected path inputs"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.text.contains(r"D:\WeGameApps\最终幻想XIV")),
+            "expected real auto-detected path rendered directly inside input"
+        );
+        assert!(
+            texts.iter().any(|t| t.text == "浏览…"),
+            "expected native folder picker browse button on Tab 2"
+        );
+        assert!(
+            texts.iter().all(|t| t.text != "有未保存的路径修改"),
+            "auto-detected prefilled paths must not falsely show unsaved badge"
+        );
+        for forbidden in ["当前配置目录：", "当前游戏目录：", r"如 D:\最终幻想XIV"]
+        {
+            assert!(
+                texts.iter().all(|t| !t.text.contains(forbidden)),
+                "redundant or fake path copy must not appear in Settings UI: {forbidden}"
+            );
+        }
     }
 }

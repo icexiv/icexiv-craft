@@ -279,6 +279,112 @@ pub fn compute_client_crop(
     })
 }
 
+/// Resolve the exact client-area [`CropRect`] inside a Windows WGC captured frame,
+/// reconciling `DWMWA_EXTENDED_FRAME_BOUNDS`, `GetWindowRect`, and `GetClientRect` +
+/// `ClientToScreen` across windowed (with title bar), borderless, and mixed-DPI displays.
+///
+/// - When `captured_size == client_size`, returns `None` (no crop; prevents over-cropping
+///   if the capture backend already returned client-only dimensions).
+/// - When both `dwm_bounds` and `window_rect` are available, chooses whichever outer frame
+///   rectangle matches `captured_size` more closely (preferring `dwm_bounds` on tie).
+/// - When `captured_size` is scaled relative to the chosen outer rectangle (e.g. mixed-DPI
+///   virtualization), proportionally maps the client offset & size into `captured_size`.
+/// - When neither outer rectangle is available but `captured_size` is larger than `client_size`,
+///   strips symmetric side/bottom borders and the top title bar so the title bar never leaks
+///   into the cropped client frame.
+pub fn resolve_windows_client_crop(
+    captured_size: (u32, u32),
+    dwm_bounds: Option<(i32, i32, i32, i32)>,
+    window_rect: Option<(i32, i32, i32, i32)>,
+    client_origin: (i32, i32),
+    client_size: (u32, u32),
+) -> Option<CropRect> {
+    let (fw, fh) = captured_size;
+    let (cw, ch) = client_size;
+    if fw == 0 || fh == 0 || cw == 0 || ch == 0 {
+        return None;
+    }
+    if fw == cw && fh == ch {
+        return None;
+    }
+
+    let valid_outer = |r: Option<(i32, i32, i32, i32)>| -> Option<((i32, i32), (u32, u32))> {
+        let (l, t, right, b) = r?;
+        if right > l && b > t {
+            Some(((l, t), ((right - l) as u32, (b - t) as u32)))
+        } else {
+            None
+        }
+    };
+
+    let chosen_outer = match (valid_outer(dwm_bounds), valid_outer(window_rect)) {
+        (Some(dwm), Some(win)) => {
+            let dwm_err = dwm.1.0.abs_diff(fw) + dwm.1.1.abs_diff(fh);
+            let win_err = win.1.0.abs_diff(fw) + win.1.1.abs_diff(fh);
+            if win_err + 2 < dwm_err { win } else { dwm }
+        }
+        (Some(dwm), None) => dwm,
+        (None, Some(win)) => win,
+        (None, None) => {
+            if fw >= cw && fh >= ch {
+                let border_x = (fw - cw) / 2;
+                let border_bottom = border_x.min(fh - ch);
+                let title_y = (fh - ch).saturating_sub(border_bottom);
+                if border_x == 0 && title_y == 0 && cw == fw && ch == fh {
+                    return None;
+                }
+                return Some(CropRect {
+                    x: border_x,
+                    y: title_y,
+                    width: cw,
+                    height: ch,
+                });
+            }
+            return None;
+        }
+    };
+
+    let ((outer_x, outer_y), (outer_w, outer_h)) = chosen_outer;
+    let exact_space = outer_w.abs_diff(fw) <= 4 && outer_h.abs_diff(fh) <= 4;
+    if exact_space {
+        // When `captured_size` is already smaller than `client_size + offset` on both axes
+        // (e.g. client-only capture slightly smaller), guard against over-cropping.
+        let raw_dx = (client_origin.0 - outer_x).max(0) as u32;
+        let raw_dy = (client_origin.1 - outer_y).max(0) as u32;
+        if raw_dx + cw <= fw + 4 && raw_dy + ch <= fh + 4 {
+            return compute_client_crop((outer_x, outer_y), (fw, fh), client_origin, (cw, ch));
+        }
+    }
+
+    // Mixed-DPI proportional mapping from outer window rect space into captured texture pixels.
+    let sx = f64::from(fw) / f64::from(outer_w.max(1));
+    let sy = f64::from(fh) / f64::from(outer_h.max(1));
+    if (0.4..=4.0).contains(&sx) && (0.4..=4.0).contains(&sy) {
+        let dx = (f64::from((client_origin.0 - outer_x).max(0)) * sx)
+            .round()
+            .max(0.0) as u32;
+        let dy = (f64::from((client_origin.1 - outer_y).max(0)) * sy)
+            .round()
+            .max(0.0) as u32;
+        let scaled_w = (f64::from(cw) * sx).round().max(1.0) as u32;
+        let scaled_h = (f64::from(ch) * sy).round().max(1.0) as u32;
+        if dx < fw && dy < fh {
+            let width = scaled_w.min(fw - dx);
+            let height = scaled_h.min(fh - dy);
+            if width > 0 && height > 0 && !(dx == 0 && dy == 0 && width == fw && height == fh) {
+                return Some(CropRect {
+                    x: dx,
+                    y: dy,
+                    width,
+                    height,
+                });
+            }
+        }
+    }
+
+    compute_client_crop((outer_x, outer_y), (fw, fh), client_origin, (cw, ch))
+}
+
 /// Shared pixel post-processor that crops pure client regions, converts `Bgra8` -> `Rgba8`,
 /// and reuses an internal scratch buffer across frames.
 #[derive(Debug, Default)]
@@ -971,15 +1077,27 @@ impl OverlayCoordinatorCore {
 
         if surface.uses_physical_pixels() {
             // Surface coordinates and pixel buffer are physical pixels (e.g. Win32 Per-Monitor V2).
-            // Compute logical window dimensions for HUD UI scaling while rendering at exact physical size.
-            let logical_w = (f64::from(rect.width) / f64::from(dpi_scale))
-                .round()
-                .max(1.0) as u32;
-            let logical_h = (f64::from(rect.height) / f64::from(dpi_scale))
-                .round()
-                .max(1.0) as u32;
-            let vp = OverlayViewport::from_target_and_frame(
-                rect.x, rect.y, logical_w, logical_h, dpi_scale, fw_hint, fh_hint,
+            // Preserve exact unrounded `f64` logical dimensions (`rect / dpi_scale`) so
+            // `CoordSpace::WindowFramePixel` maps 1:1 onto exact physical pixels `(rect.width, rect.height)`
+            // with zero vertical/horizontal aspect-ratio rounding drift at 125%/150%/175% DPI.
+            let dpi = f64::from(dpi_scale);
+            let logical_w = (f64::from(rect.width.max(1)) / dpi).max(1.0);
+            let logical_h = (f64::from(rect.height.max(1)) / dpi).max(1.0);
+            let frame_hint = (fw_hint > 0 && fh_hint > 0).then_some((fw_hint, fh_hint));
+            let resolved_frame = match frame_hint {
+                Some((fw, fh))
+                    if fw.abs_diff(rect.width) <= 64 && fh.abs_diff(rect.height) <= 64 =>
+                {
+                    (fw, fh)
+                }
+                _ => (rect.width.max(1), rect.height.max(1)),
+            };
+            let vp = OverlayViewport::new(
+                (f64::from(rect.x), f64::from(rect.y), logical_w, logical_h),
+                (f64::from(rect.x), f64::from(rect.y), logical_w, logical_h),
+                dpi,
+                resolved_frame,
+                rect.width > 0 && rect.height > 0,
             );
             let canvas_size = (rect.width.max(1), rect.height.max(1));
             return Ok((vp, canvas_size));

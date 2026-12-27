@@ -1,14 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use craft_rl::{
-    ExpertSolveOutput, ExpertSolverEngine, RlModelMetadata, compute_auto_speed_pref,
-    speed_pref_to_lambda,
+    ExpertSolverEngine, RlModelMetadata, compute_auto_speed_pref, speed_pref_to_lambda,
+};
+use craft_session::{
+    SessionPersistOp, SessionPhase, SessionStepRecord, SessionTerminalKind, SessionTransition,
 };
 #[cfg(test)]
 use craft_sim::infer_utility_profile;
@@ -35,11 +37,11 @@ use rl_models::{
 use telemetry::CraftLogSession;
 use telemetry::{
     HistoryDb, HistoryOutcome, HistoryProgressUpdate, HistorySessionRecord, HistorySessionSummary,
-    HistoryStep, HistoryStorageStats, HistoryTopAction, NewHistorySession, RetentionPolicy,
-    TelemetryClientStatus, TelemetryConfig, TelemetryCrafterInfo, TelemetryManager,
-    TelemetryModelInfo, TelemetryOutcomeStatus, TelemetrySolverInfo, TelemetrySolverMode,
+    HistoryStep, HistoryStorageStats, HistoryTopAction, NewHistorySession, ResumeSessionQuery,
+    RetentionPolicy, TelemetryClientStatus, TelemetryConfig, TelemetryCrafterInfo,
+    TelemetryManager, TelemetryModelInfo, TelemetrySolverInfo, TelemetrySolverMode,
     TelemetrySolverStrategy, current_platform_slug, encode_buffs_mask, generate_session_id,
-    sample_report_preview_json, unix_now_secs, unix_timestamp_ms,
+    sample_report_preview_json, unix_now_secs,
 };
 use updater::{
     BuildIdentity, ChannelRelease, Distribution, MirrorSource as UpdaterMirror, PlatformAsset,
@@ -66,9 +68,7 @@ use crate::overlay_builders::{
     build_craft_sparkline, build_expert_copilot_scene, build_vision_roi_scene,
 };
 use crate::runtime::{
-    ACTIVE_BUFFS_BITS_MASK, CLOSED_WINDOW_CLEAR_STREAK, CraftOpeningBaseline, ExpJobLevelDebouncer,
-    HistoryStepKey, LiveCraftRuntime, LiveCraftTerminalEvent, RuntimeSamplePayload, RuntimeUpdate,
-    SharedWorkerConfig, has_craft_action_started,
+    ExpJobLevelDebouncer, LiveCraftRuntime, RuntimeSamplePayload, RuntimeUpdate, SharedWorkerConfig,
 };
 use crate::sim_sandbox::{
     SimFrameOutput, SimRecipeKind, SimSandbox, SimScene, populate_sim_history_db,
@@ -272,6 +272,7 @@ pub struct LiveCraftView {
     pub buffer_to_game_scale: f32,
     pub capture_ms: Option<f32>,
     pub capture_backend_label: String,
+    pub session_phase: SessionPhase,
     pub is_crafting: bool,
     pub is_settling: bool,
     pub settling_detail: Option<String>,
@@ -321,6 +322,7 @@ impl LiveCraftView {
             buffer_to_game_scale: 1.0,
             capture_ms: None,
             capture_backend_label: backend_label.to_string(),
+            session_phase: SessionPhase::Idle,
             is_crafting: false,
             is_settling: false,
             settling_detail: None,
@@ -711,30 +713,13 @@ pub enum Message {
     SimSetCondition(CraftCondition),
 }
 
-/// 15 秒宽容窗口：当玩家在游戏内拖动制作作业面板耗时超过 4.5s 导致短暂结炉为 `Aborted`
-/// 后又在同一炉上恢复识别时，自动重开并续接原 `history.db` 记录，避免同一炉劈裂成多条重复历史。
-const RECENT_ABORT_REOPEN_WINDOW_MS: u64 = 15_000;
-
+/// Optional DB-ID alias when `CraftSessionMachine` joins mid-craft and SQLite
+/// `find_recent_resumable_session` reopens an existing recent session row.
 #[derive(Debug, Clone)]
-struct PendingHistorySession {
-    started_at: i64,
-    started_ms: u64,
-    recipe_sig: (Option<u32>, u32, u32, u16),
-    baseline: CraftOpeningBaseline,
-    steps: Vec<HistoryStep>,
-    last_key: Option<HistoryStepKey>,
-}
-
-#[derive(Debug, Clone)]
-struct RecentlyAbortedHistory {
-    session_id: String,
-    started_ms: Option<u64>,
-    aborted_at_ms: u64,
-    recipe_sig: (Option<u32>, u32, u32, u16),
-    steps: Vec<HistoryStep>,
-    last_step: u16,
-    last_progress: u32,
-    last_quality: u32,
+struct ResumedDbSessionAlias {
+    machine_session_id: String,
+    db_session_id: String,
+    prefix_steps: Vec<HistoryStep>,
 }
 
 pub struct AppState {
@@ -798,13 +783,7 @@ pub struct AppState {
     pub selected_replay_summary: Option<HistorySessionSummary>,
     pub selected_replay_record: Option<HistorySessionRecord>,
     pub confirm_delete_replay_at: Option<Instant>,
-    pending_history_session: Option<PendingHistorySession>,
-    pending_history_closed_streak: u8,
-    active_history_session_id: Option<String>,
-    active_history_started_ms: Option<u64>,
-    active_history_steps: Vec<HistoryStep>,
-    active_history_last_key: Option<HistoryStepKey>,
-    last_aborted_history: Option<RecentlyAbortedHistory>,
+    session_db_alias: Option<ResumedDbSessionAlias>,
     // Overlay & Local API
     pub overlay_backend: Box<dyn OverlayBackend>,
     pub overlay_enabled: bool,
@@ -833,7 +812,6 @@ pub struct AppState {
     pub last_auto_detected_job: Option<DoHJob>,
     pub telemetry: TelemetryManager,
     pub telemetry_preview_expanded: bool,
-    pub pending_terminal_events: Arc<Mutex<Vec<LiveCraftTerminalEvent>>>,
     pub notice_banner: Option<NoticeBanner>,
     // Async CDN + disk + memory FFXIV item icon cache
     pub icon_cache: ItemIconCache,
@@ -897,15 +875,7 @@ impl AppState {
         overlay_backend.set_font_bytes(crate::theme::overlay_cjk_font_bytes());
 
         let model_store = Arc::new(ActiveModelStore::new());
-        let mut runtime = LiveCraftRuntime::new(Arc::clone(&model_store));
-        let pending_terminal_events: Arc<Mutex<Vec<LiveCraftTerminalEvent>>> =
-            Arc::new(Mutex::new(Vec::new()));
-        let terminal_sink = Arc::clone(&pending_terminal_events);
-        runtime.set_craft_ended_callback(move |ev| {
-            if let Ok(mut buf) = terminal_sink.lock() {
-                buf.push(ev);
-            }
-        });
+        let runtime = LiveCraftRuntime::new(Arc::clone(&model_store));
 
         let history_db = if sim_mode {
             let db = HistoryDb::open_in_memory().expect("open isolated in-memory sandbox history");
@@ -1017,13 +987,7 @@ impl AppState {
             selected_replay_summary: None,
             selected_replay_record: None,
             confirm_delete_replay_at: None,
-            pending_history_session: None,
-            pending_history_closed_streak: 0,
-            active_history_session_id: None,
-            active_history_started_ms: None,
-            active_history_steps: Vec::new(),
-            active_history_last_key: None,
-            last_aborted_history: None,
+            session_db_alias: None,
             overlay_backend,
             overlay_enabled: initial_overlay_enabled,
             local_api_server: None,
@@ -1046,7 +1010,6 @@ impl AppState {
             last_auto_detected_job: None,
             telemetry,
             telemetry_preview_expanded: false,
-            pending_terminal_events,
             notice_banner: updated_from
                 .map(|v| NoticeBanner::info(format!("已从 v{v} 原子更新至当前版本"))),
             icon_cache: if isolated_mode {
@@ -1321,23 +1284,29 @@ impl AppState {
         self.sync_local_api_health_and_bindings();
     }
 
-    /// Stop background monitoring thread cleanly.
+    /// Stop background monitoring thread cleanly and synchronously finalize any active session.
     pub fn stop_monitoring(&mut self) {
         if self.sim_mode {
             self.live.monitoring = false;
             return;
         }
-        self.runtime.stop_worker();
+        let final_updates = self.runtime.stop_worker();
+        for upd in final_updates {
+            match upd {
+                RuntimeUpdate::Sampled(payload) => self.apply_runtime_sample(*payload),
+                RuntimeUpdate::SessionDisconnected(tr) => self.apply_session_disconnect(*tr),
+                _ => {}
+            }
+        }
         self.live.monitoring = false;
         self.live.window_connected = false;
+        self.live.session_phase = SessionPhase::Idle;
         self.live.is_crafting = false;
         self.live.is_settling = false;
         self.live.settling_detail = None;
         self.live.terminal_outcome = None;
         self.live.recommendations.clear();
-        self.pending_history_session = None;
-        self.pending_history_closed_streak = 0;
-        self.last_aborted_history = None;
+        self.session_db_alias = None;
         self.live.synthesis_relocation_offset = (0.0, 0.0);
         self.live.character_panel_open = false;
         self.live.last_observation = None;
@@ -1471,6 +1440,7 @@ impl AppState {
                         self.on_running_game_process_detected(proc_path);
                     }
                     if !connected {
+                        self.live.session_phase = SessionPhase::Idle;
                         self.live.is_crafting = false;
                         self.live.is_settling = false;
                         self.live.terminal_outcome = None;
@@ -1495,13 +1465,14 @@ impl AppState {
                 RuntimeUpdate::Sampled(payload) => {
                     self.apply_runtime_sample(*payload);
                 }
+                RuntimeUpdate::SessionDisconnected(tr) => {
+                    self.apply_session_disconnect(*tr);
+                }
                 RuntimeUpdate::Error(err) => {
                     self.live.last_error = Some(err);
                 }
             }
         }
-
-        let _ = self.poll_runtime_events();
 
         let has_async_net = self.manifest_refreshing
             || self.model_download.is_some()
@@ -1660,38 +1631,26 @@ impl AppState {
             self.live.splendorous_auto_detected = self.is_splendorous_auto_detected();
         }
 
+        // Execute single-source-of-truth CraftSessionMachine persistence ops strictly in order.
+        self.execute_session_persist_ops(&payload.persist_ops);
+        self.live.session_phase = payload.session_snapshot.phase;
+
         if !payload.observation.window_open {
-            if let Some((outcome, final_st)) = payload.finished_session {
-                if matches!(
+            if let Some((outcome, final_st)) = payload.finished_session
+                && matches!(
                     outcome,
                     CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
-                ) {
-                    let fallback_win = Some(if outcome == CraftSessionOutcome::Completed {
-                        100.0
-                    } else {
-                        0.0
-                    });
-                    let pt = build_chart_point(&final_st, &payload.spec, None, None, fallback_win);
-                    upsert_chart_point(&mut self.live_points, pt);
-                }
-                self.finalize_active_history_session(
-                    outcome,
-                    &final_st,
-                    &payload.spec,
-                    payload.physics_residual_ok,
-                    payload.inferred_action,
-                );
-                self.pending_history_closed_streak = 0;
-            } else if let Some(ev) = payload.terminal_event {
-                self.runtime.emit_terminal_event(ev);
-                self.pending_history_closed_streak = 0;
-            } else if self.active_history_session_id.is_none() {
-                self.pending_history_closed_streak =
-                    self.pending_history_closed_streak.saturating_add(1);
-                if self.pending_history_closed_streak >= CLOSED_WINDOW_CLEAR_STREAK {
-                    self.pending_history_session = None;
-                }
+                )
+            {
+                let fallback_win = Some(if outcome == CraftSessionOutcome::Completed {
+                    100.0
+                } else {
+                    0.0
+                });
+                let pt = build_chart_point(&final_st, &payload.spec, None, None, fallback_win);
+                upsert_chart_point(&mut self.live_points, pt);
             }
+
             self.live.is_crafting = false;
             self.live.is_settling = false;
             self.live.settling_detail = None;
@@ -1700,17 +1659,25 @@ impl AppState {
             self.live.expected_remaining_steps = None;
             self.live.recommendations.clear();
             self.live.low_winrate_warning = None;
-            self.live.window_status_text = format!(
-                "已连接 FF14（{}×{}）· 准备就绪",
-                payload.frame_size.0, payload.frame_size.1
-            );
-            self.last_chart_step_key = None;
+            if payload.session_snapshot.phase == SessionPhase::Suspended {
+                self.live.window_status_text = format!(
+                    "制作挂起 · 等待制作窗恢复 (#{})",
+                    self.live
+                        .step
+                        .max(payload.session_snapshot.state.map_or(0, |s| s.step))
+                );
+            } else {
+                self.live.window_status_text = format!(
+                    "已连接 FF14（{}×{}）· 准备就绪",
+                    payload.frame_size.0, payload.frame_size.1
+                );
+                self.last_chart_step_key = None;
+            }
             self.sync_live_overlay_if_enabled();
             return;
         }
 
         // Crafting window is open! Populate live state from real observation + tracker + solver.
-        self.pending_history_closed_streak = 0;
         let st = payload.tracked_state;
         let spec = &payload.spec;
         self.live.is_crafting = true;
@@ -1860,27 +1827,18 @@ impl AppState {
             upsert_chart_point(&mut self.live_points, pt);
         }
 
-        // Crash-safe local SQLite recording (`history.db`, WAL):
-        // open row on first step, persist `trace_gz` on every step, finalize on terminal frame.
-        if !self.live.is_settling {
-            self.record_live_history_step(
-                &st,
-                spec,
-                payload.solve_output.as_ref(),
-                payload.physics_residual_ok,
-                payload.inferred_action,
-            );
-            if let Some((outcome, final_st)) = payload.finished_session {
-                self.finalize_active_history_session(
-                    outcome,
-                    &final_st,
-                    spec,
-                    payload.physics_residual_ok,
-                    payload.inferred_action,
-                );
-            }
-        }
+        self.sync_live_overlay_if_enabled();
+    }
 
+    pub fn apply_session_disconnect(&mut self, tr: SessionTransition) {
+        self.execute_session_persist_ops(&tr.persist_ops);
+        self.live.session_phase = tr.snapshot.phase;
+        self.live.is_crafting = false;
+        self.live.is_settling = false;
+        self.live.settling_detail = None;
+        self.live.terminal_outcome = None;
+        self.live.recommendations.clear();
+        self.session_db_alias = None;
         self.sync_live_overlay_if_enabled();
     }
 
@@ -3490,7 +3448,10 @@ impl AppState {
                         self.selected_replay_summary = None;
                         self.selected_replay_record = None;
                         self.hovered_replay_step = None;
-                        self.last_aborted_history = None;
+                        self.session_db_alias = None;
+                        self.live.session_phase = SessionPhase::Idle;
+                        self.reset_seq = self.reset_seq.saturating_add(1);
+                        self.push_worker_config();
                         self.chart_mode = ChartSourceMode::Live;
                         self.refresh_history_cache();
                         self.set_notice(if removed > 0 {
@@ -3722,433 +3683,248 @@ impl AppState {
         }
     }
 
-    fn build_history_step(
-        &self,
-        st: &ExpertState,
-        spec: &ExpertRecipeSpec,
-        solve_output: Option<&ExpertSolveOutput>,
-        physics_residual_ok: bool,
-        inferred_action: Option<ExpertAction>,
-        dt: u32,
-    ) -> HistoryStep {
-        let top3: Vec<HistoryTopAction> = solve_output
-            .map(|o| {
-                o.recommendations
+    fn convert_session_steps(steps: &[SessionStepRecord]) -> Vec<HistoryStep> {
+        steps
+            .iter()
+            .map(|s| HistoryStep {
+                step: s.step,
+                dt: s.dt_ms,
+                condition: s.condition,
+                progress: s.progress,
+                quality: s.quality,
+                durability: s.durability,
+                cp: s.cp,
+                buffs_mask: encode_buffs_mask(&s.buffs, s.steady_hand_left),
+                sturdy_streak: s.sturdy_streak,
+                physics_residual_ok: s.physics_residual_ok,
+                inferred_action: s.inferred_action,
+                mode: s.mode.clone(),
+                speed_pref: s.speed_pref,
+                top3: s
+                    .top3
                     .iter()
-                    .take(3)
-                    .map(|r| HistoryTopAction {
-                        action: r.action,
-                        winrate: r.max_quality_prob,
-                        expected_quality: r.expected_quality,
-                        completion_prob: r.completion_prob,
+                    .map(|a| HistoryTopAction {
+                        action: a.action,
+                        winrate: a.winrate,
+                        expected_quality: a.expected_quality,
+                        completion_prob: a.completion_prob,
                     })
-                    .collect()
+                    .collect(),
+                winrate: s.winrate,
             })
-            .unwrap_or_default();
-        let winrate = terminal_winrate(st, spec)
-            .or_else(|| top3.first().map(|r| r.winrate))
-            .or_else(|| solve_output.map(|o| o.win_prob));
-        let mode_str = if self.config.speed_auto {
-            "auto".to_string()
-        } else {
-            "manual".to_string()
-        };
-        let speed_pref = solve_output
-            .map(|o| o.effective_speed_pref)
-            .or(Some(self.effective_speed_u()));
-
-        HistoryStep {
-            step: st.step,
-            dt,
-            condition: st.condition,
-            progress: st.progress,
-            quality: st.quality,
-            durability: st.durability,
-            cp: st.cp,
-            buffs_mask: encode_buffs_mask(&st.buffs, st.steady_hand_left),
-            sturdy_streak: st.sturdy_streak,
-            physics_residual_ok,
-            inferred_action,
-            mode: Some(mode_str),
-            speed_pref,
-            top3,
-            winrate,
-        }
+            .collect()
     }
 
-    fn record_live_history_step(
-        &mut self,
-        st: &ExpertState,
-        spec: &ExpertRecipeSpec,
-        solve_output: Option<&ExpertSolveOutput>,
-        physics_residual_ok: bool,
-        inferred_action: Option<ExpertAction>,
-    ) {
-        if !self.config.history_enabled {
-            return;
-        }
-
-        let recipe_sig = (
-            spec.recipe_id,
-            spec.max_progress,
-            spec.max_quality,
-            spec.max_durability,
-        );
-        let active_buffs_mask =
-            encode_buffs_mask(&st.buffs, st.steady_hand_left) & ACTIVE_BUFFS_BITS_MASK;
-        let step_key: HistoryStepKey = (
-            st.step,
-            st.progress,
-            st.quality,
-            st.durability,
-            st.cp,
-            st.condition,
-            active_buffs_mask,
-            inferred_action,
-        );
-
-        // 1. If an active (already persisted) session exists and step rolled back to a new craft,
-        //    finalize the previous started craft cleanly before tracking the new one.
-        if self.active_history_session_id.is_some() {
-            let rolled_back = self
-                .active_history_steps
-                .last()
-                .is_some_and(|prev| st.step < prev.step || (st.step <= 1 && prev.step > 1));
-            if rolled_back && let Some(prev_id) = self.active_history_session_id.take() {
-                let prev_steps = std::mem::take(&mut self.active_history_steps);
-                self.active_history_started_ms = None;
-                self.active_history_last_key = None;
-                let last = prev_steps.last();
-                let _ = self.history_db.finish_session(
-                    &prev_id,
-                    HistoryOutcome::Aborted,
-                    unix_now_secs(),
-                    &HistoryProgressUpdate {
-                        steps: &prev_steps,
-                        final_progress: last.map_or(0, |s| s.progress),
-                        final_quality: last.map_or(0, |s| s.quality),
-                        total_steps: last.map_or(0, |s| s.step),
-                    },
-                    &self.config.history_retention_policy(),
-                );
-                self.refresh_history_cache();
-                self.telemetry.notify_session_finalized();
-            }
-        }
-
-        // 2. Defer creating a `history.db` row until the player genuinely executes at least one
-        //    crafting action (step >= 2 or real progress/quality/durability/CP/buff/action change).
-        //    While sitting idle on step #1, buffer the opening snapshot purely in memory.
-        if self.active_history_session_id.is_none() {
-            if self
-                .pending_history_session
-                .as_ref()
-                .is_some_and(|p| p.recipe_sig != recipe_sig && st.step <= 1)
+    fn merge_steps_with_prefix(
+        prefix: &[HistoryStep],
+        incoming: &[HistoryStep],
+    ) -> Vec<HistoryStep> {
+        let mut out = prefix.to_vec();
+        for s in incoming {
+            if let Some(last) = out.last_mut()
+                && last.step == s.step
             {
-                self.pending_history_session = None;
-            }
-            if let Some(ref mut pending) = self.pending_history_session {
-                pending.baseline.sync_opening_full_cp(st, spec);
-            }
-
-            let baseline = self.pending_history_session.as_ref().map(|p| p.baseline);
-            if !has_craft_action_started(st, spec, inferred_action, baseline) {
-                // Seeing a brand-new craft opening at step #1 proves any previously aborted
-                // mid-craft session is definitely over — never stitch a new craft into it.
-                if st.step <= 1 {
-                    self.last_aborted_history = None;
-                }
-                let now_ms = unix_timestamp_ms();
-                let pending_dt = self
-                    .pending_history_session
-                    .as_ref()
-                    .map(|p| now_ms.saturating_sub(p.started_ms).min(u64::from(u32::MAX)) as u32)
-                    .unwrap_or(0);
-                if self
-                    .pending_history_session
-                    .as_ref()
-                    .is_some_and(|p| p.last_key == Some(step_key))
-                {
-                    return;
-                }
-                let hstep = self.build_history_step(
-                    st,
-                    spec,
-                    solve_output,
-                    physics_residual_ok,
-                    inferred_action,
-                    pending_dt,
-                );
-                let pending =
-                    self.pending_history_session
-                        .get_or_insert_with(|| PendingHistorySession {
-                            started_at: unix_now_secs(),
-                            started_ms: now_ms,
-                            recipe_sig,
-                            baseline: CraftOpeningBaseline::from_state(st),
-                            steps: Vec::new(),
-                            last_key: None,
-                        });
-                pending.last_key = Some(step_key);
-                if let Some(last) = pending.steps.last_mut()
-                    && last.step == hstep.step
-                {
-                    *last = hstep;
-                } else {
-                    pending.steps.push(hstep);
-                }
-                return;
-            }
-
-            // Crafting genuinely started!
-            // First check whether this is a continuation of a mid-craft session that was briefly
-            // marked `Aborted` (e.g. player dragged the in-game Synthesis panel for > 4.5s).
-            // If step/progress/quality/recipe limits are contiguous within 15s, reopen and stitch
-            // the SAME `history.db` row instead of splitting one craft into duplicate records.
-            let now_ms = unix_timestamp_ms();
-            let can_stitch_aborted = self.last_aborted_history.as_ref().is_some_and(|prev| {
-                let same_limits = prev.recipe_sig.1 == recipe_sig.1
-                    && prev.recipe_sig.2 == recipe_sig.2
-                    && prev.recipe_sig.3 == recipe_sig.3
-                    && (prev.recipe_sig.0 == recipe_sig.0
-                        || prev.recipe_sig.0.is_none()
-                        || recipe_sig.0.is_none());
-                now_ms.saturating_sub(prev.aborted_at_ms) <= RECENT_ABORT_REOPEN_WINDOW_MS
-                    && same_limits
-                    && st.step >= 2
-                    && st.step >= prev.last_step
-                    && st.step <= prev.last_step.saturating_add(4)
-                    && st.progress >= prev.last_progress
-                    && st.quality >= prev.last_quality
-            });
-
-            if can_stitch_aborted && let Some(prev) = self.last_aborted_history.take() {
-                self.pending_history_session = None;
-                let mut merged_steps = prev.steps;
-                let dt = prev
-                    .started_ms
-                    .map(|start| now_ms.saturating_sub(start).min(u64::from(u32::MAX)) as u32)
-                    .unwrap_or(0);
-                let hstep = self.build_history_step(
-                    st,
-                    spec,
-                    solve_output,
-                    physics_residual_ok,
-                    inferred_action,
-                    dt,
-                );
-                if let Some(last) = merged_steps.last_mut()
-                    && last.step == hstep.step
-                {
-                    *last = hstep;
-                } else {
-                    merged_steps.push(hstep);
-                }
-                if self
-                    .history_db
-                    .reopen_session(
-                        &prev.session_id,
-                        &HistoryProgressUpdate {
-                            steps: &merged_steps,
-                            final_progress: st.progress,
-                            final_quality: st.quality,
-                            total_steps: st.step,
-                        },
-                    )
-                    .is_ok()
-                {
-                    self.active_history_session_id = Some(prev.session_id);
-                    self.active_history_started_ms = prev.started_ms;
-                    self.active_history_steps = merged_steps;
-                    self.active_history_last_key = Some(step_key);
-                    self.refresh_history_cache();
-                    return;
-                }
-            } else if st.step <= 1 {
-                self.last_aborted_history = None;
-            }
-
-            // Otherwise materialize a fresh session in `history.db`,
-            // preserving the opening timestamp & any buffered step #1 snapshot.
-            let pending = self.pending_history_session.take();
-            let started_at = pending
-                .as_ref()
-                .map(|p| p.started_at)
-                .unwrap_or_else(unix_now_secs);
-            let started_ms = pending.as_ref().map(|p| p.started_ms).unwrap_or(now_ms);
-            let new_id = generate_session_id();
-            let new_sess = self.build_new_history_session(new_id.clone(), started_at, spec);
-            if self.history_db.begin_session(&new_sess).is_ok() {
-                self.active_history_session_id = Some(new_id);
-                self.active_history_started_ms = Some(started_ms);
-                self.active_history_steps = pending.map(|p| p.steps).unwrap_or_default();
-                self.active_history_last_key = None;
+                *last = s.clone();
+            } else if out.last().is_none_or(|last| s.step > last.step) {
+                out.push(s.clone());
             }
         }
-
-        let Some(session_id) = self.active_history_session_id.clone() else {
-            return;
-        };
-        if self.active_history_last_key == Some(step_key) {
-            return;
-        }
-        self.active_history_last_key = Some(step_key);
-
-        let dt = self
-            .active_history_started_ms
-            .map(|start| {
-                unix_timestamp_ms()
-                    .saturating_sub(start)
-                    .min(u64::from(u32::MAX)) as u32
-            })
-            .unwrap_or(0);
-        let hstep = self.build_history_step(
-            st,
-            spec,
-            solve_output,
-            physics_residual_ok,
-            inferred_action,
-            dt,
-        );
-        if let Some(last) = self.active_history_steps.last_mut()
-            && last.step == hstep.step
-        {
-            *last = hstep;
-        } else {
-            self.active_history_steps.push(hstep);
-        }
-
-        let _ = self.history_db.update_session_progress(
-            &session_id,
-            &HistoryProgressUpdate {
-                steps: &self.active_history_steps,
-                final_progress: st.progress,
-                final_quality: st.quality,
-                total_steps: st.step,
-            },
-        );
-        self.refresh_history_cache();
+        out
     }
 
-    fn finalize_active_history_session(
-        &mut self,
-        outcome: CraftSessionOutcome,
-        final_st: &ExpertState,
-        spec: &ExpertRecipeSpec,
-        physics_residual_ok: bool,
-        inferred_action: Option<ExpertAction>,
-    ) {
-        let (session_id, started_ms, mut steps) = if let Some(session_id) =
-            self.active_history_session_id.take()
+    fn resolve_session_id_and_steps(
+        &self,
+        machine_session_id: &str,
+        raw_steps: &[SessionStepRecord],
+    ) -> (String, Vec<HistoryStep>) {
+        let converted = Self::convert_session_steps(raw_steps);
+        if let Some(ref alias) = self.session_db_alias
+            && alias.machine_session_id == machine_session_id
         {
-            let started_ms = self.active_history_started_ms.take();
-            let steps = std::mem::take(&mut self.active_history_steps);
-            self.active_history_last_key = None;
-            self.pending_history_session = None;
-            (session_id, started_ms, steps)
-        } else if let Some(pending) = self.pending_history_session.take() {
-            // An unstarted opening session that closed without reaching a real terminal
-            // outcome (e.g. player just opened the craft window and quit at step #1) must
-            // be discarded without writing to `history.db`, recent list, or telemetry.
-            if !matches!(
-                outcome,
-                CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
-            ) || !self.config.history_enabled
-            {
-                return;
-            }
-            let new_id = generate_session_id();
-            let new_sess = self.build_new_history_session(new_id.clone(), pending.started_at, spec);
-            if self.history_db.begin_session(&new_sess).is_err() {
-                return;
-            }
-            (new_id, Some(pending.started_ms), pending.steps)
-        } else {
-            return;
-        };
+            let merged = Self::merge_steps_with_prefix(&alias.prefix_steps, &converted);
+            return (alias.db_session_id.clone(), merged);
+        }
+        (machine_session_id.to_string(), converted)
+    }
 
-        if matches!(
-            outcome,
-            CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
-        ) {
-            let need_terminal_step = steps.last().is_none_or(|last| {
-                last.step != final_st.step
-                    || last.progress != final_st.progress
-                    || last.quality != final_st.quality
-            });
-            if need_terminal_step {
-                let dt = started_ms
-                    .map(|start| {
-                        unix_timestamp_ms()
-                            .saturating_sub(start)
-                            .min(u64::from(u32::MAX)) as u32
-                    })
-                    .unwrap_or(0);
-                let term_step = HistoryStep {
-                    step: final_st.step,
-                    dt,
-                    condition: final_st.condition,
-                    progress: final_st.progress,
-                    quality: final_st.quality,
-                    durability: final_st.durability,
-                    cp: final_st.cp,
-                    buffs_mask: encode_buffs_mask(&final_st.buffs, final_st.steady_hand_left),
-                    sturdy_streak: final_st.sturdy_streak,
-                    physics_residual_ok,
-                    inferred_action,
-                    mode: None,
-                    speed_pref: None,
-                    top3: Vec::new(),
-                    winrate: terminal_winrate(final_st, spec),
-                };
-                if let Some(last) = steps.last_mut()
-                    && last.step == term_step.step
-                {
-                    *last = term_step;
-                } else {
-                    steps.push(term_step);
+    /// Execute ordered [`SessionPersistOp`] instructions produced by the single-source-of-truth
+    /// `CraftSessionMachine` against `self.history_db`.
+    pub fn execute_session_persist_ops(&mut self, ops: &[SessionPersistOp]) {
+        if ops.is_empty() || !self.config.history_enabled {
+            return;
+        }
+        let mut touched_db = false;
+        let mut finalized_any = false;
+
+        for op in ops {
+            match op {
+                SessionPersistOp::Begin {
+                    session_id,
+                    started_at,
+                    spec,
+                    steps,
+                    final_progress,
+                    final_quality,
+                    total_steps,
+                    allow_db_resume,
+                } => {
+                    let converted = Self::convert_session_steps(steps);
+                    if *allow_db_resume {
+                        let query = ResumeSessionQuery {
+                            recipe_id: spec.recipe_id,
+                            max_progress: spec.max_progress,
+                            max_quality: spec.max_quality,
+                            max_durability: spec.max_durability,
+                            step: *total_steps,
+                            progress: *final_progress,
+                            quality: *final_quality,
+                            now_secs: unix_now_secs(),
+                            max_age_secs: ResumeSessionQuery::DEFAULT_MAX_AGE_SECS,
+                        };
+                        if let Ok(Some(resumed)) =
+                            self.history_db.find_recent_resumable_session(&query)
+                        {
+                            let merged = Self::merge_steps_with_prefix(&resumed.steps, &converted);
+                            if self
+                                .history_db
+                                .reopen_session(
+                                    &resumed.id,
+                                    &HistoryProgressUpdate {
+                                        steps: &merged,
+                                        final_progress: *final_progress,
+                                        final_quality: *final_quality,
+                                        total_steps: *total_steps,
+                                    },
+                                )
+                                .is_ok()
+                            {
+                                self.session_db_alias = Some(ResumedDbSessionAlias {
+                                    machine_session_id: session_id.clone(),
+                                    db_session_id: resumed.id,
+                                    prefix_steps: resumed.steps,
+                                });
+                                touched_db = true;
+                                continue;
+                            }
+                        }
+                    }
+
+                    self.session_db_alias = None;
+                    let new_sess =
+                        self.build_new_history_session(session_id.clone(), *started_at, spec);
+                    if self.history_db.begin_session(&new_sess).is_ok() {
+                        let _ = self.history_db.update_session_progress(
+                            session_id,
+                            &HistoryProgressUpdate {
+                                steps: &converted,
+                                final_progress: *final_progress,
+                                final_quality: *final_quality,
+                                total_steps: *total_steps,
+                            },
+                        );
+                        touched_db = true;
+                    }
+                }
+                SessionPersistOp::UpsertStep {
+                    session_id,
+                    steps,
+                    final_progress,
+                    final_quality,
+                    total_steps,
+                } => {
+                    let (db_id, merged) = self.resolve_session_id_and_steps(session_id, steps);
+                    if self
+                        .history_db
+                        .update_session_progress(
+                            &db_id,
+                            &HistoryProgressUpdate {
+                                steps: &merged,
+                                final_progress: *final_progress,
+                                final_quality: *final_quality,
+                                total_steps: *total_steps,
+                            },
+                        )
+                        .is_ok()
+                    {
+                        touched_db = true;
+                    }
+                }
+                SessionPersistOp::Resume {
+                    session_id,
+                    steps,
+                    final_progress,
+                    final_quality,
+                    total_steps,
+                } => {
+                    let converted = Self::convert_session_steps(steps);
+                    if self
+                        .history_db
+                        .reopen_session(
+                            session_id,
+                            &HistoryProgressUpdate {
+                                steps: &converted,
+                                final_progress: *final_progress,
+                                final_quality: *final_quality,
+                                total_steps: *total_steps,
+                            },
+                        )
+                        .is_ok()
+                    {
+                        touched_db = true;
+                    }
+                }
+                SessionPersistOp::Finalize {
+                    session_id,
+                    outcome,
+                    ended_at,
+                    steps,
+                    final_progress,
+                    final_quality,
+                    total_steps,
+                    ..
+                } => {
+                    let (db_id, merged) = self.resolve_session_id_and_steps(session_id, steps);
+                    if self
+                        .session_db_alias
+                        .as_ref()
+                        .is_some_and(|a| a.machine_session_id == *session_id)
+                    {
+                        self.session_db_alias = None;
+                    }
+                    let hist_outcome = match outcome {
+                        SessionTerminalKind::Completed => HistoryOutcome::Completed,
+                        SessionTerminalKind::Broken => HistoryOutcome::Broken,
+                        SessionTerminalKind::Aborted => HistoryOutcome::Aborted,
+                    };
+                    if self
+                        .history_db
+                        .finish_session(
+                            &db_id,
+                            hist_outcome,
+                            *ended_at,
+                            &HistoryProgressUpdate {
+                                steps: &merged,
+                                final_progress: *final_progress,
+                                final_quality: *final_quality,
+                                total_steps: *total_steps,
+                            },
+                            &self.config.history_retention_policy(),
+                        )
+                        .is_ok()
+                    {
+                        touched_db = true;
+                        finalized_any = true;
+                    }
                 }
             }
         }
 
-        let hist_outcome = match outcome {
-            CraftSessionOutcome::Completed => HistoryOutcome::Completed,
-            CraftSessionOutcome::Failed => HistoryOutcome::Broken,
-            CraftSessionOutcome::AbortedOrUnknown => HistoryOutcome::Aborted,
-        };
-        let _ = self.history_db.finish_session(
-            &session_id,
-            hist_outcome,
-            unix_now_secs(),
-            &HistoryProgressUpdate {
-                steps: &steps,
-                final_progress: final_st.progress,
-                final_quality: final_st.quality,
-                total_steps: final_st.step,
-            },
-            &self.config.history_retention_policy(),
-        );
-        if outcome == CraftSessionOutcome::AbortedOrUnknown && final_st.step >= 2 {
-            self.last_aborted_history = Some(RecentlyAbortedHistory {
-                session_id,
-                started_ms,
-                aborted_at_ms: unix_timestamp_ms(),
-                recipe_sig: (
-                    spec.recipe_id,
-                    spec.max_progress,
-                    spec.max_quality,
-                    spec.max_durability,
-                ),
-                steps,
-                last_step: final_st.step,
-                last_progress: final_st.progress,
-                last_quality: final_st.quality,
-            });
-        } else {
-            self.last_aborted_history = None;
+        if touched_db {
+            self.refresh_history_cache();
         }
-        self.refresh_history_cache();
-        self.telemetry.notify_session_finalized();
+        if finalized_any {
+            self.telemetry.notify_session_finalized();
+        }
     }
 
     fn build_model_manager(&self) -> Result<ModelManager, rl_models::ModelError> {
@@ -4926,94 +4702,6 @@ impl AppState {
         )
     }
 
-    pub fn handle_live_craft_ended(&mut self, event: LiveCraftTerminalEvent) -> bool {
-        if !self.config.history_enabled || !event.has_crafting_activity() {
-            return false;
-        }
-        let model = self.telemetry_model_info();
-        let crafter = self.telemetry_crafter_info();
-        let solver = self.telemetry_solver_info();
-        let new_sess = NewHistorySession {
-            id: generate_session_id(),
-            started_at: event.started_at,
-            recipe_id: event.recipe.recipe_id,
-            recipe_name: event.recipe_name,
-            conditions_flag: event.recipe.conditions_flag,
-            rlvl: event.recipe.rlvl,
-            is_expert: event.recipe.is_expert,
-            is_collectable: event.recipe.is_collectable,
-            splendorous_175: event.recipe.splendorous_175,
-            cosmic_steady_hand_charges: event.recipe.cosmic_steady_hand_charges,
-            max_progress: event.max_progress,
-            max_quality: event.max_quality,
-            target_quality: event.target_quality,
-            max_durability: event.max_durability,
-            job_id: crafter.job_id,
-            job_level: crafter.level,
-            craftsmanship: crafter.craftsmanship,
-            control: crafter.control,
-            cp: crafter.cp,
-            specialist: crafter.specialist,
-            model_id: model.model_id,
-            model_abi: model.abi_version,
-            model_sha256: model.sha256_prefix,
-            engine: self.live.engine_badge.clone(),
-            solver_mode: solver.mode,
-            solver_strategy: solver.strategy,
-            speed_pref: solver.speed_pref,
-            budget_ms: solver.budget_ms,
-            app_version: self.identity.version.clone(),
-            platform: current_platform_slug(),
-        };
-        let recorded = self
-            .history_db
-            .insert_completed_session(
-                &new_sess,
-                HistoryOutcome::from(event.status),
-                event.ended_at,
-                &event.steps,
-                event.final_progress,
-                event.final_quality,
-                event.total_steps,
-                &self.config.history_retention_policy(),
-            )
-            .is_ok();
-        self.refresh_history_cache();
-        if recorded && self.config.telemetry_opt_in {
-            self.telemetry.notify_session_finalized();
-        }
-        recorded
-    }
-
-    pub fn poll_runtime_events(&mut self) -> Vec<bool> {
-        let events: Vec<LiveCraftTerminalEvent> = self
-            .pending_terminal_events
-            .lock()
-            .map(|mut buf| std::mem::take(&mut *buf))
-            .unwrap_or_default();
-        events
-            .into_iter()
-            .map(|ev| self.handle_live_craft_ended(ev))
-            .collect()
-    }
-
-    #[allow(dead_code)]
-    pub fn finish_live_craft(
-        &mut self,
-        status: TelemetryOutcomeStatus,
-        final_progress: u32,
-        final_quality: u32,
-        total_steps: u16,
-    ) -> Option<bool> {
-        let _ = self.runtime.complete_craft_session(
-            status,
-            final_progress,
-            final_quality,
-            total_steps,
-        )?;
-        self.poll_runtime_events().into_iter().last()
-    }
-
     pub fn install_update_mode_label(&self) -> &'static str {
         match self.identity.distribution {
             Distribution::Nix => "NixOS 只读包 · 仅检查提示",
@@ -5086,6 +4774,7 @@ impl AppState {
             buffer_to_game_scale: 1.0,
             capture_ms: Some(11.4),
             capture_backend_label: "ext-image-copy-capture-v1".to_string(),
+            session_phase: SessionPhase::Active,
             is_crafting: true,
             is_settling: false,
             settling_detail: None,

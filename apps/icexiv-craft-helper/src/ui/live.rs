@@ -280,6 +280,8 @@ fn topbar_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                     } else {
                         dot_badge(ui, "制作中", p.progress, p.progress, p.progress_soft);
                     }
+                } else if state.live.session_phase == craft_session::SessionPhase::Suspended {
+                    dot_badge(ui, "挂起中", p.winrate, p.winrate, p.winrate_soft);
                 } else if state.live.window_connected {
                     dot_badge(ui, "待机中", p.accent, p.accent_text, p.accent_soft);
                 } else if state.live.monitoring {

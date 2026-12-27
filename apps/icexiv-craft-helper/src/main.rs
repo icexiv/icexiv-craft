@@ -1448,30 +1448,23 @@ mod tests {
         .expect("isolated telemetry manager");
         state.refresh_history_cache();
 
-        let recipe = telemetry::TelemetryRecipeInfo {
-            recipe_id: Some(36401),
-            rlvl: 776,
-            conditions_flag: 0b11_1111_0011,
-            is_expert: true,
-            is_collectable: true,
-            splendorous_175: false,
-            cosmic_steady_hand_charges: 0,
-        };
-        let mk_step = |step: u16| telemetry::HistoryStep {
+        let spec = craft_sim::damaged_waterway_component_preset(&state.effective_profile());
+        let mk_step = |step: u16| craft_session::SessionStepRecord {
             step,
-            dt: u32::from(step) * 2000,
+            dt_ms: u32::from(step) * 2000,
             condition: CraftCondition::Normal,
             progress: u32::from(step) * 2500,
             quality: u32::from(step) * 6000,
             durability: 60u16.saturating_sub(step * 5),
             cp: 764u16.saturating_sub(step * 18),
-            buffs_mask: 0,
+            buffs: craft_sim::ExpertBuffs::default(),
+            steady_hand_left: 0,
             sturdy_streak: 0,
             physics_residual_ok: true,
             inferred_action: Some(ExpertAction::MuscleMemory),
             mode: Some("auto".to_string()),
             speed_pref: Some(0.48),
-            top3: vec![telemetry::HistoryTopAction {
+            top3: vec![craft_session::SessionTopAction {
                 action: ExpertAction::MuscleMemory,
                 winrate: 0.91,
                 expected_quality: 31520,
@@ -1479,18 +1472,35 @@ mod tests {
             }],
             winrate: Some(0.91),
         };
-
-        state.runtime.begin_craft_session(recipe);
-        for s in 1..=4 {
-            state.runtime.record_craft_step(mk_step(s));
-        }
-        let recorded = state.finish_live_craft(
-            telemetry::TelemetryOutcomeStatus::Completed,
-            11250,
-            31520,
-            4,
-        );
-        assert_eq!(recorded, Some(true));
+        let steps: Vec<_> = (1..=4).map(mk_step).collect();
+        let now_s = telemetry::unix_now_secs();
+        let mut final_st = craft_sim::ExpertState::initial(&spec);
+        final_st.step = 4;
+        final_st.progress = 11250;
+        final_st.quality = 31520;
+        state.execute_session_persist_ops(&[
+            craft_session::SessionPersistOp::Begin {
+                session_id: "craft_test_export_0001".to_string(),
+                started_at: now_s.saturating_sub(30),
+                spec: spec.clone(),
+                steps: steps.clone(),
+                final_progress: 11250,
+                final_quality: 31520,
+                total_steps: 4,
+                allow_db_resume: false,
+            },
+            craft_session::SessionPersistOp::Finalize {
+                session_id: "craft_test_export_0001".to_string(),
+                outcome: craft_session::SessionTerminalKind::Completed,
+                ended_at: now_s,
+                spec,
+                final_state: final_st,
+                steps,
+                final_progress: 11250,
+                final_quality: 31520,
+                total_steps: 4,
+            },
+        ]);
         assert_eq!(state.history_stats.total_sessions, 1);
         assert_eq!(state.telemetry_status().pending_count, 1);
         assert_eq!(state.telemetry_status().uploaded_count, 0);
@@ -1601,11 +1611,37 @@ mod tests {
             observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
             confidence: 0.99,
         };
+        // Jump from step 1 -> step 22 terminal: 1st frame arms large-step jump confirmation,
+        // 2nd frame enters PendingTerminal, 3rd frame finalizes idempotently with 100% winrate.
+        let p22_arm = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs22.clone(),
+                None,
+                None,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_800,
+                None,
+            )
+            .expect("step 22 arm");
+        state.apply_runtime_sample(p22_arm);
+
         let p22 = pipeline
             .ingest_sample(
                 "test",
                 "FFXIV",
-                obs22,
+                obs22.clone(),
                 None,
                 None,
                 5.0,
@@ -1625,14 +1661,43 @@ mod tests {
             .expect("step 22 terminal");
         assert!(p22.solve_output.is_none());
         assert_eq!(
-            p22.terminal_event
-                .as_ref()
-                .and_then(|ev| ev.steps.last())
-                .and_then(|s| s.effective_winrate()),
-            Some(1.0)
+            p22.session_snapshot.phase,
+            craft_session::SessionPhase::PendingTerminal
         );
-
         state.apply_runtime_sample(p22);
+
+        // 2nd confirming terminal frame finalizes idempotently with 100% winrate
+        let p22_confirm = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs22,
+                None,
+                None,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                2_250,
+                None,
+            )
+            .expect("step 22 confirm");
+        assert_eq!(
+            p22_confirm.session_snapshot.phase,
+            craft_session::SessionPhase::Finalized
+        );
+        assert!(matches!(
+            p22_confirm.finished_session,
+            Some((CraftSessionOutcome::Completed, _))
+        ));
+        state.apply_runtime_sample(p22_confirm);
         let last_pt = state
             .live_points
             .last()
@@ -1943,29 +2008,32 @@ mod tests {
             observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
             confidence: 0.99,
         };
-        let p_broken = pipeline
-            .ingest_sample(
-                "test",
-                "FFXIV",
-                obs_broken,
-                None,
-                None,
-                5.0,
-                3.0,
-                (1920, 1080),
-                None,
-                SynthesisWindowRois::default(),
-                Some(true),
-                ExpBarReading::default(),
-                false,
-                None,
-                &worker_cfg,
-                None,
-                2_000,
-                None,
-            )
-            .expect("broken step");
-        state.apply_runtime_sample(p_broken);
+        // Jump from step 1 -> step 12 broken requires 2 frames for large-step jump invariant
+        for k in 0..2u64 {
+            let p_broken = pipeline
+                .ingest_sample(
+                    "test",
+                    "FFXIV",
+                    obs_broken.clone(),
+                    None,
+                    None,
+                    5.0,
+                    3.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    2_000 + k * 250,
+                    None,
+                )
+                .expect("broken step");
+            state.apply_runtime_sample(p_broken);
+        }
 
         let last_pt = state.live_points.last().expect("broken point");
         assert_eq!(last_pt.step, 12);
@@ -2947,8 +3015,8 @@ mod tests {
                 "unstarted step #1 close must not emit finished_session"
             );
             assert!(
-                p_close.terminal_event.is_none(),
-                "unstarted step #1 close must not emit telemetry terminal_event"
+                p_close.persist_ops.is_empty(),
+                "unstarted step #1 close must not emit DB persist_ops"
             );
             state.apply_runtime_sample(p_close);
         }
@@ -2983,7 +3051,7 @@ mod tests {
                 4_600 + i * 250,
             );
             assert!(p_close.finished_session.is_none());
-            assert!(p_close.terminal_event.is_none());
+            assert!(p_close.persist_ops.is_empty());
             state.apply_runtime_sample(p_close);
         }
         assert_eq!(state.history_db.storage_stats().unwrap().total_sessions, 0);
@@ -3032,7 +3100,7 @@ mod tests {
         );
         assert_eq!(state.history_recent[0].total_steps, 2);
 
-        // Close window mid-craft beyond the 4.5s drag-grace window -> must finalize as Aborted
+        // Close window mid-craft beyond the 10s Suspended grace window -> must finalize as Aborted
         // with full [step #1, step #2] trajectory
         for i in 0..4 {
             let p_close = ingest(
@@ -3040,7 +3108,7 @@ mod tests {
                 &worker_cfg,
                 obs_closed.clone(),
                 None,
-                7_000 + i * 2_000,
+                7_000 + i * 3_500,
             );
             state.apply_runtime_sample(p_close);
         }
@@ -3107,8 +3175,17 @@ mod tests {
             observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
             confidence: 0.99,
         };
-        let p_c_done = ingest(&mut pipeline, &worker_cfg, obs_c_done, Some(true), 18_000);
-        state.apply_runtime_sample(p_c_done);
+        // Large step jump (2 -> 18) + terminal state requires 2-frame jump confirmation + 2-frame PendingTerminal confirmation
+        for k in 0..3u64 {
+            let p_c_done = ingest(
+                &mut pipeline,
+                &worker_cfg,
+                obs_c_done.clone(),
+                Some(true),
+                18_000 + k * 250,
+            );
+            state.apply_runtime_sample(p_c_done);
+        }
         assert_eq!(state.history_recent.len(), 2);
         assert_eq!(
             state.history_recent[0].outcome,
@@ -3182,7 +3259,7 @@ mod tests {
                 &worker_cfg,
                 obs_closed.clone(),
                 None,
-                23_000 + i * 2_000,
+                23_000 + i * 3_500,
             );
             state.apply_runtime_sample(p_close);
         }
@@ -4040,6 +4117,14 @@ mod tests {
             confidence: 0.96,
         };
         feed(&mut pipeline, &mut state, obs_s1, (0.0, 0.0), 1_000);
+        // Large step jump 1 -> 21 confirmed by 2 consecutive frames
+        feed(
+            &mut pipeline,
+            &mut state,
+            obs_s21.clone(),
+            (0.0, 0.0),
+            1_750,
+        );
         feed(
             &mut pipeline,
             &mut state,
@@ -4082,15 +4167,15 @@ mod tests {
         assert_eq!(state.history_recent[0].id, original_session_id);
         assert_eq!(state.live.synthesis_relocation_offset, (180.0, 90.0));
 
-        // Phase B: Long 6.0s panel drag (> 4.5s grace -> briefly Aborted), then resume at step 22
-        // within 15s -> Tier-2 reopen_session must stitch back into the SAME history.db row!
-        for i in 0..4 {
+        // Phase B: Long 12.0s panel drag (> 10s Suspended grace -> briefly Aborted), then resume at
+        // step 22 -> SQLite `find_recent_resumable_session` + `reopen_session` stitches the SAME row!
+        for i in 0..5 {
             feed(
                 &mut pipeline,
                 &mut state,
                 obs_closed.clone(),
                 (0.0, 0.0),
-                6_000 + i * 2_000,
+                6_000 + i * 3_000,
             );
         }
         assert_eq!(state.history_recent.len(), 1);
@@ -4106,7 +4191,7 @@ mod tests {
             cp: Some(ValuePair::new(192, 664)),
             ..obs_s21
         };
-        feed(&mut pipeline, &mut state, obs_s22, (210.0, 110.0), 13_000);
+        feed(&mut pipeline, &mut state, obs_s22, (210.0, 110.0), 20_000);
         assert_eq!(
             state.history_recent.len(),
             1,

@@ -1933,13 +1933,144 @@ impl ExpertSim {
     }
 }
 
-/// 制作窗关闭或终局结算时的结果推断：
+/// 制作窗关闭结果推断模式：区分「有实时施法信号立即收口」与「挂起宽容期超时后兜底收口」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosedInferMode {
+    /// 制作窗关闭前刚观测到明确施法信号（GCD 变暗 / CP 扣减）：可立即推断完工或致死炸炉。
+    ImmediateWithCastingSignal,
+    /// 无施法信号但已度过 `Suspended` 宽容期（如 0-CP 完工技未抓到 GCD 帧）：
+    /// 仅在处于高置信斩杀线（存在 100% 合法单步作业技可推满剩余进展）时判 `Completed`，
+    /// 严禁在无施法信号下仅凭 `durability <= 10` 盲判 `Failed`。
+    AfterSuspendTimeout,
+}
+
+/// 制作窗关闭或终局结算时的结果推断（显式模式版本）：
 /// 1. 实读 `progress >= max_progress` → 直接 `Completed`；
 /// 2. 实读 `durability == 0` → 直接 `Failed`；
-/// 3. 关窗前刚发生过施法/热键变灰/CP 变动，且剩余进展落在「当前 Buff + 球态下单步合法作业技可一击推满」范围内
-///    （或此前 Top-1 推荐即为可完工的作业技）→ 推断 `Completed` 并构造补齐 100% 进展的终局状态；
-/// 4. 若单步不可能推满但当前处于致死耐久区间（如耐久 <= 10 且存在合法扣耐技能可致炸炉）→ 推断 `Failed`；
+/// 3. `ImmediateWithCastingSignal`：处于合法单步作业技一击推满范围内 → `Completed`；
+///    否则仅当 Top-1（或无 Top-1 时残耐 `<= 10`）存在致死扣耐动作时推断 `Failed`；
+/// 4. `AfterSuspendTimeout`：无需施法信号，但要求 `step >= 2 && progress > 0` 且存在
+///    100% 成功率合法作业技（或 Top-1 推荐的合法作业技）可一击推满剩余进展 → `Completed`；
+///    严禁无施法信号盲判 `Failed`；
 /// 5. 其余视为 `AbortedOrUnknown`。
+pub fn infer_closed_session_outcome_with_mode(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    last_top1: Option<ExpertAction>,
+    mode: ClosedInferMode,
+) -> (CraftSessionOutcome, Option<ExpertState>) {
+    if spec.max_progress > 0 && state.progress >= spec.max_progress {
+        return (CraftSessionOutcome::Completed, None);
+    }
+    if state.durability == 0 {
+        return (CraftSessionOutcome::Failed, None);
+    }
+
+    let rem_prog = spec.max_progress.saturating_sub(state.progress);
+    let can_finish_with = |act: ExpertAction| -> bool {
+        ExpertSim::is_legal(state, spec, act)
+            && ExpertSim::progress_gain(state, spec, act) >= rem_prog
+            && ExpertSim::progress_gain(state, spec, act) > 0
+    };
+
+    let build_completed_state = |fin_act: ExpertAction| -> ExpertState {
+        ExpertSim::apply_step(state, spec, fin_act, true, state.condition)
+            .map(|out| {
+                let mut st = out.next_state;
+                st.progress = spec.max_progress;
+                st
+            })
+            .unwrap_or_else(|| {
+                let mut st = *state;
+                st.step = st.step.saturating_add(1);
+                st.progress = spec.max_progress;
+                st
+            })
+    };
+
+    match mode {
+        ClosedInferMode::ImmediateWithCastingSignal => {
+            let chosen_finisher = last_top1.filter(|&a| can_finish_with(a)).or_else(|| {
+                let mut best: Option<(u8, u32, ExpertAction)> = None;
+                for &act in ExpertAction::ALL {
+                    if !ExpertSim::is_legal(state, spec, act) {
+                        continue;
+                    }
+                    let gain = ExpertSim::progress_gain(state, spec, act);
+                    if gain >= rem_prog && gain > 0 {
+                        let rate = ExpertSim::success_rate(state, act);
+                        let cand = (rate, gain, act);
+                        if best.is_none_or(|b| cand.0 > b.0 || (cand.0 == b.0 && cand.1 > b.1)) {
+                            best = Some(cand);
+                        }
+                    }
+                }
+                best.map(|(_, _, a)| a)
+            });
+
+            if let Some(fin_act) = chosen_finisher {
+                return (
+                    CraftSessionOutcome::Completed,
+                    Some(build_completed_state(fin_act)),
+                );
+            }
+
+            let lethal_by_top1 = last_top1.is_some_and(|act| {
+                ExpertSim::is_legal(state, spec, act)
+                    && ExpertSim::durability_cost(state, act) >= state.durability
+            });
+            if lethal_by_top1 || (state.durability <= 10 && last_top1.is_none()) {
+                let mut broken_state = *state;
+                broken_state.step = broken_state.step.saturating_add(1);
+                broken_state.durability = 0;
+                return (CraftSessionOutcome::Failed, Some(broken_state));
+            }
+
+            (CraftSessionOutcome::AbortedOrUnknown, None)
+        }
+        ClosedInferMode::AfterSuspendTimeout => {
+            // 0-CP 完工技（如 BasicSynthesis / 绝技下的模范制作）关窗兜底：
+            // 1) 若求解器 Top-1 本身即为可一击推满剩余进展的合法作业技 → 直接判 Completed；
+            // 2) 若无 Top-1 推荐（如未求解场景），则要求进展已过半（排除开局早期中止）
+            //    且存在 100% 成功率合法作业技可一击推满剩余进展 → 判 Completed；
+            // 3) 若 Top-1 推荐非完工技（如仍在做品质/Buff），则尊重玩家真实中止意图判 Aborted。
+            if state.step >= 2 && state.progress > 0 && rem_prog > 0 {
+                let chosen = if let Some(top1) = last_top1 {
+                    can_finish_with(top1).then_some(top1)
+                } else if state.progress.saturating_mul(2) >= spec.max_progress {
+                    let mut best: Option<(u32, ExpertAction)> = None;
+                    for &act in ExpertAction::ALL {
+                        if !ExpertSim::is_legal(state, spec, act) {
+                            continue;
+                        }
+                        if ExpertSim::success_rate(state, act) < 100 {
+                            continue;
+                        }
+                        let gain = ExpertSim::progress_gain(state, spec, act);
+                        if gain >= rem_prog && gain > 0 && best.is_none_or(|b| gain < b.0) {
+                            best = Some((gain, act));
+                        }
+                    }
+                    best.map(|(_, a)| a)
+                } else {
+                    None
+                };
+
+                if let Some(fin_act) = chosen {
+                    return (
+                        CraftSessionOutcome::Completed,
+                        Some(build_completed_state(fin_act)),
+                    );
+                }
+            }
+
+            // 无施法信号时严禁凭 durability <= 10 盲猜炸炉
+            (CraftSessionOutcome::AbortedOrUnknown, None)
+        }
+    }
+}
+
+/// 兼容旧签名的制作窗关闭结果推断包装器。
 pub fn infer_closed_session_outcome(
     state: &ExpertState,
     spec: &ExpertRecipeSpec,
@@ -1955,57 +2086,10 @@ pub fn infer_closed_session_outcome(
     if !had_recent_casting_activity {
         return (CraftSessionOutcome::AbortedOrUnknown, None);
     }
-
-    let rem_prog = spec.max_progress.saturating_sub(state.progress);
-    let can_finish_with = |act: ExpertAction| -> bool {
-        ExpertSim::is_legal(state, spec, act)
-            && ExpertSim::progress_gain(state, spec, act) >= rem_prog
-    };
-
-    let chosen_finisher = last_top1.filter(|&a| can_finish_with(a)).or_else(|| {
-        let mut best: Option<(u8, u32, ExpertAction)> = None;
-        for &act in ExpertAction::ALL {
-            if !ExpertSim::is_legal(state, spec, act) {
-                continue;
-            }
-            let gain = ExpertSim::progress_gain(state, spec, act);
-            if gain >= rem_prog && gain > 0 {
-                let rate = ExpertSim::success_rate(state, act);
-                let cand = (rate, gain, act);
-                if best.is_none_or(|b| cand.0 > b.0 || (cand.0 == b.0 && cand.1 > b.1)) {
-                    best = Some(cand);
-                }
-            }
-        }
-        best.map(|(_, _, a)| a)
-    });
-
-    if let Some(fin_act) = chosen_finisher {
-        let final_state = ExpertSim::apply_step(state, spec, fin_act, true, state.condition)
-            .map(|out| {
-                let mut st = out.next_state;
-                st.progress = spec.max_progress;
-                st
-            })
-            .unwrap_or_else(|| {
-                let mut st = *state;
-                st.step = st.step.saturating_add(1);
-                st.progress = spec.max_progress;
-                st
-            });
-        return (CraftSessionOutcome::Completed, Some(final_state));
-    }
-
-    let lethal_by_top1 = last_top1.is_some_and(|act| {
-        ExpertSim::is_legal(state, spec, act)
-            && ExpertSim::durability_cost(state, act) >= state.durability
-    });
-    if state.durability <= 10 || lethal_by_top1 {
-        let mut broken_state = *state;
-        broken_state.step = broken_state.step.saturating_add(1);
-        broken_state.durability = 0;
-        return (CraftSessionOutcome::Failed, Some(broken_state));
-    }
-
-    (CraftSessionOutcome::AbortedOrUnknown, None)
+    infer_closed_session_outcome_with_mode(
+        state,
+        spec,
+        last_top1,
+        ClosedInferMode::ImmediateWithCastingSignal,
+    )
 }

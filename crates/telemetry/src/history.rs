@@ -253,6 +253,28 @@ pub struct HistoryStorageStats {
     pub uploaded_count: u64,
 }
 
+/// Query criteria for finding a recent interrupted/in-progress session in SQLite
+/// that can be seamlessly resumed (e.g. after long window occlusion, pause/resume,
+/// or application restart).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumeSessionQuery {
+    pub recipe_id: Option<u32>,
+    pub max_progress: u32,
+    pub max_quality: u32,
+    pub max_durability: u16,
+    pub step: u16,
+    pub progress: u32,
+    pub quality: u32,
+    pub now_secs: i64,
+    /// Maximum age in seconds from `COALESCE(ended_at, started_at)` (default 180s = 3 minutes).
+    pub max_age_secs: i64,
+}
+
+impl ResumeSessionQuery {
+    pub const DEFAULT_MAX_AGE_SECS: i64 = 180;
+    pub const MAX_RESUME_STEP_GAP: u16 = 12;
+}
+
 /// Initial metadata passed when opening a new crafting session row in `history.db`.
 #[derive(Debug, Clone)]
 pub struct NewHistorySession {
@@ -989,6 +1011,65 @@ impl HistoryDb {
         }
     }
 
+    /// Find the most recent `in_progress` or `aborted` session within `query.max_age_secs`
+    /// (default 3 minutes) whose recipe limits and monotonic craft state match `query`,
+    /// enabling seamless cross-restart / long-occlusion continuation via [`Self::reopen_session`].
+    pub fn find_recent_resumable_session(
+        &self,
+        query: &ResumeSessionQuery,
+    ) -> Result<Option<HistorySessionRecord>, HistoryError> {
+        if query.step < 2 || query.max_progress == 0 || query.max_durability == 0 {
+            return Ok(None);
+        }
+        let max_age = query.max_age_secs.max(1);
+        let cutoff = query.now_secs.saturating_sub(max_age);
+        let raw_candidates = {
+            let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
+            let mut stmt = conn.prepare(SELECT_RECENT_RESUMABLE_SQL)?;
+            let rows = stmt.query_map(params![cutoff], row_to_raw_session)?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item?);
+            }
+            out
+        };
+
+        for raw in raw_candidates {
+            let Ok(rec) = raw.hydrate() else {
+                continue;
+            };
+            if !matches!(
+                rec.outcome,
+                HistoryOutcome::InProgress | HistoryOutcome::Aborted
+            ) {
+                continue;
+            }
+            if rec.max_progress != query.max_progress
+                || rec.max_quality != query.max_quality
+                || rec.max_durability != query.max_durability
+            {
+                continue;
+            }
+            if let (Some(a), Some(b)) = (rec.recipe_id, query.recipe_id)
+                && a != b
+            {
+                continue;
+            }
+            let prev_step = rec.total_steps.max(rec.steps.last().map_or(0, |s| s.step));
+            if query.step < prev_step
+                || query.step > prev_step.saturating_add(ResumeSessionQuery::MAX_RESUME_STEP_GAP)
+            {
+                continue;
+            }
+            if query.progress < rec.final_progress || query.quality < rec.final_quality {
+                continue;
+            }
+            return Ok(Some(rec));
+        }
+
+        Ok(None)
+    }
+
     /// Query completed/broken/aborted sessions eligible for incremental anonymous upload
     /// (`WHERE outcome != 'in_progress' AND uploaded_at IS NULL AND total_steps >= 3 ORDER BY started_at ASC LIMIT ?1`).
     pub fn query_pending_uploads(
@@ -1352,6 +1433,26 @@ const SELECT_FULL_SESSION_BY_ID_SQL: &str = "
         trace_gz, trace_bytes, uploaded_at
     FROM sessions
     WHERE id = ?1
+";
+
+const SELECT_RECENT_RESUMABLE_SQL: &str = "
+    SELECT
+        id, started_at, ended_at,
+        recipe_id, recipe_name, conditions_flag, rlvl,
+        is_expert, is_collectable, splendorous_175, cosmic_steady_hand_charges,
+        job_id, job_level, craftsmanship, control, cp, specialist,
+        model_id, model_abi, model_sha256, engine,
+        solver_mode, solver_strategy, speed_pref, budget_ms,
+        app_version, platform,
+        outcome, final_progress, max_progress, final_quality, max_quality,
+        target_quality, max_durability,
+        total_steps, advancing_steps, clean_transitions,
+        trace_gz, trace_bytes, uploaded_at
+    FROM sessions
+    WHERE outcome IN ('in_progress', 'aborted')
+      AND COALESCE(ended_at, started_at) >= ?1
+    ORDER BY started_at DESC, rowid DESC
+    LIMIT 3
 ";
 
 const SELECT_PENDING_UPLOADS_SQL: &str = "

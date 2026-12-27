@@ -15,13 +15,13 @@ use craft_rl::{
     MlpPolicyValueEvaluator, SpeedPreferenceMode,
 };
 use craft_session::{
-    ExpertStateTracker, LimitsDecision, RecipeLimitsStabilizer,
-    identify_recipe_from_limits_with_layout,
+    CraftSessionMachine, ExpertStateTracker, LimitsDecision, RecipeLimitsStabilizer, SessionInput,
+    SessionPersistOp, SessionPhase, SessionSnapshot, SessionTopAction, SessionTransition,
+    identify_recipe_from_limits_with_layout, is_true_opening_state,
 };
 use craft_sim::{
     CraftCondition, CraftSessionOutcome, CrafterProfile, DoHJob, ExpertAction, ExpertRecipeSpec,
-    ExpertState, STANDARD_CONDITIONS_FLAG, conditions_flag_for_rlvl,
-    damaged_waterway_component_preset, infer_closed_session_outcome, terminal_winrate,
+    ExpertState, damaged_waterway_component_preset, terminal_winrate,
 };
 use ffprofile::{FfxivProfileSnapshot, GeometryCalibration, PixelRect};
 use local_api::LocalApiServer;
@@ -30,10 +30,7 @@ use platform::{
     default_window_capturer_with_preference,
 };
 use rl_models::ActiveModelStore;
-use telemetry::{
-    HistoryStep, HistoryTopAction, TelemetryOutcomeStatus, TelemetryRecipeInfo, encode_buffs_mask,
-    unix_now_secs, unix_timestamp_ms,
-};
+use telemetry::{unix_now_secs, unix_timestamp_ms};
 use vision::{
     CharacterStatsReader, CharacterStatsReading, ConditionClassification, CraftingBuffKind,
     ExpBarReader, ExpBarReading, HotbarGcdDetector, HotbarGcdReading, SkillDispatchTable,
@@ -42,114 +39,6 @@ use vision::{
 
 use crate::app_meta::{app_platform_host_config, ffxiv_window_selector};
 
-/// Bitmask covering only *active* crafting buff bits in `encode_buffs_mask`
-/// (excludes static availability/charge bits like `trained_perfection_available`,
-/// `heart_and_soul_available`, `quick_innovation_available`, and
-/// `careful_observation_charges` that change when toggling the UI specialist checkbox
-/// before any crafting skill is actually executed).
-pub(crate) const ACTIVE_BUFFS_BITS_MASK: u64 =
-    ((1u64 << 30) - 1) | (1u64 << 31) | (1u64 << 33) | (0x7u64 << 38);
-
-/// Canonical deduplication key for recorded crafting steps, capturing both numeric state
-/// and same-step 0-CP specialist skill effects (buffs, condition, inferred action).
-pub(crate) type HistoryStepKey = (
-    u16,
-    u32,
-    u32,
-    u16,
-    u16,
-    CraftCondition,
-    u64,
-    Option<ExpertAction>,
-);
-
-/// Opening state snapshot captured when a synthesis window first appears at step #1,
-/// used to detect genuine crafting actions relative to the initial state (including HQ
-/// starting quality and non-food max CP).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CraftOpeningBaseline {
-    pub progress: u32,
-    pub quality: u32,
-    pub durability: u16,
-    pub cp: u16,
-    pub active_buffs_mask: u64,
-}
-
-impl CraftOpeningBaseline {
-    pub fn from_state(st: &ExpertState) -> Self {
-        Self {
-            progress: st.progress,
-            quality: st.quality,
-            durability: st.durability,
-            cp: st.cp,
-            active_buffs_mask: encode_buffs_mask(&st.buffs, st.steady_hand_left)
-                & ACTIVE_BUFFS_BITS_MASK,
-        }
-    }
-
-    /// Keep opening baseline CP synchronized when `spec.max_cp` locks to the observed full CP
-    /// on an opening frame (e.g. player opened a craft without food so CP is 664/664).
-    pub fn sync_opening_full_cp(&mut self, st: &ExpertState, spec: &ExpertRecipeSpec) {
-        if st.step <= 1 && st.cp == spec.max_cp {
-            self.cp = st.cp;
-        }
-    }
-}
-
-/// Returns `true` iff the player has genuinely started crafting (executed at least one
-/// crafting action, joined mid-craft at `step >= 2` with consistent non-opening state,
-/// or activated a 0-step specialist buff relative to the opening baseline).
-///
-/// Crucially, at `step <= 1`, raw `progress > 0`, `quality > 0`, or CP jitter alone are
-/// NEVER treated as started because OCR noise on step #1 (e.g. `0/4500` misread as `2/6522`
-/// or CP jitter `664 -> 12`) must never create phantom 1-step rows in `history.db`.
-pub(crate) fn has_craft_action_started(
-    st: &ExpertState,
-    spec: &ExpertRecipeSpec,
-    inferred_action: Option<ExpertAction>,
-    baseline: Option<CraftOpeningBaseline>,
-) -> bool {
-    let active_buffs = encode_buffs_mask(&st.buffs, st.steady_hand_left) & ACTIVE_BUFFS_BITS_MASK;
-    if inferred_action.is_some() {
-        return true;
-    }
-
-    if st.step <= 1 {
-        // At step #1 in FF14, only 0-step specialist buffs (Heart and Soul / Quick Innovation)
-        // can legitimately activate before step advances to #2.
-        if active_buffs != 0 && baseline.is_none_or(|b| active_buffs != b.active_buffs_mask) {
-            return true;
-        }
-        return false;
-    }
-
-    // `step >= 2`: genuine mid-craft progress, durability consumption, active buff, terminal,
-    // or consistent state change relative to the step #1 opening baseline.
-    if st.is_terminal(spec)
-        || st.progress > 0
-        || (spec.max_durability > 0 && st.durability < spec.max_durability)
-        || active_buffs != 0
-    {
-        return true;
-    }
-    match baseline {
-        None => true,
-        Some(base) => {
-            st.progress > base.progress
-                || st.quality > base.quality
-                || st.durability < base.durability
-                || (st.cp < base.cp && st.cp < spec.max_cp)
-                || active_buffs != base.active_buffs_mask
-        }
-    }
-}
-
-/// Consecutive closed-window frames before clearing unstarted/terminal cached recommendations.
-pub(crate) const CLOSED_WINDOW_CLEAR_STREAK: u8 = 3;
-/// Grace period (ms) before finalizing an active mid-craft session as `Aborted` when the
-/// synthesis panel temporarily disappears (e.g. being dragged in-game or occluded), preventing
-/// premature abort and session splitting.
-pub(crate) const MID_CRAFT_LOST_GRACE_MS: u64 = 4_500;
 /// Safety timeout for dual-signal casting/GCD tear-prevention gate (ms).
 const CASTING_GATE_TIMEOUT_MS: u64 = 3_200;
 /// Plausible single-skill CP expenditure bounds for Signal B tear gate (min 6 CP for
@@ -164,54 +53,6 @@ const CAPTURE_POLL_INTERVAL_MS: u64 = 220;
 const CHARACTER_STATS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Window reconnect retry interval when FF14 is not yet open.
 const RECONNECT_RETRY_MS: u64 = 1_500;
-
-/// Terminal crafting session payload emitted when a craft reaches a terminal/closed end.
-#[derive(Debug, Clone)]
-pub struct LiveCraftTerminalEvent {
-    pub recipe_name: String,
-    pub recipe: TelemetryRecipeInfo,
-    pub max_progress: u32,
-    pub max_quality: u32,
-    pub target_quality: Option<u32>,
-    pub max_durability: u16,
-    pub started_at: i64,
-    pub ended_at: i64,
-    pub steps: Vec<HistoryStep>,
-    pub status: TelemetryOutcomeStatus,
-    pub final_progress: u32,
-    pub final_quality: u32,
-    pub total_steps: u16,
-}
-
-impl LiveCraftTerminalEvent {
-    /// Returns `true` iff this session contains at least one genuine crafting action
-    /// (step >= 2, inferred action, active crafting buff, or real multi-step terminal).
-    /// Step #1 OCR noise (e.g. `progress = 2` with 0 real actions) is rejected.
-    pub fn has_crafting_activity(&self) -> bool {
-        if self.total_steps >= 2 {
-            return true;
-        }
-        if matches!(
-            self.status,
-            TelemetryOutcomeStatus::Completed | TelemetryOutcomeStatus::Broken
-        ) && (self.steps.len() >= 2
-            || self.steps.iter().any(|s| {
-                s.step >= 2
-                    || s.inferred_action.is_some()
-                    || (self.max_durability > 0 && s.durability < self.max_durability)
-            }))
-        {
-            return true;
-        }
-        self.steps.iter().any(|s| {
-            s.step >= 2
-                || s.inferred_action.is_some()
-                || (s.buffs_mask & ACTIVE_BUFFS_BITS_MASK) != 0
-        })
-    }
-}
-
-type CraftEndedCallback = Box<dyn FnMut(LiveCraftTerminalEvent) + Send>;
 
 /// Dual-signal casting/GCD transition tear-prevention diagnostics.
 #[derive(Debug, Clone, Default)]
@@ -376,11 +217,14 @@ pub struct RuntimeSamplePayload {
     pub casting_transition: CastingTransitionDiag,
     pub dat_reloaded: bool,
     pub reloaded_snapshot: Option<FfxivProfileSnapshot>,
+    #[allow(dead_code)]
     pub physics_residual_ok: bool,
     pub splendorous_good_detected: bool,
+    #[allow(dead_code)]
     pub inferred_action: Option<ExpertAction>,
     pub finished_session: Option<(CraftSessionOutcome, ExpertState)>,
-    pub terminal_event: Option<LiveCraftTerminalEvent>,
+    pub session_snapshot: SessionSnapshot,
+    pub persist_ops: Vec<SessionPersistOp>,
 }
 
 /// Events streamed from background capture/solver thread to UI main thread.
@@ -405,6 +249,7 @@ pub enum RuntimeUpdate {
         stats: CharacterStatsSyncResult,
     },
     Sampled(Box<RuntimeSamplePayload>),
+    SessionDisconnected(Box<SessionTransition>),
     Error(String),
 }
 
@@ -445,15 +290,15 @@ struct CachedOnlineSolver {
     solver: ExpertOnlineSolver,
 }
 
-/// Headlessly unit-testable capture-observation -> tracker -> casting-gate -> RL-PUCT solver pipeline.
+/// Headlessly unit-testable capture-observation -> tracker -> casting-gate -> RL-PUCT solver
+/// -> single-source-of-truth `CraftSessionMachine` pipeline.
 pub struct LiveCopilotPipeline {
     tracker: ExpertStateTracker,
     limits_stabilizer: RecipeLimitsStabilizer,
     cached_solver: Option<CachedOnlineSolver>,
+    session_machine: CraftSessionMachine,
     cached_solve: Option<ExpertSolveOutput>,
     cached_solve_step: Option<u16>,
-    closed_streak: u8,
-    closed_since_ts_ms: Option<u64>,
     last_reset_seq: u64,
     last_solve_cfg_sig: Option<SolveConfigSignature>,
     settled_anchor: Option<SettledCraftAnchor>,
@@ -461,21 +306,6 @@ pub struct LiveCopilotPipeline {
     gate_suppressed_until_clear: bool,
     need_gcd_baseline_reset: bool,
     recent_casting_ts_ms: Option<u64>,
-    active_session_seen: bool,
-    active_session_started: bool,
-    active_opening_baseline: Option<CraftOpeningBaseline>,
-    active_recipe_sig: Option<(Option<u32>, u32, u32, u16)>,
-    terminal_finalized_in_window: bool,
-    active_telemetry_recipe: Option<TelemetryRecipeInfo>,
-    active_recipe_name: String,
-    active_max_progress: u32,
-    active_max_quality: u32,
-    active_target_quality: Option<u32>,
-    active_max_durability: u16,
-    active_session_start_ts_ms: Option<u64>,
-    active_session_started_at: i64,
-    recorded_steps: Vec<HistoryStep>,
-    last_recorded_step_key: Option<HistoryStepKey>,
 }
 
 impl LiveCopilotPipeline {
@@ -484,10 +314,9 @@ impl LiveCopilotPipeline {
             tracker: ExpertStateTracker::new(init_spec),
             limits_stabilizer: RecipeLimitsStabilizer::new(),
             cached_solver: None,
+            session_machine: CraftSessionMachine::new(),
             cached_solve: None,
             cached_solve_step: None,
-            closed_streak: 0,
-            closed_since_ts_ms: None,
             last_reset_seq: init_reset_seq,
             last_solve_cfg_sig: None,
             settled_anchor: None,
@@ -495,21 +324,36 @@ impl LiveCopilotPipeline {
             gate_suppressed_until_clear: false,
             need_gcd_baseline_reset: false,
             recent_casting_ts_ms: None,
-            active_session_seen: false,
-            active_session_started: false,
-            active_opening_baseline: None,
-            active_recipe_sig: None,
-            terminal_finalized_in_window: false,
-            active_telemetry_recipe: None,
-            active_recipe_name: String::new(),
-            active_max_progress: 0,
-            active_max_quality: 0,
-            active_target_quality: None,
-            active_max_durability: 0,
-            active_session_start_ts_ms: None,
-            active_session_started_at: 0,
-            recorded_steps: Vec::new(),
-            last_recorded_step_key: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn session_phase(&self) -> SessionPhase {
+        self.session_machine.phase()
+    }
+
+    pub fn disconnect(&mut self, ts_ms: u64) -> SessionTransition {
+        let tr = self
+            .session_machine
+            .step(SessionInput::Disconnect, ts_ms, unix_now_secs());
+        self.sync_lock_flags(tr.lock_recipe_limits);
+        self.limits_stabilizer.clear();
+        self.reset_solver_search_cache();
+        self.cached_solve = None;
+        self.cached_solve_step = None;
+        self.last_solve_cfg_sig = None;
+        self.recent_casting_ts_ms = None;
+        self.clear_casting_gate(true);
+        tr
+    }
+
+    fn sync_lock_flags(&mut self, locked: bool) {
+        if locked {
+            self.limits_stabilizer.lock();
+            self.tracker.set_session_active(true);
+        } else {
+            self.limits_stabilizer.unlock();
+            self.tracker.set_session_active(false);
         }
     }
 
@@ -532,63 +376,17 @@ impl LiveCopilotPipeline {
         }
     }
 
-    fn build_telemetry_recipe(spec: &ExpertRecipeSpec) -> TelemetryRecipeInfo {
-        TelemetryRecipeInfo {
-            recipe_id: spec.recipe_id,
-            rlvl: spec.recipe_level,
-            conditions_flag: conditions_flag_for_rlvl(spec.recipe_level)
-                .unwrap_or(STANDARD_CONDITIONS_FLAG),
-            is_expert: spec.is_expert,
-            is_collectable: spec.target_quality.is_some() || spec.quality_tiers[0] > 0,
-            splendorous_175: spec.splendorous_good_bonus,
-            cosmic_steady_hand_charges: spec.stellar_steady_hand_charges,
+    fn current_snapshot_noop(&self) -> SessionSnapshot {
+        let phase = self.session_machine.phase();
+        SessionSnapshot {
+            phase,
+            session_id: self.session_machine.active_session_id().map(str::to_string),
+            spec: Some(self.tracker.spec().clone()),
+            state: Some(*self.tracker.state()),
+            last_terminal_outcome: None,
+            finished_session: None,
+            step_count: 0,
         }
-    }
-
-    fn finalize_telemetry_event(
-        &mut self,
-        outcome: CraftSessionOutcome,
-        final_st: &ExpertState,
-    ) -> Option<LiveCraftTerminalEvent> {
-        let started = self.active_session_started;
-        let recipe = self.active_telemetry_recipe.take()?;
-        let steps = std::mem::take(&mut self.recorded_steps);
-        self.last_recorded_step_key = None;
-        self.active_session_start_ts_ms = None;
-        self.active_session_started = false;
-        self.active_opening_baseline = None;
-        self.active_recipe_sig = None;
-        if steps.is_empty()
-            || (!started && matches!(outcome, CraftSessionOutcome::AbortedOrUnknown))
-        {
-            return None;
-        }
-        let status = match outcome {
-            CraftSessionOutcome::Completed => TelemetryOutcomeStatus::Completed,
-            CraftSessionOutcome::Failed => TelemetryOutcomeStatus::Broken,
-            CraftSessionOutcome::AbortedOrUnknown => TelemetryOutcomeStatus::Aborted,
-        };
-        let ended_at = unix_now_secs();
-        let started_at = if self.active_session_started_at > 0 {
-            self.active_session_started_at
-        } else {
-            ended_at
-        };
-        Some(LiveCraftTerminalEvent {
-            recipe_name: std::mem::take(&mut self.active_recipe_name),
-            recipe,
-            max_progress: self.active_max_progress,
-            max_quality: self.active_max_quality,
-            target_quality: self.active_target_quality,
-            max_durability: self.active_max_durability,
-            started_at,
-            ended_at,
-            steps,
-            status,
-            final_progress: final_st.progress,
-            final_quality: final_st.quality,
-            total_steps: final_st.step,
-        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -619,22 +417,14 @@ impl LiveCopilotPipeline {
             self.tracker.reset();
             self.limits_stabilizer.clear();
             self.reset_solver_search_cache();
+            let _ = self
+                .session_machine
+                .step(SessionInput::Reset, ts_ms, unix_now_secs());
+            self.sync_lock_flags(false);
             self.cached_solve = None;
             self.cached_solve_step = None;
-            self.closed_streak = 0;
-            self.closed_since_ts_ms = None;
             self.last_solve_cfg_sig = None;
             self.recent_casting_ts_ms = None;
-            self.active_session_seen = false;
-            self.active_session_started = false;
-            self.active_opening_baseline = None;
-            self.active_recipe_sig = None;
-            self.terminal_finalized_in_window = false;
-            self.active_telemetry_recipe = None;
-            self.active_recipe_name.clear();
-            self.active_session_start_ts_ms = None;
-            self.recorded_steps.clear();
-            self.last_recorded_step_key = None;
             self.clear_casting_gate(true);
             forced_resolve = true;
         }
@@ -642,13 +432,6 @@ impl LiveCopilotPipeline {
         let layout_kind = SynthesisLayoutKind::from_rois(&synthesis_rois, obs.window_open);
 
         if !obs.window_open {
-            self.closed_streak = self.closed_streak.saturating_add(1);
-            let closed_since = *self.closed_since_ts_ms.get_or_insert(ts_ms);
-            let closed_elapsed_ms = ts_ms.saturating_sub(closed_since);
-            let mut finished_session = None;
-            let mut terminal_event = None;
-            let pre_close_state = *self.tracker.state();
-            let pre_close_spec = self.tracker.spec().clone();
             let pre_close_top1 = self
                 .cached_solve
                 .as_ref()
@@ -658,113 +441,35 @@ impl LiveCopilotPipeline {
                 .recent_casting_ts_ms
                 .is_some_and(|t| ts_ms.saturating_sub(t) <= 6_000);
 
+            let tr = self.session_machine.step(
+                SessionInput::FrameClosed {
+                    had_recent_casting,
+                    last_top1: pre_close_top1,
+                },
+                ts_ms,
+                unix_now_secs(),
+            );
+            self.sync_lock_flags(tr.lock_recipe_limits);
+
             let mut tracked_state_out = *self.tracker.state();
-            if self.closed_streak >= CLOSED_WINDOW_CLEAR_STREAK {
-                let (outcome, inferred_st) =
-                    if self.active_session_seen && !self.terminal_finalized_in_window {
-                        infer_closed_session_outcome(
-                            &pre_close_state,
-                            &pre_close_spec,
-                            pre_close_top1,
-                            had_recent_casting,
-                        )
-                    } else {
-                        (CraftSessionOutcome::AbortedOrUnknown, None)
-                    };
-                let inferred_terminal = matches!(
+            if let Some((outcome, final_st)) = tr.snapshot.finished_session
+                && matches!(
                     outcome,
                     CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
-                ) && inferred_st.is_some();
+                )
+            {
+                tracked_state_out = final_st;
+            }
 
-                // If an active started craft temporarily loses its window (e.g. player dragging
-                // the Synthesis panel in-game before ADDON.DAT flushes, or brief occlusion),
-                // hold state across the grace window (`MID_CRAFT_LOST_GRACE_MS`) so relocating
-                // the panel seamlessly resumes the exact same session without aborting/splitting!
-                let hold_for_drag_grace = self.active_session_seen
-                    && self.active_session_started
-                    && !self.terminal_finalized_in_window
-                    && !inferred_terminal
-                    && closed_elapsed_ms < MID_CRAFT_LOST_GRACE_MS;
-
-                if !hold_for_drag_grace {
-                    if self.active_session_seen
-                        && !self.terminal_finalized_in_window
-                        && (self.active_session_started || inferred_terminal)
-                    {
-                        let final_st = inferred_st.unwrap_or(pre_close_state);
-                        if inferred_terminal {
-                            self.active_session_started = true;
-                            let active_buffs =
-                                encode_buffs_mask(&final_st.buffs, final_st.steady_hand_left)
-                                    & ACTIVE_BUFFS_BITS_MASK;
-                            let term_key: HistoryStepKey = (
-                                final_st.step,
-                                final_st.progress,
-                                final_st.quality,
-                                final_st.durability,
-                                final_st.cp,
-                                final_st.condition,
-                                active_buffs,
-                                pre_close_top1,
-                            );
-                            if self.last_recorded_step_key != Some(term_key) {
-                                self.last_recorded_step_key = Some(term_key);
-                                let dt = self
-                                    .active_session_start_ts_ms
-                                    .map(|s| {
-                                        ts_ms.saturating_sub(s).min(u64::from(u32::MAX)) as u32
-                                    })
-                                    .unwrap_or(0);
-                                self.recorded_steps.push(HistoryStep {
-                                    step: final_st.step,
-                                    dt,
-                                    condition: final_st.condition,
-                                    progress: final_st.progress,
-                                    quality: final_st.quality,
-                                    durability: final_st.durability,
-                                    cp: final_st.cp,
-                                    buffs_mask: encode_buffs_mask(
-                                        &final_st.buffs,
-                                        final_st.steady_hand_left,
-                                    ),
-                                    sturdy_streak: final_st.sturdy_streak,
-                                    physics_residual_ok: self.tracker.efficiency_alert().is_none(),
-                                    inferred_action: pre_close_top1,
-                                    mode: None,
-                                    speed_pref: None,
-                                    top3: Vec::new(),
-                                    winrate: terminal_winrate(&final_st, &pre_close_spec),
-                                });
-                            }
-                        }
-                        finished_session = Some((outcome, final_st));
-                        terminal_event = self.finalize_telemetry_event(outcome, &final_st);
-                        if outcome == CraftSessionOutcome::Completed
-                            || outcome == CraftSessionOutcome::Failed
-                        {
-                            tracked_state_out = final_st;
-                        }
-                    }
-                    let _ = self.tracker.ingest_observation(&obs);
-                    self.limits_stabilizer.clear();
-                    self.reset_solver_search_cache();
-                    self.cached_solve = None;
-                    self.cached_solve_step = None;
-                    self.last_solve_cfg_sig = None;
-                    self.active_session_seen = false;
-                    self.active_session_started = false;
-                    self.active_opening_baseline = None;
-                    self.active_recipe_sig = None;
-                    self.terminal_finalized_in_window = false;
-                    self.recent_casting_ts_ms = None;
-                    self.active_telemetry_recipe = None;
-                    self.active_recipe_name.clear();
-                    self.active_session_start_ts_ms = None;
-                    self.recorded_steps.clear();
-                    self.last_recorded_step_key = None;
-                    self.closed_since_ts_ms = None;
-                    self.clear_casting_gate(true);
-                }
+            if tr.snapshot.phase == SessionPhase::Idle {
+                let _ = self.tracker.ingest_observation(&obs);
+                self.limits_stabilizer.clear();
+                self.reset_solver_search_cache();
+                self.cached_solve = None;
+                self.cached_solve_step = None;
+                self.last_solve_cfg_sig = None;
+                self.recent_casting_ts_ms = None;
+                self.clear_casting_gate(true);
             }
 
             return Ok(RuntimeSamplePayload {
@@ -792,22 +497,31 @@ impl LiveCopilotPipeline {
                 physics_residual_ok: self.tracker.efficiency_alert().is_none(),
                 splendorous_good_detected: self.tracker.splendorous_good_detected(),
                 inferred_action: self.tracker.history().last().map(|h| h.action),
-                finished_session,
-                terminal_event,
+                finished_session: tr.snapshot.finished_session,
+                session_snapshot: tr.snapshot,
+                persist_ops: tr.persist_ops,
             });
         }
 
-        self.closed_streak = 0;
-        self.closed_since_ts_ms = None;
-
-        // 1. Stabilize recipe limits across frames (2-frame majority filter).
+        // 1. Stabilize recipe limits across frames (locked while Active/Suspended; unlocked only on 2-frame true opening).
+        let raw_is_opening = obs.step.is_some_and(|s| s <= 1)
+            && obs.progress.is_some_and(|p| p.current == 0)
+            && obs
+                .durability
+                .is_some_and(|d| d.max > 0 && d.current == d.max)
+            && obs
+                .observed_buffs
+                .as_ref()
+                .is_none_or(|b| !b.is_high_confidence() || b.is_empty());
         let raw_limits = match (obs.progress, obs.quality, obs.durability) {
             (Some(p), Some(q), Some(d)) if p.max > 0 && d.max > 0 && d.max <= 120 => {
                 Some((p.max, q.max, d.max as u16))
             }
             _ => None,
         };
-        let decision = self.limits_stabilizer.observe(raw_limits);
+        let decision = self
+            .limits_stabilizer
+            .observe_with_opening(raw_limits, raw_is_opening);
         if matches!(decision, LimitsDecision::IgnoreGlitch { .. }) {
             return Ok(RuntimeSamplePayload {
                 backend_name: backend_name.to_string(),
@@ -835,12 +549,15 @@ impl LiveCopilotPipeline {
                 splendorous_good_detected: self.tracker.splendorous_good_detected(),
                 inferred_action: self.tracker.history().last().map(|h| h.action),
                 finished_session: None,
-                terminal_event: None,
+                session_snapshot: self.current_snapshot_noop(),
+                persist_ops: Vec::new(),
             });
         }
 
-        // 1b. Physics sanity correction for 1<->7 opening step & buff misreads.
-        let obs = self.tracker.sanitize_observation(&obs);
+        // 1b. Physics sanity preview for spec lookup & casting gate, while preserving `raw_obs`
+        //     so `tracker.ingest_observation(&raw_obs)` can update 2-frame jump/opening confirmation counters.
+        let raw_obs = obs;
+        let obs = self.tracker.sanitize_observation(&raw_obs);
 
         // 2. Update recipe spec from pinned manual override or live observation limits.
         if let Some(ref pinned) = cfg.pinned_spec {
@@ -905,7 +622,7 @@ impl LiveCopilotPipeline {
         }
 
         // 3. Dual-signal casting/GCD tear-prevention gate with terminal-frame passthrough
-        //    and immediate passthrough for 0-step specialist skills (QuickInnovation / HeartAndSoul / CarefulObservation).
+        //    and immediate passthrough for 0-step specialist skills.
         let raw_signal_a = hotbar_gcd.is_some_and(|g| g.gcd_active);
         let (raw_signal_b, cp_tear_pair, zero_step_specialist_passthrough) =
             match (self.settled_anchor, obs.step) {
@@ -914,9 +631,6 @@ impl LiveCopilotPipeline {
                         .cp
                         .map(|c| i64::from(c.current) - i64::from(anchor.cp))
                         .unwrap_or(0);
-                    // Only genuine crafting CP expenditure (-6..-120 CP, or +15..+25 Tricks of the Trade
-                    // on Good/Excellent) may trigger Signal B; ignore upward OCR jitter, < 6 CP noise,
-                    // and physically impossible drops (> 120 CP like 664 -> 12).
                     let cp_changed = (-MAX_SIGNAL_B_CP_SPEND..=-MIN_SIGNAL_B_CP_SPEND)
                         .contains(&cp_delta)
                         || (matches!(
@@ -1031,7 +745,8 @@ impl LiveCopilotPipeline {
                     splendorous_good_detected: self.tracker.splendorous_good_detected(),
                     inferred_action: self.tracker.history().last().map(|h| h.action),
                     finished_session: None,
-                    terminal_event: None,
+                    session_snapshot: self.current_snapshot_noop(),
+                    persist_ops: Vec::new(),
                 });
             }
         } else {
@@ -1041,9 +756,9 @@ impl LiveCopilotPipeline {
             }
         }
 
-        // 4. Feed ExpertStateTracker (automatically updates `sturdy_streak` for cn_live_755 HMM).
+        // 4. Feed ExpertStateTracker with `raw_obs` so 2-frame jump/opening confirmation counters advance.
         let prev_step = self.tracker.state().step;
-        let mut state_changed = self.tracker.ingest_observation(&obs);
+        let mut state_changed = self.tracker.ingest_observation(&raw_obs);
 
         if obs
             .observed_buffs
@@ -1062,46 +777,13 @@ impl LiveCopilotPipeline {
             self.cached_solve = None;
             self.cached_solve_step = None;
             self.last_solve_cfg_sig = None;
+            self.recent_casting_ts_ms = None;
         } else {
-            let cur_recipe_sig = {
-                let sp = self.tracker.spec();
-                (
-                    sp.recipe_id,
-                    sp.max_progress,
-                    sp.max_quality,
-                    sp.max_durability,
-                )
-            };
-            let recipe_switched_before_start = !self.active_session_started
-                && self
-                    .active_recipe_sig
-                    .is_some_and(|prev| prev != cur_recipe_sig)
-                && self.tracker.state().step <= 1;
-            if !self.active_session_seen
-                || self.tracker.state().step < prev_step
-                || recipe_switched_before_start
-            {
+            if self.tracker.state().step < prev_step {
                 self.reset_solver_search_cache();
-                let sp = self.tracker.spec();
-                let st_now = *self.tracker.state();
-                self.active_telemetry_recipe = Some(Self::build_telemetry_recipe(sp));
-                self.active_recipe_name = sp.name_cn.clone();
-                self.active_max_progress = sp.max_progress;
-                self.active_max_quality = sp.max_quality;
-                self.active_target_quality = sp.target_quality;
-                self.active_max_durability = sp.max_durability;
-                self.active_session_start_ts_ms = Some(ts_ms);
-                self.active_session_started_at = unix_now_secs();
-                self.active_session_started = false;
-                self.active_opening_baseline = Some(CraftOpeningBaseline::from_state(&st_now));
-                self.active_recipe_sig = Some(cur_recipe_sig);
-                self.recorded_steps.clear();
-                self.last_recorded_step_key = None;
             }
-            self.active_session_seen = true;
             if self.tracker.state().step != prev_step || state_changed {
                 self.recent_casting_ts_ms = None;
-                self.terminal_finalized_in_window = false;
             }
         }
 
@@ -1214,110 +896,58 @@ impl LiveCopilotPipeline {
             });
         }
 
-        // Record sanitized step for local SQLite history and optional opt-in telemetry.
-        {
-            let st = self.tracker.state();
-            let sp = self.tracker.spec();
-            let inferred = self.tracker.history().last().map(|h| h.action);
-            if !self.active_session_started {
-                if let Some(ref mut base) = self.active_opening_baseline {
-                    base.sync_opening_full_cp(st, sp);
-                }
-                if has_craft_action_started(st, sp, inferred, self.active_opening_baseline) {
-                    self.active_session_started = true;
-                }
-            }
-            let active_buffs =
-                encode_buffs_mask(&st.buffs, st.steady_hand_left) & ACTIVE_BUFFS_BITS_MASK;
-            let step_key: HistoryStepKey = (
-                st.step,
-                st.progress,
-                st.quality,
-                st.durability,
-                st.cp,
-                st.condition,
-                active_buffs,
-                inferred,
-            );
-            if self.last_recorded_step_key != Some(step_key) {
-                self.last_recorded_step_key = Some(step_key);
-                let dt = self
-                    .active_session_start_ts_ms
-                    .map(|s| ts_ms.saturating_sub(s).min(u64::from(u32::MAX)) as u32)
-                    .unwrap_or(0);
-                let top3: Vec<HistoryTopAction> = self
-                    .cached_solve
-                    .as_ref()
-                    .map(|o| {
-                        o.recommendations
-                            .iter()
-                            .take(3)
-                            .map(|r| HistoryTopAction {
-                                action: r.action,
-                                winrate: r.max_quality_prob,
-                                expected_quality: r.expected_quality,
-                                completion_prob: r.completion_prob,
-                            })
-                            .collect()
+        // 6. Advance single-source-of-truth CraftSessionMachine.
+        let st = *self.tracker.state();
+        let sp = self.tracker.spec().clone();
+        let inferred = self.tracker.history().last().map(|h| h.action);
+        let top3: Vec<SessionTopAction> = self
+            .cached_solve
+            .as_ref()
+            .map(|o| {
+                o.recommendations
+                    .iter()
+                    .take(3)
+                    .map(|r| SessionTopAction {
+                        action: r.action,
+                        winrate: r.max_quality_prob,
+                        expected_quality: r.expected_quality,
+                        completion_prob: r.completion_prob,
                     })
-                    .unwrap_or_default();
-                let top1_win = top3
-                    .first()
-                    .map(|r| r.winrate)
-                    .or_else(|| terminal_winrate(st, sp));
-                let mode_str = match cfg.speed_preference {
-                    SpeedPreferenceMode::Auto => "auto".to_string(),
-                    SpeedPreferenceMode::Manual(_) => "manual".to_string(),
-                };
-                let speed_pref = self.cached_solve.as_ref().map(|o| o.effective_speed_pref);
-                let hstep = HistoryStep {
-                    step: st.step,
-                    dt,
-                    condition: st.condition,
-                    progress: st.progress,
-                    quality: st.quality,
-                    durability: st.durability,
-                    cp: st.cp,
-                    buffs_mask: encode_buffs_mask(&st.buffs, st.steady_hand_left),
-                    sturdy_streak: st.sturdy_streak,
-                    physics_residual_ok: self.tracker.efficiency_alert().is_none(),
-                    inferred_action: inferred,
-                    mode: Some(mode_str),
-                    speed_pref,
-                    top3,
-                    winrate: top1_win,
-                };
-                if let Some(last) = self.recorded_steps.last_mut()
-                    && last.step == hstep.step
-                {
-                    *last = hstep;
-                } else {
-                    self.recorded_steps.push(hstep);
-                }
-            }
-        }
+                    .collect()
+            })
+            .unwrap_or_default();
+        let top1_win = terminal_winrate(&st, &sp)
+            .or_else(|| top3.first().map(|r| r.winrate))
+            .or_else(|| self.cached_solve.as_ref().map(|o| o.win_prob));
+        let mode_str = match cfg.speed_preference {
+            SpeedPreferenceMode::Auto => "auto".to_string(),
+            SpeedPreferenceMode::Manual(_) => "manual".to_string(),
+        };
+        let speed_pref = self.cached_solve.as_ref().map(|o| o.effective_speed_pref);
+        let is_opening = raw_is_opening || is_true_opening_state(&st, &sp);
+
+        let tr = self.session_machine.step(
+            SessionInput::FrameOpen {
+                spec: sp.clone(),
+                state: st,
+                inferred_action: inferred,
+                physics_residual_ok: self.tracker.efficiency_alert().is_none(),
+                top3,
+                winrate: top1_win,
+                mode: Some(mode_str),
+                speed_pref,
+                is_opening_frame: is_opening,
+            },
+            ts_ms,
+            unix_now_secs(),
+        );
+        self.sync_lock_flags(tr.lock_recipe_limits);
 
         let mut obs = obs;
         if let Some(ref mut cp_pair) = obs.cp
             && self.tracker.locked_session_max_cp().is_some()
         {
             cp_pair.max = u32::from(self.tracker.spec().max_cp).max(cp_pair.current);
-        }
-
-        let mut finished_session = None;
-        let mut terminal_event = None;
-        if is_terminal_state && !self.terminal_finalized_in_window {
-            let st = *self.tracker.state();
-            let outcome = if st.is_completed(self.tracker.spec()) {
-                CraftSessionOutcome::Completed
-            } else {
-                CraftSessionOutcome::Failed
-            };
-            finished_session = Some((outcome, st));
-            terminal_event = self.finalize_telemetry_event(outcome, &st);
-            self.terminal_finalized_in_window = true;
-            self.active_session_seen = false;
-            self.recent_casting_ts_ms = None;
         }
 
         Ok(RuntimeSamplePayload {
@@ -1335,8 +965,8 @@ impl LiveCopilotPipeline {
             synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois,
             character_panel_open: false,
-            spec: self.tracker.spec().clone(),
-            tracked_state: *self.tracker.state(),
+            spec: sp,
+            tracked_state: st,
             solve_output: self.cached_solve.clone(),
             solve_step: self.cached_solve_step,
             casting_transition: CastingTransitionDiag::default(),
@@ -1344,9 +974,10 @@ impl LiveCopilotPipeline {
             reloaded_snapshot,
             physics_residual_ok: self.tracker.efficiency_alert().is_none(),
             splendorous_good_detected: self.tracker.splendorous_good_detected(),
-            inferred_action: self.tracker.history().last().map(|h| h.action),
-            finished_session,
-            terminal_event,
+            inferred_action: inferred,
+            finished_session: tr.snapshot.finished_session,
+            session_snapshot: tr.snapshot,
+            persist_ops: tr.persist_ops,
         })
     }
 }
@@ -1425,15 +1056,11 @@ pub struct LiveCraftRuntime {
     shared_cfg: Option<Arc<Mutex<SharedWorkerConfig>>>,
     worker_rx: Option<Receiver<RuntimeUpdate>>,
     worker_handle: Option<JoinHandle<()>>,
-    // Direct telemetry hooks kept for unit tests and terminal callbacks.
-    active_recipe: Option<TelemetryRecipeInfo>,
-    recorded_steps: Vec<HistoryStep>,
-    on_craft_ended: Option<CraftEndedCallback>,
 }
 
 impl Drop for LiveCraftRuntime {
     fn drop(&mut self) {
-        self.stop_worker();
+        let _ = self.stop_worker();
     }
 }
 
@@ -1448,9 +1075,6 @@ impl LiveCraftRuntime {
             shared_cfg: None,
             worker_rx: None,
             worker_handle: None,
-            active_recipe: None,
-            recorded_steps: Vec::new(),
-            on_craft_ended: None,
         }
     }
 
@@ -1462,65 +1086,9 @@ impl LiveCraftRuntime {
         self.worker_handle.is_some()
     }
 
-    pub fn set_craft_ended_callback<F>(&mut self, callback: F)
-    where
-        F: FnMut(LiveCraftTerminalEvent) + Send + 'static,
-    {
-        self.on_craft_ended = Some(Box::new(callback));
-    }
-
-    pub fn emit_terminal_event(&mut self, event: LiveCraftTerminalEvent) {
-        if let Some(cb) = self.on_craft_ended.as_mut() {
-            cb(event);
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn begin_craft_session(&mut self, recipe: TelemetryRecipeInfo) {
-        self.active_recipe = Some(recipe);
-        self.recorded_steps.clear();
-    }
-
-    #[allow(dead_code)]
-    pub fn record_craft_step(&mut self, step: HistoryStep) {
-        self.recorded_steps.push(step);
-    }
-
-    #[allow(dead_code)]
-    pub fn complete_craft_session(
-        &mut self,
-        status: TelemetryOutcomeStatus,
-        final_progress: u32,
-        final_quality: u32,
-        total_steps: u16,
-    ) -> Option<LiveCraftTerminalEvent> {
-        let recipe = self.active_recipe.take()?;
-        let steps = std::mem::take(&mut self.recorded_steps);
-        let now = unix_now_secs();
-        let event = LiveCraftTerminalEvent {
-            recipe_name: "测试配方".to_string(),
-            recipe,
-            max_progress: final_progress.max(11250),
-            max_quality: final_quality.max(31520),
-            target_quality: Some(31500),
-            max_durability: 60,
-            started_at: now.saturating_sub(30),
-            ended_at: now,
-            steps,
-            status,
-            final_progress,
-            final_quality,
-            total_steps,
-        };
-        if let Some(cb) = self.on_craft_ended.as_mut() {
-            cb(event.clone());
-        }
-        Some(event)
-    }
-
     /// Start the strictly read-only background capture + vision + SH-Det solver thread.
     pub fn start_worker(&mut self, initial_cfg: SharedWorkerConfig) {
-        self.stop_worker();
+        let _ = self.stop_worker();
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -1542,16 +1110,24 @@ impl LiveCraftRuntime {
         self.worker_handle = handle;
     }
 
-    /// Stop the background worker cleanly and join its thread.
-    pub fn stop_worker(&mut self) {
+    /// Stop the background worker cleanly, join its thread, and return any final queued
+    /// updates (including the `SessionDisconnected` finalization op) so the caller can
+    /// persist them to SQLite synchronously.
+    pub fn stop_worker(&mut self) -> Vec<RuntimeUpdate> {
         if let Some(flag) = self.stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
         }
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
         }
-        self.worker_rx = None;
+        let mut final_updates = Vec::new();
+        if let Some(rx) = self.worker_rx.take() {
+            while let Ok(msg) = rx.try_recv() {
+                final_updates.push(msg);
+            }
+        }
         self.shared_cfg = None;
+        final_updates
     }
 
     /// Push updated UI/config parameters into the live worker without restarting it.
@@ -1810,6 +1386,10 @@ fn run_worker_loop(
                 reader.reset_live_offset();
                 char_stats_debouncer.reset();
                 character_panel_open = false;
+                let tr = pipeline.disconnect(unix_timestamp_ms());
+                if !tr.persist_ops.is_empty() {
+                    let _ = tx.send(RuntimeUpdate::SessionDisconnected(Box::new(tr)));
+                }
                 let _ = tx.send(RuntimeUpdate::WindowStatus {
                     connected: false,
                     backend: capturer.backend_name().to_string(),
@@ -1837,6 +1417,10 @@ fn run_worker_loop(
                 reader.reset_live_offset();
                 char_stats_debouncer.reset();
                 character_panel_open = false;
+                let tr = pipeline.disconnect(unix_timestamp_ms());
+                if !tr.persist_ops.is_empty() {
+                    let _ = tx.send(RuntimeUpdate::SessionDisconnected(Box::new(tr)));
+                }
                 let _ = tx.send(RuntimeUpdate::WindowStatus {
                     connected: false,
                     backend: capturer.backend_name().to_string(),
@@ -2035,5 +1619,9 @@ fn run_worker_loop(
         sleep_interruptible(&stop, CAPTURE_POLL_INTERVAL_MS);
     }
 
+    let tr = pipeline.disconnect(unix_timestamp_ms());
+    if !tr.persist_ops.is_empty() {
+        let _ = tx.send(RuntimeUpdate::SessionDisconnected(Box::new(tr)));
+    }
     capturer.disconnect();
 }

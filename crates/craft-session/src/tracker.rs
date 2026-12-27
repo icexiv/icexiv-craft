@@ -35,6 +35,8 @@ pub enum LimitsDecision {
 pub struct RecipeLimitsStabilizer {
     committed: Option<RecipeLimits>,
     recent_mismatches: VecDeque<RecipeLimits>,
+    locked: bool,
+    opening_unlock_streak: u8,
 }
 
 impl RecipeLimitsStabilizer {
@@ -46,13 +48,47 @@ impl RecipeLimitsStabilizer {
         self.committed
     }
 
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    /// 锁定当前已提交的配方上限（`Active` 态防 OCR 噪点中途切炉清空 Buff）
+    pub fn lock(&mut self) {
+        if self.committed.is_some() {
+            self.locked = true;
+            self.recent_mismatches.clear();
+            self.opening_unlock_streak = 0;
+        }
+    }
+
+    /// 解除配方上限锁定（仅在会话回到 `Idle` / `Finalized` 或连续 2 帧真新开局时调用）
+    pub fn unlock(&mut self) {
+        self.locked = false;
+        self.recent_mismatches.clear();
+        self.opening_unlock_streak = 0;
+    }
+
     pub fn clear(&mut self) {
         self.committed = None;
         self.recent_mismatches.clear();
+        self.locked = false;
+        self.opening_unlock_streak = 0;
     }
 
     pub fn observe(&mut self, observed: Option<RecipeLimits>) -> LimitsDecision {
+        self.observe_with_opening(observed, false)
+    }
+
+    /// 观察本帧配方上限；当已处于 `locked`（制作中）状态时：
+    /// - 常规帧一律保持已锁定上限（`Keep`），绝不被连续 OCR 误读（如 `12300 -> 32300`）切配方；
+    /// - 仅当连续 2 帧同时满足真新开局（`is_opening_frame == true`）才解锁并允许切换。
+    pub fn observe_with_opening(
+        &mut self,
+        observed: Option<RecipeLimits>,
+        is_opening_frame: bool,
+    ) -> LimitsDecision {
         let Some(lim) = observed else {
+            self.opening_unlock_streak = 0;
             return match self.committed {
                 Some(limits) => LimitsDecision::Keep { limits },
                 None => LimitsDecision::NoneYet,
@@ -61,8 +97,15 @@ impl RecipeLimitsStabilizer {
 
         // 合理范围保护：进展上限与耐久上限必须非零且耐久不超过 120
         if lim.0 == 0 || lim.2 == 0 || lim.2 > 120 {
+            self.opening_unlock_streak = 0;
             return match self.committed {
-                Some(committed) => LimitsDecision::IgnoreGlitch { committed },
+                Some(committed) => {
+                    if self.locked {
+                        LimitsDecision::Keep { limits: committed }
+                    } else {
+                        LimitsDecision::IgnoreGlitch { committed }
+                    }
+                }
                 None => LimitsDecision::NoneYet,
             };
         }
@@ -70,6 +113,7 @@ impl RecipeLimitsStabilizer {
         let Some(cur) = self.committed else {
             self.committed = Some(lim);
             self.recent_mismatches.clear();
+            self.opening_unlock_streak = 0;
             return LimitsDecision::Switch {
                 limits: lim,
                 is_initial: true,
@@ -78,10 +122,31 @@ impl RecipeLimitsStabilizer {
 
         if lim == cur {
             self.recent_mismatches.clear();
+            self.opening_unlock_streak = 0;
             return LimitsDecision::Keep { limits: cur };
         }
 
-        // 记录最近 3 帧异常/候选上限，满足 2 票即确认切换
+        // 物理不变量 1：Active 态锁死配方上限，仅连续 2 帧真新开局解锁
+        if self.locked {
+            if is_opening_frame {
+                self.opening_unlock_streak = self.opening_unlock_streak.saturating_add(1);
+                if self.opening_unlock_streak >= 2 {
+                    self.locked = false;
+                    self.opening_unlock_streak = 0;
+                    self.recent_mismatches.clear();
+                    self.committed = Some(lim);
+                    return LimitsDecision::Switch {
+                        limits: lim,
+                        is_initial: false,
+                    };
+                }
+            } else {
+                self.opening_unlock_streak = 0;
+            }
+            return LimitsDecision::Keep { limits: cur };
+        }
+
+        // Staging/未锁定态：记录最近 3 帧异常/候选上限，满足 2 票即确认切换
         if self.recent_mismatches.len() >= 3 {
             self.recent_mismatches.pop_front();
         }
@@ -176,6 +241,12 @@ pub struct ExpertStateTracker {
     speculative_zero_cp_prev: Option<(ExpertAction, ExpertState)>,
     /// 本炉开炉无消耗态自动锁定的实际满蓝上限（若后续实测 `obs.cp.current` 更高仅向上抬升，不回落）
     session_max_cp_locked: Option<u16>,
+    /// 当前是否处于已开搓的 `Active` 同炉锁定期（锁定配方上下限并启用全部 4 条物理硬不变量）
+    session_active_locked: bool,
+    /// 待 2 帧确认的正向大工次跳变 `(raw_step, progress, quality, durability, cp)`
+    pending_large_step_jump: Option<(u16, u32, u32, u16, u16)>,
+    /// 待 2 帧确认的真新开局计数（仅在 `Active` 锁定态防止单帧回退切炉）
+    pending_new_craft_streak: u8,
 }
 
 impl ExpertStateTracker {
@@ -196,7 +267,24 @@ impl ExpertStateTracker {
             efficiency_alert: None,
             speculative_zero_cp_prev: None,
             session_max_cp_locked: None,
+            session_active_locked: false,
+            pending_large_step_jump: None,
+            pending_new_craft_streak: 0,
         }
+    }
+
+    /// 同步单一真相源状态机的 `Active` 锁定标志（开搓后锁定配方上限与物理硬不变量）
+    pub fn set_session_active(&mut self, active: bool) {
+        let was_active = self.session_active_locked;
+        self.session_active_locked = active;
+        if was_active && !active {
+            self.pending_large_step_jump = None;
+            self.pending_new_craft_streak = 0;
+        }
+    }
+
+    pub fn is_session_active_locked(&self) -> bool {
+        self.session_active_locked
     }
 
     pub fn spec(&self) -> &ExpertRecipeSpec {
@@ -409,14 +497,60 @@ impl ExpertStateTracker {
         self.efficiency_alert = None;
         self.speculative_zero_cp_prev = None;
         self.session_max_cp_locked = None;
+        self.session_active_locked = false;
+        self.pending_large_step_jump = None;
+        self.pending_new_craft_streak = 0;
     }
 
-    /// 对视觉观测执行轻量化物理一致性校验，兜底修正 `1`↔`7` 误读（开炉工次、连续工次跳变、内静层数）
+    /// 判断一帧观测是否具备「真新开局」物理特征（`step <= 1 && progress == 0 && dur == max_dur`）
+    fn obs_looks_like_true_new_craft(obs: &SynthesisObservation) -> bool {
+        obs.step.is_some_and(|s| s <= 1)
+            && obs.progress.is_some_and(|p| p.current == 0)
+            && obs
+                .durability
+                .is_some_and(|d| d.max > 0 && d.current == d.max)
+            && obs
+                .observed_buffs
+                .as_ref()
+                .is_none_or(|b| !b.is_high_confidence() || b.is_empty())
+    }
+
+    /// 对视觉观测执行 4 条 FF14 物理硬不变量校验与兜底纠偏：
+    /// 1) `Active` 锁定态覆写配方上下限（拦截 `12300 -> 32300` / `4500 -> 111` 抖动）；
+    /// 2) 耐久单步降幅护栏（同工次禁降，单步最大降幅 `<= 20`，跨步 `<= 20 * step_diff`）；
+    /// 3) 工次单调性与跳变上限护栏（`1↔7` 纠偏、`>+2` 需 2 帧+数值变动确认、非真新开局禁回退）；
+    /// 4) 进展/品质单调不减与单步进展物理上界护栏（防丢位与多读一位假完工）+ 内静一致性。
     pub fn sanitize_observation(&self, obs: &SynthesisObservation) -> SynthesisObservation {
         if !obs.window_open {
             return obs.clone();
         }
         let mut out = obs.clone();
+
+        let is_active_craft = self.last_window_open
+            && (self.session_active_locked
+                || self.state.step > 1
+                || self.state.progress > 0
+                || (self.spec.max_durability > 0
+                    && self.state.durability < self.spec.max_durability));
+
+        let true_new_craft = Self::obs_looks_like_true_new_craft(&out);
+        let new_craft_confirmed =
+            true_new_craft && (!self.session_active_locked || self.pending_new_craft_streak >= 1);
+
+        // 物理不变量 1：Active 同炉锁定配方上下限（除非已确认连续 2 帧真新开局）
+        if self.session_active_locked && !new_craft_confirmed && self.spec.max_progress > 0 {
+            if let Some(ref mut p) = out.progress {
+                p.max = self.spec.max_progress;
+            }
+            if let Some(ref mut q) = out.quality {
+                q.max = self.spec.max_quality;
+            }
+            if let Some(ref mut d) = out.durability
+                && self.spec.max_durability > 0
+            {
+                d.max = u32::from(self.spec.max_durability);
+            }
+        }
 
         let at_zero_pq_full_dur = out.progress.is_some_and(|p| p.current == 0)
             && out.quality.is_some_and(|q| q.current == 0)
@@ -428,62 +562,116 @@ impl ExpertStateTracker {
             .as_ref()
             .is_some_and(|b| b.is_high_confidence() && b.is_empty());
 
-        // 1. 开炉物理一致性：进展=0、品质=0、满耐久且 Buff 面板确认空时，物理上必为开炉第 1 步
-        if at_zero_pq_full_dur && confirmed_empty_buffs {
+        let obs_sig = match (out.progress, out.quality, out.durability) {
+            (Some(p), Some(q), Some(d)) => Some((p.max, q.max, d.max as u16)),
+            _ => None,
+        };
+        let same_recipe = obs_sig.is_none() || obs_sig == self.last_recipe_sig;
+
+        // 物理不变量 3：工次单调性与跳变上限护栏
+        if at_zero_pq_full_dur && confirmed_empty_buffs && (!is_active_craft || new_craft_confirmed)
+        {
             out.step = Some(1);
-        } else if self.last_window_open {
-            // 2. 连续追踪工次 `1`→`7` 跳变兜底（如 S#10 -> 77 实际为 11，S#20 -> 27 实际为 21）
-            let obs_sig = match (out.progress, out.quality, out.durability) {
-                (Some(p), Some(q), Some(d)) => Some((p.max, q.max, d.max as u16)),
-                _ => None,
-            };
-            let same_recipe = obs_sig.is_none() || obs_sig == self.last_recipe_sig;
-            if same_recipe
-                && let Some(raw_step) = out.step
-                && let Some(fixed) = correct_step_one_to_seven_jump(self.state.step, raw_step)
-            {
-                out.step = Some(fixed);
+        } else if self.last_window_open
+            && same_recipe
+            && let Some(raw_step) = out.step
+        {
+            let mut eff =
+                correct_step_one_to_seven_jump(self.state.step, raw_step).unwrap_or(raw_step);
+
+            // 正向大跳变 (> +2)：需连续 2 帧读到同一工次且伴随数值变动才放行，否则保持前工次
+            if eff > self.state.step.saturating_add(2) {
+                let stat_changed = out
+                    .progress
+                    .is_some_and(|p| p.current != self.state.progress)
+                    || out.quality.is_some_and(|q| q.current != self.state.quality)
+                    || out
+                        .durability
+                        .is_some_and(|d| d.current != u32::from(self.state.durability))
+                    || out
+                        .cp
+                        .is_some_and(|c| c.current != u32::from(self.state.cp));
+                let confirmed_two_frames = stat_changed
+                    && self
+                        .pending_large_step_jump
+                        .is_some_and(|(prev_jump, _, _, _, _)| prev_jump == eff);
+                if !confirmed_two_frames {
+                    eff = self.state.step;
+                }
+            } else if eff < self.state.step && !new_craft_confirmed {
+                // 逆向回退：非真新开局一律视为 OCR 噪点，禁止触发 rolled_back 裂炉
+                eff = self.state.step;
+            }
+
+            out.step = Some(eff);
+        }
+
+        let eff_step = out.step.unwrap_or(self.state.step);
+        let restarted = eff_step <= 1
+            && new_craft_confirmed
+            && (self.state.step > 1 || self.state.progress > 0 || self.state.quality > 0);
+
+        // 物理不变量 2：耐久降幅护栏（同工次禁降，单步最大降幅 <= 20，跨步 <= 20 * step_diff）
+        if self.last_window_open && same_recipe && !restarted && eff_step >= self.state.step {
+            let step_diff = eff_step.saturating_sub(self.state.step);
+            if let Some(ref mut d) = out.durability {
+                let prev_dur = u32::from(self.state.durability);
+                let max_drop = if step_diff == 0 {
+                    0
+                } else {
+                    u32::from(step_diff.saturating_mul(20))
+                };
+                if prev_dur.saturating_sub(d.current) > max_drop {
+                    d.current = prev_dur.min(d.max);
+                }
             }
         }
 
-        // 3. 进展 / 品质单调不减物理守恒 + 粘连/丢位 OCR 纠偏：
-        //    同一炉内（非重新开炉）FF14 的进展与品质严格单调不减，绝不可能倒退（例如 `4410` 被 OCR 粘连读成 `410`）。
-        //    若检测到观测值小于前态，优先结合本步 `(Δdur, Δcp, 另一轴)` 与模拟器反推丢位候选（精确复原 `410 -> 4410`），
-        //    无唯一动作吻合时则保守钳制不低于前态，彻底杜绝进展倒退误导求解器重复推进度导致提前爆炉！
-        if self.last_window_open {
-            let obs_sig = match (out.progress, out.quality, out.durability) {
-                (Some(p), Some(q), Some(d)) => Some((p.max, q.max, d.max as u16)),
-                _ => None,
-            };
-            let same_recipe = obs_sig.is_none() || obs_sig == self.last_recipe_sig;
-            let eff_step = out.step.unwrap_or(self.state.step);
-            let restarted = eff_step <= 1
-                && (self.state.step > 1 || self.state.progress > 0 || self.state.quality > 0);
-            if same_recipe && !restarted && eff_step >= self.state.step {
-                if let Some(p) = out.progress
-                    && p.current < self.state.progress
-                {
+        // 物理不变量 4：进展 / 品质单调不减守恒 + 粘连丢位纠偏 + 单步进展物理上界护栏
+        if self.last_window_open && same_recipe && !restarted && eff_step >= self.state.step {
+            let step_diff = eff_step.saturating_sub(self.state.step);
+            if let Some(p) = out.progress {
+                if p.current < self.state.progress {
                     let recovered = if eff_step == self.state.step + 1 {
                         self.recover_regressed_progress(&out, p.current)
                     } else {
                         self.state.progress
                     };
                     out.progress = Some(vision::ValuePair::new(recovered.min(p.max), p.max));
-                }
-                if let Some(q) = out.quality
-                    && q.current < self.state.quality
+                } else if step_diff <= 1
+                    && self.spec.base_progress > 0
+                    && p.current > self.state.progress
                 {
-                    let recovered = if eff_step == self.state.step + 1 {
-                        self.recover_regressed_quality(&out, q.current)
-                    } else {
-                        self.state.quality
-                    };
-                    out.quality = Some(vision::ValuePair::new(recovered.min(q.max), q.max));
+                    let delta_p = p.current - self.state.progress;
+                    let max_legal_gain = ExpertAction::ALL
+                        .iter()
+                        .map(|&a| ExpertSim::progress_gain(&self.state, &self.spec, a))
+                        .max()
+                        .unwrap_or(0);
+                    let phys_cap = max_legal_gain
+                        .saturating_mul(2)
+                        .max(self.spec.base_progress.saturating_mul(10));
+                    if delta_p > phys_cap {
+                        out.progress = Some(vision::ValuePair::new(
+                            self.state.progress.min(p.max),
+                            p.max,
+                        ));
+                    }
                 }
+            }
+            if let Some(q) = out.quality
+                && q.current < self.state.quality
+            {
+                let recovered = if eff_step == self.state.step + 1 {
+                    self.recover_regressed_quality(&out, q.current)
+                } else {
+                    self.state.quality
+                };
+                out.quality = Some(vision::ValuePair::new(recovered.min(q.max), q.max));
             }
         }
 
-        // 4. 「内静」物理一致性校验：
+        // 5. 「内静」物理一致性校验：
         //    - 品质为 0 时物理上不可能有内静（强制 IQ = 0）；
         //    - 常规步进内静单步最多 +2，若低置信（< 0.85）读出 7 且超出前序内静物理可达上限
         //      （如 0->7 或保持 1 期间连续误读为 7），优先按物理合法值（1 或 0）纠正。
@@ -492,42 +680,32 @@ impl ExpertStateTracker {
             if obs_quality == Some(0) && ob.inner_quiet > 0 {
                 ob.inner_quiet = 0;
                 ob.slots.retain(|s| s.kind != CraftingBuffKind::InnerQuiet);
-            } else if ob.inner_quiet == 7 && self.last_window_open {
-                let obs_sig = match (out.progress, out.quality, out.durability) {
-                    (Some(p), Some(q), Some(d)) => Some((p.max, q.max, d.max as u16)),
-                    _ => None,
-                };
-                let same_recipe = obs_sig.is_none() || obs_sig == self.last_recipe_sig;
-                let eff_step = out.step.unwrap_or(self.state.step);
-                let restarted = eff_step <= 1
-                    && (self.state.step > 1 || self.state.progress > 0 || self.state.quality > 0);
-                if same_recipe && !restarted {
-                    let iq_conf = ob
-                        .slots
-                        .iter()
-                        .find(|s| s.kind == CraftingBuffKind::InnerQuiet)
-                        .map(|s| s.value_confidence)
-                        .unwrap_or(ob.confidence);
-                    let step_diff = eff_step.saturating_sub(self.state.step);
-                    let prev_iq = self.state.buffs.inner_quiet;
-                    let max_reachable_iq =
-                        prev_iq.saturating_add((step_diff.min(5) as u8).saturating_mul(2));
-                    if iq_conf < 0.85 && step_diff <= 2 && 7 > max_reachable_iq {
-                        let actual_dq = obs_quality
-                            .map(|q| q.saturating_sub(self.state.quality))
-                            .unwrap_or(0);
-                        let corrected_iq = if actual_dq == 0 {
-                            prev_iq.min(1)
-                        } else if prev_iq == 0 {
-                            1
-                        } else {
-                            prev_iq.saturating_add(1).min(max_reachable_iq)
-                        };
-                        ob.inner_quiet = corrected_iq;
-                        for slot in &mut ob.slots {
-                            if slot.kind == CraftingBuffKind::InnerQuiet {
-                                slot.value = Some(corrected_iq);
-                            }
+            } else if ob.inner_quiet == 7 && self.last_window_open && same_recipe && !restarted {
+                let iq_conf = ob
+                    .slots
+                    .iter()
+                    .find(|s| s.kind == CraftingBuffKind::InnerQuiet)
+                    .map(|s| s.value_confidence)
+                    .unwrap_or(ob.confidence);
+                let step_diff = eff_step.saturating_sub(self.state.step);
+                let prev_iq = self.state.buffs.inner_quiet;
+                let max_reachable_iq =
+                    prev_iq.saturating_add((step_diff.min(5) as u8).saturating_mul(2));
+                if iq_conf < 0.85 && step_diff <= 2 && 7 > max_reachable_iq {
+                    let actual_dq = obs_quality
+                        .map(|q| q.saturating_sub(self.state.quality))
+                        .unwrap_or(0);
+                    let corrected_iq = if actual_dq == 0 {
+                        prev_iq.min(1)
+                    } else if prev_iq == 0 {
+                        1
+                    } else {
+                        prev_iq.saturating_add(1).min(max_reachable_iq)
+                    };
+                    ob.inner_quiet = corrected_iq;
+                    for slot in &mut ob.slots {
+                        if slot.kind == CraftingBuffKind::InnerQuiet {
+                            slot.value = Some(corrected_iq);
                         }
                     }
                 }
@@ -558,10 +736,58 @@ impl ExpertStateTracker {
         if !raw_obs.window_open {
             let changed = self.last_window_open;
             self.last_window_open = false;
+            self.pending_large_step_jump = None;
+            self.pending_new_craft_streak = 0;
             return changed;
         }
 
         let sanitized = self.sanitize_observation(raw_obs);
+        // 更新 2 帧确认计数器（大工次跳变 / Active 态真新开局）
+        if self.last_window_open {
+            if Self::obs_looks_like_true_new_craft(raw_obs)
+                && (self.state.step > 1 || self.state.progress > 0)
+            {
+                self.pending_new_craft_streak = self.pending_new_craft_streak.saturating_add(1);
+            } else {
+                self.pending_new_craft_streak = 0;
+            }
+
+            if let Some(raw_step) = raw_obs.step {
+                let eff_raw =
+                    correct_step_one_to_seven_jump(self.state.step, raw_step).unwrap_or(raw_step);
+                if eff_raw > self.state.step.saturating_add(2) {
+                    let stat_changed = raw_obs
+                        .progress
+                        .is_some_and(|p| p.current != self.state.progress)
+                        || raw_obs
+                            .quality
+                            .is_some_and(|q| q.current != self.state.quality)
+                        || raw_obs
+                            .durability
+                            .is_some_and(|d| d.current != u32::from(self.state.durability))
+                        || raw_obs
+                            .cp
+                            .is_some_and(|c| c.current != u32::from(self.state.cp));
+                    if sanitized.step == Some(eff_raw) {
+                        self.pending_large_step_jump = None;
+                    } else if stat_changed {
+                        self.pending_large_step_jump = Some((
+                            eff_raw,
+                            raw_obs.progress.map_or(self.state.progress, |p| p.current),
+                            raw_obs.quality.map_or(self.state.quality, |q| q.current),
+                            raw_obs
+                                .durability
+                                .map_or(self.state.durability, |d| d.current as u16),
+                            raw_obs.cp.map_or(self.state.cp, |c| c.current as u16),
+                        ));
+                    } else {
+                        self.pending_large_step_jump = None;
+                    }
+                } else {
+                    self.pending_large_step_jump = None;
+                }
+            }
+        }
         let obs = &sanitized;
 
         let prev_state = self.state;

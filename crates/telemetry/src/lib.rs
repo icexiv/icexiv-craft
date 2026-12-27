@@ -17,8 +17,8 @@ pub use history::{
     DEFAULT_HISTORY_MAX_MB, HISTORY_DB_ENV_VAR, HistoryDb, HistoryError, HistoryExportRecordV1,
     HistoryOutcome, HistoryProgressUpdate, HistorySessionRecord, HistorySessionSummary,
     HistoryStep, HistoryStorageStats, HistoryTopAction, MIN_UPLOAD_STEPS, NewHistorySession,
-    RetentionPolicy, RetentionStats, compress_trace, decompress_trace, default_history_db_path,
-    generate_session_id, resolve_history_db_path, unix_now_secs,
+    ResumeSessionQuery, RetentionPolicy, RetentionStats, compress_trace, decompress_trace,
+    default_history_db_path, generate_session_id, resolve_history_db_path, unix_now_secs,
 };
 pub use replay::{
     CraftLogCorpusSummary, CraftLogError, CraftLogEvent, CraftLogRecord, CraftLogSession,

@@ -223,8 +223,9 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
     ui.painter().rect_filled(sep_rect, 0, p.border);
     ui.add_space(8.0);
 
-    // 1. Pinned Top Item: ● 当前实时
+    // 1. Pinned Top Item: ● 当前实时（严格投影单一真相源 CraftSessionMachine::SessionPhase）
     let live_active = state.page == NavPage::Live && state.chart_mode == ChartSourceMode::Live;
+    let is_suspended = state.live.session_phase == craft_session::SessionPhase::Suspended;
     let live_dot_color = if state.live.is_crafting {
         if let Some(term) = state.live.terminal_outcome {
             if !term.completed {
@@ -237,6 +238,8 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
         } else {
             p.progress
         }
+    } else if is_suspended {
+        p.winrate
     } else if state.live.window_connected {
         p.accent
     } else {
@@ -244,6 +247,8 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
     };
     let live_subtitle = if state.live.is_crafting {
         format!("{} · #{}", state.live.recipe_name, state.live.step)
+    } else if is_suspended {
+        format!("挂起 · 等待制作窗 (#{})", state.live.step)
     } else if state.live.window_connected {
         "待机 · 等待制作窗".to_string()
     } else if state.live.monitoring {

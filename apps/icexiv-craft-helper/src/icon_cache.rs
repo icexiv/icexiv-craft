@@ -20,6 +20,9 @@ pub const ICON_CDN_BASE: &str = "https://cdn.icexiv.top/assets/icons";
 /// Maximum accepted icon payload size (bytes) to guard against malformed responses.
 const MAX_ICON_BYTES: usize = 512 * 1024;
 
+/// Cooldown before retrying a failed icon fetch (allows automatic recovery when network returns).
+pub const FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+
 /// Build the canonical IceXIV CDN URL for an FFXIV `Item.Icon` ID (unpadded decimal `.webp`).
 pub fn cdn_icon_url(icon_id: u32) -> String {
     format!("{ICON_CDN_BASE}/{icon_id}.webp")
@@ -116,7 +119,7 @@ pub struct ItemIconCache {
     network_enabled: bool,
     decoded: HashMap<u32, Arc<egui::ColorImage>>,
     pending: HashSet<u32>,
-    failed: HashSet<u32>,
+    failed: HashMap<u32, Instant>,
     req_tx: Option<Sender<u32>>,
     res_rx: Option<Receiver<(u32, Option<Arc<egui::ColorImage>>)>>,
 }
@@ -138,7 +141,7 @@ impl ItemIconCache {
             network_enabled,
             decoded: HashMap::new(),
             pending: HashSet::new(),
-            failed: HashSet::new(),
+            failed: HashMap::new(),
             req_tx: None,
             res_rx: None,
         }
@@ -159,6 +162,17 @@ impl ItemIconCache {
     #[cfg(test)]
     pub fn is_pending(&self, icon_id: u32) -> bool {
         self.pending.contains(&icon_id)
+    }
+
+    #[cfg(test)]
+    pub fn set_failed_at_for_test(&mut self, icon_id: u32, at: Instant) {
+        self.failed.insert(icon_id, at);
+    }
+
+    pub fn is_in_failure_cooldown(&self, icon_id: u32, now: Instant) -> bool {
+        self.failed.get(&icon_id).is_some_and(|&failed_at| {
+            now.saturating_duration_since(failed_at) < FAILED_RETRY_COOLDOWN
+        })
     }
 
     fn ensure_worker(&mut self) {
@@ -197,14 +211,17 @@ impl ItemIconCache {
     }
 
     /// Enqueue an asynchronous disk-cache / CDN fetch for `icon_id` without blocking UI.
+    /// Failed fetches automatically become eligible for retry after [`FAILED_RETRY_COOLDOWN`] (60s).
     pub fn request_icon(&mut self, icon_id: u32) {
+        let now = Instant::now();
         if icon_id == 0
             || self.decoded.contains_key(&icon_id)
             || self.pending.contains(&icon_id)
-            || self.failed.contains(&icon_id)
+            || self.is_in_failure_cooldown(icon_id, now)
         {
             return;
         }
+        self.failed.remove(&icon_id);
         self.ensure_worker();
         if let Some(ref tx) = self.req_tx
             && tx.send(icon_id).is_ok()
@@ -223,11 +240,12 @@ impl ItemIconCache {
             self.pending.remove(&icon_id);
             match res {
                 Some(img) => {
+                    self.failed.remove(&icon_id);
                     self.decoded.insert(icon_id, img);
                     changed = true;
                 }
                 None => {
-                    self.failed.insert(icon_id);
+                    self.failed.insert(icon_id, Instant::now());
                 }
             }
         }
@@ -383,6 +401,11 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!cache.is_pending(999999));
+        let now = Instant::now();
+        assert!(cache.is_in_failure_cooldown(999999, now));
+        // Once 60s cooldown elapses, icon is eligible to retry automatically
+        cache.set_failed_at_for_test(999999, now - FAILED_RETRY_COOLDOWN - Duration::from_secs(1));
+        assert!(!cache.is_in_failure_cooldown(999999, now));
         let _ = fs::remove_dir_all(&dir);
     }
 }

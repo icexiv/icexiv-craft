@@ -49,6 +49,7 @@ enum CliAction {
     CleanupOnly(PathBuf),
     RenderAudit(PathBuf),
     RenderSimQa(PathBuf),
+    RenderUxQa(PathBuf),
     ExportJsonl {
         out: Option<PathBuf>,
         days: Option<u32>,
@@ -100,6 +101,12 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction, 
                     .get(i + 1)
                     .ok_or_else(|| format!("{arg} 需要提供输出目录参数"))?;
                 return Ok(CliAction::RenderSimQa(PathBuf::from(dir)));
+            }
+            "--render-ux-qa" => {
+                let dir = list
+                    .get(i + 1)
+                    .ok_or_else(|| "--render-ux-qa 需要提供输出目录参数".to_string())?;
+                return Ok(CliAction::RenderUxQa(PathBuf::from(dir)));
             }
             "export-jsonl" => {
                 let mut out: Option<PathBuf> = None;
@@ -432,6 +439,18 @@ fn main() {
             }
             Err(err) => {
                 eprintln!("render-qa failed: {err}");
+                std::process::exit(1);
+            }
+        },
+        CliAction::RenderUxQa(out_dir) => match render_audit::run_ux_qa_screenshots(&out_dir) {
+            Ok(files) => {
+                println!("render-ux-qa OK ({} PNGs):", files.len());
+                for f in files {
+                    println!("  {}", f.display());
+                }
+            }
+            Err(err) => {
+                eprintln!("render-ux-qa failed: {err}");
                 std::process::exit(1);
             }
         },
@@ -1304,13 +1323,25 @@ mod tests {
             }
             if s.page == NavPage::Settings {
                 assert!(
-                    texts.iter().any(|t| t.text.contains("本地制作记录")),
-                    "Settings page must render Local History (SQLite) card"
+                    texts.iter().any(|t| t.text == "外观主题"),
+                    "Settings General tab must render 外观主题 card"
                 );
                 assert!(
-                    texts.iter().any(|t| t.text.contains("匿名制作遥测")),
-                    "Settings page must render unified Anonymous Telemetry card"
+                    texts.iter().any(|t| t.text == "悬浮浮层"),
+                    "Settings General tab must render 悬浮浮层 card"
                 );
+                s.settings_tab = crate::state::SettingsTab::Advanced;
+                let (_, out_adv) = render_audit::render_state_to_image(s, 1180, 820);
+                let adv_texts = render_audit::collect_text_shapes(&out_adv);
+                assert!(
+                    adv_texts.iter().any(|t| t.text.contains("本地制作记录")),
+                    "Settings Advanced tab must render 本地制作记录 card"
+                );
+                assert!(
+                    adv_texts.iter().any(|t| t.text.contains("匿名数据反馈")),
+                    "Settings Advanced tab must render 匿名数据反馈 card"
+                );
+                s.settings_tab = crate::state::SettingsTab::General;
             }
             for t in &texts {
                 assert!(
@@ -2481,7 +2512,7 @@ mod tests {
         assert!(live_texts.iter().any(|t| t.text == "当前实时"));
         assert!(live_texts.iter().any(|t| t.text == "最近记录"));
         assert!(live_texts.iter().any(|t| t.text == "修正"));
-        assert!(live_texts.iter().any(|t| t.text == "红球 1.75x (自动检出)"));
+        assert!(live_texts.iter().any(|t| t.text == "1.75x 自动"));
         assert!(
             live_texts
                 .iter()
@@ -3418,9 +3449,10 @@ mod tests {
             "auto-scroll must bring path action bar into view"
         );
 
-        // 4. Full Settings page renders clean Chinese copy & capture selector, zero banned jargon/paths
+        // 4. Settings Tab 2 (游戏与目录) renders clean Chinese copy & capture selector, zero banned jargon/paths
         let mut settings = AppState::audit_settings_state(false);
-        let (_, out_settings) = render_audit::render_state_to_image(&mut settings, 1180, 1920);
+        settings.settings_tab = crate::state::SettingsTab::Game;
+        let (_, out_settings) = render_audit::render_state_to_image(&mut settings, 1180, 960);
         let stexts = render_audit::collect_text_shapes(&out_settings);
         assert!(stexts.iter().any(|t| t.text == "FFXIV 目录与角色档案"));
         assert!(stexts.iter().any(|t| t.text == "抓帧方案"));
@@ -3666,5 +3698,118 @@ mod tests {
         assert!(mgr.load_cached_manifest().is_none());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn commit2_settings_four_tabs_history_filter_delete_stats_validation_and_notices() {
+        // 1. Settings 4 tabs render cleanly with zero banned jargon across all tabs
+        for tab in crate::state::SettingsTab::ALL {
+            let mut s = AppState::audit_settings_state(false);
+            s.settings_tab = tab;
+            let (_, out) = render_audit::render_state_to_image(&mut s, 1180, 920);
+            let texts = render_audit::collect_text_shapes(&out);
+            assert!(
+                texts.iter().any(|t| t.text == tab.label()),
+                "Settings tab {:?} label missing",
+                tab
+            );
+            assert!(
+                texts.iter().any(|t| t.text == "返回实时助手"),
+                "Back button missing on Settings tab {:?}",
+                tab
+            );
+            for banned in [
+                "ExplicitOverride",
+                "EorzeaConfig",
+                "SQLite",
+                "WAL",
+                "ADDON.DAT 布局框",
+                "视觉 OCR ROI",
+                "ROI 校准偏移",
+                "配置覆盖",
+                "游戏覆盖",
+                "~/.config/icexiv-craft-helper/config.json",
+                "~/.local/share/icexiv-craft-helper/history.db",
+            ] {
+                assert!(
+                    texts.iter().all(|t| !t.text.contains(banned)),
+                    "banned jargon '{banned}' leaked on Settings tab {:?}",
+                    tab
+                );
+            }
+        }
+
+        // 2. Readable multi-character label formatting
+        let sample_ch = ffprofile::CharacterDir {
+            id: "FFXIV_CHR0000000000021D92".to_string(),
+            path: PathBuf::from(r"D:\最终幻想XIV\FFXIV_CHR0000000000021D92"),
+            modified: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_798_218_600)),
+        };
+        let lbl = crate::state::format_character_button_label(0, &sample_ch);
+        assert!(lbl.starts_with("角色 1 (…21D92)"));
+        assert!(lbl.contains("活跃"));
+
+        // 3. History filtering, pagination, single delete, and replay step table
+        let mut live = AppState::audit_live_replay_state(false);
+        let total_before = live.history_stats.total_sessions;
+        assert!(total_before >= 3);
+        let full_count = live
+            .history_recent
+            .iter()
+            .filter(|r| crate::state::HistoryFilter::FullQuality.matches(r))
+            .count();
+        let broken_count = live
+            .history_recent
+            .iter()
+            .filter(|r| crate::state::HistoryFilter::Broken.matches(r))
+            .count();
+        assert!(full_count >= 1);
+        assert!(broken_count >= 1);
+        live.update(Message::LoadMoreHistory);
+        assert_eq!(live.history_display_limit, 60);
+
+        let (_, out_replay) = render_audit::render_state_to_image(&mut live, 1180, 960);
+        let replay_texts = render_audit::collect_text_shapes(&out_replay);
+        assert!(
+            replay_texts.iter().any(|t| t.text == "步骤明细表"),
+            "Replay detail view must render 步骤明细表"
+        );
+        assert!(
+            replay_texts.iter().all(|t| !t.text.contains("引擎 RL-SH")),
+            "Replay detail view must not leak 引擎 RL-SH"
+        );
+
+        let del_id = live.selected_replay_id.clone().expect("selected replay");
+        live.update(Message::DeleteReplaySession(del_id));
+        assert_eq!(live.history_stats.total_sessions, total_before - 1);
+        assert_eq!(live.chart_mode, crate::chart::ChartSourceMode::Live);
+
+        // 4. Manual stats validation & cancel/apply flow
+        live.update(Message::EnterManualStatsOverride);
+        assert!(live.stats_editing);
+        live.update(Message::UpdateStatCraftsmanship("50".to_string()));
+        assert!(live.stats_validation_error.is_some());
+        live.update(Message::ApplyManualStatsEdit);
+        assert!(live.stats_editing, "invalid stats must stay in edit mode");
+        live.update(Message::UpdateStatCraftsmanship("5800".to_string()));
+        live.update(Message::ApplyManualStatsEdit);
+        assert!(!live.stats_editing);
+        assert_eq!(live.effective_profile().craftsmanship, 5800);
+
+        // 5. Notice banner auto-dismisses info after 4s, keeps error until dismissed
+        live.set_notice("操作成功");
+        if let Some(ref mut nb) = live.notice_banner {
+            nb.created_at = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        }
+        let ctx = egui::Context::default();
+        live.tick_ephemeral_timers(&ctx);
+        assert!(live.notice_banner.is_none());
+
+        live.set_error_notice("严重错误");
+        if let Some(ref mut nb) = live.notice_banner {
+            nb.created_at = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        }
+        live.tick_ephemeral_timers(&ctx);
+        assert!(live.notice_banner.is_some());
     }
 }

@@ -7,10 +7,12 @@ use telemetry::{HistoryOutcome, HistorySessionSummary};
 use crate::chart::ChartSourceMode;
 use crate::icon_cache::{ItemIconCache, paint_item_icon_in_rect, resolve_recipe_icon_id};
 use crate::sim_sandbox::{SIM_CONDITIONS, SimRecipeKind, SimScene, sim_condition_label_cn};
-use crate::state::{AppState, Message, NavPage, format_history_timestamp};
+use crate::state::{
+    AppState, HistoryFilter, Message, NavPage, SettingsTab, format_history_timestamp,
+};
 use crate::theme::{
     Palette, RADIUS_CONTROL, RADIUS_PILL, SidebarIconKind, chip_button, condition_dot_color,
-    dot_badge, secondary_button, sidebar_icon_button_at,
+    danger_frame, dot_badge, secondary_button, sidebar_icon_button_at,
 };
 
 /// Fixed minimalist sidebar width (never folds or mutates across window widths).
@@ -26,8 +28,18 @@ pub const DESKTOP_SCROLL_SOURCE: egui::scroll_area::ScrollSource =
 
 pub fn show(ctx: &egui::Context, state: &mut AppState) {
     state.sync_system_theme(ctx.system_theme().map(|t| t == egui::Theme::Dark));
+    state.tick_ephemeral_timers(ctx);
     let p = state.palette();
     let mut actions: Vec<Message> = Vec::new();
+
+    // Global desktop keyboard shortcut: Esc exits manual stats edit, Settings, or Replay
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if state.stats_editing {
+            actions.push(Message::CancelManualStatsEdit);
+        } else if state.page == NavPage::Settings || state.chart_mode == ChartSourceMode::Replay {
+            actions.push(Message::SelectLiveSession);
+        }
+    }
 
     // Minimalist bottom sandbox control bar — ONLY rendered in `--sim` mode (zero footprint in production)
     if state.sim_mode {
@@ -86,10 +98,15 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
         )
         .show(ctx, |ui| {
             if let Some(notice) = state.notice_banner.clone() {
-                crate::theme::accent_frame(p).show(ui, |ui| {
+                let (frame, fg) = if notice.is_error {
+                    (danger_frame(p), p.danger)
+                } else {
+                    (crate::theme::accent_frame(p), p.accent_text)
+                };
+                frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&notice).size(12.5).color(p.accent_text));
+                        ui.label(egui::RichText::new(&notice.text).size(12.5).color(fg));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if secondary_button(ui, "关闭", p).clicked() {
                                 actions.push(Message::DismissBanner);
@@ -101,7 +118,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
             }
 
             egui::ScrollArea::vertical()
-                .id_salt(("central_scroll", state.page))
+                .id_salt(("central_scroll", state.page, state.settings_tab))
                 .scroll_source(DESKTOP_SCROLL_SOURCE)
                 .animated(!state.scroll_to_ffxiv_paths)
                 .auto_shrink([false, false])
@@ -197,7 +214,7 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
         if settings_active {
             actions.push(Message::SelectLiveSession);
         } else {
-            actions.push(Message::Navigate(NavPage::Settings));
+            actions.push(Message::NavigateToSettingsTab(SettingsTab::General));
         }
     }
 
@@ -240,7 +257,7 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
 
     ui.add_space(10.0);
 
-    // 2. Scrollable Recent Crafting History List (`history.db` / in-memory `--sim` DB)
+    // 2. Scrollable Recent Crafting History List with quick outcome filter & pagination
     ui.horizontal(|ui| {
         ui.add_space(4.0);
         ui.add(
@@ -256,7 +273,7 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
             ui.add_space(4.0);
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(format!("{} 炉", state.history_recent.len()))
+                    egui::RichText::new(format!("{} 炉", state.history_stats.total_sessions))
                         .size(10.5)
                         .monospace()
                         .color(p.text_muted),
@@ -265,13 +282,38 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
             );
         });
     });
+    ui.add_space(4.0);
+
+    // Compact outcome filter bar: 全部 / 满品 / 炸炉
+    ui.horizontal(|ui| {
+        ui.add_space(2.0);
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for f in HistoryFilter::ALL {
+            let active = state.history_filter == f;
+            let (bg, border, fg) = if active {
+                (p.accent_soft, p.accent.gamma_multiply(0.55), p.accent_text)
+            } else {
+                (p.surface, p.border, p.text_muted)
+            };
+            if chip_button(ui, f.label(), bg, border, fg, false).clicked() && !active {
+                actions.push(Message::SetHistoryFilter(f));
+            }
+        }
+    });
     ui.add_space(5.0);
 
     let scroll_h = ui.available_height().max(72.0);
     let current_page = state.page;
     let current_chart_mode = state.chart_mode;
     let selected_replay_id = state.selected_replay_id.as_deref();
-    let history_recent = &state.history_recent;
+    let history_filter = state.history_filter;
+    let total_sessions = state.history_stats.total_sessions as usize;
+    let loaded_count = state.history_recent.len();
+    let filtered_rows: Vec<&HistorySessionSummary> = state
+        .history_recent
+        .iter()
+        .filter(|r| history_filter.matches(r))
+        .collect();
     let icon_cache = &mut state.icon_cache;
     egui::ScrollArea::vertical()
         .id_salt("sidebar_recent_history_scroll")
@@ -281,18 +323,23 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_width(nav_w);
-            if history_recent.is_empty() {
+            if filtered_rows.is_empty() {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add_space(4.0);
+                    let empty_msg = if loaded_count == 0 {
+                        "暂无制作记录"
+                    } else {
+                        "当前筛选下无记录"
+                    };
                     ui.label(
-                        egui::RichText::new("暂无制作记录")
+                        egui::RichText::new(empty_msg)
                             .size(11.5)
                             .color(p.text_muted),
                     );
                 });
             } else {
-                for row in history_recent {
+                for row in filtered_rows {
                     let is_selected = current_page == NavPage::Live
                         && current_chart_mode == ChartSourceMode::Replay
                         && selected_replay_id == Some(row.id.as_str());
@@ -301,6 +348,23 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
                     }
                     ui.add_space(3.0);
                 }
+            }
+
+            if total_sessions > loaded_count {
+                ui.add_space(6.0);
+                ui.vertical_centered(|ui| {
+                    if secondary_button(ui, "加载更多", p).clicked() {
+                        actions.push(Message::LoadMoreHistory);
+                    }
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "已显示 {loaded_count} / 共 {total_sessions} 炉"
+                        ))
+                        .size(10.0)
+                        .color(p.text_muted),
+                    );
+                });
             }
         });
 }

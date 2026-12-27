@@ -822,7 +822,7 @@ pub fn build_expert_copilot_scene(hud: &ExpertHudSnapshot) -> OverlayScene {
             .map(|s| format!(" · 约剩 {:.0} 步", s.round()))
             .unwrap_or_default();
         let risk_prefix = if top1_break_risk {
-            "⚠ 炸炉风险 · "
+            "【炸炉风险】"
         } else {
             ""
         };

@@ -51,18 +51,21 @@ pub fn compute_chart_x_positions(points: &[ChartPoint], min_x: f32, width: f32) 
 }
 
 /// Pure-vector Go-style telemetry chart rendered via `egui::Painter`.
+/// Returns the currently hovered point index (if any) and also highlights `external_highlight_idx`
+/// for bidirectional hover sync with the replay step detail table.
 pub fn draw_telemetry_chart(
     ui: &mut egui::Ui,
     points: &[ChartPoint],
     show_durability: bool,
     show_cp: bool,
     height: f32,
+    external_highlight_idx: Option<usize>,
     p: Palette,
-) {
+) -> Option<usize> {
     let avail_w = ui.available_width().max(180.0);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(avail_w, height), egui::Sense::hover());
     if !ui.is_rect_visible(rect) {
-        return;
+        return None;
     }
 
     let painter = ui.painter_at(rect);
@@ -133,7 +136,7 @@ pub fn draw_telemetry_chart(
             galley,
             p.text_muted,
         );
-        return;
+        return None;
     }
 
     let n = points.len();
@@ -219,14 +222,14 @@ pub fn draw_telemetry_chart(
         painter.add(egui::Shape::line(coords, egui::Stroke::new(width, color)));
     };
 
-    // Optional subtle auxiliary resource overlays (off by default; faint thin strokes when enabled)
+    // Optional subtle auxiliary resource overlays (clearly colored to match legend chips)
     if show_durability {
-        draw_series(p.chart_durability.gamma_multiply(0.45), 1.1, &|pt| {
+        draw_series(p.chart_durability.gamma_multiply(0.75), 1.4, &|pt| {
             pt.durability_pct
         });
     }
     if show_cp {
-        draw_series(p.chart_cp.gamma_multiply(0.45), 1.1, &|pt| pt.cp_pct);
+        draw_series(p.chart_cp.gamma_multiply(0.75), 1.4, &|pt| pt.cp_pct);
     }
 
     // Primary telemetry curves: Progress (2.0px), Quality (2.0px), Winrate (2.3px)
@@ -234,40 +237,51 @@ pub fn draw_telemetry_chart(
     draw_series(p.quality, 2.0, &|pt| pt.quality_pct);
     draw_series(p.chart_winrate, 2.3, &|pt| pt.winrate_pct);
 
+    let pointer_hover_idx = resp
+        .hover_pos()
+        .filter(|pos| plot_rect.contains(*pos))
+        .and_then(|pointer| {
+            (0..n).min_by(|&a, &b| {
+                (x_for(a) - pointer.x)
+                    .abs()
+                    .total_cmp(&(x_for(b) - pointer.x).abs())
+            })
+        });
+    let active_idx = pointer_hover_idx.or(external_highlight_idx.filter(|&i| i < n));
+
     // Condition-colored orb markers on the Winrate curve
     for (i, pt) in points.iter().enumerate() {
         let x = x_for(i);
         let y_win = y_for(pt.winrate_pct);
         let dot_col = condition_dot_color(pt.condition);
-        let radius = if pt.condition == CraftCondition::Normal {
+        let is_hl = active_idx == Some(i);
+        let radius = if is_hl {
+            5.2
+        } else if pt.condition == CraftCondition::Normal {
             2.9
         } else {
             4.3
         };
         let center = egui::pos2(x, y_win);
+        if is_hl {
+            painter.circle_filled(center, radius + 2.4, p.accent.gamma_multiply(0.28));
+        }
         painter.circle_filled(center, radius + 1.3, p.surface);
         painter.circle_filled(center, radius, dot_col);
     }
 
-    // Interactive hover crosshair & tooltip (active during live GUI interaction)
-    if let Some(pointer) = resp.hover_pos()
-        && plot_rect.contains(pointer)
-    {
-        let nearest = (0..n).min_by(|&a, &b| {
-            (x_for(a) - pointer.x)
-                .abs()
-                .total_cmp(&(x_for(b) - pointer.x).abs())
-        });
-        if let Some(idx) = nearest {
-            let pt = &points[idx];
-            let x = x_for(idx);
-            painter.line_segment(
-                [
-                    egui::pos2(x, plot_rect.min.y),
-                    egui::pos2(x, plot_rect.max.y),
-                ],
-                egui::Stroke::new(1.0_f32, p.border_strong),
-            );
+    // Interactive / table-synced vertical crosshair & tooltip
+    if let Some(idx) = active_idx {
+        let pt = &points[idx];
+        let x = x_for(idx);
+        painter.line_segment(
+            [
+                egui::pos2(x, plot_rect.min.y),
+                egui::pos2(x, plot_rect.max.y),
+            ],
+            egui::Stroke::new(1.1_f32, p.border_strong),
+        );
+        if pointer_hover_idx.is_some() {
             let tip = format!(
                 "#{} {} [{} · {}]\n进展 {:.1}% · 品质 {:.1}% · 满品率 {:.1}%\n耐久 {:.0}% · CP {:.0}%",
                 pt.step,
@@ -283,4 +297,6 @@ pub fn draw_telemetry_chart(
             resp.on_hover_text(tip);
         }
     }
+
+    pointer_hover_idx
 }

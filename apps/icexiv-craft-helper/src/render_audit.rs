@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use image::RgbaImage;
 
-use crate::config::ThemeMode;
+use crate::config::{OverlayAnchor, ThemeMode};
+use crate::overlay_builders::build_expert_copilot_scene;
 use crate::sim_sandbox::SimScene;
-use crate::state::AppState;
-use crate::theme::{apply_theme, setup_fonts};
+use crate::state::{AppState, SettingsTab};
+use crate::theme::{apply_theme, overlay_cjk_font_bytes, setup_fonts};
 use crate::ui;
 
 #[cfg(test)]
@@ -482,4 +483,166 @@ pub fn run_sim_qa(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     }
 
     Ok(written)
+}
+
+/// Generate all 10 UX QA verification PNGs completely headlessly into `out_dir`:
+/// 1. `ux-qa-home-live-light.png`
+/// 2. `ux-qa-home-live-dark.png`
+/// 3. `ux-qa-home-idle-light.png`
+/// 4. `ux-qa-history-replay-light.png`
+/// 5. `ux-qa-settings-general.png`
+/// 6. `ux-qa-settings-game.png`
+/// 7. `ux-qa-settings-model.png`
+/// 8. `ux-qa-settings-advanced.png`
+/// 9. `ux-qa-header-icons-dark-4x.png`
+/// 10. `ux-qa-overlay-hud.png`
+pub fn run_ux_qa_screenshots(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let mut written = Vec::new();
+
+    let mut home_live_light = AppState::audit_live_state(false, false);
+    home_live_light.overlay_enabled = true;
+
+    let mut home_live_dark = AppState::audit_live_state(true, false);
+    home_live_dark.overlay_enabled = true;
+
+    let mut home_idle_light = AppState::audit_live_idle_state(false);
+    home_idle_light.overlay_enabled = false;
+    home_idle_light.config.synced_jobs.clear();
+
+    let mut history_replay_light = AppState::audit_live_replay_state(false);
+    history_replay_light.config.chart_show_durability = true;
+    history_replay_light.config.chart_show_cp = true;
+
+    let mut settings_general = AppState::audit_settings_state(false);
+    settings_general.settings_tab = SettingsTab::General;
+    settings_general.overlay_enabled = true;
+
+    let mut settings_game = AppState::audit_settings_state(false);
+    settings_game.settings_tab = SettingsTab::Game;
+    settings_game.overlay_enabled = true;
+
+    let mut settings_model = AppState::audit_settings_state(false);
+    settings_model.settings_tab = SettingsTab::Model;
+    settings_model.overlay_enabled = true;
+
+    let mut settings_advanced = AppState::audit_settings_state(false);
+    settings_advanced.settings_tab = SettingsTab::Advanced;
+    settings_advanced.overlay_enabled = true;
+
+    let mut ui_cases: Vec<(&str, AppState, u32, u32)> = vec![
+        ("ux-qa-home-live-light.png", home_live_light, 1180, 820),
+        ("ux-qa-home-live-dark.png", home_live_dark, 1180, 820),
+        ("ux-qa-home-idle-light.png", home_idle_light, 1180, 820),
+        (
+            "ux-qa-history-replay-light.png",
+            history_replay_light,
+            1180,
+            960,
+        ),
+        ("ux-qa-settings-general.png", settings_general, 1180, 820),
+        ("ux-qa-settings-game.png", settings_game, 1180, 860),
+        ("ux-qa-settings-model.png", settings_model, 1180, 860),
+        ("ux-qa-settings-advanced.png", settings_advanced, 1180, 860),
+    ];
+
+    for (name, state, w, h) in &mut ui_cases {
+        state.prefetch_visible_icons_blocking(std::time::Duration::from_secs(4));
+        let (img, _) = render_state_to_image(state, *w, *h);
+        let path = out_dir.join(*name);
+        img.save(&path).map_err(|e| e.to_string())?;
+        written.push(path);
+
+        if *name == "ux-qa-home-live-dark.png" {
+            // 4x zoom of sidebar top-right Sun + SettingsGear icons (x=140..224, y=0..62)
+            let zoom = crop_and_zoom_nearest(&img, 140, 0, 84, 62, 4);
+            let zpath = out_dir.join("ux-qa-header-icons-dark-4x.png");
+            zoom.save(&zpath).map_err(|e| e.to_string())?;
+            written.push(zpath);
+        }
+    }
+
+    // 10. Composite headless Overlay HUD render verifying fixed width wrapping, missing-hotbar,
+    //     full mode with sparkline (left) and compact mode with long warning (right).
+    let overlay_img = render_overlay_hud_qa_composite();
+    let ovl_path = out_dir.join("ux-qa-overlay-hud.png");
+    overlay_img.save(&ovl_path).map_err(|e| e.to_string())?;
+    written.push(ovl_path);
+
+    Ok(written)
+}
+
+fn render_overlay_hud_qa_composite() -> RgbaImage {
+    let renderer = match overlay_cjk_font_bytes() {
+        Some(bytes) => overlay::OverlayRenderer::with_font_bytes(bytes),
+        None => overlay::OverlayRenderer::new_with_system_fonts(),
+    };
+    let canvas_w = 900u32;
+    let canvas_h = 540u32;
+    let vp = overlay::OverlayViewport::new(
+        (0.0, 0.0, canvas_w as f64, canvas_h as f64),
+        (0.0, 0.0, canvas_w as f64, canvas_h as f64),
+        1.0,
+        (canvas_w, canvas_h),
+        true,
+    );
+
+    // Left panel: Full mode + Sparkline + Missing-from-hotbar + long wrapping alert
+    let mut full_state = AppState::audit_live_state(true, false);
+    full_state.config.overlay_anchor = OverlayAnchor::TopLeft;
+    full_state.config.overlay_margin_x = 24.0;
+    full_state.config.overlay_margin_y = 24.0;
+    full_state.config.overlay_compact_mode = false;
+    full_state.config.overlay_show_sparkline = true;
+    if let Some(top1) = full_state.live.recommendations.first_mut() {
+        top1.missing_from_hotbar = true;
+        top1.keybind = None;
+    }
+    let full_scene = build_expert_copilot_scene(&full_state.build_overlay_hud_snapshot());
+
+    // Right panel: Compact mode + break risk + long warning text wrapping inside fixed width
+    let mut compact_state = AppState::audit_live_state(true, false);
+    compact_state.config.overlay_anchor = OverlayAnchor::TopRight;
+    compact_state.config.overlay_margin_x = 24.0;
+    compact_state.config.overlay_margin_y = 24.0;
+    compact_state.config.overlay_compact_mode = true;
+    compact_state.live.durability.current = 10;
+    if let Some(top1) = compact_state.live.recommendations.first_mut() {
+        top1.completion_prob = 0.72;
+        top1.keybind = Some("Alt+2".to_string());
+    }
+    compact_state.live.low_winrate_warning =
+        Some("开局满品率偏低，请检查职业三围、食药状态及 1.75x 肝武设置。".to_string());
+    let compact_scene = build_expert_copilot_scene(&compact_state.build_overlay_hud_snapshot());
+
+    let mut combined = overlay::OverlayScene::new().with_opacity(0.96);
+    combined.extend_from(full_scene);
+    combined.extend_from(compact_scene);
+
+    let frame = renderer.render_to_size(
+        &combined,
+        overlay::LayerMask::all(),
+        &vp,
+        (canvas_w, canvas_h),
+    );
+    // Composite premultiplied RGBA over a subtle neutral dark-slate backdrop so edges & opacity read cleanly
+    let bg = [26u8, 32, 44];
+    let mut out = RgbaImage::new(canvas_w, canvas_h);
+    for y in 0..canvas_h {
+        for x in 0..canvas_w {
+            let [sr, sg, sb, sa] = frame.pixel(x, y).unwrap_or([0, 0, 0, 0]);
+            let a = f32::from(sa) / 255.0;
+            let r = (f32::from(sr) + f32::from(bg[0]) * (1.0 - a))
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let g = (f32::from(sg) + f32::from(bg[1]) * (1.0 - a))
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let b = (f32::from(sb) + f32::from(bg[2]) * (1.0 - a))
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            out.put_pixel(x, y, image::Rgba([r, g, b, 255]));
+        }
+    }
+    out
 }

@@ -872,6 +872,16 @@ impl HistoryDb {
         })
     }
 
+    /// Delete a single stored session by `id`. Returns `true` if a row was removed.
+    pub fn delete_session(&self, id: &str) -> Result<bool, HistoryError> {
+        let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
+        let deleted = conn.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+        if deleted > 0 {
+            let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+        }
+        Ok(deleted > 0)
+    }
+
     /// Delete all stored sessions and reclaim disk space via `VACUUM`.
     pub fn clear_all(&self) -> Result<u64, HistoryError> {
         let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;

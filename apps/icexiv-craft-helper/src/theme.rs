@@ -563,6 +563,242 @@ pub fn pill_badge(
     resp
 }
 
+/// Atomic clickable color-dot legend toggle chip (used for chart auxiliary curves: 耐久%, CP%).
+pub fn legend_toggle_chip(
+    ui: &mut egui::Ui,
+    label: &str,
+    dot_color: egui::Color32,
+    active: bool,
+    p: Palette,
+) -> egui::Response {
+    let font_id = egui::FontId::proportional(11.5);
+    let fg = if active { p.text } else { p.text_muted };
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, fg));
+    let pad_x = 7.5;
+    let pad_y = 3.0;
+    let dot_d = 7.0;
+    let gap = 5.0;
+    let desired = egui::vec2(
+        (pad_x * 2.0 + dot_d + gap + galley.size().x).ceil(),
+        (galley.size().y + pad_y * 2.0).ceil().max(22.0),
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let (bg, border, dot_col) = if active {
+            (
+                dot_color.gamma_multiply(if p.dark { 0.22 } else { 0.14 }),
+                dot_color.gamma_multiply(0.75),
+                dot_color,
+            )
+        } else if resp.hovered() {
+            (
+                p.surface_hover,
+                p.border_strong,
+                dot_color.gamma_multiply(0.65),
+            )
+        } else {
+            (p.surface, p.border, p.border_strong)
+        };
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(RADIUS_PILL),
+            bg,
+            egui::Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        let center = egui::pos2(rect.min.x + pad_x + dot_d * 0.5, rect.center().y);
+        if active {
+            ui.painter().circle_filled(center, 3.3, dot_col);
+        } else {
+            ui.painter()
+                .circle_stroke(center, 3.0, egui::Stroke::new(1.4_f32, dot_col));
+        }
+        let pos = egui::pos2(
+            rect.min.x + pad_x + dot_d + gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(pos, galley, fg);
+    }
+    resp
+}
+
+/// Modern minimalist flat slider (4px rounded track, filled active segment, 14px circular thumb).
+/// Supports `dimmed = true` for Auto-managed sliders that switch to manual when dragged.
+#[allow(clippy::too_many_arguments)]
+pub fn flat_slider(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    width: f32,
+    dimmed: bool,
+    p: Palette,
+) -> egui::Response {
+    let min_v = *range.start();
+    let max_v = *range.end();
+    let span = (max_v - min_v).max(f32::EPSILON);
+    let height = 22.0_f32;
+    let thumb_r = 6.5_f32;
+    let track_h = 4.0_f32;
+
+    let (rect, mut resp) = ui.allocate_exact_size(
+        egui::vec2(width.max(48.0), height),
+        egui::Sense::click_and_drag(),
+    );
+    let _ = ui.make_persistent_id(("flat_slider", id_salt));
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let usable_left = rect.min.x + thumb_r + 1.0;
+    let usable_right = rect.max.x - thumb_r - 1.0;
+    let usable_w = (usable_right - usable_left).max(1.0);
+
+    if (resp.dragged() || resp.clicked())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let t = ((pos.x - usable_left) / usable_w).clamp(0.0, 1.0);
+        let mut next = min_v + t * span;
+        if step > 0.0 {
+            next = ((next - min_v) / step).round() * step + min_v;
+        }
+        next = next.clamp(min_v, max_v);
+        if (next - *value).abs() > 1e-5 {
+            *value = next;
+            resp.mark_changed();
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let frac = ((*value - min_v) / span).clamp(0.0, 1.0);
+        let center_y = rect.center().y;
+        let track_rect = egui::Rect::from_min_max(
+            egui::pos2(usable_left, center_y - track_h * 0.5),
+            egui::pos2(usable_right, center_y + track_h * 0.5),
+        );
+        let track_bg = if p.dark {
+            egui::Color32::from_rgb(0x2E, 0x38, 0x48)
+        } else {
+            egui::Color32::from_rgb(0xD5, 0xDD, 0xEA)
+        };
+        ui.painter()
+            .rect_filled(track_rect, egui::CornerRadius::same(2), track_bg);
+
+        let thumb_x = usable_left + usable_w * frac;
+        let fill_col = if dimmed {
+            p.border_strong
+        } else {
+            p.accent_solid
+        };
+        if thumb_x > usable_left + 0.5 {
+            let filled_rect =
+                egui::Rect::from_min_max(track_rect.min, egui::pos2(thumb_x, track_rect.max.y));
+            ui.painter()
+                .rect_filled(filled_rect, egui::CornerRadius::same(2), fill_col);
+        }
+
+        let thumb_center = egui::pos2(thumb_x, center_y);
+        if resp.hovered() || resp.dragged() {
+            ui.painter()
+                .circle_filled(thumb_center, thumb_r + 3.0, fill_col.gamma_multiply(0.18));
+        }
+        if !p.dark {
+            ui.painter().circle_filled(
+                egui::pos2(thumb_center.x, thumb_center.y + 0.8),
+                thumb_r + 0.4,
+                egui::Color32::from_black_alpha(30),
+            );
+        }
+        let thumb_fill = if p.dark {
+            egui::Color32::from_rgb(0xF1, 0xF5, 0xF9)
+        } else {
+            egui::Color32::WHITE
+        };
+        let thumb_stroke = if dimmed {
+            egui::Stroke::new(1.5_f32, p.border_strong)
+        } else {
+            egui::Stroke::new(1.6_f32, fill_col)
+        };
+        ui.painter()
+            .circle(thumb_center, thumb_r, thumb_fill, thumb_stroke);
+    }
+
+    resp
+}
+
+/// High-contrast square checkbox (3px corner radius, strong visible border, vector checkmark).
+#[allow(dead_code)]
+pub fn custom_checkbox(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    label: &str,
+    p: Palette,
+) -> egui::Response {
+    let box_sz = 15.0_f32;
+    let gap = if label.is_empty() { 0.0 } else { 7.0 };
+    let font_id = egui::FontId::proportional(12.0);
+    let text_col = if *checked { p.text } else { p.text_secondary };
+    let galley = (!label.is_empty())
+        .then(|| ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, text_col)));
+    let label_w = galley.as_ref().map_or(0.0, |g| g.size().x.ceil());
+    let total_w = box_sz + gap + label_w;
+    let total_h = galley
+        .as_ref()
+        .map_or(box_sz, |g| g.size().y.ceil())
+        .max(22.0);
+
+    let (rect, mut resp) =
+        ui.allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let box_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.min.x, rect.center().y - box_sz * 0.5),
+            egui::vec2(box_sz, box_sz),
+        );
+        let (fill, stroke) = if *checked {
+            (p.accent_solid, egui::Stroke::NONE)
+        } else if resp.hovered() {
+            (p.surface_hover, egui::Stroke::new(1.4_f32, p.accent))
+        } else {
+            (p.surface, egui::Stroke::new(1.4_f32, p.border_strong))
+        };
+        ui.painter().rect(
+            box_rect,
+            egui::CornerRadius::same(3),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        if *checked {
+            let p0 = egui::pos2(box_rect.min.x + 3.4, box_rect.center().y + 0.3);
+            let p1 = egui::pos2(box_rect.min.x + 6.3, box_rect.max.y - 3.6);
+            let p2 = egui::pos2(box_rect.max.x - 3.2, box_rect.min.y + 4.0);
+            ui.painter().add(egui::Shape::line(
+                vec![p0, p1, p2],
+                egui::Stroke::new(1.8_f32, egui::Color32::WHITE),
+            ));
+        }
+        if let Some(g) = galley {
+            ui.painter().galley(
+                egui::pos2(box_rect.max.x + gap, rect.center().y - g.size().y * 0.5),
+                g,
+                text_col,
+            );
+        }
+    }
+    resp
+}
+
 /// Atomic single-line dot + text status badge.
 pub fn dot_badge(
     ui: &mut egui::Ui,
@@ -1236,14 +1472,15 @@ pub fn sidebar_icon_button_at(
                 painter.circle_filled(c, 2.2, effective_bg);
             }
             SidebarIconKind::Sun => {
-                // Symmetric 8-ray sun centered strictly on `c` (outer r = 6.5px)
-                painter.circle_stroke(c, 2.9, egui::Stroke::new(1.5_f32, fg));
+                // Distinct solid-core sun (r = 3.0px) with 8 clearly separated outer ray dots
+                // (2.0px gap between core and rays), unmistakably different from hollow SettingsGear.
+                painter.circle_filled(c, 3.0, fg);
                 for i in 0..8 {
                     let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
                     let (sin_a, cos_a) = angle.sin_cos();
-                    let p0 = egui::pos2(c.x + cos_a * 4.7, c.y + sin_a * 4.7);
+                    let p0 = egui::pos2(c.x + cos_a * 5.0, c.y + sin_a * 5.0);
                     let p1 = egui::pos2(c.x + cos_a * 6.5, c.y + sin_a * 6.5);
-                    painter.line_segment([p0, p1], egui::Stroke::new(1.4_f32, fg));
+                    painter.line_segment([p0, p1], egui::Stroke::new(1.6_f32, fg));
                 }
             }
             SidebarIconKind::Moon => {

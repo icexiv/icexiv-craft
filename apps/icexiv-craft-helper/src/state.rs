@@ -74,6 +74,99 @@ use crate::sim_sandbox::{
 };
 use crate::theme::Palette;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Game,
+    Model,
+    Advanced,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 4] = [Self::General, Self::Game, Self::Model, Self::Advanced];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::General => "常规与浮层",
+            Self::Game => "游戏与目录",
+            Self::Model => "模型与更新",
+            Self::Advanced => "记录与高级",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HistoryFilter {
+    #[default]
+    All,
+    FullQuality,
+    Broken,
+}
+
+impl HistoryFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::FullQuality, Self::Broken];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::FullQuality => "满品",
+            Self::Broken => "炸炉",
+        }
+    }
+
+    pub fn matches(self, row: &HistorySessionSummary) -> bool {
+        match self {
+            Self::All => true,
+            Self::FullQuality => {
+                row.outcome == HistoryOutcome::Completed && row.reached_full_quality()
+            }
+            Self::Broken => row.outcome == HistoryOutcome::Broken,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NoticeBanner {
+    pub text: String,
+    pub is_error: bool,
+    pub created_at: Instant,
+}
+
+impl NoticeBanner {
+    pub fn info(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: false,
+            created_at: Instant::now(),
+        }
+    }
+
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: true,
+            created_at: Instant::now(),
+        }
+    }
+}
+
+impl std::ops::Deref for NoticeBanner {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.text
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilePickTarget {
+    ConfigDir,
+    GameDir,
+    LocalModel,
+    ExportReplaySession(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NavPage {
     Live,
@@ -353,7 +446,7 @@ impl ActiveModelInfo {
 
     pub fn compact_badge(&self) -> String {
         if !self.loaded_in_memory || self.abi_version == 0 {
-            "Heuristic · 无权重".to_string()
+            "基础模式（未下模型）".to_string()
         } else {
             let short_ver = self
                 .id
@@ -361,9 +454,28 @@ impl ActiveModelInfo {
                 .or_else(|| self.id.strip_prefix("dev-craft-rl-"))
                 .or_else(|| self.id.strip_prefix("dev-"))
                 .unwrap_or(&self.version);
+            if short_ver.starts_with('v') {
+                format!("Craft RL {short_ver}")
+            } else {
+                format!("Craft RL · {short_ver}")
+            }
+        }
+    }
+
+    pub fn tech_summary(&self) -> String {
+        if !self.loaded_in_memory || self.abi_version == 0 {
+            "内置启发式求解器（未加载神经网络权重）".to_string()
+        } else {
             format!(
-                "RL-SH · {short_ver} ({}d/{}a)",
-                self.feature_dim, self.action_dim
+                "EXPV v{} · {}d/{}a/{}h · H={} · {}×ResBlock · {:.1} KB · 客户端上限 ABI v{}",
+                self.abi_version,
+                self.feature_dim,
+                self.action_dim,
+                self.value_heads,
+                self.hidden_dim,
+                self.num_res_blocks,
+                self.size_bytes as f64 / 1024.0,
+                APP_MAX_ABI
             )
         }
     }
@@ -459,6 +571,10 @@ pub enum NetEvent {
         version: String,
         result: Result<StagedUpdate, (bool, String)>,
     },
+    FilePicked {
+        target: FilePickTarget,
+        path: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -477,7 +593,10 @@ pub struct DatDiagnosticRow {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    #[allow(dead_code)]
     Navigate(NavPage),
+    NavigateToSettingsTab(SettingsTab),
+    SelectSettingsTab(SettingsTab),
     NavigateToFfxivPathsSettings,
     SelectLiveSession,
     ToggleThemeQuick,
@@ -509,6 +628,8 @@ pub enum Message {
     // Production job switcher & crafter stats manual override
     SelectJob(DoHJob),
     EnterManualStatsOverride,
+    ApplyManualStatsEdit,
+    CancelManualStatsEdit,
     ResetManualStatsOverride,
     UpdateStatCraftsmanship(String),
     UpdateStatControl(String),
@@ -525,6 +646,12 @@ pub enum Message {
     CancelClearChart,
     ClearChart,
     SelectReplaySession(String),
+    SetHistoryFilter(HistoryFilter),
+    LoadMoreHistory,
+    RequestDeleteReplaySession,
+    CancelDeleteReplaySession,
+    DeleteReplaySession(String),
+    ExportReplaySession(String),
     #[allow(dead_code)]
     RefreshHistoryList,
     // Models (in Settings)
@@ -533,6 +660,7 @@ pub enum Message {
     DownloadModel(String),
     CancelModelDownload,
     SetLocalImportPath(String),
+    BrowseLocalModel,
     ImportLocalModel,
     // Local API (in Settings)
     ToggleLocalApi(bool),
@@ -541,6 +669,8 @@ pub enum Message {
     SelectCharacter(String),
     SetConfigDirOverride(String),
     SetGameDirOverride(String),
+    BrowseConfigDir,
+    BrowseGameDir,
     ApplyDataPaths,
     ResetDataPathsToAuto,
     OpenDirectory(PathBuf),
@@ -582,6 +712,7 @@ struct PendingHistorySession {
 
 pub struct AppState {
     pub page: NavPage,
+    pub settings_tab: SettingsTab,
     pub config: AppConfig,
     pub config_path: PathBuf,
     pub identity: BuildIdentity,
@@ -613,6 +744,9 @@ pub struct AppState {
     pub running_game_process_path: Option<PathBuf>,
     pub scroll_to_ffxiv_paths: bool,
     // Character stats inputs & feedback
+    pub stats_editing: bool,
+    pub stats_validation_error: Option<String>,
+    pub stats_sync_flash_at: Option<(DoHJob, Instant)>,
     pub stats_level_input: String,
     pub stats_craft_input: String,
     pub stats_control_input: String,
@@ -626,13 +760,17 @@ pub struct AppState {
     pub chart_mode: ChartSourceMode,
     pub live_points: Vec<ChartPoint>,
     pub replay_points: Vec<ChartPoint>,
+    pub hovered_replay_step: Option<usize>,
     // Local SQLite history (`history.db`) & Replay cache
     pub history_db: Arc<HistoryDb>,
     pub history_stats: HistoryStorageStats,
     pub history_recent: Vec<HistorySessionSummary>,
+    pub history_filter: HistoryFilter,
+    pub history_display_limit: usize,
     pub selected_replay_id: Option<String>,
     pub selected_replay_summary: Option<HistorySessionSummary>,
     pub selected_replay_record: Option<HistorySessionRecord>,
+    pub confirm_delete_replay_at: Option<Instant>,
     pending_history_session: Option<PendingHistorySession>,
     pending_history_closed_streak: u8,
     active_history_session_id: Option<String>,
@@ -668,7 +806,7 @@ pub struct AppState {
     pub telemetry: TelemetryManager,
     pub telemetry_preview_expanded: bool,
     pub pending_terminal_events: Arc<Mutex<Vec<LiveCraftTerminalEvent>>>,
-    pub notice_banner: Option<String>,
+    pub notice_banner: Option<NoticeBanner>,
     // Async CDN + disk + memory FFXIV item icon cache
     pub icon_cache: ItemIconCache,
     // Strictly isolated mode (tests / --render-audit / --render-qa): never touches user XDG dirs
@@ -788,6 +926,10 @@ impl AppState {
 
         let mut state = Self {
             page: NavPage::Live,
+            settings_tab: SettingsTab::General,
+            stats_editing: false,
+            stats_validation_error: None,
+            stats_sync_flash_at: None,
             stats_level_input: eff_prof.level.to_string(),
             stats_craft_input: eff_prof.craftsmanship.to_string(),
             stats_control_input: eff_prof.control.to_string(),
@@ -837,12 +979,16 @@ impl AppState {
             chart_mode: ChartSourceMode::Live,
             live_points: Vec::new(),
             replay_points: Vec::new(),
+            hovered_replay_step: None,
             history_db,
             history_stats,
             history_recent,
+            history_filter: HistoryFilter::All,
+            history_display_limit: 30,
             selected_replay_id: None,
             selected_replay_summary: None,
             selected_replay_record: None,
+            confirm_delete_replay_at: None,
             pending_history_session: None,
             pending_history_closed_streak: 0,
             active_history_session_id: None,
@@ -872,7 +1018,8 @@ impl AppState {
             telemetry,
             telemetry_preview_expanded: false,
             pending_terminal_events,
-            notice_banner: updated_from.map(|v| format!("已从 v{v} 原子更新至当前版本")),
+            notice_banner: updated_from
+                .map(|v| NoticeBanner::info(format!("已从 v{v} 原子更新至当前版本"))),
             icon_cache: if isolated_mode {
                 ItemIconCache::with_dir(
                     crate::config::test_isolated_root_dir()
@@ -1200,30 +1347,70 @@ impl AppState {
         self.icon_cache.prefetch_blocking(&ids, timeout);
     }
 
-    /// Poll background worker updates, `_Exp` auto job/level switching, async network tasks,
-    /// and telemetry callbacks. Must be called from `eframe::App::update`.
-    pub fn poll_live_updates(&mut self, ctx: &egui::Context) {
-        self.poll_net_events(ctx);
+    pub fn set_notice(&mut self, text: impl Into<String>) {
+        self.notice_banner = Some(NoticeBanner::info(text));
+    }
 
-        // Expire 5-second inline confirmation timers cleanly
+    pub fn set_error_notice(&mut self, text: impl Into<String>) {
+        self.notice_banner = Some(NoticeBanner::error(text));
+    }
+
+    /// Expire transient UI timers (4s auto-dismiss for normal notices, 3s stats sync pulse,
+    /// 5s inline dangerous-action confirmations).
+    pub fn tick_ephemeral_timers(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
+        if let Some(ref banner) = self.notice_banner
+            && !banner.is_error
+        {
+            if now.saturating_duration_since(banner.created_at) >= Duration::from_secs(4) {
+                self.notice_banner = None;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+        if let Some((_, synced_at)) = self.stats_sync_flash_at {
+            if now.saturating_duration_since(synced_at) >= Duration::from_secs(3) {
+                self.stats_sync_flash_at = None;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
         if self
             .confirm_clear_history_at
-            .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(5))
+            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(5))
         {
             self.confirm_clear_history_at = None;
             ctx.request_repaint();
         }
         if self
             .confirm_clear_chart_at
-            .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(5))
+            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(5))
         {
             self.confirm_clear_chart_at = None;
             ctx.request_repaint();
         }
-        if self.confirm_clear_history_at.is_some() || self.confirm_clear_chart_at.is_some() {
+        if self
+            .confirm_delete_replay_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(5))
+        {
+            self.confirm_delete_replay_at = None;
+            ctx.request_repaint();
+        }
+        if self.confirm_clear_history_at.is_some()
+            || self.confirm_clear_chart_at.is_some()
+            || self.confirm_delete_replay_at.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+    }
+
+    /// Poll background worker updates, `_Exp` auto job/level switching, async network tasks,
+    /// and telemetry callbacks. Must be called from `eframe::App::update`.
+    pub fn poll_live_updates(&mut self, ctx: &egui::Context) {
+        self.poll_net_events(ctx);
+        self.tick_ephemeral_timers(ctx);
 
         if self.sim_mode {
             return;
@@ -1327,6 +1514,7 @@ impl AppState {
             res.control,
             res.max_cp,
         ));
+        self.stats_sync_flash_at = Some((job, Instant::now()));
 
         if !self.is_manual_stats_override() {
             if self.config.selected_job == job {
@@ -1475,8 +1663,8 @@ impl AppState {
             self.live.recommendations.clear();
             self.live.low_winrate_warning = None;
             self.live.window_status_text = format!(
-                "已连接 FF14（{}×{} · {:.1}ms）· 等待进入制作界面…",
-                payload.frame_size.0, payload.frame_size.1, payload.capture_ms
+                "已连接 FF14（{}×{}）· 准备就绪",
+                payload.frame_size.0, payload.frame_size.1
             );
             self.last_chart_step_key = None;
             self.sync_live_overlay_if_enabled();
@@ -1968,7 +2156,19 @@ impl AppState {
             .count();
         self.dat_mapped_skill_count = mapped_count;
 
-        let char_short = self.active_character_id.as_deref().unwrap_or("FFXIV_CHR");
+        let char_short = self
+            .active_character_id
+            .as_deref()
+            .map(|id| {
+                let idx = self
+                    .characters
+                    .iter()
+                    .position(|c| c.id == id)
+                    .map(|i| i + 1)
+                    .unwrap_or(1);
+                format!("角色 {idx} ({})", short_char_tail(id))
+            })
+            .unwrap_or_else(|| "角色档案".to_string());
         self.dat_status_summary = format!(
             "已加载 {char_short} · {} 已映射 {mapped_count} 技能 · {}×{}",
             job.full_name_cn(),
@@ -1994,12 +2194,12 @@ impl AppState {
                     slot,
                     ..
                 } => (
-                    format!("HB{}:{}", bar + 1, slot + 1),
+                    format!("栏{}-{}", bar + 1, slot + 1),
                     shortcut.to_string(),
                     "已绑定".to_string(),
                 ),
                 ActionDispatch::HotbarClick { bar, slot, .. } => (
-                    format!("HB{}:{}", bar + 1, slot + 1),
+                    format!("栏{}-{}", bar + 1, slot + 1),
                     "无键位".to_string(),
                     "仅热键栏".to_string(),
                 ),
@@ -2414,12 +2614,26 @@ impl AppState {
                     self.selected_replay_id = None;
                     self.selected_replay_summary = None;
                     self.selected_replay_record = None;
+                    self.hovered_replay_step = None;
+                    self.confirm_delete_replay_at = None;
                 } else if page == NavPage::Settings {
+                    self.refresh_history_cache();
+                }
+            }
+            Message::NavigateToSettingsTab(tab) => {
+                self.page = NavPage::Settings;
+                self.settings_tab = tab;
+                self.refresh_history_cache();
+            }
+            Message::SelectSettingsTab(tab) => {
+                self.settings_tab = tab;
+                if tab == SettingsTab::Advanced {
                     self.refresh_history_cache();
                 }
             }
             Message::NavigateToFfxivPathsSettings => {
                 self.page = NavPage::Settings;
+                self.settings_tab = SettingsTab::Game;
                 self.scroll_to_ffxiv_paths = true;
                 self.refresh_history_cache();
             }
@@ -2429,6 +2643,8 @@ impl AppState {
                 self.selected_replay_id = None;
                 self.selected_replay_summary = None;
                 self.selected_replay_record = None;
+                self.hovered_replay_step = None;
+                self.confirm_delete_replay_at = None;
             }
             Message::ToggleThemeQuick => {
                 self.config.theme_mode = if self.is_dark_effective() {
@@ -2577,6 +2793,8 @@ impl AppState {
             Message::SelectJob(job) => {
                 if self.config.selected_job != job {
                     self.config.selected_job = job;
+                    self.stats_editing = false;
+                    self.stats_validation_error = None;
                     self.sync_stats_inputs_from_profile();
                     let eff = self.effective_profile();
                     if !self.live.is_crafting {
@@ -2600,6 +2818,8 @@ impl AppState {
             }
             Message::EnterManualStatsOverride => {
                 let _ = self.ensure_manual_override_mut();
+                self.stats_editing = true;
+                self.stats_validation_error = None;
                 self.sync_stats_inputs_from_profile();
                 self.solver_rev = self.solver_rev.wrapping_add(1);
                 self.push_worker_config();
@@ -2608,9 +2828,51 @@ impl AppState {
                     self.sim_sync_config_and_resolve();
                 }
             }
+            Message::ApplyManualStatsEdit => {
+                let lv = self.stats_level_input.trim().parse::<u8>().ok();
+                let craft = self.stats_craft_input.trim().parse::<u16>().ok();
+                let ctrl = self.stats_control_input.trim().parse::<u16>().ok();
+                let cp = self.stats_cp_input.trim().parse::<u16>().ok();
+                match (lv, craft, ctrl, cp) {
+                    (Some(l), Some(cr), Some(co), Some(c))
+                        if (1..=100).contains(&l)
+                            && (100..=12000).contains(&cr)
+                            && (100..=12000).contains(&co)
+                            && (100..=2000).contains(&c) =>
+                    {
+                        let ov = self.ensure_manual_override_mut();
+                        ov.level = l;
+                        ov.craftsmanship = cr;
+                        ov.control = co;
+                        ov.cp = c;
+                        self.live.cp.max = u32::from(c);
+                        self.stats_editing = false;
+                        self.stats_validation_error = None;
+                        self.solver_rev = self.solver_rev.wrapping_add(1);
+                        self.push_worker_config();
+                        self.persist_config();
+                        if self.sim_mode {
+                            self.sim_sync_config_and_resolve();
+                        }
+                    }
+                    _ => {
+                        self.stats_validation_error = Some(
+                            "请输入合理数值：等级 1~100，作业/加工 100~12000，CP 100~2000"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            Message::CancelManualStatsEdit => {
+                self.stats_editing = false;
+                self.stats_validation_error = None;
+                self.sync_stats_inputs_from_profile();
+            }
             Message::ResetManualStatsOverride => {
                 let job = self.config.selected_job;
                 self.config.manual_stats_overrides.remove(&job);
+                self.stats_editing = false;
+                self.stats_validation_error = None;
                 self.sync_stats_inputs_from_profile();
                 let eff = self.effective_profile();
                 if !self.live.is_crafting {
@@ -2631,6 +2893,7 @@ impl AppState {
                 if let Ok(v) = s.trim().parse::<u8>()
                     && (1..=100).contains(&v)
                 {
+                    self.stats_validation_error = None;
                     self.ensure_manual_override_mut().level = v;
                     self.solver_rev = self.solver_rev.wrapping_add(1);
                     self.push_worker_config();
@@ -2638,13 +2901,16 @@ impl AppState {
                     if self.sim_mode {
                         self.sim_sync_config_and_resolve();
                     }
+                } else {
+                    self.stats_validation_error = Some("等级需在 1~100 之间".to_string());
                 }
             }
             Message::UpdateStatCraftsmanship(s) => {
                 self.stats_craft_input = s.clone();
                 if let Ok(v) = s.trim().parse::<u16>()
-                    && v >= 100
+                    && (100..=12000).contains(&v)
                 {
+                    self.stats_validation_error = None;
                     self.ensure_manual_override_mut().craftsmanship = v;
                     self.solver_rev = self.solver_rev.wrapping_add(1);
                     self.push_worker_config();
@@ -2652,13 +2918,16 @@ impl AppState {
                     if self.sim_mode {
                         self.sim_sync_config_and_resolve();
                     }
+                } else {
+                    self.stats_validation_error = Some("作业精度需在 100~12000 之间".to_string());
                 }
             }
             Message::UpdateStatControl(s) => {
                 self.stats_control_input = s.clone();
                 if let Ok(v) = s.trim().parse::<u16>()
-                    && v >= 100
+                    && (100..=12000).contains(&v)
                 {
+                    self.stats_validation_error = None;
                     self.ensure_manual_override_mut().control = v;
                     self.solver_rev = self.solver_rev.wrapping_add(1);
                     self.push_worker_config();
@@ -2666,13 +2935,16 @@ impl AppState {
                     if self.sim_mode {
                         self.sim_sync_config_and_resolve();
                     }
+                } else {
+                    self.stats_validation_error = Some("加工精度需在 100~12000 之间".to_string());
                 }
             }
             Message::UpdateStatMaxCp(s) => {
                 self.stats_cp_input = s.clone();
                 if let Ok(v) = s.trim().parse::<u16>()
-                    && v >= 100
+                    && (100..=2000).contains(&v)
                 {
+                    self.stats_validation_error = None;
                     self.ensure_manual_override_mut().cp = v;
                     self.live.cp.max = u32::from(v);
                     self.solver_rev = self.solver_rev.wrapping_add(1);
@@ -2681,6 +2953,8 @@ impl AppState {
                     if self.sim_mode {
                         self.sim_sync_config_and_resolve();
                     }
+                } else {
+                    self.stats_validation_error = Some("制作力 CP 需在 100~2000 之间".to_string());
                 }
             }
             Message::ToggleSpecialist(v) => {
@@ -2754,6 +3028,43 @@ impl AppState {
             Message::SelectReplaySession(id) => {
                 self.select_replay_session(&id);
             }
+            Message::SetHistoryFilter(filter) => {
+                self.history_filter = filter;
+            }
+            Message::LoadMoreHistory => {
+                self.history_display_limit = self.history_display_limit.saturating_add(30);
+                self.refresh_history_cache();
+            }
+            Message::RequestDeleteReplaySession => {
+                self.confirm_delete_replay_at = Some(Instant::now());
+            }
+            Message::CancelDeleteReplaySession => {
+                self.confirm_delete_replay_at = None;
+            }
+            Message::DeleteReplaySession(id) => {
+                self.confirm_delete_replay_at = None;
+                match self.history_db.delete_session(&id) {
+                    Ok(true) => {
+                        self.replay_points.clear();
+                        self.selected_replay_id = None;
+                        self.selected_replay_summary = None;
+                        self.selected_replay_record = None;
+                        self.hovered_replay_step = None;
+                        self.chart_mode = ChartSourceMode::Live;
+                        self.refresh_history_cache();
+                        self.set_notice("已删除该条制作记录");
+                    }
+                    Ok(false) => {
+                        self.set_error_notice("未找到要删除的记录");
+                    }
+                    Err(e) => {
+                        self.set_error_notice(format!("删除记录失败：{e}"));
+                    }
+                }
+            }
+            Message::ExportReplaySession(id) => {
+                self.spawn_file_picker(FilePickTarget::ExportReplaySession(id));
+            }
             Message::RefreshHistoryList => {
                 self.refresh_history_cache();
             }
@@ -2774,6 +3085,9 @@ impl AppState {
             }
             Message::SetLocalImportPath(s) => {
                 self.local_import_input = s;
+            }
+            Message::BrowseLocalModel => {
+                self.spawn_file_picker(FilePickTarget::LocalModel);
             }
             Message::ImportLocalModel => {
                 let path = PathBuf::from(self.local_import_input.trim());
@@ -2836,10 +3150,13 @@ impl AppState {
                     match self.load_dat_snapshot(&dir, &char_id) {
                         Ok(()) => {
                             self.persist_config();
-                            self.notice_banner = Some(format!("已切换角色配置：{char_id}"));
+                            self.set_notice(format!(
+                                "已切换角色配置：{}",
+                                short_char_tail(&char_id)
+                            ));
                         }
                         Err(e) => {
-                            self.notice_banner = Some(format!("加载角色配置失败: {e}"));
+                            self.set_error_notice(format!("加载角色配置失败: {e}"));
                         }
                     }
                 }
@@ -2849,6 +3166,12 @@ impl AppState {
             }
             Message::SetGameDirOverride(s) => {
                 self.game_dir_input = s;
+            }
+            Message::BrowseConfigDir => {
+                self.spawn_file_picker(FilePickTarget::ConfigDir);
+            }
+            Message::BrowseGameDir => {
+                self.spawn_file_picker(FilePickTarget::GameDir);
             }
             Message::ApplyDataPaths => {
                 self.config.ffxiv_config_dir_override = sanitize_path_input(&self.config_dir_input);
@@ -2868,15 +3191,17 @@ impl AppState {
                 match self.refresh_data_paths_and_load_dat() {
                     Ok(()) => {
                         self.persist_config();
-                        let char_id = self.active_character_id.as_deref().unwrap_or("FFXIV_CHR");
-                        self.notice_banner = Some(format!(
-                            "已加载角色配置 {char_id}（当前职业已映射 {} 个技能）",
+                        let char_id = self.active_character_id.as_deref().unwrap_or("角色档案");
+                        self.set_notice(format!(
+                            "已加载角色配置 {}（找到 {} 个角色，当前职业已映射 {} 个技能）",
+                            short_char_tail(char_id),
+                            self.characters.len(),
                             self.dat_mapped_skill_count
                         ));
                     }
                     Err(err) => {
                         self.persist_config();
-                        self.notice_banner = Some(format!("路径配置未生效：{err}"));
+                        self.set_error_notice(format!("路径配置未生效：{err}"));
                     }
                 }
             }
@@ -2888,21 +3213,22 @@ impl AppState {
                 match self.refresh_data_paths_and_load_dat() {
                     Ok(()) => {
                         self.persist_config();
-                        let char_id = self.active_character_id.as_deref().unwrap_or("FFXIV_CHR");
-                        self.notice_banner = Some(format!(
-                            "已恢复自动探测并加载角色配置 {char_id}（已映射 {} 个技能）",
+                        let char_id = self.active_character_id.as_deref().unwrap_or("角色档案");
+                        self.set_notice(format!(
+                            "已恢复自动探测并加载角色配置 {}（已映射 {} 个技能）",
+                            short_char_tail(char_id),
                             self.dat_mapped_skill_count
                         ));
                     }
                     Err(err) => {
                         self.persist_config();
-                        self.notice_banner = Some(format!("已恢复自动探测，但{err}"));
+                        self.set_error_notice(format!("已恢复自动探测，但{err}"));
                     }
                 }
             }
             Message::OpenDirectory(path) => {
                 if let Err(err) = self.open_directory_in_file_manager(&path) {
-                    self.notice_banner = Some(format!("打开目录失败：{err}"));
+                    self.set_error_notice(format!("打开目录失败：{err}"));
                 }
             }
             Message::SetUpdateChannel(ch) => {
@@ -2926,12 +3252,12 @@ impl AppState {
             }
             Message::RequestApplyStagedUpdate => {
                 if self.sim_mode {
-                    self.notice_banner = Some("沙盒模式不执行程序替换。".to_string());
+                    self.set_error_notice("沙盒模式不执行程序替换。");
                 } else if self.staged_update.is_some() {
                     self.confirm_apply_update = true;
                     self.apply_update_error = None;
                 } else {
-                    self.notice_banner = Some("未找到已下载就绪的更新包，请重新下载。".to_string());
+                    self.set_error_notice("未找到已下载就绪的更新包，请重新下载。");
                 }
             }
             Message::CancelApplyStagedUpdate => {
@@ -2991,16 +3317,17 @@ impl AppState {
                         self.selected_replay_id = None;
                         self.selected_replay_summary = None;
                         self.selected_replay_record = None;
+                        self.hovered_replay_step = None;
                         self.chart_mode = ChartSourceMode::Live;
                         self.refresh_history_cache();
-                        self.notice_banner = Some(if removed > 0 {
+                        self.set_notice(if removed > 0 {
                             format!("已清空 {removed} 炉本地制作记录")
                         } else {
                             "本地制作记录库已为空".to_string()
                         });
                     }
                     Err(e) => {
-                        self.notice_banner = Some(format!("清空历史记录失败: {e}"));
+                        self.set_error_notice(format!("清空历史记录失败: {e}"));
                     }
                 }
             }
@@ -3139,7 +3466,10 @@ impl AppState {
 
     pub fn refresh_history_cache(&mut self) {
         self.history_stats = self.history_db.storage_stats().unwrap_or_default();
-        self.history_recent = self.history_db.list_recent_sessions(30).unwrap_or_default();
+        self.history_recent = self
+            .history_db
+            .list_recent_sessions(self.history_display_limit.max(30))
+            .unwrap_or_default();
         if let Some(ref sel_id) = self.selected_replay_id {
             self.selected_replay_summary = self
                 .history_recent
@@ -3157,14 +3487,16 @@ impl AppState {
                 self.selected_replay_summary =
                     self.history_recent.iter().find(|s| s.id == rec.id).cloned();
                 self.selected_replay_record = Some(rec);
+                self.hovered_replay_step = None;
+                self.confirm_delete_replay_at = None;
                 self.chart_mode = ChartSourceMode::Replay;
                 self.page = NavPage::Live;
             }
             Ok(None) => {
-                self.notice_banner = Some("未找到该制作记录（可能已被裁剪或清空）".to_string());
+                self.set_error_notice("未找到该制作记录（可能已被裁剪或清空）");
             }
             Err(e) => {
-                self.notice_banner = Some(format!("加载历史复盘失败: {e}"));
+                self.set_error_notice(format!("加载历史复盘失败: {e}"));
             }
         }
     }
@@ -3801,11 +4133,76 @@ impl AppState {
             });
     }
 
+    /// Open a native cross-platform folder/file picker on a background thread (never blocks UI).
+    pub fn spawn_file_picker(&mut self, target: FilePickTarget) {
+        if self.isolated_mode || cfg!(test) {
+            return;
+        }
+        let tx = self.net_tx.clone();
+        let initial_dir = match &target {
+            FilePickTarget::ConfigDir => self
+                .config
+                .ffxiv_config_dir_override
+                .clone()
+                .or_else(|| self.detected_config_dirs.first().map(|d| d.path.clone())),
+            FilePickTarget::GameDir => self
+                .config
+                .ffxiv_game_dir_override
+                .clone()
+                .or_else(|| self.detected_game_dirs.first().map(|d| d.path.clone())),
+            FilePickTarget::LocalModel => self
+                .build_model_manager()
+                .ok()
+                .map(|m| m.models_dir().to_path_buf()),
+            FilePickTarget::ExportReplaySession(_) => dirs::document_dir().or_else(dirs::home_dir),
+        };
+        let _ = thread::Builder::new()
+            .name("icexiv-file-picker".to_string())
+            .spawn(move || {
+                let path = match &target {
+                    FilePickTarget::ConfigDir => {
+                        let mut dlg = rfd::FileDialog::new().set_title("选择 FF14 角色配置目录");
+                        if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+                            dlg = dlg.set_directory(dir);
+                        }
+                        dlg.pick_folder()
+                    }
+                    FilePickTarget::GameDir => {
+                        let mut dlg = rfd::FileDialog::new().set_title("选择 FF14 游戏安装目录");
+                        if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+                            dlg = dlg.set_directory(dir);
+                        }
+                        dlg.pick_folder()
+                    }
+                    FilePickTarget::LocalModel => {
+                        let mut dlg = rfd::FileDialog::new()
+                            .set_title("选择本地模型权重文件 (.bin)")
+                            .add_filter("模型权重文件", &["bin"]);
+                        if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+                            dlg = dlg.set_directory(dir);
+                        }
+                        dlg.pick_file()
+                    }
+                    FilePickTarget::ExportReplaySession(session_id) => {
+                        let mut dlg = rfd::FileDialog::new()
+                            .set_title("导出单炉制作记录 (JSON)")
+                            .set_file_name(format!("craft-{session_id}.json"))
+                            .add_filter("JSON 记录", &["json"]);
+                        if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+                            dlg = dlg.set_directory(dir);
+                        }
+                        dlg.save_file()
+                    }
+                };
+                let _ = tx.send(NetEvent::FilePicked { target, path });
+            });
+    }
+
     /// Execute the real `updater.apply_staged(&staged)` replacement and spawn the relaunch plan.
     pub fn execute_apply_staged_update(&mut self) {
         self.confirm_apply_update = false;
         if self.sim_mode {
-            self.notice_banner = Some("沙盒模式不执行程序替换。".to_string());
+            self.set_error_notice("沙盒模式不执行程序替换。");
             return;
         }
         let Some(staged) = self.staged_update.clone() else {
@@ -3824,7 +4221,7 @@ impl AppState {
         match updater.apply_staged(&staged) {
             Ok(plan) => {
                 if self.isolated_mode {
-                    self.notice_banner = Some(format!(
+                    self.set_notice(format!(
                         "更新替换已就绪（隔离模式跳过实际重启：{}）",
                         plan.executable.display()
                     ));
@@ -3836,7 +4233,7 @@ impl AppState {
                 {
                     Ok(_) => {
                         self.should_exit_for_update = true;
-                        self.notice_banner = Some("正在重启至新版本…".to_string());
+                        self.set_notice("正在重启至新版本…");
                     }
                     Err(e) => {
                         self.apply_update_error = Some((
@@ -4042,10 +4439,53 @@ impl AppState {
                             } else {
                                 self.updater_state = UpdaterUiState::Idle;
                             }
-                            self.notice_banner = Some("已取消更新包下载".to_string());
+                            self.set_notice("已取消更新包下载");
                         }
                         Err((false, e)) => {
                             self.updater_state = UpdaterUiState::Error(e);
+                        }
+                    }
+                }
+                NetEvent::FilePicked { target, path } => {
+                    let Some(picked) = path else {
+                        continue;
+                    };
+                    match target {
+                        FilePickTarget::ConfigDir => {
+                            self.config_dir_input = picked.display().to_string();
+                            self.update(Message::ApplyDataPaths);
+                        }
+                        FilePickTarget::GameDir => {
+                            self.game_dir_input = picked.display().to_string();
+                            self.update(Message::ApplyDataPaths);
+                        }
+                        FilePickTarget::LocalModel => {
+                            self.local_import_input = picked.display().to_string();
+                            self.update(Message::ImportLocalModel);
+                        }
+                        FilePickTarget::ExportReplaySession(session_id) => {
+                            match self.history_db.load_session(&session_id) {
+                                Ok(Some(rec)) => {
+                                    let export = rec.to_export_record();
+                                    match serde_json::to_string_pretty(&export)
+                                        .map_err(|e| e.to_string())
+                                        .and_then(|json| {
+                                            std::fs::write(&picked, json).map_err(|e| e.to_string())
+                                        }) {
+                                        Ok(()) => {
+                                            self.set_notice(format!(
+                                                "已导出记录至 {}",
+                                                picked.display()
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.set_error_notice(format!("导出失败：{e}"));
+                                        }
+                                    }
+                                }
+                                Ok(None) => self.set_error_notice("未找到该制作记录"),
+                                Err(e) => self.set_error_notice(format!("读取记录失败：{e}")),
+                            }
                         }
                     }
                 }
@@ -4416,7 +4856,7 @@ impl AppState {
                 RecommendationView {
                     action: ExpertAction::PreparatoryTouch,
                     name_cn: ExpertAction::PreparatoryTouch.name_cn().to_string(),
-                    keybind: Some("HB2:6".to_string()),
+                    keybind: Some("栏2-6".to_string()),
                     hotbar_slot_rect: None,
                     missing_from_hotbar: false,
                     reason_tag: "结实省耐 · 改革叠品".to_string(),
@@ -4539,12 +4979,12 @@ impl AppState {
         s.live.capture_ms = Some(10.8);
         s.live.is_crafting = false;
         s.live.recommendations.clear();
-        s.live.window_status_text =
-            "已连接 FF14（3366×1319 · 10.8ms）· 等待进入制作界面…".to_string();
+        s.live.window_status_text = "已连接 FF14（3366×1319）· 准备就绪".to_string();
         s.live_points.clear();
         s.config.chart_show_durability = false;
         s.config.chart_show_cp = false;
         s.active_model = audit_v1_model_info();
+        s.dat_mapped_skill_count = 34;
         s
     }
 
@@ -4583,6 +5023,86 @@ impl AppState {
         }
         s.telemetry_preview_expanded = false;
         s.page = NavPage::Settings;
+        s.settings_tab = SettingsTab::General;
+        // Always replace with neutral placeholder paths & characters so audit/QA screenshots
+        // never leak host paths or real character IDs on any developer machine.
+        {
+            let sample_root =
+                PathBuf::from(r"D:\最终幻想XIV\game\My Games\FINAL FANTASY XIV - A Realm Reborn");
+            s.dat_snapshot = None;
+            s.dat_load_error = None;
+            s.config.ffxiv_config_dir_override = None;
+            s.config.ffxiv_game_dir_override = None;
+            s.config_dir_input.clear();
+            s.game_dir_input.clear();
+            s.active_config_dir = Some(sample_root.clone());
+            s.detected_config_dirs = vec![LocatedPath {
+                path: sample_root.clone(),
+                source: LocationSource::StandardPath,
+            }];
+            s.detected_game_dirs = vec![LocatedPath {
+                path: PathBuf::from(r"D:\最终幻想XIV"),
+                source: LocationSource::StandardPath,
+            }];
+            s.characters = vec![
+                CharacterDir {
+                    id: "FFXIV_CHR0000000000021D92".to_string(),
+                    path: sample_root.join("FFXIV_CHR0000000000021D92"),
+                    modified: Some(
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_798_218_600),
+                    ),
+                },
+                CharacterDir {
+                    id: "FFXIV_CHR0000000000021D93".to_string(),
+                    path: sample_root.join("FFXIV_CHR0000000000021D93"),
+                    modified: Some(
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_797_850_000),
+                    ),
+                },
+            ];
+            s.active_character_id = Some("FFXIV_CHR0000000000021D92".to_string());
+            s.dat_mapped_skill_count = 34;
+            s.dat_status_summary =
+                "已加载 角色 1 (…21D92) · 裁衣匠 已映射 34 技能 · 1920×1080".to_string();
+            s.dat_diagnostics = vec![
+                DatDiagnosticRow {
+                    action_cn: "坚信".to_string(),
+                    hotbar: "栏1-1".to_string(),
+                    keybind: "1".to_string(),
+                    status: "已绑定".to_string(),
+                },
+                DatDiagnosticRow {
+                    action_cn: "崇敬".to_string(),
+                    hotbar: "栏1-2".to_string(),
+                    keybind: "2".to_string(),
+                    status: "已绑定".to_string(),
+                },
+                DatDiagnosticRow {
+                    action_cn: "改革".to_string(),
+                    hotbar: "栏1-3".to_string(),
+                    keybind: "3".to_string(),
+                    status: "已绑定".to_string(),
+                },
+                DatDiagnosticRow {
+                    action_cn: "掌握".to_string(),
+                    hotbar: "栏1-4".to_string(),
+                    keybind: "4".to_string(),
+                    status: "已绑定".to_string(),
+                },
+                DatDiagnosticRow {
+                    action_cn: "坯料加工".to_string(),
+                    hotbar: "栏2-6".to_string(),
+                    keybind: "无键位".to_string(),
+                    status: "仅热键栏".to_string(),
+                },
+                DatDiagnosticRow {
+                    action_cn: "比尔格的祝福".to_string(),
+                    hotbar: "栏1-8".to_string(),
+                    keybind: "Alt+4".to_string(),
+                    status: "已绑定".to_string(),
+                },
+            ];
+        }
 
         let mut manifest = s
             .model_manifest
@@ -4646,7 +5166,7 @@ impl AppState {
 
         s.updater_state = UpdaterUiState::Available {
             version: "0.2.0".to_string(),
-            notes: "1. 完整接通后台实机抓帧、.DAT 热重载与 RL-SH 在线求解\n2. 极简优雅双页界面，对齐游戏内进展/品质视觉结构".to_string(),
+            notes: "1. 完整接通后台抓帧、游戏角色档案热重载与智能决策求解\n2. 极简优雅双页界面，对齐游戏内进展/品质视觉结构".to_string(),
             filename: "icexiv-craft-helper-v0.2.0-linux-x86_64.tar.gz".to_string(),
             size_bytes: 14_620_000,
             source_label: "国内镜像 (cdn.icexiv.top)".to_string(),
@@ -4870,7 +5390,7 @@ fn resolve_action_keybind_and_rect(
             slot,
             projected_rect,
         }) => (
-            Some(format!("HB{}:{}", bar + 1, slot + 1)),
+            Some(format!("栏{}-{}", bar + 1, slot + 1)),
             Some(*projected_rect),
         ),
         _ => (None, None),
@@ -4880,7 +5400,7 @@ fn resolve_action_keybind_and_rect(
 fn audit_v1_model_info() -> ActiveModelInfo {
     ActiveModelInfo {
         id: "craft-rl-v1".to_string(),
-        display_name: "Craft RL v1 (H=192/3B · Gumbel SH-Det · 国服实机校准)".to_string(),
+        display_name: "Craft RL v1（国服实机校准推荐）".to_string(),
         version: "v1".to_string(),
         abi_version: 5,
         feature_dim: 64,
@@ -4908,7 +5428,7 @@ fn audit_sample_manifest() -> ModelManifest {
             ModelEntry {
                 id: "craft-rl-v1".to_string(),
                 version: "v1".to_string(),
-                display_name: "Craft RL v1 (H=192/3B · Gumbel SH-Det · 国服实机校准)".to_string(),
+                display_name: "Craft RL v1（国服实机校准推荐）".to_string(),
                 summary: "64d/35a/4h · 3x ResBlock · 国服 7.55 实机校准".to_string(),
                 released_at: "2026-12-25T14:30:00Z".to_string(),
                 abi_version: 5,
@@ -5197,6 +5717,33 @@ pub fn chart_points_from_history_session(rec: &HistorySessionRecord) -> Vec<Char
         upsert_chart_point(&mut pts, pt);
     }
     pts
+}
+
+/// Extract a readable short suffix (last 5 chars) from an `FFXIV_CHR...` directory ID.
+pub fn short_char_tail(id: &str) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    if chars.len() > 5 {
+        let tail: String = chars[chars.len() - 5..].iter().collect();
+        format!("…{tail}")
+    } else {
+        id.to_string()
+    }
+}
+
+/// Format a character profile chip label with 1-based index, short ID tail, and last active date.
+pub fn format_character_button_label(idx: usize, ch: &CharacterDir) -> String {
+    let tail = short_char_tail(&ch.id);
+    if let Some(secs) = ch
+        .modified
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+    {
+        let full_ts = format_history_timestamp(secs);
+        let date_only = full_ts.split(' ').next().unwrap_or(&full_ts);
+        format!("角色 {} ({tail}) · {date_only} 活跃", idx + 1)
+    } else {
+        format!("角色 {} ({tail})", idx + 1)
+    }
 }
 
 /// Format a Unix epoch timestamp (seconds) as a compact `MM-DD HH:MM` local-friendly (+08:00) string

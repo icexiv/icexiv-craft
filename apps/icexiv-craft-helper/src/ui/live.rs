@@ -5,12 +5,13 @@ use telemetry::HistoryOutcome;
 use crate::chart::{ChartSourceMode, draw_telemetry_chart};
 use crate::config::OverlayPresetMode;
 use crate::icon_cache::{draw_item_icon, resolve_recipe_icon_id};
-use crate::state::{AppState, Message, NavPage, format_history_timestamp};
+use crate::state::{AppState, Message, SettingsTab, format_history_timestamp};
 use crate::theme::{
-    Palette, alt_frame, card_frame, chip_button, condition_colors, condition_effect_cn,
-    condition_label_cn, danger_button, danger_frame, disabled_button, dot_badge, draw_kpi_block,
-    keycap_badge, metric_progress_bar, missing_hotbar_badge, pill_badge, primary_button,
-    secondary_button, segmented_toggle_2, segmented_toggle_2_ex, toggle_switch,
+    Palette, alt_frame, card_frame, chip_button, condition_colors, condition_dot_color,
+    condition_effect_cn, condition_label_cn, danger_button, danger_frame, danger_outline_button,
+    disabled_button, dot_badge, draw_kpi_block, flat_slider, keycap_badge, legend_toggle_chip,
+    metric_progress_bar, missing_hotbar_badge, pill_badge, primary_button, secondary_button,
+    segmented_toggle_2, segmented_toggle_2_ex, toggle_switch,
 };
 
 /// Locked equal height for the upper 2-column cards (left craft status + embedded crafter stats,
@@ -123,8 +124,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
     ui.add_space(12.0);
 
     // 4. Lower Main Area (Full Width): Pure-vector Telemetry Chart stretched cleanly
-    //    to fill the remaining vertical space (clean 2-tier layout with zero separate bottom bar).
-    let chart_h = (ui.available_height() - 62.0).clamp(240.0, 340.0);
+    //    to fill the remaining vertical space, reserving room for the orb-dot legend caption.
+    let chart_h = (ui.available_height() - 88.0).clamp(176.0, 310.0);
     telemetry_chart_card(ui, state, chart_h, p, actions);
 }
 
@@ -264,34 +265,36 @@ fn topbar_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                         )
                         .clicked()
                     {
-                        actions.push(Message::Navigate(NavPage::Settings));
+                        actions.push(Message::NavigateToSettingsTab(SettingsTab::Model));
                     }
 
                     let badge_text = state.active_model.compact_badge();
                     let badge_w = ui.fonts_mut(|f| {
                         f.layout_no_wrap(
                             badge_text.clone(),
-                            egui::FontId::monospace(11.5),
+                            egui::FontId::proportional(11.5),
                             p.accent_text,
                         )
                         .size()
                         .x
                     });
-                    let combo_w = (badge_w + 32.0).clamp(152.0, 232.0);
+                    let combo_w = (badge_w + 30.0).clamp(118.0, 178.0);
                     let model_options = state.local_compatible_models();
+                    let model_tip = state.active_model.tech_summary();
                     egui::ComboBox::from_id_salt("topbar_model_selector")
                         .width(combo_w)
-                        .selected_text(
-                            egui::RichText::new(&badge_text)
-                                .size(11.5)
-                                .monospace()
-                                .color(p.accent_text),
-                        )
+                        .selected_text(egui::RichText::new(&badge_text).size(11.5).color(
+                            if state.active_model.loaded_in_memory {
+                                p.accent_text
+                            } else {
+                                p.winrate
+                            },
+                        ))
                         .show_ui(ui, |ui| {
-                            ui.set_min_width(240.0);
+                            ui.set_min_width(220.0);
                             if model_options.is_empty() {
                                 ui.label(
-                                    egui::RichText::new("暂无本地已安装模型")
+                                    egui::RichText::new("尚未下载推荐模型（当前使用内置基础求解）")
                                         .size(11.5)
                                         .color(p.text_muted),
                                 );
@@ -306,10 +309,17 @@ fn topbar_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                                 }
                             }
                             ui.separator();
-                            if ui.selectable_label(false, "管理与下载模型…").clicked() {
-                                actions.push(Message::Navigate(NavPage::Settings));
+                            let manage_label = if state.active_model.loaded_in_memory {
+                                "管理与下载模型…"
+                            } else {
+                                "获取推荐模型…"
+                            };
+                            if ui.selectable_label(false, manage_label).clicked() {
+                                actions.push(Message::NavigateToSettingsTab(SettingsTab::Model));
                             }
-                        });
+                        })
+                        .response
+                        .on_hover_text(model_tip);
                 });
             });
         });
@@ -350,15 +360,21 @@ fn craft_status_left_card(
                             .wrap_mode(egui::TextWrapMode::Extend),
                         );
                         if state.dat_mapped_skill_count > 0 {
+                            let char_tip = state
+                                .active_character_id
+                                .as_deref()
+                                .map(|id| format!("已加载角色档案：{id}"))
+                                .unwrap_or_else(|| "已加载角色快捷栏与键位配置".to_string());
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     pill_badge(
                                         ui,
-                                        &format!(".DAT {} 技能就绪", state.dat_mapped_skill_count),
+                                        &format!("快捷栏已就绪 ({})", state.dat_mapped_skill_count),
                                         p.progress,
                                         p.progress_soft,
-                                    );
+                                    )
+                                    .on_hover_text(char_tip);
                                 },
                             );
                         }
@@ -573,10 +589,8 @@ fn decision_right_card(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     let telemetry = format!(
-                                        "{} · {:.1}ms · {} 次模拟",
-                                        state.live.engine_badge,
-                                        state.live.solve_elapsed_ms,
-                                        state.live.simulations
+                                        "{:.1}ms · {} 次模拟",
+                                        state.live.solve_elapsed_ms, state.live.simulations
                                     );
                                     ui.add(
                                         egui::Label::new(
@@ -586,7 +600,12 @@ fn decision_right_card(
                                                 .color(p.text_muted),
                                         )
                                         .wrap_mode(egui::TextWrapMode::Extend),
-                                    );
+                                    )
+                                    .on_hover_text(format!(
+                                        "求解引擎：{} · {}",
+                                        state.live.engine_badge,
+                                        state.active_model.tech_summary()
+                                    ));
                                 },
                             );
                         }
@@ -596,82 +615,98 @@ fn decision_right_card(
 
             ui.add_space(6.0);
 
-            // Row 2: Strategy bar (capability-gated, adaptive width for narrow 960px windows)
-            ui.allocate_ui_with_layout(
-                egui::vec2(inner_w, 24.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-                    if !caps.supports_step_penalty_slider() {
-                        pill_badge(
-                            ui,
-                            &format!("ABI v{}", state.active_model.abi_version),
-                            p.text_muted,
-                            p.surface_alt,
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new("当前模型不支持步数滑块")
-                                    .size(11.5)
-                                    .color(p.text_muted),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                        );
-                    } else {
-                        let effective_u = state.effective_speed_u();
-                        let rate_pct = state.current_lambda_pct_per_step();
-                        let stance = state.stance_label();
+            // Row 2: Strategy bar (capability-gated, flat custom slider with semantic direction labels)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                if !caps.supports_step_penalty_slider() {
+                    pill_badge(ui, "旧版模型", p.text_muted, p.surface_alt)
+                        .on_hover_text(state.active_model.tech_summary());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("当前模型不支持速度调节")
+                                .size(11.5)
+                                .color(p.text_muted),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                } else {
+                    let effective_u = state.effective_speed_u();
+                    let rate_pct = state.current_lambda_pct_per_step();
+                    let stance = state.stance_label();
 
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new("策略").size(12.0).color(p.text_muted),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                        );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("策略").size(12.0).color(p.text_muted),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    );
 
-                        let (auto_r, manual_r) = segmented_toggle_2(
-                            ui,
-                            "speed_mode_toggle",
-                            "自动",
-                            "手动",
-                            state.config.speed_auto,
-                            22.0,
-                            p,
-                        );
-                        if auto_r.clicked() {
-                            actions.push(Message::SetSpeedAuto(true));
-                        }
-                        if manual_r.clicked() {
-                            actions.push(Message::SetSpeedAuto(false));
-                        }
-
-                        pill_badge(ui, &stance, p.accent_text, p.accent_soft);
-
-                        let mut u_val = (effective_u * 50.0).round() / 50.0;
-                        ui.spacing_mut().slider_width = (inner_w - 255.0).clamp(64.0, 108.0);
-                        let slider_resp = ui.add(
-                            egui::Slider::new(&mut u_val, 0.0..=1.0)
-                                .step_by(0.02)
-                                .show_value(false),
-                        );
-                        if slider_resp.changed()
-                            && (slider_resp.dragged() || slider_resp.has_focus())
-                        {
-                            actions.push(Message::SetSpeedManualU(u_val));
-                        }
-
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!("{rate_pct:.2}%/步"))
-                                    .size(11.5)
-                                    .monospace()
-                                    .color(p.text_muted),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                        );
+                    let (auto_r, manual_r) = segmented_toggle_2(
+                        ui,
+                        "speed_mode_toggle",
+                        "自动",
+                        "手动",
+                        state.config.speed_auto,
+                        22.0,
+                        p,
+                    );
+                    if auto_r.clicked() {
+                        actions.push(Message::SetSpeedAuto(true));
                     }
-                },
-            );
+                    if manual_r.clicked() {
+                        actions.push(Message::SetSpeedAuto(false));
+                    }
+
+                    pill_badge(ui, &stance, p.accent_text, p.accent_soft);
+
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("求稳").size(10.5).color(p.text_muted),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+
+                    let mut u_val = (effective_u * 50.0).round() / 50.0;
+                    let slider_w = (inner_w - 310.0).clamp(62.0, 108.0);
+                    let slider_tip = if state.config.speed_auto {
+                        "当前由 AI 根据满品率自动调节；拖动滑块可切换为手动"
+                    } else {
+                        "向左更求稳、向右更省步"
+                    };
+                    let slider_resp = flat_slider(
+                        ui,
+                        "live_speed_slider",
+                        &mut u_val,
+                        0.0..=1.0,
+                        0.02,
+                        slider_w,
+                        state.config.speed_auto,
+                        p,
+                    )
+                    .on_hover_text(slider_tip);
+                    if slider_resp.changed() {
+                        actions.push(Message::SetSpeedManualU(u_val));
+                    }
+
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("省步").size(10.5).color(p.text_muted),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("步数权重 {rate_pct:.2}%"))
+                                .size(11.0)
+                                .monospace()
+                                .color(p.text_muted),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    )
+                    .on_hover_text("每多走 1 步愿意牺牲的满品率折算权重（越低越求稳，越高越省步）");
+                }
+            });
 
             ui.add_space(10.0);
 
@@ -688,18 +723,20 @@ fn decision_right_card(
                         ui.vertical_centered(|ui| {
                             ui.add_space(38.0);
                             ui.label(
-                                egui::RichText::new("结算中，等待新工次…")
+                                egui::RichText::new("技能结算中，等待下一工次…")
                                     .size(15.0)
                                     .strong()
                                     .color(p.winrate),
                             );
                             ui.add_space(4.0);
-                            let detail = state
-                                .live
-                                .settling_detail
-                                .as_deref()
-                                .unwrap_or("已暂停高亮推荐，避免施法动画期误按");
-                            ui.label(egui::RichText::new(detail).size(12.0).color(p.text_muted));
+                            let resp = ui.label(
+                                egui::RichText::new("已暂停高亮推荐，避免施法动画期误按")
+                                    .size(12.0)
+                                    .color(p.text_muted),
+                            );
+                            if let Some(ref raw_detail) = state.live.settling_detail {
+                                resp.on_hover_text(raw_detail);
+                            }
                         });
                     });
                 ui.add_space(6.0);
@@ -738,7 +775,10 @@ fn decision_right_card(
                                 .wrap_mode(egui::TextWrapMode::Extend),
                             );
                             if let Some(ref kb) = top1.keybind {
-                                keycap_badge(ui, kb, p, true);
+                                let kc = keycap_badge(ui, kb, p, true);
+                                if kb.starts_with('栏') {
+                                    kc.on_hover_text(format!("{kb}（未绑键盘快捷键，可点击施放）"));
+                                }
                             } else if top1.missing_from_hotbar {
                                 missing_hotbar_badge(ui, p, true);
                             }
@@ -967,7 +1007,7 @@ fn decision_right_card(
                         ui.set_min_size(egui::vec2((inner_w - 28.0).max(160.0), hero_inner_h));
                         ui.set_max_size(egui::vec2((inner_w - 28.0).max(160.0), hero_inner_h));
                         ui.vertical_centered(|ui| {
-                            ui.add_space(38.0);
+                            ui.add_space(32.0);
                             let headline = if state.live.window_connected {
                                 "等待进入制作界面…"
                             } else if state.live.monitoring {
@@ -987,6 +1027,14 @@ fn decision_right_card(
                                     .size(12.0)
                                     .color(p.text_muted),
                             );
+                            if state.live.window_connected {
+                                ui.add_space(3.0);
+                                ui.label(
+                                    egui::RichText::new("打开制作窗口即自动开始推荐")
+                                        .size(11.5)
+                                        .color(p.text_muted),
+                                );
+                            }
                         });
                     });
                 ui.add_space(6.0);
@@ -1107,8 +1155,8 @@ fn telemetry_chart_card(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new("进展 · 品质 · 胜率走势")
@@ -1118,16 +1166,6 @@ fn telemetry_chart_card(
                     )
                     .wrap_mode(egui::TextWrapMode::Extend),
                 );
-
-                let mut show_dur = state.config.chart_show_durability;
-                if ui.checkbox(&mut show_dur, "耐久%").changed() {
-                    actions.push(Message::ToggleChartDurability(show_dur));
-                }
-
-                let mut show_cp = state.config.chart_show_cp;
-                if ui.checkbox(&mut show_cp, "CP%").changed() {
-                    actions.push(Message::ToggleChartCp(show_cp));
-                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -1143,21 +1181,45 @@ fn telemetry_chart_card(
                     } else if secondary_button(ui, "清空", p).clicked() {
                         actions.push(Message::RequestClearChart);
                     }
-                    pill_badge(ui, "胜率", p.winrate, p.winrate_soft);
-                    pill_badge(ui, "品质", p.quality, p.quality_soft);
-                    pill_badge(ui, "进展", p.progress, p.progress_soft);
+
+                    // Unified 5-curve legend bar: 2 toggleable auxiliary chips + 3 primary color-dot capsules
+                    let show_cp = state.config.chart_show_cp;
+                    if legend_toggle_chip(ui, "CP%", p.chart_cp, show_cp, p)
+                        .on_hover_text("切换显示制作力 (CP%) 辅助曲线")
+                        .clicked()
+                    {
+                        actions.push(Message::ToggleChartCp(!show_cp));
+                    }
+                    let show_dur = state.config.chart_show_durability;
+                    if legend_toggle_chip(ui, "耐久%", p.chart_durability, show_dur, p)
+                        .on_hover_text("切换显示耐久 (%) 辅助曲线")
+                        .clicked()
+                    {
+                        actions.push(Message::ToggleChartDurability(!show_dur));
+                    }
+                    dot_badge(ui, "胜率", p.chart_winrate, p.winrate, p.winrate_soft);
+                    dot_badge(ui, "品质", p.quality, p.quality, p.quality_soft);
+                    dot_badge(ui, "进展", p.progress, p.progress, p.progress_soft);
                 });
             });
 
             ui.add_space(8.0);
 
-            draw_telemetry_chart(
+            let _ = draw_telemetry_chart(
                 ui,
                 &state.live_points,
                 state.config.chart_show_durability,
                 state.config.chart_show_cp,
                 chart_height,
+                None,
                 p,
+            );
+
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("胜率折线上的圆点颜色代表当步球色，悬停任意工次可查看详情")
+                    .size(11.0)
+                    .color(p.text_muted),
             );
         });
 }
@@ -1264,8 +1326,27 @@ fn history_replay_detail_view(
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if primary_button(ui, "返回当前实时", p).clicked() {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if secondary_button(ui, "返回当前实时", p)
+                        .on_hover_text("返回实时助手 (Esc)")
+                        .clicked()
+                    {
                         actions.push(Message::SelectLiveSession);
+                    }
+                    if let Some(ref sel_id) = state.selected_replay_id {
+                        if state.confirm_delete_replay_at.is_some() {
+                            if secondary_button(ui, "取消", p).clicked() {
+                                actions.push(Message::CancelDeleteReplaySession);
+                            }
+                            if danger_button(ui, "确认删除？", p).clicked() {
+                                actions.push(Message::DeleteReplaySession(sel_id.clone()));
+                            }
+                        } else if danger_outline_button(ui, "删除", p).clicked() {
+                            actions.push(Message::RequestDeleteReplaySession);
+                        }
+                        if secondary_button(ui, "导出 JSON", p).clicked() {
+                            actions.push(Message::ExportReplaySession(sel_id.clone()));
+                        }
                     }
                 });
             });
@@ -1327,34 +1408,35 @@ fn history_replay_detail_view(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(format!(
-                            "{} Lv.{} · 作业 {} · 加工 {} · CP {} · 模型 {} · 引擎 {}",
+                            "{} Lv.{} · 作业 {} · 加工 {} · CP {} · AI 模型 {}",
                             job_name,
                             rec.job_level,
                             rec.craftsmanship,
                             rec.control,
                             rec.cp,
                             rec.model_id,
-                            rec.engine
                         ))
                         .size(11.5)
                         .monospace()
                         .color(p.text_muted),
                     )
                     .truncate(),
-                );
+                )
+                .on_hover_text(format!("底层求解引擎：{}", rec.engine));
             }
         });
 
     ui.add_space(10.0);
 
-    // 2. Full-height clean replay trajectory chart card
+    // 2. Clean replay trajectory chart card with unified 5-curve legend bar & bidirectional table hover
+    let mut chart_hovered: Option<usize> = None;
     card_frame(p)
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new("复盘走势 · 进展 / 品质 / 胜率 / 球色轨迹")
@@ -1365,23 +1447,13 @@ fn history_replay_detail_view(
                     .wrap_mode(egui::TextWrapMode::Extend),
                 );
 
-                let mut show_dur = state.config.chart_show_durability;
-                if ui.checkbox(&mut show_dur, "耐久%").changed() {
-                    actions.push(Message::ToggleChartDurability(show_dur));
-                }
-
-                let mut show_cp = state.config.chart_show_cp;
-                if ui.checkbox(&mut show_cp, "CP%").changed() {
-                    actions.push(Message::ToggleChartCp(show_cp));
-                }
-
                 if let Some(ref rec) = record
                     && rec.total_steps >= 3
                     && state.replay_points.len() <= 2
                 {
                     pill_badge(
                         ui,
-                        &format!("稀疏采样 ({}/{}步)", state.replay_points.len(), rec.total_steps),
+                        &format!("仅记录首尾 ({}/{}步)", state.replay_points.len(), rec.total_steps),
                         p.winrate,
                         p.winrate_soft,
                     )
@@ -1392,30 +1464,248 @@ fn history_replay_detail_view(
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    pill_badge(ui, "胜率", p.winrate, p.winrate_soft);
-                    pill_badge(ui, "品质", p.quality, p.quality_soft);
-                    pill_badge(ui, "进展", p.progress, p.progress_soft);
+                    let show_cp = state.config.chart_show_cp;
+                    if legend_toggle_chip(ui, "CP%", p.chart_cp, show_cp, p)
+                        .on_hover_text("切换显示制作力 (CP%) 辅助曲线")
+                        .clicked()
+                    {
+                        actions.push(Message::ToggleChartCp(!show_cp));
+                    }
+                    let show_dur = state.config.chart_show_durability;
+                    if legend_toggle_chip(ui, "耐久%", p.chart_durability, show_dur, p)
+                        .on_hover_text("切换显示耐久 (%) 辅助曲线")
+                        .clicked()
+                    {
+                        actions.push(Message::ToggleChartDurability(!show_dur));
+                    }
+                    dot_badge(ui, "胜率", p.chart_winrate, p.winrate, p.winrate_soft);
+                    dot_badge(ui, "品质", p.quality, p.quality, p.quality_soft);
+                    dot_badge(ui, "进展", p.progress, p.progress, p.progress_soft);
                 });
             });
 
             ui.add_space(8.0);
 
-            draw_telemetry_chart(
+            chart_hovered = draw_telemetry_chart(
                 ui,
                 &state.replay_points,
                 state.config.chart_show_durability,
                 state.config.chart_show_cp,
-                340.0,
+                238.0,
+                state.hovered_replay_step,
                 p,
             );
 
-            ui.add_space(6.0);
+            ui.add_space(5.0);
             ui.label(
-                egui::RichText::new("悬停走势图任意工次可查看当步技能、球色机制效果与各项指标")
-                    .size(11.5)
+                egui::RichText::new("胜率折线上的圆点颜色代表当步球色 · 悬停折线或下方步骤明细表可双向联动高亮")
+                    .size(11.0)
                     .color(p.text_muted),
             );
         });
+
+    // 3. Compact Step Detail Timeline Table (P1-12)
+    let mut table_hovered: Option<usize> = None;
+    if let Some(ref rec) = record
+        && !rec.steps.is_empty()
+    {
+        ui.add_space(10.0);
+        card_frame(p)
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("步骤明细表")
+                                .size(13.5)
+                                .strong()
+                                .color(p.text),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!("共 {} 条记录点", rec.steps.len()))
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                });
+                ui.add_space(6.0);
+
+                let table_w = ui.available_width();
+                let mut prev_prog: u32 = 0;
+                let mut prev_qual: u32 = 0;
+                egui::Grid::new("replay_step_timeline_grid")
+                    .num_columns(7)
+                    .min_col_width(((table_w - 84.0) / 7.0).clamp(64.0, 126.0))
+                    .spacing([14.0, 5.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for hdr in [
+                            "工次",
+                            "球色",
+                            "释放技能",
+                            "进展",
+                            "品质",
+                            "耐久 / CP",
+                            "满品率",
+                        ] {
+                            ui.label(
+                                egui::RichText::new(hdr)
+                                    .size(11.0)
+                                    .strong()
+                                    .color(p.text_muted),
+                            );
+                        }
+                        ui.end_row();
+
+                        for (idx, step) in rec.steps.iter().enumerate() {
+                            let d_prog = step.progress as i64 - prev_prog as i64;
+                            let d_qual = step.quality as i64 - prev_qual as i64;
+                            prev_prog = step.progress;
+                            prev_qual = step.quality;
+
+                            let is_hl = state.hovered_replay_step == Some(idx)
+                                || chart_hovered == Some(idx);
+                            let row_col = if is_hl { p.accent_text } else { p.text };
+
+                            let step_resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("#{}", step.step))
+                                        .size(11.5)
+                                        .monospace()
+                                        .strong()
+                                        .color(row_col),
+                                )
+                                .sense(egui::Sense::hover()),
+                            );
+                            if step_resp.hovered() {
+                                table_hovered = Some(idx);
+                            }
+
+                            let cond_resp = ui
+                                .horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let (dot_r, _) = ui.allocate_exact_size(
+                                        egui::vec2(8.0, 8.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        dot_r.center(),
+                                        3.6,
+                                        condition_dot_color(step.condition),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(condition_label_cn(step.condition))
+                                            .size(11.5)
+                                            .color(row_col),
+                                    );
+                                })
+                                .response;
+                            if cond_resp.hovered() {
+                                table_hovered = Some(idx);
+                            }
+
+                            let action_name = step
+                                .inferred_action
+                                .or_else(|| step.top3.first().map(|a| a.action))
+                                .map(|a| a.name_cn())
+                                .unwrap_or("—");
+                            let act_resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(action_name)
+                                        .size(11.8)
+                                        .strong()
+                                        .color(row_col),
+                                )
+                                .sense(egui::Sense::hover()),
+                            );
+                            if act_resp.hovered() {
+                                table_hovered = Some(idx);
+                            }
+
+                            let prog_txt = if d_prog > 0 {
+                                format!("{} (+{d_prog})", step.progress)
+                            } else {
+                                format!("{}", step.progress)
+                            };
+                            let p_resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(prog_txt).size(11.2).monospace().color(
+                                        if d_prog > 0 {
+                                            p.progress
+                                        } else {
+                                            p.text_secondary
+                                        },
+                                    ),
+                                )
+                                .sense(egui::Sense::hover()),
+                            );
+                            if p_resp.hovered() {
+                                table_hovered = Some(idx);
+                            }
+
+                            let qual_txt = if d_qual > 0 {
+                                format!("{} (+{d_qual})", step.quality)
+                            } else {
+                                format!("{}", step.quality)
+                            };
+                            let q_resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(qual_txt).size(11.2).monospace().color(
+                                        if d_qual > 0 {
+                                            p.quality
+                                        } else {
+                                            p.text_secondary
+                                        },
+                                    ),
+                                )
+                                .sense(egui::Sense::hover()),
+                            );
+                            if q_resp.hovered() {
+                                table_hovered = Some(idx);
+                            }
+
+                            let res_resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "{}/{} · {}",
+                                        step.durability, rec.max_durability, step.cp
+                                    ))
+                                    .size(11.2)
+                                    .monospace()
+                                    .color(p.text_secondary),
+                                )
+                                .sense(egui::Sense::hover()),
+                            );
+                            if res_resp.hovered() {
+                                table_hovered = Some(idx);
+                            }
+
+                            let win_txt = step
+                                .effective_winrate()
+                                .map(|w| format!("{:.1}%", (w * 100.0).clamp(0.0, 100.0)))
+                                .unwrap_or_else(|| "—".to_string());
+                            let w_resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(win_txt)
+                                        .size(11.2)
+                                        .monospace()
+                                        .color(p.winrate),
+                                )
+                                .sense(egui::Sense::hover()),
+                            );
+                            if w_resp.hovered() {
+                                table_hovered = Some(idx);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                let _ = table_w;
+            });
+    }
+    state.hovered_replay_step = table_hovered.or(chart_hovered);
 }
 
 /// Compact crafter stats partition embedded cleanly at the bottom of `craft_status_left_card`.
@@ -1430,9 +1720,12 @@ fn crafter_stats_embedded_footer(
     let job = state.config.selected_job;
     let prof = state.effective_profile();
     let is_override = state.is_manual_stats_override();
+    let is_editing = state.stats_editing;
+    let is_synced = state.config.synced_jobs.contains(&job);
+    let sync_pulse = state.stats_sync_flash_at.is_some_and(|(j, _)| j == job);
 
     // Push footer cleanly to the bottom of UPPER_CARD_INNER_H without overflowing or overlapping
-    let est_footer_h = if is_override { 86.0 } else { 58.0 };
+    let est_footer_h = if is_editing { 96.0 } else { 64.0 };
     let used_h = (ui.cursor().min.y - card_start_y).max(0.0);
     let spacer = (UPPER_CARD_INNER_H - used_h - est_footer_h).max(10.0);
     ui.add_space(spacer);
@@ -1447,16 +1740,16 @@ fn crafter_stats_embedded_footer(
     );
     ui.add_space(7.0);
 
-    if !is_override {
-        // Top line of footer: Interactive 8-DoH-Job selector + Red-orb badge + Specialist toggle + 修正
+    if !is_editing {
+        // Top line of footer: Interactive 8-DoH-Job selector + Red-orb / Specialist toggles + 修正/恢复
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
             let mut selected_job = job;
             egui::ComboBox::from_id_salt("live_doh_job_selector")
-                .width(114.0)
+                .width(104.0)
                 .selected_text(
                     egui::RichText::new(format!("{} Lv.{}", job.full_name_cn(), prof.level))
-                        .size(12.5)
+                        .size(12.2)
                         .strong()
                         .color(p.text),
                 )
@@ -1469,12 +1762,22 @@ fn crafter_stats_embedded_footer(
                 actions.push(Message::SelectJob(selected_job));
             }
 
+            if is_override {
+                pill_badge(ui, "手动修正", p.winrate, p.winrate_soft);
+            }
+
             if state.is_splendorous_auto_detected() {
-                pill_badge(ui, "红球 1.75x (自动检出)", p.progress, p.progress_soft).on_hover_text(
+                pill_badge(ui, "1.75x 自动", p.progress, p.progress_soft).on_hover_text(
                     "已在高品质 (Good) 加工残差中自动检出辉煌/宇宙肝武主手 1.75 倍品质加成并参与求解",
                 );
-            } else if prof.splendorous_good_bonus {
-                pill_badge(ui, "红球 1.75x", p.quality, p.quality_soft);
+            } else {
+                let splendorous = prof.splendorous_good_bonus;
+                if toggle_switch(ui, "live_splendorous_toggle", splendorous, "1.75x 肝武", p)
+                    .on_hover_text("装备辉煌/宇宙肝武主手时开启（高品质球品质提升 1.75 倍）")
+                    .clicked()
+                {
+                    actions.push(Message::ToggleSplendorous(!splendorous));
+                }
             }
 
             let specialist = state.active_profile().is_specialist();
@@ -1488,7 +1791,19 @@ fn crafter_stats_embedded_footer(
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if chip_button(ui, "修正", p.surface, p.border, p.text_secondary, false)
+                if is_override {
+                    if chip_button(ui, "恢复自动", p.surface, p.border, p.text_secondary, false)
+                        .on_hover_text("清空当前职业手动修正，恢复后台自动同步三围")
+                        .clicked()
+                    {
+                        actions.push(Message::ResetManualStatsOverride);
+                    }
+                    if chip_button(ui, "编辑", p.surface, p.border, p.text_secondary, false)
+                        .clicked()
+                    {
+                        actions.push(Message::EnterManualStatsOverride);
+                    }
+                } else if chip_button(ui, "修正", p.surface, p.border, p.text_secondary, false)
                     .on_hover_text("开启当前职业的独立手动三围修正（不会覆盖后台自动同步记录）")
                     .clicked()
                 {
@@ -1499,13 +1814,13 @@ fn crafter_stats_embedded_footer(
 
         ui.add_space(4.0);
 
-        // Bottom line: numeric stats + optional subtle live capture latency
+        // Bottom line: numeric stats + sync status hint/pulse + optional subtle live capture latency
         let stats_tip = state
             .stats_sync_status
             .as_deref()
-            .unwrap_or("按 C 打开游戏角色页可自动同步当前职业三围");
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+            .unwrap_or("游戏中按 C 打开角色属性页可自动同步当前职业三围");
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(format!(
@@ -1519,6 +1834,19 @@ fn crafter_stats_embedded_footer(
                 .wrap_mode(egui::TextWrapMode::Extend),
             )
             .on_hover_text(stats_tip);
+
+            if sync_pulse {
+                pill_badge(ui, "✓ 已同步最新三围", p.progress, p.progress_soft);
+            } else if !is_synced && !is_override && !state.sim_mode {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("未同步 · 游戏中按 C 自动读取")
+                            .size(10.8)
+                            .color(p.winrate),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            }
 
             if state.live.is_crafting
                 && let Some(ms) = state.live.capture_ms
@@ -1543,7 +1871,7 @@ fn crafter_stats_embedded_footer(
             }
         });
     } else {
-        // Override mode (clean top-down order: header -> inputs -> hint)
+        // Inline editing mode: header + validated numeric fields + Enter/Esc actions
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
             ui.add(
@@ -1571,29 +1899,76 @@ fn crafter_stats_embedded_footer(
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 if chip_button(ui, "重置", p.surface, p.border, p.text_secondary, false)
                     .on_hover_text("清空手动修正，立即恢复后台自动同步三围")
                     .clicked()
                 {
                     actions.push(Message::ResetManualStatsOverride);
                 }
+                if chip_button(ui, "取消", p.surface, p.border, p.text_secondary, false)
+                    .on_hover_text("收起编辑 (Esc)")
+                    .clicked()
+                {
+                    actions.push(Message::CancelManualStatsEdit);
+                }
+                if chip_button(
+                    ui,
+                    "完成",
+                    p.accent_solid,
+                    p.accent_solid,
+                    egui::Color32::WHITE,
+                    false,
+                )
+                .on_hover_text("应用并收起 (Enter)")
+                .clicked()
+                {
+                    actions.push(Message::ApplyManualStatsEdit);
+                }
             });
         });
 
         ui.add_space(5.0);
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+        let lv_ok = state
+            .stats_level_input
+            .trim()
+            .parse::<u8>()
+            .is_ok_and(|v| (1..=100).contains(&v));
+        let craft_ok = state
+            .stats_craft_input
+            .trim()
+            .parse::<u16>()
+            .is_ok_and(|v| (100..=12000).contains(&v));
+        let ctrl_ok = state
+            .stats_control_input
+            .trim()
+            .parse::<u16>()
+            .is_ok_and(|v| (100..=12000).contains(&v));
+        let cp_ok = state
+            .stats_cp_input
+            .trim()
+            .parse::<u16>()
+            .is_ok_and(|v| (100..=2000).contains(&v));
+
+        let mut submit_enter = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
             ui.add(
                 egui::Label::new(egui::RichText::new("Lv").size(11.0).color(p.text_muted))
                     .wrap_mode(egui::TextWrapMode::Extend),
             );
             let mut lv = state.stats_level_input.clone();
-            if ui
-                .add(egui::TextEdit::singleline(&mut lv).desired_width(30.0))
-                .changed()
-            {
+            let lv_r = ui.add(
+                egui::TextEdit::singleline(&mut lv)
+                    .desired_width(30.0)
+                    .text_color(if lv_ok { p.text } else { p.danger }),
+            );
+            if lv_r.changed() {
                 actions.push(Message::UpdateStatLevel(lv));
+            }
+            if lv_r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit_enter = true;
             }
 
             ui.add(
@@ -1601,11 +1976,16 @@ fn crafter_stats_embedded_footer(
                     .wrap_mode(egui::TextWrapMode::Extend),
             );
             let mut craft = state.stats_craft_input.clone();
-            if ui
-                .add(egui::TextEdit::singleline(&mut craft).desired_width(46.0))
-                .changed()
-            {
+            let cr_r = ui.add(
+                egui::TextEdit::singleline(&mut craft)
+                    .desired_width(46.0)
+                    .text_color(if craft_ok { p.text } else { p.danger }),
+            );
+            if cr_r.changed() {
                 actions.push(Message::UpdateStatCraftsmanship(craft));
+            }
+            if cr_r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit_enter = true;
             }
 
             ui.add(
@@ -1613,11 +1993,16 @@ fn crafter_stats_embedded_footer(
                     .wrap_mode(egui::TextWrapMode::Extend),
             );
             let mut ctrl = state.stats_control_input.clone();
-            if ui
-                .add(egui::TextEdit::singleline(&mut ctrl).desired_width(46.0))
-                .changed()
-            {
+            let co_r = ui.add(
+                egui::TextEdit::singleline(&mut ctrl)
+                    .desired_width(46.0)
+                    .text_color(if ctrl_ok { p.text } else { p.danger }),
+            );
+            if co_r.changed() {
                 actions.push(Message::UpdateStatControl(ctrl));
+            }
+            if co_r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit_enter = true;
             }
 
             ui.add(
@@ -1625,27 +2010,38 @@ fn crafter_stats_embedded_footer(
                     .wrap_mode(egui::TextWrapMode::Extend),
             );
             let mut cp = state.stats_cp_input.clone();
-            if ui
-                .add(egui::TextEdit::singleline(&mut cp).desired_width(38.0))
-                .changed()
-            {
+            let cp_r = ui.add(
+                egui::TextEdit::singleline(&mut cp)
+                    .desired_width(38.0)
+                    .text_color(if cp_ok { p.text } else { p.danger }),
+            );
+            if cp_r.changed() {
                 actions.push(Message::UpdateStatMaxCp(cp));
             }
+            if cp_r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit_enter = true;
+            }
         });
+        if submit_enter {
+            actions.push(Message::ApplyManualStatsEdit);
+        }
 
         ui.add_space(4.0);
-
-        let auto_p = state.config.active_profile();
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(format!(
-                    "自动同步值：Lv.{} · 作业 {} / 加工 {} / CP {}（点重置可恢复）",
-                    auto_p.level, auto_p.craftsmanship, auto_p.control, auto_p.cp
-                ))
-                .size(10.5)
-                .color(p.text_muted),
-            )
-            .truncate(),
-        );
+        if let Some(ref err) = state.stats_validation_error {
+            ui.label(egui::RichText::new(err).size(10.8).color(p.danger));
+        } else {
+            let auto_p = state.config.active_profile();
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!(
+                        "自动同步值：Lv.{} · 作业 {} / 加工 {} / CP {}（点重置可恢复）",
+                        auto_p.level, auto_p.craftsmanship, auto_p.control, auto_p.cp
+                    ))
+                    .size(10.5)
+                    .color(p.text_muted),
+                )
+                .truncate(),
+            );
+        }
     }
 }

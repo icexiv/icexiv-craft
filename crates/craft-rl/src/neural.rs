@@ -1804,7 +1804,7 @@ impl MlpPolicyValueEvaluator {
                         probs[i] = lp.exp();
                     }
                 }
-                (probs, [out.u_mean, out.p_comp, out.p_full])
+                (probs, [out.u_mean.clamp(0.0, 1.0), out.p_comp, out.p_full])
             }
         }
     }
@@ -1835,7 +1835,7 @@ impl MlpPolicyValueEvaluator {
                 (
                     probs,
                     ValuePrediction {
-                        value: out.u_mean,
+                        value: out.u_mean.clamp(0.0, 1.0),
                         p_complete: out.p_comp,
                         p_full_quality: out.p_full,
                         expected_steps: Some(out.steps_mean.max(0.0)),

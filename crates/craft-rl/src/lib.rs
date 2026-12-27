@@ -52,8 +52,8 @@ pub use manifest::{
     release_tag_from_model_version, validate_model_release_tag, validate_model_version,
 };
 pub use model_v1::{
-    ICXV_MAX_STACK_BUF, IcxvModel, IcxvRootContext, ModelOutput, SIM_ACTION_COUNT,
-    decode_head_slice, decode_hl_gauss_uniform,
+    FastSearchOutput, ICXV_MAX_STACK_BUF, IcxvModel, IcxvRootContext, ModelOutput,
+    SIM_ACTION_COUNT, decode_head_slice, decode_hl_gauss_uniform,
 };
 pub use neural::{
     CONDITION_ORDER, DEFAULT_STEP_COST_U, EXPECTED_STEPS_SCALE, ExpvMetadata, LAMBDA_RATIO,

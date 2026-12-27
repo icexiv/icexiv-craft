@@ -260,7 +260,7 @@ def evaluate_reader(
             ).float()
             pol_top1.append(top1.cpu())
 
-        u_hat = model.hl_u.expected_value(out["u_logits"])
+        u_hat = model.hl_u.expected_value(out["u_logits"]).clamp(0.0, 1.0)
         s_hat = model.hl_steps.expected_value(out["steps_logits"])
         u_tgt = (
             mix_alpha * batch["v_mix"] + (1.0 - mix_alpha) * batch["z_mc"]

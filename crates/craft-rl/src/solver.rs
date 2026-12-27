@@ -3261,7 +3261,8 @@ impl ExpertOnlineSolver {
                 let objective_score = if st.visits > 0 {
                     if is_conditioned_v5 {
                         let q_steps = st.steps_sum / v;
-                        mean_val - f64::from(lambda_eff) * q_steps
+                        mean_val + f64::from(HARD_THRESHOLD_COMPLETION_EPS) * (st.completed_sum / v)
+                            - f64::from(lambda_eff) * q_steps
                     } else {
                         let q_undisc = st.undisc_sum / v;
                         let q_disc = st.value_sum / v;

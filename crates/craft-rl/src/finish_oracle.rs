@@ -561,16 +561,9 @@ impl ProgressFinishOracle {
         };
         let malleable_bonus = if step0_malleable {
             let step0_max_pot = p_std
-                .max(if state.steady_hand_left > 0 {
-                    p.p_rapid
-                } else {
-                    0
-                })
-                .max(if state.buffs.heart_and_soul_active {
-                    p.p_intensive
-                } else {
-                    0
-                }) as f32;
+                .max(if ssh_uses > 0 { p.p_rapid } else { 0 })
+                .max(if hs_count > 0 { p.p_intensive } else { 0 })
+                as f32;
             let mult = if mm_avail { ven_mult + 1.0 } else { ven_mult };
             0.5 * step0_max_pot * mult + 2.0
         } else {
@@ -1941,7 +1934,7 @@ thread_local! {
         RefCell::new(ProgressFinishOracle::new());
 }
 
-/// Run a closure with the thread-local bounded `ProgressFinishOracle` (0 ms cold start, ~192 KiB/thread).
+/// Run a closure with the thread-local bounded `ProgressFinishOracle` (0 ms cold start, ~128 KiB/thread).
 #[inline]
 pub fn with_tls_finish_oracle<R>(f: impl FnOnce(&mut ProgressFinishOracle) -> R) -> R {
     TLS_FINISH_ORACLE.with(|cell| {
@@ -2331,5 +2324,62 @@ mod tests {
         assert_eq!(k0.bp, 0);
         assert_eq!(k1.bp, 1);
         assert_eq!(std::mem::size_of::<FinishCacheEntry>(), 16);
+    }
+
+    #[test]
+    fn malleable_zero_step_heart_and_soul_intensive_never_false_rejects_in_1_step() {
+        // Regression test (paddlefish P1): steps_rem=1, ven>=1, Malleable, hs_available=true,
+        // dur=10 (Groundwork 360% halved to 180%, while 0-step HeartAndSoul + IntensiveSynthesis 400%
+        // achieves 400% * 1.5 (Ven) * 1.5 (Malleable) = 900% * bp = 2700 progress in 1 advancing step!).
+        let spec = make_spec(100, 2700, 60, 500, 300, true, 0);
+        let mut st = ExpertState::initial(&spec);
+        st.step = 10;
+        st.durability = 10;
+        st.cp = 50;
+        st.condition = CraftCondition::Malleable;
+        st.buffs.veneration = 2;
+        st.buffs.muscle_memory = 0;
+        st.buffs.trained_perfection_available = false;
+        st.buffs.heart_and_soul_active = false;
+        st.buffs.heart_and_soul_available = true;
+
+        // Verify actual 0-step HeartAndSoul + 1-step IntensiveSynthesis reaches >= 2700
+        let after_hs = ExpertSim::apply_step(
+            &st,
+            &spec,
+            ExpertAction::HeartAndSoul,
+            true,
+            CraftCondition::Malleable,
+        )
+        .expect("HeartAndSoul legal")
+        .next_state;
+        assert_eq!(after_hs.condition, CraftCondition::Malleable);
+        let after_int = ExpertSim::apply_step(
+            &after_hs,
+            &spec,
+            ExpertAction::IntensiveSynthesis,
+            true,
+            CraftCondition::Normal,
+        )
+        .expect("IntensiveSynthesis legal")
+        .next_state;
+        assert!(
+            after_int.progress >= spec.max_progress,
+            "actual HS+Intensive progress {} should finish {}",
+            after_int.progress,
+            spec.max_progress
+        );
+
+        let ub = ProgressFinishOracle::upper_bound_progress(&st, &spec, 1);
+        assert!(
+            ub >= after_int.progress,
+            "upper_bound_progress {ub} must be >= actual HS+Intensive progress {}",
+            after_int.progress
+        );
+        let mut oracle = ProgressFinishOracle::new_for_training();
+        assert!(
+            oracle.can_finish(&st, &spec, 1),
+            "oracle must NOT false-reject 1-step Malleable HS+Intensive finish"
+        );
     }
 }

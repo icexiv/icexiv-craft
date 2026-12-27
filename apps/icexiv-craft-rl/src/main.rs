@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use craft_session::recipe_db::RecipeDatabase;
 use icexiv_craft_rl::actor_v1::{
     ActorV1Config, ActorV1Oracle, ChancePuctConfig, run_actor_v1_self_play,
-    run_reanalyze_trajectories_with_c_scale, run_refresh_shard_values_only,
-    run_val_ood_v1_eval_with_c_scale,
+    run_reanalyze_trajectories_with_options, run_refresh_shard_values_only,
+    run_val_ood_v1_eval_with_options,
 };
 use icexiv_craft_rl::azshard::read_shard_file;
 use icexiv_craft_rl::bench_solvers::run_bench_solvers;
@@ -478,6 +478,11 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--batch-size" => {
+                cfg.batch_size = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--full-prob" => {
                 cfg.full_search_prob = next_val(args, &mut i, key)?
                     .parse()
@@ -555,6 +560,7 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
     }
 
     cfg.num_threads = cfg.num_threads.clamp(1, 64);
+    cfg.batch_size = cfg.batch_size.clamp(1, 8);
     let (oracle, oracle_desc) = ActorV1Oracle::load(
         weights_path.as_deref(),
         cold_start,
@@ -562,10 +568,13 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
         blocks,
         cfg.seed,
     )?;
-    println!("actor-v1 oracle: {oracle_desc}");
+    println!(
+        "actor-v1 oracle: {oracle_desc} | batch_size={}",
+        cfg.batch_size
+    );
 
     let (hdr, summary) = if let Some(tp) = reanalyze_traj.as_deref() {
-        run_reanalyze_trajectories_with_c_scale(
+        run_reanalyze_trajectories_with_options(
             &oracle,
             tp,
             &out_shard,
@@ -573,6 +582,7 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
             cfg.c_scale,
             cfg.num_threads,
             cfg.seed,
+            cfg.batch_size,
         )?
     } else if let Some(sp) = refresh_value_only.as_deref() {
         run_refresh_shard_values_only(&oracle, sp, &out_shard, cfg.num_threads)?
@@ -623,7 +633,8 @@ fn run_val_ood_v1_cmd(args: &[String]) -> Result<(), String> {
     let mut blocks = 3usize;
     let mut sims = 48u32;
     let mut c_scale = ChancePuctConfig::default().c_scale;
-    let mut num_threads = 24usize;
+    let mut num_threads = 28usize;
+    let mut batch_size = 8usize;
     let mut seed = 20261227u64;
     let mut out_json: Option<PathBuf> = None;
 
@@ -662,6 +673,11 @@ fn run_val_ood_v1_cmd(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--batch-size" => {
+                batch_size = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--seed" => {
                 seed = next_val(args, &mut i, key)?
                     .parse()
@@ -674,12 +690,13 @@ fn run_val_ood_v1_cmd(args: &[String]) -> Result<(), String> {
     }
 
     num_threads = num_threads.clamp(1, 64);
+    batch_size = batch_size.clamp(1, 8);
     let (oracle, oracle_desc) =
         ActorV1Oracle::load(weights_path.as_deref(), cold_start, hidden, blocks, seed)?;
     println!(
-        "val-ood-v1 oracle: {oracle_desc} | sims/step={sims} | c_scale={c_scale:.3} | threads={num_threads}"
+        "val-ood-v1 oracle: {oracle_desc} | sims/step={sims} | c_scale={c_scale:.3} | threads={num_threads} | batch_size={batch_size}"
     );
-    let report = run_val_ood_v1_eval_with_c_scale(&oracle, sims, c_scale, num_threads);
+    let report = run_val_ood_v1_eval_with_options(&oracle, sims, c_scale, num_threads, batch_size);
     print!("{}", report.format_table());
 
     if let Some(jp) = out_json {

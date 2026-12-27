@@ -3,33 +3,32 @@
 
 Chains the complete zero-leakage closed loop end-to-end with resumable state:
   - Phase 1 — Stable Plateau (`R00 .. R{S-1}`, e.g. 20 rounds for `full`):
-      * Round 0 (Cold Start): 24T Rust `actor-v1 --cold-start` (Playout Cap 25% full / 75% fast,
-        `c_scale=0.20`, anti-suicide `completion_floor=0.025`, mid/endgame greedy execution)
-        -> GPU Muon (`wd=1e-2`) + AdamW WSD training (`max(epochs_per_round, 4)` epochs,
-        explicit warmup, SWA disabled, export strictly `online_ema`)
+      * Round 0 (Cold Start): 28T Rust `actor-v1 --cold-start` (Playout Cap 25% full / 75% fast,
+        `c_scale=0.20`, zero-bias `comp_sum` anti-suicide tree ordering, mid/endgame greedy)
+        -> GPU Muon (`wd=2e-2`) + AdamW (`value_head wd=1e-2`, `stem/policy wd=3e-3`) WSD training
+        (`r0_epochs=6`, explicit warmup, SWA disabled, export strictly `online_ema`)
         -> 480-ep 8-bucket `val-ood-v1` (Pure-RL `sims=0` + Search `sims=64`)
-      * Round 1..S-1: Iterative self-play (`--weights <prev_ema_fp16.icxv>`) + Reanalyze on
-        recent round(s) + sliding replay window (latest K rounds, `0.7^age` recency decay,
-        `latest_policy_share=0.45`) -> `epochs_per_round=2` (eliminating multi-epoch overfitting)
+      * Round 1..S-1: Iterative self-play (`--weights <prev_ema_fp16.icxv>`) + Reanalyze
+        (`192`-sim) + sliding replay window (latest K rounds, `0.7^age` recency decay,
+        `latest_policy_share=0.45`) -> `early_epochs=3` (R01..R10) then `epochs_per_round=2`
         -> safe automatic pruning of expired out-of-window shards/trajectories.
       * Selects the **best Stable checkpoint** by composite `val-ood-v1` Pure + Search score
         (rather than blindly taking the final round) to enter Online Cooldown.
   - Phase 2 — Online WSD Cooldown (`R{S} .. R{S+C-1}`, e.g. 4 rounds for `full`, total 24 rounds):
-      * Runs `C` rounds with **fresh online self-play + Reanalyze data** while linearly decaying
-        LR from `1.0 -> 0.02` across exact per-round linear segments (`2` epochs/round).
-      * Accumulates cross-round `TailSWA` across all `C` cooldown rounds (`reset_swa=True` on
-        first cooldown round, kept across subsequent cooldown rounds).
-      * Evaluates BOTH the final annealed end-point (`cooldown_end`, `online_ema`) and the
-        cross-round `TailSWA` (`cooldown_swa`) on 480-ep `val-ood-v1`, selecting the winner by
-        validation gating.
+      * Runs `C` rounds with **fresh online self-play + Reanalyze data** while monotonically
+        decaying LR from `1.0 -> 0.02` across all `C` rounds (`2` epochs/round, `reset_swa=True`
+        on first cooldown round and `False` thereafter to accumulate cross-round `TailSWA`).
+      * Evaluates `best_stable`, `cooldown_end` (`online_ema`), and `cooldown_swa` on 480-ep
+        `val-ood-v1`, selecting the winner by 3-way validation gating.
   - Phase 3 — Frozen-Backbone On-Policy Value Head Calibration (optional, `calib_episodes > 0`):
-      * Runs 24T Rust `actor-v1 --on-policy-calib` (80% `sims=0` / 20% `sims=16`, zero noise,
-        unbiased weights) to collect `calib_episodes` (default `12,000` for `full`).
+      * Runs 28T Rust `actor-v1 --on-policy-calib` (80% `sims=0` / 20% `sims=16`, zero noise,
+        zero tree shaping, unbiased weights) to collect `calib_episodes` (default `12,000` for `full`).
       * Freezes `stem/film/blocks/head_ln/policy_head` (`--freeze-backbone-value-only`),
-        calibrating ONLY `value_head` with `AdamW lr=5e-4` on pure `z_mc` (`mix_alpha=0.0`,
-        `4` epochs).
-      * Evaluates calibrated model on 480-ep `val-ood-v1` and gate-selects between pre-calib
-        and post-calib, exporting verified final `model_v1_fp32.icxv` and `model_v1_fp16.icxv`.
+        calibrating ONLY `value_head` with fresh `AdamW lr=5e-4, wd=1e-3` decaying `1.0 -> 0.05`
+        over `4` epochs on pure `z_mc` (`mix_alpha=0.0`, full `w_u/w_s/w_aux`).
+      * Evaluates calibrated model on 480-ep `val-ood-v1` and gate-selects with non-regression
+        checks on score, `U_MAE`, `E_STEPS MAE`, and `Aux BCE`, exporting verified final
+        `model_v1_fp32.icxv` and `model_v1_fp16.icxv`.
 
 All artifacts (shards, trajectories, checkpoints, ICXV weights, JSON metrics) are
 written strictly under `--run-dir` (default: `/tmp/icexiv_m4_run`).

@@ -25,12 +25,13 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use craft_rl::{
-    ICXV_MAGIC, IcxvModel, IcxvRootContext, SIM_ACTION_COUNT, StaticFeatureContextV1,
-    UNLIMITED_FINISH_HORIZON, compute_completed_q_and_policy, encode_icxv_features_v1_state,
-    is_low_margin_for_finish, with_tls_finish_oracle,
+    FastSearchOutput, ICXV_MAGIC, IcxvModel, IcxvRootContext, ProgressFinishOracle,
+    SIM_ACTION_COUNT, StaticFeatureContextV1, UNLIMITED_FINISH_HORIZON,
+    compute_completed_q_and_policy, encode_icxv_features_v1_state, is_low_margin_for_finish,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -190,14 +191,21 @@ pub trait PolicyValueOracle: Send + Sync {
         mask[..lim].fill(true);
         mask
     }
+
+    /// Returns the underlying `IcxvModel` when backed by `ICXV abi=1`, enabling the lossless
+    /// `B=8` packed cross-episode multi-root FiLM lockstep engine.
+    fn icxv_model(&self) -> Option<&IcxvModel> {
+        None
+    }
 }
 
 /// Native `ICXV abi=1` oracle backed by `craft_rl::IcxvModel` + M2 `features_v1`.
 ///
 /// Supports both FP32 and FP16 `.icxv`/`.bin` checkpoints, full 38-action mapping via dynamic
-/// `ACTION_TABLE`, Root-Folded Bounded FiLM (once per search root, 0 leaf FiLM FLOPs), and
-/// dual 16-bin HL-Gauss + auxiliary head decoding (`u_mean`, `u_std`, `steps_mean`, `p_comp`,
-/// `p_full`, `q_ratio`, `p_tiers`).
+/// `ACTION_TABLE`, Root-Folded Bounded FiLM (once per episode, 0 leaf FiLM FLOPs), shared
+/// read-only packed `B=8` weights (desktop `ExpertOnlineSolver` never calls
+/// `prepare_packed_weights()` so it stays 0 extra bytes), and dual 16-bin HL-Gauss + auxiliary
+/// head decoding (`u_mean`, `u_std`, `steps_mean`, `p_comp`, `p_full`, `q_ratio`, `p_tiers`).
 #[derive(Debug, Clone)]
 pub struct IcxvPolicyValueOracle {
     model: IcxvModel,
@@ -207,6 +215,9 @@ pub struct IcxvPolicyValueOracle {
 
 impl IcxvPolicyValueOracle {
     pub fn new(model: IcxvModel) -> Self {
+        // Materialize shared read-only packed `[out_tiles][padded_in_dim][16]` weights once
+        // for all Rayon worker threads.
+        model.prepare_packed_weights();
         let mut supported_mask = [false; NUM_ACTIONS];
         let mut mapped_action_count = 0usize;
         for (i, slot) in model.sim_to_model().iter().enumerate().take(NUM_ACTIONS) {
@@ -376,6 +387,10 @@ impl PolicyValueOracle for IcxvPolicyValueOracle {
 
     fn supported_action_mask(&self) -> [bool; NUM_ACTIONS] {
         self.supported_mask
+    }
+
+    fn icxv_model(&self) -> Option<&IcxvModel> {
+        Some(&self.model)
     }
 }
 
@@ -670,6 +685,13 @@ impl PolicyValueOracle for ActorV1Oracle {
             Self::UniformColdStart(o) => o.supported_action_mask(),
         }
     }
+
+    fn icxv_model(&self) -> Option<&IcxvModel> {
+        match self {
+            Self::Icxv(o) => o.icxv_model(),
+            Self::Expv(_) | Self::UniformColdStart(_) => None,
+        }
+    }
 }
 
 /// Adapter wrapping an existing `EXPV v5` [`ResMlp`] checkpoint (or cold-start random `ResMlp`)
@@ -910,6 +932,345 @@ impl ChancePuctArena {
 
 thread_local! {
     static TLS_CHANCE_ARENA: RefCell<ChancePuctArena> = RefCell::new(ChancePuctArena::new());
+    static TLS_TRAINING_FINISH_ORACLE: RefCell<ProgressFinishOracle> =
+        RefCell::new(ProgressFinishOracle::new_for_training());
+}
+
+#[inline]
+fn with_training_finish_oracle<R>(f: impl FnOnce(&mut ProgressFinishOracle) -> R) -> R {
+    TLS_TRAINING_FINISH_ORACLE.with(|cell| {
+        if let Ok(mut oracle) = cell.try_borrow_mut() {
+            f(&mut oracle)
+        } else {
+            let mut local = ProgressFinishOracle::new_for_training();
+            f(&mut local)
+        }
+    })
+}
+
+#[inline]
+fn mask_bool_to_u64(mask: &[bool; NUM_ACTIONS]) -> u64 {
+    let mut bits = 0u64;
+    for (i, &m) in mask.iter().enumerate() {
+        if m {
+            bits |= 1u64 << i;
+        }
+    }
+    bits
+}
+
+#[inline]
+fn filter_search_actions(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    legal: &[ExpertAction; NUM_ACTIONS],
+    legal_len: usize,
+    base_mask: [bool; NUM_ACTIONS],
+    safe_mask_override: Option<&[bool; NUM_ACTIONS]>,
+) -> ([ExpertAction; NUM_ACTIONS], usize, [bool; NUM_ACTIONS]) {
+    let mut filtered_actions = [ExpertAction::BasicSynthesis; NUM_ACTIONS];
+    let mut filtered_len = 0usize;
+    let mut mask = base_mask;
+    if let Some(safe) = safe_mask_override {
+        let mut masked = [false; NUM_ACTIONS];
+        for &act in &legal[..legal_len] {
+            if is_dominated_search_action(state, spec, act) {
+                continue;
+            }
+            let ai = action_index(act);
+            if safe[ai] {
+                masked[ai] = true;
+                filtered_actions[filtered_len] = act;
+                filtered_len += 1;
+            }
+        }
+        if filtered_len > 0 {
+            mask = masked;
+        } else {
+            let mut masked_no_dom = [false; NUM_ACTIONS];
+            for &act in &legal[..legal_len] {
+                if !is_dominated_search_action(state, spec, act) {
+                    let ai = action_index(act);
+                    masked_no_dom[ai] = true;
+                    filtered_actions[filtered_len] = act;
+                    filtered_len += 1;
+                }
+            }
+            if filtered_len > 0 {
+                mask = masked_no_dom;
+            } else {
+                filtered_actions[..legal_len].copy_from_slice(&legal[..legal_len]);
+                filtered_len = legal_len;
+            }
+        }
+    } else {
+        let mut masked_no_dom = [false; NUM_ACTIONS];
+        for &act in &legal[..legal_len] {
+            if !is_dominated_search_action(state, spec, act) {
+                let ai = action_index(act);
+                masked_no_dom[ai] = true;
+                filtered_actions[filtered_len] = act;
+                filtered_len += 1;
+            }
+        }
+        if filtered_len > 0 {
+            mask = masked_no_dom;
+        } else {
+            filtered_actions[..legal_len].copy_from_slice(&legal[..legal_len]);
+            filtered_len = legal_len;
+        }
+    }
+    (filtered_actions, filtered_len, mask)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn push_decision_node_from_eval(
+    state: ExpertState,
+    filtered_actions: &[ExpertAction; NUM_ACTIONS],
+    filtered_len: usize,
+    mask: &[bool; NUM_ACTIONS],
+    policy_logits: &[f32; ACT_DIM],
+    u_raw: f32,
+    p_comp: f32,
+    expected_steps: f32,
+    max_actions: usize,
+    prior_temp: f32,
+    arena: &mut ChancePuctArena,
+) -> usize {
+    let mut logits = [f32::NEG_INFINITY; NUM_ACTIONS];
+    let inv_t = if (prior_temp - 1.0).abs() > 1e-4 && prior_temp > 0.05 {
+        1.0 / prior_temp
+    } else {
+        1.0
+    };
+    for i in 0..NUM_ACTIONS {
+        if mask[i] {
+            logits[i] = policy_logits[i] * inv_t;
+        }
+    }
+    let (probs, log_probs) = masked_log_softmax(&logits, mask);
+
+    let edge_start = arena.edges.len() as u32;
+    let edge_len = if filtered_len > max_actions {
+        let mut ranked = [(ExpertAction::BasicSynthesis, 0.0f32, f32::NEG_INFINITY); NUM_ACTIONS];
+        for i in 0..filtered_len {
+            let act = filtered_actions[i];
+            let ai = action_index(act);
+            ranked[i] = (act, probs[ai], log_probs[ai]);
+        }
+        ranked[..filtered_len].sort_by(|a, b| b.1.total_cmp(&a.1));
+        let keep = max_actions;
+        let mut sum_p = 0.0f32;
+        for &(_, p, _) in &ranked[..keep] {
+            sum_p += p;
+        }
+        let (inv_sum, log_norm) = if sum_p > 1e-6 {
+            (1.0 / sum_p, sum_p.ln())
+        } else {
+            (1.0, 0.0)
+        };
+        for &(act, p, lp) in &ranked[..keep] {
+            arena.edges.push(ChanceActionEdge {
+                action: act,
+                prior: p * inv_sum,
+                log_prob: lp - log_norm,
+                visits: 0,
+                u_sum: 0.0,
+                comp_sum: 0.0,
+                steps_sum: 0.0,
+                branch_start: 0,
+                branch_len: 0,
+            });
+        }
+        keep
+    } else {
+        for &act in &filtered_actions[..filtered_len] {
+            let ai = action_index(act);
+            arena.edges.push(ChanceActionEdge {
+                action: act,
+                prior: probs[ai],
+                log_prob: log_probs[ai],
+                visits: 0,
+                u_sum: 0.0,
+                comp_sum: 0.0,
+                steps_sum: 0.0,
+                branch_start: 0,
+                branch_len: 0,
+            });
+        }
+        filtered_len
+    };
+
+    let idx = arena.nodes.len();
+    arena.nodes.push(ChanceDecisionNode {
+        state,
+        visits: 0,
+        u_sum: 0.0,
+        comp_sum: 0.0,
+        steps_sum: 0.0,
+        nn_u: u_raw,
+        nn_comp: p_comp,
+        nn_steps: expected_steps,
+        edge_start,
+        edge_len: edge_len as u8,
+    });
+    idx
+}
+
+#[inline]
+fn backup_search_path(
+    arena: &mut ChancePuctArena,
+    root_idx: usize,
+    leaf_u: f32,
+    leaf_comp: f32,
+    leaf_steps: f32,
+) {
+    let mut backed_steps = leaf_steps;
+    for &(node_idx, edge_abs) in arena.path.iter().rev() {
+        let edge = &mut arena.edges[edge_abs];
+        if edge.action.advances_step() {
+            backed_steps += 1.0;
+        }
+        edge.visits += 1;
+        edge.u_sum += leaf_u;
+        edge.comp_sum += leaf_comp;
+        edge.steps_sum += backed_steps;
+        if node_idx != root_idx {
+            let node = &mut arena.nodes[node_idx];
+            node.visits += 1;
+            node.u_sum += leaf_u;
+            node.comp_sum += leaf_comp;
+            node.steps_sum += backed_steps;
+        }
+    }
+    let root_node = &mut arena.nodes[root_idx];
+    root_node.visits += 1;
+    root_node.u_sum += leaf_u;
+    root_node.comp_sum += leaf_comp;
+    root_node.steps_sum += backed_steps;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_root_search(
+    arena: &ChancePuctArena,
+    root_idx: usize,
+    clean_root_priors: &[f32; NUM_ACTIONS],
+    clean_root_log_probs: &[f32; NUM_ACTIONS],
+    root_nn_u: f32,
+    root_nn_comp: f32,
+    root_nn_steps: f32,
+    root_feat128: [f32; FEAT_DIM],
+    legal_mask: u64,
+    cfg: &ChancePuctConfig,
+    lambda: f32,
+    select_temp: f32,
+    sims: u32,
+    rng: &mut FastRng,
+) -> ChanceSearchOutput {
+    let root_e_start = arena.nodes[root_idx].edge_start as usize;
+    let root_e_len = usize::from(arena.nodes[root_idx].edge_len);
+    let root_e_end = root_e_start + root_e_len;
+
+    let mut visits = [0u32; NUM_ACTIONS];
+    let mut q_u_vals = [0.0f32; NUM_ACTIONS];
+    let mut q_score_vals = [0.0f32; NUM_ACTIONS];
+    let mut completed_q = [0.0f32; NUM_ACTIONS];
+    let mut sigma = [0.0f32; NUM_ACTIONS];
+    let mut improved_probs = [0.0f32; NUM_ACTIONS];
+
+    for (i, edge) in arena.edges[root_e_start..root_e_end].iter().enumerate() {
+        visits[i] = edge.visits;
+        if edge.visits > 0 {
+            let vf = edge.visits as f32;
+            let q_u = (edge.u_sum / vf).clamp(0.0, 1.0);
+            let q_c = (edge.comp_sum / vf).clamp(0.0, 1.0);
+            let q_s = edge.steps_sum / vf;
+            q_u_vals[i] = q_u;
+            q_score_vals[i] = tree_q_score(q_u, q_c, q_s, cfg.comp_bonus, lambda);
+        }
+    }
+
+    let v_mix_raw = compute_completed_q_and_policy(
+        &clean_root_log_probs[..root_e_len],
+        &clean_root_priors[..root_e_len],
+        &visits[..root_e_len],
+        &q_u_vals[..root_e_len],
+        root_nn_u,
+        cfg.c_visit,
+        cfg.c_scale,
+        false,
+        &mut completed_q[..root_e_len],
+        &mut sigma[..root_e_len],
+        &mut improved_probs[..root_e_len],
+    );
+    let root_nn_score = tree_q_score(
+        root_nn_u,
+        root_nn_comp,
+        root_nn_steps,
+        cfg.comp_bonus,
+        lambda,
+    );
+    let _ = compute_completed_q_and_policy(
+        &clean_root_log_probs[..root_e_len],
+        &clean_root_priors[..root_e_len],
+        &visits[..root_e_len],
+        &q_score_vals[..root_e_len],
+        root_nn_score,
+        cfg.c_visit,
+        cfg.c_scale,
+        false,
+        &mut completed_q[..root_e_len],
+        &mut sigma[..root_e_len],
+        &mut improved_probs[..root_e_len],
+    );
+
+    let mut policy_target = [0.0f32; ACT_DIM];
+    let mut best_idx = 0usize;
+    let mut best_val = -1.0f32;
+    for (i, edge) in arena.edges[root_e_start..root_e_end].iter().enumerate() {
+        let p = improved_probs[i];
+        policy_target[action_index(edge.action)] = p;
+        if p > best_val {
+            best_val = p;
+            best_idx = i;
+        }
+    }
+    let best_action = arena.edges[root_e_start + best_idx].action;
+
+    let selected_action = if select_temp <= 0.05 || root_e_len <= 1 {
+        best_action
+    } else {
+        let inv_t = 1.0 / select_temp;
+        let mut weights_sel = [0.0f32; NUM_ACTIONS];
+        let mut sum_w = 0.0f32;
+        for i in 0..root_e_len {
+            let w = improved_probs[i].max(0.0).powf(inv_t);
+            weights_sel[i] = w;
+            sum_w += w;
+        }
+        if sum_w > 1e-8 {
+            for w in &mut weights_sel[..root_e_len] {
+                *w /= sum_w;
+            }
+            let pick = rng.sample_categorical(&weights_sel[..root_e_len]);
+            arena.edges[root_e_start + pick].action
+        } else {
+            best_action
+        }
+    };
+
+    ChanceSearchOutput {
+        best_action,
+        selected_action,
+        policy_target,
+        legal_mask,
+        v_mix: v_mix_raw.clamp(0.0, 1.0),
+        root_nn_u_raw: root_nn_u,
+        root_nn_steps,
+        root_features_128: root_feat128,
+        simulations: sims,
+    }
 }
 
 #[inline]
@@ -987,7 +1348,8 @@ fn expand_chance_decision_node(
     safe_mask_override: Option<&[bool; NUM_ACTIONS]>,
     arena: &mut ChancePuctArena,
 ) -> (usize, f32, f32, f32) {
-    let (legal, legal_len, mut mask, _) = legal_actions_and_mask(&state, spec, supported_mask);
+    let (legal, legal_len, legal_mask_bool, _) =
+        legal_actions_and_mask(&state, spec, supported_mask);
     if legal_len == 0 {
         let idx = arena.nodes.len();
         arena.nodes.push(ChanceDecisionNode {
@@ -1005,58 +1367,14 @@ fn expand_chance_decision_node(
         return (idx, 0.0, 0.0, 0.0);
     }
 
-    // Apply ProgressFinishOracle safe mask when provided (only if non-empty intersection)
-    let mut filtered_actions = [ExpertAction::BasicSynthesis; NUM_ACTIONS];
-    let mut filtered_len = 0usize;
-    if let Some(safe) = safe_mask_override {
-        let mut masked = [false; NUM_ACTIONS];
-        for &act in &legal[..legal_len] {
-            if is_dominated_search_action(&state, spec, act) {
-                continue;
-            }
-            let ai = action_index(act);
-            if safe[ai] {
-                masked[ai] = true;
-                filtered_actions[filtered_len] = act;
-                filtered_len += 1;
-            }
-        }
-        if filtered_len > 0 {
-            mask = masked;
-        } else {
-            let mut masked_no_dom = [false; NUM_ACTIONS];
-            for &act in &legal[..legal_len] {
-                if !is_dominated_search_action(&state, spec, act) {
-                    let ai = action_index(act);
-                    masked_no_dom[ai] = true;
-                    filtered_actions[filtered_len] = act;
-                    filtered_len += 1;
-                }
-            }
-            if filtered_len > 0 {
-                mask = masked_no_dom;
-            } else {
-                filtered_actions[..legal_len].copy_from_slice(&legal[..legal_len]);
-                filtered_len = legal_len;
-            }
-        }
-    } else {
-        let mut masked_no_dom = [false; NUM_ACTIONS];
-        for &act in &legal[..legal_len] {
-            if !is_dominated_search_action(&state, spec, act) {
-                let ai = action_index(act);
-                masked_no_dom[ai] = true;
-                filtered_actions[filtered_len] = act;
-                filtered_len += 1;
-            }
-        }
-        if filtered_len > 0 {
-            mask = masked_no_dom;
-        } else {
-            filtered_actions[..legal_len].copy_from_slice(&legal[..legal_len]);
-            filtered_len = legal_len;
-        }
-    }
+    let (filtered_actions, filtered_len, mask) = filter_search_actions(
+        &state,
+        spec,
+        &legal,
+        legal_len,
+        legal_mask_bool,
+        safe_mask_override,
+    );
 
     let out = if let Some(feat128) = pre_encoded_features {
         oracle.evaluate_features_with_root(feat128, root_ctx)
@@ -1074,83 +1392,19 @@ fn expand_chance_decision_node(
         oracle.evaluate_features_with_root(&feat128, root_ctx)
     };
 
-    let mut logits = [f32::NEG_INFINITY; NUM_ACTIONS];
-    let inv_t = if (prior_temp - 1.0).abs() > 1e-4 && prior_temp > 0.05 {
-        1.0 / prior_temp
-    } else {
-        1.0
-    };
-    for i in 0..NUM_ACTIONS {
-        if mask[i] {
-            logits[i] = out.policy_logits[i] * inv_t;
-        }
-    }
-    let (probs, log_probs) = masked_log_softmax(&logits, &mask);
-
-    let edge_start = arena.edges.len() as u32;
-    let edge_len = if filtered_len > max_actions {
-        let mut ranked = [(ExpertAction::BasicSynthesis, 0.0f32, f32::NEG_INFINITY); NUM_ACTIONS];
-        for i in 0..filtered_len {
-            let act = filtered_actions[i];
-            let ai = action_index(act);
-            ranked[i] = (act, probs[ai], log_probs[ai]);
-        }
-        ranked[..filtered_len].sort_by(|a, b| b.1.total_cmp(&a.1));
-        let keep = max_actions;
-        let mut sum_p = 0.0f32;
-        for &(_, p, _) in &ranked[..keep] {
-            sum_p += p;
-        }
-        let (inv_sum, log_norm) = if sum_p > 1e-6 {
-            (1.0 / sum_p, sum_p.ln())
-        } else {
-            (1.0, 0.0)
-        };
-        for &(act, p, lp) in &ranked[..keep] {
-            arena.edges.push(ChanceActionEdge {
-                action: act,
-                prior: p * inv_sum,
-                log_prob: lp - log_norm,
-                visits: 0,
-                u_sum: 0.0,
-                comp_sum: 0.0,
-                steps_sum: 0.0,
-                branch_start: 0,
-                branch_len: 0,
-            });
-        }
-        keep
-    } else {
-        for &act in &filtered_actions[..filtered_len] {
-            let ai = action_index(act);
-            arena.edges.push(ChanceActionEdge {
-                action: act,
-                prior: probs[ai],
-                log_prob: log_probs[ai],
-                visits: 0,
-                u_sum: 0.0,
-                comp_sum: 0.0,
-                steps_sum: 0.0,
-                branch_start: 0,
-                branch_len: 0,
-            });
-        }
-        filtered_len
-    };
-
-    let idx = arena.nodes.len();
-    arena.nodes.push(ChanceDecisionNode {
+    let idx = push_decision_node_from_eval(
         state,
-        visits: 0,
-        u_sum: 0.0,
-        comp_sum: 0.0,
-        steps_sum: 0.0,
-        nn_u: out.u_raw,
-        nn_comp: out.p_comp,
-        nn_steps: out.expected_steps,
-        edge_start,
-        edge_len: edge_len as u8,
-    });
+        &filtered_actions,
+        filtered_len,
+        &mask,
+        &out.policy_logits,
+        out.u_raw,
+        out.p_comp,
+        out.expected_steps,
+        max_actions,
+        prior_temp,
+        arena,
+    );
     (idx, out.u_raw, out.p_comp, out.expected_steps)
 }
 
@@ -1167,7 +1421,7 @@ pub fn chance_puct_search_v1(
     select_temp: f32,
     seed: u64,
 ) -> Option<ChanceSearchOutput> {
-    chance_puct_search_v1_with_ctx(root_state, task, oracle, cfg, select_temp, seed, None)
+    chance_puct_search_v1_with_ctx(root_state, task, oracle, cfg, select_temp, seed, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1179,6 +1433,7 @@ fn chance_puct_search_v1_with_ctx(
     select_temp: f32,
     seed: u64,
     precomputed_feat_ctx: Option<&StaticFeatureContextV1>,
+    precomputed_root_ctx: Option<&IcxvRootContext>,
 ) -> Option<ChanceSearchOutput> {
     TLS_CHANCE_ARENA.with(|cell| {
         if let Ok(mut arena) = cell.try_borrow_mut() {
@@ -1191,6 +1446,7 @@ fn chance_puct_search_v1_with_ctx(
                 select_temp,
                 seed,
                 precomputed_feat_ctx,
+                precomputed_root_ctx,
             )
         } else {
             let mut local = ChancePuctArena::new();
@@ -1203,6 +1459,7 @@ fn chance_puct_search_v1_with_ctx(
                 select_temp,
                 seed,
                 precomputed_feat_ctx,
+                precomputed_root_ctx,
             )
         }
     })
@@ -1218,6 +1475,7 @@ fn chance_puct_search_with_arena(
     select_temp: f32,
     seed: u64,
     precomputed_feat_ctx: Option<&StaticFeatureContextV1>,
+    precomputed_root_ctx: Option<&IcxvRootContext>,
 ) -> Option<ChanceSearchOutput> {
     let spec = &task.spec;
     if root_state.is_terminal(spec) {
@@ -1255,7 +1513,7 @@ fn chance_puct_search_with_arena(
     };
     let feat_ctx_ref = precomputed_feat_ctx.or(owned_feat_ctx.as_ref());
 
-    // Encode root features once and fold Bounded FiLM once per search root (0 leaf FiLM FLOPs!)
+    // Encode root features once and reuse episode-level FiLM context (0 per-step FiLM overhead!)
     let root_feat128 = oracle.encode_features_128_with_ctx(
         root_state,
         spec,
@@ -1266,28 +1524,32 @@ fn chance_puct_search_with_arena(
         &task.mechanics,
         feat_ctx_ref,
     );
-    let root_ctx = oracle.prepare_root(&root_feat128);
+    let owned_root_ctx = if precomputed_root_ctx.is_none() {
+        oracle.prepare_root(&root_feat128)
+    } else {
+        None
+    };
+    let root_ctx_ref = precomputed_root_ctx.or(owned_root_ctx.as_ref());
 
-    // Root ProgressFinishOracle safe-action mask:
-    // - For `sims == 0` (Pure-RL evaluation), keep the minimal `dur <= 10` finish guard so
-    //   `val-ood-v1 --sims 0` honestly evaluates the bare neural network policy.
-    // - For `sims > 0`, trigger on `quality_met || dur <= 10 || (dur <= 20 && cp <= 160) ||
-    //   horizon_rem <= 8` (avoids prematurely banning Rapid/Hasty on step 1 of high-CP D20/D25
-    //   recipes, while `is_instant_break_action` already prunes 100%-lethal 20-dur actions at all depths).
+    // Root ProgressFinishOracle safe-action mask (zero-allocation stack variant):
     let use_root_oracle = quality_met
         || root_state.durability <= 10
         || cfg.horizon_rem.is_some_and(|r| r <= 8)
         || (cfg.sims > 0 && root_state.durability <= 20 && root_state.cp <= 160);
-    let root_safe_res = use_root_oracle
-        .then(|| with_tls_finish_oracle(|o| o.safe_action_mask(root_state, spec, oracle_horizon)));
-    let root_safe_mask = root_safe_res
+    let root_safe_stack = use_root_oracle.then(|| {
+        with_training_finish_oracle(|o| {
+            let (_, _, mask, has_safe) = o.safe_action_mask_stack(root_state, spec, oracle_horizon);
+            (mask, has_safe)
+        })
+    });
+    let root_safe_mask = root_safe_stack
         .as_ref()
-        .filter(|r| r.has_guaranteed_safe)
-        .map(|r| &r.mask);
+        .filter(|(_, has_safe)| *has_safe)
+        .map(|(mask, _)| mask);
 
     // Pure-oracle fast path (`sims == 0` or only 1 legal action)
     if cfg.sims == 0 || legal_len == 1 {
-        let out = oracle.evaluate_features_with_root(&root_feat128, root_ctx.as_ref());
+        let out = oracle.evaluate_features_with_root(&root_feat128, root_ctx_ref);
         let mut active_mask = legal_bool_mask;
         let fa_idx = action_index(ExpertAction::FinalAppraisal);
         if root_state.buffs.final_appraisal > 0
@@ -1356,7 +1618,7 @@ fn chance_puct_search_with_arena(
         oracle,
         &supported_mask,
         feat_ctx_ref,
-        root_ctx.as_ref(),
+        root_ctx_ref,
         Some(&root_feat128),
         usize::MAX,
         cfg.root_prior_temp,
@@ -1401,6 +1663,11 @@ fn chance_puct_search_with_arena(
         }
     }
 
+    let mut branch_buf = [StepBranch {
+        prob: 0.0,
+        succeeded: true,
+        state: *root_state,
+    }; 20];
     let mut sims = 0u32;
     while sims < cfg.sims && arena.nodes.len() < 16_384 {
         arena.path.clear();
@@ -1482,16 +1749,20 @@ fn chance_puct_search_with_arena(
                 adv_used_in_tree = adv_used_in_tree.saturating_add(1);
             }
 
-            // Lazily expand and cache explicit Chance-Node branches for (cur_state, action)
+            // Lazily expand and cache explicit Chance-Node branches with zero heap allocation
             if arena.edges[best_edge_abs].branch_len == 0 {
-                let branches: Vec<StepBranch> =
-                    ExpertSim::expand_chance_branches(&cur_state, spec, action);
-                if branches.is_empty() {
+                let b_len = ExpertSim::expand_chance_branches_into(
+                    &cur_state,
+                    spec,
+                    action,
+                    &mut branch_buf,
+                );
+                if b_len == 0 {
                     break (0.0, 0.0, cfg.broken_penalty_steps);
                 }
                 let b_start = arena.branches.len() as u32;
-                let b_len = branches.len().min(u8::MAX as usize);
-                for br in branches.into_iter().take(b_len) {
+                let cap = b_len.min(u8::MAX as usize);
+                for br in &branch_buf[..cap] {
                     arena.branches.push(ChanceOutcomeSlot {
                         prob: br.prob,
                         next_state: br.state,
@@ -1499,7 +1770,7 @@ fn chance_puct_search_with_arena(
                     });
                 }
                 arena.edges[best_edge_abs].branch_start = b_start;
-                arena.edges[best_edge_abs].branch_len = b_len as u8;
+                arena.edges[best_edge_abs].branch_len = cap as u8;
             }
 
             // Sample one explicit Chance-Node branch proportional to exact transition probability
@@ -1550,23 +1821,24 @@ fn chance_puct_search_with_arena(
             if existing != NO_NODE {
                 cur_idx = existing as usize;
             } else {
-                // Interior low-margin safety check via ProgressFinishOracle
+                // Interior low-margin safety check via ProgressFinishOracle (zero-alloc stack)
                 let rem_h_u16 = cfg.horizon_rem.map(|h| h.saturating_sub(adv_used_in_tree));
                 let rem_h_u8 = rem_h_u16.map(|h| h.min(u16::from(UNLIMITED_FINISH_HORIZON)) as u8);
                 let interior_safe =
                     is_low_margin_for_finish(&next_state, spec, rem_h_u8).then(|| {
-                        with_tls_finish_oracle(|o| {
-                            o.safe_action_mask(
+                        with_training_finish_oracle(|o| {
+                            let (_, _, mask, has_safe) = o.safe_action_mask_stack(
                                 &next_state,
                                 spec,
                                 rem_h_u8.unwrap_or(UNLIMITED_FINISH_HORIZON),
-                            )
+                            );
+                            (mask, has_safe)
                         })
                     });
                 let interior_mask = interior_safe
                     .as_ref()
-                    .filter(|r| r.has_guaranteed_safe)
-                    .map(|r| &r.mask);
+                    .filter(|(_, has_safe)| *has_safe)
+                    .map(|(mask, _)| mask);
 
                 let (child_idx, child_u, child_comp, child_steps) = expand_chance_decision_node(
                     next_state,
@@ -1579,7 +1851,7 @@ fn chance_puct_search_with_arena(
                     oracle,
                     &supported_mask,
                     feat_ctx_ref,
-                    root_ctx.as_ref(),
+                    root_ctx_ref,
                     None,
                     cfg.max_actions_per_node,
                     1.0,
@@ -1595,137 +1867,658 @@ fn chance_puct_search_with_arena(
             }
         };
 
-        // Undiscounted triple-track backup (`gamma = 1.0`): unbiased u, comp, and penalized steps
-        let backed_u = leaf_u;
-        let backed_comp = leaf_comp;
-        let mut backed_steps = leaf_steps;
-        for &(node_idx, edge_abs) in arena.path.iter().rev() {
-            let edge = &mut arena.edges[edge_abs];
-            if edge.action.advances_step() {
-                backed_steps += 1.0;
-            }
-            edge.visits += 1;
-            edge.u_sum += backed_u;
-            edge.comp_sum += backed_comp;
-            edge.steps_sum += backed_steps;
-            if node_idx != root_idx {
-                let node = &mut arena.nodes[node_idx];
-                node.visits += 1;
-                node.u_sum += backed_u;
-                node.comp_sum += backed_comp;
-                node.steps_sum += backed_steps;
-            }
-        }
-        let root_node = &mut arena.nodes[root_idx];
-        root_node.visits += 1;
-        root_node.u_sum += backed_u;
-        root_node.comp_sum += backed_comp;
-        root_node.steps_sum += backed_steps;
+        backup_search_path(arena, root_idx, leaf_u, leaf_comp, leaf_steps);
         sims += 1;
     }
 
-    // Compute exact Completed-Q v_mix (100% unbiased from `u_sum`) & improved policy target
-    // (from `tree_q_score` with `comp_bonus` and `broken_penalty_steps`) using CLEAN root priors.
-    let mut visits = [0u32; NUM_ACTIONS];
-    let mut q_u_vals = [0.0f32; NUM_ACTIONS];
-    let mut q_score_vals = [0.0f32; NUM_ACTIONS];
-    let mut completed_q = [0.0f32; NUM_ACTIONS];
-    let mut sigma = [0.0f32; NUM_ACTIONS];
-    let mut improved_probs = [0.0f32; NUM_ACTIONS];
-
-    for (i, edge) in arena.edges[root_e_start..root_e_end].iter().enumerate() {
-        visits[i] = edge.visits;
-        if edge.visits > 0 {
-            let vf = edge.visits as f32;
-            let q_u = (edge.u_sum / vf).clamp(0.0, 1.0);
-            let q_c = (edge.comp_sum / vf).clamp(0.0, 1.0);
-            let q_s = edge.steps_sum / vf;
-            q_u_vals[i] = q_u;
-            q_score_vals[i] = tree_q_score(q_u, q_c, q_s, cfg.comp_bonus, lambda);
-        }
-    }
-
-    let v_mix_raw = compute_completed_q_and_policy(
-        &clean_root_log_probs[..root_e_len],
-        &clean_root_priors[..root_e_len],
-        &visits[..root_e_len],
-        &q_u_vals[..root_e_len],
-        root_nn_u,
-        cfg.c_visit,
-        cfg.c_scale,
-        false,
-        &mut completed_q[..root_e_len],
-        &mut sigma[..root_e_len],
-        &mut improved_probs[..root_e_len],
-    );
-    // Re-compute improved policy using linearized score with comp_bonus + step-cost alignment
-    let root_nn_score = tree_q_score(
+    Some(finalize_root_search(
+        arena,
+        root_idx,
+        &clean_root_priors,
+        &clean_root_log_probs,
         root_nn_u,
         root_nn_comp,
         root_nn_steps,
-        cfg.comp_bonus,
+        root_feat128,
+        legal_mask,
+        cfg,
         lambda,
-    );
-    let _ = compute_completed_q_and_policy(
-        &clean_root_log_probs[..root_e_len],
-        &clean_root_priors[..root_e_len],
-        &visits[..root_e_len],
-        &q_score_vals[..root_e_len],
-        root_nn_score,
-        cfg.c_visit,
-        cfg.c_scale,
-        false,
-        &mut completed_q[..root_e_len],
-        &mut sigma[..root_e_len],
-        &mut improved_probs[..root_e_len],
-    );
+        select_temp,
+        sims,
+        &mut rng,
+    ))
+}
 
-    let mut policy_target = [0.0f32; ACT_DIM];
-    let mut best_idx = 0usize;
-    let mut best_val = -1.0f32;
-    for (i, edge) in arena.edges[root_e_start..root_e_end].iter().enumerate() {
-        let p = improved_probs[i];
-        policy_target[action_index(edge.action)] = p;
-        if p > best_val {
-            best_val = p;
-            best_idx = i;
+// ═══════════════════════════════════════════════════════════════════════════
+// Lossless B=8 Cross-Episode Multi-Root FiLM Lockstep Search Engine
+// ═══════════════════════════════════════════════════════════════════════════
+
+const MAX_LOCKSTEP_BATCH: usize = 8;
+
+enum PendingEvalTarget {
+    None,
+    PureFastPath {
+        active_mask: [bool; NUM_ACTIONS],
+    },
+    RootNode {
+        filtered_actions: [ExpertAction; NUM_ACTIONS],
+        filtered_len: usize,
+        mask: [bool; NUM_ACTIONS],
+    },
+    InteriorLeaf {
+        state: ExpertState,
+        parent_branch_slot: usize,
+        filtered_actions: [ExpertAction; NUM_ACTIONS],
+        filtered_len: usize,
+        mask: [bool; NUM_ACTIONS],
+    },
+}
+
+#[allow(clippy::large_enum_variant)]
+enum StepProgress {
+    NeedsEval,
+    Finished(ChanceSearchOutput),
+}
+
+/// Reusable per-slot search state machine with an isolated `ChancePuctArena` and dedicated
+/// `ProgressFinishOracle::new_for_training()` (zero cross-episode oracle cache thrashing,
+/// zero virtual loss, mathematically equivalent to `chance_puct_search_with_arena`).
+struct StepSearchMachine {
+    arena: ChancePuctArena,
+    finish_oracle: ProgressFinishOracle,
+    cfg: ChancePuctConfig,
+    select_temp: f32,
+    rng: FastRng,
+    lambda: f32,
+    legal_mask: u64,
+    legal_first: ExpertAction,
+    root_state: Option<ExpertState>,
+    root_feat128: [f32; FEAT_DIM],
+    root_idx: usize,
+    root_nn_u: f32,
+    root_nn_comp: f32,
+    root_nn_steps: f32,
+    clean_root_priors: [f32; NUM_ACTIONS],
+    clean_root_log_probs: [f32; NUM_ACTIONS],
+    sims_done: u32,
+    pending_features: [f32; FEAT_DIM],
+    pending_legal_mask_u64: u64,
+    pending_target: PendingEvalTarget,
+}
+
+impl StepSearchMachine {
+    fn new() -> Self {
+        Self {
+            arena: ChancePuctArena::new(),
+            finish_oracle: ProgressFinishOracle::new_for_training(),
+            cfg: ChancePuctConfig::default(),
+            select_temp: 0.0,
+            rng: FastRng::new(1),
+            lambda: 0.0,
+            legal_mask: 0,
+            legal_first: ExpertAction::BasicSynthesis,
+            root_state: None,
+            root_feat128: [0.0; FEAT_DIM],
+            root_idx: 0,
+            root_nn_u: 0.0,
+            root_nn_comp: 0.0,
+            root_nn_steps: 0.0,
+            clean_root_priors: [0.0; NUM_ACTIONS],
+            clean_root_log_probs: [0.0; NUM_ACTIONS],
+            sims_done: 0,
+            pending_features: [0.0; FEAT_DIM],
+            pending_legal_mask_u64: 0,
+            pending_target: PendingEvalTarget::None,
         }
     }
-    let best_action = arena.edges[root_e_start + best_idx].action;
 
-    let selected_action = if select_temp <= 0.05 || root_e_len <= 1 {
-        best_action
-    } else {
-        let inv_t = 1.0 / select_temp;
-        let mut weights_sel = [0.0f32; NUM_ACTIONS];
-        let mut sum_w = 0.0f32;
-        for i in 0..root_e_len {
-            let w = improved_probs[i].max(0.0).powf(inv_t);
-            weights_sel[i] = w;
-            sum_w += w;
+    #[allow(clippy::too_many_arguments)]
+    fn start_step(
+        &mut self,
+        root_state: &ExpertState,
+        task: &CurriculumTaskV1,
+        feat_ctx: &StaticFeatureContextV1,
+        supported_mask: &[bool; NUM_ACTIONS],
+        cfg: &ChancePuctConfig,
+        select_temp: f32,
+        search_seed: u64,
+    ) -> Option<StepProgress> {
+        let spec = &task.spec;
+        if root_state.is_terminal(spec) {
+            return None;
         }
-        if sum_w > 1e-8 {
-            for w in &mut weights_sel[..root_e_len] {
-                *w /= sum_w;
+        let (legal, legal_len, legal_bool_mask, legal_mask) =
+            legal_actions_and_mask(root_state, spec, supported_mask);
+        if legal_len == 0 {
+            return None;
+        }
+
+        let u_cond = task.step_cost_u.clamp(0.0, 1.0);
+        self.cfg = *cfg;
+        self.select_temp = select_temp;
+        self.lambda = lambda_from_u(u_cond);
+        self.legal_mask = legal_mask;
+        self.legal_first = legal[0];
+        self.root_state = Some(*root_state);
+        self.root_feat128 = feat_ctx.encode_state(root_state, cfg.horizon_rem);
+
+        let goal_q = task.quality_goal();
+        let quality_met = root_state.quality >= goal_q;
+        let oracle_horizon = cfg
+            .horizon_rem
+            .map(|h| h.min(u16::from(UNLIMITED_FINISH_HORIZON)) as u8)
+            .unwrap_or(UNLIMITED_FINISH_HORIZON);
+        let use_root_oracle = quality_met
+            || root_state.durability <= 10
+            || cfg.horizon_rem.is_some_and(|r| r <= 8)
+            || (cfg.sims > 0 && root_state.durability <= 20 && root_state.cp <= 160);
+        let root_safe_stack = use_root_oracle.then(|| {
+            let (_, _, mask, has_safe) =
+                self.finish_oracle
+                    .safe_action_mask_stack(root_state, spec, oracle_horizon);
+            (mask, has_safe)
+        });
+        let root_safe_mask = root_safe_stack
+            .as_ref()
+            .filter(|(_, has_safe)| *has_safe)
+            .map(|(mask, _)| mask);
+
+        if cfg.sims == 0 || legal_len == 1 {
+            let mut active_mask = legal_bool_mask;
+            let fa_idx = action_index(ExpertAction::FinalAppraisal);
+            if root_state.buffs.final_appraisal > 0
+                && active_mask[fa_idx]
+                && active_mask.iter().filter(|&&m| m).count() > 1
+            {
+                active_mask[fa_idx] = false;
             }
-            let pick = rng.sample_categorical(&weights_sel[..root_e_len]);
-            arena.edges[root_e_start + pick].action
-        } else {
-            best_action
+            if let Some(sm) = root_safe_mask {
+                let mut any = false;
+                let mut inter = [false; NUM_ACTIONS];
+                for i in 0..NUM_ACTIONS {
+                    if active_mask[i] && sm[i] {
+                        inter[i] = true;
+                        any = true;
+                    }
+                }
+                if any {
+                    active_mask = inter;
+                }
+            }
+            self.pending_features = self.root_feat128;
+            self.pending_legal_mask_u64 = mask_bool_to_u64(&active_mask);
+            self.pending_target = PendingEvalTarget::PureFastPath { active_mask };
+            return Some(StepProgress::NeedsEval);
         }
-    };
 
-    Some(ChanceSearchOutput {
-        best_action,
-        selected_action,
-        policy_target,
-        legal_mask,
-        v_mix: v_mix_raw.clamp(0.0, 1.0),
-        root_nn_u_raw: root_nn_u,
-        root_nn_steps,
-        root_features_128: root_feat128,
-        simulations: sims,
-    })
+        let (filtered_actions, filtered_len, mask) = filter_search_actions(
+            root_state,
+            spec,
+            &legal,
+            legal_len,
+            legal_bool_mask,
+            root_safe_mask,
+        );
+        self.rng = FastRng::new(search_seed);
+        self.arena.reset();
+        self.sims_done = 0;
+        self.pending_features = self.root_feat128;
+        self.pending_legal_mask_u64 = mask_bool_to_u64(&mask);
+        self.pending_target = PendingEvalTarget::RootNode {
+            filtered_actions,
+            filtered_len,
+            mask,
+        };
+        Some(StepProgress::NeedsEval)
+    }
+
+    fn receive_eval_and_advance(
+        &mut self,
+        eval: FastSearchOutput,
+        task: &CurriculumTaskV1,
+        feat_ctx: &StaticFeatureContextV1,
+        supported_mask: &[bool; NUM_ACTIONS],
+    ) -> StepProgress {
+        let target = std::mem::replace(&mut self.pending_target, PendingEvalTarget::None);
+        match target {
+            PendingEvalTarget::None => {
+                unreachable!("receive_eval_and_advance called without pending eval")
+            }
+            PendingEvalTarget::PureFastPath { active_mask } => {
+                let mut logits = [f32::NEG_INFINITY; NUM_ACTIONS];
+                for i in 0..NUM_ACTIONS {
+                    if active_mask[i] {
+                        logits[i] = eval.policy_logits[i];
+                    }
+                }
+                let (probs, _) = masked_log_softmax(&logits, &active_mask);
+                let mut best_act = self.legal_first;
+                let mut best_p = -1.0f32;
+                let mut policy_target = [0.0f32; ACT_DIM];
+                for i in 0..NUM_ACTIONS {
+                    if active_mask[i] {
+                        policy_target[i] = probs[i];
+                        if probs[i] > best_p {
+                            best_p = probs[i];
+                            best_act = ExpertAction::ALL[i];
+                        }
+                    }
+                }
+                StepProgress::Finished(ChanceSearchOutput {
+                    best_action: best_act,
+                    selected_action: best_act,
+                    policy_target,
+                    legal_mask: self.legal_mask,
+                    v_mix: eval.u_mean,
+                    root_nn_u_raw: eval.u_mean,
+                    root_nn_steps: eval.steps_mean,
+                    root_features_128: self.root_feat128,
+                    simulations: 0,
+                })
+            }
+            PendingEvalTarget::RootNode {
+                filtered_actions,
+                filtered_len,
+                mask,
+            } => {
+                let root_state = self.root_state.expect("root_state set in start_step");
+                let root_idx = push_decision_node_from_eval(
+                    root_state,
+                    &filtered_actions,
+                    filtered_len,
+                    &mask,
+                    &eval.policy_logits,
+                    eval.u_mean,
+                    eval.p_comp,
+                    eval.steps_mean,
+                    usize::MAX,
+                    self.cfg.root_prior_temp,
+                    &mut self.arena,
+                );
+                self.root_idx = root_idx;
+                self.root_nn_u = eval.u_mean;
+                self.root_nn_comp = eval.p_comp;
+                self.root_nn_steps = eval.steps_mean;
+                self.arena.nodes[root_idx].visits = 1;
+                self.arena.nodes[root_idx].u_sum = eval.u_mean;
+                self.arena.nodes[root_idx].comp_sum = eval.p_comp;
+                self.arena.nodes[root_idx].steps_sum = eval.steps_mean;
+
+                let root_e_start = self.arena.nodes[root_idx].edge_start as usize;
+                let root_e_len = usize::from(self.arena.nodes[root_idx].edge_len);
+                let root_e_end = root_e_start + root_e_len;
+
+                for (i, edge) in self.arena.edges[root_e_start..root_e_end]
+                    .iter()
+                    .enumerate()
+                {
+                    self.clean_root_priors[i] = edge.prior;
+                    self.clean_root_log_probs[i] = edge.log_prob;
+                }
+
+                if root_e_len > 1
+                    && self.cfg.root_dirichlet_alpha > 0.0
+                    && self.cfg.root_dirichlet_eps > 0.0
+                {
+                    let eps = self.cfg.root_dirichlet_eps.clamp(0.0, 0.75);
+                    let mut noise = [0.0f32; NUM_ACTIONS];
+                    let mut sum_n = 0.0f32;
+                    for slot in &mut noise[..root_e_len] {
+                        let g = sample_gamma(self.cfg.root_dirichlet_alpha, &mut self.rng);
+                        *slot = g;
+                        sum_n += g;
+                    }
+                    if sum_n > 1e-8 {
+                        let inv_sum = 1.0 / sum_n;
+                        for (edge, &n) in self.arena.edges[root_e_start..root_e_end]
+                            .iter_mut()
+                            .zip(noise[..root_e_len].iter())
+                        {
+                            edge.prior = (1.0 - eps) * edge.prior + eps * (n * inv_sum);
+                        }
+                    }
+                }
+                self.run_simulations_until_leaf_or_done(task, feat_ctx, supported_mask)
+            }
+            PendingEvalTarget::InteriorLeaf {
+                state,
+                parent_branch_slot,
+                filtered_actions,
+                filtered_len,
+                mask,
+            } => {
+                let child_idx = push_decision_node_from_eval(
+                    state,
+                    &filtered_actions,
+                    filtered_len,
+                    &mask,
+                    &eval.policy_logits,
+                    eval.u_mean,
+                    eval.p_comp,
+                    eval.steps_mean,
+                    self.cfg.max_actions_per_node,
+                    1.0,
+                    &mut self.arena,
+                );
+                self.arena.branches[parent_branch_slot].child_node = child_idx as u32;
+                self.arena.nodes[child_idx].visits = 1;
+                self.arena.nodes[child_idx].u_sum = eval.u_mean;
+                self.arena.nodes[child_idx].comp_sum = eval.p_comp;
+                self.arena.nodes[child_idx].steps_sum = eval.steps_mean;
+                backup_search_path(
+                    &mut self.arena,
+                    self.root_idx,
+                    eval.u_mean,
+                    eval.p_comp,
+                    eval.steps_mean,
+                );
+                self.sims_done += 1;
+                self.run_simulations_until_leaf_or_done(task, feat_ctx, supported_mask)
+            }
+        }
+    }
+
+    fn run_simulations_until_leaf_or_done(
+        &mut self,
+        task: &CurriculumTaskV1,
+        feat_ctx: &StaticFeatureContextV1,
+        supported_mask: &[bool; NUM_ACTIONS],
+    ) -> StepProgress {
+        let spec = &task.spec;
+        let root_state = self.root_state.expect("root_state set in start_step");
+        let mut branch_buf = [StepBranch {
+            prob: 0.0,
+            succeeded: true,
+            state: root_state,
+        }; 20];
+
+        while self.sims_done < self.cfg.sims && self.arena.nodes.len() < 16_384 {
+            self.arena.path.clear();
+            let mut cur_idx = self.root_idx;
+            let mut adv_used_in_tree = 0u16;
+
+            let immediate_leaf: Option<(f32, f32, f32)> = loop {
+                let cur_state = self.arena.nodes[cur_idx].state;
+                if cur_state.is_terminal(spec) {
+                    let r = unified_terminal_reward(
+                        &cur_state,
+                        spec,
+                        task.quality_tiers,
+                        task.utility_weights,
+                    );
+                    let is_comp = cur_state.is_completed(spec);
+                    break Some((
+                        r,
+                        if is_comp { 1.0 } else { 0.0 },
+                        if is_comp {
+                            0.0
+                        } else {
+                            self.cfg.broken_penalty_steps
+                        },
+                    ));
+                }
+                if let Some(h_rem) = self.cfg.horizon_rem
+                    && adv_used_in_tree >= h_rem
+                {
+                    break Some((0.0, 0.0, self.cfg.broken_penalty_steps));
+                }
+                if self.arena.path.len() >= self.cfg.max_depth {
+                    let n = &self.arena.nodes[cur_idx];
+                    break Some((n.nn_u, n.nn_comp, n.nn_steps));
+                }
+
+                let e_start = self.arena.nodes[cur_idx].edge_start as usize;
+                let e_len = usize::from(self.arena.nodes[cur_idx].edge_len);
+                if e_len == 0 {
+                    break Some((0.0, 0.0, self.cfg.broken_penalty_steps));
+                }
+
+                let cur_node = &self.arena.nodes[cur_idx];
+                let parent_visits = cur_node.visits.max(1);
+                let pv_f = parent_visits as f32;
+                let parent_score = tree_q_score(
+                    cur_node.u_sum / pv_f,
+                    cur_node.comp_sum / pv_f,
+                    cur_node.steps_sum / pv_f,
+                    self.cfg.comp_bonus,
+                    self.lambda,
+                );
+                let fpu_q = parent_score - self.cfg.fpu_reduction;
+                let c_sqrt_n = self.cfg.c_puct * pv_f.sqrt();
+
+                let mut best_edge_abs = e_start;
+                let mut best_puct = f32::NEG_INFINITY;
+                for (ei, edge) in self.arena.edges[e_start..e_start + e_len]
+                    .iter()
+                    .enumerate()
+                {
+                    let q = if edge.visits == 0 {
+                        fpu_q
+                    } else {
+                        let ev_f = edge.visits as f32;
+                        tree_q_score(
+                            edge.u_sum / ev_f,
+                            edge.comp_sum / ev_f,
+                            edge.steps_sum / ev_f,
+                            self.cfg.comp_bonus,
+                            self.lambda,
+                        )
+                    };
+                    let score = q + c_sqrt_n * edge.prior / (1.0 + edge.visits as f32);
+                    if score > best_puct {
+                        best_puct = score;
+                        best_edge_abs = e_start + ei;
+                    }
+                }
+
+                self.arena.path.push((cur_idx, best_edge_abs));
+                let action = self.arena.edges[best_edge_abs].action;
+                if action.advances_step() {
+                    adv_used_in_tree = adv_used_in_tree.saturating_add(1);
+                }
+
+                if self.arena.edges[best_edge_abs].branch_len == 0 {
+                    let b_len = ExpertSim::expand_chance_branches_into(
+                        &cur_state,
+                        spec,
+                        action,
+                        &mut branch_buf,
+                    );
+                    if b_len == 0 {
+                        break Some((0.0, 0.0, self.cfg.broken_penalty_steps));
+                    }
+                    let b_start = self.arena.branches.len() as u32;
+                    let cap = b_len.min(u8::MAX as usize);
+                    for br in &branch_buf[..cap] {
+                        self.arena.branches.push(ChanceOutcomeSlot {
+                            prob: br.prob,
+                            next_state: br.state,
+                            child_node: NO_NODE,
+                        });
+                    }
+                    self.arena.edges[best_edge_abs].branch_start = b_start;
+                    self.arena.edges[best_edge_abs].branch_len = cap as u8;
+                }
+
+                let b_start = self.arena.edges[best_edge_abs].branch_start as usize;
+                let b_len = usize::from(self.arena.edges[best_edge_abs].branch_len);
+                let picked_slot_idx = if b_len == 1 {
+                    b_start
+                } else {
+                    let roll = self.rng.next_f32();
+                    let mut acc = 0.0f32;
+                    let mut chosen = b_start + b_len - 1;
+                    for i in 0..b_len {
+                        acc += self.arena.branches[b_start + i].prob;
+                        if roll < acc {
+                            chosen = b_start + i;
+                            break;
+                        }
+                    }
+                    chosen
+                };
+
+                let next_state = self.arena.branches[picked_slot_idx].next_state;
+                if next_state.is_terminal(spec) {
+                    let r = unified_terminal_reward(
+                        &next_state,
+                        spec,
+                        task.quality_tiers,
+                        task.utility_weights,
+                    );
+                    let is_comp = next_state.is_completed(spec);
+                    break Some((
+                        r,
+                        if is_comp { 1.0 } else { 0.0 },
+                        if is_comp {
+                            0.0
+                        } else {
+                            self.cfg.broken_penalty_steps
+                        },
+                    ));
+                }
+                if let Some(h_rem) = self.cfg.horizon_rem
+                    && adv_used_in_tree >= h_rem
+                {
+                    break Some((0.0, 0.0, self.cfg.broken_penalty_steps));
+                }
+
+                let existing = self.arena.branches[picked_slot_idx].child_node;
+                if existing != NO_NODE {
+                    cur_idx = existing as usize;
+                } else {
+                    let rem_h_u16 = self
+                        .cfg
+                        .horizon_rem
+                        .map(|h| h.saturating_sub(adv_used_in_tree));
+                    let rem_h_u8 =
+                        rem_h_u16.map(|h| h.min(u16::from(UNLIMITED_FINISH_HORIZON)) as u8);
+                    let interior_safe =
+                        is_low_margin_for_finish(&next_state, spec, rem_h_u8).then(|| {
+                            let (_, _, mask, has_safe) = self.finish_oracle.safe_action_mask_stack(
+                                &next_state,
+                                spec,
+                                rem_h_u8.unwrap_or(UNLIMITED_FINISH_HORIZON),
+                            );
+                            (mask, has_safe)
+                        });
+                    let interior_mask = interior_safe
+                        .as_ref()
+                        .filter(|(_, has_safe)| *has_safe)
+                        .map(|(mask, _)| mask);
+
+                    let (legal, legal_len, legal_bool_mask, _) =
+                        legal_actions_and_mask(&next_state, spec, supported_mask);
+                    if legal_len == 0 {
+                        let child_idx = self.arena.nodes.len();
+                        self.arena.nodes.push(ChanceDecisionNode {
+                            state: next_state,
+                            visits: 1,
+                            u_sum: 0.0,
+                            comp_sum: 0.0,
+                            steps_sum: 0.0,
+                            nn_u: 0.0,
+                            nn_comp: 0.0,
+                            nn_steps: 0.0,
+                            edge_start: self.arena.edges.len() as u32,
+                            edge_len: 0,
+                        });
+                        self.arena.branches[picked_slot_idx].child_node = child_idx as u32;
+                        break Some((0.0, 0.0, 0.0));
+                    }
+
+                    let (filtered_actions, filtered_len, mask) = filter_search_actions(
+                        &next_state,
+                        spec,
+                        &legal,
+                        legal_len,
+                        legal_bool_mask,
+                        interior_mask,
+                    );
+                    self.pending_features = feat_ctx.encode_state(&next_state, rem_h_u16);
+                    self.pending_legal_mask_u64 = mask_bool_to_u64(&mask);
+                    self.pending_target = PendingEvalTarget::InteriorLeaf {
+                        state: next_state,
+                        parent_branch_slot: picked_slot_idx,
+                        filtered_actions,
+                        filtered_len,
+                        mask,
+                    };
+                    break None;
+                }
+            };
+
+            if let Some((leaf_u, leaf_comp, leaf_steps)) = immediate_leaf {
+                backup_search_path(
+                    &mut self.arena,
+                    self.root_idx,
+                    leaf_u,
+                    leaf_comp,
+                    leaf_steps,
+                );
+                self.sims_done += 1;
+            } else {
+                return StepProgress::NeedsEval;
+            }
+        }
+
+        StepProgress::Finished(finalize_root_search(
+            &self.arena,
+            self.root_idx,
+            &self.clean_root_priors,
+            &self.clean_root_log_probs,
+            self.root_nn_u,
+            self.root_nn_comp,
+            self.root_nn_steps,
+            self.root_feat128,
+            self.legal_mask,
+            &self.cfg,
+            self.lambda,
+            self.select_temp,
+            self.sims_done,
+            &mut self.rng,
+        ))
+    }
+}
+
+/// Dispatch `n ∈ 1..=8` pending evaluations across independent FiLM root contexts using
+/// `IcxvModel::infer_batch_packed_fast_search` with graceful `8 -> 4 -> 1` tail backoff.
+#[inline]
+fn dispatch_packed_fast_search_batch(
+    model: &IcxvModel,
+    root_ctxs: &[&IcxvRootContext],
+    features: &[&[f32]],
+    legal_masks: &[u64],
+    out: &mut [FastSearchOutput; MAX_LOCKSTEP_BATCH],
+) {
+    let n = root_ctxs.len();
+    debug_assert!(n > 0 && n <= MAX_LOCKSTEP_BATCH);
+    if n == 8 {
+        let rc: [&IcxvRootContext; 8] = std::array::from_fn(|i| root_ctxs[i]);
+        let ft: [&[f32]; 8] = std::array::from_fn(|i| features[i]);
+        let lm: [u64; 8] = std::array::from_fn(|i| legal_masks[i]);
+        let res = model.infer_batch_packed_fast_search::<8>(&rc, &ft, &lm);
+        out.copy_from_slice(&res);
+        return;
+    }
+    let mut off = 0usize;
+    while n - off >= 4 {
+        let rc: [&IcxvRootContext; 4] = std::array::from_fn(|i| root_ctxs[off + i]);
+        let ft: [&[f32]; 4] = std::array::from_fn(|i| features[off + i]);
+        let lm: [u64; 4] = std::array::from_fn(|i| legal_masks[off + i]);
+        let res = model.infer_batch_packed_fast_search::<4>(&rc, &ft, &lm);
+        out[off..off + 4].copy_from_slice(&res);
+        off += 4;
+    }
+    while off < n {
+        let res = model.infer_batch_packed_fast_search::<1>(
+            &[root_ctxs[off]],
+            &[features[off]],
+            &[legal_masks[off]],
+        );
+        out[off] = res[0];
+        off += 1;
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1758,13 +2551,15 @@ pub struct ActorV1Config {
     pub on_policy_calib: bool,
     /// Base seed for deterministic multi-episode self-play.
     pub seed: u64,
+    /// Cross-episode multi-root FiLM lockstep micro-batch size for `ICXV` models (`1`, `4`, or `8`, default `8`).
+    pub batch_size: usize,
 }
 
 impl Default for ActorV1Config {
     fn default() -> Self {
         Self {
             episodes: 64,
-            num_threads: 24,
+            num_threads: 28,
             full_search_prob: 0.25,
             full_sims: 384,
             fast_sims: 48,
@@ -1774,6 +2569,7 @@ impl Default for ActorV1Config {
             busted_sample_weight: 1.0,
             on_policy_calib: false,
             seed: 0xAC70_2026_0001,
+            batch_size: MAX_LOCKSTEP_BATCH,
         }
     }
 }
@@ -1797,7 +2593,7 @@ pub struct SavedTrajectory {
     pub p_full: f32,
     pub q_ratio: f32,
     pub tiers_hit: [f32; 3],
-    /// Episode outcome weight preserved across Reanalyze (`1.0` completed, `0.35` busted, `0.0` truncated).
+    /// Episode outcome weight preserved across Reanalyze (`1.0` completed/busted/horizon-timeout, `0.0` artificial step-cap truncated).
     #[serde(default = "default_one_f32")]
     pub ep_sample_weight: f32,
 }
@@ -1858,6 +2654,9 @@ fn play_single_self_play_episode(
         task.step_cost_u.clamp(0.0, 1.0),
         task.horizon_limit.is_some(),
     );
+    let ep_root_ctx = ep_feat_ctx
+        .as_ref()
+        .and_then(|fc| oracle.prepare_root(fc.root_template()));
 
     let mut state = ExpertState::initial(spec);
 
@@ -1952,6 +2751,7 @@ fn play_single_self_play_episode(
             select_temp,
             search_seed,
             ep_feat_ctx.as_ref(),
+            ep_root_ctx.as_ref(),
         ) else {
             break;
         };
@@ -2078,6 +2878,448 @@ fn play_single_self_play_episode(
     }
 }
 
+struct ActiveSelfPlayEpisode {
+    ep_idx: usize,
+    rng: FastRng,
+    task: CurriculumTaskV1,
+    feat_ctx: StaticFeatureContextV1,
+    root_ctx: IcxvRootContext,
+    state: ExpertState,
+    step_states: Vec<ExpertState>,
+    step_features: Vec<[f32; FEAT_DIM]>,
+    step_policies: Vec<[f32; ACT_DIM]>,
+    step_legal_masks: Vec<u64>,
+    step_v_mix: Vec<f32>,
+    step_is_full: Vec<u8>,
+    step_adv_before: Vec<usize>,
+    adv_steps: usize,
+    total_steps: usize,
+    sims_total: u64,
+    horizon_timed_out: bool,
+    step_cap_truncated: bool,
+    broken_penalty_steps: f32,
+    comp_bonus: f32,
+    goal_q: u32,
+    pending_is_full: bool,
+}
+
+impl ActiveSelfPlayEpisode {
+    fn new(ep_idx: usize, model: &IcxvModel, cfg: &ActorV1Config) -> Self {
+        let seed = episode_seed(cfg.seed, ep_idx);
+        let mut rng = FastRng::new(seed);
+        let task = sample_curriculum_v1_task(&mut rng);
+        let feat_ctx = StaticFeatureContextV1::new(
+            &task.spec,
+            task.quality_tiers,
+            task.utility_weights,
+            task.step_cost_u.clamp(0.0, 1.0),
+            task.horizon_limit.is_some(),
+        );
+        let root_ctx = model.prepare_root_from_features(feat_ctx.root_template());
+        let state = ExpertState::initial(&task.spec);
+        let broken_penalty_steps = if cfg.on_policy_calib {
+            0.0
+        } else {
+            BROKEN_TERMINAL_PENALTY_STEPS
+        };
+        let comp_bonus = if !cfg.on_policy_calib && task.is_hard_step_quality() {
+            HARD_THRESHOLD_COMP_BONUS
+        } else {
+            0.0
+        };
+        let goal_q = task.quality_goal();
+        Self {
+            ep_idx,
+            rng,
+            task,
+            feat_ctx,
+            root_ctx,
+            state,
+            step_states: Vec::with_capacity(32),
+            step_features: Vec::with_capacity(32),
+            step_policies: Vec::with_capacity(32),
+            step_legal_masks: Vec::with_capacity(32),
+            step_v_mix: Vec::with_capacity(32),
+            step_is_full: Vec::with_capacity(32),
+            step_adv_before: Vec::with_capacity(32),
+            adv_steps: 0,
+            total_steps: 0,
+            sims_total: 0,
+            horizon_timed_out: false,
+            step_cap_truncated: false,
+            broken_penalty_steps,
+            comp_bonus,
+            goal_q,
+            pending_is_full: false,
+        }
+    }
+
+    fn apply_search_output(&mut self, search_out: ChanceSearchOutput, is_full: bool) -> bool {
+        self.step_states.push(self.state);
+        self.step_features.push(search_out.root_features_128);
+        self.step_policies.push(search_out.policy_target);
+        self.step_legal_masks.push(search_out.legal_mask);
+        self.step_v_mix.push(search_out.v_mix);
+        self.step_is_full.push(u8::from(is_full));
+        self.step_adv_before.push(self.adv_steps);
+        self.sims_total += u64::from(search_out.simulations);
+
+        let chosen = search_out.selected_action;
+        if chosen.advances_step() {
+            self.adv_steps += 1;
+        }
+        self.total_steps += 1;
+
+        let Some(next_st) = sample_next_state(&self.state, &self.task.spec, chosen, &mut self.rng)
+        else {
+            return false;
+        };
+        self.state = next_st;
+        true
+    }
+
+    fn finalize(self, cfg: &ActorV1Config, keep_trajectory: bool) -> EpisodePlayOutput {
+        let spec = &self.task.spec;
+        let completed =
+            self.state.is_completed(spec) && !self.step_cap_truncated && !self.horizon_timed_out;
+        let ep_sample_weight = if self.step_cap_truncated {
+            0.0
+        } else if cfg.on_policy_calib || completed {
+            1.0
+        } else {
+            cfg.busted_sample_weight
+        };
+        let z_mc = if completed {
+            self.task.terminal_utility(&self.state)
+        } else {
+            0.0
+        };
+        let full_goal = completed && self.task.reached_full_goal(&self.state);
+        let p_comp = if completed { 1.0 } else { 0.0 };
+        let p_full = if full_goal { 1.0 } else { 0.0 };
+        let q_ratio = if completed {
+            if spec.max_quality == 0 {
+                1.0
+            } else {
+                (self.state.quality as f32 / spec.max_quality as f32).clamp(0.0, 1.0)
+            }
+        } else {
+            0.0
+        };
+        let tiers_hit = if completed {
+            [
+                if self.state.quality >= self.task.quality_tiers[0] {
+                    1.0
+                } else {
+                    0.0
+                },
+                if self.state.quality >= self.task.quality_tiers[1] {
+                    1.0
+                } else {
+                    0.0
+                },
+                if self.state.quality >= self.task.quality_tiers[2] {
+                    1.0
+                } else {
+                    0.0
+                },
+            ]
+        } else {
+            [0.0; 3]
+        };
+
+        let n = self.step_features.len();
+        let mut records = Vec::with_capacity(n);
+        for i in 0..n {
+            let is_full = self.step_is_full[i];
+            let steps_rem = self.adv_steps.saturating_sub(self.step_adv_before[i]) as f32;
+            records.push(AzShardRecord {
+                features: self.step_features[i],
+                policy_target: self.step_policies[i],
+                legal_mask: self.step_legal_masks[i],
+                z_mc,
+                v_mix: self.step_v_mix[i],
+                steps_rem,
+                p_comp,
+                p_full,
+                q_ratio,
+                tiers_hit,
+                sample_weight: ep_sample_weight
+                    * if is_full == 1 {
+                        cfg.full_sample_weight
+                    } else {
+                        cfg.fast_sample_weight
+                    },
+                is_full_search: is_full,
+                pad: [0; 3],
+                pad2: 0,
+            });
+        }
+
+        let trajectory = keep_trajectory.then_some(SavedTrajectory {
+            episode_id: self.ep_idx,
+            task: self.task,
+            states: self.step_states,
+            adv_steps_before: self.step_adv_before,
+            is_full_search: self.step_is_full,
+            total_adv_steps: self.adv_steps,
+            z_mc,
+            p_comp,
+            p_full,
+            q_ratio,
+            tiers_hit,
+            ep_sample_weight,
+        });
+
+        EpisodePlayOutput {
+            records,
+            trajectory,
+            sims_total: self.sims_total,
+            completed,
+            full_goal,
+            utility: z_mc,
+            steps: self.total_steps,
+        }
+    }
+}
+
+struct SelfPlayLockstepSlot {
+    search: StepSearchMachine,
+    active: Option<ActiveSelfPlayEpisode>,
+}
+
+impl SelfPlayLockstepSlot {
+    fn new() -> Self {
+        Self {
+            search: StepSearchMachine::new(),
+            active: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_until_eval_or_exhausted(
+        &mut self,
+        next_ep: &AtomicUsize,
+        model: &IcxvModel,
+        supported_mask: &[bool; NUM_ACTIONS],
+        cfg: &ActorV1Config,
+        keep_traj: bool,
+        completed_out: &mut Vec<(usize, EpisodePlayOutput)>,
+    ) -> bool {
+        loop {
+            if self.active.is_none() {
+                let ep_idx = next_ep.fetch_add(1, Ordering::Relaxed);
+                if ep_idx >= cfg.episodes {
+                    return false;
+                }
+                self.active = Some(ActiveSelfPlayEpisode::new(ep_idx, model, cfg));
+            }
+            let ep = self.active.as_mut().expect("active episode present");
+            while !ep.state.is_terminal(&ep.task.spec) {
+                if let Some(h_lim) = ep.task.horizon_limit
+                    && ep.adv_steps >= usize::from(h_lim)
+                {
+                    ep.horizon_timed_out = true;
+                    break;
+                }
+                if ep.adv_steps >= SELF_PLAY_MAX_ADV_STEPS
+                    || ep.total_steps >= SELF_PLAY_MAX_TOTAL_STEPS
+                {
+                    ep.step_cap_truncated = true;
+                    break;
+                }
+                let is_full = ep.rng.next_f32() < cfg.full_search_prob;
+                let sims = if is_full {
+                    cfg.full_sims
+                } else {
+                    cfg.fast_sims
+                };
+                let horizon_rem = ep
+                    .task
+                    .horizon_limit
+                    .map(|h| h.saturating_sub(ep.adv_steps as u16));
+                let use_dirichlet = !cfg.on_policy_calib && is_full;
+                let search_cfg = ChancePuctConfig {
+                    sims,
+                    c_scale: cfg.c_scale,
+                    broken_penalty_steps: ep.broken_penalty_steps,
+                    comp_bonus: ep.comp_bonus,
+                    root_prior_temp: if cfg.on_policy_calib {
+                        1.0
+                    } else {
+                        ChancePuctConfig::default().root_prior_temp
+                    },
+                    root_dirichlet_alpha: if use_dirichlet { 0.35 } else { 0.0 },
+                    root_dirichlet_eps: if use_dirichlet { 0.25 } else { 0.0 },
+                    horizon_rem,
+                    ..ChancePuctConfig::default()
+                };
+                let rem_p = ep.task.spec.max_progress.saturating_sub(ep.state.progress);
+                let in_endgame = ep.adv_steps >= 12
+                    || ep.state.durability <= 20
+                    || rem_p <= ep.task.spec.base_progress.saturating_mul(5)
+                    || (ep.goal_q > 0 && ep.state.quality >= ep.goal_q);
+                let select_temp = if cfg.on_policy_calib || in_endgame {
+                    0.0
+                } else if ep.adv_steps < 6 {
+                    0.75
+                } else {
+                    0.30
+                };
+                let search_seed = ep.rng.next_u64();
+                match self.search.start_step(
+                    &ep.state,
+                    &ep.task,
+                    &ep.feat_ctx,
+                    supported_mask,
+                    &search_cfg,
+                    select_temp,
+                    search_seed,
+                ) {
+                    None => break,
+                    Some(StepProgress::NeedsEval) => {
+                        ep.pending_is_full = is_full;
+                        return true;
+                    }
+                    Some(StepProgress::Finished(search_out)) => {
+                        if !ep.apply_search_output(search_out, is_full) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let done_ep = self.active.take().expect("active episode present");
+            let idx = done_ep.ep_idx;
+            completed_out.push((idx, done_ep.finalize(cfg, keep_traj)));
+        }
+    }
+}
+
+fn run_self_play_lockstep_icxv(
+    model: &IcxvModel,
+    supported_mask: &[bool; NUM_ACTIONS],
+    cfg: &ActorV1Config,
+    keep_traj: bool,
+    pool: &rayon::ThreadPool,
+) -> Vec<EpisodePlayOutput> {
+    let batch_size = cfg.batch_size.clamp(1, MAX_LOCKSTEP_BATCH);
+    let num_workers = cfg.num_threads.clamp(1, 64).min(cfg.episodes.max(1));
+    let next_ep = AtomicUsize::new(0);
+
+    let mut per_worker: Vec<Vec<(usize, EpisodePlayOutput)>> = pool.install(|| {
+        (0..num_workers)
+            .into_par_iter()
+            .map(|_| {
+                let mut slots: Vec<SelfPlayLockstepSlot> = (0..batch_size)
+                    .map(|_| SelfPlayLockstepSlot::new())
+                    .collect();
+                let mut local_out: Vec<(usize, EpisodePlayOutput)> = Vec::new();
+                let mut ready_flags = [false; MAX_LOCKSTEP_BATCH];
+
+                for (s_idx, slot) in slots.iter_mut().enumerate() {
+                    ready_flags[s_idx] = slot.advance_until_eval_or_exhausted(
+                        &next_ep,
+                        model,
+                        supported_mask,
+                        cfg,
+                        keep_traj,
+                        &mut local_out,
+                    );
+                }
+
+                let mut eval_out = [FastSearchOutput {
+                    policy_logits: [f32::NEG_INFINITY; SIM_ACTION_COUNT],
+                    u_mean: 0.0,
+                    steps_mean: 0.0,
+                    p_comp: 0.0,
+                    p_full: 0.0,
+                }; MAX_LOCKSTEP_BATCH];
+
+                loop {
+                    let mut ready_ids = [0usize; MAX_LOCKSTEP_BATCH];
+                    let mut ready_len = 0usize;
+                    for (s_idx, &is_ready) in ready_flags.iter().enumerate().take(batch_size) {
+                        if is_ready {
+                            ready_ids[ready_len] = s_idx;
+                            ready_len += 1;
+                        }
+                    }
+                    if ready_len == 0 {
+                        break;
+                    }
+                    {
+                        let mut rcs: [&IcxvRootContext; MAX_LOCKSTEP_BATCH] =
+                            [&slots[ready_ids[0]].active.as_ref().unwrap().root_ctx;
+                                MAX_LOCKSTEP_BATCH];
+                        let mut fts: [&[f32]; MAX_LOCKSTEP_BATCH] =
+                            [&slots[ready_ids[0]].search.pending_features; MAX_LOCKSTEP_BATCH];
+                        let mut lms = [0u64; MAX_LOCKSTEP_BATCH];
+                        for k in 0..ready_len {
+                            let sid = ready_ids[k];
+                            rcs[k] = &slots[sid].active.as_ref().unwrap().root_ctx;
+                            fts[k] = &slots[sid].search.pending_features;
+                            lms[k] = slots[sid].search.pending_legal_mask_u64;
+                        }
+                        dispatch_packed_fast_search_batch(
+                            model,
+                            &rcs[..ready_len],
+                            &fts[..ready_len],
+                            &lms[..ready_len],
+                            &mut eval_out,
+                        );
+                    }
+                    for k in 0..ready_len {
+                        let sid = ready_ids[k];
+                        let slot = &mut slots[sid];
+                        let progress = {
+                            let ep = slot.active.as_ref().expect("ready slot has active episode");
+                            slot.search.receive_eval_and_advance(
+                                eval_out[k],
+                                &ep.task,
+                                &ep.feat_ctx,
+                                supported_mask,
+                            )
+                        };
+                        match progress {
+                            StepProgress::NeedsEval => {
+                                ready_flags[sid] = true;
+                            }
+                            StepProgress::Finished(search_out) => {
+                                let stepped = {
+                                    let ep = slot.active.as_mut().expect("active episode");
+                                    let is_full = ep.pending_is_full;
+                                    ep.apply_search_output(search_out, is_full)
+                                };
+                                if !stepped {
+                                    let done_ep = slot.active.take().expect("active episode");
+                                    let idx = done_ep.ep_idx;
+                                    local_out.push((idx, done_ep.finalize(cfg, keep_traj)));
+                                }
+                                ready_flags[sid] = slot.advance_until_eval_or_exhausted(
+                                    &next_ep,
+                                    model,
+                                    supported_mask,
+                                    cfg,
+                                    keep_traj,
+                                    &mut local_out,
+                                );
+                            }
+                        }
+                    }
+                }
+                local_out
+            })
+            .collect()
+    });
+
+    let mut flat: Vec<(usize, EpisodePlayOutput)> = Vec::with_capacity(cfg.episodes);
+    for mut chunk in per_worker.drain(..) {
+        flat.append(&mut chunk);
+    }
+    flat.sort_by_key(|(idx, _)| *idx);
+    flat.into_iter().map(|(_, o)| o).collect()
+}
+
 /// Run multi-threaded KataGo Playout-Cap self-play and stream all records into an `.azshard` file
 /// (plus optional JSONL trajectory file for downstream full-search Reanalyze).
 pub fn run_actor_v1_self_play(
@@ -2090,12 +3332,20 @@ pub fn run_actor_v1_self_play(
     let pool = build_actor_thread_pool(cfg.num_threads);
     let keep_traj = out_traj_jsonl.is_some();
 
-    let outputs: Vec<EpisodePlayOutput> = pool.install(|| {
-        (0..cfg.episodes)
-            .into_par_iter()
-            .map(|ep| play_single_self_play_episode(ep, oracle, cfg, keep_traj))
-            .collect()
-    });
+    let outputs: Vec<EpisodePlayOutput> = if let Some(model) = oracle.icxv_model()
+        && cfg.batch_size > 1
+        && cfg.episodes > 0
+    {
+        let supported_mask = oracle.supported_action_mask();
+        run_self_play_lockstep_icxv(model, &supported_mask, cfg, keep_traj, &pool)
+    } else {
+        pool.install(|| {
+            (0..cfg.episodes)
+                .into_par_iter()
+                .map(|ep| play_single_self_play_episode(ep, oracle, cfg, keep_traj))
+                .collect()
+        })
+    };
 
     let mut writer = AzShardWriter::create(out_shard)
         .map_err(|e| format!("failed to create shard {}: {e}", out_shard.display()))?;
@@ -2206,6 +3456,276 @@ pub fn run_reanalyze_trajectories(
     )
 }
 
+struct ActiveReanalyzeTraj<'a> {
+    traj_idx: usize,
+    tr: &'a SavedTrajectory,
+    feat_ctx: StaticFeatureContextV1,
+    root_ctx: IcxvRootContext,
+    comp_bonus: f32,
+    state_cursor: usize,
+    pending_adv_before: usize,
+    recs: Vec<AzShardRecord>,
+    ep_sims: u64,
+}
+
+impl<'a> ActiveReanalyzeTraj<'a> {
+    fn new(traj_idx: usize, tr: &'a SavedTrajectory, model: &IcxvModel) -> Self {
+        let feat_ctx = StaticFeatureContextV1::new(
+            &tr.task.spec,
+            tr.task.quality_tiers,
+            tr.task.utility_weights,
+            tr.task.step_cost_u.clamp(0.0, 1.0),
+            tr.task.horizon_limit.is_some(),
+        );
+        let root_ctx = model.prepare_root_from_features(feat_ctx.root_template());
+        let comp_bonus = if tr.task.is_hard_step_quality() {
+            HARD_THRESHOLD_COMP_BONUS
+        } else {
+            0.0
+        };
+        Self {
+            traj_idx,
+            tr,
+            feat_ctx,
+            root_ctx,
+            comp_bonus,
+            state_cursor: 0,
+            pending_adv_before: 0,
+            recs: Vec::with_capacity(tr.states.len()),
+            ep_sims: 0,
+        }
+    }
+
+    fn record_step(&mut self, out: ChanceSearchOutput, adv_before: usize) {
+        self.ep_sims += u64::from(out.simulations);
+        let steps_rem = self.tr.total_adv_steps.saturating_sub(adv_before) as f32;
+        self.recs.push(AzShardRecord {
+            features: out.root_features_128,
+            policy_target: out.policy_target,
+            legal_mask: out.legal_mask,
+            z_mc: self.tr.z_mc,
+            v_mix: out.v_mix,
+            steps_rem,
+            p_comp: self.tr.p_comp,
+            p_full: self.tr.p_full,
+            q_ratio: self.tr.q_ratio,
+            tiers_hit: self.tr.tiers_hit,
+            sample_weight: self.tr.ep_sample_weight,
+            is_full_search: 1,
+            pad: [0; 3],
+            pad2: 0,
+        });
+    }
+}
+
+struct ReanalyzeLockstepSlot<'a> {
+    search: StepSearchMachine,
+    active: Option<ActiveReanalyzeTraj<'a>>,
+}
+
+impl<'a> ReanalyzeLockstepSlot<'a> {
+    fn new() -> Self {
+        Self {
+            search: StepSearchMachine::new(),
+            active: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_until_eval_or_exhausted(
+        &mut self,
+        next_traj: &AtomicUsize,
+        trajs: &'a [SavedTrajectory],
+        model: &IcxvModel,
+        supported_mask: &[bool; NUM_ACTIONS],
+        reanalyze_sims: u32,
+        c_scale: f32,
+        seed: u64,
+        completed_out: &mut Vec<(usize, Vec<AzShardRecord>, u64)>,
+    ) -> bool {
+        loop {
+            if self.active.is_none() {
+                let tidx = next_traj.fetch_add(1, Ordering::Relaxed);
+                if tidx >= trajs.len() {
+                    return false;
+                }
+                self.active = Some(ActiveReanalyzeTraj::new(tidx, &trajs[tidx], model));
+            }
+            let cur = self.active.as_mut().expect("active reanalyze traj");
+            while cur.state_cursor < cur.tr.states.len() {
+                let si = cur.state_cursor;
+                cur.state_cursor += 1;
+                let st = &cur.tr.states[si];
+                let adv_before = cur.tr.adv_steps_before.get(si).copied().unwrap_or(si);
+                let horizon_rem = cur
+                    .tr
+                    .task
+                    .horizon_limit
+                    .map(|h| h.saturating_sub(adv_before as u16));
+                let search_cfg = ChancePuctConfig {
+                    sims: reanalyze_sims,
+                    c_scale,
+                    broken_penalty_steps: BROKEN_TERMINAL_PENALTY_STEPS,
+                    comp_bonus: cur.comp_bonus,
+                    root_dirichlet_alpha: 0.0,
+                    root_dirichlet_eps: 0.0,
+                    horizon_rem,
+                    ..ChancePuctConfig::default()
+                };
+                let s_seed = episode_seed(seed ^ ((si as u64) << 16), cur.traj_idx);
+                match self.search.start_step(
+                    st,
+                    &cur.tr.task,
+                    &cur.feat_ctx,
+                    supported_mask,
+                    &search_cfg,
+                    0.0,
+                    s_seed,
+                ) {
+                    None => continue,
+                    Some(StepProgress::NeedsEval) => {
+                        cur.pending_adv_before = adv_before;
+                        return true;
+                    }
+                    Some(StepProgress::Finished(out)) => {
+                        cur.record_step(out, adv_before);
+                    }
+                }
+            }
+            let done = self.active.take().expect("active reanalyze traj");
+            completed_out.push((done.traj_idx, done.recs, done.ep_sims));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_reanalyze_lockstep_icxv(
+    model: &IcxvModel,
+    supported_mask: &[bool; NUM_ACTIONS],
+    trajs: &[SavedTrajectory],
+    reanalyze_sims: u32,
+    c_scale: f32,
+    num_threads: usize,
+    seed: u64,
+    batch_size: usize,
+    pool: &rayon::ThreadPool,
+) -> Vec<(Vec<AzShardRecord>, u64)> {
+    let bsz = batch_size.clamp(1, MAX_LOCKSTEP_BATCH);
+    let num_workers = num_threads.clamp(1, 64).min(trajs.len().max(1));
+    let next_traj = AtomicUsize::new(0);
+
+    let mut per_worker: Vec<Vec<(usize, Vec<AzShardRecord>, u64)>> = pool.install(|| {
+        (0..num_workers)
+            .into_par_iter()
+            .map(|_| {
+                let mut slots: Vec<ReanalyzeLockstepSlot<'_>> =
+                    (0..bsz).map(|_| ReanalyzeLockstepSlot::new()).collect();
+                let mut local_out: Vec<(usize, Vec<AzShardRecord>, u64)> = Vec::new();
+                let mut ready_flags = [false; MAX_LOCKSTEP_BATCH];
+
+                for (s_idx, slot) in slots.iter_mut().enumerate() {
+                    ready_flags[s_idx] = slot.advance_until_eval_or_exhausted(
+                        &next_traj,
+                        trajs,
+                        model,
+                        supported_mask,
+                        reanalyze_sims,
+                        c_scale,
+                        seed,
+                        &mut local_out,
+                    );
+                }
+
+                let mut eval_out = [FastSearchOutput {
+                    policy_logits: [f32::NEG_INFINITY; SIM_ACTION_COUNT],
+                    u_mean: 0.0,
+                    steps_mean: 0.0,
+                    p_comp: 0.0,
+                    p_full: 0.0,
+                }; MAX_LOCKSTEP_BATCH];
+
+                loop {
+                    let mut ready_ids = [0usize; MAX_LOCKSTEP_BATCH];
+                    let mut ready_len = 0usize;
+                    for (s_idx, &is_ready) in ready_flags.iter().enumerate().take(bsz) {
+                        if is_ready {
+                            ready_ids[ready_len] = s_idx;
+                            ready_len += 1;
+                        }
+                    }
+                    if ready_len == 0 {
+                        break;
+                    }
+                    {
+                        let mut rcs: [&IcxvRootContext; MAX_LOCKSTEP_BATCH] =
+                            [&slots[ready_ids[0]].active.as_ref().unwrap().root_ctx;
+                                MAX_LOCKSTEP_BATCH];
+                        let mut fts: [&[f32]; MAX_LOCKSTEP_BATCH] =
+                            [&slots[ready_ids[0]].search.pending_features; MAX_LOCKSTEP_BATCH];
+                        let mut lms = [0u64; MAX_LOCKSTEP_BATCH];
+                        for k in 0..ready_len {
+                            let sid = ready_ids[k];
+                            rcs[k] = &slots[sid].active.as_ref().unwrap().root_ctx;
+                            fts[k] = &slots[sid].search.pending_features;
+                            lms[k] = slots[sid].search.pending_legal_mask_u64;
+                        }
+                        dispatch_packed_fast_search_batch(
+                            model,
+                            &rcs[..ready_len],
+                            &fts[..ready_len],
+                            &lms[..ready_len],
+                            &mut eval_out,
+                        );
+                    }
+                    for k in 0..ready_len {
+                        let sid = ready_ids[k];
+                        let slot = &mut slots[sid];
+                        let progress = {
+                            let cur = slot.active.as_ref().expect("ready slot has active traj");
+                            slot.search.receive_eval_and_advance(
+                                eval_out[k],
+                                &cur.tr.task,
+                                &cur.feat_ctx,
+                                supported_mask,
+                            )
+                        };
+                        match progress {
+                            StepProgress::NeedsEval => {
+                                ready_flags[sid] = true;
+                            }
+                            StepProgress::Finished(out) => {
+                                {
+                                    let cur = slot.active.as_mut().expect("active traj");
+                                    let adv_b = cur.pending_adv_before;
+                                    cur.record_step(out, adv_b);
+                                }
+                                ready_flags[sid] = slot.advance_until_eval_or_exhausted(
+                                    &next_traj,
+                                    trajs,
+                                    model,
+                                    supported_mask,
+                                    reanalyze_sims,
+                                    c_scale,
+                                    seed,
+                                    &mut local_out,
+                                );
+                            }
+                        }
+                    }
+                }
+                local_out
+            })
+            .collect()
+    });
+
+    let mut flat: Vec<(usize, Vec<AzShardRecord>, u64)> = Vec::with_capacity(trajs.len());
+    for mut chunk in per_worker.drain(..) {
+        flat.append(&mut chunk);
+    }
+    flat.sort_by_key(|(idx, _, _)| *idx);
+    flat.into_iter().map(|(_, r, s)| (r, s)).collect()
+}
+
 /// Reanalyze saved state trajectories with an explicit Completed-Q `c_scale`.
 pub fn run_reanalyze_trajectories_with_c_scale(
     oracle: &dyn PolicyValueOracle,
@@ -2215,6 +3735,30 @@ pub fn run_reanalyze_trajectories_with_c_scale(
     c_scale: f32,
     num_threads: usize,
     seed: u64,
+) -> Result<(AzShardHeader, ActorRunSummary), String> {
+    run_reanalyze_trajectories_with_options(
+        oracle,
+        in_traj_jsonl,
+        out_shard,
+        reanalyze_sims,
+        c_scale,
+        num_threads,
+        seed,
+        MAX_LOCKSTEP_BATCH,
+    )
+}
+
+/// Reanalyze saved state trajectories with explicit Completed-Q `c_scale` and lockstep `batch_size`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_reanalyze_trajectories_with_options(
+    oracle: &dyn PolicyValueOracle,
+    in_traj_jsonl: &Path,
+    out_shard: &Path,
+    reanalyze_sims: u32,
+    c_scale: f32,
+    num_threads: usize,
+    seed: u64,
+    batch_size: usize,
 ) -> Result<(AzShardHeader, ActorRunSummary), String> {
     if reanalyze_sims == 0 {
         return Err(
@@ -2243,76 +3787,98 @@ pub fn run_reanalyze_trajectories_with_c_scale(
     }
 
     let pool = build_actor_thread_pool(num_threads);
-    let results: Vec<(Vec<AzShardRecord>, u64)> = pool.install(|| {
-        trajs
-            .par_iter()
-            .enumerate()
-            .map(|(idx, tr)| {
-                let mut ep_recs = Vec::with_capacity(tr.states.len());
-                let mut ep_sims = 0u64;
-                let comp_bonus = if tr.task.is_hard_step_quality() {
-                    HARD_THRESHOLD_COMP_BONUS
-                } else {
-                    0.0
-                };
-                let ep_feat_ctx = oracle.prepare_feature_context(
-                    &tr.task.spec,
-                    tr.task.quality_tiers,
-                    tr.task.utility_weights,
-                    tr.task.step_cost_u.clamp(0.0, 1.0),
-                    tr.task.horizon_limit.is_some(),
-                );
-                for (si, st) in tr.states.iter().enumerate() {
-                    let adv_before = tr.adv_steps_before.get(si).copied().unwrap_or(si);
-                    let horizon_rem = tr
-                        .task
-                        .horizon_limit
-                        .map(|h| h.saturating_sub(adv_before as u16));
-                    let search_cfg = ChancePuctConfig {
-                        sims: reanalyze_sims,
-                        c_scale,
-                        broken_penalty_steps: BROKEN_TERMINAL_PENALTY_STEPS,
-                        comp_bonus,
-                        root_dirichlet_alpha: 0.0,
-                        root_dirichlet_eps: 0.0,
-                        horizon_rem,
-                        ..ChancePuctConfig::default()
+    let results: Vec<(Vec<AzShardRecord>, u64)> = if let Some(model) = oracle.icxv_model()
+        && batch_size > 1
+        && !trajs.is_empty()
+    {
+        let supported_mask = oracle.supported_action_mask();
+        run_reanalyze_lockstep_icxv(
+            model,
+            &supported_mask,
+            &trajs,
+            reanalyze_sims,
+            c_scale,
+            num_threads,
+            seed,
+            batch_size,
+            &pool,
+        )
+    } else {
+        pool.install(|| {
+            trajs
+                .par_iter()
+                .enumerate()
+                .map(|(idx, tr)| {
+                    let mut ep_recs = Vec::with_capacity(tr.states.len());
+                    let mut ep_sims = 0u64;
+                    let comp_bonus = if tr.task.is_hard_step_quality() {
+                        HARD_THRESHOLD_COMP_BONUS
+                    } else {
+                        0.0
                     };
-                    let s_seed = episode_seed(seed ^ ((si as u64) << 16), idx);
-                    let Some(out) = chance_puct_search_v1_with_ctx(
-                        st,
-                        &tr.task,
-                        oracle,
-                        &search_cfg,
-                        0.0,
-                        s_seed,
-                        ep_feat_ctx.as_ref(),
-                    ) else {
-                        continue;
-                    };
-                    ep_sims += u64::from(out.simulations);
-                    let steps_rem = tr.total_adv_steps.saturating_sub(adv_before) as f32;
-                    ep_recs.push(AzShardRecord {
-                        features: out.root_features_128,
-                        policy_target: out.policy_target,
-                        legal_mask: out.legal_mask,
-                        z_mc: tr.z_mc,
-                        v_mix: out.v_mix,
-                        steps_rem,
-                        p_comp: tr.p_comp,
-                        p_full: tr.p_full,
-                        q_ratio: tr.q_ratio,
-                        tiers_hit: tr.tiers_hit,
-                        sample_weight: tr.ep_sample_weight,
-                        is_full_search: 1,
-                        pad: [0; 3],
-                        pad2: 0,
-                    });
-                }
-                (ep_recs, ep_sims)
-            })
-            .collect()
-    });
+                    let ep_feat_ctx = oracle.prepare_feature_context(
+                        &tr.task.spec,
+                        tr.task.quality_tiers,
+                        tr.task.utility_weights,
+                        tr.task.step_cost_u.clamp(0.0, 1.0),
+                        tr.task.horizon_limit.is_some(),
+                    );
+                    let ep_root_ctx = ep_feat_ctx
+                        .as_ref()
+                        .and_then(|fc| oracle.prepare_root(fc.root_template()));
+                    for (si, st) in tr.states.iter().enumerate() {
+                        let adv_before = tr.adv_steps_before.get(si).copied().unwrap_or(si);
+                        let horizon_rem = tr
+                            .task
+                            .horizon_limit
+                            .map(|h| h.saturating_sub(adv_before as u16));
+                        let search_cfg = ChancePuctConfig {
+                            sims: reanalyze_sims,
+                            c_scale,
+                            broken_penalty_steps: BROKEN_TERMINAL_PENALTY_STEPS,
+                            comp_bonus,
+                            root_dirichlet_alpha: 0.0,
+                            root_dirichlet_eps: 0.0,
+                            horizon_rem,
+                            ..ChancePuctConfig::default()
+                        };
+                        let s_seed = episode_seed(seed ^ ((si as u64) << 16), idx);
+                        let Some(out) = chance_puct_search_v1_with_ctx(
+                            st,
+                            &tr.task,
+                            oracle,
+                            &search_cfg,
+                            0.0,
+                            s_seed,
+                            ep_feat_ctx.as_ref(),
+                            ep_root_ctx.as_ref(),
+                        ) else {
+                            continue;
+                        };
+                        ep_sims += u64::from(out.simulations);
+                        let steps_rem = tr.total_adv_steps.saturating_sub(adv_before) as f32;
+                        ep_recs.push(AzShardRecord {
+                            features: out.root_features_128,
+                            policy_target: out.policy_target,
+                            legal_mask: out.legal_mask,
+                            z_mc: tr.z_mc,
+                            v_mix: out.v_mix,
+                            steps_rem,
+                            p_comp: tr.p_comp,
+                            p_full: tr.p_full,
+                            q_ratio: tr.q_ratio,
+                            tiers_hit: tr.tiers_hit,
+                            sample_weight: tr.ep_sample_weight,
+                            is_full_search: 1,
+                            pad: [0; 3],
+                            pad2: 0,
+                        });
+                    }
+                    (ep_recs, ep_sims)
+                })
+                .collect()
+        })
+    };
 
     let mut writer = AzShardWriter::create(out_shard)
         .map_err(|e| format!("failed to create shard {}: {e}", out_shard.display()))?;
@@ -2469,6 +4035,9 @@ fn eval_single_val_ood_case(
         task.step_cost_u.clamp(0.0, 1.0),
         task.horizon_limit.is_some(),
     );
+    let ep_root_ctx = ep_feat_ctx
+        .as_ref()
+        .and_then(|fc| oracle.prepare_root(fc.root_template()));
     let mut state = ExpertState::initial(spec);
     let mut rng = FastRng::new(case.episode_seed);
 
@@ -2515,6 +4084,7 @@ fn eval_single_val_ood_case(
             0.0,
             search_seed,
             ep_feat_ctx.as_ref(),
+            ep_root_ctx.as_ref(),
         ) else {
             break;
         };
@@ -2583,6 +4153,318 @@ pub fn run_val_ood_v1_eval(
     )
 }
 
+struct ActiveValOodCase<'a> {
+    case: &'a ValOodCase,
+    t0: Instant,
+    feat_ctx: StaticFeatureContextV1,
+    root_ctx: IcxvRootContext,
+    state: ExpertState,
+    rng: FastRng,
+    preds_u: Vec<f32>,
+    preds_s: Vec<f32>,
+    adv_before: Vec<usize>,
+    steps: usize,
+    adv_steps: usize,
+    sims_total: u64,
+    truncated: bool,
+}
+
+impl<'a> ActiveValOodCase<'a> {
+    fn new(case: &'a ValOodCase, model: &IcxvModel) -> Self {
+        let task = &case.task;
+        let feat_ctx = StaticFeatureContextV1::new(
+            &task.spec,
+            task.quality_tiers,
+            task.utility_weights,
+            task.step_cost_u.clamp(0.0, 1.0),
+            task.horizon_limit.is_some(),
+        );
+        let root_ctx = model.prepare_root_from_features(feat_ctx.root_template());
+        Self {
+            case,
+            t0: Instant::now(),
+            feat_ctx,
+            root_ctx,
+            state: ExpertState::initial(&task.spec),
+            rng: FastRng::new(case.episode_seed),
+            preds_u: Vec::with_capacity(32),
+            preds_s: Vec::with_capacity(32),
+            adv_before: Vec::with_capacity(32),
+            steps: 0,
+            adv_steps: 0,
+            sims_total: 0,
+            truncated: false,
+        }
+    }
+
+    fn apply_search_output(&mut self, out: ChanceSearchOutput) -> bool {
+        self.preds_u.push(out.root_nn_u_raw);
+        self.preds_s.push(out.root_nn_steps);
+        self.adv_before.push(self.adv_steps);
+        self.sims_total += u64::from(out.simulations);
+
+        let act = out.best_action;
+        if act.advances_step() {
+            self.adv_steps += 1;
+        }
+        self.steps += 1;
+
+        let Some(next_st) =
+            sample_next_state(&self.state, &self.case.task.spec, act, &mut self.rng)
+        else {
+            return false;
+        };
+        self.state = next_st;
+        true
+    }
+
+    fn finalize(self) -> ValOodEpisodeOutcome {
+        let task = &self.case.task;
+        let spec = &task.spec;
+        let completed = self.state.is_completed(spec) && !self.truncated;
+        let utility = if completed {
+            task.terminal_utility(&self.state)
+        } else {
+            0.0
+        };
+        let full_goal = completed && task.reached_full_goal(&self.state);
+        let mut u_err_sum = 0.0f64;
+        let mut s_err_sum = 0.0f64;
+        for i in 0..self.preds_u.len() {
+            u_err_sum += f64::from((self.preds_u[i] - utility).abs());
+            let true_rem = self.adv_steps.saturating_sub(self.adv_before[i]) as f32;
+            s_err_sum += f64::from((self.preds_s[i] - true_rem).abs());
+        }
+        ValOodEpisodeOutcome {
+            case_index: self.case.case_index,
+            bucket: self.case.bucket,
+            completed,
+            full_goal,
+            utility,
+            steps: self.steps,
+            adv_steps: self.adv_steps,
+            sims_total: self.sims_total,
+            elapsed_us: self.t0.elapsed().as_micros() as u64,
+            u_raw_abs_err_sum: u_err_sum,
+            e_steps_abs_err_sum: s_err_sum,
+            cal_samples: self.preds_u.len(),
+        }
+    }
+}
+
+struct ValOodLockstepSlot<'a> {
+    search: StepSearchMachine,
+    active: Option<ActiveValOodCase<'a>>,
+}
+
+impl<'a> ValOodLockstepSlot<'a> {
+    fn new() -> Self {
+        Self {
+            search: StepSearchMachine::new(),
+            active: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_until_eval_or_exhausted(
+        &mut self,
+        next_case: &AtomicUsize,
+        suite: &'a [ValOodCase],
+        model: &IcxvModel,
+        supported_mask: &[bool; NUM_ACTIONS],
+        sims_per_step: u32,
+        c_scale: f32,
+        completed_out: &mut Vec<ValOodEpisodeOutcome>,
+    ) -> bool {
+        loop {
+            if self.active.is_none() {
+                let idx = next_case.fetch_add(1, Ordering::Relaxed);
+                if idx >= suite.len() {
+                    return false;
+                }
+                self.active = Some(ActiveValOodCase::new(&suite[idx], model));
+            }
+            let cur = self.active.as_mut().expect("active val_ood case");
+            let task = &cur.case.task;
+            let spec = &task.spec;
+            while !cur.state.is_terminal(spec) {
+                if let Some(h_lim) = task.horizon_limit
+                    && cur.adv_steps >= usize::from(h_lim)
+                {
+                    cur.truncated = true;
+                    break;
+                }
+                if cur.steps >= MAX_EPISODE_STEPS {
+                    cur.truncated = true;
+                    break;
+                }
+                let horizon_rem = task
+                    .horizon_limit
+                    .map(|h| h.saturating_sub(cur.adv_steps as u16));
+                let search_cfg = ChancePuctConfig {
+                    sims: sims_per_step,
+                    c_scale,
+                    broken_penalty_steps: 0.0,
+                    comp_bonus: 0.0,
+                    root_prior_temp: 1.0,
+                    root_dirichlet_alpha: 0.0,
+                    root_dirichlet_eps: 0.0,
+                    horizon_rem,
+                    ..ChancePuctConfig::default()
+                };
+                let search_seed = cur.rng.next_u64();
+                match self.search.start_step(
+                    &cur.state,
+                    task,
+                    &cur.feat_ctx,
+                    supported_mask,
+                    &search_cfg,
+                    0.0,
+                    search_seed,
+                ) {
+                    None => break,
+                    Some(StepProgress::NeedsEval) => return true,
+                    Some(StepProgress::Finished(out)) => {
+                        if !cur.apply_search_output(out) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let done = self.active.take().expect("active val_ood case");
+            completed_out.push(done.finalize());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_val_ood_cases_lockstep_icxv(
+    model: &IcxvModel,
+    supported_mask: &[bool; NUM_ACTIONS],
+    suite: &[ValOodCase],
+    sims_per_step: u32,
+    c_scale: f32,
+    num_threads: usize,
+    batch_size: usize,
+    pool: &rayon::ThreadPool,
+) -> Vec<ValOodEpisodeOutcome> {
+    let bsz = batch_size.clamp(1, MAX_LOCKSTEP_BATCH);
+    let num_workers = num_threads.clamp(1, 64).min(suite.len().max(1));
+    let next_case = AtomicUsize::new(0);
+
+    let mut per_worker: Vec<Vec<ValOodEpisodeOutcome>> = pool.install(|| {
+        (0..num_workers)
+            .into_par_iter()
+            .map(|_| {
+                let mut slots: Vec<ValOodLockstepSlot<'_>> =
+                    (0..bsz).map(|_| ValOodLockstepSlot::new()).collect();
+                let mut local_out: Vec<ValOodEpisodeOutcome> = Vec::new();
+                let mut ready_flags = [false; MAX_LOCKSTEP_BATCH];
+
+                for (s_idx, slot) in slots.iter_mut().enumerate() {
+                    ready_flags[s_idx] = slot.advance_until_eval_or_exhausted(
+                        &next_case,
+                        suite,
+                        model,
+                        supported_mask,
+                        sims_per_step,
+                        c_scale,
+                        &mut local_out,
+                    );
+                }
+
+                let mut eval_out = [FastSearchOutput {
+                    policy_logits: [f32::NEG_INFINITY; SIM_ACTION_COUNT],
+                    u_mean: 0.0,
+                    steps_mean: 0.0,
+                    p_comp: 0.0,
+                    p_full: 0.0,
+                }; MAX_LOCKSTEP_BATCH];
+
+                loop {
+                    let mut ready_ids = [0usize; MAX_LOCKSTEP_BATCH];
+                    let mut ready_len = 0usize;
+                    for (s_idx, &is_ready) in ready_flags.iter().enumerate().take(bsz) {
+                        if is_ready {
+                            ready_ids[ready_len] = s_idx;
+                            ready_len += 1;
+                        }
+                    }
+                    if ready_len == 0 {
+                        break;
+                    }
+                    {
+                        let mut rcs: [&IcxvRootContext; MAX_LOCKSTEP_BATCH] =
+                            [&slots[ready_ids[0]].active.as_ref().unwrap().root_ctx;
+                                MAX_LOCKSTEP_BATCH];
+                        let mut fts: [&[f32]; MAX_LOCKSTEP_BATCH] =
+                            [&slots[ready_ids[0]].search.pending_features; MAX_LOCKSTEP_BATCH];
+                        let mut lms = [0u64; MAX_LOCKSTEP_BATCH];
+                        for k in 0..ready_len {
+                            let sid = ready_ids[k];
+                            rcs[k] = &slots[sid].active.as_ref().unwrap().root_ctx;
+                            fts[k] = &slots[sid].search.pending_features;
+                            lms[k] = slots[sid].search.pending_legal_mask_u64;
+                        }
+                        dispatch_packed_fast_search_batch(
+                            model,
+                            &rcs[..ready_len],
+                            &fts[..ready_len],
+                            &lms[..ready_len],
+                            &mut eval_out,
+                        );
+                    }
+                    for k in 0..ready_len {
+                        let sid = ready_ids[k];
+                        let slot = &mut slots[sid];
+                        let progress = {
+                            let cur = slot.active.as_ref().expect("ready slot has active case");
+                            slot.search.receive_eval_and_advance(
+                                eval_out[k],
+                                &cur.case.task,
+                                &cur.feat_ctx,
+                                supported_mask,
+                            )
+                        };
+                        match progress {
+                            StepProgress::NeedsEval => {
+                                ready_flags[sid] = true;
+                            }
+                            StepProgress::Finished(out) => {
+                                let stepped = {
+                                    let cur = slot.active.as_mut().expect("active case");
+                                    cur.apply_search_output(out)
+                                };
+                                if !stepped {
+                                    let done = slot.active.take().expect("active case");
+                                    local_out.push(done.finalize());
+                                }
+                                ready_flags[sid] = slot.advance_until_eval_or_exhausted(
+                                    &next_case,
+                                    suite,
+                                    model,
+                                    supported_mask,
+                                    sims_per_step,
+                                    c_scale,
+                                    &mut local_out,
+                                );
+                            }
+                        }
+                    }
+                }
+                local_out
+            })
+            .collect()
+    });
+
+    let mut outcomes: Vec<ValOodEpisodeOutcome> = Vec::with_capacity(suite.len());
+    for mut chunk in per_worker.drain(..) {
+        outcomes.append(&mut chunk);
+    }
+    outcomes.sort_by_key(|o| o.case_index);
+    outcomes
+}
+
 /// Evaluate a [`PolicyValueOracle`] across `val_ood_v1` with an explicit Completed-Q `c_scale`.
 pub fn run_val_ood_v1_eval_with_c_scale(
     oracle: &dyn PolicyValueOracle,
@@ -2590,15 +4472,50 @@ pub fn run_val_ood_v1_eval_with_c_scale(
     c_scale: f32,
     num_threads: usize,
 ) -> ValOodReport {
+    run_val_ood_v1_eval_with_options(
+        oracle,
+        sims_per_step,
+        c_scale,
+        num_threads,
+        MAX_LOCKSTEP_BATCH,
+    )
+}
+
+/// Evaluate a [`PolicyValueOracle`] across `val_ood_v1` with explicit `c_scale` and lockstep `batch_size`.
+pub fn run_val_ood_v1_eval_with_options(
+    oracle: &dyn PolicyValueOracle,
+    sims_per_step: u32,
+    c_scale: f32,
+    num_threads: usize,
+    batch_size: usize,
+) -> ValOodReport {
     let suite = build_frozen_val_ood_v1();
     let t0 = Instant::now();
     let pool = build_actor_thread_pool(num_threads);
-    let outcomes: Vec<ValOodEpisodeOutcome> = pool.install(|| {
-        suite
-            .par_iter()
-            .map(|c| eval_single_val_ood_case(c, oracle, sims_per_step, c_scale))
-            .collect()
-    });
+    let outcomes: Vec<ValOodEpisodeOutcome> = if let Some(model) = oracle.icxv_model()
+        && sims_per_step > 0
+        && batch_size > 1
+        && !suite.is_empty()
+    {
+        let supported_mask = oracle.supported_action_mask();
+        run_val_ood_cases_lockstep_icxv(
+            model,
+            &supported_mask,
+            &suite,
+            sims_per_step,
+            c_scale,
+            num_threads,
+            batch_size,
+            &pool,
+        )
+    } else {
+        pool.install(|| {
+            suite
+                .par_iter()
+                .map(|c| eval_single_val_ood_case(c, oracle, sims_per_step, c_scale))
+                .collect()
+        })
+    };
     let wall_secs = t0.elapsed().as_secs_f64();
     aggregate_val_ood_report(&outcomes, wall_secs)
 }
@@ -3556,6 +5473,236 @@ mod tests {
                 (r.sample_weight - 1.0).abs() < 1e-6 || r.sample_weight == 0.0,
                 "on_policy_calib must use unbiased weight 1.0 (or 0.0 if truncated), got {}",
                 r.sample_weight
+            );
+        }
+    }
+
+    #[test]
+    fn b8_lockstep_matches_b1_within_1e4_across_selfplay_reanalyze_and_val_ood() {
+        use craft_rl::{
+            BackboneId, BlockParams, FilmParams, ICXV_ABI_VERSION_V1, ICXV_DEFAULT_FEATURE_MASK_HI,
+            ICXV_DEFAULT_FEATURE_MASK_LO, ICXV_FEATURE_DIM_V1, ICXV_FLAG_HAS_FILM,
+            ICXV_FLAG_HAS_HEAD_ACT, ICXV_HEADER_SIZE, IcxvCheckpoint, IcxvHeader, IcxvWeights,
+            LayerNormParams, LinearParams, WeightDtype, canonical_action_table_v1,
+            canonical_feature_schema_v1, canonical_film_spec_v1, canonical_head_spec_v1,
+        };
+
+        let make_lin = |in_d: usize, out_d: usize, seed: u64| -> LinearParams {
+            let mut s = seed;
+            let mut next = || {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (((s >> 33) as f32) / (u32::MAX as f32) - 0.5) * 0.08
+            };
+            LinearParams {
+                out_dim: out_d,
+                in_dim: in_d,
+                weight: (0..in_d * out_d).map(|_| next()).collect(),
+                bias: (0..out_d).map(|_| next() * 0.1).collect(),
+            }
+        };
+        let make_ln = |h: usize| LayerNormParams {
+            gamma: vec![1.0; h],
+            beta: vec![0.0; h],
+        };
+
+        let d = ICXV_FEATURE_DIM_V1;
+        let h = 128usize;
+        let num_blocks = 2usize;
+        let action_table = canonical_action_table_v1();
+        let head_spec = canonical_head_spec_v1();
+        let num_actions = action_table.len();
+        let num_value_logits: usize = head_spec.entries.iter().map(|e| usize::from(e.dim)).sum();
+        let film_spec = canonical_film_spec_v1(num_blocks as u16);
+        let film_out = (film_spec.apply_mask.count_ones() as usize) * 2 * h;
+
+        let ckpt = IcxvCheckpoint {
+            header: IcxvHeader {
+                abi_version: ICXV_ABI_VERSION_V1,
+                header_size: ICXV_HEADER_SIZE as u16,
+                tlv_count: 0,
+                flags: ICXV_FLAG_HAS_FILM | ICXV_FLAG_HAS_HEAD_ACT,
+                weight_dtype: WeightDtype::Fp16,
+                backbone_id: BackboneId::PreLnSilu,
+                reserved0: 0,
+                feature_dim: d as u16,
+                hidden_dim: h as u16,
+                ff_dim: h as u16,
+                num_blocks: num_blocks as u16,
+                num_actions: num_actions as u16,
+                num_value_logits: num_value_logits as u16,
+                reserved1: 0,
+                feature_mask_lo: ICXV_DEFAULT_FEATURE_MASK_LO,
+                feature_mask_hi: ICXV_DEFAULT_FEATURE_MASK_HI,
+                tensor_offset: 0,
+                tensor_bytes: 0,
+            },
+            action_table,
+            feature_schema: canonical_feature_schema_v1(),
+            head_spec,
+            film_spec: Some(film_spec.clone()),
+            metadata_json: None,
+            weights: IcxvWeights {
+                stem: make_lin(d, h, 701),
+                film: Some(FilmParams {
+                    fc1: make_lin(
+                        usize::from(film_spec.cond_dim),
+                        usize::from(film_spec.film_hidden),
+                        702,
+                    ),
+                    fc2: make_lin(usize::from(film_spec.film_hidden), film_out, 703),
+                }),
+                blocks: (0..num_blocks)
+                    .map(|i| BlockParams::PreLnSilu {
+                        ln: make_ln(h),
+                        fc1: make_lin(h, h, 800 + i as u64 * 10),
+                        fc2: make_lin(h, h, 805 + i as u64 * 10),
+                    })
+                    .collect(),
+                head_ln: make_ln(h),
+                policy: make_lin(h, num_actions, 901),
+                value: make_lin(h, num_value_logits, 902),
+            },
+            fnv1a_64: 0,
+            sha256: [0u8; 32],
+        };
+        let bytes = ckpt.to_bytes().expect("serialize synthetic FP16 ICXV");
+        let oracle = IcxvPolicyValueOracle::from_bytes(&bytes).expect("load ICXV oracle");
+        let dir = tempdir().expect("tempdir");
+
+        // 1. Self-Play: 16 episodes (mixed 25% 32-sim / 75% 8-sim) B=1 vs B=8 exact equivalence!
+        let sp_b1 = dir.path().join("sp_b1.azshard");
+        let sp_b8 = dir.path().join("sp_b8.azshard");
+        let tr_b1 = dir.path().join("sp_b1.aztraj");
+        let tr_b8 = dir.path().join("sp_b8.aztraj");
+        let base_cfg = ActorV1Config {
+            episodes: 16,
+            num_threads: 2,
+            full_search_prob: 0.25,
+            full_sims: 32,
+            fast_sims: 8,
+            seed: 4242,
+            ..ActorV1Config::default()
+        };
+        let (_, sum_b1) = run_actor_v1_self_play(
+            &oracle,
+            &ActorV1Config {
+                batch_size: 1,
+                ..base_cfg.clone()
+            },
+            &sp_b1,
+            Some(&tr_b1),
+        )
+        .expect("B=1 self-play");
+        let (_, sum_b8) = run_actor_v1_self_play(
+            &oracle,
+            &ActorV1Config {
+                batch_size: 8,
+                ..base_cfg.clone()
+            },
+            &sp_b8,
+            Some(&tr_b8),
+        )
+        .expect("B=8 self-play");
+
+        let (_, recs_b1) = read_shard_file(&sp_b1).expect("read B=1 shard");
+        let (_, recs_b8) = read_shard_file(&sp_b8).expect("read B=8 shard");
+        assert_eq!(recs_b1.len(), recs_b8.len(), "record count mismatch");
+        assert_eq!(sum_b1.total_sims, sum_b8.total_sims, "sim count mismatch");
+        let mut max_pol_diff = 0.0f32;
+        let mut max_vmix_diff = 0.0f32;
+        for (i, (r1, r8)) in recs_b1.iter().zip(recs_b8.iter()).enumerate() {
+            assert_eq!(r1.legal_mask, r8.legal_mask, "legal_mask mismatch at {i}");
+            assert_eq!(r1.is_full_search, r8.is_full_search, "full flag at {i}");
+            assert_eq!(r1.z_mc, r8.z_mc, "z_mc mismatch at {i}");
+            assert_eq!(r1.steps_rem, r8.steps_rem, "steps_rem mismatch at {i}");
+            assert_eq!(r1.p_comp, r8.p_comp, "p_comp mismatch at {i}");
+            assert_eq!(r1.p_full, r8.p_full, "p_full mismatch at {i}");
+            assert!(r8.v_mix.is_finite(), "non-finite v_mix at {i}");
+            max_vmix_diff = max_vmix_diff.max((r1.v_mix - r8.v_mix).abs());
+            for a in 0..ACT_DIM {
+                assert!(
+                    r8.policy_target[a].is_finite(),
+                    "non-finite policy at {i}/{a}"
+                );
+                max_pol_diff = max_pol_diff.max((r1.policy_target[a] - r8.policy_target[a]).abs());
+            }
+        }
+        assert!(
+            max_pol_diff < 1e-4,
+            "self-play B=8 vs B=1 max policy diff {max_pol_diff} >= 1e-4"
+        );
+        assert!(
+            max_vmix_diff < 1e-4,
+            "self-play B=8 vs B=1 max v_mix diff {max_vmix_diff} >= 1e-4"
+        );
+
+        // 2. Reanalyze: B=1 vs B=8 on same trajectories
+        let rean_b1 = dir.path().join("rean_b1.azshard");
+        let rean_b8 = dir.path().join("rean_b8.azshard");
+        run_reanalyze_trajectories_with_options(&oracle, &tr_b1, &rean_b1, 16, 0.20, 2, 7777, 1)
+            .expect("B=1 reanalyze");
+        run_reanalyze_trajectories_with_options(&oracle, &tr_b1, &rean_b8, 16, 0.20, 2, 7777, 8)
+            .expect("B=8 reanalyze");
+        let (_, rr1) = read_shard_file(&rean_b1).expect("read rean B=1");
+        let (_, rr8) = read_shard_file(&rean_b8).expect("read rean B=8");
+        assert_eq!(rr1.len(), rr8.len());
+        let mut max_r_pol = 0.0f32;
+        let mut max_r_vmix = 0.0f32;
+        for (r1, r8) in rr1.iter().zip(rr8.iter()) {
+            assert_eq!(r1.legal_mask, r8.legal_mask);
+            max_r_vmix = max_r_vmix.max((r1.v_mix - r8.v_mix).abs());
+            for a in 0..ACT_DIM {
+                max_r_pol = max_r_pol.max((r1.policy_target[a] - r8.policy_target[a]).abs());
+            }
+        }
+        assert!(
+            max_r_pol < 1e-4 && max_r_vmix < 1e-4,
+            "reanalyze B=8 vs B=1 diff pol={max_r_pol}, v_mix={max_r_vmix}"
+        );
+
+        // 3. val-ood-v1 lockstep (16 frozen cases across buckets, sims=16): B=1 vs B=8
+        let full_suite = build_frozen_val_ood_v1();
+        let sample_cases: Vec<ValOodCase> =
+            full_suite.iter().step_by(30).take(16).cloned().collect();
+        let pool = build_actor_thread_pool(2);
+        let out_v1: Vec<ValOodEpisodeOutcome> = sample_cases
+            .iter()
+            .map(|c| eval_single_val_ood_case(c, &oracle, 16, 0.20))
+            .collect();
+        let out_v8 = run_val_ood_cases_lockstep_icxv(
+            oracle.model(),
+            &oracle.supported_action_mask(),
+            &sample_cases,
+            16,
+            0.20,
+            2,
+            8,
+            &pool,
+        );
+        assert_eq!(out_v1.len(), out_v8.len());
+        for (o1, o8) in out_v1.iter().zip(out_v8.iter()) {
+            assert_eq!(o1.case_index, o8.case_index);
+            assert_eq!(
+                o1.completed, o8.completed,
+                "case {} completed",
+                o1.case_index
+            );
+            assert_eq!(
+                o1.full_goal, o8.full_goal,
+                "case {} full_goal",
+                o1.case_index
+            );
+            assert_eq!(o1.steps, o8.steps, "case {} steps", o1.case_index);
+            assert_eq!(o1.sims_total, o8.sims_total, "case {} sims", o1.case_index);
+            assert!((o1.utility - o8.utility).abs() < 1e-6);
+            assert!(
+                (o1.u_raw_abs_err_sum - o8.u_raw_abs_err_sum).abs() < 1e-3,
+                "case {} u_err diff: {} vs {}",
+                o1.case_index,
+                o1.u_raw_abs_err_sum,
+                o8.u_raw_abs_err_sum
             );
         }
     }

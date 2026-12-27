@@ -1,13 +1,15 @@
+use craft_sim::DoHJob;
 use eframe::egui;
 use rl_models::{APP_MAX_ABI, CompatibilityStatus, ModelCapabilities};
 use updater::{UpdateChannel, current_platform_key};
 
-use crate::config::{MirrorPreference, OverlayPresetMode, ThemeMode};
-use crate::state::{AppState, Message, UpdaterUiState};
+use crate::config::{MirrorPreference, OverlayAnchor, OverlayPresetMode, ThemeMode};
+use crate::state::{AppState, Message, PendingRetentionChange, UpdaterUiState};
 use crate::theme::{
-    Palette, accent_frame, alt_frame, card_frame, chip_button, danger_frame, disabled_button,
-    disabled_frame, metric_progress_bar, pill_badge, primary_button, secondary_button,
-    segmented_toggle_2, segmented_toggle_3, segmented_toggle_4, toggle_switch,
+    Palette, accent_frame, alt_frame, card_frame, chip_button, danger_button, danger_frame,
+    danger_outline_button, disabled_button, disabled_frame, metric_progress_bar, pill_badge,
+    primary_button, secondary_button, segmented_toggle_2, segmented_toggle_2_ex,
+    segmented_toggle_3, segmented_toggle_4, toggle_switch,
 };
 use crate::ui::DESKTOP_SCROLL_SOURCE;
 
@@ -82,6 +84,14 @@ fn appearance_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mu
             )
         };
         ui.label(egui::RichText::new(cfg_hint).size(12.0).color(p.text_muted));
+        if state.config.theme_mode == ThemeMode::System && state.detected_system_dark.is_none() {
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new("当前桌面环境未能读取系统主题，默认使用浅色外观")
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
+        }
     });
 }
 
@@ -112,7 +122,9 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                 pill_badge(ui, "未加载权重（启发式回退）", p.winrate, p.winrate_soft);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary_button(ui, "刷新清单", p).clicked() {
+                if state.manifest_refreshing {
+                    let _ = disabled_button(ui, "刷新中…", p);
+                } else if secondary_button(ui, "刷新清单", p).clicked() {
                     actions.push(Message::RefreshModelManifest);
                 }
             });
@@ -169,13 +181,58 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
             }
         });
 
+        if let Some(ref dl) = state.model_download {
+            ui.add_space(7.0);
+            accent_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let dl_mb = dl.downloaded_bytes as f64 / (1024.0 * 1024.0);
+                let total_mb = dl.total_bytes as f64 / (1024.0 * 1024.0);
+                metric_progress_bar(
+                    ui,
+                    &format!("正在下载 {}（{}）", dl.display_name, dl.source_label),
+                    &format!("{dl_mb:.2} / {total_mb:.2} MB ({}%)", dl.progress_pct()),
+                    dl.progress_ratio(),
+                    None,
+                    p.accent_solid,
+                    p,
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, "取消下载", p).clicked() {
+                        actions.push(Message::CancelModelDownload);
+                    }
+                });
+            });
+        }
+
         if let Some(ref banner) = state.model_status_banner {
             ui.add_space(6.0);
             pill_badge(ui, banner, p.accent_text, p.accent_soft);
         }
 
+        if state.model_manifest.is_none() && !active.loaded_in_memory {
+            ui.add_space(8.0);
+            accent_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+                    ui.label(
+                        egui::RichText::new("尚未下载 AI 决策模型，点击获取推荐模型以启用完整求解")
+                            .size(12.0)
+                            .color(p.accent_text),
+                    );
+                    if state.manifest_refreshing {
+                        let _ = disabled_button(ui, "正在获取…", p);
+                    } else if primary_button(ui, "获取推荐模型", p).clicked() {
+                        actions.push(Message::RefreshModelManifest);
+                    }
+                });
+            });
+        }
+
         if let Some(ref manifest) = state.model_manifest {
             ui.add_space(8.0);
+            let download_busy = state.model_download.is_some();
             for entry in manifest.models_by_released_at_desc() {
                 let is_active = entry.id == active.id;
                 let compat = entry.compatibility();
@@ -212,7 +269,6 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                                     p.danger,
                                     p.danger_soft,
                                 );
-                                let _ = disabled_button(ui, "需升级客户端", p);
                             });
                         });
                     }
@@ -245,13 +301,15 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                                     p.text_muted,
                                     p.surface,
                                 );
-                                if is_active {
+                                if is_active && active.loaded_in_memory {
                                     pill_badge(ui, "当前使用", p.progress, p.progress_soft);
                                 } else if is_local {
-                                    if primary_button(ui, "热切换", p).clicked() {
+                                    if secondary_button(ui, "切换使用", p).clicked() {
                                         actions.push(Message::ActivateModel(entry.id.clone()));
                                     }
-                                } else if secondary_button(ui, "下载并校验", p).clicked() {
+                                } else if download_busy {
+                                    let _ = disabled_button(ui, "下载中…", p);
+                                } else if primary_button(ui, "下载并启用", p).clicked() {
                                     actions.push(Message::DownloadModel(entry.id.clone()));
                                 }
                             });
@@ -291,7 +349,13 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                 .color(p.text_muted),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary_button(ui, "检查更新", p).clicked() {
+                let busy = matches!(
+                    state.updater_state,
+                    UpdaterUiState::Checking | UpdaterUiState::Downloading { .. }
+                );
+                if busy {
+                    let _ = disabled_button(ui, "检查更新", p);
+                } else if secondary_button(ui, "检查更新", p).clicked() {
                     actions.push(Message::CheckForUpdates);
                 }
             });
@@ -394,37 +458,75 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
             }
             UpdaterUiState::Downloading {
                 version,
+                downloaded_bytes,
+                total_bytes,
                 progress,
                 source_label,
             } => {
+                let dl_mb = *downloaded_bytes as f64 / (1024.0 * 1024.0);
+                let total_mb = *total_bytes as f64 / (1024.0 * 1024.0);
+                let ratio = if *total_bytes > 0 {
+                    (*downloaded_bytes as f32 / *total_bytes as f32).clamp(0.0, 1.0)
+                } else {
+                    *progress as f32 / 100.0
+                };
                 metric_progress_bar(
                     ui,
                     &format!("正在从 {source_label} 下载 v{version}"),
-                    &format!("{progress}%"),
-                    *progress as f32 / 100.0,
+                    &format!("{dl_mb:.2} / {total_mb:.2} MB ({progress}%)"),
+                    ratio,
                     None,
                     p.accent_solid,
                     p,
                 );
+                ui.add_space(5.0);
+                if secondary_button(ui, "取消下载", p).clicked() {
+                    actions.push(Message::CancelUpdateDownload);
+                }
             }
             UpdaterUiState::Staged {
                 version,
                 sha256_verified,
             } => {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
                     pill_badge(
                         ui,
                         &format!(
                             "v{version} 已就绪{}",
-                            if *sha256_verified { " · SHA-256 通过" } else { "" }
+                            if *sha256_verified { " · 校验通过" } else { "" }
                         ),
                         p.progress,
                         p.progress_soft,
                     );
-                    if primary_button(ui, "重启并应用更新", p).clicked() {
-                        actions.push(Message::ApplyStagedUpdate);
+                    if state.sim_mode {
+                        let _ = disabled_button(ui, "重启并应用更新（沙盒模式禁用）", p);
+                    } else if state.confirm_apply_update {
+                        if danger_button(ui, "确认重启并替换当前程序？", p).clicked() {
+                            actions.push(Message::ConfirmApplyStagedUpdate);
+                        }
+                        if secondary_button(ui, "取消", p).clicked() {
+                            actions.push(Message::CancelApplyStagedUpdate);
+                        }
+                    } else if primary_button(ui, "重启并应用更新", p).clicked() {
+                        actions.push(Message::RequestApplyStagedUpdate);
                     }
                 });
+                if let Some((ref err, ref dir_opt)) = state.apply_update_error {
+                    ui.add_space(6.0);
+                    danger_frame(p).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                            ui.label(egui::RichText::new(err).size(12.0).color(p.danger));
+                            if let Some(dir) = dir_opt
+                                && secondary_button(ui, "打开下载目录手动替换", p).clicked()
+                            {
+                                actions.push(Message::OpenDirectory(dir.clone()));
+                            }
+                        });
+                    });
+                }
             }
             UpdaterUiState::ManualOnly { version, reason } => {
                 pill_badge(
@@ -483,13 +585,14 @@ fn overlay_and_api_card(
                 actions.push(Message::ToggleOverlay);
             }
 
-            let (clean_r, debug_r) = segmented_toggle_2(
+            let (clean_r, debug_r) = segmented_toggle_2_ex(
                 ui,
                 "settings_overlay_preset",
-                "简洁模式",
-                "完整调试",
+                "简洁",
+                "调试",
                 state.config.overlay_preset == OverlayPresetMode::Clean,
                 24.0,
+                !state.overlay_enabled,
                 p,
             );
             if clean_r.clicked() {
@@ -497,6 +600,120 @@ fn overlay_and_api_card(
             }
             if debug_r.clicked() {
                 actions.push(Message::SetOverlayPreset(OverlayPresetMode::Debug));
+            }
+        });
+
+        if state.overlay_enabled
+            && let Some(ref ovl_err) = status.last_error
+        {
+            ui.add_space(7.0);
+            danger_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                    ui.label(
+                        egui::RichText::new(format!("浮层启动异常：{ovl_err}"))
+                            .size(12.0)
+                            .color(p.danger),
+                    );
+                    if secondary_button(ui, "重试启动浮层", p).clicked() {
+                        actions.push(Message::RetryOverlay);
+                    }
+                });
+            });
+        } else if state.overlay_enabled && !layers.any_enabled() {
+            ui.add_space(6.0);
+            pill_badge(ui, "当前未开启任何浮层内容", p.winrate, p.winrate_soft);
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
+            ui.label(
+                egui::RichText::new("停靠位置")
+                    .size(12.0)
+                    .color(p.text_muted),
+            );
+            let anchor_idx = OverlayAnchor::ALL
+                .iter()
+                .position(|&a| a == state.config.overlay_anchor)
+                .unwrap_or(0);
+            if let Some(idx) = segmented_toggle_4(
+                ui,
+                "overlay_anchor_toggle",
+                OverlayAnchor::ALL.map(OverlayAnchor::label),
+                anchor_idx,
+                24.0,
+                p,
+            ) {
+                actions.push(Message::SetOverlayAnchor(OverlayAnchor::ALL[idx]));
+            }
+
+            if toggle_switch(
+                ui,
+                "overlay_hide_when_idle",
+                state.config.overlay_hide_when_idle,
+                "仅在制作中显示（待机自动隐藏）",
+                p,
+            )
+            .clicked()
+            {
+                actions.push(Message::SetOverlayHideWhenIdle(
+                    !state.config.overlay_hide_when_idle,
+                ));
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(12.0, 6.0);
+            if toggle_switch(
+                ui,
+                "overlay_compact_mode",
+                state.config.overlay_compact_mode,
+                "紧凑模式（精简高度）",
+                p,
+            )
+            .clicked()
+            {
+                actions.push(Message::SetOverlayCompactMode(
+                    !state.config.overlay_compact_mode,
+                ));
+            }
+            if !state.config.overlay_compact_mode
+                && toggle_switch(
+                    ui,
+                    "overlay_show_sparkline",
+                    state.config.overlay_show_sparkline,
+                    "显示底部迷你走势图",
+                    p,
+                )
+                .clicked()
+            {
+                actions.push(Message::SetOverlayShowSparkline(
+                    !state.config.overlay_show_sparkline,
+                ));
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "边距 {:.0}×{:.0}px",
+                    state.config.overlay_margin_x, state.config.overlay_margin_y
+                ))
+                .size(11.5)
+                .monospace()
+                .color(p.text_muted),
+            );
+            if secondary_button(ui, "X-5", p).clicked() {
+                actions.push(Message::AdjustOverlayMargin { dx: -5.0, dy: 0.0 });
+            }
+            if secondary_button(ui, "X+5", p).clicked() {
+                actions.push(Message::AdjustOverlayMargin { dx: 5.0, dy: 0.0 });
+            }
+            if secondary_button(ui, "Y-5", p).clicked() {
+                actions.push(Message::AdjustOverlayMargin { dx: 0.0, dy: -5.0 });
+            }
+            if secondary_button(ui, "Y+5", p).clicked() {
+                actions.push(Message::AdjustOverlayMargin { dx: 0.0, dy: 5.0 });
             }
         });
 
@@ -817,6 +1034,31 @@ fn ffxiv_paths_and_dat_card(
 
         if !state.dat_diagnostics.is_empty() {
             ui.add_space(7.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                ui.label(
+                    egui::RichText::new("预览职业热键栏")
+                        .size(12.0)
+                        .color(p.text_muted),
+                );
+                let mut preview_job = state.config.selected_job;
+                egui::ComboBox::from_id_salt("settings_dat_job_preview_combo")
+                    .width(96.0)
+                    .selected_text(
+                        egui::RichText::new(preview_job.full_name_cn())
+                            .size(12.0)
+                            .color(p.text),
+                    )
+                    .show_ui(ui, |ui| {
+                        for j in DoHJob::ALL {
+                            ui.selectable_value(&mut preview_job, j, j.full_name_cn());
+                        }
+                    });
+                if preview_job != state.config.selected_job {
+                    actions.push(Message::SelectJob(preview_job));
+                }
+            });
+            ui.add_space(4.0);
             alt_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::Grid::new("settings_dat_diag_grid")
@@ -1077,6 +1319,32 @@ fn history_storage_card(
             }
         });
 
+        if let Some(pending) = state.pending_retention_change {
+            ui.add_space(7.0);
+            let desc = match pending {
+                PendingRetentionChange::MaxDays(Some(d)) => {
+                    format!("将保留天数缩短为 {d} 天会立即删除更早的记录，确认应用？")
+                }
+                PendingRetentionChange::MaxMb(Some(m)) => {
+                    format!("将容量上限缩减为 {m} MB 会立即裁剪最旧记录，确认应用？")
+                }
+                _ => "确认应用新的保留策略？".to_string(),
+            };
+            danger_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                    ui.label(egui::RichText::new(desc).size(12.0).color(p.danger));
+                    if danger_button(ui, "确认裁剪", p).clicked() {
+                        actions.push(Message::ConfirmRetentionChange);
+                    }
+                    if secondary_button(ui, "取消", p).clicked() {
+                        actions.push(Message::CancelRetentionChange);
+                    }
+                });
+            });
+        }
+
         ui.add_space(7.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
@@ -1089,8 +1357,23 @@ fn history_storage_card(
                 .monospace()
                 .color(p.text_secondary),
             );
-            if secondary_button(ui, "清空历史记录", p).clicked() {
-                actions.push(Message::ClearHistoryDb);
+            if stats.total_sessions == 0 {
+                let _ = disabled_button(ui, "清空历史记录", p);
+            } else if state.confirm_clear_history_at.is_some() {
+                if danger_button(
+                    ui,
+                    &format!("确认清空全部 {} 炉？", stats.total_sessions),
+                    p,
+                )
+                .clicked()
+                {
+                    actions.push(Message::ClearHistoryDb);
+                }
+                if secondary_button(ui, "取消", p).clicked() {
+                    actions.push(Message::CancelClearHistoryDb);
+                }
+            } else if danger_outline_button(ui, "清空历史记录", p).clicked() {
+                actions.push(Message::RequestClearHistoryDb);
             }
             let db_label = state.history_db_display_path();
             ui.label(

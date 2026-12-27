@@ -800,6 +800,7 @@ impl SimSandbox {
         let mut live = LiveCraftView {
             monitoring: true,
             window_connected: true,
+            window_temporarily_hidden: false,
             window_status_text: "SIM 沙盒 · CN 7.55 球表 + SH-Det 实时模拟".to_string(),
             frame_size: Some((1920, 1080)),
             buffer_to_game_scale: 1.0,

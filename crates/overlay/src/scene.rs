@@ -174,6 +174,8 @@ pub enum HudRowStyle {
         keycap: Option<String>,
         strategy_tag: Option<String>,
         kill_zone: bool,
+        #[serde(default)]
+        accent_override: Option<Color>,
     },
     /// 带紧凑内嵌进度条的数值行（用于进展 / 品质）
     ProgressBar {

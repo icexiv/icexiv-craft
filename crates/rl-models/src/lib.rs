@@ -11,6 +11,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -78,6 +79,8 @@ pub enum ModelError {
     },
     #[error("EXPV 权重文件解析或校验和失败: {0}")]
     InvalidWeights(String),
+    #[error("下载已取消")]
+    DownloadCancelled,
     #[error("文件系统 I/O 错误: {0}")]
     Io(String),
 }
@@ -584,11 +587,28 @@ impl ModelManager {
     pub fn download_and_install<F>(
         &self,
         entry: &ModelEntry,
+        on_progress: F,
+    ) -> Result<(InstalledModel, MirrorSource), ModelError>
+    where
+        F: FnMut(DownloadProgress),
+    {
+        let never_cancel = AtomicBool::new(false);
+        self.download_and_install_cancellable(entry, &never_cancel, on_progress)
+    }
+
+    /// Cancellable variant of [`Self::download_and_install`], checking `cancel` between network reads.
+    pub fn download_and_install_cancellable<F>(
+        &self,
+        entry: &ModelEntry,
+        cancel: &AtomicBool,
         mut on_progress: F,
     ) -> Result<(InstalledModel, MirrorSource), ModelError>
     where
         F: FnMut(DownloadProgress),
     {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ModelError::DownloadCancelled);
+        }
         if let CompatibilityStatus::IncompatibleAppTooOld {
             required_app_version,
             abi_version,
@@ -602,12 +622,26 @@ impl ModelManager {
             });
         }
 
+        let prefer_github = self
+            .config
+            .manifest_endpoints
+            .first()
+            .is_some_and(|(s, _)| *s == MirrorSource::Github);
         let mut candidates: Vec<(MirrorSource, &str)> = Vec::new();
-        if let Some(cn) = entry.urls.cn_cdn.as_deref() {
-            candidates.push((MirrorSource::CnCdn, cn));
-        }
-        if let Some(gh) = entry.urls.github_release.as_deref() {
-            candidates.push((MirrorSource::Github, gh));
+        if prefer_github {
+            if let Some(gh) = entry.urls.github_release.as_deref() {
+                candidates.push((MirrorSource::Github, gh));
+            }
+            if let Some(cn) = entry.urls.cn_cdn.as_deref() {
+                candidates.push((MirrorSource::CnCdn, cn));
+            }
+        } else {
+            if let Some(cn) = entry.urls.cn_cdn.as_deref() {
+                candidates.push((MirrorSource::CnCdn, cn));
+            }
+            if let Some(gh) = entry.urls.github_release.as_deref() {
+                candidates.push((MirrorSource::Github, gh));
+            }
         }
         if candidates.is_empty() {
             return Err(ModelError::InvalidManifest(format!(
@@ -618,12 +652,16 @@ impl ModelManager {
 
         let mut errors = Vec::new();
         for (source, url) in candidates {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ModelError::DownloadCancelled);
+            }
             if let Err(e) = self.validate_url(url) {
                 errors.push(format!("{}: {e}", source.label()));
                 continue;
             }
-            match self.download_verify_and_persist(entry, source, url, &mut on_progress) {
+            match self.download_verify_and_persist(entry, source, url, cancel, &mut on_progress) {
                 Ok(installed) => return Ok((installed, source)),
+                Err(ModelError::DownloadCancelled) => return Err(ModelError::DownloadCancelled),
                 Err(e) => {
                     tracing::warn!(model = %entry.id, source = source.label(), error = %e, "模型下载校验失败，回退镜像");
                     errors.push(format!("{}: {e}", source.label()));
@@ -632,6 +670,62 @@ impl ModelManager {
         }
 
         Err(ModelError::Network(errors.join("；")))
+    }
+
+    pub fn cache_dir(&self) -> &Path {
+        &self.config.cache_dir
+    }
+
+    /// Load the cached remote manifest from `cache_dir/manifest-cache.json` (ignoring TTL) so cold
+    /// starts in packaged builds immediately know all previously fetched models.
+    pub fn load_cached_manifest(&self) -> Option<ModelManifest> {
+        self.read_manifest_cache_ignore_ttl().map(|c| c.manifest)
+    }
+
+    /// Scan `models_dir` for all installed `.bin` checkpoints (both managed `models_dir/<id>/*.bin`
+    /// and top-level `models_dir/*.bin`) so downloaded weights survive restarts without dev trees.
+    pub fn discover_installed_models(&self) -> Vec<InstalledModel> {
+        let mut found = Vec::new();
+        let Ok(entries) = fs::read_dir(&self.config.models_dir) else {
+            return found;
+        };
+        let mut sub_entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        sub_entries.sort();
+
+        for path in sub_entries {
+            if path.is_dir() {
+                let folder_id = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string);
+                let Ok(inner) = fs::read_dir(&path) else {
+                    continue;
+                };
+                let mut files: Vec<PathBuf> = inner.flatten().map(|e| e.path()).collect();
+                files.sort();
+                for file_path in files {
+                    if !file_path.is_file()
+                        || file_path.extension().and_then(|e| e.to_str()) != Some("bin")
+                    {
+                        continue;
+                    }
+                    if let Ok(mut inst) = self.import_local_file(&file_path) {
+                        if let Some(ref fid) = folder_id {
+                            inst.id = fid.clone();
+                        }
+                        inst.origin = InstalledOrigin::ManagedDownload;
+                        found.push(inst);
+                        break;
+                    }
+                }
+            } else if path.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("bin")
+                && let Ok(inst) = self.import_local_file(&path)
+            {
+                found.push(inst);
+            }
+        }
+        found
     }
 
     /// Inspect and import a local `.bin` checkpoint (verifying `EXPV` header, FNV-1a, and `abi_version <= APP_MAX_ABI`).
@@ -832,6 +926,7 @@ impl ModelManager {
         entry: &ModelEntry,
         source: MirrorSource,
         url: &str,
+        cancel: &AtomicBool,
         on_progress: &mut F,
     ) -> Result<InstalledModel, ModelError>
     where
@@ -856,6 +951,9 @@ impl ModelManager {
         let mut total_read = 0u64;
 
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ModelError::DownloadCancelled);
+            }
             let n = resp
                 .read(&mut chunk)
                 .map_err(|e| ModelError::Network(e.to_string()))?;

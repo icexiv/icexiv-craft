@@ -363,6 +363,10 @@ pub enum RuntimeUpdate {
         process_path: Option<PathBuf>,
         detail: String,
     },
+    WindowVisibility {
+        visible: bool,
+        detail: String,
+    },
     PendingSolve {
         step: u16,
     },
@@ -1550,6 +1554,8 @@ fn run_worker_loop(
 
     let mut connected_info: Option<(String, String, Option<PathBuf>)> = None;
     let mut last_not_found_reported = false;
+    let mut transient_capture_failures: u8 = 0;
+    const TRANSIENT_FAILURE_TOLERANCE: u8 = 3;
 
     while !stop.load(Ordering::Relaxed) {
         let cfg = match shared_cfg.lock() {
@@ -1646,11 +1652,20 @@ fn run_worker_loop(
             }
         }
 
-        // 3. Capture a read-only frame.
+        // 3. Capture a read-only frame (with transient failure tolerance for Alt+Tab / minimize).
         let captured = match capturer.capture_frame() {
-            Ok(f) => f,
-            Err(err) => {
-                // Window handle may have closed or recreated; reset connection and retry cleanly.
+            Ok(f) => {
+                if transient_capture_failures > 0 {
+                    transient_capture_failures = 0;
+                    let _ = tx.send(RuntimeUpdate::WindowVisibility {
+                        visible: true,
+                        detail: "已恢复游戏画面捕获".to_string(),
+                    });
+                }
+                f
+            }
+            Err(PlatformError::WindowNotFound(_)) => {
+                transient_capture_failures = 0;
                 capturer.disconnect();
                 connected_info = None;
                 reader.reset_live_offset();
@@ -1660,7 +1675,33 @@ fn run_worker_loop(
                     backend: capturer.backend_name().to_string(),
                     window_size: None,
                     process_path: None,
-                    detail: format!("窗口连接已断开，正在重连… ({err})"),
+                    detail: "FF14 窗口已关闭，重新启动游戏后自动连接".to_string(),
+                });
+                sleep_interruptible(&stop, 800);
+                continue;
+            }
+            Err(err) => {
+                let window_still_exists = capturer.target_geometry().ok().flatten().is_some();
+                transient_capture_failures = transient_capture_failures.saturating_add(1);
+                if window_still_exists || transient_capture_failures < TRANSIENT_FAILURE_TOLERANCE {
+                    let _ = tx.send(RuntimeUpdate::WindowVisibility {
+                        visible: false,
+                        detail: "游戏窗口暂不可见或已最小化（已保留当前制作状态）".to_string(),
+                    });
+                    sleep_interruptible(&stop, 300);
+                    continue;
+                }
+                transient_capture_failures = 0;
+                capturer.disconnect();
+                connected_info = None;
+                reader.reset_live_offset();
+                char_stats_debouncer.reset();
+                let _ = tx.send(RuntimeUpdate::WindowStatus {
+                    connected: false,
+                    backend: capturer.backend_name().to_string(),
+                    window_size: None,
+                    process_path: None,
+                    detail: format!("游戏窗口连接已断开，正在重连… ({err})"),
                 });
                 sleep_interruptible(&stop, 800);
                 continue;

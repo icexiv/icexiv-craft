@@ -12,6 +12,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
@@ -51,6 +52,8 @@ pub enum UpdaterError {
     ApplyFailed(String),
     #[error("文件系统 I/O 错误: {0}")]
     Io(String),
+    #[error("更新下载已取消")]
+    DownloadCancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -567,11 +570,28 @@ impl Updater {
     pub fn download_and_stage<F>(
         &self,
         available: &UpdateAvailable,
+        on_progress: F,
+    ) -> Result<StagedUpdate, UpdaterError>
+    where
+        F: FnMut(DownloadProgress),
+    {
+        let never_cancel = AtomicBool::new(false);
+        self.download_and_stage_cancellable(available, &never_cancel, on_progress)
+    }
+
+    /// Cancellable variant of [`Self::download_and_stage`], checking `cancel` between network reads.
+    pub fn download_and_stage_cancellable<F>(
+        &self,
+        available: &UpdateAvailable,
+        cancel: &AtomicBool,
         mut on_progress: F,
     ) -> Result<StagedUpdate, UpdaterError>
     where
         F: FnMut(DownloadProgress),
     {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Err(UpdaterError::DownloadCancelled);
+        }
         let prefer_github = self
             .config
             .manifest_endpoints
@@ -608,6 +628,10 @@ impl Updater {
 
         let mut errors = Vec::new();
         for (source, url) in candidates {
+            if cancel.load(AtomicOrdering::Relaxed) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(UpdaterError::DownloadCancelled);
+            }
             if let Err(e) = self.validate_url(url) {
                 errors.push(format!("{}: {e}", source.label()));
                 continue;
@@ -618,9 +642,14 @@ impl Updater {
                 &available.asset,
                 source,
                 url,
+                cancel,
                 &mut on_progress,
             ) {
                 Ok(staged) => return Ok(staged),
+                Err(UpdaterError::DownloadCancelled) => {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    return Err(UpdaterError::DownloadCancelled);
+                }
                 Err(e) => {
                     tracing::warn!(source = source.label(), error = %e, "更新包下载或校验失败，尝试下一个镜像");
                     errors.push(format!("{}: {e}", source.label()));
@@ -767,6 +796,7 @@ impl Updater {
         Ok(manifest)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn download_verify_and_extract<F>(
         &self,
         stage_dir: &Path,
@@ -774,6 +804,7 @@ impl Updater {
         asset: &PlatformAsset,
         source: MirrorSource,
         url: &str,
+        cancel: &AtomicBool,
         on_progress: &mut F,
     ) -> Result<StagedUpdate, UpdaterError>
     where
@@ -795,6 +826,11 @@ impl Updater {
         let mut downloaded = 0u64;
 
         loop {
+            if cancel.load(AtomicOrdering::Relaxed) {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return Err(UpdaterError::DownloadCancelled);
+            }
             let n = resp
                 .read(&mut buf)
                 .map_err(|e| UpdaterError::Network(e.to_string()))?;

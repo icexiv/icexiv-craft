@@ -347,11 +347,17 @@ impl DesktopApp {
 
 impl eframe::App for DesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.state
+            .sync_system_theme(ctx.system_theme().map(|t| t == egui::Theme::Dark));
         self.state.poll_live_updates(ctx);
         self.state.poll_icon_updates(ctx);
         if self.state.config.theme_mode != self.last_theme {
             self.last_theme = self.state.config.theme_mode;
             apply_theme(ctx, self.last_theme);
+        }
+        if self.state.should_exit_for_update {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
         ui::show(ctx, &mut self.state);
     }
@@ -1643,8 +1649,8 @@ mod tests {
                 "dark={dark}: decision card must display 满品完工"
             );
             assert!(
-                texts.iter().any(|t| t.text.contains("制作完成（满品）")),
-                "dark={dark}: topbar badge must display 制作完成（满品）"
+                texts.iter().any(|t| t.text.contains("已满品")),
+                "dark={dark}: topbar badge must display 已满品"
             );
             assert!(
                 texts.iter().all(|t| !t.text.contains("等待进入制作界面")),
@@ -3433,5 +3439,232 @@ mod tests {
                 "banned legacy copy/path leaked in Settings UI: {banned}"
             );
         }
+    }
+
+    #[test]
+    fn commit1_job_switching_and_per_job_manual_stats_override() {
+        let mut s = AppState::audit_live_idle_state(false);
+        assert_eq!(s.config.selected_job, craft_sim::DoHJob::Wvr);
+
+        // Manually enter override for Wvr
+        s.update(Message::EnterManualStatsOverride);
+        s.update(Message::UpdateStatCraftsmanship("5800".to_string()));
+        assert!(s.is_manual_stats_override());
+        assert_eq!(s.effective_profile().craftsmanship, 5800);
+
+        // Switch to Blacksmith (Bsm): must NOT inherit Wvr's manual override!
+        s.update(Message::SelectJob(craft_sim::DoHJob::Bsm));
+        assert_eq!(s.config.selected_job, craft_sim::DoHJob::Bsm);
+        assert!(!s.is_manual_stats_override());
+        assert_ne!(s.effective_profile().craftsmanship, 5800);
+
+        // Switch back to Wvr: Wvr's manual override is preserved!
+        s.update(Message::SelectJob(craft_sim::DoHJob::Wvr));
+        assert!(s.is_manual_stats_override());
+        assert_eq!(s.effective_profile().craftsmanship, 5800);
+    }
+
+    #[test]
+    fn commit1_overlay_decoupling_anchor_idle_hide_missing_hotbar_and_fixed_width() {
+        let mut s = AppState::audit_live_state(false, false);
+
+        // 1. P0-05: Turning off craft_hud while hotbar_highlight is ON must emit ZERO HudCard,
+        //    while LAYER_HOTBAR_HIGHLIGHT still carries highlight rects!
+        if let Some(top1) = s.live.recommendations.first_mut() {
+            top1.hotbar_slot_rect = Some(ffprofile::PixelRect {
+                x: 400.0,
+                y: 800.0,
+                width: 44.0,
+                height: 44.0,
+            });
+        }
+        s.update(Message::ToggleOverlayLayer {
+            layer: "craft_hud",
+            enabled: false,
+        });
+        s.update(Message::ToggleOverlayLayer {
+            layer: "hotbar_highlight",
+            enabled: true,
+        });
+        let mask = s.config.overlay_layers.to_mask();
+        assert!(!mask.is_enabled(crate::overlay_builders::LAYER_CRAFT_HUD));
+        assert!(mask.is_enabled(crate::overlay_builders::LAYER_HOTBAR_HIGHLIGHT));
+        let hud = s.build_overlay_hud_snapshot();
+        let scene = crate::overlay_builders::build_expert_copilot_scene(&hud);
+        let filtered = scene.filter_by_mask(mask);
+        assert!(
+            filtered
+                .items
+                .iter()
+                .all(|i| !matches!(i.primitive, overlay::OverlayPrimitive::HudCard { .. })),
+            "HudCard must not be rendered when craft_hud is disabled"
+        );
+        assert!(
+            filtered.count_in_layer(crate::overlay_builders::LAYER_HOTBAR_HIGHLIGHT) > 0,
+            "Hotbar highlight must stay visible when craft_hud is disabled"
+        );
+
+        // 2. P0-06: Anchor switching & idle auto-hide
+        s.update(Message::ToggleOverlayLayer {
+            layer: "craft_hud",
+            enabled: true,
+        });
+        s.update(Message::SetOverlayAnchor(
+            crate::config::OverlayAnchor::BottomLeft,
+        ));
+        assert_eq!(
+            s.build_overlay_hud_snapshot().anchor,
+            overlay::HudAnchor::BottomLeft
+        );
+
+        let mut idle = AppState::audit_live_idle_state(false);
+        idle.dat_snapshot = None;
+        idle.sim_mode = true; // simulate dat_loaded = true
+        idle.update(Message::SetOverlayHideWhenIdle(true));
+        let idle_scene =
+            crate::overlay_builders::build_expert_copilot_scene(&idle.build_overlay_hud_snapshot());
+        assert!(
+            idle_scene.is_empty(),
+            "idle overlay must auto-hide when overlay_hide_when_idle is true"
+        );
+        idle.update(Message::SetOverlayHideWhenIdle(false));
+        let idle_capsule =
+            crate::overlay_builders::build_expert_copilot_scene(&idle.build_overlay_hud_snapshot());
+        assert_eq!(idle_capsule.len(), 1);
+        if let overlay::OverlayPrimitive::HudCard { rows, .. } = &idle_capsule.items[0].primitive {
+            assert_eq!(
+                rows.len(),
+                1,
+                "idle fallback must be a compact 1-row capsule"
+            );
+        } else {
+            panic!("expected compact HudCard capsule");
+        }
+
+        // 3. P0-07 & P1-10: Missing-from-hotbar alert + fixed card_w with long warning (zero horizontal jump)
+        let renderer = overlay::OverlayRenderer::new_bitmap_only();
+        let vp = overlay::OverlayViewport::new(
+            (0.0, 0.0, 1920.0, 1080.0),
+            (0.0, 0.0, 1920.0, 1080.0),
+            1.0,
+            (1920, 1080),
+            true,
+        );
+        let normal_scene =
+            crate::overlay_builders::build_expert_copilot_scene(&s.build_overlay_hud_snapshot());
+        let normal_m = renderer
+            .measure_hud_card_layout(&normal_scene, overlay::LayerMask::all(), &vp, (1920, 1080))
+            .expect("normal layout");
+
+        if let Some(top1) = s.live.recommendations.first_mut() {
+            top1.missing_from_hotbar = true;
+            top1.keybind = None;
+        }
+        s.live.low_winrate_warning = Some(
+            "开局满品率极低，请立刻核对食物、药水、主手 1.75x 肝武配置以及当前生产职业三围是否正确！"
+                .to_string(),
+        );
+        let warn_scene =
+            crate::overlay_builders::build_expert_copilot_scene(&s.build_overlay_hud_snapshot());
+        let warn_m = renderer
+            .measure_hud_card_layout(&warn_scene, overlay::LayerMask::all(), &vp, (1920, 1080))
+            .expect("warn layout");
+        assert!(
+            (normal_m.card_w - warn_m.card_w).abs() < 0.5,
+            "HUD card width must stay fixed under long warning text ({} vs {})",
+            normal_m.card_w,
+            warn_m.card_w
+        );
+
+        // Compact mode significantly reduces height
+        s.update(Message::SetOverlayCompactMode(true));
+        let compact_scene =
+            crate::overlay_builders::build_expert_copilot_scene(&s.build_overlay_hud_snapshot());
+        let compact_m = renderer
+            .measure_hud_card_layout(&compact_scene, overlay::LayerMask::all(), &vp, (1920, 1080))
+            .expect("compact layout");
+        assert!(
+            compact_m.card_h < normal_m.card_h * 0.7,
+            "compact mode should substantially reduce HUD height ({} vs {})",
+            compact_m.card_h,
+            normal_m.card_h
+        );
+    }
+
+    #[test]
+    fn commit1_overlay_enabled_persistence_system_theme_and_confirmations() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "icexiv_craft_commit1_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("config.json");
+
+        let mut s = AppState::audit_settings_state(false);
+        s.config_path = cfg_path.clone();
+        s.sim_mode = false;
+
+        // P1-11: overlay_enabled persists to config.json
+        assert!(!s.config.overlay_enabled);
+        s.update(Message::ToggleOverlay);
+        assert!(s.overlay_enabled);
+        assert!(s.config.overlay_enabled);
+        let reloaded = AppConfig::load_from(&cfg_path);
+        assert!(reloaded.overlay_enabled);
+
+        // P0-09: ThemeMode::System honors detected OS dark mode
+        s.update(Message::SetThemeMode(ThemeMode::System));
+        s.sync_system_theme(Some(true));
+        assert!(s.is_dark_effective());
+        assert!(s.palette().dark);
+        s.sync_system_theme(Some(false));
+        assert!(!s.is_dark_effective());
+        assert!(!s.palette().dark);
+
+        // P0-08: Destructive confirmation for clear history & retention tightening
+        let initial_sessions = s.history_stats.total_sessions;
+        assert!(initial_sessions > 0);
+        s.update(Message::RequestClearHistoryDb);
+        assert!(s.confirm_clear_history_at.is_some());
+        assert_eq!(s.history_stats.total_sessions, initial_sessions);
+        s.update(Message::CancelClearHistoryDb);
+        assert!(s.confirm_clear_history_at.is_none());
+
+        s.update(Message::SetHistoryMaxDays(Some(30)));
+        assert_eq!(
+            s.pending_retention_change,
+            Some(crate::state::PendingRetentionChange::MaxDays(Some(30)))
+        );
+        assert_eq!(s.config.history_max_days, Some(90));
+        s.update(Message::CancelRetentionChange);
+        assert!(s.pending_retention_change.is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn commit1_model_cold_start_discovers_installed_models_dir() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "icexiv_craft_commit1_models_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let models_dir = tmp_dir.join("models");
+        let cache_dir = tmp_dir.join("cache");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let cfg = rl_models::ModelManagerConfig {
+            models_dir: models_dir.clone(),
+            cache_dir: cache_dir.clone(),
+            dev_rl_dir: Some(tmp_dir.join("no-dev-dir")),
+            ..Default::default()
+        };
+        let mgr = rl_models::ModelManager::new(cfg).unwrap();
+        assert!(mgr.discover_installed_models().is_empty());
+        assert!(mgr.load_cached_manifest().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

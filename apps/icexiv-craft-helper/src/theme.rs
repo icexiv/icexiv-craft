@@ -312,10 +312,14 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
         ThemeMode::Light => egui::ThemePreference::Light,
         ThemeMode::Dark => egui::ThemePreference::Dark,
         ThemeMode::System => {
-            if mode.is_dark() {
-                egui::ThemePreference::Dark
+            if let Ok(env_val) = std::env::var("ICEXIV_CRAFT_HELPER_SYSTEM_DARK") {
+                if env_val == "1" || env_val.eq_ignore_ascii_case("true") {
+                    egui::ThemePreference::Dark
+                } else {
+                    egui::ThemePreference::Light
+                }
             } else {
-                egui::ThemePreference::Light
+                egui::ThemePreference::System
             }
         }
     };
@@ -663,6 +667,7 @@ pub fn missing_hotbar_badge(ui: &mut egui::Ui, p: Palette, prominent: bool) -> e
 }
 
 /// Atomic 2-option segmented toggle (exact width, never wraps internally).
+/// Uses restrained soft-accent selected styling so solid blue stays reserved for primary actions.
 pub fn segmented_toggle_2(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -670,6 +675,29 @@ pub fn segmented_toggle_2(
     right_label: &str,
     left_selected: bool,
     height: f32,
+    p: Palette,
+) -> (egui::Response, egui::Response) {
+    segmented_toggle_2_ex(
+        ui,
+        id_salt,
+        left_label,
+        right_label,
+        left_selected,
+        height,
+        false,
+        p,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn segmented_toggle_2_ex(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    left_label: &str,
+    right_label: &str,
+    left_selected: bool,
+    height: f32,
+    dimmed: bool,
     p: Palette,
 ) -> (egui::Response, egui::Response) {
     let font_id = egui::FontId::proportional(12.0);
@@ -693,7 +721,7 @@ pub fn segmented_toggle_2(
         ui.painter().rect(
             outer_rect,
             egui::CornerRadius::same(RADIUS_CONTROL),
-            p.surface_alt,
+            if dimmed { p.disabled_bg } else { p.surface_alt },
             egui::Stroke::new(1.0_f32, p.border),
             egui::StrokeKind::Inside,
         );
@@ -715,15 +743,40 @@ pub fn segmented_toggle_2(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if ui.is_rect_visible(rect) {
-            let (fill, text_col) = if active {
-                (p.accent_solid, egui::Color32::WHITE)
+            let (fill, stroke, text_col) = if active {
+                if dimmed {
+                    (
+                        p.surface,
+                        egui::Stroke::new(1.0_f32, p.border_strong.gamma_multiply(0.7)),
+                        p.disabled_text,
+                    )
+                } else {
+                    (
+                        p.accent_soft,
+                        egui::Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)),
+                        p.accent_text,
+                    )
+                }
             } else if resp.hovered() {
-                (p.surface_hover, p.text)
+                (p.surface_hover, egui::Stroke::NONE, p.text)
             } else {
-                (egui::Color32::TRANSPARENT, p.text_muted)
+                (
+                    egui::Color32::TRANSPARENT,
+                    egui::Stroke::NONE,
+                    if dimmed {
+                        p.disabled_text
+                    } else {
+                        p.text_muted
+                    },
+                )
             };
-            ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(RADIUS_PILL), fill);
+            ui.painter().rect(
+                rect,
+                egui::CornerRadius::same(RADIUS_PILL),
+                fill,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
             let galley =
                 ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id.clone(), text_col));
             let pos = egui::pos2(
@@ -793,15 +846,24 @@ pub fn segmented_toggle_3(
         }
         if ui.is_rect_visible(rect) {
             let active = idx == active_idx;
-            let (fill, text_col) = if active {
-                (p.accent_solid, egui::Color32::WHITE)
+            let (fill, stroke, text_col) = if active {
+                (
+                    p.accent_soft,
+                    egui::Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)),
+                    p.accent_text,
+                )
             } else if resp.hovered() {
-                (p.surface_hover, p.text)
+                (p.surface_hover, egui::Stroke::NONE, p.text)
             } else {
-                (egui::Color32::TRANSPARENT, p.text_muted)
+                (egui::Color32::TRANSPARENT, egui::Stroke::NONE, p.text_muted)
             };
-            ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(RADIUS_PILL), fill);
+            ui.painter().rect(
+                rect,
+                egui::CornerRadius::same(RADIUS_PILL),
+                fill,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
             let galley =
                 ui.fonts_mut(|f| f.layout_no_wrap((*lbl).to_string(), font_id.clone(), text_col));
             let pos = egui::pos2(
@@ -867,15 +929,24 @@ pub fn segmented_toggle_4(
         }
         if ui.is_rect_visible(rect) {
             let active = idx == active_idx;
-            let (fill, text_col) = if active {
-                (p.accent_solid, egui::Color32::WHITE)
+            let (fill, stroke, text_col) = if active {
+                (
+                    p.accent_soft,
+                    egui::Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)),
+                    p.accent_text,
+                )
             } else if resp.hovered() {
-                (p.surface_hover, p.text)
+                (p.surface_hover, egui::Stroke::NONE, p.text)
             } else {
-                (egui::Color32::TRANSPARENT, p.text_muted)
+                (egui::Color32::TRANSPARENT, egui::Stroke::NONE, p.text_muted)
             };
-            ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(RADIUS_PILL), fill);
+            ui.painter().rect(
+                rect,
+                egui::CornerRadius::same(RADIUS_PILL),
+                fill,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
             let galley =
                 ui.fonts_mut(|f| f.layout_no_wrap((*lbl).to_string(), font_id.clone(), text_col));
             let pos = egui::pos2(
@@ -911,6 +982,39 @@ pub fn secondary_button(ui: &mut egui::Ui, label: &str, p: Palette) -> egui::Res
         p.surface,
         egui::Stroke::new(1.0_f32, p.border),
         p.text,
+        true,
+        false,
+    )
+}
+
+/// Atomic single-line destructive outline button (restrained red outline & text).
+pub fn danger_outline_button(ui: &mut egui::Ui, label: &str, p: Palette) -> egui::Response {
+    atomic_button(
+        ui,
+        label,
+        12.0,
+        p.surface,
+        egui::Stroke::new(1.0_f32, p.danger.gamma_multiply(0.65)),
+        p.danger,
+        true,
+        false,
+    )
+}
+
+/// Atomic single-line solid destructive confirmation button (high-contrast danger fill).
+pub fn danger_button(ui: &mut egui::Ui, label: &str, p: Palette) -> egui::Response {
+    let fill = if p.dark {
+        egui::Color32::from_rgb(0xB9, 0x1C, 0x1C)
+    } else {
+        p.danger
+    };
+    atomic_button(
+        ui,
+        label,
+        12.0,
+        fill,
+        egui::Stroke::NONE,
+        egui::Color32::WHITE,
         true,
         false,
     )

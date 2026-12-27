@@ -240,69 +240,55 @@ impl OverlayRenderer {
                 let pad_y = 14.0 * ui_scale;
                 let row_gap = 7.0 * ui_scale;
 
-                let (title_w, title_h) = self.measure_text(title, title_sz);
+                let (_, title_h) = self.measure_text(title, title_sz);
                 let (_, hero_h) = self.measure_text("Ag", hero_sz);
                 let (_, keycap_h) = self.measure_text("Ag", keycap_sz);
                 let (_, row_h) = self.measure_text("Ag", row_sz);
                 let (_, muted_h) = self.measure_text("Ag", muted_sz);
                 let (_, legend_h) = self.measure_text("Ag", legend_sz);
 
-                let mut needed_w = title_w + pad_x * 2.0;
+                let card_w = (*width * ui_scale).clamp(200.0, (vw - 24.0).max(200.0));
+                let inner_w = (card_w - pad_x * 2.0).max(80.0);
+                let line_gap = 2.0 * ui_scale;
                 let mut row_heights = Vec::with_capacity(rows.len());
                 for row in rows {
                     let rh = match &row.style {
-                        HudRowStyle::HeroAction {
-                            action_name,
-                            keycap,
-                            strategy_tag,
-                            ..
-                        } => {
-                            let (aw, _) = self.measure_text(action_name, hero_sz);
-                            let kc_w = keycap
-                                .as_deref()
-                                .map(|k| self.measure_text(k, keycap_sz).0 + 18.0 * ui_scale)
-                                .unwrap_or(0.0);
-                            let tag_w = strategy_tag
-                                .as_deref()
-                                .map(|t| self.measure_text(t, legend_sz).0 + 16.0 * ui_scale)
-                                .unwrap_or(0.0);
-                            needed_w =
-                                needed_w.max(pad_x * 2.0 + aw + kc_w + tag_w + 34.0 * ui_scale);
+                        HudRowStyle::HeroAction { .. } => {
                             hero_h.max(keycap_h + 8.0 * ui_scale) + 16.0 * ui_scale
                         }
-                        HudRowStyle::ProgressBar { .. } => {
-                            let (lw, _) = self.measure_text(&row.label, muted_sz);
-                            let (vw_row, _) = self.measure_text(&row.value, muted_sz);
-                            needed_w = needed_w.max(pad_x * 2.0 + lw + vw_row + 18.0 * ui_scale);
-                            muted_h + 11.0 * ui_scale
-                        }
+                        HudRowStyle::ProgressBar { .. } => muted_h + 11.0 * ui_scale,
                         HudRowStyle::Banner => {
-                            let (vw_row, _) = self.measure_text(&row.value, muted_sz);
-                            needed_w = needed_w.max(pad_x * 2.0 + vw_row + 20.0 * ui_scale);
-                            muted_h + 10.0 * ui_scale
+                            let lines = self.wrap_text_lines(
+                                &row.value,
+                                muted_sz,
+                                (inner_w - 16.0 * ui_scale).max(40.0),
+                                2,
+                            );
+                            let n = lines.len().max(1) as f32;
+                            n * muted_h + (n - 1.0) * line_gap + 10.0 * ui_scale
                         }
                         HudRowStyle::Muted => {
-                            let key_text = format!("{} ", row.label);
-                            let (kw, _) = self.measure_text(&key_text, muted_sz);
-                            let (vw_row, _) = self.measure_text(&row.value, muted_sz);
-                            needed_w = needed_w.max(pad_x * 2.0 + kw + vw_row + 10.0 * ui_scale);
-                            muted_h
+                            let key_w = if row.label.is_empty() {
+                                0.0
+                            } else {
+                                self.measure_text(&row.label, muted_sz).0 + 8.0 * ui_scale
+                            };
+                            let val_max_w = (inner_w - key_w).max(40.0);
+                            let lines = self.wrap_text_lines(&row.value, muted_sz, val_max_w, 2);
+                            let n = lines.len().max(1) as f32;
+                            n * muted_h + (n - 1.0) * line_gap
                         }
                         HudRowStyle::Standard => {
                             let key_text = format!("{}:", row.label);
-                            let (kw, _) = self.measure_text(&key_text, row_sz);
-                            let (vw_row, _) = self.measure_text(&row.value, row_sz);
-                            needed_w = needed_w
-                                .max(pad_x * 2.0 + kw + 8.0 * ui_scale + vw_row + 6.0 * ui_scale);
-                            row_h
+                            let key_w = self.measure_text(&key_text, row_sz).0 + 8.0 * ui_scale;
+                            let val_max_w = (inner_w - key_w).max(40.0);
+                            let lines = self.wrap_text_lines(&row.value, row_sz, val_max_w, 2);
+                            let n = lines.len().max(1) as f32;
+                            n * row_h + (n - 1.0) * line_gap
                         }
                     };
                     row_heights.push(rh);
                 }
-
-                let card_w = (*width * ui_scale)
-                    .max(needed_w)
-                    .clamp(200.0, (vw - 24.0).max(200.0));
                 let header_h = title_h + 10.0 * ui_scale;
                 let body_h: f32 = if row_heights.is_empty() {
                     0.0
@@ -744,70 +730,56 @@ impl OverlayRenderer {
                 let pad_y = 14.0 * ui_scale;
                 let row_gap = 7.0 * ui_scale;
 
-                let (title_w, title_h) = self.measure_text(title, title_sz);
+                let (_, title_h) = self.measure_text(title, title_sz);
                 let (_, hero_h) = self.measure_text("Ag", hero_sz);
                 let (_, keycap_h) = self.measure_text("Ag", keycap_sz);
                 let (_, row_h) = self.measure_text("Ag", row_sz);
                 let (_, muted_h) = self.measure_text("Ag", muted_sz);
                 let (_, legend_h) = self.measure_text("Ag", legend_sz);
 
-                // 计算每行所需高度与最小宽度
-                let mut needed_w = title_w + pad_x * 2.0;
+                // 固定最大卡片宽度（绝不因长告警撑爆横向跳动），超宽文本自动折行/省略
+                let card_w = (*width * ui_scale).clamp(200.0, (vw - 24.0).max(200.0));
+                let inner_w_pre = (card_w - pad_x * 2.0).max(80.0);
+                let line_gap = 2.0 * ui_scale;
                 let mut row_heights = Vec::with_capacity(rows.len());
                 for row in rows {
                     let h = match &row.style {
-                        HudRowStyle::HeroAction {
-                            action_name,
-                            keycap,
-                            strategy_tag,
-                            ..
-                        } => {
-                            let (aw, _) = self.measure_text(action_name, hero_sz);
-                            let kc_w = keycap
-                                .as_deref()
-                                .map(|k| self.measure_text(k, keycap_sz).0 + 18.0 * ui_scale)
-                                .unwrap_or(0.0);
-                            let tag_w = strategy_tag
-                                .as_deref()
-                                .map(|t| self.measure_text(t, legend_sz).0 + 16.0 * ui_scale)
-                                .unwrap_or(0.0);
-                            needed_w =
-                                needed_w.max(pad_x * 2.0 + aw + kc_w + tag_w + 34.0 * ui_scale);
+                        HudRowStyle::HeroAction { .. } => {
                             hero_h.max(keycap_h + 8.0 * ui_scale) + 16.0 * ui_scale
                         }
-                        HudRowStyle::ProgressBar { .. } => {
-                            let (lw, _) = self.measure_text(&row.label, muted_sz);
-                            let (vw_row, _) = self.measure_text(&row.value, muted_sz);
-                            needed_w = needed_w.max(pad_x * 2.0 + lw + vw_row + 18.0 * ui_scale);
-                            muted_h + 11.0 * ui_scale
-                        }
+                        HudRowStyle::ProgressBar { .. } => muted_h + 11.0 * ui_scale,
                         HudRowStyle::Banner => {
-                            let (vw_row, _) = self.measure_text(&row.value, muted_sz);
-                            needed_w = needed_w.max(pad_x * 2.0 + vw_row + 20.0 * ui_scale);
-                            muted_h + 10.0 * ui_scale
+                            let lines = self.wrap_text_lines(
+                                &row.value,
+                                muted_sz,
+                                (inner_w_pre - 16.0 * ui_scale).max(40.0),
+                                2,
+                            );
+                            let n = lines.len().max(1) as f32;
+                            n * muted_h + (n - 1.0) * line_gap + 10.0 * ui_scale
                         }
                         HudRowStyle::Muted => {
-                            let key_text = format!("{} ", row.label);
-                            let (kw, _) = self.measure_text(&key_text, muted_sz);
-                            let (vw_row, _) = self.measure_text(&row.value, muted_sz);
-                            needed_w = needed_w.max(pad_x * 2.0 + kw + vw_row + 10.0 * ui_scale);
-                            muted_h
+                            let key_w = if row.label.is_empty() {
+                                0.0
+                            } else {
+                                self.measure_text(&row.label, muted_sz).0 + 8.0 * ui_scale
+                            };
+                            let val_max_w = (inner_w_pre - key_w).max(40.0);
+                            let lines = self.wrap_text_lines(&row.value, muted_sz, val_max_w, 2);
+                            let n = lines.len().max(1) as f32;
+                            n * muted_h + (n - 1.0) * line_gap
                         }
                         HudRowStyle::Standard => {
                             let key_text = format!("{}:", row.label);
-                            let (kw, _) = self.measure_text(&key_text, row_sz);
-                            let (vw_row, _) = self.measure_text(&row.value, row_sz);
-                            needed_w = needed_w
-                                .max(pad_x * 2.0 + kw + 8.0 * ui_scale + vw_row + 6.0 * ui_scale);
-                            row_h
+                            let key_w = self.measure_text(&key_text, row_sz).0 + 8.0 * ui_scale;
+                            let val_max_w = (inner_w_pre - key_w).max(40.0);
+                            let lines = self.wrap_text_lines(&row.value, row_sz, val_max_w, 2);
+                            let n = lines.len().max(1) as f32;
+                            n * row_h + (n - 1.0) * line_gap
                         }
                     };
                     row_heights.push(h);
                 }
-
-                let card_w = (*width * ui_scale)
-                    .max(needed_w)
-                    .clamp(200.0, (vw - 24.0).max(200.0));
                 let header_h = title_h + 10.0 * ui_scale;
                 let body_h: f32 = if row_heights.is_empty() {
                     0.0
@@ -877,10 +849,11 @@ impl OverlayRenderer {
                     StrokeStyle::Solid,
                 );
 
-                // 标题与极细分隔线
+                // 标题与极细分隔线（超宽时省略号截断防溢出）
+                let title_fit = self.truncate_text_to_width(title, title_sz, inner_w_pre);
                 self.draw_text(
                     pixmap,
-                    title,
+                    &title_fit,
                     x + pad_x,
                     y + pad_y,
                     title_sz,
@@ -915,12 +888,13 @@ impl OverlayRenderer {
                             keycap,
                             strategy_tag,
                             kill_zone,
+                            accent_override,
                         } => {
-                            let accent = if *kill_zone {
+                            let accent = accent_override.unwrap_or(if *kill_zone {
                                 Color::GREEN
                             } else {
                                 Color::rgb(248, 198, 76)
-                            };
+                            });
                             let box_r = 6.0 * ui_scale;
                             fill_rounded_rect(
                                 pixmap,
@@ -1117,33 +1091,56 @@ impl OverlayRenderer {
                                 (1.0 * ui_scale).max(1.0),
                                 StrokeStyle::Solid,
                             );
-                            self.draw_text(
-                                pixmap,
+                            let lines = self.wrap_text_lines(
                                 &row.value,
-                                x + pad_x + 8.0 * ui_scale,
-                                cur_y + 5.0 * ui_scale,
                                 muted_sz,
-                                col.scale_alpha(opacity),
+                                (inner_w - 16.0 * ui_scale).max(40.0),
+                                2,
                             );
+                            for (li, line) in lines.iter().enumerate() {
+                                self.draw_text(
+                                    pixmap,
+                                    line,
+                                    x + pad_x + 8.0 * ui_scale,
+                                    cur_y + 5.0 * ui_scale + (li as f32) * (muted_h + line_gap),
+                                    muted_sz,
+                                    col.scale_alpha(opacity),
+                                );
+                            }
                         }
 
                         HudRowStyle::Muted => {
                             let key_text = row.label.as_str();
-                            self.draw_text(
-                                pixmap,
-                                key_text,
-                                x + pad_x,
-                                cur_y,
-                                muted_sz,
-                                Color::rgba(134, 146, 168, 225).scale_alpha(opacity),
-                            );
-                            let (kw, _) = self.measure_text(key_text, muted_sz);
-                            let val_x = x + pad_x + kw + 8.0 * ui_scale;
+                            let val_x = if key_text.is_empty() {
+                                x + pad_x
+                            } else {
+                                self.draw_text(
+                                    pixmap,
+                                    key_text,
+                                    x + pad_x,
+                                    cur_y,
+                                    muted_sz,
+                                    Color::rgba(134, 146, 168, 225).scale_alpha(opacity),
+                                );
+                                let (kw, _) = self.measure_text(key_text, muted_sz);
+                                x + pad_x + kw + 8.0 * ui_scale
+                            };
                             let val_col = row
                                 .value_color
                                 .unwrap_or(Color::rgb(176, 186, 202))
                                 .scale_alpha(opacity);
-                            self.draw_text(pixmap, &row.value, val_x, cur_y, muted_sz, val_col);
+                            let val_max_w = (x + card_w - pad_x - val_x).max(40.0);
+                            let lines = self.wrap_text_lines(&row.value, muted_sz, val_max_w, 2);
+                            for (li, line) in lines.iter().enumerate() {
+                                self.draw_text(
+                                    pixmap,
+                                    line,
+                                    val_x,
+                                    cur_y + (li as f32) * (muted_h + line_gap),
+                                    muted_sz,
+                                    val_col,
+                                );
+                            }
                         }
 
                         HudRowStyle::Standard => {
@@ -1155,7 +1152,18 @@ impl OverlayRenderer {
                                 .value_color
                                 .map(|c| c.scale_alpha(opacity))
                                 .unwrap_or(default_val_col);
-                            self.draw_text(pixmap, &row.value, val_x, cur_y, row_sz, val_col);
+                            let val_max_w = (x + card_w - pad_x - val_x).max(40.0);
+                            let lines = self.wrap_text_lines(&row.value, row_sz, val_max_w, 2);
+                            for (li, line) in lines.iter().enumerate() {
+                                self.draw_text(
+                                    pixmap,
+                                    line,
+                                    val_x,
+                                    cur_y + (li as f32) * (row_h + line_gap),
+                                    row_sz,
+                                    val_col,
+                                );
+                            }
                         }
                     }
                     cur_y += rh + row_gap;
@@ -1241,6 +1249,73 @@ impl OverlayRenderer {
                 }
             }
         }
+    }
+
+    fn truncate_text_to_width(&self, text: &str, px_size: f32, max_width: f32) -> String {
+        if self.measure_text(text, px_size).0 <= max_width || max_width <= 12.0 {
+            return text.to_string();
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let mut lo = 0usize;
+        let mut hi = chars.len();
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let cand: String = chars[..mid].iter().chain(std::iter::once(&'…')).collect();
+            if self.measure_text(&cand, px_size).0 <= max_width {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        chars[..lo].iter().chain(std::iter::once(&'…')).collect()
+    }
+
+    fn wrap_text_lines(
+        &self,
+        text: &str,
+        px_size: f32,
+        max_width: f32,
+        max_lines: usize,
+    ) -> Vec<String> {
+        let max_lines = max_lines.max(1);
+        if text.is_empty() || self.measure_text(text, px_size).0 <= max_width || max_width <= 16.0 {
+            return vec![text.to_string()];
+        }
+        let mut lines = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() && lines.len() + 1 < max_lines {
+            if self.measure_text(rest, px_size).0 <= max_width {
+                lines.push(rest.to_string());
+                return lines;
+            }
+            let chars: Vec<(usize, char)> = rest.char_indices().collect();
+            let mut lo = 1usize;
+            let mut hi = chars.len();
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                let end_byte = if mid < chars.len() {
+                    chars[mid].0
+                } else {
+                    rest.len()
+                };
+                if self.measure_text(&rest[..end_byte], px_size).0 <= max_width {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let split_byte = if lo < chars.len() {
+                chars[lo].0
+            } else {
+                rest.len()
+            };
+            lines.push(rest[..split_byte].trim_end().to_string());
+            rest = rest[split_byte..].trim_start();
+        }
+        if !rest.is_empty() {
+            lines.push(self.truncate_text_to_width(rest, px_size, max_width));
+        }
+        lines
     }
 
     fn measure_text(&self, text: &str, px_size: f32) -> (f32, f32) {

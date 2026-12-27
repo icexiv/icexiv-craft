@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use craft_rl::{
     ExpertSolveOutput, ExpertSolverEngine, RlModelMetadata, compute_auto_speed_pref,
@@ -21,12 +24,12 @@ use ffprofile::{
     discover_characters, game_dir_from_process_path, resolve_config_dir_input, sanitize_path_input,
 };
 use local_api::LocalApiServer;
-use overlay::{HudAnchor, OverlayHostStatus, OverlayScene};
+use overlay::{OverlayHostStatus, OverlayScene};
 use platform::{CaptureBackendPreference, OverlayBackend, default_overlay_backend_with_config};
 use rl_models::{
-    APP_MAX_ABI, ActiveModelStore, CompatibilityStatus, InstalledModel,
+    APP_MAX_ABI, ActiveModelStore, CompatibilityStatus, FetchedManifest, InstalledModel,
     MirrorSource as ModelMirror, ModelArch, ModelBenchmarks, ModelCapabilities, ModelCapability,
-    ModelEntry, ModelManager, ModelManagerConfig, ModelManifest, ModelUrls,
+    ModelEntry, ModelError, ModelManager, ModelManagerConfig, ModelManifest, ModelUrls,
 };
 #[cfg(test)]
 use telemetry::CraftLogSession;
@@ -40,7 +43,8 @@ use telemetry::{
 };
 use updater::{
     BuildIdentity, ChannelRelease, Distribution, MirrorSource as UpdaterMirror, PlatformAsset,
-    UpdateAvailable, UpdateChannel, UpdateCheckOutcome, Updater, current_platform_key,
+    StagedUpdate, UpdateAvailable, UpdateChannel, UpdateCheckOutcome, Updater, UpdaterError,
+    current_platform_key,
 };
 use vision::{
     ActionDispatch, SkillDispatchTable, SynthesisWindowRois, ValuePair, WindowCalibration,
@@ -51,7 +55,7 @@ use crate::app_meta::{
 };
 use crate::chart::{ChartPoint, ChartSourceMode};
 use crate::config::{
-    AppConfig, ManualStatsOverride, MirrorPreference, OverlayPresetMode, ThemeMode,
+    AppConfig, ManualStatsOverride, MirrorPreference, OverlayAnchor, OverlayPresetMode, ThemeMode,
 };
 use crate::icon_cache::{ItemIconCache, default_icon_cache_dir, resolve_recipe_icon_id};
 use crate::local_api_bridge;
@@ -168,6 +172,7 @@ impl LiveTerminalOutcome {
 pub struct LiveCraftView {
     pub monitoring: bool,
     pub window_connected: bool,
+    pub window_temporarily_hidden: bool,
     pub window_status_text: String,
     pub frame_size: Option<(u32, u32)>,
     pub buffer_to_game_scale: f32,
@@ -212,6 +217,7 @@ impl LiveCraftView {
         Self {
             monitoring: false,
             window_connected: false,
+            window_temporarily_hidden: false,
             window_status_text: "监控已暂停，点击「开始监控」自动连接 FF14 窗口".to_string(),
             frame_size: None,
             buffer_to_game_scale: 1.0,
@@ -378,6 +384,8 @@ pub enum UpdaterUiState {
     },
     Downloading {
         version: String,
+        downloaded_bytes: u64,
+        total_bytes: u64,
         progress: u8,
         source_label: String,
     },
@@ -390,6 +398,67 @@ pub enum UpdaterUiState {
         reason: String,
     },
     Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelDownloadState {
+    pub model_id: String,
+    pub display_name: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub source_label: String,
+    pub cancel_flag: Arc<AtomicBool>,
+}
+
+impl ModelDownloadState {
+    pub fn progress_ratio(&self) -> f32 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.downloaded_bytes as f32 / self.total_bytes as f32).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn progress_pct(&self) -> u8 {
+        (self.progress_ratio() * 100.0).round().clamp(0.0, 100.0) as u8
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingRetentionChange {
+    MaxDays(Option<u32>),
+    MaxMb(Option<u32>),
+}
+
+pub enum NetEvent {
+    ManifestRefreshed {
+        silent: bool,
+        result: Result<(FetchedManifest, HashMap<String, PathBuf>), String>,
+    },
+    ModelDownloadProgress {
+        model_id: String,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        source_label: String,
+    },
+    ModelDownloadFinished {
+        model_id: String,
+        result: Result<(InstalledModel, String), (bool, String)>,
+    },
+    UpdateCheckFinished {
+        silent: bool,
+        result: Result<UpdateCheckOutcome, String>,
+    },
+    UpdateDownloadProgress {
+        version: String,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        source_label: String,
+    },
+    UpdateDownloadFinished {
+        version: String,
+        result: Result<StagedUpdate, (bool, String)>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -420,6 +489,15 @@ pub enum Message {
         enabled: bool,
     },
     SetOverlayOpacity(f32),
+    SetOverlayAnchor(OverlayAnchor),
+    SetOverlayHideWhenIdle(bool),
+    SetOverlayCompactMode(bool),
+    SetOverlayShowSparkline(bool),
+    AdjustOverlayMargin {
+        dx: f32,
+        dy: f32,
+    },
+    RetryOverlay,
     SetCaptureBackendPreference(CaptureBackendPreference),
     AdjustRoiOffset {
         dx: f32,
@@ -428,7 +506,8 @@ pub enum Message {
     ResetRoiOffset,
     SetSpeedAuto(bool),
     SetSpeedManualU(f32),
-    // Crafter stats manual override & strategy specialist skill toggle
+    // Production job switcher & crafter stats manual override
+    SelectJob(DoHJob),
     EnterManualStatsOverride,
     ResetManualStatsOverride,
     UpdateStatCraftsmanship(String),
@@ -442,6 +521,8 @@ pub enum Message {
     SetChartMode(ChartSourceMode),
     ToggleChartDurability(bool),
     ToggleChartCp(bool),
+    RequestClearChart,
+    CancelClearChart,
     ClearChart,
     SelectReplaySession(String),
     #[allow(dead_code)]
@@ -450,6 +531,7 @@ pub enum Message {
     RefreshModelManifest,
     ActivateModel(String),
     DownloadModel(String),
+    CancelModelDownload,
     SetLocalImportPath(String),
     ImportLocalModel,
     // Local API (in Settings)
@@ -461,14 +543,22 @@ pub enum Message {
     SetGameDirOverride(String),
     ApplyDataPaths,
     ResetDataPathsToAuto,
+    OpenDirectory(PathBuf),
     SetUpdateChannel(UpdateChannel),
     SetMirrorPreference(MirrorPreference),
     CheckForUpdates,
     StartDownloadUpdate,
-    ApplyStagedUpdate,
+    CancelUpdateDownload,
+    RequestApplyStagedUpdate,
+    ConfirmApplyStagedUpdate,
+    CancelApplyStagedUpdate,
     SetHistoryEnabled(bool),
     SetHistoryMaxDays(Option<u32>),
     SetHistoryMaxMb(Option<u32>),
+    ConfirmRetentionChange,
+    CancelRetentionChange,
+    RequestClearHistoryDb,
+    CancelClearHistoryDb,
     ClearHistoryDb,
     SetTelemetryOptIn(bool),
     ToggleTelemetryPreview,
@@ -557,6 +647,24 @@ pub struct AppState {
     // Updater & Telemetry
     pub updater_state: UpdaterUiState,
     pub last_available_update: Option<UpdateAvailable>,
+    pub staged_update: Option<StagedUpdate>,
+    pub confirm_apply_update: bool,
+    pub apply_update_error: Option<(String, Option<PathBuf>)>,
+    pub should_exit_for_update: bool,
+    // Background async network tasks (manifest / model download / updater)
+    net_tx: Sender<NetEvent>,
+    net_rx: Receiver<NetEvent>,
+    pub manifest_refreshing: bool,
+    pub model_download: Option<ModelDownloadState>,
+    pub update_download_cancel: Option<Arc<AtomicBool>>,
+    // Destructive-action two-step confirmation states
+    pub confirm_clear_history_at: Option<Instant>,
+    pub pending_retention_change: Option<PendingRetentionChange>,
+    pub confirm_clear_chart_at: Option<Instant>,
+    // OS system dark-mode state reported by egui/winit
+    pub detected_system_dark: Option<bool>,
+    // Last job seen on `_Exp` bar so manual job changes are not immediately overwritten
+    pub last_auto_detected_job: Option<DoHJob>,
     pub telemetry: TelemetryManager,
     pub telemetry_preview_expanded: bool,
     pub pending_terminal_events: Arc<Mutex<Vec<LiveCraftTerminalEvent>>>,
@@ -606,7 +714,7 @@ impl AppState {
             // Preserve user's theme/model/job preferences read-only, while ensuring the in-memory
             // active crafter profile meets 7.55 food+syrup endgame stats for waterway expert crafts
             // (never written back to disk `config.json`).
-            config.manual_stats_override = None;
+            config.manual_stats_overrides.clear();
             let p = config.active_profile_mut();
             p.level = p.level.max(100);
             p.craftsmanship = p.craftsmanship.max(5634);
@@ -675,6 +783,8 @@ impl AppState {
 
         let eff_prof = config.effective_profile(false);
         let live = LiveCraftView::idle(runtime.backend_label(), u32::from(eff_prof.cp));
+        let initial_overlay_enabled = config.overlay_enabled;
+        let (net_tx, net_rx) = mpsc::channel();
 
         let mut state = Self {
             page: NavPage::Live,
@@ -740,11 +850,25 @@ impl AppState {
             active_history_steps: Vec::new(),
             active_history_last_key: None,
             overlay_backend,
-            overlay_enabled: false,
+            overlay_enabled: initial_overlay_enabled,
             local_api_server: None,
             local_api_status: "已关闭（仅 127.0.0.1 回环，需手动开启）".to_string(),
             updater_state: UpdaterUiState::Idle,
             last_available_update: None,
+            staged_update: None,
+            confirm_apply_update: false,
+            apply_update_error: None,
+            should_exit_for_update: false,
+            net_tx,
+            net_rx,
+            manifest_refreshing: false,
+            model_download: None,
+            update_download_cancel: None,
+            confirm_clear_history_at: None,
+            pending_retention_change: None,
+            confirm_clear_chart_at: None,
+            detected_system_dark: None,
+            last_auto_detected_job: None,
             telemetry,
             telemetry_preview_expanded: false,
             pending_terminal_events,
@@ -772,6 +896,10 @@ impl AppState {
             if state.config.local_api_enabled {
                 state.start_local_api();
             }
+            if state.overlay_enabled && !state.isolated_mode {
+                state.overlay_backend.set_enabled(true);
+                state.sync_live_overlay_if_enabled();
+            }
         }
         state
     }
@@ -788,14 +916,29 @@ impl AppState {
 
     /// GUI startup constructor: loads real `.DAT` + models AND starts live FF14 window monitoring
     /// immediately (showing clean waiting state if game is not yet running, zero fake data).
+    /// Also triggers a non-blocking silent manifest sync and a 4s delayed silent update check.
     pub fn new_for_gui(updated_from: Option<String>) -> Self {
         let mut state = Self::new(updated_from);
         state.start_monitoring();
+        if !state.isolated_mode && !state.sim_mode {
+            state.spawn_refresh_model_manifest(true);
+            state.spawn_update_check(true, Some(Duration::from_secs(4)));
+        }
         state
     }
 
+    pub fn sync_system_theme(&mut self, system_dark: Option<bool>) {
+        self.detected_system_dark = system_dark;
+    }
+
+    pub fn is_dark_effective(&self) -> bool {
+        self.config
+            .theme_mode
+            .resolve_dark(self.detected_system_dark)
+    }
+
     pub fn palette(&self) -> Palette {
-        Palette::for_dark(self.config.theme_mode.is_dark())
+        Palette::for_dark(self.is_dark_effective())
     }
 
     pub fn active_profile(&self) -> &CrafterProfile {
@@ -803,7 +946,7 @@ impl AppState {
     }
 
     pub fn is_manual_stats_override(&self) -> bool {
-        self.config.manual_stats_override.is_some()
+        self.config.current_manual_override().is_some()
     }
 
     pub fn is_splendorous_auto_detected(&self) -> bool {
@@ -947,19 +1090,23 @@ impl AppState {
     }
 
     fn ensure_manual_override_mut(&mut self) -> &mut ManualStatsOverride {
-        if self.config.manual_stats_override.is_none() {
+        let job = self.config.selected_job;
+        if !self.config.manual_stats_overrides.contains_key(&job) {
             let eff = self.effective_profile();
-            self.config.manual_stats_override = Some(ManualStatsOverride {
-                level: eff.level.clamp(1, 100),
-                craftsmanship: eff.craftsmanship,
-                control: eff.control,
-                cp: eff.cp,
-                splendorous_good_bonus: eff.splendorous_good_bonus,
-            });
+            self.config.manual_stats_overrides.insert(
+                job,
+                ManualStatsOverride {
+                    level: eff.level.clamp(1, 100),
+                    craftsmanship: eff.craftsmanship,
+                    control: eff.control,
+                    cp: eff.cp,
+                    splendorous_good_bonus: eff.splendorous_good_bonus,
+                },
+            );
         }
         self.config
-            .manual_stats_override
-            .as_mut()
+            .manual_stats_overrides
+            .get_mut(&job)
             .expect("manual_stats_override initialized")
     }
 
@@ -1053,9 +1200,31 @@ impl AppState {
         self.icon_cache.prefetch_blocking(&ids, timeout);
     }
 
-    /// Poll background worker updates, `_Exp` auto job/level switching, and telemetry callbacks.
-    /// Must be called from `eframe::App::update`.
+    /// Poll background worker updates, `_Exp` auto job/level switching, async network tasks,
+    /// and telemetry callbacks. Must be called from `eframe::App::update`.
     pub fn poll_live_updates(&mut self, ctx: &egui::Context) {
+        self.poll_net_events(ctx);
+
+        // Expire 5-second inline confirmation timers cleanly
+        let now = Instant::now();
+        if self
+            .confirm_clear_history_at
+            .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(5))
+        {
+            self.confirm_clear_history_at = None;
+            ctx.request_repaint();
+        }
+        if self
+            .confirm_clear_chart_at
+            .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(5))
+        {
+            self.confirm_clear_chart_at = None;
+            ctx.request_repaint();
+        }
+        if self.confirm_clear_history_at.is_some() || self.confirm_clear_chart_at.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+
         if self.sim_mode {
             return;
         }
@@ -1070,6 +1239,7 @@ impl AppState {
                     detail,
                 } => {
                     self.live.window_connected = connected;
+                    self.live.window_temporarily_hidden = false;
                     self.live.capture_backend_label = backend;
                     if let Some(sz) = window_size {
                         self.live.frame_size = Some(sz);
@@ -1085,6 +1255,12 @@ impl AppState {
                         self.live.terminal_outcome = None;
                         self.live.recommendations.clear();
                         self.sync_live_overlay_if_enabled();
+                    }
+                }
+                RuntimeUpdate::WindowVisibility { visible, detail } => {
+                    self.live.window_temporarily_hidden = !visible;
+                    if !visible {
+                        self.live.window_status_text = detail;
                     }
                 }
                 RuntimeUpdate::PendingSolve { step } => {
@@ -1105,6 +1281,16 @@ impl AppState {
         }
 
         let _ = self.poll_runtime_events();
+
+        let has_async_net = self.manifest_refreshing
+            || self.model_download.is_some()
+            || matches!(
+                self.updater_state,
+                UpdaterUiState::Checking | UpdaterUiState::Downloading { .. }
+            );
+        if has_async_net {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
 
         if self.live.monitoring && self.runtime.is_running() {
             let hidden = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
@@ -1132,6 +1318,7 @@ impl AppState {
         prof.control = res.control;
         prof.cp = res.max_cp;
         let lv = prof.level;
+        let newly_synced = self.config.synced_jobs.insert(job);
 
         self.stats_sync_status = Some(format!(
             "已自动同步 {} Lv.{lv}：作业 {} / 加工 {} / CP {}",
@@ -1151,7 +1338,7 @@ impl AppState {
                 self.push_worker_config();
             }
         }
-        if changed {
+        if changed || newly_synced {
             self.persist_config();
         }
     }
@@ -1185,6 +1372,7 @@ impl AppState {
     /// Apply a single real/test `RuntimeSamplePayload` to UI state, Overlay, Local API, and Telemetry.
     pub fn apply_runtime_sample(&mut self, payload: RuntimeSamplePayload) {
         self.live.window_connected = true;
+        self.live.window_temporarily_hidden = false;
         self.live.capture_backend_label = payload.backend_name.clone();
         self.live.capture_ms = Some(payload.capture_ms);
         self.live.frame_size = Some(payload.frame_size);
@@ -1205,18 +1393,24 @@ impl AppState {
             self.rebuild_dat_diagnostics();
         }
 
-        // 2-frame debounced `_Exp` job & level auto-switching (never overwrites manual override).
+        // 2-frame debounced `_Exp` job & level auto-switching (respects manual job switch until
+        // in-game `_Exp` actually transitions to a different job; never overwrites manual override).
         if let Some((detected_job, detected_level)) = self.exp_debouncer.observe(&payload.exp_bar) {
             let mut changed = false;
-            if self.config.selected_job != detected_job {
-                self.config.selected_job = detected_job;
-                changed = true;
+            if self.last_auto_detected_job != Some(detected_job) {
+                self.last_auto_detected_job = Some(detected_job);
+                if self.config.selected_job != detected_job {
+                    self.config.selected_job = detected_job;
+                    changed = true;
+                }
             }
             if let Some(lv) = detected_level {
-                let prof = self.config.active_profile_mut();
+                let prof = self.config.crafter_profiles.get_mut(detected_job);
                 if prof.level != lv {
                     prof.level = lv;
-                    changed = true;
+                    if self.config.selected_job == detected_job {
+                        changed = true;
+                    }
                 }
             }
             if changed {
@@ -1335,14 +1529,15 @@ impl AppState {
         };
         self.live.active_buffs = st.buffs.active_capsules();
 
-        // Build real SkillDispatchTable for keycaps + Overlay hotbar highlight rects.
+        // Build real SkillDispatchTable for keycaps + Overlay hotbar highlight rects (with DPI scale).
         let dat_loaded = self.dat_snapshot.is_some();
         let dispatch_table = self.dat_snapshot.as_ref().map(|snap| {
-            SkillDispatchTable::build(
+            SkillDispatchTable::build_with_scale(
                 self.config.selected_job,
                 snap,
                 payload.frame_size,
                 self.config.roi_calibration,
+                payload.buffer_to_game_scale,
             )
         });
         if let Some(ref out) = payload.solve_output {
@@ -1824,48 +2019,167 @@ impl AppState {
         let Ok(mgr) = self.build_model_manager() else {
             return;
         };
-        let discovered = mgr.discover_local_dev_models();
-        for inst in &discovered {
+        // 1. Discover installed managed models (`models_dir/<id>/*.bin`) + dev repo artifacts + saved local import path
+        let installed_disk = mgr.discover_installed_models();
+        for inst in &installed_disk {
             self.local_model_paths
                 .insert(inst.id.clone(), inst.path.clone());
             self.installed_models_meta
                 .insert(inst.id.clone(), ActiveModelInfo::from_installed(inst));
         }
 
-        if let Some(manifest) = mgr.load_local_dev_manifest() {
+        let discovered_dev = mgr.discover_local_dev_models();
+        for inst in &discovered_dev {
+            self.local_model_paths
+                .entry(inst.id.clone())
+                .or_insert_with(|| inst.path.clone());
+            self.installed_models_meta
+                .entry(inst.id.clone())
+                .or_insert_with(|| ActiveModelInfo::from_installed(inst));
+        }
+
+        if let Some(ref saved_path) = self.config.active_model_path.clone()
+            && saved_path.is_file()
+            && let Ok(inst) = mgr.import_local_file(saved_path)
+            && inst.abi_version <= APP_MAX_ABI
+        {
+            let target_id = self
+                .config
+                .active_model_id
+                .clone()
+                .unwrap_or_else(|| inst.id.clone());
+            self.local_model_paths
+                .entry(target_id.clone())
+                .or_insert_with(|| inst.path.clone());
+            let mut info = ActiveModelInfo::from_installed(&inst);
+            info.id = target_id.clone();
+            self.installed_models_meta.entry(target_id).or_insert(info);
+        }
+
+        // 2. Load manifest from dev repo / models_dir OR cached remote manifest (`manifest-cache.json`)
+        let manifest_opt = mgr
+            .load_local_dev_manifest()
+            .or_else(|| mgr.load_cached_manifest());
+
+        if let Some(manifest) = manifest_opt {
             for entry in &manifest.models {
                 if let Some(local_path) = mgr.resolve_local_file_for_entry(entry) {
                     self.local_model_paths.insert(entry.id.clone(), local_path);
                 }
             }
+
             let target_id = self
                 .config
                 .active_model_id
                 .clone()
                 .unwrap_or_else(|| manifest.default_model_id.clone());
+
+            // Try matching saved/default model in manifest with local file first, then any compatible
+            // manifest model that is installed locally, then any installed/local model on disk.
+            let mut activated = false;
             if let Some(entry) = manifest
                 .find_model(&target_id)
                 .filter(|m| m.compatibility().is_compatible())
-                .or_else(|| manifest.default_compatible_model())
+                && let Some(local_path) = self.local_model_paths.get(&entry.id).cloned()
+                && let Ok(inst) = mgr.import_local_file(&local_path)
+                && self.model_store.hot_swap_installed(&inst).is_ok()
             {
-                let local_path = self.local_model_paths.get(&entry.id).cloned();
-                let mut loaded_ok = false;
-                if let Some(ref p) = local_path
-                    && let Ok(inst) = mgr.import_local_file(p)
-                    && self.model_store.hot_swap_installed(&inst).is_ok()
-                {
-                    loaded_ok = true;
-                    self.model_rev = self.model_rev.wrapping_add(1);
+                self.active_model = ActiveModelInfo::from_entry(entry, Some(local_path), true);
+                self.model_rev = self.model_rev.wrapping_add(1);
+                activated = true;
+            }
+
+            if !activated
+                && let Some(saved_id) = self.config.active_model_id.as_deref()
+                && let Some(local_path) = self.local_model_paths.get(saved_id).cloned()
+                && let Ok(mut inst) = mgr.import_local_file(&local_path)
+                && inst.abi_version <= APP_MAX_ABI
+                && self.model_store.hot_swap_installed(&inst).is_ok()
+            {
+                inst.id = saved_id.to_string();
+                let info = self
+                    .installed_models_meta
+                    .get(saved_id)
+                    .cloned()
+                    .unwrap_or_else(|| ActiveModelInfo::from_installed(&inst));
+                self.active_model = info;
+                self.model_rev = self.model_rev.wrapping_add(1);
+                activated = true;
+            }
+
+            if !activated {
+                for entry in manifest.compatible_models_by_released_at_desc() {
+                    if let Some(local_path) = self.local_model_paths.get(&entry.id).cloned()
+                        && let Ok(inst) = mgr.import_local_file(&local_path)
+                        && self.model_store.hot_swap_installed(&inst).is_ok()
+                    {
+                        self.active_model =
+                            ActiveModelInfo::from_entry(entry, Some(local_path), true);
+                        self.model_rev = self.model_rev.wrapping_add(1);
+                        activated = true;
+                        break;
+                    }
                 }
-                self.active_model = ActiveModelInfo::from_entry(entry, local_path, loaded_ok);
+            }
+
+            if !activated
+                && let Some(first_inst) = installed_disk
+                    .iter()
+                    .chain(discovered_dev.iter())
+                    .find(|m| m.abi_version <= APP_MAX_ABI)
+                && self.model_store.hot_swap_installed(first_inst).is_ok()
+            {
+                self.active_model = ActiveModelInfo::from_installed(first_inst);
+                self.model_rev = self.model_rev.wrapping_add(1);
+                activated = true;
+            }
+
+            if !activated {
+                self.active_model = ActiveModelInfo::unloaded_heuristic();
             }
             self.model_manifest = Some(manifest);
-        } else if let Some(first) = discovered.first()
-            && self.model_store.hot_swap_installed(first).is_ok()
-        {
-            self.active_model = ActiveModelInfo::from_installed(first);
-            self.model_rev = self.model_rev.wrapping_add(1);
+        } else {
+            // No manifest on disk yet: restore persisted active_model_id/path or first installed model
+            let preferred = self
+                .config
+                .active_model_id
+                .as_deref()
+                .and_then(|id| self.local_model_paths.get(id).cloned())
+                .or_else(|| {
+                    self.config
+                        .active_model_path
+                        .clone()
+                        .filter(|p| p.is_file())
+                });
+            let mut activated = false;
+            if let Some(p) = preferred
+                && let Ok(mut inst) = mgr.import_local_file(&p)
+                && inst.abi_version <= APP_MAX_ABI
+                && self.model_store.hot_swap_installed(&inst).is_ok()
+            {
+                if let Some(ref saved_id) = self.config.active_model_id {
+                    inst.id = saved_id.clone();
+                }
+                self.active_model = self
+                    .installed_models_meta
+                    .get(&inst.id)
+                    .cloned()
+                    .unwrap_or_else(|| ActiveModelInfo::from_installed(&inst));
+                self.model_rev = self.model_rev.wrapping_add(1);
+                activated = true;
+            }
+            if !activated
+                && let Some(first) = installed_disk
+                    .iter()
+                    .chain(discovered_dev.iter())
+                    .find(|m| m.abi_version <= APP_MAX_ABI)
+                && self.model_store.hot_swap_installed(first).is_ok()
+            {
+                self.active_model = ActiveModelInfo::from_installed(first);
+                self.model_rev = self.model_rev.wrapping_add(1);
+            }
         }
+
         self.live.engine_badge =
             ExpertSolverEngine::default_for_weights(self.model_store.current().is_some())
                 .short_badge()
@@ -1886,6 +2200,7 @@ impl AppState {
                 } else {
                     None
                 },
+                missing_from_hotbar: r.missing_from_hotbar,
                 expected_quality: r.expected_quality,
                 max_quality_prob: r.win_prob,
                 completion_prob: r.completion_prob,
@@ -1974,8 +2289,14 @@ impl AppState {
                 .map(|t| t.win_prob)
                 .or_else(|| self.live.top1().map(|r| r.win_prob)),
             in_deterministic_kill_zone: self.live.in_deterministic_kill_zone,
-            anchor: HudAnchor::TopRight,
-            show_sparkline: !self.live_points.is_empty(),
+            anchor: self.config.overlay_anchor.to_hud_anchor(),
+            margin: (self.config.overlay_margin_x, self.config.overlay_margin_y),
+            show_hud_card: self.config.overlay_layers.craft_hud,
+            hide_when_idle: self.config.overlay_hide_when_idle,
+            compact_mode: self.config.overlay_compact_mode,
+            show_sparkline: self.config.overlay_show_sparkline
+                && !self.config.overlay_compact_mode
+                && !self.live_points.is_empty(),
             sparkline: build_craft_sparkline(progress_series, quality_series, winrate_series),
         }
     }
@@ -2110,7 +2431,7 @@ impl AppState {
                 self.selected_replay_record = None;
             }
             Message::ToggleThemeQuick => {
-                self.config.theme_mode = if self.config.theme_mode.is_dark() {
+                self.config.theme_mode = if self.is_dark_effective() {
                     ThemeMode::Light
                 } else {
                     ThemeMode::Dark
@@ -2126,10 +2447,14 @@ impl AppState {
             }
             Message::ToggleOverlay => {
                 self.overlay_enabled = !self.overlay_enabled;
-                self.overlay_backend.set_enabled(self.overlay_enabled);
+                self.config.overlay_enabled = self.overlay_enabled;
+                if !self.isolated_mode {
+                    self.overlay_backend.set_enabled(self.overlay_enabled);
+                }
                 if self.overlay_enabled {
                     self.sync_live_overlay_if_enabled();
                 }
+                self.persist_config();
             }
             Message::SetOverlayPreset(preset) => {
                 self.config.overlay_preset = preset;
@@ -2165,6 +2490,44 @@ impl AppState {
                 self.config.overlay_opacity = v.clamp(0.25, 1.0);
                 self.overlay_backend
                     .set_opacity(self.config.overlay_opacity);
+                self.sync_live_overlay_if_enabled();
+                self.persist_config();
+            }
+            Message::SetOverlayAnchor(anchor) => {
+                self.config.overlay_anchor = anchor;
+                self.sync_live_overlay_if_enabled();
+                self.persist_config();
+            }
+            Message::SetOverlayHideWhenIdle(hide) => {
+                self.config.overlay_hide_when_idle = hide;
+                self.sync_live_overlay_if_enabled();
+                self.persist_config();
+            }
+            Message::SetOverlayCompactMode(compact) => {
+                self.config.overlay_compact_mode = compact;
+                self.sync_live_overlay_if_enabled();
+                self.persist_config();
+            }
+            Message::SetOverlayShowSparkline(show) => {
+                self.config.overlay_show_sparkline = show;
+                self.sync_live_overlay_if_enabled();
+                self.persist_config();
+            }
+            Message::AdjustOverlayMargin { dx, dy } => {
+                self.config.overlay_margin_x =
+                    (self.config.overlay_margin_x + dx).clamp(0.0, 240.0);
+                self.config.overlay_margin_y =
+                    (self.config.overlay_margin_y + dy).clamp(0.0, 240.0);
+                self.sync_live_overlay_if_enabled();
+                self.persist_config();
+            }
+            Message::RetryOverlay => {
+                if !self.isolated_mode {
+                    self.overlay_backend.set_enabled(false);
+                    self.overlay_backend.set_enabled(true);
+                }
+                self.overlay_enabled = true;
+                self.config.overlay_enabled = true;
                 self.sync_live_overlay_if_enabled();
                 self.persist_config();
             }
@@ -2211,6 +2574,30 @@ impl AppState {
                     self.sim_sync_config_and_resolve();
                 }
             }
+            Message::SelectJob(job) => {
+                if self.config.selected_job != job {
+                    self.config.selected_job = job;
+                    self.sync_stats_inputs_from_profile();
+                    let eff = self.effective_profile();
+                    if !self.live.is_crafting {
+                        self.live.cp.max = u32::from(eff.cp);
+                        self.live.cp.current = u32::from(eff.cp);
+                    } else {
+                        self.live.cp.max = u32::from(eff.cp);
+                    }
+                    self.live.splendorous_auto_detected = self.is_splendorous_auto_detected();
+                    self.rebuild_dat_diagnostics();
+                    self.refresh_recommendation_keybinds();
+                    self.solver_rev = self.solver_rev.wrapping_add(1);
+                    self.push_worker_config();
+                    self.sync_live_overlay_if_enabled();
+                    self.sync_local_api_health_and_bindings();
+                    self.persist_config();
+                    if self.sim_mode {
+                        self.sim_sync_config_and_resolve();
+                    }
+                }
+            }
             Message::EnterManualStatsOverride => {
                 let _ = self.ensure_manual_override_mut();
                 self.sync_stats_inputs_from_profile();
@@ -2222,7 +2609,8 @@ impl AppState {
                 }
             }
             Message::ResetManualStatsOverride => {
-                self.config.manual_stats_override = None;
+                let job = self.config.selected_job;
+                self.config.manual_stats_overrides.remove(&job);
                 self.sync_stats_inputs_from_profile();
                 let eff = self.effective_profile();
                 if !self.live.is_crafting {
@@ -2306,7 +2694,11 @@ impl AppState {
                 }
             }
             Message::ToggleSplendorous(v) => {
-                self.ensure_manual_override_mut().splendorous_good_bonus = v;
+                self.config.active_profile_mut().splendorous_good_bonus = v;
+                let job = self.config.selected_job;
+                if let Some(ov) = self.config.manual_stats_overrides.get_mut(&job) {
+                    ov.splendorous_good_bonus = v;
+                }
                 self.solver_rev = self.solver_rev.wrapping_add(1);
                 self.push_worker_config();
                 self.persist_config();
@@ -2333,18 +2725,32 @@ impl AppState {
                 self.config.chart_show_cp = v;
                 self.persist_config();
             }
-            Message::ClearChart => match self.chart_mode {
-                ChartSourceMode::Live => {
-                    self.live_points.clear();
-                    self.last_chart_step_key = None;
+            Message::RequestClearChart => {
+                if self.chart_mode == ChartSourceMode::Live && self.live.is_crafting {
+                    self.confirm_clear_chart_at = Some(Instant::now());
+                } else {
+                    self.confirm_clear_chart_at = None;
+                    self.update(Message::ClearChart);
                 }
-                ChartSourceMode::Replay => {
-                    self.replay_points.clear();
-                    self.selected_replay_id = None;
-                    self.selected_replay_summary = None;
-                    self.selected_replay_record = None;
+            }
+            Message::CancelClearChart => {
+                self.confirm_clear_chart_at = None;
+            }
+            Message::ClearChart => {
+                self.confirm_clear_chart_at = None;
+                match self.chart_mode {
+                    ChartSourceMode::Live => {
+                        self.live_points.clear();
+                        self.last_chart_step_key = None;
+                    }
+                    ChartSourceMode::Replay => {
+                        self.replay_points.clear();
+                        self.selected_replay_id = None;
+                        self.selected_replay_summary = None;
+                        self.selected_replay_record = None;
+                    }
                 }
-            },
+            }
             Message::SelectReplaySession(id) => {
                 self.select_replay_session(&id);
             }
@@ -2352,33 +2758,19 @@ impl AppState {
                 self.refresh_history_cache();
             }
             Message::RefreshModelManifest => {
-                if let Ok(mgr) = self.build_model_manager() {
-                    match mgr.fetch_manifest(true) {
-                        Ok(fetched) => {
-                            for entry in &fetched.manifest.models {
-                                if let Some(p) = mgr.resolve_local_file_for_entry(entry) {
-                                    self.local_model_paths.insert(entry.id.clone(), p);
-                                }
-                            }
-                            self.model_manifest = Some(fetched.manifest);
-                            self.model_status_banner = Some(format!(
-                                "已同步模型清单（来源：{}）",
-                                fetched.source.label()
-                            ));
-                        }
-                        Err(err) => {
-                            self.load_local_models_catalog();
-                            self.model_status_banner =
-                                Some(format!("远端拉取失败（已使用本地目录）: {err}"));
-                        }
-                    }
-                }
+                self.spawn_refresh_model_manifest(false);
             }
             Message::ActivateModel(model_id) => {
                 self.activate_model_by_id(&model_id);
             }
             Message::DownloadModel(model_id) => {
-                self.download_and_activate_model(&model_id);
+                self.spawn_download_model(&model_id);
+            }
+            Message::CancelModelDownload => {
+                if let Some(ref dl) = self.model_download {
+                    dl.cancel_flag.store(true, Ordering::Relaxed);
+                }
+                self.model_status_banner = Some("正在取消模型下载…".to_string());
             }
             Message::SetLocalImportPath(s) => {
                 self.local_import_input = s;
@@ -2396,6 +2788,7 @@ impl AppState {
                                     .insert(inst.id.clone(), info.clone());
                                 self.active_model = info;
                                 self.config.active_model_id = Some(inst.id);
+                                self.config.active_model_path = Some(inst.path);
                                 self.model_rev = self.model_rev.wrapping_add(1);
                                 self.live.engine_badge =
                                     ExpertSolverEngine::RlShDet.short_badge().to_string();
@@ -2406,7 +2799,7 @@ impl AppState {
                                     self.sim_sync_config_and_resolve();
                                 }
                                 self.model_status_banner = Some(format!(
-                                    "已导入并热切换本地模型：{}",
+                                    "已导入并切换本地模型：{}",
                                     self.active_model.display_name
                                 ));
                             }
@@ -2507,6 +2900,11 @@ impl AppState {
                     }
                 }
             }
+            Message::OpenDirectory(path) => {
+                if let Err(err) = self.open_directory_in_file_manager(&path) {
+                    self.notice_banner = Some(format!("打开目录失败：{err}"));
+                }
+            }
             Message::SetUpdateChannel(ch) => {
                 self.config.update_channel = ch;
                 self.persist_config();
@@ -2516,73 +2914,96 @@ impl AppState {
                 self.persist_config();
             }
             Message::CheckForUpdates => {
-                self.run_update_check();
+                self.spawn_update_check(false, None);
             }
             Message::StartDownloadUpdate => {
-                if let Some(avail) = self.last_available_update.clone() {
-                    self.updater_state = UpdaterUiState::Downloading {
-                        version: avail.release.version.clone(),
-                        progress: 0,
-                        source_label: avail.manifest_source.label().to_string(),
-                    };
-                    if let Ok(updater) = self.build_updater() {
-                        match updater.download_and_stage(&avail, |_| {}) {
-                            Ok(staged) => {
-                                self.updater_state = UpdaterUiState::Staged {
-                                    version: staged.version,
-                                    sha256_verified: true,
-                                };
-                            }
-                            Err(e) => {
-                                self.updater_state = UpdaterUiState::Error(e.to_string());
-                            }
-                        }
-                    }
+                self.spawn_download_update();
+            }
+            Message::CancelUpdateDownload => {
+                if let Some(ref flag) = self.update_download_cancel {
+                    flag.store(true, Ordering::Relaxed);
                 }
             }
-            Message::ApplyStagedUpdate => {
-                self.notice_banner = Some(
-                    "更新包已通过 SHA-256 校验，真实发行包下点击将原子替换并重启。".to_string(),
-                );
+            Message::RequestApplyStagedUpdate => {
+                if self.sim_mode {
+                    self.notice_banner = Some("沙盒模式不执行程序替换。".to_string());
+                } else if self.staged_update.is_some() {
+                    self.confirm_apply_update = true;
+                    self.apply_update_error = None;
+                } else {
+                    self.notice_banner = Some("未找到已下载就绪的更新包，请重新下载。".to_string());
+                }
+            }
+            Message::CancelApplyStagedUpdate => {
+                self.confirm_apply_update = false;
+            }
+            Message::ConfirmApplyStagedUpdate => {
+                self.execute_apply_staged_update();
             }
             Message::SetHistoryEnabled(enabled) => {
                 self.config.history_enabled = enabled;
                 self.persist_config();
             }
             Message::SetHistoryMaxDays(days) => {
-                self.config.history_max_days = days;
-                let _ = self
-                    .history_db
-                    .apply_retention(&self.config.history_retention_policy(), unix_now_secs());
-                self.refresh_history_cache();
-                self.persist_config();
+                let is_stricter = is_retention_days_stricter(self.config.history_max_days, days);
+                if is_stricter && self.history_stats.total_sessions > 0 {
+                    self.pending_retention_change = Some(PendingRetentionChange::MaxDays(days));
+                } else {
+                    self.pending_retention_change = None;
+                    self.apply_retention_days_now(days);
+                }
             }
             Message::SetHistoryMaxMb(mb) => {
-                self.config.history_max_mb = mb;
-                let _ = self
-                    .history_db
-                    .apply_retention(&self.config.history_retention_policy(), unix_now_secs());
-                self.refresh_history_cache();
-                self.persist_config();
+                let is_stricter = is_retention_mb_stricter(self.config.history_max_mb, mb);
+                if is_stricter && self.history_stats.total_sessions > 0 {
+                    self.pending_retention_change = Some(PendingRetentionChange::MaxMb(mb));
+                } else {
+                    self.pending_retention_change = None;
+                    self.apply_retention_mb_now(mb);
+                }
             }
-            Message::ClearHistoryDb => match self.history_db.clear_all() {
-                Ok(removed) => {
-                    self.replay_points.clear();
-                    self.selected_replay_id = None;
-                    self.selected_replay_summary = None;
-                    self.selected_replay_record = None;
-                    self.chart_mode = ChartSourceMode::Live;
-                    self.refresh_history_cache();
-                    self.notice_banner = Some(if removed > 0 {
-                        format!("已清空 {removed} 炉本地制作记录并压缩 history.db")
-                    } else {
-                        "本地制作记录库已为空".to_string()
-                    });
+            Message::ConfirmRetentionChange => {
+                if let Some(change) = self.pending_retention_change.take() {
+                    match change {
+                        PendingRetentionChange::MaxDays(days) => {
+                            self.apply_retention_days_now(days);
+                        }
+                        PendingRetentionChange::MaxMb(mb) => {
+                            self.apply_retention_mb_now(mb);
+                        }
+                    }
                 }
-                Err(e) => {
-                    self.notice_banner = Some(format!("清空历史记录失败: {e}"));
+            }
+            Message::CancelRetentionChange => {
+                self.pending_retention_change = None;
+            }
+            Message::RequestClearHistoryDb => {
+                self.confirm_clear_history_at = Some(Instant::now());
+            }
+            Message::CancelClearHistoryDb => {
+                self.confirm_clear_history_at = None;
+            }
+            Message::ClearHistoryDb => {
+                self.confirm_clear_history_at = None;
+                match self.history_db.clear_all() {
+                    Ok(removed) => {
+                        self.replay_points.clear();
+                        self.selected_replay_id = None;
+                        self.selected_replay_summary = None;
+                        self.selected_replay_record = None;
+                        self.chart_mode = ChartSourceMode::Live;
+                        self.refresh_history_cache();
+                        self.notice_banner = Some(if removed > 0 {
+                            format!("已清空 {removed} 炉本地制作记录")
+                        } else {
+                            "本地制作记录库已为空".to_string()
+                        });
+                    }
+                    Err(e) => {
+                        self.notice_banner = Some(format!("清空历史记录失败: {e}"));
+                    }
                 }
-            },
+            }
             Message::SetTelemetryOptIn(enabled) => {
                 self.config.telemetry_opt_in = enabled;
                 self.telemetry.set_opt_in(enabled);
@@ -3170,49 +3591,504 @@ impl AppState {
         Updater::new(cfg)
     }
 
-    fn run_update_check(&mut self) {
-        self.updater_state = UpdaterUiState::Checking;
+    fn apply_retention_days_now(&mut self, days: Option<u32>) {
+        self.config.history_max_days = days;
+        let _ = self
+            .history_db
+            .apply_retention(&self.config.history_retention_policy(), unix_now_secs());
+        self.refresh_history_cache();
+        self.persist_config();
+    }
+
+    fn apply_retention_mb_now(&mut self, mb: Option<u32>) {
+        self.config.history_max_mb = mb;
+        let _ = self
+            .history_db
+            .apply_retention(&self.config.history_retention_policy(), unix_now_secs());
+        self.refresh_history_cache();
+        self.persist_config();
+    }
+
+    /// Spawn a non-blocking background thread to refresh the remote model manifest.
+    pub fn spawn_refresh_model_manifest(&mut self, silent: bool) {
+        if self.manifest_refreshing {
+            return;
+        }
+        let Ok(mgr) = self.build_model_manager() else {
+            if !silent {
+                self.model_status_banner = Some("初始化模型管理器失败".to_string());
+            }
+            return;
+        };
+        self.manifest_refreshing = true;
+        if !silent {
+            self.model_status_banner = Some("正在获取最新模型清单…".to_string());
+        }
+        let tx = self.net_tx.clone();
+        let _ = thread::Builder::new()
+            .name("icexiv-model-manifest".to_string())
+            .spawn(move || {
+                let res = mgr.fetch_manifest(!silent).map(|fetched| {
+                    let mut paths = HashMap::new();
+                    for entry in &fetched.manifest.models {
+                        if let Some(p) = mgr.resolve_local_file_for_entry(entry) {
+                            paths.insert(entry.id.clone(), p);
+                        }
+                    }
+                    (fetched, paths)
+                });
+                let _ = tx.send(NetEvent::ManifestRefreshed {
+                    silent,
+                    result: res.map_err(|e| e.to_string()),
+                });
+            });
+    }
+
+    /// Spawn a non-blocking background thread to download, verify, and install a model with live progress.
+    pub fn spawn_download_model(&mut self, model_id: &str) {
+        if self.model_download.is_some() {
+            return;
+        }
+        let Some(entry) = self
+            .model_manifest
+            .as_ref()
+            .and_then(|m| m.find_model(model_id))
+            .cloned()
+        else {
+            return;
+        };
+        let Ok(mgr) = self.build_model_manager() else {
+            self.model_status_banner = Some("初始化模型管理器失败".to_string());
+            return;
+        };
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel_flag);
+        self.model_download = Some(ModelDownloadState {
+            model_id: entry.id.clone(),
+            display_name: entry.display_name.clone(),
+            downloaded_bytes: 0,
+            total_bytes: entry.size_bytes,
+            source_label: "准备下载".to_string(),
+            cancel_flag,
+        });
+        self.model_status_banner = None;
+        let tx = self.net_tx.clone();
+        let id = entry.id.clone();
+        let _ = thread::Builder::new()
+            .name("icexiv-model-download".to_string())
+            .spawn(move || {
+                let mut last_emit = Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now);
+                let res = mgr.download_and_install_cancellable(&entry, &cancel_bg, |prog| {
+                    if last_emit.elapsed() >= Duration::from_millis(60)
+                        || prog.downloaded_bytes >= prog.total_bytes
+                    {
+                        last_emit = Instant::now();
+                        let _ = tx.send(NetEvent::ModelDownloadProgress {
+                            model_id: id.clone(),
+                            downloaded_bytes: prog.downloaded_bytes,
+                            total_bytes: prog.total_bytes,
+                            source_label: prog.source.label().to_string(),
+                        });
+                    }
+                });
+                let mapped = match res {
+                    Ok((inst, src)) => Ok((inst, src.label().to_string())),
+                    Err(ModelError::DownloadCancelled) => Err((true, "已取消下载".to_string())),
+                    Err(e) => Err((false, e.to_string())),
+                };
+                let _ = tx.send(NetEvent::ModelDownloadFinished {
+                    model_id: id,
+                    result: mapped,
+                });
+            });
+    }
+
+    /// Spawn a non-blocking background thread to check for application updates.
+    pub fn spawn_update_check(&mut self, silent: bool, delay: Option<Duration>) {
+        if !silent && matches!(self.updater_state, UpdaterUiState::Checking) {
+            return;
+        }
+        let Ok(updater) = self.build_updater() else {
+            if !silent {
+                self.updater_state = UpdaterUiState::Error("初始化更新器失败".to_string());
+            }
+            return;
+        };
+        if !silent {
+            self.updater_state = UpdaterUiState::Checking;
+            self.apply_update_error = None;
+        }
+        let channel = self.config.update_channel;
+        let tx = self.net_tx.clone();
+        let _ = thread::Builder::new()
+            .name("icexiv-update-check".to_string())
+            .spawn(move || {
+                if let Some(d) = delay {
+                    thread::sleep(d);
+                }
+                let res = updater
+                    .check_for_updates(channel)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(NetEvent::UpdateCheckFinished {
+                    silent,
+                    result: res,
+                });
+            });
+    }
+
+    /// Spawn a non-blocking background thread to download and stage the update archive.
+    pub fn spawn_download_update(&mut self) {
+        if matches!(self.updater_state, UpdaterUiState::Downloading { .. }) {
+            return;
+        }
+        let Some(avail) = self.last_available_update.clone() else {
+            return;
+        };
         let Ok(updater) = self.build_updater() else {
             self.updater_state = UpdaterUiState::Error("初始化更新器失败".to_string());
             return;
         };
-        match updater.check_for_updates(self.config.update_channel) {
-            Ok(UpdateCheckOutcome::UpToDate { .. }) => {
-                self.last_available_update = None;
-                self.updater_state = UpdaterUiState::UpToDate;
-            }
-            Ok(UpdateCheckOutcome::UnpublishedChannel(ch)) => {
-                self.last_available_update = None;
-                self.updater_state =
-                    UpdaterUiState::Error(format!("{}通道尚未发布版本", ch.label()));
-            }
-            Ok(UpdateCheckOutcome::Available(avail)) => {
-                let st = UpdaterUiState::Available {
-                    version: avail.release.version.clone(),
-                    notes: avail.release.release_notes.clone(),
-                    filename: avail.asset.filename.clone(),
-                    size_bytes: avail.asset.size,
-                    source_label: avail.manifest_source.label().to_string(),
-                    archive_url_label: if avail.asset.url.is_empty() {
-                        avail.asset.fallback_url.clone().unwrap_or_default()
-                    } else {
-                        avail.asset.url.clone()
-                    },
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel_flag);
+        self.update_download_cancel = Some(cancel_flag);
+        self.staged_update = None;
+        self.confirm_apply_update = false;
+        self.apply_update_error = None;
+
+        let version = avail.release.version.clone();
+        let total_bytes = avail.asset.size;
+        self.updater_state = UpdaterUiState::Downloading {
+            version: version.clone(),
+            downloaded_bytes: 0,
+            total_bytes,
+            progress: 0,
+            source_label: avail.manifest_source.label().to_string(),
+        };
+
+        let tx = self.net_tx.clone();
+        let _ = thread::Builder::new()
+            .name("icexiv-update-download".to_string())
+            .spawn(move || {
+                let mut last_emit = Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now);
+                let res = updater.download_and_stage_cancellable(&avail, &cancel_bg, |prog| {
+                    if last_emit.elapsed() >= Duration::from_millis(60)
+                        || prog.downloaded_bytes >= prog.total_bytes
+                    {
+                        last_emit = Instant::now();
+                        let _ = tx.send(NetEvent::UpdateDownloadProgress {
+                            version: version.clone(),
+                            downloaded_bytes: prog.downloaded_bytes,
+                            total_bytes: prog.total_bytes,
+                            source_label: prog.source.label().to_string(),
+                        });
+                    }
+                });
+                let mapped = match res {
+                    Ok(staged) => Ok(staged),
+                    Err(UpdaterError::DownloadCancelled) => {
+                        Err((true, "已取消更新下载".to_string()))
+                    }
+                    Err(e) => Err((false, e.to_string())),
                 };
-                self.last_available_update = Some(*avail);
-                self.updater_state = st;
+                let _ = tx.send(NetEvent::UpdateDownloadFinished {
+                    version,
+                    result: mapped,
+                });
+            });
+    }
+
+    /// Execute the real `updater.apply_staged(&staged)` replacement and spawn the relaunch plan.
+    pub fn execute_apply_staged_update(&mut self) {
+        self.confirm_apply_update = false;
+        if self.sim_mode {
+            self.notice_banner = Some("沙盒模式不执行程序替换。".to_string());
+            return;
+        }
+        let Some(staged) = self.staged_update.clone() else {
+            self.apply_update_error =
+                Some(("未找到已就绪的更新包，请重新下载更新。".to_string(), None));
+            return;
+        };
+        let fallback_dir = staged.archive_path.parent().map(Path::to_path_buf);
+        let updater = match self.build_updater() {
+            Ok(u) => u,
+            Err(e) => {
+                self.apply_update_error = Some((format!("初始化更新器失败：{e}"), fallback_dir));
+                return;
             }
-            Ok(UpdateCheckOutcome::ManualUpdateOnly { release, reason }) => {
-                self.last_available_update = None;
-                self.updater_state = UpdaterUiState::ManualOnly {
-                    version: release.version,
-                    reason: reason.message(),
-                };
+        };
+        match updater.apply_staged(&staged) {
+            Ok(plan) => {
+                if self.isolated_mode {
+                    self.notice_banner = Some(format!(
+                        "更新替换已就绪（隔离模式跳过实际重启：{}）",
+                        plan.executable.display()
+                    ));
+                    return;
+                }
+                match std::process::Command::new(&plan.executable)
+                    .args(&plan.args)
+                    .spawn()
+                {
+                    Ok(_) => {
+                        self.should_exit_for_update = true;
+                        self.notice_banner = Some("正在重启至新版本…".to_string());
+                    }
+                    Err(e) => {
+                        self.apply_update_error = Some((
+                            format!("已替换程序但自动重启失败：{e}，请手动重新打开应用"),
+                            fallback_dir,
+                        ));
+                    }
+                }
             }
             Err(e) => {
-                self.updater_state = UpdaterUiState::Error(e.to_string());
+                self.apply_update_error = Some((format!("应用更新失败：{e}"), fallback_dir));
             }
         }
+    }
+
+    /// Drain completed/in-progress async network events without blocking the UI thread.
+    pub fn poll_net_events(&mut self, ctx: &egui::Context) {
+        let mut any = false;
+        while let Ok(ev) = self.net_rx.try_recv() {
+            any = true;
+            match ev {
+                NetEvent::ManifestRefreshed { silent, result } => {
+                    self.manifest_refreshing = false;
+                    match result {
+                        Ok((fetched, local_paths)) => {
+                            for (id, p) in local_paths {
+                                self.local_model_paths.insert(id, p);
+                            }
+                            self.model_manifest = Some(fetched.manifest);
+                            // If we had no weights loaded yet, try activating a matching local model now.
+                            if !self.active_model.loaded_in_memory {
+                                self.load_local_models_catalog();
+                            }
+                            if !silent {
+                                self.model_status_banner = Some(format!(
+                                    "已同步模型清单（来源：{}）",
+                                    fetched.source.label()
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            if !silent {
+                                self.load_local_models_catalog();
+                                self.model_status_banner =
+                                    Some(format!("获取远端清单失败（已使用本地缓存）: {err}"));
+                            }
+                        }
+                    }
+                }
+                NetEvent::ModelDownloadProgress {
+                    model_id,
+                    downloaded_bytes,
+                    total_bytes,
+                    source_label,
+                } => {
+                    if let Some(ref mut dl) = self.model_download
+                        && dl.model_id == model_id
+                    {
+                        dl.downloaded_bytes = downloaded_bytes;
+                        dl.total_bytes = total_bytes.max(dl.total_bytes);
+                        dl.source_label = source_label;
+                    }
+                }
+                NetEvent::ModelDownloadFinished { model_id, result } => {
+                    self.model_download = None;
+                    match result {
+                        Ok((inst, source_label)) => {
+                            let loaded_ok = self.model_store.hot_swap_installed(&inst).is_ok();
+                            self.local_model_paths
+                                .insert(model_id.clone(), inst.path.clone());
+                            let info = if let Some(entry) = self
+                                .model_manifest
+                                .as_ref()
+                                .and_then(|m| m.find_model(&model_id))
+                            {
+                                ActiveModelInfo::from_entry(
+                                    entry,
+                                    Some(inst.path.clone()),
+                                    loaded_ok,
+                                )
+                            } else {
+                                ActiveModelInfo::from_installed(&inst)
+                            };
+                            self.installed_models_meta
+                                .insert(model_id.clone(), info.clone());
+                            self.active_model = info;
+                            self.config.active_model_id = Some(model_id);
+                            self.config.active_model_path = Some(inst.path);
+                            self.model_rev = self.model_rev.wrapping_add(1);
+                            self.live.engine_badge = ExpertSolverEngine::default_for_weights(
+                                self.model_store.current().is_some(),
+                            )
+                            .short_badge()
+                            .to_string();
+                            self.push_worker_config();
+                            self.sync_local_api_health_and_bindings();
+                            self.persist_config();
+                            if self.sim_mode {
+                                self.sim_sync_config_and_resolve();
+                            }
+                            self.model_status_banner = Some(format!(
+                                "已从 {source_label} 下载校验并启用 {}",
+                                self.active_model.display_name
+                            ));
+                        }
+                        Err((true, msg)) => {
+                            self.model_status_banner = Some(msg);
+                        }
+                        Err((false, err)) => {
+                            self.model_status_banner = Some(format!("下载模型失败: {err}"));
+                        }
+                    }
+                }
+                NetEvent::UpdateCheckFinished { silent, result } => match result {
+                    Ok(UpdateCheckOutcome::UpToDate { .. }) => {
+                        if !silent {
+                            self.last_available_update = None;
+                            self.updater_state = UpdaterUiState::UpToDate;
+                        }
+                    }
+                    Ok(UpdateCheckOutcome::UnpublishedChannel(ch)) => {
+                        if !silent {
+                            self.last_available_update = None;
+                            self.updater_state =
+                                UpdaterUiState::Error(format!("{}通道尚未发布版本", ch.label()));
+                        }
+                    }
+                    Ok(UpdateCheckOutcome::Available(avail)) => {
+                        let st = UpdaterUiState::Available {
+                            version: avail.release.version.clone(),
+                            notes: avail.release.release_notes.clone(),
+                            filename: avail.asset.filename.clone(),
+                            size_bytes: avail.asset.size,
+                            source_label: avail.manifest_source.label().to_string(),
+                            archive_url_label: if avail.asset.url.is_empty() {
+                                avail.asset.fallback_url.clone().unwrap_or_default()
+                            } else {
+                                avail.asset.url.clone()
+                            },
+                        };
+                        self.last_available_update = Some(*avail);
+                        self.updater_state = st;
+                    }
+                    Ok(UpdateCheckOutcome::ManualUpdateOnly { release, reason }) => {
+                        self.last_available_update = None;
+                        self.updater_state = UpdaterUiState::ManualOnly {
+                            version: release.version,
+                            reason: reason.message(),
+                        };
+                    }
+                    Err(e) => {
+                        if !silent {
+                            self.updater_state = UpdaterUiState::Error(e);
+                        }
+                    }
+                },
+                NetEvent::UpdateDownloadProgress {
+                    version,
+                    downloaded_bytes,
+                    total_bytes,
+                    source_label,
+                } => {
+                    let pct = if total_bytes > 0 {
+                        ((downloaded_bytes as f64 / total_bytes as f64) * 100.0)
+                            .round()
+                            .clamp(0.0, 100.0) as u8
+                    } else {
+                        0
+                    };
+                    self.updater_state = UpdaterUiState::Downloading {
+                        version,
+                        downloaded_bytes,
+                        total_bytes,
+                        progress: pct,
+                        source_label,
+                    };
+                }
+                NetEvent::UpdateDownloadFinished { version, result } => {
+                    self.update_download_cancel = None;
+                    match result {
+                        Ok(staged) => {
+                            self.staged_update = Some(staged);
+                            self.updater_state = UpdaterUiState::Staged {
+                                version,
+                                sha256_verified: true,
+                            };
+                        }
+                        Err((true, _)) => {
+                            // Restores Available state if we still have it
+                            if let Some(ref avail) = self.last_available_update {
+                                self.updater_state = UpdaterUiState::Available {
+                                    version: avail.release.version.clone(),
+                                    notes: avail.release.release_notes.clone(),
+                                    filename: avail.asset.filename.clone(),
+                                    size_bytes: avail.asset.size,
+                                    source_label: avail.manifest_source.label().to_string(),
+                                    archive_url_label: if avail.asset.url.is_empty() {
+                                        avail.asset.fallback_url.clone().unwrap_or_default()
+                                    } else {
+                                        avail.asset.url.clone()
+                                    },
+                                };
+                            } else {
+                                self.updater_state = UpdaterUiState::Idle;
+                            }
+                            self.notice_banner = Some("已取消更新包下载".to_string());
+                        }
+                        Err((false, e)) => {
+                            self.updater_state = UpdaterUiState::Error(e);
+                        }
+                    }
+                }
+            }
+        }
+        if any {
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn open_directory_in_file_manager(&self, path: &Path) -> Result<(), String> {
+        if self.isolated_mode || cfg!(test) {
+            return Ok(());
+        }
+        let target = if path.is_file() {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        if !target.exists() {
+            let _ = std::fs::create_dir_all(target);
+        }
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            let mut c = std::process::Command::new("explorer");
+            c.arg(target);
+            c
+        };
+        #[cfg(target_os = "macos")]
+        let mut cmd = {
+            let mut c = std::process::Command::new("open");
+            c.arg(target);
+            c
+        };
+        #[cfg(target_os = "linux")]
+        let mut cmd = {
+            let mut c = std::process::Command::new("xdg-open");
+            c.arg(target);
+            c
+        };
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法启动系统文件管理器：{e}"))
     }
 
     pub fn activate_model_by_id(&mut self, model_id: &str) {
@@ -3229,7 +4105,7 @@ impl AppState {
             } = entry.compatibility()
             {
                 self.model_status_banner = Some(format!(
-                    "模型 ABI v{abi_version} 超出上限（需升级 icexiv-craft-helper >= v{required_app_version}）"
+                    "模型版本不兼容（ABI v{abi_version}，需升级客户端 >= v{required_app_version}）"
                 ));
                 return;
             }
@@ -3242,8 +4118,9 @@ impl AppState {
             {
                 loaded_ok = true;
             }
-            self.active_model = ActiveModelInfo::from_entry(&entry, local_path, loaded_ok);
+            self.active_model = ActiveModelInfo::from_entry(&entry, local_path.clone(), loaded_ok);
             self.config.active_model_id = Some(entry.id.clone());
+            self.config.active_model_path = local_path;
             self.model_rev = self.model_rev.wrapping_add(1);
             self.live.engine_badge =
                 ExpertSolverEngine::default_for_weights(self.model_store.current().is_some())
@@ -3255,11 +4132,7 @@ impl AppState {
             if self.sim_mode {
                 self.sim_sync_config_and_resolve();
             }
-            self.model_status_banner = Some(format!(
-                "已零重启热切换至 {}（{}）",
-                entry.display_name,
-                self.active_model.compact_badge()
-            ));
+            self.model_status_banner = Some(format!("已切换至 {}", entry.display_name));
             return;
         }
 
@@ -3275,6 +4148,7 @@ impl AppState {
                 .insert(inst.id.clone(), info.clone());
             self.active_model = info;
             self.config.active_model_id = Some(inst.id);
+            self.config.active_model_path = Some(local_path);
             self.model_rev = self.model_rev.wrapping_add(1);
             self.live.engine_badge =
                 ExpertSolverEngine::default_for_weights(self.model_store.current().is_some())
@@ -3286,50 +4160,7 @@ impl AppState {
             if self.sim_mode {
                 self.sim_sync_config_and_resolve();
             }
-            self.model_status_banner = Some(format!(
-                "已零重启热切换至 {}（{}）",
-                self.active_model.display_name,
-                self.active_model.compact_badge()
-            ));
-        }
-    }
-
-    fn download_and_activate_model(&mut self, model_id: &str) {
-        let Some(entry) = self
-            .model_manifest
-            .as_ref()
-            .and_then(|m| m.find_model(model_id))
-            .cloned()
-        else {
-            return;
-        };
-        let Ok(mgr) = self.build_model_manager() else {
-            return;
-        };
-        match mgr.download_and_install(&entry, |_| {}) {
-            Ok((inst, src)) => {
-                let loaded_ok = self.model_store.hot_swap_installed(&inst).is_ok();
-                self.local_model_paths
-                    .insert(entry.id.clone(), inst.path.clone());
-                self.active_model = ActiveModelInfo::from_entry(&entry, Some(inst.path), loaded_ok);
-                self.config.active_model_id = Some(entry.id);
-                self.model_rev = self.model_rev.wrapping_add(1);
-                self.live.engine_badge =
-                    ExpertSolverEngine::default_for_weights(self.model_store.current().is_some())
-                        .short_badge()
-                        .to_string();
-                self.push_worker_config();
-                self.sync_local_api_health_and_bindings();
-                self.persist_config();
-                self.model_status_banner = Some(format!(
-                    "已从 {} 下载校验并激活 {}",
-                    src.label(),
-                    self.active_model.display_name
-                ));
-            }
-            Err(e) => {
-                self.model_status_banner = Some(format!("下载模型失败: {e}"));
-            }
+            self.model_status_banner = Some(format!("已切换至 {}", self.active_model.display_name));
         }
     }
 
@@ -3513,7 +4344,8 @@ impl AppState {
             ThemeMode::Light
         };
         s.config.selected_job = DoHJob::Wvr;
-        s.config.manual_stats_override = None;
+        s.config.manual_stats_overrides.clear();
+        s.config.synced_jobs.insert(DoHJob::Wvr);
         {
             let p = s.config.active_profile_mut();
             p.level = 100;
@@ -3532,6 +4364,7 @@ impl AppState {
         s.live = LiveCraftView {
             monitoring: true,
             window_connected: true,
+            window_temporarily_hidden: false,
             window_status_text: "已连接 FF14（3366×1319 · 11.4ms）".to_string(),
             frame_size: Some((3366, 1319)),
             buffer_to_game_scale: 1.0,
@@ -4908,4 +5741,20 @@ fn populate_audit_history_db(db: &HistoryDb) {
         6,
         &unlimited,
     );
+}
+
+fn is_retention_days_stricter(current: Option<u32>, next: Option<u32>) -> bool {
+    match (current, next) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(cur), Some(nxt)) => nxt < cur,
+    }
+}
+
+fn is_retention_mb_stricter(current: Option<u32>, next: Option<u32>) -> bool {
+    match (current, next) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(cur), Some(nxt)) => nxt < cur,
+    }
 }

@@ -25,6 +25,7 @@ pub const DESKTOP_SCROLL_SOURCE: egui::scroll_area::ScrollSource =
     };
 
 pub fn show(ctx: &egui::Context, state: &mut AppState) {
+    state.sync_system_theme(ctx.system_theme().map(|t| t == egui::Theme::Dark));
     let p = state.palette();
     let mut actions: Vec<Message> = Vec::new();
 

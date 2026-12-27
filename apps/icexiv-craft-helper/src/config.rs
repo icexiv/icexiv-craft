@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -5,14 +6,14 @@ use craft_rl::SpeedPreferenceMode;
 use craft_sim::{CrafterProfile, CrafterProfileSet, DoHJob};
 use ffprofile::GeometryCalibration;
 use local_api::DEFAULT_LOCAL_API_PORT;
-use overlay::LayerMask;
+use overlay::{HudAnchor, LayerMask};
 use platform::CaptureBackendPreference;
 use serde::{Deserialize, Serialize};
 use telemetry::{DEFAULT_HISTORY_MAX_MB, RetentionPolicy};
 use updater::UpdateChannel;
 
 use crate::overlay_builders::{
-    LAYER_ADDON_LAYOUT, LAYER_CRAFT_HUD, LAYER_CUSTOM, LAYER_VISION_ROIS,
+    LAYER_ADDON_LAYOUT, LAYER_CRAFT_HUD, LAYER_CUSTOM, LAYER_HOTBAR_HIGHLIGHT, LAYER_VISION_ROIS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -33,13 +34,57 @@ impl ThemeMode {
         }
     }
 
-    pub fn is_dark(self) -> bool {
+    pub fn resolve_dark(self, system_dark: Option<bool>) -> bool {
         match self {
             Self::Light => false,
             Self::Dark => true,
             Self::System => std::env::var("ICEXIV_CRAFT_HELPER_SYSTEM_DARK")
+                .ok()
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .or(system_dark)
                 .unwrap_or(false),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_dark(self) -> bool {
+        self.resolve_dark(None)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayAnchor {
+    #[default]
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl OverlayAnchor {
+    pub const ALL: [Self; 4] = [
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "左上",
+            Self::TopRight => "右上",
+            Self::BottomLeft => "左下",
+            Self::BottomRight => "右下",
+        }
+    }
+
+    pub fn to_hud_anchor(self) -> HudAnchor {
+        match self {
+            Self::TopLeft => HudAnchor::TopLeft,
+            Self::TopRight => HudAnchor::TopRight,
+            Self::BottomLeft => HudAnchor::BottomLeft,
+            Self::BottomRight => HudAnchor::BottomRight,
         }
     }
 }
@@ -118,11 +163,20 @@ impl OverlayLayerFlags {
 
     pub fn to_mask(self) -> LayerMask {
         let mut mask = LayerMask::none();
-        mask.set(LAYER_CRAFT_HUD, self.craft_hud || self.hotbar_highlight);
+        mask.set(LAYER_CRAFT_HUD, self.craft_hud);
+        mask.set(LAYER_HOTBAR_HIGHLIGHT, self.hotbar_highlight);
         mask.set(LAYER_ADDON_LAYOUT, self.addon_layout);
         mask.set(LAYER_VISION_ROIS, self.vision_roi);
         mask.set(LAYER_CUSTOM, self.custom_rect);
         mask
+    }
+
+    pub fn any_enabled(self) -> bool {
+        self.craft_hud
+            || self.hotbar_highlight
+            || self.addon_layout
+            || self.vision_roi
+            || self.custom_rect
     }
 }
 
@@ -195,19 +249,43 @@ impl Default for ManualStatsOverride {
     }
 }
 
+fn default_overlay_margin() -> f32 {
+    20.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub theme_mode: ThemeMode,
+    #[serde(default)]
+    pub overlay_enabled: bool,
     pub overlay_preset: OverlayPresetMode,
     pub overlay_layers: OverlayLayerFlags,
     pub overlay_opacity: f32,
+    #[serde(default)]
+    pub overlay_anchor: OverlayAnchor,
+    #[serde(default = "default_overlay_margin")]
+    pub overlay_margin_x: f32,
+    #[serde(default = "default_overlay_margin")]
+    pub overlay_margin_y: f32,
+    #[serde(default = "default_true")]
+    pub overlay_hide_when_idle: bool,
+    #[serde(default)]
+    pub overlay_compact_mode: bool,
+    #[serde(default = "default_true")]
+    pub overlay_show_sparkline: bool,
     #[serde(default)]
     pub capture_backend_preference: CaptureBackendPreference,
     pub roi_calibration: GeometryCalibration,
     pub speed_auto: bool,
     pub speed_manual_u: f32,
     pub active_model_id: Option<String>,
+    #[serde(default)]
+    pub active_model_path: Option<PathBuf>,
     pub local_api_enabled: bool,
     pub local_api_port: u16,
     pub ffxiv_config_dir_override: Option<PathBuf>,
@@ -217,8 +295,14 @@ pub struct AppConfig {
     pub selected_job: DoHJob,
     /// Per-job auto-synced crafter stats (updated silently by background OCR / ExpBar).
     pub crafter_profiles: CrafterProfileSet,
-    /// Independent manual stats override (strictly decoupled from auto-synced slots; `None` = auto).
+    /// Jobs whose stats have been auto-synced at least once via in-game Character OCR.
     #[serde(default)]
+    pub synced_jobs: HashSet<DoHJob>,
+    /// Independent per-job manual stats override (strictly decoupled from auto-synced slots).
+    #[serde(default)]
+    pub manual_stats_overrides: HashMap<DoHJob, ManualStatsOverride>,
+    /// Legacy single-slot manual stats override; migrated into `manual_stats_overrides` on load.
+    #[serde(default, skip_serializing)]
     pub manual_stats_override: Option<ManualStatsOverride>,
     /// Legacy single-job field; migrated into `crafter_profiles` on load if present.
     #[serde(default, skip_serializing)]
@@ -248,14 +332,22 @@ impl Default for AppConfig {
         }
         Self {
             theme_mode: ThemeMode::Light,
+            overlay_enabled: false,
             overlay_preset: OverlayPresetMode::Clean,
             overlay_layers: OverlayLayerFlags::default(),
             overlay_opacity: 0.90,
+            overlay_anchor: OverlayAnchor::TopLeft,
+            overlay_margin_x: 20.0,
+            overlay_margin_y: 20.0,
+            overlay_hide_when_idle: true,
+            overlay_compact_mode: false,
+            overlay_show_sparkline: true,
             capture_backend_preference: CaptureBackendPreference::Auto,
             roi_calibration: GeometryCalibration::default(),
             speed_auto: true,
             speed_manual_u: 0.50,
             active_model_id: None,
+            active_model_path: None,
             local_api_enabled: false,
             local_api_port: DEFAULT_LOCAL_API_PORT,
             ffxiv_config_dir_override: None,
@@ -263,6 +355,8 @@ impl Default for AppConfig {
             selected_character_id: None,
             selected_job: DoHJob::Wvr,
             crafter_profiles: profiles,
+            synced_jobs: HashSet::new(),
+            manual_stats_overrides: HashMap::new(),
             manual_stats_override: None,
             crafter_stats: None,
             update_channel: UpdateChannel::Stable,
@@ -315,14 +409,18 @@ impl AppConfig {
         self.crafter_profiles.get_mut(self.selected_job)
     }
 
+    pub fn current_manual_override(&self) -> Option<&ManualStatsOverride> {
+        self.manual_stats_overrides.get(&self.selected_job)
+    }
+
     /// Compute the effective `CrafterProfile` used by solver/UI/telemetry:
-    /// - When `manual_stats_override` is `Some`, uses manual level/craftsmanship/control/cp/1.75x strictly;
-    /// - When `None`, uses the job's auto-synced profile combined with `auto_detected_splendorous`.
+    /// - When the current job has a manual override, uses manual level/craftsmanship/control/cp strictly;
+    /// - Otherwise uses the job's auto-synced profile.
     ///
-    /// Specialist skill permission (`专家技` toggle in strategy bar) always comes from the job profile.
+    /// Specialist skill permission (`专家技`) and independent `1.75x 肝武` always compose cleanly.
     pub fn effective_profile(&self, auto_detected_splendorous: bool) -> CrafterProfile {
         let mut p = self.crafter_profiles.get(self.selected_job).clone();
-        if let Some(ref ov) = self.manual_stats_override {
+        if let Some(ov) = self.manual_stats_overrides.get(&self.selected_job) {
             p.level = ov.level.clamp(1, 100);
             p.craftsmanship = ov.craftsmanship;
             p.control = ov.control;
@@ -357,6 +455,13 @@ impl AppConfig {
             .ok()
             .and_then(|s| serde_json::from_str::<Self>(&s).ok())
             .unwrap_or_default();
+
+        // Migrate legacy single-slot `manual_stats_override` into per-job map once if present.
+        if let Some(legacy_ov) = cfg.manual_stats_override.take() {
+            cfg.manual_stats_overrides
+                .entry(cfg.selected_job)
+                .or_insert(legacy_ov);
+        }
 
         // Migrate legacy single-job `crafter_stats` into `crafter_profiles` once if present.
         if let Some(legacy) = cfg.crafter_stats.take() {

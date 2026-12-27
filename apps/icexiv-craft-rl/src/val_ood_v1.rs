@@ -3,7 +3,8 @@
 //! Independent frozen 480-episode unseen OOD validation suite (`val_ood_v1`).
 //!
 //! Strictly disjoint from both the 56-recipe benchmark (`BENCH56_HOLDOUT_*`) AND `curriculum_v1`
-//! Wing A (only uses `is_val_ood_v1_reserved_recipe_id` EXD entries + dedicated synthetic OOD specs).
+//! (both Wing A EXD and Wing B Synthetic) via canonical `(rlvl, P, Q, D)` 4-tuple hashing
+//! ([`is_val_ood_v1_reserved_key`]).
 //!
 //! ## 8 Buckets (`480` episodes total)
 //! 1. `Lv50To64NoManip` (`60`): Lv50–64 without Manipulation boundary
@@ -15,6 +16,7 @@
 //! 7. `MultiTierVsTopTierElasticity` (`60`): 30 paired same-seed contrasts (MultiTier vs TopTier + `u` elasticity)
 //! 8. `Ext80Lv110` (`40`): 8.0 numeric extrapolation (`Lv110`, `CP 900–1150`, `D90–D100`)
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -22,7 +24,8 @@ use serde::{Deserialize, Serialize};
 use crate::curriculum_v1::{
     CleanCatalogEntry, CleanExdCatalog, CurriculumTaskV1, CurriculumWing, LevelTier, MechanicTags,
     UtilityCorner, instantiate_clean_exd_entry, is_spec_bench56_holdout,
-    sample_continuous_robust_hmm, sample_standard_orb_dynamics, sanitize_synthetic_key,
+    is_spec_val_ood_v1_reserved, sample_continuous_robust_hmm, sample_standard_orb_dynamics,
+    sanitize_val_ood_synthetic_key,
 };
 use crate::features::UtilityWeights;
 use crate::rng::FastRng;
@@ -132,15 +135,23 @@ fn mix_ep_seed(base: u64, salt: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn pick_val_exd<'a>(
+fn shuffled_indices(len: usize, rng: &mut FastRng) -> Vec<usize> {
+    let mut idxs: Vec<usize> = (0..len).collect();
+    rng.shuffle(&mut idxs);
+    idxs
+}
+
+fn take_next_unique_exd<'a>(
     pool: &'a [CleanCatalogEntry],
-    rng: &mut FastRng,
+    order: &[usize],
+    cursor: &mut usize,
 ) -> Option<&'a CleanCatalogEntry> {
-    if pool.is_empty() {
-        None
-    } else {
-        Some(&pool[rng.gen_usize(pool.len())])
+    if *cursor >= order.len() {
+        return None;
     }
+    let entry = &pool[order[*cursor]];
+    *cursor += 1;
+    Some(entry)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -161,7 +172,8 @@ fn make_synthetic_spec(
     utility_weights: UtilityWeights,
     mechanics: MechanicTags,
 ) -> ExpertRecipeSpec {
-    let safe_p = sanitize_synthetic_key(recipe_level, max_progress, max_quality, max_durability);
+    let safe_p =
+        sanitize_val_ood_synthetic_key(recipe_level, max_progress, max_quality, max_durability);
     let spec = ExpertRecipeSpec {
         name_cn,
         recipe_level,
@@ -190,6 +202,7 @@ fn make_synthetic_spec(
         utility_weights,
     };
     debug_assert!(!is_spec_bench56_holdout(&spec));
+    debug_assert!(is_spec_val_ood_v1_reserved(&spec));
     spec
 }
 
@@ -222,14 +235,39 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
     };
 
     // ── Bucket 1 (60): Lv50–64 without Manipulation boundary ──
+    let b1_exd_order = shuffled_indices(cat.val_lv50_64.len(), &mut rng);
+    let mut b1_exd_cur = 0usize;
+    let mut b1_used_keys: HashSet<(u16, u32, u32, u16)> = HashSet::new();
     for idx in 0..60usize {
         let ep_seed = mix_ep_seed(ep_seed_base, 1000 + idx as u64);
-        let task = if idx < 28
-            && let Some(entry) = pick_val_exd(&cat.val_lv50_64, &mut rng)
-            && let Some(mut t) = instantiate_clean_exd_entry(entry, LevelTier::Lv50To64, &mut rng)
-        {
-            t.spec.manipulation_unlocked = false;
-            t.step_cost_u = if idx % 3 == 0 { 0.25 } else { 0.50 };
+        let exd_task = if idx < 28 {
+            let mut found = None;
+            while let Some(entry) =
+                take_next_unique_exd(&cat.val_lv50_64, &b1_exd_order, &mut b1_exd_cur)
+            {
+                if let Some(mut t) =
+                    instantiate_clean_exd_entry(entry, LevelTier::Lv50To64, true, &mut rng)
+                {
+                    let key = (
+                        t.spec.recipe_level,
+                        t.spec.max_progress,
+                        t.spec.max_quality,
+                        t.spec.max_durability,
+                    );
+                    if b1_used_keys.insert(key) {
+                        t.spec.manipulation_unlocked = false;
+                        t.mechanics.trained_eye_eligible = false;
+                        t.step_cost_u = if idx % 3 == 0 { 0.25 } else { 0.50 };
+                        found = Some(t);
+                        break;
+                    }
+                }
+            }
+            found
+        } else {
+            None
+        };
+        let task = if let Some(t) = exd_task {
             t
         } else {
             let lv = match idx % 3 {
@@ -240,10 +278,17 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
             let max_dur = [40u16, 60, 70, 80][idx % 4];
             let bp = rng.gen_range_i32(50, 125) as u32;
             let bq = rng.gen_range_i32(80, 210) as u32;
-            let max_p = (rng.gen_range_f32(8.0, 20.0) * bp as f32).round() as u32;
+            let mut max_p = (rng.gen_range_f32(8.0, 20.0) * bp as f32).round() as u32;
             let max_q = (rng.gen_range_f32(22.0, 52.0) * bq as f32).round() as u32;
             let max_cp = rng.gen_range_i32(310, 460) as u16;
             let rlvl = (u16::from(lv) * 3 + 27).min(249);
+            loop {
+                max_p = sanitize_val_ood_synthetic_key(rlvl, max_p, max_q, max_dur);
+                if b1_used_keys.insert((rlvl, max_p, max_q, max_dur)) {
+                    break;
+                }
+                max_p = max_p.saturating_add(1);
+            }
             let conds = sample_standard_orb_dynamics(lv, rlvl, &mut rng);
             let weights = UtilityWeights::continuous_hq();
             let tiers = [max_q, max_q, max_q];
@@ -284,32 +329,75 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
         push_case(ValOodBucket::Lv50To64NoManip, idx, None, ep_seed, task);
     }
 
-    // ── Bucket 2 (60): Lv65–89 historical normal + expert ──
+    // ── Bucket 2 (60): Lv65–89 historical normal + expert (each 4-tuple distinct!) ──
+    let b2_std_order = shuffled_indices(cat.val_lv65_89_std.len(), &mut rng);
+    let mut b2_std_cur = 0usize;
+    let b2_exp_order = shuffled_indices(cat.val_lv65_89_expert.len(), &mut rng);
+    let mut b2_exp_cur = 0usize;
+    let mut b2_used_keys: HashSet<(u16, u32, u32, u16)> = HashSet::new();
     for idx in 0..60usize {
         let ep_seed = mix_ep_seed(ep_seed_base, 2000 + idx as u64);
         let is_expert = idx >= 30;
-        let task = if !is_expert
-            && idx < 18
-            && let Some(entry) = pick_val_exd(&cat.val_lv65_89_std, &mut rng)
-            && let Some(mut t) = instantiate_clean_exd_entry(
-                entry,
-                if entry.rlvl_job_level < 80 {
+        let exd_task = if !is_expert && idx < 18 {
+            let mut found = None;
+            while let Some(entry) =
+                take_next_unique_exd(&cat.val_lv65_89_std, &b2_std_order, &mut b2_std_cur)
+            {
+                let tier = if entry.rlvl_job_level < 80 {
                     LevelTier::Lv65To79
                 } else {
                     LevelTier::Lv80To90
-                },
-                &mut rng,
-            ) {
-            t.spec.job_level = t.spec.job_level.clamp(65, 89);
-            t.step_cost_u = 0.50;
-            t
-        } else if is_expert
-            && idx < 42
-            && let Some(entry) = pick_val_exd(&cat.val_lv65_89_expert, &mut rng)
-            && let Some(mut t) = instantiate_clean_exd_entry(entry, LevelTier::Lv80To90, &mut rng)
-        {
-            t.spec.job_level = t.spec.job_level.clamp(80, 89);
-            t.step_cost_u = 0.35;
+                };
+                if let Some(mut t) = instantiate_clean_exd_entry(entry, tier, true, &mut rng) {
+                    let key = (
+                        t.spec.recipe_level,
+                        t.spec.max_progress,
+                        t.spec.max_quality,
+                        t.spec.max_durability,
+                    );
+                    if b2_used_keys.insert(key) {
+                        t.spec.job_level = t.spec.job_level.clamp(65, 89);
+                        // Recompute trained_eye_eligible strictly after final job_level clamp
+                        t.mechanics.trained_eye_eligible = t.mechanics.trained_eye_eligible
+                            && !t.spec.is_expert
+                            && t.spec.max_quality > 0
+                            && t.spec.job_level >= 80
+                            && t.spec.job_level >= entry.rlvl_job_level.saturating_add(10);
+                        t.step_cost_u = 0.50;
+                        found = Some(t);
+                        break;
+                    }
+                }
+            }
+            found
+        } else if is_expert && idx < 42 {
+            let mut found = None;
+            while let Some(entry) =
+                take_next_unique_exd(&cat.val_lv65_89_expert, &b2_exp_order, &mut b2_exp_cur)
+            {
+                if let Some(mut t) =
+                    instantiate_clean_exd_entry(entry, LevelTier::Lv80To90, true, &mut rng)
+                {
+                    let key = (
+                        t.spec.recipe_level,
+                        t.spec.max_progress,
+                        t.spec.max_quality,
+                        t.spec.max_durability,
+                    );
+                    if b2_used_keys.insert(key) {
+                        t.spec.job_level = t.spec.job_level.clamp(80, 89);
+                        t.mechanics.trained_eye_eligible = false;
+                        t.step_cost_u = 0.35;
+                        found = Some(t);
+                        break;
+                    }
+                }
+            }
+            found
+        } else {
+            None
+        };
+        let task = if let Some(t) = exd_task {
             t
         } else {
             let lv = if is_expert {
@@ -328,7 +416,7 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
             };
             let bp = rng.gen_range_i32(120, 260) as u32;
             let bq = rng.gen_range_i32(150, 320) as u32;
-            let max_p = (rng.gen_range_f32(
+            let mut max_p = (rng.gen_range_f32(
                 if is_expert { 20.0 } else { 12.0 },
                 if is_expert { 36.0 } else { 26.0 },
             ) * bp as f32)
@@ -348,6 +436,13 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
             } else {
                 rng.gen_range_i32(280, 505) as u16
             };
+            loop {
+                max_p = sanitize_val_ood_synthetic_key(rlvl, max_p, max_q, max_dur);
+                if b2_used_keys.insert((rlvl, max_p, max_q, max_dur)) {
+                    break;
+                }
+                max_p = max_p.saturating_add(1);
+            }
             let conds = if is_expert {
                 let flag = [115u16, 483, 499, 243][idx % 4];
                 perturb_conditions_dirichlet(
@@ -1121,7 +1216,7 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
-    use crate::curriculum_v1::{is_val_ood_v1_reserved_recipe_id, sample_curriculum_v1_task};
+    use crate::curriculum_v1::{is_spec_val_ood_v1_reserved, sample_curriculum_v1_task};
 
     #[test]
     fn val_ood_v1_exact_480_counts_zero_leakage_and_100pct_deterministic() {
@@ -1160,8 +1255,11 @@ mod tests {
             );
         }
 
-        // Strict 0 intersection with 56-recipe benchmark AND training Wing A recipe IDs
+        // Strict 0 intersection with 56-recipe benchmark AND training Wing A+B recipe IDs & 4-tuples
         let mut val_recipe_ids = HashSet::new();
+        let mut val_keys = HashSet::new();
+        let mut b1_keys = HashSet::new();
+        let mut b2_keys = HashSet::new();
         for c in &suite_a {
             let s = &c.task.spec;
             assert!(
@@ -1174,25 +1272,60 @@ mod tests {
                 s.max_quality,
                 s.max_durability
             );
-            if let Some(id) = s.recipe_id {
+            assert!(
+                is_spec_val_ood_v1_reserved(s),
+                "val_ood_v1 case {} not in reserved 4-tuple partition",
+                c.case_index
+            );
+            if c.task.mechanics.trained_eye_eligible {
                 assert!(
-                    is_val_ood_v1_reserved_recipe_id(id),
-                    "val_ood_v1 used non-reserved recipe_id {id}"
+                    !s.is_expert && s.max_quality > 0 && s.job_level >= 80,
+                    "inconsistent trained_eye_eligible on case {}",
+                    c.case_index
                 );
+            }
+            if let Some(id) = s.recipe_id {
                 val_recipe_ids.insert(id);
             }
+            let key4 = (
+                s.recipe_level,
+                s.max_progress,
+                s.max_quality,
+                s.max_durability,
+            );
+            val_keys.insert(key4);
+            if c.bucket == ValOodBucket::Lv50To64NoManip {
+                b1_keys.insert(key4);
+            }
+            if c.bucket == ValOodBucket::Lv65To89Historical {
+                b2_keys.insert(key4);
+            }
         }
+        // Bucket 1 and Bucket 2 must contain 60 unique 4-tuples (no repeating the same recipe 12x!)
+        assert_eq!(b1_keys.len(), 60, "Bucket 1 must have 60 distinct 4-tuples");
+        assert_eq!(b2_keys.len(), 60, "Bucket 2 must have 60 distinct 4-tuples");
 
-        // Verify 0 recipe_id overlap against 5,000 curriculum_v1 training tasks
+        // Verify 0 recipe_id AND 0 (rlvl, P, Q, D) 4-tuple overlap against 10,000 curriculum_v1 tasks
         let mut rng = FastRng::new(0x1234_5678_ABCD_EF01);
-        for _ in 0..5_000 {
+        for _ in 0..10_000 {
             let t = sample_curriculum_v1_task(&mut rng);
-            if let Some(id) = t.spec.recipe_id {
+            let s = &t.spec;
+            if let Some(id) = s.recipe_id {
                 assert!(
                     !val_recipe_ids.contains(&id),
                     "training recipe_id {id} overlapped with val_ood_v1"
                 );
             }
+            let key4 = (
+                s.recipe_level,
+                s.max_progress,
+                s.max_quality,
+                s.max_durability,
+            );
+            assert!(
+                !val_keys.contains(&key4),
+                "training 4-tuple {key4:?} overlapped with val_ood_v1"
+            );
         }
 
         // Verify Bucket 1..8 domain invariants

@@ -368,7 +368,6 @@ pub struct AzShardWriter<W: Write + Seek = File> {
     flags: u32,
     num_records: u64,
     scratch: [u8; AZSHARD_RECORD_BYTES],
-    finished: bool,
 }
 
 impl AzShardWriter<File> {
@@ -401,7 +400,6 @@ impl<W: Write + Seek> AzShardWriter<W> {
             flags,
             num_records: 0,
             scratch: [0u8; AZSHARD_RECORD_BYTES],
-            finished: false,
         })
     }
 
@@ -434,7 +432,6 @@ impl<W: Write + Seek> AzShardWriter<W> {
         self.writer.seek(SeekFrom::Start(0))?;
         self.writer.write_all(&header.to_le_bytes())?;
         self.writer.flush()?;
-        self.finished = true;
         Ok(header)
     }
 }

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use craft_session::recipe_db::RecipeDatabase;
 use icexiv_craft_rl::actor_v1::{
-    ActorV1Config, ExpvV5Oracle, run_actor_v1_self_play, run_reanalyze_shard,
-    run_reanalyze_trajectories, run_val_ood_v1_eval,
+    ActorV1Config, ExpvV5Oracle, run_actor_v1_self_play, run_reanalyze_trajectories,
+    run_refresh_shard_values_only, run_val_ood_v1_eval,
 };
 use icexiv_craft_rl::azshard::read_shard_file;
 use icexiv_craft_rl::bench_solvers::run_bench_solvers;
@@ -94,10 +94,12 @@ fn print_usage() {
     --fast-sims <N>         Fast-search simulation budget (default: 48)
     --seed <S>              Deterministic base RNG seed (default: 189597875798017)
     --out-shard <FILE>      Output .azshard file path (default: artifacts/actor_v1/selfplay.azshard)
-    --save-traj <FILE>      Optional JSONL trajectory log for downstream full-search Reanalyze
-    --reanalyze-traj <FILE> Reanalyze a saved JSONL trajectory file with full Chance-Node search
-    --reanalyze-shard <FILE> Reanalyze an existing .azshard file directly with new weights
-    --reanalyze-sims <N>    Search sims per state for --reanalyze-traj (default: 128)
+    --save-traj <FILE>      Optional .aztraj/.jsonl trajectory log for downstream full-search Reanalyze
+    --reanalyze-traj <FILE> Reanalyze a saved .aztraj/.jsonl trajectory file with full Chance-Node search
+    --reanalyze-sims <N>    Search sims per state for --reanalyze-traj, must be > 0 (default: 128)
+    --refresh-value-only <FILE>
+                            Explicit value-only refresh on a bare .azshard (updates v_mix ONLY;
+                            never overwrites policy_target or is_full_search)
     --verify                Read back and validate every 720B record in --out-shard
 
   icexiv-craft-rl val-ood-v1 [options]
@@ -432,7 +434,7 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
     let mut out_shard = PathBuf::from("artifacts/actor_v1/selfplay.azshard");
     let mut save_traj: Option<PathBuf> = None;
     let mut reanalyze_traj: Option<PathBuf> = None;
-    let mut reanalyze_shard: Option<PathBuf> = None;
+    let mut refresh_value_only: Option<PathBuf> = None;
     let mut reanalyze_sims = 128u32;
     let mut verify = false;
 
@@ -490,8 +492,8 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
             "--reanalyze-traj" => {
                 reanalyze_traj = Some(PathBuf::from(next_val(args, &mut i, key)?))
             }
-            "--reanalyze-shard" => {
-                reanalyze_shard = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            "--refresh-value-only" => {
+                refresh_value_only = Some(PathBuf::from(next_val(args, &mut i, key)?))
             }
             "--reanalyze-sims" => {
                 reanalyze_sims = next_val(args, &mut i, key)?
@@ -502,6 +504,22 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown actor-v1 argument: {other}")),
         }
         i += 1;
+    }
+
+    if reanalyze_traj.is_some() && refresh_value_only.is_some() {
+        return Err(
+            "conflicting actor-v1 modes: --reanalyze-traj and --refresh-value-only are mutually exclusive"
+                .to_string(),
+        );
+    }
+    if save_traj.is_some() && (reanalyze_traj.is_some() || refresh_value_only.is_some()) {
+        return Err(
+            "--save-traj is only valid during self-play and cannot be combined with --reanalyze-traj or --refresh-value-only"
+                .to_string(),
+        );
+    }
+    if reanalyze_traj.is_some() && reanalyze_sims == 0 {
+        return Err("--reanalyze-sims must be > 0 for --reanalyze-traj".to_string());
     }
 
     cfg.num_threads = cfg.num_threads.clamp(1, 64);
@@ -518,8 +536,8 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
             cfg.num_threads,
             cfg.seed,
         )?
-    } else if let Some(sp) = reanalyze_shard.as_deref() {
-        run_reanalyze_shard(&oracle, sp, &out_shard, cfg.num_threads)?
+    } else if let Some(sp) = refresh_value_only.as_deref() {
+        run_refresh_shard_values_only(&oracle, sp, &out_shard, cfg.num_threads)?
     } else {
         run_actor_v1_self_play(&oracle, &cfg, &out_shard, save_traj.as_deref())?
     };

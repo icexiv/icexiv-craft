@@ -4,15 +4,17 @@
 //!
 //! ## Anti-Leakage Guarantee
 //! - Static constant holdout tables [`BENCH56_HOLDOUT_RECIPE_IDS`] (all 56 benchmark `recipe_id`s
-//!   plus same-parameter equivalents `38246`/`38247`/`38251`/`38252`) and [`BENCH56_HOLDOUT_KEYS`]
+//!   plus all 8 DoH job Waterway 7.55 equivalents `38246..=38253`) and [`BENCH56_HOLDOUT_KEYS`]
 //!   (all 55 unique `(rlvl, max_progress, max_quality, max_durability)` 4-tuples from the 56-recipe
 //!   2.0–7.55 benchmark) are compiled directly into the binary.
 //! - [`is_bench56_holdout`] intercepts BOTH Wing A (real EXD recipes from embedded `recipes.icexiv.gz`)
 //!   and Wing B (procedural synthesis), guaranteeing **strictly 0** overlap with the 56-recipe
 //!   benchmark across `recipe_id` and `(rlvl, P, Q, D)`.
-//! - A deterministic slice of non-benchmark EXD recipes ([`is_val_ood_v1_reserved_recipe_id`]) is
-//!   also excluded from Wing A so `val_ood_v1` stays strictly disjoint from the training set.
+//! - Train EXD/Synthetic vs `val_ood_v1` are partitioned strictly by canonical 4-tuple hash
+//!   [`is_val_ood_v1_reserved_key`] so all 8 DoH jobs sharing a `(rlvl, P, Q, D)` tuple stay on
+//!   the exact same side of the Train/Val boundary (strictly 0 cross-boundary 4-tuple leakage).
 
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use craft_session::recipe_db::{RecipeDatabase, RecipeRecord};
@@ -29,14 +31,14 @@ use crate::sim::{
 use crate::universal::{perturb_conditions_dirichlet, standard_conditions_for_level};
 
 /// Sorted static blacklist of all 56 benchmark `recipe_id`s from
-/// `craft-solver-bench/dataset/recipes_2x_to_7x.json` plus same-parameter Waterway equivalents
-/// (`38246`, `38247`, `38251`, `38252`).
+/// `craft-solver-bench/dataset/recipes_2x_to_7x.json` plus all 8 DoH job Waterway 7.55
+/// equivalents (`38246`, `38247`, `38248`, `38249`, `38250`, `38251`, `38252`, `38253`).
 pub const BENCH56_HOLDOUT_RECIPE_IDS: &[u32] = &[
     1395, 1436, 1506, 3498, 3558, 4376, 5166, 6118, 30266, 30887, 30977, 31095, 31165, 31347,
     31866, 31987, 32339, 32555, 33073, 33379, 33753, 33801, 34415, 34473, 34481, 34603, 34611,
     34619, 34800, 35026, 35409, 35491, 35499, 35608, 35683, 35691, 35699, 35829, 35830, 35959,
     36088, 36193, 36205, 36227, 36992, 37002, 37006, 37430, 37520, 37531, 37834, 37984, 38199,
-    38200, 38243, 38246, 38247, 38251, 38252,
+    38200, 38243, 38246, 38247, 38248, 38249, 38250, 38251, 38252, 38253,
 ];
 
 /// Sorted static blacklist of all `(rlvl, max_progress, max_quality, max_durability)` 4-tuples
@@ -136,11 +138,44 @@ pub fn is_spec_bench56_holdout(spec: &ExpertRecipeSpec) -> bool {
     )
 }
 
-/// Deterministic partition reserving ~5.3% of non-benchmark real EXD recipes exclusively for
-/// `val_ood_v1` so that `curriculum_v1` Wing A and `val_ood_v1` have strictly 0 recipe-ID overlap.
+/// Deterministic canonical 4-tuple partition separating `val_ood_v1` (`true`) from `curriculum_v1`
+/// (`false`).
+///
+/// Because FFXIV's 8 DoH jobs share identical `(rlvl, max_progress, max_quality, max_durability)`
+/// 4-tuples, partitioning strictly by canonical 4-tuple hash guarantees that all 8 job variants
+/// of a recipe stay on the same side of the Train/Val split with **0** cross-boundary 4-tuple
+/// leakage (both for real EXD and procedural synthesis).
 #[inline]
-pub const fn is_val_ood_v1_reserved_recipe_id(recipe_id: u32) -> bool {
-    recipe_id % 19 == 7
+pub const fn is_val_ood_v1_reserved_key(
+    rlvl: u16,
+    max_progress: u32,
+    max_quality: u32,
+    max_durability: u16,
+) -> bool {
+    let mut h: u64 = 0x517C_C1B7_2722_0A95;
+    h ^= rlvl as u64;
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= max_progress as u64;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= max_quality as u64;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= max_durability as u64;
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    (h % 13) == 5
+}
+
+/// Convenience helper checking whether an [`ExpertRecipeSpec`]'s canonical 4-tuple belongs to
+/// the `val_ood_v1` partition.
+#[inline]
+pub fn is_spec_val_ood_v1_reserved(spec: &ExpertRecipeSpec) -> bool {
+    is_val_ood_v1_reserved_key(
+        spec.recipe_level,
+        spec.max_progress,
+        spec.max_quality,
+        spec.max_durability,
+    )
 }
 
 /// Level-tier stratification of `curriculum_v1`.
@@ -248,7 +283,8 @@ pub(crate) struct CleanCatalogEntry {
 }
 
 /// Zero-leakage stratified catalog of real EXD recipes (excludes all 56 benchmark holdout IDs &
-/// `(rlvl, P, Q, D)` 4-tuples, and separates `val_ood_v1` reserved IDs from Wing A training).
+/// `(rlvl, P, Q, D)` 4-tuples, and partitions Train EXD vs Val EXD strictly by canonical 4-tuple
+/// hash so zero 4-tuples cross the Train/Val boundary).
 pub(crate) struct CleanExdCatalog {
     pub train_lv50_64: Vec<CleanCatalogEntry>,
     pub train_lv65_79: Vec<CleanCatalogEntry>,
@@ -258,13 +294,12 @@ pub(crate) struct CleanExdCatalog {
     pub train_lv91_100_expert: Vec<CleanCatalogEntry>,
     pub train_lv91_100_cosmic: Vec<CleanCatalogEntry>,
     pub train_zero_quality: Vec<CleanCatalogEntry>,
+    /// Deduplicated by canonical `(rlvl, max_progress, max_quality, max_durability)` 4-tuple.
     pub val_lv50_64: Vec<CleanCatalogEntry>,
+    /// Deduplicated by canonical `(rlvl, max_progress, max_quality, max_durability)` 4-tuple.
     pub val_lv65_89_std: Vec<CleanCatalogEntry>,
+    /// Deduplicated by canonical `(rlvl, max_progress, max_quality, max_durability)` 4-tuple.
     pub val_lv65_89_expert: Vec<CleanCatalogEntry>,
-    pub val_lv91_100_std: Vec<CleanCatalogEntry>,
-    pub val_lv91_100_expert: Vec<CleanCatalogEntry>,
-    pub val_lv91_100_cosmic: Vec<CleanCatalogEntry>,
-    pub filtered_bench56_count: usize,
 }
 
 impl CleanExdCatalog {
@@ -286,11 +321,8 @@ impl CleanExdCatalog {
             val_lv50_64: Vec::new(),
             val_lv65_89_std: Vec::new(),
             val_lv65_89_expert: Vec::new(),
-            val_lv91_100_std: Vec::new(),
-            val_lv91_100_expert: Vec::new(),
-            val_lv91_100_cosmic: Vec::new(),
-            filtered_bench56_count: 0,
         };
+        let mut seen_val_keys: HashSet<(u16, u32, u32, u16)> = HashSet::new();
 
         let db = RecipeDatabase::global();
         for &r in db.recipes() {
@@ -323,7 +355,6 @@ impl CleanExdCatalog {
                 max_quality,
                 max_durability,
             ) {
-                cat.filtered_bench56_count += 1;
                 continue;
             }
             if rr.job_level < 50 {
@@ -344,21 +375,19 @@ impl CleanExdCatalog {
                 conditions_flag,
             };
 
-            if is_val_ood_v1_reserved_recipe_id(r.id) {
-                if rr.job_level <= 64 {
-                    cat.val_lv50_64.push(entry);
-                } else if rr.job_level <= 89 {
-                    if r.is_expert {
-                        cat.val_lv65_89_expert.push(entry);
-                    } else {
-                        cat.val_lv65_89_std.push(entry);
+            let key = (eff_rlvl, max_progress, max_quality, max_durability);
+            if is_val_ood_v1_reserved_key(eff_rlvl, max_progress, max_quality, max_durability) {
+                // Keep at most one representative per canonical 4-tuple for Val EXD diversity
+                if seen_val_keys.insert(key) {
+                    if rr.job_level <= 64 {
+                        cat.val_lv50_64.push(entry);
+                    } else if rr.job_level <= 89 {
+                        if r.is_expert {
+                            cat.val_lv65_89_expert.push(entry);
+                        } else {
+                            cat.val_lv65_89_std.push(entry);
+                        }
                     }
-                } else if r.is_cosmic {
-                    cat.val_lv91_100_cosmic.push(entry);
-                } else if r.is_expert {
-                    cat.val_lv91_100_expert.push(entry);
-                } else {
-                    cat.val_lv91_100_std.push(entry);
                 }
                 continue;
             }
@@ -785,8 +814,8 @@ fn sample_horizon_limit(max_durability: u16, is_expert: bool, rng: &mut FastRng)
     Some(rng.gen_range_i32(lo, hi) as u16)
 }
 
-/// Ensure a synthetic `(rlvl, max_progress, max_quality, max_durability)` 4-tuple NEVER collides
-/// with `BENCH56_HOLDOUT_KEYS` (nudges `max_progress` by +1 if an astronomically rare hit occurs).
+/// Ensure a training synthetic `(rlvl, max_progress, max_quality, max_durability)` 4-tuple NEVER
+/// collides with `BENCH56_HOLDOUT_KEYS` OR the `val_ood_v1` reserved 4-tuple partition.
 #[inline]
 pub(crate) fn sanitize_synthetic_key(
     rlvl: u16,
@@ -794,16 +823,39 @@ pub(crate) fn sanitize_synthetic_key(
     max_quality: u32,
     max_durability: u16,
 ) -> u32 {
-    while is_bench56_holdout(None, rlvl, max_progress, max_quality, max_durability) {
+    while is_bench56_holdout(None, rlvl, max_progress, max_quality, max_durability)
+        || is_val_ood_v1_reserved_key(rlvl, max_progress, max_quality, max_durability)
+    {
+        max_progress = max_progress.saturating_add(1);
+    }
+    max_progress
+}
+
+/// Ensure a `val_ood_v1` synthetic `(rlvl, max_progress, max_quality, max_durability)` 4-tuple
+/// sits strictly inside the `val_ood_v1` reserved partition and never collides with `BENCH56`.
+#[inline]
+pub(crate) fn sanitize_val_ood_synthetic_key(
+    rlvl: u16,
+    mut max_progress: u32,
+    max_quality: u32,
+    max_durability: u16,
+) -> u32 {
+    while is_bench56_holdout(None, rlvl, max_progress, max_quality, max_durability)
+        || !is_val_ood_v1_reserved_key(rlvl, max_progress, max_quality, max_durability)
+    {
         max_progress = max_progress.saturating_add(1);
     }
     max_progress
 }
 
 /// Instantiate a real non-holdout EXD entry into a complete [`CurriculumTaskV1`].
+/// When `for_val_ood` is `false` (Wing A training), rejects any entry whose dynamically scaled
+/// 4-tuple lands in the `val_ood_v1` partition; when `true`, requires it to land in the
+/// `val_ood_v1` partition.
 pub(crate) fn instantiate_clean_exd_entry(
     entry: &CleanCatalogEntry,
     tier: LevelTier,
+    for_val_ood: bool,
     rng: &mut FastRng,
 ) -> Option<CurriculumTaskV1> {
     let db = RecipeDatabase::global();
@@ -857,6 +909,11 @@ pub(crate) fn instantiate_clean_exd_entry(
         max_quality,
         max_durability,
     ) {
+        return None;
+    }
+    let in_val_partition =
+        is_val_ood_v1_reserved_key(eff_rlvl, max_progress, max_quality, max_durability);
+    if in_val_partition != for_val_ood {
         return None;
     }
 
@@ -1027,7 +1084,7 @@ fn sample_wing_a_task(tier: LevelTier, rng: &mut FastRng) -> Option<CurriculumTa
     }
     for _ in 0..8 {
         let entry = &pool[rng.gen_usize(pool.len())];
-        if let Some(task) = instantiate_clean_exd_entry(entry, tier, rng) {
+        if let Some(task) = instantiate_clean_exd_entry(entry, tier, false, rng) {
             return Some(task);
         }
     }
@@ -1247,7 +1304,7 @@ mod tests {
 
     #[test]
     fn holdout_tables_are_strictly_sorted_and_cover_all_56_recipes_and_equivalents() {
-        assert_eq!(BENCH56_HOLDOUT_RECIPE_IDS.len(), 59);
+        assert_eq!(BENCH56_HOLDOUT_RECIPE_IDS.len(), 63);
         assert_eq!(BENCH56_HOLDOUT_KEYS.len(), 55);
         for w in BENCH56_HOLDOUT_RECIPE_IDS.windows(2) {
             assert!(
@@ -1258,7 +1315,8 @@ mod tests {
         for w in BENCH56_HOLDOUT_KEYS.windows(2) {
             assert!(w[0] < w[1], "BENCH56_HOLDOUT_KEYS must be strictly sorted");
         }
-        for id in [38246u32, 38247, 38251, 38252] {
+        // All 8 DoH job Waterway 7.55 IDs explicitly blocked
+        for id in 38246u32..=38253 {
             assert!(is_bench56_holdout(Some(id), 1, 1, 1, 20));
         }
         // Waterway 1523 4-tuple must be intercepted even without recipe_id
@@ -1269,6 +1327,24 @@ mod tests {
 
     #[test]
     fn strict_zero_leakage_and_full_coverage_over_50000_sampled_tasks() {
+        let val_suite = crate::val_ood_v1::build_frozen_val_ood_v1();
+        let val_ids: HashSet<u32> = val_suite
+            .iter()
+            .filter_map(|c| c.task.spec.recipe_id)
+            .collect();
+        let val_keys: HashSet<(u16, u32, u32, u16)> = val_suite
+            .iter()
+            .map(|c| {
+                let s = &c.task.spec;
+                (
+                    s.recipe_level,
+                    s.max_progress,
+                    s.max_quality,
+                    s.max_durability,
+                )
+            })
+            .collect();
+
         let mut rng = FastRng::new(0xC0BB_1C01_2026_5000);
         let total = 50_000usize;
 
@@ -1297,10 +1373,19 @@ mod tests {
             let t = sample_curriculum_v1_task(&mut rng);
             let s = &t.spec;
 
-            // Strict 0-leakage assertions on BOTH recipe_id and (rlvl, P, Q, D) 4-tuple!
+            // Strict 0-leakage assertions on BOTH recipe_id and (rlvl, P, Q, D) 4-tuple against BENCH56 AND val_ood_v1!
             assert!(
                 !is_spec_bench56_holdout(s),
-                "LEAKAGE DETECTED: recipe_id={:?}, key=({}, {}, {}, {})",
+                "BENCH56 LEAKAGE DETECTED: recipe_id={:?}, key=({}, {}, {}, {})",
+                s.recipe_id,
+                s.recipe_level,
+                s.max_progress,
+                s.max_quality,
+                s.max_durability
+            );
+            assert!(
+                !is_spec_val_ood_v1_reserved(s),
+                "VAL PARTITION LEAKAGE DETECTED: recipe_id={:?}, key=({}, {}, {}, {})",
                 s.recipe_id,
                 s.recipe_level,
                 s.max_progress,
@@ -1309,10 +1394,22 @@ mod tests {
             );
             if let Some(id) = s.recipe_id {
                 assert!(
-                    !is_val_ood_v1_reserved_recipe_id(id),
-                    "training Wing A leaked val_ood_v1 reserved recipe_id {id}"
+                    !val_ids.contains(&id),
+                    "training Wing A leaked val_ood_v1 recipe_id {id}"
                 );
             }
+            let key4 = (
+                s.recipe_level,
+                s.max_progress,
+                s.max_quality,
+                s.max_durability,
+            );
+            assert!(
+                !val_keys.contains(&key4),
+                "training leaked val_ood_v1 4-tuple {key4:?} (wing={:?}, recipe_id={:?})",
+                t.wing,
+                s.recipe_id
+            );
 
             if t.wing == CurriculumWing::WingAExd {
                 wing_a += 1;

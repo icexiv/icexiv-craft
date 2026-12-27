@@ -14,8 +14,12 @@
 //!   [`ExpertSim::expand_chance_branches`] inside a zero-reallocation thread-local arena.
 //! - **KataGo Playout Cap Randomization**: Default 25% full search (`384` sims, `is_full_search=1`,
 //!   root Dirichlet noise) and 75% fast search (`48` sims, `is_full_search=0`).
-//! - **Reanalyze**: Supports both trajectory-based full-search Reanalyze (`.jsonl` -> `.azshard`)
-//!   and direct `.azshard`-to-`.azshard` oracle re-evaluation.
+//! - **Reanalyze**: Full-search trajectory Reanalyze (`.aztraj` / `.jsonl` -> `.azshard`) re-runs
+//!   explicit Chance-Node search with new weights to refresh `policy_target` and search-root
+//!   `v_mix` while preserving true episode outcomes (`z_mc`, `steps_rem`, `p_comp`, `p_full`,
+//!   `q_ratio`, `tiers_hit`). Bare `.azshard` files do not store game states and therefore only
+//!   support explicit value-only refresh ([`run_refresh_shard_values_only`]), never overwriting
+//!   `policy_target` or `is_full_search`.
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -83,6 +87,11 @@ pub struct OracleOutput {
 /// plugs into the entire 24T self-play / Reanalyze / OOD evaluation pipeline in one line.
 pub trait PolicyValueOracle: Send + Sync {
     /// Encode `(state, task)` into the 128-dim `.azshard` feature vector.
+    ///
+    /// `horizon_rem` supplies the remaining advancing-step cap (`None` = unlimited, `Some(h)` =
+    /// finite step horizon) so 20% finite-horizon tasks remain Markov-observable and align with
+    /// M2 `features_v1` Group 8 (`f[91..93]`) and Group 12 (`f[126]`).
+    #[allow(clippy::too_many_arguments)]
     fn encode_features_128(
         &self,
         state: &ExpertState,
@@ -90,10 +99,11 @@ pub trait PolicyValueOracle: Send + Sync {
         quality_tiers: [u32; 3],
         weights: UtilityWeights,
         step_cost_u: f32,
+        horizon_rem: Option<u16>,
         mechanics: &MechanicTags,
     ) -> [f32; FEAT_DIM];
 
-    /// Evaluate directly from a pre-encoded 128-dim feature vector (used by tree search & direct shard Reanalyze).
+    /// Evaluate directly from a pre-encoded 128-dim feature vector.
     fn evaluate_features(&self, features_128: &[f32; FEAT_DIM]) -> OracleOutput;
 
     /// Number of active simulator actions supported (`35` for EXPV v5, `38` for M1/M2).
@@ -156,11 +166,23 @@ impl PolicyValueOracle for ExpvV5Oracle {
         quality_tiers: [u32; 3],
         weights: UtilityWeights,
         step_cost_u: f32,
+        horizon_rem: Option<u16>,
         _mechanics: &MechanicTags,
     ) -> [f32; FEAT_DIM] {
         let mut out = [0.0f32; FEAT_DIM];
         let v5 = encode_features_v5(state, spec, quality_tiers, weights, step_cost_u);
         out[..FEATURE_DIM_V5].copy_from_slice(&v5);
+        // Align horizon observability with M2 features_v1 Group 8 (f[91..93]) & Group 12 (f[126])
+        // while keeping [0..64] untouched for EXPV v5 forward_infer.
+        if let Some(h_rem) = horizon_rem {
+            out[91] = 1.0;
+            out[92] = (f32::from(h_rem) / MAX_EPISODE_STEPS as f32).clamp(0.0, 1.0);
+            out[126] = 1.0;
+        } else {
+            out[91] = 0.0;
+            out[92] = 1.0;
+            out[126] = 0.0;
+        }
         out
     }
 
@@ -200,6 +222,8 @@ pub struct ChancePuctConfig {
     pub sims: u32,
     pub c_puct: f32,
     pub fpu_reduction: f32,
+    /// Action cap for **interior** decision nodes (root ALWAYS expands 100% of legal safe actions
+    /// without raw-prior truncation so cold-start search never prunes critical actions).
     pub max_actions_per_node: usize,
     pub max_depth: usize,
     pub root_prior_temp: f32,
@@ -207,7 +231,8 @@ pub struct ChancePuctConfig {
     pub root_dirichlet_eps: f32,
     pub c_visit: f32,
     pub c_scale: f32,
-    pub horizon_rem: Option<u8>,
+    /// Remaining advancing-step cap (`None` = unlimited).
+    pub horizon_rem: Option<u16>,
 }
 
 impl Default for ChancePuctConfig {
@@ -216,7 +241,7 @@ impl Default for ChancePuctConfig {
             sims: 384,
             c_puct: 1.35,
             fpu_reduction: 0.08,
-            max_actions_per_node: 12,
+            max_actions_per_node: ACT_DIM,
             max_depth: 40,
             root_prior_temp: 1.05,
             root_dirichlet_alpha: 0.35,
@@ -337,6 +362,7 @@ fn expand_chance_decision_node(
     quality_tiers: [u32; 3],
     weights: UtilityWeights,
     step_cost_u: f32,
+    horizon_rem: Option<u16>,
     mechanics: &MechanicTags,
     oracle: &dyn PolicyValueOracle,
     max_actions: usize,
@@ -385,8 +411,15 @@ fn expand_chance_decision_node(
         filtered_len = legal_len;
     }
 
-    let feat128 =
-        oracle.encode_features_128(&state, spec, quality_tiers, weights, step_cost_u, mechanics);
+    let feat128 = oracle.encode_features_128(
+        &state,
+        spec,
+        quality_tiers,
+        weights,
+        step_cost_u,
+        horizon_rem,
+        mechanics,
+    );
     let out = oracle.evaluate_features(&feat128);
 
     let mut logits35 = [f32::NEG_INFINITY; NUM_ACTIONS];
@@ -530,7 +563,10 @@ fn chance_puct_search_with_arena(
     let lambda = lambda_from_u(u_cond);
     let goal_q = task.quality_goal();
     let quality_met = root_state.quality >= goal_q;
-    let oracle_horizon = cfg.horizon_rem.unwrap_or(UNLIMITED_FINISH_HORIZON);
+    let oracle_horizon = cfg
+        .horizon_rem
+        .map(|h| h.min(u16::from(UNLIMITED_FINISH_HORIZON)) as u8)
+        .unwrap_or(UNLIMITED_FINISH_HORIZON);
 
     // Root ProgressFinishOracle safe-action mask (identical trigger condition to craft-rl solver)
     let use_root_oracle =
@@ -550,6 +586,7 @@ fn chance_puct_search_with_arena(
             task.quality_tiers,
             task.utility_weights,
             u_cond,
+            cfg.horizon_rem,
             &task.mechanics,
         );
         let out = oracle.evaluate_features(&feat128);
@@ -601,15 +638,17 @@ fn chance_puct_search_with_arena(
     let mut rng = FastRng::new(seed);
     arena.reset();
 
+    // Root ALWAYS expands 100% of legal safe actions (no raw-prior Top-K truncation!).
     let (root_idx, root_nn_u, root_nn_steps) = expand_chance_decision_node(
         *root_state,
         spec,
         task.quality_tiers,
         task.utility_weights,
         u_cond,
+        cfg.horizon_rem,
         &task.mechanics,
         oracle,
-        cfg.max_actions_per_node,
+        usize::MAX,
         cfg.root_prior_temp,
         root_safe_mask,
         arena,
@@ -621,6 +660,15 @@ fn chance_puct_search_with_arena(
     let root_e_start = arena.nodes[root_idx].edge_start as usize;
     let root_e_len = usize::from(arena.nodes[root_idx].edge_len);
     let root_e_end = root_e_start + root_e_len;
+
+    // Snapshot clean (un-noised) root priors/log-probs BEFORE mixing Dirichlet exploration noise
+    // so `v_mix` and `pi_improved` never get polluted by root exploration noise.
+    let mut clean_root_priors = [0.0f32; NUM_ACTIONS];
+    let mut clean_root_log_probs = [0.0f32; NUM_ACTIONS];
+    for (i, edge) in arena.edges[root_e_start..root_e_end].iter().enumerate() {
+        clean_root_priors[i] = edge.prior;
+        clean_root_log_probs[i] = edge.log_prob;
+    }
 
     if root_e_len > 1 && cfg.root_dirichlet_alpha > 0.0 && cfg.root_dirichlet_eps > 0.0 {
         let eps = cfg.root_dirichlet_eps.clamp(0.0, 0.75);
@@ -646,18 +694,9 @@ fn chance_puct_search_with_arena(
     while sims < cfg.sims && arena.nodes.len() < 16_384 {
         arena.path.clear();
         let mut cur_idx = root_idx;
-        let mut adv_used_in_tree = 0u8;
+        let mut adv_used_in_tree = 0u16;
 
         let (leaf_u, leaf_steps) = loop {
-            if let Some(h_rem) = cfg.horizon_rem
-                && adv_used_in_tree >= h_rem
-            {
-                break (0.0, 0.0);
-            }
-            if arena.path.len() >= cfg.max_depth {
-                let n = &arena.nodes[cur_idx];
-                break (n.nn_u, n.nn_steps);
-            }
             let cur_state = arena.nodes[cur_idx].state;
             if cur_state.is_terminal(spec) {
                 let r = unified_terminal_reward(
@@ -667,6 +706,15 @@ fn chance_puct_search_with_arena(
                     task.utility_weights,
                 );
                 break (r, 0.0);
+            }
+            if let Some(h_rem) = cfg.horizon_rem
+                && adv_used_in_tree >= h_rem
+            {
+                break (0.0, 0.0);
+            }
+            if arena.path.len() >= cfg.max_depth {
+                let n = &arena.nodes[cur_idx];
+                break (n.nn_u, n.nn_steps);
             }
 
             let e_start = arena.nodes[cur_idx].edge_start as usize;
@@ -752,22 +800,31 @@ fn chance_puct_search_with_arena(
                 );
                 break (r, 0.0);
             }
+            // Horizon exhausted without completing -> immediate terminal failure (0.0),
+            // never expand & back up an NN estimate past the finite horizon cap!
+            if let Some(h_rem) = cfg.horizon_rem
+                && adv_used_in_tree >= h_rem
+            {
+                break (0.0, 0.0);
+            }
 
             let existing = arena.branches[picked_slot_idx].child_node;
             if existing != NO_NODE {
                 cur_idx = existing as usize;
             } else {
                 // Interior low-margin safety check via ProgressFinishOracle
-                let rem_h = cfg.horizon_rem.map(|h| h.saturating_sub(adv_used_in_tree));
-                let interior_safe = is_low_margin_for_finish(&next_state, spec, rem_h).then(|| {
-                    with_tls_finish_oracle(|o| {
-                        o.safe_action_mask(
-                            &next_state,
-                            spec,
-                            rem_h.unwrap_or(UNLIMITED_FINISH_HORIZON),
-                        )
-                    })
-                });
+                let rem_h_u16 = cfg.horizon_rem.map(|h| h.saturating_sub(adv_used_in_tree));
+                let rem_h_u8 = rem_h_u16.map(|h| h.min(u16::from(UNLIMITED_FINISH_HORIZON)) as u8);
+                let interior_safe =
+                    is_low_margin_for_finish(&next_state, spec, rem_h_u8).then(|| {
+                        with_tls_finish_oracle(|o| {
+                            o.safe_action_mask(
+                                &next_state,
+                                spec,
+                                rem_h_u8.unwrap_or(UNLIMITED_FINISH_HORIZON),
+                            )
+                        })
+                    });
                 let interior_mask = interior_safe
                     .as_ref()
                     .filter(|r| r.has_guaranteed_safe)
@@ -779,6 +836,7 @@ fn chance_puct_search_with_arena(
                     task.quality_tiers,
                     task.utility_weights,
                     u_cond,
+                    rem_h_u16,
                     &task.mechanics,
                     oracle,
                     cfg.max_actions_per_node,
@@ -820,8 +878,7 @@ fn chance_puct_search_with_arena(
     }
 
     // Compute exact Completed-Q v_mix & improved policy target via `craft-rl`
-    let mut log_probs = [0.0f32; NUM_ACTIONS];
-    let mut priors = [0.0f32; NUM_ACTIONS];
+    // using CLEAN (un-noised) root priors/log-probs.
     let mut visits = [0u32; NUM_ACTIONS];
     let mut q_u_vals = [0.0f32; NUM_ACTIONS];
     let mut q_score_vals = [0.0f32; NUM_ACTIONS];
@@ -830,8 +887,6 @@ fn chance_puct_search_with_arena(
     let mut improved_probs = [0.0f32; NUM_ACTIONS];
 
     for (i, edge) in arena.edges[root_e_start..root_e_end].iter().enumerate() {
-        log_probs[i] = edge.log_prob;
-        priors[i] = edge.prior;
         visits[i] = edge.visits;
         if edge.visits > 0 {
             let vf = edge.visits as f32;
@@ -841,8 +896,8 @@ fn chance_puct_search_with_arena(
     }
 
     let v_mix_raw = compute_completed_q_and_policy(
-        &log_probs[..root_e_len],
-        &priors[..root_e_len],
+        &clean_root_log_probs[..root_e_len],
+        &clean_root_priors[..root_e_len],
         &visits[..root_e_len],
         &q_u_vals[..root_e_len],
         root_nn_u,
@@ -856,8 +911,8 @@ fn chance_puct_search_with_arena(
     // Re-compute improved policy using linearized score Q_u - lambda * Q_steps for step-cost alignment
     let root_nn_score = root_nn_u - lambda * root_nn_steps;
     let _ = compute_completed_q_and_policy(
-        &log_probs[..root_e_len],
-        &priors[..root_e_len],
+        &clean_root_log_probs[..root_e_len],
+        &clean_root_priors[..root_e_len],
         &visits[..root_e_len],
         &q_score_vals[..root_e_len],
         root_nn_score,
@@ -1021,10 +1076,6 @@ fn play_single_self_play_episode(
     let spec = &task.spec;
 
     let mut state = ExpertState::initial(spec);
-    let max_steps = task
-        .horizon_limit
-        .map(|h| usize::from(h).min(MAX_EPISODE_STEPS))
-        .unwrap_or(MAX_EPISODE_STEPS);
 
     let mut step_states = Vec::with_capacity(32);
     let mut step_features = Vec::with_capacity(32);
@@ -1040,7 +1091,15 @@ fn play_single_self_play_episode(
     let mut truncated = false;
 
     while !state.is_terminal(spec) {
-        if total_steps >= max_steps {
+        // Finite horizon is measured strictly in advancing steps (`adv_steps`), consistent with
+        // PUCT and `ProgressFinishOracle`; `MAX_EPISODE_STEPS` guards against infinite 0-step loops.
+        if let Some(h_lim) = task.horizon_limit
+            && adv_steps >= usize::from(h_lim)
+        {
+            truncated = true;
+            break;
+        }
+        if total_steps >= MAX_EPISODE_STEPS {
             truncated = true;
             break;
         }
@@ -1052,7 +1111,7 @@ fn play_single_self_play_episode(
         };
         let horizon_rem = task
             .horizon_limit
-            .map(|h| h.saturating_sub(adv_steps as u16).min(u16::from(u8::MAX)) as u8);
+            .map(|h| h.saturating_sub(adv_steps as u16));
         let search_cfg = ChancePuctConfig {
             sims,
             root_dirichlet_alpha: if is_full { 0.35 } else { 0.0 },
@@ -1060,9 +1119,9 @@ fn play_single_self_play_episode(
             horizon_rem,
             ..ChancePuctConfig::default()
         };
-        let select_temp = if total_steps < 8 {
+        let select_temp = if adv_steps < 8 {
             0.85
-        } else if total_steps < 18 {
+        } else if adv_steps < 18 {
             0.35
         } else {
             0.05
@@ -1081,6 +1140,7 @@ fn play_single_self_play_episode(
             task.quality_tiers,
             task.utility_weights,
             task.step_cost_u,
+            horizon_rem,
             &task.mechanics,
         );
 
@@ -1302,9 +1362,10 @@ pub fn run_actor_v1_self_play(
     Ok((header, summary))
 }
 
-/// Reanalyze saved state trajectories (`.jsonl`) with updated oracle weights by re-running
-/// explicit Chance-Node + `ProgressFinishOracle` search on every state to refresh `policy_target`
-/// and `v_mix`, streaming the refreshed records into a new `.azshard` file.
+/// Reanalyze saved state trajectories (`.aztraj` / `.jsonl`) with updated oracle weights by
+/// re-running explicit Chance-Node + `ProgressFinishOracle` search (`reanalyze_sims > 0`) on every
+/// state to refresh `policy_target` and search-root `v_mix`, while strictly preserving original
+/// episode outcomes (`z_mc`, `steps_rem`, `p_comp`, `p_full`, `q_ratio`, `tiers_hit`).
 pub fn run_reanalyze_trajectories(
     oracle: &dyn PolicyValueOracle,
     in_traj_jsonl: &Path,
@@ -1313,6 +1374,12 @@ pub fn run_reanalyze_trajectories(
     num_threads: usize,
     seed: u64,
 ) -> Result<(AzShardHeader, ActorRunSummary), String> {
+    if reanalyze_sims == 0 {
+        return Err(
+            "reanalyze_sims must be > 0: 0-sim Reanalyze would degrade policy_target into raw prior"
+                .to_string(),
+        );
+    }
     let t0 = Instant::now();
     let file = File::open(in_traj_jsonl).map_err(|e| {
         format!(
@@ -1346,7 +1413,7 @@ pub fn run_reanalyze_trajectories(
                     let horizon_rem = tr
                         .task
                         .horizon_limit
-                        .map(|h| h.saturating_sub(adv_before as u16).min(u16::from(u8::MAX)) as u8);
+                        .map(|h| h.saturating_sub(adv_before as u16));
                     let search_cfg = ChancePuctConfig {
                         sims: reanalyze_sims,
                         root_dirichlet_alpha: 0.0,
@@ -1367,6 +1434,7 @@ pub fn run_reanalyze_trajectories(
                         tr.task.quality_tiers,
                         tr.task.utility_weights,
                         tr.task.step_cost_u,
+                        horizon_rem,
                         &tr.task.mechanics,
                     );
                     let steps_rem = tr.total_adv_steps.saturating_sub(adv_before) as f32;
@@ -1382,7 +1450,7 @@ pub fn run_reanalyze_trajectories(
                         q_ratio: tr.q_ratio,
                         tiers_hit: tr.tiers_hit,
                         sample_weight: 1.0,
-                        is_full_search: u8::from(reanalyze_sims > 0),
+                        is_full_search: 1,
                         pad: [0; 3],
                         pad2: 0,
                     });
@@ -1445,11 +1513,15 @@ pub fn run_reanalyze_trajectories(
     ))
 }
 
-/// Direct `.azshard`-to-`.azshard` Reanalyze: reads an existing `.azshard` file, re-evaluates every
-/// record's 128-dim feature vector through the updated [`PolicyValueOracle`] across Rayon threads,
-/// refreshes `policy_target` (masked by `legal_mask`) and `v_mix` (blending oracle `u_raw` with
-/// stored `z_mc`), and writes a new `.azshard` file.
-pub fn run_reanalyze_shard(
+/// Explicit value-only refresh on a bare `.azshard` file (which stores 128-dim features without
+/// full simulator states).
+///
+/// Strictly **NEVER overwrites `policy_target` or `is_full_search`** (preventing 0-sim policy
+/// target contamination), and 100% preserves `z_mc`, `steps_rem`, `p_comp`, `p_full`, `q_ratio`,
+/// `tiers_hit`, `legal_mask`, `features`, and `sample_weight`; only updates `v_mix` with the
+/// updated oracle's `u_raw`. For full-search policy + value Reanalyze, use
+/// [`run_reanalyze_trajectories`] on saved `.aztraj` / `.jsonl` trajectories.
+pub fn run_refresh_shard_values_only(
     oracle: &dyn PolicyValueOracle,
     in_shard: &Path,
     out_shard: &Path,
@@ -1462,41 +1534,14 @@ pub fn run_reanalyze_shard(
         .read_all_records()
         .map_err(|e| format!("failed to read records from {}: {e}", in_shard.display()))?;
 
-    let limit = oracle.num_actions().min(ACT_DIM);
     let pool = build_actor_thread_pool(num_threads);
     let refreshed: Vec<AzShardRecord> = pool.install(|| {
         records
             .par_iter()
             .map(|rec| {
                 let out = oracle.evaluate_features(&rec.features);
-                let mut max_logit = f32::NEG_INFINITY;
-                for i in 0..limit {
-                    if (rec.legal_mask & (1u64 << i)) != 0 && out.policy_logits[i] > max_logit {
-                        max_logit = out.policy_logits[i];
-                    }
-                }
-                let mut new_pi = [0.0f32; ACT_DIM];
-                let mut sum_e = 0.0f32;
-                if max_logit.is_finite() {
-                    for (i, slot) in new_pi.iter_mut().enumerate().take(limit) {
-                        if (rec.legal_mask & (1u64 << i)) != 0 {
-                            let e = (out.policy_logits[i] - max_logit).exp();
-                            *slot = e;
-                            sum_e += e;
-                        }
-                    }
-                }
-                if sum_e > 1e-12 {
-                    let inv = 1.0 / sum_e;
-                    for p in &mut new_pi[..limit] {
-                        *p *= inv;
-                    }
-                } else {
-                    new_pi = rec.policy_target;
-                }
-
                 let mut updated = *rec;
-                updated.policy_target = new_pi;
+                // Strictly preserve original search policy_target & is_full_search!
                 updated.v_mix = out.u_raw.clamp(0.0, 1.0);
                 updated
             })
@@ -1521,13 +1566,9 @@ pub fn run_reanalyze_shard(
             records_written: n,
             full_search_records: full_records,
             fast_search_records: n.saturating_sub(full_records),
-            total_sims: n,
+            total_sims: 0,
             wall_secs,
-            sims_per_sec: if wall_secs > 1e-6 {
-                n as f64 / wall_secs
-            } else {
-                0.0
-            },
+            sims_per_sec: 0.0,
             records_per_sec: if wall_secs > 1e-6 {
                 n as f64 / wall_secs
             } else {
@@ -1568,10 +1609,6 @@ fn eval_single_val_ood_case(
     let spec = &task.spec;
     let mut state = ExpertState::initial(spec);
     let mut rng = FastRng::new(case.episode_seed);
-    let max_steps = task
-        .horizon_limit
-        .map(|h| usize::from(h).min(MAX_EPISODE_STEPS))
-        .unwrap_or(MAX_EPISODE_STEPS);
 
     let mut preds_u = Vec::with_capacity(32);
     let mut preds_s = Vec::with_capacity(32);
@@ -1583,13 +1620,19 @@ fn eval_single_val_ood_case(
     let mut truncated = false;
 
     while !state.is_terminal(spec) {
-        if steps >= max_steps {
+        if let Some(h_lim) = task.horizon_limit
+            && adv_steps >= usize::from(h_lim)
+        {
+            truncated = true;
+            break;
+        }
+        if steps >= MAX_EPISODE_STEPS {
             truncated = true;
             break;
         }
         let horizon_rem = task
             .horizon_limit
-            .map(|h| h.saturating_sub(adv_steps as u16).min(u16::from(u8::MAX)) as u8);
+            .map(|h| h.saturating_sub(adv_steps as u16));
         let search_cfg = ChancePuctConfig {
             sims: sims_per_step,
             root_prior_temp: 1.0,
@@ -1677,15 +1720,129 @@ pub fn run_val_ood_v1_eval(
 mod tests {
     use super::*;
     use crate::azshard::read_shard_file;
+    use crate::curriculum_v1::{CurriculumWing, LevelTier, UtilityCorner};
+    use crate::sim::{ConditionWeights, CraftCondition, RecipeMatchSource};
     use tempfile::tempdir;
 
+    /// Constant uniform-prior oracle returning configurable `u_raw` for deterministic tree tests.
+    struct UniformConstantOracle {
+        u_raw: f32,
+        expected_steps: f32,
+    }
+
+    impl PolicyValueOracle for UniformConstantOracle {
+        fn encode_features_128(
+            &self,
+            state: &ExpertState,
+            spec: &ExpertRecipeSpec,
+            quality_tiers: [u32; 3],
+            weights: UtilityWeights,
+            step_cost_u: f32,
+            horizon_rem: Option<u16>,
+            _mechanics: &MechanicTags,
+        ) -> [f32; FEAT_DIM] {
+            let mut out = [0.0f32; FEAT_DIM];
+            let v5 = encode_features_v5(state, spec, quality_tiers, weights, step_cost_u);
+            out[..FEATURE_DIM_V5].copy_from_slice(&v5);
+            if let Some(h) = horizon_rem {
+                out[91] = 1.0;
+                out[92] = (f32::from(h) / MAX_EPISODE_STEPS as f32).clamp(0.0, 1.0);
+                out[126] = 1.0;
+            } else {
+                out[91] = 0.0;
+                out[92] = 1.0;
+                out[126] = 0.0;
+            }
+            out
+        }
+
+        fn evaluate_features(&self, _features_128: &[f32; FEAT_DIM]) -> OracleOutput {
+            let mut logits = [f32::NEG_INFINITY; ACT_DIM];
+            logits[..NUM_ACTIONS].fill(0.0);
+            OracleOutput {
+                policy_logits: logits,
+                u_raw: self.u_raw,
+                p_comp: self.u_raw,
+                p_full: self.u_raw,
+                expected_steps: self.expected_steps,
+            }
+        }
+    }
+
+    fn make_unit_task(
+        max_progress: u32,
+        max_quality: u32,
+        max_durability: u16,
+        base_progress: u32,
+        horizon_limit: Option<u16>,
+        specialist: bool,
+        ssh_charges: u8,
+    ) -> CurriculumTaskV1 {
+        let tiers = if max_quality == 0 {
+            [0, 0, 0]
+        } else {
+            [max_quality, max_quality, max_quality]
+        };
+        let weights = if max_quality == 0 {
+            UtilityWeights::pure_completion()
+        } else {
+            UtilityWeights::hard_threshold()
+        };
+        let spec = ExpertRecipeSpec {
+            name_cn: "UnitTest".to_string(),
+            recipe_level: 770,
+            max_progress,
+            max_quality,
+            max_durability,
+            base_progress,
+            base_quality: 300,
+            req_craftsmanship: 0,
+            job_level: 100,
+            max_cp: 700,
+            is_expert: true,
+            manipulation_unlocked: true,
+            specialist,
+            conditions: ConditionWeights::from_entries(vec![(CraftCondition::Normal, 1.0)]),
+            recipe_id: None,
+            target_quality: if max_quality > 0 {
+                Some(max_quality)
+            } else {
+                None
+            },
+            stellar_steady_hand_charges: ssh_charges,
+            match_source: RecipeMatchSource::ManualPreset,
+            splendorous_good_bonus: false,
+            quality_tiers: tiers,
+            utility_weights: weights,
+        };
+        CurriculumTaskV1 {
+            spec,
+            quality_tiers: tiers,
+            utility_weights: weights,
+            step_cost_u: 0.35,
+            horizon_limit,
+            mechanics: MechanicTags {
+                ssh_charges,
+                specialist,
+                ..MechanicTags::default()
+            },
+            wing: CurriculumWing::WingBSynthetic,
+            level_tier: LevelTier::Lv91To100,
+            utility_corner: if max_quality == 0 {
+                UtilityCorner::PureCompletion
+            } else {
+                UtilityCorner::HardThreshold
+            },
+        }
+    }
+
     #[test]
-    fn actor_v1_self_play_and_both_reanalyze_modes_roundtrip() {
+    fn actor_v1_self_play_trajectory_reanalyze_and_value_only_refresh_regression() {
         let dir = tempdir().expect("tempdir");
         let shard_path = dir.path().join("smoke.azshard");
-        let traj_path = dir.path().join("smoke.traj.jsonl");
+        let traj_path = dir.path().join("smoke.aztraj");
         let rean_traj_shard = dir.path().join("reanalyzed_traj.azshard");
-        let rean_direct_shard = dir.path().join("reanalyzed_direct.azshard");
+        let val_only_shard = dir.path().join("value_only.azshard");
 
         let (oracle1, _) = ExpvV5Oracle::load_or_cold_start(None, 64, 1, 101).unwrap();
         let (oracle2, _) = ExpvV5Oracle::load_or_cold_start(None, 64, 1, 202).unwrap();
@@ -1721,33 +1878,291 @@ mod tests {
             assert!(rec.steps_rem >= 0.0);
         }
 
-        // Trajectory-based full-search Reanalyze
+        // P0 guard: 0-sim trajectory Reanalyze must be rejected!
+        assert!(
+            run_reanalyze_trajectories(&oracle2, &traj_path, &rean_traj_shard, 0, 4, 1).is_err(),
+            "0-sim Reanalyze must error instead of producing raw prior policy_target"
+        );
+
+        // Full-search trajectory Reanalyze must improve policy over 0-sim raw prior AND preserve
+        // all true terminal fields 100%.
         let (rhdr1, rsum1) =
-            run_reanalyze_trajectories(&oracle2, &traj_path, &rean_traj_shard, 12, 4, 0xCAFE_0001)
+            run_reanalyze_trajectories(&oracle2, &traj_path, &rean_traj_shard, 32, 4, 0xCAFE_0001)
                 .expect("trajectory reanalyze must succeed");
         assert_eq!(rhdr1.num_records, hdr.num_records);
         assert_eq!(rsum1.episodes, 8);
         let (_, rrecs1) = read_shard_file(&rean_traj_shard).expect("read reanalyzed traj shard");
         assert_eq!(rrecs1.len(), recs.len());
+
+        let mut max_diff_from_raw_prior = 0.0f32;
         for (a, b) in recs.iter().zip(rrecs1.iter()) {
             b.validate().expect("reanalyzed traj record valid");
+            assert_eq!(b.is_full_search, 1);
             assert!((a.z_mc - b.z_mc).abs() < 1e-6);
             assert!((a.steps_rem - b.steps_rem).abs() < 1e-6);
-        }
+            assert!((a.p_comp - b.p_comp).abs() < 1e-6);
+            assert!((a.p_full - b.p_full).abs() < 1e-6);
+            assert!((a.q_ratio - b.q_ratio).abs() < 1e-6);
+            assert_eq!(a.tiers_hit, b.tiers_hit);
 
-        // Direct .azshard Reanalyze
-        let (rhdr2, _) = run_reanalyze_shard(&oracle2, &shard_path, &rean_direct_shard, 4)
-            .expect("direct shard reanalyze must succeed");
+            // Compare against 0-sim raw oracle2 softmax prior
+            let raw_out = oracle2.evaluate_features(&b.features);
+            let mut max_l = f32::NEG_INFINITY;
+            for i in 0..NUM_ACTIONS {
+                if (b.legal_mask & (1u64 << i)) != 0 {
+                    max_l = max_l.max(raw_out.policy_logits[i]);
+                }
+            }
+            let mut raw_pi = [0.0f32; ACT_DIM];
+            let mut sum_e = 0.0f32;
+            for (i, slot) in raw_pi.iter_mut().enumerate().take(NUM_ACTIONS) {
+                if (b.legal_mask & (1u64 << i)) != 0 {
+                    let e = (raw_out.policy_logits[i] - max_l).exp();
+                    *slot = e;
+                    sum_e += e;
+                }
+            }
+            if sum_e > 1e-12 {
+                for p in &mut raw_pi[..NUM_ACTIONS] {
+                    *p /= sum_e;
+                }
+            }
+            let l1: f32 = b
+                .policy_target
+                .iter()
+                .zip(raw_pi.iter())
+                .map(|(x, y)| (x - y).abs())
+                .sum();
+            max_diff_from_raw_prior = max_diff_from_raw_prior.max(l1);
+        }
+        assert!(
+            max_diff_from_raw_prior > 1e-2,
+            "trajectory Reanalyze policy_target must differ from 0-sim raw prior (max L1={max_diff_from_raw_prior})"
+        );
+
+        // P0 guard: value-only bare-shard refresh must NEVER alter policy_target, is_full_search,
+        // or any true terminal field!
+        let (rhdr2, _) = run_refresh_shard_values_only(&oracle2, &shard_path, &val_only_shard, 4)
+            .expect("value-only shard refresh must succeed");
         assert_eq!(rhdr2.num_records, hdr.num_records);
-        let (_, rrecs2) =
-            read_shard_file(&rean_direct_shard).expect("read reanalyzed direct shard");
+        let (_, rrecs2) = read_shard_file(&val_only_shard).expect("read value-only shard");
         assert_eq!(rrecs2.len(), recs.len());
         for (a, b) in recs.iter().zip(rrecs2.iter()) {
-            b.validate().expect("reanalyzed direct record valid");
+            b.validate().expect("value-only refreshed record valid");
+            assert_eq!(
+                a.policy_target, b.policy_target,
+                "value-only refresh MUST NOT overwrite policy_target"
+            );
+            assert_eq!(
+                a.is_full_search, b.is_full_search,
+                "value-only refresh MUST NOT fabricate is_full_search"
+            );
+            assert_eq!(a.features, b.features);
+            assert_eq!(a.legal_mask, b.legal_mask);
             assert!((a.z_mc - b.z_mc).abs() < 1e-6);
             assert!((a.steps_rem - b.steps_rem).abs() < 1e-6);
-            assert_eq!(a.legal_mask, b.legal_mask);
+            assert!((a.p_comp - b.p_comp).abs() < 1e-6);
+            assert!((a.p_full - b.p_full).abs() < 1e-6);
+            assert!((a.q_ratio - b.q_ratio).abs() < 1e-6);
+            assert_eq!(a.tiers_hit, b.tiers_hit);
         }
+    }
+
+    #[test]
+    fn root_search_never_truncates_legal_safe_actions_even_with_small_interior_cap() {
+        // Mid-craft Lv100 specialist state with SSH charges has >20 legal actions (including
+        // Manipulation, ByregotsBlessing, Groundwork, CarefulSynthesis, RapidSynthesis, SSH...).
+        let task = make_unit_task(10_000, 20_000, 60, 300, None, true, 2);
+        let mut st = ExpertState::initial(&task.spec);
+        st.step = 5;
+        st.buffs.inner_quiet = 5;
+        st.durability = 50;
+        st.cp = 500;
+
+        let (_, legal_len, _, _) = legal_actions_and_mask(&st, &task.spec, NUM_ACTIONS);
+        assert!(
+            legal_len > 20,
+            "test fixture should have >20 legal actions, got {legal_len}"
+        );
+
+        let oracle = UniformConstantOracle {
+            u_raw: 0.5,
+            expected_steps: 20.0,
+        };
+        // Even if interior cap is tiny (e.g. 6), root MUST expand ALL legal safe actions!
+        let cfg = ChancePuctConfig {
+            sims: 64,
+            max_actions_per_node: 6,
+            root_dirichlet_alpha: 0.0,
+            root_dirichlet_eps: 0.0,
+            ..ChancePuctConfig::default()
+        };
+        let out = chance_puct_search_v1(&st, &task, &oracle, &cfg, 0.0, 42)
+            .expect("search must return output");
+
+        let support_count = out.policy_target.iter().filter(|&&p| p > 0.0).count();
+        assert_eq!(
+            support_count, legal_len,
+            "root search truncated legal actions! expected all {legal_len}, got {support_count}"
+        );
+        // Critical actions must all be present in root policy support
+        for critical in [
+            ExpertAction::Manipulation,
+            ExpertAction::ByregotsBlessing,
+            ExpertAction::Groundwork,
+            ExpertAction::CarefulSynthesis,
+            ExpertAction::RapidSynthesis,
+            ExpertAction::StellarSteadyHand,
+        ] {
+            assert!(
+                out.policy_target[action_index(critical)] > 0.0,
+                "critical legal action {:?} was pruned from root policy_target!",
+                critical
+            );
+        }
+    }
+
+    #[test]
+    fn finite_horizon_terminates_as_failure_inside_tree_without_nn_backup() {
+        // Pure-completion craft requiring 10,000 progress (base_progress=300): impossible in 1
+        // advancing step. An optimistic oracle returning u_raw=0.99 MUST NOT leak 0.99 past
+        // horizon_rem=Some(1) — every advancing branch terminates at 0.0!
+        let task = make_unit_task(10_000, 0, 60, 300, Some(1), false, 0);
+        let mut st = ExpertState::initial(&task.spec);
+        st.step = 2;
+
+        let optimistic_oracle = UniformConstantOracle {
+            u_raw: 0.99,
+            expected_steps: 1.0,
+        };
+        let cfg = ChancePuctConfig {
+            sims: 96,
+            root_dirichlet_alpha: 0.0,
+            root_dirichlet_eps: 0.0,
+            horizon_rem: Some(1),
+            ..ChancePuctConfig::default()
+        };
+        let out = chance_puct_search_v1(&st, &task, &optimistic_oracle, &cfg, 0.0, 99)
+            .expect("search must return");
+        assert!(
+            out.v_mix < 0.15,
+            "horizon exhaustion must back up terminal 0.0 instead of NN u_raw=0.99, got v_mix={}",
+            out.v_mix
+        );
+
+        // Conversely, when 1 advancing step CAN finish (prog_rem=300 <= BasicSynthesis=360),
+        // horizon_rem=Some(1) must recognize 1-step terminal reward 1.0!
+        let finishable_task = make_unit_task(300, 0, 60, 300, Some(1), false, 0);
+        let mut st2 = ExpertState::initial(&finishable_task.spec);
+        st2.step = 2;
+        let pessimistic_oracle = UniformConstantOracle {
+            u_raw: 0.01,
+            expected_steps: 10.0,
+        };
+        let out2 =
+            chance_puct_search_v1(&st2, &finishable_task, &pessimistic_oracle, &cfg, 0.0, 99)
+                .expect("search must return");
+        assert!(
+            out2.best_action.is_progress_action(),
+            "with horizon_rem=1 and 1-step finish available, must pick a progress action, got {:?}",
+            out2.best_action
+        );
+        assert!(
+            out2.v_mix > 0.50,
+            "1-step finish within horizon_rem=1 must achieve high v_mix, got {}",
+            out2.v_mix
+        );
+
+        // Verify 0-step specialist action followed by 1 advancing step still succeeds within
+        // horizon_limit=Some(1) (i.e. horizon counts adv_steps, not total_steps!).
+        let spec_task = make_unit_task(300, 0, 60, 300, Some(1), true, 0);
+        let case = ValOodCase {
+            case_index: 0,
+            bucket: crate::val_ood_v1::ValOodBucket::FragileDurability,
+            index_in_bucket: 0,
+            pair_id: None,
+            episode_seed: 12345,
+            task: spec_task,
+        };
+        // Custom oracle that strongly prefers HeartAndSoul (0-step) on step 1, then BasicSynthesis
+        struct ZeroStepThenFinishOracle;
+        impl PolicyValueOracle for ZeroStepThenFinishOracle {
+            fn encode_features_128(
+                &self,
+                state: &ExpertState,
+                _spec: &ExpertRecipeSpec,
+                _quality_tiers: [u32; 3],
+                _weights: UtilityWeights,
+                _step_cost_u: f32,
+                _horizon_rem: Option<u16>,
+                _mechanics: &MechanicTags,
+            ) -> [f32; FEAT_DIM] {
+                let mut f = [0.0f32; FEAT_DIM];
+                f[0] = if state.buffs.heart_and_soul_available {
+                    1.0
+                } else {
+                    0.0
+                };
+                f
+            }
+            fn evaluate_features(&self, f: &[f32; FEAT_DIM]) -> OracleOutput {
+                let mut logits = [-10.0f32; ACT_DIM];
+                if f[0] > 0.5 {
+                    logits[action_index(ExpertAction::HeartAndSoul)] = 10.0;
+                } else {
+                    logits[action_index(ExpertAction::BasicSynthesis)] = 10.0;
+                }
+                OracleOutput {
+                    policy_logits: logits,
+                    u_raw: 0.5,
+                    p_comp: 0.5,
+                    p_full: 0.5,
+                    expected_steps: 1.0,
+                }
+            }
+        }
+        let ep_out = eval_single_val_ood_case(&case, &ZeroStepThenFinishOracle, 0);
+        assert!(
+            ep_out.completed,
+            "HeartAndSoul (0-step) + BasicSynthesis (1 adv_step) must complete within horizon_limit=1"
+        );
+        assert_eq!(ep_out.steps, 2);
+        assert_eq!(ep_out.adv_steps, 1);
+    }
+
+    #[test]
+    fn encode_features_128_exposes_horizon_observability() {
+        let (oracle, _) = ExpvV5Oracle::load_or_cold_start(None, 32, 1, 55).unwrap();
+        let task = make_unit_task(5000, 10000, 60, 300, Some(12), false, 0);
+        let st = ExpertState::initial(&task.spec);
+
+        let f_unlim = oracle.encode_features_128(
+            &st,
+            &task.spec,
+            task.quality_tiers,
+            task.utility_weights,
+            task.step_cost_u,
+            None,
+            &task.mechanics,
+        );
+        let f_lim = oracle.encode_features_128(
+            &st,
+            &task.spec,
+            task.quality_tiers,
+            task.utility_weights,
+            task.step_cost_u,
+            Some(12),
+            &task.mechanics,
+        );
+        // [0..64] EXPV v5 features stay identical
+        assert_eq!(&f_unlim[..FEATURE_DIM_V5], &f_lim[..FEATURE_DIM_V5]);
+        // M2 Group 8 (f[91..93]) and Group 12 (f[126]) expose horizon observability
+        assert_eq!(f_unlim[91], 0.0);
+        assert_eq!(f_unlim[92], 1.0);
+        assert_eq!(f_unlim[126], 0.0);
+        assert_eq!(f_lim[91], 1.0);
+        assert!((f_lim[92] - 12.0 / MAX_EPISODE_STEPS as f32).abs() < 1e-6);
+        assert_eq!(f_lim[126], 1.0);
     }
 
     #[test]

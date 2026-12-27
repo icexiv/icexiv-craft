@@ -491,7 +491,7 @@ impl MlpPolicyValueEvaluator {
     ) -> ([f32; RL_NUM_ACTIONS], [f32; 3]) {
         let m = self.model.as_icxv();
         let root_ctx = m.prepare_root_from_features(features);
-        let out = m.infer(&root_ctx, features, mask);
+        let out = m.infer_for_search(&root_ctx, features, mask);
         let mut probs = [0.0f32; RL_NUM_ACTIONS];
         for i in 0..RL_NUM_ACTIONS {
             let lp = out.policy_log_probs[i];
@@ -511,7 +511,7 @@ impl MlpPolicyValueEvaluator {
     ) -> ([f32; RL_NUM_ACTIONS], ValuePrediction) {
         let m = self.model.as_icxv();
         let root_ctx = m.prepare_root_from_features(features);
-        let out = m.infer(&root_ctx, features, mask);
+        let out = m.infer_for_search(&root_ctx, features, mask);
         let mut probs = [0.0f32; RL_NUM_ACTIONS];
         for i in 0..RL_NUM_ACTIONS {
             let lp = out.policy_log_probs[i];

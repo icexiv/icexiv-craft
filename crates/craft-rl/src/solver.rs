@@ -3847,7 +3847,7 @@ impl RlStaticEvalContext {
             .map(|lim| lim.saturating_sub(state.step.saturating_sub(1)));
         let features =
             feat_ctx.encode(CraftStateExtView::from_state(state).with_horizon(horizon_rem));
-        let out = icxv.infer(root_ctx, &features, mask);
+        let out = icxv.infer_for_search(root_ctx, &features, mask);
         let (probs, log_probs) = if (prior_temp - 1.0).abs() > 1e-4 && prior_temp > 0.05 {
             let inv_t = 1.0 / prior_temp;
             let mut scaled = [f32::NEG_INFINITY; RL_NUM_ACTIONS];

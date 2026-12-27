@@ -624,12 +624,12 @@ mod tests {
             true,
             Some(ModelInfo {
                 engine: "RL-PUCT".to_string(),
-                format_version: 5,
-                feature_dim: 64,
-                num_actions: 35,
-                hidden_dim: 128,
+                format_version: 1,
+                feature_dim: 128,
+                num_actions: 38,
+                hidden_dim: 192,
                 num_res_blocks: 3,
-                file_name: "craft-rl-v1.bin".to_string(),
+                file_name: "craft-rl-v1.icxv".to_string(),
             }),
         );
         server.update_bindings(BindingsSnapshot {
@@ -669,7 +669,7 @@ mod tests {
                 .model_info
                 .as_ref()
                 .map(|m| (m.format_version, m.feature_dim)),
-            Some((5, 64))
+            Some((1, 128))
         );
 
         let (st, body) = http_get_raw(addr, "/v1/bindings", Some("http://localhost:3000"))

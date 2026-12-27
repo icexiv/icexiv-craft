@@ -235,7 +235,7 @@ SUBCOMMANDS:
 
 fn format_version_banner(identity: &BuildIdentity) -> String {
     let mut out = format!(
-        "icexiv-craft-helper {} ({} / {})\nUI shell: egui (eframe)\nEXPV max ABI: v{}\nUpdate endpoint: {}",
+        "icexiv-craft-helper {} ({} / {})\nUI shell: egui (eframe)\nICXV max ABI: v{}\nUpdate endpoint: {}",
         identity.display_version(),
         identity.channel.label(),
         identity.distribution.label(),
@@ -269,7 +269,7 @@ fn run_headless_self_check() -> Result<String, String> {
     let local_dev_models = mgr.discover_local_dev_models();
 
     Ok(format!(
-        "icexiv-craft-helper self-check OK\n  version: {} ({})\n  ui_shell: egui (eframe)\n  expv_max_abi: v{}\n  overlay_backend: {} (enabled={}, connected={})\n  ffxiv_config_dirs_found: {}\n  local_dev_models_found: {}\n  local_api_default_port: {} (disabled by default)",
+        "icexiv-craft-helper self-check OK\n  version: {} ({})\n  ui_shell: egui (eframe)\n  icxv_max_abi: v{}\n  overlay_backend: {} (enabled={}, connected={})\n  ffxiv_config_dirs_found: {}\n  local_dev_models_found: {}\n  local_api_default_port: {} (disabled by default)",
         identity.version,
         identity.distribution.label(),
         APP_MAX_ABI,
@@ -1136,13 +1136,175 @@ mod tests {
         );
         assert!(state.active_model.capabilities.supports_expected_steps());
 
-        // Attempting to activate ABI v99 future model must be blocked safely
-        state.update(Message::ActivateModel("craft-rl-v99-nextgen".to_string()));
-        assert_eq!(state.active_model.abi_version, 5);
+        // Attempting to activate ABI v2 future model must be blocked safely
+        state.update(Message::ActivateModel("craft-rl-v2-nextgen".to_string()));
+        assert_eq!(state.active_model.abi_version, 1);
+        assert!(
+            state
+                .model_status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("不兼容"))
+        );
 
-        // Switching to ABI v3 disables step_penalty_slider and expected_steps dynamically
-        state.update(Message::ActivateModel("craft-rl-v4-universal".to_string()));
-        assert_eq!(state.active_model.abi_version, 3);
+        // Attempting to activate a manifest model whose local file is missing/stale must fail
+        // cleanly without pretending to switch or unloading the active model
+        state.update(Message::ActivateModel("craft-rl-v1-compat".to_string()));
+        assert_eq!(state.active_model.id, "craft-rl-v1");
+        assert!(
+            state
+                .model_status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("校验失败或已过期"))
+        );
+
+        // Writing a real synthetic ICXV v1 weight file matching the compat entry enables hot-swap
+        let tmp_dir =
+            std::env::temp_dir().join(format!("icexiv-helper-hotswap-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let compat_path = tmp_dir.join("craft-rl-v1-compat.icxv");
+        let head_spec = craft_rl::HeadSpec {
+            entries: vec![
+                craft_rl::HeadSpecEntry {
+                    head_kind: craft_rl::HeadKind::URaw,
+                    offset: 0,
+                    dim: 1,
+                    transform: craft_rl::HeadTransform::Sigmoid,
+                    flags: 1,
+                    range_min: 0.0,
+                    range_max: 1.0,
+                },
+                craft_rl::HeadSpecEntry {
+                    head_kind: craft_rl::HeadKind::ESteps,
+                    offset: 1,
+                    dim: 1,
+                    transform: craft_rl::HeadTransform::Sigmoid,
+                    flags: 1,
+                    range_min: 0.0,
+                    range_max: 80.0,
+                },
+                craft_rl::HeadSpecEntry {
+                    head_kind: craft_rl::HeadKind::PComp,
+                    offset: 2,
+                    dim: 1,
+                    transform: craft_rl::HeadTransform::Sigmoid,
+                    flags: 1,
+                    range_min: 0.0,
+                    range_max: 1.0,
+                },
+                craft_rl::HeadSpecEntry {
+                    head_kind: craft_rl::HeadKind::PFull,
+                    offset: 3,
+                    dim: 1,
+                    transform: craft_rl::HeadTransform::Sigmoid,
+                    flags: 1,
+                    range_min: 0.0,
+                    range_max: 1.0,
+                },
+                craft_rl::HeadSpecEntry {
+                    head_kind: craft_rl::HeadKind::EQualityRatio,
+                    offset: 4,
+                    dim: 1,
+                    transform: craft_rl::HeadTransform::Sigmoid,
+                    flags: 1,
+                    range_min: 0.0,
+                    range_max: 1.0,
+                },
+                craft_rl::HeadSpecEntry {
+                    head_kind: craft_rl::HeadKind::PTier1,
+                    offset: 5,
+                    dim: 1,
+                    transform: craft_rl::HeadTransform::Sigmoid,
+                    flags: 1,
+                    range_min: 0.0,
+                    range_max: 1.0,
+                },
+                craft_rl::HeadSpecEntry {
+                    head_kind: craft_rl::HeadKind::PTier2,
+                    offset: 6,
+                    dim: 1,
+                    transform: craft_rl::HeadTransform::Sigmoid,
+                    flags: 1,
+                    range_min: 0.0,
+                    range_max: 1.0,
+                },
+                craft_rl::HeadSpecEntry {
+                    head_kind: craft_rl::HeadKind::PTier3,
+                    offset: 7,
+                    dim: 1,
+                    transform: craft_rl::HeadTransform::Sigmoid,
+                    flags: 1,
+                    range_min: 0.0,
+                    range_max: 1.0,
+                },
+            ],
+        };
+        let ckpt = craft_rl::IcxvCheckpoint {
+            header: craft_rl::IcxvHeader {
+                abi_version: craft_rl::ICXV_ABI_VERSION_V1,
+                header_size: craft_rl::ICXV_HEADER_SIZE as u16,
+                tlv_count: 3,
+                flags: craft_rl::ICXV_FLAG_HAS_HEAD_ACT,
+                weight_dtype: craft_rl::WeightDtype::Fp16,
+                backbone_id: craft_rl::BackboneId::PreLnSilu,
+                reserved0: 0,
+                feature_dim: craft_rl::ICXV_FEATURE_DIM_V1 as u16,
+                hidden_dim: 192,
+                ff_dim: 192,
+                num_blocks: 3,
+                num_actions: craft_rl::RL_NUM_ACTIONS as u16,
+                num_value_logits: 8,
+                reserved1: 0,
+                feature_mask_lo: craft_rl::ICXV_DEFAULT_FEATURE_MASK_LO,
+                feature_mask_hi: craft_rl::ICXV_DEFAULT_FEATURE_MASK_HI,
+                tensor_offset: 0,
+                tensor_bytes: 0,
+            },
+            action_table: craft_rl::canonical_action_table_v1(),
+            feature_schema: craft_rl::canonical_feature_schema_v1(),
+            head_spec,
+            film_spec: None,
+            metadata_json: None,
+            weights: craft_rl::IcxvWeights {
+                stem: craft_rl::LinearParams::zeros(192, craft_rl::ICXV_FEATURE_DIM_V1),
+                film: None,
+                blocks: (0..3)
+                    .map(|_| craft_rl::BlockParams::PreLnSilu {
+                        ln: craft_rl::LayerNormParams::identity(192),
+                        fc1: craft_rl::LinearParams::zeros(192, 192),
+                        fc2: craft_rl::LinearParams::zeros(192, 192),
+                    })
+                    .collect(),
+                head_ln: craft_rl::LayerNormParams::identity(192),
+                policy: craft_rl::LinearParams::zeros(craft_rl::RL_NUM_ACTIONS, 192),
+                value: craft_rl::LinearParams::zeros(8, 192),
+            },
+            fnv1a_64: 0,
+            sha256: [0u8; 32],
+        };
+        let bytes = ckpt.to_bytes().expect("serialize synthetic icxv");
+        let sha = rl_models::sha256_hex(&bytes);
+        let size = bytes.len() as u64;
+        std::fs::write(&compat_path, &bytes).expect("write synth icxv");
+        if let Some(ref mut manifest) = state.model_manifest
+            && let Some(entry) = manifest
+                .models
+                .iter_mut()
+                .find(|m| m.id == "craft-rl-v1-compat")
+        {
+            entry.sha256 = sha;
+            entry.size_bytes = size;
+            entry.fnv1a_64 = None;
+        }
+        state
+            .local_model_paths
+            .insert("craft-rl-v1-compat".to_string(), compat_path);
+
+        // Switching to the reduced-capability ICXV v1 compat entry dynamically disables
+        // step_penalty_slider and expected_steps while keeping splendorous_175 enabled
+        state.update(Message::ActivateModel("craft-rl-v1-compat".to_string()));
+        assert_eq!(state.active_model.id, "craft-rl-v1-compat");
+        assert_eq!(state.active_model.abi_version, 1);
+        assert!(state.active_model.loaded_in_memory);
         assert!(
             !state
                 .active_model
@@ -1151,6 +1313,8 @@ mod tests {
         );
         assert!(!state.active_model.capabilities.supports_expected_steps());
         assert!(state.active_model.capabilities.supports_splendorous_175());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
@@ -4802,7 +4966,7 @@ mod tests {
 
     #[test]
     fn duty_steady_hand_live_charges_debounce_gcd_freeze_and_solver_block() {
-        use craft_rl::encode_features_v5;
+        use craft_rl::{CraftStateExtView, encode_icxv_features_v1_from_spec};
         use craft_sim::{CraftCondition, CrafterProfile, DoHJob, ExpertAction};
         use ffprofile::DutyActionLayoutMode;
         use vision::{
@@ -5010,14 +5174,19 @@ mod tests {
             )
             .expect("debounce 2");
         assert_eq!(p_deb2.tracked_state.steady_hand_charges, 0);
-        let feat = encode_features_v5(
-            &p_deb2.tracked_state,
+        let feat = encode_icxv_features_v1_from_spec(
+            CraftStateExtView::from_state(&p_deb2.tracked_state),
             &p_deb2.spec,
-            p_deb2.spec.effective_quality_tiers(),
-            p_deb2.spec.effective_utility_weights(),
             0.5,
         );
-        assert_eq!(feat[61], 0.0, "RL input feature f[61] must be 0.0");
+        assert_eq!(
+            feat[54], 0.0,
+            "RL ICXV input feature f[54] (steady_hand_charges) must be 0.0"
+        );
+        assert_eq!(
+            feat[55], 0.0,
+            "RL ICXV input feature f[55] (steady_hand_available) must be 0.0"
+        );
         let solve = p_deb2.solve_output.expect("re-solved after charge sync");
         assert!(
             solve

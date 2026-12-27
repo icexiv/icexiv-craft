@@ -626,11 +626,174 @@ fn recipe_db_populates_recipe_job_level_and_roundtrips_material_miracle_charges(
         "Lv100 crafter on Lv{expected_job_lv} non-expert recipe must unlock TrainedEye"
     );
 
-    // Offline v2 snapshot decodes material_miracle_charges=0, and v3 re-encode roundtrips cleanly
-    let rec = db.recipe(38124).expect("cosmic rope 38124");
-    assert_eq!(rec.material_miracle_charges, 0);
+    // Embedded v3 snapshot decodes real non-zero material_miracle_charges on cosmic Material Miracle recipes
+    // and preserves them across v3 gzip roundtrips.
+    let mm_recipes: Vec<_> = db
+        .recipes()
+        .iter()
+        .filter(|r| r.material_miracle_charges > 0)
+        .collect();
+    assert!(
+        !mm_recipes.is_empty(),
+        "embedded v3 recipes.icexiv.gz must contain cosmic recipes with material_miracle_charges > 0"
+    );
+    let sample_mm = mm_recipes[0];
+    let mm_spec = recipe_spec_from_id(sample_mm.id, &profile).expect("build mm spec");
+    assert_eq!(
+        mm_spec.material_miracle_charges,
+        sample_mm.material_miracle_charges
+    );
     let gz_v3 = db.to_gzip_bytes().expect("encode v3 gzip");
     let decoded = RecipeDatabase::from_gzip_bytes(&gz_v3).expect("decode v3 gzip");
-    assert_eq!(decoded.recipe(38124).unwrap().material_miracle_charges, 0);
+    assert_eq!(
+        decoded
+            .recipe(sample_mm.id)
+            .unwrap()
+            .material_miracle_charges,
+        sample_mm.material_miracle_charges
+    );
     assert_eq!(decoded.recipe_job_level(38251), Some(100));
+}
+
+#[test]
+fn tracker_syncs_material_miracle_and_final_appraisal_without_misattributing_careful_observation() {
+    use craft_sim::{ClosedInferMode, CraftSessionOutcome, infer_closed_session_outcome_with_mode};
+    use vision::ObservedCraftingBuffs;
+
+    let profile = CrafterProfile {
+        level: 100,
+        craftsmanship: 5600,
+        control: 5500,
+        cp: 700,
+        manipulation: true,
+        heart_and_soul: true,
+        quick_innovation: true,
+        food: None,
+        potion: None,
+        splendorous_good_bonus: false,
+    };
+    let mut spec = craft_sim::damaged_waterway_component_preset(&profile);
+    spec.material_miracle_charges = 2;
+
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+    // Step 1 initial observation
+    assert!(tracker.ingest_observation(&SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(
+            spec.max_durability as u32,
+            spec.max_durability as u32
+        )),
+        progress: Some(ValuePair::new(0, spec.max_progress)),
+        quality: Some(ValuePair::new(0, spec.max_quality)),
+        cp: Some(ValuePair::new(700, 700)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+        confidence: 0.95,
+    }));
+    assert_eq!(tracker.state().material_miracle_charges, 2);
+    assert_eq!(tracker.state().buffs.careful_observation_charges, 3);
+
+    // Same-step activation of MaterialMiracle changes orb to Sturdy:
+    // MUST attribute to MaterialMiracle (charges 2->1, left=45, sturdy_streak=0) and NOT CarefulObservation!
+    let mut mm_buffs = ObservedCraftingBuffs::confirmed_empty();
+    mm_buffs.material_miracle = 45;
+    mm_buffs.confidence = 0.95;
+    assert!(tracker.ingest_observation(&SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(
+            spec.max_durability as u32,
+            spec.max_durability as u32
+        )),
+        progress: Some(ValuePair::new(0, spec.max_progress)),
+        quality: Some(ValuePair::new(0, spec.max_quality)),
+        cp: Some(ValuePair::new(700, 700)),
+        condition: Some(CraftCondition::Sturdy),
+        crafter_level: Some(100),
+        observed_buffs: Some(mm_buffs),
+        confidence: 0.95,
+    }));
+    assert_eq!(tracker.state().material_miracle_left, 45);
+    assert_eq!(tracker.state().material_miracle_charges, 1);
+    assert_eq!(tracker.state().sturdy_streak, 0);
+    assert_eq!(
+        tracker.state().buffs.careful_observation_charges,
+        3,
+        "MaterialMiracle orb refresh must NOT consume CarefulObservation charges"
+    );
+    assert_eq!(
+        tracker.history().last().map(|h| h.action),
+        Some(ExpertAction::MaterialMiracle)
+    );
+
+    // Same-step FinalAppraisal activation (1 CP)
+    let mut fa_buffs = ObservedCraftingBuffs::confirmed_empty();
+    fa_buffs.material_miracle = 43;
+    fa_buffs.final_appraisal = 5;
+    fa_buffs.confidence = 0.95;
+    assert!(tracker.ingest_observation(&SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(
+            spec.max_durability as u32,
+            spec.max_durability as u32
+        )),
+        progress: Some(ValuePair::new(0, spec.max_progress)),
+        quality: Some(ValuePair::new(0, spec.max_quality)),
+        cp: Some(ValuePair::new(699, 700)),
+        condition: Some(CraftCondition::Sturdy),
+        crafter_level: Some(100),
+        observed_buffs: Some(fa_buffs),
+        confidence: 0.95,
+    }));
+    assert_eq!(tracker.state().buffs.final_appraisal, 5);
+    assert_eq!(
+        tracker.history().last().map(|h| h.action),
+        Some(ExpertAction::FinalAppraisal)
+    );
+
+    // Closed-session inference with FinalAppraisal active + lethal 10 dur on Normal orb must NOT report Completed
+    let mut lethal_fa_state = *tracker.state();
+    lethal_fa_state.step = 15;
+    lethal_fa_state.condition = CraftCondition::Normal;
+    lethal_fa_state.progress = spec.max_progress.saturating_sub(100);
+    lethal_fa_state.durability = 10;
+    lethal_fa_state.buffs.final_appraisal = 3;
+    let (outcome, _) = infer_closed_session_outcome_with_mode(
+        &lethal_fa_state,
+        &spec,
+        Some(ExpertAction::BasicSynthesis),
+        ClosedInferMode::ImmediateWithCastingSignal,
+    );
+    assert_eq!(
+        outcome,
+        CraftSessionOutcome::Failed,
+        "FinalAppraisal + lethal durability must infer Failed, not Completed"
+    );
+
+    // Mid-craft attach with obs.step == None but progress > 0 must set step >= 2 to prevent step-1 openers
+    let mut non_expert_spec = spec;
+    non_expert_spec.is_expert = false;
+    non_expert_spec.recipe_job_level = 80;
+    let mut mid_tracker = ExpertStateTracker::new(non_expert_spec.clone());
+    assert!(mid_tracker.ingest_observation(&SynthesisObservation {
+        window_open: true,
+        step: None,
+        durability: Some(ValuePair::new(40, non_expert_spec.max_durability as u32)),
+        progress: Some(ValuePair::new(1500, non_expert_spec.max_progress)),
+        quality: Some(ValuePair::new(3000, non_expert_spec.max_quality)),
+        cp: Some(ValuePair::new(450, 700)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: None,
+        confidence: 0.9,
+    }));
+    assert!(mid_tracker.state().step >= 2);
+    assert!(!ExpertSim::is_legal(
+        mid_tracker.state(),
+        &non_expert_spec,
+        ExpertAction::TrainedEye
+    ));
 }

@@ -272,6 +272,8 @@ struct SettledCraftAnchor {
     condition: Option<CraftCondition>,
     heart_and_soul_active: bool,
     innovation: u8,
+    final_appraisal: u8,
+    material_miracle_left: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,6 +285,10 @@ struct SolveConfigSignature {
     base_progress: u32,
     base_quality: u32,
     recipe_level: u16,
+    job_level: u8,
+    recipe_job_level: u8,
+    stellar_steady_hand_charges: u8,
+    material_miracle_charges: u8,
     is_expert: bool,
     specialist: bool,
     splendorous_good_bonus: bool,
@@ -351,7 +357,8 @@ impl LiveCopilotPipeline {
         self.last_duty_action_mode
     }
 
-    /// 预判当前帧对应配方是否具备宇宙稳手充能上限（供后台帧循环在 `ingest` 前按需执行 `<0.2ms` 充能识别）。
+    /// 预判当前帧对应配方是否具备任务指令 1（宇宙稳手 / 奇迹之材，互斥）充能上限，
+    /// 供后台帧循环在 `ingest` 前按需执行 `<0.2ms` `_ActionContents` 充能识别。
     pub fn expected_steady_hand_max_charges(
         &self,
         obs: &SynthesisObservation,
@@ -359,7 +366,9 @@ impl LiveCopilotPipeline {
         layout_kind: SynthesisLayoutKind,
     ) -> u8 {
         if let Some(ref pinned) = cfg.pinned_spec {
-            return pinned.stellar_steady_hand_charges;
+            return pinned
+                .stellar_steady_hand_charges
+                .max(pinned.material_miracle_charges);
         }
         if let (Some(p), Some(q), Some(d)) = (obs.progress, obs.quality, obs.durability)
             && p.max > 0
@@ -374,11 +383,18 @@ impl LiveCopilotPipeline {
                 true,
                 layout_kind.as_collectable_hint(),
             )
-            && spec.stellar_steady_hand_charges > 0
         {
-            return spec.stellar_steady_hand_charges;
+            let max_c = spec
+                .stellar_steady_hand_charges
+                .max(spec.material_miracle_charges);
+            if max_c > 0 {
+                return max_c;
+            }
         }
-        self.tracker.spec().stellar_steady_hand_charges
+        self.tracker
+            .spec()
+            .stellar_steady_hand_charges
+            .max(self.tracker.spec().material_miracle_charges)
     }
 
     #[allow(dead_code)]
@@ -681,8 +697,10 @@ impl LiveCopilotPipeline {
                 && self.tracker.spec().base_quality == pinned.base_quality
                 && self.tracker.spec().specialist == pinned.specialist
                 && self.tracker.spec().splendorous_good_bonus == pinned.splendorous_good_bonus
+                && self.tracker.spec().recipe_job_level == pinned.recipe_job_level
                 && self.tracker.spec().stellar_steady_hand_charges
-                    == pinned.stellar_steady_hand_charges;
+                    == pinned.stellar_steady_hand_charges
+                && self.tracker.spec().material_miracle_charges == pinned.material_miracle_charges;
             if !same_pinned {
                 let mut spec = pinned.clone();
                 if let Some(cp) = obs.cp {
@@ -815,6 +833,8 @@ impl LiveCopilotPipeline {
                             if b.is_high_confidence() {
                                 b.heart_and_soul_active != anchor.heart_and_soul_active
                                     || b.innovation > anchor.innovation
+                                    || b.final_appraisal > anchor.final_appraisal
+                                    || b.material_miracle > anchor.material_miracle_left
                             } else {
                                 let slot_inno = b
                                     .slots
@@ -828,8 +848,23 @@ impl LiveCopilotPipeline {
                                 let slot_hs = b.slots.iter().any(|s| {
                                     s.kind == CraftingBuffKind::HeartAndSoul && s.name_score >= 0.55
                                 });
+                                let slot_fa = b
+                                    .slots
+                                    .iter()
+                                    .find(|s| {
+                                        s.kind == CraftingBuffKind::FinalAppraisal
+                                            && s.name_score >= 0.55
+                                    })
+                                    .and_then(|s| s.value)
+                                    .unwrap_or(0);
+                                let slot_mm = b.slots.iter().any(|s| {
+                                    s.kind == CraftingBuffKind::MaterialMiracle
+                                        && s.name_score >= 0.55
+                                });
                                 slot_inno > anchor.innovation
                                     || (slot_hs && !anchor.heart_and_soul_active)
+                                    || slot_fa > anchor.final_appraisal
+                                    || (slot_mm && anchor.material_miracle_left == 0)
                             }
                         });
                         let cond_changed = obs.condition.is_some()
@@ -943,18 +978,21 @@ impl LiveCopilotPipeline {
             .as_ref()
             .is_none_or(|b| !b.is_high_confidence())
             && buff_panel_empty == Some(true)
-            && !self.tracker.state().buffs.active_capsules().is_empty()
+            && !self.tracker.state().active_buff_capsules().is_empty()
         {
             self.tracker.notify_buff_panel_empty();
             state_changed = true;
         }
 
-        // 4b. `_ActionContents` 宇宙稳手剩余次数 2 帧防抖同步（GCD 压暗期间严格冻结，防误清零）
+        // 4b. `_ActionContents` 任务指令 1（宇宙稳手 / 奇迹之材，互斥）剩余次数 2 帧防抖同步
+        //     （GCD 压暗期间严格冻结，防误清零）
         let is_terminal_state = self.tracker.state().is_terminal(self.tracker.spec());
         let gcd_dimmed = hotbar_gcd.is_some_and(|g| g.gcd_active);
         if let Some(d_obs) = duty_steady_hand {
             self.last_duty_action_mode = d_obs.layout_mode;
-            let recipe_max = self.tracker.spec().stellar_steady_hand_charges;
+            let ssh_max = self.tracker.spec().stellar_steady_hand_charges;
+            let mm_max = self.tracker.spec().material_miracle_charges;
+            let recipe_max = ssh_max.max(mm_max);
             if gcd_dimmed || is_terminal_state || recipe_max == 0 {
                 self.duty_steady_hand_pending = None;
             } else if let Some(raw_c) = d_obs.observed_charges {
@@ -964,10 +1002,16 @@ impl LiveCopilotPipeline {
                     _ => 1,
                 };
                 self.duty_steady_hand_pending = Some((obs_c, count));
-                if count >= 2 && self.tracker.state().steady_hand_charges != obs_c {
-                    self.tracker.set_steady_hand_charges(obs_c);
-                    self.reset_solver_search_cache();
-                    state_changed = true;
+                if count >= 2 {
+                    if ssh_max > 0 && self.tracker.state().steady_hand_charges != obs_c {
+                        self.tracker.set_steady_hand_charges(obs_c);
+                        self.reset_solver_search_cache();
+                        state_changed = true;
+                    } else if mm_max > 0 && self.tracker.state().material_miracle_charges != obs_c {
+                        self.tracker.set_material_miracle_charges(obs_c);
+                        self.reset_solver_search_cache();
+                        state_changed = true;
+                    }
                 }
             } else {
                 self.duty_steady_hand_pending = None;
@@ -1005,6 +1049,10 @@ impl LiveCopilotPipeline {
             base_progress: cur_spec.base_progress,
             base_quality: cur_spec.base_quality,
             recipe_level: cur_spec.recipe_level,
+            job_level: cur_spec.job_level,
+            recipe_job_level: cur_spec.recipe_job_level,
+            stellar_steady_hand_charges: cur_spec.stellar_steady_hand_charges,
+            material_miracle_charges: cur_spec.material_miracle_charges,
             is_expert: cur_spec.is_expert,
             specialist: cur_spec.specialist,
             splendorous_good_bonus: cur_spec.splendorous_good_bonus,
@@ -1089,18 +1137,32 @@ impl LiveCopilotPipeline {
         {
             let st = self.tracker.state();
             let settled_cp = obs.cp.map(|c| c.current).unwrap_or(u32::from(st.cp));
-            let (hs_active, inno) = obs
+            let (hs_active, inno, fa, mm_left) = obs
                 .observed_buffs
                 .as_ref()
                 .filter(|b| b.is_high_confidence())
-                .map(|b| (b.heart_and_soul_active, b.innovation))
-                .unwrap_or((st.buffs.heart_and_soul_active, st.buffs.innovation));
+                .map(|b| {
+                    (
+                        b.heart_and_soul_active,
+                        b.innovation,
+                        b.final_appraisal,
+                        b.material_miracle,
+                    )
+                })
+                .unwrap_or((
+                    st.buffs.heart_and_soul_active,
+                    st.buffs.innovation,
+                    st.buffs.final_appraisal,
+                    st.material_miracle_left,
+                ));
             self.settled_anchor = Some(SettledCraftAnchor {
                 step: st.step,
                 cp: settled_cp,
                 condition: obs.condition.or(Some(st.condition)),
                 heart_and_soul_active: hs_active,
                 innovation: inno,
+                final_appraisal: fa,
+                material_miracle_left: mm_left,
             });
         }
 
@@ -1823,7 +1885,9 @@ fn run_worker_loop(
                 payload.character_panel_open = character_panel_open;
                 if payload.duty_steady_hand.is_none()
                     && (payload.spec.stellar_steady_hand_charges > 0
-                        || payload.tracked_state.steady_hand_charges > 0)
+                        || payload.tracked_state.steady_hand_charges > 0
+                        || payload.spec.material_miracle_charges > 0
+                        || payload.tracked_state.material_miracle_charges > 0)
                 {
                     let duty_proj = AddonGeometryProjector::new(
                         &snap.addon,

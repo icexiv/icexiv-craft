@@ -44,6 +44,7 @@ pub fn encode_active_buffs_mask(buffs: &ExpertBuffs, steady_hand_left: u8) -> u6
         mask |= 1u64 << 29;
     }
     mask |= u64::from(steady_hand_left.min(7)) << 38;
+    mask |= u64::from(buffs.final_appraisal.min(7)) << 41;
     mask
 }
 

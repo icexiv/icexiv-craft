@@ -495,7 +495,21 @@ impl SkillDispatchTable {
                 continue;
             };
 
-            if let Some((_, existing)) = best.iter_mut().find(|(a, _)| *a == action)
+            let is_duty_action_1 =
+                slot.cmd_type == ffprofile::HotbarCommandType::GeneralAction && slot.cmd_id == 26;
+            if is_duty_action_1 {
+                // 宇宙探索任务指令 1（GeneralAction 26）在稳手与奇迹之材配方间互斥共用同一槽位
+                for target in [
+                    ExpertAction::StellarSteadyHand,
+                    ExpertAction::MaterialMiracle,
+                ] {
+                    if let Some((_, existing)) = best.iter_mut().find(|(a, _)| *a == target)
+                        && candidate.priority_rank() > existing.priority_rank()
+                    {
+                        *existing = candidate.clone();
+                    }
+                }
+            } else if let Some((_, existing)) = best.iter_mut().find(|(a, _)| *a == action)
                 && candidate.priority_rank() > existing.priority_rank()
             {
                 *existing = candidate;
@@ -518,32 +532,36 @@ impl SkillDispatchTable {
             *daring = hasty_dispatch;
         }
 
-        // 宇宙稳手（StellarSteadyHand）派发优先级：
-        // 1. 常规热键栏已放 `Action 46843` / `GeneralAction 26` 且绑定了快捷键（保持原状）；
+        // 宇宙探索任务指令 1（StellarSteadyHand / MaterialMiracle，同任务互斥）派发优先级：
+        // 1. 常规热键栏已放对应 Action（46843 / 41269）或 `GeneralAction 26` 且绑定了快捷键（保持原状）；
         // 2. `_ActionContents` 任务指令 1（双槽左格 / 单槽居中格）：
         //    - 已绑 `HOTBAR_CONTENTS_ACT_L` -> `Keybind { bar: 255, slot: 0, projected_rect }`；
         //    - 未绑快捷键但 `_ActionContents` 可投影 -> `HotbarClick { bar: 255, slot: 0, projected_rect }`
         //      （绝不误报「未在快捷栏」，且 Overlay 精准高亮按钮）；
-        // 3. 常规热键栏未绑快捷键的 `46843` / `GeneralAction 26` -> `HotbarClick`（若 `_ActionContents` 不可用）。
-        if let Some((_, steady)) = best
-            .iter_mut()
-            .find(|(a, _)| *a == ExpertAction::StellarSteadyHand)
-            && !steady.is_keybind()
-        {
-            let duty_rect = projector.project_duty_action_slot(duty_mode, 0);
-            if let Some(shortcut) = duty_action_1_shortcut(&snapshot.keybind) {
-                *steady = ActionDispatch::Keybind {
-                    shortcut,
-                    bar: 255,
-                    slot: 0,
-                    projected_rect: duty_rect,
-                };
-            } else if let Some(projected_rect) = duty_rect {
-                *steady = ActionDispatch::HotbarClick {
-                    bar: 255,
-                    slot: 0,
-                    projected_rect,
-                };
+        // 3. 常规热键栏未绑快捷键的对应槽位 -> `HotbarClick`（若 `_ActionContents` 不可用）。
+        let duty_rect = projector.project_duty_action_slot(duty_mode, 0);
+        let duty_shortcut = duty_action_1_shortcut(&snapshot.keybind);
+        for target in [
+            ExpertAction::StellarSteadyHand,
+            ExpertAction::MaterialMiracle,
+        ] {
+            if let Some((_, entry)) = best.iter_mut().find(|(a, _)| *a == target)
+                && !entry.is_keybind()
+            {
+                if let Some(ref shortcut) = duty_shortcut {
+                    *entry = ActionDispatch::Keybind {
+                        shortcut: *shortcut,
+                        bar: 255,
+                        slot: 0,
+                        projected_rect: duty_rect,
+                    };
+                } else if let Some(projected_rect) = duty_rect {
+                    *entry = ActionDispatch::HotbarClick {
+                        bar: 255,
+                        slot: 0,
+                        projected_rect,
+                    };
+                }
             }
         }
 

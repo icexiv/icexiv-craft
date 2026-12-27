@@ -980,7 +980,7 @@ pub struct ExpertHudSnapshot {
     pub engine_badge: Option<String>,
     /// 本次求解策略倾向简标（如 `自动·提速` / `自动·求稳` / `手动·省步`）
     pub stance_badge: Option<String>,
-    /// 预计剩余推进步数（`EXPV v5` 四头或确定性斩杀/终局树样本）
+    /// 预计剩余推进步数（`ICXV v1` 价值头或确定性斩杀/终局树样本）
     pub expected_remaining_steps: Option<f32>,
     pub win_prob: Option<f32>,
     pub in_deterministic_kill_zone: bool,

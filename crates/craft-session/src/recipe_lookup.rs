@@ -694,7 +694,7 @@ pub fn identify_recipe_from_limits_with_layout(
         conditions: resolve_condition_weights(estimated_rlvl, crafter_level, is_expert, None),
         recipe_id: None,
         target_quality: None,
-        recipe_job_level: rlvl.job_level,
+        recipe_job_level: 0,
         stellar_steady_hand_charges: 0,
         material_miracle_charges: 0,
         match_source: RecipeMatchSource::AutoFallbackEstimated { estimated_rlvl },

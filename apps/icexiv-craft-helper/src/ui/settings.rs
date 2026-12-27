@@ -1043,7 +1043,7 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
         if let Some(ref manifest) = state.model_manifest {
             ui.add_space(8.0);
             let download_busy = state.model_download.is_some();
-            let mut sorted: Vec<&ModelEntry> = manifest.models_by_released_at_desc();
+            let mut sorted: Vec<&ModelEntry> = manifest.models_by_version_desc();
             sorted.sort_by_key(|e| {
                 let compat_rank = if e.compatibility().is_compatible() {
                     0u8
@@ -1067,7 +1067,7 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                 let compat = entry.compatibility();
                 let is_local = state.local_model_paths.contains_key(&entry.id);
                 let tech_tip = format!(
-                    "ID: {} · ABI v{} · {}d/{}a/{}h · H={} · {}×ResBlock",
+                    "ID: {} · ICXV v{} · {}d/{}a/{}v · H={} · {}×Block",
                     entry.id,
                     entry.abi_version,
                     entry.arch.feature_dim,
@@ -1127,14 +1127,17 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                                     .wrap_mode(egui::TextWrapMode::Extend),
                                 )
                                 .on_hover_text(&tech_tip);
+                                let size_kb = entry.size_bytes as f64 / 1024.0;
+                                let size_label = if size_kb >= 1024.0 {
+                                    format!("{:.2} MB", size_kb / 1024.0)
+                                } else {
+                                    format!("{size_kb:.0} KB")
+                                };
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "{:.0} KB",
-                                        entry.size_bytes as f64 / 1024.0
-                                    ))
-                                    .size(11.0)
-                                    .monospace()
-                                    .color(p.text_muted),
+                                    egui::RichText::new(size_label)
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(p.text_muted),
                                 );
                                 if entry.id == manifest.default_model_id && !entry.deprecated {
                                     pill_badge(ui, "推荐", p.accent_text, p.accent_soft);
@@ -1173,7 +1176,9 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut import_path)
                     .desired_width(edit_w)
-                    .hint_text(egui::RichText::new("选择本地模型文件 (.bin)…").color(p.text_muted)),
+                    .hint_text(
+                        egui::RichText::new("选择本地模型文件 (.icxv)…").color(p.text_muted),
+                    ),
             );
             if resp.changed() {
                 actions.push(Message::SetLocalImportPath(import_path));

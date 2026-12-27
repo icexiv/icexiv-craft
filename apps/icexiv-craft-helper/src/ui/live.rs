@@ -673,6 +673,7 @@ fn craft_status_left_card(
                     .active_model
                     .capabilities
                     .supports_cosmic_steady_hand();
+            let has_material_miracle = state.live.material_miracle_charges > 0;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
                 if has_cosmic_sh {
@@ -683,10 +684,18 @@ fn craft_status_left_card(
                         p.accent_soft,
                     );
                 }
+                if has_material_miracle {
+                    pill_badge(
+                        ui,
+                        &format!("奇迹之材 {}次", state.live.material_miracle_charges),
+                        p.accent_text,
+                        p.accent_soft,
+                    );
+                }
                 for buff in &state.live.active_buffs {
                     pill_badge(ui, buff, p.quality, p.quality_soft);
                 }
-                if !has_cosmic_sh && state.live.active_buffs.is_empty() {
+                if !has_cosmic_sh && !has_material_miracle && state.live.active_buffs.is_empty() {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new("无活跃增益")

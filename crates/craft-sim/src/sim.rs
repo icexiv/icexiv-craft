@@ -273,7 +273,7 @@ impl ExpertAction {
             Self::StellarSteadyHand => "宇宙稳手",
             Self::FinalAppraisal => "最终确认",
             Self::TrainedEye => "工匠的神速技巧",
-            Self::MaterialMiracle => "材料奇迹",
+            Self::MaterialMiracle => "奇迹之材",
         }
     }
 
@@ -2173,7 +2173,14 @@ impl ExpertSim {
                 && spec.conditions.tracks_sturdy_streak()
                 && next_condition == CraftCondition::Sturdy
             {
-                state.sturdy_streak.saturating_add(1).min(12)
+                if state.condition == CraftCondition::Sturdy && state.sturdy_streak == 0 {
+                    // Mid-craft attach on Sturdy has unknown prior streak (0 -> stationary belief);
+                    // observing a consecutive Sturdy next step transitions to streak=2 (not 1)
+                    // to avoid inverting the Robust HMM posterior upward.
+                    2
+                } else {
+                    state.sturdy_streak.saturating_add(1).min(12)
+                }
             } else {
                 0
             };
@@ -2296,7 +2303,8 @@ pub fn infer_closed_session_outcome_with_mode(
 
     let rem_prog = spec.max_progress.saturating_sub(state.progress);
     let can_finish_with = |act: ExpertAction| -> bool {
-        ExpertSim::is_legal(state, spec, act)
+        state.buffs.final_appraisal == 0
+            && ExpertSim::is_legal(state, spec, act)
             && ExpertSim::progress_gain(state, spec, act) >= rem_prog
             && ExpertSim::progress_gain(state, spec, act) > 0
     };
@@ -2318,23 +2326,28 @@ pub fn infer_closed_session_outcome_with_mode(
 
     match mode {
         ClosedInferMode::ImmediateWithCastingSignal => {
-            let chosen_finisher = last_top1.filter(|&a| can_finish_with(a)).or_else(|| {
-                let mut best: Option<(u8, u32, ExpertAction)> = None;
-                for &act in ExpertAction::ALL {
-                    if !ExpertSim::is_legal(state, spec, act) {
-                        continue;
-                    }
-                    let gain = ExpertSim::progress_gain(state, spec, act);
-                    if gain >= rem_prog && gain > 0 {
-                        let rate = ExpertSim::success_rate(state, act);
-                        let cand = (rate, gain, act);
-                        if best.is_none_or(|b| cand.0 > b.0 || (cand.0 == b.0 && cand.1 > b.1)) {
-                            best = Some(cand);
+            let chosen_finisher = if state.buffs.final_appraisal > 0 {
+                None
+            } else {
+                last_top1.filter(|&a| can_finish_with(a)).or_else(|| {
+                    let mut best: Option<(u8, u32, ExpertAction)> = None;
+                    for &act in ExpertAction::ALL {
+                        if !ExpertSim::is_legal(state, spec, act) {
+                            continue;
+                        }
+                        let gain = ExpertSim::progress_gain(state, spec, act);
+                        if gain >= rem_prog && gain > 0 {
+                            let rate = ExpertSim::success_rate(state, act);
+                            let cand = (rate, gain, act);
+                            if best.is_none_or(|b| cand.0 > b.0 || (cand.0 == b.0 && cand.1 > b.1))
+                            {
+                                best = Some(cand);
+                            }
                         }
                     }
-                }
-                best.map(|(_, _, a)| a)
-            });
+                    best.map(|(_, _, a)| a)
+                })
+            };
 
             if let Some(fin_act) = chosen_finisher {
                 return (
@@ -2362,7 +2375,11 @@ pub fn infer_closed_session_outcome_with_mode(
             // 2) 若无 Top-1 推荐（如未求解场景），则要求进展已过半（排除开局早期中止）
             //    且存在 100% 成功率合法作业技可一击推满剩余进展 → 判 Completed；
             // 3) 若 Top-1 推荐非完工技（如仍在做品质/Buff），则尊重玩家真实中止意图判 Aborted。
-            if state.step >= 2 && state.progress > 0 && rem_prog > 0 {
+            if state.buffs.final_appraisal == 0
+                && state.step >= 2
+                && state.progress > 0
+                && rem_prog > 0
+            {
                 let chosen = if let Some(top1) = last_top1 {
                     can_finish_with(top1).then_some(top1)
                 } else if state.progress.saturating_mul(2) >= spec.max_progress {

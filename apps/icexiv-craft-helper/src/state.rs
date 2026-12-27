@@ -289,6 +289,8 @@ pub struct LiveCraftView {
     pub recipe_category: RecipeCategory,
     pub cosmic_steady_hand_charges: u8,
     pub cosmic_steady_hand_max_charges: u8,
+    pub material_miracle_charges: u8,
+    pub material_miracle_max_charges: u8,
     pub duty_action_layout_mode: DutyActionLayoutMode,
     pub step: u16,
     pub condition: CraftCondition,
@@ -344,6 +346,8 @@ impl LiveCraftView {
             recipe_category: RecipeCategory::NormalHq,
             cosmic_steady_hand_charges: 0,
             cosmic_steady_hand_max_charges: 0,
+            material_miracle_charges: 0,
+            material_miracle_max_charges: 0,
             duty_action_layout_mode: DutyActionLayoutMode::Dual,
             step: 0,
             condition: CraftCondition::Normal,
@@ -452,7 +456,7 @@ impl ActiveModelInfo {
             version: "builtin".to_string(),
             abi_version: 0,
             feature_dim: 0,
-            action_dim: 35,
+            action_dim: 38,
             value_heads: 0,
             hidden_dim: 0,
             num_res_blocks: 0,
@@ -462,7 +466,7 @@ impl ActiveModelInfo {
             sha256_short: String::new(),
             loaded_in_memory: false,
             path: None,
-            capabilities: ModelCapabilities::from_abi_version(1),
+            capabilities: ModelCapabilities::from_icxv_abi_version(1),
         }
     }
 
@@ -488,15 +492,20 @@ impl ActiveModelInfo {
         if !self.loaded_in_memory || self.abi_version == 0 {
             "内置启发式求解器（未加载神经网络权重）".to_string()
         } else {
+            let size_label = if self.size_bytes >= 1024 * 1024 {
+                format!("{:.2} MB", self.size_bytes as f64 / (1024.0 * 1024.0))
+            } else {
+                format!("{:.1} KB", self.size_bytes as f64 / 1024.0)
+            };
             format!(
-                "EXPV v{} · {}d/{}a/{}h · H={} · {}×ResBlock · {:.1} KB · 客户端上限 ABI v{}",
+                "ICXV v{} · {}d/{}a/{}v · H={} · {}×Block · {} · 客户端上限 ABI v{}",
                 self.abi_version,
                 self.feature_dim,
                 self.action_dim,
                 self.value_heads,
                 self.hidden_dim,
                 self.num_res_blocks,
-                self.size_bytes as f64 / 1024.0,
+                size_label,
                 APP_MAX_ABI
             )
         }
@@ -1116,7 +1125,7 @@ impl AppState {
         let mut seen: HashSet<String> = HashSet::new();
 
         if let Some(ref manifest) = self.model_manifest {
-            for entry in manifest.compatible_models_by_released_at_desc() {
+            for entry in manifest.compatible_models_by_version_desc() {
                 if !self.local_model_paths.contains_key(&entry.id)
                     && self.active_model.id != entry.id
                 {
@@ -1711,6 +1720,8 @@ impl AppState {
             self.live.recipe_name = "正在识别配方…".to_string();
             self.live.cosmic_steady_hand_charges = 0;
             self.live.cosmic_steady_hand_max_charges = 0;
+            self.live.material_miracle_charges = 0;
+            self.live.material_miracle_max_charges = 0;
             self.live.step = payload.observation.step.unwrap_or(1);
             self.live.condition = payload
                 .observation
@@ -1753,6 +1764,7 @@ impl AppState {
         self.live.item_icon_id = resolve_recipe_icon_id(spec.recipe_id, &spec.name_cn);
         self.live.recipe_name = spec.name_cn.clone();
         let is_cosmic_recipe = spec.stellar_steady_hand_charges > 0
+            || spec.material_miracle_charges > 0
             || spec
                 .recipe_id
                 .and_then(|id| craft_session::RecipeDatabase::global().recipe(id))
@@ -1768,6 +1780,8 @@ impl AppState {
         };
         self.live.cosmic_steady_hand_charges = st.steady_hand_charges;
         self.live.cosmic_steady_hand_max_charges = spec.stellar_steady_hand_charges;
+        self.live.material_miracle_charges = st.material_miracle_charges;
+        self.live.material_miracle_max_charges = spec.material_miracle_charges;
         self.live.step = st.step;
         self.live.condition = st.condition;
         self.live.progress = ValuePair {
@@ -1787,7 +1801,7 @@ impl AppState {
             current: u32::from(st.cp),
             max: u32::from(spec.max_cp),
         };
-        self.live.active_buffs = st.buffs.active_capsules();
+        self.live.active_buffs = st.active_buff_capsules();
 
         // Build real SkillDispatchTable for keycaps + Overlay hotbar highlight rects (with DPI scale).
         let dat_loaded = self.dat_snapshot.is_some();
@@ -2146,6 +2160,31 @@ impl AppState {
         let locator = default_data_locator();
         let explicit_game = self.config.ffxiv_game_dir_override.clone();
         self.detected_game_dirs = locator.locate_game_installs(explicit_game.as_deref());
+        if !self.isolated_mode && !cfg!(test) {
+            for candidate in explicit_game
+                .iter()
+                .chain(self.detected_game_dirs.iter().map(|lp| &lp.path))
+            {
+                let sqpack = if candidate.join("sqpack").is_dir() {
+                    Some(candidate.join("sqpack"))
+                } else if candidate.join("game").join("sqpack").is_dir() {
+                    Some(candidate.join("game").join("sqpack"))
+                } else if candidate
+                    .file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("sqpack"))
+                    && candidate.is_dir()
+                {
+                    Some(candidate.clone())
+                } else {
+                    None
+                };
+                if let Some(sqpack_dir) = sqpack
+                    && craft_session::RecipeDatabase::activate_sqpack_dir(&sqpack_dir).is_ok()
+                {
+                    break;
+                }
+            }
+        }
 
         // 1. User specified an explicit config directory (supports any directory level & quoted paths)
         if let Some(raw_cfg) = self.config.ffxiv_config_dir_override.clone() {
@@ -2392,20 +2431,27 @@ impl AppState {
 
         if let Some(ref saved_path) = self.config.active_model_path.clone()
             && saved_path.is_file()
-            && let Ok(inst) = mgr.import_local_file(saved_path)
-            && inst.abi_version <= APP_MAX_ABI
         {
-            let target_id = self
-                .config
-                .active_model_id
-                .clone()
-                .unwrap_or_else(|| inst.id.clone());
-            self.local_model_paths
-                .entry(target_id.clone())
-                .or_insert_with(|| inst.path.clone());
-            let mut info = ActiveModelInfo::from_installed(&inst);
-            info.id = target_id.clone();
-            self.installed_models_meta.entry(target_id).or_insert(info);
+            match mgr.import_local_file(saved_path) {
+                Ok(inst) if inst.abi_version <= APP_MAX_ABI => {
+                    let target_id = self
+                        .config
+                        .active_model_id
+                        .clone()
+                        .unwrap_or_else(|| inst.id.clone());
+                    self.local_model_paths
+                        .entry(target_id.clone())
+                        .or_insert_with(|| inst.path.clone());
+                    let mut info = ActiveModelInfo::from_installed(&inst);
+                    info.id = target_id.clone();
+                    self.installed_models_meta.entry(target_id).or_insert(info);
+                }
+                Err(err) if err.to_string().contains("EXPV") => {
+                    self.model_status_banner =
+                        Some("本地旧版 EXPV 权重已不兼容，请联网下载新版 ICXV 模型".to_string());
+                }
+                _ => {}
+            }
         }
 
         // 2. Load manifest from dev repo / models_dir OR cached remote manifest (`manifest-cache.json`)
@@ -2460,7 +2506,7 @@ impl AppState {
             }
 
             if !activated {
-                for entry in manifest.compatible_models_by_released_at_desc() {
+                for entry in manifest.compatible_models_by_version_desc() {
                     if let Some(local_path) = self.local_model_paths.get(&entry.id).cloned()
                         && let Ok(inst) = mgr.import_local_file(&local_path)
                         && self.model_store.hot_swap_installed(&inst).is_ok()
@@ -2699,15 +2745,27 @@ impl AppState {
             .is_some_and(|o| o.window_open);
         let action_contents_visible = self.live.cosmic_steady_hand_charges > 0
             || self.live.cosmic_steady_hand_max_charges > 0
-            || self
-                .live
-                .recommendations
-                .iter()
-                .any(|r| r.action == ExpertAction::StellarSteadyHand);
-        let duty_steady_hand_charges = (self.live.cosmic_steady_hand_max_charges > 0).then_some((
-            self.live.cosmic_steady_hand_charges,
-            self.live.cosmic_steady_hand_max_charges,
-        ));
+            || self.live.material_miracle_charges > 0
+            || self.live.material_miracle_max_charges > 0
+            || self.live.recommendations.iter().any(|r| {
+                matches!(
+                    r.action,
+                    ExpertAction::StellarSteadyHand | ExpertAction::MaterialMiracle
+                )
+            });
+        let duty_steady_hand_charges = if self.live.cosmic_steady_hand_max_charges > 0 {
+            Some((
+                self.live.cosmic_steady_hand_charges,
+                self.live.cosmic_steady_hand_max_charges,
+            ))
+        } else if self.live.material_miracle_max_charges > 0 {
+            Some((
+                self.live.material_miracle_charges,
+                self.live.material_miracle_max_charges,
+            ))
+        } else {
+            None
+        };
         let visibility = DebugOverlayWindowVisibility {
             synthesis_open,
             character_panel_open: self.live.character_panel_open,
@@ -2820,7 +2878,7 @@ impl AppState {
                     .path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("model.bin")
+                    .unwrap_or("model.icxv")
                     .to_string(),
                 format_version: m.abi_version,
                 feature_dim: arch.feature_dim,
@@ -4368,8 +4426,8 @@ impl AppState {
                     }
                     FilePickTarget::LocalModel => {
                         let mut dlg = rfd::FileDialog::new()
-                            .set_title("选择本地模型权重文件 (.bin)")
-                            .add_filter("模型权重文件", &["bin"]);
+                            .set_title("选择本地模型权重文件 (.icxv)")
+                            .add_filter("ICXV 模型权重", &["icxv"]);
                         if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
                             dlg = dlg.set_directory(dir);
                         }
@@ -4451,15 +4509,31 @@ impl AppState {
                     self.manifest_refreshing = false;
                     match result {
                         Ok((fetched, local_paths)) => {
+                            let valid_ids: HashSet<String> = local_paths.keys().cloned().collect();
+                            for entry in &fetched.manifest.models {
+                                if !valid_ids.contains(&entry.id) {
+                                    self.local_model_paths.remove(&entry.id);
+                                }
+                            }
                             for (id, p) in local_paths {
                                 self.local_model_paths.insert(id, p);
                             }
+                            let had_stale_active =
+                                !self.active_model.loaded_in_memory
+                                    && self.config.active_model_id.as_deref().is_some_and(|id| {
+                                        fetched.manifest.find_model(id).is_some()
+                                    });
                             self.model_manifest = Some(fetched.manifest);
                             // If we had no weights loaded yet, try activating a matching local model now.
                             if !self.active_model.loaded_in_memory {
                                 self.load_local_models_catalog();
                             }
-                            if !silent {
+                            if had_stale_active && !self.active_model.loaded_in_memory {
+                                self.model_status_banner = Some(
+                                    "检测到新版模型（ICXV），旧版缓存已失效，请下载更新"
+                                        .to_string(),
+                                );
+                            } else if !silent {
                                 self.model_status_banner = Some(format!(
                                     "已同步模型清单（来源：{}）",
                                     fetched.source.label()
@@ -4746,11 +4820,19 @@ impl AppState {
             if let Some(ref p) = local_path
                 && let Ok(mgr) = self.build_model_manager()
                 && let Ok(inst) = mgr.import_local_file(p)
+                && inst.sha256.eq_ignore_ascii_case(&entry.sha256)
+                && inst.size_bytes == entry.size_bytes
                 && self.model_store.hot_swap_installed(&inst).is_ok()
             {
                 loaded_ok = true;
             }
-            self.active_model = ActiveModelInfo::from_entry(&entry, local_path.clone(), loaded_ok);
+            if !loaded_ok {
+                self.local_model_paths.remove(&entry.id);
+                self.model_status_banner =
+                    Some("本地权重校验失败或已过期，请点击「下载并启用」更新".to_string());
+                return;
+            }
+            self.active_model = ActiveModelInfo::from_entry(&entry, local_path.clone(), true);
             self.config.active_model_id = Some(entry.id.clone());
             self.config.active_model_path = local_path;
             self.model_rev = self.model_rev.wrapping_add(1);
@@ -4944,6 +5026,8 @@ impl AppState {
             recipe_category: RecipeCategory::Expert,
             cosmic_steady_hand_charges: 0,
             cosmic_steady_hand_max_charges: 0,
+            material_miracle_charges: 0,
+            material_miracle_max_charges: 0,
             duty_action_layout_mode: DutyActionLayoutMode::Dual,
             step: 14,
             condition: CraftCondition::Sturdy,
@@ -5059,22 +5143,25 @@ impl AppState {
         }
         if abi3_compat {
             s.active_model = ActiveModelInfo {
-                id: "craft-rl-v4-universal".to_string(),
-                display_name: "Universal Craft RL v4 (1.75x 辉煌主手)".to_string(),
-                version: "4.0.0".to_string(),
-                abi_version: 3,
-                feature_dim: 62,
-                action_dim: 34,
-                value_heads: 3,
-                hidden_dim: 128,
+                id: "craft-rl-v1-compat".to_string(),
+                display_name: "Craft RL v1 兼容档（仅基础能力）".to_string(),
+                version: "v1-1220".to_string(),
+                abi_version: 1,
+                feature_dim: 128,
+                action_dim: 38,
+                value_heads: 8,
+                hidden_dim: 192,
                 num_res_blocks: 3,
-                param_count: 113_957,
-                size_bytes: 456_334,
+                param_count: 257_518,
+                size_bytes: 522_032,
                 sha256_verified: true,
-                sha256_short: "4beff02d177e".to_string(),
+                sha256_short: "89c2706bff04".to_string(),
                 loaded_in_memory: true,
                 path: None,
-                capabilities: ModelCapabilities::from_abi_version(3),
+                capabilities: ModelCapabilities::new([
+                    ModelCapability::ExpertPuct,
+                    ModelCapability::Splendorous175,
+                ]),
             };
         } else {
             s.active_model = audit_v1_model_info();
@@ -5249,19 +5336,19 @@ impl AppState {
             .unwrap_or_else(audit_sample_manifest);
         if !manifest.models.iter().any(|m| m.abi_version > APP_MAX_ABI) {
             manifest.models.push(ModelEntry {
-                id: "craft-rl-v99-nextgen".to_string(),
-                version: "v99".to_string(),
-                display_name: "NextGen Craft RL v99 (未来架构预览)".to_string(),
-                summary: "实验性多步前瞻编码，需升级新版客户端。".to_string(),
+                id: "craft-rl-v2-nextgen".to_string(),
+                version: "v2".to_string(),
+                display_name: "NextGen Craft RL v2 (未来架构预览)".to_string(),
+                summary: "实验性下一代 ICXV v2 架构，需升级新版客户端。".to_string(),
                 released_at: "2027-06-01T00:00:00Z".to_string(),
-                abi_version: 99,
-                format: "expv".to_string(),
+                abi_version: 2,
+                format: "icxv".to_string(),
                 arch: ModelArch {
-                    feature_dim: 96,
+                    feature_dim: 160,
                     hidden_dim: 256,
                     num_res_blocks: 6,
                     action_dim: 40,
-                    value_heads: 6,
+                    value_heads: 8,
                     param_count: 820_000,
                 },
                 capabilities: ModelCapabilities::new([
@@ -5272,15 +5359,15 @@ impl AppState {
                 ]),
                 sha256: "a".repeat(64),
                 fnv1a_64: None,
-                size_bytes: 3_280_000,
-                filename: "craft-rl-v99.bin".to_string(),
+                size_bytes: 1_640_000,
+                filename: "craft-rl-v2.icxv".to_string(),
                 urls: ModelUrls {
                     cn_cdn: Some(
-                        "https://cdn.icexiv.top/releases/icexiv-craft/model-v99/craft-rl-v99.bin"
+                        "https://cdn.icexiv.top/releases/icexiv-craft/model-v2/craft-rl-v2.icxv"
                             .to_string(),
                     ),
                     github_release: Some(
-                        "https://github.com/icexiv/icexiv-craft/releases/download/model-v99/craft-rl-v99.bin"
+                        "https://github.com/icexiv/icexiv-craft/releases/download/model-v2/craft-rl-v2.icxv"
                             .to_string(),
                     ),
                 },
@@ -5289,16 +5376,13 @@ impl AppState {
                 deprecated: false,
             });
         }
-        if !manifest
-            .models
-            .iter()
-            .any(|m| m.id == "craft-rl-v4-universal")
-            && let Some(v4) = audit_sample_manifest()
+        if !manifest.models.iter().any(|m| m.id == "craft-rl-v1-compat")
+            && let Some(compat) = audit_sample_manifest()
                 .models
                 .into_iter()
-                .find(|m| m.id == "craft-rl-v4-universal")
+                .find(|m| m.id == "craft-rl-v1-compat")
         {
-            manifest.models.push(v4);
+            manifest.models.push(compat);
         }
         s.model_manifest = Some(manifest);
         s.active_model = audit_v1_model_info();
@@ -5544,93 +5628,96 @@ fn resolve_action_keybind_and_rect(
 fn audit_v1_model_info() -> ActiveModelInfo {
     ActiveModelInfo {
         id: "craft-rl-v1".to_string(),
-        display_name: "Craft RL v1（国服实机校准推荐）".to_string(),
+        display_name: "Craft RL v1（ICXV 192/3B 全技能正式版）".to_string(),
         version: "v1".to_string(),
-        abi_version: 5,
-        feature_dim: 64,
-        action_dim: 35,
-        value_heads: 4,
+        abi_version: 1,
+        feature_dim: 128,
+        action_dim: 38,
+        value_heads: 8,
         hidden_dim: 192,
         num_res_blocks: 3,
-        param_count: 245_415,
-        size_bytes: 982_184,
+        param_count: 257_518,
+        size_bytes: 522_032,
         sha256_verified: true,
-        sha256_short: "c9c7585772ba".to_string(),
+        sha256_short: "89c2706bff04".to_string(),
         loaded_in_memory: true,
         path: None,
-        capabilities: ModelCapabilities::from_abi_version(5),
+        capabilities: ModelCapabilities::from_icxv_abi_version(1),
     }
 }
 
 fn audit_sample_manifest() -> ModelManifest {
     ModelManifest {
         schema_version: 1,
-        generated_at: "2026-12-25T14:30:00Z".to_string(),
+        generated_at: "2026-12-28T00:00:00Z".to_string(),
         base_mirrors: Default::default(),
         default_model_id: "craft-rl-v1".to_string(),
         models: vec![
             ModelEntry {
                 id: "craft-rl-v1".to_string(),
                 version: "v1".to_string(),
-                display_name: "Craft RL v1（国服实机校准推荐）".to_string(),
-                summary: "64d/35a/4h · 3x ResBlock · 国服 7.55 实机校准".to_string(),
-                released_at: "2026-12-25T14:30:00Z".to_string(),
-                abi_version: 5,
-                format: "expv".to_string(),
+                display_name: "Craft RL v1（ICXV 192/3B 全技能正式版）".to_string(),
+                summary: "128d/38a/8v · 192h/3B FP16 · 完整 38 动作支持".to_string(),
+                released_at: "2026-12-28T00:00:00Z".to_string(),
+                abi_version: 1,
+                format: "icxv".to_string(),
                 arch: ModelArch {
-                    feature_dim: 64,
+                    feature_dim: 128,
                     hidden_dim: 192,
                     num_res_blocks: 3,
-                    action_dim: 35,
-                    value_heads: 4,
-                    param_count: 245_415,
+                    action_dim: 38,
+                    value_heads: 8,
+                    param_count: 257_518,
                 },
-                capabilities: ModelCapabilities::from_abi_version(5),
-                sha256: "c9c7585772ba8d5e7ce2a031f04cba3f3f15683568f04afdd3ea356c2821e36b".to_string(),
-                fnv1a_64: None,
-                size_bytes: 982_184,
-                filename: "craft-rl-v1.bin".to_string(),
+                capabilities: ModelCapabilities::from_icxv_abi_version(1),
+                sha256: "89c2706bff044cdb38f8a70aff5123ea63cb18fae8145d5271f05e482261bf3a".to_string(),
+                fnv1a_64: Some("0521ad1744f066ce".to_string()),
+                size_bytes: 522_032,
+                filename: "craft-rl-v1.icxv".to_string(),
                 urls: ModelUrls {
                     cn_cdn: Some(
-                        "https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.bin"
+                        "https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.icxv"
                             .to_string(),
                     ),
                     github_release: Some(
-                        "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.bin"
+                        "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.icxv"
                             .to_string(),
                     ),
                 },
                 benchmarks: ModelBenchmarks::default(),
-                min_app_version: "0.1.0".to_string(),
+                min_app_version: "0.2.0".to_string(),
                 deprecated: false,
             },
             ModelEntry {
-                id: "craft-rl-v4-universal".to_string(),
+                id: "craft-rl-v1-compat".to_string(),
                 version: "v1-1220".to_string(),
-                display_name: "Universal Craft RL v4 (1.75x 辉煌主手)".to_string(),
-                summary: "62d/34a/3h · 3x ResBlock · 历史 ABI v3 兼容测试".to_string(),
+                display_name: "Craft RL v1 兼容档（仅基础能力）".to_string(),
+                summary: "128d/38a/8v · 能力裁剪兼容测试样例".to_string(),
                 released_at: "2026-12-20T00:00:00Z".to_string(),
-                abi_version: 3,
-                format: "expv".to_string(),
+                abi_version: 1,
+                format: "icxv".to_string(),
                 arch: ModelArch {
-                    feature_dim: 62,
-                    hidden_dim: 128,
+                    feature_dim: 128,
+                    hidden_dim: 192,
                     num_res_blocks: 3,
-                    action_dim: 34,
-                    value_heads: 3,
-                    param_count: 113_957,
+                    action_dim: 38,
+                    value_heads: 8,
+                    param_count: 257_518,
                 },
-                capabilities: ModelCapabilities::from_abi_version(3),
-                sha256: "4beff02d177e8d5e7ce2a031f04cba3f3f15683568f04afdd3ea356c2821e36b".to_string(),
-                fnv1a_64: None,
-                size_bytes: 456_334,
-                filename: "craft-rl-v4-universal.bin".to_string(),
+                capabilities: ModelCapabilities::new([
+                    ModelCapability::ExpertPuct,
+                    ModelCapability::Splendorous175,
+                ]),
+                sha256: "89c2706bff044cdb38f8a70aff5123ea63cb18fae8145d5271f05e482261bf3a".to_string(),
+                fnv1a_64: Some("0521ad1744f066ce".to_string()),
+                size_bytes: 522_032,
+                filename: "craft-rl-v1-compat.icxv".to_string(),
                 urls: ModelUrls {
                     cn_cdn: None,
                     github_release: None,
                 },
                 benchmarks: ModelBenchmarks::default(),
-                min_app_version: "0.1.0".to_string(),
+                min_app_version: "0.2.0".to_string(),
                 deprecated: true,
             },
         ],

@@ -818,6 +818,15 @@ fn stellar_steady_hand_general_action_26_hotbar_contents_act_l_and_visual_mode()
         },
         "unbound StellarSteadyHand must fallback to _ActionContents HotbarClick, never Missing"
     );
+    assert_eq!(
+        table_unbound.get(Action::MaterialMiracle),
+        &ActionDispatch::HotbarClick {
+            bar: 255,
+            slot: 0,
+            projected_rect: expected_dual0,
+        },
+        "unbound MaterialMiracle must also fallback to _ActionContents slot 0 HotbarClick"
+    );
 
     // 2b. Bound `HOTBAR_CONTENTS_ACT_L` (e.g. `47,0`) -> Keybind on `_ActionContents` left slot with exact rect
     let bound_kb = KeybindData::parse(&build_synthetic_keybind(&[(
@@ -841,6 +850,15 @@ fn stellar_steady_hand_general_action_26_hotbar_contents_act_l_and_visual_mode()
     );
     assert_eq!(
         table_bound.get(Action::StellarSteadyHand),
+        &ActionDispatch::Keybind {
+            shortcut: sc1,
+            bar: 255,
+            slot: 0,
+            projected_rect: Some(expected_dual0),
+        }
+    );
+    assert_eq!(
+        table_bound.get(Action::MaterialMiracle),
         &ActionDispatch::Keybind {
             shortcut: sc1,
             bar: 255,
@@ -878,6 +896,14 @@ fn stellar_steady_hand_general_action_26_hotbar_contents_act_l_and_visual_mode()
     );
     assert!(matches!(
         table_reg.get(Action::StellarSteadyHand),
+        ActionDispatch::Keybind {
+            bar: 0,
+            slot: 2,
+            ..
+        }
+    ));
+    assert!(matches!(
+        table_reg.get(Action::MaterialMiracle),
         ActionDispatch::Keybind {
             bar: 0,
             slot: 2,

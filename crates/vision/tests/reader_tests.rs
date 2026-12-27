@@ -2793,7 +2793,7 @@ fn material_miracle_buff_template_recognition_and_zero_false_positive_regression
     use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
     use vision::{BuffSlotLayout, CraftingBuffKind, SynthesisBuffReader, WindowCalibration};
 
-    assert_eq!(CraftingBuffKind::MaterialMiracle.label_cn(), "材料奇迹");
+    assert_eq!(CraftingBuffKind::MaterialMiracle.label_cn(), "奇迹之材");
     assert_eq!(
         CraftingBuffKind::MaterialMiracle.max_expected_value(),
         Some(45)
@@ -2827,7 +2827,7 @@ fn material_miracle_buff_template_recognition_and_zero_false_positive_regression
         );
     }
 
-    // 2. 在合成 1.5x 制作窗 Buff 栏中绘制「材料奇迹」+ 剩余秒数「45」，验证封闭词表 ZNCC 精确命中
+    // 2. 在合成 1.5x 制作窗 Buff 栏中绘制「奇迹之材」+ `"45"` / `"45s"` / `"45秒"`，验证封闭词表 ZNCC 与后缀剥离精确命中
     let ws_font = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
@@ -2894,37 +2894,44 @@ fn material_miracle_buff_template_recognition_and_zero_false_positive_regression
         }
     };
 
-    draw_text(
-        &mut canvas,
-        "材料奇迹",
-        name_px.x + 2.0,
-        name_px.y + 3.0,
-        18.0,
-        [242, 240, 232],
-    );
-    draw_text(
-        &mut canvas,
-        "45",
-        dur_px.x + 4.0,
-        dur_px.y + 2.0,
-        17.0,
-        [244, 244, 244],
-    );
+    for (dur_label, expected_secs) in [("45", 45u8), ("45s", 45u8), ("45秒", 45u8)] {
+        let mut img_case = canvas.clone();
+        draw_text(
+            &mut img_case,
+            "奇迹之材",
+            name_px.x + 2.0,
+            name_px.y + 3.0,
+            18.0,
+            [242, 240, 232],
+        );
+        draw_text(
+            &mut img_case,
+            dur_label,
+            dur_px.x + 4.0,
+            dur_px.y + 2.0,
+            17.0,
+            [244, 244, 244],
+        );
 
-    let obs_buffs = SynthesisBuffReader
-        .read_calibrated(&canvas, &cal)
-        .expect("read synthetic material miracle");
-    assert!(
-        obs_buffs
-            .slots
-            .iter()
-            .any(|s| s.kind == CraftingBuffKind::MaterialMiracle),
-        "应识别出「材料奇迹」槽位: {obs_buffs:?}"
-    );
-    assert_eq!(
-        obs_buffs.material_miracle, 45,
-        "合成「材料奇迹 45」应精确读出剩余秒数 45: {obs_buffs:?}"
-    );
+        let obs_buffs = SynthesisBuffReader
+            .read_calibrated(&img_case, &cal)
+            .expect("read synthetic material miracle");
+        assert!(
+            obs_buffs
+                .slots
+                .iter()
+                .any(|s| s.kind == CraftingBuffKind::MaterialMiracle),
+            "应识别出「奇迹之材」槽位 ({dur_label}): {obs_buffs:?}"
+        );
+        assert_eq!(
+            obs_buffs.material_miracle, expected_secs,
+            "合成「奇迹之材 {dur_label}」应精确读出剩余秒数 {expected_secs}: {obs_buffs:?}"
+        );
+        assert_eq!(
+            obs_buffs.unrecognized_slots, 0,
+            "「奇迹之材 {dur_label}」不得计入 unrecognized_slots: {obs_buffs:?}"
+        );
+    }
 }
 
 #[test]

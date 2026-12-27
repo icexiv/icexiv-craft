@@ -313,6 +313,20 @@ impl ExpertStateTracker {
         self.state.steady_hand_left = left.min(5);
     }
 
+    /// 手动微调或由 `_ActionContents` 实时同步当前炉剩余奇迹之材充能次数
+    pub fn set_material_miracle_charges(&mut self, charges: u8) {
+        let clamped = charges.min(4);
+        self.state.material_miracle_charges = clamped;
+        if clamped > self.spec.material_miracle_charges {
+            self.spec.material_miracle_charges = clamped;
+        }
+    }
+
+    /// 手动微调当前奇迹之材 Buff 剩余秒数（供诊断抽屉纠偏）
+    pub fn set_material_miracle_left(&mut self, left: u8) {
+        self.state.material_miracle_left = left.min(45);
+    }
+
     pub fn history(&self) -> &[InferredStep] {
         &self.history
     }
@@ -385,6 +399,7 @@ impl ExpertStateTracker {
         let splendorous_model_changed =
             spec.splendorous_good_bonus != self.model_splendorous_good_bonus;
         let prev_charges_spec = self.spec.stellar_steady_hand_charges;
+        let prev_mm_charges_spec = self.spec.material_miracle_charges;
         let prev_specialist = self.spec.specialist;
         if model_changed {
             self.model_base_progress = spec.base_progress;
@@ -424,13 +439,20 @@ impl ExpertStateTracker {
                 self.spec.splendorous_good_bonus = true;
             }
         }
-        // 若配方同上限但宇宙稳手初始充能从 0 变更为正数（如从未知配方升级为精确宇宙任务），在开炉态补齐剩余充能
+        // 若配方同上限但宇宙稳手/奇迹之材初始充能从 0 变更为正数（如从未知配方升级为精确宇宙任务），在开炉态补齐剩余充能
         if prev_charges_spec == 0
             && self.spec.stellar_steady_hand_charges > 0
             && self.state.step <= 1
             && self.state.steady_hand_charges == 0
         {
             self.state.steady_hand_charges = self.spec.stellar_steady_hand_charges;
+        }
+        if prev_mm_charges_spec == 0
+            && self.spec.material_miracle_charges > 0
+            && self.state.step <= 1
+            && self.state.material_miracle_charges == 0
+        {
+            self.state.material_miracle_charges = self.spec.material_miracle_charges;
         }
         // 同步专家证开关变更：关闭时立刻清零专家可用次数，开启时按职业等级补齐可用次数
         if !self.spec.specialist {
@@ -728,6 +750,8 @@ impl ExpertStateTracker {
         b.trained_perfection_active = false;
         b.heart_and_soul_active = false;
         b.expedience = false;
+        b.final_appraisal = 0;
+        self.state.material_miracle_left = 0;
         self.speculative_zero_cp_prev = None;
     }
 
@@ -825,7 +849,8 @@ impl ExpertStateTracker {
                         self.spec.target_quality.filter(|&q| q <= mq),
                         self.spec.is_expert,
                         false,
-                        self.spec.stellar_steady_hand_charges > 0,
+                        self.spec.stellar_steady_hand_charges > 0
+                            || self.spec.material_miracle_charges > 0,
                     );
                     self.spec.quality_tiers = tiers;
                     self.spec.utility_weights = weights;
@@ -843,14 +868,24 @@ impl ExpertStateTracker {
             return true;
         }
 
-        // 1.5 中途接入正在进行的制作（窗口此前未观测且直接落在工次 > 1）：
-        // 绝不拿虚拟初始 step=1 与当前中盘画面做差值反推，避免凭空编造「绝技激活」等错误 Buff；
+        // 1.5 中途接入正在进行的制作（窗口此前未观测且直接落在工次 > 1，或首帧漏读工次但已有进展/扣耐/Buff）：
+        // 绝不拿虚拟初始 step=1 与当前中盘画面做差值反推，避免凭空编造「绝技激活」或误解锁 TrainedEye/MuscleMemory/Reflect；
         // 直接对齐全部实机可见字段并保持干净无活跃 Buff，同时返回 true 立即触发首帧求解。
-        if was_closed && obs_step > 1 {
+        let looks_mid_craft = obs_step > 1
+            || obs.progress.is_some_and(|p| p.current > 0)
+            || obs
+                .durability
+                .is_some_and(|d| d.max > 0 && d.current < d.max)
+            || obs.observed_buffs.as_ref().is_some_and(|b| !b.is_empty());
+        if was_closed && looks_mid_craft {
             self.reset();
             self.joined_mid_craft = true;
-            self.join_step = obs_step;
+            let effective_join_step = if obs_step > 1 { obs_step } else { 2 };
+            self.join_step = effective_join_step;
             self.snap_observed_fields(obs, lock_opening_cp);
+            if obs.step.is_none() && self.state.step <= 1 {
+                self.state.step = 2;
+            }
             // 中途接入未知历史连续结实次数，置 0 以自动启用精确平稳后验 P(h=1 | y=Sturdy)
             self.state.sturdy_streak = 0;
             return true;
@@ -998,6 +1033,8 @@ impl ExpertStateTracker {
             || self.state.buffs != prev_state.buffs
             || self.state.steady_hand_left != prev_state.steady_hand_left
             || self.state.steady_hand_charges != prev_state.steady_hand_charges
+            || self.state.material_miracle_left != prev_state.material_miracle_left
+            || self.state.material_miracle_charges != prev_state.material_miracle_charges
             || self.state.sturdy_streak != prev_state.sturdy_streak
     }
 
@@ -1015,7 +1052,8 @@ impl ExpertStateTracker {
             self.state.quality = q.current.min(self.spec.max_quality);
         }
         if let Some(c) = obs.cp {
-            let cur_cp = (c.current as u16).min(3000);
+            const MAX_PLAUSIBLE_CP: u16 = 1200;
+            let cur_cp = (c.current as u16).min(MAX_PLAUSIBLE_CP);
             if lock_opening_cp && cur_cp > 0 {
                 // 开炉首步 / 无消耗态锁定本炉实际满蓝（拦截 < 80 CP 的明显 OCR 噪点如 `12`，避免锁死成 `CP 12/12`）
                 if cur_cp >= 80 || self.spec.max_cp < 200 {
@@ -1024,17 +1062,19 @@ impl ExpertStateTracker {
                     self.session_max_cp_locked = Some(eff_max);
                     self.spec.max_cp = eff_max;
                 }
-            } else {
-                self.state.cp = cur_cp;
-                if let Some(locked) = self.session_max_cp_locked {
+            } else if let Some(locked) = self.session_max_cp_locked {
+                // 单帧 OCR 偏大噪点不得超过已锁定满蓝 + 20（单步秘诀最多 +20 CP），防止永久拉高 max_cp 污染整炉特征
+                if cur_cp <= locked.saturating_add(20) {
+                    self.state.cp = cur_cp;
                     let eff_max = locked.max(cur_cp);
                     self.session_max_cp_locked = Some(eff_max);
                     self.spec.max_cp = eff_max;
-                } else {
-                    let max_cp = (c.max as u16).min(3000).max(cur_cp);
-                    if max_cp > self.spec.max_cp {
-                        self.spec.max_cp = max_cp;
-                    }
+                }
+            } else {
+                self.state.cp = cur_cp;
+                let max_cp = (c.max as u16).min(MAX_PLAUSIBLE_CP).max(cur_cp);
+                if max_cp > self.spec.max_cp {
+                    self.spec.max_cp = max_cp;
                 }
             }
         }
@@ -1942,7 +1982,67 @@ impl ExpertStateTracker {
     }
 
     fn detect_non_advancing_action(&mut self, obs: &SynthesisObservation) {
-        if let Some(cond) = obs.condition
+        let mut activated_material_miracle = false;
+        if let Some(ref ob) = obs.observed_buffs {
+            let obs_mm = if ob.is_high_confidence() {
+                (ob.material_miracle > 0).then_some(ob.material_miracle)
+            } else {
+                ob.slots
+                    .iter()
+                    .find(|s| s.kind == CraftingBuffKind::MaterialMiracle && s.name_score >= 0.55)
+                    .map(|s| s.value.unwrap_or(45))
+            };
+            // 同工次内「奇迹之材」从 0 变为激活 → 优先归因给 MaterialMiracle，
+            // 绝不把奇迹之材触发的即时 6 球刷新误扣给 CarefulObservation 或置 sturdy_streak=1！
+            if let Some(mm_secs) = obs_mm
+                && self.state.material_miracle_left == 0
+            {
+                activated_material_miracle = true;
+                self.state.material_miracle_left = mm_secs.min(45);
+                self.state.material_miracle_charges =
+                    self.state.material_miracle_charges.saturating_sub(1);
+                self.state.buffs.combo = craft_sim::ExpertCombo::None;
+                self.state.sturdy_streak = 0;
+                self.history.push(InferredStep {
+                    from_step: self.state.step,
+                    to_step: self.state.step,
+                    action: ExpertAction::MaterialMiracle,
+                    succeeded: true,
+                    residual: 0,
+                });
+            }
+
+            let obs_fa = if ob.is_high_confidence() {
+                (ob.final_appraisal > 0).then_some(ob.final_appraisal)
+            } else {
+                ob.slots
+                    .iter()
+                    .find(|s| s.kind == CraftingBuffKind::FinalAppraisal && s.name_score >= 0.55)
+                    .and_then(|s| s.value)
+            };
+            let cp_drop_fa = obs.cp.is_none_or(|c| {
+                let d = i64::from(self.state.cp) - i64::from(c.current);
+                (0..=1).contains(&d)
+            });
+            if let Some(fa_turns) = obs_fa
+                && self.state.buffs.final_appraisal == 0
+                && cp_drop_fa
+            {
+                self.state.buffs.final_appraisal = fa_turns.min(7);
+                self.state.buffs.combo = craft_sim::ExpertCombo::None;
+                self.history.push(InferredStep {
+                    from_step: self.state.step,
+                    to_step: self.state.step,
+                    action: ExpertAction::FinalAppraisal,
+                    succeeded: true,
+                    residual: 0,
+                });
+            }
+        }
+
+        if !activated_material_miracle
+            && self.state.material_miracle_left == 0
+            && let Some(cond) = obs.condition
             && cond != self.state.condition
             && self.state.buffs.careful_observation_charges > 0
         {
@@ -2035,7 +2135,11 @@ impl ExpertStateTracker {
         if next_cond != CraftCondition::Sturdy {
             self.state.sturdy_streak = 0;
         } else if step_diff == 1 {
-            self.state.sturdy_streak = prev_streak.saturating_add(1).min(12);
+            if self.state.condition == CraftCondition::Sturdy && prev_streak == 0 {
+                self.state.sturdy_streak = 2;
+            } else {
+                self.state.sturdy_streak = prev_streak.saturating_add(1).min(12);
+            }
         } else {
             // 多步跳帧未观测中间球色，置 0 以回退精确平稳后验 P(h=1 | y=Sturdy)
             self.state.sturdy_streak = 0;
@@ -2050,7 +2154,12 @@ impl ExpertStateTracker {
         self.state.buffs.great_strides = self.state.buffs.great_strides.saturating_sub(dec);
         self.state.buffs.muscle_memory = self.state.buffs.muscle_memory.saturating_sub(dec);
         self.state.buffs.manipulation = self.state.buffs.manipulation.saturating_sub(dec);
+        self.state.buffs.final_appraisal = self.state.buffs.final_appraisal.saturating_sub(dec);
         self.state.steady_hand_left = self.state.steady_hand_left.saturating_sub(dec);
+        self.state.material_miracle_left = self
+            .state
+            .material_miracle_left
+            .saturating_sub(dec.saturating_mul(3));
         self.state.buffs.expedience = false;
     }
 
@@ -2190,8 +2299,17 @@ fn score_observation_match(candidate: &ExpertState, obs: &SynthesisObservation) 
         if b.expedience != ob.expedience {
             err += 35;
         }
+        err += (i64::from(b.final_appraisal) - i64::from(ob.final_appraisal)).abs() * 35;
         err +=
             (i64::from(candidate.steady_hand_left) - i64::from(ob.cosmic_steady_hand)).abs() * 40;
+        let cand_mm = candidate.material_miracle_left;
+        let obs_mm = ob.material_miracle;
+        if (cand_mm > 0) != (obs_mm > 0) {
+            err += 45;
+        } else if cand_mm > 0 {
+            let mm_diff = (i64::from(cand_mm) - i64::from(obs_mm)).abs();
+            err += (mm_diff - 3).max(0) * 5;
+        }
     }
     err
 }

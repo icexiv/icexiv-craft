@@ -831,15 +831,16 @@ impl SimSandbox {
 
         let st = self.state.unwrap_or_else(|| ExpertState::initial(spec));
         let terminal_outcome = LiveTerminalOutcome::from_state(&st, spec);
-        let recipe_category = if spec.stellar_steady_hand_charges > 0 {
-            RecipeCategory::Cosmic
-        } else if spec.is_expert {
-            RecipeCategory::Expert
-        } else if spec.target_quality.is_some() || spec.quality_tiers[0] > 0 {
-            RecipeCategory::Collectable
-        } else {
-            RecipeCategory::NormalHq
-        };
+        let recipe_category =
+            if spec.stellar_steady_hand_charges > 0 || spec.material_miracle_charges > 0 {
+                RecipeCategory::Cosmic
+            } else if spec.is_expert {
+                RecipeCategory::Expert
+            } else if spec.target_quality.is_some() || spec.quality_tiers[0] > 0 {
+                RecipeCategory::Collectable
+            } else {
+                RecipeCategory::NormalHq
+            };
 
         let mut live = LiveCraftView {
             monitoring: true,
@@ -866,6 +867,8 @@ impl SimSandbox {
             recipe_category,
             cosmic_steady_hand_charges: st.steady_hand_charges,
             cosmic_steady_hand_max_charges: spec.stellar_steady_hand_charges,
+            material_miracle_charges: st.material_miracle_charges,
+            material_miracle_max_charges: spec.material_miracle_charges,
             duty_action_layout_mode: ffprofile::DutyActionLayoutMode::Dual,
             step: st.step,
             condition: st.condition,
@@ -1104,7 +1107,7 @@ pub fn sim_keybind_and_rect(action: ExpertAction) -> (Option<String>, Option<Pix
         ExpertAction::StellarSteadyHand => return (Some("特殊1".to_string()), None),
         ExpertAction::FinalAppraisal => ("HB3:10", 2, 9),
         ExpertAction::TrainedEye => ("HB3:11", 2, 10),
-        ExpertAction::MaterialMiracle => return (Some("特殊2".to_string()), None),
+        ExpertAction::MaterialMiracle => return (Some("特殊1".to_string()), None),
     };
     let rect = PixelRect {
         x: 684.0 + f32::from(slot) * 46.0,
@@ -1156,8 +1159,8 @@ pub fn populate_sim_history_db(db: &HistoryDb) {
         cp: 764,
         specialist: false,
         model_id: "craft-rl-v1".to_string(),
-        model_abi: 5,
-        model_sha256: "c9c7585772ba".to_string(),
+        model_abi: 1,
+        model_sha256: "89c2706bff04".to_string(),
         engine: ExpertSolverEngine::default_for_weights(true)
             .short_badge()
             .to_string(),

@@ -87,7 +87,7 @@ impl CraftingBuffKind {
             Self::Expedience => "工匠的良机",
             Self::FinalAppraisal => "最终确认",
             Self::CosmicSteadyHand => "宇宙稳手",
-            Self::MaterialMiracle => "材料奇迹",
+            Self::MaterialMiracle => "奇迹之材",
         }
     }
 
@@ -187,7 +187,7 @@ const BUFF_VOCAB: &[BuffVocabEntry] = &[
     },
     BuffVocabEntry {
         kind: CraftingBuffKind::MaterialMiracle,
-        label: "材料奇迹",
+        label: "奇迹之材",
         char_count: 4,
     },
     BuffVocabEntry {
@@ -486,7 +486,8 @@ impl SynthesisBuffReader {
                     kind = CraftingBuffKind::Expedience;
                 }
 
-                let (value, val_conf, value_ok) = read_slot_value(frame, syn_cal, &layout, kind);
+                let (value, val_conf, value_ok) =
+                    read_slot_value(frame, syn_cal, &layout, kind, name_score);
                 if !value_ok {
                     // 定时 Buff 读不出有效回合数时标记降置信，避免写入 0 或错误层数
                     out.unrecognized_slots = out.unrecognized_slots.saturating_add(1);
@@ -767,6 +768,7 @@ fn read_slot_value(
     syn_cal: &WindowCalibration,
     layout: &BuffSlotLayout,
     kind: CraftingBuffKind,
+    name_score: f32,
 ) -> (Option<u8>, f32, bool) {
     let (fw, fh) = frame.dimensions();
     match kind {
@@ -810,6 +812,44 @@ fn read_slot_value(
             }
             (None, 0.95, true)
         }
+        CraftingBuffKind::MaterialMiracle => {
+            // 「奇迹之材」在实机中为 45s 实时倒计时，可能显示为纯数字 `"45"` 或带单位 `"45s"` / `"45秒"`。
+            // 1) 先直接读标准 duration_rect（兼容纯数字测试图与窄后缀）；
+            let dur_px = syn_cal.to_clamped_pixel_rect(layout.duration_rect, fw, fh);
+            if let Some(dur_crop) = crop_rect(frame, dur_px) {
+                if let Some(res) = read_uint_with_family(
+                    &dur_crop,
+                    DigitReadMode::DarkPanel,
+                    DigitFontFamily::Regular,
+                ) && (1..=45).contains(&res.value)
+                {
+                    return (Some(res.value as u8), res.confidence, true);
+                }
+                if let Some((val, conf)) = read_seconds_prefix_digits(&dur_crop, 45) {
+                    return (Some(val), conf, true);
+                }
+            }
+            // 2) 加宽右侧以容纳两位数 + `"秒"` / `"s"` 后缀，剥离尾字后再识别纯数字前缀
+            let wide_rect = NormalizedRect {
+                x: layout.duration_rect.x,
+                y: layout.duration_rect.y,
+                width: (layout.duration_rect.width * 1.45).min(0.125),
+                height: layout.duration_rect.height,
+            };
+            let wide_px = syn_cal.to_clamped_pixel_rect(wide_rect, fw, fh);
+            if let Some(wide_crop) = crop_rect(frame, wide_px)
+                && let Some((val, conf)) = read_seconds_prefix_digits(&wide_crop, 45)
+            {
+                return (Some(val), conf, true);
+            }
+            // 3) 若中文名已高置信命中但秒数读不出来，安全回退为 value=None 且不计 unrecognized_slots，
+            //    避免拖低整张 Buff 面板置信度连带破坏其他 Buff 直读（tracker 沿用动画秒数衰减）。
+            if name_score >= 0.72 {
+                (None, 0.85, true)
+            } else {
+                (None, 0.0, false)
+            }
+        }
         _ => {
             let max_v = u32::from(kind.max_expected_value().unwrap_or(12));
             let dur_px = syn_cal.to_clamped_pixel_rect(layout.duration_rect, fw, fh);
@@ -827,6 +867,92 @@ fn read_slot_value(
             (None, 0.0, false)
         }
     }
+}
+
+/// 从带 `"s"` / `"秒"` 后缀的实时秒数裁剪图（如 `"45s"`、`"45秒"`、`"8秒"`）中剥离尾缀并读取前导整数 `1..=max_val`。
+fn read_seconds_prefix_digits(crop: &RgbaImage, max_val: u32) -> Option<(u8, f32)> {
+    let (w, h) = crop.dimensions();
+    if w < 6 || h < 6 {
+        return None;
+    }
+
+    // 计算每列是否存在明亮前景像素，识别连续字块 (x_start, x_end)
+    let mut col_active = vec![false; w as usize];
+    for x in 0..w {
+        let mut bright = 0u32;
+        for y in 0..h {
+            let p = crop.get_pixel(x, y);
+            let lum =
+                (u32::from(p[0]) * 299 + u32::from(p[1]) * 587 + u32::from(p[2]) * 114) / 1000;
+            if lum >= 115 {
+                bright += 1;
+            }
+        }
+        col_active[x as usize] = bright >= 2;
+    }
+
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    let mut x = 0usize;
+    while x < col_active.len() {
+        if col_active[x] {
+            let start = x as u32;
+            while x < col_active.len() && col_active[x] {
+                x += 1;
+            }
+            runs.push((start, x as u32));
+        } else {
+            x += 1;
+        }
+    }
+
+    // 若检测到 >= 2 个字块（如 `"45"` + `"s"` / `"4"` + `"5"` + `"秒"` / `"9"` + `"秒"`），
+    // 按从右向左逐个剥离最右尾字块（保留前 k 个字块）尝试纯数字 OCR
+    if runs.len() >= 2 {
+        let mut best: Option<(u8, f32)> = None;
+        for keep in (1..runs.len()).rev() {
+            let end_x = (runs[keep - 1].1 + 2).min(w);
+            if end_x < 4 {
+                continue;
+            }
+            let sub = image::imageops::crop_imm(crop, 0, 0, end_x, h).to_image();
+            if let Some(res) =
+                read_uint_with_family(&sub, DigitReadMode::DarkPanel, DigitFontFamily::Regular)
+                && (1..=max_val).contains(&res.value)
+                && res.confidence >= 0.55
+                && best.is_none_or(|(_, bc)| res.confidence > bc)
+            {
+                best = Some((res.value as u8, res.confidence));
+                // 优先采纳保留最多有效数字块的合法识别（避免把 "45秒" 误截成 "4"）
+                break;
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+
+    // 兜底：若数字与 `"s"`/`"秒"` 轻微粘连成单块，按右侧比例渐进裁剪重试
+    if let (Some(&(first_x, _)), Some(&(_, last_x))) = (runs.first(), runs.last()) {
+        let span = last_x.saturating_sub(first_x);
+        if span >= 8 {
+            for frac_pct in [68u32, 60, 52, 44] {
+                let end_x = (first_x + span * frac_pct / 100 + 1).min(w);
+                if end_x <= first_x + 3 {
+                    continue;
+                }
+                let sub = image::imageops::crop_imm(crop, 0, 0, end_x, h).to_image();
+                if let Some(res) =
+                    read_uint_with_family(&sub, DigitReadMode::DarkPanel, DigitFontFamily::Regular)
+                    && (1..=max_val).contains(&res.value)
+                    && res.confidence >= 0.62
+                {
+                    return Some((res.value as u8, res.confidence));
+                }
+            }
+        }
+    }
+
+    None
 }
 
 /// 从「内静」图标右上角读出堆叠层数 `1..=10`：

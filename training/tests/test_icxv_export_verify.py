@@ -187,6 +187,38 @@ class TestIcxvExportVerify(unittest.TestCase):
         with self.assertRaises(IcxvFormatError):
             parse_icxv_bytes(with_req)
 
+    def test_fp16_verify_sharpened_logits_magnitude_aware_and_decoded_guards(self) -> None:
+        torch.manual_seed(2026)
+        model = CraftV1Net(
+            CraftV1Config(backbone="preln_silu", hidden_dim=128, num_blocks=2, has_film=True)
+        )
+        _init_nonzero_film(model)
+        with torch.no_grad():
+            # Sharpen policy & value heads so raw logits reach ~15-25 (mimicking trained RL policy)
+            # where 10-bit FP16 mantissa causes >5e-3 raw logit drift while decoded prob/value stay <5e-3.
+            model.policy_head.weight.mul_(12.0)
+            model.policy_head.bias.copy_(torch.linspace(-18.0, 12.0, model.num_actions))
+            model.value_head.weight.mul_(4.0)
+            model.value_head.bias.copy_(torch.linspace(-6.0, 6.0, model.num_value_logits))
+
+        with tempfile.TemporaryDirectory(prefix="icxv_sharp_fp16_") as td:
+            p16 = Path(td) / "sharp_fp16.icxv"
+            export_icxv(model, p16, weight_dtype="fp16")
+            rep = verify_against_pytorch(p16, model, num_samples=16, seed=99)
+            # Confirm raw policy logit drift really exceeded old 5e-3 cap while decoded metrics stayed tight
+            self.assertGreater(rep["policy_max_err"], 5e-3)
+            self.assertLessEqual(rep["exact_math_err"], 1e-4)
+            self.assertLessEqual(rep["policy_prob_max_err"], 5e-3)
+            self.assertLessEqual(rep["u_max_err"], 5e-3)
+            self.assertLessEqual(rep["steps_max_err"], 0.15)
+            self.assertLessEqual(rep["aux_max_err"], 5e-3)
+
+            # Corrupting decoded probability/value beyond 5e-3 must STILL fail verification
+            with torch.no_grad():
+                model.policy_head.bias[-1] += 0.5
+            with self.assertRaises(AssertionError):
+                verify_against_pytorch(p16, model, num_samples=16, seed=99)
+
 
 if __name__ == "__main__":
     unittest.main()

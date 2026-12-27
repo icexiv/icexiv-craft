@@ -75,8 +75,8 @@ pub const STEP_COST_LAMBDA_MAX: f32 = STEP_COST_LAMBDA_MIN * LAMBDA_RATIO;
 /// 默认均衡步数条件化锚点（`u = 0.5 -> λ ≈ 0.00274`）
 pub const DEFAULT_STEP_COST_U: f32 = 0.5;
 
-/// 零堆分配栈上推理快速路径支持的最大隐藏宽度（兼容 H=128/192/256）
-pub const RL_MAX_STACK_HIDDEN: usize = 256;
+/// 零堆分配栈上推理快速路径支持的最大隐藏宽度（兼容 H=128/192/256/384/512）
+pub const RL_MAX_STACK_HIDDEN: usize = 512;
 
 /// 动态堆缓冲兜底支持的最大隐藏宽度（兼容未来更大网络）
 pub const RL_MAX_SUPPORTED_HIDDEN: usize = 2048;
@@ -290,18 +290,28 @@ pub fn encode_features_v2(
     quality_tiers: [u32; 3],
     weights: UtilityWeights,
 ) -> [f32; RL_FEATURE_DIM_V2] {
+    const INV_80: f32 = 1.0 / 80.0;
+    const INV_800: f32 = 1.0 / 800.0;
+    const INV_10: f32 = 0.1;
+    const INV_8: f32 = 0.125;
+    const INV_5: f32 = 0.2;
+    const INV_4: f32 = 0.25;
+    const INV_3: f32 = 1.0 / 3.0;
+
     let mut f = [0.0f32; RL_FEATURE_DIM_V2];
 
     let bp = spec.base_progress.max(1) as f32;
     let bq = spec.base_quality.max(1) as f32;
+    let inv_bp_20 = 1.0 / (bp * 20.0);
+    let inv_bq_40 = 1.0 / (bq * 40.0);
 
     // 1. 进展与品质（5 维）
     let rem_p = spec.max_progress.saturating_sub(state.progress) as f32;
-    f[0] = (rem_p / bp) / 20.0;
+    f[0] = rem_p * inv_bp_20;
 
     for (k, &tier_q) in quality_tiers.iter().enumerate() {
         let rem_q = tier_q.saturating_sub(state.quality) as f32;
-        f[1 + k] = (rem_q / bq) / 40.0;
+        f[1 + k] = rem_q * inv_bq_40;
     }
 
     let tier_max = quality_tiers[0].max(quality_tiers[1]).max(quality_tiers[2]);
@@ -310,73 +320,75 @@ pub fn encode_features_v2(
     } else {
         tier_max
     };
-    f[4] = (q_ref as f32 / bq) / 40.0;
+    f[4] = (q_ref as f32) * inv_bq_40;
 
     // 2. 资源与余量（5 维，固定物理尺度）
     let eff_max_dur = spec.max_durability.max(state.durability);
     let eff_max_cp = spec.max_cp.max(state.cp);
-    f[5] = f32::from(state.durability) / 80.0;
-    f[6] = f32::from(eff_max_dur.saturating_sub(state.durability)) / 80.0;
-    f[7] = f32::from(state.cp) / 800.0;
-    f[8] = f32::from(eff_max_cp.saturating_sub(state.cp)) / 800.0;
-    f[9] = f32::from(state.buffs.inner_quiet) / 10.0;
+    f[5] = f32::from(state.durability) * INV_80;
+    f[6] = f32::from(eff_max_dur.saturating_sub(state.durability)) * INV_80;
+    f[7] = f32::from(state.cp) * INV_800;
+    f[8] = f32::from(eff_max_cp.saturating_sub(state.cp)) * INV_800;
+    f[9] = f32::from(state.buffs.inner_quiet) * INV_10;
 
-    // 3. 7 个计时 Buff：(is_active, turns / max_turns)（14 维）
-    let timed_buffs: [(u8, f32); 7] = [
-        (state.buffs.muscle_memory, 5.0),
-        (state.buffs.veneration, 4.0),
-        (state.buffs.innovation, 4.0),
-        (state.buffs.great_strides, 3.0),
-        (state.buffs.waste_not, 8.0),
-        (state.buffs.manipulation, 8.0),
-        (0u8, 5.0), // Final Appraisal 预留槽位
-    ];
-    for (i, &(turns, max_turns)) in timed_buffs.iter().enumerate() {
-        let base = 10 + 2 * i;
-        f[base] = if turns > 0 { 1.0 } else { 0.0 };
-        f[base + 1] = f32::from(turns) / max_turns;
+    // 3. 7 个计时 Buff：(is_active, turns * inv_max_turns)（14 维，保留跳过分支避免空槽写入）
+    let b = &state.buffs;
+    if b.muscle_memory > 0 {
+        f[10] = 1.0;
+        f[11] = f32::from(b.muscle_memory) * INV_5;
+    }
+    if b.veneration > 0 {
+        f[12] = 1.0;
+        f[13] = f32::from(b.veneration) * INV_4;
+    }
+    if b.innovation > 0 {
+        f[14] = 1.0;
+        f[15] = f32::from(b.innovation) * INV_4;
+    }
+    if b.great_strides > 0 {
+        f[16] = 1.0;
+        f[17] = f32::from(b.great_strides) * INV_3;
+    }
+    if b.waste_not > 0 {
+        f[18] = 1.0;
+        f[19] = f32::from(b.waste_not) * INV_8;
+    }
+    if b.manipulation > 0 {
+        f[20] = 1.0;
+        f[21] = f32::from(b.manipulation) * INV_8;
     }
 
     // 4. 离散触发 / 连击 / 限次标记（11 维）
-    f[24] = if state.step == 1 { 1.0 } else { 0.0 };
-    f[25] = if state.buffs.combo == ExpertCombo::BasicTouch {
-        1.0
-    } else {
-        0.0
-    };
-    f[26] = if state.buffs.combo == ExpertCombo::StandardTouch {
-        1.0
-    } else {
-        0.0
-    };
-    f[27] = 0.0; // Observed 预留槽位
-    f[28] = if state.buffs.expedience { 1.0 } else { 0.0 };
-    f[29] = if state.buffs.trained_perfection_active {
-        1.0
-    } else {
-        0.0
-    };
-    f[30] = if !state.buffs.trained_perfection_available {
-        1.0
-    } else {
-        0.0
-    };
-    f[31] = if state.buffs.heart_and_soul_active {
-        1.0
-    } else {
-        0.0
-    };
-    f[32] = if !state.buffs.heart_and_soul_available {
-        1.0
-    } else {
-        0.0
-    };
-    f[33] = if !state.buffs.quick_innovation_available {
-        1.0
-    } else {
-        0.0
-    };
-    f[34] = f32::from(state.buffs.careful_observation_charges) / 3.0;
+    if state.step == 1 {
+        f[24] = 1.0;
+    }
+    match b.combo {
+        ExpertCombo::BasicTouch => f[25] = 1.0,
+        ExpertCombo::StandardTouch => f[26] = 1.0,
+        ExpertCombo::None => {}
+    }
+    // f[27] = 0.0 (Observed 预留槽位)
+    if b.expedience {
+        f[28] = 1.0;
+    }
+    if b.trained_perfection_active {
+        f[29] = 1.0;
+    }
+    if !b.trained_perfection_available {
+        f[30] = 1.0;
+    }
+    if b.heart_and_soul_active {
+        f[31] = 1.0;
+    }
+    if !b.heart_and_soul_available {
+        f[32] = 1.0;
+    }
+    if !b.quick_innovation_available {
+        f[33] = 1.0;
+    }
+    if b.careful_observation_charges > 0 {
+        f[34] = f32::from(b.careful_observation_charges) * INV_3;
+    }
 
     // 5. 当前状态球 one-hot（10 维）
     f[35 + condition_index(state.condition)] = 1.0;
@@ -403,6 +415,7 @@ pub fn encode_features_v3_with_charges(
     weights: UtilityWeights,
     stellar_steady_hand_charges: u8,
 ) -> [f32; RL_FEATURE_DIM_V3] {
+    const INV_3: f32 = 1.0 / 3.0;
     let base = encode_features_v2(state, spec, quality_tiers, weights);
     let mut f = [0.0f32; RL_FEATURE_DIM_V3];
     f[..RL_FEATURE_DIM_V2].copy_from_slice(&base);
@@ -411,7 +424,7 @@ pub fn encode_features_v3_with_charges(
     } else {
         0.0
     };
-    f[61] = (f32::from(stellar_steady_hand_charges) / 3.0).clamp(0.0, 1.0);
+    f[61] = (f32::from(stellar_steady_hand_charges) * INV_3).clamp(0.0, 1.0);
     f
 }
 
@@ -446,6 +459,7 @@ pub fn encode_features_v4(
     quality_tiers: [u32; 3],
     weights: UtilityWeights,
 ) -> [f32; RL_FEATURE_DIM_V4] {
+    const INV_3: f32 = 1.0 / 3.0;
     let base = encode_features_v2(state, spec, quality_tiers, weights);
     let mut f = [0.0f32; RL_FEATURE_DIM_V4];
     f[..RL_FEATURE_DIM_V2].copy_from_slice(&base);
@@ -454,8 +468,12 @@ pub fn encode_features_v4(
     } else {
         0.0
     };
-    f[61] = (f32::from(state.steady_hand_charges) / 3.0).clamp(0.0, 1.0);
-    f[62] = (f32::from(state.steady_hand_left) / 3.0).clamp(0.0, 1.0);
+    if state.steady_hand_charges > 0 {
+        f[61] = (f32::from(state.steady_hand_charges) * INV_3).clamp(0.0, 1.0);
+    }
+    if state.steady_hand_left > 0 {
+        f[62] = (f32::from(state.steady_hand_left) * INV_3).clamp(0.0, 1.0);
+    }
     f
 }
 
@@ -525,12 +543,13 @@ pub fn encode_features_with_tiers(
 }
 
 /// 预计算的配方 / 效用权重 / 速度偏好静态特征模板：
-/// 在单次 PUCT 搜索入口构建一次，展开数百上千个叶子节点时仅写入动态状态字段，消除重复球表归一化与静态切片计算。
+/// 在单次 PUCT 搜索入口构建一次，展开数百上千个叶子节点时仅写入动态状态字段，
+/// 使用预计算倒数乘法并保留 `if buff > 0` 跳过分支，消除重复除法与静态切片计算。
 #[derive(Debug, Clone, Copy)]
 pub struct StaticFeatureContext {
     template: [f32; RL_FEATURE_DIM_V5],
-    bp: f32,
-    bq: f32,
+    inv_bp_20: f32,
+    inv_bq_40: f32,
     max_progress: u32,
     quality_tiers: [u32; 3],
     max_durability: u16,
@@ -548,6 +567,8 @@ impl StaticFeatureContext {
         let mut template = [0.0f32; RL_FEATURE_DIM_V5];
         let bp = spec.base_progress.max(1) as f32;
         let bq = spec.base_quality.max(1) as f32;
+        let inv_bp_20 = 1.0 / (bp * 20.0);
+        let inv_bq_40 = 1.0 / (bq * 40.0);
 
         let tier_max = quality_tiers[0].max(quality_tiers[1]).max(quality_tiers[2]);
         let q_ref = if weights.w_hq > 1e-6 {
@@ -555,7 +576,7 @@ impl StaticFeatureContext {
         } else {
             tier_max
         };
-        template[4] = (q_ref as f32 / bq) / 40.0;
+        template[4] = (q_ref as f32) * inv_bq_40;
 
         template[45] = if spec.specialist { 1.0 } else { 0.0 };
         let cond_probs = encode_condition_probs(spec);
@@ -577,8 +598,8 @@ impl StaticFeatureContext {
 
         Self {
             template,
-            bp,
-            bq,
+            inv_bp_20,
+            inv_bq_40,
             max_progress: spec.max_progress,
             quality_tiers,
             max_durability: spec.max_durability,
@@ -599,46 +620,54 @@ impl StaticFeatureContext {
     /// 编码动态 `ExpertState` 为 64 维特征向量（与 `encode_features_v5` 逐位等价，旧 `v1..v4` 模型前向自动切片）
     #[inline]
     pub fn encode(&self, state: &ExpertState) -> [f32; RL_FEATURE_DIM_V5] {
+        const INV_80: f32 = 1.0 / 80.0;
+        const INV_800: f32 = 1.0 / 800.0;
+        const INV_10: f32 = 0.1;
+        const INV_8: f32 = 0.125;
+        const INV_5: f32 = 0.2;
+        const INV_4: f32 = 0.25;
+        const INV_3: f32 = 1.0 / 3.0;
+
         let mut f = self.template;
 
         let rem_p = self.max_progress.saturating_sub(state.progress) as f32;
-        f[0] = (rem_p / self.bp) / 20.0;
-        f[1] = (self.quality_tiers[0].saturating_sub(state.quality) as f32 / self.bq) / 40.0;
-        f[2] = (self.quality_tiers[1].saturating_sub(state.quality) as f32 / self.bq) / 40.0;
-        f[3] = (self.quality_tiers[2].saturating_sub(state.quality) as f32 / self.bq) / 40.0;
+        f[0] = rem_p * self.inv_bp_20;
+        f[1] = (self.quality_tiers[0].saturating_sub(state.quality) as f32) * self.inv_bq_40;
+        f[2] = (self.quality_tiers[1].saturating_sub(state.quality) as f32) * self.inv_bq_40;
+        f[3] = (self.quality_tiers[2].saturating_sub(state.quality) as f32) * self.inv_bq_40;
 
         let eff_max_dur = self.max_durability.max(state.durability);
         let eff_max_cp = self.max_cp.max(state.cp);
-        f[5] = f32::from(state.durability) / 80.0;
-        f[6] = f32::from(eff_max_dur.saturating_sub(state.durability)) / 80.0;
-        f[7] = f32::from(state.cp) / 800.0;
-        f[8] = f32::from(eff_max_cp.saturating_sub(state.cp)) / 800.0;
-        f[9] = f32::from(state.buffs.inner_quiet) / 10.0;
+        f[5] = f32::from(state.durability) * INV_80;
+        f[6] = f32::from(eff_max_dur.saturating_sub(state.durability)) * INV_80;
+        f[7] = f32::from(state.cp) * INV_800;
+        f[8] = f32::from(eff_max_cp.saturating_sub(state.cp)) * INV_800;
+        f[9] = f32::from(state.buffs.inner_quiet) * INV_10;
 
         let b = &state.buffs;
         if b.muscle_memory > 0 {
             f[10] = 1.0;
-            f[11] = f32::from(b.muscle_memory) / 5.0;
+            f[11] = f32::from(b.muscle_memory) * INV_5;
         }
         if b.veneration > 0 {
             f[12] = 1.0;
-            f[13] = f32::from(b.veneration) / 4.0;
+            f[13] = f32::from(b.veneration) * INV_4;
         }
         if b.innovation > 0 {
             f[14] = 1.0;
-            f[15] = f32::from(b.innovation) / 4.0;
+            f[15] = f32::from(b.innovation) * INV_4;
         }
         if b.great_strides > 0 {
             f[16] = 1.0;
-            f[17] = f32::from(b.great_strides) / 3.0;
+            f[17] = f32::from(b.great_strides) * INV_3;
         }
         if b.waste_not > 0 {
             f[18] = 1.0;
-            f[19] = f32::from(b.waste_not) / 8.0;
+            f[19] = f32::from(b.waste_not) * INV_8;
         }
         if b.manipulation > 0 {
             f[20] = 1.0;
-            f[21] = f32::from(b.manipulation) / 8.0;
+            f[21] = f32::from(b.manipulation) * INV_8;
         }
 
         if state.step == 1 {
@@ -667,12 +696,18 @@ impl StaticFeatureContext {
         if !b.quick_innovation_available {
             f[33] = 1.0;
         }
-        f[34] = f32::from(b.careful_observation_charges) / 3.0;
+        if b.careful_observation_charges > 0 {
+            f[34] = f32::from(b.careful_observation_charges) * INV_3;
+        }
 
         f[35 + condition_index(state.condition)] = 1.0;
 
-        f[61] = (f32::from(state.steady_hand_charges) / 3.0).clamp(0.0, 1.0);
-        f[62] = (f32::from(state.steady_hand_left) / 3.0).clamp(0.0, 1.0);
+        if state.steady_hand_charges > 0 {
+            f[61] = (f32::from(state.steady_hand_charges) * INV_3).clamp(0.0, 1.0);
+        }
+        if state.steady_hand_left > 0 {
+            f[62] = (f32::from(state.steady_hand_left) * INV_3).clamp(0.0, 1.0);
+        }
 
         f
     }
@@ -1997,6 +2032,49 @@ mod tests {
             assert!(
                 (simd_logits[a] - ref_logits[a]).abs() < 2e-5,
                 "H=192/3B logit[{a}] mismatch: simd={} ref={}",
+                simd_logits[a],
+                ref_logits[a]
+            );
+        }
+        assert!((simd_vp.value - ref_vp.value).abs() < 1e-5);
+        assert!((simd_vp.p_complete - ref_vp.p_complete).abs() < 1e-5);
+        assert!((simd_vp.p_full_quality - ref_vp.p_full_quality).abs() < 1e-5);
+        let s_simd = simd_vp.expected_steps.expect("v5 expected_steps");
+        let s_ref = ref_vp.expected_steps.expect("v5 expected_steps");
+        assert!((s_simd - s_ref).abs() < 1e-3);
+    }
+
+    #[test]
+    fn expv_v5_h384_4resblock_zero_heap_stack_path_equivalence() {
+        const { assert!(RL_MAX_STACK_HIDDEN >= 512) };
+        const { assert!(384 <= RL_MAX_STACK_HIDDEN) };
+
+        let mut model = ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 384, 4);
+        let mut seed = 0x384B_4000_5EED_0001u64;
+        let mut next_f32 = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            (u - 0.5) * 0.2
+        };
+        model.visit_params_mut(|slice| {
+            for v in slice.iter_mut() {
+                *v = next_f32();
+            }
+        });
+        model.rebuild_simd_views();
+
+        let mut feat = [0.0f32; RL_FEATURE_DIM_V5];
+        for f in &mut feat {
+            *f = next_f32() * 4.0;
+        }
+        let (simd_logits, simd_vp) = model.forward_infer_full(&feat);
+        let (ref_logits, ref_vp) = model.forward_infer_full_scalar(&feat);
+        for a in 0..RL_ACTION_DIM_V5 {
+            assert!(
+                (simd_logits[a] - ref_logits[a]).abs() < 2e-5,
+                "H=384/4B logit[{a}] mismatch: simd={} ref={}",
                 simd_logits[a],
                 ref_logits[a]
             );

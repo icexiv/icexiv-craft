@@ -18,9 +18,12 @@ use craft_sim::{
     ExpertState,
 };
 
-/// Bounded cache capacity (power of two). `8192 * 24 bytes = 192 KiB` (strictly <= 512 KiB).
+/// Bounded cache capacity (power of two). `8192 * 16 bytes = 128 KiB` (zero cache-line splits, 4 entries/line).
 pub const FINISH_CACHE_SLOTS: usize = 8192;
 const FINISH_CACHE_MASK: usize = FINISH_CACHE_SLOTS - 1;
+const FINISH_CACHE_GEN_MASK: u16 = 0x3FFF; // 14-bit generation folded into key[50..64]
+const FINISH_CACHE_OK_REM_MASK: u32 = 0x03FF_FFFF; // 26-bit prog_rem (up to 67M)
+const FINISH_CACHE_ACTION_SHIFT: u32 = 26;
 
 /// Effective pure-progress step horizon when no artificial `max_steps_limit` is active (`None`).
 /// Fits cleanly into the 7-bit packed horizon field (`<= 127`) while far exceeding any feasible
@@ -62,23 +65,64 @@ pub struct SafeActionMaskResult {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+#[repr(C, align(16))]
 struct FinishCacheEntry {
-    /// Exact packed progress-only state + `steps_rem` key (`0` = unused).
+    /// Lower 49 bits: packed progress-only state + `steps_rem`; upper 14 bits (`50..64`): `generation` (`1..=16383`).
+    /// `0` means unused.
     key: u64,
-    /// Largest `prog_rem` proven REACHABLE from `(key, steps_rem)`.
-    proven_max_ok_rem: u32,
+    /// Lower 26 bits: largest `prog_rem` proven REACHABLE; upper 6 bits: `best_action_plus1` (`0` = none).
+    ok_and_action: u32,
     /// Smallest `prog_rem` proven UNREACHABLE from `(key, steps_rem)` (`u32::MAX` = unknown).
     proven_min_fail_rem: u32,
-    /// Generation tag for O(1) cache invalidation across recipe specs.
-    generation: u16,
-    /// Optional best first action index + 1 (`0` = none).
-    best_action_plus1: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<FinishCacheEntry>() == 16);
+
+impl FinishCacheEntry {
+    #[inline(always)]
+    fn proven_max_ok_rem(self) -> u32 {
+        self.ok_and_action & FINISH_CACHE_OK_REM_MASK
+    }
+
+    #[inline(always)]
+    fn best_action_plus1(self) -> u8 {
+        (self.ok_and_action >> FINISH_CACHE_ACTION_SHIFT) as u8
+    }
+
+    #[inline(always)]
+    fn pack_ok_and_action(ok_rem: u32, action_plus1: u8) -> u32 {
+        (ok_rem & FINISH_CACHE_OK_REM_MASK) | (u32::from(action_plus1) << FINISH_CACHE_ACTION_SHIFT)
+    }
+}
+
+/// Fast structural key capturing every `ExpertRecipeSpec` field used by `SpecProgressParams`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpecQuickKey {
+    bp: u32,
+    max_progress: u32,
+    max_durability: u16,
+    max_cp: u16,
+    job_level: u8,
+    flags: u8,
+}
+
+impl SpecQuickKey {
+    #[inline(always)]
+    fn from_spec(spec: &ExpertRecipeSpec) -> Self {
+        Self {
+            bp: spec.base_progress.max(1),
+            max_progress: spec.max_progress,
+            max_durability: spec.max_durability,
+            max_cp: spec.max_cp,
+            job_level: spec.job_level,
+            flags: u8::from(spec.manipulation_unlocked) | (u8::from(spec.specialist) << 1),
+        }
+    }
 }
 
 /// Precomputed per-recipe pure-progress constants & Lagrangian pricing parameters.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct SpecProgressParams {
-    spec_fingerprint: u64,
     job_level: u8,
     specialist: bool,
     p_basic: u32,
@@ -209,21 +253,7 @@ impl SpecProgressParams {
             }
         }
 
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mix = |h: &mut u64, v: u64| {
-            *h ^= v;
-            *h = h.wrapping_mul(0x0100_0000_01b3);
-        };
-        mix(&mut h, u64::from(bp));
-        mix(&mut h, u64::from(spec.max_progress));
-        mix(&mut h, u64::from(spec.max_durability));
-        mix(&mut h, u64::from(spec.max_cp));
-        mix(&mut h, u64::from(lv));
-        mix(&mut h, u64::from(spec.manipulation_unlocked));
-        mix(&mut h, u64::from(spec.specialist));
-
         Self {
-            spec_fingerprint: h,
             job_level: lv,
             specialist: spec.specialist,
             p_basic,
@@ -245,11 +275,12 @@ impl SpecProgressParams {
 
 /// Independent MIT pure-progress deterministic completion oracle.
 ///
-/// Memory footprint: ~192 KiB bounded cache (`8192` slots), zero cold-start precomputation.
+/// Memory footprint: 128 KiB bounded cache (`8192 × 16 B`, zero cache-line splits), zero cold-start precomputation.
 pub struct ProgressFinishOracle {
     cache: Vec<FinishCacheEntry>,
     generation: u16,
-    cached_spec_fp: u64,
+    cached_spec_key: Option<SpecQuickKey>,
+    cached_params: SpecProgressParams,
 }
 
 impl Default for ProgressFinishOracle {
@@ -259,32 +290,37 @@ impl Default for ProgressFinishOracle {
 }
 
 impl ProgressFinishOracle {
-    /// Creates a new oracle with an empty 8,192-slot dominance cache (~192 KiB, 0 ms cold start).
+    /// Creates a new oracle with an empty 8,192-slot dominance cache (128 KiB, 0 ms cold start).
     pub fn new() -> Self {
         Self {
             cache: vec![FinishCacheEntry::default(); FINISH_CACHE_SLOTS],
             generation: 1,
-            cached_spec_fp: 0,
+            cached_spec_key: None,
+            cached_params: SpecProgressParams::default(),
         }
     }
 
-    #[inline]
-    fn prepare_for_spec(&mut self, params: &SpecProgressParams) {
-        if self.cached_spec_fp != params.spec_fingerprint {
-            self.cached_spec_fp = params.spec_fingerprint;
-            self.generation = self.generation.wrapping_add(1);
-            if self.generation == 0 {
-                for e in &mut self.cache {
-                    e.generation = 0;
-                    e.key = 0;
-                }
-                self.generation = 1;
+    #[inline(always)]
+    fn get_or_update_params(&mut self, spec: &ExpertRecipeSpec) -> SpecProgressParams {
+        let qk = SpecQuickKey::from_spec(spec);
+        if self.cached_spec_key == Some(qk) {
+            return self.cached_params;
+        }
+        let params = SpecProgressParams::from_spec(spec);
+        self.cached_spec_key = Some(qk);
+        self.cached_params = params;
+        self.generation = (self.generation.wrapping_add(1)) & FINISH_CACHE_GEN_MASK;
+        if self.generation == 0 {
+            for e in &mut self.cache {
+                e.key = 0;
             }
+            self.generation = 1;
         }
+        params
     }
 
-    #[inline]
-    fn pack_progress_key(state: &ExpertState, steps_rem: u8) -> u64 {
+    #[inline(always)]
+    fn pack_progress_key(state: &ExpertState, steps_rem: u8, generation: u16) -> u64 {
         let dur = u64::from(state.durability.min(127));
         let cp = u64::from(state.cp.min(1023));
         let ven = u64::from(state.buffs.veneration.min(7));
@@ -311,7 +347,8 @@ impl ProgressFinishOracle {
         let is_good = u64::from(state.condition == CraftCondition::Good);
         let sr = u64::from(steps_rem.min(127));
 
-        dur | (cp << 7)
+        let k49 = dur
+            | (cp << 7)
             | (ven << 17)
             | (wn << 20)
             | (mm << 24)
@@ -322,8 +359,8 @@ impl ProgressFinishOracle {
             | (hs << 38)
             | (step1 << 40)
             | (is_good << 41)
-            | (sr << 42)
-            | (1u64 << 63)
+            | (sr << 42);
+        k49 | ((u64::from(generation) & u64::from(FINISH_CACHE_GEN_MASK)) << 50)
     }
 
     #[inline]
@@ -731,6 +768,18 @@ impl ProgressFinishOracle {
         spec: &ExpertRecipeSpec,
         max_steps_rem: u8,
     ) -> bool {
+        let params = self.get_or_update_params(spec);
+        self.can_finish_with_params(state, spec, &params, max_steps_rem)
+    }
+
+    #[inline]
+    fn can_finish_with_params(
+        &mut self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        params: &SpecProgressParams,
+        max_steps_rem: u8,
+    ) -> bool {
         if state.is_completed(spec) {
             return true;
         }
@@ -739,26 +788,53 @@ impl ProgressFinishOracle {
         }
         let horizon = max_steps_rem.min(127);
         let prog_rem = spec.max_progress.saturating_sub(state.progress);
-        let params = SpecProgressParams::from_spec(spec);
 
-        // 1. O(1) Lagrangian upper-bound rejection.
-        if Self::upper_bound_progress_with_params(state, &params, horizon) < prog_rem {
+        // 1. Cache-First dominance probe (~5 ns on hit, before upper-bound / greedy / DFS).
+        let cacheable = matches!(
+            state.condition,
+            CraftCondition::Normal | CraftCondition::Good
+        );
+        let (key, slot) = if cacheable {
+            let k = Self::pack_progress_key(state, horizon, self.generation);
+            let s = Self::cache_slot(k);
+            let entry = self.cache[s];
+            if entry.key == k {
+                if prog_rem >= entry.proven_min_fail_rem {
+                    return false;
+                }
+                if prog_rem <= entry.proven_max_ok_rem() {
+                    return true;
+                }
+            }
+            (k, s)
+        } else {
+            (0, 0)
+        };
+
+        // 2. O(1) Lagrangian upper-bound rejection.
+        let ub = Self::upper_bound_progress_with_params(state, params, horizon);
+        if ub < prog_rem {
+            if cacheable {
+                self.record_cache_fail(slot, key, ub.saturating_add(1).min(prog_rem));
+            }
             return false;
         }
 
-        // 2. O(1) high-margin greedy witness fast path (< 0.5 us).
-        if Self::greedy_deterministic_finish_fast(state, spec, &params, horizon).is_some() {
+        // 3. O(1) high-margin greedy witness fast path (< 0.5 us), cached for future hits.
+        if Self::greedy_deterministic_finish_fast(state, spec, params, horizon).is_some() {
+            if cacheable {
+                self.record_cache_ok_no_hint(slot, key, prog_rem);
+            }
             return true;
         }
 
-        // 3. Bounded branch-and-bound + dominance cache (exact in tight boundary zone).
-        self.prepare_for_spec(&params);
+        // 4. Bounded branch-and-bound + dominance cache (exact in tight boundary zone).
         let canonical = Self::strip_quality_state(state);
         let mut node_budget: u32 = 384;
         self.dfs_can_finish(
             &canonical,
             spec,
-            &params,
+            params,
             prog_rem,
             horizon,
             &mut node_budget,
@@ -838,14 +914,14 @@ impl ProgressFinishOracle {
             CraftCondition::Normal | CraftCondition::Good
         );
         let (key, slot) = if cacheable {
-            let k = Self::pack_progress_key(state, steps_rem);
+            let k = Self::pack_progress_key(state, steps_rem, self.generation);
             let s = Self::cache_slot(k);
             let entry = self.cache[s];
-            if entry.generation == self.generation && entry.key == k {
+            if entry.key == k {
                 if prog_rem >= entry.proven_min_fail_rem {
                     return false;
                 }
-                if out_seq.is_none() && prog_rem <= entry.proven_max_ok_rem {
+                if out_seq.is_none() && prog_rem <= entry.proven_max_ok_rem() {
                     return true;
                 }
             }
@@ -867,10 +943,9 @@ impl ProgressFinishOracle {
 
         let hint_act = if cacheable {
             let e = self.cache[slot];
-            if e.generation == self.generation && e.key == key && e.best_action_plus1 > 0 {
-                ExpertAction::ALL
-                    .get((e.best_action_plus1 - 1) as usize)
-                    .copied()
+            let hint_p1 = e.best_action_plus1();
+            if e.key == key && hint_p1 > 0 {
+                ExpertAction::ALL.get((hint_p1 - 1) as usize).copied()
             } else {
                 None
             }
@@ -980,31 +1055,48 @@ impl ProgressFinishOracle {
 
     #[inline]
     fn record_cache_ok(&mut self, slot: usize, key: u64, prog_rem: u32, act: ExpertAction) {
+        if prog_rem > FINISH_CACHE_OK_REM_MASK {
+            return;
+        }
+        let act_p1 = (act.bit_index() as u8) + 1;
         let entry = &mut self.cache[slot];
-        if entry.generation != self.generation || entry.key != key {
+        if entry.key != key {
             *entry = FinishCacheEntry {
                 key,
-                proven_max_ok_rem: prog_rem,
+                ok_and_action: FinishCacheEntry::pack_ok_and_action(prog_rem, act_p1),
                 proven_min_fail_rem: u32::MAX,
-                generation: self.generation,
-                best_action_plus1: (act.bit_index() as u8) + 1,
             };
-        } else if prog_rem >= entry.proven_max_ok_rem {
-            entry.proven_max_ok_rem = prog_rem;
-            entry.best_action_plus1 = (act.bit_index() as u8) + 1;
+        } else if prog_rem >= entry.proven_max_ok_rem() {
+            entry.ok_and_action = FinishCacheEntry::pack_ok_and_action(prog_rem, act_p1);
+        }
+    }
+
+    #[inline]
+    fn record_cache_ok_no_hint(&mut self, slot: usize, key: u64, prog_rem: u32) {
+        if prog_rem > FINISH_CACHE_OK_REM_MASK {
+            return;
+        }
+        let entry = &mut self.cache[slot];
+        if entry.key != key {
+            *entry = FinishCacheEntry {
+                key,
+                ok_and_action: FinishCacheEntry::pack_ok_and_action(prog_rem, 0),
+                proven_min_fail_rem: u32::MAX,
+            };
+        } else if prog_rem > entry.proven_max_ok_rem() {
+            let hint = entry.best_action_plus1();
+            entry.ok_and_action = FinishCacheEntry::pack_ok_and_action(prog_rem, hint);
         }
     }
 
     #[inline]
     fn record_cache_fail(&mut self, slot: usize, key: u64, prog_rem: u32) {
         let entry = &mut self.cache[slot];
-        if entry.generation != self.generation || entry.key != key {
+        if entry.key != key {
             *entry = FinishCacheEntry {
                 key,
-                proven_max_ok_rem: 0,
+                ok_and_action: 0,
                 proven_min_fail_rem: prog_rem,
-                generation: self.generation,
-                best_action_plus1: 0,
             };
         } else if prog_rem < entry.proven_min_fail_rem {
             entry.proven_min_fail_rem = prog_rem;
@@ -1027,12 +1119,11 @@ impl ProgressFinishOracle {
         }
         let horizon = max_steps_rem.min(127);
         let prog_rem = spec.max_progress.saturating_sub(state.progress);
-        let params = SpecProgressParams::from_spec(spec);
+        let params = self.get_or_update_params(spec);
         if Self::upper_bound_progress_with_params(state, &params, horizon) < prog_rem {
             return None;
         }
 
-        self.prepare_for_spec(&params);
         let canonical = Self::strip_quality_state(state);
 
         let iddfs_max = horizon.min(14);
@@ -1126,20 +1217,27 @@ impl ProgressFinishOracle {
         None
     }
 
-    /// Computes the deterministic-completion safety action mask at `state` within `max_steps_rem`.
+    /// Zero-allocation stack variant of `safe_action_mask`, hoisting `SpecProgressParams` outside
+    /// the 35-action loop and avoiding all heap `Vec` allocations.
     ///
-    /// Never returns an empty mask when at least one legal action exists (graceful 3-tier fallback).
-    pub fn safe_action_mask(
+    /// Returns `(actions_buf, len, mask, has_guaranteed_safe)`.
+    pub fn safe_action_mask_stack(
         &mut self,
         state: &ExpertState,
         spec: &ExpertRecipeSpec,
         max_steps_rem: u8,
-    ) -> SafeActionMaskResult {
+    ) -> ([ExpertAction; 35], usize, [bool; 35], bool) {
         let horizon = max_steps_rem.min(127);
-        let mut guaranteed: Vec<ExpertAction> = Vec::with_capacity(35);
-        let mut success_finishable: Vec<(u8, ExpertAction)> = Vec::new();
-        let mut non_instant_break: Vec<ExpertAction> = Vec::new();
-        let mut all_legal: Vec<ExpertAction> = Vec::with_capacity(35);
+        let params = self.get_or_update_params(spec);
+
+        let mut guaranteed = [ExpertAction::MuscleMemory; 35];
+        let mut guaranteed_len = 0usize;
+        let mut success_finishable = [(0u8, ExpertAction::MuscleMemory); 35];
+        let mut success_len = 0usize;
+        let mut non_instant_break = [ExpertAction::MuscleMemory; 35];
+        let mut non_break_len = 0usize;
+        let mut all_legal = [ExpertAction::MuscleMemory; 35];
+        let mut all_len = 0usize;
 
         let worst_next_cond = if state.condition == CraftCondition::GoodOmen {
             CraftCondition::Good
@@ -1151,7 +1249,8 @@ impl ProgressFinishOracle {
             if !ExpertSim::is_legal(state, spec, act) {
                 continue;
             }
-            all_legal.push(act);
+            all_legal[all_len] = act;
+            all_len += 1;
 
             let rate = ExpertSim::success_rate(state, act);
             let next_cond = if act == ExpertAction::CarefulObservation {
@@ -1174,56 +1273,86 @@ impl ProgressFinishOracle {
             if ok_ns.is_broken(spec) {
                 continue;
             }
-            non_instant_break.push(act);
+            non_instant_break[non_break_len] = act;
+            non_break_len += 1;
 
-            let ok_finishable =
-                ok_ns.is_completed(spec) || self.can_finish(&ok_ns, spec, steps_after);
+            let ok_finishable = ok_ns.is_completed(spec)
+                || self.can_finish_with_params(&ok_ns, spec, &params, steps_after);
             if !ok_finishable {
                 continue;
             }
 
             if rate >= 100 {
-                guaranteed.push(act);
+                guaranteed[guaranteed_len] = act;
+                guaranteed_len += 1;
             } else {
                 let fail_ok = ExpertSim::apply_step(state, spec, act, false, next_cond)
                     .is_some_and(|fo| {
                         !fo.next_state.is_broken(spec)
-                            && self.can_finish(&fo.next_state, spec, steps_after)
+                            && self.can_finish_with_params(
+                                &fo.next_state,
+                                spec,
+                                &params,
+                                steps_after,
+                            )
                     });
                 if fail_ok {
-                    guaranteed.push(act);
+                    guaranteed[guaranteed_len] = act;
+                    guaranteed_len += 1;
                 } else {
-                    success_finishable.push((rate, act));
+                    success_finishable[success_len] = (rate, act);
+                    success_len += 1;
                 }
             }
         }
 
-        let (chosen, has_guaranteed_safe) = if !guaranteed.is_empty() {
-            (guaranteed, true)
-        } else if !success_finishable.is_empty() {
-            let max_rate = success_finishable
-                .iter()
-                .map(|(r, _)| *r)
-                .max()
-                .unwrap_or(0);
-            let kept: Vec<ExpertAction> = success_finishable
-                .into_iter()
-                .filter(|(r, _)| *r + 25 >= max_rate)
-                .map(|(_, a)| a)
-                .collect();
-            (kept, false)
-        } else if !non_instant_break.is_empty() {
-            (non_instant_break, false)
+        let mut chosen = [ExpertAction::MuscleMemory; 35];
+        let (chosen_len, has_guaranteed_safe) = if guaranteed_len > 0 {
+            chosen[..guaranteed_len].copy_from_slice(&guaranteed[..guaranteed_len]);
+            (guaranteed_len, true)
+        } else if success_len > 0 {
+            let mut max_rate = 0u8;
+            for &(r, _) in &success_finishable[..success_len] {
+                if r > max_rate {
+                    max_rate = r;
+                }
+            }
+            let mut kept_len = 0usize;
+            for &(r, a) in &success_finishable[..success_len] {
+                if r + 25 >= max_rate {
+                    chosen[kept_len] = a;
+                    kept_len += 1;
+                }
+            }
+            (kept_len, false)
+        } else if non_break_len > 0 {
+            chosen[..non_break_len].copy_from_slice(&non_instant_break[..non_break_len]);
+            (non_break_len, false)
         } else {
-            (all_legal, false)
+            chosen[..all_len].copy_from_slice(&all_legal[..all_len]);
+            (all_len, false)
         };
 
         let mut mask = [false; 35];
-        for &act in &chosen {
+        for &act in &chosen[..chosen_len] {
             mask[act.bit_index() as usize] = true;
         }
+        (chosen, chosen_len, mask, has_guaranteed_safe)
+    }
+
+    /// Computes the deterministic-completion safety action mask at `state` within `max_steps_rem`.
+    ///
+    /// Never returns an empty mask when at least one legal action exists (graceful 3-tier fallback).
+    pub fn safe_action_mask(
+        &mut self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        max_steps_rem: u8,
+    ) -> SafeActionMaskResult {
+        let (chosen, chosen_len, mask, has_guaranteed_safe) =
+            self.safe_action_mask_stack(state, spec, max_steps_rem);
         SafeActionMaskResult {
-            actions: chosen,
+            actions: chosen[..chosen_len].to_vec(),
             mask,
             has_guaranteed_safe,
         }
@@ -1307,7 +1436,9 @@ mod tests {
     #[test]
     fn oracle_cache_size_within_512kib_and_zero_cold_start() {
         let entry_bytes = std::mem::size_of::<FinishCacheEntry>();
+        assert_eq!(entry_bytes, 16, "FinishCacheEntry must be compact 16 B");
         let total_bytes = entry_bytes * FINISH_CACHE_SLOTS;
+        assert_eq!(total_bytes, 128 * 1024);
         assert!(
             total_bytes <= 512 * 1024,
             "cache must be <= 512 KiB, got {total_bytes} bytes"
@@ -1317,6 +1448,42 @@ mod tests {
         let spec = damaged_waterway_component_preset(&prof);
         let init = ExpertState::initial(&spec);
         assert!(oracle.can_finish(&init, &spec, UNLIMITED_FINISH_HORIZON));
+        // Second call must hit cache-first path consistently
+        assert!(oracle.can_finish(&init, &spec, UNLIMITED_FINISH_HORIZON));
+    }
+
+    #[test]
+    fn oracle_cache_first_spec_invalidation_and_stack_mask_consistency() {
+        let mut oracle = ProgressFinishOracle::new();
+        let spec_a = make_spec(100, 2000, 60, 400, 300, false, 0);
+        let spec_b = make_spec(100, 2000, 60, 400, 100, false, 0);
+
+        let mut st = ExpertState::initial(&spec_a);
+        st.step = 20;
+        st.progress = 1100; // prog_rem = 900
+        st.durability = 20;
+        st.cp = 24;
+        st.buffs.trained_perfection_available = false;
+
+        // Finish feasible under bp=300 (Groundwork = 1080 >= 900)
+        assert!(oracle.can_finish(&st, &spec_a, UNLIMITED_FINISH_HORIZON));
+        // Dominance hit: smaller prog_rem (progress=1500 -> rem=500 <= 900) also succeeds via cache
+        let mut st_easier = st;
+        st_easier.progress = 1500;
+        assert!(oracle.can_finish(&st_easier, &spec_a, UNLIMITED_FINISH_HORIZON));
+
+        // Switching to harder spec_b (bp=100 -> Groundwork = 360 < 900) must invalidate cache cleanly
+        assert!(!oracle.can_finish(&st, &spec_b, UNLIMITED_FINISH_HORIZON));
+        // Repeat query hits fail cache entry
+        assert!(!oracle.can_finish(&st, &spec_b, UNLIMITED_FINISH_HORIZON));
+
+        // Stack mask and Vec mask must match identically
+        let res_vec = oracle.safe_action_mask(&st, &spec_a, UNLIMITED_FINISH_HORIZON);
+        let (buf, len, mask, guaranteed) =
+            oracle.safe_action_mask_stack(&st, &spec_a, UNLIMITED_FINISH_HORIZON);
+        assert_eq!(guaranteed, res_vec.has_guaranteed_safe);
+        assert_eq!(mask, res_vec.mask);
+        assert_eq!(&buf[..len], res_vec.actions.as_slice());
     }
 
     #[test]

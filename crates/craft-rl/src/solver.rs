@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -482,6 +483,10 @@ const fn default_tree_reuse() -> bool {
     true
 }
 
+const fn default_adaptive_time() -> bool {
+    true
+}
+
 /// 多档收藏 / 宇宙探索三档配方目标预设（默认 `MultiTier` 保底权重，可切换 `TopTier` 冲最高档）
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -602,6 +607,9 @@ pub struct ExpertSolverConfig {
     /// 决策节点回传聚合模式（默认 `SampleMean`）
     #[serde(default)]
     pub decision_backup_mode: DecisionBackupMode,
+    /// 是否启用零负债动态单步时间预算分配（ATM：强迫/压倒优势/必胜步早停，并将省时结转给中盘胶着分叉步，默认 `true`）
+    #[serde(default = "default_adaptive_time")]
+    pub enable_adaptive_time: bool,
 }
 
 impl Default for ExpertSolverConfig {
@@ -619,6 +627,7 @@ impl Default for ExpertSolverConfig {
             collectible_goal_mode: CollectibleGoalMode::MultiTier,
             enable_tree_reuse: true,
             decision_backup_mode: DecisionBackupMode::SampleMean,
+            enable_adaptive_time: true,
         }
     }
 }
@@ -1633,6 +1642,9 @@ pub struct ExpertOnlineSolver {
     sh_det: ShDetConfig,
     /// 单制作会话内跨步复用的有界 DAG 搜索树（按需懒初始化，0ms 冷启动）
     search_cache: Mutex<Option<PersistentRlTree>>,
+    /// 懒初始化的持久化多线程共享 DAG 搜索池（`num_threads - 1` 工作线程，Drop 优雅退出）
+    par_pool: Mutex<Option<PersistentSearchPool>>,
+    reset_epoch: Arc<AtomicU64>,
 }
 
 impl Default for ExpertOnlineSolver {
@@ -1650,6 +1662,8 @@ impl ExpertOnlineSolver {
             config,
             sh_det: ShDetConfig::default(),
             search_cache: Mutex::new(None),
+            par_pool: Mutex::new(None),
+            reset_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1667,6 +1681,8 @@ impl ExpertOnlineSolver {
             config,
             sh_det: ShDetConfig::default(),
             search_cache: Mutex::new(None),
+            par_pool: Mutex::new(None),
+            reset_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1707,7 +1723,7 @@ impl ExpertOnlineSolver {
     }
 
     pub fn with_budget_ms(mut self, budget_ms: u64) -> Self {
-        self.config.budget_ms = budget_ms.max(20);
+        self.config.budget_ms = budget_ms.max(1);
         self
     }
 
@@ -1743,19 +1759,43 @@ impl ExpertOnlineSolver {
         self
     }
 
+    pub fn with_adaptive_time(mut self, enabled: bool) -> Self {
+        self.config.enable_adaptive_time = enabled;
+        self
+    }
+
     /// 显式清空并释放本求解器实例持有的跨步搜索树与置换表内存
     pub fn clear_search_cache(&self) {
+        self.reset_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.search_cache.lock() {
             *guard = None;
+        }
+        if let Ok(mut pool_guard) = self.par_pool.lock()
+            && let Some(ref mut pool) = *pool_guard
+            && let Ok(mut tree) = pool.shared_vl_tree.lock()
+        {
+            tree.initialized = false;
+            tree.time_bank_ms = 0.0;
+            tree.arena.release_memory();
         }
     }
 
     /// 跨局清空搜索树内容但保留已分配的固定容量底层缓冲（零堆抖动、防 glibc 碎片）
     pub fn reset_search_cache(&self) {
+        self.reset_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.search_cache.lock()
             && let Some(ref mut tree) = *guard
         {
             tree.initialized = false;
+            tree.time_bank_ms = 0.0;
+            tree.arena.reset(0, 48);
+        }
+        if let Ok(mut pool_guard) = self.par_pool.lock()
+            && let Some(ref mut pool) = *pool_guard
+            && let Ok(mut tree) = pool.shared_vl_tree.lock()
+        {
+            tree.initialized = false;
+            tree.time_bank_ms = 0.0;
             tree.arena.reset(0, 48);
         }
     }
@@ -2231,13 +2271,17 @@ impl ExpertOnlineSolver {
         // 避免在中盘错误封杀高难必需的比尔格/高速制作/仓促高期望线路。
         let use_root_oracle =
             quality_met || state.durability <= 10 || explicit_rem.is_some_and(|r| r <= 8);
-        let oracle_safe = use_root_oracle
-            .then(|| with_tls_finish_oracle(|o| o.safe_action_mask(state, spec, horizon)));
-        let root_safe_mask = oracle_safe
+        let oracle_safe_stack = use_root_oracle.then(|| {
+            with_tls_finish_oracle(|o| {
+                let (_, _, mask, has_safe) = o.safe_action_mask_stack(state, spec, horizon);
+                (mask, has_safe)
+            })
+        });
+        let root_safe_mask = oracle_safe_stack
             .as_ref()
-            .filter(|r| r.has_guaranteed_safe)
-            .map(|r| &r.mask);
-        let effective_budget_ms = self.config.budget_ms.max(20);
+            .filter(|(_, has_safe)| *has_safe)
+            .map(|(mask, _)| mask);
+        let effective_budget_ms = self.config.budget_ms.max(1);
         let deadline = start + Duration::from_millis(effective_budget_ms);
         let num_threads = if self.sh_det.max_sims.is_some() {
             1
@@ -2836,32 +2880,72 @@ impl ExpertOnlineSolver {
         // 避免在中盘错误封杀高难必需的比尔格/高速制作/仓促高期望线路。
         let use_root_oracle =
             quality_met || state.durability <= 10 || explicit_rem.is_some_and(|r| r <= 8);
-        let oracle_safe = use_root_oracle
-            .then(|| with_tls_finish_oracle(|o| o.safe_action_mask(state, spec, horizon)));
-        let root_safe_mask = oracle_safe
+        let oracle_safe_stack = use_root_oracle.then(|| {
+            with_tls_finish_oracle(|o| {
+                let (_, _, mask, has_safe) = o.safe_action_mask_stack(state, spec, horizon);
+                (mask, has_safe)
+            })
+        });
+        let root_safe_mask = oracle_safe_stack
             .as_ref()
-            .filter(|r| r.has_guaranteed_safe)
-            .map(|r| &r.mask);
-        let effective_budget_ms = self.config.budget_ms.max(20);
-        let deadline = start + Duration::from_millis(effective_budget_ms);
+            .filter(|(_, has_safe)| *has_safe)
+            .map(|(mask, _)| mask);
+        let effective_budget_ms = self.config.budget_ms.max(1);
+        let mut deadline = start + Duration::from_millis(effective_budget_ms);
         let num_threads = self.config.num_threads.clamp(1, 4);
 
         let mut merged: HashMap<ExpertAction, RlRootActionStats> = HashMap::new();
-        let mut total_sims = 0u64;
-        let mut root_val_sum = 0.0f64;
-        let mut root_comp_sum = 0.0f64;
-        let mut root_mq_sum = 0.0f64;
-        let mut root_steps_sum = 0.0f64;
-        let mut root_visits_total = 0u64;
+        let total_sims: u64;
+        let root_val_sum: f64;
+        let root_comp_sum: f64;
+        let root_mq_sum: f64;
+        let root_steps_sum: f64;
+        let root_visits_total: u64;
 
-        let run_primary = |root_state: ExpertState| -> RlPuctWorkerResult {
-            if self.config.enable_tree_reuse
+        let build_atm_spec = |bank_ms: f64| -> Option<AtmBudgetSpec> {
+            if !self.config.enable_adaptive_time {
+                return None;
+            }
+            let base_ms = effective_budget_ms as f64;
+            let hard_cap_ms = 45.0_f64.max(base_ms);
+            let max_ms = (base_ms + bank_ms.max(0.0)).min(hard_cap_ms);
+            Some(AtmBudgetSpec {
+                start,
+                base_ms,
+                max_ms,
+                bank_cap_ms: 60.0,
+            })
+        };
+
+        if num_threads == 1 {
+            let bank_ms = if self.config.enable_adaptive_time && self.config.enable_tree_reuse {
+                self.search_cache
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref()
+                            .map(|t| if state.step <= 1 { 0.0 } else { t.time_bank_ms })
+                    })
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let atm_spec = build_atm_spec(bank_ms);
+            if let Some(a) = atm_spec {
+                deadline = start + Duration::from_micros((a.max_ms * 1000.0) as u64);
+            }
+
+            let res = if self.config.enable_tree_reuse
                 && let Ok(mut cache_guard) = self.search_cache.lock()
             {
                 let tree = cache_guard.get_or_insert_with(PersistentRlTree::new);
-                run_rl_puct_worker_persistent(
+                if state.step <= 1 {
+                    tree.time_bank_ms = 0.0;
+                }
+                let step_start = Instant::now();
+                let res = run_rl_puct_worker_persistent_ex(
                     tree,
-                    root_state,
+                    *state,
                     spec,
                     neural.as_ref(),
                     &self.config,
@@ -2870,10 +2954,17 @@ impl ExpertOnlineSolver {
                     root_safe_mask,
                     deadline,
                     self.config.seed,
-                )
+                    atm_spec,
+                );
+                if let Some(a) = atm_spec {
+                    let spent_ms = step_start.elapsed().as_secs_f64() * 1000.0;
+                    tree.time_bank_ms =
+                        (tree.time_bank_ms + (a.base_ms - spent_ms)).clamp(0.0, a.bank_cap_ms);
+                }
+                res
             } else {
                 run_rl_puct_worker_with_speed_ex(
-                    root_state,
+                    *state,
                     spec,
                     neural.as_ref(),
                     &self.config,
@@ -2884,12 +2975,10 @@ impl ExpertOnlineSolver {
                     self.config.seed,
                     0.0,
                     RL_MAX_NODES_SINGLE,
+                    atm_spec,
                 )
-            }
-        };
+            };
 
-        if num_threads == 1 {
-            let res = run_primary(*state);
             total_sims = res.sims;
             root_visits_total = res.root_visits;
             root_val_sum = res.root_value_sum;
@@ -2900,61 +2989,42 @@ impl ExpertOnlineSolver {
                 merged.insert(act, st);
             }
         } else {
-            thread::scope(|s| {
-                let mut handles = Vec::with_capacity(num_threads - 1);
-                for tid in 1..num_threads {
-                    let net = Arc::clone(neural);
-                    let cfg = self.config.clone();
-                    let root_state = *state;
-                    let seed = cfg
-                        .seed
-                        .wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                    handles.push(s.spawn(move || {
-                        run_rl_puct_worker_with_speed_ex(
-                            root_state,
-                            spec,
-                            net.as_ref(),
-                            &cfg,
-                            u_eff,
-                            lambda_eff,
-                            root_safe_mask,
-                            deadline,
-                            seed,
-                            0.05,
-                            RL_MAX_NODES_MULTI,
-                        )
-                    }));
-                }
-                let primary_res = run_primary(*state);
-                let mut all_res = Vec::with_capacity(num_threads);
-                all_res.push(primary_res);
-                for h in handles {
-                    if let Ok(res) = h.join() {
-                        all_res.push(res);
-                    }
-                }
-                for res in all_res {
-                    total_sims += res.sims;
-                    root_visits_total += res.root_visits;
-                    root_val_sum += res.root_value_sum;
-                    root_comp_sum += res.root_completed_sum;
-                    root_mq_sum += res.root_max_qual_sum;
-                    root_steps_sum += res.root_steps_sum;
-                    for (act, st) in res.edge_stats {
-                        let entry = merged.entry(act).or_default();
-                        entry.visits += st.visits;
-                        entry.prior = st.prior;
-                        entry.value_sum += st.value_sum;
-                        entry.undisc_sum += st.undisc_sum;
-                        entry.undisc_raw_sum += st.undisc_raw_sum;
-                        entry.steps_sum += st.steps_sum;
-                        entry.terminal_steps_sum += st.terminal_steps_sum;
-                        entry.terminal_samples += st.terminal_samples;
-                        entry.completed_sum += st.completed_sum;
-                        entry.max_qual_sum += st.max_qual_sum;
-                    }
-                }
-            });
+            let mut pool_guard = self.par_pool.lock().expect("par_pool lock");
+            let pool = pool_guard.get_or_insert_with(|| PersistentSearchPool::new(num_threads - 1));
+            let bank_ms = if self.config.enable_adaptive_time && self.config.enable_tree_reuse {
+                pool.shared_vl_tree
+                    .lock()
+                    .ok()
+                    .map(|t| if state.step <= 1 { 0.0 } else { t.time_bank_ms })
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let atm_spec = build_atm_spec(bank_ms);
+            if let Some(a) = atm_spec {
+                deadline = start + Duration::from_micros((a.max_ms * 1000.0) as u64);
+            }
+            let res = pool.run_tree_vl(
+                *state,
+                spec,
+                neural,
+                &self.config,
+                u_eff,
+                lambda_eff,
+                root_safe_mask.copied(),
+                deadline,
+                self.reset_epoch.load(Ordering::Acquire),
+                atm_spec,
+            );
+            total_sims = res.sims;
+            root_visits_total = res.root_visits;
+            root_val_sum = res.root_value_sum;
+            root_comp_sum = res.root_completed_sum;
+            root_mq_sum = res.root_max_qual_sum;
+            root_steps_sum = res.root_steps_sum;
+            for (act, st) in res.edge_stats {
+                merged.insert(act, st);
+            }
         }
 
         // 3. 根节点硬安全线护栏排序：计算安全候选动作最优胜率 u_best，防止为省步把自己贪进逆风
@@ -3591,15 +3661,39 @@ const RL_TT_SLOTS: usize = 32_768;
 const RL_TT_MASK: usize = RL_TT_SLOTS - 1;
 const RL_TT_PROBES: usize = 4;
 
-/// 严格内存护栏：固定容量单/多线程有界上限，杜绝 Vec 翻倍扩容峰值，确保总进程 RSS 严格 < 20 MiB（目标 <= 15 MiB）
-/// 单线程满载固定上限：8,192×96B (0.79 MiB) + 49,152×48B (2.36 MiB) + 49,152×16B (0.79 MiB) + TT (0.52 MiB) = 4.46 MiB
+/// 严格内存护栏：固定容量单/多线程有界上限，杜绝 Vec 翻倍扩容峰值，确保总进程 RSS 严格 < 20 MiB。
+/// 单线程紧凑固定上限：8,192×(64+36)B (0.78 MiB) + 98,304×32B (3.00 MiB) + 98,304×16B (1.50 MiB) + TT (0.50 MiB) = 5.78 MiB。
+/// 共享 4T 紧凑固定上限：16,384×(64+36)B (1.56 MiB) + 98,304×32B (3.00 MiB) + 98,304×16B (1.50 MiB) + TT (0.50 MiB) = 6.56 MiB。
 const RL_MAX_NODES_SINGLE: usize = 8_192;
 const RL_COMPACT_TRIGGER_NODES: usize = 3_072;
-const RL_COMPACT_TRIGGER_EDGES: usize = 20_480;
-const RL_COMPACT_TRIGGER_BRANCHES: usize = 20_480;
+const RL_COMPACT_TRIGGER_EDGES: usize = 40_960;
+const RL_COMPACT_TRIGGER_BRANCHES: usize = 40_960;
 const RL_MAX_NODES_MULTI: usize = 4_096;
-const RL_MAX_EDGES: usize = 49_152;
-const RL_MAX_BRANCHES: usize = 49_152;
+const RL_MAX_EDGES: usize = 98_304;
+const RL_MAX_BRANCHES: usize = 98_304;
+
+const RL_VL_MAX_NODES: usize = 16_384;
+const RL_VL_MAX_EDGES: usize = 98_304;
+const RL_VL_MAX_BRANCHES: usize = 98_304;
+
+const INV_VP1: [f32; 256] = {
+    let mut tbl = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        tbl[i] = 1.0 / (1.0 + i as f32);
+        i += 1;
+    }
+    tbl
+};
+
+#[inline(always)]
+fn inv_one_plus(v: u32) -> f32 {
+    if (v as usize) < INV_VP1.len() {
+        INV_VP1[v as usize]
+    } else {
+        1.0 / (1.0 + v as f32)
+    }
+}
 
 /// 硬门槛配方未达标但顺利完工的极微小保底偏置（绝不压过任何可达标分支，但严格优于炸炉）
 const HARD_THRESHOLD_COMPLETION_EPS: f32 = 1e-4;
@@ -3613,53 +3707,163 @@ struct RlTtEntry {
     generation: u32,
 }
 
-/// 显式机会节点转移边（16 字节）：编码「成功/失败 × 下一球色（含 RobustHmm b(k) 转移概率）」
+/// 显式机会节点转移边（16 字节，4 条/缓存行，0 跨行）：
+/// 编码「成功/失败 × 下一球色（含 RobustHmm b(k) 转移概率）+ 并发虚拟损失计数」
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct RlChanceBranch {
     prob: f32,
     visits: u32,
     child_node: u32,
+    vloss: u16,
     next_cond: CraftCondition,
     succeeded: bool,
 }
 
+const _: () = assert!(std::mem::size_of::<RlChanceBranch>() == 16);
+
+const EDGE_VISITS_MASK: u32 = 0x00FF_FFFF;
+const EDGE_VLOSS_SHIFT: u32 = 24;
+const EDGE_CHANCE_START_MASK: u32 = 0x000F_FFFF; // 20 bits: up to 1,048,575 branches
+const EDGE_CHANCE_LEN_SHIFT: u32 = 20;
+const EDGE_CHANCE_LEN_MASK: u32 = 0x1F; // 5 bits: up to 31 chance branches
+const EDGE_ACTION_SHIFT: u32 = 25;
+const EDGE_ACTION_MASK: u32 = 0x3F; // 6 bits: up to 63 actions
+const EDGE_EXPANDED_BIT: u32 = 1u32 << 31;
+
+/// 紧凑 32 字节动作边（每 64B 缓存行精确容纳 2 条边，0 跨行）：
+/// - `visits_and_vl`: 低 24 位为访问次数（最大 16,777,215），高 8 位为并发虚拟损失 `vloss`（最大 255）
+/// - `meta`: `chance_start(20b) | chance_len(5b) | action_idx(6b) | chance_expanded(1b)`
 #[derive(Clone, Copy)]
+#[repr(C, align(32))]
 struct RlActionEdge {
-    action: ExpertAction,
-    chance_len: u8,
-    chance_expanded: bool,
     prior: f32,
     log_prob: f32,
-    visits: u32,
+    visits_and_vl: u32,
     q_value: f32,
-    q_undisc: f32,
-    q_undisc_raw: f32,
     q_steps: f32,
     q_completed: f32,
     q_max_qual: f32,
-    chance_start: u32,
+    meta: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<RlActionEdge>() == 32);
+
+impl RlActionEdge {
+    #[inline(always)]
+    fn new(action: ExpertAction, prior: f32, log_prob: f32) -> Self {
+        let act_idx = (action_index(action) as u32) & EDGE_ACTION_MASK;
+        Self {
+            prior,
+            log_prob,
+            visits_and_vl: 0,
+            q_value: 0.0,
+            q_steps: 0.0,
+            q_completed: 0.0,
+            q_max_qual: 0.0,
+            meta: act_idx << EDGE_ACTION_SHIFT,
+        }
+    }
+
+    #[inline(always)]
+    fn action(self) -> ExpertAction {
+        let idx = ((self.meta >> EDGE_ACTION_SHIFT) & EDGE_ACTION_MASK) as usize;
+        ExpertAction::ALL[idx]
+    }
+
+    #[inline(always)]
+    fn chance_expanded(self) -> bool {
+        (self.meta & EDGE_EXPANDED_BIT) != 0
+    }
+
+    #[inline(always)]
+    fn chance_start(self) -> usize {
+        (self.meta & EDGE_CHANCE_START_MASK) as usize
+    }
+
+    #[inline(always)]
+    fn chance_len(self) -> usize {
+        ((self.meta >> EDGE_CHANCE_LEN_SHIFT) & EDGE_CHANCE_LEN_MASK) as usize
+    }
+
+    #[inline(always)]
+    fn set_chance_span(&mut self, start: usize, len: usize) {
+        debug_assert!(start <= EDGE_CHANCE_START_MASK as usize);
+        debug_assert!(len <= EDGE_CHANCE_LEN_MASK as usize);
+        let act_bits = self.meta & (EDGE_ACTION_MASK << EDGE_ACTION_SHIFT);
+        self.meta = (start as u32 & EDGE_CHANCE_START_MASK)
+            | (((len as u32) & EDGE_CHANCE_LEN_MASK) << EDGE_CHANCE_LEN_SHIFT)
+            | act_bits
+            | EDGE_EXPANDED_BIT;
+    }
+
+    #[inline(always)]
+    fn clear_chance(&mut self) {
+        let act_bits = self.meta & (EDGE_ACTION_MASK << EDGE_ACTION_SHIFT);
+        self.meta = act_bits;
+    }
+
+    #[inline(always)]
+    fn visits(self) -> u32 {
+        self.visits_and_vl & EDGE_VISITS_MASK
+    }
+
+    #[inline(always)]
+    fn vloss(self) -> u8 {
+        (self.visits_and_vl >> EDGE_VLOSS_SHIFT) as u8
+    }
+
+    #[inline(always)]
+    fn inc_visits(&mut self) {
+        let v = self.visits();
+        if v < EDGE_VISITS_MASK {
+            self.visits_and_vl = (self.visits_and_vl & !EDGE_VISITS_MASK) | (v + 1);
+        }
+    }
+
+    #[inline(always)]
+    fn inc_vloss(&mut self) {
+        let vl = self.vloss().saturating_add(1);
+        self.visits_and_vl =
+            (self.visits_and_vl & EDGE_VISITS_MASK) | (u32::from(vl) << EDGE_VLOSS_SHIFT);
+    }
+
+    #[inline(always)]
+    fn dec_vloss(&mut self) {
+        let vl = self.vloss().saturating_sub(1);
+        self.visits_and_vl =
+            (self.visits_and_vl & EDGE_VISITS_MASK) | (u32::from(vl) << EDGE_VLOSS_SHIFT);
+    }
+}
+
+/// 热路径 64 字节对齐决策节点（SoA 拆分：`ExpertState` 移至冷数组 `RlPuctArena::node_states`，
+/// 内置 O(1) 增量回传累加器，精准命中单条 64B 缓存行，0 跨行撕裂）。
 #[derive(Clone, Copy)]
+#[repr(C, align(64))]
 struct RlDecisionNode {
-    state: ExpertState,
     visits: u32,
+    edge_start: u32,
     q_value: f32,
-    q_undisc: f32,
-    q_undisc_raw: f32,
     q_steps: f32,
     q_completed: f32,
     q_max_qual: f32,
     nn_value: f32,
-    nn_undisc_raw: f32,
     nn_completed: f32,
     nn_max_qual: f32,
     /// `f32::NAN` 表示无期望步数预测（旧版 EXPV v1..v4）
     nn_expected_steps: f32,
-    edge_start: u32,
+    /// O(1) 增量节点回传累加器（初始化为 `nn_*`，每次边更新仅做 O(1) 差分）
+    v_sum: f32,
+    st_sum: f32,
+    c_sum: f32,
+    mq_sum: f32,
+    edge_visits_sum: u32,
     edge_len: u8,
     is_terminal: bool,
+    _pad: [u8; 2],
 }
+
+const _: () = assert!(std::mem::size_of::<RlDecisionNode>() == 64);
 
 impl RlDecisionNode {
     #[inline]
@@ -3672,13 +3876,15 @@ impl RlDecisionNode {
     }
 }
 
+#[inline(always)]
+fn wymix(a: u64, b: u64) -> u64 {
+    let r = u128::from(a).wrapping_mul(u128::from(b));
+    (r as u64) ^ ((r >> 64) as u64)
+}
+
+/// 4-word 并行 WyHash (`wymix`) 状态哈希（消除串行 FNV-1a 乘法链，零 64-bit 碰撞）
 #[inline]
 fn hash_expert_state(s: &ExpertState) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |h: &mut u64, v: u64| {
-        *h ^= v;
-        *h = h.wrapping_mul(0x0100_0000_01b3);
-    };
     let w0 = u64::from(s.step)
         | (u64::from(s.durability) << 16)
         | (u64::from(s.cp) << 32)
@@ -3704,15 +3910,9 @@ fn hash_expert_state(s: &ExpertState) -> u64 {
     let w3 = u64::from(b.careful_observation_charges)
         | (u64::from(s.steady_hand_left) << 8)
         | (u64::from(s.steady_hand_charges) << 16);
-    mix(&mut h, w0);
-    mix(&mut h, w1);
-    mix(&mut h, w2);
-    mix(&mut h, w3);
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^ (h >> 31)
+    let a = wymix(w0 ^ 0xa076_1d64_78bd_642f, w1 ^ 0xe703_7ed1_a0b4_28db);
+    let c = wymix(w2 ^ 0x8ebc_6af0_9c88_c6e3, w3 ^ 0x5899_65cc_7537_4cc3);
+    wymix(a, c)
 }
 
 fn compute_spec_search_fingerprint(
@@ -3769,13 +3969,21 @@ fn compute_spec_search_fingerprint(
     h
 }
 
-/// 平坦复用的显式 Chance-Node + 有界 DAG 置换表搜索 Arena：
-/// 所有节点、边、显式机会分支与 32k 槽 TT 均平铺于连续 `Vec` 中，支持单会话跨步子树压缩复用，
-/// 严格限制峰值内存且零内存泄漏。
+/// 平坦复用的显式 Chance-Node + 有界 DAG 置换表搜索 Arena（SoA 紧凑布局）：
+/// - `nodes`: 热路径 64B 对齐决策节点
+/// - `node_states`: 冷状态数组（与 `nodes` 等长）
+/// - `edges`: 紧凑 32B 动作边（2 条/缓存行）
+/// - `branches`: 16B 显式机会分支（4 条/缓存行）
+/// - `legacy_*_undisc`: 仅旧版 `EXPV v1..v4` 模型按需分配，`EXPV v5` 保持 0 字节
 struct RlPuctArena {
     nodes: Vec<RlDecisionNode>,
+    node_states: Vec<ExpertState>,
     edges: Vec<RlActionEdge>,
     branches: Vec<RlChanceBranch>,
+    /// Legacy EXPV v1..v4 undiscounted edge values `[q_undisc, q_undisc_raw]` (empty for v5)
+    legacy_edge_undisc: Vec<[f32; 2]>,
+    /// Legacy EXPV v1..v4 undiscounted node values `[q_undisc, q_undisc_raw, nn_undisc_raw]` (empty for v5)
+    legacy_node_undisc: Vec<[f32; 3]>,
     tt: Vec<RlTtEntry>,
     tt_gen: u32,
     /// 回溯路径：`(node_idx, edge_idx, branch_idx, step_inc)`
@@ -3786,8 +3994,11 @@ impl RlPuctArena {
     fn new() -> Self {
         Self {
             nodes: Vec::new(),
+            node_states: Vec::new(),
             edges: Vec::new(),
             branches: Vec::new(),
+            legacy_edge_undisc: Vec::new(),
+            legacy_node_undisc: Vec::new(),
             tt: Vec::new(),
             tt_gen: 1,
             path: Vec::with_capacity(64),
@@ -3816,24 +4027,41 @@ impl RlPuctArena {
 
     #[inline]
     fn ensure_fixed_capacity(&mut self, max_nodes: usize) {
+        self.ensure_fixed_capacity_ex(max_nodes, RL_MAX_EDGES, RL_MAX_BRANCHES);
+    }
+
+    #[inline]
+    fn ensure_fixed_capacity_ex(
+        &mut self,
+        max_nodes: usize,
+        max_edges: usize,
+        max_branches: usize,
+    ) {
         self.ensure_tt();
         if self.nodes.capacity() < max_nodes {
             self.nodes.reserve_exact(max_nodes - self.nodes.len());
         }
-        if self.edges.capacity() < RL_MAX_EDGES {
-            self.edges.reserve_exact(RL_MAX_EDGES - self.edges.len());
+        if self.node_states.capacity() < max_nodes {
+            self.node_states
+                .reserve_exact(max_nodes - self.node_states.len());
         }
-        if self.branches.capacity() < RL_MAX_BRANCHES {
+        if self.edges.capacity() < max_edges {
+            self.edges.reserve_exact(max_edges - self.edges.len());
+        }
+        if self.branches.capacity() < max_branches {
             self.branches
-                .reserve_exact(RL_MAX_BRANCHES - self.branches.len());
+                .reserve_exact(max_branches - self.branches.len());
         }
     }
 
     #[inline]
     fn reset(&mut self, _init_cap: usize, max_depth: usize) {
         self.nodes.clear();
+        self.node_states.clear();
         self.edges.clear();
         self.branches.clear();
+        self.legacy_edge_undisc.clear();
+        self.legacy_node_undisc.clear();
         self.path.clear();
         self.clear_tt();
         if self.path.capacity() < max_depth + 2 {
@@ -3843,16 +4071,32 @@ impl RlPuctArena {
 
     #[inline]
     fn is_at_capacity(&self, max_nodes: usize, max_actions_per_node: usize) -> bool {
+        let max_e = self.edges.capacity().max(RL_MAX_EDGES);
+        let max_b = self.branches.capacity().max(RL_MAX_BRANCHES);
+        self.is_at_capacity_ex(max_nodes, max_actions_per_node, max_e, max_b)
+    }
+
+    #[inline]
+    fn is_at_capacity_ex(
+        &self,
+        max_nodes: usize,
+        max_actions_per_node: usize,
+        max_edges: usize,
+        max_branches: usize,
+    ) -> bool {
         self.nodes.len() >= max_nodes
-            || self.edges.len() + max_actions_per_node + 4 >= RL_MAX_EDGES
-            || self.branches.len() + 24 >= RL_MAX_BRANCHES
+            || self.edges.len() + max_actions_per_node + 4 >= max_edges
+            || self.branches.len() + 24 >= max_branches
     }
 
     #[inline]
     fn release_memory(&mut self) {
         self.nodes = Vec::new();
+        self.node_states = Vec::new();
         self.edges = Vec::new();
         self.branches = Vec::new();
+        self.legacy_edge_undisc = Vec::new();
+        self.legacy_node_undisc = Vec::new();
         self.tt = Vec::new();
         self.path.clear();
         self.tt_gen = 1;
@@ -3871,7 +4115,7 @@ impl RlPuctArena {
             }
             if entry.hash == hash {
                 let idx = entry.node_idx as usize;
-                if idx < self.nodes.len() && self.nodes[idx].state == *state {
+                if idx < self.node_states.len() && self.node_states[idx] == *state {
                     return Some(idx);
                 }
             }
@@ -3914,30 +4158,43 @@ impl RlPuctArena {
             self.reset(1024, 48);
             return 0;
         }
+        let has_legacy = !self.legacy_node_undisc.is_empty();
         let mut remap = vec![NO_RL_CHILD; self.nodes.len()];
         let mut queue: Vec<usize> = Vec::with_capacity(512);
         remap[root_idx] = 0;
         queue.push(root_idx);
 
         let mut new_nodes: Vec<RlDecisionNode> = Vec::with_capacity(512);
+        let mut new_states: Vec<ExpertState> = Vec::with_capacity(512);
         let mut new_edges: Vec<RlActionEdge> = Vec::with_capacity(3072);
         let mut new_branches: Vec<RlChanceBranch> = Vec::with_capacity(2048);
+        let mut new_leg_nodes: Vec<[f32; 3]> = if has_legacy {
+            Vec::with_capacity(512)
+        } else {
+            Vec::new()
+        };
+        let mut new_leg_edges: Vec<[f32; 2]> = if has_legacy {
+            Vec::with_capacity(3072)
+        } else {
+            Vec::new()
+        };
 
         let mut q_head = 0usize;
         while q_head < queue.len() {
             let old_idx = queue[q_head];
             q_head += 1;
             let mut node = self.nodes[old_idx];
+            let state = self.node_states[old_idx];
             let old_e_start = node.edge_start as usize;
             let e_len = usize::from(node.edge_len);
             let new_e_start = new_edges.len() as u32;
 
             for ei in 0..e_len {
                 let mut edge = self.edges[old_e_start + ei];
-                if edge.chance_expanded && edge.chance_len > 0 {
-                    let old_b_start = edge.chance_start as usize;
-                    let b_len = usize::from(edge.chance_len);
-                    let new_b_start = new_branches.len() as u32;
+                if edge.chance_expanded() && edge.chance_len() > 0 {
+                    let old_b_start = edge.chance_start();
+                    let b_len = edge.chance_len();
+                    let new_b_start = new_branches.len();
                     for bi in 0..b_len {
                         let mut br = self.branches[old_b_start + bi];
                         if br.child_node != NO_RL_CHILD {
@@ -3952,32 +4209,50 @@ impl RlPuctArena {
                             };
                             br.child_node = mapped;
                         }
+                        br.vloss = 0;
                         new_branches.push(br);
                     }
-                    edge.chance_start = new_b_start;
+                    edge.set_chance_span(new_b_start, b_len);
                 } else {
-                    edge.chance_start = 0;
-                    edge.chance_len = 0;
-                    edge.chance_expanded = false;
+                    edge.clear_chance();
                 }
+                // Clear any transient vloss bit when compacting between steps
+                edge.visits_and_vl &= EDGE_VISITS_MASK;
                 new_edges.push(edge);
+                if has_legacy {
+                    new_leg_edges.push(self.legacy_edge_undisc[old_e_start + ei]);
+                }
             }
 
             node.edge_start = new_e_start;
             new_nodes.push(node);
+            new_states.push(state);
+            if has_legacy {
+                new_leg_nodes.push(self.legacy_node_undisc[old_idx]);
+            }
         }
 
         // 原地写回已预留的固定容量缓冲，彻底杜绝释放/重建 Vec 带来的 glibc 堆碎片与 RSS 爬升
         self.nodes.clear();
         self.nodes.extend_from_slice(&new_nodes);
+        self.node_states.clear();
+        self.node_states.extend_from_slice(&new_states);
         self.edges.clear();
         self.edges.extend_from_slice(&new_edges);
         self.branches.clear();
         self.branches.extend_from_slice(&new_branches);
+        self.legacy_node_undisc.clear();
+        if has_legacy {
+            self.legacy_node_undisc.extend_from_slice(&new_leg_nodes);
+        }
+        self.legacy_edge_undisc.clear();
+        if has_legacy {
+            self.legacy_edge_undisc.extend_from_slice(&new_leg_edges);
+        }
         self.path.clear();
         self.clear_tt();
-        for idx in 0..self.nodes.len() {
-            let h = hash_expert_state(&self.nodes[idx].state);
+        for idx in 0..self.node_states.len() {
+            let h = hash_expert_state(&self.node_states[idx]);
             self.tt_insert(h, idx);
         }
         0
@@ -3992,6 +4267,8 @@ struct PersistentRlTree {
     cached_backup_mode: DecisionBackupMode,
     cached_max_steps_limit: Option<u16>,
     initialized: bool,
+    /// 零负债动态时间银行（每炉重置为 `0.0`，恒保证 `>= 0.0` 且 `mean_ms <= budget_ms`）
+    time_bank_ms: f64,
 }
 
 impl PersistentRlTree {
@@ -4003,6 +4280,7 @@ impl PersistentRlTree {
             cached_backup_mode: DecisionBackupMode::SampleMean,
             cached_max_steps_limit: None,
             initialized: false,
+            time_bank_ms: 0.0,
         }
     }
 }
@@ -4090,25 +4368,34 @@ fn create_terminal_rl_node(
     arena: &mut RlPuctArena,
 ) -> (usize, RlLeafEval) {
     let eval = rl_terminal_eval(&state, spec, eval_ctx);
+    let init_steps = eval.expected_steps.unwrap_or(0.0);
     let idx = arena.nodes.len();
     arena.nodes.push(RlDecisionNode {
-        state,
         visits: 1,
+        edge_start: arena.edges.len() as u32,
         q_value: eval.value,
-        q_undisc: eval.undisc_raw,
-        q_undisc_raw: eval.undisc_raw,
-        q_steps: eval.expected_steps.unwrap_or(0.0),
+        q_steps: init_steps,
         q_completed: eval.completed,
         q_max_qual: eval.max_qual,
         nn_value: eval.value,
-        nn_undisc_raw: eval.undisc_raw,
         nn_completed: eval.completed,
         nn_max_qual: eval.max_qual,
-        nn_expected_steps: eval.expected_steps.unwrap_or(0.0),
-        edge_start: arena.edges.len() as u32,
+        nn_expected_steps: init_steps,
+        v_sum: eval.value,
+        st_sum: init_steps,
+        c_sum: eval.completed,
+        mq_sum: eval.max_qual,
+        edge_visits_sum: 0,
         edge_len: 0,
         is_terminal: true,
+        _pad: [0; 2],
     });
+    arena.node_states.push(state);
+    if !eval_ctx.is_conditioned_v5 {
+        arena
+            .legacy_node_undisc
+            .push([eval.undisc_raw, eval.undisc_raw, eval.undisc_raw]);
+    }
     let h = hash_expert_state(&state);
     arena.tt_insert(h, idx);
     (idx, eval)
@@ -4133,23 +4420,29 @@ fn expand_rl_node(
     if cand_len == 0 {
         let idx = arena.nodes.len();
         arena.nodes.push(RlDecisionNode {
-            state,
             visits: 1,
+            edge_start: arena.edges.len() as u32,
             q_value: 0.0,
-            q_undisc: 0.0,
-            q_undisc_raw: 0.0,
             q_steps: 0.0,
             q_completed: 0.0,
             q_max_qual: 0.0,
             nn_value: 0.0,
-            nn_undisc_raw: 0.0,
             nn_completed: 0.0,
             nn_max_qual: 0.0,
             nn_expected_steps: 0.0,
-            edge_start: arena.edges.len() as u32,
+            v_sum: 0.0,
+            st_sum: 0.0,
+            c_sum: 0.0,
+            mq_sum: 0.0,
+            edge_visits_sum: 0,
             edge_len: 0,
             is_terminal: true,
+            _pad: [0; 2],
         });
+        arena.node_states.push(state);
+        if !eval_ctx.is_conditioned_v5 {
+            arena.legacy_node_undisc.push([0.0, 0.0, 0.0]);
+        }
         let h = hash_expert_state(&state);
         arena.tt_insert(h, idx);
         return (
@@ -4236,41 +4529,23 @@ fn expand_rl_node(
             (1.0, 0.0)
         };
         for &(act, p, lp) in &ranked[..keep] {
-            arena.edges.push(RlActionEdge {
-                action: act,
-                chance_len: 0,
-                chance_expanded: false,
-                prior: p * inv_sum,
-                log_prob: lp - log_norm,
-                visits: 0,
-                q_value: 0.0,
-                q_undisc: 0.0,
-                q_undisc_raw: 0.0,
-                q_steps: 0.0,
-                q_completed: 0.0,
-                q_max_qual: 0.0,
-                chance_start: 0,
-            });
+            arena
+                .edges
+                .push(RlActionEdge::new(act, p * inv_sum, lp - log_norm));
+            if !eval_ctx.is_conditioned_v5 {
+                arena.legacy_edge_undisc.push([0.0, 0.0]);
+            }
         }
         keep
     } else {
         for &act in &candidates[..cand_len] {
             let ai = action_index(act);
-            arena.edges.push(RlActionEdge {
-                action: act,
-                chance_len: 0,
-                chance_expanded: false,
-                prior: probs[ai],
-                log_prob: log_probs[ai],
-                visits: 0,
-                q_value: 0.0,
-                q_undisc: 0.0,
-                q_undisc_raw: 0.0,
-                q_steps: 0.0,
-                q_completed: 0.0,
-                q_max_qual: 0.0,
-                chance_start: 0,
-            });
+            arena
+                .edges
+                .push(RlActionEdge::new(act, probs[ai], log_probs[ai]));
+            if !eval_ctx.is_conditioned_v5 {
+                arena.legacy_edge_undisc.push([0.0, 0.0]);
+            }
         }
         cand_len
     };
@@ -4278,23 +4553,31 @@ fn expand_rl_node(
     let init_steps = eval.expected_steps.unwrap_or(0.0);
     let idx = arena.nodes.len();
     arena.nodes.push(RlDecisionNode {
-        state,
         visits: 1,
+        edge_start,
         q_value: eval.value,
-        q_undisc: eval.undisc_raw,
-        q_undisc_raw: eval.undisc_raw,
         q_steps: init_steps,
         q_completed: eval.completed,
         q_max_qual: eval.max_qual,
         nn_value: eval.value,
-        nn_undisc_raw: eval.undisc_raw,
         nn_completed: eval.completed,
         nn_max_qual: eval.max_qual,
         nn_expected_steps: eval.expected_steps.unwrap_or(f32::NAN),
-        edge_start,
+        v_sum: eval.value,
+        st_sum: init_steps,
+        c_sum: eval.completed,
+        mq_sum: eval.max_qual,
+        edge_visits_sum: 0,
         edge_len: edge_len as u8,
         is_terminal: false,
+        _pad: [0; 2],
     });
+    arena.node_states.push(state);
+    if !eval_ctx.is_conditioned_v5 {
+        arena
+            .legacy_node_undisc
+            .push([eval.undisc_raw, eval.undisc_raw, eval.undisc_raw]);
+    }
     let h = hash_expert_state(&state);
     arena.tt_insert(h, idx);
     (idx, eval)
@@ -4308,18 +4591,15 @@ fn ensure_chance_branches_expanded(
     spec: &ExpertRecipeSpec,
     edge_idx: usize,
 ) -> (usize, usize) {
-    if arena.edges[edge_idx].chance_expanded {
-        let e = &arena.edges[edge_idx];
-        return (e.chance_start as usize, usize::from(e.chance_len));
+    if arena.edges[edge_idx].chance_expanded() {
+        let e = arena.edges[edge_idx];
+        return (e.chance_start(), e.chance_len());
     }
-    let action = arena.edges[edge_idx].action;
+    let action = arena.edges[edge_idx].action();
     let start = arena.branches.len();
 
     if !ExpertSim::is_legal(cur_state, spec, action) {
-        let edge = &mut arena.edges[edge_idx];
-        edge.chance_start = start as u32;
-        edge.chance_len = 0;
-        edge.chance_expanded = true;
+        arena.edges[edge_idx].set_chance_span(start, 0);
         return (start, 0);
     }
 
@@ -4354,6 +4634,7 @@ fn ensure_chance_branches_expanded(
                 prob: s_prob,
                 visits: 0,
                 child_node: NO_RL_CHILD,
+                vloss: 0,
                 next_cond: CraftCondition::Normal,
                 succeeded,
             });
@@ -4370,12 +4651,13 @@ fn ensure_chance_branches_expanded(
                 prob: p,
                 visits: 0,
                 child_node: NO_RL_CHILD,
+                vloss: 0,
                 next_cond,
                 succeeded,
             });
             prob_sum += p;
             count += 1;
-            if count >= u8::MAX as usize {
+            if count >= EDGE_CHANCE_LEN_MASK as usize {
                 break;
             }
         }
@@ -4388,17 +4670,13 @@ fn ensure_chance_branches_expanded(
         }
     }
 
-    let edge = &mut arena.edges[edge_idx];
-    edge.chance_start = start as u32;
-    edge.chance_len = count as u8;
-    edge.chance_expanded = true;
+    arena.edges[edge_idx].set_chance_span(start, count);
     (start, count)
 }
 
 /// 低方差无偏首访 + 分解式确定性赤字调度（`成败 outcome` × `下一球色 condition`）：
-/// - 对随机技能（含成功/失败两类分支），先按边际成功率 `P(ok)/P(fail)` 做二阶段赤字调度（第 1/2 访即覆盖成败两侧）；
-/// - 每组首次访问（`group_n == 0`）按精确条件球色分布 `p(cond | outcome)` 无偏抽样，彻底消除高难 7 球配方
-///   （`Normal` 仅 22%~37% 且为最差球）下首访恒踩 `Normal` 导致的 `-0.05~-0.10` 系统悲观偏置；
+/// - 对随机技能（含成功/失败两类分支），`N=1` 按真实概率 `P(ok)/(P(ok)+P(fail))` 无偏抽样消除恒选成功偏置，`N=2` 必选对立面保成败全覆盖；
+/// - 每组首次访问（`group_n == 0`）按精确条件球色分布 `p(cond | outcome)` 无偏抽样；
 /// - `group_n >= 1` 后切换确定性赤字调度 `argmax_i (p_cond * (n_g + 1) - n_i)`，保持 O(1) 低方差覆盖。
 #[inline]
 fn select_chance_branch_deficit(
@@ -4422,7 +4700,9 @@ fn select_chance_branch_deficit(
     }
 
     let filter_outcome = if p_ok > 1e-6 && p_fail > 1e-6 {
-        let pick_ok = if n_ok == 0 {
+        let pick_ok = if n_ok == 0 && n_fail == 0 {
+            rng.next_f32() < p_ok / (p_ok + p_fail)
+        } else if n_ok == 0 {
             true
         } else if n_fail == 0 {
             false
@@ -4491,31 +4771,43 @@ fn select_chance_branch_deficit(
     best_i
 }
 
-#[inline]
-fn edge_objective_score(
-    edge: &RlActionEdge,
+#[inline(always)]
+fn edge_objective_score_at(
+    arena: &RlPuctArena,
+    edge_idx: usize,
     is_conditioned_v5: bool,
     lambda_eff: f32,
     legacy_disc_w: f32,
 ) -> f32 {
+    let edge = &arena.edges[edge_idx];
     if is_conditioned_v5 {
         edge.q_value + HARD_THRESHOLD_COMPLETION_EPS * edge.q_completed - lambda_eff * edge.q_steps
     } else {
-        (1.0 - legacy_disc_w) * edge.q_undisc + legacy_disc_w * edge.q_value
+        let q_undisc = arena
+            .legacy_edge_undisc
+            .get(edge_idx)
+            .map_or(edge.q_value, |u| u[0]);
+        (1.0 - legacy_disc_w) * q_undisc + legacy_disc_w * edge.q_value
     }
 }
 
-#[inline]
-fn node_objective_score(
-    node: &RlDecisionNode,
+#[inline(always)]
+fn node_objective_score_at(
+    arena: &RlPuctArena,
+    node_idx: usize,
     is_conditioned_v5: bool,
     lambda_eff: f32,
     legacy_disc_w: f32,
 ) -> f32 {
+    let node = &arena.nodes[node_idx];
     if is_conditioned_v5 {
         node.q_value + HARD_THRESHOLD_COMPLETION_EPS * node.q_completed - lambda_eff * node.q_steps
     } else {
-        (1.0 - legacy_disc_w) * node.q_undisc + legacy_disc_w * node.q_value
+        let q_undisc = arena
+            .legacy_node_undisc
+            .get(node_idx)
+            .map_or(node.q_value, |u| u[0]);
+        (1.0 - legacy_disc_w) * q_undisc + legacy_disc_w * node.q_value
     }
 }
 
@@ -4530,9 +4822,10 @@ fn recompute_edge_from_chance_branches(
     gamma: f32,
     is_conditioned_v5: bool,
 ) {
-    let e_action = arena.edges[edge_idx].action;
-    let c_start = arena.edges[edge_idx].chance_start as usize;
-    let c_len = usize::from(arena.edges[edge_idx].chance_len);
+    let e_meta = arena.edges[edge_idx];
+    let e_action = e_meta.action();
+    let c_start = e_meta.chance_start();
+    let c_len = e_meta.chance_len();
 
     let mut p_tot = [0.0f32; 2]; // 0 = fail, 1 = ok
     let mut p_vis = [0.0f32; 2];
@@ -4550,51 +4843,60 @@ fn recompute_edge_from_chance_branches(
         if br.visits == 0 || br.child_node == NO_RL_CHILD {
             continue;
         }
-        let child = &arena.nodes[br.child_node as usize];
+        let child_idx = br.child_node as usize;
+        let child = &arena.nodes[child_idx];
         let p = br.prob;
-        let disc = rl_step_discount(e_action, child.is_terminal, gamma);
         p_vis[g] += p;
         if is_conditioned_v5 {
             v_acc[g] += p * child.q_value;
-            u_acc[g] += p * child.q_value;
-            ur_acc[g] += p * child.q_value;
             st_acc[g] += p * (child.q_steps + step_inc);
         } else {
+            let disc = rl_step_discount(e_action, child.is_terminal, gamma);
+            let leg = arena.legacy_node_undisc.get(child_idx).copied().unwrap_or([
+                child.q_value,
+                child.q_value,
+                child.nn_value,
+            ]);
             v_acc[g] += p * (child.q_value * disc);
-            u_acc[g] += p * (child.q_undisc - 0.0005 * step_inc).clamp(0.0, 1.0);
-            ur_acc[g] += p * child.q_undisc_raw;
+            u_acc[g] += p * (leg[0] - 0.0005 * step_inc).clamp(0.0, 1.0);
+            ur_acc[g] += p * leg[1];
             st_acc[g] += p * (child.q_steps + step_inc);
         }
         comp_acc[g] += p * child.q_completed;
         mq_acc[g] += p * child.q_max_qual;
     }
 
-    let edge = &mut arena.edges[edge_idx];
     if p_vis[0] > 1e-8 && p_vis[1] > 1e-8 {
         let tot = (p_tot[0] + p_tot[1]).max(1e-8);
         let w0 = p_tot[0] / (tot * p_vis[0]);
         let w1 = p_tot[1] / (tot * p_vis[1]);
+        let edge = &mut arena.edges[edge_idx];
         edge.q_value = w0 * v_acc[0] + w1 * v_acc[1];
-        edge.q_undisc = w0 * u_acc[0] + w1 * u_acc[1];
-        edge.q_undisc_raw = w0 * ur_acc[0] + w1 * ur_acc[1];
         edge.q_steps = w0 * st_acc[0] + w1 * st_acc[1];
         edge.q_completed = w0 * comp_acc[0] + w1 * comp_acc[1];
         edge.q_max_qual = w0 * mq_acc[0] + w1 * mq_acc[1];
+        if !is_conditioned_v5 && let Some(leg) = arena.legacy_edge_undisc.get_mut(edge_idx) {
+            leg[0] = w0 * u_acc[0] + w1 * u_acc[1];
+            leg[1] = w0 * ur_acc[0] + w1 * ur_acc[1];
+        }
     } else {
         let p_sum = p_vis[0] + p_vis[1];
         if p_sum > 1e-8 {
             let inv = 1.0 / p_sum;
+            let edge = &mut arena.edges[edge_idx];
             edge.q_value = (v_acc[0] + v_acc[1]) * inv;
-            edge.q_undisc = (u_acc[0] + u_acc[1]) * inv;
-            edge.q_undisc_raw = (ur_acc[0] + ur_acc[1]) * inv;
             edge.q_steps = (st_acc[0] + st_acc[1]) * inv;
             edge.q_completed = (comp_acc[0] + comp_acc[1]) * inv;
             edge.q_max_qual = (mq_acc[0] + mq_acc[1]) * inv;
+            if !is_conditioned_v5 && let Some(leg) = arena.legacy_edge_undisc.get_mut(edge_idx) {
+                leg[0] = (u_acc[0] + u_acc[1]) * inv;
+                leg[1] = (ur_acc[0] + ur_acc[1]) * inv;
+            }
         }
     }
 }
 
-/// 决策节点回传聚合：支持标准访问加权均值 `SampleMean` 与混合 Bellman `HybridBellman(beta)`
+/// 决策节点全量扫描回传（用于 `HybridBellman`、旧版 `EXPV v1..v4` 以及 O(1) 增量累加器周期防漂移校准）
 #[inline]
 fn recompute_node_from_edges(
     arena: &mut RlPuctArena,
@@ -4604,20 +4906,28 @@ fn recompute_node_from_edges(
     legacy_disc_w: f32,
     backup_mode: DecisionBackupMode,
 ) {
-    let (e_start, e_len, nn_v, nn_u, nn_st, nn_c, nn_mq) = {
+    let (e_start, e_len, nn_v, nn_st, nn_c, nn_mq) = {
         let n = &arena.nodes[node_idx];
         (
             n.edge_start as usize,
             usize::from(n.edge_len),
             n.nn_value,
-            n.nn_undisc_raw,
             n.nn_steps_or_zero(),
             n.nn_completed,
             n.nn_max_qual,
         )
     };
+    let nn_u = if is_conditioned_v5 {
+        nn_v
+    } else {
+        arena
+            .legacy_node_undisc
+            .get(node_idx)
+            .map_or(nn_v, |u| u[2])
+    };
 
     let mut w_sum = 1.0f32;
+    let mut edge_visits_sum = 0u32;
     let mut v_sum = nn_v;
     let mut u_sum = nn_u;
     let mut ur_sum = nn_u;
@@ -4628,20 +4938,30 @@ fn recompute_node_from_edges(
     let mut visited_edges = 0u32;
     let mut max_edge_visits = 0u32;
     for ei in 0..e_len {
-        let e = &arena.edges[e_start + ei];
-        if e.visits > 0 {
+        let abs_ei = e_start + ei;
+        let e = &arena.edges[abs_ei];
+        let ev = e.visits();
+        if ev > 0 {
             visited_edges += 1;
-            if e.visits > max_edge_visits {
-                max_edge_visits = e.visits;
+            edge_visits_sum = edge_visits_sum.saturating_add(ev);
+            if ev > max_edge_visits {
+                max_edge_visits = ev;
             }
-            let w = e.visits as f32;
+            let w = ev as f32;
             w_sum += w;
             v_sum += w * e.q_value;
-            u_sum += w * e.q_undisc;
-            ur_sum += w * e.q_undisc_raw;
             st_sum += w * e.q_steps;
             comp_sum += w * e.q_completed;
             mq_sum += w * e.q_max_qual;
+            if !is_conditioned_v5 {
+                let leg = arena
+                    .legacy_edge_undisc
+                    .get(abs_ei)
+                    .copied()
+                    .unwrap_or([e.q_value, e.q_value]);
+                u_sum += w * leg[0];
+                ur_sum += w * leg[1];
+            }
         }
     }
 
@@ -4663,37 +4983,123 @@ fn recompute_node_from_edges(
         };
         if beta > 1e-6 {
             let min_v = if max_edge_visits >= 2 { 2 } else { 1 };
-            let mut best_e: Option<&RlActionEdge> = None;
+            let mut best_ei: Option<usize> = None;
             let mut best_obj = f32::NEG_INFINITY;
             for ei in 0..e_len {
-                let e = &arena.edges[e_start + ei];
-                if e.visits >= min_v {
-                    let obj = edge_objective_score(e, is_conditioned_v5, lambda_eff, legacy_disc_w);
+                let abs_ei = e_start + ei;
+                if arena.edges[abs_ei].visits() >= min_v {
+                    let obj = edge_objective_score_at(
+                        arena,
+                        abs_ei,
+                        is_conditioned_v5,
+                        lambda_eff,
+                        legacy_disc_w,
+                    );
                     if obj > best_obj {
                         best_obj = obj;
-                        best_e = Some(e);
+                        best_ei = Some(abs_ei);
                     }
                 }
             }
-            if let Some(be) = best_e {
+            if let Some(bei) = best_ei {
+                let be = &arena.edges[bei];
                 let one_m = 1.0 - beta;
                 q_v = one_m * q_v + beta * be.q_value;
-                q_u = one_m * q_u + beta * be.q_undisc;
-                q_ur = one_m * q_ur + beta * be.q_undisc_raw;
                 q_st = one_m * q_st + beta * be.q_steps;
                 q_c = one_m * q_c + beta * be.q_completed;
                 q_mq = one_m * q_mq + beta * be.q_max_qual;
+                if !is_conditioned_v5 {
+                    let leg = arena
+                        .legacy_edge_undisc
+                        .get(bei)
+                        .copied()
+                        .unwrap_or([be.q_value, be.q_value]);
+                    q_u = one_m * q_u + beta * leg[0];
+                    q_ur = one_m * q_ur + beta * leg[1];
+                }
             }
         }
     }
 
     let node = &mut arena.nodes[node_idx];
+    node.v_sum = v_sum;
+    node.st_sum = st_sum;
+    node.c_sum = comp_sum;
+    node.mq_sum = mq_sum;
+    node.edge_visits_sum = edge_visits_sum;
     node.q_value = q_v;
-    node.q_undisc = q_u;
-    node.q_undisc_raw = q_ur;
     node.q_steps = q_st;
     node.q_completed = q_c;
     node.q_max_qual = q_mq;
+    if !is_conditioned_v5 && let Some(leg) = arena.legacy_node_undisc.get_mut(node_idx) {
+        leg[0] = q_u;
+        leg[1] = q_ur;
+    }
+}
+
+/// 单步回传更新：先按机会分支重算动作边，再在 `EXPV v5 + SampleMean` 热路径执行 O(1) 增量节点回传
+/// （每 512 访做一次精确重校准以彻底消除浮点漂移）。
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn backup_single_step(
+    arena: &mut RlPuctArena,
+    node_idx: usize,
+    edge_idx: usize,
+    branch_idx: usize,
+    step_inc: f32,
+    gamma: f32,
+    is_conditioned_v5: bool,
+    lambda_eff: f32,
+    legacy_disc_w: f32,
+    backup_mode: DecisionBackupMode,
+) {
+    let prev_edge = arena.edges[edge_idx];
+    let old_v = prev_edge.visits() as f32;
+    let old_qv = prev_edge.q_value;
+    let old_qs = prev_edge.q_steps;
+    let old_qc = prev_edge.q_completed;
+    let old_qm = prev_edge.q_max_qual;
+
+    arena.branches[branch_idx].visits = arena.branches[branch_idx].visits.saturating_add(1);
+    arena.edges[edge_idx].inc_visits();
+    recompute_edge_from_chance_branches(arena, edge_idx, step_inc, gamma, is_conditioned_v5);
+
+    arena.nodes[node_idx].visits = arena.nodes[node_idx].visits.saturating_add(1);
+    if is_conditioned_v5 && matches!(backup_mode, DecisionBackupMode::SampleMean) {
+        let new_edge = arena.edges[edge_idx];
+        let new_v = new_edge.visits() as f32;
+        let nm = &mut arena.nodes[node_idx];
+        nm.edge_visits_sum = nm.edge_visits_sum.saturating_add(1);
+        if (nm.edge_visits_sum & 511) == 0 {
+            recompute_node_from_edges(
+                arena,
+                node_idx,
+                is_conditioned_v5,
+                lambda_eff,
+                legacy_disc_w,
+                backup_mode,
+            );
+            return;
+        }
+        nm.v_sum += new_v * new_edge.q_value - old_v * old_qv;
+        nm.st_sum += new_v * new_edge.q_steps - old_v * old_qs;
+        nm.c_sum += new_v * new_edge.q_completed - old_v * old_qc;
+        nm.mq_sum += new_v * new_edge.q_max_qual - old_v * old_qm;
+        let inv_w = inv_one_plus(nm.edge_visits_sum);
+        nm.q_value = nm.v_sum * inv_w;
+        nm.q_steps = nm.st_sum * inv_w;
+        nm.q_completed = nm.c_sum * inv_w;
+        nm.q_max_qual = nm.mq_sum * inv_w;
+    } else {
+        recompute_node_from_edges(
+            arena,
+            node_idx,
+            is_conditioned_v5,
+            lambda_eff,
+            legacy_disc_w,
+            backup_mode,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4707,18 +5113,13 @@ fn backup_dag_path(
 ) {
     for p_idx in (0..arena.path.len()).rev() {
         let (node_idx_u32, edge_idx_u32, branch_idx_u32, step_inc) = arena.path[p_idx];
-        let node_idx = node_idx_u32 as usize;
-        let edge_idx = edge_idx_u32 as usize;
-        let branch_idx = branch_idx_u32 as usize;
-
-        arena.branches[branch_idx].visits = arena.branches[branch_idx].visits.saturating_add(1);
-        arena.edges[edge_idx].visits = arena.edges[edge_idx].visits.saturating_add(1);
-        recompute_edge_from_chance_branches(arena, edge_idx, step_inc, gamma, is_conditioned_v5);
-
-        arena.nodes[node_idx].visits = arena.nodes[node_idx].visits.saturating_add(1);
-        recompute_node_from_edges(
+        backup_single_step(
             arena,
-            node_idx,
+            node_idx_u32 as usize,
+            edge_idx_u32 as usize,
+            branch_idx_u32 as usize,
+            step_inc,
+            gamma,
             is_conditioned_v5,
             lambda_eff,
             legacy_disc_w,
@@ -4744,15 +5145,16 @@ fn step_through_chance_node(
     jitter: f32,
     rng: &mut FastRng,
 ) -> Option<usize> {
-    if arena.branches.len() + 20 >= RL_MAX_BRANCHES {
+    let max_b = arena.branches.capacity().max(RL_MAX_BRANCHES);
+    if arena.branches.len() + 20 >= max_b {
         return None;
     }
     let (c_start, c_len) = ensure_chance_branches_expanded(arena, cur_state, spec, best_edge_idx);
     if c_len == 0 {
         return None;
     }
-    let edge_visits = arena.edges[best_edge_idx].visits;
-    let action = arena.edges[best_edge_idx].action;
+    let edge_visits = arena.edges[best_edge_idx].visits();
+    let action = arena.edges[best_edge_idx].action();
     let step_inc = if action.advances_step() {
         1.0f32
     } else {
@@ -4796,18 +5198,22 @@ fn step_through_chance_node(
         return None;
     }
 
-    if arena.nodes.len() >= max_nodes || arena.edges.len() + max_actions_per_node >= RL_MAX_EDGES {
+    let max_e = arena.edges.capacity().max(RL_MAX_EDGES);
+    if arena.nodes.len() >= max_nodes || arena.edges.len() + max_actions_per_node >= max_e {
         // 达到有界内存上限时退回终局或浅层保护，不再分配新节点
         arena.path.pop();
         return None;
     }
 
-    // 显式步数截断临近时在内部节点叠加 ProgressFinishOracle 安全掩码；常规无步数上限搜索依赖低耐护栏与真实球色前瞻
+    // 显式步数截断临近时在内部节点叠加 ProgressFinishOracle 安全掩码（零堆分配栈版本）
     let explicit_rem = explicit_remaining_steps(&next_state, cfg.max_steps_limit);
     let child_idx = if !next_state.is_terminal(spec) && explicit_rem.is_some_and(|r| r <= 6) {
         let horizon = remaining_steps_horizon(&next_state, cfg.max_steps_limit);
-        let safe_res = with_tls_finish_oracle(|o| o.safe_action_mask(&next_state, spec, horizon));
-        let mask_opt = safe_res.has_guaranteed_safe.then_some(&safe_res.mask);
+        let (mask, has_safe) = with_tls_finish_oracle(|o| {
+            let (_, _, m, hs) = o.safe_action_mask_stack(&next_state, spec, horizon);
+            (m, hs)
+        });
+        let mask_opt = has_safe.then_some(&mask);
         expand_rl_node(
             next_state,
             spec,
@@ -4859,19 +5265,29 @@ fn export_worker_result(
 ) -> RlPuctWorkerResult {
     let root_edge_start = arena.nodes[root_idx].edge_start as usize;
     let num_root_edges = usize::from(arena.nodes[root_idx].edge_len);
-    let edge_stats = arena.edges[root_edge_start..root_edge_start + num_root_edges]
-        .iter()
-        .map(|e| {
-            let v = f64::from(e.visits);
+    let edge_stats = (0..num_root_edges)
+        .map(|off| {
+            let abs_ei = root_edge_start + off;
+            let e = arena.edges[abs_ei];
+            let visits = e.visits();
+            let v = f64::from(visits);
+            let (q_undisc, q_undisc_raw) = if is_conditioned_v5 {
+                (e.q_value, e.q_value)
+            } else {
+                arena
+                    .legacy_edge_undisc
+                    .get(abs_ei)
+                    .map_or((e.q_value, e.q_value), |u| (u[0], u[1]))
+            };
             (
-                e.action,
+                e.action(),
                 RlRootActionStats {
-                    visits: u64::from(e.visits),
+                    visits: u64::from(visits),
                     prior: e.prior,
                     log_prob: e.log_prob,
                     value_sum: f64::from(e.q_value) * v,
-                    undisc_sum: f64::from(e.q_undisc) * v,
-                    undisc_raw_sum: f64::from(e.q_undisc_raw) * v,
+                    undisc_sum: f64::from(q_undisc) * v,
+                    undisc_raw_sum: f64::from(q_undisc_raw) * v,
                     steps_sum: f64::from(e.q_steps) * v,
                     terminal_steps_sum: 0.0,
                     terminal_samples: 0,
@@ -4884,10 +5300,18 @@ fn export_worker_result(
 
     let root = &arena.nodes[root_idx];
     let rv = f64::from(root.visits);
+    let root_nn_undisc = if is_conditioned_v5 {
+        root.nn_value
+    } else {
+        arena
+            .legacy_node_undisc
+            .get(root_idx)
+            .map_or(root.nn_value, |u| u[2])
+    };
     let root_v_pi = if is_conditioned_v5 {
         root.nn_value - lambda_eff * root.nn_steps_or_zero()
     } else {
-        (1.0 - legacy_disc_w) * root.nn_undisc_raw + legacy_disc_w * root.nn_value
+        (1.0 - legacy_disc_w) * root_nn_undisc + legacy_disc_w * root.nn_value
     };
     RlPuctWorkerResult {
         sims,
@@ -4917,12 +5341,73 @@ fn prepare_persistent_root(
     root_prior_floor: f32,
     root_safe_mask: Option<&[bool; RL_NUM_ACTIONS]>,
 ) -> usize {
+    prepare_persistent_root_with_cap(
+        tree,
+        root_state,
+        spec,
+        eval_ctx,
+        neural,
+        cfg,
+        is_sh_det,
+        u_eff,
+        root_max_actions,
+        root_prior_temp,
+        root_prior_floor,
+        root_safe_mask,
+        RL_MAX_NODES_SINGLE,
+        RL_MAX_EDGES,
+        RL_MAX_BRANCHES,
+        cfg.enable_tree_reuse,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_persistent_root_with_cap(
+    tree: &mut PersistentRlTree,
+    root_state: ExpertState,
+    spec: &ExpertRecipeSpec,
+    eval_ctx: &RlStaticEvalContext,
+    neural: &MlpPolicyValueEvaluator,
+    cfg: &ExpertSolverConfig,
+    is_sh_det: bool,
+    u_eff: f32,
+    root_max_actions: usize,
+    root_prior_temp: f32,
+    root_prior_floor: f32,
+    root_safe_mask: Option<&[bool; RL_NUM_ACTIONS]>,
+    max_nodes: usize,
+    max_edges: usize,
+    max_branches: usize,
+    allow_reuse: bool,
+) -> usize {
     let spec_fp = compute_spec_search_fingerprint(spec, neural.model().format_version(), is_sh_det);
-    let compatible = tree.initialized
+    let same_craft = tree.initialized && tree.spec_fp == spec_fp && root_state.step > 1;
+    if !same_craft {
+        tree.time_bank_ms = 0.0;
+    }
+
+    let compatible = allow_reuse
+        && tree.initialized
         && tree.spec_fp == spec_fp
         && (tree.cached_u_eff - u_eff).abs() <= 0.03
         && tree.cached_backup_mode == cfg.decision_backup_mode
         && tree.cached_max_steps_limit == cfg.max_steps_limit;
+
+    let compact_nodes = if max_nodes == RL_MAX_NODES_SINGLE {
+        RL_COMPACT_TRIGGER_NODES
+    } else {
+        (max_nodes * 3) / 8
+    };
+    let compact_edges = if max_edges == RL_MAX_EDGES {
+        RL_COMPACT_TRIGGER_EDGES
+    } else {
+        (max_edges * 5) / 12
+    };
+    let compact_branches = if max_branches == RL_MAX_BRANCHES {
+        RL_COMPACT_TRIGGER_BRANCHES
+    } else {
+        (max_branches * 5) / 12
+    };
 
     if compatible {
         let h = hash_expert_state(&root_state);
@@ -4932,12 +5417,12 @@ fn prepare_persistent_root(
             let has_safe_edge = root_safe_mask.is_none_or(|mask| {
                 tree.arena.edges[e_start..e_start + e_len]
                     .iter()
-                    .any(|e| mask[e.action.bit_index() as usize])
+                    .any(|e| mask[e.action().bit_index() as usize])
             });
             if e_len > 0 && has_safe_edge {
-                if tree.arena.nodes.len() >= RL_COMPACT_TRIGGER_NODES
-                    || tree.arena.edges.len() >= RL_COMPACT_TRIGGER_EDGES
-                    || tree.arena.branches.len() >= RL_COMPACT_TRIGGER_BRANCHES
+                if tree.arena.nodes.len() >= compact_nodes
+                    || tree.arena.edges.len() >= compact_edges
+                    || tree.arena.branches.len() >= compact_branches
                 {
                     return tree.arena.compact_from_root(hit_idx);
                 }
@@ -4947,7 +5432,8 @@ fn prepare_persistent_root(
     }
 
     tree.arena.reset(0, 48);
-    tree.arena.ensure_fixed_capacity(RL_MAX_NODES_SINGLE);
+    tree.arena
+        .ensure_fixed_capacity_ex(max_nodes, max_edges, max_branches);
     tree.spec_fp = spec_fp;
     tree.cached_u_eff = u_eff;
     tree.cached_backup_mode = cfg.decision_backup_mode;
@@ -5090,7 +5576,131 @@ fn run_rl_puct_worker_with_speed(
         seed,
         0.0,
         RL_MAX_NODES_SINGLE,
+        None,
     )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AtmBudgetSpec {
+    start: Instant,
+    base_ms: f64,
+    max_ms: f64,
+    bank_cap_ms: f64,
+}
+
+/// 零负债动态单步时间预算早停/延展判定（Baier & Winands EARLY-C + CLOSE-N）：
+/// - 强迫步（`p1 >= 0.85, share >= 0.80, >= 2.0ms`）
+/// - 压倒优势步（`n1 >= 3*n2, share >= 0.72, q_gap >= 0.002, >= 2.5ms`）
+/// - 必胜步（`u1 >= 0.988, >= 3.0ms`）
+///
+/// 超过 `base_ms` 后仅在 Top-2 胶着分叉时继续延展至 `max_ms <= min(45ms, base + bank)`。
+#[allow(clippy::too_many_arguments)]
+fn should_atm_stop_root(
+    arena: &RlPuctArena,
+    root_idx: usize,
+    root_safe_mask: Option<&[bool; RL_NUM_ACTIONS]>,
+    is_conditioned_v5: bool,
+    lambda_eff: f32,
+    legacy_disc_w: f32,
+    atm: AtmBudgetSpec,
+    sims_done: u64,
+) -> bool {
+    let elapsed_ms = atm.start.elapsed().as_secs_f64() * 1000.0;
+    if elapsed_ms >= atm.max_ms {
+        return true;
+    }
+    if sims_done < 48 {
+        return false;
+    }
+
+    let edge_start = arena.nodes[root_idx].edge_start as usize;
+    let edge_len = usize::from(arena.nodes[root_idx].edge_len);
+    if edge_len <= 1 {
+        return elapsed_ms >= 1.0;
+    }
+
+    let mut sum_n = 0u32;
+    let mut n1 = 0u32;
+    let mut n2 = 0u32;
+    let mut idx1 = 0usize;
+    let mut q1 = f32::NEG_INFINITY;
+    let mut q2 = f32::NEG_INFINITY;
+    let mut u1 = 0.0f32;
+    let mut u2 = 0.0f32;
+    let mut p1 = 0.0f32;
+    let mut best_q_idx = 0usize;
+    let mut best_q_val = f32::NEG_INFINITY;
+
+    for offset in 0..edge_len {
+        let abs_ei = edge_start + offset;
+        let e = arena.edges[abs_ei];
+        if let Some(mask) = root_safe_mask
+            && !mask[e.action().bit_index() as usize]
+        {
+            continue;
+        }
+        let ev = e.visits();
+        sum_n = sum_n.saturating_add(ev);
+        let obj = if ev > 0 {
+            edge_objective_score_at(arena, abs_ei, is_conditioned_v5, lambda_eff, legacy_disc_w)
+        } else {
+            f32::NEG_INFINITY
+        };
+        if ev >= 8 && obj > best_q_val {
+            best_q_val = obj;
+            best_q_idx = offset;
+        }
+        if ev > n1 {
+            n2 = n1;
+            q2 = q1;
+            u2 = u1;
+            n1 = ev;
+            idx1 = offset;
+            q1 = obj;
+            u1 = e.q_value;
+            p1 = e.prior;
+        } else if ev > n2 {
+            n2 = ev;
+            q2 = obj;
+            u2 = e.q_value;
+        }
+    }
+
+    if sum_n == 0 || n1 == 0 {
+        return false;
+    }
+    let share1 = n1 as f32 / sum_n as f32;
+    let q_gap = if n2 > 0 { q1 - q2 } else { 1.0 };
+    let u_gap = if n2 > 0 { u1 - u2 } else { 1.0 };
+
+    if elapsed_ms < atm.base_ms {
+        // 1) 强迫步（高先验 + 高访问占比）
+        if elapsed_ms >= 2.0 && sum_n >= 80 && p1 >= 0.85 && share1 >= 0.80 && q_gap >= 0.0 {
+            return true;
+        }
+        // 2) 压倒优势步
+        if elapsed_ms >= 2.5
+            && sum_n >= 120
+            && n1 >= 3 * n2.max(1)
+            && share1 >= 0.72
+            && q_gap >= 0.002
+            && u_gap >= -0.002
+        {
+            return true;
+        }
+        // 3) 必胜终局步
+        if elapsed_ms >= 3.0 && sum_n >= 120 && u1 >= 0.988 && n1 >= 2 * n2.max(1) && q_gap >= 0.0 {
+            return true;
+        }
+        return false;
+    }
+
+    // 超过名义单步预算 base_ms：仅在胶着分叉步延展至 max_ms
+    if atm.max_ms <= atm.base_ms + 0.5 {
+        return true;
+    }
+    let contested = (n2 as f32 >= 0.30 * n1 as f32) || q_gap.abs() < 0.020 || (best_q_idx != idx1);
+    !contested
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5106,10 +5716,11 @@ fn run_rl_puct_worker_with_speed_ex(
     seed: u64,
     jitter: f32,
     max_nodes: usize,
+    atm_spec: Option<AtmBudgetSpec>,
 ) -> RlPuctWorkerResult {
     RL_PUCT_ARENA.with(|cell| {
         if let Ok(mut arena) = cell.try_borrow_mut() {
-            run_rl_puct_worker_with_arena(
+            run_rl_puct_worker_with_arena_ex(
                 &mut arena,
                 None,
                 root_state,
@@ -5123,10 +5734,11 @@ fn run_rl_puct_worker_with_speed_ex(
                 seed,
                 jitter,
                 max_nodes,
+                atm_spec,
             )
         } else {
             let mut local = RlPuctArena::new();
-            run_rl_puct_worker_with_arena(
+            run_rl_puct_worker_with_arena_ex(
                 &mut local,
                 None,
                 root_state,
@@ -5140,13 +5752,14 @@ fn run_rl_puct_worker_with_speed_ex(
                 seed,
                 jitter,
                 max_nodes,
+                atm_spec,
             )
         }
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_rl_puct_worker_persistent(
+fn run_rl_puct_worker_persistent_ex(
     tree: &mut PersistentRlTree,
     root_state: ExpertState,
     spec: &ExpertRecipeSpec,
@@ -5157,6 +5770,7 @@ fn run_rl_puct_worker_persistent(
     root_safe_mask: Option<&[bool; RL_NUM_ACTIONS]>,
     deadline: Instant,
     seed: u64,
+    atm_spec: Option<AtmBudgetSpec>,
 ) -> RlPuctWorkerResult {
     const MAX_ACTIONS_PER_NODE: usize = 12;
     let eval_ctx = RlStaticEvalContext::new(spec, neural, u_eff);
@@ -5179,7 +5793,7 @@ fn run_rl_puct_worker_persistent(
         root_prior_floor,
         root_safe_mask,
     );
-    run_rl_puct_worker_with_arena(
+    run_rl_puct_worker_with_arena_ex(
         &mut tree.arena,
         Some(root_idx),
         root_state,
@@ -5193,11 +5807,12 @@ fn run_rl_puct_worker_persistent(
         seed,
         0.0,
         RL_MAX_NODES_SINGLE,
+        atm_spec,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_rl_puct_worker_with_arena(
+fn run_rl_puct_worker_with_arena_ex(
     arena: &mut RlPuctArena,
     existing_root_idx: Option<usize>,
     root_state: ExpertState,
@@ -5211,6 +5826,7 @@ fn run_rl_puct_worker_with_arena(
     seed: u64,
     jitter: f32,
     max_nodes: usize,
+    atm_spec: Option<AtmBudgetSpec>,
 ) -> RlPuctWorkerResult {
     const MAX_ACTIONS_PER_NODE: usize = 12;
     const MAX_DEPTH: usize = 48;
@@ -5262,8 +5878,25 @@ fn run_rl_puct_worker_with_arena(
     let mut sims = 0u64;
 
     loop {
-        if sims >= 16 && sims.is_multiple_of(16) && Instant::now() >= deadline {
-            break;
+        if sims >= 16 && sims.is_multiple_of(16) {
+            if let Some(atm) = atm_spec {
+                if sims.is_multiple_of(32)
+                    && should_atm_stop_root(
+                        arena,
+                        root_idx,
+                        root_safe_mask,
+                        is_conditioned_v5,
+                        lambda_eff,
+                        legacy_disc_w,
+                        atm,
+                        sims,
+                    )
+                {
+                    break;
+                }
+            } else if Instant::now() >= deadline {
+                break;
+            }
         }
         if arena.is_at_capacity(max_nodes, MAX_ACTIONS_PER_NODE) {
             break;
@@ -5280,7 +5913,7 @@ fn run_rl_puct_worker_with_arena(
                 arena.nodes[cur_idx].visits = arena.nodes[cur_idx].visits.saturating_add(1);
                 break;
             }
-            let cur_state = arena.nodes[cur_idx].state;
+            let cur_state = arena.node_states[cur_idx];
             let edge_start = arena.nodes[cur_idx].edge_start as usize;
             let edge_len = usize::from(arena.nodes[cur_idx].edge_len);
             if edge_len == 0 {
@@ -5289,8 +5922,9 @@ fn run_rl_puct_worker_with_arena(
             }
 
             let parent_visits = arena.nodes[cur_idx].visits.max(1) as f32;
-            let parent_q = node_objective_score(
-                &arena.nodes[cur_idx],
+            let parent_q = node_objective_score_at(
+                arena,
+                cur_idx,
                 is_conditioned_v5,
                 lambda_eff,
                 legacy_disc_w,
@@ -5300,31 +5934,36 @@ fn run_rl_puct_worker_with_arena(
             } else {
                 (parent_q - fpu_reduction).clamp(0.0, 1.0)
             };
-            let sqrt_n = parent_visits.sqrt();
+            let c_sqrt_n = eff_c_puct * parent_visits.sqrt();
             let enforce_root_safe = cur_idx == root_idx && root_safe_mask.is_some();
 
             let mut best_edge_idx = edge_start;
             let mut best_score = f32::NEG_INFINITY;
-            for (offset, edge) in arena.edges[edge_start..edge_start + edge_len]
-                .iter()
-                .enumerate()
-            {
+            for offset in 0..edge_len {
+                let abs_ei = edge_start + offset;
+                let edge = arena.edges[abs_ei];
                 if enforce_root_safe
                     && let Some(mask) = root_safe_mask
-                    && !mask[edge.action.bit_index() as usize]
+                    && !mask[edge.action().bit_index() as usize]
                 {
                     continue;
                 }
-                let q = if edge.visits == 0 {
+                let ev = edge.visits();
+                let q = if ev == 0 {
                     fpu_q
                 } else {
-                    edge_objective_score(edge, is_conditioned_v5, lambda_eff, legacy_disc_w)
+                    edge_objective_score_at(
+                        arena,
+                        abs_ei,
+                        is_conditioned_v5,
+                        lambda_eff,
+                        legacy_disc_w,
+                    )
                 };
-                let u = eff_c_puct * edge.prior * sqrt_n / (1.0 + edge.visits as f32);
-                let score = q + u;
+                let score = q + c_sqrt_n * edge.prior * inv_one_plus(ev);
                 if score > best_score {
                     best_score = score;
-                    best_edge_idx = edge_start + offset;
+                    best_edge_idx = abs_ei;
                 }
             }
 
@@ -5366,6 +6005,866 @@ fn run_rl_puct_worker_with_arena(
         lambda_eff,
         legacy_disc_w,
     )
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 持久化线程池 + Shared-DAG Soft Virtual Loss (`tree_vl`)
+// ═══════════════════════════════════════════════════════════════════════════
+
+struct TreeVlJob {
+    shared_tree: Arc<Mutex<PersistentRlTree>>,
+    root_idx: usize,
+    spec: ExpertRecipeSpec,
+    neural: Arc<MlpPolicyValueEvaluator>,
+    cfg: ExpertSolverConfig,
+    u_eff: f32,
+    lambda_eff: f32,
+    root_safe_mask: Option<[bool; RL_NUM_ACTIONS]>,
+    deadline: Instant,
+    atm_spec: Option<AtmBudgetSpec>,
+    stop_flag: Arc<AtomicBool>,
+}
+
+struct PoolState {
+    job_id: u64,
+    shutdown: bool,
+    pending: usize,
+    job: Option<Arc<TreeVlJob>>,
+    vl_sims: u64,
+}
+
+struct PoolShared {
+    state: Mutex<PoolState>,
+    cv_job: Condvar,
+    cv_done: Condvar,
+}
+
+struct PersistentSearchPool {
+    shared: Arc<PoolShared>,
+    shared_vl_tree: Arc<Mutex<PersistentRlTree>>,
+    vl_last_reset_epoch: u64,
+    num_workers: usize,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl PersistentSearchPool {
+    fn new(num_workers: usize) -> Self {
+        let num_workers = num_workers.max(1);
+        let shared = Arc::new(PoolShared {
+            state: Mutex::new(PoolState {
+                job_id: 0,
+                shutdown: false,
+                pending: 0,
+                job: None,
+                vl_sims: 0,
+            }),
+            cv_job: Condvar::new(),
+            cv_done: Condvar::new(),
+        });
+        let mut handles = Vec::with_capacity(num_workers);
+        for widx in 0..num_workers {
+            let sh = Arc::clone(&shared);
+            let tid = widx + 1;
+            handles.push(thread::spawn(move || {
+                let mut seen_job_id = 0u64;
+                loop {
+                    let job = {
+                        let mut st = match sh.state.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        while !st.shutdown && st.job_id == seen_job_id {
+                            st = match sh.cv_job.wait(st) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                        if st.shutdown {
+                            return;
+                        }
+                        seen_job_id = st.job_id;
+                        match st.job.as_ref() {
+                            Some(j) => Arc::clone(j),
+                            None => continue,
+                        }
+                    };
+
+                    let seed = job
+                        .cfg
+                        .seed
+                        .wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let sims = run_tree_vl_worker(
+                        &job.shared_tree,
+                        job.root_idx,
+                        &job.spec,
+                        job.neural.as_ref(),
+                        &job.cfg,
+                        job.u_eff,
+                        job.lambda_eff,
+                        job.root_safe_mask.as_ref(),
+                        job.deadline,
+                        seed,
+                        0.04,
+                        job.atm_spec,
+                        &job.stop_flag,
+                    );
+                    let mut st = match sh.state.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    st.vl_sims = st.vl_sims.saturating_add(sims);
+                    st.pending = st.pending.saturating_sub(1);
+                    if st.pending == 0 {
+                        sh.cv_done.notify_one();
+                    }
+                }
+            }));
+        }
+        Self {
+            shared,
+            shared_vl_tree: Arc::new(Mutex::new(PersistentRlTree::new())),
+            vl_last_reset_epoch: 0,
+            num_workers,
+            handles,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_tree_vl(
+        &mut self,
+        root_state: ExpertState,
+        spec: &ExpertRecipeSpec,
+        neural: &Arc<MlpPolicyValueEvaluator>,
+        cfg: &ExpertSolverConfig,
+        u_eff: f32,
+        lambda_eff: f32,
+        root_safe_mask: Option<[bool; RL_NUM_ACTIONS]>,
+        deadline: Instant,
+        reset_epoch: u64,
+        atm_spec: Option<AtmBudgetSpec>,
+    ) -> RlPuctWorkerResult {
+        let step_start = Instant::now();
+        let eval_ctx = RlStaticEvalContext::new(spec, neural.as_ref(), u_eff);
+        let (root_prior_temp, root_prior_floor) = if eval_ctx.is_universal_v2 {
+            (1.15f32, 0.02f32)
+        } else {
+            (1.0f32, 0.0f32)
+        };
+        let root_idx = {
+            let mut tree = self.shared_vl_tree.lock().expect("shared_vl_tree lock");
+            if reset_epoch != self.vl_last_reset_epoch {
+                tree.initialized = false;
+                tree.time_bank_ms = 0.0;
+                tree.arena.reset(0, 48);
+                self.vl_last_reset_epoch = reset_epoch;
+            }
+            prepare_persistent_root_with_cap(
+                &mut tree,
+                root_state,
+                spec,
+                &eval_ctx,
+                neural.as_ref(),
+                cfg,
+                false,
+                u_eff,
+                12,
+                root_prior_temp,
+                root_prior_floor,
+                root_safe_mask.as_ref(),
+                RL_VL_MAX_NODES,
+                RL_VL_MAX_EDGES,
+                RL_VL_MAX_BRANCHES,
+                cfg.enable_tree_reuse,
+            )
+        };
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let job = Arc::new(TreeVlJob {
+            shared_tree: Arc::clone(&self.shared_vl_tree),
+            root_idx,
+            spec: spec.clone(),
+            neural: Arc::clone(neural),
+            cfg: cfg.clone(),
+            u_eff,
+            lambda_eff,
+            root_safe_mask,
+            deadline,
+            atm_spec,
+            stop_flag: Arc::clone(&stop_flag),
+        });
+        {
+            let mut st = self.shared.state.lock().expect("pool lock");
+            st.job = Some(job);
+            st.pending = self.num_workers;
+            st.vl_sims = 0;
+            st.job_id = st.job_id.wrapping_add(1);
+            self.shared.cv_job.notify_all();
+        }
+
+        let main_sims = run_tree_vl_worker(
+            &self.shared_vl_tree,
+            root_idx,
+            spec,
+            neural.as_ref(),
+            cfg,
+            u_eff,
+            lambda_eff,
+            root_safe_mask.as_ref(),
+            deadline,
+            cfg.seed,
+            0.0,
+            atm_spec,
+            &stop_flag,
+        );
+
+        let worker_sims = {
+            let mut st = self.shared.state.lock().expect("pool lock");
+            while st.pending > 0 {
+                st = self.shared.cv_done.wait(st).expect("pool done condvar");
+            }
+            st.job = None;
+            st.vl_sims
+        };
+
+        let total_sims = main_sims + worker_sims;
+        let is_conditioned_v5 = eval_ctx.is_conditioned_v5;
+        let is_universal_v2 = eval_ctx.is_universal_v2;
+        let legacy_disc_w = if is_universal_v2 {
+            0.15 + 0.85 * u_eff
+        } else if cfg.speed_preference.is_auto() {
+            1.0
+        } else {
+            0.50 + 0.50 * u_eff
+        };
+        let mut tree = self.shared_vl_tree.lock().expect("shared_vl_tree lock");
+        if let Some(a) = atm_spec {
+            let spent_ms = step_start.elapsed().as_secs_f64() * 1000.0;
+            tree.time_bank_ms =
+                (tree.time_bank_ms + (a.base_ms - spent_ms)).clamp(0.0, a.bank_cap_ms);
+        }
+        export_worker_result(
+            &tree.arena,
+            root_idx,
+            total_sims,
+            is_conditioned_v5,
+            lambda_eff,
+            legacy_disc_w,
+        )
+    }
+}
+
+impl Drop for PersistentSearchPool {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.shutdown = true;
+            st.job = None;
+            self.shared.cv_job.notify_all();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+/// 机会分支 `vloss` 感知赤字调度（含 `N=1` 无偏成败抽样 `chance_unbiased` + `N=2` 成败全覆盖）
+#[inline]
+fn select_chance_branch_deficit_vl(
+    branches: &[RlChanceBranch],
+    edge_eff_visits: u32,
+    jitter: f32,
+    rng: &mut FastRng,
+) -> usize {
+    let mut p_ok = 0.0f32;
+    let mut p_fail = 0.0f32;
+    let mut n_ok = 0u32;
+    let mut n_fail = 0u32;
+    for b in branches {
+        let bv = b.visits.saturating_add(u32::from(b.vloss));
+        if b.succeeded {
+            p_ok += b.prob;
+            n_ok = n_ok.saturating_add(bv);
+        } else {
+            p_fail += b.prob;
+            n_fail = n_fail.saturating_add(bv);
+        }
+    }
+
+    let filter_outcome = if p_ok > 1e-6 && p_fail > 1e-6 {
+        let pick_ok = if n_ok == 0 && n_fail == 0 {
+            rng.next_f32() < p_ok / (p_ok + p_fail)
+        } else if n_ok == 0 {
+            true
+        } else if n_fail == 0 {
+            false
+        } else {
+            let n_next = edge_eff_visits as f32 + 1.0;
+            let d_ok = p_ok * n_next - n_ok as f32;
+            let d_fail = p_fail * n_next - n_fail as f32;
+            d_ok >= d_fail
+        };
+        Some(pick_ok)
+    } else {
+        None
+    };
+
+    let (group_p, group_n) = match filter_outcome {
+        Some(true) => (p_ok.max(1e-6), n_ok),
+        Some(false) => (p_fail.max(1e-6), n_fail),
+        None => (1.0f32, edge_eff_visits),
+    };
+
+    if group_n == 0 {
+        let target = rng.next_f32() * group_p;
+        let mut acc = 0.0f32;
+        let mut last_match = 0usize;
+        for (i, b) in branches.iter().enumerate() {
+            if let Some(want_ok) = filter_outcome
+                && b.succeeded != want_ok
+            {
+                continue;
+            }
+            last_match = i;
+            acc += b.prob;
+            if acc >= target {
+                return i;
+            }
+        }
+        return last_match;
+    }
+
+    let n_next = group_n as f32 + 1.0;
+    let inv_group_p = 1.0 / group_p;
+    let mut best_i = 0usize;
+    let mut best_score = f32::NEG_INFINITY;
+    let mut found = false;
+    for (i, b) in branches.iter().enumerate() {
+        if let Some(want_ok) = filter_outcome
+            && b.succeeded != want_ok
+        {
+            continue;
+        }
+        let bv = b.visits.saturating_add(u32::from(b.vloss)) as f32;
+        let mut score = (b.prob * inv_group_p) * n_next - bv;
+        if jitter > 0.0 {
+            score += (rng.next_f32() - 0.5) * jitter;
+        }
+        if !found
+            || score > best_score + 1e-7
+            || ((score - best_score).abs() <= 1e-7 && b.prob > branches[best_i].prob)
+        {
+            best_score = score;
+            best_i = i;
+            found = true;
+        }
+    }
+    best_i
+}
+
+struct PrecomputedLeaf {
+    state: ExpertState,
+    eval: RlLeafEval,
+    actions: [ExpertAction; 12],
+    priors: [f32; 12],
+    log_probs: [f32; 12],
+    edge_len: usize,
+}
+
+/// Phase 2：完全在锁外并行执行的 SIMD 神经网络叶节点推理与 Top-12 先验排序
+fn evaluate_leaf_lockfree(
+    state: ExpertState,
+    spec: &ExpertRecipeSpec,
+    eval_ctx: &RlStaticEvalContext,
+    neural: &MlpPolicyValueEvaluator,
+    cfg: &ExpertSolverConfig,
+) -> PrecomputedLeaf {
+    const MAX_ACTIONS_PER_NODE: usize = 12;
+    let explicit_rem = explicit_remaining_steps(&state, cfg.max_steps_limit);
+    let safe_stack = if explicit_rem.is_some_and(|r| r <= 6) {
+        let horizon = remaining_steps_horizon(&state, cfg.max_steps_limit);
+        Some(with_tls_finish_oracle(|o| {
+            let (_, _, m, hs) = o.safe_action_mask_stack(&state, spec, horizon);
+            (m, hs)
+        }))
+    } else {
+        None
+    };
+    let oracle_mask = safe_stack.as_ref().filter(|(_, hs)| *hs).map(|(m, _)| m);
+    let (candidates, cand_len, mask) = legal_safe_actions_stack(&state, spec, oracle_mask);
+    if cand_len == 0 {
+        return PrecomputedLeaf {
+            state,
+            eval: RlLeafEval {
+                value: 0.0,
+                undisc_raw: 0.0,
+                completed: 0.0,
+                max_qual: 0.0,
+                expected_steps: Some(0.0),
+            },
+            actions: [ExpertAction::MuscleMemory; 12],
+            priors: [0.0; 12],
+            log_probs: [f32::NEG_INFINITY; 12],
+            edge_len: 0,
+        };
+    }
+    let features = eval_ctx.feat_ctx.encode(&state);
+    let (logits, vp) = neural.model().forward_infer_full(&features);
+    let (mut probs, mut log_probs) = masked_log_softmax(&logits, &mask);
+    let steady_idx = action_index(ExpertAction::StellarSteadyHand);
+    if eval_ctx.model_num_actions <= steady_idx
+        && mask[steady_idx]
+        && state.steady_hand_charges > 0
+        && state.steady_hand_left == 0
+    {
+        let fallback_prior = if state.step == 1 {
+            0.03f32
+        } else if state.condition == CraftCondition::Primed {
+            0.22f32
+        } else {
+            0.14f32
+        };
+        let scale = 1.0 - fallback_prior;
+        for (i, p) in probs.iter_mut().enumerate() {
+            if i != steady_idx {
+                *p *= scale;
+            }
+        }
+        probs[steady_idx] = fallback_prior;
+        for i in 0..RL_NUM_ACTIONS {
+            if mask[i] {
+                log_probs[i] = probs[i].max(1e-12).ln();
+            }
+        }
+    }
+    let val = vp.value.clamp(0.0, 1.0);
+    let comp = vp.p_complete.clamp(0.0, 1.0);
+    let mq = vp.p_full_quality.clamp(0.0, 1.0);
+    let undisc_raw = if eval_ctx.is_conditioned_v5 {
+        val
+    } else {
+        legacy_undiscounted_leaf_value_with_ctx(eval_ctx, val, comp, mq)
+    };
+    let eval = RlLeafEval {
+        value: val,
+        undisc_raw,
+        completed: comp,
+        max_qual: mq,
+        expected_steps: vp.expected_steps,
+    };
+
+    let mut out_actions = [ExpertAction::MuscleMemory; 12];
+    let mut out_priors = [0.0f32; 12];
+    let mut out_lps = [f32::NEG_INFINITY; 12];
+    let edge_len = if cand_len > MAX_ACTIONS_PER_NODE {
+        let mut ranked = [(ExpertAction::MuscleMemory, 0.0f32, f32::NEG_INFINITY); RL_NUM_ACTIONS];
+        for i in 0..cand_len {
+            let act = candidates[i];
+            let ai = action_index(act);
+            ranked[i] = (act, probs[ai], log_probs[ai]);
+        }
+        ranked[..cand_len].sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut sum_p = 0.0f32;
+        for &(_, p, _) in &ranked[..MAX_ACTIONS_PER_NODE] {
+            sum_p += p;
+        }
+        let (inv_sum, log_norm) = if sum_p > 1e-6 {
+            (1.0 / sum_p, sum_p.ln())
+        } else {
+            (1.0, 0.0)
+        };
+        for (k, &(act, p, lp)) in ranked[..MAX_ACTIONS_PER_NODE].iter().enumerate() {
+            out_actions[k] = act;
+            out_priors[k] = p * inv_sum;
+            out_lps[k] = lp - log_norm;
+        }
+        MAX_ACTIONS_PER_NODE
+    } else {
+        for (k, &act) in candidates[..cand_len].iter().enumerate() {
+            let ai = action_index(act);
+            out_actions[k] = act;
+            out_priors[k] = probs[ai];
+            out_lps[k] = log_probs[ai];
+        }
+        cand_len
+    };
+    PrecomputedLeaf {
+        state,
+        eval,
+        actions: out_actions,
+        priors: out_priors,
+        log_probs: out_lps,
+        edge_len,
+    }
+}
+
+fn insert_precomputed_leaf(
+    arena: &mut RlPuctArena,
+    leaf: &PrecomputedLeaf,
+    is_conditioned_v5: bool,
+) -> usize {
+    let h = hash_expert_state(&leaf.state);
+    if let Some(existing) = arena.tt_lookup(&leaf.state, h) {
+        return existing;
+    }
+    let edge_start = arena.edges.len() as u32;
+    for k in 0..leaf.edge_len {
+        arena.edges.push(RlActionEdge::new(
+            leaf.actions[k],
+            leaf.priors[k],
+            leaf.log_probs[k],
+        ));
+        if !is_conditioned_v5 {
+            arena.legacy_edge_undisc.push([0.0, 0.0]);
+        }
+    }
+    let init_steps = leaf.eval.expected_steps.unwrap_or(0.0);
+    let idx = arena.nodes.len();
+    arena.nodes.push(RlDecisionNode {
+        visits: 1,
+        edge_start,
+        q_value: leaf.eval.value,
+        q_steps: init_steps,
+        q_completed: leaf.eval.completed,
+        q_max_qual: leaf.eval.max_qual,
+        nn_value: leaf.eval.value,
+        nn_completed: leaf.eval.completed,
+        nn_max_qual: leaf.eval.max_qual,
+        nn_expected_steps: leaf.eval.expected_steps.unwrap_or(f32::NAN),
+        v_sum: leaf.eval.value,
+        st_sum: init_steps,
+        c_sum: leaf.eval.completed,
+        mq_sum: leaf.eval.max_qual,
+        edge_visits_sum: 0,
+        edge_len: leaf.edge_len as u8,
+        is_terminal: leaf.edge_len == 0,
+        _pad: [0; 2],
+    });
+    arena.node_states.push(leaf.state);
+    if !is_conditioned_v5 {
+        arena.legacy_node_undisc.push([
+            leaf.eval.undisc_raw,
+            leaf.eval.undisc_raw,
+            leaf.eval.undisc_raw,
+        ]);
+    }
+    arena.tt_insert(h, idx);
+    idx
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tree_vl_worker(
+    shared_tree: &Arc<Mutex<PersistentRlTree>>,
+    root_idx: usize,
+    spec: &ExpertRecipeSpec,
+    neural: &MlpPolicyValueEvaluator,
+    cfg: &ExpertSolverConfig,
+    u_eff: f32,
+    lambda_eff: f32,
+    root_safe_mask: Option<&[bool; RL_NUM_ACTIONS]>,
+    deadline: Instant,
+    seed: u64,
+    jitter: f32,
+    atm_spec: Option<AtmBudgetSpec>,
+    stop_flag: &AtomicBool,
+) -> u64 {
+    const MAX_ACTIONS_PER_NODE: usize = 12;
+    const MAX_DEPTH: usize = 48;
+
+    let eval_ctx = RlStaticEvalContext::new(spec, neural, u_eff);
+    let model_version = neural.model().format_version();
+    let is_universal_v2 = eval_ctx.is_universal_v2;
+    let is_conditioned_v5 = eval_ctx.is_conditioned_v5;
+    let gamma = effective_rl_discount_gamma_for_model(cfg, model_version);
+    let (fpu_reduction, eff_c_puct) = if is_universal_v2 {
+        let c = if (cfg.c_puct - 1.25).abs() < 1e-6 {
+            1.35
+        } else {
+            cfg.c_puct
+        };
+        (0.08f32, c)
+    } else {
+        (0.10f32, cfg.c_puct)
+    };
+    let legacy_disc_w = if is_universal_v2 {
+        0.15 + 0.85 * u_eff
+    } else if cfg.speed_preference.is_auto() {
+        1.0
+    } else {
+        0.50 + 0.50 * u_eff
+    };
+    let backup_mode = cfg.decision_backup_mode;
+
+    let mut rng = FastRng::new(seed);
+    let mut local_path: Vec<(u32, u32, u32, f32)> = Vec::with_capacity(MAX_DEPTH + 2);
+    let mut sims = 0u64;
+
+    loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        if sims >= 8 && sims.is_multiple_of(8) && Instant::now() >= deadline {
+            stop_flag.store(true, Ordering::Relaxed);
+            break;
+        }
+        local_path.clear();
+
+        // Phase 1: 短锁下行选择（Soft Virtual Loss + 机会分支 vloss 感知赤字调度）
+        let pending_leaf: Option<(ExpertState, usize)> = {
+            let mut tree = shared_tree.lock().expect("shared_vl_tree lock");
+            let arena = &mut tree.arena;
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            if arena.is_at_capacity_ex(
+                RL_VL_MAX_NODES,
+                MAX_ACTIONS_PER_NODE,
+                RL_VL_MAX_EDGES,
+                RL_VL_MAX_BRANCHES,
+            ) {
+                stop_flag.store(true, Ordering::Relaxed);
+                break;
+            }
+            if let Some(atm) = atm_spec
+                && sims >= 16
+                && sims.is_multiple_of(16)
+            {
+                let total_root_visits = u64::from(arena.nodes[root_idx].visits);
+                if should_atm_stop_root(
+                    arena,
+                    root_idx,
+                    root_safe_mask,
+                    is_conditioned_v5,
+                    lambda_eff,
+                    legacy_disc_w,
+                    atm,
+                    total_root_visits,
+                ) {
+                    stop_flag.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+
+            let mut cur_idx = root_idx;
+            let mut leaf_to_eval: Option<(ExpertState, usize)> = None;
+            loop {
+                if local_path.len() >= MAX_DEPTH
+                    || arena.nodes[cur_idx].is_terminal
+                    || arena.nodes[cur_idx].edge_len == 0
+                {
+                    arena.nodes[cur_idx].visits = arena.nodes[cur_idx].visits.saturating_add(1);
+                    break;
+                }
+                let cur_state = arena.node_states[cur_idx];
+                let edge_start = arena.nodes[cur_idx].edge_start as usize;
+                let edge_len = usize::from(arena.nodes[cur_idx].edge_len);
+                let mut parent_eff_visits = arena.nodes[cur_idx].visits.max(1);
+                for edge in &arena.edges[edge_start..edge_start + edge_len] {
+                    parent_eff_visits = parent_eff_visits.saturating_add(u32::from(edge.vloss()));
+                }
+                let parent_q = node_objective_score_at(
+                    arena,
+                    cur_idx,
+                    is_conditioned_v5,
+                    lambda_eff,
+                    legacy_disc_w,
+                );
+                let fpu_q = if is_conditioned_v5 {
+                    parent_q - fpu_reduction
+                } else {
+                    (parent_q - fpu_reduction).clamp(0.0, 1.0)
+                };
+                // Soft Virtual Loss (vl_q = parent_q - 0.15) 将多线程自然分散到不同潜力分支
+                let vl_q = parent_q - 0.15;
+                let c_sqrt_n = eff_c_puct * (parent_eff_visits as f32).sqrt();
+                let enforce_root_safe = cur_idx == root_idx && root_safe_mask.is_some();
+
+                let mut best_edge_idx = edge_start;
+                let mut best_score = f32::NEG_INFINITY;
+                for offset in 0..edge_len {
+                    let abs_ei = edge_start + offset;
+                    let edge = arena.edges[abs_ei];
+                    if enforce_root_safe
+                        && let Some(mask) = root_safe_mask
+                        && !mask[edge.action().bit_index() as usize]
+                    {
+                        continue;
+                    }
+                    let ev = edge.visits();
+                    let vl = u32::from(edge.vloss());
+                    let n_eff = ev.saturating_add(vl);
+                    let q = if n_eff == 0 {
+                        fpu_q
+                    } else if vl == 0 {
+                        edge_objective_score_at(
+                            arena,
+                            abs_ei,
+                            is_conditioned_v5,
+                            lambda_eff,
+                            legacy_disc_w,
+                        )
+                    } else {
+                        let base_q = if ev > 0 {
+                            edge_objective_score_at(
+                                arena,
+                                abs_ei,
+                                is_conditioned_v5,
+                                lambda_eff,
+                                legacy_disc_w,
+                            )
+                        } else {
+                            fpu_q
+                        };
+                        (base_q * ev as f32 + vl_q * vl as f32) / n_eff as f32
+                    };
+                    let score = q + c_sqrt_n * edge.prior * inv_one_plus(n_eff);
+                    if score > best_score {
+                        best_score = score;
+                        best_edge_idx = abs_ei;
+                    }
+                }
+
+                if arena.branches.len() + 20 >= RL_VL_MAX_BRANCHES {
+                    break;
+                }
+                let (c_start, c_len) =
+                    ensure_chance_branches_expanded(arena, &cur_state, spec, best_edge_idx);
+                if c_len == 0 {
+                    break;
+                }
+                let be = arena.edges[best_edge_idx];
+                let edge_eff_visits = be.visits().saturating_add(u32::from(be.vloss()));
+                let action = be.action();
+                let step_inc = if action.advances_step() {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
+                let local_bi = select_chance_branch_deficit_vl(
+                    &arena.branches[c_start..c_start + c_len],
+                    edge_eff_visits,
+                    jitter,
+                    &mut rng,
+                );
+                let abs_bi = c_start + local_bi;
+                let br = arena.branches[abs_bi];
+
+                arena.edges[best_edge_idx].inc_vloss();
+                arena.branches[abs_bi].vloss = arena.branches[abs_bi].vloss.saturating_add(1);
+                local_path.push((
+                    cur_idx as u32,
+                    best_edge_idx as u32,
+                    abs_bi as u32,
+                    step_inc,
+                ));
+
+                if br.child_node != NO_RL_CHILD {
+                    let child_idx = br.child_node as usize;
+                    if arena.nodes[child_idx].is_terminal {
+                        arena.nodes[child_idx].visits =
+                            arena.nodes[child_idx].visits.saturating_add(1);
+                        break;
+                    }
+                    cur_idx = child_idx;
+                    continue;
+                }
+
+                // 首次访问该机会分支：物化状态并查 32k TT
+                let Some(step_out) =
+                    ExpertSim::apply_step(&cur_state, spec, action, br.succeeded, br.next_cond)
+                else {
+                    arena.edges[best_edge_idx].dec_vloss();
+                    arena.branches[abs_bi].vloss = arena.branches[abs_bi].vloss.saturating_sub(1);
+                    local_path.pop();
+                    break;
+                };
+                let next_state = step_out.next_state;
+                let h = hash_expert_state(&next_state);
+                if let Some(existing_idx) = arena.tt_lookup(&next_state, h) {
+                    arena.branches[abs_bi].child_node = existing_idx as u32;
+                    break;
+                }
+                if next_state.is_terminal(spec) {
+                    let (tidx, _) = create_terminal_rl_node(next_state, spec, &eval_ctx, arena);
+                    arena.branches[abs_bi].child_node = tidx as u32;
+                    break;
+                }
+                // 释放锁并在多核上并行执行 SIMD NN 前向推理
+                leaf_to_eval = Some((next_state, abs_bi));
+                break;
+            }
+
+            if leaf_to_eval.is_none() {
+                for &(n_u32, e_u32, b_u32, step_inc) in local_path.iter().rev() {
+                    let n_idx = n_u32 as usize;
+                    let e_idx = e_u32 as usize;
+                    let b_idx = b_u32 as usize;
+                    arena.edges[e_idx].dec_vloss();
+                    arena.branches[b_idx].vloss = arena.branches[b_idx].vloss.saturating_sub(1);
+                    backup_single_step(
+                        arena,
+                        n_idx,
+                        e_idx,
+                        b_idx,
+                        step_inc,
+                        gamma,
+                        is_conditioned_v5,
+                        lambda_eff,
+                        legacy_disc_w,
+                        backup_mode,
+                    );
+                }
+                sims += 1;
+            }
+            leaf_to_eval
+        };
+
+        // Phase 2: 锁外多线程并行 SIMD 神经网络推理
+        if let Some((leaf_state, abs_bi)) = pending_leaf {
+            let leaf = evaluate_leaf_lockfree(leaf_state, spec, &eval_ctx, neural, cfg);
+
+            // Phase 3: 重获短锁写入叶节点、撤销虚拟损失并 O(1) 增量回传
+            let mut tree = shared_tree.lock().expect("shared_vl_tree lock");
+            let arena = &mut tree.arena;
+            let inserted = if !arena.is_at_capacity_ex(
+                RL_VL_MAX_NODES,
+                MAX_ACTIONS_PER_NODE,
+                RL_VL_MAX_EDGES,
+                RL_VL_MAX_BRANCHES,
+            ) {
+                let child_idx = insert_precomputed_leaf(arena, &leaf, is_conditioned_v5);
+                if arena.branches[abs_bi].child_node == NO_RL_CHILD {
+                    arena.branches[abs_bi].child_node = child_idx as u32;
+                }
+                true
+            } else {
+                stop_flag.store(true, Ordering::Relaxed);
+                false
+            };
+
+            for &(n_u32, e_u32, b_u32, step_inc) in local_path.iter().rev() {
+                let n_idx = n_u32 as usize;
+                let e_idx = e_u32 as usize;
+                let b_idx = b_u32 as usize;
+                arena.edges[e_idx].dec_vloss();
+                arena.branches[b_idx].vloss = arena.branches[b_idx].vloss.saturating_sub(1);
+                if inserted || arena.branches[b_idx].child_node != NO_RL_CHILD {
+                    backup_single_step(
+                        arena,
+                        n_idx,
+                        e_idx,
+                        b_idx,
+                        step_inc,
+                        gamma,
+                        is_conditioned_v5,
+                        lambda_eff,
+                        legacy_disc_w,
+                        backup_mode,
+                    );
+                }
+            }
+            sims += 1;
+        }
+    }
+    sims
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5520,7 +7019,7 @@ fn run_rl_sh_det_simulation_from_root_edge(
             arena.nodes[cur_idx].visits = arena.nodes[cur_idx].visits.saturating_add(1);
             break;
         }
-        let cur_state = arena.nodes[cur_idx].state;
+        let cur_state = arena.node_states[cur_idx];
 
         let best_edge_idx = if let Some(forced) = forced_edge.take() {
             forced
@@ -5534,23 +7033,36 @@ fn run_rl_sh_det_simulation_from_root_edge(
             match sh_cfg.interior_selection {
                 GumbelInteriorSelection::CompletedQVisitMatch => {
                     let cur_node = &arena.nodes[cur_idx];
+                    let nn_undisc = if is_conditioned_v5 {
+                        cur_node.nn_value
+                    } else {
+                        arena
+                            .legacy_node_undisc
+                            .get(cur_idx)
+                            .map_or(cur_node.nn_value, |u| u[2])
+                    };
                     let v_pi = if is_conditioned_v5 {
                         cur_node.nn_value - lambda_eff * cur_node.nn_steps_or_zero()
                     } else {
-                        (1.0 - legacy_disc_w) * cur_node.nn_undisc_raw
-                            + legacy_disc_w * cur_node.nn_value
+                        (1.0 - legacy_disc_w) * nn_undisc + legacy_disc_w * cur_node.nn_value
                     };
                     let mut sum_visits = 0u32;
-                    for (ei, edge) in arena.edges[edge_start..edge_start + edge_len]
-                        .iter()
-                        .enumerate()
-                    {
+                    for ei in 0..edge_len {
+                        let abs_ei = edge_start + ei;
+                        let edge = arena.edges[abs_ei];
+                        let ev = edge.visits();
                         int_log_probs[ei] = edge.log_prob;
                         int_priors[ei] = edge.prior;
-                        int_visits[ei] = edge.visits;
-                        sum_visits = sum_visits.saturating_add(edge.visits);
-                        int_q_vals[ei] = if edge.visits > 0 {
-                            edge_objective_score(edge, is_conditioned_v5, lambda_eff, legacy_disc_w)
+                        int_visits[ei] = ev;
+                        sum_visits = sum_visits.saturating_add(ev);
+                        int_q_vals[ei] = if ev > 0 {
+                            edge_objective_score_at(
+                                arena,
+                                abs_ei,
+                                is_conditioned_v5,
+                                lambda_eff,
+                                legacy_disc_w,
+                            )
                         } else {
                             0.0
                         };
@@ -5582,8 +7094,9 @@ fn run_rl_sh_det_simulation_from_root_edge(
                 }
                 GumbelInteriorSelection::DualPuct => {
                     let parent_visits = arena.nodes[cur_idx].visits.max(1) as f32;
-                    let parent_q = node_objective_score(
-                        &arena.nodes[cur_idx],
+                    let parent_q = node_objective_score_at(
+                        arena,
+                        cur_idx,
                         is_conditioned_v5,
                         lambda_eff,
                         legacy_disc_w,
@@ -5593,23 +7106,28 @@ fn run_rl_sh_det_simulation_from_root_edge(
                     } else {
                         (parent_q - fpu_reduction).clamp(0.0, 1.0)
                     };
-                    let sqrt_n = parent_visits.sqrt();
+                    let c_sqrt_n = eff_c_puct * parent_visits.sqrt();
                     let mut best_abs = edge_start;
                     let mut best_score = f32::NEG_INFINITY;
-                    for (offset, edge) in arena.edges[edge_start..edge_start + edge_len]
-                        .iter()
-                        .enumerate()
-                    {
-                        let q = if edge.visits == 0 {
+                    for offset in 0..edge_len {
+                        let abs_ei = edge_start + offset;
+                        let edge = arena.edges[abs_ei];
+                        let ev = edge.visits();
+                        let q = if ev == 0 {
                             fpu_q
                         } else {
-                            edge_objective_score(edge, is_conditioned_v5, lambda_eff, legacy_disc_w)
+                            edge_objective_score_at(
+                                arena,
+                                abs_ei,
+                                is_conditioned_v5,
+                                lambda_eff,
+                                legacy_disc_w,
+                            )
                         };
-                        let u = eff_c_puct * edge.prior * sqrt_n / (1.0 + edge.visits as f32);
-                        let score = q + u;
+                        let score = q + c_sqrt_n * edge.prior * inv_one_plus(ev);
                         if score > best_score {
                             best_score = score;
-                            best_abs = edge_start + offset;
+                            best_abs = abs_ei;
                         }
                     }
                     best_abs
@@ -5715,10 +7233,18 @@ fn run_rl_sh_det_worker_with_arena(
     let num_root_edges = usize::from(arena.nodes[root_idx].edge_len);
     let root_v_pi = {
         let rn = &arena.nodes[root_idx];
+        let nn_undisc = if is_conditioned_v5 {
+            rn.nn_value
+        } else {
+            arena
+                .legacy_node_undisc
+                .get(root_idx)
+                .map_or(rn.nn_value, |u| u[2])
+        };
         if is_conditioned_v5 {
             rn.nn_value - lambda_eff * rn.nn_steps_or_zero()
         } else {
-            (1.0 - legacy_disc_w) * rn.nn_undisc_raw + legacy_disc_w * rn.nn_value
+            (1.0 - legacy_disc_w) * nn_undisc + legacy_disc_w * rn.nn_value
         }
     };
 
@@ -5727,10 +7253,10 @@ fn run_rl_sh_det_worker_with_arena(
     let mut active = [0usize; RL_NUM_ACTIONS];
     let mut eligible_len = 0usize;
     for i in 0..num_root_edges {
-        let edge = &arena.edges[root_edge_start + i];
+        let edge = arena.edges[root_edge_start + i];
         root_log_probs[i] = edge.log_prob;
         root_priors[i] = edge.prior;
-        if root_safe_mask.is_none_or(|mask| mask[edge.action.bit_index() as usize]) {
+        if root_safe_mask.is_none_or(|mask| mask[edge.action().bit_index() as usize]) {
             active[eligible_len] = i;
             eligible_len += 1;
         }
@@ -5757,10 +7283,17 @@ fn run_rl_sh_det_worker_with_arena(
          root_sigma: &mut [f32; RL_NUM_ACTIONS],
          root_improved: &mut [f32; RL_NUM_ACTIONS]| {
             for i in 0..num_root_edges {
-                let e = &arena.edges[root_edge_start + i];
-                root_visits[i] = e.visits;
-                root_q_vals[i] = if e.visits > 0 {
-                    edge_objective_score(e, is_conditioned_v5, lambda_eff, legacy_disc_w)
+                let abs_ei = root_edge_start + i;
+                let ev = arena.edges[abs_ei].visits();
+                root_visits[i] = ev;
+                root_q_vals[i] = if ev > 0 {
+                    edge_objective_score_at(
+                        arena,
+                        abs_ei,
+                        is_conditioned_v5,
+                        lambda_eff,
+                        legacy_disc_w,
+                    )
                 } else {
                     0.0
                 };
@@ -8549,6 +10082,7 @@ mod tests {
                 prob: 0.70,
                 visits: 0,
                 child_node: NO_RL_CHILD,
+                vloss: 0,
                 next_cond: CraftCondition::Normal,
                 succeeded: true,
             },
@@ -8556,6 +10090,7 @@ mod tests {
                 prob: 0.20,
                 visits: 0,
                 child_node: NO_RL_CHILD,
+                vloss: 0,
                 next_cond: CraftCondition::Good,
                 succeeded: true,
             },
@@ -8563,6 +10098,7 @@ mod tests {
                 prob: 0.10,
                 visits: 0,
                 child_node: NO_RL_CHILD,
+                vloss: 0,
                 next_cond: CraftCondition::Sturdy,
                 succeeded: true,
             },
@@ -8627,7 +10163,7 @@ mod tests {
             let before_nodes = tree.arena.nodes.len();
             let new_root = tree.arena.compact_from_root(idx2);
             assert_eq!(new_root, 0);
-            assert_eq!(tree.arena.nodes[0].state, st2);
+            assert_eq!(tree.arena.node_states[0], st2);
             assert!(tree.arena.nodes.len() <= before_nodes);
             assert_eq!(tree.arena.tt_lookup(&st2, h2), Some(0));
         }
@@ -8802,5 +10338,376 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn compact_arena_sizes_wyhash_and_incremental_backup_equivalence() {
+        assert_eq!(std::mem::size_of::<RlActionEdge>(), 32);
+        assert_eq!(std::mem::align_of::<RlActionEdge>(), 32);
+        assert_eq!(std::mem::size_of::<RlDecisionNode>(), 64);
+        assert_eq!(std::mem::align_of::<RlDecisionNode>(), 64);
+        assert_eq!(std::mem::size_of::<RlChanceBranch>(), 16);
+        assert_eq!(RL_MAX_EDGES, 98_304);
+        assert_eq!(RL_MAX_NODES_SINGLE, 8_192);
+        assert_eq!(RL_VL_MAX_NODES, 16_384);
+
+        for &act in ExpertAction::ALL {
+            assert_eq!(ExpertAction::ALL[action_index(act)], act);
+            let mut e = RlActionEdge::new(act, 0.25, -1.38);
+            assert_eq!(e.action(), act);
+            assert_eq!(e.visits(), 0);
+            assert_eq!(e.vloss(), 0);
+            e.inc_visits();
+            e.inc_vloss();
+            assert_eq!(e.visits(), 1);
+            assert_eq!(e.vloss(), 1);
+            e.dec_vloss();
+            assert_eq!(e.visits(), 1);
+            assert_eq!(e.vloss(), 0);
+            e.set_chance_span(123_456, 14);
+            assert!(e.chance_expanded());
+            assert_eq!(e.chance_start(), 123_456);
+            assert_eq!(e.chance_len(), 14);
+            assert_eq!(e.action(), act);
+        }
+
+        // WyHash 4-word collision sanity across 512 distinct states
+        let spec = test_recipe_spec(6000, 14000);
+        let mut hashes = std::collections::HashSet::with_capacity(512);
+        let mut st = ExpertState::initial(&spec);
+        for i in 0..512u32 {
+            st.progress = i * 7;
+            st.quality = i * 19;
+            st.cp = (600u16).saturating_sub((i % 200) as u16);
+            st.durability = 10 + (i % 50) as u16;
+            st.step = 1 + (i % 60) as u16;
+            hashes.insert(hash_expert_state(&st));
+        }
+        assert_eq!(hashes.len(), 512, "WyHash must produce zero collisions");
+
+        // O(1) incremental backup must match full edge recomputation within 1e-5
+        let net = Arc::new(MlpPolicyValueEvaluator::new(
+            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 32, 1),
+            None,
+        ));
+        let mut cfg = ExpertSolverConfig {
+            budget_ms: 15,
+            num_threads: 1,
+            enable_tree_reuse: true,
+            enable_adaptive_time: false,
+            seed: 4242,
+            ..Default::default()
+        };
+        let mut tree = PersistentRlTree::new();
+        let deadline = Instant::now() + Duration::from_millis(15);
+        let _ = run_rl_puct_worker_persistent_ex(
+            &mut tree,
+            ExpertState::initial(&spec),
+            &spec,
+            net.as_ref(),
+            &cfg,
+            0.5,
+            speed_pref_to_lambda(0.5),
+            None,
+            deadline,
+            cfg.seed,
+            None,
+        );
+        // Legacy side tables must remain completely empty (0 bytes) for EXPV v5
+        assert!(tree.arena.legacy_edge_undisc.is_empty());
+        assert!(tree.arena.legacy_node_undisc.is_empty());
+
+        let inc_qv = tree.arena.nodes[0].q_value;
+        let inc_qs = tree.arena.nodes[0].q_steps;
+        let inc_qc = tree.arena.nodes[0].q_completed;
+        let inc_qm = tree.arena.nodes[0].q_max_qual;
+        recompute_node_from_edges(
+            &mut tree.arena,
+            0,
+            true,
+            speed_pref_to_lambda(0.5),
+            0.0,
+            DecisionBackupMode::SampleMean,
+        );
+        assert!((tree.arena.nodes[0].q_value - inc_qv).abs() < 1e-5);
+        assert!((tree.arena.nodes[0].q_steps - inc_qs).abs() < 1e-4);
+        assert!((tree.arena.nodes[0].q_completed - inc_qc).abs() < 1e-5);
+        assert!((tree.arena.nodes[0].q_max_qual - inc_qm).abs() < 1e-5);
+        cfg.enable_adaptive_time = true;
+        let _ = cfg;
+    }
+
+    #[test]
+    fn shared_dag_4t_tree_vl_concurrency_reuse_reset_and_graceful_drop() {
+        let mut spec = test_recipe_spec(6000, 14000);
+        spec.conditions = craft_sim::resolve_condition_weights(1523, 100, true, Some(776));
+        let net = Arc::new(MlpPolicyValueEvaluator::new(
+            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 64, 2),
+            None,
+        ));
+        let cfg = ExpertSolverConfig {
+            budget_ms: 15,
+            num_threads: 4,
+            enable_tree_reuse: true,
+            enable_adaptive_time: true,
+            seed: 20261227,
+            ..Default::default()
+        };
+
+        {
+            let solver = ExpertOnlineSolver::rl_puct(Arc::clone(&net), cfg);
+            let mut st = ExpertState::initial(&spec);
+
+            for step_i in 0..4 {
+                let out = solver.solve(&st, &spec);
+                assert!(!out.recommendations.is_empty());
+                assert!(out.simulations > 0);
+
+                // Verify zero leaked virtual loss across entire shared DAG after solve!
+                {
+                    let pool_g = solver.par_pool.lock().unwrap();
+                    let pool = pool_g.as_ref().expect("4T pool lazily initialized");
+                    assert_eq!(pool.num_workers, 3);
+                    let tree = pool.shared_vl_tree.lock().unwrap();
+                    assert!(tree.time_bank_ms >= 0.0);
+                    for e in &tree.arena.edges {
+                        assert_eq!(e.vloss(), 0, "edge vloss leaked at step {step_i}");
+                    }
+                    for b in &tree.arena.branches {
+                        assert_eq!(b.vloss, 0, "branch vloss leaked at step {step_i}");
+                    }
+                }
+
+                let act = out.recommendations[0].action;
+                if let Some(next) =
+                    ExpertSim::apply_step(&st, &spec, act, true, CraftCondition::Normal)
+                {
+                    st = next.next_state;
+                    if st.is_terminal(&spec) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            solver.reset_search_cache();
+            {
+                let pool_g = solver.par_pool.lock().unwrap();
+                let pool = pool_g.as_ref().unwrap();
+                let tree = pool.shared_vl_tree.lock().unwrap();
+                assert!(!tree.initialized);
+                assert_eq!(tree.time_bank_ms, 0.0);
+            }
+
+            // Solve again after reset, then clear and drop cleanly
+            let out_after = solver.solve(&ExpertState::initial(&spec), &spec);
+            assert!(!out_after.recommendations.is_empty());
+            solver.clear_search_cache();
+        }
+        // Solver (and its PersistentSearchPool) dropped cleanly without deadlock!
+    }
+
+    #[test]
+    fn zero_debt_atm_and_sub_20ms_budget_invariants() {
+        let default_cfg = ExpertSolverConfig::default();
+        assert!(default_cfg.enable_adaptive_time);
+
+        // Legacy JSON missing enable_adaptive_time defaults to true
+        let legacy_json = r#"{
+            "budget_ms": 20,
+            "num_threads": 1,
+            "c_puct": 1.25,
+            "rollout_depth": 56,
+            "top_k": 3,
+            "seed": 42
+        }"#;
+        let parsed: ExpertSolverConfig =
+            serde_json::from_str(legacy_json).expect("deserialize legacy config");
+        assert!(parsed.enable_adaptive_time);
+
+        // with_budget_ms(5) must NOT clamp to 20ms
+        let net = Arc::new(MlpPolicyValueEvaluator::new(
+            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 32, 1),
+            None,
+        ));
+        let solver = ExpertOnlineSolver::rl_puct(Arc::clone(&net), ExpertSolverConfig::default())
+            .with_budget_ms(5)
+            .with_adaptive_time(true);
+        assert_eq!(solver.config().budget_ms, 5);
+
+        // Construct synthetic root arena to test all 3 early-stop triggers + contested continuation
+        let mut arena = RlPuctArena::new();
+        let spec = test_recipe_spec(6000, 14000);
+        let init_st = ExpertState::initial(&spec);
+
+        let mut e0 = RlActionEdge::new(ExpertAction::MuscleMemory, 0.90, -0.105);
+        e0.visits_and_vl = 100;
+        e0.q_value = 0.85;
+        e0.q_completed = 0.99;
+        e0.q_steps = 40.0;
+        let mut e1 = RlActionEdge::new(ExpertAction::Reflect, 0.10, -2.30);
+        e1.visits_and_vl = 10;
+        e1.q_value = 0.80;
+        e1.q_completed = 0.95;
+        e1.q_steps = 42.0;
+        arena.edges.push(e0);
+        arena.edges.push(e1);
+        arena.nodes.push(RlDecisionNode {
+            visits: 111,
+            edge_start: 0,
+            q_value: 0.84,
+            q_steps: 40.2,
+            q_completed: 0.98,
+            q_max_qual: 0.84,
+            nn_value: 0.84,
+            nn_completed: 0.98,
+            nn_max_qual: 0.84,
+            nn_expected_steps: 40.0,
+            v_sum: 93.0,
+            st_sum: 4460.0,
+            c_sum: 108.0,
+            mq_sum: 93.0,
+            edge_visits_sum: 110,
+            edge_len: 2,
+            is_terminal: false,
+            _pad: [0; 2],
+        });
+        arena.node_states.push(init_st);
+
+        // Forced step trigger (p1=0.90>=0.85, share=100/110=0.91>=0.80, elapsed>=2ms)
+        let atm_forced = AtmBudgetSpec {
+            start: Instant::now() - Duration::from_millis(3),
+            base_ms: 20.0,
+            max_ms: 45.0,
+            bank_cap_ms: 60.0,
+        };
+        assert!(should_atm_stop_root(
+            &arena, 0, None, true, 0.001, 0.0, atm_forced, 110
+        ));
+
+        // Contested past base_ms: make n2 close to n1 -> should NOT stop yet
+        arena.edges[0].prior = 0.50;
+        arena.edges[0].visits_and_vl = 100;
+        arena.edges[1].visits_and_vl = 85;
+        arena.edges[1].q_value = 0.845;
+        let atm_contested = AtmBudgetSpec {
+            start: Instant::now() - Duration::from_millis(25),
+            base_ms: 20.0,
+            max_ms: 45.0,
+            bank_cap_ms: 60.0,
+        };
+        assert!(!should_atm_stop_root(
+            &arena,
+            0,
+            None,
+            true,
+            0.001,
+            0.0,
+            atm_contested,
+            185
+        ));
+
+        // Verify time_bank_ms stays >= 0.0 and resets on step 1
+        let solver_1t = ExpertOnlineSolver::rl_puct(
+            net,
+            ExpertSolverConfig {
+                budget_ms: 10,
+                num_threads: 1,
+                enable_tree_reuse: true,
+                enable_adaptive_time: true,
+                ..Default::default()
+            },
+        );
+        let _ = solver_1t.solve(&init_st, &spec);
+        {
+            let guard = solver_1t.search_cache.lock().unwrap();
+            let tree = guard.as_ref().unwrap();
+            assert!(tree.time_bank_ms >= 0.0 && tree.time_bank_ms <= 60.0);
+        }
+    }
+
+    #[test]
+    fn chance_unbiased_n1_sampling_and_n2_full_outcome_coverage() {
+        let template = [
+            RlChanceBranch {
+                prob: 0.42,
+                visits: 0,
+                child_node: NO_RL_CHILD,
+                vloss: 0,
+                next_cond: CraftCondition::Normal,
+                succeeded: true,
+            },
+            RlChanceBranch {
+                prob: 0.18,
+                visits: 0,
+                child_node: NO_RL_CHILD,
+                vloss: 0,
+                next_cond: CraftCondition::Good,
+                succeeded: true,
+            },
+            RlChanceBranch {
+                prob: 0.28,
+                visits: 0,
+                child_node: NO_RL_CHILD,
+                vloss: 0,
+                next_cond: CraftCondition::Normal,
+                succeeded: false,
+            },
+            RlChanceBranch {
+                prob: 0.12,
+                visits: 0,
+                child_node: NO_RL_CHILD,
+                vloss: 0,
+                next_cond: CraftCondition::Good,
+                succeeded: false,
+            },
+        ];
+
+        // 1. Standard select_chance_branch_deficit: N=1 unbiased (~60% ok), N=2 covers opposite outcome
+        let mut rng = FastRng::new(0xC4A0_CE01);
+        let mut ok_n1 = 0u32;
+        let trials = 2_000u32;
+        for _ in 0..trials {
+            let mut br = template;
+            let i1 = select_chance_branch_deficit(&br, 0, 0.0, &mut rng);
+            let s1 = br[i1].succeeded;
+            if s1 {
+                ok_n1 += 1;
+            }
+            br[i1].visits += 1;
+            let i2 = select_chance_branch_deficit(&br, 1, 0.0, &mut rng);
+            assert_ne!(
+                br[i2].succeeded, s1,
+                "N=2 must always cover the opposite outcome"
+            );
+        }
+        let ok_rate = ok_n1 as f64 / trials as f64;
+        assert!(
+            (0.55..=0.65).contains(&ok_rate),
+            "N=1 ok rate should be unbiased ~0.60, got {ok_rate:.4}"
+        );
+
+        // 2. Virtual-loss aware variant: N=1 unbiased, N=2 with vloss=1 on N=1 covers opposite outcome
+        let mut ok_vl_n1 = 0u32;
+        for _ in 0..trials {
+            let mut br = template;
+            let i1 = select_chance_branch_deficit_vl(&br, 0, 0.0, &mut rng);
+            let s1 = br[i1].succeeded;
+            if s1 {
+                ok_vl_n1 += 1;
+            }
+            br[i1].vloss += 1;
+            let i2 = select_chance_branch_deficit_vl(&br, 1, 0.0, &mut rng);
+            assert_ne!(
+                br[i2].succeeded, s1,
+                "N=2 under vloss must always cover the opposite outcome"
+            );
+        }
+        let ok_vl_rate = ok_vl_n1 as f64 / trials as f64;
+        assert!(
+            (0.55..=0.65).contains(&ok_vl_rate),
+            "VL N=1 ok rate should be unbiased ~0.60, got {ok_vl_rate:.4}"
+        );
     }
 }

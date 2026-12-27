@@ -236,14 +236,23 @@ SUBCOMMANDS:
 fn format_version_banner(identity: &BuildIdentity) -> String {
     let mut out = format!(
         "icexiv-craft-helper {} ({} / {})\nUI shell: egui (eframe)\nEXPV max ABI: v{}\nUpdate endpoint: {}",
-        identity.version,
+        identity.display_version(),
         identity.channel.label(),
         identity.distribution.label(),
         APP_MAX_ABI,
         CN_LATEST_URL,
     );
+    if let Some(build) = identity.build {
+        out.push_str(&format!("\nbuild: #{build}"));
+        if let Some(attempt) = identity.attempt {
+            out.push_str(&format!(" (attempt {attempt})"));
+        }
+    }
     if let Some(commit) = &identity.commit {
         out.push_str(&format!("\ncommit: {commit}"));
+    }
+    if let Some(published_at) = &identity.published_at {
+        out.push_str(&format!("\nbuilt_at: {published_at}"));
     }
     out
 }
@@ -482,14 +491,18 @@ fn main() {
                 Ok(UpdateCheckOutcome::Available(avail)) => {
                     println!(
                         "发现新版本: {} ({}, 来源: {})\n{}",
-                        avail.release.version,
+                        avail.release.display_version(),
                         avail.asset.filename,
                         avail.manifest_source.label(),
                         avail.release.release_notes
                     );
                 }
                 Ok(UpdateCheckOutcome::ManualUpdateOnly { release, reason }) => {
-                    println!("发现新版本 {}：{}", release.version, reason.message());
+                    println!(
+                        "发现新版本 {}：{}",
+                        release.display_version(),
+                        reason.message()
+                    );
                 }
                 Err(err) => {
                     eprintln!("检查更新失败: {err}");

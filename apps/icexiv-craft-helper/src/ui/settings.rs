@@ -1156,7 +1156,7 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
             );
             pill_badge(
                 ui,
-                &format!("v{}", state.identity.version),
+                &state.identity.display_version(),
                 p.text_secondary,
                 p.surface_alt,
             )
@@ -1240,7 +1240,7 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
             UpdaterUiState::UpToDate => {
                 pill_badge(
                     ui,
-                    &format!("当前 v{} 已是最新版本", state.identity.version),
+                    &format!("当前 {} 已是最新版本", state.identity.display_version()),
                     p.progress,
                     p.progress_soft,
                 );
@@ -1252,13 +1252,14 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                 source_label,
                 ..
             } => {
+                let ver_label = format_ui_version(version);
                 accent_frame(p).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(7.0, 4.0);
                         pill_badge(
                             ui,
-                            &format!("发现新版本 v{version}"),
+                            &format!("发现新版本 {ver_label}"),
                             p.winrate,
                             p.winrate_soft,
                         );
@@ -1299,7 +1300,7 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                 };
                 metric_progress_bar(
                     ui,
-                    &format!("正在从 {source_label} 下载 v{version}"),
+                    &format!("正在从 {source_label} 下载 {}", format_ui_version(version)),
                     &format!("{dl_mb:.2} / {total_mb:.2} MB ({progress}%)"),
                     ratio,
                     None,
@@ -1320,7 +1321,8 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                     pill_badge(
                         ui,
                         &format!(
-                            "v{version} 已就绪{}",
+                            "{} 已就绪{}",
+                            format_ui_version(version),
                             if *sha256_verified {
                                 " · 校验通过"
                             } else {
@@ -1362,7 +1364,7 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
             UpdaterUiState::ManualOnly { version, reason } => {
                 pill_badge(
                     ui,
-                    &format!("发现新版本 v{version}（仅检查提示）"),
+                    &format!("发现新版本 {}（仅检查提示）", format_ui_version(version)),
                     p.winrate,
                     p.winrate_soft,
                 );
@@ -1378,6 +1380,14 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
             }
         }
     });
+}
+
+fn format_ui_version(version: &str) -> String {
+    if version.starts_with('v') || version.starts_with("dev") || version.starts_with("nightly") {
+        version.to_string()
+    } else {
+        format!("v{version}")
+    }
 }
 
 // ── Tab 4: 记录与高级 ──────────────────────────────────────────────────────────────────

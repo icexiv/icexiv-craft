@@ -114,6 +114,7 @@ pub struct BuildIdentity {
     pub channel: UpdateChannel,
     pub build: Option<u64>,
     pub attempt: Option<u64>,
+    pub published_at: Option<String>,
     pub distribution: Distribution,
 }
 
@@ -150,9 +151,38 @@ impl BuildIdentity {
             channel,
             build,
             attempt,
+            published_at: None,
             distribution,
         }
     }
+
+    pub fn with_published_at(mut self, published_at: Option<&str>) -> Self {
+        self.published_at = published_at
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        self
+    }
+
+    pub fn display_version(&self) -> String {
+        format_version_label(&self.version, self.commit.as_deref(), self.build)
+    }
+}
+
+pub fn format_version_label(version: &str, commit: Option<&str>, build: Option<u64>) -> String {
+    if matches!(version, "dev-build" | "dev" | "nightly") {
+        if let Some(sha) = commit.filter(|s| s.len() >= 7) {
+            return format!("{version} ({})", &sha[..7]);
+        }
+        if let Some(b) = build {
+            return format!("{version} (#{b})");
+        }
+        return version.to_string();
+    }
+    if version.starts_with("dev-") || version.starts_with("nightly-") {
+        return version.to_string();
+    }
+    format!("v{}", version.trim_start_matches('v'))
 }
 
 pub fn is_nix_store_path(path: &Path) -> bool {
@@ -207,6 +237,8 @@ pub struct ChannelRelease {
     pub commit: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
     pub published_at: String,
     #[serde(default)]
     pub release_notes: String,
@@ -226,7 +258,25 @@ fn default_manifest_source() -> String {
 }
 
 impl ChannelRelease {
+    pub fn is_fixed_dev_version(&self) -> bool {
+        matches!(self.version.as_str(), "dev-build" | "dev" | "nightly")
+    }
+
+    pub fn is_valid_dev_release(&self) -> bool {
+        if self.is_fixed_dev_version() {
+            return self.build.is_none_or(|b| b > 0)
+                && self.attempt.is_none_or(|a| a > 0)
+                && !self.published_at.trim().is_empty();
+        }
+        self.dev_order().is_some()
+    }
+
     pub fn dev_order(&self) -> Option<(u64, u64)> {
+        if self.is_fixed_dev_version() {
+            let build = self.build.filter(|&b| b > 0)?;
+            let attempt = self.attempt.unwrap_or(1);
+            return (attempt > 0).then_some((build, attempt));
+        }
         let rest = self
             .version
             .strip_prefix("dev-")
@@ -235,12 +285,20 @@ impl ChannelRelease {
         let commit_prefix = parts.next()?;
         let build: u64 = parts.next()?.parse().ok()?;
         let attempt: u64 = parts.next()?.parse().ok()?;
+        let commit_lower = self.commit.to_ascii_lowercase();
+        let prefix_lower = commit_prefix.to_ascii_lowercase();
         (parts.next().is_none()
             && commit_prefix.len() >= 7
-            && self.commit.starts_with(commit_prefix)
+            && commit_lower.starts_with(&prefix_lower)
             && self.build.is_none_or(|b| b == build)
+            && self.attempt.is_none_or(|a| a == attempt)
+            && build > 0
             && attempt > 0)
             .then_some((build, attempt))
+    }
+
+    pub fn display_version(&self) -> String {
+        format_version_label(&self.version, Some(self.commit.as_str()), self.build)
     }
 }
 
@@ -295,9 +353,10 @@ impl LatestManifest {
                     }
                 }
                 UpdateChannel::Dev => {
-                    if rel.dev_order().is_none() {
+                    if !rel.is_valid_dev_release() {
                         return Err(UpdaterError::InvalidManifest(
-                            "dev 版本必须符合 dev-<sha>-<build>-<attempt>".to_string(),
+                            "dev 版本必须为 dev-build / dev 或 dev-<sha>-<build>-<attempt>"
+                                .to_string(),
                         ));
                     }
                 }
@@ -928,11 +987,15 @@ pub fn is_remote_newer(
     channel: UpdateChannel,
     remote: &ChannelRelease,
 ) -> bool {
-    if local.commit.as_deref() == Some(remote.commit.as_str()) {
-        return false;
-    }
+    let same_commit = local
+        .commit
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case(&remote.commit));
     match channel {
         UpdateChannel::Stable => {
+            if same_commit {
+                return false;
+            }
             let local_base = local
                 .version
                 .trim_start_matches('v')
@@ -948,13 +1011,29 @@ pub fn is_remote_newer(
             rv.cmp_precedence(&lv) == Ordering::Greater
         }
         UpdateChannel::Dev => {
-            let Some(remote_ord) = remote.dev_order() else {
+            if !remote.is_valid_dev_release() {
                 return false;
-            };
-            match (local.build, local.attempt) {
-                (Some(b), Some(a)) => remote_ord > (b, a),
-                _ => true,
             }
+            if let Some(remote_ord) = remote.dev_order() {
+                if let Some(local_b) = local.build {
+                    let local_ord = (local_b, local.attempt.unwrap_or(1));
+                    if same_commit {
+                        return local.channel == UpdateChannel::Dev && remote_ord > local_ord;
+                    }
+                    return remote_ord > local_ord;
+                }
+                return !same_commit;
+            }
+            if same_commit {
+                return false;
+            }
+            if let Some(local_ts) = local.published_at.as_deref()
+                && !local_ts.trim().is_empty()
+                && !remote.published_at.trim().is_empty()
+            {
+                return remote.published_at.as_str() > local_ts;
+            }
+            true
         }
     }
 }

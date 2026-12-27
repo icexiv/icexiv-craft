@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,7 +25,14 @@ PLATFORMS = (
     "macos-aarch64",
     "macos-x86_64",
 )
+PLATFORM_LABELS = {
+    "windows-x86_64": "Windows (x86_64)",
+    "linux-x86_64": "Linux (x86_64)",
+    "macos-aarch64": "macOS (Apple Silicon, 实验性)",
+    "macos-x86_64": "macOS (Intel, 实验性)",
+}
 CHANNELS = ("stable", "dev")
+DEV_FIXED_VERSIONS = ("dev-build", "dev")
 DEFAULT_CDN_BASE_URL = "https://cdn.icexiv.top/releases/icexiv-craft"
 DEFAULT_GITHUB_REPO = "icexiv/icexiv-craft"
 DEFAULT_MIN_UPDATER_VERSION = "0.1.0"
@@ -32,7 +40,7 @@ DEFAULT_MIN_UPDATER_VERSION = "0.1.0"
 # dev build 3 to https://icexiv.top/downloads/icexiv-craft-helper.json before
 # migrating to icexiv/icexiv-craft where github.run_number restarted at 1.
 LEGACY_BUILD_NUMBER_OFFSET = 10
-DEV_VERSION_RE = re.compile(r"^dev-([0-9a-fA-F]{7,40})-([1-9][0-9]*)-([1-9][0-9]*)$")
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def effective_build_number(
@@ -55,9 +63,37 @@ def sha256_file(path: Path) -> str:
 
 
 def archive_version_label(version: str) -> str:
-    if version.startswith(("v", "dev-")):
+    if version in DEV_FIXED_VERSIONS or version.startswith(("v", "dev-")):
         return version
     return f"v{version}"
+
+
+def expected_archive_filename(platform: str, version: str) -> str:
+    if platform not in PLATFORMS:
+        raise ValueError(f"invalid platform: {platform}")
+    stem = f"icexiv-craft-helper-{archive_version_label(version)}-{platform}"
+    if platform.startswith("windows"):
+        return f"{stem}.zip"
+    if platform.startswith("macos"):
+        return f"{stem}.app.tar.gz"
+    return f"{stem}.tar.gz"
+
+
+def _workspace_package_version() -> str:
+    cargo_toml = REPO_ROOT / "Cargo.toml"
+    if cargo_toml.is_file():
+        data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+        ws_ver = data.get("workspace", {}).get("package", {}).get("version")
+        if isinstance(ws_ver, str) and ws_ver.strip():
+            return ws_ver.strip().split("-")[0]
+    return "0.1.0"
+
+
+def _macos_short_version(version: str) -> str:
+    candidate = version.lstrip("v").split("-")[0]
+    if re.fullmatch(r"\d+(?:\.\d+){1,2}", candidate):
+        return candidate
+    return _workspace_package_version()
 
 
 def package(
@@ -82,9 +118,8 @@ def package(
         if strip_binary and shutil.which("strip"):
             subprocess.run(["strip", str(source)], check=False)
 
-    stem = f"{binary}-{archive_version_label(version)}-{platform}"
+    archive_path = output / expected_archive_filename(platform, version)
     if windows:
-        archive_path = output / f"{stem}.zip"
         with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.write(source, source.name)
         return archive_path
@@ -104,7 +139,7 @@ def package(
                         "CFBundleDisplayName": "icexiv-craft-helper",
                         "CFBundleIdentifier": "top.icexiv.craft-helper",
                         "CFBundlePackageType": "APPL",
-                        "CFBundleShortVersionString": version.lstrip("v").split("-")[0],
+                        "CFBundleShortVersionString": _macos_short_version(version),
                         "CFBundleVersion": (
                             os.environ.get("BUILD_NUMBER")
                             or os.environ.get("ICEXIV_CRAFT_HELPER_BUILD_NUMBER")
@@ -114,12 +149,10 @@ def package(
                     },
                     fp,
                 )
-            archive_path = output / f"{stem}.app.tar.gz"
             with tarfile.open(archive_path, "w:gz") as tf:
                 tf.add(bundle.parent, arcname="icexiv-craft-helper.app")
             return archive_path
 
-    archive_path = output / f"{stem}.tar.gz"
     with tarfile.open(archive_path, "w:gz") as tf:
         tf.add(source, arcname=source.name)
     return archive_path
@@ -135,6 +168,96 @@ def release_files(directory: Path) -> list[Path]:
     )
 
 
+def render_dev_release_title(
+    commit: str, build: int, *, version: str = "dev-build"
+) -> str:
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+        raise ValueError(f"commit must be a 40-char hex SHA: {commit}")
+    if isinstance(build, bool) or not isinstance(build, int) or build <= 0:
+        raise ValueError(f"build must be a positive integer: {build!r}")
+    if version not in DEV_FIXED_VERSIONS:
+        raise ValueError(f"dev version must be one of {DEV_FIXED_VERSIONS}: {version!r}")
+    return f"icexiv-craft-helper {version} ({commit[:7]} · #{build})"
+
+
+def render_dev_manifest_notes(
+    commit: str,
+    build: int,
+    *,
+    changes: list[str] | None = None,
+    max_items: int = 5,
+) -> str:
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+        raise ValueError(f"commit must be a 40-char hex SHA: {commit}")
+    if isinstance(build, bool) or not isinstance(build, int) or build <= 0:
+        raise ValueError(f"build must be a positive integer: {build!r}")
+    lines = [f"Dev 构建 #{build}（{commit[:7]}）"]
+    cleaned = [line.strip() for line in (changes or []) if line.strip()]
+    for entry in cleaned[:max_items]:
+        lines.append(entry if entry.startswith("- ") else f"- {entry}")
+    return "\n".join(lines)
+
+
+def render_dev_release_body(
+    directory: Path,
+    *,
+    commit: str,
+    build: int,
+    attempt: int,
+    published_at: str,
+    version: str = "dev-build",
+    changes: list[str] | None = None,
+    github_repo: str = DEFAULT_GITHUB_REPO,
+) -> str:
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+        raise ValueError(f"commit must be a 40-char hex SHA: {commit}")
+    if isinstance(build, bool) or not isinstance(build, int) or build <= 0:
+        raise ValueError(f"build must be a positive integer: {build!r}")
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt <= 0:
+        raise ValueError(f"attempt must be a positive integer: {attempt!r}")
+    if version not in DEV_FIXED_VERSIONS:
+        raise ValueError(f"dev version must be one of {DEV_FIXED_VERSIONS}: {version!r}")
+
+    short_sha = commit[:7]
+    rows: list[str] = []
+    found_platforms: set[str] = set()
+    for path in release_files(directory):
+        platform = next((p for p in PLATFORMS if f"-{p}." in path.name), None)
+        if not platform:
+            continue
+        found_platforms.add(platform)
+        size_mib = path.stat().st_size / (1024 * 1024)
+        digest = sha256_file(path)
+        rows.append(
+            f"| {PLATFORM_LABELS.get(platform, platform)} | `{path.name}` | {size_mib:.2f} MiB | `{digest}` |"
+        )
+    if not {"linux-x86_64", "windows-x86_64"}.issubset(found_platforms):
+        raise ValueError("required linux-x86_64 and windows-x86_64 packages are missing")
+
+    cleaned_changes = [line.strip() for line in (changes or []) if line.strip()]
+    if cleaned_changes:
+        changes_block = "\n".join(
+            entry if entry.startswith("- ") else f"- {entry}" for entry in cleaned_changes
+        )
+    else:
+        changes_block = f"- `{short_sha}` Rolling dev-build"
+
+    return (
+        f"滚动开发版（`{version}`），每次推送 `main` 自动清空旧附件并覆盖为最新构建，文件名保持固定不含 commit hash。\n\n"
+        f"- **Commit**: [`{short_sha}`](https://github.com/{github_repo}/commit/{commit}) (`{commit}`)\n"
+        f"- **Build**: `#{build}` (attempt `{attempt}`)\n"
+        f"- **Built at (UTC)**: `{published_at}`\n"
+        "- **安装说明**: Windows 解压 ZIP 后运行 `icexiv-craft-helper.exe`；Linux 解压 `.tar.gz` 后运行；macOS 解压 `.app.tar.gz`（实验性构建，未签名或公证）。\n\n"
+        "### 近期变更\n\n"
+        f"{changes_block}\n\n"
+        "### 资产与 SHA-256 校验\n\n"
+        "| 平台 | 文件名 | 大小 | SHA-256 |\n"
+        "| :--- | :--- | ---: | :--- |\n"
+        + "\n".join(rows)
+        + "\n"
+    )
+
+
 def build_manifest(
     directory: Path,
     *,
@@ -144,6 +267,7 @@ def build_manifest(
     tag: str,
     build: int,
     published_at: str,
+    attempt: int | None = None,
     release_notes: str = "",
     github_repo: str = DEFAULT_GITHUB_REPO,
     cdn_base_url: str = DEFAULT_CDN_BASE_URL,
@@ -158,21 +282,17 @@ def build_manifest(
         raise ValueError(f"invalid tag: {tag}")
     if isinstance(build, bool) or not isinstance(build, int) or build <= 0:
         raise ValueError(f"build must be a positive integer: {build!r}")
+    if attempt is not None and (
+        isinstance(attempt, bool) or not isinstance(attempt, int) or attempt <= 0
+    ):
+        raise ValueError(f"attempt must be a positive integer: {attempt!r}")
     if channel == "dev":
-        match = DEV_VERSION_RE.fullmatch(version)
-        if not match:
+        if version not in DEV_FIXED_VERSIONS:
             raise ValueError(
-                f"dev version must match dev-<sha>-<build>-<attempt>: {version!r}"
+                f"dev version must be fixed ({', '.join(DEV_FIXED_VERSIONS)}), got {version!r}"
             )
-        commit_prefix, version_build, _attempt = match.groups()
-        if not commit.lower().startswith(commit_prefix.lower()):
-            raise ValueError(
-                f"dev version commit prefix {commit_prefix!r} does not match commit {commit!r}"
-            )
-        if int(version_build) != build:
-            raise ValueError(
-                f"dev version build {version_build} does not match --build {build}"
-            )
+        if tag != "dev-build":
+            raise ValueError(f"dev channel tag must be 'dev-build', got {tag!r}")
 
     manifest = (
         json.loads(json.dumps(existing_manifest))
@@ -191,6 +311,11 @@ def build_manifest(
         platform = next((p for p in PLATFORMS if f"-{p}." in path.name), None)
         if not platform or platform in assets:
             raise ValueError(f"invalid or duplicate platform package: {path.name}")
+        want_name = expected_archive_filename(platform, version)
+        if path.name != want_name:
+            raise ValueError(
+                f"unexpected archive filename for {channel} ({version}): got {path.name!r}, expected {want_name!r}"
+            )
         digest = sha256_file(path)
         size = path.stat().st_size
         assets[platform] = {
@@ -216,6 +341,8 @@ def build_manifest(
         "min_updater_version": min_updater_version,
         "assets": assets,
     }
+    if attempt is not None:
+        channel_entry["attempt"] = attempt
     manifest["channels"][channel] = channel_entry
     return manifest
 
@@ -231,10 +358,12 @@ def run_dry_run() -> int:
     """End-to-end 4-platform packaging & eorzea.json-aligned manifest validation without side effects."""
     with tempfile.TemporaryDirectory(prefix="icexiv-craft-helper-dryrun-") as tmp_str:
         tmp = Path(tmp_str)
-        dist_dir = tmp / "dist"
+        stable_dist = tmp / "dist-stable"
+        dev_dist = tmp / "dist-dev"
         version = "0.1.0"
         tag = f"v{version}"
         commit = "0123456789abcdef0123456789abcdef01234567"
+        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         for plat in PLATFORMS:
             target = tmp / f"target-{plat}"
             target.mkdir(parents=True, exist_ok=True)
@@ -244,40 +373,67 @@ def run_dry_run() -> int:
             (target / bin_name).write_bytes(
                 f"icexiv-craft-helper dry-run binary ({plat})".encode()
             )
-            package(target, plat, version, dist_dir, strip_binary=False)
+            package(target, plat, version, stable_dist, strip_binary=False)
+            package(target, plat, "dev-build", dev_dist, strip_binary=False)
 
-        manifest = build_manifest(
-            dist_dir,
+        stable_manifest = build_manifest(
+            stable_dist,
             channel="stable",
             commit=commit,
             version=version,
             tag=tag,
             build=1,
-            published_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            attempt=1,
+            published_at=now_utc,
             release_notes="Dry-run verification build for icexiv-craft-helper v0.1.0.",
         )
+        dev_notes = render_dev_manifest_notes(
+            commit, 11, changes=["- 0123456 dry-run dev-build verification"]
+        )
+        dev_body = render_dev_release_body(
+            dev_dist,
+            commit=commit,
+            build=11,
+            attempt=1,
+            published_at=now_utc,
+            changes=["- 0123456 dry-run dev-build verification"],
+        )
+        merged = build_manifest(
+            dev_dist,
+            channel="dev",
+            commit=commit,
+            version="dev-build",
+            tag="dev-build",
+            build=11,
+            attempt=1,
+            published_at=now_utc,
+            release_notes=dev_notes,
+            existing_manifest=stable_manifest,
+        )
 
-        assert manifest["schema"] == 1
-        assert manifest["source"] == "cdn"
-        assert set(manifest["channels"].keys()) == {"stable", "dev"}
-        stable = manifest["channels"]["stable"]
-        assert stable is not None
-        assert set(stable["assets"].keys()) == set(PLATFORMS)
-        for entry in stable["assets"].values():
-            fname = entry["filename"]
-            assert entry["url"] == f"{DEFAULT_CDN_BASE_URL}/{tag}/{fname}"
-            assert (
-                entry["fallback_url"]
-                == f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/{tag}/{fname}"
-            )
-            assert len(entry["sha256"]) == 64
-            assert entry["size"] > 0
+        assert merged["schema"] == 1
+        assert merged["source"] == "cdn"
+        assert set(merged["channels"].keys()) == {"stable", "dev"}
+        for ch_name, ch_tag in (("stable", tag), ("dev", "dev-build")):
+            ch = merged["channels"][ch_name]
+            assert ch is not None
+            assert set(ch["assets"].keys()) == set(PLATFORMS)
+            for entry in ch["assets"].values():
+                fname = entry["filename"]
+                assert entry["url"] == f"{DEFAULT_CDN_BASE_URL}/{ch_tag}/{fname}"
+                assert (
+                    entry["fallback_url"]
+                    == f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/{ch_tag}/{fname}"
+                )
+                assert len(entry["sha256"]) == 64
+                assert entry["size"] > 0
+        assert "icexiv-craft-helper-dev-build-linux-x86_64.tar.gz" in dev_body
 
         print(f"CN CDN 1:1 base: {DEFAULT_CDN_BASE_URL}/<tag>/<filename>")
         print("Mirror workflow: icexiv/.github/.github/workflows/mirror-release.yml@main")
-        print(json.dumps(manifest, ensure_ascii=False, indent=2))
+        print(json.dumps(merged, ensure_ascii=False, indent=2))
         print(
-            "dry-run OK: verified 4 platforms, SHA-256 digests, and eorzea.json-aligned schema."
+            "dry-run OK: verified 4 platforms (stable + dev-build), SHA-256 digests, and eorzea.json-aligned schema."
         )
     return 0
 
@@ -306,13 +462,29 @@ def main(argv: list[str] | None = None) -> int:
     man.add_argument("--version", required=True)
     man.add_argument("--tag", required=True)
     man.add_argument("--build", type=int, required=True)
+    man.add_argument("--attempt", type=int, default=None)
     man.add_argument(
         "--published-at",
         default=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
     man.add_argument("--release-notes", default="")
+    man.add_argument("--release-notes-file", type=Path, default=None)
     man.add_argument("--cdn-base-url", default=DEFAULT_CDN_BASE_URL)
     man.add_argument("--output", type=Path, required=True)
+
+    body = sub.add_parser("release-body")
+    body.add_argument("--directory", type=Path, required=True)
+    body.add_argument("--commit", required=True)
+    body.add_argument("--build", type=int, required=True)
+    body.add_argument("--attempt", type=int, default=1)
+    body.add_argument("--version", default="dev-build")
+    body.add_argument(
+        "--published-at",
+        default=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    body.add_argument("--changes-file", type=Path, default=None)
+    body.add_argument("--output", type=Path, required=True)
+    body.add_argument("--notes-output", type=Path, default=None)
 
     args = parser.parse_args(argv)
 
@@ -328,6 +500,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.output.is_file()
             else None
         )
+        notes = args.release_notes
+        if args.release_notes_file is not None and args.release_notes_file.is_file():
+            notes = args.release_notes_file.read_text(encoding="utf-8").strip()
         manifest = build_manifest(
             args.directory,
             channel=args.channel,
@@ -335,13 +510,42 @@ def main(argv: list[str] | None = None) -> int:
             version=args.version,
             tag=args.tag,
             build=args.build,
+            attempt=args.attempt,
             published_at=args.published_at,
-            release_notes=args.release_notes,
+            release_notes=notes,
             cdn_base_url=args.cdn_base_url,
             existing_manifest=existing,
         )
         write_manifest_atomic(args.output, manifest)
         print(f"wrote manifest: {args.output}")
+        return 0
+    if args.command == "release-body":
+        changes: list[str] = []
+        if args.changes_file is not None and args.changes_file.is_file():
+            changes = args.changes_file.read_text(encoding="utf-8").splitlines()
+        rendered_body = render_dev_release_body(
+            args.directory,
+            commit=args.commit,
+            build=args.build,
+            attempt=args.attempt,
+            published_at=args.published_at,
+            version=args.version,
+            changes=changes,
+        )
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(rendered_body, encoding="utf-8")
+        if args.notes_output is not None:
+            args.notes_output.parent.mkdir(parents=True, exist_ok=True)
+            args.notes_output.write_text(
+                render_dev_manifest_notes(
+                    args.commit,
+                    args.build,
+                    changes=changes,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        print(f"wrote release body: {args.output}")
         return 0
 
     parser.print_help()

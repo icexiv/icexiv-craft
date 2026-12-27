@@ -1,3 +1,4 @@
+import json
 import os
 import plistlib
 import re
@@ -45,6 +46,7 @@ class ReleaseScriptTests(unittest.TestCase):
                 version="0.2.0",
                 tag="v0.2.0",
                 build=2,
+                attempt=1,
                 published_at="2026-12-25T12:00:00Z",
                 release_notes="cdn mirror test",
             )
@@ -54,6 +56,7 @@ class ReleaseScriptTests(unittest.TestCase):
             self.assertIsNone(manifest["channels"]["dev"])
             stable = manifest["channels"]["stable"]
             self.assertEqual(stable["published_at"], "2026-12-25T12:00:00Z")
+            self.assertEqual(stable["attempt"], 1)
             for plat, entry in stable["assets"].items():
                 fname = entry["filename"]
                 self.assertIn("-v0.2.0-", fname)
@@ -68,12 +71,12 @@ class ReleaseScriptTests(unittest.TestCase):
                 self.assertGreater(entry["size"], 0)
                 self.assertEqual(entry["experimental"], plat.startswith("macos"))
 
-    def test_dev_channel_preserves_stable_and_uses_dev_naming(self) -> None:
+    def test_dev_channel_preserves_stable_and_uses_fixed_dev_build_naming(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             stable_dist = tmp / "stable"
             dev_dist = tmp / "dev"
-            for plat in ("linux-x86_64", "windows-x86_64"):
+            for plat in release.PLATFORMS:
                 t = tmp / f"bin-{plat}"
                 t.mkdir()
                 name = (
@@ -81,9 +84,9 @@ class ReleaseScriptTests(unittest.TestCase):
                     if plat.startswith("windows")
                     else "icexiv-craft-helper"
                 )
-                (t / name).write_bytes(b"bin")
+                (t / name).write_bytes(f"bin-{plat}".encode())
                 release.package(t, plat, "0.1.0", stable_dist, strip_binary=False)
-                release.package(t, plat, "dev-aaaaaaa-12-1", dev_dist, strip_binary=False)
+                release.package(t, plat, "dev-build", dev_dist, strip_binary=False)
 
             first = release.build_manifest(
                 stable_dist,
@@ -92,31 +95,49 @@ class ReleaseScriptTests(unittest.TestCase):
                 version="0.1.0",
                 tag="v0.1.0",
                 build=10,
+                attempt=1,
                 published_at="2026-12-25T00:00:00Z",
                 release_notes="v0.1.0",
             )
             merged = release.build_manifest(
                 dev_dist,
                 channel="dev",
-                commit="a" * 40,
-                version="dev-aaaaaaa-12-1",
+                commit="b" * 40,
+                version="dev-build",
                 tag="dev-build",
-                build=12,
-                published_at="2026-12-25T01:00:00Z",
-                release_notes="dev build",
+                build=19,
+                attempt=2,
+                published_at="2026-12-27T12:00:00Z",
+                release_notes="Dev 构建 #19（bbbbbbb）",
                 existing_manifest=first,
             )
             self.assertEqual(merged["channels"]["stable"]["version"], "0.1.0")
-            self.assertEqual(merged["channels"]["dev"]["version"], "dev-aaaaaaa-12-1")
-            linux_dev = merged["channels"]["dev"]["assets"]["linux-x86_64"]
-            self.assertEqual(
-                linux_dev["filename"],
-                "icexiv-craft-helper-dev-aaaaaaa-12-1-linux-x86_64.tar.gz",
-            )
-            self.assertEqual(
-                linux_dev["url"],
-                "https://cdn.icexiv.top/releases/icexiv-craft/dev-build/icexiv-craft-helper-dev-aaaaaaa-12-1-linux-x86_64.tar.gz",
-            )
+            dev = merged["channels"]["dev"]
+            self.assertEqual(dev["version"], "dev-build")
+            self.assertEqual(dev["tag"], "dev-build")
+            self.assertEqual(dev["commit"], "b" * 40)
+            self.assertEqual(dev["build"], 19)
+            self.assertEqual(dev["attempt"], 2)
+            expected_files = {
+                "linux-x86_64": "icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+                "windows-x86_64": "icexiv-craft-helper-dev-build-windows-x86_64.zip",
+                "macos-aarch64": "icexiv-craft-helper-dev-build-macos-aarch64.app.tar.gz",
+                "macos-x86_64": "icexiv-craft-helper-dev-build-macos-x86_64.app.tar.gz",
+            }
+            self.assertEqual(set(dev["assets"].keys()), set(expected_files.keys()))
+            for plat, fname in expected_files.items():
+                entry = dev["assets"][plat]
+                self.assertEqual(entry["filename"], fname)
+                self.assertNotIn("bbbbbbb", fname)
+                self.assertNotIn("-19-", fname)
+                self.assertEqual(
+                    entry["url"],
+                    f"https://cdn.icexiv.top/releases/icexiv-craft/dev-build/{fname}",
+                )
+                self.assertEqual(
+                    entry["fallback_url"],
+                    f"https://github.com/icexiv/icexiv-craft/releases/download/dev-build/{fname}",
+                )
 
     def test_refuses_older_build_overwrite(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -156,6 +177,139 @@ class ReleaseScriptTests(unittest.TestCase):
                     existing_manifest=first,
                 )
 
+    def test_dev_manifest_rejects_hashed_version_and_hashed_filenames(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            dist = tmp / "dist"
+            for plat in ("linux-x86_64", "windows-x86_64"):
+                t = tmp / plat
+                t.mkdir()
+                name = (
+                    "icexiv-craft-helper.exe"
+                    if plat.startswith("windows")
+                    else "icexiv-craft-helper"
+                )
+                (t / name).write_bytes(b"bin")
+                release.package(t, plat, "dev-aaaaaaa-13-1", dist, strip_binary=False)
+
+            with self.assertRaisesRegex(ValueError, "dev version must be fixed"):
+                release.build_manifest(
+                    dist,
+                    channel="dev",
+                    commit="a" * 40,
+                    version="dev-aaaaaaa-13-1",
+                    tag="dev-build",
+                    build=13,
+                    published_at="2026-12-26T14:00:00Z",
+                )
+
+            with self.assertRaisesRegex(ValueError, "unexpected archive filename"):
+                release.build_manifest(
+                    dist,
+                    channel="dev",
+                    commit="a" * 40,
+                    version="dev-build",
+                    tag="dev-build",
+                    build=13,
+                    published_at="2026-12-26T14:00:00Z",
+                )
+
+    def test_dev_release_title_body_and_cli_rendering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            dist = tmp / "dist"
+            for plat in release.PLATFORMS:
+                t = tmp / plat
+                t.mkdir()
+                name = (
+                    "icexiv-craft-helper.exe"
+                    if plat.startswith("windows")
+                    else "icexiv-craft-helper"
+                )
+                (t / name).write_bytes(f"payload-{plat}".encode())
+                release.package(t, plat, "dev-build", dist, strip_binary=False)
+
+            commit = "f87de5d1234567890abcdef1234567890abcdef0"
+            self.assertEqual(
+                release.render_dev_release_title(commit, 19),
+                "icexiv-craft-helper dev-build (f87de5d · #19)",
+            )
+
+            changes_file = tmp / "changes.txt"
+            changes_file.write_text(
+                "- `f87de5d` fix(windows): resolve maximized crop offset\n"
+                "- `75eacb1` fix(windows): resolve live retest issues\n",
+                encoding="utf-8",
+            )
+            body_out = tmp / "release-body.md"
+            notes_out = tmp / "release-notes.txt"
+            rc = release.main(
+                [
+                    "release-body",
+                    "--directory",
+                    str(dist),
+                    "--commit",
+                    commit,
+                    "--build",
+                    "19",
+                    "--attempt",
+                    "1",
+                    "--published-at",
+                    "2026-12-27T12:00:00Z",
+                    "--changes-file",
+                    str(changes_file),
+                    "--output",
+                    str(body_out),
+                    "--notes-output",
+                    str(notes_out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            body = body_out.read_text(encoding="utf-8")
+            notes = notes_out.read_text(encoding="utf-8")
+            self.assertIn(commit, body)
+            self.assertIn("#19", body)
+            self.assertIn("2026-12-27T12:00:00Z", body)
+            self.assertIn("icexiv-craft-helper-dev-build-linux-x86_64.tar.gz", body)
+            self.assertIn("icexiv-craft-helper-dev-build-windows-x86_64.zip", body)
+            self.assertIn("icexiv-craft-helper-dev-build-macos-aarch64.app.tar.gz", body)
+            self.assertIn("icexiv-craft-helper-dev-build-macos-x86_64.app.tar.gz", body)
+            self.assertIn("fix(windows): resolve maximized crop offset", body)
+            self.assertIn("Dev 构建 #19（f87de5d）", notes)
+            self.assertIn("fix(windows): resolve maximized crop offset", notes)
+
+            manifest_out = tmp / "manifest.json"
+            rc2 = release.main(
+                [
+                    "manifest",
+                    "--directory",
+                    str(dist),
+                    "--channel",
+                    "dev",
+                    "--commit",
+                    commit,
+                    "--version",
+                    "dev-build",
+                    "--tag",
+                    "dev-build",
+                    "--build",
+                    "19",
+                    "--attempt",
+                    "1",
+                    "--published-at",
+                    "2026-12-27T12:00:00Z",
+                    "--release-notes-file",
+                    str(notes_out),
+                    "--output",
+                    str(manifest_out),
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            parsed = json.loads(manifest_out.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["channels"]["dev"]["version"], "dev-build")
+            self.assertEqual(parsed["channels"]["dev"]["attempt"], 1)
+            self.assertIn("Dev 构建 #19", parsed["channels"]["dev"]["release_notes"])
+
     def test_effective_build_number_migration_offset_is_monotonic_and_synced(self) -> None:
         self.assertEqual(release.LEGACY_BUILD_NUMBER_OFFSET, 10)
         b1 = release.effective_build_number(1)
@@ -177,48 +331,11 @@ class ReleaseScriptTests(unittest.TestCase):
             f"legacy_build_offset={release.LEGACY_BUILD_NUMBER_OFFSET}",
             workflow,
         )
-        self.assertIn("--build \"${{ needs.plan.outputs.build }}\"", workflow)
-        self.assertNotIn("--build \"$GITHUB_RUN_NUMBER\"", workflow)
+        self.assertIn('--build "${{ needs.plan.outputs.build }}"', workflow)
+        self.assertNotIn('--build "$GITHUB_RUN_NUMBER"', workflow)
         self.assertNotIn("ICEXIV_CRAFT_HELPER_BUILD_NUMBER: ${{ github.run_number }}", workflow)
 
-    def test_dev_manifest_enforces_version_and_build_consistency(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_str:
-            tmp = Path(tmp_str)
-            dist = tmp / "dist"
-            for plat in ("linux-x86_64", "windows-x86_64"):
-                t = tmp / plat
-                t.mkdir()
-                name = (
-                    "icexiv-craft-helper.exe"
-                    if plat.startswith("windows")
-                    else "icexiv-craft-helper"
-                )
-                (t / name).write_bytes(b"bin")
-                release.package(t, plat, "dev-aaaaaaa-13-1", dist, strip_binary=False)
-
-            with self.assertRaisesRegex(ValueError, "does not match --build"):
-                release.build_manifest(
-                    dist,
-                    channel="dev",
-                    commit="a" * 40,
-                    version="dev-aaaaaaa-3-1",
-                    tag="dev-build",
-                    build=13,
-                    published_at="2026-12-26T14:00:00Z",
-                )
-
-            with self.assertRaisesRegex(ValueError, "commit prefix"):
-                release.build_manifest(
-                    dist,
-                    channel="dev",
-                    commit="a" * 40,
-                    version="dev-bbbbbbb-13-1",
-                    tag="dev-build",
-                    build=13,
-                    published_at="2026-12-26T14:00:00Z",
-                )
-
-    def test_macos_bundle_uses_effective_build_number_for_cfbundle_version(self) -> None:
+    def test_macos_bundle_uses_effective_build_number_and_numeric_short_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             bin_dir = tmp / "bin"
@@ -227,32 +344,54 @@ class ReleaseScriptTests(unittest.TestCase):
             dist = tmp / "dist"
             with mock.patch.dict(
                 os.environ,
-                {"BUILD_NUMBER": "13", "GITHUB_RUN_NUMBER": "3"},
+                {"BUILD_NUMBER": "19", "GITHUB_RUN_NUMBER": "9"},
                 clear=False,
             ):
                 archive = release.package(
                     bin_dir,
                     "macos-x86_64",
-                    "dev-aaaaaaa-13-1",
+                    "dev-build",
                     dist,
                     strip_binary=False,
                 )
+            self.assertEqual(
+                archive.name, "icexiv-craft-helper-dev-build-macos-x86_64.app.tar.gz"
+            )
             with tarfile.open(archive, "r:gz") as tf:
                 plist_file = tf.extractfile("icexiv-craft-helper.app/Contents/Info.plist")
                 self.assertIsNotNone(plist_file)
                 plist = plistlib.load(plist_file)
-            self.assertEqual(plist["CFBundleVersion"], "13")
+            self.assertEqual(plist["CFBundleVersion"], "19")
+            self.assertRegex(plist["CFBundleShortVersionString"], r"^\d+\.\d+\.\d+$")
 
-    def test_release_client_merges_macos_targets_into_single_macos_latest_job(self) -> None:
+    def test_release_client_workflow_dev_build_overwrite_and_macos_latest(self) -> None:
         workflow = (REPO_ROOT / ".github" / "workflows" / "release-client.yml").read_text(
             encoding="utf-8"
         )
+        # Keep macos-latest; never pin macos-15 or other numeric runner labels.
         self.assertIsNone(re.search(r"macos-\d+", workflow))
         self.assertEqual(len(re.findall(r"runs-on:\s*macos-latest\b", workflow)), 1)
         self.assertEqual(len(re.findall(r"os:\s*macos-latest\b", workflow)), 0)
         self.assertIn("targets: aarch64-apple-darwin, x86_64-apple-darwin", workflow)
         self.assertIn("name: macos-aarch64", workflow)
         self.assertIn("name: macos-x86_64", workflow)
+
+        # Fixed dev-build version (no commit hash or build number in archive filename).
+        self.assertIn('version="dev-build"', workflow)
+        self.assertNotIn('version="dev-${GITHUB_SHA::7}', workflow)
+        self.assertIn("ICEXIV_CRAFT_HELPER_BUILD_TIMESTAMP:", workflow)
+
+        # Clear previous dev-build assets BEFORE softprops/action-gh-release uploads new assets.
+        clear_idx = workflow.index("Clear previous dev-build release assets")
+        delete_idx = workflow.index("deleteReleaseAsset")
+        upload_idx = workflow.index("uses: softprops/action-gh-release@v2")
+        self.assertLess(clear_idx, delete_idx)
+        self.assertLess(delete_idx, upload_idx)
+
+        # Dynamic Release title and body_path wired for dev-build updates.
+        self.assertIn("name: ${{ needs.plan.outputs.release_name }}", workflow)
+        self.assertIn("body_path:", workflow)
+        self.assertIn("manifest/release-body.md", workflow)
 
 
 if __name__ == "__main__":

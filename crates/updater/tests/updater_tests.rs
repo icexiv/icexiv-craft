@@ -9,9 +9,10 @@ use std::thread;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use updater::{
-    BuildIdentity, ManualUpdateReason, MirrorSource, UpdateChannel, UpdateCheckOutcome, Updater,
-    UpdaterConfig, UpdaterError, apply_linux_binary, apply_macos_bundle, apply_windows_binary,
-    cleanup_old_binary, sha256_hex, validate_archive_member_path,
+    BuildIdentity, ChannelRelease, ManualUpdateReason, MirrorSource, UpdateChannel,
+    UpdateCheckOutcome, Updater, UpdaterConfig, UpdaterError, apply_linux_binary,
+    apply_macos_bundle, apply_windows_binary, cleanup_old_binary, is_remote_newer, sha256_hex,
+    validate_archive_member_path,
 };
 
 struct MockRoute {
@@ -562,4 +563,257 @@ fn dev_channel_manifest_and_config_injection() {
     // Backward-compatible deserialization of legacy "nightly" config value -> UpdateChannel::Dev
     let compat: UpdateChannel = serde_json::from_str("\"nightly\"").expect("nightly alias");
     assert_eq!(compat, UpdateChannel::Dev);
+}
+
+#[test]
+fn fixed_dev_build_manifest_comparison_and_cdn_fallback_end_to_end() {
+    let new_payload = b"#!/bin/sh\necho icexiv-craft-helper dev-build #20\n";
+    let archive_bytes = build_tar_gz_bytes("icexiv-craft-helper", new_payload);
+    let sha = sha256_hex(&archive_bytes);
+
+    // 1. Validate fixed "dev-build" manifest with build + attempt + fixed filename (no hash)
+    let dev_json = format!(
+        r#"{{
+  "schema": 1,
+  "source": "cdn",
+  "channels": {{
+    "stable": null,
+    "dev": {{
+      "version": "dev-build",
+      "tag": "dev-build",
+      "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build": 20,
+      "attempt": 1,
+      "published_at": "2026-12-27T12:30:00Z",
+      "release_notes": "Dev 构建 #20（bbbbbbb）",
+      "release_notes_url": "https://github.com/icexiv/icexiv-craft/releases/tag/dev-build",
+      "min_updater_version": "0.1.0",
+      "assets": {{
+        "linux-x86_64": {{
+          "filename": "icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+          "url": "https://cdn.icexiv.top/releases/icexiv-craft/dev-build/icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+          "fallback_url": "https://github.com/icexiv/icexiv-craft/releases/download/dev-build/icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+          "sha256": "{sha}",
+          "size": {},
+          "experimental": false
+        }}
+      }}
+    }}
+  }}
+}}"#,
+        archive_bytes.len()
+    );
+    let parsed: updater::LatestManifest =
+        serde_json::from_str(&dev_json).expect("parse fixed dev-build manifest");
+    parsed.validate().expect("validate fixed dev-build");
+    let remote = parsed.release_for(UpdateChannel::Dev).expect("dev release");
+    assert_eq!(remote.dev_order(), Some((20, 1)));
+    assert_eq!(remote.display_version(), "dev-build (bbbbbbb)");
+
+    // Older local fixed dev-build (#19) -> update available
+    let local_older = BuildIdentity::from_metadata(
+        "dev-build",
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        Some("dev"),
+        Some(19),
+        Some(1),
+        false,
+        Some("portable"),
+        None,
+    )
+    .with_published_at(Some("2026-12-27T10:00:00Z"));
+    assert_eq!(local_older.display_version(), "dev-build (aaaaaaa)");
+    assert!(is_remote_newer(&local_older, UpdateChannel::Dev, remote));
+
+    // Legacy hashed local dev build (#17) -> update available to fixed dev-build (#20)
+    let local_legacy = BuildIdentity::from_metadata(
+        "dev-75eacb1-17-1",
+        Some("75eacb14e5587b1916497b09c929c457ec26720e"),
+        Some("dev"),
+        Some(17),
+        Some(1),
+        false,
+        Some("portable"),
+        None,
+    );
+    assert_eq!(local_legacy.display_version(), "dev-75eacb1-17-1");
+    assert!(is_remote_newer(&local_legacy, UpdateChannel::Dev, remote));
+
+    // Same commit + same build/attempt -> UpToDate
+    let local_same = BuildIdentity::from_metadata(
+        "dev-build",
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        Some("dev"),
+        Some(20),
+        Some(1),
+        false,
+        Some("portable"),
+        None,
+    );
+    assert!(!is_remote_newer(&local_same, UpdateChannel::Dev, remote));
+
+    // Newer local build (#21) -> downgrade blocked
+    let local_newer = BuildIdentity::from_metadata(
+        "dev-build",
+        Some("cccccccccccccccccccccccccccccccccccccccc"),
+        Some("dev"),
+        Some(21),
+        Some(1),
+        false,
+        Some("portable"),
+        None,
+    );
+    assert!(!is_remote_newer(&local_newer, UpdateChannel::Dev, remote));
+
+    // Same commit with higher CI retry attempt (#20 attempt 2) -> update available on dev channel
+    let mut remote_retry: ChannelRelease = remote.clone();
+    remote_retry.attempt = Some(2);
+    assert!(is_remote_newer(
+        &local_same,
+        UpdateChannel::Dev,
+        &remote_retry
+    ));
+
+    // Fixed "dev" manifest WITHOUT numeric build field -> compares via commit + published_at
+    let mut remote_no_build: ChannelRelease = remote.clone();
+    remote_no_build.version = "dev".to_string();
+    remote_no_build.build = None;
+    remote_no_build.attempt = None;
+    assert!(remote_no_build.is_valid_dev_release());
+    assert_eq!(remote_no_build.dev_order(), None);
+    assert!(is_remote_newer(
+        &local_older,
+        UpdateChannel::Dev,
+        &remote_no_build
+    ));
+    assert!(!is_remote_newer(
+        &local_same,
+        UpdateChannel::Dev,
+        &remote_no_build
+    ));
+    let local_newer_ts = BuildIdentity::from_metadata(
+        "dev",
+        Some("cccccccccccccccccccccccccccccccccccccccc"),
+        Some("dev"),
+        None,
+        None,
+        false,
+        Some("portable"),
+        None,
+    )
+    .with_published_at(Some("2026-12-27T13:00:00Z"));
+    assert!(!is_remote_newer(
+        &local_newer_ts,
+        UpdateChannel::Dev,
+        &remote_no_build
+    ));
+
+    // 2. End-to-end: CDN serves stale cached dev-build archive (wrong SHA-256),
+    //    updater rejects stale CDN object and falls back to GitHub Release URL seamlessly.
+    let stale_archive = build_tar_gz_bytes("icexiv-craft-helper", b"stale-cached-dev-build-19");
+    let mut pkg_routes = HashMap::new();
+    pkg_routes.insert(
+        "/cn/icexiv-craft-helper-dev-build-linux-x86_64.tar.gz".to_string(),
+        MockRoute {
+            status: 200,
+            body: stale_archive,
+        },
+    );
+    pkg_routes.insert(
+        "/gh/icexiv-craft-helper-dev-build-linux-x86_64.tar.gz".to_string(),
+        MockRoute {
+            status: 200,
+            body: archive_bytes.clone(),
+        },
+    );
+    let pkg_server = MockHttpServer::start(pkg_routes);
+
+    let live_manifest = format!(
+        r#"{{
+  "schema": 1,
+  "source": "cdn",
+  "channels": {{
+    "stable": null,
+    "dev": {{
+      "version": "dev-build",
+      "tag": "dev-build",
+      "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build": 20,
+      "attempt": 1,
+      "published_at": "2026-12-27T12:30:00Z",
+      "release_notes": "Dev 构建 #20（bbbbbbb）",
+      "assets": {{
+        "linux-x86_64": {{
+          "filename": "icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+          "url": "{}/cn/icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+          "fallback_url": "{}/gh/icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+          "sha256": "{sha}",
+          "size": {},
+          "experimental": false
+        }}
+      }}
+    }}
+  }}
+}}"#,
+        pkg_server.base_url,
+        pkg_server.base_url,
+        archive_bytes.len()
+    );
+    let mut manifest_routes = HashMap::new();
+    manifest_routes.insert(
+        "/icexiv-craft-helper.json".to_string(),
+        MockRoute {
+            status: 200,
+            body: live_manifest.into_bytes(),
+        },
+    );
+    let manifest_server = MockHttpServer::start(manifest_routes);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fake_exe = tmp.path().join("icexiv-craft-helper");
+    std::fs::write(&fake_exe, b"old-dev-build-19").expect("write old dev exe");
+
+    let mut cfg = UpdaterConfig::for_app(
+        "icexiv-craft-helper",
+        BuildIdentity::from_metadata(
+            "dev-build",
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            Some("dev"),
+            Some(19),
+            Some(1),
+            false,
+            Some("portable"),
+            Some(&fake_exe),
+        )
+        .with_published_at(Some("2026-12-27T10:00:00Z")),
+        vec![(
+            MirrorSource::CnCdn,
+            format!("{}/icexiv-craft-helper.json", manifest_server.base_url),
+        )],
+    );
+    cfg.platform_key = Some("linux-x86_64".to_string());
+    cfg.current_exe = Some(fake_exe.clone());
+    cfg.staging_root = tmp.path().join("staging");
+    cfg.allow_insecure_http = true;
+
+    let updater = Updater::new(cfg).expect("updater");
+    let UpdateCheckOutcome::Available(avail) = updater
+        .check_for_updates(UpdateChannel::Dev)
+        .expect("check dev update")
+    else {
+        panic!("expected Available dev-build update");
+    };
+    assert_eq!(avail.release.version, "dev-build");
+    assert_eq!(
+        avail.asset.filename,
+        "icexiv-craft-helper-dev-build-linux-x86_64.tar.gz"
+    );
+
+    let staged = updater
+        .download_and_stage(&avail, |_| {})
+        .expect("fallback to GitHub on stale CDN hash");
+    assert_eq!(staged.source, MirrorSource::Github);
+    let extracted_bin = staged.extracted_dir.join("icexiv-craft-helper");
+    apply_linux_binary(&fake_exe, &extracted_bin, "dev-build").expect("apply dev-build");
+    assert_eq!(std::fs::read(&fake_exe).expect("read new"), new_payload);
 }

@@ -14,9 +14,13 @@ pub const CN_LATEST_URL: &str = "https://icexiv.top/downloads/icexiv-craft-helpe
 #[allow(dead_code)]
 pub const CN_CDN_BASE_URL: &str = "https://cdn.icexiv.top/releases/icexiv-craft";
 
-/// Fallback GitHub Release manifest endpoint.
+/// Fallback GitHub Release manifest endpoint (stable latest).
 pub const GITHUB_LATEST_URL: &str =
     "https://github.com/icexiv/icexiv-craft/releases/latest/download/icexiv-craft-helper.json";
+
+/// Fallback GitHub Release manifest endpoint for the rolling `dev-build` channel.
+pub const GITHUB_DEV_LATEST_URL: &str =
+    "https://github.com/icexiv/icexiv-craft/releases/download/dev-build/icexiv-craft-helper.json";
 
 /// Build compile-time [`BuildIdentity`] from `ICEXIV_CRAFT_HELPER_BUILD_*` env vars.
 pub fn current_build_identity() -> BuildIdentity {
@@ -31,6 +35,7 @@ pub fn current_build_identity() -> BuildIdentity {
         option_env!("ICEXIV_CRAFT_HELPER_BUILD_DISTRIBUTION"),
         exe.as_deref(),
     )
+    .with_published_at(option_env!("ICEXIV_CRAFT_HELPER_BUILD_TIMESTAMP").filter(|s| !s.is_empty()))
 }
 
 /// Build an [`UpdaterConfig`] with all `icexiv-craft-helper` URLs, staging dir, User-Agent,
@@ -40,11 +45,13 @@ pub fn app_updater_config(prefer_github: bool) -> UpdaterConfig {
         vec![
             (MirrorSource::Github, GITHUB_LATEST_URL.to_string()),
             (MirrorSource::CnCdn, CN_LATEST_URL.to_string()),
+            (MirrorSource::Github, GITHUB_DEV_LATEST_URL.to_string()),
         ]
     } else {
         vec![
             (MirrorSource::CnCdn, CN_LATEST_URL.to_string()),
             (MirrorSource::Github, GITHUB_LATEST_URL.to_string()),
+            (MirrorSource::Github, GITHUB_DEV_LATEST_URL.to_string()),
         ]
     };
     let mut cfg = UpdaterConfig::for_app(APP_NAME, current_build_identity(), endpoints);

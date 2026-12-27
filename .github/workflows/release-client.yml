@@ -31,6 +31,8 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
       build: ${{ steps.plan.outputs.build }}
+      published_at: ${{ steps.plan.outputs.published_at }}
+      release_name: ${{ steps.plan.outputs.release_name }}
     steps:
       - id: plan
         env:
@@ -43,15 +45,18 @@ jobs:
           # builds and monotonically increasing for mirror_release.py and client updater.
           legacy_build_offset=10
           build_number=$((GITHUB_RUN_NUMBER + legacy_build_offset))
+          published_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           channel=none
           publish=false
-          version="dev-${GITHUB_SHA::7}-${build_number}-${GITHUB_RUN_ATTEMPT}"
-          tag=dev-build
+          version="dev-build"
+          tag="dev-build"
+          release_name="icexiv-craft-helper dev-build (${GITHUB_SHA::7} · #${build_number})"
           if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
             channel=stable
             publish=true
             version="${GITHUB_REF_NAME#v}"
             tag="$GITHUB_REF_NAME"
+            release_name="icexiv-craft-helper ${GITHUB_REF_NAME}"
           elif [ "$GITHUB_REF" = refs/heads/main ] && { [ "$GITHUB_EVENT_NAME" = push ] || [ "$PUBLISH_DEV" = true ]; }; then
             channel=dev
             publish=true
@@ -62,6 +67,8 @@ jobs:
             echo "version=$version"
             echo "tag=$tag"
             echo "build=$build_number"
+            echo "published_at=$published_at"
+            echo "release_name=$release_name"
           } >> "$GITHUB_OUTPUT"
 
   build:
@@ -113,6 +120,7 @@ jobs:
           ICEXIV_CRAFT_HELPER_BUILD_COMMIT: ${{ github.sha }}
           ICEXIV_CRAFT_HELPER_BUILD_NUMBER: ${{ needs.plan.outputs.build }}
           ICEXIV_CRAFT_HELPER_BUILD_ATTEMPT: ${{ github.run_attempt }}
+          ICEXIV_CRAFT_HELPER_BUILD_TIMESTAMP: ${{ needs.plan.outputs.published_at }}
           ICEXIV_CRAFT_HELPER_BUILD_DISTRIBUTION: ${{ needs.plan.outputs.publish == 'true' && 'portable' || 'source' }}
         run: cargo build --release --locked --target ${{ matrix.target }} -p icexiv-craft-helper
       - name: Package platform archive
@@ -166,6 +174,7 @@ jobs:
           ICEXIV_CRAFT_HELPER_BUILD_COMMIT: ${{ github.sha }}
           ICEXIV_CRAFT_HELPER_BUILD_NUMBER: ${{ needs.plan.outputs.build }}
           ICEXIV_CRAFT_HELPER_BUILD_ATTEMPT: ${{ github.run_attempt }}
+          ICEXIV_CRAFT_HELPER_BUILD_TIMESTAMP: ${{ needs.plan.outputs.published_at }}
           ICEXIV_CRAFT_HELPER_BUILD_DISTRIBUTION: ${{ needs.plan.outputs.publish == 'true' && 'portable' || 'source' }}
           BUILD_VERSION: ${{ needs.plan.outputs.version }}
           BUILD_NUMBER: ${{ needs.plan.outputs.build }}
@@ -208,6 +217,7 @@ jobs:
           ICEXIV_CRAFT_HELPER_BUILD_COMMIT: ${{ github.sha }}
           ICEXIV_CRAFT_HELPER_BUILD_NUMBER: ${{ needs.plan.outputs.build }}
           ICEXIV_CRAFT_HELPER_BUILD_ATTEMPT: ${{ github.run_attempt }}
+          ICEXIV_CRAFT_HELPER_BUILD_TIMESTAMP: ${{ needs.plan.outputs.published_at }}
           ICEXIV_CRAFT_HELPER_BUILD_DISTRIBUTION: ${{ needs.plan.outputs.publish == 'true' && 'portable' || 'source' }}
           BUILD_VERSION: ${{ needs.plan.outputs.version }}
           BUILD_NUMBER: ${{ needs.plan.outputs.build }}
@@ -252,6 +262,9 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+          fetch-tags: true
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -259,9 +272,34 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Render dev-build release description and notes
+        if: needs.plan.outputs.channel == 'dev'
+        run: |
+          mkdir -p manifest
+          : > manifest/changes.txt
+          if git rev-parse -q --verify refs/tags/dev-build >/dev/null 2>&1; then
+            git log --no-merges --max-count=10 --pretty=format:'- `%h` %s' refs/tags/dev-build..HEAD > manifest/changes.txt || true
+          fi
+          if [ ! -s manifest/changes.txt ]; then
+            git log --no-merges --max-count=10 --pretty=format:'- `%h` %s' HEAD > manifest/changes.txt || true
+          fi
+          python3 scripts/release.py release-body \
+            --directory dist \
+            --commit "$GITHUB_SHA" \
+            --build "${{ needs.plan.outputs.build }}" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --version "${{ needs.plan.outputs.version }}" \
+            --published-at "${{ needs.plan.outputs.published_at }}" \
+            --changes-file manifest/changes.txt \
+            --output manifest/release-body.md \
+            --notes-output manifest/release-notes.txt
       - name: Generate eorzea.json-aligned release manifest
         run: |
           mkdir -p manifest
+          notes_args=()
+          if [ -f manifest/release-notes.txt ]; then
+            notes_args=(--release-notes-file manifest/release-notes.txt)
+          fi
           python3 scripts/release.py manifest \
             --directory dist \
             --channel "${{ needs.plan.outputs.channel }}" \
@@ -269,6 +307,9 @@ jobs:
             --version "${{ needs.plan.outputs.version }}" \
             --tag "${{ needs.plan.outputs.tag }}" \
             --build "${{ needs.plan.outputs.build }}" \
+            --attempt "$GITHUB_RUN_ATTEMPT" \
+            --published-at "${{ needs.plan.outputs.published_at }}" \
+            "${notes_args[@]}" \
             --output manifest/manifest.json
           cp manifest/manifest.json dist/icexiv-craft-helper.json
       - name: Update rolling dev tag
@@ -285,11 +326,46 @@ jobs:
               return;
             }
             await github.rest.git.updateRef({ ...context.repo, ref, sha: context.sha, force: true });
+      - name: Clear previous dev-build release assets
+        if: needs.plan.outputs.channel == 'dev'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            let release;
+            try {
+              ({ data: release } = await github.rest.repos.getReleaseByTag({
+                ...context.repo,
+                tag: 'dev-build',
+              }));
+            } catch (error) {
+              if (error.status === 404) {
+                core.info('dev-build release does not exist yet; skipping asset cleanup.');
+                return;
+              }
+              throw error;
+            }
+            const assets = await github.paginate(
+              github.rest.repos.listReleaseAssets,
+              {
+                ...context.repo,
+                release_id: release.id,
+                per_page: 100,
+              }
+            );
+            core.info(`Deleting ${assets.length} previous asset(s) from dev-build release...`);
+            for (const asset of assets) {
+              core.info(`Deleting asset: ${asset.name} (id=${asset.id})`);
+              await github.rest.repos.deleteReleaseAsset({
+                ...context.repo,
+                asset_id: asset.id,
+              });
+            }
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.plan.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: icexiv-craft-helper ${{ needs.plan.outputs.version }}
+          name: ${{ needs.plan.outputs.release_name }}
+          body_path: ${{ needs.plan.outputs.channel == 'dev' && 'manifest/release-body.md' || '' }}
           prerelease: ${{ needs.plan.outputs.channel == 'dev' || contains(github.ref_name, '-') }}
           make_latest: ${{ needs.plan.outputs.channel == 'stable' && !contains(github.ref_name, '-') && 'true' || 'false' }}
           generate_release_notes: ${{ needs.plan.outputs.channel == 'stable' }}

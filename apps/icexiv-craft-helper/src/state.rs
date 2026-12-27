@@ -4311,7 +4311,7 @@ impl AppState {
         self.confirm_apply_update = false;
         self.apply_update_error = None;
 
-        let version = avail.release.version.clone();
+        let version = avail.release.display_version();
         let total_bytes = avail.asset.size;
         self.updater_state = UpdaterUiState::Downloading {
             version: version.clone(),
@@ -4585,7 +4585,7 @@ impl AppState {
                     }
                     Ok(UpdateCheckOutcome::Available(avail)) => {
                         let st = UpdaterUiState::Available {
-                            version: avail.release.version.clone(),
+                            version: avail.release.display_version(),
                             notes: avail.release.release_notes.clone(),
                             filename: avail.asset.filename.clone(),
                             size_bytes: avail.asset.size,
@@ -4602,7 +4602,7 @@ impl AppState {
                     Ok(UpdateCheckOutcome::ManualUpdateOnly { release, reason }) => {
                         self.last_available_update = None;
                         self.updater_state = UpdaterUiState::ManualOnly {
-                            version: release.version,
+                            version: release.display_version(),
                             reason: reason.message(),
                         };
                     }
@@ -4647,7 +4647,7 @@ impl AppState {
                             // Restores Available state if we still have it
                             if let Some(ref avail) = self.last_available_update {
                                 self.updater_state = UpdaterUiState::Available {
-                                    version: avail.release.version.clone(),
+                                    version: avail.release.display_version(),
                                     notes: avail.release.release_notes.clone(),
                                     filename: avail.asset.filename.clone(),
                                     size_bytes: avail.asset.size,
@@ -4990,7 +4990,16 @@ impl AppState {
         match &self.updater_state {
             UpdaterUiState::Available { version, .. }
             | UpdaterUiState::Staged { version, .. }
-            | UpdaterUiState::ManualOnly { version, .. } => Some(format!("新版 v{version}")),
+            | UpdaterUiState::ManualOnly { version, .. } => {
+                if version.starts_with('v')
+                    || version.starts_with("dev")
+                    || version.starts_with("nightly")
+                {
+                    Some(format!("新版 {version}"))
+                } else {
+                    Some(format!("新版 v{version}"))
+                }
+            }
             _ => None,
         }
     }
@@ -5426,6 +5435,7 @@ impl AppState {
                 tag: "v0.2.0".to_string(),
                 commit: "b".repeat(40),
                 build: Some(88),
+                attempt: Some(1),
                 published_at: "2027-01-15T08:00:00Z".to_string(),
                 release_notes: "优化与实机管线升级".to_string(),
                 release_notes_url: None,

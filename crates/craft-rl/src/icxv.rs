@@ -905,8 +905,8 @@ pub fn decode_f16_le_slice(src: &[u8], dst: &mut [f32]) {
 /// Bulk decode little-endian FP32 bytes into an `f32` vector.
 pub fn decode_f32_le_slice(src: &[u8], dst: &mut [f32]) {
     debug_assert_eq!(src.len(), dst.len() * 4);
-    for (out, chunk) in dst.iter_mut().zip(src.chunks_exact(4)) {
-        *out = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (out, chunk) in dst.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
+        *out = f32::from_le_bytes(*chunk);
     }
 }
 

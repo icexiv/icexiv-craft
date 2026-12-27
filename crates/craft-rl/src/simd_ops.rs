@@ -2345,7 +2345,12 @@ fn linear_packed_batch_o16_with_xt_sse2<const B: usize, const SILU: bool>(
             while b0 < B {
                 let chunk = (B - b0).min(8);
                 let mut acc = [b_vec; 8];
-                for (wc, xk) in w_s.chunks_exact(16).zip(x_t[..padded_in_dim].iter()) {
+                for (wc, xk) in w_s
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .zip(x_t[..padded_in_dim].iter())
+                {
                     let wv = f32x4::from_array(wc[lane_off..lane_off + 4].try_into().unwrap());
                     for j in 0..chunk {
                         acc[j] = wv.mul_add(f32x4::splat(xk[b0 + j]), acc[j]);
@@ -2801,7 +2806,12 @@ fn linear_packed_batch_o16_preln_with_xt_sse2<const B: usize, const RESADD: bool
             while b0 < B {
                 let chunk = (B - b0).min(8);
                 let mut acc = [b_vec; 8];
-                for (wc, xk) in w_s.chunks_exact(16).zip(x_t[..padded_in_dim].iter()) {
+                for (wc, xk) in w_s
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .zip(x_t[..padded_in_dim].iter())
+                {
                     let wv = f32x4::from_array(wc[lane_off..lane_off + 4].try_into().unwrap());
                     for j in 0..chunk {
                         acc[j] = wv.mul_add(f32x4::splat(xk[b0 + j]), acc[j]);
@@ -3309,7 +3319,7 @@ pub(crate) fn linear_packed_b1_o16_sse2<const SILU: bool>(
             let mut a1 = f32x4::from_array(bias[o0 + 4..o0 + 8].try_into().unwrap());
             let mut a2 = f32x4::from_array(bias[o0 + 8..o0 + 12].try_into().unwrap());
             let mut a3 = f32x4::from_array(bias[o0 + 12..o0 + 16].try_into().unwrap());
-            for (wc, &xk) in w_s.chunks_exact(16).zip(x_s.iter()) {
+            for (wc, &xk) in w_s.as_chunks::<16>().0.iter().zip(x_s.iter()) {
                 let xv = f32x4::splat(xk);
                 a0 = f32x4::from_array(wc[0..4].try_into().unwrap()).mul_add(xv, a0);
                 a1 = f32x4::from_array(wc[4..8].try_into().unwrap()).mul_add(xv, a1);
@@ -3333,7 +3343,7 @@ pub(crate) fn linear_packed_b1_o16_sse2<const SILU: bool>(
                 let rem = (out_dim - ob).min(4);
                 let lane = q * 4;
                 let mut a = load_bias_o4_sse2(bias, ob, out_dim);
-                for (wc, &xk) in w_s.chunks_exact(16).zip(x_s.iter()) {
+                for (wc, &xk) in w_s.as_chunks::<16>().0.iter().zip(x_s.iter()) {
                     a = f32x4::from_array(wc[lane..lane + 4].try_into().unwrap())
                         .mul_add(f32x4::splat(xk), a);
                 }
@@ -3610,7 +3620,7 @@ pub(crate) fn linear_packed_b1_o16_preln_sse2<const RESADD: bool, const SILU: bo
             let mut a1 = f32x4::from_array(bias[o0 + 4..o0 + 8].try_into().unwrap());
             let mut a2 = f32x4::from_array(bias[o0 + 8..o0 + 12].try_into().unwrap());
             let mut a3 = f32x4::from_array(bias[o0 + 12..o0 + 16].try_into().unwrap());
-            for (wc, &xk) in w_s.chunks_exact(16).zip(x_s.iter()) {
+            for (wc, &xk) in w_s.as_chunks::<16>().0.iter().zip(x_s.iter()) {
                 let xv = f32x4::splat(xk);
                 a0 = f32x4::from_array(wc[0..4].try_into().unwrap()).mul_add(xv, a0);
                 a1 = f32x4::from_array(wc[4..8].try_into().unwrap()).mul_add(xv, a1);
@@ -3655,7 +3665,7 @@ pub(crate) fn linear_packed_b1_o16_preln_sse2<const RESADD: bool, const SILU: bo
                 let rem = (out_dim - ob).min(4);
                 let lane = q * 4;
                 let mut a = load_bias_o4_sse2(bias, ob, out_dim);
-                for (wc, &xk) in w_s.chunks_exact(16).zip(x_s.iter()) {
+                for (wc, &xk) in w_s.as_chunks::<16>().0.iter().zip(x_s.iter()) {
                     a = f32x4::from_array(wc[lane..lane + 4].try_into().unwrap())
                         .mul_add(f32x4::splat(xk), a);
                 }
@@ -3921,7 +3931,7 @@ pub(crate) fn linear_packed_b1_o16_preln_indexed_sse2<const SILU: bool>(
             let mut a1 = f32x4::from_array(bias[o0 + 4..o0 + 8].try_into().unwrap());
             let mut a2 = f32x4::from_array(bias[o0 + 8..o0 + 12].try_into().unwrap());
             let mut a3 = f32x4::from_array(bias[o0 + 12..o0 + 16].try_into().unwrap());
-            for (wc, &idx) in w_s.chunks_exact(16).zip(col_indices.iter()) {
+            for (wc, &idx) in w_s.as_chunks::<16>().0.iter().zip(col_indices.iter()) {
                 let xv = f32x4::splat(input[idx]);
                 a0 = f32x4::from_array(wc[0..4].try_into().unwrap()).mul_add(xv, a0);
                 a1 = f32x4::from_array(wc[4..8].try_into().unwrap()).mul_add(xv, a1);
@@ -3946,7 +3956,7 @@ pub(crate) fn linear_packed_b1_o16_preln_indexed_sse2<const SILU: bool>(
                 let rem = (out_dim - ob).min(4);
                 let lane = q * 4;
                 let mut a = load_bias_o4_sse2(bias, ob, out_dim);
-                for (wc, &idx) in w_s.chunks_exact(16).zip(col_indices.iter()) {
+                for (wc, &idx) in w_s.as_chunks::<16>().0.iter().zip(col_indices.iter()) {
                     a = f32x4::from_array(wc[lane..lane + 4].try_into().unwrap())
                         .mul_add(f32x4::splat(input[idx]), a);
                 }

@@ -364,6 +364,11 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
                     );
                     if b2_used_keys.insert(key) {
                         t.spec.job_level = t.spec.job_level.clamp(65, 89);
+                        // Clear Lv90+ cosmic duty charges after clamping job_level <= 89
+                        t.spec.stellar_steady_hand_charges = 0;
+                        t.spec.material_miracle_charges = 0;
+                        t.mechanics.ssh_charges = 0;
+                        t.mechanics.material_miracle_charges = 0;
                         // Recompute trained_eye_eligible strictly after final job_level clamp
                         t.mechanics.trained_eye_eligible = t.mechanics.trained_eye_eligible
                             && !t.spec.is_expert
@@ -393,6 +398,11 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
                     );
                     if b2_used_keys.insert(key) {
                         t.spec.job_level = t.spec.job_level.clamp(80, 89);
+                        // Clear Lv90+ cosmic duty charges after clamping job_level <= 89
+                        t.spec.stellar_steady_hand_charges = 0;
+                        t.spec.material_miracle_charges = 0;
+                        t.mechanics.ssh_charges = 0;
+                        t.mechanics.material_miracle_charges = 0;
                         t.mechanics.trained_eye_eligible = false;
                         t.step_cost_u = 0.35;
                         found = Some(t);
@@ -1311,6 +1321,20 @@ mod tests {
                 "spec.material_miracle_charges must match mechanics tag on case {}",
                 c.case_index
             );
+            if s.job_level < 90 {
+                assert_eq!(
+                    s.stellar_steady_hand_charges, 0,
+                    "Lv<90 case {} must not carry SSH charges",
+                    c.case_index
+                );
+                assert_eq!(
+                    s.material_miracle_charges, 0,
+                    "Lv<90 case {} must not carry MaterialMiracle charges",
+                    c.case_index
+                );
+                assert_eq!(c.task.mechanics.ssh_charges, 0);
+                assert_eq!(c.task.mechanics.material_miracle_charges, 0);
+            }
             if s.material_miracle_charges > 0 {
                 let init_st = crate::sim::ExpertState::initial(s);
                 assert!(

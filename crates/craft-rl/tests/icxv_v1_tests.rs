@@ -548,6 +548,23 @@ fn m1_three_new_actions_end_to_end_in_features_v1_and_icxv_model() {
         None,
     );
     assert_eq!(f_with_fa[38], 1.0, "Group 3 FinalAppraisal flag active");
+    // 1-step horizon + active FinalAppraisal: Lagrangian UB must also cap below prog_rem
+    let f_with_fa_h1 = encode_icxv_features_v1_state(
+        &spec,
+        &fa_out.next_state,
+        spec.effective_quality_tiers(),
+        spec.effective_utility_weights(),
+        0.5,
+        Some(1),
+    );
+    assert_eq!(
+        f_with_fa_h1[98], 0.0,
+        "Group 9 can_finish_ub must be false when steps_rem==1 and FinalAppraisal is active"
+    );
+    assert_eq!(
+        f_with_fa_h1[101], 0.0,
+        "Group 9 can_1step_finish must be false when FinalAppraisal is active"
+    );
     assert!(f_with_fa[39] > 0.5, "Group 3 FinalAppraisal log turns > 0");
     assert_eq!(
         f_with_fa[101], 0.0,

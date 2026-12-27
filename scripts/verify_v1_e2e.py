@@ -46,7 +46,7 @@ def _clean_env() -> Dict[str, str]:
     return env
 
 
-def _run_cmd(cmd: List[str], *, label: str) -> Tuple_Result:
+def _run_cmd(cmd: List[str], *, label: str) -> Dict[str, Any]:
     t0 = time.perf_counter()
     print(f"\n=== [{label}] {' '.join(cmd)} ===", flush=True)
     proc = subprocess.run(
@@ -67,7 +67,16 @@ def _run_cmd(cmd: List[str], *, label: str) -> Tuple_Result:
     return {"returncode": proc.returncode, "elapsed_secs": elapsed, "stdout": proc.stdout}
 
 
-Tuple_Result = Dict[str, Any]
+def _safe_clean_tmp_dir(path: Path) -> None:
+    """Only allow wiping a dedicated subdirectory strictly inside `/tmp`."""
+    resolved = path.resolve()
+    tmp_root = Path("/tmp").resolve()
+    if resolved == tmp_root or tmp_root not in resolved.parents:
+        raise ValueError(
+            f"refusing to clean non-/tmp work directory: {resolved} (must be strictly under {tmp_root})"
+        )
+    if resolved.exists():
+        shutil.rmtree(resolved)
 
 
 def verify_shard_python(path: Path, *, require_m1_actions: bool = False) -> Dict[str, Any]:
@@ -179,8 +188,7 @@ def main() -> None:
         )
 
     work_dir = Path(args.work_dir)
-    if work_dir.exists():
-        shutil.rmtree(work_dir)
+    _safe_clean_tmp_dir(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
 
     cold_shard = work_dir / "cold_selfplay.azshard"

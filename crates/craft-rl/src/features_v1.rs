@@ -48,10 +48,9 @@ pub struct CraftStateExtView<'a> {
     pub material_miracle_charges: u8,
     /// Whether `MaterialMiracle` is available to cast in this craft.
     pub material_miracle_available: bool,
-    /// Whether `TrainedEye` is currently eligible (step 1, non-expert, job_level >= recipe_job_level + 10).
-    pub trained_eye_available: bool,
-    /// Optional explicit override for `TrainedEye` (`None` auto-checks `ExpertSim::is_legal(..., TrainedEye)`).
-    trained_eye_override: Option<bool>,
+    /// Optional explicit override for `TrainedEye` eligibility (`None` auto-checks
+    /// `ExpertSim::is_legal(state, spec, ExpertAction::TrainedEye)`).
+    pub trained_eye_available: Option<bool>,
     /// Remaining step horizon (`None` = unlimited horizon).
     pub max_steps_remaining: Option<u16>,
     /// Optional explicit `can_hq` override (`None` infers `spec.max_quality > 0`).
@@ -67,8 +66,7 @@ impl<'a> CraftStateExtView<'a> {
             material_miracle_left: state.material_miracle_left,
             material_miracle_charges: state.material_miracle_charges,
             material_miracle_available: state.material_miracle_charges > 0,
-            trained_eye_available: false,
-            trained_eye_override: None,
+            trained_eye_available: None,
             max_steps_remaining: None,
             can_hq: None,
         }
@@ -85,8 +83,7 @@ impl<'a> CraftStateExtView<'a> {
             material_miracle_left: state.material_miracle_left,
             material_miracle_charges: state.material_miracle_charges,
             material_miracle_available: state.material_miracle_charges > 0,
-            trained_eye_available: te,
-            trained_eye_override: Some(te),
+            trained_eye_available: Some(te),
             max_steps_remaining: None,
             can_hq: None,
         }
@@ -117,8 +114,7 @@ impl<'a> CraftStateExtView<'a> {
 
     #[inline]
     pub const fn with_trained_eye(mut self, available: bool) -> Self {
-        self.trained_eye_available = available;
-        self.trained_eye_override = Some(available);
+        self.trained_eye_available = Some(available);
         self
     }
 
@@ -571,7 +567,7 @@ impl StaticFeatureContextV1 {
             0.0
         };
         let trained_eye_legal = view
-            .trained_eye_override
+            .trained_eye_available
             .unwrap_or_else(|| ExpertSim::is_legal(state, spec, ExpertAction::TrainedEye));
         f[59] = if trained_eye_legal { 1.0 } else { 0.0 };
 
@@ -855,7 +851,14 @@ fn compute_lightweight_finish_features(
         };
     }
 
-    let (ub_prog, v_budget) = lagrangian_progress_ub(state, p, steps_rem);
+    let (raw_ub_prog, v_budget) = lagrangian_progress_ub(state, p, steps_rem);
+    // 1-step FinalAppraisal truncation guard: when only 1 advancing step remains and FinalAppraisal
+    // is active, any finishing progress action clamps to `max_progress - 1` and cannot complete.
+    let ub_prog = if final_appraisal > 0 && steps_rem == 1 {
+        raw_ub_prog.min(prog_rem.saturating_sub(1))
+    } else {
+        raw_ub_prog
+    };
     let can_finish_ub = ub_prog >= prog_rem;
     let slack_log_ratio = log1p_scale(ub_prog as f32, prog_rem.max(1) as f32);
 

@@ -28,9 +28,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use craft_rl::{
-    ICXV_MAGIC, IcxvModel, IcxvRootContext, SIM_ACTION_COUNT, UNLIMITED_FINISH_HORIZON,
-    compute_completed_q_and_policy, encode_icxv_features_v1_state, is_low_margin_for_finish,
-    with_tls_finish_oracle,
+    ICXV_MAGIC, IcxvModel, IcxvRootContext, SIM_ACTION_COUNT, StaticFeatureContextV1,
+    UNLIMITED_FINISH_HORIZON, compute_completed_q_and_policy, encode_icxv_features_v1_state,
+    is_low_margin_for_finish, with_tls_finish_oracle,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -105,6 +105,45 @@ pub trait PolicyValueOracle: Send + Sync {
         horizon_rem: Option<u16>,
         mechanics: &MechanicTags,
     ) -> [f32; FEAT_DIM];
+
+    /// Optional per-episode / per-root static feature context (`StaticFeatureContextV1`)
+    /// constructed once per recipe so leaf evaluations avoid recomputing static orb tables
+    /// and analytic bounds on every node.
+    fn prepare_feature_context(
+        &self,
+        _spec: &ExpertRecipeSpec,
+        _quality_tiers: [u32; 3],
+        _weights: UtilityWeights,
+        _step_cost_u: f32,
+        _horizon_active: bool,
+    ) -> Option<StaticFeatureContextV1> {
+        None
+    }
+
+    /// Encode `(state, task)` into 128-dim features reusing a prebuilt [`StaticFeatureContextV1`]
+    /// when available (zero per-leaf static precomputation).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_features_128_with_ctx(
+        &self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        quality_tiers: [u32; 3],
+        weights: UtilityWeights,
+        step_cost_u: f32,
+        horizon_rem: Option<u16>,
+        mechanics: &MechanicTags,
+        _feat_ctx: Option<&StaticFeatureContextV1>,
+    ) -> [f32; FEAT_DIM] {
+        self.encode_features_128(
+            state,
+            spec,
+            quality_tiers,
+            weights,
+            step_cost_u,
+            horizon_rem,
+            mechanics,
+        )
+    }
 
     /// Optional per-search-root preparation (e.g. `IcxvModel::prepare_root_from_features`
     /// folding Bounded FiLM once at root so leaf evaluations incur 0 FiLM FLOPs).
@@ -233,6 +272,48 @@ impl IcxvPolicyValueOracle {
 }
 
 impl PolicyValueOracle for IcxvPolicyValueOracle {
+    fn prepare_feature_context(
+        &self,
+        spec: &ExpertRecipeSpec,
+        quality_tiers: [u32; 3],
+        weights: UtilityWeights,
+        step_cost_u: f32,
+        horizon_active: bool,
+    ) -> Option<StaticFeatureContextV1> {
+        Some(StaticFeatureContextV1::new(
+            spec,
+            quality_tiers,
+            weights,
+            step_cost_u,
+            horizon_active,
+        ))
+    }
+
+    fn encode_features_128_with_ctx(
+        &self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        quality_tiers: [u32; 3],
+        weights: UtilityWeights,
+        step_cost_u: f32,
+        horizon_rem: Option<u16>,
+        _mechanics: &MechanicTags,
+        feat_ctx: Option<&StaticFeatureContextV1>,
+    ) -> [f32; FEAT_DIM] {
+        if let Some(ctx) = feat_ctx {
+            ctx.encode_state(state, horizon_rem)
+        } else {
+            encode_icxv_features_v1_state(
+                spec,
+                state,
+                quality_tiers,
+                weights,
+                step_cost_u,
+                horizon_rem,
+            )
+        }
+    }
+
     fn encode_features_128(
         &self,
         state: &ExpertState,
@@ -289,6 +370,48 @@ impl PolicyValueOracle for IcxvPolicyValueOracle {
 pub struct UniformV1ColdStartOracle;
 
 impl PolicyValueOracle for UniformV1ColdStartOracle {
+    fn prepare_feature_context(
+        &self,
+        spec: &ExpertRecipeSpec,
+        quality_tiers: [u32; 3],
+        weights: UtilityWeights,
+        step_cost_u: f32,
+        horizon_active: bool,
+    ) -> Option<StaticFeatureContextV1> {
+        Some(StaticFeatureContextV1::new(
+            spec,
+            quality_tiers,
+            weights,
+            step_cost_u,
+            horizon_active,
+        ))
+    }
+
+    fn encode_features_128_with_ctx(
+        &self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        quality_tiers: [u32; 3],
+        weights: UtilityWeights,
+        step_cost_u: f32,
+        horizon_rem: Option<u16>,
+        _mechanics: &MechanicTags,
+        feat_ctx: Option<&StaticFeatureContextV1>,
+    ) -> [f32; FEAT_DIM] {
+        if let Some(ctx) = feat_ctx {
+            ctx.encode_state(state, horizon_rem)
+        } else {
+            encode_icxv_features_v1_state(
+                spec,
+                state,
+                quality_tiers,
+                weights,
+                step_cost_u,
+                horizon_rem,
+            )
+        }
+    }
+
     fn encode_features_128(
         &self,
         state: &ExpertState,
@@ -382,6 +505,72 @@ impl ActorV1Oracle {
 }
 
 impl PolicyValueOracle for ActorV1Oracle {
+    fn prepare_feature_context(
+        &self,
+        spec: &ExpertRecipeSpec,
+        quality_tiers: [u32; 3],
+        weights: UtilityWeights,
+        step_cost_u: f32,
+        horizon_active: bool,
+    ) -> Option<StaticFeatureContextV1> {
+        match self {
+            Self::Icxv(o) => {
+                o.prepare_feature_context(spec, quality_tiers, weights, step_cost_u, horizon_active)
+            }
+            Self::Expv(o) => {
+                o.prepare_feature_context(spec, quality_tiers, weights, step_cost_u, horizon_active)
+            }
+            Self::UniformColdStart(o) => {
+                o.prepare_feature_context(spec, quality_tiers, weights, step_cost_u, horizon_active)
+            }
+        }
+    }
+
+    fn encode_features_128_with_ctx(
+        &self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        quality_tiers: [u32; 3],
+        weights: UtilityWeights,
+        step_cost_u: f32,
+        horizon_rem: Option<u16>,
+        mechanics: &MechanicTags,
+        feat_ctx: Option<&StaticFeatureContextV1>,
+    ) -> [f32; FEAT_DIM] {
+        match self {
+            Self::Icxv(o) => o.encode_features_128_with_ctx(
+                state,
+                spec,
+                quality_tiers,
+                weights,
+                step_cost_u,
+                horizon_rem,
+                mechanics,
+                feat_ctx,
+            ),
+            Self::Expv(o) => o.encode_features_128_with_ctx(
+                state,
+                spec,
+                quality_tiers,
+                weights,
+                step_cost_u,
+                horizon_rem,
+                mechanics,
+                feat_ctx,
+            ),
+            Self::UniformColdStart(o) => o.encode_features_128_with_ctx(
+                state,
+                spec,
+                quality_tiers,
+                weights,
+                step_cost_u,
+                horizon_rem,
+                mechanics,
+                feat_ctx,
+            ),
+        }
+    }
+
     fn encode_features_128(
         &self,
         state: &ExpertState,
@@ -724,6 +913,7 @@ fn expand_chance_decision_node(
     mechanics: &MechanicTags,
     oracle: &dyn PolicyValueOracle,
     supported_mask: &[bool; NUM_ACTIONS],
+    feat_ctx: Option<&StaticFeatureContextV1>,
     root_ctx: Option<&IcxvRootContext>,
     pre_encoded_features: Option<&[f32; FEAT_DIM]>,
     max_actions: usize,
@@ -809,7 +999,7 @@ fn expand_chance_decision_node(
     let out = if let Some(feat128) = pre_encoded_features {
         oracle.evaluate_features_with_root(feat128, root_ctx)
     } else {
-        let feat128 = oracle.encode_features_128(
+        let feat128 = oracle.encode_features_128_with_ctx(
             &state,
             spec,
             quality_tiers,
@@ -817,6 +1007,7 @@ fn expand_chance_decision_node(
             step_cost_u,
             horizon_rem,
             mechanics,
+            feat_ctx,
         );
         oracle.evaluate_features_with_root(&feat128, root_ctx)
     };
@@ -910,6 +1101,19 @@ pub fn chance_puct_search_v1(
     select_temp: f32,
     seed: u64,
 ) -> Option<ChanceSearchOutput> {
+    chance_puct_search_v1_with_ctx(root_state, task, oracle, cfg, select_temp, seed, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chance_puct_search_v1_with_ctx(
+    root_state: &ExpertState,
+    task: &CurriculumTaskV1,
+    oracle: &dyn PolicyValueOracle,
+    cfg: &ChancePuctConfig,
+    select_temp: f32,
+    seed: u64,
+    precomputed_feat_ctx: Option<&StaticFeatureContextV1>,
+) -> Option<ChanceSearchOutput> {
     TLS_CHANCE_ARENA.with(|cell| {
         if let Ok(mut arena) = cell.try_borrow_mut() {
             chance_puct_search_with_arena(
@@ -920,6 +1124,7 @@ pub fn chance_puct_search_v1(
                 cfg,
                 select_temp,
                 seed,
+                precomputed_feat_ctx,
             )
         } else {
             let mut local = ChancePuctArena::new();
@@ -931,6 +1136,7 @@ pub fn chance_puct_search_v1(
                 cfg,
                 select_temp,
                 seed,
+                precomputed_feat_ctx,
             )
         }
     })
@@ -945,6 +1151,7 @@ fn chance_puct_search_with_arena(
     cfg: &ChancePuctConfig,
     select_temp: f32,
     seed: u64,
+    precomputed_feat_ctx: Option<&StaticFeatureContextV1>,
 ) -> Option<ChanceSearchOutput> {
     let spec = &task.spec;
     if root_state.is_terminal(spec) {
@@ -967,8 +1174,23 @@ fn chance_puct_search_with_arena(
         .map(|h| h.min(u16::from(UNLIMITED_FINISH_HORIZON)) as u8)
         .unwrap_or(UNLIMITED_FINISH_HORIZON);
 
+    // Reuse caller's per-episode StaticFeatureContextV1 or construct once per search root
+    // so every leaf evaluation skips per-recipe static precomputation.
+    let owned_feat_ctx = if precomputed_feat_ctx.is_none() {
+        oracle.prepare_feature_context(
+            spec,
+            task.quality_tiers,
+            task.utility_weights,
+            u_cond,
+            cfg.horizon_rem.is_some(),
+        )
+    } else {
+        None
+    };
+    let feat_ctx_ref = precomputed_feat_ctx.or(owned_feat_ctx.as_ref());
+
     // Encode root features once and fold Bounded FiLM once per search root (0 leaf FiLM FLOPs!)
-    let root_feat128 = oracle.encode_features_128(
+    let root_feat128 = oracle.encode_features_128_with_ctx(
         root_state,
         spec,
         task.quality_tiers,
@@ -976,6 +1198,7 @@ fn chance_puct_search_with_arena(
         u_cond,
         cfg.horizon_rem,
         &task.mechanics,
+        feat_ctx_ref,
     );
     let root_ctx = oracle.prepare_root(&root_feat128);
 
@@ -1058,6 +1281,7 @@ fn chance_puct_search_with_arena(
         &task.mechanics,
         oracle,
         &supported_mask,
+        feat_ctx_ref,
         root_ctx.as_ref(),
         Some(&root_feat128),
         usize::MAX,
@@ -1252,6 +1476,7 @@ fn chance_puct_search_with_arena(
                     &task.mechanics,
                     oracle,
                     &supported_mask,
+                    feat_ctx_ref,
                     root_ctx.as_ref(),
                     None,
                     cfg.max_actions_per_node,
@@ -1489,6 +1714,13 @@ fn play_single_self_play_episode(
     let mut rng = FastRng::new(seed);
     let task = sample_curriculum_v1_task(&mut rng);
     let spec = &task.spec;
+    let ep_feat_ctx = oracle.prepare_feature_context(
+        spec,
+        task.quality_tiers,
+        task.utility_weights,
+        task.step_cost_u.clamp(0.0, 1.0),
+        task.horizon_limit.is_some(),
+    );
 
     let mut state = ExpertState::initial(spec);
 
@@ -1543,13 +1775,19 @@ fn play_single_self_play_episode(
         };
 
         let search_seed = rng.next_u64();
-        let Some(search_out) =
-            chance_puct_search_v1(&state, &task, oracle, &search_cfg, select_temp, search_seed)
-        else {
+        let Some(search_out) = chance_puct_search_v1_with_ctx(
+            &state,
+            &task,
+            oracle,
+            &search_cfg,
+            select_temp,
+            search_seed,
+            ep_feat_ctx.as_ref(),
+        ) else {
             break;
         };
 
-        let feat128 = oracle.encode_features_128(
+        let feat128 = oracle.encode_features_128_with_ctx(
             &state,
             spec,
             task.quality_tiers,
@@ -1557,6 +1795,7 @@ fn play_single_self_play_episode(
             task.step_cost_u,
             horizon_rem,
             &task.mechanics,
+            ep_feat_ctx.as_ref(),
         );
 
         step_states.push(state);
@@ -1823,6 +2062,13 @@ pub fn run_reanalyze_trajectories(
             .map(|(idx, tr)| {
                 let mut ep_recs = Vec::with_capacity(tr.states.len());
                 let mut ep_sims = 0u64;
+                let ep_feat_ctx = oracle.prepare_feature_context(
+                    &tr.task.spec,
+                    tr.task.quality_tiers,
+                    tr.task.utility_weights,
+                    tr.task.step_cost_u.clamp(0.0, 1.0),
+                    tr.task.horizon_limit.is_some(),
+                );
                 for (si, st) in tr.states.iter().enumerate() {
                     let adv_before = tr.adv_steps_before.get(si).copied().unwrap_or(si);
                     let horizon_rem = tr
@@ -1837,13 +2083,19 @@ pub fn run_reanalyze_trajectories(
                         ..ChancePuctConfig::default()
                     };
                     let s_seed = episode_seed(seed ^ ((si as u64) << 16), idx);
-                    let Some(out) =
-                        chance_puct_search_v1(st, &tr.task, oracle, &search_cfg, 0.0, s_seed)
-                    else {
+                    let Some(out) = chance_puct_search_v1_with_ctx(
+                        st,
+                        &tr.task,
+                        oracle,
+                        &search_cfg,
+                        0.0,
+                        s_seed,
+                        ep_feat_ctx.as_ref(),
+                    ) else {
                         continue;
                     };
                     ep_sims += u64::from(out.simulations);
-                    let feat128 = oracle.encode_features_128(
+                    let feat128 = oracle.encode_features_128_with_ctx(
                         st,
                         &tr.task.spec,
                         tr.task.quality_tiers,
@@ -1851,6 +2103,7 @@ pub fn run_reanalyze_trajectories(
                         tr.task.step_cost_u,
                         horizon_rem,
                         &tr.task.mechanics,
+                        ep_feat_ctx.as_ref(),
                     );
                     let steps_rem = tr.total_adv_steps.saturating_sub(adv_before) as f32;
                     ep_recs.push(AzShardRecord {
@@ -2022,6 +2275,13 @@ fn eval_single_val_ood_case(
     let t0 = Instant::now();
     let task = &case.task;
     let spec = &task.spec;
+    let ep_feat_ctx = oracle.prepare_feature_context(
+        spec,
+        task.quality_tiers,
+        task.utility_weights,
+        task.step_cost_u.clamp(0.0, 1.0),
+        task.horizon_limit.is_some(),
+    );
     let mut state = ExpertState::initial(spec);
     let mut rng = FastRng::new(case.episode_seed);
 
@@ -2057,8 +2317,15 @@ fn eval_single_val_ood_case(
             ..ChancePuctConfig::default()
         };
         let search_seed = rng.next_u64();
-        let Some(out) = chance_puct_search_v1(&state, task, oracle, &search_cfg, 0.0, search_seed)
-        else {
+        let Some(out) = chance_puct_search_v1_with_ctx(
+            &state,
+            task,
+            oracle,
+            &search_cfg,
+            0.0,
+            search_seed,
+            ep_feat_ctx.as_ref(),
+        ) else {
             break;
         };
         preds_u.push(out.root_nn_u_raw);

@@ -79,6 +79,9 @@ class TrainConfig:
     resume_from: Optional[str] = None
     cooldown_steps: int = 0
     reset_swa: Optional[bool] = None  # Defaults to True when cooldown_steps > 0, False otherwise
+    wsd_total_steps: int = 0  # 0 = steps_per_epoch * epochs; >0 pins total WSD horizon across rounds
+    stable_frac: float = 0.75
+    log_every: int = 50
     preload_to_gpu: bool = False
     seed: int = 42
     device: str = "auto"
@@ -327,13 +330,14 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
             if n_train == 0:
                 raise ValueError("training shards contain 0 records")
             steps_per_epoch = max(1, (n_train + cfg.batch_size - 1) // cfg.batch_size)
-            total_steps = steps_per_epoch * cfg.epochs
+            run_steps = steps_per_epoch * cfg.epochs
+            total_steps = max(run_steps, int(cfg.wsd_total_steps))
 
             scheduler = WSDScheduler(
                 optimizer,
                 total_steps=total_steps,
                 warmup_frac=0.05,
-                stable_frac=0.75,
+                stable_frac=cfg.stable_frac,
                 min_lr_ratio=0.02,
             )
             swa = TailSWA()
@@ -369,7 +373,16 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
             verify_reports: Dict[str, Dict[str, float]] = {}
 
             total_samples_processed = 0
-            train_wall_start = time.perf_counter()
+            train_wall_secs = 0.0
+            val_wall_secs = 0.0
+            total_wall_start = time.perf_counter()
+
+            acc_loss = torch.zeros((), device=device, dtype=torch.float32)
+            acc_pol = torch.zeros((), device=device, dtype=torch.float32)
+            acc_u = torch.zeros((), device=device, dtype=torch.float32)
+            acc_s = torch.zeros((), device=device, dtype=torch.float32)
+            acc_aux = torch.zeros((), device=device, dtype=torch.float32)
+            log_every = max(0, int(cfg.log_every))
 
             for epoch in range(start_epoch, start_epoch + cfg.epochs):
                 model.train()
@@ -380,6 +393,12 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 ep_s_sum = 0.0
                 ep_aux_sum = 0.0
                 ep_batches = 0
+                pending_batches = 0
+                acc_loss.zero_()
+                acc_pol.zero_()
+                acc_u.zero_()
+                acc_s.zero_()
+                acc_aux.zero_()
 
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
@@ -425,15 +444,46 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                     global_step += 1
                     total_samples_processed += end - start
                     ep_batches += 1
-                    ep_loss_sum += float(metrics["loss_total"].item())
-                    ep_pol_sum += float(metrics["loss_policy"].item())
-                    ep_u_sum += float(metrics["loss_u"].item())
-                    ep_s_sum += float(metrics["loss_steps"].item())
-                    ep_aux_sum += float(metrics["loss_aux"].item())
+                    pending_batches += 1
+                    # Accumulate loss scalars on GPU to avoid per-batch CUDA-CPU syncs
+                    acc_loss.add_(metrics["loss_total"].detach())
+                    acc_pol.add_(metrics["loss_policy"].detach())
+                    acc_u.add_(metrics["loss_u"].detach())
+                    acc_s.add_(metrics["loss_steps"].detach())
+                    acc_aux.add_(metrics["loss_aux"].detach())
+
+                    if log_every > 0 and (global_step % log_every == 0):
+                        vals = (
+                            torch.stack((acc_loss, acc_pol, acc_u, acc_s, acc_aux))
+                            .cpu()
+                            .tolist()
+                        )
+                        ep_loss_sum += vals[0]
+                        ep_pol_sum += vals[1]
+                        ep_u_sum += vals[2]
+                        ep_s_sum += vals[3]
+                        ep_aux_sum += vals[4]
+                        acc_loss.zero_()
+                        acc_pol.zero_()
+                        acc_u.zero_()
+                        acc_s.zero_()
+                        acc_aux.zero_()
+                        pending_batches = 0
+
+                if pending_batches > 0:
+                    vals = (
+                        torch.stack((acc_loss, acc_pol, acc_u, acc_s, acc_aux)).cpu().tolist()
+                    )
+                    ep_loss_sum += vals[0]
+                    ep_pol_sum += vals[1]
+                    ep_u_sum += vals[2]
+                    ep_s_sum += vals[3]
+                    ep_aux_sum += vals[4]
 
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
                 ep_dt = max(1e-6, time.perf_counter() - ep_t0)
+                train_wall_secs += ep_dt
                 ep_sps = n_train / ep_dt
 
                 # Accumulate Tail SWA in the trailing decay window
@@ -453,6 +503,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                     "samples_per_sec": ep_sps,
                 }
                 if val_reader is not None:
+                    val_t0 = time.perf_counter()
                     row.update(
                         evaluate_reader(
                             model,
@@ -463,6 +514,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                             use_bf16=use_bf16,
                         )
                     )
+                    val_wall_secs += max(0.0, time.perf_counter() - val_t0)
                 history.append(row)
 
                 if cfg.export_every_epochs > 0 and ((epoch + 1) % cfg.export_every_epochs == 0):
@@ -479,8 +531,8 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                         },
                     )
 
-            total_wall = max(1e-6, time.perf_counter() - train_wall_start)
-            avg_sps = total_samples_processed / total_wall
+            total_wall_secs = max(1e-6, time.perf_counter() - total_wall_start)
+            avg_sps = total_samples_processed / max(1e-6, train_wall_secs)
             peak_vram_mib = (
                 float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
                 if device.type == "cuda"
@@ -557,6 +609,9 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 "ema_updates": ema.num_updates,
                 "avg_samples_per_sec": avg_sps,
                 "peak_epoch_samples_per_sec": max(r["samples_per_sec"] for r in history),
+                "train_wall_secs": train_wall_secs,
+                "val_wall_secs": val_wall_secs,
+                "total_wall_secs": total_wall_secs,
                 "peak_vram_mib": peak_vram_mib,
                 "checkpoint_path": str(ckpt_path),
                 "exported_icxv": exported_files,
@@ -603,6 +658,9 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> TrainConfig:
     p.add_argument("--no-verify-exports", action="store_true")
     p.add_argument("--resume-from", default=None)
     p.add_argument("--cooldown-steps", type=int, default=0)
+    p.add_argument("--wsd-total-steps", type=int, default=0)
+    p.add_argument("--stable-frac", type=float, default=0.75)
+    p.add_argument("--log-every", type=int, default=50)
     swa_reset_group = p.add_mutually_exclusive_group()
     swa_reset_group.add_argument(
         "--reset-swa",
@@ -651,6 +709,9 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> TrainConfig:
         resume_from=args.resume_from,
         cooldown_steps=args.cooldown_steps,
         reset_swa=args.reset_swa,
+        wsd_total_steps=args.wsd_total_steps,
+        stable_frac=args.stable_frac,
+        log_every=args.log_every,
         preload_to_gpu=args.preload_to_gpu,
         seed=args.seed,
         device=args.device,

@@ -254,11 +254,19 @@ pub fn canonical_film_spec_v1(num_blocks: u16) -> FilmSpec {
     }
 }
 
-/// Maximum sanity limits for untrusted checkpoint headers.
+/// Feature group entry flag bit 0: model requires this feature group to be understood by the client.
+pub const FEATURE_GROUP_FLAG_REQUIRED: u16 = 1 << 0;
+
+/// Highest feature group ID known by this `ICXV v1` client (`1..=12`).
+pub const ICXV_MAX_KNOWN_FEATURE_GROUP_ID: u16 = 12;
+
+/// Maximum sanity limits for untrusted checkpoint headers and TLVs.
 pub const ICXV_MAX_FEATURE_DIM: usize = 2048;
 pub const ICXV_MAX_HIDDEN_DIM: usize = 2048;
 pub const ICXV_MAX_FF_DIM: usize = 4096;
-pub const ICXV_MAX_BLOCKS: usize = 32;
+pub const ICXV_MAX_FILM_HIDDEN: usize = 2048;
+/// At most 31 residual blocks so `apply_mask: u32` can index blocks `0..num_blocks` plus `head_ln` at bit `num_blocks` without shift overflow.
+pub const ICXV_MAX_BLOCKS: usize = 31;
 pub const ICXV_MAX_ACTIONS: usize = 256;
 pub const ICXV_MAX_VALUE_LOGITS: usize = 512;
 
@@ -594,23 +602,39 @@ impl HeadKind {
 
 /// Output transform for a value head in `TLV_TAG_HEAD_SPEC` (`0x0003`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
 pub enum HeadTransform {
-    Identity = 0,
-    Sigmoid = 1,
-    HLGaussUniform = 4,
+    Identity,
+    Sigmoid,
+    HLGaussUniform,
+    Unknown(u8),
 }
 
 impl HeadTransform {
-    pub fn from_u8(v: u8) -> Result<Self, IcxvError> {
+    pub const fn from_u8_lossy(v: u8) -> Self {
         match v {
-            0 => Ok(Self::Identity),
-            1 => Ok(Self::Sigmoid),
-            4 => Ok(Self::HLGaussUniform),
-            _ => Err(IcxvError::MalformedTlv {
+            0 => Self::Identity,
+            1 => Self::Sigmoid,
+            4 => Self::HLGaussUniform,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Result<Self, IcxvError> {
+        match Self::from_u8_lossy(v) {
+            Self::Unknown(other) => Err(IcxvError::MalformedTlv {
                 tag: TLV_TAG_HEAD_SPEC,
-                reason: format!("unsupported head transform: {v}"),
+                reason: format!("unsupported head transform: {other}"),
             }),
+            known => Ok(known),
+        }
+    }
+
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Identity => 0,
+            Self::Sigmoid => 1,
+            Self::HLGaussUniform => 4,
+            Self::Unknown(v) => v,
         }
     }
 }
@@ -907,12 +931,16 @@ pub fn expected_tensor_bytes(
     let a = usize::from(header.num_actions);
     let v = usize::from(header.num_value_logits);
 
+    let ovf = || IcxvError::InvalidHeader("tensor size calculation overflow".to_string());
+    let add_checked = |acc: usize, term: usize| acc.checked_add(term).ok_or_else(ovf);
+    let mul_checked = |x: usize, y: usize| x.checked_mul(y).ok_or_else(ovf);
+
     let mut matrix_elems: usize = 0;
     let mut f32_vec_elems: usize = 0;
 
     // (1) stem
-    matrix_elems += h * d;
-    f32_vec_elems += h;
+    matrix_elems = add_checked(matrix_elems, mul_checked(h, d)?)?;
+    f32_vec_elems = add_checked(f32_vec_elems, h)?;
 
     // (2) optional FiLM
     if header.has_film() {
@@ -922,39 +950,53 @@ pub fn expected_tensor_bytes(
         })?;
         let c = usize::from(fs.cond_dim);
         let f_hid = usize::from(fs.film_hidden);
+        if f_hid > ICXV_MAX_FILM_HIDDEN {
+            return Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_FILM_SPEC,
+                reason: format!("film_hidden {f_hid} exceeds max {ICXV_MAX_FILM_HIDDEN}"),
+            });
+        }
         let n_film = fs.num_applied_layers(b)?;
-        let fc2_out = n_film * 2 * h;
-        matrix_elems += f_hid * c + fc2_out * f_hid;
-        f32_vec_elems += f_hid + fc2_out;
+        let fc2_out = mul_checked(mul_checked(n_film, 2)?, h)?;
+        matrix_elems = add_checked(matrix_elems, mul_checked(f_hid, c)?)?;
+        matrix_elems = add_checked(matrix_elems, mul_checked(fc2_out, f_hid)?)?;
+        f32_vec_elems = add_checked(f32_vec_elems, f_hid)?;
+        f32_vec_elems = add_checked(f32_vec_elems, fc2_out)?;
     }
 
     // (3) B residual blocks
     for _ in 0..b {
-        f32_vec_elems += 2 * h; // ln.gamma + ln.beta
+        f32_vec_elems = add_checked(f32_vec_elems, mul_checked(2, h)?)?;
         match header.backbone_id {
             BackboneId::PreLnSilu => {
-                matrix_elems += h * h + h * h;
-                f32_vec_elems += h + h;
+                let hh = mul_checked(h, h)?;
+                matrix_elems = add_checked(matrix_elems, mul_checked(2, hh)?)?;
+                f32_vec_elems = add_checked(f32_vec_elems, mul_checked(2, h)?)?;
             }
             BackboneId::PreLnSwiGlu => {
-                matrix_elems += (2 * ff) * h + h * ff;
-                f32_vec_elems += 2 * ff + h;
+                let two_ff = mul_checked(2, ff)?;
+                matrix_elems = add_checked(matrix_elems, mul_checked(two_ff, h)?)?;
+                matrix_elems = add_checked(matrix_elems, mul_checked(h, ff)?)?;
+                f32_vec_elems = add_checked(f32_vec_elems, two_ff)?;
+                f32_vec_elems = add_checked(f32_vec_elems, h)?;
             }
         }
     }
 
     // (4) head_ln
-    f32_vec_elems += 2 * h;
+    f32_vec_elems = add_checked(f32_vec_elems, mul_checked(2, h)?)?;
 
     // (5) policy head
-    matrix_elems += a * h;
-    f32_vec_elems += a;
+    matrix_elems = add_checked(matrix_elems, mul_checked(a, h)?)?;
+    f32_vec_elems = add_checked(f32_vec_elems, a)?;
 
     // (6) value head
-    matrix_elems += v * h;
-    f32_vec_elems += v;
+    matrix_elems = add_checked(matrix_elems, mul_checked(v, h)?)?;
+    f32_vec_elems = add_checked(f32_vec_elems, v)?;
 
-    Ok(matrix_elems * elem_bytes + f32_vec_elems * 4)
+    let matrix_bytes = mul_checked(matrix_elems, elem_bytes)?;
+    let vec_bytes = mul_checked(f32_vec_elems, 4)?;
+    add_checked(matrix_bytes, vec_bytes)
 }
 
 impl IcxvCheckpoint {
@@ -1019,7 +1061,12 @@ impl IcxvCheckpoint {
         }
 
         // Parse TLV stream [64 .. tensor_offset)
-        let tensor_offset = header.tensor_offset as usize;
+        let tensor_offset = usize::try_from(header.tensor_offset).map_err(|_| {
+            IcxvError::InvalidHeader(format!(
+                "tensor_offset {} does not fit in usize",
+                header.tensor_offset
+            ))
+        })?;
         let mut pos = ICXV_HEADER_SIZE;
         let mut action_table: Option<Vec<String>> = None;
         let mut feature_schema: Option<FeatureSchema> = None;
@@ -1028,7 +1075,7 @@ impl IcxvCheckpoint {
         let mut metadata_json: Option<String> = None;
 
         for _ in 0..header.tlv_count {
-            if pos + 8 > tensor_offset {
+            if tensor_offset.saturating_sub(pos) < 8 {
                 return Err(IcxvError::MalformedTlv {
                     tag: 0,
                     reason: "TLV header extends past tensor_offset".to_string(),
@@ -1036,32 +1083,76 @@ impl IcxvCheckpoint {
             }
             let tag = read_u16_le(bytes, pos);
             let tlv_flags = read_u16_le(bytes, pos + 2);
-            let len = read_u32_le(bytes, pos + 4) as usize;
+            let len_u32 = read_u32_le(bytes, pos + 4);
             pos += 8;
 
-            let padded_len = align_up(len, 4);
-            if pos
-                .checked_add(padded_len)
-                .is_none_or(|p| p > tensor_offset)
-            {
+            let len = usize::try_from(len_u32).map_err(|_| IcxvError::MalformedTlv {
+                tag,
+                reason: format!("TLV len {len_u32} exceeds usize"),
+            })?;
+            let rem = tensor_offset - pos;
+            if len > rem {
                 return Err(IcxvError::MalformedTlv {
                     tag,
                     reason: format!(
-                        "TLV payload len {len} (padded {padded_len}) extends past tensor_offset {tensor_offset}"
+                        "TLV payload len {len} exceeds remaining TLV region ({rem} bytes)"
+                    ),
+                });
+            }
+            let padded_len =
+                len.checked_next_multiple_of(4)
+                    .ok_or_else(|| IcxvError::MalformedTlv {
+                        tag,
+                        reason: format!("TLV payload len {len} overflows 4-byte alignment"),
+                    })?;
+            if padded_len > rem {
+                return Err(IcxvError::MalformedTlv {
+                    tag,
+                    reason: format!(
+                        "TLV padded len {padded_len} exceeds remaining TLV region ({rem} bytes)"
                     ),
                 });
             }
             let payload = &bytes[pos..pos + len];
+            if bytes[pos + len..pos + padded_len].iter().any(|&b| b != 0) {
+                return Err(IcxvError::MalformedTlv {
+                    tag,
+                    reason: "non-zero 4-byte alignment padding after TLV payload".to_string(),
+                });
+            }
             pos += padded_len;
 
             match tag {
                 TLV_TAG_ACTION_TABLE => {
+                    if action_table.is_some() {
+                        return Err(IcxvError::MalformedTlv {
+                            tag,
+                            reason: "duplicate ACTION_TABLE TLV".to_string(),
+                        });
+                    }
                     action_table = Some(parse_action_table_tlv(payload, header.num_actions)?);
                 }
                 TLV_TAG_FEATURE_SCHEMA => {
-                    feature_schema = Some(parse_feature_schema_tlv(payload, header.feature_dim)?);
+                    if feature_schema.is_some() {
+                        return Err(IcxvError::MalformedTlv {
+                            tag,
+                            reason: "duplicate FEATURE_SCHEMA TLV".to_string(),
+                        });
+                    }
+                    feature_schema = Some(parse_feature_schema_tlv(
+                        payload,
+                        header.feature_dim,
+                        header.feature_mask_lo,
+                        header.feature_mask_hi,
+                    )?);
                 }
                 TLV_TAG_HEAD_SPEC => {
+                    if head_spec.is_some() {
+                        return Err(IcxvError::MalformedTlv {
+                            tag,
+                            reason: "duplicate HEAD_SPEC TLV".to_string(),
+                        });
+                    }
                     head_spec = Some(parse_head_spec_tlv(payload, header.num_value_logits)?);
                 }
                 TLV_TAG_FILM_SPEC => {
@@ -1071,9 +1162,21 @@ impl IcxvCheckpoint {
                             reason: "FILM_SPEC present but header HAS_FILM flag is 0".to_string(),
                         });
                     }
+                    if film_spec.is_some() {
+                        return Err(IcxvError::MalformedTlv {
+                            tag,
+                            reason: "duplicate FILM_SPEC TLV".to_string(),
+                        });
+                    }
                     film_spec = Some(parse_film_spec_tlv(payload, header.feature_dim)?);
                 }
                 TLV_TAG_METADATA_JSON => {
+                    if metadata_json.is_some() {
+                        return Err(IcxvError::MalformedTlv {
+                            tag,
+                            reason: "duplicate METADATA_JSON TLV".to_string(),
+                        });
+                    }
                     let s = std::str::from_utf8(payload).map_err(|e| IcxvError::MalformedTlv {
                         tag,
                         reason: format!("invalid UTF-8 in METADATA_JSON: {e}"),
@@ -1090,6 +1193,27 @@ impl IcxvCheckpoint {
                     // Unknown OPTIONAL TLV: safely skipped.
                 }
             }
+        }
+
+        let expected_tensor_offset =
+            pos.checked_next_multiple_of(16)
+                .ok_or_else(|| IcxvError::MalformedTlv {
+                    tag: 0,
+                    reason: "TLV stream end overflows 16-byte alignment".to_string(),
+                })?;
+        if expected_tensor_offset != tensor_offset {
+            return Err(IcxvError::MalformedTlv {
+                tag: 0,
+                reason: format!(
+                    "unexpected unparsed gap between TLV stream end ({pos}, 16B-aligned {expected_tensor_offset}) and tensor_offset ({tensor_offset})"
+                ),
+            });
+        }
+        if bytes[pos..tensor_offset].iter().any(|&b| b != 0) {
+            return Err(IcxvError::MalformedTlv {
+                tag: 0,
+                reason: "non-zero 16-byte alignment padding before tensor_offset".to_string(),
+            });
         }
 
         let action_table = action_table.ok_or(IcxvError::MissingRequiredTlv {
@@ -1231,6 +1355,19 @@ impl IcxvCheckpoint {
                 self.action_table.len()
             )));
         }
+        validate_action_names(&self.action_table)?;
+        validate_feature_schema(
+            &self.feature_schema,
+            self.header.feature_dim,
+            self.header.feature_mask_lo,
+            self.header.feature_mask_hi,
+        )?;
+        validate_head_spec(&self.head_spec, self.header.num_value_logits)?;
+        if b > ICXV_MAX_BLOCKS {
+            return Err(IcxvError::InvalidHeader(format!(
+                "num_blocks out of range: {b}"
+            )));
+        }
         if self.header.has_film() != self.film_spec.is_some()
             || self.header.has_film() != self.weights.film.is_some()
         {
@@ -1254,6 +1391,12 @@ impl IcxvCheckpoint {
         if let (Some(fs), Some(fp)) = (&self.film_spec, &self.weights.film) {
             let c = usize::from(fs.cond_dim);
             let f_hid = usize::from(fs.film_hidden);
+            if f_hid == 0 || f_hid > ICXV_MAX_FILM_HIDDEN {
+                return Err(IcxvError::MalformedTlv {
+                    tag: TLV_TAG_FILM_SPEC,
+                    reason: format!("film_hidden {f_hid} out of range 1..={ICXV_MAX_FILM_HIDDEN}"),
+                });
+            }
             let n_film = fs.num_applied_layers(b)?;
             if fs.cond_indices.len() != c {
                 return Err(IcxvError::InvalidWeights(
@@ -1318,6 +1461,39 @@ impl IcxvCheckpoint {
     }
 }
 
+fn validate_action_names(names: &[String]) -> Result<(), IcxvError> {
+    if names.is_empty() {
+        return Err(IcxvError::MalformedTlv {
+            tag: TLV_TAG_ACTION_TABLE,
+            reason: "empty ACTION_TABLE".to_string(),
+        });
+    }
+    for (i, name) in names.iter().enumerate() {
+        if name.is_empty() {
+            return Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_ACTION_TABLE,
+                reason: format!("empty action name at index {i}"),
+            });
+        }
+        if name
+            .bytes()
+            .any(|b| b == 0 || b == b',' || b.is_ascii_whitespace())
+        {
+            return Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_ACTION_TABLE,
+                reason: format!("invalid whitespace/comma/NUL in action name {name:?}"),
+            });
+        }
+        if names[..i].iter().any(|prev| prev == name) {
+            return Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_ACTION_TABLE,
+                reason: format!("duplicate action name {name:?}"),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn encode_action_table_tlv(actions: &[String]) -> Vec<u8> {
     actions.join(",").into_bytes()
 }
@@ -1333,7 +1509,7 @@ fn parse_action_table_tlv(payload: &[u8], expected_count: u16) -> Result<Vec<Str
             reason: "empty ACTION_TABLE".to_string(),
         });
     }
-    let names: Vec<String> = text.split(',').map(|s| s.trim().to_string()).collect();
+    let names: Vec<String> = text.split(',').map(str::to_string).collect();
     if names.len() != usize::from(expected_count) {
         return Err(IcxvError::MalformedTlv {
             tag: TLV_TAG_ACTION_TABLE,
@@ -1344,20 +1520,7 @@ fn parse_action_table_tlv(payload: &[u8], expected_count: u16) -> Result<Vec<Str
             ),
         });
     }
-    for (i, name) in names.iter().enumerate() {
-        if name.is_empty() {
-            return Err(IcxvError::MalformedTlv {
-                tag: TLV_TAG_ACTION_TABLE,
-                reason: format!("empty action name at index {i}"),
-            });
-        }
-        if names[..i].iter().any(|prev| prev == name) {
-            return Err(IcxvError::MalformedTlv {
-                tag: TLV_TAG_ACTION_TABLE,
-                reason: format!("duplicate action name {name:?}"),
-            });
-        }
-    }
+    validate_action_names(&names)?;
     Ok(names)
 }
 
@@ -1374,7 +1537,100 @@ fn encode_feature_schema_tlv(schema: &FeatureSchema) -> Vec<u8> {
     buf
 }
 
-fn parse_feature_schema_tlv(payload: &[u8], feature_dim: u16) -> Result<FeatureSchema, IcxvError> {
+fn validate_feature_schema(
+    schema: &FeatureSchema,
+    feature_dim: u16,
+    feature_mask_lo: u64,
+    feature_mask_hi: u64,
+) -> Result<(), IcxvError> {
+    if schema.schema_ver != 1 {
+        return Err(IcxvError::MalformedTlv {
+            tag: TLV_TAG_FEATURE_SCHEMA,
+            reason: format!(
+                "unsupported feature schema_ver {} (expected 1)",
+                schema.schema_ver
+            ),
+        });
+    }
+    let mut seen_lo: u64 = 0;
+    let mut seen_hi: u64 = 0;
+    let mut used = vec![false; usize::from(feature_dim)];
+
+    for e in &schema.entries {
+        if !(1..=128).contains(&e.group_id) {
+            return Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_FEATURE_SCHEMA,
+                reason: format!("group_id {} out of valid range 1..=128", e.group_id),
+            });
+        }
+        if e.dim == 0 {
+            return Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_FEATURE_SCHEMA,
+                reason: format!("group {} has zero dim", e.group_id),
+            });
+        }
+        let end = u32::from(e.offset) + u32::from(e.dim);
+        if end > u32::from(feature_dim) {
+            return Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_FEATURE_SCHEMA,
+                reason: format!(
+                    "group {} range [{}..{end}) exceeds feature_dim {feature_dim}",
+                    e.group_id, e.offset
+                ),
+            });
+        }
+        let bit_idx = u32::from(e.group_id - 1);
+        if bit_idx < 64 {
+            let bit = 1u64 << bit_idx;
+            if (seen_lo & bit) != 0 {
+                return Err(IcxvError::MalformedTlv {
+                    tag: TLV_TAG_FEATURE_SCHEMA,
+                    reason: format!("duplicate feature group_id {}", e.group_id),
+                });
+            }
+            seen_lo |= bit;
+        } else {
+            let bit = 1u64 << (bit_idx - 64);
+            if (seen_hi & bit) != 0 {
+                return Err(IcxvError::MalformedTlv {
+                    tag: TLV_TAG_FEATURE_SCHEMA,
+                    reason: format!("duplicate feature group_id {}", e.group_id),
+                });
+            }
+            seen_hi |= bit;
+        }
+
+        for slot in &mut used[usize::from(e.offset)..end as usize] {
+            if *slot {
+                return Err(IcxvError::MalformedTlv {
+                    tag: TLV_TAG_FEATURE_SCHEMA,
+                    reason: format!(
+                        "feature group {} overlaps another group in [{}..{end})",
+                        e.group_id, e.offset
+                    ),
+                });
+            }
+            *slot = true;
+        }
+    }
+
+    if seen_lo != feature_mask_lo || seen_hi != feature_mask_hi {
+        return Err(IcxvError::MalformedTlv {
+            tag: TLV_TAG_FEATURE_SCHEMA,
+            reason: format!(
+                "FEATURE_SCHEMA group mask ({seen_lo:#018x}, {seen_hi:#018x}) does not match header feature_mask ({feature_mask_lo:#018x}, {feature_mask_hi:#018x})"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn parse_feature_schema_tlv(
+    payload: &[u8],
+    feature_dim: u16,
+    feature_mask_lo: u64,
+    feature_mask_hi: u64,
+) -> Result<FeatureSchema, IcxvError> {
     if payload.len() < 4 {
         return Err(IcxvError::MalformedTlv {
             tag: TLV_TAG_FEATURE_SCHEMA,
@@ -1397,15 +1653,6 @@ fn parse_feature_schema_tlv(payload: &[u8], feature_dim: u16) -> Result<FeatureS
         let offset = read_u16_le(payload, base + 2);
         let dim = read_u16_le(payload, base + 4);
         let flags = read_u16_le(payload, base + 6);
-        if u32::from(offset) + u32::from(dim) > u32::from(feature_dim) {
-            return Err(IcxvError::MalformedTlv {
-                tag: TLV_TAG_FEATURE_SCHEMA,
-                reason: format!(
-                    "group {group_id} range [{offset}..{}) exceeds feature_dim {feature_dim}",
-                    u32::from(offset) + u32::from(dim)
-                ),
-            });
-        }
         entries.push(FeatureGroupEntry {
             group_id,
             offset,
@@ -1413,10 +1660,12 @@ fn parse_feature_schema_tlv(payload: &[u8], feature_dim: u16) -> Result<FeatureS
             flags,
         });
     }
-    Ok(FeatureSchema {
+    let schema = FeatureSchema {
         schema_ver,
         entries,
-    })
+    };
+    validate_feature_schema(&schema, feature_dim, feature_mask_lo, feature_mask_hi)?;
+    Ok(schema)
 }
 
 fn encode_head_spec_tlv(spec: &HeadSpec) -> Vec<u8> {
@@ -1427,12 +1676,98 @@ fn encode_head_spec_tlv(spec: &HeadSpec) -> Vec<u8> {
         buf.extend_from_slice(&e.head_kind.to_u16().to_le_bytes());
         buf.extend_from_slice(&e.offset.to_le_bytes());
         buf.extend_from_slice(&e.dim.to_le_bytes());
-        buf.push(e.transform as u8);
+        buf.push(e.transform.to_u8());
         buf.push(e.flags);
         buf.extend_from_slice(&e.range_min.to_le_bytes());
         buf.extend_from_slice(&e.range_max.to_le_bytes());
     }
     buf
+}
+
+fn validate_head_spec(spec: &HeadSpec, num_value_logits: u16) -> Result<(), IcxvError> {
+    let mut used = vec![false; usize::from(num_value_logits)];
+    for (i, e) in spec.entries.iter().enumerate() {
+        let kind_raw = e.head_kind.to_u16();
+        let is_unknown_kind = matches!(e.head_kind, HeadKind::Unknown(_));
+        if is_unknown_kind && (e.flags & 1) != 0 {
+            return Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_HEAD_SPEC,
+                reason: format!("unknown REQUIRED head_kind {kind_raw} at entry {i}"),
+            });
+        }
+        if spec.entries[..i]
+            .iter()
+            .any(|prev| prev.head_kind == e.head_kind)
+        {
+            return Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_HEAD_SPEC,
+                reason: format!("duplicate head_kind {kind_raw} at entry {i}"),
+            });
+        }
+
+        let end = u32::from(e.offset) + u32::from(e.dim);
+        if e.dim == 0 || end > u32::from(num_value_logits) {
+            return Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_HEAD_SPEC,
+                reason: format!(
+                    "head {i} range [{}..{end}) invalid for num_value_logits {num_value_logits}",
+                    e.offset
+                ),
+            });
+        }
+        for slot in &mut used[usize::from(e.offset)..end as usize] {
+            if *slot {
+                return Err(IcxvError::MalformedTlv {
+                    tag: TLV_TAG_HEAD_SPEC,
+                    reason: format!(
+                        "head {i} logit range [{}..{end}) overlaps another head",
+                        e.offset
+                    ),
+                });
+            }
+            *slot = true;
+        }
+
+        if !e.range_min.is_finite() || !e.range_max.is_finite() {
+            return Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_HEAD_SPEC,
+                reason: format!("head {i} has non-finite range"),
+            });
+        }
+
+        if !is_unknown_kind {
+            match e.transform {
+                HeadTransform::Unknown(v) => {
+                    return Err(IcxvError::MalformedTlv {
+                        tag: TLV_TAG_HEAD_SPEC,
+                        reason: format!("unsupported head transform {v} for known head {i}"),
+                    });
+                }
+                HeadTransform::Identity | HeadTransform::Sigmoid => {
+                    if e.dim != 1 {
+                        return Err(IcxvError::MalformedTlv {
+                            tag: TLV_TAG_HEAD_SPEC,
+                            reason: format!(
+                                "scalar transform {:?} at head {i} requires dim == 1, got {}",
+                                e.transform, e.dim
+                            ),
+                        });
+                    }
+                }
+                HeadTransform::HLGaussUniform => {
+                    if e.dim < 2 || e.range_max <= e.range_min {
+                        return Err(IcxvError::MalformedTlv {
+                            tag: TLV_TAG_HEAD_SPEC,
+                            reason: format!(
+                                "HLGaussUniform head {i} requires dim>=2 and range_max>range_min"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_head_spec_tlv(payload: &[u8], num_value_logits: u16) -> Result<HeadSpec, IcxvError> {
@@ -1464,39 +1799,11 @@ fn parse_head_spec_tlv(payload: &[u8], num_value_logits: u16) -> Result<HeadSpec
         let head_kind = HeadKind::from_u16(kind_raw);
         let offset = read_u16_le(payload, base + 2);
         let dim = read_u16_le(payload, base + 4);
-        let transform = HeadTransform::from_u8(payload[base + 6])?;
+        let transform = HeadTransform::from_u8_lossy(payload[base + 6]);
         let flags = payload[base + 7];
         let range_min = read_f32_le(payload, base + 8);
         let range_max = read_f32_le(payload, base + 12);
 
-        if matches!(head_kind, HeadKind::Unknown(_)) && (flags & 1) != 0 {
-            return Err(IcxvError::MalformedTlv {
-                tag: TLV_TAG_HEAD_SPEC,
-                reason: format!("unknown REQUIRED head_kind {kind_raw} at entry {i}"),
-            });
-        }
-
-        if dim == 0 || u32::from(offset) + u32::from(dim) > u32::from(num_value_logits) {
-            return Err(IcxvError::MalformedTlv {
-                tag: TLV_TAG_HEAD_SPEC,
-                reason: format!(
-                    "head {i} range [{offset}..{}) invalid for num_value_logits {num_value_logits}",
-                    u32::from(offset) + u32::from(dim)
-                ),
-            });
-        }
-        if !range_min.is_finite() || !range_max.is_finite() {
-            return Err(IcxvError::MalformedTlv {
-                tag: TLV_TAG_HEAD_SPEC,
-                reason: format!("head {i} has non-finite range"),
-            });
-        }
-        if transform == HeadTransform::HLGaussUniform && (dim < 2 || range_max <= range_min) {
-            return Err(IcxvError::MalformedTlv {
-                tag: TLV_TAG_HEAD_SPEC,
-                reason: format!("HLGaussUniform head {i} requires dim>=2 and range_max>range_min"),
-            });
-        }
         entries.push(HeadSpecEntry {
             head_kind,
             offset,
@@ -1507,7 +1814,9 @@ fn parse_head_spec_tlv(payload: &[u8], num_value_logits: u16) -> Result<HeadSpec
             range_max,
         });
     }
-    Ok(HeadSpec { entries })
+    let spec = HeadSpec { entries };
+    validate_head_spec(&spec, num_value_logits)?;
+    Ok(spec)
 }
 
 fn encode_film_spec_tlv(spec: &FilmSpec) -> Vec<u8> {
@@ -1538,6 +1847,12 @@ fn parse_film_spec_tlv(payload: &[u8], feature_dim: u16) -> Result<FilmSpec, Icx
         return Err(IcxvError::MalformedTlv {
             tag: TLV_TAG_FILM_SPEC,
             reason: "cond_dim and film_hidden must be > 0".to_string(),
+        });
+    }
+    if usize::from(film_hidden) > ICXV_MAX_FILM_HIDDEN {
+        return Err(IcxvError::MalformedTlv {
+            tag: TLV_TAG_FILM_SPEC,
+            reason: format!("film_hidden {film_hidden} exceeds max {ICXV_MAX_FILM_HIDDEN}"),
         });
     }
     if !scale_bound.is_finite() || scale_bound <= 0.0 {
@@ -1585,20 +1900,28 @@ impl<'a> TensorReader<'a> {
     }
 
     fn read_matrix(&mut self, out_dim: usize, in_dim: usize) -> Result<Vec<f32>, IcxvError> {
-        let count = out_dim * in_dim;
+        let count = out_dim
+            .checked_mul(in_dim)
+            .ok_or_else(|| IcxvError::InvalidWeights("matrix element count overflow".into()))?;
         let elem_bytes = self
             .dtype
             .elem_bytes()
             .ok_or(IcxvError::UnsupportedWeightDtype(self.dtype as u8))?;
-        let byte_len = count * elem_bytes;
-        if self.pos + byte_len > self.buf.len() {
+        let byte_len = count
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| IcxvError::InvalidWeights("matrix byte length overflow".into()))?;
+        let next_pos = self
+            .pos
+            .checked_add(byte_len)
+            .ok_or_else(|| IcxvError::InvalidWeights("tensor cursor overflow".into()))?;
+        if next_pos > self.buf.len() {
             return Err(IcxvError::TensorSizeMismatch {
-                expected: self.pos + byte_len,
+                expected: next_pos,
                 actual: self.buf.len(),
             });
         }
-        let slice = &self.buf[self.pos..self.pos + byte_len];
-        self.pos += byte_len;
+        let slice = &self.buf[self.pos..next_pos];
+        self.pos = next_pos;
         let mut out = vec![0.0f32; count];
         match self.dtype {
             WeightDtype::Fp32 => decode_f32_le_slice(slice, &mut out),
@@ -1611,15 +1934,21 @@ impl<'a> TensorReader<'a> {
     }
 
     fn read_f32_vec(&mut self, count: usize) -> Result<Vec<f32>, IcxvError> {
-        let byte_len = count * 4;
-        if self.pos + byte_len > self.buf.len() {
+        let byte_len = count
+            .checked_mul(4)
+            .ok_or_else(|| IcxvError::InvalidWeights("vector byte length overflow".into()))?;
+        let next_pos = self
+            .pos
+            .checked_add(byte_len)
+            .ok_or_else(|| IcxvError::InvalidWeights("tensor cursor overflow".into()))?;
+        if next_pos > self.buf.len() {
             return Err(IcxvError::TensorSizeMismatch {
-                expected: self.pos + byte_len,
+                expected: next_pos,
                 actual: self.buf.len(),
             });
         }
-        let slice = &self.buf[self.pos..self.pos + byte_len];
-        self.pos += byte_len;
+        let slice = &self.buf[self.pos..next_pos];
+        self.pos = next_pos;
         let mut out = vec![0.0f32; count];
         decode_f32_le_slice(slice, &mut out);
         Ok(out)

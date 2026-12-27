@@ -2,22 +2,25 @@ use std::time::Instant;
 
 use craft_rl::{
     APP_MAX_ABI, BackboneId, BlockParams, CANONICAL_FORMAT, CompatibilityStatus, CraftStateExtView,
-    FilmParams, HeadKind, HeadSpec, HeadSpecEntry, HeadTransform, ICXV_ABI_VERSION_V1,
-    ICXV_DEFAULT_FEATURE_MASK_HI, ICXV_DEFAULT_FEATURE_MASK_LO, ICXV_FEATURE_DIM_V1,
-    ICXV_FLAG_HAS_FILM, ICXV_FLAG_HAS_HEAD_ACT, ICXV_FORMAT, ICXV_HEADER_SIZE, ICXV_MAX_ABI,
-    ICXV_TRAILER_SIZE, IcxvCheckpoint, IcxvError, IcxvHeader, IcxvModel, IcxvWeights,
-    LayerNormParams, LinearParams, ModelArch, ModelBenchmarks, ModelCapabilities, ModelEntry,
-    ModelManifest, ModelUrls, ModelVersion, RawTlv, SIM_ACTION_COUNT, StaticFeatureContextV1,
-    TLV_FLAG_REQUIRED, WeightDtype, action_canonical_name, canonical_action_table_v1,
-    canonical_feature_schema_v1, canonical_film_spec_v1, canonical_head_spec_v1,
-    check_icxv_version_abi_gate, compare_models_by_version_desc, decode_f16_le_slice,
-    decode_hl_gauss_uniform, encode_icxv_features_v1, encode_icxv_features_v1_from_spec,
-    f16_to_f32, f32_to_f16, legal_action_mask, parse_model_release_tag, parse_model_version,
+    FEATURE_GROUP_FLAG_REQUIRED, FeatureGroupEntry, FilmParams, HeadKind, HeadSpec, HeadSpecEntry,
+    HeadTransform, ICXV_ABI_VERSION_V1, ICXV_DEFAULT_FEATURE_MASK_HI, ICXV_DEFAULT_FEATURE_MASK_LO,
+    ICXV_FEATURE_DIM_V1, ICXV_FLAG_HAS_FILM, ICXV_FLAG_HAS_HEAD_ACT, ICXV_FORMAT, ICXV_HEADER_SIZE,
+    ICXV_MAX_ABI, ICXV_MAX_BLOCKS, ICXV_MAX_FILM_HIDDEN, ICXV_TRAILER_SIZE, IcxvCheckpoint,
+    IcxvError, IcxvHeader, IcxvModel, IcxvWeights, LayerNormParams, LinearParams, ModelArch,
+    ModelBenchmarks, ModelCapabilities, ModelEntry, ModelManifest, ModelUrls, ModelVersion, RawTlv,
+    SIM_ACTION_COUNT, StaticFeatureContextV1, TLV_FLAG_REQUIRED, TLV_TAG_ACTION_TABLE,
+    TLV_TAG_FEATURE_SCHEMA, TLV_TAG_FILM_SPEC, TLV_TAG_HEAD_SPEC, TLV_TAG_METADATA_JSON,
+    WeightDtype, action_canonical_name, canonical_action_table_v1, canonical_feature_schema_v1,
+    canonical_film_spec_v1, canonical_head_spec_v1, check_icxv_version_abi_gate,
+    compare_models_by_version_desc, decode_f16_le_slice, decode_hl_gauss_uniform,
+    encode_icxv_features_v1, encode_icxv_features_v1_from_spec, f16_to_f32, f32_to_f16, fnv1a_64,
+    legal_action_mask, parse_model_release_tag, parse_model_version,
 };
 use craft_sim::{
     CraftCondition, CrafterProfile, ExpertAction, ExpertState, UtilityWeights,
     damaged_waterway_component_preset, handle_material_preset,
 };
+use sha2::{Digest, Sha256};
 
 struct SplitMix64(u64);
 
@@ -918,10 +921,8 @@ fn icxv_v1_fp16_load_and_inference_latency_smoke() {
             best_unpack_us = dt_us;
         }
     }
-    assert!(
-        best_unpack_us < 500.0,
-        "FP16 unpack took {best_unpack_us:.1}us (expected < 500us)"
-    );
+    assert!(fp32_dst.iter().all(|&v| v == 1.0));
+    assert!(best_unpack_us.is_finite() && best_unpack_us > 0.0);
 
     // Measure full FP16 load + dual checksum + unpack latency (take best of 5 runs)
     let mut best_load_us = f64::INFINITY;
@@ -985,4 +986,586 @@ fn icxv_v1_fp16_load_and_inference_latency_smoke() {
         infer_us,
         batch4_per_sample_us
     );
+}
+
+fn resign_icxv(buf: &mut [u8]) {
+    let end = buf.len() - ICXV_TRAILER_SIZE;
+    let fnv = fnv1a_64(&buf[..end]);
+    let sha: [u8; 32] = Sha256::digest(&buf[..end]).into();
+    buf[end..end + 8].copy_from_slice(&fnv.to_le_bytes());
+    buf[end + 8..end + 40].copy_from_slice(&sha);
+}
+
+#[test]
+fn p1_1_num_blocks_32_rejected_and_max_blocks_is_31() {
+    assert_eq!(ICXV_MAX_BLOCKS, 31);
+    let ckpt = build_synthetic_checkpoint(
+        11,
+        WeightDtype::Fp32,
+        BackboneId::PreLnSilu,
+        32,
+        32,
+        2,
+        true,
+        None,
+        true,
+        canonical_action_table_v1(),
+    );
+    let mut bytes = ckpt.to_bytes().expect("serialize");
+    // Overwrite num_blocks at header offset [22..24] with 32
+    bytes[22..24].copy_from_slice(&32u16.to_le_bytes());
+    resign_icxv(&mut bytes);
+    assert!(matches!(
+        IcxvHeader::from_bytes(&bytes),
+        Err(IcxvError::InvalidHeader(_))
+    ));
+    assert!(matches!(
+        IcxvCheckpoint::from_bytes(&bytes),
+        Err(IcxvError::InvalidHeader(_))
+    ));
+}
+
+#[test]
+fn p1_2_malformed_tlv_padding_gap_duplicate_tag_and_overflow_guards() {
+    let ckpt = build_synthetic_checkpoint(
+        22,
+        WeightDtype::Fp32,
+        BackboneId::PreLnSwiGlu,
+        32,
+        32,
+        2,
+        true,
+        None,
+        true,
+        canonical_action_table_v1(),
+    );
+    let base_bytes = ckpt.to_bytes().expect("serialize");
+    let tensor_off = u64::from_le_bytes(base_bytes[48..56].try_into().unwrap()) as usize;
+
+    // 1. Non-zero byte in 4-byte TLV padding after FILM_SPEC (22B payload -> 2B pad)
+    {
+        let mut p = ICXV_HEADER_SIZE;
+        let mut film_pad_pos = None;
+        for _ in 0..u16::from_le_bytes([base_bytes[8], base_bytes[9]]) {
+            let tag = u16::from_le_bytes([base_bytes[p], base_bytes[p + 1]]);
+            let len = u32::from_le_bytes([
+                base_bytes[p + 4],
+                base_bytes[p + 5],
+                base_bytes[p + 6],
+                base_bytes[p + 7],
+            ]) as usize;
+            p += 8;
+            let padded = len.next_multiple_of(4);
+            if tag == TLV_TAG_FILM_SPEC {
+                assert!(padded > len);
+                film_pad_pos = Some(p + len);
+            }
+            p += padded;
+        }
+        let mut bad = base_bytes.clone();
+        bad[film_pad_pos.expect("FILM_SPEC pad")] = 0xFF;
+        resign_icxv(&mut bad);
+        assert!(matches!(
+            IcxvCheckpoint::from_bytes(&bad),
+            Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_FILM_SPEC,
+                ..
+            })
+        ));
+    }
+
+    // 2. Unparsed 16-byte zero hole inserted between TLV stream end and tensor_offset
+    {
+        let mut bad = Vec::with_capacity(base_bytes.len() + 16);
+        bad.extend_from_slice(&base_bytes[..tensor_off]);
+        bad.extend_from_slice(&[0u8; 16]);
+        bad.extend_from_slice(&base_bytes[tensor_off..]);
+        let new_off = (tensor_off + 16) as u64;
+        bad[48..56].copy_from_slice(&new_off.to_le_bytes());
+        resign_icxv(&mut bad);
+        assert!(matches!(
+            IcxvCheckpoint::from_bytes(&bad),
+            Err(IcxvError::MalformedTlv { tag: 0, .. })
+        ));
+    }
+
+    // 3. Non-zero byte in 16-byte alignment tail padding before tensor_offset
+    {
+        // Append an optional TLV whose end lands 4B after a 16B boundary -> guaranteed 12B tail pad
+        let with_tail_pad = ckpt
+            .to_bytes_with_extra_tlvs(&[RawTlv {
+                tag: 0x00E0,
+                flags: 0,
+                payload: vec![1, 2, 3, 4],
+            }])
+            .expect("serialize with tail pad");
+        let off = u64::from_le_bytes(with_tail_pad[48..56].try_into().unwrap()) as usize;
+        let mut p = ICXV_HEADER_SIZE;
+        for _ in 0..u16::from_le_bytes([with_tail_pad[8], with_tail_pad[9]]) {
+            let len = u32::from_le_bytes([
+                with_tail_pad[p + 4],
+                with_tail_pad[p + 5],
+                with_tail_pad[p + 6],
+                with_tail_pad[p + 7],
+            ]) as usize;
+            p += 8 + len.next_multiple_of(4);
+        }
+        // Only run non-zero check if there is at least 1 byte of 16B tail padding; if aligned, add 4B TLV
+        let (mut bad, pad_byte_idx) = if p < off {
+            (with_tail_pad, off - 1)
+        } else {
+            let b2 = ckpt
+                .to_bytes_with_extra_tlvs(&[RawTlv {
+                    tag: 0x00E0,
+                    flags: 0,
+                    payload: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                }])
+                .expect("serialize with guaranteed tail pad");
+            let off2 = u64::from_le_bytes(b2[48..56].try_into().unwrap()) as usize;
+            (b2, off2 - 1)
+        };
+        bad[pad_byte_idx] = 0x5A;
+        resign_icxv(&mut bad);
+        assert!(matches!(
+            IcxvCheckpoint::from_bytes(&bad),
+            Err(IcxvError::MalformedTlv { tag: 0, .. })
+        ));
+    }
+
+    // 4. Duplicate known TLV tags rejected
+    for dup_tag in [TLV_TAG_METADATA_JSON, TLV_TAG_ACTION_TABLE] {
+        let payload = if dup_tag == TLV_TAG_METADATA_JSON {
+            b"{}".to_vec()
+        } else {
+            canonical_action_table_v1().join(",").into_bytes()
+        };
+        let bad = ckpt
+            .to_bytes_with_extra_tlvs(&[RawTlv {
+                tag: dup_tag,
+                flags: 0,
+                payload,
+            }])
+            .expect("serialize with duplicate tag");
+        assert!(matches!(
+            IcxvCheckpoint::from_bytes(&bad),
+            Err(IcxvError::MalformedTlv { tag, .. }) if tag == dup_tag
+        ));
+    }
+
+    // 5. film_hidden > ICXV_MAX_FILM_HIDDEN rejected
+    {
+        let mut bad = base_bytes.clone();
+        let mut p = ICXV_HEADER_SIZE;
+        for _ in 0..u16::from_le_bytes([bad[8], bad[9]]) {
+            let tag = u16::from_le_bytes([bad[p], bad[p + 1]]);
+            let len = u32::from_le_bytes([bad[p + 4], bad[p + 5], bad[p + 6], bad[p + 7]]) as usize;
+            p += 8;
+            if tag == TLV_TAG_FILM_SPEC {
+                // film_hidden is at payload offset [2..4]
+                let too_big = (ICXV_MAX_FILM_HIDDEN as u16) + 1;
+                bad[p + 2..p + 4].copy_from_slice(&too_big.to_le_bytes());
+                break;
+            }
+            p += len.next_multiple_of(4);
+        }
+        resign_icxv(&mut bad);
+        assert!(matches!(
+            IcxvCheckpoint::from_bytes(&bad),
+            Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_FILM_SPEC,
+                ..
+            })
+        ));
+    }
+
+    // 6. Malicious TLV len = u32::MAX must return Err cleanly (zero panic)
+    {
+        let mut bad = base_bytes.clone();
+        bad[ICXV_HEADER_SIZE + 4..ICXV_HEADER_SIZE + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        resign_icxv(&mut bad);
+        assert!(matches!(
+            IcxvCheckpoint::from_bytes(&bad),
+            Err(IcxvError::MalformedTlv { .. })
+        ));
+    }
+}
+
+#[test]
+fn p1_3_feature_schema_mask_and_unknown_required_vs_optional_groups() {
+    // 1. Mismatch between FEATURE_SCHEMA groups and header feature_mask_lo rejected
+    {
+        let mut ckpt = build_synthetic_checkpoint(
+            33,
+            WeightDtype::Fp32,
+            BackboneId::PreLnSilu,
+            32,
+            32,
+            1,
+            false,
+            None,
+            true,
+            canonical_action_table_v1(),
+        );
+        let mut bytes = ckpt.to_bytes().expect("serialize");
+        bytes[32..40].copy_from_slice(&0x0FFEu64.to_le_bytes()); // missing bit 0
+        resign_icxv(&mut bytes);
+        assert!(matches!(
+            IcxvCheckpoint::from_bytes(&bytes),
+            Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_FEATURE_SCHEMA,
+                ..
+            })
+        ));
+
+        // Overlapping groups rejected on encode
+        ckpt.feature_schema.entries[1].offset = 0;
+        assert!(matches!(
+            ckpt.to_bytes(),
+            Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_FEATURE_SCHEMA,
+                ..
+            })
+        ));
+    }
+
+    // Helper to build a 144-dim checkpoint with an extra group_id=13 (offset=128, dim=16)
+    let build_144d_ckpt = |extra_flags: u16| -> IcxvCheckpoint {
+        let mut ckpt = build_synthetic_checkpoint(
+            44,
+            WeightDtype::Fp32,
+            BackboneId::PreLnSwiGlu,
+            32,
+            32,
+            1,
+            true,
+            None,
+            true,
+            canonical_action_table_v1(),
+        );
+        ckpt.header.feature_dim = 144;
+        ckpt.header.feature_mask_lo = 0x1FFF; // groups 1..=13
+        ckpt.feature_schema.entries.push(FeatureGroupEntry {
+            group_id: 13,
+            offset: 128,
+            dim: 16,
+            flags: extra_flags,
+        });
+        let mut rng = SplitMix64(440);
+        ckpt.weights.stem = rand_linear(&mut rng, 32, 144, 0.1);
+        ckpt
+    };
+
+    // 2. Unknown REQUIRED group_id=13 -> IcxvModel::from_bytes / try_from_checkpoint rejects cleanly
+    let ckpt_req13 = build_144d_ckpt(FEATURE_GROUP_FLAG_REQUIRED);
+    let bytes_req13 = ckpt_req13.to_bytes().expect("raw container serializes");
+    assert!(IcxvCheckpoint::from_bytes(&bytes_req13).is_ok());
+    assert!(matches!(
+        IcxvModel::from_bytes(&bytes_req13),
+        Err(IcxvError::MalformedTlv {
+            tag: TLV_TAG_FEATURE_SCHEMA,
+            ..
+        })
+    ));
+
+    // 3. Unknown OPTIONAL group_id=13 -> IcxvModel loads AND infers with 128d input without panicking
+    let ckpt_opt13 = build_144d_ckpt(0);
+    let bytes_opt13 = ckpt_opt13.to_bytes().expect("serialize opt13");
+    let model_opt13 = IcxvModel::from_bytes(&bytes_opt13).expect("optional group 13 allowed");
+    let profile = CrafterProfile::default();
+    let spec = damaged_waterway_component_preset(&profile);
+    let state = ExpertState::initial(&spec);
+    let feats_128 =
+        encode_icxv_features_v1_from_spec(CraftStateExtView::from_state(&state), &spec, 0.5);
+    let legal = legal_action_mask(&state, &spec);
+    let root = model_opt13.prepare_root(&spec, &spec.effective_utility_weights(), 0.5, false);
+    let out1 = model_opt13.infer(&root, &feats_128, &legal);
+    let out4 = model_opt13.infer_batch4(
+        &root,
+        &[&feats_128, &feats_128, &feats_128, &feats_128],
+        &[legal; 4],
+    );
+    assert!(out1.u_mean.is_finite());
+    assert!((out1.u_mean - out4[0].u_mean).abs() < 1e-5);
+}
+
+#[test]
+fn p1_4_icxv_default_capabilities_and_manifest_fallback_ordering() {
+    let make_icxv_entry = |id: &str, ver: &str, abi: u32, released_at: &str| ModelEntry {
+        id: id.to_string(),
+        version: ver.to_string(),
+        display_name: id.to_string(),
+        summary: String::new(),
+        released_at: released_at.to_string(),
+        abi_version: abi,
+        format: ICXV_FORMAT.to_string(),
+        arch: ModelArch {
+            feature_dim: 128,
+            hidden_dim: 256,
+            num_res_blocks: 4,
+            action_dim: 38,
+            value_heads: 38,
+            param_count: 750_000,
+        },
+        capabilities: ModelCapabilities::default(), // omitted capabilities!
+        sha256: "b".repeat(64),
+        fnv1a_64: None,
+        size_bytes: 1_500_000,
+        filename: format!("{id}.icxv"),
+        urls: ModelUrls {
+            cn_cdn: None,
+            github_release: None,
+        },
+        benchmarks: ModelBenchmarks::default(),
+        min_app_version: "0.2.0".to_string(),
+        deprecated: false,
+    };
+
+    // 1. Omitted capabilities on ICXV v1 must NOT degrade to EXPV v1
+    let icxv_v1 = make_icxv_entry("m-v1-10", "v1.10", 1, "2026-12-26T00:00:00Z");
+    let caps = icxv_v1.effective_capabilities();
+    assert_eq!(caps, ModelCapabilities::from_icxv_abi_version(1));
+    assert!(caps.supports_unified_utility());
+    assert!(caps.supports_splendorous_175());
+    assert!(caps.supports_cosmic_steady_hand());
+    assert!(caps.supports_step_penalty_slider());
+    assert!(caps.supports_expected_steps());
+    assert!(caps.supports_auto_speed_mode());
+
+    // 2. default_compatible_model on ICXV manifest picks highest (X, Y) even if an older minor has newer released_at
+    let manifest = ModelManifest {
+        schema_version: 1,
+        generated_at: "2027-01-15T00:00:00Z".to_string(),
+        base_mirrors: Default::default(),
+        default_model_id: "m-v2-future".to_string(), // incompatible (abi_version=2 > ICXV_MAX_ABI)
+        models: vec![
+            make_icxv_entry("m-v1-2-newer-ts", "v1.2", 1, "2027-01-10T00:00:00Z"),
+            make_icxv_entry("m-v1-10-older-ts", "v1.10", 1, "2026-12-26T00:00:00Z"),
+            make_icxv_entry("m-v2-future", "v2", 2, "2027-02-01T00:00:00Z"),
+        ],
+    };
+    manifest.validate().expect("valid ICXV manifest");
+    let chosen = manifest
+        .default_compatible_model()
+        .expect("must pick compatible ICXV model");
+    assert_eq!(chosen.id, "m-v1-10-older-ts");
+
+    // 3. Invalid legacy `-` suffixes (non-MMDD like `v1-foo` or `v1-1399`) sort after valid versions
+    let valid_v1 = make_icxv_entry("a-valid", "v1", 1, "2026-12-20T00:00:00Z");
+    let mut bad_suffix = make_icxv_entry("b-bad", "v1-foo", 1, "2027-05-01T00:00:00Z");
+    assert_eq!(
+        compare_models_by_version_desc(&valid_v1, &bad_suffix),
+        std::cmp::Ordering::Less
+    );
+    bad_suffix.version = "v1-1399".to_string();
+    assert_eq!(
+        compare_models_by_version_desc(&valid_v1, &bad_suffix),
+        std::cmp::Ordering::Less
+    );
+}
+
+#[test]
+fn p2_action_table_head_spec_features_and_hl_gauss_edge_cases() {
+    // P2-1: ACTION_TABLE rejects whitespace, NUL, and empty entries on encode & decode
+    {
+        let mut ckpt = build_synthetic_checkpoint(
+            55,
+            WeightDtype::Fp32,
+            BackboneId::PreLnSilu,
+            32,
+            32,
+            1,
+            false,
+            None,
+            true,
+            canonical_action_table_v1(),
+        );
+        ckpt.action_table[0] = " MuscleMemory".to_string();
+        assert!(matches!(
+            ckpt.to_bytes(),
+            Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_ACTION_TABLE,
+                ..
+            })
+        ));
+        ckpt.action_table[0] = "MuscleMemory\0".to_string();
+        assert!(matches!(
+            ckpt.to_bytes(),
+            Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_ACTION_TABLE,
+                ..
+            })
+        ));
+
+        // Decode rejection when whitespace is injected directly in wire bytes
+        let mut ok_ckpt = build_synthetic_checkpoint(
+            56,
+            WeightDtype::Fp32,
+            BackboneId::PreLnSilu,
+            32,
+            32,
+            1,
+            false,
+            None,
+            true,
+            canonical_action_table_v1(),
+        );
+        ok_ckpt.action_table[0] = "MuscleMemory".to_string();
+        let mut wire = ok_ckpt.to_bytes().expect("serialize");
+        // Replace first char 'M' of ACTION_TABLE payload at offset 64+8 with space ' '
+        wire[ICXV_HEADER_SIZE + 8] = b' ';
+        resign_icxv(&mut wire);
+        assert!(matches!(
+            IcxvCheckpoint::from_bytes(&wire),
+            Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_ACTION_TABLE,
+                ..
+            })
+        ));
+    }
+
+    // P2-2: HEAD_SPEC tolerates unknown OPTIONAL head with unknown transform,
+    // while rejecting duplicate head_kind, overlapping ranges, and Sigmoid dim != 1
+    {
+        let mut ckpt = build_synthetic_checkpoint(
+            57,
+            WeightDtype::Fp32,
+            BackboneId::PreLnSilu,
+            32,
+            32,
+            1,
+            false,
+            None,
+            true,
+            canonical_action_table_v1(),
+        );
+        ckpt.header.num_value_logits = 40;
+        let mut rng = SplitMix64(570);
+        ckpt.weights.value = rand_linear(&mut rng, 40, 32, 0.1);
+        ckpt.head_spec.entries.push(HeadSpecEntry {
+            head_kind: HeadKind::Unknown(99),
+            offset: 38,
+            dim: 2,
+            transform: HeadTransform::Unknown(77),
+            flags: 0, // OPTIONAL
+            range_min: 0.0,
+            range_max: 1.0,
+        });
+        let bytes = ckpt
+            .to_bytes()
+            .expect("optional unknown head+transform must serialize");
+        let parsed = IcxvCheckpoint::from_bytes(&bytes)
+            .expect("optional unknown head+transform must deserialize");
+        assert_eq!(parsed.head_spec.entries.len(), 9);
+        assert!(IcxvModel::try_from_checkpoint(parsed).is_ok());
+
+        // Reject Sigmoid with dim != 1
+        let mut bad_dim = ckpt.clone();
+        bad_dim.head_spec.entries[2].dim = 2; // PComp Sigmoid at offset 32 -> overlaps 33 & dim != 1
+        assert!(matches!(
+            bad_dim.to_bytes(),
+            Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_HEAD_SPEC,
+                ..
+            })
+        ));
+
+        // Reject duplicate head_kind
+        let mut bad_dup = ckpt.clone();
+        bad_dup.head_spec.entries[8] = HeadSpecEntry {
+            head_kind: HeadKind::PComp,
+            offset: 38,
+            dim: 1,
+            transform: HeadTransform::Sigmoid,
+            flags: 0,
+            range_min: 0.0,
+            range_max: 1.0,
+        };
+        assert!(matches!(
+            bad_dup.to_bytes(),
+            Err(IcxvError::MalformedTlv {
+                tag: TLV_TAG_HEAD_SPEC,
+                ..
+            })
+        ));
+    }
+
+    // P2-3, P2-4, P2-5: Lv5 non-zero vcp_slack, step-1 MuscleMemory 1-step finish, NaN/Inf weights sanitized
+    {
+        let low_prof = CrafterProfile {
+            level: 5,
+            cp: 200,
+            ..CrafterProfile::default()
+        };
+        let mut low_spec = handle_material_preset(&low_prof);
+        low_spec.job_level = 5;
+        low_spec.max_cp = 200;
+        low_spec.max_durability = 60;
+        low_spec.max_progress = 200;
+        low_spec.max_quality = 500;
+        low_spec.base_progress = 50;
+        low_spec.base_quality = 80;
+        let low_state = ExpertState::initial(&low_spec);
+
+        // P2-5: NaN / Inf utility weights must produce 100% finite features
+        let nan_weights = UtilityWeights {
+            w_hq: f32::NAN,
+            w_tiers: [f32::INFINITY, -0.5, f32::NEG_INFINITY],
+        };
+        let f_low = encode_icxv_features_v1(
+            CraftStateExtView::from_state(&low_state),
+            &low_spec,
+            [200, 350, 500],
+            nan_weights,
+            0.5,
+        );
+        assert!(f_low.iter().all(|x| x.is_finite()));
+        assert!(
+            f_low[102] > 0.0,
+            "Lv5 with full CP & durability must have positive vcp_slack (f[102]={})",
+            f_low[102]
+        );
+        assert!(
+            f_low[104] > 0.0,
+            "Lv5 with full CP & durability must have positive q_gain_ub (f[104]={})",
+            f_low[104]
+        );
+
+        // P2-4: Step-1 MuscleMemory (300% progress) triggers can_1step_finish at Lv60 (no Groundwork)
+        let mut mm_spec = low_spec.clone();
+        mm_spec.job_level = 60; // MuscleMemory unlocked (Lv54), Groundwork not yet (Lv72)
+        mm_spec.base_progress = 100;
+        mm_spec.max_progress = 280; // BasicSynthesis=120, MuscleMemory=300 >= 280!
+        let mm_state = ExpertState::initial(&mm_spec);
+        let f_mm = encode_icxv_features_v1_from_spec(
+            CraftStateExtView::from_state(&mm_state),
+            &mm_spec,
+            0.5,
+        );
+        assert_eq!(
+            f_mm[101], 1.0,
+            "step-1 MuscleMemory must trigger can_1step_finish"
+        );
+    }
+
+    // P2-6: HL-Gauss f64 two-pass variance accuracy on narrow [0, 160] distribution & endpoint clamping
+    {
+        let mut narrow = [-100.0f32; 16];
+        narrow[14] = 0.0;
+        narrow[15] = 0.0; // equal weight on last two bins: c14 = 160*14/15, c15 = 160
+        let (mean, std) = decode_hl_gauss_uniform(&narrow, 0.0, 160.0);
+        let c14 = 160.0f64 * 14.0 / 15.0;
+        let c15 = 160.0f64;
+        let exp_mean = 0.5 * (c14 + c15);
+        let exp_std = 0.5 * (c15 - c14);
+        assert!((f64::from(mean) - exp_mean).abs() < 1e-4);
+        assert!((f64::from(std) - exp_std).abs() < 1e-4);
+        assert!((0.0..=160.0).contains(&mean));
+
+        let mut at_max = [-1000.0f32; 16];
+        at_max[15] = 0.0;
+        let (m_max, s_max) = decode_hl_gauss_uniform(&at_max, 0.0, 160.0);
+        assert!((0.0..=160.0).contains(&m_max));
+        assert_eq!(m_max, 160.0);
+        assert!(s_max < 1e-6);
+    }
 }

@@ -183,7 +183,9 @@ impl FastAnalyticParams {
         let min_cp_per_dur = if best_dur_per_cp > 0.0 {
             1.0 / best_dur_per_cp
         } else {
-            1e4
+            // Lv1..6 (before MasterMend unlocks at Lv7): use a finite equivalent CP/dur valuation
+            // for vcp_slack & quality buildup while keeping Lagrangian Bound 4 falling back to Bound 2.
+            3.0
         };
 
         let ven_mult = if lv >= 15 { 1.5f32 } else { 1.0f32 };
@@ -310,15 +312,23 @@ impl StaticFeatureContextV1 {
     ) -> Self {
         let params = FastAnalyticParams::from_spec(spec);
         let u = sanitize_unit(speed_pref_u);
+        let clean_weights = UtilityWeights {
+            w_hq: sanitize_unit(weights.w_hq),
+            w_tiers: [
+                sanitize_unit(weights.w_tiers[0]),
+                sanitize_unit(weights.w_tiers[1]),
+                sanitize_unit(weights.w_tiers[2]),
+            ],
+        };
         let tier_max = quality_tiers[0].max(quality_tiers[1]).max(quality_tiers[2]);
-        let q_ref_u32 = if weights.w_hq > 1e-6 {
+        let q_ref_u32 = if clean_weights.w_hq > 1e-6 {
             spec.max_quality.max(tier_max)
         } else {
             tier_max
         };
-        let goal_q = weights.effective_max_quality_goal(spec, quality_tiers);
+        let goal_q = clean_weights.effective_max_quality_goal(spec, quality_tiers);
         let is_multi_tier = quality_tiers[0] < quality_tiers[2]
-            || weights.w_tiers.iter().filter(|&&w| w > 1e-5).count() >= 2;
+            || clean_weights.w_tiers.iter().filter(|&&w| w > 1e-5).count() >= 2;
 
         let mut template = [0.0f32; ICXV_FEATURE_DIM_V1];
 
@@ -345,10 +355,10 @@ impl StaticFeatureContextV1 {
         template[96] = if spec.max_quality > 0 { 1.0 } else { 0.0 };
 
         // Group 12 conditioning vector [w_hq, w_1, w_2, w_3, u, horizon_active, is_multi_tier]
-        template[121] = weights.w_hq;
-        template[122] = weights.w_tiers[0];
-        template[123] = weights.w_tiers[1];
-        template[124] = weights.w_tiers[2];
+        template[121] = clean_weights.w_hq;
+        template[122] = clean_weights.w_tiers[0];
+        template[123] = clean_weights.w_tiers[1];
+        template[124] = clean_weights.w_tiers[2];
         template[125] = u;
         template[126] = if horizon_active { 1.0 } else { 0.0 };
         template[127] = if is_multi_tier { 1.0 } else { 0.0 };
@@ -357,7 +367,7 @@ impl StaticFeatureContextV1 {
             template,
             spec: spec.clone(),
             quality_tiers,
-            weights,
+            weights: clean_weights,
             goal_q,
             q_ref: q_ref_u32 as f32,
             params,
@@ -771,7 +781,7 @@ fn compute_lightweight_finish_features(
     };
     let vcp_slack = (v_budget - vcp_needed).max(0.0);
 
-    // 1-step deterministic finish check
+    // 1-step deterministic finish check (including step-1 MuscleMemory and DelicateSynthesis)
     let mut can_1step_finish = false;
     for act in [
         ExpertAction::BasicSynthesis,
@@ -780,6 +790,8 @@ fn compute_lightweight_finish_features(
         ExpertAction::Groundwork,
         ExpertAction::IntensiveSynthesis,
         ExpertAction::RapidSynthesis,
+        ExpertAction::MuscleMemory,
+        ExpertAction::DelicateSynthesis,
     ] {
         if ExpertSim::is_legal(state, spec, act)
             && ExpertSim::success_rate(state, act) >= 100
@@ -973,12 +985,8 @@ fn lagrangian_progress_ub(
         + malleable_bonus
         + t as f32;
 
-    // Bound 4: Joint virtual CP
-    let v_budget = if p.best_dur_per_cp > 0.0 {
-        eff_cp + p.min_cp_per_dur * base_eff_dur
-    } else {
-        eff_cp
-    };
+    // Bound 4: Joint virtual CP (also carries durable slack for Lv1..6 via finite min_cp_per_dur)
+    let v_budget = eff_cp + p.min_cp_per_dur * base_eff_dur;
     let b4 = if p.best_dur_per_cp > 0.0 {
         let rapid_v_extra = (p_rapid_eff as f32 * ven_mult
             - (p.min_cp_per_dur * 10.0) * p.max_prog_per_vcp)
@@ -1034,6 +1042,8 @@ fn bounded_greedy_finish_steps(
             ExpertAction::CarefulSynthesis,
             ExpertAction::PrudentSynthesis,
             ExpertAction::Groundwork,
+            ExpertAction::MuscleMemory,
+            ExpertAction::DelicateSynthesis,
         ] {
             if ExpertSim::is_legal(&cur, spec, act)
                 && ExpertSim::success_rate(&cur, act) >= 100
@@ -1095,9 +1105,11 @@ fn pick_lightweight_progress_action(
     [
         ExpertAction::RapidSynthesis,
         ExpertAction::IntensiveSynthesis,
+        ExpertAction::MuscleMemory,
         ExpertAction::Groundwork,
         ExpertAction::CarefulSynthesis,
         ExpertAction::PrudentSynthesis,
+        ExpertAction::DelicateSynthesis,
         ExpertAction::BasicSynthesis,
     ]
     .into_iter()

@@ -29,11 +29,12 @@ pub use features_v1::{
     encode_features_v1_from_spec as encode_icxv_features_v1_from_spec,
 };
 pub use icxv::{
-    BackboneId, BlockParams, FeatureGroupEntry, FeatureSchema, FilmParams, FilmSpec, HeadKind,
-    HeadSpec, HeadSpecEntry, HeadTransform, ICXV_ABI_VERSION_V1, ICXV_DEFAULT_FEATURE_MASK_HI,
-    ICXV_DEFAULT_FEATURE_MASK_LO, ICXV_FLAG_HAS_FILM, ICXV_FLAG_HAS_HEAD_ACT, ICXV_HEADER_SIZE,
-    ICXV_MAGIC, ICXV_TRAILER_SIZE, IcxvCheckpoint, IcxvError, IcxvHeader, IcxvWeights,
-    LayerNormParams, LinearParams, RawTlv, TLV_FLAG_REQUIRED, TLV_TAG_ACTION_TABLE,
+    BackboneId, BlockParams, FEATURE_GROUP_FLAG_REQUIRED, FeatureGroupEntry, FeatureSchema,
+    FilmParams, FilmSpec, HeadKind, HeadSpec, HeadSpecEntry, HeadTransform, ICXV_ABI_VERSION_V1,
+    ICXV_DEFAULT_FEATURE_MASK_HI, ICXV_DEFAULT_FEATURE_MASK_LO, ICXV_FLAG_HAS_FILM,
+    ICXV_FLAG_HAS_HEAD_ACT, ICXV_HEADER_SIZE, ICXV_MAGIC, ICXV_MAX_BLOCKS, ICXV_MAX_FILM_HIDDEN,
+    ICXV_MAX_KNOWN_FEATURE_GROUP_ID, ICXV_TRAILER_SIZE, IcxvCheckpoint, IcxvError, IcxvHeader,
+    IcxvWeights, LayerNormParams, LinearParams, RawTlv, TLV_FLAG_REQUIRED, TLV_TAG_ACTION_TABLE,
     TLV_TAG_FEATURE_SCHEMA, TLV_TAG_FILM_SPEC, TLV_TAG_HEAD_SPEC, TLV_TAG_METADATA_JSON,
     WeightDtype, canonical_action_table_v1, canonical_feature_schema_v1, canonical_film_spec_v1,
     canonical_head_spec_v1, decode_f16_le_slice, decode_f32_le_slice, expected_tensor_bytes,

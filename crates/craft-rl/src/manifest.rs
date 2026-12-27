@@ -161,6 +161,22 @@ impl ModelCapabilities {
         Self { inner: caps }
     }
 
+    /// Derive baseline capabilities purely from an `ICXV` header `abi_version` (for local `.icxv` imports
+    /// or manifest entries that omit explicit `capabilities`).
+    pub fn from_icxv_abi_version(abi_version: u32) -> Self {
+        let mut caps = BTreeSet::new();
+        if abi_version >= 1 {
+            caps.insert(ModelCapability::ExpertPuct);
+            caps.insert(ModelCapability::UnifiedUtility);
+            caps.insert(ModelCapability::Splendorous175);
+            caps.insert(ModelCapability::CosmicSteadyHand);
+            caps.insert(ModelCapability::StepPenaltySlider);
+            caps.insert(ModelCapability::ExpectedSteps);
+            caps.insert(ModelCapability::AutoSpeedMode);
+        }
+        Self { inner: caps }
+    }
+
     pub fn contains(&self, cap: &ModelCapability) -> bool {
         self.inner.contains(cap)
     }
@@ -351,10 +367,12 @@ impl ModelEntry {
         }
     }
 
-    /// Return effective capabilities combining manifest declarations with ABI baseline (for compatible entries).
+    /// Return effective capabilities combining manifest declarations with format-appropriate ABI baseline.
     pub fn effective_capabilities(&self) -> ModelCapabilities {
         if self.capabilities.iter().next().is_some() {
             self.capabilities.clone()
+        } else if self.format == ICXV_FORMAT {
+            ModelCapabilities::from_icxv_abi_version(self.abi_version)
         } else {
             ModelCapabilities::from_abi_version(self.abi_version)
         }
@@ -467,7 +485,15 @@ impl ModelManifest {
         self.find_model(&self.default_model_id)
             .filter(|m| m.compatibility().is_compatible())
             .or_else(|| {
-                let compatible = self.compatible_models_by_released_at_desc();
+                let has_compatible_icxv = self
+                    .models
+                    .iter()
+                    .any(|m| m.format == ICXV_FORMAT && m.compatibility().is_compatible());
+                let compatible = if has_compatible_icxv {
+                    self.compatible_models_by_version_desc()
+                } else {
+                    self.compatible_models_by_released_at_desc()
+                };
                 compatible
                     .iter()
                     .copied()
@@ -753,7 +779,10 @@ fn parse_version_tuple_for_sort(version: &str) -> Option<ModelVersion> {
     if let Ok(v) = parse_model_version(version) {
         return Some(v);
     }
-    // Fallback for legacy `-MMDD` tagged entries when sorting mixed manifests.
+    // Fallback strictly for valid legacy `-MMDD` tagged entries (validated calendar month/day).
+    if validate_model_version(version).is_err() {
+        return None;
+    }
     let (core, _) = version.split_once('-')?;
     parse_model_version(core).ok()
 }

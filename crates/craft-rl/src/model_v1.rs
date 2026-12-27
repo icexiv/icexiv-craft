@@ -12,10 +12,11 @@
 use craft_sim::{EXPERT_ACTION_COUNT, ExpertAction, ExpertRecipeSpec, UtilityWeights};
 use wide::{f32x8, f32x16};
 
-use crate::features_v1::StaticFeatureContextV1;
+use crate::features_v1::{ICXV_FEATURE_DIM_V1, StaticFeatureContextV1};
 use crate::icxv::{
-    BackboneId, BlockParams, FeatureSchema, FilmSpec, HeadKind, HeadSpec, HeadTransform,
-    IcxvCheckpoint, IcxvError, IcxvHeader, LayerNormParams, LinearParams,
+    BackboneId, BlockParams, FEATURE_GROUP_FLAG_REQUIRED, FeatureSchema, FilmSpec, HeadKind,
+    HeadSpec, HeadTransform, ICXV_MAX_KNOWN_FEATURE_GROUP_ID, IcxvCheckpoint, IcxvError,
+    IcxvHeader, LayerNormParams, LinearParams, TLV_TAG_FEATURE_SCHEMA,
 };
 use crate::neural::action_canonical_name;
 use crate::simd_ops::{
@@ -244,11 +245,36 @@ impl IcxvModel {
     /// Load and verify an `ICXV v1` model directly from serialized bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, IcxvError> {
         let ckpt = IcxvCheckpoint::from_bytes(bytes)?;
-        Ok(Self::from_checkpoint(ckpt))
+        Self::try_from_checkpoint(ckpt)
     }
 
-    /// Build a runtime inference model from a parsed [`IcxvCheckpoint`].
-    pub fn from_checkpoint(ckpt: IcxvCheckpoint) -> Self {
+    /// Fallibly build a runtime inference model from a parsed [`IcxvCheckpoint`],
+    /// rejecting any checkpoint that declares an unknown REQUIRED feature group.
+    pub fn try_from_checkpoint(ckpt: IcxvCheckpoint) -> Result<Self, IcxvError> {
+        for g in &ckpt.feature_schema.entries {
+            if (g.flags & FEATURE_GROUP_FLAG_REQUIRED) != 0 {
+                if g.group_id == 0 || g.group_id > ICXV_MAX_KNOWN_FEATURE_GROUP_ID {
+                    return Err(IcxvError::MalformedTlv {
+                        tag: TLV_TAG_FEATURE_SCHEMA,
+                        reason: format!(
+                            "unknown REQUIRED feature group_id {} (client supports 1..={ICXV_MAX_KNOWN_FEATURE_GROUP_ID})",
+                            g.group_id
+                        ),
+                    });
+                }
+                let end = usize::from(g.offset) + usize::from(g.dim);
+                if end > ICXV_FEATURE_DIM_V1 {
+                    return Err(IcxvError::MalformedTlv {
+                        tag: TLV_TAG_FEATURE_SCHEMA,
+                        reason: format!(
+                            "REQUIRED feature group {} range [{}..{end}) exceeds client feature dim {ICXV_FEATURE_DIM_V1}",
+                            g.group_id, g.offset
+                        ),
+                    });
+                }
+            }
+        }
+
         let sim_to_model = build_sim_to_model_map(&ckpt.action_table);
         let stem = AlignedLinear::from_params(ckpt.weights.stem);
         let film = match (ckpt.film_spec, ckpt.weights.film) {
@@ -281,7 +307,7 @@ impl IcxvModel {
         let policy = AlignedLinear::from_params(ckpt.weights.policy);
         let value = AlignedLinear::from_params(ckpt.weights.value);
 
-        Self {
+        Ok(Self {
             header: ckpt.header,
             action_table: ckpt.action_table,
             feature_schema: ckpt.feature_schema,
@@ -294,7 +320,13 @@ impl IcxvModel {
             head_ln: ckpt.weights.head_ln,
             policy,
             value,
-        }
+        })
+    }
+
+    /// Build a runtime inference model from a validated [`IcxvCheckpoint`].
+    /// Panics if the checkpoint declares an unknown REQUIRED feature group; prefer [`Self::try_from_checkpoint`].
+    pub fn from_checkpoint(ckpt: IcxvCheckpoint) -> Self {
+        Self::try_from_checkpoint(ckpt).expect("valid ICXV v1 checkpoint")
     }
 
     #[inline]
@@ -406,7 +438,7 @@ impl IcxvModel {
             let dst_g = &mut folded_gamma[layer_idx * h..(layer_idx + 1) * h];
             let dst_b = &mut folded_beta[layer_idx * h..(layer_idx + 1) * h];
 
-            if (film.spec.apply_mask & (1u32 << layer_idx)) != 0 {
+            if layer_idx < 32 && (film.spec.apply_mask & (1u32 << layer_idx)) != 0 {
                 let dg = &delta[film_slot * 2 * h..film_slot * 2 * h + h];
                 let db = &delta[film_slot * 2 * h + h..(film_slot + 1) * 2 * h];
                 for i in 0..h {
@@ -544,7 +576,13 @@ impl IcxvModel {
             .map(|f| (f.spec.apply_mask, self.eval_film_deltas(f, features)));
 
         let mut x = vec![0.0f32; h];
-        self.stem.forward(&features[..d], &mut x);
+        if features.len() >= d {
+            self.stem.forward(&features[..d], &mut x);
+        } else {
+            let mut f_pad = vec![0.0f32; d];
+            f_pad[..features.len()].copy_from_slice(features);
+            self.stem.forward(&f_pad, &mut x);
+        }
 
         let mut norm_buf = vec![0.0f32; h];
         let mut delta_buf = vec![0.0f32; h];
@@ -554,6 +592,7 @@ impl IcxvModel {
             let (base_g, base_b) = self.base_block_ln(blk_idx);
             layer_norm_forward_infer_simd(&x, base_g, base_b, &mut norm_buf);
             if let Some((mask, ref deltas)) = film_deltas
+                && blk_idx < 32
                 && (mask & (1u32 << blk_idx)) != 0
             {
                 let dg = &deltas[film_slot * 2 * h..film_slot * 2 * h + h];
@@ -585,6 +624,7 @@ impl IcxvModel {
 
         layer_norm_forward_infer_simd(&x, &self.head_ln.gamma, &self.head_ln.beta, &mut norm_buf);
         if let Some((mask, ref deltas)) = film_deltas
+            && b < 32
             && (mask & (1u32 << b)) != 0
         {
             let dg = &deltas[film_slot * 2 * h..film_slot * 2 * h + h];
@@ -638,18 +678,46 @@ impl IcxvModel {
         let mut z = [[0.0f32; ICXV_MAX_STACK_BUF]; 4];
         let mut delta = [[0.0f32; ICXV_MAX_STACK_BUF]; 4];
 
-        // Stem
+        // Stem (zero-pads trailing optional feature dims if features_batch[i].len() < d)
         {
             let [x0, x1, x2, x3] = &mut x;
-            self.stem.forward_batch4(
-                [
-                    &features_batch[0][..d],
-                    &features_batch[1][..d],
-                    &features_batch[2][..d],
-                    &features_batch[3][..d],
-                ],
-                [&mut x0[..h], &mut x1[..h], &mut x2[..h], &mut x3[..h]],
-            );
+            if features_batch.iter().all(|f| f.len() >= d) {
+                self.stem.forward_batch4(
+                    [
+                        &features_batch[0][..d],
+                        &features_batch[1][..d],
+                        &features_batch[2][..d],
+                        &features_batch[3][..d],
+                    ],
+                    [&mut x0[..h], &mut x1[..h], &mut x2[..h], &mut x3[..h]],
+                );
+            } else if d <= ICXV_MAX_STACK_BUF {
+                let mut f_pad = [[0.0f32; ICXV_MAX_STACK_BUF]; 4];
+                for i in 0..4 {
+                    let n = features_batch[i].len().min(d);
+                    f_pad[i][..n].copy_from_slice(&features_batch[i][..n]);
+                }
+                self.stem.forward_batch4(
+                    [
+                        &f_pad[0][..d],
+                        &f_pad[1][..d],
+                        &f_pad[2][..d],
+                        &f_pad[3][..d],
+                    ],
+                    [&mut x0[..h], &mut x1[..h], &mut x2[..h], &mut x3[..h]],
+                );
+            } else {
+                let f_pad: [Vec<f32>; 4] = std::array::from_fn(|i| {
+                    let mut v = vec![0.0f32; d];
+                    let n = features_batch[i].len().min(d);
+                    v[..n].copy_from_slice(&features_batch[i][..n]);
+                    v
+                });
+                self.stem.forward_batch4(
+                    [&f_pad[0], &f_pad[1], &f_pad[2], &f_pad[3]],
+                    [&mut x0[..h], &mut x1[..h], &mut x2[..h], &mut x3[..h]],
+                );
+            }
         }
 
         // Residual blocks
@@ -756,7 +824,17 @@ impl IcxvModel {
         let mut z = [0.0f32; ICXV_MAX_STACK_BUF];
         let mut delta = [0.0f32; ICXV_MAX_STACK_BUF];
 
-        self.stem.forward(&features[..d], &mut x[..h]);
+        if features.len() >= d {
+            self.stem.forward(&features[..d], &mut x[..h]);
+        } else if d <= ICXV_MAX_STACK_BUF {
+            let mut f_pad = [0.0f32; ICXV_MAX_STACK_BUF];
+            f_pad[..features.len()].copy_from_slice(features);
+            self.stem.forward(&f_pad[..d], &mut x[..h]);
+        } else {
+            let mut f_pad = vec![0.0f32; d];
+            f_pad[..features.len()].copy_from_slice(features);
+            self.stem.forward(&f_pad, &mut x[..h]);
+        }
 
         for (blk_idx, blk) in self.blocks.iter().enumerate() {
             let (eff_g, eff_b) = root_ctx.block_ln(self, blk_idx);
@@ -804,7 +882,13 @@ impl IcxvModel {
         let mut u = vec![0.0f32; h];
         let mut delta = vec![0.0f32; h];
 
-        self.stem.forward(&features[..d], &mut x);
+        if features.len() >= d {
+            self.stem.forward(&features[..d], &mut x);
+        } else {
+            let mut f_pad = vec![0.0f32; d];
+            f_pad[..features.len()].copy_from_slice(features);
+            self.stem.forward(&f_pad, &mut x);
+        }
 
         for (blk_idx, blk) in self.blocks.iter().enumerate() {
             let (eff_g, eff_b) = root_ctx.block_ln(self, blk_idx);
@@ -933,18 +1017,16 @@ pub fn decode_head_slice(
             let (mean, std) = decode_hl_gauss_uniform(logits, range_min, range_max);
             (mean, Some(std))
         }
+        HeadTransform::Unknown(_) => (0.0, None),
     }
 }
 
 /// Decode uniform HL-Gauss bin logits over linear bin centers inclusive of endpoints
-/// `[range_min, range_max]` into exact `(mean, std)`.
+/// `[range_min, range_max]` into exact `(mean, std)` using `f64` two-pass variance accumulation.
 #[inline]
 pub fn decode_hl_gauss_uniform(logits: &[f32], range_min: f32, range_max: f32) -> (f32, f32) {
     let k = logits.len();
-    if k == 0 {
-        return (range_min, 0.0);
-    }
-    if k == 1 {
+    if k == 0 || k == 1 {
         return (range_min, 0.0);
     }
 
@@ -959,18 +1041,19 @@ pub fn decode_hl_gauss_uniform(logits: &[f32], range_min: f32, range_max: f32) -
         return (mid, 0.0);
     }
 
-    let step = (range_max - range_min) / (k - 1) as f32;
-    let mut sum_exp = 0.0f32;
-    let mut weighted_sum = 0.0f32;
-    let mut weighted_sq = 0.0f32;
+    let r_min = f64::from(range_min);
+    let r_max = f64::from(range_max);
+    let step = (r_max - r_min) / (k - 1) as f64;
+    let max_l64 = f64::from(max_l);
 
+    let mut sum_exp = 0.0f64;
+    let mut weighted_sum = 0.0f64;
     for (i, &x) in logits.iter().enumerate() {
         if x.is_finite() {
-            let e = (x - max_l).exp();
-            let center = range_min + (i as f32) * step;
+            let e = (f64::from(x) - max_l64).exp();
+            let center = r_min + (i as f64) * step;
             sum_exp += e;
             weighted_sum += e * center;
-            weighted_sq += e * center * center;
         }
     }
 
@@ -980,9 +1063,19 @@ pub fn decode_hl_gauss_uniform(logits: &[f32], range_min: f32, range_max: f32) -
     }
 
     let inv = 1.0 / sum_exp;
-    let mean = weighted_sum * inv;
-    let var = (weighted_sq * inv - mean * mean).max(0.0);
-    (mean, var.sqrt())
+    let mean64 = (weighted_sum * inv).clamp(r_min, r_max);
+    let mut var64 = 0.0f64;
+    for (i, &x) in logits.iter().enumerate() {
+        if x.is_finite() {
+            let p = (f64::from(x) - max_l64).exp() * inv;
+            let diff = (r_min + (i as f64) * step) - mean64;
+            var64 += p * diff * diff;
+        }
+    }
+
+    let mean = (mean64 as f32).clamp(range_min, range_max);
+    let std = var64.max(0.0).sqrt() as f32;
+    (mean, std)
 }
 
 #[inline]

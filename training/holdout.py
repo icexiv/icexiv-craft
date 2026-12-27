@@ -3,7 +3,7 @@
 Strictly reads `/home/azurice/Files/_ffxiv/craft-solver-bench/dataset/recipes_2x_to_7x.json`
 in read-only mode to produce `training/bench56_holdout.json`, including:
   - All 56 benchmark `recipe_id`s
-  - Equivalent same-parameter Waterway recipe IDs (`38246`, `38247`, `38251`, `38252`)
+  - Equivalent same-parameter Waterway recipe IDs (`38246`..`38253`, all 8 DoH jobs)
   - All unique `(rlvl, max_progress, max_quality, max_durability)` 4-tuples
 
 Provides `HoldoutFilter` and `assert_zero_overlap` to guarantee zero training or
@@ -26,9 +26,18 @@ TRAINING_DIR = Path(__file__).resolve().parent
 DEFAULT_HOLDOUT_PATH = TRAINING_DIR / "bench56_holdout.json"
 DEFAULT_VAL_OOD_PATH = TRAINING_DIR / "val_ood_v1_spec.json"
 
-# Equivalent same-parameter 7.55 Waterway 5-star expert recipe IDs across DoH jobs
+# Equivalent same-parameter 7.55 Waterway 5-star expert recipe IDs across all 8 DoH jobs
 # sharing (rlvl=776, max_progress=11250, max_quality=31520, max_durability=60).
-EQUIVALENT_WATERWAY_IDS: Tuple[int, ...] = (38246, 38247, 38251, 38252)
+EQUIVALENT_WATERWAY_IDS: Tuple[int, ...] = (
+    38246,
+    38247,
+    38248,
+    38249,
+    38250,
+    38251,
+    38252,
+    38253,
+)
 
 ParamTuple = Tuple[int, int, int, int]  # (rlvl, max_progress, max_quality, max_durability)
 
@@ -78,7 +87,7 @@ def build_bench56_holdout(
         "description": (
             "Zero-leakage holdout blacklist derived read-only from craft-solver-bench "
             "recipes_2x_to_7x.json (56 benchmark recipes + equivalent same-parameter "
-            "Waterway recipe IDs 38246/38247/38251/38252 + all (rlvl, max_progress, "
+            "Waterway recipe IDs 38246..38253 + all (rlvl, max_progress, "
             "max_quality, max_durability) 4-tuples)."
         ),
         "source_dataset": "craft-solver-bench/dataset/recipes_2x_to_7x.json",

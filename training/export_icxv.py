@@ -215,6 +215,11 @@ def serialize_icxv_bytes(
         raise ValueError(
             f"actions length {len(actions)} != model.num_actions {model.num_actions}"
         )
+    if model.backbone_id == BACKBONE_PRELN_SILU and model.ff_dim != model.hidden_dim:
+        raise ValueError(
+            f"ICXV v1 requires ff_dim == hidden_dim for PreLnSilu, "
+            f"got ff_dim={model.ff_dim} != hidden_dim={model.hidden_dim}"
+        )
 
     flags = 0
     if model.has_film and model.film is not None:

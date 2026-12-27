@@ -24,10 +24,15 @@ class TestHoldoutAndValOod(unittest.TestCase):
             ["rlvl", "max_progress", "max_quality", "max_durability"],
         )
 
-        # Verify equivalent Waterway IDs 38246/38247/38251/38252 are all blacklisted
+        # Verify all 8 equivalent Waterway IDs 38246..38253 are blacklisted
         excluded_ids = set(holdout["excluded_recipe_ids"])
+        self.assertEqual(
+            EQUIVALENT_WATERWAY_IDS,
+            (38246, 38247, 38248, 38249, 38250, 38251, 38252, 38253),
+        )
         for eq_id in EQUIVALENT_WATERWAY_IDS:
             self.assertIn(eq_id, excluded_ids)
+        self.assertEqual(len(excluded_ids), 63)
 
         # Cross-check against read-only craft-solver-bench dataset when present
         if DEFAULT_BENCH_DATASET.exists():

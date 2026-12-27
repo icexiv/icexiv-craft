@@ -78,6 +78,7 @@ class TrainConfig:
     verify_exports: bool = True
     resume_from: Optional[str] = None
     cooldown_steps: int = 0
+    reset_swa: Optional[bool] = None  # Defaults to True when cooldown_steps > 0, False otherwise
     preload_to_gpu: bool = False
     seed: int = 42
     device: str = "auto"
@@ -345,7 +346,10 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 model.load_state_dict(ckpt["model_state_dict"])
                 optimizer.load_state_dict(ckpt["optimizer_state_dict"])
                 scheduler.load_state_dict(ckpt["scheduler_state_dict"])
-                if "swa_state_dict" in ckpt:
+                should_reset_swa = (
+                    cfg.reset_swa if cfg.reset_swa is not None else (cfg.cooldown_steps > 0)
+                )
+                if "swa_state_dict" in ckpt and not should_reset_swa:
                     swa.load_state_dict(ckpt["swa_state_dict"])
                 if "ema_state_dict" in ckpt:
                     ema.load_state_dict(ckpt["ema_state_dict"])
@@ -599,6 +603,20 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> TrainConfig:
     p.add_argument("--no-verify-exports", action="store_true")
     p.add_argument("--resume-from", default=None)
     p.add_argument("--cooldown-steps", type=int, default=0)
+    swa_reset_group = p.add_mutually_exclusive_group()
+    swa_reset_group.add_argument(
+        "--reset-swa",
+        dest="reset_swa",
+        action="store_true",
+        default=None,
+        help="Reset SWA accumulator when resuming (automatic when --cooldown-steps > 0)",
+    )
+    swa_reset_group.add_argument(
+        "--keep-swa",
+        dest="reset_swa",
+        action="store_false",
+        help="Keep previous SWA accumulator on resume even when --cooldown-steps > 0",
+    )
     p.add_argument("--preload-to-gpu", action="store_true")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", default="auto")
@@ -632,6 +650,7 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> TrainConfig:
         verify_exports=not args.no_verify_exports,
         resume_from=args.resume_from,
         cooldown_steps=args.cooldown_steps,
+        reset_swa=args.reset_swa,
         preload_to_gpu=args.preload_to_gpu,
         seed=args.seed,
         device=args.device,

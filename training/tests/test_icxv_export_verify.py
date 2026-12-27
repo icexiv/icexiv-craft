@@ -111,6 +111,13 @@ class TestIcxvExportVerify(unittest.TestCase):
             rep = verify_against_pytorch(out_p, model)
             self.assertLess(rep["policy_max_err"], 1e-5)
 
+    def test_export_rejects_preln_silu_ff_dim_mismatch(self) -> None:
+        bad_model = CraftV1Net(
+            CraftV1Config(backbone="preln_silu", hidden_dim=64, ff_dim=128, num_blocks=2)
+        )
+        with self.assertRaises(ValueError):
+            serialize_icxv_bytes(bad_model, weight_dtype="fp32")
+
     def test_tamper_detection_and_unknown_tlv_rules(self) -> None:
         torch.manual_seed(11)
         model = CraftV1Net(CraftV1Config(backbone="preln_silu", hidden_dim=64, num_blocks=2))

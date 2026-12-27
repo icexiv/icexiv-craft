@@ -449,10 +449,13 @@ def average_state_dicts(
     else:
         if len(weights) != len(state_dicts):
             raise ValueError("weights length must match state_dicts length")
-        w_sum = float(sum(weights))
+        w_raw = [float(x) for x in weights]
+        if any((not math.isfinite(x)) or x < 0.0 for x in w_raw):
+            raise ValueError(f"soup weights must be finite and non-negative, got {w_raw}")
+        w_sum = sum(w_raw)
         if w_sum <= 0.0:
             raise ValueError("sum of soup weights must be > 0")
-        w = [float(x) / w_sum for x in weights]
+        w = [x / w_sum for x in w_raw]
 
     merged: Dict[str, torch.Tensor] = {}
     for key in k_ref:
@@ -463,6 +466,58 @@ def average_state_dicts(
     return merged
 
 
+def _extract_checkpoint_state_dict(
+    ckpt: object,
+    state_key: str,
+    source: Union[str, Path],
+) -> Dict[str, torch.Tensor]:
+    """Extract a flat `{param_name: Tensor}` dict from a checkpoint for Model Soup.
+
+    Correctly unwraps `train_loop.py` container schemas:
+      - `swa_state_dict`: `{"num_averaged": int, "avg_state": {name: Tensor}}`
+      - `ema_state_dict`: `{"decay": float, ..., "shadow": {name: Tensor}}`
+      - `model_state_dict` or raw `{name: Tensor}` dicts
+    """
+    if not isinstance(ckpt, dict):
+        raise ValueError(f"checkpoint {source} is not a dict")
+
+    if state_key in ckpt:
+        val = ckpt[state_key]
+        if state_key == "swa_state_dict" and isinstance(val, dict) and "avg_state" in val:
+            avg_state = val["avg_state"]
+            if avg_state is None or not isinstance(avg_state, dict) or not avg_state:
+                raise ValueError(
+                    f"checkpoint {source} has empty/None swa_state_dict['avg_state']"
+                )
+            if not all(isinstance(v, torch.Tensor) for v in avg_state.values()):
+                raise ValueError(
+                    f"checkpoint {source} swa_state_dict['avg_state'] contains non-tensor values"
+                )
+            return avg_state
+
+        if state_key == "ema_state_dict" and isinstance(val, dict) and "shadow" in val:
+            shadow = val["shadow"]
+            if shadow is None or not isinstance(shadow, dict) or not shadow:
+                raise ValueError(
+                    f"checkpoint {source} has empty/None ema_state_dict['shadow']"
+                )
+            if not all(isinstance(v, torch.Tensor) for v in shadow.values()):
+                raise ValueError(
+                    f"checkpoint {source} ema_state_dict['shadow'] contains non-tensor values"
+                )
+            return shadow
+
+        if isinstance(val, dict) and val and all(isinstance(v, torch.Tensor) for v in val.values()):
+            return val
+        raise ValueError(
+            f"checkpoint {source} key {state_key!r} does not contain a valid tensor state_dict"
+        )
+
+    if ckpt and all(isinstance(v, torch.Tensor) for v in ckpt.values()):
+        return ckpt
+    raise KeyError(f"checkpoint {source} does not contain {state_key!r}")
+
+
 def merge_checkpoint_soup(
     checkpoint_paths: Sequence[Union[str, Path]],
     output_path: Union[str, Path],
@@ -470,33 +525,50 @@ def merge_checkpoint_soup(
     weights: Optional[Sequence[float]] = None,
     state_key: str = "model_state_dict",
 ) -> Dict:
-    """Load multiple `.pt` checkpoints, merge them via Model Soup, and save to `output_path`."""
+    """Load multiple `.pt` checkpoints, merge them via Model Soup, and save to `output_path`.
+
+    Supports `model_state_dict`, `swa_state_dict` (unwrapping `avg_state`),
+    `ema_state_dict` (unwrapping `shadow`), and bare tensor state_dicts.
+    Always writes the merged weights to `model_state_dict` in the output checkpoint
+    and keeps `swa_state_dict` / `ema_state_dict` metadata synchronized when present.
+    """
     if not checkpoint_paths:
         raise ValueError("at least one checkpoint path is required")
     ckpts = [torch.load(Path(p), map_location="cpu", weights_only=False) for p in checkpoint_paths]
-    sds = []
-    for ck in ckpts:
-        if isinstance(ck, dict) and state_key in ck:
-            sds.append(ck[state_key])
-        elif isinstance(ck, dict) and "swa_state_dict" in ck and state_key == "swa_state_dict":
-            sds.append(ck["swa_state_dict"])
-        elif isinstance(ck, dict) and all(isinstance(v, torch.Tensor) for v in ck.values()):
-            sds.append(ck)
-        else:
-            raise KeyError(f"checkpoint does not contain {state_key!r}")
+    sds = [
+        _extract_checkpoint_state_dict(ck, state_key, p)
+        for ck, p in zip(ckpts, checkpoint_paths)
+    ]
 
     merged_sd = average_state_dicts(sds, weights=weights)
-    out = copy.deepcopy(ckpts[0]) if isinstance(ckpts[0], dict) else {}
-    if isinstance(out, dict) and state_key in out:
-        out[state_key] = merged_sd
-        out["soup_sources"] = [str(p) for p in checkpoint_paths]
-        out["soup_weights"] = list(weights) if weights is not None else [1.0 / len(ckpts)] * len(ckpts)
+    if weights is None:
+        norm_weights = [1.0 / len(ckpts)] * len(ckpts)
     else:
-        out = {
-            "model_state_dict": merged_sd,
-            "soup_sources": [str(p) for p in checkpoint_paths],
-            "soup_weights": list(weights) if weights is not None else [1.0 / len(ckpts)] * len(ckpts),
+        w_sum = float(sum(weights))
+        norm_weights = [float(x) / w_sum for x in weights]
+
+    is_bare_sd = isinstance(ckpts[0], dict) and bool(ckpts[0]) and all(
+        isinstance(v, torch.Tensor) for v in ckpts[0].values()
+    )
+    out: Dict = {} if is_bare_sd or not isinstance(ckpts[0], dict) else copy.deepcopy(ckpts[0])
+    out["model_state_dict"] = merged_sd
+    if state_key == "swa_state_dict":
+        out["swa_state_dict"] = {
+            "num_averaged": len(ckpts),
+            "avg_state": {k: v.clone() for k, v in merged_sd.items()},
         }
+    elif state_key == "ema_state_dict":
+        prev_ema = out.get("ema_state_dict") if isinstance(out.get("ema_state_dict"), dict) else {}
+        out["ema_state_dict"] = {
+            "decay": float(prev_ema.get("decay", 0.995)),
+            "warmup": bool(prev_ema.get("warmup", True)),
+            "num_updates": int(prev_ema.get("num_updates", len(ckpts))),
+            "shadow": {k: v.clone() for k, v in merged_sd.items()},
+        }
+    out["soup_sources"] = [str(p) for p in checkpoint_paths]
+    out["soup_weights"] = norm_weights
+    out["soup_state_key"] = state_key
+
     out_p = Path(output_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     torch.save(out, out_p)

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Zero-leakage holdout blacklist derived read-only from craft-solver-bench recipes_2x_to_7x.json (56 benchmark recipes + equivalent same-parameter Waterway recipe IDs 38246/38247/38251/38252 + all (rlvl, max_progress, max_quality, max_durability) 4-tuples).",
+  "description": "Zero-leakage holdout blacklist derived read-only from craft-solver-bench recipes_2x_to_7x.json (56 benchmark recipes + equivalent same-parameter Waterway recipe IDs 38246..38253 + all (rlvl, max_progress, max_quality, max_durability) 4-tuples).",
   "source_dataset": "craft-solver-bench/dataset/recipes_2x_to_7x.json",
   "source_sha256": "a05a73e8520825ccbe39925c28d248b1de4e7cdffa4a0d35e1f4523362d77c86",
   "bench_recipe_count": 56,
@@ -65,8 +65,12 @@
   "equivalent_recipe_ids": [
     38246,
     38247,
+    38248,
+    38249,
+    38250,
     38251,
-    38252
+    38252,
+    38253
   ],
   "excluded_recipe_ids": [
     1395,
@@ -126,8 +130,12 @@
     38243,
     38246,
     38247,
+    38248,
+    38249,
+    38250,
     38251,
-    38252
+    38252,
+    38253
   ],
   "tuple_schema": [
     "rlvl",

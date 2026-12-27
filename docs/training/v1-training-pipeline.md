@@ -90,7 +90,7 @@ where $U_{\text{target}} = \alpha\, v_{\text{mix}} + (1 - \alpha)\, z_{\text{mc}
 
 - **Muon** (only 2D hidden trunk block matrices `blocks.*`): Nesterov momentum `0.95`, 5-step Newton-Schulz orthogonalization (`a=3.4445, b=-4.7750, c=2.0315`), Moonlight RMS scaling $0.2\sqrt{\max(m, n)}$, default `muon_lr = 1.2e-2`, `wd = 1e-4`.
 - **AdamW** (Stem / FiLM / Heads / 1D): default `adamw_lr = 1.5e-3`; FiLM 2D matrices use independent `film_weight_decay = 1e-2`; Stem & Heads 2D use `wd = 1e-4`; all 1D biases and LayerNorm affine params use `wd = 0.0`.
-- **WSD Scheduler**: 5% linear warmup / 75% stable plateau / 20% linear decay to `0.02×` peak LR. Supports full checkpoint resume (`--resume-from`) and standalone forced cooldown (`--cooldown-steps`) from any stable checkpoint.
+- **WSD Scheduler**: 5% linear warmup / 75% stable plateau / 20% linear decay to `0.02×` peak LR. Supports full checkpoint resume (`--resume-from`) and standalone forced cooldown (`--cooldown-steps`, which automatically resets the SWA accumulator unless `--keep-swa` is passed; `--reset-swa` forces reset on any resume).
 - **Tail SWA**: Uniform weight average across trailing decay-window snapshots, exported as the release model.
 - **Online EMA**: Exponential moving average (`decay = 0.995` with warmup) for periodic smooth Actor exports during self-play.
 - **Model Soup**: Uniform or weighted checkpoint averaging via `python -m training.optim ckpt1.pt ckpt2.pt -o soup.pt`.
@@ -119,7 +119,7 @@ Byte-for-byte aligned with Rust `icxv.rs`:
 
 ## 5. Zero-Leakage Holdout & `val_ood_v1` (`training/holdout.py`)
 
-- **`training/bench56_holdout.json`**: Generated read-only from `craft-solver-bench/dataset/recipes_2x_to_7x.json`. Blacklists all 56 benchmark `recipe_id`s, equivalent same-parameter 7.55 Waterway IDs (`38246`, `38247`, `38251`, `38252` → 59 total IDs), and all 55 unique `(rlvl, max_progress, max_quality, max_durability)` 4-tuples.
+- **`training/bench56_holdout.json`**: Generated read-only from `craft-solver-bench/dataset/recipes_2x_to_7x.json`. Blacklists all 56 benchmark `recipe_id`s, all 8 equivalent same-parameter 7.55 Waterway job IDs (`38246`–`38253` → 63 total IDs), and all 55 unique `(rlvl, max_progress, max_quality, max_durability)` 4-tuples.
 - **`training/val_ood_v1_spec.json`**: Deterministic 480-episode validation suite across 8 unseen sub-buckets (60 episodes/bucket):
   1. `b1_lv50_64_no_manip`: Lv50–64 without Manipulation
   2. `b2_lv65_89_historical`: Lv65–89 historical progression

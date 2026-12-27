@@ -297,6 +297,181 @@ class TestOptimAndSchedules(unittest.TestCase):
             uniform = average_state_dicts([m1.state_dict(), m2.state_dict()])
             self.assertTrue(torch.allclose(uniform["stem.weight"], torch.full_like(m1.stem.weight, 2.0)))
 
+    def test_average_state_dicts_rejects_negative_or_nonfinite_weights(self) -> None:
+        cfg = CraftV1Config(hidden_dim=16, num_blocks=1)
+        m1 = CraftV1Net(cfg)
+        m2 = CraftV1Net(cfg)
+        with self.assertRaises(ValueError):
+            average_state_dicts([m1.state_dict(), m2.state_dict()], weights=[-0.5, 1.5])
+        with self.assertRaises(ValueError):
+            average_state_dicts([m1.state_dict(), m2.state_dict()], weights=[float("nan"), 1.0])
+        with self.assertRaises(ValueError):
+            average_state_dicts([m1.state_dict(), m2.state_dict()], weights=[0.0, 0.0])
+
+    def test_merge_checkpoint_soup_unwraps_train_loop_swa_and_ema(self) -> None:
+        from training.train_loop import TrainConfig, save_training_checkpoint
+
+        cfg = CraftV1Config(hidden_dim=32, num_blocks=1)
+        m1, m2 = CraftV1Net(cfg), CraftV1Net(cfg)
+        m_swa1, m_swa2 = CraftV1Net(cfg), CraftV1Net(cfg)
+        m_ema1, m_ema2 = CraftV1Net(cfg), CraftV1Net(cfg)
+        with torch.no_grad():
+            for p in m1.parameters():
+                p.fill_(10.0)
+            for p in m2.parameters():
+                p.fill_(20.0)
+            for p in m_swa1.parameters():
+                p.fill_(2.0)
+            for p in m_swa2.parameters():
+                p.fill_(6.0)
+            for p in m_ema1.parameters():
+                p.fill_(1.0)
+            for p in m_ema2.parameters():
+                p.fill_(5.0)
+
+        swa1, swa2 = TailSWA(), TailSWA()
+        swa1.update(m_swa1)
+        swa2.update(m_swa2)
+        ema1 = OnlineEMA(m_ema1, decay=0.99, warmup=False)
+        ema2 = OnlineEMA(m_ema2, decay=0.99, warmup=False)
+
+        opt1 = build_muon_adamw_optimizer(m1)
+        opt2 = build_muon_adamw_optimizer(m2)
+        sch1 = WSDScheduler(opt1, total_steps=10)
+        sch2 = WSDScheduler(opt2, total_steps=10)
+        tcfg = TrainConfig(train_shards=("dummy.azshard",))
+
+        with tempfile.TemporaryDirectory() as td:
+            c1 = Path(td) / "ckpt1.pt"
+            c2 = Path(td) / "ckpt2.pt"
+            c_empty = Path(td) / "ckpt_empty_swa.pt"
+            save_training_checkpoint(
+                c1, model=m1, optimizer=opt1, scheduler=sch1, swa=swa1, ema=ema1,
+                epoch=5, global_step=50, cfg=tcfg,
+            )
+            save_training_checkpoint(
+                c2, model=m2, optimizer=opt2, scheduler=sch2, swa=swa2, ema=ema2,
+                epoch=6, global_step=60, cfg=tcfg,
+            )
+            save_training_checkpoint(
+                c_empty, model=m1, optimizer=opt1, scheduler=sch1, swa=TailSWA(), ema=ema1,
+                epoch=1, global_step=10, cfg=tcfg,
+            )
+
+            # Merge swa_state_dict (weights 1:3 -> 0.25*2 + 0.75*6 = 5.0)
+            out_swa = Path(td) / "soup_swa.pt"
+            res_swa = merge_checkpoint_soup(
+                [c1, c2], out_swa, weights=[1.0, 3.0], state_key="swa_state_dict"
+            )
+            self.assertEqual(res_swa["soup_state_key"], "swa_state_dict")
+            self.assertTrue(
+                torch.allclose(
+                    res_swa["model_state_dict"]["stem.weight"],
+                    torch.full_like(m1.stem.weight, 5.0),
+                    atol=1e-6,
+                )
+            )
+            self.assertEqual(res_swa["swa_state_dict"]["num_averaged"], 2)
+            self.assertTrue(
+                torch.allclose(
+                    res_swa["swa_state_dict"]["avg_state"]["stem.weight"],
+                    torch.full_like(m1.stem.weight, 5.0),
+                    atol=1e-6,
+                )
+            )
+
+            # Merge ema_state_dict (uniform -> (1 + 5)/2 = 3.0)
+            out_ema = Path(td) / "soup_ema.pt"
+            res_ema = merge_checkpoint_soup([c1, c2], out_ema, state_key="ema_state_dict")
+            self.assertEqual(res_ema["soup_state_key"], "ema_state_dict")
+            self.assertTrue(
+                torch.allclose(
+                    res_ema["model_state_dict"]["stem.weight"],
+                    torch.full_like(m1.stem.weight, 3.0),
+                    atol=1e-6,
+                )
+            )
+            self.assertTrue(
+                torch.allclose(
+                    res_ema["ema_state_dict"]["shadow"]["stem.weight"],
+                    torch.full_like(m1.stem.weight, 3.0),
+                    atol=1e-6,
+                )
+            )
+
+            # Empty/None swa_state_dict['avg_state'] MUST raise ValueError
+            with self.assertRaises(ValueError):
+                merge_checkpoint_soup(
+                    [c_empty, c2], Path(td) / "bad.pt", state_key="swa_state_dict"
+                )
+
+    def test_train_loop_cooldown_resets_swa_by_default(self) -> None:
+        from training.shard_format import generate_synthetic_shard
+        from training.train_loop import TrainConfig, run_training
+
+        with tempfile.TemporaryDirectory() as td:
+            shard = Path(td) / "train.azshard"
+            generate_synthetic_shard(shard, 64, seed=5)
+
+            run1 = run_training(
+                TrainConfig(
+                    train_shards=(str(shard),),
+                    out_dir=str(Path(td) / "r1"),
+                    backbone="preln_silu",
+                    hidden_dim=32,
+                    num_blocks=1,
+                    epochs=4,
+                    batch_size=32,
+                    precision="fp32",
+                    swa_start_frac=0.5,
+                    export_dtypes=(),
+                    verify_exports=False,
+                    device="cpu",
+                )
+            )
+            self.assertGreaterEqual(run1["swa_snapshots"], 2)
+
+            # Resuming with cooldown_steps > 0 automatically resets SWA to only cooldown epochs (2)
+            run2 = run_training(
+                TrainConfig(
+                    train_shards=(str(shard),),
+                    out_dir=str(Path(td) / "r2"),
+                    backbone="preln_silu",
+                    hidden_dim=32,
+                    num_blocks=1,
+                    epochs=2,
+                    batch_size=32,
+                    precision="fp32",
+                    resume_from=run1["checkpoint_path"],
+                    cooldown_steps=4,
+                    export_dtypes=(),
+                    verify_exports=False,
+                    device="cpu",
+                )
+            )
+            self.assertEqual(run2["swa_snapshots"], 2)
+
+            # Explicit reset_swa=False preserves prior SWA snapshots across cooldown
+            run3 = run_training(
+                TrainConfig(
+                    train_shards=(str(shard),),
+                    out_dir=str(Path(td) / "r3"),
+                    backbone="preln_silu",
+                    hidden_dim=32,
+                    num_blocks=1,
+                    epochs=2,
+                    batch_size=32,
+                    precision="fp32",
+                    resume_from=run1["checkpoint_path"],
+                    cooldown_steps=4,
+                    reset_swa=False,
+                    export_dtypes=(),
+                    verify_exports=False,
+                    device="cpu",
+                )
+            )
+            self.assertEqual(run3["swa_snapshots"], run1["swa_snapshots"] + 2)
+
 
 if __name__ == "__main__":
     unittest.main()

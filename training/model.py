@@ -587,18 +587,18 @@ def compute_v1_loss(
     )
     w_sum = w.sum().clamp_min(1e-8)
 
-    # 1. Policy KL masked by KataGo Playout Cap (`is_full_search == 1`)
+    # 1. Policy KL masked by KataGo Playout Cap (`is_full_search == 1`), pure-tensor without CUDA-CPU sync
     full_mask = (is_full_search > 0).float()
     pol_weights = w * full_mask
     pol_weight_sum = pol_weights.sum()
     pol_kl_vec = masked_policy_kl_per_sample(
         outputs["policy_logits"], legal_mask, policy_target
     )
-    if pol_weight_sum.item() > 0.0:
-        loss_policy = (pol_kl_vec * pol_weights).sum() / pol_weight_sum
-    else:
-        # Preserve graph connectivity without contributing any gradient when batch has 0 full-search samples
-        loss_policy = outputs["policy_logits"].sum() * 0.0
+    loss_policy = torch.where(
+        pol_weight_sum > 0.0,
+        (pol_kl_vec * pol_weights).sum() / pol_weight_sum.clamp_min(1e-8),
+        outputs["policy_logits"].sum() * 0.0,
+    )
 
     # 2. Mixed value target U_target = mix_alpha * v_mix + (1 - mix_alpha) * z_mc
     alpha = float(cfg.mix_alpha)

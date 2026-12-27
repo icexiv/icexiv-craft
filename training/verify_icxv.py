@@ -336,6 +336,10 @@ def parse_icxv_bytes(data: bytes) -> ParsedIcxv:
         raise IcxvFormatError(f"unsupported weight_dtype: {hdr.weight_dtype}")
     if hdr.backbone_id not in (BACKBONE_PRELN_SILU, BACKBONE_PRELN_SWIGLU):
         raise IcxvFormatError(f"unsupported backbone_id: {hdr.backbone_id}")
+    if hdr.backbone_id == BACKBONE_PRELN_SILU and hdr.ff_dim != hdr.hidden_dim:
+        raise IcxvFormatError(
+            f"PreLnSilu requires ff_dim == hidden_dim, got ff_dim={hdr.ff_dim} != hidden_dim={hdr.hidden_dim}"
+        )
     if hdr.tensor_offset % 16 != 0:
         raise IcxvFormatError(f"tensor_offset {hdr.tensor_offset} is not 16B aligned")
 

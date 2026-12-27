@@ -571,12 +571,16 @@ def compute_v1_loss(
     aux_targets: torch.Tensor,  # [B, 6] = [p_comp, p_full, q_ratio, t1, t2, t3]
     is_full_search: torch.Tensor,  # [B] bool or uint8 (1=full search, 0=fast search)
     sample_weight: Optional[torch.Tensor] = None,
+    policy_weight: Optional[torch.Tensor] = None,
     loss_cfg: Optional[CraftV1LossConfig] = None,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     """Compute balanced v1 loss with KataGo Playout Cap policy masking.
 
     When `is_full_search == 0`, the sample contributes ZERO gradient to the policy head
     while still supervising `U_raw`, `E_steps`, and the 6 auxiliary heads.
+    Optional `policy_weight` multiplies per-sample policy KL weight independently of
+    value/steps/aux `sample_weight` (e.g. to prevent 100%-full Reanalyze shards from
+    diluting fresh self-play policy gradients).
     """
     cfg = loss_cfg or CraftV1LossConfig()
     bsz = z_mc.shape[0]
@@ -590,6 +594,8 @@ def compute_v1_loss(
     # 1. Policy KL masked by KataGo Playout Cap (`is_full_search == 1`), pure-tensor without CUDA-CPU sync
     full_mask = (is_full_search > 0).float()
     pol_weights = w * full_mask
+    if policy_weight is not None:
+        pol_weights = pol_weights * policy_weight.float().clamp_min(0.0)
     pol_weight_sum = pol_weights.sum()
     pol_kl_vec = masked_policy_kl_per_sample(
         outputs["policy_logits"], legal_mask, policy_target

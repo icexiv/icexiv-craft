@@ -816,6 +816,8 @@ pub struct ChanceSearchOutput {
     pub root_nn_u_raw: f32,
     /// Raw oracle `E_steps` at root.
     pub root_nn_steps: f32,
+    /// Pre-encoded 128-dim root feature vector (avoids redundant re-encoding by caller).
+    pub root_features_128: [f32; FEAT_DIM],
     /// Simulations executed.
     pub simulations: u32,
 }
@@ -1263,6 +1265,7 @@ fn chance_puct_search_with_arena(
             v_mix: out.u_raw,
             root_nn_u_raw: out.u_raw,
             root_nn_steps: out.expected_steps,
+            root_features_128: root_feat128,
             simulations: 0,
         });
     }
@@ -1607,6 +1610,7 @@ fn chance_puct_search_with_arena(
         v_mix: v_mix_raw.clamp(0.0, 1.0),
         root_nn_u_raw: root_nn_u,
         root_nn_steps,
+        root_features_128: root_feat128,
         simulations: sims,
     })
 }
@@ -1787,19 +1791,8 @@ fn play_single_self_play_episode(
             break;
         };
 
-        let feat128 = oracle.encode_features_128_with_ctx(
-            &state,
-            spec,
-            task.quality_tiers,
-            task.utility_weights,
-            task.step_cost_u,
-            horizon_rem,
-            &task.mechanics,
-            ep_feat_ctx.as_ref(),
-        );
-
         step_states.push(state);
-        step_features.push(feat128);
+        step_features.push(search_out.root_features_128);
         step_policies.push(search_out.policy_target);
         step_legal_masks.push(search_out.legal_mask);
         step_v_mix.push(search_out.v_mix);
@@ -2095,19 +2088,9 @@ pub fn run_reanalyze_trajectories(
                         continue;
                     };
                     ep_sims += u64::from(out.simulations);
-                    let feat128 = oracle.encode_features_128_with_ctx(
-                        st,
-                        &tr.task.spec,
-                        tr.task.quality_tiers,
-                        tr.task.utility_weights,
-                        tr.task.step_cost_u,
-                        horizon_rem,
-                        &tr.task.mechanics,
-                        ep_feat_ctx.as_ref(),
-                    );
                     let steps_rem = tr.total_adv_steps.saturating_sub(adv_before) as f32;
                     ep_recs.push(AzShardRecord {
-                        features: feat128,
+                        features: out.root_features_128,
                         policy_target: out.policy_target,
                         legal_mask: out.legal_mask,
                         z_mc: tr.z_mc,

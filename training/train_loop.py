@@ -72,15 +72,21 @@ class TrainConfig:
     w_aux: float = 0.14
     precision: str = "bf16"  # "bf16" | "fp32"
     ema_decay: float = 0.995
-    swa_start_frac: float = 0.80
+    swa_start_frac: Optional[float] = None  # None = default (in_decay_phase or >= 0.80); explicit float strictly gates SWA start
+    disable_swa: bool = False
+    export_source: str = "auto"  # "auto" | "ema" | "swa" | "model"
     export_every_epochs: int = 0
     export_dtypes: Tuple[str, ...] = ("fp32", "fp16")
     verify_exports: bool = True
     resume_from: Optional[str] = None
     cooldown_steps: int = 0
     reset_swa: Optional[bool] = None  # Defaults to True when cooldown_steps > 0, False otherwise
+    warmup_steps: Optional[int] = None  # Explicit warmup steps (takes priority over warmup_frac)
     wsd_total_steps: int = 0  # 0 = steps_per_epoch * epochs; >0 pins total WSD horizon across rounds
     stable_frac: float = 0.75
+    shard_weights: Optional[Tuple[float, ...]] = None  # Optional per-shard sample_weight multipliers
+    shard_policy_weights: Optional[Tuple[float, ...]] = None  # Optional per-shard policy KL multipliers
+    val_holdout_frac: float = 0.0  # If >0 and val_shards empty, holds out tail fraction of newest shard
     log_every: int = 50
     preload_to_gpu: bool = False
     seed: int = 42
@@ -99,6 +105,7 @@ def _records_to_tensors(
     device: torch.device,
     *,
     non_blocking: bool = False,
+    policy_weight: Optional[np.ndarray] = None,
 ) -> Dict[str, torch.Tensor]:
     features = torch.from_numpy(np.ascontiguousarray(batch["features"], dtype=np.float32))
     policy_target = torch.from_numpy(
@@ -124,9 +131,14 @@ def _records_to_tensors(
     is_full_search = torch.from_numpy(
         np.ascontiguousarray(batch["is_full_search"], dtype=np.uint8)
     )
+    pol_w = (
+        torch.from_numpy(np.ascontiguousarray(policy_weight, dtype=np.float32))
+        if policy_weight is not None
+        else None
+    )
 
     if device.type == "cuda":
-        return {
+        out = {
             "features": features.pin_memory().to(device, non_blocking=non_blocking),
             "policy_target": policy_target.pin_memory().to(device, non_blocking=non_blocking),
             "legal_mask": legal_mask.pin_memory().to(device, non_blocking=non_blocking),
@@ -137,7 +149,10 @@ def _records_to_tensors(
             "sample_weight": sample_weight.pin_memory().to(device, non_blocking=non_blocking),
             "is_full_search": is_full_search.pin_memory().to(device, non_blocking=non_blocking),
         }
-    return {
+        if pol_w is not None:
+            out["policy_weight"] = pol_w.pin_memory().to(device, non_blocking=non_blocking)
+        return out
+    out = {
         "features": features.to(device),
         "policy_target": policy_target.to(device),
         "legal_mask": legal_mask.to(device),
@@ -148,6 +163,9 @@ def _records_to_tensors(
         "sample_weight": sample_weight.to(device),
         "is_full_search": is_full_search.to(device),
     }
+    if pol_w is not None:
+        out["policy_weight"] = pol_w.to(device)
+    return out
 
 
 @torch.no_grad()
@@ -159,11 +177,17 @@ def evaluate_reader(
     batch_size: int = 4096,
     mix_alpha: float = 0.5,
     use_bf16: bool = False,
+    indices: Optional[np.ndarray] = None,
 ) -> Dict[str, float]:
     """Evaluate Policy KL (full-search masked), Top-1, Value MAE, ECE, Steps MAE, and Aux BCE."""
     was_training = model.training
     model.eval()
-    n = len(reader)
+    eval_idx = (
+        np.arange(0, len(reader), dtype=np.int64)
+        if indices is None
+        else np.asarray(indices, dtype=np.int64)
+    )
+    n = int(eval_idx.size)
     if n == 0:
         return {}
 
@@ -178,7 +202,7 @@ def evaluate_reader(
     amp_enabled = use_bf16 and device.type == "cuda"
     for start in range(0, n, batch_size):
         end = min(n, start + batch_size)
-        idx = np.arange(start, end, dtype=np.int64)
+        idx = eval_idx[start:end]
         batch = _records_to_tensors(reader.take(idx), device, non_blocking=False)
         with torch.amp.autocast(
             device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled
@@ -326,9 +350,40 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
     with MultiShardReader(train_paths) as train_reader:
         val_reader = MultiShardReader(val_paths) if val_paths else None
         try:
-            n_train = len(train_reader)
-            if n_train == 0:
+            n_total = len(train_reader)
+            if n_total == 0:
                 raise ValueError("training shards contain 0 records")
+
+            # Optional disjoint tail holdout from the newest shard when no separate val_shards exist
+            val_holdout_indices: Optional[np.ndarray] = None
+            if val_reader is None and cfg.val_holdout_frac > 0.0:
+                last_shard_len = int(train_reader.headers[-1].num_records)
+                n_hold = int(round(last_shard_len * float(cfg.val_holdout_frac)))
+                if 1 <= n_hold < n_total:
+                    val_holdout_indices = np.arange(n_total - n_hold, n_total, dtype=np.int64)
+                    train_indices = np.arange(0, n_total - n_hold, dtype=np.int64)
+                else:
+                    train_indices = np.arange(0, n_total, dtype=np.int64)
+            else:
+                train_indices = np.arange(0, n_total, dtype=np.int64)
+
+            n_train = int(train_indices.size)
+            n_shards = len(train_paths)
+            shard_w_arr: Optional[np.ndarray] = None
+            if cfg.shard_weights is not None:
+                if len(cfg.shard_weights) != n_shards:
+                    raise ValueError(
+                        f"shard_weights length {len(cfg.shard_weights)} != num train shards {n_shards}"
+                    )
+                shard_w_arr = np.asarray(cfg.shard_weights, dtype=np.float32)
+            shard_pol_w_arr: Optional[np.ndarray] = None
+            if cfg.shard_policy_weights is not None:
+                if len(cfg.shard_policy_weights) != n_shards:
+                    raise ValueError(
+                        f"shard_policy_weights length {len(cfg.shard_policy_weights)} != num train shards {n_shards}"
+                    )
+                shard_pol_w_arr = np.asarray(cfg.shard_policy_weights, dtype=np.float32)
+
             steps_per_epoch = max(1, (n_train + cfg.batch_size - 1) // cfg.batch_size)
             run_steps = steps_per_epoch * cfg.epochs
             total_steps = max(run_steps, int(cfg.wsd_total_steps))
@@ -337,6 +392,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 optimizer,
                 total_steps=total_steps,
                 warmup_frac=0.05,
+                warmup_steps=cfg.warmup_steps,
                 stable_frac=cfg.stable_frac,
                 min_lr_ratio=0.02,
             )
@@ -351,7 +407,8 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 optimizer.load_state_dict(ckpt["optimizer_state_dict"])
                 scheduler.load_state_dict(ckpt["scheduler_state_dict"])
                 should_reset_swa = (
-                    cfg.reset_swa if cfg.reset_swa is not None else (cfg.cooldown_steps > 0)
+                    cfg.disable_swa
+                    or (cfg.reset_swa if cfg.reset_swa is not None else (cfg.cooldown_steps > 0))
                 )
                 if "swa_state_dict" in ckpt and not should_reset_swa:
                     swa.load_state_dict(ckpt["swa_state_dict"])
@@ -361,11 +418,28 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 global_step = int(ckpt.get("global_step", scheduler.step_count))
                 if cfg.cooldown_steps > 0:
                     scheduler.enter_decay_phase(cfg.cooldown_steps)
+                elif cfg.wsd_total_steps > 0:
+                    scheduler.ensure_stable_horizon(
+                        max(int(cfg.wsd_total_steps), global_step + run_steps + 1)
+                    )
 
             # Optional GPU preloading for max CUDA throughput on moderate shard sets
             gpu_cache: Optional[Dict[str, torch.Tensor]] = None
             if cfg.preload_to_gpu and device.type == "cuda":
-                gpu_cache = _records_to_tensors(train_reader.load_all(), device, non_blocking=False)
+                all_train_rec = train_reader.take(train_indices)
+                shard_ids_all = np.searchsorted(
+                    train_reader._offsets[1:], train_indices, side="right"
+                )
+                if shard_w_arr is not None:
+                    all_train_rec["sample_weight"] = (
+                        all_train_rec["sample_weight"] * shard_w_arr[shard_ids_all]
+                    )
+                pol_w_all = (
+                    shard_pol_w_arr[shard_ids_all] if shard_pol_w_arr is not None else None
+                )
+                gpu_cache = _records_to_tensors(
+                    all_train_rec, device, non_blocking=False, policy_weight=pol_w_all
+                )
 
             rng = np.random.default_rng(cfg.seed)
             history: List[Dict[str, float]] = []
@@ -406,13 +480,26 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
 
                 for start in range(0, n_train, cfg.batch_size):
                     end = min(n_train, start + cfg.batch_size)
-                    idx = perm[start:end]
+                    local_idx = perm[start:end]
                     if gpu_cache is not None:
-                        idx_t = torch.from_numpy(idx).to(device=device, dtype=torch.long)
+                        idx_t = torch.from_numpy(local_idx).to(device=device, dtype=torch.long)
                         batch = {k: v.index_select(0, idx_t) for k, v in gpu_cache.items()}
                     else:
+                        global_idx = train_indices[local_idx]
+                        rec_batch = train_reader.take(global_idx)
+                        pol_w_batch: Optional[np.ndarray] = None
+                        if shard_w_arr is not None or shard_pol_w_arr is not None:
+                            sids = np.searchsorted(
+                                train_reader._offsets[1:], global_idx, side="right"
+                            )
+                            if shard_w_arr is not None:
+                                rec_batch["sample_weight"] = (
+                                    rec_batch["sample_weight"] * shard_w_arr[sids]
+                                )
+                            if shard_pol_w_arr is not None:
+                                pol_w_batch = shard_pol_w_arr[sids]
                         batch = _records_to_tensors(
-                            train_reader.take(idx), device, non_blocking=True
+                            rec_batch, device, non_blocking=True, policy_weight=pol_w_batch
                         )
 
                     optimizer.zero_grad(set_to_none=True)
@@ -431,6 +518,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                             aux_targets=batch["aux_targets"],
                             is_full_search=batch["is_full_search"],
                             sample_weight=batch["sample_weight"],
+                            policy_weight=batch.get("policy_weight"),
                             loss_cfg=loss_cfg,
                         )
 
@@ -486,10 +574,17 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 train_wall_secs += ep_dt
                 ep_sps = n_train / ep_dt
 
-                # Accumulate Tail SWA in the trailing decay window
+                # Accumulate Tail SWA only when enabled:
+                # - Explicit `swa_start_frac` strictly gates accumulation to `rel_epoch_frac >= swa_start_frac`
+                #   (so Cooldown with `swa_start_frac=0.50` averages strictly the trailing 50% of annealing).
+                # - Default `swa_start_frac=None` accumulates whenever `in_decay_phase` or `rel_epoch_frac >= 0.80`.
                 rel_epoch_frac = float(epoch - start_epoch + 1) / float(cfg.epochs)
-                if scheduler.in_decay_phase or rel_epoch_frac >= cfg.swa_start_frac:
-                    swa.update(model)
+                if not cfg.disable_swa:
+                    if cfg.swa_start_frac is not None:
+                        if rel_epoch_frac >= float(cfg.swa_start_frac):
+                            swa.update(model)
+                    elif scheduler.in_decay_phase or rel_epoch_frac >= 0.80:
+                        swa.update(model)
 
                 row: Dict[str, float] = {
                     "epoch": float(epoch + 1),
@@ -502,16 +597,17 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                     "train_loss_aux": ep_aux_sum / max(1, ep_batches),
                     "samples_per_sec": ep_sps,
                 }
-                if val_reader is not None:
+                if val_reader is not None or val_holdout_indices is not None:
                     val_t0 = time.perf_counter()
                     row.update(
                         evaluate_reader(
                             model,
-                            val_reader,
+                            val_reader if val_reader is not None else train_reader,
                             device,
                             batch_size=max(cfg.batch_size, 4096),
                             mix_alpha=cfg.mix_alpha,
                             use_bf16=use_bf16,
+                            indices=None if val_reader is not None else val_holdout_indices,
                         )
                     )
                     val_wall_secs += max(0.0, time.perf_counter() - val_t0)
@@ -552,25 +648,48 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 cfg=cfg,
             )
 
-            # Apply Tail SWA weights for final release export if accumulated
+            # Select exported weights strictly per cfg.export_source (auto|ema|swa|model)
             export_model = CraftV1Net(model_cfg).to("cpu")
-            if swa.has_weights():
-                export_model.load_state_dict(swa.averaged_state_dict())
-                export_source = f"tail_swa_{swa.num_averaged}"
-            else:
+            src_mode = cfg.export_source.lower()
+            if src_mode == "auto":
+                if swa.has_weights() and not cfg.disable_swa:
+                    export_model.load_state_dict(swa.averaged_state_dict())
+                    export_source = f"tail_swa_{swa.num_averaged}"
+                else:
+                    export_model.load_state_dict(ema.export_state_dict())
+                    export_source = "online_ema"
+            elif src_mode == "ema":
                 export_model.load_state_dict(ema.export_state_dict())
                 export_source = "online_ema"
+            elif src_mode == "swa":
+                if not swa.has_weights():
+                    raise RuntimeError(
+                        "export_source='swa' requested, but TailSWA accumulated 0 snapshots "
+                        "(check disable_swa / swa_start_frac / epochs)"
+                    )
+                export_model.load_state_dict(swa.averaged_state_dict())
+                export_source = f"tail_swa_{swa.num_averaged}"
+            elif src_mode == "model":
+                export_model.load_state_dict(
+                    {k: v.detach().cpu() for k, v in model.state_dict().items()}
+                )
+                export_source = "raw_model"
+            else:
+                raise ValueError(
+                    f"unsupported export_source={cfg.export_source!r} (expected auto|ema|swa|model)"
+                )
 
             final_val_swa: Dict[str, float] = {}
-            if val_reader is not None:
+            if val_reader is not None or val_holdout_indices is not None:
                 export_model_dev = export_model.to(device)
                 final_val_swa = evaluate_reader(
                     export_model_dev,
-                    val_reader,
+                    val_reader if val_reader is not None else train_reader,
                     device,
                     batch_size=max(cfg.batch_size, 4096),
                     mix_alpha=cfg.mix_alpha,
                     use_bf16=use_bf16,
+                    indices=None if val_reader is not None else val_holdout_indices,
                 )
                 export_model = export_model_dev.to("cpu")
 
@@ -601,12 +720,17 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 "total_params": total_params,
                 "leaf_macs": leaf_macs,
                 "n_train": n_train,
-                "n_val": len(val_reader) if val_reader is not None else 0,
+                "n_val": (
+                    len(val_reader)
+                    if val_reader is not None
+                    else (int(val_holdout_indices.size) if val_holdout_indices is not None else 0)
+                ),
                 "batch_size": cfg.batch_size,
                 "epochs": cfg.epochs,
                 "global_step": global_step,
                 "swa_snapshots": swa.num_averaged,
                 "ema_updates": ema.num_updates,
+                "export_source": export_source,
                 "avg_samples_per_sec": avg_sps,
                 "peak_epoch_samples_per_sec": max(r["samples_per_sec"] for r in history),
                 "train_wall_secs": train_wall_secs,
@@ -652,14 +776,24 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> TrainConfig:
     p.add_argument("--w-aux", type=float, default=0.14)
     p.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
     p.add_argument("--ema-decay", type=float, default=0.995)
-    p.add_argument("--swa-start-frac", type=float, default=0.80)
+    p.add_argument("--swa-start-frac", type=float, default=None)
+    p.add_argument("--disable-swa", action="store_true")
+    p.add_argument(
+        "--export-source",
+        choices=("auto", "ema", "swa", "model"),
+        default="auto",
+    )
     p.add_argument("--export-every-epochs", type=int, default=0)
     p.add_argument("--export-dtypes", nargs="+", default=["fp32", "fp16"])
     p.add_argument("--no-verify-exports", action="store_true")
     p.add_argument("--resume-from", default=None)
     p.add_argument("--cooldown-steps", type=int, default=0)
+    p.add_argument("--warmup-steps", type=int, default=None)
     p.add_argument("--wsd-total-steps", type=int, default=0)
     p.add_argument("--stable-frac", type=float, default=0.75)
+    p.add_argument("--shard-weights", type=float, nargs="+", default=None)
+    p.add_argument("--shard-policy-weights", type=float, nargs="+", default=None)
+    p.add_argument("--val-holdout-frac", type=float, default=0.0)
     p.add_argument("--log-every", type=int, default=50)
     swa_reset_group = p.add_mutually_exclusive_group()
     swa_reset_group.add_argument(
@@ -703,14 +837,22 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> TrainConfig:
         precision=args.precision,
         ema_decay=args.ema_decay,
         swa_start_frac=args.swa_start_frac,
+        disable_swa=args.disable_swa,
+        export_source=args.export_source,
         export_every_epochs=args.export_every_epochs,
         export_dtypes=tuple(args.export_dtypes),
         verify_exports=not args.no_verify_exports,
         resume_from=args.resume_from,
         cooldown_steps=args.cooldown_steps,
         reset_swa=args.reset_swa,
+        warmup_steps=args.warmup_steps,
         wsd_total_steps=args.wsd_total_steps,
         stable_frac=args.stable_frac,
+        shard_weights=tuple(args.shard_weights) if args.shard_weights is not None else None,
+        shard_policy_weights=(
+            tuple(args.shard_policy_weights) if args.shard_policy_weights is not None else None
+        ),
+        val_holdout_frac=args.val_holdout_frac,
         log_every=args.log_every,
         preload_to_gpu=args.preload_to_gpu,
         seed=args.seed,

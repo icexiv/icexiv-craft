@@ -241,29 +241,54 @@ class WSDScheduler:
         total_steps: int,
         *,
         warmup_frac: float = 0.05,
+        warmup_steps: Optional[int] = None,
         stable_frac: float = 0.75,
         min_lr_ratio: float = 0.02,
         last_step: int = 0,
     ):
         if total_steps <= 0:
             raise ValueError(f"total_steps must be > 0, got {total_steps}")
-        if warmup_frac < 0.0 or stable_frac < 0.0 or warmup_frac + stable_frac > 1.0 + 1e-6:
-            raise ValueError(
-                f"invalid warmup_frac={warmup_frac}, stable_frac={stable_frac}"
-            )
         self.optimizer = optimizer
         self.total_steps = int(total_steps)
-        self.warmup_steps = max(1, int(round(self.total_steps * warmup_frac))) if warmup_frac > 0 else 0
-        self.decay_start = min(
-            self.total_steps,
-            max(self.warmup_steps, int(round(self.total_steps * (warmup_frac + stable_frac)))),
-        )
+        if warmup_steps is not None:
+            if int(warmup_steps) < 0:
+                raise ValueError(f"warmup_steps must be >= 0, got {warmup_steps}")
+            if stable_frac < 0.0 or stable_frac > 1.0 + 1e-6:
+                raise ValueError(f"invalid stable_frac={stable_frac}")
+            self.warmup_steps = int(warmup_steps)
+            self.decay_start = min(
+                self.total_steps,
+                max(self.warmup_steps, int(round(self.total_steps * stable_frac))),
+            )
+        else:
+            if warmup_frac < 0.0 or stable_frac < 0.0 or warmup_frac + stable_frac > 1.0 + 1e-6:
+                raise ValueError(
+                    f"invalid warmup_frac={warmup_frac}, stable_frac={stable_frac}"
+                )
+            self.warmup_steps = (
+                max(1, int(round(self.total_steps * warmup_frac))) if warmup_frac > 0 else 0
+            )
+            self.decay_start = min(
+                self.total_steps,
+                max(self.warmup_steps, int(round(self.total_steps * (warmup_frac + stable_frac)))),
+            )
         self.min_lr_ratio = float(min_lr_ratio)
         self.step_count = int(last_step)
         # Optional standalone decay override
         self._standalone_decay_start: Optional[int] = None
         self._standalone_decay_steps: Optional[int] = None
         self._standalone_start_scale: float = 1.0
+        self._apply_scale()
+
+    def ensure_stable_horizon(self, min_decay_start: int) -> None:
+        """Keep a resumed Stable-phase scheduler on its 1.0 peak LR plateau past `min_decay_start`."""
+        target = max(int(min_decay_start), self.step_count + 1)
+        self._standalone_decay_start = None
+        self._standalone_decay_steps = None
+        if self.decay_start < target:
+            self.decay_start = target
+        if self.total_steps <= self.decay_start:
+            self.total_steps = self.decay_start + 1
         self._apply_scale()
 
     def enter_decay_phase(self, decay_steps: int) -> None:

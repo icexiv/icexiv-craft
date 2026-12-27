@@ -169,55 +169,79 @@ def release_files(directory: Path) -> list[Path]:
 
 
 def render_dev_release_title(
-    commit: str, build: int, *, version: str = "dev-build"
+    commit: str, build: int | None = None, *, version: str = "dev-build"
 ) -> str:
     if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
         raise ValueError(f"commit must be a 40-char hex SHA: {commit}")
-    if isinstance(build, bool) or not isinstance(build, int) or build <= 0:
+    if build is not None and (
+        isinstance(build, bool) or not isinstance(build, int) or build <= 0
+    ):
         raise ValueError(f"build must be a positive integer: {build!r}")
     if version not in DEV_FIXED_VERSIONS:
         raise ValueError(f"dev version must be one of {DEV_FIXED_VERSIONS}: {version!r}")
-    return f"icexiv-craft-helper {version} ({commit[:7]} · #{build})"
+    return f"icexiv-craft-helper {version} ({commit[:7]})"
 
 
 def render_dev_manifest_notes(
     commit: str,
-    build: int,
+    build: int | None = None,
     *,
     changes: list[str] | None = None,
     max_items: int = 5,
 ) -> str:
     if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
         raise ValueError(f"commit must be a 40-char hex SHA: {commit}")
-    if isinstance(build, bool) or not isinstance(build, int) or build <= 0:
+    if build is not None and (
+        isinstance(build, bool) or not isinstance(build, int) or build <= 0
+    ):
         raise ValueError(f"build must be a positive integer: {build!r}")
-    lines = [f"Dev 构建 #{build}（{commit[:7]}）"]
+    lines = [f"Dev 构建（{commit[:7]}）"]
     cleaned = [line.strip() for line in (changes or []) if line.strip()]
     for entry in cleaned[:max_items]:
         lines.append(entry if entry.startswith("- ") else f"- {entry}")
     return "\n".join(lines)
 
 
+def _format_workflow_run_link(workflow_run_url: str | None) -> str | None:
+    if workflow_run_url is None:
+        return None
+    url = workflow_run_url.strip()
+    if not url:
+        return None
+    if not url.startswith("https://"):
+        raise ValueError(f"workflow_run_url must use https://: {workflow_run_url!r}")
+    match = re.search(r"/actions/runs/(\d+)(?:/.*)?$", url)
+    if match:
+        return f"[Actions Run #{match.group(1)}]({url})"
+    return f"[查看 GitHub Actions 构建日志]({url})"
+
+
 def render_dev_release_body(
     directory: Path,
     *,
     commit: str,
-    build: int,
-    attempt: int,
+    build: int | None = None,
+    attempt: int | None = None,
     published_at: str,
     version: str = "dev-build",
     changes: list[str] | None = None,
     github_repo: str = DEFAULT_GITHUB_REPO,
+    workflow_run_url: str | None = None,
 ) -> str:
     if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
         raise ValueError(f"commit must be a 40-char hex SHA: {commit}")
-    if isinstance(build, bool) or not isinstance(build, int) or build <= 0:
+    if build is not None and (
+        isinstance(build, bool) or not isinstance(build, int) or build <= 0
+    ):
         raise ValueError(f"build must be a positive integer: {build!r}")
-    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt <= 0:
+    if attempt is not None and (
+        isinstance(attempt, bool) or not isinstance(attempt, int) or attempt <= 0
+    ):
         raise ValueError(f"attempt must be a positive integer: {attempt!r}")
     if version not in DEV_FIXED_VERSIONS:
         raise ValueError(f"dev version must be one of {DEV_FIXED_VERSIONS}: {version!r}")
 
+    run_link = _format_workflow_run_link(workflow_run_url)
     short_sha = commit[:7]
     rows: list[str] = []
     found_platforms: set[str] = set()
@@ -242,12 +266,22 @@ def render_dev_release_body(
     else:
         changes_block = f"- `{short_sha}` Rolling dev-build"
 
+    meta_lines = [
+        f"- **Commit**: [`{short_sha}`](https://github.com/{github_repo}/commit/{commit}) (`{commit}`)",
+    ]
+    if run_link is not None:
+        meta_lines.append(f"- **构建记录**: {run_link}")
+    meta_lines.extend(
+        [
+            f"- **Built at (UTC)**: `{published_at}`",
+            "- **安装说明**: Windows 解压 ZIP 后运行 `icexiv-craft-helper.exe`；Linux 解压 `.tar.gz` 后运行；macOS 解压 `.app.tar.gz`（实验性构建，未签名或公证）。",
+        ]
+    )
+
     return (
         f"滚动开发版（`{version}`），每次推送 `main` 自动清空旧附件并覆盖为最新构建，文件名保持固定不含 commit hash。\n\n"
-        f"- **Commit**: [`{short_sha}`](https://github.com/{github_repo}/commit/{commit}) (`{commit}`)\n"
-        f"- **Build**: `#{build}` (attempt `{attempt}`)\n"
-        f"- **Built at (UTC)**: `{published_at}`\n"
-        "- **安装说明**: Windows 解压 ZIP 后运行 `icexiv-craft-helper.exe`；Linux 解压 `.tar.gz` 后运行；macOS 解压 `.app.tar.gz`（实验性构建，未签名或公证）。\n\n"
+        + "\n".join(meta_lines)
+        + "\n\n"
         "### 近期变更\n\n"
         f"{changes_block}\n\n"
         "### 资产与 SHA-256 校验\n\n"
@@ -387,16 +421,16 @@ def run_dry_run() -> int:
             published_at=now_utc,
             release_notes="Dry-run verification build for icexiv-craft-helper v0.1.0.",
         )
+        dev_title = render_dev_release_title(commit)
         dev_notes = render_dev_manifest_notes(
-            commit, 11, changes=["- 0123456 dry-run dev-build verification"]
+            commit, changes=["- 0123456 dry-run dev-build verification"]
         )
         dev_body = render_dev_release_body(
             dev_dist,
             commit=commit,
-            build=11,
-            attempt=1,
             published_at=now_utc,
             changes=["- 0123456 dry-run dev-build verification"],
+            workflow_run_url=f"https://github.com/{DEFAULT_GITHUB_REPO}/actions/runs/1234567890",
         )
         merged = build_manifest(
             dev_dist,
@@ -414,6 +448,9 @@ def run_dry_run() -> int:
         assert merged["schema"] == 1
         assert merged["source"] == "cdn"
         assert set(merged["channels"].keys()) == {"stable", "dev"}
+        assert dev_title == f"icexiv-craft-helper dev-build ({commit[:7]})"
+        assert dev_notes.splitlines()[0] == f"Dev 构建（{commit[:7]}）"
+        assert merged["channels"]["dev"]["build"] == 11
         for ch_name, ch_tag in (("stable", tag), ("dev", "dev-build")):
             ch = merged["channels"][ch_name]
             assert ch is not None
@@ -428,6 +465,8 @@ def run_dry_run() -> int:
                 assert len(entry["sha256"]) == 64
                 assert entry["size"] > 0
         assert "icexiv-craft-helper-dev-build-linux-x86_64.tar.gz" in dev_body
+        assert "[Actions Run #1234567890]" in dev_body
+        assert "#11" not in dev_body
 
         print(f"CN CDN 1:1 base: {DEFAULT_CDN_BASE_URL}/<tag>/<filename>")
         print("Mirror workflow: icexiv/.github/.github/workflows/mirror-release.yml@main")
@@ -475,13 +514,14 @@ def main(argv: list[str] | None = None) -> int:
     body = sub.add_parser("release-body")
     body.add_argument("--directory", type=Path, required=True)
     body.add_argument("--commit", required=True)
-    body.add_argument("--build", type=int, required=True)
-    body.add_argument("--attempt", type=int, default=1)
+    body.add_argument("--build", type=int, default=None)
+    body.add_argument("--attempt", type=int, default=None)
     body.add_argument("--version", default="dev-build")
     body.add_argument(
         "--published-at",
         default=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
+    body.add_argument("--workflow-run-url", default=None)
     body.add_argument("--changes-file", type=Path, default=None)
     body.add_argument("--output", type=Path, required=True)
     body.add_argument("--notes-output", type=Path, default=None)
@@ -531,6 +571,7 @@ def main(argv: list[str] | None = None) -> int:
             published_at=args.published_at,
             version=args.version,
             changes=changes,
+            workflow_run_url=args.workflow_run_url,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(rendered_body, encoding="utf-8")

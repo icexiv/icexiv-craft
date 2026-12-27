@@ -1701,7 +1701,7 @@ pub fn build_expert_copilot_scene(hud: &ExpertHudSnapshot) -> OverlayScene {
             bg_color: Color::rgba(11, 15, 23, 246),
             border_color: border_col,
             title_color: Color::rgb(242, 246, 252),
-            width: if hud.compact_mode { 396.0 } else { 424.0 },
+            width: 424.0,
             sparkline: (!hud.compact_mode && hud.show_sparkline)
                 .then(|| hud.sparkline.clone())
                 .flatten(),

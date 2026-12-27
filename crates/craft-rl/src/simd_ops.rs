@@ -1554,8 +1554,7 @@ mod tests {
 
         // Also validate fast_exp_f32x16 / x8 / x4 directly on [-16, 16]
         let mut max_exp_rel = 0.0f64;
-        for chunk in xs.chunks_exact(16) {
-            let arr: [f32; 16] = chunk.try_into().unwrap();
+        for &arr in xs.as_chunks::<16>().0 {
             let v16 = fast_exp_f32x16(f32x16::from_array(arr)).to_array();
             let v8_lo = fast_exp_f32x8(f32x8::from_array(arr[..8].try_into().unwrap())).to_array();
             let v4_lo = fast_exp_f32x4(f32x4::from_array(arr[..4].try_into().unwrap())).to_array();

@@ -822,7 +822,7 @@ pub fn render_winfix3_fullscreen_tip_png(out_path: &Path) -> Result<(), String> 
 /// Headless render (`1440×820`) verifying:
 /// - Dual-slot `_ActionContents` debug box + exact ULD left/right button boxes (`y=26..74` in 180×120)
 /// - Recommended `StellarSteadyHand` highlighting left slot (Duty Action 1) with friendly `特殊1` label
-/// - Widened compact HUD card (`396px`, TopRight) and full HUD card (`424px`, TopLeft) with single-line estimate
+/// - Compact HUD card (`424px`, TopRight) and full HUD card (`424px`, TopLeft) with single-line estimate across Linux/Windows/macOS CJK fonts
 pub fn render_refactor_duty_overlay_png(out_path: &Path) -> Result<(), String> {
     let mk_entry = |name: &str, x_pct: f32, y_pct: f32, w: u16, h: u16, scale: f32| {
         let mut b = [0u8; 32];

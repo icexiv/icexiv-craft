@@ -108,7 +108,7 @@ class ReleaseScriptTests(unittest.TestCase):
                 build=19,
                 attempt=2,
                 published_at="2026-12-27T12:00:00Z",
-                release_notes="Dev 构建 #19（bbbbbbb）",
+                release_notes="Dev 构建（bbbbbbb）",
                 existing_manifest=first,
             )
             self.assertEqual(merged["channels"]["stable"]["version"], "0.1.0")
@@ -231,8 +231,12 @@ class ReleaseScriptTests(unittest.TestCase):
 
             commit = "f87de5d1234567890abcdef1234567890abcdef0"
             self.assertEqual(
+                release.render_dev_release_title(commit),
+                "icexiv-craft-helper dev-build (f87de5d)",
+            )
+            self.assertEqual(
                 release.render_dev_release_title(commit, 19),
-                "icexiv-craft-helper dev-build (f87de5d · #19)",
+                "icexiv-craft-helper dev-build (f87de5d)",
             )
 
             changes_file = tmp / "changes.txt"
@@ -243,6 +247,7 @@ class ReleaseScriptTests(unittest.TestCase):
             )
             body_out = tmp / "release-body.md"
             notes_out = tmp / "release-notes.txt"
+            run_url = "https://github.com/icexiv/icexiv-craft/actions/runs/52076662602"
             rc = release.main(
                 [
                     "release-body",
@@ -250,12 +255,10 @@ class ReleaseScriptTests(unittest.TestCase):
                     str(dist),
                     "--commit",
                     commit,
-                    "--build",
-                    "19",
-                    "--attempt",
-                    "1",
                     "--published-at",
                     "2026-12-27T12:00:00Z",
+                    "--workflow-run-url",
+                    run_url,
                     "--changes-file",
                     str(changes_file),
                     "--output",
@@ -268,15 +271,44 @@ class ReleaseScriptTests(unittest.TestCase):
             body = body_out.read_text(encoding="utf-8")
             notes = notes_out.read_text(encoding="utf-8")
             self.assertIn(commit, body)
-            self.assertIn("#19", body)
+            self.assertIn(f"**构建记录**: [Actions Run #52076662602]({run_url})", body)
+            self.assertNotIn("#19", body)
+            self.assertNotIn("**Build**", body)
             self.assertIn("2026-12-27T12:00:00Z", body)
             self.assertIn("icexiv-craft-helper-dev-build-linux-x86_64.tar.gz", body)
             self.assertIn("icexiv-craft-helper-dev-build-windows-x86_64.zip", body)
             self.assertIn("icexiv-craft-helper-dev-build-macos-aarch64.app.tar.gz", body)
             self.assertIn("icexiv-craft-helper-dev-build-macos-x86_64.app.tar.gz", body)
             self.assertIn("fix(windows): resolve maximized crop offset", body)
-            self.assertIn("Dev 构建 #19（f87de5d）", notes)
+            self.assertIn("Dev 构建（f87de5d）", notes)
+            self.assertNotIn("#19", notes)
             self.assertIn("fix(windows): resolve maximized crop offset", notes)
+
+            # Generic https URL falls back to readable label; omitted URL hides the line.
+            generic_url = "https://github.com/icexiv/icexiv-craft/actions"
+            body_generic = release.render_dev_release_body(
+                dist,
+                commit=commit,
+                published_at="2026-12-27T12:00:00Z",
+                workflow_run_url=generic_url,
+            )
+            self.assertIn(
+                f"**构建记录**: [查看 GitHub Actions 构建日志]({generic_url})",
+                body_generic,
+            )
+            body_no_url = release.render_dev_release_body(
+                dist,
+                commit=commit,
+                published_at="2026-12-27T12:00:00Z",
+            )
+            self.assertNotIn("**构建记录**", body_no_url)
+            with self.assertRaisesRegex(ValueError, "workflow_run_url"):
+                release.render_dev_release_body(
+                    dist,
+                    commit=commit,
+                    published_at="2026-12-27T12:00:00Z",
+                    workflow_run_url="http://insecure.example/runs/1",
+                )
 
             manifest_out = tmp / "manifest.json"
             rc2 = release.main(
@@ -307,8 +339,10 @@ class ReleaseScriptTests(unittest.TestCase):
             self.assertEqual(rc2, 0)
             parsed = json.loads(manifest_out.read_text(encoding="utf-8"))
             self.assertEqual(parsed["channels"]["dev"]["version"], "dev-build")
+            self.assertEqual(parsed["channels"]["dev"]["build"], 19)
             self.assertEqual(parsed["channels"]["dev"]["attempt"], 1)
-            self.assertIn("Dev 构建 #19", parsed["channels"]["dev"]["release_notes"])
+            self.assertIn("Dev 构建（f87de5d）", parsed["channels"]["dev"]["release_notes"])
+            self.assertNotIn("#19", parsed["channels"]["dev"]["release_notes"])
 
     def test_effective_build_number_migration_offset_is_monotonic_and_synced(self) -> None:
         self.assertEqual(release.LEGACY_BUILD_NUMBER_OFFSET, 10)
@@ -388,7 +422,13 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertLess(clear_idx, delete_idx)
         self.assertLess(delete_idx, upload_idx)
 
-        # Dynamic Release title and body_path wired for dev-build updates.
+        # Dynamic Release title (without build counter) and body_path + Actions run URL wired for dev-build updates.
+        self.assertIn('release_name="icexiv-craft-helper dev-build (${GITHUB_SHA::7})"', workflow)
+        self.assertNotIn("· #${build_number}", workflow)
+        self.assertIn(
+            '--workflow-run-url "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"',
+            workflow,
+        )
         self.assertIn("name: ${{ needs.plan.outputs.release_name }}", workflow)
         self.assertIn("body_path:", workflow)
         self.assertIn("manifest/release-body.md", workflow)

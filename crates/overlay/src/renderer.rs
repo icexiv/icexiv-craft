@@ -234,9 +234,9 @@ impl OverlayRenderer {
                 let hero_sz = (21.5 * ui_scale).clamp(15.0, 32.0);
                 let keycap_sz = (13.5 * ui_scale).clamp(10.0, 20.0);
                 let row_sz = (14.0 * ui_scale).clamp(10.5, 22.0);
-                let muted_sz = (12.5 * ui_scale).clamp(9.5, 19.0);
+                let muted_sz = (12.0 * ui_scale).clamp(9.5, 19.0);
                 let legend_sz = (11.5 * ui_scale).clamp(9.0, 18.0);
-                let pad_x = 16.0 * ui_scale;
+                let pad_x = 14.0 * ui_scale;
                 let pad_y = 14.0 * ui_scale;
                 let row_gap = 7.0 * ui_scale;
 
@@ -724,9 +724,9 @@ impl OverlayRenderer {
                 let hero_sz = (21.5 * ui_scale).clamp(15.0, 32.0);
                 let keycap_sz = (13.5 * ui_scale).clamp(10.0, 20.0);
                 let row_sz = (14.0 * ui_scale).clamp(10.5, 22.0);
-                let muted_sz = (12.5 * ui_scale).clamp(9.5, 19.0);
+                let muted_sz = (12.0 * ui_scale).clamp(9.5, 19.0);
                 let legend_sz = (11.5 * ui_scale).clamp(9.0, 18.0);
-                let pad_x = 16.0 * ui_scale;
+                let pad_x = 14.0 * ui_scale;
                 let pad_y = 14.0 * ui_scale;
                 let row_gap = 7.0 * ui_scale;
 
@@ -1822,8 +1822,10 @@ fn discover_system_font() -> Option<FontArc> {
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
         "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-        // macOS 常见回退路径
+        // macOS 常见回退路径（优先现代 PingFang，其次 STHeiti / Arial Unicode）
+        "/System/Library/Fonts/PingFang.ttc",
         "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
         "/Library/Fonts/Arial Unicode.ttf",
     ];
     for path in CANDIDATES {

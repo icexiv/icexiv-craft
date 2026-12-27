@@ -50,7 +50,7 @@ jobs:
           publish=false
           version="dev-build"
           tag="dev-build"
-          release_name="icexiv-craft-helper dev-build (${GITHUB_SHA::7} · #${build_number})"
+          release_name="icexiv-craft-helper dev-build (${GITHUB_SHA::7})"
           if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
             channel=stable
             publish=true
@@ -286,10 +286,9 @@ jobs:
           python3 scripts/release.py release-body \
             --directory dist \
             --commit "$GITHUB_SHA" \
-            --build "${{ needs.plan.outputs.build }}" \
-            --attempt "$GITHUB_RUN_ATTEMPT" \
             --version "${{ needs.plan.outputs.version }}" \
             --published-at "${{ needs.plan.outputs.published_at }}" \
+            --workflow-run-url "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             --changes-file manifest/changes.txt \
             --output manifest/release-body.md \
             --notes-output manifest/release-notes.txt

@@ -119,7 +119,7 @@ impl HistoryFilter {
 
     pub fn matches(self, row: &HistorySessionSummary) -> bool {
         match self {
-            Self::All => true,
+            Self::All => row.outcome != HistoryOutcome::Aborted,
             Self::FullQuality => {
                 row.outcome == HistoryOutcome::Completed && row.reached_full_quality()
             }
@@ -899,8 +899,10 @@ impl AppState {
         if !sim_mode && !isolated_history {
             let _ = history_db.apply_retention(&config.history_retention_policy(), unix_now_secs());
         }
-        let history_stats = history_db.storage_stats().unwrap_or_default();
-        let history_recent = history_db.list_recent_sessions(30).unwrap_or_default();
+        let history_stats = history_db.visible_storage_stats().unwrap_or_default();
+        let history_recent = history_db
+            .list_recent_visible_sessions(30)
+            .unwrap_or_default();
 
         let telemetry_cfg = TelemetryConfig {
             opt_in: config.telemetry_opt_in,
@@ -3631,10 +3633,13 @@ impl AppState {
     }
 
     pub fn refresh_history_cache(&mut self) {
-        self.history_stats = self.history_db.storage_stats().unwrap_or_default();
+        let _ = self
+            .history_db
+            .prune_expired_aborted(unix_now_secs(), ResumeSessionQuery::DEFAULT_MAX_AGE_SECS);
+        self.history_stats = self.history_db.visible_storage_stats().unwrap_or_default();
         self.history_recent = self
             .history_db
-            .list_recent_sessions(self.history_display_limit.max(30))
+            .list_recent_visible_sessions(self.history_display_limit.max(30))
             .unwrap_or_default();
         if let Some(ref sel_id) = self.selected_replay_id {
             self.selected_replay_summary = self
@@ -3642,6 +3647,16 @@ impl AppState {
                 .iter()
                 .find(|s| s.id == *sel_id)
                 .cloned();
+            if self.selected_replay_summary.is_none()
+                && self
+                    .selected_replay_record
+                    .as_ref()
+                    .is_some_and(|r| r.outcome == HistoryOutcome::Aborted)
+            {
+                self.selected_replay_id = None;
+                self.selected_replay_record = None;
+                self.chart_mode = ChartSourceMode::Live;
+            }
         }
     }
 
@@ -6279,27 +6294,6 @@ fn populate_audit_history_db(db: &HistoryDb) {
         6840,
         12600,
         9,
-        &unlimited,
-    );
-
-    // 4. Aborted mid-craft
-    let _ = db.insert_completed_session(
-        &mk_session(
-            "audit_sess_01",
-            1_798_212_300,
-            36412,
-            "宇宙球粒陨石齿轮",
-            10500,
-            28800,
-            Some(28800),
-            70,
-        ),
-        HistoryOutcome::Aborted,
-        1_798_212_316,
-        &steps_full[..6],
-        6840,
-        2600,
-        6,
         &unlimited,
     );
 }

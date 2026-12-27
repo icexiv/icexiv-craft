@@ -242,6 +242,7 @@ impl Default for RetentionPolicy {
 pub struct RetentionStats {
     pub deleted_by_age: usize,
     pub deleted_by_size: usize,
+    pub deleted_expired_aborted: usize,
 }
 
 /// Aggregate storage & upload telemetry statistics for Settings UI display.
@@ -792,7 +793,12 @@ impl HistoryDb {
             )?;
         }
 
-        self.apply_retention(policy, ended_at.max(unix_now_secs()))
+        self.apply_retention_inner(
+            policy.max_days,
+            policy.max_mb.map(|mb| u64::from(mb) * 1024 * 1024),
+            ended_at.max(unix_now_secs()),
+            ended_at,
+        )
     }
 
     /// Convenience one-shot insert of a completed/broken/aborted crafting session.
@@ -823,8 +829,29 @@ impl HistoryDb {
         )
     }
 
-    /// Enforce optional retention limits (`max_days` and `max_mb`) using lightweight
-    /// incremental deletion and `PRAGMA incremental_vacuum`.
+    /// Delete expired `aborted` rows older than `max_age_secs` (beyond the seamless resume
+    /// window) without touching any `completed`, `broken`, or active `in_progress` rows.
+    pub fn prune_expired_aborted(
+        &self,
+        now_secs: i64,
+        max_age_secs: i64,
+    ) -> Result<usize, HistoryError> {
+        let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
+        let cutoff = now_secs.saturating_sub(max_age_secs.max(1));
+        let deleted = conn.execute(
+            "DELETE FROM sessions
+             WHERE outcome = 'aborted'
+               AND COALESCE(ended_at, started_at) < ?1",
+            params![cutoff],
+        )?;
+        if deleted > 0 {
+            let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+        }
+        Ok(deleted)
+    }
+
+    /// Enforce optional retention limits (`max_days` and `max_mb`) plus expired-aborted cleanup
+    /// using lightweight incremental deletion and `PRAGMA incremental_vacuum`.
     pub fn apply_retention(
         &self,
         policy: &RetentionPolicy,
@@ -841,8 +868,32 @@ impl HistoryDb {
         max_bytes: Option<u64>,
         now_secs: i64,
     ) -> Result<RetentionStats, HistoryError> {
+        self.apply_retention_inner(max_days, max_bytes, now_secs, now_secs)
+    }
+
+    fn apply_retention_inner(
+        &self,
+        max_days: Option<u32>,
+        max_bytes: Option<u64>,
+        now_secs: i64,
+        aborted_now_secs: i64,
+    ) -> Result<RetentionStats, HistoryError> {
         let mut stats = RetentionStats::default();
         let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
+
+        // Always purge expired `aborted` rows older than the 3-minute resume window
+        // (never deletes `completed`, `broken`, or active `in_progress` sessions).
+        let aborted_cutoff =
+            aborted_now_secs.saturating_sub(ResumeSessionQuery::DEFAULT_MAX_AGE_SECS);
+        stats.deleted_expired_aborted = conn.execute(
+            "DELETE FROM sessions
+             WHERE outcome = 'aborted'
+               AND COALESCE(ended_at, started_at) < ?1",
+            params![aborted_cutoff],
+        )?;
+        if stats.deleted_expired_aborted > 0 {
+            let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+        }
 
         if let Some(days) = max_days {
             let cutoff = now_secs.saturating_sub(i64::from(days) * 86_400);
@@ -900,11 +951,31 @@ impl HistoryDb {
         Ok(stats)
     }
 
-    /// Query storage footprint and upload status counters for UI display.
+    /// Query storage footprint and upload status counters (including hidden `aborted` rows).
     pub fn storage_stats(&self) -> Result<HistoryStorageStats, HistoryError> {
+        self.storage_stats_inner(true)
+    }
+
+    /// Query UI-visible storage counters (`total_sessions` counts only `completed`, `broken`,
+    /// and active `in_progress` sessions, excluding hidden `aborted` resume buffers).
+    pub fn visible_storage_stats(&self) -> Result<HistoryStorageStats, HistoryError> {
+        self.storage_stats_inner(false)
+    }
+
+    fn storage_stats_inner(
+        &self,
+        include_aborted: bool,
+    ) -> Result<HistoryStorageStats, HistoryError> {
         let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
-        let total_sessions: i64 =
-            conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+        let total_sessions: i64 = if include_aborted {
+            conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*) FROM sessions WHERE outcome != 'aborted'",
+                [],
+                |r| r.get(0),
+            )?
+        };
         let pending_upload_count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sessions
              WHERE outcome != 'in_progress'
@@ -960,8 +1031,25 @@ impl HistoryDb {
         &self,
         limit: usize,
     ) -> Result<Vec<HistorySessionSummary>, HistoryError> {
+        self.list_recent_sessions_inner(limit, true)
+    }
+
+    /// List most recent UI-visible sessions (`completed`, `broken`, and active `in_progress`),
+    /// completely hiding internal `aborted` resume rows from the sidebar and history counters.
+    pub fn list_recent_visible_sessions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<HistorySessionSummary>, HistoryError> {
+        self.list_recent_sessions_inner(limit, false)
+    }
+
+    fn list_recent_sessions_inner(
+        &self,
+        limit: usize,
+        include_aborted: bool,
+    ) -> Result<Vec<HistorySessionSummary>, HistoryError> {
         let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
-        let mut stmt = conn.prepare(
+        let sql = if include_aborted {
             "SELECT
                 id, started_at, ended_at,
                 recipe_id, recipe_name, is_expert, is_collectable,
@@ -970,8 +1058,20 @@ impl HistoryDb {
                 target_quality, max_durability, total_steps, uploaded_at
              FROM sessions
              ORDER BY started_at DESC, rowid DESC
-             LIMIT ?1",
-        )?;
+             LIMIT ?1"
+        } else {
+            "SELECT
+                id, started_at, ended_at,
+                recipe_id, recipe_name, is_expert, is_collectable,
+                job_id, outcome,
+                final_progress, max_progress, final_quality, max_quality,
+                target_quality, max_durability, total_steps, uploaded_at
+             FROM sessions
+             WHERE outcome != 'aborted'
+             ORDER BY started_at DESC, rowid DESC
+             LIMIT ?1"
+        };
+        let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map(params![limit as i64], |row| {
             Ok(HistorySessionSummary {
                 id: row.get(0)?,

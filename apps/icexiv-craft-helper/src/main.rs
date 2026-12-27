@@ -3107,7 +3107,8 @@ mod tests {
         assert_eq!(state.history_recent[0].total_steps, 2);
 
         // Close window mid-craft beyond the 10s Suspended grace window -> must finalize as Aborted
-        // with full [step #1, step #2] trajectory
+        // internally in history.db (for 3-minute seamless resume), while completely hidden from
+        // sidebar `history_recent` and `history_stats.total_sessions`!
         for i in 0..4 {
             let p_close = ingest(
                 &mut pipeline,
@@ -3118,15 +3119,22 @@ mod tests {
             );
             state.apply_runtime_sample(p_close);
         }
-        assert_eq!(state.history_recent.len(), 1);
         assert_eq!(
-            state.history_recent[0].outcome,
-            telemetry::HistoryOutcome::Aborted
+            state.history_recent.len(),
+            0,
+            "aborted session must be hidden from sidebar recent history"
         );
-        assert_eq!(state.history_recent[0].total_steps, 2);
+        assert_eq!(
+            state.history_stats.total_sessions, 0,
+            "aborted session must not inflate sidebar total craft count"
+        );
+        let raw_db_rows = state.history_db.list_recent_sessions(10).expect("raw rows");
+        assert_eq!(raw_db_rows.len(), 1);
+        assert_eq!(raw_db_rows[0].outcome, telemetry::HistoryOutcome::Aborted);
+        assert_eq!(raw_db_rows[0].total_steps, 2);
         let aborted_rec = state
             .history_db
-            .load_session(&state.history_recent[0].id)
+            .load_session(&raw_db_rows[0].id)
             .expect("load aborted session")
             .expect("aborted session exists");
         assert_eq!(aborted_rec.steps.len(), 2);
@@ -3142,8 +3150,8 @@ mod tests {
             16_000,
         );
         state.apply_runtime_sample(p_c1);
-        // Still only the 1 previous aborted session until an action is taken in the new craft
-        assert_eq!(state.history_recent.len(), 1);
+        // Still zero visible sessions until an action is taken in the new craft
+        assert_eq!(state.history_recent.len(), 0);
 
         let obs_c2 = SynthesisObservation {
             window_open: true,
@@ -3163,7 +3171,7 @@ mod tests {
         };
         let p_c2 = ingest(&mut pipeline, &worker_cfg, obs_c2, Some(false), 16_500);
         state.apply_runtime_sample(p_c2);
-        assert_eq!(state.history_recent.len(), 2);
+        assert_eq!(state.history_recent.len(), 1);
         assert_eq!(
             state.history_recent[0].outcome,
             telemetry::HistoryOutcome::InProgress
@@ -3192,7 +3200,7 @@ mod tests {
             );
             state.apply_runtime_sample(p_c_done);
         }
-        assert_eq!(state.history_recent.len(), 2);
+        assert_eq!(state.history_recent.len(), 1);
         assert_eq!(
             state.history_recent[0].outcome,
             telemetry::HistoryOutcome::Completed
@@ -3237,7 +3245,7 @@ mod tests {
             22_000,
         );
         state.apply_runtime_sample(p_s1);
-        assert_eq!(state.history_recent.len(), 2);
+        assert_eq!(state.history_recent.len(), 1);
 
         let obs_s1_qi = SynthesisObservation {
             observed_buffs: Some(ObservedCraftingBuffs {
@@ -3251,7 +3259,7 @@ mod tests {
         state.apply_runtime_sample(p_s1_qi);
         assert_eq!(
             state.history_recent.len(),
-            3,
+            2,
             "same-step QuickInnovation is a real crafting action and must start recording"
         );
         assert_eq!(
@@ -3269,11 +3277,18 @@ mod tests {
             );
             state.apply_runtime_sample(p_close);
         }
-        assert_eq!(state.history_recent.len(), 3);
+        // Aborted session is hidden in UI (only the 1 completed session stays visible),
+        // while still retained briefly in SQLite for seamless resume.
+        assert_eq!(state.history_recent.len(), 1);
         assert_eq!(
             state.history_recent[0].outcome,
-            telemetry::HistoryOutcome::Aborted
+            telemetry::HistoryOutcome::Completed
         );
+        let raw_after = state
+            .history_db
+            .list_recent_sessions(10)
+            .expect("raw after");
+        assert_eq!(raw_after[0].outcome, telemetry::HistoryOutcome::Aborted);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -3893,6 +3908,18 @@ mod tests {
         assert_eq!(live.history_stats.total_sessions, total_before - 1);
         assert_eq!(live.chart_mode, crate::chart::ChartSourceMode::Live);
 
+        // Verify sidebar never shows any 中断 (Aborted) badge or row even if history.db has one
+        assert!(
+            replay_texts.iter().all(|t| t.text != "中断"),
+            "sidebar and replay UI must never render 中断 badges"
+        );
+        assert!(
+            live.history_recent
+                .iter()
+                .all(|r| r.outcome != telemetry::HistoryOutcome::Aborted),
+            "history_recent must exclude all Aborted rows"
+        );
+
         // 4. Manual stats validation & cancel/apply flow
         live.update(Message::EnterManualStatsOverride);
         assert!(live.stats_editing);
@@ -4175,8 +4202,9 @@ mod tests {
         assert_eq!(state.history_recent[0].id, original_session_id);
         assert_eq!(state.live.synthesis_relocation_offset, (180.0, 90.0));
 
-        // Phase B: Long 12.0s panel drag (> 10s Suspended grace -> briefly Aborted), then resume at
-        // step 22 -> SQLite `find_recent_resumable_session` + `reopen_session` stitches the SAME row!
+        // Phase B: Long 12.0s panel drag (> 10s Suspended grace -> briefly Aborted in SQLite,
+        // completely hidden from UI sidebar), then resume at step 22 -> SQLite
+        // `find_recent_resumable_session` + `reopen_session` stitches the SAME row back into UI!
         for i in 0..5 {
             feed(
                 &mut pipeline,
@@ -4186,11 +4214,14 @@ mod tests {
                 6_000 + i * 3_000,
             );
         }
-        assert_eq!(state.history_recent.len(), 1);
         assert_eq!(
-            state.history_recent[0].outcome,
-            telemetry::HistoryOutcome::Aborted
+            state.history_recent.len(),
+            0,
+            "temporarily aborted craft must not surface as 中断 in UI sidebar"
         );
+        let raw_mid = state.history_db.list_recent_sessions(5).expect("raw mid");
+        assert_eq!(raw_mid.len(), 1);
+        assert_eq!(raw_mid[0].outcome, telemetry::HistoryOutcome::Aborted);
 
         let obs_s22 = SynthesisObservation {
             step: Some(22),

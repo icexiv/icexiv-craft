@@ -5909,9 +5909,9 @@ mod tests {
             // Compare against 0-sim raw oracle2 softmax prior
             let raw_out = oracle2.evaluate_features(&b.features);
             let mut max_l = f32::NEG_INFINITY;
-            for i in 0..NUM_ACTIONS {
+            for (i, &logit) in raw_out.policy_logits.iter().enumerate().take(NUM_ACTIONS) {
                 if (b.legal_mask & (1u64 << i)) != 0 {
-                    max_l = max_l.max(raw_out.policy_logits[i]);
+                    max_l = max_l.max(logit);
                 }
             }
             let mut raw_pi = [0.0f32; ACT_DIM];

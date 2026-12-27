@@ -482,6 +482,40 @@ class TestDualArchExportAndVerify(unittest.TestCase):
                         self.assertLess(rep["steps_max_err"], 1e-3)
                         self.assertLess(rep["aux_max_err"], 1e-5)
 
+    def test_hl_gauss_ordinal_smooth_and_z_loss_apply_only_to_hl_gauss(self) -> None:
+        torch.manual_seed(17)
+        x = torch.randn(12, 128)
+        u_t = torch.rand(12)
+        s_t = torch.rand(12) * 120.0
+        aux_t = torch.rand(12, 6)
+
+        cfg_reg = CraftV1LossConfig(hl_ord_smooth_weight=2e-3, hl_z_loss_weight=5e-4)
+        cfg_zero = CraftV1LossConfig(hl_ord_smooth_weight=0.0, hl_z_loss_weight=0.0)
+
+        # Model A (scalar): HL-Gauss regularizers must contribute strictly 0.0
+        ma = CraftV1Net(CraftV1Config.old_in_icxv(hidden_dim=32, num_blocks=1))
+        out_a = ma(x)
+        la_reg = ma.compute_value_heads_loss(out_a, u_t, s_t, aux_t, loss_cfg=cfg_reg)
+        la_zero = ma.compute_value_heads_loss(out_a, u_t, s_t, aux_t, loss_cfg=cfg_zero)
+        self.assertAlmostEqual(
+            float(la_reg["loss_value_total"].item()),
+            float(la_zero["loss_value_total"].item()),
+            places=7,
+        )
+
+        # Model B (hl_gauss): HL-Gauss regularizers must add exact positive smooth + Z-loss penalty
+        mb = CraftV1Net(CraftV1Config.new_clean_icxv(hidden_dim=32, num_blocks=1))
+        out_b = mb(x)
+        lb_reg = mb.compute_value_heads_loss(out_b, u_t, s_t, aux_t, loss_cfg=cfg_reg)
+        lb_zero = mb.compute_value_heads_loss(out_b, u_t, s_t, aux_t, loss_cfg=cfg_zero)
+        w_u = mb.value_head.weight[: mb.u_dim].float()
+        exp_smooth = (w_u[1:] - w_u[:-1]).pow(2).mean()
+        exp_z = torch.logsumexp(out_b["u_logits"].float(), dim=-1).pow(2).mean()
+        exp_delta = 2e-3 * exp_smooth + 5e-4 * exp_z
+        actual_delta = lb_reg["loss_value_total"] - lb_zero["loss_value_total"]
+        self.assertGreater(float(actual_delta.item()), 0.0)
+        self.assertAlmostEqual(float(actual_delta.item()), float(exp_delta.item()), places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

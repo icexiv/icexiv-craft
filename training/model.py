@@ -727,7 +727,15 @@ class CraftV1Net(nn.Module):
             assert self.hl_u is not None and self.hl_steps is not None
             loss_u = self.hl_u.loss(out["u_logits"], u_t, sample_weight=w)
             loss_steps = self.hl_steps.loss(out["steps_logits"], steps_rem.float(), sample_weight=w)
+            hl_reg = torch.zeros((), device=u_t.device, dtype=torch.float32)
+            if float(cfg.hl_ord_smooth_weight) > 0.0 and self.u_dim >= 2:
+                w_u = self.value_head.weight[: self.u_dim].float()
+                hl_reg = hl_reg + float(cfg.hl_ord_smooth_weight) * (w_u[1:] - w_u[:-1]).pow(2).mean()
+            if float(cfg.hl_z_loss_weight) > 0.0:
+                z_per_sample = torch.logsumexp(out["u_logits"].float(), dim=-1).pow(2)
+                hl_reg = hl_reg + float(cfg.hl_z_loss_weight) * ((z_per_sample * w).sum() / w_sum)
         else:
+            hl_reg = torch.zeros((), device=u_t.device, dtype=torch.float32)
             u_bce = F.binary_cross_entropy_with_logits(
                 out["u_logits"].float().squeeze(-1),
                 u_t,
@@ -765,7 +773,7 @@ class CraftV1Net(nn.Module):
         ).mean(dim=-1)
         loss_aux = (aux_bce_per_sample * w).sum() / w_sum
 
-        loss_value_total = cfg.w_u * loss_u + cfg.w_s * loss_steps + cfg.w_aux * loss_aux
+        loss_value_total = cfg.w_u * loss_u + cfg.w_s * loss_steps + cfg.w_aux * loss_aux + hl_reg
         return {
             "loss_u": loss_u,
             "loss_steps": loss_steps,
@@ -827,6 +835,9 @@ class CraftV1LossConfig:
     aux_label_smoothing: float = 0.02  # Applied only to binary aux cols [0,1,3,4,5]; col 2 untouched
     scalar_steps_huber_delta: float = 0.10
     scalar_steps_loss_scale: float = 10.0  # 1/delta scaling so scalar Huber grad matches HL-Gauss scale
+    # R2 zero-inference-cost HL-Gauss stability regularizers (active strictly in value_head_mode=="hl_gauss")
+    hl_ord_smooth_weight: float = 2e-3
+    hl_z_loss_weight: float = 5e-4
 
 
 def masked_policy_kl_per_sample(

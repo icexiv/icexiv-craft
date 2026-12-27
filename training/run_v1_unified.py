@@ -733,16 +733,24 @@ def parse_rust_summary_stdout(stdout: str) -> Dict[str, Any]:
         (r"comp=([0-9.]+)%", "completion_rate", 0.01),
         (r"full=([0-9.]+)%", "full_goal_rate", 0.01),
         (r"util=([0-9.]+)", "mean_utility", 1.0),
-        (r"records=(\d+)", "records", 1.0),
+        (r"\brecords=(\d+)", "records", 1.0),
         (r"breaks=(\d+)", "breaks", 1.0),
         (r"timeouts=(\d+)", "timeouts", 1.0),
-        (r"eps_per_s=([0-9.]+)", "eps_per_s", 1.0),
+        (r"\beps_per_s=([0-9.]+)", "eps_per_s", 1.0),
         (r"(?:elapsed_s|wall)=([0-9.]+)s?", "elapsed_s", 1.0),
     ):
         m = re.search(pat, stdout)
         if m:
             val = float(m.group(1)) * scale
             out[key] = int(val) if key in ("records", "breaks", "timeouts") else val
+    if "records" not in out:
+        m_rec = re.search(r"(\d+)\s+records", stdout)
+        if m_rec:
+            out["records"] = int(m_rec.group(1))
+    if "eps_per_s" not in out:
+        m_eps = re.search(r"([0-9.]+)\s+eps/s", stdout)
+        if m_eps:
+            out["eps_per_s"] = float(m_eps.group(1))
     return out
 
 

@@ -403,18 +403,25 @@ pub enum OrbTransitionModel {
     },
 }
 
-/// 实机校准出球模型超参数配置（Bayesian Dirichlet 收缩后验，来源：49 份国服 7.55 JSONL 1,140 条干净转移）
+/// 出球模型经验校准参数配置（Bayesian Dirichlet 收缩拟合）。
+///
+/// 溯源与适用说明：
+/// - 默认参数由作者私有国服 7.55 制作日志（49 份 JSONL、1,140 条有效转移）做 Dirichlet 收缩拟合得到；
+///   原始日志未随公开仓库分发，其中 `Flag=1523` 的两回合 `Robust` HMM 属于经验建模假设而非服务端公开公式。
+/// - 在独立 56 题 250 步基准及 7.55 水道 200 局「社区无 HMM / 静态球表」敏感性对照中，
+///   `RL-PUCT 20ms` 达标率（dataset HMM 97.5% vs community 无 HMM 98.0%）与求解器排序均不依赖该假设。
+/// - 任何社区导出的去隐私 JSONL 日志均可通过仓库内 `scripts/verify_orb_calibration.py` 独立复核或重新拟合。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CalibratedOrbModel {
-    /// 是否启用实机校准（`false` 时完全回退为原冻结静态 EXD 表）
+    /// 是否启用经验校准（`false` 时完全回退为静态 EXD 表）
     pub enabled: bool,
-    /// Lv90-100 常规 4 球 `Normal -> (Normal, Good, Excellent)` 后验概率（社区 86/12/2% M=100 先验 + 实机 N=307）
+    /// Lv90-100 常规 4 球 `Normal -> (Normal, Good, Excellent)` 收缩后验（社区 86/12/2% M=100 先验 + 私有采样 N=307）
     pub std_endgame_from_normal: [f32; 3],
     /// Lv63-89 常规 4 球 `Normal -> (Normal, Good, Excellent)`（保留品质保证特性 + 精确 Good/Poor->Normal）
     pub std_mid_from_normal: [f32; 3],
     /// Lv1-62 常规 4 球 `Normal -> (Normal, Good, Excellent)`
     pub std_low_from_normal: [f32; 3],
-    /// `Flag=1523` 水道高难 `Robust` 2-turn HMM 新鲜抽样权重（M=150 EXD 先验 + N_fresh≈721 实机贝叶斯收缩）
+    /// `Flag=1523` 水道高难 `Robust` 2-turn HMM 新鲜抽样经验权重（EXD 先验 M=150 + 私有采样 N_fresh≈721 收缩）
     pub flag1523_p_sturdy_fresh: f32,
     pub flag1523_p_robust_fresh: f32,
     /// `[Normal, Good, Centered, Pliant, Malleable, Primed]` 新鲜抽样权重（与 p_S + p_R 总和为 1.0）
@@ -428,18 +435,18 @@ impl Default for CalibratedOrbModel {
 }
 
 impl CalibratedOrbModel {
-    /// 国服 7.55 实机校准默认参数（Bayesian Dirichlet 收缩后验，避免对未观测 47 个 Flag 过拟合）
+    /// 国服 7.55 经验校准默认参数（Bayesian Dirichlet 收缩后验；复核脚本见 `scripts/verify_orb_calibration.py`）
     pub const fn cn_live_755() -> Self {
         Self {
             enabled: true,
-            // Prior: (86, 12, 2) [M=100] + Observed Lv100 From-Normal (264, 37, 6) [N=307] -> /407
+            // Prior: (86, 12, 2) [M=100] + private Lv100 From-Normal counts (264, 37, 6) [N=307] -> /407
             std_endgame_from_normal: [0.85995, 0.12039, 0.01966],
             std_mid_from_normal: [0.71, 0.25, 0.04],
             std_low_from_normal: [0.76, 0.20, 0.04],
-            // Flag=1523 Bayesian shrinkage (EXD prior M=150 + N_fresh=720.5 real CN transitions):
+            // Flag=1523 Bayesian shrinkage (EXD prior M=150 + private N_fresh≈720.5 transitions):
             // MLE: p_S=0.1069, p_R=0.0909 -> shrunk: p_S=0.1074, p_R=0.0924 (marginal Sturdy = 26.75%)
             // Non-Sturdy fresh (sum = 0.8002): Normal=0.1835, Good=0.1331, Centered=0.1341, Pliant=0.1458, Malleable=0.0945, Primed=0.1092
-            // Marginal Pliant = 0.1458 / 1.0924 = 13.35% (emp 13.87%, old sim 10.71%)
+            // Marginal Pliant = 0.1458 / 1.0924 = 13.35%
             flag1523_p_sturdy_fresh: 0.1074,
             flag1523_p_robust_fresh: 0.0924,
             flag1523_fresh_non_sturdy: [0.1835, 0.1331, 0.1341, 0.1458, 0.0945, 0.1092],

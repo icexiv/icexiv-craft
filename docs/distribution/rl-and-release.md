@@ -83,3 +83,52 @@
   - 每次发布 `dev-build` 前自动清空 GitHub Release `dev-build` 下的全部旧资产，并更新 Release 标题（包含短 commit 与 build 号）和描述（包含完整 commit、构建时间、近期变更摘要与 SHA-256 校验表），保证该 Release 仅保留最新一套资产与 `icexiv-craft-helper.json`；
   - 应用内 `crates/updater` 对 `dev` 通道优先通过单调递增的 `(build, attempt)` 与 `commit` 判定新版本（缺失 `build` 时回退至 `commit` + `published_at`），下载阶段以 `size` + `sha256` 校验防御 CDN 陈旧缓存并自动回退至 GitHub Release；
 - NixOS（`/nix/store` 或 `--features nix-package`）与只读安装目录/只读 macOS 卷自动降级为只检查更新，不执行原地替换。
+
+## 4. `craft-rl-v1` 模型卡、评测口径与校准说明
+
+### 4.1 权重来源与零重训搜索引擎升级
+
+- **`craft-rl-v1.bin`（`model-v1`，EXPV v5）**：`64d / 192h / 3 ResBlocks / 35 actions / 4 value heads`，`245,415` 参数，体积 `982,184 B`。该权重并非从随机初始化训练，而是在已有预训练基座上经过 `48 iter`（`9,216` 局自博弈，约 `208s`）的 warm-start 微调得到；上游基座的完整历史训练链未随公开仓分发。
+- **零重训搜索引擎升级**：不改变 EXPV v5 权重与 `model-v1` 文件，仅升级 `crates/craft-rl` 搜索层（默认引擎切为 `RL-PUCT`，引入显式 Chance-Node DAG、32k 有界 TT、跨步树复用、独立 MIT `ProgressFinishOracle` 确定性收尾及 `CollectibleGoalMode::{MultiTier, TopTier}` 目标预设）。
+
+### 4.2 评测轨道区分与硬件前提
+
+以下两组数据均在 **`AMD Ryzen 9 9950X3D2`** 上实测。墙钟时间预算（`20ms` / `50ms`）对应的实际强度取决于 CPU 单核/多核模拟吞吐（`sims/step`），在较慢 CPU 上会按实际模拟次数平滑回落。
+
+#### 轨道 A：站内同分布 840 局评测（`icexiv-craft-rl eval`，12 线程 50ms）
+
+该套件包含与训练阶段同源的 7.55 水道硬门槛 preset，属于**同分布（in-distribution）评测**。manifest 中记录的 `U = 0.9204` 是该表 11/12 组配置里最高的 `SH-Det 50ms [Auto]` 结果，同表对照如下：
+
+| 配置（50ms / 12 线程） | `P_comp` | `P_full` | `U_raw` | 平均步数 | 均模拟数/步 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `Pure RL [u=0.00]` | 92.7% | 82.4% | 0.8520 | 46.67 | 0 |
+| `PUCT 50ms [Auto]` | 94.3% | 88.0% | 0.9030 | 44.84 | 35,910 |
+| `SH-Det 50ms [Auto]` | 95.5% | 89.3% | 0.9204 | 44.02 | 22,858 |
+
+#### 轨道 B：跨版本 OOD 外部基准（`craft-solver-bench`，56 题 250 步，单线程，新版推理搜索复用 `model-v1`）
+
+56 题覆盖 2.x–7.x（37 常规 × 30 局 + 19 高难 × 50 局，`max_steps = 250`，`sha256_domain_separated_v2`），除 7.55 水道外均为训练未见的跨版本配方：
+
+| 求解器（单线程） | 全集达标 (56) | 完工率 (56) | 高难达标 (19) | 高难均步 | 高难 `sims/step` | Peak RSS |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Pure RL`（`craft-rl-v1` + Oracle） | 89.19% | 99.94% | 84.11% | 45.45 | 0 | 4.79 MiB |
+| `RL-PUCT 20ms`（默认 `MultiTier`） | 95.37% | 99.93% | 90.74% | 44.22 | 1,779 | 10.99 MiB |
+| `RL-PUCT 20ms`（`TopTier` 预设） | 96.35% | 99.93% | 93.26% | 44.81 | 1,892 | 11.60 MiB |
+| `SH-Det 20ms`（`MultiTier`） | 95.29% | 99.96% | 90.32% | 47.95 | 1,235 | 8.91 MiB |
+| `SH-Det 50ms`（`MultiTier`） | 95.85% | 99.93% | 91.26% | 47.46 | 3,310 | 11.75 MiB |
+
+### 4.3 `CalibratedOrbModel::cn_live_755()` 校准溯源与复核
+
+- `crates/craft-sim/src/sim.rs` 中的 `CalibratedOrbModel::cn_live_755()` 是基于作者私有国服 7.55 制作日志（49 份 JSONL、1,140 条干净转移）做 Bayesian Dirichlet 收缩得到的经验参数，原始私有日志未随开源仓分发；其中 `Flag=1523` 的两回合 `Robust` HMM 属于经验建模假设。
+- 在 7.55 水道 200 局独立对照中，`RL-PUCT 20ms` 在 `dataset` HMM 口径下达标率 `97.5%`（完工 `100.0%`），在 `community` 无 HMM 静态球表口径下达标率 `98.0%`（完工 `99.5%`），核心胜率与排序不依赖该假设。
+- 仓库提供纯 Python 标准库脚本 `scripts/verify_orb_calibration.py`，可用于校验已公布常数的收缩代数关系或基于社区导出的去隐私 JSONL 日志重新拟合对比：
+
+```sh
+python3 scripts/verify_orb_calibration.py --self-check
+python3 scripts/verify_orb_calibration.py --jsonl /path/to/exported_history.jsonl
+```
+
+### 4.4 已知范围边界
+
+- **动作空间**：`EXPV v1..v5` 的 35 动作集不包含 `MaterialMiracle`、`FinalAppraisal` 与 `TrainedEye`；
+- **系统边界**：离线模拟器基准输入的是无噪声精确状态，未覆盖真实桌面端截屏 OCR 与状态追踪可能引入的读数误差。

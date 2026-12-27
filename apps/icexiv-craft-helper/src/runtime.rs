@@ -1,5 +1,5 @@
 //! Real background read-only capture, `.DAT` hot-reload, vision, state-tracking,
-//! and `RL-SH` (`ExpertOnlineSolver`) runtime pipeline for `icexiv-craft-helper`.
+//! and `RL-PUCT` (`ExpertOnlineSolver`) runtime pipeline for `icexiv-craft-helper`.
 //!
 //! Strictly 100% read-only: zero keyboard/mouse input injection.
 
@@ -437,10 +437,19 @@ struct SolveConfigSignature {
     solver_rev: u64,
 }
 
-/// Headlessly unit-testable capture-observation -> tracker -> casting-gate -> SH-Det solver pipeline.
+struct CachedOnlineSolver {
+    engine: ExpertSolverEngine,
+    model_rev: u64,
+    budget_ms: u64,
+    speed_sig: (bool, u32),
+    solver: ExpertOnlineSolver,
+}
+
+/// Headlessly unit-testable capture-observation -> tracker -> casting-gate -> RL-PUCT solver pipeline.
 pub struct LiveCopilotPipeline {
     tracker: ExpertStateTracker,
     limits_stabilizer: RecipeLimitsStabilizer,
+    cached_solver: Option<CachedOnlineSolver>,
     cached_solve: Option<ExpertSolveOutput>,
     cached_solve_step: Option<u16>,
     closed_streak: u8,
@@ -474,6 +483,7 @@ impl LiveCopilotPipeline {
         Self {
             tracker: ExpertStateTracker::new(init_spec),
             limits_stabilizer: RecipeLimitsStabilizer::new(),
+            cached_solver: None,
             cached_solve: None,
             cached_solve_step: None,
             closed_streak: 0,
@@ -505,6 +515,12 @@ impl LiveCopilotPipeline {
 
     pub fn take_need_gcd_baseline_reset(&mut self) -> bool {
         std::mem::take(&mut self.need_gcd_baseline_reset)
+    }
+
+    fn reset_solver_search_cache(&self) {
+        if let Some(entry) = &self.cached_solver {
+            entry.solver.reset_search_cache();
+        }
     }
 
     fn clear_casting_gate(&mut self, request_gcd_reset: bool) {
@@ -602,6 +618,7 @@ impl LiveCopilotPipeline {
             self.last_reset_seq = cfg.reset_seq;
             self.tracker.reset();
             self.limits_stabilizer.clear();
+            self.reset_solver_search_cache();
             self.cached_solve = None;
             self.cached_solve_step = None;
             self.closed_streak = 0;
@@ -730,6 +747,7 @@ impl LiveCopilotPipeline {
                     }
                     let _ = self.tracker.ingest_observation(&obs);
                     self.limits_stabilizer.clear();
+                    self.reset_solver_search_cache();
                     self.cached_solve = None;
                     self.cached_solve_step = None;
                     self.last_solve_cfg_sig = None;
@@ -852,6 +870,7 @@ impl LiveCopilotPipeline {
             let stabilized_limits = match decision {
                 LimitsDecision::Switch { limits, is_initial } => {
                     if !is_initial {
+                        self.reset_solver_search_cache();
                         self.cached_solve = None;
                         self.cached_solve_step = None;
                         self.clear_casting_gate(true);
@@ -1039,6 +1058,7 @@ impl LiveCopilotPipeline {
 
         let is_terminal_state = self.tracker.state().is_terminal(self.tracker.spec());
         if is_terminal_state {
+            self.reset_solver_search_cache();
             self.cached_solve = None;
             self.cached_solve_step = None;
             self.last_solve_cfg_sig = None;
@@ -1061,6 +1081,7 @@ impl LiveCopilotPipeline {
                 || self.tracker.state().step < prev_step
                 || recipe_switched_before_start
             {
+                self.reset_solver_search_cache();
                 let sp = self.tracker.spec();
                 let st_now = *self.tracker.state();
                 self.active_telemetry_recipe = Some(Self::build_telemetry_recipe(sp));
@@ -1084,7 +1105,7 @@ impl LiveCopilotPipeline {
             }
         }
 
-        // 5. Solve with `RL-SH` (`ExpertSolverEngine::RlShDet`), gracefully falling back to `HeuristicMcts`.
+        // 5. Solve with `RL-PUCT` (`ExpertSolverEngine::RlPuct`), gracefully falling back to `HeuristicMcts`.
         let effective_engine = ExpertSolverEngine::default_for_weights(rl_model.is_some());
         let budget_ms = if rl_model.is_some() { 50 } else { 180 };
         let cur_spec = self.tracker.spec();
@@ -1124,17 +1145,39 @@ impl LiveCopilotPipeline {
             if let Some(cb) = on_solve_start {
                 cb(state_copy.step);
             }
-            let solver = ExpertOnlineSolver::with_engine(
-                effective_engine,
-                rl_model,
-                ExpertSolverConfig {
-                    budget_ms,
-                    num_threads: 4,
-                    speed_preference: cfg.speed_preference,
-                    ..Default::default()
-                },
+            let speed_sig = cfg.speed_preference.signature_bits();
+            let need_rebuild = !matches!(
+                &self.cached_solver,
+                Some(entry)
+                    if entry.engine == effective_engine
+                        && entry.model_rev == cfg.model_rev
+                        && entry.budget_ms == budget_ms
+                        && entry.speed_sig == speed_sig
             );
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            if need_rebuild {
+                self.cached_solver = Some(CachedOnlineSolver {
+                    engine: effective_engine,
+                    model_rev: cfg.model_rev,
+                    budget_ms,
+                    speed_sig,
+                    solver: ExpertOnlineSolver::with_engine(
+                        effective_engine,
+                        rl_model,
+                        ExpertSolverConfig {
+                            budget_ms,
+                            num_threads: 4,
+                            speed_preference: cfg.speed_preference,
+                            ..Default::default()
+                        },
+                    ),
+                });
+            }
+            let solver = &self
+                .cached_solver
+                .as_ref()
+                .expect("solver initialized")
+                .solver;
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 solver.solve(&state_copy, &spec_copy)
             })) {
                 Ok(out) => {

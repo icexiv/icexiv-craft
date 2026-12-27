@@ -21,11 +21,11 @@ use craft_sim::{
 /// 高难/通用在线求解引擎模式
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExpertSolverEngine {
-    /// RL 策略价值网 + Time-Adaptive Sequential Halving (`SH-Det`, `c_visit=50, c_scale=0.10`, `CompletedQVisitMatch`) + 校准 HMM 转移先验（有权重时默认优先）
+    /// RL 策略价值网 + Time-Adaptive Sequential Halving (`SH-Det`, Top-12, `DualPuct` 内部选择, 对数封顶 `sigma(q)`) + 显式 Chance Node
     RlShDet,
-    /// RL 策略价值网 + 标准 Chance-Node PUCT + 确定性斩杀 + 低耐生存护栏
+    /// RL 策略价值网 + 显式 Chance-Node DAG PUCT + 跨步树复用 + 确定性斩杀 + 低耐生存护栏（有权重时默认优先）
     RlPuct,
-    /// 零搜索 RL 策略 Argmax + 低耐生存护栏（< 50μs 极速响应）
+    /// 零搜索 RL 策略 Argmax + ProgressFinishOracle 安全掩码（< 50μs 极速响应）
     PureRl,
     /// 启发式 Expecti-MCTS（无权重时自动平滑回退）
     #[default]
@@ -34,15 +34,15 @@ pub enum ExpertSolverEngine {
 
 impl ExpertSolverEngine {
     pub const ALL: [Self; 4] = [
-        Self::RlShDet,
         Self::RlPuct,
+        Self::RlShDet,
         Self::PureRl,
         Self::HeuristicMcts,
     ];
 
     pub const fn default_for_weights(has_rl_weights: bool) -> Self {
         if has_rl_weights {
-            Self::RlShDet
+            Self::RlPuct
         } else {
             Self::HeuristicMcts
         }
@@ -68,11 +68,13 @@ impl ExpertSolverEngine {
 
     pub const fn description_cn(self) -> &'static str {
         match self {
-            Self::RlShDet => {
-                "策略价值网 + 时间自适应 Sequential Halving (SH-Det) + 校准 HMM 转移先验（50~150ms 推荐默认）"
+            Self::RlPuct => {
+                "策略价值网 + 显式 Chance-Node DAG PUCT + 跨步树复用 + 斩杀线与低耐护栏（20~50ms 推荐默认）"
             }
-            Self::RlPuct => "策略价值网引导标准 PUCT + 斩杀线 + 低耐护栏（50~150ms）",
-            Self::PureRl => "零搜索策略 Argmax + 低耐护栏（< 50μs 极速响应）",
+            Self::RlShDet => {
+                "策略价值网 + 时间自适应 Sequential Halving (SH-Det) + 内部 PUCT（50~150ms 宽预算稳健备选）"
+            }
+            Self::PureRl => "零搜索策略 Argmax + 确定性收尾安全掩码（< 50μs 极速响应）",
             Self::HeuristicMcts => "纯启发式 Expecti-MCTS（无 RL 权重时自动回退）",
         }
     }

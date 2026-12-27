@@ -1139,7 +1139,7 @@ fn sanitize_engine_label(raw: &str) -> String {
         .take(32)
         .collect();
     if clean.is_empty() {
-        "RL-SH".to_string()
+        "RL-PUCT".to_string()
     } else {
         clean
     }
@@ -1148,6 +1148,7 @@ fn sanitize_engine_label(raw: &str) -> String {
 const fn solver_mode_to_str(mode: TelemetrySolverMode) -> &'static str {
     match mode {
         TelemetrySolverMode::RlPuct => "rl_puct",
+        TelemetrySolverMode::RlShDet => "rl_sh_det",
         TelemetrySolverMode::PureRl => "pure_rl",
         TelemetrySolverMode::Heuristic => "heuristic",
     }
@@ -1155,6 +1156,7 @@ const fn solver_mode_to_str(mode: TelemetrySolverMode) -> &'static str {
 
 fn solver_mode_from_str(s: &str) -> TelemetrySolverMode {
     match s {
+        "rl_sh_det" => TelemetrySolverMode::RlShDet,
         "pure_rl" => TelemetrySolverMode::PureRl,
         "heuristic" | "raphael" => TelemetrySolverMode::Heuristic,
         _ => TelemetrySolverMode::RlPuct,

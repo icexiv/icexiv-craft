@@ -161,7 +161,7 @@ fn expv_v1_to_v5_roundtrip_sh_det_conservation_and_specialist_blocking() {
 
     assert_eq!(
         ExpertSolverEngine::default_for_weights(true),
-        ExpertSolverEngine::RlShDet
+        ExpertSolverEngine::RlPuct
     );
     assert_eq!(
         ExpertSolverEngine::default_for_weights(false),

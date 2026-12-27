@@ -50,6 +50,7 @@ pub const FORBIDDEN_PII_KEYS: &[&str] = &[
 #[serde(rename_all = "snake_case")]
 pub enum TelemetrySolverMode {
     RlPuct,
+    RlShDet,
     PureRl,
     Heuristic,
 }

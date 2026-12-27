@@ -1,6 +1,6 @@
 //! Pure-local interactive UI debugging sandbox (`--sim`).
 //!
-//! Drives the real `ExpertOnlineSolver` (`SH-Det` 50ms + local `craft-rl-v1` weights when
+//! Drives the real `ExpertOnlineSolver` (`RL-PUCT` 50ms + local `craft-rl-v1` weights when
 //! present, graceful `HeuristicMcts` fallback otherwise), real `ExpertSim` physics + `CN 7.55`
 //! orb transition model (`CalibratedOrbModel::cn_live_755` with 2-Turn Robust HMM), real
 //! `Overlay` HUD pipeline, and an isolated in-memory SQLite `HistoryDb` — strictly zero writes
@@ -135,6 +135,14 @@ pub struct SimFinishedSession {
     pub total_steps: u16,
 }
 
+struct CachedSimSolver {
+    engine: ExpertSolverEngine,
+    model_ptr: usize,
+    budget_ms: u64,
+    speed_sig: (bool, u32),
+    solver: ExpertOnlineSolver,
+}
+
 /// Real local interactive simulator + `ExpertOnlineSolver` driver for `--sim` mode.
 pub struct SimSandbox {
     pub scene: SimScene,
@@ -143,6 +151,7 @@ pub struct SimSandbox {
     pub state: Option<ExpertState>,
     pub last_solve: Option<ExpertSolveOutput>,
     pub hidden_hotbar_actions: HashSet<ExpertAction>,
+    cached_solver: Option<CachedSimSolver>,
     chart_points: Vec<ChartPoint>,
     steps_history: Vec<HistoryStep>,
     started_at: i64,
@@ -160,6 +169,7 @@ impl SimSandbox {
             state: None,
             last_solve: None,
             hidden_hotbar_actions: HashSet::new(),
+            cached_solver: None,
             chart_points: Vec::new(),
             steps_history: Vec::new(),
             started_at: unix_now_secs(),
@@ -197,6 +207,12 @@ impl SimSandbox {
         ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
+    fn reset_solver_search_cache(&self) {
+        if let Some(entry) = &self.cached_solver {
+            entry.solver.reset_search_cache();
+        }
+    }
+
     fn solve_state(
         &mut self,
         state: &ExpertState,
@@ -206,19 +222,43 @@ impl SimSandbox {
         budget_ms: u64,
     ) -> ExpertSolveOutput {
         let engine = ExpertSolverEngine::default_for_weights(rl_model.is_some());
-        let seed = self.next_u64();
-        let solver = ExpertOnlineSolver::with_engine(
-            engine,
-            rl_model,
-            ExpertSolverConfig {
-                budget_ms,
-                num_threads: 4,
-                speed_preference: speed_pref,
-                seed,
-                ..Default::default()
-            },
+        let model_ptr = rl_model
+            .as_ref()
+            .map_or(0usize, |m| Arc::as_ptr(m) as usize);
+        let speed_sig = speed_pref.signature_bits();
+        let need_rebuild = !matches!(
+            &self.cached_solver,
+            Some(entry)
+                if entry.engine == engine
+                    && entry.model_ptr == model_ptr
+                    && entry.budget_ms == budget_ms
+                    && entry.speed_sig == speed_sig
         );
-        solver.solve(state, spec)
+        if need_rebuild {
+            let seed = self.next_u64();
+            self.cached_solver = Some(CachedSimSolver {
+                engine,
+                model_ptr,
+                budget_ms,
+                speed_sig,
+                solver: ExpertOnlineSolver::with_engine(
+                    engine,
+                    rl_model,
+                    ExpertSolverConfig {
+                        budget_ms,
+                        num_threads: 4,
+                        speed_preference: speed_pref,
+                        seed,
+                        ..Default::default()
+                    },
+                ),
+            });
+        }
+        self.cached_solver
+            .as_ref()
+            .expect("sim solver initialized")
+            .solver
+            .solve(state, spec)
     }
 
     fn step_sim_once(
@@ -267,6 +307,7 @@ impl SimSandbox {
         self.scene = scene;
         self.hidden_hotbar_actions.clear();
         self.recorded_terminal = false;
+        self.reset_solver_search_cache();
 
         match scene {
             SimScene::Idle => {
@@ -330,6 +371,7 @@ impl SimSandbox {
         self.recipe_kind = kind;
         self.hidden_hotbar_actions.clear();
         self.recorded_terminal = false;
+        self.reset_solver_search_cache();
         self.started_at = unix_now_secs();
         self.started_ms = unix_timestamp_ms();
         self.chart_points.clear();
@@ -811,7 +853,9 @@ impl SimSandbox {
             settling_detail: None,
             terminal_outcome,
             in_deterministic_kill_zone: false,
-            engine_badge: "RL-SH".to_string(),
+            engine_badge: ExpertSolverEngine::default_for_weights(true)
+                .short_badge()
+                .to_string(),
             recipe_id: spec.recipe_id,
             item_icon_id: resolve_recipe_icon_id(spec.recipe_id, &spec.name_cn),
             recipe_name: spec.name_cn.clone(),
@@ -1103,7 +1147,9 @@ pub fn populate_sim_history_db(db: &HistoryDb) {
         model_id: "craft-rl-v1".to_string(),
         model_abi: 5,
         model_sha256: "c9c7585772ba".to_string(),
-        engine: "RL-SH".to_string(),
+        engine: ExpertSolverEngine::default_for_weights(true)
+            .short_badge()
+            .to_string(),
         solver_mode: TelemetrySolverMode::RlPuct,
         solver_strategy: TelemetrySolverStrategy::Auto,
         speed_pref: 0.48,

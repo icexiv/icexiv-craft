@@ -326,7 +326,9 @@ impl LiveCraftView {
             settling_detail: None,
             terminal_outcome: None,
             in_deterministic_kill_zone: false,
-            engine_badge: "RL-SH".to_string(),
+            engine_badge: ExpertSolverEngine::default_for_weights(true)
+                .short_badge()
+                .to_string(),
             recipe_id: None,
             item_icon_id: None,
             recipe_name: String::new(),
@@ -3227,7 +3229,9 @@ impl AppState {
                                 self.config.active_model_path = Some(inst.path);
                                 self.model_rev = self.model_rev.wrapping_add(1);
                                 self.live.engine_badge =
-                                    ExpertSolverEngine::RlShDet.short_badge().to_string();
+                                    ExpertSolverEngine::default_for_weights(true)
+                                        .short_badge()
+                                        .to_string();
                                 self.push_worker_config();
                                 self.sync_local_api_health_and_bindings();
                                 self.persist_config();
@@ -4856,19 +4860,24 @@ impl AppState {
     }
 
     pub fn telemetry_solver_info(&self) -> TelemetrySolverInfo {
+        let has_rl = self.model_store.current().is_some();
+        let engine = ExpertSolverEngine::default_for_weights(has_rl);
+        let mode = match engine {
+            ExpertSolverEngine::RlPuct => TelemetrySolverMode::RlPuct,
+            ExpertSolverEngine::RlShDet => TelemetrySolverMode::RlShDet,
+            ExpertSolverEngine::PureRl => TelemetrySolverMode::PureRl,
+            ExpertSolverEngine::HeuristicMcts => TelemetrySolverMode::Heuristic,
+        };
+        let budget_ms = if has_rl { 50 } else { 180 };
         TelemetrySolverInfo {
-            mode: if self.model_store.current().is_some() {
-                TelemetrySolverMode::RlPuct
-            } else {
-                TelemetrySolverMode::Heuristic
-            },
+            mode,
             strategy: if self.config.speed_auto {
                 TelemetrySolverStrategy::Auto
             } else {
                 TelemetrySolverStrategy::Manual
             },
             speed_pref: self.effective_speed_u(),
-            budget_ms: 50,
+            budget_ms,
         }
     }
 
@@ -5046,7 +5055,9 @@ impl AppState {
             settling_detail: None,
             terminal_outcome: None,
             in_deterministic_kill_zone: false,
-            engine_badge: "RL-SH".to_string(),
+            engine_badge: ExpertSolverEngine::default_for_weights(true)
+                .short_badge()
+                .to_string(),
             recipe_id: Some(38251),
             item_icon_id: resolve_recipe_icon_id(Some(38251), "损毁的水道部件"),
             recipe_name: "损毁的水道部件".to_string(),
@@ -6045,7 +6056,9 @@ fn populate_audit_history_db(db: &HistoryDb) {
         model_id: "craft-rl-v1".to_string(),
         model_abi: 5,
         model_sha256: "c9c7585772ba".to_string(),
-        engine: "RL-SH".to_string(),
+        engine: ExpertSolverEngine::default_for_weights(true)
+            .short_badge()
+            .to_string(),
         solver_mode: TelemetrySolverMode::RlPuct,
         solver_strategy: TelemetrySolverStrategy::Auto,
         speed_pref: 0.48,

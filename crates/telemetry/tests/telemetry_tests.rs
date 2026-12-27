@@ -205,7 +205,7 @@ fn sample_new_session(id: &str, started_at: i64, seed: u32) -> NewHistorySession
         model_id: "/home/alice/secret/models/craft-rl-v1.bin".to_string(),
         model_abi: 5,
         model_sha256: "da869f0336bbdbd928685ce024a618de".to_string(),
-        engine: "RL-SH".to_string(),
+        engine: "RL-PUCT".to_string(),
         solver_mode: TelemetrySolverMode::RlPuct,
         solver_strategy: TelemetrySolverStrategy::Auto,
         speed_pref: 0.48,
@@ -1145,4 +1145,46 @@ fn endpoint_security_rules() {
         },
     );
     assert!(matches!(err, Err(TelemetryError::InsecureEndpoint(_))));
+}
+
+#[test]
+fn telemetry_solver_mode_rl_sh_det_serde_and_sqlite_roundtrip() {
+    let encoded = serde_json::to_string(&TelemetrySolverMode::RlShDet).expect("serialize");
+    assert_eq!(encoded, "\"rl_sh_det\"");
+    let decoded: TelemetrySolverMode = serde_json::from_str(&encoded).expect("deserialize");
+    assert_eq!(decoded, TelemetrySolverMode::RlShDet);
+
+    // Legacy modes remain 100% backward compatible.
+    assert_eq!(
+        serde_json::from_str::<TelemetrySolverMode>("\"rl_puct\"").unwrap(),
+        TelemetrySolverMode::RlPuct
+    );
+    assert_eq!(
+        serde_json::from_str::<TelemetrySolverMode>("\"pure_rl\"").unwrap(),
+        TelemetrySolverMode::PureRl
+    );
+    assert_eq!(
+        serde_json::from_str::<TelemetrySolverMode>("\"heuristic\"").unwrap(),
+        TelemetrySolverMode::Heuristic
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = HistoryDb::open(tmp.path().join("sh_det.db")).expect("open");
+    let mut sess = sample_new_session("s_sh_det", 1_735_100_000, 1);
+    sess.engine = "RL-SH".to_string();
+    sess.solver_mode = TelemetrySolverMode::RlShDet;
+    db.insert_completed_session(
+        &sess,
+        HistoryOutcome::Completed,
+        1_735_100_030,
+        &sample_history_steps(3, 1),
+        11250,
+        31520,
+        3,
+        &RetentionPolicy::default(),
+    )
+    .expect("insert");
+    let loaded = db.load_session("s_sh_det").expect("load").expect("present");
+    assert_eq!(loaded.solver_mode, TelemetrySolverMode::RlShDet);
+    assert_eq!(loaded.engine, "RL-SH");
 }

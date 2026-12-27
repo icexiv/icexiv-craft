@@ -3799,8 +3799,10 @@ mod tests {
             "Replay detail view must render 步骤明细表"
         );
         assert!(
-            replay_texts.iter().all(|t| !t.text.contains("引擎 RL-SH")),
-            "Replay detail view must not leak 引擎 RL-SH"
+            replay_texts
+                .iter()
+                .all(|t| !t.text.contains("引擎 RL-PUCT") && !t.text.contains("引擎 RL-SH")),
+            "Replay detail view must not leak 引擎 RL-PUCT / RL-SH"
         );
 
         let del_id = live.selected_replay_id.clone().expect("selected replay");

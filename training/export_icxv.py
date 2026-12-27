@@ -194,10 +194,15 @@ def serialize_icxv_bytes(
     weight_dtype: Union[str, int] = "fp32",
     actions: Sequence[str] = DEFAULT_ACTIONS_38,
     feature_schema: Sequence[Tuple[int, int, int, int]] = DEFAULT_FEATURE_SCHEMA_12,
-    head_spec: Sequence[Tuple[int, int, int, int, int, float, float]] = DEFAULT_HEAD_SPEC_8,
+    head_spec: Optional[Sequence[Tuple[int, int, int, int, int, float, float]]] = None,
     metadata: Optional[Dict[str, Any]] = None,
 ) -> bytes:
-    """Serialize a `CraftV1Net` to canonical ICXV abi=1 bytes."""
+    """Serialize a `CraftV1Net` to canonical ICXV abi=1 bytes.
+
+    When `head_spec` is omitted, derives it dynamically from `model.build_head_spec()`
+    so both `hl_gauss` (with `cfg.u_min..cfg.u_max`, 38 logits) and `scalar`
+    (8 Sigmoid logits: `U_RAW [0,1]`, `E_STEPS [0,160]`, 6 Aux) export automatically.
+    """
     if isinstance(weight_dtype, str):
         key = weight_dtype.lower()
         if key == "fp32":
@@ -221,6 +226,10 @@ def serialize_icxv_bytes(
             f"got ff_dim={model.ff_dim} != hidden_dim={model.hidden_dim}"
         )
 
+    resolved_head_spec = (
+        model.build_head_spec() if head_spec is None else head_spec
+    )
+
     flags = 0
     if model.has_film and model.film is not None:
         flags |= FLAG_HAS_FILM
@@ -240,7 +249,7 @@ def serialize_icxv_bytes(
         _pack_tlv(
             TLV_HEAD_SPEC,
             TLV_FLAG_REQUIRED,
-            _encode_head_spec(head_spec, model.num_value_logits),
+            _encode_head_spec(resolved_head_spec, model.num_value_logits),
         ),
     ]
 
@@ -264,6 +273,8 @@ def serialize_icxv_bytes(
         "exporter": "icexiv-craft/training/export_icxv.py",
         "abi_version": ICXV_ABI_VERSION,
         "backbone": model.backbone,
+        "use_film": bool(flags & FLAG_HAS_FILM),
+        "value_head_mode": model.value_head_mode,
         "weight_dtype": "fp32" if dtype_code == WEIGHT_DTYPE_FP32 else "fp16",
     }
     if metadata:
@@ -370,7 +381,7 @@ def export_icxv(
     weight_dtype: Union[str, int] = "fp32",
     actions: Sequence[str] = DEFAULT_ACTIONS_38,
     feature_schema: Sequence[Tuple[int, int, int, int]] = DEFAULT_FEATURE_SCHEMA_12,
-    head_spec: Sequence[Tuple[int, int, int, int, int, float, float]] = DEFAULT_HEAD_SPEC_8,
+    head_spec: Optional[Sequence[Tuple[int, int, int, int, int, float, float]]] = None,
     metadata: Optional[Dict[str, Any]] = None,
     atomic: bool = True,
 ) -> Path:

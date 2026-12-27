@@ -10,12 +10,16 @@ Architecture locked to the ICXV v1 ABI:
     zero-initialized -> `0.5 * tanh(raw)` applied to both `delta_gamma` and `delta_beta`.
     Training applies `(1 + dg) * LN(x) + db`, which is algebraically identical to
     root-folding `eff_gamma = (1 + dg) * gamma`, `eff_beta = (1 + dg) * beta + db`.
-  - Dual 16-bin HL-Gauss (`U_raw` with micro-expanded support [-0.04, 1.04] and
-    sigma/delta=0.60 so {0,1} endpoint bias drops to +-0.0033 with smooth gradients;
-    `E_steps` in [0, 160] with sigma/delta=0.75; linear bin centers inclusive of
-    endpoints) + 6 auxiliary heads (`P_comp, P_full, E[Q/Q_max], P_tier_1..3`),
-    packed contiguously into a 38-logit value head matching ICXV v1 `HEAD_SPEC`.
-  - Balanced loss with KataGo Playout Cap masking (`is_full_search` masks policy KL).
+  - Dual value head modes locked to ICXV v1 `HEAD_SPEC`:
+    * `"hl_gauss"` (38 logits, Model B): dual 16-bin HL-Gauss (`U_raw` with unbiased
+      expanded support [-0.08, 1.08] and sigma/delta=0.75 so {0,1} endpoint bias drops
+      ~7.5x to +-0.0033 with full 0.75*delta gradient smoothness; `E_steps` in [0, 160]
+      with sigma/delta=0.75; linear bin centers inclusive of endpoints) + 6 auxiliary
+      heads (`P_comp, P_full, E[Q/Q_max], P_tier_1..3`).
+    * `"scalar"` (8 logits, Model A): `U_raw [0,1]` Sigmoid, `E_steps [0,160]` Sigmoid,
+      and 6 auxiliary Sigmoid heads, with optional `use_film=False` (zero FiLM params).
+  - Balanced loss with KataGo Playout Cap masking (`is_full_search` masks policy KL)
+    and binary auxiliary label smoothing (`aux_label_smoothing=0.02` on binary cols).
 """
 
 from __future__ import annotations
@@ -31,7 +35,9 @@ import torch.nn.functional as F
 FEATURE_DIM = 128
 NUM_ACTIONS = 38
 NUM_VALUE_LOGITS = 38
+NUM_VALUE_LOGITS_SCALAR = 8
 LAYER_NORM_EPS = 1e-5
+BINARY_AUX_INDICES: Tuple[int, ...] = (0, 1, 3, 4, 5)
 
 BACKBONE_PRELN_SILU = 1
 BACKBONE_PRELN_SWIGLU = 2
@@ -107,7 +113,7 @@ assert sum(g[2] for g in DEFAULT_FEATURE_SCHEMA_12) == FEATURE_DIM
 # (head_kind, offset, dim, transform, flags, range_min, range_max)
 # transform: 0=Identity, 1=Sigmoid, 4=HLGaussUniform
 DEFAULT_HEAD_SPEC_8: Tuple[Tuple[int, int, int, int, int, float, float], ...] = (
-    (1, 0, 16, 4, 1, -0.04, 1.04),   # U_RAW (micro-expanded support eliminates {0,1} endpoint bias)
+    (1, 0, 16, 4, 1, -0.08, 1.08),   # U_RAW (unbiased expanded support [-0.08, 1.08])
     (4, 16, 16, 4, 1, 0.0, 160.0),   # E_STEPS
     (2, 32, 1, 1, 1, 0.0, 1.0),      # P_COMP
     (3, 33, 1, 1, 1, 0.0, 1.0),      # P_FULL
@@ -117,6 +123,18 @@ DEFAULT_HEAD_SPEC_8: Tuple[Tuple[int, int, int, int, int, float, float], ...] = 
     (8, 37, 1, 1, 0, 0.0, 1.0),      # P_TIER_3
 )
 assert sum(h[2] for h in DEFAULT_HEAD_SPEC_8) == NUM_VALUE_LOGITS
+
+DEFAULT_HEAD_SPEC_SCALAR_8: Tuple[Tuple[int, int, int, int, int, float, float], ...] = (
+    (1, 0, 1, 1, 1, 0.0, 1.0),       # U_RAW (Sigmoid -> [0, 1])
+    (4, 1, 1, 1, 1, 0.0, 160.0),     # E_STEPS (Sigmoid -> [0, 160])
+    (2, 2, 1, 1, 1, 0.0, 1.0),       # P_COMP
+    (3, 3, 1, 1, 1, 0.0, 1.0),       # P_FULL
+    (5, 4, 1, 1, 0, 0.0, 1.0),       # E_QUALITY_RATIO
+    (6, 5, 1, 1, 0, 0.0, 1.0),       # P_TIER_1
+    (7, 6, 1, 1, 0, 0.0, 1.0),       # P_TIER_2
+    (8, 7, 1, 1, 0, 0.0, 1.0),       # P_TIER_3
+)
+assert sum(h[2] for h in DEFAULT_HEAD_SPEC_SCALAR_8) == NUM_VALUE_LOGITS_SCALAR
 
 
 def popcount(x: int) -> int:
@@ -340,19 +358,160 @@ class PreLnSwiGluBlock(nn.Module):
 
 @dataclass
 class CraftV1Config:
-    backbone: str = "preln_silu"  # "preln_silu" | "preln_swiglu"
+    backbone: str = "preln_silu"  # "preln_silu" | "preln_swiglu" (also accepts "pre_ln_silu"/"pre_ln_swiglu")
     feature_dim: int = FEATURE_DIM
     hidden_dim: int = 256
-    ff_dim: Optional[int] = None  # Defaults: 256 for preln_silu, 176 for preln_swiglu
+    ff_dim: Optional[int] = None  # Defaults: hidden_dim for preln_silu, 176 (H=256) / aligned_16(2/3*H) for preln_swiglu
     num_blocks: int = 4
     num_actions: int = NUM_ACTIONS
-    num_value_logits: int = NUM_VALUE_LOGITS
-    has_film: bool = True
+    num_value_logits: Optional[int] = None  # None -> auto (38 for hl_gauss, 8 for scalar)
+    use_film: Optional[bool] = None  # Model A: False (ICXV_FLAG_HAS_FILM=0, omits FILM_SPEC TLV)
+    has_film: Optional[bool] = None  # Legacy alias synced with use_film
     has_head_act: bool = True
     film_hidden: int = DEFAULT_FILM_HIDDEN
     film_scale_bound: float = DEFAULT_FILM_SCALE_BOUND
     film_apply_mask: Optional[int] = None  # Defaults to (1 << (num_blocks + 1)) - 1 = 0x1F
     cond_indices: Tuple[int, ...] = DEFAULT_COND_INDICES
+    value_head_mode: str = "hl_gauss"  # "hl_gauss" (38 logits) | "scalar" (8 logits)
+    u_bins: int = 16
+    u_min: float = -0.08
+    u_max: float = 1.08
+    u_sigma_ratio: float = 0.75
+    steps_bins: int = 16
+    steps_min: float = 0.0
+    steps_max: float = 160.0
+    steps_sigma_ratio: float = 0.75
+    num_aux: int = 6
+
+    def __post_init__(self) -> None:
+        # Normalize backbone aliases
+        bb_aliases = {
+            "pre_ln_silu": "preln_silu",
+            "preln_silu": "preln_silu",
+            "pre_ln_swiglu": "preln_swiglu",
+            "preln_swiglu": "preln_swiglu",
+        }
+        if self.backbone not in bb_aliases:
+            raise ValueError(f"unsupported backbone: {self.backbone!r}")
+        self.backbone = bb_aliases[self.backbone]
+
+        # Sync use_film and legacy has_film cleanly
+        if self.use_film is None and self.has_film is None:
+            self.use_film = True
+            self.has_film = True
+        elif self.use_film is not None and self.has_film is None:
+            self.use_film = bool(self.use_film)
+            self.has_film = self.use_film
+        elif self.use_film is None and self.has_film is not None:
+            self.has_film = bool(self.has_film)
+            self.use_film = self.has_film
+        else:
+            self.use_film = bool(self.use_film)
+            self.has_film = bool(self.has_film)
+            if self.use_film != self.has_film:
+                raise ValueError(
+                    f"conflicting use_film={self.use_film} and has_film={self.has_film}"
+                )
+
+        if self.value_head_mode not in ("hl_gauss", "scalar"):
+            raise ValueError(
+                f"unsupported value_head_mode: {self.value_head_mode!r} "
+                f"(expected 'hl_gauss' or 'scalar')"
+            )
+        if int(self.num_aux) != 6:
+            raise ValueError(f"ICXV v1 requires num_aux == 6, got {self.num_aux}")
+        if self.u_max <= self.u_min:
+            raise ValueError(f"u_max ({self.u_max}) must be > u_min ({self.u_min})")
+        if self.steps_max <= self.steps_min:
+            raise ValueError(
+                f"steps_max ({self.steps_max}) must be > steps_min ({self.steps_min})"
+            )
+
+        self.cond_indices = tuple(int(i) for i in self.cond_indices)
+
+        expected_val_logits = self.resolved_num_value_logits()
+        if self.num_value_logits is None:
+            self.num_value_logits = expected_val_logits
+        elif int(self.num_value_logits) != expected_val_logits:
+            raise ValueError(
+                f"num_value_logits={self.num_value_logits} does not match "
+                f"value_head_mode={self.value_head_mode!r} (expected {expected_val_logits})"
+            )
+
+    @classmethod
+    def old_in_icxv(
+        cls,
+        hidden_dim: int = 192,
+        num_blocks: int = 3,
+        **kwargs,
+    ) -> "CraftV1Config":
+        """Model A preset: old-model architecture in ICXV v1 ABI (no FiLM, 8-logit scalar head)."""
+        defaults = dict(
+            backbone="preln_silu",
+            hidden_dim=hidden_dim,
+            num_blocks=num_blocks,
+            use_film=False,
+            value_head_mode="scalar",
+        )
+        defaults.update(kwargs)
+        return cls(**defaults)
+
+    @classmethod
+    def new_clean_icxv(
+        cls,
+        hidden_dim: int = 192,
+        num_blocks: int = 4,
+        **kwargs,
+    ) -> "CraftV1Config":
+        """Model B preset: clean new ICXV v1 architecture (FiLM + unbiased HL-Gauss [-0.08, 1.08])."""
+        defaults = dict(
+            backbone="preln_silu",
+            hidden_dim=hidden_dim,
+            num_blocks=num_blocks,
+            use_film=True,
+            value_head_mode="hl_gauss",
+            u_min=-0.08,
+            u_max=1.08,
+            u_sigma_ratio=0.75,
+        )
+        defaults.update(kwargs)
+        return cls(**defaults)
+
+    def resolved_num_value_logits(self) -> int:
+        if self.value_head_mode == "hl_gauss":
+            return int(self.u_bins) + int(self.steps_bins) + int(self.num_aux)
+        if self.value_head_mode == "scalar":
+            return 1 + 1 + int(self.num_aux)
+        raise ValueError(f"unsupported value_head_mode: {self.value_head_mode!r}")
+
+    def build_head_spec(self) -> Tuple[Tuple[int, int, int, int, int, float, float], ...]:
+        """Build the exact ICXV v1 `HEAD_SPEC` TLV entries matching this config."""
+        if self.value_head_mode == "hl_gauss":
+            u_bins = int(self.u_bins)
+            s_bins = int(self.steps_bins)
+            aux_off = u_bins + s_bins
+            return (
+                (1, 0, u_bins, 4, 1, float(self.u_min), float(self.u_max)),
+                (4, u_bins, s_bins, 4, 1, float(self.steps_min), float(self.steps_max)),
+                (2, aux_off + 0, 1, 1, 1, 0.0, 1.0),
+                (3, aux_off + 1, 1, 1, 1, 0.0, 1.0),
+                (5, aux_off + 2, 1, 1, 0, 0.0, 1.0),
+                (6, aux_off + 3, 1, 1, 0, 0.0, 1.0),
+                (7, aux_off + 4, 1, 1, 0, 0.0, 1.0),
+                (8, aux_off + 5, 1, 1, 0, 0.0, 1.0),
+            )
+        if self.value_head_mode == "scalar":
+            return (
+                (1, 0, 1, 1, 1, 0.0, 1.0),
+                (4, 1, 1, 1, 1, float(self.steps_min), float(self.steps_max)),
+                (2, 2, 1, 1, 1, 0.0, 1.0),
+                (3, 3, 1, 1, 1, 0.0, 1.0),
+                (5, 4, 1, 1, 0, 0.0, 1.0),
+                (6, 5, 1, 1, 0, 0.0, 1.0),
+                (7, 6, 1, 1, 0, 0.0, 1.0),
+                (8, 7, 1, 1, 0, 0.0, 1.0),
+            )
+        raise ValueError(f"unsupported value_head_mode: {self.value_head_mode!r}")
 
     def resolved_ff_dim(self) -> int:
         if self.ff_dim is not None:
@@ -360,7 +519,7 @@ class CraftV1Config:
         if self.backbone == "preln_silu":
             return int(self.hidden_dim)
         if self.backbone == "preln_swiglu":
-            return 176 if self.hidden_dim == 256 else int(round(self.hidden_dim * 2.0 / 3.0 / 16.0)) * 16
+            return 176 if self.hidden_dim == 256 else max(16, int(round(self.hidden_dim * 2.0 / 3.0 / 16.0)) * 16)
         raise ValueError(f"unsupported backbone: {self.backbone!r}")
 
     def resolved_backbone_id(self) -> int:
@@ -377,7 +536,11 @@ class CraftV1Config:
 
 
 class CraftV1Net(nn.Module):
-    """Canonical icexiv-craft v1 policy-value network (no global ObsNorm)."""
+    """Canonical icexiv-craft v1 policy-value network (no global ObsNorm).
+
+    Supports both Model A (`use_film=False, value_head_mode="scalar"`, 8 value logits)
+    and Model B (`use_film=True, value_head_mode="hl_gauss"`, 38 value logits).
+    """
 
     def __init__(self, cfg: Optional[CraftV1Config] = None):
         super().__init__()
@@ -389,20 +552,20 @@ class CraftV1Net(nn.Module):
         self.ff_dim = self.cfg.resolved_ff_dim()
         self.num_blocks = int(self.cfg.num_blocks)
         self.num_actions = int(self.cfg.num_actions)
-        self.num_value_logits = int(self.cfg.num_value_logits)
-        self.has_film = bool(self.cfg.has_film)
+        self.value_head_mode = self.cfg.value_head_mode
+        self.num_value_logits = self.cfg.resolved_num_value_logits()
+        self.u_dim = int(self.cfg.u_bins) if self.value_head_mode == "hl_gauss" else 1
+        self.steps_dim = int(self.cfg.steps_bins) if self.value_head_mode == "hl_gauss" else 1
+        self.num_aux = int(self.cfg.num_aux)
+        self.use_film = bool(self.cfg.use_film)
+        self.has_film = self.use_film
         self.has_head_act = bool(self.cfg.has_head_act)
-
-        if self.num_value_logits != NUM_VALUE_LOGITS:
-            raise ValueError(
-                f"ICXV v1 requires num_value_logits == {NUM_VALUE_LOGITS}, got {self.num_value_logits}"
-            )
 
         # Stem: linear with bias, NO stem LN and NO stem activation.
         self.stem = nn.Linear(self.feature_dim, self.hidden_dim, bias=True)
 
-        # Bounded Root-Folded FiLM
-        if self.has_film:
+        # Optional Bounded Root-Folded FiLM (zero FiLM parameters when use_film=False)
+        if self.use_film:
             apply_mask = self.cfg.resolved_apply_mask()
             max_valid_mask = (1 << (self.num_blocks + 1)) - 1
             if apply_mask == 0 or (apply_mask & ~max_valid_mask) != 0:
@@ -440,11 +603,27 @@ class CraftV1Net(nn.Module):
         self.policy_head = nn.Linear(self.hidden_dim, self.num_actions, bias=True)
         self.value_head = nn.Linear(self.hidden_dim, self.num_value_logits, bias=True)
 
-        # HL-Gauss codecs (non-persistent buffers):
-        # U_raw uses micro-expanded support [-0.04, 1.04] + sigma_ratio=0.60 so E[0]=+0.0033
-        # and E[1]=0.9967 (cutting {0,1} truncation bias ~7.5x vs [0,1]/0.75 with smooth grads).
-        self.hl_u = HLGaussCodec(-0.04, 1.04, num_bins=16, sigma_ratio=0.60)
-        self.hl_steps = HLGaussCodec(0.0, 160.0, num_bins=16, sigma_ratio=0.75)
+        # HL-Gauss codecs (non-persistent buffers) in hl_gauss mode; None in scalar mode.
+        if self.value_head_mode == "hl_gauss":
+            self.hl_u: Optional[HLGaussCodec] = HLGaussCodec(
+                self.cfg.u_min,
+                self.cfg.u_max,
+                num_bins=self.cfg.u_bins,
+                sigma_ratio=self.cfg.u_sigma_ratio,
+            )
+            self.hl_steps: Optional[HLGaussCodec] = HLGaussCodec(
+                self.cfg.steps_min,
+                self.cfg.steps_max,
+                num_bins=self.cfg.steps_bins,
+                sigma_ratio=self.cfg.steps_sigma_ratio,
+            )
+        else:
+            self.hl_u = None
+            self.hl_steps = None
+
+    def build_head_spec(self) -> Tuple[Tuple[int, int, int, int, int, float, float], ...]:
+        """Return the exact ICXV v1 `HEAD_SPEC` TLV entries for this model."""
+        return self.cfg.build_head_spec()
 
     def _build_film_slot_map(self, apply_mask: int) -> Dict[int, int]:
         slot_map: Dict[int, int] = {}
@@ -489,12 +668,109 @@ class CraftV1Net(nn.Module):
 
         policy_logits = self.policy_head(h)
         value_logits = self.value_head(h)
+        u_end = self.u_dim
+        steps_end = u_end + self.steps_dim
+        aux_end = steps_end + self.num_aux
         return {
             "policy_logits": policy_logits,
             "value_logits": value_logits,
-            "u_logits": value_logits[:, 0:16],
-            "steps_logits": value_logits[:, 16:32],
-            "aux_logits": value_logits[:, 32:38],
+            "u_logits": value_logits[:, 0:u_end],
+            "steps_logits": value_logits[:, u_end:steps_end],
+            "aux_logits": value_logits[:, steps_end:aux_end],
+        }
+
+    def predict_u_mean(self, u_logits: torch.Tensor) -> torch.Tensor:
+        """Decode `U_raw` expectation `(B,)` clamped to `[0.0, 1.0]` for both modes."""
+        if self.value_head_mode == "hl_gauss":
+            assert self.hl_u is not None
+            return self.hl_u.expected_value(u_logits).clamp(0.0, 1.0)
+        return torch.sigmoid(u_logits.float().squeeze(-1)).clamp(0.0, 1.0)
+
+    def predict_steps_mean(self, steps_logits: torch.Tensor) -> torch.Tensor:
+        """Decode `E_steps` expectation `(B,)` for both modes."""
+        if self.value_head_mode == "hl_gauss":
+            assert self.hl_steps is not None
+            return self.hl_steps.expected_value(steps_logits)
+        r_min = float(self.cfg.steps_min)
+        r_max = float(self.cfg.steps_max)
+        return r_min + (r_max - r_min) * torch.sigmoid(steps_logits.float().squeeze(-1))
+
+    def compute_value_heads_loss(
+        self,
+        out: Dict[str, torch.Tensor],
+        u_target: torch.Tensor,
+        steps_rem: torch.Tensor,
+        aux_targets: torch.Tensor,
+        sample_weight: Optional[torch.Tensor] = None,
+        loss_cfg: Optional["CraftV1LossConfig"] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Compute weighted value, steps, and auxiliary head losses for both head modes.
+
+        - `"hl_gauss"`: 16-bin HL-Gauss CE for `U_raw` (`[u_min, u_max]`) and `E_steps` (`[0, 160]`).
+        - `"scalar"`: BCEWithLogits for `U_raw` (`[0, 1]`), and normalized Huber (`delta=0.10`,
+          scaled by `scalar_steps_loss_scale=10.0` to match HL-Gauss gradient magnitude) for `E_steps / 160`.
+        - Aux heads (both modes): applies `loss_cfg.aux_label_smoothing` (default `0.02`) ONLY to
+          the 5 binary columns `[0, 1, 3, 4, 5]`; column `2` (`q_ratio`) remains unsmoothed.
+          Input `aux_targets` is never modified in-place.
+        """
+        cfg = loss_cfg or CraftV1LossConfig()
+        u_t = u_target.float().clamp(0.0, 1.0)
+        bsz = u_t.shape[0]
+        w = (
+            torch.ones(bsz, device=u_t.device, dtype=torch.float32)
+            if sample_weight is None
+            else sample_weight.float().clamp_min(0.0)
+        )
+        w_sum = w.sum().clamp_min(1e-8)
+
+        if self.value_head_mode == "hl_gauss":
+            assert self.hl_u is not None and self.hl_steps is not None
+            loss_u = self.hl_u.loss(out["u_logits"], u_t, sample_weight=w)
+            loss_steps = self.hl_steps.loss(out["steps_logits"], steps_rem.float(), sample_weight=w)
+        else:
+            u_bce = F.binary_cross_entropy_with_logits(
+                out["u_logits"].float().squeeze(-1),
+                u_t,
+                reduction="none",
+            )
+            loss_u = (u_bce * w).sum() / w_sum
+
+            steps_span = max(float(self.cfg.steps_max - self.cfg.steps_min), 1e-6)
+            steps_target_norm = (
+                (steps_rem.float() - float(self.cfg.steps_min)) / steps_span
+            ).clamp(0.0, 1.0)
+            steps_pred_norm = torch.sigmoid(out["steps_logits"].float().squeeze(-1))
+            steps_huber = F.huber_loss(
+                steps_pred_norm,
+                steps_target_norm,
+                reduction="none",
+                delta=float(cfg.scalar_steps_huber_delta),
+            ) * float(cfg.scalar_steps_loss_scale)
+            loss_steps = (steps_huber * w).sum() / w_sum
+
+        aux_raw = aux_targets.float().clamp(0.0, 1.0)
+        eps = float(cfg.aux_label_smoothing)
+        if eps < 0.0 or eps >= 1.0:
+            raise ValueError(f"aux_label_smoothing must be in [0, 1), got {eps}")
+        if eps > 0.0:
+            aux_t = aux_raw.clone()
+            aux_t[:, BINARY_AUX_INDICES] = aux_raw[:, BINARY_AUX_INDICES] * (1.0 - eps) + 0.5 * eps
+        else:
+            aux_t = aux_raw
+
+        aux_bce_per_sample = F.binary_cross_entropy_with_logits(
+            out["aux_logits"].float(),
+            aux_t,
+            reduction="none",
+        ).mean(dim=-1)
+        loss_aux = (aux_bce_per_sample * w).sum() / w_sum
+
+        loss_value_total = cfg.w_u * loss_u + cfg.w_s * loss_steps + cfg.w_aux * loss_aux
+        return {
+            "loss_u": loss_u,
+            "loss_steps": loss_steps,
+            "loss_aux": loss_aux,
+            "loss_value_total": loss_value_total,
         }
 
     @torch.no_grad()
@@ -502,13 +778,22 @@ class CraftV1Net(nn.Module):
         """Run forward pass and decode all 8 ICXV v1 value heads."""
         out = self.forward(features)
         aux_p = torch.sigmoid(out["aux_logits"].float())
+        u_raw = self.predict_u_mean(out["u_logits"])
+        e_steps = self.predict_steps_mean(out["steps_logits"])
+        if self.value_head_mode == "hl_gauss":
+            assert self.hl_u is not None and self.hl_steps is not None
+            u_var = self.hl_u.variance(out["u_logits"])
+            steps_var = self.hl_steps.variance(out["steps_logits"])
+        else:
+            u_var = torch.zeros_like(u_raw)
+            steps_var = torch.zeros_like(e_steps)
         return {
             "policy_logits": out["policy_logits"],
             "value_logits": out["value_logits"],
-            "u_raw": self.hl_u.expected_value(out["u_logits"]).clamp(0.0, 1.0),
-            "u_var": self.hl_u.variance(out["u_logits"]),
-            "e_steps": self.hl_steps.expected_value(out["steps_logits"]),
-            "steps_var": self.hl_steps.variance(out["steps_logits"]),
+            "u_raw": u_raw,
+            "u_var": u_var,
+            "e_steps": e_steps,
+            "steps_var": steps_var,
             "p_comp": aux_p[:, 0],
             "p_full": aux_p[:, 1],
             "e_quality_ratio": aux_p[:, 2],
@@ -539,6 +824,9 @@ class CraftV1LossConfig:
     w_aux: float = 0.14
     mix_alpha: float = 0.5  # U_target = mix_alpha * v_mix + (1 - mix_alpha) * z_mc
     broken_policy_weight: float = 0.50  # Policy-only multiplier for p_comp < 0.5 (zero value bias)
+    aux_label_smoothing: float = 0.02  # Applied only to binary aux cols [0,1,3,4,5]; col 2 untouched
+    scalar_steps_huber_delta: float = 0.10
+    scalar_steps_loss_scale: float = 10.0  # 1/delta scaling so scalar Huber grad matches HL-Gauss scale
 
 
 def masked_policy_kl_per_sample(
@@ -566,19 +854,23 @@ def masked_policy_kl_per_sample(
 def compute_v1_loss(
     model: CraftV1Net,
     outputs: Dict[str, torch.Tensor],
+    batch: Optional[Dict[str, torch.Tensor]] = None,
+    loss_cfg: Optional[CraftV1LossConfig] = None,
     *,
-    policy_target: torch.Tensor,
-    legal_mask: torch.Tensor,
-    z_mc: torch.Tensor,
-    v_mix: torch.Tensor,
-    steps_rem: torch.Tensor,
-    aux_targets: torch.Tensor,  # [B, 6] = [p_comp, p_full, q_ratio, t1, t2, t3]
-    is_full_search: torch.Tensor,  # [B] bool or uint8 (1=full search, 0=fast search)
+    policy_target: Optional[torch.Tensor] = None,
+    legal_mask: Optional[torch.Tensor] = None,
+    z_mc: Optional[torch.Tensor] = None,
+    v_mix: Optional[torch.Tensor] = None,
+    steps_rem: Optional[torch.Tensor] = None,
+    aux_targets: Optional[torch.Tensor] = None,  # [B, 6] = [p_comp, p_full, q_ratio, t1, t2, t3]
+    is_full_search: Optional[torch.Tensor] = None,  # [B] bool or uint8 (1=full search, 0=fast search)
     sample_weight: Optional[torch.Tensor] = None,
     policy_weight: Optional[torch.Tensor] = None,
-    loss_cfg: Optional[CraftV1LossConfig] = None,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     """Compute balanced v1 loss with KataGo Playout Cap policy masking.
+
+    Supports both keyword arguments (legacy callers) and passing a `batch` dict:
+    `compute_v1_loss(model, out, batch, loss_cfg)`.
 
     When `is_full_search == 0`, the sample contributes ZERO gradient to the policy head
     while still supervising `U_raw`, `E_steps`, and the 6 auxiliary heads.
@@ -586,6 +878,40 @@ def compute_v1_loss(
     value/steps/aux `sample_weight` (e.g. to prevent 100%-full Reanalyze shards from
     diluting fresh self-play policy gradients).
     """
+    if batch is not None:
+        if policy_target is None:
+            policy_target = batch["policy_target"]
+        if legal_mask is None:
+            legal_mask = batch["legal_mask"]
+        if z_mc is None:
+            z_mc = batch["z_mc"]
+        if v_mix is None:
+            v_mix = batch.get("v_mix", z_mc)
+        if steps_rem is None:
+            steps_rem = batch["steps_rem"]
+        if aux_targets is None:
+            aux_targets = batch["aux_targets"]
+        if is_full_search is None:
+            is_full_search = batch.get(
+                "is_full_search",
+                torch.ones(z_mc.shape[0], device=z_mc.device, dtype=torch.uint8),
+            )
+        if sample_weight is None:
+            sample_weight = batch.get("sample_weight")
+        if policy_weight is None:
+            policy_weight = batch.get("policy_weight")
+
+    if (
+        policy_target is None
+        or legal_mask is None
+        or z_mc is None
+        or v_mix is None
+        or steps_rem is None
+        or aux_targets is None
+        or is_full_search is None
+    ):
+        raise ValueError("compute_v1_loss requires all target tensors via kwargs or batch dict")
+
     cfg = loss_cfg or CraftV1LossConfig()
     bsz = z_mc.shape[0]
     w = (
@@ -593,20 +919,19 @@ def compute_v1_loss(
         if sample_weight is None
         else sample_weight.float().clamp_min(0.0)
     )
-    w_sum = w.sum().clamp_min(1e-8)
 
     # 1. Policy KL masked by KataGo Playout Cap (`is_full_search == 1`), pure-tensor without CUDA-CPU sync.
-    #    Apply `broken_policy_weight` strictly to policy KL via `p_comp = aux_targets[:, 0]` so
-    #    value/steps/aux heads retain 100% unbiased sample weighting (zero Bayesian value shift).
+    #    Apply `broken_policy_weight` strictly to policy KL via UNSMOOTHED `p_comp = aux_targets[:, 0] < 0.5`
+    #    so value/steps/aux heads retain 100% unbiased sample weighting (zero Bayesian value shift).
     full_mask = (is_full_search > 0).float()
     pol_weights = w * full_mask
     bpw = float(cfg.broken_policy_weight)
     if bpw != 1.0:
-        p_comp = aux_targets[:, 0].float()
+        p_comp_unsmoothed = aux_targets[:, 0].float()
         pol_weights = pol_weights * torch.where(
-            p_comp < 0.5,
-            torch.full_like(p_comp, bpw),
-            torch.ones_like(p_comp),
+            p_comp_unsmoothed < 0.5,
+            torch.full_like(p_comp_unsmoothed, bpw),
+            torch.ones_like(p_comp_unsmoothed),
         )
     if policy_weight is not None:
         pol_weights = pol_weights * policy_weight.float().clamp_min(0.0)
@@ -623,31 +948,22 @@ def compute_v1_loss(
     # 2. Mixed value target U_target = mix_alpha * v_mix + (1 - mix_alpha) * z_mc
     alpha = float(cfg.mix_alpha)
     u_target = (alpha * v_mix.float() + (1.0 - alpha) * z_mc.float()).clamp(0.0, 1.0)
-    loss_u = model.hl_u.loss(outputs["u_logits"], u_target, sample_weight=w)
-
-    # 3. Remaining steps HL-Gauss [0, 160] (uncapped)
-    loss_steps = model.hl_steps.loss(outputs["steps_logits"], steps_rem.float(), sample_weight=w)
-
-    # 4. 6-dim auxiliary heads BCE
-    aux_bce_per_sample = F.binary_cross_entropy_with_logits(
-        outputs["aux_logits"].float(),
-        aux_targets.float().clamp(0.0, 1.0),
-        reduction="none",
-    ).mean(dim=-1)
-    loss_aux = (aux_bce_per_sample * w).sum() / w_sum
-
-    total = (
-        cfg.w_policy * loss_policy
-        + cfg.w_u * loss_u
-        + cfg.w_s * loss_steps
-        + cfg.w_aux * loss_aux
+    val_losses = model.compute_value_heads_loss(
+        outputs,
+        u_target,
+        steps_rem,
+        aux_targets,
+        sample_weight=w,
+        loss_cfg=cfg,
     )
+
+    total = cfg.w_policy * loss_policy + val_losses["loss_value_total"]
     metrics = {
         "loss_total": total.detach(),
         "loss_policy": loss_policy.detach(),
-        "loss_u": loss_u.detach(),
-        "loss_steps": loss_steps.detach(),
-        "loss_aux": loss_aux.detach(),
+        "loss_u": val_losses["loss_u"].detach(),
+        "loss_steps": val_losses["loss_steps"].detach(),
+        "loss_aux": val_losses["loss_aux"].detach(),
         "full_search_frac": full_mask.mean().detach(),
     }
     return total, metrics

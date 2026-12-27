@@ -95,13 +95,13 @@ class TestModelAndLoss(unittest.TestCase):
         self.assertLess(e_zero, 0.04)
         self.assertGreater(e_one, 0.96)
 
-        # Model defaults: U_raw uses micro-expanded support [-0.04, 1.04] with sigma_ratio=0.60
-        # (cutting {0,1} endpoint bias from ±0.0246 to ~0.002 while keeping smooth interior gradients),
+        # Model defaults: U_raw uses unbiased expanded support [-0.08, 1.08] with sigma_ratio=0.75
+        # (cutting {0,1} endpoint bias ~7.5x to ~0.0033 while keeping full 0.75*delta smoothness),
         # while E_steps keeps [0, 160] with sigma_ratio=0.75.
         net = CraftV1Net(CraftV1Config(hidden_dim=32, num_blocks=1))
-        self.assertAlmostEqual(net.hl_u.v_min, -0.04, places=6)
-        self.assertAlmostEqual(net.hl_u.v_max, 1.04, places=6)
-        self.assertAlmostEqual(net.hl_u.sigma_ratio, 0.60, places=6)
+        self.assertAlmostEqual(net.hl_u.v_min, -0.08, places=6)
+        self.assertAlmostEqual(net.hl_u.v_max, 1.08, places=6)
+        self.assertAlmostEqual(net.hl_u.sigma_ratio, 0.75, places=6)
         self.assertAlmostEqual(net.hl_steps.sigma_ratio, 0.75, places=6)
         p_net_u = net.hl_u.target_probs(torch.tensor([0.0, 0.5, 1.0]))
         e_net_zero = float((p_net_u[0] * net.hl_u.centers).sum().item())

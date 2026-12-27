@@ -252,8 +252,14 @@ class ParsedIcxv:
             if entry.transform == TRANSFORM_IDENTITY:
                 val = sl[:, 0] if entry.dim == 1 else sl
             elif entry.transform == TRANSFORM_SIGMOID:
-                s = np.float32(1.0) / (np.float32(1.0) + np.exp(-sl))
-                val = s[:, 0] if entry.dim == 1 else s
+                sl_clipped = np.clip(sl, np.float32(-80.0), np.float32(80.0))
+                s = np.float32(1.0) / (np.float32(1.0) + np.exp(-sl_clipped))
+                r_min = np.float32(entry.range_min)
+                r_span = np.float32(entry.range_max - entry.range_min)
+                scaled = r_min + r_span * s
+                val = scaled[:, 0] if entry.dim == 1 else scaled
+                if entry.head_kind == 1:  # U_RAW clamped to valid utility range [0, 1]
+                    val = np.clip(val, np.float32(0.0), np.float32(1.0))
             elif entry.transform == TRANSFORM_HLGAUSS_UNIFORM:
                 shifted = sl - sl.max(axis=-1, keepdims=True)
                 ex = np.exp(shifted)
@@ -449,6 +455,20 @@ def parse_icxv_bytes(data: bytes) -> ParsedIcxv:
                     raise IcxvFormatError(
                         f"HEAD_SPEC non-contiguous head {entry.head_kind}: off={entry.offset} != {expected_off}"
                     )
+                if not (np.isfinite(entry.range_min) and np.isfinite(entry.range_max)):
+                    raise IcxvFormatError(f"HEAD_SPEC head {entry.head_kind} has non-finite range")
+                if entry.transform in (TRANSFORM_IDENTITY, TRANSFORM_SIGMOID):
+                    if entry.dim != 1:
+                        raise IcxvFormatError(
+                            f"HEAD_SPEC scalar transform {entry.transform} at head {entry.head_kind} "
+                            f"requires dim == 1, got {entry.dim}"
+                        )
+                elif entry.transform == TRANSFORM_HLGAUSS_UNIFORM:
+                    if entry.dim < 2 or entry.range_max <= entry.range_min:
+                        raise IcxvFormatError(
+                            f"HEAD_SPEC HLGaussUniform at head {entry.head_kind} requires "
+                            f"dim >= 2 and range_max > range_min"
+                        )
                 expected_off += entry.dim
                 entries.append(entry)
             if expected_off != hdr.num_value_logits:
@@ -612,6 +632,15 @@ def verify_against_pytorch(
     import torch
 
     parsed = parse_icxv_file(icxv_path)
+    if parsed.header.has_film != bool(model.has_film):
+        raise AssertionError(
+            f"ICXV has_film={parsed.header.has_film} != model.has_film={model.has_film}"
+        )
+    if parsed.header.num_value_logits != int(model.num_value_logits):
+        raise AssertionError(
+            f"ICXV num_value_logits={parsed.header.num_value_logits} != "
+            f"model.num_value_logits={model.num_value_logits}"
+        )
     rng = np.random.default_rng(seed)
     x_np = rng.uniform(0.0, 1.0, size=(num_samples, parsed.header.feature_dim)).astype(
         np.float32
@@ -684,16 +713,18 @@ def verify_against_pytorch(
     aux_max_err = max(aux_errs) if aux_errs else 0.0
 
     if parsed.header.weight_dtype == WEIGHT_DTYPE_FP32:
+        fp32_steps_bound = max(atol_fp32 * 160.0, 1e-3)
         if (
             pol_max_err > atol_fp32
             or val_max_err > atol_fp32
             or u_max_err > atol_fp32
+            or s_max_err > fp32_steps_bound
             or aux_max_err > atol_fp32
         ):
             raise AssertionError(
-                f"ICXV FP32 vs PyTorch forward mismatch (tol={atol_fp32:.1e}): "
+                f"ICXV FP32 vs PyTorch forward mismatch (tol={atol_fp32:.1e}, steps<={fp32_steps_bound:.1e}): "
                 f"policy_max_err={pol_max_err:.3e}, value_max_err={val_max_err:.3e}, "
-                f"u_max_err={u_max_err:.3e}, aux_max_err={aux_max_err:.3e}"
+                f"u_max_err={u_max_err:.3e}, steps_max_err={s_max_err:.3e}, aux_max_err={aux_max_err:.3e}"
             )
         tol = atol_fp32
         exact_err = max(pol_max_err, val_max_err)

@@ -271,6 +271,154 @@ pub fn identify_recipe_from_limits(
     )
 }
 
+/// 安全两维降级反查：当 `durability` 暂未读出但 `(max_progress, max_quality)` 已知时，
+/// 仅当全库中按 `(max_progress, max_quality)`（及职业/高难/版式信号）命中的所有候选配方具有
+/// **唯一确定的 `max_durability`** 时，才补全该 `max_durability` 并委托
+/// [`identify_recipe_from_limits_with_layout`] 返回配方；若对应多种不同耐久或无匹配，严格返回 `None`，绝不猜测。
+#[allow(clippy::too_many_arguments)]
+pub fn identify_recipe_from_pq_with_layout(
+    pq_limits: (u32, u32),
+    profile: &CrafterProfile,
+    job: Option<DoHJob>,
+    obs_cp: Option<ValuePair>,
+    obs_condition: Option<CraftCondition>,
+    treat_unknown_as_expert: bool,
+    is_collectable_layout: Option<bool>,
+) -> Option<ExpertRecipeSpec> {
+    let (max_progress, max_quality) = pq_limits;
+    if max_progress == 0 {
+        return None;
+    }
+
+    let db = RecipeDatabase::global();
+    let crafter_level = profile.level.clamp(1, 100);
+    let target_job_id = job.map(DoHJob::job_index);
+    let obs_implies_expert = obs_condition.is_some_and(ExpertRecipeSpec::is_expert_only_condition);
+
+    #[derive(Clone, Copy)]
+    struct PqHit {
+        dur: u16,
+        is_expert: bool,
+        is_compact_layout: bool,
+    }
+
+    let mut exact_job_hits: Vec<PqHit> = Vec::new();
+    let mut cross_job_hits: Vec<PqHit> = Vec::new();
+    let mut seen_recipe_ids: HashSet<u32> = HashSet::new();
+
+    for r in db.recipes() {
+        let (effective_rlvl, base_dur) = if r.max_level_scaling != 0 {
+            let synced_lv = crafter_level.min(r.max_level_scaling);
+            let Some(rlvl_id) = db.level_adjust(synced_lv) else {
+                continue;
+            };
+            (rlvl_id, 80u16)
+        } else {
+            let Some(rlvl_rec) = db.rlvl(r.recipe_level) else {
+                continue;
+            };
+            (r.recipe_level, rlvl_rec.max_durability)
+        };
+
+        let Some(rlvl_rec) = db.rlvl(effective_rlvl) else {
+            continue;
+        };
+        let p = rlvl_rec.max_progress * u32::from(r.progress_factor) / 100;
+        let q = rlvl_rec.max_quality * u32::from(r.quality_factor) / 100;
+        let d = (u32::from(base_dur) * u32::from(r.durability_factor) / 100) as u16;
+        if p != max_progress || q != max_quality || d == 0 || d > 120 {
+            continue;
+        }
+        seen_recipe_ids.insert(r.id);
+
+        let is_collectable = db.is_item_collectable(r.item_id);
+        let is_compact_layout = is_collectable || r.required_quality > 0;
+        let hit = PqHit {
+            dur: d,
+            is_expert: r.is_expert,
+            is_compact_layout,
+        };
+        let is_same_job = target_job_id.is_none_or(|jid| jid == r.job_id);
+        if is_same_job {
+            exact_job_hits.push(hit);
+        } else {
+            cross_job_hits.push(hit);
+        }
+    }
+
+    for entry in EXPERT_PRESETS {
+        if entry.max_progress != max_progress
+            || entry.max_quality != max_quality
+            || entry.max_durability == 0
+            || entry.max_durability > 120
+        {
+            continue;
+        }
+        if entry
+            .recipe_id
+            .is_some_and(|rid| seen_recipe_ids.contains(&rid))
+        {
+            continue;
+        }
+        let hit = PqHit {
+            dur: entry.max_durability,
+            is_expert: entry.is_expert,
+            is_compact_layout: entry.target_quality.is_some(),
+        };
+        let same_job = match target_job_id {
+            None => true,
+            Some(jid) => entry.job_ids.is_empty() || entry.job_ids.contains(&jid),
+        };
+        if same_job {
+            exact_job_hits.push(hit);
+        } else {
+            cross_job_hits.push(hit);
+        }
+    }
+
+    let pool = if !exact_job_hits.is_empty() {
+        exact_job_hits
+    } else {
+        cross_job_hits
+    };
+    if pool.is_empty() {
+        return None;
+    }
+
+    let filtered: Vec<PqHit> = if obs_implies_expert {
+        let exp: Vec<PqHit> = pool.iter().copied().filter(|h| h.is_expert).collect();
+        if exp.is_empty() { pool } else { exp }
+    } else {
+        pool
+    };
+    let filtered: Vec<PqHit> = match is_collectable_layout {
+        Some(vis_coll) => {
+            let lay: Vec<PqHit> = filtered
+                .iter()
+                .copied()
+                .filter(|h| h.is_compact_layout == vis_coll)
+                .collect();
+            if lay.is_empty() { filtered } else { lay }
+        }
+        None => filtered,
+    };
+
+    let first_dur = filtered.first()?.dur;
+    if filtered.iter().any(|h| h.dur != first_dur) {
+        return None;
+    }
+
+    identify_recipe_from_limits_with_layout(
+        (max_progress, max_quality, first_dur),
+        profile,
+        job,
+        obs_cp,
+        obs_condition,
+        treat_unknown_as_expert,
+        is_collectable_layout,
+    )
+}
+
 /// 同 [`identify_recipe_from_limits`]，额外传入视觉版式信号 `is_collectable_layout`。
 #[allow(clippy::too_many_arguments)]
 pub fn identify_recipe_from_limits_with_layout(

@@ -20,8 +20,8 @@ pub use recipe_db::{
 #[cfg(feature = "vision")]
 pub use recipe_lookup::{
     base_efficiency_for_rlvl, identify_recipe_from_limits, identify_recipe_from_limits_with_layout,
-    normal_750_recipe_preset, recipe_spec_from_id, recipe_spec_from_observation,
-    recipe_spec_from_observation_with_layout,
+    identify_recipe_from_pq_with_layout, normal_750_recipe_preset, recipe_spec_from_id,
+    recipe_spec_from_observation, recipe_spec_from_observation_with_layout,
 };
 pub use session_machine::{
     CraftOpeningBaseline, CraftSessionMachine, SESSION_CLOSED_CLEAR_STREAK,

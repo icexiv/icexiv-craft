@@ -2532,7 +2532,7 @@ impl ExpertOnlineSolver {
                     0.0
                 };
                 let max_quality_prob = if st.visits > 0 {
-                    (st.max_qual_sum / v).clamp(0.0, 1.0) as f32
+                    ((st.max_qual_sum / v).clamp(0.0, 1.0) as f32).min(completion_prob)
                 } else {
                     0.0
                 };
@@ -2641,7 +2641,7 @@ impl ExpertOnlineSolver {
 
         let rv = root_visits_total.max(1) as f64;
         let root_comp = (root_comp_sum / rv).clamp(0.0, 1.0) as f32;
-        let root_mq = (root_mq_sum / rv).clamp(0.0, 1.0) as f32;
+        let root_mq = ((root_mq_sum / rv).clamp(0.0, 1.0) as f32).min(root_comp);
         let root_val = (root_val_sum / rv).clamp(0.0, 1.0) as f32;
         let top1_visits = final_recs[0].visits;
         let top1_comp = final_recs[0].completion_prob;
@@ -3087,7 +3087,7 @@ impl ExpertOnlineSolver {
                     0.0
                 };
                 let max_quality_prob = if st.visits > 0 {
-                    (st.max_qual_sum / v).clamp(0.0, 1.0) as f32
+                    ((st.max_qual_sum / v).clamp(0.0, 1.0) as f32).min(completion_prob)
                 } else {
                     0.0
                 };
@@ -3206,7 +3206,7 @@ impl ExpertOnlineSolver {
 
         let rv = root_visits_total.max(1) as f64;
         let root_comp = (root_comp_sum / rv).clamp(0.0, 1.0) as f32;
-        let root_mq = (root_mq_sum / rv).clamp(0.0, 1.0) as f32;
+        let root_mq = ((root_mq_sum / rv).clamp(0.0, 1.0) as f32).min(root_comp);
         let root_val = (root_val_sum / rv).clamp(0.0, 1.0) as f32;
         let top1_visits = final_recs[0].visits;
         let top1_comp = final_recs[0].completion_prob;

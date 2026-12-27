@@ -507,3 +507,84 @@ fn cosmic_rope_recipe_4500_10500_80_matches_and_step21_not_terminal_and_cp12_not
     assert_eq!(tracker.state().progress, 2430);
     assert_eq!(tracker.state().quality, 10500);
 }
+
+#[test]
+fn identify_recipe_from_pq_uniquely_resolves_35_durability_and_rejects_ambiguous_pq() {
+    let profile = CrafterProfile {
+        craftsmanship: 5380,
+        control: 5100,
+        cp: 664,
+        level: 100,
+        manipulation: true,
+        heart_and_soul: false,
+        quick_innovation: false,
+        food: None,
+        potion: None,
+        splendorous_good_bonus: false,
+    };
+
+    // (5622, 14204) is uniquely 35-durability 「附加属性用的部件」 across the recipe DB
+    let spec = craft_session::identify_recipe_from_pq_with_layout(
+        (5622, 14204),
+        &profile,
+        Some(DoHJob::Wvr),
+        Some(ValuePair::new(664, 664)),
+        Some(CraftCondition::Normal),
+        true,
+        Some(false),
+    )
+    .expect("(5622, 14204) must uniquely resolve to 35-durability recipe");
+    assert_eq!(spec.max_durability, 35);
+    assert_eq!(spec.max_progress, 5622);
+    assert_eq!(spec.max_quality, 14204);
+    assert_eq!(spec.recipe_level, 770);
+    assert!(!spec.is_expert);
+
+    // Find a real (p, q) pair in the DB that maps to >= 2 distinct durabilities for the same job/global
+    let db = RecipeDatabase::global();
+    let mut by_pq: std::collections::HashMap<(u32, u32), std::collections::HashSet<u16>> =
+        std::collections::HashMap::new();
+    for r in db.recipes() {
+        if r.max_level_scaling != 0 {
+            continue;
+        }
+        let Some(rlvl) = db.rlvl(r.recipe_level) else {
+            continue;
+        };
+        let p = rlvl.max_progress * u32::from(r.progress_factor) / 100;
+        let q = rlvl.max_quality * u32::from(r.quality_factor) / 100;
+        let d = (u32::from(rlvl.max_durability) * u32::from(r.durability_factor) / 100) as u16;
+        if p > 0 && d > 0 && d <= 120 {
+            by_pq.entry((p, q)).or_default().insert(d);
+        }
+    }
+    if let Some((&(amb_p, amb_q), _)) = by_pq.iter().find(|(_, durs)| durs.len() >= 2) {
+        assert!(
+            craft_session::identify_recipe_from_pq_with_layout(
+                (amb_p, amb_q),
+                &profile,
+                None,
+                None,
+                None,
+                true,
+                None,
+            )
+            .is_none(),
+            "ambiguous (p={amb_p}, q={amb_q}) with multiple durabilities must return None"
+        );
+    }
+
+    // Unknown (p, q) must never guess or return a fallback
+    assert!(
+        craft_session::identify_recipe_from_pq_with_layout(
+            (999_999, 888_888),
+            &profile,
+            Some(DoHJob::Wvr),
+            None,
+            None,
+            true,
+            None,
+        )
+        .is_none()
+    );
+}

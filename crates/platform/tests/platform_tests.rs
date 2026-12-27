@@ -6,10 +6,11 @@ use overlay::{
     RenderedFrame,
 };
 use platform::{
-    CapturePipeline, CropRect, FramePostProcessor, FrameSource, NoopOverlayBackend, OverlayBackend,
-    OverlayCoordinatorCore, OverlayCoordinatorInput, OverlaySurface, OverlaySurfaceStatus,
-    PixelFormat, PlatformError, PlatformHostConfig, RawFrame, TargetWindowGeometry, WindowCapturer,
-    WindowInfo, WindowInspector, WindowSelector, WindowSnapshot, compute_client_crop,
+    CaptureBackendPreference, CapturePipeline, CropRect, FramePostProcessor, FrameSource,
+    NoopOverlayBackend, OverlayBackend, OverlayCoordinatorCore, OverlayCoordinatorInput,
+    OverlaySurface, OverlaySurfaceStatus, PixelFormat, PlatformError, PlatformHostConfig, RawFrame,
+    TargetWindowGeometry, WindowCapturer, WindowInfo, WindowInspector, WindowSelector,
+    WindowSnapshot, available_capture_backends, compute_client_crop,
     default_overlay_backend_with_config, is_browser_window, matches_window_selector,
     score_window_candidate, select_best_window,
 };
@@ -31,6 +32,7 @@ fn mk_window(
         class: class.to_string(),
         title: title.to_string(),
         process_name: process_name.map(ToOwned::to_owned),
+        process_path: None,
         width: w,
         height: h,
         visible,
@@ -369,6 +371,7 @@ fn capture_pipeline_fallback_chain_tracks_backend_and_scale() {
         is_foreground: true,
         is_minimized: false,
         process_name: Some("ffxiv_dx11.exe".to_string()),
+        process_path: None,
         class_name: "FFXIVGAME".to_string(),
         title: "FINAL FANTASY XIV".to_string(),
         monitor: None,
@@ -515,6 +518,7 @@ fn overlay_coordinator_hides_on_unfocus_and_minimize_and_deduplicates_present() 
         is_foreground: true,
         is_minimized: false,
         process_name: Some("ffxiv_dx11.exe".to_string()),
+        process_path: None,
         class_name: "FFXIVGAME".to_string(),
         title: "FINAL FANTASY XIV".to_string(),
         monitor: None,
@@ -703,4 +707,139 @@ fn hyprland_json_parsing_and_target_resolution_offline() {
     assert!(is_geometry_relevant_event("workspace>>6"));
     assert!(is_geometry_relevant_event("movewindow>>5bfffd766aa0,G"));
     assert!(!is_geometry_relevant_event("bell>>"));
+}
+
+#[test]
+fn capture_backend_preference_serde_and_pipeline_selection_and_hotswitch() {
+    // 1. Serde roundtrip and default compatibility
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Wrapper {
+        #[serde(default)]
+        pref: CaptureBackendPreference,
+    }
+    let legacy: Wrapper = serde_json::from_str("{}").expect("legacy default");
+    assert_eq!(legacy.pref, CaptureBackendPreference::Auto);
+    for pref in [
+        CaptureBackendPreference::Auto,
+        CaptureBackendPreference::Wgc,
+        CaptureBackendPreference::PrintWindow,
+        CaptureBackendPreference::BitBlt,
+        CaptureBackendPreference::WaylandCopyCapture,
+        CaptureBackendPreference::HyprlandToplevelExport,
+        CaptureBackendPreference::CgWindowList,
+    ] {
+        let json = serde_json::to_string(&pref).expect("serialize");
+        let back: CaptureBackendPreference = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, pref);
+    }
+
+    let opts = available_capture_backends();
+    assert!(!opts.is_empty());
+    assert_eq!(opts[0].preference, CaptureBackendPreference::Auto);
+
+    // 2. CapturePipeline honors locked preference and hot-switches cleanly at runtime
+    let win = mk_window(
+        "0x77",
+        "FFXIVGAME",
+        Some("ffxiv_dx11.exe"),
+        "最终幻想XIV",
+        1920,
+        1080,
+        true,
+    );
+    let snap = WindowSnapshot {
+        native_id: "0x77".to_string(),
+        client_rect: TargetWindowGeometry {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            visible: true,
+            dpi_scale: 1.0,
+            is_foreground: true,
+        },
+        dpi_scale: 1.0,
+        is_foreground: true,
+        is_minimized: false,
+        process_name: Some("ffxiv_dx11.exe".to_string()),
+        process_path: Some(std::path::PathBuf::from(
+            r"D:\最终幻想XIV\game\ffxiv_dx11.exe",
+        )),
+        class_name: "FFXIVGAME".to_string(),
+        title: "最终幻想XIV".to_string(),
+        monitor: None,
+    };
+    let inspector = MockInspector {
+        state: Arc::new(Mutex::new((vec![win], vec![snap]))),
+    };
+    let sources: Vec<Box<dyn FrameSource>> = vec![
+        Box::new(MockFrameSource {
+            id: "windows-wgc",
+            name: "Windows.Graphics.Capture (WGC)",
+            fail_open: false,
+            fail_grab_after: Some(0), // simulates WGC grab failure
+            grab_count: 0,
+            scale: 1.0,
+            opened: false,
+            pixel_bgra: [0, 0, 255, 255],
+        }),
+        Box::new(MockFrameSource {
+            id: "windows-printwindow",
+            name: "PrintWindow (GDI)",
+            fail_open: false,
+            fail_grab_after: None,
+            grab_count: 0,
+            scale: 1.0,
+            opened: false,
+            pixel_bgra: [0, 255, 0, 255],
+        }),
+        Box::new(MockFrameSource {
+            id: "windows-bitblt",
+            name: "BitBlt (GDI)",
+            fail_open: false,
+            fail_grab_after: None,
+            grab_count: 0,
+            scale: 1.0,
+            opened: false,
+            pixel_bgra: [255, 0, 0, 255],
+        }),
+    ];
+
+    let mut pipeline = CapturePipeline::new("mock-win", inspector, sources)
+        .with_preference(CaptureBackendPreference::PrintWindow);
+    pipeline
+        .connect(&WindowSelector::Class("ffxiv_dx11.exe".to_string()))
+        .expect("connect with locked PrintWindow");
+    let f1 = pipeline.capture_frame().expect("grab printwindow");
+    assert_eq!(f1.backend, "windows-printwindow");
+    assert_eq!(f1.image.get_pixel(0, 0).0, [0, 255, 0, 255]);
+
+    // Hot-switch to BitBlt without recreating pipeline
+    pipeline.set_capture_preference(CaptureBackendPreference::BitBlt);
+    assert_eq!(
+        pipeline.capture_preference(),
+        CaptureBackendPreference::BitBlt
+    );
+    let f2 = pipeline
+        .capture_frame()
+        .expect("grab bitblt after hot switch");
+    assert_eq!(f2.backend, "windows-bitblt");
+    assert_eq!(f2.image.get_pixel(0, 0).0, [0, 0, 255, 255]);
+
+    // Hot-switch to locked failing WGC -> returns explicit error (no silent fallback)
+    pipeline.set_capture_preference(CaptureBackendPreference::Wgc);
+    let err = pipeline
+        .capture_frame()
+        .expect_err("locked failing WGC must return explicit diagnostic error");
+    assert!(
+        err.to_string().contains("WGC"),
+        "expected diagnostic mentioning WGC, got: {err}"
+    );
+
+    // Hot-switch back to Auto -> WGC fails grab and auto-falls back to PrintWindow
+    pipeline.set_capture_preference(CaptureBackendPreference::Auto);
+    let f3 = pipeline
+        .capture_frame()
+        .expect("auto fallback to printwindow");
+    assert_eq!(f3.backend, "windows-printwindow");
 }

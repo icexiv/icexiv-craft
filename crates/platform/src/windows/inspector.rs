@@ -1,5 +1,7 @@
 //! Win32 read-only implementation of [`WindowInspector`].
 
+use std::path::PathBuf;
+
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -35,15 +37,17 @@ pub(crate) fn parse_hwnd(native_id: &str) -> Result<HWND, PlatformError> {
     Ok(HWND(raw as *mut core::ffi::c_void))
 }
 
-pub(crate) fn query_process_name(hwnd: HWND) -> Option<String> {
+pub(crate) fn query_process_identity(hwnd: HWND) -> (Option<String>, Option<PathBuf>) {
     unsafe {
         let mut pid: u32 = 0;
         let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 {
-            return None;
+            return (None, None);
         }
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 512];
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return (None, None);
+        };
+        let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(
             handle,
@@ -54,11 +58,16 @@ pub(crate) fn query_process_name(hwnd: HWND) -> Option<String> {
         .is_ok();
         let _ = CloseHandle(handle);
         if !ok || len == 0 {
-            return None;
+            return (None, None);
         }
         let full = String::from_utf16_lossy(&buf[..len as usize]);
-        let basename = full.rsplit(['\\', '/']).next().unwrap_or(&full).trim();
-        (!basename.is_empty()).then(|| basename.to_string())
+        let trimmed = full.trim();
+        if trimmed.is_empty() {
+            return (None, None);
+        }
+        let basename = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
+        let name = (!basename.is_empty()).then(|| basename.to_string());
+        (name, Some(PathBuf::from(trimmed)))
     }
 }
 
@@ -147,13 +156,14 @@ fn query_window_info(hwnd: HWND) -> Option<WindowInfo> {
         let width = (rect.right - rect.left).max(0) as u32;
         let height = (rect.bottom - rect.top).max(0) as u32;
         let visible = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
-        let process_name = query_process_name(hwnd);
+        let (process_name, process_path) = query_process_identity(hwnd);
 
         Some(WindowInfo {
             native_id: hwnd_to_string(hwnd),
             class,
             title,
             process_name,
+            process_path,
             width,
             height,
             visible,
@@ -206,7 +216,7 @@ impl WindowInspector for WindowsInspector {
             let is_minimized = IsIconic(hwnd).as_bool();
             let is_foreground = client_rect.is_foreground;
             let dpi_scale = client_rect.dpi_scale;
-            let process_name = query_process_name(hwnd);
+            let (process_name, process_path) = query_process_identity(hwnd);
             let (title, class_name) = query_window_title_and_class(hwnd);
 
             // Also ensure DWM frame bounds are readable without failing if DWM composition is off.
@@ -219,6 +229,7 @@ impl WindowInspector for WindowsInspector {
                 is_foreground,
                 is_minimized,
                 process_name,
+                process_path,
                 class_name,
                 title,
                 monitor: None,

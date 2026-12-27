@@ -100,7 +100,9 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
             }
 
             egui::ScrollArea::vertical()
+                .id_salt(("central_scroll", state.page))
                 .scroll_source(DESKTOP_SCROLL_SOURCE)
+                .animated(!state.scroll_to_ffxiv_paths)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());

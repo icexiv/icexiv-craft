@@ -9,6 +9,7 @@ use crate::profile::{ProfileLoadError, ProfileResult};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LocationSource {
     ExplicitOverride,
+    RunningProcess,
     EorzeaConfig,
     StandardPath,
     WinePrefix,
@@ -16,6 +17,283 @@ pub enum LocationSource {
     XivOnMac,
     Steam,
     WeGame,
+}
+
+impl LocationSource {
+    /// Human-readable Chinese provenance label for UI display.
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::ExplicitOverride => "手动指定",
+            Self::RunningProcess => "从运行中的游戏定位",
+            Self::EorzeaConfig
+            | Self::StandardPath
+            | Self::WinePrefix
+            | Self::XivLauncher
+            | Self::XivOnMac
+            | Self::Steam
+            | Self::WeGame => "自动检测",
+        }
+    }
+}
+
+/// Normalized result of resolving a user-supplied FFXIV config/game directory path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedConfigDir {
+    pub config_dir: PathBuf,
+    pub preferred_character_id: Option<String>,
+}
+
+/// Explicit, user-facing failure reason when normalizing a manually supplied FFXIV path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigDirResolveError {
+    NotFound(PathBuf),
+    NotADirectory(PathBuf),
+    InvalidConfigDir(PathBuf),
+}
+
+impl std::fmt::Display for ConfigDirResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(p) => write!(f, "目录不存在：{}", p.display()),
+            Self::NotADirectory(p) => write!(f, "指定路径不是文件夹：{}", p.display()),
+            Self::InvalidConfigDir(p) => write!(
+                f,
+                "未在该目录下找到 FFXIV.cfg 或 FFXIV_CHR* 角色配置目录：{}",
+                p.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ConfigDirResolveError {}
+
+/// Clean a user-pasted path string by stripping surrounding whitespace and outer quotes
+/// (such as Windows Explorer's "Copy as path" double quotes `"D:\最终幻想XIV"`).
+pub fn sanitize_path_input(raw: &str) -> Option<PathBuf> {
+    let mut s = raw.trim();
+    loop {
+        let stripped = s
+            .strip_prefix('"')
+            .and_then(|inner| inner.strip_suffix('"'))
+            .or_else(|| {
+                s.strip_prefix('\'')
+                    .and_then(|inner| inner.strip_suffix('\''))
+            })
+            .map(str::trim);
+        match stripped {
+            Some(next) if next != s => s = next,
+            _ => break,
+        }
+    }
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
+fn sanitize_path_ref(input: &Path) -> PathBuf {
+    input
+        .to_str()
+        .and_then(sanitize_path_input)
+        .unwrap_or_else(|| input.to_path_buf())
+}
+
+/// Smartly normalize any user-supplied FFXIV directory level into the actual configuration root
+/// (`...\FINAL FANTASY XIV - A Realm Reborn`) and optional selected character (`FFXIV_CHR*`):
+///
+/// Supported input levels:
+/// 1. Specific character folder (`...\FINAL FANTASY XIV - A Realm Reborn\FFXIV_CHR...`)
+///    -> resolves to parent folder and selects that character ID.
+/// 2. Configuration root (`...\FINAL FANTASY XIV - A Realm Reborn`)
+///    -> resolves directly.
+/// 3. `...\My Games` -> resolves to `...\My Games\FINAL FANTASY XIV - A Realm Reborn`.
+/// 4. `...\game` (or `...\Documents`) -> resolves to `...\My Games\FINAL FANTASY XIV - A Realm Reborn`.
+/// 5. Game install root (`D:\最终幻想XIV`) -> resolves to `...\game\My Games\FINAL FANTASY XIV - A Realm Reborn`
+///    (or `...\My Games\FINAL FANTASY XIV - A Realm Reborn`).
+pub fn resolve_config_dir_input(input: &Path) -> Result<ResolvedConfigDir, ConfigDirResolveError> {
+    let cleaned = sanitize_path_ref(input);
+    if !cleaned.exists() {
+        return Err(ConfigDirResolveError::NotFound(cleaned));
+    }
+    if !cleaned.is_dir() {
+        return Err(ConfigDirResolveError::NotADirectory(cleaned));
+    }
+
+    // 1. Specific FFXIV_CHR* character directory -> climb to parent config root and remember char ID.
+    if let Some(name) = cleaned.file_name().and_then(|n| n.to_str())
+        && name.starts_with("FFXIV_CHR")
+        && let Some(parent) = cleaned.parent()
+        && is_valid_config_dir(parent)
+    {
+        return Ok(ResolvedConfigDir {
+            config_dir: parent.to_path_buf(),
+            preferred_character_id: Some(name.to_string()),
+        });
+    }
+
+    // 2. Direct valid config root (contains FFXIV.cfg or FFXIV_CHR*).
+    if is_valid_config_dir(&cleaned) {
+        return Ok(ResolvedConfigDir {
+            config_dir: cleaned,
+            preferred_character_id: None,
+        });
+    }
+
+    // 3..=5. Descend through My Games / game / game-root / Documents / XIVLauncher layouts.
+    let candidates = [
+        cleaned.join("FINAL FANTASY XIV - A Realm Reborn"),
+        cleaned
+            .join("game")
+            .join("My Games")
+            .join("FINAL FANTASY XIV - A Realm Reborn"),
+        cleaned
+            .join("My Games")
+            .join("FINAL FANTASY XIV - A Realm Reborn"),
+        cleaned
+            .join("Documents")
+            .join("My Games")
+            .join("FINAL FANTASY XIV - A Realm Reborn"),
+        cleaned.join("ffxivConfig"),
+    ];
+    for candidate in candidates {
+        if is_valid_config_dir(&candidate) {
+            return Ok(ResolvedConfigDir {
+                config_dir: candidate,
+                preferred_character_id: None,
+            });
+        }
+    }
+
+    Err(ConfigDirResolveError::InvalidConfigDir(cleaned))
+}
+
+/// Derive valid FFXIV configuration roots under a game installation directory (supports both
+/// CN `game/My Games/FINAL FANTASY XIV - A Realm Reborn` and `My Games/FINAL FANTASY XIV - A Realm Reborn`,
+/// whether `game_dir` points to the game root or its `game/` subdirectory).
+pub fn config_dirs_from_game_dir(game_dir: &Path) -> Vec<PathBuf> {
+    let cleaned = sanitize_path_ref(game_dir);
+    let mut found = Vec::new();
+    let mut push = |p: PathBuf| {
+        if is_valid_config_dir(&p) && !found.contains(&p) {
+            found.push(p);
+        }
+    };
+
+    push(
+        cleaned
+            .join("game")
+            .join("My Games")
+            .join("FINAL FANTASY XIV - A Realm Reborn"),
+    );
+    push(
+        cleaned
+            .join("My Games")
+            .join("FINAL FANTASY XIV - A Realm Reborn"),
+    );
+
+    if let Some(name) = cleaned.file_name().and_then(|n| n.to_str())
+        && (name.eq_ignore_ascii_case("game") || name.eq_ignore_ascii_case("boot"))
+        && let Some(parent) = cleaned.parent()
+    {
+        push(
+            parent
+                .join("game")
+                .join("My Games")
+                .join("FINAL FANTASY XIV - A Realm Reborn"),
+        );
+        push(
+            parent
+                .join("My Games")
+                .join("FINAL FANTASY XIV - A Realm Reborn"),
+        );
+    }
+
+    found
+}
+
+/// Derive the FFXIV configuration directory from a running `ffxiv_dx11.exe` executable path
+/// (e.g. `D:\最终幻想XIV\game\ffxiv_dx11.exe` -> `D:\最终幻想XIV\game\My Games\FINAL FANTASY XIV - A Realm Reborn`).
+pub fn config_dir_from_process_path(process_path: &Path) -> Option<PathBuf> {
+    let exe_dir = process_path.parent()?;
+    config_dirs_from_game_dir(exe_dir).into_iter().next()
+}
+
+/// Derive the FFXIV game root directory from a running `ffxiv_dx11.exe` executable path.
+pub fn game_dir_from_process_path(process_path: &Path) -> Option<PathBuf> {
+    let exe_dir = process_path.parent()?;
+    if exe_dir.join("sqpack").is_dir() {
+        if exe_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("game"))
+            && let Some(parent) = exe_dir.parent()
+        {
+            return Some(parent.to_path_buf());
+        }
+        return Some(exe_dir.to_path_buf());
+    }
+    if exe_dir.join("game").join("sqpack").is_dir() {
+        return Some(exe_dir.to_path_buf());
+    }
+    None
+}
+
+/// Cross-platform Windows config-dir assembly helper (shared by [`WindowsDataLocator`] and unit tests).
+pub fn locate_windows_config_dirs_from_roots(
+    explicit_config: Option<&Path>,
+    explicit_game: Option<&Path>,
+    documents_dirs: &[PathBuf],
+    appdata_dirs: &[PathBuf],
+    game_installs: &[LocatedPath],
+) -> Vec<LocatedPath> {
+    let mut results = Vec::new();
+    let mut push_if_valid = |path: PathBuf, source: LocationSource| {
+        if is_valid_config_dir(&path) && !results.iter().any(|r: &LocatedPath| r.path == path) {
+            results.push(LocatedPath { path, source });
+        }
+    };
+
+    if let Some(dir) = explicit_config {
+        if let Ok(resolved) = resolve_config_dir_input(dir) {
+            push_if_valid(resolved.config_dir, LocationSource::ExplicitOverride);
+        } else {
+            push_if_valid(sanitize_path_ref(dir), LocationSource::ExplicitOverride);
+        }
+    }
+
+    if let Some(game_dir) = explicit_game {
+        for cfg in config_dirs_from_game_dir(game_dir) {
+            push_if_valid(cfg, LocationSource::ExplicitOverride);
+        }
+    }
+
+    for docs in documents_dirs {
+        push_if_valid(
+            docs.join("My Games")
+                .join("FINAL FANTASY XIV - A Realm Reborn"),
+            LocationSource::StandardPath,
+        );
+    }
+
+    for appdata in appdata_dirs {
+        push_if_valid(
+            appdata.join("XIVLauncher").join("ffxivConfig"),
+            LocationSource::XivLauncher,
+        );
+        push_if_valid(
+            appdata.join("XIVLauncherCN").join("ffxivConfig"),
+            LocationSource::XivLauncher,
+        );
+    }
+
+    for install in game_installs {
+        for cfg in config_dirs_from_game_dir(&install.path) {
+            push_if_valid(cfg, install.source);
+        }
+    }
+
+    results
 }
 
 /// Discovered FFXIV directory candidate with provenance.
@@ -104,6 +382,39 @@ pub fn discover_characters(config_dir: &Path) -> ProfileResult<Vec<CharacterDir>
 pub trait FfxivDataLocator: Send + Sync {
     fn locate_config_dirs(&self, explicit_override: Option<&Path>) -> Vec<LocatedPath>;
     fn locate_game_installs(&self, explicit_override: Option<&Path>) -> Vec<LocatedPath>;
+
+    /// Locate FFXIV configuration directories while also considering an optional explicit game
+    /// installation directory (so CN installs storing `My Games` under `game/` are found even
+    /// when only the game root is provided).
+    fn locate_config_dirs_with_game_dir(
+        &self,
+        explicit_config: Option<&Path>,
+        explicit_game: Option<&Path>,
+    ) -> Vec<LocatedPath> {
+        let mut results = Vec::new();
+        let mut push_if_valid = |path: PathBuf, source: LocationSource| {
+            if is_valid_config_dir(&path) && !results.iter().any(|r: &LocatedPath| r.path == path) {
+                results.push(LocatedPath { path, source });
+            }
+        };
+
+        if let Some(dir) = explicit_config {
+            if let Ok(resolved) = resolve_config_dir_input(dir) {
+                push_if_valid(resolved.config_dir, LocationSource::ExplicitOverride);
+            } else {
+                push_if_valid(sanitize_path_ref(dir), LocationSource::ExplicitOverride);
+            }
+        }
+        if let Some(game_dir) = explicit_game {
+            for cfg in config_dirs_from_game_dir(game_dir) {
+                push_if_valid(cfg, LocationSource::ExplicitOverride);
+            }
+        }
+        for lp in self.locate_config_dirs(explicit_config) {
+            push_if_valid(lp.path, lp.source);
+        }
+        results
+    }
 
     fn locate_sqpack_dir(&self, game_root: &Path) -> Option<PathBuf> {
         let nested = game_root.join("game").join("sqpack");
@@ -335,7 +646,11 @@ impl FfxivDataLocator for LinuxDataLocator {
         };
 
         if let Some(dir) = explicit_override {
-            push_if_valid(dir.to_path_buf(), LocationSource::ExplicitOverride);
+            if let Ok(resolved) = resolve_config_dir_input(dir) {
+                push_if_valid(resolved.config_dir, LocationSource::ExplicitOverride);
+            } else {
+                push_if_valid(sanitize_path_ref(dir), LocationSource::ExplicitOverride);
+            }
         }
 
         if let Some(home) = self.home_dir() {
@@ -439,7 +754,11 @@ impl FfxivDataLocator for MacosDataLocator {
         };
 
         if let Some(dir) = explicit_override {
-            push_if_valid(dir.to_path_buf(), LocationSource::ExplicitOverride);
+            if let Ok(resolved) = resolve_config_dir_input(dir) {
+                push_if_valid(resolved.config_dir, LocationSource::ExplicitOverride);
+            } else {
+                push_if_valid(sanitize_path_ref(dir), LocationSource::ExplicitOverride);
+            }
         }
 
         if let Some(home) = dirs::home_dir() {
@@ -535,34 +854,36 @@ impl WindowsDataLocator {
 #[cfg(target_os = "windows")]
 impl FfxivDataLocator for WindowsDataLocator {
     fn locate_config_dirs(&self, explicit_override: Option<&Path>) -> Vec<LocatedPath> {
-        let mut results = Vec::new();
-        let mut push_if_valid = |path: PathBuf, source: LocationSource| {
-            if is_valid_config_dir(&path) && !results.iter().any(|r: &LocatedPath| r.path == path) {
-                results.push(LocatedPath { path, source });
-            }
-        };
+        self.locate_config_dirs_with_game_dir(explicit_override, None)
+    }
 
-        if let Some(dir) = explicit_override {
-            push_if_valid(dir.to_path_buf(), LocationSource::ExplicitOverride);
-        }
+    fn locate_config_dirs_with_game_dir(
+        &self,
+        explicit_config: Option<&Path>,
+        explicit_game: Option<&Path>,
+    ) -> Vec<LocatedPath> {
+        let mut docs_dirs = Vec::new();
         if let Some(docs) = Self::known_documents_dir() {
-            push_if_valid(
-                docs.join("My Games\\FINAL FANTASY XIV - A Realm Reborn"),
-                LocationSource::StandardPath,
-            );
+            docs_dirs.push(docs);
         }
         if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
-            push_if_valid(
-                profile.join("Documents\\My Games\\FINAL FANTASY XIV - A Realm Reborn"),
-                LocationSource::StandardPath,
-            );
-        }
-        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
-            for rel in ["XIVLauncher\\ffxivConfig", "XIVLauncherCN\\ffxivConfig"] {
-                push_if_valid(appdata.join(rel), LocationSource::XivLauncher);
+            let docs = profile.join("Documents");
+            if !docs_dirs.contains(&docs) {
+                docs_dirs.push(docs);
             }
         }
-        results
+        let mut appdata_dirs = Vec::new();
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            appdata_dirs.push(appdata);
+        }
+        let game_installs = self.locate_game_installs(explicit_game);
+        locate_windows_config_dirs_from_roots(
+            explicit_config,
+            explicit_game,
+            &docs_dirs,
+            &appdata_dirs,
+            &game_installs,
+        )
     }
 
     fn locate_game_installs(&self, explicit_override: Option<&Path>) -> Vec<LocatedPath> {
@@ -576,7 +897,7 @@ impl FfxivDataLocator for WindowsDataLocator {
         };
 
         if let Some(dir) = explicit_override {
-            push_if_game(dir.to_path_buf(), LocationSource::ExplicitOverride);
+            push_if_game(sanitize_path_ref(dir), LocationSource::ExplicitOverride);
         }
 
         // 1. XIVLauncher / XIVLauncherCN configured GamePath
@@ -595,13 +916,12 @@ impl FfxivDataLocator for WindowsDataLocator {
             }
         }
         if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-            push_if_game(
-                local_appdata.join("XIVLauncher\\ffxiv"),
-                LocationSource::XivLauncher,
-            );
+            for rel in ["XIVLauncher\\ffxiv", "XIVLauncherCN\\ffxiv"] {
+                push_if_game(local_appdata.join(rel), LocationSource::XivLauncher);
+            }
         }
 
-        // 2. Steam libraryfolders.vdf discovery (across ProgramFiles and C..=G)
+        // 2. Steam libraryfolders.vdf discovery (across ProgramFiles and C..=H)
         let mut vdf_candidates: Vec<PathBuf> = Vec::new();
         for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
             if let Some(base) = std::env::var_os(env_key).map(PathBuf::from) {
@@ -609,7 +929,7 @@ impl FfxivDataLocator for WindowsDataLocator {
                 vdf_candidates.push(base.join("Steam\\config\\libraryfolders.vdf"));
             }
         }
-        for drive in ['C', 'D', 'E', 'F', 'G'] {
+        for drive in ['C', 'D', 'E', 'F', 'G', 'H'] {
             vdf_candidates.push(PathBuf::from(format!(
                 r"{drive}:\Program Files (x86)\Steam\steamapps\libraryfolders.vdf"
             )));
@@ -632,9 +952,13 @@ impl FfxivDataLocator for WindowsDataLocator {
             }
         }
 
-        // 3. Multi-drive common installation directories (C..=G)
-        for drive in ['C', 'D', 'E', 'F', 'G'] {
+        // 3. Multi-drive common installation directories (C..=H, covering CN Shengqu, WeGame, Steam, XIVLauncher, custom folders)
+        for drive in ['C', 'D', 'E', 'F', 'G', 'H'] {
             for (rel, src) in [
+                (r"FF14\最终幻想XIV", LocationSource::StandardPath),
+                (r"最终幻想XIV", LocationSource::StandardPath),
+                (r"Games\FF14\最终幻想XIV", LocationSource::StandardPath),
+                (r"Games\最终幻想XIV", LocationSource::StandardPath),
                 (
                     r"Program Files (x86)\上海数龙科技有限公司\最终幻想XIV",
                     LocationSource::StandardPath,
@@ -647,7 +971,15 @@ impl FfxivDataLocator for WindowsDataLocator {
                     r"上海数龙科技有限公司\最终幻想XIV",
                     LocationSource::StandardPath,
                 ),
-                (r"最终幻想XIV", LocationSource::StandardPath),
+                (
+                    r"Program Files (x86)\盛趣游戏\最终幻想XIV",
+                    LocationSource::StandardPath,
+                ),
+                (
+                    r"Program Files\盛趣游戏\最终幻想XIV",
+                    LocationSource::StandardPath,
+                ),
+                (r"盛趣游戏\最终幻想XIV", LocationSource::StandardPath),
                 (
                     r"Program Files (x86)\SquareEnix\FINAL FANTASY XIV - A Realm Reborn",
                     LocationSource::StandardPath,
@@ -669,6 +1001,12 @@ impl FfxivDataLocator for WindowsDataLocator {
                     LocationSource::Steam,
                 ),
                 (r"WeGameApps\rail_apps\最终幻想XIV", LocationSource::WeGame),
+                (
+                    r"WeGameApps\rail_apps\最终幻想XIV(2000181)",
+                    LocationSource::WeGame,
+                ),
+                (r"XIVLauncher\ffxiv", LocationSource::XivLauncher),
+                (r"XIVLauncherCN\ffxiv", LocationSource::XivLauncher),
             ] {
                 push_if_game(PathBuf::from(format!(r"{drive}:\{rel}")), src);
             }

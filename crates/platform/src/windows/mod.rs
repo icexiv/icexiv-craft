@@ -29,8 +29,8 @@ pub use overlay::WindowsOverlaySurface;
 use crate::pipeline::{CapturePipeline, OverlayCoordinator};
 use crate::primitives::FrameSource;
 use crate::{
-    CapturedFrame, OverlayBackend, PlatformError, PlatformHostConfig, TargetWindowGeometry,
-    WindowCapturer, WindowInfo, WindowSelector,
+    CaptureBackendPreference, CapturedFrame, OverlayBackend, PlatformError, PlatformHostConfig,
+    TargetWindowGeometry, WindowCapturer, WindowInfo, WindowSelector,
 };
 
 static DPI_AWARENESS_INIT: Once = Once::new();
@@ -61,6 +61,10 @@ impl Default for WindowsCapturer {
 
 impl WindowsCapturer {
     pub fn new() -> Self {
+        Self::with_preference(CaptureBackendPreference::Auto)
+    }
+
+    pub fn with_preference(preference: CaptureBackendPreference) -> Self {
         ensure_per_monitor_v2_dpi_awareness();
         let sources: Vec<Box<dyn FrameSource>> = vec![
             Box::new(WgcFrameSource::new()),
@@ -72,7 +76,8 @@ impl WindowsCapturer {
                 "windows-capture-pipeline",
                 WindowsInspector::new(),
                 sources,
-            ),
+            )
+            .with_preference(preference),
         }
     }
 }
@@ -100,6 +105,14 @@ impl WindowCapturer for WindowsCapturer {
 
     fn disconnect(&mut self) {
         self.pipeline.disconnect();
+    }
+
+    fn set_capture_preference(&mut self, preference: CaptureBackendPreference) {
+        self.pipeline.set_capture_preference(preference);
+    }
+
+    fn capture_preference(&self) -> CaptureBackendPreference {
+        self.pipeline.capture_preference()
     }
 }
 

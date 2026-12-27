@@ -1,9 +1,12 @@
-#[cfg(target_os = "linux")]
-use ffprofile::{FfxivDataLocator, LinuxDataLocator, LocationSource};
 use ffprofile::{
-    discover_characters, is_valid_config_dir, parse_eorzea_config, parse_steam_libraryfolders_vdf,
-    parse_xivlauncher_game_path,
+    ConfigDirResolveError, LocatedPath, LocationSource, config_dir_from_process_path,
+    config_dirs_from_game_dir, discover_characters, game_dir_from_process_path,
+    is_valid_config_dir, locate_windows_config_dirs_from_roots, parse_eorzea_config,
+    parse_steam_libraryfolders_vdf, parse_xivlauncher_game_path, resolve_config_dir_input,
+    sanitize_path_input,
 };
+#[cfg(target_os = "linux")]
+use ffprofile::{FfxivDataLocator, LinuxDataLocator};
 
 #[test]
 fn parse_eorzea_config_extracts_game_path_and_prefix() {
@@ -145,5 +148,130 @@ fn parse_steam_vdf_and_xivlauncher_game_path() {
         Some(std::path::PathBuf::from(
             r"D:\Games\FINAL FANTASY XIV - A Realm Reborn"
         ))
+    );
+}
+
+#[test]
+fn resolve_config_dir_input_handles_all_five_levels_and_quoted_paths() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let game_root = tmp.path().join("FF14").join("最终幻想XIV");
+    let game_dir = game_root.join("game");
+    let my_games_dir = game_dir.join("My Games");
+    let config_root = my_games_dir.join("FINAL FANTASY XIV - A Realm Reborn");
+    let chr_dir = config_root.join("FFXIV_CHR0040000000000001");
+
+    std::fs::create_dir_all(&chr_dir).expect("mkdir chr");
+    std::fs::write(config_root.join("FFXIV.cfg"), b"dummy").expect("write cfg");
+
+    // 1. Specific FFXIV_CHR* directory -> parent config root + preferred character ID
+    let r1 = resolve_config_dir_input(&chr_dir).expect("resolve chr dir");
+    assert_eq!(r1.config_dir, config_root);
+    assert_eq!(
+        r1.preferred_character_id.as_deref(),
+        Some("FFXIV_CHR0040000000000001")
+    );
+
+    // 2. Direct config root (FINAL FANTASY XIV - A Realm Reborn)
+    let r2 = resolve_config_dir_input(&config_root).expect("resolve config root");
+    assert_eq!(r2.config_dir, config_root);
+    assert_eq!(r2.preferred_character_id, None);
+
+    // 3. My Games directory
+    let r3 = resolve_config_dir_input(&my_games_dir).expect("resolve my games");
+    assert_eq!(r3.config_dir, config_root);
+    assert_eq!(r3.preferred_character_id, None);
+
+    // 4. game directory
+    let r4 = resolve_config_dir_input(&game_dir).expect("resolve game dir");
+    assert_eq!(r4.config_dir, config_root);
+    assert_eq!(r4.preferred_character_id, None);
+
+    // 5. Game root directory (X:\FF14\最终幻想XIV)
+    let r5 = resolve_config_dir_input(&game_root).expect("resolve game root");
+    assert_eq!(r5.config_dir, config_root);
+    assert_eq!(r5.preferred_character_id, None);
+
+    // 6. Double-quoted path copied from Windows Explorer ("...") with surrounding spaces
+    let quoted_str = format!("  \"{}\"  ", chr_dir.display());
+    let sanitized = sanitize_path_input(&quoted_str).expect("sanitize quoted");
+    assert_eq!(sanitized, chr_dir);
+    let r6 = resolve_config_dir_input(std::path::Path::new(&quoted_str))
+        .expect("resolve quoted chr dir");
+    assert_eq!(r6.config_dir, config_root);
+    assert_eq!(
+        r6.preferred_character_id.as_deref(),
+        Some("FFXIV_CHR0040000000000001")
+    );
+
+    // 7. Windows-style quoted string stripping even without filesystem check
+    assert_eq!(
+        sanitize_path_input(r#"  "D:\最终幻想XIV"  "#),
+        Some(std::path::PathBuf::from(r"D:\最终幻想XIV"))
+    );
+    assert_eq!(sanitize_path_input("   \"\"   "), None);
+
+    // 8. Nonexistent and invalid directories return explicit errors
+    let missing = tmp.path().join("does-not-exist");
+    assert!(matches!(
+        resolve_config_dir_input(&missing),
+        Err(ConfigDirResolveError::NotFound(_))
+    ));
+    let empty_dir = tmp.path().join("empty");
+    std::fs::create_dir_all(&empty_dir).expect("mkdir empty");
+    assert!(matches!(
+        resolve_config_dir_input(&empty_dir),
+        Err(ConfigDirResolveError::InvalidConfigDir(_))
+    ));
+}
+
+#[test]
+fn windows_locator_links_game_dirs_and_running_process_path() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let game_root = tmp.path().join("Games").join("最终幻想XIV");
+    let game_dir = game_root.join("game");
+    let sqpack_dir = game_dir.join("sqpack");
+    let cn_cfg_dir = game_dir.join("My Games/FINAL FANTASY XIV - A Realm Reborn");
+    std::fs::create_dir_all(&sqpack_dir).expect("mkdir sqpack");
+    std::fs::create_dir_all(&cn_cfg_dir).expect("mkdir cn cfg");
+    std::fs::write(cn_cfg_dir.join("FFXIV.cfg"), b"cfg").expect("write cfg");
+
+    // 1. Direct game-dir linkage
+    assert_eq!(
+        config_dirs_from_game_dir(&game_root),
+        vec![cn_cfg_dir.clone()]
+    );
+    assert_eq!(
+        config_dirs_from_game_dir(&game_dir),
+        vec![cn_cfg_dir.clone()]
+    );
+
+    // 2. Windows locator helper discovers config from explicit_game and auto-scanned game installs
+    let from_explicit =
+        locate_windows_config_dirs_from_roots(None, Some(&game_root), &[], &[], &[]);
+    assert_eq!(from_explicit.len(), 1);
+    assert_eq!(from_explicit[0].path, cn_cfg_dir);
+    assert_eq!(from_explicit[0].source, LocationSource::ExplicitOverride);
+    assert_eq!(from_explicit[0].source.label_cn(), "手动指定");
+
+    let installs = vec![LocatedPath {
+        path: game_root.clone(),
+        source: LocationSource::StandardPath,
+    }];
+    let from_installs = locate_windows_config_dirs_from_roots(None, None, &[], &[], &installs);
+    assert_eq!(from_installs.len(), 1);
+    assert_eq!(from_installs[0].path, cn_cfg_dir);
+    assert_eq!(from_installs[0].source, LocationSource::StandardPath);
+    assert_eq!(from_installs[0].source.label_cn(), "自动检测");
+
+    // 3. Running ffxiv_dx11.exe process path auto-derives config dir and game root
+    let exe_path = game_dir.join("ffxiv_dx11.exe");
+    assert_eq!(
+        config_dir_from_process_path(&exe_path),
+        Some(cn_cfg_dir.clone())
+    );
+    assert_eq!(game_dir_from_process_path(&exe_path), Some(game_root));
+    assert_eq!(
+        LocationSource::RunningProcess.label_cn(),
+        "从运行中的游戏定位"
     );
 }

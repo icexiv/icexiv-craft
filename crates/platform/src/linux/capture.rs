@@ -14,7 +14,8 @@ use crate::primitives::{FrameSource, MonitorSnapshot, WindowInspector, WindowSna
 #[cfg(feature = "wayland")]
 use crate::primitives::{PixelFormat, RawFrame};
 use crate::{
-    CapturedFrame, PlatformError, TargetWindowGeometry, WindowCapturer, WindowInfo, WindowSelector,
+    CaptureBackendPreference, CapturedFrame, PlatformError, TargetWindowGeometry, WindowCapturer,
+    WindowInfo, WindowSelector,
 };
 
 fn parse_address_u64(raw: &str) -> Result<u64, PlatformError> {
@@ -54,6 +55,7 @@ fn to_window_info(client: &HyprlandClient) -> WindowInfo {
         class: client.class.clone(),
         title: client.title.clone(),
         process_name: client_process_name(client),
+        process_path: None,
         width: u32::try_from(client.size[0]).unwrap_or(0),
         height: u32::try_from(client.size[1]).unwrap_or(0),
         visible: client.mapped && !client.hidden,
@@ -142,6 +144,7 @@ impl WindowInspector for HyprlandWindowInspector {
             is_foreground,
             is_minimized,
             process_name: client_process_name(&client),
+            process_path: None,
             class_name: client.class,
             title: client.title,
             monitor: monitor_snap,
@@ -230,6 +233,10 @@ impl Default for LinuxWindowCapturer {
 
 impl LinuxWindowCapturer {
     pub fn new() -> Self {
+        Self::with_preference(CaptureBackendPreference::Auto)
+    }
+
+    pub fn with_preference(preference: CaptureBackendPreference) -> Self {
         #[cfg(feature = "wayland")]
         let (name, sources): (&'static str, Vec<Box<dyn FrameSource>>) = (
             "linux-wayland-hyprland",
@@ -248,7 +255,8 @@ impl LinuxWindowCapturer {
             ("linux-disabled", Vec::new());
 
         Self {
-            pipeline: CapturePipeline::new(name, HyprlandWindowInspector::new(), sources),
+            pipeline: CapturePipeline::new(name, HyprlandWindowInspector::new(), sources)
+                .with_preference(preference),
         }
     }
 }
@@ -285,5 +293,13 @@ impl WindowCapturer for LinuxWindowCapturer {
 
     fn disconnect(&mut self) {
         self.pipeline.disconnect();
+    }
+
+    fn set_capture_preference(&mut self, preference: CaptureBackendPreference) {
+        self.pipeline.set_capture_preference(preference);
+    }
+
+    fn capture_preference(&self) -> CaptureBackendPreference {
+        self.pipeline.capture_preference()
     }
 }

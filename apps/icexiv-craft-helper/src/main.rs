@@ -878,6 +878,7 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
             snapshot_rev: 0,
             model_rev: 0,
@@ -1141,6 +1142,7 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
             snapshot_rev: 0,
             model_rev: 1,
@@ -1491,6 +1493,7 @@ mod tests {
             pinned_spec: Some(init_spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
             snapshot_rev: 0,
             model_rev: 0,
@@ -1671,6 +1674,7 @@ mod tests {
             pinned_spec: Some(init_spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
             snapshot_rev: 0,
             model_rev: 0,
@@ -1831,6 +1835,7 @@ mod tests {
             pinned_spec: Some(init_spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
             snapshot_rev: 0,
             model_rev: 0,
@@ -2794,6 +2799,7 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
             snapshot_rev: 0,
             model_rev: 0,
@@ -3215,5 +3221,217 @@ mod tests {
             state.live.window_connected, state.live.window_status_text, state.live.is_crafting
         );
         state.stop_monitoring();
+    }
+
+    #[test]
+    fn apply_data_paths_rejects_invalid_and_missing_dat_without_fake_success() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "icexiv_craft_helper_path_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
+        let mut state = AppState::new_isolated(None);
+        state.config_path = tmp_dir.join("config.json");
+
+        // 1. Nonexistent path must NOT report fake success and must bump dat_snapshot_rev
+        let rev0 = state.dat_snapshot_rev;
+        let missing = tmp_dir.join("nonexistent-dir");
+        state.update(Message::SetConfigDirOverride(format!(
+            "\"{}\"",
+            missing.display()
+        )));
+        state.update(Message::ApplyDataPaths);
+
+        assert!(state.dat_snapshot.is_none());
+        assert!(state.dat_snapshot_rev > rev0);
+        assert!(
+            state
+                .dat_load_error
+                .as_deref()
+                .is_some_and(|e| e.contains("目录不存在")),
+            "expected explicit missing-dir error, got: {:?}",
+            state.dat_load_error
+        );
+        assert!(
+            state
+                .notice_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("未生效") && b.contains("目录不存在")),
+            "must not show fake success banner, got: {:?}",
+            state.notice_banner
+        );
+        // Quoted input must be cleaned
+        assert!(!state.config_dir_input.contains('"'));
+
+        // 2. Valid config dir with FFXIV.cfg + FFXIV_CHR* missing .DAT files must report real error
+        let rev1 = state.dat_snapshot_rev;
+        let cfg_root = tmp_dir
+            .join("FF14")
+            .join("最终幻想XIV")
+            .join("game")
+            .join("My Games")
+            .join("FINAL FANTASY XIV - A Realm Reborn");
+        let chr_dir = cfg_root.join("FFXIV_CHR0040000000000001");
+        std::fs::create_dir_all(&chr_dir).expect("mkdir chr");
+        std::fs::write(cfg_root.join("FFXIV.cfg"), b"[Display]\nScreenWidth 1920\n")
+            .expect("write cfg");
+
+        state.update(Message::SetConfigDirOverride(format!(
+            "\"{}\"",
+            chr_dir.display()
+        )));
+        state.update(Message::ApplyDataPaths);
+
+        assert!(state.dat_snapshot.is_none());
+        assert!(state.dat_snapshot_rev > rev1);
+        // Smart level resolution should have normalized input to parent config root
+        assert_eq!(state.active_config_dir.as_deref(), Some(cfg_root.as_path()));
+        assert_eq!(
+            state.config.selected_character_id.as_deref(),
+            Some("FFXIV_CHR0040000000000001")
+        );
+        assert!(
+            state
+                .dat_load_error
+                .as_deref()
+                .is_some_and(|e| e.contains(".DAT")),
+            "expected missing .DAT error, got: {:?}",
+            state.dat_load_error
+        );
+        assert!(
+            state
+                .notice_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("未生效")),
+            "must not show fake success banner, got: {:?}",
+            state.notice_banner
+        );
+
+        // 3. ResetDataPathsToAuto clears manual overrides
+        state.update(Message::ResetDataPathsToAuto);
+        assert!(state.config.ffxiv_config_dir_override.is_none());
+        assert!(state.config.ffxiv_game_dir_override.is_none());
+        assert!(state.config_dir_input.is_empty());
+        assert!(state.game_dir_input.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn capture_backend_preference_persists_and_backward_compat_config_json() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "icexiv_craft_helper_cap_pref_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
+        let cfg_path = tmp_dir.join("config.json");
+
+        // Legacy config without capture_backend_preference defaults to Auto
+        std::fs::write(&cfg_path, r#"{"theme_mode":"light"}"#).expect("write legacy");
+        let legacy = AppConfig::load_from(&cfg_path);
+        assert_eq!(
+            legacy.capture_backend_preference,
+            platform::CaptureBackendPreference::Auto
+        );
+
+        // Switching preference via Message persists cleanly
+        let mut state = AppState::new_isolated(None);
+        state.config_path = cfg_path.clone();
+        state.isolated_mode = false;
+        state.update(Message::SetCaptureBackendPreference(
+            platform::CaptureBackendPreference::PrintWindow,
+        ));
+        assert_eq!(
+            state.config.capture_backend_preference,
+            platform::CaptureBackendPreference::PrintWindow
+        );
+        let reloaded = AppConfig::load_from(&cfg_path);
+        assert_eq!(
+            reloaded.capture_backend_preference,
+            platform::CaptureBackendPreference::PrintWindow
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn no_dat_guidance_banner_settings_copy_and_overlay_warning() {
+        let mut state = AppState::audit_live_idle_state(false);
+        state.dat_snapshot = None;
+        state.detected_config_dirs.clear();
+        state.detected_game_dirs.clear();
+        state.characters.clear();
+        state.dat_diagnostics.clear();
+        state.dat_mapped_skill_count = 0;
+        state.dat_status_summary = "未检测到角色配置目录".to_string();
+        state.dat_load_error = None;
+
+        // 1. Live page shows prominent no-DAT callout & CTA button
+        let (_, out_live) = render_audit::render_state_to_image(&mut state, 1180, 820);
+        let live_texts = render_audit::collect_text_shapes(&out_live);
+        assert!(
+            live_texts
+                .iter()
+                .any(|t| t.text.contains("尚未检测到 FF14 角色配置目录")),
+            "expected no-DAT guidance banner on Live page"
+        );
+        assert!(
+            live_texts.iter().any(|t| t.text == "前往设置配置目录"),
+            "expected CTA button to Settings on Live page"
+        );
+
+        // 2. Overlay snapshot clearly explains missing .DAT directory
+        let hud = state.build_overlay_hud_snapshot();
+        assert!(!hud.dat_loaded);
+        assert!(
+            hud.info_hint
+                .as_deref()
+                .is_some_and(|h| h.contains("未加载 FF14 角色配置目录")),
+            "overlay must explicitly inform user when .DAT is missing"
+        );
+
+        // 3. Clicking CTA switches to Settings and requests auto-scroll into view even at 1180x820
+        state.update(Message::NavigateToFfxivPathsSettings);
+        assert_eq!(state.page, NavPage::Settings);
+        assert!(state.scroll_to_ffxiv_paths);
+        let (_, out_scrolled) = render_audit::render_state_to_image(&mut state, 1180, 820);
+        assert!(!state.scroll_to_ffxiv_paths);
+        let scrolled_texts = render_audit::collect_text_shapes(&out_scrolled);
+        assert!(
+            scrolled_texts
+                .iter()
+                .any(|t| t.text == "FFXIV 目录与角色档案"),
+            "auto-scroll must bring FFXIV directory card into view"
+        );
+        assert!(
+            scrolled_texts
+                .iter()
+                .any(|t| t.text == "保存路径并重新扫描"),
+            "auto-scroll must bring path action bar into view"
+        );
+
+        // 4. Full Settings page renders clean Chinese copy & capture selector, zero banned jargon/paths
+        let mut settings = AppState::audit_settings_state(false);
+        let (_, out_settings) = render_audit::render_state_to_image(&mut settings, 1180, 1920);
+        let stexts = render_audit::collect_text_shapes(&out_settings);
+        assert!(stexts.iter().any(|t| t.text == "FFXIV 目录与角色档案"));
+        assert!(stexts.iter().any(|t| t.text == "抓帧方案"));
+        assert!(stexts.iter().any(|t| t.text == "保存路径并重新扫描"));
+        assert!(stexts.iter().any(|t| t.text == "恢复自动探测"));
+        for banned in [
+            "配置覆盖",
+            "游戏覆盖",
+            "ExplicitOverride",
+            "AutoDetected",
+            "~/.config/icexiv-craft-helper/config.json",
+            "~/.local/share/icexiv-craft-helper/history.db",
+        ] {
+            assert!(
+                stexts.iter().all(|t| !t.text.contains(banned)),
+                "banned legacy copy/path leaked in Settings UI: {banned}"
+            );
+        }
     }
 }

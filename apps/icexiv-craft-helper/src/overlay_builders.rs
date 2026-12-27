@@ -500,6 +500,8 @@ pub struct ExpertHudSnapshot {
     pub casting_transition_badge: Option<String>,
     pub job: DoHJob,
     pub is_crafting: bool,
+    /// 是否已加载 FF14 角色配置目录（`.DAT` 快照）；未加载时浮窗明确提示用户前往设置页指定目录
+    pub dat_loaded: bool,
     pub capture_latency_ms: Option<f32>,
     pub step: Option<u16>,
     pub durability: Option<ValuePair>,
@@ -873,6 +875,35 @@ pub fn build_expert_copilot_scene(hud: &ExpertHudSnapshot) -> OverlayScene {
                 .with_color(placeholder_col)
                 .with_style(HudRowStyle::Muted),
         );
+    } else if !hud.dat_loaded {
+        rows.push(
+            HudRow::new("推荐", "未加载 FF14 角色配置目录")
+                .with_color(Color::AMBER)
+                .with_style(HudRowStyle::HeroAction {
+                    action_name: "未配置目录".to_string(),
+                    keycap: None,
+                    strategy_tag: Some("需设置 .DAT".to_string()),
+                    kill_zone: false,
+                }),
+        );
+        rows.push(
+            HudRow::new(
+                "预估",
+                "未加载 FF14 角色配置目录 · 请在主窗口「设置」中指定",
+            )
+            .with_color(Color::AMBER)
+            .with_style(HudRowStyle::Muted),
+        );
+        rows.push(
+            HudRow::new("#2", "—")
+                .with_color(placeholder_col)
+                .with_style(HudRowStyle::Muted),
+        );
+        rows.push(
+            HudRow::new("#3", "—")
+                .with_color(placeholder_col)
+                .with_style(HudRowStyle::Muted),
+        );
     } else {
         rows.push(
             HudRow::new("推荐", "待机中")
@@ -1025,6 +1056,11 @@ pub fn build_expert_copilot_scene(hud: &ExpertHudSnapshot) -> OverlayScene {
 
     let (notice_text, notice_col) = if let Some(ref warn) = hud.warning_banner {
         (warn.clone(), Color::CORAL)
+    } else if !hud.dat_loaded {
+        (
+            "未加载 FF14 角色配置目录 · 请在主窗口「设置」中指定".to_string(),
+            Color::AMBER,
+        )
     } else if let Some(ref alert) = low_winrate_alert {
         let col = match alert.severity {
             LowWinrateSeverity::OpeningCritical => Color::CORAL,
@@ -1087,6 +1123,11 @@ pub fn build_expert_copilot_scene(hud: &ExpertHudSnapshot) -> OverlayScene {
             .map(|s| format!(" · {s}"))
             .unwrap_or_default();
         format!("{} · {solve_str}{cap_str}{stance_str}", hud.job.name_cn())
+    } else if !hud.dat_loaded {
+        format!(
+            "未加载 .DAT · {} · 请在主窗口「设置」中指定",
+            hud.job.name_cn()
+        )
     } else {
         format!("待机 · {}", hud.job.name_cn())
     };
@@ -1107,7 +1148,7 @@ pub fn build_expert_copilot_scene(hud: &ExpertHudSnapshot) -> OverlayScene {
             .is_some_and(|a| a.severity == LowWinrateSeverity::OpeningCritical)
     {
         Color::CORAL.with_alpha(225)
-    } else if low_winrate_alert.is_some() {
+    } else if low_winrate_alert.is_some() || !hud.dat_loaded {
         Color::AMBER.with_alpha(200)
     } else if suppress_hotbar_and_recs {
         Color::AMBER.with_alpha(165)

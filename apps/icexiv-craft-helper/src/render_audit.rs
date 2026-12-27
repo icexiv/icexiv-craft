@@ -377,6 +377,29 @@ pub fn run_render_audit(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
         sim_history.select_replay_session(&first_id);
     }
 
+    let mut home_nodat = AppState::audit_live_idle_state(false);
+    home_nodat.dat_snapshot = None;
+    home_nodat.detected_config_dirs.clear();
+    home_nodat.detected_game_dirs.clear();
+    home_nodat.characters.clear();
+    home_nodat.dat_diagnostics.clear();
+    home_nodat.dat_mapped_skill_count = 0;
+    home_nodat.dat_status_summary = "未检测到角色配置目录".to_string();
+    home_nodat.dat_load_error = None;
+    home_nodat.overlay_enabled = false;
+
+    let mut winfix_settings = AppState::audit_settings_state(false);
+    winfix_settings.overlay_enabled = true;
+    winfix_settings.dat_snapshot = None;
+    winfix_settings.detected_config_dirs.clear();
+    winfix_settings.detected_game_dirs.clear();
+    winfix_settings.characters.clear();
+    winfix_settings.dat_diagnostics.clear();
+    winfix_settings.dat_mapped_skill_count = 0;
+    winfix_settings.dat_status_summary = "未检测到角色配置目录".to_string();
+    winfix_settings.dat_load_error = None;
+    winfix_settings.scroll_to_ffxiv_paths = true;
+
     let mut ui_cases: Vec<(&str, AppState, u32, u32)> = vec![
         ("ui-verify-live-light.png", live_light, 1180, 820),
         ("ui-verify-live-dark.png", live_dark, 1180, 820),
@@ -385,6 +408,8 @@ pub fn run_render_audit(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
         ("ui-verify-history-light.png", history_light, 1180, 820),
         ("ui-verify-settings-light.png", settings_light, 1180, 1280),
         ("ui-verify-sim-history-light.png", sim_history, 1180, 820),
+        ("ui-winfix-home-nodat.png", home_nodat, 1180, 820),
+        ("ui-winfix-settings.png", winfix_settings, 1180, 960),
     ];
 
     for (name, state, w, h) in &mut ui_cases {

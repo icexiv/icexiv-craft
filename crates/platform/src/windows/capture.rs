@@ -537,7 +537,7 @@ impl FrameSource for PrintWindowFrameSource {
     }
 
     fn display_name(&self) -> &'static str {
-        "PrintWindow (Client)"
+        "PrintWindow (GDI)"
     }
 
     fn open(&mut self, native_id: &str) -> Result<(), PlatformError> {

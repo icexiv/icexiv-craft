@@ -16,12 +16,13 @@ use craft_sim::{
 };
 use eframe::egui;
 use ffprofile::{
-    CharacterDir, FfxivProfileSnapshot, LocatedPath, PixelRect, default_data_locator,
-    discover_characters,
+    CharacterDir, FfxivProfileSnapshot, LocatedPath, LocationSource, PixelRect,
+    config_dir_from_process_path, config_dirs_from_game_dir, default_data_locator,
+    discover_characters, game_dir_from_process_path, resolve_config_dir_input, sanitize_path_input,
 };
 use local_api::LocalApiServer;
 use overlay::{HudAnchor, OverlayHostStatus, OverlayScene};
-use platform::{OverlayBackend, default_overlay_backend_with_config};
+use platform::{CaptureBackendPreference, OverlayBackend, default_overlay_backend_with_config};
 use rl_models::{
     APP_MAX_ABI, ActiveModelStore, CompatibilityStatus, InstalledModel,
     MirrorSource as ModelMirror, ModelArch, ModelBenchmarks, ModelCapabilities, ModelCapability,
@@ -69,7 +70,7 @@ use crate::sim_sandbox::{
 };
 use crate::theme::Palette;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NavPage {
     Live,
     Settings,
@@ -408,6 +409,7 @@ pub struct DatDiagnosticRow {
 #[derive(Debug, Clone)]
 pub enum Message {
     Navigate(NavPage),
+    NavigateToFfxivPathsSettings,
     SelectLiveSession,
     ToggleThemeQuick,
     ToggleMonitoring,
@@ -418,6 +420,7 @@ pub enum Message {
         enabled: bool,
     },
     SetOverlayOpacity(f32),
+    SetCaptureBackendPreference(CaptureBackendPreference),
     AdjustRoiOffset {
         dx: f32,
         dy: f32,
@@ -457,6 +460,7 @@ pub enum Message {
     SetConfigDirOverride(String),
     SetGameDirOverride(String),
     ApplyDataPaths,
+    ResetDataPathsToAuto,
     SetUpdateChannel(UpdateChannel),
     SetMirrorPreference(MirrorPreference),
     CheckForUpdates,
@@ -512,9 +516,12 @@ pub struct AppState {
     pub dat_snapshot_rev: u64,
     pub dat_mapped_skill_count: usize,
     pub dat_status_summary: String,
+    pub dat_load_error: Option<String>,
     pub dat_diagnostics: Vec<DatDiagnosticRow>,
     pub config_dir_input: String,
     pub game_dir_input: String,
+    pub running_game_process_path: Option<PathBuf>,
+    pub scroll_to_ffxiv_paths: bool,
     // Character stats inputs & feedback
     pub stats_level_input: String,
     pub stats_craft_input: String,
@@ -710,7 +717,10 @@ impl AppState {
             dat_snapshot_rev: 0,
             dat_mapped_skill_count: 0,
             dat_status_summary: "尚未检测到 FF14 角色配置目录".to_string(),
+            dat_load_error: None,
             dat_diagnostics: Vec::new(),
+            running_game_process_path: None,
+            scroll_to_ffxiv_paths: false,
             reset_seq: 0,
             exp_debouncer: ExpJobLevelDebouncer::default(),
             last_chart_step_key: None,
@@ -758,7 +768,7 @@ impl AppState {
         if sim_mode {
             state.dat_status_summary = "SIM 沙盒 · 模拟快捷栏已就绪".to_string();
         } else {
-            state.refresh_data_paths_and_load_dat();
+            let _ = state.refresh_data_paths_and_load_dat();
             if state.config.local_api_enabled {
                 state.start_local_api();
             }
@@ -960,6 +970,7 @@ impl AppState {
             pinned_spec: None,
             speed_preference: self.config.speed_mode(),
             calibration: self.config.roi_calibration,
+            capture_backend_preference: self.config.capture_backend_preference,
             snapshot: self.dat_snapshot.clone(),
             snapshot_rev: self.dat_snapshot_rev,
             model_rev: self.model_rev,
@@ -1055,6 +1066,7 @@ impl AppState {
                     connected,
                     backend,
                     window_size,
+                    process_path,
                     detail,
                 } => {
                     self.live.window_connected = connected;
@@ -1064,6 +1076,9 @@ impl AppState {
                         self.overlay_backend.set_frame_size_hint(Some(sz));
                     }
                     self.live.window_status_text = detail;
+                    if let Some(proc_path) = process_path {
+                        self.on_running_game_process_detected(proc_path);
+                    }
                     if !connected {
                         self.live.is_crafting = false;
                         self.live.is_settling = false;
@@ -1443,60 +1458,280 @@ impl AppState {
         self.sync_live_overlay_if_enabled();
     }
 
+    /// Display path for local SQLite history database in Settings (never hardcoded Linux paths).
+    pub fn history_db_display_path(&self) -> String {
+        if self.sim_mode {
+            return ":memory:（SIM 沙盒隔离库，绝不写入真实历史库）".to_string();
+        }
+        let p = self.history_db.path();
+        if p.as_os_str().is_empty() || p.to_string_lossy() == ":memory:" {
+            telemetry::resolve_history_db_path(None)
+                .display()
+                .to_string()
+        } else {
+            p.display().to_string()
+        }
+    }
+
+    /// Handle a running FF14 process executable path reported by the platform window inspector
+    /// (e.g. `D:\最终幻想XIV\game\ffxiv_dx11.exe`): if `.DAT` is not loaded yet, derive
+    /// `...\game\My Games\FINAL FANTASY XIV - A Realm Reborn` and hot-load automatically.
+    pub fn on_running_game_process_detected(&mut self, process_path: PathBuf) {
+        self.running_game_process_path = Some(process_path.clone());
+        if self.dat_snapshot.is_some() {
+            return;
+        }
+        let Some(cfg_dir) = config_dir_from_process_path(&process_path) else {
+            return;
+        };
+
+        if !self.detected_config_dirs.iter().any(|d| d.path == cfg_dir) {
+            self.detected_config_dirs.insert(
+                0,
+                LocatedPath {
+                    path: cfg_dir.clone(),
+                    source: LocationSource::RunningProcess,
+                },
+            );
+        }
+        if let Some(game_dir) = game_dir_from_process_path(&process_path)
+            && !self.detected_game_dirs.iter().any(|d| d.path == game_dir)
+        {
+            self.detected_game_dirs.insert(
+                0,
+                LocatedPath {
+                    path: game_dir,
+                    source: LocationSource::RunningProcess,
+                },
+            );
+        }
+
+        if self
+            .load_first_valid_character_in_dir(&cfg_dir, None)
+            .is_ok()
+        {
+            self.dat_load_error = None;
+        }
+    }
+
+    fn clear_dat_snapshot(&mut self, summary: String, error: Option<String>) {
+        self.dat_snapshot = None;
+        self.active_character_id = None;
+        self.dat_mapped_skill_count = 0;
+        self.dat_diagnostics.clear();
+        self.dat_status_summary = summary;
+        self.dat_load_error = error;
+        self.dat_snapshot_rev = self.dat_snapshot_rev.wrapping_add(1);
+        self.refresh_recommendation_keybinds();
+        self.push_worker_config();
+        self.sync_live_overlay_if_enabled();
+        self.sync_local_api_health_and_bindings();
+    }
+
+    fn load_first_valid_character_in_dir(
+        &mut self,
+        config_dir: &Path,
+        preferred_char_id: Option<&str>,
+    ) -> Result<(), String> {
+        self.active_config_dir = Some(config_dir.to_path_buf());
+        if !config_dir.join("FFXIV.cfg").is_file() {
+            let err = format!(
+                "配置目录 {} 缺少 FFXIV.cfg（请确认目录包含 FFXIV.cfg 与 FFXIV_CHR* 文件夹）",
+                config_dir.display()
+            );
+            self.characters.clear();
+            self.clear_dat_snapshot("缺少 FFXIV.cfg".to_string(), Some(err.clone()));
+            return Err(err);
+        }
+
+        let chars = match discover_characters(config_dir) {
+            Ok(c) => c,
+            Err(e) => {
+                let err = format!("扫描角色目录失败：{e}");
+                self.characters.clear();
+                self.clear_dat_snapshot("扫描角色目录失败".to_string(), Some(err.clone()));
+                return Err(err);
+            }
+        };
+        self.characters = chars;
+
+        if self.characters.is_empty() {
+            let err = format!(
+                "配置目录 {} 下未找到 FFXIV_CHR* 角色文件夹",
+                config_dir.display()
+            );
+            self.clear_dat_snapshot("未找到角色档案目录".to_string(), Some(err.clone()));
+            return Err(err);
+        }
+
+        // Order candidate character directories:
+        // 1. Explicit character ID inferred from user pasting a FFXIV_CHR* folder
+        // 2. Saved config.selected_character_id
+        // 3. Remaining FFXIV_CHR* directories by most-recent mtime
+        // If the newest directory lacks required .DAT files, automatically fall through to the next.
+        let mut ordered_ids: Vec<String> = Vec::with_capacity(self.characters.len());
+        if let Some(pref) = preferred_char_id
+            && self.characters.iter().any(|c| c.id == pref)
+        {
+            ordered_ids.push(pref.to_string());
+        }
+        if let Some(saved) = self.config.selected_character_id.as_deref()
+            && self.characters.iter().any(|c| c.id == saved)
+            && !ordered_ids.iter().any(|id| id == saved)
+        {
+            ordered_ids.push(saved.to_string());
+        }
+        for ch in &self.characters {
+            if !ordered_ids.iter().any(|id| id == &ch.id) {
+                ordered_ids.push(ch.id.clone());
+            }
+        }
+
+        let mut last_err: Option<String> = None;
+        for char_id in ordered_ids {
+            match self.load_dat_snapshot(config_dir, &char_id) {
+                Ok(()) => {
+                    self.dat_load_error = None;
+                    return Ok(());
+                }
+                Err(e) => {
+                    if last_err.is_none() {
+                        last_err = Some(format!("{char_id}：{e}"));
+                    }
+                }
+            }
+        }
+
+        let err = format!(
+            "角色目录缺少必要 .DAT 文件（如 ADDON.DAT / HOTBAR.DAT / COMMON.DAT / KEYBIND.DAT）或格式无法解析：{}",
+            last_err.unwrap_or_else(|| "未知错误".to_string())
+        );
+        self.clear_dat_snapshot("角色配置加载失败".to_string(), Some(err.clone()));
+        Err(err)
+    }
+
     /// Re-scan FFXIV directories via `FfxivDataLocator` and load the real `FfxivProfileSnapshot`.
-    pub fn refresh_data_paths_and_load_dat(&mut self) {
+    /// Returns `Ok(())` only when a real `.DAT` snapshot is loaded; otherwise returns an explicit
+    /// Chinese error reason and guarantees `dat_snapshot_rev` is bumped.
+    pub fn refresh_data_paths_and_load_dat(&mut self) -> Result<(), String> {
         let locator = default_data_locator();
-        self.detected_config_dirs =
-            locator.locate_config_dirs(self.config.ffxiv_config_dir_override.as_deref());
-        self.detected_game_dirs =
-            locator.locate_game_installs(self.config.ffxiv_game_dir_override.as_deref());
+        let explicit_game = self.config.ffxiv_game_dir_override.clone();
+        self.detected_game_dirs = locator.locate_game_installs(explicit_game.as_deref());
+
+        // 1. User specified an explicit config directory (supports any directory level & quoted paths)
+        if let Some(raw_cfg) = self.config.ffxiv_config_dir_override.clone() {
+            match resolve_config_dir_input(&raw_cfg) {
+                Ok(resolved) => {
+                    let norm_dir = resolved.config_dir;
+                    if norm_dir != raw_cfg {
+                        self.config.ffxiv_config_dir_override = Some(norm_dir.clone());
+                        self.config_dir_input = norm_dir.display().to_string();
+                    }
+                    if let Some(ref pref_chr) = resolved.preferred_character_id {
+                        self.config.selected_character_id = Some(pref_chr.clone());
+                    }
+                    self.detected_config_dirs = vec![LocatedPath {
+                        path: norm_dir.clone(),
+                        source: LocationSource::ExplicitOverride,
+                    }];
+                    return self.load_first_valid_character_in_dir(
+                        &norm_dir,
+                        resolved.preferred_character_id.as_deref(),
+                    );
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.detected_config_dirs.clear();
+                    self.active_config_dir = None;
+                    self.characters.clear();
+                    self.clear_dat_snapshot("指定配置目录无效".to_string(), Some(msg.clone()));
+                    return Err(msg);
+                }
+            }
+        }
+
+        // 2. Config directory left empty, but user specified a game installation directory
+        if let Some(raw_game) = explicit_game.as_deref() {
+            if !raw_game.exists() {
+                let msg = format!("指定的游戏安装目录不存在：{}", raw_game.display());
+                self.detected_config_dirs.clear();
+                self.active_config_dir = None;
+                self.characters.clear();
+                self.clear_dat_snapshot("游戏安装目录不存在".to_string(), Some(msg.clone()));
+                return Err(msg);
+            }
+            if !raw_game.is_dir() {
+                let msg = format!("指定的游戏安装目录不是文件夹：{}", raw_game.display());
+                self.detected_config_dirs.clear();
+                self.active_config_dir = None;
+                self.characters.clear();
+                self.clear_dat_snapshot("游戏安装目录无效".to_string(), Some(msg.clone()));
+                return Err(msg);
+            }
+
+            let mut found = locator.locate_config_dirs_with_game_dir(None, Some(raw_game));
+            for cfg in config_dirs_from_game_dir(raw_game) {
+                if !found.iter().any(|lp| lp.path == cfg) {
+                    found.insert(
+                        0,
+                        LocatedPath {
+                            path: cfg,
+                            source: LocationSource::ExplicitOverride,
+                        },
+                    );
+                }
+            }
+            self.detected_config_dirs = found;
+            let Some(best_dir) = self.detected_config_dirs.first().map(|lp| lp.path.clone()) else {
+                let msg = format!(
+                    "在游戏安装目录 {} 下未找到角色配置目录（如 game/My Games/FINAL FANTASY XIV - A Realm Reborn），请直接填写角色配置目录",
+                    raw_game.display()
+                );
+                self.active_config_dir = None;
+                self.characters.clear();
+                self.clear_dat_snapshot("未检测到角色配置目录".to_string(), Some(msg.clone()));
+                return Err(msg);
+            };
+            return self.load_first_valid_character_in_dir(&best_dir, None);
+        }
+
+        // 3. Pure auto-detection (OS standard dirs + game installs + running ffxiv_dx11.exe process path)
+        self.detected_config_dirs = locator.locate_config_dirs_with_game_dir(None, None);
+        if let Some(ref proc_path) = self.running_game_process_path {
+            if let Some(cfg_dir) = config_dir_from_process_path(proc_path)
+                && !self.detected_config_dirs.iter().any(|d| d.path == cfg_dir)
+            {
+                let insert_idx = if self.detected_config_dirs.is_empty() {
+                    0
+                } else {
+                    self.detected_config_dirs.len()
+                };
+                self.detected_config_dirs.insert(
+                    insert_idx,
+                    LocatedPath {
+                        path: cfg_dir,
+                        source: LocationSource::RunningProcess,
+                    },
+                );
+            }
+            if let Some(game_dir) = game_dir_from_process_path(proc_path)
+                && !self.detected_game_dirs.iter().any(|d| d.path == game_dir)
+            {
+                self.detected_game_dirs.push(LocatedPath {
+                    path: game_dir,
+                    source: LocationSource::RunningProcess,
+                });
+            }
+        }
 
         let Some(best_dir) = self.detected_config_dirs.first().map(|lp| lp.path.clone()) else {
             self.active_config_dir = None;
             self.characters.clear();
-            self.active_character_id = None;
-            self.dat_snapshot = None;
-            self.dat_mapped_skill_count = 0;
-            self.dat_diagnostics.clear();
-            self.dat_status_summary =
-                "未自动检测到 FFXIV_CHR* 目录（可在下方手动指定）".to_string();
-            self.dat_snapshot_rev = self.dat_snapshot_rev.wrapping_add(1);
-            self.push_worker_config();
-            return;
+            self.clear_dat_snapshot("未检测到角色配置目录".to_string(), None);
+            return Err("未自动检测到 FF14 角色配置目录（请在下方手动指定）".to_string());
         };
 
-        self.active_config_dir = Some(best_dir.clone());
-        match discover_characters(&best_dir) {
-            Ok(chars) => {
-                self.characters = chars;
-                let chosen = self
-                    .config
-                    .selected_character_id
-                    .as_deref()
-                    .and_then(|pref| {
-                        self.characters
-                            .iter()
-                            .find(|c| c.id == pref)
-                            .map(|c| c.id.clone())
-                    })
-                    .or_else(|| self.characters.first().map(|c| c.id.clone()));
-                if let Some(char_id) = chosen {
-                    let _ = self.load_dat_snapshot(&best_dir, &char_id);
-                } else {
-                    self.dat_snapshot = None;
-                    self.dat_diagnostics.clear();
-                    self.dat_mapped_skill_count = 0;
-                    self.dat_status_summary = "配置目录下未找到 FFXIV_CHR* 角色目录".to_string();
-                }
-            }
-            Err(e) => {
-                self.characters.clear();
-                self.dat_snapshot = None;
-                self.dat_diagnostics.clear();
-                self.dat_mapped_skill_count = 0;
-                self.dat_status_summary = format!("扫描角色目录失败: {e}");
-            }
-        }
+        self.load_first_valid_character_in_dir(&best_dir, None)
     }
 
     pub fn load_dat_snapshot(&mut self, dir: &Path, char_id: &str) -> Result<(), String> {
@@ -1504,10 +1739,12 @@ impl AppState {
         self.active_character_id = Some(char_id.to_string());
         self.config.selected_character_id = Some(char_id.to_string());
         self.dat_snapshot = Some(snap);
+        self.dat_load_error = None;
         self.dat_snapshot_rev = self.dat_snapshot_rev.wrapping_add(1);
         self.rebuild_dat_diagnostics();
         self.refresh_recommendation_keybinds();
         self.push_worker_config();
+        self.sync_live_overlay_if_enabled();
         self.sync_local_api_health_and_bindings();
         Ok(())
     }
@@ -1680,21 +1917,29 @@ impl AppState {
             None
         };
 
+        let dat_loaded = self.dat_snapshot.is_some() || self.sim_mode;
         ExpertHudSnapshot {
             recipe_name: if self.live.is_crafting {
                 self.live.recipe_name.clone()
+            } else if !dat_loaded {
+                "未配置 FF14 目录".to_string()
             } else {
                 "等待制作".to_string()
             },
             recipe_source_tag,
             target_quality: (self.live.target_quality > 0).then_some(self.live.target_quality),
             warning_banner: self.live.low_winrate_warning.clone(),
-            info_hint: (!self.live.is_crafting).then(|| self.live.window_status_text.clone()),
+            info_hint: if !dat_loaded {
+                Some("未加载 FF14 角色配置目录 · 请在主窗口「设置」中指定".to_string())
+            } else {
+                (!self.live.is_crafting).then(|| self.live.window_status_text.clone())
+            },
             is_casting_transition: self.live.is_settling,
             is_pending_solve: self.live.is_settling,
             casting_transition_badge: self.live.settling_detail.clone(),
             job: self.config.selected_job,
             is_crafting: self.live.is_crafting,
+            dat_loaded,
             capture_latency_ms: self.live.capture_ms,
             step: self.live.is_crafting.then_some(self.live.step),
             durability: self.live.is_crafting.then_some(self.live.durability),
@@ -1852,6 +2097,11 @@ impl AppState {
                     self.refresh_history_cache();
                 }
             }
+            Message::NavigateToFfxivPathsSettings => {
+                self.page = NavPage::Settings;
+                self.scroll_to_ffxiv_paths = true;
+                self.refresh_history_cache();
+            }
             Message::SelectLiveSession => {
                 self.page = NavPage::Live;
                 self.chart_mode = ChartSourceMode::Live;
@@ -1917,6 +2167,17 @@ impl AppState {
                     .set_opacity(self.config.overlay_opacity);
                 self.sync_live_overlay_if_enabled();
                 self.persist_config();
+            }
+            Message::SetCaptureBackendPreference(pref) => {
+                if self.config.capture_backend_preference != pref {
+                    self.config.capture_backend_preference = pref;
+                    if !self.live.window_connected {
+                        self.live.capture_backend_label = pref.display_label().to_string();
+                    }
+                    self.live.last_error = None;
+                    self.persist_config();
+                    self.push_worker_config();
+                }
             }
             Message::AdjustRoiOffset { dx, dy } => {
                 self.config.roi_calibration.dx += dx;
@@ -2197,11 +2458,54 @@ impl AppState {
                 self.game_dir_input = s;
             }
             Message::ApplyDataPaths => {
-                self.config.ffxiv_config_dir_override = non_empty_path(&self.config_dir_input);
-                self.config.ffxiv_game_dir_override = non_empty_path(&self.game_dir_input);
-                self.refresh_data_paths_and_load_dat();
-                self.persist_config();
-                self.notice_banner = Some("已更新 FFXIV 目录定位并重载 .DAT 快照".to_string());
+                self.config.ffxiv_config_dir_override = sanitize_path_input(&self.config_dir_input);
+                self.config.ffxiv_game_dir_override = sanitize_path_input(&self.game_dir_input);
+                self.config_dir_input = self
+                    .config
+                    .ffxiv_config_dir_override
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                self.game_dir_input = self
+                    .config
+                    .ffxiv_game_dir_override
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                match self.refresh_data_paths_and_load_dat() {
+                    Ok(()) => {
+                        self.persist_config();
+                        let char_id = self.active_character_id.as_deref().unwrap_or("FFXIV_CHR");
+                        self.notice_banner = Some(format!(
+                            "已加载角色配置 {char_id}（当前职业已映射 {} 个技能）",
+                            self.dat_mapped_skill_count
+                        ));
+                    }
+                    Err(err) => {
+                        self.persist_config();
+                        self.notice_banner = Some(format!("路径配置未生效：{err}"));
+                    }
+                }
+            }
+            Message::ResetDataPathsToAuto => {
+                self.config.ffxiv_config_dir_override = None;
+                self.config.ffxiv_game_dir_override = None;
+                self.config_dir_input.clear();
+                self.game_dir_input.clear();
+                match self.refresh_data_paths_and_load_dat() {
+                    Ok(()) => {
+                        self.persist_config();
+                        let char_id = self.active_character_id.as_deref().unwrap_or("FFXIV_CHR");
+                        self.notice_banner = Some(format!(
+                            "已恢复自动探测并加载角色配置 {char_id}（已映射 {} 个技能）",
+                            self.dat_mapped_skill_count
+                        ));
+                    }
+                    Err(err) => {
+                        self.persist_config();
+                        self.notice_banner = Some(format!("已恢复自动探测，但{err}"));
+                    }
+                }
             }
             Message::SetUpdateChannel(ch) => {
                 self.config.update_channel = ch;
@@ -3737,15 +4041,6 @@ fn resolve_action_keybind_and_rect(
             Some(*projected_rect),
         ),
         _ => (None, None),
-    }
-}
-
-fn non_empty_path(s: &str) -> Option<PathBuf> {
-    let t = s.trim();
-    if t.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(t))
     }
 }
 

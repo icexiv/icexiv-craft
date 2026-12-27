@@ -27,8 +27,8 @@ use crate::primitives::{
     WindowSnapshot,
 };
 use crate::{
-    CapturedFrame, OverlayBackend, PlatformError, PlatformHostConfig, TargetWindowGeometry,
-    WindowCapturer, WindowInfo, WindowSelector,
+    CaptureBackendPreference, CapturedFrame, OverlayBackend, PlatformError, PlatformHostConfig,
+    TargetWindowGeometry, WindowCapturer, WindowInfo, WindowSelector,
 };
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -91,6 +91,7 @@ fn enumerate_cg_windows() -> Vec<(CGWindowID, WindowInfo, TargetWindowGeometry)>
             class: owner,
             title,
             process_name,
+            process_path: None,
             width,
             height,
             visible: true,
@@ -144,6 +145,7 @@ impl WindowInspector for MacosWindowInspector {
             is_foreground: geo.is_foreground,
             is_minimized: !geo.visible,
             process_name: info.process_name,
+            process_path: info.process_path,
             class_name: info.class,
             title: info.title,
             monitor: None,
@@ -258,6 +260,13 @@ impl MacosCapturer {
     }
 
     pub fn with_config(config: PlatformHostConfig) -> Self {
+        Self::with_config_and_preference(config, CaptureBackendPreference::Auto)
+    }
+
+    pub fn with_config_and_preference(
+        config: PlatformHostConfig,
+        preference: CaptureBackendPreference,
+    ) -> Self {
         let sources: Vec<Box<dyn FrameSource>> =
             vec![Box::new(CoreGraphicsFrameSource::new(config))];
         Self {
@@ -265,7 +274,8 @@ impl MacosCapturer {
                 "macos-coregraphics",
                 MacosWindowInspector::new(),
                 sources,
-            ),
+            )
+            .with_preference(preference),
         }
     }
 }
@@ -293,6 +303,14 @@ impl WindowCapturer for MacosCapturer {
 
     fn disconnect(&mut self) {
         self.pipeline.disconnect();
+    }
+
+    fn set_capture_preference(&mut self, preference: CaptureBackendPreference) {
+        self.pipeline.set_capture_preference(preference);
+    }
+
+    fn capture_preference(&self) -> CaptureBackendPreference {
+        self.pipeline.capture_preference()
     }
 }
 

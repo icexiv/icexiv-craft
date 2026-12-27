@@ -8,6 +8,7 @@
 //!   target window selectors, and OS permission prompts are injected via [`PlatformHostConfig`].
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -135,6 +136,153 @@ impl WindowSelector {
     }
 }
 
+/// User-selectable read-only window capture backend preference.
+///
+/// `Auto` preserves the platform's default priority chain with automatic fallback.
+/// Selecting a concrete backend locks the capture pipeline to that backend (and reports
+/// an explicit diagnostic error if it cannot capture, instead of silently falling back).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureBackendPreference {
+    #[default]
+    Auto,
+    /// Windows: Windows.Graphics.Capture (D3D11)
+    Wgc,
+    /// Windows: PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)
+    PrintWindow,
+    /// Windows: BitBlt(SRCCOPY)
+    BitBlt,
+    /// Linux Wayland: ext-image-copy-capture-v1
+    WaylandCopyCapture,
+    /// Linux Hyprland: hyprland-toplevel-export-v1
+    HyprlandToplevelExport,
+    /// macOS: CGWindowListCreateImage
+    CgWindowList,
+}
+
+/// Platform-available capture backend option for UI selectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureBackendOption {
+    pub preference: CaptureBackendPreference,
+    pub label: &'static str,
+    pub description: &'static str,
+}
+
+impl CaptureBackendPreference {
+    /// Stable backend identifier matching [`FrameSource::backend_id`] (`None` for `Auto`).
+    pub fn backend_id(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Wgc => Some("windows-wgc"),
+            Self::PrintWindow => Some("windows-printwindow"),
+            Self::BitBlt => Some("windows-bitblt"),
+            Self::WaylandCopyCapture => Some("ext-image-copy-capture-v1"),
+            Self::HyprlandToplevelExport => Some("hyprland-toplevel-export-v1"),
+            Self::CgWindowList => Some("macos-coregraphics"),
+        }
+    }
+
+    /// Friendly UI display label for this backend preference on the current OS.
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Auto => {
+                #[cfg(target_os = "windows")]
+                {
+                    "自动（WGC 优先）"
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    "自动（Wayland 优先）"
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    "自动（CoreGraphics）"
+                }
+            }
+            Self::Wgc => "Windows.Graphics.Capture (WGC)",
+            Self::PrintWindow => "PrintWindow (GDI)",
+            Self::BitBlt => "BitBlt (GDI)",
+            Self::WaylandCopyCapture => "Wayland 副本捕获 (ext-image-copy-capture)",
+            Self::HyprlandToplevelExport => "Hyprland 顶层导出 (toplevel-export)",
+            Self::CgWindowList => "CoreGraphics (CGWindowList)",
+        }
+    }
+
+    /// Whether this preference is applicable on the currently compiled target OS.
+    pub fn is_supported_on_current_platform(self) -> bool {
+        match self {
+            Self::Auto => true,
+            Self::Wgc | Self::PrintWindow | Self::BitBlt => cfg!(target_os = "windows"),
+            Self::WaylandCopyCapture | Self::HyprlandToplevelExport => cfg!(target_os = "linux"),
+            Self::CgWindowList => cfg!(target_os = "macos"),
+        }
+    }
+}
+
+/// Return the ordered list of selectable capture backend options for the current platform.
+pub fn available_capture_backends() -> Vec<CaptureBackendOption> {
+    #[cfg(target_os = "windows")]
+    {
+        vec![
+            CaptureBackendOption {
+                preference: CaptureBackendPreference::Auto,
+                label: CaptureBackendPreference::Auto.display_label(),
+                description: "优先 WGC，异常时自动降级至 PrintWindow / BitBlt",
+            },
+            CaptureBackendOption {
+                preference: CaptureBackendPreference::Wgc,
+                label: CaptureBackendPreference::Wgc.display_label(),
+                description: "现代 GPU 低开销抓帧，支持后台遮挡窗口",
+            },
+            CaptureBackendOption {
+                preference: CaptureBackendPreference::PrintWindow,
+                label: CaptureBackendPreference::PrintWindow.display_label(),
+                description: "GDI 客户区渲染抓取，适合 WGC 黑屏或兼容场景",
+            },
+            CaptureBackendOption {
+                preference: CaptureBackendPreference::BitBlt,
+                label: CaptureBackendPreference::BitBlt.display_label(),
+                description: "传统 GDI 位块拷贝，仅支持前台可见窗口",
+            },
+        ]
+    }
+    #[cfg(target_os = "linux")]
+    {
+        vec![
+            CaptureBackendOption {
+                preference: CaptureBackendPreference::Auto,
+                label: CaptureBackendPreference::Auto.display_label(),
+                description: "优先 ext-image-copy-capture-v1，自动回退至 hyprland-toplevel-export-v1",
+            },
+            CaptureBackendOption {
+                preference: CaptureBackendPreference::WaylandCopyCapture,
+                label: CaptureBackendPreference::WaylandCopyCapture.display_label(),
+                description: "标准 Wayland 协议单窗口后台抓帧",
+            },
+            CaptureBackendOption {
+                preference: CaptureBackendPreference::HyprlandToplevelExport,
+                label: CaptureBackendPreference::HyprlandToplevelExport.display_label(),
+                description: "Hyprland 专属顶层窗口导出协议",
+            },
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            CaptureBackendOption {
+                preference: CaptureBackendPreference::Auto,
+                label: CaptureBackendPreference::Auto.display_label(),
+                description: "使用系统 CoreGraphics 窗口抓帧",
+            },
+            CaptureBackendOption {
+                preference: CaptureBackendPreference::CgWindowList,
+                label: CaptureBackendPreference::CgWindowList.display_label(),
+                description: "CGWindowListCreateImage 窗口抓帧（需屏幕录制权限）",
+            },
+        ]
+    }
+}
+
 /// Metadata for a discovered desktop window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowInfo {
@@ -143,6 +291,8 @@ pub struct WindowInfo {
     pub title: String,
     #[serde(default)]
     pub process_name: Option<String>,
+    #[serde(default)]
+    pub process_path: Option<PathBuf>,
     pub width: u32,
     pub height: u32,
     pub visible: bool,
@@ -194,6 +344,14 @@ pub trait WindowCapturer: Send {
     fn capture_frame(&mut self) -> Result<CapturedFrame, PlatformError>;
     fn target_geometry(&self) -> Result<Option<TargetWindowGeometry>, PlatformError>;
     fn disconnect(&mut self);
+
+    /// Dynamically switch the preferred capture backend at runtime without restarting.
+    fn set_capture_preference(&mut self, _preference: CaptureBackendPreference) {}
+
+    /// Current active capture backend preference.
+    fn capture_preference(&self) -> CaptureBackendPreference {
+        CaptureBackendPreference::Auto
+    }
 }
 
 /// Click-through transparent overlay host trait consuming `overlay` scenes.
@@ -332,19 +490,30 @@ pub fn default_window_capturer() -> Box<dyn WindowCapturer> {
 
 /// Construct the platform-native read-only window capturer with explicit [`PlatformHostConfig`].
 pub fn default_window_capturer_with_config(config: PlatformHostConfig) -> Box<dyn WindowCapturer> {
+    default_window_capturer_with_preference(config, CaptureBackendPreference::Auto)
+}
+
+/// Construct the platform-native read-only window capturer with explicit [`PlatformHostConfig`]
+/// and [`CaptureBackendPreference`].
+pub fn default_window_capturer_with_preference(
+    config: PlatformHostConfig,
+    preference: CaptureBackendPreference,
+) -> Box<dyn WindowCapturer> {
     #[cfg(target_os = "linux")]
     {
         let _ = config;
-        Box::new(linux::LinuxWindowCapturer::new())
+        Box::new(linux::LinuxWindowCapturer::with_preference(preference))
     }
     #[cfg(target_os = "windows")]
     {
         let _ = config;
-        Box::new(windows::WindowsCapturer::new())
+        Box::new(windows::WindowsCapturer::with_preference(preference))
     }
     #[cfg(target_os = "macos")]
     {
-        Box::new(macos::MacosCapturer::with_config(config))
+        Box::new(macos::MacosCapturer::with_config_and_preference(
+            config, preference,
+        ))
     }
 }
 

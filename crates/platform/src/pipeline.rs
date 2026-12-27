@@ -15,8 +15,8 @@ use crate::primitives::{
     CropRect, FrameSource, OverlaySurface, PixelFormat, RawFrame, WindowInspector, WindowSnapshot,
 };
 use crate::{
-    CapturedFrame, OverlayBackend, PlatformError, PlatformHostConfig, TargetWindowGeometry,
-    WindowCapturer, WindowInfo, WindowSelector,
+    CaptureBackendPreference, CapturedFrame, OverlayBackend, PlatformError, PlatformHostConfig,
+    TargetWindowGeometry, WindowCapturer, WindowInfo, WindowSelector,
 };
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -231,6 +231,7 @@ pub fn matches_window_selector(selector: &WindowSelector, class: &str, title: &s
         class: class.to_string(),
         title: title.to_string(),
         process_name: None,
+        process_path: None,
         width: 1,
         height: 1,
         visible: true,
@@ -437,6 +438,7 @@ pub struct CapturePipeline<I: WindowInspector> {
     inspector: I,
     sources: Vec<Box<dyn FrameSource>>,
     pipeline_name: &'static str,
+    preference: CaptureBackendPreference,
     active_source_idx: Option<usize>,
     bound_selector: Option<WindowSelector>,
     bound_window: Option<WindowInfo>,
@@ -457,6 +459,7 @@ impl<I: WindowInspector> CapturePipeline<I> {
             inspector,
             sources,
             pipeline_name,
+            preference: CaptureBackendPreference::Auto,
             active_source_idx: None,
             bound_selector: None,
             bound_window: None,
@@ -466,6 +469,25 @@ impl<I: WindowInspector> CapturePipeline<I> {
             last_buffer_to_game_scale: 1.0,
             post_processor: FramePostProcessor::new(),
         }
+    }
+
+    pub fn with_preference(mut self, preference: CaptureBackendPreference) -> Self {
+        self.preference = preference;
+        self
+    }
+
+    pub fn preference(&self) -> CaptureBackendPreference {
+        self.preference
+    }
+
+    pub fn set_preference(&mut self, preference: CaptureBackendPreference) {
+        if self.preference == preference {
+            return;
+        }
+        self.close_active_source();
+        self.last_backend_id = None;
+        self.last_backend_name = None;
+        self.preference = preference;
     }
 
     pub fn inspector(&self) -> &I {
@@ -498,6 +520,47 @@ impl<I: WindowInspector> CapturePipeline<I> {
         {
             src.close();
         }
+    }
+
+    fn resolve_locked_source_idx(&self) -> Result<Option<usize>, PlatformError> {
+        let Some(target_id) = self.preference.backend_id() else {
+            return Ok(None);
+        };
+        self.sources
+            .iter()
+            .position(|src| src.backend_id() == target_id)
+            .map(Some)
+            .ok_or_else(|| {
+                PlatformError::Unsupported(format!(
+                    "当前平台未启用所选抓帧方案 {}（请切换为自动或其他可用方案）",
+                    self.preference.display_label()
+                ))
+            })
+    }
+
+    fn open_preferred_source(&mut self, native_id: &str) -> Result<usize, PlatformError> {
+        if let Some(locked_idx) = self.resolve_locked_source_idx()? {
+            match self.sources[locked_idx].open(native_id) {
+                Ok(()) => {
+                    self.active_source_idx = Some(locked_idx);
+                    self.last_backend_id = Some(self.sources[locked_idx].backend_id());
+                    self.last_backend_name = Some(self.sources[locked_idx].display_name());
+                    return Ok(locked_idx);
+                }
+                Err(err @ PlatformError::PermissionDenied(_)) => {
+                    self.sources[locked_idx].close();
+                    return Err(err);
+                }
+                Err(err) => {
+                    self.sources[locked_idx].close();
+                    return Err(PlatformError::CaptureFailed(format!(
+                        "所选抓帧方案 {} 初始化失败: {err}（可在设置中切换其他方案或改回自动）",
+                        self.preference.display_label()
+                    )));
+                }
+            }
+        }
+        self.open_first_available_from(0, native_id)
     }
 
     fn open_first_available_from(
@@ -538,6 +601,30 @@ impl<I: WindowInspector> CapturePipeline<I> {
             return Err(PlatformError::Unsupported(
                 "未配置可用的抓帧后端".to_string(),
             ));
+        }
+
+        // Locked preference mode: strictly use only the chosen backend with clear diagnostics.
+        if let Some(locked_idx) = self.resolve_locked_source_idx()? {
+            if self.active_source_idx != Some(locked_idx) {
+                self.close_active_source();
+                self.open_preferred_source(native_id)?;
+            }
+            return match self.sources[locked_idx].grab() {
+                Ok(raw) => {
+                    let id = self.sources[locked_idx].backend_id();
+                    let name = self.sources[locked_idx].display_name();
+                    Ok((raw, id, name))
+                }
+                Err(err @ PlatformError::PermissionDenied(_)) => Err(err),
+                Err(err) => {
+                    self.sources[locked_idx].close();
+                    self.active_source_idx = None;
+                    Err(PlatformError::CaptureFailed(format!(
+                        "所选抓帧方案 {} 抓帧失败: {err}（可在设置中切换其他方案或改回自动）",
+                        self.preference.display_label()
+                    )))
+                }
+            };
         }
 
         let start_idx = match self.active_source_idx {
@@ -592,7 +679,9 @@ impl<I: WindowInspector> CapturePipeline<I> {
 
 impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
     fn backend_name(&self) -> &'static str {
-        self.active_backend_id().unwrap_or(self.pipeline_name)
+        self.active_backend_id()
+            .or_else(|| self.preference.backend_id())
+            .unwrap_or(self.pipeline_name)
     }
 
     fn list_candidate_windows(&self) -> Result<Vec<WindowInfo>, PlatformError> {
@@ -606,7 +695,7 @@ impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
             .ok_or_else(|| PlatformError::WindowNotFound(selector.display_label()))?;
 
         self.close_active_source();
-        self.open_first_available_from(0, &matched.native_id)?;
+        self.open_preferred_source(&matched.native_id)?;
         self.bound_selector = Some(selector.clone());
         self.bound_window = Some(matched.clone());
         Ok(matched)
@@ -673,6 +762,14 @@ impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
         self.close_active_source();
         self.bound_window = None;
         self.bound_selector = None;
+    }
+
+    fn set_capture_preference(&mut self, preference: CaptureBackendPreference) {
+        CapturePipeline::set_preference(self, preference);
+    }
+
+    fn capture_preference(&self) -> CaptureBackendPreference {
+        self.preference
     }
 }
 

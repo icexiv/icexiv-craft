@@ -56,6 +56,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
         ui.add_space(8.0);
     }
 
+    // 2b. Prominent yet restrained callout when FFXIV .DAT directory has not been detected
+    if state.dat_snapshot.is_none() && !state.sim_mode {
+        no_dat_guidance_banner(ui, state, p, actions);
+        ui.add_space(10.0);
+    }
+
     // 3. Upper Main Area: Fixed clean 2-column layout (Left: Craft Status mirroring FF14; Right: Decision)
     let total_w = ui.available_width().max(540.0);
     let col_gap = 10.0_f32;
@@ -88,6 +94,56 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
     //    to fill the remaining vertical space (clean 2-tier layout with zero separate bottom bar).
     let chart_h = (ui.available_height() - 62.0).clamp(240.0, 340.0);
     telemetry_chart_card(ui, state, chart_h, p, actions);
+}
+
+fn no_dat_guidance_banner(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    p: Palette,
+    actions: &mut Vec<Message>,
+) {
+    egui::Frame::new()
+        .fill(p.warning_bg)
+        .stroke(egui::Stroke::new(1.0_f32, p.warning_border))
+        .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_CONTROL))
+        .inner_margin(egui::Margin::symmetric(14, 9))
+        .show(ui, |ui| {
+            let total_w = ui.available_width();
+            ui.set_width(total_w);
+
+            let btn_label = "前往设置配置目录";
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary_button(ui, btn_label, p).clicked() {
+                        actions.push(Message::NavigateToFfxivPathsSettings);
+                    }
+                    ui.add_space(12.0);
+                    let text_w = ui.available_width().max(200.0);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_max_width(text_w);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "⚠ 尚未检测到 FF14 角色配置目录（无法读取界面布局与热键栏，实时识别暂未启用）",
+                                )
+                                .size(12.5)
+                                .strong()
+                                .color(p.warning_text),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+            });
+
+            if let Some(ref err) = state.dat_load_error {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(err).size(11.5).color(p.warning_text))
+                        .wrap(),
+                );
+            }
+        });
 }
 
 fn topbar_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Vec<Message>) {

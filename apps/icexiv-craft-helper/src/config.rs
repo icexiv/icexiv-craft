@@ -6,6 +6,7 @@ use craft_sim::{CrafterProfile, CrafterProfileSet, DoHJob};
 use ffprofile::GeometryCalibration;
 use local_api::DEFAULT_LOCAL_API_PORT;
 use overlay::LayerMask;
+use platform::CaptureBackendPreference;
 use serde::{Deserialize, Serialize};
 use telemetry::{DEFAULT_HISTORY_MAX_MB, RetentionPolicy};
 use updater::UpdateChannel;
@@ -201,6 +202,8 @@ pub struct AppConfig {
     pub overlay_preset: OverlayPresetMode,
     pub overlay_layers: OverlayLayerFlags,
     pub overlay_opacity: f32,
+    #[serde(default)]
+    pub capture_backend_preference: CaptureBackendPreference,
     pub roi_calibration: GeometryCalibration,
     pub speed_auto: bool,
     pub speed_manual_u: f32,
@@ -248,6 +251,7 @@ impl Default for AppConfig {
             overlay_preset: OverlayPresetMode::Clean,
             overlay_layers: OverlayLayerFlags::default(),
             overlay_opacity: 0.90,
+            capture_backend_preference: CaptureBackendPreference::Auto,
             roi_calibration: GeometryCalibration::default(),
             speed_auto: true,
             speed_manual_u: 0.50,

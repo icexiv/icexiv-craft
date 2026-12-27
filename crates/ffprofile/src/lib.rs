@@ -18,9 +18,11 @@ pub use locator::MacosDataLocator;
 #[cfg(target_os = "windows")]
 pub use locator::WindowsDataLocator;
 pub use locator::{
-    CharacterDir, EorzeaConfigSnippet, FfxivDataLocator, LocatedPath, LocationSource,
+    CharacterDir, ConfigDirResolveError, EorzeaConfigSnippet, FfxivDataLocator, LocatedPath,
+    LocationSource, ResolvedConfigDir, config_dir_from_process_path, config_dirs_from_game_dir,
     default_data_locator, discover_characters, find_ffxiv_config_in_wine_prefix,
-    is_valid_config_dir, parse_eorzea_config, parse_steam_libraryfolders_vdf,
-    parse_xivlauncher_game_path,
+    game_dir_from_process_path, is_valid_config_dir, locate_windows_config_dirs_from_roots,
+    parse_eorzea_config, parse_steam_libraryfolders_vdf, parse_xivlauncher_game_path,
+    resolve_config_dir_input, sanitize_path_input,
 };
 pub use profile::{DatFile, FfxivProfileSnapshot, FileTimestamps, ProfileLoadError, ProfileResult};

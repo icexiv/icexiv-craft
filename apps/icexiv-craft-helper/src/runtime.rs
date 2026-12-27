@@ -3,6 +3,7 @@
 //!
 //! Strictly 100% read-only: zero keyboard/mouse input injection.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -24,7 +25,10 @@ use craft_sim::{
 };
 use ffprofile::{FfxivProfileSnapshot, GeometryCalibration, PixelRect};
 use local_api::LocalApiServer;
-use platform::default_window_capturer_with_config;
+use platform::{
+    CaptureBackendPreference, PlatformError, default_window_capturer_with_config,
+    default_window_capturer_with_preference,
+};
 use rl_models::ActiveModelStore;
 use telemetry::{
     HistoryStep, HistoryTopAction, TelemetryOutcomeStatus, TelemetryRecipeInfo, encode_buffs_mask,
@@ -307,6 +311,7 @@ pub struct SharedWorkerConfig {
     pub pinned_spec: Option<ExpertRecipeSpec>,
     pub speed_preference: SpeedPreferenceMode,
     pub calibration: GeometryCalibration,
+    pub capture_backend_preference: CaptureBackendPreference,
     pub snapshot: Option<FfxivProfileSnapshot>,
     pub snapshot_rev: u64,
     pub model_rev: u64,
@@ -355,6 +360,7 @@ pub enum RuntimeUpdate {
         connected: bool,
         backend: String,
         window_size: Option<(u32, u32)>,
+        process_path: Option<PathBuf>,
         detail: String,
     },
     PendingSolve {
@@ -1516,7 +1522,9 @@ fn run_worker_loop(
     tx: mpsc::Sender<RuntimeUpdate>,
     init_cfg: SharedWorkerConfig,
 ) {
-    let mut capturer = default_window_capturer_with_config(app_platform_host_config());
+    let mut applied_capture_pref = init_cfg.capture_backend_preference;
+    let mut capturer =
+        default_window_capturer_with_preference(app_platform_host_config(), applied_capture_pref);
     let mut reader = SynthesisFrameReader::default();
     let exp_reader = ExpBarReader::default();
     let char_stats_reader = CharacterStatsReader::default();
@@ -1540,7 +1548,7 @@ fn run_worker_loop(
     let mut gcd_detector: Option<HotbarGcdDetector> = None;
     let mut gcd_detector_key: Option<(DoHJob, (u32, u32), GeometryCalibration)> = None;
 
-    let mut connected_info: Option<(String, String)> = None;
+    let mut connected_info: Option<(String, String, Option<PathBuf>)> = None;
     let mut last_not_found_reported = false;
 
     while !stop.load(Ordering::Relaxed) {
@@ -1548,6 +1556,16 @@ fn run_worker_loop(
             Ok(g) => g.clone(),
             Err(_) => break,
         };
+
+        if cfg.capture_backend_preference != applied_capture_pref {
+            applied_capture_pref = cfg.capture_backend_preference;
+            capturer.set_capture_preference(applied_capture_pref);
+            if connected_info.is_some() {
+                capturer.disconnect();
+                connected_info = None;
+                last_not_found_reported = false;
+            }
+        }
 
         if cfg.snapshot_rev != applied_snapshot_rev {
             local_snapshot = cfg.snapshot.clone();
@@ -1567,26 +1585,45 @@ fn run_worker_loop(
         if connected_info.is_none() {
             match capturer.connect(&ffxiv_window_selector()) {
                 Ok(info) => {
-                    connected_info = Some((info.native_id.clone(), info.title.clone()));
+                    connected_info = Some((
+                        info.native_id.clone(),
+                        info.title.clone(),
+                        info.process_path.clone(),
+                    ));
                     last_not_found_reported = false;
                     let _ = tx.send(RuntimeUpdate::WindowStatus {
                         connected: true,
                         backend: capturer.backend_name().to_string(),
                         window_size: (info.width > 0 && info.height > 0)
                             .then_some((info.width, info.height)),
+                        process_path: info.process_path.clone(),
                         detail: format!("已连接 FF14（{}×{}）", info.width, info.height),
                     });
                 }
-                Err(_) => {
+                Err(PlatformError::WindowNotFound(_)) => {
                     if !last_not_found_reported {
                         last_not_found_reported = true;
                         let _ = tx.send(RuntimeUpdate::WindowStatus {
                             connected: false,
                             backend: capturer.backend_name().to_string(),
                             window_size: None,
+                            process_path: None,
                             detail: "未检测到 FF14 窗口，启动游戏后自动连接".to_string(),
                         });
                     }
+                    sleep_interruptible(&stop, RECONNECT_RETRY_MS);
+                    continue;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = tx.send(RuntimeUpdate::WindowStatus {
+                        connected: false,
+                        backend: capturer.backend_name().to_string(),
+                        window_size: None,
+                        process_path: None,
+                        detail: format!("抓帧初始化失败：{msg}"),
+                    });
+                    let _ = tx.send(RuntimeUpdate::Error(msg));
                     sleep_interruptible(&stop, RECONNECT_RETRY_MS);
                     continue;
                 }
@@ -1622,6 +1659,7 @@ fn run_worker_loop(
                     connected: false,
                     backend: capturer.backend_name().to_string(),
                     window_size: None,
+                    process_path: None,
                     detail: format!("窗口连接已断开，正在重连… ({err})"),
                 });
                 sleep_interruptible(&stop, 800);
@@ -1645,10 +1683,12 @@ fn run_worker_loop(
         last_frame_size = Some(frame_size);
 
         let Some(ref snap) = local_snapshot else {
+            let proc_path = connected_info.as_ref().and_then(|(_, _, p)| p.clone());
             let _ = tx.send(RuntimeUpdate::WindowStatus {
                 connected: true,
                 backend: captured.backend_name.to_string(),
                 window_size: Some(frame_size),
+                process_path: proc_path,
                 detail: format!(
                     "已连接 FF14（{}×{}），请在「设置」指定 FF14 角色配置目录以启用画面识别",
                     frame_size.0, frame_size.1
@@ -1739,7 +1779,7 @@ fn run_worker_loop(
         let rl_eval = model_store.current().map(|m| Arc::clone(&m.evaluator));
         let win_title = connected_info
             .as_ref()
-            .map(|(_, t)| t.as_str())
+            .map(|(_, t, _)| t.as_str())
             .unwrap_or("FFXIV");
 
         match pipeline.ingest_sample(

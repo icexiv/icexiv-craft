@@ -1,6 +1,8 @@
 //! Minimal cross-platform OS primitives for read-only window inspection, frame capture,
 //! and transparent click-through overlay presentation.
 
+use std::path::PathBuf;
+
 use overlay::RenderedFrame;
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +77,8 @@ pub struct WindowSnapshot {
     pub is_foreground: bool,
     pub is_minimized: bool,
     pub process_name: Option<String>,
+    #[serde(default)]
+    pub process_path: Option<PathBuf>,
     pub class_name: String,
     pub title: String,
     /// Optional monitor bounds when the platform overlay surface binds to an entire output.

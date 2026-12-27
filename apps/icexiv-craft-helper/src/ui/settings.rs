@@ -5,13 +5,13 @@ use updater::{UpdateChannel, current_platform_key};
 use crate::config::{MirrorPreference, OverlayPresetMode, ThemeMode};
 use crate::state::{AppState, Message, UpdaterUiState};
 use crate::theme::{
-    Palette, accent_frame, alt_frame, card_frame, chip_button, disabled_button, disabled_frame,
-    metric_progress_bar, pill_badge, primary_button, secondary_button, segmented_toggle_2,
-    segmented_toggle_3, segmented_toggle_4, toggle_switch,
+    Palette, accent_frame, alt_frame, card_frame, chip_button, danger_frame, disabled_button,
+    disabled_frame, metric_progress_bar, pill_badge, primary_button, secondary_button,
+    segmented_toggle_2, segmented_toggle_3, segmented_toggle_4, toggle_switch,
 };
 use crate::ui::DESKTOP_SCROLL_SOURCE;
 
-pub fn show(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Vec<Message>) {
+pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut Vec<Message>) {
     appearance_card(ui, state, p, actions);
     ui.add_space(10.0);
 
@@ -74,9 +74,12 @@ fn appearance_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mu
         });
         ui.add_space(4.0);
         let cfg_hint = if state.sim_mode {
-            "SIM 沙盒模式：主题与所有设置修改仅保留在内存，绝不写回 ~/.config/icexiv-craft-helper/config.json"
+            "SIM 沙盒模式：主题与所有设置修改仅保留在内存，绝不写回配置文件".to_string()
         } else {
-            "默认浅色主题，设置自动持久化至 ~/.config/icexiv-craft-helper/config.json"
+            format!(
+                "默认浅色主题，设置自动持久化至 {}",
+                state.config_path.display()
+            )
         };
         ui.label(egui::RichText::new(cfg_hint).size(12.0).color(p.text_muted));
     });
@@ -459,7 +462,7 @@ fn overlay_and_api_card(
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 5.0);
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new("悬浮浮层与本地只读 API")
+                    egui::RichText::new("悬浮浮层与抓帧")
                         .size(14.0)
                         .strong()
                         .color(p.text),
@@ -580,21 +583,75 @@ fn overlay_and_api_card(
             }
         });
 
+        ui.add_space(7.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("抓帧方案")
+                        .size(12.0)
+                        .strong()
+                        .color(p.text_secondary),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
+            );
+
+            let options = platform::available_capture_backends();
+            let current_pref = state.config.capture_backend_preference;
+            let selected_label = options
+                .iter()
+                .find(|o| o.preference == current_pref)
+                .map(|o| o.label)
+                .unwrap_or_else(|| current_pref.display_label());
+            let combo_w = (ui.fonts_mut(|f| {
+                options
+                    .iter()
+                    .map(|o| {
+                        f.layout_no_wrap(
+                            o.label.to_string(),
+                            egui::FontId::proportional(12.0),
+                            p.text,
+                        )
+                        .size()
+                        .x
+                    })
+                    .fold(170.0_f32, f32::max)
+            }) + 30.0)
+                .clamp(200.0, 340.0);
+
+            egui::ComboBox::from_id_salt("settings_capture_backend_combo")
+                .width(combo_w)
+                .selected_text(egui::RichText::new(selected_label).size(12.0).color(p.text))
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(combo_w.max(260.0));
+                    for opt in &options {
+                        let is_selected = opt.preference == current_pref;
+                        let resp = ui
+                            .selectable_label(is_selected, opt.label)
+                            .on_hover_text(opt.description);
+                        if resp.clicked() && !is_selected {
+                            actions.push(Message::SetCaptureBackendPreference(opt.preference));
+                        }
+                    }
+                });
+
+            pill_badge(
+                ui,
+                &format!(
+                    "当前生效：{} · 缓冲缩放 {:.2}x",
+                    state.live.capture_backend_label, state.live.buffer_to_game_scale
+                ),
+                p.text_muted,
+                p.surface_alt,
+            );
+        });
+
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
             ui.label(
                 egui::RichText::new(format!(
-                    "抓帧后端: {} · 缓冲缩放: {:.2}x",
-                    state.live.capture_backend_label, state.live.buffer_to_game_scale
-                ))
-                .size(11.5)
-                .monospace()
-                .color(p.text_muted),
-            );
-            ui.label(
-                egui::RichText::new(format!(
-                    "· ROI 校准偏移 X={:+.1}px Y={:+.1}px",
+                    "ROI 校准偏移 X={:+.1}px Y={:+.1}px",
                     state.config.roi_calibration.dx, state.config.roi_calibration.dy
                 ))
                 .size(11.5)
@@ -664,70 +721,75 @@ fn overlay_and_api_card(
 
 fn ffxiv_paths_and_dat_card(
     ui: &mut egui::Ui,
-    state: &AppState,
+    state: &mut AppState,
     p: Palette,
     actions: &mut Vec<Message>,
 ) {
     let detected_cfg_text = state
         .detected_config_dirs
         .first()
-        .map(|d| format!("{} ({:?})", d.path.display(), d.source))
-        .unwrap_or_else(|| "未自动检测到 FFXIV_CHR* 目录".to_string());
+        .map(|d| format!("{}（{}）", d.path.display(), d.source.label_cn()))
+        .unwrap_or_else(|| "尚未检测到角色配置目录".to_string());
     let detected_game_text = state
         .detected_game_dirs
         .first()
-        .map(|d| format!("{} ({:?})", d.path.display(), d.source))
-        .unwrap_or_else(|| "未自动检测到游戏 sqpack 目录（可选）".to_string());
+        .map(|d| format!("{}（{}）", d.path.display(), d.source.label_cn()))
+        .unwrap_or_else(|| "未检测到（可选）".to_string());
 
-    card_frame(p).show(ui, |ui| {
+    let card_resp = card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new("FFXIV 路径与角色档案")
+                    egui::RichText::new("FFXIV 目录与角色档案")
                         .size(14.0)
                         .strong()
                         .color(p.text),
                 )
                 .wrap_mode(egui::TextWrapMode::Extend),
             );
-            pill_badge(
-                ui,
-                &state.dat_status_summary,
-                if state.dat_snapshot.is_some() {
-                    p.progress
-                } else {
-                    p.text_muted
-                },
-                if state.dat_snapshot.is_some() {
-                    p.progress_soft
-                } else {
-                    p.surface_alt
-                },
-            );
+            let (badge_fg, badge_bg) = if state.dat_snapshot.is_some() {
+                (p.progress, p.progress_soft)
+            } else if state.dat_load_error.is_some() {
+                (p.danger, p.danger_soft)
+            } else {
+                (p.warning_text, p.warning_bg)
+            };
+            pill_badge(ui, &state.dat_status_summary, badge_fg, badge_bg);
         });
 
-        ui.add_space(5.0);
+        ui.add_space(6.0);
         ui.label(
-            egui::RichText::new(format!("配置目录：{detected_cfg_text}"))
+            egui::RichText::new(format!("当前配置目录：{detected_cfg_text}"))
                 .size(11.5)
                 .monospace()
                 .color(p.text_muted),
         );
         ui.label(
-            egui::RichText::new(format!("游戏目录：{detected_game_text}"))
+            egui::RichText::new(format!("当前游戏目录：{detected_game_text}"))
                 .size(11.5)
                 .monospace()
                 .color(p.text_muted),
         );
 
+        if let Some(ref err) = state.dat_load_error {
+            ui.add_space(7.0);
+            danger_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(egui::RichText::new(format!("⚠ {err}")).size(12.0).color(p.danger))
+                        .wrap(),
+                );
+            });
+        }
+
         if !state.characters.is_empty() {
-            ui.add_space(6.0);
+            ui.add_space(7.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                 ui.label(
-                    egui::RichText::new("角色目录")
+                    egui::RichText::new("角色档案")
                         .size(12.0)
                         .color(p.text_muted),
                 );
@@ -796,56 +858,121 @@ fn ffxiv_paths_and_dat_card(
             });
         }
 
-        ui.add_space(7.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("配置覆盖")
-                    .size(12.0)
-                    .color(p.text_muted),
-            );
-            let mut cfg_in = state.config_dir_input.clone();
-            let edit_w = (ui.available_width() - 8.0).max(160.0);
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut cfg_in)
-                        .desired_width(edit_w)
-                        .hint_text(
-                            egui::RichText::new("留空自动探测（支持 ~/.eorzea/config.toml）")
-                                .color(p.text_muted),
-                        ),
+        ui.add_space(10.0);
+        let sep = ui
+            .allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover())
+            .0;
+        ui.painter().hline(
+            sep.x_range(),
+            sep.center().y,
+            egui::Stroke::new(1.0_f32, p.border),
+        );
+        ui.add_space(9.0);
+
+        let full_edit_w = (ui.available_width() - 4.0).max(200.0);
+
+        // Input 1: 角色配置目录
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("角色配置目录")
+                        .size(12.5)
+                        .strong()
+                        .color(p.text),
                 )
-                .changed()
-            {
-                actions.push(Message::SetConfigDirOverride(cfg_in));
-            }
+                .wrap_mode(egui::TextWrapMode::Extend),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "填游戏目录、game 目录、配置根目录或具体 FFXIV_CHR* 角色文件夹都会自动识别",
+                )
+                .size(11.5)
+                .color(p.text_muted),
+            );
         });
-        ui.add_space(5.0);
-        ui.horizontal(|ui| {
+        ui.add_space(3.0);
+        let mut cfg_in = state.config_dir_input.clone();
+        let cfg_resp = ui.add(
+            egui::TextEdit::singleline(&mut cfg_in)
+                .desired_width(full_edit_w)
+                .hint_text(
+                    egui::RichText::new(
+                        r"如 最终幻想XIV\game\My Games\FINAL FANTASY XIV - A Realm Reborn（留空自动探测）",
+                    )
+                    .color(p.text_muted),
+                ),
+        );
+        if cfg_resp.changed() {
+            actions.push(Message::SetConfigDirOverride(cfg_in));
+        }
+        if cfg_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            actions.push(Message::ApplyDataPaths);
+        }
+
+        ui.add_space(8.0);
+
+        // Input 2: 游戏安装目录（可选）
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("游戏安装目录（可选）")
+                        .size(12.5)
+                        .strong()
+                        .color(p.text),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
+            );
             ui.label(
-                egui::RichText::new("游戏覆盖")
-                    .size(12.0)
+                egui::RichText::new("用于辅助定位国服配置，留空自动探测")
+                    .size(11.5)
                     .color(p.text_muted),
             );
-            let mut game_in = state.game_dir_input.clone();
-            let edit_w = (ui.available_width() - 102.0).max(140.0);
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut game_in)
-                        .desired_width(edit_w)
-                        .hint_text(
-                            egui::RichText::new("留空自动探测（game/sqpack 根目录）")
-                                .color(p.text_muted),
-                        ),
-                )
-                .changed()
-            {
-                actions.push(Message::SetGameDirOverride(game_in));
-            }
-            if secondary_button(ui, "保存并重扫", p).clicked() {
+        });
+        ui.add_space(3.0);
+        let mut game_in = state.game_dir_input.clone();
+        let game_resp = ui.add(
+            egui::TextEdit::singleline(&mut game_in)
+                .desired_width(full_edit_w)
+                .hint_text(
+                    egui::RichText::new(r"如 D:\最终幻想XIV（留空自动探测）")
+                        .color(p.text_muted),
+                ),
+        );
+        if game_resp.changed() {
+            actions.push(Message::SetGameDirOverride(game_in));
+        }
+        if game_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            actions.push(Message::ApplyDataPaths);
+        }
+
+        // Dedicated bottom action bar clearly scoped to the entire path card
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            if primary_button(ui, "保存路径并重新扫描", p).clicked() {
                 actions.push(Message::ApplyDataPaths);
             }
+            if secondary_button(ui, "恢复自动探测", p).clicked() {
+                actions.push(Message::ResetDataPathsToAuto);
+            }
+            ui.label(
+                egui::RichText::new("支持粘贴带引号路径，按 Enter 也可直接保存")
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
         });
     });
+
+    if state.scroll_to_ffxiv_paths {
+        ui.scroll_to_rect_animation(
+            card_resp.response.rect,
+            Some(egui::Align::TOP),
+            egui::style::ScrollAnimation::none(),
+        );
+        state.scroll_to_ffxiv_paths = false;
+    }
 }
 
 fn history_storage_card(
@@ -965,11 +1092,7 @@ fn history_storage_card(
             if secondary_button(ui, "清空历史记录", p).clicked() {
                 actions.push(Message::ClearHistoryDb);
             }
-            let db_label = if state.sim_mode {
-                ":memory:（SIM 沙盒隔离库，绝不写入真实 history.db）"
-            } else {
-                "~/.local/share/icexiv-craft-helper/history.db"
-            };
+            let db_label = state.history_db_display_path();
             ui.label(
                 egui::RichText::new(db_label)
                     .size(11.0)

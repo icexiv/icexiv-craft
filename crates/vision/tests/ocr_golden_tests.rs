@@ -754,3 +754,113 @@ fn multiscale_60_to_200_half_block_durability_bar_and_reconciliation() {
         .expect("real 0/35 break with block_dur=0 must pass");
     assert_eq!(passed.0, ValuePair::new(0, 35));
 }
+
+#[test]
+fn dark_panel_edge_vertical_border_suppression_keeps_real_trailing_one() {
+    let bank = offline_font_bank();
+
+    // 1. Collectable inner golden vertical border (and bright white panel border) on the right edge
+    //    must NEVER be misread as a trailing '1' (0/14204 -> 0/142041 regression).
+    for scale in [60u32, 80, 100, 120, 150, 200] {
+        let spacing = ((1.5 * scale as f32) / 100.0).round() as i32;
+        for border_rgb in [[176u8, 152, 114], [218, 218, 214]] {
+            let mut img =
+                render_dark_panel_text(&bank.condensed, "0/14204", scale, [240, 240, 236], spacing);
+            let (w, h) = img.dimensions();
+            // Draw a 2px full-height vertical border line near the right edge
+            let bx = w.saturating_sub(3);
+            for y in 0..h {
+                for x in bx..=(bx + 1).min(w - 1) {
+                    img.put_pixel(
+                        x,
+                        y,
+                        Rgba([border_rgb[0], border_rgb[1], border_rgb[2], 255]),
+                    );
+                }
+            }
+            let read = read_fraction_with_bank(
+                &img,
+                DigitReadMode::DarkPanel,
+                DigitFontFamily::Condensed,
+                bank,
+            )
+            .unwrap_or_else(|| panic!("0/14204 with right border failed at {scale}%"));
+            assert_eq!(
+                read.pair,
+                ValuePair::new(0, 14204),
+                "right-edge vertical border leaked as trailing digit at {scale}% (got {:?})",
+                read.pair
+            );
+        }
+    }
+
+    // 2. Real trailing '1' placed very close to the right ROI edge MUST NOT be suppressed!
+    for &(text, expected, scales) in &[
+        (
+            "0/14241",
+            ValuePair::new(0, 14241),
+            &[60u32, 80, 100, 120, 150, 200][..],
+        ),
+        (
+            "0/14201",
+            ValuePair::new(0, 14201),
+            &[80u32, 100, 120, 150, 200][..],
+        ),
+    ] {
+        for &scale in scales {
+            let spacing = ((1.5 * scale as f32) / 100.0).round().max(1.0) as i32;
+            let full =
+                render_dark_panel_text(&bank.condensed, text, scale, [240, 240, 236], spacing);
+            // Crop tightly on the right so the trailing '1' sits only 2-3px from the right border
+            let (fw, fh) = full.dimensions();
+            let mut right_fg = 0u32;
+            for y in 0..fh {
+                for x in 0..fw {
+                    let p = full.get_pixel(x, y);
+                    if p[0].max(p[1]).max(p[2]) > 65 {
+                        right_fg = right_fg.max(x);
+                    }
+                }
+            }
+            let tight_w = (right_fg + 3).min(fw);
+            let tight = image::imageops::crop_imm(&full, 0, 0, tight_w, fh).to_image();
+            let read = read_fraction_with_bank(
+                &tight,
+                DigitReadMode::DarkPanel,
+                DigitFontFamily::Condensed,
+                bank,
+            )
+            .unwrap_or_else(|| panic!("{text} near right edge failed at {scale}%"));
+            assert_eq!(
+                read.pair, expected,
+                "real trailing '1' in {text} near right edge was wrongly suppressed at {scale}% (got {:?})",
+                read.pair
+            );
+        }
+    }
+
+    // 3. Left-edge vertical border next to a leading '1' (1/14204) must suppress border and keep '1'
+    for scale in [100u32, 150] {
+        let spacing = ((1.5 * scale as f32) / 100.0).round() as i32;
+        let mut img =
+            render_dark_panel_text(&bank.condensed, "1/14204", scale, [240, 240, 236], spacing);
+        let h = img.height();
+        for y in 0..h {
+            img.put_pixel(1, y, Rgba([180, 156, 118, 255]));
+            img.put_pixel(2, y, Rgba([180, 156, 118, 255]));
+        }
+        let read = read_fraction_with_bank(
+            &img,
+            DigitReadMode::DarkPanel,
+            DigitFontFamily::Condensed,
+            bank,
+        )
+        .unwrap_or_else(|| panic!("1/14204 with left border failed at {scale}%"));
+        assert_eq!(
+            read.pair,
+            ValuePair::new(1, 14204),
+            "left-edge border broke 1/14204 at {scale}% (got {:?})",
+            read.pair
+        );
+    }
+}

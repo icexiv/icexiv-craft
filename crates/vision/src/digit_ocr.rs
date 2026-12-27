@@ -628,7 +628,124 @@ fn extract_dark_panel_signal(roi: &RgbaImage, allow_slash: bool) -> Option<GrayM
     for d in &mut diffs {
         *d = ((*d - floor) / denom).clamp(0.0, 1.0);
     }
-    Some(GrayMap { w, h, data: diffs })
+    let mut map = GrayMap { w, h, data: diffs };
+    suppress_edge_vertical_borders(&mut map);
+    Some(map)
+}
+
+/// 掩蔽 ROI 左右最外缘贯通全高的细竖边框线（例如收藏品品质内框右侧的金色竖线或窗口外侧金边）。
+///
+/// 判定不变量（绝不误伤紧贴边缘的真实数字 `1`）：
+/// 1. 仅当 ROI 内部区域的顶/底留白带确实干净（非紧贴裁切）时触发；
+/// 2. 只有同时贯通顶部留白、底部留白且全高激活率 `>= 0.80` 的边缘列才被视为边框线；
+///    真实数字 `1` 仅存在于数字文本带内、上下留白处接近 `0`，因此绝对不受影响。
+fn suppress_edge_vertical_borders(map: &mut GrayMap) {
+    let w = map.w;
+    let h = map.h;
+    if w < 16 || h < 12 {
+        return;
+    }
+    let edge_span = (w / 10).clamp(3, 12);
+    if edge_span * 2 + 4 >= w {
+        return;
+    }
+    let margin_h = (h / 8).clamp(2, 5);
+    let active_thr = 0.14f32;
+
+    // 1. 检查内部区域顶/底留白带是否干净（排除紧贴字形裁切的无留白 ROI）
+    let inner_x0 = edge_span;
+    let inner_x1 = w - edge_span;
+    let inner_w = inner_x1 - inner_x0;
+    let mut top_inner_active = 0usize;
+    let mut bot_inner_active = 0usize;
+    for x in inner_x0..inner_x1 {
+        for y in 0..margin_h {
+            if map.get(x, y) >= active_thr {
+                top_inner_active += 1;
+            }
+        }
+        for y in (h - margin_h)..h {
+            if map.get(x, y) >= active_thr {
+                bot_inner_active += 1;
+            }
+        }
+    }
+    let margin_cells = (inner_w * margin_h).max(1) as f32;
+    if (top_inner_active as f32 / margin_cells) >= 0.12
+        || (bot_inner_active as f32 / margin_cells) >= 0.12
+    {
+        return;
+    }
+
+    let col_stats = |m: &GrayMap, x: usize| -> (f32, f32, f32) {
+        let mut all_act = 0usize;
+        let mut top_act = 0usize;
+        let mut bot_act = 0usize;
+        for y in 0..h {
+            if m.get(x, y) >= active_thr {
+                all_act += 1;
+                if y < margin_h {
+                    top_act += 1;
+                }
+                if y >= h - margin_h {
+                    bot_act += 1;
+                }
+            }
+        }
+        (
+            all_act as f32 / h as f32,
+            top_act as f32 / margin_h as f32,
+            bot_act as f32 / margin_h as f32,
+        )
+    };
+    let is_border_col = |(all_r, top_r, bot_r): (f32, f32, f32)| -> bool {
+        all_r >= 0.80 && top_r >= 0.65 && bot_r >= 0.65
+    };
+    let is_border_fringe = |(all_r, top_r, bot_r): (f32, f32, f32)| -> bool {
+        all_r >= 0.50 && top_r >= 0.50 && bot_r >= 0.50
+    };
+
+    // 2. 右边缘贯通竖边框检测：一旦发现边框列，清零该列直至右边界，并向内清零 1px 抗锯齿晕边
+    let mut right_cut: Option<usize> = None;
+    for x in (w - edge_span)..w {
+        if is_border_col(col_stats(map, x)) {
+            let mut cut = x;
+            while cut > inner_x0 && is_border_fringe(col_stats(map, cut - 1)) {
+                cut -= 1;
+            }
+            right_cut = Some(cut);
+            break;
+        }
+    }
+    if let Some(cut_x) = right_cut {
+        for y in 0..h {
+            let row = y * w;
+            for x in cut_x..w {
+                map.data[row + x] = 0.0;
+            }
+        }
+    }
+
+    // 3. 左边缘贯通竖边框检测：同理清零左边界至该列及 1px 内侧抗锯齿晕边
+    let mut left_cut: Option<usize> = None;
+    for x in (0..edge_span).rev() {
+        if is_border_col(col_stats(map, x)) {
+            let mut cut = x;
+            while cut + 1 < inner_x1 && is_border_fringe(col_stats(map, cut + 1)) {
+                cut += 1;
+            }
+            left_cut = Some(cut);
+            break;
+        }
+    }
+    if let Some(cut_x) = left_cut {
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..=cut_x {
+                map.data[row + x] = 0.0;
+            }
+        }
+    }
 }
 
 /// 紧致半径 `r = 2..3px` 暗描边脊线 + 局部均值超额 + 3×3 笔画厚度恢复

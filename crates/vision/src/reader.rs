@@ -1269,20 +1269,20 @@ fn detect_buff_panel_empty(frame: &RgbaImage, syn_cal: &WindowCalibration) -> Op
 }
 
 fn crop_rect(frame: &RgbaImage, rect: PixelRect) -> Option<RgbaImage> {
-    let x = rect.x.round().max(0.0) as u32;
-    let y = rect.y.round().max(0.0) as u32;
-    let w = rect.width.round().max(0.0) as u32;
-    let h = rect.height.round().max(0.0) as u32;
     let (fw, fh) = frame.dimensions();
-    if x >= fw || y >= fh || w < 2 || h < 2 {
+    let x0 = rect.x.floor().max(0.0) as u32;
+    let y0 = rect.y.floor().max(0.0) as u32;
+    let x1 = (rect.x + rect.width).ceil().clamp(0.0, fw as f32) as u32;
+    let y1 = (rect.y + rect.height).ceil().clamp(0.0, fh as f32) as u32;
+    if x0 >= fw || y0 >= fh || x1 <= x0 || y1 <= y0 {
         return None;
     }
-    let cw = w.min(fw - x);
-    let ch = h.min(fh - y);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
     if cw < 2 || ch < 2 {
         return None;
     }
-    Some(imageops::crop_imm(frame, x, y, cw, ch).to_image())
+    Some(imageops::crop_imm(frame, x0, y0, cw, ch).to_image())
 }
 
 fn crop_and_read_uint_with_family(

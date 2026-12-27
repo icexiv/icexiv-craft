@@ -17,7 +17,8 @@ use craft_rl::{
 use craft_session::{
     CraftSessionMachine, ExpertStateTracker, LimitsDecision, RecipeLimitsStabilizer, SessionInput,
     SessionPersistOp, SessionPhase, SessionSnapshot, SessionTopAction, SessionTransition,
-    identify_recipe_from_limits_with_layout, is_true_opening_state,
+    identify_recipe_from_limits_with_layout, identify_recipe_from_pq_with_layout,
+    is_true_opening_state,
 };
 use craft_sim::{
     CraftCondition, CraftSessionOutcome, CrafterProfile, DoHJob, ExpertAction, ExpertRecipeSpec,
@@ -217,6 +218,9 @@ pub struct RuntimeSamplePayload {
     pub duty_action_layout_mode: DutyActionLayoutMode,
     #[allow(dead_code)]
     pub duty_steady_hand: Option<DutySteadyHandObservation>,
+    /// True once a real recipe has been pinned or identified from live observation limits
+    /// (prevents cold-start placeholder specs from ever leaking into solver or UI).
+    pub recipe_identified: bool,
     pub spec: ExpertRecipeSpec,
     pub tracked_state: ExpertState,
     pub solve_output: Option<ExpertSolveOutput>,
@@ -305,6 +309,7 @@ struct CachedOnlineSolver {
 pub struct LiveCopilotPipeline {
     tracker: ExpertStateTracker,
     limits_stabilizer: RecipeLimitsStabilizer,
+    recipe_initialized: bool,
     cached_solver: Option<CachedOnlineSolver>,
     session_machine: CraftSessionMachine,
     cached_solve: Option<ExpertSolveOutput>,
@@ -325,6 +330,7 @@ impl LiveCopilotPipeline {
         Self {
             tracker: ExpertStateTracker::new(init_spec),
             limits_stabilizer: RecipeLimitsStabilizer::new(),
+            recipe_initialized: false,
             cached_solver: None,
             session_machine: CraftSessionMachine::new(),
             cached_solve: None,
@@ -386,6 +392,7 @@ impl LiveCopilotPipeline {
             .step(SessionInput::Disconnect, ts_ms, unix_now_secs());
         self.sync_lock_flags(tr.lock_recipe_limits);
         self.limits_stabilizer.clear();
+        self.recipe_initialized = false;
         self.reset_solver_search_cache();
         self.cached_solve = None;
         self.cached_solve_step = None;
@@ -511,6 +518,7 @@ impl LiveCopilotPipeline {
             self.last_reset_seq = cfg.reset_seq;
             self.tracker.reset();
             self.limits_stabilizer.clear();
+            self.recipe_initialized = false;
             self.reset_solver_search_cache();
             let _ = self
                 .session_machine
@@ -559,6 +567,7 @@ impl LiveCopilotPipeline {
             if tr.snapshot.phase == SessionPhase::Idle {
                 let _ = self.tracker.ingest_observation(&obs);
                 self.limits_stabilizer.clear();
+                self.recipe_initialized = false;
                 self.reset_solver_search_cache();
                 self.cached_solve = None;
                 self.cached_solve_step = None;
@@ -584,6 +593,7 @@ impl LiveCopilotPipeline {
                 character_panel_open: false,
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand: None,
+                recipe_identified: self.recipe_initialized,
                 spec: self.tracker.spec().clone(),
                 tracked_state: tracked_state_out,
                 solve_output: self.cached_solve.clone(),
@@ -637,6 +647,7 @@ impl LiveCopilotPipeline {
                 character_panel_open: false,
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand,
+                recipe_identified: self.recipe_initialized,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
                 solve_output: self.cached_solve.clone(),
@@ -660,7 +671,8 @@ impl LiveCopilotPipeline {
 
         // 2. Update recipe spec from pinned manual override or live observation limits.
         if let Some(ref pinned) = cfg.pinned_spec {
-            let same_pinned = self.tracker.spec().recipe_id == pinned.recipe_id
+            let same_pinned = self.recipe_initialized
+                && self.tracker.spec().recipe_id == pinned.recipe_id
                 && self.tracker.spec().name_cn == pinned.name_cn
                 && self.tracker.spec().max_progress == pinned.max_progress
                 && self.tracker.spec().max_quality == pinned.max_quality
@@ -682,6 +694,7 @@ impl LiveCopilotPipeline {
                 self.tracker.set_spec(spec);
                 forced_resolve = true;
             }
+            self.recipe_initialized = true;
         } else {
             let stabilized_limits = match decision {
                 LimitsDecision::Switch { limits, is_initial } => {
@@ -709,8 +722,31 @@ impl LiveCopilotPipeline {
                 )
             {
                 self.tracker.set_spec(spec);
-            } else if self.tracker.spec().specialist != cfg.profile.is_specialist()
-                || self.tracker.spec().splendorous_good_bonus != cfg.profile.splendorous_good_bonus
+                self.recipe_initialized = true;
+            } else if !self.recipe_initialized
+                && let (Some(p), Some(q)) = (obs.progress, obs.quality)
+                && p.max > 0
+                && let Some(spec) = identify_recipe_from_pq_with_layout(
+                    (p.max, q.max),
+                    &cfg.profile,
+                    Some(cfg.job),
+                    obs.cp,
+                    obs.condition,
+                    true,
+                    layout_kind.as_collectable_hint(),
+                )
+            {
+                let inferred_limits = (spec.max_progress, spec.max_quality, spec.max_durability);
+                let _ = self
+                    .limits_stabilizer
+                    .observe_with_opening(Some(inferred_limits), raw_is_opening);
+                self.tracker.set_spec(spec);
+                self.recipe_initialized = true;
+                forced_resolve = true;
+            } else if self.recipe_initialized
+                && (self.tracker.spec().specialist != cfg.profile.is_specialist()
+                    || self.tracker.spec().splendorous_good_bonus
+                        != cfg.profile.splendorous_good_bonus)
             {
                 let mut updated = self.tracker.spec().clone();
                 updated.specialist = cfg.profile.is_specialist();
@@ -718,6 +754,44 @@ impl LiveCopilotPipeline {
                 self.tracker.set_spec(updated);
                 forced_resolve = true;
             }
+        }
+
+        // Guard: never feed an uninitialized cold-start placeholder recipe into tracker, solver, or UI.
+        if !self.recipe_initialized {
+            self.cached_solve = None;
+            self.cached_solve_step = None;
+            return Ok(RuntimeSamplePayload {
+                backend_name: backend_name.to_string(),
+                window_title: window_title.to_string(),
+                capture_ms,
+                read_ms,
+                frame_size,
+                buffer_to_game_scale: 1.0,
+                target_is_foreground: true,
+                observation: raw_obs,
+                condition_classification,
+                exp_bar,
+                synthesis_window_rect,
+                synthesis_relocation_offset: (0.0, 0.0),
+                synthesis_rois,
+                character_panel_open: false,
+                duty_action_layout_mode: self.last_duty_action_mode,
+                duty_steady_hand,
+                recipe_identified: false,
+                spec: self.tracker.spec().clone(),
+                tracked_state: *self.tracker.state(),
+                solve_output: None,
+                solve_step: None,
+                casting_transition: CastingTransitionDiag::default(),
+                dat_reloaded,
+                reloaded_snapshot,
+                physics_residual_ok: true,
+                splendorous_good_detected: false,
+                inferred_action: None,
+                finished_session: None,
+                session_snapshot: self.current_snapshot_noop(),
+                persist_ops: Vec::new(),
+            });
         }
 
         // 3. Dual-signal casting/GCD tear-prevention gate with terminal-frame passthrough
@@ -834,6 +908,7 @@ impl LiveCopilotPipeline {
                     character_panel_open: false,
                     duty_action_layout_mode: self.last_duty_action_mode,
                     duty_steady_hand,
+                    recipe_identified: self.recipe_initialized,
                     spec: self.tracker.spec().clone(),
                     tracked_state: *self.tracker.state(),
                     solve_output: self.cached_solve.clone(),
@@ -1100,6 +1175,7 @@ impl LiveCopilotPipeline {
             character_panel_open: false,
             duty_action_layout_mode: self.last_duty_action_mode,
             duty_steady_hand,
+            recipe_identified: self.recipe_initialized,
             spec: sp,
             tracked_state: st,
             solve_output: self.cached_solve.clone(),
@@ -1783,7 +1859,7 @@ fn run_worker_loop(
                     api.update_bindings(bindings.clone());
                     let (api_snap, ended) = crate::local_api_bridge::build_state_snapshot(
                         true,
-                        payload.observation.window_open,
+                        payload.observation.window_open && payload.recipe_identified,
                         cfg.job,
                         &cfg.profile,
                         &payload.spec,

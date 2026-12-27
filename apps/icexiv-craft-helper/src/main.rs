@@ -5162,4 +5162,257 @@ mod tests {
             "Debug overlay left slot must label 特殊1 · 不可用(0/2)"
         );
     }
+
+    #[test]
+    fn fix792_unidentified_recipe_guard_pq_fallback_and_unexpanded_alts() {
+        let mut s = AppState::new_isolated(None);
+        s.config.theme_mode = crate::ThemeMode::Dark;
+        s.live.monitoring = true;
+        s.live.window_connected = true;
+        let profile = s.effective_profile();
+        let init_spec = damaged_waterway_component_preset(&profile);
+        let mut pipeline = runtime::LiveCopilotPipeline::new(init_spec, 0);
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: None,
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::default(),
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 0,
+            reset_seq: 0,
+            local_api: None,
+        };
+
+        // 1. Unknown/ambiguous (p, q) with durability=None MUST NOT leak placeholder waterway spec or solve!
+        let obs_unidentified = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: None,
+            progress: Some(ValuePair::new(0, 99999)),
+            quality: Some(ValuePair::new(0, 88888)),
+            cp: Some(ValuePair::new(664, 664)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(vision::ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.94,
+        };
+        let p_unid = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_unidentified,
+                None,
+                None,
+                1.2,
+                2.5,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("unidentified sample");
+        assert!(
+            !p_unid.recipe_identified,
+            "unidentified frame must keep recipe_identified = false"
+        );
+        assert!(
+            p_unid.solve_output.is_none(),
+            "unidentified frame must never run solver on placeholder waterway spec"
+        );
+
+        s.live_points.clear();
+        s.apply_runtime_sample(p_unid);
+        assert!(s.live.is_crafting);
+        assert!(!s.live.recipe_identified);
+        assert!(s.live.low_winrate_warning.is_none());
+        assert!(s.live.recommendations.is_empty());
+
+        let hud_unid = s.build_overlay_hud_snapshot();
+        assert_eq!(hud_unid.recipe_name, "正在识别配方…");
+        assert!(hud_unid.warning_banner.is_none());
+        assert!(hud_unid.recommendations.is_empty());
+
+        // Headless egui render check for unidentified recipe state
+        s.page = NavPage::Live;
+        let (img_unid, out_unid) = render_audit::render_state_to_image(&mut s, 1180, 820);
+        let texts_unid = render_audit::collect_text_shapes(&out_unid);
+        assert!(
+            texts_unid.iter().any(|t| t.text.contains("正在识别配方")),
+            "unidentified live view must display 正在识别配方"
+        );
+        assert!(
+            !texts_unid.iter().any(|t| t.text.contains("损毁的水道部件")),
+            "unidentified live view must NEVER leak 损毁的水道部件"
+        );
+        assert!(
+            !texts_unid.iter().any(|t| t.text.contains("11250")),
+            "unidentified live view must NEVER leak placeholder waterway limits"
+        );
+        // Verify footer sync hint and capture latency never overlap horizontally
+        if let (Some(hint), Some(lat)) = (
+            texts_unid.iter().find(|t| t.text.contains("未同步")),
+            texts_unid.iter().find(|t| t.text.ends_with("ms")),
+        ) {
+            assert!(
+                hint.rect.max.x + 4.0 <= lat.rect.min.x,
+                "footer sync hint {:?} overlapped latency {:?}",
+                hint.rect,
+                lat.rect
+            );
+        }
+
+        // 2. Unique 2D (5622, 14204) with durability=None MUST safely resolve to 35-durability spec!
+        let obs_pq_unique = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: None,
+            progress: Some(ValuePair::new(0, 5622)),
+            quality: Some(ValuePair::new(0, 14204)),
+            cp: Some(ValuePair::new(664, 664)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(vision::ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.94,
+        };
+        let p_pq = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_pq_unique,
+                None,
+                None,
+                1.2,
+                2.5,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_500,
+                None,
+            )
+            .expect("unique pq sample");
+        assert!(p_pq.recipe_identified);
+        assert_eq!(p_pq.spec.max_durability, 35);
+        assert_eq!(p_pq.spec.max_progress, 5622);
+        assert_eq!(p_pq.spec.max_quality, 14204);
+        assert!(p_pq.solve_output.is_some());
+
+        // 3. Unexpanded #2/#3 alternatives (visits == 0) render `先验 X% · 未展开` instead of `满品 0% · 均品 0`
+        let mut s_alt = AppState::audit_live_state(true, false);
+        s_alt.page = NavPage::Live;
+        s_alt.live.recipe_identified = true;
+        s_alt.live.recipe_name = "附加属性用的部件".to_string();
+        s_alt.live.recipe_category = state::RecipeCategory::NormalHq;
+        s_alt.live.step = 1;
+        s_alt.live.condition = CraftCondition::Normal;
+        s_alt.live.progress = ValuePair::new(0, 5622);
+        s_alt.live.quality = ValuePair::new(0, 14204);
+        s_alt.live.target_quality = 14204;
+        s_alt.live.durability = ValuePair::new(35, 35);
+        s_alt.live.cp = ValuePair::new(664, 664);
+        s_alt.live.active_buffs.clear();
+        s_alt.live.solve_elapsed_ms = 2.0;
+        s_alt.live.solve_elapsed_us = 2_000;
+        s_alt.live.simulations = 431;
+        s_alt.live.expected_remaining_steps = Some(19.0);
+        s_alt.live.recommendations = vec![
+            state::RecommendationView {
+                action: ExpertAction::Reflect,
+                name_cn: ExpertAction::Reflect.name_cn().to_string(),
+                keybind: Some("1".to_string()),
+                hotbar_slot_rect: None,
+                missing_from_hotbar: false,
+                reason_tag: "稳健开局叠内静".to_string(),
+                win_prob: 0.996,
+                expected_quality: 14204,
+                completion_prob: 0.999,
+                visits: 431,
+                policy_prior: Some(0.94),
+                delta_cp: -6,
+                delta_durability: -10,
+                expected_remaining_steps: Some(19.0),
+            },
+            state::RecommendationView {
+                action: ExpertAction::MuscleMemory,
+                name_cn: ExpertAction::MuscleMemory.name_cn().to_string(),
+                keybind: Some("2".to_string()),
+                hotbar_slot_rect: None,
+                missing_from_hotbar: false,
+                reason_tag: "抢进展开局".to_string(),
+                win_prob: 0.0,
+                expected_quality: 0,
+                completion_prob: 0.0,
+                visits: 0,
+                policy_prior: Some(0.04),
+                delta_cp: -6,
+                delta_durability: -10,
+                expected_remaining_steps: None,
+            },
+            state::RecommendationView {
+                action: ExpertAction::Veneration,
+                name_cn: ExpertAction::Veneration.name_cn().to_string(),
+                keybind: Some("3".to_string()),
+                hotbar_slot_rect: None,
+                missing_from_hotbar: false,
+                reason_tag: "进展增益".to_string(),
+                win_prob: 0.0,
+                expected_quality: 0,
+                completion_prob: 0.0,
+                visits: 0,
+                policy_prior: Some(0.01),
+                delta_cp: -18,
+                delta_durability: 0,
+                expected_remaining_steps: None,
+            },
+        ];
+
+        let (img_alt, out_alt) = render_audit::render_state_to_image(&mut s_alt, 1180, 820);
+        let texts_alt = render_audit::collect_text_shapes(&out_alt);
+        assert!(
+            texts_alt
+                .iter()
+                .any(|t| t.text.contains("先验 4% · 未展开")),
+            "unexpanded #2 must show 先验 4% · 未展开"
+        );
+        assert!(
+            texts_alt
+                .iter()
+                .any(|t| t.text.contains("先验 1% · 未展开")),
+            "unexpanded #3 must show 先验 1% · 未展开"
+        );
+        assert!(
+            !texts_alt
+                .iter()
+                .any(|t| t.text.contains("满品 0% · 均品 0")),
+            "unexpanded #2/#3 must NEVER render misleading 满品 0% · 均品 0"
+        );
+
+        if let Ok(dump_dir) = std::env::var("ICEXIV_DUMP_FIX792_PNG_DIR") {
+            let dir = std::path::PathBuf::from(dump_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            img_unid
+                .save(dir.join("fix792-unidentified-recipe.png"))
+                .expect("save unidentified png");
+            img_alt
+                .save(dir.join("fix792-unexpanded-alts.png"))
+                .expect("save unexpanded png");
+        }
+    }
 }

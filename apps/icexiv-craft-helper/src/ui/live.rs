@@ -265,7 +265,9 @@ fn topbar_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                 }
 
                 if state.live.is_crafting {
-                    if let Some(term) = state.live.terminal_outcome {
+                    if !state.live.recipe_identified {
+                        dot_badge(ui, "识别中", p.accent, p.accent_text, p.accent_soft);
+                    } else if let Some(term) = state.live.terminal_outcome {
                         if !term.completed {
                             dot_badge(ui, "炸炉", p.danger, p.danger, p.danger_soft);
                         } else if term.pure_completion {
@@ -436,6 +438,118 @@ fn craft_status_left_card(
                         p.surface_alt,
                     );
                 });
+
+                crafter_stats_embedded_footer(ui, state, inner_w, card_start_y, p, actions);
+                return;
+            }
+
+            if !state.live.recipe_identified {
+                // Synthesis window is open, but recipe limits are not yet uniquely identified:
+                // display real observed fields only, never leak a placeholder recipe!
+                let (cond_bg, cond_fg) = condition_colors(state.live.condition, p.dark);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("正在识别配方…")
+                                .size(15.0)
+                                .strong()
+                                .color(p.text),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                    pill_badge(ui, "识别中", p.accent_text, p.accent_soft);
+                    if state.live.step > 0 {
+                        pill_badge(
+                            ui,
+                            &format!("工次 #{}", state.live.step),
+                            p.text,
+                            p.surface_alt,
+                        );
+                    }
+                    pill_badge(
+                        ui,
+                        condition_label_cn(state.live.condition),
+                        cond_fg,
+                        cond_bg,
+                    );
+                });
+
+                ui.add_space(14.0);
+                let (prog_val, prog_pct) = if state.live.progress.max > 0 {
+                    let pct = (state.live.progress.current as f32
+                        / state.live.progress.max.max(1) as f32)
+                        .clamp(0.0, 1.0);
+                    (
+                        format!(
+                            "{} / {} ({:.1}%)",
+                            state.live.progress.current,
+                            state.live.progress.max,
+                            pct * 100.0
+                        ),
+                        pct,
+                    )
+                } else {
+                    ("— / —".to_string(), 0.0)
+                };
+                let (qual_val, qual_pct) = if state.live.quality.max > 0 {
+                    let pct = (state.live.quality.current as f32
+                        / state.live.quality.max.max(1) as f32)
+                        .clamp(0.0, 1.0);
+                    (
+                        format!(
+                            "{} / {} ({:.1}%)",
+                            state.live.quality.current,
+                            state.live.quality.max,
+                            pct * 100.0
+                        ),
+                        pct,
+                    )
+                } else {
+                    ("— / —".to_string(), 0.0)
+                };
+                metric_progress_bar(ui, "进展", &prog_val, prog_pct, None, p.progress, p);
+                ui.add_space(14.0);
+                metric_progress_bar(ui, "品质", &qual_val, qual_pct, None, p.quality, p);
+                ui.add_space(14.0);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    let dur_text = if state.live.durability.max > 0 {
+                        format!(
+                            "耐久 {}/{}",
+                            state.live.durability.current, state.live.durability.max
+                        )
+                    } else {
+                        "耐久 —/—".to_string()
+                    };
+                    pill_badge(
+                        ui,
+                        &dur_text,
+                        if state.live.durability.max > 0 {
+                            p.text
+                        } else {
+                            p.text_muted
+                        },
+                        p.surface_alt,
+                    );
+                    pill_badge(
+                        ui,
+                        &format!("CP {}/{}", state.live.cp.current, state.live.cp.max),
+                        p.text,
+                        p.surface_alt,
+                    );
+                });
+
+                ui.add_space(7.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("等待配方参数稳定后自动开始求解")
+                            .size(11.0)
+                            .color(p.text_muted),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
 
                 crafter_stats_embedded_footer(ui, state, inner_w, card_start_y, p, actions);
                 return;
@@ -753,7 +867,38 @@ fn decision_right_card(
             let hero_inner_h = 130.0_f32;
             let alt_row_h = 30.0_f32;
 
-            if state.live.is_settling {
+            if state.live.is_crafting && !state.live.recipe_identified {
+                alt_frame(p)
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_size(egui::vec2((inner_w - 28.0).max(160.0), hero_inner_h));
+                        ui.set_max_size(egui::vec2((inner_w - 28.0).max(160.0), hero_inner_h));
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(32.0);
+                            ui.label(
+                                egui::RichText::new("正在识别当前配方…")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(p.accent_text),
+                            );
+                            ui.add_space(5.0);
+                            ui.label(
+                                egui::RichText::new("等待进展 / 品质 / 耐久读取稳定")
+                                    .size(12.0)
+                                    .color(p.text_muted),
+                            );
+                            ui.add_space(3.0);
+                            ui.label(
+                                egui::RichText::new("参数确认后自动开始求解")
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                            );
+                        });
+                    });
+                ui.add_space(6.0);
+                draw_empty_alt_row(ui, inner_w, alt_row_h, 2, p);
+                draw_empty_alt_row(ui, inner_w, alt_row_h, 3, p);
+            } else if state.live.is_settling {
                 alt_frame(p)
                     .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
@@ -1130,21 +1275,37 @@ fn draw_alt_row(
             );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let steps_part = if show_steps {
-                    alt.expected_remaining_steps
-                        .filter(|s| s.is_finite() && *s >= 0.5)
-                        .map(|s| format!(" · 约{:.0}步", s.round()))
-                        .unwrap_or_default()
+                let metric = if alt.visits == 0 {
+                    if let Some(prior) = alt.policy_prior.filter(|p| p.is_finite() && *p >= 0.0) {
+                        format!(
+                            "先验 {:.0}% · 未展开 · CP {:+} 耐 {:+}",
+                            (prior * 100.0).clamp(0.0, 100.0),
+                            alt.delta_cp,
+                            alt.delta_durability
+                        )
+                    } else {
+                        format!(
+                            "未展开 · CP {:+} 耐 {:+}",
+                            alt.delta_cp, alt.delta_durability
+                        )
+                    }
                 } else {
-                    String::new()
+                    let steps_part = if show_steps {
+                        alt.expected_remaining_steps
+                            .filter(|s| s.is_finite() && *s >= 0.5)
+                            .map(|s| format!(" · 约{:.0}步", s.round()))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "满品 {:.0}% · 均品 {} · CP {:+} 耐 {:+}{steps_part}",
+                        alt.win_prob * 100.0,
+                        alt.expected_quality,
+                        alt.delta_cp,
+                        alt.delta_durability
+                    )
                 };
-                let metric = format!(
-                    "满品 {:.0}% · 均品 {} · CP {:+} 耐 {:+}{steps_part}",
-                    alt.win_prob * 100.0,
-                    alt.expected_quality,
-                    alt.delta_cp,
-                    alt.delta_durability
-                );
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(metric)
@@ -1854,61 +2015,92 @@ fn crafter_stats_embedded_footer(
         ui.add_space(4.0);
 
         // Bottom line: numeric stats + sync status hint/pulse + optional subtle live capture latency
+        // Reserve explicit space for right-aligned latency so it can never overlap the left stats/sync hint.
         let stats_tip = state
             .stats_sync_status
             .as_deref()
             .unwrap_or("游戏中按 C 打开角色属性页可自动同步当前职业三围");
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!(
-                        "作业 {} · 加工 {} · CP {}",
-                        prof.craftsmanship, prof.control, prof.cp
-                    ))
-                    .size(11.5)
-                    .monospace()
-                    .color(p.text_secondary),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
-            )
-            .on_hover_text(stats_tip);
-
-            if sync_pulse {
-                pill_badge(ui, "✓ 已同步最新三围", p.progress, p.progress_soft);
-            } else if !is_synced && !is_override && !state.sim_mode {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new("未同步 · 游戏中按 C 自动读取")
-                            .size(10.8)
-                            .color(p.winrate),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Extend),
-                );
-            }
-
-            if state.live.is_crafting
-                && let Some(ms) = state.live.capture_ms
-            {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!("{ms:.1}ms"))
-                                .size(10.5)
-                                .monospace()
-                                .color(p.text_muted),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Extend),
-                    )
-                    .on_hover_text(format!(
-                        "{}\n抓帧后端: {} · 缓冲缩放: {:.2}x",
-                        state.live.window_status_text,
-                        state.live.capture_backend_label,
-                        state.live.buffer_to_game_scale
-                    ));
+        let live_ms = state
+            .live
+            .is_crafting
+            .then_some(state.live.capture_ms)
+            .flatten();
+        let ms_text = live_ms.map(|ms| format!("{ms:.1}ms"));
+        let ms_reserve = ms_text
+            .as_ref()
+            .map(|txt| {
+                let w = ui.fonts_mut(|f| {
+                    f.layout_no_wrap(txt.clone(), egui::FontId::monospace(10.5), p.text_muted)
+                        .size()
+                        .x
                 });
-            }
-        });
+                w + 10.0
+            })
+            .unwrap_or(0.0);
+        let left_w = (inner_w - ms_reserve).max(120.0);
+
+        ui.allocate_ui_with_layout(
+            egui::vec2(inner_w, 18.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, 18.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "作业 {} · 加工 {} · CP {}",
+                                    prof.craftsmanship, prof.control, prof.cp
+                                ))
+                                .size(11.5)
+                                .monospace()
+                                .color(p.text_secondary),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                        .on_hover_text(stats_tip);
+
+                        if sync_pulse {
+                            pill_badge(ui, "✓ 已同步", p.progress, p.progress_soft)
+                                .on_hover_text("已同步最新三围");
+                        } else if !is_synced && !is_override && !state.sim_mode {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("未同步 · 按 C 同步")
+                                        .size(10.8)
+                                        .color(p.winrate),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(stats_tip);
+                        }
+                    },
+                );
+
+                if let Some(txt) = ms_text {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(txt)
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(p.text_muted),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                        .on_hover_text(format!(
+                            "{}\n抓帧后端: {} · 缓冲缩放: {:.2}x",
+                            state.live.window_status_text,
+                            state.live.capture_backend_label,
+                            state.live.buffer_to_game_scale
+                        ));
+                    });
+                }
+            },
+        );
     } else {
         // Inline editing mode: header + validated numeric fields + Enter/Esc actions
         ui.horizontal_wrapped(|ui| {

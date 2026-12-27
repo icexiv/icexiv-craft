@@ -936,6 +936,8 @@ pub struct ExpertHudRecommendation {
     pub expected_quality: u32,
     pub max_quality_prob: f32,
     pub completion_prob: f32,
+    pub visits: u64,
+    pub policy_prior: Option<f32>,
     pub delta_cp: i32,
     pub delta_durability: i32,
     pub strategy_tag: String,
@@ -1329,16 +1331,27 @@ pub fn build_expert_copilot_scene(hud: &ExpertHudSnapshot) -> OverlayScene {
                             .map(|k| format!(" [{}]", compact_keycap_from_label(k)))
                             .unwrap_or_default()
                     };
-                    rows.push(
-                        HudRow::new(
-                            label,
+                    let summary = if alt.visits == 0 {
+                        if let Some(prior) = alt.policy_prior.filter(|p| p.is_finite() && *p >= 0.0)
+                        {
                             format!(
-                                "{}{alt_key} · {} · 品{}",
-                                alt.name_cn, alt.strategy_tag, alt.expected_quality
-                            ),
+                                "{}{alt_key} · 先验{:.0}% · 未展开",
+                                alt.name_cn,
+                                (prior * 100.0).clamp(0.0, 100.0)
+                            )
+                        } else {
+                            format!("{}{alt_key} · 未展开", alt.name_cn)
+                        }
+                    } else {
+                        format!(
+                            "{}{alt_key} · {} · 品{}",
+                            alt.name_cn, alt.strategy_tag, alt.expected_quality
                         )
-                        .with_color(Color::rgb(184, 194, 210))
-                        .with_style(HudRowStyle::Muted),
+                    };
+                    rows.push(
+                        HudRow::new(label, summary)
+                            .with_color(Color::rgb(184, 194, 210))
+                            .with_style(HudRowStyle::Muted),
                     );
                 } else {
                     rows.push(

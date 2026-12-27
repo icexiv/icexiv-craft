@@ -219,6 +219,8 @@ pub struct RecommendationView {
     pub win_prob: f32,
     pub expected_quality: u32,
     pub completion_prob: f32,
+    pub visits: u64,
+    pub policy_prior: Option<f32>,
     pub delta_cp: i32,
     pub delta_durability: i32,
     pub expected_remaining_steps: Option<f32>,
@@ -275,6 +277,7 @@ pub struct LiveCraftView {
     pub capture_backend_label: String,
     pub session_phase: SessionPhase,
     pub is_crafting: bool,
+    pub recipe_identified: bool,
     pub is_settling: bool,
     pub settling_detail: Option<String>,
     pub terminal_outcome: Option<LiveTerminalOutcome>,
@@ -327,6 +330,7 @@ impl LiveCraftView {
             capture_backend_label: backend_label.to_string(),
             session_phase: SessionPhase::Idle,
             is_crafting: false,
+            recipe_identified: false,
             is_settling: false,
             settling_detail: None,
             terminal_outcome: None,
@@ -1311,6 +1315,7 @@ impl AppState {
         self.live.window_connected = false;
         self.live.session_phase = SessionPhase::Idle;
         self.live.is_crafting = false;
+        self.live.recipe_identified = false;
         self.live.is_settling = false;
         self.live.settling_detail = None;
         self.live.terminal_outcome = None;
@@ -1663,6 +1668,7 @@ impl AppState {
             }
 
             self.live.is_crafting = false;
+            self.live.recipe_identified = false;
             self.live.is_settling = false;
             self.live.settling_detail = None;
             self.live.terminal_outcome = None;
@@ -1688,10 +1694,54 @@ impl AppState {
             return;
         }
 
-        // Crafting window is open! Populate live state from real observation + tracker + solver.
+        // Crafting window is open! Check whether recipe limits have been identified before showing spec/solver.
+        if !payload.recipe_identified {
+            self.live.is_crafting = true;
+            self.live.recipe_identified = false;
+            self.live.is_settling = false;
+            self.live.settling_detail = None;
+            self.live.terminal_outcome = None;
+            self.live.in_deterministic_kill_zone = false;
+            self.live.window_status_text = format!(
+                "已连接 FF14（{}×{} · {:.1}ms）· 正在识别配方",
+                payload.frame_size.0, payload.frame_size.1, payload.capture_ms
+            );
+            self.live.recipe_id = None;
+            self.live.item_icon_id = None;
+            self.live.recipe_name = "正在识别配方…".to_string();
+            self.live.cosmic_steady_hand_charges = 0;
+            self.live.cosmic_steady_hand_max_charges = 0;
+            self.live.step = payload.observation.step.unwrap_or(1);
+            self.live.condition = payload
+                .observation
+                .condition
+                .unwrap_or(CraftCondition::Normal);
+            self.live.progress = payload.observation.progress.unwrap_or(ValuePair::new(0, 0));
+            self.live.quality = payload.observation.quality.unwrap_or(ValuePair::new(0, 0));
+            self.live.target_quality = self.live.quality.max;
+            self.live.durability = payload
+                .observation
+                .durability
+                .unwrap_or(ValuePair::new(0, 0));
+            self.live.cp = payload.observation.cp.unwrap_or_else(|| {
+                let (_, _, cp) = self.effective_profile().effective_stats();
+                ValuePair::new(u32::from(cp), u32::from(cp))
+            });
+            self.live.active_buffs.clear();
+            self.live.solve_elapsed_ms = 0.0;
+            self.live.solve_elapsed_us = 0;
+            self.live.simulations = 0;
+            self.live.expected_remaining_steps = None;
+            self.live.recommendations.clear();
+            self.live.low_winrate_warning = None;
+            self.sync_live_overlay_if_enabled();
+            return;
+        }
+
         let st = payload.tracked_state;
         let spec = &payload.spec;
         self.live.is_crafting = true;
+        self.live.recipe_identified = true;
         self.live.is_settling = payload.casting_transition.is_casting_transition;
         self.live.settling_detail = payload.casting_transition.badge_detail.clone();
         self.live.terminal_outcome = LiveTerminalOutcome::from_state(&st, spec);
@@ -1784,6 +1834,8 @@ impl AppState {
                         win_prob: r.max_quality_prob,
                         expected_quality: r.expected_quality,
                         completion_prob: r.completion_prob,
+                        visits: r.visits,
+                        policy_prior: r.policy_prior,
                         delta_cp: r.delta_cp,
                         delta_durability: r.delta_durability,
                         expected_remaining_steps: r.expected_remaining_steps,
@@ -1847,6 +1899,7 @@ impl AppState {
         self.execute_session_persist_ops(&tr.persist_ops);
         self.live.session_phase = tr.snapshot.phase;
         self.live.is_crafting = false;
+        self.live.recipe_identified = false;
         self.live.is_settling = false;
         self.live.settling_detail = None;
         self.live.terminal_outcome = None;
@@ -1875,6 +1928,19 @@ impl AppState {
     /// `...\game\My Games\FINAL FANTASY XIV - A Realm Reborn` and hot-load automatically.
     pub fn on_running_game_process_detected(&mut self, process_path: PathBuf) {
         self.running_game_process_path = Some(process_path.clone());
+        if let Some(game_dir) = game_dir_from_process_path(&process_path)
+            && !self.detected_game_dirs.iter().any(|d| d.path == game_dir)
+        {
+            self.detected_game_dirs.insert(
+                0,
+                LocatedPath {
+                    path: game_dir,
+                    source: LocationSource::RunningProcess,
+                },
+            );
+        }
+        self.try_init_native_font_bank();
+
         if self.dat_snapshot.is_some() {
             return;
         }
@@ -1887,17 +1953,6 @@ impl AppState {
                 0,
                 LocatedPath {
                     path: cfg_dir.clone(),
-                    source: LocationSource::RunningProcess,
-                },
-            );
-        }
-        if let Some(game_dir) = game_dir_from_process_path(&process_path)
-            && !self.detected_game_dirs.iter().any(|d| d.path == game_dir)
-        {
-            self.detected_game_dirs.insert(
-                0,
-                LocatedPath {
-                    path: game_dir,
                     source: LocationSource::RunningProcess,
                 },
             );
@@ -1939,32 +1994,51 @@ impl AppState {
         if vision::is_native_font_bank_loaded() {
             return;
         }
-        let candidate = self
-            .config
-            .ffxiv_game_dir_override
-            .as_deref()
-            .or_else(|| self.detected_game_dirs.first().map(|d| d.path.as_path()));
-        let Some(game_dir) = candidate else {
-            return;
-        };
-        if !game_dir.is_dir() {
-            return;
-        }
-        match vision::init_native_font_bank(game_dir) {
-            Ok(summary) if !summary.already_loaded => {
-                tracing::info!(
-                    condensed = summary.condensed_glyphs,
-                    geometric = summary.geometric_glyphs,
-                    regular = summary.regular_glyphs,
-                    "loaded native FFXIV OCR digit font bank from local game directory"
-                );
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut push_unique = |p: PathBuf| {
+            if p.is_dir() && !candidates.contains(&p) {
+                candidates.push(p);
             }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::debug!(
-                    error = %err,
-                    "native FFXIV OCR font bank unavailable; using offline procedural prototypes"
-                );
+        };
+        if let Some(ref ov) = self.config.ffxiv_game_dir_override {
+            push_unique(ov.clone());
+        }
+        for d in &self.detected_game_dirs {
+            push_unique(d.path.clone());
+        }
+        if let Some(ref proc_path) = self.running_game_process_path
+            && let Some(game_dir) = game_dir_from_process_path(proc_path)
+        {
+            push_unique(game_dir);
+        }
+        if let Some(ref cfg_ov) = self.config.ffxiv_config_dir_override
+            && let Some(game_dir) = ffprofile::game_dir_from_config_dir(cfg_ov)
+        {
+            push_unique(game_dir);
+        }
+        for d in &self.detected_config_dirs {
+            if let Some(game_dir) = ffprofile::game_dir_from_config_dir(&d.path) {
+                push_unique(game_dir);
+            }
+        }
+        for game_dir in candidates {
+            match vision::init_native_font_bank(&game_dir) {
+                Ok(summary) if !summary.already_loaded => {
+                    tracing::info!(
+                        condensed = summary.condensed_glyphs,
+                        geometric = summary.geometric_glyphs,
+                        regular = summary.regular_glyphs,
+                        "loaded native FFXIV OCR digit font bank from local game directory"
+                    );
+                    return;
+                }
+                Ok(_) => return,
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "native FFXIV OCR font bank unavailable from candidate directory; trying next"
+                    );
+                }
             }
         }
     }
@@ -2482,6 +2556,8 @@ impl AppState {
                 expected_quality: r.expected_quality,
                 max_quality_prob: r.win_prob,
                 completion_prob: r.completion_prob,
+                visits: r.visits,
+                policy_prior: r.policy_prior,
                 delta_cp: r.delta_cp,
                 delta_durability: r.delta_durability,
                 strategy_tag: r.reason_tag.clone(),
@@ -2505,25 +2581,39 @@ impl AppState {
             .collect();
 
         let recipe_source_tag = if self.live.is_crafting {
-            Some(format!("自动识别 · {}", self.live.recipe_category.label()))
+            if self.live.recipe_identified {
+                Some(format!("自动识别 · {}", self.live.recipe_category.label()))
+            } else {
+                Some("等待识别".to_string())
+            }
         } else {
             None
         };
 
         let dat_loaded = self.dat_snapshot.is_some() || self.sim_mode;
+        let crafting_identified = self.live.is_crafting && self.live.recipe_identified;
         ExpertHudSnapshot {
             recipe_name: if self.live.is_crafting {
-                self.live.recipe_name.clone()
+                if self.live.recipe_identified {
+                    self.live.recipe_name.clone()
+                } else {
+                    "正在识别配方…".to_string()
+                }
             } else if !dat_loaded {
                 "未配置 FF14 目录".to_string()
             } else {
                 "等待制作".to_string()
             },
             recipe_source_tag,
-            target_quality: (self.live.target_quality > 0).then_some(self.live.target_quality),
-            warning_banner: self.live.low_winrate_warning.clone(),
+            target_quality: (crafting_identified && self.live.target_quality > 0)
+                .then_some(self.live.target_quality),
+            warning_banner: crafting_identified
+                .then(|| self.live.low_winrate_warning.clone())
+                .flatten(),
             info_hint: if !dat_loaded {
                 Some("未加载 FF14 角色配置目录 · 请在主窗口「设置」中指定".to_string())
+            } else if self.live.is_crafting && !self.live.recipe_identified {
+                Some("已检测到制作窗口，等待参数稳定以锁定配方".to_string())
             } else {
                 (!self.live.is_crafting).then(|| self.live.window_status_text.clone())
             },
@@ -2535,13 +2625,16 @@ impl AppState {
             dat_loaded,
             capture_latency_ms: self.live.capture_ms,
             step: self.live.is_crafting.then_some(self.live.step),
-            durability: self.live.is_crafting.then_some(self.live.durability),
-            progress: self.live.is_crafting.then_some(self.live.progress),
-            quality: self.live.is_crafting.then_some(self.live.quality),
+            durability: (self.live.is_crafting && self.live.durability.max > 0)
+                .then_some(self.live.durability),
+            progress: (self.live.is_crafting && self.live.progress.max > 0)
+                .then_some(self.live.progress),
+            quality: (self.live.is_crafting && self.live.quality.max > 0)
+                .then_some(self.live.quality),
             cp: self.live.is_crafting.then_some(self.live.cp),
             condition: self.live.is_crafting.then_some(self.live.condition),
             buff_capsules: self.live.active_buffs.clone(),
-            recommendations: if self.live.is_settling {
+            recommendations: if self.live.is_settling || !crafting_identified {
                 Vec::new()
             } else {
                 recs
@@ -4832,6 +4925,7 @@ impl AppState {
             capture_backend_label: "ext-image-copy-capture-v1".to_string(),
             session_phase: SessionPhase::Active,
             is_crafting: true,
+            recipe_identified: true,
             is_settling: false,
             settling_detail: None,
             terminal_outcome: None,
@@ -4888,6 +4982,8 @@ impl AppState {
                     win_prob: 0.942,
                     expected_quality: 31520,
                     completion_prob: 0.986,
+                    visits: 4200,
+                    policy_prior: Some(0.68),
                     delta_cp: -40,
                     delta_durability: -10,
                     expected_remaining_steps: Some(18.0),
@@ -4902,6 +4998,8 @@ impl AppState {
                     win_prob: 0.918,
                     expected_quality: 31180,
                     completion_prob: 0.991,
+                    visits: 1620,
+                    policy_prior: Some(0.21),
                     delta_cp: -25,
                     delta_durability: -3,
                     expected_remaining_steps: Some(19.0),
@@ -4916,6 +5014,8 @@ impl AppState {
                     win_prob: 0.889,
                     expected_quality: 30640,
                     completion_prob: 0.988,
+                    visits: 640,
+                    policy_prior: Some(0.08),
                     delta_cp: -32,
                     delta_durability: -5,
                     expected_remaining_steps: Some(20.0),

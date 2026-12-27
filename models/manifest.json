@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-28T00:00:00Z",
+  "generated_at": "2026-12-27T21:35:00Z",
   "base_mirrors": {
     "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft",
     "github_release": "https://github.com/icexiv/icexiv-craft/releases/download"
@@ -11,8 +11,8 @@
       "id": "craft-rl-v1",
       "version": "v1",
       "display_name": "Craft RL v1 (H=192/3B · ICXV v1 FP16 · 38 动作)",
-      "summary": "正式 ICXV abi=1 通用制作权重（Model A：128d/192h/3B/38a/8v，PreLnSiLU 无 FiLM 标量头，FP16 509.8 KiB），完整覆盖 38 动作（含最终确认 / 工匠的神速技巧 / 奇迹之材）与 2.0–8.0+ 跨版本配方；适配 RL-PUCT / SH-Det 实时搜索引擎。",
-      "released_at": "2026-12-28T00:00:00Z",
+      "summary": "ICXV abi=1 正式通用权重（128d/192h/3B/38a/8v，PreLnSiLU，FP16 509.8 KiB），完整支持 38 动作（含最终确认 / 工匠的神速技巧 / 奇迹之材）与 2.x–7.x 配方；craft-solver-bench 56 题主榜 SH-Det 50ms 98.1%（高难 96.1%）。",
+      "released_at": "2026-12-27T21:35:00Z",
       "abi_version": 1,
       "format": "icxv",
       "arch": {
@@ -41,8 +41,13 @@
         "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.icxv"
       },
       "benchmarks": {
-        "suite": "pending-m5-bench56",
-        "notes": "Model A（192/3B, PreLnSiLU, has_film=false, num_value_logits=8, FP16 522,032 B / 509.8 KiB, 257,518 params）正式 ICXV abi=1 候选权重；冻结 56 题外部基准（craft-solver-bench @ cfac7dd）一次性盲测成绩待 M5 盲测完成后如实回填。"
+        "suite": "craft-solver-bench@cfac7dd (56 recipes)",
+        "pure_latency_us": 6.11,
+        "puct_50ms_utility": 0.9764,
+        "puct_50ms_completion_pct": 99.9,
+        "puct_50ms_full_quality_pct": 97.6,
+        "puct_50ms_mean_steps": 27.34,
+        "notes": "基于 icexiv-craft @ e7549368 默认通用构建（未设 RUSTFLAGS，内置 pulp v0.22.3 运行时 SIMD 自动派发）在 Ryzen 9 9950X3D2 实测：单叶纯推理约 6.11 us，适配器 Pure RL 单步均值 30-34 us。craft-solver-bench @ cfac7dd 官方同种子 56 题主榜（dataset 校准球色，era_bis，max_steps=250）：SH-Det 50ms (1T) 全集 98.1% / 高难 19 题 96.1% / 宇宙 8 题 99.0% / 完工 100.0%；PUCT 20ms (4T) 全集 97.9% / 高难 95.3%；SH-Det 20ms (1T) 全集 97.8% / 高难 95.5%；PUCT 20ms (1T) 全集 97.6% / 高难 94.9% / 宇宙 99.5%；Pure RL (0ms) 全集 95.2% / 高难 91.6%。7.55 水道 200 局（dataset）：PUCT 20ms (1T) 100.0%（200/200），SH-Det 20ms / PUCT 20ms 4T / PUCT 50ms 4T 均 99.5%（199/200）。current_lv100 全集最高 99.6%（26 道匠神适用题全档 100.0% 满品，Pure RL 100% 首步触发匠神、均步 2.69）。单进程隔离 Peak RSS（VmHWM）5.30-10.84 MiB。"
       },
       "min_app_version": "0.2.0",
       "deprecated": false

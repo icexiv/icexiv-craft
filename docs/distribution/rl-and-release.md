@@ -124,21 +124,23 @@ cargo run --release -p icexiv-craft-rl --bin icexiv-craft-rl -- eval \
   --out-md artifacts/v1/dual_env_840_report.md
 ```
 
-#### 轨道 B：跨版本 OOD 外部基准（`craft-solver-bench @ 2c40880`，56 题 250 步，单线程）
+#### 轨道 B：跨版本 OOD 外部基准（`craft-solver-bench @ cfac7dd`，56 题 250 步，单线程）
 
-56 题覆盖 2.x–7.x（37 常规 × 30 局 + 19 高难 × 50 局，`max_steps = 250`，`sha256_domain_separated_v2`），除 7.55 水道外均为训练未见的跨版本配方，由 `craft-rl-v1` 配合当前推理搜索引擎在单线程下评测：
+56 题覆盖 2.x–7.x（37 常规 × 30 局 + 19 高难 × 50 局，`max_steps = 250` 零触顶，`sha256_domain_separated_v2`，对齐 `icexiv-craft @ 9d210fd`），除 7.55 水道外均为训练未见的跨版本配方，由 `craft-rl-v1` 配合推理搜索引擎在单线程下评测：
 
-| 求解器（单线程） | 全集达标 (56) | 完工率 (56) | 高难达标 (19) | 高难均步 | 社区球色全集（无 HMM） | 峰值 RSS |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Pure RL`（`craft-rl-v1` + Oracle） | 89.19% | 99.94% | 84.11% | 45.45 | 92.52% | 4.78 MiB |
-| `RL+SH-Det 20ms` | 95.01% | 99.93% | 89.16% | 48.21 | 96.39% | 8.85 MiB |
-| `RL+PUCT 20ms` | 95.18% | 99.96% | 91.05% | 44.08 | 96.49% | 10.89 MiB |
-| `RL+SH-Det 50ms` | 95.92% | 100.00% | 92.00% | 46.99 | 96.96% | 11.96 MiB |
+| 求解器（单线程） | 全集达标 (56) | 完工率 (56) | 高难达标 (19) | 宇宙探索 (8) | 均步 / 高难均步 | 局均 CPU | 社区球色全集（无 HMM） | 峰值 RSS |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Pure RL`（`craft-rl-v1` + Oracle） | 89.19% | 99.94% | 84.11% | 95.50% | 30.32 / 45.43 | 2.0 ms | 92.52% | 4.77 MiB |
+| `RL+SH-Det 20ms` | 95.08% | 100.00% | 89.89% | 98.25% | 30.12 / 47.65 | 413.1 ms | 96.07% | 8.68 MiB |
+| `RL+PUCT 20ms` | 95.23% | 99.93% | 90.84% | 98.75% | 28.70 / 44.04 | 379.0 ms | 96.39% | 9.14 MiB |
+| `RL+SH-Det 50ms` | 95.50% | 100.00% | 90.95% | 98.25% | 29.74 / 47.40 | 1052.6 ms | 96.73% | 11.25 MiB |
+
+- 与 `CraftZero 192`（高难 `92.74%` @ `3354.5 MiB`）配对比较：`RL+SH-Det 50ms` 高难差值 95% CI `[-1.16, +4.63]`，Holm `p = 0.92`（统计不可分辨），峰值内存低近 300 倍。
 
 ### 4.3 `CalibratedOrbModel::cn_live_755()` 校准溯源与复核
 
 - `crates/craft-sim/src/sim.rs` 中的 `CalibratedOrbModel::cn_live_755()` 是基于作者私有国服 7.55 制作日志（49 份 JSONL、1,140 条干净转移）做 Bayesian Dirichlet 收缩得到的经验参数，原始私有日志未随开源仓分发；其中 `Flag=1523` 的两回合 `Robust` HMM 属于经验建模假设。
-- 在 `craft-solver-bench @ 2c40880` 的 7.55 水道 200 局独立对照中，`RL+SH-Det 50ms` 在 `dataset` HMM 口径下达标率 `99.0%`、在 `community` 无 HMM 静态球表口径下达标率 `97.5%`；`RL+PUCT 20ms` 在 `dataset` HMM 口径下达标率 `98.0%`、在 `community` 无 HMM 口径下达标率 `99.0%`（两组完工率均为 `100.0%`），核心胜率与排序不依赖该假设。
+- 在 `craft-solver-bench @ cfac7dd` 的 7.55 水道 200 局独立对照（精确配对 McNemar）中，`dataset` 球色口径下 `RL+PUCT 20ms` 达标率 `98.5%`（vs CraftZero `94.5%`，`p = 0.0215`），`RL+SH-Det 50ms` 达标率 `98.0%`；`community` 无 HMM 静态球表口径下 `RL+SH-Det 50ms` 达标率 `99.0%`、`RL+PUCT 20ms` 达标率 `98.0%`（vs CraftZero `93.5%`，`p = 0.0010`；全组完工率 `100.0%`），核心胜率与排序不依赖该假设。
 - 仓库提供纯 Python 标准库脚本 `scripts/verify_orb_calibration.py`，可用于校验已公布常数的收缩代数关系或基于社区导出的去隐私 JSONL 日志重新拟合对比：
 
 ```sh

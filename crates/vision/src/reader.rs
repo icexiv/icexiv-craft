@@ -363,9 +363,8 @@ impl SynthesisFrameReader {
             DigitFontFamily::Geometric,
         )
         .and_then(|res| {
-            let max_slots = (res.pair.max / 10).clamp(1, 8);
-            let lit_blocks = count_lit_durability_blocks(frame, dur_blocks_rect, max_slots);
-            reconcile_durability_with_blocks(res, lit_blocks)
+            let block_dur = count_lit_durability_blocks(frame, dur_blocks_rect);
+            reconcile_durability_with_blocks(res, block_dur)
         })
         .filter(|(p, _)| p.max > 0 && p.max <= 120 && p.current <= p.max);
 
@@ -1306,84 +1305,148 @@ fn crop_and_read_fraction_with_family(
     read_fraction_with_family(&crop, mode, family)
 }
 
-/// 采样 `synthesis.uld` id=87..94 的最多 8 个固定等距耐久方块槽位，返回左侧连续亮格数 `0..=max_slots`。
-pub fn count_lit_durability_blocks(
-    frame: &RgbaImage,
-    bar_rect: PixelRect,
-    max_slots: u32,
-) -> Option<u32> {
+/// 采样 `synthesis.uld` id=87..94 的全部 8 个固定等距耐久方块槽位（左右 1/4 双点半格精度），
+/// 返回物理耐久估计值 `0, 5, 10, ..., 80`（满格 `+10`，左亮右暗半格 `+5` 并截止，左暗即截止）。
+///
+/// 采样水平半径按单格宽度动态缩放（`60%..200%` 全缩放下左半采样窗绝不越过 50% 中线、右半绝不擦到左半蓝块），
+/// 纵向取 `[30%, 70%]` 中段避开上下暗边框。
+pub fn count_lit_durability_blocks(frame: &RgbaImage, bar_rect: PixelRect) -> Option<u16> {
     let crop = crop_rect(frame, bar_rect)?;
     let (w, h) = crop.dimensions();
-    if w < 16 || h < 4 || max_slots == 0 {
+    if w < 16 || h < 4 {
         return None;
     }
-    let slots = max_slots.min(8);
-    let cy = ((h as f32) * 0.50).round().clamp(1.0, (h - 2) as f32) as i32;
-    let radius = ((h as i32) / 6).clamp(1, 3);
-    let mut lit = 0u32;
 
-    for i in 0..slots {
-        // 8 个 14×14 逻辑槽位于 105 逻辑宽度内，间距 13 逻辑像素（中心位于 7 + i * 13）
-        let cx = (((7.0 + i as f32 * 13.0) / 105.0) * w as f32).round() as i32;
-        if cx < radius || cx + radius >= w as i32 {
-            break;
+    let y0 = ((h as f32) * 0.30).floor().clamp(0.0, (h - 1) as f32) as u32;
+    let y1 = ((h as f32) * 0.70).ceil().clamp((y0 + 1) as f32, h as f32) as u32;
+    let slot_w = (w as f32) * (11.0 / 105.0);
+    let r_x = (slot_w * 0.14).round().clamp(1.0, 3.0) as i32;
+
+    let sample_half = |cx_logic: f32| -> Option<f32> {
+        let cx = ((cx_logic / 105.0) * w as f32).round() as i32;
+        if cx < 0 || cx >= w as i32 {
+            return None;
         }
+        let x0 = (cx - r_x).max(0) as u32;
+        let x1 = (cx + r_x).min(w as i32 - 1) as u32;
         let mut luma_sum = 0.0f32;
         let mut cnt = 0.0f32;
-        for dy in -radius..=radius {
-            let ny = (cy + dy).clamp(0, h as i32 - 1) as u32;
-            for dx in -radius..=radius {
-                let nx = (cx + dx).clamp(0, w as i32 - 1) as u32;
+        for ny in y0..y1 {
+            for nx in x0..=x1 {
                 let p = crop.get_pixel(nx, ny);
                 luma_sum += f32::from(p[0].max(p[1]).max(p[2]));
                 cnt += 1.0;
             }
         }
-        if cnt > 0.0 && (luma_sum / cnt) >= 135.0 {
-            lit += 1;
+        (cnt > 0.0).then_some(luma_sum / cnt)
+    };
+
+    let mut pairs = [(0.0f32, 0.0f32); 8];
+    let mut all_vals = [0.0f32; 16];
+    let mut sampled_slots = 0usize;
+    for i in 0..8usize {
+        let base = i as f32 * 13.0;
+        let Some(vl) = sample_half(4.0 + base) else {
+            break;
+        };
+        let Some(vr) = sample_half(10.0 + base) else {
+            break;
+        };
+        pairs[i] = (vl, vr);
+        all_vals[i * 2] = vl;
+        all_vals[i * 2 + 1] = vr;
+        sampled_slots += 1;
+    }
+    if sampled_slots == 0 {
+        return None;
+    }
+
+    // 结合暗空槽底噪（若有暗槽）与最低绝对亮度阈值，兼容亮蓝/亮黄/亮红方块与不同游戏主题亮度
+    let vals_slice = &mut all_vals[..sampled_slots * 2];
+    vals_slice.sort_by(f32::total_cmp);
+    let q_low = vals_slice[vals_slice.len().min(2).saturating_sub(1)];
+    let thr = if q_low < 110.0 {
+        (q_low + 42.0).max(130.0)
+    } else {
+        130.0
+    };
+
+    let mut dur = 0u16;
+    for &(vl, vr) in &pairs[..sampled_slots] {
+        let l_lit = vl >= thr;
+        let r_lit = vr >= thr;
+        if l_lit && r_lit {
+            dur = dur.saturating_add(10);
+        } else if l_lit {
+            dur = dur.saturating_add(5);
+            break;
         } else {
             break;
         }
     }
-    Some(lit)
+    Some(dur)
 }
 
-/// 使用耐久方块亮格数 `lit_blocks` 交叉校验耐久 OCR 读数与 DP 备选候选：
-/// - `lit_blocks > 0` 时严禁放行 `cur == 0` 假炸炉；
-/// - 若 OCR 读数与亮格区间 `[lit*10 - 9, lit*10]` 偏差超 5 点，优先择优匹配 DP 备选候选，否则拒收本帧耐久。
+/// 使用耐久方块半格物理耐久 `block_dur`（`0, 5, 10, ..., 80`）交叉校验耐久 OCR 读数与 DP 备选候选：
+/// - 第 1 步放行前强制要求 `max > 0 && max <= 120 && current <= max`（杜绝放行 `35/30` 跳过纠偏）；
+/// - `block_dur > 0` 时严禁放行 `cur == 0` 假炸炉；
+/// - 若主候选非法或与 `block_dur` 偏差 `>= 5`（如 `30/30` 但方块精确亮 `35`），优先从 DP 备选候选中择优最贴近 `block_dur` 的合法候选，否则拒收本帧耐久。
 pub fn reconcile_durability_with_blocks(
     res: FractionReadResult,
-    lit_blocks: Option<u32>,
+    block_dur: Option<u16>,
 ) -> Option<(ValuePair, f32)> {
-    let Some(lit) = lit_blocks.filter(|&b| b > 0) else {
-        return Some((res.pair, res.confidence));
+    // FF14 配方最大耐久均为 5 的倍数且在 [10, 120]（例如 25/35/40/55/60/70/80），绝不放行 `35/30`、`43/49` 等非法分母
+    let is_valid_pair =
+        |p: ValuePair| p.max >= 10 && p.max <= 120 && p.max.is_multiple_of(5) && p.current <= p.max;
+
+    let Some(bd_u16) = block_dur.filter(|&b| b > 0) else {
+        if is_valid_pair(res.pair) {
+            return Some((res.pair, res.confidence));
+        }
+        // 方块全暗（如真实 0/35 炸炉）或不可读时，若主候选非法则尝试合法备选
+        for alt in &res.alternatives {
+            if is_valid_pair(*alt) && (block_dur != Some(0) || alt.current == 0) {
+                return Some((*alt, (res.confidence * 0.90).clamp(0.50, 0.99)));
+            }
+        }
+        return None;
     };
-    let lo = lit.saturating_mul(10).saturating_sub(9);
-    let hi = lit.saturating_mul(10);
+    let bd = u32::from(bd_u16);
 
-    let in_strict_range = |cur: u32| cur >= lo && cur <= hi;
-    let in_tolerant_range =
-        |cur: u32| cur > 0 && cur.saturating_add(5) >= lo && cur <= hi.saturating_add(5);
+    let in_strict_range = |cur: u32| cur > 0 && cur.abs_diff(bd) <= 4;
+    let in_tolerant_range = |cur: u32| cur > 0 && cur.abs_diff(bd) <= 5;
 
-    // 1. 严禁放行 cur == 0 假炸炉，也拦截大偏差误读（如 30/60 误读成 9/60 但亮 3 格）
-    if res.pair.current > 0 && in_tolerant_range(res.pair.current) {
+    // 1. 主候选必须先满足合法上限与 current <= max，且与半格物理耐久严格吻合（差 <= 4）
+    if is_valid_pair(res.pair) && in_strict_range(res.pair.current) {
         return Some((res.pair, res.confidence));
     }
 
-    // 2. 从 DP 备选候选中查找与物理亮格严格吻合且 max 合法的候选
-    for alt in &res.alternatives {
-        if alt.max > 0 && alt.max <= 120 && alt.current <= alt.max && in_strict_range(alt.current) {
-            return Some((*alt, (res.confidence * 0.94).clamp(0.55, 0.99)));
-        }
-    }
-    for alt in &res.alternatives {
-        if alt.max > 0 && alt.max <= 120 && alt.current <= alt.max && in_tolerant_range(alt.current)
-        {
-            return Some((*alt, (res.confidence * 0.90).clamp(0.50, 0.99)));
-        }
+    // 2. 从 DP 备选候选中查找合法且与物理半格耐久严格吻合的最优候选（如 35/30 -> 35/35 或 0/60 -> 30/60）
+    let best_strict_alt = res
+        .alternatives
+        .iter()
+        .copied()
+        .filter(|&alt| is_valid_pair(alt) && in_strict_range(alt.current))
+        .min_by_key(|alt| alt.current.abs_diff(bd));
+    if let Some(alt) = best_strict_alt {
+        return Some((alt, (res.confidence * 0.94).clamp(0.55, 0.99)));
     }
 
-    // 3. 无匹配候选时拒收本帧耐久，宁缺毋滥杜绝假炸炉污染状态机
+    // 3. 宽容回退（差 == 5，兼容非 5 倍数耐久在边界处）：先主候选（须合法），再备选候选
+    if is_valid_pair(res.pair) && in_tolerant_range(res.pair.current) {
+        return Some((res.pair, res.confidence));
+    }
+    let best_tol_alt = res
+        .alternatives
+        .iter()
+        .copied()
+        .filter(|&alt| is_valid_pair(alt) && in_tolerant_range(alt.current))
+        .min_by_key(|alt| alt.current.abs_diff(bd));
+    if let Some(alt) = best_tol_alt {
+        return Some((alt, (res.confidence * 0.90).clamp(0.50, 0.99)));
+    }
+
+    // 4. 无匹配候选时拒收本帧耐久，宁缺毋滥杜绝假炸炉污染状态机
     None
 }
 

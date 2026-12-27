@@ -223,7 +223,7 @@ pub fn read_digit_string_with_bank(
         return None;
     }
 
-    let (strip, sw) = extract_canonical_strip(roi, mode)?;
+    let (strip, sw) = extract_canonical_strip(roi, mode, allow_slash)?;
     let (col_sq, sq_prefix) = precompute_strip_energy(&strip, sw);
 
     match family {
@@ -509,14 +509,18 @@ impl GrayMap {
     }
 }
 
-fn extract_continuous_signal(roi: &RgbaImage, mode: DigitReadMode) -> Option<GrayMap> {
+fn extract_continuous_signal(
+    roi: &RgbaImage,
+    mode: DigitReadMode,
+    allow_slash: bool,
+) -> Option<GrayMap> {
     match mode {
-        DigitReadMode::DarkPanel => extract_dark_panel_signal(roi),
+        DigitReadMode::DarkPanel => extract_dark_panel_signal(roi, allow_slash),
         DigitReadMode::HudOverlay => extract_hud_overlay_signal(roi),
     }
 }
 
-fn extract_dark_panel_signal(roi: &RgbaImage) -> Option<GrayMap> {
+fn extract_dark_panel_signal(roi: &RgbaImage, allow_slash: bool) -> Option<GrayMap> {
     let (w_u, h_u) = roi.dimensions();
     let w = w_u as usize;
     let h = h_u as usize;
@@ -554,6 +558,69 @@ fn extract_dark_panel_signal(roi: &RgbaImage) -> Option<GrayMap> {
     let peak = p99.max(p98);
     if peak < 30.0 {
         return None;
+    }
+
+    // 分数模式（如耐久左浅青/亮黄、右灰白）：在活动文本跨度中点做 `/` 左右温和局部峰值均衡
+    // （上限 1.25×，3px 过渡带），避免左侧高亮峰值在全局归一化中把右侧数字压暗发虚。
+    if allow_slash && w >= 24 {
+        let active_thr = peak * 0.25;
+        let mut tx0 = w;
+        let mut tx1 = 0usize;
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                if diffs[row + x] >= active_thr {
+                    tx0 = tx0.min(x);
+                    tx1 = tx1.max(x);
+                }
+            }
+        }
+        if tx1 > tx0 + 16 {
+            let split_x = (tx0 + tx1) / 2;
+            let margin = ((tx1 - tx0) / 16).max(2);
+            let mut left_vals = Vec::with_capacity(len / 2);
+            let mut right_vals = Vec::with_capacity(len / 2);
+            for y in 0..h {
+                let row = y * w;
+                for x in tx0..=tx1 {
+                    let v = diffs[row + x];
+                    if x + margin < split_x {
+                        left_vals.push(v);
+                    } else if x > split_x + margin {
+                        right_vals.push(v);
+                    }
+                }
+            }
+            if left_vals.len() >= 16 && right_vals.len() >= 16 {
+                let l_idx = (left_vals.len() * 98) / 100;
+                let r_idx = (right_vals.len() * 98) / 100;
+                let peak_l = *left_vals.select_nth_unstable_by(l_idx, f32::total_cmp).1;
+                let peak_r = *right_vals.select_nth_unstable_by(r_idx, f32::total_cmp).1;
+                if peak_l >= 30.0 && peak_r >= 30.0 {
+                    let gain_l = if peak_r > peak_l * 1.04 {
+                        (peak_r / peak_l).clamp(1.0, 1.25)
+                    } else {
+                        1.0
+                    };
+                    let gain_r = if peak_l > peak_r * 1.04 {
+                        (peak_l / peak_r).clamp(1.0, 1.25)
+                    } else {
+                        1.0
+                    };
+                    if gain_l > 1.0 || gain_r > 1.0 {
+                        let ramp = 2.0f32;
+                        for y in 0..h {
+                            let row = y * w;
+                            for x in 0..w {
+                                let t = ((x as f32 - split_x as f32) / ramp + 0.5).clamp(0.0, 1.0);
+                                let mult = gain_l * (1.0 - t) + gain_r * t;
+                                diffs[row + x] *= mult;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let floor = (peak * 0.12).min(15.0);
@@ -714,22 +781,32 @@ fn extract_hud_overlay_signal(roi: &RgbaImage) -> Option<GrayMap> {
     })
 }
 
-/// 定位主文本垂直带（先剔除宽 ROI 中的实心水平进度条残片，再按前景能量完整保留字形顶底横杠）
-fn find_text_band_y(g: &GrayMap) -> Option<(usize, usize)> {
+/// 定位主文本垂直带（先剔除宽 ROI 中的实心水平进度条残片，再按前景能量完整保留字形顶底横杠；
+/// 当 `allow_slash == true` 时，裁去上下超出数字本体的孤立 `/` 细尖端，避免把数字高度压扁 20%）
+fn find_text_band_y(g: &GrayMap, allow_slash: bool) -> Option<(usize, usize)> {
     let mut row_fg = vec![0.0f32; g.h];
     let mut row_edge = vec![0.0f32; g.h];
+    let mut row_runs = vec![0usize; g.h];
     let mut max_fg = 0.0f32;
 
     for y in 0..g.h {
         let mut fg = 0.0f32;
         let mut edge = 0.0f32;
         let mut filled = 0usize;
+        let mut runs = 0usize;
+        let mut in_run = false;
         let mut prev = 0.0f32;
         for x in 0..g.w {
             let v = g.get(x, y);
             if v >= 0.22 {
                 fg += v;
                 filled += 1;
+                if !in_run {
+                    runs += 1;
+                    in_run = true;
+                }
+            } else {
+                in_run = false;
             }
             if x > 0 {
                 edge += (v - prev).abs();
@@ -742,6 +819,7 @@ fn find_text_band_y(g: &GrayMap) -> Option<(usize, usize)> {
         if !is_solid_bar_row {
             row_fg[y] = fg;
             row_edge[y] = edge;
+            row_runs[y] = runs;
             if fg > max_fg {
                 max_fg = fg;
             }
@@ -785,12 +863,27 @@ fn find_text_band_y(g: &GrayMap) -> Option<(usize, usize)> {
     while y1 + 1 < g.h && row_fg[y1 + 1] >= max_fg * 0.07 {
         y1 += 1;
     }
+    // 分数串（如 `40 / 40`、`35 / 35`）中的斜杠 `/` 在原生 FFXIV 字形里比数字上下各高出 10–15%。
+    // 仅含斜杠尖端的顶/底行只有 1 条极窄前景段且能量极低；裁去这些孤立尖端行可让数字本体 100% 占满 CANON_H。
+    if allow_slash && y1 >= y0 + 8 {
+        let slash_tip_max_fg = max_fg * 0.24;
+        while y1 >= y0 + 8 && row_runs[y0] <= 1 && row_fg[y0] < slash_tip_max_fg {
+            y0 += 1;
+        }
+        while y1 >= y0 + 8 && row_runs[y1] <= 1 && row_fg[y1] < slash_tip_max_fg {
+            y1 -= 1;
+        }
+    }
     Some((y0, y1))
 }
 
-fn extract_canonical_strip(roi: &RgbaImage, mode: DigitReadMode) -> Option<(Vec<f32>, usize)> {
-    let g = extract_continuous_signal(roi, mode)?;
-    let (y0, y1) = find_text_band_y(&g)?;
+fn extract_canonical_strip(
+    roi: &RgbaImage,
+    mode: DigitReadMode,
+    allow_slash: bool,
+) -> Option<(Vec<f32>, usize)> {
+    let g = extract_continuous_signal(roi, mode, allow_slash)?;
+    let (y0, y1) = find_text_band_y(&g, allow_slash)?;
     let band_h = y1 - y0 + 1;
 
     let mut min_x = g.w;
@@ -1256,7 +1349,7 @@ pub fn binarize_roi(roi: &RgbaImage, mode: DigitReadMode) -> Option<Vec<u8>> {
 
     match mode {
         DigitReadMode::DarkPanel => {
-            let sig = extract_dark_panel_signal(roi)?;
+            let sig = extract_dark_panel_signal(roi, false)?;
             let mut mask = vec![0u8; len];
             let mut fg = 0usize;
             for (i, &v) in sig.data.iter().enumerate() {

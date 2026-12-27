@@ -149,36 +149,35 @@ impl<'a> AddonGeometryProjector<'a> {
 
     /// 按 FF14 客户端实际分辨率门槛折算生效的高分辨率 UI 缩放倍率（`UiHighScale`）。
     ///
-    /// FF14 实机引擎在窗口分辨率低于对应门槛时会自动回退 `UiHighScale`（不会强行按 `FFXIV.cfg` 的
-    /// 配置值放大导致 UI 撑爆窄屏/分屏窗口）：
-    /// - `300%` (`3.0`): 需 `frame_w >= 3840 && frame_h >= 2160`，否则回退下一档；
-    /// - `200%` (`2.0`): 需 `frame_w >= 2790 && frame_h >= 1570`，否则回退下一档；
-    /// - `150%` (`1.5`): 需 `frame_w >= 1750 && frame_h >= 984`，否则回退至 `100%` (`1.0`)。
+    /// FF14 实机引擎在窗口分辨率低于对应门槛时会自动回退 `UiHighScale`（官方系统设置标注值，均为 1152×648 的精确倍率）：
+    /// - `300%` (4K, `3.0`): 需 `frame_w >= 3456 && frame_h >= 1944`，否则回退下一档；
+    /// - `200%` (WQHD, `2.0`): 需 `frame_w >= 2304 && frame_h >= 1296`，否则回退下一档；
+    /// - `150%` (FullHD, `1.5`): 需 `frame_w >= 1728 && frame_h >= 972`，否则回退至 `100%` (`1.0`)。
     pub fn effective_ui_high_scale_for_frame(configured: f32, frame_size: (u32, u32)) -> f32 {
         let (fw, fh) = frame_size;
         if configured >= 2.9 {
-            if fw >= 3840 && fh >= 2160 {
+            if fw >= 3456 && fh >= 1944 {
                 return 3.0;
             }
-            if fw >= 2790 && fh >= 1570 {
+            if fw >= 2304 && fh >= 1296 {
                 return 2.0;
             }
-            if fw >= 1750 && fh >= 984 {
+            if fw >= 1728 && fh >= 972 {
                 return 1.5;
             }
             return 1.0;
         }
         if configured >= 1.9 {
-            if fw >= 2790 && fh >= 1570 {
+            if fw >= 2304 && fh >= 1296 {
                 return 2.0;
             }
-            if fw >= 1750 && fh >= 984 {
+            if fw >= 1728 && fh >= 972 {
                 return 1.5;
             }
             return 1.0;
         }
         if configured >= 1.4 {
-            if fw >= 1750 && fh >= 984 {
+            if fw >= 1728 && fh >= 972 {
                 return 1.5;
             }
             return 1.0;
@@ -367,21 +366,21 @@ mod tests {
 
     #[test]
     fn ui_high_scale_respects_ffxiv_resolution_thresholds() {
-        // 150% 门槛：1750 × 984；分屏窄窗 1671×1319 必须回退 1.0
+        // 150% (FullHD) 门槛：1728 × 972；分屏窄窗 1671×1319 必须回退 1.0
         assert_eq!(
             AddonGeometryProjector::effective_ui_high_scale_for_frame(1.5, (1671, 1319)),
             1.0
         );
         assert_eq!(
-            AddonGeometryProjector::effective_ui_high_scale_for_frame(1.5, (1749, 1319)),
+            AddonGeometryProjector::effective_ui_high_scale_for_frame(1.5, (1727, 1319)),
             1.0
         );
         assert_eq!(
-            AddonGeometryProjector::effective_ui_high_scale_for_frame(1.5, (1920, 983)),
+            AddonGeometryProjector::effective_ui_high_scale_for_frame(1.5, (1920, 971)),
             1.0
         );
         assert_eq!(
-            AddonGeometryProjector::effective_ui_high_scale_for_frame(1.5, (1750, 984)),
+            AddonGeometryProjector::effective_ui_high_scale_for_frame(1.5, (1728, 972)),
             1.5
         );
         assert_eq!(
@@ -389,13 +388,17 @@ mod tests {
             1.5
         );
 
-        // 200% 门槛：2790 × 1570，不足时逐级回退 1.5 -> 1.0
+        // 200% (WQHD) 门槛：2304 × 1296，不足时逐级回退 1.5 -> 1.0
         assert_eq!(
-            AddonGeometryProjector::effective_ui_high_scale_for_frame(2.0, (2790, 1570)),
+            AddonGeometryProjector::effective_ui_high_scale_for_frame(2.0, (2304, 1296)),
             2.0
         );
         assert_eq!(
-            AddonGeometryProjector::effective_ui_high_scale_for_frame(2.0, (2560, 1440)),
+            AddonGeometryProjector::effective_ui_high_scale_for_frame(2.0, (3365, 1318)),
+            2.0
+        );
+        assert_eq!(
+            AddonGeometryProjector::effective_ui_high_scale_for_frame(2.0, (2303, 1296)),
             1.5
         );
         assert_eq!(
@@ -403,13 +406,13 @@ mod tests {
             1.0
         );
 
-        // 300% 门槛：3840 × 2160
+        // 300% (4K) 门槛：3456 × 1944
         assert_eq!(
-            AddonGeometryProjector::effective_ui_high_scale_for_frame(3.0, (3840, 2160)),
+            AddonGeometryProjector::effective_ui_high_scale_for_frame(3.0, (3456, 1944)),
             3.0
         );
         assert_eq!(
-            AddonGeometryProjector::effective_ui_high_scale_for_frame(3.0, (2790, 1570)),
+            AddonGeometryProjector::effective_ui_high_scale_for_frame(3.0, (2560, 1440)),
             2.0
         );
     }

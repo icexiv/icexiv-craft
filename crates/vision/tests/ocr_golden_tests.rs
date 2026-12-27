@@ -329,10 +329,10 @@ fn touching_yellow_durability_30_of_60_and_block_cross_validation() {
         }
     }
     let rect = PixelRect::new(0.0, 0.0, 210.0, 28.0);
-    let lit = count_lit_durability_blocks(&bar, rect, 6);
-    assert_eq!(lit, Some(3));
+    let lit = count_lit_durability_blocks(&bar, rect);
+    assert_eq!(lit, Some(30));
 
-    // Fake-break 0/60 with 3 lit blocks MUST be forbidden; DP alternative 30/60 rescues it
+    // Fake-break 0/60 with 30 lit durability MUST be forbidden; DP alternative 30/60 rescues it
     let fake_break_with_alt = FractionReadResult {
         pair: ValuePair::new(0, 60),
         confidence: 0.78,
@@ -461,4 +461,296 @@ fn thousand_commas_and_mmss_countdown_compatibility() {
         read_mmss(&mmss_invalid, DigitReadMode::DarkPanel).is_none(),
         "04:75 must be rejected by read_mmss"
     );
+}
+
+/// Render a two-tone dark-panel fraction (`left_rgb` before `/`, `right_rgb` on `/` and right),
+/// mirroring FF14's brighter cyan/yellow current durability paired with dimmer gray-white max durability.
+fn render_two_tone_dark_panel_fraction(
+    bank: &FamilyBank,
+    text: &str,
+    scale_pct: u32,
+    left_rgb: [u8; 3],
+    right_rgb: [u8; 3],
+    spacing_px: i32,
+) -> RgbaImage {
+    let scale = scale_pct as f32 / 100.0;
+    let glyph_h = (16.0 * scale).round().max(8.0) as usize;
+    let pad_x = (10.0 * scale).round().max(4.0) as usize;
+    let pad_y = (7.0 * scale).round().max(3.0) as usize;
+
+    let mut rendered: Vec<(char, usize, Vec<f32>)> = Vec::new();
+    let mut total_w = 0i32;
+    for (idx, ch) in text.chars().enumerate() {
+        let g = find_glyph(bank, ch);
+        let tw = ((g.w as f32 / CANON_H as f32) * glyph_h as f32)
+            .round()
+            .max(2.0) as usize;
+        let bmp = resample_bilinear(&g.raw, g.w, CANON_H, tw, glyph_h);
+        if idx > 0 {
+            total_w += spacing_px;
+        }
+        total_w += tw as i32;
+        rendered.push((ch, tw, bmp));
+    }
+
+    let img_w = (total_w.max(8) as usize) + pad_x * 2;
+    let img_h = glyph_h + pad_y * 2;
+    let mut img = RgbaImage::new(img_w as u32, img_h as u32);
+    for y in 0..img_h {
+        let bg = (46.0 + (y as f32 / img_h.max(1) as f32) * 6.0) as u8;
+        for x in 0..img_w {
+            img.put_pixel(x as u32, y as u32, Rgba([bg, bg, bg + 3, 255]));
+        }
+    }
+
+    let mut cursor = pad_x as i32;
+    let mut seen_slash = false;
+    for (idx, (ch, tw, bmp)) in rendered.iter().enumerate() {
+        if *ch == '/' {
+            seen_slash = true;
+        }
+        let fg_rgb = if seen_slash { right_rgb } else { left_rgb };
+        if idx > 0 {
+            cursor += spacing_px;
+        }
+        for gy in 0..glyph_h {
+            for gx in 0..*tw {
+                let a = bmp[gy * tw + gx].clamp(0.0, 1.0);
+                if a < 0.02 {
+                    continue;
+                }
+                let px = cursor + gx as i32;
+                let py = pad_y as i32 + gy as i32;
+                if px >= 0 && px < img_w as i32 && py >= 0 && py < img_h as i32 {
+                    let bg = img.get_pixel(px as u32, py as u32);
+                    let blend = |f: u8, b: u8| -> u8 {
+                        (f32::from(f) * a + f32::from(b) * (1.0 - a)).round() as u8
+                    };
+                    img.put_pixel(
+                        px as u32,
+                        py as u32,
+                        Rgba([
+                            blend(fg_rgb[0], bg[0]),
+                            blend(fg_rgb[1], bg[1]),
+                            blend(fg_rgb[2], bg[2]),
+                            255,
+                        ]),
+                    );
+                }
+            }
+        }
+        cursor += *tw as i32;
+    }
+    img
+}
+
+/// Synthesize an 8-slot FF14 durability bar at arbitrary UI scale with half-block precision
+/// (`lit_dur` in `0, 5, 10, ..., 80`; `max_dur` in `0..=80`).
+fn render_half_precision_durability_bar(
+    scale_pct: u32,
+    lit_dur: u16,
+    max_dur: u16,
+    lit_color: Rgba<u8>,
+) -> RgbaImage {
+    let scale = scale_pct as f32 / 100.0;
+    let w = (105.0 * scale).round().max(42.0) as u32;
+    let h = (16.0 * scale).round().max(8.0) as u32;
+    let mut bar = RgbaImage::from_pixel(w, h, Rgba([38, 38, 42, 255]));
+    let empty_slot = Rgba([58, 56, 62, 255]);
+    let y0 = ((h as f32) * 0.18).round() as u32;
+    let y1 = ((h as f32) * 0.82).round().max((y0 + 2) as f32) as u32;
+
+    for slot in 0..8u16 {
+        let slot_left = ((1.5 + f32::from(slot) * 13.0) / 105.0 * w as f32).round() as u32;
+        let slot_right = ((12.5 + f32::from(slot) * 13.0) / 105.0 * w as f32)
+            .round()
+            .min((w - 1) as f32) as u32;
+        if slot_right <= slot_left {
+            continue;
+        }
+        let slot_mid = (slot_left + slot_right) / 2;
+        let slot_start_dur = slot * 10;
+        let has_slot = slot_start_dur < max_dur;
+        if !has_slot {
+            continue;
+        }
+        let full_lit = lit_dur >= slot_start_dur + 10;
+        let half_lit = !full_lit && lit_dur >= slot_start_dur + 5;
+
+        for y in y0..y1.min(h) {
+            for x in slot_left..=slot_right.min(w - 1) {
+                let color = if full_lit || (half_lit && x <= slot_mid) {
+                    lit_color
+                } else {
+                    empty_slot
+                };
+                bar.put_pixel(x, y, color);
+            }
+        }
+    }
+    bar
+}
+
+#[test]
+fn multiscale_60_to_200_non_multiple_of_10_durability_fractions_and_two_tone_asymmetry() {
+    let bank = offline_font_bank();
+    let scales = [60u32, 80, 90, 100, 110, 120, 140, 150, 160, 180, 200];
+    let cases: &[(&str, ValuePair, [u8; 3], [u8; 3])] = &[
+        // Full 35/35, 25/25, 55/55 with realistic cyan-left / dimmer gray-white-right asymmetry (~13% dimmer)
+        (
+            "35/35",
+            ValuePair::new(35, 35),
+            [192, 249, 238],
+            [205, 212, 210],
+        ),
+        (
+            "25/25",
+            ValuePair::new(25, 25),
+            [192, 249, 238],
+            [205, 212, 210],
+        ),
+        (
+            "55/55",
+            ValuePair::new(55, 55),
+            [192, 249, 238],
+            [205, 212, 210],
+        ),
+        // Mid/low durability yellow-left / dimmer gray-white-right
+        (
+            "30/60",
+            ValuePair::new(30, 60),
+            [250, 224, 96],
+            [205, 210, 208],
+        ),
+        (
+            "35/60",
+            ValuePair::new(35, 60),
+            [250, 224, 96],
+            [205, 210, 208],
+        ),
+        // Zero durability break state on 35-durability recipe
+        (
+            "0/35",
+            ValuePair::new(0, 35),
+            [248, 120, 112],
+            [205, 210, 208],
+        ),
+    ];
+
+    for &(text, expected, left_rgb, right_rgb) in cases {
+        for &scale in &scales {
+            let spacing = ((1.2 * scale as f32) / 100.0).round() as i32;
+            let img = render_two_tone_dark_panel_fraction(
+                &bank.geometric,
+                text,
+                scale,
+                left_rgb,
+                right_rgb,
+                spacing,
+            );
+            let read = read_fraction_with_bank(
+                &img,
+                DigitReadMode::DarkPanel,
+                DigitFontFamily::Geometric,
+                bank,
+            )
+            .unwrap_or_else(|| panic!("two-tone durability '{text}' failed at {scale}%"));
+            assert_eq!(
+                read.pair, expected,
+                "two-tone durability '{text}' mismatch at {scale}% (got {:?}, alts={:?})",
+                read.pair, read.alternatives
+            );
+
+            // Also verify downsampling from 150% reference crop down to 60%..150%
+            if scale == 150 {
+                for &down_pct in &[60u32, 80, 100, 120, 140, 150] {
+                    let dw = ((img.width() as f32) * (down_pct as f32 / 150.0))
+                        .round()
+                        .max(16.0) as u32;
+                    let dh = ((img.height() as f32) * (down_pct as f32 / 150.0))
+                        .round()
+                        .max(8.0) as u32;
+                    let down = image::imageops::resize(
+                        &img,
+                        dw,
+                        dh,
+                        image::imageops::FilterType::CatmullRom,
+                    );
+                    let down_read = read_fraction_with_bank(
+                        &down,
+                        DigitReadMode::DarkPanel,
+                        DigitFontFamily::Geometric,
+                        bank,
+                    )
+                    .unwrap_or_else(|| {
+                        panic!("downsampled 150%->{down_pct}% '{text}' failed to decode")
+                    });
+                    assert_eq!(
+                        down_read.pair, expected,
+                        "downsampled 150%->{down_pct}% '{text}' mismatch (got {:?})",
+                        down_read.pair
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multiscale_60_to_200_half_block_durability_bar_and_reconciliation() {
+    let scales = [60u32, 80, 90, 100, 110, 120, 140, 150, 160, 180, 200];
+    let blue = Rgba([120, 224, 246, 255]);
+    let gold = Rgba([242, 204, 88, 255]);
+
+    for &scale in &scales {
+        for &(lit_dur, max_dur, color) in &[
+            (35u16, 35u16, blue),
+            (25, 25, blue),
+            (55, 55, blue),
+            (35, 60, gold),
+            (30, 60, gold),
+            (80, 80, blue),
+            (0, 35, blue),
+        ] {
+            let bar = render_half_precision_durability_bar(scale, lit_dur, max_dur, color);
+            let rect = PixelRect::new(0.0, 0.0, bar.width() as f32, bar.height() as f32);
+            let measured = count_lit_durability_blocks(&bar, rect);
+            assert_eq!(
+                measured,
+                Some(lit_dur),
+                "half-block durability bar mismatch at {scale}% for {lit_dur}/{max_dur}"
+            );
+        }
+    }
+
+    // Bug-792 exact regression: primary 35/30 (invalid: current > max) MUST NOT pass Step 1,
+    // and MUST be rescued to 35/35 from DP alternatives when block bar reads 35.
+    let invalid_35_of_30 = FractionReadResult {
+        pair: ValuePair::new(35, 30),
+        confidence: 0.80,
+        alternatives: vec![ValuePair::new(35, 35), ValuePair::new(30, 30)],
+    };
+    let rescued = reconcile_durability_with_blocks(invalid_35_of_30, Some(35))
+        .expect("35/30 with alt 35/35 and block_dur=35 must be rescued to 35/35");
+    assert_eq!(rescued.0, ValuePair::new(35, 35));
+
+    // When primary is valid 30/35 but block bar clearly shows 35 lit, rescue 35/35 from alternatives
+    let off_by_five = FractionReadResult {
+        pair: ValuePair::new(30, 35),
+        confidence: 0.78,
+        alternatives: vec![ValuePair::new(35, 35)],
+    };
+    let rescued_35 = reconcile_durability_with_blocks(off_by_five, Some(35))
+        .expect("30/35 with alt 35/35 and block_dur=35 must prefer 35/35");
+    assert_eq!(rescued_35.0, ValuePair::new(35, 35));
+
+    // Genuine 0/35 break state with 0 lit durability MUST pass cleanly
+    let real_break_35 = FractionReadResult {
+        pair: ValuePair::new(0, 35),
+        confidence: 0.85,
+        alternatives: vec![],
+    };
+    let passed = reconcile_durability_with_blocks(real_break_35, Some(0))
+        .expect("real 0/35 break with block_dur=0 must pass");
+    assert_eq!(passed.0, ValuePair::new(0, 35));
 }

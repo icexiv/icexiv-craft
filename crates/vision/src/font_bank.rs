@@ -619,7 +619,7 @@ fn extract_native_family_bank(
             if ch.is_ascii_digit() {
                 for y in 0..gh {
                     for x in 0..gw {
-                        if buf[y * gw + x] >= 48 {
+                        if buf[y * gw + x] >= 96 {
                             global_min_y = global_min_y.min(y);
                             global_max_y = global_max_y.max(y);
                         }
@@ -657,13 +657,28 @@ fn extract_native_family_bank(
         };
 
         let ch_h = sy1 - sy0 + 1;
+        let x_thr = if ch == '/' && slash_override.is_some() {
+            48u8
+        } else {
+            96u8
+        };
         let mut min_x = gw;
         let mut max_x = 0usize;
         for y in sy0..=sy1 {
             for x in 0..gw {
-                if buf[y * gw + x] >= 48 {
+                if buf[y * gw + x] >= x_thr {
                     min_x = min_x.min(x);
                     max_x = max_x.max(x);
+                }
+            }
+        }
+        if min_x > max_x {
+            for y in sy0..=sy1 {
+                for x in 0..gw {
+                    if buf[y * gw + x] >= 48 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                    }
                 }
             }
         }
@@ -1133,17 +1148,17 @@ fn build_offline_condensed_bank() -> FamilyBank {
                     bh,
                     cx,
                     t + ry_top,
-                    rx,
+                    rx * 0.92,
                     ry_top,
                     PI,
                     2.0 * PI,
                     r,
                 );
-                draw_seg(&mut buf, bw, bh, l, t + ry_top, l, m - 2.6, r);
-                draw_seg(&mut buf, bw, bh, ri, t + ry_top, ri, m - 2.6, r);
-                draw_seg(&mut buf, bw, bh, l + 1.5, m, ri - 1.5, m, r);
-                draw_seg(&mut buf, bw, bh, l, m + 2.6, l, b - ry_bot, r);
-                draw_seg(&mut buf, bw, bh, ri, m + 2.6, ri, b - ry_bot, r);
+                draw_seg(&mut buf, bw, bh, l + 0.8, t + ry_top, l + 1.4, m - 2.0, r);
+                draw_seg(&mut buf, bw, bh, ri - 0.8, t + ry_top, ri - 1.4, m - 2.0, r);
+                draw_seg(&mut buf, bw, bh, l + 1.4, m, ri - 1.4, m, r * 1.20);
+                draw_seg(&mut buf, bw, bh, l + 1.4, m + 2.0, l, b - ry_bot, r);
+                draw_seg(&mut buf, bw, bh, ri - 1.4, m + 2.0, ri, b - ry_bot, r);
                 draw_arc(&mut buf, bw, bh, cx, b - ry_bot, rx, ry_bot, 0.0, PI, r);
             }
             '9' => {
@@ -1191,7 +1206,7 @@ fn build_offline_condensed_bank() -> FamilyBank {
     FamilyBank::build(out)
 }
 
-/// 精调的离线宽方几何字族（对齐 `Meidinger` 宽体几何比例与斜体 HUD 变体，零游戏资产）
+/// 精调的离线宽方几何字族（对齐 `Meidinger` 实测 `1.23` 宽体几何比例与斜体 HUD 变体，零游戏资产）
 fn build_offline_geometric_banks() -> (FamilyBank, FamilyBank) {
     let bh = 36usize;
     let mut upright = Vec::new();
@@ -1199,18 +1214,18 @@ fn build_offline_geometric_banks() -> (FamilyBank, FamilyBank) {
 
     for ch in DIGIT_SYMBOLS {
         let (w_norm, bw, r) = match ch {
-            '1' => (0.68, 24usize, 2.25f32),
-            '/' => (0.44, 16usize, 1.90f32),
-            _ => (1.14, 40usize, 2.25f32),
+            '1' => (0.68, 24usize, 2.35f32),
+            '/' => (0.44, 16usize, 2.00f32),
+            _ => (1.23, 44usize, 2.50f32),
         };
         let mut buf = vec![0.0f32; bw * bh];
         let l = r + 1.0;
         let ri = bw as f32 - r - 1.0;
         let t = r + 1.0;
         let b = bh as f32 - r - 1.0;
-        let m = bh as f32 * 0.49;
+        let m = bh as f32 * 0.48;
         let cx = bw as f32 * 0.50;
-        let c = 3.2f32;
+        let c = 5.0f32;
 
         match ch {
             '0' => {
@@ -1229,54 +1244,90 @@ fn build_offline_geometric_banks() -> (FamilyBank, FamilyBank) {
             }
             '2' => {
                 draw_seg(&mut buf, bw, bh, l + c, t, ri - c, t, r);
-                draw_seg(&mut buf, bw, bh, ri, t + c, ri, m - c, r);
+                draw_seg(&mut buf, bw, bh, l, t + c * 0.8, l + c, t, r);
+                draw_seg(&mut buf, bw, bh, ri - c, t, ri, t + c, r);
+                draw_seg(&mut buf, bw, bh, ri, t + c, ri, m - c * 0.7, r);
                 draw_seg(&mut buf, bw, bh, ri - c, m, l + c, m + 2.5, r);
-                draw_seg(&mut buf, bw, bh, l, m + 4.5, l, b, r);
+                draw_seg(&mut buf, bw, bh, l, m + 5.0, l, b, r);
                 draw_seg(&mut buf, bw, bh, l, b, ri, b, r);
             }
             '3' => {
                 draw_seg(&mut buf, bw, bh, l + c, t, ri - c, t, r);
-                draw_seg(&mut buf, bw, bh, ri, t + c, ri, m - c, r);
-                draw_seg(&mut buf, bw, bh, cx - 2.0, m, ri - c, m, r);
-                draw_seg(&mut buf, bw, bh, ri, m + c, ri, b - c, r);
+                draw_seg(&mut buf, bw, bh, l, t + c * 0.75, l + c, t, r);
+                draw_seg(&mut buf, bw, bh, ri - c, t, ri, t + c, r);
+                draw_seg(&mut buf, bw, bh, ri, t + c, ri, m - c * 0.7, r);
+                draw_seg(&mut buf, bw, bh, cx - 3.0, m, ri - c * 0.7, m, r);
+                draw_seg(&mut buf, bw, bh, ri, m + c * 0.7, ri, b - c, r);
+                draw_seg(&mut buf, bw, bh, ri, b - c, ri - c, b, r);
                 draw_seg(&mut buf, bw, bh, l + c, b, ri - c, b, r);
+                draw_seg(&mut buf, bw, bh, l, b - c * 0.75, l + c, b, r);
             }
             '4' => {
-                let vx = ri - 7.0;
-                draw_seg(&mut buf, bw, bh, vx, t, l, m + 5.0, r);
-                draw_seg(&mut buf, bw, bh, l, m + 5.0, ri, m + 5.0, r);
+                // Match native Meidinger '4': right-aligned vertical stem + low crossbar (~69% H)
+                let vx = ri - 4.2;
+                let bar_y = bh as f32 * 0.69;
+                draw_seg(&mut buf, bw, bh, vx, t, l + 0.5, bar_y, r);
+                draw_seg(&mut buf, bw, bh, l + 0.5, bar_y, ri, bar_y, r);
                 draw_seg(&mut buf, bw, bh, vx, t, vx, b, r);
             }
             '5' => {
-                draw_seg(&mut buf, bw, bh, l, t, ri, t, r);
-                draw_seg(&mut buf, bw, bh, l, t, l, m, r);
-                draw_seg(&mut buf, bw, bh, l, m, ri - c, m, r);
-                draw_seg(&mut buf, bw, bh, ri, m + c, ri, b - c, r);
+                let m5 = bh as f32 * 0.42;
+                draw_seg(&mut buf, bw, bh, l + 0.5, t, ri - 0.5, t, r);
+                draw_seg(&mut buf, bw, bh, l + 0.8, t, l + 0.8, m5, r);
+                draw_seg(&mut buf, bw, bh, l + 0.8, m5, ri - c, m5, r);
+                draw_seg(&mut buf, bw, bh, ri - c, m5, ri, m5 + c, r);
+                draw_seg(&mut buf, bw, bh, ri, m5 + c, ri, b - c, r);
+                draw_seg(&mut buf, bw, bh, ri, b - c, ri - c, b, r);
                 draw_seg(&mut buf, bw, bh, l + c, b, ri - c, b, r);
+                draw_seg(&mut buf, bw, bh, l + 0.5, b - c * 0.55, l + c, b, r);
             }
             '6' => {
+                let m6 = bh as f32 * 0.48;
                 draw_seg(&mut buf, bw, bh, l + c, t, ri - c, t, r);
+                draw_seg(&mut buf, bw, bh, l, t + c, l + c, t, r);
+                draw_seg(&mut buf, bw, bh, ri - c, t, ri, t + c * 0.65, r);
                 draw_seg(&mut buf, bw, bh, l, t + c, l, b - c, r);
-                draw_seg(&mut buf, bw, bh, l, m, ri - c, m, r);
-                draw_seg(&mut buf, bw, bh, ri, m + c, ri, b - c, r);
+                draw_seg(&mut buf, bw, bh, l, b - c, l + c, b, r);
                 draw_seg(&mut buf, bw, bh, l + c, b, ri - c, b, r);
+                draw_seg(&mut buf, bw, bh, ri - c, b, ri, b - c, r);
+                draw_seg(&mut buf, bw, bh, ri, m6 + c, ri, b - c, r);
+                draw_seg(&mut buf, bw, bh, ri - c, m6, ri, m6 + c, r);
+                draw_seg(&mut buf, bw, bh, l, m6, ri - c, m6, r);
             }
             '7' => {
                 draw_seg(&mut buf, bw, bh, l, t, ri, t, r);
-                draw_seg(&mut buf, bw, bh, ri, t, cx - 2.0, b, r);
+                draw_seg(&mut buf, bw, bh, ri, t, cx - 2.5, b, r);
             }
             '8' => {
-                draw_seg(&mut buf, bw, bh, l + c, t, ri - c, t, r);
-                draw_seg(&mut buf, bw, bh, l + c, m, ri - c, m, r);
+                // Match native Meidinger '8': slightly narrower upper bowl, pinched waist,
+                // and pronounced center crossbar to separate cleanly from hollow '0'.
+                let l_top = l + 1.4;
+                let r_top = ri - 1.4;
+                let pinch = 3.2f32;
+                draw_seg(&mut buf, bw, bh, l_top + c, t, r_top - c, t, r);
+                draw_seg(&mut buf, bw, bh, l_top, t + c, l_top + c, t, r);
+                draw_seg(&mut buf, bw, bh, r_top - c, t, r_top, t + c, r);
+                draw_seg(&mut buf, bw, bh, l_top, t + c, l_top, m - c * 0.7, r);
+                draw_seg(&mut buf, bw, bh, r_top, t + c, r_top, m - c * 0.7, r);
+                draw_seg(&mut buf, bw, bh, l_top, m - c * 0.7, l + pinch, m, r);
+                draw_seg(&mut buf, bw, bh, r_top, m - c * 0.7, ri - pinch, m, r);
+                draw_seg(&mut buf, bw, bh, l + pinch, m, ri - pinch, m, r * 1.12);
+                draw_seg(&mut buf, bw, bh, l + pinch, m, l, m + c * 0.75, r);
+                draw_seg(&mut buf, bw, bh, ri - pinch, m, ri, m + c * 0.75, r);
+                draw_seg(&mut buf, bw, bh, l, m + c * 0.75, l, b - c, r);
+                draw_seg(&mut buf, bw, bh, ri, m + c * 0.75, ri, b - c, r);
+                draw_seg(&mut buf, bw, bh, l, b - c, l + c, b, r);
+                draw_seg(&mut buf, bw, bh, ri - c, b, ri, b - c, r);
                 draw_seg(&mut buf, bw, bh, l + c, b, ri - c, b, r);
-                draw_seg(&mut buf, bw, bh, l, t + c, l, b - c, r);
-                draw_seg(&mut buf, bw, bh, ri, t + c, ri, b - c, r);
             }
             '9' => {
                 draw_seg(&mut buf, bw, bh, l + c, t, ri - c, t, r);
-                draw_seg(&mut buf, bw, bh, l, t + c, l, m - c, r);
+                draw_seg(&mut buf, bw, bh, l, t + c, l + c, t, r);
+                draw_seg(&mut buf, bw, bh, ri - c, t, ri, t + c, r);
+                draw_seg(&mut buf, bw, bh, l, t + c, l, m - c * 0.7, r);
                 draw_seg(&mut buf, bw, bh, l + c, m, ri, m, r);
                 draw_seg(&mut buf, bw, bh, ri, t + c, ri, b - c, r);
+                draw_seg(&mut buf, bw, bh, ri, b - c, ri - c, b, r);
                 draw_seg(&mut buf, bw, bh, l + c, b, ri - c, b, r);
             }
             '/' => {

@@ -6,7 +6,7 @@ use craft_session::{
 };
 use craft_sim::{
     CraftCondition, CrafterProfile, DoHJob, ExpertAction, ExpertRecipePreset, ExpertSim,
-    LowWinrateSeverity, RecipeMatchSource, damaged_waterway_component_preset,
+    ExpertState, LowWinrateSeverity, RecipeMatchSource, damaged_waterway_component_preset,
     evaluate_low_winrate_alert, handle_material_preset,
 };
 use vision::{ObservedCraftingBuffs, SynthesisObservation, ValuePair};
@@ -587,4 +587,50 @@ fn identify_recipe_from_pq_uniquely_resolves_35_durability_and_rejects_ambiguous
         )
         .is_none()
     );
+}
+
+#[test]
+fn recipe_db_populates_recipe_job_level_and_roundtrips_material_miracle_charges() {
+    use craft_session::MATERIAL_MIRACLE_ACTION_ID;
+
+    assert_eq!(MATERIAL_MIRACLE_ACTION_ID, 41_269);
+
+    let db = RecipeDatabase::embedded();
+    // Embedded offline database resolves real ClassJobLevel for TrainedEye checks
+    assert_eq!(db.recipe_job_level(38251), Some(100));
+    assert_eq!(db.recipe_job_level(38124), Some(100));
+
+    let low_recipe = db
+        .recipes()
+        .iter()
+        .find(|r| !r.is_expert && db.rlvl(r.recipe_level).is_some_and(|rl| rl.job_level <= 70))
+        .expect("embedded db contains Lv<=70 non-expert recipes");
+    let expected_job_lv = db.rlvl(low_recipe.recipe_level).unwrap().job_level;
+    let profile = CrafterProfile {
+        level: 100,
+        craftsmanship: 5300,
+        control: 5100,
+        cp: 664,
+        manipulation: true,
+        heart_and_soul: false,
+        quick_innovation: false,
+        food: None,
+        potion: None,
+        splendorous_good_bonus: false,
+    };
+    let spec = recipe_spec_from_id(low_recipe.id, &profile).expect("build spec");
+    assert_eq!(spec.recipe_job_level, expected_job_lv);
+    let init = ExpertState::initial(&spec);
+    assert!(
+        ExpertSim::is_legal(&init, &spec, ExpertAction::TrainedEye),
+        "Lv100 crafter on Lv{expected_job_lv} non-expert recipe must unlock TrainedEye"
+    );
+
+    // Offline v2 snapshot decodes material_miracle_charges=0, and v3 re-encode roundtrips cleanly
+    let rec = db.recipe(38124).expect("cosmic rope 38124");
+    assert_eq!(rec.material_miracle_charges, 0);
+    let gz_v3 = db.to_gzip_bytes().expect("encode v3 gzip");
+    let decoded = RecipeDatabase::from_gzip_bytes(&gz_v3).expect("decode v3 gzip");
+    assert_eq!(decoded.recipe(38124).unwrap().material_miracle_charges, 0);
+    assert_eq!(decoded.recipe_job_level(38251), Some(100));
 }

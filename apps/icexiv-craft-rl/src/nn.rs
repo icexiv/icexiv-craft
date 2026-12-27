@@ -438,7 +438,7 @@ impl ForwardCache {
             head_ln_inv_std: 1.0,
             head_ln_out: vec![0.0; hidden_dim],
             head_act: vec![0.0; hidden_dim],
-            policy_logits: [0.0; NUM_ACTIONS],
+            policy_logits: [f32::NEG_INFINITY; NUM_ACTIONS],
             value_logits: [0.0; NUM_VALUE_HEADS],
         }
     }

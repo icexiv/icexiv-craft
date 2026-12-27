@@ -21,8 +21,8 @@ pub use profile::{ConsumableSelection, CrafterProfile, CrafterProfileSet};
 pub use sim::{
     ActionOutcome, CalibratedOrbModel, ClosedInferMode, ConditionWeights, EXPERT_ACTION_COUNT,
     ExpertAction, ExpertBuffs, ExpertCombo, ExpertRecipeSpec, ExpertSim, ExpertState,
-    OrbTransitionModel, RecipeMatchSource, StepBranch, infer_closed_session_outcome,
-    infer_closed_session_outcome_with_mode,
+    MATERIAL_MIRACLE_DIST, OrbTransitionModel, RecipeMatchSource, StepBranch,
+    infer_closed_session_outcome, infer_closed_session_outcome_with_mode,
 };
 pub use types::{CraftActionMask, CraftCondition, CraftSessionOutcome, DoHJob};
 pub use utility::{

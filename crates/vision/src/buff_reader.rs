@@ -67,6 +67,7 @@ pub enum CraftingBuffKind {
     Expedience,
     FinalAppraisal,
     CosmicSteadyHand,
+    MaterialMiracle,
 }
 
 impl CraftingBuffKind {
@@ -86,6 +87,7 @@ impl CraftingBuffKind {
             Self::Expedience => "工匠的良机",
             Self::FinalAppraisal => "最终确认",
             Self::CosmicSteadyHand => "宇宙稳手",
+            Self::MaterialMiracle => "材料奇迹",
         }
     }
 
@@ -101,6 +103,7 @@ impl CraftingBuffKind {
             Self::GreatStrides => Some(5),
             Self::FinalAppraisal => Some(7),
             Self::CosmicSteadyHand => Some(5),
+            Self::MaterialMiracle => Some(45),
             Self::Observed | Self::Expedience => Some(3),
             Self::HeartAndSoul | Self::TrainedPerfection => None,
         }
@@ -180,6 +183,11 @@ const BUFF_VOCAB: &[BuffVocabEntry] = &[
     BuffVocabEntry {
         kind: CraftingBuffKind::CosmicSteadyHand,
         label: "宇宙稳手",
+        char_count: 4,
+    },
+    BuffVocabEntry {
+        kind: CraftingBuffKind::MaterialMiracle,
+        label: "材料奇迹",
         char_count: 4,
     },
     BuffVocabEntry {
@@ -287,6 +295,9 @@ pub struct ObservedCraftingBuffs {
     pub trained_perfection_active: bool,
     pub expedience: bool,
     pub cosmic_steady_hand: u8,
+    /// 宇宙探索「材料奇迹」剩余秒数（0 表示未激活，生效时 1..=45）
+    #[serde(default)]
+    pub material_miracle: u8,
     /// 识别出的所有非空 Buff 槽位明细（按行优先顺序）
     #[serde(default)]
     pub slots: Vec<ObservedBuffSlot>,
@@ -325,6 +336,7 @@ impl ObservedCraftingBuffs {
             && !self.trained_perfection_active
             && !self.expedience
             && self.cosmic_steady_hand == 0
+            && self.material_miracle == 0
             && self.slots.is_empty()
     }
 
@@ -392,6 +404,9 @@ impl ObservedCraftingBuffs {
             }
             CraftingBuffKind::CosmicSteadyHand => {
                 self.cosmic_steady_hand = slot.value.unwrap_or(1).max(1);
+            }
+            CraftingBuffKind::MaterialMiracle => {
+                self.material_miracle = slot.value.unwrap_or(1).clamp(1, 45);
             }
         }
         self.slots.push(slot);

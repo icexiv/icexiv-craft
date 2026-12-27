@@ -1063,6 +1063,8 @@ impl ExpertStateTracker {
         if ob.is_high_confidence() {
             let prev_steady_left = self.state.steady_hand_left;
             let obs_steady = ob.cosmic_steady_hand.min(5);
+            let prev_miracle_left = self.state.material_miracle_left;
+            let obs_miracle = ob.material_miracle.min(45);
             {
                 let b = &mut self.state.buffs;
                 b.inner_quiet = ob.inner_quiet.min(10);
@@ -1072,6 +1074,7 @@ impl ExpertStateTracker {
                 b.veneration = ob.veneration;
                 b.innovation = ob.innovation;
                 b.great_strides = ob.great_strides;
+                b.final_appraisal = ob.final_appraisal.min(7);
                 b.heart_and_soul_active = ob.heart_and_soul_active;
                 b.trained_perfection_active = ob.trained_perfection_active;
                 b.expedience = ob.expedience;
@@ -1108,6 +1111,15 @@ impl ExpertStateTracker {
                         self.state.steady_hand_charges.saturating_sub(1);
                 }
                 self.state.steady_hand_left = obs_steady;
+            }
+            if obs_miracle == 0 {
+                self.state.material_miracle_left = 0;
+            } else {
+                if prev_miracle_left == 0 {
+                    self.state.material_miracle_charges =
+                        self.state.material_miracle_charges.saturating_sub(1);
+                }
+                self.state.material_miracle_left = obs_miracle;
             }
             self.speculative_zero_cp_prev = None;
             return;
@@ -1183,7 +1195,19 @@ impl ExpertStateTracker {
                     }
                     self.state.steady_hand_left = obs_v;
                 }
-                CraftingBuffKind::FinalAppraisal => {}
+                CraftingBuffKind::FinalAppraisal => {
+                    if let Some(v) = slot.value {
+                        self.state.buffs.final_appraisal = v.min(7);
+                    }
+                }
+                CraftingBuffKind::MaterialMiracle => {
+                    let obs_v = slot.value.unwrap_or(1).clamp(1, 45);
+                    if self.state.material_miracle_left == 0 {
+                        self.state.material_miracle_charges =
+                            self.state.material_miracle_charges.saturating_sub(1);
+                    }
+                    self.state.material_miracle_left = obs_v;
+                }
             }
         }
     }

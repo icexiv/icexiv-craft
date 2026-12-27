@@ -200,6 +200,18 @@ pub const fn action_binding_id(
         ),
         // 宇宙稳手（所有职业共用 ID 46843；实机通常由任务指令 1 / GeneralAction 26 触发）
         ExpertAction::StellarSteadyHand => (HotbarCommandType::Action, [46843; 8]),
+        ExpertAction::FinalAppraisal => (
+            HotbarCommandType::Action,
+            [19012, 19013, 19014, 19015, 19016, 19017, 19018, 19019],
+        ),
+        ExpertAction::TrainedEye => (
+            HotbarCommandType::CraftAction,
+            [
+                100283, 100284, 100285, 100286, 100287, 100288, 100289, 100290,
+            ],
+        ),
+        // 材料奇迹（所有职业共用 ID 41269；实机宇宙探索中通过任务指令触发）
+        ExpertAction::MaterialMiracle => (HotbarCommandType::Action, [41269; 8]),
     };
 
     Some((cmd_type, ids[idx]))

@@ -6,7 +6,7 @@
 //! - `GathererCrafterLvAdjustTable`
 //! - `Recipe`
 //! - `Item` (CN/EN name + `AlwaysCollectable`/`IsCollectable`)
-//! - `WKSMissionUnit`, `WKSMissionRecipe`, `WKSMissionToDo` (Cosmic Exploration + Stellar Steady Hand charges)
+//! - `WKSMissionUnit`, `WKSMissionRecipe`, `WKSMissionToDo` (Cosmic Exploration + Stellar Steady Hand / Material Miracle charges)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -29,8 +29,15 @@ pub const SQPACK_DIR_ENV_VAR: &str = "ICEXIV_FFXIV_SQPACK_DIR";
 /// Official FFXIV Action row ID for Stellar Steady Hand (`宇宙稳手`).
 pub const STELLAR_STEADY_HAND_ACTION_ID: u32 = 46_843;
 
+/// Official FFXIV Action row ID for Material Miracle (`材料奇迹`).
+pub const MATERIAL_MIRACLE_ACTION_ID: u32 = 41_269;
+
 const SNAPSHOT_MAGIC: &[u8; 4] = b"ICXR";
-const SNAPSHOT_FORMAT_VERSION: u32 = 2;
+/// Snapshot format version:
+/// - v1: base tables + recipes + items
+/// - v2: adds `ItemRecord.icon_id` (current embedded offline `recipes.icexiv.gz`)
+/// - v3: adds `RecipeRecord.material_miracle_charges` extracted from `WKSMissionToDo` (action 41269)
+const SNAPSHOT_FORMAT_VERSION: u32 = 3;
 
 const EMBEDDED_SNAPSHOT_GZ: &[u8] = include_bytes!("../data/recipes.icexiv.gz");
 
@@ -98,6 +105,9 @@ pub struct RecipeRecord {
     pub is_expert: bool,
     pub is_cosmic: bool,
     pub stellar_steady_hand_charges: u8,
+    /// Cosmic Exploration `MaterialMiracle` (`材料奇迹`, Action ID 41269) charges extracted from `WKSMissionToDo`.
+    /// Note: embedded v2 offline snapshot decodes this as `0` until regenerated from live SqPack (v3).
+    pub material_miracle_charges: u8,
 }
 
 /// Complete FFXIV crafting recipe catalog loaded from local SqPack (`icexiv-data`)
@@ -326,6 +336,7 @@ impl RecipeDatabase {
                 let req_control = field_u32(&row, 31, "Recipe")? as u16;
                 let is_expert = field_bool(&row, 43, "Recipe")?;
                 let cosmic_charges = cosmic_by_recipe.get(&rid).copied();
+                let (ssh_charges, mm_charges) = cosmic_charges.unwrap_or((0, 0));
 
                 needed_items.insert(item_id);
                 recipes.push(RecipeRecord {
@@ -342,7 +353,8 @@ impl RecipeDatabase {
                     req_control,
                     is_expert,
                     is_cosmic: cosmic_charges.is_some(),
-                    stellar_steady_hand_charges: cosmic_charges.unwrap_or(0),
+                    stellar_steady_hand_charges: ssh_charges,
+                    material_miracle_charges: mm_charges,
                 });
             }
         }
@@ -431,6 +443,12 @@ impl RecipeDatabase {
             .map(|idx| self.recipes[idx])
     }
 
+    /// Resolve a recipe's `RecipeLevelTable.ClassJobLevel` (used by `TrainedEye` `job_level >= recipe_job_level + 10`).
+    pub fn recipe_job_level(&self, recipe_id: u32) -> Option<u8> {
+        let r = self.recipe(recipe_id)?;
+        self.rlvl(r.recipe_level).map(|rl| rl.job_level)
+    }
+
     pub fn items(&self) -> &[ItemRecord] {
         &self.items
     }
@@ -480,7 +498,7 @@ impl RecipeDatabase {
             .map(|it| it.icon_id)
     }
 
-    /// Encode this database into the deterministic compact gzipped binary snapshot (`ICXR` v1).
+    /// Encode this database into the deterministic compact gzipped binary snapshot (`ICXR` v3).
     pub fn to_gzip_bytes(&self) -> Result<Vec<u8>, RecipeDbError> {
         let mut raw = Vec::with_capacity(512 * 1024);
         raw.extend_from_slice(SNAPSHOT_MAGIC);
@@ -523,6 +541,7 @@ impl RecipeDatabase {
             let flags = u8::from(r.is_expert) | (u8::from(r.is_cosmic) << 1);
             raw.push(flags);
             raw.push(r.stellar_steady_hand_charges);
+            raw.push(r.material_miracle_charges);
         }
 
         write_u32(&mut raw, self.items.len() as u32);
@@ -538,7 +557,7 @@ impl RecipeDatabase {
         Ok(encoder.finish()?)
     }
 
-    /// Decode a compact gzipped binary snapshot (`ICXR` v1).
+    /// Decode a compact gzipped binary snapshot (`ICXR` v1 / v2 / v3).
     pub fn from_gzip_bytes(bytes: &[u8]) -> Result<Self, RecipeDbError> {
         let mut decoder = GzDecoder::new(bytes);
         let mut raw = Vec::new();
@@ -552,7 +571,7 @@ impl RecipeDatabase {
             )));
         }
         let version = cur.read_u32()?;
-        if version != 1 && version != SNAPSHOT_FORMAT_VERSION {
+        if !(1..=SNAPSHOT_FORMAT_VERSION).contains(&version) {
             return Err(RecipeDbError::InvalidSnapshot(format!(
                 "unsupported snapshot version {version}"
             )));
@@ -610,6 +629,7 @@ impl RecipeDatabase {
             let req_control = cur.read_u16()?;
             let flags = cur.read_u8()?;
             let stellar_steady_hand_charges = cur.read_u8()?;
+            let material_miracle_charges = if version >= 3 { cur.read_u8()? } else { 0 };
             recipes.push(RecipeRecord {
                 id,
                 item_id,
@@ -625,6 +645,7 @@ impl RecipeDatabase {
                 is_expert: (flags & 1) != 0,
                 is_cosmic: (flags & 2) != 0,
                 stellar_steady_hand_charges,
+                material_miracle_charges,
             });
         }
 
@@ -674,8 +695,10 @@ impl RecipeDatabase {
     }
 }
 
-async fn load_wks_cosmic_links(pack: &SqPack<Local>) -> Result<BTreeMap<u32, u8>, RecipeDbError> {
-    let mut recipe_to_charges: BTreeMap<u32, u8> = BTreeMap::new();
+async fn load_wks_cosmic_links(
+    pack: &SqPack<Local>,
+) -> Result<BTreeMap<u32, (u8, u8)>, RecipeDbError> {
+    let mut recipe_to_charges: BTreeMap<u32, (u8, u8)> = BTreeMap::new();
 
     // WKSMissionRecipe: cols 0..5 hold up to 5 linked Recipe IDs per mission recipe row
     let Ok(wr_sheet) = pack.open_sheet("WKSMissionRecipe").await else {
@@ -706,8 +729,8 @@ async fn load_wks_cosmic_links(pack: &SqPack<Local>) -> Result<BTreeMap<u32, u8>
         }
     }
 
-    // WKSMissionToDo: col 0 = special action ID (46843 = Stellar Steady Hand), col 1 = charges
-    let mut todo_ssh: BTreeMap<u32, u8> = BTreeMap::new();
+    // WKSMissionToDo: col 0 = special action ID (46843 = Stellar Steady Hand, 41269 = Material Miracle), col 1 = charges
+    let mut todo_duty_actions: BTreeMap<u32, (u8, u8)> = BTreeMap::new();
     if let Ok(wt_sheet) = pack.open_sheet("WKSMissionToDo").await {
         let mut pages = wt_sheet
             .pages(Language::None)
@@ -720,9 +743,18 @@ async fn load_wks_cosmic_links(pack: &SqPack<Local>) -> Result<BTreeMap<u32, u8>
             message: e.to_string(),
         })? {
             for row in page.rows() {
-                if field_u32(&row, 0, "WKSMissionToDo")? == STELLAR_STEADY_HAND_ACTION_ID {
-                    let charges = field_u32(&row, 1, "WKSMissionToDo")? as u8;
-                    todo_ssh.insert(row.id(), charges);
+                let action_id = field_u32(&row, 0, "WKSMissionToDo")?;
+                let charges = field_u32(&row, 1, "WKSMissionToDo")? as u8;
+                match action_id {
+                    STELLAR_STEADY_HAND_ACTION_ID => {
+                        let entry = todo_duty_actions.entry(row.id()).or_insert((0, 0));
+                        entry.0 = entry.0.max(charges);
+                    }
+                    MATERIAL_MIRACLE_ACTION_ID => {
+                        let entry = todo_duty_actions.entry(row.id()).or_insert((0, 0));
+                        entry.1 = entry.1.max(charges);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -742,11 +774,13 @@ async fn load_wks_cosmic_links(pack: &SqPack<Local>) -> Result<BTreeMap<u32, u8>
             for row in page.rows() {
                 let todo_id = field_u32(&row, 13, "WKSMissionUnit")?;
                 let mr_id = field_u32(&row, 21, "WKSMissionUnit")?;
-                let charges = todo_ssh.get(&todo_id).copied().unwrap_or(0);
+                let (ssh_charges, mm_charges) =
+                    todo_duty_actions.get(&todo_id).copied().unwrap_or((0, 0));
                 if let Some(rids) = wks_recipes.get(&mr_id) {
                     for &rid in rids {
-                        let entry = recipe_to_charges.entry(rid).or_insert(0);
-                        *entry = (*entry).max(charges);
+                        let entry = recipe_to_charges.entry(rid).or_insert((0, 0));
+                        entry.0 = entry.0.max(ssh_charges);
+                        entry.1 = entry.1.max(mm_charges);
                     }
                 }
             }

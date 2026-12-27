@@ -1,8 +1,9 @@
 use craft_sim::{
-    CalibratedOrbModel, ConditionWeights, CraftCondition, CrafterProfile, CrafterProfileSet,
-    DoHJob, ExpertAction, ExpertCombo, ExpertSim, ExpertState, OrbTransitionModel,
-    STANDARD_CONDITIONS_FLAG, UtilityWeights, WATERWAY_CONDITIONS_FLAG, conditions_flag_for_rlvl,
-    damaged_waterway_component_preset, ff14_hq_prob,
+    CalibratedOrbModel, ConditionWeights, CraftActionMask, CraftCondition, CrafterProfile,
+    CrafterProfileSet, DoHJob, EXPERT_ACTION_COUNT, ExpertAction, ExpertCombo, ExpertSim,
+    ExpertState, MATERIAL_MIRACLE_DIST, OrbTransitionModel, STANDARD_CONDITIONS_FLAG,
+    UtilityWeights, WATERWAY_CONDITIONS_FLAG, conditions_flag_for_rlvl,
+    damaged_waterway_component_preset, ff14_hq_prob, handle_material_preset,
 };
 
 fn owner_wvr_profile() -> CrafterProfile {
@@ -551,4 +552,316 @@ fn failed_progress_and_quality_actions_preserve_muscle_memory_and_great_strides(
     .expect("succeeded DaringTouch must be legal");
     assert!(daring_ok.quality_gain > 0);
     assert_eq!(daring_ok.next_state.buffs.great_strides, 0);
+}
+
+#[test]
+fn all_38_actions_append_only_indices_and_canonical_name_roundtrip_locked() {
+    const EXPECTED: [(u32, ExpertAction, &str); 38] = [
+        (0, ExpertAction::MuscleMemory, "MuscleMemory"),
+        (1, ExpertAction::Reflect, "Reflect"),
+        (2, ExpertAction::BasicSynthesis, "BasicSynthesis"),
+        (3, ExpertAction::CarefulSynthesis, "CarefulSynthesis"),
+        (4, ExpertAction::Groundwork, "Groundwork"),
+        (5, ExpertAction::RapidSynthesis, "RapidSynthesis"),
+        (6, ExpertAction::IntensiveSynthesis, "IntensiveSynthesis"),
+        (7, ExpertAction::PrudentSynthesis, "PrudentSynthesis"),
+        (8, ExpertAction::BasicTouch, "BasicTouch"),
+        (9, ExpertAction::StandardTouch, "StandardTouch"),
+        (10, ExpertAction::AdvancedTouch, "AdvancedTouch"),
+        (11, ExpertAction::PrudentTouch, "PrudentTouch"),
+        (12, ExpertAction::PreparatoryTouch, "PreparatoryTouch"),
+        (13, ExpertAction::HastyTouch, "HastyTouch"),
+        (14, ExpertAction::DaringTouch, "DaringTouch"),
+        (15, ExpertAction::PreciseTouch, "PreciseTouch"),
+        (16, ExpertAction::RefinedTouch, "RefinedTouch"),
+        (17, ExpertAction::ByregotsBlessing, "ByregotsBlessing"),
+        (18, ExpertAction::TrainedFinesse, "TrainedFinesse"),
+        (19, ExpertAction::DelicateSynthesis, "DelicateSynthesis"),
+        (20, ExpertAction::Veneration, "Veneration"),
+        (21, ExpertAction::Innovation, "Innovation"),
+        (22, ExpertAction::GreatStrides, "GreatStrides"),
+        (23, ExpertAction::Manipulation, "Manipulation"),
+        (24, ExpertAction::WasteNot, "WasteNot"),
+        (25, ExpertAction::WasteNot2, "WasteNot2"),
+        (26, ExpertAction::MasterMend, "MasterMend"),
+        (27, ExpertAction::ImmaculateMend, "ImmaculateMend"),
+        (28, ExpertAction::Observe, "Observe"),
+        (29, ExpertAction::TricksOfTheTrade, "TricksOfTheTrade"),
+        (30, ExpertAction::HeartAndSoul, "HeartAndSoul"),
+        (31, ExpertAction::CarefulObservation, "CarefulObservation"),
+        (32, ExpertAction::TrainedPerfection, "TrainedPerfection"),
+        (33, ExpertAction::QuickInnovation, "QuickInnovation"),
+        (34, ExpertAction::StellarSteadyHand, "StellarSteadyHand"),
+        (35, ExpertAction::FinalAppraisal, "FinalAppraisal"),
+        (36, ExpertAction::TrainedEye, "TrainedEye"),
+        (37, ExpertAction::MaterialMiracle, "MaterialMiracle"),
+    ];
+
+    assert_eq!(EXPERT_ACTION_COUNT, 38);
+    assert_eq!(ExpertAction::ALL.len(), 38);
+    assert_eq!(CraftActionMask::all().count(), 38);
+
+    for (idx, action, canonical) in EXPECTED {
+        assert_eq!(ExpertAction::ALL[idx as usize], action);
+        assert_eq!(action.bit_index(), idx);
+        assert_eq!(action.canonical_name(), canonical);
+        assert_eq!(ExpertAction::from_canonical_name(canonical), Some(action));
+    }
+    assert_eq!(ExpertAction::from_canonical_name("UnknownAction"), None);
+    assert_eq!(ExpertAction::from_canonical_name(""), None);
+}
+
+#[test]
+fn final_appraisal_rules_primed_clamping_and_zero_durability_break() {
+    let mut spec = damaged_waterway_component_preset(&owner_wvr_profile());
+    spec.max_progress = 1000;
+    spec.base_progress = 600;
+    spec.job_level = 41;
+
+    // Level 41 cannot use FinalAppraisal (requires Lv42)
+    let st_low = ExpertState::initial(&spec);
+    assert!(!ExpertSim::is_legal(
+        &st_low,
+        &spec,
+        ExpertAction::FinalAppraisal
+    ));
+
+    spec.job_level = 100;
+    let mut st = ExpertState::initial(&spec);
+    st.step = 2;
+    st.buffs.combo = ExpertCombo::BasicTouch;
+    st.condition = CraftCondition::Pliant;
+    assert_eq!(ExpertSim::cp_cost(&st, ExpertAction::FinalAppraisal), 1);
+    assert_eq!(
+        ExpertSim::durability_cost(&st, ExpertAction::FinalAppraisal),
+        0
+    );
+    assert!(!ExpertAction::FinalAppraisal.advances_step());
+    assert!(!ExpertAction::FinalAppraisal.rolls_condition());
+    assert_eq!(ExpertAction::FinalAppraisal.animation_seconds(), 2);
+
+    // Primed gives 7 turns, does not advance step or roll condition, clears combo
+    st.condition = CraftCondition::Primed;
+    let cp_before = st.cp;
+    let out_fa = ExpertSim::apply_step(
+        &st,
+        &spec,
+        ExpertAction::FinalAppraisal,
+        true,
+        CraftCondition::Good,
+    )
+    .expect("FinalAppraisal legal");
+    assert_eq!(out_fa.next_state.step, 2);
+    assert_eq!(out_fa.next_state.cp, cp_before - 1);
+    assert_eq!(out_fa.next_state.condition, CraftCondition::Primed);
+    assert_eq!(out_fa.next_state.buffs.final_appraisal, 7);
+    assert_eq!(out_fa.next_state.buffs.combo, ExpertCombo::None);
+
+    // Advancing step without overflow ticks final_appraisal down by 1
+    let out_obs = ExpertSim::apply_step(
+        &out_fa.next_state,
+        &spec,
+        ExpertAction::Observe,
+        true,
+        CraftCondition::Normal,
+    )
+    .expect("Observe legal");
+    assert_eq!(out_obs.next_state.buffs.final_appraisal, 6);
+
+    // Progress overflow clamps to max_progress - 1 and immediately consumes buff
+    let mut near_done = out_obs.next_state;
+    near_done.progress = 500;
+    near_done.durability = 20;
+    let out_clamp = ExpertSim::apply_step(
+        &near_done,
+        &spec,
+        ExpertAction::BasicSynthesis,
+        true,
+        CraftCondition::Normal,
+    )
+    .expect("BasicSynthesis legal");
+    assert_eq!(out_clamp.next_state.progress, 999);
+    assert_eq!(out_clamp.next_state.buffs.final_appraisal, 0);
+    assert!(!out_clamp.next_state.is_completed(&spec));
+    assert!(!out_clamp.next_state.is_failed(&spec));
+
+    // Same-turn durability == 0 with FinalAppraisal clamp still breaks the craft
+    let mut lethal_fa = near_done;
+    lethal_fa.durability = 10;
+    let out_break = ExpertSim::apply_step(
+        &lethal_fa,
+        &spec,
+        ExpertAction::BasicSynthesis,
+        true,
+        CraftCondition::Normal,
+    )
+    .expect("BasicSynthesis legal");
+    assert_eq!(out_break.next_state.progress, 999);
+    assert_eq!(out_break.next_state.durability, 0);
+    assert_eq!(out_break.next_state.buffs.final_appraisal, 0);
+    assert!(out_break.next_state.is_failed(&spec));
+    assert!(out_break.next_state.is_terminal(&spec));
+}
+
+#[test]
+fn trained_eye_rules_zero_inner_quiet_and_preserves_trained_perfection() {
+    let mut spec = handle_material_preset(&owner_wvr_profile());
+    spec.is_expert = false;
+    spec.job_level = 90;
+    spec.recipe_job_level = 80;
+    spec.max_quality = 14204;
+
+    let mut st = ExpertState::initial(&spec);
+    assert_eq!(ExpertSim::cp_cost(&st, ExpertAction::TrainedEye), 250);
+    st.condition = CraftCondition::Pliant;
+    assert_eq!(ExpertSim::cp_cost(&st, ExpertAction::TrainedEye), 125);
+    st.condition = CraftCondition::Normal;
+    assert_eq!(ExpertSim::durability_cost(&st, ExpertAction::TrainedEye), 0);
+    assert!(ExpertAction::TrainedEye.advances_step());
+    assert!(ExpertAction::TrainedEye.rolls_condition());
+    assert_eq!(ExpertAction::TrainedEye.animation_seconds(), 3);
+
+    // Legal when step == 1 && !is_expert && job_level >= 80 && job_level >= recipe_job_level + 10
+    assert!(ExpertSim::is_legal(&st, &spec, ExpertAction::TrainedEye));
+
+    // Illegal if level diff < 10
+    let mut spec_close = spec.clone();
+    spec_close.recipe_job_level = 81;
+    assert!(!ExpertSim::is_legal(
+        &st,
+        &spec_close,
+        ExpertAction::TrainedEye
+    ));
+
+    // Illegal on expert recipe
+    let mut spec_exp = spec.clone();
+    spec_exp.is_expert = true;
+    assert!(!ExpertSim::is_legal(
+        &st,
+        &spec_exp,
+        ExpertAction::TrainedEye
+    ));
+
+    // Illegal after step 1
+    let mut st_step2 = st;
+    st_step2.step = 2;
+    assert!(!ExpertSim::is_legal(
+        &st_step2,
+        &spec,
+        ExpertAction::TrainedEye
+    ));
+
+    // Execute TrainedEye with TrainedPerfection active: quality=max, inner_quiet stays 0, TP preserved!
+    st.buffs.trained_perfection_active = true;
+    st.buffs.combo = ExpertCombo::BasicTouch;
+    let out = ExpertSim::apply_step(
+        &st,
+        &spec,
+        ExpertAction::TrainedEye,
+        true,
+        CraftCondition::Good,
+    )
+    .expect("TrainedEye must succeed");
+    assert_eq!(out.next_state.step, 2);
+    assert_eq!(out.next_state.quality, spec.max_quality);
+    assert_eq!(
+        out.next_state.buffs.inner_quiet, 0,
+        "TrainedEye must NEVER add InnerQuiet"
+    );
+    assert!(
+        out.next_state.buffs.trained_perfection_active,
+        "TrainedEye (0 dur) must NOT consume TrainedPerfection"
+    );
+    assert_eq!(out.next_state.buffs.combo, ExpertCombo::None);
+    assert_eq!(out.next_state.condition, CraftCondition::Good);
+}
+
+#[test]
+fn material_miracle_timer_6orb_distribution_and_zero_heap_stack_writer() {
+    let mut spec = damaged_waterway_component_preset(&owner_wvr_profile());
+    spec.material_miracle_charges = 2;
+    let mut st = ExpertState::initial(&spec);
+    st.step = 3;
+    st.sturdy_streak = 2;
+    st.buffs.combo = ExpertCombo::BasicTouch;
+
+    assert!(ExpertSim::is_legal(
+        &st,
+        &spec,
+        ExpertAction::MaterialMiracle
+    ));
+    assert_eq!(ExpertSim::cp_cost(&st, ExpertAction::MaterialMiracle), 0);
+    assert!(!ExpertAction::MaterialMiracle.advances_step());
+    assert!(ExpertAction::MaterialMiracle.rolls_condition());
+    assert_eq!(ExpertAction::MaterialMiracle.animation_seconds(), 2);
+
+    // Zero-heap stack writer emits exact 6-orb MATERIAL_MIRACLE_DIST
+    let mut buf = [(CraftCondition::Normal, 0.0f32); 10];
+    let n = spec.conditions.write_action_condition_distribution(
+        &st,
+        ExpertAction::MaterialMiracle,
+        &mut buf,
+    );
+    assert_eq!(n, 6);
+    assert_eq!(&buf[..n], &MATERIAL_MIRACLE_DIST);
+    let n2 = spec
+        .conditions
+        .write_next_distribution_with_streak_and_miracle(CraftCondition::Sturdy, 2, true, &mut buf);
+    assert_eq!(n2, 6);
+    assert_eq!(&buf[..n2], &MATERIAL_MIRACLE_DIST);
+
+    // Cast MaterialMiracle: charges 2->1, left=45, step unchanged, combo cleared, sturdy_streak=0
+    let out_mm = ExpertSim::apply_step(
+        &st,
+        &spec,
+        ExpertAction::MaterialMiracle,
+        true,
+        CraftCondition::Sturdy,
+    )
+    .expect("MaterialMiracle legal");
+    assert_eq!(out_mm.next_state.step, 3);
+    assert_eq!(out_mm.next_state.material_miracle_charges, 1);
+    assert_eq!(out_mm.next_state.material_miracle_left, 45);
+    assert_eq!(out_mm.next_state.buffs.combo, ExpertCombo::None);
+    assert_eq!(out_mm.next_state.sturdy_streak, 0);
+    assert_eq!(out_mm.next_state.condition, CraftCondition::Sturdy);
+
+    // Cannot recast while active (left > 0)
+    assert!(!ExpertSim::is_legal(
+        &out_mm.next_state,
+        &spec,
+        ExpertAction::MaterialMiracle
+    ));
+
+    // Buff action ticks -2s, synthesis action ticks -3s, sturdy_streak remains 0 during miracle
+    let out_ven = ExpertSim::apply_step(
+        &out_mm.next_state,
+        &spec,
+        ExpertAction::Veneration,
+        true,
+        CraftCondition::Sturdy,
+    )
+    .expect("Veneration legal");
+    assert_eq!(out_ven.next_state.material_miracle_left, 43);
+    assert_eq!(out_ven.next_state.sturdy_streak, 0);
+
+    let out_syn = ExpertSim::apply_step(
+        &out_ven.next_state,
+        &spec,
+        ExpertAction::BasicSynthesis,
+        true,
+        CraftCondition::Sturdy,
+    )
+    .expect("BasicSynthesis legal");
+    assert_eq!(out_syn.next_state.material_miracle_left, 40);
+    assert_eq!(out_syn.next_state.sturdy_streak, 0);
+
+    // While active, write_action_condition_distribution for advancing action uses 6-orb miracle dist
+    let n3 = spec.conditions.write_action_condition_distribution(
+        &out_syn.next_state,
+        ExpertAction::BasicTouch,
+        &mut buf,
+    );
+    assert_eq!(n3, 6);
+    assert_eq!(&buf[..n3], &MATERIAL_MIRACLE_DIST);
 }

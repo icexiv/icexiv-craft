@@ -426,7 +426,9 @@ impl CraftLogSession {
             conditions: r.conditions.clone(),
             recipe_id: r.recipe_id,
             target_quality: r.target_quality,
+            recipe_job_level: 0,
             stellar_steady_hand_charges: r.stellar_steady_hand_charges,
+            material_miracle_charges: 0,
             match_source: r.detect_source.clone(),
             splendorous_good_bonus: snap.solver_input.splendorous_good_bonus
                 || self.start.crafter_stats.splendorous_good_bonus,

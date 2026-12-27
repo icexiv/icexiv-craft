@@ -2789,6 +2789,145 @@ fn cosmic_steady_hand_buff_template_recognition_and_zero_false_positive_regressi
 }
 
 #[test]
+fn material_miracle_buff_template_recognition_and_zero_false_positive_regression() {
+    use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+    use vision::{BuffSlotLayout, CraftingBuffKind, SynthesisBuffReader, WindowCalibration};
+
+    assert_eq!(CraftingBuffKind::MaterialMiracle.label_cn(), "材料奇迹");
+    assert_eq!(
+        CraftingBuffKind::MaterialMiracle.max_expected_value(),
+        Some(45)
+    );
+
+    // 1. 现有真实非宇宙制作截图必须 0 误报 `material_miracle == 0`
+    for (frame_name, ox, oy) in [
+        (TRIAL_SYNTH_FRAME, 1478.5f32, 246.1f32),
+        (VENERATION_LOOP_FRAME, 1403.5f32, 292.1f32),
+    ] {
+        let frame_path = live_calib_frame(frame_name);
+        if !frame_path.is_file() {
+            continue;
+        }
+        let img = image::open(&frame_path)
+            .expect("open real frame")
+            .to_rgba8();
+        let cal = WindowCalibration {
+            origin_x: ox,
+            origin_y: oy,
+            eff_scale: 1.5,
+            base_width: 476.0,
+            base_height: 379.0,
+        };
+        let buffs = SynthesisBuffReader
+            .read_calibrated(&img, &cal)
+            .expect("read buffs on real frame");
+        assert_eq!(
+            buffs.material_miracle, 0,
+            "真实非宇宙制作截图 {frame_name} 绝不能误报材料奇迹: {buffs:?}"
+        );
+    }
+
+    // 2. 在合成 1.5x 制作窗 Buff 栏中绘制「材料奇迹」+ 剩余秒数「45」，验证封闭词表 ZNCC 精确命中
+    let ws_font = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|r| r.join("assets/HarmonyOS_Sans_SC_Regular.ttf"));
+    let font_bytes = ws_font.and_then(|p| std::fs::read(p).ok()).or_else(|| {
+        [
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        ]
+        .into_iter()
+        .find_map(|p| std::fs::read(p).ok())
+    });
+    let Some(font_bytes) = font_bytes else {
+        eprintln!("[MIRACLE-BUFF] 跳过合成渲染验证：系统无 CJK 字体");
+        return;
+    };
+    let font = FontRef::try_from_slice(&font_bytes).expect("parse cjk font");
+
+    let cal = WindowCalibration {
+        origin_x: 100.0,
+        origin_y: 80.0,
+        eff_scale: 1.5,
+        base_width: 476.0,
+        base_height: 379.0,
+    };
+    let mut canvas = RgbaImage::from_pixel(960, 720, Rgba([28, 28, 30, 255]));
+    let slot0 = BuffSlotLayout::at_row_y(0, 0, 0.5255);
+    let icon_px = cal.to_clamped_pixel_rect(slot0.icon_rect, canvas.width(), canvas.height());
+    let name_px = cal.to_clamped_pixel_rect(slot0.name_rect, canvas.width(), canvas.height());
+    let dur_px = cal.to_clamped_pixel_rect(slot0.duration_rect, canvas.width(), canvas.height());
+
+    for y in (icon_px.y as u32 + 4)..((icon_px.y + icon_px.height) as u32 - 4) {
+        for x in (icon_px.x as u32 + 4)..((icon_px.x + icon_px.width) as u32 - 4) {
+            canvas.put_pixel(x, y, Rgba([218, 168, 72, 255]));
+        }
+    }
+
+    let draw_text = |img: &mut RgbaImage, text: &str, x0: f32, y0: f32, px_h: f32, col: [u8; 3]| {
+        let scale = PxScale::from(px_h);
+        let scaled = font.as_scaled(scale);
+        let mut cursor_x = x0;
+        let baseline_y = y0 + scaled.ascent();
+        for ch in text.chars() {
+            let gid = font.glyph_id(ch);
+            let glyph = gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
+            if let Some(outline) = font.outline_glyph(glyph) {
+                let bb = outline.px_bounds();
+                outline.draw(|gx, gy, cov| {
+                    let px = bb.min.x as i32 + gx as i32;
+                    let py = bb.min.y as i32 + gy as i32;
+                    if px >= 0 && py >= 0 && (px as u32) < img.width() && (py as u32) < img.height()
+                    {
+                        let a = cov.clamp(0.0, 1.0);
+                        let p = img.get_pixel_mut(px as u32, py as u32);
+                        for c in 0..3 {
+                            p[c] =
+                                ((1.0 - a) * f32::from(p[c]) + a * f32::from(col[c])).round() as u8;
+                        }
+                    }
+                });
+            }
+            cursor_x += scaled.h_advance(gid);
+        }
+    };
+
+    draw_text(
+        &mut canvas,
+        "材料奇迹",
+        name_px.x + 2.0,
+        name_px.y + 3.0,
+        18.0,
+        [242, 240, 232],
+    );
+    draw_text(
+        &mut canvas,
+        "45",
+        dur_px.x + 4.0,
+        dur_px.y + 2.0,
+        17.0,
+        [244, 244, 244],
+    );
+
+    let obs_buffs = SynthesisBuffReader
+        .read_calibrated(&canvas, &cal)
+        .expect("read synthetic material miracle");
+    assert!(
+        obs_buffs
+            .slots
+            .iter()
+            .any(|s| s.kind == CraftingBuffKind::MaterialMiracle),
+        "应识别出「材料奇迹」槽位: {obs_buffs:?}"
+    );
+    assert_eq!(
+        obs_buffs.material_miracle, 45,
+        "合成「材料奇迹 45」应精确读出剩余秒数 45: {obs_buffs:?}"
+    );
+}
+
+#[test]
 fn condensed_touching_double_four_and_progress_fractions_regression() {
     // 复现 2026-12-24 实机「人造暗物质β」Step 8 翻车场景：
     // FF14 进展/品质栏为细高紧凑字体（单字约 10~12x27，aspect≈0.37~0.44），

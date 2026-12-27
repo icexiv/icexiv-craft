@@ -14,14 +14,16 @@
 use std::cell::RefCell;
 
 use craft_sim::{
-    CraftCondition, ExpertAction, ExpertBuffs, ExpertCombo, ExpertRecipeSpec, ExpertSim,
-    ExpertState,
+    CraftCondition, EXPERT_ACTION_COUNT, ExpertAction, ExpertBuffs, ExpertCombo, ExpertRecipeSpec,
+    ExpertSim, ExpertState,
 };
 
 /// Bounded cache capacity (power of two). `8192 * 16 bytes = 128 KiB` (zero cache-line splits, 4 entries/line).
 pub const FINISH_CACHE_SLOTS: usize = 8192;
 const FINISH_CACHE_MASK: usize = FINISH_CACHE_SLOTS - 1;
-const FINISH_CACHE_GEN_MASK: u16 = 0x3FFF; // 14-bit generation folded into key[50..64]
+const FINISH_CACHE_GEN_MASK: u16 = 0x0FFF; // 12-bit generation (1..=4095) folded into key[52..64]
+const FINISH_CACHE_GEN_SHIFT: u32 = 52;
+const FINISH_CACHE_K52_MASK: u64 = (1u64 << FINISH_CACHE_GEN_SHIFT) - 1;
 const FINISH_CACHE_OK_REM_MASK: u32 = 0x03FF_FFFF; // 26-bit prog_rem (up to 67M)
 const FINISH_CACHE_ACTION_SHIFT: u32 = 26;
 
@@ -58,8 +60,8 @@ const PURE_PROGRESS_ACTIONS: [ExpertAction; 17] = [
 pub struct SafeActionMaskResult {
     /// Allowed actions after applying the deterministic finish safety mask (or graceful fallback).
     pub actions: Vec<ExpertAction>,
-    /// Bitmask indexed by `ExpertAction::bit_index()` (`0..35`).
-    pub mask: [bool; 35],
+    /// Bitmask indexed by `ExpertAction::bit_index()` (`0..EXPERT_ACTION_COUNT`).
+    pub mask: [bool; EXPERT_ACTION_COUNT],
     /// `true` if at least one action guarantees 100% deterministic completion within the horizon.
     pub has_guaranteed_safe: bool,
 }
@@ -67,7 +69,9 @@ pub struct SafeActionMaskResult {
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C, align(16))]
 struct FinishCacheEntry {
-    /// Lower 49 bits: packed progress-only state + `steps_rem`; upper 14 bits (`50..64`): `generation` (`1..=16383`).
+    /// Lower 49 bits (`0..49`): packed progress-only state + `steps_rem`;
+    /// bits `49..52` (3 bits): `final_appraisal` (`0..=7`), forming 52-bit `k52`;
+    /// upper 12 bits (`52..64`): `generation` (`1..=4095`).
     /// `0` means unused.
     key: u64,
     /// Lower 26 bits: largest `prog_rem` proven REACHABLE; upper 6 bits: `best_action_plus1` (`0` = none).
@@ -123,6 +127,7 @@ impl SpecQuickKey {
 /// Precomputed per-recipe pure-progress constants & Lagrangian pricing parameters.
 #[derive(Debug, Clone, Copy, Default)]
 struct SpecProgressParams {
+    max_progress: u32,
     job_level: u8,
     specialist: bool,
     p_basic: u32,
@@ -254,6 +259,7 @@ impl SpecProgressParams {
         }
 
         Self {
+            max_progress: spec.max_progress,
             job_level: lv,
             specialist: spec.specialist,
             p_basic,
@@ -346,6 +352,7 @@ impl ProgressFinishOracle {
         let step1 = u64::from(state.step == 1);
         let is_good = u64::from(state.condition == CraftCondition::Good);
         let sr = u64::from(steps_rem.min(127));
+        let fa = u64::from(state.buffs.final_appraisal.min(7));
 
         let k49 = dur
             | (cp << 7)
@@ -359,8 +366,10 @@ impl ProgressFinishOracle {
             | (hs << 38)
             | (step1 << 40)
             | (is_good << 41)
+<<<<<<< HEAD
             | (sr << 42);
-        k49 | ((u64::from(generation) & u64::from(FINISH_CACHE_GEN_MASK)) << 50)
+        let k52 = k49 | (fa << 49);
+        k52 | ((u64::from(generation) & u64::from(FINISH_CACHE_GEN_MASK)) << FINISH_CACHE_GEN_SHIFT)
     }
 
     #[inline]
@@ -386,6 +395,7 @@ impl ProgressFinishOracle {
                 great_strides: 0,
                 muscle_memory: state.buffs.muscle_memory,
                 manipulation: state.buffs.manipulation,
+                final_appraisal: state.buffs.final_appraisal,
                 combo: ExpertCombo::None,
                 expedience: false,
                 trained_perfection_available: state.buffs.trained_perfection_available,
@@ -398,6 +408,8 @@ impl ProgressFinishOracle {
             steady_hand_left: state.steady_hand_left,
             steady_hand_charges: state.steady_hand_charges,
             sturdy_streak: 0,
+            material_miracle_left: 0,
+            material_miracle_charges: 0,
         }
     }
 
@@ -593,7 +605,15 @@ impl ProgressFinishOracle {
             b2
         };
 
-        b1.min(b2).min(b3).min(b4).ceil().max(0.0) as u32
+        let mut ub = b1.min(b2).min(b3).min(b4).ceil().max(0.0) as u32;
+        if steps_rem == 1 && state.buffs.final_appraisal > 0 {
+            let cap = p
+                .max_progress
+                .saturating_sub(state.progress)
+                .saturating_sub(1);
+            ub = ub.min(cap);
+        }
+        ub
     }
 
     fn greedy_deterministic_finish_fast(
@@ -621,19 +641,21 @@ impl ProgressFinishOracle {
                 return None;
             }
 
-            for act in [
-                ExpertAction::BasicSynthesis,
-                ExpertAction::RapidSynthesis,
-                ExpertAction::IntensiveSynthesis,
-                ExpertAction::CarefulSynthesis,
-                ExpertAction::PrudentSynthesis,
-                ExpertAction::Groundwork,
-            ] {
-                if ExpertSim::is_legal(&cur, spec, act)
-                    && ExpertSim::success_rate(&cur, act) >= 100
-                    && ExpertSim::progress_gain(&cur, spec, act) >= prog_rem
-                {
-                    return Some(steps_used + 1);
+            if cur.buffs.final_appraisal == 0 {
+                for act in [
+                    ExpertAction::BasicSynthesis,
+                    ExpertAction::RapidSynthesis,
+                    ExpertAction::IntensiveSynthesis,
+                    ExpertAction::CarefulSynthesis,
+                    ExpertAction::PrudentSynthesis,
+                    ExpertAction::Groundwork,
+                ] {
+                    if ExpertSim::is_legal(&cur, spec, act)
+                        && ExpertSim::success_rate(&cur, act) >= 100
+                        && ExpertSim::progress_gain(&cur, spec, act) >= prog_rem
+                    {
+                        return Some(steps_used + 1);
+                    }
                 }
             }
 
@@ -860,26 +882,31 @@ impl ProgressFinishOracle {
             return false;
         }
 
-        for act in [
-            ExpertAction::BasicSynthesis,
-            ExpertAction::RapidSynthesis,
-            ExpertAction::IntensiveSynthesis,
-            ExpertAction::CarefulSynthesis,
-            ExpertAction::PrudentSynthesis,
-            ExpertAction::Groundwork,
-            ExpertAction::MuscleMemory,
-        ] {
-            if ExpertSim::is_legal(state, spec, act)
-                && ExpertSim::success_rate(state, act) >= 100
-                && ExpertSim::progress_gain(state, spec, act) >= prog_rem
-            {
-                if let Some(seq) = out_seq {
-                    seq.push(act);
+        if state.buffs.final_appraisal == 0 {
+            for act in [
+                ExpertAction::BasicSynthesis,
+                ExpertAction::RapidSynthesis,
+                ExpertAction::IntensiveSynthesis,
+                ExpertAction::CarefulSynthesis,
+                ExpertAction::PrudentSynthesis,
+                ExpertAction::Groundwork,
+                ExpertAction::MuscleMemory,
+            ] {
+                if ExpertSim::is_legal(state, spec, act)
+                    && ExpertSim::success_rate(state, act) >= 100
+                    && ExpertSim::progress_gain(state, spec, act) >= prog_rem
+                {
+                    if let Some(seq) = out_seq {
+                        seq.push(act);
+                    }
+                    return true;
                 }
-                return true;
             }
         }
         if steps_rem == 1 {
+            if state.buffs.final_appraisal > 0 {
+                return false;
+            }
             if ExpertSim::is_legal(state, spec, ExpertAction::HeartAndSoul)
                 && let Some(hs_out) = ExpertSim::apply_step(
                     state,
@@ -1017,7 +1044,7 @@ impl ProgressFinishOracle {
             } else {
                 steps_rem
             };
-            let next_prog_rem = prog_rem.saturating_sub(out.progress_gain);
+            let next_prog_rem = spec.max_progress.saturating_sub(ns.progress);
             let before_budget = *node_budget;
             let seq_len_before = out_seq.as_ref().map(|v| v.len()).unwrap_or(0);
             if let Some(ref mut seq) = out_seq {
@@ -1177,20 +1204,22 @@ impl ProgressFinishOracle {
             if cur.durability == 0 {
                 return None;
             }
-            for act in [
-                ExpertAction::BasicSynthesis,
-                ExpertAction::RapidSynthesis,
-                ExpertAction::IntensiveSynthesis,
-                ExpertAction::CarefulSynthesis,
-                ExpertAction::PrudentSynthesis,
-                ExpertAction::Groundwork,
-            ] {
-                if ExpertSim::is_legal(&cur, spec, act)
-                    && ExpertSim::success_rate(&cur, act) >= 100
-                    && ExpertSim::progress_gain(&cur, spec, act) >= prog_rem
-                {
-                    seq.push(act);
-                    return Some(seq);
+            if cur.buffs.final_appraisal == 0 {
+                for act in [
+                    ExpertAction::BasicSynthesis,
+                    ExpertAction::RapidSynthesis,
+                    ExpertAction::IntensiveSynthesis,
+                    ExpertAction::CarefulSynthesis,
+                    ExpertAction::PrudentSynthesis,
+                    ExpertAction::Groundwork,
+                ] {
+                    if ExpertSim::is_legal(&cur, spec, act)
+                        && ExpertSim::success_rate(&cur, act) >= 100
+                        && ExpertSim::progress_gain(&cur, spec, act) >= prog_rem
+                    {
+                        seq.push(act);
+                        return Some(seq);
+                    }
                 }
             }
             let next_cond = if cur.condition == CraftCondition::GoodOmen {
@@ -1218,7 +1247,7 @@ impl ProgressFinishOracle {
     }
 
     /// Zero-allocation stack variant of `safe_action_mask`, hoisting `SpecProgressParams` outside
-    /// the 35-action loop and avoiding all heap `Vec` allocations.
+    /// the 38-action loop and avoiding all heap `Vec` allocations.
     ///
     /// Returns `(actions_buf, len, mask, has_guaranteed_safe)`.
     pub fn safe_action_mask_stack(
@@ -1226,17 +1255,22 @@ impl ProgressFinishOracle {
         state: &ExpertState,
         spec: &ExpertRecipeSpec,
         max_steps_rem: u8,
-    ) -> ([ExpertAction; 35], usize, [bool; 35], bool) {
+    ) -> (
+        [ExpertAction; EXPERT_ACTION_COUNT],
+        usize,
+        [bool; EXPERT_ACTION_COUNT],
+        bool,
+    ) {
         let horizon = max_steps_rem.min(127);
         let params = self.get_or_update_params(spec);
 
-        let mut guaranteed = [ExpertAction::MuscleMemory; 35];
+        let mut guaranteed = [ExpertAction::MuscleMemory; EXPERT_ACTION_COUNT];
         let mut guaranteed_len = 0usize;
-        let mut success_finishable = [(0u8, ExpertAction::MuscleMemory); 35];
+        let mut success_finishable = [(0u8, ExpertAction::MuscleMemory); EXPERT_ACTION_COUNT];
         let mut success_len = 0usize;
-        let mut non_instant_break = [ExpertAction::MuscleMemory; 35];
+        let mut non_instant_break = [ExpertAction::MuscleMemory; EXPERT_ACTION_COUNT];
         let mut non_break_len = 0usize;
-        let mut all_legal = [ExpertAction::MuscleMemory; 35];
+        let mut all_legal = [ExpertAction::MuscleMemory; EXPERT_ACTION_COUNT];
         let mut all_len = 0usize;
 
         let worst_next_cond = if state.condition == CraftCondition::GoodOmen {
@@ -1253,7 +1287,10 @@ impl ProgressFinishOracle {
             all_len += 1;
 
             let rate = ExpertSim::success_rate(state, act);
-            let next_cond = if act == ExpertAction::CarefulObservation {
+            let next_cond = if matches!(
+                act,
+                ExpertAction::CarefulObservation | ExpertAction::MaterialMiracle
+            ) {
                 CraftCondition::Normal
             } else if act.advances_step() {
                 worst_next_cond
@@ -1306,7 +1343,7 @@ impl ProgressFinishOracle {
             }
         }
 
-        let mut chosen = [ExpertAction::MuscleMemory; 35];
+        let mut chosen = [ExpertAction::MuscleMemory; EXPERT_ACTION_COUNT];
         let (chosen_len, has_guaranteed_safe) = if guaranteed_len > 0 {
             chosen[..guaranteed_len].copy_from_slice(&guaranteed[..guaranteed_len]);
             (guaranteed_len, true)
@@ -1333,7 +1370,7 @@ impl ProgressFinishOracle {
             (all_len, false)
         };
 
-        let mut mask = [false; 35];
+        let mut mask = [false; EXPERT_ACTION_COUNT];
         for &act in &chosen[..chosen_len] {
             mask[act.bit_index() as usize] = true;
         }
@@ -1425,7 +1462,9 @@ mod tests {
             conditions: ConditionWeights::from_entries(vec![(CraftCondition::Normal, 1.0)]),
             recipe_id: None,
             target_quality: Some(10000),
+            recipe_job_level: job_level,
             stellar_steady_hand_charges: ssh_charges,
+            material_miracle_charges: 0,
             match_source: RecipeMatchSource::ManualPreset,
             splendorous_good_bonus: false,
             quality_tiers: [10000, 10000, 10000],
@@ -1565,6 +1604,79 @@ mod tests {
             sim_st = out.next_state;
         }
         assert!(sim_st.is_completed(&spec));
+    }
+
+    #[test]
+    fn final_appraisal_caps_single_step_bound_and_keys_distinct_buff_turns() {
+        let mut oracle = ProgressFinishOracle::new();
+        let spec = make_spec(100, 1000, 60, 200, 600, false, 0);
+        let mut st = ExpertState::initial(&spec);
+        st.step = 5;
+        st.progress = 500;
+        st.durability = 30;
+        st.cp = 100;
+        st.buffs.trained_perfection_available = false;
+        st.buffs.final_appraisal = 3;
+
+        // With FinalAppraisal active, 1 step cannot finish (clamped to max_progress - 1 = 999)
+        let ub1 = ProgressFinishOracle::upper_bound_progress(&st, &spec, 1);
+        assert!(
+            ub1 <= 499,
+            "steps_rem==1 with final_appraisal>0 must cap UB at prog_rem-1 (<=499), got {ub1}"
+        );
+        assert!(!oracle.can_finish(&st, &spec, 1));
+        assert!(oracle.can_finish(&st, &spec, 2));
+
+        let seq = oracle
+            .find_min_step_finish_sequence(&st, &spec, 4)
+            .expect("2-step finish must exist when FA triggers on step 1");
+        assert_eq!(seq.len(), 2);
+
+        // Key packing: k49 in bits 0..49, final_appraisal (0..=7) in bits 49..52 (k52),
+        // and 12-bit generation (1..=4095) in bits 52..64 with zero bit overlap.
+        let mut k52_seen = [0u64; 8];
+        for fa in 0u8..=7u8 {
+            let mut s = st;
+            s.buffs.final_appraisal = fa;
+            let key_g1 = ProgressFinishOracle::pack_progress_key(&s, 4, 1);
+            let key_gmax = ProgressFinishOracle::pack_progress_key(&s, 4, FINISH_CACHE_GEN_MASK);
+            assert_eq!(key_g1 >> FINISH_CACHE_GEN_SHIFT, 1);
+            assert_eq!(
+                key_gmax >> FINISH_CACHE_GEN_SHIFT,
+                u64::from(FINISH_CACHE_GEN_MASK)
+            );
+            let k52_a = key_g1 & FINISH_CACHE_K52_MASK;
+            let k52_b = key_gmax & FINISH_CACHE_K52_MASK;
+            assert_eq!(k52_a, k52_b, "generation bits must not overlap k52");
+            assert_eq!((k52_a >> 49) & 0x7, u64::from(fa));
+            k52_seen[fa as usize] = k52_a;
+        }
+        for i in 0..8 {
+            for j in (i + 1)..8 {
+                assert_ne!(
+                    k52_seen[i], k52_seen[j],
+                    "final_appraisal={i} and {j} must map to distinct k52 keys"
+                );
+            }
+        }
+
+        // Verify 12-bit generation wraparound (4095 -> 0 -> clear table & reset to 1)
+        let mut wrap_oracle = ProgressFinishOracle::new();
+        let spec_a = make_spec(100, 1000, 60, 200, 600, false, 0);
+        let spec_b = make_spec(100, 1000, 60, 200, 500, false, 0);
+        assert!(wrap_oracle.can_finish(&st, &spec_a, 4));
+        wrap_oracle.generation = FINISH_CACHE_GEN_MASK; // 4095
+        // Populate a non-zero cache entry under generation 4095
+        let sentinel_slot = 0usize;
+        wrap_oracle.cache[sentinel_slot].key =
+            ProgressFinishOracle::pack_progress_key(&st, 4, FINISH_CACHE_GEN_MASK);
+        // Switching spec triggers wraparound: 4095 + 1 -> 0 -> full table clear & reset to 1
+        let _ = wrap_oracle.get_or_update_params(&spec_b);
+        assert_eq!(wrap_oracle.generation, 1);
+        assert!(
+            wrap_oracle.cache.iter().all(|e| e.key == 0),
+            "generation wraparound must zero every cache slot"
+        );
     }
 
     #[test]

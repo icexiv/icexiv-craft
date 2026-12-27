@@ -65,6 +65,7 @@ pub fn recipe_spec_from_id(recipe_id: u32, profile: &CrafterProfile) -> Option<E
     let name_cn = db.item_name(r.item_id).unwrap_or("实机配方").to_string();
     let is_cosmic = r.is_cosmic;
     let stellar_steady_hand_charges = r.stellar_steady_hand_charges;
+    let material_miracle_charges = r.material_miracle_charges;
     let is_collectable = db.is_item_collectable(r.item_id);
     let builtin_hit = EXPERT_PRESETS
         .iter()
@@ -109,7 +110,9 @@ pub fn recipe_spec_from_id(recipe_id: u32, profile: &CrafterProfile) -> Option<E
         ),
         recipe_id: Some(recipe_id),
         target_quality,
+        recipe_job_level: rlvl.job_level,
         stellar_steady_hand_charges,
+        material_miracle_charges,
         match_source: RecipeMatchSource::AutoExactJob {
             recipe_id: Some(recipe_id),
             matched_count: 1,
@@ -193,7 +196,9 @@ pub fn normal_750_recipe_preset(job: DoHJob, profile: &CrafterProfile) -> Expert
         ),
         recipe_id: None,
         target_quality: None,
+        recipe_job_level: rlvl.job_level,
         stellar_steady_hand_charges: 0,
+        material_miracle_charges: 0,
         match_source: RecipeMatchSource::ManualPreset,
         splendorous_good_bonus: profile.splendorous_good_bonus,
         quality_tiers: [max_quality, max_quality, max_quality],
@@ -216,6 +221,7 @@ struct MatchedRecipeCandidate {
     target_quality: Option<u32>,
     level_synced_to: Option<u8>,
     stellar_steady_hand_charges: u8,
+    material_miracle_charges: u8,
     is_builtin_preset: bool,
 }
 
@@ -484,6 +490,7 @@ pub fn identify_recipe_from_limits_with_layout(
             .to_string();
         let is_cosmic = r.is_cosmic;
         let stellar_steady_hand_charges = r.stellar_steady_hand_charges;
+        let material_miracle_charges = r.material_miracle_charges;
         let is_collectable = db.is_item_collectable(r.item_id);
         let builtin_hit = EXPERT_PRESETS.iter().find(|entry| {
             entry.max_progress == max_progress
@@ -519,6 +526,7 @@ pub fn identify_recipe_from_limits_with_layout(
             target_quality,
             level_synced_to,
             stellar_steady_hand_charges,
+            material_miracle_charges,
             is_builtin_preset,
         };
 
@@ -584,6 +592,7 @@ pub fn identify_recipe_from_limits_with_layout(
             target_quality: entry.target_quality,
             level_synced_to: None,
             stellar_steady_hand_charges: entry.stellar_steady_hand_charges,
+            material_miracle_charges: 0,
             is_builtin_preset: true,
         };
         if same_job {
@@ -685,7 +694,9 @@ pub fn identify_recipe_from_limits_with_layout(
         conditions: resolve_condition_weights(estimated_rlvl, crafter_level, is_expert, None),
         recipe_id: None,
         target_quality: None,
+        recipe_job_level: rlvl.job_level,
         stellar_steady_hand_charges: 0,
+        material_miracle_charges: 0,
         match_source: RecipeMatchSource::AutoFallbackEstimated { estimated_rlvl },
         splendorous_good_bonus: profile.splendorous_good_bonus,
         quality_tiers,
@@ -825,7 +836,9 @@ fn build_matched_spec(
         ),
         recipe_id: primary.recipe_id,
         target_quality: effective_target_quality,
+        recipe_job_level: rlvl.job_level,
         stellar_steady_hand_charges: primary.stellar_steady_hand_charges,
+        material_miracle_charges: primary.material_miracle_charges,
         match_source,
         splendorous_good_bonus: profile.splendorous_good_bonus,
         quality_tiers,

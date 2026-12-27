@@ -17,8 +17,8 @@ use crate::eval::{
     measure_pure_policy_latency_us,
 };
 use crate::features::{
-    EXPECTED_STEPS_SCALE, FEATURE_DIM_V5, NUM_ACTIONS, action_index, encode_features_v5,
-    legal_action_mask,
+    EXPECTED_STEPS_SCALE, FEATURE_DIM_V5, NUM_ACTIONS, NUM_ACTIONS_V5, action_index,
+    encode_features_v5, legal_action_mask,
 };
 use crate::metrics::{BucketSummary, StepCostMode, summarize_bucket};
 use crate::nn::{
@@ -989,7 +989,7 @@ pub fn initialize_model(cfg: &TrainConfig) -> Result<(ResMlp, Option<ResMlp>), S
         Some(path) => {
             let base = ResMlp::load_from_file(path)?;
             if base.feature_dim != FEATURE_DIM_V5
-                || base.num_actions != NUM_ACTIONS
+                || base.num_actions != NUM_ACTIONS_V5
                 || base.num_value_heads != NUM_VALUE_HEADS_V5
             {
                 return Err(format!(
@@ -1764,7 +1764,7 @@ mod tests {
         assert_eq!(model.feature_dim, FEATURE_DIM_V5);
         assert_eq!(model.hidden_dim, cfg.target_hidden);
         assert_eq!(model.blocks.len(), cfg.target_blocks);
-        assert_eq!(model.num_actions, NUM_ACTIONS);
+        assert_eq!(model.num_actions, NUM_ACTIONS_V5);
         assert_eq!(model.num_value_heads, NUM_VALUE_HEADS_V5);
     }
 

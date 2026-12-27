@@ -1316,7 +1316,12 @@ fn test_expv_v5_contract_lambda_dual_track_puct_and_auto_mode() {
             u,
         );
         let (l_rl, v_rl) = rl_v1.forward_infer(&f_rl);
-        assert!(l_rl.iter().all(|x| x.is_finite()));
+        assert!(l_rl[..rl_v1.num_actions].iter().all(|x| x.is_finite()));
+        assert!(
+            l_rl[rl_v1.num_actions..]
+                .iter()
+                .all(|x| x.is_infinite() && x.is_sign_negative())
+        );
         assert!(v_rl.iter().all(|&x| (0.0..=1.0).contains(&x)));
     }
 }
@@ -1365,7 +1370,7 @@ fn test_widen_and_resize_net2wider_exact_and_expv5_roundtrip() {
     for f in &feat_bank {
         let (p0, v0) = base.forward_infer(f);
         let (p1, v1) = w256_3b.forward_infer(f);
-        for i in 0..NUM_ACTIONS {
+        for i in 0..base.num_actions {
             max_pol_diff_2x = max_pol_diff_2x.max((p0[i] - p1[i]).abs());
         }
         for i in 0..4 {
@@ -1394,9 +1399,14 @@ fn test_widen_and_resize_net2wider_exact_and_expv5_roundtrip() {
         let (_p0, v0) = base.forward_infer(f);
         let (p1, v1) = re_192.forward_infer(f);
         let (p_ref, v_ref) = re_192.forward_infer_scalar_ref(f);
-        for i in 0..NUM_ACTIONS {
+        for i in 0..re_192.num_actions {
             assert!((p1[i] - p_ref[i]).abs() < 2e-4);
         }
+        assert!(
+            p1[re_192.num_actions..]
+                .iter()
+                .all(|x| x.is_infinite() && x.is_sign_negative())
+        );
         for i in 0..4 {
             assert!((v1[i] - v_ref[i]).abs() < 1e-5);
             mean_val_diff_192 += (v0[i] - v1[i]).abs();
@@ -1421,9 +1431,14 @@ fn test_widen_and_resize_net2wider_exact_and_expv5_roundtrip() {
     for f in &feat_bank {
         let (p1, v1) = re_256.forward_infer(f);
         let (p_ref, v_ref) = re_256.forward_infer_scalar_ref(f);
-        for i in 0..NUM_ACTIONS {
+        for i in 0..re_256.num_actions {
             assert!(p1[i].is_finite() && (p1[i] - p_ref[i]).abs() < 2e-4);
         }
+        assert!(
+            p1[re_256.num_actions..]
+                .iter()
+                .all(|x| x.is_infinite() && x.is_sign_negative())
+        );
         for i in 0..4 {
             assert!((0.0..=1.0).contains(&v1[i]) && (v1[i] - v_ref[i]).abs() < 1e-5);
         }

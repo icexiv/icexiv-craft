@@ -1107,6 +1107,9 @@ pub fn sim_keybind_and_rect(action: ExpertAction) -> (Option<String>, Option<Pix
         ExpertAction::CarefulObservation => ("HB3:8", 2, 7),
         ExpertAction::QuickInnovation => ("HB3:9", 2, 8),
         ExpertAction::StellarSteadyHand => return (Some("特殊1".to_string()), None),
+        ExpertAction::FinalAppraisal => ("HB3:10", 2, 9),
+        ExpertAction::TrainedEye => ("HB3:11", 2, 10),
+        ExpertAction::MaterialMiracle => return (Some("特殊2".to_string()), None),
     };
     let rect = PixelRect {
         x: 684.0 + f32::from(slot) * 46.0,

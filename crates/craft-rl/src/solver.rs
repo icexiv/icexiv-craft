@@ -11,9 +11,10 @@ use crate::finish_oracle::{
     UNLIMITED_FINISH_HORIZON, is_low_margin_for_finish, with_tls_finish_oracle,
 };
 use crate::neural::{
-    MlpPolicyValueEvaluator, RL_NUM_ACTIONS, StaticFeatureContext, UtilityWeights,
-    WEIGHTS_FORMAT_VERSION_V2, action_index, effective_target_quality, masked_log_softmax,
-    rl_terminal_reward, speed_pref_to_lambda, terminal_winrate, unified_terminal_reward,
+    MlpPolicyValueEvaluator, RL_ACTION_DIM_V5, RL_NUM_ACTIONS, StaticFeatureContext,
+    UtilityWeights, WEIGHTS_FORMAT_VERSION_V2, action_index, effective_target_quality,
+    masked_log_softmax, rl_terminal_reward, speed_pref_to_lambda, terminal_winrate,
+    unified_terminal_reward,
 };
 use craft_sim::{
     CraftCondition, ExpertAction, ExpertCombo, ExpertRecipeSpec, ExpertSim, ExpertState,
@@ -1104,6 +1105,8 @@ fn is_redundant_buff_refresh(state: &ExpertState, action: ExpertAction) -> bool 
             state.steady_hand_left >= 2
                 || (state.steady_hand_left >= 1 && state.condition != CraftCondition::Primed)
         }
+        // 最终确认：已激活时绝不重复刷新（避免 0 步 1 CP 无限空转）
+        ExpertAction::FinalAppraisal => state.buffs.final_appraisal > 0,
         _ => false,
     }
 }
@@ -1116,7 +1119,7 @@ fn is_instant_break(state: &ExpertState, spec: &ExpertRecipeSpec, action: Expert
         return false;
     }
     let p_gain = ExpertSim::progress_gain(state, spec, action);
-    state.progress.saturating_add(p_gain) < spec.max_progress
+    state.buffs.final_appraisal > 0 || state.progress.saturating_add(p_gain) < spec.max_progress
 }
 
 /// 判断动作是否属于「带失败概率（<100%）且一旦失手立即耐久归零炸炉」的赌命动作
@@ -3905,7 +3908,10 @@ fn hash_expert_state(s: &ExpertState) -> u64 {
         | (u64::from(flags) << 56);
     let w3 = u64::from(b.careful_observation_charges)
         | (u64::from(s.steady_hand_left) << 8)
-        | (u64::from(s.steady_hand_charges) << 16);
+        | (u64::from(s.steady_hand_charges) << 16)
+        | (u64::from(b.final_appraisal) << 24)
+        | (u64::from(s.material_miracle_left) << 32)
+        | (u64::from(s.material_miracle_charges) << 40);
     let a = wymix(w0 ^ 0xa076_1d64_78bd_642f, w1 ^ 0xe703_7ed1_a0b4_28db);
     let c = wymix(w2 ^ 0x8ebc_6af0_9c88_c6e3, w3 ^ 0x5899_65cc_7537_4cc3);
     wymix(a, c)
@@ -3933,7 +3939,9 @@ fn compute_spec_search_fingerprint(
     mix(&mut h, u64::from(spec.manipulation_unlocked));
     mix(&mut h, u64::from(spec.specialist));
     mix(&mut h, u64::from(spec.splendorous_good_bonus));
+    mix(&mut h, u64::from(spec.recipe_job_level));
     mix(&mut h, u64::from(spec.stellar_steady_hand_charges));
+    mix(&mut h, u64::from(spec.material_miracle_charges));
     mix(&mut h, u64::from(model_version));
     mix(&mut h, u64::from(is_sh_det));
     let tiers = spec.effective_quality_tiers();
@@ -4310,12 +4318,16 @@ fn legal_safe_actions_stack(
     state: &ExpertState,
     spec: &ExpertRecipeSpec,
     oracle_safe_mask: Option<&[bool; RL_NUM_ACTIONS]>,
+    model_num_actions: usize,
 ) -> (
     [ExpertAction; RL_NUM_ACTIONS],
     usize,
     [bool; RL_NUM_ACTIONS],
 ) {
     let has_recovery = has_safe_durability_recovery(state, spec);
+    // EXPV v1..v5 权重（34/35 动作）在 38 动作模拟器下安全掩蔽 3 个新增扩展动作（下标 35..38），
+    // 同时保留旧版 34 动作对下标 34（StellarSteadyHand）的先验注入兼容逻辑。
+    let action_limit = model_num_actions.clamp(RL_ACTION_DIM_V5, RL_NUM_ACTIONS);
     let mut all_legal = [ExpertAction::MuscleMemory; RL_NUM_ACTIONS];
     let mut all_len = 0usize;
     let mut all_mask = [false; RL_NUM_ACTIONS];
@@ -4328,7 +4340,7 @@ fn legal_safe_actions_stack(
     let mut oracle_len = 0usize;
     let mut oracle_mask = [false; RL_NUM_ACTIONS];
 
-    for (i, &act) in ExpertAction::ALL.iter().enumerate() {
+    for (i, &act) in ExpertAction::ALL[..action_limit].iter().enumerate() {
         if ExpertSim::is_legal(state, spec, act) {
             all_legal[all_len] = act;
             all_len += 1;
@@ -4343,6 +4355,17 @@ fn legal_safe_actions_stack(
                     oracle_len += 1;
                     oracle_mask[i] = true;
                 }
+            }
+        }
+    }
+
+    if all_len == 0 && action_limit < RL_NUM_ACTIONS {
+        for (offset, &act) in ExpertAction::ALL[action_limit..].iter().enumerate() {
+            let i = action_limit + offset;
+            if ExpertSim::is_legal(state, spec, act) {
+                all_legal[all_len] = act;
+                all_len += 1;
+                all_mask[i] = true;
             }
         }
     }
@@ -4412,7 +4435,8 @@ fn expand_rl_node(
         return create_terminal_rl_node(state, spec, eval_ctx, arena);
     }
 
-    let (candidates, cand_len, mask) = legal_safe_actions_stack(&state, spec, oracle_safe_mask);
+    let (candidates, cand_len, mask) =
+        legal_safe_actions_stack(&state, spec, oracle_safe_mask, eval_ctx.model_num_actions);
     if cand_len == 0 {
         let idx = arena.nodes.len();
         arena.nodes.push(RlDecisionNode {
@@ -4601,18 +4625,9 @@ fn ensure_chance_branches_expanded(
 
     let succ_rate = f32::from(ExpertSim::success_rate(cur_state, action)) / 100.0;
     let mut cond_buf = [(CraftCondition::Normal, 0.0f32); 10];
-    let cond_len = if action == ExpertAction::CarefulObservation {
-        spec.conditions.write_fresh_distribution(&mut cond_buf)
-    } else if !action.advances_step() {
-        cond_buf[0] = (cur_state.condition, 1.0);
-        1
-    } else {
-        spec.conditions.write_next_distribution_with_streak(
-            cur_state.condition,
-            cur_state.sturdy_streak,
-            &mut cond_buf,
-        )
-    };
+    let cond_len =
+        spec.conditions
+            .write_action_condition_distribution(cur_state, action, &mut cond_buf);
 
     let mut prob_sum = 0.0f32;
     let mut count = 0usize;
@@ -7806,17 +7821,9 @@ fn sample_next_state(
 ) -> ExpertState {
     let succ_rate = ExpertSim::success_rate(state, action);
     let succeeded = succ_rate >= 100 || (rng.next_f32() * 100.0) < f32::from(succ_rate);
-    let next_cond = if action == ExpertAction::CarefulObservation {
-        spec.conditions.sample_fresh(rng.next_f32())
-    } else if !action.advances_step() {
-        state.condition
-    } else {
-        spec.conditions.sample_next_with_streak(
-            state.condition,
-            state.sturdy_streak,
-            rng.next_f32(),
-        )
-    };
+    let next_cond = spec
+        .conditions
+        .sample_next_for_action(state, action, rng.next_f32());
     ExpertSim::apply_step(state, spec, action, succeeded, next_cond)
         .map(|o| o.next_state)
         .unwrap_or(*state)
@@ -8097,9 +8104,10 @@ fn compute_action_priors(
     for &act in legal {
         let mut w = 1.0f32;
 
-        // 1. 开炉首手：高难首选坚信，次选闲静
+        // 1. 开炉首手：高难首选坚信，次选闲静（非高难低级配方支持神速技巧）
         if state.step == 1 {
             match act {
+                ExpertAction::TrainedEye if qual_rem > 0 => w = 24.0,
                 ExpertAction::MuscleMemory => {
                     w = if spec.max_progress >= 5000 { 16.0 } else { 9.0 }
                 }
@@ -8194,6 +8202,16 @@ fn compute_action_priors(
                 } else {
                     w *= 3.8;
                 }
+            }
+            ExpertAction::FinalAppraisal => {
+                w *= 0.02;
+            }
+            ExpertAction::MaterialMiracle => {
+                w *= if state.material_miracle_left == 0 {
+                    6.0
+                } else {
+                    0.01
+                };
             }
             ExpertAction::RapidSynthesis if state.steady_hand_left > 0 && !progress_ready => {
                 w *= 10.5;
@@ -9524,7 +9542,9 @@ mod tests {
             conditions: ConditionWeights::from_entries(vec![(CraftCondition::Normal, 1.0)]),
             recipe_id: None,
             target_quality: None,
+            recipe_job_level: 100,
             stellar_steady_hand_charges: 0,
+            material_miracle_charges: 0,
             match_source: RecipeMatchSource::ManualPreset,
             splendorous_good_bonus: false,
             quality_tiers,

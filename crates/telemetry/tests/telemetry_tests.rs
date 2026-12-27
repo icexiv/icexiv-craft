@@ -358,6 +358,7 @@ fn buffs_mask_roundtrips_losslessly() {
         great_strides: 2,
         muscle_memory: 5,
         manipulation: 8,
+        final_appraisal: 4,
         combo: ExpertCombo::StandardTouch,
         expedience: true,
         trained_perfection_available: false,
@@ -386,6 +387,8 @@ fn physics_residual_ok_and_clean_transition_count_from_craft_log() {
         steady_hand_left: 0,
         steady_hand_charges: 0,
         sturdy_streak: 0,
+        material_miracle_left: 0,
+        material_miracle_charges: 0,
     };
     let mk_obs = || TelemetryObservation {
         durability: None,

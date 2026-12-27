@@ -941,7 +941,8 @@ fn puct_search_v5_with_arena(
     let lambda = lambda_from_u(u_cond);
     let feat_ctx = StaticFeatureContextV5::new(spec, quality_tiers, weights, u_cond);
 
-    let (root_legal, root_legal_len, _) = legal_actions_stack(root_state, spec, NUM_ACTIONS);
+    let (root_legal, root_legal_len, _) =
+        legal_actions_stack(root_state, spec, evaluator.model.num_actions);
     if root_legal_len == 0 {
         return None;
     }
@@ -1630,7 +1631,8 @@ fn gumbel_puct_search_v5_with_arena(
     let lambda = lambda_from_u(u_cond);
     let feat_ctx = StaticFeatureContextV5::new(spec, quality_tiers, weights, u_cond);
 
-    let (root_legal, root_legal_len, _) = legal_actions_stack(root_state, spec, NUM_ACTIONS);
+    let (root_legal, root_legal_len, _) =
+        legal_actions_stack(root_state, spec, evaluator.model.num_actions);
     if root_legal_len == 0 {
         return None;
     }

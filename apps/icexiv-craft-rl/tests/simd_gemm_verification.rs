@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use icexiv_craft_rl::features::{
-    CONDITION_ORDER, FEATURE_DIM_V5, NUM_ACTIONS, StaticFeatureContextV5, UtilityWeights,
-    encode_features_v5, legal_action_mask,
+    CONDITION_ORDER, FEATURE_DIM_V5, NUM_ACTIONS, NUM_ACTIONS_V5, StaticFeatureContextV5,
+    UtilityWeights, encode_features_v5, legal_action_mask,
 };
 use icexiv_craft_rl::nn::{
     BackwardScratch, BatchBackwardScratch, BatchForwardCache, BatchInferScratch, ForwardCache,
@@ -198,10 +198,10 @@ fn test_batch_backward_full_central_finite_difference_v5() {
             *x = rng.next_normal_f32() * 0.5;
         }
         // Legal mask with a diverse subset of actions including StellarSteadyHand (34)
-        for (a, slot) in masks[b].iter_mut().enumerate() {
+        for (a, slot) in masks[b].iter_mut().enumerate().take(NUM_ACTIONS_V5) {
             *slot = (a + b) % 3 != 0 || a == 34;
         }
-        target_actions[b] = (0..NUM_ACTIONS).find(|&a| masks[b][a]).unwrap();
+        target_actions[b] = (0..NUM_ACTIONS_V5).find(|&a| masks[b][a]).unwrap();
         target_values[b] = [
             rng.next_f32().clamp(0.05, 0.95),
             rng.next_f32().clamp(0.05, 0.95),
@@ -349,10 +349,10 @@ fn test_production_h128_b3_batch_backward_matches_single_and_fd() {
         for x in &mut xs[b] {
             *x = rng.next_normal_f32() * 0.4;
         }
-        for (a, slot) in masks[b].iter_mut().enumerate() {
+        for (a, slot) in masks[b].iter_mut().enumerate().take(NUM_ACTIONS_V5) {
             *slot = (a + b) % 2 == 0 || a == 34;
         }
-        target_actions[b] = (0..NUM_ACTIONS).find(|&a| masks[b][a]).unwrap();
+        target_actions[b] = (0..NUM_ACTIONS_V5).find(|&a| masks[b][a]).unwrap();
         target_values[b] = [0.2, 0.8, 0.4, 0.35];
     }
 
@@ -501,7 +501,7 @@ fn test_v1_weights_inference_numerical_equivalence() {
     assert_eq!(model.feature_dim, FEATURE_DIM_V5);
     assert_eq!(model.hidden_dim, 192);
     assert_eq!(model.blocks.len(), 3);
-    assert_eq!(model.num_actions, NUM_ACTIONS);
+    assert_eq!(model.num_actions, NUM_ACTIONS_V5);
     assert_eq!(model.num_value_heads, NUM_VALUE_HEADS_V5);
 
     let suite = build_frozen_universal_benchmark_suite(0x2026_E001);
@@ -593,7 +593,8 @@ fn test_v1_weights_inference_numerical_equivalence() {
     for f in &features_bank {
         x_batch.extend_from_slice(f);
     }
-    let mut pol_batch = vec![0.0f32; bs * NUM_ACTIONS];
+    let na = model.num_actions;
+    let mut pol_batch = vec![0.0f32; bs * na];
     let mut val_batch = vec![0.0f32; bs * NUM_VALUE_HEADS_V5];
     let mut infer_scratch = BatchInferScratch::default();
     model.forward_infer_batch(
@@ -614,10 +615,10 @@ fn test_v1_weights_inference_numerical_equivalence() {
     for (idx, f) in features_bank.iter().enumerate() {
         let (p1, v1) = model.forward_infer(f);
         let (pr, vr) = model.forward_infer_scalar_ref(f);
-        let pb = &pol_batch[idx * NUM_ACTIONS..(idx + 1) * NUM_ACTIONS];
+        let pb = &pol_batch[idx * na..(idx + 1) * na];
         let vb = &val_batch[idx * NUM_VALUE_HEADS_V5..(idx + 1) * NUM_VALUE_HEADS_V5];
 
-        for a in 0..NUM_ACTIONS {
+        for a in 0..na {
             max_1_vs_ref_pol = max_1_vs_ref_pol.max((p1[a] - pr[a]).abs());
             max_b_vs_ref_pol = max_b_vs_ref_pol.max((pb[a] - pr[a]).abs());
             max_b_vs_1_pol = max_b_vs_1_pol.max((pb[a] - p1[a]).abs());

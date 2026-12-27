@@ -3,10 +3,20 @@ use serde::{Deserialize, Serialize};
 use crate::types::{CraftCondition, CraftSessionOutcome, DoHJob};
 use crate::utility::{UtilityWeights, effective_target_quality};
 
-/// 高难制作动作总数（含第 35 动作「宇宙稳手」）
-pub const EXPERT_ACTION_COUNT: usize = 35;
+/// 制作动作总数（35 核心动作 + 3 扩展动作：最终确认 / 工匠的神速技巧 / 材料奇迹）
+pub const EXPERT_ACTION_COUNT: usize = 38;
 
-/// 高难制作动作全集（覆盖 100 级全部高难常用技能，包括专精动作「设计变动」与宇宙探索「宇宙稳手」）
+/// 宇宙探索「材料奇迹」生效期 6 球条件分布（与权威 7.55 规则逐项对齐）
+pub const MATERIAL_MIRACLE_DIST: [(CraftCondition, f32); 6] = [
+    (CraftCondition::Good, 0.15),
+    (CraftCondition::Centered, 0.20),
+    (CraftCondition::Sturdy, 0.20),
+    (CraftCondition::Pliant, 0.15),
+    (CraftCondition::Malleable, 0.15),
+    (CraftCondition::Primed, 0.15),
+];
+
+/// 制作动作全集（严格 Append-Only：0..35 顺序不可变，追加 35=FinalAppraisal / 36=TrainedEye / 37=MaterialMiracle）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExpertAction {
     MuscleMemory,
@@ -44,6 +54,9 @@ pub enum ExpertAction {
     TrainedPerfection,
     QuickInnovation,
     StellarSteadyHand,
+    FinalAppraisal,
+    TrainedEye,
+    MaterialMiracle,
 }
 
 impl ExpertAction {
@@ -83,9 +96,12 @@ impl ExpertAction {
         Self::TrainedPerfection,
         Self::QuickInnovation,
         Self::StellarSteadyHand,
+        Self::FinalAppraisal,
+        Self::TrainedEye,
+        Self::MaterialMiracle,
     ];
 
-    /// 返回在 [`Self::ALL`] 中的稳定位索引（0..35）
+    /// 返回在 [`Self::ALL`] 中的稳定位索引（0..38）
     pub const fn bit_index(self) -> u32 {
         match self {
             Self::MuscleMemory => 0,
@@ -123,6 +139,98 @@ impl ExpertAction {
             Self::TrainedPerfection => 32,
             Self::QuickInnovation => 33,
             Self::StellarSteadyHand => 34,
+            Self::FinalAppraisal => 35,
+            Self::TrainedEye => 36,
+            Self::MaterialMiracle => 37,
+        }
+    }
+
+    /// 跨工具/基准协议一致的 PascalCase 规范动作名（覆盖全部 38 动作）
+    pub const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::MuscleMemory => "MuscleMemory",
+            Self::Reflect => "Reflect",
+            Self::BasicSynthesis => "BasicSynthesis",
+            Self::CarefulSynthesis => "CarefulSynthesis",
+            Self::Groundwork => "Groundwork",
+            Self::RapidSynthesis => "RapidSynthesis",
+            Self::IntensiveSynthesis => "IntensiveSynthesis",
+            Self::PrudentSynthesis => "PrudentSynthesis",
+            Self::BasicTouch => "BasicTouch",
+            Self::StandardTouch => "StandardTouch",
+            Self::AdvancedTouch => "AdvancedTouch",
+            Self::PrudentTouch => "PrudentTouch",
+            Self::PreparatoryTouch => "PreparatoryTouch",
+            Self::HastyTouch => "HastyTouch",
+            Self::DaringTouch => "DaringTouch",
+            Self::PreciseTouch => "PreciseTouch",
+            Self::RefinedTouch => "RefinedTouch",
+            Self::ByregotsBlessing => "ByregotsBlessing",
+            Self::TrainedFinesse => "TrainedFinesse",
+            Self::DelicateSynthesis => "DelicateSynthesis",
+            Self::Veneration => "Veneration",
+            Self::Innovation => "Innovation",
+            Self::GreatStrides => "GreatStrides",
+            Self::Manipulation => "Manipulation",
+            Self::WasteNot => "WasteNot",
+            Self::WasteNot2 => "WasteNot2",
+            Self::MasterMend => "MasterMend",
+            Self::ImmaculateMend => "ImmaculateMend",
+            Self::Observe => "Observe",
+            Self::TricksOfTheTrade => "TricksOfTheTrade",
+            Self::HeartAndSoul => "HeartAndSoul",
+            Self::CarefulObservation => "CarefulObservation",
+            Self::TrainedPerfection => "TrainedPerfection",
+            Self::QuickInnovation => "QuickInnovation",
+            Self::StellarSteadyHand => "StellarSteadyHand",
+            Self::FinalAppraisal => "FinalAppraisal",
+            Self::TrainedEye => "TrainedEye",
+            Self::MaterialMiracle => "MaterialMiracle",
+        }
+    }
+
+    /// 由 PascalCase 规范动作名解析对应的 [`ExpertAction`]（覆盖全部 38 动作）
+    pub fn from_canonical_name(s: &str) -> Option<Self> {
+        match s {
+            "MuscleMemory" => Some(Self::MuscleMemory),
+            "Reflect" => Some(Self::Reflect),
+            "BasicSynthesis" => Some(Self::BasicSynthesis),
+            "CarefulSynthesis" => Some(Self::CarefulSynthesis),
+            "Groundwork" => Some(Self::Groundwork),
+            "RapidSynthesis" => Some(Self::RapidSynthesis),
+            "IntensiveSynthesis" => Some(Self::IntensiveSynthesis),
+            "PrudentSynthesis" => Some(Self::PrudentSynthesis),
+            "BasicTouch" => Some(Self::BasicTouch),
+            "StandardTouch" => Some(Self::StandardTouch),
+            "AdvancedTouch" => Some(Self::AdvancedTouch),
+            "PrudentTouch" => Some(Self::PrudentTouch),
+            "PreparatoryTouch" => Some(Self::PreparatoryTouch),
+            "HastyTouch" => Some(Self::HastyTouch),
+            "DaringTouch" => Some(Self::DaringTouch),
+            "PreciseTouch" => Some(Self::PreciseTouch),
+            "RefinedTouch" => Some(Self::RefinedTouch),
+            "ByregotsBlessing" => Some(Self::ByregotsBlessing),
+            "TrainedFinesse" => Some(Self::TrainedFinesse),
+            "DelicateSynthesis" => Some(Self::DelicateSynthesis),
+            "Veneration" => Some(Self::Veneration),
+            "Innovation" => Some(Self::Innovation),
+            "GreatStrides" => Some(Self::GreatStrides),
+            "Manipulation" => Some(Self::Manipulation),
+            "WasteNot" => Some(Self::WasteNot),
+            "WasteNot2" => Some(Self::WasteNot2),
+            "MasterMend" => Some(Self::MasterMend),
+            "ImmaculateMend" => Some(Self::ImmaculateMend),
+            "Observe" => Some(Self::Observe),
+            "TricksOfTheTrade" => Some(Self::TricksOfTheTrade),
+            "HeartAndSoul" => Some(Self::HeartAndSoul),
+            "CarefulObservation" => Some(Self::CarefulObservation),
+            "TrainedPerfection" => Some(Self::TrainedPerfection),
+            "QuickInnovation" => Some(Self::QuickInnovation),
+            "StellarSteadyHand" => Some(Self::StellarSteadyHand),
+            "FinalAppraisal" => Some(Self::FinalAppraisal),
+            "TrainedEye" => Some(Self::TrainedEye),
+            "MaterialMiracle" => Some(Self::MaterialMiracle),
+            _ => None,
         }
     }
 
@@ -163,12 +271,15 @@ impl ExpertAction {
             Self::TrainedPerfection => "工匠的绝技",
             Self::QuickInnovation => "快速改革",
             Self::StellarSteadyHand => "宇宙稳手",
+            Self::FinalAppraisal => "最终确认",
+            Self::TrainedEye => "工匠的神速技巧",
+            Self::MaterialMiracle => "材料奇迹",
         }
     }
 
     pub const fn level_requirement(self) -> u8 {
         match self {
-            Self::BasicSynthesis => 1,
+            Self::BasicSynthesis | Self::MaterialMiracle => 1,
             Self::BasicTouch => 5,
             Self::MasterMend => 7,
             Self::RapidSynthesis | Self::HastyTouch => 9,
@@ -177,6 +288,7 @@ impl ExpertAction {
             Self::StandardTouch => 18,
             Self::GreatStrides => 21,
             Self::Innovation => 26,
+            Self::FinalAppraisal => 42,
             Self::WasteNot2 => 47,
             Self::ByregotsBlessing => 50,
             Self::PreciseTouch => 53,
@@ -191,6 +303,7 @@ impl ExpertAction {
             Self::Groundwork => 72,
             Self::DelicateSynthesis => 76,
             Self::IntensiveSynthesis => 78,
+            Self::TrainedEye => 80,
             Self::HeartAndSoul => 86,
             Self::PrudentSynthesis => 88,
             Self::TrainedFinesse | Self::StellarSteadyHand => 90,
@@ -205,8 +318,41 @@ impl ExpertAction {
     pub const fn advances_step(self) -> bool {
         !matches!(
             self,
-            Self::HeartAndSoul | Self::CarefulObservation | Self::QuickInnovation
+            Self::HeartAndSoul
+                | Self::CarefulObservation
+                | Self::QuickInnovation
+                | Self::FinalAppraisal
+                | Self::MaterialMiracle
         )
+    }
+
+    /// 是否触发新一轮状态球抽取（不推进工次的技能中仅「设计变动」与「材料奇迹」会刷新状态球）
+    pub const fn rolls_condition(self) -> bool {
+        self.advances_step() || matches!(self, Self::CarefulObservation | Self::MaterialMiracle)
+    }
+
+    /// 游戏内技能动画耗时（秒）：Buff/回复/任务技为 2s，作业/加工技为 3s（用于扣减「材料奇迹」45s 计时）
+    pub const fn animation_seconds(self) -> u8 {
+        match self {
+            Self::WasteNot
+            | Self::WasteNot2
+            | Self::Veneration
+            | Self::Innovation
+            | Self::GreatStrides
+            | Self::Manipulation
+            | Self::MasterMend
+            | Self::ImmaculateMend
+            | Self::Observe
+            | Self::TricksOfTheTrade
+            | Self::FinalAppraisal
+            | Self::HeartAndSoul
+            | Self::CarefulObservation
+            | Self::TrainedPerfection
+            | Self::QuickInnovation
+            | Self::StellarSteadyHand
+            | Self::MaterialMiracle => 2,
+            _ => 3,
+        }
     }
 
     /// 是否属于进展类技能
@@ -241,6 +387,7 @@ impl ExpertAction {
                 | Self::ByregotsBlessing
                 | Self::TrainedFinesse
                 | Self::DelicateSynthesis
+                | Self::TrainedEye
         )
     }
 
@@ -299,6 +446,9 @@ pub struct ExpertBuffs {
     pub great_strides: u8,
     pub muscle_memory: u8,
     pub manipulation: u8,
+    /// 「最终确认」剩余回合数（0..=7；施放设 5，长持续 Primed 设 7；进展溢出时截断为 max_progress - 1 并立即消耗）
+    #[serde(default)]
+    pub final_appraisal: u8,
     pub combo: ExpertCombo,
     /// 仓促成功后触发的「冒进预备」标志（允许下回合使用冒进，持续 1 回合）
     pub expedience: bool,
@@ -321,6 +471,7 @@ impl Default for ExpertBuffs {
             great_strides: 0,
             muscle_memory: 0,
             manipulation: 0,
+            final_appraisal: 0,
             combo: ExpertCombo::None,
             expedience: false,
             trained_perfection_available: true,
@@ -357,6 +508,9 @@ impl ExpertBuffs {
         }
         if self.great_strides > 0 {
             out.push(format!("阔步{}", self.great_strides));
+        }
+        if self.final_appraisal > 0 {
+            out.push(format!("终确{}", self.final_appraisal));
         }
         if self.trained_perfection_active {
             out.push("绝技激活".to_string());
@@ -851,14 +1005,27 @@ impl ConditionWeights {
         len
     }
 
-    /// 零堆分配栈上写入下一步状态球的精确条件转移分布（与 [`Self::next_distribution_with_streak`] 严格一致）
+    /// 零堆分配栈上写入宇宙探索「材料奇迹」6 球固定分布（始终写入 6 项）
     #[inline]
-    pub fn write_next_distribution_with_streak(
+    pub fn write_material_miracle_distribution(out: &mut [(CraftCondition, f32); 10]) -> usize {
+        for (dst, &entry) in out.iter_mut().zip(MATERIAL_MIRACLE_DIST.iter()) {
+            *dst = entry;
+        }
+        MATERIAL_MIRACLE_DIST.len()
+    }
+
+    /// 零堆分配栈上写入下一步状态球的精确条件转移分布（支持 `MaterialMiracle` 生效期 6 球分布覆盖）
+    #[inline]
+    pub fn write_next_distribution_with_streak_and_miracle(
         &self,
         current: CraftCondition,
         sturdy_streak: u8,
+        material_miracle_active: bool,
         out: &mut [(CraftCondition, f32); 10],
     ) -> usize {
+        if material_miracle_active {
+            return Self::write_material_miracle_distribution(out);
+        }
         match current {
             CraftCondition::Excellent => {
                 out[0] = (CraftCondition::Poor, 1.0);
@@ -916,6 +1083,38 @@ impl ConditionWeights {
             }
         }
         len
+    }
+
+    /// 零堆分配栈上写入下一步状态球的精确条件转移分布（与 [`Self::next_distribution_with_streak`] 严格一致）
+    #[inline]
+    pub fn write_next_distribution_with_streak(
+        &self,
+        current: CraftCondition,
+        sturdy_streak: u8,
+        out: &mut [(CraftCondition, f32); 10],
+    ) -> usize {
+        self.write_next_distribution_with_streak_and_miracle(current, sturdy_streak, false, out)
+    }
+
+    /// 零堆分配栈上写入在 `state` 下执行 `action` 后的精确下一状态球分布（自动处理不抽球、材料奇迹 6 球分布、设计变动新鲜重随与常规转移）
+    #[inline]
+    pub fn write_action_condition_distribution(
+        &self,
+        state: &ExpertState,
+        action: ExpertAction,
+        out: &mut [(CraftCondition, f32); 10],
+    ) -> usize {
+        if !action.rolls_condition() {
+            out[0] = (state.condition, 1.0);
+            return 1;
+        }
+        if action == ExpertAction::MaterialMiracle || state.material_miracle_left > 0 {
+            return Self::write_material_miracle_distribution(out);
+        }
+        if action == ExpertAction::CarefulObservation {
+            return self.write_fresh_distribution(out);
+        }
+        self.write_next_distribution_with_streak(state.condition, state.sturdy_streak, out)
     }
 
     /// 新鲜抽样分布（用于「设计变动」`CarefulObservation` 强制重随球色，等价于 `h = 0`）
@@ -1086,6 +1285,42 @@ impl ConditionWeights {
     pub fn sample_next(&self, current: CraftCondition, u: f32) -> CraftCondition {
         self.sample_next_with_streak(current, 0, u)
     }
+
+    /// 使用均匀随机数 `u ∈ [0, 1)` 按宇宙探索「材料奇迹」6 球分布采样下一状态球
+    #[inline]
+    pub fn sample_material_miracle(u: f32) -> CraftCondition {
+        let mut acc = 0.0f32;
+        for &(cond, prob) in &MATERIAL_MIRACLE_DIST {
+            acc += prob;
+            if u < acc {
+                return cond;
+            }
+        }
+        MATERIAL_MIRACLE_DIST
+            .last()
+            .map(|(c, _)| *c)
+            .unwrap_or(CraftCondition::Good)
+    }
+
+    /// 使用均匀随机数 `u ∈ [0, 1)` 采样在 `state` 下执行 `action` 后的下一状态球
+    #[inline]
+    pub fn sample_next_for_action(
+        &self,
+        state: &ExpertState,
+        action: ExpertAction,
+        u: f32,
+    ) -> CraftCondition {
+        if !action.rolls_condition() {
+            return state.condition;
+        }
+        if action == ExpertAction::MaterialMiracle || state.material_miracle_left > 0 {
+            return Self::sample_material_miracle(u);
+        }
+        if action == ExpertAction::CarefulObservation {
+            return self.sample_fresh(u);
+        }
+        self.sample_next_with_streak(state.condition, state.sturdy_streak, u)
+    }
 }
 
 /// 配方识别来源元数据（用于 UI/Overlay 来源标签、跨职业提示与兜底校准策略）
@@ -1136,9 +1371,15 @@ pub struct ExpertRecipeSpec {
     /// 可选：游戏内「完成所需品质」门槛（如高难「损毁的水道部件」为 `Some(31500)`）
     #[serde(default)]
     pub target_quality: Option<u32>,
+    /// 配方对应制作职业等级（来自 `RecipeLevelTable.ClassJobLevel`，默认 `0` 以兼容历史序列化；用于判定 `TrainedEye` 等级差 `>= 10`）
+    #[serde(default)]
+    pub recipe_job_level: u8,
     /// 宇宙探索稳手次数（普通配方为 0）
     #[serde(default)]
     pub stellar_steady_hand_charges: u8,
+    /// 宇宙探索「材料奇迹」任务技可用次数（0..=4，普通配方为 0）
+    #[serde(default)]
+    pub material_miracle_charges: u8,
     /// 识别来源标签元数据
     #[serde(default)]
     pub match_source: RecipeMatchSource,
@@ -1298,6 +1539,12 @@ pub struct ExpertState {
     /// 可观测连续 `Sturdy`（结实）回合计数（仅在 `RobustHmm` 校准模式下维护；非结实或传统模式下恒为 `0`）
     #[serde(default)]
     pub sturdy_streak: u8,
+    /// 宇宙探索「材料奇迹」剩余生效时长（单位：秒，0..=45；激活置 45，后续每动作按动画耗时扣 2s/3s）
+    #[serde(default)]
+    pub material_miracle_left: u8,
+    /// 本炉剩余「材料奇迹」充能次数（0..=4，非宇宙探索配方为 `0`）
+    #[serde(default)]
+    pub material_miracle_charges: u8,
 }
 
 impl ExpertState {
@@ -1323,14 +1570,19 @@ impl ExpertState {
             steady_hand_left: 0,
             steady_hand_charges: spec.stellar_steady_hand_charges,
             sturdy_streak: 0,
+            material_miracle_left: 0,
+            material_miracle_charges: spec.material_miracle_charges,
         }
     }
 
-    /// 返回面向 HUD / UI 展示的活跃 Buff 胶囊（含激活中的宇宙稳手）
+    /// 返回面向 HUD / UI 展示的活跃 Buff 胶囊（含激活中的宇宙稳手与材料奇迹）
     pub fn active_buff_capsules(&self) -> Vec<String> {
         let mut out = self.buffs.active_capsules();
         if self.steady_hand_left > 0 {
             out.push(format!("稳手{}", self.steady_hand_left));
+        }
+        if self.material_miracle_left > 0 {
+            out.push(format!("奇迹{}s", self.material_miracle_left));
         }
         out
     }
@@ -1394,7 +1646,9 @@ impl ExpertSim {
             | ExpertAction::CarefulObservation
             | ExpertAction::TrainedPerfection
             | ExpertAction::QuickInnovation
-            | ExpertAction::StellarSteadyHand => 0,
+            | ExpertAction::StellarSteadyHand
+            | ExpertAction::MaterialMiracle => 0,
+            ExpertAction::FinalAppraisal => 1,
             ExpertAction::MuscleMemory
             | ExpertAction::Reflect
             | ExpertAction::IntensiveSynthesis => 6,
@@ -1430,6 +1684,7 @@ impl ExpertSim {
             ExpertAction::Manipulation => 96,
             ExpertAction::WasteNot2 => 98,
             ExpertAction::ImmaculateMend => 112,
+            ExpertAction::TrainedEye => 250,
         };
 
         if state.condition == CraftCondition::Pliant {
@@ -1502,6 +1757,11 @@ impl ExpertSim {
 
         match action {
             ExpertAction::MuscleMemory | ExpertAction::Reflect => state.step == 1,
+            ExpertAction::TrainedEye => {
+                state.step == 1
+                    && !spec.is_expert
+                    && spec.job_level >= spec.recipe_job_level.saturating_add(10)
+            }
             ExpertAction::Manipulation => spec.manipulation_unlocked,
             ExpertAction::PrudentSynthesis | ExpertAction::PrudentTouch => {
                 state.buffs.waste_not == 0
@@ -1533,6 +1793,9 @@ impl ExpertSim {
                     && state.buffs.innovation == 0
             }
             ExpertAction::StellarSteadyHand => state.steady_hand_charges > 0,
+            ExpertAction::MaterialMiracle => {
+                state.material_miracle_charges > 0 && state.material_miracle_left == 0
+            }
             _ => true,
         }
     }
@@ -1595,25 +1858,29 @@ impl ExpertSim {
             _ => return 0,
         };
 
-        let mm_bonus = if state.buffs.muscle_memory > 0 {
+        let mm_bonus: u32 = if state.buffs.muscle_memory > 0 {
             100
         } else {
             0
         };
-        let vene_bonus = if state.buffs.veneration > 0 { 50 } else { 0 };
-        let eff_pct = 100 + mm_bonus + vene_bonus;
+        let vene_bonus: u32 = if state.buffs.veneration > 0 { 50 } else { 0 };
+        let eff_pct: u32 = 100 + mm_bonus + vene_bonus;
         let cond_num: u32 = match state.condition {
             CraftCondition::Malleable => 3,
             _ => 2,
         };
         // floor(base_progress * potency / 100 * eff_pct / 100 * cond_num / 2)
-        // 保持与 FF14 游戏内整除规则一致
-        let base_p = spec.base_progress * potency * eff_pct / 10_000;
-        base_p * cond_num / 2
+        // 保持与 FF14 游戏内整除规则一致（u64 中间计算避免高 base_progress 溢出）
+        let base_p =
+            u64::from(spec.base_progress) * u64::from(potency) * u64::from(eff_pct) / 10_000;
+        (base_p * u64::from(cond_num) / 2) as u32
     }
 
     /// 计算单步品质增量（未截断至上限）
     pub fn quality_gain(state: &ExpertState, spec: &ExpertRecipeSpec, action: ExpertAction) -> u32 {
+        if action == ExpertAction::TrainedEye {
+            return spec.max_quality.saturating_sub(state.quality);
+        }
         let potency: u32 = match action {
             ExpertAction::BasicTouch
             | ExpertAction::PrudentTouch
@@ -1698,20 +1965,29 @@ impl ExpertSim {
 
         let mut progress_gain = 0u32;
         let mut quality_gain = 0u32;
+        let mut final_appraisal_triggered = false;
         if succeeded {
             progress_gain = Self::progress_gain(state, spec, action);
             quality_gain = Self::quality_gain(state, spec, action);
-            next.progress = next
-                .progress
-                .saturating_add(progress_gain)
-                .min(spec.max_progress);
-            next.quality = next
-                .quality
-                .saturating_add(quality_gain)
-                .min(spec.max_quality);
+            if progress_gain > 0 {
+                let raw_prog = next.progress.saturating_add(progress_gain);
+                if raw_prog >= spec.max_progress && next.buffs.final_appraisal > 0 {
+                    next.progress = spec.max_progress.saturating_sub(1);
+                    next.buffs.final_appraisal = 0;
+                    final_appraisal_triggered = true;
+                } else {
+                    next.progress = raw_prog.min(spec.max_progress);
+                }
+            }
+            if quality_gain > 0 {
+                next.quality = next
+                    .quality
+                    .saturating_add(quality_gain)
+                    .min(spec.max_quality);
+            }
         }
 
-        // 1. 进展满或耐久归零立即结束（掌握无法在 0 耐久时救活）
+        // 1. 进展满或耐久归零立即结束（掌握无法在 0 耐久时救活；最终确认截断进展但同回合 0 耐仍判炸炉）
         if next.is_terminal(spec) {
             if action.advances_step() {
                 next.step = next.step.saturating_add(1);
@@ -1726,11 +2002,11 @@ impl ExpertSim {
             });
         }
 
-        // 2. 更新内静（成功品质技能 +1，集中/坯料/精炼/闲静额外 +1，比尔格清零）
+        // 2. 更新内静（成功品质技能 +1，集中/坯料/精炼/闲静额外 +1，比尔格清零；工匠的神速技巧绝不增加内静）
         if succeeded && action.is_quality_action() && spec.job_level >= 11 {
             if action == ExpertAction::ByregotsBlessing {
                 next.buffs.inner_quiet = 0;
-            } else {
+            } else if action != ExpertAction::TrainedEye {
                 let extra = matches!(
                     action,
                     ExpertAction::Reflect
@@ -1777,7 +2053,14 @@ impl ExpertSim {
             ExpertCombo::None
         };
 
-        // 5. 若本动作推进工次：先按 FF14 结算顺序重置将要被覆写的掌握状态，再触发已有掌握回耐久并递减回合 Buff
+        // 5. 若「材料奇迹」在本动作执行前已生效，按本动作动画时长（2s/3s）扣减剩余时间
+        if state.material_miracle_left > 0 && action != ExpertAction::MaterialMiracle {
+            next.material_miracle_left = next
+                .material_miracle_left
+                .saturating_sub(action.animation_seconds());
+        }
+
+        // 6. 若本动作推进工次：先按 FF14 结算顺序重置将要被覆写的掌握状态，再触发已有掌握回耐久并递减回合 Buff
         //    （重开「掌握」当回合不会触发旧掌握的 +5 回耐）
         if action == ExpertAction::Manipulation {
             next.buffs.manipulation = 0;
@@ -1793,11 +2076,14 @@ impl ExpertSim {
             next.buffs.great_strides = next.buffs.great_strides.saturating_sub(1);
             next.buffs.muscle_memory = next.buffs.muscle_memory.saturating_sub(1);
             next.buffs.manipulation = next.buffs.manipulation.saturating_sub(1);
+            if !final_appraisal_triggered {
+                next.buffs.final_appraisal = next.buffs.final_appraisal.saturating_sub(1);
+            }
             next.steady_hand_left = next.steady_hand_left.saturating_sub(1);
             next.buffs.expedience = false;
         }
 
-        // 6. 施加本动作新产生的效果（长持续 Primed 时持续回合 +2）
+        // 7. 施加本动作新产生的效果（长持续 Primed 时持续回合 +2）
         match action {
             ExpertAction::MuscleMemory if succeeded => {
                 next.buffs.muscle_memory = 5 + primed_bonus;
@@ -1819,6 +2105,9 @@ impl ExpertSim {
             }
             ExpertAction::WasteNot2 => {
                 next.buffs.waste_not = 8 + primed_bonus;
+            }
+            ExpertAction::FinalAppraisal => {
+                next.buffs.final_appraisal = 5 + primed_bonus;
             }
             ExpertAction::MasterMend => {
                 next.durability = (next.durability + 30).min(spec.max_durability);
@@ -1852,13 +2141,23 @@ impl ExpertSim {
                 next.steady_hand_charges = next.steady_hand_charges.saturating_sub(1);
                 next.steady_hand_left = 3 + primed_bonus;
             }
+            ExpertAction::MaterialMiracle => {
+                next.material_miracle_charges = next.material_miracle_charges.saturating_sub(1);
+                next.material_miracle_left = 45;
+            }
             _ => {}
         }
 
-        // 7. 更新下一状态球及可观测连续结实计数（不推进工次且非设计变动时保持当前球色与计数不变）
-        if action == ExpertAction::CarefulObservation {
+        // 8. 更新下一状态球及可观测连续结实计数（材料奇迹生效期间与触发当回合 sturdy_streak 恒归 0）
+        let miracle_rolled =
+            action == ExpertAction::MaterialMiracle || state.material_miracle_left > 0;
+        if action == ExpertAction::MaterialMiracle {
             next.condition = next_condition;
-            next.sturdy_streak = if spec.conditions.tracks_sturdy_streak()
+            next.sturdy_streak = 0;
+        } else if action == ExpertAction::CarefulObservation {
+            next.condition = next_condition;
+            next.sturdy_streak = if !miracle_rolled
+                && spec.conditions.tracks_sturdy_streak()
                 && next_condition == CraftCondition::Sturdy
             {
                 1
@@ -1867,7 +2166,8 @@ impl ExpertSim {
             };
         } else if action.advances_step() {
             next.condition = next_condition;
-            next.sturdy_streak = if spec.conditions.tracks_sturdy_streak()
+            next.sturdy_streak = if !miracle_rolled
+                && spec.conditions.tracks_sturdy_streak()
                 && next_condition == CraftCondition::Sturdy
             {
                 state.sturdy_streak.saturating_add(1).min(12)
@@ -1896,15 +2196,11 @@ impl ExpertSim {
             return Vec::new();
         }
         let succ_rate = f32::from(Self::success_rate(state, action)) / 100.0;
-        let cond_dist: Vec<(CraftCondition, f32)> = if action == ExpertAction::CarefulObservation {
-            // 设计变动强制按 h=0 新鲜重随状态球
-            spec.conditions.fresh_distribution()
-        } else if !action.advances_step() {
-            vec![(state.condition, 1.0)]
-        } else {
+        let mut cond_buf = [(CraftCondition::Normal, 0.0f32); 10];
+        let cond_len =
             spec.conditions
-                .next_distribution_with_streak(state.condition, state.sturdy_streak)
-        };
+                .write_action_condition_distribution(state, action, &mut cond_buf);
+        let cond_dist = &cond_buf[..cond_len];
 
         let mut branches = Vec::new();
         for &(succeeded, s_prob) in &[(true, succ_rate), (false, 1.0 - succ_rate)] {
@@ -1923,7 +2219,7 @@ impl ExpertSim {
                 });
                 continue;
             }
-            for &(next_cond, c_prob) in &cond_dist {
+            for &(next_cond, c_prob) in cond_dist {
                 if c_prob <= 1e-6 {
                     continue;
                 }

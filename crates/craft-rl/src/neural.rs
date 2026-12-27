@@ -48,8 +48,8 @@ pub const RL_ACTION_DIM_V4: usize = 35;
 /// `EXPV v5` 权重动作空间维数（含第 35 动作 `StellarSteadyHand`）
 pub const RL_ACTION_DIM_V5: usize = 35;
 
-/// `ExpertAction::ALL` 动作空间维数
-pub const RL_NUM_ACTIONS: usize = RL_ACTION_DIM_V5;
+/// `ExpertAction::ALL` 动作空间维数（38：35 核心 + 3 扩展动作）
+pub const RL_NUM_ACTIONS: usize = craft_sim::EXPERT_ACTION_COUNT;
 
 /// 制作状态球总数（4 标准 + 6 高难）
 pub const RL_NUM_CONDITIONS: usize = 10;
@@ -158,7 +158,7 @@ pub const fn condition_index(cond: CraftCondition) -> usize {
     }
 }
 
-/// 动作规范下标 `[0..35)`，与 `ExpertAction::ALL` 严格一致
+/// 动作规范下标 `[0..38)`，与 `ExpertAction::ALL` 严格一致
 #[inline]
 pub const fn action_index(action: ExpertAction) -> usize {
     match action {
@@ -197,48 +197,15 @@ pub const fn action_index(action: ExpertAction) -> usize {
         ExpertAction::TrainedPerfection => 32,
         ExpertAction::QuickInnovation => 33,
         ExpertAction::StellarSteadyHand => 34,
+        ExpertAction::FinalAppraisal => 35,
+        ExpertAction::TrainedEye => 36,
+        ExpertAction::MaterialMiracle => 37,
     }
 }
 
 /// Checkpoint 头校验使用的稳定 ASCII 动作名
 pub const fn action_canonical_name(action: ExpertAction) -> &'static str {
-    match action {
-        ExpertAction::MuscleMemory => "MuscleMemory",
-        ExpertAction::Reflect => "Reflect",
-        ExpertAction::BasicSynthesis => "BasicSynthesis",
-        ExpertAction::CarefulSynthesis => "CarefulSynthesis",
-        ExpertAction::Groundwork => "Groundwork",
-        ExpertAction::RapidSynthesis => "RapidSynthesis",
-        ExpertAction::IntensiveSynthesis => "IntensiveSynthesis",
-        ExpertAction::PrudentSynthesis => "PrudentSynthesis",
-        ExpertAction::BasicTouch => "BasicTouch",
-        ExpertAction::StandardTouch => "StandardTouch",
-        ExpertAction::AdvancedTouch => "AdvancedTouch",
-        ExpertAction::PrudentTouch => "PrudentTouch",
-        ExpertAction::PreparatoryTouch => "PreparatoryTouch",
-        ExpertAction::HastyTouch => "HastyTouch",
-        ExpertAction::DaringTouch => "DaringTouch",
-        ExpertAction::PreciseTouch => "PreciseTouch",
-        ExpertAction::RefinedTouch => "RefinedTouch",
-        ExpertAction::ByregotsBlessing => "ByregotsBlessing",
-        ExpertAction::TrainedFinesse => "TrainedFinesse",
-        ExpertAction::DelicateSynthesis => "DelicateSynthesis",
-        ExpertAction::Veneration => "Veneration",
-        ExpertAction::Innovation => "Innovation",
-        ExpertAction::GreatStrides => "GreatStrides",
-        ExpertAction::Manipulation => "Manipulation",
-        ExpertAction::WasteNot => "WasteNot",
-        ExpertAction::WasteNot2 => "WasteNot2",
-        ExpertAction::MasterMend => "MasterMend",
-        ExpertAction::ImmaculateMend => "ImmaculateMend",
-        ExpertAction::Observe => "Observe",
-        ExpertAction::TricksOfTheTrade => "TricksOfTheTrade",
-        ExpertAction::HeartAndSoul => "HeartAndSoul",
-        ExpertAction::CarefulObservation => "CarefulObservation",
-        ExpertAction::TrainedPerfection => "TrainedPerfection",
-        ExpertAction::QuickInnovation => "QuickInnovation",
-        ExpertAction::StellarSteadyHand => "StellarSteadyHand",
-    }
+    action.canonical_name()
 }
 
 /// 兼容 `EXPV v1` 的终局奖励（`[0.0, 1.0]`）

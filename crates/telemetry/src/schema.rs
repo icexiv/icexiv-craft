@@ -534,6 +534,7 @@ pub const fn encode_buffs_mask(buffs: &ExpertBuffs, steady_hand_left: u8) -> u64
     }
     mask |= (buffs.careful_observation_charges as u64 & 0x7) << 35;
     mask |= (steady_hand_left as u64 & 0x7) << 38;
+    mask |= (buffs.final_appraisal as u64 & 0x7) << 41;
     mask
 }
 
@@ -552,6 +553,7 @@ pub const fn decode_buffs_mask(mask: u64) -> (ExpertBuffs, u8) {
         great_strides: ((mask >> 16) & 0x7) as u8,
         muscle_memory: ((mask >> 19) & 0xF) as u8,
         manipulation: ((mask >> 23) & 0xF) as u8,
+        final_appraisal: ((mask >> 41) & 0x7) as u8,
         combo,
         expedience: ((mask >> 29) & 1) != 0,
         trained_perfection_available: ((mask >> 30) & 1) != 0,

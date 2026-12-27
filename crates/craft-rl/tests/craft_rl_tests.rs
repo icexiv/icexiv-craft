@@ -318,3 +318,110 @@ fn set_seed_with_reset_search_cache_replays_deterministically() {
         );
     }
 }
+
+#[test]
+fn legacy_expv_v5_35_action_model_safely_masks_3_new_actions_under_38_action_sim() {
+    use craft_rl::{RL_ACTION_DIM_V5, RL_NUM_ACTIONS, encode_features, legal_action_mask};
+    use craft_sim::{ExpertSim, handle_material_preset};
+
+    assert_eq!(RL_ACTION_DIM_V5, 35);
+    assert_eq!(RL_NUM_ACTIONS, 38);
+
+    // Roundtrip a 35-action EXPV v5 checkpoint
+    let model = ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 32, 2);
+    let bytes = model.to_bytes();
+    let loaded = ResMlpModel::from_bytes(&bytes).expect("load EXPV v5 35-action bytes");
+    assert_eq!(loaded.num_actions(), 35);
+
+    // Build a step-1 non-expert Lv80 recipe with MaterialMiracle charges so ALL 3 new actions are legal!
+    let prof = CrafterProfile {
+        level: 100,
+        craftsmanship: 5600,
+        control: 5500,
+        cp: 700,
+        manipulation: true,
+        heart_and_soul: true,
+        quick_innovation: true,
+        food: None,
+        potion: None,
+        splendorous_good_bonus: false,
+    };
+    let mut spec = handle_material_preset(&prof);
+    spec.is_expert = false;
+    spec.recipe_job_level = 80;
+    spec.material_miracle_charges = 2;
+    let init = ExpertState::initial(&spec);
+
+    assert!(ExpertSim::is_legal(
+        &init,
+        &spec,
+        ExpertAction::FinalAppraisal
+    ));
+    assert!(ExpertSim::is_legal(&init, &spec, ExpertAction::TrainedEye));
+    assert!(ExpertSim::is_legal(
+        &init,
+        &spec,
+        ExpertAction::MaterialMiracle
+    ));
+
+    // 1. Raw evaluator must return 0.0 probability for indices 35..38 and finite probabilities summing to 1.0
+    let evaluator = Arc::new(MlpPolicyValueEvaluator::new(loaded, None));
+    let feat = encode_features(&init, &spec);
+    let mask = legal_action_mask(&init, &spec);
+    assert!(mask[35] && mask[36] && mask[37]);
+    let (probs, vp) = evaluator.evaluate_raw_full(&feat, &mask);
+    assert_eq!(probs[35], 0.0);
+    assert_eq!(probs[36], 0.0);
+    assert_eq!(probs[37], 0.0);
+    assert!((probs.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    assert!(vp.value.is_finite());
+
+    // 2. Both PUCT and SH-Det solvers must run cleanly without crashing or recommending actions 35..38
+    let puct_solver = ExpertOnlineSolver::rl_puct(
+        evaluator.clone(),
+        ExpertSolverConfig {
+            budget_ms: 30,
+            num_threads: 1,
+            top_k: 5,
+            seed: 42,
+            ..Default::default()
+        },
+    );
+    let out_puct = puct_solver.solve(&init, &spec);
+    assert!(!out_puct.recommendations.is_empty());
+    for rec in &out_puct.recommendations {
+        assert!(
+            (rec.action.bit_index() as usize) < 35,
+            "EXPV v5 PUCT must mask 3 new actions, got {:?}",
+            rec.action
+        );
+    }
+
+    let sh_solver = ExpertOnlineSolver::rl_sh_det(
+        evaluator,
+        ExpertSolverConfig {
+            budget_ms: 30,
+            num_threads: 1,
+            top_k: 5,
+            seed: 42,
+            ..Default::default()
+        },
+    )
+    .with_sh_det_config(ShDetConfig {
+        max_considered_actions: 8,
+        c_visit: 50.0,
+        c_scale: 0.10,
+        rescale_q: false,
+        interior_selection: GumbelInteriorSelection::DualPuct,
+        max_sims: Some(32),
+    });
+    let out_sh = sh_solver.solve(&init, &spec);
+    assert!(!out_sh.recommendations.is_empty());
+    for rec in &out_sh.recommendations {
+        assert!(
+            (rec.action.bit_index() as usize) < 35,
+            "EXPV v5 SH-Det must mask 3 new actions, got {:?}",
+            rec.action
+        );
+    }
+}

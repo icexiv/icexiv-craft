@@ -2672,7 +2672,12 @@ impl AppState {
         }
     }
 
-    /// Returns `true` when the loaded `FFXIV.cfg` specifies Exclusive Fullscreen (`ScreenMode=2`),
+    /// `FFXIV.cfg` `ScreenMode` mapping (note: NOT ordered like the in-game radio buttons):
+    /// - `0` = 普通窗口模式 (Windowed)
+    /// - `1` = 全屏模式（独占全屏 / Exclusive Fullscreen）
+    /// - `2` = 窗口全屏模式（无边框 / Borderless Windowed）
+    ///
+    /// Returns `true` when the loaded `FFXIV.cfg` specifies Exclusive Fullscreen (`ScreenMode=1`),
     /// reading `cfg.get("ScreenMode")` first and falling back to `cfg.screen_mode`.
     pub fn is_ffxiv_exclusive_fullscreen(&self) -> bool {
         self.dat_snapshot.as_ref().is_some_and(|snap| {
@@ -2680,7 +2685,7 @@ impl AppState {
                 .get("ScreenMode")
                 .and_then(|v| v.trim().parse::<u32>().ok())
                 .unwrap_or(snap.cfg.screen_mode)
-                == 2
+                == 1
         })
     }
 

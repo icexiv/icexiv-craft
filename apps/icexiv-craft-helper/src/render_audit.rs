@@ -663,7 +663,7 @@ pub fn render_winfix3_hud_wrap_png(out_path: &Path) -> Result<(), String> {
         raw_addon.extend_from_slice(&0u32.to_le_bytes());
     }
     let addon = icexiv_data::dat::AddonData::parse(&raw_addon).map_err(|e| e.to_string())?;
-    let cfg = icexiv_data::dat::FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t0\nScreenMode\t1\n")
+    let cfg = icexiv_data::dat::FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t0\nScreenMode\t2\n")
         .map_err(|e| e.to_string())?;
     let snap = ffprofile::FfxivProfileSnapshot {
         config_dir: PathBuf::from("mock"),
@@ -772,16 +772,17 @@ pub fn render_winfix3_hud_wrap_png(out_path: &Path) -> Result<(), String> {
     canvas.save(out_path).map_err(|e| e.to_string())
 }
 
-/// Headless side-by-side render (`2200×900`) verifying Winfix-3 item #4 (`ScreenMode=2` exclusive fullscreen):
+/// Headless side-by-side render (`2200×900`) verifying Winfix-3 item #4 (`ScreenMode=1` exclusive fullscreen;
+/// in `FFXIV.cfg`, `0`=普通窗口, `1`=全屏模式/独占全屏, `2`=窗口全屏模式/无边框):
 /// - Left: Homepage idle area showing the friendly yellow exclusive-fullscreen guidance banner
 /// - Right: Settings Tab 2「游戏与目录」showing the exclusive-fullscreen banner + updated capture card note
 pub fn render_winfix3_fullscreen_tip_png(out_path: &Path) -> Result<(), String> {
-    let cfg = icexiv_data::dat::FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t0\nScreenMode\t2\n")
+    let cfg = icexiv_data::dat::FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t0\nScreenMode\t1\n")
         .map_err(|e| e.to_string())?;
     let snap = ffprofile::FfxivProfileSnapshot {
         config_dir: PathBuf::from("mock"),
-        character_dir: PathBuf::from("mock/FFXIV_CHR_SCREENMODE2"),
-        character_id: "FFXIV_CHR_SCREENMODE2".to_string(),
+        character_dir: PathBuf::from("mock/FFXIV_CHR_SCREENMODE1"),
+        character_id: "FFXIV_CHR_SCREENMODE1".to_string(),
         cfg,
         addon: icexiv_data::dat::AddonData::default(),
         hotbar: icexiv_data::dat::HotbarData::default(),
@@ -989,7 +990,7 @@ pub fn render_refactor_suspended_ui_png(out_path: &Path) -> Result<(), String> {
     let mut state = AppState::audit_live_state(false, false);
     if let Some(ref mut snap) = state.dat_snapshot {
         snap.cfg =
-            icexiv_data::dat::FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t0\nScreenMode\t1\n")
+            icexiv_data::dat::FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t0\nScreenMode\t2\n")
                 .unwrap_or_default();
     }
     state.live.monitoring = true;

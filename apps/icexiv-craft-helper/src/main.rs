@@ -4517,7 +4517,7 @@ mod tests {
     }
 
     #[test]
-    fn winfix3_exclusive_fullscreen_screenmode2_detection_and_banners() {
+    fn winfix3_exclusive_fullscreen_screenmode1_detection_and_banners() {
         let mk_snap = |mode: u32| {
             let cfg = icexiv_data::dat::FfxivCfg::parse(&format!(
                 "UiBaseScale\t2\nUiHighScale\t0\nScreenMode\t{mode}\n"
@@ -4537,8 +4537,12 @@ mod tests {
             }
         };
 
-        // ScreenMode=0 (windowed) and ScreenMode=1 (borderless) must NOT trigger warning
-        for mode in [0u32, 1u32] {
+        // FFXIV.cfg ScreenMode mapping:
+        //   0 = 普通窗口模式 (Windowed)
+        //   1 = 全屏模式（独占全屏 / Exclusive Fullscreen）
+        //   2 = 窗口全屏模式（无边框 / Borderless Windowed）
+        // ScreenMode=0 (windowed) and ScreenMode=2 (borderless windowed) must NOT trigger warning.
+        for mode in [0u32, 2u32] {
             let mut s = AppState::audit_live_idle_state(false);
             s.dat_snapshot = Some(mk_snap(mode));
             assert!(!s.is_ffxiv_exclusive_fullscreen());
@@ -4548,11 +4552,39 @@ mod tests {
                 texts.iter().all(|t| !t.text.contains("独占全屏")),
                 "ScreenMode={mode} must not show exclusive fullscreen banner on home"
             );
+
+            let mut settings = AppState::audit_settings_state(false);
+            settings.settings_tab = crate::state::SettingsTab::Game;
+            settings.dat_snapshot = Some(mk_snap(mode));
+            let (_, set_out) = render_audit::render_state_to_image(&mut settings, 1180, 960);
+            let set_texts = render_audit::collect_text_shapes(&set_out);
+            assert!(
+                set_texts
+                    .iter()
+                    .all(|t| !t.text.contains("全屏模式（独占全屏）")),
+                "ScreenMode={mode} must not show exclusive fullscreen banner on Settings -> 游戏与目录"
+            );
         }
 
-        // ScreenMode=2 (exclusive fullscreen) MUST show clear guidance on Home idle AND Settings Tab 2
+        // Fallback path when raw_values omits "ScreenMode" and only `cfg.screen_mode` is set.
+        for (mode, expected) in [(0u32, false), (1u32, true), (2u32, false)] {
+            let mut s = AppState::audit_live_idle_state(false);
+            let mut snap = mk_snap(0);
+            snap.cfg = icexiv_data::dat::FfxivCfg {
+                screen_mode: mode,
+                ..Default::default()
+            };
+            s.dat_snapshot = Some(snap);
+            assert_eq!(
+                s.is_ffxiv_exclusive_fullscreen(),
+                expected,
+                "fallback cfg.screen_mode={mode} should report exclusive_fullscreen={expected}"
+            );
+        }
+
+        // ScreenMode=1 (exclusive fullscreen) MUST show clear guidance on Home idle AND Settings Tab 2
         let mut home = AppState::audit_live_idle_state(false);
-        home.dat_snapshot = Some(mk_snap(2));
+        home.dat_snapshot = Some(mk_snap(1));
         assert!(home.is_ffxiv_exclusive_fullscreen());
         let (_, home_out) = render_audit::render_state_to_image(&mut home, 1180, 820);
         let home_texts = render_audit::collect_text_shapes(&home_out);
@@ -4571,7 +4603,7 @@ mod tests {
 
         let mut settings = AppState::audit_settings_state(false);
         settings.settings_tab = crate::state::SettingsTab::Game;
-        settings.dat_snapshot = Some(mk_snap(2));
+        settings.dat_snapshot = Some(mk_snap(1));
         let (_, set_out) = render_audit::render_state_to_image(&mut settings, 1180, 960);
         let set_texts = render_audit::collect_text_shapes(&set_out);
         assert!(

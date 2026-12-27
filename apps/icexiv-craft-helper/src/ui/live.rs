@@ -101,7 +101,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
         ui.add_space(10.0);
     }
 
-    // 2c. Friendly yellow callout on idle home when FFXIV.cfg uses Exclusive Fullscreen (ScreenMode=2)
+    // 2c. Friendly yellow callout on idle home when FFXIV.cfg uses Exclusive Fullscreen
+    //     (ScreenMode=1; 0=普通窗口, 1=全屏模式/独占全屏, 2=窗口全屏模式/无边框)
     if !state.live.is_crafting && !state.sim_mode && state.is_ffxiv_exclusive_fullscreen() {
         exclusive_fullscreen_guidance_banner(ui, p);
         ui.add_space(10.0);

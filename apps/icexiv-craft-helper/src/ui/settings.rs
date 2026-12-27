@@ -488,6 +488,7 @@ fn ffxiv_paths_and_dat_card(
             });
         }
 
+        // FFXIV.cfg ScreenMode: 0=普通窗口, 1=全屏模式（独占全屏）, 2=窗口全屏模式（无边框）
         if state.is_ffxiv_exclusive_fullscreen() {
             ui.add_space(7.0);
             egui::Frame::new()

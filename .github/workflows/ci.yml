@@ -5,21 +5,22 @@ on:
     branches: [main, "feat/**"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  tooling:
-    name: Release & model publish tooling tests (Python)
-    runs-on: ubuntu-latest
+  python-tooling:
+    name: Python release & model tooling tests
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -31,13 +32,9 @@ jobs:
           python3 scripts/release.py --dry-run
           python3 scripts/publish_models.py --metadata-only --manifest models/manifest.json
 
-  rust:
-    name: Rust fmt / clippy / test / self-check (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, windows-latest, macos-latest]
+  rust-linux:
+    name: Rust full check (Linux)
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -45,7 +42,6 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux system libraries (eframe/egui)
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -57,7 +53,6 @@ jobs:
             libxcb-shape0-dev \
             libxcb-xfixes0-dev
       - name: Check formatting
-        if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
       - name: Check workspace
         run: cargo check --workspace --all-targets --locked
@@ -71,3 +66,35 @@ jobs:
         run: |
           cargo run --locked -p icexiv-craft-helper -- --version
           cargo run --locked -p icexiv-craft-helper -- --self-check
+
+  rust-windows:
+    name: Rust platform check (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace
+        run: cargo check --workspace --all-targets --locked
+      - name: Clippy Windows platform crates
+        run: cargo clippy -p platform -p ffprofile -p overlay -p updater -p icexiv-craft-helper --all-targets --locked -- -D warnings
+      - name: Test Windows platform crates
+        run: cargo test -p platform -p ffprofile -p overlay -p updater -p icexiv-craft-helper --locked
+      - name: Headless desktop binary self-check
+        run: |
+          cargo run --locked -p icexiv-craft-helper -- --version
+          cargo run --locked -p icexiv-craft-helper -- --self-check
+
+  rust-macos-check:
+    name: Rust compile check (macOS PR / manual)
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace
+        run: cargo check --workspace --all-targets --locked

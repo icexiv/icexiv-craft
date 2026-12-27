@@ -11,8 +11,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use craft_rl::{
-    ExpertOnlineSolver, ExpertSolveOutput, ExpertSolverConfig, ExpertSolverEngine,
-    MlpPolicyValueEvaluator, SpeedPreferenceMode,
+    CollectibleGoalMode, ExpertOnlineSolver, ExpertSolveOutput, ExpertSolverConfig,
+    ExpertSolverEngine, MlpPolicyValueEvaluator, SpeedPreferenceMode,
 };
 use craft_session::{
     CraftSessionMachine, ExpertStateTracker, LimitsDecision, RecipeLimitsStabilizer, SessionInput,
@@ -182,6 +182,7 @@ pub struct SharedWorkerConfig {
     pub profile: CrafterProfile,
     pub pinned_spec: Option<ExpertRecipeSpec>,
     pub speed_preference: SpeedPreferenceMode,
+    pub collectible_goal_mode: CollectibleGoalMode,
     pub calibration: GeometryCalibration,
     pub capture_backend_preference: CaptureBackendPreference,
     pub snapshot: Option<FfxivProfileSnapshot>,
@@ -282,6 +283,7 @@ struct SolveConfigSignature {
     utility_weight_bits: [u32; 4],
     solver_engine: ExpertSolverEngine,
     speed_pref_bits: (bool, u32),
+    collectible_goal_mode: CollectibleGoalMode,
     model_rev: u64,
     solver_rev: u64,
 }
@@ -291,6 +293,7 @@ struct CachedOnlineSolver {
     model_rev: u64,
     budget_ms: u64,
     speed_sig: (bool, u32),
+    collectible_goal_mode: CollectibleGoalMode,
     solver: ExpertOnlineSolver,
 }
 
@@ -820,6 +823,7 @@ impl LiveCopilotPipeline {
             ],
             solver_engine: effective_engine,
             speed_pref_bits: cfg.speed_preference.signature_bits(),
+            collectible_goal_mode: cfg.collectible_goal_mode,
             model_rev: cfg.model_rev,
             solver_rev: cfg.solver_rev,
         };
@@ -842,6 +846,7 @@ impl LiveCopilotPipeline {
                         && entry.model_rev == cfg.model_rev
                         && entry.budget_ms == budget_ms
                         && entry.speed_sig == speed_sig
+                        && entry.collectible_goal_mode == cfg.collectible_goal_mode
             );
             if need_rebuild {
                 self.cached_solver = Some(CachedOnlineSolver {
@@ -849,6 +854,7 @@ impl LiveCopilotPipeline {
                     model_rev: cfg.model_rev,
                     budget_ms,
                     speed_sig,
+                    collectible_goal_mode: cfg.collectible_goal_mode,
                     solver: ExpertOnlineSolver::with_engine(
                         effective_engine,
                         rl_model,
@@ -856,6 +862,7 @@ impl LiveCopilotPipeline {
                             budget_ms,
                             num_threads: 4,
                             speed_preference: cfg.speed_preference,
+                            collectible_goal_mode: cfg.collectible_goal_mode,
                             ..Default::default()
                         },
                     ),

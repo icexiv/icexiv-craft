@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use craft_rl::SpeedPreferenceMode;
+use craft_rl::{CollectibleGoalMode, SpeedPreferenceMode};
 use craft_sim::{CrafterProfile, CrafterProfileSet, DoHJob};
 use ffprofile::GeometryCalibration;
 use local_api::DEFAULT_LOCAL_API_PORT;
@@ -283,6 +283,8 @@ pub struct AppConfig {
     pub roi_calibration: GeometryCalibration,
     pub speed_auto: bool,
     pub speed_manual_u: f32,
+    #[serde(default)]
+    pub collectible_goal_mode: CollectibleGoalMode,
     pub active_model_id: Option<String>,
     #[serde(default)]
     pub active_model_path: Option<PathBuf>,
@@ -346,6 +348,7 @@ impl Default for AppConfig {
             roi_calibration: GeometryCalibration::default(),
             speed_auto: true,
             speed_manual_u: 0.50,
+            collectible_goal_mode: CollectibleGoalMode::MultiTier,
             active_model_id: None,
             active_model_path: None,
             local_api_enabled: false,

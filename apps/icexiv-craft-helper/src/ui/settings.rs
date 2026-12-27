@@ -1,3 +1,4 @@
+use craft_rl::CollectibleGoalMode;
 use craft_sim::DoHJob;
 use eframe::egui;
 use rl_models::{CompatibilityStatus, ModelCapabilities, ModelEntry};
@@ -32,6 +33,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
             capture_backend_card(ui, state, p, actions);
         }
         SettingsTab::Model => {
+            solver_goal_card(ui, state, p, actions);
+            ui.add_space(10.0);
             models_card(ui, state, p, actions);
             ui.add_space(10.0);
             updater_card(ui, state, p, actions);
@@ -876,6 +879,54 @@ fn capture_backend_card(
 }
 
 // ── Tab 3: 模型与更新 ──────────────────────────────────────────────────────────────────
+
+fn solver_goal_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Vec<Message>) {
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(12.0, 6.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("多档收藏目标")
+                        .size(14.0)
+                        .strong()
+                        .color(p.text),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
+            );
+            let is_multi = state.config.collectible_goal_mode == CollectibleGoalMode::MultiTier;
+            let (multi_r, top_r) = segmented_toggle_2(
+                ui,
+                "collectible_goal_mode_toggle",
+                "多档保底",
+                "冲最高档",
+                is_multi,
+                26.0,
+                p,
+            );
+            if multi_r.clicked() {
+                actions.push(Message::SetCollectibleGoalMode(
+                    CollectibleGoalMode::MultiTier,
+                ));
+            }
+            if top_r.clicked() {
+                actions.push(Message::SetCollectibleGoalMode(
+                    CollectibleGoalMode::TopTier,
+                ));
+            }
+        });
+        ui.add_space(5.0);
+        let hint = match state.config.collectible_goal_mode {
+            CollectibleGoalMode::MultiTier => {
+                "默认多档保底权重，稳健兼顾低中档提交；仅作用于多档收藏品与宇宙探索三档配方"
+            }
+            CollectibleGoalMode::TopTier => {
+                "冲最高档模式，按单最高档门槛优化以提升满档率；常规 HQ 与单一硬门槛配方不受影响"
+            }
+        };
+        ui.label(egui::RichText::new(hint).size(12.0).color(p.text_muted));
+    });
+}
 
 fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Vec<Message>) {
     let active = &state.active_model;

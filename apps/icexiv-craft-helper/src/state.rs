@@ -7,7 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use craft_rl::{
-    ExpertSolverEngine, RlModelMetadata, compute_auto_speed_pref, speed_pref_to_lambda,
+    CollectibleGoalMode, ExpertSolverEngine, RlModelMetadata, compute_auto_speed_pref,
+    speed_pref_to_lambda,
 };
 use craft_session::{
     SessionPersistOp, SessionPhase, SessionStepRecord, SessionTerminalKind, SessionTransition,
@@ -640,6 +641,7 @@ pub enum Message {
     ResetRoiOffset,
     SetSpeedAuto(bool),
     SetSpeedManualU(f32),
+    SetCollectibleGoalMode(CollectibleGoalMode),
     // Production job switcher & crafter stats manual override
     SelectJob(DoHJob),
     EnterManualStatsOverride,
@@ -1257,6 +1259,7 @@ impl AppState {
             profile: self.effective_profile(),
             pinned_spec: None,
             speed_preference: self.config.speed_mode(),
+            collectible_goal_mode: self.config.collectible_goal_mode,
             calibration: self.config.roi_calibration,
             capture_backend_preference: self.config.capture_backend_preference,
             snapshot: self.dat_snapshot.clone(),
@@ -2921,6 +2924,17 @@ impl AppState {
                     self.sim_sync_config_and_resolve();
                 }
             }
+            Message::SetCollectibleGoalMode(mode) => {
+                if self.config.collectible_goal_mode != mode {
+                    self.config.collectible_goal_mode = mode;
+                    self.solver_rev = self.solver_rev.wrapping_add(1);
+                    self.push_worker_config();
+                    self.persist_config();
+                    if self.sim_mode {
+                        self.sim_sync_config_and_resolve();
+                    }
+                }
+            }
             Message::SelectJob(job) => {
                 if self.config.selected_job != job {
                     self.config.selected_job = job;
@@ -3521,6 +3535,7 @@ impl AppState {
         let profile = self.effective_profile();
         let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
         let speed_pref = self.config.speed_mode();
+        sandbox.collectible_goal_mode = self.config.collectible_goal_mode;
         let out = sandbox.load_scene(scene, job, &profile, rl_model, speed_pref);
         self.sim_sandbox = Some(sandbox);
         self.page = NavPage::Live;
@@ -3538,6 +3553,7 @@ impl AppState {
         let profile = self.effective_profile();
         let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
         let speed_pref = self.config.speed_mode();
+        sandbox.collectible_goal_mode = self.config.collectible_goal_mode;
         let out = sandbox.step_recommended(&profile, rl_model, speed_pref);
         self.sim_sandbox = Some(sandbox);
         self.apply_sim_frame_output(out);
@@ -3551,6 +3567,7 @@ impl AppState {
         let profile = self.effective_profile();
         let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
         let speed_pref = self.config.speed_mode();
+        sandbox.collectible_goal_mode = self.config.collectible_goal_mode;
         let out = sandbox.start_new_craft(kind, job, &profile, rl_model, speed_pref);
         self.sim_sandbox = Some(sandbox);
         self.page = NavPage::Live;
@@ -3568,6 +3585,7 @@ impl AppState {
         let profile = self.effective_profile();
         let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
         let speed_pref = self.config.speed_mode();
+        sandbox.collectible_goal_mode = self.config.collectible_goal_mode;
         let out = sandbox.set_condition(cond, &profile, rl_model, speed_pref);
         self.sim_sandbox = Some(sandbox);
         self.apply_sim_frame_output(out);
@@ -3580,6 +3598,7 @@ impl AppState {
         let profile = self.effective_profile();
         let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
         let speed_pref = self.config.speed_mode();
+        sandbox.collectible_goal_mode = self.config.collectible_goal_mode;
         let out = sandbox.sync_config_and_resolve(&profile, rl_model, speed_pref);
         self.sim_sandbox = Some(sandbox);
         self.apply_sim_frame_output(out);

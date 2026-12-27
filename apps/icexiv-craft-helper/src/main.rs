@@ -915,6 +915,7 @@ mod tests {
             profile: prof.clone(),
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -1179,6 +1180,7 @@ mod tests {
             profile: profile.clone(),
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -1552,6 +1554,7 @@ mod tests {
             profile,
             pinned_spec: Some(init_spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -1788,6 +1791,7 @@ mod tests {
             profile,
             pinned_spec: Some(init_spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -1949,6 +1953,7 @@ mod tests {
             profile,
             pinned_spec: Some(init_spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -2916,6 +2921,7 @@ mod tests {
             profile: profile.clone(),
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -3932,6 +3938,7 @@ mod tests {
             profile,
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -4045,6 +4052,7 @@ mod tests {
             profile,
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -4547,5 +4555,185 @@ mod tests {
                 .any(|t| t.text.contains("独占全屏模式不可抓帧或叠加浮层")),
             "expected exclusive fullscreen note in 抓帧方案 card"
         );
+    }
+
+    #[test]
+    fn collectible_goal_mode_persistence_worker_sig_and_headless_settings_render() {
+        use craft_rl::CollectibleGoalMode;
+        use std::cell::Cell;
+
+        // 1. Legacy config JSON omitting `collectible_goal_mode` defaults cleanly to MultiTier.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "icexiv-goal-mode-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp test dir");
+        let cfg_path = tmp_dir.join("legacy_config.json");
+        std::fs::write(&cfg_path, r#"{"speed_auto": true, "speed_manual_u": 0.5}"#)
+            .expect("write legacy config");
+        let loaded_legacy = crate::config::AppConfig::load_from(&cfg_path);
+        assert_eq!(
+            loaded_legacy.collectible_goal_mode,
+            CollectibleGoalMode::MultiTier
+        );
+
+        // 2. Switching to TopTier persists cleanly, bumps solver_rev, and reloads as TopTier.
+        let mut settings = AppState::audit_settings_state(false);
+        settings.config_path = tmp_dir.join("persisted_config.json");
+        settings.sim_mode = false;
+        settings.settings_tab = crate::state::SettingsTab::Model;
+        let rev_before = settings.solver_rev;
+        settings.update(Message::SetCollectibleGoalMode(
+            CollectibleGoalMode::TopTier,
+        ));
+        assert_eq!(
+            settings.config.collectible_goal_mode,
+            CollectibleGoalMode::TopTier
+        );
+        assert_ne!(settings.solver_rev, rev_before);
+        let reloaded = crate::config::AppConfig::load_from(&settings.config_path);
+        assert_eq!(reloaded.collectible_goal_mode, CollectibleGoalMode::TopTier);
+
+        // 3. Changing `collectible_goal_mode` in SharedWorkerConfig invalidates SolveConfigSignature
+        //    and triggers immediate re-solve in LiveCopilotPipeline without state change.
+        let prof = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+        let init_spec = damaged_waterway_component_preset(&prof);
+        let mut pipeline = LiveCopilotPipeline::new(init_spec, 0);
+        let mut worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile: prof,
+            pinned_spec: None,
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: CollectibleGoalMode::MultiTier,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 1,
+            reset_seq: 0,
+            local_api: None,
+        };
+        let obs = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(60, 60)),
+            progress: Some(ValuePair::new(0, 11250)),
+            quality: Some(ValuePair::new(0, 31520)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Normal),
+            ..SynthesisObservation::default()
+        };
+        let solve_calls = Cell::new(0usize);
+        let on_solve = |_step: u16| solve_calls.set(solve_calls.get() + 1);
+        let _ = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs.clone(),
+                None,
+                None,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1000,
+                Some(&on_solve),
+            )
+            .expect("first ingest");
+        assert_eq!(solve_calls.get(), 1);
+
+        // Identical frame + identical config must hit cache (0 extra solves).
+        let _ = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs.clone(),
+                None,
+                None,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1200,
+                Some(&on_solve),
+            )
+            .expect("second ingest cached");
+        assert_eq!(solve_calls.get(), 1);
+
+        // Toggling collectible_goal_mode alone (even with unchanged solver_rev) MUST trigger re-solve!
+        worker_cfg.collectible_goal_mode = CollectibleGoalMode::TopTier;
+        let _ = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs,
+                None,
+                None,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1400,
+                Some(&on_solve),
+            )
+            .expect("third ingest after goal mode toggle");
+        assert_eq!(
+            solve_calls.get(),
+            2,
+            "toggling collectible_goal_mode must invalidate SolveConfigSignature and trigger re-solve"
+        );
+
+        // 4. Headless egui render check on Settings -> 模型与更新 in both MultiTier and TopTier states.
+        for (mode, expected_hint) in [
+            (CollectibleGoalMode::MultiTier, "默认多档保底权重"),
+            (CollectibleGoalMode::TopTier, "冲最高档模式"),
+        ] {
+            let mut ui_state = AppState::audit_settings_state(false);
+            ui_state.settings_tab = crate::state::SettingsTab::Model;
+            ui_state.config.collectible_goal_mode = mode;
+            let (img, out) = render_audit::render_state_to_image(&mut ui_state, 1180, 960);
+            assert_eq!(img.width(), 1180);
+            assert_eq!(img.height(), 960);
+            let texts = render_audit::collect_text_shapes(&out);
+            for required in ["多档收藏目标", "多档保底", "冲最高档", expected_hint] {
+                assert!(
+                    texts.iter().any(|t| t.text.contains(required)),
+                    "Settings Tab Model ({mode:?}) missing text '{required}'"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

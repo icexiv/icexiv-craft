@@ -10,8 +10,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft_rl::{
-    ExpertOnlineSolver, ExpertSolveOutput, ExpertSolverConfig, ExpertSolverEngine,
-    MlpPolicyValueEvaluator, SpeedPreferenceMode,
+    CollectibleGoalMode, ExpertOnlineSolver, ExpertSolveOutput, ExpertSolverConfig,
+    ExpertSolverEngine, MlpPolicyValueEvaluator, SpeedPreferenceMode,
 };
 use craft_session::normal_750_recipe_preset;
 use craft_sim::{
@@ -140,6 +140,7 @@ struct CachedSimSolver {
     model_ptr: usize,
     budget_ms: u64,
     speed_sig: (bool, u32),
+    collectible_goal_mode: CollectibleGoalMode,
     solver: ExpertOnlineSolver,
 }
 
@@ -151,6 +152,7 @@ pub struct SimSandbox {
     pub state: Option<ExpertState>,
     pub last_solve: Option<ExpertSolveOutput>,
     pub hidden_hotbar_actions: HashSet<ExpertAction>,
+    pub collectible_goal_mode: CollectibleGoalMode,
     cached_solver: Option<CachedSimSolver>,
     chart_points: Vec<ChartPoint>,
     steps_history: Vec<HistoryStep>,
@@ -169,6 +171,7 @@ impl SimSandbox {
             state: None,
             last_solve: None,
             hidden_hotbar_actions: HashSet::new(),
+            collectible_goal_mode: CollectibleGoalMode::MultiTier,
             cached_solver: None,
             chart_points: Vec::new(),
             steps_history: Vec::new(),
@@ -226,6 +229,7 @@ impl SimSandbox {
             .as_ref()
             .map_or(0usize, |m| Arc::as_ptr(m) as usize);
         let speed_sig = speed_pref.signature_bits();
+        let goal_mode = self.collectible_goal_mode;
         let need_rebuild = !matches!(
             &self.cached_solver,
             Some(entry)
@@ -233,6 +237,7 @@ impl SimSandbox {
                     && entry.model_ptr == model_ptr
                     && entry.budget_ms == budget_ms
                     && entry.speed_sig == speed_sig
+                    && entry.collectible_goal_mode == goal_mode
         );
         if need_rebuild {
             let seed = self.next_u64();
@@ -241,6 +246,7 @@ impl SimSandbox {
                 model_ptr,
                 budget_ms,
                 speed_sig,
+                collectible_goal_mode: goal_mode,
                 solver: ExpertOnlineSolver::with_engine(
                     engine,
                     rl_model,
@@ -248,6 +254,7 @@ impl SimSandbox {
                         budget_ms,
                         num_threads: 4,
                         speed_preference: speed_pref,
+                        collectible_goal_mode: goal_mode,
                         seed,
                         ..Default::default()
                     },

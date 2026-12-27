@@ -165,12 +165,20 @@ impl WindowCalibration {
 pub struct SynthesisWindowRois {
     pub abort_button: NormalizedRect,
     pub durability: NormalizedRect,
+    /// 耐久数字正下方 `synthesis.uld` id=87..94 的 8 个 `14×14` 耐久方块槽位区（用于耐久物理交叉校验）
+    #[serde(default = "default_durability_blocks_roi")]
+    pub durability_blocks: NormalizedRect,
     pub progress: NormalizedRect,
     pub quality: NormalizedRect,
     pub hq_rate: NormalizedRect,
     pub condition_orb: NormalizedRect,
     pub condition_text: NormalizedRect,
     pub step_count: NormalizedRect,
+}
+
+const fn default_durability_blocks_roi() -> NormalizedRect {
+    // 严格对应 `synthesis.uld` id=87..94 的 8 个 14×14 逻辑槽位（13 逻辑像素等距，总宽 105 / 476 ≈ 0.221）
+    NormalizedRect::new(0.025, 0.288, 0.221, 0.042)
 }
 
 impl SynthesisWindowRois {
@@ -203,6 +211,7 @@ impl Default for SynthesisWindowRois {
         Self {
             abort_button: NormalizedRect::new(0.736, 0.890, 0.235, 0.055),
             durability: NormalizedRect::new(0.029, 0.222, 0.224, 0.064),
+            durability_blocks: default_durability_blocks_roi(),
             progress: NormalizedRect::new(0.780, 0.186, 0.198, 0.070),
             quality: NormalizedRect::new(0.780, 0.292, 0.198, 0.072),
             hq_rate: NormalizedRect::new(0.278, 0.364, 0.235, 0.070),

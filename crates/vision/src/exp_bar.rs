@@ -7,7 +7,7 @@ use image::{RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::{AnchorPrior, ExpBarRois, WindowCalibration};
-use crate::digit_ocr::{DigitReadMode, read_uint};
+use crate::digit_ocr::{DigitFontFamily, DigitReadMode, read_uint_with_family};
 use crate::text_match::{
     best_shift_zncc, rasterize_text_template, resample_bilinear, shared_cjk_font,
 };
@@ -409,10 +409,12 @@ fn read_level_from_token(
 
     let sub = imageops::crop_imm(row_rgba, cx0, cy0, cx1 - cx0, cy1 - cy0).to_image();
     // 优先使用 HudOverlay 模式（带描边过滤）；若在合成暗底图上失败再兜底 DarkPanel
-    let read = read_uint(&sub, DigitReadMode::HudOverlay)
-        .or_else(|| read_uint(&sub, DigitReadMode::DarkPanel));
+    let read = read_uint_with_family(&sub, DigitReadMode::HudOverlay, DigitFontFamily::Regular)
+        .or_else(|| {
+            read_uint_with_family(&sub, DigitReadMode::DarkPanel, DigitFontFamily::Regular)
+        });
     match read {
-        Some((val, conf)) if (1..=100).contains(&val) => (Some(val as u8), conf),
+        Some(res) if (1..=100).contains(&res.value) => (Some(res.value as u8), res.confidence),
         _ => (None, 0.0),
     }
 }

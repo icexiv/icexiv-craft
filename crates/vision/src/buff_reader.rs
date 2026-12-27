@@ -6,7 +6,7 @@ use image::{Rgba, RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::{NormalizedRect, WindowCalibration};
-use crate::digit_ocr::{DigitReadMode, read_uint};
+use crate::digit_ocr::{DigitFontFamily, DigitReadMode, read_uint_with_family};
 use crate::text_match::{rasterize_text_template, resample_bilinear, shared_cjk_font};
 
 /// FF14 `Synthesis` 制作窗口 Buff 面板标准网格维度（3 列 × 4 行，共 12 槽）
@@ -701,7 +701,12 @@ fn probe_small_duration(
     let (fw, fh) = frame.dimensions();
     let dur_px = syn_cal.to_clamped_pixel_rect(layout.duration_rect, fw, fh);
     let dur_crop = crop_rect(frame, dur_px)?;
-    let (v, conf) = read_uint(&dur_crop, DigitReadMode::DarkPanel)?;
+    let res = read_uint_with_family(
+        &dur_crop,
+        DigitReadMode::DarkPanel,
+        DigitFontFamily::Regular,
+    )?;
+    let (v, conf) = (res.value, res.confidence);
     if (1..=3).contains(&v) && conf >= 0.60 {
         Some((v as u8, conf))
     } else {
@@ -760,10 +765,14 @@ fn read_slot_value(
             // 某些简化测试图可能把层数画在名称下方，顺手做一次兜底检查
             let dur_px = syn_cal.to_clamped_pixel_rect(layout.duration_rect, fw, fh);
             if let Some(dur_crop) = crop_rect(frame, dur_px)
-                && let Some((v, conf)) = read_uint(&dur_crop, DigitReadMode::DarkPanel)
-                && (1..=10).contains(&v)
+                && let Some(res) = read_uint_with_family(
+                    &dur_crop,
+                    DigitReadMode::DarkPanel,
+                    DigitFontFamily::Regular,
+                )
+                && (1..=10).contains(&res.value)
             {
-                return (Some(v as u8), conf, true);
+                return (Some(res.value as u8), res.confidence, true);
             }
             (None, 0.0, false)
         }
@@ -775,10 +784,14 @@ fn read_slot_value(
             // 可带 1 回合数字也可视作布尔激活态
             let dur_px = syn_cal.to_clamped_pixel_rect(layout.duration_rect, fw, fh);
             if let Some(dur_crop) = crop_rect(frame, dur_px)
-                && let Some((v, conf)) = read_uint(&dur_crop, DigitReadMode::DarkPanel)
-                && (1..=3).contains(&v)
+                && let Some(res) = read_uint_with_family(
+                    &dur_crop,
+                    DigitReadMode::DarkPanel,
+                    DigitFontFamily::Regular,
+                )
+                && (1..=3).contains(&res.value)
             {
-                return (Some(v as u8), conf, true);
+                return (Some(res.value as u8), res.confidence, true);
             }
             (None, 0.95, true)
         }
@@ -788,10 +801,13 @@ fn read_slot_value(
             let Some(dur_crop) = crop_rect(frame, dur_px) else {
                 return (None, 0.0, false);
             };
-            if let Some((v, conf)) = read_uint(&dur_crop, DigitReadMode::DarkPanel)
-                && (1..=max_v).contains(&v)
+            if let Some(res) = read_uint_with_family(
+                &dur_crop,
+                DigitReadMode::DarkPanel,
+                DigitFontFamily::Regular,
+            ) && (1..=max_v).contains(&res.value)
             {
-                return (Some(v as u8), conf, true);
+                return (Some(res.value as u8), res.confidence, true);
             }
             (None, 0.0, false)
         }
@@ -803,10 +819,11 @@ fn read_slot_value(
 /// 失败或越界时降级为纯高亮白字隔离后再次调用 `DarkPanel`。
 fn read_inner_quiet_stack(badge_crop: &RgbaImage) -> Option<(u8, f32)> {
     let try_crop = |crop: &RgbaImage, max_val: u32| -> Option<(u8, f32)> {
-        if let Some((v, conf)) = read_uint(crop, DigitReadMode::HudOverlay)
-            && (1..=max_val).contains(&v)
+        if let Some(res) =
+            read_uint_with_family(crop, DigitReadMode::HudOverlay, DigitFontFamily::Regular)
+            && (1..=max_val).contains(&res.value)
         {
-            return Some((v as u8, conf));
+            return Some((res.value as u8, res.confidence));
         }
 
         // 兜底：仅保留低饱和高亮白字（过滤暖棕/金色内静头像底纹）再读 DarkPanel
@@ -826,10 +843,11 @@ fn read_inner_quiet_stack(badge_crop: &RgbaImage) -> Option<(u8, f32)> {
             }
         }
         if white_cnt >= 8
-            && let Some((v, conf)) = read_uint(&clean, DigitReadMode::DarkPanel)
-            && (1..=max_val).contains(&v)
+            && let Some(res) =
+                read_uint_with_family(&clean, DigitReadMode::DarkPanel, DigitFontFamily::Regular)
+            && (1..=max_val).contains(&res.value)
         {
-            return Some((v as u8, conf * 0.92));
+            return Some((res.value as u8, res.confidence * 0.92));
         }
         None
     };

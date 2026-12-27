@@ -1960,6 +1960,42 @@ impl AppState {
                 .map(|d| d.path.display().to_string())
                 .unwrap_or_default()
         };
+        self.try_init_native_font_bank();
+    }
+
+    /// 当配置或自动探测到 FF14 游戏安装目录时，一次性只读热加载原生数字字体库（零阻塞/容错回退）
+    pub fn try_init_native_font_bank(&self) {
+        if vision::is_native_font_bank_loaded() {
+            return;
+        }
+        let candidate = self
+            .config
+            .ffxiv_game_dir_override
+            .as_deref()
+            .or_else(|| self.detected_game_dirs.first().map(|d| d.path.as_path()));
+        let Some(game_dir) = candidate else {
+            return;
+        };
+        if !game_dir.is_dir() {
+            return;
+        }
+        match vision::init_native_font_bank(game_dir) {
+            Ok(summary) if !summary.already_loaded => {
+                tracing::info!(
+                    condensed = summary.condensed_glyphs,
+                    geometric = summary.geometric_glyphs,
+                    regular = summary.regular_glyphs,
+                    "loaded native FFXIV OCR digit font bank from local game directory"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "native FFXIV OCR font bank unavailable; using offline procedural prototypes"
+                );
+            }
+        }
     }
 
     fn clear_dat_snapshot(&mut self, summary: String, error: Option<String>) {

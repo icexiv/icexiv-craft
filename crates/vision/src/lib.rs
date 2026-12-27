@@ -8,6 +8,7 @@ pub mod condition;
 pub mod digit_ocr;
 pub mod dispatch;
 pub mod exp_bar;
+pub mod font_bank;
 pub mod gcd_detector;
 pub mod observation;
 pub mod reader;
@@ -34,18 +35,28 @@ pub use condition::{
     verify_condition_with_text,
 };
 pub use digit_ocr::{
-    ConnectedComponent, DigitReadMode, DigitReadResult, binarize_roi, extract_components,
-    extract_components_min, read_digit_string, read_digit_string_with_delimiters, read_fraction,
-    read_mmss, read_uint, select_dominant_line, split_wide_components,
+    ConnectedComponent, DigitAltCandidate, DigitFontFamily, DigitReadDetailed, DigitReadMode,
+    DigitReadResult, FractionReadResult, UintReadResult, binarize_roi, extract_components,
+    extract_components_min, read_digit_string, read_digit_string_with_bank,
+    read_digit_string_with_delimiters, read_digit_string_with_family, read_fraction,
+    read_fraction_with_bank, read_fraction_with_family, read_mmss, read_uint, read_uint_with_bank,
+    read_uint_with_family, select_dominant_line, split_wide_components,
 };
 pub use dispatch::{ActionDispatch, SkillDispatchTable};
 pub use exp_bar::{ExpBarReader, ExpBarReading, read_exp_text_row};
+pub use font_bank::{
+    FontBank, FontBankError, NativeFontLoadSummary, active_font_bank, init_native_font_bank,
+    is_native_font_bank_loaded, load_native_font_bank_from_dir, offline_font_bank,
+};
 pub use gcd_detector::{
     ALWAYS_AVAILABLE_GCD_ACTIONS, HotbarGcdConfig, HotbarGcdDetector, HotbarGcdReading,
     HotbarGcdSlot, measure_slot_inner_mean_v, unconditional_action_cp_cost,
 };
 pub use observation::{FrameObserver, SynthesisObservation, ValuePair, VisionError};
-pub use reader::{FrameReadOutput, SynthesisFrameReader};
+pub use reader::{
+    FrameReadOutput, SynthesisFrameReader, count_lit_durability_blocks, measure_cp_bar_fill_ratio,
+    reconcile_cp_with_bar, reconcile_durability_with_blocks,
+};
 pub use text_match::{
     ClosedVocabMatcher, FontArc, TextForegroundCrop, TextMatchCandidate, TextMatchResult,
     TextTemplate, best_shift_zncc, best_shift_zncc_range, extract_dark_panel_text_crop,

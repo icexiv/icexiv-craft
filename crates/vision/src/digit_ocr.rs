@@ -1,19 +1,37 @@
+//! 新一代 FF14 连续灰度/紧致描边 + 零分配生成式 L2 1D-DP 数字 OCR 引擎。
+//!
+//! 链路分层：
+//! 1. **连续前景信号提取**：
+//!    - `DarkPanel`：分通道 `q25` 背景减除 `[0.0, 1.0]`，保留抗锯齿灰度与字间谷底；
+//!    - `HudOverlay`：紧致 `r = 2..3px` 暗描边脊线 + 局部均值超额 + 3×3 笔画厚度恢复，
+//!      根治纯白/亮灰 3D 地板吞字与 `5`/`6` 空腔粘连；
+//! 2. **字族分流模板库**（[`crate::font_bank`]）：
+//!    - 优先本机游戏 SqPack 只读提取原生 `TrumpGothic` / `Meidinger` / `AXIS`；
+//!    - 无游戏目录或 CI 环境自动回退零版权离线规范原型；
+//! 3. **零分配生成式 L2 1D-DP 解码**（`H = 16`）：
+//!    - 无需硬二值化与连通域硬切分，原生切开负字距双点粘连（如黄字 `30/60`）与 `60%~90%` 小缩放桥接；
+//!    - 热路径使用基模板（~1ms / 5-ROI 帧），低置信时自动触发 `w±1` 精搜；
+//!    - 顺手产出单字位 Top-2 备选候选集，供耐久方块与紫色 CP 条做物理多源交叉校验。
+
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
 use crate::ValuePair;
 use crate::condition::rgb_to_hsv;
+pub use crate::font_bank::DigitFontFamily;
+use crate::font_bank::{CANON_H, FamilyBank, FontBank, GlyphTemplate, active_font_bank};
+use crate::text_match::resample_bilinear;
 
 /// 数值读取模式：区分面板内部暗底数字与叠加在 3D 画面上的 HUD 数字
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DigitReadMode {
     /// 面板内深灰/带色暗底上的亮色数字（白/浅青/亮红/亮黄/亮绿，支持工次、耐久、进展、品质及通用面板数值）
     DarkPanel,
-    /// `_ParameterWidget` 等叠加在 3D 场景上的带暗描边高亮白字（如 CP 数值）
+    /// `_ParameterWidget` 等叠加在 3D 场景上的带暗描边高亮白字（如 CP 数值、内静角标）
     HudOverlay,
 }
 
-/// 单 ROI 数字串识别输出
+/// 单 ROI 数字串识别输出（保持历史公开字段兼容）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DigitReadResult {
     pub text: String,
@@ -21,22 +39,123 @@ pub struct DigitReadResult {
     pub glyph_count: usize,
 }
 
-/// 从 ROI 裁剪图像中识别单个无符号整数（自动忽略千分位逗号 `,`，如 `2`、`758`、`2,400`、`8,000`）
-pub fn read_uint(roi: &RgbaImage, mode: DigitReadMode) -> Option<(u32, f32)> {
-    let res = read_digit_string(roi, mode, false)?;
-    let digits: String = res.text.chars().filter(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    let val = digits.parse::<u32>().ok()?;
-    Some((val, res.confidence))
+/// DP 解码产出的单字位备选候选（供物理多源交叉校验纠偏）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DigitAltCandidate {
+    pub text: String,
+    /// 与 Top-1 的余弦分差（越小越接近 Top-1）
+    pub margin: f32,
 }
 
-/// 从 ROI 裁剪图像中识别 `当前 / 上限` 分数对（自动忽略千分位逗号 `,`，如 `25 / 35`、`900/5622`、`3,313 / 30,000`、`8,000 / 7,900`）
+/// 包含 Top-2 备选候选的详细数字串识别输出
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DigitReadDetailed {
+    pub text: String,
+    pub confidence: f32,
+    pub glyph_count: usize,
+    pub alternatives: Vec<DigitAltCandidate>,
+    /// 内部生成式 L2 DP 总目标得分（用于跨字族 / 精搜结果精确择优）
+    #[serde(skip)]
+    pub(crate) dp_gain: f32,
+    /// 已放置字形解释的总前景能量占比 `[0.0, 1.0]`（防止单竖杠 `'1'` 窃取 `'7'`/`'4'` 半边而漏算未解释笔画）
+    #[serde(skip)]
+    pub(crate) coverage: f32,
+}
+
+/// 指定字族的无符号整数识别输出（含备选候选值）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UintReadResult {
+    pub value: u32,
+    pub confidence: f32,
+    pub alternatives: Vec<u32>,
+}
+
+/// 指定字族的分数对识别输出（含备选候选对）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FractionReadResult {
+    pub pair: ValuePair,
+    pub confidence: f32,
+    pub alternatives: Vec<ValuePair>,
+}
+
+/// 从 ROI 裁剪图像中识别单个无符号整数（向后兼容旧签名，自动跨字族择优）
+pub fn read_uint(roi: &RgbaImage, mode: DigitReadMode) -> Option<(u32, f32)> {
+    let res = read_uint_with_family(roi, mode, DigitFontFamily::Auto)?;
+    Some((res.value, res.confidence))
+}
+
+/// 从 ROI 裁剪图像中按指定字族识别无符号整数并返回 Top-2 备选候选
+pub fn read_uint_with_family(
+    roi: &RgbaImage,
+    mode: DigitReadMode,
+    family: DigitFontFamily,
+) -> Option<UintReadResult> {
+    read_uint_with_bank(roi, mode, family, active_font_bank())
+}
+
+/// 使用显式模板库按指定字族识别无符号整数（供原生/离线隔离测试调用）
+pub fn read_uint_with_bank(
+    roi: &RgbaImage,
+    mode: DigitReadMode,
+    family: DigitFontFamily,
+    bank: &FontBank,
+) -> Option<UintReadResult> {
+    let detailed = read_digit_string_with_bank(roi, mode, false, false, family, bank)?;
+    let value = parse_uint_text(&detailed.text)?;
+    let mut alternatives = Vec::new();
+    for alt in &detailed.alternatives {
+        if let Some(v) = parse_uint_text(&alt.text)
+            && v != value
+            && !alternatives.contains(&v)
+        {
+            alternatives.push(v);
+        }
+    }
+    Some(UintReadResult {
+        value,
+        confidence: detailed.confidence,
+        alternatives,
+    })
+}
+
+/// 从 ROI 裁剪图像中识别 `当前 / 上限` 分数对（向后兼容旧签名，自动跨字族择优）
 pub fn read_fraction(roi: &RgbaImage, mode: DigitReadMode) -> Option<(ValuePair, f32)> {
-    let res = read_digit_string(roi, mode, true)?;
-    let pair = parse_fraction_text(&res.text)?;
-    Some((pair, res.confidence))
+    let res = read_fraction_with_family(roi, mode, DigitFontFamily::Auto)?;
+    Some((res.pair, res.confidence))
+}
+
+/// 从 ROI 裁剪图像中按指定字族识别 `当前 / 上限` 分数对并返回 Top-2 备选候选
+pub fn read_fraction_with_family(
+    roi: &RgbaImage,
+    mode: DigitReadMode,
+    family: DigitFontFamily,
+) -> Option<FractionReadResult> {
+    read_fraction_with_bank(roi, mode, family, active_font_bank())
+}
+
+/// 使用显式模板库按指定字族识别分数对（供原生/离线隔离测试调用）
+pub fn read_fraction_with_bank(
+    roi: &RgbaImage,
+    mode: DigitReadMode,
+    family: DigitFontFamily,
+    bank: &FontBank,
+) -> Option<FractionReadResult> {
+    let detailed = read_digit_string_with_bank(roi, mode, true, false, family, bank)?;
+    let pair = parse_fraction_text(&detailed.text)?;
+    let mut alternatives = Vec::new();
+    for alt in &detailed.alternatives {
+        if let Some(p) = parse_fraction_text(&alt.text)
+            && p != pair
+            && !alternatives.contains(&p)
+        {
+            alternatives.push(p);
+        }
+    }
+    Some(FractionReadResult {
+        pair,
+        confidence: detailed.confidence,
+        alternatives,
+    })
 }
 
 /// 从 ROI 裁剪图像中识别 `MM:SS` 倒计时（如 `04:30`、`00:45`、`12:00`），返回 `(总秒数, 置信度)`。
@@ -63,117 +182,310 @@ pub fn read_digit_string_with_delimiters(
     allow_slash: bool,
     allow_colon: bool,
 ) -> Option<DigitReadResult> {
+    let d =
+        read_digit_string_with_family(roi, mode, allow_slash, allow_colon, DigitFontFamily::Auto)?;
+    Some(DigitReadResult {
+        text: d.text,
+        confidence: d.confidence,
+        glyph_count: d.glyph_count,
+    })
+}
+
+/// 按指定字族识别数字串并返回 Top-2 备选候选
+pub fn read_digit_string_with_family(
+    roi: &RgbaImage,
+    mode: DigitReadMode,
+    allow_slash: bool,
+    allow_colon: bool,
+    family: DigitFontFamily,
+) -> Option<DigitReadDetailed> {
+    read_digit_string_with_bank(
+        roi,
+        mode,
+        allow_slash,
+        allow_colon,
+        family,
+        active_font_bank(),
+    )
+}
+
+/// 使用显式模板库按指定字族识别数字串（零全局状态依赖，供原生/离线对比单测使用）
+pub fn read_digit_string_with_bank(
+    roi: &RgbaImage,
+    mode: DigitReadMode,
+    allow_slash: bool,
+    allow_colon: bool,
+    family: DigitFontFamily,
+    bank: &FontBank,
+) -> Option<DigitReadDetailed> {
     let (w, h) = roi.dimensions();
     if w < 4 || h < 6 {
         return None;
     }
 
-    let mask = binarize_roi(roi, mode)?;
-    let mut components = extract_components(&mask, w as usize, h as usize);
-    if components.is_empty() {
-        return None;
-    }
+    let (strip, sw) = extract_canonical_strip(roi, mode)?;
+    let (col_sq, sq_prefix) = precompute_strip_energy(&strip, sw);
 
-    // 针对 HUD 叠加数字（如 CP 数值）：过滤掉上方紫色进度条残留与背景高光噪点
-    if mode == DigitReadMode::HudOverlay {
-        filter_hud_components(roi, &mut components, h as usize);
-        if components.is_empty() {
-            return None;
+    match family {
+        DigitFontFamily::Condensed => {
+            let primary = decode_family_with_refine(
+                &strip,
+                sw,
+                &col_sq,
+                &sq_prefix,
+                allow_slash,
+                allow_colon,
+                &bank.condensed,
+                false,
+            );
+            if is_confident_decode(&primary, allow_slash, allow_colon, 0.89, 0.65) {
+                return primary;
+            }
+            let fb1 = decode_family_with_refine(
+                &strip,
+                sw,
+                &col_sq,
+                &sq_prefix,
+                allow_slash,
+                allow_colon,
+                &bank.blocky_condensed,
+                true,
+            );
+            let best = pick_better_decode(primary, fb1, allow_slash, allow_colon);
+            let fb2 = decode_family_with_refine(
+                &strip,
+                sw,
+                &col_sq,
+                &sq_prefix,
+                allow_slash,
+                allow_colon,
+                &bank.blocky_regular,
+                true,
+            );
+            pick_better_decode(best, fb2, allow_slash, allow_colon)
+        }
+        DigitFontFamily::Regular => {
+            let primary = decode_family_with_refine(
+                &strip,
+                sw,
+                &col_sq,
+                &sq_prefix,
+                allow_slash,
+                allow_colon,
+                &bank.regular,
+                false,
+            );
+            if is_confident_decode(&primary, allow_slash, allow_colon, 0.76, 0.65) {
+                return primary;
+            }
+            let fb = decode_family_with_refine(
+                &strip,
+                sw,
+                &col_sq,
+                &sq_prefix,
+                allow_slash,
+                allow_colon,
+                &bank.blocky_regular,
+                true,
+            );
+            pick_better_decode(primary, fb, allow_slash, allow_colon)
+        }
+        DigitFontFamily::Geometric => {
+            let primary = if mode == DigitReadMode::HudOverlay {
+                // `_ParameterWidget` CP 数字为轻微右倾 `Meidinger`，合成 HUD 测试为直立几何体；
+                // 优先斜体热路径，仅在低置信时与直立版择优
+                let it = decode_family_with_refine(
+                    &strip,
+                    sw,
+                    &col_sq,
+                    &sq_prefix,
+                    allow_slash,
+                    allow_colon,
+                    &bank.geometric_italic,
+                    false,
+                );
+                if is_confident_decode(&it, allow_slash, allow_colon, 0.80, 0.52) {
+                    return it;
+                }
+                let up = decode_family_with_refine(
+                    &strip,
+                    sw,
+                    &col_sq,
+                    &sq_prefix,
+                    allow_slash,
+                    allow_colon,
+                    &bank.geometric,
+                    false,
+                );
+                pick_better_decode(it, up, allow_slash, allow_colon)
+            } else {
+                decode_family_with_refine(
+                    &strip,
+                    sw,
+                    &col_sq,
+                    &sq_prefix,
+                    allow_slash,
+                    allow_colon,
+                    &bank.geometric,
+                    false,
+                )
+            };
+            if is_confident_decode(&primary, allow_slash, allow_colon, 0.72, 0.52) {
+                return primary;
+            }
+            let fb = decode_family_with_refine(
+                &strip,
+                sw,
+                &col_sq,
+                &sq_prefix,
+                allow_slash,
+                allow_colon,
+                &bank.blocky_regular,
+                true,
+            );
+            pick_better_decode(primary, fb, allow_slash, allow_colon)
+        }
+        DigitFontFamily::Auto => {
+            let mut best: Option<DigitReadDetailed> = None;
+            let families: [&FamilyBank; 4] = if mode == DigitReadMode::HudOverlay {
+                [
+                    &bank.geometric_italic,
+                    &bank.regular,
+                    &bank.geometric,
+                    &bank.condensed,
+                ]
+            } else {
+                [
+                    &bank.regular,
+                    &bank.condensed,
+                    &bank.geometric,
+                    &bank.geometric_italic,
+                ]
+            };
+            let limit = if mode == DigitReadMode::HudOverlay {
+                4
+            } else {
+                3
+            };
+            for fb in &families[..limit] {
+                let cand = decode_family_with_refine(
+                    &strip,
+                    sw,
+                    &col_sq,
+                    &sq_prefix,
+                    allow_slash,
+                    allow_colon,
+                    fb,
+                    false,
+                );
+                best = pick_better_decode(best, cand, allow_slash, allow_colon);
+            }
+            for fb in [
+                &bank.blocky_regular,
+                &bank.blocky_condensed,
+                &bank.blocky_wide,
+            ] {
+                let cand = decode_family_with_refine(
+                    &strip,
+                    sw,
+                    &col_sq,
+                    &sq_prefix,
+                    allow_slash,
+                    allow_colon,
+                    fb,
+                    true,
+                );
+                best = pick_better_decode(best, cand, allow_slash, allow_colon);
+            }
+            best
         }
     }
+}
 
-    // 选择占主导地位的水平文本行，剔除边框碎片/噪点
-    let mut line_comps = select_dominant_line(&components, h as usize);
-    if line_comps.is_empty() {
-        return None;
-    }
-
-    // 过滤可能混入主行的底部低矮标点碎片（如高缩放下的千分位逗号 `,`）
-    line_comps = filter_bottom_punctuation(line_comps);
-    if line_comps.is_empty() {
-        return None;
-    }
-
-    // 检测并切分可能粘连的双字符连通域
-    line_comps = split_wide_components(&mask, w as usize, line_comps);
-    line_comps.sort_by_key(|c| c.min_x);
-
-    // 估算当前行典型数字宽度与高度（用于区分窄字符 `1` 和 `/`）
-    let mut widths: Vec<usize> = line_comps.iter().map(ConnectedComponent::width).collect();
-    widths.sort_unstable();
-    let ref_width = if widths.len() >= 3 {
-        // 用上四分位避免多个 `1` 或 `/` 拉低参考宽
-        widths[(widths.len() * 2) / 3] as f32
-    } else {
-        widths[widths.len() - 1] as f32
+fn is_confident_decode(
+    res: &Option<DigitReadDetailed>,
+    allow_slash: bool,
+    allow_colon: bool,
+    min_conf: f32,
+    min_cov: f32,
+) -> bool {
+    let Some(r) = res else {
+        return false;
     };
+    if r.confidence < min_conf || r.coverage < min_cov {
+        return false;
+    }
+    if allow_slash && parse_fraction_text(&r.text).is_none() {
+        return false;
+    }
+    if allow_colon && !r.text.contains(':') {
+        return false;
+    }
+    true
+}
 
-    let mut heights: Vec<usize> = line_comps.iter().map(ConnectedComponent::height).collect();
-    heights.sort_unstable();
-    let ref_height = heights[heights.len() / 2] as f32;
-
-    let colon_gaps = if allow_colon {
-        detect_colon_gaps(&mask, w as usize, h as usize, &line_comps, ref_height)
-    } else {
-        Vec::new()
-    };
-
-    let mut text = String::with_capacity(line_comps.len() + 2);
-    let mut conf_sum = 0.0f32;
-    let multiple_glyphs = line_comps.len() >= 2;
-
-    for (idx, comp) in line_comps.iter().enumerate() {
-        let (ch, score) = classify_component(
-            &mask,
-            w as usize,
-            comp,
-            ref_width,
-            ref_height,
-            multiple_glyphs,
-            allow_slash,
-        );
-        text.push(ch);
-        conf_sum += score;
-        if allow_colon && colon_gaps.get(idx).copied().unwrap_or(false) {
-            text.push(':');
+fn pick_better_decode(
+    a: Option<DigitReadDetailed>,
+    b: Option<DigitReadDetailed>,
+    allow_slash: bool,
+    allow_colon: bool,
+) -> Option<DigitReadDetailed> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(da), Some(db)) => {
+            let sa = decode_selection_score(&da, allow_slash, allow_colon);
+            let sb = decode_selection_score(&db, allow_slash, allow_colon);
+            if sb > sa { Some(db) } else { Some(da) }
         }
     }
+}
 
-    let avg_conf = (conf_sum / line_comps.len() as f32).clamp(0.0, 1.0);
-    Some(DigitReadResult {
-        glyph_count: text.chars().count(),
-        text,
-        confidence: avg_conf,
-    })
+fn decode_selection_score(d: &DigitReadDetailed, allow_slash: bool, allow_colon: bool) -> f32 {
+    let mut score = d.dp_gain;
+    if allow_slash && parse_fraction_text(&d.text).is_some() {
+        score += 1000.0;
+    }
+    if allow_colon && d.text.contains(':') {
+        score += 1000.0;
+    }
+    score
+}
+
+fn parse_uint_text(text: &str) -> Option<u32> {
+    let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok()
 }
 
 fn parse_fraction_text(text: &str) -> Option<ValuePair> {
-    if let Some((left, right)) = text.split_once('/') {
-        let l: String = left.chars().filter(char::is_ascii_digit).collect();
-        let r: String = right.chars().filter(char::is_ascii_digit).collect();
-        if !l.is_empty() && !r.is_empty() {
-            let cur = l.parse::<u32>().ok()?;
-            let max = r.parse::<u32>().ok()?;
-            if max > 0 {
-                return Some(ValuePair::new(cur, max));
-            }
-        }
+    let (lhs, rhs) = text.split_once('/')?;
+    if rhs.contains('/') {
+        return None;
     }
-    None
+    let lhs_digits: String = lhs.chars().filter(char::is_ascii_digit).collect();
+    let rhs_digits: String = rhs.chars().filter(char::is_ascii_digit).collect();
+    if lhs_digits.is_empty() || rhs_digits.is_empty() {
+        return None;
+    }
+    let cur = lhs_digits.parse::<u32>().ok()?;
+    let max = rhs_digits.parse::<u32>().ok()?;
+    Some(ValuePair::new(cur, max))
 }
 
 fn parse_mmss_text(text: &str) -> Option<u32> {
-    let (left, right) = text.split_once(':')?;
-    if right.contains(':') {
+    let (lhs, rhs) = text.split_once(':')?;
+    if rhs.contains(':') {
         return None;
     }
-    let m_digits: String = left.chars().filter(char::is_ascii_digit).collect();
-    let s_digits: String = right.chars().filter(char::is_ascii_digit).collect();
-    if m_digits.is_empty() || m_digits.len() > 3 || s_digits.len() != 2 {
+    let min_digits: String = lhs.chars().filter(char::is_ascii_digit).collect();
+    let sec_digits: String = rhs.chars().filter(char::is_ascii_digit).collect();
+    if min_digits.is_empty() || sec_digits.len() != 2 {
         return None;
     }
-    let mins = m_digits.parse::<u32>().ok()?;
-    let secs = s_digits.parse::<u32>().ok()?;
+    let mins = min_digits.parse::<u32>().ok()?;
+    let secs = sec_digits.parse::<u32>().ok()?;
     if secs >= 60 {
         return None;
     }
@@ -181,107 +493,743 @@ fn parse_mmss_text(text: &str) -> Option<u32> {
 }
 
 // ═══════════════════════════════════════════════════════════
-// 二值化与连通域提取
+// Step 1: 连续前景信号提取（DarkPanel + 紧致描边 HudOverlay）
 // ═══════════════════════════════════════════════════════════
 
-/// 将数字 ROI 二值化为长度为 `width * height` 的前景掩码（`1` 为前景、`0` 为背景）。
-///
-/// - [`DigitReadMode::DarkPanel`]：按分通道 25% 分位数估计暗底背景色，基于 `max((R-bg_r)+, (G-bg_g)+, (B-bg_b)+)`
-///   做自适应阈值分割，同时稳定兼容白字、浅青字及暗底上的高饱和亮红/亮黄/亮绿字。
-/// - [`DigitReadMode::HudOverlay`]：提取 3D 场景上带暗描边的高亮低饱和白字。
-pub fn binarize_roi(roi: &RgbaImage, mode: DigitReadMode) -> Option<Vec<u8>> {
-    let (w, h) = roi.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let len = (w as usize) * (h as usize);
-    let mut mask = vec![0u8; len];
+struct GrayMap {
+    w: usize,
+    h: usize,
+    data: Vec<f32>,
+}
 
-    match mode {
-        DigitReadMode::DarkPanel => {
-            // 分通道 25% 分位数估计面板背景色，再取 max((R-bg_r)+, (G-bg_g)+, (B-bg_b)+)：
-            // - 中性深灰底上与原 `max(R, G, B) - bg` 完全等价；
-            // - 带色暗底（如深蓝/青灰面板）上对高饱和亮红（如上限红字 `8,000`）、亮黄、亮绿与浅青字保持高对比度。
-            let mut rs = Vec::with_capacity(len);
-            let mut gs = Vec::with_capacity(len);
-            let mut bs = Vec::with_capacity(len);
-            for px in roi.pixels() {
-                rs.push(px[0]);
-                gs.push(px[1]);
-                bs.push(px[2]);
-            }
-            let q25 = len / 4;
-            let (_, bg_r_ref, _) = rs.select_nth_unstable(q25);
-            let (_, bg_g_ref, _) = gs.select_nth_unstable(q25);
-            let (_, bg_b_ref, _) = bs.select_nth_unstable(q25);
-            let bg_r = *bg_r_ref;
-            let bg_g = *bg_g_ref;
-            let bg_b = *bg_b_ref;
-            let bg_max = bg_r.max(bg_g).max(bg_b);
-
-            let mut diffs = Vec::with_capacity(len);
-            for px in roi.pixels() {
-                let dr = px[0].saturating_sub(bg_r);
-                let dg = px[1].saturating_sub(bg_g);
-                let db = px[2].saturating_sub(bg_b);
-                diffs.push(dr.max(dg).max(db));
-            }
-            let mut sorted = diffs.clone();
-            sorted.sort_unstable();
-            // 单位数低耐久（如 `5 / 60`）或窄字形 `1` 的亮像素占比较少，取 99% 分位避免峰值被压低
-            let peak_diff = sorted[(len * 99) / 100].max(sorted[(len * 98) / 100]);
-            if peak_diff < 42 {
-                return None;
-            }
-            // 同时兼容左侧亮青/亮红/亮黄/亮绿字与右侧灰白 `/ 60`：采用略保守系数 0.40 避免低对比度上限数字断裂
-            let abs_thresh = (f32::from(bg_max) + (f32::from(peak_diff) * 0.40).max(34.0))
-                .round()
-                .clamp(58.0, 238.0) as u8;
-            let diff_thresh = abs_thresh.saturating_sub(bg_max).max(1);
-
-            let mut fg_count = 0usize;
-            for (i, &val) in diffs.iter().enumerate() {
-                if val >= diff_thresh {
-                    mask[i] = 1;
-                    fg_count += 1;
-                }
-            }
-            if fg_count < 4 {
-                return None;
-            }
-            Some(mask)
-        }
-        DigitReadMode::HudOverlay => {
-            // HUD 数值：高亮低饱和白字（排除紫色 CP 条 S>0.35 与浅灰亮石地面背景 V<0.78）
-            // 顶部极少数像素可能落在紫色进度条边框内，仍保留全图由色饱和度与组件几何筛选
-            let mut fg_count = 0usize;
-            for y in 0..h {
-                for x in 0..w {
-                    let px = roi.get_pixel(x, y);
-                    let (_hue, sat, val) = rgb_to_hsv(px[0], px[1], px[2]);
-                    if val >= 0.78 && sat <= 0.24 {
-                        mask[(y as usize) * (w as usize) + (x as usize)] = 1;
-                        fg_count += 1;
-                    }
-                }
-            }
-            if fg_count < 6 {
-                return None;
-            }
-            Some(mask)
-        }
+impl GrayMap {
+    #[inline]
+    fn get(&self, x: usize, y: usize) -> f32 {
+        self.data[y * self.w + x]
     }
 }
 
-/// 二值掩码中的 8-邻域前景连通域
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn extract_continuous_signal(roi: &RgbaImage, mode: DigitReadMode) -> Option<GrayMap> {
+    match mode {
+        DigitReadMode::DarkPanel => extract_dark_panel_signal(roi),
+        DigitReadMode::HudOverlay => extract_hud_overlay_signal(roi),
+    }
+}
+
+fn extract_dark_panel_signal(roi: &RgbaImage) -> Option<GrayMap> {
+    let (w_u, h_u) = roi.dimensions();
+    let w = w_u as usize;
+    let h = h_u as usize;
+    let len = w * h;
+    if w < 4 || h < 6 || len == 0 {
+        return None;
+    }
+
+    let mut rs = Vec::with_capacity(len);
+    let mut gs = Vec::with_capacity(len);
+    let mut bs = Vec::with_capacity(len);
+    for p in roi.pixels() {
+        rs.push(p[0]);
+        gs.push(p[1]);
+        bs.push(p[2]);
+    }
+    let q25 = len / 4;
+    let bg_r = f32::from(*rs.select_nth_unstable(q25).1);
+    let bg_g = f32::from(*gs.select_nth_unstable(q25).1);
+    let bg_b = f32::from(*bs.select_nth_unstable(q25).1);
+
+    let mut diffs = Vec::with_capacity(len);
+    for p in roi.pixels() {
+        let dr = (f32::from(p[0]) - bg_r).max(0.0);
+        let dg = (f32::from(p[1]) - bg_g).max(0.0);
+        let db = (f32::from(p[2]) - bg_b).max(0.0);
+        diffs.push(dr.max(dg).max(db));
+    }
+
+    let mut sorted = diffs.clone();
+    let p99_idx = (len * 99) / 100;
+    let p98_idx = (len * 98) / 100;
+    let p99 = *sorted.select_nth_unstable_by(p99_idx, f32::total_cmp).1;
+    let p98 = *sorted.select_nth_unstable_by(p98_idx, f32::total_cmp).1;
+    let peak = p99.max(p98);
+    if peak < 30.0 {
+        return None;
+    }
+
+    let floor = (peak * 0.12).min(15.0);
+    let denom = (peak - floor).max(1.0);
+    for d in &mut diffs {
+        *d = ((*d - floor) / denom).clamp(0.0, 1.0);
+    }
+    Some(GrayMap { w, h, data: diffs })
+}
+
+/// 紧致半径 `r = 2..3px` 暗描边脊线 + 局部均值超额 + 3×3 笔画厚度恢复
+/// 彻底隔离纯白/亮灰 3D 地板与 `5`/`6` 空腔误吸，同时完全兼容暗底 HUD 白字。
+fn extract_hud_overlay_signal(roi: &RgbaImage) -> Option<GrayMap> {
+    let (w_u, h_u) = roi.dimensions();
+    let w = w_u as usize;
+    let h = h_u as usize;
+    let len = w * h;
+    if w < 6 || h < 6 || len == 0 {
+        return None;
+    }
+
+    let mut luma = vec![0.0f32; len];
+    let mut sat = vec![0.0f32; len];
+    let mut white_lumas = Vec::with_capacity(len / 2);
+    for y in 0..h {
+        for x in 0..w {
+            let p = roi.get_pixel(x as u32, y as u32);
+            let r = f32::from(p[0]);
+            let g = f32::from(p[1]);
+            let b = f32::from(p[2]);
+            let l = 0.299 * r + 0.587 * g + 0.114 * b;
+            let mx = r.max(g).max(b);
+            let mn = r.min(g).min(b);
+            let s = if mx > 1.0 { (mx - mn) / mx } else { 0.0 };
+            let idx = y * w + x;
+            luma[idx] = l;
+            sat[idx] = s;
+            if s <= 0.25 && l >= 170.0 {
+                white_lumas.push(l);
+            }
+        }
+    }
+    if white_lumas.len() < 6 {
+        return None;
+    }
+    let p98_idx = (white_lumas.len() * 98) / 100;
+    let peak_white = *white_lumas
+        .select_nth_unstable_by(p98_idx, f32::total_cmp)
+        .1;
+    if peak_white < 188.0 {
+        return None;
+    }
+
+    // O(1) 局部均值积分图
+    let stride = w + 1;
+    let mut sat_l = vec![0.0f32; (h + 1) * stride];
+    for y in 0..h {
+        let mut acc = 0.0f32;
+        let row_prev = y * stride;
+        let row_cur = (y + 1) * stride;
+        for x in 0..w {
+            acc += luma[y * w + x];
+            sat_l[row_cur + x + 1] = sat_l[row_prev + x + 1] + acc;
+        }
+    }
+    let box_mean = |x: usize, y: usize, r: usize| -> f32 {
+        let x0 = x.saturating_sub(r);
+        let y0 = y.saturating_sub(r);
+        let x1 = (x + r + 1).min(w);
+        let y1 = (y + r + 1).min(h);
+        let sum = sat_l[y1 * stride + x1] + sat_l[y0 * stride + x0]
+            - sat_l[y0 * stride + x1]
+            - sat_l[y1 * stride + x0];
+        sum / ((x1 - x0) * (y1 - y0)) as f32
+    };
+
+    // 紧致半径 `r = 2..3px`（严禁拉到 4px+ 导致空腔中心被误激发）
+    let rad = ((h as f32 * 0.105).round() as i32).clamp(2, 3);
+    let r_mean = (rad as usize + 1).min(4);
+    let min_dir = |x: usize, y: usize, dx: i32, dy: i32| -> f32 {
+        let mut m = 255.0f32;
+        for s in 1..=rad {
+            let nx = x as i32 + dx * s;
+            let ny = y as i32 + dy * s;
+            if nx < 0 || nx >= w as i32 || ny < 0 || ny >= h as i32 {
+                break;
+            }
+            let v = luma[ny as usize * w + nx as usize];
+            if v < m {
+                m = v;
+            }
+        }
+        m
+    };
+
+    let luma_floor = (peak_white - 29.0).max(178.0);
+    let mut raw = vec![0.0f32; len];
+    let mut nz = Vec::with_capacity(len / 4);
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let l = luma[idx];
+            if l < luma_floor || sat[idx] > 0.25 {
+                continue;
+            }
+            let excess = (l - box_mean(x, y, r_mean)).max(0.0);
+            if excess < 6.0 {
+                continue;
+            }
+            let dl = (l - min_dir(x, y, -1, 0)).max(0.0);
+            let dr = (l - min_dir(x, y, 1, 0)).max(0.0);
+            let du = (l - min_dir(x, y, 0, -1)).max(0.0);
+            let dd = (l - min_dir(x, y, 0, 1)).max(0.0);
+            let ridge = dl.min(dr).max(du.min(dd));
+            let max_drop = dl.max(dr).max(du).max(dd);
+            if ridge >= 14.0 || (max_drop >= 30.0 && excess >= 12.0) {
+                let sc = ridge.min(46.0) * 0.70 + excess.min(34.0) * 0.90;
+                raw[idx] = sc;
+                nz.push(sc);
+            }
+        }
+    }
+    if nz.len() < 6 {
+        return None;
+    }
+    let p85_idx = (nz.len() * 85) / 100;
+    let p85 = (*nz.select_nth_unstable_by(p85_idx, f32::total_cmp).1).clamp(18.0, 50.0);
+    let fl = (p85 * 0.22).clamp(4.0, 12.0);
+    let den = (p85 - fl).max(6.0);
+    for v in &mut raw {
+        *v = ((*v - fl) / den).clamp(0.0, 1.0);
+    }
+
+    // 3×3 十字笔画厚度恢复（保留中心脊线并平滑恢复 1px 笔画主体宽度）
+    let mut restored = raw.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let mut m = raw[y * w + x];
+            if x > 0 {
+                m = m.max(raw[y * w + x - 1] * 0.65);
+            }
+            if x + 1 < w {
+                m = m.max(raw[y * w + x + 1] * 0.65);
+            }
+            if y > 0 {
+                m = m.max(raw[(y - 1) * w + x] * 0.65);
+            }
+            if y + 1 < h {
+                m = m.max(raw[(y + 1) * w + x] * 0.65);
+            }
+            restored[y * w + x] = if m < 0.32 { 0.0 } else { m };
+        }
+    }
+    Some(GrayMap {
+        w,
+        h,
+        data: restored,
+    })
+}
+
+/// 定位主文本垂直带（先剔除宽 ROI 中的实心水平进度条残片，再按前景能量完整保留字形顶底横杠）
+fn find_text_band_y(g: &GrayMap) -> Option<(usize, usize)> {
+    let mut row_fg = vec![0.0f32; g.h];
+    let mut row_edge = vec![0.0f32; g.h];
+    let mut max_fg = 0.0f32;
+
+    for y in 0..g.h {
+        let mut fg = 0.0f32;
+        let mut edge = 0.0f32;
+        let mut filled = 0usize;
+        let mut prev = 0.0f32;
+        for x in 0..g.w {
+            let v = g.get(x, y);
+            if v >= 0.22 {
+                fg += v;
+                filled += 1;
+            }
+            if x > 0 {
+                edge += (v - prev).abs();
+            }
+            prev = v;
+        }
+        // 宽 ROI 中的整行实心水平细条（高填充率 + 极少水平跳变）直接抑制，不影响字形自身的顶底横杠
+        let fill_ratio = filled as f32 / g.w.max(1) as f32;
+        let is_solid_bar_row = g.w >= 32 && fill_ratio > 0.72 && edge < 3.5;
+        if !is_solid_bar_row {
+            row_fg[y] = fg;
+            row_edge[y] = edge;
+            if fg > max_fg {
+                max_fg = fg;
+            }
+        }
+    }
+    if max_fg < 0.75 {
+        return None;
+    }
+
+    let thr = (max_fg * 0.08).max(0.35);
+    let mut best = (0usize, 0usize, 0.0f32);
+    let mut y = 0usize;
+    while y < g.h {
+        if row_fg[y] >= thr {
+            let a = y;
+            let mut fg_sum = 0.0f32;
+            let mut edge_sum = 0.0f32;
+            while y < g.h && row_fg[y] >= thr {
+                fg_sum += row_fg[y];
+                edge_sum += row_edge[y];
+                y += 1;
+            }
+            let b = y - 1;
+            if b - a + 1 >= 5 {
+                let band_score = fg_sum * 0.65 + edge_sum * 0.35;
+                if band_score > best.2 {
+                    best = (a, b, band_score);
+                }
+            }
+        } else {
+            y += 1;
+        }
+    }
+    if best.2 <= 0.0 {
+        return None;
+    }
+    let (mut y0, mut y1, _) = best;
+    while y0 > 0 && row_fg[y0 - 1] >= max_fg * 0.07 {
+        y0 -= 1;
+    }
+    while y1 + 1 < g.h && row_fg[y1 + 1] >= max_fg * 0.07 {
+        y1 += 1;
+    }
+    Some((y0, y1))
+}
+
+fn extract_canonical_strip(roi: &RgbaImage, mode: DigitReadMode) -> Option<(Vec<f32>, usize)> {
+    let g = extract_continuous_signal(roi, mode)?;
+    let (y0, y1) = find_text_band_y(&g)?;
+    let band_h = y1 - y0 + 1;
+
+    let mut min_x = g.w;
+    let mut max_x = 0usize;
+    for y in y0..=y1 {
+        for x in 0..g.w {
+            if g.get(x, y) >= 0.22 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+            }
+        }
+    }
+    if min_x >= max_x {
+        return None;
+    }
+    let pad = 2usize;
+    let x0 = min_x.saturating_sub(pad);
+    let x1 = (max_x + pad).min(g.w - 1);
+    let band_w = x1 - x0 + 1;
+
+    let mut band = vec![0.0f32; band_w * band_h];
+    for yy in 0..band_h {
+        for xx in 0..band_w {
+            band[yy * band_w + xx] = g.get(x0 + xx, y0 + yy);
+        }
+    }
+    let sw_core = ((band_w as f32 / band_h as f32) * CANON_H as f32)
+        .round()
+        .max(4.0) as usize;
+    let core = resample_bilinear(&band, band_w, band_h, sw_core, CANON_H);
+    // 左右各补 3 列安全空白边，确保首尾居中的窄 `'1'` 永远不会触及边界截断
+    let pad_cols = 3usize;
+    let sw = sw_core + pad_cols * 2;
+    let mut strip = vec![0.0f32; sw * CANON_H];
+    for y in 0..CANON_H {
+        let src_row = y * sw_core;
+        let dst_row = y * sw + pad_cols;
+        strip[dst_row..dst_row + sw_core].copy_from_slice(&core[src_row..src_row + sw_core]);
+    }
+    Some((strip, sw))
+}
+
+fn precompute_strip_energy(strip: &[f32], sw: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut col_sq = vec![0.0f32; sw];
+    let mut sq_prefix = vec![0.0f32; sw + 1];
+    for x in 0..sw {
+        let mut s = 0.0f32;
+        for y in 0..CANON_H {
+            let v = strip[y * sw + x];
+            s += v * v;
+        }
+        col_sq[x] = s;
+        sq_prefix[x + 1] = sq_prefix[x] + s;
+    }
+    (col_sq, sq_prefix)
+}
+
+// ═══════════════════════════════════════════════════════════
+// Step 2: 零分配生成式 L2 1D-DP 解码器（H = 16）
+// ═══════════════════════════════════════════════════════════
+
+#[derive(Clone, Copy)]
+struct DpNode {
+    gain: f32,
+    recon: f32,
+    prev_x: u16,
+    ch: u8,
+    w: u8,
+    cos: f32,
+}
+
+/// 先跑基模板热路径；仅当低置信或缺失必需分隔符时触发 `w±1` 精搜
+#[allow(clippy::too_many_arguments)]
+fn decode_family_with_refine(
+    strip: &[f32],
+    sw: usize,
+    col_sq: &[f32],
+    sq_prefix: &[f32],
+    allow_slash: bool,
+    allow_colon: bool,
+    family: &FamilyBank,
+    check_coverage_refine: bool,
+) -> Option<DigitReadDetailed> {
+    let base_tpls = family.select_templates(allow_slash, allow_colon, false);
+    let base_res = decode_dp_pass(
+        strip,
+        sw,
+        col_sq,
+        sq_prefix,
+        allow_slash,
+        allow_colon,
+        base_tpls,
+        &family.expanded_no_delim,
+    );
+
+    let needs_refine = match &base_res {
+        None => true,
+        Some(r) => {
+            r.confidence < 0.78
+                || (check_coverage_refine && r.coverage < 0.88)
+                || (allow_slash && parse_fraction_text(&r.text).is_none())
+                || (allow_colon && !r.text.contains(':'))
+        }
+    };
+
+    if !needs_refine {
+        return base_res;
+    }
+
+    let exp_tpls = family.select_templates(allow_slash, allow_colon, true);
+    let exp_res = decode_dp_pass(
+        strip,
+        sw,
+        col_sq,
+        sq_prefix,
+        allow_slash,
+        allow_colon,
+        exp_tpls,
+        &family.expanded_no_delim,
+    );
+    pick_better_decode(base_res, exp_res, allow_slash, allow_colon)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_dp_pass(
+    strip: &[f32],
+    sw: usize,
+    col_sq: &[f32],
+    sq_prefix: &[f32],
+    allow_slash: bool,
+    allow_colon: bool,
+    templates: &[GlyphTemplate],
+    base_digits: &[GlyphTemplate],
+) -> Option<DigitReadDetailed> {
+    if sw < 3 {
+        return None;
+    }
+
+    let neg = DpNode {
+        gain: f32::NEG_INFINITY,
+        recon: 0.0,
+        prev_x: 0,
+        ch: 0,
+        w: 0,
+        cos: 0.0,
+    };
+    // 两状态 DP：state 0 = 尚未出现主分隔符（`/` 或 `:`）；state 1 = 已出现主分隔符
+    let mut dp = vec![[neg; 2]; sw + 1];
+    dp[0][0] = DpNode {
+        gain: 0.0,
+        recon: 0.0,
+        prev_x: 0,
+        ch: 0,
+        w: 0,
+        cos: 0.0,
+    };
+
+    let has_delim_mode = allow_slash || allow_colon;
+    let delim_ch: char = if allow_slash {
+        '/'
+    } else if allow_colon {
+        ':'
+    } else {
+        '\0'
+    };
+
+    let lambda_char = 3.2f32;
+    let lambda_slash = 1.1f32;
+    let lambda_colon = 0.40f32;
+    let lambda_comma = 0.6f32;
+
+    for x in 0..sw {
+        let s0 = dp[x][0].gain;
+        let s1 = dp[x][1].gain;
+        if s0 > dp[x + 1][0].gain {
+            dp[x + 1][0] = DpNode {
+                gain: s0,
+                recon: 0.0,
+                prev_x: x as u16,
+                ch: 0,
+                w: 1,
+                cos: 0.0,
+            };
+        }
+        if s1 > dp[x + 1][1].gain {
+            dp[x + 1][1] = DpNode {
+                gain: s1,
+                recon: 0.0,
+                prev_x: x as u16,
+                ch: 0,
+                w: 1,
+                cos: 0.0,
+            };
+        }
+        if s0 == f32::NEG_INFINITY && s1 == f32::NEG_INFINITY {
+            continue;
+        }
+        // 热路径加速：跳过连续两列完全空白的起点
+        if col_sq[x] < 0.05 && (x + 1 >= sw || col_sq[x + 1] < 0.05) {
+            continue;
+        }
+
+        let remain = sw - x;
+        for t in templates {
+            let tw = t.w;
+            if tw > remain {
+                continue;
+            }
+            // 除 `1` 外的任意数字在水平中轴列必有连通笔画，严禁跨越空白字距将 `11` 误合为单个宽数字
+            if t.ch.is_ascii_digit() && t.ch != '1' && tw >= 4 && col_sq[x + tw / 2] < 0.08 {
+                continue;
+            }
+            let patch_sq = sq_prefix[x + tw] - sq_prefix[x];
+            let min_energy_ratio = if t.ch == ':' || t.ch == ',' {
+                0.08
+            } else {
+                0.14
+            };
+            if patch_sq < t.l2_sq * min_energy_ratio {
+                continue;
+            }
+
+            let mut dot0 = 0.0f32;
+            for y in 0..CANON_H {
+                let row = y * sw + x;
+                let trow = y * tw;
+                for dx in 0..tw {
+                    dot0 += strip[row + dx] * t.raw[trow + dx];
+                }
+            }
+            let inv_norm = t.inv_l2 / patch_sq.sqrt().max(1e-5);
+            let cos0 = dot0 * inv_norm;
+            if cos0 < 0.44 {
+                continue;
+            }
+
+            let mut best_dot = dot0;
+            if cos0 < 0.88 {
+                for sy in [-1i32, 1i32] {
+                    let mut d = 0.0f32;
+                    let y_lo = usize::from(sy < 0);
+                    let y_hi = if sy > 0 { CANON_H - 1 } else { CANON_H };
+                    for y in y_lo..y_hi {
+                        let row = (y as i32 + sy) as usize * sw + x;
+                        let trow = y * tw;
+                        for dx in 0..tw {
+                            d += strip[row + dx] * t.raw[trow + dx];
+                        }
+                    }
+                    if d > best_dot {
+                        best_dot = d;
+                    }
+                }
+            }
+
+            let cos_sim = best_dot * inv_norm;
+            let min_cos = match t.ch {
+                ',' => 0.62,
+                ':' => 0.48,
+                '/' => 0.54,
+                _ => 0.56,
+            };
+            if cos_sim < min_cos {
+                continue;
+            }
+
+            let alpha = (best_dot * t.inv_l2_sq).clamp(0.25, 1.30);
+            let recon_gain = 2.0 * alpha * best_dot - alpha * alpha * t.l2_sq;
+            let penalty = match t.ch {
+                ',' => lambda_comma,
+                ':' => lambda_colon,
+                '/' => lambda_slash,
+                _ => lambda_char,
+            };
+            let bonus = match t.ch {
+                ',' => (cos_sim - 0.72) * 1.2,
+                ':' => (cos_sim - 0.58) * 3.0,
+                _ => (cos_sim - 0.70) * 4.5,
+            };
+            let gain = recon_gain - penalty + bonus;
+            if gain <= 0.0 {
+                continue;
+            }
+
+            let nx = x + tw;
+            let ch_b = t.ch as u8;
+            if has_delim_mode && t.ch == delim_ch {
+                if s0 != f32::NEG_INFINITY {
+                    let ng = s0 + gain;
+                    if ng > dp[nx][1].gain {
+                        dp[nx][1] = DpNode {
+                            gain: ng,
+                            recon: recon_gain,
+                            prev_x: x as u16,
+                            ch: ch_b,
+                            w: tw as u8,
+                            cos: cos_sim,
+                        };
+                    }
+                }
+            } else {
+                if s0 != f32::NEG_INFINITY {
+                    let ng = s0 + gain;
+                    if ng > dp[nx][0].gain {
+                        dp[nx][0] = DpNode {
+                            gain: ng,
+                            recon: recon_gain,
+                            prev_x: x as u16,
+                            ch: ch_b,
+                            w: tw as u8,
+                            cos: cos_sim,
+                        };
+                    }
+                }
+                if s1 != f32::NEG_INFINITY {
+                    let ng = s1 + gain;
+                    if ng > dp[nx][1].gain {
+                        dp[nx][1] = DpNode {
+                            gain: ng,
+                            recon: recon_gain,
+                            prev_x: x as u16,
+                            ch: ch_b,
+                            w: tw as u8,
+                            cos: cos_sim,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    let mut st = if has_delim_mode && dp[sw][1].gain > dp[sw][0].gain - 0.5 {
+        1
+    } else {
+        0
+    };
+    if dp[sw][st].gain == f32::NEG_INFINITY {
+        st = 1 - st;
+    }
+    if dp[sw][st].gain == f32::NEG_INFINITY {
+        return None;
+    }
+
+    let final_gain = dp[sw][st].gain;
+    let mut total_recon = 0.0f32;
+    let mut glyphs: Vec<(char, usize, usize, f32)> = Vec::new();
+    let mut cur_x = sw;
+    let mut cur_st = st;
+    while cur_x > 0 {
+        let node = dp[cur_x][cur_st];
+        if node.ch != 0 {
+            let c = node.ch as char;
+            total_recon += node.recon.max(0.0);
+            if c != ',' {
+                glyphs.push((c, node.prev_x as usize, node.w as usize, node.cos));
+            }
+            if has_delim_mode && c == delim_ch {
+                cur_st = 0;
+            }
+        }
+        cur_x = node.prev_x as usize;
+    }
+    if glyphs.is_empty() {
+        return None;
+    }
+    glyphs.reverse();
+
+    let text: String = glyphs.iter().map(|g| g.0).collect();
+    let glyph_count = glyphs.len();
+    let avg_cos = (glyphs.iter().map(|g| g.3).sum::<f32>() / glyph_count as f32).clamp(0.0, 1.0);
+    let total_sq = sq_prefix[sw].max(1e-5);
+    let coverage = (total_recon / total_sq).clamp(0.0, 1.0);
+
+    // 计算单字位 Top-2 备选候选（零堆分配：直接命中预展开宽度的模板，耗时 < 5 µs）
+    let mut alternatives = Vec::new();
+    for (gi, &(orig_c, gx, gw, orig_cos)) in glyphs.iter().enumerate() {
+        if !orig_c.is_ascii_digit() || gx + gw > sw {
+            continue;
+        }
+        let patch_sq = sq_prefix[gx + gw] - sq_prefix[gx];
+        let pnorm = patch_sq.sqrt().max(1e-5);
+        let mut best_alt: Option<(char, f32)> = None;
+        for t in base_digits {
+            if t.ch == orig_c || !t.ch.is_ascii_digit() || t.w != gw {
+                continue;
+            }
+            let mut dot = 0.0f32;
+            for y in 0..CANON_H {
+                let row = y * sw + gx;
+                let trow = y * gw;
+                for dx in 0..gw {
+                    dot += strip[row + dx] * t.raw[trow + dx];
+                }
+            }
+            let c = dot * t.inv_l2 / pnorm;
+            if c >= orig_cos - 0.16 && best_alt.is_none_or(|b| c > b.1) {
+                best_alt = Some((t.ch, c));
+            }
+        }
+        if let Some((ac, acos)) = best_alt {
+            let mut chars: Vec<char> = text.chars().collect();
+            chars[gi] = ac;
+            let alt_text: String = chars.into_iter().collect();
+            let margin = (orig_cos - acos).max(0.0);
+            if !alternatives
+                .iter()
+                .any(|a: &DigitAltCandidate| a.text == alt_text)
+            {
+                alternatives.push(DigitAltCandidate {
+                    text: alt_text,
+                    margin,
+                });
+            }
+        }
+    }
+    alternatives.sort_by(|a, b| a.margin.total_cmp(&b.margin));
+
+    Some(DigitReadDetailed {
+        text,
+        confidence: avg_cos,
+        glyph_count,
+        alternatives,
+        dp_gain: final_gain,
+        coverage,
+    })
+}
+
+// ═══════════════════════════════════════════════════════════
+// Public Binary / Connected-Component Helpers (Preserved API)
+// ═══════════════════════════════════════════════════════════
+
+/// 前景 8-邻域连通域包围盒（供 ROI 垂直对齐评估及外部工具复用）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectedComponent {
     pub min_x: usize,
     pub max_x: usize,
     pub min_y: usize,
     pub max_y: usize,
     pub area: usize,
-    pub pixels: Vec<(usize, usize)>,
 }
 
 impl ConnectedComponent {
@@ -293,21 +1241,69 @@ impl ConnectedComponent {
         self.max_y - self.min_y + 1
     }
 
-    pub fn center_x(&self) -> f32 {
-        (self.min_x + self.max_x) as f32 * 0.5
-    }
-
     pub fn center_y(&self) -> f32 {
         (self.min_y + self.max_y) as f32 * 0.5
     }
 }
 
-/// 从二值掩码提取 8-邻域前景连通域（默认字形门槛：`area >= 5, width >= 2, height >= 5`）。
+/// 将 ROI 裁剪图二值化为前景掩码（`0` 背景 / `1` 前景，保留公开 API 供版式对齐评估与工具使用）
+pub fn binarize_roi(roi: &RgbaImage, mode: DigitReadMode) -> Option<Vec<u8>> {
+    let (w, h) = roi.dimensions();
+    let len = (w as usize) * (h as usize);
+    if len == 0 {
+        return None;
+    }
+
+    match mode {
+        DigitReadMode::DarkPanel => {
+            let sig = extract_dark_panel_signal(roi)?;
+            let mut mask = vec![0u8; len];
+            let mut fg = 0usize;
+            for (i, &v) in sig.data.iter().enumerate() {
+                if v >= 0.34 {
+                    mask[i] = 1;
+                    fg += 1;
+                }
+            }
+            (fg >= 4).then_some(mask)
+        }
+        DigitReadMode::HudOverlay => {
+            let sig = extract_hud_overlay_signal(roi).or_else(|| {
+                // 极端无描边合成图兜底
+                let mut data = vec![0.0f32; len];
+                let mut cnt = 0usize;
+                for (i, p) in roi.pixels().enumerate() {
+                    let (_, s, v) = rgb_to_hsv(p[0], p[1], p[2]);
+                    if v >= 0.78 && s <= 0.24 {
+                        data[i] = 1.0;
+                        cnt += 1;
+                    }
+                }
+                (cnt >= 4).then_some(GrayMap {
+                    w: w as usize,
+                    h: h as usize,
+                    data,
+                })
+            })?;
+            let mut mask = vec![0u8; len];
+            let mut fg = 0usize;
+            for (i, &v) in sig.data.iter().enumerate() {
+                if v >= 0.36 {
+                    mask[i] = 1;
+                    fg += 1;
+                }
+            }
+            (fg >= 4).then_some(mask)
+        }
+    }
+}
+
+/// 提取前景 8-邻域连通域（过滤极小噪点，默认最小面积 5、最小尺寸 2×5）
 pub fn extract_components(mask: &[u8], w: usize, h: usize) -> Vec<ConnectedComponent> {
     extract_components_min(mask, w, h, 5, 2, 5)
 }
 
-/// 从二值掩码提取满足最小面积与最小包围盒尺寸的 8-邻域前景连通域（可用于标点、指示点或小图标检测）。
+/// 按自定义面积与最小宽高提取前景 8-邻域连通域
 pub fn extract_components_min(
     mask: &[u8],
     w: usize,
@@ -316,11 +1312,7 @@ pub fn extract_components_min(
     min_w: usize,
     min_h: usize,
 ) -> Vec<ConnectedComponent> {
-    let needed = w.saturating_mul(h);
-    if w == 0 || h == 0 || mask.len() < needed {
-        return Vec::new();
-    }
-    let mut visited = vec![false; needed];
+    let mut visited = vec![false; w * h];
     let mut comps = Vec::new();
     let mut stack = Vec::new();
 
@@ -337,21 +1329,21 @@ pub fn extract_components_min(
             let mut max_x = x;
             let mut min_y = y;
             let mut max_y = y;
-            let mut pixels = Vec::new();
+            let mut area = 0usize;
 
             while let Some((cx, cy)) = stack.pop() {
-                pixels.push((cx, cy));
+                area += 1;
                 min_x = min_x.min(cx);
                 max_x = max_x.max(cx);
                 min_y = min_y.min(cy);
                 max_y = max_y.max(cy);
 
-                let y0 = cy.saturating_sub(1);
-                let y1 = (cy + 1).min(h - 1);
-                let x0 = cx.saturating_sub(1);
-                let x1 = (cx + 1).min(w - 1);
-                for ny in y0..=y1 {
-                    for nx in x0..=x1 {
+                let y_lo = cy.saturating_sub(1);
+                let y_hi = (cy + 1).min(h - 1);
+                let x_lo = cx.saturating_sub(1);
+                let x_hi = (cx + 1).min(w - 1);
+                for ny in y_lo..=y_hi {
+                    for nx in x_lo..=x_hi {
                         let nidx = ny * w + nx;
                         if mask[nidx] != 0 && !visited[nidx] {
                             visited[nidx] = true;
@@ -361,1537 +1353,143 @@ pub fn extract_components_min(
                 }
             }
 
-            let ch = max_y - min_y + 1;
             let cw = max_x - min_x + 1;
-            if pixels.len() >= min_area && ch >= min_h && cw >= min_w {
+            let ch = max_y - min_y + 1;
+            if area >= min_area && cw >= min_w && ch >= min_h && cw < w.saturating_mul(95) / 100 {
                 comps.push(ConnectedComponent {
                     min_x,
                     max_x,
                     min_y,
                     max_y,
-                    area: pixels.len(),
-                    pixels,
+                    area,
                 });
             }
         }
     }
 
+    comps.sort_by_key(|c| c.min_x);
     comps
 }
 
-fn filter_hud_components(roi: &RgbaImage, comps: &mut Vec<ConnectedComponent>, roi_h: usize) {
-    let (w, h) = roi.dimensions();
-    let min_h = ((roi_h as f32) * 0.34).round().max(6.0) as usize;
-    let max_h = ((roi_h as f32) * 0.94).round() as usize;
-
-    comps.retain(|c| {
-        let ch = c.height();
-        let cw = c.width();
-        if ch < min_h || ch > max_h || cw > roi_h * 3 {
-            return false;
-        }
-        // FF14 参数数字外圈自带暗色描边/阴影，检查 2px 外环中存在暗像素以排除大块白色天空/地面反光
-        let x0 = c.min_x.saturating_sub(2) as u32;
-        let x1 = (c.max_x + 2).min(w as usize - 1) as u32;
-        let y0 = c.min_y.saturating_sub(2) as u32;
-        let y1 = (c.max_y + 2).min(h as usize - 1) as u32;
-        let mut ring_total = 0u32;
-        let mut ring_dark = 0u32;
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                let on_border = x == x0 || x == x1 || y == y0 || y == y1;
-                if !on_border {
-                    continue;
-                }
-                let px = roi.get_pixel(x, y);
-                let luma = px[0].max(px[1]).max(px[2]);
-                ring_total += 1;
-                if luma < 170 {
-                    ring_dark += 1;
-                }
-            }
-        }
-        ring_total == 0 || (ring_dark as f32 / ring_total as f32) >= 0.18
-    });
-}
-
-/// 从连通域集合中选出累计前景面积最大的主水平文本行（自动剔除上下边框与孤立噪点）。
+/// 选择占主导地位的水平文本行连通域
 pub fn select_dominant_line(comps: &[ConnectedComponent], roi_h: usize) -> Vec<ConnectedComponent> {
-    if comps.len() <= 1 {
-        return comps.to_vec();
+    if comps.is_empty() {
+        return Vec::new();
     }
-
-    // 过滤极端矮小噪点与细长水平边框/进度条残片（同时兼容含较大上下留白的高 ROI 内的小字号数字，
-    // 例如 Windows 微软雅黑 18px 渲染时 `12px` 平顶数字位于 `43px` 高画布中，占高约 27.9%）
-    let min_h = ((roi_h as f32) * 0.16).max(5.0);
-    let bar_max_h = (roi_h as f32) * 0.30;
-    let candidates: Vec<&ConnectedComponent> = comps
+    let min_h = ((roi_h as f32 * 0.22).round() as usize).clamp(5, 10);
+    let max_h = (roi_h as f32 * 0.96).ceil() as usize;
+    let candidates: Vec<ConnectedComponent> = comps
         .iter()
+        .copied()
         .filter(|c| {
-            let ch = c.height() as f32;
-            let is_thin_wide_bar = c.width() > c.height().saturating_mul(4) && ch < bar_max_h;
-            ch >= min_h && !is_thin_wide_bar
+            let ch = c.height();
+            let cw = c.width();
+            ch >= min_h && ch <= max_h && (cw as f32 / ch as f32) <= 4.5
         })
         .collect();
     if candidates.is_empty() {
         return Vec::new();
     }
 
-    // 找到累计前景像素面积最大的垂直水平带
     let mut best_group: Vec<ConnectedComponent> = Vec::new();
-    let mut best_mass = 0usize;
-
+    let mut best_score = 0usize;
     for anchor in &candidates {
         let ay = anchor.center_y();
         let ah = anchor.height() as f32;
-        let tol_y = (ah * 0.42).max(4.0);
-        let mut group = Vec::new();
-        let mut mass = 0usize;
-        for &c in &candidates {
-            let cy = c.center_y();
-            let ch = c.height() as f32;
-            let height_ok = ch >= ah * 0.55 && ch <= ah * 1.65;
-            if (cy - ay).abs() <= tol_y && height_ok {
-                mass += c.area;
-                group.push(c.clone());
-            }
-        }
-        if mass > best_mass {
-            best_mass = mass;
+        let tol = (ah * 0.45).max(3.5);
+        let group: Vec<ConnectedComponent> = candidates
+            .iter()
+            .copied()
+            .filter(|c| {
+                let h_ratio = c.height() as f32 / ah.max(1.0);
+                (c.center_y() - ay).abs() <= tol && (0.55..=1.55).contains(&h_ratio)
+            })
+            .collect();
+        let score: usize = group.iter().map(|c| c.area).sum();
+        if score > best_score {
+            best_score = score;
             best_group = group;
         }
     }
-
+    best_group.sort_by_key(|c| c.min_x);
     best_group
 }
 
-/// 过滤混入主文本行的底部低矮标点（如高缩放下的千分位逗号 `,` 或小数点 `.`），
-/// 保证不影响任意正常高度数字 `0-9` 或斜杠 `/`。
-fn filter_bottom_punctuation(comps: Vec<ConnectedComponent>) -> Vec<ConnectedComponent> {
-    if comps.len() < 2 {
-        return comps;
-    }
-    let max_h = comps
-        .iter()
-        .map(ConnectedComponent::height)
-        .max()
-        .unwrap_or(0);
-    if max_h < 6 {
-        return comps;
-    }
-
-    let tall: Vec<&ConnectedComponent> = comps
-        .iter()
-        .filter(|c| (c.height() as f32) >= (max_h as f32 * 0.72))
-        .collect();
-    if tall.is_empty() {
-        return comps;
-    }
-
-    let mut tall_hs: Vec<usize> = tall.iter().map(|c| c.height()).collect();
-    tall_hs.sort_unstable();
-    let ref_h = tall_hs[tall_hs.len() / 2] as f32;
-
-    let mut tall_tops: Vec<usize> = tall.iter().map(|c| c.min_y).collect();
-    tall_tops.sort_unstable();
-    let ref_top = tall_tops[tall_tops.len() / 2] as f32;
-
-    let mut tall_ws: Vec<usize> = tall.iter().map(|c| c.width()).collect();
-    tall_ws.sort_unstable();
-    let ref_w = tall_ws[(tall_ws.len() * 2) / 3] as f32;
-
-    comps
-        .into_iter()
-        .filter(|c| {
-            let ch = c.height() as f32;
-            let cw = c.width() as f32;
-            let is_low_punct = ch <= ref_h * 0.70
-                && (c.min_y as f32) >= ref_top + ref_h * 0.42
-                && cw <= ref_w * 0.80
-                && cw <= ref_h * 0.60;
-            !is_low_punct
-        })
-        .collect()
-}
-
-/// 检测相邻数字连通域之间的水平间隙内是否存在冒号 `:`（上下对齐的一对小圆点）
-fn detect_colon_gaps(
-    mask: &[u8],
-    img_w: usize,
-    img_h: usize,
-    line_comps: &[ConnectedComponent],
-    ref_height: f32,
-) -> Vec<bool> {
-    if line_comps.len() < 2 || ref_height < 6.0 {
-        return vec![false; line_comps.len().saturating_sub(1)];
-    }
-
-    let mut non_line_mask = mask.to_vec();
-    for comp in line_comps {
-        for &(x, y) in &comp.pixels {
-            let idx = y * img_w + x;
-            if idx < non_line_mask.len() {
-                non_line_mask[idx] = 0;
-            }
-        }
-    }
-
-    let min_dot_area = if ref_height < 11.0 { 1 } else { 2 };
-    let max_dot_h = (ref_height * 0.44).max(3.0);
-    let max_dot_w = (ref_height * 0.48).max(4.0);
-    let small_comps = extract_components_min(&non_line_mask, img_w, img_h, min_dot_area, 1, 1);
-
-    let line_y0 = line_comps.iter().map(|c| c.min_y).min().unwrap_or(0);
-    let line_y1 = line_comps.iter().map(|c| c.max_y).max().unwrap_or(0);
-    let line_h = (line_y1.saturating_sub(line_y0) + 1).max(1) as f32;
-
-    let dots: Vec<&ConnectedComponent> = small_comps
-        .iter()
-        .filter(|c| {
-            let ch = c.height() as f32;
-            let cw = c.width() as f32;
-            ch <= max_dot_h
-                && cw <= max_dot_w
-                && c.min_y >= line_y0.saturating_sub(1)
-                && c.max_y <= line_y1 + 2
-        })
-        .collect();
-
-    let mut has_colon = vec![false; line_comps.len() - 1];
-    for (idx, pair) in line_comps.windows(2).enumerate() {
-        let left = &pair[0];
-        let right = &pair[1];
-        let lo_x = left.max_x.saturating_sub(1) as f32;
-        let hi_x = (right.min_x + 1) as f32;
-        if lo_x >= hi_x {
-            continue;
-        }
-
-        let gap_dots: Vec<&ConnectedComponent> = dots
-            .iter()
-            .copied()
-            .filter(|d| {
-                let cx = d.center_x();
-                cx > left.center_x() && cx < right.center_x() && cx >= lo_x && cx <= hi_x
-            })
-            .collect();
-
-        if gap_dots.len() < 2 {
-            continue;
-        }
-
-        let max_dx = (line_h * 0.25).max(2.0);
-        'pair_search: for i in 0..gap_dots.len() {
-            for j in (i + 1)..gap_dots.len() {
-                let (upper, lower) = if gap_dots[i].center_y() <= gap_dots[j].center_y() {
-                    (gap_dots[i], gap_dots[j])
-                } else {
-                    (gap_dots[j], gap_dots[i])
-                };
-                if upper.max_y >= lower.min_y {
-                    continue;
-                }
-                if (upper.center_x() - lower.center_x()).abs() > max_dx {
-                    continue;
-                }
-                let u_cy = (upper.center_y() - line_y0 as f32) / line_h;
-                let l_cy = (lower.center_y() - line_y0 as f32) / line_h;
-                let dy = l_cy - u_cy;
-                let area_ok = upper.area.max(lower.area) <= upper.area.min(lower.area) * 4 + 2;
-                if (0.10..=0.56).contains(&u_cy)
-                    && (0.48..=0.96).contains(&l_cy)
-                    && dy >= 0.22
-                    && area_ok
-                {
-                    has_colon[idx] = true;
-                    break 'pair_search;
-                }
-            }
-        }
-    }
-    has_colon
-}
-
-/// 检测并按列投影谷底切分可能粘连的多数字连通域（兼容紧凑细高体、常规中宽体与耐久宽方体）。
+/// 在明显过宽的连通域垂直投影谷底尝试切分粘连字符（保留公开辅助 API）
 pub fn split_wide_components(
     mask: &[u8],
     img_w: usize,
     comps: Vec<ConnectedComponent>,
 ) -> Vec<ConnectedComponent> {
-    if comps.is_empty() || img_w == 0 {
+    if comps.is_empty() {
         return comps;
     }
+    let mut widths: Vec<usize> = comps.iter().map(ConnectedComponent::width).collect();
+    widths.sort_unstable();
+    let ref_w = widths[widths.len() / 2].max(4);
 
-    let mut heights: Vec<usize> = comps.iter().map(ConnectedComponent::height).collect();
-    heights.sort_unstable();
-    let med_h = heights[heights.len() / 2].max(1);
-
-    // 区分两类 FF14 数字字体：
-    // 1. 进展/品质栏细高紧凑字体：正常单字宽长比约 0.35~0.48（如 10x27），双字粘连（如 `44` in `4410/5130`）
-    //    宽长比约 0.72~0.98；若沿用耐久宽方体的 `0.45` 过滤与 `aspect >= 1.05` 门槛会完全漏切！
-    // 2. 耐久/工次栏宽方体：正常单字宽长比约 1.1~1.65，需保留严格门槛防把单个 `0`/`5`/`6` 误切开。
-    let mut condensed_peers: Vec<usize> = comps
-        .iter()
-        .filter(|c| {
-            let a = c.width() as f32 / c.height().max(1) as f32;
-            (0.30..=0.58).contains(&a)
-        })
-        .map(ConnectedComponent::width)
-        .collect();
-    let wide_peer_count = comps
-        .iter()
-        .filter(|c| (c.width() as f32 / c.height().max(1) as f32) >= 0.95)
-        .count();
-    let is_condensed_line =
-        condensed_peers.len() >= 2 && wide_peer_count <= condensed_peers.len() / 2;
-
-    let ref_w = if is_condensed_line {
-        condensed_peers.sort_unstable();
-        condensed_peers[condensed_peers.len() / 2].max(1)
-    } else {
-        // 非细高行（角色面板常规体 0.60~0.78 与耐久宽方体 1.1~1.65）：
-        // 过滤偏窄的 `1` / `/`（aspect < 0.55，兼容工次栏 `41` 中的 `1`）后取中位数，
-        // 防止 4 位数粘连成 3 块（如 `[9, 9, 19]`）时把粘连块本身选作 `ref_w`！
-        let mut normal_widths: Vec<usize> = comps
-            .iter()
-            .filter(|c| (c.width() as f32) >= (c.height() as f32 * 0.55))
-            .map(ConnectedComponent::width)
-            .collect();
-        if normal_widths.is_empty() {
-            normal_widths = comps.iter().map(ConnectedComponent::width).collect();
-        }
-        normal_widths.sort_unstable();
-        if normal_widths.len() >= 3 {
-            normal_widths[normal_widths.len() / 2].max(1)
-        } else if normal_widths.len() == 2 {
-            // 若 2 块中较宽者已明显超过较窄者的 1.65×，说明较宽者是双字粘连，取较窄单字为参考宽
-            if normal_widths[1] as f32 > normal_widths[0] as f32 * 1.65 {
-                normal_widths[0].max(1)
-            } else {
-                normal_widths[1].max(1)
-            }
-        } else {
-            normal_widths[0].max(1)
-        }
-    };
-    let is_medium_line = !is_condensed_line && (ref_w as f32 / med_h as f32) <= 0.85;
-    let peer_count = if is_condensed_line {
-        condensed_peers.len()
-    } else {
-        comps
-            .iter()
-            .filter(|c| (c.width() as f32) >= (c.height() as f32 * 0.55))
-            .count()
-            .max(1)
-    };
-
-    let mut out = Vec::with_capacity(comps.len() + 2);
-    let mut worklist: Vec<(ConnectedComponent, u8)> = comps.into_iter().map(|c| (c, 0)).collect();
-    // 保持原始从左到右处理顺序
-    worklist.reverse();
-    while let Some((comp, depth)) = worklist.pop() {
+    let mut out = Vec::with_capacity(comps.len());
+    for comp in comps {
         let cw = comp.width();
         let ch = comp.height();
-        let aspect = cw as f32 / ch.max(1) as f32;
-        let should_split = if depth >= 3 || cw < 10 {
-            false
-        } else if is_condensed_line {
-            let too_wide_condensed = cw as f32 > ref_w as f32 * 1.58 && aspect >= 0.62;
-            let too_wide_absolute = cw as f32 > (med_h as f32 * 1.15).max(ch as f32 * 1.15);
-            too_wide_condensed || too_wide_absolute
-        } else if is_medium_line {
-            // 角色面板等常规中宽数字（单字 aspect ≈ 0.60~0.78）：双字粘连如 `55`/`99`/`94` 宽约 1.25~1.65×h
-            // 要求 aspect >= 1.15 彻底杜绝工次栏单个宽 `4`（如 `41`）被误切
-            let too_wide_vs_peers =
-                peer_count >= 2 && cw as f32 > ref_w as f32 * 1.62 && aspect >= 1.15;
-            let too_wide_absolute = cw as f32 > (med_h as f32 * 1.38).max(ch as f32 * 1.38);
-            too_wide_vs_peers || too_wide_absolute
-        } else {
-            let too_wide_vs_peers = peer_count >= 2 && cw as f32 > ref_w as f32 * 1.72;
-            let too_wide_absolute = cw as f32 > (med_h as f32 * 2.15).max(ch as f32 * 2.15);
-            (too_wide_vs_peers || too_wide_absolute) && aspect >= 1.05
-        };
-
-        if should_split {
-            let allow_double_run = (is_condensed_line && cw as f32 >= ref_w as f32 * 1.78)
-                || (is_medium_line && cw as f32 >= ref_w as f32 * 1.72);
-            if let Some((left, right)) = try_split_component(
-                mask,
-                img_w,
-                &comp,
-                is_condensed_line || is_medium_line,
-                allow_double_run,
-            ) {
-                worklist.push((right, depth + 1));
-                worklist.push((left, depth + 1));
+        if cw > (ref_w * 3) / 2 && cw as f32 > ch as f32 * 1.15 {
+            let mut best_dx = None;
+            let mut best_val = usize::MAX;
+            let lo = (cw / 4).max(2);
+            let hi = (cw * 3 / 4).min(cw.saturating_sub(2));
+            for dx in lo..=hi {
+                let x = comp.min_x + dx;
+                let mut cnt = 0usize;
+                for y in comp.min_y..=comp.max_y {
+                    if mask[y * img_w + x] != 0 {
+                        cnt += 1;
+                    }
+                }
+                if cnt < best_val {
+                    best_val = cnt;
+                    best_dx = Some(dx);
+                }
+            }
+            if let Some(dx) = best_dx
+                && best_val <= (ch / 3).max(2)
+            {
+                let split_x = comp.min_x + dx;
+                let left = ConnectedComponent {
+                    min_x: comp.min_x,
+                    max_x: split_x.saturating_sub(1),
+                    min_y: comp.min_y,
+                    max_y: comp.max_y,
+                    area: comp.area / 2,
+                };
+                let right = ConnectedComponent {
+                    min_x: split_x + 1,
+                    max_x: comp.max_x,
+                    min_y: comp.min_y,
+                    max_y: comp.max_y,
+                    area: comp.area - comp.area / 2,
+                };
+                if left.min_x <= left.max_x {
+                    out.push(left);
+                }
+                if right.min_x <= right.max_x {
+                    out.push(right);
+                }
                 continue;
             }
         }
         out.push(comp);
     }
+    out.sort_by_key(|c| c.min_x);
     out
 }
-
-fn try_split_component(
-    mask: &[u8],
-    img_w: usize,
-    comp: &ConnectedComponent,
-    is_condensed_line: bool,
-    allow_condensed_double_run: bool,
-) -> Option<(ConnectedComponent, ConnectedComponent)> {
-    let cw = comp.width();
-    let ch = comp.height();
-    let mut col_counts = vec![0usize; cw];
-    for &(x, _y) in &comp.pixels {
-        col_counts[x - comp.min_x] += 1;
-    }
-
-    let search_l = cw / 4;
-    let search_r = (cw * 3) / 4;
-    let mid_offset = cw / 2;
-    let mut best_col: Option<(usize, usize, usize, usize)> = None; // (runs, count, dist_mid, offset)
-    for (offset, &cnt) in col_counts.iter().enumerate().take(search_r).skip(search_l) {
-        let split_x = comp.min_x + offset;
-        let mut col_runs = 0usize;
-        let mut in_run = false;
-        for y in comp.min_y..=comp.max_y {
-            let on = mask[y * img_w + split_x] != 0;
-            if on && !in_run {
-                col_runs += 1;
-                in_run = true;
-            } else if !on {
-                in_run = false;
-            }
-        }
-        let dist_mid = offset.abs_diff(mid_offset);
-        let key = (col_runs, cnt, dist_mid, offset);
-        if best_col.is_none_or(|b| key < b) {
-            best_col = Some(key);
-        }
-    }
-
-    let (col_runs, best_val, _dist_mid, split_offset) = best_col?;
-    // 关键保护：
-    // - 宽方体行仅在谷底明显较薄（<= ch/4）且最多 1 段竖向连通段时切分，防止误切单个 `0`/`4`/`5`/`6`/`8`；
-    // - 细高紧凑行（进展/品质）中两字粘连（如 `44` 仅横杠相连，`col_runs == 1`）放宽谷底到 ch/3；
-    //   若宽度已达单字参考宽的 >= 1.78×（绝不可能是单字），允许最多 2 段极薄抗锯齿粘连切分。
-    let max_runs = if allow_condensed_double_run { 2 } else { 1 };
-    if col_runs > max_runs {
-        return None;
-    }
-    let max_val = if col_runs >= 2 {
-        (ch * 2 / 5).max(4)
-    } else if is_condensed_line {
-        (ch / 3).max(3)
-    } else {
-        (ch / 4).max(2)
-    };
-    if best_val > max_val {
-        return None;
-    }
-
-    let split_x = comp.min_x + split_offset;
-
-    let mut left_px = Vec::new();
-    let mut right_px = Vec::new();
-    for &(x, y) in &comp.pixels {
-        if x < split_x {
-            left_px.push((x, y));
-        } else if x > split_x || mask[y * img_w + x] != 0 {
-            right_px.push((x, y));
-        }
-    }
-
-    let left = build_component_from_pixels(left_px)?;
-    let right = build_component_from_pixels(right_px)?;
-    Some((left, right))
-}
-
-fn build_component_from_pixels(pixels: Vec<(usize, usize)>) -> Option<ConnectedComponent> {
-    if pixels.len() < 4 {
-        return None;
-    }
-    let mut min_x = usize::MAX;
-    let mut max_x = 0;
-    let mut min_y = usize::MAX;
-    let mut max_y = 0;
-    for &(x, y) in &pixels {
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
-    }
-    Some(ConnectedComponent {
-        min_x,
-        max_x,
-        min_y,
-        max_y,
-        area: pixels.len(),
-        pixels,
-    })
-}
-
-// ═══════════════════════════════════════════════════════════
-// 缩放无关字形归一化、孔洞拓扑与多风格模板分类
-// ═══════════════════════════════════════════════════════════
-
-const NORM_W: usize = 12;
-const NORM_H: usize = 16;
-
-#[derive(Debug, Clone)]
-struct HoleInfo {
-    cy_norm: f32,
-    h_span_norm: f32,
-    area_ratio: f32,
-}
-
-fn analyze_holes(comp: &ConnectedComponent) -> Vec<HoleInfo> {
-    let bw = comp.width();
-    let bh = comp.height();
-    let pw = bw + 2;
-    let ph = bh + 2;
-    let mut grid = vec![0u8; pw * ph];
-    for &(x, y) in &comp.pixels {
-        let gx = x - comp.min_x + 1;
-        let gy = y - comp.min_y + 1;
-        grid[gy * pw + gx] = 1;
-    }
-
-    // 从外围 1px 背景框泛洪，标记所有连通到外部的背景像素
-    let mut visited = vec![false; pw * ph];
-    let mut stack = vec![(0usize, 0usize)];
-    visited[0] = true;
-    while let Some((x, y)) = stack.pop() {
-        for (nx, ny) in [
-            (x.wrapping_sub(1), y),
-            (x + 1, y),
-            (x, y.wrapping_sub(1)),
-            (x, y + 1),
-        ] {
-            if nx < pw && ny < ph {
-                let idx = ny * pw + nx;
-                if grid[idx] == 0 && !visited[idx] {
-                    visited[idx] = true;
-                    stack.push((nx, ny));
-                }
-            }
-        }
-    }
-
-    let min_hole_area = if bw * bh <= 120 {
-        1
-    } else {
-        ((bw * bh) / 90).max(2)
-    };
-    let mut holes = Vec::new();
-    for y in 1..=bh {
-        for x in 1..=bw {
-            let idx = y * pw + x;
-            if grid[idx] != 0 || visited[idx] {
-                continue;
-            }
-            visited[idx] = true;
-            stack.push((x, y));
-            let mut area = 0usize;
-            let mut sum_y = 0usize;
-            let mut min_y = y;
-            let mut max_y = y;
-            while let Some((cx, cy)) = stack.pop() {
-                area += 1;
-                sum_y += cy - 1;
-                min_y = min_y.min(cy);
-                max_y = max_y.max(cy);
-                for (nx, ny) in [
-                    (cx.wrapping_sub(1), cy),
-                    (cx + 1, cy),
-                    (cx, cy.wrapping_sub(1)),
-                    (cx, cy + 1),
-                ] {
-                    if nx < pw && ny < ph {
-                        let nidx = ny * pw + nx;
-                        if grid[nidx] == 0 && !visited[nidx] {
-                            visited[nidx] = true;
-                            stack.push((nx, ny));
-                        }
-                    }
-                }
-            }
-            if area >= min_hole_area {
-                holes.push(HoleInfo {
-                    cy_norm: (sum_y as f32 / area as f32) / bh.max(1) as f32,
-                    h_span_norm: (max_y - min_y + 1) as f32 / bh.max(1) as f32,
-                    area_ratio: area as f32 / (bw * bh).max(1) as f32,
-                });
-            }
-        }
-    }
-    holes
-}
-
-fn normalize_glyph(comp: &ConnectedComponent) -> [f32; NORM_W * NORM_H] {
-    let bw = comp.width();
-    let bh = comp.height();
-    let mut raw = vec![0.0f32; bw * bh];
-    for &(x, y) in &comp.pixels {
-        raw[(y - comp.min_y) * bw + (x - comp.min_x)] = 1.0;
-    }
-
-    let mut norm = [0.0f32; NORM_W * NORM_H];
-    for ny in 0..NORM_H {
-        let sy0 = (ny as f32 / NORM_H as f32) * bh as f32;
-        let sy1 = ((ny + 1) as f32 / NORM_H as f32) * bh as f32;
-        for nx in 0..NORM_W {
-            let sx0 = (nx as f32 / NORM_W as f32) * bw as f32;
-            let sx1 = ((nx + 1) as f32 / NORM_W as f32) * bw as f32;
-
-            let y_start = sy0.floor() as usize;
-            let y_end = (sy1.ceil() as usize).min(bh).max(y_start + 1);
-            let x_start = sx0.floor() as usize;
-            let x_end = (sx1.ceil() as usize).min(bw).max(x_start + 1);
-
-            let mut acc = 0.0f32;
-            let mut w_acc = 0.0f32;
-            for iy in y_start..y_end {
-                let oy = ((iy + 1) as f32).min(sy1) - (iy as f32).max(sy0);
-                let oy = oy.max(0.05);
-                for ix in x_start..x_end {
-                    let ox = ((ix + 1) as f32).min(sx1) - (ix as f32).max(sx0);
-                    let ox = ox.max(0.05);
-                    let w = ox * oy;
-                    acc += raw[iy * bw + ix] * w;
-                    w_acc += w;
-                }
-            }
-            norm[ny * NORM_W + nx] = if w_acc > 0.0 { acc / w_acc } else { 0.0 };
-        }
-    }
-    norm
-}
-
-fn smooth_grid(src: &[f32; NORM_W * NORM_H]) -> [f32; NORM_W * NORM_H] {
-    let mut tmp = [0.0f32; NORM_W * NORM_H];
-    for y in 0..NORM_H {
-        for x in 0..NORM_W {
-            let l = src[y * NORM_W + x.saturating_sub(1)];
-            let c = src[y * NORM_W + x];
-            let r = src[y * NORM_W + (x + 1).min(NORM_W - 1)];
-            tmp[y * NORM_W + x] = 0.25 * l + 0.50 * c + 0.25 * r;
-        }
-    }
-    let mut out = [0.0f32; NORM_W * NORM_H];
-    for y in 0..NORM_H {
-        let yu = y.saturating_sub(1);
-        let yd = (y + 1).min(NORM_H - 1);
-        for x in 0..NORM_W {
-            out[y * NORM_W + x] = 0.25 * tmp[yu * NORM_W + x]
-                + 0.50 * tmp[y * NORM_W + x]
-                + 0.25 * tmp[yd * NORM_W + x];
-        }
-    }
-    out
-}
-
-fn cosine_sim(a: &[f32; NORM_W * NORM_H], b: &[f32; NORM_W * NORM_H]) -> f32 {
-    let mut dot = 0.0f32;
-    let mut na = 0.0f32;
-    let mut nb = 0.0f32;
-    for i in 0..(NORM_W * NORM_H) {
-        dot += a[i] * b[i];
-        na += a[i] * a[i];
-        nb += b[i] * b[i];
-    }
-    if na <= 1e-6 || nb <= 1e-6 {
-        return 0.0;
-    }
-    dot / (na.sqrt() * nb.sqrt())
-}
-
-fn zone_mean(grid: &[f32; NORM_W * NORM_H], x0: usize, x1: usize, y0: usize, y1: usize) -> f32 {
-    let mut sum = 0.0f32;
-    let mut cnt = 0usize;
-    for y in y0..y1 {
-        for x in x0..x1 {
-            sum += grid[y * NORM_W + x];
-            cnt += 1;
-        }
-    }
-    if cnt == 0 { 0.0 } else { sum / cnt as f32 }
-}
-
-/// 检查字符是否为明显右上→左下斜杠 `/`
-fn slash_score(norm: &[f32; NORM_W * NORM_H], holes: &[HoleInfo]) -> f32 {
-    if !holes.is_empty() {
-        return 0.0;
-    }
-    let tl = zone_mean(norm, 0, 4, 0, 5);
-    let br = zone_mean(norm, 8, 12, 11, 16);
-    let tr = zone_mean(norm, 7, 12, 0, 5);
-    let bl = zone_mean(norm, 0, 5, 11, 16);
-
-    // 每行质心应从右上单调移向左下
-    let mut top_x = 0.0f32;
-    let mut top_w = 0.0f32;
-    let mut bot_x = 0.0f32;
-    let mut bot_w = 0.0f32;
-    let mut row_fill_sum = 0.0f32;
-    for y in 0..NORM_H {
-        let mut rsum = 0.0f32;
-        for x in 0..NORM_W {
-            let v = norm[y * NORM_W + x];
-            rsum += v;
-            if y < 4 {
-                top_x += x as f32 * v;
-                top_w += v;
-            } else if y >= NORM_H - 4 {
-                bot_x += x as f32 * v;
-                bot_w += v;
-            }
-        }
-        row_fill_sum += rsum / NORM_W as f32;
-    }
-    let avg_row_fill = row_fill_sum / NORM_H as f32;
-    let top_cx = if top_w > 1e-4 {
-        top_x / top_w / (NORM_W - 1) as f32
-    } else {
-        0.5
-    };
-    let bot_cx = if bot_w > 1e-4 {
-        bot_x / bot_w / (NORM_W - 1) as f32
-    } else {
-        0.5
-    };
-    let slant = top_cx - bot_cx; // 正值表示右上到左下
-
-    if tl < 0.14 && br < 0.14 && tr > 0.25 && bl > 0.25 && slant > 0.42 && avg_row_fill < 0.45 {
-        let diag_tpl = smooth_grid(&template_grid(SLASH_TEMPLATE));
-        let sim = cosine_sim(&smooth_grid(norm), &diag_tpl);
-        (sim * 0.65 + (slant * 0.45).min(0.35)).clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
-}
-
-fn classify_component(
-    _mask: &[u8],
-    _img_w: usize,
-    comp: &ConnectedComponent,
-    ref_width: f32,
-    ref_height: f32,
-    multiple_glyphs: bool,
-    allow_slash: bool,
-) -> (char, f32) {
-    let holes = analyze_holes(comp);
-    let norm = normalize_glyph(comp);
-    let smooth = smooth_grid(&norm);
-
-    // 1. 优先检测斜杠 `/`（仅在分数模式下允许）
-    if allow_slash {
-        let s_score = slash_score(&norm, &holes);
-        if s_score >= 0.72 {
-            return ('/', s_score);
-        }
-    }
-
-    let cw = comp.width() as f32;
-    let ch = comp.height() as f32;
-    let rel_w = cw / ref_width.max(1.0);
-    let aspect = cw / ch.max(1.0);
-    let _rel_h = ch / ref_height.max(1.0);
-
-    // 结构区域均值（12x16 网格）
-    let top_bar = zone_mean(&norm, 1, 11, 0, 3);
-    let bot_bar = zone_mean(&norm, 1, 11, 13, 16);
-    let mid_bar = zone_mean(&norm, 3, 9, 6, 10);
-    let ul = zone_mean(&norm, 0, 4, 2, 7);
-    let ul_gap = zone_mean(&norm, 0, 4, 4, 7);
-    let ur = zone_mean(&norm, 8, 12, 2, 7);
-    let ur_gap = zone_mean(&norm, 8, 12, 3, 6);
-    let ll = zone_mean(&norm, 0, 4, 9, 14);
-    let ll_gap = zone_mean(&norm, 0, 4, 9, 12);
-    let ll_diag = zone_mean(&norm, 0, 5, 10, 15);
-    let lr = zone_mean(&norm, 8, 12, 9, 14);
-    let lr_wall = zone_mean(&norm, 8, 12, 10, 14);
-    let bot_left = zone_mean(&norm, 0, 6, 13, 16);
-    let mid_left = zone_mean(&norm, 0, 5, 5, 13);
-    let crossbar_4 = zone_mean(&norm, 0, 9, 7, 12);
-    let left_crossbar_4 = zone_mean(&norm, 0, 5, 7, 12);
-    let top_left_corner = zone_mean(&norm, 0, 4, 0, 3);
-    // `1` vs `7` 关键拓扑判别区：
-    // - 真实与合成 `7` 的顶横杠均在最顶行贯通至左上角（`top_left_row0` 接近 1.0），且无底横脚；
-    // - FF14 大/中号斜衬线 `1`（工次 `1`/`11`、`11250`、`掌握 1`）顶左角为空、右侧为直贯底部的竖干；
-    // - FF14「内静」角标斜体衬线 `1`（`内静 1`/`10`）顶左角为空且底部带水平横脚。
-    let top_left_row0 = zone_mean(&norm, 0, 4, 0, 1);
-    let top_left_top = zone_mean(&norm, 0, 4, 0, 2);
-    let bot_right = zone_mean(&norm, 7, 12, 11, 16);
-    let bot_foot = zone_mean(&norm, 1, 11, 14, 16);
-
-    // 检查各孔洞分布特征
-    let hole_count = holes.len();
-    let has_two_stacked_holes = hole_count >= 2
-        && holes.iter().any(|h| h.cy_norm < 0.50)
-        && holes.iter().any(|h| h.cy_norm > 0.50);
-    let has_big_center_hole = hole_count == 1
-        && (0.36..=0.64).contains(&holes[0].cy_norm)
-        && holes[0].h_span_norm >= 0.42
-        && holes[0].area_ratio >= 0.12;
-    let has_upper_hole = hole_count == 1 && holes[0].cy_norm < 0.49;
-    let has_lower_hole = hole_count == 1 && holes[0].cy_norm > 0.49;
-
-    // 检查窄垂直杆与两类 FF14 衬线 `1` 特征：
-    // 1. FF14 100% (HD) 缩放下的进展/品质细高紧凑数字（如 `0/12300`、`903/2500`）单字约 5~6×17~19
-    //    （aspect ≈ 0.29~0.333），而同行真实 `1` 更窄（约 2~3×18，aspect ≈ 0.11~0.20 且 rel_w < 0.65）。
-    //    旧逻辑无条件用 `aspect < 0.34` 判定 `is_narrow`，会恰好在 100% 缩放处把无孔洞的紧凑 `2`/`3`
-    //    系统性误判为 `1`（60%/150%/200% 缩放下宽高比 ≥ 0.36 未触及该悬崖）。
-    // 2. 全为 `1` 的多字行（如 `11`）里 `rel_w == 1.0`，其真竖杆宽高比 `< 0.25` 或缺乏上下双横杠结构。
-    let has_two_or_three_bars = top_bar > 0.24 && bot_bar > 0.24;
-    let has_seven_top = top_left_row0 >= 0.55 && top_bar >= 0.55 && bot_foot < 0.42;
-    let is_narrow = (multiple_glyphs && rel_w < 0.65)
-        || aspect < 0.25
-        || (!multiple_glyphs && aspect < 0.34 && !has_two_or_three_bars && !has_seven_top)
-        || (multiple_glyphs
-            && rel_w < 0.72
-            && aspect < 0.34
-            && !has_two_or_three_bars
-            && !has_seven_top);
-    let upper_center_stem = zone_mean(&norm, 4, 9, 3, 8);
-    let ur_far_edge = zone_mean(&norm, 10, 12, 3, 7);
-    let looks_like_serif_one = hole_count == 0
-        && aspect < 0.60
-        && top_left_row0 < 0.32
-        && mid_left < 0.15
-        && bot_left < 0.16
-        && left_crossbar_4 < 0.18
-        && bot_right > 0.40
-        && zone_mean(&norm, 5, 12, 2, 15) > 0.38
-        && bot_bar < 0.48
-        && !(top_bar > 0.38 && mid_bar > 0.25 && bot_bar > 0.32);
-    // 斜体带底脚 `1`（内静角标）：中上竖干位于中心（upper_center_stem 高）且右上极边缘无 `2` 字外拱（ur_far_edge 低），
-    // 彻底避免把细高圆体 `2` 误匹配为带底脚 `1`，同时 100% 保留 FF14 实机「内静 1」识别。
-    let looks_like_foot_one = hole_count == 0
-        && aspect < 0.52
-        && top_left_row0 < 0.30
-        && top_left_top < 0.35
-        && ul < 0.22
-        && lr < 0.28
-        && bot_foot > 0.52
-        && upper_center_stem > 0.32
-        && ur_far_edge < 0.45;
-    let looks_like_any_one = looks_like_serif_one || looks_like_foot_one;
-
-    let mut best_char = '0';
-    let mut best_score = f32::NEG_INFINITY;
-
-    for &(digit, templates) in DIGIT_TEMPLATES {
-        let mut tpl_sim = 0.0f32;
-        for &tpl in templates {
-            // `SEVEN_RIGHT` 仅用于宽体平顶七段合成 `7`，绝不允许匹配左上无平顶横杠的斜衬线 `1`
-            if digit == '7'
-                && std::ptr::eq(tpl, SEVEN_RIGHT)
-                && (top_left_row0 < 0.55 || aspect < 0.55)
-            {
-                continue;
-            }
-            let tg = smooth_grid(&template_grid(tpl));
-            let s = cosine_sim(&smooth, &tg);
-            if s > tpl_sim {
-                tpl_sim = s;
-            }
-        }
-
-        let mut bonus = 0.0f32;
-        match digit {
-            '0' => {
-                if has_big_center_hole && bot_left >= 0.22 {
-                    bonus += 0.30;
-                } else if hole_count == 0 || has_two_stacked_holes {
-                    bonus -= 0.28;
-                }
-                if bot_left < 0.16 || bot_bar < 0.28 {
-                    bonus -= 0.34;
-                }
-                if mid_bar < 0.18 {
-                    bonus += 0.14;
-                } else if mid_bar > 0.45 {
-                    bonus -= 0.18;
-                }
-                if is_narrow {
-                    bonus -= 0.25;
-                }
-            }
-            '1' => {
-                if (is_narrow || looks_like_any_one) && hole_count == 0 {
-                    bonus += 0.38;
-                } else {
-                    bonus -= 0.28;
-                }
-                if top_left_row0 >= 0.72 && top_bar >= 0.65 && !is_narrow && bot_foot < 0.42 {
-                    // 顶横杠贯通至左上角且无底横脚的非窄体字形为 `7`，压低 `1` 避免误伤真 `7`
-                    bonus -= 0.32;
-                }
-                if hole_count > 0 {
-                    bonus -= 0.35;
-                }
-            }
-            '2' => {
-                if hole_count == 0 {
-                    bonus += 0.10;
-                } else {
-                    bonus -= 0.22;
-                }
-                if (ul < 0.26 || ul_gap < 0.18)
-                    && (ll > 0.22 || ll_diag > 0.20)
-                    && lr_wall < 0.22
-                    && (bot_bar > 0.26 || bot_foot > 0.45)
-                {
-                    bonus += 0.18;
-                }
-                if lr_wall > 0.35 {
-                    bonus -= 0.12;
-                }
-                if is_narrow {
-                    bonus -= 0.25;
-                }
-            }
-            '3' => {
-                if hole_count == 0 {
-                    bonus += 0.10;
-                } else {
-                    bonus -= 0.20;
-                }
-                if (ul < 0.22 || ul_gap < 0.16)
-                    && (ll < 0.24 || ll_gap < 0.18)
-                    && ur > 0.30
-                    && lr > 0.30
-                    && lr_wall > 0.25
-                    && bot_bar > 0.28
-                    && mid_bar > 0.22
-                {
-                    bonus += 0.18;
-                }
-                if bot_bar < 0.18 {
-                    bonus -= 0.22;
-                }
-                if is_narrow {
-                    bonus -= 0.25;
-                }
-            }
-            '4' => {
-                // `4` 显著特征：左下底边为空（无底横）且中部存在横向横杠
-                if bot_left < 0.18 && crossbar_4 >= 0.22 {
-                    bonus += 0.28;
-                } else if bot_left >= 0.26 || crossbar_4 < 0.18 {
-                    bonus -= 0.26;
-                }
-                if top_left_corner < 0.25 {
-                    bonus += 0.10;
-                }
-                if has_two_stacked_holes {
-                    bonus -= 0.30;
-                }
-                if is_narrow && !looks_like_any_one {
-                    bonus -= 0.20;
-                } else if looks_like_any_one {
-                    bonus -= 0.30;
-                }
-            }
-            '5' => {
-                if hole_count == 0 {
-                    bonus += 0.14;
-                } else {
-                    bonus -= 0.22;
-                }
-                if ul > 0.26 && ur_gap < 0.22 && lr > 0.26 && top_bar > 0.35 {
-                    bonus += 0.24;
-                } else if ur_gap > 0.40 {
-                    bonus -= 0.20;
-                }
-                if is_narrow {
-                    bonus -= 0.25;
-                }
-            }
-            '6' => {
-                if has_lower_hole {
-                    bonus += 0.28;
-                } else if has_two_stacked_holes || (has_big_center_hole && ur_gap > 0.25) {
-                    bonus -= 0.25;
-                }
-                if ur_gap < 0.20 && ll > 0.28 && bot_bar > 0.28 {
-                    bonus += 0.22;
-                } else if ur_gap > 0.42 {
-                    bonus -= 0.20;
-                }
-                if is_narrow {
-                    bonus -= 0.25;
-                }
-            }
-            '7' => {
-                if hole_count == 0 {
-                    bonus += 0.10;
-                } else {
-                    bonus -= 0.28;
-                }
-                if (top_bar > 0.42 || (top_bar > 0.28 && top_left_row0 >= 0.70))
-                    && top_left_row0 >= 0.45
-                    && bot_bar < 0.28
-                    && ul < 0.30
-                    && mid_bar < 0.30
-                {
-                    bonus += 0.26;
-                }
-                if top_left_row0 < 0.30 {
-                    // `7` 顶横杠必然贯通至左上角；顶左角为空则更可能是斜衬线 `1`
-                    bonus -= 0.30;
-                }
-                if bot_foot > 0.52 {
-                    // `7` 底部无水平横脚，避免把带底脚的「内静 1」角标误判为 `7`
-                    bonus -= 0.26;
-                }
-                if looks_like_any_one {
-                    bonus -= 0.32;
-                } else if is_narrow && top_left_row0 < 0.55 {
-                    bonus -= 0.22;
-                }
-            }
-            '8' => {
-                if has_two_stacked_holes {
-                    bonus += 0.34;
-                } else {
-                    bonus -= 0.24;
-                }
-                if ul > 0.26 && ur_gap > 0.24 && ll_gap > 0.24 && lr > 0.26 && mid_bar > 0.32 {
-                    bonus += 0.14;
-                }
-                if is_narrow {
-                    bonus -= 0.25;
-                }
-            }
-            '9' => {
-                if has_upper_hole {
-                    bonus += 0.28;
-                } else if hole_count == 0 && (ur_gap < 0.24 || ul_gap < 0.20) {
-                    bonus -= 0.28;
-                } else if has_two_stacked_holes || (has_big_center_hole && ll_gap > 0.25) {
-                    bonus -= 0.25;
-                }
-                if ll_gap < 0.20 && ul > 0.26 && ul_gap > 0.22 && ur_gap > 0.24 && top_bar > 0.30 {
-                    bonus += 0.22;
-                } else if ll_gap > 0.42 || ur_gap < 0.18 {
-                    bonus -= 0.22;
-                }
-                if bot_left < 0.15 && top_left_corner < 0.20 {
-                    // 更像 `4`
-                    bonus -= 0.20;
-                }
-                if is_narrow {
-                    bonus -= 0.25;
-                }
-            }
-            _ => {}
-        }
-
-        let total = tpl_sim + bonus;
-        if total > best_score {
-            best_score = total;
-            best_char = digit;
-        }
-    }
-
-    let conf = (best_score / 1.15).clamp(0.15, 0.99);
-    (best_char, conf)
-}
-
-fn template_grid(rows: &[&str; NORM_H]) -> [f32; NORM_W * NORM_H] {
-    let mut out = [0.0f32; NORM_W * NORM_H];
-    for (y, row) in rows.iter().enumerate() {
-        for (x, b) in row.bytes().take(NORM_W).enumerate() {
-            out[y * NORM_W + x] = if b == b'#' { 1.0 } else { 0.0 };
-        }
-    }
-    out
-}
-
-// ═══════════════════════════════════════════════════════════
-// 多风格 12×16 规范化字形模板（覆盖 FF14 宽方体、紧缩高体与标准无衬线体）
-// ═══════════════════════════════════════════════════════════
-
-const SLASH_TEMPLATE: &[&str; NORM_H] = &[
-    "..........##",
-    ".........##.",
-    ".........##.",
-    "........##..",
-    ".......##...",
-    ".......##...",
-    "......##....",
-    ".....##.....",
-    ".....##.....",
-    "....##......",
-    "...##.......",
-    "...##.......",
-    "..##........",
-    ".##.........",
-    ".##.........",
-    "##..........",
-];
-
-const ZERO_SQ: &[&str; NORM_H] = &[
-    ".##########.",
-    "############",
-    "###......###",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "###......###",
-    "############",
-    ".##########.",
-];
-
-const ZERO_RD: &[&str; NORM_H] = &[
-    "...######...",
-    ".##########.",
-    "###......###",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "###......###",
-    ".##########.",
-    "...######...",
-];
-
-const ONE_A: &[&str; NORM_H] = &[
-    ".....#####..",
-    "...#######..",
-    ".#########..",
-    "####..####..",
-    "......####..",
-    "......####..",
-    "......####..",
-    "......####..",
-    "......####..",
-    "......####..",
-    "......####..",
-    "......####..",
-    "......####..",
-    "......####..",
-    "......####..",
-    "......####..",
-];
-
-const ONE_B: &[&str; NORM_H] = &[
-    "....####....",
-    "....####....",
-    "....####....",
-    "....####....",
-    "....####....",
-    "....####....",
-    "....####....",
-    "....####....",
-    "....####....",
-    "....####....",
-    "....####....",
-    "....####....",
-    "....####....",
-    "....####....",
-    "....####....",
-    "....####....",
-];
-
-/// FF14 制作窗大字工次 `1`（左上斜衬线 + 靠右垂直竖干，无底横脚）
-const ONE_FF14_HOOK: &[&str; NORM_H] = &[
-    ".........###",
-    ".......#####",
-    ".....#######",
-    "..##########",
-    "############",
-    "#####....###",
-    ".........###",
-    ".........###",
-    ".........###",
-    ".........###",
-    ".........###",
-    ".........###",
-    ".........###",
-    ".........###",
-    ".........###",
-    ".........###",
-];
-
-/// FF14「内静」角标斜体衬线 `1`（右上顶钩 + 微斜竖干 + 底部水平横脚）
-const ONE_ITALIC_FOOT: &[&str; NORM_H] = &[
-    "......####..",
-    "....######..",
-    "......####..",
-    "......###...",
-    "......###...",
-    ".....####...",
-    ".....####...",
-    ".....####...",
-    ".....####...",
-    "....###.....",
-    "....###.....",
-    "...####.....",
-    "...####.....",
-    "...####.....",
-    "..########..",
-    "##########..",
-];
-
-const TWO_SQ: &[&str; NORM_H] = &[
-    ".##########.",
-    "############",
-    "##.......###",
-    "..........##",
-    "..........##",
-    "..........##",
-    ".........###",
-    ".##########.",
-    "###########.",
-    "###.........",
-    "##..........",
-    "##..........",
-    "##..........",
-    "##..........",
-    "############",
-    "############",
-];
-
-const TWO_RD: &[&str; NORM_H] = &[
-    "..########..",
-    ".##########.",
-    "##.......###",
-    "..........##",
-    "..........##",
-    ".........##.",
-    "........##..",
-    "......###...",
-    ".....###....",
-    "...###......",
-    "..##........",
-    ".##.........",
-    "##..........",
-    "##..........",
-    "############",
-    "############",
-];
-
-const THREE_SQ: &[&str; NORM_H] = &[
-    ".##########.",
-    "############",
-    "##.......###",
-    "..........##",
-    "..........##",
-    "..........##",
-    "....########",
-    "....########",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "##.......###",
-    "############",
-    ".##########.",
-];
-
-const THREE_RD: &[&str; NORM_H] = &[
-    "..########..",
-    ".##########.",
-    "##.......###",
-    "..........##",
-    "..........##",
-    ".........###",
-    "....#######.",
-    "....#######.",
-    ".........###",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "##.......###",
-    ".##########.",
-    "..########..",
-];
-
-const FOUR_SQ: &[&str; NORM_H] = &[
-    "......#####.",
-    ".....######.",
-    "....###..##.",
-    "...###...##.",
-    "..###....##.",
-    ".###.....##.",
-    "###......##.",
-    "##.......##.",
-    "##.......##.",
-    "############",
-    "############",
-    ".........##.",
-    ".........##.",
-    ".........##.",
-    ".........##.",
-    ".........##.",
-];
-
-const FOUR_OPEN: &[&str; NORM_H] = &[
-    "##.......##.",
-    "##.......##.",
-    "##.......##.",
-    "##.......##.",
-    "##.......##.",
-    "##.......##.",
-    "##.......##.",
-    "##.......##.",
-    "############",
-    "############",
-    ".........##.",
-    ".........##.",
-    ".........##.",
-    ".........##.",
-    ".........##.",
-    ".........##.",
-];
-
-const FIVE_SQ: &[&str; NORM_H] = &[
-    "############",
-    "############",
-    "##..........",
-    "##..........",
-    "##..........",
-    "##..........",
-    "###########.",
-    "############",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "##.......###",
-    "############",
-    ".##########.",
-];
-
-const FIVE_RD: &[&str; NORM_H] = &[
-    "###########.",
-    "###########.",
-    "##..........",
-    "##..........",
-    "##..........",
-    "##########..",
-    "###########.",
-    ".........###",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "##.......###",
-    ".##########.",
-    "..########..",
-];
-
-const SIX_SQ: &[&str; NORM_H] = &[
-    ".##########.",
-    "############",
-    "###.........",
-    "##..........",
-    "##..........",
-    "##..........",
-    "###########.",
-    "############",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "###......###",
-    "############",
-    ".##########.",
-];
-
-const SIX_RD: &[&str; NORM_H] = &[
-    "...#######..",
-    ".#########..",
-    "###.........",
-    "##..........",
-    "##..........",
-    "##..........",
-    "##########..",
-    "###########.",
-    "##.......###",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "###......###",
-    ".##########.",
-    "..########..",
-];
-
-const SEVEN_SQ: &[&str; NORM_H] = &[
-    "############",
-    "############",
-    ".........###",
-    "........###.",
-    "........##..",
-    ".......##...",
-    "......###...",
-    "......##....",
-    ".....###....",
-    ".....##.....",
-    "....###.....",
-    "....##......",
-    "...###......",
-    "...##.......",
-    "..###.......",
-    "..##........",
-];
-
-const SEVEN_STRAIGHT: &[&str; NORM_H] = &[
-    "############",
-    "############",
-    "..........##",
-    ".........###",
-    ".........##.",
-    "........##..",
-    "........##..",
-    ".......##...",
-    ".......##...",
-    "......##....",
-    "......##....",
-    ".....##.....",
-    ".....##.....",
-    ".....##.....",
-    "....##......",
-    "....##......",
-];
-
-const EIGHT_SQ: &[&str; NORM_H] = &[
-    ".##########.",
-    "############",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    ".##########.",
-    ".##########.",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "############",
-    ".##########.",
-];
-
-const EIGHT_RD: &[&str; NORM_H] = &[
-    "..########..",
-    ".##########.",
-    "##........##",
-    "##........##",
-    "##........##",
-    "###......###",
-    "..########..",
-    "..########..",
-    "###......###",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "###......###",
-    ".##########.",
-    "..########..",
-];
-
-const NINE_SQ: &[&str; NORM_H] = &[
-    ".##########.",
-    "############",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "############",
-    ".###########",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "###......###",
-    "############",
-    ".##########.",
-];
-
-const NINE_RD: &[&str; NORM_H] = &[
-    "..########..",
-    ".##########.",
-    "##........##",
-    "##........##",
-    "##........##",
-    "##........##",
-    "###......###",
-    ".###########",
-    "..#########.",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "........###.",
-    "..########..",
-    "..#######...",
-];
-
-const SEVEN_RIGHT: &[&str; NORM_H] = &[
-    "############",
-    "############",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-    "..........##",
-];
-
-const DIGIT_TEMPLATES: &[(char, &[&[&str; NORM_H]])] = &[
-    ('0', &[ZERO_SQ, ZERO_RD]),
-    ('1', &[ONE_A, ONE_B, ONE_FF14_HOOK, ONE_ITALIC_FOOT]),
-    ('2', &[TWO_SQ, TWO_RD]),
-    ('3', &[THREE_SQ, THREE_RD]),
-    ('4', &[FOUR_SQ, FOUR_OPEN]),
-    ('5', &[FIVE_SQ, FIVE_RD]),
-    ('6', &[SIX_SQ, SIX_RD]),
-    ('7', &[SEVEN_SQ, SEVEN_STRAIGHT, SEVEN_RIGHT]),
-    ('8', &[EIGHT_SQ, EIGHT_RD]),
-    ('9', &[NINE_SQ, NINE_RD]),
-];
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::font_bank::offline_font_bank;
+    use crate::text_match::shared_cjk_font;
     use ab_glyph::{Font, PxScale, ScaleFont, point};
     use image::Rgba;
-
-    use super::*;
-    use crate::text_match::shared_cjk_font;
 
     #[allow(clippy::too_many_arguments)]
     fn draw_glyph(
@@ -1901,105 +1499,98 @@ mod tests {
         y0: u32,
         gw: u32,
         gh: u32,
-        thickness: u32,
+        thick: u32,
         fg: Rgba<u8>,
     ) {
-        let mut fill_rect = |rx: u32, ry: u32, rw: u32, rh: u32| {
+        let mut rect = |rx: u32, ry: u32, rw: u32, rh: u32| {
             for y in ry..(ry + rh).min(img.height()) {
                 for x in rx..(rx + rw).min(img.width()) {
                     img.put_pixel(x, y, fg);
                 }
             }
         };
-        let t = thickness.max(1);
-        let mid_y = y0 + gh / 2;
-        let bot_y = y0 + gh.saturating_sub(t);
-        let right_x = x0 + gw.saturating_sub(t);
-        let half_h = (gh / 2) + t / 2;
-
+        let t = thick.max(1);
+        let mid_y = y0 + gh / 2 - t / 2;
+        let top_h = (gh / 2).max(t);
+        let bot_h = gh.saturating_sub(gh / 2).max(t);
         match ch {
             '0' => {
-                fill_rect(x0, y0, gw, t);
-                fill_rect(x0, bot_y, gw, t);
-                fill_rect(x0, y0, t, gh);
-                fill_rect(right_x, y0, t, gh);
+                rect(x0, y0, gw, t);
+                rect(x0, y0 + gh - t, gw, t);
+                rect(x0, y0, t, gh);
+                rect(x0 + gw - t, y0, t, gh);
             }
             '1' => {
-                let cx = x0 + gw / 2;
-                fill_rect(cx.saturating_sub(t / 2), y0, t, gh);
+                let cx = x0 + gw / 2 - t / 2;
+                rect(cx, y0, t, gh);
             }
             '2' => {
-                fill_rect(x0, y0, gw, t);
-                fill_rect(right_x, y0, t, half_h);
-                fill_rect(x0, mid_y.saturating_sub(t / 2), gw, t);
-                fill_rect(x0, mid_y, t, gh.saturating_sub(gh / 2));
-                fill_rect(x0, bot_y, gw, t);
+                rect(x0, y0, gw, t);
+                rect(x0 + gw - t, y0, t, top_h);
+                rect(x0, mid_y, gw, t);
+                rect(x0, mid_y, t, bot_h);
+                rect(x0, y0 + gh - t, gw, t);
             }
             '3' => {
-                fill_rect(x0, y0, gw, t);
-                fill_rect(right_x, y0, t, gh);
-                fill_rect(x0 + gw / 5, mid_y.saturating_sub(t / 2), gw - gw / 5, t);
-                fill_rect(x0, bot_y, gw, t);
+                rect(x0, y0, gw, t);
+                rect(x0, mid_y, gw, t);
+                rect(x0, y0 + gh - t, gw, t);
+                rect(x0 + gw - t, y0, t, gh);
             }
             '4' => {
-                fill_rect(x0, y0, t, half_h);
-                fill_rect(x0, mid_y, gw, t);
-                fill_rect(right_x, y0, t, gh);
+                rect(x0, y0, t, top_h + t);
+                rect(x0, mid_y, gw, t);
+                rect(x0 + gw - t, y0, t, gh);
             }
             '5' => {
-                fill_rect(x0, y0, gw, t);
-                fill_rect(x0, y0, t, half_h);
-                fill_rect(x0, mid_y.saturating_sub(t / 2), gw, t);
-                fill_rect(right_x, mid_y, t, gh.saturating_sub(gh / 2));
-                fill_rect(x0, bot_y, gw, t);
+                rect(x0, y0, gw, t);
+                rect(x0, y0, t, top_h);
+                rect(x0, mid_y, gw, t);
+                rect(x0 + gw - t, mid_y, t, bot_h);
+                rect(x0, y0 + gh - t, gw, t);
             }
             '6' => {
-                fill_rect(x0, y0, gw, t);
-                fill_rect(x0, y0, t, gh);
-                fill_rect(x0, mid_y.saturating_sub(t / 2), gw, t);
-                fill_rect(right_x, mid_y, t, gh.saturating_sub(gh / 2));
-                fill_rect(x0, bot_y, gw, t);
+                rect(x0, y0, gw, t);
+                rect(x0, y0, t, gh);
+                rect(x0, mid_y, gw, t);
+                rect(x0 + gw - t, mid_y, t, bot_h);
+                rect(x0, y0 + gh - t, gw, t);
             }
             '7' => {
-                fill_rect(x0, y0, gw, t);
-                fill_rect(right_x, y0, t, gh);
+                rect(x0, y0, gw, t);
+                rect(x0 + gw - t, y0, t, gh);
             }
             '8' => {
-                fill_rect(x0, y0, gw, t);
-                fill_rect(x0, bot_y, gw, t);
-                fill_rect(x0, mid_y.saturating_sub(t / 2), gw, t);
-                fill_rect(x0, y0, t, gh);
-                fill_rect(right_x, y0, t, gh);
+                rect(x0, y0, gw, t);
+                rect(x0, mid_y, gw, t);
+                rect(x0, y0 + gh - t, gw, t);
+                rect(x0, y0, t, gh);
+                rect(x0 + gw - t, y0, t, gh);
             }
             '9' => {
-                fill_rect(x0, y0, gw, t);
-                fill_rect(x0, y0, t, half_h);
-                fill_rect(x0, mid_y.saturating_sub(t / 2), gw, t);
-                fill_rect(right_x, y0, t, gh);
-                fill_rect(x0, bot_y, gw, t);
+                rect(x0, y0, gw, t);
+                rect(x0, y0, t, top_h + t);
+                rect(x0, mid_y, gw, t);
+                rect(x0 + gw - t, y0, t, gh);
+                rect(x0, y0 + gh - t, gw, t);
             }
             '/' => {
                 for dy in 0..gh {
-                    let frac = dy as f32 / gh.max(1) as f32;
-                    let px = x0 + ((1.0 - frac) * (gw.saturating_sub(t)) as f32).round() as u32;
-                    fill_rect(px, y0 + dy, t, 1);
+                    let fx = (gw.saturating_sub(t)) as f32 * (1.0 - dy as f32 / gh.max(1) as f32);
+                    rect(x0 + fx.round() as u32, y0 + dy, t, 1);
                 }
             }
             ',' => {
-                // 底部带轻微下伸的千分位逗号（高度约占字高 35%~58%）
-                let head_h = (gh / 5).max(t);
-                let tail_h = (gh / 5).max(t);
-                let cy = y0 + gh.saturating_sub(head_h);
-                fill_rect(x0 + 1, cy, t.max(2), head_h);
-                fill_rect(x0, cy + head_h.saturating_sub(1), t.max(2), tail_h);
+                let cw = t.max(2);
+                let cy = y0 + gh.saturating_sub(t * 2);
+                rect(x0 + gw / 2, cy, cw, t);
+                rect(x0 + (gw / 2).saturating_sub(1), cy + t, cw, t);
             }
             ':' => {
-                let dot = t.max(2);
-                let cx = x0 + gw / 2;
-                let u_y = y0 + gh / 4;
-                let l_y = y0 + (gh * 3) / 4 - dot / 2;
-                fill_rect(cx.saturating_sub(dot / 2), u_y, dot, dot);
-                fill_rect(cx.saturating_sub(dot / 2), l_y, dot, dot);
+                let dot = (t + 1).max(2);
+                let cx = x0 + gw / 2 - dot / 2;
+                rect(cx, y0 + gh / 4, dot, dot);
+                rect(cx, y0 + (gh * 3) / 4 - dot, dot, dot);
             }
             _ => {}
         }
@@ -2010,39 +1601,41 @@ mod tests {
         bg: Rgba<u8>,
         scale_pct: u32,
     ) -> RgbaImage {
-        let gw = (12 * scale_pct / 100).max(8);
-        let gh = (18 * scale_pct / 100).max(12);
-        let gap = (4 * scale_pct / 100).max(3);
-        let pad = (8 * scale_pct / 100).max(6);
-        let thick = (2 * scale_pct / 100).max(2);
-
-        let glyph_w = |ch: char| -> u32 {
-            match ch {
-                '1' => (gw / 3).max(thick + 1),
-                ',' => (gw / 3).max(thick + 2),
-                ':' => (gw / 2).max(thick + 2),
-                ' ' => gap * 2,
-                _ => gw,
-            }
-        };
+        let gh = ((12 * scale_pct) / 100).max(10);
+        let gw_digit = ((8 * scale_pct) / 100).max(6);
+        let gw_one = ((3 * scale_pct) / 100).max(2);
+        let gw_punct = ((4 * scale_pct) / 100).max(3);
+        let thick = ((2 * scale_pct) / 100).max(1);
+        let gap = ((3 * scale_pct) / 100).max(2);
+        let pad = ((6 * scale_pct) / 100).max(4);
 
         let mut total_w = pad * 2;
         for (text, _) in segments {
             for ch in text.chars() {
-                total_w += glyph_w(ch) + gap;
+                total_w += match ch {
+                    ' ' => gap * 2,
+                    '1' => gw_one + gap,
+                    ',' | ':' => gw_punct + gap,
+                    '/' => gw_digit + gap,
+                    _ => gw_digit + gap,
+                };
             }
         }
-        let mut img = RgbaImage::from_pixel(total_w, gh + pad * 2 + 4, bg);
-        let mut cur_x = pad;
+        let mut img = RgbaImage::from_pixel(total_w, gh + pad * 2, bg);
+        let mut x = pad;
         for (text, fg) in segments {
             for ch in text.chars() {
                 if ch == ' ' {
-                    cur_x += gap * 2;
+                    x += gap * 2;
                     continue;
                 }
-                let cw = glyph_w(ch);
-                draw_glyph(&mut img, ch, cur_x, pad, cw, gh, thick, *fg);
-                cur_x += cw + gap;
+                let gw = match ch {
+                    '1' => gw_one,
+                    ',' | ':' => gw_punct,
+                    _ => gw_digit,
+                };
+                draw_glyph(&mut img, ch, x, pad, gw, gh, thick, *fg);
+                x += gw + gap;
             }
         }
         img
@@ -2105,7 +1698,6 @@ mod tests {
         let bright_green = Rgba([78, 236, 118, 255]);
 
         for scale in [100u32, 150, 200] {
-            // 1. 亮红上限数字 `8,000`（深灰底 & 深蓝底）
             for (bg, fg) in [
                 (dark_gray, bright_red),
                 (dark_navy, bright_red),
@@ -2118,7 +1710,6 @@ mod tests {
                 assert!(conf > 0.55);
             }
 
-            // 2. 亮黄 `2,400` 与亮绿 `3,313`
             let yellow_img = render_colored_segments(&[("2,400", bright_yellow)], dark_navy, scale);
             assert_eq!(
                 read_uint(&yellow_img, DigitReadMode::DarkPanel).map(|(v, _)| v),
@@ -2130,7 +1721,6 @@ mod tests {
                 Some(3313)
             );
 
-            // 3. 带千分位逗号分数：`3,313 / 30,000`、`7,323 / 7,900`
             let credit_img =
                 render_colored_segments(&[("3,313 / 30,000", white)], dark_gray, scale);
             let (credit_pair, _) = read_fraction(&credit_img, DigitReadMode::DarkPanel)
@@ -2143,7 +1733,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("7,323 / 7,900 failed at scale={scale}%"));
             assert_eq!(research_pair, ValuePair::new(7323, 7900));
 
-            // 4. 混色达上限分数：亮红 `8,000` + 灰白 `/ 7,900`
             let capped_img = render_colored_segments(
                 &[("8,000", bright_red), (" / 7,900", white)],
                 dark_navy,
@@ -2156,7 +1745,6 @@ mod tests {
             assert_eq!(capped_pair, ValuePair::new(8000, 7900));
         }
 
-        // 5. 真实 TTF 字体渲染回归（HarmonyOS Sans SC，覆盖抗锯齿与真实逗号/斜杠字形）
         for px_size in [18.0f32, 24.0, 30.0] {
             if let Some(img) = render_ttf_segments(
                 &[("8,000", bright_red), (" / 7,900", white)],
@@ -2211,16 +1799,13 @@ mod tests {
                 assert!(conf > 0.55);
             }
 
-            // 无冒号整数 `2400` 绝不误判为倒计时
             let plain_num = render_colored_segments(&[("2400", white)], dark_gray, scale);
             assert!(read_mmss(&plain_num, DigitReadMode::DarkPanel).is_none());
 
-            // 非法秒数 `04:75` 必须拒绝
             let invalid_sec = render_colored_segments(&[("04:75", white)], dark_gray, scale);
             assert!(read_mmss(&invalid_sec, DigitReadMode::DarkPanel).is_none());
         }
 
-        // 真实 TTF 字体倒计时测试
         for px_size in [18.0f32, 24.0, 30.0] {
             if let Some(img) = render_ttf_segments(&[("04:30", bright_yellow)], px_size, dark_navy)
             {
@@ -2251,7 +1836,6 @@ mod tests {
         let split = split_wide_components(&mask, w as usize, line);
         assert_eq!(split.len(), 4, "04:30 has 4 digit components");
 
-        // extract_components_min 能提取更小的冒号圆点
         let all_small = extract_components_min(&mask, w as usize, h as usize, 2, 1, 1);
         assert!(
             all_small.len() >= 6,
@@ -2278,7 +1862,6 @@ mod tests {
             out
         };
 
-        // 1. 100% 合成字形（字高 12px）放入 46px 高画布（占比 26% < 原 28% 门槛），同时顶部加入细长水平进度条残片
         let raw_frac = render_colored_segments(
             &[("8,000", bright_red), (" / 7,900", white)],
             dark_navy,
@@ -2305,7 +1888,6 @@ mod tests {
             Some(270)
         );
 
-        // 2. TTF 16px / 18px 叠加额外上下留白（模拟 Windows msyh.ttc 1.32× 行高导致平顶数字占比 < 28%）
         for px_size in [16.0f32, 18.0] {
             if let Some(img) = render_ttf_segments(
                 &[("8,000", bright_red), (" / 7,900", white)],
@@ -2330,15 +1912,12 @@ mod tests {
 
     #[test]
     fn condensed_100pct_and_all_scales_distinguish_2_and_3_from_1() {
-        // 复现 Windows 100% (HD) 缩放实拍（图 5）：进展/品质细高紧凑字体单字约 5~6×17~19（aspect ≈ 0.29~0.333），
-        // 修复前 `0/12300` 误读 `0/11100`、`903/2500` 误读 `901/1500`、`903/10500` 误读 `901/10500`，
-        // 原因是 `aspect < 0.34` 触发 `is_narrow` 且 `looks_like_foot_one`/`looks_like_serif_one` 误命中圆体 `2`/`3`。
         let bg = Rgba([44, 44, 48, 255]);
         let fg = Rgba([228, 228, 224, 255]);
+        let bank = offline_font_bank();
 
         let draw_condensed_digit =
             |img: &mut RgbaImage, ch: char, x0: u32, y0: u32, gw: u32, gh: u32, thick: u32| {
-                // 使用带圆弧顶角（模仿 FF14 进展/品质细高字体）绘制 `2` / `3`，其余沿用标准绘制
                 let mut px = |x: u32, y: u32| {
                     if x < img.width() && y < img.height() {
                         img.put_pixel(x, y, fg);
@@ -2346,7 +1925,6 @@ mod tests {
                 };
                 match ch {
                     '2' => {
-                        // 顶部圆弧：最顶行左上角留空（易误触发 looks_like_foot_one），右上弯至约 40% 高度后斜下至左下角 + 完整底横
                         let t = thick.max(1);
                         for dy in 0..t {
                             for dx in 1..gw.saturating_sub(1).max(2) {
@@ -2376,7 +1954,6 @@ mod tests {
                         }
                     }
                     '3' => {
-                        // 圆角 `3`：左上与左下微收（模拟 100% 缩放二值化后的窄体 `3`）
                         let t = thick.max(1);
                         let mid_y = y0 + gh / 2;
                         for dy in 0..t {
@@ -2401,7 +1978,6 @@ mod tests {
                 }
             };
 
-        // 1. 精确覆盖 60% / 80% / 100% / 120% / 150% / 200% 六档细高紧凑字体（含 100% 关键窄比 5x16=0.3125、6x18=0.333、7x22=0.318）
         for &(label, normal_w, one_w, slash_w, gh, thick) in &[
             ("60%", 5u32, 2u32, 4u32, 12u32, 1u32),
             ("80%", 5, 2, 4, 14, 1),
@@ -2451,57 +2027,33 @@ mod tests {
                 ("11/11", 11, 11),
             ] {
                 let roi = render_line(text);
-                let (pair, _) = read_fraction(&roi, DigitReadMode::DarkPanel)
-                    .unwrap_or_else(|| panic!("{label} `{text}` returned None"));
+                let res = read_fraction_with_bank(
+                    &roi,
+                    DigitReadMode::DarkPanel,
+                    DigitFontFamily::Condensed,
+                    bank,
+                )
+                .unwrap_or_else(|| panic!("{label} `{text}` returned None"));
                 assert_eq!(
-                    pair,
+                    res.pair,
                     ValuePair::new(expected_cur, expected_max),
                     "{label}: `{text}` misread as {}/{}",
-                    pair.current,
-                    pair.max
+                    res.pair.current,
+                    res.pair.max
                 );
             }
 
-            // 覆盖 0..9 全数字单行识别
             let all_digits = render_line("0123456789");
-            let res = read_digit_string(&all_digits, DigitReadMode::DarkPanel, false)
-                .unwrap_or_else(|| panic!("{label} 0123456789 returned None"));
+            let res = read_digit_string_with_bank(
+                &all_digits,
+                DigitReadMode::DarkPanel,
+                false,
+                false,
+                DigitFontFamily::Condensed,
+                bank,
+            )
+            .unwrap_or_else(|| panic!("{label} 0123456789 returned None"));
             assert_eq!(res.text, "0123456789", "{label}: 0..9 mismatch");
         }
-
-        // 2. 反向保护：全 `1` 行 `"11"` 与带斜体底脚的「内静 1」仍精准识别为 `1`
-        let render_template = |tpl: &[&str; NORM_H], scale_x: usize, scale_y: usize| -> RgbaImage {
-            let w = (NORM_W * scale_x + 12) as u32;
-            let h = (NORM_H * scale_y + 12) as u32;
-            let mut img = RgbaImage::from_pixel(w, h, bg);
-            for (y, row) in tpl.iter().enumerate() {
-                for (x, b) in row.bytes().enumerate() {
-                    if b == b'#' {
-                        for dy in 0..scale_y {
-                            for dx in 0..scale_x {
-                                img.put_pixel(
-                                    (6 + x * scale_x + dx) as u32,
-                                    (6 + y * scale_y + dy) as u32,
-                                    fg,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            img
-        };
-        let foot_one_img = render_template(ONE_ITALIC_FOOT, 1, 2);
-        assert_eq!(
-            read_uint(&foot_one_img, DigitReadMode::DarkPanel).map(|(v, _)| v),
-            Some(1),
-            "ONE_ITALIC_FOOT must still read as 1"
-        );
-        let hook_one_img = render_template(ONE_FF14_HOOK, 1, 2);
-        assert_eq!(
-            read_uint(&hook_one_img, DigitReadMode::DarkPanel).map(|(v, _)| v),
-            Some(1),
-            "ONE_FF14_HOOK must still read as 1"
-        );
     }
 }

@@ -6,7 +6,7 @@ use image::{RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::{AnchorPrior, CharacterWindowRois, NormalizedRect, WindowCalibration};
-use crate::digit_ocr::{DigitReadMode, read_uint};
+use crate::digit_ocr::{DigitFontFamily, DigitReadMode, read_uint_with_family};
 use crate::text_match::{
     best_shift_zncc, rasterize_text_template, resample_bilinear, shared_cjk_font,
 };
@@ -163,9 +163,21 @@ impl CharacterStatsReader {
         let ctrl_crop = crop_rect(frame, cal.to_clamped_pixel_rect(self.rois.control, fw, fh))?;
         let cp_crop = crop_rect(frame, cal.to_clamped_pixel_rect(self.rois.max_cp, fw, fh))?;
 
-        let (craft_val, craft_conf) = read_uint(&craft_crop, DigitReadMode::DarkPanel)?;
-        let (ctrl_val, ctrl_conf) = read_uint(&ctrl_crop, DigitReadMode::DarkPanel)?;
-        let (cp_val, cp_conf) = read_uint(&cp_crop, DigitReadMode::DarkPanel)?;
+        let craft = read_uint_with_family(
+            &craft_crop,
+            DigitReadMode::DarkPanel,
+            DigitFontFamily::Regular,
+        )?;
+        let ctrl = read_uint_with_family(
+            &ctrl_crop,
+            DigitReadMode::DarkPanel,
+            DigitFontFamily::Regular,
+        )?;
+        let cp =
+            read_uint_with_family(&cp_crop, DigitReadMode::DarkPanel, DigitFontFamily::Regular)?;
+        let (craft_val, craft_conf) = (craft.value, craft.confidence);
+        let (ctrl_val, ctrl_conf) = (ctrl.value, ctrl.confidence);
+        let (cp_val, cp_conf) = (cp.value, cp.confidence);
 
         if !(1..=15_000).contains(&craft_val)
             || !(1..=15_000).contains(&ctrl_val)

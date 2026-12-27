@@ -13,7 +13,10 @@ use crate::calibration::{
 use crate::condition::{
     ConditionClassification, ConditionTextHint, OrbClassification, classify_condition_joint,
 };
-use crate::digit_ocr::{DigitReadMode, binarize_roi, extract_components, read_fraction, read_uint};
+use crate::digit_ocr::{
+    DigitFontFamily, DigitReadMode, FractionReadResult, UintReadResult, binarize_roi,
+    extract_components, read_fraction_with_family, read_uint_with_family,
+};
 use crate::{SynthesisObservation, ValuePair};
 
 /// `Synthesis` 窗口底部居中金色双箭头展开钮（`▲▲`）的实机标定归一化质心
@@ -213,25 +216,24 @@ impl SynthesisFrameReader {
         let cp_read = param_cal.and_then(|pc| {
             let cp_rect = pc.to_clamped_pixel_rect(self.parameter_rois.cp_value, fw, fh);
             let cp_crop = crop_rect(frame, cp_rect)?;
-            let (cur, conf) = read_uint(&cp_crop, DigitReadMode::HudOverlay)?;
-            if cur > 2000 {
-                return None;
-            }
+            let mut read = read_uint_with_family(
+                &cp_crop,
+                DigitReadMode::HudOverlay,
+                DigitFontFamily::Geometric,
+            )?;
             let bar_rect = pc.to_clamped_pixel_rect(self.parameter_rois.cp_bar, fw, fh);
             let bar_fill = measure_cp_bar_fill_ratio(frame, bar_rect);
             if let Some(known) = self.known_max_cp {
-                // 防止 _ParameterWidget 轻微偏移或背景噪点把满蓝 664 误读成 12（导致 CP 12/12 与 Signal B 误触）
-                if known >= 150 && cur < 40 && conf < 0.72 {
-                    return None;
-                }
-                if known >= 150 && bar_fill.is_some_and(|r| r >= 0.70) && cur * 3 < known {
-                    return None;
-                }
+                read = reconcile_cp_with_bar(read, known, bar_fill)?;
             }
+            if read.value > 2000 {
+                return None;
+            }
+            let cur = read.value;
             let max_cp = self
                 .known_max_cp
                 .unwrap_or_else(|| estimate_max_cp_from_bar_ratio(bar_fill, cur).unwrap_or(cur));
-            Some((ValuePair::new(cur, max_cp.max(cur)), conf))
+            Some((ValuePair::new(cur, max_cp.max(cur)), read.confidence))
         });
 
         let scale_ratio = (syn_cal.eff_scale / 1.5).max(0.5);
@@ -352,18 +354,28 @@ impl SynthesisFrameReader {
         let effective_rois = resolve_effective_rois(frame, syn_cal, self.synthesis_rois);
         let panel_likely_open = detect_synthesis_panel_signature(frame, syn_cal, &effective_rois);
 
-        let dur_read = crop_and_read_fraction(
+        let dur_blocks_rect =
+            syn_cal.to_clamped_pixel_rect(effective_rois.durability_blocks, fw, fh);
+        let dur_read = crop_and_read_fraction_with_family(
             frame,
             syn_cal.to_clamped_pixel_rect(effective_rois.durability, fw, fh),
             DigitReadMode::DarkPanel,
+            DigitFontFamily::Geometric,
         )
+        .and_then(|res| {
+            let max_slots = (res.pair.max / 10).clamp(1, 8);
+            let lit_blocks = count_lit_durability_blocks(frame, dur_blocks_rect, max_slots);
+            reconcile_durability_with_blocks(res, lit_blocks)
+        })
         .filter(|(p, _)| p.max > 0 && p.max <= 120 && p.current <= p.max);
 
-        let prog_read = crop_and_read_fraction(
+        let prog_read = crop_and_read_fraction_with_family(
             frame,
             syn_cal.to_clamped_pixel_rect(effective_rois.progress, fw, fh),
             DigitReadMode::DarkPanel,
+            DigitFontFamily::Condensed,
         )
+        .map(|r| (r.pair, r.confidence))
         .filter(|(p, _)| {
             p.max > 0 && p.max <= 200_000 && p.current <= p.max.saturating_add(50_000)
         });
@@ -373,18 +385,21 @@ impl SynthesisFrameReader {
             return None;
         }
 
-        let step_read = crop_and_read_uint(
+        let step_read = crop_and_read_uint_with_family(
             frame,
             syn_cal.to_clamped_pixel_rect(effective_rois.step_count, fw, fh),
             DigitReadMode::DarkPanel,
+            DigitFontFamily::Geometric,
         )
-        .and_then(|(v, c)| (v <= 999).then_some((v as u16, c)));
+        .and_then(|r| (r.value <= 999).then_some((r.value as u16, r.confidence)));
 
-        let qual_read = crop_and_read_fraction(
+        let qual_read = crop_and_read_fraction_with_family(
             frame,
             syn_cal.to_clamped_pixel_rect(effective_rois.quality, fw, fh),
             DigitReadMode::DarkPanel,
+            DigitFontFamily::Condensed,
         )
+        .map(|r| (r.pair, r.confidence))
         .filter(|(p, _)| p.max <= 200_000 && p.current <= p.max.saturating_add(50_000));
 
         let core_fields_ok = usize::from(dur_read.is_some())
@@ -1107,11 +1122,12 @@ fn score_pq_roi_alignment(
         if cw < 8 || ch < 8 {
             continue;
         }
-        if let Some((pair, conf)) = read_fraction(&crop, DigitReadMode::DarkPanel)
-            && pair.max > 0
-            && pair.max <= 200_000
+        if let Some(res) =
+            read_fraction_with_family(&crop, DigitReadMode::DarkPanel, DigitFontFamily::Condensed)
+            && res.pair.max > 0
+            && res.pair.max <= 200_000
         {
-            total += 1.0 + conf.clamp(0.0, 1.0) * 0.5;
+            total += 1.0 + res.confidence.clamp(0.0, 1.0) * 0.5;
         }
         let Some(mask) = binarize_roi(&crop, DigitReadMode::DarkPanel) else {
             continue;
@@ -1270,22 +1286,150 @@ fn crop_rect(frame: &RgbaImage, rect: PixelRect) -> Option<RgbaImage> {
     Some(imageops::crop_imm(frame, x, y, cw, ch).to_image())
 }
 
-fn crop_and_read_uint(
+fn crop_and_read_uint_with_family(
     frame: &RgbaImage,
     rect: PixelRect,
     mode: DigitReadMode,
-) -> Option<(u32, f32)> {
+    family: DigitFontFamily,
+) -> Option<UintReadResult> {
     let crop = crop_rect(frame, rect)?;
-    read_uint(&crop, mode)
+    read_uint_with_family(&crop, mode, family)
 }
 
-fn crop_and_read_fraction(
+fn crop_and_read_fraction_with_family(
     frame: &RgbaImage,
     rect: PixelRect,
     mode: DigitReadMode,
-) -> Option<(ValuePair, f32)> {
+    family: DigitFontFamily,
+) -> Option<FractionReadResult> {
     let crop = crop_rect(frame, rect)?;
-    read_fraction(&crop, mode)
+    read_fraction_with_family(&crop, mode, family)
+}
+
+/// 采样 `synthesis.uld` id=87..94 的最多 8 个固定等距耐久方块槽位，返回左侧连续亮格数 `0..=max_slots`。
+pub fn count_lit_durability_blocks(
+    frame: &RgbaImage,
+    bar_rect: PixelRect,
+    max_slots: u32,
+) -> Option<u32> {
+    let crop = crop_rect(frame, bar_rect)?;
+    let (w, h) = crop.dimensions();
+    if w < 16 || h < 4 || max_slots == 0 {
+        return None;
+    }
+    let slots = max_slots.min(8);
+    let cy = ((h as f32) * 0.50).round().clamp(1.0, (h - 2) as f32) as i32;
+    let radius = ((h as i32) / 6).clamp(1, 3);
+    let mut lit = 0u32;
+
+    for i in 0..slots {
+        // 8 个 14×14 逻辑槽位于 105 逻辑宽度内，间距 13 逻辑像素（中心位于 7 + i * 13）
+        let cx = (((7.0 + i as f32 * 13.0) / 105.0) * w as f32).round() as i32;
+        if cx < radius || cx + radius >= w as i32 {
+            break;
+        }
+        let mut luma_sum = 0.0f32;
+        let mut cnt = 0.0f32;
+        for dy in -radius..=radius {
+            let ny = (cy + dy).clamp(0, h as i32 - 1) as u32;
+            for dx in -radius..=radius {
+                let nx = (cx + dx).clamp(0, w as i32 - 1) as u32;
+                let p = crop.get_pixel(nx, ny);
+                luma_sum += f32::from(p[0].max(p[1]).max(p[2]));
+                cnt += 1.0;
+            }
+        }
+        if cnt > 0.0 && (luma_sum / cnt) >= 135.0 {
+            lit += 1;
+        } else {
+            break;
+        }
+    }
+    Some(lit)
+}
+
+/// 使用耐久方块亮格数 `lit_blocks` 交叉校验耐久 OCR 读数与 DP 备选候选：
+/// - `lit_blocks > 0` 时严禁放行 `cur == 0` 假炸炉；
+/// - 若 OCR 读数与亮格区间 `[lit*10 - 9, lit*10]` 偏差超 5 点，优先择优匹配 DP 备选候选，否则拒收本帧耐久。
+pub fn reconcile_durability_with_blocks(
+    res: FractionReadResult,
+    lit_blocks: Option<u32>,
+) -> Option<(ValuePair, f32)> {
+    let Some(lit) = lit_blocks.filter(|&b| b > 0) else {
+        return Some((res.pair, res.confidence));
+    };
+    let lo = lit.saturating_mul(10).saturating_sub(9);
+    let hi = lit.saturating_mul(10);
+
+    let in_strict_range = |cur: u32| cur >= lo && cur <= hi;
+    let in_tolerant_range =
+        |cur: u32| cur > 0 && cur.saturating_add(5) >= lo && cur <= hi.saturating_add(5);
+
+    // 1. 严禁放行 cur == 0 假炸炉，也拦截大偏差误读（如 30/60 误读成 9/60 但亮 3 格）
+    if res.pair.current > 0 && in_tolerant_range(res.pair.current) {
+        return Some((res.pair, res.confidence));
+    }
+
+    // 2. 从 DP 备选候选中查找与物理亮格严格吻合且 max 合法的候选
+    for alt in &res.alternatives {
+        if alt.max > 0 && alt.max <= 120 && alt.current <= alt.max && in_strict_range(alt.current) {
+            return Some((*alt, (res.confidence * 0.94).clamp(0.55, 0.99)));
+        }
+    }
+    for alt in &res.alternatives {
+        if alt.max > 0 && alt.max <= 120 && alt.current <= alt.max && in_tolerant_range(alt.current)
+        {
+            return Some((*alt, (res.confidence * 0.90).clamp(0.50, 0.99)));
+        }
+    }
+
+    // 3. 无匹配候选时拒收本帧耐久，宁缺毋滥杜绝假炸炉污染状态机
+    None
+}
+
+/// 使用紫色 CP 条全量程比例交叉校验 HUD CP 数值与 DP Top-2 备选候选：
+/// - 偏差超阈值时自动从备选候选中纠偏（如 `656 -> 556`）；
+/// - 无接近候选时安全拒收（如 `340 -> 90` / `664 -> 12`）。
+pub fn reconcile_cp_with_bar(
+    mut res: UintReadResult,
+    known_max_cp: u32,
+    bar_fill: Option<f32>,
+) -> Option<UintReadResult> {
+    if known_max_cp >= 150 && res.value < 40 && res.confidence < 0.72 {
+        return None;
+    }
+    let Some(ratio) = bar_fill else {
+        return Some(res);
+    };
+    if known_max_cp < 150 {
+        return Some(res);
+    }
+
+    let bar_est = (ratio * known_max_cp as f32).round() as i32;
+    let tol = (known_max_cp as f32 * 0.05).max(28.0);
+    let diff = (res.value as i32 - bar_est).abs() as f32;
+    if diff <= tol {
+        return Some(res);
+    }
+
+    // 在 DP Top-2 备选候选中择优最贴近 CP 条估算值且误差 <= 22 CP 的候选
+    let mut best_alt: Option<(u32, i32)> = None;
+    for &alt in &res.alternatives {
+        if alt > 2000 {
+            continue;
+        }
+        let d = (alt as i32 - bar_est).abs();
+        if d <= 22 && best_alt.is_none_or(|b| d < b.1) {
+            best_alt = Some((alt, d));
+        }
+    }
+    if let Some((corrected, _)) = best_alt {
+        res.value = corrected;
+        res.confidence = (res.confidence * 0.94).clamp(0.55, 0.99);
+        return Some(res);
+    }
+
+    None
 }
 
 /// 通过制作窗口内部暗灰底色与 `abort_button` 按钮区低饱和暗底亮字特征，辅助判断窗口是否打开
@@ -1324,25 +1468,59 @@ fn detect_synthesis_panel_signature(
     dark_ratio >= 0.55 && bright_ratio >= 0.015
 }
 
-/// 测量 `_ParameterWidget` 紫色 CP 进度条的填充比例（`0.0..=1.0`）
-fn measure_cp_bar_fill_ratio(frame: &RgbaImage, bar_rect: PixelRect) -> Option<f32> {
+/// 测量 `_ParameterWidget` 紫色 CP 进度条的填充比例（`0.0..=1.0`）。
+/// 使用真紫色度阶跃边（`B - G >= 40 && R - G >= 20 && B >= 135`）+ 中段多行中位数，
+/// 彻底杜绝亮白 3D 地板透过半透明空槽（`B - G ≈ 26..30`）被误判为满条。
+pub fn measure_cp_bar_fill_ratio(frame: &RgbaImage, bar_rect: PixelRect) -> Option<f32> {
     let crop = crop_rect(frame, bar_rect)?;
     let (w, h) = crop.dimensions();
     if w < 16 || h < 3 {
         return None;
     }
-    let mid_y = h / 2;
-    let mut filled_cols = 0u32;
-    for x in 2..(w - 2) {
-        let px = crop.get_pixel(x, mid_y);
-        // 紫色 CP 条：R 和 B 明显高于 G
-        if px[0] > 110 && px[2] > 120 && px[0] > px[1].saturating_add(20) {
-            filled_cols += 1;
+    let y_lo = (h / 3).max(1).min(h - 1);
+    let y_hi = ((h * 2) / 3).min(h - 1).max(y_lo);
+    let usable_w = (w - 4) as f32;
+    let mut ratios = Vec::with_capacity((y_hi - y_lo + 1) as usize);
+
+    for y in y_lo..=y_hi {
+        let mut first_p: Option<u32> = None;
+        let mut fill_end = 0u32;
+        let mut gap = 0u32;
+        for x in 2..(w - 2) {
+            let px = crop.get_pixel(x, y);
+            let bg_diff = i32::from(px[2]) - i32::from(px[1]);
+            let rg_diff = i32::from(px[0]) - i32::from(px[1]);
+            let is_vivid_purple = bg_diff >= 46 && rg_diff >= 22 && px[2] >= 138;
+            if is_vivid_purple {
+                if first_p.is_none() {
+                    first_p = Some(x);
+                }
+                fill_end = x;
+                gap = 0;
+            } else if first_p.is_some() {
+                gap += 1;
+                if gap >= 4 {
+                    break;
+                }
+            }
+        }
+        if let Some(p0) = first_p
+            && p0 <= (w / 4).max(6)
+        {
+            let filled = (fill_end.saturating_sub(p0) + 1) as f32;
+            let denom = usable_w.max(1.0);
+            let ratio = (filled / denom).clamp(0.0, 1.0);
+            if ratio >= 0.04 {
+                ratios.push(ratio);
+            }
         }
     }
-    let usable_w = (w - 4) as f32;
-    let ratio = filled_cols as f32 / usable_w;
-    (0.08..=1.0).contains(&ratio).then_some(ratio)
+
+    if ratios.is_empty() {
+        return None;
+    }
+    ratios.sort_by(f32::total_cmp);
+    Some(ratios[ratios.len() / 2])
 }
 
 /// 当未提供 `known_max_cp` 时，尝试根据 `_ParameterWidget` 紫色 CP 条的填充比例反推最大 CP

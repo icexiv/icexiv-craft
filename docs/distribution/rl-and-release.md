@@ -49,8 +49,8 @@
 
 ### 版本与 Tag 映射
 
-- **模型版本号（`manifest.models[].version`）**：`v<major>[.<minor>][-MMDD]`（例如 `v1`、`v1.1`、`v1-1226`、`v2`）；
-- **GitHub Release Tag**：在模型版本号前加 `model-` 前缀，即 `model-v<major>[.<minor>][-MMDD]`（例如 `model-v1`、`model-v1-1226`、`model-v1.1`、`model-v2`）；
+- **模型版本号（`manifest.models[].version`）**：`v<major>[.<minor>][-MMDD]`（例如 `v1`、`v1-1226`、`v2`、`v2.1`）；
+- **GitHub Release Tag**：在模型版本号前加 `model-` 前缀，即 `model-v<major>[.<minor>][-MMDD]`（例如 `model-v1`、`model-v1-1226`、`model-v2`、`model-v2.1`）；
 - **文件名**：平铺的 `craft-rl-<version>.bin`（例如 `craft-rl-v1.bin`）；
 - **首版 `model-v1` 双源路径**：
   - 国内 CDN：`https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.bin`
@@ -86,41 +86,59 @@
 
 ## 4. `craft-rl-v1` 模型卡、评测口径与校准说明
 
-### 4.1 权重来源与零重训搜索引擎升级
+### 4.1 权重来源与当前推理搜索引擎
 
 - **`craft-rl-v1.bin`（`model-v1`，EXPV v5）**：`64d / 192h / 3 ResBlocks / 35 actions / 4 value heads`，`245,415` 参数，体积 `982,184 B`。该权重并非从随机初始化训练，而是在已有预训练基座上经过 `48 iter`（`9,216` 局自博弈，约 `208s`）的 warm-start 微调得到；上游基座的完整历史训练链未随公开仓分发。
-- **零重训搜索引擎升级**：不改变 EXPV v5 权重与 `model-v1` 文件，仅升级 `crates/craft-rl` 搜索层（默认引擎切为 `RL-PUCT`，引入显式 Chance-Node DAG、32k 有界 TT、跨步树复用、独立 MIT `ProgressFinishOracle` 确定性收尾及 `CollectibleGoalMode::{MultiTier, TopTier}` 目标预设）。
+- **推理搜索引擎复用**：`craft-rl-v1` 权重保持不变，直接配合当前 `crates/craft-rl` 推理搜索引擎运行（默认引擎为 `RL-PUCT`，含显式 Chance-Node DAG、32k 有界 TT、跨步树复用、独立 MIT `ProgressFinishOracle` 确定性收尾及 `CollectibleGoalMode::{MultiTier, TopTier}` 目标预设）。
 
 ### 4.2 评测轨道区分与硬件前提
 
-以下两组数据均在 **`AMD Ryzen 9 9950X3D2`** 上实测。墙钟时间预算（`20ms` / `50ms`）对应的实际强度取决于 CPU 单核/多核模拟吞吐（`sims/step`），在较慢 CPU 上会按实际模拟次数平滑回落。
+以下两组数据均在 **`AMD Ryzen 9 9950X3D2`（16C/32T）** 上实测。墙钟时间预算（`20ms` / `50ms`）对应的实际强度取决于构建选项与 CPU 模拟吞吐（`sims/step`），在较慢 CPU 或不同负载下会按实际模拟次数平滑变化。
 
 #### 轨道 A：站内同分布 840 局评测（`icexiv-craft-rl eval`，12 线程 50ms）
 
-该套件包含与训练阶段同源的 7.55 水道硬门槛 preset，属于**同分布（in-distribution）评测**。manifest 中记录的 `U = 0.9204` 是该表 11/12 组配置里最高的 `SH-Det 50ms [Auto]` 结果，同表对照如下：
+该套件使用仓内嵌入的离线配方快照 `crates/craft-session/data/recipes.icexiv.gz`（未设置 `ICEXIV_FFXIV_SQPACK_DIR`），且包含与训练阶段同源的 7.55 水道硬门槛 preset，属于**同分布（in-distribution）评测**。以下数据由默认 `cargo build --release -p icexiv-craft-rl --bin icexiv-craft-rl`（未开启 `-C target-cpu=native`，单核纯推理 `17.25 μs`）在 12 线程下实跑得到。`manifest.json` 中 `puct_50ms_*` 字段直接对应下表的 `PUCT 50ms [Auto]`（`U = 0.9050`，`20,656 sims/step`）：
 
-| 配置（50ms / 12 线程） | `P_comp` | `P_full` | `U_raw` | 平均步数 | 均模拟数/步 |
+| 配置（`CN-7.55-Calibrated-840`，50ms / 12 线程） | `P_comp` | `P_full` | `U_raw` | 平均推进步 | 均模拟数/步 |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `Pure RL [u=0.00]` | 92.7% | 82.4% | 0.8520 | 46.67 | 0 |
-| `PUCT 50ms [Auto]` | 94.3% | 88.0% | 0.9030 | 44.84 | 35,910 |
-| `SH-Det 50ms [Auto]` | 95.5% | 89.3% | 0.9204 | 44.02 | 22,858 |
+| `Pure RL [u=0.00]`（确定性） | 92.9% | 83.1% | 0.8608 | 46.65 | 0 |
+| `Pure RL [Auto]`（确定性） | 92.7% | 81.3% | 0.8493 | 45.06 | 0 |
+| `PUCT 50ms [u=0.00]` | 93.6% | 87.4% | 0.8982 | 47.43 | 19,588 |
+| `PUCT 50ms [u=0.50]` | 94.5% | 87.7% | 0.9067 | 45.00 | 17,882 |
+| `PUCT 50ms [Auto]`（`manifest.json` `puct_50ms_*`） | 94.5% | 87.9% | 0.9050 | 45.13 | 20,656 |
+| `SH-Det 50ms [u=0.00]` | 93.2% | 85.7% | 0.8909 | 47.31 | 19,211 |
+| `SH-Det 50ms [u=0.50]` | 93.5% | 85.1% | 0.8878 | 45.59 | 11,512 |
+| `SH-Det 50ms [Auto]` | 94.3% | 85.6% | 0.8966 | 45.57 | 12,015 |
 
-#### 轨道 B：跨版本 OOD 外部基准（`craft-solver-bench`，56 题 250 步，单线程，新版推理搜索复用 `model-v1`）
+一键复现命令（先将 `model-v1` 权重放置于 `artifacts/v1/craft-rl-v1.bin`，保持 `ICEXIV_FFXIV_SQPACK_DIR` 未设置）：
 
-56 题覆盖 2.x–7.x（37 常规 × 30 局 + 19 高难 × 50 局，`max_steps = 250`，`sha256_domain_separated_v2`），除 7.55 水道外均为训练未见的跨版本配方：
+```sh
+# Pure RL 确定性复现（CN-7.55-Calibrated-840 [u=0.00] 逐位复现 T1=0.8366 / T3=0.9513 / U=0.8608）
+cargo run --release -p icexiv-craft-rl --bin icexiv-craft-rl -- eval \
+  --weights artifacts/v1/craft-rl-v1.bin --budget-ms 0 --threads 12
 
-| 求解器（单线程） | 全集达标 (56) | 完工率 (56) | 高难达标 (19) | 高难均步 | 高难 `sims/step` | Peak RSS |
+# 完整双环境 840 局 50ms 评测（输出 JSON 与 Markdown 报告；墙钟结果随 CPU 吞吐/sims 正常波动）
+cargo run --release -p icexiv-craft-rl --bin icexiv-craft-rl -- eval \
+  --weights artifacts/v1/craft-rl-v1.bin --budget-ms 50 --threads 12 \
+  --out-json artifacts/v1/eval_v1_50ms.json \
+  --out-md artifacts/v1/dual_env_840_report.md
+```
+
+#### 轨道 B：跨版本 OOD 外部基准（`craft-solver-bench @ 2c40880`，56 题 250 步，单线程）
+
+56 题覆盖 2.x–7.x（37 常规 × 30 局 + 19 高难 × 50 局，`max_steps = 250`，`sha256_domain_separated_v2`），除 7.55 水道外均为训练未见的跨版本配方，由 `craft-rl-v1` 配合当前推理搜索引擎在单线程下评测：
+
+| 求解器（单线程） | 全集达标 (56) | 完工率 (56) | 高难达标 (19) | 高难均步 | 社区球色全集（无 HMM） | 峰值 RSS |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Pure RL`（`craft-rl-v1` + Oracle） | 89.19% | 99.94% | 84.11% | 45.45 | 0 | 4.79 MiB |
-| `RL-PUCT 20ms`（默认 `MultiTier`） | 95.37% | 99.93% | 90.74% | 44.22 | 1,779 | 10.99 MiB |
-| `RL-PUCT 20ms`（`TopTier` 预设） | 96.35% | 99.93% | 93.26% | 44.81 | 1,892 | 11.60 MiB |
-| `SH-Det 20ms`（`MultiTier`） | 95.29% | 99.96% | 90.32% | 47.95 | 1,235 | 8.91 MiB |
-| `SH-Det 50ms`（`MultiTier`） | 95.85% | 99.93% | 91.26% | 47.46 | 3,310 | 11.75 MiB |
+| `Pure RL`（`craft-rl-v1` + Oracle） | 89.19% | 99.94% | 84.11% | 45.45 | 92.52% | 4.78 MiB |
+| `RL+SH-Det 20ms` | 95.01% | 99.93% | 89.16% | 48.21 | 96.39% | 8.85 MiB |
+| `RL+PUCT 20ms` | 95.18% | 99.96% | 91.05% | 44.08 | 96.49% | 10.89 MiB |
+| `RL+SH-Det 50ms` | 95.92% | 100.00% | 92.00% | 46.99 | 96.96% | 11.96 MiB |
 
 ### 4.3 `CalibratedOrbModel::cn_live_755()` 校准溯源与复核
 
 - `crates/craft-sim/src/sim.rs` 中的 `CalibratedOrbModel::cn_live_755()` 是基于作者私有国服 7.55 制作日志（49 份 JSONL、1,140 条干净转移）做 Bayesian Dirichlet 收缩得到的经验参数，原始私有日志未随开源仓分发；其中 `Flag=1523` 的两回合 `Robust` HMM 属于经验建模假设。
-- 在 7.55 水道 200 局独立对照中，`RL-PUCT 20ms` 在 `dataset` HMM 口径下达标率 `97.5%`（完工 `100.0%`），在 `community` 无 HMM 静态球表口径下达标率 `98.0%`（完工 `99.5%`），核心胜率与排序不依赖该假设。
+- 在 `craft-solver-bench @ 2c40880` 的 7.55 水道 200 局独立对照中，`RL+SH-Det 50ms` 在 `dataset` HMM 口径下达标率 `99.0%`、在 `community` 无 HMM 静态球表口径下达标率 `97.5%`；`RL+PUCT 20ms` 在 `dataset` HMM 口径下达标率 `98.0%`、在 `community` 无 HMM 口径下达标率 `99.0%`（两组完工率均为 `100.0%`），核心胜率与排序不依赖该假设。
 - 仓库提供纯 Python 标准库脚本 `scripts/verify_orb_calibration.py`，可用于校验已公布常数的收缩代数关系或基于社区导出的去隐私 JSONL 日志重新拟合对比：
 
 ```sh

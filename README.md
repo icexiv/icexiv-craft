@@ -56,7 +56,7 @@ cargo run -p icexiv-craft-rl --bin icexiv-craft-rl -- export-recipes \
 | 发布流 | 触发条件 | GitHub Release Tag | 公开清单 | 1:1 下载路径 |
 | :--- | :--- | :--- | :--- | :--- |
 | **桌面客户端**（`icexiv-craft-helper`） | 推送 `main` / 推送 `v*` Tag | `dev-build` / `v0.1.0` 等 | `https://icexiv.top/downloads/icexiv-craft-helper.json` | `https://cdn.icexiv.top/releases/icexiv-craft/<tag>/<filename>` |
-| **RL 模型**（`icexiv-craft-rl`） | 推送 `model-*` Tag | `model-v1`、`model-v1-1226`、`model-v1.1`、`model-v2` 等 | `https://icexiv.top/downloads/icexiv-craft-rl.json` | `https://cdn.icexiv.top/releases/icexiv-craft/<model-tag>/<filename>` |
+| **RL 模型**（`icexiv-craft-rl`） | 推送 `model-*` Tag | `model-v1`、`model-v1-1226`、`model-v2` 等 | `https://icexiv.top/downloads/icexiv-craft-rl.json` | `https://cdn.icexiv.top/releases/icexiv-craft/<model-tag>/<filename>` |
 
 模型权重文件不提交进 Git（`artifacts/` 已写入 `.gitignore`），本地校验可将权重放到 `artifacts/v1/craft-rl-v1.bin`。
 

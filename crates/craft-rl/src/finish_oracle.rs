@@ -9,7 +9,7 @@
 //! Uses only 100%-deterministic pure-progress & resource-recovery actions under worst-case
 //! `Normal` future conditions (preserving exact step-0 condition and `GoodOmen -> Good`),
 //! four strictly admissible Lagrangian upper bounds, an O(1) high-margin greedy fast path,
-//! and a bounded dominance-pruned cache (8,192 slots, ~192 KiB).
+//! and a bounded dominance-pruned cache (8,192 slots, 128 KiB).
 
 use std::cell::RefCell;
 
@@ -110,7 +110,7 @@ impl SpecQuickKey {
     #[inline(always)]
     fn from_spec(spec: &ExpertRecipeSpec) -> Self {
         Self {
-            bp: spec.base_progress.max(1),
+            bp: spec.base_progress,
             max_progress: spec.max_progress,
             max_durability: spec.max_durability,
             max_cp: spec.max_cp,
@@ -1667,5 +1667,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn spec_quick_key_distinguishes_zero_and_one_base_progress() {
+        let s0 = make_spec(100, 1000, 60, 500, 0, true, 0);
+        let s1 = make_spec(100, 1000, 60, 500, 1, true, 0);
+        let k0 = SpecQuickKey::from_spec(&s0);
+        let k1 = SpecQuickKey::from_spec(&s1);
+        assert_ne!(k0, k1);
+        assert_eq!(k0.bp, 0);
+        assert_eq!(k1.bp, 1);
+        assert_eq!(std::mem::size_of::<FinishCacheEntry>(), 16);
     }
 }

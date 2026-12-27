@@ -2906,15 +2906,11 @@ impl ExpertOnlineSolver {
             if !self.config.enable_adaptive_time {
                 return None;
             }
-            let base_ms = effective_budget_ms as f64;
-            let hard_cap_ms = 45.0_f64.max(base_ms);
-            let max_ms = (base_ms + bank_ms.max(0.0)).min(hard_cap_ms);
-            Some(AtmBudgetSpec {
+            Some(compute_atm_budget_spec(
                 start,
-                base_ms,
-                max_ms,
-                bank_cap_ms: 60.0,
-            })
+                effective_budget_ms as f64,
+                bank_ms,
+            ))
         };
 
         if num_threads == 1 {
@@ -5588,12 +5584,26 @@ struct AtmBudgetSpec {
     bank_cap_ms: f64,
 }
 
+#[inline]
+fn compute_atm_budget_spec(start: Instant, base_ms: f64, bank_ms: f64) -> AtmBudgetSpec {
+    let hard_cap_ms = (base_ms * 2.25).max(45.0);
+    let bank_cap_ms = (base_ms * 3.0).max(60.0);
+    let max_ms = (base_ms + bank_ms.max(0.0)).min(hard_cap_ms);
+    AtmBudgetSpec {
+        start,
+        base_ms,
+        max_ms,
+        bank_cap_ms,
+    }
+}
+
 /// 零负债动态单步时间预算早停/延展判定（Baier & Winands EARLY-C + CLOSE-N）：
+/// - 全部早停规则均要求 `best_q_idx == idx1`（或 `q1 >= best_q_val - 1e-4`），防止第 3 候选高 Q 翻盘线被提前截停；
 /// - 强迫步（`p1 >= 0.85, share >= 0.80, >= 2.0ms`）
-/// - 压倒优势步（`n1 >= 3*n2, share >= 0.72, q_gap >= 0.002, >= 2.5ms`）
+/// - 压倒优势步（`sims_done >= 160, sum_n >= 320, n1 >= 3*n2, share >= 0.72, q_gap >= 0.008, >= 2.5ms`）
 /// - 必胜步（`u1 >= 0.988, >= 3.0ms`）
 ///
-/// 超过 `base_ms` 后仅在 Top-2 胶着分叉时继续延展至 `max_ms <= min(45ms, base + bank)`。
+/// 超过 `base_ms` 后仅在 Top-2 胶着分叉时继续延展至 `max_ms <= min(hard_cap_ms, base + bank)`。
 #[allow(clippy::too_many_arguments)]
 fn should_atm_stop_root(
     arena: &RlPuctArena,
@@ -5628,6 +5638,7 @@ fn should_atm_stop_root(
     let mut u1 = 0.0f32;
     let mut u2 = 0.0f32;
     let mut p1 = 0.0f32;
+    let mut has_best_q = false;
     let mut best_q_idx = 0usize;
     let mut best_q_val = f32::NEG_INFINITY;
 
@@ -5647,6 +5658,7 @@ fn should_atm_stop_root(
             f32::NEG_INFINITY
         };
         if ev >= 8 && obj > best_q_val {
+            has_best_q = true;
             best_q_val = obj;
             best_q_idx = offset;
         }
@@ -5672,18 +5684,23 @@ fn should_atm_stop_root(
     let share1 = n1 as f32 / sum_n as f32;
     let q_gap = if n2 > 0 { q1 - q2 } else { 1.0 };
     let u_gap = if n2 > 0 { u1 - u2 } else { 1.0 };
+    let top_q_agrees = !has_best_q || best_q_idx == idx1 || q1 >= best_q_val - 1e-4;
 
     if elapsed_ms < atm.base_ms {
+        if !top_q_agrees {
+            return false;
+        }
         // 1) 强迫步（高先验 + 高访问占比）
         if elapsed_ms >= 2.0 && sum_n >= 80 && p1 >= 0.85 && share1 >= 0.80 && q_gap >= 0.0 {
             return true;
         }
-        // 2) 压倒优势步
+        // 2) 压倒优势步（本步新增 >= 160 访、总访 >= 320、q_gap >= 0.008 防低访噪声误截停）
         if elapsed_ms >= 2.5
-            && sum_n >= 120
+            && sims_done >= 160
+            && sum_n >= 320
             && n1 >= 3 * n2.max(1)
             && share1 >= 0.72
-            && q_gap >= 0.002
+            && q_gap >= 0.008
             && u_gap >= -0.002
         {
             return true;
@@ -5699,7 +5716,7 @@ fn should_atm_stop_root(
     if atm.max_ms <= atm.base_ms + 0.5 {
         return true;
     }
-    let contested = (n2 as f32 >= 0.30 * n1 as f32) || q_gap.abs() < 0.020 || (best_q_idx != idx1);
+    let contested = (n2 as f32 >= 0.30 * n1 as f32) || q_gap.abs() < 0.020 || !top_q_agrees;
     !contested
 }
 
@@ -6014,6 +6031,7 @@ fn run_rl_puct_worker_with_arena_ex(
 struct TreeVlJob {
     shared_tree: Arc<Mutex<PersistentRlTree>>,
     root_idx: usize,
+    step_root_visits_start: u64,
     spec: ExpertRecipeSpec,
     neural: Arc<MlpPolicyValueEvaluator>,
     cfg: ExpertSolverConfig,
@@ -6037,6 +6055,43 @@ struct PoolShared {
     state: Mutex<PoolState>,
     cv_job: Condvar,
     cv_done: Condvar,
+}
+
+/// 纯安全 RAII 守卫：无论 worker 正常返回还是发生 panic 展开，均保证置位 `stop_flag`、
+/// 精确扣减 `st.pending` 并在清零时唤醒 `cv_done`，彻底杜绝主线程永久挂死。
+struct WorkerJobGuard<'a> {
+    shared: &'a PoolShared,
+    stop_flag: &'a AtomicBool,
+    sims: u64,
+    panicking_on_drop: bool,
+}
+
+impl Drop for WorkerJobGuard<'_> {
+    fn drop(&mut self) {
+        if self.panicking_on_drop {
+            self.stop_flag.store(true, Ordering::Release);
+        }
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.vl_sims = st.vl_sims.saturating_add(self.sims);
+        st.pending = st.pending.saturating_sub(1);
+        if st.pending == 0 {
+            self.shared.cv_done.notify_one();
+        }
+    }
+}
+
+/// 主线程 RAII 守卫：若主线程在等待期间 panic，立即通知所有 worker 退出避免析构等待。
+struct MainStopGuard<'a> {
+    stop_flag: &'a AtomicBool,
+    active: bool,
+}
+
+impl Drop for MainStopGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.stop_flag.store(true, Ordering::Release);
+        }
+    }
 }
 
 struct PersistentSearchPool {
@@ -6069,15 +6124,9 @@ impl PersistentSearchPool {
                 let mut seen_job_id = 0u64;
                 loop {
                     let job = {
-                        let mut st = match sh.state.lock() {
-                            Ok(g) => g,
-                            Err(e) => e.into_inner(),
-                        };
+                        let mut st = sh.state.lock().unwrap_or_else(|e| e.into_inner());
                         while !st.shutdown && st.job_id == seen_job_id {
-                            st = match sh.cv_job.wait(st) {
-                                Ok(g) => g,
-                                Err(e) => e.into_inner(),
-                            };
+                            st = sh.cv_job.wait(st).unwrap_or_else(|e| e.into_inner());
                         }
                         if st.shutdown {
                             return;
@@ -6089,6 +6138,12 @@ impl PersistentSearchPool {
                         }
                     };
 
+                    let mut guard = WorkerJobGuard {
+                        shared: &sh,
+                        stop_flag: &job.stop_flag,
+                        sims: 0,
+                        panicking_on_drop: true,
+                    };
                     let seed = job
                         .cfg
                         .seed
@@ -6096,6 +6151,7 @@ impl PersistentSearchPool {
                     let sims = run_tree_vl_worker(
                         &job.shared_tree,
                         job.root_idx,
+                        job.step_root_visits_start,
                         &job.spec,
                         job.neural.as_ref(),
                         &job.cfg,
@@ -6108,15 +6164,8 @@ impl PersistentSearchPool {
                         job.atm_spec,
                         &job.stop_flag,
                     );
-                    let mut st = match sh.state.lock() {
-                        Ok(g) => g,
-                        Err(e) => e.into_inner(),
-                    };
-                    st.vl_sims = st.vl_sims.saturating_add(sims);
-                    st.pending = st.pending.saturating_sub(1);
-                    if st.pending == 0 {
-                        sh.cv_done.notify_one();
-                    }
+                    guard.sims = sims;
+                    guard.panicking_on_drop = false;
                 }
             }));
         }
@@ -6150,15 +6199,18 @@ impl PersistentSearchPool {
         } else {
             (1.0f32, 0.0f32)
         };
-        let root_idx = {
-            let mut tree = self.shared_vl_tree.lock().expect("shared_vl_tree lock");
+        let (root_idx, step_root_visits_start) = {
+            let mut tree = self
+                .shared_vl_tree
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if reset_epoch != self.vl_last_reset_epoch {
                 tree.initialized = false;
                 tree.time_bank_ms = 0.0;
                 tree.arena.reset(0, 48);
                 self.vl_last_reset_epoch = reset_epoch;
             }
-            prepare_persistent_root_with_cap(
+            let ridx = prepare_persistent_root_with_cap(
                 &mut tree,
                 root_state,
                 spec,
@@ -6175,13 +6227,16 @@ impl PersistentSearchPool {
                 RL_VL_MAX_EDGES,
                 RL_VL_MAX_BRANCHES,
                 cfg.enable_tree_reuse,
-            )
+            );
+            let start_v = u64::from(tree.arena.nodes[ridx].visits);
+            (ridx, start_v)
         };
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let job = Arc::new(TreeVlJob {
             shared_tree: Arc::clone(&self.shared_vl_tree),
             root_idx,
+            step_root_visits_start,
             spec: spec.clone(),
             neural: Arc::clone(neural),
             cfg: cfg.clone(),
@@ -6193,7 +6248,7 @@ impl PersistentSearchPool {
             stop_flag: Arc::clone(&stop_flag),
         });
         {
-            let mut st = self.shared.state.lock().expect("pool lock");
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.job = Some(job);
             st.pending = self.num_workers;
             st.vl_sims = 0;
@@ -6201,9 +6256,14 @@ impl PersistentSearchPool {
             self.shared.cv_job.notify_all();
         }
 
+        let mut main_guard = MainStopGuard {
+            stop_flag: &stop_flag,
+            active: true,
+        };
         let main_sims = run_tree_vl_worker(
             &self.shared_vl_tree,
             root_idx,
+            step_root_visits_start,
             spec,
             neural.as_ref(),
             cfg,
@@ -6218,13 +6278,18 @@ impl PersistentSearchPool {
         );
 
         let worker_sims = {
-            let mut st = self.shared.state.lock().expect("pool lock");
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             while st.pending > 0 {
-                st = self.shared.cv_done.wait(st).expect("pool done condvar");
+                st = self
+                    .shared
+                    .cv_done
+                    .wait(st)
+                    .unwrap_or_else(|e| e.into_inner());
             }
             st.job = None;
             st.vl_sims
         };
+        main_guard.active = false;
 
         let total_sims = main_sims + worker_sims;
         let is_conditioned_v5 = eval_ctx.is_conditioned_v5;
@@ -6236,7 +6301,10 @@ impl PersistentSearchPool {
         } else {
             0.50 + 0.50 * u_eff
         };
-        let mut tree = self.shared_vl_tree.lock().expect("shared_vl_tree lock");
+        let mut tree = self
+            .shared_vl_tree
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(a) = atm_spec {
             let spent_ms = step_start.elapsed().as_secs_f64() * 1000.0;
             tree.time_bank_ms =
@@ -6255,8 +6323,12 @@ impl PersistentSearchPool {
 
 impl Drop for PersistentSearchPool {
     fn drop(&mut self) {
-        if let Ok(mut st) = self.shared.state.lock() {
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.shutdown = true;
+            if let Some(ref j) = st.job {
+                j.stop_flag.store(true, Ordering::Release);
+            }
             st.job = None;
             self.shared.cv_job.notify_all();
         }
@@ -6554,6 +6626,7 @@ fn insert_precomputed_leaf(
 fn run_tree_vl_worker(
     shared_tree: &Arc<Mutex<PersistentRlTree>>,
     root_idx: usize,
+    step_root_visits_start: u64,
     spec: &ExpertRecipeSpec,
     neural: &MlpPolicyValueEvaluator,
     cfg: &ExpertSolverConfig,
@@ -6609,7 +6682,7 @@ fn run_tree_vl_worker(
 
         // Phase 1: 短锁下行选择（Soft Virtual Loss + 机会分支 vloss 感知赤字调度）
         let pending_leaf: Option<(ExpertState, usize)> = {
-            let mut tree = shared_tree.lock().expect("shared_vl_tree lock");
+            let mut tree = shared_tree.lock().unwrap_or_else(|e| e.into_inner());
             let arena = &mut tree.arena;
             if stop_flag.load(Ordering::Relaxed) {
                 break;
@@ -6624,10 +6697,11 @@ fn run_tree_vl_worker(
                 break;
             }
             if let Some(atm) = atm_spec
-                && sims >= 16
-                && sims.is_multiple_of(16)
+                && sims >= 8
+                && sims.is_multiple_of(8)
             {
-                let total_root_visits = u64::from(arena.nodes[root_idx].visits);
+                let step_sims_done =
+                    u64::from(arena.nodes[root_idx].visits).saturating_sub(step_root_visits_start);
                 if should_atm_stop_root(
                     arena,
                     root_idx,
@@ -6636,7 +6710,7 @@ fn run_tree_vl_worker(
                     lambda_eff,
                     legacy_disc_w,
                     atm,
-                    total_root_visits,
+                    step_sims_done,
                 ) {
                     stop_flag.store(true, Ordering::Relaxed);
                     break;
@@ -6822,7 +6896,7 @@ fn run_tree_vl_worker(
             let leaf = evaluate_leaf_lockfree(leaf_state, spec, &eval_ctx, neural, cfg);
 
             // Phase 3: 重获短锁写入叶节点、撤销虚拟损失并 O(1) 增量回传
-            let mut tree = shared_tree.lock().expect("shared_vl_tree lock");
+            let mut tree = shared_tree.lock().unwrap_or_else(|e| e.into_inner());
             let arena = &mut tree.arena;
             let inserted = if !arena.is_at_capacity_ex(
                 RL_VL_MAX_NODES,
@@ -6840,13 +6914,14 @@ fn run_tree_vl_worker(
                 false
             };
 
+            let can_backup = inserted || arena.branches[abs_bi].child_node != NO_RL_CHILD;
             for &(n_u32, e_u32, b_u32, step_inc) in local_path.iter().rev() {
                 let n_idx = n_u32 as usize;
                 let e_idx = e_u32 as usize;
                 let b_idx = b_u32 as usize;
                 arena.edges[e_idx].dec_vloss();
                 arena.branches[b_idx].vloss = arena.branches[b_idx].vloss.saturating_sub(1);
-                if inserted || arena.branches[b_idx].child_node != NO_RL_CHILD {
+                if can_backup {
                     backup_single_step(
                         arena,
                         n_idx,
@@ -6861,7 +6936,9 @@ fn run_tree_vl_worker(
                     );
                 }
             }
-            sims += 1;
+            if can_backup {
+                sims += 1;
+            }
         }
     }
     sims
@@ -10709,5 +10786,231 @@ mod tests {
             (0.55..=0.65).contains(&ok_vl_rate),
             "VL N=1 ok rate should be unbiased ~0.60, got {ok_vl_rate:.4}"
         );
+    }
+
+    #[test]
+    fn persistent_pool_drop_and_worker_guard_survive_poison_and_panic() {
+        // 1. WorkerJobGuard unwinding on panic must set stop_flag, decrement pending, and wake cv_done
+        let shared = Arc::new(PoolShared {
+            state: Mutex::new(PoolState {
+                job_id: 1,
+                shutdown: false,
+                pending: 1,
+                job: None,
+                vl_sims: 0,
+            }),
+            cv_job: Condvar::new(),
+            cv_done: Condvar::new(),
+        });
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let sh_wait = Arc::clone(&shared);
+        let (tx_done, rx_done) = std::sync::mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let mut st = sh_wait.state.lock().unwrap_or_else(|e| e.into_inner());
+            while st.pending > 0 {
+                st = sh_wait.cv_done.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            let _ = tx_done.send(());
+        });
+
+        let sh_panic = Arc::clone(&shared);
+        let sf_panic = Arc::clone(&stop_flag);
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = WorkerJobGuard {
+                shared: &sh_panic,
+                stop_flag: &sf_panic,
+                sims: 7,
+                panicking_on_drop: true,
+            };
+            panic!("simulated worker panic");
+        }));
+        assert!(panic_res.is_err());
+        assert!(stop_flag.load(Ordering::Acquire));
+        rx_done
+            .recv_timeout(Duration::from_secs(3))
+            .expect("cv_done must wake after worker guard unwinds");
+        waiter.join().expect("waiter thread joins cleanly");
+        {
+            let st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(st.pending, 0);
+            assert_eq!(st.vl_sims, 7);
+        }
+
+        // 2. Poisoning PersistentSearchPool::shared.state must NOT deadlock Drop
+        let pool = PersistentSearchPool::new(3);
+        let poison_shared = Arc::clone(&pool.shared);
+        let _ = thread::spawn(move || {
+            let _guard = poison_shared.state.lock().unwrap();
+            panic!("intentional pool mutex poison");
+        })
+        .join();
+        assert!(pool.shared.state.is_poisoned());
+
+        let (tx_drop, rx_drop) = std::sync::mpsc::channel();
+        let dropper = thread::spawn(move || {
+            drop(pool);
+            let _ = tx_drop.send(());
+        });
+        rx_drop
+            .recv_timeout(Duration::from_secs(3))
+            .expect("PersistentSearchPool::drop must not deadlock when state mutex is poisoned");
+        dropper.join().expect("dropper thread joins cleanly");
+    }
+
+    #[test]
+    fn proportional_atm_budget_spec_supports_50ms_and_300ms_with_zero_debt() {
+        let now = Instant::now();
+
+        // 20ms tier: hard_cap = max(45.0, 45.0) = 45.0, bank_cap = 60.0
+        let s20_zero = compute_atm_budget_spec(now, 20.0, 0.0);
+        assert!((s20_zero.max_ms - 20.0).abs() < 1e-9);
+        assert!((s20_zero.bank_cap_ms - 60.0).abs() < 1e-9);
+        let s20_neg = compute_atm_budget_spec(now, 20.0, -10.0);
+        assert!((s20_neg.max_ms - 20.0).abs() < 1e-9);
+        let s20_bank = compute_atm_budget_spec(now, 20.0, 40.0);
+        assert!((s20_bank.max_ms - 45.0).abs() < 1e-9);
+
+        // 50ms tier: hard_cap = 112.5, bank_cap = 150.0, max_ms > base_ms when bank > 0
+        let s50_zero = compute_atm_budget_spec(now, 50.0, 0.0);
+        assert!((s50_zero.max_ms - 50.0).abs() < 1e-9);
+        assert!((s50_zero.bank_cap_ms - 150.0).abs() < 1e-9);
+        let s50_mid = compute_atm_budget_spec(now, 50.0, 30.0);
+        assert!((s50_mid.max_ms - 80.0).abs() < 1e-9);
+        assert!(s50_mid.max_ms > s50_mid.base_ms);
+        let s50_cap = compute_atm_budget_spec(now, 50.0, 120.0);
+        assert!((s50_cap.max_ms - 112.5).abs() < 1e-9);
+
+        // 300ms default tier: hard_cap = 675.0, bank_cap = 900.0, max_ms > base_ms when bank > 0
+        let s300_zero = compute_atm_budget_spec(now, 300.0, 0.0);
+        assert!((s300_zero.max_ms - 300.0).abs() < 1e-9);
+        assert!((s300_zero.bank_cap_ms - 900.0).abs() < 1e-9);
+        let s300_mid = compute_atm_budget_spec(now, 300.0, 200.0);
+        assert!((s300_mid.max_ms - 500.0).abs() < 1e-9);
+        assert!(s300_mid.max_ms > s300_mid.base_ms);
+        let s300_cap = compute_atm_budget_spec(now, 300.0, 800.0);
+        assert!((s300_cap.max_ms - 675.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn atm_early_stop_blocks_third_candidate_high_q_and_enforces_trigger2_thresholds() {
+        let spec = test_recipe_spec(6000, 14000);
+        let init_st = ExpertState::initial(&spec);
+
+        let build_arena = |edges: Vec<RlActionEdge>| -> RlPuctArena {
+            let mut arena = RlPuctArena::new();
+            let sum_n: u32 = edges.iter().map(|e| e.visits()).sum();
+            let edge_len = edges.len() as u8;
+            arena.edges = edges;
+            arena.nodes.push(RlDecisionNode {
+                visits: sum_n + 1,
+                edge_start: 0,
+                q_value: 0.85,
+                q_steps: 40.0,
+                q_completed: 0.99,
+                q_max_qual: 0.85,
+                nn_value: 0.85,
+                nn_completed: 0.99,
+                nn_max_qual: 0.85,
+                nn_expected_steps: 40.0,
+                v_sum: 0.85 * (sum_n as f32),
+                st_sum: 40.0 * (sum_n as f32),
+                c_sum: 0.99 * (sum_n as f32),
+                mq_sum: 0.85 * (sum_n as f32),
+                edge_visits_sum: sum_n,
+                edge_len,
+                is_terminal: false,
+                _pad: [0; 2],
+            });
+            arena.node_states.push(init_st);
+            arena
+        };
+
+        // 1. Third candidate (ev=12 >= 8) with strictly higher Q (0.93 > 0.86) must block ALL 3 triggers
+        let mut e0 = RlActionEdge::new(ExpertAction::MuscleMemory, 0.90, -0.105);
+        e0.visits_and_vl = 400;
+        e0.q_value = 0.86;
+        e0.q_completed = 0.995;
+        e0.q_steps = 40.0;
+        let mut e1 = RlActionEdge::new(ExpertAction::Reflect, 0.06, -2.81);
+        e1.visits_and_vl = 30;
+        e1.q_value = 0.80;
+        e1.q_completed = 0.96;
+        e1.q_steps = 42.0;
+        let mut e2 = RlActionEdge::new(ExpertAction::Veneration, 0.04, -3.22);
+        e2.visits_and_vl = 12;
+        e2.q_value = 0.93;
+        e2.q_completed = 0.99;
+        e2.q_steps = 39.0;
+        let arena_3rd = build_arena(vec![e0, e1, e2]);
+
+        let atm_5ms = AtmBudgetSpec {
+            start: Instant::now() - Duration::from_millis(5),
+            base_ms: 20.0,
+            max_ms: 45.0,
+            bank_cap_ms: 60.0,
+        };
+        assert!(
+            !should_atm_stop_root(&arena_3rd, 0, None, true, 0.001, 0.0, atm_5ms, 300),
+            "3rd candidate with higher Q must prevent premature early stop across all triggers"
+        );
+
+        // Once 3rd candidate Q drops below e0, early stop is allowed again
+        let mut arena_3rd_ok = arena_3rd;
+        arena_3rd_ok.edges[2].q_value = 0.81;
+        assert!(should_atm_stop_root(
+            &arena_3rd_ok,
+            0,
+            None,
+            true,
+            0.001,
+            0.0,
+            atm_5ms,
+            300
+        ));
+
+        // 2. Trigger 2 thresholds: sims_done >= 160, sum_n >= 320, q_gap >= 0.008 (p1 < 0.85, u1 < 0.988)
+        let make_t2_arena = |n1: u32, n2: u32, q1: f32, q2: f32| {
+            let mut a0 = RlActionEdge::new(ExpertAction::BasicTouch, 0.60, -0.51);
+            a0.visits_and_vl = n1;
+            a0.q_value = q1;
+            a0.q_completed = 0.92;
+            a0.q_steps = 40.0;
+            let mut a1 = RlActionEdge::new(ExpertAction::PrudentTouch, 0.40, -0.92);
+            a1.visits_and_vl = n2;
+            a1.q_value = q2;
+            a1.q_completed = 0.90;
+            a1.q_steps = 40.0;
+            build_arena(vec![a0, a1])
+        };
+
+        let atm_3ms = AtmBudgetSpec {
+            start: Instant::now() - Duration::from_millis(3),
+            base_ms: 20.0,
+            max_ms: 45.0,
+            bank_cap_ms: 60.0,
+        };
+
+        // sims_done < 160 -> blocked (even with reused sum_n = 360)
+        let a_ok = make_t2_arena(300, 60, 0.86, 0.84);
+        assert!(!should_atm_stop_root(
+            &a_ok, 0, None, true, 0.0, 0.0, atm_3ms, 120
+        ));
+
+        // sum_n < 320 -> blocked
+        let a_low_sum = make_t2_arena(240, 60, 0.86, 0.84);
+        assert!(!should_atm_stop_root(
+            &a_low_sum, 0, None, true, 0.0, 0.0, atm_3ms, 200
+        ));
+
+        // q_gap = 0.004 < 0.008 -> blocked
+        let a_low_gap = make_t2_arena(300, 60, 0.860, 0.856);
+        assert!(!should_atm_stop_root(
+            &a_low_gap, 0, None, true, 0.0, 0.0, atm_3ms, 200
+        ));
+
+        // All Trigger 2 conditions satisfied (sims_done=160, sum_n=360, n1>=3*n2, share=0.83, q_gap=0.02) -> triggers!
+        assert!(should_atm_stop_root(
+            &a_ok, 0, None, true, 0.0, 0.0, atm_3ms, 160
+        ));
     }
 }

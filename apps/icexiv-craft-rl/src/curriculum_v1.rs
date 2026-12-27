@@ -741,13 +741,13 @@ pub fn sample_utility_and_tiers(
 
 fn sample_level_tier(rng: &mut FastRng) -> LevelTier {
     let r = rng.next_f32();
-    if r < 0.12 {
+    if r < 0.115 {
         LevelTier::Lv50To64
-    } else if r < 0.22 {
+    } else if r < 0.205 {
         LevelTier::Lv65To79
-    } else if r < 0.40 {
+    } else if r < 0.400 {
         LevelTier::Lv80To90
-    } else if r < 0.92 {
+    } else if r < 0.920 {
         LevelTier::Lv91To100
     } else {
         LevelTier::Ext80Lv110
@@ -787,8 +787,8 @@ fn sample_mechanics_for_task_inner(
     // Target ~14% overall SSH and ~14% overall MaterialMiracle across the full curriculum.
     // When `compensate_b4_share` is true (training tasks outside the ~18% Bucket-4 + ~8% TopTier
     // slices where SSH/MM=0), raise the conditional probability on remaining Lv90+ tasks.
-    let ssh_prob = if compensate_b4_share { 0.34 } else { 0.21 };
-    let mm_prob = if compensate_b4_share { 0.35 } else { 0.22 };
+    let ssh_prob = if compensate_b4_share { 0.39 } else { 0.21 };
+    let mm_prob = if compensate_b4_share { 0.40 } else { 0.22 };
     let ssh_charges = if entry_ssh_charges > 0 && job_level >= 90 {
         entry_ssh_charges.min(4)
     } else if job_level >= 90 && rng.next_f32() < ssh_prob {
@@ -809,7 +809,7 @@ fn sample_mechanics_for_task_inner(
     let final_appraisal_scenario = max_quality > 0 && rng.next_f32() < fa_prob;
 
     // ~4% Trained Eye over-leveled non-expert scenarios (Lv>=80, !is_expert, Q>0)
-    let te_prob = if compensate_b4_share { 0.16 } else { 0.11 };
+    let te_prob = if compensate_b4_share { 0.24 } else { 0.11 };
     let trained_eye_eligible =
         !is_expert && max_quality > 0 && job_level >= 80 && rng.next_f32() < te_prob;
 
@@ -1104,7 +1104,7 @@ fn sample_wing_a_task(tier: LevelTier, rng: &mut FastRng) -> Option<CurriculumTa
         LevelTier::Lv50To64 => &cat.train_lv50_64,
         LevelTier::Lv65To79 => &cat.train_lv65_79,
         LevelTier::Lv80To90 => {
-            if !cat.train_lv80_90_expert.is_empty() && rng.next_f32() < 0.38 {
+            if !cat.train_lv80_90_expert.is_empty() && rng.next_f32() < 0.48 {
                 &cat.train_lv80_90_expert
             } else {
                 &cat.train_lv80_90
@@ -1639,21 +1639,312 @@ fn sample_normal_four_ball_top_tier_task(use_wing_a: bool, rng: &mut FastRng) ->
     }
 }
 
+/// Returns `true` when `t` matches the Bucket-2 Lv80–89 historical expert profile
+/// (`is_expert = true`, `80 <= job_level <= 89`, covering 5.x/5.51 Ishgard & Resplendent).
+pub fn is_b2_lv80_89_historical_expert_task(t: &CurriculumTaskV1) -> bool {
+    t.spec.is_expert && (80..=89).contains(&t.spec.job_level)
+}
+
+/// Returns `true` when `t` matches the Bucket-3 tight-CP 4-ball `StandardHq` profile
+/// (`is_expert = false`, `StandardMarkov` 4-ball, `StandardHq`, `max_quality > 0`,
+/// tight CP `<= 690` and challenging quality ratio `max_quality / base_quality >= 52`).
+pub fn is_b3_tight_cp_four_ball_standard_hq_task(t: &CurriculumTaskV1) -> bool {
+    !t.spec.is_expert
+        && t.spec.max_quality > 0
+        && t.utility_corner == UtilityCorner::StandardHq
+        && matches!(
+            t.spec.conditions.transition_model,
+            OrbTransitionModel::StandardMarkov { .. }
+        )
+        && t.spec.max_cp <= 690
+        && (t.spec.max_quality as f32 / t.spec.base_quality.max(1) as f32) >= 52.0
+}
+
+/// Dedicated sampler for Bucket-2 Lv80–89 historical experts (5.x/5.51 Ishgard & Resplendent).
+/// Uses non-holdout EXD Lv80–89 expert recipes (Wing A) or procedural Lv80–89 synthesis (Wing B)
+/// with zero leakage against `BENCH56` and `val_ood_v1`.
+fn sample_b2_lv80_89_historical_expert_task(
+    use_wing_a: bool,
+    rng: &mut FastRng,
+) -> CurriculumTaskV1 {
+    if use_wing_a {
+        let cat = CleanExdCatalog::global();
+        let pool = &cat.train_lv80_90_expert;
+        if !pool.is_empty() {
+            for _ in 0..16 {
+                let entry = &pool[rng.gen_usize(pool.len())];
+                if !entry.recipe.is_expert || !(80..=89).contains(&entry.rlvl_job_level) {
+                    continue;
+                }
+                if let Some(task) =
+                    instantiate_clean_exd_entry(entry, LevelTier::Lv80To90, false, rng)
+                    && is_b2_lv80_89_historical_expert_task(&task)
+                {
+                    return task;
+                }
+            }
+        }
+    }
+
+    const B2_EXP_DURS: [u16; 6] = [50, 55, 60, 65, 70, 80];
+    let max_durability = B2_EXP_DURS[rng.gen_usize(B2_EXP_DURS.len())];
+    let job_level = if rng.next_f32() < 0.72 {
+        80u8
+    } else {
+        rng.gen_range_i32(81, 89) as u8
+    };
+    let recipe_level = if job_level == 80 {
+        rng.gen_range_i32(430, 518) as u16
+    } else {
+        rng.gen_range_i32(520, 610) as u16
+    };
+    let base_progress = rng.gen_range_i32(150, 275) as u32;
+    let base_quality = rng.gen_range_i32(180, 340) as u32;
+    let max_cp = rng.gen_range_i32(490, 695) as u16;
+    let dur_scale = (f32::from(max_durability) / 60.0).clamp(0.75, 1.35);
+    let cp_scale = (f32::from(max_cp) / 620.0).clamp(0.75, 1.20);
+    let tilde_p0 = rng.gen_range_f32(16.0, 38.0) * dur_scale.sqrt();
+    let tilde_q0 = rng.gen_range_f32(48.0, 102.0) * (dur_scale * cp_scale).sqrt().clamp(0.75, 1.30);
+    let max_quality = ((tilde_q0 * base_quality as f32).round() as u32).max(base_quality * 12);
+    let raw_max_progress =
+        ((tilde_p0 * base_progress as f32).round() as u32).max(base_progress * 4);
+    let max_progress =
+        sanitize_synthetic_key(recipe_level, raw_max_progress, max_quality, max_durability);
+
+    let (quality_tiers, utility_weights, utility_corner) =
+        sample_utility_and_tiers(max_quality, true, rng);
+    let conditions = sample_expert_orb_dynamics(None, rng);
+    let mechanics = MechanicTags {
+        ssh_charges: 0,
+        material_miracle_charges: 0,
+        final_appraisal_scenario: rng.next_f32() < 0.08,
+        trained_eye_eligible: false,
+        splendorous_good_bonus: rng.next_f32() < 0.45,
+        specialist: rng.next_f32() < 0.45,
+    };
+
+    let spec = ExpertRecipeSpec {
+        name_cn: format!("课程v1历史高难B2(Lv{job_level},D{max_durability},CP{max_cp})"),
+        recipe_level,
+        max_progress,
+        max_quality,
+        max_durability,
+        base_progress,
+        base_quality,
+        req_craftsmanship: 0,
+        job_level,
+        max_cp,
+        is_expert: true,
+        manipulation_unlocked: true,
+        specialist: mechanics.specialist,
+        conditions,
+        recipe_id: None,
+        target_quality: if utility_weights.w_hq < 1e-5 && quality_tiers[2] > 0 {
+            Some(quality_tiers[2])
+        } else {
+            None
+        },
+        recipe_job_level: job_level,
+        stellar_steady_hand_charges: 0,
+        material_miracle_charges: 0,
+        match_source: RecipeMatchSource::ManualPreset,
+        splendorous_good_bonus: mechanics.splendorous_good_bonus,
+        quality_tiers,
+        utility_weights,
+    };
+    debug_assert!(!is_spec_bench56_holdout(&spec));
+    debug_assert!(!is_spec_val_ood_v1_reserved(&spec));
+
+    CurriculumTaskV1 {
+        spec,
+        quality_tiers,
+        utility_weights,
+        step_cost_u: sample_step_cost_u(rng),
+        horizon_limit: sample_horizon_limit_with_prob(max_durability, true, 0.22, rng),
+        mechanics,
+        wing: CurriculumWing::WingBSynthetic,
+        level_tier: LevelTier::Lv80To90,
+        utility_corner,
+    }
+}
+
+/// Dedicated sampler for Bucket-3 tight-CP 4-ball `StandardHq` (`gear 0.03..0.28`, non-expert
+/// `StandardMarkov` 4-ball, tight CP `<= 690`) closing the Bucket-3 under-trained sub-bucket.
+fn sample_b3_tight_cp_four_ball_standard_hq_task(
+    use_wing_a: bool,
+    rng: &mut FastRng,
+) -> CurriculumTaskV1 {
+    if use_wing_a {
+        let cat = CleanExdCatalog::global();
+        let pool = &cat.train_lv91_100;
+        if !pool.is_empty() {
+            for _ in 0..12 {
+                let entry = &pool[rng.gen_usize(pool.len())];
+                if entry.recipe.is_expert || entry.max_quality == 0 {
+                    continue;
+                }
+                let Some(mut task) =
+                    instantiate_clean_exd_entry(entry, LevelTier::Lv91To100, false, rng)
+                else {
+                    continue;
+                };
+                if task.spec.max_quality == 0 || task.spec.is_expert {
+                    continue;
+                }
+                // Tight-gear (0.03..0.28) tight-CP StandardHq profile matching Bucket 3
+                let gear_tier = rng.gen_range_f32(0.03, 0.28);
+                let target_tp =
+                    (28.0 - gear_tier * 12.0 + rng.gen_range_f32(-2.0, 2.0)).clamp(16.0, 34.0);
+                let target_tq =
+                    (84.0 - gear_tier * 32.0 + rng.gen_range_f32(-4.0, 4.0)).clamp(58.0, 96.0);
+                let mq = task.spec.max_quality;
+                let mp = task.spec.max_progress;
+                task.spec.base_progress = ((mp as f32 / target_tp).round() as u32).max(40);
+                task.spec.base_quality = ((mq as f32 / target_tq).round() as u32).max(40);
+                task.spec.max_cp = (530.0 + gear_tier * 400.0 + rng.gen_range_f32(-30.0, 30.0))
+                    .clamp(500.0, 680.0) as u16;
+                let cal = CalibratedOrbModel::cn_live_755();
+                task.spec.conditions = ConditionWeights::calibrated_standard_for_level(
+                    task.spec.job_level,
+                    task.spec.recipe_level.max(560),
+                    &cal,
+                );
+                let tiers = [mq, mq, mq];
+                let w = if rng.next_f32() < 0.65 {
+                    UtilityWeights::continuous_hq()
+                } else {
+                    UtilityWeights::hq_with_full_bonus(rng.gen_range_f32(0.15, 0.45))
+                };
+                task.spec.quality_tiers = tiers;
+                task.spec.utility_weights = w;
+                task.spec.target_quality = None;
+                task.spec.stellar_steady_hand_charges = 0;
+                task.spec.material_miracle_charges = 0;
+                task.quality_tiers = tiers;
+                task.utility_weights = w;
+                task.utility_corner = UtilityCorner::StandardHq;
+                task.mechanics.ssh_charges = 0;
+                task.mechanics.material_miracle_charges = 0;
+                task.mechanics.trained_eye_eligible = false;
+                if is_b3_tight_cp_four_ball_standard_hq_task(&task) {
+                    return task;
+                }
+            }
+        }
+    }
+
+    const B3_DURS: [u16; 5] = [35, 40, 60, 70, 80];
+    let max_durability = B3_DURS[rng.gen_usize(B3_DURS.len())];
+    let job_level = if rng.next_f32() < 0.78 {
+        100u8
+    } else {
+        rng.gen_range_i32(91, 99) as u8
+    };
+    let recipe_level = rng.gen_range_i32(650, 775) as u16;
+    let gear_tier = rng.gen_range_f32(0.03, 0.28);
+    let base_progress = rng.gen_range_i32(210, 340) as u32;
+    let base_quality = rng.gen_range_i32(230, 380) as u32;
+    let max_cp =
+        (530.0 + gear_tier * 400.0 + rng.gen_range_f32(-30.0, 30.0)).clamp(500.0, 680.0) as u16;
+    let dur_scale = (f32::from(max_durability) / 70.0).clamp(0.60, 1.15);
+    let final_appraisal_scenario = rng.next_f32() < 0.14;
+    let tilde_p0 = if final_appraisal_scenario {
+        rng.gen_range_f32(4.5, 9.5)
+    } else {
+        (28.0 - gear_tier * 12.0 + rng.gen_range_f32(-2.0, 2.0)) * dur_scale.sqrt()
+    };
+    let tilde_q0 = ((82.0 - gear_tier * 28.0 + rng.gen_range_f32(-4.0, 4.0)) * dur_scale.sqrt())
+        .clamp(56.0, 96.0);
+    let max_quality = ((tilde_q0 * base_quality as f32).round() as u32).max(base_quality * 55);
+    let raw_max_progress =
+        ((tilde_p0 * base_progress as f32).round() as u32).max(base_progress * 3);
+    let max_progress =
+        sanitize_synthetic_key(recipe_level, raw_max_progress, max_quality, max_durability);
+
+    let quality_tiers = [max_quality, max_quality, max_quality];
+    let utility_weights = if rng.next_f32() < 0.65 {
+        UtilityWeights::continuous_hq()
+    } else {
+        UtilityWeights::hq_with_full_bonus(rng.gen_range_f32(0.15, 0.45))
+    };
+    let cal = CalibratedOrbModel::cn_live_755();
+    let base_cond =
+        ConditionWeights::calibrated_standard_for_level(job_level, recipe_level.max(560), &cal);
+    let conditions = if rng.next_f32() < 0.35 {
+        perturb_conditions_dirichlet(&base_cond, rng.gen_range_f32(12.0, 32.0), 0.50, rng)
+    } else {
+        base_cond
+    };
+    let mechanics = MechanicTags {
+        ssh_charges: 0,
+        material_miracle_charges: 0,
+        final_appraisal_scenario,
+        trained_eye_eligible: false,
+        splendorous_good_bonus: rng.next_f32() < 0.45,
+        specialist: rng.next_f32() < 0.45,
+    };
+
+    let spec = ExpertRecipeSpec {
+        name_cn: format!("课程v1紧CP4球StdHQ(Lv{job_level},D{max_durability},CP{max_cp})"),
+        recipe_level,
+        max_progress,
+        max_quality,
+        max_durability,
+        base_progress,
+        base_quality,
+        req_craftsmanship: 0,
+        job_level,
+        max_cp,
+        is_expert: false,
+        manipulation_unlocked: true,
+        specialist: mechanics.specialist,
+        conditions,
+        recipe_id: None,
+        target_quality: None,
+        recipe_job_level: job_level,
+        stellar_steady_hand_charges: 0,
+        material_miracle_charges: 0,
+        match_source: RecipeMatchSource::ManualPreset,
+        splendorous_good_bonus: mechanics.splendorous_good_bonus,
+        quality_tiers,
+        utility_weights,
+    };
+    debug_assert!(!is_spec_bench56_holdout(&spec));
+    debug_assert!(!is_spec_val_ood_v1_reserved(&spec));
+
+    CurriculumTaskV1 {
+        spec,
+        quality_tiers,
+        utility_weights,
+        step_cost_u: sample_step_cost_u(rng),
+        horizon_limit: sample_horizon_limit_with_prob(max_durability, false, 0.22, rng),
+        mechanics,
+        wing: CurriculumWing::WingBSynthetic,
+        level_tier: LevelTier::Lv91To100,
+        utility_corner: UtilityCorner::StandardHq,
+    }
+}
+
 /// Sample one universal 2.0–8.0+ zero-leakage training task:
 /// - **45% Wing A** (remaining non-holdout real EXD recipes) + **55% Wing B** (procedural synthesis)
-/// - **Level distribution**: 12% Lv50–64, 10% Lv65–79, 18% Lv80–90, 52% Lv91–100 (with ~18–20%
-///   Wing-B Bucket-4 hard-threshold endgame expert density [50% RobustHMM / 50% NoHMM] and ~8%
-///   normal 4-ball `TopTier` `Q_3=Q_max`), 8% 8.0 Lv110
+/// - **Level distribution**: 11.5% Lv50–64, 9.0% Lv65–79, 19.5% Lv80–90 (with ~10% Lv80–89 historical
+///   expert coverage), 52.0% Lv91–100 (with ~18% Bucket-4 hard-threshold endgame expert [50/50
+///   RobustHMM/NoHMM], ~9% normal 4-ball `TopTier` `Q_3=Q_max`, and ~7% B3 tight-CP 4-ball
+///   `StandardHq` `gear 0.03..0.28`), 8.0% 8.0 Lv110
 /// - **Strictly 0 overlap** with `BENCH56_HOLDOUT_RECIPE_IDS` and `BENCH56_HOLDOUT_KEYS`.
 pub fn sample_curriculum_v1_task(rng: &mut FastRng) -> CurriculumTaskV1 {
     let tier = sample_level_tier(rng);
-    // Dedicated Wing-B Bucket-4 slice = 0.52 * 0.345 = 17.94% (+ ~0.8% organic -> ~18.8% overall).
-    // Dedicated Normal 4-ball TopTier slice = 0.52 * 0.060 = 3.12% (+ ~6.4% organic -> ~9.5% overall).
-    // Remaining non-Ext80, non-Bucket-4 fraction = 1.0 - 0.08 - 0.1794 = 0.7406 ->
-    // `WING_A_PROB = 0.45 / 0.7406 = 0.6076` holds overall Wing A right at ~45%.
-    const LV91_100_BUCKET4_WING_B_PROB: f32 = 0.345;
-    const LV91_100_NORMAL_TOP_TIER_PROB: f32 = 0.060;
-    const WING_A_PROB_NON_B4_NON_EXT80: f32 = 0.45 / 0.7406;
+    // Dedicated Wing-B Bucket-4 slice = 0.52 * 0.340 = 17.68% (+ ~0.6% organic -> ~18.3% overall).
+    // Dedicated Normal 4-ball TopTier slice = 0.52 * 0.065 = 3.38% (+ ~5.6% organic -> ~9.0% overall).
+    // Dedicated B3 Tight-CP 4-ball StandardHq slice = 0.52 * 0.110 = 5.72% (+ ~1.4% organic -> ~7.1% overall).
+    // Dedicated B2 Lv80-89 historical expert slice = 0.195 * 0.42 = 8.19% (+ ~2.0% organic -> ~10.2% overall).
+    // Remaining non-Ext80, non-Bucket-4 fraction = 1.0 - 0.08 - 0.1768 = 0.7432 ->
+    // `WING_A_PROB = 0.45 / 0.7432 = 0.6055` holds overall Wing A right at ~45%.
+    const LV91_100_BUCKET4_WING_B_PROB: f32 = 0.340;
+    const LV91_100_NORMAL_TOP_TIER_PROB: f32 = 0.065;
+    const LV91_100_B3_TIGHT_STD_HQ_PROB: f32 = 0.085;
+    const LV80_90_HISTORICAL_EXPERT_PROB: f32 = 0.300;
+    const WING_A_PROB_NON_B4_NON_EXT80: f32 = 0.45 / 0.7432;
 
     let task = if tier == LevelTier::Lv91To100 {
         let sub = rng.next_f32();
@@ -1664,11 +1955,22 @@ pub fn sample_curriculum_v1_task(rng: &mut FastRng) -> CurriculumTaskV1 {
                 rng.next_f32() < WING_A_PROB_NON_B4_NON_EXT80,
                 rng,
             )
+        } else if sub
+            < LV91_100_BUCKET4_WING_B_PROB
+                + LV91_100_NORMAL_TOP_TIER_PROB
+                + LV91_100_B3_TIGHT_STD_HQ_PROB
+        {
+            sample_b3_tight_cp_four_ball_standard_hq_task(
+                rng.next_f32() < WING_A_PROB_NON_B4_NON_EXT80,
+                rng,
+            )
         } else if rng.next_f32() < WING_A_PROB_NON_B4_NON_EXT80 {
             sample_wing_a_task(tier, rng).unwrap_or_else(|| sample_wing_b_task(tier, rng))
         } else {
             sample_wing_b_task(tier, rng)
         }
+    } else if tier == LevelTier::Lv80To90 && rng.next_f32() < LV80_90_HISTORICAL_EXPERT_PROB {
+        sample_b2_lv80_89_historical_expert_task(rng.next_f32() < WING_A_PROB_NON_B4_NON_EXT80, rng)
     } else if tier != LevelTier::Ext80Lv110 && rng.next_f32() < WING_A_PROB_NON_B4_NON_EXT80 {
         sample_wing_a_task(tier, rng).unwrap_or_else(|| sample_wing_b_task(tier, rng))
     } else {
@@ -1765,6 +2067,8 @@ mod tests {
         let mut bucket4_hmm = 0usize;
         let mut bucket4_no_hmm = 0usize;
         let mut normal_four_ball_top_tier = 0usize;
+        let mut b2_lv80_89_hist_expert = 0usize;
+        let mut b3_tight_cp_4ball_std_hq = 0usize;
 
         for _ in 0..total {
             let t = sample_curriculum_v1_task(&mut rng);
@@ -1877,6 +2181,12 @@ mod tests {
             if is_normal_four_ball_top_tier_task(&t) {
                 normal_four_ball_top_tier += 1;
             }
+            if is_b2_lv80_89_historical_expert_task(&t) {
+                b2_lv80_89_hist_expert += 1;
+            }
+            if is_b3_tight_cp_four_ball_standard_hq_task(&t) {
+                b3_tight_cp_4ball_std_hq += 1;
+            }
 
             if t.level_tier == LevelTier::Lv50To64 {
                 if !s.manipulation_unlocked {
@@ -1908,15 +2218,15 @@ mod tests {
             frac(wing_a)
         );
         assert!(
-            (frac(tier_counts[&LevelTier::Lv50To64]) - 0.12).abs() < 0.015,
+            (frac(tier_counts[&LevelTier::Lv50To64]) - 0.115).abs() < 0.015,
             "lv50-64"
         );
         assert!(
-            (frac(tier_counts[&LevelTier::Lv65To79]) - 0.10).abs() < 0.015,
+            (frac(tier_counts[&LevelTier::Lv65To79]) - 0.09).abs() < 0.015,
             "lv65-79"
         );
         assert!(
-            (frac(tier_counts[&LevelTier::Lv80To90]) - 0.18).abs() < 0.015,
+            (frac(tier_counts[&LevelTier::Lv80To90]) - 0.195).abs() < 0.015,
             "lv80-90"
         );
         assert!(
@@ -1934,11 +2244,14 @@ mod tests {
             "must cover Lv50-53 without MuscleMemory"
         );
 
-        // Bucket-4 hard-threshold endgame expert density MUST sit in [16%, 24%] and cover both RobustHMM & NoHMM
+        // Balanced sub-bucket coverage: B4 (~18%), B7 normal 4-ball TopTier (~9%),
+        // B2 Lv80-89 historical expert (~10%), B3 tight-CP 4-ball StandardHq (~7%)
         let b4_frac = frac(bucket4_hard_expert);
         let n4t_frac = frac(normal_four_ball_top_tier);
+        let b2_exp_frac = frac(b2_lv80_89_hist_expert);
+        let b3_tight_frac = frac(b3_tight_cp_4ball_std_hq);
         println!(
-            "curriculum_v1 50k stats: wing_a={:.2}% lv50_64={:.2}% lv65_79={:.2}% lv80_90={:.2}% lv91_100={:.2}% ext80={:.2}% | bucket4_hard_expert={:.2}% (hmm={} [{:.2}%], no_hmm={} [{:.2}%]) | normal_4ball_top_tier={:.2}% | ssh={:.2}% mm={:.2}% fa={:.2}% te={:.2}% horizon={:.2}%",
+            "curriculum_v1 50k stats: wing_a={:.2}% lv50_64={:.2}% lv65_79={:.2}% lv80_90={:.2}% lv91_100={:.2}% ext80={:.2}% | b4={:.2}% (hmm={} [{:.2}%], no_hmm={} [{:.2}%]) | b7_n4t={:.2}% | b2_lv80_89_exp={:.2}% | b3_tight_4ball_stdhq={:.2}% | ssh={:.2}% mm={:.2}% fa={:.2}% te={:.2}% horizon={:.2}%",
             frac(wing_a) * 100.0,
             frac(tier_counts[&LevelTier::Lv50To64]) * 100.0,
             frac(tier_counts[&LevelTier::Lv65To79]) * 100.0,
@@ -1951,6 +2264,8 @@ mod tests {
             bucket4_no_hmm,
             frac(bucket4_no_hmm) * 100.0,
             n4t_frac * 100.0,
+            b2_exp_frac * 100.0,
+            b3_tight_frac * 100.0,
             frac(ssh_nonzero) * 100.0,
             frac(mm_nonzero) * 100.0,
             frac(fa_count) * 100.0,
@@ -1958,8 +2273,8 @@ mod tests {
             frac(finite_horizon) * 100.0,
         );
         assert!(
-            (0.16..=0.24).contains(&b4_frac),
-            "Bucket-4 hard-expert share must be in [16%, 24%], got {:.2}% (hmm={}, no_hmm={})",
+            (0.16..=0.21).contains(&b4_frac),
+            "Bucket-4 hard-expert share must be in [16%, 21%], got {:.2}% (hmm={}, no_hmm={})",
             b4_frac * 100.0,
             bucket4_hmm,
             bucket4_no_hmm
@@ -1969,9 +2284,19 @@ mod tests {
             "Bucket-4 slice must cover balanced RobustHMM ({bucket4_hmm}) and NoHMM ({bucket4_no_hmm})"
         );
         assert!(
-            (0.06..=0.12).contains(&n4t_frac),
-            "Normal 4-ball TopTier share must be in [6%, 12%], got {:.2}%",
+            (0.065..=0.115).contains(&n4t_frac),
+            "Normal 4-ball TopTier share must be in [6.5%, 11.5%], got {:.2}%",
             n4t_frac * 100.0
+        );
+        assert!(
+            (0.08..=0.13).contains(&b2_exp_frac),
+            "Bucket-2 Lv80-89 historical expert share must be in [8%, 13%], got {:.2}%",
+            b2_exp_frac * 100.0
+        );
+        assert!(
+            (0.055..=0.095).contains(&b3_tight_frac),
+            "Bucket-3 tight-CP 4-ball StandardHq share must be in [5.5%, 9.5%], got {:.2}%",
+            b3_tight_frac * 100.0
         );
 
         // All 14 durabilities in CURRICULUM_DURABILITY_POOL must be covered

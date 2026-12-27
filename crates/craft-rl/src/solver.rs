@@ -1769,13 +1769,13 @@ impl ExpertOnlineSolver {
 
     /// 返回当前加载模型实际生效的 `ShDetConfig`：
     /// 若调用方未显式调用 `with_sh_det_config`，`ICXV abi=1` 自动使用与自博弈/Gumbel AZ 对齐的
-    /// `c_scale = 0.20`，`EXPV v1..v5` 严格保持 `c_scale = 1.0` 零回归。
+    /// `c_scale = 0.30`，`EXPV v1..v5` 严格保持 `c_scale = 1.0` 零回归。
     #[inline]
     pub fn effective_sh_det_config(&self) -> ShDetConfig {
         let is_icxv = self.neural.as_ref().is_some_and(|n| n.model().is_icxv());
         let mut cfg = self.sh_det;
         if is_icxv && !self.sh_det_explicit {
-            cfg.c_scale = 0.20;
+            cfg.c_scale = 0.30;
         }
         cfg
     }
@@ -3445,46 +3445,77 @@ impl ExpertOnlineSolver {
         let kill_hit = detect_deterministic_kill_zone(state, spec);
         let in_kill_zone = kill_hit.is_some();
 
-        // 若已在斩杀线内，用较短时间预算（最多 60ms）补充 Top-2/3 备选对比，减少延迟
-        let effective_budget_ms = if in_kill_zone {
-            self.config.budget_ms.min(60)
+        // 若已在斩杀线内，用较短时间预算（最多 60ms）补充 Top-2/3 备选对比，减少延迟；
+        // 当外部显式指定 max_sims 或单线程离线采集时尊重预算/模拟上限而不强拉 25ms。
+        let sim_cap = self.sh_det.max_sims;
+        let num_threads = if sim_cap.is_some() {
+            1
+        } else {
+            self.config.num_threads.clamp(1, 8)
+        };
+        let effective_budget_ms = if sim_cap.is_some() {
+            self.config.budget_ms.max(1)
+        } else if in_kill_zone {
+            self.config.budget_ms.clamp(1, 60)
+        } else if num_threads == 1 {
+            self.config.budget_ms.max(1)
         } else {
             self.config.budget_ms.max(25)
         };
         let deadline = start + Duration::from_millis(effective_budget_ms);
 
-        let num_threads = self.config.num_threads.clamp(1, 8);
         let mut merged: HashMap<ExpertAction, RootActionStats> = HashMap::new();
         let mut total_sims = 0u64;
 
-        thread::scope(|s| {
-            let mut handles = Vec::with_capacity(num_threads);
-            for tid in 0..num_threads {
-                let eval = Arc::clone(&self.evaluator);
-                let cfg = self.config.clone();
-                let root_state = *state;
-                let seed = cfg
-                    .seed
-                    .wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                handles.push(s.spawn(move || {
-                    run_mcts_worker(root_state, spec, eval.as_ref(), &cfg, deadline, seed)
-                }));
+        if num_threads == 1 {
+            let (sims, worker_stats) = run_mcts_worker(
+                *state,
+                spec,
+                self.evaluator.as_ref(),
+                &self.config,
+                deadline,
+                self.config.seed,
+                sim_cap,
+            );
+            total_sims += sims;
+            for (act, st) in worker_stats {
+                let entry = merged.entry(act).or_default();
+                entry.visits += st.visits;
+                entry.value_sum += st.value_sum;
+                entry.quality_sum += st.quality_sum;
+                entry.completed_sum += st.completed_sum;
+                entry.max_qual_sum += st.max_qual_sum;
             }
+        } else {
+            thread::scope(|s| {
+                let mut handles = Vec::with_capacity(num_threads);
+                for tid in 0..num_threads {
+                    let eval = Arc::clone(&self.evaluator);
+                    let cfg = self.config.clone();
+                    let root_state = *state;
+                    let seed = cfg
+                        .seed
+                        .wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    handles.push(s.spawn(move || {
+                        run_mcts_worker(root_state, spec, eval.as_ref(), &cfg, deadline, seed, None)
+                    }));
+                }
 
-            for h in handles {
-                if let Ok((sims, worker_stats)) = h.join() {
-                    total_sims += sims;
-                    for (act, st) in worker_stats {
-                        let entry = merged.entry(act).or_default();
-                        entry.visits += st.visits;
-                        entry.value_sum += st.value_sum;
-                        entry.quality_sum += st.quality_sum;
-                        entry.completed_sum += st.completed_sum;
-                        entry.max_qual_sum += st.max_qual_sum;
+                for h in handles {
+                    if let Ok((sims, worker_stats)) = h.join() {
+                        total_sims += sims;
+                        for (act, st) in worker_stats {
+                            let entry = merged.entry(act).or_default();
+                            entry.visits += st.visits;
+                            entry.value_sum += st.value_sum;
+                            entry.quality_sum += st.quality_sum;
+                            entry.completed_sum += st.completed_sum;
+                            entry.max_qual_sum += st.max_qual_sum;
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
 
         let safe_continuation = has_safe_quality_continuation(state, spec);
         let has_recovery = has_safe_durability_recovery(state, spec);
@@ -4686,7 +4717,31 @@ fn is_dominated_full_dur_mend(
     ) && state.durability >= spec.max_durability
 }
 
-/// 物理上严格劣势或冗余的动作（满耐回耐 + 已激活时重复释放最终确认）
+/// 条件感知 100% 无损 `WasteNot` / `WasteNot2` 严格支配剪枝：
+/// - `WasteNot`：`w >= 4 + primed_bonus`（常态/高效 `w >= 4`，长持续 `w >= 6`）；
+/// - `WasteNot2`：高效 `Pliant` 下 `w >= 7`（保留 `w = 4..6` 的低 CP 高效续层最优线），
+///   非 `Pliant` 下 `w >= 6 + primed_bonus`（常态 `w >= 6`，长持续 `w >= 8`）。
+#[inline]
+pub fn is_dominated_waste_not(state: &ExpertState, action: ExpertAction) -> bool {
+    let primed_bonus: u8 = if state.condition == CraftCondition::Primed {
+        2
+    } else {
+        0
+    };
+    match action {
+        ExpertAction::WasteNot => state.buffs.waste_not >= 4 + primed_bonus,
+        ExpertAction::WasteNot2 => {
+            if state.condition == CraftCondition::Pliant {
+                state.buffs.waste_not >= 7
+            } else {
+                state.buffs.waste_not >= 6 + primed_bonus
+            }
+        }
+        _ => false,
+    }
+}
+
+/// 物理上严格劣势或冗余的动作（满耐回耐 + 已激活时重复释放最终确认 + 无损俭约重放）
 #[inline]
 fn is_dominated_rl_action(
     state: &ExpertState,
@@ -4695,6 +4750,7 @@ fn is_dominated_rl_action(
 ) -> bool {
     is_dominated_full_dur_mend(state, spec, action)
         || (action == ExpertAction::FinalAppraisal && state.buffs.final_appraisal > 0)
+        || is_dominated_waste_not(state, action)
 }
 
 /// 零堆分配栈上合法动作枚举 + 低耐生存护栏过滤（可选叠加 ProgressFinishOracle 安全掩码）：
@@ -8125,6 +8181,7 @@ fn run_mcts_worker(
     cfg: &ExpertSolverConfig,
     deadline: Instant,
     seed: u64,
+    max_sims: Option<u32>,
 ) -> (u64, Vec<(ExpertAction, RootActionStats)>) {
     let mut rng = FastRng::new(seed);
     let mut nodes: Vec<DecisionNode> = Vec::with_capacity(4096);
@@ -8133,11 +8190,17 @@ fn run_mcts_worker(
     let mut sims = 0u64;
 
     loop {
-        if sims >= 32 && sims.is_multiple_of(16) && Instant::now() >= deadline {
-            break;
-        }
-        if nodes.len() >= 20_000 && Instant::now() >= deadline {
-            break;
+        if let Some(cap) = max_sims {
+            if sims >= u64::from(cap) {
+                break;
+            }
+        } else {
+            if sims >= 32 && sims.is_multiple_of(16) && Instant::now() >= deadline {
+                break;
+            }
+            if nodes.len() >= 20_000 && Instant::now() >= deadline {
+                break;
+            }
         }
 
         let mut path: Vec<(usize, usize)> = Vec::with_capacity(32);
@@ -10463,8 +10526,8 @@ mod tests {
             ..Default::default()
         };
 
-        let (sims_a, stats_a) = run_mcts_worker(state, &spec, &eval, &cfg_a, deadline, 2026);
-        let (sims_b, stats_b) = run_mcts_worker(state, &spec, &eval, &cfg_b, deadline, 2026);
+        let (sims_a, stats_a) = run_mcts_worker(state, &spec, &eval, &cfg_a, deadline, 2026, None);
+        let (sims_b, stats_b) = run_mcts_worker(state, &spec, &eval, &cfg_b, deadline, 2026, None);
 
         assert_eq!(sims_a, 32);
         assert_eq!(sims_a, sims_b);
@@ -11865,7 +11928,7 @@ mod tests {
             ExpertSolverConfig::default(),
         )
         .expect("from_bytes ICXV sh_det");
-        assert!((icxv_sh_solver.effective_sh_det_config().c_scale - 0.20).abs() < 1e-6);
+        assert!((icxv_sh_solver.effective_sh_det_config().c_scale - 0.30).abs() < 1e-6);
         let icxv_override = icxv_sh_solver.with_sh_det_config(ShDetConfig {
             c_scale: 0.35,
             ..ShDetConfig::default()
@@ -12170,5 +12233,64 @@ mod tests {
                 .compact_summary()
                 .starts_with("EXPV v5 (64d/35a/4h)")
         );
+    }
+
+    #[test]
+    fn dominated_waste_not_respects_normal_pliant_and_primed_boundaries() {
+        let spec = test_recipe_spec(12000, 30000);
+        let mut st = ExpertState::initial(&spec);
+
+        // Normal: WasteNot dominated at w >= 4; WasteNot2 dominated at w >= 6
+        st.condition = CraftCondition::Normal;
+        for w in 0u8..=10 {
+            st.buffs.waste_not = w;
+            assert_eq!(
+                is_dominated_waste_not(&st, ExpertAction::WasteNot),
+                w >= 4,
+                "Normal WasteNot w={w}"
+            );
+            assert_eq!(
+                is_dominated_waste_not(&st, ExpertAction::WasteNot2),
+                w >= 6,
+                "Normal WasteNot2 w={w}"
+            );
+        }
+
+        // Pliant: WasteNot dominated at w >= 4; WasteNot2 non-dominated through w=6, dominated at w >= 7
+        st.condition = CraftCondition::Pliant;
+        for w in 0u8..=10 {
+            st.buffs.waste_not = w;
+            assert_eq!(
+                is_dominated_waste_not(&st, ExpertAction::WasteNot),
+                w >= 4,
+                "Pliant WasteNot w={w}"
+            );
+            assert_eq!(
+                is_dominated_waste_not(&st, ExpertAction::WasteNot2),
+                w >= 7,
+                "Pliant WasteNot2 w={w}"
+            );
+        }
+
+        // Primed (+2 turns): WasteNot dominated at w >= 6; WasteNot2 dominated at w >= 8
+        st.condition = CraftCondition::Primed;
+        for w in 0u8..=10 {
+            st.buffs.waste_not = w;
+            assert_eq!(
+                is_dominated_waste_not(&st, ExpertAction::WasteNot),
+                w >= 6,
+                "Primed WasteNot w={w}"
+            );
+            assert_eq!(
+                is_dominated_waste_not(&st, ExpertAction::WasteNot2),
+                w >= 8,
+                "Primed WasteNot2 w={w}"
+            );
+        }
+
+        // Other actions unaffected
+        st.buffs.waste_not = 10;
+        assert!(!is_dominated_waste_not(&st, ExpertAction::BasicTouch));
+        assert!(!is_dominated_waste_not(&st, ExpertAction::Manipulation));
     }
 }

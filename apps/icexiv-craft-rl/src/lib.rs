@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod actor_v1;
+pub mod azppo;
 pub mod azshard;
 pub mod bench_solvers;
 pub mod curriculum_v1;

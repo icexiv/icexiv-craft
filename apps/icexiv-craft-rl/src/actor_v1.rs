@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! 24-thread KataGo Playout-Cap Self-Play, Reanalyze, and `val_ood_v1` Evaluator (`actor_v1`).
+//! Multi-thread KataGo Playout-Cap Self-Play, Reanalyze, Stage-0 BC Teacher, Stage-1 Masked PPO
+//! Rollout, and `val_ood_v1` Evaluator (`actor_v1`).
 //!
 //! ## Key Architecture
 //! - [`PolicyValueOracle`]: Clean model-agnostic inference trait supporting up to 38 actions and
@@ -28,6 +29,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use craft_rl::solver::{
+    CollectibleGoalMode, ExpertOnlineSolver, ExpertSolverConfig, ShDetConfig, SpeedPreferenceMode,
+    is_dominated_waste_not,
+};
 use craft_rl::{
     FastSearchOutput, ICXV_MAGIC, IcxvModel, IcxvRootContext, ProgressFinishOracle,
     SIM_ACTION_COUNT, StaticFeatureContextV1, UNLIMITED_FINISH_HORIZON,
@@ -36,11 +41,18 @@ use craft_rl::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::azppo::{
+    AZPPO_FLAG_BUSTED, AZPPO_FLAG_COMPLETED, AZPPO_FLAG_FULL_GOAL, AZPPO_FLAG_TRUNCATED,
+    AzPpoHeader, AzPpoRecord, AzPpoWriter,
+};
 use crate::azshard::{
     AZSHARD_FEATURE_DIM, AZSHARD_NUM_ACTIONS, AzShardHeader, AzShardReader, AzShardRecord,
     AzShardWriter,
 };
-use crate::curriculum_v1::{CurriculumTaskV1, MechanicTags, sample_curriculum_v1_task};
+use crate::curriculum_v1::{
+    CurriculumTaskV1, LevelTier, MechanicTags, is_b3_tight_cp_four_ball_standard_hq_task,
+    is_bucket4_hard_expert_task, is_normal_four_ball_top_tier_task, sample_curriculum_v1_task,
+};
 use crate::env::{MAX_EPISODE_STEPS, sample_next_state};
 use crate::features::{
     EXPECTED_STEPS_SCALE, FEATURE_DIM_V5, NUM_ACTIONS, UtilityWeights, action_index,
@@ -66,7 +78,13 @@ const SELF_PLAY_MAX_TOTAL_STEPS: usize = 160;
 
 /// Tree-internal step penalty for broken / finite-horizon-timed-out terminal nodes during
 /// training search (strictly internal to search `q_score`; never alters `.azshard` `steps_rem`).
-const BROKEN_TERMINAL_PENALTY_STEPS: f32 = 64.0;
+/// Placed at the center of the safe anti-suicide / anti-stalling window `(ΔS_max - 1, max_depth) = (30, 40)`.
+const BROKEN_TERMINAL_PENALTY_STEPS: f32 = 32.0;
+
+/// Default anti-stalling search-internal step-cost floor for self-play and Reanalyze.
+/// Applied strictly to tree search `lambda_from_u(u_cond.max(u_search_min))`; feature encoding
+/// `encode_features_128` always preserves the true `u_cond`, and `val-ood-v1` uses `0.0`.
+pub const DEFAULT_U_SEARCH_MIN: f32 = 0.18;
 
 /// Tree-internal completion tiebreaker bonus for pure hard-threshold / TopTier step tasks
 /// (`w_hq == 0 && w_tiers[0] == 0 && w_tiers[1] == 0 && w_tiers[2] > 0`), applied strictly
@@ -74,7 +92,7 @@ const BROKEN_TERMINAL_PENALTY_STEPS: f32 = 64.0;
 /// 100% unbiased.
 const HARD_THRESHOLD_COMP_BONUS: f32 = 0.015;
 
-/// Build a Rayon thread pool for actor / Reanalyze / `val_ood_v1` (supports 24T+ cleanly).
+/// Build a Rayon thread pool for actor / Reanalyze / BC / PPO / `val_ood_v1` (supports 28T+ cleanly).
 pub fn build_actor_thread_pool(num_threads: usize) -> rayon::ThreadPool {
     rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads.clamp(1, 64))
@@ -817,7 +835,7 @@ pub struct ChancePuctConfig {
     pub c_visit: f32,
     pub c_scale: f32,
     /// Tree-internal step penalty applied to broken / finite-horizon-failed terminal nodes
-    /// during training search (`64.0` in self-play/Reanalyze, strictly `0.0` in `val-ood-v1`
+    /// during training search (`32.0` in self-play/Reanalyze, strictly `0.0` in `val-ood-v1`
     /// and `--on-policy-calib`). Never modifies `.azshard` `steps_rem`.
     pub broken_penalty_steps: f32,
     /// Tree-internal completion tiebreaker bonus (`0.015` on hard-step tasks during self-play
@@ -825,6 +843,10 @@ pub struct ChancePuctConfig {
     /// via `comp_sum` in `q_score` (`q_u + comp_bonus * (1 - q_u) * q_comp - lambda * q_steps`)
     /// so `u_sum`, `v_mix`, and `z_mc` remain 100% unbiased.
     pub comp_bonus: f32,
+    /// Search-internal minimum step-cost preference `u_search = u_cond.max(u_search_min)` used
+    /// strictly for tree `lambda_from_u(u_search)` anti-stalling tax (never alters encoded features;
+    /// strictly `0.0` during `val-ood-v1` and `--on-policy-calib`).
+    pub u_search_min: f32,
     /// Remaining advancing-step cap (`None` = unlimited).
     pub horizon_rem: Option<u16>,
 }
@@ -841,9 +863,10 @@ impl Default for ChancePuctConfig {
             root_dirichlet_alpha: 0.35,
             root_dirichlet_eps: 0.25,
             c_visit: 50.0,
-            c_scale: 0.20,
+            c_scale: 0.30,
             broken_penalty_steps: 0.0,
             comp_bonus: 0.0,
+            u_search_min: 0.0,
             horizon_rem: None,
         }
     }
@@ -1318,10 +1341,12 @@ fn is_dominated_search_action(
     // 1. 100%-certain instant-break lethal actions (e.g. 20-dur Groundwork/PreparatoryTouch at dur <= 20)
     // 2. Redundant 0-step FinalAppraisal re-cast while already active
     // 3. Strictly dominated full-durability ImmaculateMend / MasterMend (pure CP burn)
+    // 4. Condition-aware lossless dominated WasteNot / WasteNot2 refreshes
     is_instant_break_action(state, spec, act)
         || (act == ExpertAction::FinalAppraisal && state.buffs.final_appraisal > 0)
         || (matches!(act, ExpertAction::ImmaculateMend | ExpertAction::MasterMend)
             && state.durability >= spec.max_durability)
+        || is_dominated_waste_not(state, act)
 }
 
 #[inline]
@@ -1490,7 +1515,8 @@ fn chance_puct_search_with_arena(
     }
 
     let u_cond = task.step_cost_u.clamp(0.0, 1.0);
-    let lambda = lambda_from_u(u_cond);
+    let u_search = u_cond.max(cfg.u_search_min.clamp(0.0, 1.0));
+    let lambda = lambda_from_u(u_search);
     let goal_q = task.quality_goal();
     let quality_met = root_state.quality >= goal_q;
     let oracle_horizon = cfg
@@ -1994,9 +2020,10 @@ impl StepSearchMachine {
         }
 
         let u_cond = task.step_cost_u.clamp(0.0, 1.0);
+        let u_search = u_cond.max(cfg.u_search_min.clamp(0.0, 1.0));
         self.cfg = *cfg;
         self.select_temp = select_temp;
-        self.lambda = lambda_from_u(u_cond);
+        self.lambda = lambda_from_u(u_search);
         self.legal_mask = legal_mask;
         self.legal_first = legal[0];
         self.root_state = Some(*root_state);
@@ -2522,10 +2549,10 @@ fn dispatch_packed_fast_search_batch(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 24T Playout-Cap Self-Play Actor + Trajectory Storage + Reanalyze
+// Multi-Thread Playout-Cap Self-Play Actor + Trajectory Storage + Reanalyze
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Configuration for 24T KataGo Playout-Cap self-play (`actor-v1`).
+/// Configuration for multi-thread KataGo Playout-Cap self-play (`actor-v1`).
 #[derive(Debug, Clone)]
 pub struct ActorV1Config {
     pub episodes: usize,
@@ -2536,8 +2563,10 @@ pub struct ActorV1Config {
     pub full_sims: u32,
     /// Simulations per step on fast-cap turns (`is_full_search = 0`, default: `48`).
     pub fast_sims: u32,
-    /// Completed-Q transformation scale (default: `0.20`).
+    /// Completed-Q transformation scale (default: `0.30`).
     pub c_scale: f32,
+    /// Search-internal anti-stalling step-cost floor `u_search = u_cond.max(u_search_min)` (default: `0.18`).
+    pub u_search_min: f32,
     /// Sample weight for full-search records (default: `1.0`).
     pub full_sample_weight: f32,
     /// Sample weight for fast-search records (default: `1.0`; policy loss masked via `is_full_search`).
@@ -2547,7 +2576,7 @@ pub struct ActorV1Config {
     /// trajectories is performed in Python `compute_v1_loss` via `broken_policy_weight` on `p_comp`).
     pub busted_sample_weight: f32,
     /// When `true`, runs unbiased on-policy value-calibration rollouts (no Dirichlet noise,
-    /// greedy `select_temp = 0.0`, `broken_penalty_steps = 0.0`, `comp_bonus = 0.0`, `sample_weight = 1.0`).
+    /// greedy `select_temp = 0.0`, `broken_penalty_steps = 0.0`, `comp_bonus = 0.0`, `u_search_min = 0.0`, `sample_weight = 1.0`).
     pub on_policy_calib: bool,
     /// Base seed for deterministic multi-episode self-play.
     pub seed: u64,
@@ -2564,6 +2593,7 @@ impl Default for ActorV1Config {
             full_sims: 384,
             fast_sims: 48,
             c_scale: ChancePuctConfig::default().c_scale,
+            u_search_min: DEFAULT_U_SEARCH_MIN,
             full_sample_weight: 1.0,
             fast_sample_weight: 1.0,
             busted_sample_weight: 1.0,
@@ -2593,9 +2623,14 @@ pub struct SavedTrajectory {
     pub p_full: f32,
     pub q_ratio: f32,
     pub tiers_hit: [f32; 3],
-    /// Episode outcome weight preserved across Reanalyze (`1.0` completed/busted/horizon-timeout, `0.0` artificial step-cap truncated).
+    /// Episode outcome weight preserved across Reanalyze (`1.0` for all episodes including step-cap truncated).
     #[serde(default = "default_one_f32")]
     pub ep_sample_weight: f32,
+    /// True when an unlimited-horizon episode hit the artificial step cap (`adv_steps >= 120 || total_steps >= 160`).
+    /// Reanalyze enforces `sample_weight = 1.0`, `is_full_search = 0` (never imitate stalling loops),
+    /// and `steps_rem = SELF_PLAY_MAX_ADV_STEPS as f32` (`120.0`).
+    #[serde(default)]
+    pub step_cap_truncated: bool,
 }
 
 /// Summary statistics returned by `run_actor_v1_self_play` or `run_reanalyze_*`.
@@ -2716,6 +2751,11 @@ fn play_single_self_play_episode(
             c_scale: cfg.c_scale,
             broken_penalty_steps,
             comp_bonus,
+            u_search_min: if cfg.on_policy_calib {
+                0.0
+            } else {
+                cfg.u_search_min
+            },
             root_prior_temp: if cfg.on_policy_calib {
                 1.0
             } else {
@@ -2728,7 +2768,7 @@ fn play_single_self_play_episode(
         };
         // Mid/endgame greedy execution (`adv_steps >= 12 || dur <= 20 || rem_p <= 5*bp ||
         // quality >= goal_q`) keeps Monte-Carlo `z_mc` targets clean; tighter opening temps
-        // (`<6: 0.75`, `6..12: 0.30`) match smoother `c_scale=0.20` search policies.
+        // (`<6: 0.75`, `6..12: 0.30`) match smoother `c_scale=0.30` search policies.
         let rem_p = spec.max_progress.saturating_sub(state.progress);
         let in_endgame = adv_steps >= 12
             || state.durability <= 20
@@ -2778,9 +2818,10 @@ fn play_single_self_play_episode(
     }
 
     let completed = state.is_completed(spec) && !step_cap_truncated && !horizon_timed_out;
-    let ep_sample_weight = if step_cap_truncated {
-        0.0
-    } else if cfg.on_policy_calib || completed {
+    // sealion T1/T2: step_cap_truncated episodes carry sample_weight = 1.0 (full negative value/steps/aux
+    // feedback against stalling loops), is_full_search = 0 (never imitate dead-loop policy), and
+    // steps_rem = SELF_PLAY_MAX_ADV_STEPS (120.0) to eliminate right-censoring label inversion.
+    let ep_sample_weight = if step_cap_truncated || cfg.on_policy_calib || completed {
         1.0
     } else {
         cfg.busted_sample_weight
@@ -2827,8 +2868,16 @@ fn play_single_self_play_episode(
     let n = step_features.len();
     let mut records = Vec::with_capacity(n);
     for i in 0..n {
-        let is_full = step_is_full[i];
-        let steps_rem = adv_steps.saturating_sub(step_adv_before[i]) as f32;
+        let is_full = if step_cap_truncated {
+            0
+        } else {
+            step_is_full[i]
+        };
+        let steps_rem = if step_cap_truncated {
+            SELF_PLAY_MAX_ADV_STEPS as f32
+        } else {
+            adv_steps.saturating_sub(step_adv_before[i]) as f32
+        };
         records.push(AzShardRecord {
             features: step_features[i],
             policy_target: step_policies[i],
@@ -2840,12 +2889,16 @@ fn play_single_self_play_episode(
             p_full,
             q_ratio,
             tiers_hit,
-            sample_weight: ep_sample_weight
-                * if is_full == 1 {
-                    cfg.full_sample_weight
-                } else {
-                    cfg.fast_sample_weight
-                },
+            sample_weight: if step_cap_truncated {
+                1.0
+            } else {
+                ep_sample_weight
+                    * if is_full == 1 {
+                        cfg.full_sample_weight
+                    } else {
+                        cfg.fast_sample_weight
+                    }
+            },
             is_full_search: is_full,
             pad: [0; 3],
             pad2: 0,
@@ -2857,7 +2910,11 @@ fn play_single_self_play_episode(
         task,
         states: step_states,
         adv_steps_before: step_adv_before,
-        is_full_search: step_is_full,
+        is_full_search: if step_cap_truncated {
+            vec![0u8; n]
+        } else {
+            step_is_full
+        },
         total_adv_steps: adv_steps,
         z_mc,
         p_comp,
@@ -2865,6 +2922,7 @@ fn play_single_self_play_episode(
         q_ratio,
         tiers_hit,
         ep_sample_weight,
+        step_cap_truncated,
     });
 
     EpisodePlayOutput {
@@ -2982,9 +3040,7 @@ impl ActiveSelfPlayEpisode {
         let spec = &self.task.spec;
         let completed =
             self.state.is_completed(spec) && !self.step_cap_truncated && !self.horizon_timed_out;
-        let ep_sample_weight = if self.step_cap_truncated {
-            0.0
-        } else if cfg.on_policy_calib || completed {
+        let ep_sample_weight = if self.step_cap_truncated || cfg.on_policy_calib || completed {
             1.0
         } else {
             cfg.busted_sample_weight
@@ -3031,8 +3087,16 @@ impl ActiveSelfPlayEpisode {
         let n = self.step_features.len();
         let mut records = Vec::with_capacity(n);
         for i in 0..n {
-            let is_full = self.step_is_full[i];
-            let steps_rem = self.adv_steps.saturating_sub(self.step_adv_before[i]) as f32;
+            let is_full = if self.step_cap_truncated {
+                0
+            } else {
+                self.step_is_full[i]
+            };
+            let steps_rem = if self.step_cap_truncated {
+                SELF_PLAY_MAX_ADV_STEPS as f32
+            } else {
+                self.adv_steps.saturating_sub(self.step_adv_before[i]) as f32
+            };
             records.push(AzShardRecord {
                 features: self.step_features[i],
                 policy_target: self.step_policies[i],
@@ -3044,12 +3108,16 @@ impl ActiveSelfPlayEpisode {
                 p_full,
                 q_ratio,
                 tiers_hit,
-                sample_weight: ep_sample_weight
-                    * if is_full == 1 {
-                        cfg.full_sample_weight
-                    } else {
-                        cfg.fast_sample_weight
-                    },
+                sample_weight: if self.step_cap_truncated {
+                    1.0
+                } else {
+                    ep_sample_weight
+                        * if is_full == 1 {
+                            cfg.full_sample_weight
+                        } else {
+                            cfg.fast_sample_weight
+                        }
+                },
                 is_full_search: is_full,
                 pad: [0; 3],
                 pad2: 0,
@@ -3061,7 +3129,11 @@ impl ActiveSelfPlayEpisode {
             task: self.task,
             states: self.step_states,
             adv_steps_before: self.step_adv_before,
-            is_full_search: self.step_is_full,
+            is_full_search: if self.step_cap_truncated {
+                vec![0u8; n]
+            } else {
+                self.step_is_full
+            },
             total_adv_steps: self.adv_steps,
             z_mc,
             p_comp,
@@ -3069,6 +3141,7 @@ impl ActiveSelfPlayEpisode {
             q_ratio,
             tiers_hit,
             ep_sample_weight,
+            step_cap_truncated: self.step_cap_truncated,
         });
 
         EpisodePlayOutput {
@@ -3144,6 +3217,11 @@ impl SelfPlayLockstepSlot {
                     c_scale: cfg.c_scale,
                     broken_penalty_steps: ep.broken_penalty_steps,
                     comp_bonus: ep.comp_bonus,
+                    u_search_min: if cfg.on_policy_calib {
+                        0.0
+                    } else {
+                        cfg.u_search_min
+                    },
                     root_prior_temp: if cfg.on_policy_calib {
                         1.0
                     } else {
@@ -3498,7 +3576,14 @@ impl<'a> ActiveReanalyzeTraj<'a> {
 
     fn record_step(&mut self, out: ChanceSearchOutput, adv_before: usize) {
         self.ep_sims += u64::from(out.simulations);
-        let steps_rem = self.tr.total_adv_steps.saturating_sub(adv_before) as f32;
+        let trunc = self.tr.step_cap_truncated;
+        let steps_rem = if trunc {
+            SELF_PLAY_MAX_ADV_STEPS as f32
+        } else {
+            self.tr.total_adv_steps.saturating_sub(adv_before) as f32
+        };
+        let sample_weight = if trunc { 1.0 } else { self.tr.ep_sample_weight };
+        let is_full_search = if trunc { 0 } else { 1 };
         self.recs.push(AzShardRecord {
             features: out.root_features_128,
             policy_target: out.policy_target,
@@ -3510,8 +3595,8 @@ impl<'a> ActiveReanalyzeTraj<'a> {
             p_full: self.tr.p_full,
             q_ratio: self.tr.q_ratio,
             tiers_hit: self.tr.tiers_hit,
-            sample_weight: self.tr.ep_sample_weight,
-            is_full_search: 1,
+            sample_weight,
+            is_full_search,
             pad: [0; 3],
             pad2: 0,
         });
@@ -3540,6 +3625,7 @@ impl<'a> ReanalyzeLockstepSlot<'a> {
         supported_mask: &[bool; NUM_ACTIONS],
         reanalyze_sims: u32,
         c_scale: f32,
+        u_search_min: f32,
         seed: u64,
         completed_out: &mut Vec<(usize, Vec<AzShardRecord>, u64)>,
     ) -> bool {
@@ -3567,6 +3653,7 @@ impl<'a> ReanalyzeLockstepSlot<'a> {
                     c_scale,
                     broken_penalty_steps: BROKEN_TERMINAL_PENALTY_STEPS,
                     comp_bonus: cur.comp_bonus,
+                    u_search_min,
                     root_dirichlet_alpha: 0.0,
                     root_dirichlet_eps: 0.0,
                     horizon_rem,
@@ -3605,6 +3692,7 @@ fn run_reanalyze_lockstep_icxv(
     trajs: &[SavedTrajectory],
     reanalyze_sims: u32,
     c_scale: f32,
+    u_search_min: f32,
     num_threads: usize,
     seed: u64,
     batch_size: usize,
@@ -3631,6 +3719,7 @@ fn run_reanalyze_lockstep_icxv(
                         supported_mask,
                         reanalyze_sims,
                         c_scale,
+                        u_search_min,
                         seed,
                         &mut local_out,
                     );
@@ -3706,6 +3795,7 @@ fn run_reanalyze_lockstep_icxv(
                                     supported_mask,
                                     reanalyze_sims,
                                     c_scale,
+                                    u_search_min,
                                     seed,
                                     &mut local_out,
                                 );
@@ -3748,7 +3838,8 @@ pub fn run_reanalyze_trajectories_with_c_scale(
     )
 }
 
-/// Reanalyze saved state trajectories with explicit Completed-Q `c_scale` and lockstep `batch_size`.
+/// Reanalyze saved state trajectories with explicit Completed-Q `c_scale` and lockstep `batch_size`
+/// (using [`DEFAULT_U_SEARCH_MIN`]).
 #[allow(clippy::too_many_arguments)]
 pub fn run_reanalyze_trajectories_with_options(
     oracle: &dyn PolicyValueOracle,
@@ -3756,6 +3847,32 @@ pub fn run_reanalyze_trajectories_with_options(
     out_shard: &Path,
     reanalyze_sims: u32,
     c_scale: f32,
+    num_threads: usize,
+    seed: u64,
+    batch_size: usize,
+) -> Result<(AzShardHeader, ActorRunSummary), String> {
+    run_reanalyze_trajectories_with_u_search_min(
+        oracle,
+        in_traj_jsonl,
+        out_shard,
+        reanalyze_sims,
+        c_scale,
+        DEFAULT_U_SEARCH_MIN,
+        num_threads,
+        seed,
+        batch_size,
+    )
+}
+
+/// Reanalyze saved state trajectories with explicit Completed-Q `c_scale`, `u_search_min`, and `batch_size`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_reanalyze_trajectories_with_u_search_min(
+    oracle: &dyn PolicyValueOracle,
+    in_traj_jsonl: &Path,
+    out_shard: &Path,
+    reanalyze_sims: u32,
+    c_scale: f32,
+    u_search_min: f32,
     num_threads: usize,
     seed: u64,
     batch_size: usize,
@@ -3798,6 +3915,7 @@ pub fn run_reanalyze_trajectories_with_options(
             &trajs,
             reanalyze_sims,
             c_scale,
+            u_search_min,
             num_threads,
             seed,
             batch_size,
@@ -3837,6 +3955,7 @@ pub fn run_reanalyze_trajectories_with_options(
                             c_scale,
                             broken_penalty_steps: BROKEN_TERMINAL_PENALTY_STEPS,
                             comp_bonus,
+                            u_search_min,
                             root_dirichlet_alpha: 0.0,
                             root_dirichlet_eps: 0.0,
                             horizon_rem,
@@ -3856,7 +3975,12 @@ pub fn run_reanalyze_trajectories_with_options(
                             continue;
                         };
                         ep_sims += u64::from(out.simulations);
-                        let steps_rem = tr.total_adv_steps.saturating_sub(adv_before) as f32;
+                        let trunc = tr.step_cap_truncated;
+                        let steps_rem = if trunc {
+                            SELF_PLAY_MAX_ADV_STEPS as f32
+                        } else {
+                            tr.total_adv_steps.saturating_sub(adv_before) as f32
+                        };
                         ep_recs.push(AzShardRecord {
                             features: out.root_features_128,
                             policy_target: out.policy_target,
@@ -3868,8 +3992,8 @@ pub fn run_reanalyze_trajectories_with_options(
                             p_full: tr.p_full,
                             q_ratio: tr.q_ratio,
                             tiers_hit: tr.tiers_hit,
-                            sample_weight: tr.ep_sample_weight,
-                            is_full_search: 1,
+                            sample_weight: if trunc { 1.0 } else { tr.ep_sample_weight },
+                            is_full_search: if trunc { 0 } else { 1 },
                             pad: [0; 3],
                             pad2: 0,
                         });
@@ -4518,6 +4642,1073 @@ pub fn run_val_ood_v1_eval_with_options(
     };
     let wall_secs = t0.elapsed().as_secs_f64();
     aggregate_val_ood_report(&outcomes, wall_secs)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Stage 0: Zero-Leakage Safe BC Teacher Collector (`bc-teacher-v1`)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Configuration for Stage 0 zero-leakage safe BC teacher collection (`bc-teacher-v1`).
+/// Uses strictly the built-in weight-free [`ExpertOnlineSolver::heuristic`] +
+/// [`ProgressFinishOracle`] — NEVER loads `craft-rl-v1.bin` or any external model weights.
+#[derive(Debug, Clone)]
+pub struct BcTeacherConfig {
+    pub episodes: usize,
+    pub num_threads: usize,
+    pub seed: u64,
+    /// Per-step budget in milliseconds (used when `sims` is `None`; default `6`).
+    pub budget_ms: u64,
+    /// Optional deterministic simulation cap per step for `HeuristicMcts` (default `Some(192)`).
+    pub sims: Option<u32>,
+    /// Hard episode step cap (default `85`).
+    pub max_steps: usize,
+}
+
+impl Default for BcTeacherConfig {
+    fn default() -> Self {
+        Self {
+            episodes: 256,
+            num_threads: 28,
+            seed: 0xBC7E_2026_0001,
+            budget_ms: 6,
+            sims: Some(192),
+            max_steps: MAX_EPISODE_STEPS,
+        }
+    }
+}
+
+fn run_single_bc_teacher_episode(ep_idx: usize, cfg: &BcTeacherConfig) -> EpisodePlayOutput {
+    let ep_seed = episode_seed(cfg.seed, ep_idx);
+    let mut rng = FastRng::new(ep_seed);
+    let task = sample_curriculum_v1_task(&mut rng);
+    let spec = &task.spec;
+    let u_cond = task.step_cost_u.clamp(0.0, 1.0);
+    let feat_ctx = StaticFeatureContextV1::new(
+        spec,
+        task.quality_tiers,
+        task.utility_weights,
+        u_cond,
+        task.horizon_limit.is_some(),
+    );
+    let mut finish_oracle = ProgressFinishOracle::new_for_training();
+    let solver_cfg = ExpertSolverConfig {
+        budget_ms: cfg.budget_ms.max(1),
+        num_threads: 1,
+        top_k: ACT_DIM,
+        seed: ep_seed ^ 0x51A7_1234_ABCD_EF01,
+        speed_preference: SpeedPreferenceMode::Manual(u_cond),
+        max_steps_limit: task.horizon_limit,
+        collectible_goal_mode: CollectibleGoalMode::MultiTier,
+        enable_tree_reuse: false,
+        enable_adaptive_time: false,
+        ..ExpertSolverConfig::default()
+    };
+    let mut solver = ExpertOnlineSolver::heuristic(solver_cfg).with_sh_det_config(ShDetConfig {
+        max_sims: cfg.sims,
+        ..ShDetConfig::default()
+    });
+
+    let mut state = ExpertState::initial(spec);
+    let all_supported = [true; NUM_ACTIONS];
+    let mut step_features = Vec::with_capacity(36);
+    let mut step_policies = Vec::with_capacity(36);
+    let mut step_legal_masks = Vec::with_capacity(36);
+    let mut step_v_mix = Vec::with_capacity(36);
+    let mut step_adv_before = Vec::with_capacity(36);
+    let mut adv_steps = 0usize;
+    let mut total_steps = 0usize;
+    let mut sims_total = 0u64;
+    let mut horizon_timed_out = false;
+    let mut step_cap_truncated = false;
+    let goal_q = task.quality_goal();
+
+    while !state.is_terminal(spec) {
+        if let Some(h_lim) = task.horizon_limit
+            && adv_steps >= usize::from(h_lim)
+        {
+            horizon_timed_out = true;
+            break;
+        }
+        if total_steps >= cfg.max_steps || adv_steps >= SELF_PLAY_MAX_ADV_STEPS {
+            step_cap_truncated = true;
+            break;
+        }
+        let (legal, legal_len, _legal_bool, legal_mask) =
+            legal_actions_and_mask(&state, spec, &all_supported);
+        if legal_len == 0 {
+            break;
+        }
+
+        let horizon_rem = task
+            .horizon_limit
+            .map(|h| h.saturating_sub(adv_steps as u16));
+        let oracle_horizon = horizon_rem
+            .map(|h| h.min(u16::from(UNLIMITED_FINISH_HORIZON)) as u8)
+            .unwrap_or(UNLIMITED_FINISH_HORIZON);
+        let quality_met = state.quality >= goal_q;
+
+        // Always query fast per-thread ProgressFinishOracle (zero heap, <1us/step) so Stage-0 BC
+        // never steps into an unfinishable durability/CP/horizon trap when a guaranteed safe move exists.
+        let (_, _, safe_mask, has_safe) =
+            finish_oracle.safe_action_mask_stack(&state, spec, oracle_horizon);
+
+        let mut policy = [0.0f32; ACT_DIM];
+        let mut chosen_opt: Option<ExpertAction> = None;
+        let mut v_mix_step = 0.5f32;
+
+        // Fast exact finish path: once quality goal is already met, execute guaranteed min-step finish.
+        if quality_met
+            && let Some(seq) =
+                finish_oracle.find_min_step_finish_sequence(&state, spec, oracle_horizon)
+            && let Some(&fin_act) = seq.first()
+        {
+            let ai = action_index(fin_act);
+            if ((legal_mask >> ai) & 1) != 0 {
+                chosen_opt = Some(fin_act);
+                policy[ai] = 1.0;
+                v_mix_step = 1.0;
+            }
+        }
+
+        let mut solve_out_opt = None;
+        if chosen_opt.is_none() {
+            let step_seed = rng.next_u64();
+            solver.set_seed(step_seed);
+            let solve_out = solver.solve(&state, spec);
+            sims_total += solve_out.simulations;
+            v_mix_step = solve_out.win_prob.clamp(0.0, 1.0);
+
+            // When ProgressFinishOracle proves safe finishable actions exist (`has_safe`), NEVER
+            // downgrade to an unsafe recommendation — prefer safe recommendations first, else
+            // fall through to the deterministic safe-mask finish fallback below.
+            let valid_recs: Vec<_> = solve_out
+                .recommendations
+                .iter()
+                .filter(|r| {
+                    let ai = action_index(r.action);
+                    if ((legal_mask >> ai) & 1) == 0 {
+                        return false;
+                    }
+                    if is_dominated_search_action(&state, spec, r.action) {
+                        return false;
+                    }
+                    if has_safe && !safe_mask[ai] {
+                        return false;
+                    }
+                    true
+                })
+                .collect();
+
+            if !valid_recs.is_empty() {
+                chosen_opt = Some(valid_recs[0].action);
+                if solve_out.in_deterministic_kill_zone {
+                    let top_idx = action_index(valid_recs[0].action);
+                    if valid_recs.len() == 1 {
+                        policy[top_idx] = 1.0;
+                    } else {
+                        policy[top_idx] = 0.92;
+                        let rest_w = 0.08 / (valid_recs.len() - 1) as f32;
+                        for r in &valid_recs[1..] {
+                            policy[action_index(r.action)] += rest_w;
+                        }
+                    }
+                } else {
+                    let mut sum_w = 0.0f32;
+                    for r in &valid_recs {
+                        let w = (r.visits.max(1) as f32).powf(1.15);
+                        policy[action_index(r.action)] += w;
+                        sum_w += w;
+                    }
+                    if sum_w > 0.0 {
+                        for p in &mut policy {
+                            *p /= sum_w;
+                        }
+                    } else {
+                        policy[action_index(valid_recs[0].action)] = 1.0;
+                    }
+                }
+            } else if has_safe {
+                // Guaranteed safe fallback: follow min-step deterministic finish action if available,
+                // otherwise pick highest-progress safe non-dominated action.
+                if let Some(seq) =
+                    finish_oracle.find_min_step_finish_sequence(&state, spec, oracle_horizon)
+                    && let Some(&fin_act) = seq.first()
+                {
+                    let ai = action_index(fin_act);
+                    if ((legal_mask >> ai) & 1) != 0 && safe_mask[ai] {
+                        chosen_opt = Some(fin_act);
+                        policy[ai] = 1.0;
+                    }
+                }
+                if chosen_opt.is_none() {
+                    let mut best_act = None;
+                    let mut best_score = i64::MIN;
+                    for &act in &legal[..legal_len] {
+                        let ai = action_index(act);
+                        if !safe_mask[ai] {
+                            continue;
+                        }
+                        let p_gain = i64::from(ExpertSim::progress_gain(&state, spec, act));
+                        let dom_pen = if is_dominated_search_action(&state, spec, act) {
+                            -100_000
+                        } else {
+                            0
+                        };
+                        let sc = p_gain + dom_pen;
+                        if sc > best_score {
+                            best_score = sc;
+                            best_act = Some(act);
+                        }
+                    }
+                    if let Some(act) = best_act {
+                        chosen_opt = Some(act);
+                        policy[action_index(act)] = 1.0;
+                    }
+                }
+            }
+            solve_out_opt = Some(solve_out);
+        }
+
+        let chosen = chosen_opt.unwrap_or_else(|| {
+            let fallback = solve_out_opt
+                .as_ref()
+                .and_then(|so| so.recommendations.first().map(|r| r.action))
+                .filter(|&a| ((legal_mask >> action_index(a)) & 1) != 0)
+                .unwrap_or(legal[0]);
+            policy = [0.0f32; ACT_DIM];
+            policy[action_index(fallback)] = 1.0;
+            fallback
+        });
+
+        let feat128 = feat_ctx.encode_state(&state, horizon_rem);
+        step_features.push(feat128);
+        step_policies.push(policy);
+        step_legal_masks.push(legal_mask);
+        step_v_mix.push(v_mix_step);
+        step_adv_before.push(adv_steps);
+
+        if chosen.advances_step() {
+            adv_steps += 1;
+        }
+        total_steps += 1;
+
+        let Some(next_st) = sample_next_state(&state, spec, chosen, &mut rng) else {
+            break;
+        };
+        state = next_st;
+    }
+
+    let completed = state.is_completed(spec) && !step_cap_truncated && !horizon_timed_out;
+    let z_mc = if completed {
+        task.terminal_utility(&state)
+    } else {
+        0.0
+    };
+    let full_goal = completed && task.reached_full_goal(&state);
+    let p_comp = if completed { 1.0 } else { 0.0 };
+    let p_full = if full_goal { 1.0 } else { 0.0 };
+    let q_ratio = if completed {
+        if spec.max_quality == 0 {
+            1.0
+        } else {
+            (state.quality as f32 / spec.max_quality as f32).clamp(0.0, 1.0)
+        }
+    } else {
+        0.0
+    };
+    let tiers_hit = if completed {
+        [
+            if state.quality >= task.quality_tiers[0] {
+                1.0
+            } else {
+                0.0
+            },
+            if state.quality >= task.quality_tiers[1] {
+                1.0
+            } else {
+                0.0
+            },
+            if state.quality >= task.quality_tiers[2] {
+                1.0
+            } else {
+                0.0
+            },
+        ]
+    } else {
+        [0.0; 3]
+    };
+
+    let n = step_features.len();
+    let mut records = Vec::with_capacity(n);
+    for i in 0..n {
+        let is_full = if step_cap_truncated { 0 } else { 1 };
+        let steps_rem = if step_cap_truncated {
+            SELF_PLAY_MAX_ADV_STEPS as f32
+        } else {
+            adv_steps.saturating_sub(step_adv_before[i]) as f32
+        };
+        records.push(AzShardRecord {
+            features: step_features[i],
+            policy_target: step_policies[i],
+            legal_mask: step_legal_masks[i],
+            z_mc,
+            v_mix: step_v_mix[i],
+            steps_rem,
+            p_comp,
+            p_full,
+            q_ratio,
+            tiers_hit,
+            sample_weight: 1.0,
+            is_full_search: is_full,
+            pad: [0; 3],
+            pad2: 0,
+        });
+    }
+
+    EpisodePlayOutput {
+        records,
+        trajectory: None,
+        sims_total,
+        completed,
+        full_goal,
+        utility: z_mc,
+        steps: total_steps,
+    }
+}
+
+/// Run Stage 0 zero-leakage safe BC teacher collection over `curriculum_v1` using strictly the
+/// built-in weight-free [`ExpertOnlineSolver::heuristic`] + [`ProgressFinishOracle`].
+pub fn run_bc_teacher_v1(
+    cfg: &BcTeacherConfig,
+    out_shard: &Path,
+) -> Result<(AzShardHeader, ActorRunSummary), String> {
+    let t0 = Instant::now();
+    let pool = build_actor_thread_pool(cfg.num_threads);
+    let outputs: Vec<EpisodePlayOutput> = pool.install(|| {
+        (0..cfg.episodes)
+            .into_par_iter()
+            .map(|ep_idx| run_single_bc_teacher_episode(ep_idx, cfg))
+            .collect()
+    });
+
+    let mut writer = AzShardWriter::create(out_shard)
+        .map_err(|e| format!("failed to create bc shard {}: {e}", out_shard.display()))?;
+    let mut full_records = 0u64;
+    let mut fast_records = 0u64;
+    let mut total_sims = 0u64;
+    let mut comp_cnt = 0usize;
+    let mut full_cnt = 0usize;
+    let mut util_sum = 0.0f64;
+    let mut steps_sum = 0usize;
+
+    for ep in &outputs {
+        total_sims += ep.sims_total;
+        if ep.completed {
+            comp_cnt += 1;
+        }
+        if ep.full_goal {
+            full_cnt += 1;
+        }
+        util_sum += f64::from(ep.utility);
+        steps_sum += ep.steps;
+        for rec in &ep.records {
+            writer.write_record(rec).map_err(|e| e.to_string())?;
+            if rec.is_full_search == 1 {
+                full_records += 1;
+            } else {
+                fast_records += 1;
+            }
+        }
+    }
+
+    let hdr = writer.finish().map_err(|e| e.to_string())?;
+    let wall_secs = t0.elapsed().as_secs_f64();
+    let shard_bytes = std::fs::metadata(out_shard).map(|m| m.len()).unwrap_or(0);
+    let n_eps = cfg.episodes.max(1) as f64;
+    let summary = ActorRunSummary {
+        episodes: cfg.episodes,
+        records_written: hdr.num_records,
+        full_search_records: full_records,
+        fast_search_records: fast_records,
+        total_sims,
+        wall_secs,
+        sims_per_sec: if wall_secs > 0.0 {
+            total_sims as f64 / wall_secs
+        } else {
+            0.0
+        },
+        records_per_sec: if wall_secs > 0.0 {
+            hdr.num_records as f64 / wall_secs
+        } else {
+            0.0
+        },
+        completion_rate: (comp_cnt as f64 / n_eps) as f32,
+        full_goal_rate: (full_cnt as f64 / n_eps) as f32,
+        mean_utility: (util_sum / n_eps) as f32,
+        mean_steps: (steps_sum as f64 / n_eps) as f32,
+        shard_bytes,
+    };
+    Ok((hdr, summary))
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Stage 1: High-Throughput Masked PPO Rollout Collector (`ppo-rollout-v1`)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Configuration for Stage 1 high-throughput 28T `B=8` lockstep Masked PPO rollout collection.
+#[derive(Debug, Clone)]
+pub struct PpoRolloutConfig {
+    pub episodes: usize,
+    pub num_threads: usize,
+    pub batch_size: usize,
+    pub seed: u64,
+    /// Sampling softmax temperature (`> 0.0`, default `1.0`).
+    pub temp: f32,
+    /// Annealed dense quality-ratio shaping coefficient (`shaping_alpha * q_ratio^3`, default `0.0`).
+    pub shaping_alpha: f32,
+    /// Explicit negative terminal reward on durability-0 bust (default `-0.18`).
+    pub bust_penalty: f32,
+    /// Explicit negative terminal reward on step-cap / horizon truncation (default `-0.18`).
+    pub trunc_penalty: f32,
+    /// GAE smoothing factor (`lambda`, default `0.95`, undiscounted `gamma = 1.0`).
+    pub gae_lambda: f32,
+    /// Hard-threshold completion floor in PPO advantage shaping (default `0.02`; never affects `z_mc`).
+    pub completion_floor: f32,
+}
+
+impl Default for PpoRolloutConfig {
+    fn default() -> Self {
+        Self {
+            episodes: 4096,
+            num_threads: 28,
+            batch_size: MAX_LOCKSTEP_BATCH,
+            seed: 0x0990_2026_0001,
+            temp: 1.0,
+            shaping_alpha: 0.0,
+            bust_penalty: -0.18,
+            trunc_penalty: -0.18,
+            gae_lambda: 0.95,
+            completion_floor: 0.02,
+        }
+    }
+}
+
+/// Summary statistics returned by [`run_ppo_rollout_v1`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PpoRolloutSummary {
+    pub episodes: usize,
+    pub records_written: u64,
+    pub wall_secs: f64,
+    pub episodes_per_sec: f64,
+    pub records_per_sec: f64,
+    pub completion_rate: f32,
+    pub full_goal_rate: f32,
+    pub mean_utility: f32,
+    pub mean_steps: f32,
+    pub breaks: usize,
+    pub timeouts: usize,
+    pub file_bytes: u64,
+}
+
+#[inline]
+fn classify_ppo_bucket_id(task: &CurriculumTaskV1) -> u8 {
+    match task.level_tier {
+        LevelTier::Lv50To64 => 1,
+        LevelTier::Lv65To79 | LevelTier::Lv80To90 => 2,
+        LevelTier::Ext80Lv110 => 8,
+        LevelTier::Lv91To100 => {
+            if is_bucket4_hard_expert_task(task) {
+                4
+            } else if is_normal_four_ball_top_tier_task(task) {
+                7
+            } else if is_b3_tight_cp_four_ball_standard_hq_task(task) {
+                3
+            } else if task.mechanics.ssh_charges > 0 || task.mechanics.material_miracle_charges > 0
+            {
+                6
+            } else if task.spec.max_durability <= 45 {
+                5
+            } else {
+                3
+            }
+        }
+    }
+}
+
+#[inline]
+fn ppo_filtered_legal_mask(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    supported_mask: &[bool; NUM_ACTIONS],
+) -> u64 {
+    let (legal, legal_len, _bool_mask, raw_mask) =
+        legal_actions_and_mask(state, spec, supported_mask);
+    if legal_len == 0 {
+        return 0;
+    }
+    let mut filtered = 0u64;
+    for &act in &legal[..legal_len] {
+        if !is_dominated_search_action(state, spec, act) {
+            filtered |= 1u64 << action_index(act);
+        }
+    }
+    if filtered != 0 { filtered } else { raw_mask }
+}
+
+/// Sample one action from masked policy logits at temperature `temp`, returning
+/// `(action_idx, old_logp)` where `old_logp = log pi_old(action_idx | s)` strictly over `legal_mask`.
+#[inline]
+fn sample_masked_ppo_action(
+    policy_logits: &[f32; ACT_DIM],
+    legal_mask: u64,
+    temp: f32,
+    rng: &mut FastRng,
+) -> (usize, f32) {
+    let eff_temp = if temp.is_finite() && temp > 1e-3 {
+        temp
+    } else {
+        1.0
+    };
+    let inv_t = 1.0 / eff_temp;
+
+    let mut max_l = f32::NEG_INFINITY;
+    let mut first_legal = 0usize;
+    let mut found_any = false;
+    let mut best_idx = 0usize;
+    for (i, &l) in policy_logits.iter().enumerate() {
+        if ((legal_mask >> i) & 1) == 0 {
+            continue;
+        }
+        if !found_any {
+            first_legal = i;
+            best_idx = i;
+            found_any = true;
+        }
+        let s = if l.is_finite() { l * inv_t } else { -1e9 };
+        if s > max_l {
+            max_l = s;
+            best_idx = i;
+        }
+    }
+    if !found_any {
+        return (0, 0.0);
+    }
+
+    let mut probs = [0.0f32; ACT_DIM];
+    let mut sum_exp = 0.0f64;
+    for (i, &l) in policy_logits.iter().enumerate() {
+        if ((legal_mask >> i) & 1) == 0 {
+            continue;
+        }
+        let s = if l.is_finite() { l * inv_t } else { -1e9 };
+        let e = f64::from(s - max_l).exp();
+        probs[i] = e as f32;
+        sum_exp += e;
+    }
+
+    if !(sum_exp > 0.0 && sum_exp.is_finite()) {
+        return (first_legal, 0.0);
+    }
+    let log_z = f64::from(max_l) + sum_exp.ln();
+
+    // Greedy argmax when temp <= 1e-3; categorical sampling otherwise
+    let chosen = if !temp.is_finite() || temp <= 1e-3 {
+        best_idx
+    } else {
+        let mut draw = rng.next_f32() as f64 * sum_exp;
+        let mut sel = first_legal;
+        for (i, &w) in probs.iter().enumerate() {
+            if ((legal_mask >> i) & 1) == 0 {
+                continue;
+            }
+            draw -= f64::from(w);
+            if draw <= 0.0 {
+                sel = i;
+                break;
+            }
+            sel = i;
+        }
+        sel
+    };
+
+    let chosen_scaled = if policy_logits[chosen].is_finite() {
+        f64::from(policy_logits[chosen] * inv_t)
+    } else {
+        -1e9
+    };
+    let old_logp = (chosen_scaled - log_z).min(0.0) as f32;
+    (chosen, old_logp)
+}
+
+struct PpoEpisodeOutput {
+    episode_id: usize,
+    records: Vec<AzPpoRecord>,
+    completed: bool,
+    full_goal: bool,
+    busted: bool,
+    truncated: bool,
+    utility: f32,
+    steps: usize,
+}
+
+struct ActivePpoEpisode {
+    ep_idx: usize,
+    rng: FastRng,
+    task: CurriculumTaskV1,
+    feat_ctx: StaticFeatureContextV1,
+    root_ctx: Option<IcxvRootContext>,
+    state: ExpertState,
+    pending_features: [f32; FEAT_DIM],
+    pending_legal_mask: u64,
+    step_features: Vec<[f32; FEAT_DIM]>,
+    step_legal_masks: Vec<u64>,
+    step_actions: Vec<u32>,
+    step_old_logp: Vec<f32>,
+    step_old_values: Vec<f32>,
+    step_adv_deltas: Vec<f32>,
+    step_adv_before: Vec<usize>,
+    adv_steps: usize,
+    total_steps: usize,
+    horizon_timed_out: bool,
+    step_cap_truncated: bool,
+}
+
+impl ActivePpoEpisode {
+    fn new(ep_idx: usize, model: Option<&IcxvModel>, seed: u64) -> Self {
+        let ep_seed = episode_seed(seed, ep_idx);
+        let mut rng = FastRng::new(ep_seed);
+        let task = sample_curriculum_v1_task(&mut rng);
+        let feat_ctx = StaticFeatureContextV1::new(
+            &task.spec,
+            task.quality_tiers,
+            task.utility_weights,
+            task.step_cost_u.clamp(0.0, 1.0),
+            task.horizon_limit.is_some(),
+        );
+        let root_ctx = model.map(|m| m.prepare_root_from_features(feat_ctx.root_template()));
+        let state = ExpertState::initial(&task.spec);
+        Self {
+            ep_idx,
+            rng,
+            task,
+            feat_ctx,
+            root_ctx,
+            state,
+            pending_features: [0.0; FEAT_DIM],
+            pending_legal_mask: 0,
+            step_features: Vec::with_capacity(36),
+            step_legal_masks: Vec::with_capacity(36),
+            step_actions: Vec::with_capacity(36),
+            step_old_logp: Vec::with_capacity(36),
+            step_old_values: Vec::with_capacity(36),
+            step_adv_deltas: Vec::with_capacity(36),
+            step_adv_before: Vec::with_capacity(36),
+            adv_steps: 0,
+            total_steps: 0,
+            horizon_timed_out: false,
+            step_cap_truncated: false,
+        }
+    }
+
+    /// Prepare the next step's features & legal mask. Returns `false` if episode terminated.
+    fn prepare_next_step(&mut self, supported_mask: &[bool; NUM_ACTIONS]) -> bool {
+        let spec = &self.task.spec;
+        if self.state.is_terminal(spec) {
+            return false;
+        }
+        if let Some(h_lim) = self.task.horizon_limit
+            && self.adv_steps >= usize::from(h_lim)
+        {
+            self.horizon_timed_out = true;
+            return false;
+        }
+        if self.adv_steps >= SELF_PLAY_MAX_ADV_STEPS
+            || self.total_steps >= SELF_PLAY_MAX_TOTAL_STEPS
+        {
+            self.step_cap_truncated = true;
+            return false;
+        }
+        let legal_mask = ppo_filtered_legal_mask(&self.state, spec, supported_mask);
+        if legal_mask == 0 {
+            return false;
+        }
+        let horizon_rem = self
+            .task
+            .horizon_limit
+            .map(|h| h.saturating_sub(self.adv_steps as u16));
+        self.pending_features = self.feat_ctx.encode_state(&self.state, horizon_rem);
+        self.pending_legal_mask = legal_mask;
+        true
+    }
+
+    /// Consume batched NN forward output, sample action, and step environment.
+    fn apply_eval(&mut self, policy_logits: &[f32; ACT_DIM], u_mean: f32, temp: f32) -> bool {
+        let (act_idx, old_logp) =
+            sample_masked_ppo_action(policy_logits, self.pending_legal_mask, temp, &mut self.rng);
+        let act = ExpertAction::ALL[act_idx];
+        let adv_delta = if act.advances_step() { 1.0f32 } else { 0.0f32 };
+
+        self.step_features.push(self.pending_features);
+        self.step_legal_masks.push(self.pending_legal_mask);
+        self.step_actions.push(act_idx as u32);
+        self.step_old_logp.push(old_logp);
+        self.step_old_values.push(u_mean.clamp(0.0, 1.0));
+        self.step_adv_deltas.push(adv_delta);
+        self.step_adv_before.push(self.adv_steps);
+
+        if act.advances_step() {
+            self.adv_steps += 1;
+        }
+        self.total_steps += 1;
+
+        let Some(next_st) = sample_next_state(&self.state, &self.task.spec, act, &mut self.rng)
+        else {
+            return false;
+        };
+        self.state = next_st;
+        true
+    }
+
+    fn finalize(self, cfg: &PpoRolloutConfig) -> PpoEpisodeOutput {
+        let spec = &self.task.spec;
+        let truncated = self.step_cap_truncated || self.horizon_timed_out;
+        let completed = self.state.is_completed(spec) && !truncated;
+        let busted = !completed && !truncated;
+        let z_mc = if completed {
+            self.task.terminal_utility(&self.state)
+        } else {
+            0.0
+        };
+        let full_goal = completed && self.task.reached_full_goal(&self.state);
+        let p_comp = if completed { 1.0 } else { 0.0 };
+        let p_full = if full_goal { 1.0 } else { 0.0 };
+        let q_ratio = if completed {
+            if spec.max_quality == 0 {
+                1.0
+            } else {
+                (self.state.quality as f32 / spec.max_quality as f32).clamp(0.0, 1.0)
+            }
+        } else {
+            0.0
+        };
+        let tiers_hit = if completed {
+            [
+                if self.state.quality >= self.task.quality_tiers[0] {
+                    1.0
+                } else {
+                    0.0
+                },
+                if self.state.quality >= self.task.quality_tiers[1] {
+                    1.0
+                } else {
+                    0.0
+                },
+                if self.state.quality >= self.task.quality_tiers[2] {
+                    1.0
+                } else {
+                    0.0
+                },
+            ]
+        } else {
+            [0.0; 3]
+        };
+        let aux_targets = [
+            p_comp,
+            p_full,
+            q_ratio,
+            tiers_hit[0],
+            tiers_hit[1],
+            tiers_hit[2],
+        ];
+        let mut flags = 0u32;
+        if busted {
+            flags |= AZPPO_FLAG_BUSTED;
+        }
+        if truncated {
+            flags |= AZPPO_FLAG_TRUNCATED;
+        }
+        if completed {
+            flags |= AZPPO_FLAG_COMPLETED;
+        }
+        if full_goal {
+            flags |= AZPPO_FLAG_FULL_GOAL;
+        }
+        let bucket_id = classify_ppo_bucket_id(&self.task);
+
+        let n = self.step_features.len();
+        let mut records = Vec::with_capacity(n);
+        if n > 0 {
+            let lambda_u = lambda_from_u(self.task.step_cost_u.clamp(0.0, 1.0));
+            let mut rewards = vec![0.0f32; n];
+            for (r, &delta) in rewards.iter_mut().zip(self.step_adv_deltas.iter()) {
+                *r = -lambda_u * delta;
+            }
+            let terminal_r = if busted {
+                cfg.bust_penalty
+            } else if truncated {
+                cfg.trunc_penalty
+            } else {
+                let safe_u = if self.task.is_hard_step_quality() {
+                    cfg.completion_floor + (1.0 - cfg.completion_floor) * z_mc
+                } else {
+                    z_mc
+                };
+                let shaping = if cfg.shaping_alpha > 0.0 {
+                    cfg.shaping_alpha * q_ratio * q_ratio * q_ratio
+                } else {
+                    0.0
+                };
+                safe_u + shaping
+            };
+            rewards[n - 1] += terminal_r;
+
+            let mut advantages = vec![0.0f32; n];
+            let mut gae = 0.0f32;
+            let gae_lam = cfg.gae_lambda.clamp(0.0, 1.0);
+            for t in (0..n).rev() {
+                let v_next = if t + 1 < n {
+                    self.step_old_values[t + 1]
+                } else {
+                    0.0
+                };
+                let delta = rewards[t] + v_next - self.step_old_values[t];
+                gae = delta + gae_lam * gae;
+                advantages[t] = gae;
+            }
+
+            for (t, &adv) in advantages.iter().enumerate() {
+                let steps_rem = if self.step_cap_truncated {
+                    SELF_PLAY_MAX_ADV_STEPS as f32
+                } else {
+                    self.adv_steps.saturating_sub(self.step_adv_before[t]) as f32
+                };
+                records.push(AzPpoRecord {
+                    features: self.step_features[t],
+                    legal_mask: self.step_legal_masks[t],
+                    action_idx: self.step_actions[t],
+                    flags,
+                    old_logp: self.step_old_logp[t],
+                    old_value: self.step_old_values[t],
+                    advantage: adv,
+                    z_mc,
+                    steps_rem,
+                    sample_weight: 1.0,
+                    aux_targets,
+                    episode_id: self.ep_idx as u32,
+                    step_idx: t.min(u16::MAX as usize) as u16,
+                    bucket_id,
+                    reserved: [0u8; 25],
+                });
+            }
+        }
+
+        PpoEpisodeOutput {
+            episode_id: self.ep_idx,
+            records,
+            completed,
+            full_goal,
+            busted,
+            truncated,
+            utility: z_mc,
+            steps: self.total_steps,
+        }
+    }
+}
+
+fn run_ppo_rollout_lockstep_icxv(
+    model: &IcxvModel,
+    supported_mask: &[bool; NUM_ACTIONS],
+    cfg: &PpoRolloutConfig,
+    pool: &rayon::ThreadPool,
+) -> Vec<PpoEpisodeOutput> {
+    let bsz = cfg.batch_size.clamp(1, MAX_LOCKSTEP_BATCH);
+    let num_workers = cfg.num_threads.clamp(1, 64).min(cfg.episodes.max(1));
+    let next_ep = AtomicUsize::new(0);
+
+    let mut per_worker: Vec<Vec<PpoEpisodeOutput>> = pool.install(|| {
+        (0..num_workers)
+            .into_par_iter()
+            .map(|_| {
+                let mut slots: Vec<Option<ActivePpoEpisode>> = (0..bsz).map(|_| None).collect();
+                let mut local_out: Vec<PpoEpisodeOutput> = Vec::new();
+                let mut eval_out = [FastSearchOutput {
+                    policy_logits: [f32::NEG_INFINITY; SIM_ACTION_COUNT],
+                    u_mean: 0.0,
+                    steps_mean: 0.0,
+                    p_comp: 0.0,
+                    p_full: 0.0,
+                }; MAX_LOCKSTEP_BATCH];
+
+                let refill = |slot: &mut Option<ActivePpoEpisode>,
+                              out: &mut Vec<PpoEpisodeOutput>|
+                 -> bool {
+                    loop {
+                        if let Some(ep) = slot.as_mut() {
+                            if ep.prepare_next_step(supported_mask) {
+                                return true;
+                            }
+                            let done = slot.take().expect("active ppo ep");
+                            out.push(done.finalize(cfg));
+                        }
+                        let ep_idx = next_ep.fetch_add(1, Ordering::Relaxed);
+                        if ep_idx >= cfg.episodes {
+                            return false;
+                        }
+                        *slot = Some(ActivePpoEpisode::new(ep_idx, Some(model), cfg.seed));
+                    }
+                };
+
+                for slot in &mut slots {
+                    refill(slot, &mut local_out);
+                }
+
+                loop {
+                    let mut ready_ids = [0usize; MAX_LOCKSTEP_BATCH];
+                    let mut ready_len = 0usize;
+                    for (sid, slot) in slots.iter().enumerate() {
+                        if slot.is_some() {
+                            ready_ids[ready_len] = sid;
+                            ready_len += 1;
+                        }
+                    }
+                    if ready_len == 0 {
+                        break;
+                    }
+                    {
+                        let first = slots[ready_ids[0]].as_ref().unwrap();
+                        let mut rcs: [&IcxvRootContext; MAX_LOCKSTEP_BATCH] =
+                            [first.root_ctx.as_ref().unwrap(); MAX_LOCKSTEP_BATCH];
+                        let mut fts: [&[f32]; MAX_LOCKSTEP_BATCH] =
+                            [&first.pending_features; MAX_LOCKSTEP_BATCH];
+                        let mut lms = [0u64; MAX_LOCKSTEP_BATCH];
+                        for k in 0..ready_len {
+                            let ep = slots[ready_ids[k]].as_ref().unwrap();
+                            rcs[k] = ep.root_ctx.as_ref().unwrap();
+                            fts[k] = &ep.pending_features;
+                            lms[k] = ep.pending_legal_mask;
+                        }
+                        dispatch_packed_fast_search_batch(
+                            model,
+                            &rcs[..ready_len],
+                            &fts[..ready_len],
+                            &lms[..ready_len],
+                            &mut eval_out,
+                        );
+                    }
+                    for k in 0..ready_len {
+                        let sid = ready_ids[k];
+                        let stepped = slots[sid].as_mut().unwrap().apply_eval(
+                            &eval_out[k].policy_logits,
+                            eval_out[k].u_mean,
+                            cfg.temp,
+                        );
+                        if !stepped {
+                            let done = slots[sid].take().expect("active ppo ep");
+                            local_out.push(done.finalize(cfg));
+                        }
+                        refill(&mut slots[sid], &mut local_out);
+                    }
+                }
+                local_out
+            })
+            .collect()
+    });
+
+    let mut all = Vec::with_capacity(cfg.episodes);
+    for mut chunk in per_worker.drain(..) {
+        all.append(&mut chunk);
+    }
+    all.sort_by_key(|ep| ep.episode_id);
+    all
+}
+
+/// Run Stage 1 high-throughput Masked PPO rollouts over 0-leakage `curriculum_v1`, streaming
+/// exact 608-byte `AZP1` records into `out_ppo`.
+pub fn run_ppo_rollout_v1(
+    oracle: &dyn PolicyValueOracle,
+    cfg: &PpoRolloutConfig,
+    out_ppo: &Path,
+) -> Result<(AzPpoHeader, PpoRolloutSummary), String> {
+    let t0 = Instant::now();
+    let pool = build_actor_thread_pool(cfg.num_threads);
+    let supported_mask = oracle.supported_action_mask();
+
+    let outputs: Vec<PpoEpisodeOutput> = if let Some(model) = oracle.icxv_model() {
+        run_ppo_rollout_lockstep_icxv(model, &supported_mask, cfg, &pool)
+    } else {
+        pool.install(|| {
+            (0..cfg.episodes)
+                .into_par_iter()
+                .map(|ep_idx| {
+                    let mut ep = ActivePpoEpisode::new(ep_idx, None, cfg.seed);
+                    while ep.prepare_next_step(&supported_mask) {
+                        let out = oracle.evaluate_features(&ep.pending_features);
+                        if !ep.apply_eval(&out.policy_logits, out.u_raw, cfg.temp) {
+                            break;
+                        }
+                    }
+                    ep.finalize(cfg)
+                })
+                .collect()
+        })
+    };
+
+    let mut writer = AzPpoWriter::create(out_ppo)
+        .map_err(|e| format!("failed to create azppo {}: {e}", out_ppo.display()))?;
+    let mut comp_cnt = 0usize;
+    let mut full_cnt = 0usize;
+    let mut breaks = 0usize;
+    let mut timeouts = 0usize;
+    let mut util_sum = 0.0f64;
+    let mut steps_sum = 0usize;
+
+    for ep in &outputs {
+        if ep.completed {
+            comp_cnt += 1;
+        }
+        if ep.full_goal {
+            full_cnt += 1;
+        }
+        if ep.busted {
+            breaks += 1;
+        }
+        if ep.truncated {
+            timeouts += 1;
+        }
+        util_sum += f64::from(ep.utility);
+        steps_sum += ep.steps;
+        for rec in &ep.records {
+            writer.write_record(rec).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let hdr = writer.finish().map_err(|e| e.to_string())?;
+    let wall_secs = t0.elapsed().as_secs_f64();
+    let file_bytes = std::fs::metadata(out_ppo).map(|m| m.len()).unwrap_or(0);
+    let n_eps = cfg.episodes.max(1) as f64;
+    let summary = PpoRolloutSummary {
+        episodes: cfg.episodes,
+        records_written: hdr.record_count,
+        wall_secs,
+        episodes_per_sec: if wall_secs > 0.0 {
+            cfg.episodes as f64 / wall_secs
+        } else {
+            0.0
+        },
+        records_per_sec: if wall_secs > 0.0 {
+            hdr.record_count as f64 / wall_secs
+        } else {
+            0.0
+        },
+        completion_rate: (comp_cnt as f64 / n_eps) as f32,
+        full_goal_rate: (full_cnt as f64 / n_eps) as f32,
+        mean_utility: (util_sum / n_eps) as f32,
+        mean_steps: (steps_sum as f64 / n_eps) as f32,
+        breaks,
+        timeouts,
+        file_bytes,
+    };
+    Ok((hdr, summary))
 }
 
 #[cfg(test)]
@@ -5198,11 +6389,13 @@ mod tests {
 
     #[test]
     fn m42_c_scale_full_dur_mend_pruning_completion_floor_and_low_margin_mask() {
-        // 1. Default c_scale is aligned to 0.20 and default anti-suicide shaping is 0.0 (unbiased)
+        // 1. Default c_scale is aligned to 0.30 and default anti-suicide shaping is 0.0 (unbiased)
         let def_cfg = ChancePuctConfig::default();
-        assert!((def_cfg.c_scale - 0.20).abs() < 1e-6);
+        assert!((def_cfg.c_scale - 0.30).abs() < 1e-6);
         assert_eq!(def_cfg.broken_penalty_steps, 0.0);
         assert_eq!(def_cfg.comp_bonus, 0.0);
+        assert_eq!(def_cfg.u_search_min, 0.0);
+        assert!((ActorV1Config::default().u_search_min - 0.18).abs() < 1e-6);
 
         // 2. Full-durability ImmaculateMend / MasterMend MUST be pruned in sims>0 search even if
         //    an oracle puts huge prior logits on ImmaculateMend/MasterMend.
@@ -5704,6 +6897,369 @@ mod tests {
                 o1.u_raw_abs_err_sum,
                 o8.u_raw_abs_err_sum
             );
+        }
+    }
+
+    fn make_synthetic_icxv_oracle(use_film: bool, scalar_value: bool) -> IcxvPolicyValueOracle {
+        use craft_rl::{
+            BackboneId, BlockParams, FilmParams, HeadKind, HeadTransform, ICXV_ABI_VERSION_V1,
+            ICXV_DEFAULT_FEATURE_MASK_HI, ICXV_DEFAULT_FEATURE_MASK_LO, ICXV_FEATURE_DIM_V1,
+            ICXV_FLAG_HAS_FILM, ICXV_FLAG_HAS_HEAD_ACT, ICXV_HEADER_SIZE, IcxvCheckpoint,
+            IcxvHeader, IcxvWeights, LayerNormParams, LinearParams, WeightDtype,
+            canonical_action_table_v1, canonical_feature_schema_v1, canonical_film_spec_v1,
+            canonical_head_spec_v1,
+        };
+
+        let make_lin = |in_d: usize, out_d: usize, seed: u64| -> LinearParams {
+            let mut s = seed;
+            let mut next = || {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (((s >> 33) as f32) / (u32::MAX as f32) - 0.5) * 0.08
+            };
+            LinearParams {
+                out_dim: out_d,
+                in_dim: in_d,
+                weight: (0..in_d * out_d).map(|_| next()).collect(),
+                bias: (0..out_d).map(|_| next() * 0.1).collect(),
+            }
+        };
+        let make_ln = |h: usize| LayerNormParams {
+            gamma: vec![1.0; h],
+            beta: vec![0.0; h],
+        };
+
+        let d = ICXV_FEATURE_DIM_V1;
+        let h = 128usize;
+        let num_blocks = 2usize;
+        let action_table = canonical_action_table_v1();
+        let mut head_spec = canonical_head_spec_v1();
+        if scalar_value {
+            let mut off = 0u16;
+            for entry in &mut head_spec.entries {
+                entry.offset = off;
+                if matches!(entry.head_kind, HeadKind::URaw | HeadKind::ESteps) {
+                    entry.dim = 1;
+                    entry.transform = HeadTransform::Sigmoid;
+                    if entry.head_kind == HeadKind::URaw {
+                        entry.range_min = 0.0;
+                        entry.range_max = 1.0;
+                    }
+                }
+                off += entry.dim;
+            }
+        }
+        let num_actions = action_table.len();
+        let num_value_logits: usize = head_spec.entries.iter().map(|e| usize::from(e.dim)).sum();
+        let (flags, film_spec, film_weights) = if use_film {
+            let fs = canonical_film_spec_v1(num_blocks as u16);
+            let film_out = (fs.apply_mask.count_ones() as usize) * 2 * h;
+            let fw = FilmParams {
+                fc1: make_lin(usize::from(fs.cond_dim), usize::from(fs.film_hidden), 702),
+                fc2: make_lin(usize::from(fs.film_hidden), film_out, 703),
+            };
+            (
+                ICXV_FLAG_HAS_FILM | ICXV_FLAG_HAS_HEAD_ACT,
+                Some(fs),
+                Some(fw),
+            )
+        } else {
+            (ICXV_FLAG_HAS_HEAD_ACT, None, None)
+        };
+
+        let ckpt = IcxvCheckpoint {
+            header: IcxvHeader {
+                abi_version: ICXV_ABI_VERSION_V1,
+                header_size: ICXV_HEADER_SIZE as u16,
+                tlv_count: 0,
+                flags,
+                weight_dtype: WeightDtype::Fp16,
+                backbone_id: BackboneId::PreLnSilu,
+                reserved0: 0,
+                feature_dim: d as u16,
+                hidden_dim: h as u16,
+                ff_dim: h as u16,
+                num_blocks: num_blocks as u16,
+                num_actions: num_actions as u16,
+                num_value_logits: num_value_logits as u16,
+                reserved1: 0,
+                feature_mask_lo: ICXV_DEFAULT_FEATURE_MASK_LO,
+                feature_mask_hi: ICXV_DEFAULT_FEATURE_MASK_HI,
+                tensor_offset: 0,
+                tensor_bytes: 0,
+            },
+            action_table,
+            feature_schema: canonical_feature_schema_v1(),
+            head_spec,
+            film_spec,
+            metadata_json: None,
+            weights: IcxvWeights {
+                stem: make_lin(d, h, 701),
+                film: film_weights,
+                blocks: (0..num_blocks)
+                    .map(|i| BlockParams::PreLnSilu {
+                        ln: make_ln(h),
+                        fc1: make_lin(h, h, 800 + i as u64 * 10),
+                        fc2: make_lin(h, h, 805 + i as u64 * 10),
+                    })
+                    .collect(),
+                head_ln: make_ln(h),
+                policy: make_lin(h, num_actions, 901),
+                value: make_lin(h, num_value_logits, 902),
+            },
+            fnv1a_64: 0,
+            sha256: [0u8; 32],
+        };
+        let bytes = ckpt.to_bytes().expect("serialize synthetic FP16 ICXV");
+        IcxvPolicyValueOracle::from_bytes(&bytes).expect("load ICXV oracle")
+    }
+
+    #[test]
+    fn sealion_p0_p1_anti_suicide_delta_s25_u1_waste_not_u_search_min_and_step_cap_truncation() {
+        // 1. T3: BROKEN_TERMINAL_PENALTY_STEPS = 32.0 prevents early suicide at ΔS = 25, u = 1.0
+        assert!((BROKEN_TERMINAL_PENALTY_STEPS - 32.0).abs() < 1e-6);
+        let lam_u1 = lambda_from_u(1.0);
+        // Safe completion in 27 steps (q_u=0, q_comp=1) vs intentional 2-step bust (ΔS = 25, +32 penalty)
+        let safe_hard = tree_q_score(0.0, 1.0, 27.0, HARD_THRESHOLD_COMP_BONUS, lam_u1);
+        let bust_hard = tree_q_score(
+            0.0,
+            0.0,
+            2.0 + BROKEN_TERMINAL_PENALTY_STEPS,
+            HARD_THRESHOLD_COMP_BONUS,
+            lam_u1,
+        );
+        assert!(
+            safe_hard > bust_hard,
+            "HardThreshold ΔS=25 u=1.0: safe ({safe_hard}) must beat bust ({bust_hard})"
+        );
+        let safe_std = tree_q_score(0.01, 1.0, 27.0, 0.0, lam_u1);
+        let bust_std = tree_q_score(0.0, 0.0, 2.0 + BROKEN_TERMINAL_PENALTY_STEPS, 0.0, lam_u1);
+        assert!(
+            safe_std > bust_std,
+            "StandardHq ΔS=25 u=1.0: safe ({safe_std}) must beat bust ({bust_std})"
+        );
+        // Upper bound check: penalty (32.0) < max_depth (40) prevents stalling to depth cap from beating bust
+        assert!(BROKEN_TERMINAL_PENALTY_STEPS < ChancePuctConfig::default().max_depth as f32);
+
+        // 2. T6: WasteNot / WasteNot2 condition-aware lossless pruning inside actor_v1
+        let task = make_unit_task(10_000, 30_000, 60, 300, None, false, 0);
+        let mut st = ExpertState::initial(&task.spec);
+        st.step = 3;
+        st.durability = 50;
+        st.condition = CraftCondition::Normal;
+        st.buffs.waste_not = 4;
+        assert!(is_dominated_search_action(
+            &st,
+            &task.spec,
+            ExpertAction::WasteNot
+        ));
+        assert!(!is_dominated_search_action(
+            &st,
+            &task.spec,
+            ExpertAction::WasteNot2
+        ));
+        st.buffs.waste_not = 6;
+        assert!(is_dominated_search_action(
+            &st,
+            &task.spec,
+            ExpertAction::WasteNot2
+        ));
+        st.condition = CraftCondition::Pliant;
+        assert!(!is_dominated_search_action(
+            &st,
+            &task.spec,
+            ExpertAction::WasteNot2
+        ));
+        st.buffs.waste_not = 7;
+        assert!(is_dominated_search_action(
+            &st,
+            &task.spec,
+            ExpertAction::WasteNot2
+        ));
+        st.condition = CraftCondition::Primed;
+        st.buffs.waste_not = 5;
+        assert!(!is_dominated_search_action(
+            &st,
+            &task.spec,
+            ExpertAction::WasteNot
+        ));
+        st.buffs.waste_not = 6;
+        assert!(is_dominated_search_action(
+            &st,
+            &task.spec,
+            ExpertAction::WasteNot
+        ));
+        st.buffs.waste_not = 7;
+        assert!(!is_dominated_search_action(
+            &st,
+            &task.spec,
+            ExpertAction::WasteNot2
+        ));
+        st.buffs.waste_not = 8;
+        assert!(is_dominated_search_action(
+            &st,
+            &task.spec,
+            ExpertAction::WasteNot2
+        ));
+
+        // 3. u_search_min preserves true u_cond in encoded features while raising search lambda
+        let mut task_u0 = make_unit_task(10_000, 30_000, 60, 300, None, false, 0);
+        task_u0.step_cost_u = 0.0;
+        let init_u0 = ExpertState::initial(&task_u0.spec);
+        let oracle = UniformV1ColdStartOracle;
+        let cfg_floor = ChancePuctConfig {
+            sims: 8,
+            u_search_min: DEFAULT_U_SEARCH_MIN,
+            root_dirichlet_alpha: 0.0,
+            root_dirichlet_eps: 0.0,
+            ..ChancePuctConfig::default()
+        };
+        let cfg_no_floor = ChancePuctConfig {
+            u_search_min: 0.0,
+            ..cfg_floor
+        };
+        let out_floor =
+            chance_puct_search_v1(&init_u0, &task_u0, &oracle, &cfg_floor, 0.0, 123).unwrap();
+        let out_no_floor =
+            chance_puct_search_v1(&init_u0, &task_u0, &oracle, &cfg_no_floor, 0.0, 123).unwrap();
+        assert_eq!(
+            out_floor.root_features_128, out_no_floor.root_features_128,
+            "u_search_min must NEVER alter encoded 128d features"
+        );
+
+        // 4. T1/T2: Reanalyze (both scalar B=1 and lockstep B=8) on step_cap_truncated trajectories
+        //    MUST write sample_weight=1.0, is_full_search=0, and steps_rem=120.0!
+        let tmp = tempdir().expect("tempdir");
+        let traj_path = tmp.path().join("trunc.aztraj");
+        let out_b1 = tmp.path().join("rean_b1.azshard");
+        let out_b8 = tmp.path().join("rean_b8.azshard");
+
+        let tr_task = make_unit_task(10_000, 30_000, 60, 300, None, false, 0);
+        let tr_st = ExpertState::initial(&tr_task.spec);
+        let traj = SavedTrajectory {
+            episode_id: 0,
+            task: tr_task,
+            states: vec![tr_st, tr_st],
+            adv_steps_before: vec![0, 119],
+            is_full_search: vec![1, 1],
+            total_adv_steps: 120,
+            z_mc: 0.0,
+            p_comp: 0.0,
+            p_full: 0.0,
+            q_ratio: 0.0,
+            tiers_hit: [0.0; 3],
+            ep_sample_weight: 0.0, // even if legacy value was 0.0, trunc forces 1.0!
+            step_cap_truncated: true,
+        };
+        std::fs::write(
+            &traj_path,
+            format!("{}\n", serde_json::to_string(&traj).unwrap()),
+        )
+        .expect("write traj");
+
+        let icxv_oracle = make_synthetic_icxv_oracle(true, false);
+
+        run_reanalyze_trajectories_with_options(
+            &icxv_oracle,
+            &traj_path,
+            &out_b1,
+            8,
+            0.30,
+            1,
+            99,
+            1,
+        )
+        .expect("scalar reanalyze");
+        run_reanalyze_trajectories_with_options(
+            &icxv_oracle,
+            &traj_path,
+            &out_b8,
+            8,
+            0.30,
+            1,
+            99,
+            8,
+        )
+        .expect("lockstep reanalyze");
+        for path in [&out_b1, &out_b8] {
+            let (_, recs) = read_shard_file(path).expect("read shard");
+            assert_eq!(recs.len(), 2);
+            for rec in &recs {
+                assert_eq!(rec.sample_weight, 1.0);
+                assert_eq!(rec.is_full_search, 0);
+                assert_eq!(rec.steps_rem, SELF_PLAY_MAX_ADV_STEPS as f32);
+                assert_eq!(rec.z_mc, 0.0);
+                rec.validate().expect("valid record");
+            }
+        }
+    }
+
+    #[test]
+    fn bc_teacher_v1_zero_leakage_produces_valid_shard() {
+        let tmp = tempdir().expect("tempdir");
+        let out = tmp.path().join("stage0_bc.azshard");
+        let cfg = BcTeacherConfig {
+            episodes: 8,
+            num_threads: 2,
+            seed: 20260401,
+            budget_ms: 5,
+            sims: Some(48),
+            max_steps: 85,
+        };
+        let (hdr, summary) = run_bc_teacher_v1(&cfg, &out).expect("bc teacher run");
+        assert_eq!(summary.episodes, 8);
+        assert!(hdr.num_records > 20);
+        let (rhdr, recs) = read_shard_file(&out).expect("read bc shard");
+        assert_eq!(rhdr, hdr);
+        assert_eq!(recs.len() as u64, hdr.num_records);
+        for rec in &recs {
+            rec.validate().expect("valid bc record");
+            assert_eq!(rec.sample_weight, 1.0);
+        }
+    }
+
+    #[test]
+    fn ppo_rollout_v1_lockstep_b8_gae_unbiased_zmc_and_azp1_roundtrip() {
+        use crate::azppo::read_ppo_file;
+        let tmp = tempdir().expect("tempdir");
+        let out_a = tmp.path().join("ppo_model_a.azppo");
+        let out_b = tmp.path().join("ppo_model_b.azppo");
+
+        // Test both Model A (no FiLM + scalar value head, 8 logits) and Model B (FiLM + HL-Gauss, 38 logits)
+        for (use_film, scalar_value, out_path) in [(false, true, &out_a), (true, false, &out_b)] {
+            let oracle = make_synthetic_icxv_oracle(use_film, scalar_value);
+            let cfg = PpoRolloutConfig {
+                episodes: 16,
+                num_threads: 2,
+                batch_size: 8,
+                seed: 20260501,
+                temp: 1.0,
+                shaping_alpha: 0.15,
+                bust_penalty: -0.18,
+                trunc_penalty: -0.18,
+                gae_lambda: 0.95,
+                completion_floor: 0.02,
+            };
+            let (hdr, summary) = run_ppo_rollout_v1(&oracle, &cfg, out_path).expect("ppo rollout");
+            assert_eq!(summary.episodes, 16);
+            assert!(hdr.record_count > 32);
+            let (rhdr, recs) = read_ppo_file(out_path).expect("read azppo");
+            assert_eq!(rhdr, hdr);
+            assert_eq!(recs.len() as u64, hdr.record_count);
+            for rec in &recs {
+                rec.validate().expect("valid azppo record");
+                assert_eq!(rec.sample_weight, 1.0);
+                // Strictly unbiased z_mc: busted or truncated MUST have z_mc == 0.0
+                if (rec.flags & (AZPPO_FLAG_BUSTED | AZPPO_FLAG_TRUNCATED)) != 0 {
+                    assert_eq!(rec.z_mc, 0.0);
+                }
+                if (rec.flags & AZPPO_FLAG_COMPLETED) != 0 {
+                    assert_eq!(rec.aux_targets[0], 1.0);
+                } else {
+                    assert_eq!(rec.aux_targets[0], 0.0);
+                }
+            }
         }
     }
 }

@@ -5,10 +5,12 @@ use std::path::PathBuf;
 
 use craft_session::recipe_db::RecipeDatabase;
 use icexiv_craft_rl::actor_v1::{
-    ActorV1Config, ActorV1Oracle, ChancePuctConfig, run_actor_v1_self_play,
-    run_reanalyze_trajectories_with_options, run_refresh_shard_values_only,
+    ActorV1Config, ActorV1Oracle, BcTeacherConfig, ChancePuctConfig, PpoRolloutConfig,
+    run_actor_v1_self_play, run_bc_teacher_v1, run_ppo_rollout_v1,
+    run_reanalyze_trajectories_with_u_search_min, run_refresh_shard_values_only,
     run_val_ood_v1_eval_with_options,
 };
+use icexiv_craft_rl::azppo::read_ppo_file;
 use icexiv_craft_rl::azshard::read_shard_file;
 use icexiv_craft_rl::bench_solvers::run_bench_solvers;
 use icexiv_craft_rl::eval::run_dual_env_eval;
@@ -83,19 +85,21 @@ fn print_usage() {
     offline recipe snapshot (default: crates/craft-session/data/recipes.icexiv.gz).
 
   icexiv-craft-rl actor-v1 [options]
-    Run 24T KataGo Playout-Cap self-play or Reanalyze over the 0-leakage 2.0-8.0+ curriculum,
-    streaming 720-byte 128d/38a records into .azshard format.
+    Run multi-thread KataGo Playout-Cap self-play or Reanalyze over the 0-leakage 2.0-8.0+
+    curriculum, streaming 720-byte 128d/38a records into .azshard format.
     --weights <FILE>        ICXV abi=1 (FP32/FP16) or EXPV v5 checkpoint (auto-detected by magic)
     --cold-start            Use uniform 38-action prior with M2 128d features_v1 (default if --weights omitted)
     --hidden <H>            Legacy EXPV fallback hidden width (default: 192)
     --blocks <B>            Legacy EXPV fallback ResBlocks (default: 3)
     --episodes <N>          Self-play episodes to generate (default: 64)
-    --threads <N>           Rayon worker threads, 1..=64 (default: 24)
+    --threads <N>           Rayon worker threads, 1..=64 (default: 28)
+    --batch-size <B>        Cross-episode ICXV lockstep micro-batch size, 1..=8 (default: 8)
     --full-prob <P>         Playout-Cap full-search probability (default: 0.25)
     --full-sims <N>         Full-search simulation budget (default: 384)
     --fast-sims <N>         Fast-search simulation budget (default: 48)
-    --c-scale <F>           Completed-Q transformation scale (default: 0.20)
-    --on-policy-calib       On-policy value-calibration mode (80% sims=0 / 20% sims=16, no noise, unbiased weights)
+    --c-scale <F>           Completed-Q transformation scale (default: 0.30)
+    --u-search-min <F>      Search-internal anti-stalling u floor (default: 0.18; 0.0 for --on-policy-calib)
+    --on-policy-calib       On-policy value-calibration mode (50% sims=64 / 50% sims=16, no noise, unbiased weights)
     --seed <S>              Deterministic base RNG seed (default: 189597875798017)
     --out-shard <FILE>      Output .azshard file path (default: artifacts/actor_v1/selfplay.azshard)
     --save-traj <FILE>      Optional .aztraj/.jsonl trajectory log for downstream full-search Reanalyze
@@ -106,6 +110,35 @@ fn print_usage() {
                             never overwrites policy_target or is_full_search)
     --verify                Read back and validate every 720B record in --out-shard
 
+  icexiv-craft-rl bc-teacher-v1 [options]
+    Stage 0 zero-leakage safe BC teacher collector using strictly the built-in weight-free
+    ExpertOnlineSolver::HeuristicMcts + ProgressFinishOracle over curriculum_v1 (.azshard).
+    --out <FILE>            Output .azshard file path (default: artifacts/bc_teacher/stage0_bc.azshard)
+    --episodes <N>          Teacher episodes to collect (default: 256)
+    --seed <S>              Deterministic base RNG seed (default: 207249622859777)
+    --threads <N>           Rayon worker threads, 1..=64 (default: 28)
+    --sims <N>              Deterministic HeuristicMcts simulation cap per step (default: 192)
+    --budget-ms <MS>        Per-step wall budget in ms when --sims is omitted (default: 6)
+    --max-steps <N>         Episode step cap (default: 85)
+    --verify                Read back and validate every 720B record in --out
+
+  icexiv-craft-rl ppo-rollout-v1 [options]
+    Stage 1 high-throughput 28T B=8 lockstep 0-sim Masked PPO rollout collector over
+    0-leakage curriculum_v1, streaming 608-byte AZP1 records into .azppo format.
+    --model <FILE>          ICXV abi=1 (FP32/FP16) or EXPV v5 checkpoint (alias: --weights)
+    --cold-start            Use uniform 38-action prior (testing only)
+    --out <FILE>            Output .azppo file path (default: artifacts/ppo_v1/rollout.azppo)
+    --episodes <N>          PPO rollout episodes to generate (default: 4096)
+    --seed <S>              Deterministic base RNG seed (default: 10514451726337)
+    --threads <N>           Rayon worker threads, 1..=64 (default: 28)
+    --batch-size <B>        Cross-episode ICXV lockstep micro-batch size, 1..=8 (default: 8)
+    --temp <F>              Masked softmax sampling temperature (default: 1.0)
+    --shaping-alpha <F>     Annealed dense quality shaping coefficient alpha*q_ratio^3 (default: 0.0)
+    --bust-penalty <F>      Terminal reward penalty on durability-0 bust (default: -0.18)
+    --trunc-penalty <F>     Terminal reward penalty on step-cap/horizon truncation (default: -0.18)
+    --gae-lambda <F>        GAE lambda (default: 0.95)
+    --verify                Read back and validate every 608B AZP1 record in --out
+
   icexiv-craft-rl val-ood-v1 [options]
     Evaluate an ICXV abi=1 / EXPV v5 checkpoint (or --cold-start uniform oracle) across the
     frozen 480-episode 8-bucket unseen OOD validation suite (0 overlap with 56-recipe benchmark & curriculum_v1).
@@ -114,8 +147,9 @@ fn print_usage() {
     --hidden <H>            Legacy EXPV fallback hidden width (default: 192)
     --blocks <B>            Legacy EXPV fallback ResBlocks (default: 3)
     --sims <N>              Chance-Node search sims per step, 0 for Pure Oracle (default: 48)
-    --c-scale <F>           Completed-Q transformation scale (default: 0.20)
-    --threads <N>           Rayon worker threads, 1..=64 (default: 24)
+    --c-scale <F>           Completed-Q transformation scale (default: 0.30)
+    --threads <N>           Rayon worker threads, 1..=64 (default: 28)
+    --batch-size <B>        Cross-episode ICXV lockstep micro-batch size, 1..=8 (default: 8)
     --seed <S>              RNG seed (default: 20261227)
     --out-json <FILE>       Optional JSON report output path
 "
@@ -447,6 +481,7 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
     let mut full_prob_set = false;
     let mut full_sims_set = false;
     let mut fast_sims_set = false;
+    let mut u_search_min_set = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -506,6 +541,12 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--u-search-min" => {
+                cfg.u_search_min = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?;
+                u_search_min_set = true;
+            }
             "--on-policy-calib" => cfg.on_policy_calib = true,
             "--seed" => {
                 cfg.seed = next_val(args, &mut i, key)?
@@ -549,18 +590,22 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
 
     if cfg.on_policy_calib {
         if !full_prob_set {
-            cfg.full_search_prob = 0.20;
+            cfg.full_search_prob = 0.50;
         }
         if !full_sims_set {
-            cfg.full_sims = 16;
+            cfg.full_sims = 64;
         }
         if !fast_sims_set {
-            cfg.fast_sims = 0;
+            cfg.fast_sims = 16;
+        }
+        if !u_search_min_set {
+            cfg.u_search_min = 0.0;
         }
     }
 
     cfg.num_threads = cfg.num_threads.clamp(1, 64);
     cfg.batch_size = cfg.batch_size.clamp(1, 8);
+    cfg.u_search_min = cfg.u_search_min.clamp(0.0, 1.0);
     let (oracle, oracle_desc) = ActorV1Oracle::load(
         weights_path.as_deref(),
         cold_start,
@@ -569,17 +614,18 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
         cfg.seed,
     )?;
     println!(
-        "actor-v1 oracle: {oracle_desc} | batch_size={}",
-        cfg.batch_size
+        "actor-v1 oracle: {oracle_desc} | batch_size={} | c_scale={:.3} | u_search_min={:.2}",
+        cfg.batch_size, cfg.c_scale, cfg.u_search_min
     );
 
     let (hdr, summary) = if let Some(tp) = reanalyze_traj.as_deref() {
-        run_reanalyze_trajectories_with_options(
+        run_reanalyze_trajectories_with_u_search_min(
             &oracle,
             tp,
             &out_shard,
             reanalyze_sims,
             cfg.c_scale,
+            cfg.u_search_min,
             cfg.num_threads,
             cfg.seed,
             cfg.batch_size,
@@ -712,6 +758,239 @@ fn run_val_ood_v1_cmd(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_bc_teacher_v1_cmd(args: &[String]) -> Result<(), String> {
+    let mut cfg = BcTeacherConfig::default();
+    let mut out_shard = PathBuf::from("artifacts/bc_teacher/stage0_bc.azshard");
+    let mut budget_ms_set = false;
+    let mut sims_set = false;
+    let mut verify = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--out" | "--out-shard" => out_shard = PathBuf::from(next_val(args, &mut i, key)?),
+            "--episodes" => {
+                cfg.episodes = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--seed" => {
+                cfg.seed = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--threads" => {
+                cfg.num_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--sims" => {
+                let v: u32 = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?;
+                cfg.sims = Some(v.max(1));
+                sims_set = true;
+            }
+            "--budget-ms" => {
+                cfg.budget_ms = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?;
+                budget_ms_set = true;
+            }
+            "--max-steps" => {
+                cfg.max_steps = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--verify" => verify = true,
+            other => return Err(format!("unknown bc-teacher-v1 argument: {other}")),
+        }
+        i += 1;
+    }
+
+    if budget_ms_set && !sims_set {
+        cfg.sims = None;
+    }
+    cfg.num_threads = cfg.num_threads.clamp(1, 64);
+    cfg.budget_ms = cfg.budget_ms.max(1);
+    cfg.max_steps = cfg.max_steps.clamp(16, 160);
+
+    let mode_desc = match cfg.sims {
+        Some(s) => format!("sims={s}"),
+        None => format!("budget_ms={}", cfg.budget_ms),
+    };
+    println!(
+        "bc-teacher-v1: weight-free ExpertOnlineSolver::HeuristicMcts + ProgressFinishOracle | episodes={} | threads={} | {mode_desc} | max_steps={}",
+        cfg.episodes, cfg.num_threads, cfg.max_steps
+    );
+    let (hdr, summary) = run_bc_teacher_v1(&cfg, &out_shard)?;
+    println!(
+        "bc-teacher-v1 done -> {} ({} bytes, {} records: full={}, fast={}) | eps={} | sims={} | elapsed_s={:.2} | {:.0} sims/s | {:.1} rec/s | comp={:.2}% full={:.2}% util={:.4} steps={:.2}",
+        out_shard.display(),
+        summary.shard_bytes,
+        hdr.num_records,
+        summary.full_search_records,
+        summary.fast_search_records,
+        summary.episodes,
+        summary.total_sims,
+        summary.wall_secs,
+        summary.sims_per_sec,
+        summary.records_per_sec,
+        summary.completion_rate * 100.0,
+        summary.full_goal_rate * 100.0,
+        summary.mean_utility,
+        summary.mean_steps,
+    );
+
+    if verify {
+        let (rhdr, rrecs) =
+            read_shard_file(&out_shard).map_err(|e| format!("bc shard read-back failed: {e}"))?;
+        if rhdr != hdr || rrecs.len() as u64 != hdr.num_records {
+            return Err("bc shard header/count verification mismatch".to_string());
+        }
+        for (idx, rec) in rrecs.iter().enumerate() {
+            rec.validate()
+                .map_err(|e| format!("bc record {idx} validation failed: {e}"))?;
+        }
+        println!(
+            "verified bc .azshard OK: magic=AZS1 v={} feat={} act={} records={} ({} bytes)",
+            rhdr.version, rhdr.feature_dim, rhdr.num_actions, rhdr.num_records, summary.shard_bytes
+        );
+    }
+    Ok(())
+}
+
+fn run_ppo_rollout_v1_cmd(args: &[String]) -> Result<(), String> {
+    let mut cfg = PpoRolloutConfig::default();
+    let mut model_path: Option<PathBuf> = None;
+    let mut cold_start = false;
+    let mut out_ppo = PathBuf::from("artifacts/ppo_v1/rollout.azppo");
+    let mut verify = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--model" | "--weights" => {
+                model_path = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--cold-start" => cold_start = true,
+            "--out" => out_ppo = PathBuf::from(next_val(args, &mut i, key)?),
+            "--episodes" => {
+                cfg.episodes = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--seed" => {
+                cfg.seed = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--threads" => {
+                cfg.num_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--batch-size" => {
+                cfg.batch_size = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--temp" => {
+                cfg.temp = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--shaping-alpha" => {
+                cfg.shaping_alpha = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--bust-penalty" => {
+                cfg.bust_penalty = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--trunc-penalty" => {
+                cfg.trunc_penalty = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--gae-lambda" => {
+                cfg.gae_lambda = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--verify" => verify = true,
+            other => return Err(format!("unknown ppo-rollout-v1 argument: {other}")),
+        }
+        i += 1;
+    }
+
+    cfg.num_threads = cfg.num_threads.clamp(1, 64);
+    cfg.batch_size = cfg.batch_size.clamp(1, 8);
+    let (oracle, oracle_desc) =
+        ActorV1Oracle::load(model_path.as_deref(), cold_start, 192, 3, cfg.seed)?;
+    println!(
+        "ppo-rollout-v1 oracle: {oracle_desc} | episodes={} | threads={} | batch_size={} | temp={:.3} | shaping_alpha={:.3} | bust={:.3} | trunc={:.3}",
+        cfg.episodes,
+        cfg.num_threads,
+        cfg.batch_size,
+        cfg.temp,
+        cfg.shaping_alpha,
+        cfg.bust_penalty,
+        cfg.trunc_penalty
+    );
+    let (hdr, summary) = run_ppo_rollout_v1(&oracle, &cfg, &out_ppo)?;
+    println!(
+        "ppo-rollout-v1 done -> {} ({} bytes, {} records) | eps={} | elapsed_s={:.2} | {:.1} eps/s | {:.1} rec/s | comp={:.2}% full={:.2}% util={:.4} steps={:.2} | breaks={} timeouts={}",
+        out_ppo.display(),
+        summary.file_bytes,
+        hdr.record_count,
+        summary.episodes,
+        summary.wall_secs,
+        summary.episodes_per_sec,
+        summary.records_per_sec,
+        summary.completion_rate * 100.0,
+        summary.full_goal_rate * 100.0,
+        summary.mean_utility,
+        summary.mean_steps,
+        summary.breaks,
+        summary.timeouts,
+    );
+
+    if verify {
+        let (rhdr, rrecs) =
+            read_ppo_file(&out_ppo).map_err(|e| format!("azppo read-back failed: {e}"))?;
+        if rhdr != hdr || rrecs.len() as u64 != hdr.record_count {
+            return Err("azppo header/count verification mismatch".to_string());
+        }
+        for (idx, rec) in rrecs.iter().enumerate() {
+            rec.validate()
+                .map_err(|e| format!("azppo record {idx} validation failed: {e}"))?;
+        }
+        println!(
+            "verified .azppo OK: magic=AZP1 v={} rec_bytes={} feat={} act={} records={} ({} bytes)",
+            rhdr.version,
+            rhdr.record_bytes,
+            rhdr.feature_dim,
+            rhdr.num_actions,
+            rhdr.record_count,
+            summary.file_bytes
+        );
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -726,6 +1005,8 @@ fn main() {
         "perf-bench" => run_perf_bench_cmd(&args[1..]),
         "export-recipes" => run_export_recipes_cmd(&args[1..]),
         "actor-v1" => run_actor_v1_cmd(&args[1..]),
+        "bc-teacher-v1" => run_bc_teacher_v1_cmd(&args[1..]),
+        "ppo-rollout-v1" => run_ppo_rollout_v1_cmd(&args[1..]),
         "val-ood-v1" => run_val_ood_v1_cmd(&args[1..]),
         "-h" | "--help" => {
             print_usage();

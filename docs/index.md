@@ -25,7 +25,7 @@
 icexiv-craft/
 ├── crates/
 │   ├── craft-sim/              # 纯 FF14 制作物理模拟、10球转移模型、预设与工匠档案（零 RL/GUI 依赖）
-│   ├── craft-rl/               # EXPV v1..v5 特征编码、栈上 SIMD ResMLP 推理、SH-Det/PUCT 搜索与 ModelManifest
+│   ├── craft-rl/               # ICXV v1 128d/38a 特征编码、SIMD 推理、SH-Det/PUCT 搜索与 ModelManifest
 │   ├── ffprofile/              # 跨平台 FF14 目录探测、.DAT/FFXIV.cfg 快照与 ADDON.DAT 几何投影（依赖 icexiv-data::dat）
 │   ├── overlay/                # 平台无关的 tiny-skia 预乘 RGBA8888 离屏渲染核（零 workspace 依赖）
 │   ├── platform/               # 跨平台只读窗口抓取与点击穿透 Overlay 宿主（仅依赖 overlay）
@@ -76,7 +76,7 @@ cargo run -p icexiv-craft-rl --bin icexiv-craft-rl -- export-recipes \
   --sqpack /path/to/ffxiv/game/sqpack \
   --out crates/craft-session/data/recipes.icexiv.gz
 
-# 校验模型清单（支持 --metadata-only 无权重校验，或带本地 artifacts/ 的完整 EXPV 校验）
+# 校验模型清单（支持 --metadata-only 无权重校验，或带本地 artifacts/ 的完整 ICXV 校验）
 cargo run -p icexiv-craft-rl --bin model_manifest -- --verify models/manifest.json --metadata-only
 ```
 

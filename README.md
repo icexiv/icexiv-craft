@@ -8,7 +8,7 @@
 icexiv-craft/
 ├── crates/
 │   ├── craft-sim/              # 纯 FF14 制作物理模拟器、10球状态与转移模型、预设与工匠档案（零 RL/GUI 依赖）
-│   ├── craft-rl/               # EXPV v1..v5 特征编码、栈上 SIMD ResMLP 推理、SH-Det/PUCT 搜索与 ModelManifest 结构
+│   ├── craft-rl/               # ICXV v1 128d/38a 特征编码、SIMD 推理、SH-Det/PUCT 搜索与 ModelManifest 结构
 │   ├── ffprofile/              # 跨平台 FF14 目录探测、.DAT/FFXIV.cfg 快照与 ADDON.DAT 几何投影（依赖 icexiv-data::dat）
 │   ├── overlay/                # 平台无关的 tiny-skia 离屏 2D 渲染核
 │   ├── platform/               # 跨平台只读窗口抓取与点击穿透浮层宿主（仅依赖 overlay）
@@ -22,11 +22,11 @@ icexiv-craft/
 │   ├── icexiv-craft-helper/    # egui 桌面端只读生产助手（二进制名 icexiv-craft-helper）
 │   └── icexiv-craft-rl/        # CPU RL 训练、840 局评测、配方表导出与模型清单工具（二进制名 icexiv-craft-rl）
 ├── models/
-│   ├── registry.toml           # 公开 EXPV 模型注册表
+│   ├── registry.toml           # 公开 ICXV 模型注册表
 │   └── manifest.json           # 生成的模型清单（schema v1）
 ├── scripts/
 │   ├── release.py              # 客户端三端打包与更新清单生成
-│   └── publish_models.py       # RL 模型 EXPV/SHA-256 校验与发布暂存
+│   └── publish_models.py       # RL 模型 ICXV/SHA-256 校验与发布暂存
 └── docs/                       # Notist 文档站
 ```
 
@@ -56,9 +56,9 @@ cargo run -p icexiv-craft-rl --bin icexiv-craft-rl -- export-recipes \
 | 发布流 | 触发条件 | GitHub Release Tag | 公开清单 | 1:1 下载路径 |
 | :--- | :--- | :--- | :--- | :--- |
 | **桌面客户端**（`icexiv-craft-helper`） | 推送 `main` / 推送 `v*` Tag | `dev-build` / `v0.1.0` 等 | `https://icexiv.top/downloads/icexiv-craft-helper.json` | `https://cdn.icexiv.top/releases/icexiv-craft/<tag>/<filename>` |
-| **RL 模型**（`icexiv-craft-rl`） | 推送 `model-*` Tag | `model-v1`、`model-v1-1226`、`model-v2` 等 | `https://icexiv.top/downloads/icexiv-craft-rl.json` | `https://cdn.icexiv.top/releases/icexiv-craft/<model-tag>/<filename>` |
+| **RL 模型**（`icexiv-craft-rl`） | 推送 `model-*` Tag | `model-v1`、`model-v1-1230`、`model-v1.1`、`model-v2` 等 | `https://icexiv.top/downloads/icexiv-craft-rl.json` | `https://cdn.icexiv.top/releases/icexiv-craft/<model-tag>/<filename>` |
 
-模型权重文件不提交进 Git（`artifacts/` 已写入 `.gitignore`），本地校验可将权重放到 `artifacts/v1/craft-rl-v1.bin`。
+模型权重文件不提交进 Git（`artifacts/` 已写入 `.gitignore`），本地校验可将权重放到 `artifacts/v1/craft-rl-v1.icxv`。
 
 ## 常用命令
 

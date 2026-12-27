@@ -50,7 +50,7 @@
 | :--- | :--- | :--- | :--- |
 | `GET` | `/v1/health` | `HealthResponse` | 服务状态、协议版本、是否在监控、当前 RL 模型信息、在线 WS 客户端数 |
 | `GET` | `/v1/state` | `StateSnapshot` | 当前制作状态快照（职业、属性、配方、工次/球色/Buff、结算状态、Top-3 推荐） |
-| `GET` | `/v1/bindings` | `BindingsSnapshot` | 当前职业 35 个制作技能的按键绑定、热键栏坐标和系统快捷键 |
+| `GET` | `/v1/bindings` | `BindingsSnapshot` | 当前职业 38 个制作技能的按键绑定、热键栏坐标和系统快捷键 |
 | `GET` | `/v1/events` | WebSocket 升级 | 实时事件流（普通 HTTP GET 返回 `426`） |
 
 ### 错误状态码
@@ -75,13 +75,13 @@
   "schema_version": 1,
   "monitoring": true,
   "model_info": {
-    "engine": "RL-SH",
-    "format_version": 5,
-    "feature_dim": 64,
-    "num_actions": 35,
+    "engine": "RL-PUCT",
+    "format_version": 1,
+    "feature_dim": 128,
+    "num_actions": 38,
     "hidden_dim": 192,
     "num_res_blocks": 3,
-    "file_name": "craft-rl-v1.bin"
+    "file_name": "craft-rl-v1.icxv"
   },
   "connected_clients": 1
 }

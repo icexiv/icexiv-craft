@@ -26,12 +26,12 @@
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
 | `engine` | `string` | 当前求解引擎标识（`"RL-SH"`、`"RL-PUCT"`、`"Pure-RL"`、`"Heuristic"`） |
-| `format_version` | `u32` | `EXPV` 格式版本号（`1..=5`） |
-| `feature_dim` | `usize` | 输入特征维度（`56` / `60` / `62` / `63` / `64`） |
-| `num_actions` | `usize` | 动作空间大小（`34` 或 `35`） |
-| `hidden_dim` | `usize` | ResMLP 隐藏层宽度（如 `128` 或 `192`） |
+| `format_version` | `u32` | `ICXV` ABI 版本号（当前为 `1`） |
+| `feature_dim` | `usize` | 输入特征维度（`128`） |
+| `num_actions` | `usize` | 动作空间大小（`38`） |
+| `hidden_dim` | `usize` | 骨干网络隐藏层宽度（如 `192`） |
 | `num_res_blocks` | `usize` | 残差块层数（如 `3`） |
-| `file_name` | `string` | 权重文件名（如 `"craft-rl-v1.bin"`） |
+| `file_name` | `string` | 权重文件名（如 `"craft-rl-v1.icxv"`） |
 
 ## 2. 制作状态快照
 
@@ -144,7 +144,7 @@
 | `in_kill_zone` | `bool` | 是否进入确定性斩杀收尾 |
 | `win_prob` | `f32` | 综合达标/满品概率（`0.0..=1.0`） |
 | `predicted_completion_prob` | `f32` | 预计完工率（`0.0..=1.0`） |
-| `expected_steps` | `f32 \| null` | 预计剩余步数（`EXPV v5` 第四价值头或启发式估计） |
+| `expected_steps` | `f32 \| null` | 预计剩余步数（`ICXV v1` `ESteps` 价值头或启发式估计） |
 | `effective_speed_pref` | `f32` | 当前生效的速度偏好 `u ∈ [0.0, 1.0]` |
 | `auto_stance_label` | `string` | 自动姿态标签（如 `"自动·均衡"`） |
 | `elapsed_us` | `u64` | 求解耗时（微秒） |
@@ -155,7 +155,7 @@
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
-| `action_id` | `usize` | `ExpertAction::ALL` 下标（`0..=34`，见下方动作表） |
+| `action_id` | `usize` | `ExpertAction::ALL` 下标（`0..=37`，见下方动作表） |
 | `canonical_name` | `string` | 英文枚举名（如 `"Reflect"`） |
 | `cn_name` | `string` | 中文技能名（如 `"闲静"`） |
 | `keybind` | `string \| null` | 从 `.DAT` 读出的按键文本（如 `"Shift+1"`），未绑定为 `null` |
@@ -194,14 +194,14 @@
 | `schema_version` | `u32` | 协议版本，当前为 `1` |
 | `job` | `string` | 制作职业英文简称 |
 | `job_cn` | `string` | 制作职业中文简称 |
-| `actions` | `ActionBindingDto[]` | 全部 35 个制作技能的绑定信息（按 `action_id` `0..=34` 排序） |
+| `actions` | `ActionBindingDto[]` | 全部 38 个制作技能的绑定信息（按 `action_id` `0..=37` 排序） |
 | `system` | `SystemKeybindsDto` | 从 `KEYBIND.DAT` 读出的系统快捷键 |
 
 ### `ActionBindingDto`
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
-| `action_id` | `usize` | 动作索引（`0..=34`） |
+| `action_id` | `usize` | 动作索引（`0..=37`） |
 | `canonical_name` | `string` | 英文名 |
 | `cn_name` | `string` | 中文名 |
 | `keybind` | `string \| null` | 按键文本；只放在热键栏但没绑键位时为 `null` |
@@ -251,27 +251,28 @@
 | `Alc` | `炼金` | `14` |
 | `Cul` | `烹调` | `15` |
 
-### 制作动作索引（`ExpertAction::ALL`，35 个）
+### 制作动作索引（`ExpertAction::ALL`，38 个）
 
-`action_id` 对应 `craft-sim`（`crates/craft-sim/src/sim.rs`）中的 `ExpertAction::ALL` 下标以及 `EXPV v4/v5` 策略头输出顺序：
+`action_id` 对应 `craft-sim`（`crates/craft-sim/src/sim.rs`）中的 `ExpertAction::ALL` 下标以及 `ICXV v1` 策略头输出顺序：
 
 | `action_id` | `canonical_name` | 推进工次 | `action_id` | `canonical_name` | 推进工次 |
 | :---: | :--- | :---: | :---: | :--- | :---: |
-| `0` | `MuscleMemory` | 是 | `18` | `TrainedFinesse` | 是 |
-| `1` | `Reflect` | 是 | `19` | `DelicateSynthesis` | 是 |
-| `2` | `BasicSynthesis` | 是 | `20` | `Veneration` | 是 |
-| `3` | `CarefulSynthesis` | 是 | `21` | `Innovation` | 是 |
-| `4` | `Groundwork` | 是 | `22` | `GreatStrides` | 是 |
-| `5` | `RapidSynthesis` | 是 | `23` | `Manipulation` | 是 |
-| `6` | `IntensiveSynthesis` | 是 | `24` | `WasteNot` | 是 |
-| `7` | `PrudentSynthesis` | 是 | `25` | `WasteNot2` | 是 |
-| `8` | `BasicTouch` | 是 | `26` | `MasterMend` | 是 |
-| `9` | `StandardTouch` | 是 | `27` | `ImmaculateMend` | 是 |
-| `10` | `AdvancedTouch` | 是 | `28` | `Observe` | 是 |
-| `11` | `PrudentTouch` | 是 | `29` | `TricksOfTheTrade` | 是 |
-| `12` | `PreparatoryTouch` | 是 | `30` | `HeartAndSoul` | **否**（0 工次专家技） |
-| `13` | `HastyTouch` | 是 | `31` | `CarefulObservation` | **否**（0 工次专家技） |
-| `14` | `DaringTouch` | 是 | `32` | `TrainedPerfection` | 是 |
-| `15` | `PreciseTouch` | 是 | `33` | `QuickInnovation` | **否**（0 工次专家技） |
-| `16` | `RefinedTouch` | 是 | `34` | `StellarSteadyHand` | 是 |
-| `17` | `ByregotsBlessing` | 是 | | | |
+| `0` | `MuscleMemory` | 是 | `19` | `DelicateSynthesis` | 是 |
+| `1` | `Reflect` | 是 | `20` | `Veneration` | 是 |
+| `2` | `BasicSynthesis` | 是 | `21` | `Innovation` | 是 |
+| `3` | `CarefulSynthesis` | 是 | `22` | `GreatStrides` | 是 |
+| `4` | `Groundwork` | 是 | `23` | `Manipulation` | 是 |
+| `5` | `RapidSynthesis` | 是 | `24` | `WasteNot` | 是 |
+| `6` | `IntensiveSynthesis` | 是 | `25` | `WasteNot2` | 是 |
+| `7` | `PrudentSynthesis` | 是 | `26` | `MasterMend` | 是 |
+| `8` | `BasicTouch` | 是 | `27` | `ImmaculateMend` | 是 |
+| `9` | `StandardTouch` | 是 | `28` | `Observe` | 是 |
+| `10` | `AdvancedTouch` | 是 | `29` | `TricksOfTheTrade` | 是 |
+| `11` | `PrudentTouch` | 是 | `30` | `HeartAndSoul` | **否**（0 工次专家技） |
+| `12` | `PreparatoryTouch` | 是 | `31` | `CarefulObservation` | **否**（0 工次专家技） |
+| `13` | `HastyTouch` | 是 | `32` | `TrainedPerfection` | 是 |
+| `14` | `DaringTouch` | 是 | `33` | `QuickInnovation` | **否**（0 工次专家技） |
+| `15` | `PreciseTouch` | 是 | `34` | `StellarSteadyHand` | 是 |
+| `16` | `RefinedTouch` | 是 | `35` | `FinalAppraisal` | **否**（0 工次） |
+| `17` | `ByregotsBlessing` | 是 | `36` | `TrainedEye` | 是 |
+| `18` | `TrainedFinesse` | 是 | `37` | `MaterialMiracle` | **否**（0 工次任务指令） |

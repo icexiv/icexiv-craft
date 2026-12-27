@@ -79,6 +79,9 @@ class M4Preset:
     replay_window: int
     reanalyze_rounds: int
     reanalyze_sims: int
+    r0_epochs: int
+    early_rounds: int
+    early_epochs: int
     epochs_per_round: int
     batch_size: int
     val_pure_sims: int
@@ -100,6 +103,9 @@ PRESETS: Dict[str, M4Preset] = {
         replay_window=2,
         reanalyze_rounds=1,
         reanalyze_sims=48,
+        r0_epochs=4,
+        early_rounds=0,
+        early_epochs=2,
         epochs_per_round=2,
         batch_size=512,
         val_pure_sims=0,
@@ -118,7 +124,10 @@ PRESETS: Dict[str, M4Preset] = {
         fast_sims=48,
         replay_window=4,
         reanalyze_rounds=1,
-        reanalyze_sims=96,
+        reanalyze_sims=128,
+        r0_epochs=6,
+        early_rounds=4,
+        early_epochs=3,
         epochs_per_round=2,
         batch_size=2048,
         val_pure_sims=0,
@@ -137,7 +146,10 @@ PRESETS: Dict[str, M4Preset] = {
         fast_sims=48,
         replay_window=6,
         reanalyze_rounds=1,
-        reanalyze_sims=128,
+        reanalyze_sims=192,
+        r0_epochs=6,
+        early_rounds=10,
+        early_epochs=3,
         epochs_per_round=2,
         batch_size=2048,
         val_pure_sims=0,
@@ -157,7 +169,7 @@ class M4Config:
     rounds: int = 4
     cooldown_rounds: int = 2
     episodes_per_round: int = 128
-    threads: int = 24
+    threads: int = 28
     full_prob: float = 0.25
     full_sims: int = 192
     fast_sims: int = 32
@@ -170,13 +182,18 @@ class M4Config:
     ff_dim: Optional[int] = None
     num_blocks: int = 4
     precision: str = "bf16"
+    r0_epochs: int = 4
+    early_rounds: int = 0
+    early_epochs: int = 2
     epochs_per_round: int = 2
     batch_size: int = 512
     muon_lr: float = 1.2e-2
     adamw_lr: float = 1.5e-3
-    weight_decay: float = 1e-4
-    muon_weight_decay: float = 1e-2
+    weight_decay: float = 3e-3
+    muon_weight_decay: float = 2e-2
     film_weight_decay: float = 1e-2
+    value_head_weight_decay: float = 1e-2
+    broken_policy_weight: float = 0.50
     log_every: int = 50
     preload_to_gpu: Optional[bool] = None  # None = auto when active window < 4 GiB
     val_pure_sims: int = 0
@@ -186,6 +203,7 @@ class M4Config:
     calib_episodes: int = 256
     calib_epochs: int = 4
     value_calib_lr: float = 5e-4
+    value_calib_weight_decay: float = 1e-3
     keep_all_shards: bool = False
     seed: int = 20261227
     device: str = "auto"
@@ -199,6 +217,13 @@ class M4Config:
 
     def resolved_stable_rounds(self) -> int:
         return max(1, int(self.rounds) - self.resolved_cooldown_rounds())
+
+    def epochs_for_round(self, r: int) -> int:
+        if r == 0:
+            return max(int(self.epochs_per_round), int(self.r0_epochs))
+        if 1 <= r <= int(self.early_rounds) and r < self.resolved_stable_rounds():
+            return max(int(self.epochs_per_round), int(self.early_epochs))
+        return int(self.epochs_per_round)
 
 
 _ACTOR_LINE_RE = re.compile(
@@ -282,6 +307,89 @@ def select_best_round(
     if best_r is None:
         raise ValueError("select_best_round received no valid candidate rounds")
     return best_r
+
+
+def select_cooldown_gate_winner(
+    candidates: Dict[str, Dict[str, Any]],
+) -> Tuple[str, float]:
+    """Select the highest-scoring candidate in the 3-way Cooldown Gate
+    (`best_stable` vs `cooldown_end` vs `cooldown_swa`).
+    """
+    if not candidates:
+        raise ValueError("select_cooldown_gate_winner received empty candidates")
+    best_name: Optional[str] = None
+    best_score = float("-inf")
+    for name, info in candidates.items():
+        sc = float(info["score"])
+        if best_name is None or sc > best_score:
+            best_name = name
+            best_score = sc
+    assert best_name is not None
+    return best_name, best_score
+
+
+def evaluate_phase3_gate(
+    *,
+    pre_pure: Dict[str, Any],
+    pre_search: Dict[str, Any],
+    post_pure: Dict[str, Any],
+    post_search: Dict[str, Any],
+    pre_holdout: Optional[Dict[str, float]] = None,
+    post_holdout: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """Verify Phase 3 value calibration improves/preserves composite score AND does not regress
+    `U_MAE`, `E_STEPS MAE`, or `Aux BCE` (P0-3).
+    """
+    pre_po = pre_pure["overall"] if "overall" in pre_pure else pre_pure
+    pre_so = pre_search["overall"] if "overall" in pre_search else pre_search
+    post_po = post_pure["overall"] if "overall" in post_pure else post_pure
+    post_so = post_search["overall"] if "overall" in post_search else post_search
+
+    pre_score = compute_val_ood_score(pre_po, pre_so)
+    post_score = compute_val_ood_score(post_po, post_so)
+    pre_u_mae = 0.5 * (float(pre_po.get("u_raw_mae", 0.0)) + float(pre_so.get("u_raw_mae", 0.0)))
+    post_u_mae = 0.5 * (
+        float(post_po.get("u_raw_mae", 0.0)) + float(post_so.get("u_raw_mae", 0.0))
+    )
+    pre_s_mae = 0.5 * (
+        float(pre_po.get("e_steps_mae", 0.0)) + float(pre_so.get("e_steps_mae", 0.0))
+    )
+    post_s_mae = 0.5 * (
+        float(post_po.get("e_steps_mae", 0.0)) + float(post_so.get("e_steps_mae", 0.0))
+    )
+
+    score_ok = post_score >= pre_score
+    u_mae_ok = post_u_mae <= pre_u_mae + 0.002
+    s_mae_ok = post_s_mae <= pre_s_mae + 0.50
+    aux_bce_ok = True
+    pre_aux_bce = None
+    post_aux_bce = None
+    if (
+        pre_holdout
+        and post_holdout
+        and "val_aux_bce" in pre_holdout
+        and "val_aux_bce" in post_holdout
+    ):
+        pre_aux_bce = float(pre_holdout["val_aux_bce"])
+        post_aux_bce = float(post_holdout["val_aux_bce"])
+        aux_bce_ok = post_aux_bce <= pre_aux_bce + 0.01
+
+    accepted = bool(score_ok and u_mae_ok and s_mae_ok and aux_bce_ok)
+    return {
+        "accepted": accepted,
+        "pre_score": pre_score,
+        "post_score": post_score,
+        "score_ok": score_ok,
+        "pre_u_mae": pre_u_mae,
+        "post_u_mae": post_u_mae,
+        "u_mae_ok": u_mae_ok,
+        "pre_e_steps_mae": pre_s_mae,
+        "post_e_steps_mae": post_s_mae,
+        "e_steps_mae_ok": s_mae_ok,
+        "pre_aux_bce": pre_aux_bce,
+        "post_aux_bce": post_aux_bce,
+        "aux_bce_ok": aux_bce_ok,
+    }
 
 
 def cooldown_round_lr_bounds(
@@ -818,8 +926,13 @@ def build_execution_plan(cfg: M4Config) -> Dict[str, Any]:
                 "round": r,
                 "phase": "online_cooldown" if in_cooldown else "stable",
                 "mode": "cold_start" if r == 0 else "self_play_icxv",
-                "epochs": max(cfg.epochs_per_round, 4) if r == 0 else cfg.epochs_per_round,
+                "epochs": cfg.epochs_for_round(r),
                 "lr_segment": [round(lr_s, 4), round(lr_e, 4)],
+                "cooldown_mode": (
+                    "enter_exact_total_decay"
+                    if (in_cooldown and c_idx == 0)
+                    else ("continue_resumed_decay" if in_cooldown else "stable")
+                ),
                 "export_source": "ema",
                 "disable_swa": not in_cooldown,
                 "reset_swa": (not in_cooldown) or (c_idx == 0),
@@ -1034,15 +1147,18 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
                 reanalyze_stats.append(rs)
 
         # 3. GPU Training:
-        #    - Stable rounds: SWA disabled, export strictly `online_ema`, Round 0 min 4 ep,
-        #      subsequent rounds `epochs_per_round` (default 2) at constant peak LR=1.0
-        #    - Online Cooldown rounds: exact per-round linear LR segment 1.0 -> 0.02,
-        #      cross-round TailSWA enabled (`reset_swa=(c_idx==0)`), export `online_ema` for
-        #      next round self-play + end-point eval
+        #    - Stable rounds: SWA disabled, export strictly `online_ema`, Round 0 `r0_epochs`,
+        #      early rounds `early_epochs`, later rounds `epochs_per_round` at constant peak LR=1.0
+        #    - Online Cooldown rounds (P0-4):
+        #        * c_idx == 0 (R20): `cooldown_steps = round_steps * cooldown_rounds`,
+        #          `wsd_total_steps = 0`, `reset_swa = True`, `swa_start_frac = 0.0`
+        #        * c_idx > 0 (R21..R23): `cooldown_steps = 0`, `wsd_total_steps = 0`,
+        #          `reset_swa = False`, `swa_start_frac = 0.0` (continues single monotonic
+        #          1.0 -> 0.02 linear decay without bounce and accumulates cross-round SWA!)
         total_recs, shard_full_counts, window_bytes = _inspect_shards(replay_shards)
         n_train_eff = _effective_train_records(replay_shards, cfg.val_holdout_frac)
         steps_per_epoch = max(1, (n_train_eff + cfg.batch_size - 1) // cfg.batch_size)
-        round_epochs = max(cfg.epochs_per_round, 4) if r == 0 else cfg.epochs_per_round
+        round_epochs = cfg.epochs_for_round(r)
         round_steps = steps_per_epoch * round_epochs
         shard_pol_weights = compute_shard_policy_weights(
             shard_full_counts, latest_target_share=cfg.latest_policy_share
@@ -1050,10 +1166,10 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
         use_preload = _resolve_gpu_preload(cfg, window_bytes)
 
         if in_cooldown:
-            lr_seg_start, lr_seg_end = cooldown_round_lr_bounds(c_idx, cooldown_rounds)
+            lr_seg_start, lr_seg_end = None, None
             warmup_steps = 0
             wsd_horizon = 0
-            cd_steps = round_steps
+            cd_steps = round_steps * cooldown_rounds if c_idx == 0 else 0
             disable_swa = False
             reset_swa = c_idx == 0
             swa_start_frac: Optional[float] = 0.0
@@ -1092,6 +1208,8 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
             weight_decay=cfg.weight_decay,
             muon_weight_decay=cfg.muon_weight_decay,
             film_weight_decay=cfg.film_weight_decay,
+            value_head_weight_decay=cfg.value_head_weight_decay,
+            broken_policy_weight=cfg.broken_policy_weight,
             precision=cfg.precision,
             disable_swa=disable_swa,
             swa_start_frac=swa_start_frac,
@@ -1112,12 +1230,18 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
             seed=cfg.seed + r * 131,
             device=cfg.device,
         )
+        cd_desc = (
+            f"enter_cd({cd_steps}st)"
+            if (in_cooldown and c_idx == 0)
+            else ("continue_cd" if in_cooldown else "stable")
+        )
         print(
             f"\n[{phase_label} GPU Train] shards={[p.parent.name + '/' + p.name for p in replay_shards]} "
             f"(recs={total_recs}, size={window_bytes / (1024**2):.1f} MiB, ep={round_epochs}, "
             f"preload_gpu={use_preload}, pol_w={[round(w, 3) for w in shard_pol_weights]}, "
-            f"lr_seg={(round(lr_seg_start, 3), round(lr_seg_end, 3)) if in_cooldown else 'stable'}, "
-            f"swa={'on' if not disable_swa else 'off'}, muon_wd={cfg.muon_weight_decay})",
+            f"sched={cd_desc}, swa={'on' if not disable_swa else 'off'}, "
+            f"muon_wd={cfg.muon_weight_decay}, vh_wd={cfg.value_head_weight_decay}, "
+            f"bpw={cfg.broken_policy_weight})",
             flush=True,
         )
         train_summary = run_training(train_cfg)
@@ -1218,7 +1342,7 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
         state["best_stable_round"] = select_best_round(state["round_metrics"], range(stable_rounds))
         _save_state_atomic(state_path, state)
 
-    # ── Phase 2 Gate: Online Cooldown End-Point (EMA) vs Cross-Round SWA ──
+    # ── Phase 2 Gate: 3-Way Selection (best_stable vs cooldown_end vs cooldown_swa) ──
     cd_gate_dir = run_dir / "cooldown"
     cd_selected_pt = cd_gate_dir / "selected_model.pt"
     cd_selected_fp16 = cd_gate_dir / "selected_model_fp16.icxv"
@@ -1232,32 +1356,55 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
         )
     else:
         cd_gate_dir.mkdir(parents=True, exist_ok=True)
-        end_r = (cfg.rounds - 1) if cooldown_rounds > 0 else int(state["best_stable_round"])
-        final_r_dir = run_dir / "rounds" / f"r{end_r:02d}"
-        end_ckpt_path = final_r_dir / "train" / "checkpoint_last.pt"
-        end_ckpt = torch.load(end_ckpt_path, map_location="cpu", weights_only=False)
-        model_cfg = CraftV1Config(**end_ckpt["model_config"])
-        end_sd = _extract_checkpoint_state_dict(end_ckpt, "ema_state_dict", end_ckpt_path)
-
-        end_pure = json.loads((final_r_dir / "val_ood_pure.json").read_text(encoding="utf-8"))
-        end_search = json.loads((final_r_dir / "val_ood_search.json").read_text(encoding="utf-8"))
-        end_score = compute_val_ood_score(end_pure, end_search)
+        best_stable_r = int(state["best_stable_round"])
+        best_stable_dir = run_dir / "rounds" / f"r{best_stable_r:02d}"
+        best_stable_ckpt_path = best_stable_dir / "train" / "checkpoint_last.pt"
+        best_stable_ckpt = torch.load(best_stable_ckpt_path, map_location="cpu", weights_only=False)
+        model_cfg = CraftV1Config(**best_stable_ckpt["model_config"])
+        best_stable_sd = _extract_checkpoint_state_dict(
+            best_stable_ckpt, "ema_state_dict", best_stable_ckpt_path
+        )
+        best_stable_pure = json.loads(
+            (best_stable_dir / "val_ood_pure.json").read_text(encoding="utf-8")
+        )
+        best_stable_search = json.loads(
+            (best_stable_dir / "val_ood_search.json").read_text(encoding="utf-8")
+        )
+        best_stable_score = compute_val_ood_score(best_stable_pure, best_stable_search)
 
         candidates: Dict[str, Dict[str, Any]] = {
-            "cooldown_end": {
+            "best_stable": {
+                "round": best_stable_r,
+                "score": best_stable_score,
+                "val_ood_pure": best_stable_pure,
+                "val_ood_search": best_stable_search,
+                "state_key": "ema_state_dict",
+            }
+        }
+        candidate_sds: Dict[str, Dict[str, torch.Tensor]] = {
+            "best_stable": best_stable_sd,
+        }
+
+        if cooldown_rounds > 0:
+            end_r = cfg.rounds - 1
+            final_r_dir = run_dir / "rounds" / f"r{end_r:02d}"
+            end_ckpt_path = final_r_dir / "train" / "checkpoint_last.pt"
+            end_ckpt = torch.load(end_ckpt_path, map_location="cpu", weights_only=False)
+            end_sd = _extract_checkpoint_state_dict(end_ckpt, "ema_state_dict", end_ckpt_path)
+            end_pure = json.loads((final_r_dir / "val_ood_pure.json").read_text(encoding="utf-8"))
+            end_search = json.loads(
+                (final_r_dir / "val_ood_search.json").read_text(encoding="utf-8")
+            )
+            end_score = compute_val_ood_score(end_pure, end_search)
+            candidates["cooldown_end"] = {
+                "round": end_r,
                 "score": end_score,
                 "val_ood_pure": end_pure,
                 "val_ood_search": end_search,
                 "state_key": "ema_state_dict",
             }
-        }
-        chosen_name = "cooldown_end"
-        chosen_sd = end_sd
-        chosen_pure = end_pure
-        chosen_search = end_search
-        chosen_score = end_score
+            candidate_sds["cooldown_end"] = end_sd
 
-        if cooldown_rounds > 0:
             swa_info = end_ckpt.get("swa_state_dict") or {}
             if swa_info.get("num_averaged", 0) > 0 and swa_info.get("avg_state"):
                 swa_sd = _extract_checkpoint_state_dict(end_ckpt, "swa_state_dict", end_ckpt_path)
@@ -1294,12 +1441,12 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
                     "val_ood_search": swa_search,
                     "state_key": "swa_state_dict",
                 }
-                if swa_score > chosen_score:
-                    chosen_name = "cooldown_swa"
-                    chosen_sd = swa_sd
-                    chosen_pure = swa_pure
-                    chosen_search = swa_search
-                    chosen_score = swa_score
+                candidate_sds["cooldown_swa"] = swa_sd
+
+        chosen_name, chosen_score = select_cooldown_gate_winner(candidates)
+        chosen_sd = candidate_sds[chosen_name]
+        chosen_pure = candidates[chosen_name]["val_ood_pure"]
+        chosen_search = candidates[chosen_name]["val_ood_search"]
 
         _, sel_verify, sel_wh = _export_state_dict_to_model_and_icxv(
             model_cfg,
@@ -1422,6 +1569,7 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
                 batch_size=cfg.batch_size,
                 weight_decay=cfg.weight_decay,
                 mix_alpha=0.0,
+                broken_policy_weight=1.0,
                 precision=cfg.precision,
                 disable_swa=True,
                 export_source="model",
@@ -1430,6 +1578,7 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
                 resume_from=str(pre_calib_pt),
                 freeze_backbone_value_only=True,
                 value_calib_lr=cfg.value_calib_lr,
+                value_calib_weight_decay=cfg.value_calib_weight_decay,
                 log_every=cfg.log_every,
                 preload_to_gpu=cal_preload,
                 seed=cfg.seed + 777_131,
@@ -1437,7 +1586,8 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
             )
             print(
                 f"\n[Phase 3 GPU Value Calib] recs={cal_recs} ({cal_bytes / (1024**2):.1f} MiB, "
-                f"preload_gpu={cal_preload}, lr={cfg.value_calib_lr}, epochs={cfg.calib_epochs}, mix_alpha=0.0)",
+                f"preload_gpu={cal_preload}, lr={cfg.value_calib_lr} -> 0.05x, "
+                f"wd={cfg.value_calib_weight_decay}, epochs={cfg.calib_epochs}, mix_alpha=0.0)",
                 flush=True,
             )
             p3_train_sum = run_training(p3_train_cfg)
@@ -1452,7 +1602,16 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
                 threads=cfg.threads,
                 tag="Phase 3 Value Calib",
             )
-            p3_score = compute_val_ood_score(p3_pure, p3_search)
+            p3_gate = evaluate_phase3_gate(
+                pre_pure=pre_calib_pure,
+                pre_search=pre_calib_search,
+                post_pure=p3_pure,
+                post_search=p3_search,
+                pre_holdout=p3_train_sum.get("pre_train_val_metrics"),
+                post_holdout=p3_train_sum.get("final_val_swa"),
+            )
+            p3_score = float(p3_gate["post_score"])
+            p3_accepted = bool(p3_gate["accepted"])
             p3_wall = time.perf_counter() - p3_t0
             print(
                 _format_round_banner(
@@ -1475,13 +1634,17 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
                     "avg_samples_per_sec": p3_train_sum["avg_samples_per_sec"],
                     "blocks_2d_l2_norm": p3_train_sum["blocks_2d_l2_norm"],
                     "value_max_abs": p3_train_sum["value_max_abs"],
+                    "lr_start": p3_train_sum["history"][0]["lr_scale"],
+                    "lr_end": p3_train_sum["history"][-1]["lr_scale"],
                     "loss_start": p3_train_sum["history"][0]["train_loss"],
                     "loss_end": p3_train_sum["history"][-1]["train_loss"],
+                    "pre_holdout_val_metrics": p3_train_sum.get("pre_train_val_metrics", {}),
                     "holdout_val_metrics": p3_train_sum["final_val_swa"],
                 },
+                "gate": p3_gate,
                 "pre_score": pre_calib_score,
                 "post_score": p3_score,
-                "accepted": p3_score >= pre_calib_score,
+                "accepted": p3_accepted,
                 "val_ood_pure": p3_pure,
                 "val_ood_search": p3_search,
             }
@@ -1493,9 +1656,10 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
                 {
                     "stage": "phase3_value_calib",
                     "wall_secs": p3_wall,
+                    "gate": p3_gate,
                     "pre_score": pre_calib_score,
                     "post_score": p3_score,
-                    "accepted": p3_score >= pre_calib_score,
+                    "accepted": p3_accepted,
                     "val_ood_pure": p3_pure["overall"],
                     "val_ood_search": p3_search["overall"],
                 },
@@ -1504,7 +1668,7 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
             if not cfg.keep_all_shards and p3_shard.exists():
                 p3_shard.unlink()
 
-        if p3_score >= pre_calib_score:
+        if bool(phase3_metrics.get("accepted", False)):
             final_winner_name = f"{cd_gate['winner']}+phase3_calib"
             final_winner_pt = p3_ckpt
             final_val_pure = p3_pure
@@ -1512,7 +1676,8 @@ def run_m4_pipeline(cfg: M4Config) -> Dict[str, Any]:
             final_score = p3_score
         print(
             f"\n[Final Gate] selected={final_winner_name} "
-            f"(pre_calib={pre_calib_score:.4f} vs post_calib={p3_score:.4f})",
+            f"(pre_calib={pre_calib_score:.4f} vs post_calib={p3_score:.4f}, "
+            f"accepted={bool(phase3_metrics.get('accepted', False))})",
             flush=True,
         )
 
@@ -1633,7 +1798,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> M4Config:
     p.add_argument("--rounds", type=int, default=None)
     p.add_argument("--cooldown-rounds", type=int, default=None)
     p.add_argument("--episodes-per-round", type=int, default=None)
-    p.add_argument("--threads", type=int, default=24)
+    p.add_argument("--threads", type=int, default=28)
     p.add_argument("--full-prob", type=float, default=None)
     p.add_argument("--full-sims", type=int, default=None)
     p.add_argument("--fast-sims", type=int, default=None)
@@ -1646,13 +1811,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> M4Config:
     p.add_argument("--ff-dim", type=int, default=None)
     p.add_argument("--num-blocks", type=int, default=4)
     p.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
+    p.add_argument("--r0-epochs", type=int, default=None)
+    p.add_argument("--early-rounds", type=int, default=None)
+    p.add_argument("--early-epochs", type=int, default=None)
     p.add_argument("--epochs-per-round", type=int, default=None)
     p.add_argument("--batch-size", type=int, default=None)
     p.add_argument("--muon-lr", type=float, default=1.2e-2)
     p.add_argument("--adamw-lr", type=float, default=1.5e-3)
-    p.add_argument("--weight-decay", type=float, default=1e-4)
-    p.add_argument("--muon-weight-decay", type=float, default=1e-2)
+    p.add_argument("--weight-decay", type=float, default=3e-3)
+    p.add_argument("--muon-weight-decay", type=float, default=2e-2)
     p.add_argument("--film-weight-decay", type=float, default=1e-2)
+    p.add_argument("--value-head-weight-decay", type=float, default=1e-2)
+    p.add_argument("--broken-policy-weight", type=float, default=0.50)
     p.add_argument("--log-every", type=int, default=50)
     p.add_argument("--preload-to-gpu", dest="preload_to_gpu", action="store_true", default=None)
     p.add_argument("--no-preload-to-gpu", dest="preload_to_gpu", action="store_false")
@@ -1663,6 +1833,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> M4Config:
     p.add_argument("--calib-episodes", type=int, default=None)
     p.add_argument("--calib-epochs", type=int, default=None)
     p.add_argument("--value-calib-lr", type=float, default=5e-4)
+    p.add_argument("--value-calib-weight-decay", type=float, default=1e-3)
     p.add_argument("--keep-all-shards", action="store_true")
     p.add_argument("--seed", type=int, default=20261227)
     p.add_argument("--device", default="auto")
@@ -1697,6 +1868,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> M4Config:
         ff_dim=args.ff_dim,
         num_blocks=args.num_blocks,
         precision=args.precision,
+        r0_epochs=pr.r0_epochs if args.r0_epochs is None else args.r0_epochs,
+        early_rounds=pr.early_rounds if args.early_rounds is None else args.early_rounds,
+        early_epochs=pr.early_epochs if args.early_epochs is None else args.early_epochs,
         epochs_per_round=(
             pr.epochs_per_round if args.epochs_per_round is None else args.epochs_per_round
         ),
@@ -1706,6 +1880,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> M4Config:
         weight_decay=args.weight_decay,
         muon_weight_decay=args.muon_weight_decay,
         film_weight_decay=args.film_weight_decay,
+        value_head_weight_decay=args.value_head_weight_decay,
+        broken_policy_weight=args.broken_policy_weight,
         log_every=args.log_every,
         preload_to_gpu=args.preload_to_gpu,
         val_pure_sims=pr.val_pure_sims if args.val_pure_sims is None else args.val_pure_sims,
@@ -1723,6 +1899,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> M4Config:
         ),
         calib_epochs=pr.calib_epochs if args.calib_epochs is None else args.calib_epochs,
         value_calib_lr=args.value_calib_lr,
+        value_calib_weight_decay=args.value_calib_weight_decay,
         keep_all_shards=args.keep_all_shards,
         seed=args.seed,
         device=args.device,

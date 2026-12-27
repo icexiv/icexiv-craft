@@ -1563,12 +1563,13 @@ impl RlModelMetadata {
     }
 }
 
-/// 神经网络详细推理结果（包含合法动作先验、期望终局得分、完工率、满品率及可选预计剩余步数）
+/// 神经网络详细推理结果（包含合法动作先验、期望终局得分、完工率、满品率、可选期望品质比及预计剩余步数）
 #[derive(Debug, Clone)]
 pub struct NeuralEvalOutput {
     pub value: f32,
     pub completion_prob: f32,
     pub max_quality_prob: f32,
+    pub q_ratio: Option<f32>,
     pub expected_steps: Option<f32>,
     pub priors: Vec<(ExpertAction, f32)>,
 }
@@ -1858,6 +1859,7 @@ impl MlpPolicyValueEvaluator {
                 value: 0.0,
                 completion_prob: 0.0,
                 max_quality_prob: 0.0,
+                q_ratio: None,
                 expected_steps: None,
                 priors: Vec::new(),
             };
@@ -1875,6 +1877,7 @@ impl MlpPolicyValueEvaluator {
                     value: vp.value.clamp(0.0, 1.0),
                     completion_prob: vp.p_complete.clamp(0.0, 1.0),
                     max_quality_prob: vp.p_full_quality.clamp(0.0, 1.0),
+                    q_ratio: None,
                     expected_steps: vp.expected_steps,
                     priors,
                 }
@@ -1906,6 +1909,7 @@ impl MlpPolicyValueEvaluator {
                     value: out.u_mean.clamp(0.0, 1.0),
                     completion_prob: out.p_comp.clamp(0.0, 1.0),
                     max_quality_prob: out.p_full.clamp(0.0, 1.0),
+                    q_ratio: out.q_ratio.map(|x| x.clamp(0.0, 1.0)),
                     expected_steps: Some(out.steps_mean.max(0.0)),
                     priors,
                 }

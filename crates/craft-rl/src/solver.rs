@@ -1648,6 +1648,7 @@ pub struct ExpertOnlineSolver {
     engine: ExpertSolverEngine,
     config: ExpertSolverConfig,
     sh_det: ShDetConfig,
+    sh_det_explicit: bool,
     /// 单制作会话内跨步复用的有界 DAG 搜索树（按需懒初始化，0ms 冷启动）
     search_cache: Mutex<Option<PersistentRlTree>>,
     /// 懒初始化的持久化多线程共享 DAG 搜索池（`num_threads - 1` 工作线程，Drop 优雅退出）
@@ -1669,6 +1670,7 @@ impl ExpertOnlineSolver {
             engine: ExpertSolverEngine::HeuristicMcts,
             config,
             sh_det: ShDetConfig::default(),
+            sh_det_explicit: false,
             search_cache: Mutex::new(None),
             par_pool: Mutex::new(None),
             reset_epoch: Arc::new(AtomicU64::new(0)),
@@ -1688,6 +1690,7 @@ impl ExpertOnlineSolver {
             engine,
             config,
             sh_det: ShDetConfig::default(),
+            sh_det_explicit: false,
             search_cache: Mutex::new(None),
             par_pool: Mutex::new(None),
             reset_epoch: Arc::new(AtomicU64::new(0)),
@@ -1756,11 +1759,25 @@ impl ExpertOnlineSolver {
 
     pub fn with_sh_det_config(mut self, sh_det: ShDetConfig) -> Self {
         self.sh_det = sh_det;
+        self.sh_det_explicit = true;
         self
     }
 
     pub fn sh_det_config(&self) -> &ShDetConfig {
         &self.sh_det
+    }
+
+    /// 返回当前加载模型实际生效的 `ShDetConfig`：
+    /// 若调用方未显式调用 `with_sh_det_config`，`ICXV abi=1` 自动使用与自博弈/Gumbel AZ 对齐的
+    /// `c_scale = 0.20`，`EXPV v1..v5` 严格保持 `c_scale = 1.0` 零回归。
+    #[inline]
+    pub fn effective_sh_det_config(&self) -> ShDetConfig {
+        let is_icxv = self.neural.as_ref().is_some_and(|n| n.model().is_icxv());
+        let mut cfg = self.sh_det;
+        if is_icxv && !self.sh_det_explicit {
+            cfg.c_scale = 0.20;
+        }
+        cfg
     }
 
     pub fn with_budget_ms(mut self, budget_ms: u64) -> Self {
@@ -2015,16 +2032,17 @@ impl ExpertOnlineSolver {
             None
         };
 
-        // 对所有合法动作按低裕度 ProgressFinishOracle 确定性完工安全掩码 + 低耐生存护栏/满耐无效回耐分级
-        let mut ranked: Vec<(bool, bool, bool, f32, ExpertAction)> = eval
+        // 对所有合法动作按低裕度 ProgressFinishOracle 确定性完工安全掩码 + 低耐生存护栏 + 严格劣势动作分级
+        // 注意：满耐回耐与重复最终确认作为独立 `dominated` 键排在有效动作之后，不标为 `is_hazard` 避免 UI 期望品质误归零
+        let mut ranked: Vec<(bool, bool, bool, bool, f32, ExpertAction)> = eval
             .priors
             .iter()
             .map(|&(action, prior)| {
                 let oracle_unsafe = oracle_safe
                     .as_ref()
                     .is_some_and(|os| !os.mask[action.bit_index() as usize]);
-                let lethal_or_gamble = is_rl_guarded_hazard(state, spec, action, has_recovery)
-                    || is_dominated_full_dur_mend(state, spec, action);
+                let lethal_or_gamble = is_rl_guarded_hazard(state, spec, action, has_recovery);
+                let dominated = is_dominated_rl_action(state, spec, action);
                 let p_gain = ExpertSim::progress_gain(state, spec, action);
                 let q_gain = ExpertSim::quality_gain(state, spec, action);
                 let det_finish = state.buffs.final_appraisal == 0
@@ -2034,7 +2052,14 @@ impl ExpertOnlineSolver {
                 let premature = safe_continuation
                     && det_finish
                     && state.quality.saturating_add(q_gain) < target_q;
-                (oracle_unsafe, lethal_or_gamble, premature, prior, action)
+                (
+                    oracle_unsafe,
+                    lethal_or_gamble,
+                    dominated,
+                    premature,
+                    prior,
+                    action,
+                )
             })
             .collect();
 
@@ -2042,15 +2067,21 @@ impl ExpertOnlineSolver {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| b.3.total_cmp(&a.3))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| b.4.total_cmp(&a.4))
         });
 
-        let expected_q_base =
-            estimate_expected_quality_from_rl(state, spec, eval.value, eval.max_quality_prob);
+        let expected_q_base = estimate_expected_quality_from_rl(
+            state,
+            spec,
+            eval.value,
+            eval.max_quality_prob,
+            eval.q_ratio,
+        );
         let recs: Vec<ActionRecommendation> = ranked
             .into_iter()
             .take(self.config.top_k.max(1))
-            .map(|(oracle_unsafe, lethal, _, prior, action)| {
+            .map(|(oracle_unsafe, lethal, _dominated, _, prior, action)| {
                 let is_hazard = lethal
                     || (oracle_safe
                         .as_ref()
@@ -2224,8 +2255,13 @@ impl ExpertOnlineSolver {
                 .map(|(a, p)| (is_rl_guarded_hazard(state, spec, a, has_recovery), p, a))
                 .collect();
             alts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
-            let expected_q_base =
-                estimate_expected_quality_from_rl(state, spec, eval.value, eval.max_quality_prob);
+            let expected_q_base = estimate_expected_quality_from_rl(
+                state,
+                spec,
+                eval.value,
+                eval.max_quality_prob,
+                eval.q_ratio,
+            );
             for (lethal, prior, act) in alts.into_iter().take(self.config.top_k.saturating_sub(1)) {
                 let (adcp, addur) = expected_immediate_deltas(state, spec, act);
                 recs.push(ActionRecommendation {
@@ -2306,8 +2342,13 @@ impl ExpertOnlineSolver {
                 conservative_eval
             };
             let (dcp, ddur) = expected_immediate_deltas(state, spec, act);
-            let expected_q =
-                estimate_expected_quality_from_rl(state, spec, eval.value, eval.max_quality_prob);
+            let expected_q = estimate_expected_quality_from_rl(
+                state,
+                spec,
+                eval.value,
+                eval.max_quality_prob,
+                eval.q_ratio,
+            );
             let elapsed_us = start.elapsed().as_micros() as u64;
             return ExpertSolveOutput {
                 recommendations: vec![ActionRecommendation {
@@ -2363,9 +2404,11 @@ impl ExpertOnlineSolver {
             .as_ref()
             .filter(|(_, has_safe)| *has_safe)
             .map(|(mask, _)| mask);
+        let eff_sh_det = self.effective_sh_det_config();
+        let root_q_ratio = conservative_eval.q_ratio;
         let effective_budget_ms = self.config.budget_ms.max(1);
         let deadline = start + Duration::from_millis(effective_budget_ms);
-        let num_threads = if self.sh_det.max_sims.is_some() {
+        let num_threads = if eff_sh_det.max_sims.is_some() {
             1
         } else {
             self.config.num_threads.clamp(1, 4)
@@ -2392,7 +2435,7 @@ impl ExpertOnlineSolver {
                     spec,
                     neural.as_ref(),
                     &self.config,
-                    &self.sh_det,
+                    &eff_sh_det,
                     u_eff,
                     lambda_eff,
                     root_safe_mask,
@@ -2405,7 +2448,7 @@ impl ExpertOnlineSolver {
                     spec,
                     neural.as_ref(),
                     &self.config,
-                    &self.sh_det,
+                    &eff_sh_det,
                     u_eff,
                     lambda_eff,
                     root_safe_mask,
@@ -2436,7 +2479,7 @@ impl ExpertOnlineSolver {
                 for tid in 1..num_threads {
                     let net = Arc::clone(neural);
                     let cfg = self.config.clone();
-                    let sh_cfg = self.sh_det;
+                    let sh_cfg = eff_sh_det;
                     let root_state = *state;
                     let seed = cfg
                         .seed
@@ -2530,7 +2573,9 @@ impl ExpertOnlineSolver {
             if st.visits > 0 {
                 let v = st.visits as f64;
                 q_vals[i] = if is_conditioned_v5 {
-                    ((st.value_sum - f64::from(lambda_eff) * st.steps_sum) / v) as f32
+                    ((st.value_sum + f64::from(HARD_THRESHOLD_COMPLETION_EPS) * st.completed_sum
+                        - f64::from(lambda_eff) * st.steps_sum)
+                        / v) as f32
                 } else {
                     (((1.0 - legacy_disc_w) * st.undisc_sum + legacy_disc_w * st.value_sum) / v)
                         as f32
@@ -2548,9 +2593,9 @@ impl ExpertOnlineSolver {
             &visits_u32,
             &q_vals,
             root_v_pi,
-            self.sh_det.c_visit,
-            self.sh_det.c_scale,
-            self.sh_det.rescale_q,
+            eff_sh_det.c_visit,
+            eff_sh_det.c_scale,
+            eff_sh_det.rescale_q,
             &mut completed_q,
             &mut sigma,
             &mut improved_probs,
@@ -2655,6 +2700,7 @@ impl ExpertOnlineSolver {
                     spec,
                     mean_val as f32,
                     max_quality_prob,
+                    root_q_ratio,
                 );
                 ShRootCandidate {
                     lethal_or_gamble,
@@ -2850,8 +2896,13 @@ impl ExpertOnlineSolver {
                 .map(|(a, p)| (is_rl_guarded_hazard(state, spec, a, has_recovery), p, a))
                 .collect();
             alts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
-            let expected_q_base =
-                estimate_expected_quality_from_rl(state, spec, eval.value, eval.max_quality_prob);
+            let expected_q_base = estimate_expected_quality_from_rl(
+                state,
+                spec,
+                eval.value,
+                eval.max_quality_prob,
+                eval.q_ratio,
+            );
             for (lethal, prior, act) in alts.into_iter().take(self.config.top_k.saturating_sub(1)) {
                 let (adcp, addur) = expected_immediate_deltas(state, spec, act);
                 recs.push(ActionRecommendation {
@@ -2934,8 +2985,13 @@ impl ExpertOnlineSolver {
                 conservative_eval
             };
             let (dcp, ddur) = expected_immediate_deltas(state, spec, act);
-            let expected_q =
-                estimate_expected_quality_from_rl(state, spec, eval.value, eval.max_quality_prob);
+            let expected_q = estimate_expected_quality_from_rl(
+                state,
+                spec,
+                eval.value,
+                eval.max_quality_prob,
+                eval.q_ratio,
+            );
             let elapsed_us = start.elapsed().as_micros() as u64;
             return ExpertSolveOutput {
                 recommendations: vec![ActionRecommendation {
@@ -2991,6 +3047,7 @@ impl ExpertOnlineSolver {
             .as_ref()
             .filter(|(_, has_safe)| *has_safe)
             .map(|(mask, _)| mask);
+        let root_q_ratio = conservative_eval.q_ratio;
         let effective_budget_ms = self.config.budget_ms.max(1);
         let mut deadline = start + Duration::from_millis(effective_budget_ms);
         let num_threads = self.config.num_threads.clamp(1, 4);
@@ -3235,6 +3292,7 @@ impl ExpertOnlineSolver {
                     spec,
                     mean_val as f32,
                     max_quality_prob,
+                    root_q_ratio,
                 );
                 RootCandidate {
                     lethal_or_gamble,
@@ -3617,19 +3675,26 @@ fn is_rl_guarded_hazard(
         || (has_recovery && is_unsafe_low_dur_gamble(state, spec, action))
 }
 
-/// 由 RL 价值头 `V(s)` 与满品率反推用于 UI/HUD 展示的期望终局品质
+/// 由 RL 价值头 `V(s)` 与满品率（或 `ICXV` 专用 `q_ratio` 头）计算用于 UI/HUD 展示的期望终局品质
 #[inline]
 fn estimate_expected_quality_from_rl(
     state: &ExpertState,
     spec: &ExpertRecipeSpec,
     value: f32,
     max_quality_prob: f32,
+    q_ratio: Option<f32>,
 ) -> u32 {
     let target_q = effective_target_quality(spec);
     if target_q == 0 {
         return state.quality.min(spec.max_quality);
     }
-    // RL 奖励曲线为 `0.02 + 0.68 * q^3 + 0.30 * I[q>=q_target]`
+    if let Some(qr) = q_ratio
+        && qr.is_finite()
+    {
+        let est = (qr.clamp(0.0, 1.0) * spec.max_quality as f32).round() as u32;
+        return est.clamp(state.quality.min(spec.max_quality), spec.max_quality);
+    }
+    // EXPV v1..v5 回退反演：`0.02 + 0.68 * q^3 + 0.30 * I[q>=q_target]`
     let q_frac = if max_quality_prob >= 0.995 {
         1.0
     } else {
@@ -3713,6 +3778,7 @@ struct RlStaticEvalContext {
     is_graded_or_hq: bool,
     is_universal_v2: bool,
     is_conditioned_v5: bool,
+    is_icxv: bool,
     model_num_actions: usize,
 }
 
@@ -3728,6 +3794,7 @@ impl RlStaticEvalContext {
         let weights = spec.effective_utility_weights();
         let goal_q = weights.effective_max_quality_goal(spec, quality_tiers);
         let model = neural.model();
+        let is_icxv = model.is_icxv();
         let backend = match model {
             RlModel::Expv(_) => RlEvalBackend::Expv(StaticFeatureContext::new(
                 spec,
@@ -3756,7 +3823,24 @@ impl RlStaticEvalContext {
             is_graded_or_hq: is_graded_or_hq_recipe(spec),
             is_universal_v2: model.is_universal_v2(),
             is_conditioned_v5: model.is_conditioned_v5(),
+            is_icxv,
             model_num_actions: model.num_actions(),
+        }
+    }
+
+    #[inline]
+    fn max_actions_per_node(&self) -> usize {
+        if self.is_icxv { 16 } else { 12 }
+    }
+
+    #[inline]
+    fn root_prior_temp_and_floor(&self) -> (f32, f32) {
+        if self.is_icxv {
+            (1.15f32, 0.005f32)
+        } else if self.is_universal_v2 {
+            (1.15f32, 0.02f32)
+        } else {
+            (1.0f32, 0.0f32)
         }
     }
 
@@ -3819,6 +3903,7 @@ impl RlStaticEvalContext {
                     undisc_raw,
                     completed: comp,
                     max_qual: mq,
+                    q_ratio: None,
                     expected_steps: vp.expected_steps,
                     u_std: 0.0,
                 };
@@ -3858,6 +3943,7 @@ impl RlStaticEvalContext {
                     undisc_raw: val,
                     completed: comp,
                     max_qual: mq,
+                    q_ratio: out.q_ratio.map(|x| x.clamp(0.0, 1.0)),
                     expected_steps: Some(out.steps_mean.max(0.0)),
                     u_std: out.u_std.unwrap_or(0.0).max(0.0),
                 };
@@ -3903,9 +3989,9 @@ const RL_TT_SLOTS: usize = 32_768;
 const RL_TT_MASK: usize = RL_TT_SLOTS - 1;
 const RL_TT_PROBES: usize = 4;
 
-/// 严格内存护栏：固定容量单/多线程有界上限，杜绝 Vec 翻倍扩容峰值，确保总进程 RSS 严格 < 20 MiB。
-/// 单线程紧凑固定上限：8,192×(64+36)B (0.78 MiB) + 98,304×32B (3.00 MiB) + 98,304×16B (1.50 MiB) + TT (0.50 MiB) = 5.78 MiB。
-/// 共享 4T 紧凑固定上限：16,384×(64+36)B (1.56 MiB) + 98,304×32B (3.00 MiB) + 98,304×16B (1.50 MiB) + TT (0.50 MiB) = 6.56 MiB。
+/// 严格内存护栏：固定容量单/多线程有界上限，杜绝 Vec 翻倍扩容峰值，确保 4T ICXV 总进程 RSS 严格 < 19 MiB。
+/// 单线程紧凑固定上限：8,192×(64+33)B (0.76 MiB) + 98,304×32B (3.00 MiB) + 98,304×16B (1.50 MiB) + TT (0.50 MiB) = 5.76 MiB。
+/// 共享 4T 紧凑固定上限：14,336×(64+33)B (1.33 MiB) + 86,016×32B (2.63 MiB) + 86,016×16B (1.31 MiB) + TT (0.50 MiB) = 5.77 MiB。
 const RL_MAX_NODES_SINGLE: usize = 8_192;
 const RL_COMPACT_TRIGGER_NODES: usize = 3_072;
 const RL_COMPACT_TRIGGER_EDGES: usize = 40_960;
@@ -3914,9 +4000,9 @@ const RL_MAX_NODES_MULTI: usize = 4_096;
 const RL_MAX_EDGES: usize = 98_304;
 const RL_MAX_BRANCHES: usize = 98_304;
 
-const RL_VL_MAX_NODES: usize = 16_384;
-const RL_VL_MAX_EDGES: usize = 98_304;
-const RL_VL_MAX_BRANCHES: usize = 98_304;
+const RL_VL_MAX_NODES: usize = 14_336;
+const RL_VL_MAX_EDGES: usize = 86_016;
+const RL_VL_MAX_BRANCHES: usize = 86_016;
 
 const INV_VP1: [f32; 256] = {
     let mut tbl = [0.0f32; 256];
@@ -4219,14 +4305,14 @@ fn compute_spec_search_fingerprint(
 /// 平坦复用的显式 Chance-Node + 有界 DAG 置换表搜索 Arena（SoA 紧凑布局）：
 /// - `nodes`: 热路径 64B 对齐决策节点
 /// - `node_states`: 冷状态数组（与 `nodes` 等长）
-/// - `node_u_std`: 冷数组（每节点 4B），记录 `ICXV` HL-Gauss `U_RAW` 的 `u_std`（`EXPV` 及终局节点为 `0.0`），供内曼最优机会分支分配使用，绝不膨胀热 64B `RlDecisionNode`
+/// - `node_u_std`: 量化 1B 冷数组（每节点 1B，[0, 0.60] 映射到 u8 0..=255），记录 `ICXV` HL-Gauss `U_RAW` 的 `u_std`（`EXPV` 及终局节点为 `0`），供内曼最优机会分支分配使用，绝不膨胀热 64B `RlDecisionNode`
 /// - `edges`: 紧凑 32B 动作边（2 条/缓存行）
 /// - `branches`: 16B 显式机会分支（4 条/缓存行）
 /// - `legacy_*_undisc`: 仅旧版 `EXPV v1..v4` 模型按需分配，`EXPV v5` / `ICXV` 保持 0 字节
 struct RlPuctArena {
     nodes: Vec<RlDecisionNode>,
     node_states: Vec<ExpertState>,
-    node_u_std: Vec<f32>,
+    node_u_std: Vec<u8>,
     edges: Vec<RlActionEdge>,
     branches: Vec<RlChanceBranch>,
     /// Legacy EXPV v1..v4 undiscounted edge values `[q_undisc, q_undisc_raw]` (empty for v5/ICXV)
@@ -4422,7 +4508,7 @@ impl RlPuctArena {
 
         let mut new_nodes: Vec<RlDecisionNode> = Vec::with_capacity(512);
         let mut new_states: Vec<ExpertState> = Vec::with_capacity(512);
-        let mut new_u_std: Vec<f32> = Vec::with_capacity(512);
+        let mut new_u_std: Vec<u8> = Vec::with_capacity(512);
         let mut new_edges: Vec<RlActionEdge> = Vec::with_capacity(3072);
         let mut new_branches: Vec<RlChanceBranch> = Vec::with_capacity(2048);
         let mut new_leg_nodes: Vec<[f32; 3]> = if has_legacy {
@@ -4484,7 +4570,7 @@ impl RlPuctArena {
             node.edge_start = new_e_start;
             new_nodes.push(node);
             new_states.push(state);
-            new_u_std.push(self.node_u_std.get(old_idx).copied().unwrap_or(0.0));
+            new_u_std.push(self.node_u_std.get(old_idx).copied().unwrap_or(0));
             if has_legacy {
                 new_leg_nodes.push(self.legacy_node_undisc[old_idx]);
             }
@@ -4566,6 +4652,8 @@ struct RlLeafEval {
     undisc_raw: f32,
     completed: f32,
     max_qual: f32,
+    #[allow(dead_code)]
+    q_ratio: Option<f32>,
     expected_steps: Option<f32>,
     u_std: f32,
 }
@@ -4595,6 +4683,17 @@ fn is_dominated_full_dur_mend(
         action,
         ExpertAction::ImmaculateMend | ExpertAction::MasterMend
     ) && state.durability >= spec.max_durability
+}
+
+/// 物理上严格劣势或冗余的动作（满耐回耐 + 已激活时重复释放最终确认）
+#[inline]
+fn is_dominated_rl_action(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    action: ExpertAction,
+) -> bool {
+    is_dominated_full_dur_mend(state, spec, action)
+        || (action == ExpertAction::FinalAppraisal && state.buffs.final_appraisal > 0)
 }
 
 /// 零堆分配栈上合法动作枚举 + 低耐生存护栏过滤（可选叠加 ProgressFinishOracle 安全掩码）：
@@ -4632,7 +4731,7 @@ fn legal_safe_actions_stack(
             all_len += 1;
             all_mask[i] = true;
             let hazard = is_rl_guarded_hazard(state, spec, act, has_recovery)
-                || is_dominated_full_dur_mend(state, spec, act);
+                || is_dominated_rl_action(state, spec, act);
             if !hazard {
                 safe_legal[safe_len] = act;
                 safe_len += 1;
@@ -4697,7 +4796,7 @@ fn create_terminal_rl_node(
         _pad: [0; 2],
     });
     arena.node_states.push(state);
-    arena.node_u_std.push(0.0);
+    arena.node_u_std.push(0);
     if !eval_ctx.is_conditioned_v5 {
         arena
             .legacy_node_undisc
@@ -4748,7 +4847,7 @@ fn expand_rl_node(
             _pad: [0; 2],
         });
         arena.node_states.push(state);
-        arena.node_u_std.push(0.0);
+        arena.node_u_std.push(0);
         if !eval_ctx.is_conditioned_v5 {
             arena.legacy_node_undisc.push([0.0, 0.0, 0.0]);
         }
@@ -4761,6 +4860,7 @@ fn expand_rl_node(
                 undisc_raw: 0.0,
                 completed: 0.0,
                 max_qual: 0.0,
+                q_ratio: None,
                 expected_steps: Some(0.0),
                 u_std: 0.0,
             },
@@ -4833,7 +4933,7 @@ fn expand_rl_node(
         _pad: [0; 2],
     });
     arena.node_states.push(state);
-    arena.node_u_std.push(eval.u_std);
+    arena.node_u_std.push(encode_u_std_u8(eval.u_std));
     if !eval_ctx.is_conditioned_v5 {
         arena
             .legacy_node_undisc
@@ -4929,37 +5029,48 @@ fn ensure_chance_branches_expanded(
 const NEYMAN_STD_MIN: f32 = 0.15;
 const NEYMAN_STD_MAX: f32 = 0.55;
 const NEYMAN_STD_NEUTRAL: f32 = 0.30;
+const NEYMAN_U8_MAX_STD: f32 = 0.60;
 
 #[inline(always)]
-fn chance_branches_have_neyman_std(branches: &[RlChanceBranch], node_u_std: &[f32]) -> bool {
+fn encode_u_std_u8(s: f32) -> u8 {
+    if !s.is_finite() || s <= 1e-6 {
+        0
+    } else {
+        ((s / NEYMAN_U8_MAX_STD).clamp(0.0, 1.0) * 255.0)
+            .round()
+            .clamp(1.0, 255.0) as u8
+    }
+}
+
+#[inline(always)]
+fn decode_u_std_u8(b: u8) -> f32 {
+    (f32::from(b) / 255.0) * NEYMAN_U8_MAX_STD
+}
+
+#[inline(always)]
+fn chance_branches_have_neyman_std(branches: &[RlChanceBranch], node_u_std: &[u8]) -> bool {
     for b in branches {
-        if b.child_node != NO_RL_CHILD {
-            let s = node_u_std
-                .get(b.child_node as usize)
-                .copied()
-                .unwrap_or(0.0);
-            if s.is_finite() && s > 1e-6 {
-                return true;
-            }
+        if b.child_node != NO_RL_CHILD
+            && node_u_std.get(b.child_node as usize).copied().unwrap_or(0) > 0
+        {
+            return true;
         }
     }
     false
 }
 
 #[inline(always)]
-fn neyman_branch_weight(b: &RlChanceBranch, node_u_std: &[f32], fallback_std: f32) -> f32 {
-    let sigma = if b.child_node != NO_RL_CHILD {
-        let raw = node_u_std
-            .get(b.child_node as usize)
-            .copied()
-            .unwrap_or(0.0);
-        if raw.is_finite() {
-            raw.clamp(NEYMAN_STD_MIN, NEYMAN_STD_MAX)
-        } else {
-            fallback_std
-        }
+fn neyman_branch_weight(b: &RlChanceBranch, node_u_std: &[u8], fallback_std: f32) -> f32 {
+    let safe_fallback = if fallback_std.is_finite() {
+        fallback_std.clamp(NEYMAN_STD_MIN, NEYMAN_STD_MAX)
     } else {
-        fallback_std
+        NEYMAN_STD_NEUTRAL
+    };
+    let sigma = if b.child_node != NO_RL_CHILD {
+        let raw_u8 = node_u_std.get(b.child_node as usize).copied().unwrap_or(0);
+        decode_u_std_u8(raw_u8).clamp(NEYMAN_STD_MIN, NEYMAN_STD_MAX)
+    } else {
+        safe_fallback
     };
     b.prob * sigma
 }
@@ -4976,7 +5087,7 @@ fn neyman_branch_weight(b: &RlChanceBranch, node_u_std: &[f32], fallback_std: f3
 fn select_chance_branch_deficit(
     branches: &[RlChanceBranch],
     edge_visits: u32,
-    node_u_std: &[f32],
+    node_u_std: &[u8],
     parent_u_std: f32,
     jitter: f32,
     rng: &mut FastRng,
@@ -5488,7 +5599,7 @@ fn step_through_chance_node(
     } else {
         0.0f32
     };
-    let parent_u_std = arena.node_u_std.get(cur_idx).copied().unwrap_or(0.0);
+    let parent_u_std = decode_u_std_u8(arena.node_u_std.get(cur_idx).copied().unwrap_or(0));
     let local_bi = select_chance_branch_deficit(
         &arena.branches[c_start..c_start + c_len],
         edge_visits,
@@ -5814,6 +5925,7 @@ fn rl_terminal_eval(
             undisc_raw,
             completed: 1.0,
             max_qual,
+            q_ratio: None,
             expected_steps: Some(0.0),
             u_std: 0.0,
         }
@@ -5823,6 +5935,7 @@ fn rl_terminal_eval(
             undisc_raw: 0.0,
             completed: 0.0,
             max_qual: 0.0,
+            q_ratio: None,
             expected_steps: Some(BROKEN_TERMINAL_PENALTY_STEPS),
             u_std: 0.0,
         }
@@ -6129,13 +6242,9 @@ fn run_rl_puct_worker_persistent_ex(
     seed: u64,
     atm_spec: Option<AtmBudgetSpec>,
 ) -> RlPuctWorkerResult {
-    const MAX_ACTIONS_PER_NODE: usize = 12;
     let eval_ctx = RlStaticEvalContext::new(spec, neural, u_eff, cfg.max_steps_limit);
-    let (root_prior_temp, root_prior_floor) = if eval_ctx.is_universal_v2 {
-        (1.15f32, 0.02f32)
-    } else {
-        (1.0f32, 0.0f32)
-    };
+    let max_actions_per_node = eval_ctx.max_actions_per_node();
+    let (root_prior_temp, root_prior_floor) = eval_ctx.root_prior_temp_and_floor();
     let root_idx = prepare_persistent_root(
         tree,
         root_state,
@@ -6145,7 +6254,7 @@ fn run_rl_puct_worker_persistent_ex(
         cfg,
         false,
         u_eff,
-        MAX_ACTIONS_PER_NODE,
+        max_actions_per_node,
         root_prior_temp,
         root_prior_floor,
         root_safe_mask,
@@ -6224,22 +6333,23 @@ fn run_rl_puct_worker_with_arena_ctx(
     max_nodes: usize,
     atm_spec: Option<AtmBudgetSpec>,
 ) -> RlPuctWorkerResult {
-    const MAX_ACTIONS_PER_NODE: usize = 12;
     const MAX_DEPTH: usize = 48;
 
+    let max_actions_per_node = eval_ctx.max_actions_per_node();
     let model_version = neural.model().format_version();
     let is_universal_v2 = eval_ctx.is_universal_v2;
     let is_conditioned_v5 = eval_ctx.is_conditioned_v5;
     let gamma = effective_rl_discount_gamma_for_model(cfg, model_version);
-    let (fpu_reduction, root_prior_temp, root_prior_floor, eff_c_puct) = if is_universal_v2 {
+    let (root_prior_temp, root_prior_floor) = eval_ctx.root_prior_temp_and_floor();
+    let (fpu_reduction, eff_c_puct) = if is_universal_v2 {
         let c = if (cfg.c_puct - 1.25).abs() < 1e-6 {
             1.35
         } else {
             cfg.c_puct
         };
-        (0.08f32, 1.15f32, 0.02f32, c)
+        (0.08f32, c)
     } else {
-        (0.10f32, 1.0f32, 0.0f32, cfg.c_puct)
+        (0.10f32, cfg.c_puct)
     };
     let legacy_disc_w = if is_universal_v2 {
         0.15 + 0.85 * u_eff
@@ -6261,7 +6371,7 @@ fn run_rl_puct_worker_with_arena_ctx(
             spec,
             eval_ctx,
             neural,
-            MAX_ACTIONS_PER_NODE,
+            max_actions_per_node,
             root_prior_temp,
             root_safe_mask,
             arena,
@@ -6293,7 +6403,7 @@ fn run_rl_puct_worker_with_arena_ctx(
                 break;
             }
         }
-        if arena.is_at_capacity(max_nodes, MAX_ACTIONS_PER_NODE) {
+        if arena.is_at_capacity(max_nodes, max_actions_per_node) {
             break;
         }
 
@@ -6371,7 +6481,7 @@ fn run_rl_puct_worker_with_arena_ctx(
                 eval_ctx,
                 neural,
                 cfg,
-                MAX_ACTIONS_PER_NODE,
+                max_actions_per_node,
                 max_nodes,
                 jitter,
                 &mut rng,
@@ -6579,11 +6689,8 @@ impl PersistentSearchPool {
             u_eff,
             cfg.max_steps_limit,
         ));
-        let (root_prior_temp, root_prior_floor) = if eval_ctx.is_universal_v2 {
-            (1.15f32, 0.02f32)
-        } else {
-            (1.0f32, 0.0f32)
-        };
+        let max_actions_per_node = eval_ctx.max_actions_per_node();
+        let (root_prior_temp, root_prior_floor) = eval_ctx.root_prior_temp_and_floor();
         let (root_idx, step_root_visits_start) = {
             let mut tree = self
                 .shared_vl_tree
@@ -6604,7 +6711,7 @@ impl PersistentSearchPool {
                 cfg,
                 false,
                 u_eff,
-                12,
+                max_actions_per_node,
                 root_prior_temp,
                 root_prior_floor,
                 root_safe_mask.as_ref(),
@@ -6730,7 +6837,7 @@ impl Drop for PersistentSearchPool {
 fn select_chance_branch_deficit_vl(
     branches: &[RlChanceBranch],
     edge_eff_visits: u32,
-    node_u_std: &[f32],
+    node_u_std: &[u8],
     parent_u_std: f32,
     jitter: f32,
     rng: &mut FastRng,
@@ -6853,16 +6960,18 @@ fn select_chance_branch_deficit_vl(
     best_i
 }
 
+const MAX_PRECOMPUTED_LEAF_ACTIONS: usize = 16;
+
 struct PrecomputedLeaf {
     state: ExpertState,
     eval: RlLeafEval,
-    actions: [ExpertAction; 12],
-    priors: [f32; 12],
-    log_probs: [f32; 12],
+    actions: [ExpertAction; MAX_PRECOMPUTED_LEAF_ACTIONS],
+    priors: [f32; MAX_PRECOMPUTED_LEAF_ACTIONS],
+    log_probs: [f32; MAX_PRECOMPUTED_LEAF_ACTIONS],
     edge_len: usize,
 }
 
-/// Phase 2：完全在锁外并行执行的 SIMD 神经网络叶节点推理与 Top-12 先验排序
+/// Phase 2：完全在锁外并行执行的 SIMD 神经网络叶节点推理与 Top-K（EXPV=12 / ICXV=16）先验排序
 fn evaluate_leaf_lockfree(
     state: ExpertState,
     spec: &ExpertRecipeSpec,
@@ -6870,7 +6979,9 @@ fn evaluate_leaf_lockfree(
     neural: &MlpPolicyValueEvaluator,
     cfg: &ExpertSolverConfig,
 ) -> PrecomputedLeaf {
-    const MAX_ACTIONS_PER_NODE: usize = 12;
+    let max_actions_per_node = eval_ctx
+        .max_actions_per_node()
+        .min(MAX_PRECOMPUTED_LEAF_ACTIONS);
     let explicit_rem = explicit_remaining_steps(&state, cfg.max_steps_limit);
     let safe_stack = if explicit_rem.is_some_and(|r| r <= 6) {
         let horizon = remaining_steps_horizon(&state, cfg.max_steps_limit);
@@ -6892,21 +7003,22 @@ fn evaluate_leaf_lockfree(
                 undisc_raw: 0.0,
                 completed: 0.0,
                 max_qual: 0.0,
+                q_ratio: None,
                 expected_steps: Some(0.0),
                 u_std: 0.0,
             },
-            actions: [ExpertAction::MuscleMemory; 12],
-            priors: [0.0; 12],
-            log_probs: [f32::NEG_INFINITY; 12],
+            actions: [ExpertAction::MuscleMemory; MAX_PRECOMPUTED_LEAF_ACTIONS],
+            priors: [0.0; MAX_PRECOMPUTED_LEAF_ACTIONS],
+            log_probs: [f32::NEG_INFINITY; MAX_PRECOMPUTED_LEAF_ACTIONS],
             edge_len: 0,
         };
     }
     let (probs, log_probs, eval) = eval_ctx.eval_leaf(&state, &mask, 1.0, neural);
 
-    let mut out_actions = [ExpertAction::MuscleMemory; 12];
-    let mut out_priors = [0.0f32; 12];
-    let mut out_lps = [f32::NEG_INFINITY; 12];
-    let edge_len = if cand_len > MAX_ACTIONS_PER_NODE {
+    let mut out_actions = [ExpertAction::MuscleMemory; MAX_PRECOMPUTED_LEAF_ACTIONS];
+    let mut out_priors = [0.0f32; MAX_PRECOMPUTED_LEAF_ACTIONS];
+    let mut out_lps = [f32::NEG_INFINITY; MAX_PRECOMPUTED_LEAF_ACTIONS];
+    let edge_len = if cand_len > max_actions_per_node {
         let mut ranked = [(ExpertAction::MuscleMemory, 0.0f32, f32::NEG_INFINITY); RL_NUM_ACTIONS];
         for i in 0..cand_len {
             let act = candidates[i];
@@ -6915,7 +7027,7 @@ fn evaluate_leaf_lockfree(
         }
         ranked[..cand_len].sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut sum_p = 0.0f32;
-        for &(_, p, _) in &ranked[..MAX_ACTIONS_PER_NODE] {
+        for &(_, p, _) in &ranked[..max_actions_per_node] {
             sum_p += p;
         }
         let (inv_sum, log_norm) = if sum_p > 1e-6 {
@@ -6923,12 +7035,12 @@ fn evaluate_leaf_lockfree(
         } else {
             (1.0, 0.0)
         };
-        for (k, &(act, p, lp)) in ranked[..MAX_ACTIONS_PER_NODE].iter().enumerate() {
+        for (k, &(act, p, lp)) in ranked[..max_actions_per_node].iter().enumerate() {
             out_actions[k] = act;
             out_priors[k] = p * inv_sum;
             out_lps[k] = lp - log_norm;
         }
-        MAX_ACTIONS_PER_NODE
+        max_actions_per_node
     } else {
         for (k, &act) in candidates[..cand_len].iter().enumerate() {
             let ai = action_index(act);
@@ -6991,7 +7103,7 @@ fn insert_precomputed_leaf(
         _pad: [0; 2],
     });
     arena.node_states.push(leaf.state);
-    arena.node_u_std.push(leaf.eval.u_std);
+    arena.node_u_std.push(encode_u_std_u8(leaf.eval.u_std));
     if !is_conditioned_v5 {
         arena.legacy_node_undisc.push([
             leaf.eval.undisc_raw,
@@ -7021,9 +7133,9 @@ fn run_tree_vl_worker(
     atm_spec: Option<AtmBudgetSpec>,
     stop_flag: &AtomicBool,
 ) -> u64 {
-    const MAX_ACTIONS_PER_NODE: usize = 12;
     const MAX_DEPTH: usize = 48;
 
+    let max_actions_per_node = eval_ctx.max_actions_per_node();
     let model_version = neural.model().format_version();
     let is_universal_v2 = eval_ctx.is_universal_v2;
     let is_conditioned_v5 = eval_ctx.is_conditioned_v5;
@@ -7070,7 +7182,7 @@ fn run_tree_vl_worker(
             }
             if arena.is_at_capacity_ex(
                 RL_VL_MAX_NODES,
-                MAX_ACTIONS_PER_NODE,
+                max_actions_per_node,
                 RL_VL_MAX_EDGES,
                 RL_VL_MAX_BRANCHES,
             ) {
@@ -7193,7 +7305,8 @@ fn run_tree_vl_worker(
                 } else {
                     0.0f32
                 };
-                let parent_u_std = arena.node_u_std.get(cur_idx).copied().unwrap_or(0.0);
+                let parent_u_std =
+                    decode_u_std_u8(arena.node_u_std.get(cur_idx).copied().unwrap_or(0));
                 let local_bi = select_chance_branch_deficit_vl(
                     &arena.branches[c_start..c_start + c_len],
                     edge_eff_visits,
@@ -7284,7 +7397,7 @@ fn run_tree_vl_worker(
             let arena = &mut tree.arena;
             let inserted = if !arena.is_at_capacity_ex(
                 RL_VL_MAX_NODES,
-                MAX_ACTIONS_PER_NODE,
+                max_actions_per_node,
                 RL_VL_MAX_EDGES,
                 RL_VL_MAX_BRANCHES,
             ) {
@@ -7398,11 +7511,7 @@ fn run_rl_sh_det_worker_persistent(
     seed: u64,
 ) -> RlPuctWorkerResult {
     let eval_ctx = RlStaticEvalContext::new(spec, neural, u_eff, cfg.max_steps_limit);
-    let (root_prior_temp, root_prior_floor) = if eval_ctx.is_universal_v2 {
-        (1.15f32, 0.02f32)
-    } else {
-        (1.0f32, 0.0f32)
-    };
+    let (root_prior_temp, root_prior_floor) = eval_ctx.root_prior_temp_and_floor();
     let root_max_actions = sh_cfg.max_considered_actions.clamp(1, RL_NUM_ACTIONS);
     let root_idx = prepare_persistent_root(
         tree,
@@ -7681,23 +7790,24 @@ fn run_rl_sh_det_worker_with_arena_ctx(
     jitter: f32,
     max_nodes: usize,
 ) -> RlPuctWorkerResult {
-    const MAX_ACTIONS_PER_NODE: usize = 12;
     const MAX_DEPTH: usize = 48;
 
+    let max_actions_per_node = eval_ctx.max_actions_per_node();
     let model_version = neural.model().format_version();
     let is_universal_v2 = eval_ctx.is_universal_v2;
     let is_conditioned_v5 = eval_ctx.is_conditioned_v5;
     let gamma = effective_rl_discount_gamma_for_model(cfg, model_version);
-    // 与 PUCT 一致的温和根先验温度（1.15）+ 2% 均匀保底，防止过锐先验在 Top-12 阶段截断关键备选动作
-    let (fpu_reduction, root_prior_temp, root_prior_floor, eff_c_puct) = if is_universal_v2 {
+    // 与 PUCT 一致的温和根先验温度（1.15）+ EXPV 2% / ICXV 0.5% 均匀保底
+    let (root_prior_temp, root_prior_floor) = eval_ctx.root_prior_temp_and_floor();
+    let (fpu_reduction, eff_c_puct) = if is_universal_v2 {
         let c = if (cfg.c_puct - 1.25).abs() < 1e-6 {
             1.35
         } else {
             cfg.c_puct
         };
-        (0.08f32, 1.15f32, 0.02f32, c)
+        (0.08f32, c)
     } else {
-        (0.10f32, 1.0f32, 0.0f32, cfg.c_puct)
+        (0.10f32, cfg.c_puct)
     };
     let legacy_disc_w = if is_universal_v2 {
         0.15 + 0.85 * u_eff
@@ -7840,7 +7950,7 @@ fn run_rl_sh_det_worker_with_arena_ctx(
             );
             'sim_phases: for &(active_k, phase_sims) in &schedule {
                 for s in 0..phase_sims {
-                    if arena.is_at_capacity(max_nodes, MAX_ACTIONS_PER_NODE) {
+                    if arena.is_at_capacity(max_nodes, max_actions_per_node) {
                         break 'sim_phases;
                     }
                     let local_edge_idx = active[(s as usize) % active_k];
@@ -7858,7 +7968,7 @@ fn run_rl_sh_det_worker_with_arena_ctx(
                         lambda_eff,
                         legacy_disc_w,
                         gamma,
-                        MAX_ACTIONS_PER_NODE,
+                        max_actions_per_node,
                         MAX_DEPTH,
                         max_nodes,
                         jitter,
@@ -7911,7 +8021,7 @@ fn run_rl_sh_det_worker_with_arena_ctx(
                 let mut sweep_count = 0u32;
                 loop {
                     for &local_edge_idx in &active[..active_k] {
-                        if arena.is_at_capacity(max_nodes, MAX_ACTIONS_PER_NODE) {
+                        if arena.is_at_capacity(max_nodes, max_actions_per_node) {
                             break 'time_phases;
                         }
                         run_rl_sh_det_simulation_from_root_edge(
@@ -7928,7 +8038,7 @@ fn run_rl_sh_det_worker_with_arena_ctx(
                             lambda_eff,
                             legacy_disc_w,
                             gamma,
-                            MAX_ACTIONS_PER_NODE,
+                            max_actions_per_node,
                             MAX_DEPTH,
                             max_nodes,
                             jitter,
@@ -10860,7 +10970,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<RlChanceBranch>(), 16);
         assert_eq!(RL_MAX_EDGES, 98_304);
         assert_eq!(RL_MAX_NODES_SINGLE, 8_192);
-        assert_eq!(RL_VL_MAX_NODES, 16_384);
+        assert_eq!(RL_VL_MAX_NODES, 14_336);
+        assert_eq!(RL_VL_MAX_EDGES, 86_016);
+        assert_eq!(RL_VL_MAX_BRANCHES, 86_016);
 
         for &act in ExpertAction::ALL {
             assert_eq!(ExpertAction::ALL[action_index(act)], act);
@@ -11471,8 +11583,8 @@ mod tests {
             },
         ];
 
-        // 1. EXPV path (all node_u_std == 0.0): bit-identical to pure p_i (50/50)
-        let expv_stds = [0.0f32, 0.0f32];
+        // 1. EXPV path (all node_u_std == 0): bit-identical to pure p_i (50/50)
+        let expv_stds = [0u8, 0u8];
         let mut br_expv = base_branches;
         let mut br_pure = base_branches;
         let mut rng_a = FastRng::new(0x1111_2222);
@@ -11487,10 +11599,10 @@ mod tests {
         assert_eq!(br_expv[0].visits, 51);
         assert_eq!(br_expv[1].visits, 51);
 
-        // 2. ICXV Neyman path: equal prob (0.5/0.5), branch 0 low std (0.15), branch 1 high std (0.55)
+        // 2. ICXV Neyman path (quantized u8): equal prob (0.5/0.5), branch 0 low std (0.15), branch 1 high std (0.55)
         // Target shares: 0.15/0.70 = 21.43% vs 0.55/0.70 = 78.57%
-        let icxv_stds = [0.15f32, 0.55f32];
-        let clamped_stds = [0.01f32, 2.50f32]; // clamps identically to [0.15, 0.55]
+        let icxv_stds = [encode_u_std_u8(0.15), encode_u_std_u8(0.55)];
+        let clamped_stds = [encode_u_std_u8(0.01), encode_u_std_u8(2.50)]; // clamps identically to [0.15, 0.55]
         for (label, stds) in [("exact", &icxv_stds), ("clamped", &clamped_stds)] {
             let mut br_std = base_branches;
             let mut br_vl = base_branches;
@@ -11518,9 +11630,10 @@ mod tests {
         let mut br_unexp = base_branches;
         br_unexp[1].child_node = NO_RL_CHILD;
         let mut rng_u = FastRng::new(0x5555_6666);
+        let low_u8 = [encode_u_std_u8(0.15)];
         for n in 2..102u32 {
             // parent_u_std = 0.0 -> neutral fallback 0.30 -> target share 0.30/(0.15+0.30) = 66.7%
-            let i = select_chance_branch_deficit(&br_unexp, n, &[0.15f32], 0.0, 0.0, &mut rng_u);
+            let i = select_chance_branch_deficit(&br_unexp, n, &low_u8, 0.0, 0.0, &mut rng_u);
             br_unexp[i].visits += 1;
         }
         assert!(
@@ -11551,14 +11664,7 @@ mod tests {
         ];
         let mut rng_s = FastRng::new(0x7777_8888);
         for n in 2..102u32 {
-            let i = select_chance_branch_deficit_vl(
-                &br_rng,
-                n,
-                &[0.15f32, 0.55f32],
-                0.30,
-                0.0,
-                &mut rng_s,
-            );
+            let i = select_chance_branch_deficit_vl(&br_rng, n, &icxv_stds, 0.30, 0.0, &mut rng_s);
             br_rng[i].visits += 1;
         }
         assert!(
@@ -11751,7 +11857,20 @@ mod tests {
             }
         }
 
-        // 4. Verify EXPV v5 from_bytes still works with zero regression
+        // 4. Verify EXPV v5 from_bytes still works with zero regression and ShDetConfig defaults
+        let icxv_sh_solver = ExpertOnlineSolver::from_bytes(
+            &icxv_bytes,
+            ExpertSolverEngine::RlShDet,
+            ExpertSolverConfig::default(),
+        )
+        .expect("from_bytes ICXV sh_det");
+        assert!((icxv_sh_solver.effective_sh_det_config().c_scale - 0.20).abs() < 1e-6);
+        let icxv_override = icxv_sh_solver.with_sh_det_config(ShDetConfig {
+            c_scale: 0.35,
+            ..ShDetConfig::default()
+        });
+        assert!((icxv_override.effective_sh_det_config().c_scale - 0.35).abs() < 1e-6);
+
         let expv_solver = ExpertOnlineSolver::from_bytes(
             &expv_bytes,
             ExpertSolverEngine::RlPuct,
@@ -11762,9 +11881,43 @@ mod tests {
             },
         )
         .expect("from_bytes EXPV");
+        assert!((expv_solver.effective_sh_det_config().c_scale - 1.0).abs() < 1e-6);
         let expv_out = expv_solver.solve(&state, &spec);
         assert_eq!(expv_out.engine_used, ExpertSolverEngine::RlPuct);
         assert!(!expv_out.recommendations.is_empty());
+
+        // 5. P0-5: RlStaticEvalContext ICXV widens max_actions_per_node=16 & root_prior_floor=0.005 (EXPV stays 12/0.02)
+        let icxv_ctx = RlStaticEvalContext::new(&spec, &loaded_icxv, 0.0, None);
+        assert_eq!(icxv_ctx.max_actions_per_node(), 16);
+        assert!((icxv_ctx.root_prior_temp_and_floor().1 - 0.005).abs() < 1e-6);
+        let expv_ctx = RlStaticEvalContext::new(&spec, &loaded_expv, 0.0, None);
+        assert_eq!(expv_ctx.max_actions_per_node(), 12);
+        assert!((expv_ctx.root_prior_temp_and_floor().1 - 0.02).abs() < 1e-6);
+
+        // 6. P0-5: estimate_expected_quality_from_rl prefers ICXV q_ratio when Some(qr)
+        let eq_qr = estimate_expected_quality_from_rl(&state, &spec, 0.0, 0.0, Some(0.50));
+        assert_eq!(eq_qr, 4500);
+        let eq_legacy = estimate_expected_quality_from_rl(&state, &spec, 0.0, 0.0, None);
+        assert_eq!(eq_legacy, 0);
+
+        // 7. P0-5 & lumpfish P2-3: full-dur Mend and active FinalAppraisal pruned in legal_safe_actions_stack,
+        // and PureRl keeps non-zero expected_quality on dominated actions without mislabeling as lethal hazard
+        let mut fa_state = state;
+        fa_state.buffs.final_appraisal = 5;
+        assert!(is_dominated_rl_action(
+            &fa_state,
+            &spec,
+            ExpertAction::FinalAppraisal
+        ));
+        assert!(is_dominated_rl_action(
+            &fa_state,
+            &spec,
+            ExpertAction::ImmaculateMend
+        ));
+        let (safe_acts, safe_len, _) = legal_safe_actions_stack(&fa_state, &spec, None, 38);
+        assert!(!safe_acts[..safe_len].contains(&ExpertAction::FinalAppraisal));
+        assert!(!safe_acts[..safe_len].contains(&ExpertAction::ImmaculateMend));
+        assert!(!safe_acts[..safe_len].contains(&ExpertAction::MasterMend));
     }
 
     #[test]
@@ -11950,17 +12103,26 @@ mod tests {
             "set_seed must clear 4T shared_vl_tree"
         );
 
-        // 3. A-P2-1: NaN/Inf node_u_std in neyman_branch_weight falls back cleanly without NaN
-        let br = RlChanceBranch {
+        // 3. A-P2-1 + u8 quantization: NaN/Inf sanitize cleanly to 0, roundtrip precision < 0.003,
+        //    and non-finite fallback_std in neyman_branch_weight falls back cleanly to NEYMAN_STD_NEUTRAL
+        assert_eq!(encode_u_std_u8(f32::NAN), 0);
+        assert_eq!(encode_u_std_u8(f32::INFINITY), 0);
+        assert_eq!(encode_u_std_u8(-0.1), 0);
+        assert_eq!(encode_u_std_u8(0.0), 0);
+        for &v in &[0.15f32, 0.30, 0.45, 0.55] {
+            let rt = decode_u_std_u8(encode_u_std_u8(v));
+            assert!((rt - v).abs() < 0.003, "u8 roundtrip drift for {v}: {rt}");
+        }
+        let br_unexp = RlChanceBranch {
             prob: 0.5,
             visits: 1,
-            child_node: 0,
+            child_node: NO_RL_CHILD,
             vloss: 0,
             next_cond: CraftCondition::Normal,
             succeeded: true,
         };
-        let w_nan = neyman_branch_weight(&br, &[f32::NAN], NEYMAN_STD_NEUTRAL);
-        let w_inf = neyman_branch_weight(&br, &[f32::INFINITY], NEYMAN_STD_NEUTRAL);
+        let w_nan = neyman_branch_weight(&br_unexp, &[0u8], f32::NAN);
+        let w_inf = neyman_branch_weight(&br_unexp, &[0u8], f32::INFINITY);
         assert!(w_nan.is_finite() && (w_nan - 0.5 * NEYMAN_STD_NEUTRAL).abs() < 1e-6);
         assert!(w_inf.is_finite() && (w_inf - 0.5 * NEYMAN_STD_NEUTRAL).abs() < 1e-6);
 

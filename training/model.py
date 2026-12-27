@@ -10,10 +10,11 @@ Architecture locked to the ICXV v1 ABI:
     zero-initialized -> `0.5 * tanh(raw)` applied to both `delta_gamma` and `delta_beta`.
     Training applies `(1 + dg) * LN(x) + db`, which is algebraically identical to
     root-folding `eff_gamma = (1 + dg) * gamma`, `eff_beta = (1 + dg) * beta + db`.
-  - Dual 16-bin HL-Gauss (`U_raw` in [0, 1] with sigma/delta=0.50 to halve {0,1}
-    endpoint truncation bias; `E_steps` in [0, 160] with sigma/delta=0.75; linear bin
-    centers inclusive of endpoints) + 6 auxiliary heads (`P_comp, P_full, E[Q/Q_max],
-    P_tier_1..3`), packed contiguously into a 38-logit value head matching ICXV v1 `HEAD_SPEC`.
+  - Dual 16-bin HL-Gauss (`U_raw` with micro-expanded support [-0.04, 1.04] and
+    sigma/delta=0.60 so {0,1} endpoint bias drops to +-0.0033 with smooth gradients;
+    `E_steps` in [0, 160] with sigma/delta=0.75; linear bin centers inclusive of
+    endpoints) + 6 auxiliary heads (`P_comp, P_full, E[Q/Q_max], P_tier_1..3`),
+    packed contiguously into a 38-logit value head matching ICXV v1 `HEAD_SPEC`.
   - Balanced loss with KataGo Playout Cap masking (`is_full_search` masks policy KL).
 """
 
@@ -106,7 +107,7 @@ assert sum(g[2] for g in DEFAULT_FEATURE_SCHEMA_12) == FEATURE_DIM
 # (head_kind, offset, dim, transform, flags, range_min, range_max)
 # transform: 0=Identity, 1=Sigmoid, 4=HLGaussUniform
 DEFAULT_HEAD_SPEC_8: Tuple[Tuple[int, int, int, int, int, float, float], ...] = (
-    (1, 0, 16, 4, 1, 0.0, 1.0),      # U_RAW
+    (1, 0, 16, 4, 1, -0.04, 1.04),   # U_RAW (micro-expanded support eliminates {0,1} endpoint bias)
     (4, 16, 16, 4, 1, 0.0, 160.0),   # E_STEPS
     (2, 32, 1, 1, 1, 0.0, 1.0),      # P_COMP
     (3, 33, 1, 1, 1, 0.0, 1.0),      # P_FULL
@@ -439,8 +440,10 @@ class CraftV1Net(nn.Module):
         self.policy_head = nn.Linear(self.hidden_dim, self.num_actions, bias=True)
         self.value_head = nn.Linear(self.hidden_dim, self.num_value_logits, bias=True)
 
-        # HL-Gauss codecs (non-persistent buffers; sigma_ratio=0.50 on U_raw halves {0,1} endpoint bias)
-        self.hl_u = HLGaussCodec(0.0, 1.0, num_bins=16, sigma_ratio=0.50)
+        # HL-Gauss codecs (non-persistent buffers):
+        # U_raw uses micro-expanded support [-0.04, 1.04] + sigma_ratio=0.60 so E[0]=+0.0033
+        # and E[1]=0.9967 (cutting {0,1} truncation bias ~7.5x vs [0,1]/0.75 with smooth grads).
+        self.hl_u = HLGaussCodec(-0.04, 1.04, num_bins=16, sigma_ratio=0.60)
         self.hl_steps = HLGaussCodec(0.0, 160.0, num_bins=16, sigma_ratio=0.75)
 
     def _build_film_slot_map(self, apply_mask: int) -> Dict[int, int]:
@@ -502,7 +505,7 @@ class CraftV1Net(nn.Module):
         return {
             "policy_logits": out["policy_logits"],
             "value_logits": out["value_logits"],
-            "u_raw": self.hl_u.expected_value(out["u_logits"]),
+            "u_raw": self.hl_u.expected_value(out["u_logits"]).clamp(0.0, 1.0),
             "u_var": self.hl_u.variance(out["u_logits"]),
             "e_steps": self.hl_steps.expected_value(out["steps_logits"]),
             "steps_var": self.hl_steps.variance(out["steps_logits"]),
@@ -535,6 +538,7 @@ class CraftV1LossConfig:
     w_s: float = 0.12
     w_aux: float = 0.14
     mix_alpha: float = 0.5  # U_target = mix_alpha * v_mix + (1 - mix_alpha) * z_mc
+    broken_policy_weight: float = 0.50  # Policy-only multiplier for p_comp < 0.5 (zero value bias)
 
 
 def masked_policy_kl_per_sample(
@@ -591,9 +595,19 @@ def compute_v1_loss(
     )
     w_sum = w.sum().clamp_min(1e-8)
 
-    # 1. Policy KL masked by KataGo Playout Cap (`is_full_search == 1`), pure-tensor without CUDA-CPU sync
+    # 1. Policy KL masked by KataGo Playout Cap (`is_full_search == 1`), pure-tensor without CUDA-CPU sync.
+    #    Apply `broken_policy_weight` strictly to policy KL via `p_comp = aux_targets[:, 0]` so
+    #    value/steps/aux heads retain 100% unbiased sample weighting (zero Bayesian value shift).
     full_mask = (is_full_search > 0).float()
     pol_weights = w * full_mask
+    bpw = float(cfg.broken_policy_weight)
+    if bpw != 1.0:
+        p_comp = aux_targets[:, 0].float()
+        pol_weights = pol_weights * torch.where(
+            p_comp < 0.5,
+            torch.full_like(p_comp, bpw),
+            torch.ones_like(p_comp),
+        )
     if policy_weight is not None:
         pol_weights = pol_weights * policy_weight.float().clamp_min(0.0)
     pol_weight_sum = pol_weights.sum()

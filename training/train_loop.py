@@ -64,11 +64,13 @@ class TrainConfig:
     batch_size: int = 2048
     muon_lr: float = 1.2e-2
     adamw_lr: float = 1.5e-3
-    weight_decay: float = 1e-4
-    muon_weight_decay: float = 1e-2
+    weight_decay: float = 3e-3
+    muon_weight_decay: float = 2e-2
     film_weight_decay: float = 1e-2
+    value_head_weight_decay: float = 1e-2
     grad_clip: float = 1.0
     mix_alpha: float = 0.5
+    broken_policy_weight: float = 0.50
     w_policy: float = 1.0
     w_u: float = 0.18
     w_s: float = 0.12
@@ -91,6 +93,7 @@ class TrainConfig:
     stable_frac: float = 0.75
     freeze_backbone_value_only: bool = False  # Phase 3 calibration: freeze stem/film/blocks/head_ln/policy_head, calibrate value_head on pure z_mc
     value_calib_lr: float = 5e-4
+    value_calib_weight_decay: float = 1e-3
     shard_weights: Optional[Tuple[float, ...]] = None  # Optional per-shard sample_weight multipliers
     shard_policy_weights: Optional[Tuple[float, ...]] = None  # Optional per-shard policy KL multipliers
     val_holdout_frac: float = 0.0  # If >0 and val_shards empty, holds out tail fraction of newest shard
@@ -199,17 +202,24 @@ def evaluate_reader(
     mix_alpha: float = 0.5,
     use_bf16: bool = False,
     indices: Optional[np.ndarray] = None,
+    gpu_cache: Optional[Dict[str, torch.Tensor]] = None,
 ) -> Dict[str, float]:
     """Evaluate Policy KL (full-search masked), Top-1, Value MAE, ECE, Steps MAE, and Aux BCE."""
     was_training = model.training
     model.eval()
-    eval_idx = (
-        np.arange(0, len(reader), dtype=np.int64)
-        if indices is None
-        else np.asarray(indices, dtype=np.int64)
-    )
-    n = int(eval_idx.size)
+    if gpu_cache is not None:
+        n = int(gpu_cache["features"].shape[0])
+        eval_idx = None
+    else:
+        eval_idx = (
+            np.arange(0, len(reader), dtype=np.int64)
+            if indices is None
+            else np.asarray(indices, dtype=np.int64)
+        )
+        n = int(eval_idx.size)
     if n == 0:
+        if was_training:
+            model.train()
         return {}
 
     pol_kls: List[torch.Tensor] = []
@@ -223,8 +233,12 @@ def evaluate_reader(
     amp_enabled = use_bf16 and device.type == "cuda"
     for start in range(0, n, batch_size):
         end = min(n, start + batch_size)
-        idx = eval_idx[start:end]
-        batch = _records_to_tensors(reader.take(idx), device, non_blocking=False)
+        if gpu_cache is not None:
+            batch = {k: v[start:end] for k, v in gpu_cache.items()}
+        else:
+            assert eval_idx is not None
+            idx = eval_idx[start:end]
+            batch = _records_to_tensors(reader.take(idx), device, non_blocking=False)
         with torch.amp.autocast(
             device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled
         ):
@@ -354,7 +368,9 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
 
     if cfg.freeze_backbone_value_only:
         # Phase 3 value calibration: freeze stem/film/blocks/head_ln/policy_head;
-        # calibrate ONLY value_head with AdamW lr=value_calib_lr (default 5e-4) + pure z_mc (mix_alpha=0.0).
+        # strictly skip old optimizer/scheduler/swa/ema state dicts (load ONLY model_state_dict),
+        # build fresh AdamW(value_head, lr=5e-4, wd=1e-3), keep full value/steps/aux losses
+        # (`w_u`, `w_s`, `w_aux`) on pure `z_mc` (`mix_alpha=0.0`, `broken_policy_weight=1.0`).
         if cfg.resume_from:
             ckpt = torch.load(Path(cfg.resume_from), map_location="cpu", weights_only=False)
             model.load_state_dict(ckpt["model_state_dict"])
@@ -370,7 +386,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                     "is_muon": False,
                     "lr": cfg.value_calib_lr,
                     "base_lr": cfg.value_calib_lr,
-                    "weight_decay": cfg.weight_decay,
+                    "weight_decay": cfg.value_calib_weight_decay,
                 },
                 {
                     "name": "adamw_value_1d",
@@ -389,6 +405,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
             w_s=cfg.w_s,
             w_aux=cfg.w_aux,
             mix_alpha=0.0,
+            broken_policy_weight=1.0,
         )
     else:
         optimizer = build_muon_adamw_optimizer(
@@ -398,6 +415,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
             weight_decay=cfg.weight_decay,
             muon_weight_decay=cfg.muon_weight_decay,
             film_weight_decay=cfg.film_weight_decay,
+            value_head_weight_decay=cfg.value_head_weight_decay,
         )
         effective_mix_alpha = cfg.mix_alpha
         loss_cfg = CraftV1LossConfig(
@@ -406,6 +424,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
             w_s=cfg.w_s,
             w_aux=cfg.w_aux,
             mix_alpha=cfg.mix_alpha,
+            broken_policy_weight=cfg.broken_policy_weight,
         )
 
     with MultiShardReader(train_paths) as train_reader:
@@ -470,12 +489,14 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 wd_by_name = {
                     "muon_blocks_2d": cfg.muon_weight_decay,
                     "adamw_film_2d": cfg.film_weight_decay,
+                    "adamw_value_head_2d": cfg.value_head_weight_decay,
                     "adamw_other_2d": cfg.weight_decay,
                     "adamw_1d": 0.0,
                 }
                 lr_by_name = {
                     "muon_blocks_2d": cfg.muon_lr,
                     "adamw_film_2d": cfg.adamw_lr,
+                    "adamw_value_head_2d": cfg.adamw_lr,
                     "adamw_other_2d": cfg.adamw_lr,
                     "adamw_1d": cfg.adamw_lr,
                 }
@@ -510,6 +531,20 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                     scheduler.ensure_stable_horizon(
                         max(int(cfg.wsd_total_steps), global_step + run_steps + 1)
                     )
+                # Note: when cooldown_steps == 0 AND wsd_total_steps == 0 on resume,
+                # preserve any active standalone cooldown decay state across rounds (P0-4)!
+            elif cfg.freeze_backbone_value_only:
+                # Phase 3 calibration: fresh 4-epoch linear LR decay 1.0 -> 0.05 (5e-4 -> 2.5e-5)
+                if (
+                    cfg.cooldown_steps > 0
+                    and cfg.lr_segment_start is not None
+                    and cfg.lr_segment_end is not None
+                ):
+                    scheduler.enter_linear_segment(
+                        cfg.lr_segment_start, cfg.lr_segment_end, cfg.cooldown_steps
+                    )
+                else:
+                    scheduler.enter_linear_segment(1.0, 0.05, max(1, run_steps))
             elif (
                 cfg.cooldown_steps > 0
                 and cfg.lr_segment_start is not None
@@ -519,8 +554,10 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                     cfg.lr_segment_start, cfg.lr_segment_end, cfg.cooldown_steps
                 )
 
-            # Optional GPU preloading for max CUDA throughput on moderate shard sets
+            # Optional GPU preloading for max CUDA throughput (both train and holdout val!)
             gpu_cache: Optional[Dict[str, torch.Tensor]] = None
+            gpu_val_cache: Optional[Dict[str, torch.Tensor]] = None
+            gpu_perm_gen: Optional[torch.Generator] = None
             if cfg.preload_to_gpu and device.type == "cuda":
                 all_train_rec = train_reader.take(train_indices)
                 shard_ids_all = np.searchsorted(
@@ -535,6 +572,33 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 )
                 gpu_cache = _records_to_tensors(
                     all_train_rec, device, non_blocking=False, policy_weight=pol_w_all
+                )
+                gpu_perm_gen = torch.Generator(device=device)
+                gpu_perm_gen.manual_seed(cfg.seed)
+                if val_reader is not None and len(val_reader) > 0:
+                    val_all_idx = np.arange(0, len(val_reader), dtype=np.int64)
+                    gpu_val_cache = _records_to_tensors(
+                        val_reader.take(val_all_idx), device, non_blocking=False
+                    )
+                elif val_holdout_indices is not None and val_holdout_indices.size > 0:
+                    gpu_val_cache = _records_to_tensors(
+                        train_reader.take(val_holdout_indices), device, non_blocking=False
+                    )
+
+            pre_train_val_metrics: Dict[str, float] = {}
+            if (
+                cfg.freeze_backbone_value_only
+                and (val_reader is not None or val_holdout_indices is not None)
+            ):
+                pre_train_val_metrics = evaluate_reader(
+                    model,
+                    val_reader if val_reader is not None else train_reader,
+                    device,
+                    batch_size=max(cfg.batch_size, 4096),
+                    mix_alpha=effective_mix_alpha,
+                    use_bf16=use_bf16,
+                    indices=None if val_reader is not None else val_holdout_indices,
+                    gpu_cache=gpu_val_cache,
                 )
 
             rng = np.random.default_rng(cfg.seed)
@@ -556,7 +620,12 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
 
             for epoch in range(start_epoch, start_epoch + cfg.epochs):
                 model.train()
-                perm = rng.permutation(n_train)
+                if gpu_cache is not None:
+                    perm_gpu = torch.randperm(n_train, device=device, generator=gpu_perm_gen)
+                    perm_cpu = None
+                else:
+                    perm_gpu = None
+                    perm_cpu = rng.permutation(n_train)
                 ep_loss_sum = 0.0
                 ep_pol_sum = 0.0
                 ep_u_sum = 0.0
@@ -576,11 +645,13 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
 
                 for start in range(0, n_train, cfg.batch_size):
                     end = min(n_train, start + cfg.batch_size)
-                    local_idx = perm[start:end]
                     if gpu_cache is not None:
-                        idx_t = torch.from_numpy(local_idx).to(device=device, dtype=torch.long)
+                        assert perm_gpu is not None
+                        idx_t = perm_gpu[start:end]
                         batch = {k: v.index_select(0, idx_t) for k, v in gpu_cache.items()}
                     else:
+                        assert perm_cpu is not None
+                        local_idx = perm_cpu[start:end]
                         global_idx = train_indices[local_idx]
                         rec_batch = train_reader.take(global_idx)
                         pol_w_batch: Optional[np.ndarray] = None
@@ -710,6 +781,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                             mix_alpha=effective_mix_alpha,
                             use_bf16=use_bf16,
                             indices=None if val_reader is not None else val_holdout_indices,
+                            gpu_cache=gpu_val_cache,
                         )
                     )
                     val_wall_secs += max(0.0, time.perf_counter() - val_t0)
@@ -792,6 +864,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                     mix_alpha=effective_mix_alpha,
                     use_bf16=use_bf16,
                     indices=None if val_reader is not None else val_holdout_indices,
+                    gpu_cache=gpu_val_cache,
                 )
                 export_model = export_model_dev.to("cpu")
 
@@ -849,6 +922,7 @@ def run_training(cfg: TrainConfig) -> Dict[str, Any]:
                 "checkpoint_path": str(ckpt_path),
                 "exported_icxv": exported_files,
                 "verify_reports": verify_reports,
+                "pre_train_val_metrics": pre_train_val_metrics,
                 "final_val_swa": final_val_swa,
                 "history": history,
             }
@@ -876,11 +950,13 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> TrainConfig:
     p.add_argument("--batch-size", type=int, default=2048)
     p.add_argument("--muon-lr", type=float, default=1.2e-2)
     p.add_argument("--adamw-lr", type=float, default=1.5e-3)
-    p.add_argument("--weight-decay", type=float, default=1e-4)
-    p.add_argument("--muon-weight-decay", type=float, default=1e-2)
+    p.add_argument("--weight-decay", type=float, default=3e-3)
+    p.add_argument("--muon-weight-decay", type=float, default=2e-2)
     p.add_argument("--film-weight-decay", type=float, default=1e-2)
+    p.add_argument("--value-head-weight-decay", type=float, default=1e-2)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--mix-alpha", type=float, default=0.5)
+    p.add_argument("--broken-policy-weight", type=float, default=0.50)
     p.add_argument("--w-u", type=float, default=0.18)
     p.add_argument("--w-s", type=float, default=0.12)
     p.add_argument("--w-aux", type=float, default=0.14)
@@ -905,6 +981,7 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> TrainConfig:
     p.add_argument("--stable-frac", type=float, default=0.75)
     p.add_argument("--freeze-backbone-value-only", action="store_true")
     p.add_argument("--value-calib-lr", type=float, default=5e-4)
+    p.add_argument("--value-calib-weight-decay", type=float, default=1e-3)
     p.add_argument("--shard-weights", type=float, nargs="+", default=None)
     p.add_argument("--shard-policy-weights", type=float, nargs="+", default=None)
     p.add_argument("--val-holdout-frac", type=float, default=0.0)
@@ -944,8 +1021,10 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> TrainConfig:
         weight_decay=args.weight_decay,
         muon_weight_decay=args.muon_weight_decay,
         film_weight_decay=args.film_weight_decay,
+        value_head_weight_decay=args.value_head_weight_decay,
         grad_clip=args.grad_clip,
         mix_alpha=args.mix_alpha,
+        broken_policy_weight=args.broken_policy_weight,
         w_u=args.w_u,
         w_s=args.w_s,
         w_aux=args.w_aux,
@@ -967,6 +1046,7 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> TrainConfig:
         stable_frac=args.stable_frac,
         freeze_backbone_value_only=args.freeze_backbone_value_only,
         value_calib_lr=args.value_calib_lr,
+        value_calib_weight_decay=args.value_calib_weight_decay,
         shard_weights=tuple(args.shard_weights) if args.shard_weights is not None else None,
         shard_policy_weights=(
             tuple(args.shard_policy_weights) if args.shard_policy_weights is not None else None

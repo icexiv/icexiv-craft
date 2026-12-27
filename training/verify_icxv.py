@@ -262,6 +262,8 @@ class ParsedIcxv:
                     entry.range_min, entry.range_max, entry.dim, dtype=np.float32
                 )
                 val = (probs * centers[None, :]).sum(axis=-1)
+                if entry.head_kind == 1:  # U_RAW clamped to valid utility range [0, 1]
+                    val = np.clip(val, 0.0, 1.0)
             else:
                 raise IcxvFormatError(f"unsupported head transform={entry.transform}")
             out[key] = val

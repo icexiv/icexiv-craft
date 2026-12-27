@@ -163,8 +163,8 @@ pub fn canonical_head_spec_v1() -> HeadSpec {
                 dim: 16,
                 transform: HeadTransform::HLGaussUniform,
                 flags: 1,
-                range_min: 0.0,
-                range_max: 1.0,
+                range_min: -0.04,
+                range_max: 1.04,
             },
             HeadSpecEntry {
                 head_kind: HeadKind::ESteps,

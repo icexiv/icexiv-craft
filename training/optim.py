@@ -48,10 +48,11 @@ def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor
 def partition_v1_parameters(
     model: nn.Module,
 ) -> Dict[str, List[nn.Parameter]]:
-    """Partition model parameters into Muon 2D blocks, AdamW FiLM 2D, AdamW other 2D, and AdamW 1D."""
+    """Partition model parameters into Muon 2D blocks, AdamW FiLM 2D, AdamW value_head 2D, AdamW other 2D, and AdamW 1D."""
     groups: Dict[str, List[nn.Parameter]] = {
         "muon_blocks_2d": [],
         "adamw_film_2d": [],
+        "adamw_value_head_2d": [],
         "adamw_other_2d": [],
         "adamw_1d": [],
     }
@@ -64,6 +65,8 @@ def partition_v1_parameters(
             groups["muon_blocks_2d"].append(p)
         elif name.startswith("film."):
             groups["adamw_film_2d"].append(p)
+        elif name.startswith("value_head."):
+            groups["adamw_value_head_2d"].append(p)
         else:
             groups["adamw_other_2d"].append(p)
     return groups
@@ -182,13 +185,22 @@ def build_muon_adamw_optimizer(
     *,
     muon_lr: float = 1.2e-2,
     adamw_lr: float = 1.5e-3,
-    weight_decay: float = 1e-4,
-    muon_weight_decay: float = 1e-2,
+    weight_decay: float = 3e-3,
+    muon_weight_decay: float = 2e-2,
     film_weight_decay: float = 1e-2,
+    value_head_weight_decay: float = 1e-2,
     momentum: float = 0.95,
     ns_steps: int = 5,
 ) -> MuonAdamWHybrid:
-    """Build the canonical v1 Muon + AdamW hybrid optimizer for `CraftV1Net`."""
+    """Build the canonical v1 Muon + AdamW hybrid optimizer for `CraftV1Net`.
+
+    Per-group weight decay follows the SDE stationary RMS analysis:
+      - `muon_blocks_2d`: `2e-2` (holds trunk RMS ~0.44-0.56)
+      - `adamw_film_2d`: `1e-2`
+      - `adamw_value_head_2d`: `1e-2` (prevents 25x value_head norm blowup)
+      - `adamw_other_2d` (stem & policy_head): `3e-3`
+      - `adamw_1d` (biases & LayerNorm): `0.0`
+    """
     parts = partition_v1_parameters(model)
     param_groups = [
         {
@@ -206,6 +218,14 @@ def build_muon_adamw_optimizer(
             "lr": adamw_lr,
             "base_lr": adamw_lr,
             "weight_decay": film_weight_decay,
+        },
+        {
+            "name": "adamw_value_head_2d",
+            "params": parts["adamw_value_head_2d"],
+            "is_muon": False,
+            "lr": adamw_lr,
+            "base_lr": adamw_lr,
+            "weight_decay": value_head_weight_decay,
         },
         {
             "name": "adamw_other_2d",

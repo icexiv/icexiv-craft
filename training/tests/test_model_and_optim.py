@@ -95,18 +95,21 @@ class TestModelAndLoss(unittest.TestCase):
         self.assertLess(e_zero, 0.04)
         self.assertGreater(e_one, 0.96)
 
-        # Model defaults: U_raw uses sigma_ratio=0.50 (halving {0,1} endpoint bias to ~0.011),
-        # while E_steps keeps sigma_ratio=0.75.
+        # Model defaults: U_raw uses micro-expanded support [-0.04, 1.04] with sigma_ratio=0.60
+        # (cutting {0,1} endpoint bias from ±0.0246 to ~0.002 while keeping smooth interior gradients),
+        # while E_steps keeps [0, 160] with sigma_ratio=0.75.
         net = CraftV1Net(CraftV1Config(hidden_dim=32, num_blocks=1))
-        self.assertAlmostEqual(net.hl_u.sigma_ratio, 0.50, places=6)
+        self.assertAlmostEqual(net.hl_u.v_min, -0.04, places=6)
+        self.assertAlmostEqual(net.hl_u.v_max, 1.04, places=6)
+        self.assertAlmostEqual(net.hl_u.sigma_ratio, 0.60, places=6)
         self.assertAlmostEqual(net.hl_steps.sigma_ratio, 0.75, places=6)
         p_net_u = net.hl_u.target_probs(torch.tensor([0.0, 0.5, 1.0]))
         e_net_zero = float((p_net_u[0] * net.hl_u.centers).sum().item())
         e_net_mid = float((p_net_u[1] * net.hl_u.centers).sum().item())
         e_net_one = float((p_net_u[2] * net.hl_u.centers).sum().item())
-        self.assertLess(e_net_zero, 0.015)
+        self.assertLess(abs(e_net_zero), 0.005)
         self.assertAlmostEqual(e_net_mid, 0.5, places=5)
-        self.assertGreater(e_net_one, 0.985)
+        self.assertLess(abs(e_net_one - 1.0), 0.005)
 
         hl_s = HLGaussCodec(0.0, 160.0, num_bins=16, sigma_ratio=0.75)
         self.assertAlmostEqual(float(hl_s.centers[0].item()), 0.0, places=5)
@@ -204,6 +207,58 @@ class TestModelAndLoss(unittest.TestCase):
             places=5,
         )
 
+    def test_broken_policy_weight_scales_only_policy_loss(self) -> None:
+        torch.manual_seed(17)
+        model = CraftV1Net(CraftV1Config(backbone="preln_silu", hidden_dim=32, num_blocks=1))
+        bsz = 8
+        x = torch.randn(bsz, 128)
+        out = model(x)
+        legal = torch.ones(bsz, 38, dtype=torch.bool)
+        # Distinct policy targets on completed (first 4) vs broken (last 4) samples so weighted avg shifts
+        pi = torch.zeros(bsz, 38)
+        pi[:4, 0] = 1.0
+        pi[4:, 1] = 1.0
+        z_mc = torch.tensor([1.0, 0.9, 0.8, 0.7, 0.0, 0.0, 0.0, 0.0])
+        v_mix = z_mc.clone()
+        steps = torch.linspace(5.0, 40.0, bsz)
+        aux = torch.zeros(bsz, 6)
+        aux[:4, 0] = 1.0  # p_comp = 1.0 (completed)
+        aux[4:, 0] = 0.0  # p_comp = 0.0 (broken)
+        flags = torch.ones(bsz, dtype=torch.uint8)
+
+        _, m_unw = compute_v1_loss(
+            model,
+            out,
+            policy_target=pi,
+            legal_mask=legal,
+            z_mc=z_mc,
+            v_mix=v_mix,
+            steps_rem=steps,
+            aux_targets=aux,
+            is_full_search=flags,
+            loss_cfg=CraftV1LossConfig(broken_policy_weight=1.0),
+        )
+        _, m_bpw = compute_v1_loss(
+            model,
+            out,
+            policy_target=pi,
+            legal_mask=legal,
+            z_mc=z_mc,
+            v_mix=v_mix,
+            steps_rem=steps,
+            aux_targets=aux,
+            is_full_search=flags,
+            loss_cfg=CraftV1LossConfig(broken_policy_weight=0.50),
+        )
+        # Value, steps, and aux losses MUST remain 100% unbiased (identical!)
+        self.assertAlmostEqual(float(m_unw["loss_u"].item()), float(m_bpw["loss_u"].item()), places=6)
+        self.assertAlmostEqual(float(m_unw["loss_steps"].item()), float(m_bpw["loss_steps"].item()), places=6)
+        self.assertAlmostEqual(float(m_unw["loss_aux"].item()), float(m_bpw["loss_aux"].item()), places=6)
+        # Policy loss reflects broken-sample downweighting (distinct targets -> different weighted mean)
+        self.assertNotAlmostEqual(
+            float(m_unw["loss_policy"].item()), float(m_bpw["loss_policy"].item()), places=5
+        )
+
 
 class TestOptimAndSchedules(unittest.TestCase):
     def test_muon_newton_schulz_orthogonality_and_param_groups(self) -> None:
@@ -222,22 +277,28 @@ class TestOptimAndSchedules(unittest.TestCase):
         self.assertEqual(len(parts["muon_blocks_2d"]), 8)
         # 2 FiLM 2D matrices (fc1, fc2)
         self.assertEqual(len(parts["adamw_film_2d"]), 2)
-        # 3 other 2D matrices (stem, policy_head, value_head)
-        self.assertEqual(len(parts["adamw_other_2d"]), 3)
+        # 1 value_head 2D matrix
+        self.assertEqual(len(parts["adamw_value_head_2d"]), 1)
+        # 2 other 2D matrices (stem, policy_head)
+        self.assertEqual(len(parts["adamw_other_2d"]), 2)
 
         opt = build_muon_adamw_optimizer(model, muon_lr=1.2e-2, adamw_lr=1.5e-3, film_weight_decay=1e-2)
         by_name = {g["name"]: g for g in opt.param_groups}
         self.assertTrue(by_name["muon_blocks_2d"]["is_muon"])
         self.assertAlmostEqual(by_name["muon_blocks_2d"]["lr"], 1.2e-2)
-        self.assertAlmostEqual(by_name["muon_blocks_2d"]["weight_decay"], 1e-2)
+        self.assertAlmostEqual(by_name["muon_blocks_2d"]["weight_decay"], 2e-2)
         self.assertFalse(by_name["adamw_film_2d"]["is_muon"])
         self.assertAlmostEqual(by_name["adamw_film_2d"]["weight_decay"], 1e-2)
-        self.assertAlmostEqual(by_name["adamw_other_2d"]["weight_decay"], 1e-4)
+        self.assertAlmostEqual(by_name["adamw_value_head_2d"]["weight_decay"], 1e-2)
+        self.assertAlmostEqual(by_name["adamw_other_2d"]["weight_decay"], 3e-3)
         self.assertAlmostEqual(by_name["adamw_1d"]["weight_decay"], 0.0)
 
-        opt_custom = build_muon_adamw_optimizer(model, muon_weight_decay=2.5e-2, weight_decay=5e-4)
+        opt_custom = build_muon_adamw_optimizer(
+            model, muon_weight_decay=2.5e-2, value_head_weight_decay=8e-3, weight_decay=5e-4
+        )
         by_custom = {g["name"]: g for g in opt_custom.param_groups}
         self.assertAlmostEqual(by_custom["muon_blocks_2d"]["weight_decay"], 2.5e-2)
+        self.assertAlmostEqual(by_custom["adamw_value_head_2d"]["weight_decay"], 8e-3)
         self.assertAlmostEqual(by_custom["adamw_other_2d"]["weight_decay"], 5e-4)
 
     def test_wsd_resume_and_standalone_decay(self) -> None:

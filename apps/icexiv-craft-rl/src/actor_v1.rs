@@ -58,6 +58,21 @@ const FEAT_DIM: usize = AZSHARD_FEATURE_DIM as usize;
 const ACT_DIM: usize = AZSHARD_NUM_ACTIONS as usize;
 const NO_NODE: u32 = u32::MAX;
 
+/// Artificial anti-infinite-loop caps for unlimited-horizon self-play episodes.
+/// `val-ood-v1` keeps `MAX_EPISODE_STEPS = 85` for strict historical comparability.
+const SELF_PLAY_MAX_ADV_STEPS: usize = 120;
+const SELF_PLAY_MAX_TOTAL_STEPS: usize = 160;
+
+/// Tree-internal step penalty for broken / finite-horizon-timed-out terminal nodes during
+/// training search (strictly internal to search `q_score`; never alters `.azshard` `steps_rem`).
+const BROKEN_TERMINAL_PENALTY_STEPS: f32 = 64.0;
+
+/// Tree-internal completion tiebreaker bonus for pure hard-threshold / TopTier step tasks
+/// (`w_hq == 0 && w_tiers[0] == 0 && w_tiers[1] == 0 && w_tiers[2] > 0`), applied strictly
+/// via an independent `comp_sum` track in `q_score` so `u_sum`, `v_mix`, and `z_mc` stay
+/// 100% unbiased.
+const HARD_THRESHOLD_COMP_BONUS: f32 = 0.015;
+
 /// Build a Rayon thread pool for actor / Reanalyze / `val_ood_v1` (supports 24T+ cleanly).
 pub fn build_actor_thread_pool(num_threads: usize) -> rayon::ThreadPool {
     rayon::ThreadPoolBuilder::new()
@@ -779,9 +794,15 @@ pub struct ChancePuctConfig {
     pub root_dirichlet_eps: f32,
     pub c_visit: f32,
     pub c_scale: f32,
-    /// Optional anti-suicide completion floor for pure-step hard-threshold tasks during
-    /// training search (`0.025` in self-play/Reanalyze, strictly `0.0` in `val-ood-v1`).
-    pub completion_floor: f32,
+    /// Tree-internal step penalty applied to broken / finite-horizon-failed terminal nodes
+    /// during training search (`64.0` in self-play/Reanalyze, strictly `0.0` in `val-ood-v1`
+    /// and `--on-policy-calib`). Never modifies `.azshard` `steps_rem`.
+    pub broken_penalty_steps: f32,
+    /// Tree-internal completion tiebreaker bonus (`0.015` on hard-step tasks during self-play
+    /// and Reanalyze, strictly `0.0` in `val-ood-v1` and `--on-policy-calib`). Applied strictly
+    /// via `comp_sum` in `q_score` (`q_u + comp_bonus * (1 - q_u) * q_comp - lambda * q_steps`)
+    /// so `u_sum`, `v_mix`, and `z_mc` remain 100% unbiased.
+    pub comp_bonus: f32,
     /// Remaining advancing-step cap (`None` = unlimited).
     pub horizon_rem: Option<u16>,
 }
@@ -799,7 +820,8 @@ impl Default for ChancePuctConfig {
             root_dirichlet_eps: 0.25,
             c_visit: 50.0,
             c_scale: 0.20,
-            completion_floor: 0.0,
+            broken_penalty_steps: 0.0,
+            comp_bonus: 0.0,
             horizon_rem: None,
         }
     }
@@ -831,8 +853,10 @@ struct ChanceDecisionNode {
     state: ExpertState,
     visits: u32,
     u_sum: f32,
+    comp_sum: f32,
     steps_sum: f32,
     nn_u: f32,
+    nn_comp: f32,
     nn_steps: f32,
     edge_start: u32,
     edge_len: u8,
@@ -845,6 +869,7 @@ struct ChanceActionEdge {
     log_prob: f32,
     visits: u32,
     u_sum: f32,
+    comp_sum: f32,
     steps_sum: f32,
     /// Cached explicit Chance-Node branch slice in `arena.branches`.
     branch_start: u32,
@@ -909,32 +934,38 @@ fn legal_actions_and_mask(
 }
 
 #[inline]
+fn is_instant_break_action(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    act: ExpertAction,
+) -> bool {
+    let d_cost = ExpertSim::durability_cost(state, act);
+    if d_cost == 0 || d_cost < state.durability {
+        return false;
+    }
+    let p_gain = ExpertSim::progress_gain(state, spec, act);
+    state.buffs.final_appraisal > 0 || state.progress.saturating_add(p_gain) < spec.max_progress
+}
+
+#[inline]
 fn is_dominated_search_action(
     state: &ExpertState,
     spec: &ExpertRecipeSpec,
     act: ExpertAction,
 ) -> bool {
-    // Exclude strictly redundant 0-step FinalAppraisal re-cast while already active, and
-    // physically strictly dominated full-durability ImmaculateMend / MasterMend (pure CP burn).
-    (act == ExpertAction::FinalAppraisal && state.buffs.final_appraisal > 0)
+    // Prune at all search depths (sims > 0):
+    // 1. 100%-certain instant-break lethal actions (e.g. 20-dur Groundwork/PreparatoryTouch at dur <= 20)
+    // 2. Redundant 0-step FinalAppraisal re-cast while already active
+    // 3. Strictly dominated full-durability ImmaculateMend / MasterMend (pure CP burn)
+    is_instant_break_action(state, spec, act)
+        || (act == ExpertAction::FinalAppraisal && state.buffs.final_appraisal > 0)
         || (matches!(act, ExpertAction::ImmaculateMend | ExpertAction::MasterMend)
             && state.durability >= spec.max_durability)
 }
 
 #[inline]
-fn shaped_terminal_utility(
-    state: &ExpertState,
-    spec: &ExpertRecipeSpec,
-    quality_tiers: [u32; 3],
-    weights: UtilityWeights,
-    completion_floor: f32,
-) -> f32 {
-    let u = unified_terminal_reward(state, spec, quality_tiers, weights);
-    if completion_floor > 0.0 && state.is_completed(spec) {
-        (completion_floor + (1.0 - completion_floor) * u).min(1.0)
-    } else {
-        u
-    }
+fn tree_q_score(q_u: f32, q_comp: f32, q_steps: f32, comp_bonus: f32, lambda: f32) -> f32 {
+    q_u + comp_bonus * (1.0 - q_u) * q_comp - lambda * q_steps
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -955,7 +986,7 @@ fn expand_chance_decision_node(
     prior_temp: f32,
     safe_mask_override: Option<&[bool; NUM_ACTIONS]>,
     arena: &mut ChancePuctArena,
-) -> (usize, f32, f32) {
+) -> (usize, f32, f32, f32) {
     let (legal, legal_len, mut mask, _) = legal_actions_and_mask(&state, spec, supported_mask);
     if legal_len == 0 {
         let idx = arena.nodes.len();
@@ -963,13 +994,15 @@ fn expand_chance_decision_node(
             state,
             visits: 0,
             u_sum: 0.0,
+            comp_sum: 0.0,
             steps_sum: 0.0,
             nn_u: 0.0,
+            nn_comp: 0.0,
             nn_steps: 0.0,
             edge_start: arena.edges.len() as u32,
             edge_len: 0,
         });
-        return (idx, 0.0, 0.0);
+        return (idx, 0.0, 0.0, 0.0);
     }
 
     // Apply ProgressFinishOracle safe mask when provided (only if non-empty intersection)
@@ -1080,6 +1113,7 @@ fn expand_chance_decision_node(
                 log_prob: lp - log_norm,
                 visits: 0,
                 u_sum: 0.0,
+                comp_sum: 0.0,
                 steps_sum: 0.0,
                 branch_start: 0,
                 branch_len: 0,
@@ -1095,6 +1129,7 @@ fn expand_chance_decision_node(
                 log_prob: log_probs[ai],
                 visits: 0,
                 u_sum: 0.0,
+                comp_sum: 0.0,
                 steps_sum: 0.0,
                 branch_start: 0,
                 branch_len: 0,
@@ -1108,13 +1143,15 @@ fn expand_chance_decision_node(
         state,
         visits: 0,
         u_sum: 0.0,
+        comp_sum: 0.0,
         steps_sum: 0.0,
         nn_u: out.u_raw,
+        nn_comp: out.p_comp,
         nn_steps: out.expected_steps,
         edge_start,
         edge_len: edge_len as u8,
     });
-    (idx, out.u_raw, out.expected_steps)
+    (idx, out.u_raw, out.p_comp, out.expected_steps)
 }
 
 /// Run explicit Chance-Node + `ProgressFinishOracle` safe-mask PUCT search from `root_state`.
@@ -1233,18 +1270,14 @@ fn chance_puct_search_with_arena(
 
     // Root ProgressFinishOracle safe-action mask:
     // - For `sims == 0` (Pure-RL evaluation), keep the minimal `dur <= 10` finish guard so
-    //   `val-ood-v1 --sims 0` honestly evaluates the bare neural network policy without hiding
-    //   step-1/mid-craft policy flaws.
-    // - For `sims > 0` (self-play, Reanalyze, `val-ood-v1 --sims > 0`), extend the trigger via
-    //   `is_low_margin_for_finish` to cover 20-dur lethal `Groundwork`/`PreparatoryTouch` at
-    //   `dur = 15..20` and low-CP finish margins.
-    let root_h_u8 = cfg
-        .horizon_rem
-        .map(|h| h.min(u16::from(UNLIMITED_FINISH_HORIZON)) as u8);
+    //   `val-ood-v1 --sims 0` honestly evaluates the bare neural network policy.
+    // - For `sims > 0`, trigger on `quality_met || dur <= 10 || (dur <= 20 && cp <= 160) ||
+    //   horizon_rem <= 8` (avoids prematurely banning Rapid/Hasty on step 1 of high-CP D20/D25
+    //   recipes, while `is_instant_break_action` already prunes 100%-lethal 20-dur actions at all depths).
     let use_root_oracle = quality_met
         || root_state.durability <= 10
         || cfg.horizon_rem.is_some_and(|r| r <= 8)
-        || (cfg.sims > 0 && is_low_margin_for_finish(root_state, spec, root_h_u8));
+        || (cfg.sims > 0 && root_state.durability <= 20 && root_state.cp <= 160);
     let root_safe_res = use_root_oracle
         .then(|| with_tls_finish_oracle(|o| o.safe_action_mask(root_state, spec, oracle_horizon)));
     let root_safe_mask = root_safe_res
@@ -1312,7 +1345,7 @@ fn chance_puct_search_with_arena(
     arena.reset();
 
     // Root ALWAYS expands 100% of legal safe actions (no raw-prior Top-K truncation!).
-    let (root_idx, root_nn_u, root_nn_steps) = expand_chance_decision_node(
+    let (root_idx, root_nn_u, root_nn_comp, root_nn_steps) = expand_chance_decision_node(
         *root_state,
         spec,
         task.quality_tiers,
@@ -1332,6 +1365,7 @@ fn chance_puct_search_with_arena(
     );
     arena.nodes[root_idx].visits = 1;
     arena.nodes[root_idx].u_sum = root_nn_u;
+    arena.nodes[root_idx].comp_sum = root_nn_comp;
     arena.nodes[root_idx].steps_sum = root_nn_steps;
 
     let root_e_start = arena.nodes[root_idx].edge_start as usize;
@@ -1373,40 +1407,52 @@ fn chance_puct_search_with_arena(
         let mut cur_idx = root_idx;
         let mut adv_used_in_tree = 0u16;
 
-        let (leaf_u, leaf_steps) = loop {
+        let (leaf_u, leaf_comp, leaf_steps) = loop {
             let cur_state = arena.nodes[cur_idx].state;
             if cur_state.is_terminal(spec) {
-                let r = shaped_terminal_utility(
+                let r = unified_terminal_reward(
                     &cur_state,
                     spec,
                     task.quality_tiers,
                     task.utility_weights,
-                    cfg.completion_floor,
                 );
-                break (r, 0.0);
+                let is_comp = cur_state.is_completed(spec);
+                let c = if is_comp { 1.0 } else { 0.0 };
+                let s_pen = if is_comp {
+                    0.0
+                } else {
+                    cfg.broken_penalty_steps
+                };
+                break (r, c, s_pen);
             }
             if let Some(h_rem) = cfg.horizon_rem
                 && adv_used_in_tree >= h_rem
             {
-                break (0.0, 0.0);
+                break (0.0, 0.0, cfg.broken_penalty_steps);
             }
             if arena.path.len() >= cfg.max_depth {
                 let n = &arena.nodes[cur_idx];
-                break (n.nn_u, n.nn_steps);
+                break (n.nn_u, n.nn_comp, n.nn_steps);
             }
 
             let e_start = arena.nodes[cur_idx].edge_start as usize;
             let e_len = usize::from(arena.nodes[cur_idx].edge_len);
             if e_len == 0 {
-                break (0.0, 0.0);
+                break (0.0, 0.0, cfg.broken_penalty_steps);
             }
 
             let cur_node = &arena.nodes[cur_idx];
             let parent_visits = cur_node.visits.max(1);
-            let parent_score =
-                (cur_node.u_sum - lambda * cur_node.steps_sum) / parent_visits as f32;
+            let pv_f = parent_visits as f32;
+            let parent_score = tree_q_score(
+                cur_node.u_sum / pv_f,
+                cur_node.comp_sum / pv_f,
+                cur_node.steps_sum / pv_f,
+                cfg.comp_bonus,
+                lambda,
+            );
             let fpu_q = parent_score - cfg.fpu_reduction;
-            let c_sqrt_n = cfg.c_puct * (parent_visits as f32).sqrt();
+            let c_sqrt_n = cfg.c_puct * pv_f.sqrt();
 
             let mut best_edge_abs = e_start;
             let mut best_puct = f32::NEG_INFINITY;
@@ -1414,7 +1460,14 @@ fn chance_puct_search_with_arena(
                 let q = if edge.visits == 0 {
                     fpu_q
                 } else {
-                    (edge.u_sum - lambda * edge.steps_sum) / edge.visits as f32
+                    let ev_f = edge.visits as f32;
+                    tree_q_score(
+                        edge.u_sum / ev_f,
+                        edge.comp_sum / ev_f,
+                        edge.steps_sum / ev_f,
+                        cfg.comp_bonus,
+                        lambda,
+                    )
                 };
                 let score = q + c_sqrt_n * edge.prior / (1.0 + edge.visits as f32);
                 if score > best_puct {
@@ -1434,7 +1487,7 @@ fn chance_puct_search_with_arena(
                 let branches: Vec<StepBranch> =
                     ExpertSim::expand_chance_branches(&cur_state, spec, action);
                 if branches.is_empty() {
-                    break (0.0, 0.0);
+                    break (0.0, 0.0, cfg.broken_penalty_steps);
                 }
                 let b_start = arena.branches.len() as u32;
                 let b_len = branches.len().min(u8::MAX as usize);
@@ -1470,21 +1523,27 @@ fn chance_puct_search_with_arena(
 
             let next_state = arena.branches[picked_slot_idx].next_state;
             if next_state.is_terminal(spec) {
-                let r = shaped_terminal_utility(
+                let r = unified_terminal_reward(
                     &next_state,
                     spec,
                     task.quality_tiers,
                     task.utility_weights,
-                    cfg.completion_floor,
                 );
-                break (r, 0.0);
+                let is_comp = next_state.is_completed(spec);
+                let c = if is_comp { 1.0 } else { 0.0 };
+                let s_pen = if is_comp {
+                    0.0
+                } else {
+                    cfg.broken_penalty_steps
+                };
+                break (r, c, s_pen);
             }
             // Horizon exhausted without completing -> immediate terminal failure (0.0),
             // never expand & back up an NN estimate past the finite horizon cap!
             if let Some(h_rem) = cfg.horizon_rem
                 && adv_used_in_tree >= h_rem
             {
-                break (0.0, 0.0);
+                break (0.0, 0.0, cfg.broken_penalty_steps);
             }
 
             let existing = arena.branches[picked_slot_idx].child_node;
@@ -1509,7 +1568,7 @@ fn chance_puct_search_with_arena(
                     .filter(|r| r.has_guaranteed_safe)
                     .map(|r| &r.mask);
 
-                let (child_idx, child_u, child_steps) = expand_chance_decision_node(
+                let (child_idx, child_u, child_comp, child_steps) = expand_chance_decision_node(
                     next_state,
                     spec,
                     task.quality_tiers,
@@ -1530,13 +1589,15 @@ fn chance_puct_search_with_arena(
                 arena.branches[picked_slot_idx].child_node = child_idx as u32;
                 arena.nodes[child_idx].visits = 1;
                 arena.nodes[child_idx].u_sum = child_u;
+                arena.nodes[child_idx].comp_sum = child_comp;
                 arena.nodes[child_idx].steps_sum = child_steps;
-                break (child_u, child_steps);
+                break (child_u, child_comp, child_steps);
             }
         };
 
-        // Undiscounted dual-track backup (`gamma = 1.0`)
+        // Undiscounted triple-track backup (`gamma = 1.0`): unbiased u, comp, and penalized steps
         let backed_u = leaf_u;
+        let backed_comp = leaf_comp;
         let mut backed_steps = leaf_steps;
         for &(node_idx, edge_abs) in arena.path.iter().rev() {
             let edge = &mut arena.edges[edge_abs];
@@ -1545,23 +1606,26 @@ fn chance_puct_search_with_arena(
             }
             edge.visits += 1;
             edge.u_sum += backed_u;
+            edge.comp_sum += backed_comp;
             edge.steps_sum += backed_steps;
             if node_idx != root_idx {
                 let node = &mut arena.nodes[node_idx];
                 node.visits += 1;
                 node.u_sum += backed_u;
+                node.comp_sum += backed_comp;
                 node.steps_sum += backed_steps;
             }
         }
         let root_node = &mut arena.nodes[root_idx];
         root_node.visits += 1;
         root_node.u_sum += backed_u;
+        root_node.comp_sum += backed_comp;
         root_node.steps_sum += backed_steps;
         sims += 1;
     }
 
-    // Compute exact Completed-Q v_mix & improved policy target via `craft-rl`
-    // using CLEAN (un-noised) root priors/log-probs.
+    // Compute exact Completed-Q v_mix (100% unbiased from `u_sum`) & improved policy target
+    // (from `tree_q_score` with `comp_bonus` and `broken_penalty_steps`) using CLEAN root priors.
     let mut visits = [0u32; NUM_ACTIONS];
     let mut q_u_vals = [0.0f32; NUM_ACTIONS];
     let mut q_score_vals = [0.0f32; NUM_ACTIONS];
@@ -1573,8 +1637,11 @@ fn chance_puct_search_with_arena(
         visits[i] = edge.visits;
         if edge.visits > 0 {
             let vf = edge.visits as f32;
-            q_u_vals[i] = (edge.u_sum / vf).clamp(0.0, 1.0);
-            q_score_vals[i] = (edge.u_sum - lambda * edge.steps_sum) / vf;
+            let q_u = (edge.u_sum / vf).clamp(0.0, 1.0);
+            let q_c = (edge.comp_sum / vf).clamp(0.0, 1.0);
+            let q_s = edge.steps_sum / vf;
+            q_u_vals[i] = q_u;
+            q_score_vals[i] = tree_q_score(q_u, q_c, q_s, cfg.comp_bonus, lambda);
         }
     }
 
@@ -1591,8 +1658,14 @@ fn chance_puct_search_with_arena(
         &mut sigma[..root_e_len],
         &mut improved_probs[..root_e_len],
     );
-    // Re-compute improved policy using linearized score Q_u - lambda * Q_steps for step-cost alignment
-    let root_nn_score = root_nn_u - lambda * root_nn_steps;
+    // Re-compute improved policy using linearized score with comp_bonus + step-cost alignment
+    let root_nn_score = tree_q_score(
+        root_nn_u,
+        root_nn_comp,
+        root_nn_steps,
+        cfg.comp_bonus,
+        lambda,
+    );
     let _ = compute_completed_q_and_policy(
         &clean_root_log_probs[..root_e_len],
         &clean_root_priors[..root_e_len],
@@ -1676,11 +1749,12 @@ pub struct ActorV1Config {
     pub full_sample_weight: f32,
     /// Sample weight for fast-search records (default: `1.0`; policy loss masked via `is_full_search`).
     pub fast_sample_weight: f32,
-    /// Weight multiplier applied to non-completed (busted) self-play trajectories (default: `0.35`;
-    /// completed = `1.0`, artificial `MAX_EPISODE_STEPS` truncation = `0.0`).
+    /// Weight multiplier applied to non-completed (busted) self-play trajectories (default: `1.0`
+    /// so value/steps/aux heads have ZERO Bayesian shift; policy-only downweighting of broken
+    /// trajectories is performed in Python `compute_v1_loss` via `broken_policy_weight` on `p_comp`).
     pub busted_sample_weight: f32,
     /// When `true`, runs unbiased on-policy value-calibration rollouts (no Dirichlet noise,
-    /// greedy `select_temp = 0.0`, `completion_floor = 0.0`, uniform `sample_weight = 1.0`).
+    /// greedy `select_temp = 0.0`, `broken_penalty_steps = 0.0`, `comp_bonus = 0.0`, `sample_weight = 1.0`).
     pub on_policy_calib: bool,
     /// Base seed for deterministic multi-episode self-play.
     pub seed: u64,
@@ -1697,7 +1771,7 @@ impl Default for ActorV1Config {
             c_scale: ChancePuctConfig::default().c_scale,
             full_sample_weight: 1.0,
             fast_sample_weight: 1.0,
-            busted_sample_weight: 0.35,
+            busted_sample_weight: 1.0,
             on_policy_calib: false,
             seed: 0xAC70_2026_0001,
         }
@@ -1801,8 +1875,13 @@ fn play_single_self_play_episode(
     let mut horizon_timed_out = false;
     let mut step_cap_truncated = false;
 
-    let training_completion_floor = if !cfg.on_policy_calib && task.is_pure_step_quality() {
-        0.025
+    let broken_penalty_steps = if cfg.on_policy_calib {
+        0.0
+    } else {
+        BROKEN_TERMINAL_PENALTY_STEPS
+    };
+    let comp_bonus = if !cfg.on_policy_calib && task.is_hard_step_quality() {
+        HARD_THRESHOLD_COMP_BONUS
     } else {
         0.0
     };
@@ -1810,14 +1889,16 @@ fn play_single_self_play_episode(
 
     while !state.is_terminal(spec) {
         // Finite horizon is measured strictly in advancing steps (`adv_steps`), consistent with
-        // PUCT and `ProgressFinishOracle`; `MAX_EPISODE_STEPS` guards against infinite 0-step loops.
+        // PUCT and `ProgressFinishOracle`. Only unlimited-horizon episodes hitting the relaxed
+        // artificial anti-infinite-loop cap (`adv_steps >= 120 || total_steps >= 160`) are marked
+        // `step_cap_truncated` (`sample_weight = 0.0`); real `horizon_limit` timeouts stay `1.0`.
         if let Some(h_lim) = task.horizon_limit
             && adv_steps >= usize::from(h_lim)
         {
             horizon_timed_out = true;
             break;
         }
-        if total_steps >= MAX_EPISODE_STEPS {
+        if adv_steps >= SELF_PLAY_MAX_ADV_STEPS || total_steps >= SELF_PLAY_MAX_TOTAL_STEPS {
             step_cap_truncated = true;
             break;
         }
@@ -1834,7 +1915,8 @@ fn play_single_self_play_episode(
         let search_cfg = ChancePuctConfig {
             sims,
             c_scale: cfg.c_scale,
-            completion_floor: training_completion_floor,
+            broken_penalty_steps,
+            comp_bonus,
             root_prior_temp: if cfg.on_policy_calib {
                 1.0
             } else {
@@ -1845,8 +1927,9 @@ fn play_single_self_play_episode(
             horizon_rem,
             ..ChancePuctConfig::default()
         };
-        // Mid/endgame greedy execution (`adv_steps >= 12 || dur <= 20 || rem_p <= 5*bp`)
-        // aligns with `train.rs:794` to keep Monte-Carlo `z_mc` targets clean and unbiased.
+        // Mid/endgame greedy execution (`adv_steps >= 12 || dur <= 20 || rem_p <= 5*bp ||
+        // quality >= goal_q`) keeps Monte-Carlo `z_mc` targets clean; tighter opening temps
+        // (`<6: 0.75`, `6..12: 0.30`) match smoother `c_scale=0.20` search policies.
         let rem_p = spec.max_progress.saturating_sub(state.progress);
         let in_endgame = adv_steps >= 12
             || state.durability <= 20
@@ -1854,10 +1937,10 @@ fn play_single_self_play_episode(
             || (goal_q > 0 && state.quality >= goal_q);
         let select_temp = if cfg.on_policy_calib || in_endgame {
             0.0
-        } else if adv_steps < 8 {
-            0.85
+        } else if adv_steps < 6 {
+            0.75
         } else {
-            0.35
+            0.30
         };
 
         let search_seed = rng.next_u64();
@@ -2167,8 +2250,8 @@ pub fn run_reanalyze_trajectories_with_c_scale(
             .map(|(idx, tr)| {
                 let mut ep_recs = Vec::with_capacity(tr.states.len());
                 let mut ep_sims = 0u64;
-                let completion_floor = if tr.task.is_pure_step_quality() {
-                    0.025
+                let comp_bonus = if tr.task.is_hard_step_quality() {
+                    HARD_THRESHOLD_COMP_BONUS
                 } else {
                     0.0
                 };
@@ -2188,7 +2271,8 @@ pub fn run_reanalyze_trajectories_with_c_scale(
                     let search_cfg = ChancePuctConfig {
                         sims: reanalyze_sims,
                         c_scale,
-                        completion_floor,
+                        broken_penalty_steps: BROKEN_TERMINAL_PENALTY_STEPS,
+                        comp_bonus,
                         root_dirichlet_alpha: 0.0,
                         root_dirichlet_eps: 0.0,
                         horizon_rem,
@@ -2414,7 +2498,8 @@ fn eval_single_val_ood_case(
         let search_cfg = ChancePuctConfig {
             sims: sims_per_step,
             c_scale,
-            completion_floor: 0.0, // Strictly unbiased evaluation in val-ood-v1!
+            broken_penalty_steps: 0.0, // Strictly unbiased evaluation in val-ood-v1!
+            comp_bonus: 0.0,
             root_prior_temp: 1.0,
             root_dirichlet_alpha: 0.0,
             root_dirichlet_eps: 0.0,
@@ -3196,10 +3281,11 @@ mod tests {
 
     #[test]
     fn m42_c_scale_full_dur_mend_pruning_completion_floor_and_low_margin_mask() {
-        // 1. Default c_scale is aligned to 0.20 and default completion_floor is strictly 0.0
+        // 1. Default c_scale is aligned to 0.20 and default anti-suicide shaping is 0.0 (unbiased)
         let def_cfg = ChancePuctConfig::default();
         assert!((def_cfg.c_scale - 0.20).abs() < 1e-6);
-        assert_eq!(def_cfg.completion_floor, 0.0);
+        assert_eq!(def_cfg.broken_penalty_steps, 0.0);
+        assert_eq!(def_cfg.comp_bonus, 0.0);
 
         // 2. Full-durability ImmaculateMend / MasterMend MUST be pruned in sims>0 search even if
         //    an oracle puts huge prior logits on ImmaculateMend/MasterMend.
@@ -3282,32 +3368,46 @@ mod tests {
             "ImmaculateMend must remain available when durability < max_durability"
         );
 
-        // 3. completion_floor = 0.025 elevates safe completion over bust inside training search,
-        //    while val-ood-v1 (`eval_single_val_ood_case`) strictly reports unbiased 0.0 utility!
-        let hard_task = make_unit_task(300, 30_000, 60, 300, None, false, 0);
-        assert!(hard_task.is_pure_step_quality());
+        // 3. P0-2: Independent comp_sum + BROKEN_TERMINAL_PENALTY_STEPS keeps v_mix 100% UNBIASED
+        //    (0.0 on guaranteed non-full completion) while strictly preferring safe completion
+        //    over bust even at u=1.0!
+        let mut hard_task = make_unit_task(300, 30_000, 60, 300, None, false, 0);
+        hard_task.step_cost_u = 1.0; // Highest step-cost regime where 0.025 floor alone failed
+        assert!(hard_task.is_hard_step_quality());
         let mut low_st = ExpertState::initial(&hard_task.spec);
         low_st.step = 10;
         low_st.durability = 10;
-        low_st.cp = 0; // Only BasicSynthesis (completes with 0 quality) or HastyTouch/RapidSynthesis (can bust)
+        low_st.cp = 0;
         let zero_oracle = UniformConstantOracle {
             u_raw: 0.0,
             expected_steps: 5.0,
         };
-        let cfg_floor = ChancePuctConfig {
+        let cfg_anti_suicide = ChancePuctConfig {
             sims: 48,
-            completion_floor: 0.025,
+            broken_penalty_steps: BROKEN_TERMINAL_PENALTY_STEPS,
+            comp_bonus: HARD_THRESHOLD_COMP_BONUS,
             root_dirichlet_alpha: 0.0,
             root_dirichlet_eps: 0.0,
             ..ChancePuctConfig::default()
         };
-        let out_floor =
-            chance_puct_search_v1(&low_st, &hard_task, &zero_oracle, &cfg_floor, 0.0, 19)
-                .expect("floor search must succeed");
-        assert!(
-            out_floor.v_mix > 0.01,
-            "completion_floor=0.025 must produce positive v_mix on guaranteed non-full completion, got {}",
-            out_floor.v_mix
+        let out_anti = chance_puct_search_v1(
+            &low_st,
+            &hard_task,
+            &zero_oracle,
+            &cfg_anti_suicide,
+            0.0,
+            19,
+        )
+        .expect("anti-suicide search must succeed");
+        assert_eq!(
+            out_anti.v_mix, 0.0,
+            "P0-2: v_mix MUST remain 100% unbiased (0.0) on non-full hard-threshold completion, got {}",
+            out_anti.v_mix
+        );
+        assert_eq!(
+            out_anti.best_action,
+            ExpertAction::BasicSynthesis,
+            "with broken_penalty_steps=64 + comp_bonus=0.015 even at u=1.0, safe BasicSynthesis must beat bust"
         );
         // Meanwhile val-ood-v1 evaluation on a 1-step-to-complete hard-threshold craft with 0 quality
         // MUST report strictly 0.0 unbiased utility (completion_floor NEVER leaks into val-ood-v1!).
@@ -3358,15 +3458,13 @@ mod tests {
             );
         }
 
-        // 4. Low-margin root safety mask at dur=20 blocks 20-dur lethal PreparatoryTouch in sims>0
+        // 4. Instant-break pruning at all depths blocks 20-dur lethal PreparatoryTouch at dur=20
+        //    EVEN when CP is high (> 160), while preserving Rapid/Hasty on step-1 D20 high-CP recipes!
         let lethal_task = make_unit_task(1000, 10_000, 60, 300, None, false, 0);
         let mut dur20_st = ExpertState::initial(&lethal_task.spec);
         dur20_st.step = 8;
         dur20_st.durability = 20;
-        dur20_st.cp = 40; // Enough for PreparatoryTouch (40 CP, 20 dur -> instant bust!) but NOT mend; BasicSynthesis needs 30 dur? Wait: BasicSynthesis=360*2=720 < 1000, Groundwork=1080 >= 1000!
-        // Groundwork costs 18 CP, 20 dur, gains 1080 progress >= 1000 (safe finish!);
-        // PreparatoryTouch costs 40 CP, 20 dur, gains 0 progress -> instant bust!
-        assert!(is_low_margin_for_finish(&dur20_st, &lethal_task.spec, None));
+        dur20_st.cp = 240; // High CP: root oracle not triggered, yet instant-break pruning blocks PrepTouch!
         struct PrepTouchOracle;
         impl PolicyValueOracle for PrepTouchOracle {
             fn encode_features_128(
@@ -3402,11 +3500,22 @@ mod tests {
         assert_eq!(
             out_dur20.policy_target[action_index(ExpertAction::PreparatoryTouch)],
             0.0,
-            "is_low_margin_for_finish root mask must block 20-dur lethal PreparatoryTouch at dur=20"
+            "instant-break pruning must block 20-dur lethal PreparatoryTouch at dur=20"
         );
         assert_ne!(out_dur20.best_action, ExpertAction::PreparatoryTouch);
 
-        // 5. Normal self-play downweights busted trajectories to 0.35, while on_policy_calib keeps 1.0
+        // D20 step-1 high-CP recipe MUST NOT prematurely ban RapidSynthesis / HastyTouch
+        let d20_task = make_unit_task(4000, 12_000, 20, 300, None, false, 0);
+        let d20_init = ExpertState::initial(&d20_task.spec);
+        let out_d20 = chance_puct_search_v1(&d20_init, &d20_task, &zero_oracle, &cfg_s, 0.0, 29)
+            .expect("D20 step-1 search must succeed");
+        assert!(
+            out_d20.policy_target[action_index(ExpertAction::RapidSynthesis)] > 0.0,
+            "D20 step-1 with high CP must keep RapidSynthesis available"
+        );
+
+        // 5. P0-1: Both normal self-play and on_policy_calib keep sample_weight == 1.0 for all
+        //    non-artificially-truncated episodes (completed, busted, and finite-horizon timeout).
         let dir = tempdir().expect("tempdir");
         let sp_norm = dir.path().join("norm.azshard");
         let sp_cal = dir.path().join("cal.azshard");
@@ -3423,15 +3532,11 @@ mod tests {
         run_actor_v1_self_play(&cold, &cfg_norm, &sp_norm, None).expect("norm self-play");
         let (_, norm_recs) = read_shard_file(&sp_norm).expect("read norm shard");
         for r in &norm_recs {
-            if r.p_comp >= 0.5 {
-                assert!((r.sample_weight - 1.0).abs() < 1e-6);
-            } else {
-                assert!(
-                    (r.sample_weight - 0.35).abs() < 1e-6 || r.sample_weight == 0.0,
-                    "busted/truncated normal self-play record must have weight 0.35 or 0.0, got {}",
-                    r.sample_weight
-                );
-            }
+            assert!(
+                (r.sample_weight - 1.0).abs() < 1e-6 || r.sample_weight == 0.0,
+                "P0-1: sample_weight must stay 1.0 (unbiased) or 0.0 (artificial cap), got {}",
+                r.sample_weight
+            );
         }
         let cfg_cal = ActorV1Config {
             episodes: 16,

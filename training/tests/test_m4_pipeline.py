@@ -19,12 +19,14 @@ from training.run_m4_pipeline import (
     compute_shard_policy_weights,
     compute_val_ood_score,
     cooldown_round_lr_bounds,
+    evaluate_phase3_gate,
     latest_reanalyze_round_for,
     parse_actor_stdout,
     parse_args,
     prune_expired_round_artifacts,
     run_m4_pipeline,
     select_best_round,
+    select_cooldown_gate_winner,
     select_reanalyze_source_rounds,
 )
 from training.shard_format import (
@@ -68,14 +70,28 @@ class TestM4Pipeline(unittest.TestCase):
             self.assertEqual(cfg.rounds, PRESETS[name].rounds)
             self.assertEqual(cfg.cooldown_rounds, PRESETS[name].cooldown_rounds)
             self.assertEqual(cfg.val_pure_sims, 0)
-            self.assertAlmostEqual(cfg.muon_weight_decay, 1e-2)
+            self.assertAlmostEqual(cfg.muon_weight_decay, 2e-2)
+            self.assertAlmostEqual(cfg.value_head_weight_decay, 1e-2)
+            self.assertAlmostEqual(cfg.weight_decay, 3e-3)
+            self.assertAlmostEqual(cfg.broken_policy_weight, 0.50)
             self.assertAlmostEqual(cfg.c_scale, 0.20)
+            self.assertEqual(cfg.threads, 28)
             self.assertIsNone(cfg.preload_to_gpu)  # auto < 4 GiB
         self.assertEqual(PRESETS["full"].rounds, 24)
         self.assertEqual(PRESETS["full"].cooldown_rounds, 4)
+        self.assertEqual(PRESETS["full"].r0_epochs, 6)
+        self.assertEqual(PRESETS["full"].early_rounds, 10)
+        self.assertEqual(PRESETS["full"].early_epochs, 3)
         self.assertEqual(PRESETS["full"].epochs_per_round, 2)
+        self.assertEqual(PRESETS["full"].reanalyze_sims, 192)
         self.assertEqual(PRESETS["full"].calib_episodes, 12000)
         self.assertEqual(PRESETS["full"].calib_epochs, 4)
+        full_cfg = parse_args(["--preset", "full", "--run-dir", "/tmp/test_m4_full_sched"])
+        self.assertEqual(full_cfg.epochs_for_round(0), 6)
+        self.assertEqual(full_cfg.epochs_for_round(1), 3)
+        self.assertEqual(full_cfg.epochs_for_round(10), 3)
+        self.assertEqual(full_cfg.epochs_for_round(11), 2)
+        self.assertEqual(full_cfg.epochs_for_round(20), 2)
 
         custom = parse_args(
             [
@@ -509,86 +525,110 @@ class TestM4Pipeline(unittest.TestCase):
             self.assertIn("blocks_2d_l2_norm", r0["history"][-1])
             self.assertIn("value_max_abs", r0["history"][-1])
 
-            # Online Cooldown round 0 (1.0 -> 0.51, reset_swa=True, 2 epochs -> 2 SWA snapshots)
-            cd0 = run_training(
-                TrainConfig(
-                    train_shards=(str(s0),),
-                    out_dir=str(root / "cd0"),
-                    hidden_dim=32,
-                    num_blocks=1,
-                    epochs=2,
-                    batch_size=64,
-                    precision="fp32",
-                    disable_swa=False,
-                    swa_start_frac=0.0,
-                    export_source="ema",
-                    export_dtypes=(),
-                    verify_exports=False,
-                    resume_from=r0["checkpoint_path"],
-                    cooldown_steps=4,
-                    lr_segment_start=1.0,
-                    lr_segment_end=0.51,
-                    reset_swa=True,
-                    device="cpu",
-                    seed=101,
+            # P0-4 Online Cooldown state machine:
+            # R20 (c_idx=0): cooldown_steps = exact_4r_steps (16), wsd_total_steps = 0, reset_swa = True
+            # R21..R23 (c_idx=1..3): cooldown_steps = 0, wsd_total_steps = 0, reset_swa = False
+            # -> single monotonic linear decay 1.0 -> 0.755 -> 0.51 -> 0.265 -> 0.02 without bouncing,
+            #    and SWA accumulates across all 4 rounds (8 snapshots total)!
+            prev_ckpt = r0["checkpoint_path"]
+            cd_end_lrs = []
+            for c_idx in range(4):
+                cd_r = run_training(
+                    TrainConfig(
+                        train_shards=(str(s0 if c_idx % 2 == 0 else s1),),
+                        out_dir=str(root / f"cd{c_idx}"),
+                        hidden_dim=32,
+                        num_blocks=1,
+                        epochs=2,
+                        batch_size=64,
+                        precision="fp32",
+                        disable_swa=False,
+                        swa_start_frac=0.0,
+                        export_source="ema",
+                        export_dtypes=(),
+                        verify_exports=False,
+                        resume_from=prev_ckpt,
+                        cooldown_steps=(16 if c_idx == 0 else 0),
+                        wsd_total_steps=0,
+                        reset_swa=(c_idx == 0),
+                        device="cpu",
+                        seed=101 + c_idx,
+                    )
                 )
-            )
-            self.assertEqual(cd0["swa_snapshots"], 2)
-            self.assertAlmostEqual(cd0["history"][-1]["lr_scale"], 0.51, places=5)
+                self.assertEqual(cd_r["swa_snapshots"], 2 * (c_idx + 1))
+                cd_end_lrs.append(cd_r["history"][-1]["lr_scale"])
+                prev_ckpt = cd_r["checkpoint_path"]
+            for got, exp in zip(cd_end_lrs, [0.755, 0.51, 0.265, 0.02]):
+                self.assertAlmostEqual(got, exp, places=5)
 
-            # Online Cooldown round 1 (0.51 -> 0.02, reset_swa=False -> keeps cd0's 2 + adds 2 = 4 snaps)
-            cd1 = run_training(
-                TrainConfig(
-                    train_shards=(str(s1),),
-                    out_dir=str(root / "cd1"),
-                    hidden_dim=32,
-                    num_blocks=1,
-                    epochs=2,
-                    batch_size=64,
-                    precision="fp32",
-                    disable_swa=False,
-                    swa_start_frac=0.0,
-                    export_source="ema",
-                    export_dtypes=(),
-                    verify_exports=False,
-                    resume_from=cd0["checkpoint_path"],
-                    cooldown_steps=4,
-                    lr_segment_start=0.51,
-                    lr_segment_end=0.02,
-                    reset_swa=False,
-                    device="cpu",
-                    seed=102,
-                )
+            # 3-way Cooldown Gate selects best among best_stable / cooldown_end / cooldown_swa
+            self.assertEqual(
+                select_cooldown_gate_winner(
+                    {"best_stable": {"score": 0.90}, "cooldown_end": {"score": 0.85}, "cooldown_swa": {"score": 0.87}}
+                )[0],
+                "best_stable",
             )
-            self.assertEqual(cd1["swa_snapshots"], 4)
-            self.assertAlmostEqual(cd1["history"][-1]["lr_scale"], 0.02, places=5)
+            self.assertEqual(
+                select_cooldown_gate_winner(
+                    {"best_stable": {"score": 0.85}, "cooldown_end": {"score": 0.88}, "cooldown_swa": {"score": 0.91}}
+                )[0],
+                "cooldown_swa",
+            )
+
+            # Phase 3 gate validates score + U_MAE + E_STEPS MAE + Aux BCE non-regression
+            base_m = {"mean_utility": 0.80, "full_goal_rate": 0.78, "completion_rate": 0.95, "u_raw_mae": 0.08, "e_steps_mae": 6.0}
+            good_m = {"mean_utility": 0.82, "full_goal_rate": 0.80, "completion_rate": 0.96, "u_raw_mae": 0.075, "e_steps_mae": 5.8}
+            bad_s = {"mean_utility": 0.82, "full_goal_rate": 0.80, "completion_rate": 0.96, "u_raw_mae": 0.075, "e_steps_mae": 8.0}
+            self.assertTrue(
+                evaluate_phase3_gate(
+                    pre_pure=base_m, pre_search=base_m, post_pure=good_m, post_search=good_m,
+                    pre_holdout={"val_aux_bce": 0.30}, post_holdout={"val_aux_bce": 0.295},
+                )["accepted"]
+            )
+            self.assertFalse(
+                evaluate_phase3_gate(
+                    pre_pure=base_m, pre_search=base_m, post_pure=bad_s, post_search=bad_s,
+                    pre_holdout={"val_aux_bce": 0.30}, post_holdout={"val_aux_bce": 0.295},
+                )["accepted"]
+            )
+            self.assertFalse(
+                evaluate_phase3_gate(
+                    pre_pure=base_m, pre_search=base_m, post_pure=good_m, post_search=good_m,
+                    pre_holdout={"val_aux_bce": 0.30}, post_holdout={"val_aux_bce": 0.35},
+                )["accepted"]
+            )
 
             # Phase 3 frozen-backbone value calibration: stem/film/blocks/head_ln/policy_head
-            # MUST remain bit-for-bit identical while value_head updates!
-            before_sd = torch.load(cd1["checkpoint_path"], map_location="cpu", weights_only=False)["model_state_dict"]
+            # MUST remain bit-for-bit identical while value_head updates and LR decays 1.0 -> 0.05!
+            before_sd = torch.load(prev_ckpt, map_location="cpu", weights_only=False)["model_state_dict"]
             p3 = run_training(
                 TrainConfig(
                     train_shards=(str(s1),),
+                    val_holdout_frac=0.10,
                     out_dir=str(root / "p3"),
                     hidden_dim=32,
                     num_blocks=1,
-                    epochs=3,
+                    epochs=4,
                     batch_size=64,
                     precision="fp32",
                     mix_alpha=0.0,
+                    broken_policy_weight=1.0,
                     disable_swa=True,
                     export_source="model",
                     export_dtypes=("fp32",),
                     verify_exports=True,
-                    resume_from=cd1["checkpoint_path"],
+                    resume_from=prev_ckpt,
                     freeze_backbone_value_only=True,
                     value_calib_lr=5e-4,
+                    value_calib_weight_decay=1e-3,
                     device="cpu",
                     seed=103,
                 )
             )
             after_sd = torch.load(p3["checkpoint_path"], map_location="cpu", weights_only=False)["model_state_dict"]
             self.assertTrue(p3["freeze_backbone_value_only"])
+            self.assertAlmostEqual(p3["history"][-1]["lr_scale"], 0.05, places=5)
+            self.assertIn("val_aux_bce", p3["pre_train_val_metrics"])
             for k in before_sd:
                 if k.startswith("value_head."):
                     self.assertFalse(

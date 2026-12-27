@@ -13,5 +13,6 @@ description = "EXPV v1..v5 feature encoding, stack-allocated SIMD ResMLP inferen
 craft-sim.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 wide.workspace = true

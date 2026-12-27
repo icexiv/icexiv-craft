@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::icxv::ICXV_ABI_VERSION_V1;
 use crate::neural::{ExpvMetadata, WEIGHTS_FORMAT_VERSION_V5};
 
 /// Canonical manifest JSON schema version.
@@ -18,11 +19,17 @@ pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// Upper bound on manifest JSON payload size (256 KiB).
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 
-/// Canonical model binary format tag.
+/// Canonical legacy `EXPV` model binary format tag.
 pub const CANONICAL_FORMAT: &str = "expv";
+
+/// Self-describing `ICXV` model binary format tag.
+pub const ICXV_FORMAT: &str = "icxv";
 
 /// Highest `EXPV` binary ABI version supported by this crate.
 pub const APP_MAX_ABI: u32 = WEIGHTS_FORMAT_VERSION_V5;
+
+/// Highest `ICXV` binary ABI version supported by this crate.
+pub const ICXV_MAX_ABI: u32 = ICXV_ABI_VERSION_V1 as u32;
 
 /// Upper bound on a single RL model checkpoint download (64 MiB).
 pub const MAX_MODEL_BYTES: u64 = 64 * 1024 * 1024;
@@ -312,10 +319,27 @@ fn default_min_app_version() -> String {
 
 impl ModelEntry {
     pub fn compatibility(&self) -> CompatibilityStatus {
-        self.compatibility_against(APP_MAX_ABI)
+        let max_abi = if self.format == ICXV_FORMAT {
+            ICXV_MAX_ABI
+        } else {
+            APP_MAX_ABI
+        };
+        self.compatibility_against(max_abi)
     }
 
     pub fn compatibility_against(&self, max_supported_abi: u32) -> CompatibilityStatus {
+        if self.format == ICXV_FORMAT {
+            if check_icxv_version_abi_gate(&self.version, self.abi_version, max_supported_abi)
+                .is_err()
+            {
+                return CompatibilityStatus::IncompatibleAppTooOld {
+                    required_app_version: self.min_app_version.clone(),
+                    abi_version: self.abi_version,
+                    max_supported_abi,
+                };
+            }
+            return CompatibilityStatus::Compatible;
+        }
         if self.abi_version > max_supported_abi {
             CompatibilityStatus::IncompatibleAppTooOld {
                 required_app_version: self.min_app_version.clone(),
@@ -378,11 +402,22 @@ impl ModelManifest {
                     m.id, m.size_bytes
                 )));
             }
-            if m.format != CANONICAL_FORMAT {
+            if m.format != CANONICAL_FORMAT && m.format != ICXV_FORMAT {
                 return Err(ManifestValidationError::InvalidManifest(format!(
                     "模型 {} 的格式不受支持: {}",
                     m.id, m.format
                 )));
+            }
+            if m.format == ICXV_FORMAT {
+                let parsed = parse_model_version(&m.version).map_err(|e| {
+                    ManifestValidationError::InvalidManifest(format!("模型 {} 版本无效: {e}", m.id))
+                })?;
+                if parsed.major != m.abi_version {
+                    return Err(ManifestValidationError::InvalidManifest(format!(
+                        "模型 {} 的主版本号 v{} 与 abi_version={} 不一致",
+                        m.id, parsed.major, m.abi_version
+                    )));
+                }
             }
         }
         Ok(())
@@ -407,6 +442,24 @@ impl ModelManifest {
             .filter(|m| m.compatibility().is_compatible())
             .collect();
         entries.sort_by(|a, b| compare_models_by_released_at_desc(a, b));
+        entries
+    }
+
+    /// Return all models ordered by numeric version `(X, Y)` descending, breaking ties by `released_at` UTC descending.
+    pub fn models_by_version_desc(&self) -> Vec<&ModelEntry> {
+        let mut entries: Vec<&ModelEntry> = self.models.iter().collect();
+        entries.sort_by(|a, b| compare_models_by_version_desc(a, b));
+        entries
+    }
+
+    /// Return ABI-compatible models ordered by numeric version `(X, Y)` descending, breaking ties by `released_at` UTC descending.
+    pub fn compatible_models_by_version_desc(&self) -> Vec<&ModelEntry> {
+        let mut entries: Vec<&ModelEntry> = self
+            .models
+            .iter()
+            .filter(|m| m.compatibility().is_compatible())
+            .collect();
+        entries.sort_by(|a, b| compare_models_by_version_desc(a, b));
         entries
     }
 
@@ -585,6 +638,139 @@ pub fn parse_rfc3339_utc(ts: &str) -> Option<(i64, u32)> {
         .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?;
     let utc_secs = local_secs.checked_sub(tz_offset_secs)?;
     Some((utc_secs, nanos))
+}
+
+/// Parsed canonical model version tuple `(major, minor)` following `vX` / `vX.Y` (omitting `.0`).
+///
+/// - `v<X>` -> `(X, 0)` where `X >= 1`
+/// - `v<X>.<Y>` -> `(X, Y)` where `X >= 1, Y >= 1` (`.0` is strictly rejected)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModelVersion {
+    pub major: u32,
+    pub minor: u32,
+}
+
+impl ModelVersion {
+    #[inline]
+    pub const fn new(major: u32, minor: u32) -> Self {
+        Self { major, minor }
+    }
+
+    #[inline]
+    pub const fn as_tuple(self) -> (u32, u32) {
+        (self.major, self.minor)
+    }
+
+    /// Canonical GitHub release tag (`model-vX` or `model-vX.Y`, omitting `.0`).
+    pub fn release_tag(self) -> String {
+        format!("{MODEL_RELEASE_TAG_PREFIX}{self}")
+    }
+}
+
+impl std::fmt::Display for ModelVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.minor == 0 {
+            write!(f, "v{}", self.major)
+        } else {
+            write!(f, "v{}.{}", self.major, self.minor)
+        }
+    }
+}
+
+/// Strictly parse canonical `v<X>` (`-> (X, 0)`) or `v<X>.<Y>` (`Y >= 1`, `-> (X, Y)`).
+///
+/// Strictly rejects `.0` (e.g. `v1.0`), leading zeros (`v01`, `v1.02`), zero major (`v0`),
+/// three-segment semver (`v1.2.3`), or date suffixes (`v1-1226`).
+pub fn parse_model_version(version: &str) -> Result<ModelVersion, String> {
+    let err = || {
+        format!(
+            "invalid model version {version:?}: expected v<X> or v<X>.<Y> with X>=1, Y>=1 (no .0)"
+        )
+    };
+    let Some(rest) = version.strip_prefix('v') else {
+        return Err(err());
+    };
+    let mut parts = rest.split('.');
+    let Some(major_str) = parts.next() else {
+        return Err(err());
+    };
+    if !is_positive_decimal(major_str) {
+        return Err(err());
+    }
+    let major: u32 = major_str.parse().map_err(|_| err())?;
+    let minor: u32 = match parts.next() {
+        None => 0,
+        Some(minor_str) => {
+            if !is_positive_decimal(minor_str) {
+                return Err(err());
+            }
+            minor_str.parse().map_err(|_| err())?
+        }
+    };
+    if parts.next().is_some() {
+        return Err(err());
+    }
+    Ok(ModelVersion { major, minor })
+}
+
+/// Strictly parse canonical `model-v<X>` or `model-v<X>.<Y>` release tag into [`ModelVersion`].
+pub fn parse_model_release_tag(tag: &str) -> Result<ModelVersion, String> {
+    let Some(version) = tag.strip_prefix(MODEL_RELEASE_TAG_PREFIX) else {
+        return Err(format!(
+            "invalid model release tag {tag:?}: expected {MODEL_RELEASE_TAG_PREFIX}v<X>[.<Y>] (no .0)"
+        ));
+    };
+    parse_model_version(version).map_err(|_| {
+        format!(
+            "invalid model release tag {tag:?}: expected {MODEL_RELEASE_TAG_PREFIX}v<X>[.<Y>] (no .0)"
+        )
+    })
+}
+
+/// Strict ICXV ABI compatibility gate: `version` must parse as `vX` / `vX.Y`, satisfy
+/// `X == abi_version`, and satisfy `abi_version <= max_supported_abi`.
+pub fn check_icxv_version_abi_gate(
+    version: &str,
+    abi_version: u32,
+    max_supported_abi: u32,
+) -> Result<ModelVersion, String> {
+    let parsed = parse_model_version(version)?;
+    if parsed.major != abi_version {
+        return Err(format!(
+            "version major v{} does not match abi_version {abi_version}",
+            parsed.major
+        ));
+    }
+    if abi_version > max_supported_abi {
+        return Err(format!(
+            "abi_version {abi_version} exceeds max_supported_abi {max_supported_abi}"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn parse_version_tuple_for_sort(version: &str) -> Option<ModelVersion> {
+    if let Ok(v) = parse_model_version(version) {
+        return Some(v);
+    }
+    // Fallback for legacy `-MMDD` tagged entries when sorting mixed manifests.
+    let (core, _) = version.split_once('-')?;
+    parse_model_version(core).ok()
+}
+
+/// Compare two models by numeric version tuple `(X, Y)` descending (`v2 > v1.10 > v1.2 > v1`),
+/// breaking ties by `released_at` UTC descending, then `id` ascending.
+pub fn compare_models_by_version_desc(a: &ModelEntry, b: &ModelEntry) -> std::cmp::Ordering {
+    match (
+        parse_version_tuple_for_sort(&a.version),
+        parse_version_tuple_for_sort(&b.version),
+    ) {
+        (Some(va), Some(vb)) => vb.cmp(&va),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+    .then_with(|| compare_models_by_released_at_desc(a, b))
 }
 
 /// Compare two models by `released_at` UTC timestamp descending (newest first).

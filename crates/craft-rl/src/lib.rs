@@ -5,8 +5,11 @@
 //! - Online `SH-Det` & `PUCT` search solver ([`ExpertOnlineSolver`])
 //! - Pure `ModelManifest` v1 schema, `v*` model version & `model-*` release tag validation, and UTC timestamp sorting
 
+pub mod features_v1;
 pub mod finish_oracle;
+pub mod icxv;
 pub mod manifest;
+pub mod model_v1;
 pub mod neural;
 pub mod simd_ops;
 pub mod solver;
@@ -20,14 +23,35 @@ pub use craft_sim::{
     UtilityWeights, effective_target_quality, ff14_hq_prob, terminal_winrate,
     unified_quality_utility, unified_terminal_reward,
 };
+pub use features_v1::{
+    CraftStateExtView, ICXV_COND_GROUP_DIM, ICXV_COND_GROUP_OFFSET, ICXV_FEATURE_DIM_V1,
+    StaticFeatureContextV1, encode_features_v1 as encode_icxv_features_v1,
+    encode_features_v1_from_spec as encode_icxv_features_v1_from_spec,
+};
+pub use icxv::{
+    BackboneId, BlockParams, FeatureGroupEntry, FeatureSchema, FilmParams, FilmSpec, HeadKind,
+    HeadSpec, HeadSpecEntry, HeadTransform, ICXV_ABI_VERSION_V1, ICXV_DEFAULT_FEATURE_MASK_HI,
+    ICXV_DEFAULT_FEATURE_MASK_LO, ICXV_FLAG_HAS_FILM, ICXV_FLAG_HAS_HEAD_ACT, ICXV_HEADER_SIZE,
+    ICXV_MAGIC, ICXV_TRAILER_SIZE, IcxvCheckpoint, IcxvError, IcxvHeader, IcxvWeights,
+    LayerNormParams, LinearParams, RawTlv, TLV_FLAG_REQUIRED, TLV_TAG_ACTION_TABLE,
+    TLV_TAG_FEATURE_SCHEMA, TLV_TAG_FILM_SPEC, TLV_TAG_HEAD_SPEC, TLV_TAG_METADATA_JSON,
+    WeightDtype, canonical_action_table_v1, canonical_feature_schema_v1, canonical_film_spec_v1,
+    canonical_head_spec_v1, decode_f16_le_slice, decode_f32_le_slice, expected_tensor_bytes,
+    f16_to_f32, f32_to_f16,
+};
 pub use manifest::{
     APP_MAX_ABI, BaseMirrors, CANONICAL_FORMAT, CompatibilityStatus, DEFAULT_CN_CDN_BASE,
-    DEFAULT_GITHUB_RELEASE_BASE, MANIFEST_SCHEMA_VERSION, MAX_MANIFEST_BYTES, MAX_MODEL_BYTES,
-    MODEL_RELEASE_TAG_PREFIX, ManifestValidationError, ModelArch, ModelBenchmarks,
-    ModelCapabilities, ModelCapability, ModelEntry, ModelManifest, ModelUrls,
-    compare_models_by_released_at_desc, is_safe_token, is_valid_sha256,
-    model_version_from_release_tag, parse_rfc3339_utc, release_tag_from_model_version,
-    validate_model_release_tag, validate_model_version,
+    DEFAULT_GITHUB_RELEASE_BASE, ICXV_FORMAT, ICXV_MAX_ABI, MANIFEST_SCHEMA_VERSION,
+    MAX_MANIFEST_BYTES, MAX_MODEL_BYTES, MODEL_RELEASE_TAG_PREFIX, ManifestValidationError,
+    ModelArch, ModelBenchmarks, ModelCapabilities, ModelCapability, ModelEntry, ModelManifest,
+    ModelUrls, ModelVersion, check_icxv_version_abi_gate, compare_models_by_released_at_desc,
+    compare_models_by_version_desc, is_safe_token, is_valid_sha256, model_version_from_release_tag,
+    parse_model_release_tag, parse_model_version, parse_rfc3339_utc,
+    release_tag_from_model_version, validate_model_release_tag, validate_model_version,
+};
+pub use model_v1::{
+    ICXV_MAX_STACK_BUF, IcxvModel, IcxvRootContext, ModelOutput, SIM_ACTION_COUNT,
+    decode_head_slice, decode_hl_gauss_uniform,
 };
 pub use neural::{
     CONDITION_ORDER, DEFAULT_STEP_COST_U, EXPECTED_STEPS_SCALE, ExpvMetadata, LAMBDA_RATIO,

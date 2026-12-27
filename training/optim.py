@@ -247,30 +247,147 @@ def build_muon_adamw_optimizer(
     return MuonAdamWHybrid(param_groups, momentum=momentum, ns_steps=ns_steps)
 
 
-class WSDScheduler:
-    """Warmup (5%) -> Stable (75%) -> Linear Decay (20%) learning-rate scheduler.
+class GroupScaledAdamW(torch.optim.AdamW):
+    """Pure decoupled AdamW with per-group `base_lr`, `set_lr_scale`, and CUDA fused kernels.
 
-    Supports:
-      - Exact checkpoint resume via `state_dict()` / `load_state_dict()`.
-      - Standalone forced decay/cooldown from any stable-phase checkpoint via
-        `enter_decay_phase(decay_steps)`.
+    Drop-in compatible with `WSDScheduler`, `OnlineEMA`, `TailSWA`, and checkpoint
+    resume across both Model A (`use_film=False`) and Model B (`use_film=True`).
     """
 
     def __init__(
         self,
-        optimizer: MuonAdamWHybrid,
+        param_groups: Sequence[Dict],
+        *,
+        betas: Tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        use_fused: Optional[bool] = None,
+    ):
+        normalized: List[Dict] = []
+        all_params: List[nn.Parameter] = []
+        for g in param_groups:
+            params = list(g.get("params") or [])
+            if not params:
+                continue
+            item = dict(g)
+            item["params"] = params
+            item.setdefault("base_lr", float(item["lr"]))
+            normalized.append(item)
+            all_params.extend(params)
+        if not normalized:
+            raise ValueError("GroupScaledAdamW received no trainable parameters")
+
+        fused_flag = False
+        if use_fused is True:
+            fused_flag = True
+        elif use_fused is None:
+            fused_flag = bool(all_params) and all(
+                p.is_cuda and p.is_floating_point() for p in all_params
+            )
+
+        kwargs: Dict = dict(betas=betas, eps=eps)
+        if fused_flag:
+            try:
+                super().__init__(normalized, fused=True, **kwargs)
+                return
+            except (RuntimeError, TypeError):
+                pass
+        super().__init__(normalized, **kwargs)
+
+    def set_lr_scale(self, scale: float) -> None:
+        s = float(scale)
+        for group in self.param_groups:
+            group["lr"] = float(group["base_lr"]) * s
+
+    def current_lrs(self) -> Dict[str, float]:
+        return {
+            str(g.get("name", f"group_{i}")): float(g["lr"])
+            for i, g in enumerate(self.param_groups)
+        }
+
+
+def build_adamw_optimizer(
+    model: nn.Module,
+    *,
+    lr: float = 3.5e-4,
+    weight_decay: float = 1e-3,
+    value_head_weight_decay: float = 1.5e-2,
+    film_weight_decay: float = 1.2e-2,
+    betas: Tuple[float, float] = (0.9, 0.999),
+    eps: float = 1e-8,
+    use_fused: Optional[bool] = None,
+) -> GroupScaledAdamW:
+    """Build the unified pure AdamW optimizer for `CraftV1Net` (Model A & Model B).
+
+    Parameter groups:
+      - `adamw_trunk_2d` (blocks + stem + policy_head 2D): `wd = 1e-3`
+      - `adamw_value_head_2d` (`value_head` 2D): `wd = 1.5e-2`
+      - `adamw_film_2d` (`film` 2D, omitted automatically if `use_film=False`): `wd = 1.2e-2`
+      - `adamw_1d` (all LayerNorm weights/biases and Linear biases): `wd = 0.0`
+    """
+    parts = partition_v1_parameters(model)
+    trunk_2d = parts["muon_blocks_2d"] + parts["adamw_other_2d"]
+    param_groups = [
+        {
+            "name": "adamw_trunk_2d",
+            "params": trunk_2d,
+            "lr": float(lr),
+            "base_lr": float(lr),
+            "weight_decay": float(weight_decay),
+        },
+        {
+            "name": "adamw_value_head_2d",
+            "params": parts["adamw_value_head_2d"],
+            "lr": float(lr),
+            "base_lr": float(lr),
+            "weight_decay": float(value_head_weight_decay),
+        },
+        {
+            "name": "adamw_film_2d",
+            "params": parts["adamw_film_2d"],
+            "lr": float(lr),
+            "base_lr": float(lr),
+            "weight_decay": float(film_weight_decay),
+        },
+        {
+            "name": "adamw_1d",
+            "params": parts["adamw_1d"],
+            "lr": float(lr),
+            "base_lr": float(lr),
+            "weight_decay": 0.0,
+        },
+    ]
+    return GroupScaledAdamW(param_groups, betas=betas, eps=eps, use_fused=use_fused)
+
+
+class WSDScheduler:
+    """Warmup (5%) -> Stable (75%) -> Linear/Cosine Decay (20%) learning-rate scheduler.
+
+    Supports:
+      - Exact checkpoint resume via `state_dict()` / `load_state_dict()`.
+      - Standalone forced decay/cooldown from any stable-phase checkpoint via
+        `enter_decay_phase(decay_steps)` or `enter_linear_segment(...)`.
+      - Standard `"linear"` (default) and `"cosine"` decay curves.
+    """
+
+    def __init__(
+        self,
+        optimizer: Union[MuonAdamWHybrid, GroupScaledAdamW, torch.optim.Optimizer],
         total_steps: int,
         *,
         warmup_frac: float = 0.05,
         warmup_steps: Optional[int] = None,
         stable_frac: float = 0.75,
         min_lr_ratio: float = 0.02,
+        decay_style: str = "linear",
         last_step: int = 0,
     ):
         if total_steps <= 0:
             raise ValueError(f"total_steps must be > 0, got {total_steps}")
+        if decay_style not in ("linear", "cosine"):
+            raise ValueError(f"unsupported decay_style={decay_style!r} (expected linear|cosine)")
         self.optimizer = optimizer
         self.total_steps = int(total_steps)
+        self.decay_style = str(decay_style)
         if warmup_steps is not None:
             if int(warmup_steps) < 0:
                 raise ValueError(f"warmup_steps must be >= 0, got {warmup_steps}")
@@ -300,6 +417,7 @@ class WSDScheduler:
         self._standalone_decay_steps: Optional[int] = None
         self._standalone_start_scale: float = 1.0
         self._standalone_end_scale: Optional[float] = None
+        self._standalone_decay_style: Optional[str] = None
         self._apply_scale()
 
     def ensure_stable_horizon(self, min_decay_start: int) -> None:
@@ -308,20 +426,24 @@ class WSDScheduler:
         self._standalone_decay_start = None
         self._standalone_decay_steps = None
         self._standalone_end_scale = None
+        self._standalone_decay_style = None
         if self.decay_start < target:
             self.decay_start = target
         if self.total_steps <= self.decay_start:
             self.total_steps = self.decay_start + 1
         self._apply_scale()
 
-    def enter_decay_phase(self, decay_steps: int) -> None:
-        """Start a standalone linear cooldown from the current step/scale over `decay_steps`."""
+    def enter_decay_phase(self, decay_steps: int, *, decay_style: Optional[str] = None) -> None:
+        """Start a standalone cooldown from the current step/scale over `decay_steps`."""
         if decay_steps <= 0:
             raise ValueError(f"decay_steps must be > 0, got {decay_steps}")
+        if decay_style is not None and decay_style not in ("linear", "cosine"):
+            raise ValueError(f"unsupported decay_style={decay_style!r}")
         self._standalone_start_scale = self.lr_scale(self.step_count)
         self._standalone_end_scale = None
         self._standalone_decay_start = self.step_count
         self._standalone_decay_steps = int(decay_steps)
+        self._standalone_decay_style = decay_style
         self._apply_scale()
 
     def enter_linear_segment(
@@ -329,19 +451,32 @@ class WSDScheduler:
         start_scale: float,
         end_scale: float,
         segment_steps: int,
+        *,
+        decay_style: str = "linear",
     ) -> None:
-        """Linearly anneal LR scale from `start_scale` to `end_scale` over `segment_steps`.
+        """Anneal LR scale from `start_scale` to `end_scale` over `segment_steps`.
 
-        Used by multi-round online WSD Cooldown so each round's exact step count sweeps its
-        contiguous slice of `[1.0 -> 0.02]` with zero early saturation or flat tail.
+        Used by multi-round online Cooldown so each round's exact step count sweeps its
+        contiguous slice with zero early saturation or flat tail.
         """
         if segment_steps <= 0:
             raise ValueError(f"segment_steps must be > 0, got {segment_steps}")
+        if decay_style not in ("linear", "cosine"):
+            raise ValueError(f"unsupported decay_style={decay_style!r}")
         self._standalone_start_scale = float(start_scale)
         self._standalone_end_scale = float(end_scale)
         self._standalone_decay_start = self.step_count
         self._standalone_decay_steps = int(segment_steps)
+        self._standalone_decay_style = decay_style
         self._apply_scale()
+
+    @staticmethod
+    def _interp(start_s: float, end_s: float, frac: float, style: str) -> float:
+        f = max(0.0, min(1.0, float(frac)))
+        if style == "cosine":
+            w = 0.5 * (1.0 + math.cos(math.pi * f))
+            return end_s + (start_s - end_s) * w
+        return start_s * (1.0 - f) + end_s * f
 
     def lr_scale(self, step: Optional[int] = None) -> float:
         s = self.step_count if step is None else int(step)
@@ -353,9 +488,10 @@ class WSDScheduler:
                 if self._standalone_end_scale is None
                 else float(self._standalone_end_scale)
             )
+            style = self._standalone_decay_style or self.decay_style
             lo = min(self._standalone_start_scale, end_s)
             hi = max(self._standalone_start_scale, end_s)
-            val = self._standalone_start_scale * (1.0 - frac) + end_s * frac
+            val = self._interp(self._standalone_start_scale, end_s, frac, style)
             return max(lo, min(hi, val))
 
         if self.warmup_steps > 0 and s < self.warmup_steps:
@@ -364,7 +500,10 @@ class WSDScheduler:
             return 1.0
         decay_len = max(1, self.total_steps - self.decay_start)
         frac = min(1.0, float(s - self.decay_start) / float(decay_len))
-        return max(self.min_lr_ratio, 1.0 - (1.0 - self.min_lr_ratio) * frac)
+        return max(
+            self.min_lr_ratio,
+            self._interp(1.0, self.min_lr_ratio, frac, self.decay_style),
+        )
 
     @property
     def in_decay_phase(self) -> bool:
@@ -374,7 +513,13 @@ class WSDScheduler:
 
     def _apply_scale(self) -> float:
         scale = self.lr_scale(self.step_count)
-        self.optimizer.set_lr_scale(scale)
+        if hasattr(self.optimizer, "set_lr_scale"):
+            self.optimizer.set_lr_scale(scale)
+        else:
+            for g in self.optimizer.param_groups:
+                base = float(g.get("base_lr", g["lr"]))
+                g.setdefault("base_lr", base)
+                g["lr"] = base * scale
         return scale
 
     def step(self) -> float:
@@ -387,11 +532,13 @@ class WSDScheduler:
             "warmup_steps": self.warmup_steps,
             "decay_start": self.decay_start,
             "min_lr_ratio": self.min_lr_ratio,
+            "decay_style": self.decay_style,
             "step_count": self.step_count,
             "standalone_decay_start": self._standalone_decay_start,
             "standalone_decay_steps": self._standalone_decay_steps,
             "standalone_start_scale": self._standalone_start_scale,
             "standalone_end_scale": self._standalone_end_scale,
+            "standalone_decay_style": self._standalone_decay_style,
         }
 
     def load_state_dict(self, state: Dict) -> None:
@@ -399,12 +546,14 @@ class WSDScheduler:
         self.warmup_steps = int(state["warmup_steps"])
         self.decay_start = int(state["decay_start"])
         self.min_lr_ratio = float(state["min_lr_ratio"])
+        self.decay_style = str(state.get("decay_style", "linear"))
         self.step_count = int(state["step_count"])
         self._standalone_decay_start = state.get("standalone_decay_start")
         self._standalone_decay_steps = state.get("standalone_decay_steps")
         self._standalone_start_scale = float(state.get("standalone_start_scale", 1.0))
         raw_end = state.get("standalone_end_scale")
         self._standalone_end_scale = None if raw_end is None else float(raw_end)
+        self._standalone_decay_style = state.get("standalone_decay_style")
         self._apply_scale()
 
 

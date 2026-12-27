@@ -4,6 +4,11 @@ use std::env;
 use std::path::PathBuf;
 
 use craft_session::recipe_db::RecipeDatabase;
+use icexiv_craft_rl::actor_v1::{
+    ActorV1Config, ExpvV5Oracle, run_actor_v1_self_play, run_reanalyze_shard,
+    run_reanalyze_trajectories, run_val_ood_v1_eval,
+};
+use icexiv_craft_rl::azshard::read_shard_file;
 use icexiv_craft_rl::bench_solvers::run_bench_solvers;
 use icexiv_craft_rl::eval::run_dual_env_eval;
 use icexiv_craft_rl::metrics::StepCostMode;
@@ -75,6 +80,36 @@ fn print_usage() {
     Extract FFXIV Recipe / RecipeLevelTable / GathererCrafterLvAdjustTable / Item / WKS
     Excel tables via icexiv-data from a local game/sqpack directory into a compact gzipped
     offline recipe snapshot (default: crates/craft-session/data/recipes.icexiv.gz).
+
+  icexiv-craft-rl actor-v1 [options]
+    Run 24T KataGo Playout-Cap self-play or Reanalyze over the 0-leakage 2.0-8.0+ curriculum,
+    streaming 720-byte records into .azshard format.
+    --weights <FILE>        Optional EXPV v5 checkpoint (default: cold-start random H=192 B=3)
+    --hidden <H>            Cold-start hidden width when --weights omitted (default: 192)
+    --blocks <B>            Cold-start ResBlocks when --weights omitted (default: 3)
+    --episodes <N>          Self-play episodes to generate (default: 64)
+    --threads <N>           Rayon worker threads, 1..=64 (default: 24)
+    --full-prob <P>         Playout-Cap full-search probability (default: 0.25)
+    --full-sims <N>         Full-search simulation budget (default: 384)
+    --fast-sims <N>         Fast-search simulation budget (default: 48)
+    --seed <S>              Deterministic base RNG seed (default: 189597875798017)
+    --out-shard <FILE>      Output .azshard file path (default: artifacts/actor_v1/selfplay.azshard)
+    --save-traj <FILE>      Optional JSONL trajectory log for downstream full-search Reanalyze
+    --reanalyze-traj <FILE> Reanalyze a saved JSONL trajectory file with full Chance-Node search
+    --reanalyze-shard <FILE> Reanalyze an existing .azshard file directly with new weights
+    --reanalyze-sims <N>    Search sims per state for --reanalyze-traj (default: 128)
+    --verify                Read back and validate every 720B record in --out-shard
+
+  icexiv-craft-rl val-ood-v1 [options]
+    Evaluate a checkpoint (or cold-start oracle) across the frozen 480-episode 8-bucket
+    unseen OOD validation suite (0 overlap with 56-recipe benchmark & curriculum_v1).
+    --weights <FILE>        Optional EXPV v5 checkpoint (default: cold-start random H=192 B=3)
+    --hidden <H>            Cold-start hidden width when --weights omitted (default: 192)
+    --blocks <B>            Cold-start ResBlocks when --weights omitted (default: 3)
+    --sims <N>              Chance-Node search sims per step, 0 for Pure Oracle (default: 48)
+    --threads <N>           Rayon worker threads, 1..=64 (default: 24)
+    --seed <S>              Cold-start RNG seed when --weights omitted (default: 20261227)
+    --out-json <FILE>       Optional JSON report output path
 "
     );
 }
@@ -389,6 +424,211 @@ fn run_export_recipes_cmd(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
+    let mut cfg = ActorV1Config::default();
+    let mut weights_path: Option<PathBuf> = None;
+    let mut hidden = 192usize;
+    let mut blocks = 3usize;
+    let mut out_shard = PathBuf::from("artifacts/actor_v1/selfplay.azshard");
+    let mut save_traj: Option<PathBuf> = None;
+    let mut reanalyze_traj: Option<PathBuf> = None;
+    let mut reanalyze_shard: Option<PathBuf> = None;
+    let mut reanalyze_sims = 128u32;
+    let mut verify = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--weights" => weights_path = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            "--hidden" => {
+                hidden = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--blocks" => {
+                blocks = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--episodes" => {
+                cfg.episodes = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--threads" => {
+                cfg.num_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--full-prob" => {
+                cfg.full_search_prob = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--full-sims" => {
+                cfg.full_sims = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--fast-sims" => {
+                cfg.fast_sims = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--seed" => {
+                cfg.seed = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--out-shard" => out_shard = PathBuf::from(next_val(args, &mut i, key)?),
+            "--save-traj" => save_traj = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            "--reanalyze-traj" => {
+                reanalyze_traj = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--reanalyze-shard" => {
+                reanalyze_shard = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--reanalyze-sims" => {
+                reanalyze_sims = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--verify" => verify = true,
+            other => return Err(format!("unknown actor-v1 argument: {other}")),
+        }
+        i += 1;
+    }
+
+    cfg.num_threads = cfg.num_threads.clamp(1, 64);
+    let (oracle, oracle_desc) =
+        ExpvV5Oracle::load_or_cold_start(weights_path.as_deref(), hidden, blocks, cfg.seed)?;
+    println!("actor-v1 oracle: {oracle_desc}");
+
+    let (hdr, summary) = if let Some(tp) = reanalyze_traj.as_deref() {
+        run_reanalyze_trajectories(
+            &oracle,
+            tp,
+            &out_shard,
+            reanalyze_sims,
+            cfg.num_threads,
+            cfg.seed,
+        )?
+    } else if let Some(sp) = reanalyze_shard.as_deref() {
+        run_reanalyze_shard(&oracle, sp, &out_shard, cfg.num_threads)?
+    } else {
+        run_actor_v1_self_play(&oracle, &cfg, &out_shard, save_traj.as_deref())?
+    };
+
+    println!(
+        "actor-v1 done -> {} ({} bytes, {} records: full={}, fast={}) | eps={} | sims={} | wall={:.2}s | {:.0} sims/s | {:.1} rec/s | comp={:.2}% full={:.2}% util={:.4} steps={:.2}",
+        out_shard.display(),
+        summary.shard_bytes,
+        hdr.num_records,
+        summary.full_search_records,
+        summary.fast_search_records,
+        summary.episodes,
+        summary.total_sims,
+        summary.wall_secs,
+        summary.sims_per_sec,
+        summary.records_per_sec,
+        summary.completion_rate * 100.0,
+        summary.full_goal_rate * 100.0,
+        summary.mean_utility,
+        summary.mean_steps,
+    );
+
+    if verify {
+        let (rhdr, rrecs) =
+            read_shard_file(&out_shard).map_err(|e| format!("shard read-back failed: {e}"))?;
+        if rhdr != hdr || rrecs.len() as u64 != hdr.num_records {
+            return Err("shard header/count verification mismatch".to_string());
+        }
+        for (idx, rec) in rrecs.iter().enumerate() {
+            rec.validate()
+                .map_err(|e| format!("record {idx} validation failed: {e}"))?;
+        }
+        println!(
+            "verified .azshard OK: magic=AZS1 v={} feat={} act={} records={} ({} bytes)",
+            rhdr.version, rhdr.feature_dim, rhdr.num_actions, rhdr.num_records, summary.shard_bytes
+        );
+    }
+    Ok(())
+}
+
+fn run_val_ood_v1_cmd(args: &[String]) -> Result<(), String> {
+    let mut weights_path: Option<PathBuf> = None;
+    let mut hidden = 192usize;
+    let mut blocks = 3usize;
+    let mut sims = 48u32;
+    let mut num_threads = 24usize;
+    let mut seed = 20261227u64;
+    let mut out_json: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--weights" => weights_path = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            "--hidden" => {
+                hidden = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--blocks" => {
+                blocks = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--sims" => {
+                sims = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--threads" => {
+                num_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--seed" => {
+                seed = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--out-json" => out_json = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            other => return Err(format!("unknown val-ood-v1 argument: {other}")),
+        }
+        i += 1;
+    }
+
+    num_threads = num_threads.clamp(1, 64);
+    let (oracle, oracle_desc) =
+        ExpvV5Oracle::load_or_cold_start(weights_path.as_deref(), hidden, blocks, seed)?;
+    println!("val-ood-v1 oracle: {oracle_desc} | sims/step={sims} | threads={num_threads}");
+    let report = run_val_ood_v1_eval(&oracle, sims, num_threads);
+    print!("{}", report.format_table());
+
+    if let Some(jp) = out_json {
+        if let Some(parent) = jp.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        std::fs::write(&jp, json).map_err(|e| e.to_string())?;
+        println!("Saved val-ood-v1 JSON report to {}", jp.display());
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -402,6 +642,8 @@ fn main() {
         "bench-solvers" => run_bench_solvers_cmd(&args[1..]),
         "perf-bench" => run_perf_bench_cmd(&args[1..]),
         "export-recipes" => run_export_recipes_cmd(&args[1..]),
+        "actor-v1" => run_actor_v1_cmd(&args[1..]),
+        "val-ood-v1" => run_val_ood_v1_cmd(&args[1..]),
         "-h" | "--help" => {
             print_usage();
             Ok(())

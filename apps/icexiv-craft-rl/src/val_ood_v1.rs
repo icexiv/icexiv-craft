@@ -1,0 +1,1286 @@
+#![forbid(unsafe_code)]
+
+//! Independent frozen 480-episode unseen OOD validation suite (`val_ood_v1`).
+//!
+//! Strictly disjoint from both the 56-recipe benchmark (`BENCH56_HOLDOUT_*`) AND `curriculum_v1`
+//! Wing A (only uses `is_val_ood_v1_reserved_recipe_id` EXD entries + dedicated synthetic OOD specs).
+//!
+//! ## 8 Buckets (`480` episodes total)
+//! 1. `Lv50To64NoManip` (`60`): Lv50–64 without Manipulation boundary
+//! 2. `Lv65To89Historical` (`60`): Lv65–89 historical normal + expert
+//! 3. `UndergearedFourBallSpecial` (`60`): Under-geared 4-ball + Rapid / FinalAppraisal boundary
+//! 4. `DiverseExpertRobustAndNoHmm` (`80`): Diverse experts (40 continuous `RobustHmm` + 40 non-HMM)
+//! 5. `FragileDurability` (`60`): Fragile durability `D ∈ {20, 25, 30, 35, 40, 45}`
+//! 6. `CosmicDualDutyActions` (`60`): Cosmic dual duty actions SSH (`1..=4`) & MM (`1..=4`)
+//! 7. `MultiTierVsTopTierElasticity` (`60`): 30 paired same-seed contrasts (MultiTier vs TopTier + `u` elasticity)
+//! 8. `Ext80Lv110` (`40`): 8.0 numeric extrapolation (`Lv110`, `CP 900–1150`, `D90–D100`)
+
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+
+use crate::curriculum_v1::{
+    CleanCatalogEntry, CleanExdCatalog, CurriculumTaskV1, CurriculumWing, LevelTier, MechanicTags,
+    UtilityCorner, instantiate_clean_exd_entry, is_spec_bench56_holdout,
+    sample_continuous_robust_hmm, sample_standard_orb_dynamics, sanitize_synthetic_key,
+};
+use crate::features::UtilityWeights;
+use crate::rng::FastRng;
+use crate::sim::{
+    ConditionWeights, EXPERT_RLVL_CONDITIONS_FLAGS, ExpertRecipeSpec, OrbTransitionModel,
+    RecipeMatchSource, WATERWAY_CONDITIONS_FLAG,
+};
+use crate::universal::perturb_conditions_dirichlet;
+
+/// Frozen deterministic master seed for building `val_ood_v1` (strictly disjoint from training).
+pub const VAL_OOD_V1_SEED: u64 = 0x00D1_4800_2026_7711;
+/// Frozen episode rollout base seed for `val_ood_v1`.
+pub const VAL_OOD_V1_EP_SEED: u64 = 0xE901_4800_2026_9933;
+/// Total frozen validation episodes in `val_ood_v1`.
+pub const VAL_OOD_V1_TOTAL_EPISODES: usize = 480;
+
+/// The 8 independent unseen OOD validation buckets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ValOodBucket {
+    /// 1) Lv50–64 without Manipulation boundary (60)
+    Lv50To64NoManip,
+    /// 2) Lv65–89 historical normal + expert (60)
+    Lv65To89Historical,
+    /// 3) Under-geared 4-ball + Rapid/FinalAppraisal boundary (60)
+    UndergearedFourBallSpecial,
+    /// 4) Diverse experts with continuous RobustHmm and non-HMM (80)
+    DiverseExpertRobustAndNoHmm,
+    /// 5) Fragile durability D20–D45 (60)
+    FragileDurability,
+    /// 6) Cosmic dual duty actions SSH / MM (60)
+    CosmicDualDutyActions,
+    /// 7) Paired same-seed MultiTier vs TopTier + u elasticity contrast (60)
+    MultiTierVsTopTierElasticity,
+    /// 8) 8.0 numeric extrapolation Lv110 / CP 900–1150 / D90–100 (40)
+    Ext80Lv110,
+}
+
+impl ValOodBucket {
+    pub const ALL: [Self; 8] = [
+        Self::Lv50To64NoManip,
+        Self::Lv65To89Historical,
+        Self::UndergearedFourBallSpecial,
+        Self::DiverseExpertRobustAndNoHmm,
+        Self::FragileDurability,
+        Self::CosmicDualDutyActions,
+        Self::MultiTierVsTopTierElasticity,
+        Self::Ext80Lv110,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Lv50To64NoManip => 0,
+            Self::Lv65To89Historical => 1,
+            Self::UndergearedFourBallSpecial => 2,
+            Self::DiverseExpertRobustAndNoHmm => 3,
+            Self::FragileDurability => 4,
+            Self::CosmicDualDutyActions => 5,
+            Self::MultiTierVsTopTierElasticity => 6,
+            Self::Ext80Lv110 => 7,
+        }
+    }
+
+    pub const fn expected_count(self) -> usize {
+        match self {
+            Self::Lv50To64NoManip => 60,
+            Self::Lv65To89Historical => 60,
+            Self::UndergearedFourBallSpecial => 60,
+            Self::DiverseExpertRobustAndNoHmm => 80,
+            Self::FragileDurability => 60,
+            Self::CosmicDualDutyActions => 60,
+            Self::MultiTierVsTopTierElasticity => 60,
+            Self::Ext80Lv110 => 40,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Lv50To64NoManip => "1_Lv50-64无掌握边界",
+            Self::Lv65To89Historical => "2_Lv65-89历史普通+高难",
+            Self::UndergearedFourBallSpecial => "3_压装等4球+神速/最终确认",
+            Self::DiverseExpertRobustAndNoHmm => "4_多样高难(Robust+无HMM)",
+            Self::FragileDurability => "5_脆耐D20-D45",
+            Self::CosmicDualDutyActions => "6_宇宙双任务技SSH/MM",
+            Self::MultiTierVsTopTierElasticity => "7_MultiTier/TopTier+u对照",
+            Self::Ext80Lv110 => "8_8.0外推Lv110/D90-100",
+        }
+    }
+}
+
+/// One frozen episode in `val_ood_v1`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValOodCase {
+    pub case_index: usize,
+    pub bucket: ValOodBucket,
+    pub index_in_bucket: usize,
+    /// Optional pairing key for Bucket 7 same-seed contrast episodes.
+    pub pair_id: Option<u16>,
+    /// Deterministic rollout seed for environment transitions (shared by Bucket 7 pairs).
+    pub episode_seed: u64,
+    pub task: CurriculumTaskV1,
+}
+
+fn mix_ep_seed(base: u64, salt: u64) -> u64 {
+    let mut z = base ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn pick_val_exd<'a>(
+    pool: &'a [CleanCatalogEntry],
+    rng: &mut FastRng,
+) -> Option<&'a CleanCatalogEntry> {
+    if pool.is_empty() {
+        None
+    } else {
+        Some(&pool[rng.gen_usize(pool.len())])
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_synthetic_spec(
+    name_cn: String,
+    recipe_level: u16,
+    max_progress: u32,
+    max_quality: u32,
+    max_durability: u16,
+    base_progress: u32,
+    base_quality: u32,
+    job_level: u8,
+    max_cp: u16,
+    is_expert: bool,
+    manipulation_unlocked: bool,
+    conditions: ConditionWeights,
+    quality_tiers: [u32; 3],
+    utility_weights: UtilityWeights,
+    mechanics: MechanicTags,
+) -> ExpertRecipeSpec {
+    let safe_p = sanitize_synthetic_key(recipe_level, max_progress, max_quality, max_durability);
+    let spec = ExpertRecipeSpec {
+        name_cn,
+        recipe_level,
+        max_progress: safe_p,
+        max_quality,
+        max_durability,
+        base_progress,
+        base_quality,
+        req_craftsmanship: 0,
+        job_level,
+        max_cp,
+        is_expert,
+        manipulation_unlocked,
+        specialist: mechanics.specialist,
+        conditions,
+        recipe_id: None,
+        target_quality: if utility_weights.w_hq < 1e-5 && quality_tiers[2] > 0 {
+            Some(quality_tiers[2])
+        } else {
+            None
+        },
+        stellar_steady_hand_charges: mechanics.ssh_charges,
+        match_source: RecipeMatchSource::ManualPreset,
+        splendorous_good_bonus: mechanics.splendorous_good_bonus,
+        quality_tiers,
+        utility_weights,
+    };
+    debug_assert!(!is_spec_bench56_holdout(&spec));
+    spec
+}
+
+/// Build the complete frozen deterministic 480-episode unseen OOD validation suite (`val_ood_v1`).
+pub fn build_frozen_val_ood_v1() -> Vec<ValOodCase> {
+    build_frozen_val_ood_v1_with_seed(VAL_OOD_V1_SEED, VAL_OOD_V1_EP_SEED)
+}
+
+/// Build `val_ood_v1` with explicit suite & episode seeds (100% deterministic).
+pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> Vec<ValOodCase> {
+    let cat = CleanExdCatalog::global();
+    let mut rng = FastRng::new(suite_seed);
+    let mut cases = Vec::with_capacity(VAL_OOD_V1_TOTAL_EPISODES);
+
+    let mut push_case = |bucket: ValOodBucket,
+                         idx: usize,
+                         pair_id: Option<u16>,
+                         ep_seed: u64,
+                         task: CurriculumTaskV1| {
+        debug_assert!(!is_spec_bench56_holdout(&task.spec));
+        let case_index = cases.len();
+        cases.push(ValOodCase {
+            case_index,
+            bucket,
+            index_in_bucket: idx,
+            pair_id,
+            episode_seed: ep_seed,
+            task,
+        });
+    };
+
+    // ── Bucket 1 (60): Lv50–64 without Manipulation boundary ──
+    for idx in 0..60usize {
+        let ep_seed = mix_ep_seed(ep_seed_base, 1000 + idx as u64);
+        let task = if idx < 28
+            && let Some(entry) = pick_val_exd(&cat.val_lv50_64, &mut rng)
+            && let Some(mut t) = instantiate_clean_exd_entry(entry, LevelTier::Lv50To64, &mut rng)
+        {
+            t.spec.manipulation_unlocked = false;
+            t.step_cost_u = if idx % 3 == 0 { 0.25 } else { 0.50 };
+            t
+        } else {
+            let lv = match idx % 3 {
+                0 => rng.gen_range_i32(50, 53) as u8, // no MuscleMemory / PreciseTouch
+                1 => rng.gen_range_i32(54, 61) as u8, // no CarefulSynthesis
+                _ => rng.gen_range_i32(62, 64) as u8, // CarefulSynthesis unlocked, still no Manipulation
+            };
+            let max_dur = [40u16, 60, 70, 80][idx % 4];
+            let bp = rng.gen_range_i32(50, 125) as u32;
+            let bq = rng.gen_range_i32(80, 210) as u32;
+            let max_p = (rng.gen_range_f32(8.0, 20.0) * bp as f32).round() as u32;
+            let max_q = (rng.gen_range_f32(22.0, 52.0) * bq as f32).round() as u32;
+            let max_cp = rng.gen_range_i32(310, 460) as u16;
+            let rlvl = (u16::from(lv) * 3 + 27).min(249);
+            let conds = sample_standard_orb_dynamics(lv, rlvl, &mut rng);
+            let weights = UtilityWeights::continuous_hq();
+            let tiers = [max_q, max_q, max_q];
+            let mechanics = MechanicTags {
+                specialist: lv >= 55 && idx % 2 == 0,
+                splendorous_good_bonus: idx % 5 == 0,
+                ..MechanicTags::default()
+            };
+            let spec = make_synthetic_spec(
+                format!("Val1_Lv{lv}_NoManip_D{max_dur}"),
+                rlvl,
+                max_p,
+                max_q,
+                max_dur,
+                bp,
+                bq,
+                lv,
+                max_cp,
+                false,
+                false,
+                conds,
+                tiers,
+                weights,
+                mechanics,
+            );
+            CurriculumTaskV1 {
+                spec,
+                quality_tiers: tiers,
+                utility_weights: weights,
+                step_cost_u: 0.45,
+                horizon_limit: None,
+                mechanics,
+                wing: CurriculumWing::WingBSynthetic,
+                level_tier: LevelTier::Lv50To64,
+                utility_corner: UtilityCorner::StandardHq,
+            }
+        };
+        push_case(ValOodBucket::Lv50To64NoManip, idx, None, ep_seed, task);
+    }
+
+    // ── Bucket 2 (60): Lv65–89 historical normal + expert ──
+    for idx in 0..60usize {
+        let ep_seed = mix_ep_seed(ep_seed_base, 2000 + idx as u64);
+        let is_expert = idx >= 30;
+        let task = if !is_expert
+            && idx < 18
+            && let Some(entry) = pick_val_exd(&cat.val_lv65_89_std, &mut rng)
+            && let Some(mut t) = instantiate_clean_exd_entry(
+                entry,
+                if entry.rlvl_job_level < 80 {
+                    LevelTier::Lv65To79
+                } else {
+                    LevelTier::Lv80To90
+                },
+                &mut rng,
+            ) {
+            t.spec.job_level = t.spec.job_level.clamp(65, 89);
+            t.step_cost_u = 0.50;
+            t
+        } else if is_expert
+            && idx < 42
+            && let Some(entry) = pick_val_exd(&cat.val_lv65_89_expert, &mut rng)
+            && let Some(mut t) = instantiate_clean_exd_entry(entry, LevelTier::Lv80To90, &mut rng)
+        {
+            t.spec.job_level = t.spec.job_level.clamp(80, 89);
+            t.step_cost_u = 0.35;
+            t
+        } else {
+            let lv = if is_expert {
+                if idx % 3 == 0 {
+                    80
+                } else {
+                    rng.gen_range_i32(80, 89) as u8
+                }
+            } else {
+                rng.gen_range_i32(65, 89) as u8
+            };
+            let max_dur = if is_expert {
+                [50u16, 55, 60, 70][idx % 4]
+            } else {
+                [40u16, 70, 80][idx % 3]
+            };
+            let bp = rng.gen_range_i32(120, 260) as u32;
+            let bq = rng.gen_range_i32(150, 320) as u32;
+            let max_p = (rng.gen_range_f32(
+                if is_expert { 20.0 } else { 12.0 },
+                if is_expert { 36.0 } else { 26.0 },
+            ) * bp as f32)
+                .round() as u32;
+            let max_q = (rng.gen_range_f32(
+                if is_expert { 55.0 } else { 32.0 },
+                if is_expert { 92.0 } else { 70.0 },
+            ) * bq as f32)
+                .round() as u32;
+            let max_cp = if lv < 80 {
+                rng.gen_range_i32(460, 580) as u16
+            } else {
+                rng.gen_range_i32(560, 675) as u16
+            };
+            let rlvl = if is_expert {
+                rng.gen_range_i32(482, 519) as u16
+            } else {
+                rng.gen_range_i32(280, 505) as u16
+            };
+            let conds = if is_expert {
+                let flag = [115u16, 483, 499, 243][idx % 4];
+                perturb_conditions_dirichlet(
+                    &ConditionWeights::from_conditions_flag(flag),
+                    14.0,
+                    0.12,
+                    &mut rng,
+                )
+            } else {
+                sample_standard_orb_dynamics(lv, rlvl, &mut rng)
+            };
+            let (tiers, weights, corner) = if is_expert {
+                let q1 = (max_q as f32 * 0.48).round() as u32;
+                let q2 = (max_q as f32 * 0.74).round() as u32;
+                (
+                    [q1, q2, max_q],
+                    UtilityWeights::multi_tier(0.20, 0.30, 0.50),
+                    UtilityCorner::MultiTier,
+                )
+            } else {
+                (
+                    [max_q, max_q, max_q],
+                    UtilityWeights::continuous_hq(),
+                    UtilityCorner::StandardHq,
+                )
+            };
+            let mechanics = MechanicTags {
+                specialist: idx % 2 == 0,
+                splendorous_good_bonus: idx % 3 == 0,
+                ..MechanicTags::default()
+            };
+            let spec = make_synthetic_spec(
+                format!(
+                    "Val2_Lv{lv}_{}_D{max_dur}",
+                    if is_expert { "Expert" } else { "Std" }
+                ),
+                rlvl,
+                max_p,
+                max_q,
+                max_dur,
+                bp,
+                bq,
+                lv,
+                max_cp,
+                is_expert,
+                true,
+                conds,
+                tiers,
+                weights,
+                mechanics,
+            );
+            CurriculumTaskV1 {
+                spec,
+                quality_tiers: tiers,
+                utility_weights: weights,
+                step_cost_u: if is_expert { 0.35 } else { 0.55 },
+                horizon_limit: None,
+                mechanics,
+                wing: CurriculumWing::WingBSynthetic,
+                level_tier: if lv < 80 {
+                    LevelTier::Lv65To79
+                } else {
+                    LevelTier::Lv80To90
+                },
+                utility_corner: corner,
+            }
+        };
+        push_case(ValOodBucket::Lv65To89Historical, idx, None, ep_seed, task);
+    }
+
+    // ── Bucket 3 (60): Under-geared 4-ball + Rapid / FinalAppraisal boundary ──
+    for idx in 0..60usize {
+        let ep_seed = mix_ep_seed(ep_seed_base, 3000 + idx as u64);
+        let is_fa_boundary = idx >= 30;
+        let lv = [80u8, 90, 100][idx % 3];
+        let max_dur = [35u16, 40, 70, 80][idx % 4];
+        let bp = rng.gen_range_i32(180, 320) as u32;
+        let bq = rng.gen_range_i32(190, 330) as u32;
+        let (max_p, max_q, max_cp) = if is_fa_boundary {
+            // FinalAppraisal boundary: low progress threshold relative to bp so progress easily overshoots!
+            let p = (rng.gen_range_f32(3.8, 8.2) * bp as f32).round() as u32;
+            let q = (rng.gen_range_f32(36.0, 68.0) * bq as f32).round() as u32;
+            let cp = rng.gen_range_i32(470, 620) as u16;
+            (p, q, cp)
+        } else {
+            // Tight under-geared 4-ball: white-ball falls short, Good/Excellent + Rapid matter!
+            let p = (rng.gen_range_f32(22.0, 34.0) * bp as f32).round() as u32;
+            let q = (rng.gen_range_f32(62.0, 92.0) * bq as f32).round() as u32;
+            let cp = rng.gen_range_i32(480, 610) as u16;
+            (p, q, cp)
+        };
+        let rlvl = if lv == 100 {
+            741
+        } else if lv == 90 {
+            611
+        } else {
+            482
+        };
+        let conds = sample_standard_orb_dynamics(lv, rlvl, &mut rng);
+        let tiers = [max_q, max_q, max_q];
+        let weights = UtilityWeights::continuous_hq();
+        let mechanics = MechanicTags {
+            final_appraisal_scenario: is_fa_boundary,
+            specialist: idx % 2 == 0,
+            splendorous_good_bonus: idx % 3 == 0,
+            ..MechanicTags::default()
+        };
+        let spec = make_synthetic_spec(
+            format!(
+                "Val3_Tight4Ball_{}_D{max_dur}",
+                if is_fa_boundary { "FA" } else { "Rapid" }
+            ),
+            rlvl,
+            max_p,
+            max_q,
+            max_dur,
+            bp,
+            bq,
+            lv,
+            max_cp,
+            false,
+            true,
+            conds,
+            tiers,
+            weights,
+            mechanics,
+        );
+        let task = CurriculumTaskV1 {
+            spec,
+            quality_tiers: tiers,
+            utility_weights: weights,
+            step_cost_u: if is_fa_boundary { 0.45 } else { 0.25 },
+            horizon_limit: if idx % 5 == 0 { Some(32) } else { None },
+            mechanics,
+            wing: CurriculumWing::WingBSynthetic,
+            level_tier: if lv == 100 {
+                LevelTier::Lv91To100
+            } else {
+                LevelTier::Lv80To90
+            },
+            utility_corner: UtilityCorner::StandardHq,
+        };
+        push_case(
+            ValOodBucket::UndergearedFourBallSpecial,
+            idx,
+            None,
+            ep_seed,
+            task,
+        );
+    }
+
+    // ── Bucket 4 (80): Diverse experts (40 continuous RobustHmm + 40 non-HMM LegacyIid) ──
+    for idx in 0..80usize {
+        let ep_seed = mix_ep_seed(ep_seed_base, 4000 + idx as u64);
+        let use_hmm = idx < 40;
+        let max_dur = [50u16, 55, 60, 65, 70, 80][idx % 6];
+        let bp = rng.gen_range_i32(250, 390) as u32;
+        let bq = rng.gen_range_i32(280, 440) as u32;
+        let max_p = (rng.gen_range_f32(22.0, 38.0) * bp as f32).round() as u32;
+        let max_q = (rng.gen_range_f32(64.0, 102.0) * bq as f32).round() as u32;
+        let max_cp = if idx % 3 == 0 {
+            rng.gen_range_i32(635, 685) as u16
+        } else {
+            rng.gen_range_i32(710, 805) as u16
+        };
+        let conds = if use_hmm {
+            // Diverse non-1523 RobustHmm with continuous (p_S, p_R)
+            let flag = match idx % 4 {
+                0 => Some(1491u16), // Robust + GoodOmen, no Centered
+                1 => Some(1971u16), // Robust + GoodOmen + Pliant + Primed
+                2 => None,          // Random subset RobustHmm
+                _ => Some(WATERWAY_CONDITIONS_FLAG),
+            };
+            sample_continuous_robust_hmm(flag, &mut rng)
+        } else {
+            // Strictly non-HMM LegacyIid across diverse EXD flags + Dirichlet
+            let (_, flag) =
+                EXPERT_RLVL_CONDITIONS_FLAGS[(idx * 5) % EXPERT_RLVL_CONDITIONS_FLAGS.len()];
+            let base = ConditionWeights::from_conditions_flag(flag & !(1 << 10));
+            let cw =
+                perturb_conditions_dirichlet(&base, rng.gen_range_f32(5.0, 22.0), 0.10, &mut rng);
+            debug_assert!(matches!(cw.transition_model, OrbTransitionModel::LegacyIid));
+            cw
+        };
+        let rlvl = 762 + (idx % 12) as u16;
+        let tiers = [max_q, max_q, max_q];
+        let weights = UtilityWeights::hard_threshold();
+        let mechanics = MechanicTags {
+            specialist: idx % 2 == 0,
+            splendorous_good_bonus: idx % 3 == 0,
+            ..MechanicTags::default()
+        };
+        let spec = make_synthetic_spec(
+            format!(
+                "Val4_Expert_{}_D{max_dur}",
+                if use_hmm { "RobustHMM" } else { "NoHMM" }
+            ),
+            rlvl,
+            max_p,
+            max_q,
+            max_dur,
+            bp,
+            bq,
+            100,
+            max_cp,
+            true,
+            true,
+            conds,
+            tiers,
+            weights,
+            mechanics,
+        );
+        let task = CurriculumTaskV1 {
+            spec,
+            quality_tiers: tiers,
+            utility_weights: weights,
+            step_cost_u: 0.38,
+            horizon_limit: None,
+            mechanics,
+            wing: CurriculumWing::WingBSynthetic,
+            level_tier: LevelTier::Lv91To100,
+            utility_corner: UtilityCorner::HardThreshold,
+        };
+        push_case(
+            ValOodBucket::DiverseExpertRobustAndNoHmm,
+            idx,
+            None,
+            ep_seed,
+            task,
+        );
+    }
+
+    // ── Bucket 5 (60): Fragile durability D ∈ {20, 25, 30, 35, 40, 45} ──
+    const FRAGILE_DURS: [u16; 6] = [20, 25, 30, 35, 40, 45];
+    for idx in 0..60usize {
+        let ep_seed = mix_ep_seed(ep_seed_base, 5000 + idx as u64);
+        let max_dur = FRAGILE_DURS[idx % FRAGILE_DURS.len()];
+        let is_expert = idx % 2 == 0;
+        let bp = rng.gen_range_i32(250, 390) as u32;
+        let bq = rng.gen_range_i32(280, 430) as u32;
+        let dur_f = f32::from(max_dur) / 35.0;
+        let max_p = (rng.gen_range_f32(11.0, 21.0) * dur_f.sqrt() * bp as f32).round() as u32;
+        let max_q = (rng.gen_range_f32(34.0, 62.0) * dur_f.sqrt() * bq as f32).round() as u32;
+        let max_cp = rng.gen_range_i32(590, 760) as u16;
+        let rlvl = 743 + (idx % 16) as u16;
+        let conds = if is_expert {
+            if idx % 4 == 0 {
+                sample_continuous_robust_hmm(None, &mut rng)
+            } else {
+                let flag = [995u16, 499, 435, 1011][(idx / 2) % 4];
+                perturb_conditions_dirichlet(
+                    &ConditionWeights::from_conditions_flag(flag),
+                    12.0,
+                    0.12,
+                    &mut rng,
+                )
+            }
+        } else {
+            sample_standard_orb_dynamics(100, rlvl, &mut rng)
+        };
+        let tiers = [max_q, max_q, max_q];
+        let weights = if is_expert {
+            UtilityWeights::hard_threshold()
+        } else {
+            UtilityWeights::continuous_hq()
+        };
+        let mechanics = MechanicTags {
+            specialist: idx % 2 == 1,
+            splendorous_good_bonus: idx % 3 == 0,
+            ..MechanicTags::default()
+        };
+        let spec = make_synthetic_spec(
+            format!("Val5_Fragile_D{max_dur}"),
+            rlvl,
+            max_p,
+            max_q,
+            max_dur,
+            bp,
+            bq,
+            100,
+            max_cp,
+            is_expert,
+            true,
+            conds,
+            tiers,
+            weights,
+            mechanics,
+        );
+        let task = CurriculumTaskV1 {
+            spec,
+            quality_tiers: tiers,
+            utility_weights: weights,
+            step_cost_u: 0.35,
+            horizon_limit: if idx % 4 == 0 { Some(24) } else { None },
+            mechanics,
+            wing: CurriculumWing::WingBSynthetic,
+            level_tier: LevelTier::Lv91To100,
+            utility_corner: if is_expert {
+                UtilityCorner::HardThreshold
+            } else {
+                UtilityCorner::StandardHq
+            },
+        };
+        push_case(ValOodBucket::FragileDurability, idx, None, ep_seed, task);
+    }
+
+    // ── Bucket 6 (60): Cosmic dual duty actions SSH (1..4) / MM (1..4) ──
+    for idx in 0..60usize {
+        let ep_seed = mix_ep_seed(ep_seed_base, 6000 + idx as u64);
+        let (ssh_charges, mm_charges) = if idx < 20 {
+            ((idx % 4 + 1) as u8, 0u8)
+        } else if idx < 40 {
+            (0u8, (idx % 4 + 1) as u8)
+        } else {
+            (((idx % 4) + 1) as u8, (((idx / 4) % 4) + 1) as u8)
+        };
+        let is_expert = idx % 3 != 0;
+        let max_dur = [35u16, 45, 55, 65, 70, 80][idx % 6];
+        let bp = rng.gen_range_i32(270, 410) as u32;
+        let bq = rng.gen_range_i32(300, 460) as u32;
+        let max_p = (rng.gen_range_f32(18.0, 34.0) * bp as f32).round() as u32;
+        let max_q = (rng.gen_range_f32(54.0, 92.0) * bq as f32).round() as u32;
+        let max_cp = rng.gen_range_i32(660, 790) as u16;
+        let rlvl = 772 + (idx % 8) as u16;
+        let conds = if is_expert {
+            let flag = [995u16, 515, 499, 1011, 1523][idx % 5];
+            if flag == 1523 {
+                sample_continuous_robust_hmm(Some(flag), &mut rng)
+            } else {
+                ConditionWeights::from_conditions_flag(flag)
+            }
+        } else {
+            sample_standard_orb_dynamics(100, rlvl, &mut rng)
+        };
+        let q3 = if idx % 2 == 0 {
+            ((max_q as f32 * 0.85).round() as u32).max(10)
+        } else {
+            max_q
+        };
+        let q1 = ((q3 as f32 * 0.45).round() as u32).max(1);
+        let q2 = ((q3 as f32 * 0.72).round() as u32).max(q1 + 1);
+        let tiers = [q1, q2, q3];
+        let weights = UtilityWeights::multi_tier(0.20, 0.30, 0.50);
+        let mechanics = MechanicTags {
+            ssh_charges,
+            material_miracle_charges: mm_charges,
+            splendorous_good_bonus: idx % 2 == 0,
+            specialist: idx % 2 == 1,
+            ..MechanicTags::default()
+        };
+        let spec = make_synthetic_spec(
+            format!("Val6_Cosmic_SSH{ssh_charges}_MM{mm_charges}_D{max_dur}"),
+            rlvl,
+            max_p,
+            max_q,
+            max_dur,
+            bp,
+            bq,
+            100,
+            max_cp,
+            is_expert,
+            true,
+            conds,
+            tiers,
+            weights,
+            mechanics,
+        );
+        let task = CurriculumTaskV1 {
+            spec,
+            quality_tiers: tiers,
+            utility_weights: weights,
+            step_cost_u: 0.40,
+            horizon_limit: None,
+            mechanics,
+            wing: CurriculumWing::WingBSynthetic,
+            level_tier: LevelTier::Lv91To100,
+            utility_corner: UtilityCorner::MultiTier,
+        };
+        push_case(
+            ValOodBucket::CosmicDualDutyActions,
+            idx,
+            None,
+            ep_seed,
+            task,
+        );
+    }
+
+    // ── Bucket 7 (60 = 30 matched pairs): MultiTier vs TopTier + u elasticity same-seed contrast ──
+    for pair in 0..30usize {
+        let shared_ep_seed = mix_ep_seed(ep_seed_base, 7000 + pair as u64);
+        let is_expert = pair % 2 == 0;
+        let max_dur = [50u16, 60, 70, 80][pair % 4];
+        let bp = rng.gen_range_i32(260, 390) as u32;
+        let bq = rng.gen_range_i32(290, 440) as u32;
+        let max_p = (rng.gen_range_f32(18.0, 32.0) * bp as f32).round() as u32;
+        let max_q = (rng.gen_range_f32(58.0, 92.0) * bq as f32).round() as u32;
+        let max_cp = rng.gen_range_i32(650, 780) as u16;
+        let rlvl = 752 + (pair % 12) as u16;
+        let conds = if is_expert {
+            let flag = [995u16, 499, 1011][pair % 3];
+            ConditionWeights::from_conditions_flag(flag)
+        } else {
+            sample_standard_orb_dynamics(100, rlvl, &mut rng)
+        };
+        // Half have Q_3 < Q_max to test early quality stop!
+        let q3 = if pair % 2 == 0 {
+            ((max_q as f32 * 0.84).round() as u32).max(10)
+        } else {
+            max_q
+        };
+        let q1 = ((q3 as f32 * 0.44).round() as u32).max(1);
+        let q2 = ((q3 as f32 * 0.72).round() as u32).max(q1 + 1);
+        let tiers = [q1, q2, q3];
+        let mechanics = MechanicTags {
+            specialist: pair % 2 == 0,
+            splendorous_good_bonus: pair % 3 == 0,
+            ..MechanicTags::default()
+        };
+
+        let (w_a, corner_a, u_a, tag_a, w_b, corner_b, u_b, tag_b) = if pair < 15 {
+            // Pairs 0..15: MultiTier vs TopTier at identical seed & u=0.35
+            (
+                UtilityWeights::multi_tier(0.25, 0.30, 0.45),
+                UtilityCorner::MultiTier,
+                0.35f32,
+                "MultiTier",
+                UtilityWeights::hard_threshold(),
+                UtilityCorner::TopTier,
+                0.35f32,
+                "TopTier",
+            )
+        } else {
+            // Pairs 15..30: Step-cost u elasticity contrast (u=0.05 steady vs u=0.95 fast)
+            let w = if pair % 2 == 0 {
+                UtilityWeights::multi_tier(0.25, 0.30, 0.45)
+            } else {
+                UtilityWeights::hard_threshold()
+            };
+            let c = if pair % 2 == 0 {
+                UtilityCorner::MultiTier
+            } else {
+                UtilityCorner::TopTier
+            };
+            (w, c, 0.05f32, "u005", w, c, 0.95f32, "u095")
+        };
+
+        let spec_a = make_synthetic_spec(
+            format!("Val7_Pair{pair:02}_{tag_a}"),
+            rlvl,
+            max_p,
+            max_q,
+            max_dur,
+            bp,
+            bq,
+            100,
+            max_cp,
+            is_expert,
+            true,
+            conds.clone(),
+            tiers,
+            w_a,
+            mechanics,
+        );
+        let spec_b = make_synthetic_spec(
+            format!("Val7_Pair{pair:02}_{tag_b}"),
+            rlvl,
+            max_p,
+            max_q,
+            max_dur,
+            bp,
+            bq,
+            100,
+            max_cp,
+            is_expert,
+            true,
+            conds,
+            tiers,
+            w_b,
+            mechanics,
+        );
+
+        let task_a = CurriculumTaskV1 {
+            spec: spec_a,
+            quality_tiers: tiers,
+            utility_weights: w_a,
+            step_cost_u: u_a,
+            horizon_limit: None,
+            mechanics,
+            wing: CurriculumWing::WingBSynthetic,
+            level_tier: LevelTier::Lv91To100,
+            utility_corner: corner_a,
+        };
+        let task_b = CurriculumTaskV1 {
+            spec: spec_b,
+            quality_tiers: tiers,
+            utility_weights: w_b,
+            step_cost_u: u_b,
+            horizon_limit: None,
+            mechanics,
+            wing: CurriculumWing::WingBSynthetic,
+            level_tier: LevelTier::Lv91To100,
+            utility_corner: corner_b,
+        };
+
+        push_case(
+            ValOodBucket::MultiTierVsTopTierElasticity,
+            pair * 2,
+            Some(pair as u16),
+            shared_ep_seed,
+            task_a,
+        );
+        push_case(
+            ValOodBucket::MultiTierVsTopTierElasticity,
+            pair * 2 + 1,
+            Some(pair as u16),
+            shared_ep_seed,
+            task_b,
+        );
+    }
+
+    // ── Bucket 8 (40): 8.0 numeric extrapolation Lv110 / CP 900–1150 / D90–100 ──
+    for idx in 0..40usize {
+        let ep_seed = mix_ep_seed(ep_seed_base, 8000 + idx as u64);
+        let max_dur = if idx % 2 == 0 { 90 } else { 100 };
+        let is_expert = idx < 28;
+        let bp = rng.gen_range_i32(420, 680) as u32;
+        let bq = rng.gen_range_i32(460, 760) as u32;
+        let max_p = (rng.gen_range_f32(24.0, 44.0) * bp as f32).round() as u32;
+        let max_q = (rng.gen_range_f32(72.0, 120.0) * bq as f32).round() as u32;
+        let max_cp = rng.gen_range_i32(900, 1150) as u16;
+        let rlvl = 820 + (idx as u16) * 2;
+        let conds = if is_expert {
+            if idx % 2 == 0 {
+                sample_continuous_robust_hmm(None, &mut rng)
+            } else {
+                let flag = [1011u16, 995, 1491, 499][idx % 4];
+                perturb_conditions_dirichlet(
+                    &ConditionWeights::from_conditions_flag(flag),
+                    12.0,
+                    0.10,
+                    &mut rng,
+                )
+            }
+        } else {
+            sample_standard_orb_dynamics(110, rlvl, &mut rng)
+        };
+        let (tiers, weights, corner) = if is_expert && idx % 3 == 0 {
+            let q3 = ((max_q as f32 * 0.88).round() as u32).max(10);
+            let q1 = ((q3 as f32 * 0.45).round() as u32).max(1);
+            let q2 = ((q3 as f32 * 0.72).round() as u32).max(q1 + 1);
+            (
+                [q1, q2, q3],
+                UtilityWeights::multi_tier(0.20, 0.30, 0.50),
+                UtilityCorner::MultiTier,
+            )
+        } else if is_expert {
+            (
+                [max_q, max_q, max_q],
+                UtilityWeights::hard_threshold(),
+                UtilityCorner::HardThreshold,
+            )
+        } else {
+            (
+                [max_q, max_q, max_q],
+                UtilityWeights::continuous_hq(),
+                UtilityCorner::StandardHq,
+            )
+        };
+        let mechanics = MechanicTags {
+            ssh_charges: if idx % 4 == 0 { 2 } else { 0 },
+            material_miracle_charges: if idx % 5 == 0 { 2 } else { 0 },
+            splendorous_good_bonus: idx % 2 == 0,
+            specialist: idx % 2 == 1,
+            ..MechanicTags::default()
+        };
+        let spec = make_synthetic_spec(
+            format!("Val8_Ext80_Lv110_CP{max_cp}_D{max_dur}"),
+            rlvl,
+            max_p,
+            max_q,
+            max_dur,
+            bp,
+            bq,
+            110,
+            max_cp,
+            is_expert,
+            true,
+            conds,
+            tiers,
+            weights,
+            mechanics,
+        );
+        let task = CurriculumTaskV1 {
+            spec,
+            quality_tiers: tiers,
+            utility_weights: weights,
+            step_cost_u: 0.40,
+            horizon_limit: None,
+            mechanics,
+            wing: CurriculumWing::WingBSynthetic,
+            level_tier: LevelTier::Ext80Lv110,
+            utility_corner: corner,
+        };
+        push_case(ValOodBucket::Ext80Lv110, idx, None, ep_seed, task);
+    }
+
+    debug_assert_eq!(cases.len(), VAL_OOD_V1_TOTAL_EPISODES);
+    cases
+}
+
+/// Per-episode evaluation outcome collected on `val_ood_v1`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValOodEpisodeOutcome {
+    pub case_index: usize,
+    pub bucket: ValOodBucket,
+    pub completed: bool,
+    pub full_goal: bool,
+    pub utility: f32,
+    pub steps: usize,
+    pub adv_steps: usize,
+    pub sims_total: u64,
+    pub elapsed_us: u64,
+    pub u_raw_abs_err_sum: f64,
+    pub e_steps_abs_err_sum: f64,
+    pub cal_samples: usize,
+}
+
+/// Aggregated metrics for a single bucket or the entire 480-episode suite.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ValOodBucketMetrics {
+    pub label: String,
+    pub episodes: usize,
+    pub completion_rate: f32,
+    pub full_goal_rate: f32,
+    pub mean_steps: f32,
+    pub mean_adv_steps: f32,
+    pub mean_utility: f32,
+    pub u_raw_mae: f32,
+    pub e_steps_mae: f32,
+    pub mean_sims_per_step: f32,
+}
+
+/// Complete per-bucket + overall `val_ood_v1` evaluation report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValOodReport {
+    pub overall: ValOodBucketMetrics,
+    pub buckets: Vec<ValOodBucketMetrics>,
+    pub total_sims: u64,
+    pub wall_secs: f64,
+    pub sims_per_sec: f64,
+}
+
+fn aggregate_slice(label: &str, items: &[&ValOodEpisodeOutcome]) -> ValOodBucketMetrics {
+    let n = items.len();
+    if n == 0 {
+        return ValOodBucketMetrics {
+            label: label.to_string(),
+            ..Default::default()
+        };
+    }
+    let nf = n as f64;
+    let comp = items.iter().filter(|e| e.completed).count() as f64;
+    let full = items.iter().filter(|e| e.full_goal).count() as f64;
+    let steps_sum: usize = items.iter().map(|e| e.steps).sum();
+    let adv_sum: usize = items.iter().map(|e| e.adv_steps).sum();
+    let util_sum: f64 = items.iter().map(|e| f64::from(e.utility)).sum();
+    let sims_sum: u64 = items.iter().map(|e| e.sims_total).sum();
+    let u_err_sum: f64 = items.iter().map(|e| e.u_raw_abs_err_sum).sum();
+    let s_err_sum: f64 = items.iter().map(|e| e.e_steps_abs_err_sum).sum();
+    let cal_n: usize = items.iter().map(|e| e.cal_samples).sum();
+
+    ValOodBucketMetrics {
+        label: label.to_string(),
+        episodes: n,
+        completion_rate: (comp / nf) as f32,
+        full_goal_rate: (full / nf) as f32,
+        mean_steps: (steps_sum as f64 / nf) as f32,
+        mean_adv_steps: (adv_sum as f64 / nf) as f32,
+        mean_utility: (util_sum / nf) as f32,
+        u_raw_mae: if cal_n > 0 {
+            (u_err_sum / cal_n as f64) as f32
+        } else {
+            0.0
+        },
+        e_steps_mae: if cal_n > 0 {
+            (s_err_sum / cal_n as f64) as f32
+        } else {
+            0.0
+        },
+        mean_sims_per_step: if steps_sum > 0 {
+            (sims_sum as f64 / steps_sum as f64) as f32
+        } else {
+            0.0
+        },
+    }
+}
+
+/// Aggregate per-episode `val_ood_v1` outcomes into per-bucket and overall summaries.
+pub fn aggregate_val_ood_report(outcomes: &[ValOodEpisodeOutcome], wall_secs: f64) -> ValOodReport {
+    let all_refs: Vec<&ValOodEpisodeOutcome> = outcomes.iter().collect();
+    let overall = aggregate_slice("OVERALL (480)", &all_refs);
+    let mut buckets = Vec::with_capacity(ValOodBucket::ALL.len());
+    for b in ValOodBucket::ALL {
+        let sub: Vec<&ValOodEpisodeOutcome> = outcomes.iter().filter(|e| e.bucket == b).collect();
+        buckets.push(aggregate_slice(b.label(), &sub));
+    }
+    let total_sims: u64 = outcomes.iter().map(|e| e.sims_total).sum();
+    let sims_per_sec = if wall_secs > 1e-6 {
+        total_sims as f64 / wall_secs
+    } else {
+        0.0
+    };
+    ValOodReport {
+        overall,
+        buckets,
+        total_sims,
+        wall_secs,
+        sims_per_sec,
+    }
+}
+
+impl ValOodReport {
+    /// Render a readable per-bucket summary table (completion / full-goal / steps / utility / MAE).
+    pub fn format_table(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(
+            s,
+            "{:<30} | {:>4} | {:>7} | {:>7} | {:>6} | {:>7} | {:>7} | {:>7}",
+            "Bucket", "Eps", "Comp%", "Full%", "Steps", "Util", "U_MAE", "S_MAE"
+        );
+        let _ = writeln!(s, "{}", "-".repeat(95));
+        for b in &self.buckets {
+            let _ = writeln!(
+                s,
+                "{:<30} | {:>4} | {:>6.2}% | {:>6.2}% | {:>6.2} | {:>7.4} | {:>7.4} | {:>7.2}",
+                b.label,
+                b.episodes,
+                b.completion_rate * 100.0,
+                b.full_goal_rate * 100.0,
+                b.mean_steps,
+                b.mean_utility,
+                b.u_raw_mae,
+                b.e_steps_mae,
+            );
+        }
+        let _ = writeln!(s, "{}", "-".repeat(95));
+        let o = &self.overall;
+        let _ = writeln!(
+            s,
+            "{:<30} | {:>4} | {:>6.2}% | {:>6.2}% | {:>6.2} | {:>7.4} | {:>7.4} | {:>7.2}",
+            o.label,
+            o.episodes,
+            o.completion_rate * 100.0,
+            o.full_goal_rate * 100.0,
+            o.mean_steps,
+            o.mean_utility,
+            o.u_raw_mae,
+            o.e_steps_mae,
+        );
+        let _ = writeln!(
+            s,
+            "Total sims: {} | Wall: {:.2}s | Throughput: {:.0} sims/s",
+            self.total_sims, self.wall_secs, self.sims_per_sec
+        );
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+    use crate::curriculum_v1::{is_val_ood_v1_reserved_recipe_id, sample_curriculum_v1_task};
+
+    #[test]
+    fn val_ood_v1_exact_480_counts_zero_leakage_and_100pct_deterministic() {
+        let suite_a = build_frozen_val_ood_v1();
+        let suite_b = build_frozen_val_ood_v1();
+        assert_eq!(suite_a.len(), 480);
+        assert_eq!(suite_b.len(), 480);
+
+        // 100% deterministic reproducibility check
+        for (a, b) in suite_a.iter().zip(suite_b.iter()) {
+            assert_eq!(a.case_index, b.case_index);
+            assert_eq!(a.bucket, b.bucket);
+            assert_eq!(a.pair_id, b.pair_id);
+            assert_eq!(a.episode_seed, b.episode_seed);
+            assert_eq!(a.task.spec.recipe_id, b.task.spec.recipe_id);
+            assert_eq!(a.task.spec.recipe_level, b.task.spec.recipe_level);
+            assert_eq!(a.task.spec.max_progress, b.task.spec.max_progress);
+            assert_eq!(a.task.spec.max_quality, b.task.spec.max_quality);
+            assert_eq!(a.task.spec.max_durability, b.task.spec.max_durability);
+            assert_eq!(a.task.spec.max_cp, b.task.spec.max_cp);
+            assert_eq!(a.task.quality_tiers, b.task.quality_tiers);
+            assert_eq!(a.task.utility_weights, b.task.utility_weights);
+            assert_eq!(a.task.step_cost_u.to_bits(), b.task.step_cost_u.to_bits());
+        }
+
+        // Exact per-bucket counts
+        for bucket in ValOodBucket::ALL {
+            let cnt = suite_a.iter().filter(|c| c.bucket == bucket).count();
+            assert_eq!(
+                cnt,
+                bucket.expected_count(),
+                "bucket {:?} expected {} got {}",
+                bucket,
+                bucket.expected_count(),
+                cnt
+            );
+        }
+
+        // Strict 0 intersection with 56-recipe benchmark AND training Wing A recipe IDs
+        let mut val_recipe_ids = HashSet::new();
+        for c in &suite_a {
+            let s = &c.task.spec;
+            assert!(
+                !is_spec_bench56_holdout(s),
+                "val_ood_v1 leaked BENCH56 on case {}: id={:?} key=({}, {}, {}, {})",
+                c.case_index,
+                s.recipe_id,
+                s.recipe_level,
+                s.max_progress,
+                s.max_quality,
+                s.max_durability
+            );
+            if let Some(id) = s.recipe_id {
+                assert!(
+                    is_val_ood_v1_reserved_recipe_id(id),
+                    "val_ood_v1 used non-reserved recipe_id {id}"
+                );
+                val_recipe_ids.insert(id);
+            }
+        }
+
+        // Verify 0 recipe_id overlap against 5,000 curriculum_v1 training tasks
+        let mut rng = FastRng::new(0x1234_5678_ABCD_EF01);
+        for _ in 0..5_000 {
+            let t = sample_curriculum_v1_task(&mut rng);
+            if let Some(id) = t.spec.recipe_id {
+                assert!(
+                    !val_recipe_ids.contains(&id),
+                    "training recipe_id {id} overlapped with val_ood_v1"
+                );
+            }
+        }
+
+        // Verify Bucket 1..8 domain invariants
+        for c in &suite_a {
+            let s = &c.task.spec;
+            match c.bucket {
+                ValOodBucket::Lv50To64NoManip => {
+                    assert!((50..=64).contains(&s.job_level));
+                    assert!(!s.manipulation_unlocked);
+                }
+                ValOodBucket::Lv65To89Historical => {
+                    assert!((65..=89).contains(&s.job_level));
+                }
+                ValOodBucket::FragileDurability => {
+                    assert!((20..=45).contains(&s.max_durability));
+                }
+                ValOodBucket::CosmicDualDutyActions => {
+                    assert!(
+                        c.task.mechanics.ssh_charges > 0
+                            || c.task.mechanics.material_miracle_charges > 0
+                    );
+                }
+                ValOodBucket::Ext80Lv110 => {
+                    assert_eq!(s.job_level, 110);
+                    assert!((900..=1150).contains(&s.max_cp));
+                    assert!(s.max_durability == 90 || s.max_durability == 100);
+                }
+                _ => {}
+            }
+        }
+
+        // Verify Bucket 7 has 30 paired same-seed contrast episodes
+        let b7: Vec<&ValOodCase> = suite_a
+            .iter()
+            .filter(|c| c.bucket == ValOodBucket::MultiTierVsTopTierElasticity)
+            .collect();
+        assert_eq!(b7.len(), 60);
+        for pair in 0..30usize {
+            let a = b7[pair * 2];
+            let b = b7[pair * 2 + 1];
+            assert_eq!(a.pair_id, Some(pair as u16));
+            assert_eq!(b.pair_id, Some(pair as u16));
+            assert_eq!(a.episode_seed, b.episode_seed);
+            assert_eq!(a.task.spec.max_progress, b.task.spec.max_progress);
+            assert_eq!(a.task.spec.max_quality, b.task.spec.max_quality);
+        }
+    }
+
+    #[test]
+    fn val_ood_report_aggregation_and_formatting() {
+        let outcomes = vec![
+            ValOodEpisodeOutcome {
+                case_index: 0,
+                bucket: ValOodBucket::Lv50To64NoManip,
+                completed: true,
+                full_goal: true,
+                utility: 1.0,
+                steps: 14,
+                adv_steps: 14,
+                sims_total: 1400,
+                elapsed_us: 1000,
+                u_raw_abs_err_sum: 1.4,
+                e_steps_abs_err_sum: 28.0,
+                cal_samples: 14,
+            },
+            ValOodEpisodeOutcome {
+                case_index: 1,
+                bucket: ValOodBucket::Ext80Lv110,
+                completed: true,
+                full_goal: false,
+                utility: 0.5,
+                steps: 20,
+                adv_steps: 19,
+                sims_total: 2000,
+                elapsed_us: 2000,
+                u_raw_abs_err_sum: 4.0,
+                e_steps_abs_err_sum: 60.0,
+                cal_samples: 20,
+            },
+        ];
+        let rep = aggregate_val_ood_report(&outcomes, 0.5);
+        assert_eq!(rep.overall.episodes, 2);
+        assert!((rep.overall.completion_rate - 1.0).abs() < 1e-6);
+        assert!((rep.overall.full_goal_rate - 0.5).abs() < 1e-6);
+        assert!((rep.overall.mean_utility - 0.75).abs() < 1e-6);
+        assert_eq!(rep.total_sims, 3400);
+        let table = rep.format_table();
+        assert!(table.contains("OVERALL (480)"));
+        assert!(table.contains("1_Lv50-64无掌握边界"));
+    }
+}

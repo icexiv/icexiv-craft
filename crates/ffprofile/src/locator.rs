@@ -542,6 +542,51 @@ pub fn parse_steam_libraryfolders_vdf(raw: &str) -> Vec<PathBuf> {
     libraries
 }
 
+/// Parse an XIVLauncher Core INI config (`~/.xlcore/launcher.ini` / `~/.xlcore_cn/launcher.ini`)
+/// to extract the configured `GamePath=...` directory.
+pub fn parse_xlcore_launcher_ini_game_path(raw: &str) -> Option<PathBuf> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("GamePath") {
+            let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+            if !cleaned.is_empty() {
+                return Some(PathBuf::from(cleaned));
+            }
+        }
+    }
+    None
+}
+
+/// Derive an FFXIV game root directory from a CN/co-located character config directory
+/// (e.g. `<game_root>/game/My Games/FINAL FANTASY XIV - A Realm Reborn` -> `<game_root>`)
+/// by walking ancestors and checking for `<ancestor>/game/sqpack` or `<ancestor>/sqpack`.
+pub fn game_dir_from_config_dir(config_dir: &Path) -> Option<PathBuf> {
+    let clean = sanitize_path_ref(config_dir);
+    for ancestor in clean.ancestors().take(6) {
+        if ancestor.join("game").join("sqpack").is_dir() {
+            return Some(ancestor.to_path_buf());
+        }
+        if ancestor.join("sqpack").is_dir() {
+            if ancestor
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("game"))
+                && let Some(parent) = ancestor.parent()
+            {
+                return Some(parent.to_path_buf());
+            }
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
 /// Parse a XIVLauncher / XIVLauncherCN JSON config (`launcherConfigV3.json` / `launcherConfig.json`)
 /// to extract the configured `"GamePath"` directory.
 pub fn parse_xivlauncher_game_path(raw: &str) -> Option<PathBuf> {
@@ -713,8 +758,39 @@ impl FfxivDataLocator for LinuxDataLocator {
             {
                 push_if_game(game_path, LocationSource::EorzeaConfig);
             }
+            // XIVLauncher Core / XIVLauncherCN INI & JSON configs
+            for xl_dir in [".xlcore", ".xlcore_cn"] {
+                let base = home.join(xl_dir);
+                if let Ok(raw) = std::fs::read_to_string(base.join("launcher.ini"))
+                    && let Some(gp) = parse_xlcore_launcher_ini_game_path(&raw)
+                {
+                    push_if_game(gp, LocationSource::XivLauncher);
+                }
+                for json_name in ["launcherConfigV3.json", "launcherConfig.json"] {
+                    if let Ok(raw) = std::fs::read_to_string(base.join(json_name))
+                        && let Some(gp) = parse_xivlauncher_game_path(&raw)
+                    {
+                        push_if_game(gp, LocationSource::XivLauncher);
+                    }
+                }
+            }
+            // Steam library folders (Steam / Proton installs)
+            for vdf_rel in [
+                ".local/share/Steam/steamapps/libraryfolders.vdf",
+                ".steam/steam/steamapps/libraryfolders.vdf",
+            ] {
+                if let Ok(raw) = std::fs::read_to_string(home.join(vdf_rel)) {
+                    for lib in parse_steam_libraryfolders_vdf(&raw) {
+                        push_if_game(
+                            lib.join("steamapps/common/FINAL FANTASY XIV Online"),
+                            LocationSource::Steam,
+                        );
+                    }
+                }
+            }
             for rel in [
                 ".xlcore/ffxiv",
+                ".xlcore_cn/ffxiv",
                 "Games/ffxiv",
                 ".local/share/Steam/steamapps/common/FINAL FANTASY XIV Online",
             ] {

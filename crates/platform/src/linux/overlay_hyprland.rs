@@ -32,6 +32,8 @@ pub struct HyprlandClient {
     #[serde(default)]
     pub monitor: i32,
     #[serde(default)]
+    pub pid: i32,
+    #[serde(default)]
     pub class: String,
     #[serde(default)]
     pub title: String,

@@ -275,3 +275,74 @@ fn windows_locator_links_game_dirs_and_running_process_path() {
         "从运行中的游戏定位"
     );
 }
+
+#[test]
+fn xlcore_ini_and_config_dir_reverse_locate_game_sqpack() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let game_root = tmp.path().join("custom_ffxiv");
+    let sqpack = game_root.join("game").join("sqpack");
+    let cn_cfg = game_root
+        .join("game")
+        .join("My Games")
+        .join("FINAL FANTASY XIV - A Realm Reborn");
+    std::fs::create_dir_all(&sqpack).expect("mkdir sqpack");
+    std::fs::create_dir_all(&cn_cfg).expect("mkdir cn_cfg");
+
+    // 1. game_dir_from_config_dir climbs from CN config dir to game root
+    assert_eq!(
+        ffprofile::game_dir_from_config_dir(&cn_cfg),
+        Some(game_root.clone())
+    );
+    assert_eq!(
+        ffprofile::game_dir_from_config_dir(&cn_cfg.join("FFXIV_CHR0040000000000001")),
+        Some(game_root.clone())
+    );
+
+    // 2. parse_xlcore_launcher_ini_game_path parses GamePath=...
+    let ini = format!(
+        "# XIVLauncher Core\nIsAutologin=false\nGamePath={}\n",
+        game_root.display()
+    );
+    assert_eq!(
+        ffprofile::parse_xlcore_launcher_ini_game_path(&ini),
+        Some(game_root.clone())
+    );
+
+    // 3. LinuxDataLocator discovers game install via ~/.xlcore/launcher.ini and Steam libraryfolders.vdf
+    #[cfg(target_os = "linux")]
+    {
+        let fake_home = tmp.path().join("fake_home");
+        let xlcore_dir = fake_home.join(".xlcore");
+        std::fs::create_dir_all(&xlcore_dir).expect("mkdir xlcore");
+        std::fs::write(xlcore_dir.join("launcher.ini"), &ini).expect("write launcher.ini");
+
+        let steam_lib = tmp.path().join("steam_lib");
+        let steam_game = steam_lib.join("steamapps/common/FINAL FANTASY XIV Online");
+        std::fs::create_dir_all(steam_game.join("game/sqpack")).expect("mkdir steam sqpack");
+        let steam_vdf_dir = fake_home.join(".local/share/Steam/steamapps");
+        std::fs::create_dir_all(&steam_vdf_dir).expect("mkdir vdf dir");
+        std::fs::write(
+            steam_vdf_dir.join("libraryfolders.vdf"),
+            format!(
+                "\"libraryfolders\"\n{{\n  \"0\"\n  {{\n    \"path\"\t\t\"{}\"\n  }}\n}}\n",
+                steam_lib.display()
+            ),
+        )
+        .expect("write vdf");
+
+        let loc = ffprofile::LinuxDataLocator::with_home(fake_home);
+        let installs = loc.locate_game_installs(None);
+        assert!(
+            installs
+                .iter()
+                .any(|p| p.path == game_root && p.source == LocationSource::XivLauncher),
+            "expected xlcore launcher.ini game install in {installs:?}"
+        );
+        assert!(
+            installs
+                .iter()
+                .any(|p| p.path == steam_game && p.source == LocationSource::Steam),
+            "expected Steam library game install in {installs:?}"
+        );
+    }
+}

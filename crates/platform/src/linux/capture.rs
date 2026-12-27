@@ -6,6 +6,8 @@
 //!   `hyprland_toplevel_export_v1` through the shared [`CapturePipeline`].
 //! - Zero input injection protocols, zero key/mouse simulation.
 
+use std::path::{Path, PathBuf};
+
 use crate::linux::overlay_hyprland::{HyprlandClient, ipc as hypr_ipc};
 #[cfg(feature = "wayland")]
 use crate::linux::wayland_capture::{CaptureBackend, capture_window_frame};
@@ -49,13 +51,77 @@ fn client_process_name(client: &HyprlandClient) -> Option<String> {
     }
 }
 
+/// Resolve an FFXIV executable path (`ffxiv_dx11.exe` / `ffxiv.exe`) from a Linux/Wine
+/// process `cmdline` argument slice and optional `cwd`.
+pub(crate) fn resolve_linux_wine_exe_path(
+    cmdline_args: &[String],
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    for raw in cmdline_args {
+        let arg = raw.trim().trim_matches('"');
+        if arg.is_empty() {
+            continue;
+        }
+        let lower = arg.to_ascii_lowercase();
+        let is_ffxiv_exe = lower.ends_with("ffxiv_dx11.exe")
+            || lower.ends_with("ffxiv.exe")
+            || lower.ends_with("ffxiv_dx11.exe\\")
+            || lower.ends_with("ffxiv.exe\\");
+        if !is_ffxiv_exe {
+            continue;
+        }
+        let cleaned = arg.trim_end_matches(['\\', '/']);
+        if cleaned.starts_with('/') {
+            return Some(PathBuf::from(cleaned));
+        }
+        // Wine maps the Linux root filesystem to `Z:\...`
+        if cleaned.len() >= 3 {
+            let bytes = cleaned.as_bytes();
+            if bytes[0].eq_ignore_ascii_case(&b'z')
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+            {
+                let unix = cleaned[2..].replace('\\', "/");
+                if unix.starts_with('/') {
+                    return Some(PathBuf::from(unix));
+                }
+            }
+        }
+        if let Some(dir) = cwd {
+            let file_name = cleaned
+                .rsplit(['\\', '/'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(cleaned);
+            return Some(dir.join(file_name));
+        }
+    }
+    None
+}
+
+/// Strictly read-only `/proc/<pid>` inspection to recover the Wine/Linux FFXIV executable path.
+fn resolve_process_path_from_pid(pid: i32) -> Option<PathBuf> {
+    if pid <= 0 {
+        return None;
+    }
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let raw_cmdline = std::fs::read(proc_dir.join("cmdline")).ok()?;
+    let args: Vec<String> = raw_cmdline
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    let cwd = std::fs::read_link(proc_dir.join("cwd")).ok();
+    resolve_linux_wine_exe_path(&args, cwd.as_deref())
+}
+
 fn to_window_info(client: &HyprlandClient) -> WindowInfo {
     WindowInfo {
         native_id: client.address.clone(),
         class: client.class.clone(),
         title: client.title.clone(),
         process_name: client_process_name(client),
-        process_path: None,
+        process_path: resolve_process_path_from_pid(client.pid),
         width: u32::try_from(client.size[0]).unwrap_or(0),
         height: u32::try_from(client.size[1]).unwrap_or(0),
         visible: client.mapped && !client.hidden,
@@ -144,7 +210,7 @@ impl WindowInspector for HyprlandWindowInspector {
             is_foreground,
             is_minimized,
             process_name: client_process_name(&client),
-            process_path: None,
+            process_path: resolve_process_path_from_pid(client.pid),
             class_name: client.class,
             title: client.title,
             monitor: monitor_snap,
@@ -301,5 +367,41 @@ impl WindowCapturer for LinuxWindowCapturer {
 
     fn capture_preference(&self) -> CaptureBackendPreference {
         self.pipeline.capture_preference()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_linux_wine_exe_path;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn resolve_linux_wine_exe_path_handles_wine_z_drive_unix_and_cwd() {
+        let wine_z = vec![
+            r"Z:\srv\games\ffxiv\game\ffxiv_dx11.exe".to_string(),
+            "DEV.DataPathType=1".to_string(),
+        ];
+        assert_eq!(
+            resolve_linux_wine_exe_path(&wine_z, None),
+            Some(PathBuf::from("/srv/games/ffxiv/game/ffxiv_dx11.exe"))
+        );
+
+        let unix = vec![
+            "wine64".to_string(),
+            "/opt/ffxiv/game/ffxiv_dx11.exe".to_string(),
+        ];
+        assert_eq!(
+            resolve_linux_wine_exe_path(&unix, None),
+            Some(PathBuf::from("/opt/ffxiv/game/ffxiv_dx11.exe"))
+        );
+
+        let relative = vec!["ffxiv_dx11.exe".to_string()];
+        assert_eq!(
+            resolve_linux_wine_exe_path(&relative, Some(Path::new("/opt/ffxiv/game"))),
+            Some(PathBuf::from("/opt/ffxiv/game/ffxiv_dx11.exe"))
+        );
+
+        let unrelated = vec!["/usr/bin/firefox".to_string()];
+        assert_eq!(resolve_linux_wine_exe_path(&unrelated, None), None);
     }
 }

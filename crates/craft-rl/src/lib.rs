@@ -5,10 +5,16 @@
 //! - Online `SH-Det` & `PUCT` search solver ([`ExpertOnlineSolver`])
 //! - Pure `ModelManifest` v1 schema, `v*` model version & `model-*` release tag validation, and UTC timestamp sorting
 
+pub mod finish_oracle;
 pub mod manifest;
 pub mod neural;
 pub mod simd_ops;
 pub mod solver;
+
+pub use finish_oracle::{
+    FINISH_CACHE_SLOTS, ProgressFinishOracle, SafeActionMaskResult, UNLIMITED_FINISH_HORIZON,
+    is_low_margin_for_finish, with_tls_finish_oracle,
+};
 
 pub use craft_sim::{
     UtilityWeights, effective_target_quality, ff14_hq_prob, terminal_winrate,
@@ -40,10 +46,14 @@ pub use neural::{
     speed_pref_to_lambda,
 };
 pub use solver::{
-    AUTO_SPEED_PREF_CEIL, AUTO_SPEED_PREF_FLOOR, ActionRecommendation, DEFAULT_RL_DISCOUNT_GAMMA,
-    DEFAULT_RL_DISCOUNT_GAMMA_V1, DEFAULT_RL_DISCOUNT_GAMMA_V2, ExpertOnlineSolver,
-    ExpertSolveOutput, ExpertSolverConfig, ExpertSolverEngine, GumbelInteriorSelection,
-    HeuristicEvaluator, PolicyValue, PolicyValueEvaluator, ShDetConfig, SpeedPreferenceMode,
-    compute_auto_speed_pref, compute_completed_q_and_policy, compute_sequential_halving_schedule,
-    detect_deterministic_kill_zone, min_sims_for_sequential_halving, root_safety_floor,
+    AUTO_SPEED_PREF_CEIL, AUTO_SPEED_PREF_FLOOR, AUTO_UNMET_QUALITY_SPEED_CEIL,
+    ActionRecommendation, CollectibleGoalMode, DEFAULT_RL_DISCOUNT_GAMMA,
+    DEFAULT_RL_DISCOUNT_GAMMA_V1, DEFAULT_RL_DISCOUNT_GAMMA_V2, DecisionBackupMode,
+    ExpertOnlineSolver, ExpertSolveOutput, ExpertSolverConfig, ExpertSolverEngine,
+    GumbelInteriorSelection, HeuristicEvaluator, PolicyValue, PolicyValueEvaluator, ShDetConfig,
+    SpeedPreferenceMode, clear_tls_search_cache, compute_auto_speed_pref,
+    compute_auto_speed_pref_for_state, compute_completed_q_and_policy,
+    compute_sequential_halving_schedule, detect_deterministic_kill_zone,
+    detect_deterministic_kill_zone_with_horizon, min_sims_for_sequential_halving,
+    root_safety_floor, root_safety_floor_for_goal,
 };

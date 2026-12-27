@@ -4767,4 +4767,399 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn duty_steady_hand_live_charges_debounce_gcd_freeze_and_solver_block() {
+        use craft_rl::encode_features_v5;
+        use craft_sim::{CraftCondition, CrafterProfile, DoHJob, ExpertAction};
+        use ffprofile::DutyActionLayoutMode;
+        use vision::{
+            DutySteadyHandObservation, DutySteadyHandObservationSource, ExpBarReading,
+            HotbarGcdReading, SynthesisObservation, SynthesisWindowRois, ValuePair,
+        };
+
+        let prof = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 664,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+        let mut cosmic_spec = damaged_waterway_component_preset(&prof);
+        cosmic_spec.recipe_id = Some(38124);
+        cosmic_spec.name_cn = "统一规格的强化纤维".to_string();
+        cosmic_spec.max_progress = 12300;
+        cosmic_spec.max_quality = 2500;
+        cosmic_spec.target_quality = Some(2500);
+        cosmic_spec.max_durability = 60;
+        cosmic_spec.max_cp = 664;
+        cosmic_spec.is_expert = false;
+        cosmic_spec.stellar_steady_hand_charges = 2;
+
+        let worker_cfg = runtime::SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile: prof,
+            pinned_spec: Some(cosmic_spec.clone()),
+            speed_preference: craft_rl::SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            calibration: ffprofile::GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 1,
+            solver_rev: 1,
+            reset_seq: 1,
+            local_api: None,
+        };
+
+        let mut pipeline = runtime::LiveCopilotPipeline::new(cosmic_spec.clone(), 1);
+        let obs_step1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(60, 60)),
+            progress: Some(ValuePair::new(0, 12300)),
+            quality: Some(ValuePair::new(0, 2500)),
+            cp: Some(ValuePair::new(664, 664)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(vision::ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+
+        let mk_duty = |mode: DutyActionLayoutMode,
+                       charges: Option<u8>,
+                       src: DutySteadyHandObservationSource| {
+            DutySteadyHandObservation {
+                layout_mode: mode,
+                layout_confidence: 0.90,
+                observed_charges: charges,
+                ocr_fraction: charges.map(|c| (c, 2)),
+                icon_mean_saturation: if charges == Some(0) { 0.06 } else { 0.32 },
+                icon_mean_value: if charges == Some(0) { 0.30 } else { 0.60 },
+                icon_high_sat_ratio: if charges == Some(0) { 0.02 } else { 0.55 },
+                source: src,
+                confidence: 0.85,
+            }
+        };
+
+        // 1. Opening frame establishes Craft #1 with default 2 charges
+        let p0 = pipeline
+            .ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs_step1.clone(),
+                None,
+                None,
+                None,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("open craft 1");
+        assert_eq!(p0.tracked_state.steady_hand_charges, 2);
+
+        // 2. GCD-dimming freeze guardrail: even 3 consecutive frames reporting `0/2` during
+        //    `gcd_active == true` MUST NOT zero `steady_hand_charges`!
+        let gcd_on = HotbarGcdReading {
+            gcd_active: true,
+            dimmed_slots: 6,
+            eligible_slots: 8,
+            dimmed_ratio: 6.0 / 8.0,
+            median_v_ratio: 0.52,
+            baseline_ready: true,
+            elapsed_ms: 0.4,
+        };
+        let obs_zero = mk_duty(
+            DutyActionLayoutMode::Dual,
+            Some(0),
+            DutySteadyHandObservationSource::GreyedOutIcon,
+        );
+        for k in 0..3u64 {
+            let pg = pipeline
+                .ingest_sample_with_duty(
+                    "mock",
+                    "FFXIV",
+                    obs_step1.clone(),
+                    None,
+                    Some(gcd_on),
+                    Some(obs_zero),
+                    1.0,
+                    1.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    1_200 + k * 220,
+                    None,
+                )
+                .expect("gcd frame");
+            assert_eq!(
+                pg.tracked_state.steady_hand_charges, 2,
+                "GCD dimming must freeze steady_hand_charges and never falsely zero it"
+            );
+        }
+
+        // 3. Settled (non-GCD): 1st frame of `0/2` is debounced (still 2),
+        //    2nd consecutive frame syncs `charges = 0`, sets `f[61] = 0.0`, and blocks SteadyHand in solver!
+        let gcd_off = HotbarGcdReading {
+            gcd_active: false,
+            dimmed_slots: 0,
+            eligible_slots: 8,
+            dimmed_ratio: 0.0,
+            median_v_ratio: 1.0,
+            baseline_ready: true,
+            elapsed_ms: 0.4,
+        };
+        let p_deb1 = pipeline
+            .ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs_step1.clone(),
+                None,
+                Some(gcd_off),
+                Some(obs_zero),
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                2_200,
+                None,
+            )
+            .expect("debounce 1");
+        assert_eq!(
+            p_deb1.tracked_state.steady_hand_charges, 2,
+            "1st frame must wait for 2-frame consecutive confirmation"
+        );
+
+        let p_deb2 = pipeline
+            .ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs_step1.clone(),
+                None,
+                Some(gcd_off),
+                Some(obs_zero),
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                2_450,
+                None,
+            )
+            .expect("debounce 2");
+        assert_eq!(p_deb2.tracked_state.steady_hand_charges, 0);
+        let feat = encode_features_v5(
+            &p_deb2.tracked_state,
+            &p_deb2.spec,
+            p_deb2.spec.effective_quality_tiers(),
+            p_deb2.spec.effective_utility_weights(),
+            0.5,
+        );
+        assert_eq!(feat[61], 0.0, "RL input feature f[61] must be 0.0");
+        let solve = p_deb2.solve_output.expect("re-solved after charge sync");
+        assert!(
+            solve
+                .recommendations
+                .iter()
+                .all(|r| r.action != ExpertAction::StellarSteadyHand),
+            "solver must hard-block StellarSteadyHand when charges == 0"
+        );
+
+        // 4. Second craft starts (reset) with observed `1/2` -> overrides static recipe default `2` to `1`!
+        let mut cfg_craft2 = worker_cfg.clone();
+        cfg_craft2.reset_seq = 2;
+        let obs_one = mk_duty(
+            DutyActionLayoutMode::Dual,
+            Some(1),
+            DutySteadyHandObservationSource::ChargeFractionOcr,
+        );
+        let p_c2_f1 = pipeline
+            .ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs_step1.clone(),
+                None,
+                Some(gcd_off),
+                Some(obs_one),
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg_craft2,
+                None,
+                4_000,
+                None,
+            )
+            .expect("craft 2 frame 1");
+        assert_eq!(p_c2_f1.tracked_state.steady_hand_charges, 2);
+
+        let p_c2_f2 = pipeline
+            .ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs_step1.clone(),
+                None,
+                Some(gcd_off),
+                Some(obs_one),
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg_craft2,
+                None,
+                4_250,
+                None,
+            )
+            .expect("craft 2 frame 2");
+        assert_eq!(
+            p_c2_f2.tracked_state.steady_hand_charges, 1,
+            "2nd craft starting at observed 1/2 must override static recipe default 2 -> 1"
+        );
+
+        // 5. Single-slot layout (`SingleSlotLayout`) syncs charges to 0 after 2 frames
+        let obs_single = mk_duty(
+            DutyActionLayoutMode::Single,
+            Some(0),
+            DutySteadyHandObservationSource::SingleSlotLayout,
+        );
+        for k in 0..2u64 {
+            let ps = pipeline
+                .ingest_sample_with_duty(
+                    "mock",
+                    "FFXIV",
+                    obs_step1.clone(),
+                    None,
+                    Some(gcd_off),
+                    Some(obs_single),
+                    1.0,
+                    1.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg_craft2,
+                    None,
+                    5_000 + k * 250,
+                    None,
+                )
+                .expect("single slot frame");
+            if k == 1 {
+                assert_eq!(ps.tracked_state.steady_hand_charges, 0);
+                assert_eq!(ps.duty_action_layout_mode, DutyActionLayoutMode::Single);
+            }
+        }
+
+        // 6. Debug Overlay `_ActionContents` left-slot label displays `特殊1 · 1/2` and `特殊1 · 不可用(0/2)`
+        let mut s = AppState::audit_live_state(false, false);
+        let mk_entry = |name: &str, x_pct: f32, y_pct: f32, w: u16, h: u16, scale: f32| {
+            let mut b = [0u8; 32];
+            b[0..4].copy_from_slice(&icexiv_data::dat::addon::addon_name_crc(name).to_le_bytes());
+            b[4..8].copy_from_slice(&x_pct.to_le_bytes());
+            b[8..12].copy_from_slice(&y_pct.to_le_bytes());
+            b[12..16].copy_from_slice(&scale.to_le_bytes());
+            b[16..20].copy_from_slice(&0u32.to_le_bytes());
+            b[20..22].copy_from_slice(&w.to_le_bytes());
+            b[22..24].copy_from_slice(&h.to_le_bytes());
+            b[24] = icexiv_data::dat::AddonAnchor::Center as u8;
+            b[25] = 3;
+            b[27] = 255;
+            b
+        };
+        let mut raw_addon = vec![0u8; 0x70];
+        raw_addon[16..20].copy_from_slice(b"ADDN");
+        raw_addon[0x60..0x64].copy_from_slice(&1u32.to_le_bytes());
+        raw_addon.extend_from_slice(&mk_entry("_ActionContents", 50.0, 74.0, 180, 120, 1.3));
+        raw_addon.extend_from_slice(&16u32.to_le_bytes());
+        raw_addon.extend_from_slice(&1u32.to_le_bytes());
+        raw_addon.extend_from_slice(&2u16.to_le_bytes());
+        raw_addon.extend_from_slice(&1u16.to_le_bytes());
+        raw_addon.extend_from_slice(&0u32.to_le_bytes());
+        raw_addon.extend_from_slice(&0u32.to_le_bytes());
+        let addon = icexiv_data::dat::AddonData::parse(&raw_addon).expect("parse addon");
+        s.dat_snapshot = Some(ffprofile::FfxivProfileSnapshot {
+            config_dir: PathBuf::from("mock"),
+            character_dir: PathBuf::from("mock/SYNTH"),
+            character_id: "SYNTH".to_string(),
+            cfg: icexiv_data::dat::FfxivCfg {
+                screen_width: 1440,
+                screen_height: 820,
+                ..Default::default()
+            },
+            addon,
+            hotbar: Default::default(),
+            common: Default::default(),
+            keybind: Default::default(),
+            file_timestamps: Default::default(),
+            loaded_at: std::time::SystemTime::now(),
+        });
+        s.live.frame_size = Some((1440, 820));
+        s.live.duty_action_layout_mode = DutyActionLayoutMode::Dual;
+        s.live.cosmic_steady_hand_max_charges = 2;
+
+        s.live.cosmic_steady_hand_charges = 1;
+        let scene_1 = s.build_live_overlay_scene();
+        let has_1_of_2 = scene_1.items.iter().any(|item| {
+            matches!(
+                &item.primitive,
+                overlay::OverlayPrimitive::Label { text, .. } if text.contains("特殊1 · 1/2")
+            )
+        });
+        assert!(has_1_of_2, "Debug overlay left slot must label 特殊1 · 1/2");
+
+        s.live.cosmic_steady_hand_charges = 0;
+        let scene_0 = s.build_live_overlay_scene();
+        let has_0_of_2 = scene_0.items.iter().any(|item| {
+            matches!(
+                &item.primitive,
+                overlay::OverlayPrimitive::Label { text, .. } if text.contains("特殊1 · 不可用(0/2)")
+            )
+        });
+        assert!(
+            has_0_of_2,
+            "Debug overlay left slot must label 特殊1 · 不可用(0/2)"
+        );
+    }
 }

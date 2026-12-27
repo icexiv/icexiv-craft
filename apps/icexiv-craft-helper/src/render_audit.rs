@@ -895,7 +895,8 @@ pub fn render_refactor_duty_overlay_png(out_path: &Path) -> Result<(), String> {
         s.live.recipe_id = Some(38124);
         s.live.recipe_name = "统一规格的强化纤维".to_string();
         s.live.recipe_category = crate::state::RecipeCategory::Cosmic;
-        s.live.cosmic_steady_hand_charges = 2;
+        s.live.cosmic_steady_hand_charges = 1;
+        s.live.cosmic_steady_hand_max_charges = 2;
         s.live.duty_action_layout_mode = ffprofile::DutyActionLayoutMode::Dual;
         s.live.step = 9;
         s.live.progress = vision::ValuePair::new(5400, 12300);

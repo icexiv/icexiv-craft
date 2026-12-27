@@ -285,6 +285,7 @@ pub struct LiveCraftView {
     pub recipe_name: String,
     pub recipe_category: RecipeCategory,
     pub cosmic_steady_hand_charges: u8,
+    pub cosmic_steady_hand_max_charges: u8,
     pub duty_action_layout_mode: DutyActionLayoutMode,
     pub step: u16,
     pub condition: CraftCondition,
@@ -338,6 +339,7 @@ impl LiveCraftView {
             recipe_name: String::new(),
             recipe_category: RecipeCategory::NormalHq,
             cosmic_steady_hand_charges: 0,
+            cosmic_steady_hand_max_charges: 0,
             duty_action_layout_mode: DutyActionLayoutMode::Dual,
             step: 0,
             condition: CraftCondition::Normal,
@@ -1715,6 +1717,7 @@ impl AppState {
             RecipeCategory::NormalHq
         };
         self.live.cosmic_steady_hand_charges = st.steady_hand_charges;
+        self.live.cosmic_steady_hand_max_charges = spec.stellar_steady_hand_charges;
         self.live.step = st.step;
         self.live.condition = st.condition;
         self.live.progress = ValuePair {
@@ -2597,16 +2600,22 @@ impl AppState {
             .as_ref()
             .is_some_and(|o| o.window_open);
         let action_contents_visible = self.live.cosmic_steady_hand_charges > 0
+            || self.live.cosmic_steady_hand_max_charges > 0
             || self
                 .live
                 .recommendations
                 .iter()
                 .any(|r| r.action == ExpertAction::StellarSteadyHand);
+        let duty_steady_hand_charges = (self.live.cosmic_steady_hand_max_charges > 0).then_some((
+            self.live.cosmic_steady_hand_charges,
+            self.live.cosmic_steady_hand_max_charges,
+        ));
         let visibility = DebugOverlayWindowVisibility {
             synthesis_open,
             character_panel_open: self.live.character_panel_open,
             action_contents_visible,
             duty_action_layout_mode: self.live.duty_action_layout_mode,
+            duty_steady_hand_charges,
         };
 
         if let Some(ref snap) = self.dat_snapshot {
@@ -4835,6 +4844,7 @@ impl AppState {
             recipe_name: "损毁的水道部件".to_string(),
             recipe_category: RecipeCategory::Expert,
             cosmic_steady_hand_charges: 0,
+            cosmic_steady_hand_max_charges: 0,
             duty_action_layout_mode: DutyActionLayoutMode::Dual,
             step: 14,
             condition: CraftCondition::Sturdy,

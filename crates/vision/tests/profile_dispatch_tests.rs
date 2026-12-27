@@ -819,3 +819,189 @@ fn stellar_steady_hand_general_action_26_hotbar_contents_act_l_and_visual_mode()
     let (m_flat, _) = detect_duty_action_layout_mode(&flat_img, widget, DutyActionLayoutMode::Dual);
     assert_eq!(m_flat, DutyActionLayoutMode::Dual);
 }
+
+#[test]
+fn duty_action_steady_hand_charges_fraction_greyed_out_and_single_slot_regression() {
+    use ffprofile::{DutyActionLayoutMode, PixelRect};
+    use image::{Rgba, RgbaImage};
+    use vision::{DutySteadyHandObservationSource, detect_duty_steady_hand_charges};
+
+    // Scale 1.44x (matches real 69x69 slot inside 259x173 `_ActionContents`)
+    let scale = 1.44f32;
+    let wx = 80.0f32;
+    let wy = 60.0f32;
+    let widget = PixelRect::new(wx, wy, 180.0 * scale, 120.0 * scale);
+
+    let draw_slot = |img: &mut RgbaImage, lx: f32, ly: f32, greyed: bool| {
+        let sx = (wx + lx * scale).round() as u32;
+        let sy = (wy + ly * scale).round() as u32;
+        let sw = (48.0 * scale).round() as u32;
+        let sh = (48.0 * scale).round() as u32;
+        for dy in 0..sh {
+            for dx in 0..sw {
+                let border = dx < 5 || dx + 5 >= sw || dy < 5 || dy + 5 >= sh;
+                let px = if border {
+                    if greyed {
+                        Rgba([140, 134, 118, 255])
+                    } else {
+                        Rgba([228, 192, 98, 255])
+                    }
+                } else if greyed {
+                    // Low-saturation greyed-out unavailable icon body
+                    let g = if (dx + dy) % 7 < 3 { 78 } else { 62 };
+                    Rgba([g, g, g + 2, 255])
+                } else {
+                    // Warm golden-amber hand icon body (high saturation)
+                    if (dx + dy) % 7 < 4 {
+                        Rgba([196, 132, 86, 255])
+                    } else {
+                        Rgba([148, 86, 54, 255])
+                    }
+                };
+                img.put_pixel(sx + dx, sy + dy, px);
+            }
+        }
+        (sx, sy, sw, sh)
+    };
+
+    // Crisp outlined HUD glyph templates (8x12) for '0', '1', '2', '/'
+    const G0: &[&str] = &[
+        "..####..", ".##..##.", "##....##", "##....##", "##....##", "##....##", "##....##",
+        "##....##", "##....##", "##....##", ".##..##.", "..####..",
+    ];
+    const G1: &[&str] = &[
+        "...##...", "..###...", ".####...", "...##...", "...##...", "...##...", "...##...",
+        "...##...", "...##...", "...##...", "...##...", ".######.",
+    ];
+    const G2: &[&str] = &[
+        ".######.", "##....##", "......##", "......##", ".....##.", "....##..", "...##...",
+        "..##....", ".##.....", "##......", "########", "########",
+    ];
+    const GSLASH: &[&str] = &[
+        "......##", "......##", ".....##.", ".....##.", "....##..", "....##..", "...##...",
+        "...##...", "..##....", "..##....", ".##.....", "##......",
+    ];
+
+    let draw_hud_fraction = |img: &mut RgbaImage, sx: u32, sy: u32, sw: u32, sh: u32, cur: u8| {
+        let glyphs: [&[&str]; 3] = [
+            match cur {
+                0 => G0,
+                1 => G1,
+                _ => G2,
+            },
+            GSLASH,
+            G2,
+        ];
+        // Place strictly in bottom-right [0.46..0.93, 0.70..0.90] with 1px dark outline
+        let base_x = sx + (sw * 48) / 100;
+        let base_y = sy + (sh * 70) / 100;
+        for (gi, g) in glyphs.iter().enumerate() {
+            let gx0 = base_x + (gi as u32) * 10;
+            // First draw 1px dark outline
+            for (y, row) in g.iter().enumerate() {
+                for (x, b) in row.bytes().enumerate() {
+                    if b == b'#' {
+                        for oy in -1i32..=1 {
+                            for ox in -1i32..=1 {
+                                let px = (gx0 + x as u32) as i32 + ox;
+                                let py = (base_y + y as u32) as i32 + oy;
+                                if px >= 0 && py >= 0 {
+                                    img.put_pixel(px as u32, py as u32, Rgba([22, 22, 26, 255]));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Then draw bright white glyph stroke
+            for (y, row) in g.iter().enumerate() {
+                for (x, b) in row.bytes().enumerate() {
+                    if b == b'#' {
+                        img.put_pixel(
+                            gx0 + x as u32,
+                            base_y + y as u32,
+                            Rgba([248, 248, 250, 255]),
+                        );
+                    }
+                }
+            }
+        }
+    };
+
+    // 1. Dual-slot bright left slot with `1/2` -> must read Some(1) via ChargeFractionOcr
+    let mut img_1_of_2 = RgbaImage::from_pixel(440, 320, Rgba([34, 38, 44, 255]));
+    let (sx, sy, sw, sh) = draw_slot(&mut img_1_of_2, 38.0, 26.0, false);
+    draw_slot(&mut img_1_of_2, 93.0, 26.0, false);
+    draw_hud_fraction(&mut img_1_of_2, sx, sy, sw, sh, 1);
+    let obs_1 = detect_duty_steady_hand_charges(&img_1_of_2, widget, 2, DutyActionLayoutMode::Dual);
+    assert_eq!(obs_1.layout_mode, DutyActionLayoutMode::Dual);
+    assert_eq!(
+        obs_1.observed_charges,
+        Some(1),
+        "1/2 must read 1: {obs_1:?}"
+    );
+    assert_eq!(obs_1.ocr_fraction, Some((1, 2)));
+    assert_eq!(
+        obs_1.source,
+        DutySteadyHandObservationSource::ChargeFractionOcr
+    );
+
+    // 2. Dual-slot bright left slot with `2/2` -> must read Some(2)
+    let mut img_2_of_2 = RgbaImage::from_pixel(440, 320, Rgba([34, 38, 44, 255]));
+    let (sx2, sy2, sw2, sh2) = draw_slot(&mut img_2_of_2, 38.0, 26.0, false);
+    draw_slot(&mut img_2_of_2, 93.0, 26.0, false);
+    draw_hud_fraction(&mut img_2_of_2, sx2, sy2, sw2, sh2, 2);
+    let obs_2 = detect_duty_steady_hand_charges(&img_2_of_2, widget, 2, DutyActionLayoutMode::Dual);
+    assert_eq!(
+        obs_2.observed_charges,
+        Some(2),
+        "2/2 must read 2: {obs_2:?}"
+    );
+
+    // 3. Dual-slot `0/2` -> must read Some(0)
+    let mut img_0_of_2 = RgbaImage::from_pixel(440, 320, Rgba([34, 38, 44, 255]));
+    let (sx0, sy0, sw0, sh0) = draw_slot(&mut img_0_of_2, 38.0, 26.0, true);
+    draw_slot(&mut img_0_of_2, 93.0, 26.0, false);
+    draw_hud_fraction(&mut img_0_of_2, sx0, sy0, sw0, sh0, 0);
+    let obs_0 = detect_duty_steady_hand_charges(&img_0_of_2, widget, 2, DutyActionLayoutMode::Dual);
+    assert_eq!(
+        obs_0.observed_charges,
+        Some(0),
+        "0/2 must read 0: {obs_0:?}"
+    );
+
+    // 4. Dual-slot greyed-out unavailable icon with NO readable digits -> GreyedOutIcon => Some(0)
+    let mut img_grey = RgbaImage::from_pixel(440, 320, Rgba([34, 38, 44, 255]));
+    draw_slot(&mut img_grey, 38.0, 26.0, true);
+    draw_slot(&mut img_grey, 93.0, 26.0, false);
+    let obs_grey =
+        detect_duty_steady_hand_charges(&img_grey, widget, 2, DutyActionLayoutMode::Dual);
+    assert_eq!(
+        obs_grey.observed_charges,
+        Some(0),
+        "greyed-out left slot must read 0: {obs_grey:?}"
+    );
+    assert_eq!(
+        obs_grey.source,
+        DutySteadyHandObservationSource::GreyedOutIcon
+    );
+
+    // 5. Single-slot `_ActionContents` (only Return, no Steady Hand) -> SingleSlotLayout => Some(0)
+    let mut img_single = RgbaImage::from_pixel(440, 320, Rgba([34, 38, 44, 255]));
+    draw_slot(&mut img_single, 68.0, 26.0, false);
+    let obs_single =
+        detect_duty_steady_hand_charges(&img_single, widget, 2, DutyActionLayoutMode::Dual);
+    assert_eq!(obs_single.layout_mode, DutyActionLayoutMode::Single);
+    assert_eq!(obs_single.observed_charges, Some(0));
+    assert_eq!(
+        obs_single.source,
+        DutySteadyHandObservationSource::SingleSlotLayout
+    );
+
+    // 6. Flat/occluded frame -> Unknown (None), never false-zeros!
+    let flat_img = RgbaImage::from_pixel(440, 320, Rgba([34, 38, 44, 255]));
+    let obs_flat =
+        detect_duty_steady_hand_charges(&flat_img, widget, 2, DutyActionLayoutMode::Dual);
+    assert_eq!(obs_flat.observed_charges, None);
+    assert_eq!(obs_flat.source, DutySteadyHandObservationSource::Unknown);
+}

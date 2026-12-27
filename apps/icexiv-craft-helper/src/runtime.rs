@@ -36,8 +36,9 @@ use rl_models::ActiveModelStore;
 use telemetry::{unix_now_secs, unix_timestamp_ms};
 use vision::{
     CharacterStatsReader, CharacterStatsReading, ConditionClassification, CraftingBuffKind,
-    ExpBarReader, ExpBarReading, HotbarGcdDetector, HotbarGcdReading, SkillDispatchTable,
-    SynthesisFrameReader, SynthesisLayoutKind, SynthesisObservation, SynthesisWindowRois,
+    DutySteadyHandObservation, ExpBarReader, ExpBarReading, HotbarGcdDetector, HotbarGcdReading,
+    SkillDispatchTable, SynthesisFrameReader, SynthesisLayoutKind, SynthesisObservation,
+    SynthesisWindowRois,
 };
 
 use crate::app_meta::{app_platform_host_config, ffxiv_window_selector};
@@ -214,6 +215,8 @@ pub struct RuntimeSamplePayload {
     pub synthesis_rois: SynthesisWindowRois,
     pub character_panel_open: bool,
     pub duty_action_layout_mode: DutyActionLayoutMode,
+    #[allow(dead_code)]
+    pub duty_steady_hand: Option<DutySteadyHandObservation>,
     pub spec: ExpertRecipeSpec,
     pub tracked_state: ExpertState,
     pub solve_output: Option<ExpertSolveOutput>,
@@ -313,6 +316,8 @@ pub struct LiveCopilotPipeline {
     gate_suppressed_until_clear: bool,
     need_gcd_baseline_reset: bool,
     recent_casting_ts_ms: Option<u64>,
+    duty_steady_hand_pending: Option<(u8, u8)>,
+    last_duty_action_mode: DutyActionLayoutMode,
 }
 
 impl LiveCopilotPipeline {
@@ -331,7 +336,43 @@ impl LiveCopilotPipeline {
             gate_suppressed_until_clear: false,
             need_gcd_baseline_reset: false,
             recent_casting_ts_ms: None,
+            duty_steady_hand_pending: None,
+            last_duty_action_mode: DutyActionLayoutMode::Dual,
         }
+    }
+
+    pub fn last_duty_action_mode(&self) -> DutyActionLayoutMode {
+        self.last_duty_action_mode
+    }
+
+    /// 预判当前帧对应配方是否具备宇宙稳手充能上限（供后台帧循环在 `ingest` 前按需执行 `<0.2ms` 充能识别）。
+    pub fn expected_steady_hand_max_charges(
+        &self,
+        obs: &SynthesisObservation,
+        cfg: &SharedWorkerConfig,
+        layout_kind: SynthesisLayoutKind,
+    ) -> u8 {
+        if let Some(ref pinned) = cfg.pinned_spec {
+            return pinned.stellar_steady_hand_charges;
+        }
+        if let (Some(p), Some(q), Some(d)) = (obs.progress, obs.quality, obs.durability)
+            && p.max > 0
+            && d.max > 0
+            && d.max <= 120
+            && let Some(spec) = identify_recipe_from_limits_with_layout(
+                (p.max, q.max, d.max as u16),
+                &cfg.profile,
+                Some(cfg.job),
+                obs.cp,
+                obs.condition,
+                true,
+                layout_kind.as_collectable_hint(),
+            )
+            && spec.stellar_steady_hand_charges > 0
+        {
+            return spec.stellar_steady_hand_charges;
+        }
+        self.tracker.spec().stellar_steady_hand_charges
     }
 
     #[allow(dead_code)]
@@ -378,6 +419,7 @@ impl LiveCopilotPipeline {
         self.settled_anchor = None;
         self.casting_gate_since_ms = None;
         self.gate_suppressed_until_clear = false;
+        self.duty_steady_hand_pending = None;
         if request_gcd_reset {
             self.need_gcd_baseline_reset = true;
         }
@@ -396,7 +438,7 @@ impl LiveCopilotPipeline {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn ingest_sample(
         &mut self,
         backend_name: &str,
@@ -404,6 +446,52 @@ impl LiveCopilotPipeline {
         obs: SynthesisObservation,
         condition_classification: Option<ConditionClassification>,
         hotbar_gcd: Option<HotbarGcdReading>,
+        capture_ms: f32,
+        read_ms: f32,
+        frame_size: (u32, u32),
+        synthesis_window_rect: Option<PixelRect>,
+        synthesis_rois: SynthesisWindowRois,
+        buff_panel_empty: Option<bool>,
+        exp_bar: ExpBarReading,
+        dat_reloaded: bool,
+        reloaded_snapshot: Option<FfxivProfileSnapshot>,
+        cfg: &SharedWorkerConfig,
+        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        ts_ms: u64,
+        on_solve_start: Option<&dyn Fn(u16)>,
+    ) -> Result<RuntimeSamplePayload, String> {
+        self.ingest_sample_with_duty(
+            backend_name,
+            window_title,
+            obs,
+            condition_classification,
+            hotbar_gcd,
+            None,
+            capture_ms,
+            read_ms,
+            frame_size,
+            synthesis_window_rect,
+            synthesis_rois,
+            buff_panel_empty,
+            exp_bar,
+            dat_reloaded,
+            reloaded_snapshot,
+            cfg,
+            rl_model,
+            ts_ms,
+            on_solve_start,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_sample_with_duty(
+        &mut self,
+        backend_name: &str,
+        window_title: &str,
+        obs: SynthesisObservation,
+        condition_classification: Option<ConditionClassification>,
+        hotbar_gcd: Option<HotbarGcdReading>,
+        duty_steady_hand: Option<DutySteadyHandObservation>,
         capture_ms: f32,
         read_ms: f32,
         frame_size: (u32, u32),
@@ -494,7 +582,8 @@ impl LiveCopilotPipeline {
                 synthesis_relocation_offset: (0.0, 0.0),
                 synthesis_rois,
                 character_panel_open: false,
-                duty_action_layout_mode: DutyActionLayoutMode::Dual,
+                duty_action_layout_mode: self.last_duty_action_mode,
+                duty_steady_hand: None,
                 spec: self.tracker.spec().clone(),
                 tracked_state: tracked_state_out,
                 solve_output: self.cached_solve.clone(),
@@ -546,7 +635,8 @@ impl LiveCopilotPipeline {
                 synthesis_relocation_offset: (0.0, 0.0),
                 synthesis_rois,
                 character_panel_open: false,
-                duty_action_layout_mode: DutyActionLayoutMode::Dual,
+                duty_action_layout_mode: self.last_duty_action_mode,
+                duty_steady_hand,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
                 solve_output: self.cached_solve.clone(),
@@ -704,6 +794,8 @@ impl LiveCopilotPipeline {
             && !zero_step_specialist_passthrough;
 
         if raw_triggered {
+            // GCD 压暗 / 施法结算门控期间严格冻结宇宙稳手充能检测，绝不误清零！
+            self.duty_steady_hand_pending = None;
             self.recent_casting_ts_ms = Some(ts_ms);
             let since = *self.casting_gate_since_ms.get_or_insert(ts_ms);
             let elapsed_ms = ts_ms.saturating_sub(since);
@@ -740,7 +832,8 @@ impl LiveCopilotPipeline {
                     synthesis_relocation_offset: (0.0, 0.0),
                     synthesis_rois,
                     character_panel_open: false,
-                    duty_action_layout_mode: DutyActionLayoutMode::Dual,
+                    duty_action_layout_mode: self.last_duty_action_mode,
+                    duty_steady_hand,
                     spec: self.tracker.spec().clone(),
                     tracked_state: *self.tracker.state(),
                     solve_output: self.cached_solve.clone(),
@@ -781,7 +874,33 @@ impl LiveCopilotPipeline {
             state_changed = true;
         }
 
+        // 4b. `_ActionContents` 宇宙稳手剩余次数 2 帧防抖同步（GCD 压暗期间严格冻结，防误清零）
         let is_terminal_state = self.tracker.state().is_terminal(self.tracker.spec());
+        let gcd_dimmed = hotbar_gcd.is_some_and(|g| g.gcd_active);
+        if let Some(d_obs) = duty_steady_hand {
+            self.last_duty_action_mode = d_obs.layout_mode;
+            let recipe_max = self.tracker.spec().stellar_steady_hand_charges;
+            if gcd_dimmed || is_terminal_state || recipe_max == 0 {
+                self.duty_steady_hand_pending = None;
+            } else if let Some(raw_c) = d_obs.observed_charges {
+                let obs_c = raw_c.min(recipe_max);
+                let count = match self.duty_steady_hand_pending {
+                    Some((prev_c, n)) if prev_c == obs_c => n.saturating_add(1),
+                    _ => 1,
+                };
+                self.duty_steady_hand_pending = Some((obs_c, count));
+                if count >= 2 && self.tracker.state().steady_hand_charges != obs_c {
+                    self.tracker.set_steady_hand_charges(obs_c);
+                    self.reset_solver_search_cache();
+                    state_changed = true;
+                }
+            } else {
+                self.duty_steady_hand_pending = None;
+            }
+        } else if gcd_dimmed || is_terminal_state {
+            self.duty_steady_hand_pending = None;
+        }
+
         if is_terminal_state {
             self.reset_solver_search_cache();
             self.cached_solve = None;
@@ -979,7 +1098,8 @@ impl LiveCopilotPipeline {
             synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois,
             character_panel_open: false,
-            duty_action_layout_mode: DutyActionLayoutMode::Dual,
+            duty_action_layout_mode: self.last_duty_action_mode,
+            duty_steady_hand,
             spec: sp,
             tracked_state: st,
             solve_output: self.cached_solve.clone(),
@@ -1565,12 +1685,47 @@ fn run_worker_loop(
             .unwrap_or("FFXIV");
 
         let read_relocation_offset = read_out.relocation_offset;
-        match pipeline.ingest_sample(
+        let duty_steady_hand = if read_out.observation.window_open {
+            let expected_max = pipeline.expected_steady_hand_max_charges(
+                &read_out.observation,
+                &cfg,
+                SynthesisLayoutKind::from_rois(
+                    &read_out.effective_rois,
+                    read_out.observation.window_open,
+                ),
+            );
+            if expected_max > 0 {
+                let duty_proj = AddonGeometryProjector::new(
+                    &snap.addon,
+                    &snap.cfg,
+                    frame_size,
+                    cfg.calibration,
+                )
+                .with_buffer_to_game_scale(buffer_to_game_scale);
+                duty_proj
+                    .project_action_contents_window()
+                    .map(|widget_rect| {
+                        vision::detect_duty_steady_hand_charges(
+                            &captured.image,
+                            widget_rect,
+                            expected_max,
+                            pipeline.last_duty_action_mode(),
+                        )
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        match pipeline.ingest_sample_with_duty(
             captured.backend_name.as_ref(),
             win_title,
             read_out.observation,
             read_out.condition_classification,
             hotbar_gcd,
+            duty_steady_hand,
             capture_ms,
             read_out.elapsed_ms,
             frame_size,
@@ -1590,8 +1745,9 @@ fn run_worker_loop(
                 payload.target_is_foreground = target_is_foreground;
                 payload.synthesis_relocation_offset = read_relocation_offset;
                 payload.character_panel_open = character_panel_open;
-                if payload.spec.stellar_steady_hand_charges > 0
-                    || payload.tracked_state.steady_hand_charges > 0
+                if payload.duty_steady_hand.is_none()
+                    && (payload.spec.stellar_steady_hand_charges > 0
+                        || payload.tracked_state.steady_hand_charges > 0)
                 {
                     let duty_proj = AddonGeometryProjector::new(
                         &snap.addon,

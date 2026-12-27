@@ -68,6 +68,8 @@ pub struct DebugOverlayWindowVisibility {
     pub character_panel_open: bool,
     pub action_contents_visible: bool,
     pub duty_action_layout_mode: DutyActionLayoutMode,
+    /// 宇宙稳手实测剩余充能 `(remaining, max)`（用于在 `_ActionContents` 左格标签直接展示 `1/2` 或 `不可用(0/2)`）
+    pub duty_steady_hand_charges: Option<(u8, u8)>,
 }
 
 /// 将 `ADDON.DAT` 中的制作/宇宙探索窗口、当前职业热键栏 12 格网格及快捷键标签构建为 `OverlayScene`
@@ -126,6 +128,7 @@ pub fn build_addon_layout_scene_with_live_synthesis(
             character_panel_open: false,
             action_contents_visible: false,
             duty_action_layout_mode: DutyActionLayoutMode::Dual,
+            duty_steady_hand_charges: None,
         },
     )
 }
@@ -270,8 +273,16 @@ pub fn build_addon_layout_scene_with_visibility(
             if let Some(slot_rect) =
                 projector.project_duty_action_slot(visibility.duty_action_layout_mode, slot_idx)
             {
+                let slot_zero = slot_idx == 0
+                    && visibility
+                        .duty_steady_hand_charges
+                        .is_some_and(|(rem, max)| max > 0 && rem == 0);
                 let slot_col = if slot_idx == 0 {
-                    Color::AMBER
+                    if slot_zero {
+                        Color::rgb(176, 184, 196)
+                    } else {
+                        Color::AMBER
+                    }
                 } else {
                     Color::CYAN
                 };
@@ -283,15 +294,20 @@ pub fn build_addon_layout_scene_with_visibility(
                         y: slot_rect.y,
                         width: slot_rect.width,
                         height: slot_rect.height,
-                        fill: Some(slot_col.with_alpha(32)),
+                        fill: Some(slot_col.with_alpha(if slot_zero { 20 } else { 32 })),
                         stroke: Some((slot_col.with_alpha(230), 2.0, StrokeStyle::Solid)),
                         radius: 4.0,
                     },
                 );
                 let slot_label = if slot_idx == 0 {
-                    vision::duty_action_1_shortcut(&snapshot.keybind)
+                    let base = vision::duty_action_1_shortcut(&snapshot.keybind)
                         .map(|s| format!("特殊1 ({})", format_compact_shortcut(s)))
-                        .unwrap_or_else(|| "特殊1".to_string())
+                        .unwrap_or_else(|| "特殊1".to_string());
+                    match visibility.duty_steady_hand_charges {
+                        Some((0, max)) if max > 0 => format!("{base} · 不可用(0/{max})"),
+                        Some((rem, max)) if max > 0 => format!("{base} · {rem}/{max}"),
+                        _ => base,
+                    }
                 } else {
                     snapshot
                         .keybind

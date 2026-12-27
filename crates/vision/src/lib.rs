@@ -43,7 +43,8 @@ pub use digit_ocr::{
     read_uint_with_family, select_dominant_line, split_wide_components,
 };
 pub use dispatch::{
-    ActionDispatch, SkillDispatchTable, detect_duty_action_layout_mode, duty_action_1_shortcut,
+    ActionDispatch, DutySteadyHandObservation, DutySteadyHandObservationSource, SkillDispatchTable,
+    detect_duty_action_layout_mode, detect_duty_steady_hand_charges, duty_action_1_shortcut,
 };
 pub use exp_bar::{ExpBarReader, ExpBarReading, read_exp_text_row};
 pub use font_bank::{

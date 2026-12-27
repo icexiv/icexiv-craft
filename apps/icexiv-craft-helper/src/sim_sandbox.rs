@@ -869,6 +869,7 @@ impl SimSandbox {
             recipe_name: spec.name_cn.clone(),
             recipe_category,
             cosmic_steady_hand_charges: st.steady_hand_charges,
+            cosmic_steady_hand_max_charges: spec.stellar_steady_hand_charges,
             duty_action_layout_mode: ffprofile::DutyActionLayoutMode::Dual,
             step: st.step,
             condition: st.condition,

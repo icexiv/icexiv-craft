@@ -2189,14 +2189,15 @@ impl ExpertSim {
         })
     }
 
-    /// 展开单个动作的完整机会节点概率转移分支（成功率 × 下一球色条件转移分布）
-    pub fn expand_chance_branches(
+    /// 零堆分配版本：将单个动作的完整机会节点概率转移分支写入栈缓冲区 `out`，返回写入条数（`0..=20`）。
+    pub fn expand_chance_branches_into(
         state: &ExpertState,
         spec: &ExpertRecipeSpec,
         action: ExpertAction,
-    ) -> Vec<StepBranch> {
+        out: &mut [StepBranch; 20],
+    ) -> usize {
         if !Self::is_legal(state, spec, action) {
-            return Vec::new();
+            return 0;
         }
         let succ_rate = f32::from(Self::success_rate(state, action)) / 100.0;
         let mut cond_buf = [(CraftCondition::Normal, 0.0f32); 10];
@@ -2205,7 +2206,7 @@ impl ExpertSim {
                 .write_action_condition_distribution(state, action, &mut cond_buf);
         let cond_dist = &cond_buf[..cond_len];
 
-        let mut branches = Vec::new();
+        let mut len = 0usize;
         for &(succeeded, s_prob) in &[(true, succ_rate), (false, 1.0 - succ_rate)] {
             if s_prob <= 1e-6 {
                 continue;
@@ -2215,27 +2216,48 @@ impl ExpertSim {
                 Self::apply_step(state, spec, action, succeeded, CraftCondition::Normal)
                 && probe.next_state.is_terminal(spec)
             {
-                branches.push(StepBranch {
-                    prob: s_prob,
-                    succeeded,
-                    state: probe.next_state,
-                });
+                if len < out.len() {
+                    out[len] = StepBranch {
+                        prob: s_prob,
+                        succeeded,
+                        state: probe.next_state,
+                    };
+                    len += 1;
+                }
                 continue;
             }
             for &(next_cond, c_prob) in cond_dist {
                 if c_prob <= 1e-6 {
                     continue;
                 }
-                if let Some(out) = Self::apply_step(state, spec, action, succeeded, next_cond) {
-                    branches.push(StepBranch {
+                if let Some(step_out) = Self::apply_step(state, spec, action, succeeded, next_cond)
+                    && len < out.len()
+                {
+                    out[len] = StepBranch {
                         prob: s_prob * c_prob,
                         succeeded,
-                        state: out.next_state,
-                    });
+                        state: step_out.next_state,
+                    };
+                    len += 1;
                 }
             }
         }
-        branches
+        len
+    }
+
+    /// 展开单个动作的完整机会节点概率转移分支（成功率 × 下一球色条件转移分布）
+    pub fn expand_chance_branches(
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        action: ExpertAction,
+    ) -> Vec<StepBranch> {
+        let mut buf = [StepBranch {
+            prob: 0.0,
+            succeeded: false,
+            state: *state,
+        }; 20];
+        let len = Self::expand_chance_branches_into(state, spec, action, &mut buf);
+        buf[..len].to_vec()
     }
 }
 

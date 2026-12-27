@@ -9,6 +9,8 @@
 //! - Unified `HEAD_SPEC` decoding including dual 16-bin HL-Gauss (exact mean & std)
 //! - Weight-reusing 4-wide SIMD micro-batch inference (`infer_batch4`)
 
+use std::sync::OnceLock;
+
 use craft_sim::{EXPERT_ACTION_COUNT, ExpertAction, ExpertRecipeSpec, UtilityWeights};
 use wide::f32x4;
 #[cfg(any(target_feature = "avx512f", target_feature = "avx2"))]
@@ -30,8 +32,9 @@ use crate::simd_ops::fast_exp_f32x16;
 use crate::simd_ops::{
     add_assign_slice_simd, apply_silu_simd, fast_exp_f32x4, layer_norm_forward_infer_simd,
     layer_norm_silu_infer_simd, linear_forward_batch4_aligned, linear_forward_vec,
-    linear_forward_vec_aligned, linear_preln_fused_aligned, linear_resadd_preln_fused_aligned,
-    linear_silu_fused_aligned, sigmoid_scalar,
+    linear_forward_vec_aligned, linear_packed_batch_o16, linear_packed_batch_o16_preln,
+    linear_packed_batch_o16_resadd_preln, linear_packed_batch_o16_silu, linear_preln_fused_aligned,
+    linear_resadd_preln_fused_aligned, linear_silu_fused_aligned, pack_weight_o16, sigmoid_scalar,
 };
 
 /// Number of simulator actions in `craft_sim::ExpertAction::ALL`.
@@ -51,6 +54,21 @@ pub struct ModelOutput {
     pub p_full: f32,
     pub q_ratio: Option<f32>,
     pub p_tiers: Option<[f32; 3]>,
+}
+
+/// Fast search-specialized decoded output of an `ICXV v1` model.
+///
+/// Outputs simulator-mapped raw policy logits (with illegal or unmapped actions masked to
+/// `f32::NEG_INFINITY`, avoiding redundant double-softmax before actor masking), plus
+/// SIMD-decoded `u_mean` (clamped to `[0.0, 1.0]` for expanded HL-Gauss support compatibility),
+/// `steps_mean`, `p_comp`, and `p_full`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FastSearchOutput {
+    pub policy_logits: [f32; SIM_ACTION_COUNT],
+    pub u_mean: f32,
+    pub steps_mean: f32,
+    pub p_comp: f32,
+    pub p_full: f32,
 }
 
 /// Root-prepared LayerNorm parameters with Bounded FiLM algebraically folded in.
@@ -380,8 +398,23 @@ struct RuntimeFilm {
     fc2_bias: Vec<f32>,
 }
 
+#[derive(Debug, Clone)]
+enum PackedBlockWeights {
+    PreLnSilu { fc1: Vec<f32>, fc2: Vec<f32> },
+    PreLnSwiGlu { gate_up: Vec<f32>, down: Vec<f32> },
+}
+
+#[derive(Debug, Clone)]
+struct PackedModelWeights {
+    stem: Vec<f32>,
+    blocks: Vec<PackedBlockWeights>,
+    policy: Vec<f32>,
+    value: Vec<f32>,
+}
+
 /// Ready-to-infer `ICXV v1` model with SIMD-aligned weights, dynamic `ACTION_TABLE` mapping,
-/// Root-Folded FiLM support, and unified `HEAD_SPEC` decoding.
+/// Root-Folded FiLM support, lazy packed `[out_tiles][in_dim][16]` batch weights, and unified
+/// `HEAD_SPEC` decoding.
 #[derive(Debug, Clone)]
 pub struct IcxvModel {
     header: IcxvHeader,
@@ -396,6 +429,9 @@ pub struct IcxvModel {
     head_ln: LayerNormParams,
     policy: AlignedLinear,
     value: AlignedLinear,
+    /// Lazily initialized packed `[out_tiles][padded_in_dim][16]` weights for micro-batch inference.
+    /// Desktop `B=1` solvers never initialize this (strictly 0 extra memory overhead).
+    packed_weights: OnceLock<PackedModelWeights>,
 }
 
 impl IcxvModel {
@@ -477,6 +513,7 @@ impl IcxvModel {
             head_ln: ckpt.weights.head_ln,
             policy,
             value,
+            packed_weights: OnceLock::new(),
         })
     }
 
@@ -484,6 +521,71 @@ impl IcxvModel {
     /// Panics if the checkpoint declares an unknown REQUIRED feature group; prefer [`Self::try_from_checkpoint`].
     pub fn from_checkpoint(ckpt: IcxvCheckpoint) -> Self {
         Self::try_from_checkpoint(ckpt).expect("valid ICXV v1 checkpoint")
+    }
+
+    /// Eagerly constructs and caches the read-only packed `[out_tiles][padded_in_dim][16]`
+    /// weight view used by `infer_batch_packed*` (thread-safe, idempotent).
+    ///
+    /// Production `B=1` desktop solvers never need to call this, keeping RSS overhead at strictly 0 B.
+    pub fn prepare_packed_weights(&self) {
+        let _ = self.packed_weights();
+    }
+
+    /// Returns `true` if the packed micro-batch weight view has been materialized.
+    #[inline]
+    pub fn has_packed_weights(&self) -> bool {
+        self.packed_weights.get().is_some()
+    }
+
+    #[inline]
+    fn packed_weights(&self) -> &PackedModelWeights {
+        self.packed_weights.get_or_init(|| {
+            let stem = pack_weight_o16(
+                &self.stem.weight_aligned,
+                self.stem.out_dim,
+                self.stem.padded_in_dim,
+            );
+            let blocks = self
+                .blocks
+                .iter()
+                .map(|blk| match blk {
+                    RuntimeBlock::PreLnSilu { fc1, fc2, .. } => PackedBlockWeights::PreLnSilu {
+                        fc1: pack_weight_o16(&fc1.weight_aligned, fc1.out_dim, fc1.padded_in_dim),
+                        fc2: pack_weight_o16(&fc2.weight_aligned, fc2.out_dim, fc2.padded_in_dim),
+                    },
+                    RuntimeBlock::PreLnSwiGlu { gate_up, down, .. } => {
+                        PackedBlockWeights::PreLnSwiGlu {
+                            gate_up: pack_weight_o16(
+                                &gate_up.weight_aligned,
+                                gate_up.out_dim,
+                                gate_up.padded_in_dim,
+                            ),
+                            down: pack_weight_o16(
+                                &down.weight_aligned,
+                                down.out_dim,
+                                down.padded_in_dim,
+                            ),
+                        }
+                    }
+                })
+                .collect();
+            let policy = pack_weight_o16(
+                &self.policy.weight_aligned,
+                self.policy.out_dim,
+                self.policy.padded_in_dim,
+            );
+            let value = pack_weight_o16(
+                &self.value.weight_aligned,
+                self.value.out_dim,
+                self.value.padded_in_dim,
+            );
+            PackedModelWeights {
+                stem,
+                blocks,
+                policy,
+                value,
+            }
+        })
     }
 
     #[inline]
@@ -1000,6 +1102,378 @@ impl IcxvModel {
         std::array::from_fn(|b| self.decode_output(&z[b][..a], &delta[b][..v], &legal_masks[b]))
     }
 
+    /// Single-sample fast search inference (tail-batch `B=1` companion to
+    /// [`Self::infer_batch_packed_fast_search`]). Never allocates packed weights.
+    pub fn infer_single_fast_search(
+        &self,
+        root_ctx: &IcxvRootContext,
+        features: &[f32],
+        legal_mask: u64,
+    ) -> FastSearchOutput {
+        let a = usize::from(self.header.num_actions);
+        let v = usize::from(self.header.num_value_logits);
+        let h = usize::from(self.header.hidden_dim);
+        let ff = usize::from(self.header.ff_dim);
+
+        let fits_stack = h <= ICXV_MAX_STACK_BUF
+            && (self.header.backbone_id == BackboneId::PreLnSilu || 2 * ff <= ICXV_MAX_STACK_BUF)
+            && a <= ICXV_MAX_STACK_BUF
+            && v <= ICXV_MAX_STACK_BUF;
+
+        if fits_stack {
+            let mut pol_buf = [0.0f32; ICXV_MAX_STACK_BUF];
+            let mut val_buf = [0.0f32; ICXV_MAX_STACK_BUF];
+            self.forward_raw_stack(root_ctx, features, &mut pol_buf[..a], &mut val_buf[..v]);
+            self.decode_fast_search(&pol_buf[..a], &val_buf[..v], legal_mask)
+        } else {
+            let mut pol_buf = vec![0.0f32; a];
+            let mut val_buf = vec![0.0f32; v];
+            self.forward_raw_heap(root_ctx, features, &mut pol_buf, &mut val_buf);
+            self.decode_fast_search(&pol_buf, &val_buf, legal_mask)
+        }
+    }
+
+    /// Packed `[out_tiles][padded_in_dim][16]` multi-root micro-batch inference returning full
+    /// [`ModelOutput`] for arbitrary `const B: usize` (`B=4`, `B=8`, etc.).
+    ///
+    /// Supports independent per-sample Root-Folded FiLM contexts (`root_ctxs`), both
+    /// `PreLnSilu` and `PreLnSwiGlu`, and lazily materializes packed weights on first use.
+    pub fn infer_batch_packed<const B: usize>(
+        &self,
+        root_ctxs: &[&IcxvRootContext; B],
+        features: &[&[f32]; B],
+        legal_masks: &[[bool; SIM_ACTION_COUNT]; B],
+    ) -> [ModelOutput; B] {
+        let a = usize::from(self.header.num_actions);
+        let v = usize::from(self.header.num_value_logits);
+        let h = usize::from(self.header.hidden_dim);
+        let ff = usize::from(self.header.ff_dim);
+
+        let fits_stack = h <= ICXV_MAX_STACK_BUF
+            && (self.header.backbone_id == BackboneId::PreLnSilu || 2 * ff <= ICXV_MAX_STACK_BUF)
+            && a <= ICXV_MAX_STACK_BUF
+            && v <= ICXV_MAX_STACK_BUF;
+
+        if !fits_stack {
+            return std::array::from_fn(|b| self.infer(root_ctxs[b], features[b], &legal_masks[b]));
+        }
+
+        let (pol_buf, val_buf) = self.forward_raw_batch_packed_stack(root_ctxs, features);
+        std::array::from_fn(|b| {
+            self.decode_output(&pol_buf[b][..a], &val_buf[b][..v], &legal_masks[b])
+        })
+    }
+
+    /// High-throughput packed `[out_tiles][padded_in_dim][16]` multi-root search inference
+    /// (`B=8`, `B=4`, etc.) supporting independent cross-episode FiLM contexts (`root_ctxs`)
+    /// and both `PreLnSilu` and `PreLnSwiGlu` backbones across AVX-512 / AVX2 / SSE2 / NEON.
+    pub fn infer_batch_packed_fast_search<const B: usize>(
+        &self,
+        root_ctxs: &[&IcxvRootContext; B],
+        features: &[&[f32]; B],
+        legal_masks: &[u64; B],
+    ) -> [FastSearchOutput; B] {
+        let a = usize::from(self.header.num_actions);
+        let v = usize::from(self.header.num_value_logits);
+        let h = usize::from(self.header.hidden_dim);
+        let ff = usize::from(self.header.ff_dim);
+
+        let fits_stack = h <= ICXV_MAX_STACK_BUF
+            && (self.header.backbone_id == BackboneId::PreLnSilu || 2 * ff <= ICXV_MAX_STACK_BUF)
+            && a <= ICXV_MAX_STACK_BUF
+            && v <= ICXV_MAX_STACK_BUF;
+
+        if !fits_stack {
+            return std::array::from_fn(|b| {
+                self.infer_single_fast_search(root_ctxs[b], features[b], legal_masks[b])
+            });
+        }
+
+        let (pol_buf, val_buf) = self.forward_raw_batch_packed_stack(root_ctxs, features);
+        std::array::from_fn(|b| {
+            self.decode_fast_search(&pol_buf[b][..a], &val_buf[b][..v], legal_masks[b])
+        })
+    }
+
+    #[inline]
+    fn forward_raw_batch_packed_stack<const B: usize>(
+        &self,
+        root_ctxs: &[&IcxvRootContext; B],
+        features: &[&[f32]; B],
+    ) -> (
+        [[f32; ICXV_MAX_STACK_BUF]; B],
+        [[f32; ICXV_MAX_STACK_BUF]; B],
+    ) {
+        let packed = self.packed_weights();
+        let d = usize::from(self.header.feature_dim);
+        let h = usize::from(self.header.hidden_dim);
+        let a = usize::from(self.header.num_actions);
+        let v = usize::from(self.header.num_value_logits);
+        let num_blocks = self.blocks.len();
+
+        let mut x = [[0.0f32; ICXV_MAX_STACK_BUF]; B];
+        let mut u = [[0.0f32; ICXV_MAX_STACK_BUF]; B];
+        let mut z = [[0.0f32; ICXV_MAX_STACK_BUF]; B];
+
+        let mut first_g = [&self.head_ln.gamma[..]; B];
+        let mut first_b = [&self.head_ln.beta[..]; B];
+        for b in 0..B {
+            let (g, bt) = if num_blocks > 0 {
+                root_ctxs[b].block_ln(self, 0)
+            } else {
+                root_ctxs[b].head_ln(self)
+            };
+            first_g[b] = g;
+            first_b[b] = bt;
+        }
+
+        let in_refs: [&[f32]; B] = std::array::from_fn(|b| {
+            let f = features[b];
+            &f[..f.len().min(d)]
+        });
+        {
+            let mut x_mut: [&mut [f32]; B] = x.each_mut().map(|row| &mut row[..h]);
+            let mut u_mut: [&mut [f32]; B] = u.each_mut().map(|row| &mut row[..h]);
+            linear_packed_batch_o16_preln::<B>(
+                &packed.stem,
+                &self.stem.bias,
+                &in_refs,
+                &mut x_mut,
+                &first_g,
+                &first_b,
+                &mut u_mut,
+                self.stem.padded_in_dim,
+                h,
+            );
+        }
+
+        for (blk_idx, (blk, p_blk)) in self.blocks.iter().zip(packed.blocks.iter()).enumerate() {
+            let mut next_g = [&self.head_ln.gamma[..]; B];
+            let mut next_b = [&self.head_ln.beta[..]; B];
+            for b in 0..B {
+                let (g, bt) = if blk_idx + 1 < num_blocks {
+                    root_ctxs[b].block_ln(self, blk_idx + 1)
+                } else {
+                    root_ctxs[b].head_ln(self)
+                };
+                next_g[b] = g;
+                next_b[b] = bt;
+            }
+
+            match (blk, p_blk) {
+                (
+                    RuntimeBlock::PreLnSilu { fc1, fc2, .. },
+                    PackedBlockWeights::PreLnSilu {
+                        fc1: p_fc1,
+                        fc2: p_fc2,
+                    },
+                ) => {
+                    {
+                        let u_refs: [&[f32]; B] = std::array::from_fn(|b| &u[b][..h]);
+                        let mut z_mut: [&mut [f32]; B] = z.each_mut().map(|row| &mut row[..h]);
+                        linear_packed_batch_o16_silu::<B>(
+                            p_fc1,
+                            &fc1.bias,
+                            &u_refs,
+                            &mut z_mut,
+                            fc1.padded_in_dim,
+                            h,
+                        );
+                    }
+                    {
+                        let z_refs: [&[f32]; B] = std::array::from_fn(|b| &z[b][..h]);
+                        let mut x_mut: [&mut [f32]; B] = x.each_mut().map(|row| &mut row[..h]);
+                        let mut u_mut: [&mut [f32]; B] = u.each_mut().map(|row| &mut row[..h]);
+                        linear_packed_batch_o16_resadd_preln::<B>(
+                            p_fc2,
+                            &fc2.bias,
+                            &z_refs,
+                            &mut x_mut,
+                            &next_g,
+                            &next_b,
+                            &mut u_mut,
+                            fc2.padded_in_dim,
+                            h,
+                        );
+                    }
+                }
+                (
+                    RuntimeBlock::PreLnSwiGlu { gate_up, down, .. },
+                    PackedBlockWeights::PreLnSwiGlu {
+                        gate_up: p_gu,
+                        down: p_down,
+                    },
+                ) => {
+                    let ff = usize::from(self.header.ff_dim);
+                    let gu_dim = 2 * ff;
+                    {
+                        let u_refs: [&[f32]; B] = std::array::from_fn(|b| &u[b][..h]);
+                        let mut z_mut: [&mut [f32]; B] = z.each_mut().map(|row| &mut row[..gu_dim]);
+                        linear_packed_batch_o16::<B>(
+                            p_gu,
+                            &gate_up.bias,
+                            &u_refs,
+                            &mut z_mut,
+                            gate_up.padded_in_dim,
+                            gu_dim,
+                        );
+                    }
+                    let mut act = [[0.0f32; ICXV_MAX_STACK_BUF]; B];
+                    for b in 0..B {
+                        apply_swiglu_simd(&z[b][..ff], &z[b][ff..gu_dim], &mut act[b][..ff]);
+                    }
+                    {
+                        let act_refs: [&[f32]; B] = std::array::from_fn(|b| &act[b][..ff]);
+                        let mut x_mut: [&mut [f32]; B] = x.each_mut().map(|row| &mut row[..h]);
+                        let mut u_mut: [&mut [f32]; B] = u.each_mut().map(|row| &mut row[..h]);
+                        linear_packed_batch_o16_resadd_preln::<B>(
+                            p_down,
+                            &down.bias,
+                            &act_refs,
+                            &mut x_mut,
+                            &next_g,
+                            &next_b,
+                            &mut u_mut,
+                            down.padded_in_dim,
+                            h,
+                        );
+                    }
+                }
+                _ => unreachable!("packed block layout matches runtime block"),
+            }
+        }
+
+        if self.header.has_head_act() {
+            for b in 0..B {
+                apply_silu_simd(&u[b][..h], &mut z[b][..h]);
+            }
+            let head_refs: [&[f32]; B] = std::array::from_fn(|b| &z[b][..h]);
+            {
+                let mut pol_mut: [&mut [f32]; B] = x.each_mut().map(|row| &mut row[..a]);
+                linear_packed_batch_o16::<B>(
+                    &packed.policy,
+                    &self.policy.bias,
+                    &head_refs,
+                    &mut pol_mut,
+                    self.policy.padded_in_dim,
+                    a,
+                );
+            }
+            {
+                let mut val_mut: [&mut [f32]; B] = u.each_mut().map(|row| &mut row[..v]);
+                linear_packed_batch_o16::<B>(
+                    &packed.value,
+                    &self.value.bias,
+                    &head_refs,
+                    &mut val_mut,
+                    self.value.padded_in_dim,
+                    v,
+                );
+            }
+            (x, u)
+        } else {
+            let head_refs: [&[f32]; B] = std::array::from_fn(|b| &u[b][..h]);
+            {
+                let mut pol_mut: [&mut [f32]; B] = x.each_mut().map(|row| &mut row[..a]);
+                linear_packed_batch_o16::<B>(
+                    &packed.policy,
+                    &self.policy.bias,
+                    &head_refs,
+                    &mut pol_mut,
+                    self.policy.padded_in_dim,
+                    a,
+                );
+            }
+            {
+                let mut val_mut: [&mut [f32]; B] = z.each_mut().map(|row| &mut row[..v]);
+                linear_packed_batch_o16::<B>(
+                    &packed.value,
+                    &self.value.bias,
+                    &head_refs,
+                    &mut val_mut,
+                    self.value.padded_in_dim,
+                    v,
+                );
+            }
+            (x, z)
+        }
+    }
+
+    #[inline]
+    fn decode_fast_search(
+        &self,
+        policy_logits: &[f32],
+        value_logits: &[f32],
+        legal_mask: u64,
+    ) -> FastSearchOutput {
+        let mut pol = [f32::NEG_INFINITY; SIM_ACTION_COUNT];
+        for (i, dst) in pol.iter_mut().enumerate() {
+            if ((legal_mask >> i) & 1) != 0
+                && let Some(m_idx) = self.sim_to_model[i]
+            {
+                *dst = policy_logits[usize::from(m_idx)];
+            }
+        }
+
+        let mut u_mean = 0.0f32;
+        let mut steps_mean = 0.0f32;
+        let mut p_comp = 0.0f32;
+        let mut p_full = 0.0f32;
+
+        for entry in &self.head_spec.entries {
+            let off = usize::from(entry.offset);
+            let dim = usize::from(entry.dim);
+            let slice = &value_logits[off..off + dim];
+            match entry.head_kind {
+                HeadKind::URaw => {
+                    u_mean = decode_head_mean_fast(
+                        slice,
+                        entry.transform,
+                        entry.range_min,
+                        entry.range_max,
+                    )
+                    .clamp(0.0, 1.0);
+                }
+                HeadKind::ESteps => {
+                    steps_mean = decode_head_mean_fast(
+                        slice,
+                        entry.transform,
+                        entry.range_min,
+                        entry.range_max,
+                    )
+                    .max(0.0);
+                }
+                HeadKind::PComp => {
+                    p_comp = decode_head_mean_fast(
+                        slice,
+                        entry.transform,
+                        entry.range_min,
+                        entry.range_max,
+                    )
+                    .clamp(0.0, 1.0);
+                }
+                HeadKind::PFull => {
+                    p_full = decode_head_mean_fast(
+                        slice,
+                        entry.transform,
+                        entry.range_min,
+                        entry.range_max,
+                    )
+                    .clamp(0.0, 1.0);
+                }
+                _ => {}
+            }
+        }
+
+        FastSearchOutput {
+            policy_logits: pol,
+            u_mean,
+            steps_mean,
+            p_comp,
+            p_full,
+        }
+    }
+
     fn forward_raw_stack(
         &self,
         root_ctx: &IcxvRootContext,
@@ -1160,7 +1634,7 @@ impl IcxvModel {
                 decode_head_slice(slice, entry.transform, entry.range_min, entry.range_max);
             match entry.head_kind {
                 HeadKind::URaw => {
-                    u_mean = mean;
+                    u_mean = mean.clamp(0.0, 1.0);
                     u_std = std_opt;
                 }
                 HeadKind::PComp => p_comp = mean,
@@ -1286,6 +1760,117 @@ pub fn decode_hl_gauss_uniform(logits: &[f32], range_min: f32, range_max: f32) -
     let mean = (mean64 as f32).clamp(range_min, range_max);
     let std = var64.max(0.0).sqrt() as f32;
     (mean, std)
+}
+
+#[inline]
+fn decode_head_mean_fast(
+    logits: &[f32],
+    transform: HeadTransform,
+    range_min: f32,
+    range_max: f32,
+) -> f32 {
+    match transform {
+        HeadTransform::Identity => logits.first().copied().unwrap_or(0.0),
+        HeadTransform::Sigmoid => {
+            let s = sigmoid_scalar(logits.first().copied().unwrap_or(0.0));
+            range_min + (range_max - range_min) * s
+        }
+        HeadTransform::HLGaussUniform => decode_hl_gauss_mean_fast(logits, range_min, range_max),
+        HeadTransform::Unknown(_) => 0.0,
+    }
+}
+
+/// Fast single-pass SIMD HL-Gauss expected-value decoder (no variance pass; uses 16-wide
+/// `fast_exp_f32x16` on AVX-512, 8-wide `fast_exp_f32x8` on AVX2, 4-wide `fast_exp_f32x4`
+/// on SSE2/NEON for `k == 16`).
+#[inline]
+pub fn decode_hl_gauss_mean_fast(logits: &[f32], range_min: f32, range_max: f32) -> f32 {
+    let k = logits.len();
+    if k <= 1 {
+        return range_min;
+    }
+
+    let mut max_l = f32::NEG_INFINITY;
+    let mut all_finite = true;
+    for &x in logits {
+        if x.is_finite() {
+            if x > max_l {
+                max_l = x;
+            }
+        } else {
+            all_finite = false;
+        }
+    }
+    if !max_l.is_finite() {
+        return 0.5 * (range_min + range_max);
+    }
+
+    let step = (range_max - range_min) / (k - 1) as f32;
+
+    if k == 16 && all_finite {
+        #[cfg(target_feature = "avx512f")]
+        {
+            let lv = f32x16::from_array(logits[..16].try_into().unwrap());
+            let ev = fast_exp_f32x16(lv - f32x16::splat(max_l));
+            let idx = f32x16::from_array([
+                0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0,
+                15.0,
+            ]);
+            let sum_e = ev.reduce_add();
+            if sum_e > 0.0 && sum_e.is_finite() {
+                let w_idx = (ev * idx).reduce_add() / sum_e;
+                return (range_min + w_idx * step).clamp(range_min, range_max);
+            }
+            return 0.5 * (range_min + range_max);
+        }
+        #[cfg(all(not(target_feature = "avx512f"), target_feature = "avx2"))]
+        {
+            let m = f32x8::splat(max_l);
+            let e0 = fast_exp_f32x8(f32x8::from_array(logits[0..8].try_into().unwrap()) - m);
+            let e1 = fast_exp_f32x8(f32x8::from_array(logits[8..16].try_into().unwrap()) - m);
+            let i0 = f32x8::from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+            let i1 = f32x8::from_array([8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0]);
+            let sum_e = (e0 + e1).reduce_add();
+            if sum_e > 0.0 && sum_e.is_finite() {
+                let w_idx = (e0 * i0 + e1 * i1).reduce_add() / sum_e;
+                return (range_min + w_idx * step).clamp(range_min, range_max);
+            }
+            return 0.5 * (range_min + range_max);
+        }
+        #[cfg(not(any(target_feature = "avx512f", target_feature = "avx2")))]
+        {
+            let m = f32x4::splat(max_l);
+            let e0 = fast_exp_f32x4(f32x4::from_array(logits[0..4].try_into().unwrap()) - m);
+            let e1 = fast_exp_f32x4(f32x4::from_array(logits[4..8].try_into().unwrap()) - m);
+            let e2 = fast_exp_f32x4(f32x4::from_array(logits[8..12].try_into().unwrap()) - m);
+            let e3 = fast_exp_f32x4(f32x4::from_array(logits[12..16].try_into().unwrap()) - m);
+            let i0 = f32x4::from_array([0.0, 1.0, 2.0, 3.0]);
+            let i1 = f32x4::from_array([4.0, 5.0, 6.0, 7.0]);
+            let i2 = f32x4::from_array([8.0, 9.0, 10.0, 11.0]);
+            let i3 = f32x4::from_array([12.0, 13.0, 14.0, 15.0]);
+            let sum_e = ((e0 + e1) + (e2 + e3)).reduce_add();
+            if sum_e > 0.0 && sum_e.is_finite() {
+                let w_idx = ((e0 * i0 + e1 * i1) + (e2 * i2 + e3 * i3)).reduce_add() / sum_e;
+                return (range_min + w_idx * step).clamp(range_min, range_max);
+            }
+            return 0.5 * (range_min + range_max);
+        }
+    }
+
+    let mut sum_e = 0.0f32;
+    let mut w_sum = 0.0f32;
+    for (i, &x) in logits.iter().enumerate() {
+        if x.is_finite() {
+            let e = (x - max_l).exp();
+            sum_e += e;
+            w_sum += e * (i as f32);
+        }
+    }
+    if sum_e > 0.0 && sum_e.is_finite() {
+        (range_min + (w_sum / sum_e) * step).clamp(range_min, range_max)
+    } else {
+        0.5 * (range_min + range_max)
+    }
 }
 
 #[inline]

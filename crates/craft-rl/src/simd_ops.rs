@@ -1483,6 +1483,847 @@ pub fn add_slices_simd(a: &[f32], b: &[f32], dst: &mut [f32]) {
     }
 }
 
+// ============================================================================
+// Pure-safe Packed [out_tiles][padded_in_dim][16] Micro-Batch GEMM Kernels
+// ============================================================================
+
+const PACKED_MAX_STACK_IN_DIM: usize = 512;
+
+/// 将行主序 `[out_dim, padded_in_dim]` 权重重排为 `[out_tiles][padded_in_dim][16]`
+/// （`out_tiles = out_dim.div_ceil(16)`），消除微批 GEMM 中的全部水平归约。
+pub fn pack_weight_o16(row_major_w: &[f32], out_dim: usize, padded_in_dim: usize) -> Vec<f32> {
+    debug_assert_eq!(row_major_w.len(), out_dim * padded_in_dim);
+    let out_tiles = out_dim.div_ceil(16);
+    let mut packed = vec![0.0f32; out_tiles * padded_in_dim * 16];
+    let tile_stride = padded_in_dim * 16;
+
+    for t in 0..out_tiles {
+        let tile_base = t * tile_stride;
+        let o_base = t * 16;
+        let valid_lanes = (out_dim - o_base).min(16);
+        for k in 0..padded_in_dim {
+            let dst = tile_base + k * 16;
+            for lane in 0..valid_lanes {
+                packed[dst + lane] = row_major_w[(o_base + lane) * padded_in_dim + k];
+            }
+        }
+    }
+    packed
+}
+
+#[cfg(target_feature = "avx512f")]
+#[inline(always)]
+fn load_bias_o16_avx512(bias: &[f32], o: usize, out_dim: usize) -> f32x16 {
+    if o + 16 <= out_dim {
+        f32x16::from_array(bias[o..o + 16].try_into().unwrap())
+    } else {
+        let mut arr = [0.0f32; 16];
+        let rem = out_dim - o;
+        arr[..rem].copy_from_slice(&bias[o..out_dim]);
+        f32x16::from_array(arr)
+    }
+}
+
+#[cfg(all(not(target_feature = "avx512f"), target_feature = "avx2"))]
+#[inline(always)]
+fn load_bias_o8_avx2(bias: &[f32], o: usize, out_dim: usize) -> f32x8 {
+    if o + 8 <= out_dim {
+        f32x8::from_array(bias[o..o + 8].try_into().unwrap())
+    } else if o < out_dim {
+        let mut arr = [0.0f32; 8];
+        let rem = out_dim - o;
+        arr[..rem].copy_from_slice(&bias[o..out_dim]);
+        f32x8::from_array(arr)
+    } else {
+        f32x8::ZERO
+    }
+}
+
+#[cfg(not(any(target_feature = "avx512f", target_feature = "avx2")))]
+#[inline(always)]
+fn load_bias_o4_fallback(bias: &[f32], o: usize, out_dim: usize) -> f32x4 {
+    if o + 4 <= out_dim {
+        f32x4::from_array(bias[o..o + 4].try_into().unwrap())
+    } else if o < out_dim {
+        let mut arr = [0.0f32; 4];
+        let rem = out_dim - o;
+        arr[..rem].copy_from_slice(&bias[o..out_dim]);
+        f32x4::from_array(arr)
+    } else {
+        f32x4::ZERO
+    }
+}
+
+#[inline]
+fn linear_packed_batch_o16_with_xt<const B: usize, const SILU: bool>(
+    packed_w: &[f32],
+    bias: &[f32],
+    x_t: &[[f32; B]],
+    outputs: &mut [&mut [f32]; B],
+    padded_in_dim: usize,
+    out_dim: usize,
+) {
+    let out_tiles = out_dim.div_ceil(16);
+    let tile_stride = padded_in_dim * 16;
+
+    #[cfg(target_feature = "avx512f")]
+    {
+        let mut t = 0usize;
+        if B <= 8 {
+            while t + 2 <= out_tiles {
+                let o0 = t * 16;
+                let o1 = (t + 1) * 16;
+                let b0 = load_bias_o16_avx512(bias, o0, out_dim);
+                let b1 = load_bias_o16_avx512(bias, o1, out_dim);
+                let mut a0 = [b0; B];
+                let mut a1 = [b1; B];
+                let w0_s = &packed_w[t * tile_stride..(t + 1) * tile_stride];
+                let w1_s = &packed_w[(t + 1) * tile_stride..(t + 2) * tile_stride];
+
+                for (w0c, (w1c, xk)) in w0_s
+                    .chunks_exact(16)
+                    .zip(w1_s.chunks_exact(16).zip(x_t[..padded_in_dim].iter()))
+                {
+                    let w0 = f32x16::from_array(w0c.try_into().unwrap());
+                    let w1 = f32x16::from_array(w1c.try_into().unwrap());
+                    for b in 0..B {
+                        let xv = f32x16::splat(xk[b]);
+                        a0[b] = w0.mul_add(xv, a0[b]);
+                        a1[b] = w1.mul_add(xv, a1[b]);
+                    }
+                }
+
+                let rem1 = out_dim - o1;
+                if rem1 >= 16 {
+                    for b in 0..B {
+                        let v0 = if SILU { silu_f32x16(a0[b]) } else { a0[b] };
+                        let v1 = if SILU { silu_f32x16(a1[b]) } else { a1[b] };
+                        outputs[b][o0..o0 + 16].copy_from_slice(&v0.to_array());
+                        outputs[b][o1..o1 + 16].copy_from_slice(&v1.to_array());
+                    }
+                } else {
+                    for b in 0..B {
+                        let v0 = if SILU { silu_f32x16(a0[b]) } else { a0[b] };
+                        let v1 = if SILU { silu_f32x16(a1[b]) } else { a1[b] };
+                        let arr1 = v1.to_array();
+                        outputs[b][o0..o0 + 16].copy_from_slice(&v0.to_array());
+                        outputs[b][o1..out_dim].copy_from_slice(&arr1[..rem1]);
+                    }
+                }
+                t += 2;
+            }
+        }
+
+        while t < out_tiles {
+            let o0 = t * 16;
+            let b0 = load_bias_o16_avx512(bias, o0, out_dim);
+            let mut a0 = [b0; B];
+            let w0_s = &packed_w[t * tile_stride..(t + 1) * tile_stride];
+
+            for (w0c, xk) in w0_s.chunks_exact(16).zip(x_t[..padded_in_dim].iter()) {
+                let w0 = f32x16::from_array(w0c.try_into().unwrap());
+                for b in 0..B {
+                    a0[b] = w0.mul_add(f32x16::splat(xk[b]), a0[b]);
+                }
+            }
+
+            let rem0 = out_dim - o0;
+            if rem0 >= 16 {
+                for b in 0..B {
+                    let v0 = if SILU { silu_f32x16(a0[b]) } else { a0[b] };
+                    outputs[b][o0..o0 + 16].copy_from_slice(&v0.to_array());
+                }
+            } else {
+                for b in 0..B {
+                    let v0 = if SILU { silu_f32x16(a0[b]) } else { a0[b] };
+                    let arr0 = v0.to_array();
+                    outputs[b][o0..out_dim].copy_from_slice(&arr0[..rem0]);
+                }
+            }
+            t += 1;
+        }
+    }
+
+    #[cfg(all(not(target_feature = "avx512f"), target_feature = "avx2"))]
+    {
+        for t in 0..out_tiles {
+            let w_s = &packed_w[t * tile_stride..(t + 1) * tile_stride];
+            let o_lo = t * 16;
+            let o_hi = o_lo + 8;
+
+            if B <= 4 {
+                // 2 half-tiles × B <= 8 YMM accumulators (zero spills on 16-YMM AVX2).
+                let b_lo = load_bias_o8_avx2(bias, o_lo, out_dim);
+                let b_hi = load_bias_o8_avx2(bias, o_hi, out_dim);
+                let mut a_lo = [b_lo; B];
+                let mut a_hi = [b_hi; B];
+
+                for (wc, xk) in w_s.chunks_exact(16).zip(x_t[..padded_in_dim].iter()) {
+                    let w_lo = f32x8::from_array(wc[0..8].try_into().unwrap());
+                    let w_hi = f32x8::from_array(wc[8..16].try_into().unwrap());
+                    for b in 0..B {
+                        let xv = f32x8::splat(xk[b]);
+                        a_lo[b] = w_lo.mul_add(xv, a_lo[b]);
+                        a_hi[b] = w_hi.mul_add(xv, a_hi[b]);
+                    }
+                }
+
+                let rem_lo = out_dim.saturating_sub(o_lo).min(8);
+                let rem_hi = out_dim.saturating_sub(o_hi).min(8);
+                for b in 0..B {
+                    let v_lo = if SILU { silu_f32x8(a_lo[b]) } else { a_lo[b] };
+                    let arr_lo = v_lo.to_array();
+                    outputs[b][o_lo..o_lo + rem_lo].copy_from_slice(&arr_lo[..rem_lo]);
+                    if rem_hi > 0 {
+                        let v_hi = if SILU { silu_f32x8(a_hi[b]) } else { a_hi[b] };
+                        let arr_hi = v_hi.to_array();
+                        outputs[b][o_hi..o_hi + rem_hi].copy_from_slice(&arr_hi[..rem_hi]);
+                    }
+                }
+            } else {
+                // 1 half-tile (8 outputs) per pass in batch chunks of <= 8: <= 8 YMM accumulators (zero spills).
+                for half in 0..2usize {
+                    let o_base = o_lo + half * 8;
+                    if o_base >= out_dim {
+                        break;
+                    }
+                    let rem = (out_dim - o_base).min(8);
+                    let lane_off = half * 8;
+                    let b_vec = load_bias_o8_avx2(bias, o_base, out_dim);
+                    let mut b0 = 0usize;
+                    while b0 < B {
+                        let chunk = (B - b0).min(8);
+                        let mut acc = [b_vec; 8];
+                        for (wc, xk) in w_s.chunks_exact(16).zip(x_t[..padded_in_dim].iter()) {
+                            let wv =
+                                f32x8::from_array(wc[lane_off..lane_off + 8].try_into().unwrap());
+                            for j in 0..chunk {
+                                acc[j] = wv.mul_add(f32x8::splat(xk[b0 + j]), acc[j]);
+                            }
+                        }
+                        for j in 0..chunk {
+                            let v = if SILU { silu_f32x8(acc[j]) } else { acc[j] };
+                            let arr = v.to_array();
+                            outputs[b0 + j][o_base..o_base + rem].copy_from_slice(&arr[..rem]);
+                        }
+                        b0 += chunk;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(target_feature = "avx512f", target_feature = "avx2")))]
+    {
+        for t in 0..out_tiles {
+            let w_s = &packed_w[t * tile_stride..(t + 1) * tile_stride];
+            let o_tile = t * 16;
+
+            for q in 0..4usize {
+                let o_base = o_tile + q * 4;
+                if o_base >= out_dim {
+                    break;
+                }
+                let rem = (out_dim - o_base).min(4);
+                let lane_off = q * 4;
+                let b_vec = load_bias_o4_fallback(bias, o_base, out_dim);
+                let mut b0 = 0usize;
+                while b0 < B {
+                    let chunk = (B - b0).min(8);
+                    let mut acc = [b_vec; 8];
+                    for (wc, xk) in w_s.chunks_exact(16).zip(x_t[..padded_in_dim].iter()) {
+                        let wv = f32x4::from_array(wc[lane_off..lane_off + 4].try_into().unwrap());
+                        for j in 0..chunk {
+                            acc[j] = wv.mul_add(f32x4::splat(xk[b0 + j]), acc[j]);
+                        }
+                    }
+                    for j in 0..chunk {
+                        let v = if SILU { silu_f32x4(acc[j]) } else { acc[j] };
+                        let arr = v.to_array();
+                        outputs[b0 + j][o_base..o_base + rem].copy_from_slice(&arr[..rem]);
+                    }
+                    b0 += chunk;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn linear_packed_batch_o16_impl<const B: usize, const SILU: bool>(
+    packed_w: &[f32],
+    bias: &[f32],
+    inputs: &[&[f32]; B],
+    outputs: &mut [&mut [f32]; B],
+    padded_in_dim: usize,
+    out_dim: usize,
+) {
+    debug_assert_eq!(packed_w.len(), out_dim.div_ceil(16) * padded_in_dim * 16);
+    debug_assert!(bias.len() >= out_dim);
+    for b in 0..B {
+        debug_assert!(inputs[b].len() <= padded_in_dim);
+        debug_assert_eq!(outputs[b].len(), out_dim);
+    }
+
+    if padded_in_dim <= PACKED_MAX_STACK_IN_DIM {
+        let mut x_t = [[0.0f32; B]; PACKED_MAX_STACK_IN_DIM];
+        for b in 0..B {
+            let src = inputs[b];
+            for (xk, &val) in x_t[..src.len()].iter_mut().zip(src.iter()) {
+                xk[b] = val;
+            }
+        }
+        linear_packed_batch_o16_with_xt::<B, SILU>(
+            packed_w,
+            bias,
+            &x_t[..padded_in_dim],
+            outputs,
+            padded_in_dim,
+            out_dim,
+        );
+    } else {
+        let mut x_t = vec![[0.0f32; B]; padded_in_dim];
+        for b in 0..B {
+            let src = inputs[b];
+            for (xk, &val) in x_t[..src.len()].iter_mut().zip(src.iter()) {
+                xk[b] = val;
+            }
+        }
+        linear_packed_batch_o16_with_xt::<B, SILU>(
+            packed_w,
+            bias,
+            &x_t,
+            outputs,
+            padded_in_dim,
+            out_dim,
+        );
+    }
+}
+
+/// 纯安全目标自适应 Packed `[out_tiles][padded_in_dim][16]` 多批线性层：
+/// `outputs[b] = W * inputs[b] + bias`（零水平归约、全平台零溢出）。
+#[inline]
+pub fn linear_packed_batch_o16<const B: usize>(
+    packed_w: &[f32],
+    bias: &[f32],
+    inputs: &[&[f32]; B],
+    outputs: &mut [&mut [f32]; B],
+    padded_in_dim: usize,
+    out_dim: usize,
+) {
+    linear_packed_batch_o16_impl::<B, false>(
+        packed_w,
+        bias,
+        inputs,
+        outputs,
+        padded_in_dim,
+        out_dim,
+    );
+}
+
+/// 纯安全目标自适应 Packed `[out_tiles][padded_in_dim][16]` 融合 `Linear + SiLU` 多批内核：
+/// `outputs[b] = SiLU(W * inputs[b] + bias)`（寄存器内直出 SiLU，零水平归约、全平台零溢出）。
+#[inline]
+pub fn linear_packed_batch_o16_silu<const B: usize>(
+    packed_w: &[f32],
+    bias: &[f32],
+    inputs: &[&[f32]; B],
+    outputs: &mut [&mut [f32]; B],
+    padded_in_dim: usize,
+    out_dim: usize,
+) {
+    linear_packed_batch_o16_impl::<B, true>(
+        packed_w,
+        bias,
+        inputs,
+        outputs,
+        padded_in_dim,
+        out_dim,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn linear_packed_batch_o16_preln_with_xt<const B: usize, const RESADD: bool>(
+    packed_w: &[f32],
+    bias: &[f32],
+    x_t: &[[f32; B]],
+    hidden: &mut [&mut [f32]; B],
+    gammas: &[&[f32]; B],
+    betas: &[&[f32]; B],
+    norm_out: &mut [&mut [f32]; B],
+    padded_in_dim: usize,
+    out_dim: usize,
+) {
+    let out_tiles = out_dim.div_ceil(16);
+    let tile_stride = padded_in_dim * 16;
+
+    let mut sums = [0.0f32; B];
+    let mut sum_sqs = [0.0f32; B];
+
+    #[cfg(target_feature = "avx512f")]
+    {
+        let mut sum_v = [f32x16::ZERO; B];
+        let mut sq_v = [f32x16::ZERO; B];
+        let mut t = 0usize;
+
+        if B <= 8 {
+            while t + 2 <= out_tiles {
+                let o0 = t * 16;
+                let o1 = (t + 1) * 16;
+                let b0 = load_bias_o16_avx512(bias, o0, out_dim);
+                let b1 = load_bias_o16_avx512(bias, o1, out_dim);
+                let mut a0 = [b0; B];
+                let mut a1 = [b1; B];
+                let w0_s = &packed_w[t * tile_stride..(t + 1) * tile_stride];
+                let w1_s = &packed_w[(t + 1) * tile_stride..(t + 2) * tile_stride];
+
+                for (w0c, (w1c, xk)) in w0_s
+                    .chunks_exact(16)
+                    .zip(w1_s.chunks_exact(16).zip(x_t[..padded_in_dim].iter()))
+                {
+                    let w0 = f32x16::from_array(w0c.try_into().unwrap());
+                    let w1 = f32x16::from_array(w1c.try_into().unwrap());
+                    for b in 0..B {
+                        let xv = f32x16::splat(xk[b]);
+                        a0[b] = w0.mul_add(xv, a0[b]);
+                        a1[b] = w1.mul_add(xv, a1[b]);
+                    }
+                }
+
+                let rem1 = out_dim - o1;
+                if rem1 >= 16 {
+                    for b in 0..B {
+                        let v0 = if RESADD {
+                            f32x16::from_array(hidden[b][o0..o0 + 16].try_into().unwrap()) + a0[b]
+                        } else {
+                            a0[b]
+                        };
+                        let v1 = if RESADD {
+                            f32x16::from_array(hidden[b][o1..o1 + 16].try_into().unwrap()) + a1[b]
+                        } else {
+                            a1[b]
+                        };
+                        hidden[b][o0..o0 + 16].copy_from_slice(&v0.to_array());
+                        hidden[b][o1..o1 + 16].copy_from_slice(&v1.to_array());
+                        sum_v[b] += v0 + v1;
+                        sq_v[b] = v0.mul_add(v0, sq_v[b]);
+                        sq_v[b] = v1.mul_add(v1, sq_v[b]);
+                    }
+                } else {
+                    for b in 0..B {
+                        let v0 = if RESADD {
+                            f32x16::from_array(hidden[b][o0..o0 + 16].try_into().unwrap()) + a0[b]
+                        } else {
+                            a0[b]
+                        };
+                        hidden[b][o0..o0 + 16].copy_from_slice(&v0.to_array());
+                        sum_v[b] += v0;
+                        sq_v[b] = v0.mul_add(v0, sq_v[b]);
+
+                        let arr1 = a1[b].to_array();
+                        for j in 0..rem1 {
+                            let val = if RESADD {
+                                hidden[b][o1 + j] + arr1[j]
+                            } else {
+                                arr1[j]
+                            };
+                            hidden[b][o1 + j] = val;
+                            sums[b] += val;
+                            sum_sqs[b] += val * val;
+                        }
+                    }
+                }
+                t += 2;
+            }
+        }
+
+        while t < out_tiles {
+            let o0 = t * 16;
+            let b0 = load_bias_o16_avx512(bias, o0, out_dim);
+            let mut a0 = [b0; B];
+            let w0_s = &packed_w[t * tile_stride..(t + 1) * tile_stride];
+
+            for (w0c, xk) in w0_s.chunks_exact(16).zip(x_t[..padded_in_dim].iter()) {
+                let w0 = f32x16::from_array(w0c.try_into().unwrap());
+                for b in 0..B {
+                    a0[b] = w0.mul_add(f32x16::splat(xk[b]), a0[b]);
+                }
+            }
+
+            let rem0 = out_dim - o0;
+            if rem0 >= 16 {
+                for b in 0..B {
+                    let v0 = if RESADD {
+                        f32x16::from_array(hidden[b][o0..o0 + 16].try_into().unwrap()) + a0[b]
+                    } else {
+                        a0[b]
+                    };
+                    hidden[b][o0..o0 + 16].copy_from_slice(&v0.to_array());
+                    sum_v[b] += v0;
+                    sq_v[b] = v0.mul_add(v0, sq_v[b]);
+                }
+            } else {
+                for b in 0..B {
+                    let arr0 = a0[b].to_array();
+                    for j in 0..rem0 {
+                        let val = if RESADD {
+                            hidden[b][o0 + j] + arr0[j]
+                        } else {
+                            arr0[j]
+                        };
+                        hidden[b][o0 + j] = val;
+                        sums[b] += val;
+                        sum_sqs[b] += val * val;
+                    }
+                }
+            }
+            t += 1;
+        }
+
+        for b in 0..B {
+            sums[b] += sum_v[b].reduce_add();
+            sum_sqs[b] += sq_v[b].reduce_add();
+        }
+    }
+
+    #[cfg(all(not(target_feature = "avx512f"), target_feature = "avx2"))]
+    {
+        let mut sum_v = [f32x8::ZERO; B];
+        let mut sq_v = [f32x8::ZERO; B];
+
+        for t in 0..out_tiles {
+            let w_s = &packed_w[t * tile_stride..(t + 1) * tile_stride];
+            let o_lo = t * 16;
+            let o_hi = o_lo + 8;
+
+            if B <= 4 {
+                let b_lo = load_bias_o8_avx2(bias, o_lo, out_dim);
+                let b_hi = load_bias_o8_avx2(bias, o_hi, out_dim);
+                let mut a_lo = [b_lo; B];
+                let mut a_hi = [b_hi; B];
+
+                for (wc, xk) in w_s.chunks_exact(16).zip(x_t[..padded_in_dim].iter()) {
+                    let w_lo = f32x8::from_array(wc[0..8].try_into().unwrap());
+                    let w_hi = f32x8::from_array(wc[8..16].try_into().unwrap());
+                    for b in 0..B {
+                        let xv = f32x8::splat(xk[b]);
+                        a_lo[b] = w_lo.mul_add(xv, a_lo[b]);
+                        a_hi[b] = w_hi.mul_add(xv, a_hi[b]);
+                    }
+                }
+
+                let rem_lo = out_dim.saturating_sub(o_lo).min(8);
+                let rem_hi = out_dim.saturating_sub(o_hi).min(8);
+                for b in 0..B {
+                    if rem_lo == 8 {
+                        let v_lo = if RESADD {
+                            f32x8::from_array(hidden[b][o_lo..o_lo + 8].try_into().unwrap())
+                                + a_lo[b]
+                        } else {
+                            a_lo[b]
+                        };
+                        hidden[b][o_lo..o_lo + 8].copy_from_slice(&v_lo.to_array());
+                        sum_v[b] += v_lo;
+                        sq_v[b] = v_lo.mul_add(v_lo, sq_v[b]);
+                    } else {
+                        let arr = a_lo[b].to_array();
+                        for j in 0..rem_lo {
+                            let val = if RESADD {
+                                hidden[b][o_lo + j] + arr[j]
+                            } else {
+                                arr[j]
+                            };
+                            hidden[b][o_lo + j] = val;
+                            sums[b] += val;
+                            sum_sqs[b] += val * val;
+                        }
+                    }
+
+                    if rem_hi == 8 {
+                        let v_hi = if RESADD {
+                            f32x8::from_array(hidden[b][o_hi..o_hi + 8].try_into().unwrap())
+                                + a_hi[b]
+                        } else {
+                            a_hi[b]
+                        };
+                        hidden[b][o_hi..o_hi + 8].copy_from_slice(&v_hi.to_array());
+                        sum_v[b] += v_hi;
+                        sq_v[b] = v_hi.mul_add(v_hi, sq_v[b]);
+                    } else if rem_hi > 0 {
+                        let arr = a_hi[b].to_array();
+                        for j in 0..rem_hi {
+                            let val = if RESADD {
+                                hidden[b][o_hi + j] + arr[j]
+                            } else {
+                                arr[j]
+                            };
+                            hidden[b][o_hi + j] = val;
+                            sums[b] += val;
+                            sum_sqs[b] += val * val;
+                        }
+                    }
+                }
+            } else {
+                for half in 0..2usize {
+                    let o_base = o_lo + half * 8;
+                    if o_base >= out_dim {
+                        break;
+                    }
+                    let rem = (out_dim - o_base).min(8);
+                    let lane_off = half * 8;
+                    let b_vec = load_bias_o8_avx2(bias, o_base, out_dim);
+                    let mut b0 = 0usize;
+                    while b0 < B {
+                        let chunk = (B - b0).min(8);
+                        let mut acc = [b_vec; 8];
+                        for (wc, xk) in w_s.chunks_exact(16).zip(x_t[..padded_in_dim].iter()) {
+                            let wv =
+                                f32x8::from_array(wc[lane_off..lane_off + 8].try_into().unwrap());
+                            for j in 0..chunk {
+                                acc[j] = wv.mul_add(f32x8::splat(xk[b0 + j]), acc[j]);
+                            }
+                        }
+                        if rem == 8 {
+                            for (j, &acc_j) in acc.iter().enumerate().take(chunk) {
+                                let bi = b0 + j;
+                                let v = if RESADD {
+                                    f32x8::from_array(
+                                        hidden[bi][o_base..o_base + 8].try_into().unwrap(),
+                                    ) + acc_j
+                                } else {
+                                    acc_j
+                                };
+                                hidden[bi][o_base..o_base + 8].copy_from_slice(&v.to_array());
+                                sum_v[bi] += v;
+                                sq_v[bi] = v.mul_add(v, sq_v[bi]);
+                            }
+                        } else {
+                            for (j, &acc_j) in acc.iter().enumerate().take(chunk) {
+                                let bi = b0 + j;
+                                let arr = acc_j.to_array();
+                                for l in 0..rem {
+                                    let val = if RESADD {
+                                        hidden[bi][o_base + l] + arr[l]
+                                    } else {
+                                        arr[l]
+                                    };
+                                    hidden[bi][o_base + l] = val;
+                                    sums[bi] += val;
+                                    sum_sqs[bi] += val * val;
+                                }
+                            }
+                        }
+                        b0 += chunk;
+                    }
+                }
+            }
+        }
+
+        for b in 0..B {
+            sums[b] += sum_v[b].reduce_add();
+            sum_sqs[b] += sq_v[b].reduce_add();
+        }
+    }
+
+    #[cfg(not(any(target_feature = "avx512f", target_feature = "avx2")))]
+    {
+        let mut sum_v = [f32x4::ZERO; B];
+        let mut sq_v = [f32x4::ZERO; B];
+
+        for t in 0..out_tiles {
+            let w_s = &packed_w[t * tile_stride..(t + 1) * tile_stride];
+            let o_tile = t * 16;
+
+            for q in 0..4usize {
+                let o_base = o_tile + q * 4;
+                if o_base >= out_dim {
+                    break;
+                }
+                let rem = (out_dim - o_base).min(4);
+                let lane_off = q * 4;
+                let b_vec = load_bias_o4_fallback(bias, o_base, out_dim);
+                let mut b0 = 0usize;
+                while b0 < B {
+                    let chunk = (B - b0).min(8);
+                    let mut acc = [b_vec; 8];
+                    for (wc, xk) in w_s.chunks_exact(16).zip(x_t[..padded_in_dim].iter()) {
+                        let wv = f32x4::from_array(wc[lane_off..lane_off + 4].try_into().unwrap());
+                        for j in 0..chunk {
+                            acc[j] = wv.mul_add(f32x4::splat(xk[b0 + j]), acc[j]);
+                        }
+                    }
+                    if rem == 4 {
+                        for (j, &acc_j) in acc.iter().enumerate().take(chunk) {
+                            let bi = b0 + j;
+                            let v = if RESADD {
+                                f32x4::from_array(
+                                    hidden[bi][o_base..o_base + 4].try_into().unwrap(),
+                                ) + acc_j
+                            } else {
+                                acc_j
+                            };
+                            hidden[bi][o_base..o_base + 4].copy_from_slice(&v.to_array());
+                            sum_v[bi] += v;
+                            sq_v[bi] = v.mul_add(v, sq_v[bi]);
+                        }
+                    } else {
+                        for (j, &acc_j) in acc.iter().enumerate().take(chunk) {
+                            let bi = b0 + j;
+                            let arr = acc_j.to_array();
+                            for l in 0..rem {
+                                let val = if RESADD {
+                                    hidden[bi][o_base + l] + arr[l]
+                                } else {
+                                    arr[l]
+                                };
+                                hidden[bi][o_base + l] = val;
+                                sums[bi] += val;
+                                sum_sqs[bi] += val * val;
+                            }
+                        }
+                    }
+                    b0 += chunk;
+                }
+            }
+        }
+
+        for b in 0..B {
+            sums[b] += sum_v[b].reduce_add();
+            sum_sqs[b] += sq_v[b].reduce_add();
+        }
+    }
+
+    let inv_n = 1.0 / out_dim as f32;
+    for b in 0..B {
+        let mean = sums[b] * inv_n;
+        let var = (sum_sqs[b] * inv_n - mean * mean).max(0.0);
+        let inv_std = (var + LAYER_NORM_EPS).sqrt().recip();
+        apply_layer_norm_from_stats(hidden[b], gammas[b], betas[b], norm_out[b], mean, inv_std);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn linear_packed_batch_o16_preln_impl<const B: usize, const RESADD: bool>(
+    packed_w: &[f32],
+    bias: &[f32],
+    inputs: &[&[f32]; B],
+    hidden: &mut [&mut [f32]; B],
+    gammas: &[&[f32]; B],
+    betas: &[&[f32]; B],
+    norm_out: &mut [&mut [f32]; B],
+    padded_in_dim: usize,
+    out_dim: usize,
+) {
+    debug_assert_eq!(packed_w.len(), out_dim.div_ceil(16) * padded_in_dim * 16);
+    debug_assert!(bias.len() >= out_dim);
+    for b in 0..B {
+        debug_assert!(inputs[b].len() <= padded_in_dim);
+        debug_assert_eq!(hidden[b].len(), out_dim);
+        debug_assert_eq!(gammas[b].len(), out_dim);
+        debug_assert_eq!(betas[b].len(), out_dim);
+        debug_assert_eq!(norm_out[b].len(), out_dim);
+    }
+
+    if padded_in_dim <= PACKED_MAX_STACK_IN_DIM {
+        let mut x_t = [[0.0f32; B]; PACKED_MAX_STACK_IN_DIM];
+        for b in 0..B {
+            let src = inputs[b];
+            for (xk, &val) in x_t[..src.len()].iter_mut().zip(src.iter()) {
+                xk[b] = val;
+            }
+        }
+        linear_packed_batch_o16_preln_with_xt::<B, RESADD>(
+            packed_w,
+            bias,
+            &x_t[..padded_in_dim],
+            hidden,
+            gammas,
+            betas,
+            norm_out,
+            padded_in_dim,
+            out_dim,
+        );
+    } else {
+        let mut x_t = vec![[0.0f32; B]; padded_in_dim];
+        for b in 0..B {
+            let src = inputs[b];
+            for (xk, &val) in x_t[..src.len()].iter_mut().zip(src.iter()) {
+                xk[b] = val;
+            }
+        }
+        linear_packed_batch_o16_preln_with_xt::<B, RESADD>(
+            packed_w,
+            bias,
+            &x_t,
+            hidden,
+            gammas,
+            betas,
+            norm_out,
+            padded_in_dim,
+            out_dim,
+        );
+    }
+}
+
+/// 纯安全目标自适应 Packed 融合 `Stem + Per-Sample Pre-LN` 多批内核：
+/// 支持每路样本独立的 Root-Folded FiLM `(gammas[b], betas[b])`。
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn linear_packed_batch_o16_preln<const B: usize>(
+    packed_w: &[f32],
+    bias: &[f32],
+    inputs: &[&[f32]; B],
+    hidden_out: &mut [&mut [f32]; B],
+    gammas: &[&[f32]; B],
+    betas: &[&[f32]; B],
+    norm_out: &mut [&mut [f32]; B],
+    padded_in_dim: usize,
+    out_dim: usize,
+) {
+    linear_packed_batch_o16_preln_impl::<B, false>(
+        packed_w,
+        bias,
+        inputs,
+        hidden_out,
+        gammas,
+        betas,
+        norm_out,
+        padded_in_dim,
+        out_dim,
+    );
+}
+
+/// 纯安全目标自适应 Packed 融合 `Linear + Residual Add + Per-Sample Next Pre-LN` 多批内核：
+/// 原地更新 `residual[b] += W * inputs[b] + bias`，同时 1-pass 输出下一块（或 Head）的
+/// 独立 FiLM 归一化激活 `norm_out[b]`。
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn linear_packed_batch_o16_resadd_preln<const B: usize>(
+    packed_w: &[f32],
+    bias: &[f32],
+    inputs: &[&[f32]; B],
+    residual: &mut [&mut [f32]; B],
+    next_gammas: &[&[f32]; B],
+    next_betas: &[&[f32]; B],
+    norm_out: &mut [&mut [f32]; B],
+    padded_in_dim: usize,
+    out_dim: usize,
+) {
+    linear_packed_batch_o16_preln_impl::<B, true>(
+        packed_w,
+        bias,
+        inputs,
+        residual,
+        next_gammas,
+        next_betas,
+        norm_out,
+        padded_in_dim,
+        out_dim,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

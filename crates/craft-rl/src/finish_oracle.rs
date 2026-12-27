@@ -18,9 +18,13 @@ use craft_sim::{
     ExpertSim, ExpertState,
 };
 
-/// Bounded cache capacity (power of two). `8192 * 16 bytes = 128 KiB` (zero cache-line splits, 4 entries/line).
+/// Bounded default production cache capacity (power of two).
+/// `8192 * 16 bytes = 128 KiB` (zero cache-line splits, 4 entries/line).
 pub const FINISH_CACHE_SLOTS: usize = 8192;
-const FINISH_CACHE_MASK: usize = FINISH_CACHE_SLOTS - 1;
+/// Training dominance cache capacity (power of two): `16384 * 16 bytes = 256 KiB`.
+pub const TRAINING_FINISH_CACHE_SLOTS: usize = 16384;
+/// Training exact `safe_action_mask` cache capacity (power of two): `4096` slots.
+pub const TRAINING_MASK_CACHE_SLOTS: usize = 4096;
 const FINISH_CACHE_GEN_MASK: u16 = 0x0FFF; // 12-bit generation (1..=4095) folded into key[52..64]
 const FINISH_CACHE_GEN_SHIFT: u32 = 52;
 #[cfg(test)]
@@ -114,13 +118,18 @@ struct SpecQuickKey {
 impl SpecQuickKey {
     #[inline(always)]
     fn from_spec(spec: &ExpertRecipeSpec) -> Self {
+        let trained_eye_allowed = !spec.is_expert
+            && spec.recipe_job_level > 0
+            && spec.job_level >= spec.recipe_job_level.saturating_add(10);
         Self {
             bp: spec.base_progress,
             max_progress: spec.max_progress,
             max_durability: spec.max_durability,
             max_cp: spec.max_cp,
             job_level: spec.job_level,
-            flags: u8::from(spec.manipulation_unlocked) | (u8::from(spec.specialist) << 1),
+            flags: u8::from(spec.manipulation_unlocked)
+                | (u8::from(spec.specialist) << 1)
+                | (u8::from(trained_eye_allowed) << 2),
         }
     }
 }
@@ -218,10 +227,13 @@ impl SpecProgressParams {
             max_raw_prog_per_dur = max_raw_prog_per_dur.max((p_prudent as f32 * ven_mult) / 5.0);
         }
 
+        // F1: Repeatable standard actions only — `p_rapid` and `p_intensive` already receive full
+        // `ven_mult` credit via `ssh_free_bonus` and `int_free_bonus` in Bound 3 (eliminating the
+        // 39% double-count inflation when `ssh == 0`).
         let mut max_extra_prog_per_cp = 0.0f32;
         if lv >= 15 {
-            let ven_target = max_std_pot_prog.max(p_rapid).max(p_intensive) as f32;
-            max_extra_prog_per_cp = max_extra_prog_per_cp.max((4.0 * 0.5 * ven_target) / 18.0);
+            max_extra_prog_per_cp =
+                max_extra_prog_per_cp.max((4.0 * 0.5 * max_std_pot_prog as f32) / 18.0);
         }
         if p_careful > p_basic {
             max_extra_prog_per_cp =
@@ -280,11 +292,25 @@ impl SpecProgressParams {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct SafeMaskCacheEntry {
+    key_lo: u64,
+    key_hi: u64,
+    mask_bits: u64,
+    has_guaranteed_safe: bool,
+}
+
 /// Independent MIT pure-progress deterministic completion oracle.
 ///
-/// Memory footprint: 128 KiB bounded cache (`8192 × 16 B`, zero cache-line splits), zero cold-start precomputation.
+/// Memory footprint:
+/// - Production default (`new()`): 128 KiB bounded dominance cache (`8192 × 16 B`, 0-byte `mask_cache`)
+/// - Training per-slot (`new_for_training()`): 256 KiB dominance cache (`16384 × 16 B`) +
+///   exact 4,096-slot `mask_cache`, eliminating cross-episode TLS cache thrashing.
 pub struct ProgressFinishOracle {
     cache: Vec<FinishCacheEntry>,
+    cache_mask: usize,
+    mask_cache: Vec<SafeMaskCacheEntry>,
+    mask_cache_mask: usize,
     generation: u16,
     cached_spec_key: Option<SpecQuickKey>,
     cached_params: SpecProgressParams,
@@ -297,14 +323,50 @@ impl Default for ProgressFinishOracle {
 }
 
 impl ProgressFinishOracle {
-    /// Creates a new oracle with an empty 8,192-slot dominance cache (128 KiB, 0 ms cold start).
+    /// Creates a new production oracle with an empty 8,192-slot dominance cache (128 KiB, 0 ms cold start).
     pub fn new() -> Self {
+        Self::with_cache_capacity(FINISH_CACHE_SLOTS, 0)
+    }
+
+    /// Creates an independent high-capacity oracle for training actor lockstep slots:
+    /// 16,384-slot dominance cache (`256 KiB`) + 4,096-slot exact `mask_cache`.
+    pub fn new_for_training() -> Self {
+        Self::with_cache_capacity(TRAINING_FINISH_CACHE_SLOTS, TRAINING_MASK_CACHE_SLOTS)
+    }
+
+    /// Creates an oracle with configurable power-of-two cache sizes (`mask_cache_slots == 0` disables `mask_cache`).
+    pub fn with_cache_capacity(cache_slots: usize, mask_cache_slots: usize) -> Self {
+        let dom_slots = cache_slots.max(64).next_power_of_two();
+        let m_slots = if mask_cache_slots == 0 {
+            0
+        } else {
+            mask_cache_slots.max(64).next_power_of_two()
+        };
         Self {
-            cache: vec![FinishCacheEntry::default(); FINISH_CACHE_SLOTS],
+            cache: vec![FinishCacheEntry::default(); dom_slots],
+            cache_mask: dom_slots - 1,
+            mask_cache: if m_slots == 0 {
+                Vec::new()
+            } else {
+                vec![SafeMaskCacheEntry::default(); m_slots]
+            },
+            mask_cache_mask: m_slots.saturating_sub(1),
             generation: 1,
             cached_spec_key: None,
             cached_params: SpecProgressParams::default(),
         }
+    }
+
+    /// Returns the number of dominance cache slots owned by this oracle instance.
+    #[inline]
+    pub fn cache_slots(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Returns the number of exact `safe_action_mask` cache slots owned by this oracle instance (`0` in production default).
+    #[inline]
+    pub fn mask_cache_slots(&self) -> usize {
+        self.mask_cache.len()
     }
 
     #[inline(always)]
@@ -321,9 +383,29 @@ impl ProgressFinishOracle {
             for e in &mut self.cache {
                 e.key = 0;
             }
+            for e in &mut self.mask_cache {
+                e.key_lo = 0;
+            }
             self.generation = 1;
         }
         params
+    }
+
+    /// Returns `true` iff every progress-relevant field of `state` fits losslessly into the 52-bit
+    /// packed key without clamping/aliasing (e.g. `steady_hand_charges <= 3`, `durability <= 127`).
+    #[inline(always)]
+    fn is_key_exact(state: &ExpertState) -> bool {
+        state.durability <= 127
+            && state.cp <= 1023
+            && state.buffs.veneration <= 7
+            && state.buffs.waste_not <= 15
+            && state.buffs.muscle_memory <= 7
+            && state.buffs.manipulation <= 15
+            && state.steady_hand_left <= 7
+            && state.steady_hand_charges <= 3
+            && state.buffs.final_appraisal <= 7
+            && !(state.buffs.trained_perfection_available && state.buffs.trained_perfection_active)
+            && !(state.buffs.heart_and_soul_available && state.buffs.heart_and_soul_active)
     }
 
     #[inline(always)]
@@ -372,10 +454,10 @@ impl ProgressFinishOracle {
         k52 | ((u64::from(generation) & u64::from(FINISH_CACHE_GEN_MASK)) << FINISH_CACHE_GEN_SHIFT)
     }
 
-    #[inline]
-    fn cache_slot(key: u64) -> usize {
+    #[inline(always)]
+    fn cache_slot(&self, key: u64) -> usize {
         let z = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        ((z ^ (z >> 32)) as usize) & FINISH_CACHE_MASK
+        ((z ^ (z >> 32)) as usize) & self.cache_mask
     }
 
     #[inline]
@@ -495,25 +577,61 @@ impl ProgressFinishOracle {
             0.0
         };
 
-        // Bound 1: Pure Step-Budget Bound
+        let eff_cp = f32::from(state.cp)
+            + (20 * good_or_hs_uses) as f32
+            + if step0_pliant { 56.0 } else { 0.0 };
+
+        // Bound 1 (F1 tightened): exact O(1) optimization over new Veneration casts `k_ven`,
+        // accounting for the 1 step spent casting Veneration (0 progress on cast turn) and CP affordability.
+        let v0 = u32::from(state.buffs.veneration);
+        let primed_ven = if step0_primed { 2u32 } else { 0u32 };
+        let max_affordable_ven = (eff_cp / 18.0).floor().max(0.0) as u32;
+        let eval_b1 = |k_ven: u32| -> f32 {
+            let t_prog = t.saturating_sub(k_ven);
+            let nr = ssh_uses.min(t_prog);
+            let ni = if p.p_intensive > p_std {
+                good_or_hs_uses.min(t_prog.saturating_sub(nr))
+            } else {
+                0
+            };
+            let ns = t_prog.saturating_sub(nr).saturating_sub(ni);
+            let base_sum = nr as f32 * p_rapid_eff as f32
+                + ni as f32 * p_int_eff as f32
+                + ns as f32 * p_std as f32;
+            let ven_cap = if k_ven == 0 {
+                v0.min(t_prog)
+            } else {
+                (v0 + 4 * k_ven + primed_ven).min(t_prog)
+            };
+            let vr = nr.min(ven_cap);
+            let vi = ni.min(ven_cap.saturating_sub(vr));
+            let vs = ns.min(ven_cap.saturating_sub(vr).saturating_sub(vi));
+            let ven_sum = 0.5
+                * (vr as f32 * p_rapid_eff as f32
+                    + vi as f32 * p_int_eff as f32
+                    + vs as f32 * p_std as f32);
+            base_sum + ven_sum
+        };
+        let mut b1_core = eval_b1(0);
+        if p.job_level >= 15 && max_affordable_ven >= 1 && t >= 2 {
+            b1_core = b1_core.max(eval_b1(1));
+            let k_full = t
+                .saturating_sub(v0 + primed_ven)
+                .div_ceil(5)
+                .min(max_affordable_ven)
+                .min(t);
+            if k_full > 1 {
+                b1_core = b1_core.max(eval_b1(k_full - 1)).max(eval_b1(k_full));
+            }
+        }
+        let b1 = b1_core + mm_bonus + malleable_bonus + t as f32;
+
         let n_rapid = ssh_uses.min(t);
         let n_int = if p.p_intensive > p_std {
             good_or_hs_uses.min(t.saturating_sub(n_rapid))
         } else {
             0
         };
-        let n_std = t.saturating_sub(n_rapid).saturating_sub(n_int);
-        let b1 = (n_rapid as f32 * p_rapid_eff as f32
-            + n_int as f32 * p_int_eff as f32
-            + n_std as f32 * p_std as f32)
-            * ven_mult
-            + mm_bonus
-            + malleable_bonus
-            + t as f32;
-
-        let eff_cp = f32::from(state.cp)
-            + (20 * good_or_hs_uses) as f32
-            + if step0_pliant { 56.0 } else { 0.0 };
 
         let manip_dur = (u32::from(state.buffs.manipulation).min(t) * 5) as f32;
         let wn_dur = (u32::from(state.buffs.waste_not).min(t) * p.wn_dur_per_turn) as f32;
@@ -781,6 +899,124 @@ impl ProgressFinishOracle {
         .find(|&act| ExpertSim::is_legal(state, spec, act))
     }
 
+    /// Secondary deterministic greedy witness heuristic (F4) targeting low-durability / low-CP
+    /// regimes where `WasteNot` / `WasteNot2` / `Manipulation` / `PrudentSynthesis` find genuine
+    /// deterministic completion paths without burning DFS budget.
+    ///
+    /// Strictly sound: executes real `ExpertSim::apply_step` under worst-case `Normal` future
+    /// conditions with 100%-success actions only.
+    fn greedy_deterministic_finish_smart(
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        params: &SpecProgressParams,
+        max_steps_rem: u8,
+    ) -> Option<u8> {
+        if state.is_completed(spec) {
+            return Some(0);
+        }
+        if state.durability == 0 || max_steps_rem == 0 {
+            return None;
+        }
+        let mut cur = *state;
+        let mut steps_used = 0u8;
+        let mut zero_step_guard = 0u8;
+
+        while steps_used < max_steps_rem && zero_step_guard < 4 {
+            let prog_rem = spec.max_progress.saturating_sub(cur.progress);
+            if prog_rem == 0 {
+                return Some(steps_used);
+            }
+            if cur.durability == 0 {
+                return None;
+            }
+            if cur.buffs.final_appraisal == 0 {
+                for act in [
+                    ExpertAction::BasicSynthesis,
+                    ExpertAction::RapidSynthesis,
+                    ExpertAction::IntensiveSynthesis,
+                    ExpertAction::CarefulSynthesis,
+                    ExpertAction::PrudentSynthesis,
+                    ExpertAction::Groundwork,
+                ] {
+                    if ExpertSim::is_legal(&cur, spec, act)
+                        && ExpertSim::success_rate(&cur, act) >= 100
+                        && ExpertSim::progress_gain(&cur, spec, act) >= prog_rem
+                    {
+                        return Some(steps_used + 1);
+                    }
+                }
+            }
+
+            let next_cond = if cur.condition == CraftCondition::GoodOmen {
+                CraftCondition::Good
+            } else {
+                CraftCondition::Normal
+            };
+            let chosen = Self::pick_smart_greedy_progress_action(&cur, spec, params, prog_rem)?;
+            let step_next_cond = if chosen.advances_step() {
+                next_cond
+            } else {
+                cur.condition
+            };
+            let out = ExpertSim::apply_step(&cur, spec, chosen, true, step_next_cond)?;
+            cur = out.next_state;
+            if chosen.advances_step() {
+                steps_used += 1;
+            } else {
+                zero_step_guard += 1;
+            }
+            if cur.is_completed(spec) {
+                return Some(steps_used);
+            }
+            if cur.is_broken(spec) {
+                return None;
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn pick_smart_greedy_progress_action(
+        cur: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        params: &SpecProgressParams,
+        prog_rem: u32,
+    ) -> Option<ExpertAction> {
+        if cur.buffs.veneration == 0
+            && prog_rem > params.p_careful.max(params.p_basic) * 2
+            && cur.durability > 5
+            && cur.cp >= 25
+            && ExpertSim::is_legal(cur, spec, ExpertAction::Veneration)
+        {
+            Some(ExpertAction::Veneration)
+        } else if cur.buffs.waste_not == 0
+            && cur.durability <= 20
+            && prog_rem > params.p_ground.max(params.p_careful) * 2
+            && ExpertSim::is_legal(cur, spec, ExpertAction::WasteNot2)
+        {
+            Some(ExpertAction::WasteNot2)
+        } else if cur.buffs.waste_not == 0
+            && cur.durability <= 20
+            && prog_rem > params.p_careful.max(params.p_basic) * 2
+            && ExpertSim::is_legal(cur, spec, ExpertAction::WasteNot)
+        {
+            Some(ExpertAction::WasteNot)
+        } else if cur.durability <= 15
+            && cur.buffs.manipulation == 0
+            && ExpertSim::is_legal(cur, spec, ExpertAction::Manipulation)
+        {
+            Some(ExpertAction::Manipulation)
+        } else if cur.durability <= 15
+            && cur.buffs.waste_not == 0
+            && ExpertSim::is_legal(cur, spec, ExpertAction::PrudentSynthesis)
+            && ExpertSim::durability_cost(cur, ExpertAction::PrudentSynthesis) < cur.durability
+        {
+            Some(ExpertAction::PrudentSynthesis)
+        } else {
+            Self::pick_greedy_progress_action(cur, spec, params, prog_rem)
+        }
+    }
+
     /// Returns `true` iff `state` can deterministically reach `progress >= spec.max_progress`
     /// within at most `max_steps_rem` step-advancing actions under worst-case `Normal` future
     /// conditions. Pass `UNLIMITED_FINISH_HORIZON` when no artificial step cap is active.
@@ -808,17 +1044,24 @@ impl ProgressFinishOracle {
         if state.durability == 0 || max_steps_rem == 0 {
             return false;
         }
-        let horizon = max_steps_rem.min(127);
+        // F3: Normalize unlimited/long horizons (>= 64) to UNLIMITED_FINISH_HORIZON so DFS depths
+        // share cache entries instead of missing on decrementing 119/118/117/... keys.
+        let actual_steps = max_steps_rem.min(127);
+        let horizon = if actual_steps >= 64 {
+            UNLIMITED_FINISH_HORIZON
+        } else {
+            actual_steps
+        };
         let prog_rem = spec.max_progress.saturating_sub(state.progress);
 
         // 1. Cache-First dominance probe (~5 ns on hit, before upper-bound / greedy / DFS).
         let cacheable = matches!(
             state.condition,
             CraftCondition::Normal | CraftCondition::Good
-        );
+        ) && Self::is_key_exact(state);
         let (key, slot) = if cacheable {
             let k = Self::pack_progress_key(state, horizon, self.generation);
-            let s = Self::cache_slot(k);
+            let s = self.cache_slot(k);
             let entry = self.cache[s];
             if entry.key == k {
                 if prog_rem >= entry.proven_min_fail_rem {
@@ -833,7 +1076,7 @@ impl ProgressFinishOracle {
             (0, 0)
         };
 
-        // 2. O(1) Lagrangian upper-bound rejection.
+        // 2. O(1) tightened Lagrangian upper-bound rejection.
         let ub = Self::upper_bound_progress_with_params(state, params, horizon);
         if ub < prog_rem {
             if cacheable {
@@ -842,8 +1085,10 @@ impl ProgressFinishOracle {
             return false;
         }
 
-        // 3. O(1) high-margin greedy witness fast path (< 0.5 us), cached for future hits.
-        if Self::greedy_deterministic_finish_fast(state, spec, params, horizon).is_some() {
+        // 3. O(1) high-margin & low-dur/low-CP deterministic greedy witnesses, cached for future hits.
+        if Self::greedy_deterministic_finish_fast(state, spec, params, actual_steps).is_some()
+            || Self::greedy_deterministic_finish_smart(state, spec, params, actual_steps).is_some()
+        {
             if cacheable {
                 self.record_cache_ok_no_hint(slot, key, prog_rem);
             }
@@ -853,7 +1098,7 @@ impl ProgressFinishOracle {
         // 4. Bounded branch-and-bound + dominance cache (exact in tight boundary zone).
         let canonical = Self::strip_quality_state(state);
         let mut node_budget: u32 = 384;
-        self.dfs_can_finish(
+        let ok = self.dfs_can_finish(
             &canonical,
             spec,
             params,
@@ -861,7 +1106,13 @@ impl ProgressFinishOracle {
             horizon,
             &mut node_budget,
             None,
-        )
+        );
+        // F4: Memoize top-level full-budget (384-node) DFS failures so dead zones hit in ~5 ns
+        // instead of repeatedly burning 384 nodes (never introduces false positives).
+        if !ok && cacheable {
+            self.record_cache_fail(slot, key, prog_rem);
+        }
+        ok
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -939,10 +1190,10 @@ impl ProgressFinishOracle {
         let cacheable = matches!(
             state.condition,
             CraftCondition::Normal | CraftCondition::Good
-        );
+        ) && Self::is_key_exact(state);
         let (key, slot) = if cacheable {
             let k = Self::pack_progress_key(state, steps_rem, self.generation);
-            let s = Self::cache_slot(k);
+            let s = self.cache_slot(k);
             let entry = self.cache[s];
             if entry.key == k {
                 if prog_rem >= entry.proven_min_fail_rem {
@@ -1039,10 +1290,14 @@ impl ProgressFinishOracle {
                 continue;
             }
 
-            let next_steps = if act.advances_step() {
-                steps_rem.saturating_sub(1)
-            } else {
+            // F3: Preserve canonical UNLIMITED_FINISH_HORIZON across DFS depths when no explicit
+            // finite step cap is active so transpositions share dominance cache entries.
+            let next_steps = if !act.advances_step()
+                || (out_seq.is_none() && steps_rem >= UNLIMITED_FINISH_HORIZON)
+            {
                 steps_rem
+            } else {
+                steps_rem.saturating_sub(1)
             };
             let next_prog_rem = spec.max_progress.saturating_sub(ns.progress);
             let before_budget = *node_budget;
@@ -1182,7 +1437,8 @@ impl ProgressFinishOracle {
             }
         }
 
-        Self::build_greedy_finish_sequence(state, spec, &params, horizon)
+        Self::build_greedy_finish_sequence(state, spec, &params, horizon, false)
+            .or_else(|| Self::build_greedy_finish_sequence(state, spec, &params, horizon, true))
     }
 
     fn build_greedy_finish_sequence(
@@ -1190,6 +1446,7 @@ impl ProgressFinishOracle {
         spec: &ExpertRecipeSpec,
         params: &SpecProgressParams,
         max_steps_rem: u8,
+        use_smart: bool,
     ) -> Option<Vec<ExpertAction>> {
         let mut cur = *state;
         let mut steps_used = 0u8;
@@ -1227,8 +1484,17 @@ impl ProgressFinishOracle {
             } else {
                 CraftCondition::Normal
             };
-            let chosen = Self::pick_greedy_progress_action(&cur, spec, params, prog_rem)?;
-            let out = ExpertSim::apply_step(&cur, spec, chosen, true, next_cond)?;
+            let chosen = if use_smart {
+                Self::pick_smart_greedy_progress_action(&cur, spec, params, prog_rem)?
+            } else {
+                Self::pick_greedy_progress_action(&cur, spec, params, prog_rem)?
+            };
+            let step_next_cond = if chosen.advances_step() {
+                next_cond
+            } else {
+                cur.condition
+            };
+            let out = ExpertSim::apply_step(&cur, spec, chosen, true, step_next_cond)?;
             seq.push(chosen);
             cur = out.next_state;
             if chosen.advances_step() {
@@ -1246,8 +1512,12 @@ impl ProgressFinishOracle {
         None
     }
 
-    /// Zero-allocation stack variant of `safe_action_mask`, hoisting `SpecProgressParams` outside
-    /// the 38-action loop and avoiding all heap `Vec` allocations.
+    /// Zero-allocation stack variant of `safe_action_mask` with lossless F1–F7 acceleration:
+    /// - Optional exact `mask_cache` lookup (`new_for_training()` has 4,096 slots; production `new()` has 0 B)
+    /// - Intra-call exact progress-state deduplication
+    /// - Exact Pareto-dominance batch pruning across pure-cost 0-progress non-progress actions
+    ///   (preserving `HeartAndSoul`-consuming `PreciseTouch` soundness)
+    /// - Hoisted `SpecProgressParams` and zero heap allocations
     ///
     /// Returns `(actions_buf, len, mask, has_guaranteed_safe)`.
     pub fn safe_action_mask_stack(
@@ -1261,8 +1531,52 @@ impl ProgressFinishOracle {
         [bool; EXPERT_ACTION_COUNT],
         bool,
     ) {
-        let horizon = max_steps_rem.min(127);
+        let actual_steps = max_steps_rem.min(127);
+        let horizon = if actual_steps >= 64 {
+            UNLIMITED_FINISH_HORIZON
+        } else {
+            actual_steps
+        };
         let params = self.get_or_update_params(spec);
+
+        let use_mask_cache = !self.mask_cache.is_empty() && Self::is_key_exact(state);
+        let (m_slot, key_lo, key_hi) = if use_mask_cache {
+            let klo = Self::pack_progress_key(state, horizon, self.generation);
+            let extra_flags: u64 = (state.condition as u64)
+                | ((state.buffs.combo as u64) << 4)
+                | (u64::from(state.buffs.expedience) << 6)
+                | (u64::from(state.buffs.inner_quiet > 0) << 7)
+                | (u64::from(state.buffs.inner_quiet >= 10) << 8)
+                | (u64::from(state.buffs.quick_innovation_available) << 9)
+                | (u64::from(state.buffs.innovation == 0) << 10)
+                | (u64::from(state.buffs.careful_observation_charges > 0) << 11)
+                | (u64::from(state.material_miracle_charges > 0) << 12)
+                | (u64::from(state.material_miracle_left > 0) << 13);
+            let khi = u64::from(state.progress) | (extra_flags << 32);
+            let m_hash =
+                (klo ^ khi.wrapping_mul(0xBF58_476D_1CE4_E5B9)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let slot = ((m_hash ^ (m_hash >> 32)) as usize) & self.mask_cache_mask;
+            let ent = self.mask_cache[slot];
+            if ent.key_lo == klo && ent.key_hi == khi && ent.key_lo != 0 {
+                let mut chosen = [ExpertAction::MuscleMemory; EXPERT_ACTION_COUNT];
+                let mut chosen_len = 0usize;
+                let mut mask = [false; EXPERT_ACTION_COUNT];
+                let mut bits = ent.mask_bits;
+                while bits != 0 {
+                    let idx = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if idx < EXPERT_ACTION_COUNT {
+                        mask[idx] = true;
+                        chosen[chosen_len] = ExpertAction::ALL[idx];
+                        chosen_len += 1;
+                    }
+                }
+                return (chosen, chosen_len, mask, ent.has_guaranteed_safe);
+            }
+            (slot, klo, khi)
+        } else {
+            (0, 0, 0)
+        };
 
         let mut guaranteed = [ExpertAction::MuscleMemory; EXPERT_ACTION_COUNT];
         let mut guaranteed_len = 0usize;
@@ -1273,10 +1587,37 @@ impl ProgressFinishOracle {
         let mut all_legal = [ExpertAction::MuscleMemory; EXPERT_ACTION_COUNT];
         let mut all_len = 0usize;
 
+        // Intra-call dedup table for non-Pareto actions (guarded by is_key_exact)
+        let mut seen = [(0u64, 0u32, false); 32];
+        let mut seen_len = 0usize;
+
+        // F2: Defer pure-cost 0-progress non-progress actions for exact Pareto-dominance pruning.
+        #[derive(Clone, Copy)]
+        struct PureCostCand {
+            act: ExpertAction,
+            ns: ExpertState,
+            dur: u16,
+            cp: u16,
+            tp: bool,
+        }
+        let mut pure_cands = [PureCostCand {
+            act: ExpertAction::BasicTouch,
+            ns: *state,
+            dur: 0,
+            cp: 0,
+            tp: false,
+        }; 20];
+        let mut pure_len = 0usize;
+
         let worst_next_cond = if state.condition == CraftCondition::GoodOmen {
             CraftCondition::Good
         } else {
             CraftCondition::Normal
+        };
+        let steps_after_adv = if horizon >= UNLIMITED_FINISH_HORIZON {
+            horizon
+        } else {
+            horizon.saturating_sub(1)
         };
 
         for &act in ExpertAction::ALL {
@@ -1297,10 +1638,10 @@ impl ProgressFinishOracle {
             } else {
                 state.condition
             };
-            let steps_after = if act.advances_step() {
-                horizon.saturating_sub(1)
-            } else {
+            let steps_after = if !act.advances_step() || horizon >= UNLIMITED_FINISH_HORIZON {
                 horizon
+            } else {
+                horizon.saturating_sub(1)
             };
 
             let Some(ok_out) = ExpertSim::apply_step(state, spec, act, true, next_cond) else {
@@ -1313,8 +1654,72 @@ impl ProgressFinishOracle {
             non_instant_break[non_break_len] = act;
             non_break_len += 1;
 
-            let ok_finishable = ok_ns.is_completed(spec)
-                || self.can_finish_with_params(&ok_ns, spec, &params, steps_after);
+            // Only group actions that leave every progress-relevant state field identical
+            // except `(durability, cp, trained_perfection_active)`. Note that `PreciseTouch`
+            // consumes `heart_and_soul_active` when condition is not Good/Excellent, so exclude
+            // it from the Pareto group whenever it alters `heart_and_soul_active`.
+            let is_pure_cost_non_prog = matches!(
+                act,
+                ExpertAction::Reflect
+                    | ExpertAction::BasicTouch
+                    | ExpertAction::StandardTouch
+                    | ExpertAction::AdvancedTouch
+                    | ExpertAction::PrudentTouch
+                    | ExpertAction::PreparatoryTouch
+                    | ExpertAction::HastyTouch
+                    | ExpertAction::DaringTouch
+                    | ExpertAction::PreciseTouch
+                    | ExpertAction::RefinedTouch
+                    | ExpertAction::ByregotsBlessing
+                    | ExpertAction::TrainedFinesse
+                    | ExpertAction::TrainedEye
+                    | ExpertAction::Innovation
+                    | ExpertAction::GreatStrides
+                    | ExpertAction::Observe
+            ) && ok_ns.buffs.heart_and_soul_active
+                == state.buffs.heart_and_soul_active;
+
+            if is_pure_cost_non_prog && !ok_ns.is_completed(spec) {
+                if pure_len < pure_cands.len() {
+                    pure_cands[pure_len] = PureCostCand {
+                        act,
+                        ns: ok_ns,
+                        dur: ok_ns.durability,
+                        cp: ok_ns.cp,
+                        tp: ok_ns.buffs.trained_perfection_active,
+                    };
+                    pure_len += 1;
+                }
+                continue;
+            }
+
+            let ok_finishable = if ok_ns.is_completed(spec) {
+                true
+            } else if Self::is_key_exact(&ok_ns) {
+                let cond_tag = (ok_ns.condition as u64) << 56;
+                let pk = Self::pack_progress_key(&ok_ns, steps_after, 0) | cond_tag;
+                let prog = ok_ns.progress;
+                let mut cached = None;
+                for &(sk, sp, sv) in &seen[..seen_len] {
+                    if sk == pk && sp == prog {
+                        cached = Some(sv);
+                        break;
+                    }
+                }
+                match cached {
+                    Some(v) => v,
+                    None => {
+                        let v = self.can_finish_with_params(&ok_ns, spec, &params, steps_after);
+                        if seen_len < seen.len() {
+                            seen[seen_len] = (pk, prog, v);
+                            seen_len += 1;
+                        }
+                        v
+                    }
+                }
+            } else {
+                self.can_finish_with_params(&ok_ns, spec, &params, steps_after)
+            };
             if !ok_finishable {
                 continue;
             }
@@ -1325,13 +1730,31 @@ impl ProgressFinishOracle {
             } else {
                 let fail_ok = ExpertSim::apply_step(state, spec, act, false, next_cond)
                     .is_some_and(|fo| {
-                        !fo.next_state.is_broken(spec)
-                            && self.can_finish_with_params(
-                                &fo.next_state,
-                                spec,
-                                &params,
-                                steps_after,
-                            )
+                        let fns = fo.next_state;
+                        if fns.is_broken(spec) {
+                            return false;
+                        }
+                        if fns.is_completed(spec) {
+                            return true;
+                        }
+                        if Self::is_key_exact(&fns) {
+                            let cond_tag = (fns.condition as u64) << 56;
+                            let pk = Self::pack_progress_key(&fns, steps_after, 0) | cond_tag;
+                            let prog = fns.progress;
+                            for &(sk, sp, sv) in &seen[..seen_len] {
+                                if sk == pk && sp == prog {
+                                    return sv;
+                                }
+                            }
+                            let v = self.can_finish_with_params(&fns, spec, &params, steps_after);
+                            if seen_len < seen.len() {
+                                seen[seen_len] = (pk, prog, v);
+                                seen_len += 1;
+                            }
+                            v
+                        } else {
+                            self.can_finish_with_params(&fns, spec, &params, steps_after)
+                        }
                     });
                 if fail_ok {
                     guaranteed[guaranteed_len] = act;
@@ -1339,6 +1762,99 @@ impl ProgressFinishOracle {
                 } else {
                     success_finishable[success_len] = (rate, act);
                     success_len += 1;
+                }
+            }
+        }
+
+        // F2: Exact Pareto-dominance evaluation of pure-cost 0-progress non-progress actions.
+        // Every candidate in `pure_cands` shares identical (progress, ven, wn, mm, manip, fa, ssh,
+        // hs, cond, step>=2, steps_after_adv), differing ONLY in `(dur, cp, tp_active)`.
+        // For HastyTouch / DaringTouch, fail_ns has identical progress state to ok_ns, so
+        // `ok_finishable` <=> `guaranteed`.
+        if pure_len > 0 {
+            let mut max_d = 0u16;
+            let mut max_c = 0u16;
+            let mut max_tp = false;
+            let mut min_d = u16::MAX;
+            let mut min_c = u16::MAX;
+            let mut min_tp = true;
+            for c in &pure_cands[..pure_len] {
+                max_d = max_d.max(c.dur);
+                max_c = max_c.max(c.cp);
+                max_tp |= c.tp;
+                min_d = min_d.min(c.dur);
+                min_c = min_c.min(c.cp);
+                min_tp &= c.tp;
+            }
+
+            // 1. Test synthetic upper envelope `(max_d, max_c, max_tp)` first.
+            let mut env_max = pure_cands[0].ns;
+            env_max.durability = max_d;
+            env_max.cp = max_c;
+            env_max.buffs.trained_perfection_active = max_tp;
+            if self.can_finish_with_params(&env_max, spec, &params, steps_after_adv) {
+                // 2. Test synthetic lower envelope `(min_d, min_c, min_tp)`.
+                let mut env_min = pure_cands[0].ns;
+                env_min.durability = min_d;
+                env_min.cp = min_c;
+                env_min.buffs.trained_perfection_active = min_tp;
+                let all_ok = (min_d == max_d && min_c == max_c && min_tp == max_tp)
+                    || self.can_finish_with_params(&env_min, spec, &params, steps_after_adv);
+                if all_ok {
+                    for c in &pure_cands[..pure_len] {
+                        guaranteed[guaranteed_len] = c.act;
+                        guaranteed_len += 1;
+                    }
+                } else {
+                    // 3. Mixed boundary zone: evaluate with exact Pareto frontier memoization.
+                    let mut p_true = [(0u16, 0u16, false); 20];
+                    let mut p_true_len = 0usize;
+                    let mut p_false = [(0u16, 0u16, false); 20];
+                    p_false[0] = (min_d, min_c, min_tp);
+                    let mut p_false_len = 1usize;
+
+                    for c in &pure_cands[..pure_len] {
+                        let mut decided = None;
+                        for &(td, tc, ttp) in &p_true[..p_true_len] {
+                            if c.dur >= td && c.cp >= tc && (!ttp || c.tp) {
+                                decided = Some(true);
+                                break;
+                            }
+                        }
+                        if decided.is_none() {
+                            for &(fd, fc, ftp) in &p_false[..p_false_len] {
+                                if fd >= c.dur && fc >= c.cp && (!c.tp || ftp) {
+                                    decided = Some(false);
+                                    break;
+                                }
+                            }
+                        }
+                        let ok = match decided {
+                            Some(v) => v,
+                            None => {
+                                let v = self.can_finish_with_params(
+                                    &c.ns,
+                                    spec,
+                                    &params,
+                                    steps_after_adv,
+                                );
+                                if v {
+                                    if p_true_len < p_true.len() {
+                                        p_true[p_true_len] = (c.dur, c.cp, c.tp);
+                                        p_true_len += 1;
+                                    }
+                                } else if p_false_len < p_false.len() {
+                                    p_false[p_false_len] = (c.dur, c.cp, c.tp);
+                                    p_false_len += 1;
+                                }
+                                v
+                            }
+                        };
+                        if ok {
+                            guaranteed[guaranteed_len] = c.act;
+                            guaranteed_len += 1;
+                        }
+                    }
                 }
             }
         }
@@ -1371,10 +1887,34 @@ impl ProgressFinishOracle {
         };
 
         let mut mask = [false; EXPERT_ACTION_COUNT];
+        let mut mask_bits = 0u64;
         for &act in &chosen[..chosen_len] {
-            mask[act.bit_index() as usize] = true;
+            let bi = act.bit_index() as usize;
+            mask[bi] = true;
+            mask_bits |= 1u64 << bi;
         }
-        (chosen, chosen_len, mask, has_guaranteed_safe)
+
+        if use_mask_cache {
+            self.mask_cache[m_slot] = SafeMaskCacheEntry {
+                key_lo,
+                key_hi,
+                mask_bits,
+                has_guaranteed_safe,
+            };
+        }
+
+        // Preserve canonical ExpertAction::ALL order in `chosen` (matching mask_cache hits)
+        let mut ordered_len = 0usize;
+        let mut bits = mask_bits;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if idx < EXPERT_ACTION_COUNT {
+                chosen[ordered_len] = ExpertAction::ALL[idx];
+                ordered_len += 1;
+            }
+        }
+        (chosen, ordered_len, mask, has_guaranteed_safe)
     }
 
     /// Computes the deterministic-completion safety action mask at `state` within `max_steps_rem`.

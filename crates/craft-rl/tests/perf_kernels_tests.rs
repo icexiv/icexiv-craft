@@ -569,24 +569,20 @@ fn model_v1_packed_multiroot_b4_b8_silu_and_swiglu_expanded_u_raw_equivalence() 
             head_act,
             u_range,
         );
-        // Production desktop RSS invariant: newly loaded model has 0 packed weight bytes!
+        // Weights are natively stored in single-copy o16 packed layout (zero duplicate RSS).
         assert!(
-            !model.has_packed_weights(),
-            "{name}: freshly loaded model must not allocate packed weights"
+            model.has_packed_weights(),
+            "{name}: model stores native single-copy packed o16 weights"
         );
 
         let root_ctxs = make_diverse_root_contexts(&model, 16);
 
-        // Single-sample infer & infer_single_fast_search must NOT trigger packed weight allocation!
+        // Single-sample infer & infer_single_fast_search use the same native single-copy weights.
         let ref0 = model.infer(&root_ctxs[0], &feats[0], &masks[0]);
         let single0 = model.infer_single_fast_search(&root_ctxs[0], &feats[0], masks_u64[0]);
-        assert!(
-            !model.has_packed_weights(),
-            "{name}: B=1 infer / infer_single_fast_search must keep packed weights unallocated"
-        );
         assert_fast_search_matches_infer(&single0, &ref0, &masks[0], &format!("{name}/single0"));
 
-        // Explicit prepare_packed_weights materializes the shared packed weights once.
+        // prepare_packed_weights is an idempotent no-op.
         model.prepare_packed_weights();
         assert!(model.has_packed_weights());
 

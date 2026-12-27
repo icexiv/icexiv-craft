@@ -829,6 +829,7 @@ name = "craft-rl"
 version = "0.1.0"
 dependencies = [
  "craft-sim",
+ "pulp",
  "serde",
  "serde_json",
  "sha2",

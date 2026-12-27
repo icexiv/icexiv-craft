@@ -2211,3 +2211,1002 @@ fn icxv_simd_fused_infer_and_batch4_match_scalar_reference_within_1e4() {
         }
     }
 }
+
+fn build_scalar_head_checkpoint(
+    seed: u64,
+    dtype: WeightDtype,
+    hidden_dim: u16,
+    num_blocks: u16,
+    with_film: bool,
+) -> IcxvCheckpoint {
+    let mut rng = SplitMix64(seed);
+    let feature_dim: u16 = ICXV_FEATURE_DIM_V1 as u16;
+    let action_table = canonical_action_table_v1();
+    let num_actions = action_table.len() as u16;
+    let head_spec = HeadSpec {
+        entries: vec![
+            HeadSpecEntry {
+                head_kind: HeadKind::URaw,
+                offset: 0,
+                dim: 1,
+                transform: HeadTransform::Sigmoid,
+                flags: 0,
+                range_min: 0.0,
+                range_max: 1.0,
+            },
+            HeadSpecEntry {
+                head_kind: HeadKind::ESteps,
+                offset: 1,
+                dim: 1,
+                transform: HeadTransform::Sigmoid,
+                flags: 0,
+                range_min: 0.0,
+                range_max: 160.0,
+            },
+            HeadSpecEntry {
+                head_kind: HeadKind::PComp,
+                offset: 2,
+                dim: 1,
+                transform: HeadTransform::Sigmoid,
+                flags: 0,
+                range_min: 0.0,
+                range_max: 1.0,
+            },
+            HeadSpecEntry {
+                head_kind: HeadKind::PFull,
+                offset: 3,
+                dim: 1,
+                transform: HeadTransform::Sigmoid,
+                flags: 0,
+                range_min: 0.0,
+                range_max: 1.0,
+            },
+            HeadSpecEntry {
+                head_kind: HeadKind::EQualityRatio,
+                offset: 4,
+                dim: 1,
+                transform: HeadTransform::Sigmoid,
+                flags: 0,
+                range_min: 0.0,
+                range_max: 1.0,
+            },
+            HeadSpecEntry {
+                head_kind: HeadKind::PTier1,
+                offset: 5,
+                dim: 1,
+                transform: HeadTransform::Sigmoid,
+                flags: 0,
+                range_min: 0.0,
+                range_max: 1.0,
+            },
+            HeadSpecEntry {
+                head_kind: HeadKind::PTier2,
+                offset: 6,
+                dim: 1,
+                transform: HeadTransform::Sigmoid,
+                flags: 0,
+                range_min: 0.0,
+                range_max: 1.0,
+            },
+            HeadSpecEntry {
+                head_kind: HeadKind::PTier3,
+                offset: 7,
+                dim: 1,
+                transform: HeadTransform::Sigmoid,
+                flags: 0,
+                range_min: 0.0,
+                range_max: 1.0,
+            },
+        ],
+    };
+    let num_value_logits: u16 = 8;
+    let mut flags = ICXV_FLAG_HAS_HEAD_ACT;
+    if with_film {
+        flags |= ICXV_FLAG_HAS_FILM;
+    }
+    let film_spec = if with_film {
+        Some(canonical_film_spec_v1(num_blocks))
+    } else {
+        None
+    };
+
+    let h = usize::from(hidden_dim);
+    let d = usize::from(feature_dim);
+    let b = usize::from(num_blocks);
+    let stem = rand_linear(&mut rng, h, d, 0.12);
+    let film = film_spec.as_ref().map(|fs| {
+        let n_film = fs.num_applied_layers(b).unwrap();
+        let f_hid = usize::from(fs.film_hidden);
+        let c = usize::from(fs.cond_dim);
+        FilmParams {
+            fc1: rand_linear(&mut rng, f_hid, c, 0.25),
+            fc2: rand_linear(&mut rng, n_film * 2 * h, f_hid, 0.20),
+        }
+    });
+    let blocks = (0..b)
+        .map(|_| BlockParams::PreLnSilu {
+            ln: rand_ln(&mut rng, h),
+            fc1: rand_linear(&mut rng, h, h, 0.10),
+            fc2: rand_linear(&mut rng, h, h, 0.10),
+        })
+        .collect();
+    let head_ln = rand_ln(&mut rng, h);
+    let policy = rand_linear(&mut rng, usize::from(num_actions), h, 0.15);
+    let value = rand_linear(&mut rng, usize::from(num_value_logits), h, 0.15);
+
+    IcxvCheckpoint {
+        header: IcxvHeader {
+            abi_version: ICXV_ABI_VERSION_V1,
+            header_size: ICXV_HEADER_SIZE as u16,
+            tlv_count: 0,
+            flags,
+            weight_dtype: dtype,
+            backbone_id: BackboneId::PreLnSilu,
+            reserved0: 0,
+            feature_dim,
+            hidden_dim,
+            ff_dim: hidden_dim,
+            num_blocks,
+            num_actions,
+            num_value_logits,
+            reserved1: 0,
+            feature_mask_lo: ICXV_DEFAULT_FEATURE_MASK_LO,
+            feature_mask_hi: ICXV_DEFAULT_FEATURE_MASK_HI,
+            tensor_offset: 0,
+            tensor_bytes: 0,
+        },
+        action_table,
+        feature_schema: canonical_feature_schema_v1(),
+        head_spec,
+        film_spec,
+        metadata_json: Some(r#"{"model":"scalar-head-v1"}"#.to_string()),
+        weights: IcxvWeights {
+            stem,
+            film,
+            blocks,
+            head_ln,
+            policy,
+            value,
+        },
+        fnv1a_64: 0,
+        sha256: [0u8; 32],
+    }
+}
+
+#[test]
+fn infer_for_search_matches_infer_and_skips_aux_heads_for_scalar_and_hl_gauss() {
+    let profile = CrafterProfile::default();
+    let spec = damaged_waterway_component_preset(&profile);
+    let mut state = ExpertState::initial(&spec);
+    state.step = 9;
+    state.durability = 35;
+    state.progress = 3800;
+    state.quality = 14200;
+    state.cp = 310;
+    state.buffs.inner_quiet = 5;
+    state.buffs.innovation = 2;
+    state.condition = CraftCondition::Good;
+
+    let weights = UtilityWeights::multi_tier(0.2, 0.3, 0.5);
+    let feat_ctx =
+        StaticFeatureContextV1::new(&spec, spec.effective_quality_tiers(), weights, 0.4, true);
+    let feats = feat_ctx
+        .encode(CraftStateExtView::from_state_and_spec(&state, &spec).with_horizon(Some(22)));
+    let mask = legal_action_mask(&state, &spec);
+
+    let checkpoints = [
+        // Model A style: 192/3B scalar heads, no FiLM, FP16
+        build_scalar_head_checkpoint(1111, WeightDtype::Fp16, 192, 3, false),
+        // Scalar heads with FiLM, FP32
+        build_scalar_head_checkpoint(1112, WeightDtype::Fp32, 192, 3, true),
+        // HL-Gauss 38 value logits PreLnSilu with FiLM
+        build_synthetic_checkpoint(
+            1113,
+            WeightDtype::Fp16,
+            BackboneId::PreLnSilu,
+            192,
+            192,
+            4,
+            true,
+            None,
+            true,
+            canonical_action_table_v1(),
+        ),
+        // HL-Gauss 38 value logits PreLnSwiGlu with FiLM
+        build_synthetic_checkpoint(
+            1114,
+            WeightDtype::Fp32,
+            BackboneId::PreLnSwiGlu,
+            192,
+            128,
+            3,
+            true,
+            None,
+            true,
+            canonical_action_table_v1(),
+        ),
+    ];
+
+    for (idx, ckpt) in checkpoints.into_iter().enumerate() {
+        let bytes = ckpt.to_bytes().expect("serialize");
+        let model = IcxvModel::from_bytes(&bytes).expect("load");
+        let root_ctx = model.prepare_root_from_features(feat_ctx.root_template());
+        let out_full = model.infer(&root_ctx, &feats, &mask);
+        let out_search = model.infer_for_search(&root_ctx, &feats, &mask);
+
+        assert!(
+            out_full.q_ratio.is_some(),
+            "ckpt {idx}: full infer should populate q_ratio"
+        );
+        assert!(
+            out_full.p_tiers.is_some(),
+            "ckpt {idx}: full infer should populate p_tiers"
+        );
+        assert!(
+            out_search.q_ratio.is_none(),
+            "ckpt {idx}: infer_for_search must skip q_ratio"
+        );
+        assert!(
+            out_search.p_tiers.is_none(),
+            "ckpt {idx}: infer_for_search must skip p_tiers"
+        );
+
+        for (a, &is_legal) in mask.iter().enumerate() {
+            if is_legal {
+                let d = (out_full.policy_log_probs[a] - out_search.policy_log_probs[a]).abs();
+                assert!(d < 1e-5, "ckpt {idx} policy[{a}] diff={d}");
+            } else {
+                assert_eq!(out_search.policy_log_probs[a], f32::NEG_INFINITY);
+            }
+        }
+        assert!((out_full.u_mean - out_search.u_mean).abs() < 1e-5);
+        assert_eq!(out_full.u_std.is_some(), out_search.u_std.is_some());
+        if let (Some(sa), Some(sb)) = (out_full.u_std, out_search.u_std) {
+            assert!((sa - sb).abs() < 1e-5);
+        }
+        assert!((out_full.steps_mean - out_search.steps_mean).abs() < 1e-5);
+        assert!((out_full.p_comp - out_search.p_comp).abs() < 1e-5);
+        assert!((out_full.p_full - out_search.p_full).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn runtime_simd_cross_isa_parity_and_stem_root_fold_fallback() {
+    use craft_rl::simd_ops::{SimdIsa, detected_simd_isa};
+
+    let profile = CrafterProfile::default();
+    let spec = damaged_waterway_component_preset(&profile);
+    let mut state = ExpertState::initial(&spec);
+    state.step = 11;
+    state.durability = 30;
+    state.progress = 4200;
+    state.quality = 16000;
+    state.cp = 280;
+    state.buffs.inner_quiet = 7;
+    state.condition = CraftCondition::Pliant;
+
+    let feat_ctx = StaticFeatureContextV1::from_spec(&spec, 0.35, false);
+    let feats = feat_ctx.encode(CraftStateExtView::from_state_and_spec(&state, &spec));
+    let mask = legal_action_mask(&state, &spec);
+
+    // Perturbed features with modified static entries [17] & [21] to exercise the full-128 Stem fallback.
+    let mut perturbed_feats = feats;
+    perturbed_feats[17] += 0.25;
+    perturbed_feats[21] += 0.15;
+
+    let models = [
+        IcxvModel::from_checkpoint(build_scalar_head_checkpoint(
+            2221,
+            WeightDtype::Fp32,
+            192,
+            3,
+            false,
+        )),
+        IcxvModel::from_checkpoint(build_synthetic_checkpoint(
+            2222,
+            WeightDtype::Fp32,
+            BackboneId::PreLnSilu,
+            192,
+            192,
+            4,
+            true,
+            None,
+            true,
+            canonical_action_table_v1(),
+        )),
+        IcxvModel::from_checkpoint(build_synthetic_checkpoint(
+            2223,
+            WeightDtype::Fp32,
+            BackboneId::PreLnSwiGlu,
+            192,
+            128,
+            3,
+            true,
+            None,
+            true,
+            canonical_action_table_v1(),
+        )),
+    ];
+
+    let all_isas = [SimdIsa::Sse2, SimdIsa::Avx2, SimdIsa::Avx512, SimdIsa::Neon];
+    let auto_isa = detected_simd_isa();
+
+    for (m_idx, model) in models.iter().enumerate() {
+        let root_ctx = model.prepare_root_from_features(feat_ctx.root_template());
+        let mut supported = Vec::new();
+        for isa in all_isas {
+            if let Some(out) = model.infer_with_isa(isa, &root_ctx, &feats, &mask) {
+                let out_s = model
+                    .infer_for_search_with_isa(isa, &root_ctx, &feats, &mask)
+                    .expect("search isa must match infer isa availability");
+                supported.push((isa, out, out_s));
+            }
+        }
+        assert!(
+            supported.iter().any(|(isa, _, _)| *isa == auto_isa),
+            "detected ISA {auto_isa:?} must be supported"
+        );
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        assert!(
+            supported.iter().any(|(isa, _, _)| *isa == SimdIsa::Sse2),
+            "x86_64 must always support SimdIsa::Sse2"
+        );
+
+        let (base_isa, base_out, base_search) = &supported[0];
+        for (isa, out, out_s) in &supported[1..] {
+            for (tag, a, b) in [
+                ("infer", base_out, out),
+                ("infer_for_search", base_search, out_s),
+            ] {
+                for (i, &is_legal) in mask.iter().enumerate() {
+                    if is_legal {
+                        let d = (a.policy_log_probs[i] - b.policy_log_probs[i]).abs();
+                        assert!(
+                            d < 1e-5,
+                            "model {m_idx} {tag} {base_isa:?} vs {isa:?} policy[{i}] diff={d}"
+                        );
+                    } else {
+                        assert_eq!(b.policy_log_probs[i], f32::NEG_INFINITY);
+                    }
+                }
+                assert!(
+                    (a.u_mean - b.u_mean).abs() < 1e-5,
+                    "model {m_idx} {tag} {base_isa:?} vs {isa:?} u_mean diff={}",
+                    (a.u_mean - b.u_mean).abs()
+                );
+                if let (Some(sa), Some(sb)) = (a.u_std, b.u_std) {
+                    assert!(
+                        (sa - sb).abs() < 1e-5,
+                        "model {m_idx} {tag} {base_isa:?} vs {isa:?} u_std diff={}",
+                        (sa - sb).abs()
+                    );
+                }
+                assert!(
+                    ((a.steps_mean - b.steps_mean) / 160.0).abs() < 1e-5,
+                    "model {m_idx} {tag} {base_isa:?} vs {isa:?} steps_mean/160 diff={}",
+                    ((a.steps_mean - b.steps_mean) / 160.0).abs()
+                );
+                assert!(
+                    (a.p_comp - b.p_comp).abs() < 1e-5,
+                    "model {m_idx} {tag} {base_isa:?} vs {isa:?} p_comp diff={}",
+                    (a.p_comp - b.p_comp).abs()
+                );
+                assert!(
+                    (a.p_full - b.p_full).abs() < 1e-5,
+                    "model {m_idx} {tag} {base_isa:?} vs {isa:?} p_full diff={}",
+                    (a.p_full - b.p_full).abs()
+                );
+            }
+        }
+
+        // Verify Stem root-fold mismatch fallback matches infer_unfolded_film on perturbed static inputs.
+        let unfolded = model.infer_unfolded_film(&perturbed_feats, &mask);
+        for (isa, _, _) in &supported {
+            let folded_fb = model
+                .infer_with_isa(*isa, &root_ctx, &perturbed_feats, &mask)
+                .unwrap();
+            for (i, &is_legal) in mask.iter().enumerate() {
+                if is_legal {
+                    let d = (folded_fb.policy_log_probs[i] - unfolded.policy_log_probs[i]).abs();
+                    assert!(
+                        d < 1e-5,
+                        "model {m_idx} {isa:?} stem-fallback policy[{i}] diff={d}"
+                    );
+                }
+            }
+            assert!((folded_fb.u_mean - unfolded.u_mean).abs() < 1e-5);
+            assert!(((folded_fb.steps_mean - unfolded.steps_mean) / 160.0).abs() < 1e-5);
+            assert!((folded_fb.p_comp - unfolded.p_comp).abs() < 1e-5);
+            assert!((folded_fb.p_full - unfolded.p_full).abs() < 1e-5);
+        }
+    }
+}
+
+#[test]
+fn decode_hl_gauss_uniform_single_pass_simd_matches_exact_f64_reference() {
+    fn exact_f64_hl_gauss(logits: &[f32], vmin: f32, vmax: f32) -> (f32, f32) {
+        let n = logits.len();
+        let max_l = logits
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, |a, b| a.max(f64::from(b)));
+        let exps: Vec<f64> = logits
+            .iter()
+            .map(|&l| (f64::from(l) - max_l).exp())
+            .collect();
+        let sum: f64 = exps.iter().sum();
+        let step = (f64::from(vmax) - f64::from(vmin)) / (n - 1) as f64;
+        let mut mean = 0.0f64;
+        for (i, &e) in exps.iter().enumerate() {
+            let p = e / sum;
+            let c = f64::from(vmin) + (i as f64) * step;
+            mean += p * c;
+        }
+        let mean = mean.clamp(f64::from(vmin), f64::from(vmax));
+        let mut var = 0.0f64;
+        for (i, &e) in exps.iter().enumerate() {
+            let p = e / sum;
+            let c = f64::from(vmin) + (i as f64) * step;
+            let d = c - mean;
+            var += p * d * d;
+        }
+        (mean as f32, var.max(0.0).sqrt() as f32)
+    }
+
+    let cases_16: [(&str, [f32; 16]); 6] = [
+        ("uniform", [0.0; 16]),
+        (
+            "unimodal",
+            [
+                -5.0, -3.5, -2.0, -0.5, 1.2, 2.8, 4.1, 3.6, 1.9, 0.2, -1.1, -2.5, -4.0, -5.2, -6.0,
+                -7.0,
+            ],
+        ),
+        (
+            "bimodal",
+            [
+                3.5, 4.2, 2.1, -1.0, -4.0, -5.5, -6.0, -5.0, -3.0, -1.0, 1.5, 3.8, 4.4, 2.0, -1.5,
+                -4.0,
+            ],
+        ),
+        (
+            "sharp_delta_left",
+            [
+                100.0, -100.0, -100.0, -100.0, -100.0, -100.0, -100.0, -100.0, -100.0, -100.0,
+                -100.0, -100.0, -100.0, -100.0, -100.0, -100.0,
+            ],
+        ),
+        (
+            "sharp_delta_right",
+            [
+                -100.0, -100.0, -100.0, -100.0, -100.0, -100.0, -100.0, -100.0, -100.0, -100.0,
+                -100.0, -100.0, -100.0, -100.0, -100.0, 100.0,
+            ],
+        ),
+        (
+            "large_shifted",
+            [
+                1000.0, 1001.5, 1002.2, 1000.8, 999.1, 998.0, 997.5, 996.0, 995.0, 994.0, 993.0,
+                992.0, 991.0, 990.0, 989.0, 988.0,
+            ],
+        ),
+    ];
+
+    let ranges = [(-0.08f32, 1.08f32), (0.0f32, 1.0f32), (0.0f32, 160.0f32)];
+    for (name, logits) in cases_16 {
+        for (vmin, vmax) in ranges {
+            let (ref_mean, ref_std) = exact_f64_hl_gauss(&logits, vmin, vmax);
+            let (got_mean, got_std) = decode_hl_gauss_uniform(&logits, vmin, vmax);
+            let scale = (vmax - vmin).abs().max(1.0);
+            let mean_rel = (got_mean - ref_mean).abs() / scale;
+            let std_rel = (got_std - ref_std).abs() / scale;
+            assert!(
+                mean_rel < 1e-5,
+                "HL-Gauss {name} [{vmin},{vmax}]: mean={got_mean} ref={ref_mean} rel={mean_rel:.3e}"
+            );
+            assert!(
+                std_rel < 1e-5,
+                "HL-Gauss {name} [{vmin},{vmax}]: std={got_std} ref={ref_std} rel={std_rel:.3e}"
+            );
+        }
+    }
+
+    // Also test non-16 bin counts (8 and 32)
+    let logits_8 = [-3.0, -1.0, 2.5, 4.0, 1.5, -0.5, -2.0, -4.0];
+    let (rm8, rs8) = exact_f64_hl_gauss(&logits_8, -0.08, 1.08);
+    let (gm8, gs8) = decode_hl_gauss_uniform(&logits_8, -0.08, 1.08);
+    assert!((gm8 - rm8).abs() < 1e-5 && (gs8 - rs8).abs() < 1e-5);
+
+    let logits_32: Vec<f32> = (0..32)
+        .map(|i| -0.15 * ((i as f32 - 19.0).powi(2)))
+        .collect();
+    let (rm32, rs32) = exact_f64_hl_gauss(&logits_32, 0.0, 160.0);
+    let (gm32, gs32) = decode_hl_gauss_uniform(&logits_32, 0.0, 160.0);
+    assert!((gm32 - rm32).abs() / 160.0 < 1e-5 && (gs32 - rs32).abs() / 160.0 < 1e-5);
+}
+
+#[test]
+fn static_feature_context_v1_27_template_indices_are_bit_exact_with_encode() {
+    use craft_rl::features_v1::ICXV_STATIC_FEATURE_INDICES_V1;
+
+    assert_eq!(ICXV_STATIC_FEATURE_INDICES_V1.len(), 27);
+    assert!(ICXV_STATIC_FEATURE_INDICES_V1.contains(&17));
+    assert!(ICXV_STATIC_FEATURE_INDICES_V1.contains(&21));
+
+    let profile = CrafterProfile::default();
+    let mut no_hq_spec = damaged_waterway_component_preset(&profile);
+    no_hq_spec.max_quality = 0;
+    no_hq_spec.quality_tiers = [0, 0, 0];
+
+    let mut lv50_normal = handle_material_preset(&profile);
+    lv50_normal.job_level = 50;
+    lv50_normal.recipe_level = 50;
+    lv50_normal.is_expert = false;
+    lv50_normal.specialist = false;
+    lv50_normal.max_durability = 40;
+    lv50_normal.max_cp = 350;
+
+    let mut lv110_headroom = damaged_waterway_component_preset(&profile);
+    lv110_headroom.job_level = 110;
+    lv110_headroom.recipe_level = 850;
+    lv110_headroom.max_durability = 90;
+    lv110_headroom.max_cp = 980;
+    lv110_headroom.splendorous_good_bonus = true;
+
+    let recipes = [
+        (
+            damaged_waterway_component_preset(&profile),
+            UtilityWeights::multi_tier(0.1, 0.2, 0.7),
+            0.25,
+            false,
+        ),
+        (
+            handle_material_preset(&profile),
+            UtilityWeights::continuous_hq(),
+            0.75,
+            true,
+        ),
+        (no_hq_spec, UtilityWeights::continuous_hq(), 0.5, false),
+        (lv50_normal, UtilityWeights::continuous_hq(), 0.0, false),
+        (
+            lv110_headroom,
+            UtilityWeights::multi_tier(0.3, 0.3, 0.4),
+            1.0,
+            true,
+        ),
+    ];
+
+    for (r_idx, (spec, weights, u, horizon_active)) in recipes.iter().enumerate() {
+        let ctx = StaticFeatureContextV1::new(
+            spec,
+            spec.effective_quality_tiers(),
+            *weights,
+            *u,
+            *horizon_active,
+        );
+        let tpl = ctx.root_template();
+        assert!(
+            tpl[17] > 0.0,
+            "recipe {r_idx}: template[17] (max_dur) must be populated"
+        );
+        assert!(
+            tpl[21] > 0.0,
+            "recipe {r_idx}: template[21] (max_cp) must be populated"
+        );
+
+        let mut st = ExpertState::initial(spec);
+        for step_k in 0..4u16 {
+            st.step = 1 + step_k * 5;
+            st.durability = spec.max_durability.saturating_sub(step_k * 5).max(5);
+            st.cp = spec.max_cp.saturating_sub(step_k * 40);
+            st.progress = (spec.max_progress / 5).saturating_mul(u32::from(step_k));
+            st.quality = (spec.max_quality / 5).saturating_mul(u32::from(step_k));
+            let horizon = if *horizon_active {
+                Some(20 - step_k * 3)
+            } else {
+                None
+            };
+            let encoded =
+                ctx.encode(CraftStateExtView::from_state_and_spec(&st, spec).with_horizon(horizon));
+            for &idx in &ICXV_STATIC_FEATURE_INDICES_V1 {
+                assert_eq!(
+                    tpl[idx].to_bits(),
+                    encoded[idx].to_bits(),
+                    "recipe {r_idx} step_k={step_k} static idx={idx}: template={} != encode={}",
+                    tpl[idx],
+                    encoded[idx]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn features_v1_optimized_encode_matches_scalar_reference_over_1024_diverse_states() {
+    use craft_rl::condition_index;
+    use craft_sim::{
+        ExpertCombo, ExpertRecipeSpec, ExpertSim, ff14_hq_prob, unified_quality_utility,
+    };
+
+    fn scalar_log1p(val: f32, scale: f32) -> f32 {
+        if !val.is_finite() || !scale.is_finite() || scale <= 0.0 || val <= 0.0 {
+            0.0
+        } else {
+            (val / scale).ln_1p()
+        }
+    }
+
+    fn ref_preview_prog(
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        bp: f32,
+        act: ExpertAction,
+    ) -> f32 {
+        if !ExpertSim::is_legal(state, spec, act) {
+            return 0.0;
+        }
+        scalar_log1p(ExpertSim::progress_gain(state, spec, act) as f32, bp)
+    }
+
+    fn ref_preview_qual(
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        bq: f32,
+        act: ExpertAction,
+    ) -> f32 {
+        if !ExpertSim::is_legal(state, spec, act) {
+            return 0.0;
+        }
+        scalar_log1p(ExpertSim::quality_gain(state, spec, act) as f32, bq)
+    }
+
+    let profile = CrafterProfile::default();
+    let mut no_hq = damaged_waterway_component_preset(&profile);
+    no_hq.max_quality = 0;
+    no_hq.quality_tiers = [0, 0, 0];
+
+    let mut splendorous_expert = damaged_waterway_component_preset(&profile);
+    splendorous_expert.splendorous_good_bonus = true;
+    splendorous_expert.specialist = true;
+
+    let mut low_lv = handle_material_preset(&profile);
+    low_lv.job_level = 60;
+    low_lv.recipe_level = 130;
+    low_lv.specialist = false;
+    low_lv.manipulation_unlocked = false;
+
+    let specs = [
+        (
+            damaged_waterway_component_preset(&profile),
+            UtilityWeights::multi_tier(0.2, 0.3, 0.5),
+            0.35,
+        ),
+        (
+            handle_material_preset(&profile),
+            UtilityWeights::continuous_hq(),
+            0.65,
+        ),
+        (no_hq, UtilityWeights::continuous_hq(), 0.5),
+        (
+            splendorous_expert,
+            UtilityWeights::multi_tier(0.15, 0.25, 0.6),
+            0.15,
+        ),
+        (low_lv, UtilityWeights::continuous_hq(), 0.85),
+    ];
+
+    let all_conds = [
+        CraftCondition::Normal,
+        CraftCondition::Good,
+        CraftCondition::Excellent,
+        CraftCondition::Poor,
+        CraftCondition::Centered,
+        CraftCondition::Sturdy,
+        CraftCondition::Pliant,
+        CraftCondition::Malleable,
+        CraftCondition::Primed,
+        CraftCondition::GoodOmen,
+    ];
+    let all_combos = [
+        ExpertCombo::None,
+        ExpertCombo::BasicTouch,
+        ExpertCombo::StandardTouch,
+    ];
+
+    let mut rng = SplitMix64(0x5EED_F00D_1024);
+    let mut max_err = 0.0f32;
+    let total_states = 1024usize;
+
+    for sample_idx in 0..total_states {
+        let (spec, weights, u) = &specs[sample_idx % specs.len()];
+        let tiers = spec.effective_quality_tiers();
+        let horizon_default = (sample_idx & 1) == 0;
+        let ctx = StaticFeatureContextV1::new(spec, tiers, *weights, *u, horizon_default);
+
+        let mut st = ExpertState::initial(spec);
+        st.step = 1 + (rng.next_u64() % 135) as u16;
+        st.progress =
+            (rng.next_u64() % u64::from(spec.max_progress.saturating_add(500).max(1))) as u32;
+        st.quality = if spec.max_quality > 0 {
+            (rng.next_u64() % u64::from(spec.max_quality.saturating_add(500))) as u32
+        } else {
+            0
+        };
+        // Include occasional state.durability > max_durability and state.cp > max_cp edge cases
+        let max_d_gen = u64::from(spec.max_durability) + if sample_idx % 37 == 0 { 25 } else { 1 };
+        let max_c_gen = u64::from(spec.max_cp) + if sample_idx % 41 == 0 { 80 } else { 1 };
+        st.durability = (rng.next_u64() % max_d_gen.max(1)) as u16;
+        st.cp = (rng.next_u64() % max_c_gen.max(1)) as u16;
+        st.condition = all_conds[(rng.next_u64() as usize) % all_conds.len()];
+        st.sturdy_streak = (rng.next_u64() % 20) as u8;
+        st.buffs.inner_quiet = (rng.next_u64() % 11) as u8;
+        st.buffs.muscle_memory = if st.step <= 6 {
+            (rng.next_u64() % 7) as u8
+        } else {
+            0
+        };
+        st.buffs.veneration = (rng.next_u64() % 8) as u8;
+        st.buffs.innovation = (rng.next_u64() % 8) as u8;
+        st.buffs.great_strides = (rng.next_u64() % 6) as u8;
+        st.buffs.waste_not = (rng.next_u64() % 11) as u8;
+        st.buffs.manipulation = (rng.next_u64() % 11) as u8;
+        st.buffs.final_appraisal = (rng.next_u64() % 8) as u8;
+        st.steady_hand_left = (rng.next_u64() % 6) as u8;
+        st.steady_hand_charges = (rng.next_u64() % 5) as u8;
+        st.material_miracle_left = if rng.next_u64().is_multiple_of(5) {
+            1 + (rng.next_u64() % 45) as u8
+        } else {
+            0
+        };
+        st.material_miracle_charges = (rng.next_u64() % 5) as u8;
+        st.buffs.combo = all_combos[(rng.next_u64() as usize) % all_combos.len()];
+        st.buffs.expedience = (rng.next_u64() & 1) != 0;
+        st.buffs.trained_perfection_active = rng.next_u64().is_multiple_of(4);
+        st.buffs.trained_perfection_available =
+            !st.buffs.trained_perfection_active && (rng.next_u64() & 1) != 0;
+        st.buffs.heart_and_soul_active = rng.next_u64().is_multiple_of(4);
+        st.buffs.heart_and_soul_available =
+            !st.buffs.heart_and_soul_active && (rng.next_u64() & 1) != 0;
+        st.buffs.quick_innovation_available = (rng.next_u64() & 1) != 0;
+        st.buffs.careful_observation_charges = (rng.next_u64() % 5) as u8;
+
+        let horizon = match rng.next_u64() % 3 {
+            0 => None,
+            1 => Some(1 + (rng.next_u64() % 35) as u16),
+            _ => Some(125 + (rng.next_u64() % 20) as u16),
+        };
+        let view = CraftStateExtView::from_state_and_spec(&st, spec).with_horizon(horizon);
+        let got = ctx.encode(view);
+
+        // Independent scalar checks on every dim touched by LUTs / reciprocals / transition tables / deduplication
+        let bp = spec.base_progress.max(1) as f32;
+        let bq = spec.base_quality.max(1) as f32;
+        let max_p = spec.max_progress.max(1) as f32;
+        let rem_p = spec.max_progress.saturating_sub(st.progress);
+        let goal_q = weights.effective_max_quality_goal(spec, tiers);
+        let eff_max_dur = spec.max_durability.max(st.durability).max(1) as f32;
+        let eff_max_cp = spec.max_cp.max(st.cp).max(1) as f32;
+
+        let mut check_dim = |idx: usize, expected: f32| {
+            let err = (got[idx] - expected).abs();
+            max_err = max_err.max(err);
+            assert!(
+                err < 1e-6,
+                "sample {sample_idx} dim[{idx}]: got={} expected={} err={err:.3e}",
+                got[idx],
+                expected
+            );
+        };
+
+        // Group 1
+        check_dim(0, (st.progress as f32 / max_p).clamp(0.0, 1.0));
+        check_dim(1, scalar_log1p(rem_p as f32 / bp, 10.0));
+        for (k, &tq) in tiers.iter().enumerate() {
+            let r = if tq == 0 {
+                1.0
+            } else {
+                (st.quality as f32 / tq as f32).clamp(0.0, 1.0)
+            };
+            check_dim(3 + 2 * k, r);
+            check_dim(
+                4 + 2 * k,
+                scalar_log1p(tq.saturating_sub(st.quality) as f32 / bq, 20.0),
+            );
+        }
+        check_dim(
+            9,
+            if spec.max_quality > 0 {
+                ff14_hq_prob(st.quality, spec.max_quality)
+            } else {
+                0.0
+            },
+        );
+        check_dim(
+            10,
+            unified_quality_utility(st.quality, spec.max_quality, tiers, *weights),
+        );
+
+        // Group 2
+        let cur_dur = f32::from(st.durability);
+        let cur_cp = f32::from(st.cp);
+        let rem_work = (rem_p as f32 / bp) + (goal_q.saturating_sub(st.quality) as f32 / bq);
+        check_dim(14, (cur_dur / eff_max_dur).clamp(0.0, 1.0));
+        check_dim(15, scalar_log1p(cur_dur, 40.0));
+        check_dim(16, scalar_log1p((eff_max_dur - cur_dur).max(0.0), 40.0));
+        check_dim(17, scalar_log1p(eff_max_dur, 40.0));
+        check_dim(18, (cur_cp / eff_max_cp).clamp(0.0, 1.0));
+        check_dim(19, scalar_log1p(cur_cp, 400.0));
+        check_dim(20, scalar_log1p((eff_max_cp - cur_cp).max(0.0), 400.0));
+        check_dim(21, scalar_log1p(eff_max_cp, 400.0));
+        check_dim(22, f32::from(st.buffs.inner_quiet) / 10.0);
+        check_dim(25, scalar_log1p(cur_cp, rem_work * 18.0 + 18.0));
+
+        // Group 3
+        let timed = [
+            (st.buffs.muscle_memory, 5.0),
+            (st.buffs.veneration, 4.0),
+            (st.buffs.innovation, 4.0),
+            (st.buffs.great_strides, 3.0),
+            (st.buffs.waste_not, 8.0),
+            (st.buffs.manipulation, 8.0),
+            (view.final_appraisal, 5.0),
+            (st.steady_hand_left, 3.0),
+        ];
+        for (i, (turns, scale)) in timed.into_iter().enumerate() {
+            check_dim(26 + 2 * i, if turns > 0 { 1.0 } else { 0.0 });
+            check_dim(
+                27 + 2 * i,
+                if turns > 0 {
+                    scalar_log1p(f32::from(turns), scale)
+                } else {
+                    0.0
+                },
+            );
+        }
+        check_dim(
+            43,
+            if view.material_miracle_left > 0 {
+                f32::from(view.material_miracle_left) / 45.0
+            } else {
+                0.0
+            },
+        );
+
+        // Group 4 charge logs
+        check_dim(
+            53,
+            scalar_log1p(f32::from(st.buffs.careful_observation_charges), 3.0),
+        );
+        check_dim(54, scalar_log1p(f32::from(st.steady_hand_charges), 3.0));
+        check_dim(
+            58,
+            if view.material_miracle_available {
+                scalar_log1p(f32::from(view.material_miracle_charges.max(1)), 3.0)
+            } else {
+                0.0
+            },
+        );
+
+        // Group 6 exact transition table reference
+        let mut next_buf = [(CraftCondition::Normal, 0.0f32); 10];
+        let next_len = spec
+            .conditions
+            .write_next_distribution_with_streak_and_miracle(
+                st.condition,
+                st.sturdy_streak,
+                view.material_miracle_left > 0,
+                &mut next_buf,
+            );
+        let mut ref_next = [0.0f32; 10];
+        let mut sum_next = 0.0f32;
+        for &(c, pr) in &next_buf[..next_len] {
+            let p_clamped = pr.max(0.0);
+            ref_next[condition_index(c)] += p_clamped;
+            sum_next += p_clamped;
+        }
+        if sum_next > 1e-6 {
+            for slot in &mut ref_next {
+                *slot /= sum_next;
+            }
+        } else {
+            ref_next[condition_index(CraftCondition::Normal)] = 1.0;
+        }
+        for (k, &prob) in ref_next.iter().enumerate() {
+            check_dim(70 + k, prob);
+        }
+
+        // Group 8
+        check_dim(90, scalar_log1p(f32::from(st.step), 20.0));
+        check_dim(
+            91,
+            match horizon {
+                Some(r) => scalar_log1p(f32::from(r), 20.0),
+                None => 0.0,
+            },
+        );
+        check_dim(
+            95,
+            if view.material_miracle_left > 0 {
+                0.0
+            } else {
+                spec.conditions
+                    .robust_belief_given_streak(st.condition, st.sturdy_streak)
+                    .clamp(0.0, 1.0)
+            },
+        );
+
+        // Group 11 skill gain previews (including deduplicated Byregot)
+        check_dim(
+            109,
+            ref_preview_prog(&st, spec, bp, ExpertAction::BasicSynthesis),
+        );
+        check_dim(
+            110,
+            ref_preview_prog(&st, spec, bp, ExpertAction::CarefulSynthesis),
+        );
+        check_dim(
+            111,
+            ref_preview_prog(&st, spec, bp, ExpertAction::Groundwork),
+        );
+        check_dim(
+            112,
+            ref_preview_prog(&st, spec, bp, ExpertAction::IntensiveSynthesis),
+        );
+        let ref_rapid = if ExpertSim::is_legal(&st, spec, ExpertAction::RapidSynthesis) {
+            let sr = f32::from(ExpertSim::success_rate(&st, ExpertAction::RapidSynthesis)) / 100.0;
+            scalar_log1p(
+                ExpertSim::progress_gain(&st, spec, ExpertAction::RapidSynthesis) as f32 * sr,
+                bp,
+            )
+        } else {
+            0.0
+        };
+        check_dim(113, ref_rapid);
+        check_dim(
+            114,
+            ref_preview_qual(&st, spec, bq, ExpertAction::BasicTouch),
+        );
+        check_dim(
+            115,
+            ref_preview_qual(&st, spec, bq, ExpertAction::StandardTouch),
+        );
+        check_dim(
+            116,
+            ref_preview_qual(&st, spec, bq, ExpertAction::AdvancedTouch),
+        );
+        check_dim(
+            117,
+            ref_preview_qual(&st, spec, bq, ExpertAction::PreparatoryTouch),
+        );
+        check_dim(
+            118,
+            ref_preview_qual(&st, spec, bq, ExpertAction::PreciseTouch),
+        );
+        check_dim(
+            119,
+            ref_preview_qual(&st, spec, bq, ExpertAction::ByregotsBlessing),
+        );
+        let missing_dur = spec.max_durability.saturating_sub(st.durability);
+        let best_repair = if ExpertSim::is_legal(&st, spec, ExpertAction::ImmaculateMend) {
+            missing_dur
+        } else if ExpertSim::is_legal(&st, spec, ExpertAction::MasterMend) {
+            missing_dur.min(30)
+        } else {
+            0
+        };
+        check_dim(120, scalar_log1p(f32::from(best_repair), 40.0));
+
+        // Ensure no NaN/Inf anywhere in all 128 dims
+        for (idx, &val) in got.iter().enumerate() {
+            assert!(
+                val.is_finite(),
+                "sample {sample_idx} dim[{idx}] non-finite: {val}"
+            );
+        }
+    }
+
+    assert!(
+        max_err < 1e-6,
+        "max_err across {total_states} states = {max_err:.3e}"
+    );
+}

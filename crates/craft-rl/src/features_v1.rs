@@ -17,15 +17,103 @@
 //! 11. `[109..121)` 12-dim 1-step core skill gain preview
 //! 12. `[121..128)` Conditioning vector `[w_hq, w_1, w_2, w_3, u, horizon_active, is_multi_tier]`
 
+use std::sync::OnceLock;
+
 use craft_sim::{
     CraftCondition, ExpertAction, ExpertCombo, ExpertRecipeSpec, ExpertSim, ExpertState,
     UtilityWeights, ff14_hq_prob, unified_quality_utility,
 };
 
-use crate::neural::{condition_index, encode_condition_probs};
+use crate::neural::{CONDITION_ORDER, condition_index, encode_condition_probs};
 
 /// Total ICXV v1 feature dimension (`8 * f32x16`).
 pub const ICXV_FEATURE_DIM_V1: usize = 128;
+
+/// All 27 root-invariant static feature indices populated in [`StaticFeatureContextV1::root_template`].
+pub const ICXV_STATIC_FEATURE_INDICES_V1: [usize; 27] = [
+    2, 11, 17, 21, 56, 57, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 92, 93, 94, 96, 121, 122, 123,
+    124, 125, 126, 127,
+];
+
+/// Bit-exact small-integer `log1p(n / scale)` lookup tables initialized once per process.
+struct Log1pIntLuts {
+    scale3: [f32; 16],
+    scale4: [f32; 16],
+    scale5: [f32; 16],
+    scale8: [f32; 16],
+    scale10: [f32; 32],
+    scale20: [f32; 129],
+    scale40: [f32; 121],
+}
+
+static LOG1P_INT_LUTS: OnceLock<Log1pIntLuts> = OnceLock::new();
+
+#[inline(always)]
+fn log1p_int_luts() -> &'static Log1pIntLuts {
+    LOG1P_INT_LUTS.get_or_init(|| Log1pIntLuts {
+        scale3: std::array::from_fn(|i| (i as f32 / 3.0).ln_1p()),
+        scale4: std::array::from_fn(|i| (i as f32 / 4.0).ln_1p()),
+        scale5: std::array::from_fn(|i| (i as f32 / 5.0).ln_1p()),
+        scale8: std::array::from_fn(|i| (i as f32 / 8.0).ln_1p()),
+        scale10: std::array::from_fn(|i| (i as f32 / 10.0).ln_1p()),
+        scale20: std::array::from_fn(|i| (i as f32 / 20.0).ln_1p()),
+        scale40: std::array::from_fn(|i| (i as f32 / 40.0).ln_1p()),
+    })
+}
+
+#[inline(always)]
+fn log1p_u8_lut(n: u8, lut: &[f32], scale: f32) -> f32 {
+    let idx = usize::from(n);
+    if idx < lut.len() {
+        lut[idx]
+    } else {
+        log1p_scale(f32::from(n), scale)
+    }
+}
+
+#[inline(always)]
+fn log1p_u16_lut(n: u16, lut: &[f32], scale: f32) -> f32 {
+    let idx = usize::from(n);
+    if idx < lut.len() {
+        lut[idx]
+    } else {
+        log1p_scale(f32::from(n), scale)
+    }
+}
+
+#[inline]
+fn compute_normalized_next_dist(
+    spec: &ExpertRecipeSpec,
+    cond: CraftCondition,
+    sturdy_streak: u8,
+    miracle_active: bool,
+) -> [f32; 10] {
+    let mut out = [0.0f32; 10];
+    let mut next_buf = [(CraftCondition::Normal, 0.0f32); 10];
+    let next_len = spec
+        .conditions
+        .write_next_distribution_with_streak_and_miracle(
+            cond,
+            sturdy_streak,
+            miracle_active,
+            &mut next_buf,
+        );
+    let mut next_sum = 0.0f32;
+    for &(c, prob) in &next_buf[..next_len] {
+        let clamped = prob.max(0.0);
+        out[condition_index(c)] += clamped;
+        next_sum += clamped;
+    }
+    if next_sum > 1e-6 {
+        let inv = 1.0 / next_sum;
+        for slot in &mut out {
+            *slot *= inv;
+        }
+    } else {
+        out[condition_index(CraftCondition::Normal)] = 1.0;
+    }
+    out
+}
 
 /// Index slice of Group 12 conditioning vector `[w_hq, w_1, w_2, w_3, u, horizon_active, is_multi_tier]`.
 pub const ICXV_COND_GROUP_OFFSET: usize = 121;
@@ -328,6 +416,17 @@ pub struct StaticFeatureContextV1 {
     weights: UtilityWeights,
     goal_q: u32,
     q_ref: f32,
+    inv_max_p: f32,
+    inv_bp: f32,
+    inv_bq: f32,
+    inv_tier_q: [f32; 3],
+    inv_q_ref: f32,
+    inv_max_dur: f32,
+    inv_max_cp: f32,
+    next_dist_miracle: [f32; 10],
+    next_dist_by_cond: [[f32; 10]; 10],
+    next_dist_sturdy: [[f32; 10]; 17],
+    robust_belief_sturdy: [f32; 17],
     params: FastAnalyticParams,
     is_multi_tier: bool,
     horizon_active_default: bool,
@@ -361,11 +460,18 @@ impl StaticFeatureContextV1 {
         let is_multi_tier = quality_tiers[0] < quality_tiers[2]
             || clean_weights.w_tiers.iter().filter(|&&w| w > 1e-5).count() >= 2;
 
+        let max_dur_f = f32::from(spec.max_durability.max(1));
+        let max_cp_f = f32::from(spec.max_cp.max(1));
+
         let mut template = [0.0f32; ICXV_FEATURE_DIM_V1];
 
         // Group 1 static entries
         template[2] = log1p_scale(spec.max_progress as f32 / params.bp, 10.0);
         template[11] = log1p_scale(q_ref_u32 as f32 / params.bq, 20.0);
+
+        // Group 2 static entries (base recipe max_dur & max_cp)
+        template[17] = log1p_scale(max_dur_f, 40.0);
+        template[21] = log1p_scale(max_cp_f, 400.0);
 
         // Group 4 static flags
         template[56] = if spec.specialist { 1.0 } else { 0.0 };
@@ -394,13 +500,56 @@ impl StaticFeatureContextV1 {
         template[126] = if horizon_active { 1.0 } else { 0.0 };
         template[127] = if is_multi_tier { 1.0 } else { 0.0 };
 
+        let next_dist_miracle = compute_normalized_next_dist(spec, CraftCondition::Normal, 0, true);
+        let mut next_dist_by_cond = [[0.0f32; 10]; 10];
+        for &cond in &CONDITION_ORDER {
+            let idx = condition_index(cond);
+            next_dist_by_cond[idx] = compute_normalized_next_dist(spec, cond, 0, false);
+        }
+        let next_dist_sturdy: [[f32; 10]; 17] = std::array::from_fn(|streak| {
+            compute_normalized_next_dist(spec, CraftCondition::Sturdy, streak as u8, false)
+        });
+        let robust_belief_sturdy: [f32; 17] = std::array::from_fn(|streak| {
+            spec.conditions
+                .robust_belief_given_streak(CraftCondition::Sturdy, streak as u8)
+                .clamp(0.0, 1.0)
+        });
+
+        let q_ref = q_ref_u32 as f32;
         Self {
             template,
             spec: spec.clone(),
             quality_tiers,
             weights: clean_weights,
             goal_q,
-            q_ref: q_ref_u32 as f32,
+            q_ref,
+            inv_max_p: 1.0 / (spec.max_progress.max(1) as f32),
+            inv_bp: 1.0 / params.bp,
+            inv_bq: 1.0 / params.bq,
+            inv_tier_q: [
+                if quality_tiers[0] > 0 {
+                    1.0 / (quality_tiers[0] as f32)
+                } else {
+                    0.0
+                },
+                if quality_tiers[1] > 0 {
+                    1.0 / (quality_tiers[1] as f32)
+                } else {
+                    0.0
+                },
+                if quality_tiers[2] > 0 {
+                    1.0 / (quality_tiers[2] as f32)
+                } else {
+                    0.0
+                },
+            ],
+            inv_q_ref: if q_ref > 1e-3 { 1.0 / q_ref } else { 0.0 },
+            inv_max_dur: 1.0 / max_dur_f,
+            inv_max_cp: 1.0 / max_cp_f,
+            next_dist_miracle,
+            next_dist_by_cond,
+            next_dist_sturdy,
+            robust_belief_sturdy,
             params,
             is_multi_tier,
             horizon_active_default: horizon_active,
@@ -443,23 +592,33 @@ impl StaticFeatureContextV1 {
         let p = &self.params;
         let tiers = self.quality_tiers;
         let weights = self.weights;
+        let luts = log1p_int_luts();
 
         // ---- Group 1 [0..14): Progress & 3-tier quality dual encoding ----
-        let max_p = spec.max_progress.max(1) as f32;
         let rem_p = spec.max_progress.saturating_sub(state.progress);
-        f[0] = (state.progress as f32 / max_p).clamp(0.0, 1.0);
-        f[1] = log1p_scale(rem_p as f32 / p.bp, 10.0);
+        f[0] = (state.progress as f32 * self.inv_max_p).clamp(0.0, 1.0);
+        f[1] = if rem_p > 0 {
+            (rem_p as f32 * self.inv_bp * 0.1).ln_1p()
+        } else {
+            0.0
+        };
         // f[2] already in template
 
+        let state_q_f = state.quality as f32;
+        let inv_bq_20 = self.inv_bq * 0.05;
         for (k, &tier_q) in tiers.iter().enumerate() {
             let base = 3 + 2 * k;
             f[base] = if tier_q == 0 {
                 1.0
             } else {
-                (state.quality as f32 / tier_q as f32).clamp(0.0, 1.0)
+                (state_q_f * self.inv_tier_q[k]).clamp(0.0, 1.0)
             };
             let rem_q = tier_q.saturating_sub(state.quality);
-            f[base + 1] = log1p_scale(rem_q as f32 / p.bq, 20.0);
+            f[base + 1] = if rem_q > 0 {
+                (rem_q as f32 * inv_bq_20).ln_1p()
+            } else {
+                0.0
+            };
         }
         f[9] = if spec.max_quality > 0 {
             ff14_hq_prob(state.quality, spec.max_quality)
@@ -480,22 +639,49 @@ impl StaticFeatureContextV1 {
         };
 
         // ---- Group 2 [14..26): Resources ratio & saturation-free log ----
-        let eff_max_dur = spec.max_durability.max(state.durability).max(1) as f32;
-        let eff_max_cp = spec.max_cp.max(state.cp).max(1) as f32;
+        let base_max_dur = spec.max_durability.max(1);
+        let base_max_cp = spec.max_cp.max(1);
+        let (eff_max_dur_u16, inv_eff_dur) = if state.durability <= base_max_dur {
+            (base_max_dur, self.inv_max_dur)
+        } else {
+            let d = f32::from(state.durability);
+            f[17] = log1p_u16_lut(state.durability, &luts.scale40, 40.0);
+            (state.durability, 1.0 / d)
+        };
+        let (eff_max_cp_u16, inv_eff_cp) = if state.cp <= base_max_cp {
+            (base_max_cp, self.inv_max_cp)
+        } else {
+            let c = f32::from(state.cp);
+            f[21] = log1p_scale(c, 400.0);
+            (state.cp, 1.0 / c)
+        };
         let cur_dur = f32::from(state.durability);
         let cur_cp = f32::from(state.cp);
-        let rem_work_units =
-            (rem_p as f32 / p.bp) + (self.goal_q.saturating_sub(state.quality) as f32 / p.bq);
+        let rem_work_units = (rem_p as f32 * self.inv_bp)
+            + (self.goal_q.saturating_sub(state.quality) as f32 * self.inv_bq);
 
-        f[14] = (cur_dur / eff_max_dur).clamp(0.0, 1.0);
-        f[15] = log1p_scale(cur_dur, 40.0);
-        f[16] = log1p_scale((eff_max_dur - cur_dur).max(0.0), 40.0);
-        f[17] = log1p_scale(eff_max_dur, 40.0);
-        f[18] = (cur_cp / eff_max_cp).clamp(0.0, 1.0);
-        f[19] = log1p_scale(cur_cp, 400.0);
-        f[20] = log1p_scale((eff_max_cp - cur_cp).max(0.0), 400.0);
-        f[21] = log1p_scale(eff_max_cp, 400.0);
-        f[22] = f32::from(state.buffs.inner_quiet) / 10.0;
+        f[14] = (cur_dur * inv_eff_dur).clamp(0.0, 1.0);
+        f[15] = log1p_u16_lut(state.durability, &luts.scale40, 40.0);
+        f[16] = log1p_u16_lut(
+            eff_max_dur_u16.saturating_sub(state.durability),
+            &luts.scale40,
+            40.0,
+        );
+        // f[17] already in template (unless state.durability > base_max_dur)
+        f[18] = (cur_cp * inv_eff_cp).clamp(0.0, 1.0);
+        f[19] = if state.cp > 0 {
+            (cur_cp * 0.0025).ln_1p()
+        } else {
+            0.0
+        };
+        let missing_cp = eff_max_cp_u16.saturating_sub(state.cp);
+        f[20] = if missing_cp > 0 {
+            (f32::from(missing_cp) * 0.0025).ln_1p()
+        } else {
+            0.0
+        };
+        // f[21] already in template (unless state.cp > base_max_cp)
+        f[22] = f32::from(state.buffs.inner_quiet) * 0.1;
         f[23] = if state.buffs.inner_quiet >= 10 {
             1.0
         } else {
@@ -506,26 +692,41 @@ impl StaticFeatureContextV1 {
 
         // ---- Group 3 [26..44): 8 timed buffs log (Primed-safe) + MaterialMiracle left/45 ----
         let b = &state.buffs;
-        let timed: [(u8, f32); 8] = [
-            (b.muscle_memory, 5.0),
-            (b.veneration, 4.0),
-            (b.innovation, 4.0),
-            (b.great_strides, 3.0),
-            (b.waste_not, 8.0),
-            (b.manipulation, 8.0),
-            (view.final_appraisal, 5.0),
-            (state.steady_hand_left, 3.0),
-        ];
-        for (i, &(turns, scale)) in timed.iter().enumerate() {
-            let base = 26 + 2 * i;
-            if turns > 0 {
-                f[base] = 1.0;
-                f[base + 1] = log1p_scale(f32::from(turns), scale);
-            }
+        if b.muscle_memory > 0 {
+            f[26] = 1.0;
+            f[27] = log1p_u8_lut(b.muscle_memory, &luts.scale5, 5.0);
+        }
+        if b.veneration > 0 {
+            f[28] = 1.0;
+            f[29] = log1p_u8_lut(b.veneration, &luts.scale4, 4.0);
+        }
+        if b.innovation > 0 {
+            f[30] = 1.0;
+            f[31] = log1p_u8_lut(b.innovation, &luts.scale4, 4.0);
+        }
+        if b.great_strides > 0 {
+            f[32] = 1.0;
+            f[33] = log1p_u8_lut(b.great_strides, &luts.scale3, 3.0);
+        }
+        if b.waste_not > 0 {
+            f[34] = 1.0;
+            f[35] = log1p_u8_lut(b.waste_not, &luts.scale8, 8.0);
+        }
+        if b.manipulation > 0 {
+            f[36] = 1.0;
+            f[37] = log1p_u8_lut(b.manipulation, &luts.scale8, 8.0);
+        }
+        if view.final_appraisal > 0 {
+            f[38] = 1.0;
+            f[39] = log1p_u8_lut(view.final_appraisal, &luts.scale5, 5.0);
+        }
+        if state.steady_hand_left > 0 {
+            f[40] = 1.0;
+            f[41] = log1p_u8_lut(state.steady_hand_left, &luts.scale3, 3.0);
         }
         if view.material_miracle_left > 0 {
             f[42] = 1.0;
-            f[43] = f32::from(view.material_miracle_left) / 45.0;
+            f[43] = f32::from(view.material_miracle_left) * (1.0 / 45.0);
         }
 
         // ---- Group 4 [44..60): Combo / one-shot / charge logs ----
@@ -553,8 +754,8 @@ impl StaticFeatureContextV1 {
         } else {
             0.0
         };
-        f[53] = log1p_scale(f32::from(b.careful_observation_charges), 3.0);
-        f[54] = log1p_scale(f32::from(state.steady_hand_charges), 3.0);
+        f[53] = log1p_u8_lut(b.careful_observation_charges, &luts.scale3, 3.0);
+        f[54] = log1p_u8_lut(state.steady_hand_charges, &luts.scale3, 3.0);
         f[55] = if state.steady_hand_charges > 0 {
             1.0
         } else {
@@ -562,7 +763,7 @@ impl StaticFeatureContextV1 {
         };
         // f[56], f[57] already in template
         f[58] = if view.material_miracle_available {
-            log1p_scale(f32::from(view.material_miracle_charges.max(1)), 3.0)
+            log1p_u8_lut(view.material_miracle_charges.max(1), &luts.scale3, 3.0)
         } else {
             0.0
         };
@@ -572,49 +773,33 @@ impl StaticFeatureContextV1 {
         f[59] = if trained_eye_legal { 1.0 } else { 0.0 };
 
         // ---- Group 5 [60..70): Current observed condition one-hot (10d) ----
-        f[60 + condition_index(state.condition)] = 1.0;
+        let cond_idx = condition_index(state.condition);
+        f[60 + cond_idx] = 1.0;
 
         // ---- Group 6 [70..80): Next-step exact conditional transition distribution (10d) ----
-        // Real MaterialMiracle 6-orb distribution override when material_miracle_left > 0.
-        let mut next_buf = [(CraftCondition::Normal, 0.0f32); 10];
-        let next_len = spec
-            .conditions
-            .write_next_distribution_with_streak_and_miracle(
-                state.condition,
-                state.sturdy_streak,
-                view.material_miracle_left > 0,
-                &mut next_buf,
-            );
-        let mut next_sum = 0.0f32;
-        for &(cond, prob) in &next_buf[..next_len] {
-            let clamped = prob.max(0.0);
-            f[70 + condition_index(cond)] += clamped;
-            next_sum += clamped;
-        }
-        if next_sum > 1e-6 {
-            let inv = 1.0 / next_sum;
-            for slot in &mut f[70..80] {
-                *slot *= inv;
-            }
+        let streak_idx = usize::from(state.sturdy_streak.min(16));
+        let next_dist = if view.material_miracle_left > 0 {
+            &self.next_dist_miracle
+        } else if state.condition == CraftCondition::Sturdy {
+            &self.next_dist_sturdy[streak_idx]
         } else {
-            f[70 + condition_index(CraftCondition::Normal)] = 1.0;
-        }
+            &self.next_dist_by_cond[cond_idx]
+        };
+        f[70..80].copy_from_slice(next_dist);
 
         // ---- Group 7 [80..90): Static marginal orb table (already in template) ----
 
         // ---- Group 8 [90..97): Log step / horizon / levels / expert / robust_b_k / can_hq ----
-        f[90] = log1p_scale(f32::from(state.step), 20.0);
+        f[90] = log1p_u16_lut(state.step, &luts.scale20, 20.0);
         f[91] = match view.max_steps_remaining {
-            Some(rem) => log1p_scale(f32::from(rem), 20.0),
+            Some(rem) => log1p_u16_lut(rem, &luts.scale20, 20.0),
             None => 0.0,
         };
         // f[92], f[93], f[94] already in template
-        f[95] = if view.material_miracle_left > 0 {
+        f[95] = if view.material_miracle_left > 0 || state.condition != CraftCondition::Sturdy {
             0.0
         } else {
-            spec.conditions
-                .robust_belief_given_streak(state.condition, state.sturdy_streak)
-                .clamp(0.0, 1.0)
+            self.robust_belief_sturdy[streak_idx]
         };
         if let Some(can_hq) = view.can_hq {
             f[96] = if can_hq { 1.0 } else { 0.0 };
@@ -635,13 +820,24 @@ impl StaticFeatureContextV1 {
         f[97] = if finish_info.can_finish_lb { 1.0 } else { 0.0 };
         f[98] = if finish_info.can_finish_ub { 1.0 } else { 0.0 };
         f[99] = finish_info.slack_log_ratio;
-        f[100] = log1p_scale(finish_info.est_steps, 10.0);
+        f[100] = if finish_info.est_steps >= 0.0
+            && finish_info.est_steps <= 31.0
+            && finish_info.est_steps.fract() == 0.0
+        {
+            luts.scale10[finish_info.est_steps as usize]
+        } else {
+            log1p_scale(finish_info.est_steps, 10.0)
+        };
         f[101] = if finish_info.can_1step_finish {
             1.0
         } else {
             0.0
         };
-        f[102] = log1p_scale(finish_info.vcp_slack, 200.0);
+        f[102] = if finish_info.vcp_slack > 0.0 {
+            (finish_info.vcp_slack * 0.005).ln_1p()
+        } else {
+            0.0
+        };
 
         // ---- Group 10 [103..109): O(1) analytic white-orb quality upper bound ----
         let q_info = compute_white_orb_quality_ub(
@@ -654,43 +850,60 @@ impl StaticFeatureContextV1 {
         );
         let q_ub_clamped = q_info.q_ub_white.min(spec.max_quality);
         f[103] = if self.q_ref > 1e-3 {
-            (q_info.q_ub_white as f32 / self.q_ref).clamp(0.0, 2.0)
+            (q_info.q_ub_white as f32 * self.inv_q_ref).clamp(0.0, 2.0)
         } else {
             1.0
         };
-        f[104] = log1p_scale(q_info.q_gain_ub / p.bq, 20.0);
+        f[104] = if q_info.q_gain_ub > 0.0 {
+            (q_info.q_gain_ub * inv_bq_20).ln_1p()
+        } else {
+            0.0
+        };
         f[105] = if self.goal_q == 0 || q_info.q_ub_white >= self.goal_q {
             1.0
         } else {
             0.0
         };
-        f[106] = if spec.max_quality > 0 {
-            ff14_hq_prob(q_ub_clamped, spec.max_quality)
+        if q_ub_clamped == state.quality {
+            f[106] = f[9];
+            f[107] = f[10];
+        } else {
+            f[106] = if spec.max_quality > 0 {
+                ff14_hq_prob(q_ub_clamped, spec.max_quality)
+            } else {
+                0.0
+            };
+            f[107] = unified_quality_utility(q_ub_clamped, spec.max_quality, tiers, weights);
+        }
+        f[108] = if q_info.byregot_now > 0 {
+            (q_info.byregot_now as f32 * self.inv_bq * 0.1).ln_1p()
         } else {
             0.0
         };
-        f[107] = unified_quality_utility(q_ub_clamped, spec.max_quality, tiers, weights);
-        f[108] = log1p_scale(q_info.byregot_now as f32 / p.bq, 10.0);
 
         // ---- Group 11 [109..121): 12-dim 1-step core skill gain preview ----
-        f[109] = preview_prog(state, spec, p.bp, ExpertAction::BasicSynthesis);
-        f[110] = preview_prog(state, spec, p.bp, ExpertAction::CarefulSynthesis);
-        f[111] = preview_prog(state, spec, p.bp, ExpertAction::Groundwork);
-        f[112] = preview_prog(state, spec, p.bp, ExpertAction::IntensiveSynthesis);
+        f[109] = preview_prog_inv(state, spec, self.inv_bp, ExpertAction::BasicSynthesis);
+        f[110] = preview_prog_inv(state, spec, self.inv_bp, ExpertAction::CarefulSynthesis);
+        f[111] = preview_prog_inv(state, spec, self.inv_bp, ExpertAction::Groundwork);
+        f[112] = preview_prog_inv(state, spec, self.inv_bp, ExpertAction::IntensiveSynthesis);
         f[113] = if ExpertSim::is_legal(state, spec, ExpertAction::RapidSynthesis) {
-            let sr =
-                f32::from(ExpertSim::success_rate(state, ExpertAction::RapidSynthesis)) / 100.0;
+            let sr = f32::from(ExpertSim::success_rate(state, ExpertAction::RapidSynthesis)) * 0.01;
             let gain = ExpertSim::progress_gain(state, spec, ExpertAction::RapidSynthesis) as f32;
-            log1p_scale(gain * sr, p.bp)
+            let scaled = gain * sr * self.inv_bp;
+            if scaled > 0.0 { scaled.ln_1p() } else { 0.0 }
         } else {
             0.0
         };
-        f[114] = preview_qual(state, spec, p.bq, ExpertAction::BasicTouch);
-        f[115] = preview_qual(state, spec, p.bq, ExpertAction::StandardTouch);
-        f[116] = preview_qual(state, spec, p.bq, ExpertAction::AdvancedTouch);
-        f[117] = preview_qual(state, spec, p.bq, ExpertAction::PreparatoryTouch);
-        f[118] = preview_qual(state, spec, p.bq, ExpertAction::PreciseTouch);
-        f[119] = preview_qual(state, spec, p.bq, ExpertAction::ByregotsBlessing);
+        f[114] = preview_qual_inv(state, spec, self.inv_bq, ExpertAction::BasicTouch);
+        f[115] = preview_qual_inv(state, spec, self.inv_bq, ExpertAction::StandardTouch);
+        f[116] = preview_qual_inv(state, spec, self.inv_bq, ExpertAction::AdvancedTouch);
+        f[117] = preview_qual_inv(state, spec, self.inv_bq, ExpertAction::PreparatoryTouch);
+        f[118] = preview_qual_inv(state, spec, self.inv_bq, ExpertAction::PreciseTouch);
+        f[119] = if q_info.byregot_now > 0 {
+            (q_info.byregot_now as f32 * self.inv_bq).ln_1p()
+        } else {
+            0.0
+        };
         let missing_dur = spec.max_durability.saturating_sub(state.durability);
         let best_repair = if ExpertSim::is_legal(state, spec, ExpertAction::ImmaculateMend) {
             missing_dur
@@ -699,7 +912,7 @@ impl StaticFeatureContextV1 {
         } else {
             0
         };
-        f[120] = log1p_scale(f32::from(best_repair), 40.0);
+        f[120] = log1p_u16_lut(best_repair, &luts.scale40, 40.0);
 
         // ---- Group 12 [121..128): Conditioning vector ----
         if view.max_steps_remaining.is_some() != self.horizon_active_default {
@@ -781,31 +994,37 @@ fn log1p_scale(val: f32, scale: f32) -> f32 {
 }
 
 #[inline]
-fn preview_prog(
+fn preview_prog_inv(
     state: &ExpertState,
     spec: &ExpertRecipeSpec,
-    bp: f32,
+    inv_bp: f32,
     action: ExpertAction,
 ) -> f32 {
     if !ExpertSim::is_legal(state, spec, action) {
         return 0.0;
     }
-    let gain = ExpertSim::progress_gain(state, spec, action) as f32;
-    log1p_scale(gain, bp)
+    let gain = ExpertSim::progress_gain(state, spec, action);
+    if gain == 0 {
+        return 0.0;
+    }
+    (gain as f32 * inv_bp).ln_1p()
 }
 
 #[inline]
-fn preview_qual(
+fn preview_qual_inv(
     state: &ExpertState,
     spec: &ExpertRecipeSpec,
-    bq: f32,
+    inv_bq: f32,
     action: ExpertAction,
 ) -> f32 {
     if !ExpertSim::is_legal(state, spec, action) {
         return 0.0;
     }
-    let gain = ExpertSim::quality_gain(state, spec, action) as f32;
-    log1p_scale(gain, bq)
+    let gain = ExpertSim::quality_gain(state, spec, action);
+    if gain == 0 {
+        return 0.0;
+    }
+    (gain as f32 * inv_bq).ln_1p()
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -11,6 +11,7 @@ description = "ICXV v1 128d/38a feature encoding, SIMD neural inference, SH-Det/
 
 [dependencies]
 craft-sim.workspace = true
+pulp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

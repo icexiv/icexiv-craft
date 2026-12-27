@@ -319,9 +319,26 @@ impl<'a> AddonGeometryProjector<'a> {
         })
     }
 
+    /// 基于原生 `ui/uld/actionbarcustom.uld` 全部 6 种布局真值的归一化网格内边距
+    /// `(pad_left, pad_right, pad_top, pad_bottom)`（相对 100% 逻辑外框尺寸）。
+    ///
+    /// 覆盖旧版 `icexiv-data` 的 `HotbarGridLayout::grid_padding_fractions()`（其中 `Grid12x1`
+    /// 遗漏了顶部锁头带来的 +14 逻辑像素下移且垂直步距误为 45.8px）；待上游 `icexiv-data`
+    /// 升版包含该修复后可移除此本地覆盖。
+    const fn hotbar_grid_padding_fractions(layout: HotbarGridLayout) -> (f32, f32, f32, f32) {
+        match layout {
+            HotbarGridLayout::Grid1x12 => (47.5 / 624.0, 36.5 / 624.0, 14.0 / 72.0, 14.0 / 72.0),
+            HotbarGridLayout::Grid2x6 => (47.5 / 331.0, 13.5 / 331.0, 11.5 / 121.0, 11.5 / 121.0),
+            HotbarGridLayout::Grid3x4 => (47.5 / 241.0, 13.5 / 241.0, 11.5 / 170.0, 11.5 / 170.0),
+            HotbarGridLayout::Grid4x3 => (13.5 / 162.0, 13.5 / 162.0, 11.5 / 260.0, 52.5 / 260.0),
+            HotbarGridLayout::Grid6x2 => (13.5 / 117.0, 13.5 / 117.0, 11.5 / 358.0, 52.5 / 358.0),
+            HotbarGridLayout::Grid12x1 => (14.0 / 72.0, 14.0 / 72.0, 27.5 / 618.0, 50.5 / 618.0),
+        }
+    }
+
     /// 计算热键栏外框内部 12 格图标网格区域（扣除编号/锁图标边距，供槽位投影与调试叠画共用）
     pub fn hotbar_grid_rect(bar_rect: PixelRect, layout: HotbarGridLayout) -> PixelRect {
-        let (pad_l, pad_r, pad_t, pad_b) = layout.grid_padding_fractions();
+        let (pad_l, pad_r, pad_t, pad_b) = Self::hotbar_grid_padding_fractions(layout);
         PixelRect {
             x: bar_rect.x + bar_rect.width * pad_l,
             y: bar_rect.y + bar_rect.height * pad_t,
@@ -571,5 +588,179 @@ mod tests {
         let (c1x, _) = dual1.center();
         assert!(((c1x - c0x) - 55.0 * 1.5).abs() < 1e-2);
         assert!((c0y - (450.0 + 50.0 * 1.5)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn hotbar_grid_all_six_layouts_match_actionbarcustom_uld_truth() {
+        use icexiv_data::dat::{AddonAnchor, addon_name_crc};
+
+        struct LayoutSpec {
+            bar: u8,
+            name: &'static str,
+            flags: u32,
+            base_w: u16,
+            base_h: u16,
+            c0x: f32,
+            c0y: f32,
+            pitch_x: f32,
+            pitch_y: f32,
+            exp_gw: f32,
+            exp_gh: f32,
+        }
+
+        // 全部 6 种布局的 actionbarcustom.uld 真值
+        let specs = [
+            LayoutSpec {
+                bar: 0,
+                name: "_ActionBar",
+                flags: 0x0100,
+                base_w: 624,
+                base_h: 72,
+                c0x: 70.0,
+                c0y: 36.0,
+                pitch_x: 45.0,
+                pitch_y: 0.0,
+                exp_gw: 540.0,
+                exp_gh: 44.0,
+            },
+            LayoutSpec {
+                bar: 1,
+                name: "_ActionBar01",
+                flags: 0x0201,
+                base_w: 331,
+                base_h: 121,
+                c0x: 70.0,
+                c0y: 36.0,
+                pitch_x: 45.0,
+                pitch_y: 49.0,
+                exp_gw: 270.0,
+                exp_gh: 98.0,
+            },
+            LayoutSpec {
+                bar: 2,
+                name: "_ActionBar02",
+                flags: 0x0302,
+                base_w: 241,
+                base_h: 170,
+                c0x: 70.0,
+                c0y: 36.0,
+                pitch_x: 45.0,
+                pitch_y: 49.0,
+                exp_gw: 180.0,
+                exp_gh: 147.0,
+            },
+            LayoutSpec {
+                bar: 3,
+                name: "_ActionBar03",
+                flags: 0x0403,
+                base_w: 162,
+                base_h: 260,
+                c0x: 36.0,
+                c0y: 36.0,
+                pitch_x: 45.0,
+                pitch_y: 49.0,
+                exp_gw: 135.0,
+                exp_gh: 196.0,
+            },
+            LayoutSpec {
+                bar: 4,
+                name: "_ActionBar04",
+                flags: 0x0504,
+                base_w: 117,
+                base_h: 358,
+                c0x: 36.0,
+                c0y: 36.0,
+                pitch_x: 45.0,
+                pitch_y: 49.0,
+                exp_gw: 90.0,
+                exp_gh: 294.0,
+            },
+            LayoutSpec {
+                bar: 5,
+                name: "_ActionBar05",
+                flags: 0x0605,
+                base_w: 72,
+                base_h: 618,
+                c0x: 36.0,
+                c0y: 50.0,
+                pitch_x: 0.0,
+                pitch_y: 45.0,
+                exp_gw: 44.0,
+                exp_gh: 540.0,
+            },
+        ];
+
+        let mut raw = vec![0u8; 0x70];
+        raw[16..20].copy_from_slice(b"ADDN");
+        raw[0x60..0x64].copy_from_slice(&(specs.len() as u32).to_le_bytes());
+        for spec in &specs {
+            let mut e = [0u8; 32];
+            e[0..4].copy_from_slice(&addon_name_crc(spec.name).to_le_bytes());
+            e[4..8].copy_from_slice(&10.0f32.to_le_bytes());
+            e[8..12].copy_from_slice(&10.0f32.to_le_bytes());
+            e[12..16].copy_from_slice(&1.0f32.to_le_bytes());
+            e[16..20].copy_from_slice(&spec.flags.to_le_bytes());
+            e[20..22].copy_from_slice(&spec.base_w.to_le_bytes());
+            e[22..24].copy_from_slice(&spec.base_h.to_le_bytes());
+            e[24] = AddonAnchor::TopLeft as u8;
+            e[25] = 1;
+            e[27] = 255;
+            raw.extend_from_slice(&e);
+        }
+        let addon = AddonData::parse(&raw).expect("parse synthetic 6-layout hotbars");
+
+        for (ui_high, eff_scale) in [(0u32, 1.0f32), (1, 1.5)] {
+            let cfg = FfxivCfg::parse(&format!("UiBaseScale\t2\nUiHighScale\t{ui_high}\n"))
+                .expect("cfg parse");
+            let proj = AddonGeometryProjector::new(
+                &addon,
+                &cfg,
+                (1920, 1080),
+                GeometryCalibration::default(),
+            );
+            let origin_x = 0.10 * 1920.0;
+            let origin_y = 0.10 * 1080.0;
+
+            for spec in &specs {
+                let (grid, layout) = proj.project_hotbar_grid(spec.bar).expect("hotbar grid");
+                assert!((grid.width - spec.exp_gw * eff_scale).abs() < 1e-2);
+                assert!((grid.height - spec.exp_gh * eff_scale).abs() < 1e-2);
+
+                let (_rows, cols) = layout.dimensions();
+                for slot in 0..12u8 {
+                    let rect = proj
+                        .project_hotbar_slot(spec.bar, slot)
+                        .expect("hotbar slot");
+                    let (cx, cy) = rect.center();
+                    let r = f32::from(slot / cols);
+                    let c = f32::from(slot % cols);
+                    let exp_cx = origin_x + (spec.c0x + c * spec.pitch_x) * eff_scale;
+                    let exp_cy = origin_y + (spec.c0y + r * spec.pitch_y) * eff_scale;
+                    assert!(
+                        (cx - exp_cx).abs() < 1e-2,
+                        "layout {layout:?} slot {slot} cx mismatch: got {cx}, expected {exp_cx}"
+                    );
+                    assert!(
+                        (cy - exp_cy).abs() < 1e-2,
+                        "layout {layout:?} slot {slot} cy mismatch: got {cy}, expected {exp_cy}"
+                    );
+                }
+            }
+
+            // 显式核验 12x1（bar 5）槽位 0 / 1 / 11 与垂直步距 45.0 及总高 540.0 * eff_scale
+            let (grid_12x1, layout_12x1) = proj.project_hotbar_grid(5).expect("12x1 grid");
+            assert_eq!(layout_12x1, HotbarGridLayout::Grid12x1);
+            assert!((grid_12x1.height - 540.0 * eff_scale).abs() < 1e-2);
+            let v0 = proj.project_hotbar_slot(5, 0).expect("12x1 slot 0");
+            let v1 = proj.project_hotbar_slot(5, 1).expect("12x1 slot 1");
+            let v11 = proj.project_hotbar_slot(5, 11).expect("12x1 slot 11");
+            assert!((v0.center().0 - (origin_x + 36.0 * eff_scale)).abs() < 1e-2);
+            assert!((v0.center().1 - (origin_y + 50.0 * eff_scale)).abs() < 1e-2);
+            assert!((v1.center().0 - (origin_x + 36.0 * eff_scale)).abs() < 1e-2);
+            assert!((v1.center().1 - (origin_y + 95.0 * eff_scale)).abs() < 1e-2);
+            assert!((v11.center().0 - (origin_x + 36.0 * eff_scale)).abs() < 1e-2);
+            assert!((v11.center().1 - (origin_y + 545.0 * eff_scale)).abs() < 1e-2);
+            assert!(((v1.center().1 - v0.center().1) - 45.0 * eff_scale).abs() < 1e-2);
+        }
     }
 }

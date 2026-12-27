@@ -335,6 +335,28 @@ fn geometry_projector_applies_ui_high_scale_and_hotbar_grid_centers() {
             1,
         ),
         encode_addon_entry(
+            "_ActionBar01",
+            88.2032,
+            88.8552,
+            0.8,
+            0x0201,
+            331,
+            121,
+            AddonAnchor::BottomRight,
+            1,
+        ),
+        encode_addon_entry(
+            "_ActionBar02",
+            66.1192,
+            95.2941,
+            0.9,
+            0x0302,
+            241,
+            170,
+            AddonAnchor::BottomCenter,
+            1,
+        ),
+        encode_addon_entry(
             "_ActionBar04",
             77.2965,
             101.4706,
@@ -342,6 +364,17 @@ fn geometry_projector_applies_ui_high_scale_and_hotbar_grid_centers() {
             0x0404,
             162,
             260,
+            AddonAnchor::BottomRight,
+            1,
+        ),
+        encode_addon_entry(
+            "_ActionBar05",
+            94.0116,
+            95.9559,
+            0.8,
+            0x0505,
+            117,
+            358,
             AddonAnchor::BottomRight,
             1,
         ),
@@ -370,13 +403,13 @@ fn geometry_projector_applies_ui_high_scale_and_hotbar_grid_centers() {
     ]);
     let addon = AddonData::parse(&addon_bytes).expect("addon parse");
 
-    // 各档 UiHighScale 需在满足 FF14 最低分辨率门槛的画面上生效（150% >= 1750x984, 200% >= 2790x1570, 300% >= 3840x2160）
+    // 各档 UiHighScale 需在满足 FF14 最低分辨率门槛的画面上生效（150% >= 1728x972, 200% >= 2304x1296, 300% >= 3456x1944）
     for (ui_high, frame_size, expected_mult) in [
         (0u32, (3366u32, 1319u32), 1.0f32),
         (1, (3366, 1319), 1.5),
         (2, (2880, 1620), 2.0),
         (3, (3840, 2160), 3.0),
-        // 分屏窄窗 1671×1319 低于 150% 门槛 (1750×984)，自动回退至 1.0
+        // 分屏窄窗 1671×1319 低于 150% 门槛 (1728×972)，自动回退至 1.0
         (1, (1671, 1319), 1.0),
     ] {
         let cfg = FfxivCfg::parse(&format!("UiBaseScale\t2\nUiHighScale\t{ui_high}\n"))
@@ -391,19 +424,90 @@ fn geometry_projector_applies_ui_high_scale_and_hotbar_grid_centers() {
         assert!((syn_cx - 0.460624 * frame_size.0 as f32).abs() < 0.05);
         assert!((syn.y - 0.052352 * frame_size.1 as f32).abs() < 0.05);
 
+        // 1x12 (_ActionBar)
+        let hb0_rect = proj.project_addon("_ActionBar").unwrap();
         let s0 = proj.project_hotbar_slot(0, 0).unwrap();
         let s11 = proj.project_hotbar_slot(0, 11).unwrap();
         let eff_hb1 = 0.9 * expected_mult;
         assert!((s0.width - 45.0 * eff_hb1).abs() < 0.05);
+        assert!((s0.height - 44.0 * eff_hb1).abs() < 0.05);
+        assert!((s0.center().0 - (hb0_rect.x + 70.0 * eff_hb1)).abs() < 0.05);
+        assert!((s0.center().1 - (hb0_rect.y + 36.0 * eff_hb1)).abs() < 0.05);
         assert!((s11.center().0 - s0.center().0 - 11.0 * 45.0 * eff_hb1).abs() < 0.1);
         assert!((s11.center().1 - s0.center().1).abs() < 0.01);
 
+        // 2x6 (_ActionBar01)
+        let hb1_rect = proj.project_addon("_ActionBar01").unwrap();
+        let b1_0 = proj.project_hotbar_slot(1, 0).unwrap();
+        let b1_1 = proj.project_hotbar_slot(1, 1).unwrap();
+        let b1_6 = proj.project_hotbar_slot(1, 6).unwrap();
+        let b1_11 = proj.project_hotbar_slot(1, 11).unwrap();
+        let eff_hb2 = 0.8 * expected_mult;
+        assert!((b1_0.center().0 - (hb1_rect.x + 70.0 * eff_hb2)).abs() < 0.05);
+        assert!((b1_0.center().1 - (hb1_rect.y + 36.0 * eff_hb2)).abs() < 0.05);
+        assert!((b1_1.center().0 - b1_0.center().0 - 45.0 * eff_hb2).abs() < 0.05);
+        assert!((b1_6.center().1 - b1_0.center().1 - 49.0 * eff_hb2).abs() < 0.05);
+        assert!((b1_11.center().0 - (hb1_rect.x + 295.0 * eff_hb2)).abs() < 0.1);
+        assert!((b1_11.center().1 - (hb1_rect.y + 85.0 * eff_hb2)).abs() < 0.1);
+
+        // 3x4 (_ActionBar02)
+        let hb2_rect = proj.project_addon("_ActionBar02").unwrap();
+        let b2_0 = proj.project_hotbar_slot(2, 0).unwrap();
+        let b2_1 = proj.project_hotbar_slot(2, 1).unwrap();
+        let b2_4 = proj.project_hotbar_slot(2, 4).unwrap();
+        let b2_11 = proj.project_hotbar_slot(2, 11).unwrap();
+        let eff_hb3 = 0.9 * expected_mult;
+        assert!((b2_0.center().0 - (hb2_rect.x + 70.0 * eff_hb3)).abs() < 0.05);
+        assert!((b2_0.center().1 - (hb2_rect.y + 36.0 * eff_hb3)).abs() < 0.05);
+        assert!((b2_1.center().0 - b2_0.center().0 - 45.0 * eff_hb3).abs() < 0.05);
+        assert!((b2_4.center().1 - b2_0.center().1 - 49.0 * eff_hb3).abs() < 0.05);
+        assert!((b2_11.center().0 - (hb2_rect.x + 205.0 * eff_hb3)).abs() < 0.1);
+        assert!((b2_11.center().1 - (hb2_rect.y + 134.0 * eff_hb3)).abs() < 0.1);
+
+        // 4x3 (_ActionBar04)
+        let hb4_rect = proj.project_addon("_ActionBar04").unwrap();
         let b4_0 = proj.project_hotbar_slot(4, 0).unwrap();
         let b4_1 = proj.project_hotbar_slot(4, 1).unwrap();
         let b4_3 = proj.project_hotbar_slot(4, 3).unwrap();
+        let b4_11 = proj.project_hotbar_slot(4, 11).unwrap();
         let eff_hb5 = 0.8 * expected_mult;
+        assert!((b4_0.center().0 - (hb4_rect.x + 36.0 * eff_hb5)).abs() < 0.05);
+        assert!((b4_0.center().1 - (hb4_rect.y + 36.0 * eff_hb5)).abs() < 0.05);
         assert!((b4_1.center().0 - b4_0.center().0 - 45.0 * eff_hb5).abs() < 0.05);
         assert!((b4_3.center().1 - b4_0.center().1 - 49.0 * eff_hb5).abs() < 0.05);
+        assert!((b4_11.center().0 - (hb4_rect.x + 126.0 * eff_hb5)).abs() < 0.1);
+        assert!((b4_11.center().1 - (hb4_rect.y + 183.0 * eff_hb5)).abs() < 0.1);
+
+        // 6x2 (_ActionBar05)
+        let hb5_rect = proj.project_addon("_ActionBar05").unwrap();
+        let b5_0 = proj.project_hotbar_slot(5, 0).unwrap();
+        let b5_1 = proj.project_hotbar_slot(5, 1).unwrap();
+        let b5_2 = proj.project_hotbar_slot(5, 2).unwrap();
+        let b5_11 = proj.project_hotbar_slot(5, 11).unwrap();
+        let eff_hb6 = 0.8 * expected_mult;
+        assert!((b5_0.center().0 - (hb5_rect.x + 36.0 * eff_hb6)).abs() < 0.05);
+        assert!((b5_0.center().1 - (hb5_rect.y + 36.0 * eff_hb6)).abs() < 0.05);
+        assert!((b5_1.center().0 - b5_0.center().0 - 45.0 * eff_hb6).abs() < 0.05);
+        assert!((b5_2.center().1 - b5_0.center().1 - 49.0 * eff_hb6).abs() < 0.05);
+        assert!((b5_11.center().0 - (hb5_rect.x + 81.0 * eff_hb6)).abs() < 0.1);
+        assert!((b5_11.center().1 - (hb5_rect.y + 281.0 * eff_hb6)).abs() < 0.1);
+
+        // 12x1 (_ActionBar09): lock at top (26,0) shifts slots +14 logic px, dy=45.0, grid.height=540.0
+        let hb9_rect = proj.project_addon("_ActionBar09").unwrap();
+        let (hb9_grid, hb9_layout) = proj.project_hotbar_grid(9).unwrap();
+        let b9_0 = proj.project_hotbar_slot(9, 0).unwrap();
+        let b9_1 = proj.project_hotbar_slot(9, 1).unwrap();
+        let b9_11 = proj.project_hotbar_slot(9, 11).unwrap();
+        let eff_hb10 = 1.0 * expected_mult;
+        assert_eq!(hb9_layout, HotbarGridLayout::Grid12x1);
+        assert!((hb9_grid.height - 540.0 * eff_hb10).abs() < 0.1);
+        assert!((b9_0.center().0 - (hb9_rect.x + 36.0 * eff_hb10)).abs() < 0.05);
+        assert!((b9_0.center().1 - (hb9_rect.y + 50.0 * eff_hb10)).abs() < 0.05);
+        assert!((b9_1.center().0 - (hb9_rect.x + 36.0 * eff_hb10)).abs() < 0.05);
+        assert!((b9_1.center().1 - (hb9_rect.y + 95.0 * eff_hb10)).abs() < 0.05);
+        assert!((b9_11.center().0 - (hb9_rect.x + 36.0 * eff_hb10)).abs() < 0.1);
+        assert!((b9_11.center().1 - (hb9_rect.y + 545.0 * eff_hb10)).abs() < 0.1);
+        assert!((b9_1.center().1 - b9_0.center().1 - 45.0 * eff_hb10).abs() < 0.05);
     }
 
     let cfg_150 = FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t1\n").expect("cfg parse");

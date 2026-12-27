@@ -162,6 +162,9 @@ pub struct ConditionTextAnalysis {
     /// 按 `ALL_CONDITIONS` 顺序存储的各状态最佳模板 ZNCC 分数（无模板时为 0）
     #[serde(skip)]
     pub condition_template_scores: [f32; 10],
+    /// 状态文字核心是否为高饱和暖金色（FF14 特殊高亮状态特征，用于弱化与白字「通常」/暗字「低品质」的误混）
+    #[serde(skip)]
+    pub text_is_warm_gold: bool,
 }
 
 /// 状态球 HSV + 状态文字视觉特征（字数/宽长比 + CJK 模板匹配）联合分类结果
@@ -260,14 +263,14 @@ pub fn parse_condition_text(text: &str) -> Option<CraftCondition> {
 /// - `Normal`（通常 / 白球）：高亮低饱和（实测 `S≈0.14, V≈0.89`）
 /// - `Poor`（低品质 / 黑紫球）：极暗或暗紫低亮（`peak_value < 0.56` 或 `bright_ratio < 0.06`）
 /// - `Excellent`（最高品质 / 彩虹球）：高饱和像素覆盖 `>= 3` 个 60° 色相扇区且色相离散度 `>= 42°`
-/// - `Good`（高品质 / 红球）：红/绯红色相 `H ∈ [335°, 360°) ∪ [0°, 18°)`
+/// - `Good`（高品质 / 红球）：红/绯红色相 `H ∈ [322°, 360°) ∪ [0°, 18°)`（闪动脉冲帧球心会短暂泛粉紫 `277°..315°`，但外环光晕仍保持 `330°..350°` 绯红且 `R > B`）
 /// - `GoodOmen`（良兆 / 好兆头）：暖橙珊瑚色相 `H ∈ [18°, 42°)`
 /// - `Centered`（安定 / 黄球）：明黄色相 `H ∈ [42°, 78°)`
 /// - `Pliant`（高效 / 绿球）：翠绿色相 `H ∈ [78°, 160°)`
 /// - `Sturdy`（结实 / 天蓝青蓝球）：实机实测亮核过曝至 `RGB(137,255,255) H=180°`，外圈光晕主色相
 ///   `H≈205°..214°`（抑制过曝像素后均值约 `205°..209°`），分区 `H ∈ [160°, 218°)`
 /// - `Malleable`（大进展 / 深钴蓝球）：深蓝色相 `H ∈ [218°, 258°)`（蓝系相邻球色由联合分类器结合字数/模板彻底消歧）
-/// - `Primed`（长持续 / 紫球）：紫/品红色相 `H ∈ [258°, 335°)`
+/// - `Primed`（长持续 / 紫球）：紫/蓝紫色相 `H ∈ [258°, 322°)`（主峰 `~288°`，外环与球心一致偏紫）
 pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
     let (w, h) = orb_rgba.dimensions();
     if w == 0 || h == 0 {
@@ -290,19 +293,51 @@ pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
     let cy = (h as f32 - 1.0) * 0.5;
     let max_r = (w.min(h) as f32 * 0.5).max(1.0);
 
+    // 第一遍：找出球心峰值明度与亮区真实质心（兼容 ROI ±2~3px 偏移，确保外环径向距离精确）
+    let mut peak_value = 0.0f32;
+    let mut cent_w = 0.0f32;
+    let mut cent_x = 0.0f32;
+    let mut cent_y = 0.0f32;
+    for y in 0..h {
+        for x in 0..w {
+            let px = orb_rgba.get_pixel(x, y);
+            let (_, _, val) = rgb_to_hsv(px[0], px[1], px[2]);
+            let dx = (x as f32 - cx) / max_r;
+            let dy = (y as f32 - cy) / max_r;
+            let r_box = (dx * dx + dy * dy).sqrt();
+            if r_box <= 0.70 && val > peak_value {
+                peak_value = val;
+            }
+            if r_box <= 0.95 && val >= 0.55 {
+                let wt = (val - 0.50).powi(2);
+                cent_w += wt;
+                cent_x += x as f32 * wt;
+                cent_y += y as f32 * wt;
+            }
+        }
+    }
+    let (orb_cx, orb_cy) = if cent_w > 1e-4 {
+        (cent_x / cent_w, cent_y / cent_w)
+    } else {
+        (cx, cy)
+    };
+
     let mut total_pixels = 0u32;
     let mut bright_pixels = 0u32;
-    let mut peak_value = 0.0f32;
 
     let mut sum_w = 0.0f32;
     let mut sum_s = 0.0f32;
     let mut sum_v = 0.0f32;
 
-    // 色相环形统计：仅统计中高饱和彩色像素，并对双通道满溢过曝像素（如 bloom 核心 RGB(137,255,255)）
-    // 降权，避免核心剪裁把真实天蓝外晕（205°..214°）拉偏至 180°。
+    // 色相环形统计：
+    // 1) 全域统计（用于彩虹球离散度与外环过少时的回退）
+    // 2) 外环光晕统计（r_c >= 0.45，抑制中心脉冲泛粉紫/泛白/过曝剪裁，还原真实球色）
     let mut hue_w = 0.0f32;
     let mut hue_cos = 0.0f32;
     let mut hue_sin = 0.0f32;
+    let mut outer_hue_w = 0.0f32;
+    let mut outer_hue_cos = 0.0f32;
+    let mut outer_hue_sin = 0.0f32;
     let mut sector_counts = [0u32; 6];
     let mut sat_pixels = 0u32;
 
@@ -319,9 +354,16 @@ pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
             }
             total_pixels += 1;
 
-            if r <= 0.65 && val > peak_value {
-                peak_value = val;
-            }
+            let r_c = (((x as f32 - orb_cx) / max_r).powi(2)
+                + ((y as f32 - orb_cy) / max_r).powi(2))
+            .sqrt();
+
+            let mut ch = [px[0], px[1], px[2]];
+            ch.sort_unstable();
+            // 双通道同时接近 255 时存在明显 bloom 通道剪裁，大幅降低其对色相均值的影响
+            let bloom_clipped = ch[2] >= 252 && ch[1] >= 246;
+            // 脉冲闪动瞬间球心高亮低饱和泛粉/泛白（如红球闪动核心 RGB≈213,160,239, H≈280°），对其大幅降权
+            let flash_core = peak_value >= 0.78 && val >= peak_value - 0.13 && sat < 0.42;
 
             if val >= 0.45 {
                 bright_pixels += 1;
@@ -333,13 +375,15 @@ pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
 
                 if sat >= 0.30 {
                     sat_pixels += 1;
-                    let mut ch = [px[0], px[1], px[2]];
-                    ch.sort_unstable();
-                    // 双通道同时接近 255 时存在明显 bloom 通道剪裁，大幅降低其对色相均值的影响
-                    let bloom_clipped = ch[2] >= 252 && ch[1] >= 246;
-                    let clip_w = if bloom_clipped { 0.15 } else { 1.0 };
+                    let clip_w = if bloom_clipped {
+                        0.12
+                    } else if flash_core && r_c < 0.50 {
+                        0.18
+                    } else {
+                        1.0
+                    };
                     // 外圈高饱和光晕保留真实球色，色相权重更偏重高饱和非剪裁区域
-                    let halo_w = (0.55 + r * 0.55).clamp(0.55, 1.15);
+                    let halo_w = (0.50 + r_c * 0.65).clamp(0.50, 1.25);
                     let rad = hue.to_radians();
                     let hw = halo_w * clip_w * sat * sat * val;
                     hue_w += hw;
@@ -348,6 +392,22 @@ pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
                     let sector = ((hue / 60.0).floor() as usize).min(5);
                     sector_counts[sector] += 1;
                 }
+            }
+
+            // 独立统计外环真实光晕色相（不乘 val，避免过曝核心抢占外环权重）
+            if r_c >= 0.45 && val >= 0.38 && sat >= 0.28 {
+                let flare_pen = if bloom_clipped {
+                    0.10
+                } else if flash_core {
+                    0.20
+                } else {
+                    1.0
+                };
+                let rad = hue.to_radians();
+                let ohw = r_c.clamp(0.45, 1.15).powf(1.5) * sat.powf(2.5) * flare_pen;
+                outer_hue_w += ohw;
+                outer_hue_cos += rad.cos() * ohw;
+                outer_hue_sin += rad.sin() * ohw;
             }
         }
     }
@@ -360,12 +420,16 @@ pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
     let mean_saturation = if sum_w > 0.0 { sum_s / sum_w } else { 0.0 };
     let mean_value = if sum_w > 0.0 { sum_v / sum_w } else { 0.0 };
 
-    let (mean_hue_deg, hue_dispersion_deg) = if hue_w > 0.0 {
-        let mean_rad = hue_sin.atan2(hue_cos);
-        let mut deg = mean_rad.to_degrees();
+    let circular_mean_deg = |c: f32, s: f32| -> f32 {
+        let mut deg = s.atan2(c).to_degrees();
         if deg < 0.0 {
             deg += 360.0;
         }
+        deg
+    };
+
+    let (all_hue_deg, hue_dispersion_deg) = if hue_w > 0.0 {
+        let deg = circular_mean_deg(hue_cos, hue_sin);
         let r_bar = ((hue_cos / hue_w).powi(2) + (hue_sin / hue_w).powi(2))
             .sqrt()
             .clamp(0.0, 1.0);
@@ -377,6 +441,13 @@ pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
         (deg, circ_std)
     } else {
         (0.0, 0.0)
+    };
+
+    // 当外环存在充足的高饱和光晕信号时，优先采用外环主色相，彻底免疫球心闪动偏色
+    let mean_hue_deg = if outer_hue_w > 1e-4 && outer_hue_w >= hue_w * 0.12 {
+        circular_mean_deg(outer_hue_cos, outer_hue_sin)
+    } else {
+        all_hue_deg
     };
 
     let min_sector_px = (sat_pixels / 10).max(2);
@@ -430,12 +501,12 @@ pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
         };
     }
 
-    // 4. 其余彩色状态球按校准后主色相 H 分区
-    let (condition, center_hue, half_width) = if !(18.0..335.0).contains(&mean_hue_deg) {
-        let dist = circular_hue_distance(mean_hue_deg, 356.0);
+    // 4. 其余彩色状态球按校准后外环主色相 H 分区
+    let (condition, center_hue, half_width) = if !(18.0..322.0).contains(&mean_hue_deg) {
+        let dist = circular_hue_distance(mean_hue_deg, 354.0);
         return OrbClassification {
             condition: CraftCondition::Good,
-            confidence: hue_confidence(dist, 22.0, mean_saturation),
+            confidence: hue_confidence(dist, 32.0, mean_saturation),
             stats,
         };
     } else if mean_hue_deg < 42.0 {
@@ -451,7 +522,7 @@ pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
         // 「大进展 (Malleable)」为更深的钴蓝/靛蓝球
         (CraftCondition::Malleable, 236.0, 22.0)
     } else {
-        (CraftCondition::Primed, 294.0, 40.0)
+        (CraftCondition::Primed, 288.0, 34.0)
     };
 
     let dist = circular_hue_distance(mean_hue_deg, center_hue);
@@ -513,13 +584,13 @@ pub fn orb_condition_likelihoods(orb: &OrbClassification) -> [f32; 10] {
     };
 
     let hue_protos: &[(CraftCondition, f32, f32)] = &[
-        (CraftCondition::Good, 356.0, 22.0),
+        (CraftCondition::Good, 354.0, 26.0),
         (CraftCondition::GoodOmen, 30.0, 18.0),
         (CraftCondition::Centered, 58.0, 20.0),
         (CraftCondition::Pliant, 122.0, 34.0),
         (CraftCondition::Sturdy, 202.0, 28.0),
         (CraftCondition::Malleable, 232.0, 28.0),
-        (CraftCondition::Primed, 294.0, 34.0),
+        (CraftCondition::Primed, 288.0, 28.0),
     ];
 
     for &(cond, center, sigma) in hue_protos {
@@ -577,9 +648,13 @@ fn analyze_condition_text_inner(
     let bg_b = f32::from(*bg_b_ref);
     let bg_lum = 0.299 * bg_r + 0.587 * bg_g + 0.114 * bg_b;
 
-    // 2. 计算前景对比度图（同时覆盖高亮白字与高饱和彩色字）
-    let mut sig = vec![0.0f32; w_usize * h_usize];
-    let mut peak_sig = 0.0f32;
+    // 2. 计算前景对比度图：
+    //    优先使用亮度差 `lum_diff`（避免 FF14 金字发光光晕的 R 通道溢出把字形糊成实心块）；
+    //    仅在极低亮度纯彩字（peak_lum_diff < 45）时回退 `lum_diff.max(ch_diff)`。
+    let mut lum_sig = vec![0.0f32; w_usize * h_usize];
+    let mut max_sig = vec![0.0f32; w_usize * h_usize];
+    let mut peak_lum_sig = 0.0f32;
+    let mut peak_max_sig = 0.0f32;
     for y in 0..h_usize {
         for x in 0..w_usize {
             let px = text_rgba.get_pixel(x as u32, y as u32);
@@ -589,20 +664,67 @@ fn analyze_condition_text_inner(
             let lum = 0.299 * r + 0.587 * g + 0.114 * b;
             let lum_diff = (lum - bg_lum).max(0.0);
             let ch_diff = (r - bg_r).max(g - bg_g).max(b - bg_b).max(0.0);
-            let val = lum_diff.max(ch_diff);
-            sig[y * w_usize + x] = val;
-            if val > peak_sig {
-                peak_sig = val;
+            let mv = lum_diff.max(ch_diff);
+            let idx = y * w_usize + x;
+            lum_sig[idx] = lum_diff;
+            max_sig[idx] = mv;
+            if lum_diff > peak_lum_sig {
+                peak_lum_sig = lum_diff;
+            }
+            if mv > peak_max_sig {
+                peak_max_sig = mv;
             }
         }
     }
 
-    if peak_sig < 45.0 {
+    let (base_sig, peak_base) = if peak_lum_sig >= 45.0 {
+        (&lum_sig, peak_lum_sig)
+    } else if peak_max_sig >= 45.0 {
+        (&max_sig, peak_max_sig)
+    } else {
         return None;
+    };
+
+    // 2b. 5×5 局部均值光晕抑制（剥离 FF14 金字外发光晕，同时完整保留干净锐利笔画核心）
+    let mut sharp_sig = vec![0.0f32; w_usize * h_usize];
+    let mut peak_sharp = 0.0f32;
+    for y in 0..h_usize {
+        let y_lo = y.saturating_sub(2);
+        let y_hi = (y + 2).min(h_usize - 1);
+        for x in 0..w_usize {
+            let x_lo = x.saturating_sub(2);
+            let x_hi = (x + 2).min(w_usize - 1);
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            for ny in y_lo..=y_hi {
+                let row = ny * w_usize;
+                for nx in x_lo..=x_hi {
+                    sum += base_sig[row + nx];
+                    cnt += 1;
+                }
+            }
+            let mean = sum / cnt.max(1) as f32;
+            let idx = y * w_usize + x;
+            let v = (base_sig[idx] - 0.55 * mean).max(0.0);
+            sharp_sig[idx] = v;
+            if v > peak_sharp {
+                peak_sharp = v;
+            }
+        }
     }
 
-    // 3. 自适应二值化并提取水平主文字行（过滤边缘零星噪点）
-    let thr = (peak_sig * 0.34).max(38.0);
+    let (sig, peak_sig, use_sharp) = if peak_sharp >= 18.0 {
+        (&sharp_sig, peak_sharp, true)
+    } else {
+        (base_sig, peak_base, false)
+    };
+
+    // 3. 自适应二值化并提取水平主文字行（过滤边缘零星噪点与外发光晕）
+    let thr = if use_sharp {
+        (peak_sig * 0.38).max(16.0)
+    } else {
+        (peak_sig * 0.34).max(38.0)
+    };
     let mut row_counts = vec![0usize; h_usize];
     for y in 0..h_usize {
         let mut cnt = 0usize;
@@ -615,9 +737,9 @@ fn analyze_condition_text_inner(
     }
 
     // 找出像素最密集的主文字水平带
-    let (best_y0, best_y1) = find_dominant_row_band(&row_counts)?;
-    let line_h = (best_y1 - best_y0 + 1) as f32;
-    if line_h < 6.0 {
+    let (band_y0, band_y1) = find_dominant_row_band(&row_counts)?;
+    let band_h = (band_y1 - band_y0 + 1) as f32;
+    if band_h < 6.0 {
         return None;
     }
 
@@ -625,7 +747,7 @@ fn analyze_condition_text_inner(
     let mut col_counts = vec![0usize; w_usize];
     for x in 0..w_usize {
         let mut cnt = 0usize;
-        for y in best_y0..=best_y1 {
+        for y in band_y0..=band_y1 {
             if sig[y * w_usize + x] >= thr {
                 cnt += 1;
             }
@@ -634,12 +756,56 @@ fn analyze_condition_text_inner(
     }
 
     // 找出有效文字列的紧致水平边界（忽略孤立单列单像素噪点）
-    let (min_x, max_x) = find_text_horizontal_bounds(&col_counts, line_h)?;
+    let (min_x, max_x) = find_text_horizontal_bounds(&col_counts, band_h)?;
+
+    // 在有效水平范围内再次紧致裁剪垂直边界（排除右侧杂点造成的上下留白）
+    let mut best_y0 = band_y1;
+    let mut best_y1 = band_y0;
+    for y in band_y0..=band_y1 {
+        for x in min_x..=max_x {
+            if sig[y * w_usize + x] >= thr {
+                best_y0 = best_y0.min(y);
+                best_y1 = best_y1.max(y);
+            }
+        }
+    }
+    if best_y0 > best_y1 {
+        return None;
+    }
+
+    let line_h = (best_y1 - best_y0 + 1) as f32;
     let bbox_w = (max_x - min_x + 1) as u32;
     let bbox_h = (best_y1 - best_y0 + 1) as u32;
     if bbox_w < 8 || bbox_h < 6 {
         return None;
     }
+
+    // 提取紧致文字核心像素的平均本色（检测 FF14 高亮状态暖金色特征）
+    let mut fg_r_sum = 0.0f32;
+    let mut fg_g_sum = 0.0f32;
+    let mut fg_b_sum = 0.0f32;
+    let mut fg_cnt = 0.0f32;
+    let core_thr = peak_sig * 0.50;
+    for y in best_y0..=best_y1 {
+        for x in min_x..=max_x {
+            if sig[y * w_usize + x] >= core_thr {
+                let px = text_rgba.get_pixel(x as u32, y as u32);
+                fg_r_sum += f32::from(px[0]);
+                fg_g_sum += f32::from(px[1]);
+                fg_b_sum += f32::from(px[2]);
+                fg_cnt += 1.0;
+            }
+        }
+    }
+    let text_is_warm_gold = if fg_cnt >= 6.0 {
+        let mr = (fg_r_sum / fg_cnt).round().clamp(0.0, 255.0) as u8;
+        let mg = (fg_g_sum / fg_cnt).round().clamp(0.0, 255.0) as u8;
+        let mb = (fg_b_sum / fg_cnt).round().clamp(0.0, 255.0) as u8;
+        let (th, ts, tv) = rgb_to_hsv(mr, mg, mb);
+        (20.0..=62.0).contains(&th) && ts >= 0.45 && tv >= 0.60
+    } else {
+        false
+    };
 
     let aspect_ratio = bbox_w as f32 / bbox_h as f32;
 
@@ -670,14 +836,19 @@ fn analyze_condition_text_inner(
 
     if enable_templates && let Some(bank) = get_template_bank() {
         used_template_matching = true;
-        // 构造紧致包围盒归一化灰度图 [0..1]
+        // 构造紧致包围盒归一化灰度图 [0..1]（剥离底噪与光晕残留）
         let bw = bbox_w as usize;
         let bh = bbox_h as usize;
         let mut crop_gray = vec![0.0f32; bw * bh];
+        let floor_frac = 0.18f32;
         for dy in 0..bh {
             for dx in 0..bw {
                 let v = sig[(best_y0 + dy) * w_usize + (min_x + dx)] / peak_sig;
-                crop_gray[dy * bw + dx] = if v >= 0.18 { v.clamp(0.0, 1.0) } else { 0.0 };
+                crop_gray[dy * bw + dx] = if v > floor_frac {
+                    ((v - floor_frac) / (1.0 - floor_frac)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
             }
         }
 
@@ -740,6 +911,7 @@ fn analyze_condition_text_inner(
         second_candidate,
         used_template_matching,
         condition_template_scores,
+        text_is_warm_gold,
     })
 }
 
@@ -774,20 +946,37 @@ pub fn fuse_condition_signals(
     let orb_scores = orb_condition_likelihoods(&orb);
     let len_scores = char_count_likelihoods(text_analysis);
 
-    // 判断模板匹配置信度（Top-1 与 Top-2 的边际越大、绝对分越高，模板权重越大）
-    let tmpl_margin = match (
-        &text_analysis.top_candidate,
-        &text_analysis.second_candidate,
-    ) {
-        (Some(t1), Some(t2)) => (t1.score - t2.score).max(0.0),
-        (Some(t1), None) => t1.score.max(0.0),
-        _ => 0.0,
-    };
+    // 判断模板匹配置信度：
+    // 与所有“球色未排除的合理竞争者”（orb_scores[j] >= 0.12 或为球主判）计算有效边际，
+    // 防止共用“品质”二字的「高品质」vs「低品质」在亮球场景下误拉低边际。
+    let orb_primary_idx = condition_index(orb.condition);
     let top_tmpl_score = text_analysis
         .top_candidate
         .as_ref()
         .map(|c| c.score)
         .unwrap_or(0.0);
+    let effective_tmpl_margin = if let Some(top) = &text_analysis.top_candidate {
+        let top_idx = condition_index(top.condition);
+        let mut best_rival: Option<f32> = None;
+        for (j, &sc) in text_analysis.condition_template_scores.iter().enumerate() {
+            if j == top_idx {
+                continue;
+            }
+            if orb_scores[j] >= 0.12 || j == orb_primary_idx {
+                best_rival = Some(best_rival.map_or(sc, |b| b.max(sc)));
+            }
+        }
+        let rival = best_rival.unwrap_or_else(|| {
+            text_analysis
+                .second_candidate
+                .as_ref()
+                .map(|c| c.score)
+                .unwrap_or(0.0)
+        });
+        (top.score - rival).max(0.0)
+    } else {
+        0.0
+    };
     let has_strong_tmpl = text_analysis.used_template_matching && top_tmpl_score >= 0.35;
 
     let mut combined = [0.0f32; 10];
@@ -799,18 +988,29 @@ pub fn fuse_condition_signals(
             let raw_t = text_analysis.condition_template_scores[idx];
             // 将 ZNCC 映射到 [0.02, 1.0]
             let t = ((raw_t - 0.10) / 0.72).clamp(0.02, 1.0);
-            // 球色 × 字数结构门控 + 中文模板 ZNCC（三者相辅相成：蓝系相邻球色由字数与模板一锤定音）
+            // 球色 × 字数结构门控 + 中文封闭词表模板 ZNCC：
+            // 当中文模板高度确信且显著领先于球色候选（如「高品质」压倒闪动误判的「长持续」），
+            // 由中文词表主导决策，绝不让单帧脉冲偏色的状态球盖过旁边的中文大字。
             let orb_len = o * (0.28 + 0.72 * l);
-            let tmpl_w = if top_tmpl_score >= 0.58 && tmpl_margin >= 0.08 {
-                0.48
+            let tmpl_w = if top_tmpl_score >= 0.52 && effective_tmpl_margin >= 0.08 {
+                0.65
+            } else if top_tmpl_score >= 0.42 && effective_tmpl_margin >= 0.06 {
+                0.56
             } else {
-                0.34
+                0.42
             };
             (1.0 - tmpl_w) * orb_len + tmpl_w * t * (0.35 + 0.65 * l)
         } else {
             // 无系统 CJK 字体时的平滑降级路径：球色软似然 × 字数/宽长比结构似然
             o * (0.18 + 0.82 * l)
         };
+
+        // 暖金色高亮状态文字（如「高品质」等）与中性白字「通常」/暗淡「低品质」的温和先验区分
+        if text_analysis.text_is_warm_gold
+            && matches!(cond, CraftCondition::Normal | CraftCondition::Poor)
+        {
+            score *= 0.72;
+        }
 
         // 外部显式文本提示（如单元测试或外部 OCR 注入）
         if let Some(hint) = text_hint

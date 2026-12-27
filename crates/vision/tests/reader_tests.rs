@@ -350,14 +350,8 @@ fn make_synthetic_cjk_blocks(char_count: u32, char_h: u32, fg: Rgba<u8>) -> Rgba
 
 /// 辅助函数：使用仓库/本机 CJK 字体在暗底上渲染指定中文状态文本（验证封闭词表模板 ZNCC）
 fn render_cjk_condition_text(label: &str, px_size: f32, fg: Rgba<u8>) -> Option<RgbaImage> {
-    use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let font_path = manifest_dir
-        .parent()?
-        .parent()?
-        .join("assets/HarmonyOS_Sans_SC_Regular.ttf");
-    let bytes = std::fs::read(font_path).ok()?;
-    let font = FontArc::try_from_vec(bytes).ok()?;
+    use ab_glyph::{Font, PxScale, ScaleFont, point};
+    let font = vision::text_match::shared_cjk_font()?;
     let scale = PxScale::from(px_size);
     let scaled = font.as_scaled(scale);
     let baseline = scaled.ascent().ceil() + 5.0;
@@ -397,6 +391,55 @@ fn render_cjk_condition_text(label: &str, px_size: f32, fg: Rgba<u8>) -> Option<
         }
     }
     Some(img)
+}
+
+/// 辅助函数：为暗底文字叠加 FF14 风格外发光光晕（模拟实机金字「高品质」发光扩散）
+fn add_outer_glow(img: &RgbaImage, glow_rgb: [u8; 3], strength: f32) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let bg = *img.get_pixel(w.saturating_sub(1), h.saturating_sub(1));
+    let mut fg_mask = vec![0.0f32; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let p = img.get_pixel(x, y);
+            let d = (f32::from(p[0]) - f32::from(bg[0]))
+                .abs()
+                .max((f32::from(p[1]) - f32::from(bg[1])).abs())
+                .max((f32::from(p[2]) - f32::from(bg[2])).abs());
+            fg_mask[(y * w + x) as usize] = (d / 180.0).clamp(0.0, 1.0);
+        }
+    }
+    let mut out = img.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = 0.0f32;
+            let mut wsum = 0.0f32;
+            for dy in -2i32..=2 {
+                let ny = y as i32 + dy;
+                if ny < 0 || ny >= h as i32 {
+                    continue;
+                }
+                for dx in -2i32..=2 {
+                    let nx = x as i32 + dx;
+                    if nx < 0 || nx >= w as i32 {
+                        continue;
+                    }
+                    let dist = ((dx * dx + dy * dy) as f32).sqrt();
+                    let wt = (-dist * 0.75).exp();
+                    acc += fg_mask[(ny as u32 * w + nx as u32) as usize] * wt;
+                    wsum += wt;
+                }
+            }
+            let glow = (acc / wsum.max(1e-4) * strength).clamp(0.0, 0.75);
+            let orig = img.get_pixel(x, y);
+            let mut px = *orig;
+            for c in 0..3 {
+                let g_val = f32::from(bg[c]) * (1.0 - glow) + f32::from(glow_rgb[c]) * glow;
+                px[c] = px[c].max(g_val.round().clamp(0.0, 255.0) as u8);
+            }
+            out.put_pixel(x, y, px);
+        }
+    }
+    out
 }
 
 #[test]
@@ -566,6 +609,108 @@ fn joint_classifier_disambiguates_overlapping_hues_by_char_count_and_templates()
         let joint = classify_condition_joint(&rainbow, Some(&exc_txt), None);
         assert_eq!(joint.condition, CraftCondition::Excellent);
         assert_eq!(joint.text.as_ref().unwrap().estimated_char_count, 4);
+    }
+}
+
+#[test]
+fn flashing_orb_and_glowing_gold_condition_text_fusion_regression() {
+    // 1. 复现实机闪动红球泛粉紫帧：
+    //    外环仍为深绯红 (RGB≈195,82,110, H≈344°, R>B)，球心脉冲瞬间泛粉紫 (RGB≈213,160,239, H≈280°, B>R)。
+    let flashing_good_orb = make_synthetic_orb([195, 82, 110], [213, 160, 239], 20);
+    let orb_cls = classify_condition_orb(&flashing_good_orb);
+    assert_eq!(
+        orb_cls.condition,
+        CraftCondition::Good,
+        "闪动红球外环仍为红系，绝不能因中心泛粉紫误判为长持续: stats={:?}",
+        orb_cls.stats
+    );
+
+    // 无字体降级路径（纯 3 字金字方块 + 闪动红球）也必须稳定判为 Good
+    let gold_3char_blocks = add_outer_glow(
+        &make_synthetic_cjk_blocks(3, 18, Rgba([225, 185, 65, 255])),
+        [200, 140, 35],
+        0.65,
+    );
+    let degraded_txt =
+        analyze_condition_text_without_templates(&gold_3char_blocks).expect("3-char glow blocks");
+    assert_eq!(degraded_txt.estimated_char_count, 3);
+    let degraded_joint = fuse_condition_signals(orb_cls, Some(degraded_txt), None);
+    assert_eq!(
+        degraded_joint.condition,
+        CraftCondition::Good,
+        "无模板降级路径下闪动红球 + 3字发光金字应稳定判为 Good: {degraded_joint:?}"
+    );
+
+    // 2. 全部彩色状态球在脉冲高亮核心（白/粉/青偏色）下外环色相均不得跨区误判
+    let pulsing_cases: &[(CraftCondition, [u8; 3], [u8; 3])] = &[
+        // 高品质：绯红外环 + 粉紫闪动核心
+        (CraftCondition::Good, [195, 76, 104], [213, 160, 239]),
+        // 良兆：暖橙外环 + 泛白黄闪动核心
+        (CraftCondition::GoodOmen, [242, 122, 34], [255, 240, 200]),
+        // 安定：明黄外环 + 泛白闪动核心
+        (CraftCondition::Centered, [238, 218, 36], [255, 254, 218]),
+        // 高效：翠绿外环 + 泛白青闪动核心
+        (CraftCondition::Pliant, [42, 224, 108], [215, 255, 235]),
+        // 结实：天蓝外环 + 过曝纯青核心 (137,255,255)
+        (CraftCondition::Sturdy, [48, 152, 212], [137, 255, 255]),
+        // 大进展：深钴蓝外环 + 泛浅青蓝核心
+        (CraftCondition::Malleable, [46, 76, 242], [180, 212, 255]),
+        // 长持续：纯紫/蓝紫外环 + 泛粉白核心（真正紫球外环也保持紫色！）
+        (CraftCondition::Primed, [168, 60, 242], [238, 198, 255]),
+    ];
+    for &(expected, outer, flash_core) in pulsing_cases {
+        let orb = make_synthetic_orb(outer, flash_core, 22);
+        let cls = classify_condition_orb(&orb);
+        assert_eq!(
+            cls.condition, expected,
+            "pulsing orb mismatch for {expected:?}: got {:?} stats={:?}",
+            cls.condition, cls.stats
+        );
+    }
+
+    // 3. 发光金字「高品质」联合融合验证（若本机存在 CJK 字体，完整验证去光晕 ZNCC + 压制误判紫球）
+    if let Some(raw_gold_good) =
+        render_cjk_condition_text("高品质", 20.0, Rgba([220, 182, 62, 255]))
+    {
+        let glowing_gold_good = add_outer_glow(&raw_gold_good, [205, 145, 32], 0.72);
+        let text_analysis =
+            analyze_condition_text(&glowing_gold_good).expect("analyze glowing gold 高品质");
+        assert_eq!(text_analysis.estimated_char_count, 3);
+        let top = text_analysis
+            .top_candidate
+            .as_ref()
+            .expect("top CJK candidate");
+        assert_eq!(
+            top.condition,
+            CraftCondition::Good,
+            "去光晕后发光金字「高品质」模板 Top-1 必须命中 Good: {text_analysis:?}"
+        );
+        assert!(
+            top.score >= 0.50,
+            "去光晕后发光金字「高品质」ZNCC 应 >= 0.50, got {:.3}",
+            top.score
+        );
+
+        // 3a. 闪动红球 + 发光金字「高品质」 => 极高置信 Good
+        let joint = classify_condition_joint(&flashing_good_orb, Some(&glowing_gold_good), None);
+        assert_eq!(
+            joint.condition,
+            CraftCondition::Good,
+            "闪动红球 + 发光金字「高品质」必须判为 Good: {}",
+            joint.diagnostic_summary()
+        );
+        assert!(joint.confidence >= 0.85);
+
+        // 3b. 极端压力测试：哪怕球色极端偏紫（完全被当成紫球），清晰的「高品质」中文大字也必须压回去！
+        let extreme_purple_orb = make_synthetic_orb([180, 62, 240], [238, 188, 255], 20);
+        let override_joint =
+            classify_condition_joint(&extreme_purple_orb, Some(&glowing_gold_good), None);
+        assert_eq!(
+            override_joint.condition,
+            CraftCondition::Good,
+            "极端闪动偏色球绝不能盖过清晰的「高品质」中文大字: {}",
+            override_joint.diagnostic_summary()
+        );
     }
 }
 

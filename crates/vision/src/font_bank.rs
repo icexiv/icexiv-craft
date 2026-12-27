@@ -1303,7 +1303,10 @@ fn build_offline_geometric_banks() -> (FamilyBank, FamilyBank) {
 
 /// 精调的离线标准无衬线字族（优先开源 CJK/无衬线字体，缺字体时无缝回退 SDF）
 fn build_offline_regular_bank() -> FamilyBank {
-    let font = shared_cjk_font();
+    build_offline_regular_bank_with_font(shared_cjk_font())
+}
+
+fn build_offline_regular_bank_with_font(font: Option<&ab_glyph::FontArc>) -> FamilyBank {
     let mut out = Vec::new();
     let mut ttf_digit_y_bounds: Option<(f32, f32)> = None;
     if let Some(f) = font {
@@ -1359,18 +1362,20 @@ fn build_offline_regular_bank() -> FamilyBank {
             }
         }
 
-        // 无系统字体时的纯 SDF 常规无衬线回退
+        // 无系统字体时的纯 SDF 常规无衬线回退（几何比例与笔划粗细对齐 AXIS/无衬线，
+        // 避免无 CJK 字体的 Linux CI 环境下 `1`/`7` 匹配得分过低而被窄体误切为 3 位）
         let bh = 36usize;
         let (w_norm, bw, r) = match ch {
-            '1' => (0.42, 16usize, 2.0f32),
-            '/' => (0.44, 16usize, 1.8f32),
-            _ => (0.62, 24usize, 2.0f32),
+            '1' => (0.48, 18usize, 2.35f32),
+            '/' => (0.44, 16usize, 1.85f32),
+            '7' => (0.62, 24usize, 2.35f32),
+            _ => (0.62, 24usize, 2.15f32),
         };
         let mut buf = vec![0.0f32; bw * bh];
-        let l = r + 1.0;
-        let ri = bw as f32 - r - 1.0;
-        let t = r + 1.0;
-        let b = bh as f32 - r - 1.0;
+        let l = r + 0.8;
+        let ri = bw as f32 - r - 0.8;
+        let t = r + 0.8;
+        let b = bh as f32 - r - 0.8;
         let m = bh as f32 * 0.49;
         let cx = bw as f32 * 0.50;
         let c = 2.6f32;
@@ -1382,8 +1387,10 @@ fn build_offline_regular_bank() -> FamilyBank {
                 draw_seg(&mut buf, bw, bh, ri, t + c, ri, b - c, r);
             }
             '1' => {
-                draw_seg(&mut buf, bw, bh, l + 0.8, t + 5.0, cx + 1.5, t, r);
-                draw_seg(&mut buf, bw, bh, cx + 1.5, t, cx + 1.5, b, r);
+                // 靠右垂直竖干 + 清晰左上斜衬线（对齐 FF14 工次/通用无衬线 `1`）
+                let stem_x = ri - 0.5;
+                draw_seg(&mut buf, bw, bh, l + 0.4, t + 6.5, stem_x, t + 0.2, r);
+                draw_seg(&mut buf, bw, bh, stem_x, t, stem_x, b, r);
             }
             '2' => {
                 draw_seg(&mut buf, bw, bh, l + c, t, ri - c, t, r);
@@ -1419,8 +1426,9 @@ fn build_offline_regular_bank() -> FamilyBank {
                 draw_seg(&mut buf, bw, bh, l + c, b, ri - c, b, r);
             }
             '7' => {
-                draw_seg(&mut buf, bw, bh, l, t, ri, t, r);
-                draw_seg(&mut buf, bw, bh, ri, t, cx - 1.5, b, r);
+                // 贯通平顶横杠 + 清晰向左下斜折（对齐 FF14/常规无衬线 `7`）
+                draw_seg(&mut buf, bw, bh, l - 0.4, t, ri + 0.4, t, r);
+                draw_seg(&mut buf, bw, bh, ri, t + 0.4, l + 2.8, b, r);
             }
             '8' => {
                 draw_seg(&mut buf, bw, bh, l + c, t, ri - c, t, r);
@@ -1476,4 +1484,135 @@ fn build_offline_regular_bank() -> FamilyBank {
     out.push(make_comma_template());
     out.push(make_colon_template());
     FamilyBank::build(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use image::{Rgba, RgbaImage};
+
+    use super::*;
+    use crate::digit_ocr::{DigitReadMode, read_uint_with_bank};
+
+    fn render_ascii_seq(
+        glyphs: &[&[&str]],
+        gap: u32,
+        fg: Rgba<u8>,
+        bg: Rgba<u8>,
+        pad: u32,
+    ) -> RgbaImage {
+        let h = glyphs.iter().map(|g| g.len() as u32).max().unwrap_or(1);
+        let total_w: u32 = glyphs
+            .iter()
+            .map(|g| g.iter().map(|r| r.len() as u32).max().unwrap_or(1))
+            .sum::<u32>()
+            + gap * (glyphs.len().saturating_sub(1) as u32);
+        let mut img = RgbaImage::from_pixel(total_w + pad * 2, h + pad * 2, bg);
+        let mut cur_x = pad;
+        for g in glyphs {
+            let gw = g.iter().map(|r| r.len() as u32).max().unwrap_or(1);
+            let y_off = pad + (h - g.len() as u32) / 2;
+            for (y, row) in g.iter().enumerate() {
+                for (x, b) in row.bytes().enumerate() {
+                    if b == b'#' {
+                        img.put_pixel(cur_x + x as u32, y_off + y as u32, fg);
+                    }
+                }
+            }
+            cur_x += gw + gap;
+        }
+        img
+    }
+
+    /// 显式验证无系统 CJK 字体时的纯 SDF 离线回退字库（对应 Ubuntu CI 最小环境），
+    /// 防止 `17` 被 `DigitFontFamily::Auto` 下的窄体字族误切为 `712`。
+    #[test]
+    fn offline_sdf_regular_bank_without_system_font_discriminates_1_and_7_and_17() {
+        let condensed = build_offline_condensed_bank();
+        let (geometric, geometric_italic) = build_offline_geometric_banks();
+        let regular_sdf = build_offline_regular_bank_with_font(None);
+        let sdf_only_bank = FontBank {
+            is_native: false,
+            condensed,
+            geometric,
+            geometric_italic,
+            regular: regular_sdf,
+            blocky_regular: build_blocky_bank(BlockyStyle::Regular),
+            blocky_condensed: build_blocky_bank(BlockyStyle::Condensed),
+            blocky_wide: build_blocky_bank(BlockyStyle::Wide),
+        };
+
+        const FF14_STEP_ONE: &[&str] = &[
+            "........###",
+            ".......####",
+            ".....######",
+            "...########",
+            "###########",
+            "######..###",
+            "........###",
+            "........###",
+            "........###",
+            "........###",
+            "........###",
+            "........###",
+            "........###",
+            "........###",
+            "........###",
+            "........###",
+            "........###",
+            "........###",
+            "........###",
+            "........###",
+            "........###",
+        ];
+        const FF14_SEVEN: &[&str] = &[
+            "#############",
+            "#############",
+            "..........##.",
+            ".........###.",
+            ".........##..",
+            "........###..",
+            "........##...",
+            ".......###...",
+            "......###....",
+            "......##.....",
+            ".....###.....",
+            ".....##......",
+            "....###......",
+            "....##.......",
+            "...###.......",
+            "...###.......",
+            "..###........",
+            "..###........",
+            "..###........",
+            "..##.........",
+            "..##.........",
+        ];
+
+        let fg = Rgba([238, 240, 244, 255]);
+        let bg = Rgba([38, 38, 42, 255]);
+        let cases: &[(&[&[&str]], u32)] = &[
+            (&[FF14_STEP_ONE], 1),
+            (&[FF14_STEP_ONE, FF14_STEP_ONE], 11),
+            (&[FF14_SEVEN], 7),
+            (&[FF14_SEVEN, FF14_SEVEN], 77),
+            (&[FF14_STEP_ONE, FF14_SEVEN], 17),
+            (&[FF14_SEVEN, FF14_STEP_ONE], 71),
+        ];
+
+        for &(glyphs, expected) in cases {
+            let img = render_ascii_seq(glyphs, 4, fg, bg, 6);
+            for family in [DigitFontFamily::Auto, DigitFontFamily::Regular] {
+                let res =
+                    read_uint_with_bank(&img, DigitReadMode::DarkPanel, family, &sdf_only_bank)
+                        .unwrap_or_else(|| {
+                            panic!("SDF-only bank failed to read {expected} ({family:?})")
+                        });
+                assert_eq!(
+                    res.value, expected,
+                    "SDF-only bank misread {expected} under {family:?}: got {} (conf={:.3})",
+                    res.value, res.confidence
+                );
+            }
+        }
+    }
 }

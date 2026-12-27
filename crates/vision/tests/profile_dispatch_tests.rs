@@ -630,3 +630,192 @@ fn real_local_ffxiv_config_read_only_verification() {
         );
     }
 }
+
+#[test]
+fn stellar_steady_hand_general_action_26_hotbar_contents_act_l_and_visual_mode() {
+    use ffprofile::{DutyActionLayoutMode, PixelRect};
+    use image::{Rgba, RgbaImage};
+    use vision::{detect_duty_action_layout_mode, duty_action_1_shortcut};
+
+    // 1. GeneralAction 26 (Duty Action 1) resolves to StellarSteadyHand; 27 (Duty Action 2 / Cosmic Return) does NOT!
+    assert_eq!(
+        resolve_hotbar_action(DoHJob::Wvr, HotbarCommandType::GeneralAction, 26),
+        Some(Action::StellarSteadyHand)
+    );
+    assert_eq!(
+        resolve_hotbar_action(DoHJob::Wvr, HotbarCommandType::GeneralAction, 27),
+        None
+    );
+
+    // 2. Build synthetic snapshot with `_ActionContents` (180x120 centered at 1920x1080)
+    let cfg = FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t0\n").expect("cfg");
+    let common = CommonDat::parse("HotbarCommon01\t0\n").expect("common");
+    let addon_bytes = build_synthetic_addon(&[
+        encode_addon_entry(
+            "_ActionContents",
+            50.0,
+            50.0,
+            1.0,
+            0,
+            180,
+            120,
+            AddonAnchor::Center,
+            3,
+        ),
+        encode_addon_entry(
+            "_ActionBar",
+            50.0,
+            90.0,
+            1.0,
+            0,
+            520,
+            48,
+            AddonAnchor::Center,
+            3,
+        ),
+    ]);
+    let addon = AddonData::parse(&addon_bytes).expect("addon");
+
+    // 2a. Unbound HOTBAR_CONTENTS_ACT_L & not on regular hotbar -> HotbarClick on `_ActionContents` left slot (bar=255, slot=0)
+    let empty_hb = HotbarData::parse(&build_synthetic_hotbar(&[])).expect("hb");
+    let empty_kb = KeybindData::parse(&build_synthetic_keybind(&[])).expect("kb");
+    assert!(duty_action_1_shortcut(&empty_kb).is_none());
+    let snap_unbound = FfxivProfileSnapshot {
+        config_dir: PathBuf::new(),
+        character_id: "SYNTHETIC".to_string(),
+        character_dir: PathBuf::new(),
+        cfg: cfg.clone(),
+        common,
+        addon: addon.clone(),
+        hotbar: empty_hb.clone(),
+        keybind: empty_kb,
+        file_timestamps: FileTimestamps::default(),
+        loaded_at: std::time::SystemTime::now(),
+    };
+    let table_unbound = SkillDispatchTable::build_with_scale_and_duty_mode(
+        DoHJob::Wvr,
+        &snap_unbound,
+        (1920, 1080),
+        GeometryCalibration::default(),
+        1.0,
+        DutyActionLayoutMode::Dual,
+    );
+    let proj =
+        AddonGeometryProjector::new(&addon, &cfg, (1920, 1080), GeometryCalibration::default());
+    let expected_dual0 = proj
+        .project_duty_action_slot(DutyActionLayoutMode::Dual, 0)
+        .expect("dual slot 0");
+    assert_eq!(
+        table_unbound.get(Action::StellarSteadyHand),
+        &ActionDispatch::HotbarClick {
+            bar: 255,
+            slot: 0,
+            projected_rect: expected_dual0,
+        },
+        "unbound StellarSteadyHand must fallback to _ActionContents HotbarClick, never Missing"
+    );
+
+    // 2b. Bound `HOTBAR_CONTENTS_ACT_L` (e.g. `47,0`) -> Keybind on `_ActionContents` left slot with exact rect
+    let bound_kb = KeybindData::parse(&build_synthetic_keybind(&[(
+        "HOTBAR_CONTENTS_ACT_L",
+        "47.0,0.0",
+    )]))
+    .expect("kb bound");
+    let sc1 = duty_action_1_shortcut(&bound_kb).expect("HOTBAR_CONTENTS_ACT_L shortcut");
+    assert_eq!(sc1.key, XivKeyCode(0x47)); // 'G'
+    let snap_bound = FfxivProfileSnapshot {
+        keybind: bound_kb,
+        ..snap_unbound.clone()
+    };
+    let table_bound = SkillDispatchTable::build_with_scale_and_duty_mode(
+        DoHJob::Wvr,
+        &snap_bound,
+        (1920, 1080),
+        GeometryCalibration::default(),
+        1.0,
+        DutyActionLayoutMode::Dual,
+    );
+    assert_eq!(
+        table_bound.get(Action::StellarSteadyHand),
+        &ActionDispatch::Keybind {
+            shortcut: sc1,
+            bar: 255,
+            slot: 0,
+            projected_rect: Some(expected_dual0),
+        }
+    );
+
+    // 2c. Regular hotbar slot with GeneralAction 26 AND keyboard shortcut beats `_ActionContents`
+    let reg_hb = HotbarData::parse(&build_synthetic_hotbar(&[(
+        26,
+        DoHJob::Wvr.class_job_id(),
+        0,
+        2,
+        HotbarCommandType::GeneralAction,
+    )]))
+    .expect("reg hb");
+    let reg_kb = KeybindData::parse(&build_synthetic_keybind(&[
+        ("HOTBAR_1_3", "33.0,0.0"),
+        ("HOTBAR_CONTENTS_ACT_L", "47.0,0.0"),
+    ]))
+    .expect("reg kb");
+    let snap_reg = FfxivProfileSnapshot {
+        hotbar: reg_hb,
+        keybind: reg_kb,
+        ..snap_unbound
+    };
+    let table_reg = SkillDispatchTable::build_with_scale_and_duty_mode(
+        DoHJob::Wvr,
+        &snap_reg,
+        (1920, 1080),
+        GeometryCalibration::default(),
+        1.0,
+        DutyActionLayoutMode::Dual,
+    );
+    assert!(matches!(
+        table_reg.get(Action::StellarSteadyHand),
+        ActionDispatch::Keybind {
+            bar: 0,
+            slot: 2,
+            ..
+        }
+    ));
+
+    // 3. Visual single vs dual discriminator (0.05ms)
+    let widget = PixelRect::new(100.0, 100.0, 180.0, 120.0);
+    let draw_button = |img: &mut RgbaImage, lx: u32, ly: u32| {
+        for dy in 0..48u32 {
+            for dx in 0..48u32 {
+                let border = !(4..44).contains(&dx) || !(4..44).contains(&dy);
+                let px = if border {
+                    Rgba([230, 192, 96, 255])
+                } else if (dx + dy) % 6 < 3 {
+                    Rgba([84, 156, 212, 255])
+                } else {
+                    Rgba([42, 62, 108, 255])
+                };
+                img.put_pixel(100 + lx + dx, 100 + ly + dy, px);
+            }
+        }
+    };
+
+    let mut dual_img = RgbaImage::from_pixel(400, 320, Rgba([34, 38, 44, 255]));
+    draw_button(&mut dual_img, 38, 26);
+    draw_button(&mut dual_img, 93, 26);
+    let (m_dual, c_dual) =
+        detect_duty_action_layout_mode(&dual_img, widget, DutyActionLayoutMode::Single);
+    assert_eq!(m_dual, DutyActionLayoutMode::Dual);
+    assert!(c_dual >= 0.55);
+
+    let mut single_img = RgbaImage::from_pixel(400, 320, Rgba([34, 38, 44, 255]));
+    draw_button(&mut single_img, 68, 26);
+    let (m_single, c_single) =
+        detect_duty_action_layout_mode(&single_img, widget, DutyActionLayoutMode::Dual);
+    assert_eq!(m_single, DutyActionLayoutMode::Single);
+    assert!(c_single >= 0.55);
+
+    // Occluded/blank frame falls back safely to prior
+    let flat_img = RgbaImage::from_pixel(400, 320, Rgba([34, 38, 44, 255]));
+    let (m_flat, _) = detect_duty_action_layout_mode(&flat_img, widget, DutyActionLayoutMode::Dual);
+    assert_eq!(m_flat, DutyActionLayoutMode::Dual);
+}

@@ -862,6 +862,7 @@ impl SimSandbox {
             recipe_name: spec.name_cn.clone(),
             recipe_category,
             cosmic_steady_hand_charges: st.steady_hand_charges,
+            duty_action_layout_mode: ffprofile::DutyActionLayoutMode::Dual,
             step: st.step,
             condition: st.condition,
             progress: ValuePair {
@@ -1094,7 +1095,7 @@ pub fn sim_keybind_and_rect(action: ExpertAction) -> (Option<String>, Option<Pix
         ExpertAction::HeartAndSoul => ("HB3:7", 2, 6),
         ExpertAction::CarefulObservation => ("HB3:8", 2, 7),
         ExpertAction::QuickInnovation => ("HB3:9", 2, 8),
-        ExpertAction::StellarSteadyHand => return (Some("任务指令2".to_string()), None),
+        ExpertAction::StellarSteadyHand => return (Some("特殊1".to_string()), None),
     };
     let rect = PixelRect {
         x: 684.0 + f32::from(slot) * 46.0,

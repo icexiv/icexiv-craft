@@ -40,6 +40,37 @@ impl PixelRect {
     }
 }
 
+/// `_ActionContents` 任务指令控件的单槽 / 双槽排布模式（基于 `actioncontents.uld` 180×120 真值）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DutyActionLayoutMode {
+    /// 单槽模式：唯一居中按钮（如未接取含特殊技能的探索任务时的「宇宙返回」），
+    /// 48×48 外金框逻辑坐标 `(68, 26, 48, 48)`，中心 `(92, 50)`。
+    Single,
+    /// 双槽模式：左格任务指令 1（宇宙稳手 / 奇迹之材）`(38, 26, 48, 48)`，
+    /// 右格任务指令 2（宇宙返回）`(93, 26, 48, 48)`。
+    #[default]
+    Dual,
+}
+
+impl DutyActionLayoutMode {
+    /// `_ActionContents` 标准逻辑基准尺寸（`actioncontents.uld` 根节点 `N1`）。
+    pub const WIDGET_BASE_WIDTH: f32 = 180.0;
+    pub const WIDGET_BASE_HEIGHT: f32 = 120.0;
+
+    /// 返回 180×120 逻辑空间内目标任务指令槽位的外金框（48×48）坐标 `(x, y, w, h)`：
+    /// - `Single`, `slot 0`: `(68.0, 26.0, 48.0, 48.0)`（中心 `(92, 50)`）
+    /// - `Dual`,   `slot 0` (Duty Action 1): `(38.0, 26.0, 48.0, 48.0)`（中心 `(62, 50)`）
+    /// - `Dual`,   `slot 1` (Duty Action 2): `(93.0, 26.0, 48.0, 48.0)`（中心 `(117, 50)`）
+    pub const fn slot_local_rect(self, slot_index: u8) -> Option<(f32, f32, f32, f32)> {
+        match (self, slot_index) {
+            (Self::Single, 0) => Some((68.0, 26.0, 48.0, 48.0)),
+            (Self::Dual, 0) => Some((38.0, 26.0, 48.0, 48.0)),
+            (Self::Dual, 1) => Some((93.0, 26.0, 48.0, 48.0)),
+            _ => None,
+        }
+    }
+}
+
 /// 实机校准校正参数（默认零偏移、1.0 倍有效缩放）
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GeometryCalibration {
@@ -263,6 +294,32 @@ impl<'a> AddonGeometryProjector<'a> {
         Some(self.project_entry(entry))
     }
 
+    /// 投影任务指令悬浮控件（`_ActionContents`，逻辑基准 `180 × 120`）像素框
+    pub fn project_action_contents_window(&self) -> Option<PixelRect> {
+        self.project_addon("_ActionContents")
+    }
+
+    /// 按 `actioncontents.uld` 精确逻辑坐标投影 `_ActionContents` 内部任务指令按钮外金框（48×48）：
+    /// - `Single` `slot_index = 0` → `(68, 26, 48, 48)`（中心 `(92, 50)`）
+    /// - `Dual`   `slot_index = 0`（任务指令 1 / 宇宙稳手）→ `(38, 26, 48, 48)`（中心 `(62, 50)`）
+    /// - `Dual`   `slot_index = 1`（任务指令 2 / 宇宙返回）→ `(93, 26, 48, 48)`（中心 `(117, 50)`）
+    pub fn project_duty_action_slot(
+        &self,
+        mode: DutyActionLayoutMode,
+        slot_index: u8,
+    ) -> Option<PixelRect> {
+        let (lx, ly, lw, lh) = mode.slot_local_rect(slot_index)?;
+        let widget = self.project_action_contents_window()?;
+        let sx = widget.width / DutyActionLayoutMode::WIDGET_BASE_WIDTH;
+        let sy = widget.height / DutyActionLayoutMode::WIDGET_BASE_HEIGHT;
+        Some(PixelRect {
+            x: widget.x + lx * sx,
+            y: widget.y + ly * sy,
+            width: lw * sx,
+            height: lh * sy,
+        })
+    }
+
     /// 计算热键栏外框内部 12 格图标网格区域（扣除编号/锁图标边距，供槽位投影与调试叠画共用）
     pub fn hotbar_grid_rect(bar_rect: PixelRect, layout: HotbarGridLayout) -> PixelRect {
         let (pad_l, pad_r, pad_t, pad_b) = layout.grid_padding_fractions();
@@ -440,5 +497,76 @@ mod tests {
             default_rect,
             projector.project_entry_with_scale(entry, f32::NAN)
         );
+    }
+
+    #[test]
+    fn action_contents_uld_single_and_dual_slot_projection_matches_truth() {
+        use icexiv_data::dat::{AddonAnchor, addon_name_crc};
+
+        let mut entry_bytes = [0u8; 32];
+        entry_bytes[0..4].copy_from_slice(&addon_name_crc("_ActionContents").to_le_bytes());
+        entry_bytes[4..8].copy_from_slice(&50.0f32.to_le_bytes());
+        entry_bytes[8..12].copy_from_slice(&50.0f32.to_le_bytes());
+        entry_bytes[12..16].copy_from_slice(&1.0f32.to_le_bytes());
+        entry_bytes[16..20].copy_from_slice(&0u32.to_le_bytes());
+        entry_bytes[20..22].copy_from_slice(&180u16.to_le_bytes());
+        entry_bytes[22..24].copy_from_slice(&120u16.to_le_bytes());
+        entry_bytes[24] = AddonAnchor::Center as u8;
+        entry_bytes[25] = 3;
+        entry_bytes[27] = 255;
+
+        let mut raw = vec![0u8; 0x70];
+        raw[16..20].copy_from_slice(b"ADDN");
+        raw[0x60..0x64].copy_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&entry_bytes);
+        raw.extend_from_slice(&16u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&2u16.to_le_bytes());
+        raw.extend_from_slice(&4u16.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..4 {
+            raw.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let addon = AddonData::parse(&raw).expect("parse synthetic _ActionContents");
+        let cfg = FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t1\n").expect("cfg parse");
+        let proj =
+            AddonGeometryProjector::new(&addon, &cfg, (1920, 1080), GeometryCalibration::default());
+
+        let win = proj
+            .project_action_contents_window()
+            .expect("_ActionContents rect");
+        // 150% scale on 1920x1080 -> 270x180 centered at (960, 540) -> origin (825, 450)
+        assert!((win.x - 825.0).abs() < 1e-2);
+        assert!((win.y - 450.0).abs() < 1e-2);
+        assert!((win.width - 270.0).abs() < 1e-2);
+        assert!((win.height - 180.0).abs() < 1e-2);
+
+        let single0 = proj
+            .project_duty_action_slot(DutyActionLayoutMode::Single, 0)
+            .expect("single slot 0");
+        assert!((single0.x - (825.0 + 68.0 * 1.5)).abs() < 1e-2);
+        assert!((single0.y - (450.0 + 26.0 * 1.5)).abs() < 1e-2);
+        assert!((single0.width - 48.0 * 1.5).abs() < 1e-2);
+        assert!((single0.height - 48.0 * 1.5).abs() < 1e-2);
+        assert!(
+            proj.project_duty_action_slot(DutyActionLayoutMode::Single, 1)
+                .is_none()
+        );
+
+        let dual0 = proj
+            .project_duty_action_slot(DutyActionLayoutMode::Dual, 0)
+            .expect("dual slot 0");
+        let dual1 = proj
+            .project_duty_action_slot(DutyActionLayoutMode::Dual, 1)
+            .expect("dual slot 1");
+        assert!((dual0.x - (825.0 + 38.0 * 1.5)).abs() < 1e-2);
+        assert!((dual0.y - (450.0 + 26.0 * 1.5)).abs() < 1e-2);
+        assert!((dual1.x - (825.0 + 93.0 * 1.5)).abs() < 1e-2);
+        assert!((dual1.y - (450.0 + 26.0 * 1.5)).abs() < 1e-2);
+        // Center distance = 55.0 logic px * 1.5 = 82.5 px; vertical center at y=50 logic (NOT 60!)
+        let (c0x, c0y) = dual0.center();
+        let (c1x, _) = dual1.center();
+        assert!(((c1x - c0x) - 55.0 * 1.5).abs() < 1e-2);
+        assert!((c0y - (450.0 + 50.0 * 1.5)).abs() < 1e-2);
     }
 }

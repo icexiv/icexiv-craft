@@ -198,7 +198,7 @@ pub const fn action_binding_id(
             HotbarCommandType::Action,
             [19297, 19298, 19299, 19300, 19301, 19302, 19303, 19304],
         ),
-        // 宇宙稳手（所有职业共用 ID 46843；实机通常由任务指令 2 触发）
+        // 宇宙稳手（所有职业共用 ID 46843；实机通常由任务指令 1 / GeneralAction 26 触发）
         ExpertAction::StellarSteadyHand => (HotbarCommandType::Action, [46843; 8]),
     };
 
@@ -215,8 +215,8 @@ pub fn resolve_hotbar_action(
     if cmd_type == HotbarCommandType::CraftAction && cmd_id == 100451 + job.index() as u32 {
         return Some(ExpertAction::DaringTouch);
     }
-    // 宇宙探索任务指令 2（GeneralAction ID 27）也可映射到 StellarSteadyHand
-    if cmd_type == HotbarCommandType::GeneralAction && cmd_id == 27 {
+    // 宇宙探索任务指令 1（GeneralAction ID 26，左格）映射到 StellarSteadyHand
+    if cmd_type == HotbarCommandType::GeneralAction && cmd_id == 26 {
         return Some(ExpertAction::StellarSteadyHand);
     }
 

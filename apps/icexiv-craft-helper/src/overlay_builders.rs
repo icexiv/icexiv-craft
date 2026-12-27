@@ -1,7 +1,10 @@
 use craft_sim::{
     CraftCondition, DoHJob, ExpertAction, LowWinrateSeverity, evaluate_low_winrate_alert,
 };
-use ffprofile::{AddonGeometryProjector, FfxivProfileSnapshot, GeometryCalibration, PixelRect};
+use ffprofile::{
+    AddonGeometryProjector, DutyActionLayoutMode, FfxivProfileSnapshot, GeometryCalibration,
+    PixelRect,
+};
 use icexiv_data::dat::{HotbarGridLayout, Shortcut};
 use overlay::{
     Color, CoordSpace, HudAnchor, HudRow, HudRowStyle, HudSparkline, OverlayLayer,
@@ -63,6 +66,8 @@ const TRACKED_CRAFT_WINDOWS: &[(&str, &str, Color, bool, bool)] = &[
 pub struct DebugOverlayWindowVisibility {
     pub synthesis_open: bool,
     pub character_panel_open: bool,
+    pub action_contents_visible: bool,
+    pub duty_action_layout_mode: DutyActionLayoutMode,
 }
 
 /// 将 `ADDON.DAT` 中的制作/宇宙探索窗口、当前职业热键栏 12 格网格及快捷键标签构建为 `OverlayScene`
@@ -119,6 +124,8 @@ pub fn build_addon_layout_scene_with_live_synthesis(
         DebugOverlayWindowVisibility {
             synthesis_open: live_synthesis_rect.is_some(),
             character_panel_open: false,
+            action_contents_visible: false,
+            duty_action_layout_mode: DutyActionLayoutMode::Dual,
         },
     )
 }
@@ -209,16 +216,118 @@ pub fn build_addon_layout_scene_with_visibility(
         );
     }
 
+    // 1b. `_ActionContents` 任务指令调试框 + 按钮框（仅当当前配方含宇宙稳手充能或正在推荐宇宙稳手时绘制）
+    if visibility.action_contents_visible
+        && let Some(entry) = snapshot.addon.get_by_name("_ActionContents")
+    {
+        let widget_rect = projector.project_entry(entry);
+        let eff_pct = projector.effective_entry_scale(entry) * 100.0;
+        let mode_tag = match visibility.duty_action_layout_mode {
+            DutyActionLayoutMode::Dual => "双槽",
+            DutyActionLayoutMode::Single => "单槽",
+        };
+        let ac_color = Color::rgb(245, 200, 86);
+        scene.push(
+            LAYER_ADDON_LAYOUT,
+            OverlayPrimitive::Rect {
+                space: CoordSpace::WindowFramePixel,
+                x: widget_rect.x,
+                y: widget_rect.y,
+                width: widget_rect.width,
+                height: widget_rect.height,
+                fill: Some(ac_color.with_alpha(20)),
+                stroke: Some((
+                    ac_color.with_alpha(220),
+                    2.0,
+                    StrokeStyle::Dashed {
+                        dash: 6.0,
+                        gap: 4.0,
+                    },
+                )),
+                radius: 3.0,
+            },
+        );
+        scene.push(
+            LAYER_ADDON_LAYOUT,
+            OverlayPrimitive::Label {
+                space: CoordSpace::WindowFramePixel,
+                x: widget_rect.x + 4.0,
+                y: widget_rect.y + widget_rect.height - 20.0,
+                text: format!("任务指令 (_ActionContents · {mode_tag})  {eff_pct:.0}%"),
+                text_color: ac_color,
+                bg_color: Color::LABEL_BG,
+                font_size: 11.0,
+                padding: (4.5, 2.0),
+                radius: 3.0,
+            },
+        );
+
+        let slot_count = match visibility.duty_action_layout_mode {
+            DutyActionLayoutMode::Single => 1u8,
+            DutyActionLayoutMode::Dual => 2u8,
+        };
+        for slot_idx in 0..slot_count {
+            if let Some(slot_rect) =
+                projector.project_duty_action_slot(visibility.duty_action_layout_mode, slot_idx)
+            {
+                let slot_col = if slot_idx == 0 {
+                    Color::AMBER
+                } else {
+                    Color::CYAN
+                };
+                scene.push(
+                    LAYER_ADDON_LAYOUT,
+                    OverlayPrimitive::Rect {
+                        space: CoordSpace::WindowFramePixel,
+                        x: slot_rect.x,
+                        y: slot_rect.y,
+                        width: slot_rect.width,
+                        height: slot_rect.height,
+                        fill: Some(slot_col.with_alpha(32)),
+                        stroke: Some((slot_col.with_alpha(230), 2.0, StrokeStyle::Solid)),
+                        radius: 4.0,
+                    },
+                );
+                let slot_label = if slot_idx == 0 {
+                    vision::duty_action_1_shortcut(&snapshot.keybind)
+                        .map(|s| format!("特殊1 ({})", format_compact_shortcut(s)))
+                        .unwrap_or_else(|| "特殊1".to_string())
+                } else {
+                    snapshot
+                        .keybind
+                        .duty_action_2_shortcut()
+                        .map(|s| format!("特殊2 ({})", format_compact_shortcut(s)))
+                        .unwrap_or_else(|| "特殊2".to_string())
+                };
+                scene.push(
+                    LAYER_ADDON_LAYOUT,
+                    OverlayPrimitive::Label {
+                        space: CoordSpace::WindowFramePixel,
+                        x: slot_rect.x + 2.0,
+                        y: slot_rect.y + slot_rect.height + 2.0,
+                        text: slot_label,
+                        text_color: slot_col,
+                        bg_color: Color::LABEL_BG,
+                        font_size: 10.5,
+                        padding: (3.5, 1.5),
+                        radius: 2.5,
+                    },
+                );
+            }
+        }
+    }
+
     // 2. 当前职业生效热键栏 12 格网格 + 快捷键/技能槽位高亮
     let effective_slots = snapshot
         .hotbar
         .effective_slots_for_job(job.class_job_id(), &snapshot.common);
-    let dispatch_table = SkillDispatchTable::build_with_scale(
+    let dispatch_table = SkillDispatchTable::build_with_scale_and_duty_mode(
         job,
         snapshot,
         frame_size,
         *calibration,
         buffer_to_game_scale,
+        visibility.duty_action_layout_mode,
     );
 
     for bar in 0..10u8 {
@@ -1576,7 +1685,7 @@ pub fn build_expert_copilot_scene(hud: &ExpertHudSnapshot) -> OverlayScene {
             bg_color: Color::rgba(11, 15, 23, 246),
             border_color: border_col,
             title_color: Color::rgb(242, 246, 252),
-            width: if hud.compact_mode { 376.0 } else { 412.0 },
+            width: if hud.compact_mode { 396.0 } else { 424.0 },
             sparkline: (!hud.compact_mode && hud.show_sparkline)
                 .then(|| hud.sparkline.clone())
                 .flatten(),

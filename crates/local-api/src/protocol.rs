@@ -216,6 +216,8 @@ pub struct SystemKeybindsDto {
     pub cancel: Option<String>,
     pub escape: Option<String>,
     pub recipe_note: Option<String>,
+    #[serde(default)]
+    pub duty_action_1: Option<String>,
     pub duty_action_2: Option<String>,
 }
 

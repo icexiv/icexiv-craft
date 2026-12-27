@@ -652,6 +652,7 @@ mod tests {
                 cancel: Some("Num.".to_string()),
                 escape: Some("Esc".to_string()),
                 recipe_note: Some("N".to_string()),
+                duty_action_1: None,
                 duty_action_2: None,
             },
         });

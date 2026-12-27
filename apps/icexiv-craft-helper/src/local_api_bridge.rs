@@ -69,7 +69,7 @@ pub fn build_bindings_snapshot_with_scale(
                 Some(shortcut.to_string()),
                 shortcut.key.is_keyboard_key(),
                 shortcut.key.is_mouse_button(),
-                (*bar < 10).then_some(bar + 1),
+                (*bar < 10).then(|| bar + 1),
                 Some(slot + 1),
                 projected_rect.map(|r| ScreenRectDto {
                     x: r.x,
@@ -86,7 +86,7 @@ pub fn build_bindings_snapshot_with_scale(
                 None,
                 false,
                 false,
-                Some(bar + 1),
+                (*bar < 10).then(|| bar + 1),
                 Some(slot + 1),
                 Some(ScreenRectDto {
                     x: projected_rect.x,
@@ -117,6 +117,7 @@ pub fn build_bindings_snapshot_with_scale(
             cancel: snap.keybind.cancel_shortcut().map(|s| s.to_string()),
             escape: snap.keybind.escape_shortcut().map(|s| s.to_string()),
             recipe_note: snap.keybind.recipe_note_shortcut().map(|s| s.to_string()),
+            duty_action_1: vision::duty_action_1_shortcut(&snap.keybind).map(|s| s.to_string()),
             duty_action_2: snap.keybind.duty_action_2_shortcut().map(|s| s.to_string()),
         })
         .unwrap_or_default();

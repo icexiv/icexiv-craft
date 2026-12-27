@@ -42,7 +42,9 @@ pub use digit_ocr::{
     read_fraction_with_bank, read_fraction_with_family, read_mmss, read_uint, read_uint_with_bank,
     read_uint_with_family, select_dominant_line, split_wide_components,
 };
-pub use dispatch::{ActionDispatch, SkillDispatchTable};
+pub use dispatch::{
+    ActionDispatch, SkillDispatchTable, detect_duty_action_layout_mode, duty_action_1_shortcut,
+};
 pub use exp_bar::{ExpBarReader, ExpBarReading, read_exp_text_row};
 pub use font_bank::{
     FontBank, FontBankError, NativeFontLoadSummary, active_font_bank, init_native_font_bank,

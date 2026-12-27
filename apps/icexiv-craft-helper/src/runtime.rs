@@ -23,7 +23,10 @@ use craft_sim::{
     CraftCondition, CraftSessionOutcome, CrafterProfile, DoHJob, ExpertAction, ExpertRecipeSpec,
     ExpertState, damaged_waterway_component_preset, terminal_winrate,
 };
-use ffprofile::{FfxivProfileSnapshot, GeometryCalibration, PixelRect};
+use ffprofile::{
+    AddonGeometryProjector, DutyActionLayoutMode, FfxivProfileSnapshot, GeometryCalibration,
+    PixelRect,
+};
 use local_api::LocalApiServer;
 use platform::{
     CaptureBackendPreference, PlatformError, default_window_capturer_with_config,
@@ -209,6 +212,7 @@ pub struct RuntimeSamplePayload {
     pub synthesis_relocation_offset: (f32, f32),
     pub synthesis_rois: SynthesisWindowRois,
     pub character_panel_open: bool,
+    pub duty_action_layout_mode: DutyActionLayoutMode,
     pub spec: ExpertRecipeSpec,
     pub tracked_state: ExpertState,
     pub solve_output: Option<ExpertSolveOutput>,
@@ -487,6 +491,7 @@ impl LiveCopilotPipeline {
                 synthesis_relocation_offset: (0.0, 0.0),
                 synthesis_rois,
                 character_panel_open: false,
+                duty_action_layout_mode: DutyActionLayoutMode::Dual,
                 spec: self.tracker.spec().clone(),
                 tracked_state: tracked_state_out,
                 solve_output: self.cached_solve.clone(),
@@ -538,6 +543,7 @@ impl LiveCopilotPipeline {
                 synthesis_relocation_offset: (0.0, 0.0),
                 synthesis_rois,
                 character_panel_open: false,
+                duty_action_layout_mode: DutyActionLayoutMode::Dual,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
                 solve_output: self.cached_solve.clone(),
@@ -731,6 +737,7 @@ impl LiveCopilotPipeline {
                     synthesis_relocation_offset: (0.0, 0.0),
                     synthesis_rois,
                     character_panel_open: false,
+                    duty_action_layout_mode: DutyActionLayoutMode::Dual,
                     spec: self.tracker.spec().clone(),
                     tracked_state: *self.tracker.state(),
                     solve_output: self.cached_solve.clone(),
@@ -965,6 +972,7 @@ impl LiveCopilotPipeline {
             synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois,
             character_panel_open: false,
+            duty_action_layout_mode: DutyActionLayoutMode::Dual,
             spec: sp,
             tracked_state: st,
             solve_output: self.cached_solve.clone(),
@@ -1575,6 +1583,25 @@ fn run_worker_loop(
                 payload.target_is_foreground = target_is_foreground;
                 payload.synthesis_relocation_offset = read_relocation_offset;
                 payload.character_panel_open = character_panel_open;
+                if payload.spec.stellar_steady_hand_charges > 0
+                    || payload.tracked_state.steady_hand_charges > 0
+                {
+                    let duty_proj = AddonGeometryProjector::new(
+                        &snap.addon,
+                        &snap.cfg,
+                        frame_size,
+                        cfg.calibration,
+                    )
+                    .with_buffer_to_game_scale(buffer_to_game_scale);
+                    if let Some(widget_rect) = duty_proj.project_action_contents_window() {
+                        let (mode, _conf) = vision::detect_duty_action_layout_mode(
+                            &captured.image,
+                            widget_rect,
+                            DutyActionLayoutMode::Dual,
+                        );
+                        payload.duty_action_layout_mode = mode;
+                    }
+                }
                 if pipeline.take_need_gcd_baseline_reset()
                     && let Some(det) = gcd_detector.as_mut()
                 {

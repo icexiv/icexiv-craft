@@ -9,7 +9,7 @@ pub mod geometry;
 pub mod locator;
 pub mod profile;
 
-pub use geometry::{AddonGeometryProjector, GeometryCalibration, PixelRect};
+pub use geometry::{AddonGeometryProjector, DutyActionLayoutMode, GeometryCalibration, PixelRect};
 pub use icexiv_data::dat::{HotbarCommandType, Shortcut};
 #[cfg(target_os = "linux")]
 pub use locator::LinuxDataLocator;

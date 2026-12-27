@@ -455,11 +455,11 @@ fn hud_card_wrap_grows_height_keeps_bottom_padding_and_avoids_bottom_border_clip
         s
     };
 
-    // 1. Compact tightened estimate line at compact width 376 must stay single-line (same height as short line)
-    let short_scene = make_scene("满品100%", 376.0);
+    // 1. Compact tightened estimate line at compact width 396 must stay single-line across Linux/Windows/macOS fonts
+    let short_scene = make_scene("满品100%", 396.0);
     let compact_scene = make_scene(
         "满品100% · 均品10500 · 完工100% · CP+0 耐-5 · 剩14步",
-        376.0,
+        396.0,
     );
     let m_short = renderer
         .measure_hud_card_layout(&short_scene, LayerMask::all(), &vp, (1280, 720))
@@ -469,7 +469,7 @@ fn hud_card_wrap_grows_height_keeps_bottom_padding_and_avoids_bottom_border_clip
         .expect("compact layout");
     assert!(
         (m_compact.card_h - m_short.card_h).abs() < 1.0,
-        "compact tightened estimate must fit on 1 line at width=376 (short_h={}, compact_h={})",
+        "compact tightened estimate must fit on 1 line at width=396 (short_h={}, compact_h={})",
         m_short.card_h,
         m_compact.card_h
     );

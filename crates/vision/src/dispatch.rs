@@ -1,9 +1,119 @@
 use craft_sim::{CraftActionMask, DoHJob, ExpertAction};
-use ffprofile::Shortcut;
-use ffprofile::{AddonGeometryProjector, FfxivProfileSnapshot, GeometryCalibration, PixelRect};
+use ffprofile::{
+    AddonGeometryProjector, DutyActionLayoutMode, FfxivProfileSnapshot, GeometryCalibration,
+    PixelRect, Shortcut,
+};
+use icexiv_data::dat::KeybindData;
+use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::{action_level_requirement, resolve_hotbar_action};
+
+/// 直接从 `KEYBIND.DAT` 的公开 `bindings` 字段读取任务指令 1（左格 / 宇宙稳手）快捷键：
+/// 优先 `HOTBAR_CONTENTS_ACT_L`，兼容回退 `CONTENT_ACTION_1` / `CONTENTS_ACTION_1`。
+pub fn duty_action_1_shortcut(keybind: &KeybindData) -> Option<Shortcut> {
+    for key in [
+        "HOTBAR_CONTENTS_ACT_L",
+        "CONTENT_ACTION_1",
+        "CONTENTS_ACTION_1",
+    ] {
+        if let Some(s) = keybind
+            .bindings
+            .get(key)
+            .and_then(|b| b.preferred_shortcut())
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// 约 0.05ms 轻量视觉判别 `_ActionContents` 当前为单槽（`Single`）或双槽（`Dual`）形态：
+/// - 在 180×120 逻辑空间的 `y ∈ [26..74]` 上测量左翼 `[38..66]`、中缝 `[87..92]`、
+///   右翼 `[118..141]` 以及单槽中心框 `[68..116]` 的边缘梯度能量；
+/// - 视觉低置信或区域越界/遮挡时安全回退语义先验 `prior`。
+pub fn detect_duty_action_layout_mode(
+    frame: &RgbaImage,
+    widget_rect: PixelRect,
+    prior: DutyActionLayoutMode,
+) -> (DutyActionLayoutMode, f32) {
+    let (fw, fh) = frame.dimensions();
+    if widget_rect.width < 36.0
+        || widget_rect.height < 24.0
+        || widget_rect.x < 0.0
+        || widget_rect.y < 0.0
+        || widget_rect.x + widget_rect.width > fw as f32 + 1.0
+        || widget_rect.y + widget_rect.height > fh as f32 + 1.0
+    {
+        return (prior, 0.0);
+    }
+
+    let sx = widget_rect.width / DutyActionLayoutMode::WIDGET_BASE_WIDTH;
+    let sy = widget_rect.height / DutyActionLayoutMode::WIDGET_BASE_HEIGHT;
+
+    let sample_luma = |lx: f32, ly: f32| -> f32 {
+        let px = (widget_rect.x + lx * sx)
+            .round()
+            .clamp(0.0, (fw.saturating_sub(1)) as f32) as u32;
+        let py = (widget_rect.y + ly * sy)
+            .round()
+            .clamp(0.0, (fh.saturating_sub(1)) as f32) as u32;
+        let p = frame.get_pixel(px, py);
+        0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])
+    };
+
+    let band_edge_energy = |lx0: f32, lx1: f32, ly0: f32, ly1: f32| -> f32 {
+        let mut sum = 0.0f32;
+        let mut cnt = 0u32;
+        let mut ly = ly0;
+        while ly <= ly1 {
+            let mut lx = lx0;
+            while lx <= lx1 {
+                let c = sample_luma(lx, ly);
+                let rx = sample_luma((lx + 2.0).min(179.0), ly);
+                let dy = sample_luma(lx, (ly + 2.0).min(119.0));
+                sum += (rx - c).abs() + (dy - c).abs();
+                cnt += 1;
+                lx += 3.0;
+            }
+            ly += 3.0;
+        }
+        if cnt > 0 { sum / cnt as f32 } else { 0.0 }
+    };
+
+    // 左右双槽外翼带（仅双槽在此区间有按钮金框与技能图标）
+    let left_wing = band_edge_energy(38.0, 65.0, 26.0, 74.0);
+    let right_wing = band_edge_energy(118.0, 141.0, 26.0, 74.0);
+    // 单槽正中图标与边框带
+    let center_box = band_edge_energy(70.0, 114.0, 26.0, 74.0);
+    // 双槽两按钮之间的中缝带（双槽为空隙，单槽为唯一图标正中心）
+    let center_gap = band_edge_energy(87.0, 92.0, 30.0, 68.0);
+    // 顶部空白区作为背景噪声基线
+    let bg_noise = band_edge_energy(30.0, 150.0, 4.0, 16.0);
+
+    let min_wing = left_wing.min(right_wing);
+    let max_wing = left_wing.max(right_wing);
+    let wing_excess = (min_wing - bg_noise).max(0.0);
+    let center_excess = (center_box - bg_noise).max(0.0);
+    let gap_ratio = center_gap / min_wing.max(1.0);
+
+    // 双槽判定：左右两翼同时具有显著高于背景的边缘能量（且中缝能量不压过双翼）
+    if wing_excess >= 10.0 && min_wing >= 12.0 && gap_ratio <= 1.25 {
+        let conf = ((wing_excess / (wing_excess + 12.0)) * (1.2 - 0.2 * gap_ratio.min(1.0)))
+            .clamp(0.55, 0.99);
+        return (DutyActionLayoutMode::Dual, conf);
+    }
+
+    // 单槽判定：正中区域有清晰按钮边缘，而左右两翼均明显安静
+    if center_excess >= 10.0 && center_box >= 12.0 && max_wing < center_box * 0.50 {
+        let ratio = (1.0 - max_wing / center_box.max(1.0)).clamp(0.0, 1.0);
+        let conf = (0.55 + 0.44 * ratio).clamp(0.55, 0.99);
+        return (DutyActionLayoutMode::Single, conf);
+    }
+
+    // 遮挡或背景纹理过杂时安全回退语义先验
+    (prior, 0.25)
+}
 
 /// 单个制作技能的外部执行通道
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,13 +173,32 @@ impl SkillDispatchTable {
         Self::build_with_scale(job, snapshot, frame_size, calibration, 1.0)
     }
 
-    /// 使用显式 `buffer_to_game_scale` 构建某生产职业的技能派发表
+    /// 使用显式 `buffer_to_game_scale` 构建某生产职业的技能派发表（默认双槽 `_ActionContents` 先验）
     pub fn build_with_scale(
         job: DoHJob,
         snapshot: &FfxivProfileSnapshot,
         frame_size: (u32, u32),
         calibration: GeometryCalibration,
         buffer_to_game_scale: f32,
+    ) -> Self {
+        Self::build_with_scale_and_duty_mode(
+            job,
+            snapshot,
+            frame_size,
+            calibration,
+            buffer_to_game_scale,
+            DutyActionLayoutMode::Dual,
+        )
+    }
+
+    /// 使用显式 `buffer_to_game_scale` 与 `_ActionContents` 单/双槽模式构建某生产职业的技能派发表
+    pub fn build_with_scale_and_duty_mode(
+        job: DoHJob,
+        snapshot: &FfxivProfileSnapshot,
+        frame_size: (u32, u32),
+        calibration: GeometryCalibration,
+        buffer_to_game_scale: f32,
+        duty_mode: DutyActionLayoutMode,
     ) -> Self {
         let projector =
             AddonGeometryProjector::new(&snapshot.addon, &snapshot.cfg, frame_size, calibration)
@@ -132,19 +261,33 @@ impl SkillDispatchTable {
             *daring = hasty_dispatch;
         }
 
-        // 若宇宙稳手（任务指令 2）未放在常规热键栏但绑定了 HOTBAR_CONTENTS_ACT_R，则接入快捷键
+        // 宇宙稳手（StellarSteadyHand）派发优先级：
+        // 1. 常规热键栏已放 `Action 46843` / `GeneralAction 26` 且绑定了快捷键（保持原状）；
+        // 2. `_ActionContents` 任务指令 1（双槽左格 / 单槽居中格）：
+        //    - 已绑 `HOTBAR_CONTENTS_ACT_L` -> `Keybind { bar: 255, slot: 0, projected_rect }`；
+        //    - 未绑快捷键但 `_ActionContents` 可投影 -> `HotbarClick { bar: 255, slot: 0, projected_rect }`
+        //      （绝不误报「未在快捷栏」，且 Overlay 精准高亮按钮）；
+        // 3. 常规热键栏未绑快捷键的 `46843` / `GeneralAction 26` -> `HotbarClick`（若 `_ActionContents` 不可用）。
         if let Some((_, steady)) = best
             .iter_mut()
             .find(|(a, _)| *a == ExpertAction::StellarSteadyHand)
-            && !steady.is_available()
-            && let Some(shortcut) = snapshot.keybind.duty_action_2_shortcut()
+            && !steady.is_keybind()
         {
-            *steady = ActionDispatch::Keybind {
-                shortcut,
-                bar: 255,
-                slot: 1,
-                projected_rect: None,
-            };
+            let duty_rect = projector.project_duty_action_slot(duty_mode, 0);
+            if let Some(shortcut) = duty_action_1_shortcut(&snapshot.keybind) {
+                *steady = ActionDispatch::Keybind {
+                    shortcut,
+                    bar: 255,
+                    slot: 0,
+                    projected_rect: duty_rect,
+                };
+            } else if let Some(projected_rect) = duty_rect {
+                *steady = ActionDispatch::HotbarClick {
+                    bar: 255,
+                    slot: 0,
+                    projected_rect,
+                };
+            }
         }
 
         Self {

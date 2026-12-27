@@ -482,6 +482,14 @@ pub fn run_render_audit(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     render_winfix3_fullscreen_tip_png(&fullscreen_tip_path)?;
     written.push(fullscreen_tip_path);
 
+    let refactor_duty_path = out_dir.join("refactor-duty-overlay.png");
+    render_refactor_duty_overlay_png(&refactor_duty_path)?;
+    written.push(refactor_duty_path);
+
+    let refactor_suspended_path = out_dir.join("refactor-suspended-ui.png");
+    render_refactor_suspended_ui_png(&refactor_suspended_path)?;
+    written.push(refactor_suspended_path);
+
     Ok(written)
 }
 
@@ -809,6 +817,257 @@ pub fn render_winfix3_fullscreen_tip_png(out_path: &Path) -> Result<(), String> 
         }
     }
     composite.save(out_path).map_err(|e| e.to_string())
+}
+
+/// Headless render (`1440×820`) verifying:
+/// - Dual-slot `_ActionContents` debug box + exact ULD left/right button boxes (`y=26..74` in 180×120)
+/// - Recommended `StellarSteadyHand` highlighting left slot (Duty Action 1) with friendly `特殊1` label
+/// - Widened compact HUD card (`396px`, TopRight) and full HUD card (`424px`, TopLeft) with single-line estimate
+pub fn render_refactor_duty_overlay_png(out_path: &Path) -> Result<(), String> {
+    let mk_entry = |name: &str, x_pct: f32, y_pct: f32, w: u16, h: u16, scale: f32| {
+        let mut b = [0u8; 32];
+        b[0..4].copy_from_slice(&icexiv_data::dat::addon::addon_name_crc(name).to_le_bytes());
+        b[4..8].copy_from_slice(&x_pct.to_le_bytes());
+        b[8..12].copy_from_slice(&y_pct.to_le_bytes());
+        b[12..16].copy_from_slice(&scale.to_le_bytes());
+        b[16..20].copy_from_slice(&0u32.to_le_bytes());
+        b[20..22].copy_from_slice(&w.to_le_bytes());
+        b[22..24].copy_from_slice(&h.to_le_bytes());
+        b[24] = icexiv_data::dat::AddonAnchor::Center as u8;
+        b[25] = 3;
+        b[27] = 255;
+        b
+    };
+    let entries = [
+        mk_entry("Synthesis", 50.0, 38.0, 476, 379, 1.0),
+        mk_entry("_ActionContents", 50.0, 74.0, 180, 120, 1.3),
+        mk_entry("_ParameterWidget", 50.0, 88.0, 512, 44, 1.0),
+        mk_entry("_Exp", 50.0, 96.0, 486, 44, 1.0),
+    ];
+    let mut raw_addon = vec![0u8; 0x70];
+    raw_addon[16..20].copy_from_slice(b"ADDN");
+    raw_addon[0x60..0x64].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    for eb in &entries {
+        raw_addon.extend_from_slice(eb);
+    }
+    raw_addon.extend_from_slice(&16u32.to_le_bytes());
+    raw_addon.extend_from_slice(&1u32.to_le_bytes());
+    raw_addon.extend_from_slice(&2u16.to_le_bytes());
+    raw_addon.extend_from_slice(&4u16.to_le_bytes());
+    raw_addon.extend_from_slice(&0u32.to_le_bytes());
+    for _ in 0..4 {
+        raw_addon.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let addon = icexiv_data::dat::AddonData::parse(&raw_addon).map_err(|e| e.to_string())?;
+    let cfg = icexiv_data::dat::FfxivCfg {
+        screen_width: 1440,
+        screen_height: 820,
+        ..Default::default()
+    };
+    let snap = ffprofile::FfxivProfileSnapshot {
+        config_dir: PathBuf::from("mock"),
+        character_dir: PathBuf::from("mock/SYNTHETIC_DUTY"),
+        character_id: "SYNTHETIC_DUTY".to_string(),
+        cfg,
+        addon,
+        hotbar: icexiv_data::dat::HotbarData::default(),
+        common: icexiv_data::dat::CommonDat::default(),
+        keybind: icexiv_data::dat::KeybindData::default(),
+        file_timestamps: Default::default(),
+        loaded_at: std::time::SystemTime::now(),
+    };
+    let proj = ffprofile::AddonGeometryProjector::new(
+        &snap.addon,
+        &snap.cfg,
+        (1440, 820),
+        ffprofile::GeometryCalibration::default(),
+    );
+    let duty_slot_0 = proj
+        .project_duty_action_slot(ffprofile::DutyActionLayoutMode::Dual, 0)
+        .expect("dual slot 0");
+
+    let make_hud_state = |compact: bool, anchor: OverlayAnchor| {
+        let mut s = AppState::audit_live_state(false, false);
+        s.config.overlay_anchor = anchor;
+        s.config.overlay_compact_mode = compact;
+        s.dat_snapshot = Some(snap.clone());
+        s.live.frame_size = Some((1440, 820));
+        s.live.recipe_id = Some(38124);
+        s.live.recipe_name = "统一规格的强化纤维".to_string();
+        s.live.recipe_category = crate::state::RecipeCategory::Cosmic;
+        s.live.cosmic_steady_hand_charges = 2;
+        s.live.duty_action_layout_mode = ffprofile::DutyActionLayoutMode::Dual;
+        s.live.step = 9;
+        s.live.progress = vision::ValuePair::new(5400, 12300);
+        s.live.quality = vision::ValuePair::new(1650, 2500);
+        s.live.target_quality = 2500;
+        s.live.durability = vision::ValuePair::new(40, 60);
+        s.live.cp = vision::ValuePair::new(480, 664);
+        s.live.synthesis_window_rect = Some(ffprofile::PixelRect::new(482.0, 122.0, 476.0, 379.0));
+        s.live.synthesis_rois = vision::SynthesisWindowRois::default().with_normal_hq_offset();
+        s.live.last_observation = Some(vision::SynthesisObservation {
+            window_open: true,
+            step: Some(9),
+            durability: Some(vision::ValuePair::new(40, 60)),
+            progress: Some(vision::ValuePair::new(5400, 12300)),
+            quality: Some(vision::ValuePair::new(1650, 2500)),
+            cp: Some(vision::ValuePair::new(480, 664)),
+            condition: Some(craft_sim::CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.98,
+        });
+        s.live.last_exp_bar = Some(vision::ExpBarReading {
+            job: Some(craft_sim::DoHJob::Wvr),
+            level: Some(100),
+            job_score: 0.97,
+            level_confidence: 0.96,
+            ..Default::default()
+        });
+        if let Some(top1) = s.live.recommendations.first_mut() {
+            top1.action = craft_sim::ExpertAction::StellarSteadyHand;
+            top1.name_cn = "宇宙稳手".to_string();
+            top1.keybind = Some("特殊1".to_string());
+            top1.hotbar_slot_rect = Some(duty_slot_0);
+            top1.missing_from_hotbar = false;
+            top1.reason_tag = "稳手必中".to_string();
+            top1.expected_quality = 10500;
+            top1.win_prob = 1.0;
+            top1.completion_prob = 1.0;
+            top1.delta_cp = 0;
+            top1.delta_durability = -5;
+        }
+        s
+    };
+
+    let compact_state = make_hud_state(true, OverlayAnchor::TopRight);
+    let full_state = make_hud_state(false, OverlayAnchor::TopLeft);
+
+    let mut scene = compact_state.build_live_overlay_scene();
+    scene.extend_from(build_expert_copilot_scene(
+        &full_state.build_overlay_hud_snapshot(),
+    ));
+
+    let renderer = match overlay_cjk_font_bytes() {
+        Some(bytes) => overlay::OverlayRenderer::with_font_bytes(bytes),
+        None => overlay::OverlayRenderer::new_with_system_fonts(),
+    };
+    let viewport = overlay::OverlayViewport::for_offline_preview(1440, 820, 1440, 820);
+    let rendered =
+        renderer.render_to_size(&scene, overlay::LayerMask::all(), &viewport, (1440, 820));
+
+    let mut canvas = RgbaImage::from_pixel(1440, 820, image::Rgba([22, 27, 36, 255]));
+    for y in 0..820u32 {
+        for x in 0..1440u32 {
+            let idx = ((y * 1440 + x) * 4) as usize;
+            let sr = rendered.rgba_premul[idx] as f32;
+            let sg = rendered.rgba_premul[idx + 1] as f32;
+            let sb = rendered.rgba_premul[idx + 2] as f32;
+            let sa = rendered.rgba_premul[idx + 3] as f32 / 255.0;
+            let bg = canvas.get_pixel(x, y).0;
+            let inv = 1.0 - sa;
+            canvas.put_pixel(
+                x,
+                y,
+                image::Rgba([
+                    (sr + bg[0] as f32 * inv).clamp(0.0, 255.0) as u8,
+                    (sg + bg[1] as f32 * inv).clamp(0.0, 255.0) as u8,
+                    (sb + bg[2] as f32 * inv).clamp(0.0, 255.0) as u8,
+                    255,
+                ]),
+            );
+        }
+    }
+    canvas.save(out_path).map_err(|e| e.to_string())
+}
+
+/// Headless render (`1180×820`) verifying `SessionPhase::Suspended` consistency between
+/// sidebar「当前实时」(`挂起 · 等待制作窗 (#21)`), top status badge (`挂起中`), and
+/// sidebar「最近记录」top row (`统一规格的强化纤维 · 21步 · 制作中`).
+pub fn render_refactor_suspended_ui_png(out_path: &Path) -> Result<(), String> {
+    let mut state = AppState::audit_live_state(false, false);
+    if let Some(ref mut snap) = state.dat_snapshot {
+        snap.cfg =
+            icexiv_data::dat::FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t0\nScreenMode\t1\n")
+                .unwrap_or_default();
+    }
+    state.live.monitoring = true;
+    state.live.window_connected = true;
+    state.live.session_phase = craft_session::SessionPhase::Suspended;
+    state.live.is_crafting = false;
+    state.live.is_settling = false;
+    state.live.terminal_outcome = None;
+    state.live.recipe_id = Some(38124);
+    state.live.recipe_name = "统一规格的强化纤维".to_string();
+    state.live.step = 21;
+    state.live.window_status_text = "制作挂起 · 等待制作窗恢复 (#21)".to_string();
+    state.live.recommendations.clear();
+
+    // Insert matching active `in_progress` row at the top of isolated `history_db`
+    let now_s = telemetry::unix_now_secs();
+    let new_sess = telemetry::NewHistorySession {
+        id: "craft_suspended_audit_001".to_string(),
+        started_at: now_s,
+        recipe_id: Some(38124),
+        recipe_name: "统一规格的强化纤维".to_string(),
+        conditions_flag: craft_sim::STANDARD_CONDITIONS_FLAG,
+        rlvl: 750,
+        is_expert: false,
+        is_collectable: false,
+        splendorous_175: false,
+        cosmic_steady_hand_charges: 2,
+        max_progress: 12300,
+        max_quality: 2500,
+        target_quality: None,
+        max_durability: 60,
+        job_id: 13,
+        job_level: 100,
+        craftsmanship: 5634,
+        control: 5629,
+        cp: 664,
+        specialist: true,
+        model_id: "craft-rl-v1".to_string(),
+        model_abi: 5,
+        model_sha256: "abcdef012345".to_string(),
+        engine: "RL-SH".to_string(),
+        solver_mode: telemetry::TelemetrySolverMode::RlPuct,
+        solver_strategy: telemetry::TelemetrySolverStrategy::Auto,
+        speed_pref: 0.5,
+        budget_ms: 50,
+        app_version: state.identity.version.clone(),
+        platform: telemetry::current_platform_slug(),
+    };
+    let _ = state.history_db.begin_session(&new_sess);
+    let step21 = telemetry::HistoryStep {
+        step: 21,
+        dt: 42_000,
+        condition: craft_sim::CraftCondition::Normal,
+        progress: 9200,
+        quality: 2500,
+        durability: 30,
+        cp: 240,
+        buffs_mask: 0,
+        sturdy_streak: 0,
+        physics_residual_ok: true,
+        inferred_action: None,
+        mode: Some("auto".to_string()),
+        speed_pref: Some(0.5),
+        top3: Vec::new(),
+        winrate: Some(0.98),
+    };
+    let _ = state.history_db.update_session_progress(
+        &new_sess.id,
+        &telemetry::HistoryProgressUpdate {
+            steps: &[step21],
+            final_progress: 9200,
+            final_quality: 2500,
+            total_steps: 21,
+        },
+    );
+    state.refresh_history_cache();
+
+    let (img, _) = render_state_to_image(&mut state, 1180, 820);
+    img.save(out_path).map_err(|e| e.to_string())
 }
 
 /// Generate the 4 `--sim` vs production headless QA PNGs completely headlessly into `out_dir`:

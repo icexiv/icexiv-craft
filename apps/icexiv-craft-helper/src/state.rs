@@ -21,8 +21,8 @@ use craft_sim::{
 };
 use eframe::egui;
 use ffprofile::{
-    CharacterDir, FfxivProfileSnapshot, LocatedPath, LocationSource, PixelRect,
-    config_dir_from_process_path, config_dirs_from_game_dir, default_data_locator,
+    CharacterDir, DutyActionLayoutMode, FfxivProfileSnapshot, LocatedPath, LocationSource,
+    PixelRect, config_dir_from_process_path, config_dirs_from_game_dir, default_data_locator,
     discover_characters, game_dir_from_process_path, resolve_config_dir_input, sanitize_path_input,
 };
 use local_api::LocalApiServer;
@@ -284,6 +284,7 @@ pub struct LiveCraftView {
     pub recipe_name: String,
     pub recipe_category: RecipeCategory,
     pub cosmic_steady_hand_charges: u8,
+    pub duty_action_layout_mode: DutyActionLayoutMode,
     pub step: u16,
     pub condition: CraftCondition,
     pub progress: ValuePair,
@@ -336,6 +337,7 @@ impl LiveCraftView {
             recipe_name: String::new(),
             recipe_category: RecipeCategory::NormalHq,
             cosmic_steady_hand_charges: 0,
+            duty_action_layout_mode: DutyActionLayoutMode::Dual,
             step: 0,
             condition: CraftCondition::Normal,
             progress: ValuePair { current: 0, max: 0 },
@@ -1546,12 +1548,13 @@ impl AppState {
                 .unwrap_or((1920, 1080))
         });
         let dispatch_table = self.dat_snapshot.as_ref().map(|snap| {
-            SkillDispatchTable::build_with_scale(
+            SkillDispatchTable::build_with_scale_and_duty_mode(
                 self.config.selected_job,
                 snap,
                 frame_size,
                 self.config.roi_calibration,
                 self.live.buffer_to_game_scale,
+                self.live.duty_action_layout_mode,
             )
         });
         for rec in &mut self.live.recommendations {
@@ -1575,6 +1578,7 @@ impl AppState {
         self.live.synthesis_relocation_offset = payload.synthesis_relocation_offset;
         self.live.synthesis_rois = payload.synthesis_rois;
         self.live.character_panel_open = payload.character_panel_open;
+        self.live.duty_action_layout_mode = payload.duty_action_layout_mode;
         self.live.last_observation = Some(payload.observation.clone());
         self.live.last_exp_bar = Some(payload.exp_bar.clone());
         self.overlay_backend
@@ -1730,12 +1734,13 @@ impl AppState {
         // Build real SkillDispatchTable for keycaps + Overlay hotbar highlight rects (with DPI scale).
         let dat_loaded = self.dat_snapshot.is_some();
         let dispatch_table = self.dat_snapshot.as_ref().map(|snap| {
-            SkillDispatchTable::build_with_scale(
+            SkillDispatchTable::build_with_scale_and_duty_mode(
                 self.config.selected_job,
                 snap,
                 payload.frame_size,
                 self.config.roi_calibration,
                 payload.buffer_to_game_scale,
+                self.live.duty_action_layout_mode,
             )
         });
         if let Some(ref out) = payload.solve_output {
@@ -2586,9 +2591,17 @@ impl AppState {
             .last_observation
             .as_ref()
             .is_some_and(|o| o.window_open);
+        let action_contents_visible = self.live.cosmic_steady_hand_charges > 0
+            || self
+                .live
+                .recommendations
+                .iter()
+                .any(|r| r.action == ExpertAction::StellarSteadyHand);
         let visibility = DebugOverlayWindowVisibility {
             synthesis_open,
             character_panel_open: self.live.character_panel_open,
+            action_contents_visible,
+            duty_action_layout_mode: self.live.duty_action_layout_mode,
         };
 
         if let Some(ref snap) = self.dat_snapshot {
@@ -4788,6 +4801,7 @@ impl AppState {
             recipe_name: "损毁的水道部件".to_string(),
             recipe_category: RecipeCategory::Expert,
             cosmic_steady_hand_charges: 0,
+            duty_action_layout_mode: DutyActionLayoutMode::Dual,
             step: 14,
             condition: CraftCondition::Sturdy,
             progress: ValuePair {
@@ -5352,9 +5366,6 @@ fn resolve_action_keybind_and_rect(
     action: ExpertAction,
     table: Option<&SkillDispatchTable>,
 ) -> (Option<String>, Option<PixelRect>) {
-    if action == ExpertAction::StellarSteadyHand {
-        return (Some("任务指令2".to_string()), None);
-    }
     let disp = table.map(|t| t.get(action));
     match disp {
         Some(ActionDispatch::Keybind {
@@ -5362,6 +5373,11 @@ fn resolve_action_keybind_and_rect(
             projected_rect,
             ..
         }) => (Some(shortcut.to_string()), *projected_rect),
+        Some(ActionDispatch::HotbarClick {
+            bar: 255,
+            slot,
+            projected_rect,
+        }) => (Some(format!("特殊{}", slot + 1)), Some(*projected_rect)),
         Some(ActionDispatch::HotbarClick {
             bar,
             slot,

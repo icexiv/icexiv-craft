@@ -17,11 +17,14 @@ from training.run_m4_pipeline import (
     build_execution_plan,
     compute_replay_window_shards,
     compute_shard_policy_weights,
+    compute_val_ood_score,
+    cooldown_round_lr_bounds,
     latest_reanalyze_round_for,
     parse_actor_stdout,
     parse_args,
     prune_expired_round_artifacts,
     run_m4_pipeline,
+    select_best_round,
     select_reanalyze_source_rounds,
 )
 from training.shard_format import (
@@ -63,10 +66,16 @@ class TestM4Pipeline(unittest.TestCase):
             cfg = parse_args(["--preset", name, "--run-dir", f"/tmp/test_m4_{name}"])
             self.assertEqual(cfg.preset, name)
             self.assertEqual(cfg.rounds, PRESETS[name].rounds)
+            self.assertEqual(cfg.cooldown_rounds, PRESETS[name].cooldown_rounds)
             self.assertEqual(cfg.val_pure_sims, 0)
-            self.assertEqual(cfg.cooldown_steps, 0)  # auto exact cooldown steps
+            self.assertAlmostEqual(cfg.muon_weight_decay, 1e-2)
+            self.assertAlmostEqual(cfg.c_scale, 0.20)
             self.assertIsNone(cfg.preload_to_gpu)  # auto < 4 GiB
-        self.assertEqual(PRESETS["full"].epochs_per_round, 5)
+        self.assertEqual(PRESETS["full"].rounds, 24)
+        self.assertEqual(PRESETS["full"].cooldown_rounds, 4)
+        self.assertEqual(PRESETS["full"].epochs_per_round, 2)
+        self.assertEqual(PRESETS["full"].calib_episodes, 12000)
+        self.assertEqual(PRESETS["full"].calib_epochs, 4)
 
         custom = parse_args(
             [
@@ -76,10 +85,18 @@ class TestM4Pipeline(unittest.TestCase):
                 "/tmp/test_m4_custom",
                 "--rounds",
                 "5",
+                "--cooldown-rounds",
+                "2",
                 "--replay-window",
                 "3",
                 "--reanalyze-rounds",
                 "2",
+                "--muon-weight-decay",
+                "0.02",
+                "--c-scale",
+                "0.25",
+                "--calib-episodes",
+                "512",
                 "--no-preload-to-gpu",
                 "--keep-all-shards",
                 "--resume",
@@ -87,8 +104,13 @@ class TestM4Pipeline(unittest.TestCase):
             ]
         )
         self.assertEqual(custom.rounds, 5)
+        self.assertEqual(custom.cooldown_rounds, 2)
+        self.assertEqual(custom.resolved_stable_rounds(), 3)
         self.assertEqual(custom.replay_window, 3)
         self.assertEqual(custom.reanalyze_rounds, 2)
+        self.assertAlmostEqual(custom.muon_weight_decay, 0.02)
+        self.assertAlmostEqual(custom.c_scale, 0.25)
+        self.assertEqual(custom.calib_episodes, 512)
         self.assertFalse(custom.preload_to_gpu)
         self.assertTrue(custom.keep_all_shards)
         self.assertTrue(custom.resume)
@@ -397,17 +419,33 @@ class TestM4Pipeline(unittest.TestCase):
                 run_dir=td,
                 preset="smoke",
                 rounds=4,
+                cooldown_rounds=2,
+                epochs_per_round=2,
                 replay_window=3,
                 reanalyze_rounds=1,
+                calib_episodes=256,
                 dry_run=True,
             )
             plan = run_m4_pipeline(cfg)
             self.assertEqual(len(plan["rounds"]), 4)
+            self.assertEqual(plan["stable_rounds"], 2)
+            self.assertEqual(plan["cooldown_rounds"], 2)
             self.assertEqual(plan["rounds"][0]["mode"], "cold_start")
-            self.assertEqual(plan["rounds"][0]["export_source"], "ema")
+            self.assertEqual(plan["rounds"][0]["phase"], "stable")
+            self.assertEqual(plan["rounds"][0]["epochs"], 4)  # Round 0 min 4 epochs
+            self.assertEqual(plan["rounds"][1]["epochs"], 2)
             self.assertTrue(plan["rounds"][0]["disable_swa"])
-            self.assertEqual(plan["cooldown_export_source"], "swa")
-            self.assertEqual(plan["cooldown_swa_start_frac"], 0.50)
+            self.assertTrue(plan["rounds"][1]["disable_swa"])
+            # Online Cooldown rounds R02..R03
+            self.assertEqual(plan["rounds"][2]["phase"], "online_cooldown")
+            self.assertEqual(plan["rounds"][3]["phase"], "online_cooldown")
+            self.assertFalse(plan["rounds"][2]["disable_swa"])
+            self.assertTrue(plan["rounds"][2]["reset_swa"])
+            self.assertFalse(plan["rounds"][3]["disable_swa"])
+            self.assertFalse(plan["rounds"][3]["reset_swa"])
+            self.assertEqual(plan["rounds"][2]["lr_segment"], [1.0, 0.51])
+            self.assertEqual(plan["rounds"][3]["lr_segment"], [0.51, 0.02])
+            self.assertIsNotNone(plan["phase3_calib_dir"])
             # Round 3 window [1, 2, 3] must use r02/reanalyzed_from_r01 + r03/reanalyzed_from_r02 + r03/selfplay
             self.assertEqual(
                 [Path(p).parent.name + "/" + Path(p).name for p in plan["rounds"][3]["replay_window_shards"]],
@@ -418,6 +456,150 @@ class TestM4Pipeline(unittest.TestCase):
             build_execution_plan(M4Config(run_dir=str(Path.cwd() / "bad_m4_dir")))
         with self.assertRaises(ValueError):
             build_execution_plan(M4Config(run_dir=str(Path.home() / ".config" / "bad_m4_dir")))
+
+    def test_m42_online_cooldown_swa_best_stable_and_phase3_freeze_value_calib(self) -> None:
+        # 1. Online cooldown 4-round LR bounds are exact and contiguous: 1.0 -> 0.755 -> 0.51 -> 0.265 -> 0.02
+        bounds = [cooldown_round_lr_bounds(i, 4) for i in range(4)]
+        self.assertAlmostEqual(bounds[0][0], 1.0, places=6)
+        self.assertAlmostEqual(bounds[-1][1], 0.02, places=6)
+        for i in range(3):
+            self.assertAlmostEqual(bounds[i][1], bounds[i + 1][0], places=6)
+
+        # 2. Best-stable selection picks peak round (R19), NOT blindly final round (R23)
+        mk = lambda pf, sf, u_mae: {
+            "val_ood_pure": {"mean_utility": pf, "full_goal_rate": pf, "completion_rate": 0.95, "u_raw_mae": u_mae},
+            "val_ood_search": {"mean_utility": sf, "full_goal_rate": sf, "completion_rate": 0.95, "u_raw_mae": u_mae},
+        }
+        rm = {"0": mk(0.50, 0.55, 0.15), "1": mk(0.82, 0.85, 0.09), "2": mk(0.74, 0.76, 0.13)}
+        self.assertEqual(select_best_round(rm, range(3)), 1)
+        self.assertGreater(
+            compute_val_ood_score(rm["1"]["val_ood_pure"], rm["1"]["val_ood_search"]),
+            compute_val_ood_score(rm["2"]["val_ood_pure"], rm["2"]["val_ood_search"]),
+        )
+
+        # 3. Multi-round online cooldown accumulates SWA across rounds + Phase 3 freezes backbone bit-for-bit
+        with tempfile.TemporaryDirectory(prefix="m42_online_cd_p3_") as td:
+            root = Path(td)
+            s0 = _make_synthetic_shard(root / "s0.azshard", 128, full_frac=0.5, seed=21)
+            s1 = _make_synthetic_shard(root / "s1.azshard", 128, full_frac=0.5, seed=22)
+
+            # Stable R0
+            r0 = run_training(
+                TrainConfig(
+                    train_shards=(str(s0),),
+                    out_dir=str(root / "r0"),
+                    hidden_dim=32,
+                    num_blocks=1,
+                    epochs=2,
+                    batch_size=64,
+                    precision="fp32",
+                    disable_swa=True,
+                    export_source="ema",
+                    export_dtypes=(),
+                    verify_exports=False,
+                    warmup_steps=1,
+                    wsd_total_steps=200,
+                    stable_frac=0.99,
+                    device="cpu",
+                    seed=100,
+                )
+            )
+            self.assertGreater(r0["blocks_2d_l2_norm"], 0.0)
+            self.assertGreater(r0["value_max_abs"], 0.0)
+            self.assertIn("blocks_2d_l2_norm", r0["history"][-1])
+            self.assertIn("value_max_abs", r0["history"][-1])
+
+            # Online Cooldown round 0 (1.0 -> 0.51, reset_swa=True, 2 epochs -> 2 SWA snapshots)
+            cd0 = run_training(
+                TrainConfig(
+                    train_shards=(str(s0),),
+                    out_dir=str(root / "cd0"),
+                    hidden_dim=32,
+                    num_blocks=1,
+                    epochs=2,
+                    batch_size=64,
+                    precision="fp32",
+                    disable_swa=False,
+                    swa_start_frac=0.0,
+                    export_source="ema",
+                    export_dtypes=(),
+                    verify_exports=False,
+                    resume_from=r0["checkpoint_path"],
+                    cooldown_steps=4,
+                    lr_segment_start=1.0,
+                    lr_segment_end=0.51,
+                    reset_swa=True,
+                    device="cpu",
+                    seed=101,
+                )
+            )
+            self.assertEqual(cd0["swa_snapshots"], 2)
+            self.assertAlmostEqual(cd0["history"][-1]["lr_scale"], 0.51, places=5)
+
+            # Online Cooldown round 1 (0.51 -> 0.02, reset_swa=False -> keeps cd0's 2 + adds 2 = 4 snaps)
+            cd1 = run_training(
+                TrainConfig(
+                    train_shards=(str(s1),),
+                    out_dir=str(root / "cd1"),
+                    hidden_dim=32,
+                    num_blocks=1,
+                    epochs=2,
+                    batch_size=64,
+                    precision="fp32",
+                    disable_swa=False,
+                    swa_start_frac=0.0,
+                    export_source="ema",
+                    export_dtypes=(),
+                    verify_exports=False,
+                    resume_from=cd0["checkpoint_path"],
+                    cooldown_steps=4,
+                    lr_segment_start=0.51,
+                    lr_segment_end=0.02,
+                    reset_swa=False,
+                    device="cpu",
+                    seed=102,
+                )
+            )
+            self.assertEqual(cd1["swa_snapshots"], 4)
+            self.assertAlmostEqual(cd1["history"][-1]["lr_scale"], 0.02, places=5)
+
+            # Phase 3 frozen-backbone value calibration: stem/film/blocks/head_ln/policy_head
+            # MUST remain bit-for-bit identical while value_head updates!
+            before_sd = torch.load(cd1["checkpoint_path"], map_location="cpu", weights_only=False)["model_state_dict"]
+            p3 = run_training(
+                TrainConfig(
+                    train_shards=(str(s1),),
+                    out_dir=str(root / "p3"),
+                    hidden_dim=32,
+                    num_blocks=1,
+                    epochs=3,
+                    batch_size=64,
+                    precision="fp32",
+                    mix_alpha=0.0,
+                    disable_swa=True,
+                    export_source="model",
+                    export_dtypes=("fp32",),
+                    verify_exports=True,
+                    resume_from=cd1["checkpoint_path"],
+                    freeze_backbone_value_only=True,
+                    value_calib_lr=5e-4,
+                    device="cpu",
+                    seed=103,
+                )
+            )
+            after_sd = torch.load(p3["checkpoint_path"], map_location="cpu", weights_only=False)["model_state_dict"]
+            self.assertTrue(p3["freeze_backbone_value_only"])
+            for k in before_sd:
+                if k.startswith("value_head."):
+                    self.assertFalse(
+                        torch.equal(before_sd[k], after_sd[k]),
+                        f"expected value_head param {k} to update during Phase 3 calibration",
+                    )
+                else:
+                    self.assertTrue(
+                        torch.equal(before_sd[k], after_sd[k]),
+                        f"frozen param {k} changed during --freeze-backbone-value-only!",
+                    )
 
     def test_parse_actor_stdout(self) -> None:
         sample = (

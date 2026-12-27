@@ -95,6 +95,19 @@ class TestModelAndLoss(unittest.TestCase):
         self.assertLess(e_zero, 0.04)
         self.assertGreater(e_one, 0.96)
 
+        # Model defaults: U_raw uses sigma_ratio=0.50 (halving {0,1} endpoint bias to ~0.011),
+        # while E_steps keeps sigma_ratio=0.75.
+        net = CraftV1Net(CraftV1Config(hidden_dim=32, num_blocks=1))
+        self.assertAlmostEqual(net.hl_u.sigma_ratio, 0.50, places=6)
+        self.assertAlmostEqual(net.hl_steps.sigma_ratio, 0.75, places=6)
+        p_net_u = net.hl_u.target_probs(torch.tensor([0.0, 0.5, 1.0]))
+        e_net_zero = float((p_net_u[0] * net.hl_u.centers).sum().item())
+        e_net_mid = float((p_net_u[1] * net.hl_u.centers).sum().item())
+        e_net_one = float((p_net_u[2] * net.hl_u.centers).sum().item())
+        self.assertLess(e_net_zero, 0.015)
+        self.assertAlmostEqual(e_net_mid, 0.5, places=5)
+        self.assertGreater(e_net_one, 0.985)
+
         hl_s = HLGaussCodec(0.0, 160.0, num_bins=16, sigma_ratio=0.75)
         self.assertAlmostEqual(float(hl_s.centers[0].item()), 0.0, places=5)
         self.assertAlmostEqual(float(hl_s.centers[-1].item()), 160.0, places=5)
@@ -216,9 +229,16 @@ class TestOptimAndSchedules(unittest.TestCase):
         by_name = {g["name"]: g for g in opt.param_groups}
         self.assertTrue(by_name["muon_blocks_2d"]["is_muon"])
         self.assertAlmostEqual(by_name["muon_blocks_2d"]["lr"], 1.2e-2)
+        self.assertAlmostEqual(by_name["muon_blocks_2d"]["weight_decay"], 1e-2)
         self.assertFalse(by_name["adamw_film_2d"]["is_muon"])
         self.assertAlmostEqual(by_name["adamw_film_2d"]["weight_decay"], 1e-2)
+        self.assertAlmostEqual(by_name["adamw_other_2d"]["weight_decay"], 1e-4)
         self.assertAlmostEqual(by_name["adamw_1d"]["weight_decay"], 0.0)
+
+        opt_custom = build_muon_adamw_optimizer(model, muon_weight_decay=2.5e-2, weight_decay=5e-4)
+        by_custom = {g["name"]: g for g in opt_custom.param_groups}
+        self.assertAlmostEqual(by_custom["muon_blocks_2d"]["weight_decay"], 2.5e-2)
+        self.assertAlmostEqual(by_custom["adamw_other_2d"]["weight_decay"], 5e-4)
 
     def test_wsd_resume_and_standalone_decay(self) -> None:
         model = CraftV1Net(CraftV1Config(hidden_dim=64, num_blocks=2))
@@ -252,6 +272,19 @@ class TestOptimAndSchedules(unittest.TestCase):
         for _ in range(10):
             sched2.step()
         self.assertAlmostEqual(sched2.lr_scale(), 0.02, places=6)
+
+        # Multi-round linear segment annealing + state_dict round-trip
+        sched2.enter_linear_segment(1.0, 0.51, 10)
+        self.assertAlmostEqual(sched2.lr_scale(), 1.0, places=6)
+        for _ in range(5):
+            sched2.step()
+        self.assertAlmostEqual(sched2.lr_scale(), 0.755, places=6)
+        saved_seg = sched2.state_dict()
+        sched3 = WSDScheduler(opt, total_steps=10)
+        sched3.load_state_dict(saved_seg)
+        for _ in range(5):
+            sched3.step()
+        self.assertAlmostEqual(sched3.lr_scale(), 0.51, places=6)
 
     def test_tail_swa_online_ema_and_model_soup(self) -> None:
         cfg = CraftV1Config(hidden_dim=32, num_blocks=1)

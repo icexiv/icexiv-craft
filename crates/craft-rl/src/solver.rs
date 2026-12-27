@@ -2015,7 +2015,7 @@ impl ExpertOnlineSolver {
             None
         };
 
-        // 对所有合法动作按低裕度 ProgressFinishOracle 确定性完工安全掩码 + 低耐生存护栏分级
+        // 对所有合法动作按低裕度 ProgressFinishOracle 确定性完工安全掩码 + 低耐生存护栏/满耐无效回耐分级
         let mut ranked: Vec<(bool, bool, bool, f32, ExpertAction)> = eval
             .priors
             .iter()
@@ -2023,7 +2023,8 @@ impl ExpertOnlineSolver {
                 let oracle_unsafe = oracle_safe
                     .as_ref()
                     .is_some_and(|os| !os.mask[action.bit_index() as usize]);
-                let lethal_or_gamble = is_rl_guarded_hazard(state, spec, action, has_recovery);
+                let lethal_or_gamble = is_rl_guarded_hazard(state, spec, action, has_recovery)
+                    || is_dominated_full_dur_mend(state, spec, action);
                 let p_gain = ExpertSim::progress_gain(state, spec, action);
                 let q_gain = ExpertSim::quality_gain(state, spec, action);
                 let det_finish = state.buffs.final_appraisal == 0
@@ -4583,8 +4584,21 @@ fn filter_legal_for_model(
     legal
 }
 
+/// 物理上严格劣势的满耐久回耐动作（耐久已满时释放精修/掌握以外的回耐纯烧 CP 零收益）。
+#[inline]
+fn is_dominated_full_dur_mend(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    action: ExpertAction,
+) -> bool {
+    matches!(
+        action,
+        ExpertAction::ImmaculateMend | ExpertAction::MasterMend
+    ) && state.durability >= spec.max_durability
+}
+
 /// 零堆分配栈上合法动作枚举 + 低耐生存护栏过滤（可选叠加 ProgressFinishOracle 安全掩码）：
-/// 若存在安全动作则剪除即刻炸炉、低耐赌命及不可确定性完工死路，否则完整保留优雅回退集合。
+/// 若存在安全动作则剪除即刻炸炉、低耐赌命、满耐无效回耐及不可确定性完工死路，否则完整保留优雅回退集合。
 #[inline]
 fn legal_safe_actions_stack(
     state: &ExpertState,
@@ -4617,7 +4631,8 @@ fn legal_safe_actions_stack(
             all_legal[all_len] = act;
             all_len += 1;
             all_mask[i] = true;
-            let hazard = is_rl_guarded_hazard(state, spec, act, has_recovery);
+            let hazard = is_rl_guarded_hazard(state, spec, act, has_recovery)
+                || is_dominated_full_dur_mend(state, spec, act);
             if !hazard {
                 safe_legal[safe_len] = act;
                 safe_len += 1;

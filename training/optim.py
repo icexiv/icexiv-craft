@@ -183,6 +183,7 @@ def build_muon_adamw_optimizer(
     muon_lr: float = 1.2e-2,
     adamw_lr: float = 1.5e-3,
     weight_decay: float = 1e-4,
+    muon_weight_decay: float = 1e-2,
     film_weight_decay: float = 1e-2,
     momentum: float = 0.95,
     ns_steps: int = 5,
@@ -196,7 +197,7 @@ def build_muon_adamw_optimizer(
             "is_muon": True,
             "lr": muon_lr,
             "base_lr": muon_lr,
-            "weight_decay": weight_decay,
+            "weight_decay": muon_weight_decay,
         },
         {
             "name": "adamw_film_2d",
@@ -278,6 +279,7 @@ class WSDScheduler:
         self._standalone_decay_start: Optional[int] = None
         self._standalone_decay_steps: Optional[int] = None
         self._standalone_start_scale: float = 1.0
+        self._standalone_end_scale: Optional[float] = None
         self._apply_scale()
 
     def ensure_stable_horizon(self, min_decay_start: int) -> None:
@@ -285,6 +287,7 @@ class WSDScheduler:
         target = max(int(min_decay_start), self.step_count + 1)
         self._standalone_decay_start = None
         self._standalone_decay_steps = None
+        self._standalone_end_scale = None
         if self.decay_start < target:
             self.decay_start = target
         if self.total_steps <= self.decay_start:
@@ -296,8 +299,28 @@ class WSDScheduler:
         if decay_steps <= 0:
             raise ValueError(f"decay_steps must be > 0, got {decay_steps}")
         self._standalone_start_scale = self.lr_scale(self.step_count)
+        self._standalone_end_scale = None
         self._standalone_decay_start = self.step_count
         self._standalone_decay_steps = int(decay_steps)
+        self._apply_scale()
+
+    def enter_linear_segment(
+        self,
+        start_scale: float,
+        end_scale: float,
+        segment_steps: int,
+    ) -> None:
+        """Linearly anneal LR scale from `start_scale` to `end_scale` over `segment_steps`.
+
+        Used by multi-round online WSD Cooldown so each round's exact step count sweeps its
+        contiguous slice of `[1.0 -> 0.02]` with zero early saturation or flat tail.
+        """
+        if segment_steps <= 0:
+            raise ValueError(f"segment_steps must be > 0, got {segment_steps}")
+        self._standalone_start_scale = float(start_scale)
+        self._standalone_end_scale = float(end_scale)
+        self._standalone_decay_start = self.step_count
+        self._standalone_decay_steps = int(segment_steps)
         self._apply_scale()
 
     def lr_scale(self, step: Optional[int] = None) -> float:
@@ -305,10 +328,15 @@ class WSDScheduler:
         if self._standalone_decay_start is not None and self._standalone_decay_steps is not None:
             elapsed = max(0, s - self._standalone_decay_start)
             frac = min(1.0, float(elapsed) / float(self._standalone_decay_steps))
-            return max(
-                self.min_lr_ratio,
-                self._standalone_start_scale * (1.0 - frac) + self.min_lr_ratio * frac,
+            end_s = (
+                self.min_lr_ratio
+                if self._standalone_end_scale is None
+                else float(self._standalone_end_scale)
             )
+            lo = min(self._standalone_start_scale, end_s)
+            hi = max(self._standalone_start_scale, end_s)
+            val = self._standalone_start_scale * (1.0 - frac) + end_s * frac
+            return max(lo, min(hi, val))
 
         if self.warmup_steps > 0 and s < self.warmup_steps:
             return float(s + 1) / float(self.warmup_steps)
@@ -343,6 +371,7 @@ class WSDScheduler:
             "standalone_decay_start": self._standalone_decay_start,
             "standalone_decay_steps": self._standalone_decay_steps,
             "standalone_start_scale": self._standalone_start_scale,
+            "standalone_end_scale": self._standalone_end_scale,
         }
 
     def load_state_dict(self, state: Dict) -> None:
@@ -354,6 +383,8 @@ class WSDScheduler:
         self._standalone_decay_start = state.get("standalone_decay_start")
         self._standalone_decay_steps = state.get("standalone_decay_steps")
         self._standalone_start_scale = float(state.get("standalone_start_scale", 1.0))
+        raw_end = state.get("standalone_end_scale")
+        self._standalone_end_scale = None if raw_end is None else float(raw_end)
         self._apply_scale()
 
 

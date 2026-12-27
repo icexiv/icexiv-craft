@@ -265,6 +265,16 @@ impl CurriculumTaskV1 {
         state.quality >= goal_q
     }
 
+    /// True when this task is a pure step-function (no continuous HQ) with positive quality goal.
+    #[inline]
+    pub fn is_pure_step_quality(&self) -> bool {
+        self.utility_weights.w_hq < 1e-5
+            && self
+                .utility_weights
+                .effective_max_quality_goal(&self.spec, self.quality_tiers)
+                > 0
+    }
+
     #[inline]
     pub fn quality_goal(&self) -> u32 {
         self.utility_weights
@@ -292,6 +302,7 @@ pub(crate) struct CleanExdCatalog {
     pub train_lv80_90_expert: Vec<CleanCatalogEntry>,
     pub train_lv91_100: Vec<CleanCatalogEntry>,
     pub train_lv91_100_expert: Vec<CleanCatalogEntry>,
+    pub train_lv91_100_expert_b4: Vec<CleanCatalogEntry>,
     pub train_lv91_100_cosmic: Vec<CleanCatalogEntry>,
     pub train_zero_quality: Vec<CleanCatalogEntry>,
     /// Deduplicated by canonical `(rlvl, max_progress, max_quality, max_durability)` 4-tuple.
@@ -316,6 +327,7 @@ impl CleanExdCatalog {
             train_lv80_90_expert: Vec::new(),
             train_lv91_100: Vec::new(),
             train_lv91_100_expert: Vec::new(),
+            train_lv91_100_expert_b4: Vec::new(),
             train_lv91_100_cosmic: Vec::new(),
             train_zero_quality: Vec::new(),
             val_lv50_64: Vec::new(),
@@ -410,6 +422,13 @@ impl CleanExdCatalog {
                     }
                     if r.is_expert {
                         cat.train_lv91_100_expert.push(entry.clone());
+                        if max_quality > 0
+                            && matches!(max_durability, 50 | 55 | 60 | 65 | 70 | 80)
+                            && r.stellar_steady_hand_charges == 0
+                            && r.material_miracle_charges == 0
+                        {
+                            cat.train_lv91_100_expert_b4.push(entry.clone());
+                        }
                     }
                     cat.train_lv91_100.push(entry);
                 }
@@ -748,39 +767,46 @@ fn sample_durability_for_tier(tier: LevelTier, rng: &mut FastRng) -> u16 {
     }
 }
 
-fn sample_mechanics_for_task(
+fn sample_mechanics_for_task_inner(
     job_level: u8,
     is_expert: bool,
     max_quality: u32,
     entry_ssh_charges: u8,
     entry_mm_charges: u8,
+    compensate_b4_share: bool,
     rng: &mut FastRng,
 ) -> MechanicTags {
     let splendorous_good_bonus = rng.next_f32() < 0.45;
     let specialist = rng.next_f32() < 0.45;
 
-    // Target ~14% overall SSH and ~14% overall MaterialMiracle (eligible on Lv90+ -> ~63% of tasks)
+    // Target ~14% overall SSH and ~14% overall MaterialMiracle across the full curriculum.
+    // When `compensate_b4_share` is true (training tasks outside the ~19% Bucket-4 hard-expert
+    // slice where SSH/MM=0), slightly raise the conditional probability on remaining Lv90+ tasks.
+    let ssh_prob = if compensate_b4_share { 0.28 } else { 0.21 };
+    let mm_prob = if compensate_b4_share { 0.29 } else { 0.22 };
     let ssh_charges = if entry_ssh_charges > 0 && job_level >= 90 {
         entry_ssh_charges.min(4)
-    } else if job_level >= 90 && rng.next_f32() < 0.21 {
+    } else if job_level >= 90 && rng.next_f32() < ssh_prob {
         (1 + rng.gen_usize(4)) as u8
     } else {
         0
     };
     let material_miracle_charges = if entry_mm_charges > 0 && job_level >= 90 {
         entry_mm_charges.min(4)
-    } else if job_level >= 90 && rng.next_f32() < 0.22 {
+    } else if job_level >= 90 && rng.next_f32() < mm_prob {
         (1 + rng.gen_usize(4)) as u8
     } else {
         0
     };
 
     // ~8% Final Appraisal trigger scenarios (positive quality target)
-    let final_appraisal_scenario = max_quality > 0 && rng.next_f32() < 0.085;
+    let fa_prob = if compensate_b4_share { 0.105 } else { 0.085 };
+    let final_appraisal_scenario = max_quality > 0 && rng.next_f32() < fa_prob;
 
     // ~4% Trained Eye over-leveled non-expert scenarios (Lv>=80, !is_expert, Q>0)
+    let te_prob = if compensate_b4_share { 0.135 } else { 0.11 };
     let trained_eye_eligible =
-        !is_expert && max_quality > 0 && job_level >= 80 && rng.next_f32() < 0.11;
+        !is_expert && max_quality > 0 && job_level >= 80 && rng.next_f32() < te_prob;
 
     MechanicTags {
         ssh_charges,
@@ -803,8 +829,13 @@ fn sample_step_cost_u(rng: &mut FastRng) -> f32 {
     }
 }
 
-fn sample_horizon_limit(max_durability: u16, is_expert: bool, rng: &mut FastRng) -> Option<u16> {
-    if rng.next_f32() >= 0.20 {
+fn sample_horizon_limit_with_prob(
+    max_durability: u16,
+    is_expert: bool,
+    prob: f32,
+    rng: &mut FastRng,
+) -> Option<u16> {
+    if rng.next_f32() >= prob {
         return None;
     }
     let (lo, hi) = if max_durability <= 35 {
@@ -920,12 +951,13 @@ pub(crate) fn instantiate_clean_exd_entry(
         return None;
     }
 
-    let mut mechanics = sample_mechanics_for_task(
+    let mut mechanics = sample_mechanics_for_task_inner(
         job_level,
         r.is_expert,
         max_quality,
         r.stellar_steady_hand_charges,
         r.material_miracle_charges,
+        !for_val_ood,
         rng,
     );
     if rr.job_level == 0 || job_level < rr.job_level.saturating_add(10) {
@@ -1041,12 +1073,18 @@ pub(crate) fn instantiate_clean_exd_entry(
         utility_weights,
     };
 
+    let horizon_prob = if for_val_ood { 0.20 } else { 0.245 };
     Some(CurriculumTaskV1 {
         spec,
         quality_tiers,
         utility_weights,
         step_cost_u: sample_step_cost_u(rng),
-        horizon_limit: sample_horizon_limit(max_durability, r.is_expert, rng),
+        horizon_limit: sample_horizon_limit_with_prob(
+            max_durability,
+            r.is_expert,
+            horizon_prob,
+            rng,
+        ),
         mechanics,
         wing: CurriculumWing::WingAExd,
         level_tier: tier,
@@ -1191,7 +1229,8 @@ pub fn sample_wing_b_task(tier: LevelTier, rng: &mut FastRng) -> CurriculumTaskV
         ((tilde_q0 * base_quality as f32).round() as u32).max(base_quality * 8)
     };
 
-    let mechanics = sample_mechanics_for_task(job_level, is_expert, raw_max_quality, 0, 0, rng);
+    let mechanics =
+        sample_mechanics_for_task_inner(job_level, is_expert, raw_max_quality, 0, 0, true, rng);
     if mechanics.final_appraisal_scenario {
         tilde_p0 = rng.gen_range_f32(3.5, 9.5);
     }
@@ -1274,7 +1313,7 @@ pub fn sample_wing_b_task(tier: LevelTier, rng: &mut FastRng) -> CurriculumTaskV
         quality_tiers,
         utility_weights,
         step_cost_u: sample_step_cost_u(rng),
-        horizon_limit: sample_horizon_limit(max_durability, is_expert, rng),
+        horizon_limit: sample_horizon_limit_with_prob(max_durability, is_expert, 0.245, rng),
         mechanics,
         wing: CurriculumWing::WingBSynthetic,
         level_tier: tier,
@@ -1282,15 +1321,170 @@ pub fn sample_wing_b_task(tier: LevelTier, rng: &mut FastRng) -> CurriculumTaskV
     }
 }
 
+/// Returns `true` when `t` matches the Bucket-4 hard endgame expert profile:
+/// `Lv91..=100`, `is_expert = true`, `HardThreshold w=(0,0,0,1)`, no cosmic duty actions
+/// (`ssh == 0 && mm == 0`), `D ∈ {50, 55, 60, 65, 70, 80}`, and unlimited step horizon.
+#[inline]
+pub fn is_bucket4_hard_expert_task(t: &CurriculumTaskV1) -> bool {
+    let s = &t.spec;
+    t.level_tier == LevelTier::Lv91To100
+        && s.is_expert
+        && s.max_quality > 0
+        && t.utility_corner == UtilityCorner::HardThreshold
+        && t.utility_weights.w_hq < 1e-5
+        && t.utility_weights.w_tiers[0] < 1e-5
+        && t.utility_weights.w_tiers[1] < 1e-5
+        && (t.utility_weights.w_tiers[2] - 1.0).abs() < 1e-4
+        && s.stellar_steady_hand_charges == 0
+        && s.material_miracle_charges == 0
+        && matches!(s.max_durability, 50 | 55 | 60 | 65 | 70 | 80)
+        && t.horizon_limit.is_none()
+}
+
+/// Dedicated Wing A sampler for Lv91–100 Bucket-4 hard-threshold experts (no cosmic duty actions,
+/// `D ∈ {50, 55, 60, 65, 70, 80}`, unlimited horizon, covering both RobustHMM and NoHMM).
+fn sample_wing_a_bucket4_hard_expert(rng: &mut FastRng) -> Option<CurriculumTaskV1> {
+    let cat = CleanExdCatalog::global();
+    let pool = &cat.train_lv91_100_expert_b4;
+    if pool.is_empty() {
+        return None;
+    }
+    for _ in 0..8 {
+        let entry = &pool[rng.gen_usize(pool.len())];
+        let Some(mut task) = instantiate_clean_exd_entry(entry, LevelTier::Lv91To100, false, rng)
+        else {
+            continue;
+        };
+        if task.spec.max_quality == 0
+            || !matches!(task.spec.max_durability, 50 | 55 | 60 | 65 | 70 | 80)
+        {
+            continue;
+        }
+        let mq = task.spec.max_quality;
+        task.spec.job_level = 100;
+        task.spec.is_expert = true;
+        task.spec.manipulation_unlocked = true;
+        task.spec.stellar_steady_hand_charges = 0;
+        task.spec.material_miracle_charges = 0;
+        task.spec.quality_tiers = [mq, mq, mq];
+        task.spec.utility_weights = UtilityWeights::hard_threshold();
+        task.spec.target_quality = Some(mq);
+        task.spec.conditions = sample_expert_orb_dynamics(entry.conditions_flag, rng);
+        task.quality_tiers = [mq, mq, mq];
+        task.utility_weights = UtilityWeights::hard_threshold();
+        task.utility_corner = UtilityCorner::HardThreshold;
+        task.horizon_limit = None;
+        task.mechanics.ssh_charges = 0;
+        task.mechanics.material_miracle_charges = 0;
+        task.mechanics.final_appraisal_scenario = false;
+        task.mechanics.trained_eye_eligible = false;
+        return Some(task);
+    }
+    None
+}
+
+/// Dedicated Wing B procedural sampler for Lv100 Bucket-4 hard-threshold experts
+/// (`D ∈ {50, 55, 60, 65, 70, 80}`, `HardThreshold w=(0,0,0,1)`, no cosmic duty actions,
+/// unlimited horizon, covering both continuous RobustHMM and diverse NoHMM flags).
+fn sample_wing_b_bucket4_hard_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
+    const B4_DURS: [u16; 6] = [50, 55, 60, 65, 70, 80];
+    let max_durability = B4_DURS[rng.gen_usize(B4_DURS.len())];
+    let job_level = 100u8;
+    let recipe_level = rng.gen_range_i32(680, 785) as u16;
+    let base_progress = rng.gen_range_i32(230, 410) as u32;
+    let base_quality = rng.gen_range_i32(250, 470) as u32;
+    let max_cp = if rng.next_f32() < 0.35 {
+        rng.gen_range_i32(580, 680) as u16
+    } else {
+        rng.gen_range_i32(680, 840) as u16
+    };
+
+    let dur_scale = (f32::from(max_durability) / 60.0).clamp(0.75, 1.35);
+    let cp_scale = (f32::from(max_cp) / 700.0).clamp(0.75, 1.25);
+    let tilde_p0 = rng.gen_range_f32(18.0, 42.0) * dur_scale.sqrt();
+    let tilde_q0 = rng.gen_range_f32(52.0, 108.0) * (dur_scale * cp_scale).sqrt().clamp(0.75, 1.35);
+
+    let max_quality = ((tilde_q0 * base_quality as f32).round() as u32).max(base_quality * 16);
+    let raw_max_progress =
+        ((tilde_p0 * base_progress as f32).round() as u32).max(base_progress * 6);
+    let max_progress =
+        sanitize_synthetic_key(recipe_level, raw_max_progress, max_quality, max_durability);
+
+    let mechanics = MechanicTags {
+        ssh_charges: 0,
+        material_miracle_charges: 0,
+        final_appraisal_scenario: false,
+        trained_eye_eligible: false,
+        splendorous_good_bonus: rng.next_f32() < 0.45,
+        specialist: rng.next_f32() < 0.45,
+    };
+    let conditions = sample_expert_orb_dynamics(None, rng);
+    let quality_tiers = [max_quality, max_quality, max_quality];
+    let utility_weights = UtilityWeights::hard_threshold();
+
+    let spec = ExpertRecipeSpec {
+        name_cn: format!("课程v1高难硬门槛(Lv100,D{max_durability},CP{max_cp})"),
+        recipe_level,
+        max_progress,
+        max_quality,
+        max_durability,
+        base_progress,
+        base_quality,
+        req_craftsmanship: 0,
+        job_level,
+        max_cp,
+        is_expert: true,
+        manipulation_unlocked: true,
+        specialist: mechanics.specialist,
+        conditions,
+        recipe_id: None,
+        target_quality: Some(max_quality),
+        recipe_job_level: job_level,
+        stellar_steady_hand_charges: 0,
+        material_miracle_charges: 0,
+        match_source: RecipeMatchSource::ManualPreset,
+        splendorous_good_bonus: mechanics.splendorous_good_bonus,
+        quality_tiers,
+        utility_weights,
+    };
+
+    debug_assert!(!is_spec_bench56_holdout(&spec));
+    debug_assert!(!is_spec_val_ood_v1_reserved(&spec));
+
+    CurriculumTaskV1 {
+        spec,
+        quality_tiers,
+        utility_weights,
+        step_cost_u: sample_step_cost_u(rng),
+        horizon_limit: None,
+        mechanics,
+        wing: CurriculumWing::WingBSynthetic,
+        level_tier: LevelTier::Lv91To100,
+        utility_corner: UtilityCorner::HardThreshold,
+    }
+}
+
 /// Sample one universal 2.0–8.0+ zero-leakage training task:
 /// - **45% Wing A** (remaining non-holdout real EXD recipes) + **55% Wing B** (procedural synthesis)
-/// - **Level distribution**: 12% Lv50–64, 10% Lv65–79, 18% Lv80–90, 52% Lv91–100, 8% 8.0 Lv110
+/// - **Level distribution**: 12% Lv50–64, 10% Lv65–79, 18% Lv80–90, 52% Lv91–100 (with ~18–22%
+///   overall Bucket-4 hard-threshold endgame expert density), 8% 8.0 Lv110
 /// - **Strictly 0 overlap** with `BENCH56_HOLDOUT_RECIPE_IDS` and `BENCH56_HOLDOUT_KEYS`.
 pub fn sample_curriculum_v1_task(rng: &mut FastRng) -> CurriculumTaskV1 {
     let tier = sample_level_tier(rng);
     // Overall Wing A = 0.92 * (0.45 / 0.92) = 45.0%; Wing B = 55.0% (including 8% Ext80Lv110).
     const WING_A_PROB_GIVEN_NON_EXT80: f32 = 0.45 / 0.92;
-    let task = if tier != LevelTier::Ext80Lv110 && rng.next_f32() < WING_A_PROB_GIVEN_NON_EXT80 {
+    // Within Lv91To100 (52% of total), dedicate 36.5% (~19.0% overall + ~1% organic = ~20% total)
+    // to pure endgame hard-threshold experts (D50-80, no SSH/MM, unlimited horizon, RobustHMM + NoHMM).
+    const LV91_100_BUCKET4_HARD_EXPERT_PROB: f32 = 0.365;
+    let task = if tier == LevelTier::Lv91To100 && rng.next_f32() < LV91_100_BUCKET4_HARD_EXPERT_PROB
+    {
+        if rng.next_f32() < WING_A_PROB_GIVEN_NON_EXT80 {
+            sample_wing_a_bucket4_hard_expert(rng)
+                .unwrap_or_else(|| sample_wing_b_bucket4_hard_expert(rng))
+        } else {
+            sample_wing_b_bucket4_hard_expert(rng)
+        }
+    } else if tier != LevelTier::Ext80Lv110 && rng.next_f32() < WING_A_PROB_GIVEN_NON_EXT80 {
         sample_wing_a_task(tier, rng).unwrap_or_else(|| sample_wing_b_task(tier, rng))
     } else {
         sample_wing_b_task(tier, rng)
@@ -1382,6 +1576,9 @@ mod tests {
         let mut lv50_64_no_manip = 0usize;
         let mut lv50_64_no_mm = 0usize;
         let mut ext80_valid = 0usize;
+        let mut bucket4_hard_expert = 0usize;
+        let mut bucket4_hmm = 0usize;
+        let mut bucket4_no_hmm = 0usize;
 
         for _ in 0..total {
             let t = sample_curriculum_v1_task(&mut rng);
@@ -1503,6 +1700,13 @@ mod tests {
                     lv50_64_no_mm += 1;
                 }
             }
+            if is_bucket4_hard_expert_task(&t) {
+                bucket4_hard_expert += 1;
+                match &s.conditions.transition_model {
+                    OrbTransitionModel::RobustHmm { .. } => bucket4_hmm += 1,
+                    _ => bucket4_no_hmm += 1,
+                }
+            }
             if t.level_tier == LevelTier::Ext80Lv110 {
                 assert_eq!(s.job_level, 110);
                 assert!((850..=1150).contains(&s.max_cp));
@@ -1542,6 +1746,43 @@ mod tests {
         assert!(
             lv50_64_no_mm > 500,
             "must cover Lv50-53 without MuscleMemory"
+        );
+
+        // Bucket-4 hard-threshold endgame expert density MUST sit in [16%, 24%] and cover both RobustHMM & NoHMM
+        let b4_frac = frac(bucket4_hard_expert);
+        println!(
+            "curriculum_v1 50k stats: wing_a={:.2}% lv50_64={:.2}% lv65_79={:.2}% lv80_90={:.2}% lv91_100={:.2}% ext80={:.2}% | bucket4_hard_expert={:.2}% (hmm={} [{:.2}%], no_hmm={} [{:.2}%]) | ssh={:.2}% mm={:.2}% fa={:.2}% te={:.2}% horizon={:.2}%",
+            frac(wing_a) * 100.0,
+            frac(tier_counts[&LevelTier::Lv50To64]) * 100.0,
+            frac(tier_counts[&LevelTier::Lv65To79]) * 100.0,
+            frac(tier_counts[&LevelTier::Lv80To90]) * 100.0,
+            frac(tier_counts[&LevelTier::Lv91To100]) * 100.0,
+            frac(tier_counts[&LevelTier::Ext80Lv110]) * 100.0,
+            b4_frac * 100.0,
+            bucket4_hmm,
+            frac(bucket4_hmm) * 100.0,
+            bucket4_no_hmm,
+            frac(bucket4_no_hmm) * 100.0,
+            frac(ssh_nonzero) * 100.0,
+            frac(mm_nonzero) * 100.0,
+            frac(fa_count) * 100.0,
+            frac(te_count) * 100.0,
+            frac(finite_horizon) * 100.0,
+        );
+        assert!(
+            (0.16..=0.24).contains(&b4_frac),
+            "Bucket-4 hard-expert share must be in [16%, 24%], got {:.2}% (hmm={}, no_hmm={})",
+            b4_frac * 100.0,
+            bucket4_hmm,
+            bucket4_no_hmm
+        );
+        assert!(
+            bucket4_hmm > 2000,
+            "Bucket-4 slice must cover RobustHMM ({bucket4_hmm})"
+        );
+        assert!(
+            bucket4_no_hmm > 3000,
+            "Bucket-4 slice must cover NoHMM ({bucket4_no_hmm})"
         );
 
         // All 14 durabilities in CURRICULUM_DURABILITY_POOL must be covered

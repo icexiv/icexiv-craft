@@ -10,10 +10,10 @@ Architecture locked to the ICXV v1 ABI:
     zero-initialized -> `0.5 * tanh(raw)` applied to both `delta_gamma` and `delta_beta`.
     Training applies `(1 + dg) * LN(x) + db`, which is algebraically identical to
     root-folding `eff_gamma = (1 + dg) * gamma`, `eff_beta = (1 + dg) * beta + db`.
-  - Dual 16-bin HL-Gauss (`U_raw` in [0, 1], `E_steps` in [0, 160], sigma/delta=0.75,
-    linear bin centers inclusive of endpoints) + 6 auxiliary heads
-    (`P_comp, P_full, E[Q/Q_max], P_tier_1..3`), packed contiguously into a 38-logit
-    value head matching ICXV v1 `HEAD_SPEC`.
+  - Dual 16-bin HL-Gauss (`U_raw` in [0, 1] with sigma/delta=0.50 to halve {0,1}
+    endpoint truncation bias; `E_steps` in [0, 160] with sigma/delta=0.75; linear bin
+    centers inclusive of endpoints) + 6 auxiliary heads (`P_comp, P_full, E[Q/Q_max],
+    P_tier_1..3`), packed contiguously into a 38-logit value head matching ICXV v1 `HEAD_SPEC`.
   - Balanced loss with KataGo Playout Cap masking (`is_full_search` masks policy KL).
 """
 
@@ -439,8 +439,8 @@ class CraftV1Net(nn.Module):
         self.policy_head = nn.Linear(self.hidden_dim, self.num_actions, bias=True)
         self.value_head = nn.Linear(self.hidden_dim, self.num_value_logits, bias=True)
 
-        # HL-Gauss codecs (non-persistent buffers)
-        self.hl_u = HLGaussCodec(0.0, 1.0, num_bins=16, sigma_ratio=0.75)
+        # HL-Gauss codecs (non-persistent buffers; sigma_ratio=0.50 on U_raw halves {0,1} endpoint bias)
+        self.hl_u = HLGaussCodec(0.0, 1.0, num_bins=16, sigma_ratio=0.50)
         self.hl_steps = HLGaussCodec(0.0, 160.0, num_bins=16, sigma_ratio=0.75)
 
     def _build_film_slot_map(self, apply_mask: int) -> Dict[int, int]:

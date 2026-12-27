@@ -5,8 +5,9 @@ use std::path::PathBuf;
 
 use craft_session::recipe_db::RecipeDatabase;
 use icexiv_craft_rl::actor_v1::{
-    ActorV1Config, ActorV1Oracle, run_actor_v1_self_play, run_reanalyze_trajectories,
-    run_refresh_shard_values_only, run_val_ood_v1_eval,
+    ActorV1Config, ActorV1Oracle, ChancePuctConfig, run_actor_v1_self_play,
+    run_reanalyze_trajectories_with_c_scale, run_refresh_shard_values_only,
+    run_val_ood_v1_eval_with_c_scale,
 };
 use icexiv_craft_rl::azshard::read_shard_file;
 use icexiv_craft_rl::bench_solvers::run_bench_solvers;
@@ -93,6 +94,8 @@ fn print_usage() {
     --full-prob <P>         Playout-Cap full-search probability (default: 0.25)
     --full-sims <N>         Full-search simulation budget (default: 384)
     --fast-sims <N>         Fast-search simulation budget (default: 48)
+    --c-scale <F>           Completed-Q transformation scale (default: 0.20)
+    --on-policy-calib       On-policy value-calibration mode (80% sims=0 / 20% sims=16, no noise, unbiased weights)
     --seed <S>              Deterministic base RNG seed (default: 189597875798017)
     --out-shard <FILE>      Output .azshard file path (default: artifacts/actor_v1/selfplay.azshard)
     --save-traj <FILE>      Optional .aztraj/.jsonl trajectory log for downstream full-search Reanalyze
@@ -111,6 +114,7 @@ fn print_usage() {
     --hidden <H>            Legacy EXPV fallback hidden width (default: 192)
     --blocks <B>            Legacy EXPV fallback ResBlocks (default: 3)
     --sims <N>              Chance-Node search sims per step, 0 for Pure Oracle (default: 48)
+    --c-scale <F>           Completed-Q transformation scale (default: 0.20)
     --threads <N>           Rayon worker threads, 1..=64 (default: 24)
     --seed <S>              RNG seed (default: 20261227)
     --out-json <FILE>       Optional JSON report output path
@@ -440,6 +444,9 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
     let mut refresh_value_only: Option<PathBuf> = None;
     let mut reanalyze_sims = 128u32;
     let mut verify = false;
+    let mut full_prob_set = false;
+    let mut full_sims_set = false;
+    let mut fast_sims_set = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -474,18 +481,27 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
             "--full-prob" => {
                 cfg.full_search_prob = next_val(args, &mut i, key)?
                     .parse()
-                    .map_err(|e| format!("{e}"))?
+                    .map_err(|e| format!("{e}"))?;
+                full_prob_set = true;
             }
             "--full-sims" => {
                 cfg.full_sims = next_val(args, &mut i, key)?
                     .parse()
-                    .map_err(|e| format!("{e}"))?
+                    .map_err(|e| format!("{e}"))?;
+                full_sims_set = true;
             }
             "--fast-sims" => {
                 cfg.fast_sims = next_val(args, &mut i, key)?
                     .parse()
+                    .map_err(|e| format!("{e}"))?;
+                fast_sims_set = true;
+            }
+            "--c-scale" => {
+                cfg.c_scale = next_val(args, &mut i, key)?
+                    .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--on-policy-calib" => cfg.on_policy_calib = true,
             "--seed" => {
                 cfg.seed = next_val(args, &mut i, key)?
                     .parse()
@@ -526,6 +542,18 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
         return Err("--reanalyze-sims must be > 0 for --reanalyze-traj".to_string());
     }
 
+    if cfg.on_policy_calib {
+        if !full_prob_set {
+            cfg.full_search_prob = 0.20;
+        }
+        if !full_sims_set {
+            cfg.full_sims = 16;
+        }
+        if !fast_sims_set {
+            cfg.fast_sims = 0;
+        }
+    }
+
     cfg.num_threads = cfg.num_threads.clamp(1, 64);
     let (oracle, oracle_desc) = ActorV1Oracle::load(
         weights_path.as_deref(),
@@ -537,11 +565,12 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
     println!("actor-v1 oracle: {oracle_desc}");
 
     let (hdr, summary) = if let Some(tp) = reanalyze_traj.as_deref() {
-        run_reanalyze_trajectories(
+        run_reanalyze_trajectories_with_c_scale(
             &oracle,
             tp,
             &out_shard,
             reanalyze_sims,
+            cfg.c_scale,
             cfg.num_threads,
             cfg.seed,
         )?
@@ -593,6 +622,7 @@ fn run_val_ood_v1_cmd(args: &[String]) -> Result<(), String> {
     let mut hidden = 192usize;
     let mut blocks = 3usize;
     let mut sims = 48u32;
+    let mut c_scale = ChancePuctConfig::default().c_scale;
     let mut num_threads = 24usize;
     let mut seed = 20261227u64;
     let mut out_json: Option<PathBuf> = None;
@@ -622,6 +652,11 @@ fn run_val_ood_v1_cmd(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--c-scale" => {
+                c_scale = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--threads" => {
                 num_threads = next_val(args, &mut i, key)?
                     .parse()
@@ -641,8 +676,10 @@ fn run_val_ood_v1_cmd(args: &[String]) -> Result<(), String> {
     num_threads = num_threads.clamp(1, 64);
     let (oracle, oracle_desc) =
         ActorV1Oracle::load(weights_path.as_deref(), cold_start, hidden, blocks, seed)?;
-    println!("val-ood-v1 oracle: {oracle_desc} | sims/step={sims} | threads={num_threads}");
-    let report = run_val_ood_v1_eval(&oracle, sims, num_threads);
+    println!(
+        "val-ood-v1 oracle: {oracle_desc} | sims/step={sims} | c_scale={c_scale:.3} | threads={num_threads}"
+    );
+    let report = run_val_ood_v1_eval_with_c_scale(&oracle, sims, c_scale, num_threads);
     print!("{}", report.format_table());
 
     if let Some(jp) = out_json {

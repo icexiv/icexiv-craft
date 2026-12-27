@@ -779,6 +779,9 @@ pub struct ChancePuctConfig {
     pub root_dirichlet_eps: f32,
     pub c_visit: f32,
     pub c_scale: f32,
+    /// Optional anti-suicide completion floor for pure-step hard-threshold tasks during
+    /// training search (`0.025` in self-play/Reanalyze, strictly `0.0` in `val-ood-v1`).
+    pub completion_floor: f32,
     /// Remaining advancing-step cap (`None` = unlimited).
     pub horizon_rem: Option<u16>,
 }
@@ -795,7 +798,8 @@ impl Default for ChancePuctConfig {
             root_dirichlet_alpha: 0.35,
             root_dirichlet_eps: 0.25,
             c_visit: 50.0,
-            c_scale: 1.0,
+            c_scale: 0.20,
+            completion_floor: 0.0,
             horizon_rem: None,
         }
     }
@@ -904,6 +908,35 @@ fn legal_actions_and_mask(
     (actions, len, mask, bits)
 }
 
+#[inline]
+fn is_dominated_search_action(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    act: ExpertAction,
+) -> bool {
+    // Exclude strictly redundant 0-step FinalAppraisal re-cast while already active, and
+    // physically strictly dominated full-durability ImmaculateMend / MasterMend (pure CP burn).
+    (act == ExpertAction::FinalAppraisal && state.buffs.final_appraisal > 0)
+        || (matches!(act, ExpertAction::ImmaculateMend | ExpertAction::MasterMend)
+            && state.durability >= spec.max_durability)
+}
+
+#[inline]
+fn shaped_terminal_utility(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    quality_tiers: [u32; 3],
+    weights: UtilityWeights,
+    completion_floor: f32,
+) -> f32 {
+    let u = unified_terminal_reward(state, spec, quality_tiers, weights);
+    if completion_floor > 0.0 && state.is_completed(spec) {
+        (completion_floor + (1.0 - completion_floor) * u).min(1.0)
+    } else {
+        u
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn expand_chance_decision_node(
     state: ExpertState,
@@ -939,19 +972,13 @@ fn expand_chance_decision_node(
         return (idx, 0.0, 0.0);
     }
 
-    // Exclude strictly redundant 0-step FinalAppraisal re-cast while FinalAppraisal is already active
-    // (mirrors `craft-rl::solver::is_redundant_buff_refresh` to prevent 0-step 1-CP infinite loops).
-    let is_redundant_zero_step = |act: ExpertAction| -> bool {
-        act == ExpertAction::FinalAppraisal && state.buffs.final_appraisal > 0
-    };
-
     // Apply ProgressFinishOracle safe mask when provided (only if non-empty intersection)
     let mut filtered_actions = [ExpertAction::BasicSynthesis; NUM_ACTIONS];
     let mut filtered_len = 0usize;
     if let Some(safe) = safe_mask_override {
         let mut masked = [false; NUM_ACTIONS];
         for &act in &legal[..legal_len] {
-            if is_redundant_zero_step(act) {
+            if is_dominated_search_action(&state, spec, act) {
                 continue;
             }
             let ai = action_index(act);
@@ -964,34 +991,34 @@ fn expand_chance_decision_node(
         if filtered_len > 0 {
             mask = masked;
         } else {
-            let mut masked_no_fa = [false; NUM_ACTIONS];
+            let mut masked_no_dom = [false; NUM_ACTIONS];
             for &act in &legal[..legal_len] {
-                if !is_redundant_zero_step(act) {
+                if !is_dominated_search_action(&state, spec, act) {
                     let ai = action_index(act);
-                    masked_no_fa[ai] = true;
+                    masked_no_dom[ai] = true;
                     filtered_actions[filtered_len] = act;
                     filtered_len += 1;
                 }
             }
             if filtered_len > 0 {
-                mask = masked_no_fa;
+                mask = masked_no_dom;
             } else {
                 filtered_actions[..legal_len].copy_from_slice(&legal[..legal_len]);
                 filtered_len = legal_len;
             }
         }
     } else {
-        let mut masked_no_fa = [false; NUM_ACTIONS];
+        let mut masked_no_dom = [false; NUM_ACTIONS];
         for &act in &legal[..legal_len] {
-            if !is_redundant_zero_step(act) {
+            if !is_dominated_search_action(&state, spec, act) {
                 let ai = action_index(act);
-                masked_no_fa[ai] = true;
+                masked_no_dom[ai] = true;
                 filtered_actions[filtered_len] = act;
                 filtered_len += 1;
             }
         }
         if filtered_len > 0 {
-            mask = masked_no_fa;
+            mask = masked_no_dom;
         } else {
             filtered_actions[..legal_len].copy_from_slice(&legal[..legal_len]);
             filtered_len = legal_len;
@@ -1204,9 +1231,20 @@ fn chance_puct_search_with_arena(
     );
     let root_ctx = oracle.prepare_root(&root_feat128);
 
-    // Root ProgressFinishOracle safe-action mask (identical trigger condition to craft-rl solver)
-    let use_root_oracle =
-        quality_met || root_state.durability <= 10 || cfg.horizon_rem.is_some_and(|r| r <= 8);
+    // Root ProgressFinishOracle safe-action mask:
+    // - For `sims == 0` (Pure-RL evaluation), keep the minimal `dur <= 10` finish guard so
+    //   `val-ood-v1 --sims 0` honestly evaluates the bare neural network policy without hiding
+    //   step-1/mid-craft policy flaws.
+    // - For `sims > 0` (self-play, Reanalyze, `val-ood-v1 --sims > 0`), extend the trigger via
+    //   `is_low_margin_for_finish` to cover 20-dur lethal `Groundwork`/`PreparatoryTouch` at
+    //   `dur = 15..20` and low-CP finish margins.
+    let root_h_u8 = cfg
+        .horizon_rem
+        .map(|h| h.min(u16::from(UNLIMITED_FINISH_HORIZON)) as u8);
+    let use_root_oracle = quality_met
+        || root_state.durability <= 10
+        || cfg.horizon_rem.is_some_and(|r| r <= 8)
+        || (cfg.sims > 0 && is_low_margin_for_finish(root_state, spec, root_h_u8));
     let root_safe_res = use_root_oracle
         .then(|| with_tls_finish_oracle(|o| o.safe_action_mask(root_state, spec, oracle_horizon)));
     let root_safe_mask = root_safe_res
@@ -1338,11 +1376,12 @@ fn chance_puct_search_with_arena(
         let (leaf_u, leaf_steps) = loop {
             let cur_state = arena.nodes[cur_idx].state;
             if cur_state.is_terminal(spec) {
-                let r = unified_terminal_reward(
+                let r = shaped_terminal_utility(
                     &cur_state,
                     spec,
                     task.quality_tiers,
                     task.utility_weights,
+                    cfg.completion_floor,
                 );
                 break (r, 0.0);
             }
@@ -1431,11 +1470,12 @@ fn chance_puct_search_with_arena(
 
             let next_state = arena.branches[picked_slot_idx].next_state;
             if next_state.is_terminal(spec) {
-                let r = unified_terminal_reward(
+                let r = shaped_terminal_utility(
                     &next_state,
                     spec,
                     task.quality_tiers,
                     task.utility_weights,
+                    cfg.completion_floor,
                 );
                 break (r, 0.0);
             }
@@ -1630,10 +1670,18 @@ pub struct ActorV1Config {
     pub full_sims: u32,
     /// Simulations per step on fast-cap turns (`is_full_search = 0`, default: `48`).
     pub fast_sims: u32,
+    /// Completed-Q transformation scale (default: `0.20`).
+    pub c_scale: f32,
     /// Sample weight for full-search records (default: `1.0`).
     pub full_sample_weight: f32,
     /// Sample weight for fast-search records (default: `1.0`; policy loss masked via `is_full_search`).
     pub fast_sample_weight: f32,
+    /// Weight multiplier applied to non-completed (busted) self-play trajectories (default: `0.35`;
+    /// completed = `1.0`, artificial `MAX_EPISODE_STEPS` truncation = `0.0`).
+    pub busted_sample_weight: f32,
+    /// When `true`, runs unbiased on-policy value-calibration rollouts (no Dirichlet noise,
+    /// greedy `select_temp = 0.0`, `completion_floor = 0.0`, uniform `sample_weight = 1.0`).
+    pub on_policy_calib: bool,
     /// Base seed for deterministic multi-episode self-play.
     pub seed: u64,
 }
@@ -1646,11 +1694,19 @@ impl Default for ActorV1Config {
             full_search_prob: 0.25,
             full_sims: 384,
             fast_sims: 48,
+            c_scale: ChancePuctConfig::default().c_scale,
             full_sample_weight: 1.0,
             fast_sample_weight: 1.0,
+            busted_sample_weight: 0.35,
+            on_policy_calib: false,
             seed: 0xAC70_2026_0001,
         }
     }
+}
+
+#[inline]
+fn default_one_f32() -> f32 {
+    1.0
 }
 
 /// Persisted self-play trajectory enabling exact full-search Reanalyze with new weights.
@@ -1667,6 +1723,9 @@ pub struct SavedTrajectory {
     pub p_full: f32,
     pub q_ratio: f32,
     pub tiers_hit: [f32; 3],
+    /// Episode outcome weight preserved across Reanalyze (`1.0` completed, `0.35` busted, `0.0` truncated).
+    #[serde(default = "default_one_f32")]
+    pub ep_sample_weight: f32,
 }
 
 /// Summary statistics returned by `run_actor_v1_self_play` or `run_reanalyze_*`.
@@ -1739,7 +1798,15 @@ fn play_single_self_play_episode(
     let mut adv_steps = 0usize;
     let mut total_steps = 0usize;
     let mut sims_total = 0u64;
-    let mut truncated = false;
+    let mut horizon_timed_out = false;
+    let mut step_cap_truncated = false;
+
+    let training_completion_floor = if !cfg.on_policy_calib && task.is_pure_step_quality() {
+        0.025
+    } else {
+        0.0
+    };
+    let goal_q = task.quality_goal();
 
     while !state.is_terminal(spec) {
         // Finite horizon is measured strictly in advancing steps (`adv_steps`), consistent with
@@ -1747,11 +1814,11 @@ fn play_single_self_play_episode(
         if let Some(h_lim) = task.horizon_limit
             && adv_steps >= usize::from(h_lim)
         {
-            truncated = true;
+            horizon_timed_out = true;
             break;
         }
         if total_steps >= MAX_EPISODE_STEPS {
-            truncated = true;
+            step_cap_truncated = true;
             break;
         }
         let is_full = rng.next_f32() < cfg.full_search_prob;
@@ -1763,19 +1830,34 @@ fn play_single_self_play_episode(
         let horizon_rem = task
             .horizon_limit
             .map(|h| h.saturating_sub(adv_steps as u16));
+        let use_dirichlet = !cfg.on_policy_calib && is_full;
         let search_cfg = ChancePuctConfig {
             sims,
-            root_dirichlet_alpha: if is_full { 0.35 } else { 0.0 },
-            root_dirichlet_eps: if is_full { 0.25 } else { 0.0 },
+            c_scale: cfg.c_scale,
+            completion_floor: training_completion_floor,
+            root_prior_temp: if cfg.on_policy_calib {
+                1.0
+            } else {
+                ChancePuctConfig::default().root_prior_temp
+            },
+            root_dirichlet_alpha: if use_dirichlet { 0.35 } else { 0.0 },
+            root_dirichlet_eps: if use_dirichlet { 0.25 } else { 0.0 },
             horizon_rem,
             ..ChancePuctConfig::default()
         };
-        let select_temp = if adv_steps < 8 {
+        // Mid/endgame greedy execution (`adv_steps >= 12 || dur <= 20 || rem_p <= 5*bp`)
+        // aligns with `train.rs:794` to keep Monte-Carlo `z_mc` targets clean and unbiased.
+        let rem_p = spec.max_progress.saturating_sub(state.progress);
+        let in_endgame = adv_steps >= 12
+            || state.durability <= 20
+            || rem_p <= spec.base_progress.saturating_mul(5)
+            || (goal_q > 0 && state.quality >= goal_q);
+        let select_temp = if cfg.on_policy_calib || in_endgame {
+            0.0
+        } else if adv_steps < 8 {
             0.85
-        } else if adv_steps < 18 {
-            0.35
         } else {
-            0.05
+            0.35
         };
 
         let search_seed = rng.next_u64();
@@ -1812,7 +1894,14 @@ fn play_single_self_play_episode(
         state = next_st;
     }
 
-    let completed = state.is_completed(spec) && !truncated;
+    let completed = state.is_completed(spec) && !step_cap_truncated && !horizon_timed_out;
+    let ep_sample_weight = if step_cap_truncated {
+        0.0
+    } else if cfg.on_policy_calib || completed {
+        1.0
+    } else {
+        cfg.busted_sample_weight
+    };
     let z_mc = if completed {
         task.terminal_utility(&state)
     } else {
@@ -1868,11 +1957,12 @@ fn play_single_self_play_episode(
             p_full,
             q_ratio,
             tiers_hit,
-            sample_weight: if is_full == 1 {
-                cfg.full_sample_weight
-            } else {
-                cfg.fast_sample_weight
-            },
+            sample_weight: ep_sample_weight
+                * if is_full == 1 {
+                    cfg.full_sample_weight
+                } else {
+                    cfg.fast_sample_weight
+                },
             is_full_search: is_full,
             pad: [0; 3],
             pad2: 0,
@@ -1891,6 +1981,7 @@ fn play_single_self_play_episode(
         p_full,
         q_ratio,
         tiers_hit,
+        ep_sample_weight,
     });
 
     EpisodePlayOutput {
@@ -2021,6 +2112,27 @@ pub fn run_reanalyze_trajectories(
     num_threads: usize,
     seed: u64,
 ) -> Result<(AzShardHeader, ActorRunSummary), String> {
+    run_reanalyze_trajectories_with_c_scale(
+        oracle,
+        in_traj_jsonl,
+        out_shard,
+        reanalyze_sims,
+        ChancePuctConfig::default().c_scale,
+        num_threads,
+        seed,
+    )
+}
+
+/// Reanalyze saved state trajectories with an explicit Completed-Q `c_scale`.
+pub fn run_reanalyze_trajectories_with_c_scale(
+    oracle: &dyn PolicyValueOracle,
+    in_traj_jsonl: &Path,
+    out_shard: &Path,
+    reanalyze_sims: u32,
+    c_scale: f32,
+    num_threads: usize,
+    seed: u64,
+) -> Result<(AzShardHeader, ActorRunSummary), String> {
     if reanalyze_sims == 0 {
         return Err(
             "reanalyze_sims must be > 0: 0-sim Reanalyze would degrade policy_target into raw prior"
@@ -2055,6 +2167,11 @@ pub fn run_reanalyze_trajectories(
             .map(|(idx, tr)| {
                 let mut ep_recs = Vec::with_capacity(tr.states.len());
                 let mut ep_sims = 0u64;
+                let completion_floor = if tr.task.is_pure_step_quality() {
+                    0.025
+                } else {
+                    0.0
+                };
                 let ep_feat_ctx = oracle.prepare_feature_context(
                     &tr.task.spec,
                     tr.task.quality_tiers,
@@ -2070,6 +2187,8 @@ pub fn run_reanalyze_trajectories(
                         .map(|h| h.saturating_sub(adv_before as u16));
                     let search_cfg = ChancePuctConfig {
                         sims: reanalyze_sims,
+                        c_scale,
+                        completion_floor,
                         root_dirichlet_alpha: 0.0,
                         root_dirichlet_eps: 0.0,
                         horizon_rem,
@@ -2100,7 +2219,7 @@ pub fn run_reanalyze_trajectories(
                         p_full: tr.p_full,
                         q_ratio: tr.q_ratio,
                         tiers_hit: tr.tiers_hit,
-                        sample_weight: 1.0,
+                        sample_weight: tr.ep_sample_weight,
                         is_full_search: 1,
                         pad: [0; 3],
                         pad2: 0,
@@ -2254,6 +2373,7 @@ fn eval_single_val_ood_case(
     case: &ValOodCase,
     oracle: &dyn PolicyValueOracle,
     sims_per_step: u32,
+    c_scale: f32,
 ) -> ValOodEpisodeOutcome {
     let t0 = Instant::now();
     let task = &case.task;
@@ -2293,6 +2413,8 @@ fn eval_single_val_ood_case(
             .map(|h| h.saturating_sub(adv_steps as u16));
         let search_cfg = ChancePuctConfig {
             sims: sims_per_step,
+            c_scale,
+            completion_floor: 0.0, // Strictly unbiased evaluation in val-ood-v1!
             root_prior_temp: 1.0,
             root_dirichlet_alpha: 0.0,
             root_dirichlet_eps: 0.0,
@@ -2368,13 +2490,28 @@ pub fn run_val_ood_v1_eval(
     sims_per_step: u32,
     num_threads: usize,
 ) -> ValOodReport {
+    run_val_ood_v1_eval_with_c_scale(
+        oracle,
+        sims_per_step,
+        ChancePuctConfig::default().c_scale,
+        num_threads,
+    )
+}
+
+/// Evaluate a [`PolicyValueOracle`] across `val_ood_v1` with an explicit Completed-Q `c_scale`.
+pub fn run_val_ood_v1_eval_with_c_scale(
+    oracle: &dyn PolicyValueOracle,
+    sims_per_step: u32,
+    c_scale: f32,
+    num_threads: usize,
+) -> ValOodReport {
     let suite = build_frozen_val_ood_v1();
     let t0 = Instant::now();
     let pool = build_actor_thread_pool(num_threads);
     let outcomes: Vec<ValOodEpisodeOutcome> = pool.install(|| {
         suite
             .par_iter()
-            .map(|c| eval_single_val_ood_case(c, oracle, sims_per_step))
+            .map(|c| eval_single_val_ood_case(c, oracle, sims_per_step, c_scale))
             .collect()
     });
     let wall_secs = t0.elapsed().as_secs_f64();
@@ -2526,6 +2663,7 @@ mod tests {
             full_sample_weight: 1.0,
             fast_sample_weight: 1.0,
             seed: 0xBEEF_1234,
+            ..ActorV1Config::default()
         };
 
         let (hdr, summary) = run_actor_v1_self_play(&oracle1, &cfg, &shard_path, Some(&traj_path))
@@ -2795,7 +2933,7 @@ mod tests {
                 }
             }
         }
-        let ep_out = eval_single_val_ood_case(&case, &ZeroStepThenFinishOracle, 0);
+        let ep_out = eval_single_val_ood_case(&case, &ZeroStepThenFinishOracle, 0, 0.20);
         assert!(
             ep_out.completed,
             "HeartAndSoul (0-step) + BasicSynthesis (1 adv_step) must complete within horizon_limit=1"
@@ -3054,5 +3192,266 @@ mod tests {
         assert!(hdr.num_records > 0);
         let (_, recs) = read_shard_file(&shard_path).expect("read cold shard");
         assert!(recs.iter().all(|r| r.validate().is_ok()));
+    }
+
+    #[test]
+    fn m42_c_scale_full_dur_mend_pruning_completion_floor_and_low_margin_mask() {
+        // 1. Default c_scale is aligned to 0.20 and default completion_floor is strictly 0.0
+        let def_cfg = ChancePuctConfig::default();
+        assert!((def_cfg.c_scale - 0.20).abs() < 1e-6);
+        assert_eq!(def_cfg.completion_floor, 0.0);
+
+        // 2. Full-durability ImmaculateMend / MasterMend MUST be pruned in sims>0 search even if
+        //    an oracle puts huge prior logits on ImmaculateMend/MasterMend.
+        struct MendObsessedOracle;
+        impl PolicyValueOracle for MendObsessedOracle {
+            fn encode_features_128(
+                &self,
+                _state: &ExpertState,
+                _spec: &ExpertRecipeSpec,
+                _quality_tiers: [u32; 3],
+                _weights: UtilityWeights,
+                _step_cost_u: f32,
+                _horizon_rem: Option<u16>,
+                _mechanics: &MechanicTags,
+            ) -> [f32; FEAT_DIM] {
+                [0.0; FEAT_DIM]
+            }
+            fn evaluate_features(&self, _f: &[f32; FEAT_DIM]) -> OracleOutput {
+                let mut logits = [0.0f32; ACT_DIM];
+                logits[action_index(ExpertAction::ImmaculateMend)] = 20.0;
+                logits[action_index(ExpertAction::MasterMend)] = 19.0;
+                OracleOutput {
+                    policy_logits: logits,
+                    u_raw: 0.05,
+                    u_std: None,
+                    p_comp: 0.05,
+                    p_full: 0.0,
+                    expected_steps: 20.0,
+                    q_ratio: None,
+                    p_tiers: None,
+                }
+            }
+        }
+        let task_full_dur = make_unit_task(10_000, 30_000, 60, 300, None, false, 0);
+        let init_st = ExpertState::initial(&task_full_dur.spec);
+        assert_eq!(init_st.durability, task_full_dur.spec.max_durability);
+        let cfg_s = ChancePuctConfig {
+            sims: 32,
+            root_dirichlet_alpha: 0.0,
+            root_dirichlet_eps: 0.0,
+            ..ChancePuctConfig::default()
+        };
+        let out_full_dur = chance_puct_search_v1(
+            &init_st,
+            &task_full_dur,
+            &MendObsessedOracle,
+            &cfg_s,
+            0.0,
+            7,
+        )
+        .expect("search must succeed");
+        assert_eq!(
+            out_full_dur.policy_target[action_index(ExpertAction::ImmaculateMend)],
+            0.0,
+            "ImmaculateMend must be pruned at full durability"
+        );
+        assert_eq!(
+            out_full_dur.policy_target[action_index(ExpertAction::MasterMend)],
+            0.0,
+            "MasterMend must be pruned at full durability"
+        );
+        assert_ne!(out_full_dur.best_action, ExpertAction::ImmaculateMend);
+        assert_ne!(out_full_dur.best_action, ExpertAction::MasterMend);
+
+        // When durability < max_durability, Mend actions remain legal and selectable
+        let mut damaged_st = init_st;
+        damaged_st.step = 2;
+        damaged_st.durability = 30;
+        let out_dmg = chance_puct_search_v1(
+            &damaged_st,
+            &task_full_dur,
+            &MendObsessedOracle,
+            &cfg_s,
+            0.0,
+            7,
+        )
+        .expect("damaged search must succeed");
+        assert!(
+            out_dmg.policy_target[action_index(ExpertAction::ImmaculateMend)] > 0.0,
+            "ImmaculateMend must remain available when durability < max_durability"
+        );
+
+        // 3. completion_floor = 0.025 elevates safe completion over bust inside training search,
+        //    while val-ood-v1 (`eval_single_val_ood_case`) strictly reports unbiased 0.0 utility!
+        let hard_task = make_unit_task(300, 30_000, 60, 300, None, false, 0);
+        assert!(hard_task.is_pure_step_quality());
+        let mut low_st = ExpertState::initial(&hard_task.spec);
+        low_st.step = 10;
+        low_st.durability = 10;
+        low_st.cp = 0; // Only BasicSynthesis (completes with 0 quality) or HastyTouch/RapidSynthesis (can bust)
+        let zero_oracle = UniformConstantOracle {
+            u_raw: 0.0,
+            expected_steps: 5.0,
+        };
+        let cfg_floor = ChancePuctConfig {
+            sims: 48,
+            completion_floor: 0.025,
+            root_dirichlet_alpha: 0.0,
+            root_dirichlet_eps: 0.0,
+            ..ChancePuctConfig::default()
+        };
+        let out_floor =
+            chance_puct_search_v1(&low_st, &hard_task, &zero_oracle, &cfg_floor, 0.0, 19)
+                .expect("floor search must succeed");
+        assert!(
+            out_floor.v_mix > 0.01,
+            "completion_floor=0.025 must produce positive v_mix on guaranteed non-full completion, got {}",
+            out_floor.v_mix
+        );
+        // Meanwhile val-ood-v1 evaluation on a 1-step-to-complete hard-threshold craft with 0 quality
+        // MUST report strictly 0.0 unbiased utility (completion_floor NEVER leaks into val-ood-v1!).
+        struct AlwaysBasicSynthOracle;
+        impl PolicyValueOracle for AlwaysBasicSynthOracle {
+            fn encode_features_128(
+                &self,
+                _s: &ExpertState,
+                _sp: &ExpertRecipeSpec,
+                _q: [u32; 3],
+                _w: UtilityWeights,
+                _u: f32,
+                _h: Option<u16>,
+                _m: &MechanicTags,
+            ) -> [f32; FEAT_DIM] {
+                [0.0; FEAT_DIM]
+            }
+            fn evaluate_features(&self, _f: &[f32; FEAT_DIM]) -> OracleOutput {
+                let mut logits = [-10.0f32; ACT_DIM];
+                logits[action_index(ExpertAction::BasicSynthesis)] = 10.0;
+                OracleOutput {
+                    policy_logits: logits,
+                    u_raw: 0.0,
+                    u_std: None,
+                    p_comp: 1.0,
+                    p_full: 0.0,
+                    expected_steps: 1.0,
+                    q_ratio: None,
+                    p_tiers: None,
+                }
+            }
+        }
+        let val_case = ValOodCase {
+            case_index: 0,
+            bucket: crate::val_ood_v1::ValOodBucket::DiverseExpertRobustAndNoHmm,
+            index_in_bucket: 0,
+            pair_id: None,
+            episode_seed: 99,
+            task: hard_task,
+        };
+        for sims in [0u32, 16u32] {
+            let val_out = eval_single_val_ood_case(&val_case, &AlwaysBasicSynthOracle, sims, 0.20);
+            assert!(val_out.completed);
+            assert!(!val_out.full_goal);
+            assert_eq!(
+                val_out.utility, 0.0,
+                "val-ood-v1 (sims={sims}) must stay strictly unbiased (0.0) without completion_floor"
+            );
+        }
+
+        // 4. Low-margin root safety mask at dur=20 blocks 20-dur lethal PreparatoryTouch in sims>0
+        let lethal_task = make_unit_task(1000, 10_000, 60, 300, None, false, 0);
+        let mut dur20_st = ExpertState::initial(&lethal_task.spec);
+        dur20_st.step = 8;
+        dur20_st.durability = 20;
+        dur20_st.cp = 40; // Enough for PreparatoryTouch (40 CP, 20 dur -> instant bust!) but NOT mend; BasicSynthesis needs 30 dur? Wait: BasicSynthesis=360*2=720 < 1000, Groundwork=1080 >= 1000!
+        // Groundwork costs 18 CP, 20 dur, gains 1080 progress >= 1000 (safe finish!);
+        // PreparatoryTouch costs 40 CP, 20 dur, gains 0 progress -> instant bust!
+        assert!(is_low_margin_for_finish(&dur20_st, &lethal_task.spec, None));
+        struct PrepTouchOracle;
+        impl PolicyValueOracle for PrepTouchOracle {
+            fn encode_features_128(
+                &self,
+                _s: &ExpertState,
+                _sp: &ExpertRecipeSpec,
+                _q: [u32; 3],
+                _w: UtilityWeights,
+                _u: f32,
+                _h: Option<u16>,
+                _m: &MechanicTags,
+            ) -> [f32; FEAT_DIM] {
+                [0.0; FEAT_DIM]
+            }
+            fn evaluate_features(&self, _f: &[f32; FEAT_DIM]) -> OracleOutput {
+                let mut logits = [0.0f32; ACT_DIM];
+                logits[action_index(ExpertAction::PreparatoryTouch)] = 20.0;
+                OracleOutput {
+                    policy_logits: logits,
+                    u_raw: 0.5,
+                    u_std: None,
+                    p_comp: 0.5,
+                    p_full: 0.5,
+                    expected_steps: 2.0,
+                    q_ratio: None,
+                    p_tiers: None,
+                }
+            }
+        }
+        let out_dur20 =
+            chance_puct_search_v1(&dur20_st, &lethal_task, &PrepTouchOracle, &cfg_s, 0.0, 23)
+                .expect("dur=20 search must succeed");
+        assert_eq!(
+            out_dur20.policy_target[action_index(ExpertAction::PreparatoryTouch)],
+            0.0,
+            "is_low_margin_for_finish root mask must block 20-dur lethal PreparatoryTouch at dur=20"
+        );
+        assert_ne!(out_dur20.best_action, ExpertAction::PreparatoryTouch);
+
+        // 5. Normal self-play downweights busted trajectories to 0.35, while on_policy_calib keeps 1.0
+        let dir = tempdir().expect("tempdir");
+        let sp_norm = dir.path().join("norm.azshard");
+        let sp_cal = dir.path().join("cal.azshard");
+        let cold = UniformV1ColdStartOracle;
+        let cfg_norm = ActorV1Config {
+            episodes: 24,
+            num_threads: 4,
+            full_search_prob: 0.25,
+            full_sims: 16,
+            fast_sims: 4,
+            seed: 9001,
+            ..ActorV1Config::default()
+        };
+        run_actor_v1_self_play(&cold, &cfg_norm, &sp_norm, None).expect("norm self-play");
+        let (_, norm_recs) = read_shard_file(&sp_norm).expect("read norm shard");
+        for r in &norm_recs {
+            if r.p_comp >= 0.5 {
+                assert!((r.sample_weight - 1.0).abs() < 1e-6);
+            } else {
+                assert!(
+                    (r.sample_weight - 0.35).abs() < 1e-6 || r.sample_weight == 0.0,
+                    "busted/truncated normal self-play record must have weight 0.35 or 0.0, got {}",
+                    r.sample_weight
+                );
+            }
+        }
+        let cfg_cal = ActorV1Config {
+            episodes: 16,
+            num_threads: 4,
+            full_search_prob: 0.20,
+            full_sims: 8,
+            fast_sims: 0,
+            on_policy_calib: true,
+            seed: 9001,
+            ..ActorV1Config::default()
+        };
+        run_actor_v1_self_play(&cold, &cfg_cal, &sp_cal, None).expect("calib self-play");
+        let (_, cal_recs) = read_shard_file(&sp_cal).expect("read calib shard");
+        assert!(!cal_recs.is_empty());
+        for r in &cal_recs {
+            assert!(
+                (r.sample_weight - 1.0).abs() < 1e-6 || r.sample_weight == 0.0,
+                "on_policy_calib must use unbiased weight 1.0 (or 0.0 if truncated), got {}",
+                r.sample_weight
+            );
+        }
     }
 }

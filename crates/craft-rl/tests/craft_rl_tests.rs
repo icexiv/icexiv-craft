@@ -424,4 +424,154 @@ fn legacy_expv_v5_35_action_model_safely_masks_3_new_actions_under_38_action_sim
             rec.action
         );
     }
+
+    // 3. PureRl must also strictly mask actions 35..38 even with top_k = 38 (preventing FinalAppraisal 1-CP loops)
+    let pure_solver = ExpertOnlineSolver::pure_rl(
+        Arc::new(MlpPolicyValueEvaluator::new(
+            ResMlpModel::from_bytes(&bytes).expect("reload v5"),
+            None,
+        )),
+        ExpertSolverConfig {
+            budget_ms: 20,
+            num_threads: 1,
+            top_k: 38,
+            seed: 42,
+            ..Default::default()
+        },
+    );
+    let out_pure = pure_solver.solve(&init, &spec);
+    assert_eq!(out_pure.engine_used, ExpertSolverEngine::PureRl);
+    assert!(!out_pure.recommendations.is_empty());
+    for rec in &out_pure.recommendations {
+        assert!(
+            (rec.action.bit_index() as usize) < 35,
+            "EXPV v5 PureRl must mask 3 new actions, got {:?}",
+            rec.action
+        );
+    }
+
+    // 4. Kill-zone alternatives in both RL-PUCT and RL-SH-Det must also mask actions 35..38
+    let mut kz_state = init;
+    kz_state.step = 10;
+    kz_state.quality = spec.max_quality;
+    kz_state.progress = spec.max_progress.saturating_sub(100);
+    kz_state.durability = 20;
+    kz_state.cp = 200;
+    assert!(ExpertSim::is_legal(
+        &kz_state,
+        &spec,
+        ExpertAction::FinalAppraisal
+    ));
+    assert!(ExpertSim::is_legal(
+        &kz_state,
+        &spec,
+        ExpertAction::MaterialMiracle
+    ));
+    let out_kz_puct = puct_solver.solve(&kz_state, &spec);
+    assert!(out_kz_puct.in_deterministic_kill_zone);
+    for rec in &out_kz_puct.recommendations {
+        assert!(
+            (rec.action.bit_index() as usize) < 35,
+            "EXPV v5 PUCT kill-zone alts must mask 3 new actions, got {:?}",
+            rec.action
+        );
+    }
+    let out_kz_sh = sh_solver.solve(&kz_state, &spec);
+    assert!(out_kz_sh.in_deterministic_kill_zone);
+    for rec in &out_kz_sh.recommendations {
+        assert!(
+            (rec.action.bit_index() as usize) < 35,
+            "EXPV v5 SH-Det kill-zone alts must mask 3 new actions, got {:?}",
+            rec.action
+        );
+    }
+}
+
+#[test]
+fn final_appraisal_active_prevents_false_one_step_finish_and_premature_completion() {
+    use craft_sim::{CraftCondition, ExpertSim, handle_material_preset};
+
+    let prof = CrafterProfile {
+        level: 100,
+        craftsmanship: 5600,
+        control: 5500,
+        cp: 700,
+        manipulation: true,
+        heart_and_soul: false,
+        quick_innovation: false,
+        food: None,
+        potion: None,
+        splendorous_good_bonus: false,
+    };
+    let mut spec = handle_material_preset(&prof);
+    spec.max_progress = 1000;
+    spec.max_quality = 10000;
+    spec.target_quality = Some(10000);
+    spec.quality_tiers = [10000, 10000, 10000];
+    spec.base_progress = 600;
+    spec.max_durability = 60;
+
+    // Progress = 500/1000, BasicSynthesis gains 720 (>= 500), Quality = 0/10000, FinalAppraisal = 3
+    // With FinalAppraisal active, BasicSynthesis clamps progress to 999 (does NOT finish craft!).
+    let mut st = ExpertState::initial(&spec);
+    st.step = 5;
+    st.progress = 500;
+    st.quality = 0;
+    st.durability = 40;
+    st.cp = 400;
+    st.condition = CraftCondition::Normal;
+    st.buffs.final_appraisal = 3;
+
+    let net = Arc::new(MlpPolicyValueEvaluator::new(
+        ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 16, 1),
+        None,
+    ));
+    let pure_solver = ExpertOnlineSolver::pure_rl(
+        net,
+        ExpertSolverConfig {
+            budget_ms: 20,
+            num_threads: 1,
+            top_k: 35,
+            seed: 7,
+            ..Default::default()
+        },
+    );
+    let out_pure = pure_solver.solve(&st, &spec);
+    let bs_rec = out_pure
+        .recommendations
+        .iter()
+        .find(|r| r.action == ExpertAction::BasicSynthesis)
+        .expect("BasicSynthesis must be evaluated in PureRl");
+    assert!(
+        bs_rec.completion_prob < 0.999,
+        "BasicSynthesis under FinalAppraisal must NOT report 1.0 one-step completion_prob, got {}",
+        bs_rec.completion_prob
+    );
+    assert!(
+        !bs_rec.strategy_tag.contains("提前完工") && !bs_rec.strategy_tag.contains("满品收尾"),
+        "BasicSynthesis under FinalAppraisal must NOT be tagged as finishing, got {}",
+        bs_rec.strategy_tag
+    );
+
+    // HeuristicMcts must also solve cleanly under FinalAppraisal without misclassifying clamped progress as premature finish
+    let heur_solver = ExpertOnlineSolver::heuristic(ExpertSolverConfig {
+        budget_ms: 25,
+        num_threads: 1,
+        top_k: 5,
+        seed: 7,
+        ..Default::default()
+    });
+    let out_heur = heur_solver.solve(&st, &spec);
+    assert!(!out_heur.recommendations.is_empty());
+    assert!(!out_heur.in_deterministic_kill_zone);
+    let step_out = ExpertSim::apply_step(
+        &st,
+        &spec,
+        ExpertAction::BasicSynthesis,
+        true,
+        CraftCondition::Normal,
+    )
+    .expect("BasicSynthesis legal");
+    assert_eq!(step_out.next_state.progress, 999);
+    assert!(!step_out.next_state.is_completed(&spec));
 }

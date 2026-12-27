@@ -1058,6 +1058,9 @@ fn is_premature_completion(
     spec: &ExpertRecipeSpec,
     action: ExpertAction,
 ) -> bool {
+    if state.buffs.final_appraisal > 0 {
+        return false;
+    }
     let p_gain = ExpertSim::progress_gain(state, spec, action);
     if p_gain == 0 || state.progress.saturating_add(p_gain) < spec.max_progress {
         return false;
@@ -1186,6 +1189,9 @@ fn is_unsafe_low_dur_gamble(
 /// 检查是否存在「100% 确定性一步完工」的动作（用于区分真正安全的最后一步收尾与低耐久赌命）
 #[inline]
 fn has_deterministic_one_step_finish(state: &ExpertState, spec: &ExpertRecipeSpec) -> bool {
+    if state.buffs.final_appraisal > 0 {
+        return false;
+    }
     const DET_FINISHERS: &[ExpertAction] = &[
         ExpertAction::BasicSynthesis,
         ExpertAction::CarefulSynthesis,
@@ -1850,7 +1856,10 @@ impl ExpertOnlineSolver {
         neural: &MlpPolicyValueEvaluator,
     ) -> ExpertSolveOutput {
         let start = Instant::now();
-        let legal = ExpertSim::legal_actions(state, spec);
+        let legal = filter_legal_for_model(
+            ExpertSim::legal_actions(state, spec),
+            neural.model().num_actions(),
+        );
         let tiers = spec.effective_quality_tiers();
         let weights = spec.effective_utility_weights();
         let target_q = weights.effective_max_quality_goal(spec, tiers);
@@ -1969,7 +1978,8 @@ impl ExpertOnlineSolver {
                 let lethal_or_gamble = is_rl_guarded_hazard(state, spec, action, has_recovery);
                 let p_gain = ExpertSim::progress_gain(state, spec, action);
                 let q_gain = ExpertSim::quality_gain(state, spec, action);
-                let det_finish = ExpertSim::success_rate(state, action) >= 100
+                let det_finish = state.buffs.final_appraisal == 0
+                    && ExpertSim::success_rate(state, action) >= 100
                     && p_gain > 0
                     && state.progress.saturating_add(p_gain) >= spec.max_progress;
                 let premature = safe_continuation
@@ -2000,7 +2010,8 @@ impl ExpertOnlineSolver {
                 let (delta_cp, delta_dur) = expected_immediate_deltas(state, spec, action);
                 let p_gain = ExpertSim::progress_gain(state, spec, action);
                 let q_gain = ExpertSim::quality_gain(state, spec, action);
-                let det_finish = ExpertSim::success_rate(state, action) >= 100
+                let det_finish = state.buffs.final_appraisal == 0
+                    && ExpertSim::success_rate(state, action) >= 100
                     && p_gain > 0
                     && state.progress.saturating_add(p_gain) >= spec.max_progress;
                 let expected_quality = if is_hazard {
@@ -2132,7 +2143,8 @@ impl ExpertOnlineSolver {
         if let Some((kill_act, kill_steps)) = kill_hit {
             let (u_eff, lambda_eff, stance_label) =
                 resolve_effective_speed_schedule_for_goal(self.config.speed_preference, 1.0, true);
-            let eval = neural.evaluate_detailed_with_speed(state, spec, &legal, u_eff);
+            let kz_legal = filter_legal_for_model(legal.clone(), neural.model().num_actions());
+            let eval = neural.evaluate_detailed_with_speed(state, spec, &kz_legal, u_eff);
             let prior_map: HashMap<ExpertAction, f32> = eval.priors.iter().copied().collect();
             let mut recs = Vec::with_capacity(self.config.top_k.max(1));
             let (dcp, ddur) = expected_immediate_deltas(state, spec, kill_act);
@@ -2738,7 +2750,8 @@ impl ExpertOnlineSolver {
         if let Some((kill_act, kill_steps)) = kill_hit {
             let (u_eff, lambda_eff, stance_label) =
                 resolve_effective_speed_schedule_for_goal(self.config.speed_preference, 1.0, true);
-            let eval = neural.evaluate_detailed_with_speed(state, spec, &legal, u_eff);
+            let kz_legal = filter_legal_for_model(legal.clone(), neural.model().num_actions());
+            let eval = neural.evaluate_detailed_with_speed(state, spec, &kz_legal, u_eff);
             let prior_map: HashMap<ExpertAction, f32> = eval.priors.iter().copied().collect();
             let mut recs = Vec::with_capacity(self.config.top_k.max(1));
             let (dcp, ddur) = expected_immediate_deltas(state, spec, kill_act);
@@ -3343,7 +3356,8 @@ impl ExpertOnlineSolver {
                 let (delta_cp, delta_dur) = expected_immediate_deltas(state, spec, action);
                 let p_gain = ExpertSim::progress_gain(state, spec, action);
                 let q_gain = ExpertSim::quality_gain(state, spec, action);
-                let det_finish = ExpertSim::success_rate(state, action) >= 100
+                let det_finish = state.buffs.final_appraisal == 0
+                    && ExpertSim::success_rate(state, action) >= 100
                     && p_gain > 0
                     && state.progress.saturating_add(p_gain) >= spec.max_progress;
                 let premature = safe_continuation
@@ -4309,6 +4323,20 @@ struct RlLeafEval {
     completed: f32,
     max_qual: f32,
     expected_steps: Option<f32>,
+}
+
+/// 将合法动作列表按当前模型动作维数安全掩蔽（EXPV v1..v5 旧权重在 38 动作模拟器下掩蔽越界扩展动作，
+/// 仅当模型覆盖范围内存在至少一个合法动作时裁剪，避免极端状态下返回空集）。
+#[inline]
+fn filter_legal_for_model(
+    mut legal: Vec<ExpertAction>,
+    model_num_actions: usize,
+) -> Vec<ExpertAction> {
+    let limit = model_num_actions.min(RL_NUM_ACTIONS);
+    if limit < RL_NUM_ACTIONS && legal.iter().any(|&a| action_index(a) < limit) {
+        legal.retain(|&a| action_index(a) < limit);
+    }
+    legal
 }
 
 /// 零堆分配栈上合法动作枚举 + 低耐生存护栏过滤（可选叠加 ProgressFinishOracle 安全掩码）：
@@ -7756,7 +7784,7 @@ fn create_decision_node(
             {
                 return false;
             }
-            if safe_cont {
+            if safe_cont && state.buffs.final_appraisal == 0 {
                 let p_gain = ExpertSim::progress_gain(&state, spec, act);
                 let q_gain = ExpertSim::quality_gain(&state, spec, act);
                 if ExpertSim::success_rate(&state, act) >= 100
@@ -8121,8 +8149,10 @@ fn compute_action_priors(
         let p_gain = ExpertSim::progress_gain(state, spec, act);
         let q_gain = ExpertSim::quality_gain(state, spec, act);
         let is_det = ExpertSim::success_rate(state, act) >= 100;
-        let would_finish =
-            is_det && p_gain > 0 && state.progress.saturating_add(p_gain) >= spec.max_progress;
+        let would_finish = state.buffs.final_appraisal == 0
+            && is_det
+            && p_gain > 0
+            && state.progress.saturating_add(p_gain) >= spec.max_progress;
         let d_cost = ExpertSim::durability_cost(state, act);
         let instant_break =
             is_instant_break(state, spec, act) || is_rng_lethal_gamble(state, spec, act);
@@ -8774,8 +8804,10 @@ fn rollout_action_ok(
     }
     let p_gain = ExpertSim::progress_gain(state, spec, act);
     let is_det = ExpertSim::success_rate(state, act) >= 100;
-    let would_finish =
-        is_det && p_gain > 0 && state.progress.saturating_add(p_gain) >= spec.max_progress;
+    let would_finish = state.buffs.final_appraisal == 0
+        && is_det
+        && p_gain > 0
+        && state.progress.saturating_add(p_gain) >= spec.max_progress;
     let d_cost = ExpertSim::durability_cost(state, act);
     if d_cost > 0 && d_cost >= state.durability && !would_finish {
         return false;
@@ -8823,23 +8855,25 @@ fn pick_finish_progress_action(
     let prog_rem = spec.max_progress.saturating_sub(state.progress);
     let (_, _, p_ground) = base_normal_synth_potencies(spec);
 
-    // 1. 尝试一步直接完工（优先 0 CP 制作 -> 稳手必中高速 -> 模范 -> 集中 -> 坯料 -> 俭约制作）
-    for act in [
-        ExpertAction::BasicSynthesis,
-        ExpertAction::RapidSynthesis,
-        ExpertAction::CarefulSynthesis,
-        ExpertAction::IntensiveSynthesis,
-        ExpertAction::PrudentSynthesis,
-        ExpertAction::Groundwork,
-    ] {
-        if ExpertSim::is_legal(state, spec, act)
-            && ExpertSim::success_rate(state, act) >= 100
-            && state
-                .progress
-                .saturating_add(ExpertSim::progress_gain(state, spec, act))
-                >= spec.max_progress
-        {
-            return Some(act);
+    // 1. 尝试一步直接完工（优先 0 CP 制作 -> 稳手必中高速 -> 模范 -> 集中 -> 坯料 -> 俭约制作；最终确认激活时无法一步完工）
+    if state.buffs.final_appraisal == 0 {
+        for act in [
+            ExpertAction::BasicSynthesis,
+            ExpertAction::RapidSynthesis,
+            ExpertAction::CarefulSynthesis,
+            ExpertAction::IntensiveSynthesis,
+            ExpertAction::PrudentSynthesis,
+            ExpertAction::Groundwork,
+        ] {
+            if ExpertSim::is_legal(state, spec, act)
+                && ExpertSim::success_rate(state, act) >= 100
+                && state
+                    .progress
+                    .saturating_add(ExpertSim::progress_gain(state, spec, act))
+                    >= spec.max_progress
+            {
+                return Some(act);
+            }
         }
     }
 
@@ -9425,7 +9459,8 @@ fn classify_strategy_tag_with_ctx(
 
     let p_gain = ExpertSim::progress_gain(state, spec, action);
     let q_gain = ExpertSim::quality_gain(state, spec, action);
-    if ExpertSim::success_rate(state, action) >= 100
+    if state.buffs.final_appraisal == 0
+        && ExpertSim::success_rate(state, action) >= 100
         && p_gain > 0
         && state.progress.saturating_add(p_gain) >= spec.max_progress
     {

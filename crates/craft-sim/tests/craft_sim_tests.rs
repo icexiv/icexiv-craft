@@ -724,6 +724,15 @@ fn trained_eye_rules_zero_inner_quiet_and_preserves_trained_perfection() {
     // Legal when step == 1 && !is_expert && job_level >= 80 && job_level >= recipe_job_level + 10
     assert!(ExpertSim::is_legal(&st, &spec, ExpertAction::TrainedEye));
 
+    // Illegal if recipe_job_level == 0 (unknown legacy snapshot/config default must NOT falsely unlock TrainedEye)
+    let mut spec_unknown_lv = spec.clone();
+    spec_unknown_lv.recipe_job_level = 0;
+    assert!(!ExpertSim::is_legal(
+        &st,
+        &spec_unknown_lv,
+        ExpertAction::TrainedEye
+    ));
+
     // Illegal if level diff < 10
     let mut spec_close = spec.clone();
     spec_close.recipe_job_level = 81;

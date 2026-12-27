@@ -239,7 +239,7 @@ pub fn resolve_hotbar_action(
         .find(|&action| action_binding_id(job, action) == Some((cmd_type, cmd_id)))
 }
 
-/// 识别不参与求解但常见于生产热键栏的辅助制作技能名（如最终确认、工匠的神速技巧）
+/// 识别常见于生产热键栏的扩展制作技能中文名（最终确认、工匠的神速技巧；已纳入 38 动作全集 [`ExpertAction`]）
 pub fn auxiliary_craft_action_name_cn(
     job: DoHJob,
     cmd_type: HotbarCommandType,

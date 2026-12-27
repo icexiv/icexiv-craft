@@ -331,7 +331,8 @@ impl ExpertAction {
         self.advances_step() || matches!(self, Self::CarefulObservation | Self::MaterialMiracle)
     }
 
-    /// 游戏内技能动画耗时（秒）：Buff/回复/任务技为 2s，作业/加工技为 3s（用于扣减「材料奇迹」45s 计时）
+    /// 游戏内技能动画耗时（秒，严格与权威 `craft-solver-bench/runner` 一致以保证 0 差异对拍）：
+    /// Buff/回复/观察/秘诀/任务技为 2s，作业/加工技（含 `TrainedEye`）为 3s（用于扣减「材料奇迹」45s 计时）
     pub const fn animation_seconds(self) -> u8 {
         match self {
             Self::WasteNot
@@ -1371,7 +1372,8 @@ pub struct ExpertRecipeSpec {
     /// 可选：游戏内「完成所需品质」门槛（如高难「损毁的水道部件」为 `Some(31500)`）
     #[serde(default)]
     pub target_quality: Option<u32>,
-    /// 配方对应制作职业等级（来自 `RecipeLevelTable.ClassJobLevel`，默认 `0` 以兼容历史序列化；用于判定 `TrainedEye` 等级差 `>= 10`）
+    /// 配方对应制作职业等级（来自 `RecipeLevelTable.ClassJobLevel`，默认 `0` 表示未知以兼容历史序列化；
+    /// `TrainedEye` 要求 `recipe_job_level > 0 && job_level >= recipe_job_level + 10`，未知等级 `0` 绝不误解锁）
     #[serde(default)]
     pub recipe_job_level: u8,
     /// 宇宙探索稳手次数（普通配方为 0）
@@ -1760,6 +1762,7 @@ impl ExpertSim {
             ExpertAction::TrainedEye => {
                 state.step == 1
                     && !spec.is_expert
+                    && spec.recipe_job_level > 0
                     && spec.job_level >= spec.recipe_job_level.saturating_add(10)
             }
             ExpertAction::Manipulation => spec.manipulation_unlocked,

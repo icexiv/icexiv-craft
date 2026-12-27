@@ -167,17 +167,9 @@ pub fn sample_next_state(
 ) -> Option<ExpertState> {
     let succ_rate = ExpertSim::success_rate(state, action);
     let succeeded = succ_rate >= 100 || (rng.next_f32() * 100.0) < f32::from(succ_rate);
-    let next_cond = if action == ExpertAction::CarefulObservation {
-        spec.conditions.sample_fresh(rng.next_f32())
-    } else if !action.advances_step() {
-        state.condition
-    } else {
-        spec.conditions.sample_next_with_streak(
-            state.condition,
-            state.sturdy_streak,
-            rng.next_f32(),
-        )
-    };
+    let next_cond = spec
+        .conditions
+        .sample_next_for_action(state, action, rng.next_f32());
     ExpertSim::apply_step(state, spec, action, succeeded, next_cond).map(|o| o.next_state)
 }
 
@@ -565,4 +557,51 @@ pub fn build_generalization_suite(
         specs.push(sample_standard_spec(&mut rng));
     }
     specs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_sim::MATERIAL_MIRACLE_DIST;
+
+    #[test]
+    fn sample_next_state_uses_material_miracle_6orb_distribution() {
+        let mut spec = waterway_spec(false);
+        // Deterministic Normal base table proves MaterialMiracle overrides the base condition model
+        spec.conditions = ConditionWeights::from_entries(vec![(CraftCondition::Normal, 1.0)]);
+        spec.material_miracle_charges = 2;
+        let init = ExpertState::initial(&spec);
+
+        let mut rng = FastRng::new(0x5A11_2026);
+        let allowed = |c: CraftCondition| MATERIAL_MIRACLE_DIST.iter().any(|&(mc, _)| mc == c);
+
+        let mut seen_distinct = std::collections::HashSet::new();
+        for _ in 0..120 {
+            let after_mm = sample_next_state(&init, &spec, ExpertAction::MaterialMiracle, &mut rng)
+                .expect("MaterialMiracle legal");
+            assert_eq!(after_mm.material_miracle_left, 45);
+            assert_eq!(after_mm.material_miracle_charges, 1);
+            assert_eq!(after_mm.sturdy_streak, 0);
+            assert!(
+                allowed(after_mm.condition),
+                "MaterialMiracle cast must roll 6-orb dist, got {:?}",
+                after_mm.condition
+            );
+            seen_distinct.insert(after_mm.condition);
+
+            // Subsequent step while MaterialMiracle is active must also roll 6-orb dist and tick timer
+            let after_obs = sample_next_state(&after_mm, &spec, ExpertAction::Observe, &mut rng)
+                .expect("Observe legal");
+            assert_eq!(after_obs.material_miracle_left, 43);
+            assert!(
+                allowed(after_obs.condition),
+                "Active MaterialMiracle step must roll 6-orb dist, got {:?}",
+                after_obs.condition
+            );
+        }
+        assert!(
+            seen_distinct.len() >= 5,
+            "expected diverse MaterialMiracle orbs, got {seen_distinct:?}"
+        );
+    }
 }

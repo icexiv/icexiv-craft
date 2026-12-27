@@ -278,14 +278,9 @@ impl SimSandbox {
         let u_succ = self.next_f32();
         let succeeded = succ_rate >= 100 || (u_succ * 100.0) < f32::from(succ_rate);
         let u_cond = self.next_f32();
-        let next_cond = if action == ExpertAction::CarefulObservation {
-            spec.conditions.sample_fresh(u_cond)
-        } else if !action.advances_step() {
-            state.condition
-        } else {
-            spec.conditions
-                .sample_next_with_streak(state.condition, state.sturdy_streak, u_cond)
-        };
+        let next_cond = spec
+            .conditions
+            .sample_next_for_action(state, action, u_cond);
         let outcome = ExpertSim::apply_step(state, spec, action, succeeded, next_cond)?;
         Some((outcome, next_cond))
     }
@@ -1765,4 +1760,47 @@ pub fn populate_sim_history_db(db: &HistoryDb) {
         &unlimited,
     );
     let _ = db.mark_uploaded(&["sim_seed_01".to_string()], now - 7_400);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_sim::{ConditionWeights, MATERIAL_MIRACLE_DIST};
+
+    #[test]
+    fn step_sim_once_uses_material_miracle_6orb_distribution() {
+        let mut sandbox = SimSandbox::new();
+        let mut spec = damaged_waterway_component_preset(&CrafterProfile::default());
+        spec.conditions = ConditionWeights::from_entries(vec![(CraftCondition::Normal, 1.0)]);
+        spec.material_miracle_charges = 2;
+        let init = ExpertState::initial(&spec);
+
+        let allowed = |c: CraftCondition| MATERIAL_MIRACLE_DIST.iter().any(|&(mc, _)| mc == c);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..120 {
+            let (out_mm, cond_mm) = sandbox
+                .step_sim_once(&init, &spec, ExpertAction::MaterialMiracle)
+                .expect("MaterialMiracle legal");
+            assert_eq!(out_mm.next_state.material_miracle_left, 45);
+            assert_eq!(out_mm.next_state.condition, cond_mm);
+            assert!(
+                allowed(cond_mm),
+                "sandbox MaterialMiracle must roll 6-orb dist, got {cond_mm:?}"
+            );
+            seen.insert(cond_mm);
+
+            let (out_next, cond_next) = sandbox
+                .step_sim_once(&out_mm.next_state, &spec, ExpertAction::Observe)
+                .expect("Observe legal");
+            assert_eq!(out_next.next_state.material_miracle_left, 43);
+            assert!(
+                allowed(cond_next),
+                "sandbox active MaterialMiracle step must roll 6-orb dist, got {cond_next:?}"
+            );
+        }
+        assert!(
+            seen.len() >= 5,
+            "expected diverse MaterialMiracle orbs in sandbox, got {seen:?}"
+        );
+    }
 }

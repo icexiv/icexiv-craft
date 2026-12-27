@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate EXPV weights & 1:1 symmetric manifest.json (model-* tags), stage dist/, and preview TOS/deploy plan."""
+"""Validate ICXV weights & 1:1 symmetric manifest.json (model-* tags), stage dist/, and preview TOS/deploy plan."""
 
 from __future__ import annotations
 
@@ -17,7 +17,12 @@ from pathlib import Path
 
 MANIFEST_SCHEMA_VERSION = 1
 MAX_MANIFEST_BYTES = 256 * 1024
-EXPV_MAGIC = b"EXPV"
+ICXV_MAGIC = b"ICXV"
+ICXV_HEADER_SIZE = 64
+ICXV_TRAILER_SIZE = 40
+ICXV_MAX_ABI = 1
+CANONICAL_FORMAT = "icxv"
+PUBLISHED_EXT = ".icxv"
 DEFAULT_DEPLOY_HOST = "deploy@icexiv.top"
 DEFAULT_TOS_BUCKET = "icexiv"
 DEFAULT_TOS_ENDPOINT = "https://tos-s3-cn-beijing.volces.com"
@@ -25,8 +30,29 @@ DEFAULT_REPO_NAME = "icexiv-craft"
 DEFAULT_MANIFEST_NAME = "icexiv-craft-rl"
 MODEL_RELEASE_TAG_PREFIX = "model-"
 
+ICXV_FLAG_HAS_FILM = 0x0001
+ICXV_FLAG_HAS_HEAD_ACT = 0x0002
+ICXV_KNOWN_HEADER_FLAGS = ICXV_FLAG_HAS_FILM | ICXV_FLAG_HAS_HEAD_ACT
+
+TLV_FLAG_REQUIRED = 0x0001
+TLV_TAG_ACTION_TABLE = 0x0001
+TLV_TAG_FEATURE_SCHEMA = 0x0002
+TLV_TAG_HEAD_SPEC = 0x0003
+TLV_TAG_FILM_SPEC = 0x0004
+TLV_TAG_METADATA_JSON = 0x0010
+
+WEIGHT_DTYPE_FP32 = 0
+WEIGHT_DTYPE_FP16 = 1
+WEIGHT_DTYPE_ELEM_BYTES = {
+    WEIGHT_DTYPE_FP32: 4,
+    WEIGHT_DTYPE_FP16: 2,
+}
+
+BACKBONE_PRELN_SILU = 1
+BACKBONE_PRELN_SWIGLU = 2
+
 MODEL_VERSION_RE = re.compile(
-    r"^v[1-9][0-9]*(?:\.[1-9][0-9]*)?(?:-(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01]))?$"
+    r"^v([1-9][0-9]*)(?:\.([1-9][0-9]*))?(?:-(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01]))?$"
 )
 MAX_DAYS_BY_MONTH = {
     1: 31,
@@ -44,62 +70,96 @@ MAX_DAYS_BY_MONTH = {
 }
 
 
-def validate_model_version(value: str, label: str = "version") -> None:
+@dataclass(frozen=True, order=True)
+class ModelVersion:
+    major: int
+    minor: int = 0
+    date_mmdd: tuple[int, int] | None = None
+
+    def sort_key(self) -> tuple[int, int, int, int, int]:
+        if self.date_mmdd is None:
+            return (self.major, self.minor, 0, 0, 0)
+        return (self.major, self.minor, 1, self.date_mmdd[0], self.date_mmdd[1])
+
+    def __str__(self) -> str:
+        base = f"v{self.major}" if self.minor == 0 else f"v{self.major}.{self.minor}"
+        if self.date_mmdd is not None:
+            return f"{base}-{self.date_mmdd[0]:02d}{self.date_mmdd[1]:02d}"
+        return base
+
+    def release_tag(self) -> str:
+        return f"{MODEL_RELEASE_TAG_PREFIX}{self}"
+
+
+def parse_model_version(value: str, label: str = "version") -> ModelVersion:
     if not isinstance(value, str):
-        raise ValueError(f"invalid {label} {value!r}: expected v<major>[.<minor>][-MMDD]")
+        raise ValueError(f"invalid {label} {value!r}: expected v<X>[.<Y>][-MMDD]")
     match = MODEL_VERSION_RE.match(value)
     if not match:
         raise ValueError(
-            f"invalid {label} {value!r}: expected v<major>[.<minor>][-MMDD] (e.g. v1, v1.1, v1-1226)"
+            f"invalid {label} {value!r}: expected v<X>[.<Y>][-MMDD] "
+            "(e.g. v1, v1-1230, v1.1, v1.1-0115; no .0 or leading zeros)"
         )
-    mm, dd = match.group(1), match.group(2)
+    major = int(match.group(1))
+    minor = int(match.group(2)) if match.group(2) is not None else 0
+    mm, dd = match.group(3), match.group(4)
+    date_mmdd: tuple[int, int] | None = None
     if mm is not None and dd is not None:
-        if int(dd) > MAX_DAYS_BY_MONTH[int(mm)]:
+        m_i, d_i = int(mm), int(dd)
+        if d_i > MAX_DAYS_BY_MONTH[m_i]:
             raise ValueError(f"invalid {label} {value!r}: invalid calendar date {mm}{dd}")
+        date_mmdd = (m_i, d_i)
+    return ModelVersion(major=major, minor=minor, date_mmdd=date_mmdd)
+
+
+def validate_model_version(value: str, label: str = "version") -> None:
+    parse_model_version(value, label=label)
 
 
 def model_version_from_release_tag(tag: str, label: str = "release_tag") -> str:
     if not isinstance(tag, str) or not tag.startswith(MODEL_RELEASE_TAG_PREFIX):
         raise ValueError(
-            f"invalid {label} {tag!r}: expected {MODEL_RELEASE_TAG_PREFIX}v<major>[.<minor>][-MMDD] "
-            "(e.g. model-v1, model-v1.1, model-v1-1226)"
+            f"invalid {label} {tag!r}: expected {MODEL_RELEASE_TAG_PREFIX}v<X>[.<Y>][-MMDD] "
+            "(e.g. model-v1, model-v1-1230, model-v1.1, model-v2)"
         )
     version = tag[len(MODEL_RELEASE_TAG_PREFIX) :]
     validate_model_version(version, label=label)
     return version
 
 
+def parse_model_release_tag(tag: str, label: str = "release_tag") -> ModelVersion:
+    return parse_model_version(model_version_from_release_tag(tag, label=label), label=label)
+
+
 def validate_model_release_tag(tag: str, label: str = "release_tag") -> None:
     model_version_from_release_tag(tag, label=label)
 
 
-VALID_ABI_SPECS = {
-    1: (56, 34, 3),
-    2: (60, 34, 3),
-    3: (62, 34, 3),
-    4: (63, 35, 3),
-    5: (64, 35, 4),
-}
-
 CAPABILITY_RULES = {
-    "expert_puct": (1, 56, 34, 3),
-    "unified_utility": (2, 60, 34, 3),
-    "splendorous_175": (3, 62, 34, 3),
-    "cosmic_steady_hand": (4, 63, 35, 3),
-    "step_penalty_slider": (5, 64, 35, 4),
-    "expected_steps": (5, 64, 35, 4),
-    "auto_speed_mode": (5, 64, 35, 4),
+    "expert_puct": (1, 128, 38, 8),
+    "unified_utility": (1, 128, 38, 8),
+    "splendorous_175": (1, 128, 38, 8),
+    "cosmic_steady_hand": (1, 128, 38, 8),
+    "step_penalty_slider": (1, 128, 38, 8),
+    "expected_steps": (1, 128, 38, 8),
+    "auto_speed_mode": (1, 128, 38, 8),
+    "full_38_actions": (1, 128, 38, 8),
 }
 
 
 @dataclass(frozen=True)
-class ExpvHeader:
+class IcxvHeader:
     abi_version: int
+    flags: int
+    weight_dtype: int
+    backbone_id: int
     feature_dim: int
     hidden_dim: int
+    ff_dim: int
     num_res_blocks: int
     action_dim: int
     value_heads: int
+    has_film: bool
     param_count: int
     size_bytes: int
     fnv1a_64: str
@@ -115,89 +175,271 @@ def fnv1a_64(data: bytes) -> int:
     return h
 
 
-def expected_param_count(
+def expected_icxv_tensor_layout(
+    *,
     feature_dim: int,
     hidden_dim: int,
-    num_res_blocks: int,
+    ff_dim: int,
+    num_blocks: int,
     action_dim: int,
-    value_heads: int,
-) -> int:
-    stem_linear = feature_dim * hidden_dim + hidden_dim
-    stem_ln = 2 * hidden_dim
-    res_block = 2 * (hidden_dim * hidden_dim + hidden_dim) + 4 * hidden_dim
-    head_ln = 2 * hidden_dim
-    policy_head = hidden_dim * action_dim + action_dim
-    value_head = hidden_dim * value_heads + value_heads
-    return (
-        stem_linear
-        + stem_ln
-        + num_res_blocks * res_block
-        + head_ln
-        + policy_head
-        + value_head
-    )
+    value_logits: int,
+    weight_dtype: int,
+    backbone_id: int,
+    film_spec: tuple[int, int, int] | None = None,
+) -> tuple[int, int]:
+    """Return `(expected_tensor_bytes, param_count)` matching `crates/craft-rl/src/icxv.rs`."""
+    elem_bytes = WEIGHT_DTYPE_ELEM_BYTES.get(weight_dtype)
+    if elem_bytes is None:
+        raise ValueError(f"unsupported ICXV weight_dtype={weight_dtype} (expected 0=FP32 or 1=FP16)")
+
+    matrix_elems = 0
+    f32_vec_elems = 0
+
+    # (1) stem
+    matrix_elems += hidden_dim * feature_dim
+    f32_vec_elems += hidden_dim
+
+    # (2) optional FiLM
+    if film_spec is not None:
+        cond_dim, film_hidden, apply_mask = film_spec
+        valid_mask = 0xFFFFFFFF if num_blocks >= 31 else (1 << (num_blocks + 1)) - 1
+        if (apply_mask & ~valid_mask) != 0:
+            raise ValueError(
+                f"FILM_SPEC apply_mask {apply_mask:#x} exceeds valid mask {valid_mask:#x} for num_blocks={num_blocks}"
+            )
+        n_film = bin(apply_mask).count("1")
+        if n_film == 0:
+            raise ValueError("FILM_SPEC apply_mask must select at least one LayerNorm layer")
+        fc2_out = n_film * 2 * hidden_dim
+        matrix_elems += film_hidden * cond_dim + fc2_out * film_hidden
+        f32_vec_elems += film_hidden + fc2_out
+
+    # (3) residual blocks
+    for _ in range(num_blocks):
+        f32_vec_elems += 2 * hidden_dim
+        if backbone_id == BACKBONE_PRELN_SILU:
+            matrix_elems += 2 * hidden_dim * hidden_dim
+            f32_vec_elems += 2 * hidden_dim
+        elif backbone_id == BACKBONE_PRELN_SWIGLU:
+            two_ff = 2 * ff_dim
+            matrix_elems += two_ff * hidden_dim + hidden_dim * ff_dim
+            f32_vec_elems += two_ff + hidden_dim
+        else:
+            raise ValueError(f"unsupported ICXV backbone_id={backbone_id} (expected 1 or 2)")
+
+    # (4) head_ln
+    f32_vec_elems += 2 * hidden_dim
+
+    # (5) policy head
+    matrix_elems += action_dim * hidden_dim
+    f32_vec_elems += action_dim
+
+    # (6) value head
+    matrix_elems += value_logits * hidden_dim
+    f32_vec_elems += value_logits
+
+    tensor_bytes = matrix_elems * elem_bytes + f32_vec_elems * 4
+    param_count = matrix_elems + f32_vec_elems
+    return tensor_bytes, param_count
 
 
-def inspect_expv_bytes(data: bytes) -> ExpvHeader:
-    if len(data) < 40:
-        raise ValueError("EXPV binary truncated (< 40 bytes)")
-    payload = data[:-8]
-    (recorded_crc,) = struct.unpack("<Q", data[-8:])
-    actual_crc = fnv1a_64(payload)
-    if recorded_crc != actual_crc:
+def inspect_icxv_bytes(data: bytes) -> IcxvHeader:
+    min_len = ICXV_HEADER_SIZE + ICXV_TRAILER_SIZE
+    if len(data) < min_len:
+        raise ValueError(f"ICXV binary truncated ({len(data)} < {min_len} bytes)")
+    if data[:4] != ICXV_MAGIC:
+        raise ValueError(f"invalid ICXV magic {data[:4]!r} (expected {ICXV_MAGIC!r})")
+
+    (
+        _magic,
+        abi_version,
+        header_size,
+        tlv_count,
+        flags,
+        weight_dtype,
+        backbone_id,
+        reserved0,
+        feature_dim,
+        hidden_dim,
+        ff_dim,
+        num_blocks,
+        num_actions,
+        num_value_logits,
+        reserved1,
+        _feature_mask_lo,
+        _feature_mask_hi,
+        tensor_offset,
+        tensor_bytes,
+    ) = struct.unpack("<4sHHHHBBHHHHHHHIQQQQ", data[:ICXV_HEADER_SIZE])
+
+    if abi_version < 1 or abi_version > ICXV_MAX_ABI:
+        raise ValueError(f"unsupported ICXV abi_version={abi_version} (supported 1..={ICXV_MAX_ABI})")
+    if header_size != ICXV_HEADER_SIZE:
+        raise ValueError(f"invalid ICXV header_size={header_size} (expected {ICXV_HEADER_SIZE})")
+    if (flags & ~ICXV_KNOWN_HEADER_FLAGS) != 0:
+        raise ValueError(f"unknown ICXV header flags={flags:#06x}")
+    if weight_dtype not in WEIGHT_DTYPE_ELEM_BYTES:
+        raise ValueError(f"unsupported ICXV weight_dtype={weight_dtype} (expected 0=FP32 or 1=FP16)")
+    if backbone_id not in (BACKBONE_PRELN_SILU, BACKBONE_PRELN_SWIGLU):
+        raise ValueError(f"unsupported ICXV backbone_id={backbone_id} (expected 1 or 2)")
+    if reserved0 != 0 or reserved1 != 0:
+        raise ValueError(f"non-zero ICXV reserved fields: reserved0={reserved0}, reserved1={reserved1}")
+    if feature_dim == 0 or hidden_dim == 0 or num_actions == 0 or num_value_logits < 8:
         raise ValueError(
-            f"EXPV FNV-1a 64 checksum mismatch: recorded {recorded_crc:016x} != actual {actual_crc:016x}"
+            f"invalid ICXV dimensions: f={feature_dim}, h={hidden_dim}, a={num_actions}, v={num_value_logits}"
         )
-    if payload[:4] != EXPV_MAGIC:
-        raise ValueError(f"invalid EXPV magic {payload[:4]!r}")
+    if backbone_id == BACKBONE_PRELN_SWIGLU and ff_dim == 0:
+        raise ValueError("PreLnSwiGlu requires ff_dim > 0")
+    if tensor_offset < ICXV_HEADER_SIZE or (tensor_offset % 16) != 0:
+        raise ValueError(f"invalid ICXV tensor_offset={tensor_offset} (must be >= 64 and 16B-aligned)")
 
-    abi_version, feature_dim, hidden_dim, num_res_blocks, action_dim, value_heads, csv_len = (
-        struct.unpack("<7I", payload[4:32])
-    )
-    expected_spec = VALID_ABI_SPECS.get(abi_version)
-    if expected_spec != (feature_dim, action_dim, value_heads):
+    body_end = tensor_offset + tensor_bytes
+    if body_end + ICXV_TRAILER_SIZE != len(data):
         raise ValueError(
-            f"unsupported EXPV tuple (abi={abi_version}, f={feature_dim}, a={action_dim}, vh={value_heads})"
+            f"ICXV length mismatch: tensor_offset({tensor_offset}) + tensor_bytes({tensor_bytes}) + 40 != len({len(data)})"
         )
-    if hidden_dim == 0 or hidden_dim > 256:
-        raise ValueError(f"unsupported hidden_dim={hidden_dim}")
 
-    csv_start = 32
-    csv_end = csv_start + csv_len
-    if csv_end > len(payload):
-        raise ValueError("unexpected EOF in EXPV action CSV header")
-    action_csv = payload[csv_start:csv_end].decode("utf-8")
-    action_names = action_csv.split(",") if action_csv else []
-    if len(action_names) != action_dim:
+    body = data[:body_end]
+    trailer = data[body_end:]
+    (recorded_fnv,) = struct.unpack("<Q", trailer[:8])
+    actual_fnv = fnv1a_64(body)
+    if recorded_fnv != actual_fnv:
         raise ValueError(
-            f"action CSV count {len(action_names)} != action_dim {action_dim}"
+            f"ICXV FNV-1a-64 checksum mismatch: recorded {recorded_fnv:016x} != actual {actual_fnv:016x}"
         )
+    recorded_sha = trailer[8:40]
+    actual_body_sha = hashlib.sha256(body).digest()
+    if recorded_sha != actual_body_sha:
+        raise ValueError("ICXV trailer SHA-256 checksum mismatch")
 
-    param_count = expected_param_count(
-        feature_dim, hidden_dim, num_res_blocks, action_dim, value_heads
-    )
-    expected_payload_bytes = param_count * 4
-    actual_payload_bytes = len(payload) - csv_end
-    if actual_payload_bytes != expected_payload_bytes:
+    # Parse TLV stream [64..tensor_offset)
+    pos = ICXV_HEADER_SIZE
+    seen_tags: set[int] = set()
+    has_action_table = False
+    has_feature_schema = False
+    has_head_spec = False
+    film_spec: tuple[int, int, int] | None = None
+    has_film = bool(flags & ICXV_FLAG_HAS_FILM)
+
+    for _ in range(tlv_count):
+        if pos + 8 > tensor_offset:
+            raise ValueError("ICXV TLV header truncated before tensor_offset")
+        tag, tlv_flags, tlv_len = struct.unpack("<HHI", data[pos : pos + 8])
+        pos += 8
+        pad = (4 - (tlv_len % 4)) % 4
+        if pos + tlv_len + pad > tensor_offset:
+            raise ValueError(f"ICXV TLV {tag:#06x} payload overflows tensor_offset")
+        payload = data[pos : pos + tlv_len]
+        pad_bytes = data[pos + tlv_len : pos + tlv_len + pad]
+        if any(b != 0 for b in pad_bytes):
+            raise ValueError(f"ICXV TLV {tag:#06x} has non-zero 4-byte padding")
+        pos += tlv_len + pad
+
+        if tag in seen_tags and tag in (
+            TLV_TAG_ACTION_TABLE,
+            TLV_TAG_FEATURE_SCHEMA,
+            TLV_TAG_HEAD_SPEC,
+            TLV_TAG_FILM_SPEC,
+            TLV_TAG_METADATA_JSON,
+        ):
+            raise ValueError(f"duplicate ICXV TLV tag {tag:#06x}")
+        seen_tags.add(tag)
+
+        if tag == TLV_TAG_ACTION_TABLE:
+            names = payload.decode("utf-8").split(",") if payload else []
+            if len(names) != num_actions or any(not n for n in names) or len(set(names)) != num_actions:
+                raise ValueError(
+                    f"ICXV ACTION_TABLE invalid: count={len(names)} expected={num_actions}"
+                )
+            has_action_table = True
+        elif tag == TLV_TAG_FEATURE_SCHEMA:
+            if len(payload) < 4:
+                raise ValueError("ICXV FEATURE_SCHEMA truncated")
+            _schema_ver, num_groups = struct.unpack("<HH", payload[:4])
+            if len(payload) != 4 + 8 * num_groups:
+                raise ValueError("ICXV FEATURE_SCHEMA length mismatch")
+            has_feature_schema = True
+        elif tag == TLV_TAG_HEAD_SPEC:
+            if len(payload) < 4:
+                raise ValueError("ICXV HEAD_SPEC truncated")
+            num_heads, head_res = struct.unpack("<HH", payload[:4])
+            if head_res != 0 or len(payload) != 4 + 16 * num_heads:
+                raise ValueError("ICXV HEAD_SPEC malformed")
+            used = [False] * num_value_logits
+            for i in range(num_heads):
+                _kind, offset, dim, _xform, _hflags, _rmin, _rmax = struct.unpack(
+                    "<HHHBBff", payload[4 + 16 * i : 4 + 16 * (i + 1)]
+                )
+                if dim == 0 or offset + dim > num_value_logits:
+                    raise ValueError(f"ICXV HEAD_SPEC entry {i} out of bounds")
+                for slot in range(offset, offset + dim):
+                    if used[slot]:
+                        raise ValueError(f"ICXV HEAD_SPEC overlapping logit slot {slot}")
+                    used[slot] = True
+            has_head_spec = True
+        elif tag == TLV_TAG_FILM_SPEC:
+            if not has_film:
+                raise ValueError("ICXV FILM_SPEC present when HAS_FILM flag is 0")
+            if len(payload) < 12:
+                raise ValueError("ICXV FILM_SPEC truncated")
+            cond_dim, film_hidden, apply_mask, _scale_bound = struct.unpack("<HHI f", payload[:12])
+            if cond_dim == 0 or film_hidden == 0 or len(payload) != 12 + 2 * cond_dim:
+                raise ValueError("ICXV FILM_SPEC malformed")
+            film_spec = (cond_dim, film_hidden, apply_mask)
+        elif tag == TLV_TAG_METADATA_JSON:
+            payload.decode("utf-8")
+        elif tlv_flags & TLV_FLAG_REQUIRED:
+            raise ValueError(f"unknown REQUIRED ICXV TLV tag {tag:#06x}")
+
+    expected_offset = ((pos + 15) // 16) * 16
+    if expected_offset != tensor_offset:
         raise ValueError(
-            f"EXPV parameter payload mismatch: got {actual_payload_bytes}B, expected {expected_payload_bytes}B"
+            f"unexpected gap between TLV stream end ({pos}, aligned {expected_offset}) and tensor_offset ({tensor_offset})"
         )
+    if any(b != 0 for b in data[pos:tensor_offset]):
+        raise ValueError("non-zero 16-byte alignment padding before tensor_offset")
 
-    return ExpvHeader(
-        abi_version=abi_version,
+    if not has_action_table or not has_feature_schema or not has_head_spec:
+        raise ValueError("missing required ICXV TLV (ACTION_TABLE / FEATURE_SCHEMA / HEAD_SPEC)")
+    if has_film and film_spec is None:
+        raise ValueError("ICXV HAS_FILM flag set but FILM_SPEC TLV missing")
+
+    exp_tensor_bytes, param_count = expected_icxv_tensor_layout(
         feature_dim=feature_dim,
         hidden_dim=hidden_dim,
-        num_res_blocks=num_res_blocks,
-        action_dim=action_dim,
-        value_heads=value_heads,
+        ff_dim=ff_dim,
+        num_blocks=num_blocks,
+        action_dim=num_actions,
+        value_logits=num_value_logits,
+        weight_dtype=weight_dtype,
+        backbone_id=backbone_id,
+        film_spec=film_spec,
+    )
+    if exp_tensor_bytes != tensor_bytes:
+        raise ValueError(
+            f"ICXV tensor payload size mismatch: got {tensor_bytes}B, expected {exp_tensor_bytes}B"
+        )
+
+    return IcxvHeader(
+        abi_version=abi_version,
+        flags=flags,
+        weight_dtype=weight_dtype,
+        backbone_id=backbone_id,
+        feature_dim=feature_dim,
+        hidden_dim=hidden_dim,
+        ff_dim=ff_dim,
+        num_res_blocks=num_blocks,
+        action_dim=num_actions,
+        value_heads=num_value_logits,
+        has_film=has_film,
         param_count=param_count,
         size_bytes=len(data),
-        fnv1a_64=f"{actual_crc:016x}",
+        fnv1a_64=f"{actual_fnv:016x}",
         sha256=hashlib.sha256(data).hexdigest(),
     )
 
 
-def validate_capabilities(model_id: str, capabilities: list[str], header: ExpvHeader) -> None:
+def validate_capabilities(model_id: str, capabilities: list[str], header: IcxvHeader) -> None:
     if not capabilities:
         raise ValueError(f"model {model_id!r}: capabilities must not be empty")
     seen: set[str] = set()
@@ -208,16 +450,16 @@ def validate_capabilities(model_id: str, capabilities: list[str], header: ExpvHe
         rule = CAPABILITY_RULES.get(cap)
         if rule is None:
             raise ValueError(f"model {model_id!r}: unknown capability {cap!r}")
-        min_abi, min_f, min_a, min_vh = rule
+        min_abi, min_f, min_a, min_v = rule
         if (
             header.abi_version < min_abi
             or header.feature_dim < min_f
             or header.action_dim < min_a
-            or header.value_heads < min_vh
+            or header.value_heads < min_v
         ):
             raise ValueError(
-                f"model {model_id!r}: capability {cap!r} requires abi>={min_abi}, f>={min_f}, a>={min_a}, vh>={min_vh}, "
-                f"but binary has abi={header.abi_version}, f={header.feature_dim}, a={header.action_dim}, vh={header.value_heads}"
+                f"model {model_id!r}: capability {cap!r} requires abi>={min_abi}, f>={min_f}, a>={min_a}, v>={min_v}, "
+                f"but binary has abi={header.abi_version}, f={header.feature_dim}, a={header.action_dim}, v={header.value_heads}"
             )
     if "expert_puct" not in seen:
         raise ValueError(f"model {model_id!r}: missing base capability 'expert_puct'")
@@ -282,14 +524,22 @@ def validate_manifest_and_weights(
         entry = man_by_id.get(mid)
         if entry is None:
             raise ValueError(f"registry model {mid!r} missing from manifest")
-        validate_model_version(entry.get("version", ""), label=f"model {mid!r} version")
+        if entry.get("format") != CANONICAL_FORMAT:
+            raise ValueError(
+                f"model {mid!r}: unexpected format {entry.get('format')!r}, expected {CANONICAL_FORMAT!r}"
+            )
+        parsed_version = parse_model_version(entry.get("version", ""), label=f"model {mid!r} version")
+        if parsed_version.major != entry.get("abi_version"):
+            raise ValueError(
+                f"model {mid!r}: version major v{parsed_version.major} != abi_version {entry.get('abi_version')}"
+            )
         if entry.get("version") != reg.get("version"):
             raise ValueError(
                 f"model {mid!r}: version mismatch manifest={entry.get('version')!r} vs registry={reg.get('version')!r}"
             )
         filename = entry["filename"]
-        if filename != reg["published_filename"] or not filename.endswith(".bin") or "/" in filename:
-            raise ValueError(f"model {mid!r}: invalid filename {filename!r}")
+        if filename != reg["published_filename"] or not filename.endswith(PUBLISHED_EXT) or "/" in filename:
+            raise ValueError(f"model {mid!r}: invalid filename {filename!r} (expected *{PUBLISHED_EXT})")
         if filename in seen_filenames:
             raise ValueError(f"duplicate published filename: {filename!r}")
         seen_filenames.add(filename)
@@ -306,7 +556,7 @@ def validate_manifest_and_weights(
 
         if verify_weights:
             data = source_path.read_bytes()
-            header = inspect_expv_bytes(data)
+            header = inspect_icxv_bytes(data)
             validate_capabilities(mid, entry["capabilities"], header)
 
             if entry["abi_version"] != header.abi_version:
@@ -355,10 +605,11 @@ def validate_manifest_and_weights(
                 f"model {mid!r}: urls.cn_cdn ({cn_url!r}) and urls.github_release ({gh_url!r}) must share an exact 1:1 <tag>/{filename} path"
             )
         tag = cn_rel.split("/", 1)[0]
-        tag_version = model_version_from_release_tag(tag, label=f"model {mid!r} URL tag")
-        if tag_version.split("-", 1)[0] != entry["version"].split("-", 1)[0]:
+        tag_version = parse_model_release_tag(tag, label=f"model {mid!r} URL tag")
+        if tag_version != parsed_version:
             raise ValueError(
-                f"model {mid!r}: URL tag {tag!r} (version {tag_version!r}) conflicts with manifest version {entry['version']!r}"
+                f"model {mid!r}: URL tag {tag!r} (version {tag_version}) conflicts with manifest version {entry['version']!r} "
+                f"(tag must strictly equal model-{entry['version']})"
             )
 
         records.append(
@@ -386,28 +637,21 @@ def stage_dist(
 ) -> Path:
     dist_dir.mkdir(parents=True, exist_ok=True)
     for old in dist_dir.iterdir():
-        if old.is_file() and (old.name.endswith(".bin") or old.name == "manifest.json"):
+        if old.is_file() and (old.name.endswith(PUBLISHED_EXT) or old.name == "manifest.json"):
             old.unlink()
 
     staged_manifest = json.loads(json.dumps(manifest))
     cn_base = staged_manifest["base_mirrors"]["cn_cdn"].rstrip("/")
     gh_base = staged_manifest["base_mirrors"]["github_release"].rstrip("/")
     if release_tag:
-        tag_version = model_version_from_release_tag(release_tag, label="release_tag")
-        tag_base = tag_version.split("-", 1)[0]
+        tag_version = parse_model_release_tag(release_tag, label="release_tag")
         for entry in staged_manifest["models"]:
-            entry_version = entry.get("version", "")
-            entry_base = entry_version.split("-", 1)[0]
-            if tag_base != entry_base:
-                raise ValueError(
-                    f"model {entry['id']!r}: --tag {release_tag!r} (version {tag_version!r}) conflicts with manifest version "
-                    f"{entry_version!r} (update models/registry.toml and models/manifest.json first)"
-                )
+            entry_version_str = entry.get("version", "")
+            entry_version = parse_model_version(entry_version_str, label=f"model {entry['id']!r} version")
             if tag_version != entry_version:
-                print(
-                    f"warning: model {entry['id']!r}: --tag {release_tag!r} differs from manifest "
-                    f"version {entry_version!r}; rewriting release URLs to tag {release_tag!r}",
-                    file=sys.stderr,
+                raise ValueError(
+                    f"model {entry['id']!r}: --tag {release_tag!r} (version {tag_version}) conflicts with manifest version "
+                    f"{entry_version_str!r} (tag must strictly equal model-{entry_version_str}; update models/registry.toml and models/manifest.json first)"
                 )
             fname = entry["filename"]
             entry["urls"]["cn_cdn"] = f"{cn_base}/{release_tag}/{fname}"
@@ -440,12 +684,12 @@ def print_publish_plan(
 ) -> None:
     mode = "DRY-RUN" if dry_run else "STAGED"
     print(f"=== {DEFAULT_REPO_NAME} RL model publish ({mode}) ===")
-    print(f"Verified {len(records)} canonical EXPV checkpoints -> {dist_dir}/ (tag={release_tag})")
+    print(f"Verified {len(records)} canonical ICXV checkpoints -> {dist_dir}/ (tag={release_tag})")
     for rec in records:
         tos_key = f"releases/{DEFAULT_REPO_NAME}/{release_tag}/{rec['filename']}"
         print(
             f"  - {rec['id']:<22} abi=v{rec['abi_version']} {rec['size_bytes']:>7}B "
-            f"{rec['filename']:<19} sha256={rec['sha256'][:12]}... "
+            f"{rec['filename']:<20} sha256={rec['sha256'][:12]}... "
             f"tos=s3://{DEFAULT_TOS_BUCKET}/{tos_key}"
         )
 
@@ -474,12 +718,12 @@ def print_publish_plan(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Validate EXPV checkpoints (model-* tags), stage dist/ release artifacts, and preview 1:1 TOS/deploy commands."
+        description="Validate ICXV checkpoints (model-* tags), stage dist/ release artifacts, and preview 1:1 TOS/deploy commands."
     )
     parser.add_argument("--root", type=Path, default=Path("."), help="Repository root")
     parser.add_argument("--registry", type=Path, default=Path("models/registry.toml"))
     parser.add_argument("--manifest", type=Path, default=Path("models/manifest.json"))
-    parser.add_argument("--weights-dir", type=Path, default=None, help="Optional directory containing published *.bin files")
+    parser.add_argument("--weights-dir", type=Path, default=None, help="Optional directory containing published *.icxv files")
     parser.add_argument("--dist", type=Path, default=Path("dist"))
     parser.add_argument("--tag", default=None, help="Override 1:1 model-* release tag in dist/manifest.json")
     parser.add_argument("--deploy-host", default=DEFAULT_DEPLOY_HOST)
@@ -492,12 +736,12 @@ def main() -> int:
     parser.add_argument(
         "--verify-only",
         action="store_true",
-        help="Only verify manifest.json and EXPV weights without modifying dist/",
+        help="Only verify manifest.json and ICXV weights without modifying dist/",
     )
     parser.add_argument(
         "--metadata-only",
         action="store_true",
-        help="Verify manifest schema, registry alignment, model-* tags, and 1:1 URLs without reading local .bin weights",
+        help="Verify manifest schema, registry alignment, model-* tags, and 1:1 URLs without reading local .icxv weights",
     )
     args = parser.parse_args()
 
@@ -520,7 +764,7 @@ def main() -> int:
     )
 
     if args.verify_only or args.metadata_only:
-        mode = "metadata-only" if args.metadata_only else "full-expv"
+        mode = "metadata-only" if args.metadata_only else "full-icxv"
         print(
             f"OK: verified {manifest_path} ({len(records)} models, default={manifest['default_model_id']}, mode={mode})"
         )

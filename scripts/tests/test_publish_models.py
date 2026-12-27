@@ -13,34 +13,125 @@ from scripts import publish_models
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def make_synthetic_expv_v5(hidden_dim: int = 16, num_blocks: int = 1) -> bytes:
-    feature_dim = 64
-    action_dim = 35
-    value_heads = 4
+def _pack_tlv(tag: int, flags: int, payload: bytes) -> bytes:
+    pad = (4 - (len(payload) % 4)) % 4
+    return struct.pack("<HHI", tag, flags, len(payload)) + payload + (b"\x00" * pad)
+
+
+def make_synthetic_icxv_v1(
+    *,
+    hidden_dim: int = 16,
+    ff_dim: int = 16,
+    num_blocks: int = 1,
+    weight_dtype: int = publish_models.WEIGHT_DTYPE_FP16,
+    backbone_id: int = publish_models.BACKBONE_PRELN_SILU,
+    value_logits: int = 8,
+    has_film: bool = False,
+) -> bytes:
+    feature_dim = 128
+    action_dim = 38
     action_csv = ",".join(f"Action{i}" for i in range(action_dim)).encode("utf-8")
-    param_count = publish_models.expected_param_count(
-        feature_dim, hidden_dim, num_blocks, action_dim, value_heads
+
+    # Minimal valid FEATURE_SCHEMA TLV: 1 group covering all 128 dims
+    feat_schema = struct.pack("<HHHHHH", 1, 1, 1, 0, feature_dim, 1)
+
+    # Minimal valid HEAD_SPEC TLV covering value_logits
+    if value_logits == 8:
+        entries = []
+        for idx in range(8):
+            entries.append(struct.pack("<HHHBBff", idx + 1, idx, 1, 1, 1, 0.0, 1.0))
+        head_spec = struct.pack("<HH", 8, 0) + b"".join(entries)
+    else:
+        entries = [
+            struct.pack("<HHHBBff", 1, 0, 16, 4, 1, -0.08, 1.08),
+            struct.pack("<HHHBBff", 4, 16, 16, 4, 1, 0.0, 1.2),
+        ]
+        for idx in range(6):
+            entries.append(struct.pack("<HHHBBff", idx + 2 if idx < 2 else idx + 3, 32 + idx, 1, 1, 1, 0.0, 1.0))
+        head_spec = struct.pack("<HH", len(entries), 0) + b"".join(entries)
+
+    tlvs = [
+        _pack_tlv(publish_models.TLV_TAG_ACTION_TABLE, publish_models.TLV_FLAG_REQUIRED, action_csv),
+        _pack_tlv(publish_models.TLV_TAG_FEATURE_SCHEMA, publish_models.TLV_FLAG_REQUIRED, feat_schema),
+        _pack_tlv(publish_models.TLV_TAG_HEAD_SPEC, publish_models.TLV_FLAG_REQUIRED, head_spec),
+    ]
+    film_spec_tuple: tuple[int, int, int] | None = None
+    flags = publish_models.ICXV_FLAG_HAS_HEAD_ACT
+    if has_film:
+        flags |= publish_models.ICXV_FLAG_HAS_FILM
+        cond_dim = 5
+        film_hidden = 16
+        apply_mask = (1 << (num_blocks + 1)) - 1
+        film_payload = struct.pack("<HHIf", cond_dim, film_hidden, apply_mask, 0.5) + struct.pack(
+            f"<{cond_dim}H", *range(cond_dim)
+        )
+        tlvs.append(_pack_tlv(publish_models.TLV_TAG_FILM_SPEC, publish_models.TLV_FLAG_REQUIRED, film_payload))
+        film_spec_tuple = (cond_dim, film_hidden, apply_mask)
+
+    tlv_blob = b"".join(tlvs)
+    raw_end = publish_models.ICXV_HEADER_SIZE + len(tlv_blob)
+    tensor_offset = ((raw_end + 15) // 16) * 16
+    tlv_pad = b"\x00" * (tensor_offset - raw_end)
+
+    tensor_bytes, _param_count = publish_models.expected_icxv_tensor_layout(
+        feature_dim=feature_dim,
+        hidden_dim=hidden_dim,
+        ff_dim=ff_dim,
+        num_blocks=num_blocks,
+        action_dim=action_dim,
+        value_logits=value_logits,
+        weight_dtype=weight_dtype,
+        backbone_id=backbone_id,
+        film_spec=film_spec_tuple,
     )
+
     header = struct.pack(
-        "<4s7I",
-        publish_models.EXPV_MAGIC,
-        5,
+        "<4sHHHHBBHHHHHHHIQQQQ",
+        publish_models.ICXV_MAGIC,
+        1,
+        publish_models.ICXV_HEADER_SIZE,
+        len(tlvs),
+        flags,
+        weight_dtype,
+        backbone_id,
+        0,
         feature_dim,
         hidden_dim,
+        ff_dim,
         num_blocks,
         action_dim,
-        value_heads,
-        len(action_csv),
+        value_logits,
+        0,
+        0x0FFF,
+        0,
+        tensor_offset,
+        tensor_bytes,
     )
-    payload = header + action_csv + (b"\x00\x00\x00\x00" * param_count)
-    crc = publish_models.fnv1a_64(payload)
-    return payload + struct.pack("<Q", crc)
+    body = header + tlv_blob + tlv_pad + (b"\x00" * tensor_bytes)
+    fnv = publish_models.fnv1a_64(body)
+    sha = hashlib.sha256(body).digest()
+    return body + struct.pack("<Q", fnv) + sha
 
 
-def make_synthetic_workspace(root: Path, release_tag: str = "model-v1") -> tuple[Path, Path, bytes]:
-    bin_bytes = make_synthetic_expv_v5()
-    header = publish_models.inspect_expv_bytes(bin_bytes)
-    weights_path = root / "artifacts" / "v1" / "craft-rl-v1.bin"
+def make_synthetic_workspace(
+    root: Path,
+    *,
+    version: str = "v1",
+    release_tag: str | None = None,
+    filename: str | None = None,
+    has_film: bool = False,
+    value_logits: int = 8,
+    backbone_id: int = publish_models.BACKBONE_PRELN_SILU,
+) -> tuple[Path, Path, bytes]:
+    tag = release_tag or f"model-{version}"
+    fname = filename or f"craft-rl-{version}.icxv"
+    bin_bytes = make_synthetic_icxv_v1(
+        has_film=has_film,
+        value_logits=value_logits,
+        backbone_id=backbone_id,
+    )
+    header = publish_models.inspect_icxv_bytes(bin_bytes)
+    weights_path = root / "artifacts" / "v1" / fname
     weights_path.parent.mkdir(parents=True, exist_ok=True)
     weights_path.write_bytes(bin_bytes)
 
@@ -49,21 +140,21 @@ def make_synthetic_workspace(root: Path, release_tag: str = "model-v1") -> tuple
     reg_path = models_dir / "registry.toml"
     reg_path.write_text(
         f"""schema_version = 1
-release_tag = "{release_tag}"
-generated_at = "2026-12-26T00:00:00Z"
+release_tag = "{tag}"
+generated_at = "2026-12-28T00:00:00Z"
 
 [base_mirrors]
 cn_cdn = "https://cdn.icexiv.top/releases/icexiv-craft"
 github_release = "https://github.com/icexiv/icexiv-craft/releases/download"
 
 [[models]]
-id = "craft-rl-v1"
-version = "v1"
-display_name = "Synthetic Craft RL v1"
+id = "craft-rl-{version}"
+version = "{version}"
+display_name = "Synthetic Craft RL {version}"
 summary = "Test checkpoint"
-released_at = "2026-12-26T00:00:00Z"
-source_path = "artifacts/v1/craft-rl-v1.bin"
-published_filename = "craft-rl-v1.bin"
+released_at = "2026-12-28T00:00:00Z"
+source_path = "artifacts/v1/{fname}"
+published_filename = "{fname}"
 capabilities = [
   "expert_puct",
   "unified_utility",
@@ -73,7 +164,7 @@ capabilities = [
   "expected_steps",
   "auto_speed_mode",
 ]
-min_app_version = "0.1.0"
+min_app_version = "0.2.0"
 deprecated = false
 default = true
 
@@ -85,21 +176,21 @@ suite = "unit"
 
     manifest = {
         "schema_version": 1,
-        "generated_at": "2026-12-26T00:00:00Z",
+        "generated_at": "2026-12-28T00:00:00Z",
         "base_mirrors": {
             "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft",
             "github_release": "https://github.com/icexiv/icexiv-craft/releases/download",
         },
-        "default_model_id": "craft-rl-v1",
+        "default_model_id": f"craft-rl-{version}",
         "models": [
             {
-                "id": "craft-rl-v1",
-                "version": "v1",
-                "display_name": "Synthetic Craft RL v1",
+                "id": f"craft-rl-{version}",
+                "version": version,
+                "display_name": f"Synthetic Craft RL {version}",
                 "summary": "Test checkpoint",
-                "released_at": "2026-12-26T00:00:00Z",
+                "released_at": "2026-12-28T00:00:00Z",
                 "abi_version": header.abi_version,
-                "format": "expv",
+                "format": "icxv",
                 "arch": {
                     "feature_dim": header.feature_dim,
                     "hidden_dim": header.hidden_dim,
@@ -120,13 +211,13 @@ suite = "unit"
                 "sha256": header.sha256,
                 "fnv1a_64": header.fnv1a_64,
                 "size_bytes": header.size_bytes,
-                "filename": "craft-rl-v1.bin",
+                "filename": fname,
                 "urls": {
-                    "cn_cdn": f"https://cdn.icexiv.top/releases/icexiv-craft/{release_tag}/craft-rl-v1.bin",
-                    "github_release": f"https://github.com/icexiv/icexiv-craft/releases/download/{release_tag}/craft-rl-v1.bin",
+                    "cn_cdn": f"https://cdn.icexiv.top/releases/icexiv-craft/{tag}/{fname}",
+                    "github_release": f"https://github.com/icexiv/icexiv-craft/releases/download/{tag}/{fname}",
                 },
                 "benchmarks": {"suite": "unit"},
-                "min_app_version": "0.1.0",
+                "min_app_version": "0.2.0",
                 "deprecated": False,
             }
         ],
@@ -138,7 +229,7 @@ suite = "unit"
 
 class PublishModelsTest(unittest.TestCase):
     def test_validate_committed_manifest_metadata_and_optional_local_weights(self) -> None:
-        has_local_weights = (REPO_ROOT / "artifacts" / "v1" / "craft-rl-v1.bin").is_file()
+        has_local_weights = (REPO_ROOT / "artifacts" / "v1" / "craft-rl-v1.icxv").is_file()
         manifest, _reg, records = publish_models.validate_manifest_and_weights(
             REPO_ROOT,
             REPO_ROOT / "models" / "registry.toml",
@@ -157,51 +248,87 @@ class PublishModelsTest(unittest.TestCase):
         )
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["id"], "craft-rl-v1")
-        self.assertEqual(records[0]["filename"], "craft-rl-v1.bin")
+        self.assertEqual(records[0]["filename"], "craft-rl-v1.icxv")
         self.assertEqual(manifest["models"][0]["version"], "v1")
+        self.assertEqual(manifest["models"][0]["format"], "icxv")
+        self.assertEqual(manifest["models"][0]["abi_version"], 1)
         self.assertEqual(
             records[0]["tos_key"],
-            "releases/icexiv-craft/model-v1/craft-rl-v1.bin",
+            "releases/icexiv-craft/model-v1/craft-rl-v1.icxv",
         )
         urls = manifest["models"][0]["urls"]
         self.assertEqual(
             urls["cn_cdn"],
-            "https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.bin",
+            "https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.icxv",
         )
         self.assertEqual(
             urls["github_release"],
-            "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.bin",
+            "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.icxv",
         )
 
-    def test_stage_dist_and_1to1_model_tag_override(self) -> None:
+    def test_dual_arch_icxv_inspection_model_a_and_model_b(self) -> None:
+        # Model A: PreLnSilu, FP16, no FiLM, scalar (num_value_logits=8)
+        raw_a = make_synthetic_icxv_v1(
+            hidden_dim=192,
+            ff_dim=192,
+            num_blocks=3,
+            weight_dtype=publish_models.WEIGHT_DTYPE_FP16,
+            backbone_id=publish_models.BACKBONE_PRELN_SILU,
+            value_logits=8,
+            has_film=False,
+        )
+        hdr_a = publish_models.inspect_icxv_bytes(raw_a)
+        self.assertEqual(hdr_a.abi_version, 1)
+        self.assertEqual(hdr_a.value_heads, 8)
+        self.assertFalse(hdr_a.has_film)
+        self.assertEqual(hdr_a.param_count, 257_518)
+
+        # Model B: PreLnSwiGlu, FP16, FiLM, HL-Gauss (num_value_logits=38)
+        raw_b = make_synthetic_icxv_v1(
+            hidden_dim=64,
+            ff_dim=96,
+            num_blocks=2,
+            weight_dtype=publish_models.WEIGHT_DTYPE_FP16,
+            backbone_id=publish_models.BACKBONE_PRELN_SWIGLU,
+            value_logits=38,
+            has_film=True,
+        )
+        hdr_b = publish_models.inspect_icxv_bytes(raw_b)
+        self.assertEqual(hdr_b.abi_version, 1)
+        self.assertEqual(hdr_b.value_heads, 38)
+        self.assertTrue(hdr_b.has_film)
+
+    def test_stage_dist_exact_tag_match_and_date_hotfix(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            reg_path, manifest_path, bin_bytes = make_synthetic_workspace(root)
+            reg_path, manifest_path, bin_bytes = make_synthetic_workspace(
+                root, version="v1-1230", release_tag="model-v1-1230"
+            )
             manifest, _reg, records = publish_models.validate_manifest_and_weights(
                 root, reg_path, manifest_path
             )
             dist_dir = root / "dist"
             out_manifest = publish_models.stage_dist(
-                manifest, records, dist_dir, release_tag="model-v1-1226"
+                manifest, records, dist_dir, release_tag="model-v1-1230"
             )
             self.assertTrue(out_manifest.is_file())
             staged = json.loads(out_manifest.read_text(encoding="utf-8"))
             self.assertEqual(len(staged["models"]), 1)
-            for m in staged["models"]:
-                staged_bin = dist_dir / m["filename"]
-                self.assertTrue(staged_bin.is_file())
-                self.assertEqual(
-                    hashlib.sha256(staged_bin.read_bytes()).hexdigest(),
-                    hashlib.sha256(bin_bytes).hexdigest(),
-                )
-                self.assertEqual(
-                    m["urls"]["cn_cdn"],
-                    f"https://cdn.icexiv.top/releases/icexiv-craft/model-v1-1226/{m['filename']}",
-                )
-                self.assertEqual(
-                    m["urls"]["github_release"],
-                    f"https://github.com/icexiv/icexiv-craft/releases/download/model-v1-1226/{m['filename']}",
-                )
+            m = staged["models"][0]
+            staged_icxv = dist_dir / m["filename"]
+            self.assertTrue(staged_icxv.is_file())
+            self.assertEqual(
+                hashlib.sha256(staged_icxv.read_bytes()).hexdigest(),
+                hashlib.sha256(bin_bytes).hexdigest(),
+            )
+            self.assertEqual(
+                m["urls"]["cn_cdn"],
+                f"https://cdn.icexiv.top/releases/icexiv-craft/model-v1-1230/{m['filename']}",
+            )
+            self.assertEqual(
+                m["urls"]["github_release"],
+                f"https://github.com/icexiv/icexiv-craft/releases/download/model-v1-1230/{m['filename']}",
+            )
 
     def test_default_tos_endpoint_uses_s3_compatible_host(self) -> None:
         self.assertEqual(
@@ -209,18 +336,49 @@ class PublishModelsTest(unittest.TestCase):
             "https://tos-s3-cn-beijing.volces.com",
         )
 
-    def test_model_version_and_model_release_tag_validation(self) -> None:
-        for valid in ("v1", "v1.1", "v1-1226", "v1.1-0115", "v2", "v2-0229"):
-            publish_models.validate_model_version(valid)
-            self.assertEqual(
-                publish_models.model_version_from_release_tag(f"model-{valid}"),
-                valid,
-            )
-        for invalid in ("1.0.0", "v1.0.0", "v1.0", "models-v1", "model-v1", "rl-v1", "v1-1399", "v1-0230"):
-            with self.assertRaises(ValueError):
+    def test_model_version_ordering_and_release_tag_validation(self) -> None:
+        ordered = ["v1", "v1-1228", "v1-1230", "v1.1", "v1.1-0115", "v1.2", "v1.10", "v2"]
+        parsed = [publish_models.parse_model_version(v) for v in ordered]
+        keys = [p.sort_key() for p in parsed]
+        self.assertEqual(keys, sorted(keys))
+        self.assertEqual(len(set(keys)), len(ordered))
+        for raw, p in zip(ordered, parsed):
+            self.assertEqual(str(p), raw)
+            self.assertEqual(p.release_tag(), f"model-{raw}")
+            self.assertEqual(publish_models.model_version_from_release_tag(f"model-{raw}"), raw)
+
+        for invalid in (
+            "1.0.0",
+            "v0",
+            "v01",
+            "v1.0",
+            "v1.0-1230",
+            "v1.01",
+            "v1.0.0",
+            "models-v1",
+            "model-v1",
+            "rl-v1",
+            "v1-1301",
+            "v1-0230",
+            "v1-0431",
+            "v1-0010",
+            "v1-0100",
+        ):
+            with self.assertRaises(ValueError, msg=f"should reject {invalid!r}"):
                 publish_models.validate_model_version(invalid)
-        for bad_tag in ("v1", "v0.1.0", "dev-build", "rl-v1", "model-", "model-v0", "model-v1.0.0", "model-v1-1399"):
-            with self.assertRaises(ValueError):
+        for bad_tag in (
+            "v1",
+            "v0.1.0",
+            "dev-build",
+            "rl-v1",
+            "model-",
+            "model-v0",
+            "model-v1.0",
+            "model-v1.0.0",
+            "model-v1-0230",
+            "model-v1-1301",
+        ):
+            with self.assertRaises(ValueError, msg=f"should reject {bad_tag!r}"):
                 publish_models.validate_model_release_tag(bad_tag)
 
     def test_reject_asymmetric_cdn_url_and_mismatched_tag(self) -> None:
@@ -229,49 +387,51 @@ class PublishModelsTest(unittest.TestCase):
             reg_path, manifest_path, _bin = make_synthetic_workspace(root)
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest["models"][0]["urls"]["cn_cdn"] = (
-                "https://cdn.icexiv.top/releases/icexiv-craft/model-v9/craft-rl-v1.bin"
+                "https://cdn.icexiv.top/releases/icexiv-craft/model-v9/craft-rl-v1.icxv"
             )
             bad_manifest = root / "bad_manifest.json"
             bad_manifest.write_text(json.dumps(manifest), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "1:1"):
                 publish_models.validate_manifest_and_weights(root, reg_path, bad_manifest)
 
-    def test_reject_incompatible_capability(self) -> None:
-        header = publish_models.ExpvHeader(
-            abi_version=3,
-            feature_dim=62,
-            hidden_dim=128,
-            num_res_blocks=3,
-            action_dim=34,
-            value_heads=3,
-            param_count=113_957,
-            size_bytes=456_334,
-            fnv1a_64="0" * 16,
-            sha256="0" * 64,
-        )
-        with self.assertRaisesRegex(ValueError, "cosmic_steady_hand"):
-            publish_models.validate_capabilities(
-                "test-abi3",
-                ["expert_puct", "unified_utility", "splendorous_175", "cosmic_steady_hand"],
-                header,
-            )
-
-    def test_reject_corrupted_expv_checksum(self) -> None:
-        v1_bytes = bytearray(make_synthetic_expv_v5())
-        v1_bytes[100] ^= 0xFF
-        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
-            publish_models.inspect_expv_bytes(bytes(v1_bytes))
-
-    def test_reject_mismatched_release_tag_base_version(self) -> None:
+    def test_reject_tag_mismatch_with_version_including_mmdd(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            reg_path, manifest_path, _bin = make_synthetic_workspace(root)
+            reg_path, manifest_path, _bin = make_synthetic_workspace(root, version="v1")
             manifest, _reg, records = publish_models.validate_manifest_and_weights(
                 root, reg_path, manifest_path
             )
             dist_dir = root / "dist"
-            with self.assertRaisesRegex(ValueError, "conflicts with manifest version"):
+            with self.assertRaisesRegex(ValueError, "must strictly equal model-v1"):
+                publish_models.stage_dist(manifest, records, dist_dir, release_tag="model-v1-1230")
+            with self.assertRaisesRegex(ValueError, "must strictly equal model-v1"):
                 publish_models.stage_dist(manifest, records, dist_dir, release_tag="model-v2")
+
+    def test_reject_major_ne_abi_and_legacy_expv_magic(self) -> None:
+        with self.assertRaisesRegex(ValueError, "invalid ICXV magic"):
+            publish_models.inspect_icxv_bytes(b"EXPV" + b"\x00" * 120)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path, manifest_path, _bin = make_synthetic_workspace(root, version="v1")
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["models"][0]["version"] = "v2"
+            bad_manifest = root / "bad_ver.json"
+            bad_manifest.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "version major v2 != abi_version 1"):
+                publish_models.validate_manifest_and_weights(root, reg_path, bad_manifest)
+
+    def test_reject_corrupted_icxv_checksums(self) -> None:
+        raw = bytearray(make_synthetic_icxv_v1())
+        raw[100] ^= 0xFF
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            publish_models.inspect_icxv_bytes(bytes(raw))
+
+        # Corrupt only trailer SHA-256 while keeping FNV-1a valid
+        raw2 = bytearray(make_synthetic_icxv_v1())
+        raw2[-1] ^= 0x01
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            publish_models.inspect_icxv_bytes(bytes(raw2))
 
     def test_dry_run_plan_includes_virtual_addressing_style(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -293,6 +453,7 @@ class PublishModelsTest(unittest.TestCase):
             out = buf.getvalue()
             self.assertIn("aws configure set default.s3.addressing_style virtual", out)
             self.assertIn("s3://icexiv/releases/icexiv-craft/model-v1/", out)
+            self.assertIn("craft-rl-v1.icxv", out)
 
 
 if __name__ == "__main__":

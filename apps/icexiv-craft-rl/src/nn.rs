@@ -33,12 +33,36 @@ pub const NUM_VALUE_HEADS_V5: usize = 4;
 /// Default number of sigmoid outputs in the value head (`EXPV v5`: 4).
 pub const NUM_VALUE_HEADS: usize = NUM_VALUE_HEADS_V5;
 
-pub use craft_rl::neural::{
-    ExpvMetadata, RL_MAX_STACK_HIDDEN as MAX_STACK_HIDDEN, WEIGHTS_FORMAT_VERSION_V1,
-    WEIGHTS_FORMAT_VERSION_V2, WEIGHTS_FORMAT_VERSION_V3, WEIGHTS_FORMAT_VERSION_V4,
-    WEIGHTS_FORMAT_VERSION_V5, canonical_action_list_csv, fnv1a_64, masked_log_softmax,
-};
+pub use craft_rl::neural::{fnv1a_64, masked_log_softmax};
 pub use craft_rl::simd_ops::sigmoid_scalar as sigmoid;
+
+pub const MAX_STACK_HIDDEN: usize = 512;
+pub const WEIGHTS_FORMAT_VERSION_V1: u32 = 1;
+pub const WEIGHTS_FORMAT_VERSION_V2: u32 = 2;
+pub const WEIGHTS_FORMAT_VERSION_V3: u32 = 3;
+pub const WEIGHTS_FORMAT_VERSION_V4: u32 = 4;
+pub const WEIGHTS_FORMAT_VERSION_V5: u32 = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpvMetadata {
+    pub abi_version: u32,
+    pub feature_dim: usize,
+    pub hidden_dim: usize,
+    pub num_res_blocks: usize,
+    pub num_actions: usize,
+    pub num_value_heads: usize,
+    pub param_count: usize,
+    pub size_bytes: u64,
+    pub fnv1a_64: u64,
+}
+
+pub fn canonical_action_list_csv(num_actions: usize) -> String {
+    ExpertAction::ALL[..num_actions]
+        .iter()
+        .map(|&a| crate::features::action_canonical_name(a))
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 const LAYER_NORM_EPS: f32 = 1e-5;
 const WEIGHTS_MAGIC: [u8; 4] = *b"EXPV";

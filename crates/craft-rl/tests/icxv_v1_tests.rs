@@ -960,34 +960,65 @@ fn features_v1_no_nan_inf_and_no_saturation_for_80_headroom() {
 
 #[test]
 fn manifest_version_parsing_numeric_ordering_and_abi_gating() {
-    // Parsing v<X> and v<X>.<Y> (omitting .0)
+    // Parsing tiered vX / vX-MMDD / vX.Y / vX.Y-MMDD (omitting .0)
     let v1 = parse_model_version("v1").unwrap();
+    let v1_1228 = parse_model_version("v1-1228").unwrap();
+    let v1_1230 = parse_model_version("v1-1230").unwrap();
+    let v1_1 = parse_model_version("v1.1").unwrap();
+    let v1_1_0115 = parse_model_version("v1.1-0115").unwrap();
     let v1_2 = parse_model_version("v1.2").unwrap();
     let v1_10 = parse_model_version("v1.10").unwrap();
     let v2 = parse_model_version("v2").unwrap();
 
     assert_eq!(v1, ModelVersion::new(1, 0));
+    assert_eq!(v1_1228, ModelVersion::with_date(1, 0, 12, 28));
+    assert_eq!(v1_1230, ModelVersion::with_date(1, 0, 12, 30));
+    assert_eq!(v1_1, ModelVersion::new(1, 1));
+    assert_eq!(v1_1_0115, ModelVersion::with_date(1, 1, 1, 15));
     assert_eq!(v1_2, ModelVersion::new(1, 2));
     assert_eq!(v1_10, ModelVersion::new(1, 10));
     assert_eq!(v2, ModelVersion::new(2, 0));
     assert_eq!(v1.to_string(), "v1");
+    assert_eq!(v1_1230.to_string(), "v1-1230");
+    assert_eq!(v1_1_0115.to_string(), "v1.1-0115");
     assert_eq!(v1_2.to_string(), "v1.2");
     assert_eq!(v1.release_tag(), "model-v1");
+    assert_eq!(v1_1230.release_tag(), "model-v1-1230");
     assert_eq!(v1_10.release_tag(), "model-v1.10");
 
-    // Numeric ordering: v1 < v1.2 < v1.10 < v2
-    assert!(v1 < v1_2);
+    // Exact total ordering: v1 < v1-1228 < v1-1230 < v1.1 < v1.1-0115 < v1.2 < v1.10 < v2
+    assert!(v1 < v1_1228);
+    assert!(v1_1228 < v1_1230);
+    assert!(v1_1230 < v1_1);
+    assert!(v1_1 < v1_1_0115);
+    assert!(v1_1_0115 < v1_2);
     assert!(v1_2 < v1_10);
     assert!(v1_10 < v2);
 
     // Release tag parsing
     assert_eq!(parse_model_release_tag("model-v1").unwrap(), v1);
+    assert_eq!(parse_model_release_tag("model-v1-1230").unwrap(), v1_1230);
+    assert_eq!(
+        parse_model_release_tag("model-v1.1-0115").unwrap(),
+        v1_1_0115
+    );
     assert_eq!(parse_model_release_tag("model-v1.10").unwrap(), v1_10);
     assert_eq!(parse_model_release_tag("model-v2").unwrap(), v2);
 
-    // Strictly reject .0 and malformed versions
+    // Strictly reject .0, leading zeros, 3-segment, and invalid calendar dates
     for bad in [
-        "v0", "v1.0", "v2.0", "v01", "v1.02", "v1.2.3", "v1-1226", "1.2", "model-v1",
+        "v0",
+        "v1.0",
+        "v1.0-1230",
+        "v2.0",
+        "v01",
+        "v1.02",
+        "v1.2.3",
+        "v1-0230",
+        "v1-1301",
+        "v1-0431",
+        "1.2",
+        "model-v1",
     ] {
         assert!(
             parse_model_version(bad).is_err(),
@@ -995,15 +1026,18 @@ fn manifest_version_parsing_numeric_ordering_and_abi_gating() {
         );
     }
     assert!(parse_model_release_tag("model-v1.0").is_err());
+    assert!(parse_model_release_tag("model-v1-0230").is_err());
 
     // Strict X == abi_version <= max_abi gating
     assert!(check_icxv_version_abi_gate("v1", 1, ICXV_MAX_ABI).is_ok());
+    assert!(check_icxv_version_abi_gate("v1-1230", 1, ICXV_MAX_ABI).is_ok());
+    assert!(check_icxv_version_abi_gate("v1.1-0115", 1, ICXV_MAX_ABI).is_ok());
     assert!(check_icxv_version_abi_gate("v1.10", 1, ICXV_MAX_ABI).is_ok());
     assert!(check_icxv_version_abi_gate("v1", 2, 2).is_err()); // major != abi_version
     assert!(check_icxv_version_abi_gate("v2", 2, ICXV_MAX_ABI).is_err()); // abi_version > ICXV_MAX_ABI
     assert!(check_icxv_version_abi_gate("v2", 2, 2).is_ok());
 
-    // Manifest validation, sorting by numeric version + released_at tie-break, and compatibility
+    // Manifest validation, sorting by version + released_at tie-break, and per-entry forward compatibility
     let make_entry = |id: &str, ver: &str, abi: u32, fmt: &str, released_at: &str| ModelEntry {
         id: id.to_string(),
         version: ver.to_string(),
@@ -1014,16 +1048,16 @@ fn manifest_version_parsing_numeric_ordering_and_abi_gating() {
         format: fmt.to_string(),
         arch: ModelArch {
             feature_dim: 128,
-            hidden_dim: 256,
-            num_res_blocks: 4,
+            hidden_dim: 192,
+            num_res_blocks: 3,
             action_dim: 38,
-            value_heads: 38,
-            param_count: 350_000,
+            value_heads: 8,
+            param_count: 257_518,
         },
         capabilities: ModelCapabilities::default(),
         sha256: "a".repeat(64),
         fnv1a_64: None,
-        size_bytes: 700_000,
+        size_bytes: 522_032,
         filename: format!("{id}.icxv"),
         urls: ModelUrls {
             cn_cdn: None,
@@ -1036,13 +1070,27 @@ fn manifest_version_parsing_numeric_ordering_and_abi_gating() {
 
     let manifest = ModelManifest {
         schema_version: 1,
-        generated_at: "2026-12-27T00:00:00Z".to_string(),
+        generated_at: "2026-12-28T00:00:00Z".to_string(),
         base_mirrors: Default::default(),
-        default_model_id: "m-v1-10".to_string(),
+        default_model_id: "m-v3-future-fmt".to_string(),
         models: vec![
             make_entry("m-v1", "v1", 1, ICXV_FORMAT, "2026-12-20T00:00:00Z"),
+            make_entry(
+                "m-v1-1230",
+                "v1-1230",
+                1,
+                ICXV_FORMAT,
+                "2026-12-30T00:00:00Z",
+            ),
             make_entry("m-v1-2", "v1.2", 1, ICXV_FORMAT, "2026-12-22T00:00:00Z"),
             make_entry("m-v2", "v2", 2, ICXV_FORMAT, "2027-01-01T00:00:00Z"),
+            make_entry(
+                "m-v3-future-fmt",
+                "v3",
+                3,
+                "future_fmt",
+                "2028-01-01T00:00:00Z",
+            ),
             make_entry(
                 "m-v1-10-old",
                 "v1.10",
@@ -1059,7 +1107,9 @@ fn manifest_version_parsing_numeric_ordering_and_abi_gating() {
             ),
         ],
     };
-    manifest.validate().expect("valid ICXV manifest");
+    manifest
+        .validate()
+        .expect("mixed ICXV + future ABI + unknown format manifest must pass validation");
 
     let ordered_ids: Vec<&str> = manifest
         .models_by_version_desc()
@@ -1068,11 +1118,15 @@ fn manifest_version_parsing_numeric_ordering_and_abi_gating() {
         .collect();
     assert_eq!(
         ordered_ids,
-        vec!["m-v2", "m-v1-10-new", "m-v1-10-old", "m-v1-2", "m-v1"]
-    );
-    assert_eq!(
-        compare_models_by_version_desc(&manifest.models[4], &manifest.models[3]),
-        std::cmp::Ordering::Less
+        vec![
+            "m-v3-future-fmt",
+            "m-v2",
+            "m-v1-10-new",
+            "m-v1-10-old",
+            "m-v1-2",
+            "m-v1-1230",
+            "m-v1",
+        ]
     );
 
     let compat_ids: Vec<&str> = manifest
@@ -1082,7 +1136,11 @@ fn manifest_version_parsing_numeric_ordering_and_abi_gating() {
         .collect();
     assert_eq!(
         compat_ids,
-        vec!["m-v1-10-new", "m-v1-10-old", "m-v1-2", "m-v1"]
+        vec!["m-v1-10-new", "m-v1-10-old", "m-v1-2", "m-v1-1230", "m-v1"]
+    );
+    assert_eq!(
+        manifest.default_compatible_model().unwrap().id,
+        "m-v1-10-new"
     );
     assert!(matches!(
         manifest.find_model("m-v2").unwrap().compatibility(),
@@ -1092,16 +1150,29 @@ fn manifest_version_parsing_numeric_ordering_and_abi_gating() {
             ..
         }
     ));
+    assert!(matches!(
+        manifest
+            .find_model("m-v3-future-fmt")
+            .unwrap()
+            .compatibility(),
+        CompatibilityStatus::IncompatibleAppTooOld {
+            abi_version: 3,
+            max_supported_abi: ICXV_MAX_ABI,
+            ..
+        }
+    ));
 
-    // Existing models/manifest.json (EXPV v5, version="v1", abi_version=5) remains 100% compatible
-    let legacy_raw = include_str!("../../../models/manifest.json");
-    let legacy: ModelManifest = serde_json::from_str(legacy_raw).expect("parse repo manifest.json");
-    legacy
+    // Committed models/manifest.json (ICXV abi=1 Model A) is valid and compatible
+    let repo_raw = include_str!("../../../models/manifest.json");
+    let repo_man: ModelManifest = serde_json::from_str(repo_raw).expect("parse repo manifest.json");
+    repo_man
         .validate()
         .expect("repo manifest.json must stay valid");
-    let entry = legacy.find_model("craft-rl-v1").expect("craft-rl-v1");
+    let entry = repo_man.find_model("craft-rl-v1").expect("craft-rl-v1");
     assert_eq!(entry.format, CANONICAL_FORMAT);
     assert_eq!(entry.abi_version, APP_MAX_ABI);
+    assert_eq!(entry.filename, "craft-rl-v1.icxv");
+    assert_eq!(entry.arch.value_heads, 8);
     assert!(entry.compatibility().is_compatible());
 
     // HeadSpec smoke check for non-zero entries

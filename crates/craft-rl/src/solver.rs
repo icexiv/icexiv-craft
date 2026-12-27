@@ -14,10 +14,9 @@ use crate::finish_oracle::{
 };
 use crate::model_v1::{IcxvModel, IcxvRootContext};
 use crate::neural::{
-    MlpPolicyValueEvaluator, RL_ACTION_DIM_V5, RL_NUM_ACTIONS, RlModel, StaticFeatureContext,
-    UtilityWeights, WEIGHTS_FORMAT_VERSION_V2, action_index, effective_target_quality,
-    masked_log_softmax, rl_terminal_reward, speed_pref_to_lambda, terminal_winrate,
-    unified_terminal_reward,
+    MlpPolicyValueEvaluator, RL_NUM_ACTIONS, RlModel, UtilityWeights, action_index,
+    effective_target_quality, masked_log_softmax, rl_terminal_reward, speed_pref_to_lambda,
+    terminal_winrate, unified_terminal_reward,
 };
 use craft_sim::{
     CraftCondition, ExpertAction, ExpertCombo, ExpertRecipeSpec, ExpertSim, ExpertState,
@@ -1909,10 +1908,7 @@ impl ExpertOnlineSolver {
         neural: &MlpPolicyValueEvaluator,
     ) -> ExpertSolveOutput {
         let start = Instant::now();
-        let legal = filter_legal_for_model(
-            ExpertSim::legal_actions(state, spec),
-            neural.model().num_actions(),
-        );
+        let legal = ExpertSim::legal_actions(state, spec);
         let tiers = spec.effective_quality_tiers();
         let weights = spec.effective_utility_weights();
         let target_q = weights.effective_max_quality_goal(spec, tiers);
@@ -1985,12 +1981,11 @@ impl ExpertOnlineSolver {
             };
         }
 
-        let probe_u =
-            if neural.model().is_conditioned_v5() && self.config.speed_preference.is_auto() {
-                AUTO_SPEED_PREF_FLOOR
-            } else {
-                0.0
-            };
+        let probe_u = if self.config.speed_preference.is_auto() {
+            AUTO_SPEED_PREF_FLOOR
+        } else {
+            0.0
+        };
         let cons_eval = neural.evaluate_detailed_with_speed_and_horizon(
             state,
             spec,
@@ -1998,19 +1993,13 @@ impl ExpertOnlineSolver {
             probe_u,
             self.config.max_steps_limit,
         );
-        let p_cur = if neural.model().is_conditioned_v5() {
-            cons_eval.value
-        } else if target_q > 0 {
-            cons_eval.max_quality_prob
-        } else {
-            cons_eval.completion_prob
-        };
+        let p_cur = cons_eval.value;
         let (u_eff, lambda_eff, stance_label) = resolve_effective_speed_schedule_for_goal(
             self.config.speed_preference,
             p_cur,
             quality_met,
         );
-        let eval = if neural.model().is_conditioned_v5() && (u_eff - probe_u).abs() > 1e-4 {
+        let eval = if (u_eff - probe_u).abs() > 1e-4 {
             neural.evaluate_detailed_with_speed_and_horizon(
                 state,
                 spec,
@@ -2213,7 +2202,7 @@ impl ExpertOnlineSolver {
         let horizon = remaining_steps_horizon(state, self.config.max_steps_limit);
         let safe_continuation = target_q > 0 && has_safe_quality_continuation(state, spec);
         let has_recovery = has_safe_durability_recovery(state, spec);
-        let is_conditioned_v5 = neural.model().is_conditioned_v5();
+        let is_conditioned_v5 = true;
 
         // 1. 极速确定性满品斩杀检测器（含已满品纯进展最短收尾 + 常规 4 球防黑球校验）
         let mut kz_spec = spec.clone();
@@ -2223,7 +2212,7 @@ impl ExpertOnlineSolver {
         if let Some((kill_act, kill_steps)) = kill_hit {
             let (u_eff, lambda_eff, stance_label) =
                 resolve_effective_speed_schedule_for_goal(self.config.speed_preference, 1.0, true);
-            let kz_legal = filter_legal_for_model(legal.clone(), neural.model().num_actions());
+            let kz_legal = legal.clone();
             let eval = neural.evaluate_detailed_with_speed_and_horizon(
                 state,
                 spec,
@@ -2542,14 +2531,8 @@ impl ExpertOnlineSolver {
 
         // 3. 在合并后的全部根节点边上计算全局 Completed-Q 与 sigma 改进分数，同时叠加低耐与 Auto 安全护栏
         let is_auto_mode = self.config.speed_preference.is_auto();
-        let is_universal_v2 = neural.model().is_universal_v2();
-        let legacy_disc_w = if is_universal_v2 {
-            f64::from(0.15 + 0.85 * u_eff)
-        } else if is_auto_mode {
-            1.0
-        } else {
-            f64::from(0.50 + 0.50 * u_eff)
-        };
+        let is_universal_v2 = true;
+        let legacy_disc_w = f64::from(0.15 + 0.85 * u_eff);
 
         let mut entries: Vec<(ExpertAction, RlRootActionStats)> = merged
             .into_iter()
@@ -2853,7 +2836,7 @@ impl ExpertOnlineSolver {
         let horizon = remaining_steps_horizon(state, self.config.max_steps_limit);
         let safe_continuation = target_q > 0 && has_safe_quality_continuation(state, spec);
         let has_recovery = has_safe_durability_recovery(state, spec);
-        let is_conditioned_v5 = neural.model().is_conditioned_v5();
+        let is_conditioned_v5 = true;
 
         // 1. 极速确定性满品斩杀检测器（按统一效用目标 `target_q` 判定，含已满品纯进展最短收尾与防黑球校验）
         let mut kz_spec = spec.clone();
@@ -2863,7 +2846,7 @@ impl ExpertOnlineSolver {
         if let Some((kill_act, kill_steps)) = kill_hit {
             let (u_eff, lambda_eff, stance_label) =
                 resolve_effective_speed_schedule_for_goal(self.config.speed_preference, 1.0, true);
-            let kz_legal = filter_legal_for_model(legal.clone(), neural.model().num_actions());
+            let kz_legal = legal.clone();
             let eval = neural.evaluate_detailed_with_speed_and_horizon(
                 state,
                 spec,
@@ -3220,14 +3203,8 @@ impl ExpertOnlineSolver {
 
         let safety_floor = f64::from(root_safety_floor_for_goal(u_best as f32, quality_met));
         let is_auto_mode = self.config.speed_preference.is_auto();
-        let is_universal_v2 = neural.model().is_universal_v2();
-        let legacy_disc_w = if is_universal_v2 {
-            f64::from(0.15 + 0.85 * u_eff)
-        } else if is_auto_mode {
-            1.0
-        } else {
-            f64::from(0.50 + 0.50 * u_eff)
-        };
+        let is_universal_v2 = true;
+        let legacy_disc_w = f64::from(0.15 + 0.85 * u_eff);
 
         let mut recs: Vec<RootCandidate> = merged
             .into_iter()
@@ -3790,9 +3767,7 @@ fn legacy_undiscounted_leaf_value_with_ctx(
     }
 }
 
-#[allow(clippy::large_enum_variant)]
 enum RlEvalBackend {
-    Expv(StaticFeatureContext),
     Icxv {
         feat_ctx: StaticFeatureContextV1,
         root_ctx: IcxvRootContext,
@@ -3810,7 +3785,6 @@ struct RlStaticEvalContext {
     is_graded_or_hq: bool,
     is_universal_v2: bool,
     is_conditioned_v5: bool,
-    is_icxv: bool,
     model_num_actions: usize,
 }
 
@@ -3826,54 +3800,36 @@ impl RlStaticEvalContext {
         let weights = spec.effective_utility_weights();
         let goal_q = weights.effective_max_quality_goal(spec, quality_tiers);
         let model = neural.model();
-        let is_icxv = model.is_icxv();
-        let backend = match model {
-            RlModel::Expv(_) => RlEvalBackend::Expv(StaticFeatureContext::new(
-                spec,
-                quality_tiers,
-                weights,
-                u_eff,
-            )),
-            RlModel::Icxv(icxv) => {
-                let feat_ctx = StaticFeatureContextV1::new(
-                    spec,
-                    quality_tiers,
-                    weights,
-                    u_eff,
-                    max_steps_limit.is_some(),
-                );
-                let root_ctx = icxv.prepare_root_from_features(feat_ctx.root_template());
-                RlEvalBackend::Icxv { feat_ctx, root_ctx }
-            }
-        };
+        let icxv = model.as_icxv();
+        let feat_ctx = StaticFeatureContextV1::new(
+            spec,
+            quality_tiers,
+            weights,
+            u_eff,
+            max_steps_limit.is_some(),
+        );
+        let root_ctx = icxv.prepare_root_from_features(feat_ctx.root_template());
         Self {
-            backend,
+            backend: RlEvalBackend::Icxv { feat_ctx, root_ctx },
             quality_tiers,
             weights,
             goal_q,
             max_steps_limit,
             is_graded_or_hq: is_graded_or_hq_recipe(spec),
-            is_universal_v2: model.is_universal_v2(),
-            is_conditioned_v5: model.is_conditioned_v5(),
-            is_icxv,
+            is_universal_v2: true,
+            is_conditioned_v5: true,
             model_num_actions: model.num_actions(),
         }
     }
 
     #[inline]
     fn max_actions_per_node(&self) -> usize {
-        if self.is_icxv { 16 } else { 12 }
+        16
     }
 
     #[inline]
     fn root_prior_temp_and_floor(&self) -> (f32, f32) {
-        if self.is_icxv {
-            (1.15f32, 0.005f32)
-        } else if self.is_universal_v2 {
-            (1.15f32, 0.02f32)
-        } else {
-            (1.0f32, 0.0f32)
-        }
+        (1.15f32, 0.005f32)
     }
 
     #[inline]
@@ -3884,107 +3840,46 @@ impl RlStaticEvalContext {
         prior_temp: f32,
         neural: &MlpPolicyValueEvaluator,
     ) -> ([f32; RL_NUM_ACTIONS], [f32; RL_NUM_ACTIONS], RlLeafEval) {
-        match (&self.backend, neural.model()) {
-            (RlEvalBackend::Expv(feat_ctx), RlModel::Expv(expv)) => {
-                let features = feat_ctx.encode(state);
-                let (mut logits, vp) = expv.forward_infer_full(&features);
-                if (prior_temp - 1.0).abs() > 1e-4 && prior_temp > 0.05 {
-                    let inv_t = 1.0 / prior_temp;
-                    for l in &mut logits[..self.model_num_actions] {
-                        *l *= inv_t;
-                    }
+        let RlEvalBackend::Icxv { feat_ctx, root_ctx } = &self.backend;
+        let RlModel::Icxv(icxv) = neural.model();
+        let horizon_rem = self
+            .max_steps_limit
+            .map(|lim| lim.saturating_sub(state.step.saturating_sub(1)));
+        let features =
+            feat_ctx.encode(CraftStateExtView::from_state(state).with_horizon(horizon_rem));
+        let out = icxv.infer(root_ctx, &features, mask);
+        let (probs, log_probs) = if (prior_temp - 1.0).abs() > 1e-4 && prior_temp > 0.05 {
+            let inv_t = 1.0 / prior_temp;
+            let mut scaled = [f32::NEG_INFINITY; RL_NUM_ACTIONS];
+            for i in 0..RL_NUM_ACTIONS {
+                if mask[i] && out.policy_log_probs[i].is_finite() {
+                    scaled[i] = out.policy_log_probs[i] * inv_t;
                 }
-                let (mut probs, mut log_probs) = masked_log_softmax(&logits, mask);
-                // 兼容 34 动作旧权重（EXPV v1/v2/v3）：当本炉拥有宇宙稳手充能且未激活时，为动作 34 注入合理先验
-                let steady_idx = action_index(ExpertAction::StellarSteadyHand);
-                if self.model_num_actions <= steady_idx
-                    && mask[steady_idx]
-                    && state.steady_hand_charges > 0
-                    && state.steady_hand_left == 0
-                {
-                    let fallback_prior = if state.step == 1 {
-                        0.03f32
-                    } else if state.condition == CraftCondition::Primed {
-                        0.22f32
-                    } else {
-                        0.14f32
-                    };
-                    let scale = 1.0 - fallback_prior;
-                    for (i, p) in probs.iter_mut().enumerate() {
-                        if i != steady_idx {
-                            *p *= scale;
-                        }
-                    }
-                    probs[steady_idx] = fallback_prior;
-                    for i in 0..RL_NUM_ACTIONS {
-                        if mask[i] {
-                            log_probs[i] = probs[i].max(1e-12).ln();
-                        }
-                    }
+            }
+            masked_log_softmax(&scaled, mask)
+        } else {
+            let mut probs = [0.0f32; RL_NUM_ACTIONS];
+            for i in 0..RL_NUM_ACTIONS {
+                let lp = out.policy_log_probs[i];
+                if mask[i] && lp.is_finite() {
+                    probs[i] = lp.exp();
                 }
-                let val = vp.value.clamp(0.0, 1.0);
-                let comp = vp.p_complete.clamp(0.0, 1.0);
-                let mq = vp.p_full_quality.clamp(0.0, 1.0);
-                let undisc_raw = if self.is_conditioned_v5 {
-                    val
-                } else {
-                    legacy_undiscounted_leaf_value_with_ctx(self, val, comp, mq)
-                };
-                let eval = RlLeafEval {
-                    value: val,
-                    undisc_raw,
-                    completed: comp,
-                    max_qual: mq,
-                    q_ratio: None,
-                    expected_steps: vp.expected_steps,
-                    u_std: 0.0,
-                };
-                (probs, log_probs, eval)
             }
-            (RlEvalBackend::Icxv { feat_ctx, root_ctx }, RlModel::Icxv(icxv)) => {
-                let horizon_rem = self
-                    .max_steps_limit
-                    .map(|lim| lim.saturating_sub(state.step.saturating_sub(1)));
-                let features =
-                    feat_ctx.encode(CraftStateExtView::from_state(state).with_horizon(horizon_rem));
-                let out = icxv.infer(root_ctx, &features, mask);
-                let (probs, log_probs) = if (prior_temp - 1.0).abs() > 1e-4 && prior_temp > 0.05 {
-                    let inv_t = 1.0 / prior_temp;
-                    let mut scaled = [f32::NEG_INFINITY; RL_NUM_ACTIONS];
-                    for i in 0..RL_NUM_ACTIONS {
-                        if mask[i] && out.policy_log_probs[i].is_finite() {
-                            scaled[i] = out.policy_log_probs[i] * inv_t;
-                        }
-                    }
-                    masked_log_softmax(&scaled, mask)
-                } else {
-                    let mut probs = [0.0f32; RL_NUM_ACTIONS];
-                    for i in 0..RL_NUM_ACTIONS {
-                        let lp = out.policy_log_probs[i];
-                        if mask[i] && lp.is_finite() {
-                            probs[i] = lp.exp();
-                        }
-                    }
-                    (probs, out.policy_log_probs)
-                };
-                let val = out.u_mean.clamp(0.0, 1.0);
-                let comp = out.p_comp.clamp(0.0, 1.0);
-                let mq = out.p_full.clamp(0.0, 1.0);
-                let eval = RlLeafEval {
-                    value: val,
-                    undisc_raw: val,
-                    completed: comp,
-                    max_qual: mq,
-                    q_ratio: out.q_ratio.map(|x| x.clamp(0.0, 1.0)),
-                    expected_steps: Some(out.steps_mean.max(0.0)),
-                    u_std: out.u_std.unwrap_or(0.0).max(0.0),
-                };
-                (probs, log_probs, eval)
-            }
-            _ => {
-                unreachable!("RlStaticEvalContext backend must match MlpPolicyValueEvaluator model")
-            }
-        }
+            (probs, out.policy_log_probs)
+        };
+        let val = out.u_mean.clamp(0.0, 1.0);
+        let comp = out.p_comp.clamp(0.0, 1.0);
+        let mq = out.p_full.clamp(0.0, 1.0);
+        let eval = RlLeafEval {
+            value: val,
+            undisc_raw: val,
+            completed: comp,
+            max_qual: mq,
+            q_ratio: out.q_ratio.map(|x| x.clamp(0.0, 1.0)),
+            expected_steps: Some(out.steps_mean.max(0.0)),
+            u_std: out.u_std.unwrap_or(0.0).max(0.0),
+        };
+        (probs, log_probs, eval)
     }
 }
 
@@ -4690,20 +4585,6 @@ struct RlLeafEval {
     u_std: f32,
 }
 
-/// 将合法动作列表按当前模型动作维数安全掩蔽（EXPV v1..v5 旧权重在 38 动作模拟器下掩蔽越界扩展动作，
-/// 仅当模型覆盖范围内存在至少一个合法动作时裁剪，避免极端状态下返回空集）。
-#[inline]
-fn filter_legal_for_model(
-    mut legal: Vec<ExpertAction>,
-    model_num_actions: usize,
-) -> Vec<ExpertAction> {
-    let limit = model_num_actions.min(RL_NUM_ACTIONS);
-    if limit < RL_NUM_ACTIONS && legal.iter().any(|&a| action_index(a) < limit) {
-        legal.retain(|&a| action_index(a) < limit);
-    }
-    legal
-}
-
 /// 物理上严格劣势的满耐久回耐动作（耐久已满时释放精修/掌握以外的回耐纯烧 CP 零收益）。
 #[inline]
 fn is_dominated_full_dur_mend(
@@ -4741,7 +4622,7 @@ pub fn is_dominated_waste_not(state: &ExpertState, action: ExpertAction) -> bool
     }
 }
 
-/// 物理上严格劣势或冗余的动作（满耐回耐 + 已激活时重复释放最终确认 + 无损俭约重放）
+/// 物理上严格劣势或冗余的动作（满耐回耐 + 已激活时重复释放最终确认 + 满品/纯进展神速技巧 + 无损俭约重放）
 #[inline]
 fn is_dominated_rl_action(
     state: &ExpertState,
@@ -4750,6 +4631,8 @@ fn is_dominated_rl_action(
 ) -> bool {
     is_dominated_full_dur_mend(state, spec, action)
         || (action == ExpertAction::FinalAppraisal && state.buffs.final_appraisal > 0)
+        || (action == ExpertAction::TrainedEye
+            && (spec.max_quality == 0 || state.quality >= spec.max_quality))
         || is_dominated_waste_not(state, action)
 }
 
@@ -4767,9 +4650,7 @@ fn legal_safe_actions_stack(
     [bool; RL_NUM_ACTIONS],
 ) {
     let has_recovery = has_safe_durability_recovery(state, spec);
-    // EXPV v1..v5 权重（34/35 动作）在 38 动作模拟器下安全掩蔽 3 个新增扩展动作（下标 35..38），
-    // 同时保留旧版 34 动作对下标 34（StellarSteadyHand）的先验注入兼容逻辑。
-    let action_limit = model_num_actions.clamp(RL_ACTION_DIM_V5, RL_NUM_ACTIONS);
+    let action_limit = model_num_actions.clamp(1, RL_NUM_ACTIONS);
     let mut all_legal = [ExpertAction::MuscleMemory; RL_NUM_ACTIONS];
     let mut all_len = 0usize;
     let mut all_mask = [false; RL_NUM_ACTIONS];
@@ -6000,18 +5881,11 @@ fn rl_terminal_eval(
 }
 
 #[inline]
-fn effective_rl_discount_gamma_for_model(cfg: &ExpertSolverConfig, model_version: u32) -> f32 {
-    let default_gamma = if model_version >= WEIGHTS_FORMAT_VERSION_V2 {
-        DEFAULT_RL_DISCOUNT_GAMMA_V2
-    } else {
-        DEFAULT_RL_DISCOUNT_GAMMA_V1
-    };
+fn effective_rl_discount_gamma_for_model(cfg: &ExpertSolverConfig, _model_version: u32) -> f32 {
     if !cfg.rl_discount_gamma.is_finite() {
-        return default_gamma;
+        return DEFAULT_RL_DISCOUNT_GAMMA_V2;
     }
-    if model_version >= WEIGHTS_FORMAT_VERSION_V2
-        && (cfg.rl_discount_gamma - DEFAULT_RL_DISCOUNT_GAMMA).abs() < 1e-6
-    {
+    if (cfg.rl_discount_gamma - DEFAULT_RL_DISCOUNT_GAMMA).abs() < 1e-6 {
         return DEFAULT_RL_DISCOUNT_GAMMA_V2;
     }
     cfg.rl_discount_gamma.clamp(0.0, 1.0)
@@ -10098,11 +9972,141 @@ impl FastRng {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::neural::{
-        ResMlpModel, UtilityWeights, WEIGHTS_FORMAT_VERSION_V1, WEIGHTS_FORMAT_VERSION_V3,
-        WEIGHTS_FORMAT_VERSION_V4, WEIGHTS_FORMAT_VERSION_V5,
+    use crate::icxv::{
+        BackboneId, BlockParams, HeadKind, HeadSpec, HeadSpecEntry, HeadTransform,
+        ICXV_ABI_VERSION_V1, ICXV_DEFAULT_FEATURE_MASK_HI, ICXV_DEFAULT_FEATURE_MASK_LO,
+        ICXV_FLAG_HAS_HEAD_ACT, ICXV_HEADER_SIZE, IcxvCheckpoint, IcxvHeader, IcxvWeights,
+        LayerNormParams, LinearParams, WeightDtype, canonical_action_table_v1,
+        canonical_feature_schema_v1,
     };
+    use crate::neural::UtilityWeights;
     use craft_sim::{ConditionWeights, RecipeMatchSource};
+
+    fn make_zero_icxv_evaluator(hidden: usize, num_blocks: usize) -> Arc<MlpPolicyValueEvaluator> {
+        let f_dim = crate::features_v1::ICXV_FEATURE_DIM_V1;
+        let num_actions = RL_NUM_ACTIONS;
+        let head_spec = HeadSpec {
+            entries: vec![
+                HeadSpecEntry {
+                    head_kind: HeadKind::URaw,
+                    offset: 0,
+                    dim: 1,
+                    transform: HeadTransform::Sigmoid,
+                    flags: 1,
+                    range_min: 0.0,
+                    range_max: 1.0,
+                },
+                HeadSpecEntry {
+                    head_kind: HeadKind::ESteps,
+                    offset: 1,
+                    dim: 1,
+                    transform: HeadTransform::Sigmoid,
+                    flags: 1,
+                    range_min: 0.0,
+                    range_max: 80.0,
+                },
+                HeadSpecEntry {
+                    head_kind: HeadKind::PComp,
+                    offset: 2,
+                    dim: 1,
+                    transform: HeadTransform::Sigmoid,
+                    flags: 1,
+                    range_min: 0.0,
+                    range_max: 1.0,
+                },
+                HeadSpecEntry {
+                    head_kind: HeadKind::PFull,
+                    offset: 3,
+                    dim: 1,
+                    transform: HeadTransform::Sigmoid,
+                    flags: 1,
+                    range_min: 0.0,
+                    range_max: 1.0,
+                },
+                HeadSpecEntry {
+                    head_kind: HeadKind::EQualityRatio,
+                    offset: 4,
+                    dim: 1,
+                    transform: HeadTransform::Sigmoid,
+                    flags: 1,
+                    range_min: 0.0,
+                    range_max: 1.0,
+                },
+                HeadSpecEntry {
+                    head_kind: HeadKind::PTier1,
+                    offset: 5,
+                    dim: 1,
+                    transform: HeadTransform::Sigmoid,
+                    flags: 1,
+                    range_min: 0.0,
+                    range_max: 1.0,
+                },
+                HeadSpecEntry {
+                    head_kind: HeadKind::PTier2,
+                    offset: 6,
+                    dim: 1,
+                    transform: HeadTransform::Sigmoid,
+                    flags: 1,
+                    range_min: 0.0,
+                    range_max: 1.0,
+                },
+                HeadSpecEntry {
+                    head_kind: HeadKind::PTier3,
+                    offset: 7,
+                    dim: 1,
+                    transform: HeadTransform::Sigmoid,
+                    flags: 1,
+                    range_min: 0.0,
+                    range_max: 1.0,
+                },
+            ],
+        };
+        let ckpt = IcxvCheckpoint {
+            header: IcxvHeader {
+                abi_version: ICXV_ABI_VERSION_V1,
+                header_size: ICXV_HEADER_SIZE as u16,
+                tlv_count: 3,
+                flags: ICXV_FLAG_HAS_HEAD_ACT,
+                weight_dtype: WeightDtype::Fp32,
+                backbone_id: BackboneId::PreLnSilu,
+                reserved0: 0,
+                feature_dim: f_dim as u16,
+                hidden_dim: hidden as u16,
+                ff_dim: hidden as u16,
+                num_blocks: num_blocks as u16,
+                num_actions: num_actions as u16,
+                num_value_logits: 8,
+                reserved1: 0,
+                feature_mask_lo: ICXV_DEFAULT_FEATURE_MASK_LO,
+                feature_mask_hi: ICXV_DEFAULT_FEATURE_MASK_HI,
+                tensor_offset: 0,
+                tensor_bytes: 0,
+            },
+            action_table: canonical_action_table_v1(),
+            feature_schema: canonical_feature_schema_v1(),
+            head_spec,
+            film_spec: None,
+            metadata_json: None,
+            weights: IcxvWeights {
+                stem: LinearParams::zeros(hidden, f_dim),
+                film: None,
+                blocks: (0..num_blocks)
+                    .map(|_| BlockParams::PreLnSilu {
+                        ln: LayerNormParams::identity(hidden),
+                        fc1: LinearParams::zeros(hidden, hidden),
+                        fc2: LinearParams::zeros(hidden, hidden),
+                    })
+                    .collect(),
+                head_ln: LayerNormParams::identity(hidden),
+                policy: LinearParams::zeros(num_actions, hidden),
+                value: LinearParams::zeros(8, hidden),
+            },
+            fnv1a_64: 0,
+            sha256: [0u8; 32],
+        };
+        let bytes = ckpt.to_bytes().expect("serialize synthetic zero ICXV");
+        Arc::new(MlpPolicyValueEvaluator::from_bytes(&bytes).expect("load synthetic zero ICXV"))
+    }
 
     fn test_recipe_spec(max_progress: u32, max_quality: u32) -> ExpertRecipeSpec {
         let (quality_tiers, utility_weights) = if max_quality == 0 {
@@ -10141,10 +10145,7 @@ mod tests {
     }
 
     fn zero_neural_evaluator() -> Arc<MlpPolicyValueEvaluator> {
-        Arc::new(MlpPolicyValueEvaluator::new(
-            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V4, 16, 0),
-            None,
-        ))
+        make_zero_icxv_evaluator(16, 0)
     }
 
     #[test]
@@ -10186,11 +10187,8 @@ mod tests {
         state.buffs.quick_innovation_available = true;
         state.buffs.careful_observation_charges = 1;
 
-        let v5_net = Arc::new(MlpPolicyValueEvaluator::new(
-            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 16, 0),
-            None,
-        ));
-        assert!(v5_net.model().is_conditioned_v5());
+        let v5_net = make_zero_icxv_evaluator(16, 0);
+        assert!(v5_net.model().is_icxv());
         let cfg = ExpertSolverConfig {
             c_puct: 6.0,
             rl_discount_gamma: 0.5, // 对 EXPV v5 必须完全无视 gamma，严禁打折 U_raw！
@@ -10283,7 +10281,7 @@ mod tests {
             (effective_rl_discount_gamma(&ExpertSolverConfig {
                 rl_discount_gamma: f32::NAN,
                 ..Default::default()
-            }) - DEFAULT_RL_DISCOUNT_GAMMA)
+            }) - DEFAULT_RL_DISCOUNT_GAMMA_V2)
                 .abs()
                 < 1e-6
         );
@@ -10320,7 +10318,7 @@ mod tests {
     }
 
     #[test]
-    fn rl_puct_backup_applies_bellman_gamma_only_to_value_not_probabilities() {
+    fn rl_puct_backup_preserves_unbiased_icxv_value_and_probabilities_regardless_of_gamma() {
         let spec = test_recipe_spec(12000, 30000);
         let mut state = ExpertState::initial(&spec);
         state.step = 2;
@@ -10334,15 +10332,6 @@ mod tests {
         let neural = zero_neural_evaluator();
         let deadline = Instant::now(); // 恰好执行 16 次确定性模拟
 
-        let cfg_no_disc = ExpertSolverConfig {
-            c_puct: 2.0,
-            rl_discount_gamma: 1.0,
-            ..Default::default()
-        };
-        let res_no_disc =
-            run_rl_puct_worker(state, &spec, neural.as_ref(), &cfg_no_disc, deadline, 12345);
-        assert_eq!(res_no_disc.sims, 16);
-
         let cfg_disc = ExpertSolverConfig {
             c_puct: 2.0,
             rl_discount_gamma: 0.8,
@@ -10352,19 +10341,7 @@ mod tests {
             run_rl_puct_worker(state, &spec, neural.as_ref(), &cfg_disc, deadline, 12345);
         assert_eq!(res_disc.sims, 16);
 
-        // gamma = 1.0 时，常数 0.5 网络回传均值恒为 0.5
-        for (_, st) in &res_no_disc.edge_stats {
-            if st.visits > 0 {
-                let mean_v = st.value_sum / st.visits as f64;
-                assert!(
-                    (mean_v - 0.5).abs() < 1e-5,
-                    "gamma=1.0 回传均值应为 0.5，实际 {mean_v}"
-                );
-            }
-        }
-
-        // gamma = 0.8 时，所有推进工次的非终局边均按 γ^d 折损（均值 <= 0.8 * 0.5 = 0.4），
-        // 而完工概率与满品概率保持不折损（仍为 0.5）
+        // ICXV 采用无偏 U_raw + 显式步数成本回传：即使传入 gamma=0.8，U_raw、完工率、满品率均保持 0.5 不被折损
         let mut checked_any = false;
         for (_, st) in &res_disc.edge_stats {
             if st.visits > 0 {
@@ -10373,8 +10350,8 @@ mod tests {
                 let mean_comp = st.completed_sum / st.visits as f64;
                 let mean_mq = st.max_qual_sum / st.visits as f64;
                 assert!(
-                    mean_v <= 0.4 + 1e-5,
-                    "gamma=0.8 非终局推进边均值应 <= 0.4，实际 {mean_v}"
+                    (mean_v - 0.5).abs() < 1e-5,
+                    "ICXV U_raw 不得被 gamma 折损，实际 {mean_v}"
                 );
                 assert!(
                     (mean_comp - 0.5).abs() < 1e-5,
@@ -10387,18 +10364,14 @@ mod tests {
             }
         }
         assert!(checked_any);
-        assert!(
-            res_disc.root_value_sum < res_no_disc.root_value_sum - 1.0,
-            "gamma=0.8 根节点累计价值应显著低于 gamma=1.0"
-        );
     }
 
     #[test]
-    fn rl_puct_backup_does_not_discount_zero_step_skills_or_terminal_finish() {
+    fn rl_puct_backup_distinguishes_zero_step_skills_and_terminal_finish_steps() {
         let neural = zero_neural_evaluator();
 
-        // 1. 0 工次技能（专心致志 / 快捷改革 / 设计变动）在深度 1 展开时保持原始叶价值 0.5，
-        //    而推进工次技能（观察 / 仓促等）被折损为 gamma * 0.5 = 0.25
+        // 1. 0 工次技能（专心致志 / 快捷改革 / 设计变动）步数不 +1（均值 ~40.0），
+        //    而推进工次技能（观察）步数 +1（均值 >= 41.0）
         let spec_mid = test_recipe_spec(12000, 30000);
         let mut mid_state = ExpertState::initial(&spec_mid);
         mid_state.step = 2;
@@ -10435,24 +10408,25 @@ mod tests {
                 .unwrap_or_else(|| panic!("缺少 0 工次技能边 {zero_step:?}"));
             assert!(st.visits >= 1, "{zero_step:?} 至少应被访问 1 次");
             let mean_v = st.value_sum / st.visits as f64;
+            let mean_steps = st.steps_sum / st.visits as f64;
+            assert!((mean_v - 0.5).abs() < 1e-4);
             assert!(
-                mean_v > 0.30,
-                "0 工次技能 {zero_step:?} 不应按推进工次折损至 <= 0.25，实际均值={mean_v:.4} (visits={})",
-                st.visits
+                mean_steps < 40.9,
+                "0 工次技能 {zero_step:?} 不应额外 +1 步，实际均值={mean_steps:.4}"
             );
         }
         let obs_st = mid_map
             .get(&ExpertAction::Observe)
             .expect("Observe 应存在于根边");
         assert!(obs_st.visits >= 1);
-        let obs_mean = obs_st.value_sum / obs_st.visits as f64;
+        let obs_steps = obs_st.steps_sum / obs_st.visits as f64;
         assert!(
-            obs_mean <= 0.25 + 1e-5,
-            "推进工次非终局技能 Observe 应被折损至 <= 0.25，实际={obs_mean:.4}"
+            obs_steps >= 41.0 - 1e-4,
+            "推进工次非终局技能 Observe 步数应 >= 41.0，实际={obs_steps:.4}"
         );
 
-        // 2. 一步满品终局转移（BasicSynthesis 直接完工）结算 R = 1.0 不被错误额外折损；
-        //    同期推进工次的拖延动作（Observe）被 gamma = 0.5 折损，均值严格 <= 0.5
+        // 2. 一步满品终局转移（BasicSynthesis 直接完工）结算 R = 1.0 且 steps = 1.0；
+        //    同期推进工次的拖延动作（Observe）步数远高于直接完工
         let spec_fin = test_recipe_spec(1000, 1000);
         let mut fin_state = ExpertState::initial(&spec_fin);
         fin_state.step = 10;
@@ -10485,14 +10459,20 @@ mod tests {
             "一步满品终局边价值应严格为 1.0，不得额外折损，实际={basic_mean:.4}"
         );
 
+        let basic_steps = basic_st.steps_sum / basic_st.visits as f64;
+        assert!(
+            (basic_steps - 1.0).abs() < 1e-5,
+            "一步满品终局边预计步数应严格为 1.0，实际={basic_steps:.4}"
+        );
+
         let obs_fin = fin_map
             .get(&ExpertAction::Observe)
             .expect("Observe 应存在于终局前根边");
         assert!(obs_fin.visits >= 1);
-        let obs_fin_mean = obs_fin.value_sum / obs_fin.visits as f64;
+        let obs_fin_steps = obs_fin.steps_sum / obs_fin.visits as f64;
         assert!(
-            obs_fin_mean <= 0.5 + 1e-5,
-            "拖延一步的 Observe 价值应受 gamma=0.5 折损（<=0.5），实际={obs_fin_mean:.4}"
+            obs_fin_steps > basic_steps + 0.5,
+            "拖延一步的 Observe 步数应严格大于一步完工，实际={obs_fin_steps:.4} vs {basic_steps:.4}"
         );
 
         // 3. solve_rl_puct 命中确定性斩杀路径时直接返回满品 1.0，不折损
@@ -10543,44 +10523,24 @@ mod tests {
     }
 
     #[test]
-    fn rl_puct_v2_uses_gamma_0993_and_unified_terminal_reward() {
+    fn rl_puct_icxv_uses_gamma_0993_and_unified_terminal_reward() {
         let default_cfg = ExpertSolverConfig::default();
         assert!(
-            (effective_rl_discount_gamma_for_model(&default_cfg, 1) - 0.992).abs() < 1e-6,
-            "EXPV v1 默认折扣应为 0.992"
-        );
-        assert!(
-            (effective_rl_discount_gamma_for_model(&default_cfg, 2) - 0.993).abs() < 1e-6,
-            "EXPV v2 默认折扣应自动匹配 0.993"
-        );
-        assert!(
-            (effective_rl_discount_gamma_for_model(&default_cfg, 3) - 0.993).abs() < 1e-6,
-            "EXPV v3 默认折扣应自动匹配 0.993"
+            (effective_rl_discount_gamma_for_model(&default_cfg, 1) - 0.993).abs() < 1e-6,
+            "ICXV v1 默认折扣应自动匹配 0.993"
         );
         let custom_cfg = ExpertSolverConfig {
             rl_discount_gamma: 0.985,
             ..Default::default()
         };
         assert!((effective_rl_discount_gamma_for_model(&custom_cfg, 1) - 0.985).abs() < 1e-6);
-        assert!((effective_rl_discount_gamma_for_model(&custom_cfg, 2) - 0.985).abs() < 1e-6);
-        assert!((effective_rl_discount_gamma_for_model(&custom_cfg, 3) - 0.985).abs() < 1e-6);
         let nan_cfg = ExpertSolverConfig {
             rl_discount_gamma: f32::NAN,
             ..Default::default()
         };
-        assert!((effective_rl_discount_gamma_for_model(&nan_cfg, 1) - 0.992).abs() < 1e-6);
-        assert!((effective_rl_discount_gamma_for_model(&nan_cfg, 2) - 0.993).abs() < 1e-6);
-        assert!((effective_rl_discount_gamma_for_model(&nan_cfg, 3) - 0.993).abs() < 1e-6);
+        assert!((effective_rl_discount_gamma_for_model(&nan_cfg, 1) - 0.993).abs() < 1e-6);
 
-        // 验证 v2 使用 unified_terminal_reward，而 v1 保留 rl_terminal_reward
-        let eval_net_v1 = MlpPolicyValueEvaluator::new(
-            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V1, 32, 1),
-            None,
-        );
-        let eval_net_v2 = MlpPolicyValueEvaluator::new(
-            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V2, 32, 1),
-            None,
-        );
+        let eval_net = make_zero_icxv_evaluator(32, 1);
         let mut spec_hard = test_recipe_spec(1000, 10000);
         spec_hard.quality_tiers = [10000, 10000, 10000];
         spec_hard.utility_weights = UtilityWeights::hard_threshold();
@@ -10588,14 +10548,11 @@ mod tests {
         half_done.progress = 1000;
         half_done.quality = 5000;
 
-        let ctx_hard_v1 = RlStaticEvalContext::new(&spec_hard, &eval_net_v1, 0.0, None);
-        let ctx_hard_v2 = RlStaticEvalContext::new(&spec_hard, &eval_net_v2, 0.0, None);
-        let eval_v1 = rl_terminal_eval(&half_done, &spec_hard, &ctx_hard_v1);
-        let eval_v2 = rl_terminal_eval(&half_done, &spec_hard, &ctx_hard_v2);
-        assert!(eval_v1.value > 0.0, "EXPV v1 应沿用连续三次方保底奖励");
+        let ctx_hard = RlStaticEvalContext::new(&spec_hard, &eval_net, 0.0, None);
+        let eval_hard = rl_terminal_eval(&half_done, &spec_hard, &ctx_hard);
         assert_eq!(
-            eval_v2.value, 0.0,
-            "EXPV v2 硬门槛未达标终局效用应严格为 0.0"
+            eval_hard.value, 0.0,
+            "ICXV 硬门槛未达标终局效用应严格为 0.0"
         );
 
         // 多档收藏：达二档未达三档应精确返回 w_1 + w_2
@@ -10605,8 +10562,8 @@ mod tests {
         let mut tier2_done = ExpertState::initial(&spec_tier);
         tier2_done.progress = 1000;
         tier2_done.quality = 8000;
-        let ctx_tier_v2 = RlStaticEvalContext::new(&spec_tier, &eval_net_v2, 0.0, None);
-        let eval_tier2 = rl_terminal_eval(&tier2_done, &spec_tier, &ctx_tier_v2);
+        let ctx_tier = RlStaticEvalContext::new(&spec_tier, &eval_net, 0.0, None);
+        let eval_tier2 = rl_terminal_eval(&tier2_done, &spec_tier, &ctx_tier);
         assert!((eval_tier2.value - 0.55).abs() < 1e-5);
         assert_eq!(eval_tier2.completed, 1.0);
         assert_eq!(eval_tier2.max_qual, 0.0);
@@ -10618,14 +10575,14 @@ mod tests {
         let mut pure_done = ExpertState::initial(&spec_pure);
         pure_done.progress = 1000;
         pure_done.quality = 0;
-        let ctx_pure_v2 = RlStaticEvalContext::new(&spec_pure, &eval_net_v2, 0.0, None);
-        let eval_pure = rl_terminal_eval(&pure_done, &spec_pure, &ctx_pure_v2);
+        let ctx_pure = RlStaticEvalContext::new(&spec_pure, &eval_net, 0.0, None);
+        let eval_pure = rl_terminal_eval(&pure_done, &spec_pure, &ctx_pure);
         assert_eq!(eval_pure.value, 1.0);
         assert_eq!(eval_pure.max_qual, 1.0);
     }
 
     #[test]
-    fn flat_arena_puct_reuses_capacity_deterministically_across_expv_versions() {
+    fn flat_arena_puct_reuses_capacity_deterministically_for_icxv() {
         let mut spec = test_recipe_spec(5000, 12000);
         spec.stellar_steady_hand_charges = 2;
         let mut state = ExpertState::initial(&spec);
@@ -10634,14 +10591,7 @@ mod tests {
         state.cp = 500;
         state.condition = CraftCondition::Centered;
 
-        let net_v3 = Arc::new(MlpPolicyValueEvaluator::new(
-            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V3, 32, 1),
-            None,
-        ));
-        let net_v5 = Arc::new(MlpPolicyValueEvaluator::new(
-            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 32, 1),
-            None,
-        ));
+        let net_icxv = make_zero_icxv_evaluator(32, 1);
 
         let cfg_auto = ExpertSolverConfig {
             budget_ms: 20,
@@ -10650,17 +10600,12 @@ mod tests {
             seed: 4242,
             ..Default::default()
         };
-        let cfg_fast = ExpertSolverConfig {
-            speed_preference: SpeedPreferenceMode::Manual(1.0),
-            ..cfg_auto.clone()
-        };
 
-        // 1. 同一线程连续多次复用 Arena（含 34a 旧版稳手先验注入 + 35a v5 四头模式）均无残留状态且结果确定
         let deadline = Instant::now(); // 恰好跑满 16 次模拟以校验确定性
         let r1 = run_rl_puct_worker_with_speed(
             state,
             &spec,
-            net_v5.as_ref(),
+            net_icxv.as_ref(),
             &cfg_auto,
             0.38,
             speed_pref_to_lambda(0.38),
@@ -10670,7 +10615,7 @@ mod tests {
         let r2 = run_rl_puct_worker_with_speed(
             state,
             &spec,
-            net_v5.as_ref(),
+            net_icxv.as_ref(),
             &cfg_auto,
             0.38,
             speed_pref_to_lambda(0.38),
@@ -10690,29 +10635,11 @@ mod tests {
             assert_eq!(s1.steps_sum.to_bits(), s2.steps_sum.to_bits());
         }
 
-        // 2. 34a 旧权重遇到宇宙稳手充能时仍正确注入 StellarSteadyHand 候选边
-        let r_v3 = run_rl_puct_worker_with_speed(
-            state,
-            &spec,
-            net_v3.as_ref(),
-            &cfg_fast,
-            1.0,
-            speed_pref_to_lambda(1.0),
-            deadline,
-            777,
-        );
-        assert!(
-            r_v3.edge_stats
-                .iter()
-                .any(|(act, st)| *act == ExpertAction::StellarSteadyHand && st.prior > 0.05),
-            "34a 旧权重在平铺 Arena 下应继续为 StellarSteadyHand 注入先验"
-        );
-
-        // 3. 低耐生存硬护栏在栈上过滤中完整保留
+        // 低耐生存硬护栏在栈上过滤中完整保留
         let mut low_dur = state;
         low_dur.durability = 5;
         low_dur.cp = 200;
-        let solver = ExpertOnlineSolver::rl_puct(net_v5, cfg_auto);
+        let solver = ExpertOnlineSolver::rl_puct(net_icxv, cfg_auto);
         let out = solver.solve(&low_dur, &spec);
         let top1 = out.recommendations[0].action;
         let next = ExpertSim::apply_step(&low_dur, &spec, top1, true, CraftCondition::Normal)
@@ -10800,10 +10727,7 @@ mod tests {
         // Cross-step tree reuse + subgraph compaction on a persistent solver instance
         let mut spec = test_recipe_spec(6000, 14000);
         spec.conditions = craft_sim::resolve_condition_weights(1523, 100, true, Some(776));
-        let net_v5 = Arc::new(MlpPolicyValueEvaluator::new(
-            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 32, 1),
-            None,
-        ));
+        let net_v5 = make_zero_icxv_evaluator(32, 1);
         let cfg = ExpertSolverConfig {
             budget_ms: 20,
             num_threads: 1,
@@ -11073,10 +10997,7 @@ mod tests {
         assert_eq!(hashes.len(), 512, "WyHash must produce zero collisions");
 
         // O(1) incremental backup must match full edge recomputation within 1e-5
-        let net = Arc::new(MlpPolicyValueEvaluator::new(
-            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 32, 1),
-            None,
-        ));
+        let net = make_zero_icxv_evaluator(32, 1);
         let mut cfg = ExpertSolverConfig {
             budget_ms: 15,
             num_threads: 1,
@@ -11128,10 +11049,7 @@ mod tests {
     fn shared_dag_4t_tree_vl_concurrency_reuse_reset_and_graceful_drop() {
         let mut spec = test_recipe_spec(6000, 14000);
         spec.conditions = craft_sim::resolve_condition_weights(1523, 100, true, Some(776));
-        let net = Arc::new(MlpPolicyValueEvaluator::new(
-            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 64, 2),
-            None,
-        ));
+        let net = make_zero_icxv_evaluator(64, 2);
         let cfg = ExpertSolverConfig {
             budget_ms: 15,
             num_threads: 4,
@@ -11214,10 +11132,7 @@ mod tests {
         assert!(parsed.enable_adaptive_time);
 
         // with_budget_ms(5) must NOT clamp to 20ms
-        let net = Arc::new(MlpPolicyValueEvaluator::new(
-            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 32, 1),
-            None,
-        ));
+        let net = make_zero_icxv_evaluator(32, 1);
         let solver = ExpertOnlineSolver::rl_puct(Arc::clone(&net), ExpertSolverConfig::default())
             .with_budget_ms(5)
             .with_adaptive_time(true);
@@ -11831,21 +11746,13 @@ mod tests {
             sha256: [0u8; 32],
         };
         let icxv_bytes = ckpt.to_bytes().expect("serialize synthetic ICXV FP16");
-        let expv_bytes =
-            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 32, 1).to_bytes();
 
-        // 1. Auto magic detection via from_bytes & from_file
+        // 1. ICXV loading via from_bytes & from_file; legacy EXPV magic rejected cleanly
         let loaded_icxv = MlpPolicyValueEvaluator::from_bytes(&icxv_bytes).expect("load ICXV");
         assert!(loaded_icxv.model().is_icxv());
         assert_eq!(loaded_icxv.model().num_actions(), 38);
-        assert_eq!(loaded_icxv.model().format_version(), 101);
-
-        let loaded_expv = MlpPolicyValueEvaluator::from_bytes(&expv_bytes).expect("load EXPV");
-        assert!(!loaded_expv.model().is_icxv());
-        assert_eq!(
-            loaded_expv.model().format_version(),
-            WEIGHTS_FORMAT_VERSION_V5
-        );
+        assert_eq!(loaded_icxv.model().format_version(), 1);
+        assert!(MlpPolicyValueEvaluator::from_bytes(b"EXPV\x05\x00\x00\x00").is_err());
 
         let tmp_path = std::env::temp_dir().join("icexiv_solver_bridge_test_model.icxv");
         std::fs::write(&tmp_path, &icxv_bytes).expect("write temp ICXV");
@@ -11921,7 +11828,7 @@ mod tests {
             }
         }
 
-        // 4. Verify EXPV v5 from_bytes still works with zero regression and ShDetConfig defaults
+        // 4. Verify ShDetConfig defaults for ICXV
         let icxv_sh_solver = ExpertOnlineSolver::from_bytes(
             &icxv_bytes,
             ExpertSolverEngine::RlShDet,
@@ -11935,28 +11842,10 @@ mod tests {
         });
         assert!((icxv_override.effective_sh_det_config().c_scale - 0.35).abs() < 1e-6);
 
-        let expv_solver = ExpertOnlineSolver::from_bytes(
-            &expv_bytes,
-            ExpertSolverEngine::RlPuct,
-            ExpertSolverConfig {
-                budget_ms: 10,
-                num_threads: 1,
-                ..Default::default()
-            },
-        )
-        .expect("from_bytes EXPV");
-        assert!((expv_solver.effective_sh_det_config().c_scale - 1.0).abs() < 1e-6);
-        let expv_out = expv_solver.solve(&state, &spec);
-        assert_eq!(expv_out.engine_used, ExpertSolverEngine::RlPuct);
-        assert!(!expv_out.recommendations.is_empty());
-
-        // 5. P0-5: RlStaticEvalContext ICXV widens max_actions_per_node=16 & root_prior_floor=0.005 (EXPV stays 12/0.02)
+        // 5. P0-5: RlStaticEvalContext ICXV uses max_actions_per_node=16 & root_prior_floor=0.005
         let icxv_ctx = RlStaticEvalContext::new(&spec, &loaded_icxv, 0.0, None);
         assert_eq!(icxv_ctx.max_actions_per_node(), 16);
         assert!((icxv_ctx.root_prior_temp_and_floor().1 - 0.005).abs() < 1e-6);
-        let expv_ctx = RlStaticEvalContext::new(&spec, &loaded_expv, 0.0, None);
-        assert_eq!(expv_ctx.max_actions_per_node(), 12);
-        assert!((expv_ctx.root_prior_temp_and_floor().1 - 0.02).abs() < 1e-6);
 
         // 6. P0-5: estimate_expected_quality_from_rl prefers ICXV q_ratio when Some(qr)
         let eq_qr = estimate_expected_quality_from_rl(&state, &spec, 0.0, 0.0, Some(0.50));
@@ -11990,10 +11879,7 @@ mod tests {
         let init_state = ExpertState::initial(&spec);
         assert_eq!(init_state.step, 1);
 
-        let net = Arc::new(MlpPolicyValueEvaluator::new(
-            ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 32, 1),
-            None,
-        ));
+        let net = make_zero_icxv_evaluator(32, 1);
 
         // 1. Same recipe step 1 on 2nd craft must NOT reuse 1st craft's step-1 TT node
         let mut tree = PersistentRlTree::new();
@@ -12200,38 +12086,24 @@ mod tests {
         assert_eq!(explicit_remaining_steps(&init_state, Some(10)), Some(10));
         assert_eq!(explicit_remaining_steps(&init_state, None), None);
 
-        // 5. A-P2-3: RlModelMetadata::compact_summary prints ICXV v1 prefix for ICXV models
+        // 5. A-P2-3: RlModelMetadata::compact_summary prints native ICXV v1 prefix
         let icxv_meta = crate::RlModelMetadata {
-            path: std::path::PathBuf::from("model_v1_fp16.icxv"),
-            file_name: "model_v1_fp16.icxv".to_string(),
-            format_version: 101,
+            path: std::path::PathBuf::from("craft-rl-v1.icxv"),
+            file_name: "craft-rl-v1.icxv".to_string(),
+            format_version: 1,
             feature_dim: 128,
             num_actions: 38,
-            num_value_heads: 38,
-            hidden_dim: 256,
-            num_res_blocks: 4,
-            num_params: 700_000,
-            file_size_bytes: 1_512_728,
+            num_value_heads: 8,
+            hidden_dim: 192,
+            num_res_blocks: 3,
+            num_params: 257_518,
+            file_size_bytes: 522_032,
             modified_unix_ms: None,
         };
         assert!(
             icxv_meta
                 .compact_summary()
-                .starts_with("ICXV v1 (128d/38a/38v)")
-        );
-        let expv_meta = crate::RlModelMetadata {
-            format_version: WEIGHTS_FORMAT_VERSION_V5,
-            feature_dim: 64,
-            num_actions: 35,
-            num_value_heads: 4,
-            hidden_dim: 128,
-            num_res_blocks: 3,
-            ..icxv_meta
-        };
-        assert!(
-            expv_meta
-                .compact_summary()
-                .starts_with("EXPV v5 (64d/35a/4h)")
+                .starts_with("ICXV v1 (128d/38a/8v)")
         );
     }
 

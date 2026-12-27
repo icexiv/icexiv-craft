@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 publish.workspace = true
-description = "EXPV v1..v5 feature encoding, stack-allocated SIMD ResMLP inference, SH-Det/PUCT online solver, and ModelManifest v1 schema"
+description = "ICXV v1 128d/38a feature encoding, SIMD neural inference, SH-Det/PUCT online solver, and ModelManifest v1 schema"
 
 [dependencies]
 craft-sim.workspace = true

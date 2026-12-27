@@ -16,14 +16,17 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use craft_rl::{
-    APP_MAX_ABI, BaseMirrors, CompatibilityStatus, DEFAULT_CN_CDN_BASE as DEFAULT_CN_CDN_BASE_URL,
-    DEFAULT_GITHUB_RELEASE_BASE, MAX_MANIFEST_BYTES, MAX_MODEL_BYTES, MODEL_RELEASE_TAG_PREFIX,
-    ManifestValidationError, ModelArch, ModelBenchmarks, ModelCapabilities, ModelCapability,
-    ModelEntry, ModelManifest, ModelUrls, compare_models_by_released_at_desc, is_safe_token,
-    is_valid_sha256, model_version_from_release_tag, parse_rfc3339_utc,
+    APP_MAX_ABI, BaseMirrors, CANONICAL_FORMAT, CompatibilityStatus,
+    DEFAULT_CN_CDN_BASE as DEFAULT_CN_CDN_BASE_URL, DEFAULT_GITHUB_RELEASE_BASE, ICXV_FORMAT,
+    ICXV_MAX_ABI, MANIFEST_SCHEMA_VERSION, MAX_MANIFEST_BYTES, MAX_MODEL_BYTES,
+    MODEL_RELEASE_TAG_PREFIX, ManifestValidationError, ModelArch, ModelBenchmarks,
+    ModelCapabilities, ModelCapability, ModelEntry, ModelManifest, ModelUrls, ModelVersion,
+    check_icxv_version_abi_gate, compare_models_by_released_at_desc,
+    compare_models_by_version_desc, is_safe_token, is_valid_sha256, model_version_from_release_tag,
+    parse_model_release_tag, parse_model_version, parse_rfc3339_utc,
     release_tag_from_model_version, validate_model_release_tag, validate_model_version,
 };
-use craft_rl::{MlpPolicyValueEvaluator, ResMlpModel, RlModelMetadata};
+use craft_rl::{ICXV_MAGIC, IcxvCheckpoint, IcxvModel, MlpPolicyValueEvaluator, RlModelMetadata};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -77,7 +80,7 @@ pub enum ModelError {
         max_supported: u32,
         required_app_version: String,
     },
-    #[error("EXPV 权重文件解析或校验和失败: {0}")]
+    #[error("ICXV 权重文件解析或校验和失败: {0}")]
     InvalidWeights(String),
     #[error("下载已取消")]
     DownloadCancelled,
@@ -236,27 +239,8 @@ pub fn default_rl_weights_candidates() -> Vec<PathBuf> {
     };
 
     const RELATIVE_SLOTS: &[(&str, &[&str])] = &[
-        ("craft-rl-v1.bin", &["artifacts/v1/craft-rl-v1.bin"]),
-        (
-            "expert_pv_v6_universal.bin",
-            &[
-                "artifacts/legacy/v6/expert_pv_v6_universal.bin",
-                "artifacts/v6/expert_pv_v6_universal.bin",
-            ],
-        ),
-        (
-            "expert_pv_v5_universal.bin",
-            &["artifacts/v5/expert_pv_v5_universal.bin"],
-        ),
-        (
-            "expert_pv_v4_universal.bin",
-            &["artifacts/v4/expert_pv_v4_universal.bin"],
-        ),
-        (
-            "expert_pv_v3_universal.bin",
-            &["artifacts/v3/expert_pv_v3_universal.bin"],
-        ),
-        ("expert_pv_best.bin", &["artifacts/expert_pv_best.bin"]),
+        ("craft-rl-v1.icxv", &["artifacts/v1/craft-rl-v1.icxv"]),
+        ("model_v1_fp16.icxv", &["artifacts/v1/model_v1_fp16.icxv"]),
     ];
 
     for &(managed_name, dev_rels) in RELATIVE_SLOTS {
@@ -583,7 +567,7 @@ impl ModelManager {
         Err(ModelError::Network(errors.join("；")))
     }
 
-    /// Download, verify (`https://`, `size_bytes`, `sha256`, `EXPV` header + FNV-1a), and atomically install a model.
+    /// Download, verify (`https://`, `size_bytes`, `sha256`, `ICXV` 64B header + TLV + 40B dual trailer), and atomically install a model.
     pub fn download_and_install<F>(
         &self,
         entry: &ModelEntry,
@@ -682,8 +666,8 @@ impl ModelManager {
         self.read_manifest_cache_ignore_ttl().map(|c| c.manifest)
     }
 
-    /// Scan `models_dir` for all installed `.bin` checkpoints (both managed `models_dir/<id>/*.bin`
-    /// and top-level `models_dir/*.bin`) so downloaded weights survive restarts without dev trees.
+    /// Scan `models_dir` for all installed `.icxv` checkpoints (both managed `models_dir/<id>/*.icxv`
+    /// and top-level `models_dir/*.icxv`) so downloaded weights survive restarts without dev trees.
     pub fn discover_installed_models(&self) -> Vec<InstalledModel> {
         let mut found = Vec::new();
         let Ok(entries) = fs::read_dir(&self.config.models_dir) else {
@@ -705,7 +689,7 @@ impl ModelManager {
                 files.sort();
                 for file_path in files {
                     if !file_path.is_file()
-                        || file_path.extension().and_then(|e| e.to_str()) != Some("bin")
+                        || file_path.extension().and_then(|e| e.to_str()) != Some("icxv")
                     {
                         continue;
                     }
@@ -719,7 +703,7 @@ impl ModelManager {
                     }
                 }
             } else if path.is_file()
-                && path.extension().and_then(|e| e.to_str()) == Some("bin")
+                && path.extension().and_then(|e| e.to_str()) == Some("icxv")
                 && let Ok(inst) = self.import_local_file(&path)
             {
                 found.push(inst);
@@ -728,7 +712,8 @@ impl ModelManager {
         found
     }
 
-    /// Inspect and import a local `.bin` checkpoint (verifying `EXPV` header, FNV-1a, and `abi_version <= APP_MAX_ABI`).
+    /// Inspect and import a local `.icxv` checkpoint (verifying `ICXV` 64B header, TLV, 40B dual
+    /// checksum trailer, and `abi_version <= ICXV_MAX_ABI`).
     pub fn import_local_file(&self, path: &Path) -> Result<InstalledModel, ModelError> {
         let bytes = fs::read(path).map_err(|e| ModelError::Io(e.to_string()))?;
         if bytes.len() as u64 > MAX_MODEL_BYTES {
@@ -737,24 +722,42 @@ impl ModelManager {
                 actual: bytes.len() as u64,
             });
         }
-        let header_ver = parse_expv_header_version(&bytes)?;
-        if header_ver > APP_MAX_ABI {
+        if bytes.len() < 6 {
+            return Err(ModelError::InvalidWeights(
+                "权重文件过短（不足 6 字节头部）".to_string(),
+            ));
+        }
+        if &bytes[0..4] == b"EXPV" {
+            return Err(ModelError::InvalidWeights(
+                "检测到旧版 EXPV 权重，当前版本仅支持 ICXV v1 模型，请重新下载".to_string(),
+            ));
+        }
+        if bytes[0..4] != ICXV_MAGIC {
+            return Err(ModelError::InvalidWeights(
+                "文件头魔数不是 ICXV".to_string(),
+            ));
+        }
+        let header_abi = u32::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+        if header_abi == 0 || header_abi > ICXV_MAX_ABI {
             return Err(ModelError::IncompatibleAbi {
-                abi_version: header_ver,
-                max_supported: APP_MAX_ABI,
+                abi_version: header_abi,
+                max_supported: ICXV_MAX_ABI,
                 required_app_version: "latest".to_string(),
             });
         }
-        let model = ResMlpModel::from_bytes(&bytes).map_err(ModelError::InvalidWeights)?;
+        let ckpt = IcxvCheckpoint::from_bytes(&bytes)
+            .map_err(|e| ModelError::InvalidWeights(e.to_string()))?;
+        let model = IcxvModel::try_from_checkpoint(ckpt)
+            .map_err(|e| ModelError::InvalidWeights(e.to_string()))?;
         let sha256 = sha256_hex(&bytes);
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("imported_model.bin")
+            .unwrap_or("imported_model.icxv")
             .to_string();
         let meta = build_model_metadata(&model, path, bytes.len() as u64);
-        let abi_version = model.format_version();
-        let capabilities = ModelCapabilities::from_abi_version(abi_version);
+        let abi_version = u32::from(model.header().abi_version);
+        let capabilities = ModelCapabilities::from_icxv_abi_version(abi_version);
         Ok(InstalledModel {
             id: format!("local-{}", &sha256[..12]),
             display_name: format!("本地模型 ({file_name})"),
@@ -782,6 +785,7 @@ impl ModelManager {
             if let Ok(raw) = fs::read(&path)
                 && let Ok(manifest) = serde_json::from_slice::<ModelManifest>(&raw)
                 && manifest.validate().is_ok()
+                && !is_stale_legacy_expv_manifest(&manifest)
             {
                 return Some(manifest);
             }
@@ -789,10 +793,15 @@ impl ModelManager {
         None
     }
 
-    /// Resolve a manifest entry to an already-available local `.bin` file (managed install or local dev artifact).
+    /// Resolve a manifest entry to an already-available verified local `.icxv` file
+    /// (checking exact `size_bytes`, `ICXV` magic, and full-file `sha256` to ensure
+    /// stale or legacy `EXPV` caches never masquerade as valid installed checkpoints).
     pub fn resolve_local_file_for_entry(&self, entry: &ModelEntry) -> Option<PathBuf> {
+        if !entry.compatibility().is_compatible() {
+            return None;
+        }
         let managed = self.installed_path_for(entry);
-        if managed.is_file() {
+        if verify_local_icxv_cache_file(&managed, entry) {
             return Some(managed);
         }
         let dev_match = self
@@ -802,7 +811,7 @@ impl ModelManager {
         dev_match.map(|m| m.path)
     }
 
-    /// Discover local developer checkpoints from configured/env/sibling `icexiv-craft-rl/artifacts` (read-only).
+    /// Discover local developer checkpoints from configured/env/sibling `icexiv-craft` artifacts (read-only).
     pub fn discover_local_dev_models(&self) -> Vec<InstalledModel> {
         let roots = discover_dev_rl_roots(self.config.dev_rl_dir.as_deref());
         if roots.is_empty() {
@@ -811,36 +820,13 @@ impl ModelManager {
         let dev_specs: &[(&str, &str, &[&str])] = &[
             (
                 "dev-craft-rl-v1",
-                "本地开发模型 craft-rl-v1 (EXPV v5)",
-                &["artifacts/v1/craft-rl-v1.bin"],
+                "本地开发模型 craft-rl-v1 (ICXV v1)",
+                &["artifacts/v1/craft-rl-v1.icxv"],
             ),
             (
-                "dev-v6-universal",
-                "本地开发模型 v6 (EXPV v5)",
-                &[
-                    "artifacts/legacy/v6/expert_pv_v6_universal.bin",
-                    "artifacts/v6/expert_pv_v6_universal.bin",
-                ],
-            ),
-            (
-                "dev-v5-universal",
-                "本地开发模型 v5 (EXPV v4)",
-                &["artifacts/v5/expert_pv_v5_universal.bin"],
-            ),
-            (
-                "dev-v4-universal",
-                "本地开发模型 v4 (EXPV v3)",
-                &["artifacts/v4/expert_pv_v4_universal.bin"],
-            ),
-            (
-                "dev-v3-universal",
-                "本地开发模型 v3 (EXPV v2)",
-                &["artifacts/v3/expert_pv_v3_universal.bin"],
-            ),
-            (
-                "dev-v2-best",
-                "本地开发模型 v2 (EXPV v1)",
-                &["artifacts/expert_pv_best.bin"],
+                "dev-model-v1-fp16",
+                "本地开发模型 model_v1_fp16 (ICXV v1)",
+                &["artifacts/v1/model_v1_fp16.icxv"],
             ),
         ];
 
@@ -993,11 +979,22 @@ impl ModelManager {
             });
         }
 
-        let parsed = ResMlpModel::from_bytes(&bytes).map_err(ModelError::InvalidWeights)?;
-        let parsed_ver = parsed.format_version();
+        let ckpt = IcxvCheckpoint::from_bytes(&bytes)
+            .map_err(|e| ModelError::InvalidWeights(e.to_string()))?;
+        let actual_fnv = format!("{:016x}", ckpt.fnv1a_64);
+        if let Some(expected_fnv) = entry.fnv1a_64.as_deref()
+            && !actual_fnv.eq_ignore_ascii_case(expected_fnv)
+        {
+            return Err(ModelError::InvalidWeights(format!(
+                "清单声明 FNV-1a-64 ({expected_fnv}) 与权重尾部校验和 ({actual_fnv}) 不一致"
+            )));
+        }
+        let parsed = IcxvModel::try_from_checkpoint(ckpt)
+            .map_err(|e| ModelError::InvalidWeights(e.to_string()))?;
+        let parsed_ver = u32::from(parsed.header().abi_version);
         if parsed_ver != entry.abi_version {
             return Err(ModelError::InvalidWeights(format!(
-                "清单声明 ABI v{} 与权重头 EXPV v{} 不一致",
+                "清单声明 ABI v{} 与权重头 ICXV v{} 不一致",
                 entry.abi_version, parsed_ver
             )));
         }
@@ -1041,6 +1038,9 @@ impl ModelManager {
         let raw = fs::read(path).ok()?;
         let cached: CachedManifest = serde_json::from_slice(&raw).ok()?;
         cached.manifest.validate().ok()?;
+        if is_stale_legacy_expv_manifest(&cached.manifest) {
+            return None;
+        }
         Some(cached)
     }
 
@@ -1103,10 +1103,10 @@ impl ActiveModelStore {
         &self,
         installed: &InstalledModel,
     ) -> Result<Arc<LoadedModel>, ModelError> {
-        if installed.abi_version > APP_MAX_ABI {
+        if installed.abi_version > ICXV_MAX_ABI {
             return Err(ModelError::IncompatibleAbi {
                 abi_version: installed.abi_version,
-                max_supported: APP_MAX_ABI,
+                max_supported: ICXV_MAX_ABI,
                 required_app_version: "latest".to_string(),
             });
         }
@@ -1133,7 +1133,7 @@ impl ActiveModelStore {
     }
 }
 
-fn build_model_metadata(model: &ResMlpModel, path: &Path, file_size_bytes: u64) -> RlModelMetadata {
+fn build_model_metadata(model: &IcxvModel, path: &Path, file_size_bytes: u64) -> RlModelMetadata {
     let modified_unix_ms = fs::metadata(path)
         .ok()
         .and_then(|m| m.modified().ok())
@@ -1142,30 +1142,42 @@ fn build_model_metadata(model: &ResMlpModel, path: &Path, file_size_bytes: u64) 
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("model.bin")
+        .unwrap_or("model.icxv")
         .to_string();
+    let h = model.header();
     RlModelMetadata {
         path: path.to_path_buf(),
         file_name,
-        format_version: model.format_version(),
-        feature_dim: model.feature_dim(),
-        num_actions: model.num_actions(),
-        num_value_heads: model.num_value_heads(),
-        hidden_dim: model.hidden_dim(),
-        num_res_blocks: model.num_res_blocks(),
+        format_version: u32::from(h.abi_version),
+        feature_dim: usize::from(h.feature_dim),
+        num_actions: usize::from(h.num_actions),
+        num_value_heads: usize::from(h.num_value_logits),
+        hidden_dim: usize::from(h.hidden_dim),
+        num_res_blocks: usize::from(h.num_blocks),
         num_params: model.num_params(),
         file_size_bytes,
         modified_unix_ms,
     }
 }
 
-fn parse_expv_header_version(bytes: &[u8]) -> Result<u32, ModelError> {
-    if bytes.len() < 8 || &bytes[0..4] != b"EXPV" {
-        return Err(ModelError::InvalidWeights(
-            "文件头魔数不是 EXPV".to_string(),
-        ));
+fn is_stale_legacy_expv_manifest(manifest: &ModelManifest) -> bool {
+    manifest.models.iter().all(|m| m.format == "expv")
+}
+
+fn verify_local_icxv_cache_file(path: &Path, entry: &ModelEntry) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != entry.size_bytes {
+        return false;
     }
-    Ok(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]))
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    if bytes.len() < 4 || bytes[..4] != ICXV_MAGIC {
+        return false;
+    }
+    sha256_hex(&bytes).eq_ignore_ascii_case(&entry.sha256)
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

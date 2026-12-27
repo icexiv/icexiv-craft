@@ -2,20 +2,25 @@
 
 use std::path::Path;
 
-use craft_rl::{ResMlpModel, WEIGHTS_FORMAT_VERSION_V5};
+use craft_rl::{
+    BackboneId, BlockParams, HeadKind, HeadSpec, HeadSpecEntry, HeadTransform, ICXV_ABI_VERSION_V1,
+    ICXV_DEFAULT_FEATURE_MASK_HI, ICXV_DEFAULT_FEATURE_MASK_LO, ICXV_FEATURE_DIM_V1,
+    ICXV_FLAG_HAS_HEAD_ACT, ICXV_HEADER_SIZE, IcxvCheckpoint, IcxvHeader, IcxvWeights,
+    LayerNormParams, LinearParams, RL_NUM_ACTIONS, WeightDtype, canonical_action_table_v1,
+    canonical_feature_schema_v1,
+};
 use icexiv_craft_rl::manifest::{
     MANIFEST_SCHEMA_VERSION, generate_manifest, load_registry, serialize_manifest,
     validate_capabilities_against_binary, verify_manifest_file, verify_manifest_file_with_options,
     verify_manifest_struct,
 };
-use icexiv_craft_rl::nn::{ExpvMetadata, ResMlp};
 
 const CANONICAL_EXPECTED: &[(&str, &str, u32, u64, &str)] = &[(
     "craft-rl-v1",
-    "craft-rl-v1.bin",
-    5,
-    982_184,
-    "c9c7585772ba8d5e7ce2a031f04cba3f3f15683568f04afdd3ea356c2821e36b",
+    "craft-rl-v1.icxv",
+    1,
+    522_032,
+    "89c2706bff044cdb38f8a70aff5123ea63cb18fae8145d5271f05e482261bf3a",
 )];
 
 fn workspace_root() -> &'static Path {
@@ -23,6 +28,132 @@ fn workspace_root() -> &'static Path {
         .parent()
         .and_then(Path::parent)
         .expect("apps/icexiv-craft-rl must be nested two levels below workspace root")
+}
+
+fn make_synthetic_icxv_checkpoint(hidden: usize, num_blocks: usize) -> IcxvCheckpoint {
+    let f_dim = ICXV_FEATURE_DIM_V1;
+    let num_actions = RL_NUM_ACTIONS;
+    let head_spec = HeadSpec {
+        entries: vec![
+            HeadSpecEntry {
+                head_kind: HeadKind::URaw,
+                offset: 0,
+                dim: 1,
+                transform: HeadTransform::Sigmoid,
+                flags: 1,
+                range_min: 0.0,
+                range_max: 1.0,
+            },
+            HeadSpecEntry {
+                head_kind: HeadKind::ESteps,
+                offset: 1,
+                dim: 1,
+                transform: HeadTransform::Sigmoid,
+                flags: 1,
+                range_min: 0.0,
+                range_max: 80.0,
+            },
+            HeadSpecEntry {
+                head_kind: HeadKind::PComp,
+                offset: 2,
+                dim: 1,
+                transform: HeadTransform::Sigmoid,
+                flags: 1,
+                range_min: 0.0,
+                range_max: 1.0,
+            },
+            HeadSpecEntry {
+                head_kind: HeadKind::PFull,
+                offset: 3,
+                dim: 1,
+                transform: HeadTransform::Sigmoid,
+                flags: 1,
+                range_min: 0.0,
+                range_max: 1.0,
+            },
+            HeadSpecEntry {
+                head_kind: HeadKind::EQualityRatio,
+                offset: 4,
+                dim: 1,
+                transform: HeadTransform::Sigmoid,
+                flags: 1,
+                range_min: 0.0,
+                range_max: 1.0,
+            },
+            HeadSpecEntry {
+                head_kind: HeadKind::PTier1,
+                offset: 5,
+                dim: 1,
+                transform: HeadTransform::Sigmoid,
+                flags: 1,
+                range_min: 0.0,
+                range_max: 1.0,
+            },
+            HeadSpecEntry {
+                head_kind: HeadKind::PTier2,
+                offset: 6,
+                dim: 1,
+                transform: HeadTransform::Sigmoid,
+                flags: 1,
+                range_min: 0.0,
+                range_max: 1.0,
+            },
+            HeadSpecEntry {
+                head_kind: HeadKind::PTier3,
+                offset: 7,
+                dim: 1,
+                transform: HeadTransform::Sigmoid,
+                flags: 1,
+                range_min: 0.0,
+                range_max: 1.0,
+            },
+        ],
+    };
+    let ckpt = IcxvCheckpoint {
+        header: IcxvHeader {
+            abi_version: ICXV_ABI_VERSION_V1,
+            header_size: ICXV_HEADER_SIZE as u16,
+            tlv_count: 3,
+            flags: ICXV_FLAG_HAS_HEAD_ACT,
+            weight_dtype: WeightDtype::Fp16,
+            backbone_id: BackboneId::PreLnSilu,
+            reserved0: 0,
+            feature_dim: f_dim as u16,
+            hidden_dim: hidden as u16,
+            ff_dim: hidden as u16,
+            num_blocks: num_blocks as u16,
+            num_actions: num_actions as u16,
+            num_value_logits: 8,
+            reserved1: 0,
+            feature_mask_lo: ICXV_DEFAULT_FEATURE_MASK_LO,
+            feature_mask_hi: ICXV_DEFAULT_FEATURE_MASK_HI,
+            tensor_offset: 0,
+            tensor_bytes: 0,
+        },
+        action_table: canonical_action_table_v1(),
+        feature_schema: canonical_feature_schema_v1(),
+        head_spec,
+        film_spec: None,
+        metadata_json: None,
+        weights: IcxvWeights {
+            stem: LinearParams::zeros(hidden, f_dim),
+            film: None,
+            blocks: (0..num_blocks)
+                .map(|_| BlockParams::PreLnSilu {
+                    ln: LayerNormParams::identity(hidden),
+                    fc1: LinearParams::zeros(hidden, hidden),
+                    fc2: LinearParams::zeros(hidden, hidden),
+                })
+                .collect(),
+            head_ln: LayerNormParams::identity(hidden),
+            policy: LinearParams::zeros(num_actions, hidden),
+            value: LinearParams::zeros(8, hidden),
+        },
+        fnv1a_64: 0,
+        sha256: [0u8; 32],
+    };
+    let bytes = ckpt.to_bytes().expect("serialize synthetic ICXV");
+    IcxvCheckpoint::from_bytes(&bytes).expect("reparse synthetic ICXV")
 }
 
 #[test]
@@ -71,10 +202,14 @@ fn test_committed_manifest_matches_registry_and_contract() {
         assert_eq!(m.abi_version, *expected_abi);
         assert_eq!(m.size_bytes, *expected_size);
         assert_eq!(m.sha256, *expected_sha);
-        assert_eq!(m.format, "expv");
+        assert_eq!(m.fnv1a_64.as_deref(), Some("0521ad1744f066ce"));
+        assert_eq!(m.format, "icxv");
+        assert_eq!(m.arch.feature_dim, 128);
         assert_eq!(m.arch.hidden_dim, 192);
         assert_eq!(m.arch.num_res_blocks, 3);
-        assert_eq!(m.arch.param_count, 245_415);
+        assert_eq!(m.arch.action_dim, 38);
+        assert_eq!(m.arch.value_heads, 8);
+        assert_eq!(m.arch.param_count, 257_518);
         assert_eq!(
             m.urls.cn_cdn.as_deref(),
             Some(
@@ -110,80 +245,30 @@ fn test_committed_manifest_matches_registry_and_contract() {
 }
 
 #[test]
-fn test_capability_validation_rejects_abi_mismatches() {
-    let make_meta = |abi: u32, f: usize, a: usize, vh: usize| ExpvMetadata {
-        abi_version: abi,
-        feature_dim: f,
-        hidden_dim: 128,
-        num_res_blocks: 3,
-        num_actions: a,
-        num_value_heads: vh,
-        param_count: 100_000,
-        size_bytes: 400_000,
-        fnv1a_64: 0x1234_5678_9abc_def0,
-    };
+fn test_capability_validation_rejects_invalid_and_missing_base() {
+    let ckpt = make_synthetic_icxv_checkpoint(16, 1);
 
-    let v1_meta = make_meta(1, 56, 34, 3);
-    let v2_meta = make_meta(2, 60, 34, 3);
-    let v3_meta = make_meta(3, 62, 34, 3);
-    let v4_meta = make_meta(4, 63, 35, 3);
-
-    let err = validate_capabilities_against_binary(
-        "test-abi1",
-        &["expert_puct".into(), "unified_utility".into()],
-        &v1_meta,
-    )
-    .unwrap_err();
-    assert!(err.contains("unified_utility"), "unexpected error: {err}");
-
-    let err = validate_capabilities_against_binary(
-        "test-abi2",
-        &[
-            "expert_puct".into(),
-            "unified_utility".into(),
-            "splendorous_175".into(),
-        ],
-        &v2_meta,
-    )
-    .unwrap_err();
-    assert!(err.contains("splendorous_175"), "unexpected error: {err}");
-
-    let err = validate_capabilities_against_binary(
-        "test-abi3",
-        &[
-            "expert_puct".into(),
-            "unified_utility".into(),
-            "splendorous_175".into(),
-            "cosmic_steady_hand".into(),
-        ],
-        &v3_meta,
-    )
-    .unwrap_err();
     assert!(
-        err.contains("cosmic_steady_hand"),
-        "unexpected error: {err}"
-    );
-
-    for v5_cap in ["step_penalty_slider", "expected_steps", "auto_speed_mode"] {
-        let err = validate_capabilities_against_binary(
-            "test-abi4",
+        validate_capabilities_against_binary(
+            "test-valid",
             &[
                 "expert_puct".into(),
                 "unified_utility".into(),
                 "splendorous_175".into(),
                 "cosmic_steady_hand".into(),
-                v5_cap.into(),
+                "step_penalty_slider".into(),
+                "expected_steps".into(),
+                "auto_speed_mode".into(),
             ],
-            &v4_meta,
+            &ckpt,
         )
-        .unwrap_err();
-        assert!(err.contains(v5_cap), "unexpected error for {v5_cap}: {err}");
-    }
+        .is_ok()
+    );
 
     let err = validate_capabilities_against_binary(
         "test-dup",
         &["expert_puct".into(), "expert_puct".into()],
-        &v1_meta,
+        &ckpt,
     )
     .unwrap_err();
     assert!(err.contains("duplicate"), "unexpected error: {err}");
@@ -191,7 +276,7 @@ fn test_capability_validation_rejects_abi_mismatches() {
     let err = validate_capabilities_against_binary(
         "test-unknown",
         &["expert_puct".into(), "nonexistent_cap".into()],
-        &v1_meta,
+        &ckpt,
     )
     .unwrap_err();
     assert!(
@@ -200,26 +285,27 @@ fn test_capability_validation_rejects_abi_mismatches() {
     );
 
     let err =
-        validate_capabilities_against_binary("test-no-base", &["unified_utility".into()], &v2_meta)
+        validate_capabilities_against_binary("test-no-base", &["unified_utility".into()], &ckpt)
             .unwrap_err();
     assert!(err.contains("expert_puct"), "unexpected error: {err}");
 }
 
 #[test]
-fn test_verify_manifest_rejects_tampered_fields_and_corrupted_binary() {
+fn test_verify_manifest_rejects_tampered_fields_version_mismatch_and_corrupted_binary() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
     std::fs::create_dir_all(root.join("artifacts/v1")).expect("mkdir");
     std::fs::create_dir_all(root.join("models")).expect("mkdir");
 
-    let synth_bytes = ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 16, 1).to_bytes();
-    let bin_path = root.join("artifacts/v1/craft-rl-v1.bin");
-    std::fs::write(&bin_path, &synth_bytes).expect("write synth expv");
+    let ckpt = make_synthetic_icxv_checkpoint(16, 1);
+    let synth_bytes = ckpt.to_bytes().expect("serialize synth icxv");
+    let bin_path = root.join("artifacts/v1/craft-rl-v1.icxv");
+    std::fs::write(&bin_path, &synth_bytes).expect("write synth icxv");
 
     let reg_toml = r#"
 schema_version = 1
 release_tag = "model-v1"
-generated_at = "2026-12-26T00:00:00Z"
+generated_at = "2026-12-28T00:00:00Z"
 
 [base_mirrors]
 cn_cdn = "https://cdn.icexiv.top/releases/icexiv-craft"
@@ -230,9 +316,9 @@ id = "craft-rl-v1"
 version = "v1"
 display_name = "Synthetic Craft RL v1"
 summary = "Unit test checkpoint"
-released_at = "2026-12-26T00:00:00Z"
-source_path = "artifacts/v1/craft-rl-v1.bin"
-published_filename = "craft-rl-v1.bin"
+released_at = "2026-12-28T00:00:00Z"
+source_path = "artifacts/v1/craft-rl-v1.icxv"
+published_filename = "craft-rl-v1.icxv"
 capabilities = [
   "expert_puct",
   "unified_utility",
@@ -242,7 +328,7 @@ capabilities = [
   "expected_steps",
   "auto_speed_mode",
 ]
-min_app_version = "0.1.0"
+min_app_version = "0.2.0"
 deprecated = false
 default = true
 
@@ -257,6 +343,13 @@ suite = "unit-test"
     let man_path = root.join("models/manifest.json");
     std::fs::write(&man_path, serialize_manifest(&baseline).unwrap()).expect("write manifest");
     verify_manifest_file(&man_path, &registry, root, None).expect("baseline passes");
+
+    // Date-suffixed hotfix version `v1-1230` with exact tag `model-v1-1230` passes cleanly
+    let mut reg_date = registry.clone();
+    reg_date.release_tag = "model-v1-1230".to_string();
+    reg_date.models[0].version = "v1-1230".to_string();
+    let date_manifest = generate_manifest(&reg_date, root, None).expect("generate v1-1230");
+    verify_manifest_struct(&date_manifest, &reg_date, root, None).expect("v1-1230 passes");
 
     // Tampered sha256
     let mut bad_sha = baseline.clone();
@@ -273,12 +366,12 @@ suite = "unit-test"
         "unexpected error: {err}"
     );
 
-    // Tampered abi_version
+    // Major version != abi_version must be rejected
     let mut bad_abi = baseline.clone();
-    bad_abi.models[0].abi_version = 4;
+    bad_abi.models[0].abi_version = 2;
     let err = verify_manifest_struct(&bad_abi, &registry, root, None).unwrap_err();
     assert!(
-        err.contains("abi_version mismatch"),
+        err.contains("does not match abi_version"),
         "unexpected error: {err}"
     );
 
@@ -291,16 +384,16 @@ suite = "unit-test"
     // Asymmetric 1:1 path must be rejected
     let mut bad_sym = baseline.clone();
     bad_sym.models[0].urls.cn_cdn =
-        Some("https://cdn.icexiv.top/releases/icexiv-craft/model-v9/craft-rl-v1.bin".to_string());
+        Some("https://cdn.icexiv.top/releases/icexiv-craft/model-v9/craft-rl-v1.icxv".to_string());
     let err = verify_manifest_struct(&bad_sym, &registry, root, None).unwrap_err();
     assert!(err.contains("1:1"), "unexpected error: {err}");
 
     // Missing model- prefix on release tag must be rejected
     let mut bad_tag = baseline.clone();
     bad_tag.models[0].urls.cn_cdn =
-        Some("https://cdn.icexiv.top/releases/icexiv-craft/v1/craft-rl-v1.bin".to_string());
+        Some("https://cdn.icexiv.top/releases/icexiv-craft/v1/craft-rl-v1.icxv".to_string());
     bad_tag.models[0].urls.github_release = Some(
-        "https://github.com/icexiv/icexiv-craft/releases/download/v1/craft-rl-v1.bin".to_string(),
+        "https://github.com/icexiv/icexiv-craft/releases/download/v1/craft-rl-v1.icxv".to_string(),
     );
     let err = verify_manifest_struct(&bad_tag, &registry, root, None).unwrap_err();
     assert!(
@@ -308,23 +401,23 @@ suite = "unit-test"
         "unexpected error: {err}"
     );
 
-    // Tag base conflicting with manifest version must be rejected
-    let mut bad_conflict = baseline.clone();
-    bad_conflict.models[0].urls.cn_cdn =
-        Some("https://cdn.icexiv.top/releases/icexiv-craft/model-v2/craft-rl-v1.bin".to_string());
-    bad_conflict.models[0].urls.github_release = Some(
-        "https://github.com/icexiv/icexiv-craft/releases/download/model-v2/craft-rl-v1.bin"
+    // Tag not strictly equal to model-{version} (e.g. model-v1-1230 for version v1) must be rejected
+    let mut bad_date_tag = baseline.clone();
+    bad_date_tag.models[0].urls.cn_cdn = Some(
+        "https://cdn.icexiv.top/releases/icexiv-craft/model-v1-1230/craft-rl-v1.icxv".to_string(),
+    );
+    bad_date_tag.models[0].urls.github_release = Some(
+        "https://github.com/icexiv/icexiv-craft/releases/download/model-v1-1230/craft-rl-v1.icxv"
             .to_string(),
     );
-    let err = verify_manifest_struct(&bad_conflict, &registry, root, None).unwrap_err();
+    let err = verify_manifest_struct(&bad_date_tag, &registry, root, None).unwrap_err();
     assert!(
         err.contains("conflicts with manifest version"),
         "unexpected error: {err}"
     );
 
-    // Corrupted EXPV binary checksum
+    // Corrupted ICXV binary checksum
     let mut corrupted = synth_bytes.clone();
     corrupted[128] ^= 0x55;
-    let err = ResMlp::inspect_bytes(&corrupted).unwrap_err();
-    assert!(err.contains("checksum mismatch"), "unexpected error: {err}");
+    assert!(IcxvCheckpoint::from_bytes(&corrupted).is_err());
 }

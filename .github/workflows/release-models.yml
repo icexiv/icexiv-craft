@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: RL model release tag (e.g. model-v1, model-v1.1, model-v1-1226, model-v2)
+        description: RL model release tag (e.g. model-v1, model-v1-1230, model-v1.1, model-v1.1-0115, model-v2)
         type: string
         required: true
 
@@ -37,13 +37,26 @@ jobs:
             tag="$INPUT_TAG"
           fi
           if [[ ! "$tag" =~ ^model-v[1-9][0-9]*(\.[1-9][0-9]*)?(-(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01]))?$ ]]; then
-            echo "error: RL model release tag must match model-v<major>[.<minor>][-MMDD] (e.g. model-v1, model-v1.1, model-v1-1226), got '$tag'" >&2
+            echo "error: RL model release tag must match model-v<X>[.<Y>][-MMDD] (e.g. model-v1, model-v1-1230, model-v1.1, model-v2), got '$tag'" >&2
             exit 1
+          fi
+          if [[ "$tag" =~ -([0-9]{2})([0-9]{2})$ ]]; then
+            mm="${BASH_REMATCH[1]}"
+            dd="${BASH_REMATCH[2]}"
+            case "$mm" in
+              02) max_d=29 ;;
+              04|06|09|11) max_d=30 ;;
+              *) max_d=31 ;;
+            esac
+            if (( 10#$dd > max_d )); then
+              echo "error: RL model release tag has invalid calendar date ${mm}${dd}: '$tag'" >&2
+              exit 1
+            fi
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   verify:
-    name: Verify EXPV weights, tests, and stage dist
+    name: Verify ICXV weights, tests, and stage dist
     needs: plan
     runs-on: ubuntu-latest
     env:
@@ -69,15 +82,15 @@ jobs:
           mkdir -p staged-weights
           if gh release download "$RELEASE_TAG" \
             --repo "${GITHUB_REPOSITORY}" \
-            --pattern 'craft-rl-*.bin' \
+            --pattern 'craft-rl-*.icxv' \
             --dir staged-weights \
             --clobber; then
             ls -lh staged-weights
           else
-            echo "error: no pre-uploaded craft-rl-*.bin assets found on release $RELEASE_TAG (upload .bin checkpoints to the draft release for $RELEASE_TAG before triggering)" >&2
+            echo "error: no pre-uploaded craft-rl-*.icxv assets found on release $RELEASE_TAG (upload .icxv checkpoints to the draft release for $RELEASE_TAG before triggering)" >&2
             exit 1
           fi
-      - name: Verify models/manifest.json with Rust EXPV validator
+      - name: Verify models/manifest.json with Rust ICXV validator
         run: |
           cargo run --locked -p icexiv-craft-rl --bin model_manifest -- \
             --verify models/manifest.json \
@@ -95,7 +108,7 @@ jobs:
         with:
           name: model-release-dist
           path: |
-            dist/craft-rl-*.bin
+            dist/craft-rl-*.icxv
             dist/manifest.json
           if-no-files-found: error
           retention-days: 7
@@ -125,12 +138,12 @@ jobs:
           make_latest: false
           generate_release_notes: true
           files: |
-            dist/craft-rl-*.bin
+            dist/craft-rl-*.icxv
             dist/manifest.json
           fail_on_unmatched_files: true
           body: |
-            `icexiv-craft` canonical EXPV checkpoints and `manifest.json` (schema v1) for tag `${{ needs.plan.outputs.tag }}`.
-            Verify integrity with SHA-256 and trailing EXPV FNV-1a 64 checksums before loading.
+            `icexiv-craft` canonical ICXV checkpoints and `manifest.json` (schema v1) for tag `${{ needs.plan.outputs.tag }}`.
+            Verify integrity with SHA-256 and trailing ICXV FNV-1a-64 + SHA-256 checksums before loading.
             Commit: ${{ github.sha }}
 
   mirror:

@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 publish.workspace = true
-description = "RL model manifest v1 discovery, dual-mirror download, SHA-256/EXPV verification, and ABI gating"
+description = "RL model manifest v1 discovery, dual-mirror download, SHA-256/ICXV verification, and ABI gating"
 
 [dependencies]
 craft-rl.workspace = true

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Model release registry loading, `manifest.json` generation, and strict disk/EXPV verification.
+//! Model release registry loading, `manifest.json` generation, and strict disk/ICXV verification.
 //!
 //! Pure `ModelManifest` schema types, version/tag validation, and UTC timestamp sorting are
 //! re-exported directly from [`craft_rl::manifest`].
@@ -9,19 +9,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use craft_rl::{IcxvCheckpoint, IcxvModel};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::nn::{ExpvMetadata, ResMlp};
-
 pub use craft_rl::manifest::{
-    APP_MAX_ABI as MAX_SUPPORTED_ABI, BaseMirrors, CANONICAL_FORMAT, CompatibilityStatus,
-    DEFAULT_CN_CDN_BASE, DEFAULT_GITHUB_RELEASE_BASE, MANIFEST_SCHEMA_VERSION, MAX_MANIFEST_BYTES,
-    MAX_MODEL_BYTES, MODEL_RELEASE_TAG_PREFIX, ManifestValidationError, ModelArch, ModelBenchmarks,
-    ModelCapabilities, ModelCapability, ModelEntry as ManifestModel, ModelEntry, ModelManifest,
-    ModelUrls, compare_models_by_released_at_desc, is_safe_token, is_valid_sha256,
-    model_version_from_release_tag, parse_rfc3339_utc, release_tag_from_model_version,
-    validate_model_release_tag, validate_model_version,
+    BaseMirrors, CANONICAL_FORMAT, CompatibilityStatus, DEFAULT_CN_CDN_BASE,
+    DEFAULT_GITHUB_RELEASE_BASE, ICXV_FORMAT, ICXV_MAX_ABI as MAX_SUPPORTED_ABI,
+    MANIFEST_SCHEMA_VERSION, MAX_MANIFEST_BYTES, MAX_MODEL_BYTES, MODEL_RELEASE_TAG_PREFIX,
+    ManifestValidationError, ModelArch, ModelBenchmarks, ModelCapabilities, ModelCapability,
+    ModelEntry as ManifestModel, ModelEntry, ModelManifest, ModelUrls, ModelVersion,
+    check_icxv_version_abi_gate, compare_models_by_released_at_desc,
+    compare_models_by_version_desc, is_safe_token, is_valid_sha256, model_version_from_release_tag,
+    parse_model_release_tag, parse_model_version, parse_rfc3339_utc,
+    release_tag_from_model_version, validate_model_release_tag, validate_model_version,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -93,13 +94,13 @@ fn require_mirror_urls(mirrors: &BaseMirrors) -> Result<(&str, &str), String> {
 
 fn validate_filename(filename: &str) -> Result<(), String> {
     if filename.is_empty()
-        || !filename.ends_with(".bin")
+        || !filename.ends_with(".icxv")
         || filename.contains('/')
         || filename.contains('\\')
         || filename.contains("..")
     {
         return Err(format!(
-            "invalid published filename {filename:?}: must be a flat *.bin basename"
+            "invalid published filename {filename:?}: must be a flat *.icxv basename"
         ));
     }
     Ok(())
@@ -121,21 +122,24 @@ pub fn build_model_urls(
     })
 }
 
-/// Strictly validate declared capabilities against parsed `EXPV` binary header dimensions and ABI.
+/// Strictly validate declared capabilities against parsed `ICXV` binary header dimensions and ABI.
 pub fn validate_capabilities_against_binary(
     model_id: &str,
     capabilities: &[String],
-    meta: &ExpvMetadata,
+    ckpt: &IcxvCheckpoint,
 ) -> Result<(), String> {
     if capabilities.is_empty() {
         return Err(format!(
             "model {model_id:?}: capabilities list must not be empty"
         ));
     }
-    if meta.abi_version == 0 || meta.abi_version > MAX_SUPPORTED_ABI {
+    let abi_version = u32::from(ckpt.header.abi_version);
+    let feature_dim = usize::from(ckpt.header.feature_dim);
+    let num_actions = usize::from(ckpt.header.num_actions);
+    let num_value_logits = usize::from(ckpt.header.num_value_logits);
+    if abi_version == 0 || abi_version > MAX_SUPPORTED_ABI {
         return Err(format!(
-            "model {model_id:?}: unsupported EXPV abi_version {} (supported 1..={MAX_SUPPORTED_ABI})",
-            meta.abi_version
+            "model {model_id:?}: unsupported ICXV abi_version {abi_version} (supported 1..={MAX_SUPPORTED_ABI})"
         ));
     }
 
@@ -145,47 +149,18 @@ pub fn validate_capabilities_against_binary(
             return Err(format!("model {model_id:?}: duplicate capability {cap:?}"));
         }
         match cap.as_str() {
-            "expert_puct" => {
-                if meta.abi_version < 1
-                    || meta.feature_dim < 56
-                    || meta.num_actions < 34
-                    || meta.num_value_heads < 3
+            "expert_puct"
+            | "unified_utility"
+            | "splendorous_175"
+            | "cosmic_steady_hand"
+            | "step_penalty_slider"
+            | "expected_steps"
+            | "auto_speed_mode"
+            | "full_38_actions" => {
+                if abi_version < 1 || feature_dim < 128 || num_actions < 38 || num_value_logits < 8
                 {
                     return Err(format!(
-                        "model {model_id:?}: capability 'expert_puct' incompatible with binary (abi={}, f={}, a={}, vh={})",
-                        meta.abi_version, meta.feature_dim, meta.num_actions, meta.num_value_heads
-                    ));
-                }
-            }
-            "unified_utility" => {
-                if meta.abi_version < 2 || meta.feature_dim < 60 {
-                    return Err(format!(
-                        "model {model_id:?}: capability 'unified_utility' requires EXPV abi_version >= 2 and feature_dim >= 60, but binary has abi_version={} feature_dim={}",
-                        meta.abi_version, meta.feature_dim
-                    ));
-                }
-            }
-            "splendorous_175" => {
-                if meta.abi_version < 3 || meta.feature_dim < 62 {
-                    return Err(format!(
-                        "model {model_id:?}: capability 'splendorous_175' requires EXPV abi_version >= 3 and feature_dim >= 62, but binary has abi_version={} feature_dim={}",
-                        meta.abi_version, meta.feature_dim
-                    ));
-                }
-            }
-            "cosmic_steady_hand" => {
-                if meta.abi_version < 4 || meta.feature_dim < 63 || meta.num_actions < 35 {
-                    return Err(format!(
-                        "model {model_id:?}: capability 'cosmic_steady_hand' requires EXPV abi_version >= 4, feature_dim >= 63, action_dim >= 35, but binary has abi_version={} feature_dim={} action_dim={}",
-                        meta.abi_version, meta.feature_dim, meta.num_actions
-                    ));
-                }
-            }
-            "step_penalty_slider" | "expected_steps" | "auto_speed_mode" => {
-                if meta.abi_version < 5 || meta.feature_dim < 64 || meta.num_value_heads < 4 {
-                    return Err(format!(
-                        "model {model_id:?}: capability '{cap}' requires EXPV abi_version >= 5, feature_dim >= 64, value_heads >= 4, but binary has abi_version={} feature_dim={} value_heads={}",
-                        meta.abi_version, meta.feature_dim, meta.num_value_heads
+                        "model {model_id:?}: capability '{cap}' requires ICXV abi_version >= 1, feature_dim >= 128, action_dim >= 38, value_logits >= 8, but binary has abi_version={abi_version} feature_dim={feature_dim} action_dim={num_actions} value_logits={num_value_logits}"
                     ));
                 }
             }
@@ -269,14 +244,31 @@ pub fn generate_manifest(
                 bin_path.display()
             )
         })?;
-        let meta = ResMlp::inspect_bytes(&bytes).map_err(|e| {
+        let ckpt = IcxvCheckpoint::from_bytes(&bytes).map_err(|e| {
             format!(
-                "EXPV validation failed for {:?} ({}): {e}",
+                "ICXV validation failed for {:?} ({}): {e}",
                 entry.id,
                 bin_path.display()
             )
         })?;
-        validate_capabilities_against_binary(&entry.id, &entry.capabilities, &meta)?;
+        let model = IcxvModel::try_from_checkpoint(ckpt.clone()).map_err(|e| {
+            format!(
+                "ICXV runtime validation failed for {:?} ({}): {e}",
+                entry.id,
+                bin_path.display()
+            )
+        })?;
+        let abi_version = u32::from(ckpt.header.abi_version);
+        check_icxv_version_abi_gate(&entry.version, abi_version, MAX_SUPPORTED_ABI)
+            .map_err(|e| format!("model {:?}: {e}", entry.id))?;
+        let expected_tag = release_tag_from_model_version(&entry.version)?;
+        if release_tag != expected_tag {
+            return Err(format!(
+                "model {:?}: release_tag {:?} must strictly equal {:?} for version {:?}",
+                entry.id, release_tag, expected_tag, entry.version
+            ));
+        }
+        validate_capabilities_against_binary(&entry.id, &entry.capabilities, &ckpt)?;
 
         let sha256 = sha256_hex(&bytes);
         let urls = build_model_urls(
@@ -297,13 +289,13 @@ pub fn generate_manifest(
             display_name: entry.display_name.clone(),
             summary: entry.summary.clone(),
             released_at: entry.released_at.clone(),
-            abi_version: meta.abi_version,
-            format: CANONICAL_FORMAT.to_string(),
-            arch: ModelArch::from(&meta),
+            abi_version,
+            format: ICXV_FORMAT.to_string(),
+            arch: ModelArch::from_icxv(&ckpt, model.num_params()),
             capabilities,
             sha256,
-            fnv1a_64: Some(format_fnv1a_64(meta.fnv1a_64)),
-            size_bytes: meta.size_bytes,
+            fnv1a_64: Some(format_fnv1a_64(ckpt.fnv1a_64)),
+            size_bytes: bytes.len() as u64,
             filename: entry.published_filename.clone(),
             urls,
             benchmarks: entry.benchmarks.clone(),
@@ -373,8 +365,8 @@ pub fn write_manifest(manifest: &ModelManifest, output_path: &Path) -> Result<()
 }
 
 /// Strictly verify an existing `manifest.json` against the schema, registry metadata,
-/// and the actual `.bin` checkpoints on disk (EXPV header, FNV-1a 64, SHA-256, exact size,
-/// capability/ABI rules, and mirror URLs).
+/// and the actual `.icxv` checkpoints on disk (ICXV 64B header, TLV, 40B dual trailer FNV-1a-64 + SHA-256,
+/// full-file SHA-256, exact size, capability/ABI rules, and 1:1 mirror URLs).
 pub fn verify_manifest_file(
     manifest_path: &Path,
     registry: &RegistryConfig,
@@ -497,13 +489,19 @@ pub fn verify_manifest_struct_with_options(
             return Err(format!("registry model {:?} missing from manifest", reg.id));
         };
 
-        if entry.format != CANONICAL_FORMAT {
+        if entry.format != ICXV_FORMAT {
             return Err(format!(
                 "model {:?}: unexpected format {:?}, expected {:?}",
-                entry.id, entry.format, CANONICAL_FORMAT
+                entry.id, entry.format, ICXV_FORMAT
             ));
         }
-        validate_model_version(&entry.version)?;
+        let parsed_version = parse_model_version(&entry.version)?;
+        if parsed_version.major != entry.abi_version {
+            return Err(format!(
+                "model {:?}: version major v{} does not match abi_version {}",
+                entry.id, parsed_version.major, entry.abi_version
+            ));
+        }
         if entry.version != reg.version {
             return Err(format!(
                 "model {:?}: version mismatch (manifest {:?} vs registry {:?})",
@@ -565,9 +563,16 @@ pub fn verify_manifest_struct_with_options(
                     bin_path.display()
                 )
             })?;
-            let meta = ResMlp::inspect_bytes(&bytes).map_err(|e| {
+            let ckpt = IcxvCheckpoint::from_bytes(&bytes).map_err(|e| {
                 format!(
-                    "model {:?}: EXPV validation failed for {}: {e}",
+                    "model {:?}: ICXV validation failed for {}: {e}",
+                    entry.id,
+                    bin_path.display()
+                )
+            })?;
+            let model = IcxvModel::try_from_checkpoint(ckpt.clone()).map_err(|e| {
+                format!(
+                    "model {:?}: ICXV runtime validation failed for {}: {e}",
                     entry.id,
                     bin_path.display()
                 )
@@ -577,28 +582,30 @@ pub fn verify_manifest_struct_with_options(
                 .iter()
                 .map(|c| c.as_str().to_string())
                 .collect();
-            validate_capabilities_against_binary(&entry.id, &entry_cap_strings, &meta)?;
+            validate_capabilities_against_binary(&entry.id, &entry_cap_strings, &ckpt)?;
 
-            if entry.abi_version != meta.abi_version {
+            let actual_abi = u32::from(ckpt.header.abi_version);
+            if entry.abi_version != actual_abi {
                 return Err(format!(
                     "model {:?}: abi_version mismatch (manifest {} vs binary {})",
-                    entry.id, entry.abi_version, meta.abi_version
+                    entry.id, entry.abi_version, actual_abi
                 ));
             }
-            let actual_arch = ModelArch::from(&meta);
+            let actual_arch = ModelArch::from_icxv(&ckpt, model.num_params());
             if entry.arch != actual_arch {
                 return Err(format!(
                     "model {:?}: arch mismatch (manifest {:?} vs binary {:?})",
                     entry.id, entry.arch, actual_arch
                 ));
             }
-            if entry.size_bytes != meta.size_bytes {
+            let actual_size = bytes.len() as u64;
+            if entry.size_bytes != actual_size {
                 return Err(format!(
                     "model {:?}: size_bytes mismatch (manifest {} vs binary {})",
-                    entry.id, entry.size_bytes, meta.size_bytes
+                    entry.id, entry.size_bytes, actual_size
                 ));
             }
-            let actual_fnv = format_fnv1a_64(meta.fnv1a_64);
+            let actual_fnv = format_fnv1a_64(ckpt.fnv1a_64);
             if entry.fnv1a_64.as_deref() != Some(actual_fnv.as_str()) {
                 return Err(format!(
                     "model {:?}: fnv1a_64 mismatch (manifest {:?} vs binary {})",
@@ -653,13 +660,15 @@ pub fn verify_manifest_struct_with_options(
             ));
         }
         let url_tag = cn_rel.split('/').next().unwrap_or("");
-        let tag_version = model_version_from_release_tag(url_tag)?;
-        let tag_base = tag_version.split('-').next().unwrap_or("");
-        let entry_base = entry.version.split('-').next().unwrap_or("");
-        if tag_base != entry_base {
+        let tag_version = parse_model_release_tag(url_tag)?;
+        if tag_version != parsed_version {
             return Err(format!(
-                "model {:?}: release URL tag {:?} (version {:?}) conflicts with manifest version {:?}",
-                entry.id, url_tag, tag_version, entry.version
+                "model {:?}: release URL tag {:?} (version {:?}) conflicts with manifest version {:?} (tag must equal model-{})",
+                entry.id,
+                url_tag,
+                tag_version.to_string(),
+                entry.version,
+                entry.version
             ));
         }
     }

@@ -1,12 +1,12 @@
 # Canonical public model registry for icexiv-craft RL models (manifest schema v1).
-# Release tags use the `model-*` namespace (`model-v1`, `model-v1-1226`, `model-v2`) to stay
-# disjoint from desktop client tags (`v*` / `dev-build`).
-# Binary dimensions, ABI version, parameter count, size_bytes, FNV-1a 64 checksum,
-# and SHA-256 are parsed and verified directly from each EXPV checkpoint binary.
+# Release tags use the `model-*` namespace (`model-v1`, `model-v1-1230`, `model-v1.1`, `model-v2`)
+# to stay disjoint from desktop client tags (`v*` / `dev-build`).
+# Binary dimensions, ABI version, parameter count, size_bytes, trailing FNV-1a-64 + SHA-256,
+# and full-file SHA-256 are parsed and verified directly from each ICXV checkpoint binary.
 
 schema_version = 1
 release_tag = "model-v1"
-generated_at = "2026-12-25T14:30:00Z"
+generated_at = "2026-12-28T00:00:00Z"
 
 [base_mirrors]
 cn_cdn = "https://cdn.icexiv.top/releases/icexiv-craft"
@@ -15,11 +15,11 @@ github_release = "https://github.com/icexiv/icexiv-craft/releases/download"
 [[models]]
 id = "craft-rl-v1"
 version = "v1"
-display_name = "Craft RL v1 (H=192/3B · EXPV v5 · RL-PUCT/SH-Det)"
-summary = "EXPV v5 通用制作权重（64d/192h/3B/35a/4vh，959.2 KB），由已有基座经 48 iter（9,216 局自博弈）warm-start 微调得到；当前推理搜索引擎（默认 RL-PUCT，含显式 Chance-Node DAG / 32k TT / 跨步树复用 / 确定性收尾）直接复用本权重零重训。"
-released_at = "2026-12-25T14:30:00Z"
-source_path = "artifacts/v1/craft-rl-v1.bin"
-published_filename = "craft-rl-v1.bin"
+display_name = "Craft RL v1 (H=192/3B · ICXV v1 FP16 · 38 动作)"
+summary = "正式 ICXV abi=1 通用制作权重（Model A：128d/192h/3B/38a/8v，PreLnSiLU 无 FiLM 标量头，FP16 509.8 KiB），完整覆盖 38 动作（含最终确认 / 工匠的神速技巧 / 奇迹之材）与 2.0–8.0+ 跨版本配方；适配 RL-PUCT / SH-Det 实时搜索引擎。"
+released_at = "2026-12-28T00:00:00Z"
+source_path = "artifacts/v1/craft-rl-v1.icxv"
+published_filename = "craft-rl-v1.icxv"
 capabilities = [
   "expert_puct",
   "unified_utility",
@@ -29,15 +29,10 @@ capabilities = [
   "expected_steps",
   "auto_speed_mode",
 ]
-min_app_version = "0.1.0"
+min_app_version = "0.2.0"
 deprecated = false
 default = true
 
 [models.benchmarks]
-suite = "cn-755-calibrated-840-6track"
-pure_latency_us = 17.25
-puct_50ms_utility = 0.9050
-puct_50ms_completion_pct = 94.5
-puct_50ms_full_quality_pct = 87.9
-puct_50ms_mean_steps = 45.13
-notes = "硬件: AMD Ryzen 9 9950X3D2（默认 release 构建，12 线程 50ms，嵌入 recipes.icexiv.gz 快照）。(1) 站内同分布 840 局套件（CN-7.55-Calibrated-840，含训练水道 preset）：PUCT 50ms [Auto]（20,656 sims/step）U=0.9050, P_comp=94.5%, P_full=87.9%, adv_st=45.13（PUCT 50ms [u=0.00]: U=0.8982, 19,588 sims/step; [u=0.50]: U=0.9067, 17,882 sims/step）；SH-Det 50ms [Auto]（12,015 sims/step）U=0.8966, P_comp=94.3%, P_full=85.6%, adv_st=45.57（SH-Det 50ms [u=0.00]: U=0.8909, 19,211 sims/step）；Pure RL [u=0.00]（确定性 0 sims）U=0.8608, P_comp=92.9%, P_full=83.1%（[Auto] U=0.8493）；墙钟表现随 CPU 模拟吞吐变化。(2) 跨版本 OOD 外部基准 craft-solver-bench @ cfac7dd（56 题，常规 30 局 / 高难 19 题 50 局，max_steps=250 零触顶，对齐 icexiv-craft @ 9d210fd，单线程）：RL+SH-Det 50ms 全集 95.50% / 高难 90.95% / 宇宙探索 98.25% / 完工 100.00% / 峰值 11.25 MiB / 局均 CPU 1052.6 ms（vs CraftZero 192 高难 92.74% @ 3354.5 MiB，95% CI [-1.16, +4.63]，Holm p=0.92 统计不可分辨）；RL+PUCT 20ms 全集 95.23% / 高难 90.84% / 宇宙探索 98.75% / 完工 99.93% / 均步 28.70（高难 44.04）/ 峰值 9.14 MiB / 局均 CPU 379.0 ms；RL+SH-Det 20ms 全集 95.08% / 高难 89.89% / 完工 100.00% / 峰值 8.68 MiB；Pure RL 全集 89.19% / 高难 84.11% / 完工 99.94% / 峰值 4.77 MiB；7.55 水道 200 局（精确配对 McNemar）：dataset 球色 RL+PUCT 20ms 98.5% vs CraftZero 94.5% (p=0.0215)，community 球色 RL+SH-Det 50ms 99.0% / RL+PUCT 20ms 98.0% vs CraftZero 93.5% (p=0.0010)；社区球色对照（无 HMM）全集 SH-Det 50ms 96.73%、PUCT 20ms 96.39%、SH-Det 20ms 96.07%。单核纯推理 17.25 us。"
+suite = "pending-m5-bench56"
+notes = "Model A（192/3B, PreLnSiLU, has_film=false, num_value_logits=8, FP16 522,032 B / 509.8 KiB, 257,518 params）正式 ICXV abi=1 候选权重；冻结 56 题外部基准（craft-solver-bench @ cfac7dd）一次性盲测成绩待 M5 盲测完成后如实回填。"

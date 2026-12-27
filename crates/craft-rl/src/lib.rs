@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! RL inference, online search, and model manifest schema built on top of [`craft_sim`]:
-//! - `EXPV v1..v5` feature encoding & stack-allocated SIMD ResMLP inference ([`ResMlpModel`], [`MlpPolicyValueEvaluator`])
+//! - Self-describing `ICXV abi=1` 128-dim feature encoding & SIMD inference ([`IcxvModel`], [`MlpPolicyValueEvaluator`])
 //! - Online `SH-Det` & `PUCT` search solver ([`ExpertOnlineSolver`])
-//! - Pure `ModelManifest` v1 schema, `v*` model version & `model-*` release tag validation, and UTC timestamp sorting
+//! - Pure `ModelManifest` v1 schema, tiered `vX` / `vX-MMDD` / `vX.Y` / `vX.Y-MMDD` version & `model-*` tag validation
 
 pub mod features_v1;
 pub mod finish_oracle;
@@ -56,20 +56,12 @@ pub use model_v1::{
     SIM_ACTION_COUNT, decode_head_slice, decode_hl_gauss_uniform,
 };
 pub use neural::{
-    CONDITION_ORDER, DEFAULT_STEP_COST_U, EXPECTED_STEPS_SCALE, ExpvMetadata, LAMBDA_RATIO,
-    MlpPolicyValueEvaluator, NeuralEvalOutput, RL_ACTION_DIM_LEGACY, RL_ACTION_DIM_V4,
-    RL_ACTION_DIM_V5, RL_FEATURE_DIM, RL_FEATURE_DIM_V1, RL_FEATURE_DIM_V2, RL_FEATURE_DIM_V3,
-    RL_FEATURE_DIM_V4, RL_FEATURE_DIM_V5, RL_MAX_STACK_HIDDEN, RL_MAX_SUPPORTED_HIDDEN,
-    RL_NUM_ACTIONS, RL_NUM_CONDITIONS, RL_NUM_VALUE_HEADS, RL_VALUE_HEADS_V5, ResMlpModel, RlModel,
-    RlModelMetadata, STEP_COST_LAMBDA_MAX, STEP_COST_LAMBDA_MIN, StaticFeatureContext,
-    ValuePrediction, WEIGHTS_FORMAT_VERSION_V1, WEIGHTS_FORMAT_VERSION_V2,
-    WEIGHTS_FORMAT_VERSION_V3, WEIGHTS_FORMAT_VERSION_V4, WEIGHTS_FORMAT_VERSION_V5,
-    action_canonical_name, action_index, canonical_action_list_csv, condition_index,
-    encode_condition_probs, encode_features, encode_features_v1, encode_features_v2,
-    encode_features_v3, encode_features_v3_with_charges, encode_features_v4, encode_features_v5,
-    encode_features_with_speed, encode_features_with_tiers, fnv1a_64, lambda_to_speed_pref,
-    legal_action_mask, mask_from_slice, masked_log_softmax, masked_softmax, rl_terminal_reward,
-    speed_pref_to_lambda,
+    CONDITION_ORDER, DEFAULT_STEP_COST_U, EXPECTED_STEPS_SCALE, LAMBDA_RATIO,
+    MlpPolicyValueEvaluator, NeuralEvalOutput, RL_NUM_ACTIONS, RL_NUM_CONDITIONS, RlModel,
+    RlModelMetadata, STEP_COST_LAMBDA_MAX, STEP_COST_LAMBDA_MIN, ValuePrediction,
+    action_canonical_name, action_index, condition_index, encode_condition_probs, fnv1a_64,
+    lambda_to_speed_pref, legal_action_mask, mask_from_slice, masked_log_softmax, masked_softmax,
+    rl_terminal_reward, speed_pref_to_lambda,
 };
 pub use solver::{
     AUTO_SPEED_PREF_CEIL, AUTO_SPEED_PREF_FLOOR, AUTO_UNMET_QUALITY_SPEED_CEIL,

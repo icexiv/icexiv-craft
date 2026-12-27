@@ -13,13 +13,13 @@ fn print_usage() {
   model_manifest [--generate] [options]
     --registry <FILE>       Model registry TOML (default: models/registry.toml)
     --output <FILE>         Manifest JSON output path (default: models/manifest.json)
-    --release-tag <TAG>     Override GitHub Release tag from registry (e.g. model-v1, model-v1-1226)
+    --release-tag <TAG>     Override GitHub Release tag from registry (e.g. model-v1, model-v1-1230, model-v1.1)
     --root <DIR>            Repository root directory (default: .)
 
   model_manifest --verify <MANIFEST_JSON> [options]
     --registry <FILE>       Model registry TOML (default: models/registry.toml)
     --weights-dir <DIR>     Optional staged weights directory (uses published filenames)
-    --metadata-only         Verify schema, registry alignment, model-* tags, and 1:1 URLs without local .bin weights
+    --metadata-only         Verify schema, registry alignment, model-* tags, and 1:1 URLs without local .icxv weights
     --root <DIR>            Repository root directory (default: .)
 "
     );
@@ -91,12 +91,12 @@ fn run() -> Result<(), String> {
             if metadata_only {
                 "metadata-only"
             } else {
-                "full-expv"
+                "full-icxv"
             },
         );
         for m in &manifest.models {
             println!(
-                "  - {:<24} abi=v{} {:>2}d/{:>3}h/{}b/{}a/{}vh {:>7}B sha256={} fnv1a={}",
+                "  - {:<24} abi=v{} {:>3}d/{:>3}h/{}b/{}a/{}v {:>7}B sha256={} fnv1a={}",
                 m.id,
                 m.abi_version,
                 m.arch.feature_dim,

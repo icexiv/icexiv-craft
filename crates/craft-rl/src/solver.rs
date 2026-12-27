@@ -15,7 +15,7 @@ use crate::neural::{
     rl_terminal_reward, speed_pref_to_lambda, terminal_winrate, unified_terminal_reward,
 };
 use craft_sim::{
-    CraftCondition, ExpertAction, ExpertCombo, ExpertRecipeSpec, ExpertSim, ExpertState, StepBranch,
+    CraftCondition, ExpertAction, ExpertCombo, ExpertRecipeSpec, ExpertSim, ExpertState,
 };
 
 /// 高难/通用在线求解引擎模式
@@ -1840,11 +1840,8 @@ impl ExpertOnlineSolver {
             && !is_instant_break(state, spec, fin_act)
         {
             let fin_steps = seq.iter().filter(|a| a.advances_step()).count().max(1);
-            let (u_eff, lambda_eff, stance_label) = resolve_effective_speed_schedule_for_goal(
-                self.config.speed_preference,
-                1.0,
-                true,
-            );
+            let (u_eff, lambda_eff, stance_label) =
+                resolve_effective_speed_schedule_for_goal(self.config.speed_preference, 1.0, true);
             let (delta_cp, delta_dur) = expected_immediate_deltas(state, spec, fin_act);
             let elapsed_us = start.elapsed().as_micros() as u64;
             return ExpertSolveOutput {
@@ -2083,11 +2080,8 @@ impl ExpertOnlineSolver {
         let kill_hit = detect_deterministic_kill_zone_with_horizon(state, &kz_spec, explicit_rem)
             .filter(|&(act, _)| !is_instant_break(state, spec, act));
         if let Some((kill_act, kill_steps)) = kill_hit {
-            let (u_eff, lambda_eff, stance_label) = resolve_effective_speed_schedule_for_goal(
-                self.config.speed_preference,
-                1.0,
-                true,
-            );
+            let (u_eff, lambda_eff, stance_label) =
+                resolve_effective_speed_schedule_for_goal(self.config.speed_preference, 1.0, true);
             let eval = neural.evaluate_detailed_with_speed(state, spec, &legal, u_eff);
             let prior_map: HashMap<ExpertAction, f32> = eval.priors.iter().copied().collect();
             let mut recs = Vec::with_capacity(self.config.top_k.max(1));
@@ -2688,11 +2682,8 @@ impl ExpertOnlineSolver {
         let kill_hit = detect_deterministic_kill_zone_with_horizon(state, &kz_spec, explicit_rem)
             .filter(|&(act, _)| !is_instant_break(state, spec, act));
         if let Some((kill_act, kill_steps)) = kill_hit {
-            let (u_eff, lambda_eff, stance_label) = resolve_effective_speed_schedule_for_goal(
-                self.config.speed_preference,
-                1.0,
-                true,
-            );
+            let (u_eff, lambda_eff, stance_label) =
+                resolve_effective_speed_schedule_for_goal(self.config.speed_preference, 1.0, true);
             let eval = neural.evaluate_detailed_with_speed(state, spec, &legal, u_eff);
             let prior_map: HashMap<ExpertAction, f32> = eval.priors.iter().copied().collect();
             let mut recs = Vec::with_capacity(self.config.top_k.max(1));
@@ -3782,8 +3773,6 @@ struct RlPuctArena {
     tt_gen: u32,
     /// 回溯路径：`(node_idx, edge_idx, branch_idx, step_inc)`
     path: Vec<(u32, u32, u32, f32)>,
-    /// 复用的临时分支展开缓冲（零每步堆分配）
-    branch_scratch: Vec<StepBranch>,
 }
 
 impl RlPuctArena {
@@ -3795,7 +3784,6 @@ impl RlPuctArena {
             tt: Vec::new(),
             tt_gen: 1,
             path: Vec::with_capacity(64),
-            branch_scratch: Vec::with_capacity(20),
         }
     }
 
@@ -3860,7 +3848,6 @@ impl RlPuctArena {
         self.branches = Vec::new();
         self.tt = Vec::new();
         self.path.clear();
-        self.branch_scratch.clear();
         self.tt_gen = 1;
     }
 
@@ -3895,8 +3882,7 @@ impl RlPuctArena {
         for probe in 0..RL_TT_PROBES {
             let slot = (base + probe) & RL_TT_MASK;
             let entry = &mut self.tt[slot];
-            if entry.generation != self.tt_gen
-                || (entry.hash == hash && entry.node_idx == idx_u32)
+            if entry.generation != self.tt_gen || (entry.hash == hash && entry.node_idx == idx_u32)
             {
                 *entry = RlTtEntry {
                     hash,
@@ -4307,7 +4293,8 @@ fn expand_rl_node(
     (idx, eval)
 }
 
-/// 懒展开动作边对应的全部显式机会节点分支（成功率 × 下一球色条件转移，完整支持 RobustHmm b(k)）。
+/// 零堆分配懒展开动作边对应的全部显式机会节点分支（成功率 × 下一球色条件转移，完整支持 RobustHmm b(k)）。
+/// 直接在栈上生成条件分布，仅对成功/失败各做 1 次终局试探，避免展开阶段重复执行 8~14 次完整 `apply_step` 与堆分配。
 fn ensure_chance_branches_expanded(
     arena: &mut RlPuctArena,
     cur_state: &ExpertState,
@@ -4319,44 +4306,78 @@ fn ensure_chance_branches_expanded(
         return (e.chance_start as usize, usize::from(e.chance_len));
     }
     let action = arena.edges[edge_idx].action;
-    arena.branch_scratch.clear();
-    let branches = ExpertSim::expand_chance_branches(cur_state, spec, action);
-    arena.branch_scratch.extend(branches);
-
     let start = arena.branches.len();
-    let mut prob_sum = 0.0f32;
-    for b in &arena.branch_scratch {
-        if b.prob > 1e-6 {
-            prob_sum += b.prob;
-        }
+
+    if !ExpertSim::is_legal(cur_state, spec, action) {
+        let edge = &mut arena.edges[edge_idx];
+        edge.chance_start = start as u32;
+        edge.chance_len = 0;
+        edge.chance_expanded = true;
+        return (start, 0);
     }
-    let inv_sum = if prob_sum > 1e-6 {
-        1.0 / prob_sum
+
+    let succ_rate = f32::from(ExpertSim::success_rate(cur_state, action)) / 100.0;
+    let mut cond_buf = [(CraftCondition::Normal, 0.0f32); 10];
+    let cond_len = if action == ExpertAction::CarefulObservation {
+        spec.conditions.write_fresh_distribution(&mut cond_buf)
+    } else if !action.advances_step() {
+        cond_buf[0] = (cur_state.condition, 1.0);
+        1
     } else {
-        1.0
+        spec.conditions.write_next_distribution_with_streak(
+            cur_state.condition,
+            cur_state.sturdy_streak,
+            &mut cond_buf,
+        )
     };
 
+    let mut prob_sum = 0.0f32;
     let mut count = 0usize;
-    for b in &arena.branch_scratch {
-        if b.prob <= 1e-6 {
+    for &(succeeded, s_prob) in &[(true, succ_rate), (false, 1.0 - succ_rate)] {
+        if s_prob <= 1e-6 {
             continue;
         }
-        let is_term = b.state.is_terminal(spec);
-        let next_cond = if is_term {
-            CraftCondition::Normal
-        } else {
-            b.state.condition
+        let Some(probe) =
+            ExpertSim::apply_step(cur_state, spec, action, succeeded, CraftCondition::Normal)
+        else {
+            continue;
         };
-        arena.branches.push(RlChanceBranch {
-            prob: b.prob * inv_sum,
-            visits: 0,
-            child_node: NO_RL_CHILD,
-            next_cond,
-            succeeded: b.succeeded,
-        });
-        count += 1;
-        if count >= u8::MAX as usize {
-            break;
+        if probe.next_state.is_terminal(spec) {
+            arena.branches.push(RlChanceBranch {
+                prob: s_prob,
+                visits: 0,
+                child_node: NO_RL_CHILD,
+                next_cond: CraftCondition::Normal,
+                succeeded,
+            });
+            prob_sum += s_prob;
+            count += 1;
+            continue;
+        }
+        for &(next_cond, c_prob) in &cond_buf[..cond_len] {
+            let p = s_prob * c_prob;
+            if p <= 1e-6 {
+                continue;
+            }
+            arena.branches.push(RlChanceBranch {
+                prob: p,
+                visits: 0,
+                child_node: NO_RL_CHILD,
+                next_cond,
+                succeeded,
+            });
+            prob_sum += p;
+            count += 1;
+            if count >= u8::MAX as usize {
+                break;
+            }
+        }
+    }
+
+    if prob_sum > 1e-6 && (prob_sum - 1.0).abs() > 1e-5 {
+        let inv_sum = 1.0 / prob_sum;
+        for b in &mut arena.branches[start..start + count] {
+            b.prob *= inv_sum;
         }
     }
 
@@ -4725,7 +4746,11 @@ fn step_through_chance_node(
     }
     let edge_visits = arena.edges[best_edge_idx].visits;
     let action = arena.edges[best_edge_idx].action;
-    let step_inc = if action.advances_step() { 1.0f32 } else { 0.0f32 };
+    let step_inc = if action.advances_step() {
+        1.0f32
+    } else {
+        0.0f32
+    };
     let local_bi = select_chance_branch_deficit(
         &arena.branches[c_start..c_start + c_len],
         edge_visits,
@@ -5704,8 +5729,8 @@ fn run_rl_sh_det_worker_with_arena(
         }
     }
     if eligible_len == 0 {
-        for i in 0..num_root_edges {
-            active[i] = i;
+        for (i, slot) in active.iter_mut().enumerate().take(num_root_edges) {
+            *slot = i;
         }
         eligible_len = num_root_edges;
     }
@@ -8493,17 +8518,7 @@ mod tests {
         let mut sig = [0.0f32; 2];
         let mut pi = [0.0f32; 2];
         compute_completed_q_and_policy(
-            &lp,
-            &pr,
-            &vis_high,
-            &qv,
-            0.9,
-            50.0,
-            0.10,
-            false,
-            &mut cq,
-            &mut sig,
-            &mut pi,
+            &lp, &pr, &vis_high, &qv, 0.9, 50.0, 0.10, false, &mut cq, &mut sig, &mut pi,
         );
         // Max scale = (50 + 6*50) * 0.10 = 35.0 -> sigma[0] <= 35.0 * 0.95 = 33.25
         assert!(
@@ -8657,11 +8672,9 @@ mod tests {
         ];
         assert!(is_kill_zone_poor_safe(&st, &spec, &seq_safe, 20));
 
-        // Case B: [Observe -> MasterMend -> ByregotsBlessing -> Groundwork] at dur=10, IQ=6, prog=1000/2000, quality=9450:
-        //   Normal Byregot = 200 * 2.2 * 1.6 = 704 (>= 550 needed),
-        //   but if Observe rolls Excellent onto MasterMend:
-        //   - TrainedFinesse is illegal (IQ < 10) and every other quality action spends >= 5 dur (or breaks at dur=10: Delicate/Byregot/BasicTouch all fail to finish prog=1000/2000 before breaking)!
-        //   - Wait: PrudentTouch spends 5 dur -> leaves dur=5, cp=100 -> BasicTouch/Progress can finish, so make gap > PrudentTouch(Excellent)=200*1.0*1.6*4.0=1280 -> use IQ=6, quality=9450, job_level=60 (before PrudentTouch Lv66)!
+        // Case B: [Observe -> MasterMend -> ByregotsBlessing -> BasicSynthesis x2] at Lv60 (no PrudentTouch/TrainedFinesse),
+        // dur=10, IQ=6, prog=1500/2000, quality=9450: if Observe rolls Excellent onto MasterMend, Poor hits Byregot and
+        // no deterministic quality pivot at dur=10 can reach max_quality while keeping the craft finishable -> UNSAFE.
         let mut spec_lv60 = spec.clone();
         spec_lv60.job_level = 60;
         let mut st_unsafe = ExpertState::initial(&spec_lv60);
@@ -8679,6 +8692,108 @@ mod tests {
             ExpertAction::BasicSynthesis,
             ExpertAction::BasicSynthesis,
         ];
-        assert!(!is_kill_zone_poor_safe(&st_unsafe, &spec_lv60, &seq_unsafe, 20));
+        assert!(!is_kill_zone_poor_safe(
+            &st_unsafe,
+            &spec_lv60,
+            &seq_unsafe,
+            20
+        ));
+    }
+
+    #[test]
+    fn cross_level_buff_specialist_and_ssh_legality_across_all_engines() {
+        let neural = zero_neural_evaluator();
+        let levels = [50u8, 65, 80, 86, 90, 96, 100];
+        let engines = [
+            ExpertSolverEngine::RlPuct,
+            ExpertSolverEngine::RlShDet,
+            ExpertSolverEngine::PureRl,
+            ExpertSolverEngine::HeuristicMcts,
+        ];
+
+        for &lv in &levels {
+            for &specialist in &[false, true] {
+                for &ssh_charges in &[0u8, 2u8] {
+                    let mut spec = craft_sim::damaged_waterway_component_preset(
+                        &craft_sim::CrafterProfile::default(),
+                    );
+                    spec.job_level = lv;
+                    spec.specialist = specialist;
+                    spec.manipulation_unlocked = lv >= 65 && specialist;
+                    spec.stellar_steady_hand_charges = ssh_charges;
+                    spec.max_progress = 2600;
+                    spec.max_quality = 8000;
+                    spec.max_durability = 40;
+                    spec.max_cp = 450;
+                    spec.base_progress = 220;
+                    spec.base_quality = 220;
+                    spec.is_expert = lv >= 80;
+
+                    let mut st_open = ExpertState::initial(&spec);
+                    let mut st_mid = ExpertState::initial(&spec);
+                    st_mid.step = 6;
+                    st_mid.durability = 15;
+                    st_mid.cp = 140;
+                    st_mid.progress = 1500;
+                    st_mid.quality = 4500;
+                    st_mid.condition = CraftCondition::Good;
+                    st_mid.buffs.waste_not = 2;
+                    st_mid.buffs.innovation = 1;
+                    st_mid.buffs.expedience = lv >= 96;
+                    st_mid.buffs.inner_quiet = 5;
+                    st_mid.buffs.combo = ExpertCombo::BasicTouch;
+
+                    let mut st_finish = st_mid;
+                    st_finish.quality = spec.max_quality;
+                    st_finish.durability = 10;
+                    st_finish.cp = 95;
+                    st_finish.condition = CraftCondition::Normal;
+
+                    for st in [&st_open, &st_mid, &st_finish] {
+                        if let Some((kz_act, _)) = detect_deterministic_kill_zone(st, &spec) {
+                            assert!(
+                                ExpertSim::is_legal(st, &spec, kz_act),
+                                "kill zone returned illegal action {kz_act:?} at lv={lv} spec={specialist}"
+                            );
+                        }
+                        let mask_res = with_tls_finish_oracle(|o| {
+                            o.safe_action_mask(st, &spec, UNLIMITED_FINISH_HORIZON)
+                        });
+                        for &a in &mask_res.actions {
+                            assert!(
+                                ExpertSim::is_legal(st, &spec, a),
+                                "finish_oracle mask returned illegal action {a:?} at lv={lv}"
+                            );
+                        }
+                        for &eng in &engines {
+                            let cfg = ExpertSolverConfig {
+                                budget_ms: 5,
+                                num_threads: 1,
+                                ..Default::default()
+                            };
+                            let solver = ExpertOnlineSolver::with_engine(
+                                eng,
+                                Some(Arc::clone(&neural)),
+                                cfg,
+                            );
+                            let out = solver.solve(st, &spec);
+                            assert!(
+                                !out.recommendations.is_empty(),
+                                "empty recs for {eng:?} at lv={lv}"
+                            );
+                            for rec in &out.recommendations {
+                                assert!(
+                                    ExpertSim::is_legal(st, &spec, rec.action),
+                                    "engine {eng:?} recommended illegal action {:?} at lv={lv} spec={specialist} ssh={ssh_charges}",
+                                    rec.action
+                                );
+                            }
+                        }
+                    }
+                    st_open.step = 2;
+                    let _ = st_open;
+                }
+            }
+        }
     }
 }

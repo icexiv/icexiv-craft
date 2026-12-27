@@ -1,7 +1,7 @@
 use craft_sim::{
     CalibratedOrbModel, ConditionWeights, CraftCondition, CrafterProfile, CrafterProfileSet,
-    DoHJob, ExpertAction, ExpertSim, ExpertState, OrbTransitionModel, STANDARD_CONDITIONS_FLAG,
-    UtilityWeights, WATERWAY_CONDITIONS_FLAG, conditions_flag_for_rlvl,
+    DoHJob, ExpertAction, ExpertCombo, ExpertSim, ExpertState, OrbTransitionModel,
+    STANDARD_CONDITIONS_FLAG, UtilityWeights, WATERWAY_CONDITIONS_FLAG, conditions_flag_for_rlvl,
     damaged_waterway_component_preset, ff14_hq_prob,
 };
 
@@ -265,4 +265,191 @@ fn calibrated_orb_model_cn_live_755_and_robust_hmm_equivalence() {
     assert!((ff14_hq_prob(0, 1000) - 0.01).abs() < 1e-6);
     assert!((ff14_hq_prob(1000, 1000) - 1.0).abs() < 1e-6);
     let _ = UtilityWeights::default();
+
+    // Verify zero-alloc stack distribution helpers match Vec helpers bit-for-bit
+    let mut buf = [(CraftCondition::Normal, 0.0f32); 10];
+    for cw in [&std100, &cw1523] {
+        let flen = cw.write_fresh_distribution(&mut buf);
+        assert_eq!(&buf[..flen], cw.fresh_distribution().as_slice());
+        for cond in [
+            CraftCondition::Normal,
+            CraftCondition::Good,
+            CraftCondition::Excellent,
+            CraftCondition::Poor,
+            CraftCondition::Sturdy,
+            CraftCondition::GoodOmen,
+        ] {
+            for streak in 0..=3u8 {
+                let nlen = cw.write_next_distribution_with_streak(cond, streak, &mut buf);
+                assert_eq!(
+                    &buf[..nlen],
+                    cw.next_distribution_with_streak(cond, streak).as_slice()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cross_level_special_buff_specialist_and_ssh_legality_boundaries() {
+    let mut spec = damaged_waterway_component_preset(&owner_wvr_profile());
+    spec.max_progress = 4000;
+    spec.max_quality = 10000;
+    spec.max_durability = 60;
+    spec.max_cp = 600;
+    spec.base_progress = 200;
+    spec.base_quality = 200;
+    spec.is_expert = true;
+
+    // 1. Level gating at Lv50
+    spec.job_level = 50;
+    spec.specialist = true;
+    spec.manipulation_unlocked = true;
+    spec.stellar_steady_hand_charges = 2;
+    let st50 = ExpertState::initial(&spec);
+    assert!(!st50.buffs.trained_perfection_available);
+    assert!(!st50.buffs.heart_and_soul_available);
+    assert!(!st50.buffs.quick_innovation_available);
+    assert_eq!(st50.buffs.careful_observation_charges, 0);
+    for act in [
+        ExpertAction::MuscleMemory,
+        ExpertAction::CarefulObservation,
+        ExpertAction::Manipulation,
+        ExpertAction::Groundwork,
+        ExpertAction::HeartAndSoul,
+        ExpertAction::TrainedFinesse,
+        ExpertAction::StellarSteadyHand,
+        ExpertAction::DaringTouch,
+        ExpertAction::QuickInnovation,
+        ExpertAction::ImmaculateMend,
+        ExpertAction::TrainedPerfection,
+    ] {
+        assert!(
+            !ExpertSim::is_legal(&st50, &spec, act),
+            "Lv50 must reject {act:?}"
+        );
+    }
+
+    // 2. Lv100 non-specialist & no Manipulation & no SSH charges
+    spec.job_level = 100;
+    spec.specialist = false;
+    spec.manipulation_unlocked = false;
+    spec.stellar_steady_hand_charges = 0;
+    let mut st100 = ExpertState::initial(&spec);
+    st100.step = 2;
+    assert!(st100.buffs.trained_perfection_available);
+    assert!(!ExpertSim::is_legal(
+        &st100,
+        &spec,
+        ExpertAction::Manipulation
+    ));
+    assert!(!ExpertSim::is_legal(
+        &st100,
+        &spec,
+        ExpertAction::MuscleMemory
+    ));
+    assert!(!ExpertSim::is_legal(&st100, &spec, ExpertAction::Reflect));
+    assert!(!ExpertSim::is_legal(
+        &st100,
+        &spec,
+        ExpertAction::HeartAndSoul
+    ));
+    assert!(!ExpertSim::is_legal(
+        &st100,
+        &spec,
+        ExpertAction::QuickInnovation
+    ));
+    assert!(!ExpertSim::is_legal(
+        &st100,
+        &spec,
+        ExpertAction::CarefulObservation
+    ));
+    assert!(!ExpertSim::is_legal(
+        &st100,
+        &spec,
+        ExpertAction::StellarSteadyHand
+    ));
+
+    // 3. Buff mutual exclusions & preconditions
+    spec.specialist = true;
+    spec.stellar_steady_hand_charges = 1;
+    let mut st_b = ExpertState::initial(&spec);
+    st_b.step = 4;
+    st_b.buffs.waste_not = 2;
+    st_b.buffs.expedience = true;
+    st_b.buffs.innovation = 2;
+    st_b.buffs.inner_quiet = 0;
+    st_b.buffs.combo = ExpertCombo::None;
+    assert!(!ExpertSim::is_legal(
+        &st_b,
+        &spec,
+        ExpertAction::PrudentTouch
+    ));
+    assert!(!ExpertSim::is_legal(
+        &st_b,
+        &spec,
+        ExpertAction::PrudentSynthesis
+    ));
+    assert!(!ExpertSim::is_legal(&st_b, &spec, ExpertAction::HastyTouch));
+    assert!(ExpertSim::is_legal(&st_b, &spec, ExpertAction::DaringTouch));
+    assert!(!ExpertSim::is_legal(
+        &st_b,
+        &spec,
+        ExpertAction::ByregotsBlessing
+    ));
+    assert!(!ExpertSim::is_legal(
+        &st_b,
+        &spec,
+        ExpertAction::TrainedFinesse
+    ));
+    assert!(!ExpertSim::is_legal(
+        &st_b,
+        &spec,
+        ExpertAction::RefinedTouch
+    ));
+    assert!(!ExpertSim::is_legal(
+        &st_b,
+        &spec,
+        ExpertAction::QuickInnovation
+    ));
+    assert!(ExpertSim::is_legal(
+        &st_b,
+        &spec,
+        ExpertAction::StellarSteadyHand
+    ));
+
+    st_b.buffs.innovation = 0;
+    st_b.buffs.inner_quiet = 10;
+    st_b.buffs.combo = ExpertCombo::BasicTouch;
+    st_b.buffs.heart_and_soul_active = true;
+    assert!(ExpertSim::is_legal(
+        &st_b,
+        &spec,
+        ExpertAction::QuickInnovation
+    ));
+    assert!(ExpertSim::is_legal(
+        &st_b,
+        &spec,
+        ExpertAction::TrainedFinesse
+    ));
+    assert!(ExpertSim::is_legal(
+        &st_b,
+        &spec,
+        ExpertAction::RefinedTouch
+    ));
+    assert!(ExpertSim::is_legal(
+        &st_b,
+        &spec,
+        ExpertAction::IntensiveSynthesis
+    ));
+    assert!(ExpertSim::is_legal(
+        &st_b,
+        &spec,
+        ExpertAction::PreciseTouch
+    ));
+    assert!(ExpertSim::is_legal(
+        &st_b,
+        &spec,
+        ExpertAction::TricksOfTheTrade
+    ));
 }

@@ -806,6 +806,111 @@ impl ConditionWeights {
         b
     }
 
+    /// 零堆分配栈上写入新鲜抽样分布（与 [`Self::fresh_distribution`] 严格一致）
+    #[inline]
+    pub fn write_fresh_distribution(&self, out: &mut [(CraftCondition, f32); 10]) -> usize {
+        let mut len = 0usize;
+        let mut push = |c: CraftCondition, p: f32| {
+            if len < out.len() {
+                out[len] = (c, p);
+                len += 1;
+            }
+        };
+        match &self.transition_model {
+            OrbTransitionModel::LegacyIid => {
+                for &(c, p) in &self.entries {
+                    push(c, p);
+                }
+            }
+            OrbTransitionModel::StandardMarkov { from_normal } => {
+                for &(c, p) in from_normal {
+                    push(c, p);
+                }
+            }
+            OrbTransitionModel::RobustHmm {
+                p_sturdy_fresh,
+                p_robust_fresh,
+                fresh_non_sturdy,
+            } => {
+                for &(c, p) in fresh_non_sturdy {
+                    push(c, p);
+                }
+                let p_s_tot = (p_sturdy_fresh + p_robust_fresh).clamp(0.0, 1.0);
+                if p_s_tot > 1e-7 {
+                    push(CraftCondition::Sturdy, p_s_tot);
+                }
+            }
+        }
+        len
+    }
+
+    /// 零堆分配栈上写入下一步状态球的精确条件转移分布（与 [`Self::next_distribution_with_streak`] 严格一致）
+    #[inline]
+    pub fn write_next_distribution_with_streak(
+        &self,
+        current: CraftCondition,
+        sturdy_streak: u8,
+        out: &mut [(CraftCondition, f32); 10],
+    ) -> usize {
+        match current {
+            CraftCondition::Excellent => {
+                out[0] = (CraftCondition::Poor, 1.0);
+                return 1;
+            }
+            CraftCondition::GoodOmen => {
+                out[0] = (CraftCondition::Good, 1.0);
+                return 1;
+            }
+            _ => {}
+        }
+        let mut len = 0usize;
+        let mut push = |c: CraftCondition, p: f32| {
+            if len < out.len() {
+                out[len] = (c, p);
+                len += 1;
+            }
+        };
+        match &self.transition_model {
+            OrbTransitionModel::LegacyIid => {
+                for &(c, p) in &self.entries {
+                    push(c, p);
+                }
+            }
+            OrbTransitionModel::StandardMarkov { from_normal } => match current {
+                CraftCondition::Good | CraftCondition::Poor => {
+                    push(CraftCondition::Normal, 1.0);
+                }
+                _ => {
+                    for &(c, p) in from_normal {
+                        push(c, p);
+                    }
+                }
+            },
+            OrbTransitionModel::RobustHmm {
+                p_sturdy_fresh,
+                p_robust_fresh,
+                fresh_non_sturdy,
+            } => {
+                let b = self.robust_belief_given_streak(current, sturdy_streak);
+                let one_minus_b = (1.0 - b).max(0.0);
+                let p_s_next =
+                    (b + one_minus_b * (p_sturdy_fresh + p_robust_fresh)).clamp(0.0, 1.0);
+                if one_minus_b > 1e-7 {
+                    for &(cond, w) in fresh_non_sturdy {
+                        let p = one_minus_b * w;
+                        if p > 1e-7 {
+                            push(cond, p);
+                        }
+                    }
+                }
+                if p_s_next > 1e-7 {
+                    push(CraftCondition::Sturdy, p_s_next);
+                }
+            }
+        }
+        len
+    }
+
     /// 新鲜抽样分布（用于「设计变动」`CarefulObservation` 强制重随球色，等价于 `h = 0`）
     pub fn fresh_distribution(&self) -> Vec<(CraftCondition, f32)> {
         match &self.transition_model {

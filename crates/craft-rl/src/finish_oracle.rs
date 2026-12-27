@@ -513,8 +513,7 @@ impl ProgressFinishOracle {
         let active_ven_bonus = active_ven_turns.min(t) as f32 * 0.5 * best_single_pot as f32;
         let ssh_free_bonus =
             n_rapid as f32 * (p_rapid_eff.saturating_sub(p.p_basic)) as f32 * ven_mult;
-        let int_free_bonus =
-            n_int as f32 * (p_int_eff.saturating_sub(p.p_basic)) as f32 * ven_mult;
+        let int_free_bonus = n_int as f32 * (p_int_eff.saturating_sub(p.p_basic)) as f32 * ven_mult;
         let step1_mm_action_bonus = if state.step == 1 && p.p_mm > p.p_basic {
             (p.p_mm - p.p_basic) as f32 * ven_mult
         } else {
@@ -709,7 +708,7 @@ impl ProgressFinishOracle {
             }
         }
 
-        for act in [
+        [
             ExpertAction::ImmaculateMend,
             ExpertAction::MasterMend,
             ExpertAction::TrainedPerfection,
@@ -718,13 +717,9 @@ impl ProgressFinishOracle {
             ExpertAction::TricksOfTheTrade,
             ExpertAction::HeartAndSoul,
             ExpertAction::Manipulation,
-        ] {
-            if ExpertSim::is_legal(state, spec, act) {
-                return Some(act);
-            }
-        }
-
-        None
+        ]
+        .into_iter()
+        .find(|&act| ExpertSim::is_legal(state, spec, act))
     }
 
     /// Returns `true` iff `state` can deterministically reach `progress >= spec.max_progress`
@@ -838,7 +833,10 @@ impl ProgressFinishOracle {
             return false;
         }
 
-        let cacheable = matches!(state.condition, CraftCondition::Normal | CraftCondition::Good);
+        let cacheable = matches!(
+            state.condition,
+            CraftCondition::Normal | CraftCondition::Good
+        );
         let (key, slot) = if cacheable {
             let k = Self::pack_progress_key(state, steps_rem);
             let s = Self::cache_slot(k);
@@ -1187,12 +1185,11 @@ impl ProgressFinishOracle {
             if rate >= 100 {
                 guaranteed.push(act);
             } else {
-                let fail_ok = ExpertSim::apply_step(state, spec, act, false, next_cond).is_some_and(
-                    |fo| {
+                let fail_ok = ExpertSim::apply_step(state, spec, act, false, next_cond)
+                    .is_some_and(|fo| {
                         !fo.next_state.is_broken(spec)
                             && self.can_finish(&fo.next_state, spec, steps_after)
-                    },
-                );
+                    });
                 if fail_ok {
                     guaranteed.push(act);
                 } else {

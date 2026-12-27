@@ -1743,11 +1743,11 @@ impl ExpertSim {
             }
         }
 
-        // 3. 消耗被触发的一次性 Buff
-        if action.is_progress_action() {
+        // 3. 消耗被触发的一次性 Buff（高速制作失败不消耗坚信，仓促/冒进失败不消耗阔步，仅在回合末正常 -1）
+        if succeeded && action.is_progress_action() {
             next.buffs.muscle_memory = 0;
         }
-        if action.is_quality_action() {
+        if succeeded && action.is_quality_action() {
             next.buffs.great_strides = 0;
         }
         if base_dur > 0 {

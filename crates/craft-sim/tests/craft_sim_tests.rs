@@ -453,3 +453,102 @@ fn cross_level_special_buff_specialist_and_ssh_legality_boundaries() {
         ExpertAction::TricksOfTheTrade
     ));
 }
+
+#[test]
+fn failed_progress_and_quality_actions_preserve_muscle_memory_and_great_strides() {
+    let spec = damaged_waterway_component_preset(&owner_wvr_profile());
+    let mut base = ExpertState::initial(&spec);
+    base.step = 2;
+
+    // 1. RapidSynthesis failure preserves MuscleMemory and only decrements it by 1 at turn end.
+    let mut mm_state = base;
+    mm_state.buffs.muscle_memory = 5;
+    let rapid_fail = ExpertSim::apply_step(
+        &mm_state,
+        &spec,
+        ExpertAction::RapidSynthesis,
+        false,
+        CraftCondition::Normal,
+    )
+    .expect("failed RapidSynthesis must be legal");
+    assert_eq!(rapid_fail.progress_gain, 0);
+    assert_eq!(rapid_fail.next_state.buffs.muscle_memory, 4);
+
+    let mut mm_last_turn = base;
+    mm_last_turn.buffs.muscle_memory = 1;
+    let rapid_fail_last = ExpertSim::apply_step(
+        &mm_last_turn,
+        &spec,
+        ExpertAction::RapidSynthesis,
+        false,
+        CraftCondition::Normal,
+    )
+    .expect("failed RapidSynthesis on last turn of MuscleMemory");
+    assert_eq!(rapid_fail_last.next_state.buffs.muscle_memory, 0);
+
+    // Succeeded RapidSynthesis clears MuscleMemory immediately.
+    let rapid_ok = ExpertSim::apply_step(
+        &mm_state,
+        &spec,
+        ExpertAction::RapidSynthesis,
+        true,
+        CraftCondition::Normal,
+    )
+    .expect("succeeded RapidSynthesis must be legal");
+    assert!(rapid_ok.progress_gain > 0);
+    assert_eq!(rapid_ok.next_state.buffs.muscle_memory, 0);
+
+    // 2. HastyTouch failure preserves GreatStrides and only decrements it by 1 at turn end.
+    let mut gs_state = base;
+    gs_state.buffs.great_strides = 3;
+    let hasty_fail = ExpertSim::apply_step(
+        &gs_state,
+        &spec,
+        ExpertAction::HastyTouch,
+        false,
+        CraftCondition::Normal,
+    )
+    .expect("failed HastyTouch must be legal");
+    assert_eq!(hasty_fail.quality_gain, 0);
+    assert_eq!(hasty_fail.next_state.buffs.great_strides, 2);
+
+    // Succeeded HastyTouch clears GreatStrides immediately.
+    let hasty_ok = ExpertSim::apply_step(
+        &gs_state,
+        &spec,
+        ExpertAction::HastyTouch,
+        true,
+        CraftCondition::Normal,
+    )
+    .expect("succeeded HastyTouch must be legal");
+    assert!(hasty_ok.quality_gain > 0);
+    assert_eq!(hasty_ok.next_state.buffs.great_strides, 0);
+
+    // 3. DaringTouch failure preserves GreatStrides and only decrements it by 1 at turn end.
+    let mut daring_state = base;
+    daring_state.buffs.great_strides = 3;
+    daring_state.buffs.expedience = true;
+    let daring_fail = ExpertSim::apply_step(
+        &daring_state,
+        &spec,
+        ExpertAction::DaringTouch,
+        false,
+        CraftCondition::Normal,
+    )
+    .expect("failed DaringTouch must be legal");
+    assert_eq!(daring_fail.quality_gain, 0);
+    assert_eq!(daring_fail.next_state.buffs.great_strides, 2);
+    assert!(!daring_fail.next_state.buffs.expedience);
+
+    // Succeeded DaringTouch clears GreatStrides immediately.
+    let daring_ok = ExpertSim::apply_step(
+        &daring_state,
+        &spec,
+        ExpertAction::DaringTouch,
+        true,
+        CraftCondition::Normal,
+    )
+    .expect("succeeded DaringTouch must be legal");
+    assert!(daring_ok.quality_gain > 0);
+    assert_eq!(daring_ok.next_state.buffs.great_strides, 0);
+}

@@ -252,3 +252,69 @@ fn expv_v1_to_v5_roundtrip_sh_det_conservation_and_specialist_blocking() {
         "model-v1.1"
     );
 }
+
+#[test]
+fn set_seed_with_reset_search_cache_replays_deterministically() {
+    let default_prof = CrafterProfile::default();
+    let spec = damaged_waterway_component_preset(&default_prof);
+    let mut state = ExpertState::initial(&spec);
+    state.step = 3;
+    state.durability = 50;
+    state.cp = 580;
+
+    let net = Arc::new(MlpPolicyValueEvaluator::new(
+        ResMlpModel::zeros_with_version(WEIGHTS_FORMAT_VERSION_V5, 16, 1),
+        None,
+    ));
+    let mut solver = ExpertOnlineSolver::rl_sh_det(
+        net,
+        ExpertSolverConfig {
+            budget_ms: 40,
+            num_threads: 1,
+            top_k: 5,
+            seed: 1001,
+            enable_tree_reuse: true,
+            ..Default::default()
+        },
+    )
+    .with_sh_det_config(ShDetConfig {
+        max_considered_actions: 8,
+        c_visit: 50.0,
+        c_scale: 0.10,
+        rescale_q: false,
+        interior_selection: GumbelInteriorSelection::DualPuct,
+        max_sims: Some(48),
+    });
+
+    let out_a1 = solver.solve(&state, &spec);
+
+    // Switch to another seed on the same reused Arena, then switch back to 1001.
+    solver.reset_search_cache();
+    solver.set_seed(2002);
+    assert_eq!(solver.config().seed, 2002);
+    let _out_b = solver.solve(&state, &spec);
+
+    solver.reset_search_cache();
+    solver.set_seed(1001);
+    assert_eq!(solver.config().seed, 1001);
+    let out_a2 = solver.solve(&state, &spec);
+
+    assert_eq!(out_a1.simulations, 48);
+    assert_eq!(out_a1.simulations, out_a2.simulations);
+    assert_eq!(out_a1.recommendations.len(), out_a2.recommendations.len());
+    for (r1, r2) in out_a1
+        .recommendations
+        .iter()
+        .zip(out_a2.recommendations.iter())
+    {
+        assert_eq!(r1.action, r2.action);
+        assert_eq!(r1.visits, r2.visits);
+        assert_eq!(r1.expected_quality, r2.expected_quality);
+        assert_eq!(r1.max_quality_prob.to_bits(), r2.max_quality_prob.to_bits());
+        assert_eq!(r1.completion_prob.to_bits(), r2.completion_prob.to_bits());
+        assert_eq!(
+            r1.policy_prior.map(f32::to_bits),
+            r2.policy_prior.map(f32::to_bits)
+        );
+    }
+}

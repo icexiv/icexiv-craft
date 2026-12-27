@@ -1760,6 +1760,11 @@ impl ExpertOnlineSolver {
         }
     }
 
+    /// 更新搜索 RNG 种子（供持久化复用 Arena 的调用方在新对局开始时重置随机流）
+    pub fn set_seed(&mut self, seed: u64) {
+        self.config.seed = seed;
+    }
+
     pub fn config(&self) -> &ExpertSolverConfig {
         &self.config
     }

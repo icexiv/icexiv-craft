@@ -1,0 +1,836 @@
+{
+  "schema_version": 1,
+  "name": "val_ood_v1",
+  "description": "Deterministic 480-episode OOD validation suite spanning 8 unseen sub-buckets (60 episodes/bucket) with strictly zero overlap against bench56_holdout.json.",
+  "master_seed": 20261227,
+  "total_buckets": 8,
+  "total_episodes": 480,
+  "holdout_reference": "training/bench56_holdout.json",
+  "buckets": [
+    {
+      "bucket_id": "b1_lv50_64_no_manip",
+      "title": "Lv50-64 Without Manipulation",
+      "description": "Early-game recipes (Lv50-64) with Manipulation locked, testing Master's Mend / Waste Not durability economy.",
+      "target_episodes": 60,
+      "cases": [
+        {
+          "case_id": "b1_lv50_no_manip_hq_a",
+          "recipe_id": 910101,
+          "rlvl": 52,
+          "job_level": 52,
+          "max_progress": 205,
+          "max_quality": 2150,
+          "max_durability": 80,
+          "craftsmanship": 410,
+          "control": 385,
+          "max_cp": 345,
+          "has_manipulation": false,
+          "is_expert": false,
+          "condition_model": "standard_arr",
+          "objective": "hq_max_quality",
+          "utility_weights": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "speed_pref_u": 0.25,
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 16859853977587976329
+        },
+        {
+          "case_id": "b1_lv58_no_manip_hq_b",
+          "recipe_id": 910102,
+          "rlvl": 139,
+          "job_level": 58,
+          "max_progress": 520,
+          "max_quality": 2650,
+          "max_durability": 70,
+          "craftsmanship": 690,
+          "control": 650,
+          "max_cp": 390,
+          "has_manipulation": false,
+          "is_expert": false,
+          "condition_model": "standard_hw",
+          "objective": "hq_max_quality",
+          "utility_weights": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "speed_pref_u": 0.5,
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 12330065714898865361
+        },
+        {
+          "case_id": "b1_lv64_no_manip_collectable",
+          "recipe_id": 910103,
+          "rlvl": 265,
+          "job_level": 64,
+          "max_progress": 960,
+          "max_quality": 3550,
+          "max_durability": 70,
+          "craftsmanship": 980,
+          "control": 920,
+          "max_cp": 430,
+          "has_manipulation": false,
+          "is_expert": false,
+          "condition_model": "standard_sb_qa",
+          "objective": "collectable_tiers",
+          "quality_tiers": [
+            1800,
+            2600,
+            3550
+          ],
+          "utility_weights": [
+            0.0,
+            0.25,
+            0.3,
+            0.45
+          ],
+          "speed_pref_u": 0.0,
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 5470747600425387272
+        }
+      ]
+    },
+    {
+      "bucket_id": "b2_lv65_89_historical",
+      "title": "Lv65-89 Historical Progression",
+      "description": "Unseen Stormblood/Shadowbringers/Endwalker leveling and master recipes spanning Lv65-89.",
+      "target_episodes": 60,
+      "cases": [
+        {
+          "case_id": "b2_lv68_sb_mid",
+          "recipe_id": 910201,
+          "rlvl": 285,
+          "job_level": 68,
+          "max_progress": 1040,
+          "max_quality": 3720,
+          "max_durability": 70,
+          "craftsmanship": 1220,
+          "control": 1160,
+          "max_cp": 460,
+          "has_manipulation": true,
+          "is_expert": false,
+          "condition_model": "standard_sb_qa",
+          "objective": "hq_max_quality",
+          "utility_weights": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "speed_pref_u": 0.5,
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 15462624285765175289
+        },
+        {
+          "case_id": "b2_lv78_shb_master",
+          "recipe_id": 910202,
+          "rlvl": 418,
+          "job_level": 78,
+          "max_progress": 1920,
+          "max_quality": 6400,
+          "max_durability": 70,
+          "craftsmanship": 2180,
+          "control": 2050,
+          "max_cp": 530,
+          "has_manipulation": true,
+          "is_expert": false,
+          "condition_model": "standard_shb",
+          "objective": "hq_max_quality",
+          "utility_weights": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "speed_pref_u": 0.25,
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 5982225119044106469
+        },
+        {
+          "case_id": "b2_lv88_ew_collectable",
+          "recipe_id": 910203,
+          "rlvl": 545,
+          "job_level": 88,
+          "max_progress": 3420,
+          "max_quality": 8900,
+          "max_durability": 70,
+          "craftsmanship": 3180,
+          "control": 3020,
+          "max_cp": 595,
+          "has_manipulation": true,
+          "is_expert": false,
+          "condition_model": "standard_ew",
+          "objective": "collectable_tiers",
+          "quality_tiers": [
+            4800,
+            6800,
+            8900
+          ],
+          "utility_weights": [
+            0.0,
+            0.25,
+            0.3,
+            0.45
+          ],
+          "speed_pref_u": 0.5,
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 8939276025222964286
+        }
+      ]
+    },
+    {
+      "bucket_id": "b3_trained_eye_final_appraisal",
+      "title": "TrainedEye and FinalAppraisal Mechanics",
+      "description": "Scenarios testing TrainedEye instant quality cap on lower-level recipes and FinalAppraisal progress clamping.",
+      "target_episodes": 60,
+      "cases": [
+        {
+          "case_id": "b3_trained_eye_lv100_on_lv80",
+          "recipe_id": 910301,
+          "rlvl": 465,
+          "job_level": 100,
+          "max_progress": 2450,
+          "max_quality": 7600,
+          "max_durability": 70,
+          "craftsmanship": 5100,
+          "control": 4950,
+          "max_cp": 680,
+          "has_manipulation": true,
+          "is_expert": false,
+          "condition_model": "standard_7x",
+          "objective": "hq_max_quality",
+          "utility_weights": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "speed_pref_u": 0.85,
+          "required_actions_probe": [
+            "TrainedEye"
+          ],
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 5875113991561256696
+        },
+        {
+          "case_id": "b3_final_appraisal_tight_progress",
+          "recipe_id": 910302,
+          "rlvl": 715,
+          "job_level": 100,
+          "max_progress": 5400,
+          "max_quality": 18200,
+          "max_durability": 65,
+          "craftsmanship": 5380,
+          "control": 4980,
+          "max_cp": 710,
+          "has_manipulation": true,
+          "is_expert": false,
+          "condition_model": "standard_7x",
+          "objective": "hq_max_quality",
+          "utility_weights": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "speed_pref_u": 0.25,
+          "required_actions_probe": [
+            "FinalAppraisal"
+          ],
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 16379789389645466101
+        },
+        {
+          "case_id": "b3_final_appraisal_expert_guard",
+          "recipe_id": 910303,
+          "rlvl": 762,
+          "job_level": 100,
+          "max_progress": 8450,
+          "max_quality": 25800,
+          "max_durability": 60,
+          "craftsmanship": 5560,
+          "control": 5320,
+          "max_cp": 745,
+          "has_manipulation": true,
+          "is_expert": true,
+          "condition_model": "expert_no_hmm_malleable_primed",
+          "objective": "hard_threshold",
+          "quality_tiers": [
+            25800,
+            25800,
+            25800
+          ],
+          "utility_weights": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "speed_pref_u": 0.0,
+          "required_actions_probe": [
+            "FinalAppraisal"
+          ],
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 12804547091746668098
+        }
+      ]
+    },
+    {
+      "bucket_id": "b4_diverse_expert_robust_and_no_hmm",
+      "title": "Diverse High-Difficulty Expert (Robust HMM and Non-HMM)",
+      "description": "Unseen expert recipes mixing 2-turn Robust HMM and non-HMM expert orb tables across varied progress/quality ratios.",
+      "target_episodes": 60,
+      "cases": [
+        {
+          "case_id": "b4_expert_robust_2turn_hmm_a",
+          "recipe_id": 910401,
+          "rlvl": 778,
+          "job_level": 100,
+          "max_progress": 11800,
+          "max_quality": 32400,
+          "max_durability": 65,
+          "craftsmanship": 5680,
+          "control": 5460,
+          "max_cp": 760,
+          "has_manipulation": true,
+          "is_expert": true,
+          "condition_model": "robust_2turn_hmm",
+          "objective": "hard_threshold",
+          "quality_tiers": [
+            32400,
+            32400,
+            32400
+          ],
+          "utility_weights": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "speed_pref_u": 0.0,
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 18416236688558377624
+        },
+        {
+          "case_id": "b4_expert_no_hmm_good_omen",
+          "recipe_id": 910402,
+          "rlvl": 766,
+          "job_level": 100,
+          "max_progress": 10650,
+          "max_quality": 28900,
+          "max_durability": 65,
+          "craftsmanship": 5580,
+          "control": 5380,
+          "max_cp": 745,
+          "has_manipulation": true,
+          "is_expert": true,
+          "condition_model": "expert_no_hmm_good_omen",
+          "objective": "hard_threshold",
+          "quality_tiers": [
+            28900,
+            28900,
+            28900
+          ],
+          "utility_weights": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "speed_pref_u": 0.15,
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 3521395300156197635
+        },
+        {
+          "case_id": "b4_expert_no_hmm_centered_pliant",
+          "recipe_id": 910403,
+          "rlvl": 734,
+          "job_level": 100,
+          "max_progress": 9450,
+          "max_quality": 24600,
+          "max_durability": 55,
+          "craftsmanship": 5420,
+          "control": 5180,
+          "max_cp": 725,
+          "has_manipulation": true,
+          "is_expert": true,
+          "condition_model": "expert_no_hmm_centered_pliant",
+          "objective": "collectable_tiers",
+          "quality_tiers": [
+            14000,
+            19500,
+            24600
+          ],
+          "utility_weights": [
+            0.0,
+            0.25,
+            0.3,
+            0.45
+          ],
+          "speed_pref_u": 0.25,
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 11525842827627326539
+        }
+      ]
+    },
+    {
+      "bucket_id": "b5_fragile_durability_20_45",
+      "title": "Fragile Durability (D20-D45)",
+      "description": "Low-durability stress tests (D=25, D=30, D=40) requiring tight ImmaculateMend / WasteNot / TrainedPerfection sequencing.",
+      "target_episodes": 60,
+      "cases": [
+        {
+          "case_id": "b5_fragile_d25_expert",
+          "recipe_id": 910501,
+          "rlvl": 745,
+          "job_level": 100,
+          "max_progress": 5150,
+          "max_quality": 16200,
+          "max_durability": 25,
+          "craftsmanship": 5480,
+          "control": 5240,
+          "max_cp": 735,
+          "has_manipulation": true,
+          "is_expert": true,
+          "condition_model": "expert_no_hmm_sturdy_pliant",
+          "objective": "hard_threshold",
+          "quality_tiers": [
+            16200,
+            16200,
+            16200
+          ],
+          "utility_weights": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "speed_pref_u": 0.0,
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 4750593391991452738
+        },
+        {
+          "case_id": "b5_fragile_d30_hq",
+          "recipe_id": 910502,
+          "rlvl": 758,
+          "job_level": 100,
+          "max_progress": 5950,
+          "max_quality": 17800,
+          "max_durability": 30,
+          "craftsmanship": 5520,
+          "control": 5290,
+          "max_cp": 740,
+          "has_manipulation": true,
+          "is_expert": false,
+          "condition_model": "standard_7x",
+          "objective": "hq_max_quality",
+          "utility_weights": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "speed_pref_u": 0.25,
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 3056778893055248805
+        },
+        {
+          "case_id": "b5_fragile_d40_expert_tiers",
+          "recipe_id": 910503,
+          "rlvl": 772,
+          "job_level": 100,
+          "max_progress": 6750,
+          "max_quality": 21400,
+          "max_durability": 40,
+          "craftsmanship": 5610,
+          "control": 5390,
+          "max_cp": 750,
+          "has_manipulation": true,
+          "is_expert": true,
+          "condition_model": "robust_2turn_hmm",
+          "objective": "collectable_tiers",
+          "quality_tiers": [
+            12000,
+            16800,
+            21400
+          ],
+          "utility_weights": [
+            0.0,
+            0.25,
+            0.3,
+            0.45
+          ],
+          "speed_pref_u": 0.25,
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 11839738073053630203
+        }
+      ]
+    },
+    {
+      "bucket_id": "b6_cosmic_dual_duty_ssh_mm",
+      "title": "Cosmic Dual Duty Actions (SSH + MM)",
+      "description": "Cosmic exploration missions enabling both StellarSteadyHand (SSH) and MaterialMiracle (MM) duty actions.",
+      "target_episodes": 60,
+      "cases": [
+        {
+          "case_id": "b6_cosmic_ssh_mm_collectable",
+          "recipe_id": 910601,
+          "rlvl": 773,
+          "job_level": 100,
+          "max_progress": 8200,
+          "max_quality": 24400,
+          "max_durability": 50,
+          "craftsmanship": 5620,
+          "control": 5400,
+          "max_cp": 750,
+          "has_manipulation": true,
+          "is_expert": true,
+          "is_cosmic": true,
+          "condition_model": "expert_no_hmm_malleable_primed",
+          "objective": "cosmic_collectable",
+          "quality_tiers": [
+            13500,
+            19000,
+            24400
+          ],
+          "utility_weights": [
+            0.0,
+            0.25,
+            0.3,
+            0.45
+          ],
+          "speed_pref_u": 0.35,
+          "duty_actions": [
+            "StellarSteadyHand",
+            "MaterialMiracle"
+          ],
+          "stellar_steady_hand_charges": 2,
+          "material_miracle_charges": 1,
+          "episodes": 20,
+          "seed": 18358325824855107456
+        },
+        {
+          "case_id": "b6_cosmic_ssh_mm_hard_d65",
+          "recipe_id": 910602,
+          "rlvl": 777,
+          "job_level": 100,
+          "max_progress": 11600,
+          "max_quality": 30800,
+          "max_durability": 65,
+          "craftsmanship": 5660,
+          "control": 5450,
+          "max_cp": 755,
+          "has_manipulation": true,
+          "is_expert": true,
+          "is_cosmic": true,
+          "condition_model": "robust_2turn_hmm",
+          "objective": "hard_threshold",
+          "quality_tiers": [
+            30800,
+            30800,
+            30800
+          ],
+          "utility_weights": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "speed_pref_u": 0.0,
+          "duty_actions": [
+            "StellarSteadyHand",
+            "MaterialMiracle"
+          ],
+          "stellar_steady_hand_charges": 3,
+          "material_miracle_charges": 2,
+          "episodes": 20,
+          "seed": 16015086214773593600
+        },
+        {
+          "case_id": "b6_cosmic_ssh_mm_speed_d45",
+          "recipe_id": 910603,
+          "rlvl": 768,
+          "job_level": 100,
+          "max_progress": 7300,
+          "max_quality": 20600,
+          "max_durability": 45,
+          "craftsmanship": 5600,
+          "control": 5380,
+          "max_cp": 748,
+          "has_manipulation": true,
+          "is_expert": false,
+          "is_cosmic": true,
+          "condition_model": "standard_7x",
+          "objective": "cosmic_collectable",
+          "quality_tiers": [
+            11000,
+            15800,
+            20600
+          ],
+          "utility_weights": [
+            0.0,
+            0.2,
+            0.3,
+            0.5
+          ],
+          "speed_pref_u": 0.75,
+          "duty_actions": [
+            "StellarSteadyHand",
+            "MaterialMiracle"
+          ],
+          "stellar_steady_hand_charges": 2,
+          "material_miracle_charges": 1,
+          "episodes": 20,
+          "seed": 3686996838836846327
+        }
+      ]
+    },
+    {
+      "bucket_id": "b7_multitier_toptier_and_u_elasticity",
+      "title": "MultiTier <-> TopTier Switching and Speed Elasticity u",
+      "description": "Paired identical-recipe probes testing Root-Folded FiLM policy switching between MultiTier/TopTier and u=0.0 vs u=1.0.",
+      "target_episodes": 60,
+      "cases": [
+        {
+          "case_id": "b7_paired_multitier_u00",
+          "pair_group": "b7_pair_tiers",
+          "recipe_id": 910701,
+          "rlvl": 764,
+          "job_level": 100,
+          "max_progress": 9850,
+          "max_quality": 26400,
+          "max_durability": 65,
+          "craftsmanship": 5540,
+          "control": 5310,
+          "max_cp": 740,
+          "has_manipulation": true,
+          "is_expert": true,
+          "condition_model": "expert_no_hmm_malleable_primed",
+          "objective": "collectable_tiers",
+          "quality_tiers": [
+            14500,
+            20500,
+            26400
+          ],
+          "utility_weights": [
+            0.0,
+            0.25,
+            0.3,
+            0.45
+          ],
+          "speed_pref_u": 0.0,
+          "duty_actions": [],
+          "episodes": 15,
+          "seed": 4551721172951827280
+        },
+        {
+          "case_id": "b7_paired_toptier_u00",
+          "pair_group": "b7_pair_tiers",
+          "recipe_id": 910701,
+          "rlvl": 764,
+          "job_level": 100,
+          "max_progress": 9850,
+          "max_quality": 26400,
+          "max_durability": 65,
+          "craftsmanship": 5540,
+          "control": 5310,
+          "max_cp": 740,
+          "has_manipulation": true,
+          "is_expert": true,
+          "condition_model": "expert_no_hmm_malleable_primed",
+          "objective": "hard_threshold",
+          "quality_tiers": [
+            14500,
+            20500,
+            26400
+          ],
+          "utility_weights": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "speed_pref_u": 0.0,
+          "duty_actions": [],
+          "episodes": 15,
+          "seed": 13810200007622271521
+        },
+        {
+          "case_id": "b7_paired_u_elasticity_slow",
+          "pair_group": "b7_pair_speed",
+          "recipe_id": 910702,
+          "rlvl": 756,
+          "job_level": 100,
+          "max_progress": 8900,
+          "max_quality": 21800,
+          "max_durability": 75,
+          "craftsmanship": 5560,
+          "control": 5340,
+          "max_cp": 745,
+          "has_manipulation": true,
+          "is_expert": false,
+          "condition_model": "standard_7x",
+          "objective": "hq_max_quality",
+          "utility_weights": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "speed_pref_u": 0.0,
+          "duty_actions": [],
+          "episodes": 15,
+          "seed": 1983830063339747797
+        },
+        {
+          "case_id": "b7_paired_u_elasticity_fast",
+          "pair_group": "b7_pair_speed",
+          "recipe_id": 910702,
+          "rlvl": 756,
+          "job_level": 100,
+          "max_progress": 8900,
+          "max_quality": 21800,
+          "max_durability": 75,
+          "craftsmanship": 5560,
+          "control": 5340,
+          "max_cp": 745,
+          "has_manipulation": true,
+          "is_expert": false,
+          "condition_model": "standard_7x",
+          "objective": "hq_max_quality",
+          "utility_weights": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "speed_pref_u": 1.0,
+          "duty_actions": [],
+          "episodes": 15,
+          "seed": 14780186244185754377
+        }
+      ]
+    },
+    {
+      "bucket_id": "b8_8x_extrapolation_lv110",
+      "title": "8.0 Extrapolation (Lv110, CP 900-1150, D90-100)",
+      "description": "Forward-extrapolation recipes simulating 8.x Lv110 crafters with high CP (900-1150), high durability (90-100), and >80-step horizons.",
+      "target_episodes": 60,
+      "cases": [
+        {
+          "case_id": "b8_lv110_cp920_d90_hq",
+          "recipe_id": 910801,
+          "rlvl": 810,
+          "job_level": 110,
+          "max_progress": 14800,
+          "max_quality": 34000,
+          "max_durability": 90,
+          "craftsmanship": 7100,
+          "control": 6850,
+          "max_cp": 920,
+          "has_manipulation": true,
+          "is_expert": false,
+          "condition_model": "standard_8x_extrap",
+          "objective": "hq_max_quality",
+          "utility_weights": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "speed_pref_u": 0.25,
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 16123270932578319592
+        },
+        {
+          "case_id": "b8_lv110_cp1040_d95_expert",
+          "recipe_id": 910802,
+          "rlvl": 835,
+          "job_level": 110,
+          "max_progress": 19500,
+          "max_quality": 49000,
+          "max_durability": 95,
+          "craftsmanship": 7650,
+          "control": 7400,
+          "max_cp": 1040,
+          "has_manipulation": true,
+          "is_expert": true,
+          "condition_model": "robust_2turn_hmm",
+          "objective": "hard_threshold",
+          "quality_tiers": [
+            49000,
+            49000,
+            49000
+          ],
+          "utility_weights": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "speed_pref_u": 0.0,
+          "duty_actions": [],
+          "episodes": 20,
+          "seed": 12325589062211247896
+        },
+        {
+          "case_id": "b8_lv110_cp1150_d100_long_tiers",
+          "recipe_id": 910803,
+          "rlvl": 850,
+          "job_level": 110,
+          "max_progress": 23200,
+          "max_quality": 58500,
+          "max_durability": 100,
+          "craftsmanship": 8100,
+          "control": 7850,
+          "max_cp": 1150,
+          "has_manipulation": true,
+          "is_expert": true,
+          "condition_model": "expert_no_hmm_malleable_primed",
+          "objective": "collectable_tiers",
+          "quality_tiers": [
+            32000,
+            45000,
+            58500
+          ],
+          "utility_weights": [
+            0.0,
+            0.25,
+            0.3,
+            0.45
+          ],
+          "speed_pref_u": 0.5,
+          "duty_actions": [
+            "StellarSteadyHand",
+            "MaterialMiracle"
+          ],
+          "stellar_steady_hand_charges": 2,
+          "material_miracle_charges": 1,
+          "episodes": 20,
+          "seed": 12764829737136230450
+        }
+      ]
+    }
+  ]
+}

@@ -753,6 +753,7 @@ fn sample_mechanics_for_task(
     is_expert: bool,
     max_quality: u32,
     entry_ssh_charges: u8,
+    entry_mm_charges: u8,
     rng: &mut FastRng,
 ) -> MechanicTags {
     let splendorous_good_bonus = rng.next_f32() < 0.45;
@@ -766,7 +767,9 @@ fn sample_mechanics_for_task(
     } else {
         0
     };
-    let material_miracle_charges = if job_level >= 90 && rng.next_f32() < 0.22 {
+    let material_miracle_charges = if entry_mm_charges > 0 && job_level >= 90 {
+        entry_mm_charges.min(4)
+    } else if job_level >= 90 && rng.next_f32() < 0.22 {
         (1 + rng.gen_usize(4)) as u8
     } else {
         0
@@ -922,9 +925,10 @@ pub(crate) fn instantiate_clean_exd_entry(
         r.is_expert,
         max_quality,
         r.stellar_steady_hand_charges,
+        r.material_miracle_charges,
         rng,
     );
-    if job_level < rr.job_level.saturating_add(10) {
+    if rr.job_level == 0 || job_level < rr.job_level.saturating_add(10) {
         mechanics.trained_eye_eligible = false;
     }
 
@@ -1028,7 +1032,9 @@ pub(crate) fn instantiate_clean_exd_entry(
         } else {
             None
         },
+        recipe_job_level: rr.job_level,
         stellar_steady_hand_charges: mechanics.ssh_charges,
+        material_miracle_charges: mechanics.material_miracle_charges,
         match_source: RecipeMatchSource::ManualPreset,
         splendorous_good_bonus: mechanics.splendorous_good_bonus,
         quality_tiers,
@@ -1185,7 +1191,7 @@ pub fn sample_wing_b_task(tier: LevelTier, rng: &mut FastRng) -> CurriculumTaskV
         ((tilde_q0 * base_quality as f32).round() as u32).max(base_quality * 8)
     };
 
-    let mechanics = sample_mechanics_for_task(job_level, is_expert, raw_max_quality, 0, rng);
+    let mechanics = sample_mechanics_for_task(job_level, is_expert, raw_max_quality, 0, 0, rng);
     if mechanics.final_appraisal_scenario {
         tilde_p0 = rng.gen_range_f32(3.5, 9.5);
     }
@@ -1222,6 +1228,12 @@ pub fn sample_wing_b_task(tier: LevelTier, rng: &mut FastRng) -> CurriculumTaskV
         sample_utility_and_tiers(raw_max_quality, is_expert, rng);
     let manipulation_unlocked = job_level >= 65 && (job_level >= 72 || rng.next_f32() < 0.80);
 
+    let recipe_job_level = if mechanics.trained_eye_eligible {
+        job_level.saturating_sub(15).max(1)
+    } else {
+        job_level
+    };
+
     let spec = ExpertRecipeSpec {
         name_cn: format!(
             "课程v1(Lv{job_level},D{max_durability},CP{max_cp}{})",
@@ -1246,7 +1258,9 @@ pub fn sample_wing_b_task(tier: LevelTier, rng: &mut FastRng) -> CurriculumTaskV
         } else {
             None
         },
+        recipe_job_level,
         stellar_steady_hand_charges: mechanics.ssh_charges,
+        material_miracle_charges: mechanics.material_miracle_charges,
         match_source: RecipeMatchSource::ManualPreset,
         splendorous_good_bonus: mechanics.splendorous_good_bonus,
         quality_tiers,
@@ -1424,6 +1438,16 @@ mod tests {
             if t.mechanics.material_miracle_charges > 0 {
                 mm_nonzero += 1;
                 assert!(t.mechanics.material_miracle_charges <= 4);
+                assert_eq!(
+                    s.material_miracle_charges,
+                    t.mechanics.material_miracle_charges
+                );
+                let init_st = crate::sim::ExpertState::initial(s);
+                assert!(crate::sim::ExpertSim::is_legal(
+                    &init_st,
+                    s,
+                    crate::sim::ExpertAction::MaterialMiracle
+                ));
             }
             if t.mechanics.final_appraisal_scenario {
                 fa_count += 1;
@@ -1431,6 +1455,13 @@ mod tests {
             if t.mechanics.trained_eye_eligible {
                 te_count += 1;
                 assert!(!s.is_expert);
+                assert!(s.recipe_job_level > 0 && s.job_level >= s.recipe_job_level + 10);
+                let init_st = crate::sim::ExpertState::initial(s);
+                assert!(crate::sim::ExpertSim::is_legal(
+                    &init_st,
+                    s,
+                    crate::sim::ExpertAction::TrainedEye
+                ));
             }
             if t.mechanics.splendorous_good_bonus {
                 splend_count += 1;

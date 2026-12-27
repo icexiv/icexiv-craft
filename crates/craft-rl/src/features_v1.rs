@@ -34,20 +34,24 @@ pub const ICXV_COND_GROUP_DIM: usize = 7;
 /// Maximum bounded steps for the O(1) lightweight greedy finish check (strictly no DFS).
 const LIGHTWEIGHT_GREEDY_MAX_STEPS: u8 = 12;
 
-/// Clean extension input view over `&ExpertState` exposing optional M1 fields
-/// (`FinalAppraisal`, `MaterialMiracle`, `TrainedEye`) and search horizon without
-/// requiring immediate changes to `craft-sim`.
+/// Clean extension input view over `&ExpertState` directly reading M1 fields
+/// (`state.buffs.final_appraisal`, `state.material_miracle_left`, `state.material_miracle_charges`)
+/// and exposing optional overrides + search horizon.
 #[derive(Debug, Clone, Copy)]
 pub struct CraftStateExtView<'a> {
     pub state: &'a ExpertState,
     /// Remaining turns of `FinalAppraisal` (0 if inactive; up to 5 or 7 with Primed).
     pub final_appraisal: u8,
-    /// Remaining turns of `MaterialMiracle` (0 if inactive; up to 45 or 47 with Primed).
+    /// Remaining seconds of `MaterialMiracle` (0 if inactive; up to 45).
     pub material_miracle_left: u8,
+    /// Remaining `MaterialMiracle` charges (`0..=4`; read directly from `state.material_miracle_charges`).
+    pub material_miracle_charges: u8,
     /// Whether `MaterialMiracle` is available to cast in this craft.
     pub material_miracle_available: bool,
     /// Whether `TrainedEye` is currently eligible (step 1, non-expert, job_level >= recipe_job_level + 10).
     pub trained_eye_available: bool,
+    /// Optional explicit override for `TrainedEye` (`None` auto-checks `ExpertSim::is_legal(..., TrainedEye)`).
+    trained_eye_override: Option<bool>,
     /// Remaining step horizon (`None` = unlimited horizon).
     pub max_steps_remaining: Option<u16>,
     /// Optional explicit `can_hq` override (`None` infers `spec.max_quality > 0`).
@@ -59,10 +63,30 @@ impl<'a> CraftStateExtView<'a> {
     pub const fn from_state(state: &'a ExpertState) -> Self {
         Self {
             state,
-            final_appraisal: 0,
-            material_miracle_left: 0,
-            material_miracle_available: false,
+            final_appraisal: state.buffs.final_appraisal,
+            material_miracle_left: state.material_miracle_left,
+            material_miracle_charges: state.material_miracle_charges,
+            material_miracle_available: state.material_miracle_charges > 0,
             trained_eye_available: false,
+            trained_eye_override: None,
+            max_steps_remaining: None,
+            can_hq: None,
+        }
+    }
+
+    /// Construct a view directly from `(&ExpertState, &ExpertRecipeSpec)`, resolving
+    /// `FinalAppraisal`, `MaterialMiracle`, and `TrainedEye` legality against M1 physics.
+    #[inline]
+    pub fn from_state_and_spec(state: &'a ExpertState, spec: &ExpertRecipeSpec) -> Self {
+        let te = ExpertSim::is_legal(state, spec, ExpertAction::TrainedEye);
+        Self {
+            state,
+            final_appraisal: state.buffs.final_appraisal,
+            material_miracle_left: state.material_miracle_left,
+            material_miracle_charges: state.material_miracle_charges,
+            material_miracle_available: state.material_miracle_charges > 0,
+            trained_eye_available: te,
+            trained_eye_override: Some(te),
             max_steps_remaining: None,
             can_hq: None,
         }
@@ -78,12 +102,23 @@ impl<'a> CraftStateExtView<'a> {
     pub const fn with_material_miracle(mut self, left: u8, available: bool) -> Self {
         self.material_miracle_left = left;
         self.material_miracle_available = available;
+        if !available {
+            self.material_miracle_charges = 0;
+        }
+        self
+    }
+
+    #[inline]
+    pub const fn with_material_miracle_charges(mut self, charges: u8) -> Self {
+        self.material_miracle_charges = charges;
+        self.material_miracle_available = charges > 0;
         self
     }
 
     #[inline]
     pub const fn with_trained_eye(mut self, available: bool) -> Self {
         self.trained_eye_available = available;
+        self.trained_eye_override = Some(available);
         self
     }
 
@@ -392,6 +427,18 @@ impl StaticFeatureContextV1 {
         &self.template
     }
 
+    /// Directly encode `(&ExpertState, max_steps_remaining)` using real M1 state & spec fields.
+    #[inline]
+    pub fn encode_state(
+        &self,
+        state: &ExpertState,
+        max_steps_remaining: Option<u16>,
+    ) -> [f32; ICXV_FEATURE_DIM_V1] {
+        let view = CraftStateExtView::from_state_and_spec(state, &self.spec)
+            .with_horizon(max_steps_remaining);
+        self.encode(view)
+    }
+
     /// Encode a dynamic state view into the 128-dim saturation-free feature vector.
     pub fn encode(&self, view: CraftStateExtView<'_>) -> [f32; ICXV_FEATURE_DIM_V1] {
         let mut f = self.template;
@@ -519,22 +566,29 @@ impl StaticFeatureContextV1 {
         };
         // f[56], f[57] already in template
         f[58] = if view.material_miracle_available {
-            1.0
+            log1p_scale(f32::from(view.material_miracle_charges.max(1)), 3.0)
         } else {
             0.0
         };
-        f[59] = if view.trained_eye_available { 1.0 } else { 0.0 };
+        let trained_eye_legal = view
+            .trained_eye_override
+            .unwrap_or_else(|| ExpertSim::is_legal(state, spec, ExpertAction::TrainedEye));
+        f[59] = if trained_eye_legal { 1.0 } else { 0.0 };
 
         // ---- Group 5 [60..70): Current observed condition one-hot (10d) ----
         f[60 + condition_index(state.condition)] = 1.0;
 
         // ---- Group 6 [70..80): Next-step exact conditional transition distribution (10d) ----
+        // Real MaterialMiracle 6-orb distribution override when material_miracle_left > 0.
         let mut next_buf = [(CraftCondition::Normal, 0.0f32); 10];
-        let next_len = spec.conditions.write_next_distribution_with_streak(
-            state.condition,
-            state.sturdy_streak,
-            &mut next_buf,
-        );
+        let next_len = spec
+            .conditions
+            .write_next_distribution_with_streak_and_miracle(
+                state.condition,
+                state.sturdy_streak,
+                view.material_miracle_left > 0,
+                &mut next_buf,
+            );
         let mut next_sum = 0.0f32;
         for &(cond, prob) in &next_buf[..next_len] {
             let clamped = prob.max(0.0);
@@ -559,10 +613,13 @@ impl StaticFeatureContextV1 {
             None => 0.0,
         };
         // f[92], f[93], f[94] already in template
-        f[95] = spec
-            .conditions
-            .robust_belief_given_streak(state.condition, state.sturdy_streak)
-            .clamp(0.0, 1.0);
+        f[95] = if view.material_miracle_left > 0 {
+            0.0
+        } else {
+            spec.conditions
+                .robust_belief_given_streak(state.condition, state.sturdy_streak)
+                .clamp(0.0, 1.0)
+        };
         if let Some(can_hq) = view.can_hq {
             f[96] = if can_hq { 1.0 } else { 0.0 };
         }
@@ -572,7 +629,13 @@ impl StaticFeatureContextV1 {
             .max_steps_remaining
             .map(|h| h.min(120) as u8)
             .unwrap_or(120);
-        let finish_info = compute_lightweight_finish_features(state, spec, p, horizon_steps);
+        let finish_info = compute_lightweight_finish_features(
+            state,
+            spec,
+            p,
+            horizon_steps,
+            view.final_appraisal,
+        );
         f[97] = if finish_info.can_finish_lb { 1.0 } else { 0.0 };
         f[98] = if finish_info.can_finish_ub { 1.0 } else { 0.0 };
         f[99] = finish_info.slack_log_ratio;
@@ -585,8 +648,14 @@ impl StaticFeatureContextV1 {
         f[102] = log1p_scale(finish_info.vcp_slack, 200.0);
 
         // ---- Group 10 [103..109): O(1) analytic white-orb quality upper bound ----
-        let q_info =
-            compute_white_orb_quality_ub(state, spec, p, finish_info.vcp_slack, horizon_steps);
+        let q_info = compute_white_orb_quality_ub(
+            state,
+            spec,
+            p,
+            finish_info.vcp_slack,
+            horizon_steps,
+            trained_eye_legal,
+        );
         let q_ub_clamped = q_info.q_ub_white.min(spec.max_quality);
         f[103] = if self.q_ref > 1e-3 {
             (q_info.q_ub_white as f32 / self.q_ref).clamp(0.0, 2.0)
@@ -648,6 +717,21 @@ impl StaticFeatureContextV1 {
 
         f
     }
+}
+
+/// Standalone 128-dim saturation-free feature encoding entry point directly from
+/// `(&ExpertRecipeSpec, &ExpertState, ...)` using real M1 state & spec fields.
+pub fn encode_features_v1_state(
+    spec: &ExpertRecipeSpec,
+    state: &ExpertState,
+    quality_tiers: [u32; 3],
+    weights: UtilityWeights,
+    speed_pref_u: f32,
+    max_steps_remaining: Option<u16>,
+) -> [f32; ICXV_FEATURE_DIM_V1] {
+    let view =
+        CraftStateExtView::from_state_and_spec(state, spec).with_horizon(max_steps_remaining);
+    encode_features_v1(view, spec, quality_tiers, weights, speed_pref_u)
 }
 
 /// Standalone 128-dim saturation-free feature encoding entry point.
@@ -746,6 +830,7 @@ fn compute_lightweight_finish_features(
     spec: &ExpertRecipeSpec,
     p: &FastAnalyticParams,
     steps_rem: u8,
+    final_appraisal: u8,
 ) -> LightweightFinishInfo {
     let prog_rem = spec.max_progress.saturating_sub(state.progress);
     if prog_rem == 0 {
@@ -781,24 +866,26 @@ fn compute_lightweight_finish_features(
     };
     let vcp_slack = (v_budget - vcp_needed).max(0.0);
 
-    // 1-step deterministic finish check (including step-1 MuscleMemory and DelicateSynthesis)
+    // 1-step deterministic finish check (guarded: active FinalAppraisal clamps progress to max_progress - 1)
     let mut can_1step_finish = false;
-    for act in [
-        ExpertAction::BasicSynthesis,
-        ExpertAction::CarefulSynthesis,
-        ExpertAction::PrudentSynthesis,
-        ExpertAction::Groundwork,
-        ExpertAction::IntensiveSynthesis,
-        ExpertAction::RapidSynthesis,
-        ExpertAction::MuscleMemory,
-        ExpertAction::DelicateSynthesis,
-    ] {
-        if ExpertSim::is_legal(state, spec, act)
-            && ExpertSim::success_rate(state, act) >= 100
-            && ExpertSim::progress_gain(state, spec, act) >= prog_rem
-        {
-            can_1step_finish = true;
-            break;
+    if final_appraisal == 0 {
+        for act in [
+            ExpertAction::BasicSynthesis,
+            ExpertAction::CarefulSynthesis,
+            ExpertAction::PrudentSynthesis,
+            ExpertAction::Groundwork,
+            ExpertAction::IntensiveSynthesis,
+            ExpertAction::RapidSynthesis,
+            ExpertAction::MuscleMemory,
+            ExpertAction::DelicateSynthesis,
+        ] {
+            if ExpertSim::is_legal(state, spec, act)
+                && ExpertSim::success_rate(state, act) >= 100
+                && ExpertSim::progress_gain(state, spec, act) >= prog_rem
+            {
+                can_1step_finish = true;
+                break;
+            }
         }
     }
 
@@ -813,8 +900,15 @@ fn compute_lightweight_finish_features(
         };
     }
 
+    let mut greedy_state = *state;
+    greedy_state.buffs.final_appraisal = final_appraisal;
     let greedy_steps = if can_finish_ub {
-        bounded_greedy_finish_steps(state, spec, p, steps_rem.min(LIGHTWEIGHT_GREEDY_MAX_STEPS))
+        bounded_greedy_finish_steps(
+            &greedy_state,
+            spec,
+            p,
+            steps_rem.min(LIGHTWEIGHT_GREEDY_MAX_STEPS),
+        )
     } else {
         None
     };
@@ -1035,21 +1129,23 @@ fn bounded_greedy_finish_steps(
         if cur.durability == 0 {
             return None;
         }
-        for act in [
-            ExpertAction::BasicSynthesis,
-            ExpertAction::RapidSynthesis,
-            ExpertAction::IntensiveSynthesis,
-            ExpertAction::CarefulSynthesis,
-            ExpertAction::PrudentSynthesis,
-            ExpertAction::Groundwork,
-            ExpertAction::MuscleMemory,
-            ExpertAction::DelicateSynthesis,
-        ] {
-            if ExpertSim::is_legal(&cur, spec, act)
-                && ExpertSim::success_rate(&cur, act) >= 100
-                && ExpertSim::progress_gain(&cur, spec, act) >= prog_rem
-            {
-                return Some(steps + 1);
+        if cur.buffs.final_appraisal == 0 {
+            for act in [
+                ExpertAction::BasicSynthesis,
+                ExpertAction::RapidSynthesis,
+                ExpertAction::IntensiveSynthesis,
+                ExpertAction::CarefulSynthesis,
+                ExpertAction::PrudentSynthesis,
+                ExpertAction::Groundwork,
+                ExpertAction::MuscleMemory,
+                ExpertAction::DelicateSynthesis,
+            ] {
+                if ExpertSim::is_legal(&cur, spec, act)
+                    && ExpertSim::success_rate(&cur, act) >= 100
+                    && ExpertSim::progress_gain(&cur, spec, act) >= prog_rem
+                {
+                    return Some(steps + 1);
+                }
             }
         }
         let next_cond = if cur.condition == CraftCondition::GoodOmen {
@@ -1137,6 +1233,7 @@ fn compute_white_orb_quality_ub(
     p: &FastAnalyticParams,
     vcp_slack: f32,
     steps_rem: u8,
+    trained_eye_legal: bool,
 ) -> WhiteOrbQualityUbInfo {
     let byregot_now = if ExpertSim::is_legal(state, spec, ExpertAction::ByregotsBlessing) {
         ExpertSim::quality_gain(state, spec, ExpertAction::ByregotsBlessing)
@@ -1148,6 +1245,15 @@ fn compute_white_orb_quality_ub(
         return WhiteOrbQualityUbInfo {
             q_ub_white: state.quality,
             q_gain_ub: 0.0,
+            byregot_now,
+        };
+    }
+
+    if trained_eye_legal && state.cp >= ExpertSim::cp_cost(state, ExpertAction::TrainedEye) {
+        let q_gain = spec.max_quality.saturating_sub(state.quality);
+        return WhiteOrbQualityUbInfo {
+            q_ub_white: spec.max_quality.max(state.quality),
+            q_gain_ub: q_gain as f32,
             byregot_now,
         };
     }

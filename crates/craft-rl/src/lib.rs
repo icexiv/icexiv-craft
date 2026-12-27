@@ -27,6 +27,7 @@ pub use features_v1::{
     CraftStateExtView, ICXV_COND_GROUP_DIM, ICXV_COND_GROUP_OFFSET, ICXV_FEATURE_DIM_V1,
     StaticFeatureContextV1, encode_features_v1 as encode_icxv_features_v1,
     encode_features_v1_from_spec as encode_icxv_features_v1_from_spec,
+    encode_features_v1_state as encode_icxv_features_v1_state,
 };
 pub use icxv::{
     BackboneId, BlockParams, FEATURE_GROUP_FLAG_REQUIRED, FeatureGroupEntry, FeatureSchema,

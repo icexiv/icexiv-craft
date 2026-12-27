@@ -23,12 +23,13 @@
 
 use std::cell::RefCell;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::time::Instant;
 
 use craft_rl::{
-    UNLIMITED_FINISH_HORIZON, compute_completed_q_and_policy, is_low_margin_for_finish,
+    ICXV_MAGIC, IcxvModel, IcxvRootContext, SIM_ACTION_COUNT, UNLIMITED_FINISH_HORIZON,
+    compute_completed_q_and_policy, encode_icxv_features_v1_state, is_low_margin_for_finish,
     with_tls_finish_oracle,
 };
 use rayon::prelude::*;
@@ -66,31 +67,33 @@ pub fn build_actor_thread_pool(num_threads: usize) -> rayon::ThreadPool {
         .expect("failed to build actor-v1 rayon thread pool")
 }
 
-/// Unified inference output from any [`PolicyValueOracle`] (ready for 38-action M1/M2 models).
+/// Unified inference output from any [`PolicyValueOracle`] (full 38-action ICXV v1 ready).
 #[derive(Debug, Clone, Copy)]
 pub struct OracleOutput {
-    /// Raw policy logits over `38` actions (`NEG_INFINITY` for unused slots e.g. `35..38` in EXPV v5).
+    /// Raw policy logits (or shifted log-probs) over `38` actions (`NEG_INFINITY` for unused/unmapped slots).
     pub policy_logits: [f32; ACT_DIM],
     /// Undiscounted expected terminal utility `U_raw(s) ∈ [0, 1]`.
     pub u_raw: f32,
+    /// Optional HL-Gauss predictive standard deviation of `U_raw(s)`.
+    pub u_std: Option<f32>,
     /// Undiscounted completion probability `P_comp(s) ∈ [0, 1]`.
     pub p_comp: f32,
     /// Undiscounted full-goal probability `P_full(s) ∈ [0, 1]`.
     pub p_full: f32,
     /// Undiscounted expected remaining advancing steps `E_steps(s) >= 0`.
     pub expected_steps: f32,
+    /// Optional expected terminal quality ratio `E[Q / Q_max]`.
+    pub q_ratio: Option<f32>,
+    /// Optional 3-tier hit probabilities `[P(Q >= Q_1), P(Q >= Q_2), P(Q >= Q_3)]`.
+    pub p_tiers: Option<[f32; 3]>,
 }
 
 /// Model-agnostic inference trait for `actor_v1` self-play, Reanalyze, and `val_ood_v1`.
-///
-/// After M1+M2 land, implementing this trait for `IcxvModel` (128-dim features, 38 actions)
-/// plugs into the entire 24T self-play / Reanalyze / OOD evaluation pipeline in one line.
 pub trait PolicyValueOracle: Send + Sync {
     /// Encode `(state, task)` into the 128-dim `.azshard` feature vector.
     ///
     /// `horizon_rem` supplies the remaining advancing-step cap (`None` = unlimited, `Some(h)` =
-    /// finite step horizon) so 20% finite-horizon tasks remain Markov-observable and align with
-    /// M2 `features_v1` Group 8 (`f[91..93]`) and Group 12 (`f[126]`).
+    /// finite step horizon) matching M2 `features_v1` Group 8 (`f[91]`) and Group 12 (`f[126]`).
     #[allow(clippy::too_many_arguments)]
     fn encode_features_128(
         &self,
@@ -103,12 +106,365 @@ pub trait PolicyValueOracle: Send + Sync {
         mechanics: &MechanicTags,
     ) -> [f32; FEAT_DIM];
 
+    /// Optional per-search-root preparation (e.g. `IcxvModel::prepare_root_from_features`
+    /// folding Bounded FiLM once at root so leaf evaluations incur 0 FiLM FLOPs).
+    fn prepare_root(&self, _root_features_128: &[f32; FEAT_DIM]) -> Option<IcxvRootContext> {
+        None
+    }
+
     /// Evaluate directly from a pre-encoded 128-dim feature vector.
     fn evaluate_features(&self, features_128: &[f32; FEAT_DIM]) -> OracleOutput;
 
-    /// Number of active simulator actions supported (`35` for EXPV v5, `38` for M1/M2).
+    /// Evaluate using an optional root-folded context prepared via [`Self::prepare_root`].
+    fn evaluate_features_with_root(
+        &self,
+        features_128: &[f32; FEAT_DIM],
+        _root_ctx: Option<&IcxvRootContext>,
+    ) -> OracleOutput {
+        self.evaluate_features(features_128)
+    }
+
+    /// Number of active simulator actions supported (`35` for EXPV v5, `38` for ICXV v1 / cold-start).
     fn num_actions(&self) -> usize {
         NUM_ACTIONS
+    }
+
+    /// Per-action support mask over `ExpertAction::ALL` (`0..38`).
+    fn supported_action_mask(&self) -> [bool; NUM_ACTIONS] {
+        let mut mask = [false; NUM_ACTIONS];
+        let lim = self.num_actions().min(NUM_ACTIONS);
+        mask[..lim].fill(true);
+        mask
+    }
+}
+
+/// Native `ICXV abi=1` oracle backed by `craft_rl::IcxvModel` + M2 `features_v1`.
+///
+/// Supports both FP32 and FP16 `.icxv`/`.bin` checkpoints, full 38-action mapping via dynamic
+/// `ACTION_TABLE`, Root-Folded Bounded FiLM (once per search root, 0 leaf FiLM FLOPs), and
+/// dual 16-bin HL-Gauss + auxiliary head decoding (`u_mean`, `u_std`, `steps_mean`, `p_comp`,
+/// `p_full`, `q_ratio`, `p_tiers`).
+#[derive(Debug, Clone)]
+pub struct IcxvPolicyValueOracle {
+    model: IcxvModel,
+    supported_mask: [bool; NUM_ACTIONS],
+    mapped_action_count: usize,
+}
+
+impl IcxvPolicyValueOracle {
+    pub fn new(model: IcxvModel) -> Self {
+        let mut supported_mask = [false; NUM_ACTIONS];
+        let mut mapped_action_count = 0usize;
+        for (i, slot) in model.sim_to_model().iter().enumerate().take(NUM_ACTIONS) {
+            if slot.is_some() {
+                supported_mask[i] = true;
+                mapped_action_count += 1;
+            }
+        }
+        Self {
+            model,
+            supported_mask,
+            mapped_action_count,
+        }
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let model = IcxvModel::from_bytes(bytes)
+            .map_err(|e| format!("failed to parse ICXV checkpoint: {e}"))?;
+        Ok(Self::new(model))
+    }
+
+    pub fn load_from_file(path: &Path) -> Result<(Self, String), String> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("failed to read ICXV weights {}: {e}", path.display()))?;
+        let oracle = Self::from_bytes(&bytes)
+            .map_err(|e| format!("failed to load ICXV weights {}: {e}", path.display()))?;
+        let h = oracle.model.header();
+        let desc = format!(
+            "ICXV abi={} ({:?}, {:?}, {}d/{}a[mapped={}]/v{}, H={}, ff={}, B={}, film={}) from {}",
+            h.abi_version,
+            h.backbone_id,
+            h.weight_dtype,
+            h.feature_dim,
+            h.num_actions,
+            oracle.mapped_action_count,
+            h.num_value_logits,
+            h.hidden_dim,
+            h.ff_dim,
+            h.num_blocks,
+            h.has_film(),
+            path.display(),
+        );
+        Ok((oracle, desc))
+    }
+
+    #[inline]
+    pub fn model(&self) -> &IcxvModel {
+        &self.model
+    }
+
+    #[inline]
+    fn infer_with_ctx(
+        &self,
+        root_ctx: &IcxvRootContext,
+        features_128: &[f32; FEAT_DIM],
+    ) -> OracleOutput {
+        const _: () = assert!(SIM_ACTION_COUNT == ACT_DIM);
+        let out = self
+            .model
+            .infer(root_ctx, features_128, &self.supported_mask);
+        OracleOutput {
+            policy_logits: out.policy_log_probs,
+            u_raw: out.u_mean.clamp(0.0, 1.0),
+            u_std: out.u_std,
+            p_comp: out.p_comp.clamp(0.0, 1.0),
+            p_full: out.p_full.clamp(0.0, 1.0),
+            expected_steps: out.steps_mean.max(0.0),
+            q_ratio: out.q_ratio.map(|x| x.clamp(0.0, 1.0)),
+            p_tiers: out.p_tiers.map(|t| {
+                [
+                    t[0].clamp(0.0, 1.0),
+                    t[1].clamp(0.0, 1.0),
+                    t[2].clamp(0.0, 1.0),
+                ]
+            }),
+        }
+    }
+}
+
+impl PolicyValueOracle for IcxvPolicyValueOracle {
+    fn encode_features_128(
+        &self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        quality_tiers: [u32; 3],
+        weights: UtilityWeights,
+        step_cost_u: f32,
+        horizon_rem: Option<u16>,
+        _mechanics: &MechanicTags,
+    ) -> [f32; FEAT_DIM] {
+        encode_icxv_features_v1_state(
+            spec,
+            state,
+            quality_tiers,
+            weights,
+            step_cost_u,
+            horizon_rem,
+        )
+    }
+
+    fn prepare_root(&self, root_features_128: &[f32; FEAT_DIM]) -> Option<IcxvRootContext> {
+        Some(self.model.prepare_root_from_features(root_features_128))
+    }
+
+    fn evaluate_features(&self, features_128: &[f32; FEAT_DIM]) -> OracleOutput {
+        let ctx = self.model.prepare_root_from_features(features_128);
+        self.infer_with_ctx(&ctx, features_128)
+    }
+
+    fn evaluate_features_with_root(
+        &self,
+        features_128: &[f32; FEAT_DIM],
+        root_ctx: Option<&IcxvRootContext>,
+    ) -> OracleOutput {
+        if let Some(ctx) = root_ctx {
+            self.infer_with_ctx(ctx, features_128)
+        } else {
+            self.evaluate_features(features_128)
+        }
+    }
+
+    fn num_actions(&self) -> usize {
+        NUM_ACTIONS
+    }
+
+    fn supported_action_mask(&self) -> [bool; NUM_ACTIONS] {
+        self.supported_mask
+    }
+}
+
+/// Zero-weight uniform-prior cold-start oracle for genuine 38-action + 128-dim M2 `features_v1`
+/// self-play generation (`actor-v1 --cold-start`) and `val-ood-v1 --cold-start` baseline.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UniformV1ColdStartOracle;
+
+impl PolicyValueOracle for UniformV1ColdStartOracle {
+    fn encode_features_128(
+        &self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        quality_tiers: [u32; 3],
+        weights: UtilityWeights,
+        step_cost_u: f32,
+        horizon_rem: Option<u16>,
+        _mechanics: &MechanicTags,
+    ) -> [f32; FEAT_DIM] {
+        encode_icxv_features_v1_state(
+            spec,
+            state,
+            quality_tiers,
+            weights,
+            step_cost_u,
+            horizon_rem,
+        )
+    }
+
+    fn evaluate_features(&self, _features_128: &[f32; FEAT_DIM]) -> OracleOutput {
+        OracleOutput {
+            policy_logits: [0.0f32; ACT_DIM],
+            u_raw: 0.5,
+            u_std: None,
+            p_comp: 0.5,
+            p_full: 0.25,
+            expected_steps: 20.0,
+            q_ratio: None,
+            p_tiers: None,
+        }
+    }
+
+    fn num_actions(&self) -> usize {
+        NUM_ACTIONS
+    }
+}
+
+/// Auto-dispatched oracle supporting `ICXV abi=1` (FP32/FP16), legacy `EXPV v5`, and
+/// 38-action 128-dim `--cold-start` uniform prior mode.
+#[derive(Debug, Clone)]
+pub enum ActorV1Oracle {
+    Icxv(Box<IcxvPolicyValueOracle>),
+    Expv(Box<ExpvV5Oracle>),
+    UniformColdStart(UniformV1ColdStartOracle),
+}
+
+impl ActorV1Oracle {
+    /// Load an oracle by inspecting the 4-byte file magic (`ICXV` vs `EXPV`), or construct
+    /// [`UniformV1ColdStartOracle`] when `cold_start` is true or `weights_path` is `None`.
+    pub fn load(
+        weights_path: Option<&Path>,
+        cold_start: bool,
+        expv_hidden: usize,
+        expv_blocks: usize,
+        seed: u64,
+    ) -> Result<(Self, String), String> {
+        if cold_start && weights_path.is_some() {
+            return Err(
+                "conflicting options: --cold-start cannot be combined with --weights".to_string(),
+            );
+        }
+        let Some(path) = weights_path else {
+            return Ok((
+                Self::UniformColdStart(UniformV1ColdStartOracle),
+                "ICXV v1 cold-start uniform prior (128d features_v1 / 38 actions)".to_string(),
+            ));
+        };
+
+        let mut magic = [0u8; 4];
+        let mut f = File::open(path)
+            .map_err(|e| format!("failed to open weights {}: {e}", path.display()))?;
+        f.read_exact(&mut magic)
+            .map_err(|e| format!("failed to read 4-byte magic from {}: {e}", path.display()))?;
+
+        if magic == ICXV_MAGIC {
+            let (oracle, desc) = IcxvPolicyValueOracle::load_from_file(path)?;
+            Ok((Self::Icxv(Box::new(oracle)), desc))
+        } else if &magic == b"EXPV" {
+            let (oracle, desc) =
+                ExpvV5Oracle::load_or_cold_start(Some(path), expv_hidden, expv_blocks, seed)?;
+            Ok((Self::Expv(Box::new(oracle)), desc))
+        } else {
+            Err(format!(
+                "unrecognized checkpoint magic {:?} in {} (expected b\"ICXV\" or b\"EXPV\")",
+                magic,
+                path.display()
+            ))
+        }
+    }
+}
+
+impl PolicyValueOracle for ActorV1Oracle {
+    fn encode_features_128(
+        &self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        quality_tiers: [u32; 3],
+        weights: UtilityWeights,
+        step_cost_u: f32,
+        horizon_rem: Option<u16>,
+        mechanics: &MechanicTags,
+    ) -> [f32; FEAT_DIM] {
+        match self {
+            Self::Icxv(o) => o.encode_features_128(
+                state,
+                spec,
+                quality_tiers,
+                weights,
+                step_cost_u,
+                horizon_rem,
+                mechanics,
+            ),
+            Self::Expv(o) => o.encode_features_128(
+                state,
+                spec,
+                quality_tiers,
+                weights,
+                step_cost_u,
+                horizon_rem,
+                mechanics,
+            ),
+            Self::UniformColdStart(o) => o.encode_features_128(
+                state,
+                spec,
+                quality_tiers,
+                weights,
+                step_cost_u,
+                horizon_rem,
+                mechanics,
+            ),
+        }
+    }
+
+    fn prepare_root(&self, root_features_128: &[f32; FEAT_DIM]) -> Option<IcxvRootContext> {
+        match self {
+            Self::Icxv(o) => o.prepare_root(root_features_128),
+            Self::Expv(o) => o.prepare_root(root_features_128),
+            Self::UniformColdStart(o) => o.prepare_root(root_features_128),
+        }
+    }
+
+    fn evaluate_features(&self, features_128: &[f32; FEAT_DIM]) -> OracleOutput {
+        match self {
+            Self::Icxv(o) => o.evaluate_features(features_128),
+            Self::Expv(o) => o.evaluate_features(features_128),
+            Self::UniformColdStart(o) => o.evaluate_features(features_128),
+        }
+    }
+
+    fn evaluate_features_with_root(
+        &self,
+        features_128: &[f32; FEAT_DIM],
+        root_ctx: Option<&IcxvRootContext>,
+    ) -> OracleOutput {
+        match self {
+            Self::Icxv(o) => o.evaluate_features_with_root(features_128, root_ctx),
+            Self::Expv(o) => o.evaluate_features_with_root(features_128, root_ctx),
+            Self::UniformColdStart(o) => o.evaluate_features_with_root(features_128, root_ctx),
+        }
+    }
+
+    fn num_actions(&self) -> usize {
+        match self {
+            Self::Icxv(o) => o.num_actions(),
+            Self::Expv(o) => o.num_actions(),
+            Self::UniformColdStart(o) => o.num_actions(),
+        }
+    }
+
+    fn supported_action_mask(&self) -> [bool; NUM_ACTIONS] {
+        match self {
+            Self::Icxv(o) => o.supported_action_mask(),
+            Self::Expv(o) => o.supported_action_mask(),
+            Self::UniformColdStart(o) => o.supported_action_mask(),
+        }
     }
 }
 
@@ -201,9 +557,12 @@ impl PolicyValueOracle for ExpvV5Oracle {
         OracleOutput {
             policy_logits,
             u_raw: values[0].clamp(0.0, 1.0),
+            u_std: None,
             p_comp: values[1].clamp(0.0, 1.0),
             p_full: values[2].clamp(0.0, 1.0),
             expected_steps,
+            q_ratio: None,
+            p_tiers: None,
         }
     }
 
@@ -337,15 +696,14 @@ thread_local! {
 fn legal_actions_and_mask(
     state: &ExpertState,
     spec: &ExpertRecipeSpec,
-    limit: usize,
+    supported_mask: &[bool; NUM_ACTIONS],
 ) -> ([ExpertAction; NUM_ACTIONS], usize, [bool; NUM_ACTIONS], u64) {
     let mut actions = [ExpertAction::BasicSynthesis; NUM_ACTIONS];
     let mut mask = [false; NUM_ACTIONS];
     let mut bits = 0u64;
     let mut len = 0usize;
-    let lim = limit.min(NUM_ACTIONS);
-    for (i, &act) in ExpertAction::ALL[..lim].iter().enumerate() {
-        if ExpertSim::is_legal(state, spec, act) {
+    for (i, &act) in ExpertAction::ALL.iter().enumerate() {
+        if supported_mask[i] && ExpertSim::is_legal(state, spec, act) {
             mask[i] = true;
             bits |= 1u64 << i;
             actions[len] = act;
@@ -365,13 +723,15 @@ fn expand_chance_decision_node(
     horizon_rem: Option<u16>,
     mechanics: &MechanicTags,
     oracle: &dyn PolicyValueOracle,
+    supported_mask: &[bool; NUM_ACTIONS],
+    root_ctx: Option<&IcxvRootContext>,
+    pre_encoded_features: Option<&[f32; FEAT_DIM]>,
     max_actions: usize,
     prior_temp: f32,
     safe_mask_override: Option<&[bool; NUM_ACTIONS]>,
     arena: &mut ChancePuctArena,
 ) -> (usize, f32, f32) {
-    let limit = oracle.num_actions().min(NUM_ACTIONS);
-    let (legal, legal_len, mut mask, _) = legal_actions_and_mask(&state, spec, limit);
+    let (legal, legal_len, mut mask, _) = legal_actions_and_mask(&state, spec, supported_mask);
     if legal_len == 0 {
         let idx = arena.nodes.len();
         arena.nodes.push(ChanceDecisionNode {
@@ -387,12 +747,21 @@ fn expand_chance_decision_node(
         return (idx, 0.0, 0.0);
     }
 
+    // Exclude strictly redundant 0-step FinalAppraisal re-cast while FinalAppraisal is already active
+    // (mirrors `craft-rl::solver::is_redundant_buff_refresh` to prevent 0-step 1-CP infinite loops).
+    let is_redundant_zero_step = |act: ExpertAction| -> bool {
+        act == ExpertAction::FinalAppraisal && state.buffs.final_appraisal > 0
+    };
+
     // Apply ProgressFinishOracle safe mask when provided (only if non-empty intersection)
     let mut filtered_actions = [ExpertAction::BasicSynthesis; NUM_ACTIONS];
     let mut filtered_len = 0usize;
     if let Some(safe) = safe_mask_override {
         let mut masked = [false; NUM_ACTIONS];
         for &act in &legal[..legal_len] {
+            if is_redundant_zero_step(act) {
+                continue;
+            }
             let ai = action_index(act);
             if safe[ai] {
                 masked[ai] = true;
@@ -403,37 +772,67 @@ fn expand_chance_decision_node(
         if filtered_len > 0 {
             mask = masked;
         } else {
+            let mut masked_no_fa = [false; NUM_ACTIONS];
+            for &act in &legal[..legal_len] {
+                if !is_redundant_zero_step(act) {
+                    let ai = action_index(act);
+                    masked_no_fa[ai] = true;
+                    filtered_actions[filtered_len] = act;
+                    filtered_len += 1;
+                }
+            }
+            if filtered_len > 0 {
+                mask = masked_no_fa;
+            } else {
+                filtered_actions[..legal_len].copy_from_slice(&legal[..legal_len]);
+                filtered_len = legal_len;
+            }
+        }
+    } else {
+        let mut masked_no_fa = [false; NUM_ACTIONS];
+        for &act in &legal[..legal_len] {
+            if !is_redundant_zero_step(act) {
+                let ai = action_index(act);
+                masked_no_fa[ai] = true;
+                filtered_actions[filtered_len] = act;
+                filtered_len += 1;
+            }
+        }
+        if filtered_len > 0 {
+            mask = masked_no_fa;
+        } else {
             filtered_actions[..legal_len].copy_from_slice(&legal[..legal_len]);
             filtered_len = legal_len;
         }
-    } else {
-        filtered_actions[..legal_len].copy_from_slice(&legal[..legal_len]);
-        filtered_len = legal_len;
     }
 
-    let feat128 = oracle.encode_features_128(
-        &state,
-        spec,
-        quality_tiers,
-        weights,
-        step_cost_u,
-        horizon_rem,
-        mechanics,
-    );
-    let out = oracle.evaluate_features(&feat128);
+    let out = if let Some(feat128) = pre_encoded_features {
+        oracle.evaluate_features_with_root(feat128, root_ctx)
+    } else {
+        let feat128 = oracle.encode_features_128(
+            &state,
+            spec,
+            quality_tiers,
+            weights,
+            step_cost_u,
+            horizon_rem,
+            mechanics,
+        );
+        oracle.evaluate_features_with_root(&feat128, root_ctx)
+    };
 
-    let mut logits35 = [f32::NEG_INFINITY; NUM_ACTIONS];
+    let mut logits = [f32::NEG_INFINITY; NUM_ACTIONS];
     let inv_t = if (prior_temp - 1.0).abs() > 1e-4 && prior_temp > 0.05 {
         1.0 / prior_temp
     } else {
         1.0
     };
-    for i in 0..limit {
+    for i in 0..NUM_ACTIONS {
         if mask[i] {
-            logits35[i] = out.policy_logits[i] * inv_t;
+            logits[i] = out.policy_logits[i] * inv_t;
         }
     }
-    let (probs, log_probs) = masked_log_softmax(&logits35, &mask);
+    let (probs, log_probs) = masked_log_softmax(&logits, &mask);
 
     let edge_start = arena.edges.len() as u32;
     let edge_len = if filtered_len > max_actions {
@@ -552,9 +951,9 @@ fn chance_puct_search_with_arena(
         return None;
     }
 
-    let limit = oracle.num_actions().min(NUM_ACTIONS);
+    let supported_mask = oracle.supported_action_mask();
     let (legal, legal_len, legal_bool_mask, legal_mask) =
-        legal_actions_and_mask(root_state, spec, limit);
+        legal_actions_and_mask(root_state, spec, &supported_mask);
     if legal_len == 0 {
         return None;
     }
@@ -568,6 +967,18 @@ fn chance_puct_search_with_arena(
         .map(|h| h.min(u16::from(UNLIMITED_FINISH_HORIZON)) as u8)
         .unwrap_or(UNLIMITED_FINISH_HORIZON);
 
+    // Encode root features once and fold Bounded FiLM once per search root (0 leaf FiLM FLOPs!)
+    let root_feat128 = oracle.encode_features_128(
+        root_state,
+        spec,
+        task.quality_tiers,
+        task.utility_weights,
+        u_cond,
+        cfg.horizon_rem,
+        &task.mechanics,
+    );
+    let root_ctx = oracle.prepare_root(&root_feat128);
+
     // Root ProgressFinishOracle safe-action mask (identical trigger condition to craft-rl solver)
     let use_root_oracle =
         quality_met || root_state.durability <= 10 || cfg.horizon_rem.is_some_and(|r| r <= 8);
@@ -580,22 +991,20 @@ fn chance_puct_search_with_arena(
 
     // Pure-oracle fast path (`sims == 0` or only 1 legal action)
     if cfg.sims == 0 || legal_len == 1 {
-        let feat128 = oracle.encode_features_128(
-            root_state,
-            spec,
-            task.quality_tiers,
-            task.utility_weights,
-            u_cond,
-            cfg.horizon_rem,
-            &task.mechanics,
-        );
-        let out = oracle.evaluate_features(&feat128);
+        let out = oracle.evaluate_features_with_root(&root_feat128, root_ctx.as_ref());
         let mut active_mask = legal_bool_mask;
+        let fa_idx = action_index(ExpertAction::FinalAppraisal);
+        if root_state.buffs.final_appraisal > 0
+            && active_mask[fa_idx]
+            && active_mask.iter().filter(|&&m| m).count() > 1
+        {
+            active_mask[fa_idx] = false;
+        }
         if let Some(sm) = root_safe_mask {
             let mut any = false;
             let mut inter = [false; NUM_ACTIONS];
-            for i in 0..limit {
-                if legal_bool_mask[i] && sm[i] {
+            for i in 0..NUM_ACTIONS {
+                if active_mask[i] && sm[i] {
                     inter[i] = true;
                     any = true;
                 }
@@ -604,17 +1013,17 @@ fn chance_puct_search_with_arena(
                 active_mask = inter;
             }
         }
-        let mut logits35 = [f32::NEG_INFINITY; NUM_ACTIONS];
-        for i in 0..limit {
+        let mut logits = [f32::NEG_INFINITY; NUM_ACTIONS];
+        for i in 0..NUM_ACTIONS {
             if active_mask[i] {
-                logits35[i] = out.policy_logits[i];
+                logits[i] = out.policy_logits[i];
             }
         }
-        let (probs, _) = masked_log_softmax(&logits35, &active_mask);
+        let (probs, _) = masked_log_softmax(&logits, &active_mask);
         let mut best_act = legal[0];
         let mut best_p = -1.0f32;
         let mut policy_target = [0.0f32; ACT_DIM];
-        for i in 0..limit {
+        for i in 0..NUM_ACTIONS {
             if active_mask[i] {
                 policy_target[i] = probs[i];
                 if probs[i] > best_p {
@@ -648,6 +1057,9 @@ fn chance_puct_search_with_arena(
         cfg.horizon_rem,
         &task.mechanics,
         oracle,
+        &supported_mask,
+        root_ctx.as_ref(),
+        Some(&root_feat128),
         usize::MAX,
         cfg.root_prior_temp,
         root_safe_mask,
@@ -839,6 +1251,9 @@ fn chance_puct_search_with_arena(
                     rem_h_u16,
                     &task.mechanics,
                     oracle,
+                    &supported_mask,
+                    root_ctx.as_ref(),
+                    None,
                     cfg.max_actions_per_node,
                     1.0,
                     interior_mask,
@@ -1762,9 +2177,12 @@ mod tests {
             OracleOutput {
                 policy_logits: logits,
                 u_raw: self.u_raw,
+                u_std: None,
                 p_comp: self.u_raw,
                 p_full: self.u_raw,
                 expected_steps: self.expected_steps,
+                q_ratio: None,
+                p_tiers: None,
             }
         }
     }
@@ -1809,7 +2227,9 @@ mod tests {
             } else {
                 None
             },
+            recipe_job_level: 100,
             stellar_steady_hand_charges: ssh_charges,
+            material_miracle_charges: 0,
             match_source: RecipeMatchSource::ManualPreset,
             splendorous_good_bonus: false,
             quality_tiers: tiers,
@@ -1979,7 +2399,8 @@ mod tests {
         st.durability = 50;
         st.cp = 500;
 
-        let (_, legal_len, _, _) = legal_actions_and_mask(&st, &task.spec, NUM_ACTIONS);
+        let all_supported = [true; NUM_ACTIONS];
+        let (_, legal_len, _, _) = legal_actions_and_mask(&st, &task.spec, &all_supported);
         assert!(
             legal_len > 20,
             "test fixture should have >20 legal actions, got {legal_len}"
@@ -2115,9 +2536,12 @@ mod tests {
                 OracleOutput {
                     policy_logits: logits,
                     u_raw: 0.5,
+                    u_std: None,
                     p_comp: 0.5,
                     p_full: 0.5,
                     expected_steps: 1.0,
+                    q_ratio: None,
+                    p_tiers: None,
                 }
             }
         }
@@ -2174,5 +2598,211 @@ mod tests {
         let sum_b: usize = report.buckets.iter().map(|b| b.episodes).sum();
         assert_eq!(sum_b, 480);
         assert!(report.overall.mean_steps > 0.0);
+    }
+
+    #[test]
+    fn icxv_policy_value_oracle_and_magic_autodetect_38_actions() {
+        use craft_rl::{
+            BackboneId, BlockParams, FilmParams, ICXV_ABI_VERSION_V1, ICXV_DEFAULT_FEATURE_MASK_HI,
+            ICXV_DEFAULT_FEATURE_MASK_LO, ICXV_FLAG_HAS_FILM, ICXV_FLAG_HAS_HEAD_ACT,
+            ICXV_HEADER_SIZE, IcxvCheckpoint, IcxvHeader, IcxvWeights, LayerNormParams,
+            LinearParams, WeightDtype, canonical_action_table_v1, canonical_feature_schema_v1,
+            canonical_film_spec_v1, canonical_head_spec_v1,
+        };
+
+        let dir = tempdir().expect("tempdir");
+        let icxv_path = dir.path().join("tiny_fp16.icxv");
+        let expv_path = dir.path().join("tiny_expv.bin");
+
+        // Build minimal valid FP16 ICXV abi=1 checkpoint (H=64, B=2, PreLnSilu + FiLM, 38 actions)
+        let h = 64usize;
+        let b = 2usize;
+        let d = 128usize;
+        let a = 38usize;
+        let v = 38usize;
+        let film_spec = canonical_film_spec_v1(b as u16);
+        let n_film = film_spec.apply_mask.count_ones() as usize;
+        let film_hidden = usize::from(film_spec.film_hidden);
+        let cond_dim = usize::from(film_spec.cond_dim);
+
+        let make_lin = |out_d: usize, in_d: usize, seed: u64| -> LinearParams {
+            let mut rng = FastRng::new(seed);
+            let scale = (1.0 / in_d as f32).sqrt() * 0.2;
+            let weight = (0..out_d * in_d)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * scale)
+                .collect();
+            let bias = vec![0.0f32; out_d];
+            LinearParams {
+                out_dim: out_d,
+                in_dim: in_d,
+                weight,
+                bias,
+            }
+        };
+        let make_ln = || LayerNormParams {
+            gamma: vec![1.0f32; h],
+            beta: vec![0.0f32; h],
+        };
+
+        let ckpt = IcxvCheckpoint {
+            header: IcxvHeader {
+                abi_version: ICXV_ABI_VERSION_V1,
+                header_size: ICXV_HEADER_SIZE as u16,
+                tlv_count: 5,
+                flags: ICXV_FLAG_HAS_FILM | ICXV_FLAG_HAS_HEAD_ACT,
+                weight_dtype: WeightDtype::Fp16,
+                backbone_id: BackboneId::PreLnSilu,
+                reserved0: 0,
+                feature_dim: d as u16,
+                hidden_dim: h as u16,
+                ff_dim: h as u16,
+                num_blocks: b as u16,
+                num_actions: a as u16,
+                num_value_logits: v as u16,
+                reserved1: 0,
+                feature_mask_lo: ICXV_DEFAULT_FEATURE_MASK_LO,
+                feature_mask_hi: ICXV_DEFAULT_FEATURE_MASK_HI,
+                tensor_offset: 0,
+                tensor_bytes: 0,
+            },
+            action_table: canonical_action_table_v1(),
+            feature_schema: canonical_feature_schema_v1(),
+            head_spec: canonical_head_spec_v1(),
+            film_spec: Some(film_spec),
+            metadata_json: Some("{\"test\":true}".to_string()),
+            weights: IcxvWeights {
+                stem: make_lin(h, d, 1),
+                film: Some(FilmParams {
+                    fc1: make_lin(film_hidden, cond_dim, 2),
+                    fc2: make_lin(n_film * 2 * h, film_hidden, 3),
+                }),
+                blocks: (0..b)
+                    .map(|i| BlockParams::PreLnSilu {
+                        ln: make_ln(),
+                        fc1: make_lin(h, h, 10 + i as u64),
+                        fc2: make_lin(h, h, 20 + i as u64),
+                    })
+                    .collect(),
+                head_ln: make_ln(),
+                policy: make_lin(a, h, 30),
+                value: make_lin(v, h, 31),
+            },
+            fnv1a_64: 0,
+            sha256: [0u8; 32],
+        };
+        let bytes = ckpt.to_bytes().expect("serialize FP16 ICXV");
+        std::fs::write(&icxv_path, &bytes).expect("write ICXV");
+
+        // Also save a tiny EXPV v5 checkpoint for magic auto-detection test
+        let expv_model = ResMlp::new_random(32, 1, 77);
+        expv_model.save_to_file(&expv_path).expect("write EXPV");
+
+        // 1. Auto-detect ICXV magic
+        let (icxv_oracle, icxv_desc) =
+            ActorV1Oracle::load(Some(&icxv_path), false, 32, 1, 1).expect("load ICXV");
+        assert!(icxv_desc.contains("ICXV abi=1"));
+        assert!(icxv_desc.contains("mapped=38"));
+        assert_eq!(icxv_oracle.supported_action_mask(), [true; NUM_ACTIONS]);
+
+        // 2. Auto-detect EXPV magic
+        let (_, expv_desc) =
+            ActorV1Oracle::load(Some(&expv_path), false, 32, 1, 1).expect("load EXPV");
+        assert!(expv_desc.contains("EXPV"));
+
+        // 3. Cold-start mode
+        let (cold_oracle, cold_desc) =
+            ActorV1Oracle::load(None, true, 32, 1, 1).expect("load cold-start");
+        assert!(cold_desc.contains("cold-start"));
+        assert!(ActorV1Oracle::load(Some(&icxv_path), true, 32, 1, 1).is_err());
+
+        // 4. Verify 38-action search + Root-Folded FiLM + u_std/q_ratio/p_tiers passthrough
+        let mut task = make_unit_task(4000, 12000, 60, 300, Some(25), true, 2);
+        task.spec.is_expert = false;
+        task.spec.recipe_job_level = 80;
+        task.spec.material_miracle_charges = 2;
+        task.mechanics.material_miracle_charges = 2;
+        task.mechanics.trained_eye_eligible = true;
+
+        let init = ExpertState::initial(&task.spec);
+        let feat = icxv_oracle.encode_features_128(
+            &init,
+            &task.spec,
+            task.quality_tiers,
+            task.utility_weights,
+            task.step_cost_u,
+            task.horizon_limit,
+            &task.mechanics,
+        );
+        assert!(feat[58] > 0.0, "MaterialMiracle charges encoded");
+        assert_eq!(feat[59], 1.0, "TrainedEye legal encoded");
+        assert_eq!(feat[126], 1.0, "horizon_active encoded");
+
+        let root_ctx = icxv_oracle
+            .prepare_root(&feat)
+            .expect("ICXV prepares root FiLM");
+        let out_folded = icxv_oracle.evaluate_features_with_root(&feat, Some(&root_ctx));
+        let out_direct = icxv_oracle.evaluate_features(&feat);
+        assert!((out_folded.u_raw - out_direct.u_raw).abs() < 1e-6);
+        assert!(out_folded.u_std.is_some());
+        assert!(out_folded.q_ratio.is_some());
+        assert!(out_folded.p_tiers.is_some());
+
+        let search_cfg = ChancePuctConfig {
+            sims: 48,
+            horizon_rem: task.horizon_limit,
+            ..ChancePuctConfig::default()
+        };
+        let search_out = chance_puct_search_v1(&init, &task, &icxv_oracle, &search_cfg, 0.0, 555)
+            .expect("38-action ICXV search must succeed");
+        for new_act in [
+            ExpertAction::FinalAppraisal,
+            ExpertAction::TrainedEye,
+            ExpertAction::MaterialMiracle,
+        ] {
+            let ai = action_index(new_act);
+            assert_ne!(
+                search_out.legal_mask & (1u64 << ai),
+                0,
+                "{new_act:?} must be set in 38-action legal_mask"
+            );
+            assert!(
+                search_out.policy_target[ai] > 0.0,
+                "{new_act:?} must receive positive support in 38-action policy_target"
+            );
+        }
+
+        // 5. Cold-start self-play writes valid 38-action 128-dim features_v1 shards
+        //    and never spams redundant 0-step FinalAppraisal when already active.
+        let mut st_fa_active = init;
+        st_fa_active.buffs.final_appraisal = 5;
+        let out_fa_active =
+            chance_puct_search_v1(&st_fa_active, &task, &cold_oracle, &search_cfg, 0.0, 777)
+                .expect("search with active FinalAppraisal must succeed");
+        assert_eq!(
+            out_fa_active.policy_target[action_index(ExpertAction::FinalAppraisal)],
+            0.0,
+            "redundant 0-step FinalAppraisal re-cast while active must be masked from search"
+        );
+        assert_ne!(
+            out_fa_active.best_action,
+            ExpertAction::FinalAppraisal,
+            "must not spam FinalAppraisal when already active"
+        );
+
+        let shard_path = dir.path().join("cold38.azshard");
+        let sp_cfg = ActorV1Config {
+            episodes: 4,
+            num_threads: 2,
+            full_search_prob: 0.5,
+            full_sims: 16,
+            fast_sims: 4,
+            seed: 4242,
+            ..ActorV1Config::default()
+        };
+        let (hdr, _) = run_actor_v1_self_play(&cold_oracle, &sp_cfg, &shard_path, None)
+            .expect("cold self-play");
+        assert!(hdr.num_records > 0);
+        let (_, recs) = read_shard_file(&shard_path).expect("read cold shard");
+        assert!(recs.iter().all(|r| r.validate().is_ok()));
     }
 }

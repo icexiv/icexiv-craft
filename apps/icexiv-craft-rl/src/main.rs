@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use craft_session::recipe_db::RecipeDatabase;
 use icexiv_craft_rl::actor_v1::{
-    ActorV1Config, ExpvV5Oracle, run_actor_v1_self_play, run_reanalyze_trajectories,
+    ActorV1Config, ActorV1Oracle, run_actor_v1_self_play, run_reanalyze_trajectories,
     run_refresh_shard_values_only, run_val_ood_v1_eval,
 };
 use icexiv_craft_rl::azshard::read_shard_file;
@@ -83,10 +83,11 @@ fn print_usage() {
 
   icexiv-craft-rl actor-v1 [options]
     Run 24T KataGo Playout-Cap self-play or Reanalyze over the 0-leakage 2.0-8.0+ curriculum,
-    streaming 720-byte records into .azshard format.
-    --weights <FILE>        Optional EXPV v5 checkpoint (default: cold-start random H=192 B=3)
-    --hidden <H>            Cold-start hidden width when --weights omitted (default: 192)
-    --blocks <B>            Cold-start ResBlocks when --weights omitted (default: 3)
+    streaming 720-byte 128d/38a records into .azshard format.
+    --weights <FILE>        ICXV abi=1 (FP32/FP16) or EXPV v5 checkpoint (auto-detected by magic)
+    --cold-start            Use uniform 38-action prior with M2 128d features_v1 (default if --weights omitted)
+    --hidden <H>            Legacy EXPV fallback hidden width (default: 192)
+    --blocks <B>            Legacy EXPV fallback ResBlocks (default: 3)
     --episodes <N>          Self-play episodes to generate (default: 64)
     --threads <N>           Rayon worker threads, 1..=64 (default: 24)
     --full-prob <P>         Playout-Cap full-search probability (default: 0.25)
@@ -103,14 +104,15 @@ fn print_usage() {
     --verify                Read back and validate every 720B record in --out-shard
 
   icexiv-craft-rl val-ood-v1 [options]
-    Evaluate a checkpoint (or cold-start oracle) across the frozen 480-episode 8-bucket
-    unseen OOD validation suite (0 overlap with 56-recipe benchmark & curriculum_v1).
-    --weights <FILE>        Optional EXPV v5 checkpoint (default: cold-start random H=192 B=3)
-    --hidden <H>            Cold-start hidden width when --weights omitted (default: 192)
-    --blocks <B>            Cold-start ResBlocks when --weights omitted (default: 3)
+    Evaluate an ICXV abi=1 / EXPV v5 checkpoint (or --cold-start uniform oracle) across the
+    frozen 480-episode 8-bucket unseen OOD validation suite (0 overlap with 56-recipe benchmark & curriculum_v1).
+    --weights <FILE>        ICXV abi=1 (FP32/FP16) or EXPV v5 checkpoint (auto-detected by magic)
+    --cold-start            Use uniform 38-action prior with M2 128d features_v1 (default if --weights omitted)
+    --hidden <H>            Legacy EXPV fallback hidden width (default: 192)
+    --blocks <B>            Legacy EXPV fallback ResBlocks (default: 3)
     --sims <N>              Chance-Node search sims per step, 0 for Pure Oracle (default: 48)
     --threads <N>           Rayon worker threads, 1..=64 (default: 24)
-    --seed <S>              Cold-start RNG seed when --weights omitted (default: 20261227)
+    --seed <S>              RNG seed (default: 20261227)
     --out-json <FILE>       Optional JSON report output path
 "
     );
@@ -429,6 +431,7 @@ fn run_export_recipes_cmd(args: &[String]) -> Result<(), String> {
 fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
     let mut cfg = ActorV1Config::default();
     let mut weights_path: Option<PathBuf> = None;
+    let mut cold_start = false;
     let mut hidden = 192usize;
     let mut blocks = 3usize;
     let mut out_shard = PathBuf::from("artifacts/actor_v1/selfplay.azshard");
@@ -447,6 +450,7 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             "--weights" => weights_path = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            "--cold-start" => cold_start = true,
             "--hidden" => {
                 hidden = next_val(args, &mut i, key)?
                     .parse()
@@ -523,8 +527,13 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
     }
 
     cfg.num_threads = cfg.num_threads.clamp(1, 64);
-    let (oracle, oracle_desc) =
-        ExpvV5Oracle::load_or_cold_start(weights_path.as_deref(), hidden, blocks, cfg.seed)?;
+    let (oracle, oracle_desc) = ActorV1Oracle::load(
+        weights_path.as_deref(),
+        cold_start,
+        hidden,
+        blocks,
+        cfg.seed,
+    )?;
     println!("actor-v1 oracle: {oracle_desc}");
 
     let (hdr, summary) = if let Some(tp) = reanalyze_traj.as_deref() {
@@ -580,6 +589,7 @@ fn run_actor_v1_cmd(args: &[String]) -> Result<(), String> {
 
 fn run_val_ood_v1_cmd(args: &[String]) -> Result<(), String> {
     let mut weights_path: Option<PathBuf> = None;
+    let mut cold_start = false;
     let mut hidden = 192usize;
     let mut blocks = 3usize;
     let mut sims = 48u32;
@@ -596,6 +606,7 @@ fn run_val_ood_v1_cmd(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             "--weights" => weights_path = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            "--cold-start" => cold_start = true,
             "--hidden" => {
                 hidden = next_val(args, &mut i, key)?
                     .parse()
@@ -629,7 +640,7 @@ fn run_val_ood_v1_cmd(args: &[String]) -> Result<(), String> {
 
     num_threads = num_threads.clamp(1, 64);
     let (oracle, oracle_desc) =
-        ExpvV5Oracle::load_or_cold_start(weights_path.as_deref(), hidden, blocks, seed)?;
+        ActorV1Oracle::load(weights_path.as_deref(), cold_start, hidden, blocks, seed)?;
     println!("val-ood-v1 oracle: {oracle_desc} | sims/step={sims} | threads={num_threads}");
     let report = run_val_ood_v1_eval(&oracle, sims, num_threads);
     print!("{}", report.format_table());

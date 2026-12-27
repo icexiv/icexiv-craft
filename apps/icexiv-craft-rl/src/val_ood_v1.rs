@@ -174,6 +174,11 @@ fn make_synthetic_spec(
 ) -> ExpertRecipeSpec {
     let safe_p =
         sanitize_val_ood_synthetic_key(recipe_level, max_progress, max_quality, max_durability);
+    let recipe_job_level = if mechanics.trained_eye_eligible {
+        job_level.saturating_sub(15).max(1)
+    } else {
+        job_level
+    };
     let spec = ExpertRecipeSpec {
         name_cn,
         recipe_level,
@@ -195,7 +200,9 @@ fn make_synthetic_spec(
         } else {
             None
         },
+        recipe_job_level,
         stellar_steady_hand_charges: mechanics.ssh_charges,
+        material_miracle_charges: mechanics.material_miracle_charges,
         match_source: RecipeMatchSource::ManualPreset,
         splendorous_good_bonus: mechanics.splendorous_good_bonus,
         quality_tiers,
@@ -546,6 +553,7 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
         let weights = UtilityWeights::continuous_hq();
         let mechanics = MechanicTags {
             final_appraisal_scenario: is_fa_boundary,
+            trained_eye_eligible: idx >= 45,
             specialist: idx % 2 == 0,
             splendorous_good_bonus: idx % 3 == 0,
             ..MechanicTags::default()
@@ -1279,8 +1287,39 @@ mod tests {
             );
             if c.task.mechanics.trained_eye_eligible {
                 assert!(
-                    !s.is_expert && s.max_quality > 0 && s.job_level >= 80,
+                    !s.is_expert
+                        && s.max_quality > 0
+                        && s.job_level >= 80
+                        && s.recipe_job_level > 0
+                        && s.job_level >= s.recipe_job_level + 10,
                     "inconsistent trained_eye_eligible on case {}",
+                    c.case_index
+                );
+                let init_st = crate::sim::ExpertState::initial(s);
+                assert!(
+                    crate::sim::ExpertSim::is_legal(
+                        &init_st,
+                        s,
+                        crate::sim::ExpertAction::TrainedEye
+                    ),
+                    "TrainedEye must be legal on case {}",
+                    c.case_index
+                );
+            }
+            assert_eq!(
+                s.material_miracle_charges, c.task.mechanics.material_miracle_charges,
+                "spec.material_miracle_charges must match mechanics tag on case {}",
+                c.case_index
+            );
+            if s.material_miracle_charges > 0 {
+                let init_st = crate::sim::ExpertState::initial(s);
+                assert!(
+                    crate::sim::ExpertSim::is_legal(
+                        &init_st,
+                        s,
+                        crate::sim::ExpertAction::MaterialMiracle
+                    ),
+                    "MaterialMiracle must be legal on case {}",
                     c.case_index
                 );
             }
@@ -1346,6 +1385,11 @@ mod tests {
                     assert!(
                         c.task.mechanics.ssh_charges > 0
                             || c.task.mechanics.material_miracle_charges > 0
+                    );
+                    assert_eq!(s.stellar_steady_hand_charges, c.task.mechanics.ssh_charges);
+                    assert_eq!(
+                        s.material_miracle_charges,
+                        c.task.mechanics.material_miracle_charges
                     );
                 }
                 ValOodBucket::Ext80Lv110 => {

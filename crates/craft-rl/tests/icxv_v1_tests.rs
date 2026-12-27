@@ -401,9 +401,9 @@ fn dynamic_action_table_bidirectional_compatibility_41a_and_35a_to_38a() {
         .sum();
     assert!((prob_sum_41 - 1.0).abs() < 1e-5);
 
-    // Case B: Older 35-action model evaluated against a 38-action client view
+    // Case B: Older 35-action model evaluated against the 38-action client
     // (35 base + FinalAppraisal, TrainedEye, MaterialMiracle).
-    let actions_35: Vec<String> = ExpertAction::ALL
+    let actions_35: Vec<String> = ExpertAction::ALL[..35]
         .iter()
         .map(|&a| action_canonical_name(a).to_string())
         .collect();
@@ -426,13 +426,17 @@ fn dynamic_action_table_bidirectional_compatibility_41a_and_35a_to_38a() {
     assert_eq!(map_38.len(), 38);
     assert!(map_38[..35].iter().all(Option::is_some));
     assert!(map_38[35..38].iter().all(Option::is_none));
+    assert!(model_35.sim_to_model()[..35].iter().all(Option::is_some));
+    assert!(model_35.sim_to_model()[35..38].iter().all(Option::is_none));
 
-    let mut legal_38 = vec![false; 38];
-    legal_38[..35].copy_from_slice(&legal_35);
+    let mut legal_38 = legal_35;
     legal_38[35] = true; // FinalAppraisal legal in 38-action view
     legal_38[37] = true; // MaterialMiracle legal in 38-action view
 
     let root_35 = model_35.prepare_root(&spec, &spec.effective_utility_weights(), 0.5, false);
+    let out_35_direct = model_35.infer(&root_35, &feats, &legal_38);
+    assert_eq!(out_35_direct.policy_log_probs[35], f32::NEG_INFINITY);
+    assert_eq!(out_35_direct.policy_log_probs[37], f32::NEG_INFINITY);
     let (lp_38, _) = model_35.infer_for_action_view(&root_35, &feats, &map_38, &legal_38);
     assert_eq!(lp_38[35], f32::NEG_INFINITY);
     assert_eq!(lp_38[37], f32::NEG_INFINITY);
@@ -442,6 +446,223 @@ fn dynamic_action_table_bidirectional_compatibility_41a_and_35a_to_38a() {
         .map(|lp| lp.exp())
         .sum();
     assert!((prob_sum_38 - 1.0).abs() < 1e-5);
+}
+
+#[test]
+fn m1_three_new_actions_end_to_end_in_features_v1_and_icxv_model() {
+    use craft_rl::encode_icxv_features_v1_state;
+    use craft_sim::{ExpertSim, MATERIAL_MIRACLE_DIST};
+
+    // 1. Over-leveled non-expert recipe supporting TrainedEye + FinalAppraisal + MaterialMiracle
+    let profile = CrafterProfile::default();
+    let mut spec = handle_material_preset(&profile);
+    spec.job_level = 100;
+    spec.recipe_job_level = 80;
+    spec.is_expert = false;
+    spec.max_progress = 600;
+    spec.max_quality = 10_000;
+    spec.quality_tiers = [10_000; 3];
+    spec.target_quality = None;
+    spec.base_progress = 300;
+    spec.base_quality = 400;
+    spec.max_cp = 700;
+    spec.material_miracle_charges = 3;
+
+    let init_state = ExpertState::initial(&spec);
+    assert!(ExpertSim::is_legal(
+        &init_state,
+        &spec,
+        ExpertAction::FinalAppraisal
+    ));
+    assert!(ExpertSim::is_legal(
+        &init_state,
+        &spec,
+        ExpertAction::TrainedEye
+    ));
+    assert!(ExpertSim::is_legal(
+        &init_state,
+        &spec,
+        ExpertAction::MaterialMiracle
+    ));
+
+    // Direct 1-step state encoding reads real M1 fields without manual builder overrides
+    let f_init = encode_icxv_features_v1_state(
+        &spec,
+        &init_state,
+        spec.effective_quality_tiers(),
+        spec.effective_utility_weights(),
+        0.5,
+        Some(20),
+    );
+    assert_eq!(f_init[38], 0.0, "FinalAppraisal inactive initially");
+    assert_eq!(f_init[42], 0.0, "MaterialMiracle inactive initially");
+    assert!(
+        f_init[58] > 0.5,
+        "MaterialMiracle 3 charges must be positive in Group 4"
+    );
+    assert_eq!(
+        f_init[59], 1.0,
+        "TrainedEye must be auto-detected legal in Group 4"
+    );
+    assert_eq!(
+        f_init[105], 1.0,
+        "TrainedEye guarantees q_ub_white >= goal_q in Group 10"
+    );
+    assert!(
+        f_init[109] > 0.0 && f_init[114] > 0.0,
+        "Group 11 1-step previews populated"
+    );
+
+    // 2. Cast FinalAppraisal -> Group 3 active, Group 9 guards 1-step finish!
+    let mut near_finish = init_state;
+    near_finish.step = 2;
+    near_finish.progress = 400; // rem_p = 200 <= BasicSynthesis (360)
+    let f_no_fa = encode_icxv_features_v1_state(
+        &spec,
+        &near_finish,
+        spec.effective_quality_tiers(),
+        spec.effective_utility_weights(),
+        0.5,
+        None,
+    );
+    assert_eq!(
+        f_no_fa[101], 1.0,
+        "without FinalAppraisal, 1-step finish is true"
+    );
+
+    let fa_out = ExpertSim::apply_step(
+        &near_finish,
+        &spec,
+        ExpertAction::FinalAppraisal,
+        true,
+        CraftCondition::Normal,
+    )
+    .expect("FinalAppraisal legal");
+    assert_eq!(fa_out.next_state.buffs.final_appraisal, 5);
+    let f_with_fa = encode_icxv_features_v1_state(
+        &spec,
+        &fa_out.next_state,
+        spec.effective_quality_tiers(),
+        spec.effective_utility_weights(),
+        0.5,
+        None,
+    );
+    assert_eq!(f_with_fa[38], 1.0, "Group 3 FinalAppraisal flag active");
+    assert!(f_with_fa[39] > 0.5, "Group 3 FinalAppraisal log turns > 0");
+    assert_eq!(
+        f_with_fa[101], 0.0,
+        "Group 9 must guard 1-step finish while FinalAppraisal is active"
+    );
+
+    // 3. Cast MaterialMiracle -> Group 3 left=45/45=1.0, Group 4 charges decreased, Group 6 exact 6-orb distribution!
+    let mm_out = ExpertSim::apply_step(
+        &init_state,
+        &spec,
+        ExpertAction::MaterialMiracle,
+        true,
+        CraftCondition::Malleable,
+    )
+    .expect("MaterialMiracle legal");
+    assert_eq!(mm_out.next_state.material_miracle_left, 45);
+    assert_eq!(mm_out.next_state.material_miracle_charges, 2);
+    let f_mm = encode_icxv_features_v1_state(
+        &spec,
+        &mm_out.next_state,
+        spec.effective_quality_tiers(),
+        spec.effective_utility_weights(),
+        0.5,
+        None,
+    );
+    assert_eq!(f_mm[42], 1.0, "Group 3 MaterialMiracle active");
+    assert!(
+        (f_mm[43] - 1.0).abs() < 1e-6,
+        "Group 3 MaterialMiracle 45/45"
+    );
+    assert!(
+        f_mm[58] > 0.0 && f_mm[58] < f_init[58],
+        "Group 4 MaterialMiracle charges log must decrease from 3 to 2"
+    );
+    // Group 6 [70..80) must exactly match MATERIAL_MIRACLE_DIST (Normal=0, 6 special orbs sum to 1.0)
+    assert_eq!(
+        f_mm[70 + craft_rl::condition_index(CraftCondition::Normal)],
+        0.0
+    );
+    for &(cond, expected_p) in &MATERIAL_MIRACLE_DIST {
+        let got = f_mm[70 + craft_rl::condition_index(cond)];
+        assert!(
+            (got - expected_p).abs() < 1e-5,
+            "Group 6 MM prob mismatch for {:?}: got {} expected {}",
+            cond,
+            got,
+            expected_p
+        );
+    }
+    // Under Malleable condition from MM, Group 11 BasicSynthesis progress preview strictly increases
+    assert!(
+        f_mm[109] > f_init[109],
+        "Group 11 BasicSynthesis preview must reflect Malleable 1.5x gain"
+    );
+
+    // 4. IcxvModel::infer & infer_batch4 cover all 38 actions (0..38) including FA(35), TE(36), MM(37)
+    let ckpt = build_synthetic_checkpoint(
+        909,
+        WeightDtype::Fp16,
+        BackboneId::PreLnSilu,
+        128,
+        128,
+        2,
+        true,
+        None,
+        true,
+        canonical_action_table_v1(),
+    );
+    assert_eq!(ckpt.action_table.len(), 38);
+    let model = IcxvModel::from_checkpoint(ckpt);
+    assert_eq!(model.sim_to_model().len(), 38);
+    assert!(model.sim_to_model().iter().all(Option::is_some));
+
+    let root_ctx = model.prepare_root_from_features(&f_init);
+    let states = [
+        init_state,
+        near_finish,
+        fa_out.next_state,
+        mm_out.next_state,
+    ];
+    let feats = [f_init, f_no_fa, f_with_fa, f_mm];
+    let masks: [[bool; SIM_ACTION_COUNT]; 4] =
+        std::array::from_fn(|i| legal_action_mask(&states[i], &spec));
+    assert!(masks[0][35] && masks[0][36] && masks[0][37]);
+    assert!(
+        !masks[3][37],
+        "MaterialMiracle cannot be re-cast while active"
+    );
+
+    let batch_out = model.infer_batch4(
+        &root_ctx,
+        &[&feats[0], &feats[1], &feats[2], &feats[3]],
+        &masks,
+    );
+    for b in 0..4 {
+        let single = model.infer(&root_ctx, &feats[b], &masks[b]);
+        for (a, &is_legal) in masks[b].iter().enumerate() {
+            if is_legal {
+                assert!(single.policy_log_probs[a].is_finite());
+                assert!(
+                    (single.policy_log_probs[a] - batch_out[b].policy_log_probs[a]).abs() < 1e-5
+                );
+            } else {
+                assert_eq!(single.policy_log_probs[a], f32::NEG_INFINITY);
+                assert_eq!(batch_out[b].policy_log_probs[a], f32::NEG_INFINITY);
+            }
+        }
+        assert!(single.policy_log_probs[35].is_finite());
+        if b == 0 {
+            assert!(single.policy_log_probs[36].is_finite());
+            assert!(single.policy_log_probs[37].is_finite());
+        }
+        assert!((single.u_mean - batch_out[b].u_mean).abs() < 1e-5);
+        assert!((single.steps_mean - batch_out[b].steps_mean).abs() < 1e-4);
+    }
 }
 
 #[test]

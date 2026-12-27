@@ -63,17 +63,13 @@ pub const ICXV_DEFAULT_FEATURE_MASK_LO: u64 = 0x0FFF;
 pub const ICXV_DEFAULT_FEATURE_MASK_HI: u64 = 0;
 
 /// Canonical 38-action PascalCase table for ICXV v1:
-/// indices `0..35` match `craft_sim::ExpertAction::ALL` in exact order,
-/// followed by append-only M1 actions `35=FinalAppraisal, 36=TrainedEye, 37=MaterialMiracle`.
+/// indices `0..38` match `craft_sim::ExpertAction::ALL` in exact order
+/// (`0..35` core actions + `35=FinalAppraisal, 36=TrainedEye, 37=MaterialMiracle`).
 pub fn canonical_action_table_v1() -> Vec<String> {
-    let mut actions: Vec<String> = craft_sim::ExpertAction::ALL
+    craft_sim::ExpertAction::ALL
         .iter()
         .map(|&a| crate::neural::action_canonical_name(a).to_string())
-        .collect();
-    actions.push("FinalAppraisal".to_string());
-    actions.push("TrainedEye".to_string());
-    actions.push("MaterialMiracle".to_string());
-    actions
+        .collect()
 }
 
 /// Canonical 12-group 128-dim `FEATURE_SCHEMA` TLV payload for ICXV v1.

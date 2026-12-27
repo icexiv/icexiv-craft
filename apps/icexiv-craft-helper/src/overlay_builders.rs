@@ -25,22 +25,45 @@ pub type DatSnapshot = FfxivProfileSnapshot;
 /// `GeometryCalibration` 语义别名
 pub type CalibrationOffset = GeometryCalibration;
 
-/// 需要叠加显示的重点制作 / 宇宙探索 / 角色与状态栏窗口及其视觉配色
-const TRACKED_CRAFT_WINDOWS: &[(&str, &str, Color, bool)] = &[
-    ("Synthesis", "制作作业 (Synthesis)", Color::GREEN, false),
-    ("RecipeNote", "制作笔记 (RecipeNote)", Color::CYAN, false),
-    ("Character", "角色面板 (Character)", Color::AMBER, false),
+/// 需要叠加显示的常驻 HUD 与可检测弹窗（`always_visible == true` 的常驻控件始终随调试图层绘制；
+/// 弹窗类仅在视觉检测到实际打开时绘制，平时隐藏避免遮挡画面）
+const TRACKED_CRAFT_WINDOWS: &[(&str, &str, Color, bool, bool)] = &[
+    (
+        "Synthesis",
+        "制作作业 (Synthesis)",
+        Color::GREEN,
+        false,
+        false,
+    ),
+    (
+        "Character",
+        "角色面板 (Character)",
+        Color::AMBER,
+        false,
+        false,
+    ),
     (
         "_ParameterWidget",
         "状态栏 (_ParameterWidget)",
         Color::rgb(176, 132, 255),
         false,
+        true,
     ),
-    ("_Exp", "经验条 (_Exp)", Color::rgb(110, 178, 250), false),
-    ("WKSRecipeNotebook", "宇宙制作笔记", Color::VIOLET, true),
-    ("WKSMission", "宇宙任务面板", Color::VIOLET, true),
-    ("WKSMissionInfomation", "宇宙任务追踪", Color::VIOLET, true),
+    (
+        "_Exp",
+        "经验条 (_Exp)",
+        Color::rgb(110, 178, 250),
+        false,
+        true,
+    ),
 ];
+
+/// Debug Overlay 弹窗类窗口实时可见性门控（默认全关，避免未打开的弹窗大框常驻挡视线）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DebugOverlayWindowVisibility {
+    pub synthesis_open: bool,
+    pub character_panel_open: bool,
+}
 
 /// 将 `ADDON.DAT` 中的制作/宇宙探索窗口、当前职业热键栏 12 格网格及快捷键标签构建为 `OverlayScene`
 #[allow(dead_code)]
@@ -61,7 +84,7 @@ pub fn build_addon_layout_scene_with_scale(
     calibration: &CalibrationOffset,
     buffer_to_game_scale: f32,
 ) -> OverlayScene {
-    build_addon_layout_scene_with_live_synthesis(
+    build_addon_layout_scene_with_visibility(
         snapshot,
         job,
         frame_size,
@@ -69,11 +92,13 @@ pub fn build_addon_layout_scene_with_scale(
         buffer_to_game_scale,
         None,
         (0.0, 0.0),
+        DebugOverlayWindowVisibility::default(),
     )
 }
 
 /// 构建 `ADDON.DAT` 布局调试场景；当实时视觉已跟踪到拖动后的 `Synthesis` 窗口时，
 /// 同步将制作作业绿框跟随到 `live_synthesis_rect`（不再死钉在未落盘的旧 `ADDON.DAT` 坐标上）。
+#[allow(dead_code)]
 pub fn build_addon_layout_scene_with_live_synthesis(
     snapshot: &DatSnapshot,
     job: DoHJob,
@@ -83,13 +108,50 @@ pub fn build_addon_layout_scene_with_live_synthesis(
     live_synthesis_rect: Option<PixelRect>,
     live_relocation_offset: (f32, f32),
 ) -> OverlayScene {
+    build_addon_layout_scene_with_visibility(
+        snapshot,
+        job,
+        frame_size,
+        calibration,
+        buffer_to_game_scale,
+        live_synthesis_rect,
+        live_relocation_offset,
+        DebugOverlayWindowVisibility {
+            synthesis_open: live_synthesis_rect.is_some(),
+            character_panel_open: false,
+        },
+    )
+}
+
+/// 构建 `ADDON.DAT` 布局调试场景，并严格按实时窗口打开状态过滤弹窗框：
+/// - 常驻 HUD 控件（热键栏 `_ActionBar*`、状态栏 `_ParameterWidget`、经验条 `_Exp`）保持绘制；
+/// - `Synthesis` 仅在 `visibility.synthesis_open == true` 时绘制；
+/// - `Character` 仅在 `visibility.character_panel_open == true` 时绘制；
+/// - `RecipeNote` / `WKSRecipeNotebook` 等未检测打开的弹窗默认隐藏，绝不常驻遮挡屏幕中央。
+#[allow(clippy::too_many_arguments)]
+pub fn build_addon_layout_scene_with_visibility(
+    snapshot: &DatSnapshot,
+    job: DoHJob,
+    frame_size: (u32, u32),
+    calibration: &CalibrationOffset,
+    buffer_to_game_scale: f32,
+    live_synthesis_rect: Option<PixelRect>,
+    live_relocation_offset: (f32, f32),
+    visibility: DebugOverlayWindowVisibility,
+) -> OverlayScene {
     let mut scene = OverlayScene::new();
     let projector =
         AddonGeometryProjector::new(&snapshot.addon, &snapshot.cfg, frame_size, *calibration)
             .with_buffer_to_game_scale(buffer_to_game_scale);
 
-    // 1. 制作、角色、状态栏与宇宙探索关键窗口预测框
-    for &(addon_name, label, color, dashed) in TRACKED_CRAFT_WINDOWS {
+    // 1. 常驻 HUD 控件（状态栏 / 经验条）+ 当前实际已打开的弹窗（制作作业 / 角色面板）
+    for &(addon_name, label, color, dashed, always_visible) in TRACKED_CRAFT_WINDOWS {
+        let should_draw = always_visible
+            || (addon_name == "Synthesis" && visibility.synthesis_open)
+            || (addon_name == "Character" && visibility.character_panel_open);
+        if !should_draw {
+            continue;
+        }
         let Some(entry) = snapshot.addon.get_by_name(addon_name) else {
             continue;
         };
@@ -465,9 +527,9 @@ pub fn build_vision_roi_scene(
 }
 
 /// 在 `LAYER_VISION_ROIS` 图层绘制辅助 OCR 窗口调试框：
-/// - 角色面板 (`Character`) 外框 + 作业精度 / 加工精度 / 制作力 / CP条 / 状态页角标 ROI
-/// - 状态栏 (`_ParameterWidget`) 外框 + CP条 / CP数值 ROI
-/// - 经验条 (`_Exp`) 外框 + 职业/等级 OCR ROI
+/// - 状态栏 (`_ParameterWidget`) 外框 + CP条 / CP数值 ROI（常驻 HUD）
+/// - 经验条 (`_Exp`) 外框 + 职业/等级 OCR ROI（常驻 HUD）
+/// - 角色面板 (`Character`) 外框 + 作业精度 / 加工精度 / 制作力 / CP条 / 状态页角标 ROI（仅当 `character_panel_open == true` 时绘制）
 pub fn build_auxiliary_vision_roi_scene(
     snapshot: &DatSnapshot,
     frame_size: (u32, u32),
@@ -475,6 +537,7 @@ pub fn build_auxiliary_vision_roi_scene(
     buffer_to_game_scale: f32,
     cp_reading: Option<ValuePair>,
     exp_bar: Option<&ExpBarReading>,
+    character_panel_open: bool,
 ) -> OverlayScene {
     let mut scene = OverlayScene::new();
     let projector =
@@ -549,8 +612,8 @@ pub fn build_auxiliary_vision_roi_scene(
         );
     }
 
-    // 2. 角色面板 (Character): 三围 OCR ROI（作业精度 / 加工精度 / 制作力 + 辅助锚点）
-    if let Some(entry) = snapshot.addon.get_by_name("Character") {
+    // 2. 角色面板 (Character): 仅当视觉检测到角色状态页实际打开时才绘制三围 OCR ROI，平时关闭状态彻底隐藏
+    if character_panel_open && let Some(entry) = snapshot.addon.get_by_name("Character") {
         let projected = projector.project_entry(entry);
         let cal = WindowCalibration::from_prior(AnchorPrior {
             projected_window: projected,
@@ -1089,7 +1152,7 @@ pub fn build_expert_copilot_scene(hud: &ExpertHudSnapshot) -> OverlayScene {
         let steps_suffix = hud
             .expected_remaining_steps
             .filter(|s| s.is_finite() && *s >= 0.5)
-            .map(|s| format!(" · 约剩 {:.0} 步", s.round()))
+            .map(|s| format!(" · 剩{:.0}步", s.round()))
             .unwrap_or_default();
         let risk_prefix = if top1_break_risk {
             "【炸炉风险】"
@@ -1098,12 +1161,12 @@ pub fn build_expert_copilot_scene(hud: &ExpertHudSnapshot) -> OverlayScene {
         };
         let eval_text = if hud.in_deterministic_kill_zone {
             format!(
-                "稳斩满品 {} · CP {:+} · 耐 {:+}{steps_suffix}",
+                "稳斩满品{} · CP{:+} 耐{:+}{steps_suffix}",
                 top1.expected_quality, top1.delta_cp, top1.delta_durability
             )
         } else if top1.max_quality_prob >= 0.05 {
             format!(
-                "{risk_prefix}满品 {:.0}% · 均品 {} · 完工 {:.0}% · CP {:+} 耐 {:+}{steps_suffix}",
+                "{risk_prefix}满品{:.0}% · 均品{} · 完工{:.0}% · CP{:+} 耐{:+}{steps_suffix}",
                 top1.max_quality_prob * 100.0,
                 top1.expected_quality,
                 top1.completion_prob * 100.0,
@@ -1112,7 +1175,7 @@ pub fn build_expert_copilot_scene(hud: &ExpertHudSnapshot) -> OverlayScene {
             )
         } else {
             format!(
-                "{risk_prefix}均品 {} · 完工 {:.0}% · CP {:+} 耐 {:+}{steps_suffix}",
+                "{risk_prefix}均品{} · 完工{:.0}% · CP{:+} 耐{:+}{steps_suffix}",
                 top1.expected_quality,
                 top1.completion_prob * 100.0,
                 top1.delta_cp,
@@ -1513,7 +1576,7 @@ pub fn build_expert_copilot_scene(hud: &ExpertHudSnapshot) -> OverlayScene {
             bg_color: Color::rgba(11, 15, 23, 246),
             border_color: border_col,
             title_color: Color::rgb(242, 246, 252),
-            width: if hud.compact_mode { 356.0 } else { 396.0 },
+            width: if hud.compact_mode { 376.0 } else { 412.0 },
             sparkline: (!hud.compact_mode && hud.show_sparkline)
                 .then(|| hud.sparkline.clone())
                 .flatten(),

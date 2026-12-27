@@ -367,6 +367,7 @@ pub struct RuntimeSamplePayload {
     pub synthesis_window_rect: Option<PixelRect>,
     pub synthesis_relocation_offset: (f32, f32),
     pub synthesis_rois: SynthesisWindowRois,
+    pub character_panel_open: bool,
     pub spec: ExpertRecipeSpec,
     pub tracked_state: ExpertState,
     pub solve_output: Option<ExpertSolveOutput>,
@@ -762,6 +763,7 @@ impl LiveCopilotPipeline {
                 synthesis_window_rect,
                 synthesis_relocation_offset: (0.0, 0.0),
                 synthesis_rois,
+                character_panel_open: false,
                 spec: self.tracker.spec().clone(),
                 tracked_state: tracked_state_out,
                 solve_output: self.cached_solve.clone(),
@@ -803,6 +805,7 @@ impl LiveCopilotPipeline {
                 synthesis_window_rect,
                 synthesis_relocation_offset: (0.0, 0.0),
                 synthesis_rois,
+                character_panel_open: false,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
                 solve_output: self.cached_solve.clone(),
@@ -994,6 +997,7 @@ impl LiveCopilotPipeline {
                     synthesis_window_rect,
                     synthesis_relocation_offset: (0.0, 0.0),
                     synthesis_rois,
+                    character_panel_open: false,
                     spec: self.tracker.spec().clone(),
                     tracked_state: *self.tracker.state(),
                     solve_output: self.cached_solve.clone(),
@@ -1287,6 +1291,7 @@ impl LiveCopilotPipeline {
             synthesis_window_rect,
             synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois,
+            character_panel_open: false,
             spec: self.tracker.spec().clone(),
             tracked_state: *self.tracker.state(),
             solve_output: self.cached_solve.clone(),
@@ -1610,6 +1615,7 @@ fn run_worker_loop(
         .unwrap_or_else(Instant::now);
     let mut last_frame_size: Option<(u32, u32)> = None;
     let mut last_calibration = init_cfg.calibration;
+    let mut character_panel_open = false;
 
     let init_spec = init_cfg
         .pinned_spec
@@ -1646,6 +1652,7 @@ fn run_worker_loop(
             reader.reset_live_offset();
             gcd_detector_key = None;
             char_stats_debouncer.reset();
+            character_panel_open = false;
         }
         if cfg.calibration != last_calibration {
             last_calibration = cfg.calibration;
@@ -1737,6 +1744,7 @@ fn run_worker_loop(
                 connected_info = None;
                 reader.reset_live_offset();
                 char_stats_debouncer.reset();
+                character_panel_open = false;
                 let _ = tx.send(RuntimeUpdate::WindowStatus {
                     connected: false,
                     backend: capturer.backend_name().to_string(),
@@ -1763,6 +1771,7 @@ fn run_worker_loop(
                 connected_info = None;
                 reader.reset_live_offset();
                 char_stats_debouncer.reset();
+                character_panel_open = false;
                 let _ = tx.send(RuntimeUpdate::WindowStatus {
                     connected: false,
                     backend: capturer.backend_name().to_string(),
@@ -1829,6 +1838,13 @@ fn run_worker_loop(
         if !read_out.observation.window_open {
             if last_char_stats_poll.elapsed() >= CHARACTER_STATS_POLL_INTERVAL {
                 last_char_stats_poll = Instant::now();
+                let char_reading = char_stats_reader.read_frame_with_scale(
+                    &captured.image,
+                    snap,
+                    cfg.calibration,
+                    buffer_to_game_scale,
+                );
+                character_panel_open = char_reading.window_open;
                 let target_opt = if let Some((stable_job, stable_lv)) = stable_exp {
                     Some((stable_job, stable_lv.unwrap_or(cfg.profile.level)))
                 } else if exp_bar.job.is_some_and(|j| j != cfg.job) {
@@ -1838,24 +1854,18 @@ fn run_worker_loop(
                 } else {
                     Some((cfg.job, cfg.profile.level))
                 };
-                if let Some((target_job, target_level)) = target_opt {
-                    let char_reading = char_stats_reader.read_frame_with_scale(
-                        &captured.image,
-                        snap,
-                        cfg.calibration,
-                        buffer_to_game_scale,
-                    );
-                    if let Some(synced) =
+                if let Some((target_job, target_level)) = target_opt
+                    && let Some(synced) =
                         char_stats_debouncer.observe(target_job, target_level, &char_reading)
-                    {
-                        let _ = tx.send(RuntimeUpdate::AutoSyncedCharacterStats {
-                            job: target_job,
-                            stats: synced,
-                        });
-                    }
+                {
+                    let _ = tx.send(RuntimeUpdate::AutoSyncedCharacterStats {
+                        job: target_job,
+                        stats: synced,
+                    });
                 }
             }
         } else {
+            character_panel_open = false;
             char_stats_debouncer.reset_pending();
         }
 
@@ -1915,6 +1925,7 @@ fn run_worker_loop(
                 payload.buffer_to_game_scale = buffer_to_game_scale;
                 payload.target_is_foreground = target_is_foreground;
                 payload.synthesis_relocation_offset = read_relocation_offset;
+                payload.character_panel_open = character_panel_open;
                 if pipeline.take_need_gcd_baseline_reset()
                     && let Some(det) = gcd_detector.as_mut()
                 {

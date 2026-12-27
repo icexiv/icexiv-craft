@@ -281,17 +281,19 @@ pub fn compute_client_crop(
 
 /// Resolve the exact client-area [`CropRect`] inside a Windows WGC captured frame,
 /// reconciling `DWMWA_EXTENDED_FRAME_BOUNDS`, `GetWindowRect`, and `GetClientRect` +
-/// `ClientToScreen` across windowed (with title bar), borderless, and mixed-DPI displays.
+/// `ClientToScreen` across windowed (with title bar), maximized (`IsZoomed`), borderless,
+/// and mixed-DPI displays.
 ///
 /// - When `captured_size == client_size`, returns `None` (no crop; prevents over-cropping
 ///   if the capture backend already returned client-only dimensions).
-/// - When both `dwm_bounds` and `window_rect` are available, chooses whichever outer frame
-///   rectangle matches `captured_size` more closely (preferring `dwm_bounds` on tie).
-/// - When `captured_size` is scaled relative to the chosen outer rectangle (e.g. mixed-DPI
-///   virtualization), proportionally maps the client offset & size into `captured_size`.
-/// - When neither outer rectangle is available but `captured_size` is larger than `client_size`,
-///   strips symmetric side/bottom borders and the top title bar so the title bar never leaks
-///   into the cropped client frame.
+/// - Distinguishes genuine uniform mixed-DPI scaling (`sx ≈ sy`, both far from `1.0`) from
+///   1:1 physical-pixel border discrepancies (such as Windows 10/11 maximized windows where
+///   `GetWindowRect` overhangs by ~8px on all sides `(-8, -8, W+8, H+8)`, `DWMWA_EXTENDED_FRAME_BOUNDS`
+///   is `(0, 0, W, H)`, and WGC may deliver `(W+16, H+16)`, `(W, H+8)` with the top 8px overhang
+///   retained while left/right/bottom invisible borders are stripped, or `(W, H)`).
+/// - In 1:1 physical-pixel space (`captured_size >= client_size`), always preserves exact
+///   `client_size` dimensions and resolves horizontal & vertical crop origins per-axis,
+///   anchoring the bottom border to eliminate the maximized 8px vertical shift.
 pub fn resolve_windows_client_crop(
     captured_size: (u32, u32),
     dwm_bounds: Option<(i32, i32, i32, i32)>,
@@ -308,81 +310,162 @@ pub fn resolve_windows_client_crop(
         return None;
     }
 
-    let valid_outer = |r: Option<(i32, i32, i32, i32)>| -> Option<((i32, i32), (u32, u32))> {
+    let valid_outer = |r: Option<(i32, i32, i32, i32)>| -> Option<(i32, i32, i32, i32, u32, u32)> {
         let (l, t, right, b) = r?;
         if right > l && b > t {
-            Some(((l, t), ((right - l) as u32, (b - t) as u32)))
+            Some((l, t, right, b, (right - l) as u32, (b - t) as u32))
         } else {
             None
         }
     };
 
-    let chosen_outer = match (valid_outer(dwm_bounds), valid_outer(window_rect)) {
-        (Some(dwm), Some(win)) => {
-            let dwm_err = dwm.1.0.abs_diff(fw) + dwm.1.1.abs_diff(fh);
-            let win_err = win.1.0.abs_diff(fw) + win.1.1.abs_diff(fh);
-            if win_err + 2 < dwm_err { win } else { dwm }
-        }
-        (Some(dwm), None) => dwm,
-        (None, Some(win)) => win,
-        (None, None) => {
-            if fw >= cw && fh >= ch {
-                let border_x = (fw - cw) / 2;
-                let border_bottom = border_x.min(fh - ch);
-                let title_y = (fh - ch).saturating_sub(border_bottom);
-                if border_x == 0 && title_y == 0 && cw == fw && ch == fh {
-                    return None;
-                }
-                return Some(CropRect {
-                    x: border_x,
-                    y: title_y,
-                    width: cw,
-                    height: ch,
-                });
+    let dwm = valid_outer(dwm_bounds);
+    let win = valid_outer(window_rect);
+
+    let chosen_outer = match (dwm, win) {
+        (Some(d), Some(w)) => {
+            let dwm_err = d.4.abs_diff(fw) + d.5.abs_diff(fh);
+            let win_err = w.4.abs_diff(fw) + w.5.abs_diff(fh);
+            if win_err + 2 < dwm_err {
+                Some(w)
+            } else {
+                Some(d)
             }
-            return None;
         }
+        (Some(d), None) => Some(d),
+        (None, Some(w)) => Some(w),
+        (None, None) => None,
     };
 
-    let ((outer_x, outer_y), (outer_w, outer_h)) = chosen_outer;
-    let exact_space = outer_w.abs_diff(fw) <= 4 && outer_h.abs_diff(fh) <= 4;
-    if exact_space {
-        // When `captured_size` is already smaller than `client_size + offset` on both axes
-        // (e.g. client-only capture slightly smaller), guard against over-cropping.
-        let raw_dx = (client_origin.0 - outer_x).max(0) as u32;
-        let raw_dy = (client_origin.1 - outer_y).max(0) as u32;
-        if raw_dx + cw <= fw + 4 && raw_dy + ch <= fh + 4 {
-            return compute_client_crop((outer_x, outer_y), (fw, fh), client_origin, (cw, ch));
-        }
-    }
-
-    // Mixed-DPI proportional mapping from outer window rect space into captured texture pixels.
-    let sx = f64::from(fw) / f64::from(outer_w.max(1));
-    let sy = f64::from(fh) / f64::from(outer_h.max(1));
-    if (0.4..=4.0).contains(&sx) && (0.4..=4.0).contains(&sy) {
-        let dx = (f64::from((client_origin.0 - outer_x).max(0)) * sx)
-            .round()
-            .max(0.0) as u32;
-        let dy = (f64::from((client_origin.1 - outer_y).max(0)) * sy)
-            .round()
-            .max(0.0) as u32;
-        let scaled_w = (f64::from(cw) * sx).round().max(1.0) as u32;
-        let scaled_h = (f64::from(ch) * sy).round().max(1.0) as u32;
-        if dx < fw && dy < fh {
-            let width = scaled_w.min(fw - dx);
-            let height = scaled_h.min(fh - dy);
-            if width > 0 && height > 0 && !(dx == 0 && dy == 0 && width == fw && height == fh) {
-                return Some(CropRect {
-                    x: dx,
-                    y: dy,
-                    width,
-                    height,
-                });
+    // 1. Detect genuine uniform mixed-DPI virtualization (both axes scaled together away from 1.0,
+    //    e.g. 1.25x / 1.5x / 2.0x). A small single-axis or border-only delta (e.g. 1048 vs 1040,
+    //    or 1920x1040 vs 1936x1056 on a maximized window) is NOT mixed-DPI scaling and must stay
+    //    in exact 1:1 physical pixels so `client_size` is never distorted.
+    if let Some((outer_x, outer_y, _, _, outer_w, outer_h)) = chosen_outer {
+        let sx = f64::from(fw) / f64::from(outer_w.max(1));
+        let sy = f64::from(fh) / f64::from(outer_h.max(1));
+        let is_uniform_dpi_scale = (0.4..=4.0).contains(&sx)
+            && (0.4..=4.0).contains(&sy)
+            && (sx - sy).abs() <= 0.08
+            && (sx - 1.0).abs() > 0.08
+            && (sy - 1.0).abs() > 0.08;
+        if is_uniform_dpi_scale {
+            let dx = (f64::from((client_origin.0 - outer_x).max(0)) * sx)
+                .round()
+                .max(0.0) as u32;
+            let dy = (f64::from((client_origin.1 - outer_y).max(0)) * sy)
+                .round()
+                .max(0.0) as u32;
+            let scaled_w = (f64::from(cw) * sx).round().max(1.0) as u32;
+            let scaled_h = (f64::from(ch) * sy).round().max(1.0) as u32;
+            if dx < fw && dy < fh {
+                let width = scaled_w.min(fw - dx);
+                let height = scaled_h.min(fh - dy);
+                if width > 0 && height > 0 && !(dx == 0 && dy == 0 && width == fw && height == fh) {
+                    return Some(CropRect {
+                        x: dx,
+                        y: dy,
+                        width,
+                        height,
+                    });
+                }
             }
         }
     }
 
-    compute_client_crop((outer_x, outer_y), (fw, fh), client_origin, (cw, ch))
+    // 2. Exact 1:1 physical-pixel space (`captured_size >= client_size`):
+    //    resolve horizontal and vertical crop offsets independently so maximized windows
+    //    never under-crop the top 8px offscreen border or stretch `client_size`.
+    if fw >= cw && fh >= ch {
+        let max_dx = fw - cw;
+        let max_dy = fh - ch;
+        let client_bottom = client_origin.1.saturating_add(ch as i32);
+
+        let fit_origin_x = |outer: (i32, i32, i32, i32, u32, u32)| -> Option<u32> {
+            let (l, _, _, _, ow, _) = outer;
+            if ow.abs_diff(fw) <= 2 && client_origin.0 >= l {
+                let dx = (client_origin.0 - l) as u32;
+                if dx <= max_dx {
+                    return Some(dx);
+                }
+            }
+            None
+        };
+
+        let dx = match (dwm, win) {
+            (Some(d), Some(w)) => {
+                let d_err = d.4.abs_diff(fw);
+                let w_err = w.4.abs_diff(fw);
+                if w_err < d_err {
+                    fit_origin_x(w).or_else(|| fit_origin_x(d))
+                } else {
+                    fit_origin_x(d).or_else(|| fit_origin_x(w))
+                }
+            }
+            (Some(d), None) => fit_origin_x(d),
+            (None, Some(w)) => fit_origin_x(w),
+            (None, None) => None,
+        }
+        .unwrap_or(max_dx / 2);
+
+        let fit_origin_y = |outer: (i32, i32, i32, i32, u32, u32)| -> Option<u32> {
+            let (_, t, _, _, _, oh) = outer;
+            if oh.abs_diff(fh) <= 2 && client_origin.1 >= t {
+                let dy = (client_origin.1 - t) as u32;
+                if dy <= max_dy {
+                    return Some(dy);
+                }
+            }
+            None
+        };
+
+        let dy = match (dwm, win) {
+            (Some(d), Some(w)) => {
+                let d_err = d.5.abs_diff(fh);
+                let w_err = w.5.abs_diff(fh);
+                if w_err < d_err {
+                    fit_origin_y(w).or_else(|| fit_origin_y(d))
+                } else {
+                    fit_origin_y(d).or_else(|| fit_origin_y(w))
+                }
+            }
+            (Some(d), None) => fit_origin_y(d),
+            (None, Some(w)) => fit_origin_y(w),
+            (None, None) => None,
+        }
+        .unwrap_or_else(|| {
+            // Hybrid maximized WGC frame (e.g. `1920x1048` where L/R/B invisible borders were
+            // stripped while the top 8px offscreen border remained), unclipped DWM bounds, or
+            // fallback when outer rects are unavailable: anchor the bottom border and strip the
+            // remaining top non-client area (`fh - ch - bottom_border`).
+            let bottom_border = if let Some((_, _, _, b, ow, _)) = dwm
+                && ow.abs_diff(fw) <= 2
+            {
+                (b - client_bottom).max(0) as u32
+            } else if let Some((_, _, _, b, ow, _)) = win
+                && ow.abs_diff(fw) <= 2
+            {
+                (b - client_bottom).max(0) as u32
+            } else {
+                dx
+            };
+            max_dy.saturating_sub(bottom_border.min(max_dy))
+        });
+
+        if dx == 0 && dy == 0 && cw == fw && ch == fh {
+            return None;
+        }
+        return Some(CropRect {
+            x: dx,
+            y: dy,
+            width: cw,
+            height: ch,
+        });
+    }
+
+    chosen_outer.and_then(|(outer_x, outer_y, _, _, _, _)| {
+        compute_client_crop((outer_x, outer_y), (fw, fh), client_origin, (cw, ch))
+    })
 }
 
 /// Shared pixel post-processor that crops pure client regions, converts `Bgra8` -> `Rgba8`,

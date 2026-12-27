@@ -1,7 +1,7 @@
 use overlay::{
-    Color, CoordSpace, HudAnchor, HudRow, HudSparkline, LayerMask, MonitorGeometry, OverlayLayer,
-    OverlayPrimitive, OverlayRenderer, OverlayScene, OverlayViewport, SparklineSeries, StrokeStyle,
-    WindowGeometry,
+    Color, CoordSpace, HudAnchor, HudRow, HudRowStyle, HudSparkline, LayerMask, MonitorGeometry,
+    OverlayLayer, OverlayPrimitive, OverlayRenderer, OverlayScene, OverlayViewport,
+    SparklineSeries, StrokeStyle, WindowGeometry,
 };
 
 const LAYER_0: OverlayLayer = OverlayLayer::new(0);
@@ -418,6 +418,99 @@ fn viewport_from_target_and_frame_mapping_and_64px_resize_lag_guard() {
         (120.0, 60.0, 1280.0, 720.0)
     );
     assert_eq!((vp.frame_w, vp.frame_h), (1924, 1082));
+}
+
+#[test]
+fn hud_card_wrap_grows_height_keeps_bottom_padding_and_avoids_bottom_border_clip() {
+    let renderer = OverlayRenderer::new_with_system_fonts();
+    let vp = OverlayViewport::for_offline_preview(1280, 720, 1280, 720);
+
+    let make_scene = |eval_val: &str, width: f32| {
+        let mut s = OverlayScene::new();
+        s.push(
+            LAYER_2,
+            OverlayPrimitive::HudCard {
+                anchor: HudAnchor::TopRight,
+                margin: (14.0, 14.0),
+                title: "统一规格的强化绳索".to_string(),
+                rows: vec![
+                    HudRow::new("推荐", "高速制作").with_style(HudRowStyle::HeroAction {
+                        action_name: "高速制作".to_string(),
+                        keycap: Some("Mouse4".to_string()),
+                        strategy_tag: Some("稳健推进".to_string()),
+                        kill_zone: false,
+                        accent_override: None,
+                    }),
+                    HudRow::new("预估", eval_val)
+                        .with_color(Color::AMBER)
+                        .with_style(HudRowStyle::Muted),
+                ],
+                bg_color: Color::rgba(11, 15, 23, 246),
+                border_color: Color::rgba(148, 166, 198, 128),
+                title_color: Color::WHITE,
+                width,
+                sparkline: None,
+            },
+        );
+        s
+    };
+
+    // 1. Compact tightened estimate line at compact width 376 must stay single-line (same height as short line)
+    let short_scene = make_scene("满品100%", 376.0);
+    let compact_scene = make_scene(
+        "满品100% · 均品10500 · 完工100% · CP+0 耐-5 · 剩14步",
+        376.0,
+    );
+    let m_short = renderer
+        .measure_hud_card_layout(&short_scene, LayerMask::all(), &vp, (1280, 720))
+        .expect("short layout");
+    let m_compact = renderer
+        .measure_hud_card_layout(&compact_scene, LayerMask::all(), &vp, (1280, 720))
+        .expect("compact layout");
+    assert!(
+        (m_compact.card_h - m_short.card_h).abs() < 1.0,
+        "compact tightened estimate must fit on 1 line at width=376 (short_h={}, compact_h={})",
+        m_short.card_h,
+        m_compact.card_h
+    );
+
+    // 2. When a very long line genuinely wraps to 2 lines, card_h must grow cleanly and keep >= 10px bottom clearance
+    let wrapped_scene = make_scene(
+        "【炸炉风险】满品100% · 均品31500 · 完工100% · CP-32 耐-10 · 剩14步 · 额外提示说明",
+        300.0,
+    );
+    let m_wrapped = renderer
+        .measure_hud_card_layout(&wrapped_scene, LayerMask::all(), &vp, (1280, 720))
+        .expect("wrapped layout");
+    assert!(
+        m_wrapped.card_h >= m_short.card_h + 12.0,
+        "wrapped 2-line HUD card must grow height cleanly: short={}, wrapped={}",
+        m_short.card_h,
+        m_wrapped.card_h
+    );
+
+    // Render and verify no bright amber text pixels bleed into the bottom 4px border zone of the wrapped card
+    let frame = renderer.render_to_size(&wrapped_scene, LayerMask::all(), &vp, (1280, 720));
+    let x0 = (m_wrapped.card_x + 12.0).round() as u32;
+    let x1 = (m_wrapped.card_x + m_wrapped.card_w - 12.0).round() as u32;
+    let y_bot = (m_wrapped.card_y + m_wrapped.card_h).round() as u32;
+    for y in (y_bot.saturating_sub(6))..y_bot.saturating_sub(1) {
+        for x in x0..x1 {
+            let px = frame.pixel(x, y).unwrap_or([0; 4]);
+            let is_amber_text = px[0] > 180 && px[1] > 120 && px[2] < 80;
+            assert!(
+                !is_amber_text,
+                "wrapped text must not press against bottom border at ({x},{y}), card_bottom={y_bot}, px={px:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn viewport_from_target_and_frame_mapping_and_64px_resize_lag_guard_extra() {
+    // Kept separate to preserve full assertions below.
+    let vp = OverlayViewport::from_target_and_frame(120, 60, 1280, 720, 1.5, 1924, 1082);
+    assert!(vp.visible);
     assert!((vp.mon_scale - 1.5).abs() < 1e-5);
     // Window-local logical canvas origin aligns with (0, 0)
     let (x0, y0) = vp.map_frame_pixel_to_logical(0.0, 0.0);

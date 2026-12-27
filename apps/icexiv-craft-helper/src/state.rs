@@ -61,8 +61,8 @@ use crate::config::{
 use crate::icon_cache::{ItemIconCache, default_icon_cache_dir, resolve_recipe_icon_id};
 use crate::local_api_bridge;
 use crate::overlay_builders::{
-    CalibrationOffset, ExpertHudRecommendation, ExpertHudSnapshot,
-    build_addon_layout_scene_with_live_synthesis, build_auxiliary_vision_roi_scene,
+    CalibrationOffset, DebugOverlayWindowVisibility, ExpertHudRecommendation, ExpertHudSnapshot,
+    build_addon_layout_scene_with_visibility, build_auxiliary_vision_roi_scene,
     build_craft_sparkline, build_expert_copilot_scene, build_vision_roi_scene,
 };
 use crate::runtime::{
@@ -304,6 +304,7 @@ pub struct LiveCraftView {
     pub synthesis_window_rect: Option<PixelRect>,
     pub synthesis_relocation_offset: (f32, f32),
     pub synthesis_rois: SynthesisWindowRois,
+    pub character_panel_open: bool,
     pub last_observation: Option<SynthesisObservation>,
     pub last_exp_bar: Option<ExpBarReading>,
 }
@@ -355,6 +356,7 @@ impl LiveCraftView {
             synthesis_window_rect: None,
             synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois: SynthesisWindowRois::default(),
+            character_panel_open: false,
             last_observation: None,
             last_exp_bar: None,
         }
@@ -1335,6 +1337,7 @@ impl AppState {
         self.pending_history_closed_streak = 0;
         self.last_aborted_history = None;
         self.live.synthesis_relocation_offset = (0.0, 0.0);
+        self.live.character_panel_open = false;
         self.live.last_observation = None;
         self.live.last_exp_bar = None;
         self.live.window_status_text = "监控已暂停，点击「开始监控」恢复实机识别".to_string();
@@ -1598,6 +1601,7 @@ impl AppState {
         self.live.synthesis_window_rect = payload.synthesis_window_rect;
         self.live.synthesis_relocation_offset = payload.synthesis_relocation_offset;
         self.live.synthesis_rois = payload.synthesis_rois;
+        self.live.character_panel_open = payload.character_panel_open;
         self.live.last_observation = Some(payload.observation.clone());
         self.live.last_exp_bar = Some(payload.exp_bar.clone());
         self.overlay_backend
@@ -2566,19 +2570,43 @@ impl AppState {
         }
     }
 
+    /// Returns `true` when the loaded `FFXIV.cfg` specifies Exclusive Fullscreen (`ScreenMode=2`),
+    /// reading `cfg.get("ScreenMode")` first and falling back to `cfg.screen_mode`.
+    pub fn is_ffxiv_exclusive_fullscreen(&self) -> bool {
+        self.dat_snapshot.as_ref().is_some_and(|snap| {
+            snap.cfg
+                .get("ScreenMode")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(snap.cfg.screen_mode)
+                == 2
+        })
+    }
+
     pub fn build_live_overlay_scene(&self) -> OverlayScene {
         let mut scene = OverlayScene::new().with_opacity(self.config.overlay_opacity);
         let frame_size = self.live.frame_size.unwrap_or((1920, 1080));
+        let synthesis_open = self
+            .live
+            .last_observation
+            .as_ref()
+            .is_some_and(|o| o.window_open);
+        let visibility = DebugOverlayWindowVisibility {
+            synthesis_open,
+            character_panel_open: self.live.character_panel_open,
+        };
 
         if let Some(ref snap) = self.dat_snapshot {
-            scene.extend_from(build_addon_layout_scene_with_live_synthesis(
+            scene.extend_from(build_addon_layout_scene_with_visibility(
                 snap,
                 self.config.selected_job,
                 frame_size,
                 &self.config.roi_calibration,
                 self.live.buffer_to_game_scale,
-                self.live.synthesis_window_rect,
+                synthesis_open
+                    .then_some(self.live.synthesis_window_rect)
+                    .flatten(),
                 self.live.synthesis_relocation_offset,
+                visibility,
             ));
             let cp_reading = self
                 .live
@@ -2593,10 +2621,11 @@ impl AppState {
                 self.live.buffer_to_game_scale,
                 cp_reading,
                 self.live.last_exp_bar.as_ref(),
+                self.live.character_panel_open,
             ));
         }
 
-        if let Some(locked_rect) = self.live.synthesis_window_rect {
+        if synthesis_open && let Some(locked_rect) = self.live.synthesis_window_rect {
             let (base_width, base_height) = self
                 .dat_snapshot
                 .as_ref()
@@ -5094,6 +5123,7 @@ impl AppState {
             synthesis_window_rect: None,
             synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois: SynthesisWindowRois::default(),
+            character_panel_open: false,
             last_observation: None,
             last_exp_bar: None,
         };

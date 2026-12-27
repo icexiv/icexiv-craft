@@ -101,6 +101,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
         ui.add_space(10.0);
     }
 
+    // 2c. Friendly yellow callout on idle home when FFXIV.cfg uses Exclusive Fullscreen (ScreenMode=2)
+    if !state.live.is_crafting && !state.sim_mode && state.is_ffxiv_exclusive_fullscreen() {
+        exclusive_fullscreen_guidance_banner(ui, p);
+        ui.add_space(10.0);
+    }
+
     // 3. Upper Main Area: Adaptive clean 2-column layout without hard height clipping
     let total_w = ui.available_width().max(540.0);
     let col_gap = 10.0_f32;
@@ -176,6 +182,37 @@ fn no_dat_guidance_banner(
                         .wrap(),
                 );
             }
+        });
+}
+
+fn exclusive_fullscreen_guidance_banner(ui: &mut egui::Ui, p: Palette) {
+    egui::Frame::new()
+        .fill(p.warning_bg)
+        .stroke(egui::Stroke::new(1.0_f32, p.warning_border))
+        .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_CONTROL))
+        .inner_margin(egui::Margin::symmetric(14, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("提示：当前游戏设为「全屏模式（独占全屏）」")
+                        .size(12.5)
+                        .strong()
+                        .color(p.warning_text),
+                )
+                .wrap(),
+            );
+            ui.add_space(3.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "纯外置工具无法在独占全屏下抓帧或叠加浮层，建议在游戏「系统设置 → 显示设置」中切换为「窗口全屏模式（无边框）」或「普通窗口模式」。",
+                    )
+                    .size(11.5)
+                    .color(p.warning_text),
+                )
+                .wrap(),
+            );
         });
 }
 

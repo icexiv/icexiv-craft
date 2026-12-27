@@ -4124,6 +4124,8 @@ mod tests {
         let entries = [
             mk_entry_bytes("Synthesis", 50.0, 45.0, 476, 379, 1.0),
             mk_entry_bytes("Character", 22.0, 48.0, 736, 622, 0.85),
+            mk_entry_bytes("RecipeNote", 50.0, 48.0, 680, 560, 1.0),
+            mk_entry_bytes("WKSRecipeNotebook", 50.0, 50.0, 660, 540, 1.0),
             mk_entry_bytes("_ParameterWidget", 50.0, 88.0, 512, 44, 1.0),
             mk_entry_bytes("_Exp", 50.0, 95.0, 486, 44, 1.0),
         ];
@@ -4166,9 +4168,88 @@ mod tests {
         let mut state = AppState::new_isolated(None);
         state.dat_snapshot = Some(snap);
         state.live.frame_size = Some((1626, 828));
-        state.live.is_crafting = true;
-        state.live.recipe_name = "统一规格的强化绳索".to_string();
         state.live.cp = ValuePair::new(580, 664);
+        state.live.last_exp_bar = Some(ExpBarReading {
+            job: Some(DoHJob::Wvr),
+            level: Some(100),
+            job_score: 0.96,
+            level_confidence: 0.95,
+            ..Default::default()
+        });
+
+        // A. When Synthesis and Character are NOT open: hide all unopened popup frames & ROIs
+        //    (Character / RecipeNote / WKSRecipeNotebook / Synthesis), keeping only persistent HUD widgets.
+        state.live.is_crafting = false;
+        state.live.character_panel_open = false;
+        state.live.synthesis_window_rect = None;
+        state.live.last_observation = Some(SynthesisObservation {
+            window_open: false,
+            cp: Some(ValuePair::new(580, 664)),
+            ..Default::default()
+        });
+        let closed_scene = state.build_live_overlay_scene();
+        let closed_layout_labels: Vec<&str> = closed_scene
+            .items
+            .iter()
+            .filter(|i| i.layer == crate::overlay_builders::LAYER_ADDON_LAYOUT)
+            .filter_map(|i| match &i.primitive {
+                overlay::OverlayPrimitive::Label { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let closed_roi_labels: Vec<&str> = closed_scene
+            .items
+            .iter()
+            .filter(|i| i.layer == crate::overlay_builders::LAYER_VISION_ROIS)
+            .filter_map(|i| match &i.primitive {
+                overlay::OverlayPrimitive::Label { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        for forbidden in [
+            "Character",
+            "角色面板",
+            "RecipeNote",
+            "制作笔记",
+            "WKSRecipeNotebook",
+            "宇宙制作笔记",
+            "Synthesis",
+            "制作作业",
+            "ROI: 作业精度",
+            "ROI: 加工精度",
+            "ROI: 制作力",
+            "状态页角标",
+        ] {
+            assert!(
+                closed_layout_labels.iter().all(|t| !t.contains(forbidden)),
+                "unopened popup '{forbidden}' must be hidden from LAYER_ADDON_LAYOUT: {closed_layout_labels:?}"
+            );
+            assert!(
+                closed_roi_labels.iter().all(|t| !t.contains(forbidden)),
+                "unopened popup '{forbidden}' must be hidden from LAYER_VISION_ROIS: {closed_roi_labels:?}"
+            );
+        }
+        assert!(
+            closed_layout_labels
+                .iter()
+                .any(|t| t.contains("状态栏 (_ParameterWidget)"))
+        );
+        assert!(
+            closed_layout_labels
+                .iter()
+                .any(|t| t.contains("经验条 (_Exp)"))
+        );
+        assert!(closed_roi_labels.iter().any(|t| t.contains("CP 580/664")));
+        assert!(
+            closed_roi_labels
+                .iter()
+                .any(|t| t.contains("经验条: 裁衣匠 Lv.100"))
+        );
+
+        // B. When Synthesis and Character ARE detected open: draw both boxes & ROIs (still hiding RecipeNote/WKS).
+        state.live.is_crafting = true;
+        state.live.character_panel_open = true;
+        state.live.recipe_name = "统一规格的强化绳索".to_string();
         let dragged_rect = ffprofile::PixelRect::new(720.0, 260.0, 476.0, 379.0);
         state.live.synthesis_window_rect = Some(dragged_rect);
         state.live.synthesis_relocation_offset = (140.0, 85.0);
@@ -4184,13 +4265,6 @@ mod tests {
             crafter_level: Some(100),
             observed_buffs: None,
             confidence: 0.97,
-        });
-        state.live.last_exp_bar = Some(ExpBarReading {
-            job: Some(DoHJob::Wvr),
-            level: Some(100),
-            job_score: 0.96,
-            level_confidence: 0.95,
-            ..Default::default()
         });
 
         let scene = state.build_live_overlay_scene();
@@ -4301,5 +4375,77 @@ mod tests {
                 "redundant or fake path copy must not appear in Settings UI: {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn winfix3_exclusive_fullscreen_screenmode2_detection_and_banners() {
+        let mk_snap = |mode: u32| {
+            let cfg = icexiv_data::dat::FfxivCfg::parse(&format!(
+                "UiBaseScale\t2\nUiHighScale\t0\nScreenMode\t{mode}\n"
+            ))
+            .expect("parse cfg");
+            ffprofile::FfxivProfileSnapshot {
+                config_dir: PathBuf::from("mock"),
+                character_dir: PathBuf::from("mock/FFXIV_CHR_MODE"),
+                character_id: "FFXIV_CHR_MODE".to_string(),
+                cfg,
+                addon: icexiv_data::dat::AddonData::default(),
+                hotbar: icexiv_data::dat::HotbarData::default(),
+                common: icexiv_data::dat::CommonDat::default(),
+                keybind: icexiv_data::dat::KeybindData::default(),
+                file_timestamps: Default::default(),
+                loaded_at: std::time::SystemTime::now(),
+            }
+        };
+
+        // ScreenMode=0 (windowed) and ScreenMode=1 (borderless) must NOT trigger warning
+        for mode in [0u32, 1u32] {
+            let mut s = AppState::audit_live_idle_state(false);
+            s.dat_snapshot = Some(mk_snap(mode));
+            assert!(!s.is_ffxiv_exclusive_fullscreen());
+            let (_, out) = render_audit::render_state_to_image(&mut s, 1180, 820);
+            let texts = render_audit::collect_text_shapes(&out);
+            assert!(
+                texts.iter().all(|t| !t.text.contains("独占全屏")),
+                "ScreenMode={mode} must not show exclusive fullscreen banner on home"
+            );
+        }
+
+        // ScreenMode=2 (exclusive fullscreen) MUST show clear guidance on Home idle AND Settings Tab 2
+        let mut home = AppState::audit_live_idle_state(false);
+        home.dat_snapshot = Some(mk_snap(2));
+        assert!(home.is_ffxiv_exclusive_fullscreen());
+        let (_, home_out) = render_audit::render_state_to_image(&mut home, 1180, 820);
+        let home_texts = render_audit::collect_text_shapes(&home_out);
+        assert!(
+            home_texts
+                .iter()
+                .any(|t| t.text.contains("全屏模式（独占全屏）")),
+            "expected exclusive fullscreen headline on home idle"
+        );
+        assert!(
+            home_texts
+                .iter()
+                .any(|t| t.text.contains("窗口全屏模式（无边框）")),
+            "expected borderless/windowed recommendation on home idle"
+        );
+
+        let mut settings = AppState::audit_settings_state(false);
+        settings.settings_tab = crate::state::SettingsTab::Game;
+        settings.dat_snapshot = Some(mk_snap(2));
+        let (_, set_out) = render_audit::render_state_to_image(&mut settings, 1180, 960);
+        let set_texts = render_audit::collect_text_shapes(&set_out);
+        assert!(
+            set_texts
+                .iter()
+                .any(|t| t.text.contains("全屏模式（独占全屏）")),
+            "expected exclusive fullscreen banner on Settings -> 游戏与目录"
+        );
+        assert!(
+            set_texts
+                .iter()
+                .any(|t| t.text.contains("独占全屏模式不可抓帧或叠加浮层")),
+            "expected exclusive fullscreen note in 抓帧方案 card"
+        );
     }
 }

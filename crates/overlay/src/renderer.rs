@@ -289,13 +289,13 @@ impl OverlayRenderer {
                     };
                     row_heights.push(rh);
                 }
-                let header_h = title_h + 10.0 * ui_scale;
+                let header_h = title_h + 15.0 * ui_scale;
                 let body_h: f32 = if row_heights.is_empty() {
                     0.0
                 } else {
                     row_heights.iter().sum::<f32>()
                         + (row_heights.len().saturating_sub(1) as f32) * row_gap
-                        + 6.0 * ui_scale
+                        + 4.0 * ui_scale
                 };
                 let active_spark = sparkline
                     .as_ref()
@@ -322,7 +322,7 @@ impl OverlayRenderer {
                 let card_y = cy.clamp(6.0, (h as f32 - card_h - 6.0).max(6.0));
 
                 let sep_y = card_y + pad_y + title_h + 7.0 * ui_scale;
-                let rows_limit_y = card_y + card_h - pad_y * 0.6 - spark_section_h;
+                let rows_limit_y = card_y + card_h - pad_y * 0.65 - spark_section_h;
                 let mut cur_y = sep_y + 8.0 * ui_scale;
                 for &rh in &row_heights {
                     if cur_y + rh > rows_limit_y + 1.0 {
@@ -780,13 +780,13 @@ impl OverlayRenderer {
                     };
                     row_heights.push(h);
                 }
-                let header_h = title_h + 10.0 * ui_scale;
+                let header_h = title_h + 15.0 * ui_scale;
                 let body_h: f32 = if row_heights.is_empty() {
                     0.0
                 } else {
                     row_heights.iter().sum::<f32>()
                         + (row_heights.len().saturating_sub(1) as f32) * row_gap
-                        + 6.0 * ui_scale
+                        + 4.0 * ui_scale
                 };
                 let active_spark = sparkline
                     .as_ref()
@@ -872,7 +872,7 @@ impl OverlayRenderer {
                 );
 
                 // 渲染各样式行（为底部 Sparkline 预留专属空间，绝不重叠贴死）
-                let rows_limit_y = y + card_h - pad_y * 0.6 - spark_section_h;
+                let rows_limit_y = y + card_h - pad_y * 0.65 - spark_section_h;
                 let mut cur_y = sep_y + 8.0 * ui_scale;
                 let key_col = Color::rgba(154, 166, 186, 232).scale_alpha(opacity);
                 let default_val_col = Color::rgb(236, 240, 248).scale_alpha(opacity);
@@ -1304,13 +1304,33 @@ impl OverlayRenderer {
                     hi = mid - 1;
                 }
             }
-            let split_byte = if lo < chars.len() {
+            let mut split_byte = if lo < chars.len() {
                 chars[lo].0
             } else {
                 rest.len()
             };
-            lines.push(rest[..split_byte].trim_end().to_string());
-            rest = rest[split_byte..].trim_start();
+            // 优先在 ` · ` 或空格边界自然换行，避免孤立单字（如「步」）掉到下一行
+            let prefix = &rest[..split_byte];
+            let remainder = rest[split_byte..].trim_start();
+            let orphan_tail = remainder.chars().count() <= 2;
+            if let Some(dot_pos) = prefix.rfind(" · ") {
+                let after_dot = dot_pos + " · ".len();
+                if dot_pos >= split_byte / 2 && (orphan_tail || after_dot < split_byte) {
+                    split_byte = dot_pos;
+                }
+            } else if orphan_tail
+                && let Some(sp_pos) = prefix.rfind(' ')
+                && sp_pos >= split_byte / 2
+            {
+                split_byte = sp_pos;
+            }
+            let head = rest[..split_byte].trim_end();
+            let tail = rest[split_byte..]
+                .trim_start()
+                .trim_start_matches('·')
+                .trim_start();
+            lines.push(head.to_string());
+            rest = tail;
         }
         if !rest.is_empty() {
             lines.push(self.truncate_text_to_width(rest, px_size, max_width));

@@ -900,6 +900,90 @@ fn resolve_windows_client_crop_handles_windowed_titlebar_dpi_and_fallbacks() {
     );
 }
 
+#[test]
+fn resolve_windows_client_crop_handles_maximized_window_all_wgc_surface_variants() {
+    // Classic Windows 10/11 maximized WS_OVERLAPPEDWINDOW on 1920x1080 (40px taskbar -> workarea 1920x1040):
+    // - GetWindowRect overhangs 8px off-screen on all 4 sides: (-8, -8, 1928, 1048) -> 1936x1056
+    // - DWMWA_EXTENDED_FRAME_BOUNDS aligns to monitor workarea: (0, 0, 1920, 1040) -> 1920x1040
+    // - ClientToScreen + GetClientRect: origin=(0, 31), bottom=1040 -> size 1920x1009
+    let win = Some((-8, -8, 1928, 1048));
+    let dwm = Some((0, 0, 1920, 1040));
+    let client_origin = (0, 31);
+    let client_size = (1920, 1009);
+
+    // 1. WGC captures full GetWindowRect surface (1936x1056): strip 8px left + 39px top (8px overhang + 31px titlebar)
+    assert_eq!(
+        resolve_windows_client_crop((1936, 1056), dwm, win, client_origin, client_size),
+        Some(CropRect {
+            x: 8,
+            y: 39,
+            width: 1920,
+            height: 1009,
+        })
+    );
+
+    // 2. WGC strips left/right/bottom 8px invisible borders but retains the top 8px off-screen overhang (1920x1048):
+    //    must NOT trigger mixed-DPI proportional scaling (which previously yielded y=31, h=1017 -> +8px shift!).
+    assert_eq!(
+        resolve_windows_client_crop((1920, 1048), dwm, win, client_origin, client_size),
+        Some(CropRect {
+            x: 0,
+            y: 39,
+            width: 1920,
+            height: 1009,
+        })
+    );
+
+    // 3. WGC captures DWM visible workarea bounds (1920x1040): strip 31px titlebar only
+    assert_eq!(
+        resolve_windows_client_crop((1920, 1040), dwm, win, client_origin, client_size),
+        Some(CropRect {
+            x: 0,
+            y: 31,
+            width: 1920,
+            height: 1009,
+        })
+    );
+
+    // 4. Windows 11 DWM returning unclipped maximized bounds (-8,-8,1928,1048) while WGC clamps to 1920x1040:
+    //    must keep exact 1920x1009 client size and y=31 (not proportional-scaled 1904x994!).
+    assert_eq!(
+        resolve_windows_client_crop((1920, 1040), win, win, client_origin, client_size),
+        Some(CropRect {
+            x: 0,
+            y: 31,
+            width: 1920,
+            height: 1009,
+        })
+    );
+
+    // 5. Win11 48px taskbar (workarea 1920x1032, visible maximized titlebar 23px: client=(0,23,1920,1009)):
+    //    WGC captures 1920x1040 (retaining top 8px overhang) -> must strip 31px (8 + 23), exact 1920x1009
+    let win11 = Some((-8, -8, 1928, 1040));
+    let dwm11 = Some((0, 0, 1920, 1032));
+    assert_eq!(
+        resolve_windows_client_crop((1920, 1040), dwm11, win11, (0, 23), (1920, 1009)),
+        Some(CropRect {
+            x: 0,
+            y: 31,
+            width: 1920,
+            height: 1009,
+        })
+    );
+
+    // 6. Borderless fullscreen (1920x1080 client == captured): no crop
+    assert_eq!(
+        resolve_windows_client_crop(
+            (1920, 1080),
+            Some((0, 0, 1920, 1080)),
+            Some((0, 0, 1920, 1080)),
+            (0, 0),
+            (1920, 1080)
+        ),
+        None
+    );
+}
+
 struct MockPhysicalOverlaySurface {
     last_frame_dims: Arc<Mutex<Option<(u32, u32)>>>,
     last_frame: Arc<Mutex<Option<RenderedFrame>>>,

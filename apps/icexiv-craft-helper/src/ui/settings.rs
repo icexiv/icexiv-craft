@@ -485,6 +485,38 @@ fn ffxiv_paths_and_dat_card(
             });
         }
 
+        if state.is_ffxiv_exclusive_fullscreen() {
+            ui.add_space(7.0);
+            egui::Frame::new()
+                .fill(p.warning_bg)
+                .stroke(egui::Stroke::new(1.0_f32, p.warning_border))
+                .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_CONTROL))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("提示：检测到游戏当前设为「全屏模式（独占全屏）」")
+                                .size(12.0)
+                                .strong()
+                                .color(p.warning_text),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "纯外置工具无法在独占全屏下抓帧或叠加浮层，建议在游戏「系统设置 → 显示设置」中切换为「窗口全屏模式（无边框）」或「普通窗口模式」。",
+                            )
+                            .size(11.5)
+                            .color(p.warning_text),
+                        )
+                        .wrap(),
+                    );
+                });
+        }
+
         ui.add_space(9.0);
         let browse_btn_reserve = 78.0_f32;
         let input_w = (ui.available_width() - browse_btn_reserve - 8.0).max(180.0);
@@ -835,7 +867,7 @@ fn capture_backend_card(
         ui.add_space(5.0);
         ui.label(
             egui::RichText::new(
-                "默认推荐「自动选择」；若遇到黑屏或全屏闪烁，可在此即时切换兼容抓帧方案（无需重启）",
+                "默认推荐「自动选择」；独占全屏模式不可抓帧或叠加浮层，推荐在游戏中使用「窗口全屏」或「普通窗口」模式；若遇到黑屏或闪烁，可在此即时切换兼容抓帧方案（无需重启）",
             )
             .size(11.5)
             .color(p.text_muted),

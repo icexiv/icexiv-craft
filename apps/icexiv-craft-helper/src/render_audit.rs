@@ -474,6 +474,14 @@ pub fn run_render_audit(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     render_winfix2_debug_overlay_png(&overlay_path)?;
     written.push(overlay_path);
 
+    let hud_wrap_path = out_dir.join("winfix3-hud-wrap.png");
+    render_winfix3_hud_wrap_png(&hud_wrap_path)?;
+    written.push(hud_wrap_path);
+
+    let fullscreen_tip_path = out_dir.join("winfix3-fullscreen-tip.png");
+    render_winfix3_fullscreen_tip_png(&fullscreen_tip_path)?;
+    written.push(fullscreen_tip_path);
+
     Ok(written)
 }
 
@@ -552,6 +560,7 @@ fn render_winfix2_debug_overlay_png(out_path: &Path) -> Result<(), String> {
     state.live.cp = vision::ValuePair::new(210, 664);
     state.live.synthesis_window_rect = Some(ffprofile::PixelRect::new(695.0, 225.0, 476.0, 379.0));
     state.live.synthesis_relocation_offset = (120.0, 65.0);
+    state.live.character_panel_open = true;
     state.live.synthesis_rois = vision::SynthesisWindowRois::default().with_normal_hq_offset();
     state.live.last_observation = Some(vision::SynthesisObservation {
         window_open: true,
@@ -600,6 +609,206 @@ fn render_winfix2_debug_overlay_png(out_path: &Path) -> Result<(), String> {
         }
     }
     canvas.save(out_path).map_err(|e| e.to_string())
+}
+
+/// Headless render (`1440×820`) verifying Winfix-3 items #3 & #5 together:
+/// - TopRight: compact HUD card with long estimate line (`满品100% · 均品10500 · 完工100% · CP+0 耐-5 · 剩14步`)
+///   cleanly on 1 line (zero orphan「步」wrap or bottom border collision)
+/// - TopLeft: full HUD card with the exact same long estimate line + sparkline
+/// - Center/Bottom: Debug Overlay with Synthesis open, `_ParameterWidget`/`_Exp` persistent HUD visible,
+///   and unopened `Character`/`RecipeNote`/`WKSRecipeNotebook` completely hidden (clutter-free!)
+pub fn render_winfix3_hud_wrap_png(out_path: &Path) -> Result<(), String> {
+    let mk_entry = |name: &str, x_pct: f32, y_pct: f32, w: u16, h: u16, scale: f32| {
+        let mut b = [0u8; 32];
+        b[0..4].copy_from_slice(&icexiv_data::dat::addon::addon_name_crc(name).to_le_bytes());
+        b[4..8].copy_from_slice(&x_pct.to_le_bytes());
+        b[8..12].copy_from_slice(&y_pct.to_le_bytes());
+        b[12..16].copy_from_slice(&scale.to_le_bytes());
+        b[16..20].copy_from_slice(&0u32.to_le_bytes());
+        b[20..22].copy_from_slice(&w.to_le_bytes());
+        b[22..24].copy_from_slice(&h.to_le_bytes());
+        b[24] = icexiv_data::dat::AddonAnchor::Center as u8;
+        b[25] = 0;
+        b[27] = 255;
+        b
+    };
+    let entries = [
+        mk_entry("Synthesis", 50.0, 44.0, 476, 379, 1.0),
+        mk_entry("Character", 35.0, 46.0, 736, 622, 0.9),
+        mk_entry("RecipeNote", 50.0, 48.0, 680, 560, 1.0),
+        mk_entry("WKSRecipeNotebook", 50.0, 50.0, 660, 540, 1.0),
+        mk_entry("_ParameterWidget", 56.0, 86.0, 512, 44, 1.0),
+        mk_entry("_Exp", 50.0, 95.0, 486, 44, 1.0),
+    ];
+    let mut raw_addon = vec![0u8; 0x70];
+    raw_addon[16..20].copy_from_slice(b"ADDN");
+    raw_addon[0x60..0x64].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    for eb in &entries {
+        raw_addon.extend_from_slice(eb);
+    }
+    raw_addon.extend_from_slice(&16u32.to_le_bytes());
+    raw_addon.extend_from_slice(&1u32.to_le_bytes());
+    raw_addon.extend_from_slice(&2u16.to_le_bytes());
+    raw_addon.extend_from_slice(&4u16.to_le_bytes());
+    raw_addon.extend_from_slice(&0u32.to_le_bytes());
+    for _ in 0..4 {
+        raw_addon.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let addon = icexiv_data::dat::AddonData::parse(&raw_addon).map_err(|e| e.to_string())?;
+    let cfg = icexiv_data::dat::FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t0\nScreenMode\t1\n")
+        .map_err(|e| e.to_string())?;
+    let snap = ffprofile::FfxivProfileSnapshot {
+        config_dir: PathBuf::from("mock"),
+        character_dir: PathBuf::from("mock/FFXIV_CHR_WINFIX3"),
+        character_id: "FFXIV_CHR_WINFIX3".to_string(),
+        cfg,
+        addon,
+        hotbar: icexiv_data::dat::HotbarData::default(),
+        common: icexiv_data::dat::CommonDat::default(),
+        keybind: icexiv_data::dat::KeybindData::default(),
+        file_timestamps: Default::default(),
+        loaded_at: std::time::SystemTime::now(),
+    };
+
+    let make_hud_state = |compact: bool, anchor: OverlayAnchor| {
+        let mut s = AppState::audit_live_state(false, false);
+        s.config.overlay_anchor = anchor;
+        s.config.overlay_compact_mode = compact;
+        s.config.overlay_show_sparkline = !compact;
+        s.dat_snapshot = Some(snap.clone());
+        s.live.frame_size = Some((1440, 820));
+        s.live.recipe_name = "统一规格的强化绳索 等 3 个同参配方".to_string();
+        s.live.step = 6;
+        s.live.progress = vision::ValuePair::new(0, 4500);
+        s.live.quality = vision::ValuePair::new(903, 10500);
+        s.live.target_quality = 10500;
+        s.live.durability = vision::ValuePair::new(60, 80);
+        s.live.cp = vision::ValuePair::new(564, 664);
+        s.live.expected_remaining_steps = Some(14.0);
+        s.live.in_deterministic_kill_zone = false;
+        s.live.character_panel_open = false;
+        s.live.synthesis_window_rect = Some(ffprofile::PixelRect::new(482.0, 171.0, 476.0, 379.0));
+        s.live.synthesis_relocation_offset = (0.0, 0.0);
+        s.live.synthesis_rois = vision::SynthesisWindowRois::default().with_normal_hq_offset();
+        s.live.last_observation = Some(vision::SynthesisObservation {
+            window_open: true,
+            step: Some(6),
+            durability: Some(vision::ValuePair::new(60, 80)),
+            progress: Some(vision::ValuePair::new(0, 4500)),
+            quality: Some(vision::ValuePair::new(903, 10500)),
+            cp: Some(vision::ValuePair::new(564, 664)),
+            condition: Some(craft_sim::CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.98,
+        });
+        s.live.last_exp_bar = Some(vision::ExpBarReading {
+            job: Some(craft_sim::DoHJob::Wvr),
+            level: Some(100),
+            job_score: 0.97,
+            level_confidence: 0.96,
+            ..Default::default()
+        });
+        if let Some(top1) = s.live.recommendations.first_mut() {
+            top1.name_cn = "高速制作".to_string();
+            top1.keybind = Some("Mouse4".to_string());
+            top1.reason_tag = "稳健推进".to_string();
+            top1.expected_quality = 10500;
+            top1.win_prob = 1.0;
+            top1.completion_prob = 1.0;
+            top1.delta_cp = 0;
+            top1.delta_durability = -5;
+        }
+        s
+    };
+
+    let compact_state = make_hud_state(true, OverlayAnchor::TopRight);
+    let full_state = make_hud_state(false, OverlayAnchor::TopLeft);
+
+    // Combine Debug Overlay (with unopened Character/RecipeNote/WKS hidden) + compact HUD (TopRight) + full HUD (TopLeft)
+    let mut scene = compact_state.build_live_overlay_scene();
+    scene.extend_from(build_expert_copilot_scene(
+        &full_state.build_overlay_hud_snapshot(),
+    ));
+
+    let renderer = match overlay_cjk_font_bytes() {
+        Some(bytes) => overlay::OverlayRenderer::with_font_bytes(bytes),
+        None => overlay::OverlayRenderer::new_with_system_fonts(),
+    };
+    let viewport = overlay::OverlayViewport::for_offline_preview(1440, 820, 1440, 820);
+    let rendered =
+        renderer.render_to_size(&scene, overlay::LayerMask::all(), &viewport, (1440, 820));
+
+    let mut canvas = RgbaImage::from_pixel(1440, 820, image::Rgba([22, 27, 36, 255]));
+    for y in 0..820u32 {
+        for x in 0..1440u32 {
+            let idx = ((y * 1440 + x) * 4) as usize;
+            let sr = rendered.rgba_premul[idx] as f32;
+            let sg = rendered.rgba_premul[idx + 1] as f32;
+            let sb = rendered.rgba_premul[idx + 2] as f32;
+            let sa = rendered.rgba_premul[idx + 3] as f32 / 255.0;
+            let bg = canvas.get_pixel(x, y).0;
+            let inv = 1.0 - sa;
+            canvas.put_pixel(
+                x,
+                y,
+                image::Rgba([
+                    (sr + bg[0] as f32 * inv).clamp(0.0, 255.0) as u8,
+                    (sg + bg[1] as f32 * inv).clamp(0.0, 255.0) as u8,
+                    (sb + bg[2] as f32 * inv).clamp(0.0, 255.0) as u8,
+                    255,
+                ]),
+            );
+        }
+    }
+    canvas.save(out_path).map_err(|e| e.to_string())
+}
+
+/// Headless side-by-side render (`2200×900`) verifying Winfix-3 item #4 (`ScreenMode=2` exclusive fullscreen):
+/// - Left: Homepage idle area showing the friendly yellow exclusive-fullscreen guidance banner
+/// - Right: Settings Tab 2「游戏与目录」showing the exclusive-fullscreen banner + updated capture card note
+pub fn render_winfix3_fullscreen_tip_png(out_path: &Path) -> Result<(), String> {
+    let cfg = icexiv_data::dat::FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t0\nScreenMode\t2\n")
+        .map_err(|e| e.to_string())?;
+    let snap = ffprofile::FfxivProfileSnapshot {
+        config_dir: PathBuf::from("mock"),
+        character_dir: PathBuf::from("mock/FFXIV_CHR_SCREENMODE2"),
+        character_id: "FFXIV_CHR_SCREENMODE2".to_string(),
+        cfg,
+        addon: icexiv_data::dat::AddonData::default(),
+        hotbar: icexiv_data::dat::HotbarData::default(),
+        common: icexiv_data::dat::CommonDat::default(),
+        keybind: icexiv_data::dat::KeybindData::default(),
+        file_timestamps: Default::default(),
+        loaded_at: std::time::SystemTime::now(),
+    };
+
+    let mut home_idle = AppState::audit_live_idle_state(false);
+    home_idle.dat_snapshot = Some(snap.clone());
+    home_idle.dat_status_summary = "已加载".to_string();
+    home_idle.live.window_connected = false;
+    home_idle.live.monitoring = true;
+
+    let mut settings_game = AppState::audit_settings_state(false);
+    settings_game.settings_tab = SettingsTab::Game;
+    settings_game.dat_snapshot = Some(snap);
+    settings_game.dat_status_summary = "已加载".to_string();
+
+    let panel_w = 1080u32;
+    let panel_h = 900u32;
+    let (left_img, _) = render_state_to_image(&mut home_idle, panel_w, panel_h);
+    let (right_img, _) = render_state_to_image(&mut settings_game, panel_w, panel_h);
+
+    let gap = 20u32;
+    let total_w = panel_w * 2 + gap;
+    let mut composite = RgbaImage::from_pixel(total_w, panel_h, image::Rgba([226, 232, 240, 255]));
+    for y in 0..panel_h {
+        for x in 0..panel_w {
+            composite.put_pixel(x, y, *left_img.get_pixel(x, y));
+            composite.put_pixel(panel_w + gap + x, y, *right_img.get_pixel(x, y));
+        }
+    }
+    composite.save(out_path).map_err(|e| e.to_string())
 }
 
 /// Generate the 4 `--sim` vs production headless QA PNGs completely headlessly into `out_dir`:

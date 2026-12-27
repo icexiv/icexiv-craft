@@ -1108,11 +1108,13 @@ fn classify_component(
     let ur_gap = zone_mean(&norm, 8, 12, 3, 6);
     let ll = zone_mean(&norm, 0, 4, 9, 14);
     let ll_gap = zone_mean(&norm, 0, 4, 9, 12);
+    let ll_diag = zone_mean(&norm, 0, 5, 10, 15);
     let lr = zone_mean(&norm, 8, 12, 9, 14);
+    let lr_wall = zone_mean(&norm, 8, 12, 10, 14);
     let bot_left = zone_mean(&norm, 0, 6, 13, 16);
     let mid_left = zone_mean(&norm, 0, 5, 5, 13);
-    let crossbar_4 = zone_mean(&norm, 0, 9, 8, 12);
-    let left_crossbar_4 = zone_mean(&norm, 0, 5, 8, 12);
+    let crossbar_4 = zone_mean(&norm, 0, 9, 7, 12);
+    let left_crossbar_4 = zone_mean(&norm, 0, 5, 7, 12);
     let top_left_corner = zone_mean(&norm, 0, 4, 0, 3);
     // `1` vs `7` 关键拓扑判别区：
     // - 真实与合成 `7` 的顶横杠均在最顶行贯通至左上角（`top_left_row0` 接近 1.0），且无底横脚；
@@ -1136,8 +1138,23 @@ fn classify_component(
     let has_lower_hole = hole_count == 1 && holes[0].cy_norm > 0.49;
 
     // 检查窄垂直杆与两类 FF14 衬线 `1` 特征：
-    // 注意 `11` 这类全为 `1` 的多字行里 `rel_w == 1.0`，因此 `aspect < 0.34` 无论单字/多字都必须生效。
-    let is_narrow = (multiple_glyphs && rel_w < 0.65) || aspect < 0.34;
+    // 1. FF14 100% (HD) 缩放下的进展/品质细高紧凑数字（如 `0/12300`、`903/2500`）单字约 5~6×17~19
+    //    （aspect ≈ 0.29~0.333），而同行真实 `1` 更窄（约 2~3×18，aspect ≈ 0.11~0.20 且 rel_w < 0.65）。
+    //    旧逻辑无条件用 `aspect < 0.34` 判定 `is_narrow`，会恰好在 100% 缩放处把无孔洞的紧凑 `2`/`3`
+    //    系统性误判为 `1`（60%/150%/200% 缩放下宽高比 ≥ 0.36 未触及该悬崖）。
+    // 2. 全为 `1` 的多字行（如 `11`）里 `rel_w == 1.0`，其真竖杆宽高比 `< 0.25` 或缺乏上下双横杠结构。
+    let has_two_or_three_bars = top_bar > 0.24 && bot_bar > 0.24;
+    let has_seven_top = top_left_row0 >= 0.55 && top_bar >= 0.55 && bot_foot < 0.42;
+    let is_narrow = (multiple_glyphs && rel_w < 0.65)
+        || aspect < 0.25
+        || (!multiple_glyphs && aspect < 0.34 && !has_two_or_three_bars && !has_seven_top)
+        || (multiple_glyphs
+            && rel_w < 0.72
+            && aspect < 0.34
+            && !has_two_or_three_bars
+            && !has_seven_top);
+    let upper_center_stem = zone_mean(&norm, 4, 9, 3, 8);
+    let ur_far_edge = zone_mean(&norm, 10, 12, 3, 7);
     let looks_like_serif_one = hole_count == 0
         && aspect < 0.60
         && top_left_row0 < 0.32
@@ -1145,14 +1162,20 @@ fn classify_component(
         && bot_left < 0.16
         && left_crossbar_4 < 0.18
         && bot_right > 0.40
-        && zone_mean(&norm, 5, 12, 2, 15) > 0.38;
+        && zone_mean(&norm, 5, 12, 2, 15) > 0.38
+        && bot_bar < 0.48
+        && !(top_bar > 0.38 && mid_bar > 0.25 && bot_bar > 0.32);
+    // 斜体带底脚 `1`（内静角标）：中上竖干位于中心（upper_center_stem 高）且右上极边缘无 `2` 字外拱（ur_far_edge 低），
+    // 彻底避免把细高圆体 `2` 误匹配为带底脚 `1`，同时 100% 保留 FF14 实机「内静 1」识别。
     let looks_like_foot_one = hole_count == 0
         && aspect < 0.52
         && top_left_row0 < 0.30
         && top_left_top < 0.35
         && ul < 0.22
         && lr < 0.28
-        && bot_foot > 0.52;
+        && bot_foot > 0.52
+        && upper_center_stem > 0.32
+        && ur_far_edge < 0.45;
     let looks_like_any_one = looks_like_serif_one || looks_like_foot_one;
 
     let mut best_char = '0';
@@ -1215,8 +1238,15 @@ fn classify_component(
                 } else {
                     bonus -= 0.22;
                 }
-                if ul < 0.22 && ll > 0.28 && lr < 0.28 && bot_bar > 0.35 {
+                if (ul < 0.26 || ul_gap < 0.18)
+                    && (ll > 0.22 || ll_diag > 0.20)
+                    && lr_wall < 0.22
+                    && (bot_bar > 0.26 || bot_foot > 0.45)
+                {
                     bonus += 0.18;
+                }
+                if lr_wall > 0.35 {
+                    bonus -= 0.12;
                 }
                 if is_narrow {
                     bonus -= 0.25;
@@ -1232,6 +1262,7 @@ fn classify_component(
                     && (ll < 0.24 || ll_gap < 0.18)
                     && ur > 0.30
                     && lr > 0.30
+                    && lr_wall > 0.25
                     && bot_bar > 0.28
                     && mid_bar > 0.22
                 {
@@ -1246,9 +1277,9 @@ fn classify_component(
             }
             '4' => {
                 // `4` 显著特征：左下底边为空（无底横）且中部存在横向横杠
-                if bot_left < 0.18 && crossbar_4 >= 0.28 {
+                if bot_left < 0.18 && crossbar_4 >= 0.22 {
                     bonus += 0.28;
-                } else if bot_left >= 0.26 || crossbar_4 < 0.22 {
+                } else if bot_left >= 0.26 || crossbar_4 < 0.18 {
                     bonus -= 0.26;
                 }
                 if top_left_corner < 0.25 {
@@ -1299,7 +1330,7 @@ fn classify_component(
                 } else {
                     bonus -= 0.28;
                 }
-                if top_bar > 0.42
+                if (top_bar > 0.42 || (top_bar > 0.28 && top_left_row0 >= 0.70))
                     && top_left_row0 >= 0.45
                     && bot_bar < 0.28
                     && ul < 0.30
@@ -2295,5 +2326,182 @@ mod tests {
                 assert_eq!(raw.text, "04:30", "px_size={px_size}");
             }
         }
+    }
+
+    #[test]
+    fn condensed_100pct_and_all_scales_distinguish_2_and_3_from_1() {
+        // 复现 Windows 100% (HD) 缩放实拍（图 5）：进展/品质细高紧凑字体单字约 5~6×17~19（aspect ≈ 0.29~0.333），
+        // 修复前 `0/12300` 误读 `0/11100`、`903/2500` 误读 `901/1500`、`903/10500` 误读 `901/10500`，
+        // 原因是 `aspect < 0.34` 触发 `is_narrow` 且 `looks_like_foot_one`/`looks_like_serif_one` 误命中圆体 `2`/`3`。
+        let bg = Rgba([44, 44, 48, 255]);
+        let fg = Rgba([228, 228, 224, 255]);
+
+        let draw_condensed_digit =
+            |img: &mut RgbaImage, ch: char, x0: u32, y0: u32, gw: u32, gh: u32, thick: u32| {
+                // 使用带圆弧顶角（模仿 FF14 进展/品质细高字体）绘制 `2` / `3`，其余沿用标准绘制
+                let mut px = |x: u32, y: u32| {
+                    if x < img.width() && y < img.height() {
+                        img.put_pixel(x, y, fg);
+                    }
+                };
+                match ch {
+                    '2' => {
+                        // 顶部圆弧：最顶行左上角留空（易误触发 looks_like_foot_one），右上弯至约 40% 高度后斜下至左下角 + 完整底横
+                        let t = thick.max(1);
+                        for dy in 0..t {
+                            for dx in 1..gw.saturating_sub(1).max(2) {
+                                px(x0 + dx, y0 + dy);
+                            }
+                        }
+                        let arc_end = y0 + (gh * 2) / 5;
+                        for y in (y0 + 1)..=arc_end {
+                            for dt in 0..t {
+                                px(x0 + gw.saturating_sub(1 + dt), y);
+                            }
+                        }
+                        let diag_end = y0 + gh.saturating_sub(t);
+                        let diag_span = diag_end.saturating_sub(arc_end).max(1);
+                        for y in arc_end..diag_end {
+                            let frac = (y - arc_end) as f32 / diag_span as f32;
+                            let diag_x =
+                                x0 + ((1.0 - frac) * gw.saturating_sub(t) as f32).round() as u32;
+                            for dt in 0..t {
+                                px(diag_x + dt, y);
+                            }
+                        }
+                        for dy in 0..t {
+                            for dx in 0..gw {
+                                px(x0 + dx, y0 + gh.saturating_sub(t) + dy);
+                            }
+                        }
+                    }
+                    '3' => {
+                        // 圆角 `3`：左上与左下微收（模拟 100% 缩放二值化后的窄体 `3`）
+                        let t = thick.max(1);
+                        let mid_y = y0 + gh / 2;
+                        for dy in 0..t {
+                            for dx in 1..gw.saturating_sub(1).max(2) {
+                                px(x0 + dx, y0 + dy);
+                                px(x0 + dx, y0 + gh.saturating_sub(t) + dy);
+                            }
+                        }
+                        for dy in 0..t {
+                            for dx in (gw / 3)..gw {
+                                px(x0 + dx, mid_y.saturating_sub(t / 2) + dy);
+                            }
+                        }
+                        for y in (y0 + 1)..(y0 + gh.saturating_sub(1)) {
+                            for dt in 0..t {
+                                px(x0 + gw.saturating_sub(1 + dt), y);
+                            }
+                        }
+                    }
+                    '1' => draw_glyph(img, '1', x0, y0, gw, gh, thick.max(2), fg),
+                    _ => draw_glyph(img, ch, x0, y0, gw, gh, thick, fg),
+                }
+            };
+
+        // 1. 精确覆盖 60% / 80% / 100% / 120% / 150% / 200% 六档细高紧凑字体（含 100% 关键窄比 5x16=0.3125、6x18=0.333、7x22=0.318）
+        for &(label, normal_w, one_w, slash_w, gh, thick) in &[
+            ("60%", 5u32, 2u32, 4u32, 12u32, 1u32),
+            ("80%", 5, 2, 4, 14, 1),
+            ("100%-5x16", 5, 2, 5, 16, 1),
+            ("100%-6x18", 6, 3, 5, 18, 1),
+            ("100%-6x19", 6, 3, 5, 19, 1),
+            ("100%-7x22", 7, 3, 6, 22, 1),
+            ("120%", 7, 3, 6, 21, 2),
+            ("150%", 10, 4, 8, 27, 2),
+            ("200%", 13, 6, 10, 36, 2),
+        ] {
+            let render_line = |text: &str| -> RgbaImage {
+                let gap = if gh >= 24 { 3 } else { 2 };
+                let pad = 6u32;
+                let total_w = pad * 2
+                    + text
+                        .chars()
+                        .map(|c| {
+                            let cw = match c {
+                                '1' => one_w,
+                                '/' => slash_w,
+                                _ => normal_w,
+                            };
+                            cw + gap
+                        })
+                        .sum::<u32>();
+                let mut img = RgbaImage::from_pixel(total_w, gh + pad * 2, bg);
+                let mut cur_x = pad;
+                for ch in text.chars() {
+                    let gw = match ch {
+                        '1' => one_w,
+                        '/' => slash_w,
+                        _ => normal_w,
+                    };
+                    draw_condensed_digit(&mut img, ch, cur_x, pad, gw, gh, thick);
+                    cur_x += gw + gap;
+                }
+                img
+            };
+
+            for (text, expected_cur, expected_max) in [
+                ("0/12300", 0u32, 12300u32),
+                ("903/2500", 903, 2500),
+                ("903/10500", 903, 10500),
+                ("1234/56789", 1234, 56789),
+                ("23/32", 23, 32),
+                ("11/11", 11, 11),
+            ] {
+                let roi = render_line(text);
+                let (pair, _) = read_fraction(&roi, DigitReadMode::DarkPanel)
+                    .unwrap_or_else(|| panic!("{label} `{text}` returned None"));
+                assert_eq!(
+                    pair,
+                    ValuePair::new(expected_cur, expected_max),
+                    "{label}: `{text}` misread as {}/{}",
+                    pair.current,
+                    pair.max
+                );
+            }
+
+            // 覆盖 0..9 全数字单行识别
+            let all_digits = render_line("0123456789");
+            let res = read_digit_string(&all_digits, DigitReadMode::DarkPanel, false)
+                .unwrap_or_else(|| panic!("{label} 0123456789 returned None"));
+            assert_eq!(res.text, "0123456789", "{label}: 0..9 mismatch");
+        }
+
+        // 2. 反向保护：全 `1` 行 `"11"` 与带斜体底脚的「内静 1」仍精准识别为 `1`
+        let render_template = |tpl: &[&str; NORM_H], scale_x: usize, scale_y: usize| -> RgbaImage {
+            let w = (NORM_W * scale_x + 12) as u32;
+            let h = (NORM_H * scale_y + 12) as u32;
+            let mut img = RgbaImage::from_pixel(w, h, bg);
+            for (y, row) in tpl.iter().enumerate() {
+                for (x, b) in row.bytes().enumerate() {
+                    if b == b'#' {
+                        for dy in 0..scale_y {
+                            for dx in 0..scale_x {
+                                img.put_pixel(
+                                    (6 + x * scale_x + dx) as u32,
+                                    (6 + y * scale_y + dy) as u32,
+                                    fg,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            img
+        };
+        let foot_one_img = render_template(ONE_ITALIC_FOOT, 1, 2);
+        assert_eq!(
+            read_uint(&foot_one_img, DigitReadMode::DarkPanel).map(|(v, _)| v),
+            Some(1),
+            "ONE_ITALIC_FOOT must still read as 1"
+        );
+        let hook_one_img = render_template(ONE_FF14_HOOK, 1, 2);
+        assert_eq!(
+            read_uint(&hook_one_img, DigitReadMode::DarkPanel).map(|(v, _)| v),
+            Some(1),
+            "ONE_FF14_HOOK must still read as 1"
+        );
     }
 }

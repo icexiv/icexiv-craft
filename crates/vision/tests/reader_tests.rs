@@ -3276,3 +3276,158 @@ fn normal_hq_100pct_layout_aligns_progress_quality_and_guards_full_bar_cp12() {
         "紫色满条 CP (bar_fill>=0.70) 下绝不能接受 OCR 噪声 12/664"
     );
 }
+
+#[test]
+fn synthesis_reader_relocate_cooldown_static_skip_and_immediate_first_frame_and_reset() {
+    use std::time::Duration;
+
+    let syn_cal = WindowCalibration {
+        origin_x: 100.0,
+        origin_y: 80.0,
+        eff_scale: 1.0,
+        base_width: 476.0,
+        base_height: 379.0,
+    };
+    let idle_dark = RgbaImage::from_pixel(1280, 720, image::Rgba([28, 30, 34, 255]));
+    let mut idle_changed = idle_dark.clone();
+    for y in 120..520 {
+        for x in 200..900 {
+            idle_changed.put_pixel(x, y, image::Rgba([140, 145, 155, 255]));
+        }
+    }
+
+    let reader = SynthesisFrameReader::default().with_relocate_cooldown(Duration::from_millis(40));
+    assert_eq!(reader.relocate_scan_count(), 0);
+
+    // 1. Fresh reader: first call MUST run relocate immediately (zero throttling)
+    let out1 = reader.read_frame_calibrated(&idle_dark, &syn_cal, None, None);
+    assert!(!out1.observation.window_open);
+    assert_eq!(reader.relocate_scan_count(), 1);
+
+    // 2. Immediate follow-up frames within cooldown (even with changed pixels) MUST skip relocate
+    for _ in 0..4 {
+        let out = reader.read_frame_calibrated(&idle_changed, &syn_cal, None, None);
+        assert!(!out.observation.window_open);
+    }
+    assert_eq!(
+        reader.relocate_scan_count(),
+        1,
+        "frames within relocate cooldown must skip full-screen SAT scan"
+    );
+
+    // 3. After cooldown elapses, visually static frame MUST STILL skip relocate
+    std::thread::sleep(Duration::from_millis(50));
+    let out_static = reader.read_frame_calibrated(&idle_dark, &syn_cal, None, None);
+    assert!(!out_static.observation.window_open);
+    assert_eq!(
+        reader.relocate_scan_count(),
+        1,
+        "visually static frame must skip relocate even after cooldown"
+    );
+
+    // 4. After cooldown elapses AND frame visually changes -> relocate runs once
+    let out_changed = reader.read_frame_calibrated(&idle_changed, &syn_cal, None, None);
+    assert!(!out_changed.observation.window_open);
+    assert_eq!(
+        reader.relocate_scan_count(),
+        2,
+        "visually changed frame after cooldown must run relocate"
+    );
+
+    // 5. Explicit reset bypasses cooldown immediately
+    reader.reset_live_offset();
+    let out_reset = reader.read_frame_calibrated(&idle_changed, &syn_cal, None, None);
+    assert!(!out_reset.observation.window_open);
+    assert_eq!(
+        reader.relocate_scan_count(),
+        3,
+        "reset_live_offset must allow immediate relocate on next frame"
+    );
+
+    // 6. Frame resolution change bypasses cooldown immediately
+    let resized = RgbaImage::from_pixel(1600, 900, image::Rgba([28, 30, 34, 255]));
+    let out_resized = reader.read_frame_calibrated(&resized, &syn_cal, None, None);
+    assert!(!out_resized.observation.window_open);
+    assert_eq!(
+        reader.relocate_scan_count(),
+        4,
+        "frame dimension change must allow immediate relocate"
+    );
+
+    // 7. Transition `window_open: true -> false` MUST run relocate immediately (zero throttling)
+    let open_img = draw_synthetic_normal_hq_100pct_frame(1626, 828, (540, 220), (550, 740), None);
+    let open_cal = WindowCalibration {
+        origin_x: 540.0,
+        origin_y: 220.0,
+        eff_scale: 1.0,
+        base_width: 476.0,
+        base_height: 379.0,
+    };
+    let out_open = reader.read_frame_calibrated(&open_img, &open_cal, None, None);
+    assert!(out_open.observation.window_open);
+    let scans_while_open = reader.relocate_scan_count();
+
+    let closed_same_size = RgbaImage::from_pixel(1626, 828, image::Rgba([28, 30, 34, 255]));
+    let out_transition = reader.read_frame_calibrated(&closed_same_size, &open_cal, None, None);
+    assert!(!out_transition.observation.window_open);
+    assert_eq!(
+        reader.relocate_scan_count(),
+        scans_while_open + 1,
+        "window_open true->false transition must immediately run relocate"
+    );
+    // Subsequent identical closed frame is throttled
+    let _ = reader.read_frame_calibrated(&closed_same_size, &open_cal, None, None);
+    assert_eq!(reader.relocate_scan_count(), scans_while_open + 1);
+}
+
+#[test]
+fn character_stats_reader_relocate_cooldown_static_skip_and_immediate_first_frame() {
+    use std::time::Duration;
+
+    let char_cal = WindowCalibration {
+        origin_x: 120.0,
+        origin_y: 60.0,
+        eff_scale: 1.0,
+        base_width: 736.0,
+        base_height: 622.0,
+    };
+    let idle_dark = RgbaImage::from_pixel(1280, 720, image::Rgba([24, 26, 30, 255]));
+    let mut idle_changed = idle_dark.clone();
+    for y in 80..540 {
+        for x in 150..850 {
+            idle_changed.put_pixel(x, y, image::Rgba([130, 120, 150, 255]));
+        }
+    }
+
+    let reader = CharacterStatsReader::default().with_relocate_cooldown(Duration::from_millis(40));
+    assert_eq!(reader.relocate_scan_count(), 0);
+
+    // 1. Fresh reader: first call runs relocate_and_read immediately
+    let res1 = reader.read_calibrated(&idle_dark, &char_cal);
+    assert!(!res1.window_open);
+    assert_eq!(reader.relocate_scan_count(), 1);
+
+    // 2. Immediate follow-up frames within cooldown are throttled
+    for _ in 0..4 {
+        let res = reader.read_calibrated(&idle_changed, &char_cal);
+        assert!(!res.window_open);
+    }
+    assert_eq!(reader.relocate_scan_count(), 1);
+
+    // 3. After cooldown elapses, visually static frame stays throttled
+    std::thread::sleep(Duration::from_millis(50));
+    let res_static = reader.read_calibrated(&idle_dark, &char_cal);
+    assert!(!res_static.window_open);
+    assert_eq!(reader.relocate_scan_count(), 1);
+
+    // 4. After cooldown elapses AND frame visually changes -> relocate runs once
+    let res_changed = reader.read_calibrated(&idle_changed, &char_cal);
+    assert!(!res_changed.window_open);
+    assert_eq!(reader.relocate_scan_count(), 2);
+
+    // 5. Explicit reset allows immediate relocate even within cooldown
+    reader.reset_relocate_throttle();
+    let res_reset = reader.read_calibrated(&idle_changed, &char_cal);
+    assert!(!res_reset.window_open);
+    assert_eq!(reader.relocate_scan_count(), 3);
+}

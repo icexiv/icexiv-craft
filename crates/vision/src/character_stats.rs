@@ -1,5 +1,5 @@
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use ffprofile::{AddonGeometryProjector, FfxivProfileSnapshot, GeometryCalibration, PixelRect};
 use image::{RgbaImage, imageops};
@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::calibration::{AnchorPrior, CharacterWindowRois, NormalizedRect, WindowCalibration};
 use crate::digit_ocr::{DigitFontFamily, DigitReadMode, read_uint_with_family};
+use crate::reader::{CoarseFrameSignature, DEFAULT_RELOCATE_COOLDOWN};
 use crate::text_match::{
     best_shift_zncc, rasterize_text_template, resample_bilinear, shared_cjk_font,
 };
@@ -44,12 +45,24 @@ impl Default for CharacterStatsReading {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct CharRelocateThrottleState {
+    last_window_open: bool,
+    last_relocate_miss_at: Option<Instant>,
+    last_relocate_miss_sig: Option<CoarseFrameSignature>,
+    relocate_scans: u64,
+}
+
 /// FF14 `Character` 角色窗口「状态参数」页无头三围读取器
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CharacterStatsReader {
     pub rois: CharacterWindowRois,
     /// 若先验框未命中（如刚拖动角色窗未落盘 `ADDON.DAT`），是否尝试轻量重定位（默认开启）
     pub auto_relocate: bool,
+    /// 角色窗未打开时全屏重定位的最小冷却间隔（默认 1.5s）
+    relocate_cooldown: Duration,
+    /// 空闲态全屏重定位节流态（与 `SynthesisFrameReader` 对称）
+    relocate_throttle: Mutex<CharRelocateThrottleState>,
 }
 
 impl Default for CharacterStatsReader {
@@ -57,11 +70,119 @@ impl Default for CharacterStatsReader {
         Self {
             rois: CharacterWindowRois::default(),
             auto_relocate: true,
+            relocate_cooldown: DEFAULT_RELOCATE_COOLDOWN,
+            relocate_throttle: Mutex::new(CharRelocateThrottleState::default()),
+        }
+    }
+}
+
+impl Clone for CharacterStatsReader {
+    fn clone(&self) -> Self {
+        let cached = self
+            .relocate_throttle
+            .lock()
+            .ok()
+            .map(|g| *g)
+            .unwrap_or_default();
+        Self {
+            rois: self.rois,
+            auto_relocate: self.auto_relocate,
+            relocate_cooldown: self.relocate_cooldown,
+            relocate_throttle: Mutex::new(cached),
         }
     }
 }
 
 impl CharacterStatsReader {
+    pub fn with_auto_relocate(mut self, enabled: bool) -> Self {
+        self.auto_relocate = enabled;
+        self
+    }
+
+    /// 自定义空闲态全屏重定位冷却间隔（设为 `Duration::ZERO` 可关闭节流）
+    pub fn with_relocate_cooldown(mut self, cooldown: Duration) -> Self {
+        self.relocate_cooldown = cooldown;
+        self
+    }
+
+    pub fn relocate_cooldown(&self) -> Duration {
+        self.relocate_cooldown
+    }
+
+    /// 清空空闲态重定位冷却与静态帧签名，使下一帧未命中先验框时立即执行全屏扫描
+    pub fn reset_relocate_throttle(&self) {
+        if let Ok(mut g) = self.relocate_throttle.lock() {
+            g.last_window_open = false;
+            g.last_relocate_miss_at = None;
+            g.last_relocate_miss_sig = None;
+        }
+    }
+
+    /// 累计实际执行全屏 `relocate_and_read()` 的次数（供性能诊断与回归单测观测）
+    pub fn relocate_scan_count(&self) -> u64 {
+        self.relocate_throttle
+            .lock()
+            .ok()
+            .map(|g| g.relocate_scans)
+            .unwrap_or(0)
+    }
+
+    fn record_window_open(&self) {
+        if let Ok(mut g) = self.relocate_throttle.lock() {
+            g.last_window_open = true;
+            g.last_relocate_miss_at = None;
+            g.last_relocate_miss_sig = None;
+        }
+    }
+
+    fn should_attempt_relocate(&self, now: Instant, sig: CoarseFrameSignature) -> bool {
+        if self.relocate_cooldown.is_zero() {
+            return true;
+        }
+        let Ok(g) = self.relocate_throttle.lock() else {
+            return true;
+        };
+        if g.last_window_open {
+            return true;
+        }
+        let Some(last_miss_at) = g.last_relocate_miss_at else {
+            return true;
+        };
+        if g.last_relocate_miss_sig
+            .is_some_and(|prev| sig.dimensions_differ(&prev))
+        {
+            return true;
+        }
+        if now.saturating_duration_since(last_miss_at) < self.relocate_cooldown {
+            return false;
+        }
+        if g.last_relocate_miss_sig
+            .is_some_and(|prev| sig.is_visually_static_from(&prev))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn record_relocate_scan_started(&self) {
+        if let Ok(mut g) = self.relocate_throttle.lock() {
+            g.relocate_scans = g.relocate_scans.saturating_add(1);
+        }
+    }
+
+    fn record_relocate_miss(&self, now: Instant, sig: CoarseFrameSignature) {
+        if let Ok(mut g) = self.relocate_throttle.lock() {
+            g.last_window_open = false;
+            g.last_relocate_miss_at = Some(now);
+            g.last_relocate_miss_sig = Some(sig);
+        }
+    }
+
+    fn record_window_closed(&self) {
+        if let Ok(mut g) = self.relocate_throttle.lock() {
+            g.last_window_open = false;
+        }
+    }
     /// 从抓帧图像与 `ADDON.DAT` 快照投影 `Character` 并读取生产三围
     pub fn read_frame(
         &self,
@@ -112,17 +233,30 @@ impl CharacterStatsReader {
         for &(dx, dy) in LOCAL_PROBES {
             let shifted = shift_cal(char_cal, dx, dy);
             if let Some(mut res) = self.try_read_at(frame, &shifted, (dx, dy)) {
+                self.record_window_open();
                 res.elapsed_ms = start.elapsed().as_secs_f32() * 1000.0;
                 return res;
             }
         }
 
-        // 2. 若用户刚拖动角色窗未落盘 `ADDON.DAT`，执行轻量 6× 降采样「暗灰面板 + 紫色 CP 条 + 状态参数金标」搜索
-        if self.auto_relocate
-            && let Some(mut res) = self.relocate_and_read(frame, char_cal)
-        {
-            res.elapsed_ms = start.elapsed().as_secs_f32() * 1000.0;
-            return res;
+        // 2. 若用户刚拖动角色窗未落盘 `ADDON.DAT`，带 1.5s 冷却 + 静态帧粗亮度签名跳过执行全屏重定位
+        //    （首次调用、显式重置后及 `window_open: true -> false` 跃迁瞬间立即放行）
+        if self.auto_relocate {
+            let cur_sig = CoarseFrameSignature::from_rgba(frame);
+            let now = Instant::now();
+            if self.should_attempt_relocate(now, cur_sig) {
+                self.record_relocate_scan_started();
+                if let Some(mut res) = self.relocate_and_read(frame, char_cal) {
+                    self.record_window_open();
+                    res.elapsed_ms = start.elapsed().as_secs_f32() * 1000.0;
+                    return res;
+                }
+                self.record_relocate_miss(now, cur_sig);
+            } else {
+                self.record_window_closed();
+            }
+        } else {
+            self.record_window_closed();
         }
 
         CharacterStatsReading {

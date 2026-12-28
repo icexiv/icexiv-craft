@@ -19,9 +19,11 @@ pub use recipe_db::{
 };
 #[cfg(feature = "vision")]
 pub use recipe_lookup::{
-    base_efficiency_for_rlvl, identify_recipe_from_limits, identify_recipe_from_limits_with_layout,
+    ObservedCpDebouncer, base_efficiency_for_rlvl, identify_recipe_from_limits,
+    identify_recipe_from_limits_with_layout, identify_recipe_from_limits_with_layout_and_cp_floor,
     identify_recipe_from_pq_with_layout, normal_750_recipe_preset, recipe_spec_from_id,
     recipe_spec_from_observation, recipe_spec_from_observation_with_layout,
+    reset_observed_cp_debounce, resolve_effective_max_cp_with_floor,
 };
 pub use session_machine::{
     ActionConfidence, CraftOpeningBaseline, CraftSessionMachine, PendingDecisionState,

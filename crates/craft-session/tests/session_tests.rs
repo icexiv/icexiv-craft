@@ -1001,3 +1001,217 @@ fn required_quality_recipes_37805_38243_are_not_collectables_while_true_collecta
     assert!(cosmic_spec.quality_tiers[0] < cosmic_spec.quality_tiers[2]);
     assert_eq!(cosmic_spec.utility_weights.w_hq, 0.0);
 }
+
+#[test]
+fn effective_max_cp_ignores_transient_none_miss_and_preserves_manual_edits() {
+    use craft_session::{
+        ObservedCpDebouncer, identify_recipe_from_limits_with_layout_and_cp_floor,
+        reset_observed_cp_debounce, resolve_effective_max_cp_with_floor,
+    };
+
+    reset_observed_cp_debounce();
+
+    // Base profile CP = 620 (no food/potion configured), live food CP = 764
+    let mut profile = CrafterProfile {
+        level: 100,
+        craftsmanship: 5634,
+        control: 5629,
+        cp: 620,
+        manipulation: true,
+        heart_and_soul: true,
+        quick_innovation: true,
+        food: None,
+        potion: None,
+        splendorous_good_bonus: false,
+    };
+    let limits = (11250, 31520, 60);
+
+    // Frame 1: OCR sees food CP = 764 -> effective_max_cp = 764
+    let spec1 = identify_recipe_from_limits_with_layout(
+        limits,
+        &profile,
+        Some(DoHJob::Wvr),
+        Some(ValuePair::new(764, 764)),
+        Some(CraftCondition::Normal),
+        true,
+        None,
+    )
+    .expect("frame 1 match");
+    assert_eq!(spec1.max_cp, 764);
+
+    // Frame 2: transient OCR miss (`obs_cp == None`) -> MUST stay 764 (never drop back to 620!)
+    let spec2 = identify_recipe_from_limits_with_layout(
+        limits,
+        &profile,
+        Some(DoHJob::Wvr),
+        None,
+        Some(CraftCondition::Normal),
+        true,
+        None,
+    )
+    .expect("frame 2 match");
+    assert_eq!(
+        spec2.max_cp, 764,
+        "transient obs_cp==None must not drop food CP 764 back to base profile CP 620"
+    );
+    assert_eq!(
+        spec1, spec2,
+        "spec must remain bit-for-bit identical across transient obs_cp==None miss"
+    );
+
+    // Frame 3: mid-craft partial CP read (500/500) -> MUST stay 764
+    let spec3 = identify_recipe_from_limits_with_layout(
+        limits,
+        &profile,
+        Some(DoHJob::Wvr),
+        Some(ValuePair::new(500, 500)),
+        Some(CraftCondition::Normal),
+        true,
+        None,
+    )
+    .expect("frame 3 match");
+    assert_eq!(spec3.max_cp, 764);
+
+    // Manual edit (Item 816): user explicitly lowers profile CP from 620 -> 600 with obs_cp == None
+    profile.cp = 600;
+    let spec_manual_lower = identify_recipe_from_limits_with_layout(
+        limits,
+        &profile,
+        Some(DoHJob::Wvr),
+        None,
+        Some(CraftCondition::Normal),
+        true,
+        None,
+    )
+    .expect("manual lower cp match");
+    assert_eq!(
+        spec_manual_lower.max_cp, 600,
+        "explicit manual profile CP edit must immediately reset observed CP floor"
+    );
+
+    // Explicit reset clears cached floor even on unchanged profile
+    let _ = identify_recipe_from_limits_with_layout(
+        limits,
+        &profile,
+        Some(DoHJob::Wvr),
+        Some(ValuePair::new(764, 764)),
+        Some(CraftCondition::Normal),
+        true,
+        None,
+    );
+    reset_observed_cp_debounce();
+    let spec_after_reset = identify_recipe_from_limits_with_layout(
+        limits,
+        &profile,
+        Some(DoHJob::Wvr),
+        None,
+        Some(CraftCondition::Normal),
+        true,
+        None,
+    )
+    .expect("post-reset match");
+    assert_eq!(spec_after_reset.max_cp, 600);
+
+    // Stateless additive APIs work cleanly without relying on TLS
+    assert_eq!(
+        resolve_effective_max_cp_with_floor(620, None, Some(764)),
+        764
+    );
+    let stateless = identify_recipe_from_limits_with_layout_and_cp_floor(
+        limits,
+        &profile,
+        Some(DoHJob::Wvr),
+        None,
+        Some(740),
+        Some(CraftCondition::Normal),
+        true,
+        None,
+    )
+    .expect("stateless floor match");
+    assert_eq!(stateless.max_cp, 740);
+
+    let mut debouncer = ObservedCpDebouncer::new();
+    assert_eq!(
+        debouncer.resolve(
+            limits,
+            &profile,
+            Some(DoHJob::Wvr),
+            Some(ValuePair::new(720, 720))
+        ),
+        720
+    );
+    assert_eq!(
+        debouncer.resolve(limits, &profile, Some(DoHJob::Wvr), None),
+        720
+    );
+    // Different recipe limits resets debouncer immediately
+    assert_eq!(
+        debouncer.resolve((5622, 14204, 35), &profile, Some(DoHJob::Wvr), None),
+        600
+    );
+}
+
+#[test]
+fn tracker_set_spec_is_strict_noop_when_unchanged() {
+    let default_profile = CrafterProfile::default();
+    let spec = identify_recipe_from_limits(
+        (11250, 31520, 60),
+        &default_profile,
+        Some(DoHJob::Wvr),
+        Some(ValuePair::new(764, 764)),
+        Some(CraftCondition::Normal),
+        true,
+    )
+    .expect("identify waterway");
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+
+    let obs1 = SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(60, 60)),
+        progress: Some(ValuePair::new(0, 11250)),
+        quality: Some(ValuePair::new(0, 31520)),
+        cp: Some(ValuePair::new(764, 764)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: None,
+        confidence: 0.96,
+    };
+    assert!(tracker.ingest_observation(&obs1));
+    let obs2 = SynthesisObservation {
+        window_open: true,
+        step: Some(2),
+        durability: Some(ValuePair::new(50, 60)),
+        progress: Some(ValuePair::new(945, 11250)),
+        quality: Some(ValuePair::new(0, 31520)),
+        cp: Some(ValuePair::new(758, 764)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: None,
+        confidence: 0.96,
+    };
+    assert!(tracker.ingest_observation(&obs2));
+    assert!(tracker.efficiency_alert().is_some());
+
+    let state_before = *tracker.state();
+    let history_len_before = tracker.history().len();
+    let alert_before = tracker.efficiency_alert().cloned();
+
+    // Passing logically identical spec is a strict no-op: returns false, mutates nothing
+    assert!(
+        !tracker.set_spec_if_changed(spec.clone()),
+        "identical spec must be a strict no-op"
+    );
+    assert_eq!(*tracker.state(), state_before);
+    assert_eq!(tracker.history().len(), history_len_before);
+    assert_eq!(tracker.efficiency_alert().cloned(), alert_before);
+
+    // Changing a logical field (e.g. manual lower CP / updated base_progress) applies immediately
+    let mut edited = spec;
+    edited.base_progress = 315;
+    edited.max_cp = 600;
+    assert!(tracker.set_spec_if_changed(edited));
+    assert_eq!(tracker.spec().base_progress, 315);
+    assert_eq!(tracker.spec().max_cp, 600);
+    assert!(tracker.efficiency_alert().is_none());
+}

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -427,13 +428,177 @@ pub fn identify_recipe_from_pq_with_layout(
     )
 }
 
+/// 配方查找上下文键：一旦配方上限、职业或玩家面板三围/等级任一项发生变化（如新炉切换或手动修正三围/CP），
+/// 立即重置实测高水位 CP 缓存，确保手动调高/调低 CP（Item 816）即时生效而绝不卡死在旧食物 CP。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObservedCpContextKey {
+    limits: (u32, u32, u16),
+    job_id: Option<u8>,
+    crafter_level: u8,
+    craftsmanship: u16,
+    control: u16,
+    profile_cp: u16,
+}
+
+/// 实测 `obs_cp` 防抖高水位器：
+/// - 在同一 `(limits, job, profile)` 上下文内，若单帧或多帧 `_ParameterWidget` OCR 瞬时漏读（`obs_cp == None`），
+///   保持已观测到的食物/药水有效 CP 上限，绝不回落到裸档案 CP 导致 `cfg_sig` 反复翻转与 4 线程求解风暴；
+/// - 只要配方上限、职业或玩家档案三围/等级/CP 发生显式变更（调高或调低），立即清空旧高水位并采用新档案 CP。
+#[derive(Debug, Clone, Default)]
+pub struct ObservedCpDebouncer {
+    last_key: Option<ObservedCpContextKey>,
+    observed_high_cp: Option<u16>,
+}
+
+impl ObservedCpDebouncer {
+    pub const fn new() -> Self {
+        Self {
+            last_key: None,
+            observed_high_cp: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.last_key = None;
+        self.observed_high_cp = None;
+    }
+
+    /// 依据当前上下文与本帧 `obs_cp` 计算防抖后的 `effective_max_cp`。
+    pub fn resolve(
+        &mut self,
+        limits: (u32, u32, u16),
+        profile: &CrafterProfile,
+        job: Option<DoHJob>,
+        obs_cp: Option<ValuePair>,
+    ) -> u16 {
+        let crafter_level = profile.level.clamp(1, 100);
+        let (craftsmanship, control, profile_cp) = profile.effective_stats();
+        let key = ObservedCpContextKey {
+            limits,
+            job_id: job.map(DoHJob::job_index),
+            crafter_level,
+            craftsmanship,
+            control,
+            profile_cp,
+        };
+        if self.last_key != Some(key) {
+            self.last_key = Some(key);
+            self.observed_high_cp = None;
+        }
+        if let Some(c) = obs_cp {
+            let obs_val = (c.max.max(c.current) as u16).min(3000);
+            if obs_val > profile_cp {
+                self.observed_high_cp = Some(
+                    self.observed_high_cp
+                        .map_or(obs_val, |prev| prev.max(obs_val)),
+                );
+            }
+        }
+        resolve_effective_max_cp_with_floor(profile_cp, obs_cp, self.observed_high_cp)
+    }
+}
+
+thread_local! {
+    static OBSERVED_CP_DEBOUNCE: RefCell<ObservedCpDebouncer> =
+        const { RefCell::new(ObservedCpDebouncer::new()) };
+}
+
+/// 清空当前线程的 `obs_cp` 防抖高水位缓存（例如制作窗口关闭、切换会话或离线单测隔离时调用）。
+pub fn reset_observed_cp_debounce() {
+    OBSERVED_CP_DEBOUNCE.with(|cell| {
+        if let Ok(mut debouncer) = cell.try_borrow_mut() {
+            debouncer.reset();
+        }
+    });
+}
+
+/// 无状态辅助函数：结合基础档案 CP、本帧观测 `obs_cp` 以及可选高水位下限 `cp_floor` 计算 `effective_max_cp`。
+#[inline]
+pub fn resolve_effective_max_cp_with_floor(
+    profile_cp: u16,
+    obs_cp: Option<ValuePair>,
+    cp_floor: Option<u16>,
+) -> u16 {
+    let obs_val = obs_cp
+        .map(|c| (c.max.max(c.current) as u16).min(3000))
+        .unwrap_or(0);
+    let floor_val = cp_floor.unwrap_or(0).min(3000);
+    profile_cp.max(obs_val).max(floor_val)
+}
+
 /// 同 [`identify_recipe_from_limits`]，额外传入视觉版式信号 `is_collectable_layout`。
+///
+/// 内置单线程防抖高水位：同一 `(limits, job, profile)` 下瞬时 `obs_cp == None` OCR 漏读不会令
+/// `effective_max_cp` 从食物/药水 CP 跌回裸档案 CP；当玩家显式修改档案三围/CP 或切换配方/职业时自动重置。
 #[allow(clippy::too_many_arguments)]
 pub fn identify_recipe_from_limits_with_layout(
     limits: (u32, u32, u16),
     profile: &CrafterProfile,
     job: Option<DoHJob>,
     obs_cp: Option<ValuePair>,
+    obs_condition: Option<CraftCondition>,
+    treat_unknown_as_expert: bool,
+    is_collectable_layout: Option<bool>,
+) -> Option<ExpertRecipeSpec> {
+    let (max_progress, _, max_durability) = limits;
+    if max_progress == 0 || max_durability == 0 {
+        return None;
+    }
+    let effective_max_cp = OBSERVED_CP_DEBOUNCE.with(|cell| {
+        if let Ok(mut debouncer) = cell.try_borrow_mut() {
+            debouncer.resolve(limits, profile, job, obs_cp)
+        } else {
+            let (_, _, cp) = profile.effective_stats();
+            resolve_effective_max_cp_with_floor(cp, obs_cp, None)
+        }
+    });
+    identify_recipe_from_limits_with_effective_cp(
+        limits,
+        profile,
+        job,
+        effective_max_cp,
+        obs_condition,
+        treat_unknown_as_expert,
+        is_collectable_layout,
+    )
+}
+
+/// 无状态显式版本：由调用方显式传入已防抖的 `cp_floor`（例如当前炉已锁定的高水位 `max_cp`），
+/// 不读写线程局部状态，便于并发调用方或会话状态机显式管理 CP 生命周期。
+#[allow(clippy::too_many_arguments)]
+pub fn identify_recipe_from_limits_with_layout_and_cp_floor(
+    limits: (u32, u32, u16),
+    profile: &CrafterProfile,
+    job: Option<DoHJob>,
+    obs_cp: Option<ValuePair>,
+    cp_floor: Option<u16>,
+    obs_condition: Option<CraftCondition>,
+    treat_unknown_as_expert: bool,
+    is_collectable_layout: Option<bool>,
+) -> Option<ExpertRecipeSpec> {
+    let (max_progress, _, max_durability) = limits;
+    if max_progress == 0 || max_durability == 0 {
+        return None;
+    }
+    let (_, _, cp) = profile.effective_stats();
+    let effective_max_cp = resolve_effective_max_cp_with_floor(cp, obs_cp, cp_floor);
+    identify_recipe_from_limits_with_effective_cp(
+        limits,
+        profile,
+        job,
+        effective_max_cp,
+        obs_condition,
+        treat_unknown_as_expert,
+        is_collectable_layout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn identify_recipe_from_limits_with_effective_cp(
+    limits: (u32, u32, u16),
+    profile: &CrafterProfile,
+    job: Option<DoHJob>,
+    effective_max_cp: u16,
     obs_condition: Option<CraftCondition>,
     treat_unknown_as_expert: bool,
     is_collectable_layout: Option<bool>,
@@ -445,12 +610,7 @@ pub fn identify_recipe_from_limits_with_layout(
 
     let db = RecipeDatabase::global();
     let crafter_level = profile.level.clamp(1, 100);
-    let (craftsmanship, control, cp) = profile.effective_stats();
-    let effective_max_cp = cp.max(
-        obs_cp
-            .map(|c| (c.max.max(c.current) as u16).min(3000))
-            .unwrap_or(0),
-    );
+    let (craftsmanship, control, _) = profile.effective_stats();
     let target_job_id = job.map(DoHJob::job_index);
     let obs_implies_expert = obs_condition.is_some_and(ExpertRecipeSpec::is_expert_only_condition);
 

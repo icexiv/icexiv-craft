@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use craft_sim::CraftCondition;
 use ffprofile::{AddonGeometryProjector, FfxivProfileSnapshot, GeometryCalibration, PixelRect};
@@ -59,10 +59,83 @@ pub struct FrameReadOutput {
 /// 制作窗口暂时失锁（如玩家在游戏内拖动面板）时，保留上次 `live_offset` 的宽容帧数
 const LIVE_OFFSET_MISS_LIMIT: u8 = 8;
 
+/// 空闲态整屏自动重定位的默认最小冷却间隔（1.5s），避免非制作待机期每帧构建 3 张整屏积分图与最多 52 次 OCR 探测
+pub const DEFAULT_RELOCATE_COOLDOWN: Duration = Duration::from_millis(1500);
+
+/// 极轻量 16×16 网格粗亮度签名（< 1μs），用于在空闲态快速判断连续帧是否画面静止从而跳过整屏扫描
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CoarseFrameSignature {
+    width: u32,
+    height: u32,
+    grid: [u8; 256],
+}
+
+impl CoarseFrameSignature {
+    pub(crate) fn from_rgba(frame: &RgbaImage) -> Self {
+        let (fw, fh) = frame.dimensions();
+        let mut grid = [0u8; 256];
+        if fw == 0 || fh == 0 {
+            return Self {
+                width: fw,
+                height: fh,
+                grid,
+            };
+        }
+        let raw = frame.as_raw();
+        let fw_usize = fw as usize;
+        let fh_usize = fh as usize;
+        let row_bytes = fw_usize * 4;
+        for gy in 0..16usize {
+            let y = (((gy * 2 + 1) * fh_usize) / 32).min(fh_usize - 1);
+            let row_off = y * row_bytes;
+            for gx in 0..16usize {
+                let x = (((gx * 2 + 1) * fw_usize) / 32).min(fw_usize - 1);
+                let off = row_off + x * 4;
+                let r = u16::from(raw[off]);
+                let g = u16::from(raw[off + 1]);
+                let b = u16::from(raw[off + 2]);
+                grid[gy * 16 + gx] = ((r * 77 + g * 150 + b * 29) >> 8) as u8;
+            }
+        }
+        Self {
+            width: fw,
+            height: fh,
+            grid,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dimensions_differ(&self, other: &Self) -> bool {
+        self.width != other.width || self.height != other.height
+    }
+
+    /// 连续帧画面静止判定：尺寸一致且 256 个网格采样点中亮度变化 ≥ 10 的格点数 ≤ 3（< 1.2% 画面面积）。
+    #[inline]
+    pub(crate) fn is_visually_static_from(&self, prev: &Self) -> bool {
+        if self.dimensions_differ(prev) {
+            return false;
+        }
+        let mut changed = 0usize;
+        for (&a, &b) in self.grid.iter().zip(prev.grid.iter()) {
+            if a.abs_diff(b) >= 10 {
+                changed += 1;
+                if changed > 3 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 struct LiveOffsetState {
     offset: Option<(f32, f32)>,
     miss_streak: u8,
+    last_window_open: bool,
+    last_relocate_miss_at: Option<Instant>,
+    last_relocate_miss_sig: Option<CoarseFrameSignature>,
+    relocate_scans: u64,
 }
 
 /// FF14 制作窗口 + `_ParameterWidget` 无头实时状态读取器
@@ -74,7 +147,9 @@ pub struct SynthesisFrameReader {
     pub known_max_cp: Option<u32>,
     /// 先验框读不到制作窗时，是否启用整帧轻量化自动重定位（默认开启）
     pub auto_relocate: bool,
-    /// 最近一次锁定成功的实时窗口偏移 `(live_dx, live_dy)` 与宽容失锁计数（热路径零开销直接命中）
+    /// 空闲态整屏重定位最小冷却间隔（默认 1.5s；首帧 / 重置后 / `window_open: true -> false` 跃迁均立即放行）
+    relocate_cooldown: Duration,
+    /// 最近一次锁定成功的实时窗口偏移 `(live_dx, live_dy)`、宽容失锁计数与空闲重定位节流态
     live_offset: Mutex<LiveOffsetState>,
 }
 
@@ -85,6 +160,7 @@ impl Default for SynthesisFrameReader {
             parameter_rois: ParameterWidgetRois::default(),
             known_max_cp: None,
             auto_relocate: true,
+            relocate_cooldown: DEFAULT_RELOCATE_COOLDOWN,
             live_offset: Mutex::new(LiveOffsetState::default()),
         }
     }
@@ -98,6 +174,7 @@ impl Clone for SynthesisFrameReader {
             parameter_rois: self.parameter_rois,
             known_max_cp: self.known_max_cp,
             auto_relocate: self.auto_relocate,
+            relocate_cooldown: self.relocate_cooldown,
             live_offset: Mutex::new(cached),
         }
     }
@@ -114,33 +191,121 @@ impl SynthesisFrameReader {
         self
     }
 
+    /// 自定义空闲态整屏重定位冷却间隔（设为 `Duration::ZERO` 可关闭节流）
+    pub fn with_relocate_cooldown(mut self, cooldown: Duration) -> Self {
+        self.relocate_cooldown = cooldown;
+        self
+    }
+
+    pub fn relocate_cooldown(&self) -> Duration {
+        self.relocate_cooldown
+    }
+
+    /// 累计实际执行全屏 `relocate_synthesis_window()` 的次数（供性能诊断与回归单测观测）
+    pub fn relocate_scan_count(&self) -> u64 {
+        self.live_offset
+            .lock()
+            .ok()
+            .map(|g| g.relocate_scans)
+            .unwrap_or(0)
+    }
+
     /// 读取当前锁定的实时自动重定位偏移（相对 `ADDON.DAT` 先验框）
     pub fn live_offset(&self) -> Option<(f32, f32)> {
         self.live_offset.lock().ok().and_then(|g| g.offset)
     }
 
-    /// 清空已锁定的自动重定位偏移（例如切换角色或手动重置时）
+    /// 清空已锁定的自动重定位偏移与空闲节流状态（例如切换角色、分辨率变化或手动重置时）
     pub fn reset_live_offset(&self) {
         if let Ok(mut g) = self.live_offset.lock() {
-            *g = LiveOffsetState::default();
+            let scans = g.relocate_scans;
+            *g = LiveOffsetState {
+                relocate_scans: scans,
+                ..LiveOffsetState::default()
+            };
         }
     }
 
-    fn set_live_offset(&self, offset: Option<(f32, f32)>) {
+    /// 仅清空空闲态整屏重定位冷却与静态帧签名，使下一帧未命中先验框时立即执行全屏重定位
+    pub fn reset_relocate_throttle(&self) {
+        if let Ok(mut g) = self.live_offset.lock() {
+            g.last_window_open = false;
+            g.last_relocate_miss_at = None;
+            g.last_relocate_miss_sig = None;
+        }
+    }
+
+    fn set_live_offset_open(&self, offset: Option<(f32, f32)>) {
         if let Ok(mut g) = self.live_offset.lock() {
             g.offset = offset;
             g.miss_streak = 0;
+            g.last_window_open = true;
+            g.last_relocate_miss_at = None;
+            g.last_relocate_miss_sig = None;
+        }
+    }
+
+    fn record_window_open(&self) {
+        if let Ok(mut g) = self.live_offset.lock() {
+            g.miss_streak = 0;
+            g.last_window_open = true;
+            g.last_relocate_miss_at = None;
+            g.last_relocate_miss_sig = None;
+        }
+    }
+
+    fn should_attempt_relocate(&self, now: Instant, sig: CoarseFrameSignature) -> bool {
+        if self.relocate_cooldown.is_zero() {
+            return true;
+        }
+        let Ok(g) = self.live_offset.lock() else {
+            return true;
+        };
+        if g.last_window_open {
+            return true;
+        }
+        let Some(last_miss_at) = g.last_relocate_miss_at else {
+            return true;
+        };
+        if g.last_relocate_miss_sig
+            .is_some_and(|prev| sig.dimensions_differ(&prev))
+        {
+            return true;
+        }
+        if now.saturating_duration_since(last_miss_at) < self.relocate_cooldown {
+            return false;
+        }
+        if g.last_relocate_miss_sig
+            .is_some_and(|prev| sig.is_visually_static_from(&prev))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn record_relocate_scan_started(&self) {
+        if let Ok(mut g) = self.live_offset.lock() {
+            g.relocate_scans = g.relocate_scans.saturating_add(1);
+        }
+    }
+
+    fn record_relocate_miss(&self, now: Instant, sig: CoarseFrameSignature) {
+        if let Ok(mut g) = self.live_offset.lock() {
+            g.last_window_open = false;
+            g.last_relocate_miss_at = Some(now);
+            g.last_relocate_miss_sig = Some(sig);
         }
     }
 
     fn record_live_offset_miss(&self) {
-        if let Ok(mut g) = self.live_offset.lock()
-            && g.offset.is_some()
-        {
-            g.miss_streak = g.miss_streak.saturating_add(1);
-            if g.miss_streak >= LIVE_OFFSET_MISS_LIMIT {
-                g.offset = None;
-                g.miss_streak = 0;
+        if let Ok(mut g) = self.live_offset.lock() {
+            g.last_window_open = false;
+            if g.offset.is_some() {
+                g.miss_streak = g.miss_streak.saturating_add(1);
+                if g.miss_streak >= LIVE_OFFSET_MISS_LIMIT {
+                    g.offset = None;
+                    g.miss_streak = 0;
+                }
             }
         }
     }
@@ -251,10 +416,10 @@ impl SynthesisFrameReader {
                 let live_dx = aligned_cal.origin_x - syn_cal.origin_x;
                 let live_dy = aligned_cal.origin_y - syn_cal.origin_y;
                 let offset = if live_dx.abs() < 0.5 && live_dy.abs() < 0.5 {
-                    self.set_live_offset(None);
+                    self.set_live_offset_open(None);
                     (0.0, 0.0)
                 } else {
-                    self.set_live_offset(Some((live_dx, live_dy)));
+                    self.set_live_offset_open(Some((live_dx, live_dy)));
                     (live_dx, live_dy)
                 };
                 return self.finalize_open_output(
@@ -277,11 +442,13 @@ impl SynthesisFrameReader {
                 let live_dy = aligned_cal.origin_y - syn_cal.origin_y;
                 let offset = if live_dx.abs() < 0.5 && live_dy.abs() < 0.5 {
                     if cached_offset.is_some() {
-                        self.set_live_offset(None);
+                        self.set_live_offset_open(None);
+                    } else {
+                        self.record_window_open();
                     }
                     (0.0, 0.0)
                 } else {
-                    self.set_live_offset(Some((live_dx, live_dy)));
+                    self.set_live_offset_open(Some((live_dx, live_dy)));
                     (live_dx, live_dy)
                 };
                 return self.finalize_open_output(
@@ -296,7 +463,9 @@ impl SynthesisFrameReader {
             }
         } else if let Some(fields) = self.read_core_fields_at(frame, syn_cal) {
             if cached_offset.is_some() {
-                self.set_live_offset(None);
+                self.set_live_offset_open(None);
+            } else {
+                self.record_window_open();
             }
             return self.finalize_open_output(
                 frame,
@@ -309,22 +478,29 @@ impl SynthesisFrameReader {
             );
         }
 
-        // 3. 热路径与先验框均未命中 -> 整帧轻量化自动重定位（6× 降采样积分图 + 金色双箭头/水平分割线 1px 精对准 + OCR 交叉验证）
-        if self.auto_relocate
-            && let Some((found_cal, fields)) = self.relocate_synthesis_window(frame, syn_cal)
-        {
-            let live_dx = found_cal.origin_x - syn_cal.origin_x;
-            let live_dy = found_cal.origin_y - syn_cal.origin_y;
-            let offset = if live_dx.abs() < 0.5 && live_dy.abs() < 0.5 {
-                self.set_live_offset(None);
-                (0.0, 0.0)
-            } else {
-                self.set_live_offset(Some((live_dx, live_dy)));
-                (live_dx, live_dy)
-            };
-            return self.finalize_open_output(
-                frame, &found_cal, fields, cp_read, text_hint, offset, start,
-            );
+        // 3. 热路径与先验框均未命中 -> 带 1.5s 空闲冷却 + 静态帧粗亮度签名跳过的整帧轻量化自动重定位
+        //    （首次调用、显式重置后及 `window_open: true -> false` 跃迁瞬间始终零节流立即执行）
+        if self.auto_relocate {
+            let cur_sig = CoarseFrameSignature::from_rgba(frame);
+            let now = Instant::now();
+            if self.should_attempt_relocate(now, cur_sig) {
+                self.record_relocate_scan_started();
+                if let Some((found_cal, fields)) = self.relocate_synthesis_window(frame, syn_cal) {
+                    let live_dx = found_cal.origin_x - syn_cal.origin_x;
+                    let live_dy = found_cal.origin_y - syn_cal.origin_y;
+                    let offset = if live_dx.abs() < 0.5 && live_dy.abs() < 0.5 {
+                        self.set_live_offset_open(None);
+                        (0.0, 0.0)
+                    } else {
+                        self.set_live_offset_open(Some((live_dx, live_dy)));
+                        (live_dx, live_dy)
+                    };
+                    return self.finalize_open_output(
+                        frame, &found_cal, fields, cp_read, text_hint, offset, start,
+                    );
+                }
+                self.record_relocate_miss(now, cur_sig);
+            }
         }
 
         // 确认制作窗口当前未开启（拖动/遮挡期间短暂保留上次偏移，避免单帧失锁导致丢失追踪）

@@ -57,8 +57,8 @@ pub use gcd_detector::{
 };
 pub use observation::{FrameObserver, SynthesisObservation, ValuePair, VisionError};
 pub use reader::{
-    FrameReadOutput, SynthesisFrameReader, count_lit_durability_blocks, measure_cp_bar_fill_ratio,
-    reconcile_cp_with_bar, reconcile_durability_with_blocks,
+    DEFAULT_RELOCATE_COOLDOWN, FrameReadOutput, SynthesisFrameReader, count_lit_durability_blocks,
+    measure_cp_bar_fill_ratio, reconcile_cp_with_bar, reconcile_durability_with_blocks,
 };
 pub use text_match::{
     ClosedVocabMatcher, FontArc, TextForegroundCrop, TextMatchCandidate, TextMatchResult,

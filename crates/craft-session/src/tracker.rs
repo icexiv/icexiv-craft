@@ -361,17 +361,27 @@ impl ExpertStateTracker {
     }
 
     /// 更换配方规格（若配方上限变化则自动重置内部 Buff；
-    /// 未变化时无条件覆盖作业/加工/CP 与 1.75×/专家技开关，无论调高还是调低均立即生效，并在手动修正后清除效率偏差告警）。
+    /// 逻辑字段完全一致时严格 no-op；未换炉但属性/开关变化时无条件覆盖作业/加工/CP 与 1.75×/专家技开关，
+    /// 无论调高还是调低均立即生效，并在手动修正后清除效率偏差告警）。
     pub fn set_spec(&mut self, spec: ExpertRecipeSpec) {
+        let _ = self.set_spec_if_changed(spec);
+    }
+
+    /// 更换配方规格并返回是否发生实际变更：
+    /// 当配方上限与全部逻辑规格字段均与当前 `self.spec` 一致时，严格 no-op 并返回 `false`（零状态污染）。
+    pub fn set_spec_if_changed(&mut self, spec: ExpertRecipeSpec) -> bool {
         let new_sig = (spec.max_progress, spec.max_quality, spec.max_durability);
         let changed = self.last_recipe_sig != Some(new_sig);
+        if !changed && self.spec == spec {
+            return false;
+        }
         if changed {
             self.model_base_progress = spec.base_progress;
             self.model_base_quality = spec.base_quality;
             self.model_splendorous_good_bonus = spec.splendorous_good_bonus;
             self.spec = spec;
             self.reset();
-            return;
+            return true;
         }
 
         let stats_or_toggles_changed = spec.base_progress != self.spec.base_progress
@@ -419,6 +429,7 @@ impl ExpertStateTracker {
             self.state.buffs.careful_observation_charges =
                 if self.spec.job_level >= 55 { 3 } else { 0 };
         }
+        true
     }
 
     /// 原子同步后台线程已经计算好的权威状态快照（避免 UI 线程重复执行 `ingest_observation` 导致 Buff 错推）

@@ -1905,6 +1905,17 @@ impl ExpertOnlineSolver {
 
     /// 在配置的时间预算内实时求解当前高难状态，返回 Top-K 最优推荐动作与统计指标
     pub fn solve(&self, state: &ExpertState, spec: &ExpertRecipeSpec) -> ExpertSolveOutput {
+        self.solve_with_cancel(state, spec, None)
+    }
+
+    /// 同 [`Self::solve`]，额外支持协作式取消标志 `cancel`：
+    /// 当 `cancel` 变为 `true` 时，正在进行的 MCTS / PUCT / SH-Det 搜索将在数毫秒内安全中止并返回当前已探索的最佳结果。
+    pub fn solve_with_cancel(
+        &self,
+        state: &ExpertState,
+        spec: &ExpertRecipeSpec,
+        cancel: Option<&AtomicBool>,
+    ) -> ExpertSolveOutput {
         // 应用多档目标预设并防御性对齐上限：当画面实测 CP/耐久高于 profile 默认上限时，
         // 自动放宽局部求解规格上限，避免秘诀截断或非法状态导致求解异常。
         let mut eff_spec = self.config.collectible_goal_mode.apply_to_spec(spec);
@@ -1914,7 +1925,7 @@ impl ExpertOnlineSolver {
         match self.effective_engine() {
             ExpertSolverEngine::RlShDet => {
                 if let Some(ref neural) = self.neural {
-                    return self.solve_rl_sh_det(state, &eff_spec, neural);
+                    return self.solve_rl_sh_det(state, &eff_spec, neural, cancel);
                 }
             }
             ExpertSolverEngine::PureRl => {
@@ -1924,13 +1935,13 @@ impl ExpertOnlineSolver {
             }
             ExpertSolverEngine::RlPuct => {
                 if let Some(ref neural) = self.neural {
-                    return self.solve_rl_puct(state, &eff_spec, neural);
+                    return self.solve_rl_puct(state, &eff_spec, neural, cancel);
                 }
             }
             ExpertSolverEngine::HeuristicMcts => {}
         }
 
-        self.solve_heuristic_mcts(state, &eff_spec)
+        self.solve_heuristic_mcts(state, &eff_spec, cancel)
     }
 
     /// 模式 2：纯 RL 策略 Argmax + ProgressFinishOracle 达标确定性最短收尾与安全掩码（零搜索，极速响应）
@@ -2201,6 +2212,7 @@ impl ExpertOnlineSolver {
         state: &ExpertState,
         spec: &ExpertRecipeSpec,
         neural: &Arc<MlpPolicyValueEvaluator>,
+        cancel: Option<&AtomicBool>,
     ) -> ExpertSolveOutput {
         let start = Instant::now();
         let legal = ExpertSim::legal_actions(state, spec);
@@ -2446,44 +2458,53 @@ impl ExpertOnlineSolver {
         let mut root_v_pi_sum = 0.0f64;
         let mut worker_cnt = 0u64;
 
-        let run_primary = |root_state: ExpertState| -> RlPuctWorkerResult {
-            if self.config.enable_tree_reuse
-                && let Ok(mut cache_guard) = self.search_cache.lock()
-            {
-                let tree = cache_guard.get_or_insert_with(PersistentRlTree::new);
-                run_rl_sh_det_worker_persistent(
-                    tree,
-                    root_state,
-                    spec,
-                    neural.as_ref(),
-                    &self.config,
-                    &eff_sh_det,
-                    u_eff,
-                    lambda_eff,
-                    root_safe_mask,
-                    deadline,
-                    self.config.seed,
-                )
-            } else {
-                run_rl_sh_det_worker_with_speed_ex(
-                    root_state,
-                    spec,
-                    neural.as_ref(),
-                    &self.config,
-                    &eff_sh_det,
-                    u_eff,
-                    lambda_eff,
-                    root_safe_mask,
-                    deadline,
-                    self.config.seed,
-                    0.0,
-                    RL_MAX_NODES_SINGLE,
-                )
-            }
-        };
+        let run_primary =
+            |root_state: ExpertState, internal_stop: Option<&AtomicBool>| -> RlPuctWorkerResult {
+                if self.config.enable_tree_reuse
+                    && let Ok(mut cache_guard) = self.search_cache.lock()
+                {
+                    let tree = cache_guard.get_or_insert_with(PersistentRlTree::new);
+                    run_rl_sh_det_worker_persistent_cancel(
+                        tree,
+                        root_state,
+                        spec,
+                        neural.as_ref(),
+                        &self.config,
+                        &eff_sh_det,
+                        u_eff,
+                        lambda_eff,
+                        root_safe_mask,
+                        deadline,
+                        self.config.seed,
+                        cancel,
+                        internal_stop,
+                    )
+                } else {
+                    run_rl_sh_det_worker_with_speed_ex_cancel(
+                        root_state,
+                        spec,
+                        neural.as_ref(),
+                        &self.config,
+                        &eff_sh_det,
+                        u_eff,
+                        lambda_eff,
+                        root_safe_mask,
+                        deadline,
+                        self.config.seed,
+                        0.0,
+                        RL_MAX_NODES_SINGLE,
+                        cancel,
+                        internal_stop,
+                    )
+                }
+            };
+
+        if is_search_cancelled(cancel, None) {
+            return self.solve_pure_rl(state, spec, neural.as_ref());
+        }
 
         if num_threads == 1 {
-            let res = run_primary(*state);
+            let res = run_primary(*state, None);
             total_sims = res.sims;
             root_visits_total = res.root_visits;
             root_val_sum = res.root_value_sum;
@@ -2496,66 +2517,52 @@ impl ExpertOnlineSolver {
                 merged.insert(act, st);
             }
         } else {
-            thread::scope(|s| {
-                let mut handles = Vec::with_capacity(num_threads - 1);
-                for tid in 1..num_threads {
-                    let net = Arc::clone(neural);
-                    let cfg = self.config.clone();
-                    let sh_cfg = eff_sh_det;
-                    let root_state = *state;
-                    let seed = cfg
-                        .seed
-                        .wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                    handles.push(s.spawn(move || {
-                        run_rl_sh_det_worker_with_speed_ex(
-                            root_state,
-                            spec,
-                            net.as_ref(),
-                            &cfg,
-                            &sh_cfg,
-                            u_eff,
-                            lambda_eff,
-                            root_safe_mask,
-                            deadline,
-                            seed,
-                            0.05,
-                            RL_MAX_NODES_MULTI,
-                        )
-                    }));
+            let needed_workers = num_threads - 1;
+            let mut pool_guard = self.par_pool.lock().expect("par_pool lock");
+            if pool_guard
+                .as_ref()
+                .is_some_and(|p| p.num_workers != needed_workers)
+            {
+                *pool_guard = None;
+            }
+            let pool = pool_guard.get_or_insert_with(|| PersistentSearchPool::new(needed_workers));
+            let all_res = pool.run_rl_sh_det(
+                *state,
+                spec,
+                neural,
+                &self.config,
+                &eff_sh_det,
+                u_eff,
+                lambda_eff,
+                root_safe_mask.copied(),
+                deadline,
+                cancel,
+                |stop_flag| run_primary(*state, Some(stop_flag)),
+            );
+            for res in all_res {
+                total_sims += res.sims;
+                root_visits_total += res.root_visits;
+                root_val_sum += res.root_value_sum;
+                root_comp_sum += res.root_completed_sum;
+                root_mq_sum += res.root_max_qual_sum;
+                root_steps_sum += res.root_steps_sum;
+                root_v_pi_sum += f64::from(res.root_v_pi);
+                worker_cnt += 1;
+                for (act, st) in res.edge_stats {
+                    let entry = merged.entry(act).or_default();
+                    entry.visits += st.visits;
+                    entry.prior = st.prior;
+                    entry.log_prob = st.log_prob;
+                    entry.value_sum += st.value_sum;
+                    entry.undisc_sum += st.undisc_sum;
+                    entry.undisc_raw_sum += st.undisc_raw_sum;
+                    entry.steps_sum += st.steps_sum;
+                    entry.terminal_steps_sum += st.terminal_steps_sum;
+                    entry.terminal_samples += st.terminal_samples;
+                    entry.completed_sum += st.completed_sum;
+                    entry.max_qual_sum += st.max_qual_sum;
                 }
-                let primary_res = run_primary(*state);
-                let mut all_res = Vec::with_capacity(num_threads);
-                all_res.push(primary_res);
-                for h in handles {
-                    if let Ok(res) = h.join() {
-                        all_res.push(res);
-                    }
-                }
-                for res in all_res {
-                    total_sims += res.sims;
-                    root_visits_total += res.root_visits;
-                    root_val_sum += res.root_value_sum;
-                    root_comp_sum += res.root_completed_sum;
-                    root_mq_sum += res.root_max_qual_sum;
-                    root_steps_sum += res.root_steps_sum;
-                    root_v_pi_sum += f64::from(res.root_v_pi);
-                    worker_cnt += 1;
-                    for (act, st) in res.edge_stats {
-                        let entry = merged.entry(act).or_default();
-                        entry.visits += st.visits;
-                        entry.prior = st.prior;
-                        entry.log_prob = st.log_prob;
-                        entry.value_sum += st.value_sum;
-                        entry.undisc_sum += st.undisc_sum;
-                        entry.undisc_raw_sum += st.undisc_raw_sum;
-                        entry.steps_sum += st.steps_sum;
-                        entry.terminal_steps_sum += st.terminal_steps_sum;
-                        entry.terminal_samples += st.terminal_samples;
-                        entry.completed_sum += st.completed_sum;
-                        entry.max_qual_sum += st.max_qual_sum;
-                    }
-                }
-            });
+            }
         }
 
         if merged.is_empty() {
@@ -2835,6 +2842,7 @@ impl ExpertOnlineSolver {
         state: &ExpertState,
         spec: &ExpertRecipeSpec,
         neural: &Arc<MlpPolicyValueEvaluator>,
+        cancel: Option<&AtomicBool>,
     ) -> ExpertSolveOutput {
         let start = Instant::now();
         let legal = ExpertSim::legal_actions(state, spec);
@@ -3087,6 +3095,10 @@ impl ExpertOnlineSolver {
             ))
         };
 
+        if is_search_cancelled(cancel, None) {
+            return self.solve_pure_rl(state, spec, neural.as_ref());
+        }
+
         if num_threads == 1 {
             let bank_ms = if self.config.enable_adaptive_time && self.config.enable_tree_reuse {
                 self.search_cache
@@ -3113,7 +3125,7 @@ impl ExpertOnlineSolver {
                     tree.time_bank_ms = 0.0;
                 }
                 let step_start = Instant::now();
-                let res = run_rl_puct_worker_persistent_ex(
+                let res = run_rl_puct_worker_persistent_ex_cancel(
                     tree,
                     *state,
                     spec,
@@ -3125,6 +3137,7 @@ impl ExpertOnlineSolver {
                     deadline,
                     self.config.seed,
                     atm_spec,
+                    cancel,
                 );
                 if let Some(a) = atm_spec {
                     let spent_ms = step_start.elapsed().as_secs_f64() * 1000.0;
@@ -3133,7 +3146,7 @@ impl ExpertOnlineSolver {
                 }
                 res
             } else {
-                run_rl_puct_worker_with_speed_ex(
+                run_rl_puct_worker_with_speed_ex_cancel(
                     *state,
                     spec,
                     neural.as_ref(),
@@ -3146,6 +3159,7 @@ impl ExpertOnlineSolver {
                     0.0,
                     RL_MAX_NODES_SINGLE,
                     atm_spec,
+                    cancel,
                 )
             };
 
@@ -3159,8 +3173,15 @@ impl ExpertOnlineSolver {
                 merged.insert(act, st);
             }
         } else {
+            let needed_workers = num_threads - 1;
             let mut pool_guard = self.par_pool.lock().expect("par_pool lock");
-            let pool = pool_guard.get_or_insert_with(|| PersistentSearchPool::new(num_threads - 1));
+            if pool_guard
+                .as_ref()
+                .is_some_and(|p| p.num_workers != needed_workers)
+            {
+                *pool_guard = None;
+            }
+            let pool = pool_guard.get_or_insert_with(|| PersistentSearchPool::new(needed_workers));
             let bank_ms = if self.config.enable_adaptive_time && self.config.enable_tree_reuse {
                 pool.shared_vl_tree
                     .lock()
@@ -3185,6 +3206,7 @@ impl ExpertOnlineSolver {
                 deadline,
                 self.reset_epoch.load(Ordering::Acquire),
                 atm_spec,
+                cancel,
             );
             total_sims = res.sims;
             root_visits_total = res.root_visits;
@@ -3425,6 +3447,7 @@ impl ExpertOnlineSolver {
         &self,
         state: &ExpertState,
         spec: &ExpertRecipeSpec,
+        cancel: Option<&AtomicBool>,
     ) -> ExpertSolveOutput {
         let start = Instant::now();
         let legal = ExpertSim::legal_actions(state, spec);
@@ -3477,54 +3500,59 @@ impl ExpertOnlineSolver {
         let mut merged: HashMap<ExpertAction, RootActionStats> = HashMap::new();
         let mut total_sims = 0u64;
 
-        if num_threads == 1 {
-            let (sims, worker_stats) = run_mcts_worker(
-                *state,
-                spec,
-                self.evaluator.as_ref(),
-                &self.config,
-                deadline,
-                self.config.seed,
-                sim_cap,
-            );
-            total_sims += sims;
-            for (act, st) in worker_stats {
-                let entry = merged.entry(act).or_default();
-                entry.visits += st.visits;
-                entry.value_sum += st.value_sum;
-                entry.quality_sum += st.quality_sum;
-                entry.completed_sum += st.completed_sum;
-                entry.max_qual_sum += st.max_qual_sum;
-            }
-        } else {
-            thread::scope(|s| {
-                let mut handles = Vec::with_capacity(num_threads);
-                for tid in 0..num_threads {
-                    let eval = Arc::clone(&self.evaluator);
-                    let cfg = self.config.clone();
-                    let root_state = *state;
-                    let seed = cfg
-                        .seed
-                        .wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                    handles.push(s.spawn(move || {
-                        run_mcts_worker(root_state, spec, eval.as_ref(), &cfg, deadline, seed, None)
-                    }));
+        if !is_search_cancelled(cancel, None) {
+            if num_threads == 1 {
+                let (sims, worker_stats) = run_mcts_worker_with_cancel(
+                    *state,
+                    spec,
+                    self.evaluator.as_ref(),
+                    &self.config,
+                    deadline,
+                    self.config.seed,
+                    sim_cap,
+                    cancel,
+                    None,
+                );
+                total_sims += sims;
+                for (act, st) in worker_stats {
+                    let entry = merged.entry(act).or_default();
+                    entry.visits += st.visits;
+                    entry.value_sum += st.value_sum;
+                    entry.quality_sum += st.quality_sum;
+                    entry.completed_sum += st.completed_sum;
+                    entry.max_qual_sum += st.max_qual_sum;
                 }
-
-                for h in handles {
-                    if let Ok((sims, worker_stats)) = h.join() {
-                        total_sims += sims;
-                        for (act, st) in worker_stats {
-                            let entry = merged.entry(act).or_default();
-                            entry.visits += st.visits;
-                            entry.value_sum += st.value_sum;
-                            entry.quality_sum += st.quality_sum;
-                            entry.completed_sum += st.completed_sum;
-                            entry.max_qual_sum += st.max_qual_sum;
-                        }
+            } else {
+                let needed_workers = num_threads - 1;
+                let mut pool_guard = self.par_pool.lock().expect("par_pool lock");
+                if pool_guard
+                    .as_ref()
+                    .is_some_and(|p| p.num_workers != needed_workers)
+                {
+                    *pool_guard = None;
+                }
+                let pool =
+                    pool_guard.get_or_insert_with(|| PersistentSearchPool::new(needed_workers));
+                let all_res = pool.run_heuristic_mcts(
+                    *state,
+                    spec,
+                    &self.evaluator,
+                    &self.config,
+                    deadline,
+                    cancel,
+                );
+                for (sims, worker_stats) in all_res {
+                    total_sims += sims;
+                    for (act, st) in worker_stats {
+                        let entry = merged.entry(act).or_default();
+                        entry.visits += st.visits;
+                        entry.value_sum += st.value_sum;
+                        entry.quality_sum += st.quality_sum;
+                        entry.completed_sum += st.completed_sum;
+                        entry.max_qual_sum += st.max_qual_sum;
                     }
                 }
-            });
+            }
         }
 
         let safe_continuation = has_safe_quality_continuation(state, spec);
@@ -6137,6 +6165,20 @@ fn should_atm_stop_root(
     !contested
 }
 
+#[inline]
+fn is_search_cancelled(cancel: Option<&AtomicBool>, internal_stop: Option<&AtomicBool>) -> bool {
+    if let Some(ext) = cancel
+        && ext.load(Ordering::Relaxed)
+    {
+        if let Some(stop) = internal_stop {
+            stop.store(true, Ordering::Release);
+        }
+        return true;
+    }
+    internal_stop.is_some_and(|s| s.load(Ordering::Relaxed))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn run_rl_puct_worker_with_speed_ex(
     root_state: ExpertState,
@@ -6151,6 +6193,39 @@ fn run_rl_puct_worker_with_speed_ex(
     jitter: f32,
     max_nodes: usize,
     atm_spec: Option<AtmBudgetSpec>,
+) -> RlPuctWorkerResult {
+    run_rl_puct_worker_with_speed_ex_cancel(
+        root_state,
+        spec,
+        neural,
+        cfg,
+        u_eff,
+        lambda_eff,
+        root_safe_mask,
+        deadline,
+        seed,
+        jitter,
+        max_nodes,
+        atm_spec,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rl_puct_worker_with_speed_ex_cancel(
+    root_state: ExpertState,
+    spec: &ExpertRecipeSpec,
+    neural: &MlpPolicyValueEvaluator,
+    cfg: &ExpertSolverConfig,
+    u_eff: f32,
+    lambda_eff: f32,
+    root_safe_mask: Option<&[bool; RL_NUM_ACTIONS]>,
+    deadline: Instant,
+    seed: u64,
+    jitter: f32,
+    max_nodes: usize,
+    atm_spec: Option<AtmBudgetSpec>,
+    cancel: Option<&AtomicBool>,
 ) -> RlPuctWorkerResult {
     RL_PUCT_ARENA.with(|cell| {
         if let Ok(mut arena) = cell.try_borrow_mut() {
@@ -6169,6 +6244,7 @@ fn run_rl_puct_worker_with_speed_ex(
                 jitter,
                 max_nodes,
                 atm_spec,
+                cancel,
             )
         } else {
             let mut local = RlPuctArena::new();
@@ -6187,11 +6263,13 @@ fn run_rl_puct_worker_with_speed_ex(
                 jitter,
                 max_nodes,
                 atm_spec,
+                cancel,
             )
         }
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn run_rl_puct_worker_persistent_ex(
     tree: &mut PersistentRlTree,
@@ -6205,6 +6283,37 @@ fn run_rl_puct_worker_persistent_ex(
     deadline: Instant,
     seed: u64,
     atm_spec: Option<AtmBudgetSpec>,
+) -> RlPuctWorkerResult {
+    run_rl_puct_worker_persistent_ex_cancel(
+        tree,
+        root_state,
+        spec,
+        neural,
+        cfg,
+        u_eff,
+        lambda_eff,
+        root_safe_mask,
+        deadline,
+        seed,
+        atm_spec,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rl_puct_worker_persistent_ex_cancel(
+    tree: &mut PersistentRlTree,
+    root_state: ExpertState,
+    spec: &ExpertRecipeSpec,
+    neural: &MlpPolicyValueEvaluator,
+    cfg: &ExpertSolverConfig,
+    u_eff: f32,
+    lambda_eff: f32,
+    root_safe_mask: Option<&[bool; RL_NUM_ACTIONS]>,
+    deadline: Instant,
+    seed: u64,
+    atm_spec: Option<AtmBudgetSpec>,
+    cancel: Option<&AtomicBool>,
 ) -> RlPuctWorkerResult {
     let eval_ctx = RlStaticEvalContext::new(spec, neural, u_eff, cfg.max_steps_limit);
     let max_actions_per_node = eval_ctx.max_actions_per_node();
@@ -6239,6 +6348,7 @@ fn run_rl_puct_worker_persistent_ex(
         0.0,
         RL_MAX_NODES_SINGLE,
         atm_spec,
+        cancel,
     )
 }
 
@@ -6258,6 +6368,7 @@ fn run_rl_puct_worker_with_arena_ex(
     jitter: f32,
     max_nodes: usize,
     atm_spec: Option<AtmBudgetSpec>,
+    cancel: Option<&AtomicBool>,
 ) -> RlPuctWorkerResult {
     let eval_ctx = RlStaticEvalContext::new(spec, neural, u_eff, cfg.max_steps_limit);
     run_rl_puct_worker_with_arena_ctx(
@@ -6276,6 +6387,7 @@ fn run_rl_puct_worker_with_arena_ex(
         jitter,
         max_nodes,
         atm_spec,
+        cancel,
     )
 }
 
@@ -6296,6 +6408,7 @@ fn run_rl_puct_worker_with_arena_ctx(
     jitter: f32,
     max_nodes: usize,
     atm_spec: Option<AtmBudgetSpec>,
+    cancel: Option<&AtomicBool>,
 ) -> RlPuctWorkerResult {
     const MAX_DEPTH: usize = 48;
 
@@ -6347,6 +6460,9 @@ fn run_rl_puct_worker_with_arena_ctx(
     let mut sims = 0u64;
 
     loop {
+        if is_search_cancelled(cancel, None) {
+            break;
+        }
         if sims >= 16 && sims.is_multiple_of(16) {
             if let Some(atm) = atm_spec {
                 if sims.is_multiple_of(32)
@@ -6496,12 +6612,60 @@ struct TreeVlJob {
     stop_flag: Arc<AtomicBool>,
 }
 
+struct RlShDetJob {
+    root_state: ExpertState,
+    spec: ExpertRecipeSpec,
+    neural: Arc<MlpPolicyValueEvaluator>,
+    cfg: ExpertSolverConfig,
+    sh_cfg: ShDetConfig,
+    u_eff: f32,
+    lambda_eff: f32,
+    root_safe_mask: Option<[bool; RL_NUM_ACTIONS]>,
+    deadline: Instant,
+    stop_flag: Arc<AtomicBool>,
+}
+
+struct HeuristicMctsJob {
+    root_state: ExpertState,
+    spec: ExpertRecipeSpec,
+    evaluator: Arc<dyn PolicyValueEvaluator>,
+    cfg: ExpertSolverConfig,
+    deadline: Instant,
+    stop_flag: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+enum PoolJob {
+    TreeVl(Arc<TreeVlJob>),
+    RlShDet(Arc<RlShDetJob>),
+    HeuristicMcts(Arc<HeuristicMctsJob>),
+}
+
+impl PoolJob {
+    fn stop_flag(&self) -> &AtomicBool {
+        match self {
+            Self::TreeVl(j) => &j.stop_flag,
+            Self::RlShDet(j) => &j.stop_flag,
+            Self::HeuristicMcts(j) => &j.stop_flag,
+        }
+    }
+}
+
+enum WorkerJobResult {
+    None,
+    TreeVl(u64),
+    RlShDet(RlPuctWorkerResult),
+    HeuristicMcts((u64, Vec<(ExpertAction, RootActionStats)>)),
+}
+
 struct PoolState {
     job_id: u64,
     shutdown: bool,
     pending: usize,
-    job: Option<Arc<TreeVlJob>>,
+    job: Option<PoolJob>,
     vl_sims: u64,
+    sh_det_results: Vec<RlPuctWorkerResult>,
+    mcts_results: Vec<(u64, Vec<(ExpertAction, RootActionStats)>)>,
 }
 
 struct PoolShared {
@@ -6510,12 +6674,35 @@ struct PoolShared {
     cv_done: Condvar,
 }
 
+fn wait_pool_workers_done<'a>(
+    shared: &'a PoolShared,
+    stop_flag: &AtomicBool,
+    cancel: Option<&AtomicBool>,
+) -> std::sync::MutexGuard<'a, PoolState> {
+    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    while st.pending > 0 {
+        if let Some(ext) = cancel {
+            if ext.load(Ordering::Relaxed) {
+                stop_flag.store(true, Ordering::Release);
+            }
+            let (next_st, _) = shared
+                .cv_done
+                .wait_timeout(st, Duration::from_millis(2))
+                .unwrap_or_else(|e| e.into_inner());
+            st = next_st;
+        } else {
+            st = shared.cv_done.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    st
+}
+
 /// 纯安全 RAII 守卫：无论 worker 正常返回还是发生 panic 展开，均保证置位 `stop_flag`、
 /// 精确扣减 `st.pending` 并在清零时唤醒 `cv_done`，彻底杜绝主线程永久挂死。
 struct WorkerJobGuard<'a> {
     shared: &'a PoolShared,
     stop_flag: &'a AtomicBool,
-    sims: u64,
+    result: WorkerJobResult,
     panicking_on_drop: bool,
 }
 
@@ -6525,7 +6712,18 @@ impl Drop for WorkerJobGuard<'_> {
             self.stop_flag.store(true, Ordering::Release);
         }
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.vl_sims = st.vl_sims.saturating_add(self.sims);
+        match std::mem::replace(&mut self.result, WorkerJobResult::None) {
+            WorkerJobResult::None => {}
+            WorkerJobResult::TreeVl(sims) => {
+                st.vl_sims = st.vl_sims.saturating_add(sims);
+            }
+            WorkerJobResult::RlShDet(res) => {
+                st.sh_det_results.push(res);
+            }
+            WorkerJobResult::HeuristicMcts(res) => {
+                st.mcts_results.push(res);
+            }
+        }
         st.pending = st.pending.saturating_sub(1);
         if st.pending == 0 {
             self.shared.cv_done.notify_one();
@@ -6565,6 +6763,8 @@ impl PersistentSearchPool {
                 pending: 0,
                 job: None,
                 vl_sims: 0,
+                sh_det_results: Vec::new(),
+                mcts_results: Vec::new(),
             }),
             cv_job: Condvar::new(),
             cv_done: Condvar::new(),
@@ -6573,55 +6773,103 @@ impl PersistentSearchPool {
         for widx in 0..num_workers {
             let sh = Arc::clone(&shared);
             let tid = widx + 1;
-            handles.push(thread::spawn(move || {
-                let mut seen_job_id = 0u64;
-                loop {
-                    let job = {
-                        let mut st = sh.state.lock().unwrap_or_else(|e| e.into_inner());
-                        while !st.shutdown && st.job_id == seen_job_id {
-                            st = sh.cv_job.wait(st).unwrap_or_else(|e| e.into_inner());
-                        }
-                        if st.shutdown {
-                            return;
-                        }
-                        seen_job_id = st.job_id;
-                        match st.job.as_ref() {
-                            Some(j) => Arc::clone(j),
-                            None => continue,
-                        }
-                    };
+            let handle =
+                thread::Builder::new()
+                    .name(format!("icexiv-solver-{tid}"))
+                    .spawn(move || {
+                        let mut seen_job_id = 0u64;
+                        loop {
+                            let job = {
+                                let mut st = sh.state.lock().unwrap_or_else(|e| e.into_inner());
+                                while !st.shutdown && st.job_id == seen_job_id {
+                                    st = sh.cv_job.wait(st).unwrap_or_else(|e| e.into_inner());
+                                }
+                                if st.shutdown {
+                                    return;
+                                }
+                                seen_job_id = st.job_id;
+                                match st.job.as_ref() {
+                                    Some(j) => j.clone(),
+                                    None => continue,
+                                }
+                            };
 
-                    let mut guard = WorkerJobGuard {
-                        shared: &sh,
-                        stop_flag: &job.stop_flag,
-                        sims: 0,
-                        panicking_on_drop: true,
-                    };
-                    let seed = job
-                        .cfg
-                        .seed
-                        .wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                    let sims = run_tree_vl_worker(
-                        &job.shared_tree,
-                        job.root_idx,
-                        job.step_root_visits_start,
-                        &job.spec,
-                        job.eval_ctx.as_ref(),
-                        job.neural.as_ref(),
-                        &job.cfg,
-                        job.u_eff,
-                        job.lambda_eff,
-                        job.root_safe_mask.as_ref(),
-                        job.deadline,
-                        seed,
-                        0.04,
-                        job.atm_spec,
-                        &job.stop_flag,
-                    );
-                    guard.sims = sims;
-                    guard.panicking_on_drop = false;
-                }
-            }));
+                            let mut guard = WorkerJobGuard {
+                                shared: &sh,
+                                stop_flag: job.stop_flag(),
+                                result: WorkerJobResult::None,
+                                panicking_on_drop: true,
+                            };
+                            match &job {
+                                PoolJob::TreeVl(j) => {
+                                    let seed = j.cfg.seed.wrapping_add(
+                                        (tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                                    );
+                                    let sims = run_tree_vl_worker(
+                                        &j.shared_tree,
+                                        j.root_idx,
+                                        j.step_root_visits_start,
+                                        &j.spec,
+                                        j.eval_ctx.as_ref(),
+                                        j.neural.as_ref(),
+                                        &j.cfg,
+                                        j.u_eff,
+                                        j.lambda_eff,
+                                        j.root_safe_mask.as_ref(),
+                                        j.deadline,
+                                        seed,
+                                        0.04,
+                                        j.atm_spec,
+                                        &j.stop_flag,
+                                        None,
+                                    );
+                                    guard.result = WorkerJobResult::TreeVl(sims);
+                                }
+                                PoolJob::RlShDet(j) => {
+                                    let seed = j.cfg.seed.wrapping_add(
+                                        (tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                                    );
+                                    let res = run_rl_sh_det_worker_with_speed_ex_cancel(
+                                        j.root_state,
+                                        &j.spec,
+                                        j.neural.as_ref(),
+                                        &j.cfg,
+                                        &j.sh_cfg,
+                                        j.u_eff,
+                                        j.lambda_eff,
+                                        j.root_safe_mask.as_ref(),
+                                        j.deadline,
+                                        seed,
+                                        0.05,
+                                        RL_MAX_NODES_MULTI,
+                                        None,
+                                        Some(&j.stop_flag),
+                                    );
+                                    guard.result = WorkerJobResult::RlShDet(res);
+                                }
+                                PoolJob::HeuristicMcts(j) => {
+                                    let seed = j.cfg.seed.wrapping_add(
+                                        (tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                                    );
+                                    let res = run_mcts_worker_with_cancel(
+                                        j.root_state,
+                                        &j.spec,
+                                        j.evaluator.as_ref(),
+                                        &j.cfg,
+                                        j.deadline,
+                                        seed,
+                                        None,
+                                        None,
+                                        Some(&j.stop_flag),
+                                    );
+                                    guard.result = WorkerJobResult::HeuristicMcts(res);
+                                }
+                            }
+                            guard.panicking_on_drop = false;
+                        }
+                    })
+                    .expect("spawn persistent solver worker");
+            handles.push(handle);
         }
         Self {
             shared,
@@ -6645,6 +6893,7 @@ impl PersistentSearchPool {
         deadline: Instant,
         reset_epoch: u64,
         atm_spec: Option<AtmBudgetSpec>,
+        cancel: Option<&AtomicBool>,
     ) -> RlPuctWorkerResult {
         let step_start = Instant::now();
         let eval_ctx = Arc::new(RlStaticEvalContext::new(
@@ -6706,7 +6955,7 @@ impl PersistentSearchPool {
         });
         {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.job = Some(job);
+            st.job = Some(PoolJob::TreeVl(job));
             st.pending = self.num_workers;
             st.vl_sims = 0;
             st.job_id = st.job_id.wrapping_add(1);
@@ -6733,17 +6982,11 @@ impl PersistentSearchPool {
             0.0,
             atm_spec,
             &stop_flag,
+            cancel,
         );
 
         let worker_sims = {
-            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            while st.pending > 0 {
-                st = self
-                    .shared
-                    .cv_done
-                    .wait(st)
-                    .unwrap_or_else(|e| e.into_inner());
-            }
+            let mut st = wait_pool_workers_done(&self.shared, &stop_flag, cancel);
             st.job = None;
             st.vl_sims
         };
@@ -6777,6 +7020,118 @@ impl PersistentSearchPool {
             legacy_disc_w,
         )
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_rl_sh_det<F>(
+        &mut self,
+        root_state: ExpertState,
+        spec: &ExpertRecipeSpec,
+        neural: &Arc<MlpPolicyValueEvaluator>,
+        cfg: &ExpertSolverConfig,
+        sh_cfg: &ShDetConfig,
+        u_eff: f32,
+        lambda_eff: f32,
+        root_safe_mask: Option<[bool; RL_NUM_ACTIONS]>,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+        run_primary: F,
+    ) -> Vec<RlPuctWorkerResult>
+    where
+        F: FnOnce(&AtomicBool) -> RlPuctWorkerResult,
+    {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let job = Arc::new(RlShDetJob {
+            root_state,
+            spec: spec.clone(),
+            neural: Arc::clone(neural),
+            cfg: cfg.clone(),
+            sh_cfg: *sh_cfg,
+            u_eff,
+            lambda_eff,
+            root_safe_mask,
+            deadline,
+            stop_flag: Arc::clone(&stop_flag),
+        });
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.sh_det_results.clear();
+            st.job = Some(PoolJob::RlShDet(job));
+            st.pending = self.num_workers;
+            st.job_id = st.job_id.wrapping_add(1);
+            self.shared.cv_job.notify_all();
+        }
+
+        let mut main_guard = MainStopGuard {
+            stop_flag: &stop_flag,
+            active: true,
+        };
+        let primary_res = run_primary(&stop_flag);
+        let mut all_res = {
+            let mut st = wait_pool_workers_done(&self.shared, &stop_flag, cancel);
+            st.job = None;
+            let mut out = Vec::with_capacity(self.num_workers + 1);
+            out.push(primary_res);
+            out.append(&mut st.sh_det_results);
+            out
+        };
+        main_guard.active = false;
+        all_res.shrink_to_fit();
+        all_res
+    }
+
+    fn run_heuristic_mcts(
+        &mut self,
+        root_state: ExpertState,
+        spec: &ExpertRecipeSpec,
+        evaluator: &Arc<dyn PolicyValueEvaluator>,
+        cfg: &ExpertSolverConfig,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Vec<(u64, Vec<(ExpertAction, RootActionStats)>)> {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let job = Arc::new(HeuristicMctsJob {
+            root_state,
+            spec: spec.clone(),
+            evaluator: Arc::clone(evaluator),
+            cfg: cfg.clone(),
+            deadline,
+            stop_flag: Arc::clone(&stop_flag),
+        });
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.mcts_results.clear();
+            st.job = Some(PoolJob::HeuristicMcts(job));
+            st.pending = self.num_workers;
+            st.job_id = st.job_id.wrapping_add(1);
+            self.shared.cv_job.notify_all();
+        }
+
+        let mut main_guard = MainStopGuard {
+            stop_flag: &stop_flag,
+            active: true,
+        };
+        let primary_res = run_mcts_worker_with_cancel(
+            root_state,
+            spec,
+            evaluator.as_ref(),
+            cfg,
+            deadline,
+            cfg.seed,
+            None,
+            cancel,
+            Some(&stop_flag),
+        );
+        let all_res = {
+            let mut st = wait_pool_workers_done(&self.shared, &stop_flag, cancel);
+            st.job = None;
+            let mut out = Vec::with_capacity(self.num_workers + 1);
+            out.push(primary_res);
+            out.append(&mut st.mcts_results);
+            out
+        };
+        main_guard.active = false;
+        all_res
+    }
 }
 
 impl Drop for PersistentSearchPool {
@@ -6785,7 +7140,7 @@ impl Drop for PersistentSearchPool {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.shutdown = true;
             if let Some(ref j) = st.job {
-                j.stop_flag.store(true, Ordering::Release);
+                j.stop_flag().store(true, Ordering::Release);
             }
             st.job = None;
             self.shared.cv_job.notify_all();
@@ -7096,6 +7451,7 @@ fn run_tree_vl_worker(
     jitter: f32,
     atm_spec: Option<AtmBudgetSpec>,
     stop_flag: &AtomicBool,
+    cancel: Option<&AtomicBool>,
 ) -> u64 {
     const MAX_DEPTH: usize = 48;
 
@@ -7128,7 +7484,7 @@ fn run_tree_vl_worker(
     let mut sims = 0u64;
 
     loop {
-        if stop_flag.load(Ordering::Relaxed) {
+        if is_search_cancelled(cancel, Some(stop_flag)) {
             break;
         }
         if sims >= 8 && sims.is_multiple_of(8) && Instant::now() >= deadline {
@@ -7141,7 +7497,7 @@ fn run_tree_vl_worker(
         let pending_leaf: Option<(ExpertState, usize)> = {
             let mut tree = shared_tree.lock().unwrap_or_else(|e| e.into_inner());
             let arena = &mut tree.arena;
-            if stop_flag.load(Ordering::Relaxed) {
+            if is_search_cancelled(cancel, Some(stop_flag)) {
                 break;
             }
             if arena.is_at_capacity_ex(
@@ -7406,7 +7762,7 @@ fn run_tree_vl_worker(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_rl_sh_det_worker_with_speed_ex(
+fn run_rl_sh_det_worker_with_speed_ex_cancel(
     root_state: ExpertState,
     spec: &ExpertRecipeSpec,
     neural: &MlpPolicyValueEvaluator,
@@ -7419,6 +7775,8 @@ fn run_rl_sh_det_worker_with_speed_ex(
     seed: u64,
     jitter: f32,
     max_nodes: usize,
+    cancel: Option<&AtomicBool>,
+    internal_stop: Option<&AtomicBool>,
 ) -> RlPuctWorkerResult {
     RL_PUCT_ARENA.with(|cell| {
         if let Ok(mut arena) = cell.try_borrow_mut() {
@@ -7437,6 +7795,8 @@ fn run_rl_sh_det_worker_with_speed_ex(
                 seed,
                 jitter,
                 max_nodes,
+                cancel,
+                internal_stop,
             )
         } else {
             let mut local = RlPuctArena::new();
@@ -7455,13 +7815,15 @@ fn run_rl_sh_det_worker_with_speed_ex(
                 seed,
                 jitter,
                 max_nodes,
+                cancel,
+                internal_stop,
             )
         }
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_rl_sh_det_worker_persistent(
+fn run_rl_sh_det_worker_persistent_cancel(
     tree: &mut PersistentRlTree,
     root_state: ExpertState,
     spec: &ExpertRecipeSpec,
@@ -7473,6 +7835,8 @@ fn run_rl_sh_det_worker_persistent(
     root_safe_mask: Option<&[bool; RL_NUM_ACTIONS]>,
     deadline: Instant,
     seed: u64,
+    cancel: Option<&AtomicBool>,
+    internal_stop: Option<&AtomicBool>,
 ) -> RlPuctWorkerResult {
     let eval_ctx = RlStaticEvalContext::new(spec, neural, u_eff, cfg.max_steps_limit);
     let (root_prior_temp, root_prior_floor) = eval_ctx.root_prior_temp_and_floor();
@@ -7507,6 +7871,8 @@ fn run_rl_sh_det_worker_persistent(
         seed,
         0.0,
         RL_MAX_NODES_SINGLE,
+        cancel,
+        internal_stop,
     )
 }
 
@@ -7715,6 +8081,8 @@ fn run_rl_sh_det_worker_with_arena(
     seed: u64,
     jitter: f32,
     max_nodes: usize,
+    cancel: Option<&AtomicBool>,
+    internal_stop: Option<&AtomicBool>,
 ) -> RlPuctWorkerResult {
     let eval_ctx = RlStaticEvalContext::new(spec, neural, u_eff, cfg.max_steps_limit);
     run_rl_sh_det_worker_with_arena_ctx(
@@ -7733,6 +8101,8 @@ fn run_rl_sh_det_worker_with_arena(
         seed,
         jitter,
         max_nodes,
+        cancel,
+        internal_stop,
     )
 }
 
@@ -7753,6 +8123,8 @@ fn run_rl_sh_det_worker_with_arena_ctx(
     seed: u64,
     jitter: f32,
     max_nodes: usize,
+    cancel: Option<&AtomicBool>,
+    internal_stop: Option<&AtomicBool>,
 ) -> RlPuctWorkerResult {
     const MAX_DEPTH: usize = 48;
 
@@ -7914,7 +8286,9 @@ fn run_rl_sh_det_worker_with_arena_ctx(
             );
             'sim_phases: for &(active_k, phase_sims) in &schedule {
                 for s in 0..phase_sims {
-                    if arena.is_at_capacity(max_nodes, max_actions_per_node) {
+                    if is_search_cancelled(cancel, internal_stop)
+                        || arena.is_at_capacity(max_nodes, max_actions_per_node)
+                    {
                         break 'sim_phases;
                     }
                     let local_edge_idx = active[(s as usize) % active_k];
@@ -7985,7 +8359,9 @@ fn run_rl_sh_det_worker_with_arena_ctx(
                 let mut sweep_count = 0u32;
                 loop {
                     for &local_edge_idx in &active[..active_k] {
-                        if arena.is_at_capacity(max_nodes, max_actions_per_node) {
+                        if is_search_cancelled(cancel, internal_stop)
+                            || arena.is_at_capacity(max_nodes, max_actions_per_node)
+                        {
                             break 'time_phases;
                         }
                         run_rl_sh_det_simulation_from_root_edge(
@@ -8081,6 +8457,7 @@ struct RolloutOutcome {
     reached_max_quality: bool,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn run_mcts_worker(
     root_state: ExpertState,
     spec: &ExpertRecipeSpec,
@@ -8090,6 +8467,23 @@ fn run_mcts_worker(
     seed: u64,
     max_sims: Option<u32>,
 ) -> (u64, Vec<(ExpertAction, RootActionStats)>) {
+    run_mcts_worker_with_cancel(
+        root_state, spec, evaluator, cfg, deadline, seed, max_sims, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mcts_worker_with_cancel(
+    root_state: ExpertState,
+    spec: &ExpertRecipeSpec,
+    evaluator: &dyn PolicyValueEvaluator,
+    cfg: &ExpertSolverConfig,
+    deadline: Instant,
+    seed: u64,
+    max_sims: Option<u32>,
+    cancel: Option<&AtomicBool>,
+    internal_stop: Option<&AtomicBool>,
+) -> (u64, Vec<(ExpertAction, RootActionStats)>) {
     let mut rng = FastRng::new(seed);
     let mut nodes: Vec<DecisionNode> = Vec::with_capacity(4096);
 
@@ -8097,6 +8491,9 @@ fn run_mcts_worker(
     let mut sims = 0u64;
 
     loop {
+        if is_search_cancelled(cancel, internal_stop) {
+            break;
+        }
         if let Some(cap) = max_sims {
             if sims >= u64::from(cap) {
                 break;
@@ -11357,6 +11754,8 @@ mod tests {
                 pending: 1,
                 job: None,
                 vl_sims: 0,
+                sh_det_results: Vec::new(),
+                mcts_results: Vec::new(),
             }),
             cv_job: Condvar::new(),
             cv_done: Condvar::new(),
@@ -11378,7 +11777,7 @@ mod tests {
             let _guard = WorkerJobGuard {
                 shared: &sh_panic,
                 stop_flag: &sf_panic,
-                sims: 7,
+                result: WorkerJobResult::TreeVl(7),
                 panicking_on_drop: true,
             };
             panic!("simulated worker panic");
@@ -12198,5 +12597,247 @@ mod tests {
         st.buffs.waste_not = 10;
         assert!(!is_dominated_waste_not(&st, ExpertAction::BasicTouch));
         assert!(!is_dominated_waste_not(&st, ExpertAction::Manipulation));
+    }
+
+    #[test]
+    fn persistent_pool_reuses_worker_threads_across_heuristic_sh_det_and_puct() {
+        let spec = test_recipe_spec(12000, 30000);
+        let init_state = ExpertState::initial(&spec);
+        let net = make_zero_icxv_evaluator(32, 1);
+
+        // 1. HeuristicMcts (4T): lazily spawns 3 persistent workers and reuses exact same OS thread IDs
+        let heuristic_solver = ExpertOnlineSolver::heuristic(ExpertSolverConfig {
+            budget_ms: 25,
+            num_threads: 4,
+            seed: 4242,
+            ..Default::default()
+        });
+        let h1 = heuristic_solver.solve(&init_state, &spec);
+        assert!(!h1.recommendations.is_empty());
+        assert!(h1.simulations > 0);
+        let h_tids_1: Vec<thread::ThreadId> = {
+            let g = heuristic_solver.par_pool.lock().unwrap();
+            let pool = g.as_ref().expect("heuristic pool initialized");
+            assert_eq!(pool.num_workers, 3);
+            pool.handles.iter().map(|h| h.thread().id()).collect()
+        };
+        for _ in 0..3 {
+            let hn = heuristic_solver.solve(&init_state, &spec);
+            assert!(!hn.recommendations.is_empty());
+            assert!(hn.simulations > 0);
+        }
+        let h_tids_2: Vec<thread::ThreadId> = {
+            let g = heuristic_solver.par_pool.lock().unwrap();
+            let pool = g.as_ref().unwrap();
+            pool.handles.iter().map(|h| h.thread().id()).collect()
+        };
+        assert_eq!(
+            h_tids_1, h_tids_2,
+            "HeuristicMcts must reuse persistent worker threads across solves"
+        );
+
+        // 2. RlShDet (4T): reuses exact same persistent worker threads across repeated solves
+        let sh_solver = ExpertOnlineSolver::rl_sh_det(
+            Arc::clone(&net),
+            ExpertSolverConfig {
+                budget_ms: 15,
+                num_threads: 4,
+                seed: 5353,
+                ..Default::default()
+            },
+        );
+        let s1 = sh_solver.solve(&init_state, &spec);
+        assert!(!s1.recommendations.is_empty());
+        assert!(s1.simulations > 0);
+        let s_tids_1: Vec<thread::ThreadId> = {
+            let g = sh_solver.par_pool.lock().unwrap();
+            let pool = g.as_ref().expect("sh_det pool initialized");
+            assert_eq!(pool.num_workers, 3);
+            pool.handles.iter().map(|h| h.thread().id()).collect()
+        };
+        for _ in 0..3 {
+            let sn = sh_solver.solve(&init_state, &spec);
+            assert!(!sn.recommendations.is_empty());
+        }
+        let s_tids_2: Vec<thread::ThreadId> = {
+            let g = sh_solver.par_pool.lock().unwrap();
+            let pool = g.as_ref().unwrap();
+            pool.handles.iter().map(|h| h.thread().id()).collect()
+        };
+        assert_eq!(
+            s_tids_1, s_tids_2,
+            "RlShDet must reuse persistent worker threads across solves"
+        );
+
+        // 3. RlPuct (4T): reuses exact same persistent worker threads across repeated solves
+        let puct_solver = ExpertOnlineSolver::rl_puct(
+            Arc::clone(&net),
+            ExpertSolverConfig {
+                budget_ms: 15,
+                num_threads: 4,
+                seed: 6464,
+                ..Default::default()
+            },
+        );
+        let p1 = puct_solver.solve(&init_state, &spec);
+        assert!(!p1.recommendations.is_empty());
+        let p_tids_1: Vec<thread::ThreadId> = {
+            let g = puct_solver.par_pool.lock().unwrap();
+            let pool = g.as_ref().expect("puct pool initialized");
+            assert_eq!(pool.num_workers, 3);
+            pool.handles.iter().map(|h| h.thread().id()).collect()
+        };
+        for _ in 0..3 {
+            let pn = puct_solver.solve(&init_state, &spec);
+            assert!(!pn.recommendations.is_empty());
+        }
+        let p_tids_2: Vec<thread::ThreadId> = {
+            let g = puct_solver.par_pool.lock().unwrap();
+            let pool = g.as_ref().unwrap();
+            pool.handles.iter().map(|h| h.thread().id()).collect()
+        };
+        assert_eq!(
+            p_tids_1, p_tids_2,
+            "RlPuct must reuse persistent worker threads across solves"
+        );
+    }
+
+    #[test]
+    fn solve_with_cancel_aborts_promptly_and_leaves_zero_leaked_vloss() {
+        let spec = test_recipe_spec(12000, 30000);
+        let init_state = ExpertState::initial(&spec);
+        let net = make_zero_icxv_evaluator(32, 1);
+
+        // 1. Pre-cancelled flag returns almost immediately without waking workers
+        let pre_cancel = AtomicBool::new(true);
+        let h_pre = ExpertOnlineSolver::heuristic(ExpertSolverConfig {
+            budget_ms: 400,
+            num_threads: 4,
+            seed: 7001,
+            ..Default::default()
+        });
+        let t0 = Instant::now();
+        let out_h_pre = h_pre.solve_with_cancel(&init_state, &spec, Some(&pre_cancel));
+        assert!(
+            t0.elapsed() < Duration::from_millis(80),
+            "pre-cancelled heuristic solve took too long: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(out_h_pre.simulations, 0);
+        assert!(!out_h_pre.recommendations.is_empty());
+        assert!(
+            h_pre.par_pool.lock().unwrap().is_none(),
+            "pre-cancelled solve must not even spawn pool workers"
+        );
+
+        let p_pre = ExpertOnlineSolver::rl_puct(
+            Arc::clone(&net),
+            ExpertSolverConfig {
+                budget_ms: 400,
+                num_threads: 4,
+                seed: 7002,
+                enable_adaptive_time: false,
+                ..Default::default()
+            },
+        );
+        let t1 = Instant::now();
+        let out_p_pre = p_pre.solve_with_cancel(&init_state, &spec, Some(&pre_cancel));
+        assert!(
+            t1.elapsed() < Duration::from_millis(80),
+            "pre-cancelled RL-PUCT solve took too long: {:?}",
+            t1.elapsed()
+        );
+        assert!(!out_p_pre.recommendations.is_empty());
+        assert!(
+            p_pre.par_pool.lock().unwrap().is_none(),
+            "pre-cancelled RL-PUCT must not spawn pool workers"
+        );
+
+        // 2. Mid-flight cancellation on 400ms HeuristicMcts (4T) aborts well before budget
+        let h_mid = ExpertOnlineSolver::heuristic(ExpertSolverConfig {
+            budget_ms: 400,
+            num_threads: 4,
+            seed: 7003,
+            ..Default::default()
+        });
+        let cancel_h = Arc::new(AtomicBool::new(false));
+        let cancel_h_bg = Arc::clone(&cancel_h);
+        let trigger_h = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            cancel_h_bg.store(true, Ordering::Release);
+        });
+        let t2 = Instant::now();
+        let out_h_mid = h_mid.solve_with_cancel(&init_state, &spec, Some(&cancel_h));
+        let elapsed_h = t2.elapsed();
+        trigger_h.join().unwrap();
+        assert!(
+            elapsed_h < Duration::from_millis(200),
+            "mid-flight cancel on 400ms HeuristicMcts must abort promptly, got {elapsed_h:?}"
+        );
+        assert!(!out_h_mid.recommendations.is_empty());
+
+        // 3. Mid-flight cancellation on 400ms RlPuct (4T, ATM off) aborts promptly with 0 leaked vloss
+        let p_mid = ExpertOnlineSolver::rl_puct(
+            Arc::clone(&net),
+            ExpertSolverConfig {
+                budget_ms: 400,
+                num_threads: 4,
+                seed: 7004,
+                enable_adaptive_time: false,
+                ..Default::default()
+            },
+        );
+        let cancel_p = Arc::new(AtomicBool::new(false));
+        let cancel_p_bg = Arc::clone(&cancel_p);
+        let trigger_p = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            cancel_p_bg.store(true, Ordering::Release);
+        });
+        let t3 = Instant::now();
+        let out_p_mid = p_mid.solve_with_cancel(&init_state, &spec, Some(&cancel_p));
+        let elapsed_p = t3.elapsed();
+        trigger_p.join().unwrap();
+        assert!(
+            elapsed_p < Duration::from_millis(200),
+            "mid-flight cancel on 400ms RlPuct must abort promptly, got {elapsed_p:?}"
+        );
+        assert!(!out_p_mid.recommendations.is_empty());
+        {
+            let pool_g = p_mid.par_pool.lock().unwrap();
+            let pool = pool_g.as_ref().expect("4T pool initialized");
+            let tree = pool.shared_vl_tree.lock().unwrap();
+            for e in &tree.arena.edges {
+                assert_eq!(e.vloss(), 0, "edge vloss leaked after cancel");
+            }
+            for b in &tree.arena.branches {
+                assert_eq!(b.vloss, 0, "branch vloss leaked after cancel");
+            }
+        }
+
+        // 4. Mid-flight cancellation on 400ms RlShDet (4T) aborts promptly
+        let s_mid = ExpertOnlineSolver::rl_sh_det(
+            Arc::clone(&net),
+            ExpertSolverConfig {
+                budget_ms: 400,
+                num_threads: 4,
+                seed: 7005,
+                ..Default::default()
+            },
+        );
+        let cancel_s = Arc::new(AtomicBool::new(false));
+        let cancel_s_bg = Arc::clone(&cancel_s);
+        let trigger_s = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            cancel_s_bg.store(true, Ordering::Release);
+        });
+        let t4 = Instant::now();
+        let out_s_mid = s_mid.solve_with_cancel(&init_state, &spec, Some(&cancel_s));
+        let elapsed_s = t4.elapsed();
+        trigger_s.join().unwrap();
+        assert!(
+            elapsed_s < Duration::from_millis(200),
+            "mid-flight cancel on 400ms RlShDet must abort promptly, got {elapsed_s:?}"
+        );
+        assert!(!out_s_mid.recommendations.is_empty());
     }
 }

@@ -314,7 +314,7 @@ fn run_export_jsonl(
     }
 }
 
-const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icexiv-craft-helper.png");
+pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icexiv-craft-helper.png");
 
 /// Decode the embedded application PNG into an `egui::IconData` for the native window/taskbar icon.
 fn load_app_icon() -> egui::IconData {
@@ -10005,6 +10005,172 @@ mod tests {
                 "{label}: custom 210px width crept across 12 frames: {w210:?}"
             );
             let _ = sidebar_id;
+        }
+    }
+
+    #[test]
+    fn gcd_transition_zero_vertical_layout_shift_and_sidebar_logo_alignment() {
+        let find_layout_rects =
+            |out: &eframe::egui::FullOutput, p: crate::theme::Palette, width: u32| {
+                let rects = render_audit::collect_rect_shapes(out);
+                let card_radius = eframe::egui::CornerRadius::same(crate::theme::RADIUS_CARD);
+                let ctrl_radius = eframe::egui::CornerRadius::same(crate::theme::RADIUS_CONTROL);
+                let main_left = crate::ui::SIDEBAR_WIDTH;
+                let min_full_w = (width as f32 - main_left) * 0.85;
+
+                let mut main_cards: Vec<eframe::egui::Rect> = rects
+                    .iter()
+                    .filter(|r| {
+                        r.fill == p.surface
+                            && r.stroke_color == p.border
+                            && r.corner_radius == card_radius
+                            && r.rect.min.x >= main_left
+                            && r.rect.width() >= min_full_w
+                    })
+                    .map(|r| r.rect)
+                    .collect();
+                main_cards.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+                assert!(
+                    main_cards.len() >= 3,
+                    "expected topbar + decision + chart cards at {width}px, found {main_cards:?}"
+                );
+                let topbar = main_cards[0];
+                let decision = main_cards[1];
+                let chart = main_cards[2];
+
+                let live_fill = p
+                    .accent_soft
+                    .gamma_multiply(if p.dark { 0.45 } else { 0.55 });
+                let sidebar_live_card = rects
+                    .iter()
+                    .find(|r| {
+                        r.fill == live_fill
+                            && r.corner_radius == ctrl_radius
+                            && r.rect.max.x <= main_left + 1.0
+                            && r.rect.height() >= 80.0
+                    })
+                    .map(|r| r.rect)
+                    .expect("left sidebar active live card rect must be painted");
+
+                (topbar, decision, chart, sidebar_live_card)
+            };
+
+        for (w, h) in [(1180u32, 780u32), (800u32, 640u32)] {
+            // 1. Active Normal state
+            let mut state_normal = AppState::audit_live_state(false, false);
+            state_normal.live.is_settling = false;
+            state_normal.live.settling_detail = None;
+            state_normal.live.in_deterministic_kill_zone = false;
+            let p = state_normal.palette();
+            let (img_normal, out_normal) =
+                render_audit::render_state_to_image(&mut state_normal, w, h);
+            let (top_normal, dec_normal, chart_normal, side_normal) =
+                find_layout_rects(&out_normal, p, w);
+
+            // 2. Active GCD Transition state (`is_casting_transition = true` -> `is_settling = true`)
+            let mut state_gcd = AppState::audit_live_state(false, false);
+            state_gcd.live.is_settling = true;
+            state_gcd.live.settling_detail = Some("GCD 变暗 8/8".to_string());
+            let (_, out_gcd) = render_audit::render_state_to_image(&mut state_gcd, w, h);
+            let (top_gcd, dec_gcd, chart_gcd, side_gcd) = find_layout_rects(&out_gcd, p, w);
+
+            // 3. Active Settled state (next step settled, deterministic kill-zone toggled ON,
+            //    different skill name, long reason tag, different expected remaining steps)
+            let mut state_settled = AppState::audit_live_state(false, false);
+            state_settled.live.is_settling = false;
+            state_settled.live.settling_detail = None;
+            state_settled.live.step += 1;
+            state_settled.live.in_deterministic_kill_zone = true;
+            state_settled.live.auto_stance_label = Some("自动·极速".to_string());
+            if let Some(top1) = state_settled.live.recommendations.first_mut() {
+                top1.name_cn = "比尔格的祝福".to_string();
+                top1.reason_tag = "确定性满品斩杀收尾 · 稳定推进".to_string();
+                top1.win_prob = 1.0;
+                top1.expected_remaining_steps = Some(2.0);
+            }
+            let (_, out_settled) = render_audit::render_state_to_image(&mut state_settled, w, h);
+            let (top_settled, dec_settled, chart_settled, side_settled) =
+                find_layout_rects(&out_settled, p, w);
+
+            // Strict <= 0.1px vertical invariance assertions across ALL 3 states!
+            assert!(
+                (dec_normal.height() - dec_gcd.height()).abs() <= 0.1
+                    && (dec_normal.height() - dec_settled.height()).abs() <= 0.1,
+                "{w}x{h}: Decision card height shifted across Normal/GCD/Settled: normal={:.2}, gcd={:.2}, settled={:.2}",
+                dec_normal.height(),
+                dec_gcd.height(),
+                dec_settled.height()
+            );
+            assert!(
+                (chart_normal.min.y - chart_gcd.min.y).abs() <= 0.1
+                    && (chart_normal.min.y - chart_settled.min.y).abs() <= 0.1,
+                "{w}x{h}: Trend Chart top Y bounced across Normal/GCD/Settled: normal={:.2}, gcd={:.2}, settled={:.2}",
+                chart_normal.min.y,
+                chart_gcd.min.y,
+                chart_settled.min.y
+            );
+            assert!(
+                (top_normal.height() - top_gcd.height()).abs() <= 0.1
+                    && (top_normal.height() - top_settled.height()).abs() <= 0.1,
+                "{w}x{h}: Sticky Topbar height shifted across Normal/GCD/Settled: normal={:.2}, gcd={:.2}, settled={:.2}",
+                top_normal.height(),
+                top_gcd.height(),
+                top_settled.height()
+            );
+            assert!(
+                (side_normal.height() - side_gcd.height()).abs() <= 0.1,
+                "{w}x{h}: Left sidebar live card height shifted across Normal <-> GCD: normal={:.2}, gcd={:.2}",
+                side_normal.height(),
+                side_gcd.height()
+            );
+            assert!(
+                (side_normal.height() - side_settled.height()).abs() <= 0.1,
+                "{w}x{h}: Left sidebar live card height shifted across Normal <-> Settled: normal={:.2}, settled={:.2}",
+                side_normal.height(),
+                side_settled.height()
+            );
+
+            // Verify top-left sidebar header displays crisp app logo + untruncated "icexiv-craft-helper"
+            let texts_normal = render_audit::collect_text_shapes(&out_normal);
+            let title_item = texts_normal
+                .iter()
+                .find(|t| t.text == "icexiv-craft-helper" && t.rect.max.y <= 50.0)
+                .expect("sidebar top-left title 'icexiv-craft-helper' must be visible untruncated");
+            assert!(
+                title_item.rect.min.x >= 30.0,
+                "{w}x{h}: title min.x={:.1} should leave space on left for 18x18 app logo",
+                title_item.rect.min.x
+            );
+            assert!(
+                title_item.rect.max.x <= crate::ui::SIDEBAR_WIDTH - 56.0,
+                "{w}x{h}: title max.x={:.1} must not collide with theme/settings icon buttons",
+                title_item.rect.max.x
+            );
+
+            // Verify GCD badge appears inside header row (not as an extra vertical banner)
+            let texts_gcd = render_audit::collect_text_shapes(&out_gcd);
+            let gcd_badge = texts_gcd
+                .iter()
+                .find(|t| t.text == "技能结算中")
+                .expect("GCD transition must display compact header badge '技能结算中'");
+            assert!(
+                gcd_badge.rect.min.y >= dec_gcd.min.y
+                    && gcd_badge.rect.max.y <= dec_gcd.min.y + 40.0,
+                "{w}x{h}: GCD badge must sit inside fixed Decision header row: badge={:?}, dec={:?}",
+                gcd_badge.rect,
+                dec_gcd
+            );
+
+            // Optional QA screenshot dump for visual logo + layout inspection
+            if (w, h) == (1180, 780)
+                && let Ok(out_path) = std::env::var("ICEXIV_DUMP_FIX833_PNG_PATH")
+            {
+                let p = std::path::PathBuf::from(out_path);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                img_normal.save(&p).expect("save fix833 screenshot");
+            }
         }
     }
 }

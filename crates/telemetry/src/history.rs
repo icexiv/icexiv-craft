@@ -332,18 +332,24 @@ impl TraceCompleteness {
         out
     }
 
+    /// Whether the recorded trajectory covers the craft continuously from step #1 without
+    /// missing intermediate steps.
+    ///
+    /// Note: in FFXIV the synthesis window closes immediately when the finishing action completes
+    /// or breaks a craft, so `terminal_inferred == true` is the normal end-of-craft path and does
+    /// NOT make a continuous step-1-to-finish trace incomplete.
     pub fn is_complete(&self) -> bool {
-        !self.started_mid_craft && !self.has_step_gaps && !self.terminal_inferred
+        !self.started_mid_craft && !self.has_step_gaps
     }
 
-    /// Compact understated sidebar label (`None` for 100% complete records).
+    /// Compact understated sidebar label (`None` for continuous step-1-to-finish records).
     pub fn compact_badge_cn(&self) -> Option<&'static str> {
-        if self.is_complete() {
-            None
-        } else if self.started_mid_craft && !self.has_step_gaps && !self.terminal_inferred {
+        if self.has_step_gaps {
+            Some("不完整")
+        } else if self.started_mid_craft {
             Some("中途")
         } else {
-            Some("不完整")
+            None
         }
     }
 

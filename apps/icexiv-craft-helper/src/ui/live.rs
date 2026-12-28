@@ -349,6 +349,26 @@ pub(crate) fn topbar_card(
     });
 }
 
+/// Measure a compact inline KPI block width so Hero KPI rows can pick an adaptive single-row
+/// gap and NEVER wrap onto a second vertical line (zero layout shift across all widths/states).
+fn measure_compact_kpi_width(ui: &mut egui::Ui, label: &str, value: &str, p: Palette) -> f32 {
+    let lw = ui.fonts_mut(|f| {
+        f.layout_no_wrap(
+            label.to_string(),
+            egui::FontId::proportional(10.4),
+            p.text_muted,
+        )
+        .size()
+        .x
+    });
+    let vw = ui.fonts_mut(|f| {
+        f.layout_no_wrap(value.to_string(), egui::FontId::monospace(13.0), p.text)
+            .size()
+            .x
+    });
+    lw.max(vw).ceil()
+}
+
 /// Compact inline KPI block for the sleek Hero recommendation card.
 fn draw_compact_kpi(
     ui: &mut egui::Ui,
@@ -383,7 +403,96 @@ fn draw_compact_kpi(
     }
 }
 
+/// Paint a single-line pill badge capped to `max_w` (truncating text cleanly if narrow) so Hero
+/// title rows never wrap to 2 lines or overflow the card border.
+fn pill_badge_clamped(
+    ui: &mut egui::Ui,
+    text: &str,
+    fg: egui::Color32,
+    bg: egui::Color32,
+    max_w: f32,
+) {
+    if max_w < 24.0 || text.is_empty() {
+        return;
+    }
+    let font_id = egui::FontId::proportional(11.5);
+    let pad_x = 8.0_f32;
+    let pad_y = 3.0_f32;
+    let max_text_w = (max_w - pad_x * 2.0).max(8.0);
+    let galley = ui.fonts_mut(|f| {
+        let full = f.layout_no_wrap(text.to_string(), font_id.clone(), fg);
+        if full.size().x <= max_text_w {
+            return full;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let mut lo = 0usize;
+        let mut hi = chars.len();
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let cand: String = chars[..mid].iter().chain(std::iter::once(&'…')).collect();
+            if f.layout_no_wrap(cand, font_id.clone(), fg).size().x <= max_text_w {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let truncated: String = chars[..lo].iter().chain(std::iter::once(&'…')).collect();
+        f.layout_no_wrap(truncated, font_id, fg)
+    });
+    let desired = egui::vec2(
+        (galley.size().x + pad_x * 2.0).ceil().min(max_w),
+        (galley.size().y + pad_y * 2.0).ceil().max(20.0),
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(crate::theme::RADIUS_PILL),
+            bg,
+        );
+        let pos = egui::pos2(rect.min.x + pad_x, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(pos, galley, fg);
+    }
+    resp.on_hover_text(text);
+}
+
+/// Draw an exact-height, single-row KPI strip with adaptive spacing so it never wraps.
+fn draw_hero_kpi_row(
+    ui: &mut egui::Ui,
+    hw: f32,
+    row_h: f32,
+    preferred_gap: f32,
+    items: &[(&str, &str, egui::Color32)],
+    p: Palette,
+) {
+    let total_w: f32 = items
+        .iter()
+        .map(|(lbl, val, _)| measure_compact_kpi_width(ui, lbl, val, p))
+        .sum();
+    let gaps = items.len().saturating_sub(1) as f32;
+    let gap_x = if gaps > 0.0 {
+        ((hw - total_w) / gaps).clamp(4.0, preferred_gap)
+    } else {
+        0.0
+    };
+    ui.allocate_ui_with_layout(
+        egui::vec2(hw, row_h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_size(egui::vec2(hw, row_h));
+            ui.set_max_height(row_h);
+            ui.spacing_mut().item_spacing = egui::vec2(gap_x, 0.0);
+            for &(lbl, val, col) in items {
+                draw_compact_kpi(ui, lbl, val, col, p);
+            }
+        },
+    );
+}
+
 /// Full-width Card 1: Compact Decision Recommendations + Single-Row Strategy Bar + Hero #1 + #2/#3 rows.
+///
+/// Strictly height-invariant across Active Normal <-> Active GCD Transition (`is_settling`) <->
+/// Active Settled <-> Terminal so the Trend Chart below NEVER bounces vertically on skill presses.
 fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Vec<Message>) {
     let caps = &state.active_model.capabilities;
 
@@ -394,11 +503,14 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
             let inner_w = ui.available_width();
             ui.set_width(inner_w);
 
-            // Row 1: Header (compact 20px height)
+            // Row 1: Fixed-height Header (22px >= pill_badge height so toggling badges causes 0px shift)
+            const HEADER_ROW_H: f32 = 22.0;
             ui.allocate_ui_with_layout(
-                egui::vec2(inner_w, 20.0),
+                egui::vec2(inner_w, HEADER_ROW_H),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
+                    ui.set_min_size(egui::vec2(inner_w, HEADER_ROW_H));
+                    ui.set_max_height(HEADER_ROW_H);
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new("决策推荐")
@@ -408,8 +520,13 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                         )
                         .wrap_mode(egui::TextWrapMode::Extend),
                     );
-                    if state.live.is_crafting && !state.live.is_settling {
-                        if state.live.in_deterministic_kill_zone {
+                    if state.live.is_crafting {
+                        if state.live.is_settling {
+                            let badge = pill_badge(ui, "技能结算中", p.winrate, p.winrate_soft);
+                            if let Some(ref raw_detail) = state.live.settling_detail {
+                                badge.on_hover_text(raw_detail);
+                            }
+                        } else if state.live.in_deterministic_kill_zone {
                             pill_badge(ui, "确定性斩杀", p.progress, p.progress_soft);
                         }
                         if state.live.simulations > 0 || state.live.solve_elapsed_ms > 0.0 {
@@ -420,12 +537,17 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                         "{:.1}ms · {} 次模拟",
                                         state.live.solve_elapsed_ms, state.live.simulations
                                     );
+                                    let tel_color = if state.live.is_settling {
+                                        p.text_muted.gamma_multiply(0.55)
+                                    } else {
+                                        p.text_muted
+                                    };
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(telemetry)
                                                 .size(11.0)
                                                 .monospace()
-                                                .color(p.text_muted),
+                                                .color(tel_color),
                                         )
                                         .wrap_mode(egui::TextWrapMode::Extend),
                                     )
@@ -443,83 +565,103 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
 
             // Row 2: Flexible single-row Strategy Bar (custom semantic slider, ticks, detent & vector icons)
             if !state.active_model.loaded_in_memory {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new("未加载模型")
-                                .size(11.5)
-                                .color(p.text_muted),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Extend),
-                    );
-                });
+                ui.allocate_ui_with_layout(
+                    egui::vec2(inner_w, 24.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("未加载模型")
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    },
+                );
             } else if caps.supports_step_penalty_slider() {
                 render_strategy_bar(ui, state, inner_w, p, actions);
             }
             ui.add_space(1.0);
 
-            // Row 3: Sleek Hero #1 Decision Block + compact #2/#3 candidate rows (hidden during idle)
-            const MIN_HERO_INNER_H: f32 = 62.0;
+            // Row 3: Strictly height-invariant Hero #1 Decision Block + fixed-height #2/#3 rows.
+            // Every active state (Normal / GCD Settling / Solving / Identifying / Terminal) shares
+            // the EXACT same `HERO_INNER_H` so entering/exiting GCD produces 0.0px vertical shift.
             const HERO_MARGIN_X: i8 = 11;
             const HERO_MARGIN_Y: i8 = 7;
+            const HERO_TITLE_ROW_H: f32 = 26.0;
+            const HERO_DIVIDER_ROW_H: f32 = 8.0;
+            const HERO_KPI_ROW_H: f32 = 35.0;
+            const HERO_INNER_H: f32 = HERO_TITLE_ROW_H + HERO_DIVIDER_ROW_H + HERO_KPI_ROW_H;
             const ALT_ROW_H: f32 = 23.0;
             const ALT_ROW_GAP: f32 = 2.0;
             const ALT_BLOCK_H: f32 = ALT_ROW_H * 2.0 + ALT_ROW_GAP;
 
-            let hw = (inner_w - f32::from(HERO_MARGIN_X) * 2.0).max(160.0);
+            let hw = (inner_w - f32::from(HERO_MARGIN_X) * 2.0 - 2.0).max(160.0);
             let kpi_gap_x = if inner_w >= 620.0 { 18.0 } else { 12.0 };
 
             let show_active_alts = if state.live.is_crafting && !state.live.recipe_identified {
                 alt_frame(p)
                     .inner_margin(egui::Margin::symmetric(HERO_MARGIN_X, HERO_MARGIN_Y))
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.set_width(hw);
-                        ui.set_min_height(MIN_HERO_INNER_H);
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new("正在识别当前配方…")
-                                    .size(14.0)
-                                    .strong()
-                                    .color(p.accent_text),
-                            );
-                            ui.add_space(3.0);
-                            ui.label(
-                                egui::RichText::new(
-                                    "等待进展 / 品质 / 耐久读取稳定，参数确认后自动开始求解",
-                                )
-                                .size(11.5)
-                                .color(p.text_muted),
-                            );
-                        });
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(hw, HERO_INNER_H),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_size(egui::vec2(hw, HERO_INNER_H));
+                                ui.set_max_height(HERO_INNER_H);
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.add_space(13.0);
+                                ui.label(
+                                    egui::RichText::new("正在识别当前配方…")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(p.accent_text),
+                                );
+                                ui.add_space(5.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "等待进展 / 品质 / 耐久读取稳定，参数确认后自动开始求解",
+                                    )
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                                );
+                            },
+                        );
                     });
                 false
             } else if state.live.is_settling {
-                alt_frame(p)
+                egui::Frame::new()
+                    .fill(p.surface_alt)
+                    .stroke(egui::Stroke::new(1.0_f32, p.winrate.gamma_multiply(0.55)))
+                    .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_CONTROL))
                     .inner_margin(egui::Margin::symmetric(HERO_MARGIN_X, HERO_MARGIN_Y))
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.set_width(hw);
-                        ui.set_min_height(MIN_HERO_INNER_H);
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new("技能结算中，等待下一工次…")
-                                    .size(14.0)
-                                    .strong()
-                                    .color(p.winrate),
-                            );
-                            ui.add_space(3.0);
-                            let resp = ui.label(
-                                egui::RichText::new("已暂停高亮推荐，避免施法动画期误按")
-                                    .size(11.5)
-                                    .color(p.text_muted),
-                            );
-                            if let Some(ref raw_detail) = state.live.settling_detail {
-                                resp.on_hover_text(raw_detail);
-                            }
-                        });
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(hw, HERO_INNER_H),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_size(egui::vec2(hw, HERO_INNER_H));
+                                ui.set_max_height(HERO_INNER_H);
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.add_space(13.0);
+                                ui.label(
+                                    egui::RichText::new("技能结算中，等待下一工次…")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(p.winrate),
+                                );
+                                ui.add_space(5.0);
+                                let resp = ui.label(
+                                    egui::RichText::new("已暂停高亮推荐，避免施法动画期误按")
+                                        .size(11.5)
+                                        .color(p.text_muted),
+                                );
+                                if let Some(ref raw_detail) = state.live.settling_detail {
+                                    resp.on_hover_text(raw_detail);
+                                }
+                            },
+                        );
                     });
                 false
             } else if let Some(top1) = state.live.top1() {
@@ -538,115 +680,145 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                     .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_CONTROL))
                     .inner_margin(egui::Margin::symmetric(HERO_MARGIN_X, HERO_MARGIN_Y))
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.set_width(hw);
-                        ui.set_min_height(MIN_HERO_INNER_H);
+                        let draw_hero_body = |ui: &mut egui::Ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
 
-                        // Top-1 Skill Name + Keycap (or high-contrast Missing-from-Hotbar pill) + Reason Tag
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(7.0, 3.0);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&top1.name_cn)
-                                        .size(17.5)
-                                        .strong()
-                                        .color(p.text),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                            if let Some(ref kb) = top1.keybind {
-                                let kc = keycap_badge(ui, kb, p, true);
-                                if kb.starts_with('栏') {
-                                    kc.on_hover_text(format!("{kb}（未绑键盘快捷键，可点击施放）"));
-                                }
-                            } else if top1.missing_from_hotbar {
-                                missing_hotbar_badge(ui, p, true);
-                            }
-                            let (tag_fg, tag_bg) = if state.live.in_deterministic_kill_zone {
-                                (p.progress, p.progress_soft)
-                            } else {
-                                (p.accent_text, p.accent_soft)
-                            };
-                            pill_badge(ui, &top1.reason_tag, tag_fg, tag_bg);
-                        });
-
-                        if top1.missing_from_hotbar {
-                            ui.add_space(3.0);
-                            egui::Frame::new()
-                                .fill(p.warning_bg)
-                                .stroke(egui::Stroke::new(1.0_f32, p.warning_border))
-                                .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_PILL))
-                                .inner_margin(egui::Margin::symmetric(8, 2))
-                                .show(ui, |ui| {
-                                    ui.set_width((hw - 16.0).max(120.0));
+                            // Sub-row 1: Fixed-height single-line Skill Name + Keycap + Reason Tag
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(hw, HERO_TITLE_ROW_H),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_size(egui::vec2(hw, HERO_TITLE_ROW_H));
+                                    ui.set_max_height(HERO_TITLE_ROW_H);
+                                    ui.spacing_mut().item_spacing = egui::vec2(7.0, 0.0);
                                     ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(format!(
-                                                "⚠ 「{}」未在当前职业快捷栏找到，拖入快捷栏后会自动热更新键位",
-                                                top1.name_cn
-                                            ))
-                                            .size(10.8)
-                                            .strong()
-                                            .color(p.warning_text),
+                                            egui::RichText::new(&top1.name_cn)
+                                                .size(17.5)
+                                                .strong()
+                                                .color(p.text),
                                         )
-                                        .truncate(),
+                                        .wrap_mode(egui::TextWrapMode::Extend),
                                     );
-                                });
-                            ui.add_space(4.0);
-                        } else {
-                            ui.add_space(2.0);
-                            let sep = ui
-                                .allocate_exact_size(egui::vec2(hw, 1.0), egui::Sense::hover())
-                                .0;
-                            ui.painter().hline(
-                                sep.x_range(),
-                                sep.center().y,
-                                egui::Stroke::new(1.0_f32, p.border),
+                                    if let Some(ref kb) = top1.keybind {
+                                        let kc = keycap_badge(ui, kb, p, true);
+                                        if kb.starts_with('栏') {
+                                            kc.on_hover_text(format!(
+                                                "{kb}（未绑键盘快捷键，可点击施放）"
+                                            ));
+                                        }
+                                    } else if top1.missing_from_hotbar {
+                                        missing_hotbar_badge(ui, p, true);
+                                    }
+                                    let (tag_fg, tag_bg) = if state.live.in_deterministic_kill_zone {
+                                        (p.progress, p.progress_soft)
+                                    } else {
+                                        (p.accent_text, p.accent_soft)
+                                    };
+                                    let avail_tag_w = ui.available_width();
+                                    pill_badge_clamped(
+                                        ui,
+                                        &top1.reason_tag,
+                                        tag_fg,
+                                        tag_bg,
+                                        avail_tag_w,
+                                    );
+                                },
                             );
-                            ui.add_space(2.0);
-                        }
 
-                        // Borderless compact inline KPI metrics row
-                        let win_str = if state.live.in_deterministic_kill_zone {
-                            "100% 稳斩".to_string()
-                        } else {
-                            format!("{:.1}%", top1.win_prob * 100.0)
-                        };
-                        let win_col = if state.live.in_deterministic_kill_zone {
-                            p.progress
-                        } else {
-                            p.winrate
-                        };
-                        let qual_str = if state.live.quality.max > 0 {
-                            format!("{} / {}", top1.expected_quality, state.live.quality.max)
-                        } else {
-                            "纯完工".to_string()
-                        };
-                        let comp_str = format!("{:.1}%", top1.completion_prob * 100.0);
-                        let cost_str =
-                            format!("CP {:+} 耐 {:+}", top1.delta_cp, top1.delta_durability);
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(kpi_gap_x, 4.0);
-                            draw_compact_kpi(ui, "满品率", &win_str, win_col, p);
-                            draw_compact_kpi(ui, "预估品质", &qual_str, p.quality, p);
-                            draw_compact_kpi(ui, "完工率", &comp_str, p.progress, p);
-                            draw_compact_kpi(ui, "消耗", &cost_str, p.text, p);
-                            if caps.supports_expected_steps()
-                                && let Some(rem) = top1
-                                    .expected_remaining_steps
-                                    .or(state.live.expected_remaining_steps)
-                                    .filter(|s| s.is_finite() && *s >= 0.5)
-                            {
-                                draw_compact_kpi(
-                                    ui,
-                                    "预计剩余",
-                                    &format!("约 {:.0} 步", rem.round()),
-                                    p.accent_text,
-                                    p,
+                            // Sub-row 2: Divider (or missing-from-hotbar warning strip when unmapped)
+                            if top1.missing_from_hotbar {
+                                ui.add_space(3.0);
+                                egui::Frame::new()
+                                    .fill(p.warning_bg)
+                                    .stroke(egui::Stroke::new(1.0_f32, p.warning_border))
+                                    .corner_radius(egui::CornerRadius::same(
+                                        crate::theme::RADIUS_PILL,
+                                    ))
+                                    .inner_margin(egui::Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.set_width((hw - 18.0).max(120.0));
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!(
+                                                    "⚠ 「{}」未在当前职业快捷栏找到，拖入快捷栏后会自动热更新键位",
+                                                    top1.name_cn
+                                                ))
+                                                .size(10.8)
+                                                .strong()
+                                                .color(p.warning_text),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                ui.add_space(4.0);
+                            } else {
+                                let (sep, _) = ui.allocate_exact_size(
+                                    egui::vec2(hw, HERO_DIVIDER_ROW_H),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().hline(
+                                    sep.x_range(),
+                                    sep.center().y,
+                                    egui::Stroke::new(1.0_f32, p.border),
                                 );
                             }
-                        });
+
+                            // Sub-row 3: Fixed-height single-line compact inline KPI metrics row
+                            let win_str = if state.live.in_deterministic_kill_zone {
+                                "100% 稳斩".to_string()
+                            } else {
+                                format!("{:.1}%", top1.win_prob * 100.0)
+                            };
+                            let win_col = if state.live.in_deterministic_kill_zone {
+                                p.progress
+                            } else {
+                                p.winrate
+                            };
+                            let qual_str = if state.live.quality.max > 0 {
+                                format!("{} / {}", top1.expected_quality, state.live.quality.max)
+                            } else {
+                                "纯完工".to_string()
+                            };
+                            let comp_str = format!("{:.1}%", top1.completion_prob * 100.0);
+                            let cost_str =
+                                format!("CP {:+} 耐 {:+}", top1.delta_cp, top1.delta_durability);
+                            let rem_str = if caps.supports_expected_steps() {
+                                top1.expected_remaining_steps
+                                    .or(state.live.expected_remaining_steps)
+                                    .filter(|s| s.is_finite() && *s >= 0.5)
+                                    .map(|rem| format!("约 {:.0} 步", rem.round()))
+                            } else {
+                                None
+                            };
+
+                            let mut kpis: Vec<(&str, &str, egui::Color32)> = vec![
+                                ("满品率", &win_str, win_col),
+                                ("预估品质", &qual_str, p.quality),
+                                ("完工率", &comp_str, p.progress),
+                                ("消耗", &cost_str, p.text),
+                            ];
+                            if let Some(ref rem) = rem_str {
+                                kpis.push(("预计剩余", rem.as_str(), p.accent_text));
+                            }
+                            draw_hero_kpi_row(ui, hw, HERO_KPI_ROW_H, kpi_gap_x, &kpis, p);
+                        };
+
+                        if top1.missing_from_hotbar {
+                            ui.set_width(hw);
+                            ui.set_min_height(HERO_INNER_H);
+                            draw_hero_body(ui);
+                        } else {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(hw, HERO_INNER_H),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.set_min_size(egui::vec2(hw, HERO_INNER_H));
+                                    ui.set_max_height(HERO_INNER_H);
+                                    draw_hero_body(ui);
+                                },
+                            );
+                        }
                     });
                 true
             } else if let Some(term) = state.live.terminal_outcome {
@@ -703,63 +875,70 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                     .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_CONTROL))
                     .inner_margin(egui::Margin::symmetric(HERO_MARGIN_X, HERO_MARGIN_Y))
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.set_width(hw);
-                        ui.set_min_height(MIN_HERO_INNER_H);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(hw, HERO_INNER_H),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_min_size(egui::vec2(hw, HERO_INNER_H));
+                                ui.set_max_height(HERO_INNER_H);
+                                ui.spacing_mut().item_spacing.y = 0.0;
 
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(7.0, 0.0);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(title_text)
-                                        .size(17.5)
-                                        .strong()
-                                        .color(title_col),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                            pill_badge(ui, badge_text, badge_fg, badge_bg);
-                        });
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(hw, HERO_TITLE_ROW_H),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_min_size(egui::vec2(hw, HERO_TITLE_ROW_H));
+                                        ui.set_max_height(HERO_TITLE_ROW_H);
+                                        ui.spacing_mut().item_spacing = egui::vec2(7.0, 0.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(title_text)
+                                                    .size(17.5)
+                                                    .strong()
+                                                    .color(title_col),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                        );
+                                        pill_badge(ui, badge_text, badge_fg, badge_bg);
+                                    },
+                                );
 
-                        ui.add_space(5.0);
-                        let sep = ui
-                            .allocate_exact_size(egui::vec2(hw, 1.0), egui::Sense::hover())
-                            .0;
-                        ui.painter().hline(
-                            sep.x_range(),
-                            sep.center().y,
-                            egui::Stroke::new(1.0_f32, p.border),
+                                let (sep, _) = ui.allocate_exact_size(
+                                    egui::vec2(hw, HERO_DIVIDER_ROW_H),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().hline(
+                                    sep.x_range(),
+                                    sep.center().y,
+                                    egui::Stroke::new(1.0_f32, p.border),
+                                );
+
+                                let win_str =
+                                    format!("{:.1}%", (term.win_prob * 100.0).clamp(0.0, 100.0));
+                                let prog_str = format!(
+                                    "{} / {}",
+                                    state.live.progress.current, state.live.progress.max
+                                );
+                                let qual_str = if state.live.quality.max > 0 {
+                                    format!(
+                                        "{} / {}",
+                                        state.live.quality.current, state.live.quality.max
+                                    )
+                                } else {
+                                    "纯完工".to_string()
+                                };
+                                let step_str = format!("#{}", state.live.step);
+                                let prog_col = if term.completed { p.progress } else { p.danger };
+
+                                let kpis = [
+                                    ("终局胜率", win_str.as_str(), title_col),
+                                    ("最终品质", qual_str.as_str(), p.quality),
+                                    ("最终进展", prog_str.as_str(), prog_col),
+                                    ("总工次", step_str.as_str(), p.text),
+                                ];
+                                draw_hero_kpi_row(ui, hw, HERO_KPI_ROW_H, kpi_gap_x, &kpis, p);
+                            },
                         );
-                        ui.add_space(5.0);
-
-                        let win_str = format!("{:.1}%", (term.win_prob * 100.0).clamp(0.0, 100.0));
-                        let prog_str = format!(
-                            "{} / {}",
-                            state.live.progress.current, state.live.progress.max
-                        );
-                        let qual_str = if state.live.quality.max > 0 {
-                            format!(
-                                "{} / {}",
-                                state.live.quality.current, state.live.quality.max
-                            )
-                        } else {
-                            "纯完工".to_string()
-                        };
-                        let step_str = format!("#{}", state.live.step);
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(kpi_gap_x, 4.0);
-                            draw_compact_kpi(ui, "终局胜率", &win_str, title_col, p);
-                            draw_compact_kpi(ui, "最终品质", &qual_str, p.quality, p);
-                            draw_compact_kpi(
-                                ui,
-                                "最终进展",
-                                &prog_str,
-                                if term.completed { p.progress } else { p.danger },
-                                p,
-                            );
-                            draw_compact_kpi(ui, "总工次", &step_str, p.text, p);
-                        });
                     });
                 false
             } else {
@@ -767,39 +946,44 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                 alt_frame(p)
                     .inner_margin(egui::Margin::symmetric(HERO_MARGIN_X, HERO_MARGIN_Y))
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.set_width(hw);
-                        ui.set_min_height(MIN_HERO_INNER_H);
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(6.0);
-                            let headline = if state.live.window_connected {
-                                "等待进入制作界面…"
-                            } else if state.live.monitoring {
-                                "等待 FF14 游戏窗口…"
-                            } else {
-                                "监控已暂停"
-                            };
-                            ui.label(
-                                egui::RichText::new(headline)
-                                    .size(14.0)
-                                    .strong()
-                                    .color(p.text_secondary),
-                            );
-                            ui.add_space(3.0);
-                            ui.label(
-                                egui::RichText::new(&state.live.window_status_text)
-                                    .size(11.5)
-                                    .color(p.text_muted),
-                            );
-                            if state.live.window_connected {
-                                ui.add_space(2.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(hw, HERO_INNER_H),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_size(egui::vec2(hw, HERO_INNER_H));
+                                ui.set_max_height(HERO_INNER_H);
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let top_pad = if state.live.window_connected { 6.0 } else { 13.0 };
+                                ui.add_space(top_pad);
+                                let headline = if state.live.window_connected {
+                                    "等待进入制作界面…"
+                                } else if state.live.monitoring {
+                                    "等待 FF14 游戏窗口…"
+                                } else {
+                                    "监控已暂停"
+                                };
                                 ui.label(
-                                    egui::RichText::new("打开制作窗口即自动开始推荐")
-                                        .size(11.0)
+                                    egui::RichText::new(headline)
+                                        .size(14.0)
+                                        .strong()
+                                        .color(p.text_secondary),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(&state.live.window_status_text)
+                                        .size(11.5)
                                         .color(p.text_muted),
                                 );
-                            }
-                        });
+                                if state.live.window_connected {
+                                    ui.add_space(3.0);
+                                    ui.label(
+                                        egui::RichText::new("打开制作窗口即自动开始推荐")
+                                            .size(11.0)
+                                            .color(p.text_muted),
+                                    );
+                                }
+                            },
+                        );
                     });
                 false
             };
@@ -810,6 +994,8 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                     egui::vec2(inner_w, ALT_BLOCK_H),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
+                        ui.set_min_size(egui::vec2(inner_w, ALT_BLOCK_H));
+                        ui.set_max_height(ALT_BLOCK_H);
                         ui.spacing_mut().item_spacing.y = ALT_ROW_GAP;
                         for idx in 0..2 {
                             if show_active_alts
@@ -921,7 +1107,7 @@ pub(crate) fn render_strategy_bar(
     let seg_left_w = (measure_prop("自动", 12.0) + 20.0).max(42.0);
     let seg_right_w = (measure_prop("手动", 12.0) + 20.0).max(42.0);
     let seg_total_w = 4.0 + seg_left_w + 2.0 + seg_right_w;
-    let stance_w = measure_prop(&stance, 11.5) + 16.0;
+    let stance_w = measure_prop(&stance, 11.5).max(measure_prop("自动·均衡", 11.5)) + 16.0;
     let group1_w = lbl_strategy_w + item_gap + seg_total_w + item_gap + stance_w;
 
     let lbl_safe_w = measure_prop("求稳", 11.0);
@@ -1114,6 +1300,8 @@ fn draw_alt_row(
         egui::vec2(row_w, row_h),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
+            ui.set_min_size(egui::vec2(row_w, row_h));
+            ui.set_max_height(row_h);
             let row_max_x = ui.max_rect().max.x;
             let metric_guard_x = row_max_x - metric_w - 10.0;
             ui.spacing_mut().item_spacing.x = 7.0;
@@ -1181,6 +1369,8 @@ fn draw_empty_alt_row(ui: &mut egui::Ui, row_w: f32, row_h: f32, rank: usize, p:
         egui::vec2(row_w, row_h),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
+            ui.set_min_size(egui::vec2(row_w, row_h));
+            ui.set_max_height(row_h);
             ui.spacing_mut().item_spacing.x = 7.0;
             ui.add(
                 egui::Label::new(

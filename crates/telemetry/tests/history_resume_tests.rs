@@ -209,6 +209,44 @@ fn visible_history_hides_and_prunes_aborted_and_derives_honest_completeness_meta
         Some("部分记录：从工次 #5 接入")
     );
 
+    // Normal FFXIV completed craft: contiguous step 1..=N with closed-window inferred terminal
+    // (`terminal_inferred = true`) must NEVER be falsely tagged "不完整".
+    let mut normal_closed_steps = vec![
+        make_step(1, 0, 0, 60),
+        make_step(2, 4200, 10000, 50),
+        make_step(3, 8400, 26000, 40),
+    ];
+    let mut normal_closed_term = make_step(4, 11250, 31520, 30);
+    normal_closed_term.is_terminal = true;
+    normal_closed_term.terminal_inferred = true;
+    normal_closed_steps.push(normal_closed_term);
+    let normal_closed_comp = TraceCompleteness::from_steps(&normal_closed_steps);
+    assert!(normal_closed_comp.terminal_inferred);
+    assert!(!normal_closed_comp.started_mid_craft);
+    assert!(!normal_closed_comp.has_step_gaps);
+    assert!(normal_closed_comp.is_complete());
+    assert_eq!(normal_closed_comp.compact_badge_cn(), None);
+    assert_eq!(normal_closed_comp.detail_summary_cn(), None);
+
+    // Mid-craft join without any step gaps + normal closed-window inferred terminal stays "中途"
+    // (must NOT be escalated to "不完整").
+    let mut mid_closed_term = make_step(87, 5622, 13919, 15);
+    mid_closed_term.seq = 2;
+    mid_closed_term.is_terminal = true;
+    mid_closed_term.terminal_inferred = true;
+    let mut mid_closed_s1 = make_step(86, 5175, 13919, 35);
+    mid_closed_s1.seq = 1;
+    let mid_closed_comp = TraceCompleteness::from_steps(&[mid_closed_s1, mid_closed_term]);
+    assert!(!mid_closed_comp.is_complete());
+    assert!(mid_closed_comp.started_mid_craft);
+    assert!(!mid_closed_comp.has_step_gaps);
+    assert!(mid_closed_comp.terminal_inferred);
+    assert_eq!(mid_closed_comp.compact_badge_cn(), Some("中途"));
+    assert_eq!(
+        mid_closed_comp.detail_summary_cn().as_deref(),
+        Some("部分记录：从工次 #86 接入 · 终局由关窗推断")
+    );
+
     // Expired aborted row is pruned by retention without affecting completed rows
     let stats = db.apply_retention(&unlimited, t0).expect("prune aborted");
     assert_eq!(stats.deleted_expired_aborted, 1);

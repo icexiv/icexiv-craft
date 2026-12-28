@@ -2,6 +2,8 @@ pub mod live;
 pub mod notifications;
 pub mod settings;
 
+use std::sync::OnceLock;
+
 use craft_sim::DoHJob;
 use eframe::egui;
 use telemetry::{HistoryOutcome, HistorySessionSummary};
@@ -360,16 +362,43 @@ fn render_status_bar(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &
     });
 }
 
+/// Decode and Lanczos-supersample the embedded application logo once per process,
+/// then lazily upload a single `egui::TextureHandle` per `egui::Context` (zero per-frame decoding).
+fn sidebar_app_logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    static DECODED_LOGO: OnceLock<egui::ColorImage> = OnceLock::new();
+    let tex_id = egui::Id::new("icexiv_sidebar_app_logo_tex");
+    if let Some(handle) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(tex_id)) {
+        return handle;
+    }
+    let img = DECODED_LOGO.get_or_init(|| {
+        let rgba =
+            image::load_from_memory_with_format(crate::APP_ICON_PNG, image::ImageFormat::Png)
+                .expect("embedded icexiv-craft-helper app icon must be a valid PNG")
+                .into_rgba8();
+        // 48x48 Lanczos3 pre-downscale keeps 18x18 logical rendering razor-sharp across 1x–2x DPI
+        // and software bilinear rasterization without high-frequency shimmering.
+        let resized = image::imageops::resize(&rgba, 48, 48, image::imageops::FilterType::Lanczos3);
+        egui::ColorImage::from_rgba_unmultiplied([48, 48], resized.as_raw())
+    });
+    let handle = ctx.load_texture(
+        "icexiv_sidebar_app_logo",
+        img.clone(),
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| d.insert_temp(tex_id, handle.clone()));
+    handle
+}
+
 fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut Vec<Message>) {
     let nav_w = ui.available_width();
 
-    // Clean restrained single-line brand header (version moved to bottom-right status bar)
-    // with pixel-exact shared vertical centerline across title and both 26x26 vector icon buttons.
+    // Clean restrained single-line brand header (app logo + title + theme/settings buttons)
+    // with pixel-exact shared vertical centerline and strict fit inside SIDEBAR_MIN_WIDTH (204px).
     let (header_rect, _) = ui.allocate_exact_size(egui::vec2(nav_w, 30.0), egui::Sense::hover());
     let center_y = header_rect.center().y.round();
 
-    let btn_sz = 26.0_f32;
-    let btn_gap = 4.0_f32;
+    let btn_sz = 24.0_f32;
+    let btn_gap = 3.0_f32;
     let gear_rect = egui::Rect::from_center_size(
         egui::pos2(header_rect.max.x - btn_sz * 0.5, center_y),
         egui::vec2(btn_sz, btn_sz),
@@ -380,12 +409,27 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
     );
 
     if ui.is_rect_visible(header_rect) {
-        let text_x = header_rect.min.x + 2.0;
-        let max_title_w = (theme_rect.min.x - text_x - 4.0).max(20.0);
+        let logo_sz = 18.0_f32;
+        let logo_gap = 5.5_f32;
+        let logo_rect = egui::Rect::from_min_size(
+            egui::pos2(header_rect.min.x + 1.0, (center_y - logo_sz * 0.5).round()),
+            egui::vec2(logo_sz, logo_sz),
+        );
+        let logo_tex = sidebar_app_logo_texture(ui.ctx());
+        ui.painter().image(
+            logo_tex.id(),
+            logo_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+
+        let text_x = logo_rect.max.x + logo_gap;
+        let max_title_w = (theme_rect.min.x - text_x - 3.0).max(20.0);
+        let title_font_sz = if nav_w <= 194.0 { 12.0 } else { 12.5 };
         let title_galley = layout_truncated_single_line(
             ui,
             "icexiv-craft-helper",
-            egui::FontId::proportional(13.0),
+            egui::FontId::proportional(title_font_sz),
             p.text,
             max_title_w,
         );

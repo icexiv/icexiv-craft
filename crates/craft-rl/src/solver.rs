@@ -1411,7 +1411,8 @@ pub fn detect_deterministic_kill_zone(
 
 /// 带可选剩余步数上限的确定性斩杀检测器：
 /// 1. 若品质已达目标（`state.quality >= spec.max_quality`），直接调用 `ProgressFinishOracle::find_min_step_finish_sequence` 零延迟返回最短确定性收尾；
-/// 2. 否则在 `min(12, horizon)` 深度内束搜索，并对常规 4 球配方施加最坏 `Excellent -> Poor` 安全校验。
+/// 2. 若首步可合法施放「工匠的神速技巧」（`TrainedEye`）且剩余资源可由纯进展 Oracle 确定性完工，记录该天然 Poor-safe 快速方案，并仅在严格更短深度内搜索更优解；
+/// 3. 否则在 `min(12, horizon)` 深度内束搜索，并对常规 4 球配方施加最坏 `Excellent -> Poor` 安全校验。
 pub fn detect_deterministic_kill_zone_with_horizon(
     state: &ExpertState,
     spec: &ExpertRecipeSpec,
@@ -1439,15 +1440,47 @@ pub fn detect_deterministic_kill_zone_with_horizon(
         return None;
     }
 
+    // 1.5 首步「工匠的神速技巧」确定性满品 + 纯进展最短收尾快速通道：
+    // TrainedEye 100% 成功一步满品，后续纯进展收尾天然免疫 Good/Excellent/Poor 球色波动；
+    // 若存在严格更短步数（如极低级配方 1 步 DelicateSynthesis 直接满品完工），下方束搜索仅需搜索 < te_steps 的深度。
+    let trained_eye_hit: Option<(ExpertAction, usize)> = if horizon >= 2
+        && ExpertSim::is_legal(state, spec, ExpertAction::TrainedEye)
+    {
+        ExpertSim::apply_step(
+            state,
+            spec,
+            ExpertAction::TrainedEye,
+            true,
+            CraftCondition::Normal,
+        )
+        .filter(|out| !out.next_state.is_broken(spec) && out.next_state.quality >= spec.max_quality)
+        .and_then(|out| {
+            with_tls_finish_oracle(|o| {
+                o.find_min_step_finish_sequence(&out.next_state, spec, horizon.saturating_sub(1))
+            })
+        })
+        .map(|seq| {
+            let fin_adv = seq.iter().filter(|a| a.advances_step()).count().max(1);
+            (ExpertAction::TrainedEye, 1 + fin_adv)
+        })
+    } else {
+        None
+    };
+
     // 限制步数与节点数，保证耗时 < 3ms
     const MAX_DEPTH: usize = 12;
     const BEAM_WIDTH: usize = 40;
-    let depth_limit = MAX_DEPTH.min(usize::from(horizon));
+    let depth_limit = MAX_DEPTH
+        .min(usize::from(horizon))
+        .min(trained_eye_hit.map_or(usize::MAX, |(_, s)| s.saturating_sub(1)));
+    if depth_limit == 0 {
+        return trained_eye_hit;
+    }
 
     // 若当前品质差距远超剩余 CP/耐久可产生的上限，快速剪枝退出
     let qual_rem = spec.max_quality.saturating_sub(state.quality);
     if qual_rem > 0 && estimate_max_reachable_quality(state, spec) < spec.max_quality {
-        return None;
+        return trained_eye_hit;
     }
 
     // 仅使用 100% 成功率的收尾相关动作
@@ -1602,7 +1635,7 @@ pub fn detect_deterministic_kill_zone_with_horizon(
         frontier = next_layer;
     }
 
-    None
+    trained_eye_hit
 }
 
 /// 快速上界估计：当前状态在剩余 CP 与耐久下最多还可获得多少品质（用于斩杀线剪枝）

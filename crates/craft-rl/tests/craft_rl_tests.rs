@@ -13,8 +13,8 @@ use craft_rl::{
     model_version_from_release_tag, release_tag_from_model_version, validate_model_release_tag,
 };
 use craft_sim::{
-    CraftCondition, CrafterProfile, ExpertAction, ExpertSim, ExpertState,
-    damaged_waterway_component_preset, handle_material_preset,
+    ConditionWeights, CraftCondition, CrafterProfile, ExpertAction, ExpertRecipeSpec, ExpertSim,
+    ExpertState, UtilityWeights, damaged_waterway_component_preset, handle_material_preset,
 };
 
 fn make_zero_icxv_evaluator(hidden: usize, num_blocks: usize) -> Arc<MlpPolicyValueEvaluator> {
@@ -589,4 +589,310 @@ fn final_appraisal_active_prevents_false_one_step_finish_and_premature_completio
     .expect("BasicSynthesis legal");
     assert_eq!(step_out.next_state.progress, 999);
     assert!(!step_out.next_state.is_completed(&spec));
+}
+
+fn make_lv100_on_lv80_non_expert_spec(
+    cp: u16,
+    max_progress: u32,
+    max_quality: u32,
+    max_durability: u16,
+    base_progress: u32,
+    base_quality: u32,
+) -> ExpertRecipeSpec {
+    let prof = CrafterProfile {
+        level: 100,
+        craftsmanship: 5600,
+        control: 5500,
+        cp,
+        manipulation: true,
+        heart_and_soul: false,
+        quick_innovation: false,
+        food: None,
+        potion: None,
+        splendorous_good_bonus: false,
+    };
+    let mut spec = handle_material_preset(&prof);
+    spec.is_expert = false;
+    spec.job_level = 100;
+    spec.recipe_job_level = 80;
+    spec.max_progress = max_progress;
+    spec.max_quality = max_quality;
+    spec.target_quality = Some(max_quality);
+    spec.quality_tiers = [max_quality, max_quality, max_quality];
+    spec.utility_weights = UtilityWeights::hq_with_full_bonus(0.25);
+    spec.max_durability = max_durability;
+    spec.max_cp = cp;
+    spec.base_progress = base_progress;
+    spec.base_quality = base_quality;
+    spec.conditions = ConditionWeights::standard_recipe();
+    spec.material_miracle_charges = 0;
+    spec
+}
+
+#[test]
+fn trained_eye_kill_zone_selected_at_step_one_for_lv100_on_lv80_recipe() {
+    let net = make_zero_icxv_evaluator(16, 1);
+
+    // Case A: 2-step optimal (TrainedEye + Groundwork: 600 * 360% = 2160 >= 2000; DelicateSynthesis gives 900 prog / 500 qual)
+    let spec_2step = make_lv100_on_lv80_non_expert_spec(650, 2000, 7000, 80, 600, 500);
+    let init_2step = ExpertState::initial(&spec_2step);
+    assert!(ExpertSim::is_legal(
+        &init_2step,
+        &spec_2step,
+        ExpertAction::TrainedEye
+    ));
+    assert_eq!(
+        detect_deterministic_kill_zone(&init_2step, &spec_2step),
+        Some((ExpertAction::TrainedEye, 2))
+    );
+
+    let cfg = ExpertSolverConfig {
+        budget_ms: 40,
+        num_threads: 1,
+        top_k: 5,
+        seed: 101,
+        ..Default::default()
+    };
+    let sh_det = ExpertOnlineSolver::rl_sh_det(net.clone(), cfg.clone());
+    let puct = ExpertOnlineSolver::rl_puct(net.clone(), cfg.clone());
+    let heur = ExpertOnlineSolver::heuristic(cfg.clone());
+
+    for solver in [&sh_det, &puct, &heur] {
+        let out = solver.solve(&init_2step, &spec_2step);
+        assert!(out.in_deterministic_kill_zone);
+        assert_eq!(out.recommendations[0].action, ExpertAction::TrainedEye);
+        assert_eq!(out.recommendations[0].strategy_tag, "斩杀收尾");
+        assert_eq!(out.recommendations[0].expected_remaining_steps, Some(2.0));
+        if out.engine_used != ExpertSolverEngine::HeuristicMcts {
+            assert_eq!(out.expected_remaining_steps, Some(2.0));
+        }
+    }
+
+    // Case B: 3-step optimal (TrainedEye + Groundwork + Groundwork: 2 * 2160 = 4320 >= 3500)
+    let spec_3step = make_lv100_on_lv80_non_expert_spec(650, 3500, 7000, 80, 600, 500);
+    let init_3step = ExpertState::initial(&spec_3step);
+    assert_eq!(
+        detect_deterministic_kill_zone(&init_3step, &spec_3step),
+        Some((ExpertAction::TrainedEye, 3))
+    );
+    for solver in [&sh_det, &puct, &heur] {
+        let out = solver.solve(&init_3step, &spec_3step);
+        assert!(out.in_deterministic_kill_zone);
+        assert_eq!(out.recommendations[0].action, ExpertAction::TrainedEye);
+        assert_eq!(out.recommendations[0].expected_remaining_steps, Some(3.0));
+    }
+
+    // Case C: MultiTier collectible target quality still hits TrainedEye fast path
+    let mut spec_collectible = make_lv100_on_lv80_non_expert_spec(650, 2000, 7000, 80, 600, 500);
+    spec_collectible.quality_tiers = [3500, 5000, 7000];
+    spec_collectible.utility_weights = UtilityWeights::multi_tier(0.25, 0.30, 0.45);
+    let init_collectible = ExpertState::initial(&spec_collectible);
+    for solver in [&sh_det, &puct] {
+        let out = solver.solve(&init_collectible, &spec_collectible);
+        assert!(out.in_deterministic_kill_zone);
+        assert_eq!(out.recommendations[0].action, ExpertAction::TrainedEye);
+        assert_eq!(out.expected_remaining_steps, Some(2.0));
+    }
+}
+
+#[test]
+fn trained_eye_kill_zone_prefers_strictly_shorter_one_step_delicate_synthesis() {
+    // Low-level recipe where TrainedEye is legal (2 steps) but 1-step DelicateSynthesis
+    // immediately satisfies both progress (500 * 150% = 750 >= 300) and quality (500 * 100% = 500 >= 400).
+    let mut spec = make_lv100_on_lv80_non_expert_spec(600, 300, 400, 40, 500, 500);
+    spec.recipe_job_level = 10;
+    let init = ExpertState::initial(&spec);
+
+    assert!(ExpertSim::is_legal(&init, &spec, ExpertAction::TrainedEye));
+    assert_eq!(
+        detect_deterministic_kill_zone(&init, &spec),
+        Some((ExpertAction::DelicateSynthesis, 1))
+    );
+
+    let net = make_zero_icxv_evaluator(16, 1);
+    let cfg = ExpertSolverConfig {
+        budget_ms: 40,
+        num_threads: 1,
+        top_k: 5,
+        seed: 202,
+        ..Default::default()
+    };
+    let sh_det = ExpertOnlineSolver::rl_sh_det(net.clone(), cfg.clone());
+    let puct = ExpertOnlineSolver::rl_puct(net, cfg.clone());
+    let heur = ExpertOnlineSolver::heuristic(cfg);
+
+    for solver in [&sh_det, &puct, &heur] {
+        let out = solver.solve(&init, &spec);
+        assert!(out.in_deterministic_kill_zone);
+        assert_eq!(
+            out.recommendations[0].action,
+            ExpertAction::DelicateSynthesis
+        );
+        assert_eq!(out.recommendations[0].expected_remaining_steps, Some(1.0));
+    }
+}
+
+#[test]
+fn trained_eye_kill_zone_falls_back_safely_when_remaining_cp_cannot_finish() {
+    // CP = 255 allows TrainedEye (250 CP), leaving only 5 CP and 30 durability.
+    // With 5 CP + TrainedPerfection + 30 dur, max deterministic progress is 4 * BasicSynthesis (4 * 600 = 2400 < 2600),
+    // so post-TrainedEye cannot deterministically finish!
+    let spec_fallback_kz = make_lv100_on_lv80_non_expert_spec(255, 2600, 2000, 30, 500, 800);
+    let init_kz = ExpertState::initial(&spec_fallback_kz);
+    assert!(ExpertSim::is_legal(
+        &init_kz,
+        &spec_fallback_kz,
+        ExpertAction::TrainedEye
+    ));
+
+    let after_te = ExpertSim::apply_step(
+        &init_kz,
+        &spec_fallback_kz,
+        ExpertAction::TrainedEye,
+        true,
+        CraftCondition::Normal,
+    )
+    .expect("TrainedEye is legal")
+    .next_state;
+    assert_eq!(after_te.cp, 5);
+    assert!(
+        detect_deterministic_kill_zone(&after_te, &spec_fallback_kz).is_none(),
+        "post-TrainedEye state with only 5 CP must not have a deterministic finish"
+    );
+
+    // Without TrainedEye, beam search still finds a safe deterministic kill zone (e.g. Innovation + PrepTouch + TP + Veneration + Groundwork)
+    let (kz_act, _kz_steps) = detect_deterministic_kill_zone(&init_kz, &spec_fallback_kz)
+        .expect("must fall back to beam search kill zone when TrainedEye leaves insufficient CP");
+    assert_ne!(kz_act, ExpertAction::TrainedEye);
+
+    let net = make_zero_icxv_evaluator(16, 1);
+    let cfg = ExpertSolverConfig {
+        budget_ms: 40,
+        num_threads: 1,
+        top_k: 5,
+        seed: 303,
+        ..Default::default()
+    };
+    let sh_det = ExpertOnlineSolver::rl_sh_det(net.clone(), cfg.clone());
+    let puct = ExpertOnlineSolver::rl_puct(net.clone(), cfg.clone());
+    let heur = ExpertOnlineSolver::heuristic(cfg.clone());
+
+    for solver in [&sh_det, &puct, &heur] {
+        let out = solver.solve(&init_kz, &spec_fallback_kz);
+        assert!(out.in_deterministic_kill_zone);
+        assert_ne!(out.recommendations[0].action, ExpertAction::TrainedEye);
+        let step_out = ExpertSim::apply_step(
+            &init_kz,
+            &spec_fallback_kz,
+            out.recommendations[0].action,
+            true,
+            CraftCondition::Normal,
+        )
+        .expect("recommended action must be legal");
+        assert!(!step_out.next_state.is_broken(&spec_fallback_kz));
+    }
+
+    // Harder quality target where neither TrainedEye nor beam search can deterministically kill:
+    // kill-zone must cleanly return None and solvers still produce a legal non-breaking action.
+    let spec_no_kz = make_lv100_on_lv80_non_expert_spec(255, 2600, 12000, 30, 500, 500);
+    let init_no_kz = ExpertState::initial(&spec_no_kz);
+    assert!(ExpertSim::is_legal(
+        &init_no_kz,
+        &spec_no_kz,
+        ExpertAction::TrainedEye
+    ));
+    assert!(detect_deterministic_kill_zone(&init_no_kz, &spec_no_kz).is_none());
+
+    for solver in [&sh_det, &puct, &heur] {
+        let out = solver.solve(&init_no_kz, &spec_no_kz);
+        assert!(!out.in_deterministic_kill_zone);
+        assert!(!out.recommendations.is_empty());
+        let first = out.recommendations[0].action;
+        assert!(ExpertSim::is_legal(&init_no_kz, &spec_no_kz, first));
+        let step_out = ExpertSim::apply_step(
+            &init_no_kz,
+            &spec_no_kz,
+            first,
+            true,
+            CraftCondition::Normal,
+        )
+        .expect("recommended action must be legal");
+        assert!(!step_out.next_state.is_broken(&spec_no_kz));
+    }
+}
+
+#[test]
+fn trained_eye_kill_zone_respects_ineligibility_boundaries() {
+    let base_spec = make_lv100_on_lv80_non_expert_spec(650, 2000, 7000, 80, 600, 500);
+    let base_init = ExpertState::initial(&base_spec);
+    assert_eq!(
+        detect_deterministic_kill_zone(&base_init, &base_spec),
+        Some((ExpertAction::TrainedEye, 2))
+    );
+
+    // 1. Expert recipe
+    let mut expert_spec = base_spec.clone();
+    expert_spec.is_expert = true;
+    let expert_init = ExpertState::initial(&expert_spec);
+
+    // 2. job_level < recipe_job_level + 10 (100 < 91 + 10)
+    let mut level_gap_spec = base_spec.clone();
+    level_gap_spec.recipe_job_level = 91;
+    let level_gap_init = ExpertState::initial(&level_gap_spec);
+
+    // 3. Unknown recipe_job_level == 0
+    let mut unknown_lv_spec = base_spec.clone();
+    unknown_lv_spec.recipe_job_level = 0;
+    let unknown_lv_init = ExpertState::initial(&unknown_lv_spec);
+
+    // 4. step > 1
+    let mut step2_state = base_init;
+    step2_state.step = 2;
+
+    let net = make_zero_icxv_evaluator(16, 1);
+    let cfg = ExpertSolverConfig {
+        budget_ms: 40,
+        num_threads: 1,
+        top_k: 5,
+        seed: 404,
+        ..Default::default()
+    };
+    let sh_det = ExpertOnlineSolver::rl_sh_det(net.clone(), cfg.clone());
+    let puct = ExpertOnlineSolver::rl_puct(net, cfg.clone());
+    let heur = ExpertOnlineSolver::heuristic(cfg);
+
+    let cases: [(&str, ExpertState, ExpertRecipeSpec); 4] = [
+        ("is_expert=true", expert_init, expert_spec),
+        (
+            "job_level < recipe_job_level + 10",
+            level_gap_init,
+            level_gap_spec,
+        ),
+        ("recipe_job_level == 0", unknown_lv_init, unknown_lv_spec),
+        ("step > 1", step2_state, base_spec),
+    ];
+
+    for (label, st, spec) in &cases {
+        assert!(
+            !ExpertSim::is_legal(st, spec, ExpertAction::TrainedEye),
+            "{label}: TrainedEye must be illegal"
+        );
+        if let Some((act, _)) = detect_deterministic_kill_zone(st, spec) {
+            assert_ne!(
+                act,
+                ExpertAction::TrainedEye,
+                "{label}: kill zone must never pick TrainedEye"
+            );
+        }
+        for solver in [&sh_det, &puct, &heur] {
+            let out = solver.solve(st, spec);
+            assert!(
+                out.recommendations
+                    .iter()
+                    .all(|r| r.action != ExpertAction::TrainedEye),
+                "{label}: solver {:?} must never recommend TrainedEye",
+                out.engine_used
+            );
+        }
+    }
 }

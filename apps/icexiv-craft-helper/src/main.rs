@@ -7122,8 +7122,22 @@ mod tests {
             "status bar must remain pinned at bottom after replay scroll: y={bar_y_after}"
         );
 
-        // 2. Live page in a short narrow viewport (960x480) scrolling downward
+        // 2a. Live page in a short narrow viewport (960x480) with synthetic populated FF14 config
+        //     (deterministic regardless of whether the host machine has FF14 installed)
         let mut live_short = AppState::audit_live_state(false, false);
+        live_short.dat_snapshot = Some(ffprofile::FfxivProfileSnapshot {
+            config_dir: PathBuf::from("mock"),
+            character_dir: PathBuf::from("mock/SYNTH"),
+            character_id: "SYNTH".to_string(),
+            cfg: Default::default(),
+            addon: Default::default(),
+            hotbar: Default::default(),
+            common: Default::default(),
+            keybind: Default::default(),
+            file_timestamps: Default::default(),
+            loaded_at: std::time::SystemTime::now(),
+        });
+        live_short.dat_load_error = None;
         let (before_live, after_live) = render_audit::render_state_before_and_after_scroll(
             &mut live_short,
             960,
@@ -7144,6 +7158,32 @@ mod tests {
         assert!(
             (live_top_after - live_top_before).abs() <= 0.5 && live_top_after < 60.0,
             "live sticky topbar must stay fixed when scrolling short viewport: before={live_top_before}, after={live_top_after}"
+        );
+
+        // 2b. Live page simulating CI host with NO FF14 config dir (no-DAT banner visible above Decision card)
+        let mut live_no_dat = AppState::audit_live_state(false, false);
+        live_no_dat.dat_snapshot = None;
+        live_no_dat.dat_load_error = None;
+        let (before_no_dat, after_no_dat) = render_audit::render_state_before_and_after_scroll(
+            &mut live_no_dat,
+            960,
+            480,
+            eframe::egui::pos2(600.0, 280.0),
+            -90.0,
+        );
+        let b_nd_texts = render_audit::collect_text_shapes(&before_no_dat);
+        let a_nd_texts = render_audit::collect_text_shapes(&after_no_dat);
+        let nd_top_before = find_y(&b_nd_texts, "暂停监控");
+        let nd_top_after = find_y(&a_nd_texts, "暂停监控");
+        let nd_hero_before = find_y(&b_nd_texts, "坯料加工");
+        let nd_hero_after = find_y(&a_nd_texts, "坯料加工");
+        assert!(
+            nd_hero_after < nd_hero_before - 40.0,
+            "live no-DAT viewport content must scroll upward: before={nd_hero_before}, after={nd_hero_after}"
+        );
+        assert!(
+            (nd_top_after - nd_top_before).abs() <= 0.5 && nd_top_after < 60.0,
+            "live no-DAT sticky topbar must stay fixed: before={nd_top_before}, after={nd_top_after}"
         );
 
         // 3. Settings page scrolling downward at 1180x480 keeps both topbar & settings tabs sticky

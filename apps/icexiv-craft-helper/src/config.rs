@@ -329,10 +329,6 @@ fn default_selected_job() -> DoHJob {
     DoHJob::Wvr
 }
 
-fn default_update_channel() -> UpdateChannel {
-    UpdateChannel::Stable
-}
-
 /// Leniently deserialize a field via `serde_json::Value`, falling back to `fallback()` with a
 /// `tracing::warn!` if the value is `null` or an unknown/incompatible variant (e.g. when rolling
 /// back from a newer app version).
@@ -374,13 +370,6 @@ where
     D: serde::Deserializer<'de>,
 {
     deserialize_or_fallback(deserializer, default_selected_job)
-}
-
-fn deserialize_update_channel_or_default<'de, D>(deserializer: D) -> Result<UpdateChannel, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_or_fallback(deserializer, default_update_channel)
 }
 
 fn deserialize_doh_job_set_or_empty<'de, D>(deserializer: D) -> Result<HashSet<DoHJob>, D::Error>
@@ -556,10 +545,7 @@ pub struct AppConfig {
     /// Legacy single-job field; migrated into `crafter_profiles` on load if present.
     #[serde(default, skip_serializing)]
     pub crafter_stats: Option<LegacyCrafterStatsConfig>,
-    #[serde(
-        default = "default_update_channel",
-        deserialize_with = "deserialize_update_channel_or_default"
-    )]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub update_channel: UpdateChannel,
     #[serde(default, deserialize_with = "deserialize_or_default")]
     pub mirror_preference: MirrorPreference,
@@ -622,7 +608,7 @@ impl Default for AppConfig {
             manual_stats_overrides: HashMap::new(),
             manual_stats_override: None,
             crafter_stats: None,
-            update_channel: UpdateChannel::Stable,
+            update_channel: UpdateChannel::default(),
             mirror_preference: MirrorPreference::CnFirst,
             dismissed_update_id: None,
             chart_show_durability: false,

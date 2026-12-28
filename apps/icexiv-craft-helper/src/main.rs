@@ -11506,4 +11506,86 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn item836_startup_history_recovery_surfaces_notice_and_avoids_tmp_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "icexiv_item836_history_recovery_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir recovery test");
+        let db_path = dir.join("history.db");
+        fs::write(&db_path, b"not a valid sqlite database payload").expect("write corrupt db");
+
+        let (db, notice, is_persistent) =
+            crate::state::resolve_startup_history_db(HistoryDb::open_with_recovery(&db_path));
+        assert!(is_persistent, "recovered history.db must remain persistent");
+        let msg = notice.expect("corrupt DB recovery must surface UI notice");
+        assert!(
+            msg.contains("history.db.corrupt."),
+            "recovery notice must name quarantined backup file: {msg}"
+        );
+        assert!(db.visible_storage_stats().is_ok());
+
+        let banner = crate::state::build_startup_notice_banner(None, Some(msg.clone()), None)
+            .expect("startup error banner");
+        assert!(banner.is_error);
+        assert_eq!(banner.text, msg);
+
+        // Combining config warning + history recovery notice preserves both messages.
+        let combined = crate::state::build_startup_notice_banner(
+            Some(crate::config::ConfigLoadWarning {
+                message: "配置文件已损坏".to_string(),
+                backup_path: None,
+                read_failed: false,
+            }),
+            Some(msg.clone()),
+            Some("0.1.0".to_string()),
+        )
+        .expect("combined startup banner");
+        assert!(combined.is_error);
+        assert!(combined.text.contains("配置文件已损坏"));
+        assert!(combined.text.contains("history.db.corrupt."));
+
+        // Unrecoverable error degrades gracefully to volatile in-memory DB with error notice.
+        let (fallback_db, err_notice, fallback_persistent) =
+            crate::state::resolve_startup_history_db(Err("permission denied".to_string()));
+        assert!(!fallback_persistent);
+        let err_msg = err_notice.expect("unrecoverable open must surface error notice");
+        assert!(err_msg.contains("permission denied"));
+        assert!(fallback_db.visible_storage_stats().is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item836_startup_updater_cleanup_guard_skips_sim_isolated_and_test_modes() {
+        assert!(!crate::state::should_run_startup_updater_cleanup(
+            true, false, false
+        ));
+        assert!(!crate::state::should_run_startup_updater_cleanup(
+            false, true, false
+        ));
+        assert!(!crate::state::should_run_startup_updater_cleanup(
+            false, false, true
+        ));
+        assert!(crate::state::should_run_startup_updater_cleanup(
+            false, false, false
+        ));
+    }
+
+    #[test]
+    fn item836_config_update_channel_uses_default_leniently() {
+        let missing: AppConfig = serde_json::from_str("{}").expect("empty json");
+        assert_eq!(missing.update_channel, updater::UpdateChannel::default());
+
+        let unknown: AppConfig =
+            serde_json::from_str(r#"{"update_channel":"future_canary"}"#).expect("unknown channel");
+        assert_eq!(unknown.update_channel, updater::UpdateChannel::default());
+
+        let dev: AppConfig =
+            serde_json::from_str(r#"{"update_channel":"dev"}"#).expect("dev channel");
+        assert_eq!(dev.update_channel, updater::UpdateChannel::Dev);
+    }
 }

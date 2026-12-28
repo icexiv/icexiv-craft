@@ -40,13 +40,13 @@ use rl_models::{
 use telemetry::CraftLogSession;
 use telemetry::{
     ActionConfidence, HistoryCrafterHeader, HistoryDb, HistoryOutcome, HistoryProgressUpdate,
-    HistorySessionRecord, HistorySessionSummary, HistoryStep, HistoryStorageStats,
-    HistoryTopAction, NewHistorySession, RetentionPolicy, TelemetryBuffsExtras,
-    TelemetryClientStatus, TelemetryConfig, TelemetryCpuIsa, TelemetryCrafterInfo,
-    TelemetryGoalMode, TelemetryManager, TelemetryModelInfo, TelemetrySolverInfo,
-    TelemetrySolverMode, TelemetrySolverStrategy, current_platform_slug, encode_buffs_mask_full,
-    generate_session_id, generate_uuid_v4, is_valid_uuid_v4, sample_report_preview_json,
-    unix_now_secs,
+    HistoryRecoveryNotice, HistorySessionRecord, HistorySessionSummary, HistoryStep,
+    HistoryStorageStats, HistoryTopAction, NewHistorySession, RetentionPolicy,
+    TelemetryBuffsExtras, TelemetryClientStatus, TelemetryConfig, TelemetryCpuIsa,
+    TelemetryCrafterInfo, TelemetryGoalMode, TelemetryManager, TelemetryModelInfo,
+    TelemetrySolverInfo, TelemetrySolverMode, TelemetrySolverStrategy, current_platform_slug,
+    encode_buffs_mask_full, generate_session_id, generate_uuid_v4, is_valid_uuid_v4,
+    sample_report_preview_json, unix_now_secs,
 };
 use updater::{
     BuildIdentity, ChannelRelease, Distribution, MirrorSource as UpdaterMirror, PlatformAsset,
@@ -63,8 +63,8 @@ use crate::app_meta::{
 };
 use crate::chart::{ChartPoint, ChartSourceMode};
 use crate::config::{
-    AppConfig, HudDockSide, HudMode, ManualStatsOverride, MirrorPreference, OverlayAnchor,
-    OverlayPresetMode, ResolvedDockSide, ThemeMode, default_hud_free_anchor,
+    AppConfig, ConfigLoadWarning, HudDockSide, HudMode, ManualStatsOverride, MirrorPreference,
+    OverlayAnchor, OverlayPresetMode, ResolvedDockSide, ThemeMode, default_hud_free_anchor,
 };
 use crate::icon_cache::{ItemIconCache, default_icon_cache_dir, resolve_recipe_icon_id};
 use crate::local_api_bridge;
@@ -1033,25 +1033,20 @@ impl AppState {
         let model_store = Arc::new(ActiveModelStore::new());
         let runtime = LiveCraftRuntime::new(Arc::clone(&model_store));
 
-        let history_db = if sim_mode {
+        let (history_db, history_startup_notice, history_is_persistent) = if sim_mode {
             let db = HistoryDb::open_in_memory().expect("open isolated in-memory sandbox history");
             populate_sim_history_db(&db);
-            Arc::new(db)
+            (Arc::new(db), None, false)
         } else if isolated_history {
-            Arc::new(HistoryDb::open_in_memory().expect("open isolated in-memory history"))
+            (
+                Arc::new(HistoryDb::open_in_memory().expect("open isolated in-memory history")),
+                None,
+                false,
+            )
         } else {
-            // TODO(Item 836): Integration hook (Worker 2) — replace `HistoryDb::open_default()`
-            // with `HistoryDb::open_default_with_recovery()` and surface any corrupt-DB recovery
-            // notice via `notice_banner` instead of silently falling back to a temp-dir SQLite DB.
-            Arc::new(HistoryDb::open_default().unwrap_or_else(|_| {
-                let fallback = std::env::temp_dir().join(format!(
-                    "icexiv-craft-helper-history-{}.db",
-                    std::process::id()
-                ));
-                HistoryDb::open(&fallback).expect("open fallback history.db")
-            }))
+            resolve_startup_history_db(HistoryDb::open_default_with_recovery())
         };
-        if !sim_mode && !isolated_history {
+        if history_is_persistent {
             let _ = history_db.apply_retention(&config.history_retention_policy(), unix_now_secs());
         }
         let history_stats = history_db.visible_storage_stats().unwrap_or_default();
@@ -1213,11 +1208,11 @@ impl AppState {
             telemetry_preview_expanded: false,
             telemetry_endpoint_error,
             wake_ctx_attached: false,
-            notice_banner: if let Some(warn) = config_load_warning {
-                Some(NoticeBanner::error(warn.message))
-            } else {
-                updated_from.map(|v| NoticeBanner::info(format!("已从 v{v} 更新至当前版本")))
-            },
+            notice_banner: build_startup_notice_banner(
+                config_load_warning,
+                history_startup_notice,
+                updated_from,
+            ),
             changelog_modal: None,
             version_copied_at: None,
             icon_cache: if isolated_mode {
@@ -1271,9 +1266,7 @@ impl AppState {
         let mut state = Self::new(updated_from);
         state.start_monitoring();
         if !state.isolated_mode && !state.sim_mode {
-            // TODO(Item 836): Integration hook (Worker 1) — run
-            // `updater::cleanup_stale_updater_artifacts(...)` on a background thread at startup
-            // to prune stale staging directories and leftover `.old.*.exe` / `.old.*` backups.
+            state.spawn_stale_updater_cleanup();
             state.spawn_refresh_model_manifest(true);
             state.spawn_update_check(true, Some(Duration::from_secs(4)));
             state
@@ -5049,6 +5042,39 @@ impl AppState {
         Updater::new(cfg)
     }
 
+    /// Spawn a lightweight background startup task to prune stale updater staging directories
+    /// (`updater/staging/*`) and leftover `*.old.*.exe` / `.*.old.*` backup artifacts.
+    ///
+    /// Strictly skipped in `--sim`, isolated (`--render-audit` / `--render-qa`), and `cargo test`
+    /// modes so real user cache and install directories are never touched during tests or audits.
+    fn spawn_stale_updater_cleanup(&self) {
+        if !should_run_startup_updater_cleanup(
+            self.isolated_mode,
+            self.sim_mode,
+            crate::config::is_cargo_test_process(),
+        ) {
+            return;
+        }
+        let staging_root =
+            app_updater_config(self.config.mirror_preference == MirrorPreference::GithubFirst)
+                .staging_root;
+        let current_exe = std::env::current_exe().ok();
+        let _ = thread::Builder::new()
+            .name("icexiv-updater-cleanup".to_string())
+            .spawn(move || {
+                let report =
+                    updater::cleanup_stale_updater_artifacts(&staging_root, current_exe.as_deref());
+                if report.removed_staging_dirs > 0 || report.removed_backup_entries > 0 {
+                    tracing::info!(
+                        staging_root = %staging_root.display(),
+                        removed_staging_dirs = report.removed_staging_dirs,
+                        removed_backup_entries = report.removed_backup_entries,
+                        "pruned stale updater staging and backup artifacts at startup"
+                    );
+                }
+            });
+    }
+
     fn apply_retention_days_now(&mut self, days: Option<u32>) {
         self.config.history_max_days = days;
         let _ = self
@@ -7650,6 +7676,74 @@ pub(crate) fn current_telemetry_cpu_isa() -> TelemetryCpuIsa {
         craft_rl::simd_ops::SimdIsa::Sse2 => TelemetryCpuIsa::Sse2,
         craft_rl::simd_ops::SimdIsa::Neon => TelemetryCpuIsa::Neon,
         craft_rl::simd_ops::SimdIsa::Scalar => TelemetryCpuIsa::Scalar,
+    }
+}
+
+pub(crate) fn should_run_startup_updater_cleanup(
+    isolated_mode: bool,
+    sim_mode: bool,
+    is_cargo_test: bool,
+) -> bool {
+    !isolated_mode && !sim_mode && !is_cargo_test
+}
+
+pub(crate) fn resolve_startup_history_db(
+    open_result: Result<(HistoryDb, Option<HistoryRecoveryNotice>), String>,
+) -> (Arc<HistoryDb>, Option<String>, bool) {
+    match open_result {
+        Ok((db, None)) => (Arc::new(db), None, true),
+        Ok((db, Some(notice))) => {
+            let backup_name = notice
+                .backup_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| notice.backup_path.display().to_string());
+            tracing::warn!(
+                backup_path = %notice.backup_path.display(),
+                reason = %notice.reason,
+                "corrupt history.db recovered at startup; surfacing UI status notice"
+            );
+            (
+                Arc::new(db),
+                Some(format!(
+                    "历史数据库已损坏，已备份至 {backup_name} 并重建空库"
+                )),
+                true,
+            )
+        }
+        Err(err) => {
+            tracing::error!(
+                error = %err,
+                "failed to open or recover default history.db; falling back to volatile in-memory database"
+            );
+            let db = HistoryDb::open_in_memory().expect("open volatile in-memory history fallback");
+            (
+                Arc::new(db),
+                Some(format!(
+                    "历史数据库打开失败，本次暂以内存模式运行（记录不会落盘）：{err}"
+                )),
+                false,
+            )
+        }
+    }
+}
+
+pub(crate) fn build_startup_notice_banner(
+    config_load_warning: Option<ConfigLoadWarning>,
+    history_startup_notice: Option<String>,
+    updated_from: Option<String>,
+) -> Option<NoticeBanner> {
+    let mut errors = Vec::new();
+    if let Some(warn) = config_load_warning {
+        errors.push(warn.message);
+    }
+    if let Some(msg) = history_startup_notice {
+        errors.push(msg);
+    }
+    if !errors.is_empty() {
+        Some(NoticeBanner::error(errors.join("；")))
+    } else {
+        updated_from.map(|v| NoticeBanner::info(format!("已从 v{v} 更新至当前版本")))
     }
 }
 

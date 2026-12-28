@@ -14,6 +14,7 @@ pub mod capture;
 pub mod inspector;
 pub mod overlay;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
@@ -114,6 +115,14 @@ impl WindowCapturer for WindowsCapturer {
     fn capture_preference(&self) -> CaptureBackendPreference {
         self.pipeline.capture_preference()
     }
+
+    fn set_stop_flag(&mut self, stop: Option<Arc<AtomicBool>>) {
+        self.pipeline.set_stop_flag(stop);
+    }
+
+    fn last_target_geometry(&self) -> Option<TargetWindowGeometry> {
+        self.pipeline.last_target_geometry()
+    }
 }
 
 /// Win32 click-through transparent layered window overlay backend backed by [`OverlayCoordinator`].
@@ -145,8 +154,8 @@ impl WindowsOverlayBackend {
                 Ok(Box::new(surface))
             }),
         )
-        .with_tick_interval(Duration::from_millis(33))
-        .with_discovery_backoff(Duration::from_millis(500));
+        .with_tick_interval(Duration::from_millis(60))
+        .with_discovery_backoff(Duration::from_millis(1000));
 
         Self { coordinator }
     }
@@ -163,6 +172,14 @@ impl OverlayBackend for WindowsOverlayBackend {
 
     fn is_enabled(&self) -> bool {
         self.coordinator.is_enabled()
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.coordinator.set_paused(paused);
+    }
+
+    fn is_paused(&self) -> bool {
+        self.coordinator.is_paused()
     }
 
     fn set_target(&self, selector: WindowSelector) {

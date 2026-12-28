@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -371,6 +372,14 @@ pub trait WindowCapturer: Send {
     fn capture_preference(&self) -> CaptureBackendPreference {
         CaptureBackendPreference::Auto
     }
+
+    /// Install an optional cooperative stop flag so blocking capture waits exit promptly on stop.
+    fn set_stop_flag(&mut self, _stop: Option<Arc<AtomicBool>>) {}
+
+    /// Return the most recently cached target window geometry captured during `capture_frame()`, if any.
+    fn last_target_geometry(&self) -> Option<TargetWindowGeometry> {
+        None
+    }
 }
 
 /// Click-through transparent overlay host trait consuming `overlay` scenes.
@@ -378,6 +387,12 @@ pub trait OverlayBackend: Send + Sync {
     fn backend_name(&self) -> &'static str;
     fn set_enabled(&self, enabled: bool);
     fn is_enabled(&self) -> bool;
+    /// Temporarily pause or resume overlay presentation without changing `enabled`.
+    fn set_paused(&self, _paused: bool) {}
+    /// Whether overlay presentation is currently paused.
+    fn is_paused(&self) -> bool {
+        false
+    }
     fn set_target(&self, selector: WindowSelector);
     fn update_scene(&self, scene: OverlayScene);
     fn set_opacity(&self, opacity: f32);
@@ -398,6 +413,7 @@ pub struct NoopOverlayBackend {
 #[derive(Default)]
 struct NoopOverlayState {
     enabled: bool,
+    paused: bool,
     selector: WindowSelector,
     opacity: f32,
     layer_mask: LayerMask,
@@ -417,6 +433,7 @@ impl NoopOverlayBackend {
         Self {
             state: Mutex::new(NoopOverlayState {
                 enabled: false,
+                paused: false,
                 selector: WindowSelector::default(),
                 opacity: 0.88,
                 layer_mask: LayerMask::all(),
@@ -441,6 +458,16 @@ impl OverlayBackend for NoopOverlayBackend {
 
     fn is_enabled(&self) -> bool {
         self.state.lock().map(|g| g.enabled).unwrap_or(false)
+    }
+
+    fn set_paused(&self, paused: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.paused = paused;
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.state.lock().map(|g| g.paused).unwrap_or(false)
     }
 
     fn set_target(&self, selector: WindowSelector) {

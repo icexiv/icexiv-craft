@@ -1,12 +1,18 @@
 use std::fs::File;
-use std::os::fd::AsFd;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::os::raw::{c_int, c_short, c_ulong};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use image::RgbaImage;
 use memmap2::Mmap;
-use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_client::backend::WaylandError;
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool,
+};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
     ext_foreign_toplevel_handle_v1, ext_foreign_toplevel_list_v1,
 };
@@ -26,6 +32,149 @@ use wayland_protocols_hyprland::toplevel_mapping::v1::client::{
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1, zwlr_foreign_toplevel_manager_v1,
 };
+
+const POLL_SLICE: Duration = Duration::from_millis(50);
+const SETUP_TIMEOUT: Duration = Duration::from_secs(3);
+const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: c_short,
+    revents: c_short,
+}
+
+const POLLIN: c_short = 0x0001;
+const POLLERR: c_short = 0x0008;
+const POLLHUP: c_short = 0x0010;
+const POLLNVAL: c_short = 0x0020;
+
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+}
+
+fn is_stopped(stop: Option<&AtomicBool>) -> bool {
+    stop.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn poll_readable(fd: RawFd, timeout_ms: c_int) -> io::Result<bool> {
+    let mut pfd = PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid single-element `PollFd` for the duration of the syscall.
+    let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    if rc == 0 {
+        return Ok(false);
+    }
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            format!("wayland fd poll error (revents=0x{:x})", pfd.revents),
+        ));
+    }
+    Ok(true)
+}
+
+/// Non-blockingly drain any already-buffered or immediately readable Wayland events.
+fn drain_pending_nonblocking<S>(
+    conn: &Connection,
+    queue: &mut EventQueue<S>,
+    state: &mut S,
+) -> Result<()> {
+    queue
+        .dispatch_pending(state)
+        .context("failed to dispatch pending Wayland events")?;
+    let _ = conn.flush();
+    if let Some(guard) = queue.prepare_read() {
+        let fd = guard.connection_fd().as_raw_fd();
+        match poll_readable(fd, 0) {
+            Ok(true) => match guard.read() {
+                Ok(_) => {}
+                Err(WaylandError::Io(ref e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => return Err(err).context("failed to read Wayland events"),
+            },
+            Ok(false) => drop(guard),
+            Err(err) => {
+                drop(guard);
+                return Err(err).context("failed to poll Wayland socket");
+            }
+        }
+        queue
+            .dispatch_pending(state)
+            .context("failed to dispatch read Wayland events")?;
+    }
+    Ok(())
+}
+
+/// Interruptible Wayland event wait using `poll(fd, <=50ms)` + `prepare_read()` + deadline + `stop`.
+///
+/// Guarantees that a silent compositor or hidden window can NEVER wedge the caller past
+/// `deadline` or past a 50ms cancellation slice when `stop` becomes `true`.
+fn dispatch_until<S>(
+    conn: &Connection,
+    queue: &mut EventQueue<S>,
+    state: &mut S,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+    timeout_msg: &str,
+    mut done: impl FnMut(&S) -> bool,
+) -> Result<()> {
+    queue
+        .dispatch_pending(state)
+        .context("failed to dispatch pending Wayland events")?;
+    if done(state) {
+        return Ok(());
+    }
+
+    loop {
+        if is_stopped(stop) {
+            bail!("Wayland capture cancelled");
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            bail!("{timeout_msg}");
+        }
+
+        conn.flush().context("failed to flush Wayland connection")?;
+
+        if let Some(guard) = queue.prepare_read() {
+            let remaining = deadline.saturating_duration_since(now).min(POLL_SLICE);
+            let timeout_ms = remaining.as_millis().clamp(1, c_int::MAX as u128) as c_int;
+            let fd = guard.connection_fd().as_raw_fd();
+            match poll_readable(fd, timeout_ms) {
+                Ok(true) => match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(ref e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(err) => return Err(err).context("failed to read Wayland events"),
+                },
+                Ok(false) => {
+                    drop(guard);
+                    continue;
+                }
+                Err(err) => {
+                    drop(guard);
+                    return Err(err).context("Wayland socket poll failed");
+                }
+            }
+        }
+
+        queue
+            .dispatch_pending(state)
+            .context("failed to dispatch Wayland events")?;
+        if done(state) {
+            return Ok(());
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureBackend {
@@ -85,16 +234,85 @@ fn create_shm_file(size: usize) -> Result<File> {
     Ok(file)
 }
 
-/// Decode raw `wl_shm` pixel bytes into an `RgbaImage`, handling pixel format byte order,
-/// row stride padding, and optional vertical inversion (`y_invert`).
-pub fn decode_shm_frame(
+struct ReusableShmBuffer {
+    _file: File,
+    mmap: Mmap,
+    pool: wl_shm_pool::WlShmPool,
+    buffer: wl_buffer::WlBuffer,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: wl_shm::Format,
+}
+
+impl ReusableShmBuffer {
+    fn create<S>(
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<S>,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: wl_shm::Format,
+    ) -> Result<Self>
+    where
+        S: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ()> + 'static,
+    {
+        let size = (stride as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| anyhow!("buffer size overflow"))?;
+        let size_i32 = i32::try_from(size).map_err(|_| anyhow!("buffer size exceeds i32"))?;
+
+        let file = create_shm_file(size)?;
+        // SAFETY: `file` is a private unlinked shm backing file owned exclusively by this
+        // capturer; we only read from `mmap` after the compositor emits `ready` over the socket.
+        let mmap = unsafe { Mmap::map(&file).context("failed to mmap Wayland shm frame")? };
+        let pool = shm.create_pool(file.as_fd(), size_i32, qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            stride as i32,
+            format,
+            qh,
+            (),
+        );
+        Ok(Self {
+            _file: file,
+            mmap,
+            pool,
+            buffer,
+            width,
+            height,
+            stride,
+            format,
+        })
+    }
+
+    fn matches(&self, width: u32, height: u32, stride: u32, format: wl_shm::Format) -> bool {
+        self.width == width
+            && self.height == height
+            && self.stride == stride
+            && self.format == format
+    }
+}
+
+impl Drop for ReusableShmBuffer {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+    }
+}
+
+/// Decode raw `wl_shm` pixel bytes into a reusable `out` RGBA8 buffer (resizing only when needed).
+pub fn decode_shm_frame_into(
     data: &[u8],
     width: u32,
     height: u32,
     stride: u32,
     format: wl_shm::Format,
     y_invert: bool,
-) -> Result<RgbaImage> {
+    out: &mut Vec<u8>,
+) -> Result<()> {
     ensure!(width > 0 && height > 0, "empty frame dimensions");
     let min_stride = width
         .checked_mul(4)
@@ -113,7 +331,14 @@ pub fn decode_shm_frame(
         required_bytes
     );
 
-    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+    let out_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| anyhow!("output RGBA buffer size overflow"))?;
+    if out.len() != out_len {
+        out.resize(out_len, 0);
+    }
+
     let stride_usize = stride as usize;
     let width_usize = width as usize;
 
@@ -124,7 +349,7 @@ pub fn decode_shm_frame(
             dst_y
         };
         let src_row = &data[src_y * stride_usize..src_y * stride_usize + width_usize * 4];
-        let dst_row = &mut rgba[dst_y * width_usize * 4..(dst_y + 1) * width_usize * 4];
+        let dst_row = &mut out[dst_y * width_usize * 4..(dst_y + 1) * width_usize * 4];
 
         match format {
             // Little-endian 0xAARRGGBB -> memory [B, G, R, A]
@@ -280,6 +505,21 @@ pub fn decode_shm_frame(
         }
     }
 
+    Ok(())
+}
+
+/// Decode raw `wl_shm` pixel bytes into an `RgbaImage`, handling pixel format byte order,
+/// row stride padding, and optional vertical inversion (`y_invert`).
+pub fn decode_shm_frame(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: wl_shm::Format,
+    y_invert: bool,
+) -> Result<RgbaImage> {
+    let mut rgba = Vec::new();
+    decode_shm_frame_into(data, width, height, stride, format, y_invert, &mut rgba)?;
     RgbaImage::from_raw(width, height, rgba)
         .ok_or_else(|| anyhow!("failed to build RgbaImage from decoded frame"))
 }
@@ -291,25 +531,157 @@ pub fn capture_window_frame(
     title_hint: &str,
     backend: CaptureBackend,
 ) -> Result<(RgbaImage, CaptureMetadata)> {
-    match backend {
-        CaptureBackend::Auto => {
-            match capture_via_ext_image_copy(address_u64, class_hint, title_hint) {
-                Ok(res) => Ok(res),
-                Err(ext_err) => {
+    let mut capturer = PersistentWaylandCapturer::new(backend);
+    let mut rgba = Vec::new();
+    let meta = capturer.grab_into(address_u64, class_hint, title_hint, None, &mut rgba)?;
+    let img = RgbaImage::from_raw(meta.width, meta.height, rgba)
+        .ok_or_else(|| anyhow!("failed to build RgbaImage from captured frame"))?;
+    Ok((img, meta))
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Persistent Wayland capturer facade
+// ═══════════════════════════════════════════════════════════════════════════════
+
+enum ActivePersistentSession {
+    Ext(Box<PersistentExtSession>),
+    Hypr(Box<PersistentHyprExportSession>),
+}
+
+impl ActivePersistentSession {
+    fn address_u64(&self) -> u64 {
+        match self {
+            Self::Ext(s) => s.address_u64,
+            Self::Hypr(s) => s.address_u64,
+        }
+    }
+
+    fn grab_into(
+        &mut self,
+        stop: Option<&AtomicBool>,
+        out: &mut Vec<u8>,
+    ) -> Result<CaptureMetadata> {
+        match self {
+            Self::Ext(s) => s.grab_into(stop, out),
+            Self::Hypr(s) => s.grab_into(stop, out),
+        }
+    }
+}
+
+/// Persistent Wayland window capturer that reuses the Wayland `Connection`, capture
+/// source/session, and `/dev/shm` `Mmap` across `grab_into()` calls.
+///
+/// Rebuilds only when the target window handle changes, `session_stopped` fires,
+/// or a compositor/capture error occurs.
+pub struct PersistentWaylandCapturer {
+    backend: CaptureBackend,
+    active: Option<ActivePersistentSession>,
+}
+
+impl PersistentWaylandCapturer {
+    pub fn new(backend: CaptureBackend) -> Self {
+        Self {
+            backend,
+            active: None,
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.active = None;
+    }
+
+    fn connect_session(
+        &self,
+        address_u64: u64,
+        class_hint: &str,
+        title_hint: &str,
+        stop: Option<&AtomicBool>,
+    ) -> Result<ActivePersistentSession> {
+        match self.backend {
+            CaptureBackend::Auto => {
+                match PersistentExtSession::connect(address_u64, class_hint, title_hint, stop) {
+                    Ok(ext) => Ok(ActivePersistentSession::Ext(Box::new(ext))),
+                    Err(ext_err) => {
+                        if is_stopped(stop) {
+                            return Err(ext_err);
+                        }
+                        tracing::debug!(
+                            "ext_image_copy_capture_v1 connect failed ({ext_err:#}), falling back to hyprland_toplevel_export_v1"
+                        );
+                        let hypr = PersistentHyprExportSession::connect(
+                            address_u64,
+                            class_hint,
+                            title_hint,
+                            stop,
+                        )
+                        .with_context(|| {
+                            format!(
+                                "both ext_image_copy_capture_v1 ({ext_err}) and hyprland_toplevel_export_v1 failed"
+                            )
+                        })?;
+                        Ok(ActivePersistentSession::Hypr(Box::new(hypr)))
+                    }
+                }
+            }
+            CaptureBackend::ExtImageCopyCapture => {
+                let ext = PersistentExtSession::connect(address_u64, class_hint, title_hint, stop)?;
+                Ok(ActivePersistentSession::Ext(Box::new(ext)))
+            }
+            CaptureBackend::HyprlandToplevelExport => {
+                let hypr = PersistentHyprExportSession::connect(
+                    address_u64,
+                    class_hint,
+                    title_hint,
+                    stop,
+                )?;
+                Ok(ActivePersistentSession::Hypr(Box::new(hypr)))
+            }
+        }
+    }
+
+    /// Grab one frame into the caller-owned reusable RGBA8 buffer `out`.
+    pub fn grab_into(
+        &mut self,
+        address_u64: u64,
+        class_hint: &str,
+        title_hint: &str,
+        stop: Option<&AtomicBool>,
+        out: &mut Vec<u8>,
+    ) -> Result<CaptureMetadata> {
+        if is_stopped(stop) {
+            bail!("Wayland capture cancelled");
+        }
+
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|s| s.address_u64() != address_u64)
+        {
+            self.active = None;
+        }
+
+        if let Some(session) = self.active.as_mut() {
+            match session.grab_into(stop, out) {
+                Ok(meta) => return Ok(meta),
+                Err(err) => {
+                    self.active = None;
+                    if is_stopped(stop) {
+                        return Err(err);
+                    }
                     tracing::debug!(
-                        "ext_image_copy_capture_v1 failed ({ext_err:#}), falling back to hyprland_toplevel_export_v1"
+                        "persistent Wayland capture session error ({err:#}), rebuilding once"
                     );
-                    capture_via_hyprland_export(address_u64, class_hint, title_hint).with_context(
-                        || format!("both ext_image_copy_capture_v1 ({ext_err}) and hyprland_toplevel_export_v1 failed"),
-                    )
                 }
             }
         }
-        CaptureBackend::ExtImageCopyCapture => {
-            capture_via_ext_image_copy(address_u64, class_hint, title_hint)
-        }
-        CaptureBackend::HyprlandToplevelExport => {
-            capture_via_hyprland_export(address_u64, class_hint, title_hint)
+
+        let mut session = self.connect_session(address_u64, class_hint, title_hint, stop)?;
+        match session.grab_into(stop, out) {
+            Ok(meta) => {
+                self.active = Some(session);
+                Ok(meta)
+            }
+            Err(err) => Err(err),
         }
     }
 }
@@ -334,17 +706,36 @@ struct ExtCaptureState {
     capture_mgr: Option<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1>,
     mapping_mgr: Option<hyprland_toplevel_mapping_manager_v1::HyprlandToplevelMappingManagerV1>,
     toplevels: Vec<ExtToplevelEntry>,
+    sync_done: bool,
 
     // Session constraints
     buffer_size: Option<(u32, u32)>,
     shm_formats: Vec<wl_shm::Format>,
+    pending_shm_formats: Vec<wl_shm::Format>,
     constraints_done: bool,
+    constraints_generation: u64,
     session_stopped: bool,
 
     // Frame completion
     transform: Option<wl_output::Transform>,
     frame_ready: bool,
     frame_failed: Option<String>,
+    frame_failed_constraints: bool,
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for ExtCaptureState {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.sync_done = true;
+        }
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for ExtCaptureState {
@@ -588,10 +979,14 @@ impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, (
             ext_image_copy_capture_session_v1::Event::ShmFormat {
                 format: WEnum::Value(fmt),
             } => {
-                state.shm_formats.push(fmt);
+                state.pending_shm_formats.push(fmt);
             }
             ext_image_copy_capture_session_v1::Event::Done => {
+                if !state.pending_shm_formats.is_empty() {
+                    state.shm_formats = std::mem::take(&mut state.pending_shm_formats);
+                }
                 state.constraints_done = true;
+                state.constraints_generation = state.constraints_generation.wrapping_add(1);
             }
             ext_image_copy_capture_session_v1::Event::Stopped => {
                 state.session_stopped = true;
@@ -620,6 +1015,10 @@ impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, ()> f
                 state.frame_ready = true;
             }
             ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
+                state.frame_failed_constraints = matches!(
+                    reason,
+                    WEnum::Value(ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints)
+                );
                 state.frame_failed = Some(format!("{reason:?}"));
             }
             _ => {}
@@ -627,187 +1026,287 @@ impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, ()> f
     }
 }
 
-fn capture_via_ext_image_copy(
-    address_u64: u64,
-    class_hint: &str,
-    title_hint: &str,
-) -> Result<(RgbaImage, CaptureMetadata)> {
-    let start = Instant::now();
-    let conn = Connection::connect_to_env().context("failed to connect to Wayland display")?;
-    let mut queue = conn.new_event_queue::<ExtCaptureState>();
+fn ext_roundtrip(
+    conn: &Connection,
+    queue: &mut EventQueue<ExtCaptureState>,
+    state: &mut ExtCaptureState,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
     let qh = queue.handle();
+    state.sync_done = false;
+    let _cb = conn.display().sync(&qh, ());
+    dispatch_until(
+        conn,
+        queue,
+        state,
+        deadline,
+        stop,
+        "timed out during ext_image_copy_capture_v1 roundtrip",
+        |s| s.sync_done,
+    )
+}
 
-    let display = conn.display();
-    let _registry = display.get_registry(&qh, ());
-    let mut state = ExtCaptureState::default();
+struct PersistentExtSession {
+    address_u64: u64,
+    conn: Connection,
+    queue: EventQueue<ExtCaptureState>,
+    state: ExtCaptureState,
+    shm: wl_shm::WlShm,
+    source: ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+    session: ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
+    mapping_handles:
+        Vec<hyprland_toplevel_window_mapping_handle_v1::HyprlandToplevelWindowMappingHandleV1>,
+    shm_buf: Option<ReusableShmBuffer>,
+}
 
-    // Roundtrip 1: bind globals
-    queue.roundtrip(&mut state)?;
-    // Roundtrip 2: receive initial foreign toplevel list and properties
-    queue.roundtrip(&mut state)?;
-
-    let shm = state
-        .shm
-        .clone()
-        .ok_or_else(|| anyhow!("Wayland compositor missing wl_shm"))?;
-    let source_mgr = state.source_mgr.clone().ok_or_else(|| {
-        anyhow!("Wayland compositor missing ext_foreign_toplevel_image_capture_source_manager_v1")
-    })?;
-    let capture_mgr = state
-        .capture_mgr
-        .clone()
-        .ok_or_else(|| anyhow!("Wayland compositor missing ext_image_copy_capture_manager_v1"))?;
-
-    // Resolve exact 64-bit Hyprland window addresses via hyprland_toplevel_mapping_v1 if available
-    let mut mapping_handles = Vec::new();
-    if let Some(ref mapping_mgr) = state.mapping_mgr {
-        for (idx, entry) in state.toplevels.iter().enumerate() {
-            mapping_handles.push(mapping_mgr.get_window_for_toplevel(&entry.handle, &qh, idx));
+impl Drop for PersistentExtSession {
+    fn drop(&mut self) {
+        self.shm_buf = None;
+        self.session.destroy();
+        self.source.destroy();
+        for mh in self.mapping_handles.drain(..) {
+            mh.destroy();
         }
-        queue.roundtrip(&mut state)?;
+        for entry in &self.state.toplevels {
+            entry.handle.destroy();
+        }
+        if let Some(ref list) = self.state.toplevel_list {
+            list.stop();
+            list.destroy();
+        }
+        let _ = self.conn.flush();
     }
+}
 
-    let matched_idx = state
-        .toplevels
-        .iter()
-        .position(|t| t.window_address == Some(address_u64))
-        .or_else(|| {
-            if !class_hint.is_empty() {
-                state.toplevels.iter().position(|t| t.app_id == class_hint)
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            if !title_hint.is_empty() {
-                state.toplevels.iter().position(|t| t.title == title_hint)
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| {
+impl PersistentExtSession {
+    fn connect(
+        address_u64: u64,
+        class_hint: &str,
+        title_hint: &str,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        let deadline = Instant::now() + SETUP_TIMEOUT;
+        let conn = Connection::connect_to_env().context("failed to connect to Wayland display")?;
+        let mut queue = conn.new_event_queue::<ExtCaptureState>();
+        let qh = queue.handle();
+
+        let display = conn.display();
+        let _registry = display.get_registry(&qh, ());
+        let mut state = ExtCaptureState::default();
+
+        // Roundtrip 1: bind globals
+        ext_roundtrip(&conn, &mut queue, &mut state, deadline, stop)?;
+        // Roundtrip 2: receive initial foreign toplevel list and properties
+        ext_roundtrip(&conn, &mut queue, &mut state, deadline, stop)?;
+
+        let shm = state
+            .shm
+            .clone()
+            .ok_or_else(|| anyhow!("Wayland compositor missing wl_shm"))?;
+        let source_mgr = state.source_mgr.clone().ok_or_else(|| {
             anyhow!(
-                "ext_foreign_toplevel_list_v1 did not report window 0x{address_u64:x} (class='{class_hint}', title='{title_hint}')"
+                "Wayland compositor missing ext_foreign_toplevel_image_capture_source_manager_v1"
             )
         })?;
+        let capture_mgr = state.capture_mgr.clone().ok_or_else(|| {
+            anyhow!("Wayland compositor missing ext_image_copy_capture_manager_v1")
+        })?;
 
-    let toplevel = state.toplevels[matched_idx].handle.clone();
-    let source = source_mgr.create_source(&toplevel, &qh, ());
-    let session = capture_mgr.create_session(
-        &source,
-        ext_image_copy_capture_manager_v1::Options::empty(),
-        &qh,
-        (),
-    );
-
-    // Wait for buffer constraints
-    for _ in 0..16 {
-        queue.roundtrip(&mut state)?;
-        if state.constraints_done || state.session_stopped {
-            break;
+        // Resolve exact 64-bit Hyprland window addresses via hyprland_toplevel_mapping_v1 if available
+        let mut mapping_handles = Vec::new();
+        if let Some(ref mapping_mgr) = state.mapping_mgr {
+            for (idx, entry) in state.toplevels.iter().enumerate() {
+                mapping_handles.push(mapping_mgr.get_window_for_toplevel(&entry.handle, &qh, idx));
+            }
+            ext_roundtrip(&conn, &mut queue, &mut state, deadline, stop)?;
         }
+
+        let matched_idx = state
+            .toplevels
+            .iter()
+            .position(|t| t.window_address == Some(address_u64))
+            .or_else(|| {
+                if !class_hint.is_empty() {
+                    state.toplevels.iter().position(|t| t.app_id == class_hint)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if !title_hint.is_empty() {
+                    state.toplevels.iter().position(|t| t.title == title_hint)
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "ext_foreign_toplevel_list_v1 did not report window 0x{address_u64:x} (class='{class_hint}', title='{title_hint}')"
+                )
+            })?;
+
+        let toplevel = state.toplevels[matched_idx].handle.clone();
+        let source = source_mgr.create_source(&toplevel, &qh, ());
+        let session = capture_mgr.create_session(
+            &source,
+            ext_image_copy_capture_manager_v1::Options::empty(),
+            &qh,
+            (),
+        );
+
+        dispatch_until(
+            &conn,
+            &mut queue,
+            &mut state,
+            deadline,
+            stop,
+            "timed out waiting for ext_image_copy_capture buffer constraints",
+            |s| s.constraints_done || s.session_stopped,
+        )?;
+
+        ensure!(
+            !state.session_stopped,
+            "ext_image_copy_capture session stopped before buffer constraints"
+        );
+        ensure!(
+            state.constraints_done,
+            "timed out waiting for ext_image_copy_capture buffer constraints"
+        );
+
+        Ok(Self {
+            address_u64,
+            conn,
+            queue,
+            state,
+            shm,
+            source,
+            session,
+            mapping_handles,
+            shm_buf: None,
+        })
     }
 
-    ensure!(
-        !state.session_stopped,
-        "ext_image_copy_capture session stopped before buffer constraints"
-    );
-    ensure!(
-        state.constraints_done,
-        "timed out waiting for ext_image_copy_capture buffer constraints"
-    );
+    fn ensure_shm_buffer(&mut self) -> Result<(u32, u32, u32, wl_shm::Format)> {
+        let (width, height) = self
+            .state
+            .buffer_size
+            .ok_or_else(|| anyhow!("compositor did not advertise buffer_size"))?;
+        let format = pick_preferred_format(&self.state.shm_formats).ok_or_else(|| {
+            anyhow!(
+                "no supported wl_shm format advertised by ext_image_copy_capture_v1: {:?}",
+                self.state.shm_formats
+            )
+        })?;
+        let stride = width
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("buffer stride overflow"))?;
 
-    let (width, height) = state
-        .buffer_size
-        .ok_or_else(|| anyhow!("compositor did not advertise buffer_size"))?;
-    let format = pick_preferred_format(&state.shm_formats).ok_or_else(|| {
-        anyhow!(
-            "no supported wl_shm format advertised by ext_image_copy_capture_v1: {:?}",
-            state.shm_formats
-        )
-    })?;
-
-    let stride = width
-        .checked_mul(4)
-        .ok_or_else(|| anyhow!("buffer stride overflow"))?;
-    let size = (stride as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| anyhow!("buffer size overflow"))?;
-
-    let shm_file = create_shm_file(size)?;
-    let pool = shm.create_pool(shm_file.as_fd(), size as i32, &qh, ());
-    let buffer = pool.create_buffer(
-        0,
-        width as i32,
-        height as i32,
-        stride as i32,
-        format,
-        &qh,
-        (),
-    );
-
-    let frame = session.create_frame(&qh, ());
-    frame.attach_buffer(&buffer);
-    frame.damage_buffer(0, 0, width as i32, height as i32);
-    frame.capture();
-    conn.flush()?;
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !state.frame_ready && state.frame_failed.is_none() && !state.session_stopped {
-        if Instant::now() > deadline {
-            bail!("timed out waiting for ext_image_copy_capture_v1 frame ready");
+        let reuse = self
+            .shm_buf
+            .as_ref()
+            .is_some_and(|b| b.matches(width, height, stride, format));
+        if !reuse {
+            self.shm_buf = None;
+            let qh = self.queue.handle();
+            self.shm_buf = Some(ReusableShmBuffer::create(
+                &self.shm, &qh, width, height, stride, format,
+            )?);
         }
-        queue.blocking_dispatch(&mut state)?;
+        Ok((width, height, stride, format))
     }
 
-    if let Some(reason) = state.frame_failed {
-        bail!("ext_image_copy_capture_v1 frame failed: {reason}");
-    }
-    ensure!(
-        state.frame_ready,
-        "ext_image_copy_capture_v1 session stopped before frame ready"
-    );
+    fn grab_into(
+        &mut self,
+        stop: Option<&AtomicBool>,
+        out: &mut Vec<u8>,
+    ) -> Result<CaptureMetadata> {
+        let start = Instant::now();
+        drain_pending_nonblocking(&self.conn, &mut self.queue, &mut self.state)?;
+        ensure!(
+            !self.state.session_stopped,
+            "ext_image_copy_capture_v1 session stopped"
+        );
 
-    let y_invert = matches!(
-        state.transform,
-        Some(wl_output::Transform::Flipped | wl_output::Transform::Flipped180)
-    );
+        for attempt in 0..2 {
+            let (width, height, stride, format) = self.ensure_shm_buffer()?;
+            let prev_gen = self.state.constraints_generation;
 
-    // SAFETY: The compositor finished writing before `ready` was emitted, and `shm_file`
-    // is a private unlinked file owned exclusively by this capture call.
-    let mmap = unsafe { Mmap::map(&shm_file).context("failed to mmap Wayland shm frame")? };
-    let img = decode_shm_frame(&mmap, width, height, stride, format, y_invert)?;
+            self.state.transform = None;
+            self.state.frame_ready = false;
+            self.state.frame_failed = None;
+            self.state.frame_failed_constraints = false;
 
-    // Clean up Wayland objects
-    frame.destroy();
-    buffer.destroy();
-    pool.destroy();
-    session.destroy();
-    source.destroy();
-    for mh in mapping_handles {
-        mh.destroy();
-    }
-    for entry in &state.toplevels {
-        entry.handle.destroy();
-    }
-    if let Some(ref list) = state.toplevel_list {
-        list.stop();
-        list.destroy();
-    }
-    let _ = conn.flush();
+            let qh = self.queue.handle();
+            let frame = self.session.create_frame(&qh, ());
+            if let Some(ref shm_buf) = self.shm_buf {
+                frame.attach_buffer(&shm_buf.buffer);
+            }
+            frame.damage_buffer(0, 0, width as i32, height as i32);
+            frame.capture();
 
-    Ok((
-        img,
-        CaptureMetadata {
-            backend: CaptureBackend::ExtImageCopyCapture,
-            width,
-            height,
-            stride,
-            format_name: format!("{format:?}"),
-            y_invert,
-            elapsed: start.elapsed(),
-        },
-    ))
+            let deadline = Instant::now() + FRAME_TIMEOUT;
+            let wait_res = dispatch_until(
+                &self.conn,
+                &mut self.queue,
+                &mut self.state,
+                deadline,
+                stop,
+                "timed out waiting for ext_image_copy_capture_v1 frame ready",
+                |s| s.frame_ready || s.frame_failed.is_some() || s.session_stopped,
+            );
+            frame.destroy();
+            let _ = self.conn.flush();
+            wait_res?;
+
+            if self.state.frame_failed_constraints && attempt == 0 && !self.state.session_stopped {
+                // Window resized mid-frame: wait briefly for updated constraints and retry once.
+                let resize_deadline = Instant::now() + Duration::from_millis(500);
+                let _ = dispatch_until(
+                    &self.conn,
+                    &mut self.queue,
+                    &mut self.state,
+                    resize_deadline,
+                    stop,
+                    "timed out waiting for updated ext_image_copy_capture constraints",
+                    |s| s.constraints_generation != prev_gen || s.session_stopped,
+                );
+                if !self.state.session_stopped {
+                    continue;
+                }
+            }
+
+            if let Some(ref reason) = self.state.frame_failed {
+                bail!("ext_image_copy_capture_v1 frame failed: {reason}");
+            }
+            ensure!(
+                self.state.frame_ready,
+                "ext_image_copy_capture_v1 session stopped before frame ready"
+            );
+
+            let y_invert = matches!(
+                self.state.transform,
+                Some(wl_output::Transform::Flipped | wl_output::Transform::Flipped180)
+            );
+            let shm_buf = self
+                .shm_buf
+                .as_ref()
+                .ok_or_else(|| anyhow!("missing reusable shm buffer"))?;
+            decode_shm_frame_into(&shm_buf.mmap, width, height, stride, format, y_invert, out)?;
+
+            return Ok(CaptureMetadata {
+                backend: CaptureBackend::ExtImageCopyCapture,
+                width,
+                height,
+                stride,
+                format_name: format!("{format:?}"),
+                y_invert,
+                elapsed: start.elapsed(),
+            });
+        }
+
+        bail!("ext_image_copy_capture_v1 failed after buffer-constraints retry")
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -829,12 +1328,28 @@ struct HyprExportState {
     wlr_mgr: Option<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1>,
     mapping_mgr: Option<hyprland_toplevel_mapping_manager_v1::HyprlandToplevelMappingManagerV1>,
     wlr_toplevels: Vec<WlrToplevelEntry>,
+    sync_done: bool,
 
     shm_buffers: Vec<(wl_shm::Format, u32, u32, u32)>,
     buffer_done: bool,
     y_invert: bool,
     ready: bool,
     failed: bool,
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for HyprExportState {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.sync_done = true;
+        }
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for HyprExportState {
@@ -1070,165 +1585,260 @@ impl Dispatch<hyprland_toplevel_export_frame_v1::HyprlandToplevelExportFrameV1, 
     }
 }
 
-fn capture_via_hyprland_export(
-    address_u64: u64,
-    class_hint: &str,
-    title_hint: &str,
-) -> Result<(RgbaImage, CaptureMetadata)> {
-    let start = Instant::now();
-    let conn = Connection::connect_to_env().context("failed to connect to Wayland display")?;
-    let mut queue = conn.new_event_queue::<HyprExportState>();
+fn hypr_roundtrip(
+    conn: &Connection,
+    queue: &mut EventQueue<HyprExportState>,
+    state: &mut HyprExportState,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
     let qh = queue.handle();
+    state.sync_done = false;
+    let _cb = conn.display().sync(&qh, ());
+    dispatch_until(
+        conn,
+        queue,
+        state,
+        deadline,
+        stop,
+        "timed out during hyprland_toplevel_export_v1 roundtrip",
+        |s| s.sync_done,
+    )
+}
 
-    let display = conn.display();
-    let _registry = display.get_registry(&qh, ());
-    let mut state = HyprExportState::default();
+struct PersistentHyprExportSession {
+    address_u64: u64,
+    conn: Connection,
+    queue: EventQueue<HyprExportState>,
+    state: HyprExportState,
+    shm: wl_shm::WlShm,
+    export_mgr: hyprland_toplevel_export_manager_v1::HyprlandToplevelExportManagerV1,
+    wlr_handle: Option<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1>,
+    mapping_handles:
+        Vec<hyprland_toplevel_window_mapping_handle_v1::HyprlandToplevelWindowMappingHandleV1>,
+    shm_buf: Option<ReusableShmBuffer>,
+}
 
-    queue.roundtrip(&mut state)?;
-    queue.roundtrip(&mut state)?;
-
-    let shm = state
-        .shm
-        .clone()
-        .ok_or_else(|| anyhow!("Wayland compositor missing wl_shm"))?;
-    let export_mgr = state
-        .export_mgr
-        .clone()
-        .ok_or_else(|| anyhow!("Wayland compositor missing hyprland_toplevel_export_manager_v1"))?;
-
-    let mut mapping_handles = Vec::new();
-    if state.export_mgr_version >= 2
-        && !state.wlr_toplevels.is_empty()
-        && let Some(ref mapping_mgr) = state.mapping_mgr
-    {
-        for (idx, entry) in state.wlr_toplevels.iter().enumerate() {
-            mapping_handles.push(mapping_mgr.get_window_for_toplevel_wlr(&entry.handle, &qh, idx));
+impl Drop for PersistentHyprExportSession {
+    fn drop(&mut self) {
+        self.shm_buf = None;
+        for mh in self.mapping_handles.drain(..) {
+            mh.destroy();
         }
-        queue.roundtrip(&mut state)?;
-    }
-
-    let wlr_handle = if state.export_mgr_version >= 2 {
-        state
-            .wlr_toplevels
-            .iter()
-            .position(|t| t.window_address == Some(address_u64))
-            .or_else(|| {
-                if !class_hint.is_empty() {
-                    state
-                        .wlr_toplevels
-                        .iter()
-                        .position(|t| t.app_id == class_hint)
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                if !title_hint.is_empty() {
-                    state
-                        .wlr_toplevels
-                        .iter()
-                        .position(|t| t.title == title_hint)
-                } else {
-                    None
-                }
-            })
-            .map(|idx| state.wlr_toplevels[idx].handle.clone())
-    } else {
-        None
-    };
-
-    let frame = if let Some(ref handle) = wlr_handle {
-        export_mgr.capture_toplevel_with_wlr_toplevel_handle(0, handle, &qh, ())
-    } else {
-        export_mgr.capture_toplevel(0, (address_u64 & 0xFFFF_FFFF) as u32, &qh, ())
-    };
-
-    // Wait for BufferDone
-    for _ in 0..16 {
-        queue.roundtrip(&mut state)?;
-        if state.buffer_done || state.failed {
-            break;
+        for entry in &self.state.wlr_toplevels {
+            entry.handle.destroy();
         }
+        let _ = self.conn.flush();
     }
-    ensure!(
-        !state.failed,
-        "hyprland_toplevel_export_v1 failed before buffer_done"
-    );
-    ensure!(
-        state.buffer_done,
-        "timed out waiting for hyprland_toplevel_export_v1 buffer_done"
-    );
+}
 
-    let &(format, width, height, stride) = state
-        .shm_buffers
-        .iter()
-        .find(|(fmt, _, _, _)| is_supported_shm_format(*fmt))
-        .ok_or_else(|| {
-            anyhow!(
-                "no supported wl_shm format advertised by hyprland_toplevel_export_v1: {:?}",
-                state.shm_buffers
-            )
+impl PersistentHyprExportSession {
+    fn connect(
+        address_u64: u64,
+        class_hint: &str,
+        title_hint: &str,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        let deadline = Instant::now() + SETUP_TIMEOUT;
+        let conn = Connection::connect_to_env().context("failed to connect to Wayland display")?;
+        let mut queue = conn.new_event_queue::<HyprExportState>();
+        let qh = queue.handle();
+
+        let display = conn.display();
+        let _registry = display.get_registry(&qh, ());
+        let mut state = HyprExportState::default();
+
+        hypr_roundtrip(&conn, &mut queue, &mut state, deadline, stop)?;
+        hypr_roundtrip(&conn, &mut queue, &mut state, deadline, stop)?;
+
+        let shm = state
+            .shm
+            .clone()
+            .ok_or_else(|| anyhow!("Wayland compositor missing wl_shm"))?;
+        let export_mgr = state.export_mgr.clone().ok_or_else(|| {
+            anyhow!("Wayland compositor missing hyprland_toplevel_export_manager_v1")
         })?;
 
-    let size = (stride as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| anyhow!("buffer size overflow"))?;
-
-    let shm_file = create_shm_file(size)?;
-    let pool = shm.create_pool(shm_file.as_fd(), size as i32, &qh, ());
-    let buffer = pool.create_buffer(
-        0,
-        width as i32,
-        height as i32,
-        stride as i32,
-        format,
-        &qh,
-        (),
-    );
-
-    // ignore_damage = 1 ensures immediate copy even for background / static windows
-    frame.copy(&buffer, 1);
-    conn.flush()?;
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !state.ready && !state.failed {
-        if Instant::now() > deadline {
-            bail!("timed out waiting for hyprland_toplevel_export_v1 frame ready");
+        let mut mapping_handles = Vec::new();
+        if state.export_mgr_version >= 2
+            && !state.wlr_toplevels.is_empty()
+            && let Some(ref mapping_mgr) = state.mapping_mgr
+        {
+            for (idx, entry) in state.wlr_toplevels.iter().enumerate() {
+                mapping_handles.push(mapping_mgr.get_window_for_toplevel_wlr(
+                    &entry.handle,
+                    &qh,
+                    idx,
+                ));
+            }
+            hypr_roundtrip(&conn, &mut queue, &mut state, deadline, stop)?;
         }
-        queue.blocking_dispatch(&mut state)?;
-    }
-    ensure!(
-        !state.failed,
-        "hyprland_toplevel_export_v1 frame copy failed"
-    );
 
-    // SAFETY: The compositor finished writing before `ready` was emitted.
-    let mmap = unsafe { Mmap::map(&shm_file).context("failed to mmap Wayland shm frame")? };
-    let img = decode_shm_frame(&mmap, width, height, stride, format, state.y_invert)?;
+        let wlr_handle = if state.export_mgr_version >= 2 {
+            state
+                .wlr_toplevels
+                .iter()
+                .position(|t| t.window_address == Some(address_u64))
+                .or_else(|| {
+                    if !class_hint.is_empty() {
+                        state
+                            .wlr_toplevels
+                            .iter()
+                            .position(|t| t.app_id == class_hint)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if !title_hint.is_empty() {
+                        state
+                            .wlr_toplevels
+                            .iter()
+                            .position(|t| t.title == title_hint)
+                    } else {
+                        None
+                    }
+                })
+                .map(|idx| state.wlr_toplevels[idx].handle.clone())
+        } else {
+            None
+        };
 
-    frame.destroy();
-    buffer.destroy();
-    pool.destroy();
-    for mh in mapping_handles {
-        mh.destroy();
+        Ok(Self {
+            address_u64,
+            conn,
+            queue,
+            state,
+            shm,
+            export_mgr,
+            wlr_handle,
+            mapping_handles,
+            shm_buf: None,
+        })
     }
-    for entry in &state.wlr_toplevels {
-        entry.handle.destroy();
-    }
-    let _ = conn.flush();
 
-    Ok((
-        img,
-        CaptureMetadata {
+    fn grab_into(
+        &mut self,
+        stop: Option<&AtomicBool>,
+        out: &mut Vec<u8>,
+    ) -> Result<CaptureMetadata> {
+        let start = Instant::now();
+        drain_pending_nonblocking(&self.conn, &mut self.queue, &mut self.state)?;
+
+        self.state.shm_buffers.clear();
+        self.state.buffer_done = false;
+        self.state.y_invert = false;
+        self.state.ready = false;
+        self.state.failed = false;
+
+        let qh = self.queue.handle();
+        let frame = if let Some(ref handle) = self.wlr_handle {
+            self.export_mgr
+                .capture_toplevel_with_wlr_toplevel_handle(0, handle, &qh, ())
+        } else {
+            self.export_mgr
+                .capture_toplevel(0, (self.address_u64 & 0xFFFF_FFFF) as u32, &qh, ())
+        };
+
+        let buf_deadline = Instant::now() + SETUP_TIMEOUT;
+        if let Err(err) = dispatch_until(
+            &self.conn,
+            &mut self.queue,
+            &mut self.state,
+            buf_deadline,
+            stop,
+            "timed out waiting for hyprland_toplevel_export_v1 buffer_done",
+            |s| s.buffer_done || s.failed,
+        ) {
+            frame.destroy();
+            let _ = self.conn.flush();
+            return Err(err);
+        }
+        if self.state.failed {
+            frame.destroy();
+            let _ = self.conn.flush();
+            bail!("hyprland_toplevel_export_v1 failed before buffer_done");
+        }
+
+        let Some(&(format, width, height, stride)) = self
+            .state
+            .shm_buffers
+            .iter()
+            .find(|(fmt, _, _, _)| is_supported_shm_format(*fmt))
+        else {
+            frame.destroy();
+            let _ = self.conn.flush();
+            bail!(
+                "no supported wl_shm format advertised by hyprland_toplevel_export_v1: {:?}",
+                self.state.shm_buffers
+            );
+        };
+
+        let reuse = self
+            .shm_buf
+            .as_ref()
+            .is_some_and(|b| b.matches(width, height, stride, format));
+        if !reuse {
+            self.shm_buf = None;
+            let qh = self.queue.handle();
+            match ReusableShmBuffer::create(&self.shm, &qh, width, height, stride, format) {
+                Ok(buf) => self.shm_buf = Some(buf),
+                Err(err) => {
+                    frame.destroy();
+                    let _ = self.conn.flush();
+                    return Err(err);
+                }
+            }
+        }
+
+        // ignore_damage = 1 ensures immediate copy even for background / static windows
+        if let Some(ref shm_buf) = self.shm_buf {
+            frame.copy(&shm_buf.buffer, 1);
+        }
+
+        let frame_deadline = Instant::now() + FRAME_TIMEOUT;
+        let wait_res = dispatch_until(
+            &self.conn,
+            &mut self.queue,
+            &mut self.state,
+            frame_deadline,
+            stop,
+            "timed out waiting for hyprland_toplevel_export_v1 frame ready",
+            |s| s.ready || s.failed,
+        );
+        frame.destroy();
+        let _ = self.conn.flush();
+        wait_res?;
+
+        ensure!(
+            !self.state.failed,
+            "hyprland_toplevel_export_v1 frame copy failed"
+        );
+
+        let shm_buf = self
+            .shm_buf
+            .as_ref()
+            .ok_or_else(|| anyhow!("missing reusable shm buffer"))?;
+        decode_shm_frame_into(
+            &shm_buf.mmap,
+            width,
+            height,
+            stride,
+            format,
+            self.state.y_invert,
+            out,
+        )?;
+
+        Ok(CaptureMetadata {
             backend: CaptureBackend::HyprlandToplevelExport,
             width,
             height,
             stride,
             format_name: format!("{format:?}"),
-            y_invert: state.y_invert,
+            y_invert: self.state.y_invert,
             elapsed: start.elapsed(),
-        },
-    ))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1263,5 +1873,32 @@ mod tests {
         let argb = vec![30, 20, 10, 180];
         let img = decode_shm_frame(&argb, 1, 1, 4, wl_shm::Format::Argb8888, false).unwrap();
         assert_eq!(img.get_pixel(0, 0).0, [10, 20, 30, 180]);
+    }
+
+    #[test]
+    fn decode_shm_frame_into_reuses_output_buffer_across_frames() {
+        let raw1 = vec![0, 0, 255, 0, 0, 255, 0, 0];
+        let raw2 = vec![255, 0, 0, 0, 10, 20, 30, 0];
+        let mut out = Vec::new();
+        decode_shm_frame_into(&raw1, 2, 1, 8, wl_shm::Format::Xrgb8888, false, &mut out).unwrap();
+        let ptr1 = out.as_ptr();
+        let cap1 = out.capacity();
+        assert_eq!(out, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+
+        decode_shm_frame_into(&raw2, 2, 1, 8, wl_shm::Format::Xrgb8888, false, &mut out).unwrap();
+        assert_eq!(out.as_ptr(), ptr1);
+        assert_eq!(out.capacity(), cap1);
+        assert_eq!(out, vec![0, 0, 255, 255, 30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn persistent_wayland_capturer_honors_stop_flag_immediately() {
+        let stop = AtomicBool::new(true);
+        let mut capturer = PersistentWaylandCapturer::new(CaptureBackend::Auto);
+        let mut out = Vec::new();
+        let err = capturer
+            .grab_into(0x1234, "ffxiv", "FFXIV", Some(&stop), &mut out)
+            .expect_err("pre-stopped capturer must cancel immediately");
+        assert!(err.to_string().contains("cancelled"));
     }
 }

@@ -7,6 +7,7 @@
 //! - ZERO keyboard/mouse input APIs.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};
@@ -312,6 +313,14 @@ impl WindowCapturer for MacosCapturer {
     fn capture_preference(&self) -> CaptureBackendPreference {
         self.pipeline.capture_preference()
     }
+
+    fn set_stop_flag(&mut self, stop: Option<Arc<AtomicBool>>) {
+        self.pipeline.set_stop_flag(stop);
+    }
+
+    fn last_target_geometry(&self) -> Option<TargetWindowGeometry> {
+        self.pipeline.last_target_geometry()
+    }
 }
 
 /// Placeholder macOS [`OverlaySurface`] (safe off-main-thread; native AppKit `NSWindow`
@@ -404,6 +413,14 @@ impl OverlayBackend for MacosOverlayBackend {
 
     fn is_enabled(&self) -> bool {
         self.coordinator.is_enabled()
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.coordinator.set_paused(paused);
+    }
+
+    fn is_paused(&self) -> bool {
+        self.coordinator.is_paused()
     }
 
     fn set_target(&self, selector: WindowSelector) {

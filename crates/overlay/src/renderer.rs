@@ -1,5 +1,5 @@
 use std::path::Path as FsPath;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use tiny_skia::{
@@ -22,6 +22,124 @@ pub struct HudCardLayoutMetrics {
     pub card_h: f32,
     pub sparkline_plot_y: Option<f32>,
     pub sparkline_plot_h: Option<f32>,
+}
+
+/// 像素坐标下的非空脏矩形（左上角 `(x, y)`，宽高 `(width, height)`，均 `> 0`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DirtyRect {
+    /// 构造覆盖整张画布的脏矩形（宽高至少为 1）
+    pub fn full(width: u32, height: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: width.max(1),
+            height: height.max(1),
+        }
+    }
+
+    pub const fn right(self) -> u32 {
+        self.x.saturating_add(self.width)
+    }
+
+    pub const fn bottom(self) -> u32 {
+        self.y.saturating_add(self.height)
+    }
+
+    /// 将矩形裁剪到 `(canvas_w, canvas_h)` 范围内；若无交集则返回 `None`
+    pub fn clamp(self, canvas_w: u32, canvas_h: u32) -> Option<Self> {
+        if canvas_w == 0 || canvas_h == 0 || self.width == 0 || self.height == 0 {
+            return None;
+        }
+        if self.x >= canvas_w || self.y >= canvas_h {
+            return None;
+        }
+        let max_w = canvas_w - self.x;
+        let max_h = canvas_h - self.y;
+        let width = self.width.min(max_w);
+        let height = self.height.min(max_h);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        Some(Self {
+            x: self.x,
+            y: self.y,
+            width,
+            height,
+        })
+    }
+
+    /// 由浮点包围盒 `[min_x, max_x] × [min_y, max_y]` 向外扩展 `pad` 像素并裁剪到画布范围
+    pub fn from_bounds_clamped(
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+        pad: f32,
+        canvas_w: u32,
+        canvas_h: u32,
+    ) -> Option<Self> {
+        if canvas_w == 0
+            || canvas_h == 0
+            || !min_x.is_finite()
+            || !min_y.is_finite()
+            || !max_x.is_finite()
+            || !max_y.is_finite()
+        {
+            return None;
+        }
+        let pad = if pad.is_finite() { pad.max(0.0) } else { 0.0 };
+        let x0 = (min_x.min(max_x) - pad).floor().max(0.0);
+        let y0 = (min_y.min(max_y) - pad).floor().max(0.0);
+        let x1 = (min_x.max(max_x) + pad).ceil().min(canvas_w as f32);
+        let y1 = (min_y.max(max_y) + pad).ceil().min(canvas_h as f32);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let x = x0 as u32;
+        let y = y0 as u32;
+        let width = (x1 as u32).saturating_sub(x);
+        let height = (y1 as u32).saturating_sub(y);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        Some(Self {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    /// 计算两个非空脏矩形的最小包围并集
+    pub fn union(self, other: Self) -> Self {
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self.right().max(other.right());
+        let y1 = self.bottom().max(other.bottom());
+        Self {
+            x: x0,
+            y: y0,
+            width: x1.saturating_sub(x0),
+            height: y1.saturating_sub(y0),
+        }
+    }
+
+    /// 计算两个可选脏矩形的并集
+    pub fn union_opt(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
 }
 
 /// 软件光栅化输出帧（Premultiplied RGBA8888，天然适配 egui 与 Wayland `wl_shm`）
@@ -68,6 +186,34 @@ impl RenderedFrame {
         }
     }
 
+    /// 仅将指定脏矩形区域从 Premultiplied RGBA8888 转码写入同尺寸 BGRA8888 目标缓冲（如持久化 `MmapMut`）
+    pub fn write_bgra_premul_rect_into(&self, dst: &mut [u8], rect: DirtyRect) {
+        let Some(r) = rect.clamp(self.width, self.height) else {
+            return;
+        };
+        let row_bytes = (self.width as usize).saturating_mul(4);
+        let needed = row_bytes.saturating_mul(self.height as usize);
+        if self.rgba_premul.len() < needed || dst.len() < needed {
+            self.write_bgra_premul_into(dst);
+            return;
+        }
+        let x_start = (r.x as usize) * 4;
+        let x_end = (r.right() as usize) * 4;
+        for y in (r.y as usize)..(r.bottom() as usize) {
+            let row_off = y * row_bytes;
+            let src_slice = &self.rgba_premul[row_off + x_start..row_off + x_end];
+            let dst_slice = &mut dst[row_off + x_start..row_off + x_end];
+            let (src_chunks, _) = src_slice.as_chunks::<4>();
+            let (dst_chunks, _) = dst_slice.as_chunks_mut::<4>();
+            for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+                d[0] = s[2]; // B
+                d[1] = s[1]; // G
+                d[2] = s[0]; // R
+                d[3] = s[3]; // A
+            }
+        }
+    }
+
     /// 读取 `(x, y)` 处像素的 Premultiplied `[R, G, B, A]`
     pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
         if x >= self.width || y >= self.height {
@@ -83,10 +229,81 @@ impl RenderedFrame {
     }
 }
 
+#[derive(Default)]
+struct RendererCache {
+    pixmap: Option<Pixmap>,
+    prev_dirty: Option<DirtyRect>,
+    last_dirty: Option<DirtyRect>,
+    last_damage: Option<DirtyRect>,
+    pixmap_alloc_count: u64,
+}
+
+fn clear_pixmap_rect(pixmap: &mut Pixmap, rect: DirtyRect) {
+    let w = pixmap.width();
+    let h = pixmap.height();
+    let Some(r) = rect.clamp(w, h) else {
+        return;
+    };
+    let row_bytes = (w as usize) * 4;
+    let x_start = (r.x as usize) * 4;
+    let x_end = (r.right() as usize) * 4;
+    let data = pixmap.data_mut();
+    for y in (r.y as usize)..(r.bottom() as usize) {
+        let row_off = y * row_bytes;
+        data[row_off + x_start..row_off + x_end].fill(0);
+    }
+}
+
+fn copy_pixmap_rect_to_rgba(pixmap: &Pixmap, dst: &mut [u8], rect: DirtyRect) {
+    let w = pixmap.width();
+    let h = pixmap.height();
+    let Some(r) = rect.clamp(w, h) else {
+        return;
+    };
+    let row_bytes = (w as usize) * 4;
+    let x_start = (r.x as usize) * 4;
+    let x_end = (r.right() as usize) * 4;
+    let src = pixmap.data();
+    for y in (r.y as usize)..(r.bottom() as usize) {
+        let row_off = y * row_bytes;
+        dst[row_off + x_start..row_off + x_end]
+            .copy_from_slice(&src[row_off + x_start..row_off + x_end]);
+    }
+}
+
+fn is_rect_fully_transparent(pixmap: &Pixmap, rect: DirtyRect) -> bool {
+    let w = pixmap.width();
+    let h = pixmap.height();
+    let Some(r) = rect.clamp(w, h) else {
+        return true;
+    };
+    let row_bytes = (w as usize) * 4;
+    let x_start = (r.x as usize) * 4;
+    let x_end = (r.right() as usize) * 4;
+    let data = pixmap.data();
+    for y in (r.y as usize)..(r.bottom() as usize) {
+        let row_off = y * row_bytes;
+        let (chunks, _) = data[row_off + x_start..row_off + x_end].as_chunks::<4>();
+        if chunks.iter().any(|px| px[3] != 0) {
+            return false;
+        }
+    }
+    true
+}
+
 /// 后端无关软件渲染器（基于 `tiny-skia` + `ab_glyph` + 内置 5×7 位图 ASCII 回退）
-#[derive(Clone)]
 pub struct OverlayRenderer {
     font: Option<FontArc>,
+    cache: Mutex<RendererCache>,
+}
+
+impl Clone for OverlayRenderer {
+    fn clone(&self) -> Self {
+        Self {
+            font: self.font.clone(),
+            cache: Mutex::new(RendererCache::default()),
+        }
+    }
 }
 
 impl Default for OverlayRenderer {
@@ -99,18 +316,27 @@ impl OverlayRenderer {
     /// 创建渲染器并尝试自动探测本机常见无衬线 / CJK 字体；未找到时静默回退至内置位图字体
     pub fn new_with_system_fonts() -> Self {
         let font = discover_system_font();
-        Self { font }
+        Self {
+            font,
+            cache: Mutex::new(RendererCache::default()),
+        }
     }
 
     /// 创建仅使用内置 5×7 位图 ASCII 字体的零外部依赖渲染器（适合确定性离线单测）
     pub fn new_bitmap_only() -> Self {
-        Self { font: None }
+        Self {
+            font: None,
+            cache: Mutex::new(RendererCache::default()),
+        }
     }
 
     /// 使用调用方提供的 TTF/OTF 字体字节构造渲染器（如应用内嵌的无衬线 CJK 字体）
     pub fn with_font_bytes(bytes: Arc<[u8]>) -> Self {
         let font = FontArc::try_from_vec(bytes.to_vec()).ok();
-        Self { font }
+        Self {
+            font,
+            cache: Mutex::new(RendererCache::default()),
+        }
     }
 
     /// 运行时替换字体数据
@@ -126,6 +352,35 @@ impl OverlayRenderer {
 
     pub fn has_vector_font(&self) -> bool {
         self.font.is_some()
+    }
+
+    /// 最近一次渲染中非空图元的紧致像素包围盒（若上一帧全透明则为 `None`）
+    pub fn last_dirty_rect(&self) -> Option<DirtyRect> {
+        self.cache.lock().ok().and_then(|c| c.last_dirty)
+    }
+
+    /// 最近一次渲染的屏幕损伤区域（`union(prev_dirty, cur_dirty)`，尺寸变更或首帧为全画布）
+    pub fn last_damage_rect(&self) -> Option<DirtyRect> {
+        self.cache.lock().ok().and_then(|c| c.last_damage)
+    }
+
+    /// 内部复用的 `tiny_skia::Pixmap` 累计分配次数（用于测试尺寸不变时零重分配）
+    pub fn pixmap_alloc_count(&self) -> u64 {
+        self.cache
+            .lock()
+            .ok()
+            .map(|c| c.pixmap_alloc_count)
+            .unwrap_or(0)
+    }
+
+    /// 释放内部复用的 `Pixmap` 与脏矩形缓存（如暂停/隐藏浮层时释放大画布内存）
+    pub fn reset_cache(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.pixmap = None;
+            cache.prev_dirty = None;
+            cache.last_dirty = None;
+            cache.last_damage = None;
+        }
     }
 
     /// 使用视口默认的逻辑画布尺寸渲染场景
@@ -147,27 +402,146 @@ impl OverlayRenderer {
         viewport: &OverlayViewport,
         canvas_size: (u32, u32),
     ) -> RenderedFrame {
+        self.render_to_size_with_damage(scene, mask, viewport, canvas_size)
+            .0
+    }
+
+    /// 复用内部 `Pixmap` 并仅清空脏矩形区域进行渲染，同时返回本次屏幕损伤区域 `union(prev_dirty, cur_dirty)`。
+    pub fn render_to_size_with_damage(
+        &self,
+        scene: &OverlayScene,
+        mask: LayerMask,
+        viewport: &OverlayViewport,
+        canvas_size: (u32, u32),
+    ) -> (RenderedFrame, Option<DirtyRect>) {
         let w = canvas_size.0.max(1);
         let h = canvas_size.1.max(1);
-        let opacity = scene.opacity.clamp(0.0, 1.0);
+        let mut frame = RenderedFrame {
+            width: 0,
+            height: 0,
+            rgba_premul: Vec::new(),
+            is_fully_transparent: true,
+        };
+        let (_cur_dirty, damage) =
+            self.render_internal(scene, 1.0, mask, viewport, (w, h), &mut frame);
+        (frame, damage)
+    }
 
-        if !viewport.visible || opacity <= 0.0 || !mask.any() {
-            return RenderedFrame::transparent(w, h);
-        }
+    /// 零拷贝复用调用方 `RenderedFrame` 缓冲与内部 `Pixmap` 渲染，支持额外全局透明度倍率（无需克隆 `OverlayScene`）。
+    ///
+    /// 返回 `(cur_dirty, damage)`：
+    /// - `cur_dirty`：本帧非透明绘制内容的紧致像素包围盒（全透明时为 `None`）
+    /// - `damage`：相对上一帧发生变化的像素区域 `union(prev_dirty, cur_dirty)`（首帧或尺寸变化时为整画布）
+    pub fn render_to_size_with_opacity_into(
+        &self,
+        scene: &OverlayScene,
+        opacity_mul: f32,
+        mask: LayerMask,
+        viewport: &OverlayViewport,
+        canvas_size: (u32, u32),
+        out: &mut RenderedFrame,
+    ) -> (Option<DirtyRect>, Option<DirtyRect>) {
+        self.render_internal(scene, opacity_mul, mask, viewport, canvas_size, out)
+    }
 
-        let visible_items: Vec<&OverlayPrimitive> = scene
-            .items
-            .iter()
-            .filter(|item| mask.is_enabled(item.layer))
-            .map(|item| &item.primitive)
-            .collect();
+    fn render_internal(
+        &self,
+        scene: &OverlayScene,
+        opacity_mul: f32,
+        mask: LayerMask,
+        viewport: &OverlayViewport,
+        canvas_size: (u32, u32),
+        out: &mut RenderedFrame,
+    ) -> (Option<DirtyRect>, Option<DirtyRect>) {
+        let w = canvas_size.0.max(1);
+        let h = canvas_size.1.max(1);
+        let opacity = (scene.opacity * opacity_mul).clamp(0.0, 1.0);
+        let byte_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
 
+        let visible_items: Vec<&OverlayPrimitive> =
+            if viewport.visible && opacity > 0.0 && mask.any() {
+                scene
+                    .items
+                    .iter()
+                    .filter(|item| mask.is_enabled(item.layer))
+                    .map(|item| &item.primitive)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let size_matches = cache
+            .pixmap
+            .as_ref()
+            .is_some_and(|pm| pm.width() == w && pm.height() == h);
+        let prev_dirty = if size_matches { cache.prev_dirty } else { None };
+
+        let out_matches =
+            out.width == w && out.height == h && out.rgba_premul.len() == byte_len && size_matches;
+
+        // Fast empty/hidden frame path: clear only `prev_dirty` in cached pixmap & output buffer.
         if visible_items.is_empty() {
-            return RenderedFrame::transparent(w, h);
+            if let Some(prev) = prev_dirty {
+                if let Some(ref mut pm) = cache.pixmap {
+                    clear_pixmap_rect(pm, prev);
+                }
+                if out_matches && let Some(ref pm) = cache.pixmap {
+                    copy_pixmap_rect_to_rgba(pm, &mut out.rgba_premul, prev);
+                }
+            }
+            if !out_matches {
+                out.width = w;
+                out.height = h;
+                if out.rgba_premul.len() == byte_len {
+                    out.rgba_premul.fill(0);
+                } else {
+                    out.rgba_premul = vec![0u8; byte_len];
+                }
+            }
+            out.is_fully_transparent = true;
+            let damage = if size_matches {
+                prev_dirty
+            } else {
+                Some(DirtyRect::full(w, h))
+            };
+            cache.prev_dirty = None;
+            cache.last_dirty = None;
+            cache.last_damage = damage;
+            return (None, damage);
         }
 
-        let Some(mut pixmap) = Pixmap::new(w, h) else {
-            return RenderedFrame::transparent(w, h);
+        let resized = !size_matches;
+        if resized {
+            let Some(pm) = Pixmap::new(w, h) else {
+                out.width = w;
+                out.height = h;
+                out.rgba_premul = vec![0u8; byte_len];
+                out.is_fully_transparent = true;
+                cache.pixmap = None;
+                cache.prev_dirty = None;
+                cache.last_dirty = None;
+                cache.last_damage = Some(DirtyRect::full(w, h));
+                return (None, Some(DirtyRect::full(w, h)));
+            };
+            cache.pixmap = Some(pm);
+            cache.pixmap_alloc_count = cache.pixmap_alloc_count.saturating_add(1);
+        } else if let Some(prev) = prev_dirty
+            && let Some(ref mut pm) = cache.pixmap
+        {
+            clear_pixmap_rect(pm, prev);
+        }
+
+        let Some(ref mut pixmap) = cache.pixmap else {
+            out.width = w;
+            out.height = h;
+            out.rgba_premul = vec![0u8; byte_len];
+            out.is_fully_transparent = true;
+            return (None, Some(DirtyRect::full(w, h)));
         };
 
         let render_scale = if viewport.mon_w > 0.0 {
@@ -177,18 +551,46 @@ impl OverlayRenderer {
         };
         let ui_scale = (render_scale as f32).clamp(0.45, 2.5);
 
+        let mut cur_dirty: Option<DirtyRect> = None;
         for prim in visible_items {
-            self.draw_primitive(&mut pixmap, prim, viewport, render_scale, ui_scale, opacity);
+            let prim_dirty =
+                self.draw_primitive(pixmap, prim, viewport, render_scale, ui_scale, opacity);
+            cur_dirty = DirtyRect::union_opt(cur_dirty, prim_dirty);
         }
 
-        let data = pixmap.take();
-        let is_fully_transparent = data.as_chunks::<4>().0.iter().all(|px| px[3] == 0);
-        RenderedFrame {
-            width: w,
-            height: h,
-            rgba_premul: data,
-            is_fully_transparent,
+        let is_fully_transparent =
+            cur_dirty.is_none_or(|rect| is_rect_fully_transparent(pixmap, rect));
+        let effective_cur_dirty = if is_fully_transparent {
+            None
+        } else {
+            cur_dirty
+        };
+        let region_changed = DirtyRect::union_opt(prev_dirty, cur_dirty);
+        let damage = if resized {
+            Some(DirtyRect::full(w, h))
+        } else {
+            region_changed
+        };
+
+        if out_matches {
+            if let Some(copy_rect) = region_changed {
+                copy_pixmap_rect_to_rgba(pixmap, &mut out.rgba_premul, copy_rect);
+            }
+        } else {
+            out.width = w;
+            out.height = h;
+            if out.rgba_premul.len() == byte_len {
+                out.rgba_premul.copy_from_slice(pixmap.data());
+            } else {
+                out.rgba_premul = pixmap.data().to_vec();
+            }
         }
+        out.is_fully_transparent = is_fully_transparent;
+
+        cache.prev_dirty = cur_dirty;
+        cache.last_dirty = effective_cur_dirty;
+        cache.last_damage = damage;
+        (effective_cur_dirty, damage)
     }
 
     /// 精确测量场景中首个 `HudCard` 的卡片外框与底部 Sparkline 绘图区垂直位置（与实际渲染共用完全一致的几何公式）
@@ -359,7 +761,9 @@ impl OverlayRenderer {
         render_scale: f64,
         ui_scale: f32,
         opacity: f32,
-    ) {
+    ) -> Option<DirtyRect> {
+        let cw_u = pixmap.width();
+        let ch_u = pixmap.height();
         match prim {
             OverlayPrimitive::Rect {
                 space,
@@ -374,13 +778,16 @@ impl OverlayRenderer {
                 let (rx, ry, rw, rh) =
                     viewport.map_rect(*space, *x, *y, *width, *height, render_scale);
                 if !is_finite_rect(rx, ry, rw, rh) || rw <= 0.0 || rh <= 0.0 {
-                    return;
+                    return None;
                 }
                 let r = (*radius * ui_scale).max(0.0);
                 if let Some(fill_col) = fill {
                     fill_rounded_rect(pixmap, rx, ry, rw, rh, r, fill_col.scale_alpha(opacity));
                 }
+                let mut extra_pad = 2.0f32;
                 if let Some((stroke_col, stroke_w, style)) = stroke {
+                    let sw = (*stroke_w * ui_scale).max(1.0);
+                    extra_pad = extra_pad.max(sw * 0.5 + 2.0);
                     stroke_rounded_rect(
                         pixmap,
                         rx,
@@ -389,10 +796,14 @@ impl OverlayRenderer {
                         rh,
                         r,
                         stroke_col.scale_alpha(opacity),
-                        (*stroke_w * ui_scale).max(1.0),
+                        sw,
                         *style,
                     );
                 }
+                if fill.is_none() && stroke.is_none() {
+                    return None;
+                }
+                DirtyRect::from_bounds_clamped(rx, ry, rx + rw, ry + rh, extra_pad, cw_u, ch_u)
             }
 
             OverlayPrimitive::Crosshair {
@@ -405,7 +816,7 @@ impl OverlayRenderer {
             } => {
                 let (cx, cy) = viewport.map_point(*space, *x, *y, render_scale);
                 if !cx.is_finite() || !cy.is_finite() {
-                    return;
+                    return None;
                 }
                 let r = (*radius * ui_scale).max(3.0);
                 let sw = (*stroke_width * ui_scale).max(1.0);
@@ -425,6 +836,16 @@ impl OverlayRenderer {
                     sw,
                     StrokeStyle::Solid,
                 );
+                let reach = r.max(dot);
+                DirtyRect::from_bounds_clamped(
+                    cx - reach,
+                    cy - reach,
+                    cx + reach,
+                    cy + reach,
+                    sw + 2.0,
+                    cw_u,
+                    ch_u,
+                )
             }
 
             OverlayPrimitive::Line {
@@ -440,8 +861,9 @@ impl OverlayRenderer {
                 let (ax, ay) = viewport.map_point(*space, *x0, *y0, render_scale);
                 let (bx, by) = viewport.map_point(*space, *x1, *y1, render_scale);
                 if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
-                    return;
+                    return None;
                 }
+                let sw = (*stroke_width * ui_scale).max(1.0);
                 draw_line(
                     pixmap,
                     ax,
@@ -449,9 +871,18 @@ impl OverlayRenderer {
                     bx,
                     by,
                     color.scale_alpha(opacity),
-                    (*stroke_width * ui_scale).max(1.0),
+                    sw,
                     *style,
                 );
+                DirtyRect::from_bounds_clamped(
+                    ax.min(bx),
+                    ay.min(by),
+                    ax.max(bx),
+                    ay.max(by),
+                    sw + 2.0,
+                    cw_u,
+                    ch_u,
+                )
             }
 
             OverlayPrimitive::Polyline {
@@ -462,7 +893,7 @@ impl OverlayRenderer {
                 fill_bottom,
             } => {
                 if points.is_empty() {
-                    return;
+                    return None;
                 }
                 let mapped: Vec<(f32, f32)> = points
                     .iter()
@@ -472,19 +903,29 @@ impl OverlayRenderer {
                     })
                     .collect();
                 if mapped.is_empty() {
-                    return;
+                    return None;
                 }
                 let mapped_fill = fill_bottom.and_then(|(by, fc)| {
                     let (_, my) = viewport.map_point(*space, 0.0, by, render_scale);
                     my.is_finite().then_some((my, fc.scale_alpha(opacity)))
                 });
-                draw_polyline(
-                    pixmap,
-                    &mapped,
-                    color.scale_alpha(opacity),
-                    (*stroke_width * ui_scale).max(1.0),
-                    mapped_fill,
-                );
+                let sw = (*stroke_width * ui_scale).max(1.0);
+                draw_polyline(pixmap, &mapped, color.scale_alpha(opacity), sw, mapped_fill);
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for &(px, py) in &mapped {
+                    min_x = min_x.min(px);
+                    min_y = min_y.min(py);
+                    max_x = max_x.max(px);
+                    max_y = max_y.max(py);
+                }
+                if let Some((by, _)) = mapped_fill {
+                    min_y = min_y.min(by);
+                    max_y = max_y.max(by);
+                }
+                DirtyRect::from_bounds_clamped(min_x, min_y, max_x, max_y, sw + 3.0, cw_u, ch_u)
             }
 
             OverlayPrimitive::Sparkline {
@@ -500,7 +941,7 @@ impl OverlayRenderer {
                 let (sx, sy, sw, sh) =
                     viewport.map_rect(*space, *x, *y, *width, *height, render_scale);
                 if !is_finite_rect(sx, sy, sw, sh) || sw <= 4.0 || sh <= 4.0 {
-                    return;
+                    return None;
                 }
                 draw_sparkline_box(
                     pixmap,
@@ -514,6 +955,7 @@ impl OverlayRenderer {
                     ui_scale,
                     opacity,
                 );
+                DirtyRect::from_bounds_clamped(sx, sy, sx + sw, sy + sh, 4.0, cw_u, ch_u)
             }
 
             OverlayPrimitive::Label {
@@ -528,11 +970,11 @@ impl OverlayRenderer {
                 radius,
             } => {
                 if text.is_empty() {
-                    return;
+                    return None;
                 }
                 let (lx, ly) = viewport.map_point(*space, *x, *y, render_scale);
                 if !lx.is_finite() || !ly.is_finite() {
-                    return;
+                    return None;
                 }
                 let px_size = (*font_size * ui_scale).clamp(8.0, 48.0);
                 let pad_x = (padding.0 * ui_scale).max(2.0);
@@ -549,6 +991,7 @@ impl OverlayRenderer {
                 let by = ly.clamp(edge_pad, (ch - box_h - edge_pad).max(edge_pad));
 
                 let r = (*radius * ui_scale).max(0.0);
+                let stroke_w = (1.2 * ui_scale).max(1.0);
                 fill_rounded_rect(
                     pixmap,
                     bx,
@@ -566,7 +1009,7 @@ impl OverlayRenderer {
                     box_h,
                     r,
                     text_color.with_alpha(175).scale_alpha(opacity),
-                    (1.2 * ui_scale).max(1.0),
+                    stroke_w,
                     StrokeStyle::Solid,
                 );
                 self.draw_text(
@@ -577,6 +1020,15 @@ impl OverlayRenderer {
                     px_size,
                     text_color.scale_alpha(opacity),
                 );
+                DirtyRect::from_bounds_clamped(
+                    bx,
+                    by,
+                    bx + box_w,
+                    by + box_h,
+                    stroke_w + 4.0,
+                    cw_u,
+                    ch_u,
+                )
             }
 
             OverlayPrimitive::Grid {
@@ -598,7 +1050,7 @@ impl OverlayRenderer {
                 let (gx, gy, gw, gh) =
                     viewport.map_rect(*space, *x, *y, *width, *height, render_scale);
                 if !is_finite_rect(gx, gy, gw, gh) || gw <= 1.0 || gh <= 1.0 {
-                    return;
+                    return None;
                 }
                 let sw = (*stroke_width * ui_scale).max(1.0);
                 if let Some(fill_col) = fill {
@@ -698,6 +1150,7 @@ impl OverlayRenderer {
                         self.draw_text(pixmap, text, cx + 2.0, cy + 1.0, font_sz, label_fg);
                     }
                 }
+                DirtyRect::from_bounds_clamped(gx, gy, gx + gw, gy + gh, sw + 4.0, cw_u, ch_u)
             }
 
             OverlayPrimitive::HudCard {
@@ -711,9 +1164,7 @@ impl OverlayRenderer {
                 width,
                 sparkline,
             } => {
-                let Some((wx, wy, ww, wh)) = viewport.clipped_window_rect_logical() else {
-                    return;
-                };
+                let (wx, wy, ww, wh) = viewport.clipped_window_rect_logical()?;
                 let rs = render_scale as f32;
                 let vx = wx * rs;
                 let vy = wy * rs;
@@ -1247,6 +1698,7 @@ impl OverlayRenderer {
                         );
                     }
                 }
+                DirtyRect::from_bounds_clamped(x, y, x + card_w, y + card_h, 4.0, cw_u, ch_u)
             }
         }
     }

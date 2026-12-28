@@ -7,7 +7,7 @@ pub mod renderer;
 pub mod scene;
 pub mod viewport;
 
-pub use renderer::{HudCardLayoutMetrics, OverlayRenderer, RenderedFrame};
+pub use renderer::{DirtyRect, HudCardLayoutMetrics, OverlayRenderer, RenderedFrame};
 pub use scene::{
     Color, CoordSpace, HudAnchor, HudRow, HudRowStyle, HudSparkline, LayerMask, OverlayItem,
     OverlayLayer, OverlayPrimitive, OverlayScene, SparklineSeries, StrokeStyle,

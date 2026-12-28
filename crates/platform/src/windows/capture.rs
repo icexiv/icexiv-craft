@@ -3,6 +3,8 @@
 //! 2. [`PrintWindowFrameSource`]: `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)` with cached GDI resources
 //! 3. [`BitBltFrameSource`]: `BitBlt(SRCCOPY)` with cached GDI resources
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -197,7 +199,10 @@ impl WgcSession {
         Ok(tex)
     }
 
-    fn grab(&mut self) -> Result<RawFrame, PlatformError> {
+    fn grab(&mut self, stop: Option<&AtomicBool>) -> Result<RawFrame, PlatformError> {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Err(PlatformError::CaptureFailed("WGC 抓帧已取消".to_string()));
+        }
         let hwnd = HWND(self.hwnd_raw as *mut core::ffi::c_void);
         let client_geo = query_client_rect_screen(hwnd)
             .ok_or_else(|| PlatformError::CaptureFailed("目标窗口句柄已失效".to_string()))?;
@@ -211,6 +216,9 @@ impl WgcSession {
         let deadline = Instant::now() + Duration::from_millis(250);
         let mut latest_frame = None;
         loop {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                return Err(PlatformError::CaptureFailed("WGC 抓帧已取消".to_string()));
+            }
             match self.frame_pool.TryGetNextFrame() {
                 Ok(frame) => {
                     if let Some(prev) = latest_frame.replace(frame) {
@@ -357,11 +365,15 @@ fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext), Platform
 #[derive(Default)]
 pub struct WgcFrameSource {
     session: Option<WgcSession>,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl WgcFrameSource {
     pub fn new() -> Self {
-        Self { session: None }
+        Self {
+            session: None,
+            stop: None,
+        }
     }
 }
 
@@ -387,11 +399,15 @@ impl FrameSource for WgcFrameSource {
             .session
             .as_mut()
             .ok_or_else(|| PlatformError::WindowNotFound("WGC 尚未打开目标窗口".to_string()))?;
-        session.grab()
+        session.grab(self.stop.as_deref())
     }
 
     fn close(&mut self) {
         self.session = None;
+    }
+
+    fn set_stop_flag(&mut self, stop: Option<Arc<AtomicBool>>) {
+        self.stop = stop;
     }
 }
 

@@ -3,7 +3,8 @@
 
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -726,6 +727,8 @@ impl FramePostProcessor {
 // 3. Pluggable CapturePipeline (auto-open, priority fallback, self-heal)
 // ═══════════════════════════════════════════════════════════════════════════════
 
+const DEFAULT_GEOMETRY_CACHE_TTL: Duration = Duration::from_millis(100);
+
 /// Pluggable read-only window capture pipeline shared across all operating systems.
 pub struct CapturePipeline<I: WindowInspector> {
     inspector: I,
@@ -739,6 +742,9 @@ pub struct CapturePipeline<I: WindowInspector> {
     last_backend_name: Option<&'static str>,
     last_elapsed: Option<Duration>,
     last_buffer_to_game_scale: f32,
+    stop_flag: Option<Arc<AtomicBool>>,
+    last_target_geometry: Option<(String, TargetWindowGeometry, Instant)>,
+    geometry_cache_ttl: Duration,
     post_processor: FramePostProcessor,
 }
 
@@ -760,6 +766,9 @@ impl<I: WindowInspector> CapturePipeline<I> {
             last_backend_name: None,
             last_elapsed: None,
             last_buffer_to_game_scale: 1.0,
+            stop_flag: None,
+            last_target_geometry: None,
+            geometry_cache_ttl: DEFAULT_GEOMETRY_CACHE_TTL,
             post_processor: FramePostProcessor::new(),
         }
     }
@@ -767,6 +776,39 @@ impl<I: WindowInspector> CapturePipeline<I> {
     pub fn with_preference(mut self, preference: CaptureBackendPreference) -> Self {
         self.preference = preference;
         self
+    }
+
+    /// Configure the TTL for caching `query_window()` geometry between `capture_frame()`
+    /// and a same-frame `target_geometry()` call (default `100ms`).
+    pub fn with_geometry_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.geometry_cache_ttl = ttl;
+        self
+    }
+
+    /// Install an optional cooperative cancellation flag propagated to every [`FrameSource`].
+    pub fn set_stop_flag(&mut self, stop: Option<Arc<AtomicBool>>) {
+        self.stop_flag = stop.clone();
+        for src in &mut self.sources {
+            src.set_stop_flag(stop.clone());
+        }
+    }
+
+    /// Return the most recently observed target window geometry cached during `capture_frame()`.
+    pub fn last_target_geometry(&self) -> Option<TargetWindowGeometry> {
+        let bound = self.bound_window.as_ref()?;
+        let (cached_id, geom, _) = self.last_target_geometry.as_ref()?;
+        (cached_id == &bound.native_id).then_some(*geom)
+    }
+
+    /// Explicitly clear any cached target geometry so the next `target_geometry()` queries live OS state.
+    pub fn invalidate_geometry_cache(&mut self) {
+        self.last_target_geometry = None;
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     pub fn preference(&self) -> CaptureBackendPreference {
@@ -979,13 +1021,21 @@ impl<I: WindowInspector> CapturePipeline<I> {
         };
 
         match self.inspector.query_window(&bound.native_id) {
-            Ok(snap) if snapshot_matches_selector(&snap, &selector) => Ok(bound),
+            Ok(snap) if snapshot_matches_selector(&snap, &selector) => {
+                self.last_target_geometry =
+                    Some((bound.native_id.clone(), snap.client_rect, Instant::now()));
+                Ok(bound)
+            }
             Ok(_) | Err(PlatformError::WindowNotFound(_)) => {
                 self.close_active_source();
                 self.bound_window = None;
+                self.last_target_geometry = None;
                 self.connect(&selector)
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                self.last_target_geometry = None;
+                Err(err)
+            }
         }
     }
 }
@@ -1009,6 +1059,7 @@ impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
 
         self.close_active_source();
         self.bound_window = None;
+        self.last_target_geometry = None;
         self.open_preferred_source(&matched.native_id)?;
         self.bound_selector = Some(selector.clone());
         self.bound_window = Some(matched.clone());
@@ -1016,13 +1067,23 @@ impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
     }
 
     fn capture_frame(&mut self) -> Result<CapturedFrame, PlatformError> {
+        if self.is_stopped() {
+            return Err(PlatformError::CaptureFailed("抓帧已取消".to_string()));
+        }
         let bound = self.ensure_bound_window_valid()?;
         let start = Instant::now();
 
         let (raw, backend_id, display_name) = match self.grab_with_fallback(&bound.native_id) {
             Ok(res) => res,
-            Err(err @ PlatformError::PermissionDenied(_)) => return Err(err),
+            Err(err @ PlatformError::PermissionDenied(_)) => {
+                self.last_target_geometry = None;
+                return Err(err);
+            }
             Err(first_err) => {
+                self.last_target_geometry = None;
+                if self.is_stopped() {
+                    return Err(first_err);
+                }
                 // Self-heal once if the window handle/address changed.
                 if let Some(selector) = self.bound_selector.clone()
                     && self.connect(&selector).is_ok()
@@ -1062,6 +1123,13 @@ impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
         let Some(bound) = &self.bound_window else {
             return Ok(None);
         };
+        if !self.geometry_cache_ttl.is_zero()
+            && let Some((ref cached_id, geom, cached_at)) = self.last_target_geometry
+            && cached_id == &bound.native_id
+            && cached_at.elapsed() < self.geometry_cache_ttl
+        {
+            return Ok(Some(geom));
+        }
         match self.inspector.query_window(&bound.native_id) {
             Ok(snap) => {
                 if let Some(selector) = &self.bound_selector
@@ -1080,6 +1148,7 @@ impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
         self.close_active_source();
         self.bound_window = None;
         self.bound_selector = None;
+        self.last_target_geometry = None;
     }
 
     fn set_capture_preference(&mut self, preference: CaptureBackendPreference) {
@@ -1088,6 +1157,14 @@ impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
 
     fn capture_preference(&self) -> CaptureBackendPreference {
         self.preference
+    }
+
+    fn set_stop_flag(&mut self, stop: Option<Arc<AtomicBool>>) {
+        CapturePipeline::set_stop_flag(self, stop);
+    }
+
+    fn last_target_geometry(&self) -> Option<TargetWindowGeometry> {
+        CapturePipeline::last_target_geometry(self)
     }
 }
 
@@ -1139,6 +1216,7 @@ impl Default for OverlayCoordinatorInput {
 /// and viewport computation, and delegates only `set_rect` / `set_visible` / `present` to `OverlaySurface`.
 pub struct OverlayCoordinatorCore {
     renderer: OverlayRenderer,
+    frame_buf: RenderedFrame,
     applied_font_gen: u64,
     bound_selector: Option<WindowSelector>,
     bound_native_id: Option<String>,
@@ -1185,6 +1263,12 @@ impl OverlayCoordinatorCore {
     pub fn new(renderer: OverlayRenderer) -> Self {
         Self {
             renderer,
+            frame_buf: RenderedFrame {
+                width: 0,
+                height: 0,
+                rgba_premul: Vec::new(),
+                is_fully_transparent: true,
+            },
             applied_font_gen: 0,
             bound_selector: None,
             bound_native_id: None,
@@ -1198,6 +1282,13 @@ impl OverlayCoordinatorCore {
     pub fn reset_render_cache(&mut self) {
         self.last_rendered_key = None;
         self.surface_visible = false;
+        self.renderer.reset_cache();
+        self.frame_buf = RenderedFrame {
+            width: 0,
+            height: 0,
+            rgba_premul: Vec::new(),
+            is_fully_transparent: true,
+        };
     }
 
     fn resolve_snapshot(
@@ -1342,11 +1433,33 @@ impl OverlayCoordinatorCore {
         input: &OverlayCoordinatorInput,
         discovery_backoff: Duration,
     ) -> OverlayHostStatus {
+        let view = CoordinatorStepView {
+            enabled: input.enabled,
+            target_selector: &input.target_selector,
+            scene: &input.scene,
+            scene_generation: input.scene_generation,
+            opacity: input.opacity,
+            layer_mask: input.layer_mask,
+            frame_size_hint: input.frame_size_hint,
+            target_foreground_hint: input.target_foreground_hint,
+            font_bytes: input.font_bytes.as_deref(),
+            font_generation: input.font_generation,
+        };
+        self.step_view(inspector, surface, view, discovery_backoff)
+    }
+
+    fn step_view(
+        &mut self,
+        inspector: &dyn WindowInspector,
+        surface: &mut dyn OverlaySurface,
+        input: CoordinatorStepView<'_>,
+        discovery_backoff: Duration,
+    ) -> OverlayHostStatus {
         let backend = surface.backend_name();
         let target_label = input.target_selector.display_label();
 
         if input.font_generation != self.applied_font_gen {
-            if let Some(bytes) = &input.font_bytes {
+            if let Some(bytes) = input.font_bytes {
                 self.renderer.set_font_bytes(bytes);
             }
             self.applied_font_gen = input.font_generation;
@@ -1393,7 +1506,7 @@ impl OverlayCoordinatorCore {
         }
 
         let snapshot =
-            match self.resolve_snapshot(inspector, &input.target_selector, discovery_backoff) {
+            match self.resolve_snapshot(inspector, input.target_selector, discovery_backoff) {
                 Ok(snap) => snap,
                 Err(err) => {
                     if self.surface_visible {
@@ -1524,16 +1637,19 @@ impl OverlayCoordinatorCore {
         let mut last_error = None;
 
         if self.last_rendered_key.as_ref() != Some(&render_key) || !self.surface_visible {
-            let mut scene = input.scene.clone();
-            scene.opacity = (scene.opacity * input.opacity).clamp(0.0, 1.0);
-            let frame: RenderedFrame =
-                self.renderer
-                    .render_to_size(&scene, input.layer_mask, &vp, canvas_size);
+            let (cur_dirty, _damage) = self.renderer.render_to_size_with_opacity_into(
+                input.scene,
+                input.opacity,
+                input.layer_mask,
+                &vp,
+                canvas_size,
+                &mut self.frame_buf,
+            );
 
             if let Err(err) = surface
                 .set_rect(snap.client_rect)
                 .and_then(|()| surface.set_visible(true))
-                .and_then(|()| surface.present(&frame))
+                .and_then(|()| surface.present_with_damage(&self.frame_buf, cur_dirty))
             {
                 last_error = Some(err.to_string());
             } else {
@@ -1560,6 +1676,19 @@ impl OverlayCoordinatorCore {
     }
 }
 
+struct CoordinatorStepView<'a> {
+    enabled: bool,
+    target_selector: &'a WindowSelector,
+    scene: &'a OverlayScene,
+    scene_generation: u64,
+    opacity: f32,
+    layer_mask: LayerMask,
+    frame_size_hint: Option<(u32, u32)>,
+    target_foreground_hint: Option<bool>,
+    font_bytes: Option<&'a [u8]>,
+    font_generation: u64,
+}
+
 type InspectorFactory = Box<dyn Fn() -> Box<dyn WindowInspector> + Send + Sync>;
 type SurfaceFactory = Box<
     dyn Fn(&PlatformHostConfig) -> Result<Box<dyn OverlaySurface>, PlatformError> + Send + Sync,
@@ -1567,9 +1696,46 @@ type SurfaceFactory = Box<
 type EventWatcherFactory =
     Box<dyn Fn() -> Result<Box<dyn OverlayEventWatcher>, PlatformError> + Send + Sync>;
 
+#[derive(Clone)]
+struct SharedCoordinatorInput {
+    enabled: bool,
+    paused: bool,
+    target_selector: WindowSelector,
+    scene: Arc<OverlayScene>,
+    scene_generation: u64,
+    opacity: f32,
+    layer_mask: LayerMask,
+    frame_size_hint: Option<(u32, u32)>,
+    target_foreground_hint: Option<bool>,
+    font_bytes: Option<Arc<[u8]>>,
+    font_generation: u64,
+}
+
+impl SharedCoordinatorInput {
+    fn new(target_selector: WindowSelector) -> Self {
+        Self {
+            enabled: false,
+            paused: false,
+            target_selector,
+            scene: Arc::new(OverlayScene::new()),
+            scene_generation: 0,
+            opacity: 0.88,
+            layer_mask: LayerMask::all(),
+            frame_size_hint: None,
+            target_foreground_hint: None,
+            font_bytes: None,
+            font_generation: 0,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.enabled && !self.paused
+    }
+}
+
 struct CoordinatorShared {
     config: PlatformHostConfig,
-    input: OverlayCoordinatorInput,
+    input: SharedCoordinatorInput,
     shutdown: bool,
     status: OverlayHostStatus,
 }
@@ -1578,12 +1744,14 @@ struct CoordinatorShared {
 /// and [`OverlaySurface`].
 ///
 /// Safe by default: starts disabled and never instantiates an OS surface or spawns a background
-/// thread until `set_enabled(true)` is called.
+/// thread until `set_enabled(true)` (while unpaused) is called. When disabled or paused, destroys
+/// the native surface and blocks on a [`Condvar`] (0 wakeups/sec, 0.0% CPU).
 pub struct OverlayCoordinator {
     backend: &'static str,
     tick_interval: Duration,
     discovery_backoff: Duration,
     shared: Arc<Mutex<CoordinatorShared>>,
+    wake: Arc<Condvar>,
     inspector_factory: Arc<InspectorFactory>,
     surface_factory: Arc<SurfaceFactory>,
     watcher_factory: Option<Arc<EventWatcherFactory>>,
@@ -1599,10 +1767,7 @@ impl OverlayCoordinator {
     ) -> Self {
         let initial_target = config.initial_target.clone().unwrap_or_default();
         let target_label = initial_target.display_label();
-        let input = OverlayCoordinatorInput {
-            target_selector: initial_target,
-            ..OverlayCoordinatorInput::default()
-        };
+        let input = SharedCoordinatorInput::new(initial_target);
         let status = OverlayHostStatus {
             backend,
             target_window_class: target_label,
@@ -1610,14 +1775,15 @@ impl OverlayCoordinator {
         };
         Self {
             backend,
-            tick_interval: Duration::from_millis(33),
-            discovery_backoff: Duration::from_millis(250),
+            tick_interval: Duration::from_millis(60),
+            discovery_backoff: Duration::from_millis(1000),
             shared: Arc::new(Mutex::new(CoordinatorShared {
                 config,
                 input,
                 shutdown: false,
                 status,
             })),
+            wake: Arc::new(Condvar::new()),
             inspector_factory: Arc::new(inspector_factory),
             surface_factory: Arc::new(surface_factory),
             watcher_factory: None,
@@ -1640,6 +1806,38 @@ impl OverlayCoordinator {
         self
     }
 
+    /// Temporarily pause or resume overlay presentation without altering `enabled`.
+    ///
+    /// When `paused == true`, the worker thread immediately destroys the native surface (releasing
+    /// `/dev/shm` buffers) and sleeps cleanly on a [`Condvar`] with zero CPU usage.
+    pub fn set_paused(&self, paused: bool) {
+        let should_start = if let Ok(mut g) = self.shared.lock() {
+            if g.input.paused == paused {
+                return;
+            }
+            g.input.paused = paused;
+            if paused {
+                g.status.connected = false;
+                g.status.surface_active = false;
+                g.status.bound_output = None;
+                g.status.target_visible = false;
+                g.status.last_error = None;
+            }
+            self.wake.notify_all();
+            !paused && g.input.enabled && !g.shutdown
+        } else {
+            false
+        };
+        if should_start {
+            self.ensure_worker_started();
+        }
+    }
+
+    /// Whether overlay presentation is currently paused.
+    pub fn is_paused(&self) -> bool {
+        self.shared.lock().map(|g| g.input.paused).unwrap_or(false)
+    }
+
     fn ensure_worker_started(&self) {
         let Ok(mut guard) = self.worker.lock() else {
             return;
@@ -1648,6 +1846,7 @@ impl OverlayCoordinator {
             return;
         }
         let shared = Arc::clone(&self.shared);
+        let wake = Arc::clone(&self.wake);
         let inspector_factory = Arc::clone(&self.inspector_factory);
         let surface_factory = Arc::clone(&self.surface_factory);
         let watcher_factory = self.watcher_factory.clone();
@@ -1670,6 +1869,7 @@ impl OverlayCoordinator {
         if let Ok(handle) = thread::Builder::new().name(thread_name).spawn(move || {
             run_coordinator_loop(
                 shared,
+                wake,
                 inspector_factory,
                 surface_factory,
                 watcher_factory,
@@ -1694,7 +1894,7 @@ impl OverlayBackend for OverlayCoordinator {
     }
 
     fn set_enabled(&self, enabled: bool) {
-        if let Ok(mut g) = self.shared.lock() {
+        let should_start = if let Ok(mut g) = self.shared.lock() {
             g.input.enabled = enabled;
             g.status.enabled = enabled;
             if !enabled {
@@ -1704,14 +1904,26 @@ impl OverlayBackend for OverlayCoordinator {
                 g.status.target_visible = false;
                 g.status.last_error = None;
             }
-        }
-        if enabled {
+            self.wake.notify_all();
+            enabled && !g.input.paused && !g.shutdown
+        } else {
+            false
+        };
+        if should_start {
             self.ensure_worker_started();
         }
     }
 
     fn is_enabled(&self) -> bool {
         self.shared.lock().map(|g| g.input.enabled).unwrap_or(false)
+    }
+
+    fn set_paused(&self, paused: bool) {
+        OverlayCoordinator::set_paused(self, paused);
+    }
+
+    fn is_paused(&self) -> bool {
+        OverlayCoordinator::is_paused(self)
     }
 
     fn set_target(&self, selector: WindowSelector) {
@@ -1721,15 +1933,17 @@ impl OverlayBackend for OverlayCoordinator {
             g.status.target_window_class = selector.display_label();
             g.input.target_selector = selector;
             g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+            self.wake.notify_all();
         }
     }
 
     fn update_scene(&self, scene: OverlayScene) {
         if let Ok(mut g) = self.shared.lock()
-            && g.input.scene != scene
+            && *g.input.scene != scene
         {
-            g.input.scene = scene;
+            g.input.scene = Arc::new(scene);
             g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+            self.wake.notify_all();
         }
     }
 
@@ -1740,6 +1954,7 @@ impl OverlayBackend for OverlayCoordinator {
         {
             g.input.opacity = clamped;
             g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+            self.wake.notify_all();
         }
     }
 
@@ -1749,6 +1964,7 @@ impl OverlayBackend for OverlayCoordinator {
         {
             g.input.layer_mask = mask;
             g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+            self.wake.notify_all();
         }
     }
 
@@ -1758,6 +1974,7 @@ impl OverlayBackend for OverlayCoordinator {
         {
             g.input.frame_size_hint = frame_size;
             g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+            self.wake.notify_all();
         }
     }
 
@@ -1766,6 +1983,7 @@ impl OverlayBackend for OverlayCoordinator {
             g.input.font_bytes = bytes;
             g.input.font_generation = g.input.font_generation.wrapping_add(1);
             g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+            self.wake.notify_all();
         }
     }
 
@@ -1775,6 +1993,7 @@ impl OverlayBackend for OverlayCoordinator {
         {
             g.input.target_foreground_hint = Some(is_foreground);
             g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+            self.wake.notify_all();
         }
     }
 
@@ -1794,6 +2013,7 @@ impl OverlayBackend for OverlayCoordinator {
             g.status.surface_active = false;
             g.status.bound_output = None;
             g.status.target_visible = false;
+            self.wake.notify_all();
         }
         if let Ok(mut worker) = self.worker.lock()
             && let Some(handle) = worker.take()
@@ -1803,8 +2023,24 @@ impl OverlayBackend for OverlayCoordinator {
     }
 }
 
+fn wait_for_tick_or_change(
+    shared: &Mutex<CoordinatorShared>,
+    wake: &Condvar,
+    timeout: Duration,
+    last_scene_gen: u64,
+) {
+    let Ok(g) = shared.lock() else {
+        return;
+    };
+    if g.shutdown || !g.input.is_active() || g.input.scene_generation != last_scene_gen {
+        return;
+    }
+    let _ = wake.wait_timeout(g, timeout);
+}
+
 fn run_coordinator_loop(
     shared: Arc<Mutex<CoordinatorShared>>,
+    wake: Arc<Condvar>,
     inspector_factory: Arc<InspectorFactory>,
     surface_factory: Arc<SurfaceFactory>,
     watcher_factory: Option<Arc<EventWatcherFactory>>,
@@ -1812,7 +2048,7 @@ fn run_coordinator_loop(
     discovery_backoff: Duration,
 ) {
     const RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
-    const EVENT_FALLBACK_POLL: Duration = Duration::from_millis(200);
+    const EVENT_FALLBACK_POLL: Duration = Duration::from_millis(1000);
 
     let inspector = (inspector_factory)();
     let mut core = OverlayCoordinatorCore::new(OverlayRenderer::new_with_system_fonts());
@@ -1827,25 +2063,52 @@ fn run_coordinator_loop(
             let Ok(g) = shared.lock() else {
                 break;
             };
-            (g.config.clone(), g.input.clone(), g.shutdown)
+            if !g.shutdown && !g.input.is_active() {
+                // Release native surface, /dev/shm buffers, and cached Pixmap before blocking.
+                drop(g);
+                if let Some(mut s) = surface.take() {
+                    s.shutdown();
+                }
+                watcher = None;
+                core.reset_render_cache();
+
+                let Ok(mut g) = shared.lock() else {
+                    break;
+                };
+                if !g.input.is_active() {
+                    g.status.connected = false;
+                    g.status.surface_active = false;
+                    g.status.bound_output = None;
+                    g.status.target_visible = false;
+                    g.status.last_error = None;
+                }
+                while !g.shutdown && !g.input.is_active() {
+                    match wake.wait(g) {
+                        Ok(next_g) => g = next_g,
+                        Err(_) => return,
+                    }
+                }
+                if g.shutdown {
+                    break;
+                }
+                last_connect_attempt = Instant::now() - RECONNECT_BACKOFF;
+                last_geo_poll = Instant::now() - EVENT_FALLBACK_POLL;
+                last_scene_gen = u64::MAX;
+                (g.config.clone(), g.input.clone(), g.shutdown)
+            } else {
+                (g.config.clone(), g.input.clone(), g.shutdown)
+            }
         };
         if shutdown {
             break;
         }
-
-        if !input.enabled {
-            if let Some(mut s) = surface.take() {
-                s.shutdown();
-            }
-            watcher = None;
-            core.reset_render_cache();
-            thread::sleep(Duration::from_millis(50));
+        if !input.is_active() {
             continue;
         }
 
         if surface.is_none() {
             if last_connect_attempt.elapsed() < RECONNECT_BACKOFF {
-                thread::sleep(tick);
+                wait_for_tick_or_change(&shared, &wake, tick, last_scene_gen);
                 continue;
             }
             last_connect_attempt = Instant::now();
@@ -1857,19 +2120,21 @@ fn run_coordinator_loop(
                     last_geo_poll = Instant::now() - EVENT_FALLBACK_POLL;
                 }
                 Err(err) => {
-                    if let Ok(mut g) = shared.lock() {
+                    if let Ok(mut g) = shared.lock()
+                        && g.input.is_active()
+                    {
                         g.status.connected = false;
                         g.status.surface_active = false;
                         g.status.last_error = Some(err.to_string());
                     }
-                    thread::sleep(tick);
+                    wait_for_tick_or_change(&shared, &wake, tick, last_scene_gen);
                     continue;
                 }
             }
         }
 
         let Some(surf) = surface.as_deref_mut() else {
-            thread::sleep(tick);
+            wait_for_tick_or_change(&shared, &wake, tick, last_scene_gen);
             continue;
         };
 
@@ -1895,7 +2160,9 @@ fn run_coordinator_loop(
                 surf.shutdown();
                 surface = None;
                 watcher = None;
-                if let Ok(mut g) = shared.lock() {
+                if let Ok(mut g) = shared.lock()
+                    && g.input.is_active()
+                {
                     g.status.connected = false;
                     g.status.surface_active = false;
                     g.status.bound_output = None;
@@ -1903,18 +2170,30 @@ fn run_coordinator_loop(
                 }
                 continue;
             }
-            thread::sleep(tick);
+            wait_for_tick_or_change(&shared, &wake, tick, last_scene_gen);
             continue;
         }
 
         last_geo_poll = Instant::now();
         last_scene_gen = input.scene_generation;
 
-        let status = core.step(inspector.as_ref(), surf, &input, discovery_backoff);
+        let view = CoordinatorStepView {
+            enabled: input.is_active(),
+            target_selector: &input.target_selector,
+            scene: input.scene.as_ref(),
+            scene_generation: input.scene_generation,
+            opacity: input.opacity,
+            layer_mask: input.layer_mask,
+            frame_size_hint: input.frame_size_hint,
+            target_foreground_hint: input.target_foreground_hint,
+            font_bytes: input.font_bytes.as_deref(),
+            font_generation: input.font_generation,
+        };
+        let status = core.step_view(inspector.as_ref(), surf, view, discovery_backoff);
         let disconnected = !status.connected && status.last_error.is_some();
 
         if let Ok(mut g) = shared.lock()
-            && g.input.enabled
+            && g.input.is_active()
         {
             g.status = status;
         }
@@ -1926,7 +2205,7 @@ fn run_coordinator_loop(
             core.reset_render_cache();
         }
 
-        thread::sleep(tick);
+        wait_for_tick_or_change(&shared, &wake, tick, last_scene_gen);
     }
 
     if let Some(mut s) = surface.take() {

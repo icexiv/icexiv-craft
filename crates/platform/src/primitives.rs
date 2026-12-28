@@ -2,8 +2,10 @@
 //! and transparent click-through overlay presentation.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use overlay::RenderedFrame;
+use overlay::{DirtyRect, RenderedFrame};
 use serde::{Deserialize, Serialize};
 
 use crate::{PlatformError, TargetWindowGeometry, WindowInfo};
@@ -138,6 +140,9 @@ pub trait FrameSource: Send {
 
     /// Release any opened capture handles (default no-op).
     fn close(&mut self) {}
+
+    /// Install an optional cooperative cancellation flag checked during blocking waits.
+    fn set_stop_flag(&mut self, _stop: Option<Arc<AtomicBool>>) {}
 }
 
 /// OS primitive 3: dumb transparent click-through overlay surface host.
@@ -157,6 +162,18 @@ pub trait OverlaySurface: Send {
 
     /// Present a rendered premultiplied RGBA8888 frame to the native surface.
     fn present(&mut self, frame: &RenderedFrame) -> Result<(), PlatformError>;
+
+    /// Present a rendered premultiplied RGBA8888 frame along with an optional dirty bounding box
+    /// of drawn pixels in `frame` (`None` when `frame.is_fully_transparent` or unknown).
+    ///
+    /// Default implementation delegates to [`OverlaySurface::present`].
+    fn present_with_damage(
+        &mut self,
+        frame: &RenderedFrame,
+        _dirty_rect: Option<DirtyRect>,
+    ) -> Result<(), PlatformError> {
+        self.present(frame)
+    }
 
     /// Destroy native window/surface handles cleanly.
     fn shutdown(&mut self);

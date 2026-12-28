@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use overlay::{LayerMask, OverlayHostStatus, OverlayScene, RenderedFrame};
+use overlay::{DirtyRect, LayerMask, OverlayHostStatus, OverlayScene, RenderedFrame};
 
 use crate::linux::capture::HyprlandWindowInspector;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -92,8 +92,16 @@ impl OverlaySurface for WaylandLayerOverlaySurface {
     }
 
     fn present(&mut self, frame: &RenderedFrame) -> Result<(), PlatformError> {
+        self.present_with_damage(frame, None)
+    }
+
+    fn present_with_damage(
+        &mut self,
+        frame: &RenderedFrame,
+        dirty_rect: Option<DirtyRect>,
+    ) -> Result<(), PlatformError> {
         self.session
-            .commit_frame(frame)
+            .commit_frame_with_damage(frame, dirty_rect)
             .map(|()| {
                 self.surface_is_clear = frame.is_fully_transparent;
                 self.last_error = None;
@@ -217,8 +225,8 @@ impl OverlayHost {
                 }
             }),
         )
-        .with_tick_interval(Duration::from_millis(20))
-        .with_discovery_backoff(Duration::from_millis(200));
+        .with_tick_interval(Duration::from_millis(60))
+        .with_discovery_backoff(Duration::from_millis(1000));
 
         #[cfg(all(target_os = "linux", feature = "wayland"))]
         let coordinator = coordinator.with_event_watcher(Box::new(|| {
@@ -238,6 +246,14 @@ impl OverlayHost {
 
     pub fn is_enabled(&self) -> bool {
         self.coordinator.is_enabled()
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.coordinator.set_paused(paused);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.coordinator.is_paused()
     }
 
     pub fn update_scene(&self, scene: OverlayScene) {

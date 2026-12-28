@@ -1,6 +1,7 @@
 //! Win32 read-only implementation of [`WindowInspector`].
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
@@ -200,14 +201,45 @@ fn query_window_info(hwnd: HWND) -> Option<WindowInfo> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedWindowQuery {
+    hwnd_raw: isize,
+    pid: u32,
+    fg_hwnd_raw: isize,
+    client_rect: TargetWindowGeometry,
+    is_minimized: bool,
+    process_name: Option<String>,
+    process_path: Option<PathBuf>,
+    class_name: String,
+}
+
 /// Strictly read-only Win32 [`WindowInspector`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct WindowsInspector;
+///
+/// Caches process identity (`OpenProcess` + `QueryFullProcessImageNameW`) and window class when
+/// `GetForegroundWindow()` and the target `(HWND, pid, client_rect, is_minimized)` are unchanged.
+#[derive(Debug)]
+pub struct WindowsInspector {
+    query_cache: Mutex<Option<CachedWindowQuery>>,
+}
+
+impl Default for WindowsInspector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for WindowsInspector {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
 
 impl WindowsInspector {
     pub fn new() -> Self {
         ensure_per_monitor_v2_dpi_awareness();
-        Self
+        Self {
+            query_cache: Mutex::new(None),
+        }
     }
 }
 
@@ -238,18 +270,73 @@ impl WindowInspector for WindowsInspector {
         let hwnd = parse_hwnd(native_id)?;
         unsafe {
             if !IsWindow(Some(hwnd)).as_bool() {
+                if let Ok(mut cache) = self.query_cache.lock() {
+                    *cache = None;
+                }
                 return Err(PlatformError::WindowNotFound(native_id.to_string()));
             }
+            let fg_hwnd = GetForegroundWindow();
             let client_rect = query_client_rect_screen(hwnd)
                 .ok_or_else(|| PlatformError::WindowNotFound(native_id.to_string()))?;
             let is_minimized = IsIconic(hwnd).as_bool();
-            let is_foreground = client_rect.is_foreground;
+            let is_foreground = fg_hwnd == hwnd;
+            let mut client_rect = client_rect;
+            client_rect.is_foreground = is_foreground;
             let dpi_scale = client_rect.dpi_scale;
-            let (process_name, process_path) = query_process_identity(hwnd);
-            let (title, class_name) = query_window_title_and_class(hwnd);
 
-            // Also ensure DWM frame bounds are readable without failing if DWM composition is off.
-            let _ = query_extended_frame_bounds(hwnd);
+            let mut pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let hwnd_raw = hwnd.0 as isize;
+            let fg_hwnd_raw = fg_hwnd.0 as isize;
+
+            let cached_identity = self.query_cache.lock().ok().and_then(|guard| {
+                guard.as_ref().and_then(|c| {
+                    (c.hwnd_raw == hwnd_raw
+                        && c.pid == pid
+                        && c.fg_hwnd_raw == fg_hwnd_raw
+                        && c.client_rect == client_rect
+                        && c.is_minimized == is_minimized)
+                        .then(|| {
+                            (
+                                c.process_name.clone(),
+                                c.process_path.clone(),
+                                c.class_name.clone(),
+                            )
+                        })
+                })
+            });
+
+            let (process_name, process_path, title, class_name) =
+                if let Some((proc_name, proc_path, cached_class)) = cached_identity {
+                    // Fast path: skip OpenProcess / QueryFullProcessImageNameW / DwmGetWindowAttribute
+                    // while still reading the lightweight window title for title-drift validation.
+                    let mut title_buf = [0u16; 512];
+                    let title_len = GetWindowTextW(hwnd, &mut title_buf);
+                    let title = if title_len > 0 {
+                        String::from_utf16_lossy(&title_buf[..title_len as usize])
+                    } else {
+                        String::new()
+                    };
+                    (proc_name, proc_path, title, cached_class)
+                } else {
+                    let (proc_name, proc_path) = query_process_identity(hwnd);
+                    let (title, class_name) = query_window_title_and_class(hwnd);
+                    // Also ensure DWM frame bounds are readable without failing if DWM composition is off.
+                    let _ = query_extended_frame_bounds(hwnd);
+                    if let Ok(mut cache) = self.query_cache.lock() {
+                        *cache = Some(CachedWindowQuery {
+                            hwnd_raw,
+                            pid,
+                            fg_hwnd_raw,
+                            client_rect,
+                            is_minimized,
+                            process_name: proc_name.clone(),
+                            process_path: proc_path.clone(),
+                            class_name: class_name.clone(),
+                        });
+                    }
+                    (proc_name, proc_path, title, class_name)
+                };
 
             Ok(WindowSnapshot {
                 native_id: hwnd_to_string(hwnd),

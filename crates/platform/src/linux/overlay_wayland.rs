@@ -2,15 +2,33 @@
 
 use std::fs::File;
 use std::os::fd::AsFd;
-use std::os::unix::fs::FileExt;
 
+use memmap2::MmapMut;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_output, wl_region, wl_registry, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use overlay::{OverlayError, RenderedFrame};
+use overlay::{DirtyRect, OverlayError, RenderedFrame};
+
+fn clear_bgra_rect(buf: &mut [u8], width: u32, height: u32, rect: DirtyRect) {
+    let Some(r) = rect.clamp(width, height) else {
+        return;
+    };
+    let row_bytes = (width as usize).saturating_mul(4);
+    let needed = row_bytes.saturating_mul(height as usize);
+    if buf.len() < needed {
+        buf.fill(0);
+        return;
+    }
+    let x_start = (r.x as usize) * 4;
+    let x_end = (r.right() as usize) * 4;
+    for y in (r.y as usize)..(r.bottom() as usize) {
+        let row_off = y * row_bytes;
+        buf[row_off + x_start..row_off + x_end].fill(0);
+    }
+}
 
 struct OutputEntry {
     global_name: u32,
@@ -20,12 +38,15 @@ struct OutputEntry {
 
 struct ShmSlot {
     id: u64,
-    file: File,
+    _file: File,
+    mmap: MmapMut,
     pool: wl_shm_pool::WlShmPool,
     buffer: wl_buffer::WlBuffer,
     width: u32,
     height: u32,
     busy: bool,
+    initialized: bool,
+    dirty_rect: Option<DirtyRect>,
 }
 
 impl ShmSlot {
@@ -51,6 +72,13 @@ impl ShmSlot {
         file.set_len(byte_len as u64)
             .map_err(|e| OverlayError::Wayland(format!("调整 shm 文件大小失败: {e}")))?;
 
+        // SAFETY: `file` is an unlinked private shm backing file created by this process
+        // with fixed length `byte_len`; Wayland compositor only reads committed non-busy buffers.
+        let mmap = unsafe {
+            MmapMut::map_mut(&file)
+                .map_err(|e| OverlayError::Wayland(format!("映射 wl_shm MmapMut 失败: {e}")))?
+        };
+
         let pool = shm.create_pool(file.as_fd(), byte_len_i32, qh, ());
         let buffer = pool.create_buffer(
             0,
@@ -64,12 +92,15 @@ impl ShmSlot {
 
         Ok(Self {
             id,
-            file,
+            _file: file,
+            mmap,
             pool,
             buffer,
             width,
             height,
             busy: false,
+            initialized: false,
+            dirty_rect: None,
         })
     }
 
@@ -90,7 +121,8 @@ struct LayerSurfaceBundle {
     configured_height: u32,
     slots: Vec<ShmSlot>,
     next_slot_id: u64,
-    scratch_bgra: Vec<u8>,
+    last_committed_dirty: Option<DirtyRect>,
+    has_committed_once: bool,
 }
 
 impl LayerSurfaceBundle {
@@ -121,6 +153,8 @@ impl LayerSurfaceBundle {
         for slot in self.slots.drain(..) {
             slot.destroy();
         }
+        self.last_committed_dirty = None;
+        self.has_committed_once = false;
         for _ in 0..2 {
             let id = self.next_slot_id;
             self.next_slot_id = self.next_slot_id.wrapping_add(1);
@@ -500,7 +534,8 @@ impl WaylandLayerSession {
                 configured_height: fallback_size.1.max(1),
                 slots: Vec::new(),
                 next_slot_id: 1,
-                scratch_bgra: Vec::new(),
+                last_committed_dirty: None,
+                has_committed_once: false,
             });
 
             self.event_queue.roundtrip(&mut self.state).map_err(|e| {
@@ -538,6 +573,16 @@ impl WaylandLayerSession {
     /// 将渲染好的 Premultiplied RGBA 帧转为 Premultiplied BGRA（`wl_shm::Format::Argb8888`）
     /// 并通过双缓冲 `wl_shm` 提交，同时每次 commit 重新声明空 `input_region` 保证穿透。
     pub fn commit_frame(&mut self, frame: &RenderedFrame) -> Result<(), OverlayError> {
+        self.commit_frame_with_damage(frame, None)
+    }
+
+    /// 通过持久化 `MmapMut` 提交帧，仅对 `union(prev_dirty_rect, cur_dirty_rect)` 执行
+    /// RGBA→BGRA 转码与 `surface.damage_buffer(x, y, w, h)`（首帧或尺寸变化时回退全屏）。
+    pub fn commit_frame_with_damage(
+        &mut self,
+        frame: &RenderedFrame,
+        dirty_rect: Option<DirtyRect>,
+    ) -> Result<(), OverlayError> {
         let shm = self
             .state
             .shm
@@ -569,17 +614,27 @@ impl WaylandLayerSession {
         let h = frame.height.max(1);
         active.ensure_double_buffer(&shm, &qh, w, h)?;
 
-        let byte_len = (w as usize) * (h as usize) * 4;
-        if active.scratch_bgra.len() != byte_len {
-            active.scratch_bgra.resize(byte_len, 0);
-        }
-        frame.write_bgra_premul_into(&mut active.scratch_bgra);
+        let effective_cur_dirty = if frame.is_fully_transparent {
+            None
+        } else {
+            dirty_rect
+                .and_then(|r| r.clamp(w, h))
+                .or_else(|| Some(DirtyRect::full(w, h)))
+        };
 
         let slot_idx = active.slots.iter().position(|s| !s.busy).unwrap_or(0);
         let slot = &mut active.slots[slot_idx];
-        slot.file
-            .write_all_at(&active.scratch_bgra, 0)
-            .map_err(|e| OverlayError::Wayland(format!("写入 wl_shm 帧缓冲失败: {e}")))?;
+        if !slot.initialized {
+            frame.write_bgra_premul_into(&mut slot.mmap);
+            slot.initialized = true;
+            slot.dirty_rect = effective_cur_dirty;
+        } else {
+            let write_rect = DirtyRect::union_opt(slot.dirty_rect, effective_cur_dirty);
+            if let Some(rect) = write_rect {
+                frame.write_bgra_premul_rect_into(&mut slot.mmap, rect);
+            }
+            slot.dirty_rect = effective_cur_dirty;
+        }
         slot.busy = true;
 
         // 每次 commit 均重新绑定空 input_region，确保持久 100% 鼠标穿透
@@ -588,7 +643,21 @@ impl WaylandLayerSession {
             .set_input_region(Some(&active.empty_input_region));
         active.surface.set_opaque_region(None);
         active.surface.attach(Some(&slot.buffer), 0, 0);
-        active.surface.damage_buffer(0, 0, w as i32, h as i32);
+
+        if !active.has_committed_once {
+            active.surface.damage_buffer(0, 0, w as i32, h as i32);
+            active.has_committed_once = true;
+        } else if let Some(dmg) =
+            DirtyRect::union_opt(active.last_committed_dirty, effective_cur_dirty)
+        {
+            active.surface.damage_buffer(
+                dmg.x as i32,
+                dmg.y as i32,
+                dmg.width as i32,
+                dmg.height as i32,
+            );
+        }
+        active.last_committed_dirty = effective_cur_dirty;
         active.surface.commit();
 
         self.conn
@@ -597,13 +666,72 @@ impl WaylandLayerSession {
         Ok(())
     }
 
-    /// 若表面已存在，立即提交全透明空帧以清除画面残留（如窗口切走工作区/最小化/关闭）
+    /// 若表面已存在，立即提交全透明空帧以清除画面残留（仅清空脏矩形，零大缓冲分配）
     pub fn clear_surface(&mut self) -> Result<(), OverlayError> {
         let Some((w, h)) = self.configured_size() else {
             return Ok(());
         };
-        let empty = RenderedFrame::transparent(w, h);
-        self.commit_frame(&empty)
+        let shm = self
+            .state
+            .shm
+            .clone()
+            .ok_or_else(|| OverlayError::Wayland("缺少 wl_shm".to_string()))?;
+        let qh = self.event_queue.handle();
+
+        let all_busy = self
+            .state
+            .active
+            .as_ref()
+            .is_some_and(|a| !a.slots.is_empty() && a.slots.iter().all(|s| s.busy));
+        if all_busy {
+            let _ = self.event_queue.roundtrip(&mut self.state);
+        }
+
+        let active = self
+            .state
+            .active
+            .as_mut()
+            .ok_or_else(|| OverlayError::Wayland("无活跃 layer_surface".to_string()))?;
+        if !active.configured {
+            return Ok(());
+        }
+        active.ensure_double_buffer(&shm, &qh, w, h)?;
+
+        let slot_idx = active.slots.iter().position(|s| !s.busy).unwrap_or(0);
+        let slot = &mut active.slots[slot_idx];
+        if !slot.initialized {
+            // 新创建的 /dev/shm 文件已由内核清零，无需再写满整块 18MB 缓冲
+            slot.initialized = true;
+            slot.dirty_rect = None;
+        } else if let Some(prev) = slot.dirty_rect.take() {
+            clear_bgra_rect(&mut slot.mmap, w, h, prev);
+        }
+        slot.busy = true;
+
+        active
+            .surface
+            .set_input_region(Some(&active.empty_input_region));
+        active.surface.set_opaque_region(None);
+        active.surface.attach(Some(&slot.buffer), 0, 0);
+
+        if !active.has_committed_once {
+            active.surface.damage_buffer(0, 0, w as i32, h as i32);
+            active.has_committed_once = true;
+        } else if let Some(dmg) = active.last_committed_dirty {
+            active.surface.damage_buffer(
+                dmg.x as i32,
+                dmg.y as i32,
+                dmg.width as i32,
+                dmg.height as i32,
+            );
+        }
+        active.last_committed_dirty = None;
+        active.surface.commit();
+
+        self.conn
+            .flush()
+            .map_err(|e| OverlayError::Wayland(format!("flush Wayland 连接失败: {e}")))?;
+        Ok(())
     }
 
     /// 销毁当前层表面与 shm 缓冲

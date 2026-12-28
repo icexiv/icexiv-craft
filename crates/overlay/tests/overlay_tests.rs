@@ -1,7 +1,7 @@
 use overlay::{
-    Color, CoordSpace, HudAnchor, HudRow, HudRowStyle, HudSparkline, LayerMask, MonitorGeometry,
-    OverlayLayer, OverlayPrimitive, OverlayRenderer, OverlayScene, OverlayViewport,
-    SparklineSeries, StrokeStyle, WindowGeometry,
+    Color, CoordSpace, DirtyRect, HudAnchor, HudRow, HudRowStyle, HudSparkline, LayerMask,
+    MonitorGeometry, OverlayLayer, OverlayPrimitive, OverlayRenderer, OverlayScene,
+    OverlayViewport, SparklineSeries, StrokeStyle, WindowGeometry,
 };
 
 const LAYER_0: OverlayLayer = OverlayLayer::new(0);
@@ -537,4 +537,101 @@ fn viewport_from_target_and_frame_mapping_and_64px_resize_lag_guard_extra() {
     // Zero window dimensions mark viewport invisible
     let vp_empty = OverlayViewport::from_target_and_frame(0, 0, 0, 900, 1.0, 1920, 1080);
     assert!(!vp_empty.visible);
+}
+
+#[test]
+fn renderer_reuses_pixmap_computes_dirty_rect_and_clears_union_without_ghosting() {
+    let renderer = OverlayRenderer::new_bitmap_only();
+    let vp = OverlayViewport::for_offline_preview(320, 200, 320, 200);
+
+    let mut scene1 = OverlayScene::new();
+    scene1.push(
+        LAYER_0,
+        OverlayPrimitive::Rect {
+            space: CoordSpace::WindowFramePixel,
+            x: 20.0,
+            y: 20.0,
+            width: 40.0,
+            height: 30.0,
+            fill: Some(Color::rgba(220, 60, 40, 255)),
+            stroke: None,
+            radius: 0.0,
+        },
+    );
+
+    // 1. First frame allocates Pixmap once; damage is full canvas, last_dirty_rect is tight.
+    let (frame1, dmg1) =
+        renderer.render_to_size_with_damage(&scene1, LayerMask::all(), &vp, (320, 200));
+    assert!(!frame1.is_fully_transparent);
+    assert_eq!(renderer.pixmap_alloc_count(), 1);
+    assert_eq!(dmg1, Some(DirtyRect::full(320, 200)));
+    let dirty1 = renderer.last_dirty_rect().expect("frame1 dirty rect");
+    assert!(dirty1.x <= 20 && dirty1.right() >= 60);
+    assert!(dirty1.y <= 20 && dirty1.bottom() >= 50);
+    assert!(dirty1.width < 80 && dirty1.height < 60);
+
+    // 2. Second frame moves the rect -> Pixmap is reused (alloc count stays 1), old pixels are
+    //    completely cleared, damage == union(dirty1, dirty2), and output is byte-identical to fresh render.
+    let mut scene2 = OverlayScene::new();
+    scene2.push(
+        LAYER_0,
+        OverlayPrimitive::Rect {
+            space: CoordSpace::WindowFramePixel,
+            x: 200.0,
+            y: 120.0,
+            width: 40.0,
+            height: 30.0,
+            fill: Some(Color::rgba(40, 200, 90, 255)),
+            stroke: None,
+            radius: 0.0,
+        },
+    );
+    let (frame2, dmg2) =
+        renderer.render_to_size_with_damage(&scene2, LayerMask::all(), &vp, (320, 200));
+    assert!(!frame2.is_fully_transparent);
+    assert_eq!(renderer.pixmap_alloc_count(), 1);
+    let dirty2 = renderer.last_dirty_rect().expect("frame2 dirty rect");
+    assert_eq!(dmg2, Some(dirty1.union(dirty2)));
+    assert_eq!(frame2.pixel(35, 35), Some([0, 0, 0, 0])); // old rect fully cleared
+    assert_eq!(frame2.pixel(215, 135), Some([40, 200, 90, 255]));
+
+    let fresh = OverlayRenderer::new_bitmap_only().render_to_size(
+        &scene2,
+        LayerMask::all(),
+        &vp,
+        (320, 200),
+    );
+    assert_eq!(frame2.rgba_premul, fresh.rgba_premul);
+
+    // Verify dirty-rect BGRA conversion matches full conversion inside rect and leaves outside untouched.
+    let mut partial_bgra = vec![0x5Au8; 320 * 200 * 4];
+    frame2.write_bgra_premul_rect_into(&mut partial_bgra, dirty2);
+    let full_bgra = frame2.to_bgra_premul();
+    let inside_idx = (135 * 320 + 215) * 4;
+    assert_eq!(
+        &partial_bgra[inside_idx..inside_idx + 4],
+        &full_bgra[inside_idx..inside_idx + 4]
+    );
+    let outside_idx = (5 * 320 + 5) * 4;
+    assert_eq!(&partial_bgra[outside_idx..outside_idx + 4], &[0x5A; 4]);
+
+    // 3. Empty third frame reuses Pixmap, clears dirty2, reports damage == dirty2, last_dirty == None.
+    let (frame3, dmg3) = renderer.render_to_size_with_damage(
+        &OverlayScene::new(),
+        LayerMask::all(),
+        &vp,
+        (320, 200),
+    );
+    assert!(frame3.is_fully_transparent);
+    assert_eq!(renderer.pixmap_alloc_count(), 1);
+    assert_eq!(renderer.last_dirty_rect(), None);
+    assert_eq!(dmg3, Some(dirty2));
+    assert!(frame3.rgba_premul.iter().all(|&b| b == 0));
+
+    // 4. Resize allocates a new Pixmap and reports full damage.
+    let vp_resized = OverlayViewport::for_offline_preview(400, 240, 400, 240);
+    let (_frame4, dmg4) =
+        renderer.render_to_size_with_damage(&scene1, LayerMask::all(), &vp_resized, (400, 240));
+    assert_eq!(renderer.pixmap_alloc_count(), 2);
+    assert_eq!(dmg4, Some(DirtyRect::full(400, 240)));
 }

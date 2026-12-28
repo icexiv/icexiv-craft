@@ -65,6 +65,14 @@ impl OverlayBackend for LinuxOverlayBackend {
         self.inner.is_enabled()
     }
 
+    fn set_paused(&self, paused: bool) {
+        self.inner.set_paused(paused);
+    }
+
+    fn is_paused(&self) -> bool {
+        self.inner.is_paused()
+    }
+
     fn set_target(&self, selector: WindowSelector) {
         self.inner.set_target_selector(selector);
     }

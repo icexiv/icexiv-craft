@@ -7,10 +7,12 @@
 //! - Zero input injection protocols, zero key/mouse simulation.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crate::linux::overlay_hyprland::{HyprlandClient, ipc as hypr_ipc};
 #[cfg(feature = "wayland")]
-use crate::linux::wayland_capture::{CaptureBackend, capture_window_frame};
+use crate::linux::wayland_capture::{CaptureBackend, PersistentWaylandCapturer};
 use crate::pipeline::CapturePipeline;
 use crate::primitives::{FrameSource, MonitorSnapshot, WindowInspector, WindowSnapshot};
 #[cfg(feature = "wayland")]
@@ -250,6 +252,9 @@ struct WaylandToplevelFrameSource {
     address_u64: Option<u64>,
     class_hint: String,
     title_hint: String,
+    stop: Option<Arc<AtomicBool>>,
+    persistent: PersistentWaylandCapturer,
+    output_rgba: Vec<u8>,
 }
 
 #[cfg(feature = "wayland")]
@@ -260,6 +265,9 @@ impl WaylandToplevelFrameSource {
             address_u64: None,
             class_hint: String::new(),
             title_hint: String::new(),
+            stop: None,
+            persistent: PersistentWaylandCapturer::new(backend),
+            output_rgba: Vec::new(),
         }
     }
 }
@@ -288,9 +296,13 @@ impl FrameSource for WaylandToplevelFrameSource {
                     .map(|c| (c.class, c.title))
             })
             .unwrap_or_default();
+        let target_changed = self.address_u64 != Some(addr);
         self.address_u64 = Some(addr);
         self.class_hint = class_hint;
         self.title_hint = title_hint;
+        if target_changed {
+            self.persistent.close();
+        }
         Ok(())
     }
 
@@ -298,17 +310,35 @@ impl FrameSource for WaylandToplevelFrameSource {
         let addr = self.address_u64.ok_or_else(|| {
             PlatformError::WindowNotFound("尚未打开 Wayland 抓帧目标".to_string())
         })?;
-        let (img, _meta) =
-            capture_window_frame(addr, &self.class_hint, &self.title_hint, self.backend)
-                .map_err(|e| PlatformError::CaptureFailed(e.to_string()))?;
-        let (w, h) = img.dimensions();
-        Ok(RawFrame::packed(w, h, PixelFormat::Rgba8, img.into_raw()))
+        let meta = self
+            .persistent
+            .grab_into(
+                addr,
+                &self.class_hint,
+                &self.title_hint,
+                self.stop.as_deref(),
+                &mut self.output_rgba,
+            )
+            .map_err(|e| PlatformError::CaptureFailed(e.to_string()))?;
+        Ok(RawFrame::packed(
+            meta.width,
+            meta.height,
+            PixelFormat::Rgba8,
+            self.output_rgba.clone(),
+        ))
     }
 
     fn close(&mut self) {
         self.address_u64 = None;
         self.class_hint.clear();
         self.title_hint.clear();
+        self.persistent.close();
+        self.output_rgba.clear();
+        self.output_rgba.shrink_to_fit();
+    }
+
+    fn set_stop_flag(&mut self, stop: Option<Arc<AtomicBool>>) {
+        self.stop = stop;
     }
 }
 
@@ -393,6 +423,14 @@ impl WindowCapturer for LinuxWindowCapturer {
 
     fn capture_preference(&self) -> CaptureBackendPreference {
         self.pipeline.capture_preference()
+    }
+
+    fn set_stop_flag(&mut self, stop: Option<Arc<AtomicBool>>) {
+        self.pipeline.set_stop_flag(stop);
+    }
+
+    fn last_target_geometry(&self) -> Option<TargetWindowGeometry> {
+        self.pipeline.last_target_geometry()
     }
 }
 

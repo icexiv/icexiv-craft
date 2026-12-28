@@ -138,10 +138,10 @@ impl LocalApiServer {
                             );
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(12));
+                            thread::sleep(Duration::from_millis(60));
                         }
                         Err(_) => {
-                            thread::sleep(Duration::from_millis(25));
+                            thread::sleep(Duration::from_millis(60));
                         }
                     }
                 }
@@ -310,6 +310,54 @@ impl LocalApiServer {
 
         for ev in &events_to_send {
             self.hub.broadcast_event(ev);
+        }
+    }
+
+    /// Reset live crafting fields (`window_open`, `craft_status`, `recipe`, `craft_state`,
+    /// `recommendation`) back to idle (e.g. when monitoring is paused) and notify WebSocket clients.
+    pub fn clear_to_idle(&self) {
+        let ev = {
+            let Ok(mut guard) = self.shared.lock() else {
+                return;
+            };
+            let changed = guard.state.window_open
+                || guard.state.craft_status != CraftStatus::Idle
+                || guard.state.recipe.is_some()
+                || guard.state.craft_state.is_some()
+                || guard.state.is_casting_transition
+                || guard.state.is_settled
+                || guard.state.recommendation.is_some()
+                || guard.last_craft_status != CraftStatus::Idle
+                || guard.last_rec_key.is_some();
+
+            guard.state.window_open = false;
+            guard.state.craft_status = CraftStatus::Idle;
+            guard.state.recipe = None;
+            guard.state.craft_state = None;
+            guard.state.is_casting_transition = false;
+            guard.state.is_settled = false;
+            guard.state.recommendation = None;
+            guard.last_craft_status = CraftStatus::Idle;
+            guard.last_rec_key = None;
+
+            if changed {
+                guard.state_seq = guard.state_seq.saturating_add(1);
+                guard.state.state_seq = guard.state_seq;
+                Some(ServerEvent::CraftState {
+                    state_seq: guard.state.state_seq,
+                    monitoring: guard.state.monitoring,
+                    window_open: false,
+                    craft_status: CraftStatus::Idle,
+                    is_casting_transition: false,
+                    is_settled: false,
+                    craft_state: None,
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(ev) = ev {
+            self.hub.broadcast_event(&ev);
         }
     }
 
@@ -832,6 +880,87 @@ mod tests {
             ev_e,
             ServerEvent::CraftEnded { ref ended } if ended.outcome == CraftStatus::Completed && ended.hit_target
         ));
+
+        ws.close();
+        server.stop();
+    }
+
+    #[test]
+    fn clear_to_idle_resets_live_crafting_fields_and_broadcasts_idle_event() {
+        let mut server = LocalApiServer::start(0).expect("start local api on ephemeral port");
+        let addr = server.bound_addr();
+
+        server.publish_state(
+            StateSnapshot {
+                monitoring: true,
+                window_open: true,
+                craft_status: CraftStatus::Crafting,
+                job: "Wvr".to_string(),
+                job_cn: "裁衣".to_string(),
+                level: 100,
+                recipe: Some(sample_recipe()),
+                craft_state: Some(sample_craft_state(3, 1200, 3400)),
+                is_casting_transition: false,
+                is_settled: true,
+                recommendation: Some(RecommendationPayload {
+                    state_seq: 0,
+                    step: 3,
+                    source: "RL-PUCT".to_string(),
+                    in_kill_zone: false,
+                    win_prob: 0.95,
+                    predicted_completion_prob: 1.0,
+                    expected_steps: Some(11.0),
+                    effective_speed_pref: 0.5,
+                    auto_stance_label: "自动·均衡".to_string(),
+                    elapsed_us: 9000,
+                    simulations: 4000,
+                    top3: Vec::new(),
+                }),
+                ..Default::default()
+            },
+            None,
+        );
+
+        let ws_url = format!("ws://{addr}/v1/events");
+        let mut ws = WsClient::connect(&ws_url, None, Duration::from_secs(2)).expect("ws connect");
+        ws.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let _hello = ws.read_text().expect("read hello").expect("hello");
+
+        server.clear_to_idle();
+
+        let (st, body) = http_get_raw(addr, "/v1/state", None).expect("get state");
+        assert_eq!(st, 200);
+        let snap: StateSnapshot = serde_json::from_str(&body).expect("parse state");
+        assert!(!snap.window_open);
+        assert_eq!(snap.craft_status, CraftStatus::Idle);
+        assert!(snap.recipe.is_none());
+        assert!(snap.craft_state.is_none());
+        assert!(snap.recommendation.is_none());
+        assert!(!snap.is_settled);
+        assert!(!snap.is_casting_transition);
+        assert_eq!(snap.job, "Wvr");
+        let seq_after_clear = snap.state_seq;
+
+        let ev_raw = ws.read_text().expect("read idle ev").expect("idle text");
+        let ev: ServerEvent = serde_json::from_str(&ev_raw).expect("parse idle ev");
+        assert!(matches!(
+            ev,
+            ServerEvent::CraftState {
+                window_open: false,
+                craft_status: CraftStatus::Idle,
+                is_casting_transition: false,
+                is_settled: false,
+                craft_state: None,
+                ..
+            }
+        ));
+
+        // Second clear_to_idle is an idempotent no-op (state_seq unchanged).
+        server.clear_to_idle();
+        let (_, body2) = http_get_raw(addr, "/v1/state", None).expect("get state 2");
+        let snap2: StateSnapshot = serde_json::from_str(&body2).expect("parse state 2");
+        assert_eq!(snap2.state_seq, seq_after_clear);
 
         ws.close();
         server.stop();

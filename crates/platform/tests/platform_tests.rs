@@ -1,6 +1,7 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use overlay::{
     Color, CoordSpace, LayerMask, OverlayLayer, OverlayPrimitive, OverlayRenderer, OverlayScene,
@@ -8,13 +9,13 @@ use overlay::{
 };
 use platform::{
     CaptureBackendPreference, CapturePipeline, CropRect, FramePostProcessor, FrameSource,
-    NoopOverlayBackend, OverlayBackend, OverlayCoordinatorCore, OverlayCoordinatorInput,
-    OverlaySurface, OverlaySurfaceStatus, PixelFormat, PlatformError, PlatformHostConfig, RawFrame,
-    TargetWindowGeometry, WindowCapturer, WindowInfo, WindowInspector, WindowSelector,
-    WindowSnapshot, available_capture_backends, compute_client_crop,
-    default_overlay_backend_with_config, is_browser_window, matches_window_selector,
-    resolve_windows_client_crop, score_window_candidate, select_best_window,
-    snapshot_matches_selector,
+    NoopOverlayBackend, OverlayBackend, OverlayCoordinator, OverlayCoordinatorCore,
+    OverlayCoordinatorInput, OverlaySurface, OverlaySurfaceStatus, PixelFormat, PlatformError,
+    PlatformHostConfig, RawFrame, TargetWindowGeometry, WindowCapturer, WindowInfo,
+    WindowInspector, WindowSelector, WindowSnapshot, available_capture_backends,
+    compute_client_crop, default_overlay_backend_with_config, is_browser_window,
+    matches_window_selector, resolve_windows_client_crop, score_window_candidate,
+    select_best_window, snapshot_matches_selector,
 };
 
 const LAYER_A: OverlayLayer = OverlayLayer::new(0);
@@ -1604,7 +1605,8 @@ fn overlay_coordinator_and_capture_pipeline_unbind_when_bound_window_no_longer_m
         opened: false,
         pixel_bgra: [10, 20, 30, 255],
     })];
-    let mut pipeline = CapturePipeline::new("mock", capture_inspector, sources);
+    let mut pipeline = CapturePipeline::new("mock", capture_inspector, sources)
+        .with_geometry_cache_ttl(Duration::ZERO);
 
     // 1. Initial bind succeeds on both overlay and capture pipeline
     let st1 = core.step(
@@ -1726,4 +1728,372 @@ fn overlay_coordinator_and_capture_pipeline_unbind_when_bound_window_no_longer_m
         "capture_frame must seamlessly rebind from drifted 0x501 to valid 0x602"
     );
     assert!(pipeline.target_geometry().expect("rebound geo").is_some());
+}
+
+struct CountingInspector {
+    state: Arc<Mutex<(Vec<WindowInfo>, Vec<WindowSnapshot>)>>,
+    query_calls: Arc<AtomicUsize>,
+}
+
+impl WindowInspector for CountingInspector {
+    fn list_windows(&self) -> Result<Vec<WindowInfo>, PlatformError> {
+        Ok(self.state.lock().unwrap().0.clone())
+    }
+
+    fn query_window(&self, native_id: &str) -> Result<WindowSnapshot, PlatformError> {
+        self.query_calls.fetch_add(1, Ordering::Relaxed);
+        self.state
+            .lock()
+            .unwrap()
+            .1
+            .iter()
+            .find(|s| s.native_id.eq_ignore_ascii_case(native_id))
+            .cloned()
+            .ok_or_else(|| PlatformError::WindowNotFound(native_id.to_string()))
+    }
+}
+
+struct StopAwareFrameSource {
+    stop_seen: Arc<AtomicBool>,
+    stop: Option<Arc<AtomicBool>>,
+    opened: bool,
+}
+
+impl FrameSource for StopAwareFrameSource {
+    fn backend_id(&self) -> &'static str {
+        "mock-stop-aware"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Mock Stop-Aware"
+    }
+
+    fn open(&mut self, _native_id: &str) -> Result<(), PlatformError> {
+        self.opened = true;
+        Ok(())
+    }
+
+    fn grab(&mut self) -> Result<RawFrame, PlatformError> {
+        if self
+            .stop
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Err(PlatformError::CaptureFailed("cancelled".to_string()));
+        }
+        Ok(RawFrame::packed(2, 2, PixelFormat::Rgba8, vec![255; 16]))
+    }
+
+    fn close(&mut self) {
+        self.opened = false;
+    }
+
+    fn set_stop_flag(&mut self, stop: Option<Arc<AtomicBool>>) {
+        self.stop_seen.store(stop.is_some(), Ordering::Relaxed);
+        self.stop = stop;
+    }
+}
+
+#[test]
+fn capture_pipeline_stop_flag_and_geometry_cache_avoid_duplicate_queries() {
+    let win = mk_window(
+        "0x88",
+        "FFXIVGAME",
+        Some("ffxiv_dx11.exe"),
+        "FINAL FANTASY XIV",
+        1920,
+        1080,
+        true,
+    );
+    let snap = WindowSnapshot {
+        native_id: "0x88".to_string(),
+        client_rect: TargetWindowGeometry {
+            x: 12,
+            y: 34,
+            width: 1920,
+            height: 1080,
+            visible: true,
+            dpi_scale: 1.0,
+            is_foreground: true,
+        },
+        dpi_scale: 1.0,
+        is_foreground: true,
+        is_minimized: false,
+        process_name: Some("ffxiv_dx11.exe".to_string()),
+        process_path: None,
+        class_name: "FFXIVGAME".to_string(),
+        title: "FINAL FANTASY XIV".to_string(),
+        monitor: None,
+    };
+    let query_calls = Arc::new(AtomicUsize::new(0));
+    let inspector = CountingInspector {
+        state: Arc::new(Mutex::new((vec![win], vec![snap]))),
+        query_calls: Arc::clone(&query_calls),
+    };
+    let stop_seen = Arc::new(AtomicBool::new(false));
+    let sources: Vec<Box<dyn FrameSource>> = vec![Box::new(StopAwareFrameSource {
+        stop_seen: Arc::clone(&stop_seen),
+        stop: None,
+        opened: false,
+    })];
+
+    let mut pipeline = CapturePipeline::new("mock-cache", inspector, sources)
+        .with_geometry_cache_ttl(Duration::from_millis(40));
+    let stop = Arc::new(AtomicBool::new(false));
+    pipeline.set_stop_flag(Some(Arc::clone(&stop)));
+    assert!(stop_seen.load(Ordering::Relaxed));
+
+    pipeline
+        .connect(&WindowSelector::Class("FFXIVGAME".to_string()))
+        .expect("connect");
+    assert_eq!(query_calls.load(Ordering::Relaxed), 0);
+
+    // 1. capture_frame queries inspector once and populates the short geometry cache.
+    pipeline.capture_frame().expect("capture frame");
+    assert_eq!(query_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        pipeline.last_target_geometry().map(|g| (g.x, g.y)),
+        Some((12, 34))
+    );
+
+    // 2. Same-frame target_geometry() hits cache with ZERO additional query_window() calls.
+    let geo = pipeline
+        .target_geometry()
+        .expect("cached geo")
+        .expect("some geo");
+    assert_eq!((geo.x, geo.y, geo.width, geo.height), (12, 34, 1920, 1080));
+    assert_eq!(
+        query_calls.load(Ordering::Relaxed),
+        1,
+        "same-frame target_geometry() must reuse capture_frame()'s cached geometry"
+    );
+
+    // 3. After TTL expires, target_geometry() queries live OS state again.
+    std::thread::sleep(Duration::from_millis(55));
+    let _ = pipeline.target_geometry().expect("refreshed geo");
+    assert_eq!(query_calls.load(Ordering::Relaxed), 2);
+
+    // 4. Setting stop flag cancels capture_frame() immediately without querying inspector.
+    stop.store(true, Ordering::Relaxed);
+    let err = pipeline
+        .capture_frame()
+        .expect_err("stopped pipeline must abort capture immediately");
+    assert!(err.to_string().contains("取消"));
+    assert_eq!(query_calls.load(Ordering::Relaxed), 2);
+}
+
+#[derive(Default)]
+struct CountingSurfaceCounters {
+    created: AtomicUsize,
+    shutdowns: AtomicUsize,
+    presents: AtomicUsize,
+    polls: AtomicUsize,
+}
+
+struct CountingOverlaySurface {
+    counters: Arc<CountingSurfaceCounters>,
+    visible: bool,
+    last_rect: Option<TargetWindowGeometry>,
+}
+
+impl OverlaySurface for CountingOverlaySurface {
+    fn backend_name(&self) -> &'static str {
+        "mock-counting-surface"
+    }
+
+    fn set_rect(&mut self, rect: TargetWindowGeometry) -> Result<(), PlatformError> {
+        self.last_rect = Some(rect);
+        Ok(())
+    }
+
+    fn set_visible(&mut self, visible: bool) -> Result<(), PlatformError> {
+        self.visible = visible;
+        Ok(())
+    }
+
+    fn present(&mut self, _frame: &RenderedFrame) -> Result<(), PlatformError> {
+        self.counters.presents.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn poll_events(&mut self) -> Result<(), PlatformError> {
+        self.counters.polls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn shutdown(&mut self) {
+        self.visible = false;
+        self.counters.shutdowns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn status(&self) -> OverlaySurfaceStatus {
+        OverlaySurfaceStatus {
+            connected: true,
+            surface_active: self.visible,
+            visible: self.visible,
+            bound_output: None,
+            canvas_size: self.last_rect.map(|r| (r.width.max(1), r.height.max(1))),
+            last_error: None,
+        }
+    }
+}
+
+#[test]
+fn overlay_coordinator_set_paused_destroys_surface_and_condvar_sleeps_without_polling() {
+    let win = mk_window(
+        "0xaa",
+        "FFXIVGAME",
+        Some("ffxiv_dx11.exe"),
+        "FINAL FANTASY XIV",
+        1280,
+        720,
+        true,
+    );
+    let snap = WindowSnapshot {
+        native_id: "0xaa".to_string(),
+        client_rect: TargetWindowGeometry {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            visible: true,
+            dpi_scale: 1.0,
+            is_foreground: true,
+        },
+        dpi_scale: 1.0,
+        is_foreground: true,
+        is_minimized: false,
+        process_name: Some("ffxiv_dx11.exe".to_string()),
+        process_path: None,
+        class_name: "FFXIVGAME".to_string(),
+        title: "FINAL FANTASY XIV".to_string(),
+        monitor: None,
+    };
+    let inspector_state = Arc::new(Mutex::new((vec![win], vec![snap])));
+    let query_calls = Arc::new(AtomicUsize::new(0));
+    let surface_counters = Arc::new(CountingSurfaceCounters::default());
+
+    let insp_state_fac = Arc::clone(&inspector_state);
+    let query_calls_fac = Arc::clone(&query_calls);
+    let surf_counters_fac = Arc::clone(&surface_counters);
+
+    let cfg = PlatformHostConfig {
+        app_name: "test-overlay".to_string(),
+        overlay_namespace: "test-overlay-condvar".to_string(),
+        screen_capture_permission_hint: None,
+        initial_target: Some(WindowSelector::Class("FFXIVGAME".to_string())),
+    };
+    let coordinator = OverlayCoordinator::new(
+        "mock-counting-surface",
+        cfg,
+        Box::new(move || {
+            Box::new(CountingInspector {
+                state: Arc::clone(&insp_state_fac),
+                query_calls: Arc::clone(&query_calls_fac),
+            })
+        }),
+        Box::new(move |_| {
+            surf_counters_fac.created.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(CountingOverlaySurface {
+                counters: Arc::clone(&surf_counters_fac),
+                visible: false,
+                last_rect: None,
+            }))
+        }),
+    )
+    .with_tick_interval(Duration::from_millis(20))
+    .with_discovery_backoff(Duration::from_millis(50));
+
+    let mut scene = OverlayScene::new();
+    scene.push(
+        LAYER_A,
+        OverlayPrimitive::Rect {
+            space: CoordSpace::WindowFramePixel,
+            x: 10.0,
+            y: 10.0,
+            width: 50.0,
+            height: 50.0,
+            fill: Some(Color::GREEN),
+            stroke: None,
+            radius: 0.0,
+        },
+    );
+    coordinator.update_scene(scene);
+    coordinator.set_enabled(true);
+
+    // 1. Wait for active surface + initial present.
+    let start = Instant::now();
+    while !coordinator.status().surface_active && start.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(coordinator.status().surface_active);
+    assert_eq!(surface_counters.created.load(Ordering::Relaxed), 1);
+    assert!(surface_counters.presents.load(Ordering::Relaxed) >= 1);
+
+    // 2. Pause: enabled remains true, surface shuts down cleanly, worker sleeps on Condvar with 0 polls.
+    coordinator.set_paused(true);
+    assert!(coordinator.is_enabled());
+    assert!(coordinator.is_paused());
+    let wait_shutdown = Instant::now();
+    while surface_counters.shutdowns.load(Ordering::Relaxed) < 1
+        && wait_shutdown.elapsed() < Duration::from_secs(1)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(surface_counters.shutdowns.load(Ordering::Relaxed), 1);
+    assert!(!coordinator.status().surface_active);
+
+    // Record counters and push a scene update while paused; worker must remain completely asleep.
+    std::thread::sleep(Duration::from_millis(15));
+    let q_paused = query_calls.load(Ordering::Relaxed);
+    let p_paused = surface_counters.polls.load(Ordering::Relaxed);
+    let mut scene2 = OverlayScene::new();
+    scene2.push(
+        LAYER_A,
+        OverlayPrimitive::Rect {
+            space: CoordSpace::WindowFramePixel,
+            x: 60.0,
+            y: 60.0,
+            width: 40.0,
+            height: 40.0,
+            fill: Some(Color::AMBER),
+            stroke: None,
+            radius: 0.0,
+        },
+    );
+    coordinator.update_scene(scene2);
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        query_calls.load(Ordering::Relaxed),
+        q_paused,
+        "paused OverlayCoordinator must perform zero inspector queries while sleeping on Condvar"
+    );
+    assert_eq!(
+        surface_counters.polls.load(Ordering::Relaxed),
+        p_paused,
+        "paused OverlayCoordinator must perform zero surface polls while sleeping on Condvar"
+    );
+    assert_eq!(surface_counters.created.load(Ordering::Relaxed), 1);
+
+    // 3. Unpause: Condvar wakes worker immediately, recreates surface, and presents scene2.
+    let presents_before_resume = surface_counters.presents.load(Ordering::Relaxed);
+    coordinator.set_paused(false);
+    assert!(!coordinator.is_paused());
+    let wait_resume = Instant::now();
+    while surface_counters.presents.load(Ordering::Relaxed) <= presents_before_resume
+        && wait_resume.elapsed() < Duration::from_secs(2)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(surface_counters.created.load(Ordering::Relaxed), 2);
+    assert!(surface_counters.presents.load(Ordering::Relaxed) > presents_before_resume);
+    assert!(coordinator.status().surface_active);
+
+    // 4. Shutdown wakes and joins promptly.
+    let shutdown_start = Instant::now();
+    coordinator.shutdown();
+    assert!(
+        shutdown_start.elapsed() < Duration::from_millis(500),
+        "shutdown should wake Condvar and join immediately"
+    );
 }

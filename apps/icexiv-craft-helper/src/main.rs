@@ -2906,8 +2906,8 @@ mod tests {
         let mut live_s = AppState::audit_live_state(false, false);
         let (_, out_live) = render_audit::render_state_to_image(&mut live_s, 1180, 820);
         let live_texts = render_audit::collect_text_shapes(&out_live);
-        assert!(live_texts.iter().any(|t| t.text == "当前实时"));
         assert!(live_texts.iter().any(|t| t.text == "最近记录"));
+        assert!(live_texts.iter().any(|t| t.text == "#14"));
         assert!(live_texts.iter().any(|t| t.text == "修正"));
         assert!(live_texts.iter().any(|t| t.text == "1.75x"));
         assert!(
@@ -6771,7 +6771,7 @@ mod tests {
                             && r.stroke_color == p.border
                             && r.corner_radius == radius
                             && r.rect.min.x >= main_left
-                            && r.rect.height() >= 180.0
+                            && r.rect.height() >= 120.0
                             && r.rect.width() >= min_full_w
                     })
                     .map(|r| r.rect)
@@ -8426,7 +8426,7 @@ mod tests {
                         && r.stroke_color == p.border
                         && r.corner_radius == radius
                         && r.rect.min.x >= main_left
-                        && r.rect.height() >= 160.0
+                        && r.rect.height() >= 150.0
                         && r.rect.width() >= min_full_w
                 })
                 .map(|r| r.rect)
@@ -9099,15 +9099,17 @@ mod tests {
             // Global zero overlap & bounds assertion across the entire screen
             assert_no_pairwise_overlap(label, &texts, w as f32, h as f32);
 
-            // Clutter-free main surface: NO inline 1.75x 肝武 / 专家技 toggles, NO verbose "步数权重 " prefix
+            // Clutter-free main surface: NO inline 1.75x 肝武 / 专家技 toggles, NO verbose "步数权重 " prefix,
+            // and NO duplicate top「当前实时」pill when active craft is merged into bottom Live Status Card!
             assert!(
                 texts.iter().all(|t| !t.text.contains("步数权重")
                     && t.text != "1.75x 肝武"
-                    && t.text != "专家技"),
-                "{label}: main surface must not contain old inline toggles or verbose 步数权重 prefix"
+                    && t.text != "专家技"
+                    && t.text != "当前实时"),
+                "{label}: main surface must not contain old inline toggles, verbose 步数权重 prefix, or duplicate top 当前实时 box"
             );
 
-            // Sidebar bottom craft status & character profile strictly inside sidebar & above status bar
+            // Sidebar bottom merged live status card & character profile strictly inside sidebar & above status bar
             for needle in [
                 "#14",
                 "结实",
@@ -9221,7 +9223,7 @@ mod tests {
                 "{label}: strategy slider track too cramped ({approx_track_w:.1}px < 90px; span={slider_span:.1}px)"
             );
 
-            // Full-width Decision Card & Chart Card alignment
+            // Full-width Decision Card & Chart Card alignment (and compact Decision Card height!)
             let rects = render_audit::collect_rect_shapes(&out);
             let card_r = egui::CornerRadius::same(crate::theme::RADIUS_CARD);
             let min_full_w = (w as f32 - crate::ui::SIDEBAR_WIDTH) * 0.85;
@@ -9232,7 +9234,7 @@ mod tests {
                         && r.stroke_color == p.border
                         && r.corner_radius == card_r
                         && r.rect.min.x >= crate::ui::SIDEBAR_WIDTH
-                        && r.rect.height() >= 160.0
+                        && r.rect.height() >= 150.0
                         && r.rect.width() >= min_full_w
                 })
                 .map(|r| r.rect)
@@ -9241,6 +9243,11 @@ mod tests {
             assert!(
                 full_cards.len() >= 2,
                 "{label}: expected 2 full-width right-pane cards (Decision + Chart), got {full_cards:?}"
+            );
+            assert!(
+                full_cards[0].height() <= 215.0,
+                "{label}: Decision card should stay sleek & compact (<=215px), got {:.1}px",
+                full_cards[0].height()
             );
             assert!(
                 (full_cards[0].min.x - full_cards[1].min.x).abs() <= 0.5
@@ -9270,7 +9277,7 @@ mod tests {
             }
         }
 
-        // 3. Compact clickable unified bottom-left live card on Replay & Settings pages
+        // 3. Collapsed clickable active-craft status pill at bottom-left on Replay & Settings pages
         for (label, page_setup) in [("replay", false), ("settings", true)] {
             let mut s = AppState::audit_live_state(false, false);
             if page_setup {
@@ -9281,39 +9288,23 @@ mod tests {
             }
             let (_, out) = render_audit::render_state_to_image(&mut s, 1000, 720);
             let texts = render_audit::collect_text_shapes(&out);
-            let live_headers: Vec<_> = texts
-                .iter()
-                .filter(|t| t.text == "当前实时" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
-                .collect();
-            assert_eq!(
-                live_headers.len(),
-                1,
-                "{label}: sidebar must have exactly one unified 当前实时 card"
-            );
             let recent_lbl = texts
                 .iter()
                 .find(|t| t.text == "最近记录" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
                 .expect("最近记录 header");
+            let active_pill = texts
+                .iter()
+                .find(|t| {
+                    t.text.starts_with("制作中 · ") && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{label}: active craft must collapse into a single status pill in sidebar"
+                    )
+                });
             assert!(
-                live_headers[0].rect.min.y > recent_lbl.rect.max.y + 40.0,
-                "{label}: unified 当前实时 card must sit at the bottom of the sidebar below history"
-            );
-            assert!(
-                texts.iter().any(|t| {
-                    t.text == "制作中"
-                        && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH
-                        && (t.rect.center().y - live_headers[0].rect.center().y).abs() <= 6.0
-                }),
-                "{label}: unified live card must show 制作中 tag on Replay/Settings"
-            );
-            assert!(
-                texts.iter().any(|t| {
-                    t.text.contains("损毁的水道部件")
-                        && t.text.contains("#14")
-                        && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH
-                        && t.rect.min.y > live_headers[0].rect.max.y
-                }),
-                "{label}: unified live card must show compact active craft summary on Replay/Settings"
+                active_pill.rect.min.y > recent_lbl.rect.max.y + 40.0,
+                "{label}: collapsed active craft pill must sit at the bottom of the sidebar below history"
             );
             assert!(
                 texts.iter().all(|t| {
@@ -9408,8 +9399,8 @@ mod tests {
 
         // 1. Idle light mode (both 960x720 and 800x640):
         //    - Exactly ONE "当前实时" in sidebar, anchored at bottom-left BELOW "最近记录" & history list, ABOVE profile
-        //    - Highlighted with selected blue accent tint (p.accent_soft) on Live page
-        //    - Idle body shows "待机", "等待进入制作", "快捷栏已就绪 (34)"
+        //    - Highlighted with ded2a1d selected blue accent tint on Live page
+        //    - Ultra-compact idle body shows "待机" + single subtitle "等待进入制作 · 快捷栏 34"
         //    - Right Decision card has ZERO empty "#2", "#3", or "—" placeholder rows
         for (label, w, h) in [
             ("idle-960x720", 960u32, 720u32),
@@ -9417,6 +9408,9 @@ mod tests {
         ] {
             let mut idle = render_audit::build_fix829_idle_light_state();
             let p = idle.palette();
+            let active_card_fill = p
+                .accent_soft
+                .gamma_multiply(if p.dark { 0.45 } else { 0.55 });
             let (_, out) = render_audit::render_state_to_image(&mut idle, w, h);
             let texts = render_audit::collect_text_shapes(&out);
             let rects = render_audit::collect_rect_shapes(&out);
@@ -9452,7 +9446,7 @@ mod tests {
                 profile_hdr.rect
             );
 
-            // Unified idle card internals + selected blue tint
+            // Ultra-compact idle card internals + selected blue tint
             assert!(
                 texts.iter().any(|t| {
                     t.text == "待机"
@@ -9462,20 +9456,14 @@ mod tests {
                 "{label}: idle unified card must show right-aligned 待机 tag"
             );
             assert!(
-                texts
-                    .iter()
-                    .any(|t| t.text == "等待进入制作" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH),
-                "{label}: idle unified card must show 等待进入制作"
-            );
-            assert!(
                 texts.iter().any(|t| {
-                    t.text == "快捷栏已就绪 (34)" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH
+                    t.text == "等待进入制作 · 快捷栏 34" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH
                 }),
-                "{label}: idle unified card must show 快捷栏已就绪 (34)"
+                "{label}: idle unified card must show ultra-compact subtitle 等待进入制作 · 快捷栏 34"
             );
             assert!(
                 rects.iter().any(|r| {
-                    r.fill == p.accent_soft
+                    r.fill == active_card_fill
                         && r.rect.max.x <= crate::ui::SIDEBAR_WIDTH
                         && r.rect.contains(live_titles[0].rect.center())
                 }),
@@ -9500,32 +9488,58 @@ mod tests {
         }
 
         // 2. Active craft light mode (1180x780):
-        //    - Exactly ONE "当前实时" in sidebar, bottom-left below "最近记录", with selected blue highlight
-        //    - Contains "#14", "结实", "高难配方", "损毁的水道部件", "耐 35/60 · CP 446/764", and buff chips
-        //    - Right Decision card DOES show "#2" and "#3" candidate rows
+        //    - NO duplicate top "当前实时" entry; ultra-compact bottom-left live card starts with
+        //      single header line (dot + icon + recipe name + #14 + condition badge) below "最近记录"
+        //      and above profile, with selected blue highlight
+        //    - Right Decision card stays sleek (<=215px) and DOES show "#2" and "#3" candidate rows
         let mut active = AppState::audit_live_state(false, false);
         active.overlay_enabled = true;
         let p_active = active.palette();
+        let active_card_fill =
+            p_active
+                .accent_soft
+                .gamma_multiply(if p_active.dark { 0.45 } else { 0.55 });
         let (_, out_active) = render_audit::render_state_to_image(&mut active, 1180, 780);
         let active_texts = render_audit::collect_text_shapes(&out_active);
         let active_rects = render_audit::collect_rect_shapes(&out_active);
         assert_no_overlap("active-1180x780", &active_texts, 1180, 780);
 
-        let active_live_titles: Vec<_> = active_texts
-            .iter()
-            .filter(|t| t.text == "当前实时" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
-            .collect();
-        assert_eq!(active_live_titles.len(), 1);
+        assert!(
+            active_texts
+                .iter()
+                .all(|t| !(t.text == "当前实时" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)),
+            "active craft sidebar must replace top 当前实时 with the ultra-compact bottom live card header"
+        );
         let active_recent = active_texts
             .iter()
             .find(|t| t.text == "最近记录" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
             .expect("最近记录");
-        assert!(active_live_titles[0].rect.min.y > active_recent.rect.max.y + 80.0);
+        let active_step = active_texts
+            .iter()
+            .find(|t| t.text == "#14" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
+            .expect("#14 in bottom-left live card");
+        let active_cond = active_texts
+            .iter()
+            .find(|t| t.text == "结实" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
+            .expect("结实 in bottom-left live card");
+        let active_profile = active_texts
+            .iter()
+            .find(|t| t.text == "裁衣匠 Lv.100" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
+            .expect("裁衣匠 Lv.100");
+        assert!(
+            active_step.rect.min.y > active_recent.rect.max.y + 80.0
+                && active_step.rect.max.y < active_profile.rect.min.y,
+            "active craft live card must sit below history and above profile"
+        );
+        assert!(
+            (active_step.rect.center().y - active_cond.rect.center().y).abs() <= 4.0,
+            "active craft #step and condition badge must share single compact header row"
+        );
         assert!(
             active_rects.iter().any(|r| {
-                r.fill == p_active.accent_soft
+                r.fill == active_card_fill
                     && r.rect.max.x <= crate::ui::SIDEBAR_WIDTH
-                    && r.rect.contains(active_live_titles[0].rect.center())
+                    && r.rect.contains(active_step.rect.center())
             }),
             "active craft bottom-left live card must render with selected blue tint"
         );
@@ -9539,7 +9553,7 @@ mod tests {
             "active craft Decision card must still render #2 and #3 candidate rows"
         );
 
-        // 3. Clicking the bottom-left unified "当前实时" card from Replay & Settings switches back to Live
+        // 3. Clicking the bottom-left collapsed live pill from Replay & Settings switches back to Live
         for (label, is_crafting, go_settings) in [
             ("idle-from-replay", false, false),
             ("idle-from-settings", false, true),
@@ -9564,44 +9578,56 @@ mod tests {
             let (_, before_out) = render_audit::render_state_to_image(&mut s, 960, 720);
             let before_texts = render_audit::collect_text_shapes(&before_out);
             let before_rects = render_audit::collect_rect_shapes(&before_out);
-            let live_hdr = before_texts
+            let pill_prefix = if is_crafting {
+                "制作中 · "
+            } else {
+                "当前实时 · 待机"
+            };
+            let live_pill = before_texts
                 .iter()
-                .find(|t| t.text == "当前实时" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
-                .unwrap_or_else(|| panic!("{label}: missing bottom-left 当前实时 card"));
-            // Neutral (non-active) styling while on Replay/Settings
-            assert!(
-                before_rects.iter().all(|r| {
-                    !(r.fill == p.accent_soft
-                        && r.rect.max.x <= crate::ui::SIDEBAR_WIDTH
-                        && r.rect.contains(live_hdr.rect.center()))
-                }),
-                "{label}: bottom-left 当前实时 card must use neutral styling on Replay/Settings"
-            );
+                .find(|t| t.text.starts_with(pill_prefix) && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
+                .unwrap_or_else(|| {
+                    panic!("{label}: missing bottom-left collapsed live pill starting with '{pill_prefix}'")
+                });
+            if !is_crafting {
+                // Neutral (non-active) styling while idle on Replay/Settings
+                assert!(
+                    before_rects.iter().any(|r| {
+                        r.fill == p.surface_alt
+                            && r.rect.max.x <= crate::ui::SIDEBAR_WIDTH
+                            && r.rect.contains(live_pill.rect.center())
+                    }),
+                    "{label}: idle bottom-left live pill must use neutral styling on Replay/Settings"
+                );
+            }
 
-            // Synthetic click directly on the bottom-left unified card switches back to Live!
-            let click_pos = egui::pos2(
-                live_hdr.rect.center().x + 20.0,
-                live_hdr.rect.center().y + 10.0,
-            );
+            // Synthetic click directly on the bottom-left collapsed live pill switches back to Live!
+            let click_pos = live_pill.rect.center();
             let _ = render_audit::render_state_with_click_to_image(&mut s, 960, 720, click_pos);
             assert_eq!(
                 s.page,
                 NavPage::Live,
-                "{label}: clicking bottom-left 当前实时 card must return to NavPage::Live"
+                "{label}: clicking bottom-left live pill must return to NavPage::Live"
             );
             assert_eq!(
                 s.chart_mode,
                 crate::chart::ChartSourceMode::Live,
-                "{label}: clicking bottom-left 当前实时 card must return to ChartSourceMode::Live"
+                "{label}: clicking bottom-left live pill must return to ChartSourceMode::Live"
             );
         }
 
-        // 4. Optional QA PNG dump when ICEXIV_DUMP_FIX829_PNG_DIR is set
+        // 4. Optional QA PNG dumps when ICEXIV_DUMP_FIX829_PNG_DIR / ICEXIV_DUMP_FIX830_PNG_DIR is set
         if let Ok(dump_dir) = std::env::var("ICEXIV_DUMP_FIX829_PNG_DIR") {
             let written =
                 render_audit::render_fix829_unified_sidebar_qa_pngs(&PathBuf::from(dump_dir))
                     .expect("render fix829 unified sidebar QA PNGs");
             assert_eq!(written.len(), 2);
+        }
+        if let Ok(dump_dir) = std::env::var("ICEXIV_DUMP_FIX830_PNG_DIR") {
+            let written =
+                render_audit::render_fix830_merged_ded2a1d_qa_pngs(&PathBuf::from(dump_dir))
+                    .expect("render fix830 merged ded2a1d QA PNGs");
+            assert_eq!(written.len(), 3);
         }
     }
 

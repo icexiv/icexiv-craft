@@ -19,8 +19,10 @@ use crate::theme::{
     pill_badge, primary_button, secondary_button, sidebar_icon_button_at, toggle_switch,
 };
 
-/// Fixed minimalist sidebar width (never folds or mutates across window widths).
-pub const SIDEBAR_WIDTH: f32 = 236.0;
+/// Default left sidebar width (user-resizable within `SIDEBAR_MIN_WIDTH..=SIDEBAR_MAX_WIDTH`).
+pub const SIDEBAR_WIDTH: f32 = 228.0;
+pub const SIDEBAR_MIN_WIDTH: f32 = 204.0;
+pub const SIDEBAR_MAX_WIDTH: f32 = 340.0;
 
 /// Fixed minimalist global bottom status bar height.
 pub const STATUS_BAR_HEIGHT: f32 = 24.0;
@@ -96,11 +98,12 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
             });
     }
 
-    // Unified minimalist fixed-width left sidebar:
-    // Top pinned brand header + middle scrollable history + bottom anchored unified live card & profile
+    // Unified minimalist resizable left sidebar:
+    // Top brand header + scrollable recent history + bottom merged live status card & profile
     egui::SidePanel::left("icexiv_sidebar")
-        .resizable(false)
-        .exact_width(SIDEBAR_WIDTH)
+        .resizable(true)
+        .default_width(SIDEBAR_WIDTH)
+        .width_range(SIDEBAR_MIN_WIDTH..=SIDEBAR_MAX_WIDTH)
         .frame(
             egui::Frame::new()
                 .fill(p.sidebar_bg)
@@ -423,14 +426,15 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
         }
     }
 
-    ui.add_space(8.0);
+    ui.add_space(7.0);
     let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(nav_w, 1.0), egui::Sense::hover());
     ui.painter().rect_filled(sep_rect, 0, p.border);
-    ui.add_space(8.0);
+    ui.add_space(7.0);
 
-    // Zone 1: Scrollable Recent Crafting History List with quick outcome filter & pagination
+    // Zone 1 (Scrollable): Recent Crafting History List with quick outcome filter & pagination
+    // (The former top「当前实时」pill is merged directly into the clickable bottom Live Status Card!)
     ui.horizontal(|ui| {
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         ui.add(
             egui::Label::new(
                 egui::RichText::new("最近记录")
@@ -441,7 +445,7 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
             .wrap_mode(egui::TextWrapMode::Extend),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(format!("{} 炉", state.history_stats.total_sessions))
@@ -473,11 +477,12 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
     });
     ui.add_space(5.0);
 
-    // Measure/estimate bottom zone (unified live card + character profile) so history fills exact remaining space.
+    // Measure/estimate bottom zone (merged clickable Live Status Card + compact Profile Summary)
     let on_live_page = state.page == NavPage::Live && state.chart_mode == ChartSourceMode::Live;
     let is_suspended = state.live.session_phase == craft_session::SessionPhase::Suspended;
     let zone3_mem_id = ui.id().with((
-        "sidebar_zone3_h",
+        "sidebar_bottom_zone_h",
+        nav_w.round() as i32,
         state.live.active_buffs.len(),
         [
             on_live_page,
@@ -496,10 +501,10 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
                 .contains(&state.config.selected_job),
         ],
     ));
-    let default_zone3_h = if on_live_page && state.live.is_crafting {
-        236.0
+    let default_zone3_h = if on_live_page {
+        if state.live.is_crafting { 176.0 } else { 96.0 }
     } else {
-        136.0
+        78.0
     };
     let est_zone3_h = ui
         .ctx()
@@ -507,7 +512,7 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
         .unwrap_or(default_zone3_h);
 
     let avail_for_mid_and_bot = ui.available_height();
-    let scroll_h = (avail_for_mid_and_bot - est_zone3_h - 4.0).max(52.0);
+    let scroll_h = (avail_for_mid_and_bot - est_zone3_h - 6.0).max(56.0);
     let current_page = state.page;
     let current_chart_mode = state.chart_mode;
     let selected_replay_id = state.selected_replay_id.as_deref();
@@ -573,7 +578,7 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
             }
         });
 
-    // Zone 3: Bottom Anchored Craft Status & Character Profile Panel
+    // Zone 2 (Bottom Anchored): Merged Clickable Live Status Card + Compact Character Profile Summary
     let zone3_start_y = ui.cursor().min.y;
     render_sidebar_bottom_panel(ui, state, nav_w, on_live_page, p, actions);
     let actual_zone3_h = (ui.min_rect().max.y - zone3_start_y).ceil().max(40.0);
@@ -584,70 +589,9 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
     }
 }
 
-fn render_sidebar_bottom_panel(
-    ui: &mut egui::Ui,
-    state: &mut AppState,
-    nav_w: f32,
-    on_live_page: bool,
-    p: Palette,
-    actions: &mut Vec<Message>,
-) {
-    // Clean top divider separating history scroll area from anchored unified live card + profile footer
-    ui.add_space(4.0);
-    let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(nav_w, 1.0), egui::Sense::hover());
-    ui.painter().rect_filled(sep_rect, 0, p.border);
-    ui.add_space(7.0);
-
-    render_sidebar_unified_live_card(ui, state, nav_w, on_live_page, p, actions);
-
-    ui.add_space(7.0);
-    let (sub_sep, _) = ui.allocate_exact_size(egui::vec2(nav_w, 1.0), egui::Sense::hover());
-    ui.painter()
-        .rect_filled(sub_sep, 0, p.border.gamma_multiply(0.8));
-    ui.add_space(6.0);
-
-    render_sidebar_profile_summary(ui, state, nav_w, p, actions);
-}
-
-fn sidebar_live_header_title(ui: &mut egui::Ui, dot_color: egui::Color32, title_fg: egui::Color32) {
-    let galley = ui.fonts_mut(|f| {
-        f.layout_no_wrap(
-            "当前实时".to_string(),
-            egui::FontId::proportional(11.8),
-            title_fg,
-        )
-    });
-    let dot_r = 3.2_f32;
-    let dot_gap = 5.0_f32;
-    let desired = egui::vec2(
-        (dot_r * 2.0 + dot_gap + galley.size().x).ceil(),
-        galley.size().y.ceil().max(17.0),
-    );
-    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let dot_c = egui::pos2(rect.min.x + dot_r, rect.center().y);
-        ui.painter().circle_filled(dot_c, dot_r, dot_color);
-        ui.painter().galley(
-            egui::pos2(
-                rect.min.x + dot_r * 2.0 + dot_gap,
-                (rect.center().y - galley.size().y * 0.5).round(),
-            ),
-            galley,
-            title_fg,
-        );
-    }
-}
-
-fn render_sidebar_unified_live_card(
-    ui: &mut egui::Ui,
-    state: &mut AppState,
-    nav_w: f32,
-    on_live_page: bool,
-    p: Palette,
-    actions: &mut Vec<Message>,
-) {
+fn live_session_dot_color(state: &AppState, p: Palette) -> egui::Color32 {
     let is_suspended = state.live.session_phase == craft_session::SessionPhase::Suspended;
-    let live_dot_color = if state.live.is_crafting {
+    if state.live.is_crafting {
         if !state.live.recipe_identified {
             p.accent
         } else if let Some(term) = state.live.terminal_outcome {
@@ -667,202 +611,152 @@ fn render_sidebar_unified_live_card(
         p.accent
     } else {
         p.text_muted
-    };
-
-    let title_fg = if on_live_page { p.accent_text } else { p.text };
-    let neutral_badge_bg = if on_live_page {
-        if p.dark { p.surface_alt } else { p.surface }
-    } else {
-        p.surface_alt
-    };
-    let track_bg = if on_live_page {
-        if p.dark {
-            egui::Color32::from_rgb(0x26, 0x3A, 0x5A)
-        } else {
-            egui::Color32::from_rgb(0xD4, 0xDF, 0xF0)
-        }
-    } else {
-        p.track_bg
-    };
-
-    let card_id = ui.id().with("sidebar_unified_live_card");
-    let bg_idx = ui.painter().add(egui::Shape::Noop);
-    let inner = egui::Frame::new()
-        .fill(egui::Color32::TRANSPARENT)
-        .stroke(egui::Stroke::NONE)
-        .inner_margin(egui::Margin::symmetric(9, 8))
-        .show(ui, |ui| {
-            let inner_w = (nav_w - 18.0).max(120.0);
-            ui.set_width(inner_w);
-
-            if on_live_page && state.live.is_crafting && state.live.recipe_identified {
-                render_sidebar_active_craft(
-                    ui,
-                    state,
-                    inner_w,
-                    live_dot_color,
-                    title_fg,
-                    neutral_badge_bg,
-                    track_bg,
-                    p,
-                );
-            } else if on_live_page && state.live.is_crafting {
-                render_sidebar_identifying_craft(
-                    ui,
-                    state,
-                    inner_w,
-                    live_dot_color,
-                    title_fg,
-                    neutral_badge_bg,
-                    track_bg,
-                    p,
-                );
-            } else if !on_live_page && state.live.is_crafting {
-                render_sidebar_compact_active_summary(
-                    ui,
-                    state,
-                    inner_w,
-                    live_dot_color,
-                    title_fg,
-                    p,
-                );
-            } else {
-                render_sidebar_idle_status(
-                    ui,
-                    state,
-                    inner_w,
-                    live_dot_color,
-                    title_fg,
-                    neutral_badge_bg,
-                    p,
-                );
-            }
-        });
-
-    let card_rect = inner.response.rect;
-    let hovered = if !on_live_page {
-        let resp = ui.interact(card_rect, card_id, egui::Sense::click());
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        let resp = resp.on_hover_text("点击返回当前实时");
-        if resp.clicked() {
-            actions.push(Message::SelectLiveSession);
-        }
-        resp.hovered()
-    } else {
-        false
-    };
-
-    let (bg, stroke) = if on_live_page {
-        (
-            p.accent_soft,
-            egui::Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)),
-        )
-    } else if hovered {
-        (p.surface_hover, egui::Stroke::new(1.0_f32, p.border_strong))
-    } else {
-        (
-            p.surface_alt.gamma_multiply(0.75),
-            egui::Stroke::new(1.0_f32, p.border),
-        )
-    };
-
-    ui.painter().set(
-        bg_idx,
-        egui::Shape::Rect(egui::epaint::RectShape::new(
-            card_rect,
-            egui::CornerRadius::same(RADIUS_CONTROL),
-            bg,
-            stroke,
-            egui::StrokeKind::Inside,
-        )),
-    );
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_sidebar_active_craft(
+fn render_sidebar_bottom_panel(
     ui: &mut egui::Ui,
     state: &mut AppState,
-    inner_w: f32,
-    dot_color: egui::Color32,
-    title_fg: egui::Color32,
-    neutral_badge_bg: egui::Color32,
-    track_bg: egui::Color32,
+    nav_w: f32,
+    on_live_page: bool,
     p: Palette,
+    actions: &mut Vec<Message>,
 ) {
+    ui.scope(|ui| {
+        // Tight vertical rhythm inside the compact bottom panel (avoids default 6px double-spacing).
+        ui.spacing_mut().item_spacing.y = 3.0;
+
+        // Clean top divider separating scrollable history from anchored live status + profile footer
+        let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(nav_w, 1.0), egui::Sense::hover());
+        ui.painter().rect_filled(sep_rect, 0, p.border);
+        ui.add_space(2.0);
+
+        // Merged Clickable「当前实时」Live Status Card
+        if on_live_page {
+            let card_fill = p
+                .accent_soft
+                .gamma_multiply(if p.dark { 0.45 } else { 0.55 });
+            let card_stroke = egui::Stroke::new(1.0_f32, p.accent.gamma_multiply(0.45));
+            egui::Frame::new()
+                .fill(card_fill)
+                .stroke(card_stroke)
+                .corner_radius(egui::CornerRadius::same(RADIUS_CONTROL))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    let card_w = (nav_w - 16.0).max(120.0);
+                    ui.set_width(card_w);
+                    if state.live.is_crafting && state.live.recipe_identified {
+                        render_sidebar_active_craft(ui, state, card_w, p);
+                    } else if state.live.is_crafting {
+                        render_sidebar_identifying_craft(ui, state, card_w, p);
+                    } else {
+                        render_sidebar_idle_status(ui, state, card_w, p);
+                    }
+                });
+        } else {
+            render_sidebar_collapsed_live_pill(ui, state, nav_w, p, actions);
+        }
+
+        ui.add_space(2.0);
+        render_sidebar_profile_summary(ui, state, nav_w, p, actions);
+    });
+}
+
+fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: f32, p: Palette) {
     let (cond_bg, cond_fg) = condition_colors(state.live.condition, p.dark);
+    let dot_col = live_session_dot_color(state, p);
     let live_icon_id = state
         .live
         .item_icon_id
         .or_else(|| resolve_recipe_icon_id(state.live.recipe_id, &state.live.recipe_name));
 
-    // Row 1: Unified header `● 当前实时` + `#step` + condition badge + recipe category tag
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
-        sidebar_live_header_title(ui, dot_color, title_fg);
-        sidebar_compact_badge(
-            ui,
-            &format!("#{}", state.live.step),
-            p.text,
-            neutral_badge_bg,
-            true,
-        )
-        .on_hover_text(format!("当前工次 #{}", state.live.step));
-        sidebar_compact_badge(
-            ui,
-            condition_label_cn(state.live.condition),
+    // Row 1 (18px): ● live dot + 16px icon + elided recipe name + right-aligned #step & condition pill
+    let step_txt = format!("#{}", state.live.step);
+    let cond_txt = condition_label_cn(state.live.condition);
+    let step_galley =
+        ui.fonts_mut(|f| f.layout_no_wrap(step_txt.clone(), egui::FontId::monospace(10.0), p.text));
+    let cond_galley = ui.fonts_mut(|f| {
+        f.layout_no_wrap(
+            cond_txt.to_string(),
+            egui::FontId::proportional(10.0),
             cond_fg,
-            cond_bg,
-            false,
         )
-        .on_hover_text(format!(
-            "{}：{}",
-            condition_label_cn(state.live.condition),
-            condition_effect_cn(state.live.condition)
-        ));
-        sidebar_compact_badge(
-            ui,
-            state.live.recipe_category.label().as_ref(),
-            p.text_muted,
-            neutral_badge_bg,
-            false,
-        );
     });
+    let step_w = (step_galley.size().x + 8.0).ceil();
+    let cond_w = (cond_galley.size().x + 8.0).ceil();
+    let pill_h = 16.0_f32;
 
-    ui.add_space(5.0);
-
-    // Row 2: Recipe icon + cleanly elided recipe name (with full-name hover tooltip)
     let (title_rect, title_resp) =
-        ui.allocate_exact_size(egui::vec2(inner_w, 20.0), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(card_w, 18.0), egui::Sense::hover());
     if ui.is_rect_visible(title_rect) {
-        let icon_sz = 18.0;
+        let cy = title_rect.center().y;
+
+        // Status dot
+        let dot_c = egui::pos2(title_rect.min.x + 3.5, cy);
+        ui.painter().circle_filled(dot_c, 3.0, dot_col);
+
+        // Item icon
+        let icon_sz = 16.0;
         let icon_rect = egui::Rect::from_min_size(
-            egui::pos2(title_rect.min.x, title_rect.center().y - icon_sz * 0.5),
+            egui::pos2(dot_c.x + 6.5, cy - icon_sz * 0.5),
             egui::vec2(icon_sz, icon_sz),
         );
         paint_item_icon_in_rect(ui, &mut state.icon_cache, live_icon_id, icon_rect, p);
-        let text_left = icon_rect.max.x + 6.0;
-        let max_w = (title_rect.max.x - text_left).max(24.0);
+
+        // Right-aligned condition pill + #step pill
+        let cond_rect = egui::Rect::from_min_size(
+            egui::pos2(title_rect.max.x - cond_w, cy - pill_h * 0.5),
+            egui::vec2(cond_w, pill_h),
+        );
+        let step_rect = egui::Rect::from_min_size(
+            egui::pos2(cond_rect.min.x - 3.0 - step_w, cy - pill_h * 0.5),
+            egui::vec2(step_w, pill_h),
+        );
+
+        let painter = ui.painter();
+        painter.rect_filled(cond_rect, egui::CornerRadius::same(4), cond_bg);
+        painter.galley(
+            egui::pos2(
+                cond_rect.center().x - cond_galley.size().x * 0.5,
+                cond_rect.center().y - cond_galley.size().y * 0.5,
+            ),
+            cond_galley,
+            cond_fg,
+        );
+        painter.rect_filled(step_rect, egui::CornerRadius::same(4), p.surface);
+        painter.galley(
+            egui::pos2(
+                step_rect.center().x - step_galley.size().x * 0.5,
+                step_rect.center().y - step_galley.size().y * 0.5,
+            ),
+            step_galley,
+            p.text,
+        );
+
+        // Elided recipe name
+        let text_left = icon_rect.max.x + 5.0;
+        let max_name_w = (step_rect.min.x - text_left - 4.0).max(20.0);
         let name_galley = layout_truncated_single_line(
             ui,
             &state.live.recipe_name,
-            egui::FontId::proportional(12.2),
+            egui::FontId::proportional(11.8),
             p.text,
-            max_w,
+            max_name_w,
         );
         ui.painter().galley(
-            egui::pos2(
-                text_left,
-                (title_rect.center().y - name_galley.size().y * 0.5).round(),
-            ),
+            egui::pos2(text_left, (cy - name_galley.size().y * 0.5).round()),
             name_galley,
             p.text,
         );
     }
-    title_resp.on_hover_text(&state.live.recipe_name);
-
-    ui.add_space(6.0);
+    title_resp.on_hover_text(format!(
+        "当前实时 · {} (#{})\n{}：{}",
+        state.live.recipe_name,
+        state.live.step,
+        cond_txt,
+        condition_effect_cn(state.live.condition)
+    ));
 
     // Slim Progress & Quality bars
     let prog_pct = (state.live.progress.current as f32 / state.live.progress.max.max(1) as f32)
@@ -889,23 +783,17 @@ fn render_sidebar_active_craft(
         "纯完工配方".to_string()
     };
 
-    sidebar_slim_progress_bar(
-        ui, inner_w, "进展", &prog_val, prog_pct, None, p.progress, track_bg, p,
-    );
-    ui.add_space(5.0);
+    sidebar_slim_progress_bar(ui, card_w, "进展", &prog_val, prog_pct, None, p.progress, p);
     sidebar_slim_progress_bar(
         ui,
-        inner_w,
+        card_w,
         "品质",
         &qual_val,
         qual_pct,
         (state.live.quality.max > 0).then_some(target_ratio),
         p.quality,
-        track_bg,
         p,
     );
-
-    ui.add_space(6.0);
 
     // Compact Durability + CP row
     let res_text = format!(
@@ -918,16 +806,14 @@ fn render_sidebar_active_craft(
     ui.add(
         egui::Label::new(
             egui::RichText::new(res_text)
-                .size(11.0)
+                .size(10.5)
                 .monospace()
                 .color(p.text_secondary),
         )
         .wrap_mode(egui::TextWrapMode::Extend),
     );
 
-    ui.add_space(5.0);
-
-    // Wrapped buff chips
+    // Compact wrapped row: recipe category badge (preserving Item 822!) + buff chips
     let has_cosmic_sh = state.live.cosmic_steady_hand_charges > 0
         && state
             .active_model
@@ -935,13 +821,20 @@ fn render_sidebar_active_craft(
             .supports_cosmic_steady_hand();
     let has_material_miracle = state.live.material_miracle_charges > 0;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.5);
+        ui.spacing_mut().item_spacing = egui::vec2(3.5, 3.0);
+        sidebar_compact_badge(
+            ui,
+            state.live.recipe_category.label().as_ref(),
+            p.text_muted,
+            p.surface,
+            false,
+        );
         if has_cosmic_sh {
             sidebar_compact_badge(
                 ui,
                 &format!("宇宙稳手 {}次", state.live.cosmic_steady_hand_charges),
                 p.accent_text,
-                neutral_badge_bg,
+                p.accent_soft,
                 false,
             );
         }
@@ -950,7 +843,7 @@ fn render_sidebar_active_craft(
                 ui,
                 &format!("奇迹之材 {}次", state.live.material_miracle_charges),
                 p.accent_text,
-                neutral_badge_bg,
+                p.accent_soft,
                 false,
             );
         }
@@ -959,39 +852,33 @@ fn render_sidebar_active_craft(
         }
         if !has_cosmic_sh && !has_material_miracle && state.live.active_buffs.is_empty() {
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new("无活跃增益")
-                        .size(10.5)
-                        .color(p.text_muted),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
+                egui::Label::new(egui::RichText::new("无增益").size(10.0).color(p.text_muted))
+                    .wrap_mode(egui::TextWrapMode::Extend),
             );
         }
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_sidebar_identifying_craft(
-    ui: &mut egui::Ui,
-    state: &AppState,
-    inner_w: f32,
-    dot_color: egui::Color32,
-    title_fg: egui::Color32,
-    neutral_badge_bg: egui::Color32,
-    track_bg: egui::Color32,
-    p: Palette,
-) {
+fn render_sidebar_identifying_craft(ui: &mut egui::Ui, state: &AppState, card_w: f32, p: Palette) {
     let (cond_bg, cond_fg) = condition_colors(state.live.condition, p.dark);
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
-        sidebar_live_header_title(ui, dot_color, title_fg);
-        sidebar_compact_badge(ui, "识别中", p.accent_text, neutral_badge_bg, false);
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.5);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new("正在识别配方…")
+                    .size(11.8)
+                    .strong()
+                    .color(p.text),
+            )
+            .wrap_mode(egui::TextWrapMode::Extend),
+        );
+        sidebar_compact_badge(ui, "识别中", p.accent_text, p.surface, false);
         if state.live.step > 0 {
             sidebar_compact_badge(
                 ui,
                 &format!("#{}", state.live.step),
                 p.text,
-                neutral_badge_bg,
+                p.surface,
                 true,
             );
         }
@@ -1005,16 +892,6 @@ fn render_sidebar_identifying_craft(
     });
 
     ui.add_space(4.0);
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new("正在识别配方…")
-                .size(11.5)
-                .color(p.text_secondary),
-        )
-        .wrap_mode(egui::TextWrapMode::Extend),
-    );
-
-    ui.add_space(5.0);
 
     let (prog_val, prog_pct) = if state.live.progress.max > 0 {
         let pct = (state.live.progress.current as f32 / state.live.progress.max.max(1) as f32)
@@ -1047,14 +924,10 @@ fn render_sidebar_identifying_craft(
         ("— / —".to_string(), 0.0)
     };
 
-    sidebar_slim_progress_bar(
-        ui, inner_w, "进展", &prog_val, prog_pct, None, p.progress, track_bg, p,
-    );
-    ui.add_space(5.0);
-    sidebar_slim_progress_bar(
-        ui, inner_w, "品质", &qual_val, qual_pct, None, p.quality, track_bg, p,
-    );
-    ui.add_space(6.0);
+    sidebar_slim_progress_bar(ui, card_w, "进展", &prog_val, prog_pct, None, p.progress, p);
+    ui.add_space(3.0);
+    sidebar_slim_progress_bar(ui, card_w, "品质", &qual_val, qual_pct, None, p.quality, p);
+    ui.add_space(4.0);
 
     let dur_txt = if state.live.durability.max > 0 {
         format!(
@@ -1073,7 +946,7 @@ fn render_sidebar_identifying_craft(
     ui.add(
         egui::Label::new(
             egui::RichText::new(dur_txt)
-                .size(11.0)
+                .size(10.5)
                 .monospace()
                 .color(p.text_muted),
         )
@@ -1081,154 +954,173 @@ fn render_sidebar_identifying_craft(
     );
 }
 
-fn render_sidebar_idle_status(
-    ui: &mut egui::Ui,
-    state: &AppState,
-    inner_w: f32,
-    dot_color: egui::Color32,
-    title_fg: egui::Color32,
-    neutral_badge_bg: egui::Color32,
-    p: Palette,
-) {
+fn render_sidebar_idle_status(ui: &mut egui::Ui, state: &AppState, card_w: f32, p: Palette) {
     let is_suspended = state.live.session_phase == craft_session::SessionPhase::Suspended;
-    let (tag_txt, tag_fg, tag_bg, line1, line2) = if is_suspended {
+    let dot_col = live_session_dot_color(state, p);
+    let (status_tag, subtitle) = if is_suspended {
         (
-            "挂起",
-            p.winrate,
-            p.winrate_soft,
-            format!("制作挂起 (#{})", state.live.step),
-            Some("等待制作窗恢复".to_string()),
+            format!("挂起 #{}", state.live.step),
+            "等待制作窗恢复".to_string(),
         )
     } else if state.live.window_connected {
-        let sub = (state.dat_mapped_skill_count > 0)
-            .then(|| format!("快捷栏已就绪 ({})", state.dat_mapped_skill_count));
-        (
-            "待机",
-            p.text_muted,
-            neutral_badge_bg,
-            "等待进入制作".to_string(),
-            sub,
-        )
-    } else if state.live.monitoring {
-        (
-            "待机",
-            p.text_muted,
-            neutral_badge_bg,
-            "等待 FF14 窗口".to_string(),
-            None,
-        )
-    } else {
-        (
-            "已暂停",
-            p.text_muted,
-            neutral_badge_bg,
-            "监控已暂停".to_string(),
-            None,
-        )
-    };
-
-    ui.allocate_ui_with_layout(
-        egui::vec2(inner_w, 18.0),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            sidebar_live_header_title(ui, dot_color, title_fg);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                sidebar_compact_badge(ui, tag_txt, tag_fg, tag_bg, false);
-            });
-        },
-    );
-
-    ui.add_space(4.0);
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(line1)
-                .size(11.4)
-                .color(p.text_secondary),
-        )
-        .truncate(),
-    );
-    if let Some(sub) = line2 {
-        ui.add_space(2.0);
-        ui.add(
-            egui::Label::new(egui::RichText::new(sub).size(10.5).color(p.text_muted)).truncate(),
-        );
-    }
-}
-
-fn render_sidebar_compact_active_summary(
-    ui: &mut egui::Ui,
-    state: &mut AppState,
-    inner_w: f32,
-    dot_color: egui::Color32,
-    title_fg: egui::Color32,
-    p: Palette,
-) {
-    let (tag_txt, tag_fg, tag_bg) = if !state.live.recipe_identified {
-        ("识别中", p.accent_text, p.accent_soft)
-    } else if let Some(term) = state.live.terminal_outcome {
-        if !term.completed {
-            ("炸炉", p.danger, p.danger_soft)
+        let sub = if state.dat_mapped_skill_count > 0 {
+            format!("等待进入制作 · 快捷栏 {}", state.dat_mapped_skill_count)
         } else {
-            ("已完工", p.progress, p.progress_soft)
-        }
+            "等待进入制作".to_string()
+        };
+        ("待机".to_string(), sub)
+    } else if state.live.monitoring {
+        ("等待游戏".to_string(), "等待 FF14 窗口".to_string())
     } else {
-        ("制作中", p.progress, p.progress_soft)
+        ("已暂停".to_string(), "监控已暂停".to_string())
     };
 
     ui.allocate_ui_with_layout(
-        egui::vec2(inner_w, 18.0),
+        egui::vec2(card_w, 16.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            sidebar_live_header_title(ui, dot_color, title_fg);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (dr, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+            ui.painter().circle_filled(dr.center(), 3.2, dot_col);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("当前实时")
+                        .size(11.8)
+                        .strong()
+                        .color(p.accent_text),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                sidebar_compact_badge(ui, tag_txt, tag_fg, tag_bg, false);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(status_tag)
+                            .size(10.2)
+                            .color(p.text_muted),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
             });
         },
     );
-
-    ui.add_space(4.0);
-
-    if state.live.recipe_identified && !state.live.recipe_name.is_empty() {
-        let live_icon_id = state
-            .live
-            .item_icon_id
-            .or_else(|| resolve_recipe_icon_id(state.live.recipe_id, &state.live.recipe_name));
-        let summary_text = format!("{} · #{}", state.live.recipe_name, state.live.step);
-        let (row_rect, _) = ui.allocate_exact_size(egui::vec2(inner_w, 18.0), egui::Sense::hover());
-        if ui.is_rect_visible(row_rect) {
-            let icon_sz = 16.0;
-            let icon_rect = egui::Rect::from_min_size(
-                egui::pos2(row_rect.min.x, row_rect.center().y - icon_sz * 0.5),
-                egui::vec2(icon_sz, icon_sz),
-            );
-            paint_item_icon_in_rect(ui, &mut state.icon_cache, live_icon_id, icon_rect, p);
-            let text_left = icon_rect.max.x + 5.0;
-            let max_w = (row_rect.max.x - text_left).max(20.0);
-            let galley = layout_truncated_single_line(
-                ui,
-                &summary_text,
-                egui::FontId::proportional(11.2),
-                p.text_secondary,
-                max_w,
-            );
-            ui.painter().galley(
-                egui::pos2(
-                    text_left,
-                    (row_rect.center().y - galley.size().y * 0.5).round(),
-                ),
-                galley,
-                p.text_secondary,
-            );
-        }
-    } else {
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_space(14.0);
         ui.add(
             egui::Label::new(
-                egui::RichText::new(format!("正在识别配方… · #{}", state.live.step))
-                    .size(11.2)
+                egui::RichText::new(subtitle)
+                    .size(10.4)
                     .color(p.text_secondary),
             )
             .truncate(),
         );
+    });
+}
+
+fn render_sidebar_collapsed_live_pill(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    nav_w: f32,
+    p: Palette,
+    actions: &mut Vec<Message>,
+) {
+    let dot_col = live_session_dot_color(state, p);
+    let is_suspended = state.live.session_phase == craft_session::SessionPhase::Suspended;
+    let (bg, border, fg, pill_text, tip) = if state.live.is_crafting {
+        let (bg, border, fg, prefix) = if !state.live.recipe_identified {
+            (
+                p.accent_soft,
+                p.accent.gamma_multiply(0.45),
+                p.accent_text,
+                "识别中",
+            )
+        } else if let Some(term) = state.live.terminal_outcome {
+            if !term.completed {
+                (
+                    p.danger_soft,
+                    p.danger.gamma_multiply(0.45),
+                    p.danger,
+                    "炸炉",
+                )
+            } else {
+                (
+                    p.progress_soft,
+                    p.progress.gamma_multiply(0.45),
+                    p.progress,
+                    "已完工",
+                )
+            }
+        } else {
+            (
+                p.progress_soft,
+                p.progress.gamma_multiply(0.45),
+                p.progress,
+                "制作中",
+            )
+        };
+        let txt = if state.live.recipe_identified && !state.live.recipe_name.is_empty() {
+            format!("{prefix} · {} #{}", state.live.recipe_name, state.live.step)
+        } else {
+            format!("{prefix} · #{}", state.live.step)
+        };
+        (bg, border, fg, txt, "点击返回当前实时制作")
+    } else {
+        let sub = if is_suspended {
+            format!("挂起 #{}", state.live.step)
+        } else if state.live.window_connected {
+            "待机".to_string()
+        } else if state.live.monitoring {
+            "等待游戏".to_string()
+        } else {
+            "已暂停".to_string()
+        };
+        (
+            p.surface_alt,
+            p.border,
+            p.text,
+            format!("当前实时 · {sub}"),
+            "点击返回当前实时",
+        )
+    };
+
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(nav_w, 28.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.hovered() {
+            bg.gamma_multiply(0.92)
+        } else {
+            bg
+        };
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(RADIUS_CONTROL),
+            fill,
+            egui::Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        let pad_x = 8.0;
+        let dot_c = egui::pos2(rect.min.x + pad_x + 3.5, rect.center().y);
+        ui.painter().circle_filled(dot_c, 3.2, dot_col);
+
+        let text_left = dot_c.x + 8.0;
+        let max_w = (rect.max.x - pad_x - text_left).max(20.0);
+        let galley = layout_truncated_single_line(
+            ui,
+            &pill_text,
+            egui::FontId::proportional(11.2),
+            fg,
+            max_w,
+        );
+        ui.painter().galley(
+            egui::pos2(text_left, (rect.center().y - galley.size().y * 0.5).round()),
+            galley,
+            fg,
+        );
+    }
+    if resp.on_hover_text(tip).clicked() {
+        actions.push(Message::SelectLiveSession);
     }
 }
 
@@ -1250,14 +1142,14 @@ fn render_sidebar_profile_summary(
 
     // Line 1: `裁衣匠 Lv.100` + subtle micro-tags (`1.75x`, `专家` only when enabled) + crisp `修正` button
     ui.allocate_ui_with_layout(
-        egui::vec2(nav_w, 22.0),
+        egui::vec2(nav_w, 20.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 3.5;
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(format!("{} Lv.{}", job.full_name_cn(), prof.level))
-                        .size(11.8)
+                        .size(11.5)
                         .strong()
                         .color(p.text),
                 )
@@ -1312,50 +1204,61 @@ fn render_sidebar_profile_summary(
         },
     );
 
-    ui.add_space(3.0);
+    ui.add_space(2.0);
 
-    // Line 2: Compact read-only stats summary
+    // Line 2: Compact read-only stats summary (elided cleanly if resized narrow)
+    let stats_text = format!(
+        "作业 {} · 加工 {} · CP {}",
+        prof.craftsmanship, prof.control, prof.cp
+    );
     let stats_tip = state
         .stats_sync_status
         .as_deref()
         .unwrap_or("游戏中按 C 打开角色属性页可自动同步，或点「修正」手动设置");
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(format!(
-                "作业 {} · 加工 {} · CP {}",
-                prof.craftsmanship, prof.control, prof.cp
-            ))
-            .size(10.5)
-            .monospace()
-            .color(p.text_secondary),
-        )
-        .wrap_mode(egui::TextWrapMode::Extend),
-    )
-    .on_hover_text(stats_tip);
+    let (stats_rect, stats_resp) =
+        ui.allocate_exact_size(egui::vec2(nav_w, 14.0), egui::Sense::hover());
+    if ui.is_rect_visible(stats_rect) {
+        let galley = layout_truncated_single_line(
+            ui,
+            &stats_text,
+            egui::FontId::monospace(10.2),
+            p.text_secondary,
+            nav_w,
+        );
+        ui.painter().galley(
+            egui::pos2(
+                stats_rect.min.x,
+                (stats_rect.center().y - galley.size().y * 0.5).round(),
+            ),
+            galley,
+            p.text_secondary,
+        );
+    }
+    stats_resp.on_hover_text(stats_tip);
 
     // Optional quiet 3rd line only for transient sync pulse, active manual override, or unsynced hint
     if sync_pulse {
-        ui.add_space(2.0);
+        ui.add_space(1.5);
         ui.add(
-            egui::Label::new(egui::RichText::new("✓ 已同步").size(10.0).color(p.progress))
+            egui::Label::new(egui::RichText::new("✓ 已同步").size(9.8).color(p.progress))
                 .wrap_mode(egui::TextWrapMode::Extend),
         );
     } else if is_override {
-        ui.add_space(2.0);
+        ui.add_space(1.5);
         ui.add(
             egui::Label::new(
                 egui::RichText::new("手动修正生效中")
-                    .size(10.0)
+                    .size(9.8)
                     .color(p.winrate),
             )
             .wrap_mode(egui::TextWrapMode::Extend),
         );
     } else if !is_synced && !state.sim_mode {
-        ui.add_space(2.0);
+        ui.add_space(1.5);
         ui.add(
             egui::Label::new(
                 egui::RichText::new("未同步 · 按 C 同步")
-                    .size(10.0)
+                    .size(9.8)
                     .color(p.winrate),
             )
             .wrap_mode(egui::TextWrapMode::Extend),
@@ -1372,21 +1275,17 @@ fn sidebar_compact_badge(
     mono: bool,
 ) -> egui::Response {
     let font_id = if mono {
-        egui::FontId::monospace(10.2)
+        egui::FontId::monospace(10.0)
     } else {
-        egui::FontId::proportional(10.2)
+        egui::FontId::proportional(10.0)
     };
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
-    let pad_x = 4.5;
-    let pad_y = 2.0;
-    let desired = egui::vec2(
-        (galley.size().x + pad_x * 2.0).ceil(),
-        (galley.size().y + pad_y * 2.0).ceil().max(17.0),
-    );
+    let pad_x = 5.0;
+    let desired = egui::vec2((galley.size().x + pad_x * 2.0).ceil(), 16.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(RADIUS_PILL), bg);
+            .rect_filled(rect, egui::CornerRadius::same(4), bg);
         ui.painter().galley(
             egui::pos2(rect.min.x + pad_x, rect.center().y - galley.size().y * 0.5),
             galley,
@@ -1402,10 +1301,10 @@ fn sidebar_micro_tag(
     fg: egui::Color32,
     bg: egui::Color32,
 ) -> egui::Response {
-    let font_id = egui::FontId::proportional(9.5);
+    let font_id = egui::FontId::proportional(9.4);
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
-    let pad_x = 4.0;
-    let desired = egui::vec2((galley.size().x + pad_x * 2.0).ceil(), 16.0);
+    let pad_x = 3.5;
+    let desired = egui::vec2((galley.size().x + pad_x * 2.0).ceil(), 15.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter()
@@ -1426,10 +1325,10 @@ fn sidebar_small_button(
     border: egui::Color32,
     fg: egui::Color32,
 ) -> egui::Response {
-    let font_id = egui::FontId::proportional(10.8);
+    let font_id = egui::FontId::proportional(10.5);
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, fg));
-    let pad_x = 7.0;
-    let desired = egui::vec2((galley.size().x + pad_x * 2.0).ceil(), 20.0);
+    let pad_x = 6.5;
+    let desired = egui::vec2((galley.size().x + pad_x * 2.0).ceil(), 19.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1472,23 +1371,29 @@ fn sidebar_slim_progress_bar(
     ratio: f32,
     target_ratio: Option<f32>,
     fill_color: egui::Color32,
-    track_bg: egui::Color32,
     p: Palette,
 ) {
     let frac = ratio.clamp(0.0, 1.0);
-    let (hdr_rect, _) = ui.allocate_exact_size(egui::vec2(width, 14.0), egui::Sense::hover());
-    if ui.is_rect_visible(hdr_rect) {
+    let bar_h = 4.0;
+    let total_h = 13.0 + 2.0 + bar_h;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, total_h), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let hdr_rect = egui::Rect::from_min_size(rect.min, egui::vec2(width, 13.0));
+        let bar_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.min.x, rect.max.y - bar_h),
+            egui::vec2(width, bar_h),
+        );
         let l_galley = ui.fonts_mut(|f| {
             f.layout_no_wrap(
                 label.to_string(),
-                egui::FontId::proportional(10.8),
+                egui::FontId::proportional(10.4),
                 p.text_muted,
             )
         });
         let r_galley = ui.fonts_mut(|f| {
             f.layout_no_wrap(
                 value_text.to_string(),
-                egui::FontId::monospace(10.4),
+                egui::FontId::monospace(10.0),
                 p.text,
             )
         });
@@ -1503,32 +1408,26 @@ fn sidebar_slim_progress_bar(
         );
         painter.galley(
             egui::pos2(
-                (hdr_rect.max.x - r_galley.size().x).max(hdr_rect.min.x + 28.0),
+                (hdr_rect.max.x - r_galley.size().x).max(hdr_rect.min.x + 26.0),
                 hdr_rect.center().y - r_galley.size().y * 0.5,
             ),
             r_galley,
             p.text,
         );
-    }
 
-    ui.add_space(2.0);
-    let bar_h = 5.0;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, bar_h), egui::Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let radius = egui::CornerRadius::same(3);
-        painter.rect_filled(rect, radius, track_bg);
+        let radius = egui::CornerRadius::same(2);
+        painter.rect_filled(bar_rect, radius, p.track_bg);
         if frac > 0.001 {
-            let fill_w = (rect.width() * frac).max(4.0).min(rect.width());
-            let fill_rect = egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, bar_h));
+            let fill_w = (bar_rect.width() * frac).max(4.0).min(bar_rect.width());
+            let fill_rect = egui::Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_h));
             painter.rect_filled(fill_rect, radius, fill_color);
         }
         if let Some(tr) = target_ratio.filter(|&r| r > 0.0 && r < 0.999) {
-            let tx = rect.left() + rect.width() * tr.clamp(0.0, 1.0);
+            let tx = bar_rect.left() + bar_rect.width() * tr.clamp(0.0, 1.0);
             painter.line_segment(
                 [
-                    egui::pos2(tx, rect.top() - 1.0),
-                    egui::pos2(tx, rect.bottom() + 1.0),
+                    egui::pos2(tx, bar_rect.top() - 1.0),
+                    egui::pos2(tx, bar_rect.bottom() + 1.0),
                 ],
                 egui::Stroke::new(1.5_f32, p.winrate),
             );

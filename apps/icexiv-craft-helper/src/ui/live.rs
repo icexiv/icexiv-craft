@@ -107,7 +107,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
     ui.add_space(10.0);
 
     // 4. Card 2 (100% Full Width): Pure-vector Telemetry Chart with generous vertical height
-    let chart_h = (ui.available_height() - 90.0).clamp(124.0, 360.0);
+    let chart_h = (ui.available_height() - 86.0).clamp(140.0, 380.0);
     telemetry_chart_card(ui, state, chart_h, p, actions);
 }
 
@@ -349,25 +349,60 @@ pub(crate) fn topbar_card(
     });
 }
 
-/// Full-width Card 1: Decision Recommendations + Semantic 2-Group Strategy Bar + Hero #1 + #2/#3 rows.
+/// Compact inline KPI block for the sleek Hero recommendation card.
+fn draw_compact_kpi(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    value_color: egui::Color32,
+    p: Palette,
+) {
+    let label_galley = ui.fonts_mut(|f| {
+        f.layout_no_wrap(
+            label.to_string(),
+            egui::FontId::proportional(10.4),
+            p.text_muted,
+        )
+    });
+    let value_galley = ui.fonts_mut(|f| {
+        f.layout_no_wrap(
+            value.to_string(),
+            egui::FontId::monospace(13.0),
+            value_color,
+        )
+    });
+    let w = label_galley.size().x.max(value_galley.size().x).ceil();
+    let gap = 1.0;
+    let h = (label_galley.size().y + gap + value_galley.size().y).ceil();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let val_y = rect.min.y + label_galley.size().y + gap;
+        ui.painter().galley(rect.min, label_galley, p.text_muted);
+        ui.painter()
+            .galley(egui::pos2(rect.min.x, val_y), value_galley, value_color);
+    }
+}
+
+/// Full-width Card 1: Compact Decision Recommendations + Single-Row Strategy Bar + Hero #1 + #2/#3 rows.
 fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Vec<Message>) {
     let caps = &state.active_model.capabilities;
 
     card_frame(p)
-        .inner_margin(egui::Margin::symmetric(14, 11))
+        .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
             let inner_w = ui.available_width();
             ui.set_width(inner_w);
 
-            // Row 1: Header (locked 22px height)
+            // Row 1: Header (compact 20px height)
             ui.allocate_ui_with_layout(
-                egui::vec2(inner_w, 22.0),
+                egui::vec2(inner_w, 20.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new("决策推荐")
-                                .size(14.0)
+                                .size(13.5)
                                 .strong()
                                 .color(p.text),
                         )
@@ -388,7 +423,7 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(telemetry)
-                                                .size(11.5)
+                                                .size(11.0)
                                                 .monospace()
                                                 .color(p.text_muted),
                                         )
@@ -406,9 +441,7 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                 },
             );
 
-            ui.add_space(6.0);
-
-            // Row 2: Semantic 2-group responsive Strategy Bar
+            // Row 2: Flexible single-row Strategy Bar (custom semantic slider, ticks, detent & vector icons)
             if !state.active_model.loaded_in_memory {
                 ui.horizontal(|ui| {
                     ui.add(
@@ -420,20 +453,17 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                         .wrap_mode(egui::TextWrapMode::Extend),
                     );
                 });
-                ui.add_space(8.0);
             } else if caps.supports_step_penalty_slider() {
                 render_strategy_bar(ui, state, inner_w, p, actions);
-                ui.add_space(8.0);
-            } else {
-                ui.add_space(4.0);
             }
+            ui.add_space(1.0);
 
-            // Row 3: Hero #1 Decision Block + #2/#3 candidate rows
-            const MIN_HERO_INNER_H: f32 = 94.0;
-            const HERO_MARGIN_X: i8 = 12;
-            const HERO_MARGIN_Y: i8 = 10;
-            const ALT_ROW_H: f32 = 28.0;
-            const ALT_ROW_GAP: f32 = 3.0;
+            // Row 3: Sleek Hero #1 Decision Block + compact #2/#3 candidate rows (hidden during idle)
+            const MIN_HERO_INNER_H: f32 = 62.0;
+            const HERO_MARGIN_X: i8 = 11;
+            const HERO_MARGIN_Y: i8 = 7;
+            const ALT_ROW_H: f32 = 23.0;
+            const ALT_ROW_GAP: f32 = 2.0;
             const ALT_BLOCK_H: f32 = ALT_ROW_H * 2.0 + ALT_ROW_GAP;
 
             let hw = (inner_w - f32::from(HERO_MARGIN_X) * 2.0).max(160.0);
@@ -443,27 +473,24 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                 alt_frame(p)
                     .inner_margin(egui::Margin::symmetric(HERO_MARGIN_X, HERO_MARGIN_Y))
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
                         ui.set_width(hw);
                         ui.set_min_height(MIN_HERO_INNER_H);
                         ui.vertical_centered(|ui| {
-                            ui.add_space(12.0);
+                            ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new("正在识别当前配方…")
-                                    .size(15.0)
+                                    .size(14.0)
                                     .strong()
                                     .color(p.accent_text),
                             );
-                            ui.add_space(5.0);
-                            ui.label(
-                                egui::RichText::new("等待进展 / 品质 / 耐久读取稳定")
-                                    .size(12.0)
-                                    .color(p.text_muted),
-                            );
                             ui.add_space(3.0);
                             ui.label(
-                                egui::RichText::new("参数确认后自动开始求解")
-                                    .size(11.5)
-                                    .color(p.text_muted),
+                                egui::RichText::new(
+                                    "等待进展 / 品质 / 耐久读取稳定，参数确认后自动开始求解",
+                                )
+                                .size(11.5)
+                                .color(p.text_muted),
                             );
                         });
                     });
@@ -472,20 +499,21 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                 alt_frame(p)
                     .inner_margin(egui::Margin::symmetric(HERO_MARGIN_X, HERO_MARGIN_Y))
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
                         ui.set_width(hw);
                         ui.set_min_height(MIN_HERO_INNER_H);
                         ui.vertical_centered(|ui| {
-                            ui.add_space(20.0);
+                            ui.add_space(8.0);
                             ui.label(
                                 egui::RichText::new("技能结算中，等待下一工次…")
-                                    .size(15.0)
+                                    .size(14.0)
                                     .strong()
                                     .color(p.winrate),
                             );
-                            ui.add_space(4.0);
+                            ui.add_space(3.0);
                             let resp = ui.label(
                                 egui::RichText::new("已暂停高亮推荐，避免施法动画期误按")
-                                    .size(12.0)
+                                    .size(11.5)
                                     .color(p.text_muted),
                             );
                             if let Some(ref raw_detail) = state.live.settling_detail {
@@ -510,16 +538,17 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                     .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_CONTROL))
                     .inner_margin(egui::Margin::symmetric(HERO_MARGIN_X, HERO_MARGIN_Y))
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
                         ui.set_width(hw);
                         ui.set_min_height(MIN_HERO_INNER_H);
 
                         // Top-1 Skill Name + Keycap (or high-contrast Missing-from-Hotbar pill) + Reason Tag
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                            ui.spacing_mut().item_spacing = egui::vec2(7.0, 3.0);
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(&top1.name_cn)
-                                        .size(20.0)
+                                        .size(17.5)
                                         .strong()
                                         .color(p.text),
                                 )
@@ -542,7 +571,7 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                         });
 
                         if top1.missing_from_hotbar {
-                            ui.add_space(4.0);
+                            ui.add_space(3.0);
                             egui::Frame::new()
                                 .fill(p.warning_bg)
                                 .stroke(egui::Stroke::new(1.0_f32, p.warning_border))
@@ -556,16 +585,16 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                                 "⚠ 「{}」未在当前职业快捷栏找到，拖入快捷栏后会自动热更新键位",
                                                 top1.name_cn
                                             ))
-                                            .size(11.0)
+                                            .size(10.8)
                                             .strong()
                                             .color(p.warning_text),
                                         )
                                         .truncate(),
                                     );
                                 });
-                            ui.add_space(5.0);
+                            ui.add_space(4.0);
                         } else {
-                            ui.add_space(8.0);
+                            ui.add_space(2.0);
                             let sep = ui
                                 .allocate_exact_size(egui::vec2(hw, 1.0), egui::Sense::hover())
                                 .0;
@@ -574,10 +603,10 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                 sep.center().y,
                                 egui::Stroke::new(1.0_f32, p.border),
                             );
-                            ui.add_space(8.0);
+                            ui.add_space(2.0);
                         }
 
-                        // Borderless clean inline KPI metrics row (flat style, zero nested boxes)
+                        // Borderless compact inline KPI metrics row
                         let win_str = if state.live.in_deterministic_kill_zone {
                             "100% 稳斩".to_string()
                         } else {
@@ -598,18 +627,18 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                             format!("CP {:+} 耐 {:+}", top1.delta_cp, top1.delta_durability);
 
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(kpi_gap_x, 6.0);
-                            draw_kpi_block(ui, "满品率", &win_str, win_col, p);
-                            draw_kpi_block(ui, "预估品质", &qual_str, p.quality, p);
-                            draw_kpi_block(ui, "完工率", &comp_str, p.progress, p);
-                            draw_kpi_block(ui, "消耗", &cost_str, p.text, p);
+                            ui.spacing_mut().item_spacing = egui::vec2(kpi_gap_x, 4.0);
+                            draw_compact_kpi(ui, "满品率", &win_str, win_col, p);
+                            draw_compact_kpi(ui, "预估品质", &qual_str, p.quality, p);
+                            draw_compact_kpi(ui, "完工率", &comp_str, p.progress, p);
+                            draw_compact_kpi(ui, "消耗", &cost_str, p.text, p);
                             if caps.supports_expected_steps()
                                 && let Some(rem) = top1
                                     .expected_remaining_steps
                                     .or(state.live.expected_remaining_steps)
                                     .filter(|s| s.is_finite() && *s >= 0.5)
                             {
-                                draw_kpi_block(
+                                draw_compact_kpi(
                                     ui,
                                     "预计剩余",
                                     &format!("约 {:.0} 步", rem.round()),
@@ -674,15 +703,16 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                     .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_CONTROL))
                     .inner_margin(egui::Margin::symmetric(HERO_MARGIN_X, HERO_MARGIN_Y))
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
                         ui.set_width(hw);
                         ui.set_min_height(MIN_HERO_INNER_H);
 
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                            ui.spacing_mut().item_spacing = egui::vec2(7.0, 0.0);
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(title_text)
-                                        .size(20.0)
+                                        .size(17.5)
                                         .strong()
                                         .color(title_col),
                                 )
@@ -691,7 +721,7 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                             pill_badge(ui, badge_text, badge_fg, badge_bg);
                         });
 
-                        ui.add_space(8.0);
+                        ui.add_space(5.0);
                         let sep = ui
                             .allocate_exact_size(egui::vec2(hw, 1.0), egui::Sense::hover())
                             .0;
@@ -700,7 +730,7 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                             sep.center().y,
                             egui::Stroke::new(1.0_f32, p.border),
                         );
-                        ui.add_space(8.0);
+                        ui.add_space(5.0);
 
                         let win_str = format!("{:.1}%", (term.win_prob * 100.0).clamp(0.0, 100.0));
                         let prog_str = format!(
@@ -718,17 +748,17 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                         let step_str = format!("#{}", state.live.step);
 
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(kpi_gap_x, 6.0);
-                            draw_kpi_block(ui, "终局胜率", &win_str, title_col, p);
-                            draw_kpi_block(ui, "最终品质", &qual_str, p.quality, p);
-                            draw_kpi_block(
+                            ui.spacing_mut().item_spacing = egui::vec2(kpi_gap_x, 4.0);
+                            draw_compact_kpi(ui, "终局胜率", &win_str, title_col, p);
+                            draw_compact_kpi(ui, "最终品质", &qual_str, p.quality, p);
+                            draw_compact_kpi(
                                 ui,
                                 "最终进展",
                                 &prog_str,
                                 if term.completed { p.progress } else { p.danger },
                                 p,
                             );
-                            draw_kpi_block(ui, "总工次", &step_str, p.text, p);
+                            draw_compact_kpi(ui, "总工次", &step_str, p.text, p);
                         });
                     });
                 false
@@ -737,15 +767,11 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                 alt_frame(p)
                     .inner_margin(egui::Margin::symmetric(HERO_MARGIN_X, HERO_MARGIN_Y))
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
                         ui.set_width(hw);
                         ui.set_min_height(MIN_HERO_INNER_H);
-                        let top_pad = if state.live.window_connected {
-                            12.0
-                        } else {
-                            20.0
-                        };
                         ui.vertical_centered(|ui| {
-                            ui.add_space(top_pad);
+                            ui.add_space(6.0);
                             let headline = if state.live.window_connected {
                                 "等待进入制作界面…"
                             } else if state.live.monitoring {
@@ -755,21 +781,21 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                             };
                             ui.label(
                                 egui::RichText::new(headline)
-                                    .size(15.0)
+                                    .size(14.0)
                                     .strong()
                                     .color(p.text_secondary),
                             );
-                            ui.add_space(5.0);
+                            ui.add_space(3.0);
                             ui.label(
                                 egui::RichText::new(&state.live.window_status_text)
-                                    .size(12.0)
+                                    .size(11.5)
                                     .color(p.text_muted),
                             );
                             if state.live.window_connected {
-                                ui.add_space(3.0);
+                                ui.add_space(2.0);
                                 ui.label(
                                     egui::RichText::new("打开制作窗口即自动开始推荐")
-                                        .size(11.5)
+                                        .size(11.0)
                                         .color(p.text_muted),
                                 );
                             }
@@ -779,7 +805,7 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
             };
 
             if state.live.is_crafting || state.live.recommendations.len() > 1 {
-                ui.add_space(5.0);
+                ui.add_space(1.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(inner_w, ALT_BLOCK_H),
                     egui::Layout::top_down(egui::Align::LEFT),

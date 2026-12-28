@@ -2155,6 +2155,41 @@ pub fn render_fix829_unified_sidebar_qa_pngs(out_dir: &Path) -> Result<Vec<PathB
     Ok(written)
 }
 
+/// Render the 3 Item 830 headless QA PNGs into `out_dir` verifying the merged `ded2a1d` + `3bacc10` + `c989cb0` UI:
+/// 1. `fix830-merged-ded2a1d-active-light.png` (1180x780 active light: ded2a1d compact bottom-left card + resizable sidebar + slimmer decision card + 3bacc10 slider)
+/// 2. `fix830-merged-ded2a1d-idle-light.png` (960x720 idle light: compact bottom-left card + no empty #2/#3 + 3bacc10 slider)
+/// 3. `fix830-merged-ded2a1d-min-width-light.png` (800x640 min width light: zero overlap & single-row slider)
+#[cfg(test)]
+pub fn render_fix830_merged_ded2a1d_qa_pngs(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let mut written = Vec::new();
+
+    let mut active_light = AppState::audit_live_state(false, false);
+    active_light.overlay_enabled = true;
+    active_light.prefetch_visible_icons_blocking(std::time::Duration::from_secs(4));
+    let (img_active, _) = render_state_to_image(&mut active_light, 1180, 780);
+    let p_active = out_dir.join("fix830-merged-ded2a1d-active-light.png");
+    img_active.save(&p_active).map_err(|e| e.to_string())?;
+    written.push(p_active);
+
+    let mut idle_light = build_fix829_idle_light_state();
+    idle_light.prefetch_visible_icons_blocking(std::time::Duration::from_secs(4));
+    let (img_idle, _) = render_state_to_image(&mut idle_light, 960, 720);
+    let p_idle = out_dir.join("fix830-merged-ded2a1d-idle-light.png");
+    img_idle.save(&p_idle).map_err(|e| e.to_string())?;
+    written.push(p_idle);
+
+    let mut min_light = AppState::audit_live_state(false, false);
+    min_light.overlay_enabled = true;
+    min_light.prefetch_visible_icons_blocking(std::time::Duration::from_secs(4));
+    let (img_min, _) = render_state_to_image(&mut min_light, 800, 640);
+    let p_min = out_dir.join("fix830-merged-ded2a1d-min-width-light.png");
+    img_min.save(&p_min).map_err(|e| e.to_string())?;
+    written.push(p_min);
+
+    Ok(written)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

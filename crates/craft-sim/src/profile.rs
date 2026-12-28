@@ -183,8 +183,8 @@ mod tests {
         );
         assert_eq!(short_set.profiles[1].control, 5100);
         assert_eq!(short_set.profiles[1].level, default_profile.level);
-        for idx in 2..8 {
-            assert_eq!(short_set.profiles[idx], default_profile);
+        for profile in &short_set.profiles[2..] {
+            assert_eq!(*profile, default_profile);
         }
     }
 }

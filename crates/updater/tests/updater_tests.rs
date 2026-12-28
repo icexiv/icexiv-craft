@@ -8,12 +8,13 @@ use std::thread;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
+#[cfg(unix)]
+use updater::extract_tar_gz_safe;
 use updater::{
     BuildIdentity, ChannelRelease, ManualUpdateReason, MirrorSource, StaleCleanupReport,
     UpdateChannel, UpdateCheckOutcome, Updater, UpdaterConfig, UpdaterError, apply_linux_binary,
     apply_macos_bundle, apply_windows_binary, cleanup_old_binary, cleanup_stale_updater_artifacts,
-    extract_tar_gz_safe, is_readonly_macos_volume, is_remote_newer, sha256_hex,
-    validate_archive_member_path,
+    is_readonly_macos_volume, is_remote_newer, sha256_hex, validate_archive_member_path,
 };
 
 struct MockRoute {

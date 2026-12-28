@@ -842,6 +842,7 @@ fn make_oracle_spec(
         job_level,
         max_cp,
         is_expert,
+        is_collectable: false,
         manipulation_unlocked: job_level >= 65,
         specialist,
         conditions: ConditionWeights::from_entries(vec![(CraftCondition::Normal, 1.0)]),

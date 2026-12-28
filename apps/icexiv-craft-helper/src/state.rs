@@ -193,18 +193,34 @@ impl NavPage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecipeCategory {
     NormalHq,
+    RequiredQuality(u32),
     Collectable,
     Cosmic,
     Expert,
 }
 
 impl RecipeCategory {
-    pub fn label(self) -> &'static str {
+    pub fn from_spec(spec: &ExpertRecipeSpec, is_cosmic: bool) -> Self {
+        if is_cosmic {
+            Self::Cosmic
+        } else if spec.is_expert {
+            Self::Expert
+        } else if spec.is_collectable {
+            Self::Collectable
+        } else if let Some(req_q) = spec.target_quality.filter(|&q| q > 0) {
+            Self::RequiredQuality(req_q)
+        } else {
+            Self::NormalHq
+        }
+    }
+
+    pub fn label(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::NormalHq => "普通HQ",
-            Self::Collectable => "收藏品",
-            Self::Cosmic => "宇宙探索",
-            Self::Expert => "高难配方",
+            Self::NormalHq => std::borrow::Cow::Borrowed("普通HQ"),
+            Self::RequiredQuality(q) => std::borrow::Cow::Owned(format!("需品质 {q}")),
+            Self::Collectable => std::borrow::Cow::Borrowed("收藏品"),
+            Self::Cosmic => std::borrow::Cow::Borrowed("宇宙探索"),
+            Self::Expert => std::borrow::Cow::Borrowed("高难配方"),
         }
     }
 }
@@ -1855,15 +1871,7 @@ impl AppState {
                 .recipe_id
                 .and_then(|id| craft_session::RecipeDatabase::global().recipe(id))
                 .is_some_and(|r| r.is_cosmic);
-        self.live.recipe_category = if is_cosmic_recipe {
-            RecipeCategory::Cosmic
-        } else if spec.is_expert {
-            RecipeCategory::Expert
-        } else if spec.target_quality.is_some() || spec.quality_tiers[0] > 0 {
-            RecipeCategory::Collectable
-        } else {
-            RecipeCategory::NormalHq
-        };
+        self.live.recipe_category = RecipeCategory::from_spec(spec, is_cosmic_recipe);
         self.live.cosmic_steady_hand_charges = st.steady_hand_charges;
         self.live.cosmic_steady_hand_max_charges = spec.stellar_steady_hand_charges;
         self.live.material_miracle_charges = st.material_miracle_charges;
@@ -3985,7 +3993,7 @@ impl AppState {
                 .unwrap_or(STANDARD_CONDITIONS_FLAG),
             rlvl: spec.recipe_level,
             is_expert: spec.is_expert,
-            is_collectable: spec.target_quality.is_some() || spec.quality_tiers[0] > 0,
+            is_collectable: spec.is_collectable,
             splendorous_175: spec.splendorous_good_bonus,
             cosmic_steady_hand_charges: spec.stellar_steady_hand_charges,
             max_progress: spec.max_progress,
@@ -5609,7 +5617,7 @@ pub fn chart_points_from_craft_log(session: &CraftLogSession) -> Vec<ChartPoint>
                     r.max_quality,
                     r.target_quality,
                     r.is_expert,
-                    r.target_quality.is_some() && !r.is_expert,
+                    r.is_collectable,
                     r.stellar_steady_hand_charges > 0,
                 );
                 ExpertRecipeSpec {
@@ -5624,6 +5632,7 @@ pub fn chart_points_from_craft_log(session: &CraftLogSession) -> Vec<ChartPoint>
                     job_level: session.start.level,
                     max_cp: session.start.crafter_stats.max_cp,
                     is_expert: r.is_expert,
+                    is_collectable: r.is_collectable,
                     manipulation_unlocked: session.start.crafter_stats.manipulation,
                     specialist: session.start.crafter_stats.specialist,
                     conditions: r.conditions.clone(),
@@ -6173,7 +6182,7 @@ fn populate_audit_history_db(db: &HistoryDb) {
         conditions_flag: 0b11_1111_0011,
         rlvl: 776,
         is_expert: true,
-        is_collectable: true,
+        is_collectable: false,
         splendorous_175: false,
         cosmic_steady_hand_charges: 0,
         max_progress: max_p,

@@ -825,7 +825,7 @@ impl ExpertStateTracker {
                         mq,
                         self.spec.target_quality.filter(|&q| q <= mq),
                         self.spec.is_expert,
-                        false,
+                        self.spec.is_collectable,
                         self.spec.stellar_steady_hand_charges > 0
                             || self.spec.material_miracle_charges > 0,
                     );

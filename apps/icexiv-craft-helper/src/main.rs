@@ -7372,4 +7372,327 @@ mod tests {
             .expect("render fix821 Clean vs Debug overlay PNGs");
         }
     }
+
+    #[test]
+    fn required_quality_37805_38243_ui_badge_overlay_and_history_never_mislabel_collectable() {
+        use craft_session::{
+            RecipeDatabase, identify_recipe_from_limits_with_layout, recipe_spec_from_id,
+        };
+        use craft_sim::{CraftCondition, CrafterProfile, DoHJob, ExpertAction, ExpertState};
+        use vision::{SynthesisLayoutKind, SynthesisObservation, ValuePair};
+
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5514,
+            cp: 664,
+            manipulation: true,
+            heart_and_soul: false,
+            quick_innovation: false,
+            food: None,
+            potion: None,
+            splendorous_good_bonus: true,
+        };
+
+        // 1. RecipeCategory classification across all recipe types
+        let spec_37805 = recipe_spec_from_id(37805, &profile).expect("37805");
+        let spec_38243 = recipe_spec_from_id(38243, &profile).expect("38243");
+        let spec_hq = recipe_spec_from_id(37813, &profile).expect("37813 奥阔亚麻布");
+        let db = RecipeDatabase::embedded();
+        let true_coll_rec = db
+            .recipes()
+            .iter()
+            .find(|r| {
+                !r.is_expert
+                    && !r.is_cosmic
+                    && r.max_level_scaling == 0
+                    && db.is_item_collectable(r.item_id)
+                    && db.rlvl(r.recipe_level).is_some_and(|rl| rl.job_level >= 90)
+            })
+            .expect("true collectable recipe in embedded DB");
+        let spec_coll = recipe_spec_from_id(true_coll_rec.id, &profile).expect("true collectable");
+        let true_coll_job = DoHJob::from_job_index(true_coll_rec.job_id).expect("valid job");
+
+        assert!(!spec_37805.is_collectable);
+        assert_eq!(spec_37805.target_quality, Some(14_200));
+        assert_eq!(
+            state::RecipeCategory::from_spec(&spec_37805, false),
+            state::RecipeCategory::RequiredQuality(14_200)
+        );
+        assert_eq!(
+            state::RecipeCategory::from_spec(&spec_37805, false).label(),
+            "需品质 14200"
+        );
+
+        assert!(!spec_38243.is_collectable);
+        assert_eq!(
+            state::RecipeCategory::from_spec(&spec_38243, false),
+            state::RecipeCategory::RequiredQuality(14_200)
+        );
+        assert_eq!(
+            state::RecipeCategory::from_spec(&spec_hq, false),
+            state::RecipeCategory::NormalHq
+        );
+        assert_eq!(
+            state::RecipeCategory::from_spec(&spec_coll, false),
+            state::RecipeCategory::Collectable
+        );
+        assert_eq!(
+            state::RecipeCategory::from_spec(&spec_coll, false).label(),
+            "收藏品"
+        );
+
+        // 2. End-to-end live pipeline with compact orange-box layout (5622/14204/35 WVR):
+        //    Live UI badge, Overlay HUD source tag, and SQLite sessions.is_collectable must ALL agree!
+        let mut state = AppState::new_isolated(None);
+        state.config.selected_job = DoHJob::Wvr;
+        state.live.monitoring = true;
+        state.page = NavPage::Live;
+        let matched_req_q = identify_recipe_from_limits_with_layout(
+            (5622, 14_204, 35),
+            &profile,
+            Some(DoHJob::Wvr),
+            Some(ValuePair::new(664, 664)),
+            Some(CraftCondition::Normal),
+            true,
+            Some(true),
+        )
+        .expect("match 5622/14204/35");
+        let mut pipeline = LiveCopilotPipeline::new(matched_req_q, 0);
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile: profile.clone(),
+            pinned_spec: None,
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 1,
+            reset_seq: 0,
+            local_api: None,
+        };
+        let obs_s1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(35, 35)),
+            progress: Some(ValuePair::new(0, 5622)),
+            quality: Some(ValuePair::new(0, 14_204)),
+            cp: Some(ValuePair::new(664, 664)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.96,
+        };
+        let mut obs_s2 = obs_s1.clone();
+        obs_s2.step = Some(2);
+        obs_s2.durability = Some(ValuePair::new(25, 35));
+        obs_s2.quality = Some(ValuePair::new(1_200, 14_204));
+        obs_s2.cp = Some(ValuePair::new(658, 664));
+
+        let compact_rois = SynthesisWindowRois::default();
+        assert_eq!(
+            SynthesisLayoutKind::from_rois(&compact_rois, true),
+            SynthesisLayoutKind::Collectable
+        );
+        let exp_wvr = ExpBarReading {
+            job: Some(DoHJob::Wvr),
+            level: Some(100),
+            ..ExpBarReading::default()
+        };
+
+        for (obs, ts) in [
+            (&obs_s1, 1_000u64),
+            (&obs_s2, 3_500u64),
+            (&obs_s2, 3_800u64),
+        ] {
+            let payload = pipeline
+                .ingest_sample(
+                    "mock",
+                    "FFXIV",
+                    obs.clone(),
+                    None,
+                    None,
+                    2.0,
+                    1.0,
+                    (1920, 1080),
+                    None,
+                    compact_rois,
+                    Some(true),
+                    exp_wvr.clone(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("payload");
+            state.apply_runtime_sample(payload);
+        }
+
+        assert_eq!(
+            state.live.recipe_category,
+            state::RecipeCategory::RequiredQuality(14_200)
+        );
+        // Overlay HUD tag must show 需品质 14200, never 收藏品
+        let hud = state.build_overlay_hud_snapshot();
+        let src_tag = hud.recipe_source_tag.as_deref().unwrap_or("");
+        assert!(
+            src_tag.contains("需品质 14200"),
+            "overlay source tag must show 需品质 14200, got: {src_tag}"
+        );
+        assert!(
+            !src_tag.contains("收藏品"),
+            "overlay source tag must NOT contain 收藏品, got: {src_tag}"
+        );
+
+        // Live UI headless render must show `需品质 14200` and NEVER `收藏品`
+        let (_, live_out) = render_audit::render_state_to_image(&mut state, 1180, 820);
+        let live_texts = render_audit::collect_text_shapes(&live_out);
+        assert!(
+            live_texts.iter().any(|t| t.text.contains("需品质 14200")),
+            "live UI must display 需品质 14200 badge"
+        );
+        assert!(
+            !live_texts.iter().any(|t| t.text == "收藏品"),
+            "live UI must NOT display 收藏品 badge for 37805/38243"
+        );
+
+        // Persisted SQLite history session must have is_collectable == false & target_quality == Some(14200)
+        let saved_summary = state
+            .history_recent
+            .first()
+            .expect("active session must be persisted in history_db");
+        assert!(
+            !saved_summary.is_collectable,
+            "SQLite sessions.is_collectable must be false for 37805/38243"
+        );
+        let saved_rec = state
+            .history_db
+            .load_session(&saved_summary.id)
+            .expect("load session")
+            .expect("session exists");
+        assert!(!saved_rec.is_collectable);
+        assert_eq!(saved_rec.target_quality, Some(14_200));
+        assert_eq!(
+            ui::live::history_record_category_badge(&saved_rec).as_deref(),
+            Some("需品质 14200")
+        );
+
+        // Legacy DB row compatibility: even if an older DB row had stale is_collectable=true
+        // with target_quality=Some(14200), replay badge still shows 需品质 14200 (never 收藏品).
+        let mut legacy_rec = saved_rec.clone();
+        legacy_rec.is_collectable = true;
+        assert_eq!(
+            ui::live::history_record_category_badge(&legacy_rec).as_deref(),
+            Some("需品质 14200")
+        );
+
+        // 3. Contrast with a true collectable (`always_collectable == true`):
+        //    Live UI renders `收藏品`, Overlay HUD shows `收藏品`, and SQLite persists `is_collectable == true`.
+        let mut coll_state = AppState::new_isolated(None);
+        coll_state.config.selected_job = true_coll_job;
+        coll_state.live.monitoring = true;
+        coll_state.page = NavPage::Live;
+        let mut coll_pipeline = LiveCopilotPipeline::new(spec_coll.clone(), 0);
+        let coll_worker_cfg = SharedWorkerConfig {
+            job: true_coll_job,
+            pinned_spec: Some(spec_coll.clone()),
+            ..worker_cfg
+        };
+        let coll_s1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(
+                u32::from(spec_coll.max_durability),
+                u32::from(spec_coll.max_durability),
+            )),
+            progress: Some(ValuePair::new(0, spec_coll.max_progress)),
+            quality: Some(ValuePair::new(0, spec_coll.max_quality)),
+            cp: Some(ValuePair::new(664, 664)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.96,
+        };
+        let mut coll_s2 = coll_s1.clone();
+        coll_s2.step = Some(2);
+        coll_s2.durability = Some(ValuePair::new(
+            u32::from(spec_coll.max_durability.saturating_sub(10)),
+            u32::from(spec_coll.max_durability),
+        ));
+        coll_s2.quality = Some(ValuePair::new(1_000, spec_coll.max_quality));
+        coll_s2.cp = Some(ValuePair::new(658, 664));
+        let exp_coll = ExpBarReading {
+            job: Some(true_coll_job),
+            level: Some(100),
+            ..ExpBarReading::default()
+        };
+        for (obs, ts) in [
+            (&coll_s1, 1_000u64),
+            (&coll_s2, 3_500u64),
+            (&coll_s2, 3_800u64),
+        ] {
+            let payload = coll_pipeline
+                .ingest_sample(
+                    "mock",
+                    "FFXIV",
+                    obs.clone(),
+                    None,
+                    None,
+                    2.0,
+                    1.0,
+                    (1920, 1080),
+                    None,
+                    compact_rois,
+                    Some(true),
+                    exp_coll.clone(),
+                    false,
+                    None,
+                    &coll_worker_cfg,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("collectable payload");
+            coll_state.apply_runtime_sample(payload);
+        }
+
+        assert_eq!(
+            coll_state.live.recipe_category,
+            state::RecipeCategory::Collectable
+        );
+        let coll_hud = coll_state.build_overlay_hud_snapshot();
+        assert!(
+            coll_hud
+                .recipe_source_tag
+                .as_deref()
+                .is_some_and(|s| s.contains("收藏品"))
+        );
+        let (_, coll_out) = render_audit::render_state_to_image(&mut coll_state, 1180, 820);
+        let coll_texts = render_audit::collect_text_shapes(&coll_out);
+        assert!(
+            coll_texts.iter().any(|t| t.text == "收藏品"),
+            "live UI must display 收藏品 badge for true always_collectable recipe"
+        );
+        let coll_summary = coll_state
+            .history_recent
+            .first()
+            .expect("collectable session persisted");
+        assert!(coll_summary.is_collectable);
+        let coll_rec = coll_state
+            .history_db
+            .load_session(&coll_summary.id)
+            .expect("load collectable session")
+            .expect("collectable session exists");
+        assert!(coll_rec.is_collectable);
+        assert_eq!(
+            ui::live::history_record_category_badge(&coll_rec).as_deref(),
+            Some("收藏品")
+        );
+        let _ = (ExpertState::initial(&spec_37805), ExpertAction::Reflect);
+    }
 }

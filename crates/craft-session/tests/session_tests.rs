@@ -849,3 +849,155 @@ fn tracker_syncs_material_miracle_and_final_appraisal_without_misattributing_car
         ExpertAction::TrainedEye
     ));
 }
+
+#[test]
+fn required_quality_recipes_37805_38243_are_not_collectables_while_true_collectables_are() {
+    use craft_rl::CollectibleGoalMode;
+    use craft_sim::{UtilityWeights, terminal_winrate};
+
+    let db = RecipeDatabase::embedded();
+    let profile = owner_wvr_profile();
+
+    // 1. Direct recipe_spec_from_id for 37805 (附加属性用的部件) & 38243 (强化菜刀用的握柄材料):
+    //    always_collectable == false && required_quality == 14200 -> hard threshold, NOT collectable!
+    for (rid, expected_name) in [
+        (37805u32, "附加属性用的部件"),
+        (38243u32, "强化菜刀用的握柄材料"),
+    ] {
+        let rec = db.recipe(rid).expect("recipe must exist in embedded DB");
+        assert!(
+            !db.is_item_collectable(rec.item_id),
+            "recipe {rid} must have always_collectable=false in DB"
+        );
+        assert_eq!(rec.required_quality, 14_200);
+
+        let spec = recipe_spec_from_id(rid, &profile).expect("spec from id");
+        assert_eq!(spec.name_cn, expected_name);
+        assert_eq!(
+            (spec.max_progress, spec.max_quality, spec.max_durability),
+            (5622, 14_204, 35)
+        );
+        assert!(
+            !spec.is_collectable,
+            "recipe {rid} must NOT be marked is_collectable"
+        );
+        assert!(!spec.is_expert);
+        assert_eq!(spec.target_quality, Some(14_200));
+        assert_eq!(spec.quality_tiers, [14_200, 14_200, 14_200]);
+        assert_eq!(spec.utility_weights, UtilityWeights::hard_threshold());
+
+        // Solver hard-threshold failure check: quality 14199 -> 0.0, quality 14200 -> 1.0
+        let mut st_miss = ExpertState::initial(&spec);
+        st_miss.progress = spec.max_progress;
+        st_miss.quality = 14_199;
+        assert_eq!(terminal_winrate(&st_miss, &spec), Some(0.0));
+
+        let mut st_hit = st_miss;
+        st_hit.quality = 14_200;
+        assert_eq!(terminal_winrate(&st_hit, &spec), Some(1.0));
+
+        // CollectibleGoalMode must leave single hard-threshold required_quality specs untouched
+        assert_eq!(
+            CollectibleGoalMode::MultiTier.apply_to_spec(&spec),
+            spec,
+            "MultiTier mode must not turn required_quality recipe {rid} into 3-tier"
+        );
+        assert_eq!(
+            CollectibleGoalMode::TopTier.apply_to_spec(&spec),
+            spec,
+            "TopTier mode must preserve required_quality recipe {rid}"
+        );
+    }
+
+    // 2. Builtin preset handle_material_preset (38243) must also have is_collectable == false
+    let preset = handle_material_preset(&profile);
+    assert_eq!(preset.recipe_id, Some(38243));
+    assert!(!preset.is_collectable);
+    assert_eq!(preset.target_quality, Some(14_200));
+    assert_eq!(preset.quality_tiers, [14_200, 14_200, 14_200]);
+    assert_eq!(preset.utility_weights, UtilityWeights::hard_threshold());
+
+    // 3. Real live lookup with orange compact layout (`is_collectable_layout = Some(true)`)
+    //    on WVR (5622/14204/35): must disambiguate to 38243/37805 with reqQ=14200 and is_collectable=false!
+    let live_req_q = identify_recipe_from_limits_with_layout(
+        (5622, 14_204, 35),
+        &profile,
+        Some(DoHJob::Wvr),
+        Some(ValuePair::new(664, 664)),
+        Some(CraftCondition::Normal),
+        true,
+        Some(true),
+    )
+    .expect("live (5622/14204/35) WVR compact layout must match");
+    assert!(
+        !live_req_q.is_collectable,
+        "shared orange-box layout on 5622/14204/35 must NOT flip is_collectable to true"
+    );
+    assert_eq!(live_req_q.target_quality, Some(14_200));
+    assert_eq!(live_req_q.quality_tiers, [14_200, 14_200, 14_200]);
+    assert_eq!(live_req_q.utility_weights, UtilityWeights::hard_threshold());
+
+    // 4. Same (5622/14204/35) with Normal HQ layout (`Some(false)`) matches normal HQ (37813 奥阔亚麻布)
+    let live_hq = identify_recipe_from_limits_with_layout(
+        (5622, 14_204, 35),
+        &profile,
+        Some(DoHJob::Wvr),
+        Some(ValuePair::new(664, 664)),
+        Some(CraftCondition::Normal),
+        true,
+        Some(false),
+    )
+    .expect("live (5622/14204/35) WVR Normal HQ layout must match");
+    assert!(!live_hq.is_collectable);
+    assert_eq!(live_hq.target_quality, None);
+    assert!(live_hq.utility_weights.w_hq > 0.0);
+
+    // 5. True collectable (`always_collectable == true`, non-expert, non-cosmic):
+    //    must keep `is_collectable == true` and 3-tier multi_tier utility profile!
+    let true_coll_rec = db
+        .recipes()
+        .iter()
+        .find(|r| {
+            !r.is_expert
+                && !r.is_cosmic
+                && r.max_level_scaling == 0
+                && db.is_item_collectable(r.item_id)
+                && db.rlvl(r.recipe_level).is_some_and(|rl| rl.job_level >= 90)
+        })
+        .expect("embedded DB must contain Lv90+ true collectable recipes");
+    let true_coll_spec =
+        recipe_spec_from_id(true_coll_rec.id, &profile).expect("true collectable spec");
+    assert!(true_coll_spec.is_collectable);
+    assert_eq!(true_coll_spec.target_quality, None);
+    assert!(
+        true_coll_spec.quality_tiers[0] < true_coll_spec.quality_tiers[2],
+        "true collectable must keep 3-tier thresholds: {:?}",
+        true_coll_spec.quality_tiers
+    );
+    assert_eq!(true_coll_spec.utility_weights.w_hq, 0.0);
+    assert!(true_coll_spec.utility_weights.w_tiers[0] > 0.0);
+
+    let true_coll_job = DoHJob::from_job_index(true_coll_rec.job_id).expect("valid job");
+    let live_true_coll = identify_recipe_from_limits_with_layout(
+        (
+            true_coll_spec.max_progress,
+            true_coll_spec.max_quality,
+            true_coll_spec.max_durability,
+        ),
+        &profile,
+        Some(true_coll_job),
+        Some(ValuePair::new(764, 764)),
+        Some(CraftCondition::Normal),
+        true,
+        Some(true),
+    )
+    .expect("live lookup for true collectable must match");
+    assert!(live_true_coll.is_collectable);
+    assert!(live_true_coll.quality_tiers[0] < live_true_coll.quality_tiers[2]);
+
+    // 6. Cosmic 3-tier recipe (e.g. 38124) must still preserve multi-tier utility profile
+    let cosmic_spec = recipe_spec_from_id(38124, &profile).expect("cosmic recipe 38124");
+    assert!(!cosmic_spec.is_collectable);
+    assert!(cosmic_spec.quality_tiers[0] < cosmic_spec.quality_tiers[2]);
+    assert_eq!(cosmic_spec.utility_weights.w_hq, 0.0);
+}

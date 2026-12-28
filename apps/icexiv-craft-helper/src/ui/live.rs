@@ -695,7 +695,7 @@ fn craft_status_left_card_inner(
         );
         pill_badge(
             ui,
-            state.live.recipe_category.label(),
+            state.live.recipe_category.label().as_ref(),
             p.text_muted,
             p.surface_alt,
         );
@@ -1664,12 +1664,10 @@ fn history_replay_detail_view(
                     .truncate(),
                 );
                 pill_badge(ui, badge_txt, badge_fg, badge_bg);
-                if let Some(ref rec) = record {
-                    if rec.is_expert {
-                        pill_badge(ui, "高难配方", p.text_muted, p.surface_alt);
-                    } else if rec.is_collectable {
-                        pill_badge(ui, "收藏品", p.text_muted, p.surface_alt);
-                    }
+                if let Some(ref rec) = record
+                    && let Some(cat_badge) = history_record_category_badge(rec)
+                {
+                    pill_badge(ui, &cat_badge, p.text_muted, p.surface_alt);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -2522,4 +2520,27 @@ fn crafter_stats_embedded_footer(
     let natural_inner_h = upper_h + min_gap + actual_footer_h;
     let actual_inner_h = (footer_end_y - card_start_y).max(0.0);
     (natural_inner_h, actual_inner_h)
+}
+
+pub(crate) fn history_record_category_badge(
+    rec: &telemetry::HistorySessionRecord,
+) -> Option<String> {
+    if rec.is_expert {
+        return Some("高难配方".to_string());
+    }
+    if let Some(req_q) = rec.target_quality.filter(|&q| q > 0) {
+        return Some(format!("需品质 {req_q}"));
+    }
+    if rec.is_collectable {
+        let db = craft_session::RecipeDatabase::global();
+        let confirmed_collectable = rec
+            .recipe_id
+            .and_then(|rid| db.recipe(rid))
+            .map(|r| db.is_item_collectable(r.item_id))
+            .unwrap_or(true);
+        if confirmed_collectable {
+            return Some("收藏品".to_string());
+        }
+    }
+    None
 }

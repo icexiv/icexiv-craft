@@ -101,6 +101,8 @@ pub struct TelemetryRecipeMeta {
     pub recipe_id: Option<u32>,
     pub rlvl: u16,
     pub is_expert: bool,
+    #[serde(default)]
+    pub is_collectable: bool,
     pub max_progress: u32,
     pub max_quality: u32,
     pub target_quality: Option<u32>,
@@ -123,6 +125,7 @@ impl TelemetryRecipeMeta {
             recipe_id: spec.recipe_id,
             rlvl: spec.recipe_level,
             is_expert: spec.is_expert,
+            is_collectable: spec.is_collectable,
             max_progress: spec.max_progress,
             max_quality: spec.max_quality,
             target_quality: spec.target_quality,
@@ -398,9 +401,7 @@ impl CraftLogSession {
     /// 依据 `SessionStart` 元数据与某步 `StepSnapshot.solver_input` 重建该步求解器输入 `ExpertRecipeSpec`
     pub fn reconstruct_spec(&self, snap: &StepSnapshotEvent) -> ExpertRecipeSpec {
         let r = &self.start.recipe;
-        let is_collectable = snap.observation.layout_kind == SynthesisLayoutKind::Collectable
-            && !r.is_expert
-            && r.target_quality.is_none();
+        let is_collectable = r.is_collectable;
         let is_cosmic = r.stellar_steady_hand_charges > 0;
         let (quality_tiers, utility_weights) = infer_utility_profile(
             r.max_quality,
@@ -421,6 +422,7 @@ impl CraftLogSession {
             job_level: self.start.level,
             max_cp: snap.solver_input.max_cp,
             is_expert: r.is_expert,
+            is_collectable,
             manipulation_unlocked: self.start.crafter_stats.manipulation,
             specialist: self.start.crafter_stats.specialist,
             conditions: r.conditions.clone(),

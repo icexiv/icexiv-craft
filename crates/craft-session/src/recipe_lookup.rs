@@ -100,6 +100,7 @@ pub fn recipe_spec_from_id(recipe_id: u32, profile: &CrafterProfile) -> Option<E
         job_level: crafter_level,
         max_cp: cp,
         is_expert: r.is_expert,
+        is_collectable,
         manipulation_unlocked: profile.manipulation,
         specialist: profile.heart_and_soul || profile.quick_innovation,
         conditions: resolve_condition_weights(
@@ -187,6 +188,7 @@ pub fn normal_750_recipe_preset(job: DoHJob, profile: &CrafterProfile) -> Expert
         job_level: profile.level.clamp(1, 100),
         max_cp: cp,
         is_expert: false,
+        is_collectable: false,
         manipulation_unlocked: profile.manipulation,
         specialist: profile.is_specialist(),
         conditions: ConditionWeights::calibrated_standard_for_level(
@@ -674,9 +676,9 @@ pub fn identify_recipe_from_limits_with_layout(
         rlvl.progress_mod,
         rlvl.quality_mod,
     );
-    let fallback_collectable = is_collectable_layout == Some(true) && !is_expert && max_quality > 0;
+    // 未知配方兜底：FF14 收藏品与「完成所需品质 > 0」配方共用无 HQ% 橙框，不能单凭版式推定为收藏品
     let (quality_tiers, utility_weights) =
-        infer_utility_profile(max_quality, None, is_expert, fallback_collectable, false);
+        infer_utility_profile(max_quality, None, is_expert, false, false);
     Some(ExpertRecipeSpec {
         name_cn: format!("未收录配方 ({max_progress}/{max_quality}/{max_durability})"),
         recipe_level: estimated_rlvl,
@@ -689,6 +691,7 @@ pub fn identify_recipe_from_limits_with_layout(
         job_level: crafter_level,
         max_cp: effective_max_cp,
         is_expert,
+        is_collectable: false,
         manipulation_unlocked: profile.manipulation,
         specialist: profile.heart_and_soul || profile.quick_innovation,
         conditions: resolve_condition_weights(estimated_rlvl, crafter_level, is_expert, None),
@@ -795,12 +798,9 @@ fn build_matched_spec(
         }
     };
 
-    let effective_is_collectable = primary.is_collectable
-        || (is_collectable_layout == Some(true)
-            && max_quality > 0
-            && primary.target_quality.is_none()
-            && !primary.is_expert
-            && !primary.is_cosmic);
+    // 严格以数据库 `Item.AlwaysCollectable` 为准，绝不因共享橙框版式把 `required_quality > 0`
+    // 或普通配方误推为收藏品
+    let effective_is_collectable = primary.is_collectable;
     let effective_target_quality = if is_collectable_layout == Some(false) && !primary.is_expert {
         None
     } else {
@@ -826,6 +826,7 @@ fn build_matched_spec(
         job_level: crafter_level,
         max_cp: effective_max_cp,
         is_expert: primary.is_expert,
+        is_collectable: effective_is_collectable,
         manipulation_unlocked: profile.manipulation,
         specialist: profile.heart_and_soul || profile.quick_innovation,
         conditions: resolve_condition_weights(

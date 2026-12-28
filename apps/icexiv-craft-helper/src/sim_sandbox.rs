@@ -827,16 +827,13 @@ impl SimSandbox {
 
         let st = self.state.unwrap_or_else(|| ExpertState::initial(spec));
         let terminal_outcome = LiveTerminalOutcome::from_state(&st, spec);
-        let recipe_category =
-            if spec.stellar_steady_hand_charges > 0 || spec.material_miracle_charges > 0 {
-                RecipeCategory::Cosmic
-            } else if spec.is_expert {
-                RecipeCategory::Expert
-            } else if spec.target_quality.is_some() || spec.quality_tiers[0] > 0 {
-                RecipeCategory::Collectable
-            } else {
-                RecipeCategory::NormalHq
-            };
+        let is_cosmic_recipe = spec.stellar_steady_hand_charges > 0
+            || spec.material_miracle_charges > 0
+            || spec
+                .recipe_id
+                .and_then(|id| craft_session::RecipeDatabase::global().recipe(id))
+                .is_some_and(|r| r.is_cosmic);
+        let recipe_category = RecipeCategory::from_spec(spec, is_cosmic_recipe);
 
         let mut live = LiveCraftView {
             monitoring: true,
@@ -1732,7 +1729,7 @@ pub fn populate_sim_history_db(db: &HistoryDb) {
             38251,
             "损毁的水道部件",
             true,
-            true,
+            false,
             776,
             11250,
             31520,

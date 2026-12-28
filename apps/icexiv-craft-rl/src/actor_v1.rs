@@ -5798,6 +5798,7 @@ mod tests {
             job_level: 100,
             max_cp: 700,
             is_expert: true,
+            is_collectable: false,
             manipulation_unlocked: true,
             specialist,
             conditions: ConditionWeights::from_entries(vec![(CraftCondition::Normal, 1.0)]),

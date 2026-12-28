@@ -191,6 +191,7 @@ fn make_synthetic_spec(
         job_level,
         max_cp,
         is_expert,
+        is_collectable: false,
         manipulation_unlocked,
         specialist: mechanics.specialist,
         conditions,

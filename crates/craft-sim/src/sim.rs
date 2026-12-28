@@ -1363,6 +1363,10 @@ pub struct ExpertRecipeSpec {
     pub job_level: u8,
     pub max_cp: u16,
     pub is_expert: bool,
+    /// 是否为真正的收藏品配方（`Item.AlwaysCollectable == true`；绝不把仅带 `RequiredQuality > 0`
+    /// 的必达品质配方或共享橙框布局混标为收藏品）
+    #[serde(default)]
+    pub is_collectable: bool,
     pub manipulation_unlocked: bool,
     pub specialist: bool,
     pub conditions: ConditionWeights,

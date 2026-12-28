@@ -294,6 +294,7 @@ pub fn damaged_waterway_component_preset(profile: &CrafterProfile) -> ExpertReci
         job_level: profile.level.clamp(1, 100),
         max_cp: cp,
         is_expert: true,
+        is_collectable: false,
         manipulation_unlocked: profile.manipulation,
         specialist: profile.heart_and_soul || profile.quick_innovation,
         conditions: ConditionWeights::calibrated_from_conditions_flag(
@@ -340,6 +341,7 @@ pub fn handle_material_preset(profile: &CrafterProfile) -> ExpertRecipeSpec {
         job_level: profile.level.clamp(1, 100),
         max_cp: cp,
         is_expert: false,
+        is_collectable: false,
         manipulation_unlocked: profile.manipulation,
         specialist: profile.heart_and_soul || profile.quick_innovation,
         conditions: ConditionWeights::calibrated_standard_for_level(

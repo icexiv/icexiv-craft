@@ -471,6 +471,7 @@ fn physics_residual_ok_and_clean_transition_count_from_craft_log() {
                 recipe_id: Some(36401),
                 rlvl: 776,
                 is_expert: true,
+                is_collectable: false,
                 max_progress: 11250,
                 max_quality: 31520,
                 target_quality: Some(31500),

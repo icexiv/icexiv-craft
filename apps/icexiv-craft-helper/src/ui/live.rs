@@ -778,30 +778,33 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                 false
             };
 
-            ui.add_space(5.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(inner_w, ALT_BLOCK_H),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = ALT_ROW_GAP;
-                    for idx in 0..2 {
-                        if show_active_alts && let Some(alt) = state.live.recommendations.get(idx + 1)
-                        {
-                            draw_alt_row(
-                                ui,
-                                inner_w,
-                                ALT_ROW_H,
-                                idx + 2,
-                                alt,
-                                caps.supports_expected_steps(),
-                                p,
-                            );
-                        } else {
-                            draw_empty_alt_row(ui, inner_w, ALT_ROW_H, idx + 2, p);
+            if state.live.is_crafting || state.live.recommendations.len() > 1 {
+                ui.add_space(5.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(inner_w, ALT_BLOCK_H),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = ALT_ROW_GAP;
+                        for idx in 0..2 {
+                            if show_active_alts
+                                && let Some(alt) = state.live.recommendations.get(idx + 1)
+                            {
+                                draw_alt_row(
+                                    ui,
+                                    inner_w,
+                                    ALT_ROW_H,
+                                    idx + 2,
+                                    alt,
+                                    caps.supports_expected_steps(),
+                                    p,
+                                );
+                            } else {
+                                draw_empty_alt_row(ui, inner_w, ALT_ROW_H, idx + 2, p);
+                            }
                         }
-                    }
-                },
-            );
+                    },
+                );
+            }
         });
 }
 

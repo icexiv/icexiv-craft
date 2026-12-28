@@ -1152,7 +1152,7 @@ pub fn render_refactor_duty_overlay_png(out_path: &Path) -> Result<(), String> {
 }
 
 /// Headless render (`1180×820`) verifying `SessionPhase::Suspended` consistency between
-/// sidebar「当前实时」(`挂起 · 等待制作窗 (#21)`), top status badge (`挂起中`), and
+/// sidebar bottom unified「当前实时」(`挂起` / `制作挂起 (#21)`), top status badge (`挂起中`), and
 /// sidebar「最近记录」top row (`统一规格的强化纤维 · 21步 · 制作中`).
 pub fn render_refactor_suspended_ui_png(out_path: &Path) -> Result<(), String> {
     let mut state = AppState::audit_live_state(false, false);
@@ -2104,6 +2104,53 @@ pub fn render_fix828_strategy_qa_pngs(out_dir: &Path) -> Result<Vec<PathBuf>, St
         .save(&p_states_dark)
         .map_err(|e| e.to_string())?;
     written.push(p_states_dark);
+
+    Ok(written)
+}
+
+/// Build a realistic connected idle light-mode state (with `.DAT` hotbar mapping, synced profile,
+/// and recent craft history) matching the live desktop idle screen for Item 829 QA verification.
+#[cfg(test)]
+pub fn build_fix829_idle_light_state() -> AppState {
+    let mut s = AppState::audit_live_state(false, false);
+    s.overlay_enabled = true;
+    s.live.session_phase = craft_session::SessionPhase::Idle;
+    s.live.is_crafting = false;
+    s.live.recipe_identified = false;
+    s.live.is_settling = false;
+    s.live.terminal_outcome = None;
+    s.live.in_deterministic_kill_zone = false;
+    s.live.recommendations.clear();
+    s.live.active_buffs.clear();
+    s.live.capture_ms = Some(10.8);
+    s.live.window_status_text = "已连接 FF14（3366×1319）· 准备就绪".to_string();
+    s.live_points.clear();
+    s.dat_mapped_skill_count = 34;
+    s
+}
+
+/// Render the 2 Item 829 headless QA PNGs into `out_dir`:
+/// 1. `fix829-unified-sidebar-idle-light.png` (960x720 idle light mode: single bottom-left live card, zero empty #2/#3 rows)
+/// 2. `fix829-unified-sidebar-active-light.png` (1180x780 active craft light mode: highlighted bottom-left live card + history at top)
+#[cfg(test)]
+pub fn render_fix829_unified_sidebar_qa_pngs(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let mut written = Vec::new();
+
+    let mut idle_light = build_fix829_idle_light_state();
+    idle_light.prefetch_visible_icons_blocking(std::time::Duration::from_secs(4));
+    let (img_idle, _) = render_state_to_image(&mut idle_light, 960, 720);
+    let p_idle = out_dir.join("fix829-unified-sidebar-idle-light.png");
+    img_idle.save(&p_idle).map_err(|e| e.to_string())?;
+    written.push(p_idle);
+
+    let mut active_light = AppState::audit_live_state(false, false);
+    active_light.overlay_enabled = true;
+    active_light.prefetch_visible_icons_blocking(std::time::Duration::from_secs(4));
+    let (img_active, _) = render_state_to_image(&mut active_light, 1180, 780);
+    let p_active = out_dir.join("fix829-unified-sidebar-active-light.png");
+    img_active.save(&p_active).map_err(|e| e.to_string())?;
+    written.push(p_active);
 
     Ok(written)
 }

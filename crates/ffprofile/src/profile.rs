@@ -19,6 +19,14 @@ pub const DEFAULT_RELOAD_MAX_RETRIES: usize = 3;
 /// Default backoff between transient `.DAT` / `FFXIV.cfg` reload retries.
 pub const DEFAULT_RELOAD_RETRY_BACKOFF: Duration = Duration::from_millis(30);
 
+const FILE_BIT_FFXIV_CFG: u8 = 1 << 0;
+const FILE_BIT_COMMON_DAT: u8 = 1 << 1;
+const FILE_BIT_HOTBAR_DAT: u8 = 1 << 2;
+const FILE_BIT_KEYBIND_DAT: u8 = 1 << 3;
+const FILE_BIT_ADDON_DAT: u8 = 1 << 4;
+const FILE_BIT_CONTROL0_DAT: u8 = 1 << 5;
+const FILE_BIT_CONTROL1_DAT: u8 = 1 << 6;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileLoadError {
     #[error("IO 错误 ({path}): {source}")]
@@ -167,6 +175,34 @@ pub struct FileTimestamps {
     pub addon_dat: FileStamp,
     pub control0_dat: FileStamp,
     pub control1_dat: FileStamp,
+    /// Bitmask of files that failed with a transient load/truncation error on an earlier
+    /// reload attempt and must be force-reloaded on the next check even if the rewritten
+    /// file lands on the same coarse `(mtime, byte_len)` as the pre-truncation snapshot.
+    pending_reload_mask: u8,
+}
+
+impl FileTimestamps {
+    /// Returns `true` if any file failed transiently on a previous reload and still requires
+    /// an unconditional retry regardless of `(mtime, byte_len)`.
+    pub const fn has_pending_retries(&self) -> bool {
+        self.pending_reload_mask != 0
+    }
+
+    const fn is_pending(&self, bit: u8) -> bool {
+        (self.pending_reload_mask & bit) != 0
+    }
+
+    fn mark_pending(&mut self, bit: u8) {
+        self.pending_reload_mask |= bit;
+    }
+
+    fn clear_pending(&mut self, bit: u8) {
+        self.pending_reload_mask &= !bit;
+    }
+
+    fn needs_reload(&self, bit: u8, current: FileStamp, recorded: FileStamp) -> bool {
+        self.is_pending(bit) || current != recorded
+    }
 }
 
 /// 单个 FF14 角色的完整只读配置快照（底层二进制/文本解析来自 `icexiv-data::dat` 与本 crate 的 `control` 解析器）
@@ -227,9 +263,16 @@ fn load_optional_with_mtime<T: DatFile>(path: &Path) -> ProfileResult<(Option<T>
     }
 }
 
-fn retry_load<T, F>(max_retries: usize, backoff: Duration, mut load_fn: F) -> ProfileResult<T>
+fn retry_load<T, F, H>(
+    file: &'static str,
+    max_retries: usize,
+    backoff: Duration,
+    mut load_fn: F,
+    on_retry: &mut H,
+) -> ProfileResult<T>
 where
     F: FnMut() -> ProfileResult<T>,
+    H: FnMut(&'static str, usize),
 {
     let mut attempt = 0usize;
     loop {
@@ -243,6 +286,7 @@ where
                 if !backoff.is_zero() {
                     std::thread::sleep(backoff);
                 }
+                on_retry(file, attempt);
             }
         }
     }
@@ -285,6 +329,7 @@ impl FfxivProfileSnapshot {
                 addon_dat,
                 control0_dat,
                 control1_dat,
+                pending_reload_mask: 0,
             },
             loaded_at: SystemTime::now(),
         })
@@ -353,9 +398,10 @@ impl FfxivProfileSnapshot {
         }
     }
 
-    /// 快速检查核心配置文件的 `(mtime, byte_len)` 是否有任意变化（仅轻量 `stat` 系统调用）
+    /// 快速检查核心配置文件的 `(mtime, byte_len)` 是否有任意变化，或存在待重试的瞬时失败文件
     pub fn has_any_file_changed(&self) -> bool {
-        file_stamp(&self.config_dir.join("FFXIV.cfg")) != self.file_timestamps.ffxiv_cfg
+        self.file_timestamps.has_pending_retries()
+            || file_stamp(&self.config_dir.join("FFXIV.cfg")) != self.file_timestamps.ffxiv_cfg
             || file_stamp(&self.character_dir.join("COMMON.DAT")) != self.file_timestamps.common_dat
             || file_stamp(&self.character_dir.join("HOTBAR.DAT")) != self.file_timestamps.hotbar_dat
             || file_stamp(&self.character_dir.join("KEYBIND.DAT"))
@@ -367,37 +413,60 @@ impl FfxivProfileSnapshot {
                 != self.file_timestamps.control1_dat
     }
 
-    /// 仅在任一底层文件 `(mtime, byte_len)` 发生变化时按需重载对应文件，返回是否有更新。
+    /// 仅在任一底层文件 `(mtime, byte_len)` 发生变化（或前次瞬时失败待重试）时按需重载对应文件，返回是否有更新。
     ///
     /// 内置 0 字节空文件防护与瞬时截断/共享锁重试（默认最多重试 3 次，每次间隔 30ms）；
-    /// 若重试耗尽仍失败，严格保留对应字段原有有效快照与时间戳，绝不覆盖为残缺/空数据。
+    /// 若重试耗尽仍失败，严格保留对应字段原有有效快照与时间戳，并记录待重试标记，避免后续落盘
+    /// 命中同粗粒度 `(mtime, byte_len)` 时被跳过。
     pub fn reload_if_changed(&mut self) -> ProfileResult<bool> {
         self.reload_if_changed_with_retry(DEFAULT_RELOAD_MAX_RETRIES, DEFAULT_RELOAD_RETRY_BACKOFF)
     }
 
     /// 可配置重试次数与退避间隔的增量安全重载入口。
     ///
-    /// 每个发生变化的文件独立尝试最多 `1 + max_retries` 次；单文件失败时保持其既有快照与
-    /// `FileTimestamps` 不变，其余已成功更新的文件仍会生效，并在最后返回首个失败错误。
+    /// 每个发生变化或前次瞬时失败的文件独立尝试最多 `1 + max_retries` 次；单文件失败时保持其既有快照与
+    /// `FileTimestamps` 戳记不变并标记待重试，其余已成功更新的文件仍会生效，并在最后返回首个失败错误。
     pub fn reload_if_changed_with_retry(
         &mut self,
         max_retries: usize,
         backoff: Duration,
     ) -> ProfileResult<bool> {
+        self.reload_if_changed_with_retry_inner(max_retries, backoff, |_, _| {})
+    }
+
+    fn reload_if_changed_with_retry_inner<H>(
+        &mut self,
+        max_retries: usize,
+        backoff: Duration,
+        mut on_retry: H,
+    ) -> ProfileResult<bool>
+    where
+        H: FnMut(&'static str, usize),
+    {
         let mut changed = false;
         let mut first_err: Option<ProfileLoadError> = None;
 
         let cfg_path = self.config_dir.join("FFXIV.cfg");
-        if file_stamp(&cfg_path) != self.file_timestamps.ffxiv_cfg {
-            match retry_load(max_retries, backoff, || {
-                load_with_mtime::<FfxivCfg>(&cfg_path)
-            }) {
+        if self.file_timestamps.needs_reload(
+            FILE_BIT_FFXIV_CFG,
+            file_stamp(&cfg_path),
+            self.file_timestamps.ffxiv_cfg,
+        ) {
+            match retry_load(
+                "FFXIV.cfg",
+                max_retries,
+                backoff,
+                || load_with_mtime::<FfxivCfg>(&cfg_path),
+                &mut on_retry,
+            ) {
                 Ok((cfg, stamp)) => {
                     self.cfg = cfg;
                     self.file_timestamps.ffxiv_cfg = stamp;
+                    self.file_timestamps.clear_pending(FILE_BIT_FFXIV_CFG);
                     changed = true;
                 }
                 Err(err) => {
+                    self.file_timestamps.mark_pending(FILE_BIT_FFXIV_CFG);
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
@@ -406,17 +475,27 @@ impl FfxivProfileSnapshot {
         }
 
         let common_path = self.character_dir.join("COMMON.DAT");
-        if file_stamp(&common_path) != self.file_timestamps.common_dat {
-            match retry_load(max_retries, backoff, || {
-                load_common_and_mode_with_mtime(&common_path)
-            }) {
+        if self.file_timestamps.needs_reload(
+            FILE_BIT_COMMON_DAT,
+            file_stamp(&common_path),
+            self.file_timestamps.common_dat,
+        ) {
+            match retry_load(
+                "COMMON.DAT",
+                max_retries,
+                backoff,
+                || load_common_and_mode_with_mtime(&common_path),
+                &mut on_retry,
+            ) {
                 Ok((common, control_mode, stamp)) => {
                     self.common = common;
                     self.control_mode = control_mode;
                     self.file_timestamps.common_dat = stamp;
+                    self.file_timestamps.clear_pending(FILE_BIT_COMMON_DAT);
                     changed = true;
                 }
                 Err(err) => {
+                    self.file_timestamps.mark_pending(FILE_BIT_COMMON_DAT);
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
@@ -425,16 +504,26 @@ impl FfxivProfileSnapshot {
         }
 
         let hotbar_path = self.character_dir.join("HOTBAR.DAT");
-        if file_stamp(&hotbar_path) != self.file_timestamps.hotbar_dat {
-            match retry_load(max_retries, backoff, || {
-                load_with_mtime::<HotbarData>(&hotbar_path)
-            }) {
+        if self.file_timestamps.needs_reload(
+            FILE_BIT_HOTBAR_DAT,
+            file_stamp(&hotbar_path),
+            self.file_timestamps.hotbar_dat,
+        ) {
+            match retry_load(
+                "HOTBAR.DAT",
+                max_retries,
+                backoff,
+                || load_with_mtime::<HotbarData>(&hotbar_path),
+                &mut on_retry,
+            ) {
                 Ok((hotbar, stamp)) => {
                     self.hotbar = hotbar;
                     self.file_timestamps.hotbar_dat = stamp;
+                    self.file_timestamps.clear_pending(FILE_BIT_HOTBAR_DAT);
                     changed = true;
                 }
                 Err(err) => {
+                    self.file_timestamps.mark_pending(FILE_BIT_HOTBAR_DAT);
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
@@ -443,16 +532,26 @@ impl FfxivProfileSnapshot {
         }
 
         let keybind_path = self.character_dir.join("KEYBIND.DAT");
-        if file_stamp(&keybind_path) != self.file_timestamps.keybind_dat {
-            match retry_load(max_retries, backoff, || {
-                load_with_mtime::<KeybindData>(&keybind_path)
-            }) {
+        if self.file_timestamps.needs_reload(
+            FILE_BIT_KEYBIND_DAT,
+            file_stamp(&keybind_path),
+            self.file_timestamps.keybind_dat,
+        ) {
+            match retry_load(
+                "KEYBIND.DAT",
+                max_retries,
+                backoff,
+                || load_with_mtime::<KeybindData>(&keybind_path),
+                &mut on_retry,
+            ) {
                 Ok((keybind, stamp)) => {
                     self.keybind = keybind;
                     self.file_timestamps.keybind_dat = stamp;
+                    self.file_timestamps.clear_pending(FILE_BIT_KEYBIND_DAT);
                     changed = true;
                 }
                 Err(err) => {
+                    self.file_timestamps.mark_pending(FILE_BIT_KEYBIND_DAT);
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
@@ -461,16 +560,26 @@ impl FfxivProfileSnapshot {
         }
 
         let addon_path = self.character_dir.join("ADDON.DAT");
-        if file_stamp(&addon_path) != self.file_timestamps.addon_dat {
-            match retry_load(max_retries, backoff, || {
-                load_with_mtime::<AddonData>(&addon_path)
-            }) {
+        if self.file_timestamps.needs_reload(
+            FILE_BIT_ADDON_DAT,
+            file_stamp(&addon_path),
+            self.file_timestamps.addon_dat,
+        ) {
+            match retry_load(
+                "ADDON.DAT",
+                max_retries,
+                backoff,
+                || load_with_mtime::<AddonData>(&addon_path),
+                &mut on_retry,
+            ) {
                 Ok((addon, stamp)) => {
                     self.addon = addon;
                     self.file_timestamps.addon_dat = stamp;
+                    self.file_timestamps.clear_pending(FILE_BIT_ADDON_DAT);
                     changed = true;
                 }
                 Err(err) => {
+                    self.file_timestamps.mark_pending(FILE_BIT_ADDON_DAT);
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
@@ -479,16 +588,26 @@ impl FfxivProfileSnapshot {
         }
 
         let control0_path = self.character_dir.join("CONTROL0.DAT");
-        if file_stamp(&control0_path) != self.file_timestamps.control0_dat {
-            match retry_load(max_retries, backoff, || {
-                load_optional_with_mtime::<ControlDat>(&control0_path)
-            }) {
+        if self.file_timestamps.needs_reload(
+            FILE_BIT_CONTROL0_DAT,
+            file_stamp(&control0_path),
+            self.file_timestamps.control0_dat,
+        ) {
+            match retry_load(
+                "CONTROL0.DAT",
+                max_retries,
+                backoff,
+                || load_optional_with_mtime::<ControlDat>(&control0_path),
+                &mut on_retry,
+            ) {
                 Ok((control0, stamp)) => {
                     self.control0 = control0;
                     self.file_timestamps.control0_dat = stamp;
+                    self.file_timestamps.clear_pending(FILE_BIT_CONTROL0_DAT);
                     changed = true;
                 }
                 Err(err) => {
+                    self.file_timestamps.mark_pending(FILE_BIT_CONTROL0_DAT);
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
@@ -497,16 +616,26 @@ impl FfxivProfileSnapshot {
         }
 
         let control1_path = self.character_dir.join("CONTROL1.DAT");
-        if file_stamp(&control1_path) != self.file_timestamps.control1_dat {
-            match retry_load(max_retries, backoff, || {
-                load_optional_with_mtime::<ControlDat>(&control1_path)
-            }) {
+        if self.file_timestamps.needs_reload(
+            FILE_BIT_CONTROL1_DAT,
+            file_stamp(&control1_path),
+            self.file_timestamps.control1_dat,
+        ) {
+            match retry_load(
+                "CONTROL1.DAT",
+                max_retries,
+                backoff,
+                || load_optional_with_mtime::<ControlDat>(&control1_path),
+                &mut on_retry,
+            ) {
                 Ok((control1, stamp)) => {
                     self.control1 = control1;
                     self.file_timestamps.control1_dat = stamp;
+                    self.file_timestamps.clear_pending(FILE_BIT_CONTROL1_DAT);
                     changed = true;
                 }
                 Err(err) => {
+                    self.file_timestamps.mark_pending(FILE_BIT_CONTROL1_DAT);
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
@@ -766,33 +895,137 @@ mod tests {
         assert_eq!(snap.file_timestamps.common_dat, orig_common_stamp);
         assert_eq!(snap.file_timestamps.ffxiv_cfg, orig_cfg_stamp);
         assert_eq!(snap.file_timestamps.control0_dat, orig_ctrl0_stamp);
+        assert!(snap.file_timestamps.has_pending_retries());
+        assert!(snap.has_any_file_changed());
 
-        // 2. Restore FFXIV.cfg and CONTROL0.DAT, keep COMMON.DAT truncated, and spawn a thread
-        //    that writes valid COMMON.DAT bytes after 25ms so default 3x30ms retry recovers cleanly.
+        // 2. Restore FFXIV.cfg (same byte length as 1920x1080, explicitly pinned to orig_mtime
+        //    to reproduce Linux coarse mtime ticks) and CONTROL0.DAT, while keeping COMMON.DAT
+        //    truncated until the retry hook triggers a synchronized background writer thread.
         std::fs::write(
             &cfg_path,
             "UiBaseScale\t2\nUiHighScale\t0\nScreenWidth\t2560\nScreenHeight\t1440\n",
         )
         .expect("rewrite cfg");
+        if let Some(orig_cfg_mtime) = orig_cfg_stamp.0 {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&cfg_path)
+                .expect("open cfg for set_modified");
+            f.set_modified(orig_cfg_mtime)
+                .expect("pin cfg mtime to pre-truncation tick");
+        }
         std::fs::write(&control0_path, "HotbarDisp\t7\n").expect("rewrite control0");
 
+        let (trigger_tx, trigger_rx) = std::sync::mpsc::channel::<()>();
+        let (written_tx, written_rx) = std::sync::mpsc::channel::<()>();
         let common_path_writer = common_path.clone();
         let writer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(25));
+            trigger_rx
+                .recv()
+                .expect("retry hook must signal writer thread");
             std::fs::write(&common_path_writer, "<GamePad Settings>\nPadMode\t0\n")
                 .expect("write valid common after transient truncation");
+            written_tx.send(()).expect("ack common write");
         });
 
+        let mut retry_events = Vec::new();
         let reloaded = snap
-            .reload_if_changed()
-            .expect("30ms retry should succeed once valid bytes appear");
+            .reload_if_changed_with_retry_inner(
+                DEFAULT_RELOAD_MAX_RETRIES,
+                Duration::ZERO,
+                |file, attempt| {
+                    retry_events.push((file, attempt));
+                    if file == "COMMON.DAT" && attempt == 1 {
+                        trigger_tx.send(()).expect("signal writer");
+                        written_rx.recv().expect("wait for writer ack");
+                    }
+                },
+            )
+            .expect("retry should succeed once valid bytes appear");
         writer.join().expect("writer thread");
 
+        assert_eq!(retry_events, vec![("COMMON.DAT", 1)]);
         assert!(reloaded);
         assert!(!snap.is_gamepad_mode());
         assert_eq!(snap.cfg.screen_width, 2560);
         assert_eq!(snap.control0.as_ref().and_then(|c| c.hotbar_disp), Some(7));
+        assert!(!snap.file_timestamps.has_pending_retries());
         assert!(!snap.has_any_file_changed());
+    }
+
+    #[test]
+    fn same_mtime_and_same_length_overwrite_after_truncation_is_never_skipped() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let char_id = "FFXIV_CHR0040000000000005";
+        let char_dir = write_base_profile(tmp.path(), char_id, "<GamePad Settings>\nPadMode\t1\n");
+        let cfg_path = tmp.path().join("FFXIV.cfg");
+        let common_path = char_dir.join("COMMON.DAT");
+        let control0_path = char_dir.join("CONTROL0.DAT");
+        std::fs::write(&control0_path, "HotbarDisp\t21\n").expect("write initial control0");
+
+        let mut snap = FfxivProfileSnapshot::load(tmp.path(), char_id).expect("load snapshot");
+        let orig_cfg_stamp = snap.file_timestamps.ffxiv_cfg;
+        let orig_common_stamp = snap.file_timestamps.common_dat;
+        let orig_ctrl0_stamp = snap.file_timestamps.control0_dat;
+
+        // Simulate transient 0-byte truncation observed by a reload attempt that exhausts retries.
+        std::fs::write(&cfg_path, b"").expect("truncate cfg");
+        std::fs::write(&common_path, b"").expect("truncate common");
+        std::fs::write(&control0_path, b"").expect("truncate control0");
+
+        let err = snap
+            .reload_if_changed_with_retry(0, Duration::ZERO)
+            .expect_err("0-byte truncation must fail");
+        assert!(matches!(err, ProfileLoadError::InvalidFormat { .. }));
+        assert!(snap.file_timestamps.has_pending_retries());
+
+        // Rewrite all three files with DIFFERENT valid values of the EXACT SAME byte length,
+        // and explicitly pin each file's mtime back to its pre-truncation mtime.
+        let new_cfg = "UiBaseScale\t2\nUiHighScale\t0\nScreenWidth\t2560\nScreenHeight\t1440\n";
+        let new_common = "<GamePad Settings>\nPadMode\t0\n";
+        let new_ctrl0 = "HotbarDisp\t42\n";
+        assert_eq!(Some(new_cfg.len() as u64), orig_cfg_stamp.1);
+        assert_eq!(Some(new_common.len() as u64), orig_common_stamp.1);
+        assert_eq!(Some(new_ctrl0.len() as u64), orig_ctrl0_stamp.1);
+
+        for (path, content, orig_stamp) in [
+            (&cfg_path, new_cfg, orig_cfg_stamp),
+            (&common_path, new_common, orig_common_stamp),
+            (&control0_path, new_ctrl0, orig_ctrl0_stamp),
+        ] {
+            std::fs::write(path, content).expect("rewrite same-len content");
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("open for set_modified");
+            f.set_modified(orig_stamp.0.expect("orig mtime"))
+                .expect("pin exact original mtime");
+            drop(f);
+            assert_eq!(
+                file_stamp(path),
+                orig_stamp,
+                "raw (mtime, len) stamp must match pre-truncation stamp for {}",
+                path.display()
+            );
+        }
+
+        // Pending retry bitmask ensures neither has_any_file_changed() nor reload_if_changed()
+        // skips these files despite identical (mtime, byte_len).
+        assert!(snap.has_any_file_changed());
+        assert!(
+            snap.reload_if_changed()
+                .expect("public reload_if_changed must force-reload pending files")
+        );
+        assert_eq!(snap.cfg.screen_width, 2560);
+        assert!(!snap.is_gamepad_mode());
+        assert_eq!(snap.control0.as_ref().and_then(|c| c.hotbar_disp), Some(42));
+        assert!(!snap.file_timestamps.has_pending_retries());
+        assert!(!snap.has_any_file_changed());
+        assert!(
+            !snap
+                .reload_if_changed()
+                .expect("subsequent reload is no-op")
+        );
     }
 
     #[test]

@@ -1943,3 +1943,551 @@ fn validate_zero_pii_rejects_non_uuid_session_id_and_install_id() {
         .is_ok()
     );
 }
+
+#[test]
+fn user_version_migration_from_legacy_v0_to_v2_backfills_completeness_and_is_idempotent() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("legacy_v0_to_v2.db");
+
+    // 1. Create a raw legacy v0 database (PRAGMA user_version == 0, original 40 columns)
+    //    containing a complete session, a mid-craft+gapped+inferred-terminal session,
+    //    and a corrupt trace_gz row that must not abort v2 backfill.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        let uv: u32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("query initial user_version");
+        assert_eq!(uv, 0);
+
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER,
+                recipe_id INTEGER,
+                recipe_name TEXT NOT NULL,
+                conditions_flag INTEGER,
+                rlvl INTEGER,
+                is_expert INTEGER NOT NULL DEFAULT 0,
+                is_collectable INTEGER NOT NULL DEFAULT 0,
+                splendorous_175 INTEGER NOT NULL DEFAULT 0,
+                cosmic_steady_hand_charges INTEGER NOT NULL DEFAULT 0,
+                job_id INTEGER NOT NULL DEFAULT 0,
+                job_level INTEGER NOT NULL DEFAULT 100,
+                craftsmanship INTEGER NOT NULL DEFAULT 0,
+                control INTEGER NOT NULL DEFAULT 0,
+                cp INTEGER NOT NULL DEFAULT 0,
+                specialist INTEGER NOT NULL DEFAULT 0,
+                model_id TEXT,
+                model_abi INTEGER,
+                model_sha256 TEXT,
+                engine TEXT,
+                solver_mode TEXT,
+                solver_strategy TEXT,
+                speed_pref REAL,
+                budget_ms INTEGER,
+                app_version TEXT,
+                platform TEXT,
+                outcome TEXT NOT NULL,
+                final_progress INTEGER NOT NULL DEFAULT 0,
+                max_progress INTEGER NOT NULL DEFAULT 0,
+                final_quality INTEGER NOT NULL DEFAULT 0,
+                max_quality INTEGER NOT NULL DEFAULT 0,
+                target_quality INTEGER,
+                max_durability INTEGER NOT NULL DEFAULT 0,
+                total_steps INTEGER NOT NULL DEFAULT 0,
+                advancing_steps INTEGER NOT NULL DEFAULT 0,
+                clean_transitions INTEGER NOT NULL DEFAULT 0,
+                trace_gz BLOB NOT NULL,
+                trace_bytes INTEGER NOT NULL DEFAULT 0,
+                uploaded_at INTEGER
+            );",
+        )
+        .expect("create legacy v0 table");
+
+        let complete_gz =
+            telemetry::compress_trace(&sample_history_steps(4, 1)).expect("compress complete");
+
+        let mut partial_steps = sample_history_steps(3, 2);
+        partial_steps[0].step = 8;
+        partial_steps[1].step = 11;
+        partial_steps[2].step = 12;
+        partial_steps[2].is_terminal = true;
+        partial_steps[2].terminal_inferred = true;
+        partial_steps[2].inferred_action = None;
+        let partial_gz = telemetry::compress_trace(&partial_steps).expect("compress partial");
+
+        let corrupt_gz = b"not valid gzip bytes".to_vec();
+
+        for (id, started_at, gz) in [
+            ("v0_complete", 1_750_000_000i64, complete_gz),
+            ("v0_partial", 1_750_000_100i64, partial_gz),
+            ("v0_corrupt_trace", 1_750_000_200i64, corrupt_gz),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (
+                    id, started_at, ended_at, recipe_id, recipe_name, conditions_flag, rlvl,
+                    is_expert, is_collectable, splendorous_175, cosmic_steady_hand_charges,
+                    job_id, job_level, craftsmanship, control, cp, specialist,
+                    model_id, model_abi, model_sha256, engine,
+                    solver_mode, solver_strategy, speed_pref, budget_ms,
+                    app_version, platform, outcome,
+                    final_progress, max_progress, final_quality, max_quality,
+                    target_quality, max_durability,
+                    total_steps, advancing_steps, clean_transitions,
+                    trace_gz, trace_bytes, uploaded_at
+                ) VALUES (
+                    ?1, ?2, ?2 + 30, 36401, '旧版配方', 1011, 776,
+                    1, 0, 0, 0,
+                    13, 100, 5634, 5629, 764, 1,
+                    'craft-rl-v1', 5, 'abcdef012345', 'RL-PUCT',
+                    'rl_puct', 'auto', 0.48, 50,
+                    '0.1.0', 'linux-x86_64', 'completed',
+                    11250, 11250, 31520, 31520,
+                    31500, 60,
+                    4, 4, 2,
+                    ?3, ?4, NULL
+                )",
+                rusqlite::params![id, started_at, gz, gz.len() as i64],
+            )
+            .expect("insert v0 row");
+        }
+    }
+
+    // 2. Open with HistoryDb -> migrates v0 -> v1 -> v2 transactionally and backfills completeness.
+    let db = HistoryDb::open(&db_path).expect("migrate legacy v0 db");
+    assert_eq!(
+        db.schema_version().expect("schema_version"),
+        telemetry::HISTORY_SCHEMA_VERSION
+    );
+
+    let visible = db.list_recent_visible_sessions(10).expect("list visible");
+    assert_eq!(visible.len(), 3);
+    // Ordered newest first: v0_corrupt_trace, v0_partial, v0_complete
+    assert_eq!(visible[0].id, "v0_corrupt_trace");
+    assert!(visible[0].completeness.is_complete());
+
+    assert_eq!(visible[1].id, "v0_partial");
+    assert!(visible[1].completeness.started_mid_craft);
+    assert_eq!(visible[1].completeness.first_step, Some(8));
+    assert!(visible[1].completeness.has_step_gaps);
+    assert_eq!(visible[1].completeness.missing_ranges, vec![(9, 10)]);
+    assert!(visible[1].completeness.terminal_inferred);
+
+    assert_eq!(visible[2].id, "v0_complete");
+    assert!(visible[2].completeness.is_complete());
+    assert_eq!(visible[2].completeness.first_step, None);
+
+    let rec_complete = db
+        .load_session("v0_complete")
+        .expect("load complete")
+        .expect("present");
+    assert!(is_valid_uuid_v4(&rec_complete.report_uuid));
+    drop(db);
+
+    // 3. Verify raw SQLite user_version and cached completeness columns directly.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("inspect migrated sqlite");
+        let uv: u32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(uv, 2);
+
+        let (cached, mid, first_step, gaps, term_inf): (i64, i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT completeness_cached, started_mid_craft, first_step, has_step_gaps, terminal_inferred
+                 FROM sessions WHERE id = 'v0_partial'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .expect("query cached columns");
+        assert_eq!((cached, mid, first_step, gaps, term_inf), (1, 1, 8, 1, 1));
+    }
+
+    // 4. Re-open is idempotent and preserves report_uuid & user_version.
+    let db2 = HistoryDb::open(&db_path).expect("reopen migrated db");
+    assert_eq!(db2.schema_version().expect("schema_version 2"), 2);
+    assert_eq!(
+        db2.load_session("v0_complete")
+            .unwrap()
+            .unwrap()
+            .report_uuid,
+        rec_complete.report_uuid
+    );
+
+    // 5. Freshly created DB also has PRAGMA auto_vacuum = INCREMENTAL (2) and user_version = 2.
+    let fresh_path = tmp.path().join("fresh_v2.db");
+    let fresh_db = HistoryDb::open(&fresh_path).expect("open fresh db");
+    assert_eq!(fresh_db.schema_version().expect("fresh version"), 2);
+    drop(fresh_db);
+    let fresh_conn = rusqlite::Connection::open(&fresh_path).expect("inspect fresh");
+    let auto_vacuum: i64 = fresh_conn
+        .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+        .expect("auto_vacuum");
+    assert_eq!(auto_vacuum, 2);
+}
+
+#[test]
+fn list_recent_visible_sessions_uses_cached_completeness_without_decompressing_trace_gz() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("cached_completeness.db");
+    let unlimited = RetentionPolicy {
+        enabled: true,
+        max_days: None,
+        max_mb: None,
+    };
+
+    let db = HistoryDb::open(&db_path).expect("open");
+
+    // 1. Insert a completed session with mid-craft + step gap + inferred terminal.
+    let mut cached_steps = sample_history_steps(3, 1);
+    cached_steps[0].step = 6;
+    cached_steps[1].step = 9;
+    cached_steps[2].step = 10;
+    cached_steps[2].is_terminal = true;
+    cached_steps[2].terminal_inferred = true;
+    cached_steps[2].inferred_action = None;
+    db.insert_completed_session(
+        &sample_new_session("sess_cached", 1_760_000_100, 1),
+        HistoryOutcome::Completed,
+        1_760_000_140,
+        &cached_steps,
+        11250,
+        31520,
+        10,
+        &unlimited,
+    )
+    .expect("insert cached");
+
+    // 2. Also insert an in_progress session via begin_session + update_session_progress.
+    let mut prog_steps = sample_history_steps(2, 2);
+    prog_steps[0].step = 4;
+    prog_steps[1].step = 5;
+    let prog_sess = sample_new_session("sess_prog", 1_760_000_200, 2);
+    db.begin_session(&prog_sess).expect("begin prog");
+    db.update_session_progress(
+        &prog_sess.id,
+        &HistoryProgressUpdate {
+            steps: &prog_steps,
+            final_progress: 3000,
+            final_quality: 5000,
+            total_steps: 5,
+        },
+    )
+    .expect("update prog");
+
+    // 3. Insert a third session and manually reset completeness_cached = 0 to test fallback path.
+    let mut fallback_steps = sample_history_steps(2, 3);
+    fallback_steps[0].step = 7;
+    fallback_steps[1].step = 8;
+    db.insert_completed_session(
+        &sample_new_session("sess_uncached_fallback", 1_760_000_050, 3),
+        HistoryOutcome::Completed,
+        1_760_000_080,
+        &fallback_steps,
+        11250,
+        31520,
+        8,
+        &unlimited,
+    )
+    .expect("insert fallback");
+
+    // Corrupt trace_gz directly in SQLite on the two cached rows (leaving completeness_cached = 1),
+    // and clear completeness_cached = 0 on sess_uncached_fallback (keeping its valid trace_gz).
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("open raw conn");
+        raw_conn
+            .execute(
+                "UPDATE sessions SET trace_gz = X'DEADBEEF' WHERE id IN ('sess_cached', 'sess_prog')",
+                [],
+            )
+            .expect("corrupt trace_gz on cached rows");
+        raw_conn
+            .execute(
+                "UPDATE sessions
+                 SET completeness_cached = 0, started_mid_craft = 0, first_step = 1,
+                     has_step_gaps = 0, terminal_inferred = 0, completeness_missing_ranges = ''
+                 WHERE id = 'sess_uncached_fallback'",
+                [],
+            )
+            .expect("reset cache flag for fallback row");
+    }
+
+    let visible = db.list_recent_visible_sessions(10).expect("list visible");
+    assert_eq!(visible.len(), 3);
+
+    // sess_prog: read directly from cached columns despite invalid trace_gz!
+    assert_eq!(visible[0].id, "sess_prog");
+    assert!(visible[0].completeness.started_mid_craft);
+    assert_eq!(visible[0].completeness.first_step, Some(4));
+    assert!(!visible[0].completeness.has_step_gaps);
+
+    // sess_cached: read directly from cached columns despite invalid trace_gz!
+    assert_eq!(visible[1].id, "sess_cached");
+    assert!(visible[1].completeness.started_mid_craft);
+    assert_eq!(visible[1].completeness.first_step, Some(6));
+    assert!(visible[1].completeness.has_step_gaps);
+    assert_eq!(visible[1].completeness.missing_ranges, vec![(7, 8)]);
+    assert!(visible[1].completeness.terminal_inferred);
+
+    // sess_uncached_fallback: completeness_cached == 0 fell back to decompress_trace!
+    assert_eq!(visible[2].id, "sess_uncached_fallback");
+    assert!(visible[2].completeness.started_mid_craft);
+    assert_eq!(visible[2].completeness.first_step, Some(7));
+}
+
+#[test]
+fn corrupt_history_db_open_with_recovery_quarantines_sidecars_and_recreates_clean_db() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Case 1: SQLITE_NOTADB (non-SQLite garbage file + stale -wal and -shm sidecars)
+    let db_path = tmp.path().join("history.db");
+    let wal_path = tmp.path().join("history.db-wal");
+    let shm_path = tmp.path().join("history.db-shm");
+    let garbage = b"corrupted non-sqlite payload 1234567890";
+    std::fs::write(&db_path, garbage).expect("write garbage db");
+    std::fs::write(&wal_path, b"stale wal").expect("write stale wal");
+    std::fs::write(&shm_path, b"stale shm").expect("write stale shm");
+
+    assert!(
+        HistoryDb::open(&db_path).is_err(),
+        "raw HistoryDb::open must reject corrupt database"
+    );
+
+    let (db, notice_opt) =
+        HistoryDb::open_with_recovery(&db_path).expect("recover corrupt history.db");
+    let notice = notice_opt.expect("recovery notice must be returned");
+    assert_eq!(notice.backup_path.parent(), Some(tmp.path()));
+    let backup_name = notice
+        .backup_path
+        .file_name()
+        .expect("backup filename")
+        .to_string_lossy();
+    assert!(
+        backup_name.starts_with("history.db.corrupt."),
+        "unexpected backup name: {backup_name}"
+    );
+    assert_eq!(
+        std::fs::read(&notice.backup_path).expect("read quarantined db"),
+        garbage
+    );
+    assert!(!notice.reason.is_empty());
+
+    // Verify -wal and -shm sidecars were quarantined alongside the corrupt DB.
+    let mut backup_wal = notice.backup_path.as_os_str().to_os_string();
+    backup_wal.push("-wal");
+    let mut backup_shm = notice.backup_path.as_os_str().to_os_string();
+    backup_shm.push("-shm");
+    assert_eq!(
+        std::fs::read(std::path::PathBuf::from(backup_wal)).expect("quarantined wal"),
+        b"stale wal"
+    );
+    assert_eq!(
+        std::fs::read(std::path::PathBuf::from(backup_shm)).expect("quarantined shm"),
+        b"stale shm"
+    );
+
+    // Recreated DB is healthy, on latest schema version, and writable.
+    assert_eq!(
+        db.schema_version().expect("schema_version"),
+        telemetry::HISTORY_SCHEMA_VERSION
+    );
+    db.insert_completed_session(
+        &sample_new_session("after_recovery", 1_760_100_000, 1),
+        HistoryOutcome::Completed,
+        1_760_100_030,
+        &sample_history_steps(4, 1),
+        11250,
+        31520,
+        4,
+        &RetentionPolicy::default(),
+    )
+    .expect("insert after recovery");
+    assert_eq!(db.list_recent_visible_sessions(10).unwrap().len(), 1);
+    drop(db);
+
+    // Reopening the healthy DB returns None recovery notice.
+    let (_db_clean, clean_notice) =
+        HistoryDb::open_with_recovery(&db_path).expect("reopen healthy db");
+    assert!(clean_notice.is_none());
+
+    // Case 2: Valid SQLite header with corrupted B-tree page (caught by PRAGMA quick_check(1))
+    let btree_path = tmp.path().join("btree_corrupt.db");
+    {
+        let valid_db = HistoryDb::open(&btree_path).expect("create valid db");
+        let unlimited = RetentionPolicy {
+            enabled: true,
+            max_days: None,
+            max_mb: None,
+        };
+        for i in 0..10u32 {
+            valid_db
+                .insert_completed_session(
+                    &sample_new_session(&format!("valid_{i}"), 1_760_200_000 + i64::from(i), i),
+                    HistoryOutcome::Completed,
+                    1_760_200_050 + i64::from(i),
+                    &sample_history_steps(15, i),
+                    11250,
+                    31520,
+                    15,
+                    &unlimited,
+                )
+                .expect("insert");
+        }
+    }
+    // Checkpoint and switch to DELETE journal mode so all B-tree pages live inside the main file,
+    // then corrupt an interior B-tree page while keeping the 100-byte SQLite header intact.
+    {
+        let conn = rusqlite::Connection::open(&btree_path).expect("raw open");
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+            .expect("checkpoint");
+    }
+    let mut bytes = std::fs::read(&btree_path).expect("read btree db");
+    assert!(bytes.len() >= 8192, "expected multi-page sqlite db");
+    for b in &mut bytes[4096..8192] {
+        *b = 0xFF;
+    }
+    std::fs::write(&btree_path, &bytes).expect("write corrupted page");
+
+    let (recovered_db, btree_notice) =
+        HistoryDb::open_with_recovery(&btree_path).expect("recover btree corrupt db");
+    let btree_notice = btree_notice.expect("expected recovery notice for corrupt btree page");
+    assert!(btree_notice.backup_path.exists());
+    assert_eq!(recovered_db.storage_stats().unwrap().total_sessions, 0);
+}
+
+#[test]
+fn hoisted_vacuum_retention_with_over_60_rows_evicts_oldest_and_compacts_footprint() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("hoisted_vacuum.db");
+    let db = HistoryDb::open(&db_path).expect("open");
+    let now = 1_810_000_000i64;
+    let unlimited = RetentionPolicy {
+        enabled: true,
+        max_days: None,
+        max_mb: None,
+    };
+
+    // Insert 90 sessions (>60 rows -> requires multiple DELETE LIMIT 20 batches).
+    for i in 0..90u32 {
+        let ts = now + i64::from(i) * 10;
+        let sess = sample_new_session(&format!("hoist_{i:02}"), ts, 200 + i);
+        let steps = sample_history_steps(45, 200 + i);
+        db.insert_completed_session(
+            &sess,
+            HistoryOutcome::Completed,
+            ts + 5,
+            &steps,
+            11250,
+            31520,
+            45,
+            &unlimited,
+        )
+        .expect("insert");
+    }
+
+    let before = db.storage_stats().expect("stats before");
+    assert_eq!(before.total_sessions, 90);
+    assert!(before.db_bytes > 150_000);
+
+    // Budget above SQLite's fixed 32 KiB WAL `-shm` index floor + empty DB pages (~52 KiB),
+    // yet tight enough to force eviction of >60 rows across 3+ batches plus a single hoisted VACUUM.
+    let limit_bytes = 96 * 1024;
+    let stats = db
+        .apply_retention_with_byte_limit(None, Some(limit_bytes), now + 10_000)
+        .expect("apply size limit");
+    assert!(
+        stats.deleted_by_size >= 60,
+        "expected >= 60 evicted rows across multiple batches, got {}",
+        stats.deleted_by_size
+    );
+
+    let after = db.storage_stats().expect("stats after");
+    assert!(after.total_sessions < before.total_sessions);
+    assert!(
+        after.db_bytes <= limit_bytes,
+        "hoisted VACUUM must compact on-disk footprint ({}) <= limit ({})",
+        after.db_bytes,
+        limit_bytes
+    );
+
+    let remaining = db.list_recent_sessions(100).expect("list remaining");
+    let newest = remaining
+        .first()
+        .expect("newest sessions must survive size retention");
+    assert_eq!(newest.id, "hoist_89", "must evict oldest sessions first");
+}
+
+#[test]
+fn export_jsonl_skips_corrupt_and_future_trace_rows_without_aborting() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("resilient_export.db");
+    let db = HistoryDb::open(&db_path).expect("open");
+    let unlimited = RetentionPolicy {
+        enabled: true,
+        max_days: None,
+        max_mb: None,
+    };
+
+    for (idx, id) in [
+        (1u32, "exp_ok_1"),
+        (2, "exp_bad_gz"),
+        (3, "exp_future_enum"),
+        (4, "exp_ok_2"),
+    ] {
+        let ts = 1_770_000_000 + i64::from(idx) * 60;
+        db.insert_completed_session(
+            &sample_new_session(id, ts, idx),
+            HistoryOutcome::Completed,
+            ts + 20,
+            &sample_history_steps(4, idx),
+            11250,
+            31520,
+            4,
+            &unlimited,
+        )
+        .expect("insert");
+    }
+
+    // Corrupt row #2 with invalid gzip bytes and row #3 with valid gzip containing an unknown
+    // future CraftCondition variant (simulating a future-version downgrade).
+    let future_json = r#"[{"seq":1,"step":1,"dt":0,"condition":"FuturePatch90SuperGood","progress":0,"quality":0,"durability":60,"cp":700,"buffs_mask":0,"sturdy_streak":0,"physics_residual_ok":true,"inferred_action":null,"top3":[]}]"#;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(future_json.as_bytes())
+        .expect("write future gz");
+    let future_gz = enc.finish().expect("finish future gz");
+
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("open raw");
+        raw_conn
+            .execute(
+                "UPDATE sessions SET trace_gz = X'DEADBEEF' WHERE id = 'exp_bad_gz'",
+                [],
+            )
+            .expect("corrupt bad_gz");
+        raw_conn
+            .execute(
+                "UPDATE sessions SET trace_gz = ?1 WHERE id = 'exp_future_enum'",
+                rusqlite::params![future_gz],
+            )
+            .expect("corrupt future_enum");
+    }
+
+    let mut buf = Vec::new();
+    let exported = db
+        .export_jsonl(None, None, &mut buf)
+        .expect("export_jsonl must skip unreadable rows instead of aborting");
+    assert_eq!(exported, 2);
+
+    let text = String::from_utf8(buf).expect("utf8");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    for line in lines {
+        validate_zero_pii_json(line).expect("zero PII");
+        let rec: HistoryExportRecordV1 = serde_json::from_str(line).expect("parse export row");
+        assert_eq!(rec.steps.len(), 4);
+    }
+}

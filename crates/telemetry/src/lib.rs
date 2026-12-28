@@ -20,11 +20,12 @@ pub use client::{
 #[cfg(feature = "client")]
 pub use history::{
     ABORTED_PRUNE_AGE_SECS, ActionConfidence, DEFAULT_HISTORY_MAX_MB, HISTORY_DB_ENV_VAR,
-    HistoryCrafterHeader, HistoryDb, HistoryError, HistoryExportRecordV1, HistoryOutcome,
-    HistoryProgressUpdate, HistorySessionRecord, HistorySessionSummary, HistoryStep,
-    HistoryStorageStats, HistoryTopAction, MIN_UPLOAD_STEPS, NewHistorySession, RetentionPolicy,
-    RetentionStats, TraceCompleteness, compress_trace, decompress_trace, default_history_db_path,
-    generate_session_id, resolve_history_db_path, unix_now_secs,
+    HISTORY_SCHEMA_VERSION, HistoryCrafterHeader, HistoryDb, HistoryError, HistoryExportRecordV1,
+    HistoryOutcome, HistoryProgressUpdate, HistoryRecoveryNotice, HistorySessionRecord,
+    HistorySessionSummary, HistoryStep, HistoryStorageStats, HistoryTopAction, MIN_UPLOAD_STEPS,
+    NewHistorySession, RetentionPolicy, RetentionStats, TraceCompleteness, compress_trace,
+    decompress_trace, default_history_db_path, generate_session_id, resolve_history_db_path,
+    unix_now_secs,
 };
 #[cfg(feature = "client")]
 pub use replay::{

@@ -73,6 +73,7 @@ impl DutyActionLayoutMode {
 
 /// 实机校准校正参数（默认零偏移、1.0 倍有效缩放）
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GeometryCalibration {
     pub dx: f32,
     pub dy: f32,
@@ -762,5 +763,37 @@ mod tests {
             assert!((v11.center().1 - (origin_y + 545.0 * eff_scale)).abs() < 1e-2);
             assert!(((v1.center().1 - v0.center().1) - 45.0 * eff_scale).abs() < 1e-2);
         }
+    }
+
+    #[test]
+    fn geometry_calibration_serde_default_handles_empty_partial_and_unknown_fields() {
+        let empty: GeometryCalibration = toml::from_str("").expect("empty table -> default");
+        assert_eq!(empty, GeometryCalibration::default());
+        assert_eq!(empty.dx, 0.0);
+        assert_eq!(empty.dy, 0.0);
+        assert_eq!(empty.eff_scale, 1.0);
+
+        let partial_dx: GeometryCalibration =
+            toml::from_str("dx = 3.5\n").expect("partial dx -> default dy/eff_scale");
+        assert_eq!(
+            partial_dx,
+            GeometryCalibration {
+                dx: 3.5,
+                dy: 0.0,
+                eff_scale: 1.0,
+            }
+        );
+
+        let partial_scale: GeometryCalibration =
+            toml::from_str("eff_scale = 1.25\nfuture_knob = true\n")
+                .expect("partial + unknown field -> preserved eff_scale + default dx/dy");
+        assert_eq!(
+            partial_scale,
+            GeometryCalibration {
+                dx: 0.0,
+                dy: 0.0,
+                eff_scale: 1.25,
+            }
+        );
     }
 }

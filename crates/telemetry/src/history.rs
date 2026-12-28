@@ -31,6 +31,9 @@ pub const DEFAULT_HISTORY_MAX_MB: u32 = 50;
 /// Minimum advancing steps required for incremental anonymous telemetry upload.
 pub const MIN_UPLOAD_STEPS: u16 = 3;
 
+/// Current SQLite schema version tracked via `PRAGMA user_version`.
+pub const HISTORY_SCHEMA_VERSION: u32 = 2;
+
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Error)]
@@ -41,8 +44,17 @@ pub enum HistoryError {
     Io(#[from] std::io::Error),
     #[error("制作轨迹序列化/反序列化失败: {0}")]
     Serde(#[from] serde_json::Error),
+    #[error("SQLite 历史库已损坏: {0}")]
+    Corrupt(String),
     #[error("历史库互斥锁已损坏")]
     LockPoisoned,
+}
+
+/// Notice returned when a corrupted `history.db` was quarantined and recreated cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRecoveryNotice {
+    pub backup_path: PathBuf,
+    pub reason: String,
 }
 
 fn is_cargo_test_process() -> bool {
@@ -412,6 +424,8 @@ impl TraceCompleteness {
                 })
                 .collect();
             parts.push(format!("中间缺失 {}", ranges.join("、")));
+        } else if self.has_step_gaps {
+            parts.push("中间存在缺失工次".to_string());
         }
         if self.terminal_inferred {
             parts.push("终局由关窗推断".to_string());
@@ -422,6 +436,67 @@ impl TraceCompleteness {
             Some(format!("部分记录：{}", parts.join(" · ")))
         }
     }
+
+    fn from_cached_columns(
+        started_mid_craft: bool,
+        first_step: u16,
+        has_step_gaps: bool,
+        terminal_inferred: bool,
+        missing_ranges_raw: &str,
+    ) -> Self {
+        let missing_ranges = decode_missing_ranges(missing_ranges_raw);
+        Self {
+            started_mid_craft,
+            first_step: if started_mid_craft {
+                Some(first_step.max(1))
+            } else {
+                None
+            },
+            has_step_gaps: has_step_gaps || !missing_ranges.is_empty(),
+            missing_ranges,
+            terminal_inferred,
+        }
+    }
+
+    fn cached_first_step_col(&self) -> i64 {
+        i64::from(self.first_step.unwrap_or(1))
+    }
+
+    fn encode_missing_ranges(&self) -> String {
+        encode_missing_ranges(&self.missing_ranges)
+    }
+}
+
+fn encode_missing_ranges(ranges: &[(u16, u16)]) -> String {
+    if ranges.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (idx, &(start, end)) in ranges.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{start}-{end}");
+    }
+    out
+}
+
+fn decode_missing_ranges(raw: &str) -> Vec<(u16, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let Some((a_str, b_str)) = part.split_once('-') else {
+            continue;
+        };
+        if let (Ok(a), Ok(b)) = (a_str.trim().parse::<u16>(), b_str.trim().parse::<u16>()) {
+            out.push((a, b));
+        }
+    }
+    out
 }
 
 /// Default retention age for hidden `aborted` / `ocr_lost` rows before auto-pruning (seconds).
@@ -754,21 +829,78 @@ pub struct HistoryDb {
 }
 
 impl HistoryDb {
-    /// Open (or create) `history.db` at `path`, configure WAL + incremental vacuum,
-    /// ensure schema/migrations/indices exist, and recover any crash-orphaned `in_progress` rows to `aborted`.
+    /// Open (or create) `history.db` at `path`, run `PRAGMA quick_check(1)`, configure WAL +
+    /// incremental vacuum, run numbered `PRAGMA user_version` migrations, and recover any
+    /// crash-orphaned `in_progress` rows to `aborted`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, HistoryError> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_raw(path.as_ref())
+    }
+
+    /// Open (or create) `history.db` at `path` with automatic corruption quarantine & recovery.
+    ///
+    /// Runs `PRAGMA quick_check(1)` on open. If opening, integrity check, or schema migration
+    /// fails with SQLite corruption (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, or non-`ok` quick_check),
+    /// quarantines the corrupt `history.db` (plus `-wal` and `-shm` if present) to
+    /// `history.db.corrupt.<unix_ts>` in the same directory, recreates a clean `history.db`, and
+    /// returns `Some(HistoryRecoveryNotice { backup_path, reason })`.
+    pub fn open_with_recovery(
+        path: impl AsRef<Path>,
+    ) -> Result<(Self, Option<HistoryRecoveryNotice>), String> {
+        let path = path.as_ref();
+        match Self::open_raw(path) {
+            Ok(db) => Ok((db, None)),
+            Err(err) if is_corruption_error(&err) => {
+                let reason = err.to_string();
+                let backup_path = quarantine_corrupt_db_files(path).map_err(|io_err| {
+                    format!(
+                        "failed to quarantine corrupt history.db ({}): {io_err}",
+                        path.display()
+                    )
+                })?;
+                tracing::error!(
+                    path = %path.display(),
+                    backup_path = %backup_path.display(),
+                    reason = %reason,
+                    "corrupt history.db quarantined; recreating clean database"
+                );
+                let db = Self::open_raw(path).map_err(|recreate_err| {
+                    format!(
+                        "quarantined corrupt history.db to {} but failed to recreate clean database: {recreate_err}",
+                        backup_path.display()
+                    )
+                })?;
+                Ok((
+                    db,
+                    Some(HistoryRecoveryNotice {
+                        backup_path,
+                        reason,
+                    }),
+                ))
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// Open `history.db` at the resolved default path with automatic corruption quarantine & recovery.
+    pub fn open_default_with_recovery() -> Result<(Self, Option<HistoryRecoveryNotice>), String> {
+        Self::open_with_recovery(resolve_history_db_path(None))
+    }
+
+    fn open_raw(path: &Path) -> Result<Self, HistoryError> {
+        let path = path.to_path_buf();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
+        check_sqlite_file_header(&path)?;
         let mut conn = Connection::open(&path)?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        check_database_integrity(&conn)?;
         conn.execute_batch(
             "PRAGMA auto_vacuum = INCREMENTAL;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;",
         )?;
-        conn.execute_batch(SCHEMA_SQL)?;
         migrate_schema(&mut conn)?;
 
         let db = Self {
@@ -787,7 +919,6 @@ impl HistoryDb {
             "PRAGMA auto_vacuum = INCREMENTAL;
              PRAGMA busy_timeout = 5000;",
         )?;
-        conn.execute_batch(SCHEMA_SQL)?;
         migrate_schema(&mut conn)?;
         Ok(Self {
             path: PathBuf::from(":memory:"),
@@ -798,6 +929,13 @@ impl HistoryDb {
     /// Open `history.db` at the resolved default path (`ICEXIV_CRAFT_HELPER_HISTORY_DB` or XDG data dir).
     pub fn open_default() -> Result<Self, HistoryError> {
         Self::open(resolve_history_db_path(None))
+    }
+
+    /// Return the current SQLite `PRAGMA user_version` of this history database.
+    pub fn schema_version(&self) -> Result<u32, HistoryError> {
+        let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
+        let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        Ok(version)
     }
 
     pub fn path(&self) -> &Path {
@@ -858,7 +996,9 @@ impl HistoryDb {
                 outcome, final_progress, max_progress, final_quality, max_quality,
                 target_quality, max_durability,
                 total_steps, advancing_steps, clean_transitions,
-                trace_gz, trace_bytes, uploaded_at, upload_rejected_at
+                trace_gz, trace_bytes, uploaded_at, upload_rejected_at,
+                completeness_cached, started_mid_craft, first_step,
+                has_step_gaps, terminal_inferred, completeness_missing_ranges
             ) VALUES (
                 ?1, ?2, ?3, NULL,
                 ?4, ?5, ?6, ?7,
@@ -874,7 +1014,9 @@ impl HistoryDb {
                 'in_progress', 0, ?37, 0, ?38,
                 ?39, ?40,
                 0, 0, 0,
-                ?41, ?42, NULL, NULL
+                ?41, ?42, NULL, NULL,
+                1, 0, 1,
+                0, 0, ''
             )",
             params![
                 session.id,
@@ -969,6 +1111,8 @@ impl HistoryDb {
         let (advancing_steps, clean_transitions) = compute_step_counters(update.steps);
         let total_steps = compute_effective_total_steps(update.total_steps, update.steps);
         let (mean_step_ms, mean_sims_per_step) = compute_solver_step_means(update.steps);
+        let completeness = TraceCompleteness::from_steps(update.steps);
+        let missing_ranges = completeness.encode_missing_ranges();
 
         let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
         conn.execute(
@@ -981,7 +1125,13 @@ impl HistoryDb {
                  mean_step_ms = ?7,
                  mean_sims_per_step = ?8,
                  trace_gz = ?9,
-                 trace_bytes = ?10
+                 trace_bytes = ?10,
+                 completeness_cached = 1,
+                 started_mid_craft = ?11,
+                 first_step = ?12,
+                 has_step_gaps = ?13,
+                 terminal_inferred = ?14,
+                 completeness_missing_ranges = ?15
              WHERE id = ?1",
             params![
                 id,
@@ -994,6 +1144,11 @@ impl HistoryDb {
                 i64::from(mean_sims_per_step),
                 trace_gz,
                 trace_bytes,
+                i64::from(completeness.started_mid_craft),
+                completeness.cached_first_step_col(),
+                i64::from(completeness.has_step_gaps),
+                i64::from(completeness.terminal_inferred),
+                missing_ranges,
             ],
         )?;
         Ok(())
@@ -1014,6 +1169,8 @@ impl HistoryDb {
         let (advancing_steps, clean_transitions) = compute_step_counters(update.steps);
         let total_steps = compute_effective_total_steps(update.total_steps, update.steps);
         let (mean_step_ms, mean_sims_per_step) = compute_solver_step_means(update.steps);
+        let completeness = TraceCompleteness::from_steps(update.steps);
+        let missing_ranges = completeness.encode_missing_ranges();
 
         {
             let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
@@ -1029,7 +1186,13 @@ impl HistoryDb {
                      mean_step_ms = ?9,
                      mean_sims_per_step = ?10,
                      trace_gz = ?11,
-                     trace_bytes = ?12
+                     trace_bytes = ?12,
+                     completeness_cached = 1,
+                     started_mid_craft = ?13,
+                     first_step = ?14,
+                     has_step_gaps = ?15,
+                     terminal_inferred = ?16,
+                     completeness_missing_ranges = ?17
                  WHERE id = ?1",
                 params![
                     id,
@@ -1044,6 +1207,11 @@ impl HistoryDb {
                     i64::from(mean_sims_per_step),
                     trace_gz,
                     trace_bytes,
+                    i64::from(completeness.started_mid_craft),
+                    completeness.cached_first_step_col(),
+                    i64::from(completeness.has_step_gaps),
+                    i64::from(completeness.terminal_inferred),
+                    missing_ranges,
                 ],
             )?;
         }
@@ -1160,16 +1328,25 @@ impl HistoryDb {
         }
 
         if let Some(limit_bytes) = max_bytes {
-            // Check both actual disk footprint and estimated stored trace volume so eviction
-            // works reliably whether WAL pages have flushed yet or not.
+            // Evict oldest rows in batches using lightweight incremental vacuum only;
+            // never run full VACUUM inside the delete loop.
             loop {
                 let est_bytes: i64 = conn.query_row(
                     "SELECT COALESCE(SUM(trace_bytes + 512), 0) FROM sessions",
                     [],
                     |row| row.get(0),
                 )?;
-                let disk_bytes = compute_db_footprint_bytes(&self.path);
-                let effective_bytes = (est_bytes.max(0) as u64).max(disk_bytes);
+                let (live_bytes, shm_bytes) = if self.path == Path::new(":memory:") {
+                    (0, 0)
+                } else {
+                    let shm = fs::metadata(append_os_suffix(&self.path, "-shm"))
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    (compute_live_page_bytes(&conn), shm)
+                };
+                let effective_bytes = (est_bytes.max(0) as u64)
+                    .max(live_bytes)
+                    .saturating_add(shm_bytes);
                 if effective_bytes <= limit_bytes {
                     break;
                 }
@@ -1188,16 +1365,13 @@ impl HistoryDb {
                     break;
                 }
                 stats.deleted_by_size += deleted;
-                let _ = conn.execute_batch(
-                    "PRAGMA incremental_vacuum;
-                     PRAGMA wal_checkpoint(TRUNCATE);",
-                );
-                // If actual SQLite file size still exceeds limit despite empty/low rows,
-                // compact once with VACUUM so on-disk bytes strictly respect the cap.
-                let after_disk = compute_db_footprint_bytes(&self.path);
-                if after_disk > limit_bytes {
-                    let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
-                }
+                let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+            }
+
+            // Compact at most ONCE after all batch deletes finish, and only if on-disk
+            // footprint still exceeds the configured budget.
+            if compute_db_footprint_bytes(&self.path) > limit_bytes {
+                let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
             }
         }
 
@@ -1306,7 +1480,9 @@ impl HistoryDb {
                 recipe_id, recipe_name, is_expert, is_collectable,
                 job_id, outcome,
                 final_progress, max_progress, final_quality, max_quality,
-                target_quality, max_durability, total_steps, uploaded_at, trace_gz
+                target_quality, max_durability, total_steps, uploaded_at,
+                completeness_cached, started_mid_craft, first_step,
+                has_step_gaps, terminal_inferred, completeness_missing_ranges
              FROM sessions
              ORDER BY started_at DESC, rowid DESC
              LIMIT ?1"
@@ -1316,42 +1492,86 @@ impl HistoryDb {
                 recipe_id, recipe_name, is_expert, is_collectable,
                 job_id, outcome,
                 final_progress, max_progress, final_quality, max_quality,
-                target_quality, max_durability, total_steps, uploaded_at, trace_gz
+                target_quality, max_durability, total_steps, uploaded_at,
+                completeness_cached, started_mid_craft, first_step,
+                has_step_gaps, terminal_inferred, completeness_missing_ranges
              FROM sessions
              WHERE outcome NOT IN ('aborted', 'ocr_lost')
              ORDER BY started_at DESC, rowid DESC
              LIMIT ?1"
         };
-        let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
-            let trace_gz: Vec<u8> = row.get(17)?;
-            let completeness = decompress_trace(&trace_gz)
-                .map(|steps| TraceCompleteness::from_steps(&steps))
-                .unwrap_or_default();
-            Ok(HistorySessionSummary {
-                id: row.get(0)?,
-                started_at: row.get(1)?,
-                ended_at: row.get(2)?,
-                recipe_id: row.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u32),
-                recipe_name: row.get(4)?,
-                is_expert: row.get::<_, i64>(5)? != 0,
-                is_collectable: row.get::<_, i64>(6)? != 0,
-                job_id: row.get::<_, i64>(7)?.clamp(0, 255) as u8,
-                outcome: HistoryOutcome::from_db_str(&row.get::<_, String>(8)?),
-                final_progress: row.get::<_, i64>(9)?.max(0) as u32,
-                max_progress: row.get::<_, i64>(10)?.max(0) as u32,
-                final_quality: row.get::<_, i64>(11)?.max(0) as u32,
-                max_quality: row.get::<_, i64>(12)?.max(0) as u32,
-                target_quality: row.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u32),
-                max_durability: row.get::<_, i64>(14)?.clamp(0, i64::from(u16::MAX)) as u16,
-                total_steps: row.get::<_, i64>(15)?.clamp(0, i64::from(u16::MAX)) as u16,
-                uploaded_at: row.get(16)?,
-                completeness,
-            })
-        })?;
         let mut out = Vec::new();
-        for item in rows {
-            out.push(item?);
+        let mut uncached_indices = Vec::new();
+        {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map(params![limit as i64], |row| {
+                let cached = row.get::<_, Option<i64>>(17)?.unwrap_or(0) != 0;
+                let completeness = if cached {
+                    let started_mid_craft = row.get::<_, Option<i64>>(18)?.unwrap_or(0) != 0;
+                    let first_step = row
+                        .get::<_, Option<i64>>(19)?
+                        .unwrap_or(1)
+                        .clamp(1, i64::from(u16::MAX)) as u16;
+                    let has_step_gaps = row.get::<_, Option<i64>>(20)?.unwrap_or(0) != 0;
+                    let terminal_inferred = row.get::<_, Option<i64>>(21)?.unwrap_or(0) != 0;
+                    let missing_ranges_raw = row.get::<_, Option<String>>(22)?.unwrap_or_default();
+                    TraceCompleteness::from_cached_columns(
+                        started_mid_craft,
+                        first_step,
+                        has_step_gaps,
+                        terminal_inferred,
+                        &missing_ranges_raw,
+                    )
+                } else {
+                    TraceCompleteness::default()
+                };
+                Ok((
+                    cached,
+                    HistorySessionSummary {
+                        id: row.get(0)?,
+                        started_at: row.get(1)?,
+                        ended_at: row.get(2)?,
+                        recipe_id: row.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u32),
+                        recipe_name: row.get(4)?,
+                        is_expert: row.get::<_, i64>(5)? != 0,
+                        is_collectable: row.get::<_, i64>(6)? != 0,
+                        job_id: row.get::<_, i64>(7)?.clamp(0, 255) as u8,
+                        outcome: HistoryOutcome::from_db_str(&row.get::<_, String>(8)?),
+                        final_progress: row.get::<_, i64>(9)?.max(0) as u32,
+                        max_progress: row.get::<_, i64>(10)?.max(0) as u32,
+                        final_quality: row.get::<_, i64>(11)?.max(0) as u32,
+                        max_quality: row.get::<_, i64>(12)?.max(0) as u32,
+                        target_quality: row.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u32),
+                        max_durability: row.get::<_, i64>(14)?.clamp(0, i64::from(u16::MAX)) as u16,
+                        total_steps: row.get::<_, i64>(15)?.clamp(0, i64::from(u16::MAX)) as u16,
+                        uploaded_at: row.get(16)?,
+                        completeness,
+                    },
+                ))
+            })?;
+            for item in rows {
+                let (cached, summary) = item?;
+                if !cached {
+                    uncached_indices.push(out.len());
+                }
+                out.push(summary);
+            }
+        }
+
+        // Only fall back to reading and gunzipping `trace_gz` for uncached rows (`completeness_cached == 0`).
+        if !uncached_indices.is_empty() {
+            let mut trace_stmt = conn.prepare("SELECT trace_gz FROM sessions WHERE id = ?1")?;
+            for idx in uncached_indices {
+                let id = out[idx].id.clone();
+                if let Some(trace_gz) = trace_stmt
+                    .query_row(params![id], |r| r.get::<_, Vec<u8>>(0))
+                    .optional()?
+                {
+                    out[idx].completeness = decompress_trace(&trace_gz)
+                        .map(|steps| TraceCompleteness::from_steps(&steps))
+                        .unwrap_or_default();
+                }
+            }
         }
         Ok(out)
     }
@@ -1474,7 +1694,18 @@ impl HistoryDb {
 
         let mut exported = 0usize;
         for raw in raw_list {
-            let rec = raw.hydrate()?;
+            let row_id = raw.id.clone();
+            let rec = match raw.hydrate() {
+                Ok(rec) => rec,
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %row_id,
+                        error = %err,
+                        "skipping session with unreadable trace_gz during JSONL export"
+                    );
+                    continue;
+                }
+            };
             let export_row = rec.to_export_record();
             serde_json::to_writer(&mut *writer, &export_row)?;
             writer.write_all(b"\n")?;
@@ -1485,106 +1716,324 @@ impl HistoryDb {
     }
 }
 
-/// Idempotently add newly introduced telemetry columns onto pre-existing `history.db` tables
-/// and backfill valid per-row UUID v4 `report_uuid` values for legacy rows.
-fn migrate_schema(conn: &mut Connection) -> Result<(), HistoryError> {
-    let mut existing_cols = HashSet::new();
-    {
-        let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
-        for col in rows {
-            existing_cols.insert(col?);
-        }
-    }
-
-    const MIGRATIONS: &[(&str, &str)] = &[
-        (
-            "report_uuid",
-            "ALTER TABLE sessions ADD COLUMN report_uuid TEXT",
-        ),
-        (
-            "initial_quality",
-            "ALTER TABLE sessions ADD COLUMN initial_quality INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "goal_mode",
-            "ALTER TABLE sessions ADD COLUMN goal_mode TEXT NOT NULL DEFAULT 'standard_hq'",
-        ),
-        (
-            "collectible_t1",
-            "ALTER TABLE sessions ADD COLUMN collectible_t1 INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "collectible_t2",
-            "ALTER TABLE sessions ADD COLUMN collectible_t2 INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "collectible_t3",
-            "ALTER TABLE sessions ADD COLUMN collectible_t3 INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "material_miracle_charges",
-            "ALTER TABLE sessions ADD COLUMN material_miracle_charges INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "available_actions_mask",
-            "ALTER TABLE sessions ADD COLUMN available_actions_mask INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "solver_threads",
-            "ALTER TABLE sessions ADD COLUMN solver_threads INTEGER NOT NULL DEFAULT 4",
-        ),
-        (
-            "cpu_isa",
-            "ALTER TABLE sessions ADD COLUMN cpu_isa TEXT NOT NULL DEFAULT 'scalar'",
-        ),
-        (
-            "mean_step_ms",
-            "ALTER TABLE sessions ADD COLUMN mean_step_ms REAL NOT NULL DEFAULT 0.0",
-        ),
-        (
-            "mean_sims_per_step",
-            "ALTER TABLE sessions ADD COLUMN mean_sims_per_step INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "upload_rejected_at",
-            "ALTER TABLE sessions ADD COLUMN upload_rejected_at INTEGER",
-        ),
-    ];
-
-    for &(col, alter_sql) in MIGRATIONS {
-        if !existing_cols.contains(col) {
-            conn.execute_batch(alter_sql)?;
-        }
-    }
-
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_sessions_upload_v2
-         ON sessions(started_at)
-         WHERE uploaded_at IS NULL AND upload_rejected_at IS NULL;",
-    )?;
-
-    // Backfill missing/legacy `report_uuid` rows with stable per-craft UUID v4 values.
-    let missing_ids: Vec<String> = {
-        let mut stmt =
-            conn.prepare("SELECT id FROM sessions WHERE report_uuid IS NULL OR report_uuid = ''")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        let mut ids = Vec::new();
-        for id in rows {
-            ids.push(id?);
-        }
-        ids
+fn check_sqlite_file_header(path: &Path) -> Result<(), HistoryError> {
+    const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(HistoryError::Io(err)),
     };
-    if !missing_ids.is_empty() {
+    if meta.len() == 0 {
+        return Ok(());
+    }
+    if meta.len() < 100 {
+        return Err(HistoryError::Corrupt(format!(
+            "file is not a SQLite database (truncated header: {} bytes)",
+            meta.len()
+        )));
+    }
+    let mut file = fs::File::open(path)?;
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header)?;
+    if &header != SQLITE_MAGIC {
+        return Err(HistoryError::Corrupt(
+            "file is not a SQLite database (invalid header magic)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_database_integrity(conn: &Connection) -> Result<(), HistoryError> {
+    let mut stmt = conn.prepare("PRAGMA quick_check(1)")?;
+    let mut rows = stmt.query([])?;
+    if let Some(row) = rows.next()? {
+        let result: String = row.get(0)?;
+        if !result.eq_ignore_ascii_case("ok") {
+            return Err(HistoryError::Corrupt(format!(
+                "PRAGMA quick_check(1) failed: {result}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_corruption_error(err: &HistoryError) -> bool {
+    match err {
+        HistoryError::Corrupt(_) => true,
+        HistoryError::Sqlite(sqlite_err) => is_sqlite_corruption(sqlite_err),
+        _ => false,
+    }
+}
+
+fn is_sqlite_corruption(err: &rusqlite::Error) -> bool {
+    if err.sqlite_error().is_some_and(|ffi_err| {
+        matches!(
+            ffi_err.code,
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+        )
+    }) {
+        return true;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("file is not a database")
+        || msg.contains("database disk image is malformed")
+        || msg.contains("malformed")
+}
+
+fn append_os_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn allocate_corrupt_backup_path(db_path: &Path) -> PathBuf {
+    let ts = unix_now_secs();
+    let base_name = db_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "history.db".to_string());
+    let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let candidate = parent.join(format!("{base_name}.corrupt.{ts}"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for suffix in 1u32..10_000 {
+        let next = parent.join(format!("{base_name}.corrupt.{ts}.{suffix}"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    parent.join(format!("{base_name}.corrupt.{ts}.{}", std::process::id()))
+}
+
+fn quarantine_corrupt_db_files(db_path: &Path) -> Result<PathBuf, std::io::Error> {
+    let backup_path = allocate_corrupt_backup_path(db_path);
+    if db_path.exists() {
+        fs::rename(db_path, &backup_path)?;
+    }
+    for suffix in ["-wal", "-shm"] {
+        let sidecar_src = append_os_suffix(db_path, suffix);
+        if sidecar_src.exists() {
+            let sidecar_dst = append_os_suffix(&backup_path, suffix);
+            if fs::rename(&sidecar_src, &sidecar_dst).is_err() {
+                let _ = fs::remove_file(&sidecar_src);
+            }
+        }
+    }
+    Ok(backup_path)
+}
+
+fn read_table_columns(conn: &Connection) -> Result<HashSet<String>, HistoryError> {
+    let mut cols = HashSet::new();
+    let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for col in rows {
+        cols.insert(col?);
+    }
+    Ok(cols)
+}
+
+/// Apply numbered SQLite schema migrations tracked by `PRAGMA user_version` inside transactions:
+/// - v1: initial `sessions` schema + idempotent legacy column upgrades (`report_uuid`,
+///   `upload_rejected_at`, `initial_quality`, etc.) + UUID v4 backfill for legacy v0 databases.
+/// - v2: lightweight completeness cache columns (`completeness_cached`, `started_mid_craft`,
+///   `first_step`, `has_step_gaps`, `terminal_inferred`, `completeness_missing_ranges`) +
+///   one-time backfill from `trace_gz` for existing rows.
+fn migrate_schema(conn: &mut Connection) -> Result<(), HistoryError> {
+    let mut version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+
+    if version < 1 {
         let tx = conn.transaction()?;
-        {
+        tx.execute_batch(SCHEMA_V1_SQL)?;
+
+        let existing_cols = read_table_columns(&tx)?;
+        const V1_ALTER_COLUMNS: &[(&str, &str)] = &[
+            (
+                "report_uuid",
+                "ALTER TABLE sessions ADD COLUMN report_uuid TEXT",
+            ),
+            (
+                "initial_quality",
+                "ALTER TABLE sessions ADD COLUMN initial_quality INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "goal_mode",
+                "ALTER TABLE sessions ADD COLUMN goal_mode TEXT NOT NULL DEFAULT 'standard_hq'",
+            ),
+            (
+                "collectible_t1",
+                "ALTER TABLE sessions ADD COLUMN collectible_t1 INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "collectible_t2",
+                "ALTER TABLE sessions ADD COLUMN collectible_t2 INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "collectible_t3",
+                "ALTER TABLE sessions ADD COLUMN collectible_t3 INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "material_miracle_charges",
+                "ALTER TABLE sessions ADD COLUMN material_miracle_charges INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "available_actions_mask",
+                "ALTER TABLE sessions ADD COLUMN available_actions_mask INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "solver_threads",
+                "ALTER TABLE sessions ADD COLUMN solver_threads INTEGER NOT NULL DEFAULT 4",
+            ),
+            (
+                "cpu_isa",
+                "ALTER TABLE sessions ADD COLUMN cpu_isa TEXT NOT NULL DEFAULT 'scalar'",
+            ),
+            (
+                "mean_step_ms",
+                "ALTER TABLE sessions ADD COLUMN mean_step_ms REAL NOT NULL DEFAULT 0.0",
+            ),
+            (
+                "mean_sims_per_step",
+                "ALTER TABLE sessions ADD COLUMN mean_sims_per_step INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "upload_rejected_at",
+                "ALTER TABLE sessions ADD COLUMN upload_rejected_at INTEGER",
+            ),
+        ];
+
+        for &(col, alter_sql) in V1_ALTER_COLUMNS {
+            if !existing_cols.contains(col) {
+                tx.execute_batch(alter_sql)?;
+            }
+        }
+
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_upload_v2
+             ON sessions(started_at)
+             WHERE uploaded_at IS NULL AND upload_rejected_at IS NULL;",
+        )?;
+
+        // Backfill missing/legacy `report_uuid` rows with stable per-craft UUID v4 values.
+        let missing_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM sessions WHERE report_uuid IS NULL OR report_uuid = ''")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for id in rows {
+                ids.push(id?);
+            }
+            ids
+        };
+        if !missing_ids.is_empty() {
             let mut stmt = tx.prepare("UPDATE sessions SET report_uuid = ?1 WHERE id = ?2")?;
             for id in missing_ids {
                 let uuid = generate_uuid_v4();
                 stmt.execute(params![uuid, id])?;
             }
         }
+
+        tx.execute_batch("PRAGMA user_version = 1;")?;
         tx.commit()?;
+        version = 1;
+    }
+
+    if version < 2 {
+        let tx = conn.transaction()?;
+        let existing_cols = read_table_columns(&tx)?;
+        const V2_ALTER_COLUMNS: &[(&str, &str)] = &[
+            (
+                "completeness_cached",
+                "ALTER TABLE sessions ADD COLUMN completeness_cached INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "started_mid_craft",
+                "ALTER TABLE sessions ADD COLUMN started_mid_craft INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "first_step",
+                "ALTER TABLE sessions ADD COLUMN first_step INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "has_step_gaps",
+                "ALTER TABLE sessions ADD COLUMN has_step_gaps INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "terminal_inferred",
+                "ALTER TABLE sessions ADD COLUMN terminal_inferred INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "completeness_missing_ranges",
+                "ALTER TABLE sessions ADD COLUMN completeness_missing_ranges TEXT NOT NULL DEFAULT ''",
+            ),
+        ];
+
+        for &(col, alter_sql) in V2_ALTER_COLUMNS {
+            if !existing_cols.contains(col) {
+                tx.execute_batch(alter_sql)?;
+            }
+        }
+
+        // Backfill completeness cache once for all pre-existing rows.
+        let uncached_rows: Vec<(String, Vec<u8>)> = {
+            let mut stmt =
+                tx.prepare("SELECT id, trace_gz FROM sessions WHERE completeness_cached = 0")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?;
+            let mut items = Vec::new();
+            for item in rows {
+                items.push(item?);
+            }
+            items
+        };
+
+        if !uncached_rows.is_empty() {
+            let mut update_stmt = tx.prepare(
+                "UPDATE sessions
+                 SET completeness_cached = 1,
+                     started_mid_craft = ?2,
+                     first_step = ?3,
+                     has_step_gaps = ?4,
+                     terminal_inferred = ?5,
+                     completeness_missing_ranges = ?6
+                 WHERE id = ?1",
+            )?;
+            for (id, trace_gz) in uncached_rows {
+                let comp = match decompress_trace(&trace_gz) {
+                    Ok(steps) => TraceCompleteness::from_steps(&steps),
+                    Err(err) => {
+                        tracing::warn!(
+                            session_id = %id,
+                            error = %err,
+                            "failed to decompress trace_gz during v2 completeness backfill; defaulting cached flags"
+                        );
+                        TraceCompleteness::default()
+                    }
+                };
+                let missing_ranges = comp.encode_missing_ranges();
+                update_stmt.execute(params![
+                    id,
+                    i64::from(comp.started_mid_craft),
+                    comp.cached_first_step_col(),
+                    i64::from(comp.has_step_gaps),
+                    i64::from(comp.terminal_inferred),
+                    missing_ranges,
+                ])?;
+            }
+        }
+
+        tx.execute_batch("PRAGMA user_version = 2;")?;
+        tx.commit()?;
+        version = 2;
+    }
+
+    if version > HISTORY_SCHEMA_VERSION {
+        tracing::warn!(
+            db_version = version,
+            supported_version = HISTORY_SCHEMA_VERSION,
+            "history.db schema version is newer than this build; continuing in forward-compatible mode"
+        );
     }
 
     Ok(())
@@ -1682,19 +2131,29 @@ fn compute_solver_step_means(steps: &[HistoryStep]) -> (f32, u32) {
     (mean_ms, mean_sims)
 }
 
+fn compute_live_page_bytes(conn: &Connection) -> u64 {
+    let page_count: i64 = conn
+        .query_row("PRAGMA page_count", [], |r| r.get(0))
+        .unwrap_or(0);
+    let freelist_count: i64 = conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .unwrap_or(0);
+    let page_size: i64 = conn
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .unwrap_or(4096);
+    let live_pages = (page_count.max(0) as u64).saturating_sub(freelist_count.max(0) as u64);
+    live_pages.saturating_mul(page_size.max(0) as u64)
+}
+
 fn compute_db_footprint_bytes(db_path: &Path) -> u64 {
     if db_path == Path::new(":memory:") {
         return 0;
     }
     let mut total = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
-    let mut wal = db_path.as_os_str().to_os_string();
-    wal.push("-wal");
-    total += fs::metadata(PathBuf::from(wal))
+    total += fs::metadata(append_os_suffix(db_path, "-wal"))
         .map(|m| m.len())
         .unwrap_or(0);
-    let mut shm = db_path.as_os_str().to_os_string();
-    shm.push("-shm");
-    total += fs::metadata(PathBuf::from(shm))
+    total += fs::metadata(append_os_suffix(db_path, "-shm"))
         .map(|m| m.len())
         .unwrap_or(0);
     total
@@ -2036,7 +2495,7 @@ const SELECT_EXPORT_SINCE_SQL: &str = "
     ORDER BY started_at ASC, rowid ASC
 ";
 
-const SCHEMA_SQL: &str = "
+const SCHEMA_V1_SQL: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     report_uuid TEXT,

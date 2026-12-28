@@ -5,10 +5,16 @@
 //! - Read-only `.DAT` / `FFXIV.cfg` snapshot loader ([`FfxivProfileSnapshot`])
 //! - `ADDON.DAT` + `FFXIV.cfg` UI geometry projector ([`AddonGeometryProjector`])
 
+pub mod control;
 pub mod geometry;
 pub mod locator;
 pub mod profile;
 
+pub use control::{
+    ControlDat, ControlMode, DEFAULT_CHARA_PARAM_DISP, DEFAULT_EXP_DISP,
+    DEFAULT_HOTBAR_DISP_GAMEPAD, DEFAULT_HOTBAR_DISP_KEYBOARD, HOTBAR_DISP_MASK, HudElement,
+    parse_pad_mode_from_common_bytes, parse_pad_mode_from_common_str,
+};
 pub use geometry::{AddonGeometryProjector, DutyActionLayoutMode, GeometryCalibration, PixelRect};
 pub use icexiv_data::dat::{HotbarCommandType, Shortcut};
 #[cfg(target_os = "linux")]

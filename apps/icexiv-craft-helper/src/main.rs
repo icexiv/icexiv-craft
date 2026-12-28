@@ -4947,6 +4947,9 @@ mod tests {
             hotbar: icexiv_data::dat::HotbarData::default(),
             common: icexiv_data::dat::CommonDat::default(),
             keybind: icexiv_data::dat::KeybindData::default(),
+            control_mode: ffprofile::ControlMode::KeyboardMouse,
+            control0: None,
+            control1: None,
             file_timestamps: Default::default(),
             loaded_at: std::time::SystemTime::now(),
         };
@@ -5182,6 +5185,9 @@ mod tests {
                 hotbar: icexiv_data::dat::HotbarData::default(),
                 common: icexiv_data::dat::CommonDat::default(),
                 keybind: icexiv_data::dat::KeybindData::default(),
+                control_mode: ffprofile::ControlMode::KeyboardMouse,
+                control0: None,
+                control1: None,
                 file_timestamps: Default::default(),
                 loaded_at: std::time::SystemTime::now(),
             }
@@ -5819,6 +5825,9 @@ mod tests {
             hotbar: Default::default(),
             common: Default::default(),
             keybind: Default::default(),
+            control_mode: ffprofile::ControlMode::KeyboardMouse,
+            control0: None,
+            control1: None,
             file_timestamps: Default::default(),
             loaded_at: std::time::SystemTime::now(),
         });
@@ -7343,6 +7352,9 @@ mod tests {
             hotbar: Default::default(),
             common: Default::default(),
             keybind: Default::default(),
+            control_mode: ffprofile::ControlMode::KeyboardMouse,
+            control0: None,
+            control1: None,
             file_timestamps: Default::default(),
             loaded_at: std::time::SystemTime::now(),
         });
@@ -9099,8 +9111,9 @@ mod tests {
             "clicking commit hash pill must emit OpenUrl for commit d3b78de, got: {collected_urls:?}"
         );
 
-        // 3b. Light theme: Real embedded CHANGELOG.md tab renders v0.1.0 cleanly with clickable
-        //     commit hash pills and consistent 浮层 terminology (no brittle historic hash pins).
+        // 3b. Light theme: Real embedded CHANGELOG.md tab renders cleanly (both [Unreleased] when
+        //     populated and v0.1.0 with clickable commit hash pills upon scrolling into view) and
+        //     uses consistent 浮层 terminology (no brittle historic hash pins).
         modal_state.update(Message::SetChangelogModalTab(
             state::ChangelogModalTab::CurrentHistory,
         ));
@@ -9111,43 +9124,112 @@ mod tests {
             "embedded changelog modal header must be visible"
         );
         assert!(
-            modal_texts.iter().any(|t| t.text == "v0.1.0"),
-            "embedded changelog modal must render v0.1.0 release badge"
-        );
-        assert!(
             modal_texts.iter().any(|t| t.text == "新增"),
             "embedded changelog modal must render 新增 section"
         );
-        let embedded_commit_pill = modal_texts
-            .iter()
-            .find(|t| changelog::is_commit_hash_label(&t.text))
-            .expect("embedded changelog modal must render at least one clickable commit hash pill");
         assert!(
             modal_texts.iter().all(|t| !t.text.contains("覆盖层")),
             "embedded changelog modal must consistently use 浮层 rather than 覆盖层"
         );
 
-        // Verify clicking the rendered embedded changelog commit hash pill emits OpenUrl
+        // Drive an interactive egui context, scrolling down inside the modal if [Unreleased] pushes
+        // v0.1.0 and its clickable commit hash pills below the initial scroll viewport.
         let emb_click_ctx = eframe::egui::Context::default();
         crate::theme::setup_fonts(&emb_click_ctx);
         crate::theme::apply_theme(&emb_click_ctx, modal_state.config.theme_mode);
-        let emb_click_pos = embedded_commit_pill.rect.center();
-        let expected_emb_url = format!(
-            "https://github.com/icexiv/icexiv-craft/commit/{}",
-            embedded_commit_pill.text
-        );
-        let mut emb_urls: Vec<String> = Vec::new();
-        for frame_idx in 0..5 {
+        let modal_center = eframe::egui::pos2(w as f32 * 0.5, h as f32 * 0.5);
+        let mut saw_v010 = modal_texts.iter().any(|t| t.text == "v0.1.0");
+        let mut visible_commit_pill: Option<(String, eframe::egui::Pos2)> = modal_texts
+            .iter()
+            .find(|t| changelog::is_commit_hash_label(&t.text))
+            .map(|t| (t.text.clone(), t.rect.center()));
+        let mut frame_idx = 0usize;
+        for _ in 0..16 {
+            frame_idx += 1;
             let mut raw = eframe::egui::RawInput {
                 screen_rect: Some(eframe::egui::Rect::from_min_size(
                     eframe::egui::Pos2::ZERO,
                     eframe::egui::vec2(w as f32, h as f32),
                 )),
-                time: Some((frame_idx + 1) as f64 * 0.016),
+                time: Some(frame_idx as f64 * 0.016),
                 ..Default::default()
             };
-            match frame_idx {
-                2 => {
+            if frame_idx >= 3 && (!saw_v010 || visible_commit_pill.is_none()) {
+                raw.events
+                    .push(eframe::egui::Event::PointerMoved(modal_center));
+                raw.events.push(eframe::egui::Event::MouseWheel {
+                    unit: eframe::egui::MouseWheelUnit::Point,
+                    delta: eframe::egui::vec2(0.0, -140.0),
+                    modifiers: eframe::egui::Modifiers::NONE,
+                });
+            }
+            let out = emb_click_ctx.run(raw, |ctx| {
+                ui::show(ctx, &mut modal_state);
+            });
+            let cur_texts = render_audit::collect_text_shapes(&out);
+            assert!(
+                cur_texts.iter().all(|t| !t.text.contains("覆盖层")),
+                "embedded changelog modal must consistently use 浮层 rather than 覆盖层"
+            );
+            if cur_texts.iter().any(|t| t.text == "v0.1.0") {
+                saw_v010 = true;
+            }
+            if let Some(pill) = cur_texts.iter().find(|t| {
+                changelog::is_commit_hash_label(&t.text) && t.rect.bottom() < h as f32 * 0.72
+            }) {
+                visible_commit_pill = Some((pill.text.clone(), pill.rect.center()));
+            }
+            if saw_v010 && visible_commit_pill.is_some() && frame_idx >= 3 {
+                break;
+            }
+        }
+        // Let ScrollArea finish smooth-scroll animation (advance virtual clock), then sample stationary pill rect.
+        let mut t_sec = frame_idx as f64 * 0.016;
+        for _ in 0..4 {
+            t_sec += 0.5;
+            let raw = eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(w as f32, h as f32),
+                )),
+                time: Some(t_sec),
+                ..Default::default()
+            };
+            let out = emb_click_ctx.run(raw, |ctx| {
+                ui::show(ctx, &mut modal_state);
+            });
+            let cur_texts = render_audit::collect_text_shapes(&out);
+            if let Some(pill) = cur_texts.iter().find(|t| {
+                changelog::is_commit_hash_label(&t.text)
+                    && t.rect.top() > h as f32 * 0.25
+                    && t.rect.bottom() < h as f32 * 0.72
+            }) {
+                visible_commit_pill = Some((pill.text.clone(), pill.rect.center()));
+            }
+        }
+        assert!(
+            saw_v010,
+            "embedded changelog modal must render v0.1.0 release badge"
+        );
+        let (emb_pill_text, emb_click_pos) = visible_commit_pill
+            .expect("embedded changelog modal must render at least one clickable commit hash pill");
+
+        // Verify clicking the rendered embedded changelog commit hash pill emits OpenUrl
+        let expected_emb_url =
+            format!("https://github.com/icexiv/icexiv-craft/commit/{emb_pill_text}");
+        let mut emb_urls: Vec<String> = Vec::new();
+        for step in 0..4 {
+            t_sec += 0.016;
+            let mut raw = eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(w as f32, h as f32),
+                )),
+                time: Some(t_sec),
+                ..Default::default()
+            };
+            match step {
+                1 => {
                     raw.events
                         .push(eframe::egui::Event::PointerMoved(emb_click_pos));
                     raw.events.push(eframe::egui::Event::PointerButton {
@@ -9157,7 +9239,7 @@ mod tests {
                         modifiers: eframe::egui::Modifiers::NONE,
                     });
                 }
-                3 => {
+                2 => {
                     raw.events
                         .push(eframe::egui::Event::PointerMoved(emb_click_pos));
                     raw.events.push(eframe::egui::Event::PointerButton {
@@ -13142,5 +13224,361 @@ mod tests {
         let heur_info = state.telemetry_solver_info();
         assert_eq!(heur_info.budget_ms, 180);
         assert_eq!(heur_info.threads, 4);
+    }
+
+    #[test]
+    fn control_dat_restores_hotbar_highlight_preview_gamepad_notice_and_side_fixes() {
+        use ffprofile::{ControlDat, ControlMode, GeometryCalibration};
+        use icexiv_data::dat::{
+            AddonAnchor, AddonData, CommonDat, FfxivCfg, HotbarData, KeybindData,
+        };
+        use overlay::{Color, OverlayPrimitive, StrokeStyle};
+        use overlay_builders::{LAYER_ADDON_LAYOUT, LAYER_HOTBAR_HIGHLIGHT, LAYER_KEY_READINGS};
+
+        let mk_entry = |name: &str, x_pct: f32, y_pct: f32, w: u16, h: u16, flags: u32, vis: u8| {
+            let mut b = [0u8; 32];
+            b[0..4].copy_from_slice(&icexiv_data::dat::addon::addon_name_crc(name).to_le_bytes());
+            b[4..8].copy_from_slice(&x_pct.to_le_bytes());
+            b[8..12].copy_from_slice(&y_pct.to_le_bytes());
+            b[12..16].copy_from_slice(&1.0f32.to_le_bytes());
+            b[16..20].copy_from_slice(&flags.to_le_bytes());
+            b[20..22].copy_from_slice(&w.to_le_bytes());
+            b[22..24].copy_from_slice(&h.to_le_bytes());
+            b[24] = AddonAnchor::Center as u8;
+            b[25] = vis;
+            b[27] = 255;
+            b
+        };
+
+        // Simulate a player who NEVER switched HUD layouts: ALL default_entries have vis = 0
+        // except stale _ActionBar07 vis = 1 (which CONTROL0.DAT hides!).
+        let entries = [
+            mk_entry("Synthesis", 50.0, 35.0, 476, 379, 0, 0),
+            mk_entry("_ActionContents", 75.0, 58.0, 180, 120, 0, 0),
+            mk_entry("_ParameterWidget", 50.0, 74.0, 512, 44, 0, 0),
+            mk_entry("_Exp", 50.0, 96.0, 486, 44, 0, 0),
+            mk_entry("_ActionBar", 50.0, 88.0, 624, 72, 0x0100, 0),
+            mk_entry("_ActionBar01", 50.0, 82.0, 624, 72, 0x0100, 0),
+            mk_entry("_ActionBar02", 50.0, 76.0, 624, 72, 0x0100, 0),
+            mk_entry("_ActionBar07", 80.0, 82.0, 624, 72, 0x0100, 1),
+        ];
+        let mut raw_addon = vec![0u8; 0x70];
+        raw_addon[16..20].copy_from_slice(b"ADDN");
+        raw_addon[0x60..0x64].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        for e in &entries {
+            raw_addon.extend_from_slice(e);
+        }
+        let addon = AddonData::parse(&raw_addon).expect("addon");
+
+        // Build synthetic HOTBAR.DAT with BasicSynthesis on bar 0 slot 0 & BasicTouch on bar 7 slot 0
+        let (t_syn, id_syn) =
+            vision::action_binding_id(DoHJob::Wvr, ExpertAction::BasicSynthesis).unwrap();
+        let (t_touch, id_touch) =
+            vision::action_binding_id(DoHJob::Wvr, ExpertAction::BasicTouch).unwrap();
+        let hb_entries = [
+            (id_syn, DoHJob::Wvr.class_job_id(), 0u8, 0u8, t_syn),
+            (id_touch, DoHJob::Wvr.class_job_id(), 7u8, 0u8, t_touch),
+        ];
+        let hb_payload_len = hb_entries.len() * 8;
+        let mut hb_raw = Vec::with_capacity(16 + hb_payload_len);
+        hb_raw.extend_from_slice(&0x0004_0002u32.to_le_bytes());
+        hb_raw.extend_from_slice(&(hb_payload_len as u32).to_le_bytes());
+        hb_raw.extend_from_slice(&(hb_payload_len as u32).to_le_bytes());
+        hb_raw.extend_from_slice(&0u32.to_le_bytes());
+        for &(cmd_id, class_job_id, hb_id, slot_id, cmd_type) in &hb_entries {
+            let mut slot = [0u8; 8];
+            slot[0..4].copy_from_slice(&cmd_id.to_le_bytes());
+            slot[4] = class_job_id;
+            slot[5] = hb_id;
+            slot[6] = slot_id;
+            slot[7] = cmd_type.to_raw();
+            for b in &mut slot {
+                *b ^= 0x31;
+            }
+            hb_raw.extend_from_slice(&slot);
+        }
+        let hotbar = HotbarData::parse(&hb_raw).expect("hotbar");
+
+        // Build synthetic KEYBIND.DAT binding HOTBAR_1_1='1' and HOTBAR_8_1='2'
+        let mut kb_plain = Vec::new();
+        for &(name, val) in &[
+            ("HOTBAR_1_1", "31.00,00.00,"),
+            ("HOTBAR_8_1", "32.00,00.00,"),
+        ] {
+            kb_plain.push(b'T');
+            kb_plain.extend_from_slice(&((name.len() + 1) as u16).to_le_bytes());
+            kb_plain.extend_from_slice(name.as_bytes());
+            kb_plain.push(0);
+            kb_plain.push(b'C');
+            kb_plain.extend_from_slice(&((val.len() + 1) as u16).to_le_bytes());
+            kb_plain.extend_from_slice(val.as_bytes());
+            kb_plain.push(0);
+        }
+        let mut kb_raw = Vec::with_capacity(17 + kb_plain.len());
+        kb_raw.extend_from_slice(&0x0065_0003u32.to_le_bytes());
+        kb_raw.extend_from_slice(&0x6000u32.to_le_bytes());
+        kb_raw.extend_from_slice(&(kb_plain.len() as u32).to_le_bytes());
+        kb_raw.extend_from_slice(&0u32.to_le_bytes());
+        kb_raw.push(0xFF);
+        for b in kb_plain {
+            kb_raw.push(b ^ 0x73);
+        }
+        let keybind = KeybindData::parse(&kb_raw).expect("keybind");
+
+        let cfg = FfxivCfg::parse(
+            "UiBaseScale\t2\nUiHighScale\t1\nScreenWidth\t2560\nScreenHeight\t1440\nScreenMode\t2\n",
+        )
+        .expect("cfg");
+        let common = CommonDat::parse("HotbarCommon01\t0\nHotbarCommon08\t0\n").expect("common");
+
+        let mut snap = ffprofile::FfxivProfileSnapshot {
+            config_dir: PathBuf::from("mock"),
+            character_dir: PathBuf::from("mock/FFXIV_CHR_ZERO_VIS"),
+            character_id: "FFXIV_CHR_ZERO_VIS".to_string(),
+            cfg,
+            common,
+            hotbar,
+            keybind,
+            addon,
+            control_mode: ControlMode::KeyboardMouse,
+            control0: Some(ControlDat {
+                hotbar_disp: Some(0b00_0000_0111), // bars 1/2/3 visible, bar 8 hidden!
+                chara_param_disp: Some(true),
+                exp_disp: Some(true),
+            }),
+            control1: Some(ControlDat {
+                hotbar_disp: Some(0),
+                chara_param_disp: Some(true),
+                exp_disp: Some(true),
+            }),
+            file_timestamps: Default::default(),
+            loaded_at: std::time::SystemTime::now(),
+        };
+
+        // 1. Virtual HUD preview includes HB1/HB2/HB3, ParameterWidget, ExpBar, and excludes bar 8
+        let (_, obstacles, loaded) = overlay_builders::collect_virtual_hud_elements(
+            Some(&snap),
+            (3840, 2160),
+            &GeometryCalibration::default(),
+            1.0,
+            None,
+            false,
+            false,
+        );
+        assert!(loaded);
+        let labels: Vec<&str> = obstacles.iter().map(|o| o.label.as_str()).collect();
+        assert!(
+            labels.contains(&"HB1"),
+            "HB1 must appear in preview: {labels:?}"
+        );
+        assert!(
+            labels.contains(&"HB2"),
+            "HB2 must appear in preview: {labels:?}"
+        );
+        assert!(
+            labels.contains(&"HB3"),
+            "HB3 must appear in preview: {labels:?}"
+        );
+        assert!(
+            !labels.contains(&"HB8"),
+            "hidden HB8 must not appear: {labels:?}"
+        );
+        assert!(labels.contains(&"参数栏"));
+        assert!(labels.contains(&"经验条"));
+
+        // Hiding CharaParamDisp & ExpDisp removes them from virtual preview
+        snap.control0 = Some(ControlDat {
+            hotbar_disp: Some(0b00_0000_0111),
+            chara_param_disp: Some(false),
+            exp_disp: Some(false),
+        });
+        let (_, obstacles_hidden_hud, _) = overlay_builders::collect_virtual_hud_elements(
+            Some(&snap),
+            (3840, 2160),
+            &GeometryCalibration::default(),
+            1.0,
+            None,
+            false,
+            false,
+        );
+        let hidden_labels: Vec<&str> = obstacles_hidden_hud
+            .iter()
+            .map(|o| o.label.as_str())
+            .collect();
+        assert!(!hidden_labels.contains(&"参数栏"));
+        assert!(!hidden_labels.contains(&"经验条"));
+
+        // Restore CharaParamDisp & ExpDisp = true
+        snap.control0 = Some(ControlDat {
+            hotbar_disp: Some(0b00_0000_0111),
+            chara_param_disp: Some(true),
+            exp_disp: Some(true),
+        });
+
+        // 2. Concise mode overlay emits LAYER_HOTBAR_HIGHLIGHT for BasicSynthesis on bar 0 (vis=0 in ADDON.DAT!)
+        let mut state = AppState::audit_live_state(false, false);
+        state.config.selected_job = DoHJob::Wvr;
+        state.config.overlay_preset = crate::config::OverlayPresetMode::Clean;
+        state.config.overlay_layers =
+            crate::config::OverlayLayerFlags::from_preset(crate::config::OverlayPresetMode::Clean);
+        state.dat_snapshot = Some(snap.clone());
+        state.live.frame_size = Some((3840, 2160));
+        state.live.is_crafting = true;
+        state.live.cosmic_steady_hand_charges = 1;
+        state.live.cosmic_steady_hand_max_charges = 1;
+        state.live.last_observation = Some(vision::SynthesisObservation {
+            window_open: true,
+            ..Default::default()
+        });
+        state.live.recommendations[0].action = ExpertAction::BasicSynthesis;
+        state.live.recommendations[0].name_cn = "制作".to_string();
+        state.live.recommendations[1].action = ExpertAction::BasicTouch;
+        state.live.recommendations[1].name_cn = "加工".to_string();
+        state.refresh_recommendation_keybinds();
+        state.rebuild_dat_diagnostics();
+
+        // Live resolution 3840x2160 overrides stale FFXIV.cfg 2560x1440 in summary
+        assert!(
+            state.dat_status_summary.contains("3840×2160"),
+            "summary must show live connected resolution 3840×2160, got: {}",
+            state.dat_status_summary
+        );
+        assert!(
+            !state.dat_status_summary.contains("2560×1440"),
+            "summary must not display stale windowed 2560×1440 when live 4K frame is connected"
+        );
+
+        assert!(
+            state.live.recommendations[0].hotbar_slot_rect.is_some(),
+            "visible bar 0 must keep highlight rect even when ADDON.DAT vis==0"
+        );
+        assert!(
+            state.live.recommendations[1].hotbar_slot_rect.is_none(),
+            "bar 7 hidden in CONTROL0.DAT must suppress highlight rect even when ADDON.DAT vis==1"
+        );
+
+        let concise_scene = state.build_live_overlay_scene();
+        assert!(
+            concise_scene
+                .items
+                .iter()
+                .any(|item| item.layer == LAYER_HOTBAR_HIGHLIGHT),
+            "Concise overlay scene must emit LAYER_HOTBAR_HIGHLIGHT when CONTROL0.DAT shows hotbar"
+        );
+
+        // 3. In concise mode when duty action is NOT recommended, `特殊1` uses restrained dashed neutral style
+        let has_muted_duty_rect = concise_scene.items.iter().any(|item| {
+            item.layer == LAYER_KEY_READINGS
+                && matches!(
+                    item.primitive,
+                    OverlayPrimitive::Rect {
+                        stroke: Some((col, _, StrokeStyle::Dashed { .. })),
+                        ..
+                    } if col.r == 148 && col.g == 163 && col.b == 184
+                )
+        });
+        assert!(
+            has_muted_duty_rect,
+            "non-recommended 特殊1 in concise mode must use restrained muted dashed style instead of bright amber"
+        );
+
+        // When recommended as Top-1, `特殊1` switches to amber solid stroke
+        state.live.recommendations[0].action = ExpertAction::StellarSteadyHand;
+        let rec_duty_scene = state.build_live_overlay_scene();
+        let has_amber_duty_rect = rec_duty_scene.items.iter().any(|item| {
+            item.layer == LAYER_KEY_READINGS
+                && matches!(
+                    item.primitive,
+                    OverlayPrimitive::Rect {
+                        stroke: Some((col, _, StrokeStyle::Solid)),
+                        ..
+                    } if col.r == Color::AMBER.r && col.g == Color::AMBER.g && col.b == Color::AMBER.b
+                )
+        });
+        assert!(
+            has_amber_duty_rect,
+            "recommended 特殊1 must highlight with amber solid stroke"
+        );
+
+        // 4. Debug overlay places HB1 label inside bar_rect (y >= bar_rect.y) rather than -19px above
+        let debug_scene = overlay_builders::build_addon_layout_scene_with_visibility(
+            &snap,
+            DoHJob::Wvr,
+            (3840, 2160),
+            &GeometryCalibration::default(),
+            1.0,
+            None,
+            (0.0, 0.0),
+            overlay_builders::DebugOverlayWindowVisibility::default(),
+        );
+        let proj = ffprofile::AddonGeometryProjector::new(
+            &snap.addon,
+            &snap.cfg,
+            (3840, 2160),
+            GeometryCalibration::default(),
+        );
+        let hb1_rect = proj.project_entry(snap.addon.action_bar(0).unwrap());
+        let hb1_label_y = debug_scene
+            .items
+            .iter()
+            .find_map(|item| match &item.primitive {
+                OverlayPrimitive::Label { text, y, .. }
+                    if item.layer == LAYER_ADDON_LAYOUT && text.starts_with("HB1 ") =>
+                {
+                    Some(*y)
+                }
+                _ => None,
+            })
+            .expect("HB1 debug label");
+        assert!(
+            hb1_label_y >= hb1_rect.y && hb1_label_y <= hb1_rect.y + 8.0,
+            "HB1 label y ({hb1_label_y}) must sit inside bar_rect top ({})",
+            hb1_rect.y
+        );
+
+        // 5. Gamepad mode (PadMode == 1) triggers clean warning banner in both Live and Settings -> 游戏与目录
+        let mut kb_home = AppState::audit_live_idle_state(false);
+        kb_home.dat_snapshot = Some(snap.clone());
+        assert!(!kb_home.is_ffxiv_gamepad_mode());
+        let (_, kb_out) = render_audit::render_state_to_image(&mut kb_home, 1180, 820);
+        assert!(
+            render_audit::collect_text_shapes(&kb_out)
+                .iter()
+                .all(|t| !t.text.contains("手柄模式")),
+            "PadMode=0 must not render gamepad mode notice"
+        );
+
+        let mut pad_snap = snap;
+        pad_snap.control_mode = ControlMode::Gamepad;
+
+        let mut pad_home = AppState::audit_live_idle_state(false);
+        pad_home.dat_snapshot = Some(pad_snap.clone());
+        assert!(pad_home.is_ffxiv_gamepad_mode());
+        let (_, pad_home_out) = render_audit::render_state_to_image(&mut pad_home, 1180, 820);
+        let pad_home_texts = render_audit::collect_text_shapes(&pad_home_out);
+        assert!(
+            pad_home_texts
+                .iter()
+                .any(|t| t.text.contains("当前角色为手柄模式")),
+            "PadMode=1 must render gamepad notice on Live page"
+        );
+
+        let mut pad_settings = AppState::audit_settings_state(false);
+        pad_settings.settings_tab = crate::state::SettingsTab::Game;
+        pad_settings.dat_snapshot = Some(pad_snap);
+        let (_, pad_set_out) = render_audit::render_state_to_image(&mut pad_settings, 1180, 960);
+        let pad_set_texts = render_audit::collect_text_shapes(&pad_set_out);
+        assert!(
+            pad_set_texts
+                .iter()
+                .any(|t| t.text.contains("当前角色为手柄模式")),
+            "PadMode=1 must render gamepad notice in Settings -> 游戏与目录"
+        );
+        assert!(
+            pad_set_texts
+                .iter()
+                .any(|t| t.text.contains("手柄十字热键栏")),
+            "Settings gamepad notice must explain cross hotbar / KB+M scope"
+        );
     }
 }

@@ -1176,6 +1176,39 @@ fn ffxiv_paths_and_dat_card(
                 });
         }
 
+        // COMMON.DAT PadMode: 0=键鼠模式 (CONTROL0.DAT), 1=手柄模式 (CONTROL1.DAT)
+        if state.is_ffxiv_gamepad_mode() {
+            ui.add_space(7.0);
+            egui::Frame::new()
+                .fill(p.warning_bg)
+                .stroke(egui::Stroke::new(1.0_f32, p.warning_border))
+                .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_CONTROL))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("提示：当前角色为手柄模式")
+                                .size(12.0)
+                                .strong()
+                                .color(p.warning_text),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "暂未适配手柄十字热键栏，热键栏高亮与键位提示目前仅支持键鼠模式。",
+                            )
+                            .size(11.5)
+                            .color(p.warning_text),
+                        )
+                        .wrap(),
+                    );
+                });
+        }
+
         ui.add_space(9.0);
         let browse_btn_reserve = 78.0_f32;
         let input_w = (ui.available_width() - browse_btn_reserve - 8.0).max(180.0);

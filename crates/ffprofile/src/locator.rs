@@ -361,6 +361,8 @@ pub fn discover_characters(config_dir: &Path) -> ProfileResult<Vec<CharacterDir>
             path.join("HOTBAR.DAT"),
             path.join("COMMON.DAT"),
             path.join("KEYBIND.DAT"),
+            path.join("CONTROL0.DAT"),
+            path.join("CONTROL1.DAT"),
         ]
         .iter()
         .filter_map(|p| file_mtime(p))

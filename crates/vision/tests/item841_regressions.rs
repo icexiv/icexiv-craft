@@ -1,5 +1,7 @@
 use craft_sim::{DoHJob, ExpertAction as Action};
-use ffprofile::{FfxivProfileSnapshot, FileTimestamps, GeometryCalibration, PixelRect};
+use ffprofile::{
+    ControlDat, ControlMode, FfxivProfileSnapshot, FileTimestamps, GeometryCalibration, PixelRect,
+};
 use icexiv_data::dat::{
     AddonAnchor, AddonData, CommonDat, FfxivCfg, HotbarCommandType, HotbarData, KeybindData,
     addon_name_crc,
@@ -620,8 +622,9 @@ fn build_synthetic_addon(entries: &[[u8; 32]]) -> Vec<u8> {
     raw
 }
 
-/// 验证 HUD 隐藏热键栏（`is_hud_visible() == false`）绝不会进入 `HotbarGcdDetector`，
-/// 同时保留其快捷键派发并拒绝无快捷键隐藏栏的 `HotbarClick`。
+/// 验证由 `CONTROL0.DAT` (`HotbarDisp`) 隐藏的热键栏绝不会进入 `HotbarGcdDetector`，
+/// 同时保留其快捷键派发并拒绝无快捷键隐藏栏的 `HotbarClick`（且即使 `ADDON.DAT` 的
+/// `default_entries.visibility` 为 0 或过期为 1，也以 `CONTROL0.DAT` 为唯一真值）。
 #[test]
 fn hidden_hotbars_are_excluded_from_gcd_sampling() {
     let cfg = FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t0\n").expect("cfg");
@@ -651,6 +654,8 @@ fn hidden_hotbars_are_excluded_from_gcd_sampling() {
     ]);
     let keybind = KeybindData::parse(&keybind_bytes).expect("keybind");
 
+    // 刻意令 ADDON.DAT 的 visibility 与真实状态相反（bar 0 为 0，bar 1 为 1），
+    // 验证可见性完全由 CONTROL0.DAT HotbarDisp = 0b01 决定，不再信任 ADDON.DAT visibility。
     let addon_bytes = build_synthetic_addon(&[
         encode_addon_entry(
             "_ActionBar",
@@ -661,7 +666,7 @@ fn hidden_hotbars_are_excluded_from_gcd_sampling() {
             624,
             72,
             AddonAnchor::BottomCenter,
-            1, // visible
+            0, // stale/zero in ADDON.DAT default_entries
         ),
         encode_addon_entry(
             "_ActionBar01",
@@ -672,12 +677,10 @@ fn hidden_hotbars_are_excluded_from_gcd_sampling() {
             624,
             72,
             AddonAnchor::BottomCenter,
-            0, // HIDDEN in HUD!
+            1, // stale nonzero in ADDON.DAT, but hidden in CONTROL0.DAT!
         ),
     ]);
     let addon = AddonData::parse(&addon_bytes).expect("addon");
-    assert!(addon.action_bar(0).unwrap().is_hud_visible());
-    assert!(!addon.action_bar(1).unwrap().is_hud_visible());
 
     let snapshot = FfxivProfileSnapshot {
         config_dir: Default::default(),
@@ -688,9 +691,14 @@ fn hidden_hotbars_are_excluded_from_gcd_sampling() {
         hotbar,
         keybind,
         addon,
+        control_mode: ControlMode::KeyboardMouse,
+        control0: Some(ControlDat::with_hotbar_disp(0b01)),
+        control1: None,
         file_timestamps: FileTimestamps::default(),
         loaded_at: std::time::SystemTime::now(),
     };
+    assert!(snapshot.is_hotbar_visible(0));
+    assert!(!snapshot.is_hotbar_visible(1));
 
     let table = SkillDispatchTable::build(
         DoHJob::Wvr,
@@ -708,14 +716,169 @@ fn hidden_hotbars_are_excluded_from_gcd_sampling() {
 
     // GCD 检测器仅收录可见栏（bar 0）槽位，绝不收录隐藏栏（bar 1）槽位
     let det = HotbarGcdDetector::from_dispatch_table(&table);
-    let bars: Vec<u8> = det.slots().map(|s| s.bar).collect();
-    assert_eq!(
-        bars,
-        vec![0, 0],
+    assert!(
+        det.slots().all(|s| s.bar == 0),
         "hidden bar 1 must never enter HotbarGcdDetector"
     );
     let acts: Vec<Action> = det.slots().map(|s| s.action).collect();
     assert_eq!(acts, vec![Action::BasicSynthesis, Action::CarefulSynthesis]);
+}
+
+/// 验证从未切换过 HUD 布局（`ADDON.DAT` `default_entries` 全部 `visibility == 0`）+
+/// `CONTROL0.DAT` (`HotbarDisp`) + `COMMON.DAT` (`PadMode`) 时：
+/// 1. `HotbarDisp` 置位的热键栏被正确判定为可见，恢复 `HotbarClick`、高亮坐标与 `HotbarGcdDetector` 选槽；
+/// 2. `ADDON.DAT` 中残留过期 `visibility == 1` 但 `HotbarDisp` 隐藏的栏位被正确判为不可见；
+/// 3. 切换 `PadMode`（`0` 键鼠 vs `1` 手柄）正确在 `CONTROL0.DAT` 与 `CONTROL1.DAT` 间切换。
+#[test]
+fn never_switched_hud_layout_and_pad_mode_use_control_dat_as_sole_visibility_truth() {
+    let cfg = FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t0\n").expect("cfg");
+    let common = CommonDat::parse("HotbarCommon01\t0\nHotbarCommon02\t0\nHotbarCommon03\t0\n")
+        .expect("common");
+
+    let (t_syn, id_syn) = action_binding_id(DoHJob::Wvr, Action::BasicSynthesis).unwrap();
+    let (t_touch, id_touch) = action_binding_id(DoHJob::Wvr, Action::BasicTouch).unwrap();
+    let (t_careful, id_careful) = action_binding_id(DoHJob::Wvr, Action::CarefulSynthesis).unwrap();
+    let (t_hasty, id_hasty) = action_binding_id(DoHJob::Wvr, Action::HastyTouch).unwrap();
+
+    // Bar 0: BasicSynthesis (keybind), BasicTouch (no keybind -> expects HotbarClick when bar 0 visible)
+    // Bar 2: CarefulSynthesis (keybind)
+    // Bar 7: HastyTouch (no keybind -> expects Missing when bar 7 hidden in CONTROL0.DAT even if ADDON vis=1)
+    let hotbar_bytes = build_synthetic_hotbar(&[
+        (id_syn, DoHJob::Wvr.class_job_id(), 0, 0, t_syn),
+        (id_touch, DoHJob::Wvr.class_job_id(), 0, 1, t_touch),
+        (id_careful, DoHJob::Wvr.class_job_id(), 2, 0, t_careful),
+        (id_hasty, DoHJob::Wvr.class_job_id(), 7, 0, t_hasty),
+    ]);
+    let hotbar = HotbarData::parse(&hotbar_bytes).expect("hotbar");
+    let keybind_bytes = build_synthetic_keybind(&[
+        ("HOTBAR_1_1", "31.00,00.00,"),
+        ("HOTBAR_3_1", "32.00,00.00,"),
+    ]);
+    let keybind = KeybindData::parse(&keybind_bytes).expect("keybind");
+
+    let addon_bytes = build_synthetic_addon(&[
+        encode_addon_entry(
+            "_ActionBar",
+            50.0,
+            85.0,
+            1.0,
+            0x0100,
+            624,
+            72,
+            AddonAnchor::BottomCenter,
+            0, // never switched HUD layout -> 0 in default_entries!
+        ),
+        encode_addon_entry(
+            "_ActionBar01",
+            50.0,
+            77.0,
+            1.0,
+            0x0100,
+            624,
+            72,
+            AddonAnchor::BottomCenter,
+            0,
+        ),
+        encode_addon_entry(
+            "_ActionBar02",
+            50.0,
+            69.0,
+            1.0,
+            0x0100,
+            624,
+            72,
+            AddonAnchor::BottomCenter,
+            0,
+        ),
+        encode_addon_entry(
+            "_ActionBar07",
+            50.0,
+            61.0,
+            1.0,
+            0x0100,
+            624,
+            72,
+            AddonAnchor::BottomCenter,
+            1, // stale vis=1 in ADDON.DAT, hidden in CONTROL0.DAT HotbarDisp=3
+        ),
+    ]);
+    let addon = AddonData::parse(&addon_bytes).expect("addon");
+
+    // 1. PadMode = 0 (KeyboardMouse) -> reads CONTROL0.DAT (HotbarDisp = 3 -> bars 0 & 1 visible)
+    let mut snapshot = FfxivProfileSnapshot {
+        config_dir: Default::default(),
+        character_id: "NEVER_SWITCHED".to_string(),
+        character_dir: Default::default(),
+        cfg,
+        common,
+        hotbar,
+        keybind,
+        addon,
+        control_mode: ControlMode::KeyboardMouse,
+        control0: Some(ControlDat::with_hotbar_disp(0b00_0000_0011)),
+        control1: Some(ControlDat::with_hotbar_disp(0b00_0000_0100)), // bar 2 only
+        file_timestamps: FileTimestamps::default(),
+        loaded_at: std::time::SystemTime::now(),
+    };
+
+    let kb_table = SkillDispatchTable::build(
+        DoHJob::Wvr,
+        &snapshot,
+        (1920, 1080),
+        GeometryCalibration::default(),
+    );
+    assert!(kb_table.is_hotbar_hud_visible(0));
+    assert!(kb_table.is_hotbar_hud_visible(1));
+    assert!(!kb_table.is_hotbar_hud_visible(2));
+    assert!(
+        !kb_table.is_hotbar_hud_visible(7),
+        "CONTROL0.DAT must override stale ADDON.DAT visibility=1 on bar 7"
+    );
+    assert!(matches!(
+        kb_table.get(Action::BasicSynthesis),
+        ActionDispatch::Keybind {
+            bar: 0,
+            projected_rect: Some(_),
+            ..
+        }
+    ));
+    assert!(
+        matches!(
+            kb_table.get(Action::BasicTouch),
+            ActionDispatch::HotbarClick {
+                bar: 0,
+                slot: 1,
+                ..
+            }
+        ),
+        "unbound skill on visible bar 0 must produce HotbarClick, not Missing"
+    );
+    assert!(
+        matches!(kb_table.get(Action::HastyTouch), ActionDispatch::Missing),
+        "unbound skill on bar 7 hidden by CONTROL0.DAT must remain Missing"
+    );
+    let kb_gcd = HotbarGcdDetector::from_dispatch_table(&kb_table);
+    assert_eq!(kb_gcd.slot_count(), 2);
+    assert!(kb_gcd.slots().all(|s| s.bar == 0));
+
+    // 2. PadMode = 1 (Gamepad) -> switches to CONTROL1.DAT (HotbarDisp = 0b100 -> bar 2 only)
+    snapshot.control_mode = ControlMode::Gamepad;
+    let pad_table = SkillDispatchTable::build(
+        DoHJob::Wvr,
+        &snapshot,
+        (1920, 1080),
+        GeometryCalibration::default(),
+    );
+    assert!(!pad_table.is_hotbar_hud_visible(0));
+    assert!(!pad_table.is_hotbar_hud_visible(1));
+    assert!(pad_table.is_hotbar_hud_visible(2));
+    assert!(matches!(
+        pad_table.get(Action::BasicTouch),
+        ActionDispatch::Missing
+    ));
+    let pad_gcd = HotbarGcdDetector::from_dispatch_table(&pad_table);
+    assert_eq!(pad_gcd.slot_count(), 1);
+    assert!(pad_gcd.slots().all(|s| s.bar == 2));
 }
 
 /// 验证窗口边缘部分裁切的热键栏槽位在选槽与采样两层均被严格拒绝（不钳位采到亮白快捷键残片），

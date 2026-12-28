@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use craft_sim::{DoHJob, ExpertAction as Action};
 use ffprofile::{
-    AddonGeometryProjector, DatFile, FfxivProfileSnapshot, FileTimestamps, GeometryCalibration,
+    AddonGeometryProjector, ControlDat, ControlMode, DatFile, FfxivProfileSnapshot, FileTimestamps,
+    GeometryCalibration,
 };
 use icexiv_data::dat::{
     AddonAnchor, AddonData, CommonDat, FfxivCfg, HotbarCommandType, HotbarData, HotbarGridLayout,
@@ -242,6 +243,9 @@ fn synthetic_hotbar_keybind_addon_and_dispatch_end_to_end() {
         hotbar,
         keybind,
         addon,
+        control_mode: ControlMode::KeyboardMouse,
+        control0: Some(ControlDat::with_hotbar_disp((1 << 0) | (1 << 1) | (1 << 4))),
+        control1: None,
         file_timestamps: FileTimestamps::default(),
         loaded_at: std::time::SystemTime::now(),
     };
@@ -793,6 +797,9 @@ fn stellar_steady_hand_general_action_26_hotbar_contents_act_l_and_visual_mode()
         addon: addon.clone(),
         hotbar: empty_hb.clone(),
         keybind: empty_kb,
+        control_mode: ControlMode::KeyboardMouse,
+        control0: Some(ControlDat::with_hotbar_disp((1 << 0) | (1 << 1) | (1 << 4))),
+        control1: None,
         file_timestamps: FileTimestamps::default(),
         loaded_at: std::time::SystemTime::now(),
     };

@@ -2232,6 +2232,7 @@ impl AppState {
 
     /// Apply a single real/test `RuntimeSamplePayload` to UI state, Overlay, Local API, and Telemetry.
     pub fn apply_runtime_sample(&mut self, payload: RuntimeSamplePayload) {
+        let prev_frame_size = self.live.frame_size;
         self.live.window_connected = true;
         self.live.window_temporarily_hidden = false;
         self.live.capture_backend_label = payload.backend_name.clone();
@@ -2265,6 +2266,9 @@ impl AppState {
             && let Some(reloaded) = payload.reloaded_snapshot
         {
             self.dat_snapshot = Some(reloaded);
+            self.rebuild_dat_diagnostics();
+        } else if prev_frame_size != Some(payload.frame_size) && self.dat_snapshot.is_some() {
+            // 首次连接或游戏分辨率变化时刷新档案状态摘要，使分辨率显示与实测抓帧一致
             self.rebuild_dat_diagnostics();
         }
 
@@ -2976,10 +2980,8 @@ impl AppState {
             self.dat_available_actions_mask = 0;
             return;
         };
-        let frame_size = self.live.frame_size.unwrap_or((
-            snap.cfg.screen_width.max(640),
-            snap.cfg.screen_height.max(480),
-        ));
+        let (display_w, display_h) = self.effective_overlay_viewport_size();
+        let frame_size = (display_w.max(640), display_h.max(480));
         let job = self.config.selected_job;
         let table = SkillDispatchTable::build_with_scale(
             job,
@@ -3015,8 +3017,8 @@ impl AppState {
         self.dat_status_summary = format!(
             "已加载 {char_short} · {} 已映射 {mapped_count} 技能 · {}×{}",
             job.full_name_cn(),
-            snap.cfg.screen_width,
-            snap.cfg.screen_height
+            display_w,
+            display_h
         );
 
         let mut rows = Vec::new();
@@ -3232,16 +3234,42 @@ impl AppState {
                 .to_string();
     }
 
-    /// Effective FF14 viewport/frame size used for HUD placement & Settings Virtual HUD Canvas.
+    /// Effective FF14 viewport/frame size used for HUD placement, Settings Virtual HUD Canvas,
+    /// and profile status summary.
+    ///
+    /// Priority:
+    /// 1. Live captured FF14 window frame size when connected;
+    /// 2. `FFXIV.cfg` `FullScreenWidth × FullScreenHeight` when `ScreenMode != 0` (borderless/fullscreen);
+    /// 3. `FFXIV.cfg` `ScreenWidth × ScreenHeight`;
+    /// 4. Fallback `(1920, 1080)`.
     pub fn effective_overlay_viewport_size(&self) -> (u32, u32) {
         if let Some((w, h)) = self.live.frame_size.filter(|&(w, h)| w > 0 && h > 0) {
             return (w, h);
         }
-        if let Some(ref snap) = self.dat_snapshot
-            && snap.cfg.screen_width > 0
-            && snap.cfg.screen_height > 0
-        {
-            return (snap.cfg.screen_width, snap.cfg.screen_height);
+        if let Some(ref snap) = self.dat_snapshot {
+            let screen_mode = snap
+                .cfg
+                .get("ScreenMode")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(snap.cfg.screen_mode);
+            if screen_mode != 0 {
+                let fw = snap
+                    .cfg
+                    .get("FullScreenWidth")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                let fh = snap
+                    .cfg
+                    .get("FullScreenHeight")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                if fw > 0 && fh > 0 {
+                    return (fw, fh);
+                }
+            }
+            if snap.cfg.screen_width > 0 && snap.cfg.screen_height > 0 {
+                return (snap.cfg.screen_width, snap.cfg.screen_height);
+            }
         }
         (1920, 1080)
     }
@@ -3444,6 +3472,13 @@ impl AppState {
         })
     }
 
+    /// Returns `true` when the loaded character's `COMMON.DAT` specifies Gamepad mode (`PadMode == 1`).
+    pub fn is_ffxiv_gamepad_mode(&self) -> bool {
+        self.dat_snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.is_gamepad_mode())
+    }
+
     pub fn build_live_overlay_scene(&self) -> OverlayScene {
         let mut scene = OverlayScene::new().with_opacity(self.config.overlay_opacity);
         let layers = self.config.overlay_layers;
@@ -3559,6 +3594,12 @@ impl AppState {
 
         // 2. 共享关键识别框与实时读数层（简洁模式默认开启，与调试模式完全共用，零重复实现）
         if layers.key_readings {
+            let duty_action_recommended = self.live.recommendations.iter().take(2).any(|r| {
+                matches!(
+                    r.action,
+                    ExpertAction::StellarSteadyHand | ExpertAction::MaterialMiracle
+                )
+            });
             scene.extend_from(build_key_readings_scene(&KeyReadingsInput {
                 snapshot: self.dat_snapshot.as_ref(),
                 frame_size,
@@ -3569,6 +3610,7 @@ impl AppState {
                 observation: self.live.last_observation.as_ref(),
                 cp_reading,
                 action_contents_visible,
+                duty_action_recommended,
                 duty_action_layout_mode: self.live.duty_action_layout_mode,
                 duty_steady_hand_charges,
                 character_panel_open: self.live.character_panel_open,

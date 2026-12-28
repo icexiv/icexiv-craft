@@ -2663,7 +2663,7 @@ fn run_worker_loop(
             }
         }
 
-        // 2. Periodically hot-reload `.DAT` / `FFXIV.cfg` when mtime changes.
+        // 2. Periodically hot-reload `.DAT` (including `CONTROL0.DAT` / `CONTROL1.DAT`) and `FFXIV.cfg` when mtime changes.
         let mut dat_reloaded = false;
         let mut reloaded_snapshot_out: Option<FfxivProfileSnapshot> = None;
         if last_dat_poll.elapsed() >= DAT_MTIME_POLL_INTERVAL {

@@ -3,7 +3,7 @@ use craft_sim::{
 };
 use ffprofile::{
     AddonGeometryProjector, DutyActionLayoutMode, FfxivProfileSnapshot, GeometryCalibration,
-    PixelRect,
+    HudElement, PixelRect,
 };
 use icexiv_data::dat::{HotbarGridLayout, Shortcut};
 use overlay::{
@@ -160,7 +160,7 @@ pub fn build_addon_layout_scene_with_visibility(
 
     // 1. 常驻 HUD 控件（状态栏 / 经验条）+ 当前实际已打开的弹窗（制作作业 / 角色面板）
     for &(addon_name, label, color, dashed, always_visible) in TRACKED_CRAFT_WINDOWS {
-        let should_draw = always_visible
+        let should_draw = (always_visible && snapshot.is_addon_hud_visible(addon_name))
             || (addon_name == "Synthesis" && visibility.synthesis_open)
             || (addon_name == "Character" && visibility.character_panel_open);
         if !should_draw {
@@ -388,8 +388,8 @@ pub fn build_addon_layout_scene_with_visibility(
             }
         }
 
-        // 仅绘制 HUD 可见或包含当前职业制作技能的热键栏
-        if !entry.is_hud_visible() && !bar_has_craft_skill {
+        // 仅绘制 CONTROL0/1.DAT 权威判定可见或包含当前职业制作技能的热键栏
+        if !snapshot.is_hotbar_visible(bar) && !bar_has_craft_skill {
             continue;
         }
 
@@ -445,18 +445,19 @@ pub fn build_addon_layout_scene_with_visibility(
         );
 
         let shared_tag = if shared { " 共享" } else { "" };
+        // 将 HB{n} 标签置于热键栏外框左上角内侧，避免紧凑垂直叠放热键栏时顶到上一排栏号造成错排误读
         scene.push(
             LAYER_ADDON_LAYOUT,
             OverlayPrimitive::Label {
                 space: CoordSpace::WindowFramePixel,
-                x: bar_rect.x,
-                y: (bar_rect.y - 19.0).max(2.0),
+                x: (bar_rect.x + 2.0).max(2.0),
+                y: (bar_rect.y + 2.0).max(2.0),
                 text: format!("HB{} {}{}", bar + 1, layout.label(), shared_tag),
                 text_color: bar_color,
                 bg_color: Color::LABEL_BG,
-                font_size: 11.0,
-                padding: (4.0, 2.0),
-                radius: 3.0,
+                font_size: 10.5,
+                padding: (3.5, 1.5),
+                radius: 2.5,
             },
         );
     }
@@ -475,6 +476,9 @@ pub struct KeyReadingsInput<'a> {
     pub observation: Option<&'a SynthesisObservation>,
     pub cp_reading: Option<ValuePair>,
     pub action_contents_visible: bool,
+    /// 当前 Top-1 / Top-2 推荐是否包含宇宙稳手/奇迹之材；非推荐态下 `特殊1` 读数采用克制中性弱化样式，
+    /// 避免与推荐高亮金框混淆。
+    pub duty_action_recommended: bool,
     pub duty_action_layout_mode: DutyActionLayoutMode,
     pub duty_steady_hand_charges: Option<(u8, u8)>,
     pub character_panel_open: bool,
@@ -562,7 +566,10 @@ pub fn build_key_readings_scene(input: &KeyReadingsInput<'_>) -> OverlayScene {
         .with_buffer_to_game_scale(input.buffer_to_game_scale);
 
         // 1b. 制作窗口打开时：`_ParameterWidget` CP 数字紧凑框与读数
-        if synthesis_open && let Some(entry) = snapshot.addon.get_by_name("_ParameterWidget") {
+        if synthesis_open
+            && snapshot.is_hud_element_visible(HudElement::ParameterWidget)
+            && let Some(entry) = snapshot.addon.get_by_name("_ParameterWidget")
+        {
             let projected = projector.project_entry(entry);
             let cal = WindowCalibration::from_prior(AnchorPrior {
                 projected_window: projected,
@@ -582,7 +589,8 @@ pub fn build_key_readings_scene(input: &KeyReadingsInput<'_>) -> OverlayScene {
             );
         }
 
-        // 1c. 制作窗口打开且含宇宙稳手充能/推荐时：紧凑绘制 `特殊1 · 1/2` 读数
+        // 1c. 制作窗口打开且含宇宙稳手充能/推荐时：紧凑绘制 `特殊1 · 1/2` 读数；
+        //     仅在当前推荐包含任务特殊技时使用琥珀色强调，非推荐态使用克制中性灰蓝细框，避免与推荐金框混淆。
         if synthesis_open
             && input.action_contents_visible
             && let Some(slot_rect) =
@@ -591,11 +599,6 @@ pub fn build_key_readings_scene(input: &KeyReadingsInput<'_>) -> OverlayScene {
             let slot_zero = input
                 .duty_steady_hand_charges
                 .is_some_and(|(rem, max)| max > 0 && rem == 0);
-            let slot_col = if slot_zero {
-                Color::rgb(176, 184, 196)
-            } else {
-                Color::AMBER
-            };
             let base = vision::duty_action_1_shortcut(&snapshot.keybind)
                 .map(|s| format!("特殊1 ({})", format_compact_shortcut(s)))
                 .unwrap_or_else(|| "特殊1".to_string());
@@ -604,7 +607,23 @@ pub fn build_key_readings_scene(input: &KeyReadingsInput<'_>) -> OverlayScene {
                 Some((rem, max)) if max > 0 => format!("{base} · {rem}/{max}"),
                 _ => base,
             };
-            push_key_reading_box_below(&mut scene, slot_rect, &slot_label, slot_col);
+            if slot_zero {
+                push_key_reading_box_muted_below(
+                    &mut scene,
+                    slot_rect,
+                    &slot_label,
+                    Color::rgb(152, 160, 174),
+                );
+            } else if input.duty_action_recommended {
+                push_key_reading_box_below(&mut scene, slot_rect, &slot_label, Color::AMBER);
+            } else {
+                push_key_reading_box_muted_below(
+                    &mut scene,
+                    slot_rect,
+                    &slot_label,
+                    Color::rgb(148, 163, 184),
+                );
+            }
         }
 
         // 2. 角色面板 (`Character`) 打开并识别到三围时：绘制三围紧凑框与实时读数（作业 / 加工 / CP）
@@ -1324,8 +1343,8 @@ pub fn collect_virtual_hud_elements(
 
         let mut obstacles = Vec::new();
         for bar in 0..10u8 {
-            if let Some(entry) = snap.addon.action_bar(bar)
-                && entry.is_hud_visible()
+            if snap.is_hotbar_visible(bar)
+                && let Some(entry) = snap.addon.action_bar(bar)
             {
                 obstacles.push(VirtualHudObstacle {
                     label: format!("HB{}", bar + 1),
@@ -1334,14 +1353,18 @@ pub fn collect_virtual_hud_elements(
                 });
             }
         }
-        if let Some(entry) = snap.addon.get_by_name("_ParameterWidget") {
+        if snap.is_hud_element_visible(HudElement::ParameterWidget)
+            && let Some(entry) = snap.addon.get_by_name("_ParameterWidget")
+        {
             obstacles.push(VirtualHudObstacle {
                 label: "参数栏".to_string(),
                 kind: VirtualHudElementKind::ParameterWidget,
                 rect: projector.project_entry(entry),
             });
         }
-        if let Some(entry) = snap.addon.get_by_name("_Exp") {
+        if snap.is_hud_element_visible(HudElement::ExpBar)
+            && let Some(entry) = snap.addon.get_by_name("_Exp")
+        {
             obstacles.push(VirtualHudObstacle {
                 label: "经验条".to_string(),
                 kind: VirtualHudElementKind::ExpBar,
@@ -2112,6 +2135,48 @@ fn push_key_reading_box_below(
     color: Color,
 ) {
     push_key_reading_box_with_label_y(scene, rect, label, color, rect.y + rect.height + 2.0);
+}
+
+fn push_key_reading_box_muted_below(
+    scene: &mut OverlayScene,
+    rect: PixelRect,
+    label: &str,
+    color: Color,
+) {
+    scene.push(
+        LAYER_KEY_READINGS,
+        OverlayPrimitive::Rect {
+            space: CoordSpace::WindowFramePixel,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            fill: Some(color.with_alpha(6)),
+            stroke: Some((
+                color.with_alpha(132),
+                1.0,
+                StrokeStyle::Dashed {
+                    dash: 4.0,
+                    gap: 3.0,
+                },
+            )),
+            radius: 2.0,
+        },
+    );
+    scene.push(
+        LAYER_KEY_READINGS,
+        OverlayPrimitive::Label {
+            space: CoordSpace::WindowFramePixel,
+            x: rect.x,
+            y: rect.y + rect.height + 2.0,
+            text: label.to_string(),
+            text_color: color.with_alpha(210),
+            bg_color: Color::rgba(14, 18, 26, 176),
+            font_size: 10.0,
+            padding: (3.5, 1.5),
+            radius: 2.5,
+        },
+    );
 }
 
 fn push_key_reading_box_with_label_y(

@@ -748,6 +748,9 @@ fn render_winfix2_debug_overlay_png(out_path: &Path) -> Result<(), String> {
         hotbar: icexiv_data::dat::HotbarData::default(),
         common: icexiv_data::dat::CommonDat::default(),
         keybind: icexiv_data::dat::KeybindData::default(),
+        control_mode: ffprofile::ControlMode::KeyboardMouse,
+        control0: None,
+        control1: None,
         file_timestamps: Default::default(),
         loaded_at: std::time::SystemTime::now(),
     };
@@ -876,6 +879,9 @@ pub fn render_winfix3_hud_wrap_png(out_path: &Path) -> Result<(), String> {
         hotbar: icexiv_data::dat::HotbarData::default(),
         common: icexiv_data::dat::CommonDat::default(),
         keybind: icexiv_data::dat::KeybindData::default(),
+        control_mode: ffprofile::ControlMode::KeyboardMouse,
+        control0: None,
+        control1: None,
         file_timestamps: Default::default(),
         loaded_at: std::time::SystemTime::now(),
     };
@@ -993,6 +999,9 @@ pub fn render_winfix3_fullscreen_tip_png(out_path: &Path) -> Result<(), String> 
         hotbar: icexiv_data::dat::HotbarData::default(),
         common: icexiv_data::dat::CommonDat::default(),
         keybind: icexiv_data::dat::KeybindData::default(),
+        control_mode: ffprofile::ControlMode::KeyboardMouse,
+        control0: None,
+        control1: None,
         file_timestamps: Default::default(),
         loaded_at: std::time::SystemTime::now(),
     };
@@ -1079,6 +1088,9 @@ pub fn render_refactor_duty_overlay_png(out_path: &Path) -> Result<(), String> {
         hotbar: icexiv_data::dat::HotbarData::default(),
         common: icexiv_data::dat::CommonDat::default(),
         keybind: icexiv_data::dat::KeybindData::default(),
+        control_mode: ffprofile::ControlMode::KeyboardMouse,
+        control0: None,
+        control1: None,
         file_timestamps: Default::default(),
         loaded_at: std::time::SystemTime::now(),
     };
@@ -1580,6 +1592,9 @@ pub fn build_fix821_overlay_comparison_state() -> AppState {
         hotbar: icexiv_data::dat::HotbarData::default(),
         common: icexiv_data::dat::CommonDat::default(),
         keybind: icexiv_data::dat::KeybindData::default(),
+        control_mode: ffprofile::ControlMode::KeyboardMouse,
+        control0: Some(ffprofile::ControlDat::with_hotbar_disp(0b111)),
+        control1: None,
         file_timestamps: Default::default(),
         loaded_at: std::time::SystemTime::now(),
     };

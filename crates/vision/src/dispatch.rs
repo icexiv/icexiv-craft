@@ -468,10 +468,7 @@ impl SkillDispatchTable {
 
         let mut hud_visible_bars = [false; 10];
         for (bar_idx, slot_vis) in hud_visible_bars.iter_mut().enumerate() {
-            *slot_vis = snapshot
-                .addon
-                .action_bar(bar_idx as u8)
-                .is_some_and(|e| e.is_hud_visible());
+            *slot_vis = snapshot.is_hotbar_visible(bar_idx as u8);
         }
 
         let mut best: Vec<(ExpertAction, ActionDispatch)> = ExpertAction::ALL

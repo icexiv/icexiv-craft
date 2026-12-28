@@ -101,6 +101,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
         ui.add_space(10.0);
     }
 
+    // 2d. Restrained gamepad mode notice when COMMON.DAT has PadMode=1 (kept stable across crafting
+    //     transitions so layout never shifts).
+    if !state.sim_mode && state.is_ffxiv_gamepad_mode() {
+        gamepad_mode_guidance_banner(ui, p);
+        ui.add_space(10.0);
+    }
+
     // 3. Card 1 (100% Full Width): Decision Recommendations + Semantic 2-Group Strategy Bar
     decision_card(ui, state, p, actions);
 
@@ -183,6 +190,37 @@ fn exclusive_fullscreen_guidance_banner(ui: &mut egui::Ui, p: Palette) {
                 egui::Label::new(
                     egui::RichText::new(
                         "纯外置工具无法在独占全屏下抓帧或叠加浮层，建议在游戏「系统设置 → 显示设置」中切换为「窗口全屏模式（无边框）」或「普通窗口模式」。",
+                    )
+                    .size(11.5)
+                    .color(p.warning_text),
+                )
+                .wrap(),
+            );
+        });
+}
+
+fn gamepad_mode_guidance_banner(ui: &mut egui::Ui, p: Palette) {
+    egui::Frame::new()
+        .fill(p.warning_bg)
+        .stroke(egui::Stroke::new(1.0_f32, p.warning_border))
+        .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_CONTROL))
+        .inner_margin(egui::Margin::symmetric(14, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("提示：当前角色为手柄模式")
+                        .size(12.5)
+                        .strong()
+                        .color(p.warning_text),
+                )
+                .wrap(),
+            );
+            ui.add_space(3.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "暂未适配手柄十字热键栏，热键栏高亮与键位提示目前仅支持键鼠模式。",
                     )
                     .size(11.5)
                     .color(p.warning_text),

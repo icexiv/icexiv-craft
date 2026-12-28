@@ -41,7 +41,7 @@ fn address_matches(client_addr: &str, target_addr: &str) -> bool {
     }
 }
 
-fn client_process_name(client: &HyprlandClient) -> Option<String> {
+pub(crate) fn client_process_name(client: &HyprlandClient) -> Option<String> {
     if !client.initial_class.trim().is_empty() {
         Some(client.initial_class.clone())
     } else if !client.class.trim().is_empty() {
@@ -51,26 +51,57 @@ fn client_process_name(client: &HyprlandClient) -> Option<String> {
     }
 }
 
+fn is_wine_or_proton_launcher(arg0: &str) -> bool {
+    let cleaned = arg0.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+    let basename = cleaned
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(cleaned)
+        .to_ascii_lowercase();
+    basename.starts_with("wine")
+        || basename.starts_with("proton")
+        || matches!(
+            basename.as_str(),
+            "reaper"
+                | "umu-run"
+                | "pressure-vessel-wrap"
+                | "steam-launch-wrapper"
+                | "gamemoderun"
+                | "gamescope"
+                | "mangohud"
+                | "env"
+        )
+}
+
 /// Resolve an FFXIV executable path (`ffxiv_dx11.exe` / `ffxiv.exe`) from a Linux/Wine
 /// process `cmdline` argument slice and optional `cwd`.
 pub(crate) fn resolve_linux_wine_exe_path(
     cmdline_args: &[String],
     cwd: Option<&Path>,
 ) -> Option<PathBuf> {
-    for raw in cmdline_args {
+    let allow_non_argv0 = cmdline_args
+        .first()
+        .is_some_and(|arg0| is_wine_or_proton_launcher(arg0));
+
+    for (idx, raw) in cmdline_args.iter().enumerate() {
+        if idx > 0 && !allow_non_argv0 {
+            break;
+        }
         let arg = raw.trim().trim_matches('"');
         if arg.is_empty() {
             continue;
         }
-        let lower = arg.to_ascii_lowercase();
-        let is_ffxiv_exe = lower.ends_with("ffxiv_dx11.exe")
-            || lower.ends_with("ffxiv.exe")
-            || lower.ends_with("ffxiv_dx11.exe\\")
-            || lower.ends_with("ffxiv.exe\\");
+        let cleaned = arg.trim_end_matches(['\\', '/']);
+        let file_name = cleaned
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(cleaned);
+        let is_ffxiv_exe = file_name.eq_ignore_ascii_case("ffxiv_dx11.exe")
+            || file_name.eq_ignore_ascii_case("ffxiv.exe");
         if !is_ffxiv_exe {
             continue;
         }
-        let cleaned = arg.trim_end_matches(['\\', '/']);
         if cleaned.starts_with('/') {
             return Some(PathBuf::from(cleaned));
         }
@@ -88,11 +119,6 @@ pub(crate) fn resolve_linux_wine_exe_path(
             }
         }
         if let Some(dir) = cwd {
-            let file_name = cleaned
-                .rsplit(['\\', '/'])
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(cleaned);
             return Some(dir.join(file_name));
         }
     }
@@ -100,7 +126,7 @@ pub(crate) fn resolve_linux_wine_exe_path(
 }
 
 /// Strictly read-only `/proc/<pid>` inspection to recover the Wine/Linux FFXIV executable path.
-fn resolve_process_path_from_pid(pid: i32) -> Option<PathBuf> {
+pub(crate) fn resolve_process_path_from_pid(pid: i32) -> Option<PathBuf> {
     if pid <= 0 {
         return None;
     }
@@ -403,5 +429,18 @@ mod tests {
 
         let unrelated = vec!["/usr/bin/firefox".to_string()];
         assert_eq!(resolve_linux_wine_exe_path(&unrelated, None), None);
+
+        // Non-Wine terminals/editors referencing an ffxiv path as an argument must never spoof
+        // an FFXIV Wine process path.
+        let terminal_with_arg = vec![
+            "kitty".to_string(),
+            "-e".to_string(),
+            "yazi".to_string(),
+            "/home/user/LinuxGames/ffxiv/game/ffxiv_dx11.exe".to_string(),
+        ];
+        assert_eq!(resolve_linux_wine_exe_path(&terminal_with_arg, None), None);
+
+        let flag_spoof = vec!["--title=ffxiv_dx11.exe".to_string()];
+        assert_eq!(resolve_linux_wine_exe_path(&flag_spoof, None), None);
     }
 }

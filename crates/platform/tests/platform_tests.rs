@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use platform::{
     WindowSnapshot, available_capture_backends, compute_client_crop,
     default_overlay_backend_with_config, is_browser_window, matches_window_selector,
     resolve_windows_client_crop, score_window_candidate, select_best_window,
+    snapshot_matches_selector,
 };
 
 const LAYER_A: OverlayLayer = OverlayLayer::new(0);
@@ -43,6 +45,7 @@ fn mk_window(
 fn window_selector_matches_class_title_and_any_rules() {
     let multi = WindowSelector::Any {
         classes: vec!["ffxiv_dx11.exe".to_string(), "FFXIVGAME".to_string()],
+        title_guarded_classes: vec!["wine*".to_string()],
         titles: vec!["最终幻想XIV".to_string(), "FINAL FANTASY XIV".to_string()],
     };
     assert!(matches_window_selector(
@@ -61,16 +64,22 @@ fn window_selector_matches_class_title_and_any_rules() {
         "firefox",
         "Mozilla Firefox"
     ));
+    assert!(!matches_window_selector(&multi, "kitty", "最终幻想XIV"));
 }
 
 #[test]
 fn window_priority_matching_and_browser_filtering() {
     let ffxiv_sel = WindowSelector::Any {
-        classes: vec!["ffxiv_dx11.exe".to_string(), "FFXIVGAME".to_string()],
+        classes: vec![
+            "ffxiv_dx11.exe".to_string(),
+            "ffxiv.exe".to_string(),
+            "FFXIVGAME".to_string(),
+        ],
+        title_guarded_classes: Vec::new(),
         titles: vec!["最终幻想XIV".to_string(), "FINAL FANTASY XIV".to_string()],
     };
 
-    // 1. Browser guide tabs containing the exact game title must be rejected on title-only match
+    // 1. Browser guide tabs containing the exact game title must be rejected
     let chrome_guide = mk_window(
         "0x101",
         "Chrome_WidgetWin_1",
@@ -119,7 +128,8 @@ fn window_priority_matching_and_browser_filtering() {
             .is_none()
     );
 
-    // 2. Process/class match beats title-only non-browser window
+    // 2. Non-game window with matching title substring is strictly rejected by `WindowSelector::Any`,
+    //    while `WindowSelector::Title` still works for explicit title-only queries.
     let notepad = mk_window(
         "0x201",
         "Notepad",
@@ -155,6 +165,10 @@ fn window_priority_matching_and_browser_filtering() {
     ];
     let best = select_best_window(&candidates, &ffxiv_sel).expect("select ffxiv main");
     assert_eq!(best.native_id, "0x301");
+    assert!(score_window_candidate(&notepad, &ffxiv_sel).is_none());
+    assert!(
+        score_window_candidate(&notepad, &WindowSelector::Title("最终幻想XIV".into())).is_some()
+    );
 
     // 3. Exact NativeId has highest priority and works even for a specific window
     let pair = [chrome_guide.clone(), ffxiv_main.clone()];
@@ -164,10 +178,6 @@ fn window_priority_matching_and_browser_filtering() {
     assert!(
         score_window_candidate(&ffxiv_main, &WindowSelector::NativeId("0x301".into())).unwrap()
             > score_window_candidate(&ffxiv_main, &ffxiv_sel).unwrap()
-    );
-    assert!(
-        score_window_candidate(&ffxiv_main, &ffxiv_sel).unwrap()
-            > score_window_candidate(&notepad, &ffxiv_sel).unwrap()
     );
 }
 
@@ -1112,4 +1122,606 @@ fn overlay_coordinator_physical_pixel_surface_keeps_exact_1to1_mapping_across_dp
             &rendered.rgba_premul[idx..idx + 4]
         );
     }
+}
+
+fn mk_window_with_path(
+    native_id: &str,
+    class: &str,
+    process_name: Option<&str>,
+    process_path: Option<&str>,
+    title: &str,
+) -> WindowInfo {
+    WindowInfo {
+        native_id: native_id.to_string(),
+        class: class.to_string(),
+        title: title.to_string(),
+        process_name: process_name.map(ToOwned::to_owned),
+        process_path: process_path.map(PathBuf::from),
+        width: 1920,
+        height: 1080,
+        visible: true,
+    }
+}
+
+fn mk_snapshot(
+    native_id: &str,
+    class_name: &str,
+    process_name: Option<&str>,
+    process_path: Option<&str>,
+    title: &str,
+) -> WindowSnapshot {
+    WindowSnapshot {
+        native_id: native_id.to_string(),
+        client_rect: TargetWindowGeometry {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            visible: true,
+            dpi_scale: 1.0,
+            is_foreground: true,
+        },
+        dpi_scale: 1.0,
+        is_foreground: true,
+        is_minimized: false,
+        process_name: process_name.map(ToOwned::to_owned),
+        process_path: process_path.map(PathBuf::from),
+        class_name: class_name.to_string(),
+        title: title.to_string(),
+        monitor: None,
+    }
+}
+
+#[test]
+fn positive_identity_whitelist_covers_windows_linux_macos_and_rejects_terminals_and_launchers() {
+    // 1. Windows selector: requires FFXIVGAME or ffxiv_dx11.exe / ffxiv.exe
+    let win_sel = WindowSelector::Any {
+        classes: vec![
+            "FFXIVGAME".to_string(),
+            "ffxiv_dx11.exe".to_string(),
+            "ffxiv.exe".to_string(),
+        ],
+        title_guarded_classes: Vec::new(),
+        titles: vec!["最终幻想XIV".to_string(), "FINAL FANTASY XIV".to_string()],
+    };
+    let win_native = mk_window_with_path(
+        "0x10",
+        "FFXIVGAME",
+        Some("ffxiv_dx11.exe"),
+        Some(r"D:\最终幻想XIV\game\ffxiv_dx11.exe"),
+        "最终幻想XIV",
+    );
+    let win_dx9 = mk_window_with_path(
+        "0x11",
+        "ffxivgame",
+        Some("ffxiv.exe"),
+        None,
+        "FINAL FANTASY XIV",
+    );
+    assert!(score_window_candidate(&win_native, &win_sel).is_some());
+    assert!(score_window_candidate(&win_dx9, &win_sel).is_some());
+
+    for win_negative in [
+        mk_window_with_path(
+            "0x12",
+            "CabinetWClass",
+            Some("explorer.exe"),
+            Some(r"C:\Windows\explorer.exe"),
+            "My Games\\FINAL FANTASY XIV - A Realm Reborn",
+        ),
+        mk_window_with_path(
+            "0x13",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+            Some("WindowsTerminal.exe"),
+            None,
+            "最终幻想XIV",
+        ),
+        mk_window_with_path(
+            "0x14",
+            "Chrome_WidgetWin_1",
+            Some("Code.exe"),
+            None,
+            "FINAL FANTASY XIV - Visual Studio Code",
+        ),
+        mk_window_with_path(
+            "0x15",
+            "TWINCONTROL",
+            Some("wegame.exe"),
+            None,
+            "最终幻想XIV - WeGame",
+        ),
+        mk_window_with_path(
+            "0x16",
+            "TXGuiFoundation",
+            Some("QQ.exe"),
+            None,
+            "最终幻想XIV",
+        ),
+    ] {
+        assert!(
+            score_window_candidate(&win_negative, &win_sel).is_none(),
+            "Windows selector must reject: {win_negative:?}"
+        );
+    }
+
+    // 2. Linux Hyprland/Wayland selector
+    let linux_sel = WindowSelector::Any {
+        classes: vec![
+            "ffxiv_dx11.exe".to_string(),
+            "ffxiv.exe".to_string(),
+            "FFXIVGAME".to_string(),
+            "steam_app_39210".to_string(),
+            "steam_app_312060".to_string(),
+        ],
+        title_guarded_classes: vec!["wine*".to_string()],
+        titles: vec!["最终幻想XIV".to_string(), "FINAL FANTASY XIV".to_string()],
+    };
+    let linux_wine_class = mk_window_with_path(
+        "0x20",
+        "ffxiv_dx11.exe",
+        Some("ffxiv_dx11.exe"),
+        None,
+        "FINAL FANTASY XIV",
+    );
+    let linux_steam = mk_window_with_path(
+        "0x21",
+        "steam_app_39210",
+        Some("steam_app_39210"),
+        None,
+        "FINAL FANTASY XIV",
+    );
+    let linux_cmdline_only = mk_window_with_path(
+        "0x22",
+        "wine64-preloader",
+        Some("wine64-preloader"),
+        Some("/home/user/LinuxGames/ffxiv/game/ffxiv_dx11.exe"),
+        "",
+    );
+    let linux_preloader_exact = mk_window_with_path(
+        "0x23",
+        "wine64-preloader",
+        Some("wine64-preloader"),
+        None,
+        "FINAL FANTASY XIV",
+    );
+    let linux_preloader_cn =
+        mk_window_with_path("0x24", "wine64-preloader", None, None, " 最终幻想XIV ");
+    assert!(score_window_candidate(&linux_wine_class, &linux_sel).is_some());
+    assert!(score_window_candidate(&linux_steam, &linux_sel).is_some());
+    assert!(score_window_candidate(&linux_cmdline_only, &linux_sel).is_some());
+    assert!(score_window_candidate(&linux_preloader_exact, &linux_sel).is_some());
+    assert!(score_window_candidate(&linux_preloader_cn, &linux_sel).is_some());
+    // process_path proof has higher priority than class-only and guarded wine* fallback
+    assert!(
+        score_window_candidate(&linux_cmdline_only, &linux_sel).unwrap()
+            > score_window_candidate(&linux_wine_class, &linux_sel).unwrap()
+    );
+    assert!(
+        score_window_candidate(&linux_wine_class, &linux_sel).unwrap()
+            > score_window_candidate(&linux_preloader_exact, &linux_sel).unwrap()
+    );
+
+    for linux_negative in [
+        mk_window_with_path(
+            "0x30",
+            "kitty",
+            Some("kitty"),
+            None,
+            "~/LinuxGames/ffxiv/game/sqpack (find: Linux)",
+        ),
+        mk_window_with_path(
+            "0x31",
+            "com.mitchellh.ghostty",
+            Some("ghostty"),
+            None,
+            "My Games/FINAL FANTASY XIV - A Realm Reborn",
+        ),
+        mk_window_with_path(
+            "0x32",
+            "Alacritty",
+            Some("alacritty"),
+            None,
+            "FINAL FANTASY XIV",
+        ),
+        mk_window_with_path(
+            "0x33",
+            "org.wezfurlong.wezterm",
+            Some("wezterm"),
+            None,
+            "最终幻想XIV",
+        ),
+        mk_window_with_path("0x34", "foot", Some("foot"), None, "FINAL FANTASY XIV"),
+        mk_window_with_path(
+            "0x35",
+            "wine64-preloader",
+            Some("wine64-preloader"),
+            None,
+            "My Games/FINAL FANTASY XIV - A Realm Reborn",
+        ),
+        mk_window_with_path(
+            "0x36",
+            "wine64-preloader",
+            Some("wine64-preloader"),
+            None,
+            "Wine configuration",
+        ),
+    ] {
+        assert!(
+            score_window_candidate(&linux_negative, &linux_sel).is_none(),
+            "Linux selector must reject: {linux_negative:?}"
+        );
+    }
+
+    // 3. macOS selector
+    let macos_sel = WindowSelector::Any {
+        classes: vec![
+            "FINAL FANTASY XIV ONLINE".to_string(),
+            "ffxiv_dx11.exe".to_string(),
+            "ffxiv.exe".to_string(),
+        ],
+        title_guarded_classes: vec!["XIV on Mac".to_string(), "wine*".to_string()],
+        titles: vec!["最终幻想XIV".to_string(), "FINAL FANTASY XIV".to_string()],
+    };
+    assert!(
+        score_window_candidate(
+            &mk_window_with_path(
+                "100",
+                "FINAL FANTASY XIV ONLINE",
+                Some("FINAL FANTASY XIV ONLINE"),
+                None,
+                "FINAL FANTASY XIV",
+            ),
+            &macos_sel
+        )
+        .is_some()
+    );
+    assert!(
+        score_window_candidate(
+            &mk_window_with_path(
+                "101",
+                "XIV on Mac",
+                Some("XIV on Mac"),
+                None,
+                "FINAL FANTASY XIV",
+            ),
+            &macos_sel
+        )
+        .is_some()
+    );
+    assert!(
+        score_window_candidate(
+            &mk_window_with_path(
+                "102",
+                "wine64-preloader",
+                Some("wine64-preloader"),
+                None,
+                "最终幻想XIV",
+            ),
+            &macos_sel
+        )
+        .is_some()
+    );
+
+    for mac_negative in [
+        mk_window_with_path(
+            "110",
+            "XIV on Mac",
+            Some("XIV on Mac"),
+            None,
+            "XIV on Mac Settings",
+        ),
+        mk_window_with_path("111", "XIV on Mac", Some("XIV on Mac"), None, "XIV on Mac"),
+        mk_window_with_path("112", "XIV on Mac", Some("XIV on Mac"), None, ""),
+        mk_window_with_path(
+            "113",
+            "Finder",
+            Some("Finder"),
+            None,
+            "FINAL FANTASY XIV - A Realm Reborn",
+        ),
+        mk_window_with_path("114", "iTerm2", Some("iTerm2"), None, "FINAL FANTASY XIV"),
+        mk_window_with_path("115", "Terminal", Some("Terminal"), None, "最终幻想XIV"),
+        mk_window_with_path(
+            "116",
+            "Code",
+            Some("Code"),
+            None,
+            "FINAL FANTASY XIV - Visual Studio Code",
+        ),
+    ] {
+        assert!(
+            score_window_candidate(&mac_negative, &macos_sel).is_none(),
+            "macOS selector must reject: {mac_negative:?}"
+        );
+    }
+
+    // 4. Serde backwards compatibility when `title_guarded_classes` is omitted in legacy JSON
+    let legacy_json = r#"{"Any":{"classes":["FFXIVGAME"],"titles":["FINAL FANTASY XIV"]}}"#;
+    let parsed: WindowSelector = serde_json::from_str(legacy_json).expect("legacy Any serde");
+    assert_eq!(
+        parsed,
+        WindowSelector::Any {
+            classes: vec!["FFXIVGAME".to_string()],
+            title_guarded_classes: Vec::new(),
+            titles: vec!["FINAL FANTASY XIV".to_string()],
+        }
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hyprland_client_matches_selector_honors_process_path_and_rejects_terminals() {
+    use platform::linux::{
+        parse_clients_json, parse_monitors_json, resolve_target_viewport_by_selector,
+    };
+
+    let linux_sel = WindowSelector::Any {
+        classes: vec![
+            "ffxiv_dx11.exe".to_string(),
+            "ffxiv.exe".to_string(),
+            "FFXIVGAME".to_string(),
+            "steam_app_39210".to_string(),
+            "steam_app_312060".to_string(),
+        ],
+        title_guarded_classes: vec!["wine*".to_string()],
+        titles: vec!["最终幻想XIV".to_string(), "FINAL FANTASY XIV".to_string()],
+    };
+
+    let monitors = parse_monitors_json(
+        r#"[{"id":1,"name":"DP-1","width":2560,"height":1440,"x":0,"y":0,"scale":1.0,"activeWorkspace":{"id":1,"name":"1"}}]"#,
+    )
+    .expect("monitors");
+    let clients = parse_clients_json(
+        r#"[
+            {
+                "address": "0xaaa1",
+                "mapped": true,
+                "hidden": false,
+                "at": [0, 0],
+                "size": [1920, 1080],
+                "workspace": {"id": 1, "name": "1"},
+                "monitor": 1,
+                "class": "kitty",
+                "title": "~/LinuxGames/ffxiv/game/sqpack (find: Linux)",
+                "initialClass": "kitty",
+                "initialTitle": "My Games/FINAL FANTASY XIV - A Realm Reborn"
+            },
+            {
+                "address": "0xaaa2",
+                "mapped": true,
+                "hidden": false,
+                "at": [0, 0],
+                "size": [1920, 1080],
+                "workspace": {"id": 1, "name": "1"},
+                "monitor": 1,
+                "class": "wine64-preloader",
+                "title": "My Games/FINAL FANTASY XIV - A Realm Reborn",
+                "initialClass": "wine64-preloader",
+                "initialTitle": "FINAL FANTASY XIV"
+            },
+            {
+                "address": "0xaaa3",
+                "mapped": true,
+                "hidden": false,
+                "at": [0, 0],
+                "size": [1920, 1080],
+                "workspace": {"id": 1, "name": "1"},
+                "monitor": 1,
+                "class": "steam_app_39210",
+                "title": "FINAL FANTASY XIV",
+                "initialClass": "steam_app_39210",
+                "initialTitle": ""
+            }
+        ]"#,
+    )
+    .expect("clients");
+
+    // Terminal with directory title is rejected
+    assert!(!clients[0].matches_selector(&linux_sel));
+    // Wine wrapper whose current title is a substring (not exact) is rejected without process_path
+    assert!(!clients[1].matches_selector(&linux_sel));
+    // Same Wine wrapper IS accepted when `/proc/<pid>/cmdline` proves `ffxiv_dx11.exe`
+    assert!(clients[1].matches_selector_with_process_path(
+        &linux_sel,
+        Some(Path::new("/home/user/LinuxGames/ffxiv/game/ffxiv_dx11.exe")),
+    ));
+    // Steam Proton client is accepted and chosen over terminal + unverified wrapper
+    let resolved = resolve_target_viewport_by_selector(&clients, &monitors, &linux_sel, None)
+        .expect("must select steam_app_39210");
+    assert_eq!(resolved.window_address, "0xaaa3");
+}
+
+#[test]
+fn overlay_coordinator_and_capture_pipeline_unbind_when_bound_window_no_longer_matches() {
+    let linux_sel = WindowSelector::Any {
+        classes: vec!["ffxiv_dx11.exe".to_string(), "FFXIVGAME".to_string()],
+        title_guarded_classes: vec!["wine*".to_string()],
+        titles: vec!["最终幻想XIV".to_string(), "FINAL FANTASY XIV".to_string()],
+    };
+
+    // Start with a `wine64-preloader` window matching via exact title.
+    let wine_win = mk_window_with_path(
+        "0x501",
+        "wine64-preloader",
+        Some("wine64-preloader"),
+        None,
+        "FINAL FANTASY XIV",
+    );
+    let wine_snap = mk_snapshot(
+        "0x501",
+        "wine64-preloader",
+        Some("wine64-preloader"),
+        None,
+        "FINAL FANTASY XIV",
+    );
+
+    let shared = Arc::new(Mutex::new((vec![wine_win], vec![wine_snap])));
+    let overlay_inspector = MockInspector {
+        state: Arc::clone(&shared),
+    };
+    let capture_inspector = MockInspector {
+        state: Arc::clone(&shared),
+    };
+
+    let mut surface = MockOverlaySurface::default();
+    let mut core = OverlayCoordinatorCore::new(OverlayRenderer::new_bitmap_only());
+    let mut scene = OverlayScene::new();
+    scene.push(
+        LAYER_A,
+        OverlayPrimitive::Rect {
+            space: CoordSpace::WindowFramePixel,
+            x: 0.0,
+            y: 0.0,
+            width: 32.0,
+            height: 32.0,
+            fill: Some(Color::GREEN),
+            stroke: None,
+            radius: 0.0,
+        },
+    );
+    let input = OverlayCoordinatorInput {
+        enabled: true,
+        target_selector: linux_sel.clone(),
+        scene,
+        scene_generation: 1,
+        opacity: 0.9,
+        layer_mask: LayerMask::only(LAYER_A),
+        frame_size_hint: Some((1920, 1080)),
+        target_foreground_hint: None,
+        font_bytes: None,
+        font_generation: 0,
+    };
+
+    let sources: Vec<Box<dyn FrameSource>> = vec![Box::new(MockFrameSource {
+        id: "mock-src",
+        name: "Mock",
+        fail_open: false,
+        fail_grab_after: None,
+        grab_count: 0,
+        scale: 1.0,
+        opened: false,
+        pixel_bgra: [10, 20, 30, 255],
+    })];
+    let mut pipeline = CapturePipeline::new("mock", capture_inspector, sources);
+
+    // 1. Initial bind succeeds on both overlay and capture pipeline
+    let st1 = core.step(
+        &overlay_inspector,
+        &mut surface,
+        &input,
+        Duration::from_secs(60),
+    );
+    assert!(st1.target_found);
+    assert!(st1.target_visible);
+    assert!(surface.visible);
+
+    let bound_info = pipeline.connect(&linux_sel).expect("initial connect");
+    assert_eq!(bound_info.native_id, "0x501");
+    assert!(pipeline.target_geometry().expect("geo").is_some());
+    assert!(pipeline.capture_frame().is_ok());
+
+    // 2. Window title changes to non-game title -> must immediately unbind (no sticky binding!)
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.0[0].title = "~/LinuxGames/ffxiv/game/sqpack".to_string();
+        guard.1[0].title = "~/LinuxGames/ffxiv/game/sqpack".to_string();
+    }
+    let st2 = core.step(
+        &overlay_inspector,
+        &mut surface,
+        &input,
+        Duration::from_secs(60),
+    );
+    assert!(
+        !st2.target_found,
+        "overlay must unbind immediately after title drift"
+    );
+    assert!(!st2.target_visible);
+    assert!(!surface.visible);
+
+    assert!(
+        pipeline
+            .target_geometry()
+            .expect("geo after drift")
+            .is_none(),
+        "capture target_geometry must reject stale bound window"
+    );
+    assert!(
+        matches!(
+            pipeline.capture_frame(),
+            Err(PlatformError::WindowNotFound(_))
+        ),
+        "capture_frame must unbind and report WindowNotFound when bound window no longer matches"
+    );
+
+    // 3. When a genuine FF14 window (identified via process_path) appears, rescan binds to it
+    //    and fast-path revalidation keeps it bound via `process_path`.
+    let real_win = mk_window_with_path(
+        "0x602",
+        "wine64-preloader",
+        Some("wine64-preloader"),
+        Some("/home/user/LinuxGames/ffxiv/game/ffxiv_dx11.exe"),
+        "",
+    );
+    let real_snap = mk_snapshot(
+        "0x602",
+        "wine64-preloader",
+        Some("wine64-preloader"),
+        Some("/home/user/LinuxGames/ffxiv/game/ffxiv_dx11.exe"),
+        "",
+    );
+    assert!(snapshot_matches_selector(&real_snap, &linux_sel));
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.0.push(real_win);
+        guard.1.push(real_snap);
+    }
+
+    let st3 = core.step(&overlay_inspector, &mut surface, &input, Duration::ZERO);
+    assert!(st3.target_found);
+    assert!(st3.target_visible);
+    // Next tick hits fast path and remains bound because `real_snap.process_path` proves identity
+    let st4 = core.step(
+        &overlay_inspector,
+        &mut surface,
+        &input,
+        Duration::from_secs(60),
+    );
+    assert!(st4.target_found);
+    assert!(st4.target_visible);
+
+    let reconnected = pipeline.connect(&linux_sel).expect("connect to real ffxiv");
+    assert_eq!(reconnected.native_id, "0x602");
+    assert!(pipeline.capture_frame().is_ok());
+
+    // 4. If an active bound window drifts while another valid FF14 window exists, `capture_frame`
+    //    seamlessly unbinds and rebinds to the valid window on the same call.
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.0[0].title = "FINAL FANTASY XIV".to_string();
+        guard.1[0].title = "FINAL FANTASY XIV".to_string();
+    }
+    // Bind explicitly to 0x501 via a Wine title-only selector, then drift 0x501 while 0x602 stays valid
+    let mut guard = shared.lock().unwrap();
+    guard.0.retain(|w| w.native_id == "0x501");
+    drop(guard);
+    let b = pipeline.connect(&linux_sel).expect("bind 0x501");
+    assert_eq!(b.native_id, "0x501");
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.0[0].title = "Wine Settings".to_string();
+        guard.1[0].title = "Wine Settings".to_string();
+        guard.0.push(mk_window_with_path(
+            "0x602",
+            "wine64-preloader",
+            Some("wine64-preloader"),
+            Some("/home/user/LinuxGames/ffxiv/game/ffxiv_dx11.exe"),
+            "FINAL FANTASY XIV",
+        ));
+    }
+    assert!(
+        pipeline.capture_frame().is_ok(),
+        "capture_frame must seamlessly rebind from drifted 0x501 to valid 0x602"
+    );
+    assert!(pipeline.target_geometry().expect("rebound geo").is_some());
 }

@@ -1,8 +1,11 @@
+use std::path::Path;
+
 use serde::Deserialize;
 
 use overlay::{MonitorGeometry, OverlayViewport, WindowGeometry};
 
-use crate::{WindowSelector, matches_window_selector};
+use crate::linux::capture::{client_process_name, resolve_process_path_from_pid};
+use crate::{WindowInfo, WindowSelector, score_window_candidate};
 
 /// Hyprland 工作区引用（对应 `j/clients` 与 `j/monitors` 中的 workspace 字段）
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -54,14 +57,35 @@ impl HyprlandClient {
     }
 
     pub fn matches_selector(&self, selector: &WindowSelector) -> bool {
-        match selector {
-            WindowSelector::NativeId(addr) => self.address.eq_ignore_ascii_case(addr.trim()),
-            other => {
-                matches_window_selector(other, &self.class, &self.title)
-                    || (!self.initial_class.is_empty()
-                        && matches_window_selector(other, &self.initial_class, &self.initial_title))
-            }
-        }
+        let process_path = resolve_process_path_from_pid(self.pid);
+        self.matches_selector_with_process_path(selector, process_path.as_deref())
+    }
+
+    pub fn matches_selector_with_process_path(
+        &self,
+        selector: &WindowSelector,
+        process_path: Option<&Path>,
+    ) -> bool {
+        self.score_selector_with_process_path(selector, process_path)
+            .is_some()
+    }
+
+    pub fn score_selector_with_process_path(
+        &self,
+        selector: &WindowSelector,
+        process_path: Option<&Path>,
+    ) -> Option<i32> {
+        let info = WindowInfo {
+            native_id: self.address.clone(),
+            class: self.class.clone(),
+            title: self.title.clone(),
+            process_name: client_process_name(self),
+            process_path: process_path.map(Path::to_path_buf),
+            width: u32::try_from(self.size[0]).unwrap_or(1).max(1),
+            height: u32::try_from(self.size[1]).unwrap_or(1).max(1),
+            visible: true,
+        };
+        score_window_candidate(&info, selector)
     }
 
     pub fn to_window_geometry(&self) -> WindowGeometry {
@@ -161,12 +185,15 @@ pub fn resolve_target_viewport_by_selector(
     selector: &WindowSelector,
     frame_size_hint: Option<(u32, u32)>,
 ) -> Option<ResolvedTarget> {
-    let mut best: Option<(u8, ResolvedTarget)> = None;
+    let mut best: Option<((u8, i32), ResolvedTarget)> = None;
 
     for client in clients {
-        if !client.matches_selector(selector) {
+        let process_path = resolve_process_path_from_pid(client.pid);
+        let Some(match_score) =
+            client.score_selector_with_process_path(selector, process_path.as_deref())
+        else {
             continue;
-        }
+        };
         let Some(mon) = monitors
             .iter()
             .find(|m| !m.disabled && m.id == client.monitor)
@@ -191,8 +218,9 @@ pub fn resolve_target_viewport_by_selector(
             viewport,
         };
 
-        if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
-            best = Some((rank, candidate));
+        let key = (rank, match_score);
+        if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
+            best = Some((key, candidate));
         }
     }
 

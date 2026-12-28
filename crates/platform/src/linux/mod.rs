@@ -15,6 +15,7 @@ pub use overlay_host::OverlayHost;
 pub use overlay_hyprland::{
     HyprlandClient, HyprlandMonitor, HyprlandWorkspaceRef, ResolvedTarget,
     is_geometry_relevant_event, parse_clients_json, parse_monitors_json, resolve_target_viewport,
+    resolve_target_viewport_by_selector,
 };
 
 use crate::{OverlayBackend, PlatformHostConfig, WindowSelector};

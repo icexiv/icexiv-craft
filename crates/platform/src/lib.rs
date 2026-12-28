@@ -31,7 +31,7 @@ pub use pipeline::{
     CapturePipeline, FramePostProcessor, OverlayCoordinator, OverlayCoordinatorCore,
     OverlayCoordinatorInput, OverlayEventWatcher, compute_client_crop, is_browser_window,
     matches_window_selector, resolve_windows_client_crop, score_window_candidate,
-    select_best_window,
+    select_best_window, snapshot_matches_selector,
 };
 pub use primitives::{
     CropRect, FrameSource, MonitorSnapshot, OverlaySurface, OverlaySurfaceStatus, PixelFormat,
@@ -103,15 +103,28 @@ pub enum PlatformError {
 /// Target window matching rule (read-only, application-defined).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WindowSelector {
-    /// Match by window class or process name (`WM_CLASS` / Hyprland `class` / Win32 class / executable name).
+    /// Match by window class, process name, or executable filename from `process_path`.
     Class(String),
-    /// Match by window title substring or exact title.
+    /// Match by window title substring or exact title (filters out known browser windows).
     Title(String),
     /// Match by platform-specific window identifier (Hyprland hex address / Win32 HWND / macOS CGWindowID).
     NativeId(String),
-    /// Match if any configured class/process or title matches (cross-platform multi-rule matcher).
+    /// Strict positive-identity multi-rule matcher.
+    ///
+    /// A candidate window must satisfy at least one positive identity rule:
+    /// - `classes`: strong window class, `process_name`, or `process_path` executable filename
+    ///   match (`titles` only provide an exact-match tie-breaking bonus).
+    /// - `title_guarded_classes`: wrapper/launcher class or process-name match (supports exact
+    ///   names such as `"XIV on Mac"` or trailing `*` prefix wildcards such as `"wine*"`) that
+    ///   is only accepted when the window title **exactly** matches one of `titles` (trimmed,
+    ///   ASCII case-insensitive; never substring `contains`).
+    ///
+    /// Any window matching neither `classes` nor `title_guarded_classes` is unconditionally
+    /// rejected regardless of its title.
     Any {
         classes: Vec<String>,
+        #[serde(default)]
+        title_guarded_classes: Vec<String>,
         titles: Vec<String>,
     },
 }
@@ -128,8 +141,13 @@ impl WindowSelector {
             Self::Class(c) => c.clone(),
             Self::Title(t) => t.clone(),
             Self::NativeId(id) => id.clone(),
-            Self::Any { classes, titles } => classes
+            Self::Any {
+                classes,
+                title_guarded_classes,
+                titles,
+            } => classes
                 .first()
+                .or_else(|| title_guarded_classes.first())
                 .or_else(|| titles.first())
                 .cloned()
                 .unwrap_or_default(),

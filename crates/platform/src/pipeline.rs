@@ -2,6 +2,7 @@
 //! and unified overlay coordinator built on top of [`crate::primitives`].
 
 use std::borrow::Cow;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -112,27 +113,84 @@ fn native_id_matches(a: &str, b: &str) -> bool {
     matches!((parse_hex_id(ta), parse_hex_id(tb)), (Some(x), Some(y)) if x == y)
 }
 
-fn identity_matches_needle(needle: &str, class: &str, process_name: Option<&str>) -> bool {
+fn path_exec_filename(path: &Path) -> Option<&str> {
+    let raw = path.to_str()?.trim().trim_end_matches(['/', '\\']);
+    let name = raw.rsplit(['/', '\\']).next()?.trim();
+    (!name.is_empty()).then_some(name)
+}
+
+fn token_matches_exact_identity(candidate: &str, needle: &str) -> bool {
+    let c = candidate.trim();
     let n = needle.trim();
-    if n.is_empty() {
+    if c.is_empty() || n.is_empty() {
         return false;
     }
-    if class.eq_ignore_ascii_case(n) {
+    if c.eq_ignore_ascii_case(n) {
         return true;
     }
-    let norm_needle = normalize_exec_token(n);
-    if !norm_needle.is_empty() && normalize_exec_token(class) == norm_needle {
+    let c_base = c.rsplit(['/', '\\']).next().unwrap_or(c).trim();
+    let n_base = n.rsplit(['/', '\\']).next().unwrap_or(n).trim();
+    if c_base.eq_ignore_ascii_case(n_base) {
         return true;
     }
-    if let Some(proc_name) = process_name {
-        if proc_name.eq_ignore_ascii_case(n) {
-            return true;
-        }
-        if !norm_needle.is_empty() && normalize_exec_token(proc_name) == norm_needle {
+    // Only strip `.exe` when the configured needle itself did not explicitly specify `.exe`.
+    if !n_base.to_ascii_lowercase().ends_with(".exe") {
+        let norm_needle = normalize_exec_token(n_base);
+        if !norm_needle.is_empty() && normalize_exec_token(c_base) == norm_needle {
             return true;
         }
     }
     false
+}
+
+fn token_matches_guarded_identity(candidate: &str, pattern: &str) -> bool {
+    let c = candidate.trim();
+    let p = pattern.trim();
+    if c.is_empty() || p.is_empty() {
+        return false;
+    }
+    if let Some(prefix) = p.strip_suffix('*') {
+        let prefix = prefix.trim();
+        if prefix.is_empty() {
+            return false;
+        }
+        let prefix_lower = prefix.to_ascii_lowercase();
+        let c_base = c.rsplit(['/', '\\']).next().unwrap_or(c).trim();
+        return c.to_ascii_lowercase().starts_with(&prefix_lower)
+            || c_base.to_ascii_lowercase().starts_with(&prefix_lower);
+    }
+    token_matches_exact_identity(c, p)
+}
+
+fn process_path_matches_needle(process_path: Option<&Path>, needle: &str) -> bool {
+    let Some(filename) = process_path.and_then(path_exec_filename) else {
+        return false;
+    };
+    token_matches_exact_identity(filename, needle)
+}
+
+fn identity_matches_needle(needle: &str, class: &str, process_name: Option<&str>) -> bool {
+    token_matches_exact_identity(class, needle)
+        || process_name.is_some_and(|proc_name| token_matches_exact_identity(proc_name, needle))
+}
+
+fn guarded_identity_matches(
+    pattern: &str,
+    class: &str,
+    process_name: Option<&str>,
+    process_path: Option<&Path>,
+) -> bool {
+    token_matches_guarded_identity(class, pattern)
+        || process_name.is_some_and(|proc_name| token_matches_guarded_identity(proc_name, pattern))
+        || process_path
+            .and_then(path_exec_filename)
+            .is_some_and(|filename| token_matches_guarded_identity(filename, pattern))
+}
+
+fn exact_title_matches(needle: &str, title: &str) -> bool {
+    let n = needle.trim();
+    let t = title.trim();
+    !n.is_empty() && !t.is_empty() && t.eq_ignore_ascii_case(n)
 }
 
 fn title_match_tier(needle: &str, title: &str) -> Option<i32> {
@@ -140,7 +198,7 @@ fn title_match_tier(needle: &str, title: &str) -> Option<i32> {
     if n.is_empty() || title.is_empty() {
         return None;
     }
-    if title.eq_ignore_ascii_case(n) {
+    if title.trim().eq_ignore_ascii_case(n) {
         Some(300)
     } else if title.contains(n) || title.to_ascii_lowercase().contains(&n.to_ascii_lowercase()) {
         Some(100)
@@ -153,11 +211,16 @@ fn title_match_tier(needle: &str, title: &str) -> Option<i32> {
 ///
 /// Priority order:
 /// 1. Exact `NativeId` (`10_000+`)
-/// 2. Process name / window class match (`1_000+`, e.g. `ffxiv_dx11.exe`, `FFXIVGAME`)
-/// 3. Exact title match (`300+`) > Title substring match (`100+`)
+/// 2. Executable filename proof from `process_path` (`2_000+`, e.g. `/proc/<pid>/cmdline` or
+///    Win32 full image path matching `ffxiv_dx11.exe` / `ffxiv.exe`)
+/// 3. Strong window class / `process_name` match (`1_000+`, e.g. `FFXIVGAME`, `ffxiv_dx11.exe`,
+///    `steam_app_39210`, `FINAL FANTASY XIV ONLINE`)
+/// 4. Guarded wrapper/launcher identity (`title_guarded_classes`, e.g. `XIV on Mac`, `wine*`)
+///    **only** when the window title exactly equals one of `titles` (`800+`)
 ///
-/// Browser windows (Chrome/Edge/Firefox/etc.) are filtered out (`None`) for title-only matches
-/// so opening a web guide with the game title does not hijack capture or overlay attachment.
+/// [`WindowSelector::Any`] strictly requires positive identity proof and **never** falls back
+/// to unguarded title-only substring matching, ensuring terminals, file managers, editors,
+/// browsers, and launchers cannot hijack capture or overlay attachment.
 pub fn score_window_candidate(window: &WindowInfo, selector: &WindowSelector) -> Option<i32> {
     let browser = is_browser_window(&window.class, window.process_name.as_deref());
     let has_area = window.width > 0 && window.height > 0;
@@ -179,8 +242,17 @@ pub fn score_window_candidate(window: &WindowInfo, selector: &WindowSelector) ->
             if !window.visible && !has_area {
                 return None;
             }
-            identity_matches_needle(needle, &window.class, window.process_name.as_deref())
-                .then_some(1_000 + vis_bonus + area_bonus)
+            let path_hit = process_path_matches_needle(window.process_path.as_deref(), needle);
+            let class_hit =
+                identity_matches_needle(needle, &window.class, window.process_name.as_deref());
+            if path_hit {
+                let class_bonus = if class_hit { 200 } else { 0 };
+                Some(2_000 + class_bonus + vis_bonus + area_bonus)
+            } else if class_hit {
+                Some(1_000 + vis_bonus + area_bonus)
+            } else {
+                None
+            }
         }
         WindowSelector::Title(needle) => {
             if browser || (!window.visible && !has_area) {
@@ -188,28 +260,60 @@ pub fn score_window_candidate(window: &WindowInfo, selector: &WindowSelector) ->
             }
             title_match_tier(needle, &window.title).map(|base| base + vis_bonus + area_bonus)
         }
-        WindowSelector::Any { classes, titles } => {
+        WindowSelector::Any {
+            classes,
+            title_guarded_classes,
+            titles,
+        } => {
             if !window.visible && !has_area {
                 return None;
             }
+            let path_hit = classes
+                .iter()
+                .any(|c| process_path_matches_needle(window.process_path.as_deref(), c));
             let class_hit = classes
                 .iter()
                 .any(|c| identity_matches_needle(c, &window.class, window.process_name.as_deref()));
-            let title_score = titles
-                .iter()
-                .filter_map(|t| title_match_tier(t, &window.title))
-                .max();
+            let exact_title_hit = titles.iter().any(|t| exact_title_matches(t, &window.title));
 
-            if class_hit {
-                let title_bonus = title_score.map(|s| s / 2).unwrap_or(0);
-                Some(1_000 + title_bonus + vis_bonus + area_bonus)
-            } else if !browser {
-                title_score.map(|base| base + vis_bonus + area_bonus)
-            } else {
-                None
+            if path_hit || class_hit {
+                let base = match (path_hit, class_hit) {
+                    (true, true) => 2_200,
+                    (true, false) => 2_000,
+                    (false, true) => 1_000,
+                    (false, false) => unreachable!(),
+                };
+                let title_bonus = if exact_title_hit { 200 } else { 0 };
+                return Some(base + title_bonus + vis_bonus + area_bonus);
             }
+
+            let guarded_hit = title_guarded_classes.iter().any(|pattern| {
+                guarded_identity_matches(
+                    pattern,
+                    &window.class,
+                    window.process_name.as_deref(),
+                    window.process_path.as_deref(),
+                )
+            });
+            if guarded_hit && exact_title_hit {
+                return Some(800 + vis_bonus + area_bonus);
+            }
+
+            None
         }
     }
+}
+
+/// Re-validate that a queried [`WindowSnapshot`] still satisfies `selector`.
+///
+/// Preserves binding across temporary minimize/unmap transitions (where reported size may be
+/// `0x0`), while immediately failing when the window's identity or title no longer matches.
+pub fn snapshot_matches_selector(snapshot: &WindowSnapshot, selector: &WindowSelector) -> bool {
+    let mut info = snapshot.to_window_info();
+    info.visible = true;
+    info.width = info.width.max(1);
+    info.height = info.height.max(1);
+    score_window_candidate(&info, selector).is_some()
 }
 
 /// Select the highest-priority matching window from `windows`.
@@ -864,6 +968,26 @@ impl<I: WindowInspector> CapturePipeline<I> {
             }
         }
     }
+    fn ensure_bound_window_valid(&mut self) -> Result<WindowInfo, PlatformError> {
+        let bound = self
+            .bound_window
+            .clone()
+            .ok_or_else(|| PlatformError::WindowNotFound("尚未连接目标窗口".to_string()))?;
+
+        let Some(selector) = self.bound_selector.clone() else {
+            return Ok(bound);
+        };
+
+        match self.inspector.query_window(&bound.native_id) {
+            Ok(snap) if snapshot_matches_selector(&snap, &selector) => Ok(bound),
+            Ok(_) | Err(PlatformError::WindowNotFound(_)) => {
+                self.close_active_source();
+                self.bound_window = None;
+                self.connect(&selector)
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
@@ -884,6 +1008,7 @@ impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
             .ok_or_else(|| PlatformError::WindowNotFound(selector.display_label()))?;
 
         self.close_active_source();
+        self.bound_window = None;
         self.open_preferred_source(&matched.native_id)?;
         self.bound_selector = Some(selector.clone());
         self.bound_window = Some(matched.clone());
@@ -891,10 +1016,7 @@ impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
     }
 
     fn capture_frame(&mut self) -> Result<CapturedFrame, PlatformError> {
-        let bound = self
-            .bound_window
-            .clone()
-            .ok_or_else(|| PlatformError::WindowNotFound("尚未连接目标窗口".to_string()))?;
+        let bound = self.ensure_bound_window_valid()?;
         let start = Instant::now();
 
         let (raw, backend_id, display_name) = match self.grab_with_fallback(&bound.native_id) {
@@ -941,7 +1063,14 @@ impl<I: WindowInspector> WindowCapturer for CapturePipeline<I> {
             return Ok(None);
         };
         match self.inspector.query_window(&bound.native_id) {
-            Ok(snap) => Ok(Some(snap.client_rect)),
+            Ok(snap) => {
+                if let Some(selector) = &self.bound_selector
+                    && !snapshot_matches_selector(&snap, selector)
+                {
+                    return Ok(None);
+                }
+                Ok(Some(snap.client_rect))
+            }
             Err(PlatformError::WindowNotFound(_)) => Ok(None),
             Err(err) => Err(err),
         }
@@ -1084,12 +1213,15 @@ impl OverlayCoordinatorCore {
             self.last_rendered_key = None;
         }
 
-        // Fast path: query the bound window directly without re-enumerating all OS windows.
+        // Fast path: query the bound window directly without re-enumerating all OS windows,
+        // and re-validate that it still satisfies `selector` to prevent permanent sticky binding.
         if let Some(ref native_id) = self.bound_native_id {
             match inspector.query_window(native_id) {
-                Ok(snap) => return Ok(Some(snap)),
-                Err(PlatformError::WindowNotFound(_)) => {
+                Ok(snap) if snapshot_matches_selector(&snap, selector) => return Ok(Some(snap)),
+                Ok(_) | Err(PlatformError::WindowNotFound(_)) => {
                     self.bound_native_id = None;
+                    self.last_rendered_key = None;
+                    self.last_discovery_attempt = None;
                 }
                 Err(err) => return Err(err),
             }
@@ -1108,11 +1240,11 @@ impl OverlayCoordinatorCore {
         };
         let native_id = matched.native_id.clone();
         match inspector.query_window(&native_id) {
-            Ok(snap) => {
+            Ok(snap) if snapshot_matches_selector(&snap, selector) => {
                 self.bound_native_id = Some(native_id);
                 Ok(Some(snap))
             }
-            Err(PlatformError::WindowNotFound(_)) => Ok(None),
+            Ok(_) | Err(PlatformError::WindowNotFound(_)) => Ok(None),
             Err(err) => Err(err),
         }
     }

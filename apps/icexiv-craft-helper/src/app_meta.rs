@@ -63,11 +63,63 @@ pub fn app_updater_config(prefer_github: bool) -> UpdaterConfig {
     cfg
 }
 
-/// Cross-platform FFXIV window matcher (Linux Wine/Wayland class, Win32 class, CN/Global titles).
-pub fn ffxiv_window_selector() -> WindowSelector {
+/// Windows native FFXIV positive-identity matcher (`FFXIVGAME` class or `ffxiv_dx11.exe` / `ffxiv.exe`).
+#[cfg(any(target_os = "windows", test))]
+pub fn ffxiv_window_selector_windows() -> WindowSelector {
     WindowSelector::Any {
-        classes: vec!["ffxiv_dx11.exe".to_string(), "FFXIVGAME".to_string()],
+        classes: vec![
+            "FFXIVGAME".to_string(),
+            "ffxiv_dx11.exe".to_string(),
+            "ffxiv.exe".to_string(),
+        ],
+        title_guarded_classes: Vec::new(),
         titles: vec!["最终幻想XIV".to_string(), "FINAL FANTASY XIV".to_string()],
+    }
+}
+
+/// Linux (Hyprland / Wayland / Wine / Proton) FFXIV positive-identity matcher.
+#[cfg(any(target_os = "linux", test))]
+pub fn ffxiv_window_selector_linux() -> WindowSelector {
+    WindowSelector::Any {
+        classes: vec![
+            "ffxiv_dx11.exe".to_string(),
+            "ffxiv.exe".to_string(),
+            "FFXIVGAME".to_string(),
+            "steam_app_39210".to_string(),
+            "steam_app_312060".to_string(),
+        ],
+        title_guarded_classes: vec!["wine*".to_string()],
+        titles: vec!["最终幻想XIV".to_string(), "FINAL FANTASY XIV".to_string()],
+    }
+}
+
+/// macOS (XIV on Mac / official wrapper) FFXIV positive-identity matcher.
+#[cfg(any(target_os = "macos", test))]
+pub fn ffxiv_window_selector_macos() -> WindowSelector {
+    WindowSelector::Any {
+        classes: vec![
+            "FINAL FANTASY XIV ONLINE".to_string(),
+            "ffxiv_dx11.exe".to_string(),
+            "ffxiv.exe".to_string(),
+        ],
+        title_guarded_classes: vec!["XIV on Mac".to_string(), "wine*".to_string()],
+        titles: vec!["最终幻想XIV".to_string(), "FINAL FANTASY XIV".to_string()],
+    }
+}
+
+/// Platform-native strict positive-identity FFXIV window matcher.
+pub fn ffxiv_window_selector() -> WindowSelector {
+    #[cfg(target_os = "windows")]
+    {
+        ffxiv_window_selector_windows()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        ffxiv_window_selector_linux()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ffxiv_window_selector_macos()
     }
 }
 
@@ -81,5 +133,267 @@ pub fn app_platform_host_config() -> PlatformHostConfig {
                 .to_string(),
         ),
         initial_target: Some(ffxiv_window_selector()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use platform::{WindowInfo, score_window_candidate};
+
+    use super::{
+        ffxiv_window_selector_linux, ffxiv_window_selector_macos, ffxiv_window_selector_windows,
+    };
+
+    fn mk_win(
+        class: &str,
+        process_name: Option<&str>,
+        process_path: Option<&str>,
+        title: &str,
+    ) -> WindowInfo {
+        WindowInfo {
+            native_id: "0x100".to_string(),
+            class: class.to_string(),
+            title: title.to_string(),
+            process_name: process_name.map(ToOwned::to_owned),
+            process_path: process_path.map(PathBuf::from),
+            width: 1920,
+            height: 1080,
+            visible: true,
+        }
+    }
+
+    #[test]
+    fn windows_ffxiv_selector_accepts_native_and_rejects_non_game_windows() {
+        let sel = ffxiv_window_selector_windows();
+
+        assert!(
+            score_window_candidate(
+                &mk_win(
+                    "FFXIVGAME",
+                    Some("ffxiv_dx11.exe"),
+                    Some(r"D:\最终幻想XIV\game\ffxiv_dx11.exe"),
+                    "最终幻想XIV"
+                ),
+                &sel
+            )
+            .is_some()
+        );
+        assert!(
+            score_window_candidate(
+                &mk_win("FFXIVGAME", Some("ffxiv.exe"), None, "FINAL FANTASY XIV"),
+                &sel
+            )
+            .is_some()
+        );
+
+        for bad in [
+            mk_win(
+                "CabinetWClass",
+                Some("explorer.exe"),
+                Some(r"C:\Windows\explorer.exe"),
+                "My Games\\FINAL FANTASY XIV - A Realm Reborn",
+            ),
+            mk_win(
+                "CASCADIA_HOSTING_WINDOW_CLASS",
+                Some("WindowsTerminal.exe"),
+                None,
+                "最终幻想XIV",
+            ),
+            mk_win(
+                "Chrome_WidgetWin_1",
+                Some("Code.exe"),
+                None,
+                "FINAL FANTASY XIV - Visual Studio Code",
+            ),
+            mk_win("TWINCONTROL", Some("wegame.exe"), None, "最终幻想XIV"),
+            mk_win(
+                "TXGuiFoundation",
+                Some("QQ.exe"),
+                None,
+                "最终幻想XIV 讨论群",
+            ),
+            mk_win(
+                "wine64-preloader",
+                Some("wine64-preloader"),
+                None,
+                "FINAL FANTASY XIV",
+            ),
+        ] {
+            assert!(
+                score_window_candidate(&bad, &sel).is_none(),
+                "Windows selector must reject non-FFXIV window: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_ffxiv_selector_accepts_whitelist_and_cmdline_proof_and_rejects_terminals() {
+        let sel = ffxiv_window_selector_linux();
+
+        assert!(
+            score_window_candidate(
+                &mk_win(
+                    "ffxiv_dx11.exe",
+                    Some("ffxiv_dx11.exe"),
+                    None,
+                    "FINAL FANTASY XIV"
+                ),
+                &sel
+            )
+            .is_some()
+        );
+        assert!(
+            score_window_candidate(
+                &mk_win("steam_app_39210", Some("steam_app_39210"), None, ""),
+                &sel
+            )
+            .is_some()
+        );
+        assert!(
+            score_window_candidate(
+                &mk_win("steam_app_312060", None, None, "FINAL FANTASY XIV"),
+                &sel
+            )
+            .is_some()
+        );
+        assert!(
+            score_window_candidate(
+                &mk_win(
+                    "wine-generic",
+                    Some("wine-generic"),
+                    Some("/home/user/LinuxGames/ffxiv/game/ffxiv_dx11.exe"),
+                    "",
+                ),
+                &sel
+            )
+            .is_some()
+        );
+        assert!(
+            score_window_candidate(
+                &mk_win(
+                    "wine64-preloader",
+                    Some("wine64-preloader"),
+                    None,
+                    "FINAL FANTASY XIV"
+                ),
+                &sel
+            )
+            .is_some()
+        );
+        assert!(
+            score_window_candidate(&mk_win("wine64-preloader", None, None, "最终幻想XIV"), &sel)
+                .is_some()
+        );
+
+        for bad in [
+            mk_win(
+                "kitty",
+                Some("kitty"),
+                None,
+                "~/LinuxGames/ffxiv/game/sqpack (find: Linux)",
+            ),
+            mk_win(
+                "com.mitchellh.ghostty",
+                Some("ghostty"),
+                None,
+                "My Games/FINAL FANTASY XIV - A Realm Reborn",
+            ),
+            mk_win("Alacritty", Some("alacritty"), None, "FINAL FANTASY XIV"),
+            mk_win(
+                "org.wezfurlong.wezterm",
+                Some("wezterm"),
+                None,
+                "最终幻想XIV",
+            ),
+            mk_win("foot", Some("foot"), None, "FINAL FANTASY XIV"),
+            mk_win(
+                "wine64-preloader",
+                Some("wine64-preloader"),
+                None,
+                "My Games/FINAL FANTASY XIV - A Realm Reborn",
+            ),
+            mk_win(
+                "wine64-preloader",
+                Some("wine64-preloader"),
+                None,
+                "XIVLauncher",
+            ),
+        ] {
+            assert!(
+                score_window_candidate(&bad, &sel).is_none(),
+                "Linux selector must reject non-FFXIV window: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_ffxiv_selector_accepts_game_and_rejects_finder_terminals_and_launcher_settings() {
+        let sel = ffxiv_window_selector_macos();
+
+        assert!(
+            score_window_candidate(
+                &mk_win(
+                    "FINAL FANTASY XIV ONLINE",
+                    Some("FINAL FANTASY XIV ONLINE"),
+                    None,
+                    "FINAL FANTASY XIV",
+                ),
+                &sel
+            )
+            .is_some()
+        );
+        assert!(
+            score_window_candidate(
+                &mk_win("XIV on Mac", Some("XIV on Mac"), None, "FINAL FANTASY XIV"),
+                &sel
+            )
+            .is_some()
+        );
+        assert!(
+            score_window_candidate(
+                &mk_win("XIV on Mac", Some("XIV on Mac"), None, "最终幻想XIV"),
+                &sel
+            )
+            .is_some()
+        );
+        assert!(
+            score_window_candidate(
+                &mk_win(
+                    "wine64-preloader",
+                    Some("wine64-preloader"),
+                    None,
+                    "FINAL FANTASY XIV"
+                ),
+                &sel
+            )
+            .is_some()
+        );
+
+        for bad in [
+            mk_win(
+                "XIV on Mac",
+                Some("XIV on Mac"),
+                None,
+                "XIV on Mac Settings",
+            ),
+            mk_win("XIV on Mac", Some("XIV on Mac"), None, "XIV on Mac"),
+            mk_win("XIV on Mac", Some("XIV on Mac"), None, ""),
+            mk_win(
+                "Finder",
+                Some("Finder"),
+                None,
+                "FINAL FANTASY XIV - A Realm Reborn",
+            ),
+            mk_win("iTerm2", Some("iTerm2"), None, "FINAL FANTASY XIV"),
+            mk_win("Terminal", Some("Terminal"), None, "最终幻想XIV"),
+            mk_win("Code", Some("Code"), None, "FINAL FANTASY XIV"),
+        ] {
+            assert!(
+                score_window_candidate(&bad, &sel).is_none(),
+                "macOS selector must reject non-FFXIV window: {bad:?}"
+            );
+        }
     }
 }

@@ -86,6 +86,22 @@ pub struct WindowSnapshot {
     pub monitor: Option<MonitorSnapshot>,
 }
 
+impl WindowSnapshot {
+    /// Convert this single-window snapshot into a [`WindowInfo`] for selector validation/scoring.
+    pub fn to_window_info(&self) -> WindowInfo {
+        WindowInfo {
+            native_id: self.native_id.clone(),
+            class: self.class_name.clone(),
+            title: self.title.clone(),
+            process_name: self.process_name.clone(),
+            process_path: self.process_path.clone(),
+            width: self.client_rect.width,
+            height: self.client_rect.height,
+            visible: self.client_rect.visible && !self.is_minimized,
+        }
+    }
+}
+
 /// Read-only runtime status reported by an [`OverlaySurface`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OverlaySurfaceStatus {

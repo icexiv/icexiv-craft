@@ -204,6 +204,7 @@ jobs:
           entries="$(tar -tzf "${archives[0]}")"
           printf '%s\n' "$entries" | grep -Fx "icexiv-craft-helper.app/Contents/Info.plist" >/dev/null
           printf '%s\n' "$entries" | grep -Fx "icexiv-craft-helper.app/Contents/MacOS/icexiv-craft-helper" >/dev/null
+          printf '%s\n' "$entries" | grep -Fx "icexiv-craft-helper.app/Contents/Resources/icexiv-craft-helper.icns" >/dev/null
       - uses: actions/upload-artifact@v4
         with:
           name: macos-aarch64
@@ -247,6 +248,7 @@ jobs:
           entries="$(tar -tzf "${archives[0]}")"
           printf '%s\n' "$entries" | grep -Fx "icexiv-craft-helper.app/Contents/Info.plist" >/dev/null
           printf '%s\n' "$entries" | grep -Fx "icexiv-craft-helper.app/Contents/MacOS/icexiv-craft-helper" >/dev/null
+          printf '%s\n' "$entries" | grep -Fx "icexiv-craft-helper.app/Contents/Resources/icexiv-craft-helper.icns" >/dev/null
       - uses: actions/upload-artifact@v4
         with:
           name: macos-x86_64

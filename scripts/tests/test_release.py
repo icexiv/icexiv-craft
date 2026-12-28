@@ -2,6 +2,7 @@ import json
 import os
 import plistlib
 import re
+import struct
 import sys
 import tarfile
 import tempfile
@@ -395,8 +396,56 @@ class ReleaseScriptTests(unittest.TestCase):
                 plist_file = tf.extractfile("icexiv-craft-helper.app/Contents/Info.plist")
                 self.assertIsNotNone(plist_file)
                 plist = plistlib.load(plist_file)
+                icns_file = tf.extractfile(
+                    "icexiv-craft-helper.app/Contents/Resources/icexiv-craft-helper.icns"
+                )
+                self.assertIsNotNone(icns_file)
+                icns_bytes = icns_file.read()
             self.assertEqual(plist["CFBundleVersion"], "19")
             self.assertRegex(plist["CFBundleShortVersionString"], r"^\d+\.\d+\.\d+$")
+            self.assertEqual(plist["CFBundleIconFile"], "icexiv-craft-helper.icns")
+            self.assertEqual(icns_bytes[:4], b"icns")
+            self.assertEqual(struct.unpack(">I", icns_bytes[4:8])[0], len(icns_bytes))
+
+    def test_linux_tarball_includes_desktop_entry_and_icon_and_ico_frames(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "icexiv-craft-helper").write_bytes(b"fake-elf")
+            dist = tmp / "dist"
+            archive = release.package(
+                bin_dir,
+                "linux-x86_64",
+                "dev-build",
+                dist,
+                strip_binary=False,
+            )
+            with tarfile.open(archive, "r:gz") as tf:
+                names = set(tf.getnames())
+                self.assertIn("icexiv-craft-helper", names)
+                self.assertIn("icexiv-craft-helper.desktop", names)
+                self.assertIn("icexiv-craft-helper.png", names)
+                desktop = tf.extractfile("icexiv-craft-helper.desktop").read().decode("utf-8")
+                png = tf.extractfile("icexiv-craft-helper.png").read()
+            self.assertIn("Icon=icexiv-craft-helper", desktop)
+            self.assertIn("StartupWMClass=icexiv-craft-helper", desktop)
+            self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(struct.unpack(">II", png[16:24]), (256, 256))
+
+        ico = (
+            REPO_ROOT / "apps" / "icexiv-craft-helper" / "assets" / "icexiv-craft-helper.ico"
+        ).read_bytes()
+        reserved, kind, count = struct.unpack("<HHH", ico[:6])
+        self.assertEqual((reserved, kind), (0, 1))
+        frames = []
+        for idx in range(count):
+            bw, bh = struct.unpack("<BB", ico[6 + idx * 16 : 8 + idx * 16])
+            frames.append((bw or 256, bh or 256))
+        self.assertEqual(
+            frames,
+            [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+        )
 
     def test_release_client_workflow_dev_build_overwrite_and_macos_latest(self) -> None:
         workflow = (REPO_ROOT / ".github" / "workflows" / "release-client.yml").read_text(
@@ -432,6 +481,10 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertIn("name: ${{ needs.plan.outputs.release_name }}", workflow)
         self.assertIn("body_path:", workflow)
         self.assertIn("manifest/release-body.md", workflow)
+        self.assertEqual(
+            workflow.count("icexiv-craft-helper.app/Contents/Resources/icexiv-craft-helper.icns"),
+            2,
+        )
 
 
 if __name__ == "__main__":

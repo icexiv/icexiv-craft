@@ -41,6 +41,10 @@ DEFAULT_MIN_UPDATER_VERSION = "0.1.0"
 # migrating to icexiv/icexiv-craft where github.run_number restarted at 1.
 LEGACY_BUILD_NUMBER_OFFSET = 10
 REPO_ROOT = Path(__file__).resolve().parents[1]
+APP_ASSETS_DIR = REPO_ROOT / "apps" / "icexiv-craft-helper" / "assets"
+MACOS_ICON_PATH = APP_ASSETS_DIR / "icexiv-craft-helper.icns"
+LINUX_ICON_PATH = APP_ASSETS_DIR / "icexiv-craft-helper.png"
+LINUX_DESKTOP_PATH = APP_ASSETS_DIR / "icexiv-craft-helper.desktop"
 
 
 def effective_build_number(
@@ -125,12 +129,15 @@ def package(
         return archive_path
 
     if platform.startswith("macos"):
+        if not MACOS_ICON_PATH.is_file():
+            raise ValueError(f"missing macOS app icon: {MACOS_ICON_PATH}")
         with tempfile.TemporaryDirectory() as tmp:
             bundle = Path(tmp) / "icexiv-craft-helper.app" / "Contents"
             (bundle / "MacOS").mkdir(parents=True, exist_ok=True)
             (bundle / "Resources").mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, bundle / "MacOS" / "icexiv-craft-helper")
             (bundle / "MacOS" / "icexiv-craft-helper").chmod(0o755)
+            shutil.copy2(MACOS_ICON_PATH, bundle / "Resources" / "icexiv-craft-helper.icns")
             with (bundle / "Info.plist").open("wb") as fp:
                 plistlib.dump(
                     {
@@ -139,6 +146,7 @@ def package(
                         "CFBundleDisplayName": "icexiv-craft-helper",
                         "CFBundleIdentifier": "top.icexiv.craft-helper",
                         "CFBundlePackageType": "APPL",
+                        "CFBundleIconFile": "icexiv-craft-helper.icns",
                         "CFBundleShortVersionString": _macos_short_version(version),
                         "CFBundleVersion": (
                             os.environ.get("BUILD_NUMBER")
@@ -153,8 +161,14 @@ def package(
                 tf.add(bundle.parent, arcname="icexiv-craft-helper.app")
             return archive_path
 
+    if not LINUX_ICON_PATH.is_file():
+        raise ValueError(f"missing Linux app icon: {LINUX_ICON_PATH}")
+    if not LINUX_DESKTOP_PATH.is_file():
+        raise ValueError(f"missing Linux desktop entry: {LINUX_DESKTOP_PATH}")
     with tarfile.open(archive_path, "w:gz") as tf:
         tf.add(source, arcname=source.name)
+        tf.add(LINUX_DESKTOP_PATH, arcname=LINUX_DESKTOP_PATH.name)
+        tf.add(LINUX_ICON_PATH, arcname=LINUX_ICON_PATH.name)
     return archive_path
 
 

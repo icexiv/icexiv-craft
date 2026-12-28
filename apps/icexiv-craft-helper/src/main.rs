@@ -312,6 +312,21 @@ fn run_export_jsonl(
     }
 }
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icexiv-craft-helper.png");
+
+/// Decode the embedded application PNG into an `egui::IconData` for the native window/taskbar icon.
+fn load_app_icon() -> egui::IconData {
+    let decoded = image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png)
+        .expect("embedded icexiv-craft-helper app icon must be a valid PNG")
+        .into_rgba8();
+    let (width, height) = decoded.dimensions();
+    egui::IconData {
+        rgba: decoded.into_raw(),
+        width,
+        height,
+    }
+}
+
 /// Wayland/Hyprland anti-ANR `eframe::NativeOptions`:
 /// - `vsync: false` prevents `eglSwapBuffers` from blocking `xdg_wm_base.ping` on hidden workspaces.
 /// - Explicit `app_id = "icexiv-craft-helper"` and clean window title `"icexiv-craft-helper"`.
@@ -331,6 +346,7 @@ fn build_native_options_for_mode(sim_mode: bool) -> eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("icexiv-craft-helper")
             .with_title(title)
+            .with_icon(load_app_icon())
             .with_inner_size([1180.0, 820.0])
             .with_min_inner_size([960.0, 680.0]),
         ..Default::default()
@@ -695,11 +711,64 @@ mod tests {
     }
 
     #[test]
+    fn app_icon_decodes_clean_rgba_with_alpha_channel() {
+        let icon = load_app_icon();
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(
+            icon.rgba.len(),
+            (icon.width as usize) * (icon.height as usize) * 4
+        );
+
+        let total_pixels = (icon.width as usize) * (icon.height as usize);
+        let mut opaque_or_visible = 0usize;
+        let mut transparent = 0usize;
+        let mut has_color_variance = false;
+        let (pixels, remainder) = icon.rgba.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        for px in pixels {
+            if px[3] > 0 {
+                opaque_or_visible += 1;
+                if px[0] != px[2] {
+                    has_color_variance = true;
+                }
+            } else {
+                transparent += 1;
+            }
+        }
+        assert!(
+            opaque_or_visible > total_pixels / 5,
+            "icon must not be empty or nearly transparent (visible={opaque_or_visible}/{total_pixels})"
+        );
+        assert!(
+            transparent > total_pixels / 10,
+            "icon must preserve transparent background (transparent={transparent}/{total_pixels})"
+        );
+        assert!(
+            has_color_variance,
+            "icon must contain expected colored artwork"
+        );
+        // Corners should remain transparent so no square backdrop bleeds through.
+        let corner_alpha = |x: usize, y: usize| icon.rgba[(y * icon.width as usize + x) * 4 + 3];
+        assert_eq!(corner_alpha(0, 0), 0);
+        assert_eq!(corner_alpha(255, 0), 0);
+        assert_eq!(corner_alpha(0, 255), 0);
+        assert_eq!(corner_alpha(255, 255), 0);
+    }
+
+    #[test]
     fn native_options_prevent_wayland_anr() {
         let opts = build_native_options();
         assert!(!opts.vsync, "Wayland anti-ANR requires vsync = false");
         assert_eq!(opts.viewport.app_id.as_deref(), Some("icexiv-craft-helper"));
         assert_eq!(opts.viewport.title.as_deref(), Some("icexiv-craft-helper"));
+        let icon = opts
+            .viewport
+            .icon
+            .as_ref()
+            .expect("viewport must attach embedded app icon");
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
     }
 
     #[test]

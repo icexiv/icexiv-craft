@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=icexiv-craft-helper
+Name[zh_CN]=icexiv-craft-helper 生产制作助手
+Comment=FFXIV read-only offline AI crafting assistant
+Comment[zh_CN]=纯外置、零注入的 FF14 离线 AI 生产制作助手
+Exec=icexiv-craft-helper
+Icon=icexiv-craft-helper
+Terminal=false
+Categories=Game;Utility;
+StartupNotify=true
+StartupWMClass=icexiv-craft-helper

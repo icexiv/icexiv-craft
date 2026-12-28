@@ -83,6 +83,8 @@
                 || builtins.elem (baseNameOf path) [
                   "icexiv-craft-helper.png"
                   "icexiv-craft-helper.ico"
+                  "icexiv-craft-helper.svg"
+                  "icexiv-craft-helper.desktop"
                   "resources.rc"
                 ];
             };
@@ -112,6 +114,12 @@
               postInstall = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                 wrapProgram "$out/bin/icexiv-craft-helper" \
                   --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath runtimeLibs}:/run/opengl-driver/lib"
+                install -Dm644 ${./apps/icexiv-craft-helper/assets/icexiv-craft-helper.desktop} \
+                  "$out/share/applications/icexiv-craft-helper.desktop"
+                install -Dm644 ${./apps/icexiv-craft-helper/assets/icexiv-craft-helper.png} \
+                  "$out/share/icons/hicolor/256x256/apps/icexiv-craft-helper.png"
+                install -Dm644 ${./apps/icexiv-craft-helper/assets/icexiv-craft-helper.svg} \
+                  "$out/share/icons/hicolor/scalable/apps/icexiv-craft-helper.svg"
               '';
               meta = {
                 description = "Cross-platform FFXIV read-only crafting assistant (egui shell)";
@@ -154,8 +162,7 @@
             meta = icexivCraftRl.meta;
           };
           devShells.default = craneLib.devShell {
-            buildInputs =
-              runtimeLibs ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk ];
+            buildInputs = runtimeLibs ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk ];
 
             packages =
               (with pkgs; [

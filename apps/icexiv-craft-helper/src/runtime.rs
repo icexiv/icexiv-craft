@@ -23,8 +23,8 @@ use craft_session::{
     identify_recipe_from_pq_with_layout, is_true_opening_state, reset_observed_cp_debounce,
 };
 use craft_sim::{
-    CraftSessionOutcome, CrafterProfile, DoHJob, ExpertAction, ExpertRecipeSpec, ExpertState,
-    damaged_waterway_component_preset, terminal_winrate,
+    CraftCondition, CraftSessionOutcome, CrafterProfile, DoHJob, ExpertAction, ExpertRecipeSpec,
+    ExpertState, damaged_waterway_component_preset, terminal_winrate,
 };
 use ffprofile::{
     AddonGeometryProjector, DutyActionLayoutMode, FfxivProfileSnapshot, GeometryCalibration,
@@ -395,6 +395,32 @@ impl ProfileLookupKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SettledStateDivergenceSig {
+    cp: Option<u16>,
+    progress: Option<u32>,
+    quality: Option<u32>,
+    durability: Option<u16>,
+    inner_quiet: Option<u8>,
+    buff_sig: u64,
+}
+
+impl SettledStateDivergenceSig {
+    fn matches(&self, other: &Self) -> bool {
+        let cp_ok = match (self.cp, other.cp) {
+            (Some(a), Some(b)) => a.abs_diff(b) <= 2,
+            (None, None) => true,
+            _ => false,
+        };
+        cp_ok
+            && self.progress == other.progress
+            && self.quality == other.quality
+            && self.durability == other.durability
+            && self.inner_quiet == other.inner_quiet
+            && self.buff_sig == other.buff_sig
+    }
+}
+
 /// Headlessly unit-testable capture-observation -> tracker -> casting-gate -> RL-PUCT solver
 /// -> single-source-of-truth `CraftSessionMachine` pipeline.
 pub struct LiveCopilotPipeline {
@@ -417,6 +443,12 @@ pub struct LiveCopilotPipeline {
     turn_gate: TurnGatePhase,
     last_drive_mode: TrackingDriveMode,
     step_advance_streak: Option<(u16, u8)>,
+    settled_cond_divergence_streak: Option<(CraftCondition, u8)>,
+    settled_state_divergence_streak: Option<(SettledStateDivergenceSig, u8)>,
+    consecutive_missed_gcd_syncs: u8,
+    casting_gate_timeout_count: u8,
+    gcd_demoted_for_session: bool,
+    need_gcd_force_demote: bool,
     new_craft_open_streak: u8,
     gate_suppressed_until_clear: bool,
     need_gcd_baseline_reset: bool,
@@ -444,6 +476,12 @@ impl LiveCopilotPipeline {
             turn_gate: TurnGatePhase::Unlocked,
             last_drive_mode: TrackingDriveMode::StepOnly,
             step_advance_streak: None,
+            settled_cond_divergence_streak: None,
+            settled_state_divergence_streak: None,
+            consecutive_missed_gcd_syncs: 0,
+            casting_gate_timeout_count: 0,
+            gcd_demoted_for_session: false,
+            need_gcd_force_demote: false,
             new_craft_open_streak: 0,
             gate_suppressed_until_clear: false,
             need_gcd_baseline_reset: false,
@@ -556,15 +594,34 @@ impl LiveCopilotPipeline {
         std::mem::take(&mut self.need_gcd_baseline_reset)
     }
 
+    pub fn take_need_gcd_force_demote(&mut self) -> bool {
+        std::mem::take(&mut self.need_gcd_force_demote)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_gcd_demoted_for_session(&self) -> bool {
+        self.gcd_demoted_for_session
+    }
+
     fn reset_solver_search_cache(&self) {
         if let Some(entry) = &self.cached_solver {
             entry.solver.reset_search_cache();
         }
     }
 
+    fn reset_gcd_watchdog(&mut self) {
+        self.consecutive_missed_gcd_syncs = 0;
+        self.casting_gate_timeout_count = 0;
+        self.gcd_demoted_for_session = false;
+        self.need_gcd_force_demote = false;
+    }
+
     fn clear_casting_gate(&mut self, request_gcd_reset: bool) {
         self.turn_gate = TurnGatePhase::Unlocked;
         self.step_advance_streak = None;
+        self.settled_cond_divergence_streak = None;
+        self.settled_state_divergence_streak = None;
+        self.reset_gcd_watchdog();
         self.new_craft_open_streak = 0;
         self.gate_suppressed_until_clear = false;
         self.duty_steady_hand_pending = None;
@@ -1045,12 +1102,13 @@ impl LiveCopilotPipeline {
             });
         }
 
-        // 3. Explicit dual drive mode (GcdDriven when hotbar baseline_ready == true; StepOnly otherwise).
-        let drive_mode = if hotbar_gcd.is_some_and(|g| g.baseline_ready) {
-            TrackingDriveMode::GcdDriven
-        } else {
-            TrackingDriveMode::StepOnly
-        };
+        // 3. Explicit dual drive mode (GcdDriven when hotbar baseline_ready == true and not demoted; StepOnly otherwise).
+        let mut drive_mode =
+            if !self.gcd_demoted_for_session && hotbar_gcd.is_some_and(|g| g.baseline_ready) {
+                TrackingDriveMode::GcdDriven
+            } else {
+                TrackingDriveMode::StepOnly
+            };
         if drive_mode != self.last_drive_mode {
             tracing::info!(
                 prev_mode = ?self.last_drive_mode,
@@ -1106,6 +1164,8 @@ impl LiveCopilotPipeline {
                 should_ingest_tracker = true;
                 call_session_machine = true;
                 self.step_advance_streak = None;
+                self.settled_cond_divergence_streak = None;
+                self.settled_state_divergence_streak = None;
                 self.new_craft_open_streak = 0;
                 self.turn_gate = TurnGatePhase::Settled;
             }
@@ -1115,13 +1175,27 @@ impl LiveCopilotPipeline {
                 if raw_signal_a {
                     let elapsed_ms = ts_ms.saturating_sub(since_ms);
                     if elapsed_ms >= CASTING_GATE_TIMEOUT_MS {
+                        self.casting_gate_timeout_count =
+                            self.casting_gate_timeout_count.saturating_add(1);
                         tracing::warn!(
                             elapsed_ms,
+                            timeouts = self.casting_gate_timeout_count,
                             "GCD casting gate hit safety timeout; resetting baseline and returning to Settled"
                         );
                         self.gate_suppressed_until_clear = true;
                         self.need_gcd_baseline_reset = true;
                         self.turn_gate = TurnGatePhase::Settled;
+                        if self.casting_gate_timeout_count >= 2 && !self.gcd_demoted_for_session {
+                            self.gcd_demoted_for_session = true;
+                            self.need_gcd_force_demote = true;
+                            drive_mode = TrackingDriveMode::StepOnly;
+                            self.last_drive_mode = TrackingDriveMode::StepOnly;
+                            tracing::warn!(
+                                timeouts = self.casting_gate_timeout_count,
+                                step = prev_state.step,
+                                "GcdDriven health watchdog: demoting craft session to StepOnly after repeated casting gate timeouts"
+                            );
+                        }
                     } else {
                         let detail = hotbar_gcd
                             .map(|g| format!("GCD 变暗 {}/{}", g.dimmed_slots, g.eligible_slots))
@@ -1184,6 +1258,7 @@ impl LiveCopilotPipeline {
                     && (is_terminal_obs || has_same_step_panel_change(&prev_state, &raw_obs));
 
                 if step_advanced || same_step_changed {
+                    self.consecutive_missed_gcd_syncs = 0;
                     if raw_step_eff == prev_state.step && !is_terminal_obs {
                         // Lock progress/quality/durability on same-step 0-step actions.
                         lock_same_step_pqd(&mut ingest_obs_for_tracker, &prev_state);
@@ -1203,6 +1278,8 @@ impl LiveCopilotPipeline {
                 }
 
                 self.step_advance_streak = None;
+                self.settled_cond_divergence_streak = None;
+                self.settled_state_divergence_streak = None;
                 self.turn_gate = if raw_signal_a && !self.gate_suppressed_until_clear {
                     self.recent_casting_ts_ms = Some(ts_ms);
                     TurnGatePhase::Casting { since_ms: ts_ms }
@@ -1217,6 +1294,8 @@ impl LiveCopilotPipeline {
                     && !is_terminal_obs
                 {
                     self.step_advance_streak = None;
+                    self.settled_cond_divergence_streak = None;
+                    self.settled_state_divergence_streak = None;
                     self.duty_steady_hand_pending = None;
                     self.recent_casting_ts_ms = Some(ts_ms);
                     self.turn_gate = TurnGatePhase::Casting { since_ms: ts_ms };
@@ -1253,6 +1332,8 @@ impl LiveCopilotPipeline {
                     if !is_terminal_obs {
                         // False 1st terminal glitch reverted -> remain Settled without advancing
                         self.step_advance_streak = None;
+                        self.settled_cond_divergence_streak = None;
+                        self.settled_state_divergence_streak = None;
                     }
                 } else if raw_is_opening
                     && (prev_state.step > 1 || prev_state.progress > 0)
@@ -1268,13 +1349,15 @@ impl LiveCopilotPipeline {
                     if self.new_craft_open_streak >= need_frames {
                         self.new_craft_open_streak = 0;
                         self.step_advance_streak = None;
+                        self.settled_cond_divergence_streak = None;
+                        self.settled_state_divergence_streak = None;
+                        self.reset_gcd_watchdog();
                         should_ingest_tracker = true;
                         call_session_machine = true;
                     }
                 } else {
                     self.new_craft_open_streak = 0;
-                    if raw_step_eff > prev_state.step {
-                        // Subcase C: craft_step increased without GCD -> require 2 consecutive stable frames!
+                    let can_advance_step = raw_step_eff > prev_state.step && {
                         let stat_changed = raw_obs
                             .progress
                             .is_some_and(|p| p.current != prev_state.progress)
@@ -1287,41 +1370,119 @@ impl LiveCopilotPipeline {
                             || raw_obs
                                 .cp
                                 .is_some_and(|c| c.current != u32::from(prev_state.cp));
-                        let allow_step =
-                            raw_step_eff <= prev_state.step.saturating_add(2) || stat_changed;
-                        if allow_step {
-                            let streak = match self.step_advance_streak {
-                                Some((prev_s, n)) if prev_s == raw_step_eff => n.saturating_add(1),
-                                _ => 1,
-                            };
-                            self.step_advance_streak = Some((raw_step_eff, streak));
-                            if streak >= 2 {
-                                self.step_advance_streak = None;
-                                if drive_mode == TrackingDriveMode::GcdDriven {
-                                    missed_gcd_sync = true;
-                                    tracing::info!(
-                                        mode = "gcd_driven",
-                                        event = "MissedGcdSync",
+                        raw_step_eff <= prev_state.step.saturating_add(2) || stat_changed
+                    };
+
+                    if can_advance_step {
+                        // Subcase C: craft_step increased without GCD -> require 2 consecutive stable frames!
+                        self.settled_cond_divergence_streak = None;
+                        self.settled_state_divergence_streak = None;
+                        let streak = match self.step_advance_streak {
+                            Some((prev_s, n)) if prev_s == raw_step_eff => n.saturating_add(1),
+                            _ => 1,
+                        };
+                        self.step_advance_streak = Some((raw_step_eff, streak));
+                        if streak >= 2 {
+                            self.step_advance_streak = None;
+                            if drive_mode == TrackingDriveMode::GcdDriven {
+                                missed_gcd_sync = true;
+                                self.consecutive_missed_gcd_syncs =
+                                    self.consecutive_missed_gcd_syncs.saturating_add(1);
+                                tracing::info!(
+                                    mode = "gcd_driven",
+                                    event = "MissedGcdSync",
+                                    consecutive_misses = self.consecutive_missed_gcd_syncs,
+                                    from_step = prev_state.step,
+                                    to_step = raw_step_eff,
+                                    step_diff = raw_step_eff.saturating_sub(prev_state.step),
+                                    "MissedGcdSync: advancing after 2-frame stable craft_step increment"
+                                );
+                                if self.consecutive_missed_gcd_syncs >= 2
+                                    && !self.gcd_demoted_for_session
+                                {
+                                    self.gcd_demoted_for_session = true;
+                                    self.need_gcd_force_demote = true;
+                                    drive_mode = TrackingDriveMode::StepOnly;
+                                    self.last_drive_mode = TrackingDriveMode::StepOnly;
+                                    tracing::warn!(
+                                        consecutive_misses = self.consecutive_missed_gcd_syncs,
                                         from_step = prev_state.step,
                                         to_step = raw_step_eff,
-                                        step_diff = raw_step_eff.saturating_sub(prev_state.step),
-                                        "MissedGcdSync: advancing after 2-frame stable craft_step increment"
+                                        "GcdDriven health watchdog: demoting craft session to StepOnly after consecutive MissedGcdSync transitions"
                                     );
                                 }
-                                should_ingest_tracker = true;
-                                is_transition = true;
-                                call_session_machine = true;
                             }
-                        } else {
-                            self.step_advance_streak = None;
+                            should_ingest_tracker = true;
+                            is_transition = true;
+                            call_session_machine = true;
                         }
                     } else {
-                        // Subcase D: Idle on same craft_step -> FROZEN (0 tracker mutation, 0 DB writes!).
+                        // Subcase D: raw_step_eff <= prev_state.step (or raw_obs.step is None/clamped).
+                        // Stay strictly frozen on 1-frame idle jitter (0 tracker mutation, 0 DB writes, 0 re-solves),
+                        // but break split-brain after 2 consecutive confirming frames of live divergence!
                         self.step_advance_streak = None;
-                        duty_changed =
-                            self.update_duty_charges_debounced(duty_steady_hand, raw_signal_a);
-                        if self.session_machine.phase() == SessionPhase::Suspended {
+
+                        let diverged_cond = obs.condition.filter(|&c| c != prev_state.condition);
+                        let cond_confirmed = if let Some(c) = diverged_cond {
+                            let streak = match self.settled_cond_divergence_streak {
+                                Some((prev_c, n)) if prev_c == c => n.saturating_add(1),
+                                _ => 1,
+                            };
+                            self.settled_cond_divergence_streak = Some((c, streak));
+                            streak >= 2
+                        } else {
+                            self.settled_cond_divergence_streak = None;
+                            false
+                        };
+
+                        let state_div =
+                            detect_settled_state_divergence(&prev_state, &obs, &raw_obs);
+                        let (state_confirmed, pqd_confirmed) =
+                            if let Some((sig, pqd_moved)) = state_div {
+                                let streak = match self.settled_state_divergence_streak {
+                                    Some((prev_sig, n)) if prev_sig.matches(&sig) => {
+                                        n.saturating_add(1)
+                                    }
+                                    _ => 1,
+                                };
+                                self.settled_state_divergence_streak = Some((sig, streak));
+                                (streak >= 2, streak >= 2 && pqd_moved)
+                            } else {
+                                self.settled_state_divergence_streak = None;
+                                (false, false)
+                            };
+
+                        if cond_confirmed || state_confirmed {
+                            self.settled_cond_divergence_streak = None;
+                            self.settled_state_divergence_streak = None;
+                            // Clamp step to prev_state.step so dropped/split raw step OCR cannot corrupt step.
+                            ingest_obs_for_tracker.step = Some(prev_state.step);
+                            if let Some(c) = ingest_obs_for_tracker.cp
+                                && ((prev_state.cp >= 200 && (c.current as u16) < 80)
+                                    || c.current > 1_200)
+                            {
+                                ingest_obs_for_tracker.cp = None;
+                            }
+                            if !pqd_confirmed {
+                                lock_same_step_pqd(&mut ingest_obs_for_tracker, &prev_state);
+                            }
+                            tracing::info!(
+                                step = prev_state.step,
+                                prev_cond = ?prev_state.condition,
+                                next_cond = ?obs.condition,
+                                cond_confirmed,
+                                state_confirmed,
+                                pqd_confirmed,
+                                "Settled divergence confirmed for 2 frames; forcing tracker sync and re-solve"
+                            );
+                            should_ingest_tracker = true;
                             call_session_machine = true;
+                        } else {
+                            duty_changed =
+                                self.update_duty_charges_debounced(duty_steady_hand, raw_signal_a);
+                            if self.session_machine.phase() == SessionPhase::Suspended {
+                                call_session_machine = true;
+                            }
                         }
                     }
                 }
@@ -1368,6 +1529,12 @@ impl LiveCopilotPipeline {
         } else {
             if self.tracker.state().step < prev_state.step {
                 self.reset_solver_search_cache();
+            }
+            // Hard invariant: never keep emitting a stale cached_solve computed for condition A
+            // once tracked condition has synced to condition B.
+            if self.tracker.state().condition != prev_state.condition {
+                self.cached_solve = None;
+                self.cached_solve_step = None;
             }
             if is_transition {
                 self.recent_casting_ts_ms = None;
@@ -1711,6 +1878,125 @@ impl LiveCopilotPipeline {
             self.duty_steady_hand_pending = None;
         }
         false
+    }
+}
+
+fn detect_settled_state_divergence(
+    prev: &ExpertState,
+    obs: &SynthesisObservation,
+    raw_obs: &SynthesisObservation,
+) -> Option<(SettledStateDivergenceSig, bool)> {
+    // (b) Same-step panel change: CP delta >= 6 (filtering drop-digit OCR glitches) or buff change.
+    let cp = raw_obs.cp.and_then(|c| {
+        let cur = c.current.min(u32::from(u16::MAX)) as u16;
+        let plausible = !(prev.cp >= 200 && cur < 80) && cur <= 1_200;
+        (plausible && cur.abs_diff(prev.cp) >= 6).then_some(cur)
+    });
+
+    // (c) P/Q/D strictly moved (progress > prev, quality > prev, or plausible durability < prev).
+    let progress = obs
+        .progress
+        .map(|p| p.current)
+        .filter(|&p| p > prev.progress);
+    let quality = obs.quality.map(|q| q.current).filter(|&q| q > prev.quality);
+    let durability = raw_obs
+        .durability
+        .map(|d| d.current.min(u32::from(u16::MAX)) as u16)
+        .filter(|&d| d < prev.durability && prev.durability.saturating_sub(d) <= 20);
+    let pqd_moved = progress.is_some() || quality.is_some() || durability.is_some();
+
+    // (d) High-confidence observed_buffs.inner_quiet differs from prev_state.buffs.inner_quiet.
+    let inner_quiet = obs
+        .observed_buffs
+        .as_ref()
+        .filter(|b| b.is_high_confidence())
+        .map(|b| b.inner_quiet.min(10))
+        .filter(|&iq| iq != prev.buffs.inner_quiet);
+
+    let buff_sig = obs.observed_buffs.as_ref().map_or(0u64, |b| {
+        if b.is_high_confidence() {
+            let changed = b.heart_and_soul_active != prev.buffs.heart_and_soul_active
+                || b.innovation != prev.buffs.innovation
+                || b.final_appraisal != prev.buffs.final_appraisal
+                || (b.material_miracle > 0) != (prev.material_miracle_left > 0)
+                || b.waste_not != prev.buffs.waste_not
+                || b.veneration != prev.buffs.veneration
+                || b.manipulation != prev.buffs.manipulation
+                || b.great_strides != prev.buffs.great_strides
+                || b.muscle_memory != prev.buffs.muscle_memory
+                || b.trained_perfection_active != prev.buffs.trained_perfection_active
+                || b.expedience != prev.buffs.expedience
+                || b.cosmic_steady_hand.min(5) != prev.steady_hand_left;
+            if !changed {
+                0
+            } else {
+                let mut sig = 1u64;
+                sig |= u64::from(b.heart_and_soul_active) << 1;
+                sig |= u64::from(b.trained_perfection_active) << 2;
+                sig |= u64::from(b.expedience) << 3;
+                sig |= u64::from(b.material_miracle > 0) << 4;
+                sig |= u64::from(b.innovation & 0xF) << 8;
+                sig |= u64::from(b.veneration & 0xF) << 12;
+                sig |= u64::from(b.waste_not & 0xF) << 16;
+                sig |= u64::from(b.manipulation & 0xF) << 20;
+                sig |= u64::from(b.great_strides & 0xF) << 24;
+                sig |= u64::from(b.muscle_memory & 0xF) << 28;
+                sig |= u64::from(b.final_appraisal & 0xF) << 32;
+                sig |= u64::from(b.cosmic_steady_hand.min(5) & 0xF) << 36;
+                sig
+            }
+        } else {
+            let slot_inno = b
+                .slots
+                .iter()
+                .find(|s| s.kind == CraftingBuffKind::Innovation && s.name_score >= 0.55)
+                .and_then(|s| s.value)
+                .unwrap_or(0);
+            let slot_hs = b
+                .slots
+                .iter()
+                .any(|s| s.kind == CraftingBuffKind::HeartAndSoul && s.name_score >= 0.55);
+            let slot_fa = b
+                .slots
+                .iter()
+                .find(|s| s.kind == CraftingBuffKind::FinalAppraisal && s.name_score >= 0.55)
+                .and_then(|s| s.value)
+                .unwrap_or(0);
+            let slot_mm = b
+                .slots
+                .iter()
+                .any(|s| s.kind == CraftingBuffKind::MaterialMiracle && s.name_score >= 0.55);
+            let changed = slot_inno > prev.buffs.innovation
+                || (slot_hs && !prev.buffs.heart_and_soul_active)
+                || slot_fa > prev.buffs.final_appraisal
+                || (slot_mm && prev.material_miracle_left == 0);
+            if !changed {
+                0
+            } else {
+                let mut sig = 1u64 << 63;
+                sig |= u64::from(slot_hs) << 1;
+                sig |= u64::from(slot_mm) << 4;
+                sig |= u64::from(slot_inno & 0xF) << 8;
+                sig |= u64::from(slot_fa & 0xF) << 32;
+                sig
+            }
+        }
+    });
+
+    if cp.is_some() || pqd_moved || inner_quiet.is_some() || buff_sig != 0 {
+        Some((
+            SettledStateDivergenceSig {
+                cp,
+                progress,
+                quality,
+                durability,
+                inner_quiet,
+                buff_sig,
+            },
+            pqd_moved,
+        ))
+    } else {
+        None
     }
 }
 
@@ -2133,7 +2419,7 @@ fn run_worker_loop(
     let mut pipeline = LiveCopilotPipeline::new(init_spec, init_cfg.reset_seq);
     pipeline.set_stop_flag(Some(Arc::clone(&stop)));
     let mut gcd_detector: Option<HotbarGcdDetector> = None;
-    let mut gcd_detector_key: Option<(DoHJob, (u32, u32), GeometryCalibration)> = None;
+    let mut gcd_detector_key: Option<(DoHJob, (u32, u32), GeometryCalibration, u32)> = None;
 
     let mut connected_info: Option<(String, String, Option<PathBuf>)> = None;
     let mut last_not_found_reported = false;
@@ -2486,7 +2772,12 @@ fn run_worker_loop(
             char_stats_debouncer.reset_pending();
         }
 
-        let gcd_key = (cfg.job, frame_size, cfg.calibration);
+        let gcd_key = (
+            cfg.job,
+            frame_size,
+            cfg.calibration,
+            buffer_to_game_scale.to_bits(),
+        );
         if dat_reloaded || gcd_detector_key != Some(gcd_key) {
             let table = SkillDispatchTable::build_with_scale(
                 cfg.job,
@@ -2601,6 +2892,12 @@ fn run_worker_loop(
                         );
                         payload.duty_action_layout_mode = mode;
                     }
+                }
+                if pipeline.take_need_gcd_force_demote()
+                    && let Some(det) = gcd_detector.as_mut()
+                {
+                    // TODO(Item 841): Call `det.force_demote()` once Worker A adds `HotbarGcdDetector::force_demote()`.
+                    det.reset_baselines();
                 }
                 if pipeline.take_need_gcd_baseline_reset()
                     && let Some(det) = gcd_detector.as_mut()

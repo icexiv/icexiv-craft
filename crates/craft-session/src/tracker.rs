@@ -574,6 +574,8 @@ impl ExpertStateTracker {
         let same_recipe = obs_sig.is_none() || obs_sig == self.last_recipe_sig;
 
         // 物理不变量 3：工次单调性与跳变上限护栏
+        // TODO(Item 841): When Worker A exposes `step_alternatives` on `SynthesisObservation`,
+        // check `self.state.step + 1` in `step_alternatives` as a step-continuity tie-breaker before clamping.
         if at_zero_pq_full_dur && confirmed_empty_buffs && (!is_active_craft || new_craft_confirmed)
         {
             out.step = Some(1);
@@ -617,13 +619,13 @@ impl ExpertStateTracker {
             && new_craft_confirmed
             && (self.state.step > 1 || self.state.progress > 0 || self.state.quality > 0);
 
-        // 物理不变量 2：耐久降幅护栏（同工次禁降，单步最大降幅 <= 20，跨步 <= 20 * step_diff）
+        // 物理不变量 2：耐久降幅护栏（未确认同工次禁降；2 帧确认同工次分歧放行 <= 20，单步最大降幅 <= 20，跨步 <= 20 * step_diff）
         if self.last_window_open && same_recipe && !restarted && eff_step >= self.state.step {
             let step_diff = eff_step.saturating_sub(self.state.step);
             if let Some(ref mut d) = out.durability {
                 let prev_dur = u32::from(self.state.durability);
                 let max_drop = if step_diff == 0 {
-                    0
+                    if step_jump_confirmed { 20 } else { 0 }
                 } else {
                     u32::from(step_diff.saturating_mul(20))
                 };
@@ -686,7 +688,12 @@ impl ExpertStateTracker {
             if obs_quality == Some(0) && ob.inner_quiet > 0 {
                 ob.inner_quiet = 0;
                 ob.slots.retain(|s| s.kind != CraftingBuffKind::InnerQuiet);
-            } else if ob.inner_quiet == 7 && self.last_window_open && same_recipe && !restarted {
+            } else if ob.inner_quiet == 7
+                && self.last_window_open
+                && same_recipe
+                && !restarted
+                && !(step_jump_confirmed && ob.is_high_confidence())
+            {
                 let iq_conf = ob
                     .slots
                     .iter()
@@ -1931,13 +1938,27 @@ impl ExpertStateTracker {
             }
         }
 
+        let cp_unchanged = obs
+            .cp
+            .is_none_or(|c| (i64::from(c.current) - i64::from(self.state.cp)).abs() <= 2);
+        let pqd_unchanged = obs
+            .progress
+            .is_none_or(|p| p.current == self.state.progress)
+            && obs.quality.is_none_or(|q| q.current == self.state.quality)
+            && obs
+                .durability
+                .is_none_or(|d| d.current == u32::from(self.state.durability));
+
         if !activated_material_miracle
             && self.state.material_miracle_left == 0
+            && cp_unchanged
+            && pqd_unchanged
             && let Some(cond) = obs.condition
             && cond != self.state.condition
             && self.state.buffs.careful_observation_charges > 0
         {
-            // 同一工次内球色发生变化 → 推断使用了「慎重观察 / 设计变动」
+            // 同一工次内仅球色发生变化（CP 与 P/Q/D 均不变）→ 推断使用了「慎重观察 / 设计变动」
+            // 若 CP 发生变化（如「秘诀」+20 CP 而工次 OCR 卡住未递增），严禁误扣设计变动充能或污染历史！
             self.state.buffs.careful_observation_charges = self
                 .state
                 .buffs
@@ -1984,9 +2005,6 @@ impl ExpertStateTracker {
                 .iter()
                 .any(|s| s.kind == CraftingBuffKind::HeartAndSoul && s.name_score >= 0.55)
         };
-        let cp_unchanged = obs
-            .cp
-            .is_none_or(|c| (i64::from(c.current) - i64::from(self.state.cp)).abs() <= 2);
 
         // 同工次内改革从 0 跃迁为正数且无常规改革 CP 扣减 → 精确扣除「快速改革」一次性次数
         if let Some(inno) = obs_innovation

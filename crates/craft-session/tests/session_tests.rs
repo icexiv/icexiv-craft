@@ -1215,3 +1215,120 @@ fn tracker_set_spec_is_strict_noop_when_unchanged() {
     assert_eq!(tracker.spec().max_cp, 600);
     assert!(tracker.efficiency_alert().is_none());
 }
+
+#[test]
+fn tracker_same_step_tricks_divergence_syncs_condition_cp_and_iq_without_corrupting_history() {
+    let mut prof = owner_wvr_profile();
+    prof.cp = 668;
+    prof.set_specialist(true);
+    let spec = damaged_waterway_component_preset(&prof);
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+
+    // Join mid-craft at Step #54 Good with drifted InnerQuiet = 4
+    let obs_step54_good = SynthesisObservation {
+        window_open: true,
+        step: Some(54),
+        durability: Some(ValuePair::new(15, 60)),
+        progress: Some(ValuePair::new(2740, spec.max_progress)),
+        quality: Some(ValuePair::new(4975, spec.max_quality)),
+        cp: Some(ValuePair::new(466, 668)),
+        condition: Some(CraftCondition::Good),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            inner_quiet: 4,
+            confidence: 0.94,
+            ..Default::default()
+        }),
+        confidence: 0.96,
+    };
+    assert!(tracker.ingest_confirmed_observation(&obs_step54_good));
+    assert_eq!(tracker.state().step, 54);
+    assert_eq!(tracker.state().condition, CraftCondition::Good);
+    assert_eq!(tracker.state().cp, 466);
+    assert_eq!(tracker.state().buffs.inner_quiet, 4);
+    assert_eq!(tracker.state().buffs.careful_observation_charges, 3);
+    assert!(tracker.history().is_empty());
+
+    // Player casts TricksOfTheTrade (+20 CP, Good -> Sturdy, P/Q/D unchanged) while raw_step stays clamped at 54,
+    // and high-confidence observed_buffs shows true InnerQuiet = 8.
+    let obs_tricks_clamped = SynthesisObservation {
+        window_open: true,
+        step: Some(54),
+        durability: Some(ValuePair::new(15, 60)),
+        progress: Some(ValuePair::new(2740, spec.max_progress)),
+        quality: Some(ValuePair::new(4975, spec.max_quality)),
+        cp: Some(ValuePair::new(486, 668)),
+        condition: Some(CraftCondition::Sturdy),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            inner_quiet: 8,
+            confidence: 0.95,
+            ..Default::default()
+        }),
+        confidence: 0.96,
+    };
+    assert!(tracker.ingest_confirmed_observation(&obs_tricks_clamped));
+    assert_eq!(tracker.state().condition, CraftCondition::Sturdy);
+    assert_eq!(tracker.state().cp, 486);
+    assert_eq!(
+        tracker.state().buffs.inner_quiet,
+        8,
+        "high-confidence observed_buffs must self-heal drifted InnerQuiet 4 -> 8"
+    );
+    assert_eq!(
+        tracker.state().buffs.careful_observation_charges,
+        3,
+        "TricksOfTheTrade (+20 CP) on clamped step must NOT consume CarefulObservation charges"
+    );
+    assert!(
+        tracker.history().is_empty(),
+        "clamped-step TricksOfTheTrade sync must NOT push a bogus CarefulObservation into history"
+    );
+
+    // Genuine same-step CarefulObservation (0 CP delta, P/Q/D unchanged, Sturdy -> Centered) MUST still be detected!
+    let obs_careful = SynthesisObservation {
+        condition: Some(CraftCondition::Centered),
+        ..obs_tricks_clamped.clone()
+    };
+    assert!(tracker.ingest_confirmed_observation(&obs_careful));
+    assert_eq!(tracker.state().condition, CraftCondition::Centered);
+    assert_eq!(tracker.state().buffs.careful_observation_charges, 2);
+    assert_eq!(
+        tracker.history().last().map(|h| h.action),
+        Some(ExpertAction::CarefulObservation)
+    );
+
+    // Unconfirmed single-frame sanitize_observation keeps durability clamped on same step (max_drop = 0),
+    // while confirmed 2-frame same-step P/Q/D movement syncs plausible durability drop (<= 20) + progress!
+    let obs_pqd_clamped = SynthesisObservation {
+        window_open: true,
+        step: Some(54),
+        durability: Some(ValuePair::new(5, 60)),
+        progress: Some(ValuePair::new(3500, spec.max_progress)),
+        quality: Some(ValuePair::new(4975, spec.max_quality)),
+        cp: Some(ValuePair::new(486, 668)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            inner_quiet: 8,
+            confidence: 0.95,
+            ..Default::default()
+        }),
+        confidence: 0.96,
+    };
+    let preview = tracker.sanitize_observation(&obs_pqd_clamped);
+    assert_eq!(
+        preview.durability.map(|d| d.current),
+        Some(15),
+        "single-frame unconfirmed preview must still clamp same-step durability drops"
+    );
+    assert!(tracker.ingest_confirmed_observation(&obs_pqd_clamped));
+    assert_eq!(tracker.state().progress, 3500);
+    assert_eq!(tracker.state().durability, 5);
+    assert_eq!(tracker.state().condition, CraftCondition::Normal);
+    assert_eq!(
+        tracker.state().buffs.careful_observation_charges,
+        2,
+        "clamped-step P/Q/D movement must NOT steal CarefulObservation charges"
+    );
+}

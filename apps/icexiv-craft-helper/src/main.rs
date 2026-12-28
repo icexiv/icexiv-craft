@@ -11588,4 +11588,915 @@ mod tests {
             serde_json::from_str(r#"{"update_channel":"dev"}"#).expect("dev channel");
         assert_eq!(dev.update_channel, updater::UpdateChannel::Dev);
     }
+
+    #[test]
+    fn item841_settled_split_brain_tricks_of_the_trade_resyncs_condition_and_resolves() {
+        use std::cell::Cell;
+        use vision::{HotbarGcdReading, ObservedCraftingBuffs};
+
+        let mut profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5300,
+            control: 5100,
+            cp: 668,
+            manipulation: true,
+            heart_and_soul: true,
+            quick_innovation: true,
+            food: None,
+            potion: None,
+            splendorous_good_bonus: false,
+        };
+        profile.set_specialist(true);
+        let spec = damaged_waterway_component_preset(&profile);
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: Some(spec.clone()),
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 1,
+            reset_seq: 0,
+            local_api: None,
+        };
+        let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 0);
+        let gcd_bright = Some(HotbarGcdReading {
+            gcd_active: false,
+            dimmed_slots: 0,
+            eligible_slots: 8,
+            dimmed_ratio: 0.0,
+            median_v_ratio: 1.0,
+            baseline_ready: true,
+            elapsed_ms: 0.4,
+        });
+
+        let solve_count = Cell::new(0usize);
+        let on_solve = |_step: u16| {
+            solve_count.set(solve_count.get() + 1);
+        };
+
+        // Reproduce exact screenshot state: Step #54 Good, 15/60, 2740/11250, 4975/31520, CP 466/668, IQ=4.
+        let obs_step54_good = SynthesisObservation {
+            window_open: true,
+            step: Some(54),
+            durability: Some(ValuePair::new(15, 60)),
+            progress: Some(ValuePair::new(2740, spec.max_progress)),
+            quality: Some(ValuePair::new(4975, spec.max_quality)),
+            cp: Some(ValuePair::new(466, 668)),
+            condition: Some(CraftCondition::Good),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs {
+                inner_quiet: 4,
+                confidence: 0.94,
+                ..Default::default()
+            }),
+            confidence: 0.96,
+        };
+        let p0 = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_step54_good,
+                None,
+                gcd_bright,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_000,
+                Some(&on_solve),
+            )
+            .expect("initial lock");
+        assert_eq!(p0.tracked_state.step, 54);
+        assert_eq!(p0.tracked_state.condition, CraftCondition::Good);
+        assert_eq!(p0.tracked_state.cp, 466);
+        assert_eq!(solve_count.get(), 1);
+        assert!(p0.solve_output.is_some());
+
+        // Player casts TricksOfTheTrade: P/Q/D unchanged, CP 466 -> 486 (+20), Good -> Sturdy,
+        // while GCD misses (stays bright) and raw_obs.step stays clamped at 54!
+        let obs_step54_sturdy_after_tricks = SynthesisObservation {
+            window_open: true,
+            step: Some(54),
+            durability: Some(ValuePair::new(15, 60)),
+            progress: Some(ValuePair::new(2740, spec.max_progress)),
+            quality: Some(ValuePair::new(4975, spec.max_quality)),
+            cp: Some(ValuePair::new(486, 668)),
+            condition: Some(CraftCondition::Sturdy),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs {
+                inner_quiet: 4,
+                confidence: 0.94,
+                ..Default::default()
+            }),
+            confidence: 0.96,
+        };
+
+        // Frame 1: debounced (no premature mutation, no re-solve, no DB write)
+        let p1 = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_step54_sturdy_after_tricks.clone(),
+                None,
+                gcd_bright,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_220,
+                Some(&on_solve),
+            )
+            .expect("frame 1");
+        assert_eq!(p1.tracked_state.condition, CraftCondition::Good);
+        assert_eq!(solve_count.get(), 1, "1st diverged frame must not re-solve");
+        assert!(p1.persist_ops.is_empty());
+
+        // Frame 2: 2-frame divergence confirmed -> MUST sync condition to Sturdy, CP to 486,
+        // immediately re-solve, and NEVER recommend Good-only skills!
+        let p2 = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_step54_sturdy_after_tricks.clone(),
+                None,
+                gcd_bright,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_440,
+                Some(&on_solve),
+            )
+            .expect("frame 2");
+        assert_eq!(p2.tracked_state.condition, CraftCondition::Sturdy);
+        assert_eq!(p2.tracked_state.cp, 486);
+        assert_eq!(
+            p2.tracked_state.buffs.careful_observation_charges, 3,
+            "TricksOfTheTrade (+20 CP) on clamped step must NOT deduct CarefulObservation charges"
+        );
+        assert_eq!(
+            solve_count.get(),
+            2,
+            "2nd confirming frame must trigger immediate re-solve"
+        );
+        let solve_out = p2
+            .solve_output
+            .as_ref()
+            .expect("re-solved output must be present");
+        assert!(!solve_out.recommendations.is_empty());
+        for rec in &solve_out.recommendations {
+            assert!(
+                !matches!(
+                    rec.action,
+                    ExpertAction::TricksOfTheTrade
+                        | ExpertAction::PreciseTouch
+                        | ExpertAction::IntensiveSynthesis
+                ),
+                "illegal Good-only skill {:?} must NEVER be recommended on Sturdy!",
+                rec.action
+            );
+        }
+
+        // Frame 3: idle on synced Sturdy state -> strictly frozen (0 re-solves, 0 DB writes)
+        let p3 = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_step54_sturdy_after_tricks,
+                None,
+                gcd_bright,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_660,
+                Some(&on_solve),
+            )
+            .expect("frame 3");
+        assert_eq!(solve_count.get(), 2, "settled idle frame must not re-solve");
+        assert!(p3.persist_ops.is_empty());
+    }
+
+    #[test]
+    fn item841_single_frame_orb_flicker_causes_zero_mutation_db_or_resolve() {
+        use std::cell::Cell;
+        use vision::ObservedCraftingBuffs;
+
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5300,
+            control: 5100,
+            cp: 668,
+            manipulation: true,
+            heart_and_soul: false,
+            quick_innovation: false,
+            food: None,
+            potion: None,
+            splendorous_good_bonus: false,
+        };
+        let spec = damaged_waterway_component_preset(&profile);
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: Some(spec.clone()),
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 1,
+            reset_seq: 0,
+            local_api: None,
+        };
+        let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 0);
+        let solve_count = Cell::new(0usize);
+        let on_solve = |_step: u16| {
+            solve_count.set(solve_count.get() + 1);
+        };
+
+        let obs_good = SynthesisObservation {
+            window_open: true,
+            step: Some(54),
+            durability: Some(ValuePair::new(15, 60)),
+            progress: Some(ValuePair::new(2740, spec.max_progress)),
+            quality: Some(ValuePair::new(4975, spec.max_quality)),
+            cp: Some(ValuePair::new(466, 668)),
+            condition: Some(CraftCondition::Good),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs {
+                inner_quiet: 4,
+                confidence: 0.94,
+                ..Default::default()
+            }),
+            confidence: 0.96,
+        };
+        let p0 = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_good.clone(),
+                None,
+                None,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_000,
+                Some(&on_solve),
+            )
+            .expect("initial");
+        let initial_state = p0.tracked_state;
+        assert_eq!(solve_count.get(), 1);
+
+        // Single-frame flicker Good -> Sturdy -> Good -> Centered -> Good
+        let sequence = [
+            CraftCondition::Sturdy,
+            CraftCondition::Good,
+            CraftCondition::Centered,
+            CraftCondition::Good,
+        ];
+        for (idx, cond) in sequence.into_iter().enumerate() {
+            let obs_f = SynthesisObservation {
+                condition: Some(cond),
+                ..obs_good.clone()
+            };
+            let p = pipeline
+                .ingest_sample(
+                    "mock",
+                    "FFXIV",
+                    obs_f,
+                    None,
+                    None,
+                    2.0,
+                    1.0,
+                    (1371, 1000),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(false),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    1_220 + idx as u64 * 220,
+                    Some(&on_solve),
+                )
+                .expect("flicker frame");
+            assert_eq!(
+                p.tracked_state, initial_state,
+                "single-frame orb flicker ({cond:?}) must cause ZERO tracker mutation"
+            );
+            assert!(
+                p.persist_ops.is_empty(),
+                "single-frame orb flicker ({cond:?}) must cause ZERO DB writes"
+            );
+            assert_eq!(
+                solve_count.get(),
+                1,
+                "single-frame orb flicker ({cond:?}) must cause ZERO re-solves"
+            );
+        }
+    }
+
+    #[test]
+    fn item841_settled_high_confidence_inner_quiet_self_heals_drift() {
+        use std::cell::Cell;
+        use vision::ObservedCraftingBuffs;
+
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5300,
+            control: 5100,
+            cp: 668,
+            manipulation: true,
+            heart_and_soul: false,
+            quick_innovation: false,
+            food: None,
+            potion: None,
+            splendorous_good_bonus: false,
+        };
+        let spec = damaged_waterway_component_preset(&profile);
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: Some(spec.clone()),
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 1,
+            reset_seq: 0,
+            local_api: None,
+        };
+        let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 0);
+        let solve_count = Cell::new(0usize);
+        let on_solve = |_step: u16| {
+            solve_count.set(solve_count.get() + 1);
+        };
+
+        let obs_iq4 = SynthesisObservation {
+            window_open: true,
+            step: Some(54),
+            durability: Some(ValuePair::new(15, 60)),
+            progress: Some(ValuePair::new(2740, spec.max_progress)),
+            quality: Some(ValuePair::new(4975, spec.max_quality)),
+            cp: Some(ValuePair::new(486, 668)),
+            condition: Some(CraftCondition::Sturdy),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs {
+                inner_quiet: 4,
+                confidence: 0.94,
+                ..Default::default()
+            }),
+            confidence: 0.96,
+        };
+        let p0 = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_iq4.clone(),
+                None,
+                None,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_000,
+                Some(&on_solve),
+            )
+            .expect("initial");
+        assert_eq!(p0.tracked_state.buffs.inner_quiet, 4);
+        assert_eq!(solve_count.get(), 1);
+
+        let obs_iq8 = SynthesisObservation {
+            observed_buffs: Some(ObservedCraftingBuffs {
+                inner_quiet: 8,
+                confidence: 0.95,
+                ..Default::default()
+            }),
+            ..obs_iq4
+        };
+
+        // Frame 1: debounced (still IQ=4, no re-solve, 0 DB writes)
+        let p1 = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_iq8.clone(),
+                None,
+                None,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_220,
+                Some(&on_solve),
+            )
+            .expect("iq8 frame 1");
+        assert_eq!(p1.tracked_state.buffs.inner_quiet, 4);
+        assert_eq!(solve_count.get(), 1);
+        assert!(p1.persist_ops.is_empty());
+
+        // Frame 2: confirmed high-confidence InnerQuiet=8 self-heals drifted 4 -> 8 and re-solves!
+        let p2 = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_iq8.clone(),
+                None,
+                None,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_440,
+                Some(&on_solve),
+            )
+            .expect("iq8 frame 2");
+        assert_eq!(
+            p2.tracked_state.buffs.inner_quiet, 8,
+            "2-frame high-confidence InnerQuiet=8 must self-heal drifted IQ=4 -> 8"
+        );
+        assert_eq!(solve_count.get(), 2);
+        assert!(
+            p2.persist_ops.is_empty(),
+            "same-step buff self-heal must not emit bogus DB step writes"
+        );
+
+        // Frame 3: idle again -> 0 re-solves
+        let p3 = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_iq8,
+                None,
+                None,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_660,
+                Some(&on_solve),
+            )
+            .expect("iq8 frame 3");
+        assert_eq!(p3.tracked_state.buffs.inner_quiet, 8);
+        assert_eq!(solve_count.get(), 2);
+        assert!(p3.persist_ops.is_empty());
+    }
+
+    #[test]
+    fn item841_gcd_watchdog_demotes_after_two_missed_syncs_or_two_timeouts() {
+        use runtime::{TrackingDriveMode, TurnGatePhase};
+        use vision::{HotbarGcdReading, ObservedCraftingBuffs};
+
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5300,
+            control: 5100,
+            cp: 668,
+            manipulation: true,
+            heart_and_soul: false,
+            quick_innovation: false,
+            food: None,
+            potion: None,
+            splendorous_good_bonus: false,
+        };
+        let spec = damaged_waterway_component_preset(&profile);
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: Some(spec.clone()),
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 1,
+            reset_seq: 0,
+            local_api: None,
+        };
+        let gcd_bright = Some(HotbarGcdReading {
+            gcd_active: false,
+            dimmed_slots: 0,
+            eligible_slots: 6,
+            dimmed_ratio: 0.0,
+            median_v_ratio: 1.0,
+            baseline_ready: true,
+            elapsed_ms: 0.3,
+        });
+        let gcd_dim = Some(HotbarGcdReading {
+            gcd_active: true,
+            dimmed_slots: 6,
+            eligible_slots: 6,
+            dimmed_ratio: 1.0,
+            median_v_ratio: 0.50,
+            baseline_ready: true,
+            elapsed_ms: 0.3,
+        });
+
+        let mk_obs = |step: u16, dur: u32, prog: u32, cp: u32| SynthesisObservation {
+            window_open: true,
+            step: Some(step),
+            durability: Some(ValuePair::new(dur, 60)),
+            progress: Some(ValuePair::new(prog, spec.max_progress)),
+            quality: Some(ValuePair::new(0, spec.max_quality)),
+            cp: Some(ValuePair::new(cp, 668)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.96,
+        };
+
+        // Case A: 2 consecutive MissedGcdSync transitions auto-demote to StepOnly!
+        let mut p_miss = LiveCopilotPipeline::new(spec.clone(), 0);
+        let r0 = p_miss
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                mk_obs(1, 60, 0, 668),
+                None,
+                gcd_bright,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("open");
+        assert_eq!(
+            r0.casting_transition.drive_mode,
+            TrackingDriveMode::GcdDriven
+        );
+
+        // 1st MissedGcdSync (step 1 -> 2 without GCD, 2 stable frames)
+        let _ = p_miss
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                mk_obs(2, 50, 900, 668),
+                None,
+                gcd_bright,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_220,
+                None,
+            )
+            .expect("miss1 f1");
+        let r_m1 = p_miss
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                mk_obs(2, 50, 900, 668),
+                None,
+                gcd_bright,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_440,
+                None,
+            )
+            .expect("miss1 f2");
+        assert!(r_m1.casting_transition.missed_gcd_sync);
+        assert!(!p_miss.is_gcd_demoted_for_session());
+        assert_eq!(
+            r_m1.casting_transition.drive_mode,
+            TrackingDriveMode::GcdDriven
+        );
+
+        // 2nd consecutive MissedGcdSync (step 2 -> 3 without GCD, 2 stable frames) -> demotes!
+        let _ = p_miss
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                mk_obs(3, 40, 1800, 668),
+                None,
+                gcd_bright,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_660,
+                None,
+            )
+            .expect("miss2 f1");
+        let r_m2 = p_miss
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                mk_obs(3, 40, 1800, 668),
+                None,
+                gcd_bright,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_880,
+                None,
+            )
+            .expect("miss2 f2");
+        assert!(r_m2.casting_transition.missed_gcd_sync);
+        assert!(p_miss.is_gcd_demoted_for_session());
+        assert!(p_miss.take_need_gcd_force_demote());
+        assert_eq!(
+            r_m2.casting_transition.drive_mode,
+            TrackingDriveMode::StepOnly
+        );
+
+        // Subsequent spurious GCD dimming MUST NOT enter Casting once demoted!
+        let r_after = p_miss
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                mk_obs(3, 40, 1800, 668),
+                None,
+                gcd_dim,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                2_100,
+                None,
+            )
+            .expect("after demote");
+        assert_eq!(
+            r_after.casting_transition.drive_mode,
+            TrackingDriveMode::StepOnly
+        );
+        assert_eq!(
+            r_after.casting_transition.gate_phase,
+            TurnGatePhase::Settled
+        );
+        assert!(!r_after.casting_transition.is_casting_transition);
+
+        // Case B: 2 CASTING_GATE_TIMEOUT_MS timeouts in one craft auto-demote to StepOnly!
+        let mut p_to = LiveCopilotPipeline::new(spec.clone(), 0);
+        let _ = p_to
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                mk_obs(1, 60, 0, 668),
+                None,
+                gcd_bright,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("open timeout test");
+
+        // Timeout #1: enter Casting at 2_000, still dimmed at 5_500 (> 3_200ms)
+        let r_c1 = p_to
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                mk_obs(1, 60, 0, 668),
+                None,
+                gcd_dim,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                2_000,
+                None,
+            )
+            .expect("cast1");
+        assert!(r_c1.casting_transition.is_casting_transition);
+        let r_to1 = p_to
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                mk_obs(1, 60, 0, 668),
+                None,
+                gcd_dim,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                5_500,
+                None,
+            )
+            .expect("timeout1");
+        assert_eq!(r_to1.casting_transition.gate_phase, TurnGatePhase::Settled);
+        assert!(!p_to.is_gcd_demoted_for_session());
+
+        // Clear suppression with bright frame, then Timeout #2 at 6_000 -> 9_500 -> demotes!
+        let _ = p_to
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                mk_obs(1, 60, 0, 668),
+                None,
+                gcd_bright,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                5_800,
+                None,
+            )
+            .expect("clear suppress");
+        let r_c2 = p_to
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                mk_obs(1, 60, 0, 668),
+                None,
+                gcd_dim,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                6_000,
+                None,
+            )
+            .expect("cast2");
+        assert!(r_c2.casting_transition.is_casting_transition);
+        let r_to2 = p_to
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                mk_obs(1, 60, 0, 668),
+                None,
+                gcd_dim,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                9_500,
+                None,
+            )
+            .expect("timeout2");
+        assert!(p_to.is_gcd_demoted_for_session());
+        assert!(p_to.take_need_gcd_force_demote());
+        assert_eq!(
+            r_to2.casting_transition.drive_mode,
+            TrackingDriveMode::StepOnly
+        );
+        assert_eq!(r_to2.casting_transition.gate_phase, TurnGatePhase::Settled);
+    }
 }

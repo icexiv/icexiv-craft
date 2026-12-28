@@ -703,6 +703,9 @@ fn render_winfix2_debug_overlay_png(out_path: &Path) -> Result<(), String> {
 
     let mut state = AppState::audit_live_state(false, false);
     state.config.overlay_anchor = crate::config::OverlayAnchor::TopRight;
+    state.config.overlay_preset = crate::config::OverlayPresetMode::Debug;
+    state.config.overlay_layers =
+        crate::config::OverlayLayerFlags::from_preset(crate::config::OverlayPresetMode::Debug);
     state.dat_snapshot = Some(snap);
     state.live.frame_size = Some((1626, 828));
     state.live.recipe_id = Some(38124);
@@ -829,6 +832,9 @@ pub fn render_winfix3_hud_wrap_png(out_path: &Path) -> Result<(), String> {
     let make_hud_state = |compact: bool, anchor: OverlayAnchor| {
         let mut s = AppState::audit_live_state(false, false);
         s.config.overlay_anchor = anchor;
+        s.config.overlay_preset = crate::config::OverlayPresetMode::Debug;
+        s.config.overlay_layers =
+            crate::config::OverlayLayerFlags::from_preset(crate::config::OverlayPresetMode::Debug);
         s.config.overlay_compact_mode = compact;
         s.config.overlay_show_sparkline = !compact;
         s.dat_snapshot = Some(snap.clone());
@@ -1038,6 +1044,9 @@ pub fn render_refactor_duty_overlay_png(out_path: &Path) -> Result<(), String> {
     let make_hud_state = |compact: bool, anchor: OverlayAnchor| {
         let mut s = AppState::audit_live_state(false, false);
         s.config.overlay_anchor = anchor;
+        s.config.overlay_preset = crate::config::OverlayPresetMode::Debug;
+        s.config.overlay_layers =
+            crate::config::OverlayLayerFlags::from_preset(crate::config::OverlayPresetMode::Debug);
         s.config.overlay_compact_mode = compact;
         s.dat_snapshot = Some(snap.clone());
         s.live.frame_size = Some((1440, 820));
@@ -1523,6 +1532,9 @@ pub fn build_fix821_overlay_comparison_state() -> AppState {
 
     let mut state = AppState::audit_live_state(false, false);
     state.config.overlay_anchor = OverlayAnchor::TopRight;
+    state.config.overlay_preset = crate::config::OverlayPresetMode::Debug;
+    state.config.overlay_layers =
+        crate::config::OverlayLayerFlags::from_preset(crate::config::OverlayPresetMode::Debug);
     state.config.overlay_margin_x = 20.0;
     state.config.overlay_margin_y = 20.0;
     state.config.overlay_compact_mode = false;

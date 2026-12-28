@@ -712,10 +712,10 @@ pub fn build_vision_roi_scene(
         } else {
             "未开启"
         };
+        let conf_pct_bucket = ((obs.confidence.clamp(0.0, 1.0) * 100.0) / 5.0).round() as u32 * 5;
         format!(
-            "视觉标定 {state_str} · scale {:.2} · 置信度 {:.0}%{cp_str}",
+            "视觉标定 {state_str} · scale {:.2} · 置信度 {conf_pct_bucket}%{cp_str}",
             calibration.eff_scale,
-            obs.confidence.clamp(0.0, 1.0) * 100.0
         )
     } else {
         format!("视觉标定先验 · scale {:.2}", calibration.eff_scale)
@@ -1120,9 +1120,12 @@ pub struct ExpertHudSnapshot {
     /// 施法/GCD 结算期防撕裂门控状态提示（`Some(diag)` 时 HUD 顶部显示温和徽章）
     pub casting_transition_badge: Option<String>,
     pub job: DoHJob,
+    /// 当前是否处于实时监控运行态（暂停监控时绝不硬编码显示「等待进入制作…」）
+    pub monitoring: bool,
     pub is_crafting: bool,
     /// 是否已加载 FF14 角色配置目录（`.DAT` 快照）；未加载时浮窗明确提示用户前往设置页指定目录
     pub dat_loaded: bool,
+    /// 保留在快照字段中以便诊断兼容；不再拼入 `HudCard` 状态行（延迟已在主窗口底部状态栏展示，避免每帧 1ms 抖动击穿 `OverlayScene` 脏检查）
     pub capture_latency_ms: Option<f32>,
     pub step: Option<u16>,
     pub durability: Option<ValuePair>,
@@ -1147,6 +1150,8 @@ pub struct ExpertHudSnapshot {
     pub margin: (f32, f32),
     /// 是否渲染实时决策 HUD 卡片（与热键栏高亮彻底解耦）
     pub show_hud_card: bool,
+    /// 是否渲染推荐技能热键栏高亮框（`LAYER_HOTBAR_HIGHLIGHT`）
+    pub show_hotbar_highlight: bool,
     /// 非制作待机时是否自动隐藏 HUD 卡片
     pub hide_when_idle: bool,
     /// 紧凑模式：仅展示核心推荐、预估与必要告警
@@ -1168,7 +1173,10 @@ pub fn build_expert_copilot_scene(hud: &ExpertHudSnapshot) -> OverlayScene {
         hud.is_casting_transition || hud.is_pending_solve || hud.casting_transition_badge.is_some();
 
     // 1. 热键栏高亮图元（独立于 HUD 卡片开关，放入 LAYER_HOTBAR_HIGHLIGHT）
-    if !suppress_hotbar_and_recs && let Some(top1) = hud.recommendations.first() {
+    if hud.show_hotbar_highlight
+        && !suppress_hotbar_and_recs
+        && let Some(top1) = hud.recommendations.first()
+    {
         let keycap_text = top1
             .shortcut_label
             .as_deref()
@@ -1282,6 +1290,17 @@ pub fn build_expert_copilot_scene(hud: &ExpertHudSnapshot) -> OverlayScene {
                 "请在主窗口「设置 → 游戏与目录」中指定角色配置目录".to_string(),
                 Color::AMBER,
                 Color::AMBER.with_alpha(200),
+            )
+        } else if !hud.monitoring {
+            (
+                format!("制作助手 · {}", hud.job.name_cn()),
+                hud.info_hint
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("监控已暂停")
+                    .to_string(),
+                Color::rgb(164, 174, 192),
+                Color::rgba(148, 166, 198, 110),
             )
         } else {
             (
@@ -1820,17 +1839,13 @@ pub fn build_expert_copilot_scene(hud: &ExpertHudSnapshot) -> OverlayScene {
         } else {
             "就绪".to_string()
         };
-        let cap_str = hud
-            .capture_latency_ms
-            .map(|ms| format!(" · 抓帧 {:.0}ms", ms))
-            .unwrap_or_default();
         let stance_str = hud
             .stance_badge
             .as_deref()
             .filter(|s| !s.is_empty())
             .map(|s| format!(" · {}", s.replace('·', "")))
             .unwrap_or_default();
-        let state_line = format!("{} · {solve_str}{cap_str}{stance_str}", hud.job.name_cn());
+        let state_line = format!("{} · {solve_str}{stance_str}", hud.job.name_cn());
         rows.push(
             HudRow::new("状态", state_line)
                 .with_color(Color::rgb(154, 166, 186))

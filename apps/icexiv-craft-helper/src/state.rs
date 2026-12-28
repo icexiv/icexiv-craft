@@ -78,6 +78,27 @@ use crate::sim_sandbox::{
 };
 use crate::theme::Palette;
 
+/// Fallback TTL for refreshing cached telemetry status (e.g. after background upload completion).
+pub(crate) const TELEMETRY_STATUS_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Compute fallback UI repaint interval (ms) while monitoring is running:
+/// - `400ms` when minimized or unfocused (avoids burning CPU on backgrounded/unfocused windows),
+/// - `200ms` when focused & crafting (worker wakes UI immediately via `egui::Context::request_repaint`),
+/// - `250ms` when focused & idle.
+pub(crate) fn compute_ui_fallback_repaint_ms(
+    minimized: bool,
+    focused: bool,
+    is_crafting: bool,
+) -> u64 {
+    if minimized || !focused {
+        400
+    } else if is_crafting {
+        200
+    } else {
+        250
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SettingsTab {
     #[default]
@@ -891,7 +912,10 @@ pub struct AppState {
     // Last job seen on `_Exp` bar so manual job changes are not immediately overwritten
     pub last_auto_detected_job: Option<DoHJob>,
     pub telemetry: TelemetryManager,
+    pub cached_telemetry_status: TelemetryClientStatus,
+    pub telemetry_status_refreshed_at: Instant,
     pub telemetry_preview_expanded: bool,
+    wake_ctx_attached: bool,
     pub notice_banner: Option<NoticeBanner>,
     pub version_copied_at: Option<Instant>,
     // Async CDN + disk + memory FFXIV item icon cache
@@ -949,7 +973,11 @@ impl AppState {
         }
         let identity = current_build_identity();
 
-        let overlay_backend = default_overlay_backend_with_config(app_platform_host_config());
+        let overlay_backend: Box<dyn OverlayBackend> = if isolated_mode {
+            Box::new(platform::NoopOverlayBackend::new())
+        } else {
+            default_overlay_backend_with_config(app_platform_host_config())
+        };
         overlay_backend.set_target(ffxiv_window_selector());
         overlay_backend.set_opacity(config.overlay_opacity);
         overlay_backend.set_layer_mask(config.overlay_layers.to_mask());
@@ -999,6 +1027,14 @@ impl AppState {
                 )
                 .expect("fallback default telemetry manager")
             });
+
+        let cached_telemetry_status = TelemetryClientStatus {
+            opt_in: telemetry.is_opt_in(),
+            pending_count: history_stats.pending_upload_count,
+            uploaded_count: history_stats.uploaded_count,
+            endpoint: telemetry.endpoint().to_string(),
+        };
+        let telemetry_status_refreshed_at = Instant::now();
 
         let eff_prof = config.effective_profile(false);
         let live = LiveCraftView::idle(runtime.backend_label(), u32::from(eff_prof.cp));
@@ -1091,7 +1127,10 @@ impl AppState {
             detected_system_dark: None,
             last_auto_detected_job: None,
             telemetry,
+            cached_telemetry_status,
+            telemetry_status_refreshed_at,
             telemetry_preview_expanded: false,
+            wake_ctx_attached: false,
             notice_banner: updated_from
                 .map(|v| NoticeBanner::info(format!("已从 v{v} 原子更新至当前版本"))),
             version_copied_at: None,
@@ -1118,7 +1157,7 @@ impl AppState {
             if state.config.local_api_enabled {
                 state.start_local_api();
             }
-            if state.overlay_enabled && !state.isolated_mode {
+            if state.effective_overlay_active() {
                 state.overlay_backend.set_enabled(true);
                 state.sync_live_overlay_if_enabled();
             }
@@ -1356,6 +1395,19 @@ impl AppState {
         self.runtime.sync_config(self.build_worker_config());
     }
 
+    /// Effective overlay runtime active state: user preference AND active monitoring.
+    /// Pausing monitoring suspends the overlay host immediately without mutating `config.overlay_enabled`.
+    pub fn effective_overlay_active(&self) -> bool {
+        self.config.overlay_enabled && self.live.monitoring
+    }
+
+    /// Attach an `egui::Context` wake handle to the background runtime worker so every real
+    /// `RuntimeUpdate` triggers an immediate event-driven UI repaint.
+    pub fn set_egui_ctx(&mut self, ctx: egui::Context) {
+        self.runtime.set_wake_ctx(ctx);
+        self.wake_ctx_attached = true;
+    }
+
     /// Start background read-only FF14 window monitoring & real-time solver thread.
     pub fn start_monitoring(&mut self) {
         if self.sim_mode {
@@ -1367,10 +1419,19 @@ impl AppState {
         self.live.window_status_text = "正在连接 FF14 游戏窗口…".to_string();
         let cfg = self.build_worker_config();
         self.runtime.start_worker(cfg);
+        // Restore overlay active state = config.overlay_enabled && live.monitoring.
+        // TODO(Item 823 integration / Worker A): also invoke `self.overlay_backend.set_paused(false)`
+        // once Worker A exposes explicit pause/resume on `OverlayBackend`.
+        let effective_overlay = self.effective_overlay_active();
+        self.overlay_backend.set_enabled(effective_overlay);
+        if effective_overlay {
+            self.sync_live_overlay_if_enabled();
+        }
         self.sync_local_api_health_and_bindings();
     }
 
-    /// Stop background monitoring thread cleanly and synchronously finalize any active session.
+    /// Stop background monitoring thread cleanly without freezing the UI, suspend overlay
+    /// without mutating `config.overlay_enabled`, and clear all transient live/API state.
     pub fn stop_monitoring(&mut self) {
         if self.sim_mode {
             self.live.monitoring = false;
@@ -1386,22 +1447,33 @@ impl AppState {
         }
         self.live.monitoring = false;
         self.live.window_connected = false;
+        self.live.window_temporarily_hidden = false;
         self.live.session_phase = SessionPhase::Idle;
         self.live.is_crafting = false;
         self.live.recipe_identified = false;
         self.live.is_settling = false;
         self.live.settling_detail = None;
         self.live.terminal_outcome = None;
+        self.live.low_winrate_warning = None;
+        self.live.capture_ms = None;
+        self.live.in_deterministic_kill_zone = false;
+        self.live.expected_remaining_steps = None;
         self.live.recommendations.clear();
         self.live.synthesis_relocation_offset = (0.0, 0.0);
         self.live.character_panel_open = false;
         self.live.last_character_stats = None;
         self.live.last_observation = None;
         self.live.last_exp_bar = None;
+        self.exp_debouncer.reset();
         self.live.window_status_text = "监控已暂停，点击「开始监控」恢复实机识别".to_string();
-        self.overlay_backend.set_target_foreground(true);
-        self.sync_live_overlay_if_enabled();
+
+        // Suspend overlay host immediately WITHOUT mutating `self.config.overlay_enabled` or `self.overlay_enabled`.
+        // TODO(Item 823 integration / Worker A): also invoke `self.overlay_backend.set_paused(true)`
+        // once Worker A exposes explicit pause/resume on `OverlayBackend`.
+        self.overlay_backend.set_enabled(false);
+
         self.sync_local_api_health_and_bindings();
+        self.publish_local_api_idle_state();
     }
 
     /// Poll background item icon loads and request repaint whenever a new icon decodes.
@@ -1532,14 +1604,32 @@ impl AppState {
     /// Poll background worker updates, `_Exp` auto job/level switching, async network tasks,
     /// and telemetry callbacks. Must be called from `eframe::App::update`.
     pub fn poll_live_updates(&mut self, ctx: &egui::Context) {
+        if !self.wake_ctx_attached {
+            self.set_egui_ctx(ctx.clone());
+        }
         self.poll_net_events(ctx);
         self.tick_ephemeral_timers(ctx);
+
+        if self.page == NavPage::Settings
+            && self.settings_tab == SettingsTab::Advanced
+            && self.config.telemetry_opt_in
+        {
+            self.refresh_telemetry_status_if_stale();
+        }
 
         if self.sim_mode {
             return;
         }
         let updates = self.runtime.drain_updates();
         for upd in updates {
+            if !self.live.monitoring {
+                // Only finalize late session disconnects from a worker unwinding off-thread;
+                // ignore stale samples/status emitted before the worker observed `stop = true`.
+                if let RuntimeUpdate::SessionDisconnected(tr) = upd {
+                    self.apply_session_disconnect(*tr);
+                }
+                continue;
+            }
             match upd {
                 RuntimeUpdate::WindowStatus {
                     connected,
@@ -1605,12 +1695,12 @@ impl AppState {
         }
 
         if self.live.monitoring && self.runtime.is_running() {
-            let hidden = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-            let interval_ms = if hidden || !self.live.is_crafting {
-                250
-            } else {
-                60
-            };
+            let (minimized, focused) = ctx.input(|i| {
+                let vp = i.viewport();
+                (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
+            });
+            let interval_ms =
+                compute_ui_fallback_repaint_ms(minimized, focused, self.live.is_crafting);
             ctx.request_repaint_after(Duration::from_millis(interval_ms));
         }
     }
@@ -1700,10 +1790,12 @@ impl AppState {
         self.live.duty_action_layout_mode = payload.duty_action_layout_mode;
         self.live.last_observation = Some(payload.observation.clone());
         self.live.last_exp_bar = Some(payload.exp_bar.clone());
-        self.overlay_backend
-            .set_frame_size_hint(Some(payload.frame_size));
-        self.overlay_backend
-            .set_target_foreground(payload.target_is_foreground);
+        if self.effective_overlay_active() {
+            self.overlay_backend
+                .set_frame_size_hint(Some(payload.frame_size));
+            self.overlay_backend
+                .set_target_foreground(payload.target_is_foreground);
+        }
 
         // Hot-reload `.DAT` snapshot back to UI if background thread detected mtime change.
         if payload.dat_reloaded
@@ -2753,6 +2845,7 @@ impl AppState {
             is_pending_solve: self.live.is_settling,
             casting_transition_badge: self.live.settling_detail.clone(),
             job: self.config.selected_job,
+            monitoring: self.live.monitoring,
             is_crafting: self.live.is_crafting,
             dat_loaded,
             capture_latency_ms: self.live.capture_ms,
@@ -2795,6 +2888,7 @@ impl AppState {
             anchor: self.config.overlay_anchor.to_hud_anchor(),
             margin: (self.config.overlay_margin_x, self.config.overlay_margin_y),
             show_hud_card: self.config.overlay_layers.craft_hud,
+            show_hotbar_highlight: self.config.overlay_layers.hotbar_highlight,
             hide_when_idle: self.config.overlay_hide_when_idle,
             compact_mode: self.config.overlay_compact_mode,
             show_sparkline: self.config.overlay_show_sparkline
@@ -2823,6 +2917,7 @@ impl AppState {
 
     pub fn build_live_overlay_scene(&self) -> OverlayScene {
         let mut scene = OverlayScene::new().with_opacity(self.config.overlay_opacity);
+        let layers = self.config.overlay_layers;
         let frame_size = self.live.frame_size.unwrap_or((1920, 1080));
         let synthesis_open = self
             .live
@@ -2890,34 +2985,42 @@ impl AppState {
                 None
             };
 
-        // 1. 调试层：窗口外框、热键栏网格与辅助调试 ROI（仅调试模式开启）
+        // 1. 调试层：严格遵循 `self.config.overlay_layers` 掩码按需构建；
+        //    简洁模式下完全跳过 `LAYER_ADDON_LAYOUT`（避免重复重建 `SkillDispatchTable` 与上百热键栏图元）
+        //    与 `LAYER_VISION_ROIS`（避免波动字段污染 `OverlayScene` 脏检查）。
         if let Some(ref snap) = self.dat_snapshot {
-            scene.extend_from(build_addon_layout_scene_with_visibility(
-                snap,
-                self.config.selected_job,
-                frame_size,
-                &self.config.roi_calibration,
-                self.live.buffer_to_game_scale,
-                synthesis_open
-                    .then_some(self.live.synthesis_window_rect)
-                    .flatten(),
-                self.live.synthesis_relocation_offset,
-                visibility,
-            ));
-            scene.extend_from(build_auxiliary_vision_roi_scene(
-                snap,
-                frame_size,
-                &self.config.roi_calibration,
-                self.live.buffer_to_game_scale,
-                synthesis_open,
-                cp_reading,
-                self.live.last_exp_bar.as_ref(),
-                self.live.character_panel_open,
-                self.live.last_character_stats.as_ref(),
-            ));
+            if layers.addon_layout {
+                scene.extend_from(build_addon_layout_scene_with_visibility(
+                    snap,
+                    self.config.selected_job,
+                    frame_size,
+                    &self.config.roi_calibration,
+                    self.live.buffer_to_game_scale,
+                    synthesis_open
+                        .then_some(self.live.synthesis_window_rect)
+                        .flatten(),
+                    self.live.synthesis_relocation_offset,
+                    visibility,
+                ));
+            }
+            if layers.vision_roi {
+                scene.extend_from(build_auxiliary_vision_roi_scene(
+                    snap,
+                    frame_size,
+                    &self.config.roi_calibration,
+                    self.live.buffer_to_game_scale,
+                    synthesis_open,
+                    cp_reading,
+                    self.live.last_exp_bar.as_ref(),
+                    self.live.character_panel_open,
+                    self.live.last_character_stats.as_ref(),
+                ));
+            }
         }
 
-        if let Some(ref locked_cal) = locked_synthesis_cal {
+        if layers.vision_roi
+            && let Some(ref locked_cal) = locked_synthesis_cal
+        {
             scene.extend_from(build_vision_roi_scene(
                 locked_cal,
                 &self.live.synthesis_rois,
@@ -2925,32 +3028,36 @@ impl AppState {
             ));
         }
 
-        // 2. 共享关键识别框与实时读数层（简洁模式与调试模式完全共用，零重复实现）
-        scene.extend_from(build_key_readings_scene(&KeyReadingsInput {
-            snapshot: self.dat_snapshot.as_ref(),
-            frame_size,
-            calibration: &self.config.roi_calibration,
-            buffer_to_game_scale: self.live.buffer_to_game_scale,
-            synthesis_calibration: locked_synthesis_cal.as_ref(),
-            synthesis_rois: &self.live.synthesis_rois,
-            observation: self.live.last_observation.as_ref(),
-            cp_reading,
-            action_contents_visible,
-            duty_action_layout_mode: self.live.duty_action_layout_mode,
-            duty_steady_hand_charges,
-            character_panel_open: self.live.character_panel_open,
-            character_stats: self.live.last_character_stats.as_ref(),
-        }));
+        // 2. 共享关键识别框与实时读数层（简洁模式默认开启，与调试模式完全共用，零重复实现）
+        if layers.key_readings {
+            scene.extend_from(build_key_readings_scene(&KeyReadingsInput {
+                snapshot: self.dat_snapshot.as_ref(),
+                frame_size,
+                calibration: &self.config.roi_calibration,
+                buffer_to_game_scale: self.live.buffer_to_game_scale,
+                synthesis_calibration: locked_synthesis_cal.as_ref(),
+                synthesis_rois: &self.live.synthesis_rois,
+                observation: self.live.last_observation.as_ref(),
+                cp_reading,
+                action_contents_visible,
+                duty_action_layout_mode: self.live.duty_action_layout_mode,
+                duty_steady_hand_charges,
+                character_panel_open: self.live.character_panel_open,
+                character_stats: self.live.last_character_stats.as_ref(),
+            }));
+        }
 
         // 3. 推荐决策 HUD 卡片与下一步技能高亮层
-        scene.extend_from(build_expert_copilot_scene(
-            &self.build_overlay_hud_snapshot(),
-        ));
+        if layers.craft_hud || layers.hotbar_highlight {
+            scene.extend_from(build_expert_copilot_scene(
+                &self.build_overlay_hud_snapshot(),
+            ));
+        }
         scene
     }
 
     pub fn sync_live_overlay_if_enabled(&self) {
-        if !self.overlay_enabled {
+        if !self.effective_overlay_active() {
             return;
         }
         if let Some(sz) = self.live.frame_size {
@@ -2958,6 +3065,41 @@ impl AppState {
         }
         self.overlay_backend
             .update_scene(self.build_live_overlay_scene());
+    }
+
+    /// Publish an idle `StateSnapshot` (`monitoring = false`, `window_open = false`,
+    /// `craft_status = Idle`, `recommendation = None`) to the local read-only API when running.
+    fn publish_local_api_idle_state(&self) {
+        let Some(ref api) = self.local_api_server else {
+            return;
+        };
+        // TODO(Item 823 integration / Worker A): switch to `api.clear_to_idle(...)`
+        // once Worker A exposes a dedicated idle-clear method on `LocalApiServer`.
+        let frame_size = self.live.frame_size.unwrap_or((1920, 1080));
+        let bindings = local_api_bridge::build_bindings_snapshot_with_scale(
+            self.config.selected_job,
+            self.dat_snapshot.as_ref(),
+            frame_size,
+            self.config.roi_calibration,
+            self.live.buffer_to_game_scale,
+        );
+        let profile = self.effective_profile();
+        let idle_spec = craft_sim::damaged_waterway_component_preset(&profile);
+        let idle_state = craft_sim::ExpertState::initial(&idle_spec);
+        let (idle_snap, _) = local_api_bridge::build_state_snapshot(
+            self.live.monitoring,
+            false,
+            self.config.selected_job,
+            &profile,
+            &idle_spec,
+            &idle_state,
+            None,
+            false,
+            false,
+            None,
+            &bindings,
+        );
+        api.publish_state(idle_snap, None);
     }
 
     fn start_local_api(&mut self) {
@@ -3077,10 +3219,9 @@ impl AppState {
             Message::ToggleOverlay => {
                 self.overlay_enabled = !self.overlay_enabled;
                 self.config.overlay_enabled = self.overlay_enabled;
-                if !self.isolated_mode {
-                    self.overlay_backend.set_enabled(self.overlay_enabled);
-                }
-                if self.overlay_enabled {
+                let effective = self.effective_overlay_active();
+                self.overlay_backend.set_enabled(effective);
+                if effective {
                     self.sync_live_overlay_if_enabled();
                 }
                 self.persist_config();
@@ -3152,13 +3293,14 @@ impl AppState {
                 self.persist_config();
             }
             Message::RetryOverlay => {
-                if !self.isolated_mode {
-                    self.overlay_backend.set_enabled(false);
-                    self.overlay_backend.set_enabled(true);
-                }
                 self.overlay_enabled = true;
                 self.config.overlay_enabled = true;
-                self.sync_live_overlay_if_enabled();
+                self.overlay_backend.set_enabled(false);
+                let effective = self.effective_overlay_active();
+                if effective {
+                    self.overlay_backend.set_enabled(true);
+                    self.sync_live_overlay_if_enabled();
+                }
                 self.persist_config();
             }
             Message::SetCaptureBackendPreference(pref) => {
@@ -3947,6 +4089,7 @@ impl AppState {
                 self.chart_mode = ChartSourceMode::Live;
             }
         }
+        self.sync_telemetry_status_from_history_stats();
     }
 
     pub fn select_replay_session(&mut self, id: &str) {
@@ -3971,7 +4114,7 @@ impl AppState {
         }
     }
 
-    fn build_new_history_session(
+    pub(crate) fn build_new_history_session(
         &self,
         id: String,
         started_at: i64,
@@ -4948,13 +5091,35 @@ impl AppState {
         self.model_status_banner = Some("已取消加载模型".to_string());
     }
 
-    pub fn telemetry_status(&self) -> TelemetryClientStatus {
-        TelemetryClientStatus {
+    fn sync_telemetry_status_from_history_stats(&mut self) {
+        self.cached_telemetry_status = TelemetryClientStatus {
             opt_in: self.telemetry.is_opt_in(),
             pending_count: self.history_stats.pending_upload_count,
             uploaded_count: self.history_stats.uploaded_count,
             endpoint: self.telemetry.endpoint().to_string(),
+        };
+        self.telemetry_status_refreshed_at = Instant::now();
+    }
+
+    /// Explicitly refresh `cached_telemetry_status` from SQLite (`visible_storage_stats`).
+    pub fn refresh_telemetry_status_cache(&mut self) {
+        self.history_stats = self.history_db.visible_storage_stats().unwrap_or_default();
+        self.sync_telemetry_status_from_history_stats();
+    }
+
+    /// Refresh `cached_telemetry_status` only if the fallback TTL (`5s`) has elapsed.
+    pub fn refresh_telemetry_status_if_stale(&mut self) -> bool {
+        if self.telemetry_status_refreshed_at.elapsed() >= TELEMETRY_STATUS_CACHE_TTL {
+            self.refresh_telemetry_status_cache();
+            true
+        } else {
+            false
         }
+    }
+
+    /// Return the cached telemetry status (zero SQLite / `fs::metadata` I/O on UI render frames).
+    pub fn telemetry_status(&self) -> TelemetryClientStatus {
+        self.cached_telemetry_status.clone()
     }
 
     pub fn telemetry_model_info(&self) -> TelemetryModelInfo {

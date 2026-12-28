@@ -5,10 +5,12 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use eframe::egui;
 
 use craft_rl::{
     CollectibleGoalMode, ExpertOnlineSolver, ExpertSolveOutput, ExpertSolverConfig,
@@ -48,12 +50,36 @@ use crate::app_meta::{app_platform_host_config, ffxiv_window_selector};
 const CASTING_GATE_TIMEOUT_MS: u64 = 3_200;
 /// `.DAT` / `FFXIV.cfg` `mtime` hot-reload interval.
 const DAT_MTIME_POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// Background capture polling interval.
-const CAPTURE_POLL_INTERVAL_MS: u64 = 220;
+/// Background capture polling interval while synthesis window is open (active crafting).
+pub(crate) const CAPTURE_POLL_ACTIVE_MS: u64 = 220;
+/// Background capture polling interval while FF14 is connected/visible but not crafting.
+pub(crate) const CAPTURE_POLL_IDLE_MS: u64 = 550;
+/// Background capture polling interval when FF14 window is missing, hidden, or minimized.
+pub(crate) const CAPTURE_POLL_MISSING_OR_HIDDEN_MS: u64 = 1_000;
+/// Bounded UI-thread grace window when stopping the worker before handing off to a detached reaper.
+const STOP_WORKER_GRACE_MS: u64 = 75;
+/// Minimum interval between `target_geometry()` foreground refreshes when capture is succeeding.
+const TARGET_GEOMETRY_POLL_INTERVAL: Duration = Duration::from_millis(1_000);
 /// Idle background Character window (`C`) stats OCR polling interval.
 const CHARACTER_STATS_POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// Window reconnect retry interval when FF14 is not yet open.
-const RECONNECT_RETRY_MS: u64 = 1_500;
+
+/// Compute dynamic worker capture poll interval (ms):
+/// - `220ms` when synthesis window is open (snaps back immediately on opening),
+/// - `550ms` when FF14 is connected & visible but idle (`!window_open`),
+/// - `1000ms` when FF14 window is missing, hidden, or minimized.
+pub(crate) fn compute_worker_poll_interval_ms(
+    window_connected: bool,
+    window_visible: bool,
+    synthesis_window_open: bool,
+) -> u64 {
+    if !window_connected || !window_visible {
+        CAPTURE_POLL_MISSING_OR_HIDDEN_MS
+    } else if synthesis_window_open {
+        CAPTURE_POLL_ACTIVE_MS
+    } else {
+        CAPTURE_POLL_IDLE_MS
+    }
+}
 
 /// Explicit turn-tracking drive mode (visible in logs and diagnostics; never silently mixed).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -343,12 +369,47 @@ struct CachedOnlineSolver {
     solver: ExpertOnlineSolver,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProfileLookupKey {
+    job: DoHJob,
+    level: u8,
+    craftsmanship: u16,
+    control: u16,
+    cp: u16,
+    manipulation: bool,
+    specialist: bool,
+    splendorous_good_bonus: bool,
+}
+
+impl ProfileLookupKey {
+    fn from_cfg(cfg: &SharedWorkerConfig) -> Self {
+        let (craftsmanship, control, cp) = cfg.profile.effective_stats();
+        Self {
+            job: cfg.job,
+            level: cfg.profile.level,
+            craftsmanship,
+            control,
+            cp,
+            manipulation: cfg.profile.manipulation,
+            specialist: cfg.profile.is_specialist(),
+            splendorous_good_bonus: cfg.profile.splendorous_good_bonus,
+        }
+    }
+}
+
 /// Headlessly unit-testable capture-observation -> tracker -> casting-gate -> RL-PUCT solver
 /// -> single-source-of-truth `CraftSessionMachine` pipeline.
 pub struct LiveCopilotPipeline {
     tracker: ExpertStateTracker,
     limits_stabilizer: RecipeLimitsStabilizer,
     recipe_initialized: bool,
+    /// Locked `(stabilized_limits, profile_key)` so `LimitsDecision::Keep` frames skip
+    /// rescanning 11,000+ recipes and preserve online tracker calibration & session `max_cp`.
+    locked_recipe_lookup: Option<((u32, u32, u16), ProfileLookupKey)>,
+    /// Monotonically observed max CP for the active craft session (survives transient `obs.cp == None`).
+    session_observed_max_cp: Option<u16>,
+    /// Whether the previous frame used an explicit `cfg.pinned_spec`.
+    last_used_pinned_spec: bool,
     cached_solver: Option<CachedOnlineSolver>,
     session_machine: CraftSessionMachine,
     cached_solve: Option<ExpertSolveOutput>,
@@ -372,6 +433,9 @@ impl LiveCopilotPipeline {
             tracker: ExpertStateTracker::new(init_spec),
             limits_stabilizer: RecipeLimitsStabilizer::new(),
             recipe_initialized: false,
+            locked_recipe_lookup: None,
+            session_observed_max_cp: None,
+            last_used_pinned_spec: false,
             cached_solver: None,
             session_machine: CraftSessionMachine::new(),
             cached_solve: None,
@@ -411,21 +475,34 @@ impl LiveCopilotPipeline {
             && p.max > 0
             && d.max > 0
             && d.max <= 120
-            && let Some(spec) = identify_recipe_from_limits_with_layout(
-                (p.max, q.max, d.max as u16),
+        {
+            let cur_limits = (p.max, q.max, d.max as u16);
+            let cur_profile_key = ProfileLookupKey::from_cfg(cfg);
+            if self.recipe_initialized
+                && !self.last_used_pinned_spec
+                && self.locked_recipe_lookup == Some((cur_limits, cur_profile_key))
+            {
+                return self
+                    .tracker
+                    .spec()
+                    .stellar_steady_hand_charges
+                    .max(self.tracker.spec().material_miracle_charges);
+            }
+            if let Some(spec) = identify_recipe_from_limits_with_layout(
+                cur_limits,
                 &cfg.profile,
                 Some(cfg.job),
                 obs.cp,
                 obs.condition,
                 true,
                 layout_kind.as_collectable_hint(),
-            )
-        {
-            let max_c = spec
-                .stellar_steady_hand_charges
-                .max(spec.material_miracle_charges);
-            if max_c > 0 {
-                return max_c;
+            ) {
+                let max_c = spec
+                    .stellar_steady_hand_charges
+                    .max(spec.material_miracle_charges);
+                if max_c > 0 {
+                    return max_c;
+                }
             }
         }
         self.tracker
@@ -446,6 +523,9 @@ impl LiveCopilotPipeline {
         self.sync_lock_flags(tr.lock_recipe_limits);
         self.limits_stabilizer.clear();
         self.recipe_initialized = false;
+        self.locked_recipe_lookup = None;
+        self.session_observed_max_cp = None;
+        self.last_used_pinned_spec = false;
         self.reset_solver_search_cache();
         self.cached_solve = None;
         self.cached_solve_step = None;
@@ -564,6 +644,9 @@ impl LiveCopilotPipeline {
             self.tracker.reset();
             self.limits_stabilizer.clear();
             self.recipe_initialized = false;
+            self.locked_recipe_lookup = None;
+            self.session_observed_max_cp = None;
+            self.last_used_pinned_spec = false;
             self.reset_solver_search_cache();
             let _ = self
                 .session_machine
@@ -616,6 +699,9 @@ impl LiveCopilotPipeline {
                 let _ = self.tracker.ingest_observation(&obs);
                 self.limits_stabilizer.clear();
                 self.recipe_initialized = false;
+                self.locked_recipe_lookup = None;
+                self.session_observed_max_cp = None;
+                self.last_used_pinned_spec = false;
                 self.reset_solver_search_cache();
                 self.cached_solve = None;
                 self.cached_solve_step = None;
@@ -734,6 +820,16 @@ impl LiveCopilotPipeline {
         // 2. Update recipe spec from pinned manual override or live observation limits.
         //    Manual stats / CP / toggle edits unconditionally overwrite `spec` (higher OR lower)
         //    and trigger memory-only re-solve (zero DB writes while idle).
+        let cur_profile_key = ProfileLookupKey::from_cfg(cfg);
+        if let Some(obs_cp) = obs.cp {
+            let seen_max = obs_cp.max.max(obs_cp.current).min(u32::from(u16::MAX)) as u16;
+            if seen_max > 0 {
+                self.session_observed_max_cp = Some(
+                    self.session_observed_max_cp
+                        .map_or(seen_max, |prev| prev.max(seen_max)),
+                );
+            }
+        }
         let prev_spec_snapshot = (
             self.tracker.spec().base_progress,
             self.tracker.spec().base_quality,
@@ -761,8 +857,18 @@ impl LiveCopilotPipeline {
                 self.tracker.set_spec(pinned.clone());
                 forced_resolve = true;
             }
+            self.locked_recipe_lookup = None;
+            self.last_used_pinned_spec = true;
             self.recipe_initialized = true;
         } else {
+            let prev_profile_cp = self.locked_recipe_lookup.map(|(_, k)| k.cp);
+            let manual_cp_edited =
+                prev_profile_cp.is_some_and(|prev_cp| prev_cp != cur_profile_key.cp);
+            if manual_cp_edited {
+                self.session_observed_max_cp = None;
+            }
+
+            let mut skip_recipe_rescan = false;
             let stabilized_limits = match decision {
                 LimitsDecision::Switch { limits, is_initial } => {
                     if !is_initial {
@@ -772,57 +878,103 @@ impl LiveCopilotPipeline {
                         self.clear_casting_gate(true);
                         forced_resolve = true;
                     }
+                    self.locked_recipe_lookup = None;
+                    self.session_observed_max_cp = obs
+                        .cp
+                        .map(|c| c.max.max(c.current).min(u32::from(u16::MAX)) as u16)
+                        .filter(|&v| v > 0);
                     Some(limits)
                 }
-                LimitsDecision::Keep { limits } => Some(limits),
+                LimitsDecision::Keep { limits } => {
+                    if self.recipe_initialized
+                        && !self.last_used_pinned_spec
+                        && self.locked_recipe_lookup == Some((limits, cur_profile_key))
+                    {
+                        // Fast path: recipe & profile are locked on `LimitsDecision::Keep`.
+                        // Do NOT rescan all 11,000+ recipes or overwrite online efficiency calibration;
+                        // only monotonically lift `max_cp` if food/potion CP just became readable.
+                        if let Some(obs_max_cp) = self.session_observed_max_cp
+                            && obs_max_cp > self.tracker.spec().max_cp
+                        {
+                            let mut updated = self.tracker.spec().clone();
+                            updated.max_cp = obs_max_cp;
+                            self.tracker.set_spec(updated);
+                            forced_resolve = true;
+                        }
+                        skip_recipe_rescan = true;
+                        None
+                    } else {
+                        Some(limits)
+                    }
+                }
                 LimitsDecision::NoneYet | LimitsDecision::IgnoreGlitch { .. } => None,
             };
-            if let Some(limits) = stabilized_limits
-                && let Some(spec) = identify_recipe_from_limits_with_layout(
-                    limits,
-                    &cfg.profile,
-                    Some(cfg.job),
-                    obs.cp,
-                    obs.condition,
-                    true,
-                    layout_kind.as_collectable_hint(),
-                )
-            {
-                self.tracker.set_spec(spec);
-                self.recipe_initialized = true;
-            } else if !self.recipe_initialized
-                && let (Some(p), Some(q)) = (obs.progress, obs.quality)
-                && p.max > 0
-                && let Some(spec) = identify_recipe_from_pq_with_layout(
-                    (p.max, q.max),
-                    &cfg.profile,
-                    Some(cfg.job),
-                    obs.cp,
-                    obs.condition,
-                    true,
-                    layout_kind.as_collectable_hint(),
-                )
-            {
-                let inferred_limits = (spec.max_progress, spec.max_quality, spec.max_durability);
-                let _ = self
-                    .limits_stabilizer
-                    .observe_with_opening(Some(inferred_limits), raw_is_opening);
-                self.tracker.set_spec(spec);
-                self.recipe_initialized = true;
-                forced_resolve = true;
-            } else if self.recipe_initialized {
-                let (_, _, eff_cp) = cfg.profile.effective_stats();
-                if self.tracker.spec().specialist != cfg.profile.is_specialist()
-                    || self.tracker.spec().splendorous_good_bonus
-                        != cfg.profile.splendorous_good_bonus
-                    || self.tracker.spec().max_cp != eff_cp
+
+            if !skip_recipe_rescan {
+                let effective_obs_cp = obs.cp.or_else(|| {
+                    (!manual_cp_edited)
+                        .then_some(self.session_observed_max_cp)
+                        .flatten()
+                        .map(|m| vision::ValuePair::new(u32::from(m), u32::from(m)))
+                });
+                if let Some(limits) = stabilized_limits
+                    && let Some(spec) = identify_recipe_from_limits_with_layout(
+                        limits,
+                        &cfg.profile,
+                        Some(cfg.job),
+                        effective_obs_cp,
+                        obs.condition,
+                        true,
+                        layout_kind.as_collectable_hint(),
+                    )
                 {
-                    let mut updated = self.tracker.spec().clone();
-                    updated.specialist = cfg.profile.is_specialist();
-                    updated.splendorous_good_bonus = cfg.profile.splendorous_good_bonus;
-                    updated.max_cp = eff_cp;
-                    self.tracker.set_spec(updated);
+                    self.tracker.set_spec(spec);
+                    self.locked_recipe_lookup = Some((limits, cur_profile_key));
+                    self.last_used_pinned_spec = false;
+                    self.recipe_initialized = true;
+                } else if !self.recipe_initialized
+                    && let (Some(p), Some(q)) = (obs.progress, obs.quality)
+                    && p.max > 0
+                    && let Some(spec) = identify_recipe_from_pq_with_layout(
+                        (p.max, q.max),
+                        &cfg.profile,
+                        Some(cfg.job),
+                        effective_obs_cp,
+                        obs.condition,
+                        true,
+                        layout_kind.as_collectable_hint(),
+                    )
+                {
+                    let inferred_limits =
+                        (spec.max_progress, spec.max_quality, spec.max_durability);
+                    let _ = self
+                        .limits_stabilizer
+                        .observe_with_opening(Some(inferred_limits), raw_is_opening);
+                    self.tracker.set_spec(spec);
+                    self.locked_recipe_lookup = Some((inferred_limits, cur_profile_key));
+                    self.last_used_pinned_spec = false;
+                    self.recipe_initialized = true;
                     forced_resolve = true;
+                } else if self.recipe_initialized {
+                    let (_, _, eff_cp) = cfg.profile.effective_stats();
+                    let desired_max_cp = if manual_cp_edited {
+                        eff_cp
+                    } else {
+                        eff_cp.max(self.session_observed_max_cp.unwrap_or(0))
+                    };
+                    if self.tracker.spec().specialist != cfg.profile.is_specialist()
+                        || self.tracker.spec().splendorous_good_bonus
+                            != cfg.profile.splendorous_good_bonus
+                        || self.tracker.spec().max_cp != desired_max_cp
+                    {
+                        let mut updated = self.tracker.spec().clone();
+                        updated.specialist = cfg.profile.is_specialist();
+                        updated.splendorous_good_bonus = cfg.profile.splendorous_good_bonus;
+                        updated.max_cp = desired_max_cp;
+                        self.tracker.set_spec(updated);
+                        forced_resolve = true;
+                    }
+                    self.last_used_pinned_spec = false;
                 }
             }
         }
@@ -1291,6 +1443,9 @@ impl LiveCopilotPipeline {
                 .as_ref()
                 .expect("solver initialized")
                 .solver;
+            // TODO(Item 823 integration / Worker B): switch to
+            // `solver.solve_with_cancel(&state_copy, &spec_copy, stop_flag)` once Worker B
+            // exposes cooperative cancellation on `ExpertOnlineSolver`.
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 solver.solve(&state_copy, &spec_copy)
             })) {
@@ -1637,15 +1792,30 @@ pub struct CharacterStatsSyncResult {
     pub confidence: f32,
 }
 
+struct FlagOnDrop(Arc<AtomicBool>);
+
+impl Drop for FlagOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Real background runtime bridge connecting `platform`, `vision`,
 /// `craft-sim`, `craft-rl`, `craft-session`, `rl-models`, and `local-api`.
 pub struct LiveCraftRuntime {
     backend_name: &'static str,
     model_store: Arc<ActiveModelStore>,
     stop_flag: Option<Arc<AtomicBool>>,
+    worker_finished: Option<Arc<AtomicBool>>,
     shared_cfg: Option<Arc<Mutex<SharedWorkerConfig>>>,
     worker_rx: Option<Receiver<RuntimeUpdate>>,
     worker_handle: Option<JoinHandle<()>>,
+    /// Optional `egui::Context` wake handle shared with the worker so every real
+    /// `RuntimeUpdate` immediately wakes the UI via `ctx.request_repaint()`.
+    wake_ctx: Arc<Mutex<Option<egui::Context>>>,
+    /// Receivers from workers handed off to a detached reaper thread during non-blocking stop,
+    /// kept alive until disconnected so any late `SessionDisconnected` persists cleanly.
+    draining_rx: Vec<Receiver<RuntimeUpdate>>,
 }
 
 impl Drop for LiveCraftRuntime {
@@ -1662,9 +1832,12 @@ impl LiveCraftRuntime {
             backend_name,
             model_store,
             stop_flag: None,
+            worker_finished: None,
             shared_cfg: None,
             worker_rx: None,
             worker_handle: None,
+            wake_ctx: Arc::new(Mutex::new(None)),
+            draining_rx: Vec::new(),
         }
     }
 
@@ -1676,47 +1849,102 @@ impl LiveCraftRuntime {
         self.worker_handle.is_some()
     }
 
+    /// Attach an `egui::Context` wake handle so the background worker wakes the UI
+    /// immediately whenever it emits a `RuntimeUpdate` (event-driven UI repaint).
+    pub fn set_wake_ctx(&self, ctx: egui::Context) {
+        if let Ok(mut guard) = self.wake_ctx.lock() {
+            *guard = Some(ctx);
+        }
+    }
+
     /// Start the strictly read-only background capture + vision + SH-Det solver thread.
     pub fn start_worker(&mut self, initial_cfg: SharedWorkerConfig) {
         let _ = self.stop_worker();
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
         let shared = Arc::new(Mutex::new(initial_cfg.clone()));
         let shared_bg = Arc::clone(&shared);
         let model_store_bg = Arc::clone(&self.model_store);
+        let wake_ctx_bg = Arc::clone(&self.wake_ctx);
         let (tx, rx) = mpsc::channel();
 
         let handle = thread::Builder::new()
             .name("icexiv-live-worker".to_string())
             .spawn(move || {
-                run_worker_loop(stop_bg, shared_bg, model_store_bg, tx, initial_cfg);
+                let _done_guard = FlagOnDrop(finished_bg);
+                run_worker_loop(
+                    stop_bg,
+                    shared_bg,
+                    model_store_bg,
+                    tx,
+                    wake_ctx_bg,
+                    initial_cfg,
+                );
             })
             .ok();
 
         self.stop_flag = Some(stop);
+        self.worker_finished = Some(finished);
         self.shared_cfg = Some(shared);
         self.worker_rx = Some(rx);
         self.worker_handle = handle;
     }
 
-    /// Stop the background worker cleanly, join its thread, and return any final queued
-    /// updates (including the `SessionDisconnected` finalization op) so the caller can
-    /// persist them to SQLite synchronously.
+    /// Stop the background worker WITHOUT freezing the UI thread:
+    /// sets `stop = true`, polls completion for a short bounded grace window (`<= 75ms`)
+    /// draining any queued final updates, and if the worker is still unwinding (e.g. blocked
+    /// inside an OS capture call), hands `handle.join()` off to a tiny detached reaper thread.
     pub fn stop_worker(&mut self) -> Vec<RuntimeUpdate> {
         if let Some(flag) = self.stop_flag.take() {
-            flag.store(true, Ordering::Relaxed);
+            flag.store(true, Ordering::Release);
         }
-        if let Some(handle) = self.worker_handle.take() {
-            let _ = handle.join();
-        }
+        let finished = self.worker_finished.take();
+        let handle = self.worker_handle.take();
+        let rx = self.worker_rx.take();
+        self.shared_cfg = None;
+
         let mut final_updates = Vec::new();
-        if let Some(rx) = self.worker_rx.take() {
+        if let Some(handle) = handle {
+            let deadline = Instant::now() + Duration::from_millis(STOP_WORKER_GRACE_MS);
+            let mut exited = finished.as_ref().is_some_and(|f| f.load(Ordering::Acquire));
+            while !exited && Instant::now() < deadline {
+                if let Some(ref rx_ref) = rx {
+                    while let Ok(msg) = rx_ref.try_recv() {
+                        final_updates.push(msg);
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+                exited = finished.as_ref().is_some_and(|f| f.load(Ordering::Acquire));
+            }
+            if exited {
+                let _ = handle.join();
+                if let Some(rx) = rx {
+                    while let Ok(msg) = rx.try_recv() {
+                        final_updates.push(msg);
+                    }
+                }
+            } else {
+                // Worker is still unwinding past the UI grace window; reap off-thread so the UI NEVER freezes.
+                let _ = thread::Builder::new()
+                    .name("icexiv-worker-reaper".to_string())
+                    .spawn(move || {
+                        let _ = handle.join();
+                    });
+                if let Some(rx) = rx {
+                    while let Ok(msg) = rx.try_recv() {
+                        final_updates.push(msg);
+                    }
+                    self.draining_rx.push(rx);
+                }
+            }
+        } else if let Some(rx) = rx {
             while let Ok(msg) = rx.try_recv() {
                 final_updates.push(msg);
             }
         }
-        self.shared_cfg = None;
         final_updates
     }
 
@@ -1729,14 +1957,24 @@ impl LiveCraftRuntime {
         }
     }
 
-    /// Drain all pending updates from the background worker (non-blocking).
+    /// Drain all pending updates from the active worker and any unwinding reaped worker (non-blocking).
     pub fn drain_updates(&mut self) -> Vec<RuntimeUpdate> {
         let mut out = Vec::new();
-        let Some(ref rx) = self.worker_rx else {
-            return out;
-        };
-        while let Ok(msg) = rx.try_recv() {
-            out.push(msg);
+        if !self.draining_rx.is_empty() {
+            self.draining_rx.retain(|rx| {
+                loop {
+                    match rx.try_recv() {
+                        Ok(msg) => out.push(msg),
+                        Err(TryRecvError::Empty) => return true,
+                        Err(TryRecvError::Disconnected) => return false,
+                    }
+                }
+            });
+        }
+        if let Some(ref rx) = self.worker_rx {
+            while let Ok(msg) = rx.try_recv() {
+                out.push(msg);
+            }
         }
         out
     }
@@ -1800,16 +2038,35 @@ fn sleep_interruptible(stop: &AtomicBool, total_ms: u64) {
     }
 }
 
+fn send_worker_update(
+    tx: &mpsc::Sender<RuntimeUpdate>,
+    wake_ctx: &Mutex<Option<egui::Context>>,
+    upd: RuntimeUpdate,
+) -> bool {
+    let ok = tx.send(upd).is_ok();
+    if ok
+        && let Ok(guard) = wake_ctx.lock()
+        && let Some(ref ctx) = *guard
+    {
+        ctx.request_repaint();
+    }
+    ok
+}
+
 fn run_worker_loop(
     stop: Arc<AtomicBool>,
     shared_cfg: Arc<Mutex<SharedWorkerConfig>>,
     model_store: Arc<ActiveModelStore>,
     tx: mpsc::Sender<RuntimeUpdate>,
+    wake_ctx: Arc<Mutex<Option<egui::Context>>>,
     init_cfg: SharedWorkerConfig,
 ) {
     let mut applied_capture_pref = init_cfg.capture_backend_preference;
     let mut capturer =
         default_window_capturer_with_preference(app_platform_host_config(), applied_capture_pref);
+    // TODO(Item 823 integration / Worker A): attach stop flag via
+    // `capturer.set_stop_flag(Arc::clone(&stop))` once Worker A exposes cooperative
+    // capture cancellation on `WindowCapturer`.
     let mut reader = SynthesisFrameReader::default();
     let exp_reader = ExpBarReader::default();
     let char_stats_reader = CharacterStatsReader::default();
@@ -1826,6 +2083,9 @@ fn run_worker_loop(
     let mut last_calibration = init_cfg.calibration;
     let mut character_panel_open = false;
     let mut last_character_stats: Option<CharacterStatsReading> = None;
+    // Cached foreground state to avoid duplicate `target_geometry()` IPC calls on every 220ms frame.
+    let mut cached_target_is_foreground = true;
+    let mut last_geometry_poll: Option<Instant> = None;
 
     let init_spec = init_cfg
         .pinned_spec
@@ -1853,6 +2113,7 @@ fn run_worker_loop(
                 capturer.disconnect();
                 connected_info = None;
                 last_not_found_reported = false;
+                last_geometry_poll = None;
             }
         }
 
@@ -1873,6 +2134,7 @@ fn run_worker_loop(
         reader.known_max_cp = Some(u32::from(eff_cp));
 
         // 1. Ensure connected to FF14 window.
+        let mut connected_this_iter = false;
         if connected_info.is_none() {
             match capturer.connect(&ffxiv_window_selector()) {
                 Ok(info) => {
@@ -1903,41 +2165,62 @@ fn run_worker_loop(
                         info.title.clone(),
                         info.process_path.clone(),
                     ));
+                    connected_this_iter = true;
+                    cached_target_is_foreground = true;
+                    last_geometry_poll = Some(Instant::now());
                     last_not_found_reported = false;
-                    let _ = tx.send(RuntimeUpdate::WindowStatus {
-                        connected: true,
-                        backend: capturer.backend_name().to_string(),
-                        window_size: (info.width > 0 && info.height > 0)
-                            .then_some((info.width, info.height)),
-                        process_path: info.process_path.clone(),
-                        detail: format!("已连接 FF14（{}×{}）", info.width, info.height),
-                    });
+                    let _ = send_worker_update(
+                        &tx,
+                        &wake_ctx,
+                        RuntimeUpdate::WindowStatus {
+                            connected: true,
+                            backend: capturer.backend_name().to_string(),
+                            window_size: (info.width > 0 && info.height > 0)
+                                .then_some((info.width, info.height)),
+                            process_path: info.process_path.clone(),
+                            detail: format!("已连接 FF14（{}×{}）", info.width, info.height),
+                        },
+                    );
                 }
                 Err(PlatformError::WindowNotFound(_)) => {
                     if !last_not_found_reported {
                         last_not_found_reported = true;
-                        let _ = tx.send(RuntimeUpdate::WindowStatus {
-                            connected: false,
-                            backend: capturer.backend_name().to_string(),
-                            window_size: None,
-                            process_path: None,
-                            detail: "未检测到 FF14 窗口，启动游戏后自动连接".to_string(),
-                        });
+                        let _ = send_worker_update(
+                            &tx,
+                            &wake_ctx,
+                            RuntimeUpdate::WindowStatus {
+                                connected: false,
+                                backend: capturer.backend_name().to_string(),
+                                window_size: None,
+                                process_path: None,
+                                detail: "未检测到 FF14 窗口，启动游戏后自动连接".to_string(),
+                            },
+                        );
                     }
-                    sleep_interruptible(&stop, RECONNECT_RETRY_MS);
+                    sleep_interruptible(
+                        &stop,
+                        compute_worker_poll_interval_ms(false, false, false),
+                    );
                     continue;
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    let _ = tx.send(RuntimeUpdate::WindowStatus {
-                        connected: false,
-                        backend: capturer.backend_name().to_string(),
-                        window_size: None,
-                        process_path: None,
-                        detail: format!("抓帧初始化失败：{msg}"),
-                    });
-                    let _ = tx.send(RuntimeUpdate::Error(msg));
-                    sleep_interruptible(&stop, RECONNECT_RETRY_MS);
+                    let _ = send_worker_update(
+                        &tx,
+                        &wake_ctx,
+                        RuntimeUpdate::WindowStatus {
+                            connected: false,
+                            backend: capturer.backend_name().to_string(),
+                            window_size: None,
+                            process_path: None,
+                            detail: format!("抓帧初始化失败：{msg}"),
+                        },
+                    );
+                    let _ = send_worker_update(&tx, &wake_ctx, RuntimeUpdate::Error(msg));
+                    sleep_interruptible(
+                        &stop,
+                        compute_worker_poll_interval_ms(false, false, false),
+                    );
                     continue;
                 }
             }
@@ -1964,10 +2247,15 @@ fn run_worker_loop(
             Ok(f) => {
                 if transient_capture_failures > 0 {
                     transient_capture_failures = 0;
-                    let _ = tx.send(RuntimeUpdate::WindowVisibility {
-                        visible: true,
-                        detail: "已恢复游戏画面捕获".to_string(),
-                    });
+                    last_geometry_poll = None;
+                    let _ = send_worker_update(
+                        &tx,
+                        &wake_ctx,
+                        RuntimeUpdate::WindowVisibility {
+                            visible: true,
+                            detail: "已恢复游戏画面捕获".to_string(),
+                        },
+                    );
                 }
                 f
             }
@@ -1975,54 +2263,83 @@ fn run_worker_loop(
                 transient_capture_failures = 0;
                 capturer.disconnect();
                 connected_info = None;
+                last_geometry_poll = None;
                 reader.reset_live_offset();
                 char_stats_debouncer.reset();
                 character_panel_open = false;
                 last_character_stats = None;
                 let tr = pipeline.disconnect(unix_timestamp_ms());
                 if !tr.persist_ops.is_empty() {
-                    let _ = tx.send(RuntimeUpdate::SessionDisconnected(Box::new(tr)));
+                    let _ = send_worker_update(
+                        &tx,
+                        &wake_ctx,
+                        RuntimeUpdate::SessionDisconnected(Box::new(tr)),
+                    );
                 }
-                let _ = tx.send(RuntimeUpdate::WindowStatus {
-                    connected: false,
-                    backend: capturer.backend_name().to_string(),
-                    window_size: None,
-                    process_path: None,
-                    detail: "FF14 窗口已关闭，重新启动游戏后自动连接".to_string(),
-                });
-                sleep_interruptible(&stop, 800);
+                let _ = send_worker_update(
+                    &tx,
+                    &wake_ctx,
+                    RuntimeUpdate::WindowStatus {
+                        connected: false,
+                        backend: capturer.backend_name().to_string(),
+                        window_size: None,
+                        process_path: None,
+                        detail: "FF14 窗口已关闭，重新启动游戏后自动连接".to_string(),
+                    },
+                );
+                sleep_interruptible(&stop, compute_worker_poll_interval_ms(false, false, false));
                 continue;
             }
             Err(err) => {
-                let window_still_exists = capturer.target_geometry().ok().flatten().is_some();
+                let geom = capturer.target_geometry().ok().flatten();
+                let window_still_exists = geom.is_some();
+                if let Some(g) = geom {
+                    cached_target_is_foreground = g.is_foreground;
+                    last_geometry_poll = Some(Instant::now());
+                } else {
+                    last_geometry_poll = None;
+                }
                 transient_capture_failures = transient_capture_failures.saturating_add(1);
                 if window_still_exists || transient_capture_failures < TRANSIENT_FAILURE_TOLERANCE {
-                    let _ = tx.send(RuntimeUpdate::WindowVisibility {
-                        visible: false,
-                        detail: "游戏窗口暂不可见或已最小化（已保留当前制作状态）".to_string(),
-                    });
-                    sleep_interruptible(&stop, 300);
+                    let _ = send_worker_update(
+                        &tx,
+                        &wake_ctx,
+                        RuntimeUpdate::WindowVisibility {
+                            visible: false,
+                            detail: "游戏窗口暂不可见或已最小化（已保留当前制作状态）".to_string(),
+                        },
+                    );
+                    sleep_interruptible(&stop, compute_worker_poll_interval_ms(true, false, false));
                     continue;
                 }
                 transient_capture_failures = 0;
                 capturer.disconnect();
                 connected_info = None;
+                last_geometry_poll = None;
                 reader.reset_live_offset();
                 char_stats_debouncer.reset();
                 character_panel_open = false;
                 last_character_stats = None;
                 let tr = pipeline.disconnect(unix_timestamp_ms());
                 if !tr.persist_ops.is_empty() {
-                    let _ = tx.send(RuntimeUpdate::SessionDisconnected(Box::new(tr)));
+                    let _ = send_worker_update(
+                        &tx,
+                        &wake_ctx,
+                        RuntimeUpdate::SessionDisconnected(Box::new(tr)),
+                    );
                 }
-                let _ = tx.send(RuntimeUpdate::WindowStatus {
-                    connected: false,
-                    backend: capturer.backend_name().to_string(),
-                    window_size: None,
-                    process_path: None,
-                    detail: format!("游戏窗口连接已断开，正在重连… ({err})"),
-                });
-                sleep_interruptible(&stop, 800);
+                let _ = send_worker_update(
+                    &tx,
+                    &wake_ctx,
+                    RuntimeUpdate::WindowStatus {
+                        connected: false,
+                        backend: capturer.backend_name().to_string(),
+                        window_size: None,
+                        process_path: None,
+                        detail: format!("游戏窗口连接已断开，正在重连… ({err})"),
+                    },
+                );
+                sleep_interruptible(&stop, compute_worker_poll_interval_ms(false, false, false));
                 continue;
             }
         };
@@ -2030,31 +2347,46 @@ fn run_worker_loop(
         let capture_ms = captured.elapsed.as_secs_f32() * 1000.0;
         let frame_size = captured.image.dimensions();
         let buffer_to_game_scale = captured.buffer_to_game_scale;
-        let target_is_foreground = capturer
-            .target_geometry()
-            .ok()
-            .flatten()
-            .map(|g| g.is_foreground)
-            .unwrap_or(true);
-        if last_frame_size.is_some_and(|prev| prev != frame_size) {
+        let frame_size_changed = last_frame_size.is_some_and(|prev| prev != frame_size);
+        if frame_size_changed {
             reader.reset_live_offset();
             gcd_detector_key = None;
+            last_geometry_poll = None;
         }
         last_frame_size = Some(frame_size);
 
+        // Avoid duplicate per-frame `target_geometry()` IPC calls when geometry is already known
+        // for this frame or freshly polled within `TARGET_GEOMETRY_POLL_INTERVAL`.
+        // TODO(Item 823 integration / Worker A): read cached frame geometry directly from
+        // `CapturePipeline` once Worker A populates it during `capture_frame()`.
+        let should_poll_geometry = !connected_this_iter
+            && (frame_size_changed
+                || last_geometry_poll.is_none_or(|t| t.elapsed() >= TARGET_GEOMETRY_POLL_INTERVAL));
+        if should_poll_geometry {
+            if let Ok(Some(g)) = capturer.target_geometry() {
+                cached_target_is_foreground = g.is_foreground;
+            }
+            last_geometry_poll = Some(Instant::now());
+        }
+        let target_is_foreground = cached_target_is_foreground;
+
         let Some(ref snap) = local_snapshot else {
             let proc_path = connected_info.as_ref().and_then(|(_, _, p)| p.clone());
-            let _ = tx.send(RuntimeUpdate::WindowStatus {
-                connected: true,
-                backend: captured.backend_name.to_string(),
-                window_size: Some(frame_size),
-                process_path: proc_path,
-                detail: format!(
-                    "已连接 FF14（{}×{}），请在「设置」指定 FF14 角色配置目录以启用画面识别",
-                    frame_size.0, frame_size.1
-                ),
-            });
-            sleep_interruptible(&stop, 800);
+            let _ = send_worker_update(
+                &tx,
+                &wake_ctx,
+                RuntimeUpdate::WindowStatus {
+                    connected: true,
+                    backend: captured.backend_name.to_string(),
+                    window_size: Some(frame_size),
+                    process_path: proc_path,
+                    detail: format!(
+                        "已连接 FF14（{}×{}），请在「设置」指定 FF14 角色配置目录以启用画面识别",
+                        frame_size.0, frame_size.1
+                    ),
+                },
+            );
+            sleep_interruptible(&stop, compute_worker_poll_interval_ms(true, false, false));
             continue;
         };
 
@@ -2108,10 +2440,14 @@ fn run_worker_loop(
                     && let Some(synced) =
                         char_stats_debouncer.observe(target_job, target_level, &char_reading)
                 {
-                    let _ = tx.send(RuntimeUpdate::AutoSyncedCharacterStats {
-                        job: target_job,
-                        stats: synced,
-                    });
+                    let _ = send_worker_update(
+                        &tx,
+                        &wake_ctx,
+                        RuntimeUpdate::AutoSyncedCharacterStats {
+                            job: target_job,
+                            stats: synced,
+                        },
+                    );
                 }
             }
         } else {
@@ -2142,7 +2478,7 @@ fn run_worker_loop(
         };
 
         let on_solve_start = |step: u16| {
-            let _ = tx.send(RuntimeUpdate::PendingSolve { step });
+            let _ = send_worker_update(&tx, &wake_ctx, RuntimeUpdate::PendingSolve { step });
         };
 
         let rl_eval = model_store.current().map(|m| Arc::clone(&m.evaluator));
@@ -2186,6 +2522,7 @@ fn run_worker_loop(
             None
         };
 
+        let synthesis_window_open = read_out.observation.window_open;
         match pipeline.ingest_sample_with_duty(
             captured.backend_name.as_ref(),
             win_title,
@@ -2267,21 +2604,26 @@ fn run_worker_loop(
                     api.publish_state(api_snap, ended);
                 }
 
-                if tx.send(RuntimeUpdate::Sampled(Box::new(payload))).is_err() {
+                if !send_worker_update(&tx, &wake_ctx, RuntimeUpdate::Sampled(Box::new(payload))) {
                     break;
                 }
             }
             Err(err) => {
-                let _ = tx.send(RuntimeUpdate::Error(err));
+                let _ = send_worker_update(&tx, &wake_ctx, RuntimeUpdate::Error(err));
             }
         }
 
-        sleep_interruptible(&stop, CAPTURE_POLL_INTERVAL_MS);
+        let poll_ms = compute_worker_poll_interval_ms(true, true, synthesis_window_open);
+        sleep_interruptible(&stop, poll_ms);
     }
 
     let tr = pipeline.disconnect(unix_timestamp_ms());
     if !tr.persist_ops.is_empty() {
-        let _ = tx.send(RuntimeUpdate::SessionDisconnected(Box::new(tr)));
+        let _ = send_worker_update(
+            &tx,
+            &wake_ctx,
+            RuntimeUpdate::SessionDisconnected(Box::new(tr)),
+        );
     }
     capturer.disconnect();
 }

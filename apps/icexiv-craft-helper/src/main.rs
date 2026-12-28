@@ -367,11 +367,12 @@ impl DesktopApp {
         sim_scene: SimScene,
     ) -> Self {
         setup_fonts(&cc.egui_ctx);
-        let state = if sim_mode {
+        let mut state = if sim_mode {
             AppState::new_for_sim(sim_scene)
         } else {
             AppState::new_for_gui(updated_from)
         };
+        state.set_egui_ctx(cc.egui_ctx.clone());
         let last_theme = state.config.theme_mode;
         apply_theme(&cc.egui_ctx, last_theme);
         Self { state, last_theme }
@@ -4738,6 +4739,9 @@ mod tests {
         };
 
         let mut state = AppState::new_isolated(None);
+        state.config.overlay_preset = crate::config::OverlayPresetMode::Debug;
+        state.config.overlay_layers =
+            crate::config::OverlayLayerFlags::from_preset(crate::config::OverlayPresetMode::Debug);
         state.dat_snapshot = Some(snap);
         state.live.frame_size = Some((1626, 828));
         state.live.cp = ValuePair::new(580, 664);
@@ -5608,6 +5612,9 @@ mod tests {
         s.live.frame_size = Some((1440, 820));
         s.live.duty_action_layout_mode = DutyActionLayoutMode::Dual;
         s.live.cosmic_steady_hand_max_charges = 2;
+        s.config.overlay_preset = crate::config::OverlayPresetMode::Debug;
+        s.config.overlay_layers =
+            crate::config::OverlayLayerFlags::from_preset(crate::config::OverlayPresetMode::Debug);
 
         s.live.cosmic_steady_hand_charges = 1;
         let scene_1 = s.build_live_overlay_scene();
@@ -7694,5 +7701,433 @@ mod tests {
             Some("收藏品")
         );
         let _ = (ExpertState::initial(&spec_37805), ExpertAction::Reflect);
+    }
+
+    #[test]
+    fn fix823_overlay_dirty_check_purity_and_clean_layer_masking() {
+        use crate::config::{OverlayLayerFlags, OverlayPresetMode};
+        use crate::overlay_builders::{
+            LAYER_ADDON_LAYOUT, LAYER_CRAFT_HUD, LAYER_HOTBAR_HIGHLIGHT, LAYER_KEY_READINGS,
+            LAYER_VISION_ROIS,
+        };
+
+        // 1. Clean mode: build_live_overlay_scene() MUST skip LAYER_ADDON_LAYOUT & LAYER_VISION_ROIS
+        //    directly (without needing external filter_by_mask), while preserving LAYER_KEY_READINGS!
+        let mut state = render_audit::build_fix821_overlay_comparison_state();
+        state.live.monitoring = true;
+        state.config.overlay_preset = OverlayPresetMode::Clean;
+        state.config.overlay_layers = OverlayLayerFlags::from_preset(OverlayPresetMode::Clean);
+
+        state.live.capture_ms = Some(14.2);
+        let clean_a = state.build_live_overlay_scene();
+        assert_eq!(
+            clean_a.count_in_layer(LAYER_ADDON_LAYOUT),
+            0,
+            "Clean mode must skip building LAYER_ADDON_LAYOUT"
+        );
+        assert_eq!(
+            clean_a.count_in_layer(LAYER_VISION_ROIS),
+            0,
+            "Clean mode must skip building LAYER_VISION_ROIS"
+        );
+        assert!(
+            clean_a.count_in_layer(LAYER_KEY_READINGS) > 0,
+            "Clean mode must preserve Item 821 LAYER_KEY_READINGS"
+        );
+        assert!(clean_a.count_in_layer(LAYER_CRAFT_HUD) > 0);
+        assert!(clean_a.count_in_layer(LAYER_HOTBAR_HIGHLIGHT) > 0);
+
+        // Fluctuating capture_ms must produce an IDENTICAL OverlayScene (zero dirty-check pollution).
+        state.live.capture_ms = Some(37.9);
+        let clean_b = state.build_live_overlay_scene();
+        assert_eq!(
+            clean_a, clean_b,
+            "OverlayScene must stay equal across capture_ms jitter"
+        );
+        for item in &clean_a.items {
+            if let overlay::OverlayPrimitive::HudCard { rows, .. } = &item.primitive {
+                assert!(
+                    rows.iter().all(|r| !r.value.contains("抓帧")),
+                    "HudCard status line must not embed fluctuating capture_latency_ms"
+                );
+            }
+        }
+
+        // 2. Debug mode: 1% confidence jitter inside the same 5% bucket (97% vs 96% -> 95%)
+        //    must produce an IDENTICAL OverlayScene.
+        state.config.overlay_preset = OverlayPresetMode::Debug;
+        state.config.overlay_layers = OverlayLayerFlags::from_preset(OverlayPresetMode::Debug);
+        if let Some(ref mut obs) = state.live.last_observation {
+            obs.confidence = 0.96;
+        }
+        let debug_a = state.build_live_overlay_scene();
+        assert!(debug_a.count_in_layer(LAYER_ADDON_LAYOUT) > 0);
+        assert!(debug_a.count_in_layer(LAYER_VISION_ROIS) > 0);
+        if let Some(ref mut obs) = state.live.last_observation {
+            obs.confidence = 0.97;
+        }
+        state.live.capture_ms = Some(9.1);
+        let debug_b = state.build_live_overlay_scene();
+        assert_eq!(
+            debug_a, debug_b,
+            "1% confidence jitter within a 5% bucket must not bust OverlayScene equality"
+        );
+
+        // 3. Paused monitoring + hide_when_idle=false must NOT hardcode "等待进入制作…".
+        state.live.monitoring = false;
+        state.live.is_crafting = false;
+        state.live.window_status_text = "监控已暂停，点击「开始监控」恢复实机识别".to_string();
+        state.config.overlay_hide_when_idle = false;
+        let paused_scene =
+            overlay_builders::build_expert_copilot_scene(&state.build_overlay_hud_snapshot());
+        let paused_texts: Vec<&str> = paused_scene
+            .items
+            .iter()
+            .filter_map(|i| match &i.primitive {
+                overlay::OverlayPrimitive::HudCard { rows, .. } => Some(rows),
+                _ => None,
+            })
+            .flatten()
+            .map(|r| r.value.as_str())
+            .collect();
+        assert!(
+            paused_texts.iter().all(|t| !t.contains("等待进入制作")),
+            "Paused HUD card must not hardcode waiting-to-craft copy: {paused_texts:?}"
+        );
+        assert!(
+            paused_texts.iter().any(|t| t.contains("监控已暂停")),
+            "Paused HUD card must reflect paused status: {paused_texts:?}"
+        );
+    }
+
+    #[test]
+    fn fix823_stop_monitoring_suspends_overlay_preserves_config_and_clears_stale_state() {
+        let mut state = AppState::new_isolated(None);
+        state.config.overlay_enabled = true;
+        state.overlay_enabled = true;
+
+        // Start a real loopback LocalApiServer on ephemeral port to verify idle reset on stop.
+        let server = Arc::new(local_api::LocalApiServer::start(0).expect("start local api"));
+        state.local_api_server = Some(Arc::clone(&server));
+
+        // Simulate active crafting state with transient warnings/banners/metrics populated.
+        state.live.monitoring = true;
+        state.live.window_connected = true;
+        state.live.window_temporarily_hidden = true;
+        state.live.is_crafting = true;
+        state.live.recipe_identified = true;
+        state.live.low_winrate_warning = Some("低胜率告警".to_string());
+        state.live.capture_ms = Some(19.5);
+        state.live.in_deterministic_kill_zone = true;
+        state.live.expected_remaining_steps = Some(7.5);
+        let _ = state.exp_debouncer.observe(&ExpBarReading {
+            job: Some(DoHJob::Wvr),
+            level: Some(100),
+            job_score: 0.99,
+            level_confidence: 0.99,
+            ..Default::default()
+        });
+        state.overlay_backend.set_enabled(true);
+        assert!(state.overlay_backend.is_enabled());
+        assert!(state.effective_overlay_active());
+
+        // Stop monitoring: overlay host MUST disable immediately WITHOUT mutating config.overlay_enabled!
+        state.stop_monitoring();
+
+        assert!(!state.live.monitoring);
+        assert!(
+            state.config.overlay_enabled,
+            "stop_monitoring must NOT mutate config.overlay_enabled"
+        );
+        assert!(
+            state.overlay_enabled,
+            "stop_monitoring must NOT mutate user overlay_enabled toggle"
+        );
+        assert!(
+            !state.effective_overlay_active(),
+            "effective_overlay_active must be false while monitoring is paused"
+        );
+        assert!(
+            !state.overlay_backend.is_enabled(),
+            "overlay_backend must be disabled immediately on stop_monitoring"
+        );
+
+        // All stale live fields & debouncers MUST be cleared.
+        assert!(!state.live.window_connected);
+        assert!(!state.live.window_temporarily_hidden);
+        assert!(!state.live.is_crafting);
+        assert!(!state.live.recipe_identified);
+        assert!(state.live.low_winrate_warning.is_none());
+        assert!(state.live.capture_ms.is_none());
+        assert!(!state.live.in_deterministic_kill_zone);
+        assert!(state.live.expected_remaining_steps.is_none());
+        assert!(state.live.recommendations.is_empty());
+        // exp_debouncer was reset: a single observation must NOT immediately emit (needs 2 consecutive frames).
+        assert!(
+            state
+                .exp_debouncer
+                .observe(&ExpBarReading {
+                    job: Some(DoHJob::Wvr),
+                    level: Some(100),
+                    job_score: 0.99,
+                    level_confidence: 0.99,
+                    ..Default::default()
+                })
+                .is_none(),
+            "exp_debouncer must be reset on stop_monitoring"
+        );
+
+        // Local API HTTP /v1/state must reflect idle & monitoring=false.
+        let base_url = format!("http://{}", server.bound_addr());
+        let state_body = reqwest::blocking::get(format!("{base_url}/v1/state"))
+            .expect("GET /v1/state")
+            .text()
+            .expect("read state response body");
+        let state_json: serde_json::Value =
+            serde_json::from_str(&state_body).expect("parse state json");
+        assert_eq!(state_json["monitoring"], serde_json::json!(false));
+        assert_eq!(state_json["window_open"], serde_json::json!(false));
+        assert_eq!(state_json["craft_status"], serde_json::json!("idle"));
+        assert!(state_json["recommendation"].is_null());
+
+        // Resuming monitoring restores overlay_backend enabled state from config.overlay_enabled.
+        state.start_monitoring();
+        assert!(state.live.monitoring);
+        assert!(state.effective_overlay_active());
+        assert!(state.overlay_backend.is_enabled());
+        state.stop_monitoring();
+        assert!(!state.overlay_backend.is_enabled());
+    }
+
+    #[test]
+    fn fix823_telemetry_status_caching_and_invalidation() {
+        let mut state = AppState::new_isolated(None);
+        assert_eq!(state.telemetry_status().pending_count, 0);
+
+        // Write directly to history_db without notifying AppState cache.
+        let now_s = telemetry::unix_now_secs();
+        let profile = state.effective_profile();
+        let spec = damaged_waterway_component_preset(&profile);
+        let sess =
+            state.build_new_history_session("fix823_cache_test_01".to_string(), now_s, &spec);
+        state
+            .history_db
+            .insert_completed_session(
+                &sess,
+                telemetry::HistoryOutcome::Completed,
+                now_s + 5,
+                &[],
+                spec.max_progress,
+                spec.max_quality,
+                4,
+                &state.config.history_retention_policy(),
+            )
+            .expect("insert completed session");
+
+        // Within 5s TTL, telemetry_status() returns cached snapshot without hitting SQLite.
+        assert_eq!(
+            state.telemetry_status().pending_count,
+            0,
+            "telemetry_status() must serve cached value without per-frame SQLite query"
+        );
+        assert!(
+            !state.refresh_telemetry_status_if_stale(),
+            "refresh_telemetry_status_if_stale must no-op within 5s TTL"
+        );
+        assert_eq!(state.telemetry_status().pending_count, 0);
+
+        // Backdate cache past TTL -> refresh_telemetry_status_if_stale picks up the new row.
+        state.telemetry_status_refreshed_at =
+            std::time::Instant::now() - std::time::Duration::from_secs(6);
+        assert!(state.refresh_telemetry_status_if_stale());
+        assert_eq!(state.telemetry_status().pending_count, 1);
+
+        // Entering Settings tab refreshes immediately even when cache is fresh.
+        let sess2 =
+            state.build_new_history_session("fix823_cache_test_02".to_string(), now_s + 10, &spec);
+        state
+            .history_db
+            .insert_completed_session(
+                &sess2,
+                telemetry::HistoryOutcome::Completed,
+                now_s + 15,
+                &[],
+                spec.max_progress,
+                spec.max_quality,
+                4,
+                &state.config.history_retention_policy(),
+            )
+            .expect("insert second session");
+        assert_eq!(state.telemetry_status().pending_count, 1);
+        state.update(Message::Navigate(state::NavPage::Settings));
+        assert_eq!(state.telemetry_status().pending_count, 2);
+
+        // Clearing history refreshes cached telemetry_status immediately.
+        state.update(Message::ClearHistoryDb);
+        assert_eq!(state.telemetry_status().pending_count, 0);
+    }
+
+    #[test]
+    fn fix823_recipe_keep_preserves_session_max_cp_and_poll_backoff_intervals() {
+        // 1. Dynamic worker poll intervals & UI fallback repaint intervals.
+        assert_eq!(
+            runtime::compute_worker_poll_interval_ms(true, true, true),
+            220
+        );
+        assert_eq!(
+            runtime::compute_worker_poll_interval_ms(true, true, false),
+            550
+        );
+        assert_eq!(
+            runtime::compute_worker_poll_interval_ms(true, false, false),
+            1000
+        );
+        assert_eq!(
+            runtime::compute_worker_poll_interval_ms(false, false, false),
+            1000
+        );
+
+        assert_eq!(
+            state::compute_ui_fallback_repaint_ms(false, true, true),
+            200
+        );
+        assert_eq!(
+            state::compute_ui_fallback_repaint_ms(false, true, false),
+            250
+        );
+        assert_eq!(
+            state::compute_ui_fallback_repaint_ms(false, false, true),
+            400
+        );
+        assert_eq!(state::compute_ui_fallback_repaint_ms(true, true, true), 400);
+
+        // 2. LimitsDecision::Keep preserves session max_cp across transient obs.cp == None frames,
+        //    while honoring explicit manual stat edits.
+        let mut profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 620,
+            manipulation: true,
+            ..Default::default()
+        };
+        let init_spec = damaged_waterway_component_preset(&profile);
+        let mut pipeline = runtime::LiveCopilotPipeline::new(init_spec.clone(), 0);
+        let mut cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile: profile.clone(),
+            pinned_spec: None,
+            speed_preference: craft_rl::SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::default(),
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 0,
+            reset_seq: 0,
+            local_api: None,
+        };
+        let mut obs = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(
+                u32::from(init_spec.max_durability),
+                u32::from(init_spec.max_durability),
+            )),
+            progress: Some(ValuePair::new(0, init_spec.max_progress)),
+            quality: Some(ValuePair::new(0, init_spec.max_quality)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.98,
+        };
+
+        // Frame 1: Switch -> locks recipe with food CP 764.
+        let p1 = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs.clone(),
+                None,
+                None,
+                5.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("frame 1");
+        assert!(p1.recipe_identified);
+        assert_eq!(p1.spec.max_cp, 764);
+
+        // Frame 2: Keep with transient obs.cp == None -> MUST keep max_cp == 764 (no flip back to 620!).
+        obs.cp = None;
+        let p2 = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs.clone(),
+                None,
+                None,
+                5.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                1_220,
+                None,
+            )
+            .expect("frame 2");
+        assert_eq!(
+            p2.spec.max_cp, 764,
+            "transient obs.cp == None on LimitsDecision::Keep must preserve active session max_cp"
+        );
+
+        // Frame 3: Explicit manual CP edit (620 -> 600) while obs.cp == None -> honored immediately!
+        profile.cp = 600;
+        cfg.profile = profile;
+        cfg.solver_rev += 1;
+        let p3 = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs,
+                None,
+                None,
+                5.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                1_440,
+                None,
+            )
+            .expect("frame 3");
+        assert_eq!(
+            p3.spec.max_cp, 600,
+            "explicit manual CP edit must override locked session max_cp"
+        );
     }
 }

@@ -10,9 +10,9 @@ use crate::theme::{
     Palette, STRATEGY_ICON_SIZE, STRATEGY_SLIDER_PAD_X, alt_frame, card_frame, condition_dot_color,
     condition_label_cn, danger_button, danger_frame, danger_outline_button, disabled_button,
     dot_badge, draw_kpi_block, draw_strategy_bolt_icon, draw_strategy_shield_icon, keycap_badge,
-    legend_toggle_chip, missing_hotbar_badge, pill_badge, primary_button, secondary_button,
-    segmented_toggle_2, segmented_toggle_2_ex, strategy_semantic_colors, strategy_slider,
-    toggle_switch,
+    legend_toggle_chip, missing_hotbar_badge, paint_update_red_dot, pill_badge, primary_button,
+    secondary_button, segmented_toggle_2, segmented_toggle_2_ex, strategy_semantic_colors,
+    strategy_slider, toggle_switch,
 };
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut Vec<Message>) {
@@ -299,9 +299,10 @@ pub(crate) fn topbar_card(
                 let max_combo_w = (remaining_right_w - 46.0).clamp(58.0, 178.0);
                 let combo_w = (badge_w + 28.0).clamp(58.0, max_combo_w);
                 let model_options = state.local_compatible_models();
-                let model_tip = state.active_model.tech_summary();
+                let has_model_upd = state.has_model_update();
+                let model_tip = state.model_selector_tooltip();
                 ui.spacing_mut().item_spacing.x = 3.0;
-                egui::ComboBox::from_id_salt("topbar_model_selector")
+                let combo_resp = egui::ComboBox::from_id_salt("topbar_model_selector")
                     .width(combo_w)
                     .selected_text(egui::RichText::new(&badge_text).size(11.5).color(
                         if state.active_model.loaded_in_memory {
@@ -330,12 +331,45 @@ pub(crate) fn topbar_card(
                             }
                             ui.separator();
                         }
-                        if ui.selectable_label(false, "管理模型...").clicked() {
+                        let mut manage_resp = ui.selectable_label(false, "管理模型...");
+                        if has_model_upd && ui.is_rect_visible(manage_resp.rect) {
+                            let halo = if manage_resp.hovered() {
+                                p.surface_hover
+                            } else {
+                                p.surface
+                            };
+                            let row_right = manage_resp.rect.max.x.min(ui.clip_rect().max.x);
+                            let dot_x = (row_right - 8.0).max(manage_resp.rect.min.x + 74.0);
+                            paint_update_red_dot(
+                                ui.painter(),
+                                egui::pos2(dot_x, manage_resp.rect.center().y),
+                                halo,
+                                p,
+                            );
+                            let manage_tip = if model_options.is_empty() {
+                                "有默认推荐模型可供下载，前往模型与更新"
+                            } else {
+                                "有新版兼容模型可用，前往模型与更新"
+                            };
+                            manage_resp = manage_resp.on_hover_text(manage_tip);
+                        }
+                        if manage_resp.clicked() {
                             actions.push(Message::NavigateToSettingsTab(SettingsTab::Model));
                         }
                     })
-                    .response
-                    .on_hover_text(model_tip);
+                    .response;
+                if has_model_upd && ui.is_rect_visible(combo_resp.rect) {
+                    let dot_painter = ui
+                        .painter()
+                        .with_clip_rect(ui.clip_rect().union(combo_resp.rect.expand(6.0)));
+                    paint_update_red_dot(
+                        &dot_painter,
+                        egui::pos2(combo_resp.rect.max.x - 1.0, combo_resp.rect.min.y + 1.0),
+                        p.surface,
+                        p,
+                    );
+                }
+                combo_resp.on_hover_text(model_tip);
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new("模型：")

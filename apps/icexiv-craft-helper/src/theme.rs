@@ -1503,12 +1503,52 @@ pub fn segmented_toggle_3(
     clicked
 }
 
+/// Crisp restrained notification red for 6px update indicator dots across light & dark themes.
+pub const fn update_dot_color(p: Palette) -> egui::Color32 {
+    if p.dark {
+        egui::Color32::from_rgb(0xF8, 0x51, 0x49)
+    } else {
+        egui::Color32::from_rgb(0xDC, 0x26, 0x26)
+    }
+}
+
+/// Paint a crisp 6px update red dot (r = 3px) with a 1px surface halo ring (r = 4px)
+/// without allocating any layout space (strictly zero layout shift).
+pub fn paint_update_red_dot(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    halo_color: egui::Color32,
+    p: Palette,
+) {
+    let c = egui::pos2(center.x.round(), center.y.round());
+    painter.circle_filled(c, 4.0, halo_color);
+    painter.circle_filled(c, 3.0, update_dot_color(p));
+}
+
 /// Atomic 4-option segmented toggle (for retention days / capacity cap in Settings).
 pub fn segmented_toggle_4(
     ui: &mut egui::Ui,
     id_salt: &str,
     labels: [&str; 4],
     active_idx: usize,
+    height: f32,
+    p: Palette,
+) -> Option<usize> {
+    segmented_toggle_4_with_dots(
+        ui, id_salt, labels, active_idx, [false; 4], [None; 4], height, p,
+    )
+}
+
+/// Atomic 4-option segmented toggle with optional top-right 6px update red dots & per-tab tooltips
+/// (zero layout shift: identical dimensions whether dots are shown or hidden).
+#[allow(clippy::too_many_arguments)]
+pub fn segmented_toggle_4_with_dots(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    labels: [&str; 4],
+    active_idx: usize,
+    dots: [bool; 4],
+    tooltips: [Option<&str>; 4],
     height: f32,
     p: Palette,
 ) -> Option<usize> {
@@ -1547,25 +1587,34 @@ pub fn segmented_toggle_4(
         );
         x += w + gap;
         let id = ui.make_persistent_id(("seg4", id_salt, idx));
-        let resp = ui.interact(rect, id, egui::Sense::click());
+        let mut resp = ui.interact(rect, id, egui::Sense::click());
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if let Some(tip) = tooltips[idx] {
+            resp = resp.on_hover_text(tip);
         }
         if resp.clicked() {
             clicked = Some(idx);
         }
         if ui.is_rect_visible(rect) {
             let active = idx == active_idx;
-            let (fill, stroke, text_col) = if active {
+            let (fill, halo, stroke, text_col) = if active {
                 (
+                    p.accent_soft,
                     p.accent_soft,
                     egui::Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)),
                     p.accent_text,
                 )
             } else if resp.hovered() {
-                (p.surface_hover, egui::Stroke::NONE, p.text)
+                (p.surface_hover, p.surface_hover, egui::Stroke::NONE, p.text)
             } else {
-                (egui::Color32::TRANSPARENT, egui::Stroke::NONE, p.text_muted)
+                (
+                    egui::Color32::TRANSPARENT,
+                    p.surface_alt,
+                    egui::Stroke::NONE,
+                    p.text_muted,
+                )
             };
             ui.painter().rect(
                 rect,
@@ -1581,6 +1630,14 @@ pub fn segmented_toggle_4(
                 rect.center().y - galley.size().y * 0.5,
             );
             ui.painter().galley(pos, galley, text_col);
+            if dots[idx] {
+                paint_update_red_dot(
+                    ui.painter(),
+                    egui::pos2(rect.max.x - 4.0, rect.min.y + 4.0),
+                    halo,
+                    p,
+                );
+            }
         }
     }
     clicked

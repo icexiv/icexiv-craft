@@ -10173,4 +10173,538 @@ mod tests {
             }
         }
     }
+
+    fn make_fix834_model_entry(
+        id: &str,
+        version: &str,
+        display_name: &str,
+        released_at: &str,
+        abi_version: u32,
+        sha256: &str,
+        deprecated: bool,
+    ) -> rl_models::ModelEntry {
+        rl_models::ModelEntry {
+            id: id.to_string(),
+            version: version.to_string(),
+            display_name: display_name.to_string(),
+            summary: format!("{display_name} summary"),
+            released_at: released_at.to_string(),
+            abi_version,
+            format: "icxv".to_string(),
+            arch: rl_models::ModelArch {
+                feature_dim: 128,
+                hidden_dim: 192,
+                num_res_blocks: 3,
+                action_dim: 38,
+                value_heads: 8,
+                param_count: 257_518,
+            },
+            capabilities: rl_models::ModelCapabilities::from_icxv_abi_version(abi_version),
+            sha256: sha256.to_string(),
+            fnv1a_64: None,
+            size_bytes: 522_032,
+            filename: format!("{id}.icxv"),
+            urls: rl_models::ModelUrls {
+                cn_cdn: Some(format!(
+                    "https://cdn.icexiv.top/releases/icexiv-craft/model-{version}/{id}.icxv"
+                )),
+                github_release: None,
+            },
+            benchmarks: rl_models::ModelBenchmarks::default(),
+            min_app_version: "0.2.0".to_string(),
+            deprecated,
+        }
+    }
+
+    #[test]
+    fn fix834_update_detection_logic_app_and_model_states() {
+        let sha_v1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let sha_v1_retrain = "2222222222222222222222222222222222222222222222222222222222222222";
+        let sha_v1_1 = "3333333333333333333333333333333333333333333333333333333333333333";
+        let sha_v2_incompat = "4444444444444444444444444444444444444444444444444444444444444444";
+
+        // 1. No-update state: Idle updater, no manifest, no local models
+        let mut s = AppState::audit_live_state(false, false);
+        s.updater_state = state::UpdaterUiState::Idle;
+        s.model_manifest = None;
+        s.local_model_paths.clear();
+        s.installed_models_meta.clear();
+        s.active_model = state::ActiveModelInfo::unloaded_heuristic();
+        assert!(!s.has_app_update());
+        assert!(!s.has_model_update());
+        assert!(!s.has_any_update());
+        assert_eq!(s.settings_gear_tooltip(false), "设置");
+
+        // Non-update updater states must stay false
+        for non_upd in [
+            state::UpdaterUiState::Checking,
+            state::UpdaterUiState::UpToDate,
+            state::UpdaterUiState::Error("network error".to_string()),
+        ] {
+            s.updater_state = non_upd;
+            assert!(!s.has_app_update());
+            assert!(!s.has_any_update());
+        }
+
+        // 2. App-update-only states (Available, Downloading, Staged, ManualOnly)
+        for upd_state in [
+            state::UpdaterUiState::Available {
+                version: "v0.3.0".to_string(),
+                notes: "bugfix".to_string(),
+                filename: "app.zip".to_string(),
+                size_bytes: 1024,
+                source_label: "国内镜像".to_string(),
+                archive_url_label: "https://cdn.icexiv.top/releases/icexiv-craft/v0.3.0/app.zip"
+                    .to_string(),
+            },
+            state::UpdaterUiState::Downloading {
+                version: "v0.3.0".to_string(),
+                downloaded_bytes: 512,
+                total_bytes: 1024,
+                progress: 50,
+                source_label: "国内镜像".to_string(),
+            },
+            state::UpdaterUiState::Staged {
+                version: "v0.3.0".to_string(),
+                sha256_verified: true,
+            },
+            state::UpdaterUiState::ManualOnly {
+                version: "v0.3.0".to_string(),
+                reason: "请手动下载".to_string(),
+            },
+        ] {
+            s.updater_state = upd_state;
+            assert!(s.has_app_update());
+            assert!(!s.has_model_update());
+            assert!(s.has_any_update());
+            assert_eq!(s.settings_gear_tooltip(false), "设置 · 有新版应用可用");
+            assert_eq!(s.settings_gear_tooltip(true), "返回实时助手");
+        }
+
+        // 3. Model-undownloaded state: compatible default model exists in manifest, not downloaded locally
+        s.updater_state = state::UpdaterUiState::UpToDate;
+        let entry_v1 = make_fix834_model_entry(
+            "craft-rl-v1",
+            "v1",
+            "Craft RL v1",
+            "2026-12-26T00:00:00Z",
+            1,
+            sha_v1,
+            false,
+        );
+        s.model_manifest = Some(rl_models::ModelManifest {
+            schema_version: 1,
+            generated_at: "2026-12-28T00:00:00Z".to_string(),
+            base_mirrors: Default::default(),
+            default_model_id: "craft-rl-v1".to_string(),
+            models: vec![entry_v1.clone()],
+        });
+        assert!(!s.has_app_update());
+        assert!(s.has_model_update());
+        assert!(s.has_any_update());
+        assert_eq!(s.settings_gear_tooltip(false), "设置 · 有新版模型可用");
+        assert!(s.model_selector_tooltip().contains("默认推荐模型"));
+
+        // 4. Up-to-date once downloaded locally (matching ID & sha256)
+        s.local_model_paths.insert(
+            "craft-rl-v1".to_string(),
+            PathBuf::from("/tmp/craft-rl-v1.icxv"),
+        );
+        let info_v1 = state::ActiveModelInfo::from_entry(
+            &entry_v1,
+            Some(PathBuf::from("/tmp/craft-rl-v1.icxv")),
+            true,
+        );
+        s.installed_models_meta
+            .insert("craft-rl-v1".to_string(), info_v1.clone());
+        s.active_model = info_v1;
+        assert!(!s.has_model_update());
+        assert!(!s.has_any_update());
+        assert_eq!(s.settings_gear_tooltip(false), "设置");
+
+        // 5. Same-ID digest refresh (remote manifest updates sha256 for craft-rl-v1) -> triggers model update
+        let entry_v1_retrain = make_fix834_model_entry(
+            "craft-rl-v1",
+            "v1",
+            "Craft RL v1",
+            "2026-12-28T00:00:00Z",
+            1,
+            sha_v1_retrain,
+            false,
+        );
+        s.model_manifest = Some(rl_models::ModelManifest {
+            schema_version: 1,
+            generated_at: "2026-12-28T06:00:00Z".to_string(),
+            base_mirrors: Default::default(),
+            default_model_id: "craft-rl-v1".to_string(),
+            models: vec![entry_v1_retrain],
+        });
+        assert!(s.has_model_update());
+
+        // 6. Newer compatible model available in manifest while local only has v1
+        let entry_v1_1 = make_fix834_model_entry(
+            "craft-rl-v1.1",
+            "v1.1",
+            "Craft RL v1.1",
+            "2026-12-28T12:00:00Z",
+            1,
+            sha_v1_1,
+            false,
+        );
+        let entry_v2_incompat = make_fix834_model_entry(
+            "craft-rl-v2",
+            "v2",
+            "Craft RL v2 (ABI v2)",
+            "2026-12-28T14:00:00Z",
+            rl_models::APP_MAX_ABI + 1,
+            sha_v2_incompat,
+            false,
+        );
+        // Even if default_model_id is still craft-rl-v1 (already local), newer compatible v1.1 triggers update!
+        s.model_manifest = Some(rl_models::ModelManifest {
+            schema_version: 1,
+            generated_at: "2026-12-28T14:00:00Z".to_string(),
+            base_mirrors: Default::default(),
+            default_model_id: "craft-rl-v1".to_string(),
+            models: vec![
+                entry_v2_incompat.clone(),
+                entry_v1_1.clone(),
+                entry_v1.clone(),
+            ],
+        });
+        assert!(s.has_model_update());
+        assert!(s.model_selector_tooltip().contains("新版兼容模型"));
+
+        // Combined App + Model update tooltip
+        s.updater_state = state::UpdaterUiState::Staged {
+            version: "v0.3.0".to_string(),
+            sha256_verified: true,
+        };
+        assert!(s.has_app_update());
+        assert!(s.has_model_update());
+        assert!(s.has_any_update());
+        assert_eq!(s.settings_gear_tooltip(false), "设置 · 应用与模型均有更新");
+
+        // 7. Once v1.1 is downloaded (and default_model_id = v1.1), model dot extinguishes even if
+        //    incompatible v2 is in manifest and older v1 is NOT locally downloaded!
+        s.updater_state = state::UpdaterUiState::UpToDate;
+        s.local_model_paths.clear();
+        s.installed_models_meta.clear();
+        s.local_model_paths.insert(
+            "craft-rl-v1.1".to_string(),
+            PathBuf::from("/tmp/craft-rl-v1.1.icxv"),
+        );
+        let info_v1_1 = state::ActiveModelInfo::from_entry(
+            &entry_v1_1,
+            Some(PathBuf::from("/tmp/craft-rl-v1.1.icxv")),
+            true,
+        );
+        s.installed_models_meta
+            .insert("craft-rl-v1.1".to_string(), info_v1_1.clone());
+        s.active_model = info_v1_1;
+        s.model_manifest = Some(rl_models::ModelManifest {
+            schema_version: 1,
+            generated_at: "2026-12-28T15:00:00Z".to_string(),
+            base_mirrors: Default::default(),
+            default_model_id: "craft-rl-v1.1".to_string(),
+            models: vec![entry_v2_incompat, entry_v1_1, entry_v1],
+        });
+        assert!(!s.has_model_update());
+        assert!(!s.has_any_update());
+    }
+
+    #[test]
+    fn fix834_brand_link_opens_product_page_url() {
+        let mut state = AppState::audit_live_state(false, false);
+        let (w, h) = (1180u32, 780u32);
+        let (_, out) = render_audit::render_state_to_image(&mut state, w, h);
+        let texts = render_audit::collect_text_shapes(&out);
+        let title_item = texts
+            .iter()
+            .find(|t| t.text == "icexiv-craft-helper" && t.rect.max.y <= 50.0)
+            .expect("sidebar top-left brand title must be visible");
+
+        // Click both on the brand text AND on the 18x18 logo area on its left
+        let logo_click_pos = egui::pos2(title_item.rect.min.x - 12.0, title_item.rect.center().y);
+        let text_click_pos = title_item.rect.center();
+
+        for (label, click_pos) in [("logo", logo_click_pos), ("title", text_click_pos)] {
+            let mut s = AppState::audit_live_state(false, false);
+            let ctx = egui::Context::default();
+            setup_fonts(&ctx);
+            apply_theme(&ctx, s.config.theme_mode);
+            let mut urls = Vec::new();
+            let mut saw_pointer_cursor = false;
+            for frame_idx in 0..5 {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(w as f32, h as f32),
+                    )),
+                    time: Some((frame_idx + 1) as f64 * 0.016),
+                    ..Default::default()
+                };
+                match frame_idx {
+                    1 => {
+                        raw.events.push(egui::Event::PointerMoved(click_pos));
+                    }
+                    2 => {
+                        raw.events.push(egui::Event::PointerMoved(click_pos));
+                        raw.events.push(egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                    3 => {
+                        raw.events.push(egui::Event::PointerMoved(click_pos));
+                        raw.events.push(egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                    _ => {}
+                }
+                let out = ctx.run(raw, |ctx| {
+                    ui::show(ctx, &mut s);
+                });
+                if frame_idx >= 1
+                    && out.platform_output.cursor_icon == egui::CursorIcon::PointingHand
+                {
+                    saw_pointer_cursor = true;
+                }
+                for cmd in out.platform_output.commands {
+                    if let egui::OutputCommand::OpenUrl(open) = cmd {
+                        urls.push(open.url);
+                    }
+                }
+            }
+            assert!(
+                saw_pointer_cursor,
+                "{label}: hovering top-left brand link must set PointingHand cursor"
+            );
+            assert!(
+                urls.iter().any(|u| u == ui::PRODUCT_PAGE_URL),
+                "{label}: clicking top-left brand link must open {}, got: {urls:?}",
+                ui::PRODUCT_PAGE_URL
+            );
+        }
+    }
+
+    #[test]
+    fn fix834_red_dots_visual_qa_zero_layout_shift_and_screenshots() {
+        let sha_v1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let sha_v1_1 = "3333333333333333333333333333333333333333333333333333333333333333";
+        let entry_v1 = make_fix834_model_entry(
+            "craft-rl-v1",
+            "v1",
+            "Craft RL v1",
+            "2026-12-26T00:00:00Z",
+            1,
+            sha_v1,
+            false,
+        );
+        let entry_v1_1 = make_fix834_model_entry(
+            "craft-rl-v1.1",
+            "v1.1",
+            "Craft RL v1.1",
+            "2026-12-28T12:00:00Z",
+            1,
+            sha_v1_1,
+            false,
+        );
+
+        let (w, h) = (1180u32, 780u32);
+
+        // 1. Light theme: Live screen with local v1 + newer remote v1.1 available ->
+        //    Verify zero layout shift vs no-update state, and capture opened Model dropdown screenshot!
+        let mut s_no_upd = AppState::audit_live_state(false, false);
+        s_no_upd.updater_state = state::UpdaterUiState::UpToDate;
+        s_no_upd.local_model_paths.clear();
+        s_no_upd.installed_models_meta.clear();
+        s_no_upd.local_model_paths.insert(
+            "craft-rl-v1".to_string(),
+            PathBuf::from("/tmp/craft-rl-v1.icxv"),
+        );
+        let info_v1 = state::ActiveModelInfo::from_entry(
+            &entry_v1,
+            Some(PathBuf::from("/tmp/craft-rl-v1.icxv")),
+            true,
+        );
+        s_no_upd
+            .installed_models_meta
+            .insert("craft-rl-v1".to_string(), info_v1.clone());
+        s_no_upd.active_model = info_v1.clone();
+        s_no_upd.model_manifest = Some(rl_models::ModelManifest {
+            schema_version: 1,
+            generated_at: "2026-12-28T12:00:00Z".to_string(),
+            base_mirrors: Default::default(),
+            default_model_id: "craft-rl-v1".to_string(),
+            models: vec![entry_v1.clone()],
+        });
+        assert!(!s_no_upd.has_any_update());
+
+        let mut s_light = AppState::audit_live_state(false, false);
+        s_light.updater_state = state::UpdaterUiState::UpToDate;
+        s_light.local_model_paths.clear();
+        s_light.installed_models_meta.clear();
+        s_light.local_model_paths.insert(
+            "craft-rl-v1".to_string(),
+            PathBuf::from("/tmp/craft-rl-v1.icxv"),
+        );
+        s_light
+            .installed_models_meta
+            .insert("craft-rl-v1".to_string(), info_v1.clone());
+        s_light.active_model = info_v1.clone();
+        s_light.model_manifest = Some(rl_models::ModelManifest {
+            schema_version: 1,
+            generated_at: "2026-12-28T12:00:00Z".to_string(),
+            base_mirrors: Default::default(),
+            default_model_id: "craft-rl-v1.1".to_string(),
+            models: vec![entry_v1_1.clone(), entry_v1.clone()],
+        });
+        assert!(s_light.has_model_update());
+        assert!(s_light.has_any_update());
+
+        let (_, out_no_upd) = render_audit::render_state_to_image(&mut s_no_upd, w, h);
+        let (_, out_light_closed) = render_audit::render_state_to_image(&mut s_light, w, h);
+
+        // Zero layout shift: topbar model badge & sidebar title have identical rects with/without dots!
+        let texts_no_upd = render_audit::collect_text_shapes(&out_no_upd);
+        let texts_light = render_audit::collect_text_shapes(&out_light_closed);
+        let model_badge_no_upd = texts_no_upd
+            .iter()
+            .find(|t| t.text.contains("Craft RL") && t.rect.max.y <= 70.0)
+            .expect("topbar model badge (no update)");
+        let model_badge_upd = texts_light
+            .iter()
+            .find(|t| t.text.contains("Craft RL") && t.rect.max.y <= 70.0)
+            .expect("topbar model badge (with update)");
+        assert!(
+            (model_badge_no_upd.rect.min.x - model_badge_upd.rect.min.x).abs() <= 0.1
+                && (model_badge_no_upd.rect.min.y - model_badge_upd.rect.min.y).abs() <= 0.1
+                && (model_badge_no_upd.rect.width() - model_badge_upd.rect.width()).abs() <= 0.1,
+            "red dot must cause zero layout shift on topbar model selector: no_upd={:?}, upd={:?}",
+            model_badge_no_upd.rect,
+            model_badge_upd.rect
+        );
+
+        // Verify no red dots in no-update state
+        let light_dot_col = crate::theme::update_dot_color(s_light.palette());
+        let no_upd_dots: Vec<_> = render_audit::collect_circle_shapes(&out_no_upd)
+            .into_iter()
+            .filter(|c| c.fill == light_dot_col && (c.radius - 3.0).abs() <= 0.1)
+            .collect();
+        assert!(
+            no_upd_dots.is_empty(),
+            "no-update state must render zero update red dots, found: {no_upd_dots:?}"
+        );
+
+        // Click top-right Model selector trigger to open the dropdown menu!
+        let dropdown_trigger_pos = model_badge_upd.rect.center();
+        let (img_light_dropdown, out_light_dropdown) =
+            render_audit::render_state_with_click_to_image(
+                &mut s_light,
+                w,
+                h,
+                dropdown_trigger_pos,
+            );
+        let dropdown_texts = render_audit::collect_text_shapes(&out_light_dropdown);
+        let manage_item = dropdown_texts
+            .iter()
+            .find(|t| t.text == "管理模型...")
+            .expect("opened model dropdown must show '管理模型...' row");
+        let light_dots: Vec<_> = render_audit::collect_circle_shapes(&out_light_dropdown)
+            .into_iter()
+            .filter(|c| c.fill == light_dot_col && (c.radius - 3.0).abs() <= 0.1)
+            .collect();
+        assert!(
+            light_dots
+                .iter()
+                .any(|c| c.center.x <= ui::SIDEBAR_WIDTH && c.center.y <= 45.0),
+            "expected 6px red dot on sidebar gear button, dots={light_dots:?}"
+        );
+        assert!(
+            light_dots
+                .iter()
+                .any(|c| c.center.x > w as f32 - 80.0 && c.center.y <= 55.0),
+            "expected 6px red dot on top-right model selector button, dots={light_dots:?}"
+        );
+        assert!(
+            light_dots.iter().any(|c| {
+                c.center.x >= manage_item.rect.max.x
+                    && (c.center.y - manage_item.rect.center().y).abs() <= 6.0
+            }),
+            "expected 6px red dot trailing '管理模型...' row ({:?}), dots={light_dots:?}",
+            manage_item.rect
+        );
+
+        // 2. Dark theme: Settings page showing ⚙ red dot + "模型与更新" tab red dot!
+        let mut s_dark = AppState::audit_settings_state(true);
+        s_dark.settings_tab = state::SettingsTab::General;
+        s_dark.config.dismissed_update_id = s_dark.current_update_id();
+        s_dark.local_model_paths.clear();
+        s_dark.installed_models_meta.clear();
+        s_dark.local_model_paths.insert(
+            "craft-rl-v1".to_string(),
+            PathBuf::from("/tmp/craft-rl-v1.icxv"),
+        );
+        s_dark
+            .installed_models_meta
+            .insert("craft-rl-v1".to_string(), info_v1.clone());
+        s_dark.active_model = info_v1;
+        s_dark.model_manifest = Some(rl_models::ModelManifest {
+            schema_version: 1,
+            generated_at: "2026-12-28T12:00:00Z".to_string(),
+            base_mirrors: Default::default(),
+            default_model_id: "craft-rl-v1.1".to_string(),
+            models: vec![entry_v1_1, entry_v1],
+        });
+        assert!(s_dark.has_app_update());
+        assert!(s_dark.has_model_update());
+        assert!(s_dark.has_any_update());
+
+        let (img_dark_settings, out_dark_settings) =
+            render_audit::render_state_to_image(&mut s_dark, w, h);
+        let dark_texts = render_audit::collect_text_shapes(&out_dark_settings);
+        let model_tab = dark_texts
+            .iter()
+            .find(|t| t.text == "模型与更新")
+            .expect("Settings header must show '模型与更新' tab");
+        let dark_dot_col = crate::theme::update_dot_color(s_dark.palette());
+        let dark_dots: Vec<_> = render_audit::collect_circle_shapes(&out_dark_settings)
+            .into_iter()
+            .filter(|c| c.fill == dark_dot_col && (c.radius - 3.0).abs() <= 0.1)
+            .collect();
+        assert!(
+            dark_dots
+                .iter()
+                .any(|c| c.center.x <= ui::SIDEBAR_WIDTH && c.center.y <= 45.0),
+            "dark settings: expected 6px red dot on sidebar gear button, dots={dark_dots:?}"
+        );
+        assert!(
+            dark_dots.iter().any(|c| {
+                c.center.x >= model_tab.rect.max.x - 4.0
+                    && c.center.x <= model_tab.rect.max.x + 14.0
+                    && c.center.y >= model_tab.rect.min.y - 10.0
+                    && c.center.y <= model_tab.rect.max.y
+            }),
+            "dark settings: expected 6px red dot at top-right of '模型与更新' tab ({:?}), dots={dark_dots:?}",
+            model_tab.rect
+        );
+
+        if let Ok(dump_dir) = std::env::var("ICEXIV_DUMP_FIX834_PNG_DIR") {
+            let dir = PathBuf::from(dump_dir);
+            std::fs::create_dir_all(&dir).expect("create fix834 dump dir");
+            img_light_dropdown
+                .save(dir.join("fix834-red-dots-dropdown-light.png"))
+                .expect("save fix834-red-dots-dropdown-light.png");
+            img_dark_settings
+                .save(dir.join("fix834-red-dots-settings-dark.png"))
+                .expect("save fix834-red-dots-settings-dark.png");
+        }
+    }
 }

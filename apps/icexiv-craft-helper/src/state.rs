@@ -1586,6 +1586,204 @@ impl AppState {
         )
     }
 
+    /// True when the updater has a newer available, downloading, staged/ready-to-restart,
+    /// or manual-download release.
+    pub fn has_app_update(&self) -> bool {
+        self.has_pending_update()
+    }
+
+    fn is_remote_model_downloaded_locally(&self, entry: &ModelEntry) -> bool {
+        let remote_short: String = entry.sha256.chars().take(12).collect();
+        let digest_matches = |info: &ActiveModelInfo| -> bool {
+            info.sha256_short.is_empty()
+                || remote_short.is_empty()
+                || info.sha256_short.eq_ignore_ascii_case(&remote_short)
+        };
+
+        if self.local_model_paths.contains_key(&entry.id) {
+            if let Some(meta) = self.installed_models_meta.get(&entry.id) {
+                if !digest_matches(meta) {
+                    return false;
+                }
+            } else if self.active_model.loaded_in_memory
+                && self.active_model.id == entry.id
+                && !digest_matches(&self.active_model)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        if self.active_model.loaded_in_memory
+            && self.active_model.id == entry.id
+            && digest_matches(&self.active_model)
+        {
+            return true;
+        }
+
+        if !remote_short.is_empty() {
+            if self.active_model.loaded_in_memory
+                && !self.active_model.sha256_short.is_empty()
+                && self
+                    .active_model
+                    .sha256_short
+                    .eq_ignore_ascii_case(&remote_short)
+            {
+                return true;
+            }
+            if self.installed_models_meta.iter().any(|(id, meta)| {
+                self.local_model_paths.contains_key(id)
+                    && !meta.sha256_short.is_empty()
+                    && meta.sha256_short.eq_ignore_ascii_case(&remote_short)
+            }) {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// True when the remote model manifest contains:
+    /// - a compatible default model that is not yet downloaded locally (or whose digest changed), OR
+    /// - a compatible non-deprecated remote model whose version/release/digest is newer than locally
+    ///   downloaded models.
+    ///
+    /// Extinguishes automatically once the default/newest compatible model is downloaded and up-to-date.
+    pub fn has_model_update(&self) -> bool {
+        let Some(ref manifest) = self.model_manifest else {
+            return false;
+        };
+
+        // 1. Compatible default model not yet downloaded locally (or stale digest)
+        if let Some(default_entry) = manifest.default_compatible_model()
+            && !self.is_remote_model_downloaded_locally(default_entry)
+        {
+            return true;
+        }
+
+        // 2. Newest compatible non-deprecated remote model compared against local compatible models
+        let compatible = manifest.compatible_models_by_version_desc();
+        let Some(newest_remote) = compatible
+            .iter()
+            .copied()
+            .find(|m| !m.deprecated)
+            .or_else(|| compatible.first().copied())
+        else {
+            return false;
+        };
+
+        if self.is_remote_model_downloaded_locally(newest_remote) {
+            return false;
+        }
+
+        let remote_ver = rl_models::parse_model_version(&newest_remote.version).ok();
+        let remote_ts = rl_models::parse_rfc3339_utc(&newest_remote.released_at);
+
+        let mut best_local_ver: Option<rl_models::ModelVersion> = None;
+        let mut best_local_ts: Option<(i64, u32)> = None;
+        let mut has_any_local_compatible = false;
+
+        for entry in &compatible {
+            if self.is_remote_model_downloaded_locally(entry) {
+                has_any_local_compatible = true;
+                let v = rl_models::parse_model_version(&entry.version).ok();
+                let ts = rl_models::parse_rfc3339_utc(&entry.released_at);
+                if (v, ts) > (best_local_ver, best_local_ts) {
+                    best_local_ver = v;
+                    best_local_ts = ts;
+                }
+            }
+        }
+
+        for (id, meta) in &self.installed_models_meta {
+            if self.local_model_paths.contains_key(id) && meta.abi_version <= APP_MAX_ABI {
+                has_any_local_compatible = true;
+                let v = rl_models::parse_model_version(&meta.version).ok();
+                if v > best_local_ver {
+                    best_local_ver = v;
+                    best_local_ts = None;
+                }
+            }
+        }
+
+        if self.active_model.loaded_in_memory
+            && self.active_model.abi_version > 0
+            && self.active_model.abi_version <= APP_MAX_ABI
+        {
+            has_any_local_compatible = true;
+            let v = rl_models::parse_model_version(&self.active_model.version).ok();
+            if v > best_local_ver {
+                best_local_ver = v;
+                best_local_ts = None;
+            }
+        }
+
+        if !has_any_local_compatible {
+            return true;
+        }
+
+        if let (Some(rv), Some(lv)) = (remote_ver, best_local_ver) {
+            if rv > lv {
+                return true;
+            }
+            if rv < lv {
+                return false;
+            }
+            if let (Some(rts), Some(lts)) = (remote_ts, best_local_ts) {
+                return rts > lts;
+            }
+            if self.local_model_paths.contains_key(&newest_remote.id)
+                || (self.active_model.loaded_in_memory && self.active_model.id == newest_remote.id)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        if let (Some(rts), Some(lts)) = (remote_ts, best_local_ts) {
+            return rts > lts;
+        }
+        false
+    }
+
+    pub fn has_any_update(&self) -> bool {
+        self.has_app_update() || self.has_model_update()
+    }
+
+    pub fn settings_gear_tooltip(&self, settings_active: bool) -> &'static str {
+        if settings_active {
+            return "返回实时助手";
+        }
+        match (self.has_app_update(), self.has_model_update()) {
+            (true, true) => "设置 · 应用与模型均有更新",
+            (true, false) => "设置 · 有新版应用可用",
+            (false, true) => "设置 · 有新版模型可用",
+            (false, false) => "设置",
+        }
+    }
+
+    pub fn update_summary_tooltip(&self) -> Option<&'static str> {
+        match (self.has_app_update(), self.has_model_update()) {
+            (true, true) => Some("应用与模型均有更新"),
+            (true, false) => Some("有新版应用可用"),
+            (false, true) => Some("有新版模型可用"),
+            (false, false) => None,
+        }
+    }
+
+    pub fn model_selector_tooltip(&self) -> String {
+        let base = self.active_model.tech_summary();
+        if !self.has_model_update() {
+            return base;
+        }
+        let hint = if self.local_compatible_models().is_empty() {
+            "有默认推荐模型可供下载，点击「管理模型...」前往下载"
+        } else {
+            "有新版兼容模型可用，点击「管理模型...」前往更新"
+        };
+        format!("{base}\n{hint}")
+    }
+
     pub fn is_current_update_dismissed(&self) -> bool {
         if !self.has_pending_update() || self.update_card_force_open {
             return false;

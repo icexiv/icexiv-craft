@@ -18,7 +18,7 @@ use crate::theme::{
     Palette, accent_frame, alt_frame, card_frame, chip_button, danger_button, danger_frame,
     danger_outline_button, disabled_button, disabled_frame, flat_slider, metric_progress_bar,
     pill_badge, primary_button, secondary_button, segmented_toggle_2, segmented_toggle_2_ex,
-    segmented_toggle_3, segmented_toggle_4, toggle_switch,
+    segmented_toggle_3, segmented_toggle_4, segmented_toggle_4_with_dots, toggle_switch,
 };
 use crate::ui::DESKTOP_SCROLL_SOURCE;
 
@@ -78,11 +78,16 @@ pub(crate) fn settings_header_bar(
                     .iter()
                     .position(|&t| t == state.settings_tab)
                     .unwrap_or(0);
-                if let Some(clicked) = segmented_toggle_4(
+                let has_update = state.has_any_update();
+                let tab_dots = [false, false, has_update, false];
+                let tab_tips = [None, None, state.update_summary_tooltip(), None];
+                if let Some(clicked) = segmented_toggle_4_with_dots(
                     ui,
                     "settings_main_tabs",
                     SettingsTab::ALL.map(SettingsTab::label),
                     active_idx,
+                    tab_dots,
+                    tab_tips,
                     26.0,
                     p,
                 ) {

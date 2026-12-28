@@ -58,6 +58,43 @@ pub fn collect_rect_shapes(out: &egui::FullOutput) -> Vec<CollectedRect> {
 }
 
 #[cfg(test)]
+#[derive(Debug, Clone)]
+pub struct CollectedCircle {
+    pub center: egui::Pos2,
+    pub radius: f32,
+    pub fill: egui::Color32,
+}
+
+#[cfg(test)]
+pub fn collect_circle_shapes(out: &egui::FullOutput) -> Vec<CollectedCircle> {
+    fn walk(shape: &egui::Shape, clip_rect: egui::Rect, circles: &mut Vec<CollectedCircle>) {
+        match shape {
+            egui::Shape::Circle(cs) => {
+                if cs.radius > 0.0 && clip_rect.expand(1.0).contains(cs.center) {
+                    circles.push(CollectedCircle {
+                        center: cs.center,
+                        radius: cs.radius,
+                        fill: cs.fill,
+                    });
+                }
+            }
+            egui::Shape::Vec(list) => {
+                for s in list {
+                    walk(s, clip_rect, circles);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut circles = Vec::new();
+    for clipped in &out.shapes {
+        walk(&clipped.shape, clipped.clip_rect, &mut circles);
+    }
+    circles
+}
+
+#[cfg(test)]
 pub fn collect_text_shapes(out: &egui::FullOutput) -> Vec<CollectedText> {
     fn walk(shape: &egui::Shape, clip_rect: egui::Rect, texts: &mut Vec<CollectedText>) {
         match shape {
@@ -287,8 +324,11 @@ pub fn render_state_with_click_to_image(
     let mut textures: HashMap<egui::TextureId, RgbaImage> = HashMap::new();
     let mut last_output: Option<egui::FullOutput> = None;
 
-    for frame_idx in 0..6 {
-        let mut raw = make_raw_input(width, height, (frame_idx + 1) as f64 * 0.016);
+    // Run frames 0..=6: click on frames 2-3, then settle popup fade-in animation to 100% opacity
+    // (staying under egui's ~0.5s hover tooltip delay so the opened popup isn't covered by tooltips).
+    let frame_times = [0.016, 0.032, 0.048, 0.064, 0.140, 0.260, 0.340];
+    for (frame_idx, &t) in frame_times.iter().enumerate() {
+        let mut raw = make_raw_input(width, height, t);
         match frame_idx {
             2 => {
                 raw.events.push(egui::Event::PointerMoved(click_pos));
@@ -308,7 +348,7 @@ pub fn render_state_with_click_to_image(
                     modifiers: egui::Modifiers::NONE,
                 });
             }
-            4 | 5 => {
+            4..=6 => {
                 raw.events.push(egui::Event::PointerMoved(click_pos));
             }
             _ => {}

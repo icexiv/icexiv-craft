@@ -18,8 +18,12 @@ use crate::state::{
 use crate::theme::{
     Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, SidebarIconKind, alt_frame, chip_button,
     condition_colors, condition_dot_color, condition_effect_cn, condition_label_cn, dot_badge,
-    pill_badge, primary_button, secondary_button, sidebar_icon_button_at, toggle_switch,
+    paint_update_red_dot, pill_badge, primary_button, secondary_button, sidebar_icon_button_at,
+    toggle_switch,
 };
+
+/// Official IceXIV product homepage opened when clicking the top-left sidebar brand link.
+pub const PRODUCT_PAGE_URL: &str = "https://icexiv.top/projects/craft.html";
 
 /// Default left sidebar width (user-resizable within `SIDEBAR_MIN_WIDTH..=SIDEBAR_MAX_WIDTH`).
 pub const SIDEBAR_WIDTH: f32 = 228.0;
@@ -408,13 +412,46 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
         egui::vec2(btn_sz, btn_sz),
     );
 
+    let logo_sz = 18.0_f32;
+    let logo_gap = 5.5_f32;
+    let logo_rect = egui::Rect::from_min_size(
+        egui::pos2(header_rect.min.x + 1.0, (center_y - logo_sz * 0.5).round()),
+        egui::vec2(logo_sz, logo_sz),
+    );
+    let text_x = logo_rect.max.x + logo_gap;
+    let max_title_w = (theme_rect.min.x - text_x - 3.0).max(20.0);
+    let title_font_sz = if nav_w <= 194.0 { 12.0 } else { 12.5 };
+    let measured_title = layout_truncated_single_line(
+        ui,
+        "icexiv-craft-helper",
+        egui::FontId::proportional(title_font_sz),
+        p.text,
+        max_title_w,
+    );
+    let brand_rect = egui::Rect::from_min_max(
+        egui::pos2(header_rect.min.x, center_y - btn_sz * 0.5),
+        egui::pos2(
+            (text_x + measured_title.size().x + 3.0).min(theme_rect.min.x - 2.0),
+            center_y + btn_sz * 0.5,
+        ),
+    );
+    let brand_resp = ui.interact(
+        brand_rect,
+        ui.make_persistent_id("sidebar_brand_link"),
+        egui::Sense::click(),
+    );
+    if brand_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
     if ui.is_rect_visible(header_rect) {
-        let logo_sz = 18.0_f32;
-        let logo_gap = 5.5_f32;
-        let logo_rect = egui::Rect::from_min_size(
-            egui::pos2(header_rect.min.x + 1.0, (center_y - logo_sz * 0.5).round()),
-            egui::vec2(logo_sz, logo_sz),
-        );
+        if brand_resp.hovered() {
+            ui.painter().rect_filled(
+                brand_rect,
+                egui::CornerRadius::same(RADIUS_CONTROL),
+                p.surface_hover,
+            );
+        }
         let logo_tex = sidebar_app_logo_texture(ui.ctx());
         ui.painter().image(
             logo_tex.id(),
@@ -423,19 +460,29 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
             egui::Color32::WHITE,
         );
 
-        let text_x = logo_rect.max.x + logo_gap;
-        let max_title_w = (theme_rect.min.x - text_x - 3.0).max(20.0);
-        let title_font_sz = if nav_w <= 194.0 { 12.0 } else { 12.5 };
-        let title_galley = layout_truncated_single_line(
-            ui,
-            "icexiv-craft-helper",
-            egui::FontId::proportional(title_font_sz),
-            p.text,
-            max_title_w,
-        );
+        let title_color = if brand_resp.hovered() {
+            p.accent_text
+        } else {
+            p.text
+        };
+        let title_galley = if brand_resp.hovered() {
+            layout_truncated_single_line(
+                ui,
+                "icexiv-craft-helper",
+                egui::FontId::proportional(title_font_sz),
+                title_color,
+                max_title_w,
+            )
+        } else {
+            measured_title
+        };
         let top_y = (center_y - title_galley.size().y * 0.5).round();
         ui.painter()
-            .galley(egui::pos2(text_x, top_y), title_galley, p.text);
+            .galley(egui::pos2(text_x, top_y), title_galley, title_color);
+    }
+
+    if brand_resp.on_hover_text("打开 icexiv.top 产品页").clicked() {
+        notifications::open_https_url(ui.ctx(), PRODUCT_PAGE_URL);
     }
 
     let (theme_icon, theme_tip) = if p.dark {
@@ -448,12 +495,8 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
     }
 
     let settings_active = state.page == NavPage::Settings;
-    let settings_tip = if settings_active {
-        "返回实时助手"
-    } else {
-        "设置"
-    };
-    if sidebar_icon_button_at(
+    let settings_tip = state.settings_gear_tooltip(settings_active);
+    let gear_resp = sidebar_icon_button_at(
         ui,
         gear_rect,
         "settings",
@@ -461,9 +504,23 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
         settings_active,
         settings_tip,
         p,
-    )
-    .clicked()
-    {
+    );
+    if state.has_any_update() && ui.is_rect_visible(gear_rect) {
+        let halo = if settings_active {
+            p.accent_soft
+        } else if gear_resp.hovered() {
+            p.surface_hover
+        } else {
+            p.sidebar_bg
+        };
+        paint_update_red_dot(
+            ui.painter(),
+            egui::pos2(gear_rect.max.x - 4.0, gear_rect.min.y + 4.0),
+            halo,
+            p,
+        );
+    }
+    if gear_resp.clicked() {
         if settings_active {
             actions.push(Message::SelectLiveSession);
         } else {

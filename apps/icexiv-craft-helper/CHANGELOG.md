@@ -11,6 +11,7 @@
 - 同步 icexiv.top 生产图标为 Windows、Linux、macOS 原生应用图标 ([f21ccf2](https://github.com/icexiv/icexiv-craft/commit/f21ccf2))
 
 ### 优化
+- 重构主界面布局为左侧三区边栏加全宽决策与走势图视图，支持 800×640 最小窗口自适应与角色属性弹窗修正
 - 浮层简洁与调试模式共享关键识别读数层，减少画面干扰同时保留核心读数 ([6fde142](https://github.com/icexiv/icexiv-craft/commit/6fde142))
 - 重构制作会话记录与状态同步逻辑，提升每步推荐与历史复盘的稳定性 ([f605daf](https://github.com/icexiv/icexiv-craft/commit/f605daf))
 - 精简模型管理与设置页说明文案，移除冗余的内部技术术语 ([5793358](https://github.com/icexiv/icexiv-craft/commit/5793358))

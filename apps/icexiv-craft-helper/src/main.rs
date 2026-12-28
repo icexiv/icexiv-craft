@@ -350,7 +350,7 @@ fn build_native_options_for_mode(sim_mode: bool) -> eframe::NativeOptions {
             .with_title(title)
             .with_icon(load_app_icon())
             .with_inner_size([1180.0, 820.0])
-            .with_min_inner_size([960.0, 680.0]),
+            .with_min_inner_size([800.0, 640.0]),
         ..Default::default()
     }
 }
@@ -1220,8 +1220,8 @@ mod tests {
                 "dark={dark}: Hero missing-from-hotbar warning strip must be rendered"
             );
             assert!(
-                texts.iter().any(|t| t.text == "专家技"),
-                "dark={dark}: Strategy row compact specialist toggle must be rendered"
+                texts.iter().any(|t| t.text == "专家"),
+                "dark={dark}: Sidebar profile summary compact specialist tag must be rendered"
             );
             assert!(
                 texts.iter().all(|t| !t.text.contains("同步三围 (C)")),
@@ -2909,7 +2909,7 @@ mod tests {
         assert!(live_texts.iter().any(|t| t.text == "当前实时"));
         assert!(live_texts.iter().any(|t| t.text == "最近记录"));
         assert!(live_texts.iter().any(|t| t.text == "修正"));
-        assert!(live_texts.iter().any(|t| t.text == "1.75x 自动"));
+        assert!(live_texts.iter().any(|t| t.text == "1.75x"));
         assert!(
             live_texts
                 .iter()
@@ -2918,26 +2918,27 @@ mod tests {
         );
         let dur_y = live_texts
             .iter()
-            .find(|t| t.text.starts_with("耐久 "))
+            .find(|t| t.text.starts_with("耐 "))
             .map(|t| t.rect.min.y)
-            .expect("durability pill");
+            .expect("durability row");
         let buff_y = live_texts
             .iter()
             .find(|t| t.text.starts_with("内静"))
             .map(|t| t.rect.min.y)
             .expect("buff pill");
         assert!(
-            buff_y > dur_y + 14.0,
+            buff_y > dur_y + 10.0,
             "buff row (y={buff_y}) must be strictly below durability/CP row (y={dur_y})"
         );
 
-        // Override mode renders inline edit controls & Reset button without overflow
+        // Override mode renders profile editor modal with 恢复自动 / 1.75x 肝武 / 专家技 / 保存 / 取消
         let mut ov_s = AppState::audit_live_override_state(false);
         let (_, out_ov) = render_audit::render_state_to_image(&mut ov_s, 1180, 820);
         let ov_texts = render_audit::collect_text_shapes(&out_ov);
         assert!(ov_texts.iter().any(|t| t.text == "手动修正"));
-        assert!(ov_texts.iter().any(|t| t.text == "重置"));
+        assert!(ov_texts.iter().any(|t| t.text == "恢复自动"));
         assert!(ov_texts.iter().any(|t| t.text == "1.75x 肝武"));
+        assert!(ov_texts.iter().any(|t| t.text == "专家技"));
         assert!(ov_texts.iter().all(|t| t.text != "专家证"));
 
         // History detail view from Settings switches back to main area & renders Return button
@@ -2980,18 +2981,17 @@ mod tests {
                 .all(|t| !t.text.contains("按 C 打开角色页")),
             "duplicate crafter stats/sync prompt must be removed from idle left card"
         );
-        let left_card_conn_count = idle_texts
+        let sidebar_conn_count = idle_texts
             .iter()
             .filter(|t| {
                 t.text.contains("已连接 FF14")
-                    && t.rect.min.x >= crate::ui::SIDEBAR_WIDTH
-                    && t.rect.min.x < 620.0
+                    && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH
                     && t.rect.max.y < 820.0 - crate::ui::STATUS_BAR_HEIGHT
             })
             .count();
         assert_eq!(
-            left_card_conn_count, 0,
-            "FF14 connection status must not be duplicated inside left craft status card"
+            sidebar_conn_count, 0,
+            "FF14 connection status must not be duplicated inside sidebar craft status panel"
         );
         let status_bar_conn_count = idle_texts
             .iter()
@@ -3101,30 +3101,31 @@ mod tests {
             pts[1].cp_pct
         );
 
-        // Verify merged crafter stats footer sits inside upper left card (above telemetry chart)
-        // and job/level is NOT duplicated in the idle card title bar
+        // Verify Plan A crafter profile summary sits inside the left sidebar bottom
+        // and job/level is NOT duplicated elsewhere
         let idle_job_count = idle_texts
             .iter()
             .filter(|t| t.text.starts_with("裁衣匠 Lv."))
             .count();
         assert_eq!(
             idle_job_count, 1,
-            "job/level should appear once in merged stats footer, not duplicated in idle header"
+            "job/level should appear once in sidebar profile summary, not duplicated elsewhere"
         );
-        let idle_fix_y = idle_texts
+        let idle_fix_rect = idle_texts
             .iter()
             .find(|t| t.text == "修正")
-            .map(|t| t.rect.min.y)
-            .expect("merged 修正 button present in idle left card");
-        let idle_chart_y = idle_texts
+            .map(|t| t.rect)
+            .expect("修正 button present in sidebar profile summary");
+        assert!(
+            idle_fix_rect.max.x <= crate::ui::SIDEBAR_WIDTH + 1.0
+                && idle_fix_rect.max.y <= 820.0 - crate::ui::STATUS_BAR_HEIGHT,
+            "crafter profile 修正 button ({idle_fix_rect:?}) must be anchored inside sidebar bottom above status bar"
+        );
+        let _idle_chart_y = idle_texts
             .iter()
             .find(|t| t.text == "进展 · 品质 · 胜率走势")
             .map(|t| t.rect.min.y)
             .expect("telemetry chart header present");
-        assert!(
-            idle_fix_y < idle_chart_y,
-            "merged crafter stats footer (y={idle_fix_y}) must be inside upper left card above chart (y={idle_chart_y})"
-        );
 
         // 5. Real FFXIV item icon resolution & CDN URL formatting + cached icon render
         let icon_id = resolve_recipe_icon_id(Some(38251), "损毁的水道部件")
@@ -6756,13 +6757,13 @@ mod tests {
             "settings updater card must display '{expected_badge}'"
         );
 
-        // Helper to locate painted left & right upper card RectShapes from FullOutput
-        let find_upper_cards =
+        // Helper to locate painted full-width Decision & Chart card RectShapes in right main pane
+        let find_full_width_cards =
             |out: &eframe::egui::FullOutput, p: crate::theme::Palette, width: u32| {
                 let rects = render_audit::collect_rect_shapes(out);
                 let radius = eframe::egui::CornerRadius::same(crate::theme::RADIUS_CARD);
                 let main_left = crate::ui::SIDEBAR_WIDTH;
-                let mid_x = main_left + (width as f32 - main_left) * 0.44;
+                let min_full_w = (width as f32 - main_left) * 0.85;
                 let mut candidates: Vec<eframe::egui::Rect> = rects
                     .into_iter()
                     .filter(|r| {
@@ -6770,23 +6771,21 @@ mod tests {
                             && r.stroke_color == p.border
                             && r.corner_radius == radius
                             && r.rect.min.x >= main_left
-                            && r.rect.height() >= 250.0
-                            && r.rect.width() < (width as f32 - main_left) * 0.75
+                            && r.rect.height() >= 180.0
+                            && r.rect.width() >= min_full_w
                     })
                     .map(|r| r.rect)
                     .collect();
-                candidates.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
-                let left = candidates
-                    .iter()
+                candidates.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+                let decision = candidates
+                    .first()
                     .copied()
-                    .find(|r| r.center().x < mid_x)
-                    .expect("left upper card rect must be painted");
-                let right = candidates
-                    .iter()
+                    .expect("full-width decision card rect must be painted");
+                let chart = candidates
+                    .get(1)
                     .copied()
-                    .find(|r| r.center().x >= mid_x)
-                    .expect("right upper card rect must be painted");
-                (left, right)
+                    .expect("full-width chart card rect must be painted");
+                (decision, chart)
             };
 
         let banned_status_words = ["GCD 驱动", "仅工次", "ICXV", "EXPV", "旧版模型"];
@@ -6801,14 +6800,18 @@ mod tests {
          -> image::RgbaImage {
             let p = state.palette();
             let (img, out) = render_audit::render_state_to_image(state, w, h);
-            let (left_rect, right_rect) = find_upper_cards(&out, p, w);
+            let (decision_rect, chart_rect) = find_full_width_cards(&out, p, w);
             assert!(
-                (left_rect.min.y - right_rect.min.y).abs() <= 0.5,
-                "{label}: upper cards min.y mismatch: left={left_rect:?}, right={right_rect:?}"
+                (decision_rect.min.x - chart_rect.min.x).abs() <= 0.5,
+                "{label}: full-width cards min.x mismatch: decision={decision_rect:?}, chart={chart_rect:?}"
             );
             assert!(
-                (left_rect.max.y - right_rect.max.y).abs() <= 0.5,
-                "{label}: upper cards max.y mismatch: left={left_rect:?}, right={right_rect:?}"
+                (decision_rect.max.x - chart_rect.max.x).abs() <= 0.5,
+                "{label}: full-width cards max.x mismatch: decision={decision_rect:?}, chart={chart_rect:?}"
+            );
+            assert!(
+                decision_rect.max.y + 4.0 <= chart_rect.min.y,
+                "{label}: decision card overlapped chart card: decision={decision_rect:?}, chart={chart_rect:?}"
             );
 
             let texts = render_audit::collect_text_shapes(&out);
@@ -6883,16 +6886,14 @@ mod tests {
                     ms_item.rect,
                     ver_item.rect
                 );
-                // Capture latency must NOT remain inside the left crafter stats card!
+                // Capture latency must NOT remain inside the sidebar crafter profile block!
                 assert!(
                     texts.iter().all(|t| {
                         !(t.text.ends_with("ms")
-                            && t.rect.min.x >= left_rect.min.x
-                            && t.rect.max.x <= left_rect.max.x
-                            && t.rect.min.y >= left_rect.min.y
-                            && t.rect.max.y <= left_rect.max.y)
+                            && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH
+                            && t.rect.max.y < bar_top)
                     }),
-                    "{label}: capture latency must be moved out of left card into bottom status bar"
+                    "{label}: capture latency must be moved out of sidebar into bottom status bar"
                 );
             }
             img
@@ -7134,8 +7135,8 @@ mod tests {
         let a_live_texts = render_audit::collect_text_shapes(&after_live);
         let live_top_before = find_y(&b_live_texts, "暂停监控");
         let live_top_after = find_y(&a_live_texts, "暂停监控");
-        let live_body_before = find_y(&b_live_texts, "作业 5634");
-        let live_body_after = find_y(&a_live_texts, "作业 5634");
+        let live_body_before = find_y(&b_live_texts, "进展 · 品质 · 胜率走势");
+        let live_body_after = find_y(&a_live_texts, "进展 · 品质 · 胜率走势");
         assert!(
             live_body_after < live_body_before - 40.0,
             "live short viewport content must scroll upward: before={live_body_before}, after={live_body_after}"
@@ -8371,13 +8372,13 @@ mod tests {
         let (w, h) = (1180u32, 820u32);
         let bar_top = h as f32 - crate::ui::STATUS_BAR_HEIGHT;
 
-        let find_upper_cards = |out: &eframe::egui::FullOutput,
-                                p: crate::theme::Palette|
+        let find_main_cards = |out: &eframe::egui::FullOutput,
+                               p: crate::theme::Palette|
          -> (eframe::egui::Rect, eframe::egui::Rect) {
             let rects = render_audit::collect_rect_shapes(out);
             let radius = eframe::egui::CornerRadius::same(crate::theme::RADIUS_CARD);
             let main_left = crate::ui::SIDEBAR_WIDTH;
-            let mid_x = main_left + (w as f32 - main_left) * 0.44;
+            let min_full_w = (w as f32 - main_left) * 0.85;
             let mut candidates: Vec<eframe::egui::Rect> = rects
                 .into_iter()
                 .filter(|r| {
@@ -8385,23 +8386,17 @@ mod tests {
                         && r.stroke_color == p.border
                         && r.corner_radius == radius
                         && r.rect.min.x >= main_left
-                        && r.rect.height() >= 250.0
-                        && r.rect.width() < (w as f32 - main_left) * 0.75
+                        && r.rect.height() >= 160.0
+                        && r.rect.width() >= min_full_w
                 })
                 .map(|r| r.rect)
                 .collect();
-            candidates.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
-            let left = candidates
-                .iter()
-                .copied()
-                .find(|r| r.center().x < mid_x)
-                .expect("left upper card");
-            let right = candidates
-                .iter()
-                .copied()
-                .find(|r| r.center().x >= mid_x)
-                .expect("right upper card");
-            (left, right)
+            candidates.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+            assert!(
+                candidates.len() >= 2,
+                "expected 2 full-width main cards (Decision + Chart), got {candidates:?}"
+            );
+            (candidates[0], candidates[1])
         };
 
         let incoming_release = updater::ChannelRelease {
@@ -8421,7 +8416,7 @@ mod tests {
         let mut baseline = AppState::audit_live_state(false, false);
         let p_light = baseline.palette();
         let (_, base_out) = render_audit::render_state_to_image(&mut baseline, w, h);
-        let (base_left, base_right) = find_upper_cards(&base_out, p_light);
+        let (base_top, base_bottom) = find_main_cards(&base_out, p_light);
 
         // 1. Light theme: Version Update Card ONLY above bottom status bar (no generic toast)
         let mut light_state = AppState::audit_live_state(false, false);
@@ -8437,12 +8432,12 @@ mod tests {
         };
 
         let (img_light, out_light) = render_audit::render_state_to_image(&mut light_state, w, h);
-        let (notif_left, notif_right) = find_upper_cards(&out_light, p_light);
+        let (notif_top, notif_bottom) = find_main_cards(&out_light, p_light);
         assert!(
-            (base_left.min.y - notif_left.min.y).abs() <= 0.5
-                && (base_left.max.y - notif_left.max.y).abs() <= 0.5
-                && (base_right.min.y - notif_right.min.y).abs() <= 0.5
-                && (base_right.max.y - notif_right.max.y).abs() <= 0.5,
+            (base_top.min.y - notif_top.min.y).abs() <= 0.5
+                && (base_top.max.y - notif_top.max.y).abs() <= 0.5
+                && (base_bottom.min.y - notif_bottom.min.y).abs() <= 0.5
+                && (base_bottom.max.y - notif_bottom.max.y).abs() <= 0.5,
             "showing bottom-right update card must cause zero layout shift on main cards"
         );
 
@@ -8971,6 +8966,355 @@ mod tests {
                 meta.len() > 2_000,
                 "rendered PNG must be non-trivial: {p:?}"
             );
+        }
+    }
+
+    #[test]
+    fn fix826_plan_a_layout_overhaul_geometry_and_profile_editor() {
+        fn assert_no_pairwise_overlap(
+            label: &str,
+            texts: &[render_audit::CollectedText],
+            max_x: f32,
+            max_y: f32,
+        ) {
+            for t in texts {
+                assert!(
+                    t.rect.max.x <= max_x + 2.0,
+                    "{label}: right-edge overflow on {:?} rect={:?} (max_x={max_x})",
+                    t.text,
+                    t.rect
+                );
+                assert!(
+                    t.rect.max.y <= max_y + 2.0,
+                    "{label}: bottom-edge overflow on {:?} rect={:?} (max_y={max_y})",
+                    t.text,
+                    t.rect
+                );
+                assert!(
+                    !(t.rect.width() < 28.0 && t.rect.height() > 64.0),
+                    "{label}: vertical text collapse on {:?} rect={:?}",
+                    t.text,
+                    t.rect
+                );
+            }
+            for (i, a) in texts.iter().enumerate() {
+                for b in &texts[(i + 1)..] {
+                    // Shrink slightly by 1px so adjacent tight glyphs/labels with touching bounding boxes don't false-positive.
+                    let ra = a.rect.shrink(1.0);
+                    let rb = b.rect.shrink(1.0);
+                    if ra.is_positive() && rb.is_positive() && ra.intersects(rb) {
+                        panic!(
+                            "{label}: text overlap between {:?} ({:?}) and {:?} ({:?})",
+                            a.text, a.rect, b.text, b.rect
+                        );
+                    }
+                }
+            }
+        }
+
+        fn find_exact<'a>(
+            texts: &'a [render_audit::CollectedText],
+            needle: &str,
+        ) -> &'a render_audit::CollectedText {
+            texts.iter().find(|t| t.text == needle).unwrap_or_else(|| {
+                panic!(
+                    "expected text '{needle}' not found; saw {:?}",
+                    texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+                )
+            })
+        }
+
+        fn find_prefix<'a>(
+            texts: &'a [render_audit::CollectedText],
+            prefix: &str,
+        ) -> &'a render_audit::CollectedText {
+            texts
+                .iter()
+                .find(|t| t.text.starts_with(prefix))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected prefix '{prefix}' not found; saw {:?}",
+                        texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+                    )
+                })
+        }
+
+        // 1. Minimum native window size updated to 800x640
+        let opts = build_native_options();
+        assert_eq!(opts.viewport.min_inner_size, Some(egui::vec2(800.0, 640.0)));
+
+        // 2. Active craft at BOTH wide (1180x780) and minimum window (800x640)
+        for (label, w, h, expect_two_row_strategy) in [
+            ("wide-1180x780", 1180u32, 780u32, false),
+            ("min-800x640", 800u32, 640u32, true),
+        ] {
+            let mut state = AppState::audit_live_state(false, false);
+            state.overlay_enabled = true;
+            let p = state.palette();
+            let (_, out) = render_audit::render_state_to_image(&mut state, w, h);
+            let texts = render_audit::collect_text_shapes(&out);
+            let bar_top = h as f32 - crate::ui::STATUS_BAR_HEIGHT;
+
+            // Global zero overlap & bounds assertion across the entire screen
+            assert_no_pairwise_overlap(label, &texts, w as f32, h as f32);
+
+            // Clutter-free main surface: NO inline 1.75x 肝武 / 专家技 toggles, NO verbose "步数权重 " prefix
+            assert!(
+                texts.iter().all(|t| !t.text.contains("步数权重")
+                    && t.text != "1.75x 肝武"
+                    && t.text != "专家技"),
+                "{label}: main surface must not contain old inline toggles or verbose 步数权重 prefix"
+            );
+
+            // Sidebar bottom craft status & character profile strictly inside sidebar & above status bar
+            for needle in [
+                "#14",
+                "结实",
+                "高难配方",
+                "内静 7",
+                "改革 3",
+                "掌握 5",
+                "裁衣匠 Lv.100",
+                "1.75x",
+                "专家",
+                "修正",
+            ] {
+                let item = find_exact(&texts, needle);
+                assert!(
+                    item.rect.max.x <= crate::ui::SIDEBAR_WIDTH + 1.0 && item.rect.max.y <= bar_top,
+                    "{label}: '{needle}' must be anchored inside sidebar bottom: {:?}",
+                    item.rect
+                );
+            }
+            let res_row = find_prefix(&texts, "耐 35/60 · CP 446/764");
+            assert!(
+                res_row.rect.max.x <= crate::ui::SIDEBAR_WIDTH + 1.0
+                    && res_row.rect.max.y <= bar_top,
+                "{label}: resource row must stay inside sidebar bottom: {:?}",
+                res_row.rect
+            );
+            let stats_row = find_prefix(&texts, "作业 5634 · 加工 5629 · CP 764");
+            assert!(
+                stats_row.rect.max.x <= crate::ui::SIDEBAR_WIDTH + 1.0
+                    && stats_row.rect.max.y <= bar_top,
+                "{label}: profile stats must stay inside sidebar bottom: {:?}",
+                stats_row.rect
+            );
+
+            // Topbar: all controls on one row, strictly left-to-right non-overlapping
+            let t_pause = find_exact(&texts, "暂停监控");
+            let t_overlay = find_exact(&texts, "悬浮浮层");
+            let t_clean = find_exact(&texts, "简洁");
+            let t_debug = find_exact(&texts, "调试");
+            let t_status = find_exact(&texts, "制作中");
+            let t_model_lbl = find_exact(&texts, "模型：");
+            let t_model_val = find_prefix(&texts, "Craft RL");
+            let topbar_items = [
+                t_pause,
+                t_overlay,
+                t_clean,
+                t_debug,
+                t_status,
+                t_model_lbl,
+                t_model_val,
+            ];
+            for pair in topbar_items.windows(2) {
+                assert!(
+                    pair[0].rect.max.x + 2.0 <= pair[1].rect.min.x,
+                    "{label}: topbar items overlapped: {:?} ({:?}) vs {:?} ({:?})",
+                    pair[0].text,
+                    pair[0].rect,
+                    pair[1].text,
+                    pair[1].rect
+                );
+                assert!(
+                    (pair[0].rect.center().y - pair[1].rect.center().y).abs() <= 4.0,
+                    "{label}: topbar items misaligned vertically: {:?} vs {:?}",
+                    pair[0].rect,
+                    pair[1].rect
+                );
+            }
+
+            // Semantic 2-group Strategy Bar assertions (zero orphan readout line, generous slider >= 110px track!)
+            let s_lbl = find_exact(&texts, "策略");
+            let s_auto = find_exact(&texts, "自动");
+            let s_manual = find_exact(&texts, "手动");
+            let s_stance = find_exact(&texts, "自动·均衡");
+            let s_safe = find_exact(&texts, "求稳");
+            let s_fast = find_exact(&texts, "省步");
+            let expected_pct = format!("{:.2}%", state.current_lambda_pct_per_step());
+            let s_pct = find_exact(&texts, &expected_pct);
+
+            // Group 1 must NEVER break internally
+            for g1 in [s_auto, s_manual, s_stance] {
+                assert!(
+                    (s_lbl.rect.center().y - g1.rect.center().y).abs() <= 4.0,
+                    "{label}: strategy Group 1 broke internally: {:?} vs {:?}",
+                    s_lbl.rect,
+                    g1.rect
+                );
+            }
+            // Group 2 must NEVER break internally (zero orphan 0.18% line!)
+            for g2 in [s_fast, s_pct] {
+                assert!(
+                    (s_safe.rect.center().y - g2.rect.center().y).abs() <= 4.0,
+                    "{label}: strategy Group 2 broke internally (orphan readout!): {:?} vs {:?}",
+                    s_safe.rect,
+                    g2.rect
+                );
+            }
+            // Slider span between 求稳 and 省步 must provide >= 110px track (+ thumb margins + gaps)
+            let slider_span = s_fast.rect.min.x - s_safe.rect.max.x;
+            assert!(
+                slider_span >= 130.0,
+                "{label}: strategy slider span too cramped ({slider_span:.1}px < 130px)"
+            );
+            if expect_two_row_strategy {
+                assert!(
+                    s_safe.rect.min.y >= s_lbl.rect.max.y + 4.0,
+                    "{label}: at minimum width Group 2 should drop cleanly onto Row 2: g1={:?}, g2={:?}",
+                    s_lbl.rect,
+                    s_safe.rect
+                );
+            } else {
+                assert!(
+                    (s_safe.rect.center().y - s_lbl.rect.center().y).abs() <= 4.0,
+                    "{label}: at wide width Group 1 & Group 2 should sit side by side: g1={:?}, g2={:?}",
+                    s_lbl.rect,
+                    s_safe.rect
+                );
+                assert!(
+                    s_stance.rect.max.x + 12.0 <= s_safe.rect.min.x,
+                    "{label}: wide Group 1 overlapped Group 2: {:?} vs {:?}",
+                    s_stance.rect,
+                    s_safe.rect
+                );
+            }
+
+            // Full-width Decision Card & Chart Card alignment
+            let rects = render_audit::collect_rect_shapes(&out);
+            let card_r = egui::CornerRadius::same(crate::theme::RADIUS_CARD);
+            let min_full_w = (w as f32 - crate::ui::SIDEBAR_WIDTH) * 0.85;
+            let mut full_cards: Vec<egui::Rect> = rects
+                .into_iter()
+                .filter(|r| {
+                    r.fill == p.surface
+                        && r.stroke_color == p.border
+                        && r.corner_radius == card_r
+                        && r.rect.min.x >= crate::ui::SIDEBAR_WIDTH
+                        && r.rect.height() >= 160.0
+                        && r.rect.width() >= min_full_w
+                })
+                .map(|r| r.rect)
+                .collect();
+            full_cards.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+            assert!(
+                full_cards.len() >= 2,
+                "{label}: expected 2 full-width right-pane cards (Decision + Chart), got {full_cards:?}"
+            );
+            assert!(
+                (full_cards[0].min.x - full_cards[1].min.x).abs() <= 0.5
+                    && (full_cards[0].max.x - full_cards[1].max.x).abs() <= 0.5,
+                "{label}: Decision and Chart cards must align horizontally: {:?}",
+                full_cards
+            );
+            assert!(
+                full_cards[0].max.y + 4.0 <= full_cards[1].min.y,
+                "{label}: Decision card overlapped Chart card: {:?}",
+                full_cards
+            );
+
+            // Chart title must not collide with any legend chip
+            let chart_title = find_exact(&texts, "进展 · 品质 · 胜率走势");
+            for leg in ["进展", "品质", "胜率", "耐久%", "CP%"] {
+                let chip = texts
+                    .iter()
+                    .find(|t| t.text == leg && t.rect.min.x >= crate::ui::SIDEBAR_WIDTH)
+                    .unwrap_or_else(|| panic!("{label}: missing chart legend '{leg}'"));
+                assert!(
+                    !chart_title.rect.intersects(chip.rect),
+                    "{label}: chart title {:?} collided with legend '{leg}' {:?}",
+                    chart_title.rect,
+                    chip.rect
+                );
+            }
+        }
+
+        // 3. Collapsed clickable active-craft status pill on Replay & Settings pages
+        for (label, page_setup) in [("replay", false), ("settings", true)] {
+            let mut s = AppState::audit_live_state(false, false);
+            if page_setup {
+                s.update(Message::Navigate(NavPage::Settings));
+            } else {
+                let first_id = s.history_recent[0].id.clone();
+                s.update(Message::SelectReplaySession(first_id));
+            }
+            let (_, out) = render_audit::render_state_to_image(&mut s, 1000, 720);
+            let texts = render_audit::collect_text_shapes(&out);
+            assert!(
+                texts.iter().any(|t| {
+                    t.text.starts_with("制作中 · ") && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH
+                }),
+                "{label}: active craft must collapse into a single status pill in sidebar"
+            );
+            assert!(
+                texts.iter().all(|t| {
+                    !(t.text.starts_with("耐 35/60") && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
+                }),
+                "{label}: full live progress/resource rows must collapse on Replay/Settings"
+            );
+        }
+
+        // 4. Profile Editor Modal (1000x720 Dark theme) + Job switch + Cancel rollback
+        let mut edit_dark = AppState::audit_live_override_state(true);
+        let (_, out_modal) = render_audit::render_state_to_image(&mut edit_dark, 1000, 720);
+        let modal_texts = render_audit::collect_text_shapes(&out_modal);
+        for req in [
+            "角色属性与职业设置",
+            "生产职业",
+            "等级",
+            "制作力 (CP)",
+            "作业精度",
+            "加工精度",
+            "1.75x 肝武",
+            "专家技",
+            "恢复自动",
+            "取消",
+            "保存",
+        ] {
+            assert!(
+                modal_texts.iter().any(|t| t.text == req),
+                "profile editor modal missing '{req}'"
+            );
+        }
+        // Switching job inside modal keeps modal open & updates job inputs cleanly
+        edit_dark.update(Message::SelectJob(DoHJob::Bsm));
+        assert!(
+            edit_dark.stats_editing,
+            "switching job inside profile editor modal must keep modal open"
+        );
+        assert_eq!(edit_dark.config.selected_job, DoHJob::Bsm);
+        edit_dark.update(Message::CancelManualStatsEdit);
+        assert!(!edit_dark.stats_editing);
+
+        // Cancel reverts newly created override when user opened 修正 and clicked 取消
+        let mut cancel_test = AppState::audit_live_state(false, false);
+        assert!(!cancel_test.is_manual_stats_override());
+        cancel_test.update(Message::EnterManualStatsOverride);
+        assert!(cancel_test.is_manual_stats_override());
+        cancel_test.update(Message::UpdateStatCraftsmanship("5999".to_string()));
+        cancel_test.update(Message::CancelManualStatsEdit);
+        assert!(!cancel_test.stats_editing);
+        assert!(
+            !cancel_test.is_manual_stats_override(),
+            "cancelling profile edit must restore prior non-overridden state"
+        );
+
+        // 5. Optional QA PNG dump when ICEXIV_DUMP_FIX826_PNG_DIR is set
+        if let Ok(dump_dir) = std::env::var("ICEXIV_DUMP_FIX826_PNG_DIR") {
+            let written = render_audit::render_fix826_plan_a_qa_pngs(&PathBuf::from(dump_dir))
+                .expect("render fix826 Plan A QA PNGs");
+            assert_eq!(written.len(), 3);
         }
     }
 }

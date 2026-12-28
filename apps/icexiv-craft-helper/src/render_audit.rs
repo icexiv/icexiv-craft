@@ -1876,3 +1876,36 @@ pub fn render_fix825_qa_suite(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
 
     Ok(written)
 }
+
+/// Render the 3 Item 826 Plan A headless QA PNGs into `out_dir`:
+/// 1. `fix826-plan-a-wide-light.png` (1180x780, light theme, active craft)
+/// 2. `fix826-plan-a-min-width-light.png` (800x640 minimum window, light theme, active craft)
+/// 3. `fix826-plan-a-profile-edit-dark.png` (1000x720, dark theme, profile editor modal open)
+#[cfg(test)]
+pub fn render_fix826_plan_a_qa_pngs(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let mut written = Vec::new();
+
+    let mut wide_light = AppState::audit_live_state(false, false);
+    wide_light.overlay_enabled = true;
+    wide_light.prefetch_visible_icons_blocking(std::time::Duration::from_secs(4));
+    let (img_wide, _) = render_state_to_image(&mut wide_light, 1180, 780);
+    let p_wide = out_dir.join("fix826-plan-a-wide-light.png");
+    img_wide.save(&p_wide).map_err(|e| e.to_string())?;
+    written.push(p_wide);
+
+    let (img_min, _) = render_state_to_image(&mut wide_light, 800, 640);
+    let p_min = out_dir.join("fix826-plan-a-min-width-light.png");
+    img_min.save(&p_min).map_err(|e| e.to_string())?;
+    written.push(p_min);
+
+    let mut edit_dark = AppState::audit_live_override_state(true);
+    edit_dark.overlay_enabled = true;
+    edit_dark.prefetch_visible_icons_blocking(std::time::Duration::from_secs(4));
+    let (img_edit, _) = render_state_to_image(&mut edit_dark, 1000, 720);
+    let p_edit = out_dir.join("fix826-plan-a-profile-edit-dark.png");
+    img_edit.save(&p_edit).map_err(|e| e.to_string())?;
+    written.push(p_edit);
+
+    Ok(written)
+}

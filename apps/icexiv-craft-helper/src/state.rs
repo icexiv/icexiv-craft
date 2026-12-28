@@ -879,6 +879,7 @@ pub struct AppState {
     pub scroll_to_ffxiv_paths: bool,
     // Character stats inputs & feedback
     pub stats_editing: bool,
+    stats_edit_snapshot: Option<(DoHJob, Option<ManualStatsOverride>, bool, bool)>,
     pub stats_validation_error: Option<String>,
     pub stats_sync_flash_at: Option<(DoHJob, Instant)>,
     pub stats_level_input: String,
@@ -1069,6 +1070,7 @@ impl AppState {
             page: NavPage::Live,
             settings_tab: SettingsTab::General,
             stats_editing: false,
+            stats_edit_snapshot: None,
             stats_validation_error: None,
             stats_sync_flash_at: None,
             stats_level_input: eff_prof.level.to_string(),
@@ -3569,8 +3571,19 @@ impl AppState {
             Message::SelectJob(job) => {
                 if self.config.selected_job != job {
                     self.config.selected_job = job;
-                    self.stats_editing = false;
                     self.stats_validation_error = None;
+                    if self.stats_editing {
+                        let prev_ov = self.config.manual_stats_overrides.get(&job).cloned();
+                        let prev_prof = self.config.active_profile();
+                        self.stats_edit_snapshot = Some((
+                            job,
+                            prev_ov,
+                            prev_prof.splendorous_good_bonus,
+                            prev_prof.is_specialist(),
+                        ));
+                    } else {
+                        self.stats_edit_snapshot = None;
+                    }
                     self.sync_stats_inputs_from_profile();
                     let eff = self.effective_profile();
                     if !self.live.is_crafting {
@@ -3593,6 +3606,17 @@ impl AppState {
                 }
             }
             Message::EnterManualStatsOverride => {
+                let job = self.config.selected_job;
+                if !self.stats_editing {
+                    let prev_ov = self.config.manual_stats_overrides.get(&job).cloned();
+                    let prev_prof = self.config.active_profile();
+                    self.stats_edit_snapshot = Some((
+                        job,
+                        prev_ov,
+                        prev_prof.splendorous_good_bonus,
+                        prev_prof.is_specialist(),
+                    ));
+                }
                 let _ = self.ensure_manual_override_mut();
                 self.stats_editing = true;
                 self.stats_validation_error = None;
@@ -3623,6 +3647,7 @@ impl AppState {
                         ov.cp = c;
                         self.live.cp.max = u32::from(c);
                         self.stats_editing = false;
+                        self.stats_edit_snapshot = None;
                         self.stats_validation_error = None;
                         self.solver_rev = self.solver_rev.wrapping_add(1);
                         self.push_worker_config();
@@ -3642,12 +3667,39 @@ impl AppState {
             Message::CancelManualStatsEdit => {
                 self.stats_editing = false;
                 self.stats_validation_error = None;
+                if let Some((snap_job, prev_ov, prev_splend, prev_spec)) =
+                    self.stats_edit_snapshot.take()
+                    && snap_job == self.config.selected_job
+                {
+                    if let Some(ov) = prev_ov {
+                        self.config.manual_stats_overrides.insert(snap_job, ov);
+                    } else {
+                        self.config.manual_stats_overrides.remove(&snap_job);
+                    }
+                    let prof = self.config.active_profile_mut();
+                    prof.splendorous_good_bonus = prev_splend;
+                    prof.set_specialist(prev_spec);
+                    let eff = self.effective_profile();
+                    if !self.live.is_crafting {
+                        self.live.cp.max = u32::from(eff.cp);
+                        self.live.cp.current = u32::from(eff.cp);
+                    } else {
+                        self.live.cp.max = u32::from(eff.cp);
+                    }
+                    self.solver_rev = self.solver_rev.wrapping_add(1);
+                    self.push_worker_config();
+                    self.persist_config();
+                    if self.sim_mode {
+                        self.sim_sync_config_and_resolve();
+                    }
+                }
                 self.sync_stats_inputs_from_profile();
             }
             Message::ResetManualStatsOverride => {
                 let job = self.config.selected_job;
                 self.config.manual_stats_overrides.remove(&job);
                 self.stats_editing = false;
+                self.stats_edit_snapshot = None;
                 self.stats_validation_error = None;
                 self.sync_stats_inputs_from_profile();
                 let eff = self.effective_profile();

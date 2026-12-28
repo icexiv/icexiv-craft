@@ -7,7 +7,7 @@ use updater::{UpdateChannel, current_platform_key};
 use crate::config::{MirrorPreference, OverlayAnchor, OverlayPresetMode, ThemeMode};
 use crate::state::{
     AppState, Message, PendingRetentionChange, SettingsTab, UpdaterUiState,
-    format_character_button_label,
+    format_character_button_label, friendly_model_display_name,
 };
 use crate::theme::{
     Palette, accent_frame, alt_frame, card_frame, chip_button, danger_button, danger_frame,
@@ -996,7 +996,11 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                 let total_mb = dl.total_bytes as f64 / (1024.0 * 1024.0);
                 metric_progress_bar(
                     ui,
-                    &format!("正在下载 {}（{}）", dl.display_name, dl.source_label),
+                    &format!(
+                        "正在下载 {}（{}）",
+                        friendly_model_display_name(&dl.display_name),
+                        dl.source_label
+                    ),
                     &format!("{dl_mb:.2} / {total_mb:.2} MB ({}%)", dl.progress_pct()),
                     dl.progress_ratio(),
                     None,
@@ -1063,9 +1067,8 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                 let compat = entry.compatibility();
                 let is_local = state.local_model_paths.contains_key(&entry.id);
                 let tech_tip = format!(
-                    "ID: {} · ICXV v{} · {}d/{}a/{}v · H={} · {}×Block",
+                    "ID: {} · {}d/{}a/{}v · H={} · {}×Block",
                     entry.id,
-                    entry.abi_version,
                     entry.arch.feature_dim,
                     entry.arch.action_dim,
                     entry.arch.value_heads,
@@ -1084,10 +1087,12 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                                 ui.spacing_mut().item_spacing = egui::vec2(7.0, 4.0);
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(&entry.display_name)
-                                            .size(12.5)
-                                            .strong()
-                                            .color(p.disabled_text),
+                                        egui::RichText::new(friendly_model_display_name(
+                                            &entry.display_name,
+                                        ))
+                                        .size(12.5)
+                                        .strong()
+                                        .color(p.disabled_text),
                                     )
                                     .wrap_mode(egui::TextWrapMode::Extend),
                                 )
@@ -1113,7 +1118,7 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                                 ui.spacing_mut().item_spacing = egui::vec2(7.0, 4.0);
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(friendly_model_row_title(
+                                        egui::RichText::new(friendly_model_display_name(
                                             &entry.display_name,
                                         ))
                                         .size(12.5)
@@ -1899,25 +1904,6 @@ fn friendly_capture_backend_name(raw: &str) -> String {
     } else {
         raw.to_string()
     }
-}
-
-fn friendly_model_row_title(display_name: &str) -> String {
-    // Strip parenthetical architecture jargon like "(H=192/3B · Gumbel SH-Det · 国服实机校准)"
-    // to keep the primary model row readable for players; full architecture stays in hover tooltip.
-    if let Some((head, rest)) = display_name.split_once('(')
-        && (rest.contains("H=") || rest.contains("Gumbel") || rest.contains("SH-Det"))
-    {
-        let tail = rest.trim_end_matches(')');
-        if let Some(cn_part) = tail
-            .split('·')
-            .map(str::trim)
-            .find(|seg| seg.chars().any(|c| c as u32 >= 0x4E00))
-        {
-            return format!("{}（{cn_part}）", head.trim());
-        }
-        return head.trim().to_string();
-    }
-    display_name.to_string()
 }
 
 fn capability_pills(ui: &mut egui::Ui, caps: &ModelCapabilities, p: Palette) {

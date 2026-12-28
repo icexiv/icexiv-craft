@@ -1223,7 +1223,7 @@ mod tests {
             state
                 .model_status_banner
                 .as_deref()
-                .is_some_and(|b| b.contains("校验失败或已过期"))
+                .is_some_and(|b| b.contains("缺失或校验失败"))
         );
 
         // Writing a real synthetic ICXV v1 weight file matching the compat entry enables hot-swap
@@ -5868,5 +5868,168 @@ mod tests {
                 .save(dir.join("fix805-model-dropdown-dark.png"))
                 .expect("save fix805-model-dropdown-dark.png");
         }
+    }
+
+    #[test]
+    fn settings_and_live_zero_invented_legacy_format_copy_audit() {
+        let banned = [
+            "ICXV",
+            "EXPV",
+            "旧版缓存",
+            "已失效",
+            "旧版模型",
+            "检测到新版模型",
+            "不支持速度调节",
+            "客户端上限 ABI",
+        ];
+
+        // 1. Stale/incompatible EXPV local cache file + previously configured active_model_id:
+        //    must be silently ignored both on local scan and on silent ManifestRefreshed (ZERO banner).
+        let tmp_dir =
+            std::env::temp_dir().join(format!("icexiv-fix813-expv-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let expv_path = tmp_dir.join("legacy-expv.bin");
+        let mut fake_expv = b"EXPV".to_vec();
+        fake_expv.resize(128, 0);
+        std::fs::write(&expv_path, &fake_expv).expect("write synthetic EXPV file");
+
+        let manifest_json = include_str!("../../../models/manifest.json");
+        let real_manifest: rl_models::ModelManifest =
+            serde_json::from_str(manifest_json).expect("parse models/manifest.json");
+
+        let mut s_settings = AppState::audit_settings_state(false);
+        s_settings.settings_tab = state::SettingsTab::Model;
+        s_settings.active_model = state::ActiveModelInfo::unloaded_heuristic();
+        s_settings.local_model_paths.clear();
+        s_settings.installed_models_meta.clear();
+        s_settings.model_manifest = None;
+        s_settings.model_status_banner = None;
+        s_settings.config.active_model_id = Some("craft-rl-v1".to_string());
+        s_settings.config.active_model_path = Some(expv_path.clone());
+        s_settings.updater_state = state::UpdaterUiState::Idle;
+
+        s_settings.load_local_models_catalog();
+        assert!(
+            s_settings.model_status_banner.is_none(),
+            "stale EXPV cache file must be silently ignored, got banner: {:?}",
+            s_settings.model_status_banner
+        );
+
+        s_settings.push_test_net_event(state::NetEvent::ManifestRefreshed {
+            silent: true,
+            result: Ok((
+                rl_models::FetchedManifest {
+                    manifest: real_manifest.clone(),
+                    source: rl_models::MirrorSource::CnCdn,
+                    from_cache: false,
+                },
+                std::collections::HashMap::new(),
+            )),
+        });
+        let dummy_ctx = eframe::egui::Context::default();
+        s_settings.poll_net_events(&dummy_ctx);
+        assert!(
+            s_settings.model_status_banner.is_none(),
+            "silent ManifestRefreshed with stale active_model_id must not show invented banner, got: {:?}",
+            s_settings.model_status_banner
+        );
+
+        // Render Settings -> Model tab headlessly (matching the unloaded + manifest-present state)
+        s_settings.active_model = state::ActiveModelInfo::unloaded_heuristic();
+        s_settings.local_model_paths.clear();
+        s_settings.model_manifest = Some(real_manifest.clone());
+        s_settings.model_status_banner = None;
+        let (img_settings, out_settings) =
+            render_audit::render_state_to_image(&mut s_settings, 1180, 900);
+        let texts_settings = render_audit::collect_text_shapes(&out_settings);
+        assert!(texts_settings.iter().any(|t| t.text == "未加载模型"));
+        assert!(texts_settings.iter().any(|t| t.text == "无"));
+        assert!(
+            texts_settings
+                .iter()
+                .any(|t| t.text == "Craft RL v1（38 动作）"),
+            "manifest entry should render clean title from models/manifest.json; got {:?}",
+            texts_settings.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
+        assert!(texts_settings.iter().any(|t| t.text == "下载并启用"));
+        for bad in banned {
+            assert!(
+                !texts_settings.iter().any(|t| t.text.contains(bad)),
+                "settings model tab must not contain '{bad}'"
+            );
+        }
+
+        // 2. Settings -> Advanced tab (loaded model): visible `模型参数：` must not leak ICXV / ABI
+        let mut s_adv = AppState::audit_settings_state(false);
+        s_adv.settings_tab = state::SettingsTab::Advanced;
+        let (_, out_adv) = render_audit::render_state_to_image(&mut s_adv, 1180, 960);
+        let texts_adv = render_audit::collect_text_shapes(&out_adv);
+        for bad in banned {
+            assert!(
+                !texts_adv.iter().any(|t| t.text.contains(bad)),
+                "settings advanced tab must not contain '{bad}'"
+            );
+        }
+        assert!(!s_adv.active_model.tech_summary().contains("ICXV"));
+        assert!(!s_adv.active_model.tech_summary().contains("ABI"));
+
+        // 3. Topbar dropdown labels for real manifest entry must not leak ICXV or duplicate title
+        let mut s_loaded = AppState::audit_live_state(false, false);
+        s_loaded.model_manifest = Some(real_manifest);
+        s_loaded.local_model_paths.insert(
+            "craft-rl-v1".to_string(),
+            std::path::PathBuf::from("craft-rl-v1.icxv"),
+        );
+        for opt in s_loaded.local_compatible_models() {
+            for bad in banned {
+                assert!(
+                    !opt.label.contains(bad),
+                    "dropdown model label '{}' must not contain '{bad}'",
+                    opt.label
+                );
+            }
+        }
+
+        // 4. Live page unloaded state: decision area shows plain `未加载模型`, never `旧版模型` or `不支持速度调节`
+        let mut s_live_unloaded = AppState::audit_live_state(false, false);
+        s_live_unloaded.active_model = state::ActiveModelInfo::unloaded_heuristic();
+        let (_, out_live_unloaded) =
+            render_audit::render_state_to_image(&mut s_live_unloaded, 1180, 820);
+        let texts_live_unloaded = render_audit::collect_text_shapes(&out_live_unloaded);
+        assert!(
+            texts_live_unloaded.iter().any(|t| t.text == "未加载模型"),
+            "unloaded live decision card must show plain '未加载模型'"
+        );
+        for bad in banned {
+            assert!(
+                !texts_live_unloaded.iter().any(|t| t.text.contains(bad)),
+                "unloaded live page must not contain '{bad}'"
+            );
+        }
+
+        // 5. Live page with reduced-capability loaded model (no step_penalty_slider):
+        //    must hide slider cleanly without ever saying `旧版模型` or `不支持速度调节`
+        let mut s_live_compat = AppState::audit_live_state(false, true);
+        let (_, out_live_compat) =
+            render_audit::render_state_to_image(&mut s_live_compat, 1180, 820);
+        let texts_live_compat = render_audit::collect_text_shapes(&out_live_compat);
+        for bad in banned {
+            assert!(
+                !texts_live_compat.iter().any(|t| t.text.contains(bad)),
+                "reduced-capability live page must not contain '{bad}'"
+            );
+        }
+
+        if let Ok(out_path) = std::env::var("ICEXIV_DUMP_FIX813_PNG_PATH") {
+            let p = std::path::PathBuf::from(out_path);
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            img_settings
+                .save(&p)
+                .expect("save fix813-settings-models.png");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

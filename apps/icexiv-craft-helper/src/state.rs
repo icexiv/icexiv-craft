@@ -432,7 +432,7 @@ impl ActiveModelInfo {
         Self {
             id: inst.id.clone(),
             display_name: inst.display_name.clone(),
-            version: format!("abi-v{}", inst.abi_version),
+            version: format!("v{}", inst.abi_version),
             abi_version: inst.abi_version,
             feature_dim: inst.metadata.feature_dim,
             action_dim: inst.metadata.num_actions,
@@ -466,7 +466,7 @@ impl ActiveModelInfo {
             sha256_short: String::new(),
             loaded_in_memory: false,
             path: None,
-            capabilities: ModelCapabilities::from_icxv_abi_version(1),
+            capabilities: ModelCapabilities::default(),
         }
     }
 
@@ -498,17 +498,66 @@ impl ActiveModelInfo {
                 format!("{:.1} KB", self.size_bytes as f64 / 1024.0)
             };
             format!(
-                "ICXV v{} · {}d/{}a/{}v · H={} · {}×Block · {} · 客户端上限 ABI v{}",
-                self.abi_version,
+                "{} · {}d/{}a/{}v · H={} · {}×Block · {}",
+                self.id,
                 self.feature_dim,
                 self.action_dim,
                 self.value_heads,
                 self.hidden_dim,
                 self.num_res_blocks,
                 size_label,
-                APP_MAX_ABI
             )
         }
+    }
+}
+
+/// Strip parenthetical internal architecture/format jargon (e.g. `H=192/3B`, `ICXV v1 FP16`,
+/// `Gumbel`, `SH-Det`) from a model's display name while preserving any Chinese subtitle.
+pub(crate) fn friendly_model_display_name(display_name: &str) -> String {
+    let split = display_name
+        .split_once('(')
+        .map(|(h, r)| (h, r.trim_end_matches(')')))
+        .or_else(|| {
+            display_name
+                .split_once('（')
+                .map(|(h, r)| (h, r.trim_end_matches('）')))
+        });
+    if let Some((head, tail)) = split
+        && (tail.contains("H=")
+            || tail.contains("Gumbel")
+            || tail.contains("SH-Det")
+            || tail.contains("ICXV")
+            || tail.contains("EXPV")
+            || tail.contains("FP16")
+            || tail.contains("ABI"))
+    {
+        if let Some(cn_part) = tail.split('·').map(str::trim).find(|seg| {
+            seg.chars().any(|c| c as u32 >= 0x4E00)
+                && !seg.contains("ICXV")
+                && !seg.contains("EXPV")
+                && !seg.contains("ABI")
+        }) {
+            return format!("{}（{cn_part}）", head.trim());
+        }
+        return head.trim().to_string();
+    }
+    display_name.to_string()
+}
+
+fn format_model_dropdown_label(badge: &str, display_name: &str) -> String {
+    let friendly = friendly_model_display_name(display_name);
+    if friendly.starts_with(badge) {
+        friendly
+    } else {
+        format!("{badge} · {friendly}")
+    }
+}
+
+fn sanitize_model_error(raw: &str) -> String {
+    if raw.contains("EXPV") || raw.contains("ICXV") || raw.contains("文件头魔数") {
+        "不支持的模型文件格式，请重新下载或选择有效的 .icxv 文件".to_string()
+    } else {
+        raw.to_string()
     }
 }
 
@@ -1136,7 +1185,10 @@ impl AppState {
                     let info = ActiveModelInfo::from_entry(entry, None, true);
                     out.push(LocalModelOption {
                         id: entry.id.clone(),
-                        label: format!("{} · {}", info.compact_badge(), entry.display_name),
+                        label: format_model_dropdown_label(
+                            &info.compact_badge(),
+                            &entry.display_name,
+                        ),
                     });
                 }
             }
@@ -1156,7 +1208,7 @@ impl AppState {
             {
                 out.push(LocalModelOption {
                     id,
-                    label: format!("{} · {}", meta.compact_badge(), meta.display_name),
+                    label: format_model_dropdown_label(&meta.compact_badge(), &meta.display_name),
                 });
             }
         }
@@ -1168,10 +1220,9 @@ impl AppState {
         {
             out.push(LocalModelOption {
                 id: self.active_model.id.clone(),
-                label: format!(
-                    "{} · {}",
-                    self.active_model.compact_badge(),
-                    self.active_model.display_name
+                label: format_model_dropdown_label(
+                    &self.active_model.compact_badge(),
+                    &self.active_model.display_name,
                 ),
             });
         }
@@ -2447,10 +2498,6 @@ impl AppState {
                     info.id = target_id.clone();
                     self.installed_models_meta.entry(target_id).or_insert(info);
                 }
-                Err(err) if err.to_string().contains("EXPV") => {
-                    self.model_status_banner =
-                        Some("本地旧版 EXPV 权重已不兼容，请联网下载新版 ICXV 模型".to_string());
-                }
                 _ => {}
             }
         }
@@ -3431,16 +3478,22 @@ impl AppState {
                                     self.sim_sync_config_and_resolve();
                                 }
                                 self.model_status_banner = Some(format!(
-                                    "已导入并切换本地模型：{}",
-                                    self.active_model.display_name
+                                    "已导入并启用 {}",
+                                    friendly_model_display_name(&self.active_model.display_name)
                                 ));
                             }
                             Err(e) => {
-                                self.model_status_banner = Some(format!("加载模型失败: {e}"));
+                                self.model_status_banner = Some(format!(
+                                    "加载模型失败: {}",
+                                    sanitize_model_error(&e.to_string())
+                                ));
                             }
                         },
                         Err(e) => {
-                            self.model_status_banner = Some(format!("导入模型失败: {e}"));
+                            self.model_status_banner = Some(format!(
+                                "导入模型失败: {}",
+                                sanitize_model_error(&e.to_string())
+                            ));
                         }
                     }
                 }
@@ -4208,7 +4261,7 @@ impl AppState {
         };
         self.manifest_refreshing = true;
         if !silent {
-            self.model_status_banner = Some("正在获取最新模型清单…".to_string());
+            self.model_status_banner = Some("正在获取模型列表…".to_string());
         }
         let tx = self.net_tx.clone();
         let _ = thread::Builder::new()
@@ -4430,8 +4483,8 @@ impl AppState {
                     }
                     FilePickTarget::LocalModel => {
                         let mut dlg = rfd::FileDialog::new()
-                            .set_title("选择本地模型权重文件 (.icxv)")
-                            .add_filter("ICXV 模型权重", &["icxv"]);
+                            .set_title("选择本地模型文件 (.icxv)")
+                            .add_filter("模型文件", &["icxv"]);
                         if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
                             dlg = dlg.set_directory(dir);
                         }
@@ -4504,6 +4557,11 @@ impl AppState {
     }
 
     /// Drain completed/in-progress async network events without blocking the UI thread.
+    #[cfg(test)]
+    pub(crate) fn push_test_net_event(&self, ev: NetEvent) {
+        let _ = self.net_tx.send(ev);
+    }
+
     pub fn poll_net_events(&mut self, ctx: &egui::Context) {
         let mut any = false;
         while let Ok(ev) = self.net_rx.try_recv() {
@@ -4522,24 +4580,14 @@ impl AppState {
                             for (id, p) in local_paths {
                                 self.local_model_paths.insert(id, p);
                             }
-                            let had_stale_active =
-                                !self.active_model.loaded_in_memory
-                                    && self.config.active_model_id.as_deref().is_some_and(|id| {
-                                        fetched.manifest.find_model(id).is_some()
-                                    });
                             self.model_manifest = Some(fetched.manifest);
                             // If we had no weights loaded yet, try activating a matching local model now.
                             if !self.active_model.loaded_in_memory {
                                 self.load_local_models_catalog();
                             }
-                            if had_stale_active && !self.active_model.loaded_in_memory {
-                                self.model_status_banner = Some(
-                                    "检测到新版模型（ICXV），旧版缓存已失效，请下载更新"
-                                        .to_string(),
-                                );
-                            } else if !silent {
+                            if !silent {
                                 self.model_status_banner = Some(format!(
-                                    "已同步模型清单（来源：{}）",
+                                    "已同步模型列表（来源：{}）",
                                     fetched.source.label()
                                 ));
                             }
@@ -4547,8 +4595,7 @@ impl AppState {
                         Err(err) => {
                             if !silent {
                                 self.load_local_models_catalog();
-                                self.model_status_banner =
-                                    Some(format!("获取远端清单失败（已使用本地缓存）: {err}"));
+                                self.model_status_banner = Some(format!("获取模型列表失败: {err}"));
                             }
                         }
                     }
@@ -4605,15 +4652,16 @@ impl AppState {
                                 self.sim_sync_config_and_resolve();
                             }
                             self.model_status_banner = Some(format!(
-                                "已从 {source_label} 下载校验并启用 {}",
-                                self.active_model.display_name
+                                "已从 {source_label} 下载并启用 {}",
+                                friendly_model_display_name(&self.active_model.display_name)
                             ));
                         }
                         Err((true, msg)) => {
                             self.model_status_banner = Some(msg);
                         }
                         Err((false, err)) => {
-                            self.model_status_banner = Some(format!("下载模型失败: {err}"));
+                            self.model_status_banner =
+                                Some(format!("下载模型失败: {}", sanitize_model_error(&err)));
                         }
                     }
                 }
@@ -4810,12 +4858,11 @@ impl AppState {
         {
             if let CompatibilityStatus::IncompatibleAppTooOld {
                 required_app_version,
-                abi_version,
                 ..
             } = entry.compatibility()
             {
                 self.model_status_banner = Some(format!(
-                    "模型版本不兼容（ABI v{abi_version}，需升级客户端 >= v{required_app_version}）"
+                    "当前客户端版本不兼容该模型，请升级客户端 (>= v{required_app_version})"
                 ));
                 return;
             }
@@ -4833,7 +4880,7 @@ impl AppState {
             if !loaded_ok {
                 self.local_model_paths.remove(&entry.id);
                 self.model_status_banner =
-                    Some("本地权重校验失败或已过期，请点击「下载并启用」更新".to_string());
+                    Some("本地模型文件缺失或校验失败，请重新下载".to_string());
                 return;
             }
             self.active_model = ActiveModelInfo::from_entry(&entry, local_path.clone(), true);
@@ -4850,7 +4897,10 @@ impl AppState {
             if self.sim_mode {
                 self.sim_sync_config_and_resolve();
             }
-            self.model_status_banner = Some(format!("已切换至 {}", entry.display_name));
+            self.model_status_banner = Some(format!(
+                "已切换至 {}",
+                friendly_model_display_name(&entry.display_name)
+            ));
             return;
         }
 
@@ -4878,7 +4928,10 @@ impl AppState {
             if self.sim_mode {
                 self.sim_sync_config_and_resolve();
             }
-            self.model_status_banner = Some(format!("已切换至 {}", self.active_model.display_name));
+            self.model_status_banner = Some(format!(
+                "已切换至 {}",
+                friendly_model_display_name(&self.active_model.display_name)
+            ));
         }
     }
 
@@ -5361,7 +5414,7 @@ impl AppState {
                 id: "craft-rl-v2-nextgen".to_string(),
                 version: "v2".to_string(),
                 display_name: "NextGen Craft RL v2 (未来架构预览)".to_string(),
-                summary: "实验性下一代 ICXV v2 架构，需升级新版客户端。".to_string(),
+                summary: "实验性下一代模型架构，需升级新版客户端。".to_string(),
                 released_at: "2027-06-01T00:00:00Z".to_string(),
                 abi_version: 2,
                 format: "icxv".to_string(),
@@ -5650,7 +5703,7 @@ fn resolve_action_keybind_and_rect(
 fn audit_v1_model_info() -> ActiveModelInfo {
     ActiveModelInfo {
         id: "craft-rl-v1".to_string(),
-        display_name: "Craft RL v1（ICXV 192/3B 全技能正式版）".to_string(),
+        display_name: "Craft RL v1 (H=192/3B · 38 动作)".to_string(),
         version: "v1".to_string(),
         abi_version: 1,
         feature_dim: 128,
@@ -5678,8 +5731,8 @@ fn audit_sample_manifest() -> ModelManifest {
             ModelEntry {
                 id: "craft-rl-v1".to_string(),
                 version: "v1".to_string(),
-                display_name: "Craft RL v1（ICXV 192/3B 全技能正式版）".to_string(),
-                summary: "128d/38a/8v · 192h/3B FP16 · 完整 38 动作支持".to_string(),
+                display_name: "Craft RL v1 (H=192/3B · 38 动作)".to_string(),
+                summary: "128d/38a/8v · 192h/3B · 完整 38 动作支持".to_string(),
                 released_at: "2026-12-28T00:00:00Z".to_string(),
                 abi_version: 1,
                 format: "icxv".to_string(),

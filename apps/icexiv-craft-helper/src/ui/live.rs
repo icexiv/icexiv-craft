@@ -783,21 +783,23 @@ fn decision_right_card(
 
             ui.add_space(6.0);
 
-            // Row 2: Strategy bar (capability-gated, flat custom slider with semantic direction labels)
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                if !caps.supports_step_penalty_slider() {
-                    pill_badge(ui, "旧版模型", p.text_muted, p.surface_alt)
-                        .on_hover_text(state.active_model.tech_summary());
+            // Row 2: Strategy bar (only shown when a loaded model supports speed tuning;
+            // plain status when unloaded; never show invented "旧版模型" copy)
+            if !state.active_model.loaded_in_memory {
+                ui.horizontal(|ui| {
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new("当前模型不支持速度调节")
+                            egui::RichText::new("未加载模型")
                                 .size(11.5)
                                 .color(p.text_muted),
                         )
                         .wrap_mode(egui::TextWrapMode::Extend),
                     );
-                } else {
+                });
+                ui.add_space(10.0);
+            } else if caps.supports_step_penalty_slider() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                     let effective_u = state.effective_speed_u();
                     let rate_pct = state.current_lambda_pct_per_step();
                     let stance = state.stance_label();
@@ -873,10 +875,11 @@ fn decision_right_card(
                         .wrap_mode(egui::TextWrapMode::Extend),
                     )
                     .on_hover_text("每多走 1 步愿意牺牲的满品率折算权重（越低越求稳，越高越省步）");
-                }
-            });
-
-            ui.add_space(10.0);
+                });
+                ui.add_space(10.0);
+            } else {
+                ui.add_space(4.0);
+            }
 
             // Row 3: Fixed-height Hero Decision Block (130px) + two crisp single-line alternatives (2x30px)
             let hero_inner_h = 130.0_f32;

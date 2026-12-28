@@ -9668,4 +9668,343 @@ mod tests {
         );
         assert!(wrapped.track_w >= 72.0 && wrapped.track_w <= 240.0);
     }
+
+    #[test]
+    fn sidebar_resizable_panel_zero_self_widening_across_12_frames_and_drag() {
+        use telemetry::{HistoryOutcome, HistorySessionSummary, TraceCompleteness};
+
+        const LONG_RECIPE_NAME: &str = "强化菜刀用的握柄材料 等 3 个同参配方";
+        let sidebar_id = egui::Id::new("icexiv_sidebar");
+
+        fn populate_long_history(state: &mut AppState) {
+            state.history_recent.clear();
+            for i in 0..16u32 {
+                let outcome = match i % 3 {
+                    0 => HistoryOutcome::Completed,
+                    1 => HistoryOutcome::Broken,
+                    _ => HistoryOutcome::Completed,
+                };
+                let completeness = if i % 4 == 0 {
+                    TraceCompleteness {
+                        started_mid_craft: true,
+                        first_step: Some(5),
+                        ..TraceCompleteness::default()
+                    }
+                } else {
+                    TraceCompleteness::default()
+                };
+                state.history_recent.push(HistorySessionSummary {
+                    id: format!("long-hist-{i:02}"),
+                    started_at: 1_766_900_000 - i64::from(i) * 300,
+                    ended_at: Some(1_766_900_090 - i64::from(i) * 300),
+                    recipe_id: Some(36_000 + i),
+                    recipe_name: LONG_RECIPE_NAME.to_string(),
+                    is_expert: i % 2 == 0,
+                    is_collectable: i % 2 == 1,
+                    job_id: 14,
+                    outcome,
+                    final_progress: 6600,
+                    max_progress: 6600,
+                    final_quality: if outcome == HistoryOutcome::Completed {
+                        12_500
+                    } else {
+                        4_200
+                    },
+                    max_quality: 12_500,
+                    target_quality: Some(12_500),
+                    max_durability: 60,
+                    total_steps: 24 + (i % 9) as u16,
+                    uploaded_at: None,
+                    completeness,
+                });
+            }
+            state.history_stats.total_sessions = 48;
+        }
+
+        fn run_frame(
+            ctx: &egui::Context,
+            state: &mut AppState,
+            width: u32,
+            height: u32,
+            time: f64,
+            pixels_per_point: f32,
+            events: Vec<egui::Event>,
+        ) -> f32 {
+            ctx.set_pixels_per_point(pixels_per_point);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width as f32, height as f32),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                crate::ui::show(ctx, state);
+            });
+            egui::containers::panel::PanelState::load(ctx, egui::Id::new("icexiv_sidebar"))
+                .expect("icexiv_sidebar PanelState must exist after frame")
+                .rect
+                .width()
+        }
+
+        fn drag_sidebar_divider(
+            ctx: &egui::Context,
+            state: &mut AppState,
+            from_x: f32,
+            to_x: f32,
+            t: &mut f64,
+            ppp: f32,
+        ) -> f32 {
+            let y = 320.0_f32;
+            // Hover on the divider edge first
+            *t += 0.016;
+            let _ = run_frame(
+                ctx,
+                state,
+                1180,
+                780,
+                *t,
+                ppp,
+                vec![egui::Event::PointerMoved(egui::pos2(from_x, y))],
+            );
+            // Press primary button on divider
+            *t += 0.016;
+            let _ = run_frame(
+                ctx,
+                state,
+                1180,
+                780,
+                *t,
+                ppp,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(from_x, y)),
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(from_x, y),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            // Drag smoothly in two steps to target_x
+            let mid_x = (from_x + to_x) * 0.5;
+            for x in [mid_x, to_x, to_x] {
+                *t += 0.016;
+                let _ = run_frame(
+                    ctx,
+                    state,
+                    1180,
+                    780,
+                    *t,
+                    ppp,
+                    vec![egui::Event::PointerMoved(egui::pos2(x, y))],
+                );
+            }
+            // Release primary button
+            *t += 0.016;
+            run_frame(
+                ctx,
+                state,
+                1180,
+                780,
+                *t,
+                ppp,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(to_x, y)),
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(to_x, y),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )
+        }
+
+        // Sweep pointer across sidebar (header, filter, overflowing history + scrollbar, bottom live card, profile) and main pane.
+        let pointer_sweep = [
+            egui::pos2(80.0, 22.0),
+            egui::pos2(120.0, 120.0),
+            egui::pos2(195.0, 220.0),
+            egui::pos2(110.0, 310.0),
+            egui::pos2(420.0, 240.0),
+            egui::pos2(140.0, 560.0),
+            egui::pos2(120.0, 680.0),
+            egui::pos2(600.0, 400.0),
+            egui::pos2(180.0, 480.0),
+            egui::pos2(90.0, 620.0),
+            egui::pos2(360.0, 150.0),
+            egui::pos2(115.0, 720.0),
+        ];
+
+        // Test Idle, Active Craft, Identifying Craft, and Replay modes (including longest 4-char
+        // job 炼金术士 + 1.75x + 专家 + long recipe name), at 1.0x, 1.25x, and 1.5x DPI!
+        for (label, mode, ppp) in [
+            ("idle-1.0x", "idle", 1.0_f32),
+            ("active-craft-1.0x", "active", 1.0_f32),
+            ("active-craft-1.25x", "active", 1.25_f32),
+            ("active-craft-1.5x", "active", 1.5_f32),
+            ("identifying-1.0x", "identifying", 1.0_f32),
+            ("replay-1.0x", "replay", 1.0_f32),
+        ] {
+            let mut state = match mode {
+                "active" | "identifying" | "replay" => {
+                    let mut s = AppState::audit_live_state(false, false);
+                    s.live.recipe_name = LONG_RECIPE_NAME.to_string();
+                    s.live.cosmic_steady_hand_charges = 2;
+                    s.live.material_miracle_charges = 1;
+                    // Longest 4-char job name ("炼金术士") with both 1.75x & 专家 tags
+                    s.config.selected_job = DoHJob::Alc;
+                    let prof = s.config.active_profile_mut();
+                    prof.level = 100;
+                    prof.splendorous_good_bonus = true;
+                    prof.set_specialist(true);
+                    if mode == "identifying" {
+                        s.live.recipe_identified = false;
+                    }
+                    s
+                }
+                _ => render_audit::build_fix829_idle_light_state(),
+            };
+            populate_long_history(&mut state);
+            if mode == "replay" {
+                let first_id = state.history_recent[0].id.clone();
+                state.update(Message::SelectReplaySession(first_id));
+            }
+
+            let ctx = egui::Context::default();
+            setup_fonts(&ctx);
+            apply_theme(&ctx, state.config.theme_mode);
+
+            let mut t = 0.0_f64;
+            let mut widths = Vec::with_capacity(12);
+            for (idx, pos) in pointer_sweep.iter().enumerate() {
+                t += 0.016;
+                let w = run_frame(
+                    &ctx,
+                    &mut state,
+                    1180,
+                    780,
+                    t,
+                    ppp,
+                    vec![egui::Event::PointerMoved(*pos)],
+                );
+                widths.push(w);
+                assert!(
+                    w <= crate::ui::SIDEBAR_WIDTH + 0.5,
+                    "{label}: frame {} widened beyond default {:.1}px: w={:.2}px (widths={widths:?})",
+                    idx + 1,
+                    crate::ui::SIDEBAR_WIDTH,
+                    w
+                );
+            }
+            println!("[sidebar-stability] {label} default frames 1..12 = {widths:?}");
+            assert!(
+                (widths[11] - widths[1]).abs() <= 0.1,
+                "{label}: sidebar width drifted between frame 2 ({:.2}) and frame 12 ({:.2}): {widths:?}",
+                widths[1],
+                widths[11]
+            );
+            assert!(
+                (widths[11] - crate::ui::SIDEBAR_WIDTH).abs() <= 0.5,
+                "{label}: sidebar should remain at default {:.1}px, got {:.2}px ({widths:?})",
+                crate::ui::SIDEBAR_WIDTH,
+                widths[11]
+            );
+
+            // Drag divider wider to 276px and verify it stays strictly pinned across 12 pointer-movement frames
+            let after_wide_drag =
+                drag_sidebar_divider(&ctx, &mut state, widths[11], 276.0, &mut t, ppp);
+            assert!(
+                (after_wide_drag - 276.0).abs() <= 1.0,
+                "{label}: dragging divider to 276px failed, got {after_wide_drag:.2}px"
+            );
+            let mut wide_widths = Vec::with_capacity(12);
+            for pos in &pointer_sweep {
+                t += 0.016;
+                wide_widths.push(run_frame(
+                    &ctx,
+                    &mut state,
+                    1180,
+                    780,
+                    t,
+                    ppp,
+                    vec![egui::Event::PointerMoved(*pos)],
+                ));
+            }
+            println!("[sidebar-stability] {label} dragged-276 frames 1..12 = {wide_widths:?}");
+            assert!(
+                (wide_widths[11] - wide_widths[0]).abs() <= 0.1,
+                "{label}: dragged width 276px crept across 12 frames: {wide_widths:?}"
+            );
+
+            // Drag divider down to minimum width (SIDEBAR_MIN_WIDTH = 204px) and verify zero bounce-back or widening!
+            let after_min_drag = drag_sidebar_divider(
+                &ctx,
+                &mut state,
+                wide_widths[11],
+                crate::ui::SIDEBAR_MIN_WIDTH,
+                &mut t,
+                ppp,
+            );
+            assert!(
+                (after_min_drag - crate::ui::SIDEBAR_MIN_WIDTH).abs() <= 1.0,
+                "{label}: dragging divider to min {:.1}px failed, got {after_min_drag:.2}px",
+                crate::ui::SIDEBAR_MIN_WIDTH
+            );
+            let mut min_widths = Vec::with_capacity(12);
+            for pos in &pointer_sweep {
+                t += 0.016;
+                min_widths.push(run_frame(
+                    &ctx,
+                    &mut state,
+                    1180,
+                    780,
+                    t,
+                    ppp,
+                    vec![egui::Event::PointerMoved(*pos)],
+                ));
+            }
+            println!("[sidebar-stability] {label} min-204 frames 1..12 = {min_widths:?}");
+            assert!(
+                (min_widths[11] - min_widths[0]).abs() <= 0.1,
+                "{label}: min-width {:.1}px crept across 12 frames: {min_widths:?}",
+                crate::ui::SIDEBAR_MIN_WIDTH
+            );
+            assert!(
+                (min_widths[11] - crate::ui::SIDEBAR_MIN_WIDTH).abs() <= 1.0,
+                "{label}: sidebar refused to stay pinned at min width {:.1}px, got {min_widths:?}",
+                crate::ui::SIDEBAR_MIN_WIDTH
+            );
+
+            // Also verify 210px custom width stays pinned across 12 frames
+            let after_210_drag =
+                drag_sidebar_divider(&ctx, &mut state, min_widths[11], 210.0, &mut t, ppp);
+            assert!(
+                (after_210_drag - 210.0).abs() <= 1.0,
+                "{label}: dragging divider to 210px failed, got {after_210_drag:.2}px"
+            );
+            let mut w210 = Vec::with_capacity(12);
+            for pos in &pointer_sweep {
+                t += 0.016;
+                w210.push(run_frame(
+                    &ctx,
+                    &mut state,
+                    1180,
+                    780,
+                    t,
+                    ppp,
+                    vec![egui::Event::PointerMoved(*pos)],
+                ));
+            }
+            println!("[sidebar-stability] {label} custom-210 frames 1..12 = {w210:?}");
+            assert!(
+                (w210[11] - w210[0]).abs() <= 0.1,
+                "{label}: custom 210px width crept across 12 frames: {w210:?}"
+            );
+            let _ = sidebar_id;
+        }
+    }
 }

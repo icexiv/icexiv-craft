@@ -368,20 +368,6 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
     let (header_rect, _) = ui.allocate_exact_size(egui::vec2(nav_w, 30.0), egui::Sense::hover());
     let center_y = header_rect.center().y.round();
 
-    if ui.is_rect_visible(header_rect) {
-        let title_galley = ui.fonts_mut(|f| {
-            f.layout_no_wrap(
-                "icexiv-craft-helper".to_string(),
-                egui::FontId::proportional(13.0),
-                p.text,
-            )
-        });
-        let top_y = (center_y - title_galley.size().y * 0.5).round();
-        let text_x = header_rect.min.x + 2.0;
-        ui.painter()
-            .galley(egui::pos2(text_x, top_y), title_galley, p.text);
-    }
-
     let btn_sz = 26.0_f32;
     let btn_gap = 4.0_f32;
     let gear_rect = egui::Rect::from_center_size(
@@ -392,6 +378,21 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
         egui::pos2(gear_rect.min.x - btn_gap - btn_sz * 0.5, center_y),
         egui::vec2(btn_sz, btn_sz),
     );
+
+    if ui.is_rect_visible(header_rect) {
+        let text_x = header_rect.min.x + 2.0;
+        let max_title_w = (theme_rect.min.x - text_x - 4.0).max(20.0);
+        let title_galley = layout_truncated_single_line(
+            ui,
+            "icexiv-craft-helper",
+            egui::FontId::proportional(13.0),
+            p.text,
+            max_title_w,
+        );
+        let top_y = (center_y - title_galley.size().y * 0.5).round();
+        ui.painter()
+            .galley(egui::pos2(text_x, top_y), title_galley, p.text);
+    }
 
     let (theme_icon, theme_tip) = if p.dark {
         (SidebarIconKind::Sun, "切换浅色外观")
@@ -433,30 +434,36 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
 
     // Zone 1 (Scrollable): Recent Crafting History List with quick outcome filter & pagination
     // (The former top「当前实时」pill is merged directly into the clickable bottom Live Status Card!)
-    ui.horizontal(|ui| {
-        ui.add_space(2.0);
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new("最近记录")
-                    .size(11.5)
-                    .strong()
-                    .color(p.text_muted),
-            )
-            .wrap_mode(egui::TextWrapMode::Extend),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(2.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!("{} 炉", state.history_stats.total_sessions))
-                        .size(10.5)
-                        .monospace()
-                        .color(p.text_muted),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
-            );
+    let (recent_hdr_rect, _) =
+        ui.allocate_exact_size(egui::vec2(nav_w, 16.0), egui::Sense::hover());
+    if ui.is_rect_visible(recent_hdr_rect) {
+        let count_text = format!("{} 炉", state.history_stats.total_sessions);
+        let count_galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(count_text, egui::FontId::monospace(10.5), p.text_muted)
         });
-    });
+        let count_x =
+            (recent_hdr_rect.max.x - 2.0 - count_galley.size().x).max(recent_hdr_rect.min.x + 56.0);
+        let title_x = recent_hdr_rect.min.x + 2.0;
+        let title_max_w = (count_x - title_x - 6.0).max(20.0);
+        let title_galley = layout_truncated_single_line(
+            ui,
+            "最近记录",
+            egui::FontId::proportional(11.5),
+            p.text_muted,
+            title_max_w,
+        );
+        let cy = recent_hdr_rect.center().y;
+        ui.painter().galley(
+            egui::pos2(title_x, (cy - title_galley.size().y * 0.5).round()),
+            title_galley,
+            p.text_muted,
+        );
+        ui.painter().galley(
+            egui::pos2(count_x, (cy - count_galley.size().y * 0.5).round()),
+            count_galley,
+            p.text_muted,
+        );
+    }
     ui.add_space(4.0);
 
     // Compact outcome filter bar: 全部 / 满品 / 炸炉
@@ -528,11 +535,16 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
     egui::ScrollArea::vertical()
         .id_salt("sidebar_recent_history_scroll")
         .scroll_source(DESKTOP_SCROLL_SOURCE)
+        .max_width(nav_w)
         .max_height(scroll_h)
         .min_scrolled_height(scroll_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.set_width(nav_w);
+            // Strictly cap inner content width to min(available_width, nav_w).floor() so neither
+            // scrollbar gutter allocation nor fractional-DPI pixel rounding can ever expand the
+            // resizable SidePanel's min_rect beyond its current width.
+            let list_w = ui.available_width().min(nav_w).floor().max(1.0);
+            ui.set_width(list_w);
             if filtered_rows.is_empty() {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -542,10 +554,13 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
                     } else {
                         "当前筛选下无记录"
                     };
-                    ui.label(
-                        egui::RichText::new(empty_msg)
-                            .size(11.5)
-                            .color(p.text_muted),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(empty_msg)
+                                .size(11.5)
+                                .color(p.text_muted),
+                        )
+                        .truncate(),
                     );
                 });
             } else {
@@ -553,7 +568,7 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
                     let is_selected = current_page == NavPage::Live
                         && current_chart_mode == ChartSourceMode::Replay
                         && selected_replay_id == Some(row.id.as_str());
-                    if sidebar_history_item(ui, nav_w, row, is_selected, icon_cache, p).clicked() {
+                    if sidebar_history_item(ui, list_w, row, is_selected, icon_cache, p).clicked() {
                         actions.push(Message::SelectReplaySession(row.id.clone()));
                     }
                     ui.add_space(3.0);
@@ -567,12 +582,15 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
                         actions.push(Message::LoadMoreHistory);
                     }
                     ui.add_space(2.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "已显示 {loaded_count} / 共 {total_sessions} 炉"
-                        ))
-                        .size(10.0)
-                        .color(p.text_muted),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "已显示 {loaded_count} / 共 {total_sessions} 炉"
+                            ))
+                            .size(10.0)
+                            .color(p.text_muted),
+                        )
+                        .truncate(),
                     );
                 });
             }
@@ -644,7 +662,11 @@ fn render_sidebar_bottom_panel(
                 .inner_margin(egui::Margin::symmetric(8, 5))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
-                    let card_w = (nav_w - 16.0).max(120.0);
+                    // Use Frame's exact post-margin+stroke available_width (which subtracts BOTH
+                    // inner_margin (16px) AND 2 * stroke.width (2px) = 18px). Hardcoding nav_w - 16
+                    // overshoots by +2px on every frame, causing SidePanel::resizable(true) to
+                    // ratchet wider on every repaint!
+                    let card_w = ui.available_width().max(1.0);
                     ui.set_width(card_w);
                     if state.live.is_crafting && state.live.recipe_identified {
                         render_sidebar_active_craft(ui, state, card_w, p);
@@ -795,7 +817,7 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
         p,
     );
 
-    // Compact Durability + CP row
+    // Compact Durability + CP row (strictly bounded to card_w so it never expands SidePanel)
     let res_text = format!(
         "耐 {}/{} · CP {}/{}",
         state.live.durability.current,
@@ -803,15 +825,24 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
         state.live.cp.current,
         state.live.cp.max
     );
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(res_text)
-                .size(10.5)
-                .monospace()
-                .color(p.text_secondary),
-        )
-        .wrap_mode(egui::TextWrapMode::Extend),
-    );
+    let (res_rect, _) = ui.allocate_exact_size(egui::vec2(card_w, 14.0), egui::Sense::hover());
+    if ui.is_rect_visible(res_rect) {
+        let galley = layout_truncated_single_line(
+            ui,
+            &res_text,
+            egui::FontId::monospace(10.5),
+            p.text_secondary,
+            card_w,
+        );
+        ui.painter().galley(
+            egui::pos2(
+                res_rect.min.x,
+                (res_rect.center().y - galley.size().y * 0.5).round(),
+            ),
+            galley,
+            p.text_secondary,
+        );
+    }
 
     // Compact wrapped row: recipe category badge (preserving Item 822!) + buff chips
     let has_cosmic_sh = state.live.cosmic_steady_hand_charges > 0
@@ -943,15 +974,24 @@ fn render_sidebar_identifying_craft(ui: &mut egui::Ui, state: &AppState, card_w:
             state.live.cp.current, state.live.cp.max
         )
     };
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(dur_txt)
-                .size(10.5)
-                .monospace()
-                .color(p.text_muted),
-        )
-        .wrap_mode(egui::TextWrapMode::Extend),
-    );
+    let (dur_rect, _) = ui.allocate_exact_size(egui::vec2(card_w, 14.0), egui::Sense::hover());
+    if ui.is_rect_visible(dur_rect) {
+        let galley = layout_truncated_single_line(
+            ui,
+            &dur_txt,
+            egui::FontId::monospace(10.5),
+            p.text_muted,
+            card_w,
+        );
+        ui.painter().galley(
+            egui::pos2(
+                dur_rect.min.x,
+                (dur_rect.center().y - galley.size().y * 0.5).round(),
+            ),
+            galley,
+            p.text_muted,
+        );
+    }
 }
 
 fn render_sidebar_idle_status(ui: &mut egui::Ui, state: &AppState, card_w: f32, p: Palette) {
@@ -975,46 +1015,63 @@ fn render_sidebar_idle_status(ui: &mut egui::Ui, state: &AppState, card_w: f32, 
         ("已暂停".to_string(), "监控已暂停".to_string())
     };
 
-    ui.allocate_ui_with_layout(
-        egui::vec2(card_w, 16.0),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let (dr, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-            ui.painter().circle_filled(dr.center(), 3.2, dot_col);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new("当前实时")
-                        .size(11.8)
-                        .strong()
-                        .color(p.accent_text),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(status_tag)
-                            .size(10.2)
-                            .color(p.text_muted),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Extend),
-                );
-            });
-        },
-    );
-    ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        ui.add_space(14.0);
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(subtitle)
-                    .size(10.4)
-                    .color(p.text_secondary),
+    let (hdr_rect, _) = ui.allocate_exact_size(egui::vec2(card_w, 16.0), egui::Sense::hover());
+    if ui.is_rect_visible(hdr_rect) {
+        let cy = hdr_rect.center().y;
+        let dot_c = egui::pos2(hdr_rect.min.x + 4.0, cy);
+        ui.painter().circle_filled(dot_c, 3.2, dot_col);
+
+        let tag_galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(
+                status_tag.clone(),
+                egui::FontId::proportional(10.2),
+                p.text_muted,
             )
-            .truncate(),
+        });
+        let tag_x = (hdr_rect.max.x - tag_galley.size().x).max(dot_c.x + 28.0);
+        let title_x = dot_c.x + 10.0;
+        let title_max_w = (tag_x - title_x - 6.0).max(20.0);
+        let title_galley = layout_truncated_single_line(
+            ui,
+            "当前实时",
+            egui::FontId::proportional(11.8),
+            p.accent_text,
+            title_max_w,
         );
-    });
+        ui.painter().galley(
+            egui::pos2(title_x, (cy - title_galley.size().y * 0.5).round()),
+            title_galley,
+            p.accent_text,
+        );
+        ui.painter().galley(
+            egui::pos2(tag_x, (cy - tag_galley.size().y * 0.5).round()),
+            tag_galley,
+            p.text_muted,
+        );
+    }
+    ui.add_space(2.0);
+    let (sub_rect, sub_resp) =
+        ui.allocate_exact_size(egui::vec2(card_w, 14.0), egui::Sense::hover());
+    if ui.is_rect_visible(sub_rect) {
+        let sub_left = sub_rect.min.x + 14.0;
+        let sub_max_w = (sub_rect.max.x - sub_left).max(20.0);
+        let sub_galley = layout_truncated_single_line(
+            ui,
+            &subtitle,
+            egui::FontId::proportional(10.4),
+            p.text_secondary,
+            sub_max_w,
+        );
+        ui.painter().galley(
+            egui::pos2(
+                sub_left,
+                (sub_rect.center().y - sub_galley.size().y * 0.5).round(),
+            ),
+            sub_galley,
+            p.text_secondary,
+        );
+    }
+    sub_resp.on_hover_text(&subtitle);
 }
 
 fn render_sidebar_collapsed_live_pill(
@@ -1141,68 +1198,195 @@ fn render_sidebar_profile_summary(
     let show_spec = state.active_profile().is_specialist();
 
     // Line 1: `裁衣匠 Lv.100` + subtle micro-tags (`1.75x`, `专家` only when enabled) + crisp `修正` button
-    ui.allocate_ui_with_layout(
-        egui::vec2(nav_w, 20.0),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 3.5;
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!("{} Lv.{}", job.full_name_cn(), prof.level))
-                        .size(11.5)
-                        .strong()
-                        .color(p.text),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
-            );
+    // Strictly allocated at exact `nav_w` so long job names (e.g. `炼金术士 Lv.100`) + tags + `修正`
+    // can never push SidePanel wider than `SIDEBAR_MIN_WIDTH` or overlap each other.
+    let (row_rect, _) = ui.allocate_exact_size(egui::vec2(nav_w, 20.0), egui::Sense::hover());
+    let cy = row_rect.center().y;
 
-            if show_splend {
-                let (fg, bg, tip) = if auto_splend && !is_override {
-                    (
-                        p.progress,
-                        p.progress_soft,
-                        "已自动检出辉煌/宇宙肝武主手 1.75 倍高品质加成",
-                    )
-                } else {
-                    (
-                        p.accent_text,
-                        p.accent_soft,
-                        "已启用辉煌/宇宙肝武主手 1.75 倍高品质加成",
-                    )
-                };
-                sidebar_micro_tag(ui, "1.75x", fg, bg).on_hover_text(tip);
-            }
-
-            if show_spec {
-                sidebar_micro_tag(ui, "专家", p.quality, p.quality_soft)
-                    .on_hover_text("已启用专家技（专心致志 / 快速改革 / 慎重观察）");
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (bg, border, fg, tip) = if is_override {
-                    (
-                        p.winrate_soft,
-                        p.winrate.gamma_multiply(0.65),
-                        p.winrate,
-                        "当前职业手动修正生效中，点击编辑职业、三围、1.75x 肝武与专家技",
-                    )
-                } else {
-                    (
-                        p.surface,
-                        p.border,
-                        p.text_secondary,
-                        "点击修改生产职业、三围、1.75x 肝武与专家技设置",
-                    )
-                };
-                if sidebar_small_button(ui, "修正", bg, border, fg)
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    actions.push(Message::EnterManualStatsOverride);
-                }
-            });
-        },
+    let (btn_bg, btn_border, btn_fg, btn_tip) = if is_override {
+        (
+            p.winrate_soft,
+            p.winrate.gamma_multiply(0.65),
+            p.winrate,
+            "当前职业手动修正生效中，点击编辑职业、三围、1.75x 肝武与专家技",
+        )
+    } else {
+        (
+            p.surface,
+            p.border,
+            p.text_secondary,
+            "点击修改生产职业、三围、1.75x 肝武与专家技设置",
+        )
+    };
+    let btn_galley = ui.fonts_mut(|f| {
+        f.layout_no_wrap("修正".to_string(), egui::FontId::proportional(10.5), btn_fg)
+    });
+    let btn_pad_x = 6.5_f32;
+    let btn_w = (btn_galley.size().x + btn_pad_x * 2.0).ceil();
+    let btn_h = 19.0_f32;
+    let btn_rect = egui::Rect::from_min_size(
+        egui::pos2(row_rect.max.x - btn_w, (cy - btn_h * 0.5).round()),
+        egui::vec2(btn_w, btn_h),
     );
+    let btn_resp = ui.interact(
+        btn_rect,
+        ui.make_persistent_id("sidebar_profile_fix_btn"),
+        egui::Sense::click(),
+    );
+    if btn_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(btn_rect) {
+        let fill = if btn_resp.hovered() {
+            egui::Color32::from_rgb(
+                btn_bg.r().saturating_sub(10),
+                btn_bg.g().saturating_sub(10),
+                btn_bg.b().saturating_sub(8),
+            )
+        } else {
+            btn_bg
+        };
+        ui.painter().rect(
+            btn_rect,
+            egui::CornerRadius::same(RADIUS_PILL),
+            fill,
+            egui::Stroke::new(1.0_f32, btn_border),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            egui::pos2(
+                btn_rect.center().x - btn_galley.size().x * 0.5,
+                btn_rect.center().y - btn_galley.size().y * 0.5,
+            ),
+            btn_galley,
+            btn_fg,
+        );
+    }
+    if btn_resp.on_hover_text(btn_tip).clicked() {
+        actions.push(Message::EnterManualStatsOverride);
+    }
+
+    // Pre-measure optional micro-tags so we reserve exact room before the `修正` button.
+    let gap = 3.5_f32;
+    let tag_pad_x = 3.5_f32;
+    let tag_h = 15.0_f32;
+    let splend_tag = show_splend.then(|| {
+        let (fg, bg, tip) = if auto_splend && !is_override {
+            (
+                p.progress,
+                p.progress_soft,
+                "已自动检出辉煌/宇宙肝武主手 1.75 倍高品质加成",
+            )
+        } else {
+            (
+                p.accent_text,
+                p.accent_soft,
+                "已启用辉煌/宇宙肝武主手 1.75 倍高品质加成",
+            )
+        };
+        let galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap("1.75x".to_string(), egui::FontId::proportional(9.4), fg)
+        });
+        let w = (galley.size().x + tag_pad_x * 2.0).ceil();
+        (galley, w, fg, bg, tip)
+    });
+    let spec_tag = show_spec.then(|| {
+        let fg = p.quality;
+        let bg = p.quality_soft;
+        let galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap("专家".to_string(), egui::FontId::proportional(9.4), fg)
+        });
+        let w = (galley.size().x + tag_pad_x * 2.0).ceil();
+        (
+            galley,
+            w,
+            fg,
+            bg,
+            "已启用专家技（专心致志 / 快速改革 / 慎重观察）",
+        )
+    });
+
+    let mut reserved_tags_w = 0.0_f32;
+    if let Some((_, w, ..)) = &splend_tag {
+        reserved_tags_w += gap + *w;
+    }
+    if let Some((_, w, ..)) = &spec_tag {
+        reserved_tags_w += gap + *w;
+    }
+
+    let job_text = format!("{} Lv.{}", job.full_name_cn(), prof.level);
+    let max_job_w = (btn_rect.min.x - row_rect.min.x - reserved_tags_w - 4.0).max(24.0);
+    let job_galley = layout_truncated_single_line(
+        ui,
+        &job_text,
+        egui::FontId::proportional(11.5),
+        p.text,
+        max_job_w,
+    );
+    let job_w = job_galley.size().x;
+    if ui.is_rect_visible(row_rect) {
+        ui.painter().galley(
+            egui::pos2(row_rect.min.x, (cy - job_galley.size().y * 0.5).round()),
+            job_galley,
+            p.text,
+        );
+    }
+
+    let mut cursor_x = row_rect.min.x + job_w + gap;
+    let right_limit = btn_rect.min.x - 3.0;
+    if let Some((galley, w, fg, bg, tip)) = splend_tag
+        && cursor_x + w <= right_limit + 0.5
+    {
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(cursor_x, (cy - tag_h * 0.5).round()),
+            egui::vec2(w, tag_h),
+        );
+        if ui.is_rect_visible(rect) {
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(4), bg);
+            ui.painter().galley(
+                egui::pos2(
+                    rect.min.x + tag_pad_x,
+                    rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                fg,
+            );
+        }
+        ui.interact(
+            rect,
+            ui.make_persistent_id("sidebar_profile_splend_tag"),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(tip);
+        cursor_x = rect.max.x + gap;
+    }
+    if let Some((galley, w, fg, bg, tip)) = spec_tag
+        && cursor_x + w <= right_limit + 0.5
+    {
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(cursor_x, (cy - tag_h * 0.5).round()),
+            egui::vec2(w, tag_h),
+        );
+        if ui.is_rect_visible(rect) {
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(4), bg);
+            ui.painter().galley(
+                egui::pos2(
+                    rect.min.x + tag_pad_x,
+                    rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                fg,
+            );
+        }
+        ui.interact(
+            rect,
+            ui.make_persistent_id("sidebar_profile_spec_tag"),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(tip);
+    }
 
     ui.add_space(2.0);
 
@@ -1241,7 +1425,7 @@ fn render_sidebar_profile_summary(
         ui.add_space(1.5);
         ui.add(
             egui::Label::new(egui::RichText::new("✓ 已同步").size(9.8).color(p.progress))
-                .wrap_mode(egui::TextWrapMode::Extend),
+                .truncate(),
         );
     } else if is_override {
         ui.add_space(1.5);
@@ -1251,7 +1435,7 @@ fn render_sidebar_profile_summary(
                     .size(9.8)
                     .color(p.winrate),
             )
-            .wrap_mode(egui::TextWrapMode::Extend),
+            .truncate(),
         );
     } else if !is_synced && !state.sim_mode {
         ui.add_space(1.5);
@@ -1261,7 +1445,7 @@ fn render_sidebar_profile_summary(
                     .size(9.8)
                     .color(p.winrate),
             )
-            .wrap_mode(egui::TextWrapMode::Extend),
+            .truncate(),
         )
         .on_hover_text(stats_tip);
     }
@@ -1279,32 +1463,14 @@ fn sidebar_compact_badge(
     } else {
         egui::FontId::proportional(10.0)
     };
-    let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
     let pad_x = 5.0;
-    let desired = egui::vec2((galley.size().x + pad_x * 2.0).ceil(), 16.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
-    if ui.is_rect_visible(rect) {
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(4), bg);
-        ui.painter().galley(
-            egui::pos2(rect.min.x + pad_x, rect.center().y - galley.size().y * 0.5),
-            galley,
-            fg,
-        );
-    }
-    resp
-}
-
-fn sidebar_micro_tag(
-    ui: &mut egui::Ui,
-    text: &str,
-    fg: egui::Color32,
-    bg: egui::Color32,
-) -> egui::Response {
-    let font_id = egui::FontId::proportional(9.4);
-    let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
-    let pad_x = 3.5;
-    let desired = egui::vec2((galley.size().x + pad_x * 2.0).ceil(), 15.0);
+    let max_badge_w = ui.max_rect().width().max(24.0);
+    let max_text_w = (max_badge_w - pad_x * 2.0).max(12.0);
+    let galley = layout_truncated_single_line(ui, text, font_id, fg, max_text_w);
+    let desired = egui::vec2(
+        (galley.size().x + pad_x * 2.0).ceil().min(max_badge_w),
+        16.0,
+    );
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter()

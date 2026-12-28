@@ -178,6 +178,8 @@ pub struct HotbarGcdDetector {
     slots: Vec<TrackedSlot>,
     /// 强制重置基线后需额外稳定 1 帧再激活检测（防止 3.2s 超时重置后在抖动画面上立刻二次误触发）
     min_idle_samples_required: u32,
+    /// 运行时看门狗永久降级标志（置位后本实例永久返回 `baseline_ready = false, gcd_active = false`）
+    demoted: bool,
 }
 
 impl HotbarGcdDetector {
@@ -197,6 +199,7 @@ impl HotbarGcdDetector {
             config,
             slots: tracked,
             min_idle_samples_required: 1,
+            demoted: false,
         }
     }
 
@@ -233,16 +236,16 @@ impl HotbarGcdDetector {
                 _ => continue,
             };
 
+            // 排除 HUD 隐藏的热键栏（隐藏栏坐标落在 3D 场景/草地/聊天框上，绝不可进入 GCD 采样）
+            if !table.is_hotbar_hud_visible(bar) {
+                continue;
+            }
             if rect.width < 8.0 || rect.height < 8.0 {
                 continue;
             }
-            if fw > 0
-                && fh > 0
-                && (rect.x + rect.width <= 0.0
-                    || rect.y + rect.height <= 0.0
-                    || rect.x >= fw as f32
-                    || rect.y >= fh as f32)
-            {
+            // 拒绝任意被窗口边缘部分裁切的槽位：要求完整中心内缩采样矩形严格落入 `[0..fw, 0..fh]`，
+            // 防止截断后钳位到顶部亮白快捷键文字残片而误判基线。
+            if fw > 0 && fh > 0 && !inner_sample_rect_within_frame(rect, fw, fh, &config) {
                 continue;
             }
             // 避免同一热键栏槽位重复计入（例如仓促/冒进共用槽位）
@@ -296,6 +299,18 @@ impl HotbarGcdDetector {
         self.min_idle_samples_required = 2;
     }
 
+    /// 永久降级当前检测器实例（供运行时看门狗在检测到失灵 GCD 时干净回退至 `StepOnly`），
+    /// 清空基线并确保后续 `observe_frame` 始终返回 `baseline_ready = false, gcd_active = false`。
+    pub fn force_demote(&mut self) {
+        self.demoted = true;
+        self.reset_baselines();
+    }
+
+    /// 当前检测器实例是否已被运行时看门狗永久降级
+    pub fn is_demoted(&self) -> bool {
+        self.demoted
+    }
+
     /// 分析单帧热键栏亮度，返回本帧是否处于 GCD 大面积变灰状态与诊断统计。
     ///
     /// - `current_cp`: 本帧视觉读出的当前剩余 CP；所有 `cp_cost > current_cp` 的技能格将被排除，
@@ -306,7 +321,7 @@ impl HotbarGcdDetector {
         current_cp: Option<u32>,
     ) -> HotbarGcdReading {
         let start = Instant::now();
-        if self.slots.is_empty() {
+        if self.demoted || self.slots.is_empty() {
             return HotbarGcdReading {
                 elapsed_ms: start.elapsed().as_secs_f32() * 1000.0,
                 ..Default::default()
@@ -419,34 +434,46 @@ impl HotbarGcdDetector {
     }
 }
 
+/// 校验槽位中心内缩采样矩形 `[inner_x0..inner_x1, inner_y0..inner_y1]` 是否严格完整落入 `[0..fw, 0..fh]`
+/// （不接受任何边缘裁切与钳位，彻底防止仅露出的顶部快捷键亮白残片混入 GCD 检测）。
+fn inner_sample_rect_within_frame(
+    rect: PixelRect,
+    fw: u32,
+    fh: u32,
+    cfg: &HotbarGcdConfig,
+) -> bool {
+    if fw == 0 || fh == 0 || rect.width < 4.0 || rect.height < 4.0 {
+        return false;
+    }
+    let raw_x0 = (rect.x + rect.width * cfg.inner_x0).floor();
+    let raw_x1 = (rect.x + rect.width * cfg.inner_x1).ceil();
+    let raw_y0 = (rect.y + rect.height * cfg.inner_y0).floor();
+    let raw_y1 = (rect.y + rect.height * cfg.inner_y1).ceil();
+    raw_x0 >= 0.0
+        && raw_y0 >= 0.0
+        && raw_x1 <= fw as f32
+        && raw_y1 <= fh as f32
+        && raw_x1 > raw_x0 + 1.0
+        && raw_y1 > raw_y0 + 1.0
+}
+
 /// 裁取单个热键栏图标的中心内缩区（避开边框、左上快捷键文字与左下粉色 CP 数字），
 /// 统计像素平均 HSV `V` 亮度（范围 `0.0..=1.0`）。
+/// 若中心内缩采样区任意一边超出画面边界（槽位被窗口边缘部分裁切），直接返回 `None` 而绝不钳位采样。
 pub fn measure_slot_inner_mean_v(
     frame: &RgbaImage,
     rect: PixelRect,
     cfg: &HotbarGcdConfig,
 ) -> Option<f32> {
     let (fw, fh) = frame.dimensions();
-    if fw == 0 || fh == 0 || rect.width < 4.0 || rect.height < 4.0 {
+    if !inner_sample_rect_within_frame(rect, fw, fh, cfg) {
         return None;
     }
 
-    let x0 = (rect.x + rect.width * cfg.inner_x0)
-        .floor()
-        .clamp(0.0, fw as f32) as u32;
-    let x1 = (rect.x + rect.width * cfg.inner_x1)
-        .ceil()
-        .clamp(0.0, fw as f32) as u32;
-    let y0 = (rect.y + rect.height * cfg.inner_y0)
-        .floor()
-        .clamp(0.0, fh as f32) as u32;
-    let y1 = (rect.y + rect.height * cfg.inner_y1)
-        .ceil()
-        .clamp(0.0, fh as f32) as u32;
-
-    if x1 <= x0 + 1 || y1 <= y0 + 1 {
-        return None;
-    }
+    let x0 = (rect.x + rect.width * cfg.inner_x0).floor() as u32;
+    let x1 = (rect.x + rect.width * cfg.inner_x1).ceil() as u32;
+    let y0 = (rect.y + rect.height * cfg.inner_y0).floor() as u32;
+    let y1 = (rect.y + rect.height * cfg.inner_y1).ceil() as u32;
 
     let raw = frame.as_raw();
     let row_bytes = (fw as usize) * 4;

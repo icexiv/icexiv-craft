@@ -217,7 +217,7 @@ impl Default for SynthesisWindowRois {
             hq_rate: NormalizedRect::new(0.278, 0.364, 0.235, 0.070),
             condition_orb: NormalizedRect::new(0.023, 0.426, 0.034, 0.042),
             condition_text: NormalizedRect::new(0.058, 0.419, 0.154, 0.056),
-            step_count: NormalizedRect::new(0.848, 0.080, 0.104, 0.066),
+            step_count: NormalizedRect::new(0.838, 0.080, 0.114, 0.066),
         }
     }
 }

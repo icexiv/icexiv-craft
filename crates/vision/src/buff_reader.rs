@@ -6,7 +6,9 @@ use image::{Rgba, RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::{NormalizedRect, WindowCalibration};
-use crate::digit_ocr::{DigitFontFamily, DigitReadMode, read_uint_with_family};
+use crate::digit_ocr::{
+    DigitFontFamily, DigitReadMode, read_uint_italic_regular, read_uint_with_family,
+};
 use crate::text_match::{rasterize_text_template, resample_bilinear, shared_cjk_font};
 
 /// FF14 `Synthesis` 制作窗口 Buff 面板标准网格维度（3 列 × 4 行，共 12 槽）
@@ -345,6 +347,32 @@ impl ObservedCraftingBuffs {
         self.unrecognized_slots == 0 && self.confidence >= 0.58
     }
 
+    /// 返回指定 Buff 槽自身的单槽识别置信度（`name_score * 0.65 + value_confidence * 0.35`），
+    /// 不受其他无关未识别槽位（`unrecognized_slots`）惩罚。
+    pub fn slot_confidence(&self, kind: CraftingBuffKind) -> Option<f32> {
+        self.slots
+            .iter()
+            .filter(|s| s.kind == kind)
+            .map(|s| (s.name_score * 0.65 + s.value_confidence * 0.35).clamp(0.0, 1.0))
+            .max_by(f32::total_cmp)
+    }
+
+    /// 返回「内静」单槽自愈置信度（仅当读出明确层数 `1..=10` 时返回 `Some`），
+    /// 绝不因面板上其他无关不确定槽位而被拉低。
+    pub fn inner_quiet_self_heal_confidence(&self) -> Option<f32> {
+        self.slots
+            .iter()
+            .filter(|s| s.kind == CraftingBuffKind::InnerQuiet && s.value.is_some())
+            .map(|s| (s.name_score * 0.65 + s.value_confidence * 0.35).clamp(0.0, 1.0))
+            .max_by(f32::total_cmp)
+    }
+
+    /// 「内静」是否具备可直接自愈的高置信单槽读数（不受其他无关未识别槽位影响）
+    pub fn has_confident_inner_quiet(&self) -> bool {
+        self.inner_quiet_self_heal_confidence()
+            .is_some_and(|c| c >= 0.58)
+    }
+
     /// 将一个识别出的槽位写入对应结构化字段
     pub fn apply_slot(&mut self, slot: ObservedBuffSlot) {
         match slot.kind {
@@ -516,7 +544,19 @@ impl SynthesisBuffReader {
 
         if slot_conf_cnt > 0.0 {
             let base_conf = slot_conf_sum / slot_conf_cnt;
-            let penalty = f32::from(out.unrecognized_slots) * 0.25;
+            // 当面板内已清晰识别出含数值的「内静」槽时，不因其他无关不确定槽位过度扣减综合自愈置信度
+            // （整面板覆写仍由 `is_high_confidence()` 严格要求 `unrecognized_slots == 0` 守门）。
+            let has_clean_iq = out.slots.iter().any(|s| {
+                s.kind == CraftingBuffKind::InnerQuiet
+                    && s.value.is_some()
+                    && s.name_score >= 0.55
+                    && s.value_confidence >= 0.60
+            });
+            let penalty = if has_clean_iq {
+                0.0
+            } else {
+                f32::from(out.unrecognized_slots) * 0.25
+            };
             out.confidence = (base_conf - penalty).clamp(0.0, 1.0);
         } else if out.unrecognized_slots == 0 {
             out.confidence = 1.0;
@@ -956,65 +996,294 @@ fn read_seconds_prefix_digits(crop: &RgbaImage, max_val: u32) -> Option<(u8, f32
 }
 
 /// 从「内静」图标右上角读出堆叠层数 `1..=10`：
-/// 优先使用 `DigitReadMode::HudOverlay`（对带黑描边高亮白字实测达 0.99 置信度），
-/// 失败或越界时降级为纯高亮白字隔离后再次调用 `DarkPanel`。
+/// 1. 自动剥离右侧紧贴 Buff 中文首字（`内`）由暗缝隔开的残边；
+/// 2. 在暗描边 + 相对自适应亮白掩码上使用斜体常规字族（右倾 `AXIS` + 直立兜底）识别，
+///    保留 1.0×~1.1× 抗锯齿细笔画并滤除暖色/亮白工匠帽底纹；
+/// 3. 对单位数（`1..=9`）按左半暗谷智能定位角标左界（避免硬裁 `42%` 切掉右倾 `8` 的左下弧）。
 fn read_inner_quiet_stack(badge_crop: &RgbaImage) -> Option<(u8, f32)> {
-    let try_crop = |crop: &RgbaImage, max_val: u32| -> Option<(u8, f32)> {
-        if let Some(res) =
-            read_uint_with_family(crop, DigitReadMode::HudOverlay, DigitFontFamily::Regular)
-            && (1..=max_val).contains(&res.value)
-        {
-            return Some((res.value as u8, res.confidence));
-        }
+    let (raw_w, raw_h) = badge_crop.dimensions();
+    if raw_w < 6 || raw_h < 6 {
+        return None;
+    }
 
-        // 兜底：仅保留低饱和高亮白字（过滤暖棕/金色内静头像底纹）再读 DarkPanel
-        let (w, h) = crop.dimensions();
-        let mut clean = RgbaImage::from_pixel(w, h, Rgba([24, 24, 26, 255]));
-        let mut white_cnt = 0u32;
-        for y in 0..h {
-            for x in 0..w {
-                let p = crop.get_pixel(x, y);
-                let min_c = p[0].min(p[1]).min(p[2]);
-                let max_c = p[0].max(p[1]).max(p[2]);
-                let chroma = max_c - min_c;
-                if min_c >= 180 && chroma <= 42 {
-                    clean.put_pixel(x, y, Rgba([245, 245, 248, 255]));
-                    white_cnt += 1;
-                }
-            }
-        }
-        if white_cnt >= 8
-            && let Some(res) =
-                read_uint_with_family(&clean, DigitReadMode::DarkPanel, DigitFontFamily::Regular)
-            && (1..=max_val).contains(&res.value)
-        {
-            return Some((res.value as u8, res.confidence * 0.92));
-        }
-        None
+    // 1. 剥离右侧可能擦入的 Buff 中文名首字（`内`）残边：仅当右侧 28% 区间内存在完整暗间隙时裁切
+    let clean_right_w = trim_disconnected_right_bleed(badge_crop);
+    let clean_crop = if clean_right_w < raw_w {
+        imageops::crop_imm(badge_crop, 0, 0, clean_right_w, raw_h).to_image()
+    } else {
+        badge_crop.clone()
     };
 
-    // 1. 优先尝试完整角标区（覆盖两位数 `10` 与单位数 `1..9`）
-    let full_res = try_crop(badge_crop, 10);
+    let try_crop = |crop: &RgbaImage, max_val: u32| -> Option<(u8, f32)> {
+        let mut best: Option<(u8, f32)> = None;
+        let update_best = |best: &mut Option<(u8, f32)>, v: u32, conf: f32| {
+            if (1..=max_val).contains(&v) && best.is_none_or(|(_, bc)| conf > bc) {
+                *best = Some((v as u8, conf));
+            }
+        };
+
+        // 通道 A：紧致暗描边白字连续提取 + 右倾 AXIS 斜体/直立模板匹配（保留 1.0× 抗锯齿细笔画）
+        if let Some(outlined) = extract_iq_outlined_badge_image(crop)
+            && let Some(res) = read_uint_italic_regular(&outlined, DigitReadMode::DarkPanel)
+        {
+            update_best(&mut best, res.value, res.confidence);
+        }
+
+        // 通道 B：原生 HudOverlay 路径 + 右倾 AXIS 斜体/直立模板匹配（兼容高分率与合成图）
+        if best.is_none_or(|(_, bc)| bc < 0.86)
+            && let Some(res) = read_uint_italic_regular(crop, DigitReadMode::HudOverlay)
+        {
+            update_best(&mut best, res.value, res.confidence);
+        }
+
+        // 通道 C：纯低饱和高亮白字兜底（兼容无暗描边的纯合成/暖棕底图）
+        if best.is_none_or(|(_, bc)| bc < 0.72) {
+            let (w, h) = crop.dimensions();
+            let mut clean = RgbaImage::from_pixel(w, h, Rgba([24, 24, 26, 255]));
+            let mut white_cnt = 0u32;
+            for y in 0..h {
+                for x in 0..w {
+                    let p = crop.get_pixel(x, y);
+                    let min_c = p[0].min(p[1]).min(p[2]);
+                    let max_c = p[0].max(p[1]).max(p[2]);
+                    let chroma = max_c - min_c;
+                    if min_c >= 180 && chroma <= 42 {
+                        clean.put_pixel(x, y, Rgba([245, 245, 248, 255]));
+                        white_cnt += 1;
+                    }
+                }
+            }
+            if white_cnt >= 8
+                && let Some(res) = read_uint_italic_regular(&clean, DigitReadMode::DarkPanel)
+            {
+                update_best(&mut best, res.value, res.confidence * 0.92);
+            }
+        }
+        best
+    };
+
+    let (cw, ch) = clean_crop.dimensions();
+    // 检测最左 22% 列是否存在亮白工匠帽高光污染（真实 FF14 内静图标左上亮帽）
+    let left_probe_w = ((cw as f32) * 0.22).round().max(2.0) as u32;
+    let mut left_bright_pixels = 0u32;
+    for y in 0..ch {
+        for x in 0..left_probe_w.min(cw) {
+            let p = clean_crop.get_pixel(x, y);
+            let max_c = p[0].max(p[1]).max(p[2]);
+            let min_c = p[0].min(p[1]).min(p[2]);
+            let luma = 0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]);
+            if luma >= 145.0 && (max_c - min_c) <= 60 {
+                left_bright_pixels += 1;
+            }
+        }
+    }
+    let left_hat_present = left_bright_pixels >= 6;
+
+    // 2. 先尝试完整去残边角标区（覆盖两位数 `10` 与无帽污染的干净合成图）
+    let full_res = try_crop(&clean_crop, 10);
     if let Some((v, conf)) = full_res
-        && (v == 10 || conf >= 0.78)
+        && ((v == 10 && conf >= 0.76) || (!left_hat_present && conf >= 0.80))
     {
         return Some((v, conf));
     }
 
-    // 2. 单位数层数（1..9）右对齐于图标右上角，左侧图标头部高光可能露出并干扰或粘连成 >10；
-    //    裁掉左半图标区域仅取右对齐单字窗口重试，若置信度更高则优先采用
-    let (w, h) = badge_crop.dimensions();
-    let trim_x = ((w as f32) * 0.42).round() as u32;
-    if w > trim_x + 6 && h >= 8 {
-        let right_crop = imageops::crop_imm(badge_crop, trim_x, 0, w - trim_x, h).to_image();
-        if let Some((rv, rconf)) = try_crop(&right_crop, 9)
-            && full_res.is_none_or(|(_, fconf)| rconf >= fconf)
-        {
-            return Some((rv, rconf));
+    // 3. 当存在左帽污染或完整区未高置信命中时，按暗谷裁剪避开左侧亮白工匠帽：
+    //    - 先在 [12%..38%] 区间寻暗谷并允许 `1..=10`（同时兼容被亮帽紧贴的 `10` 与右倾单位数 `1..=9`）；
+    //    - 再对纯单位数区 [22%..38%] 寻最暗垂直谷底，精准避开左侧亮帽且绝不切掉右倾 `8` 的左下弧。
+    let mut best_right: Option<(u8, f32)> = None;
+    let try_valley_window =
+        |best_right: &mut Option<(u8, f32)>, lo_frac: f32, hi_frac: f32, max_v: u32| {
+            let x_lo = ((cw as f32) * lo_frac).floor() as u32;
+            let x_hi = ((cw as f32) * hi_frac).round() as u32;
+            if cw <= x_lo + 6 || ch < 8 {
+                return;
+            }
+            let y_lo = (ch * 12) / 100;
+            let y_hi = ((ch * 88) / 100).max(y_lo + 1).min(ch);
+            let mut valley_x = x_lo;
+            let mut min_col_energy = f32::INFINITY;
+            for x in x_lo..=x_hi.min(cw.saturating_sub(6)) {
+                let mut sum = 0.0f32;
+                let mut cnt = 0.0f32;
+                for y in y_lo..y_hi {
+                    let p = clean_crop.get_pixel(x, y);
+                    let luma =
+                        0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]);
+                    sum += luma;
+                    cnt += 1.0;
+                }
+                let mean_l = if cnt > 0.0 { sum / cnt } else { 255.0 };
+                if mean_l < min_col_energy {
+                    min_col_energy = mean_l;
+                    valley_x = x;
+                }
+            }
+
+            for cand_x in [valley_x, (valley_x + 1).min(x_hi).min(cw.saturating_sub(6))] {
+                let sub = imageops::crop_imm(&clean_crop, cand_x, 0, cw - cand_x, ch).to_image();
+                if let Some((v, conf)) = try_crop(&sub, max_v)
+                    && best_right.is_none_or(|(_, bc)| conf > bc)
+                {
+                    *best_right = Some((v, conf));
+                }
+                if best_right.is_some_and(|(_, bc)| bc >= 0.80) {
+                    break;
+                }
+            }
+        };
+
+    try_valley_window(&mut best_right, 0.22, 0.38, 10);
+    if best_right.is_none_or(|(_, bc)| bc < 0.76) {
+        try_valley_window(&mut best_right, 0.12, 0.28, 10);
+    }
+
+    match (full_res, best_right) {
+        (Some((10, fconf)), Some((_, rconf))) if fconf >= rconf + 0.04 => Some((10, fconf)),
+        (Some(_), Some((rv, rconf))) if left_hat_present && rconf >= 0.64 => Some((rv, rconf)),
+        (Some((fv, fconf)), Some((rv, rconf))) => {
+            if rconf >= fconf {
+                Some((rv, rconf))
+            } else {
+                Some((fv, fconf))
+            }
+        }
+        (None, Some(r)) => Some(r),
+        (Some(f), None) => Some(f),
+        (None, None) => None,
+    }
+}
+
+/// 剥离 `stack_badge_rect` 最右侧因紧邻 `NAME_REL_X` 而擦入的中文首字竖画（仅在存在明确暗缝时裁切）
+fn trim_disconnected_right_bleed(crop: &RgbaImage) -> u32 {
+    let (w, h) = crop.dimensions();
+    if w < 12 || h < 6 {
+        return w;
+    }
+    let y0 = (h * 10) / 100;
+    let y1 = ((h * 90) / 100).max(y0 + 1).min(h);
+    let col_peak = |x: u32| -> f32 {
+        let mut mx = 0.0f32;
+        for y in y0..y1 {
+            let p = crop.get_pixel(x, y);
+            let l = 0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]);
+            if l > mx {
+                mx = l;
+            }
+        }
+        mx
+    };
+
+    let search_start = ((w as f32) * 0.72).floor() as u32;
+    let right_edge_bright = (w.saturating_sub(2)..w).any(|x| col_peak(x) >= 95.0);
+    if !right_edge_bright {
+        return w;
+    }
+
+    // 从右向左在 [72%..w-2] 寻找暗缝（峰值亮度 < 92），且暗缝左侧确有数字亮像素
+    for x in (search_start..w.saturating_sub(1)).rev() {
+        if col_peak(x) < 92.0 {
+            let has_left_digit =
+                (search_start.saturating_sub(6)..x).any(|lx| col_peak(lx) >= 120.0);
+            if has_left_digit {
+                return (x + 1).min(w);
+            }
+        }
+    }
+    w
+}
+
+/// 为「内静」右上角小字号白字黑描边角标提取连续灰度的暗底前景图：
+/// 相比通用 `HudOverlay`（`luma_floor >= 178`），采用相对峰值自适应阈值（保留 1.0×~1.1× 抗锯齿细弧），
+/// 并要求像素周围紧致 `r = 2..3px` 内存在暗描边/暗底对比，彻底压制无描边亮色底纹。
+fn extract_iq_outlined_badge_image(crop: &RgbaImage) -> Option<RgbaImage> {
+    let (w_u, h_u) = crop.dimensions();
+    let w = w_u as usize;
+    let h = h_u as usize;
+    if w < 6 || h < 6 {
+        return None;
+    }
+
+    let mut luma = vec![0.0f32; w * h];
+    let mut chroma = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let p = crop.get_pixel(x as u32, y as u32);
+            let idx = y * w + x;
+            luma[idx] = 0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]);
+            chroma[idx] = p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]);
         }
     }
 
-    full_res
+    let rad = ((h as f32 * 0.14).round() as i32).clamp(2, 3);
+    let min_in_dir = |x: usize, y: usize, dx: i32, dy: i32| -> f32 {
+        let mut m = 255.0f32;
+        for s in 1..=rad {
+            let nx = x as i32 + dx * s;
+            let ny = y as i32 + dy * s;
+            if nx < 0 || nx >= w as i32 || ny < 0 || ny >= h as i32 {
+                break;
+            }
+            let v = luma[ny as usize * w + nx as usize];
+            if v < m {
+                m = v;
+            }
+        }
+        m
+    };
+
+    let mut outlined_lumas = Vec::new();
+    let mut has_outline = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if chroma[idx] > 58 || luma[idx] < 95.0 {
+                continue;
+            }
+            let l = luma[idx];
+            let ml = min_in_dir(x, y, -1, 0);
+            let mr = min_in_dir(x, y, 1, 0);
+            let mu = min_in_dir(x, y, 0, -1);
+            let md = min_in_dir(x, y, 0, 1);
+            let min_nb = ml.min(mr).min(mu).min(md);
+            let ridge = (l - ml).min(l - mr).max((l - mu).min(l - md));
+            if min_nb <= 108.0 && (l - min_nb >= 32.0 || ridge >= 18.0) {
+                has_outline[idx] = true;
+                outlined_lumas.push(l);
+            }
+        }
+    }
+    if outlined_lumas.len() < 8 {
+        return None;
+    }
+    let p95_idx = (outlined_lumas.len() * 95) / 100;
+    let peak = *outlined_lumas
+        .select_nth_unstable_by(p95_idx, f32::total_cmp)
+        .1;
+    if peak < 125.0 {
+        return None;
+    }
+
+    let floor = (peak * 0.44).clamp(78.0, 118.0);
+    let denom = (peak - floor).max(20.0);
+    let mut out = RgbaImage::from_pixel(w_u, h_u, Rgba([22, 22, 24, 255]));
+    let mut fg_cnt = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if !has_outline[idx] {
+                continue;
+            }
+            let l = luma[idx];
+            if l <= floor {
+                continue;
+            }
+            let t = ((l - floor) / denom).clamp(0.0, 1.0);
+            let v = (22.0 + 230.0 * t).round().clamp(22.0, 252.0) as u8;
+            out.put_pixel(x as u32, y as u32, Rgba([v, v, v, 255]));
+            fg_cnt += 1;
+        }
+    }
+    (fg_cnt >= 8).then_some(out)
 }
 
 struct BuffNameTemplate {

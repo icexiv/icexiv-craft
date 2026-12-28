@@ -54,6 +54,9 @@ pub struct FrameReadOutput {
     /// 制作窗口下半区 Buff 列表面板是否肉眼可见为空（`Some(true)` 表示确认无任何活跃制作 Buff，防追踪器幻觉）
     #[serde(default)]
     pub buff_panel_empty: Option<bool>,
+    /// 工次（`step_count`）OCR 产出的 Top 备选步数（1..=999，不含主值），供上游会话追踪器做步数连续性消歧
+    #[serde(default)]
+    pub step_alternatives: Vec<u16>,
 }
 
 /// 制作窗口暂时失锁（如玩家在游戏内拖动面板）时，保留上次 `live_offset` 的宽容帧数
@@ -362,6 +365,7 @@ impl SynthesisFrameReader {
                 synthesis_window_rect: None,
                 effective_rois: self.synthesis_rois,
                 buff_panel_empty: None,
+                step_alternatives: Vec::new(),
             },
         }
     }
@@ -518,6 +522,7 @@ impl SynthesisFrameReader {
             synthesis_window_rect: None,
             effective_rois: self.synthesis_rois,
             buff_panel_empty: None,
+            step_alternatives: Vec::new(),
         }
     }
 
@@ -560,13 +565,31 @@ impl SynthesisFrameReader {
             return None;
         }
 
-        let step_read = crop_and_read_uint_with_family(
+        let raw_step = crop_and_read_uint_with_family(
             frame,
             syn_cal.to_clamped_pixel_rect(effective_rois.step_count, fw, fh),
             DigitReadMode::DarkPanel,
             DigitFontFamily::Geometric,
-        )
-        .and_then(|r| (r.value <= 999).then_some((r.value as u16, r.confidence)));
+        );
+        let step_read = raw_step
+            .as_ref()
+            .and_then(|r| (r.value <= 999).then_some((r.value as u16, r.confidence)));
+        let step_alternatives: Vec<u16> = raw_step
+            .as_ref()
+            .map(|r| {
+                let primary_val = step_read.map(|(v, _)| v);
+                let mut alts = Vec::new();
+                for &v in &r.alternatives {
+                    if (1..=999).contains(&v) {
+                        let v16 = v as u16;
+                        if primary_val != Some(v16) && !alts.contains(&v16) {
+                            alts.push(v16);
+                        }
+                    }
+                }
+                alts
+            })
+            .unwrap_or_default();
 
         let qual_read = crop_and_read_fraction_with_family(
             frame,
@@ -590,6 +613,7 @@ impl SynthesisFrameReader {
 
         Some(CoreSynthesisFields {
             step_read,
+            step_alternatives,
             dur_read,
             prog_read,
             qual_read,
@@ -674,6 +698,7 @@ impl SynthesisFrameReader {
             synthesis_window_rect: Some(syn_cal.window_rect().clamp_to_frame(fw, fh)),
             effective_rois: fields.effective_rois,
             buff_panel_empty,
+            step_alternatives: fields.step_alternatives,
         }
     }
 
@@ -951,6 +976,7 @@ impl SynthesisFrameReader {
 
 struct CoreSynthesisFields {
     step_read: Option<(u16, f32)>,
+    step_alternatives: Vec<u16>,
     dur_read: Option<(ValuePair, f32)>,
     prog_read: Option<(ValuePair, f32)>,
     qual_read: Option<(ValuePair, f32)>,

@@ -417,6 +417,8 @@ pub struct SkillDispatchTable {
     pub job: DoHJob,
     pub frame_size: (u32, u32),
     entries: Vec<(ExpertAction, ActionDispatch)>,
+    /// 常规热键栏 1..=10（索引 0..10）在 `ADDON.DAT` 中是否 HUD 可见（供 GCD 视觉采样排除隐藏栏）
+    hud_visible_bars: [bool; 10],
 }
 
 impl SkillDispatchTable {
@@ -464,6 +466,14 @@ impl SkillDispatchTable {
             .hotbar
             .effective_slots_for_job(job.class_job_id(), &snapshot.common);
 
+        let mut hud_visible_bars = [false; 10];
+        for (bar_idx, slot_vis) in hud_visible_bars.iter_mut().enumerate() {
+            *slot_vis = snapshot
+                .addon
+                .action_bar(bar_idx as u8)
+                .is_some_and(|e| e.is_hud_visible());
+        }
+
         let mut best: Vec<(ExpertAction, ActionDispatch)> = ExpertAction::ALL
             .iter()
             .copied()
@@ -474,6 +484,10 @@ impl SkillDispatchTable {
             let Some(action) = resolve_hotbar_action(job, slot.cmd_type, slot.cmd_id) else {
                 continue;
             };
+            let hud_visible = hud_visible_bars
+                .get(slot.hotbar_id as usize)
+                .copied()
+                .unwrap_or(false);
             let rect = projector.project_hotbar_slot(slot.hotbar_id, slot.slot_id);
             let candidate = if let Some(shortcut) = snapshot
                 .keybind
@@ -485,7 +499,7 @@ impl SkillDispatchTable {
                     slot: slot.slot_id,
                     projected_rect: rect,
                 }
-            } else if let Some(projected_rect) = rect {
+            } else if hud_visible && let Some(projected_rect) = rect {
                 ActionDispatch::HotbarClick {
                     bar: slot.hotbar_id,
                     slot: slot.slot_id,
@@ -493,6 +507,24 @@ impl SkillDispatchTable {
                 }
             } else {
                 continue;
+            };
+
+            // 若同一技能同时放在可见栏与隐藏栏且优先级相同，优先选用 HUD 可见热键栏槽位
+            let candidate_beats = |existing: &ActionDispatch| -> bool {
+                let c_rank = candidate.priority_rank();
+                let e_rank = existing.priority_rank();
+                if c_rank != e_rank {
+                    return c_rank > e_rank;
+                }
+                let existing_vis = match existing {
+                    ActionDispatch::Keybind { bar, .. }
+                    | ActionDispatch::HotbarClick { bar, .. } => hud_visible_bars
+                        .get(*bar as usize)
+                        .copied()
+                        .unwrap_or(false),
+                    ActionDispatch::Missing => false,
+                };
+                hud_visible && !existing_vis
             };
 
             let is_duty_action_1 =
@@ -504,13 +536,13 @@ impl SkillDispatchTable {
                     ExpertAction::MaterialMiracle,
                 ] {
                     if let Some((_, existing)) = best.iter_mut().find(|(a, _)| *a == target)
-                        && candidate.priority_rank() > existing.priority_rank()
+                        && candidate_beats(existing)
                     {
                         *existing = candidate.clone();
                     }
                 }
             } else if let Some((_, existing)) = best.iter_mut().find(|(a, _)| *a == action)
-                && candidate.priority_rank() > existing.priority_rank()
+                && candidate_beats(existing)
             {
                 *existing = candidate;
             }
@@ -569,10 +601,11 @@ impl SkillDispatchTable {
             job,
             frame_size,
             entries: best,
+            hud_visible_bars,
         }
     }
 
-    /// 供测试或自定义构造直接创建派发表
+    /// 供测试或自定义构造直接创建派发表（默认 1..=10 常规热键栏均视为 HUD 可见）
     pub fn from_entries(
         job: DoHJob,
         frame_size: (u32, u32),
@@ -582,7 +615,24 @@ impl SkillDispatchTable {
             job,
             frame_size,
             entries,
+            hud_visible_bars: [true; 10],
         }
+    }
+
+    /// 查询常规热键栏（0-based `0..10`）在 `ADDON.DAT` 中是否 HUD 可见
+    pub fn is_hotbar_hud_visible(&self, bar: u8) -> bool {
+        self.hud_visible_bars
+            .get(bar as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// 显式覆写单个常规热键栏的 HUD 可见性（供单元测试与自定义派发表使用）
+    pub fn with_hotbar_hud_visibility(mut self, bar: u8, visible: bool) -> Self {
+        if let Some(slot) = self.hud_visible_bars.get_mut(bar as usize) {
+            *slot = visible;
+        }
+        self
     }
 
     pub fn get(&self, action: ExpertAction) -> &ActionDispatch {

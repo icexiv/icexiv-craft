@@ -39,7 +39,8 @@ pub use digit_ocr::{
     DigitReadResult, FractionReadResult, UintReadResult, binarize_roi, extract_components,
     extract_components_min, read_digit_string, read_digit_string_with_bank,
     read_digit_string_with_delimiters, read_digit_string_with_family, read_fraction,
-    read_fraction_with_bank, read_fraction_with_family, read_mmss, read_uint, read_uint_with_bank,
+    read_fraction_with_bank, read_fraction_with_family, read_mmss, read_uint,
+    read_uint_italic_regular, read_uint_italic_regular_with_bank, read_uint_with_bank,
     read_uint_with_family, select_dominant_line, split_wide_components,
 };
 pub use dispatch::{

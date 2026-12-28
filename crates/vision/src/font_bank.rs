@@ -190,6 +190,8 @@ pub struct FontBank {
     /// 右倾斜体 `Meidinger`（用于 `_ParameterWidget` HUD 参数条 CP 数值）
     pub geometric_italic: FamilyBank,
     pub regular: FamilyBank,
+    /// 右倾斜体 `AXIS`（用于「内静」等 Buff 图标右上角斜体堆叠层数角标）
+    pub regular_italic: FamilyBank,
     /// 低置信度方体无衬线兜底（兼容等宽方体数字与合成无抗锯齿回归图，仅低置信时触发）
     pub blocky_regular: FamilyBank,
     /// 低置信度细高方体兜底（仅低置信时触发）
@@ -373,6 +375,7 @@ pub fn load_native_font_bank_from_dir(
     let geometric_italic =
         extract_native_family_bank(&md_fdt, Some(&tg_fdt), &tex_cache, 0.20, "MeidingerItalic")?;
     let regular = extract_native_family_bank(&ax_fdt, None, &tex_cache, 0.0, "AXIS")?;
+    let regular_italic = extract_native_family_bank(&ax_fdt, None, &tex_cache, 0.20, "AXISItalic")?;
 
     Ok(FontBank {
         is_native: true,
@@ -380,6 +383,7 @@ pub fn load_native_font_bank_from_dir(
         geometric,
         geometric_italic,
         regular,
+        regular_italic,
         blocky_regular: build_blocky_bank(BlockyStyle::Regular),
         blocky_condensed: build_blocky_bank(BlockyStyle::Condensed),
         blocky_wide: build_blocky_bank(BlockyStyle::Wide),
@@ -725,8 +729,8 @@ fn extract_native_family_bank(
     // 补充 `,`（千分位逗号吸收）与 `:`（MM:SS 倒计时冒号）规范模板
     templates.push(make_comma_template());
     templates.push(make_colon_template());
-    // 为 Regular 字族补充内静斜体衬线 `1`（避免与 `2`/`7` 混淆）
-    if family_name == "AXIS" {
+    // 为 Regular / AXISItalic 字族补充内静斜体衬线 `1`（避免与 `2`/`7` 混淆）
+    if family_name == "AXIS" || family_name == "AXISItalic" {
         templates.push(make_italic_serif_one_template());
     }
 
@@ -834,13 +838,14 @@ fn shear_gray_buf(src: &[f32], cw: usize, ch: usize, shear: f32) -> (Vec<f32>, u
 pub fn build_offline_font_bank() -> FontBank {
     let condensed = build_offline_condensed_bank();
     let (geometric, geometric_italic) = build_offline_geometric_banks();
-    let regular = build_offline_regular_bank();
+    let (regular, regular_italic) = build_offline_regular_banks();
     FontBank {
         is_native: false,
         condensed,
         geometric,
         geometric_italic,
         regular,
+        regular_italic,
         blocky_regular: build_blocky_bank(BlockyStyle::Regular),
         blocky_condensed: build_blocky_bank(BlockyStyle::Condensed),
         blocky_wide: build_blocky_bank(BlockyStyle::Wide),
@@ -1352,13 +1357,16 @@ fn build_offline_geometric_banks() -> (FamilyBank, FamilyBank) {
     (FamilyBank::build(upright), FamilyBank::build(italic))
 }
 
-/// 精调的离线标准无衬线字族（优先开源 CJK/无衬线字体，缺字体时无缝回退 SDF）
-fn build_offline_regular_bank() -> FamilyBank {
-    build_offline_regular_bank_with_font(shared_cjk_font())
+/// 精调的离线标准无衬线字族（含直立与右倾 0.20 斜体变体，优先开源 CJK/无衬线字体，缺字体时无缝回退 SDF）
+fn build_offline_regular_banks() -> (FamilyBank, FamilyBank) {
+    build_offline_regular_banks_with_font(shared_cjk_font())
 }
 
-fn build_offline_regular_bank_with_font(font: Option<&ab_glyph::FontArc>) -> FamilyBank {
+fn build_offline_regular_banks_with_font(
+    font: Option<&ab_glyph::FontArc>,
+) -> (FamilyBank, FamilyBank) {
     let mut out = Vec::new();
+    let mut italic = Vec::new();
     let mut ttf_digit_y_bounds: Option<(f32, f32)> = None;
     if let Some(f) = font {
         use ab_glyph::{Font, PxScale, ScaleFont, point};
@@ -1409,6 +1417,11 @@ fn build_offline_regular_bank_with_font(font: Option<&ab_glyph::FontArc>) -> Fam
                     .round()
                     .max(4.0) as usize;
                 out.push(GlyphTemplate::from_gray(ch, &buf, bw, bh, tw));
+                let (ibuf, isw) = shear_gray_buf(&buf, bw, bh, 0.20);
+                let itw = ((isw as f32 / bh as f32).clamp(0.32, 0.96) * CANON_H as f32)
+                    .round()
+                    .max(4.0) as usize;
+                italic.push(GlyphTemplate::from_gray(ch, &ibuf, isw, bh, itw));
                 continue;
             }
         }
@@ -1502,6 +1515,9 @@ fn build_offline_regular_bank_with_font(font: Option<&ab_glyph::FontArc>) -> Fam
         }
         let tw = (w_norm * CANON_H as f32).round().max(4.0) as usize;
         out.push(GlyphTemplate::from_gray(ch, &buf, bw, bh, tw));
+        let (ibuf, isw) = shear_gray_buf(&buf, bw, bh, 0.20);
+        let itw = ((isw as f32 / bh as f32) * CANON_H as f32).round().max(4.0) as usize;
+        italic.push(GlyphTemplate::from_gray(ch, &ibuf, isw, bh, itw));
     }
 
     if let Some(f) = font
@@ -1534,7 +1550,10 @@ fn build_offline_regular_bank_with_font(font: Option<&ab_glyph::FontArc>) -> Fam
     out.push(make_italic_serif_one_template());
     out.push(make_comma_template());
     out.push(make_colon_template());
-    FamilyBank::build(out)
+    italic.push(make_italic_serif_one_template());
+    italic.push(make_comma_template());
+    italic.push(make_colon_template());
+    (FamilyBank::build(out), FamilyBank::build(italic))
 }
 
 #[cfg(test)]
@@ -1580,13 +1599,14 @@ mod tests {
     fn offline_sdf_regular_bank_without_system_font_discriminates_1_and_7_and_17() {
         let condensed = build_offline_condensed_bank();
         let (geometric, geometric_italic) = build_offline_geometric_banks();
-        let regular_sdf = build_offline_regular_bank_with_font(None);
+        let (regular_sdf, regular_italic_sdf) = build_offline_regular_banks_with_font(None);
         let sdf_only_bank = FontBank {
             is_native: false,
             condensed,
             geometric,
             geometric_italic,
             regular: regular_sdf,
+            regular_italic: regular_italic_sdf,
             blocky_regular: build_blocky_bank(BlockyStyle::Regular),
             blocky_condensed: build_blocky_bank(BlockyStyle::Condensed),
             blocky_wide: build_blocky_bank(BlockyStyle::Wide),

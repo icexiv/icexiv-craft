@@ -118,6 +118,66 @@ pub fn read_uint_with_bank(
     })
 }
 
+/// 使用斜体常规字族（右倾 `AXIS` + 直立 `Regular` 兜底）识别无符号整数（如 FF14「内静」斜体堆叠角标）
+pub fn read_uint_italic_regular(roi: &RgbaImage, mode: DigitReadMode) -> Option<UintReadResult> {
+    read_uint_italic_regular_with_bank(roi, mode, active_font_bank())
+}
+
+/// 使用显式模板库以斜体常规字族（右倾 `AXIS` + 直立 `Regular` 兜底）识别无符号整数
+pub fn read_uint_italic_regular_with_bank(
+    roi: &RgbaImage,
+    mode: DigitReadMode,
+    bank: &FontBank,
+) -> Option<UintReadResult> {
+    let (w, h) = roi.dimensions();
+    if w < 4 || h < 6 {
+        return None;
+    }
+    let (strip, sw) = extract_canonical_strip(roi, mode, false)?;
+    let (col_sq, sq_prefix) = precompute_strip_energy(&strip, sw);
+
+    let italic = decode_family_with_refine(
+        &strip,
+        sw,
+        &col_sq,
+        &sq_prefix,
+        false,
+        false,
+        &bank.regular_italic,
+        false,
+    );
+    let detailed = if is_confident_decode(&italic, false, false, 0.82, 0.62) {
+        italic?
+    } else {
+        let upright = decode_family_with_refine(
+            &strip,
+            sw,
+            &col_sq,
+            &sq_prefix,
+            false,
+            false,
+            &bank.regular,
+            false,
+        );
+        pick_better_decode(italic, upright, false, false)?
+    };
+    let value = parse_uint_text(&detailed.text)?;
+    let mut alternatives = Vec::new();
+    for alt in &detailed.alternatives {
+        if let Some(v) = parse_uint_text(&alt.text)
+            && v != value
+            && !alternatives.contains(&v)
+        {
+            alternatives.push(v);
+        }
+    }
+    Some(UintReadResult {
+        value,
+        confidence: detailed.confidence,
+        alternatives,
+    })
+}
+
 /// 从 ROI 裁剪图像中识别 `当前 / 上限` 分数对（向后兼容旧签名，自动跨字族择优）
 pub fn read_fraction(roi: &RgbaImage, mode: DigitReadMode) -> Option<(ValuePair, f32)> {
     let res = read_fraction_with_family(roi, mode, DigitFontFamily::Auto)?;
@@ -333,7 +393,37 @@ pub fn read_digit_string_with_bank(
             if is_confident_decode(&primary, allow_slash, allow_colon, 0.72, 0.52) {
                 return primary;
             }
-            let fb = decode_family_with_refine(
+            let fb_wide = decode_family_with_refine(
+                &strip,
+                sw,
+                &col_sq,
+                &sq_prefix,
+                allow_slash,
+                allow_colon,
+                &bank.blocky_wide,
+                true,
+            );
+            let primary_is_clean = |d: &DigitReadDetailed| -> bool {
+                d.coverage >= 0.60
+                    && d.confidence >= 0.55
+                    && (!allow_slash || parse_fraction_text(&d.text).is_some())
+                    && (!allow_colon || d.text.contains(':'))
+            };
+            // 若主 `Geometric` 解码已覆盖前景主体且格式合法，禁止回退模板以更多字位切碎宽体 Meidinger 数字
+            // （例如将宽体 `"55"` 切碎成 `"4545"` / `"5851"`）。
+            let best_wide = match (&primary, &fb_wide) {
+                (Some(p), Some(f)) if primary_is_clean(p) && f.glyph_count > p.glyph_count => {
+                    primary
+                }
+                _ => pick_better_decode(primary, fb_wide, allow_slash, allow_colon),
+            };
+            // 纯整数（如工次 `step_count`）严禁回退至窄体 `blocky_regular`（避免宽体 Meidinger 被拆成 4 位）；
+            // 仅在分数模式（如合成 0.62 窄体回归图 `"80/80"`）下且宽体字族未能高置信解析出有效 `/` 分数时才兜底 `blocky_regular`。
+            if !allow_slash || is_confident_decode(&best_wide, allow_slash, allow_colon, 0.72, 0.65)
+            {
+                return best_wide;
+            }
+            let fb_reg = decode_family_with_refine(
                 &strip,
                 sw,
                 &col_sq,
@@ -343,7 +433,7 @@ pub fn read_digit_string_with_bank(
                 &bank.blocky_regular,
                 true,
             );
-            pick_better_decode(primary, fb, allow_slash, allow_colon)
+            pick_better_decode(best_wide, fb_reg, allow_slash, allow_colon)
         }
         DigitFontFamily::Auto => {
             let mut best: Option<DigitReadDetailed> = None;

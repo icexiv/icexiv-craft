@@ -4,7 +4,7 @@ Standalone pure-Rust PostgreSQL 19 ingestion service for zero-PII FFXIV crafting
 
 - **Shared schema**: depends directly on `crates/telemetry` (`default-features = false`, pure Rust, zero SQLite/vision/C dependencies) so server and desktop client share the exact same `CraftTelemetryBatchV1`, `CraftTelemetryReportV1`, and `validate_zero_pii_json` types.
 - **Standalone workspace**: excluded from the root workspace so root `Cargo.lock` and Windows/macOS desktop client CI builds remain completely unaffected.
-- **Storage model**: 1 craft session = 1 row in `craft_sessions` with gzipped JSON steps in `trace_gz` (`BYTEA`), deduplicated idempotently on `session_id` (RFC 4122 UUID v4).
+- **Storage model**: 1 craft session = 1 row in `craft_sessions` with gzipped JSON steps in `trace_gz` (`BYTEA`), deduplicated idempotently on `session_id` (RFC 4122 UUID v4), with configurable rolling retention cleanup (`RETENTION_DAYS`, default `7` days).
 
 ## Environment Variables
 
@@ -15,7 +15,12 @@ Standalone pure-Rust PostgreSQL 19 ingestion service for zero-PII FFXIV crafting
 | `PG_POOL_MAX_SIZE` | No | `8` | Connection pool size, clamped to `1..=16` |
 | `RATE_LIMIT_BURST` | No | `30` | Per-IP token bucket burst size (`>= 1`) |
 | `RATE_LIMIT_PER_MIN` | No | `10` | Per-IP sustained refill rate per minute (`>= 1`) |
+| `RETENTION_DAYS` | No | `7` | Rolling retention window in days (`0` disables pruning; clamped to `0..=3650`) |
+| `RETENTION_INTERVAL_SECS` | No | `3600` | Background retention cleanup interval in seconds (clamped `>= 60`) |
+| `RETENTION_BATCH_SIZE` | No | `5000` | Rows deleted per bounded `ctid` batch (clamped to `100..=50000`, up to 20 batches per sweep) |
 | `RUST_LOG` | No | `info,icexiv_craft_telemetry=info` | Standard `tracing_subscriber` filter |
+
+When `RETENTION_DAYS > 0`, a background task runs an initial cleanup pass 30 seconds after startup and then repeats every `RETENTION_INTERVAL_SECS`, pruning rows older than `RETENTION_DAYS` in non-locking `ctid` batches backed by `idx_craft_sessions_received_at`. Set `RETENTION_DAYS=0` to disable automatic pruning.
 
 ## HTTP Endpoints
 

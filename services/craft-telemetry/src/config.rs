@@ -7,6 +7,13 @@ pub const MIN_PG_POOL_MAX_SIZE: usize = 1;
 pub const MAX_PG_POOL_MAX_SIZE: usize = 16;
 pub const DEFAULT_RATE_LIMIT_BURST: u32 = 30;
 pub const DEFAULT_RATE_LIMIT_PER_MIN: u32 = 10;
+pub const DEFAULT_RETENTION_DAYS: u32 = 7;
+pub const MAX_RETENTION_DAYS: u32 = 3_650;
+pub const DEFAULT_RETENTION_INTERVAL_SECS: u64 = 3_600;
+pub const MIN_RETENTION_INTERVAL_SECS: u64 = 60;
+pub const DEFAULT_RETENTION_BATCH_SIZE: i64 = 5_000;
+pub const MIN_RETENTION_BATCH_SIZE: i64 = 100;
+pub const MAX_RETENTION_BATCH_SIZE: i64 = 50_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -15,6 +22,9 @@ pub struct Config {
     pub pg_pool_max_size: usize,
     pub rate_limit_burst: u32,
     pub rate_limit_per_min: u32,
+    pub retention_days: u32,
+    pub retention_interval_secs: u64,
+    pub retention_batch_size: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,12 +88,32 @@ impl Config {
             .unwrap_or(DEFAULT_RATE_LIMIT_PER_MIN)
             .max(1);
 
+        let retention_days = parse_optional_u32(&lookup, "RETENTION_DAYS")?
+            .unwrap_or(DEFAULT_RETENTION_DAYS)
+            .min(MAX_RETENTION_DAYS);
+
+        let retention_interval_secs = parse_optional_u64(&lookup, "RETENTION_INTERVAL_SECS")?
+            .unwrap_or(DEFAULT_RETENTION_INTERVAL_SECS)
+            .max(MIN_RETENTION_INTERVAL_SECS);
+
+        let retention_batch_size = parse_optional_usize(&lookup, "RETENTION_BATCH_SIZE")?
+            .map(|v| {
+                v.clamp(
+                    MIN_RETENTION_BATCH_SIZE as usize,
+                    MAX_RETENTION_BATCH_SIZE as usize,
+                ) as i64
+            })
+            .unwrap_or(DEFAULT_RETENTION_BATCH_SIZE);
+
         Ok(Self {
             database_url,
             listen_addr,
             pg_pool_max_size,
             rate_limit_burst,
             rate_limit_per_min,
+            retention_days,
+            retention_interval_secs,
+            retention_batch_size,
         })
     }
 
@@ -119,6 +149,22 @@ where
     {
         Some(raw) => raw
             .parse::<u32>()
+            .map(Some)
+            .map_err(|_| ConfigError::InvalidInt { key, value: raw }),
+        None => Ok(None),
+    }
+}
+
+fn parse_optional_u64<F>(lookup: &F, key: &'static str) -> Result<Option<u64>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match lookup(key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => raw
+            .parse::<u64>()
             .map(Some)
             .map_err(|_| ConfigError::InvalidInt { key, value: raw }),
         None => Ok(None),

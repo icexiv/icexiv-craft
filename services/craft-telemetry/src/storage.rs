@@ -83,6 +83,18 @@ INSERT INTO craft_sessions (
 ON CONFLICT (session_id) DO NOTHING
 "#;
 
+pub const MAX_PRUNE_BATCHES_PER_SWEEP: usize = 20;
+
+pub const PRUNE_CRAFT_SESSIONS_BATCH_SQL: &str = r#"
+DELETE FROM craft_sessions
+WHERE ctid IN (
+    SELECT ctid
+    FROM craft_sessions
+    WHERE received_at < now() - make_interval(days => $1)
+    LIMIT $2
+)
+"#;
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -171,6 +183,40 @@ pub trait TelemetryStorage: Send + Sync + 'static {
         &self,
         rows: Vec<CraftSessionRow>,
     ) -> BoxFuture<'_, Result<BatchInsertResult, StorageError>>;
+    fn prune_older_than_days(
+        &self,
+        retention_days: u32,
+        batch_size: i64,
+    ) -> BoxFuture<'_, Result<u64, StorageError>>;
+}
+
+/// Run up to `max_batches` bounded delete batches, stopping as soon as a batch
+/// deletes fewer than `batch_size` rows.
+pub async fn run_batched_prune<F, Fut>(
+    batch_size: i64,
+    max_batches: usize,
+    mut delete_batch: F,
+) -> Result<u64, StorageError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<u64, StorageError>>,
+{
+    if batch_size <= 0 || max_batches == 0 {
+        return Ok(0);
+    }
+
+    let batch_size_u64 = batch_size as u64;
+    let mut total_deleted = 0u64;
+
+    for _ in 0..max_batches {
+        let deleted = delete_batch().await?;
+        total_deleted = total_deleted.saturating_add(deleted);
+        if deleted < batch_size_u64 {
+            break;
+        }
+    }
+
+    Ok(total_deleted)
 }
 
 #[derive(Clone)]
@@ -359,6 +405,41 @@ impl TelemetryStorage for PostgresStorage {
                 accepted,
                 duplicates,
             })
+        })
+    }
+
+    fn prune_older_than_days(
+        &self,
+        retention_days: u32,
+        batch_size: i64,
+    ) -> BoxFuture<'_, Result<u64, StorageError>> {
+        Box::pin(async move {
+            if retention_days == 0 || batch_size <= 0 {
+                return Ok(0);
+            }
+
+            let retention_days_i32 = i32::try_from(retention_days).unwrap_or(i32::MAX);
+            let client = self
+                .pool
+                .get()
+                .await
+                .map_err(|e| StorageError::Pool(e.to_string()))?;
+
+            let stmt = client
+                .prepare_cached(PRUNE_CRAFT_SESSIONS_BATCH_SQL)
+                .await
+                .map_err(|e| StorageError::Query(e.to_string()))?;
+
+            let client_ref = &client;
+            let stmt_ref = &stmt;
+
+            run_batched_prune(batch_size, MAX_PRUNE_BATCHES_PER_SWEEP, || async move {
+                client_ref
+                    .execute(stmt_ref, &[&retention_days_i32, &batch_size])
+                    .await
+                    .map_err(|e| StorageError::Query(e.to_string()))
+            })
+            .await
         })
     }
 }

@@ -9,9 +9,10 @@ use std::thread;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use updater::{
-    BuildIdentity, ChannelRelease, ManualUpdateReason, MirrorSource, UpdateChannel,
-    UpdateCheckOutcome, Updater, UpdaterConfig, UpdaterError, apply_linux_binary,
-    apply_macos_bundle, apply_windows_binary, cleanup_old_binary, is_remote_newer, sha256_hex,
+    BuildIdentity, ChannelRelease, ManualUpdateReason, MirrorSource, StaleCleanupReport,
+    UpdateChannel, UpdateCheckOutcome, Updater, UpdaterConfig, UpdaterError, apply_linux_binary,
+    apply_macos_bundle, apply_windows_binary, cleanup_old_binary, cleanup_stale_updater_artifacts,
+    extract_tar_gz_safe, is_readonly_macos_volume, is_remote_newer, sha256_hex,
     validate_archive_member_path,
 };
 
@@ -426,20 +427,28 @@ fn windows_atomic_swap_and_cleanup_old_binary() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let current = tmp.path().join("icexiv-craft-helper.exe");
     let new_bin = tmp.path().join("staged_new.exe");
+    // Pre-existing legacy .old.exe must NOT block a PID-unique backup swap.
+    let stale_legacy_old = tmp.path().join("icexiv-craft-helper.old.exe");
+    std::fs::write(&stale_legacy_old, b"STALE_LOCKED_OLD").expect("write stale legacy old");
     std::fs::write(&current, b"OLD_PE_0.1.0").expect("write old");
     std::fs::write(&new_bin, b"NEW_PE_0.2.0").expect("write new");
 
     let plan = apply_windows_binary(&current, &new_bin, "0.1.0").expect("windows swap");
     assert_eq!(std::fs::read(&current).expect("new exe"), b"NEW_PE_0.2.0");
-    let old_backup = tmp.path().join("icexiv-craft-helper.old.exe");
+    let old_backup = tmp.path().join(format!(
+        "icexiv-craft-helper.old.{}.exe",
+        std::process::id()
+    ));
     assert_eq!(
         std::fs::read(&old_backup).expect("old backup"),
         b"OLD_PE_0.1.0"
     );
     assert_eq!(plan.args[0], "--cleanup-old-binary");
     assert_eq!(Path::new(&plan.args[1]), old_backup.as_path());
+    // Legacy `.old.exe` was untouched by the swap (no collision).
+    assert!(stale_legacy_old.exists());
 
-    // Simulate relaunched binary cleaning up `.old.exe`
+    // Simulate relaunched binary cleaning up `.old.<pid>.exe`
     assert!(cleanup_old_binary(&old_backup).expect("cleanup"));
     assert!(!old_backup.exists());
 
@@ -450,8 +459,13 @@ fn windows_atomic_swap_and_cleanup_old_binary() {
 #[test]
 fn macos_bundle_swap_and_readonly_volume_guard() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let current_bundle = tmp.path().join("icexiv-craft-helper.app");
-    let new_bundle = tmp.path().join("staging_new.app");
+    let apps_dir = tmp.path().join("Applications");
+    let cache_stage_dir = tmp.path().join("CachesStaging");
+    std::fs::create_dir_all(&apps_dir).expect("mkdir apps");
+    std::fs::create_dir_all(&cache_stage_dir).expect("mkdir cache stage");
+
+    let current_bundle = apps_dir.join("icexiv-craft-helper.app");
+    let new_bundle = cache_stage_dir.join("icexiv-craft-helper.app");
     std::fs::create_dir_all(current_bundle.join("Contents/MacOS")).expect("mkdir old");
     std::fs::create_dir_all(new_bundle.join("Contents/MacOS")).expect("mkdir new");
     std::fs::write(
@@ -459,11 +473,33 @@ fn macos_bundle_swap_and_readonly_volume_guard() {
         b"OLD_MAC",
     )
     .expect("old");
-    std::fs::write(
-        new_bundle.join("Contents/MacOS/icexiv-craft-helper"),
-        b"NEW_MAC",
-    )
-    .expect("new");
+    let new_bin = new_bundle.join("Contents/MacOS/icexiv-craft-helper");
+    std::fs::write(&new_bin, b"NEW_MAC").expect("new");
+
+    // On Unix, a staged bundle missing +x must be rejected BEFORE swapping, keeping current_bundle intact!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&new_bin, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        let err = apply_macos_bundle(&current_bundle, &new_bundle, "0.1.0")
+            .expect_err("non-executable macOS bundle must be rejected before swap");
+        assert!(matches!(err, UpdaterError::ApplyFailed(_)));
+        assert_eq!(
+            std::fs::read(current_bundle.join("Contents/MacOS/icexiv-craft-helper"))
+                .expect("old intact"),
+            b"OLD_MAC"
+        );
+        // No leaked .new.<pid> or .old.<pid> directories after pre-swap rejection
+        let leaked_new = apps_dir.join(format!(
+            ".icexiv-craft-helper.app.new.{}",
+            std::process::id()
+        ));
+        assert!(!leaked_new.exists());
+
+        std::fs::set_permissions(&new_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+    }
 
     let plan = apply_macos_bundle(&current_bundle, &new_bundle, "0.1.0").expect("macos swap");
     assert_eq!(plan.executable, Path::new("open"));
@@ -471,6 +507,43 @@ fn macos_bundle_swap_and_readonly_volume_guard() {
         std::fs::read(current_bundle.join("Contents/MacOS/icexiv-craft-helper")).expect("replaced"),
         b"NEW_MAC"
     );
+    // Source staging bundle remains intact (staged via same-parent copy, never cross-device rename).
+    assert!(new_bundle.is_dir());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(current_bundle.join("Contents/MacOS/icexiv-craft-helper"))
+            .expect("stat replaced")
+            .permissions()
+            .mode();
+        assert_ne!(
+            mode & 0o100,
+            0,
+            "replaced macOS binary must retain +x permission"
+        );
+    }
+
+    // Backup is NOT eagerly destroyed before relaunch; plan passes --cleanup-old-binary <backup>.
+    let backup_old = apps_dir.join(format!(
+        ".icexiv-craft-helper.app.old.{}",
+        std::process::id()
+    ));
+    assert!(
+        backup_old.is_dir(),
+        "backup bundle should remain until relaunch cleanup"
+    );
+    let cleanup_flag_idx = plan
+        .args
+        .iter()
+        .position(|a| a == "--cleanup-old-binary")
+        .expect("macos relaunch plan must include --cleanup-old-binary");
+    assert_eq!(
+        Path::new(&plan.args[cleanup_flag_idx + 1]),
+        backup_old.as_path()
+    );
+    assert!(cleanup_old_binary(&backup_old).expect("cleanup backup bundle dir"));
+    assert!(!backup_old.exists());
 
     // Read-only /Volumes DMG guard
     let dmg_err = apply_macos_bundle(
@@ -480,6 +553,15 @@ fn macos_bundle_swap_and_readonly_volume_guard() {
     )
     .expect_err("must block /Volumes");
     assert!(matches!(dmg_err, UpdaterError::ManualOnly(_)));
+
+    // macOS App Translocation guard
+    let transloc_path = Path::new(
+        "/private/var/folders/ab/cd/T/AppTranslocation/12345678-ABCD/d/icexiv-craft-helper.app",
+    );
+    assert!(is_readonly_macos_volume(transloc_path));
+    let transloc_err = apply_macos_bundle(transloc_path, &current_bundle, "0.1.0")
+        .expect_err("must block AppTranslocation");
+    assert!(matches!(transloc_err, UpdaterError::ManualOnly(_)));
 }
 
 #[test]
@@ -816,4 +898,307 @@ fn fixed_dev_build_manifest_comparison_and_cdn_fallback_end_to_end() {
     let extracted_bin = staged.extracted_dir.join("icexiv-craft-helper");
     apply_linux_binary(&fake_exe, &extracted_bin, "dev-build").expect("apply dev-build");
     assert_eq!(std::fs::read(&fake_exe).expect("read new"), new_payload);
+}
+
+#[test]
+fn update_channel_default_is_stable() {
+    assert_eq!(UpdateChannel::default(), UpdateChannel::Stable);
+}
+
+#[cfg(unix)]
+#[test]
+fn extract_tar_gz_safe_preserves_unix_executable_bits_and_masks_special_bits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let archive_path = tmp.path().join("bundle.app.tar.gz");
+    {
+        let f = std::fs::File::create(&archive_path).expect("create tar.gz");
+        let mut gz = GzEncoder::new(f, Compression::default());
+        {
+            let mut tar = tar::Builder::new(&mut gz);
+
+            let entries: &[(&str, &[u8], u32)] = &[
+                (
+                    "icexiv-craft-helper.app/Contents/MacOS/icexiv-craft-helper",
+                    b"#!/bin/sh\necho hi\n",
+                    0o755,
+                ),
+                (
+                    "icexiv-craft-helper.app/Contents/MacOS/setuid-tool",
+                    b"#!/bin/sh\n",
+                    0o4755,
+                ),
+                (
+                    "icexiv-craft-helper.app/Contents/Info.plist",
+                    b"<plist/>",
+                    0o444,
+                ),
+            ];
+            for &(name, data, mode) in entries {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(mode);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, name, data).expect("append");
+            }
+            tar.finish().expect("finish tar");
+        }
+        gz.finish().expect("finish gz");
+    }
+
+    let extracted = tmp.path().join("extracted");
+    std::fs::create_dir_all(&extracted).expect("mkdir extracted");
+    extract_tar_gz_safe(&archive_path, &extracted).expect("extract tar.gz");
+
+    let bin_mode = std::fs::metadata(
+        extracted.join("icexiv-craft-helper.app/Contents/MacOS/icexiv-craft-helper"),
+    )
+    .expect("stat main bin")
+    .permissions()
+    .mode()
+        & 0o7777;
+    assert_eq!(bin_mode, 0o755, "Contents/MacOS binary must keep 0o755");
+
+    let setuid_mode =
+        std::fs::metadata(extracted.join("icexiv-craft-helper.app/Contents/MacOS/setuid-tool"))
+            .expect("stat setuid tool")
+            .permissions()
+            .mode()
+            & 0o7777;
+    assert_eq!(
+        setuid_mode, 0o755,
+        "special setuid bit must be stripped while preserving +x"
+    );
+
+    let plist_mode =
+        std::fs::metadata(extracted.join("icexiv-craft-helper.app/Contents/Info.plist"))
+            .expect("stat plist")
+            .permissions()
+            .mode()
+            & 0o7777;
+    assert_eq!(
+        plist_mode, 0o644,
+        "read-only 0o444 file must gain owner rw (0o644) without +x"
+    );
+}
+
+#[test]
+fn macos_app_translocation_and_readonly_bundle_parent_detection() {
+    let archive_bytes = build_tar_gz_bytes("icexiv-craft-helper", b"bin");
+    let latest_json = make_latest_json(
+        "https://icexiv.top",
+        "0.2.0",
+        &archive_bytes,
+        false,
+        "0.1.0",
+    );
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/latest.json".to_string(),
+        MockRoute {
+            status: 200,
+            body: latest_json.into_bytes(),
+        },
+    );
+    let server = MockHttpServer::start(routes);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. /AppTranslocation/ exe path -> ManualUpdateReason::ReadOnlyMacOsVolume
+    let transloc_exe = Path::new(
+        "/private/var/folders/xx/yy/T/AppTranslocation/ABCDEF-1234/d/icexiv-craft-helper.app/Contents/MacOS/icexiv-craft-helper",
+    );
+    assert!(is_readonly_macos_volume(transloc_exe));
+    let mut cfg = UpdaterConfig::for_app(
+        "icexiv-craft-helper",
+        BuildIdentity::from_metadata(
+            "0.1.0",
+            None,
+            Some("stable"),
+            None,
+            None,
+            false,
+            Some("portable"),
+            Some(transloc_exe),
+        ),
+        vec![(
+            MirrorSource::CnCdn,
+            format!("{}/latest.json", server.base_url),
+        )],
+    );
+    cfg.platform_key = Some("macos-aarch64".to_string());
+    cfg.current_exe = Some(transloc_exe.to_path_buf());
+    cfg.staging_root = tmp.path().join("staging-transloc");
+    cfg.allow_insecure_http = true;
+    let updater = Updater::new(cfg).expect("updater");
+    let outcome = updater
+        .check_for_updates(UpdateChannel::Stable)
+        .expect("check");
+    assert!(matches!(
+        outcome,
+        UpdateCheckOutcome::ManualUpdateOnly {
+            reason: ManualUpdateReason::ReadOnlyMacOsVolume { .. },
+            ..
+        }
+    ));
+
+    // 2. Read-only bundle.parent() (e.g. root-owned /Applications) with writable Contents/MacOS
+    //    MUST report ReadOnlyInstallDir(bundle.parent()), NOT ignore parent writability!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let readonly_apps = tmp.path().join("ReadOnlyApplications");
+        let macos_dir = readonly_apps
+            .join("icexiv-craft-helper.app")
+            .join("Contents")
+            .join("MacOS");
+        std::fs::create_dir_all(&macos_dir).expect("mkdir bundle");
+        let exe = macos_dir.join("icexiv-craft-helper");
+        std::fs::write(&exe, b"bin").expect("write exe");
+        // Make Contents/MacOS writable (0o755) while making bundle.parent() read-only (0o555).
+        std::fs::set_permissions(&macos_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod macos_dir");
+        std::fs::set_permissions(&readonly_apps, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod readonly_apps");
+
+        // Only assert if OS enforces non-root permissions (skip if running tests as uid 0).
+        let parent_actually_readonly = tempfile::NamedTempFile::new_in(&readonly_apps).is_err();
+        if parent_actually_readonly {
+            let mut ro_cfg = UpdaterConfig::for_app(
+                "icexiv-craft-helper",
+                BuildIdentity::from_metadata(
+                    "0.1.0",
+                    None,
+                    Some("stable"),
+                    None,
+                    None,
+                    false,
+                    Some("portable"),
+                    Some(&exe),
+                ),
+                vec![(
+                    MirrorSource::CnCdn,
+                    format!("{}/latest.json", server.base_url),
+                )],
+            );
+            ro_cfg.platform_key = Some("macos-aarch64".to_string());
+            ro_cfg.current_exe = Some(exe.clone());
+            ro_cfg.staging_root = tmp.path().join("staging-ro");
+            ro_cfg.allow_insecure_http = true;
+            let ro_updater = Updater::new(ro_cfg).expect("ro updater");
+            let ro_outcome = ro_updater
+                .check_for_updates(UpdateChannel::Stable)
+                .expect("check");
+            assert!(
+                matches!(
+                    ro_outcome,
+                    UpdateCheckOutcome::ManualUpdateOnly {
+                        reason: ManualUpdateReason::ReadOnlyInstallDir(ref dir),
+                        ..
+                    } if dir == &readonly_apps
+                ),
+                "expected ReadOnlyInstallDir(bundle.parent()), got {ro_outcome:?}"
+            );
+        }
+
+        // Restore write permission so tempdir cleans up cleanly.
+        std::fs::set_permissions(&readonly_apps, std::fs::Permissions::from_mode(0o755))
+            .expect("restore chmod");
+    }
+}
+
+#[test]
+fn cleanup_stale_updater_artifacts_prunes_staging_and_backups() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Staging root with completed staging dirs + unrelated dir that must be untouched.
+    let staging_root = tmp.path().join("staging");
+    let stale_stage_1 = staging_root.join("0.1.9-1700000001");
+    let stale_stage_2 = staging_root.join("dev-build-1700000002");
+    let unrelated_dir = staging_root.join("notes");
+    std::fs::create_dir_all(stale_stage_1.join("extracted")).expect("mkdir s1");
+    std::fs::create_dir_all(stale_stage_2.join("extracted")).expect("mkdir s2");
+    std::fs::create_dir_all(&unrelated_dir).expect("mkdir unrelated");
+    std::fs::write(stale_stage_1.join("pkg.tar.gz"), b"old-archive").expect("write s1");
+
+    // 2. Windows-style install dir with active exe + legacy/PID-unique stale backups + unrelated file.
+    let win_dir = tmp.path().join("win_install");
+    std::fs::create_dir_all(&win_dir).expect("mkdir win");
+    let win_exe = win_dir.join("icexiv-craft-helper.exe");
+    let win_old_legacy = win_dir.join("icexiv-craft-helper.old.exe");
+    let win_old_pid = win_dir.join("icexiv-craft-helper.old.999999.exe");
+    let win_new_crashed = win_dir.join("icexiv-craft-helper.new.999998.exe");
+    let win_other = win_dir.join("config.json");
+    std::fs::write(&win_exe, b"active").expect("exe");
+    std::fs::write(&win_old_legacy, b"old0").expect("old0");
+    std::fs::write(&win_old_pid, b"old1").expect("old1");
+    std::fs::write(&win_new_crashed, b"new1").expect("new1");
+    std::fs::write(&win_other, b"{}").expect("other");
+
+    let report = cleanup_stale_updater_artifacts(&staging_root, Some(&win_exe));
+    assert_eq!(
+        report,
+        StaleCleanupReport {
+            removed_staging_dirs: 2,
+            removed_backup_entries: 3,
+        }
+    );
+    assert!(!stale_stage_1.exists());
+    assert!(!stale_stage_2.exists());
+    assert!(unrelated_dir.is_dir(), "non-staging dir must remain intact");
+    assert!(win_exe.is_file(), "active exe must remain intact");
+    assert!(win_other.is_file(), "unrelated file must remain intact");
+    assert!(!win_old_legacy.exists());
+    assert!(!win_old_pid.exists());
+    assert!(!win_new_crashed.exists());
+
+    // 3. macOS-style Applications dir via Updater::cleanup_stale_artifacts()
+    let mac_apps = tmp.path().join("mac_apps");
+    let mac_bundle = mac_apps.join("icexiv-craft-helper.app");
+    let mac_exe = mac_bundle.join("Contents/MacOS/icexiv-craft-helper");
+    std::fs::create_dir_all(mac_exe.parent().unwrap()).expect("mkdir mac exe");
+    std::fs::write(&mac_exe, b"mac-active").expect("write mac active");
+
+    let mac_old_backup = mac_apps.join(".icexiv-craft-helper.app.old.888888");
+    let mac_new_crashed = mac_apps.join(".icexiv-craft-helper.app.new.888887");
+    let mac_other_app = mac_apps.join("OtherApp.app");
+    std::fs::create_dir_all(mac_old_backup.join("Contents/MacOS")).expect("mkdir mac old");
+    std::fs::create_dir_all(mac_new_crashed.join("Contents/MacOS")).expect("mkdir mac new");
+    std::fs::create_dir_all(&mac_other_app).expect("mkdir other app");
+
+    let stale_stage_3 = staging_root.join("0.2.0-1700000003");
+    std::fs::create_dir_all(&stale_stage_3).expect("mkdir s3");
+
+    let mut cfg = UpdaterConfig::for_app(
+        "icexiv-craft-helper",
+        BuildIdentity::from_metadata(
+            "0.2.0",
+            None,
+            Some("stable"),
+            None,
+            None,
+            false,
+            Some("portable"),
+            Some(&mac_exe),
+        ),
+        vec![],
+    );
+    cfg.staging_root = staging_root.clone();
+    cfg.current_exe = Some(mac_exe.clone());
+    let updater = Updater::new(cfg).expect("updater");
+    let mac_report = updater.cleanup_stale_artifacts();
+    assert_eq!(
+        mac_report,
+        StaleCleanupReport {
+            removed_staging_dirs: 1,
+            removed_backup_entries: 2,
+        }
+    );
+    assert!(!stale_stage_3.exists());
+    assert!(!mac_old_backup.exists());
+    assert!(!mac_new_crashed.exists());
+    assert!(mac_bundle.is_dir(), "active .app bundle must remain intact");
+    assert!(mac_other_app.is_dir(), "other .app must remain intact");
 }

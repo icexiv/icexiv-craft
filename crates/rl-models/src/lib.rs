@@ -131,7 +131,63 @@ fn test_isolated_root_dir() -> PathBuf {
     std::env::temp_dir().join(format!("icexiv-craft-helper-test-{}", std::process::id()))
 }
 
+/// Return `true` if `dir` contains any `.icxv` model file either directly (`dir/*.icxv`)
+/// or one level down (`dir/<model-id>/*.icxv`).
+fn dir_contains_icxv_models(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("icxv") {
+            return true;
+        }
+        if path.is_dir() {
+            let Ok(sub) = fs::read_dir(&path) else {
+                continue;
+            };
+            for sub_entry in sub.flatten() {
+                let sub_path = sub_entry.path();
+                if sub_path.is_file()
+                    && sub_path.extension().and_then(|e| e.to_str()) == Some("icxv")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Resolve the effective managed models directory given the preferred `data_local_dir` target
+/// and an optional legacy `config_dir` path.
+///
+/// Uses `preferred` unless `preferred` has no `.icxv` files yet AND `legacy` exists and already
+/// contains `.icxv` files, so existing users seamlessly retain previously downloaded weights.
+pub fn resolve_models_dir_with_legacy_fallback(
+    preferred: Option<PathBuf>,
+    legacy: Option<PathBuf>,
+) -> Option<PathBuf> {
+    match (preferred, legacy) {
+        (Some(pref), Some(leg)) => {
+            if pref != leg && !dir_contains_icxv_models(&pref) && dir_contains_icxv_models(&leg) {
+                Some(leg)
+            } else {
+                Some(pref)
+            }
+        }
+        (Some(pref), None) => Some(pref),
+        (None, Some(leg)) => Some(leg),
+        (None, None) => None,
+    }
+}
+
 /// Return the default managed models directory (supports `ICEXIV_CRAFT_HELPER_MODELS_DIR` override).
+///
+/// Defaults to `dirs::data_local_dir()/icexiv-craft-helper/models` so large binary `.icxv` weights
+/// are stored in local app data (never Windows Roaming `%APPDATA%`), while seamlessly falling back
+/// to the legacy `dirs::config_dir()/icexiv-craft-helper/models` directory if it already holds
+/// `.icxv` weights and the new location does not.
 ///
 /// Under `cargo test`, redirects to a process-scoped temporary directory so tests never touch user files.
 pub fn default_models_dir() -> Option<PathBuf> {
@@ -139,59 +195,11 @@ pub fn default_models_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(override_dir));
     }
     if is_cargo_test_process() {
-        return Some(test_isolated_root_dir().join("config").join("models"));
+        return Some(test_isolated_root_dir().join("data").join("models"));
     }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-            return Some(
-                PathBuf::from(appdata)
-                    .join("icexiv-craft-helper")
-                    .join("models"),
-            );
-        }
-        if let Some(home) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-            return Some(
-                PathBuf::from(home)
-                    .join(".config")
-                    .join("icexiv-craft-helper")
-                    .join("models"),
-            );
-        }
-        None
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return Some(
-                PathBuf::from(home)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("icexiv-craft-helper")
-                    .join("models"),
-            );
-        }
-        None
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            return Some(
-                PathBuf::from(xdg)
-                    .join("icexiv-craft-helper")
-                    .join("models"),
-            );
-        }
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return Some(
-                PathBuf::from(home)
-                    .join(".config")
-                    .join("icexiv-craft-helper")
-                    .join("models"),
-            );
-        }
-        None
-    }
+    let preferred = dirs::data_local_dir().map(|d| d.join("icexiv-craft-helper").join("models"));
+    let legacy = dirs::config_dir().map(|d| d.join("icexiv-craft-helper").join("models"));
+    resolve_models_dir_with_legacy_fallback(preferred, legacy)
 }
 
 /// Discover optional local developer `icexiv-craft` (or legacy `icexiv-craft-rl`) roots via
@@ -455,7 +463,7 @@ pub struct ModelManagerConfig {
 impl Default for ModelManagerConfig {
     fn default() -> Self {
         let models_dir = default_models_dir()
-            .unwrap_or_else(|| PathBuf::from(".config/icexiv-craft-helper/models"));
+            .unwrap_or_else(|| PathBuf::from(".local/share/icexiv-craft-helper/models"));
         let cache_dir = if is_cargo_test_process() {
             test_isolated_root_dir().join("cache").join("models")
         } else {
@@ -1059,6 +1067,9 @@ impl ModelManager {
             manifest: manifest.clone(),
         };
         serde_json::to_writer(tmp.as_file_mut(), &saved)
+            .map_err(|e| ModelError::Io(e.to_string()))?;
+        tmp.as_file()
+            .sync_all()
             .map_err(|e| ModelError::Io(e.to_string()))?;
         tmp.persist(self.manifest_cache_path())
             .map_err(|e| ModelError::Io(e.error.to_string()))?;

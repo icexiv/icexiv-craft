@@ -917,3 +917,89 @@ fn tiered_versions_and_forward_compatible_mixed_manifest_sorting_and_fallback() 
         rl_models::parse_rfc3339_utc("2027-01-10T08:00:00Z")
     );
 }
+
+#[test]
+fn legacy_models_dir_fallback_preserves_existing_icxv_weights_and_prefers_local_data_for_new_installs()
+ {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let preferred = tmp.path().join("local_data").join("models");
+    let legacy = tmp.path().join("roaming_config").join("models");
+
+    // 1. Fresh install (neither directory exists) -> prefers new data_local_dir.
+    assert_eq!(
+        rl_models::resolve_models_dir_with_legacy_fallback(
+            Some(preferred.clone()),
+            Some(legacy.clone())
+        ),
+        Some(preferred.clone())
+    );
+
+    // 2. Legacy dir exists but only contains non-.icxv files (e.g. stale manifest.json / .bin)
+    //    -> still migrates cleanly to new data_local_dir.
+    std::fs::create_dir_all(legacy.join("old-expv")).expect("mkdir legacy");
+    std::fs::write(legacy.join("old-expv").join("craft-rl-v1.bin"), b"EXPV").expect("write bin");
+    assert_eq!(
+        rl_models::resolve_models_dir_with_legacy_fallback(
+            Some(preferred.clone()),
+            Some(legacy.clone())
+        ),
+        Some(preferred.clone())
+    );
+
+    // 3. Legacy dir contains a managed `<model-id>/*.icxv` checkpoint while preferred does not
+    //    -> seamlessly falls back to legacy dir so existing users keep their downloaded models.
+    std::fs::create_dir_all(legacy.join("craft-rl-v1")).expect("mkdir legacy model");
+    std::fs::write(
+        legacy.join("craft-rl-v1").join("craft-rl-v1.icxv"),
+        make_synthetic_icxv_v1_bytes(16, 1),
+    )
+    .expect("write legacy icxv");
+    assert_eq!(
+        rl_models::resolve_models_dir_with_legacy_fallback(
+            Some(preferred.clone()),
+            Some(legacy.clone())
+        ),
+        Some(legacy.clone())
+    );
+
+    // 4. Once preferred data_local_dir also holds an `.icxv` model -> switches to preferred.
+    std::fs::create_dir_all(preferred.join("craft-rl-v1")).expect("mkdir preferred model");
+    std::fs::write(
+        preferred.join("craft-rl-v1").join("craft-rl-v1.icxv"),
+        make_synthetic_icxv_v1_bytes(16, 1),
+    )
+    .expect("write preferred icxv");
+    assert_eq!(
+        rl_models::resolve_models_dir_with_legacy_fallback(
+            Some(preferred.clone()),
+            Some(legacy.clone())
+        ),
+        Some(preferred.clone())
+    );
+
+    // 5. Top-level legacy `*.icxv` also triggers fallback when preferred is empty.
+    let preferred_empty = tmp.path().join("local_data_empty").join("models");
+    let legacy_flat = tmp.path().join("roaming_flat").join("models");
+    std::fs::create_dir_all(&legacy_flat).expect("mkdir flat legacy");
+    std::fs::write(
+        legacy_flat.join("craft-rl-v1.icxv"),
+        make_synthetic_icxv_v1_bytes(16, 1),
+    )
+    .expect("write flat legacy icxv");
+    assert_eq!(
+        rl_models::resolve_models_dir_with_legacy_fallback(
+            Some(preferred_empty),
+            Some(legacy_flat.clone())
+        ),
+        Some(legacy_flat)
+    );
+
+    // 6. Identical preferred & legacy paths (e.g. macOS) resolve cleanly without error.
+    assert_eq!(
+        rl_models::resolve_models_dir_with_legacy_fallback(
+            Some(preferred.clone()),
+            Some(preferred.clone())
+        ),
+        Some(preferred)
+    );
+}

@@ -56,9 +56,10 @@ pub enum UpdaterError {
     DownloadCancelled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
+    #[default]
     Stable,
     #[serde(alias = "nightly")]
     Dev,
@@ -485,6 +486,13 @@ pub struct RelaunchPlan {
     pub args: Vec<String>,
 }
 
+/// Summary of stale updater artifacts removed by [`cleanup_stale_updater_artifacts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StaleCleanupReport {
+    pub removed_staging_dirs: usize,
+    pub removed_backup_entries: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct UpdaterConfig {
     /// Application binary stem (e.g. `"my-app"` -> looks for `"my-app"` / `"my-app.exe"` in archives).
@@ -578,6 +586,14 @@ impl Updater {
             .build()
             .map_err(|e| UpdaterError::Network(e.to_string()))?;
         Ok(Self { config, client })
+    }
+
+    /// Prune stale staging directories and orphaned `.old` backup files/bundles for this updater's config.
+    pub fn cleanup_stale_artifacts(&self) -> StaleCleanupReport {
+        cleanup_stale_updater_artifacts(
+            &self.config.staging_root,
+            self.config.current_exe.as_deref(),
+        )
     }
 
     /// Check remote `latest.json` (CN CDN → GitHub fallback) and determine update eligibility.
@@ -711,6 +727,11 @@ impl Updater {
                 }
                 Err(e) => {
                     tracing::warn!(source = source.label(), error = %e, "更新包下载或校验失败，尝试下一个镜像");
+                    let _ = fs::remove_dir_all(stage_dir.join("extracted"));
+                    let _ = fs::remove_file(stage_dir.join(&available.asset.filename));
+                    let _ = fs::remove_file(
+                        stage_dir.join(format!("{}.part", available.asset.filename)),
+                    );
                     errors.push(format!("{}: {e}", source.label()));
                 }
             }
@@ -796,10 +817,11 @@ impl Updater {
                     hint: self.config.readonly_macos_volume_hint.clone(),
                 });
             }
-            if let Some(parent) = exe.parent()
-                && !is_dir_writable(parent)
+            if let Some(install_dir) =
+                install_dir_for_writability_check(exe, self.config.platform_key.as_deref())
+                && !is_dir_writable(&install_dir)
             {
-                return Some(ManualUpdateReason::ReadOnlyInstallDir(parent.to_path_buf()));
+                return Some(ManualUpdateReason::ReadOnlyInstallDir(install_dir));
             }
         }
         None
@@ -890,14 +912,20 @@ impl Updater {
                 let _ = fs::remove_file(&part_path);
                 return Err(UpdaterError::DownloadCancelled);
             }
-            let n = resp
-                .read(&mut buf)
-                .map_err(|e| UpdaterError::Network(e.to_string()))?;
+            let n = match resp.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    drop(file);
+                    let _ = fs::remove_file(&part_path);
+                    return Err(UpdaterError::Network(e.to_string()));
+                }
+            };
             if n == 0 {
                 break;
             }
             downloaded += n as u64;
             if downloaded > MAX_ARCHIVE_BYTES || downloaded > asset.size {
+                drop(file);
                 let _ = fs::remove_file(&part_path);
                 return Err(UpdaterError::SizeMismatch {
                     expected: asset.size,
@@ -905,16 +933,22 @@ impl Updater {
                 });
             }
             hasher.update(&buf[..n]);
-            file.write_all(&buf[..n])
-                .map_err(|e| UpdaterError::Io(e.to_string()))?;
+            if let Err(e) = file.write_all(&buf[..n]) {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return Err(UpdaterError::Io(e.to_string()));
+            }
             on_progress(DownloadProgress {
                 downloaded_bytes: downloaded,
                 total_bytes: asset.size,
                 source,
             });
         }
-        file.sync_all()
-            .map_err(|e| UpdaterError::Io(e.to_string()))?;
+        if let Err(e) = file.sync_all() {
+            drop(file);
+            let _ = fs::remove_file(&part_path);
+            return Err(UpdaterError::Io(e.to_string()));
+        }
         drop(file);
 
         if downloaded != asset.size {
@@ -937,21 +971,28 @@ impl Updater {
         fs::rename(&part_path, &final_archive).map_err(|e| UpdaterError::Io(e.to_string()))?;
 
         let extracted_dir = stage_dir.join("extracted");
+        if extracted_dir.exists() {
+            fs::remove_dir_all(&extracted_dir).map_err(|e| UpdaterError::Io(e.to_string()))?;
+        }
         fs::create_dir_all(&extracted_dir).map_err(|e| UpdaterError::Io(e.to_string()))?;
 
         let archive_format = asset.archive_format()?;
-        match archive_format {
-            "tar.gz" | "tar.gz-app" => extract_tar_gz_safe(&final_archive, &extracted_dir)?,
-            "zip" => extract_zip_safe(&final_archive, &extracted_dir)?,
+        let extract_res = match archive_format {
+            "tar.gz" | "tar.gz-app" => extract_tar_gz_safe(&final_archive, &extracted_dir),
+            "zip" => extract_zip_safe(&final_archive, &extracted_dir),
             "appimage" => {
                 let dst = extracted_dir.join(&self.config.app_name);
-                fs::copy(&final_archive, &dst).map_err(|e| UpdaterError::Io(e.to_string()))?;
+                fs::copy(&final_archive, &dst)
+                    .map(|_| ())
+                    .map_err(|e| UpdaterError::Io(e.to_string()))
             }
-            other => {
-                return Err(UpdaterError::ArchiveExtract(format!(
-                    "未知归档格式: {other}"
-                )));
-            }
+            other => Err(UpdaterError::ArchiveExtract(format!(
+                "未知归档格式: {other}"
+            ))),
+        };
+        if let Err(e) = extract_res {
+            let _ = fs::remove_dir_all(&extracted_dir);
+            return Err(e);
         }
 
         Ok(StagedUpdate {
@@ -1088,6 +1129,14 @@ pub fn extract_tar_gz_safe(archive_path: &Path, dst_dir: &Path) -> Result<(), Up
         let out_path = dst_dir.join(safe_rel);
         if etype.is_dir() {
             fs::create_dir_all(&out_path).map_err(|e| UpdaterError::Io(e.to_string()))?;
+            #[cfg(unix)]
+            if let Ok(raw_mode) = entry.header().mode() {
+                use std::os::unix::fs::PermissionsExt;
+                // Mask out setuid/setgid/sticky bits and guarantee owner rwx for extraction/cleanup.
+                let safe_mode = (raw_mode & 0o777) | 0o700;
+                fs::set_permissions(&out_path, fs::Permissions::from_mode(safe_mode))
+                    .map_err(|e| UpdaterError::Io(e.to_string()))?;
+            }
         } else if etype.is_file() {
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| UpdaterError::Io(e.to_string()))?;
@@ -1095,6 +1144,15 @@ pub fn extract_tar_gz_safe(archive_path: &Path, dst_dir: &Path) -> Result<(), Up
             let mut out =
                 fs::File::create(&out_path).map_err(|e| UpdaterError::Io(e.to_string()))?;
             std::io::copy(&mut entry, &mut out).map_err(|e| UpdaterError::Io(e.to_string()))?;
+            #[cfg(unix)]
+            if let Ok(raw_mode) = entry.header().mode() {
+                use std::os::unix::fs::PermissionsExt;
+                // Preserve safe rwx bits (especially +x for Contents/MacOS/*), mask out special bits,
+                // and guarantee owner read/write so future replacements never fail on read-only files.
+                let safe_mode = (raw_mode & 0o777) | 0o600;
+                out.set_permissions(fs::Permissions::from_mode(safe_mode))
+                    .map_err(|e| UpdaterError::Io(e.to_string()))?;
+            }
         }
     }
     Ok(())
@@ -1172,7 +1230,7 @@ pub fn apply_linux_binary(
     })
 }
 
-/// Windows in-place atomic swap (`current.exe -> current.old.exe`, `new.exe -> current.exe`, rollback on failure).
+/// Windows in-place atomic swap (`current.exe -> current.old.<pid>.exe`, `new -> current.exe`, rollback on failure).
 pub fn apply_windows_binary(
     current_exe: &Path,
     new_binary: &Path,
@@ -1185,13 +1243,19 @@ pub fn apply_windows_binary(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("app");
-    let staged_new = parent.join(format!("{stem}.new.exe"));
-    let backup_old = parent.join(format!("{stem}.old.exe"));
+    let pid = std::process::id();
+    let staged_new = parent.join(format!("{stem}.new.{pid}.exe"));
+    let backup_old = parent.join(format!("{stem}.old.{pid}.exe"));
 
     if backup_old.exists() {
         let _ = fs::remove_file(&backup_old);
     }
-    fs::copy(new_binary, &staged_new).map_err(|e| UpdaterError::ApplyFailed(e.to_string()))?;
+    if staged_new.exists() {
+        let _ = fs::remove_file(&staged_new);
+    }
+
+    copy_file_synced(new_binary, &staged_new)
+        .map_err(|e| UpdaterError::ApplyFailed(format!("写入并刷盘新可执行文件失败: {e}")))?;
 
     if let Err(e) = fs::rename(current_exe, &backup_old) {
         let _ = fs::remove_file(&staged_new);
@@ -1220,7 +1284,7 @@ pub fn apply_windows_binary(
     })
 }
 
-/// macOS `.app` bundle atomic swap (`bundle -> .old`, `new_bundle -> bundle`, rollback on error).
+/// macOS `.app` bundle atomic swap (`stage into parent/.<bundle>.new.<pid> -> verify +x -> swap with .<bundle>.old.<pid>`).
 pub fn apply_macos_bundle(
     current_bundle: &Path,
     new_bundle: &Path,
@@ -1252,60 +1316,226 @@ pub fn apply_macos_bundle_with_hint(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("app.app");
+    let bundle_stem = current_bundle.file_stem().and_then(|s| s.to_str());
     let pid = std::process::id();
+    let staged_new = parent.join(format!(".{bundle_name}.new.{pid}"));
     let backup_old = parent.join(format!(".{bundle_name}.old.{pid}"));
 
+    if staged_new.exists() {
+        let _ = fs::remove_dir_all(&staged_new);
+    }
     if backup_old.exists() {
         let _ = fs::remove_dir_all(&backup_old);
     }
-    fs::rename(current_bundle, &backup_old)
-        .map_err(|e| UpdaterError::ApplyFailed(format!("备份旧 .app 失败: {e}")))?;
 
-    if let Err(e) = fs::rename(new_bundle, current_bundle) {
+    // Stage the extracted bundle into `current_bundle.parent()` so the final swap is always
+    // an atomic same-filesystem rename (never EXDEV across ~/Library/Caches -> /Applications).
+    if let Err(e) = copy_dir_recursive_synced(new_bundle, &staged_new) {
+        let _ = fs::remove_dir_all(&staged_new);
+        return Err(UpdaterError::ApplyFailed(format!(
+            "暂存新 .app 到目标目录失败: {e}"
+        )));
+    }
+
+    // Verify the staged bundle contains an executable main binary before touching current_bundle.
+    if let Err(e) = verify_macos_bundle_executable(&staged_new, bundle_stem) {
+        let _ = fs::remove_dir_all(&staged_new);
+        return Err(e);
+    }
+
+    if let Err(e) = fs::rename(current_bundle, &backup_old) {
+        let _ = fs::remove_dir_all(&staged_new);
+        return Err(UpdaterError::ApplyFailed(format!("备份旧 .app 失败: {e}")));
+    }
+
+    if let Err(e) = fs::rename(&staged_new, current_bundle) {
         let _ = fs::rename(&backup_old, current_bundle);
+        let _ = fs::remove_dir_all(&staged_new);
         return Err(UpdaterError::ApplyFailed(format!(
             "替换新 .app 失败（已回滚）: {e}"
         )));
     }
 
-    let _ = fs::remove_dir_all(&backup_old);
+    // Verify the newly swapped bundle is in place and still executable; rollback if not.
+    if let Err(e) = verify_macos_bundle_executable(current_bundle, bundle_stem) {
+        let _ = fs::remove_dir_all(current_bundle);
+        let _ = fs::rename(&backup_old, current_bundle);
+        return Err(e);
+    }
 
+    // Defer deleting `backup_old` until the relaunched `.app` (or next startup sweep) runs,
+    // so a failed launch never leaves the user without the previous working bundle.
     Ok(RelaunchPlan {
         executable: PathBuf::from("open"),
         args: vec![
             "-n".to_string(),
             current_bundle.display().to_string(),
             "--args".to_string(),
+            "--cleanup-old-binary".to_string(),
+            backup_old.display().to_string(),
             "--updated-from".to_string(),
             old_version.to_string(),
         ],
     })
 }
 
-/// Cleanup helper invoked by `--cleanup-old-binary <path>` after relaunching on Windows.
+/// Cleanup helper invoked by `--cleanup-old-binary <path>` after relaunching on Windows or macOS.
 pub fn cleanup_old_binary(old_path: &Path) -> Result<bool, UpdaterError> {
-    if !old_path.exists() {
-        return Ok(false);
+    let meta = match fs::symlink_metadata(old_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(UpdaterError::Io(e.to_string())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(UpdaterError::ApplyFailed(format!(
+            "拒绝清理符号链接路径: {}",
+            old_path.display()
+        )));
     }
-    // Guard against accidental arbitrary deletion: only delete `.old.exe` / `.old` files.
+    // Guard against accidental arbitrary deletion: only delete updater `.old.exe` / `.old.<pid>` backups.
     let name = old_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    if !(name.ends_with(".old.exe") || name.contains(".old.")) {
+    if !is_updater_backup_name(name) {
         return Err(UpdaterError::ApplyFailed(format!(
             "拒绝清理非更新备份路径: {}",
             old_path.display()
         )));
     }
-    for attempt in 0..10 {
-        match fs::remove_file(old_path) {
+    const MAX_ATTEMPTS: usize = 50;
+    for attempt in 0..MAX_ATTEMPTS {
+        let res = if meta.is_dir() {
+            fs::remove_dir_all(old_path)
+        } else {
+            fs::remove_file(old_path)
+        };
+        match res {
             Ok(()) => return Ok(true),
-            Err(_) if attempt < 9 => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) if attempt + 1 < MAX_ATTEMPTS => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
             Err(e) => return Err(UpdaterError::Io(e.to_string())),
         }
     }
     Ok(false)
+}
+
+/// Prune completed/abandoned staging directories under `staging_root` (`<ver>-<unix_ts>/`)
+/// and sweep stale updater backup files/bundles (`*.old.exe`, `*.old.<pid>.exe`, `.*.old.<pid>`,
+/// and leftover `*.new.<other_pid>` artifacts) next to `exe_path`.
+///
+/// Safe to invoke unconditionally on app startup; locked entries are skipped without error.
+pub fn cleanup_stale_updater_artifacts(
+    staging_root: &Path,
+    exe_path: Option<&Path>,
+) -> StaleCleanupReport {
+    let mut report = StaleCleanupReport::default();
+
+    // 1. Prune stale staging directories under `staging_root`.
+    if let Ok(entries) = fs::read_dir(staging_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_staging_dir_name(name) {
+                continue;
+            }
+            match fs::remove_dir_all(&path) {
+                Ok(()) => report.removed_staging_dirs += 1,
+                Err(e) => {
+                    tracing::debug!(path = %path.display(), error = %e, "跳过无法清理的更新暂存目录");
+                }
+            }
+        }
+    }
+
+    // 2. Sweep stale backup and abandoned `.new` artifacts next to `exe_path` (or its `.app` bundle).
+    if let Some(exe) = exe_path {
+        let current_pid = std::process::id();
+        let (scan_dir, bundle_name, exe_stem, exe_file_name) =
+            if let Some(bundle) = find_enclosing_macos_bundle(exe) {
+                let is_bundle = cfg!(target_os = "macos")
+                    || exe == bundle
+                    || exe.starts_with(bundle.join("Contents").join("MacOS"));
+                if is_bundle {
+                    (
+                        bundle.parent().map(Path::to_path_buf),
+                        bundle
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_string),
+                        None,
+                        None,
+                    )
+                } else {
+                    (
+                        exe.parent().map(Path::to_path_buf),
+                        None,
+                        exe.file_stem().and_then(|n| n.to_str()).map(str::to_string),
+                        exe.file_name().and_then(|n| n.to_str()).map(str::to_string),
+                    )
+                }
+            } else {
+                (
+                    exe.parent().map(Path::to_path_buf),
+                    None,
+                    exe.file_stem().and_then(|n| n.to_str()).map(str::to_string),
+                    exe.file_name().and_then(|n| n.to_str()).map(str::to_string),
+                )
+            };
+
+        if let Some(dir) = scan_dir
+            && let Ok(entries) = fs::read_dir(&dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let is_match = if let Some(ref bname) = bundle_name {
+                    is_stale_macos_bundle_artifact(name, bname, current_pid)
+                } else {
+                    is_stale_binary_artifact(
+                        name,
+                        exe_stem.as_deref(),
+                        exe_file_name.as_deref(),
+                        current_pid,
+                    )
+                };
+                if !is_match {
+                    continue;
+                }
+                let res = if meta.is_dir() {
+                    fs::remove_dir_all(&path)
+                } else {
+                    fs::remove_file(&path)
+                };
+                match res {
+                    Ok(()) => report.removed_backup_entries += 1,
+                    Err(e) => {
+                        tracing::debug!(path = %path.display(), error = %e, "跳过无法清理的更新备份文件");
+                    }
+                }
+            }
+        }
+    }
+
+    report
 }
 
 /// Spawn the relaunched process from a [`RelaunchPlan`].
@@ -1318,7 +1548,200 @@ pub fn spawn_relaunch(plan: &RelaunchPlan) -> Result<(), UpdaterError> {
 }
 
 pub fn is_readonly_macos_volume(path: &Path) -> bool {
-    path.starts_with("/Volumes")
+    if path.starts_with("/Volumes") {
+        return true;
+    }
+    path.components()
+        .any(|c| matches!(c, Component::Normal(part) if part == "AppTranslocation"))
+}
+
+fn install_dir_for_writability_check(exe: &Path, platform_key: Option<&str>) -> Option<PathBuf> {
+    if let Some(bundle) = find_enclosing_macos_bundle(exe) {
+        let is_macos_bundle_layout = cfg!(target_os = "macos")
+            || platform_key.is_some_and(|k| k.starts_with("macos-"))
+            || exe == bundle
+            || exe.starts_with(bundle.join("Contents").join("MacOS"));
+        if is_macos_bundle_layout {
+            return bundle.parent().map(Path::to_path_buf);
+        }
+    }
+    exe.parent().map(Path::to_path_buf)
+}
+
+fn copy_file_synced(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src_meta = fs::metadata(src)?;
+    let mut reader = fs::File::open(src)?;
+    let mut writer = fs::File::create(dst)?;
+    if let Err(e) = std::io::copy(&mut reader, &mut writer) {
+        drop(writer);
+        let _ = fs::remove_file(dst);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    {
+        if let Err(e) = writer.set_permissions(src_meta.permissions()) {
+            drop(writer);
+            let _ = fs::remove_file(dst);
+            return Err(e);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = src_meta;
+    if let Err(e) = writer.sync_all() {
+        drop(writer);
+        let _ = fs::remove_file(dst);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive_synced(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let ftype = entry.file_type()?;
+        if ftype.is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("拒绝复制符号链接: {}", src_path.display()),
+            ));
+        }
+        if ftype.is_dir() {
+            copy_dir_recursive_synced(&src_path, &dst_path)?;
+        } else if ftype.is_file() {
+            copy_file_synced(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_macos_bundle_executable(
+    bundle: &Path,
+    preferred_name: Option<&str>,
+) -> Result<PathBuf, UpdaterError> {
+    let macos_dir = bundle.join("Contents").join("MacOS");
+    if !macos_dir.is_dir() {
+        return Err(UpdaterError::ApplyFailed(format!(
+            "新 .app Bundle 缺少 Contents/MacOS 目录: {}",
+            bundle.display()
+        )));
+    }
+    let mut candidates: Vec<PathBuf> = fs::read_dir(&macos_dir)
+        .map_err(|e| UpdaterError::ApplyFailed(format!("读取 Contents/MacOS 失败: {e}")))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    candidates.sort();
+    if candidates.is_empty() {
+        return Err(UpdaterError::ApplyFailed(format!(
+            "新 .app Bundle 的 Contents/MacOS 中未找到可执行文件: {}",
+            bundle.display()
+        )));
+    }
+    let main_exe = preferred_name
+        .and_then(|name| {
+            candidates
+                .iter()
+                .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(name))
+                .cloned()
+        })
+        .unwrap_or_else(|| candidates[0].clone());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&main_exe)
+            .map_err(|e| UpdaterError::ApplyFailed(format!("读取主可执行文件权限失败: {e}")))?
+            .permissions()
+            .mode();
+        if (mode & 0o100) == 0 {
+            return Err(UpdaterError::ApplyFailed(format!(
+                "新 .app 主可执行文件缺少可执行权限 (+x): {}",
+                main_exe.display()
+            )));
+        }
+    }
+
+    Ok(main_exe)
+}
+
+fn is_updater_backup_name(name: &str) -> bool {
+    if name.ends_with(".old.exe") {
+        return name.len() > ".old.exe".len();
+    }
+    if let Some((prefix, rest)) = name.rsplit_once(".old.") {
+        if prefix.is_empty() || rest.is_empty() {
+            return false;
+        }
+        let pid_part = rest.strip_suffix(".exe").unwrap_or(rest);
+        return !pid_part.is_empty() && pid_part.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn is_staging_dir_name(name: &str) -> bool {
+    let Some((prefix, ts)) = name.rsplit_once('-') else {
+        return false;
+    };
+    !prefix.is_empty() && !ts.is_empty() && ts.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_stale_macos_bundle_artifact(name: &str, bundle_name: &str, current_pid: u32) -> bool {
+    let old_prefix = format!(".{bundle_name}.old.");
+    if let Some(pid_str) = name.strip_prefix(&old_prefix) {
+        return !pid_str.is_empty() && pid_str.bytes().all(|b| b.is_ascii_digit());
+    }
+    let new_prefix = format!(".{bundle_name}.new.");
+    if let Some(pid_str) = name.strip_prefix(&new_prefix) {
+        return pid_str.parse::<u32>().is_ok_and(|pid| pid != current_pid);
+    }
+    false
+}
+
+fn is_stale_binary_artifact(
+    name: &str,
+    exe_stem: Option<&str>,
+    exe_file_name: Option<&str>,
+    current_pid: u32,
+) -> bool {
+    if let Some(stem) = exe_stem {
+        if name == format!("{stem}.old.exe") {
+            return true;
+        }
+        if let Some(rest) = name.strip_prefix(&format!("{stem}.old."))
+            && let Some(pid_str) = rest.strip_suffix(".exe")
+            && !pid_str.is_empty()
+            && pid_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+        if name == format!("{stem}.new.exe") {
+            return true;
+        }
+        if let Some(rest) = name.strip_prefix(&format!("{stem}.new."))
+            && let Some(pid_str) = rest.strip_suffix(".exe")
+            && pid_str.parse::<u32>().is_ok_and(|pid| pid != current_pid)
+        {
+            return true;
+        }
+    }
+    if let Some(fname) = exe_file_name {
+        if let Some(pid_str) = name.strip_prefix(&format!(".{fname}.old."))
+            && !pid_str.is_empty()
+            && pid_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+        if let Some(pid_str) = name.strip_prefix(&format!(".{fname}.new."))
+            && pid_str.parse::<u32>().is_ok_and(|pid| pid != current_pid)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[allow(dead_code)]
@@ -1398,4 +1821,267 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread;
+
+    fn serve_once_or_many(routes: Vec<(&'static str, Vec<u8>)>) -> (String, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("local_addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let map: BTreeMap<String, Vec<u8>> = routes
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        thread::spawn(move || {
+            while !stop_bg.load(AtomicOrdering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut req = [0u8; 2048];
+                        let n = stream.read(&mut req).unwrap_or(0);
+                        let path = String::from_utf8_lossy(&req[..n])
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        if let Some(body) = map.get(&path) {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(body);
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{addr}"), stop)
+    }
+
+    fn build_tar_gz_with_files(files: &[(&str, &[u8], u32)], trailing_symlink: bool) -> Vec<u8> {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut tar = tar::Builder::new(&mut gz);
+            for &(name, data, mode) in files {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(mode);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, name, data).expect("append file");
+            }
+            if trailing_symlink {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_entry_type(tar::EntryType::Symlink);
+                hdr.set_size(0);
+                hdr.set_cksum();
+                tar.append_link(&mut hdr, "evil_link", "/etc/passwd")
+                    .expect("append symlink");
+            }
+            tar.finish().expect("finish tar");
+        }
+        gz.finish().expect("finish gz")
+    }
+
+    #[test]
+    fn size_mismatch_drops_file_and_removes_part_file() {
+        let oversized_body = vec![b'X'; 4096];
+        let truncated_body = vec![b'Y'; 64];
+        let (base_url, stop) = serve_once_or_many(vec![
+            ("/oversized.tar.gz", oversized_body),
+            ("/truncated.tar.gz", truncated_body),
+        ]);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let stage_dir = tmp.path().join("stage");
+        fs::create_dir_all(&stage_dir).expect("mkdir stage");
+
+        let mut cfg = UpdaterConfig::for_app(
+            "icexiv-craft-helper",
+            BuildIdentity::from_metadata(
+                "0.1.0",
+                None,
+                Some("stable"),
+                None,
+                None,
+                false,
+                Some("portable"),
+                None,
+            ),
+            vec![],
+        );
+        cfg.staging_root = tmp.path().join("staging");
+        cfg.allow_insecure_http = true;
+        let updater = Updater::new(cfg).expect("updater");
+        let cancel = AtomicBool::new(false);
+
+        let asset = PlatformAsset {
+            filename: "pkg.tar.gz".to_string(),
+            url: format!("{base_url}/oversized.tar.gz"),
+            fallback_url: None,
+            sha256: "a".repeat(64),
+            size: 1024,
+            experimental: false,
+        };
+
+        // Case 1: response exceeds declared asset.size (mid-loop drop(file) + remove_file)
+        let err_over = updater
+            .download_verify_and_extract(
+                &stage_dir,
+                "0.2.0",
+                &asset,
+                MirrorSource::CnCdn,
+                &format!("{base_url}/oversized.tar.gz"),
+                &cancel,
+                &mut |_| {},
+            )
+            .expect_err("oversized body must fail with SizeMismatch");
+        assert!(matches!(err_over, UpdaterError::SizeMismatch { .. }));
+        assert!(
+            !stage_dir.join("pkg.tar.gz.part").exists(),
+            "oversized SizeMismatch must clean up .part file"
+        );
+
+        // Case 2: response shorter than declared asset.size
+        let err_under = updater
+            .download_verify_and_extract(
+                &stage_dir,
+                "0.2.0",
+                &asset,
+                MirrorSource::CnCdn,
+                &format!("{base_url}/truncated.tar.gz"),
+                &cancel,
+                &mut |_| {},
+            )
+            .expect_err("truncated body must fail with SizeMismatch");
+        assert!(matches!(err_under, UpdaterError::SizeMismatch { .. }));
+        assert!(
+            !stage_dir.join("pkg.tar.gz.part").exists(),
+            "truncated SizeMismatch must clean up .part file"
+        );
+
+        stop.store(true, AtomicOrdering::Relaxed);
+    }
+
+    #[test]
+    fn mirror_retry_wipes_dirty_extracted_directory_cleanly() {
+        // Mirror 1 archive extracts `poison_from_mirror1.txt` before failing on a forbidden symlink.
+        let poison_archive =
+            build_tar_gz_with_files(&[("poison_from_mirror1.txt", b"poison", 0o644)], true);
+        // Mirror 2 archive is clean and valid.
+        let clean_archive =
+            build_tar_gz_with_files(&[("icexiv-craft-helper", b"clean-bin", 0o755)], false);
+
+        let (base_url, stop) = serve_once_or_many(vec![
+            ("/mirror1.tar.gz", poison_archive.clone()),
+            ("/mirror2.tar.gz", clean_archive.clone()),
+        ]);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let stage_dir = tmp.path().join("stage");
+        fs::create_dir_all(&stage_dir).expect("mkdir stage");
+
+        let mut cfg = UpdaterConfig::for_app(
+            "icexiv-craft-helper",
+            BuildIdentity::from_metadata(
+                "0.1.0",
+                None,
+                Some("stable"),
+                None,
+                None,
+                false,
+                Some("portable"),
+                None,
+            ),
+            vec![],
+        );
+        cfg.staging_root = tmp.path().join("staging");
+        cfg.allow_insecure_http = true;
+        let updater = Updater::new(cfg).expect("updater");
+        let cancel = AtomicBool::new(false);
+
+        let bad_asset = PlatformAsset {
+            filename: "pkg.tar.gz".to_string(),
+            url: format!("{base_url}/mirror1.tar.gz"),
+            fallback_url: None,
+            sha256: sha256_hex(&poison_archive),
+            size: poison_archive.len() as u64,
+            experimental: false,
+        };
+        let err = updater
+            .download_verify_and_extract(
+                &stage_dir,
+                "0.2.0",
+                &bad_asset,
+                MirrorSource::CnCdn,
+                &bad_asset.url,
+                &cancel,
+                &mut |_| {},
+            )
+            .expect_err("mirror 1 with symlink must fail mid-extraction");
+        assert!(matches!(err, UpdaterError::UnsafeArchivePath(_)));
+        assert!(
+            !stage_dir.join("extracted").exists(),
+            "failed extraction must remove partial extracted directory"
+        );
+
+        // Even if a stale dirty file exists in `stage_dir/extracted` before mirror 2 runs,
+        // mirror 2 must wipe `extracted` first so no leftover files survive.
+        let extracted_dir = stage_dir.join("extracted");
+        fs::create_dir_all(&extracted_dir).expect("mkdir dirty extracted");
+        fs::write(extracted_dir.join("stale_leftover.txt"), b"dirty").expect("write dirty file");
+
+        let clean_asset = PlatformAsset {
+            filename: "pkg.tar.gz".to_string(),
+            url: format!("{base_url}/mirror2.tar.gz"),
+            fallback_url: None,
+            sha256: sha256_hex(&clean_archive),
+            size: clean_archive.len() as u64,
+            experimental: false,
+        };
+        let staged = updater
+            .download_verify_and_extract(
+                &stage_dir,
+                "0.2.0",
+                &clean_asset,
+                MirrorSource::Github,
+                &clean_asset.url,
+                &cancel,
+                &mut |_| {},
+            )
+            .expect("mirror 2 should succeed cleanly");
+        assert!(staged.extracted_dir.join("icexiv-craft-helper").is_file());
+        assert!(
+            !staged.extracted_dir.join("stale_leftover.txt").exists(),
+            "mirror 2 must not inherit dirty files from prior attempt"
+        );
+        assert!(
+            !staged
+                .extracted_dir
+                .join("poison_from_mirror1.txt")
+                .exists()
+        );
+
+        stop.store(true, AtomicOrdering::Relaxed);
+    }
 }

@@ -5616,4 +5616,188 @@ mod tests {
                 .expect("save unexpanded png");
         }
     }
+
+    #[test]
+    fn topbar_model_selector_plain_copy_label_and_dropdown_audit() {
+        let forbidden = [
+            "基础模式",
+            "推荐模型",
+            "获取推荐模型",
+            "内置基础求解",
+            "未下模型",
+            "内置启发式",
+        ];
+
+        // 1. Unloaded state (light mode, no local models): topbar shows `模型：` + `无`
+        let mut s_none = AppState::audit_live_state(false, false);
+        s_none.active_model = state::ActiveModelInfo::unloaded_heuristic();
+        s_none.local_model_paths.clear();
+        s_none.installed_models_meta.clear();
+        s_none.model_manifest = None;
+        s_none.updater_state = state::UpdaterUiState::Idle;
+
+        assert_eq!(s_none.active_model.compact_badge(), "无");
+        assert_eq!(s_none.active_model.tech_summary(), "未加载模型");
+
+        let (_, out_closed) = render_audit::render_state_to_image(&mut s_none, 1180, 820);
+        let texts_closed = render_audit::collect_text_shapes(&out_closed);
+        for bad in forbidden {
+            assert!(
+                !texts_closed.iter().any(|t| t.text.contains(bad)),
+                "topbar closed unloaded must not contain '{bad}'"
+            );
+        }
+        let label_none = texts_closed
+            .iter()
+            .find(|t| t.text == "模型：" && t.rect.min.y < 80.0)
+            .expect("topbar must render '模型：' label");
+        let combo_none = texts_closed
+            .iter()
+            .find(|t| t.text == "无" && t.rect.min.y < 80.0)
+            .expect("topbar unloaded combobox must render '无'");
+        assert!(
+            label_none.rect.max.x < combo_none.rect.min.x,
+            "模型： label ({:?}) must sit to the left of 无 combobox ({:?})",
+            label_none.rect,
+            combo_none.rect
+        );
+        assert!(
+            (label_none.rect.center().y - combo_none.rect.center().y).abs() <= 4.0,
+            "模型： label and 无 combobox must be vertically centered: label={:?} combo={:?}",
+            label_none.rect,
+            combo_none.rect
+        );
+
+        // 2. Clicking the unloaded combobox opens dropdown with `管理模型...` only (no invented copy)
+        let click_pos = combo_none.rect.center();
+        let (img_none_open, out_none_open) =
+            render_audit::render_state_with_click_to_image(&mut s_none, 1180, 820, click_pos);
+        let texts_open = render_audit::collect_text_shapes(&out_none_open);
+        assert!(
+            texts_open.iter().any(|t| t.text == "管理模型..."),
+            "open unloaded dropdown must show '管理模型...'; got {:?}",
+            texts_open
+                .iter()
+                .filter(|t| t.rect.min.y < 220.0)
+                .map(|t| &t.text)
+                .collect::<Vec<_>>()
+        );
+        for bad in forbidden {
+            assert!(
+                !texts_open.iter().any(|t| t.text.contains(bad)),
+                "open unloaded dropdown must not contain '{bad}'"
+            );
+        }
+
+        // 3. Narrow window (960x680): topbar items stay on one row with zero overlap
+        let (_, out_narrow) = render_audit::render_state_to_image(&mut s_none, 960, 680);
+        let texts_narrow = render_audit::collect_text_shapes(&out_narrow);
+        let label_narrow = texts_narrow
+            .iter()
+            .find(|t| t.text == "模型：" && t.rect.min.y < 80.0)
+            .expect("narrow topbar must render '模型：'");
+        let combo_narrow = texts_narrow
+            .iter()
+            .find(|t| t.text == "无" && t.rect.min.y < 80.0)
+            .expect("narrow topbar must render '无'");
+        assert!(label_narrow.rect.max.x < combo_narrow.rect.min.x);
+        assert!(
+            (label_narrow.rect.center().y - combo_narrow.rect.center().y).abs() <= 4.0,
+            "narrow topbar label and combobox must stay vertically aligned"
+        );
+
+        // 4. Dark mode loaded model state: topbar shows `模型：` + loaded badge, dropdown lists `无`, model, and `管理模型...`
+        let mut s_dark = AppState::audit_live_state(true, false);
+        let loaded_badge = s_dark.active_model.compact_badge();
+        assert!(s_dark.active_model.loaded_in_memory);
+        assert_ne!(loaded_badge, "无");
+        let (img_dark, out_dark) = render_audit::render_state_to_image(&mut s_dark, 1180, 820);
+        let texts_dark = render_audit::collect_text_shapes(&out_dark);
+        let label_dark = texts_dark
+            .iter()
+            .find(|t| t.text == "模型：" && t.rect.min.y < 80.0)
+            .expect("dark topbar must render '模型：'");
+        let combo_dark = texts_dark
+            .iter()
+            .find(|t| t.text == loaded_badge && t.rect.min.y < 80.0)
+            .expect("dark topbar must render loaded model badge");
+        assert!(label_dark.rect.max.x < combo_dark.rect.min.x);
+        assert!((label_dark.rect.center().y - combo_dark.rect.center().y).abs() <= 4.0);
+
+        let (_, out_dark_open) = render_audit::render_state_with_click_to_image(
+            &mut s_dark,
+            1180,
+            820,
+            combo_dark.rect.center(),
+        );
+        let texts_dark_open = render_audit::collect_text_shapes(&out_dark_open);
+        assert!(
+            texts_dark_open
+                .iter()
+                .any(|t| t.text == "无" && t.rect.min.y > 40.0 && t.rect.min.y < 240.0),
+            "loaded dropdown must include '无' option"
+        );
+        assert!(
+            texts_dark_open.iter().any(|t| t.text == "管理模型..."),
+            "loaded dropdown must include '管理模型...'"
+        );
+
+        // 5. Message::UnloadModel clears model_store and resets compact_badge to `无`
+        s_dark.update(Message::UnloadModel);
+        assert!(!s_dark.active_model.loaded_in_memory);
+        assert_eq!(s_dark.active_model.compact_badge(), "无");
+        assert!(s_dark.model_store.current().is_none());
+        assert!(s_dark.config.active_model_id.is_none());
+
+        // 6. Settings -> Model tab unloaded state uses plain copy with zero invented strings
+        let mut s_settings = AppState::audit_settings_state(false);
+        s_settings.settings_tab = state::SettingsTab::Model;
+        s_settings.active_model = state::ActiveModelInfo::unloaded_heuristic();
+        s_settings.model_manifest = None;
+        let (_, out_settings_empty) =
+            render_audit::render_state_to_image(&mut s_settings, 1180, 900);
+        let texts_settings_empty = render_audit::collect_text_shapes(&out_settings_empty);
+        assert!(
+            texts_settings_empty
+                .iter()
+                .any(|t| t.text.contains("未加载模型"))
+        );
+        assert!(
+            texts_settings_empty
+                .iter()
+                .any(|t| t.text.contains("获取模型列表"))
+        );
+        for bad in forbidden {
+            assert!(
+                !texts_settings_empty.iter().any(|t| t.text.contains(bad)),
+                "settings model tab (empty) must not contain '{bad}'"
+            );
+        }
+
+        // With manifest loaded, default badge uses `默认` rather than `推荐`
+        let mut s_settings_manifest = AppState::audit_settings_state(false);
+        s_settings_manifest.settings_tab = state::SettingsTab::Model;
+        let (_, out_settings_manifest) =
+            render_audit::render_state_to_image(&mut s_settings_manifest, 1180, 960);
+        let texts_settings_manifest = render_audit::collect_text_shapes(&out_settings_manifest);
+        assert!(
+            texts_settings_manifest.iter().any(|t| t.text == "默认"),
+            "settings model list must label default_model_id as '默认'"
+        );
+        assert!(
+            !texts_settings_manifest.iter().any(|t| t.text == "推荐"),
+            "settings model list must not invent '推荐' badge"
+        );
+
+        if let Ok(dump_dir) = std::env::var("ICEXIV_DUMP_FIX805_PNG_DIR") {
+            let dir = std::path::PathBuf::from(dump_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            img_none_open
+                .save(dir.join("fix805-model-dropdown-none.png"))
+                .expect("save fix805-model-dropdown-none.png");
+            img_dark
+                .save(dir.join("fix805-model-dropdown-dark.png"))
+                .expect("save fix805-model-dropdown-dark.png");
+        }
+    }
 }

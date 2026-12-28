@@ -177,6 +177,62 @@ pub fn render_state_to_image(
     (img, out)
 }
 
+/// Render an `AppState` headlessly after performing a synthetic primary mouse click at `click_pos`,
+/// useful for verifying open popups such as topbar `ComboBox` dropdown menus without any window.
+#[cfg(test)]
+pub fn render_state_with_click_to_image(
+    state: &mut AppState,
+    width: u32,
+    height: u32,
+    click_pos: egui::Pos2,
+) -> (RgbaImage, egui::FullOutput) {
+    let ctx = egui::Context::default();
+    setup_fonts(&ctx);
+    apply_theme(&ctx, state.config.theme_mode);
+
+    let mut textures: HashMap<egui::TextureId, RgbaImage> = HashMap::new();
+    let mut last_output: Option<egui::FullOutput> = None;
+
+    for frame_idx in 0..6 {
+        let mut raw = make_raw_input(width, height, (frame_idx + 1) as f64 * 0.016);
+        match frame_idx {
+            2 => {
+                raw.events.push(egui::Event::PointerMoved(click_pos));
+                raw.events.push(egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            3 => {
+                raw.events.push(egui::Event::PointerMoved(click_pos));
+                raw.events.push(egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            4 | 5 => {
+                raw.events.push(egui::Event::PointerMoved(click_pos));
+            }
+            _ => {}
+        }
+        let out = ctx.run(raw, |ctx| {
+            ui::show(ctx, state);
+        });
+        apply_texture_deltas(&out.textures_delta, &mut textures);
+        last_output = Some(out);
+    }
+
+    let out = last_output.expect("frame output");
+    let bg = state.palette().bg;
+    let bg_rgba = [bg.r(), bg.g(), bg.b(), 255];
+    let img = rasterize_full_output(&ctx, &out, &textures, width, height, bg_rgba);
+    (img, out)
+}
+
 fn rasterize_full_output(
     ctx: &egui::Context,
     out: &egui::FullOutput,

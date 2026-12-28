@@ -452,7 +452,7 @@ impl ActiveModelInfo {
     pub fn unloaded_heuristic() -> Self {
         Self {
             id: "heuristic-mcts".to_string(),
-            display_name: "启发式 MCTS（未加载 RL 权重）".to_string(),
+            display_name: "未加载模型".to_string(),
             version: "builtin".to_string(),
             abi_version: 0,
             feature_dim: 0,
@@ -472,7 +472,7 @@ impl ActiveModelInfo {
 
     pub fn compact_badge(&self) -> String {
         if !self.loaded_in_memory || self.abi_version == 0 {
-            "基础模式（未下模型）".to_string()
+            "无".to_string()
         } else {
             let short_ver = self
                 .id
@@ -490,7 +490,7 @@ impl ActiveModelInfo {
 
     pub fn tech_summary(&self) -> String {
         if !self.loaded_in_memory || self.abi_version == 0 {
-            "内置启发式求解器（未加载神经网络权重）".to_string()
+            "未加载模型".to_string()
         } else {
             let size_label = if self.size_bytes >= 1024 * 1024 {
                 format!("{:.2} MB", self.size_bytes as f64 / (1024.0 * 1024.0))
@@ -689,6 +689,7 @@ pub enum Message {
     // Models (in Settings)
     RefreshModelManifest,
     ActivateModel(String),
+    UnloadModel,
     DownloadModel(String),
     CancelModelDownload,
     SetLocalImportPath(String),
@@ -3386,6 +3387,9 @@ impl AppState {
             Message::ActivateModel(model_id) => {
                 self.activate_model_by_id(&model_id);
             }
+            Message::UnloadModel => {
+                self.unload_model();
+            }
             Message::DownloadModel(model_id) => {
                 self.spawn_download_model(&model_id);
             }
@@ -4876,6 +4880,24 @@ impl AppState {
             }
             self.model_status_banner = Some(format!("已切换至 {}", self.active_model.display_name));
         }
+    }
+
+    pub fn unload_model(&mut self) {
+        self.model_store.clear();
+        self.active_model = ActiveModelInfo::unloaded_heuristic();
+        self.config.active_model_id = None;
+        self.config.active_model_path = None;
+        self.model_rev = self.model_rev.wrapping_add(1);
+        self.live.engine_badge = ExpertSolverEngine::default_for_weights(false)
+            .short_badge()
+            .to_string();
+        self.push_worker_config();
+        self.sync_local_api_health_and_bindings();
+        self.persist_config();
+        if self.sim_mode {
+            self.sim_sync_config_and_resolve();
+        }
+        self.model_status_banner = Some("已取消加载模型".to_string());
     }
 
     pub fn telemetry_status(&self) -> TelemetryClientStatus {

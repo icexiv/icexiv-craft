@@ -938,7 +938,7 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new("AI 决策模型")
+                    egui::RichText::new("模型")
                         .size(14.0)
                         .strong()
                         .color(p.text),
@@ -949,7 +949,7 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                 pill_badge(ui, "已启用", p.progress, p.progress_soft)
                     .on_hover_text(active.tech_summary());
             } else {
-                pill_badge(ui, "基础模式（未下模型）", p.winrate, p.winrate_soft);
+                pill_badge(ui, "未加载模型", p.text_muted, p.surface_alt);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if state.manifest_refreshing {
@@ -966,14 +966,10 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
                 ui.label(
-                    egui::RichText::new(if active.loaded_in_memory {
-                        active.compact_badge()
-                    } else {
-                        "基础模式（内置启发式）".to_string()
-                    })
-                    .size(13.5)
-                    .strong()
-                    .color(p.text),
+                    egui::RichText::new(active.compact_badge())
+                        .size(13.5)
+                        .strong()
+                        .color(p.text),
                 )
                 .on_hover_text(active.tech_summary());
                 if active.size_bytes > 0 {
@@ -1026,20 +1022,20 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
                     ui.label(
-                        egui::RichText::new("尚未下载推荐模型，获取后即可启用高精度 AI 求解")
+                        egui::RichText::new("尚未下载模型，可获取模型列表后下载")
                             .size(12.0)
                             .color(p.accent_text),
                     );
                     if state.manifest_refreshing {
                         let _ = disabled_button(ui, "正在获取…", p);
-                    } else if primary_button(ui, "获取推荐模型", p).clicked() {
+                    } else if primary_button(ui, "获取模型列表", p).clicked() {
                         actions.push(Message::RefreshModelManifest);
                     }
                 });
             });
         }
 
-        // Model list sorted: Active/Recommended compatible -> Historical compatible -> Incompatible (bottom)
+        // Model list sorted: Active/Default compatible -> Historical compatible -> Incompatible (bottom)
         if let Some(ref manifest) = state.model_manifest {
             ui.add_space(8.0);
             let download_busy = state.model_download.is_some();
@@ -1140,7 +1136,7 @@ fn models_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                                         .color(p.text_muted),
                                 );
                                 if entry.id == manifest.default_model_id && !entry.deprecated {
-                                    pill_badge(ui, "推荐", p.accent_text, p.accent_soft);
+                                    pill_badge(ui, "默认", p.accent_text, p.accent_soft);
                                 }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),

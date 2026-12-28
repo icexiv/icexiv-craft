@@ -320,48 +320,53 @@ fn topbar_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Ve
                         .size()
                         .x
                     });
-                    let combo_w = (badge_w + 30.0).clamp(118.0, 178.0);
+                    let combo_w = (badge_w + 30.0).clamp(64.0, 178.0);
                     let model_options = state.local_compatible_models();
                     let model_tip = state.active_model.tech_summary();
+                    ui.spacing_mut().item_spacing.x = 3.0;
                     egui::ComboBox::from_id_salt("topbar_model_selector")
                         .width(combo_w)
                         .selected_text(egui::RichText::new(&badge_text).size(11.5).color(
                             if state.active_model.loaded_in_memory {
                                 p.accent_text
                             } else {
-                                p.winrate
+                                p.text_secondary
                             },
                         ))
                         .show_ui(ui, |ui| {
-                            ui.set_min_width(220.0);
                             if model_options.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("尚未下载推荐模型（当前使用内置基础求解）")
-                                        .size(11.5)
-                                        .color(p.text_muted),
-                                );
+                                ui.set_min_width(116.0);
                             } else {
+                                ui.set_min_width(200.0);
+                                let is_none = !state.active_model.loaded_in_memory;
+                                if ui.selectable_label(is_none, "无").clicked() && !is_none {
+                                    actions.push(Message::UnloadModel);
+                                }
                                 for opt in &model_options {
-                                    let is_active = opt.id == state.active_model.id;
+                                    let is_active = state.active_model.loaded_in_memory
+                                        && opt.id == state.active_model.id;
                                     if ui.selectable_label(is_active, &opt.label).clicked()
                                         && !is_active
                                     {
                                         actions.push(Message::ActivateModel(opt.id.clone()));
                                     }
                                 }
+                                ui.separator();
                             }
-                            ui.separator();
-                            let manage_label = if state.active_model.loaded_in_memory {
-                                "管理与下载模型…"
-                            } else {
-                                "获取推荐模型…"
-                            };
-                            if ui.selectable_label(false, manage_label).clicked() {
+                            if ui.selectable_label(false, "管理模型...").clicked() {
                                 actions.push(Message::NavigateToSettingsTab(SettingsTab::Model));
                             }
                         })
                         .response
                         .on_hover_text(model_tip);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("模型：")
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    );
                 });
             });
         });

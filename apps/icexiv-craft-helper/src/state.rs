@@ -1157,8 +1157,11 @@ impl AppState {
             if state.config.local_api_enabled {
                 state.start_local_api();
             }
+            state.overlay_backend.set_paused(!state.live.monitoring);
+            state
+                .overlay_backend
+                .set_enabled(state.config.overlay_enabled);
             if state.effective_overlay_active() {
-                state.overlay_backend.set_enabled(true);
                 state.sync_live_overlay_if_enabled();
             }
         }
@@ -1419,12 +1422,11 @@ impl AppState {
         self.live.window_status_text = "正在连接 FF14 游戏窗口…".to_string();
         let cfg = self.build_worker_config();
         self.runtime.start_worker(cfg);
-        // Restore overlay active state = config.overlay_enabled && live.monitoring.
-        // TODO(Item 823 integration / Worker A): also invoke `self.overlay_backend.set_paused(false)`
-        // once Worker A exposes explicit pause/resume on `OverlayBackend`.
-        let effective_overlay = self.effective_overlay_active();
-        self.overlay_backend.set_enabled(effective_overlay);
-        if effective_overlay {
+        // Resume overlay host while keeping `overlay_backend.set_enabled(config.overlay_enabled)` intact.
+        self.overlay_backend
+            .set_enabled(self.config.overlay_enabled);
+        self.overlay_backend.set_paused(false);
+        if self.effective_overlay_active() {
             self.sync_live_overlay_if_enabled();
         }
         self.sync_local_api_health_and_bindings();
@@ -1467,13 +1469,14 @@ impl AppState {
         self.exp_debouncer.reset();
         self.live.window_status_text = "监控已暂停，点击「开始监控」恢复实机识别".to_string();
 
-        // Suspend overlay host immediately WITHOUT mutating `self.config.overlay_enabled` or `self.overlay_enabled`.
-        // TODO(Item 823 integration / Worker A): also invoke `self.overlay_backend.set_paused(true)`
-        // once Worker A exposes explicit pause/resume on `OverlayBackend`.
-        self.overlay_backend.set_enabled(false);
+        // Pause overlay host immediately WITHOUT mutating `self.config.overlay_enabled`
+        // or disabling the user overlay preference on `overlay_backend`.
+        self.overlay_backend.set_paused(true);
 
+        if let Some(ref server) = self.local_api_server {
+            server.clear_to_idle();
+        }
         self.sync_local_api_health_and_bindings();
-        self.publish_local_api_idle_state();
     }
 
     /// Poll background item icon loads and request repaint whenever a new icon decodes.
@@ -3067,41 +3070,6 @@ impl AppState {
             .update_scene(self.build_live_overlay_scene());
     }
 
-    /// Publish an idle `StateSnapshot` (`monitoring = false`, `window_open = false`,
-    /// `craft_status = Idle`, `recommendation = None`) to the local read-only API when running.
-    fn publish_local_api_idle_state(&self) {
-        let Some(ref api) = self.local_api_server else {
-            return;
-        };
-        // TODO(Item 823 integration / Worker A): switch to `api.clear_to_idle(...)`
-        // once Worker A exposes a dedicated idle-clear method on `LocalApiServer`.
-        let frame_size = self.live.frame_size.unwrap_or((1920, 1080));
-        let bindings = local_api_bridge::build_bindings_snapshot_with_scale(
-            self.config.selected_job,
-            self.dat_snapshot.as_ref(),
-            frame_size,
-            self.config.roi_calibration,
-            self.live.buffer_to_game_scale,
-        );
-        let profile = self.effective_profile();
-        let idle_spec = craft_sim::damaged_waterway_component_preset(&profile);
-        let idle_state = craft_sim::ExpertState::initial(&idle_spec);
-        let (idle_snap, _) = local_api_bridge::build_state_snapshot(
-            self.live.monitoring,
-            false,
-            self.config.selected_job,
-            &profile,
-            &idle_spec,
-            &idle_state,
-            None,
-            false,
-            false,
-            None,
-            &bindings,
-        );
-        api.publish_state(idle_snap, None);
-    }
-
     fn start_local_api(&mut self) {
         match LocalApiServer::start(self.config.local_api_port) {
             Ok(server) => {
@@ -3219,9 +3187,10 @@ impl AppState {
             Message::ToggleOverlay => {
                 self.overlay_enabled = !self.overlay_enabled;
                 self.config.overlay_enabled = self.overlay_enabled;
-                let effective = self.effective_overlay_active();
-                self.overlay_backend.set_enabled(effective);
-                if effective {
+                self.overlay_backend
+                    .set_enabled(self.config.overlay_enabled);
+                self.overlay_backend.set_paused(!self.live.monitoring);
+                if self.effective_overlay_active() {
                     self.sync_live_overlay_if_enabled();
                 }
                 self.persist_config();
@@ -3296,9 +3265,9 @@ impl AppState {
                 self.overlay_enabled = true;
                 self.config.overlay_enabled = true;
                 self.overlay_backend.set_enabled(false);
-                let effective = self.effective_overlay_active();
-                if effective {
-                    self.overlay_backend.set_enabled(true);
+                self.overlay_backend.set_paused(!self.live.monitoring);
+                self.overlay_backend.set_enabled(true);
+                if self.effective_overlay_active() {
                     self.sync_live_overlay_if_enabled();
                 }
                 self.persist_config();

@@ -20,7 +20,7 @@ use craft_session::{
     ActionConfidence, CraftSessionMachine, EfficiencyCalibrationAlert, ExpertStateTracker,
     LimitsDecision, RecipeLimitsStabilizer, SessionInput, SessionPersistOp, SessionPhase,
     SessionSnapshot, SessionTopAction, SessionTransition, identify_recipe_from_limits_with_layout,
-    identify_recipe_from_pq_with_layout, is_true_opening_state,
+    identify_recipe_from_pq_with_layout, is_true_opening_state, reset_observed_cp_debounce,
 };
 use craft_sim::{
     CraftSessionOutcome, CrafterProfile, DoHJob, ExpertAction, ExpertRecipeSpec, ExpertState,
@@ -58,8 +58,6 @@ pub(crate) const CAPTURE_POLL_IDLE_MS: u64 = 550;
 pub(crate) const CAPTURE_POLL_MISSING_OR_HIDDEN_MS: u64 = 1_000;
 /// Bounded UI-thread grace window when stopping the worker before handing off to a detached reaper.
 const STOP_WORKER_GRACE_MS: u64 = 75;
-/// Minimum interval between `target_geometry()` foreground refreshes when capture is succeeding.
-const TARGET_GEOMETRY_POLL_INTERVAL: Duration = Duration::from_millis(1_000);
 /// Idle background Character window (`C`) stats OCR polling interval.
 const CHARACTER_STATS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -425,6 +423,7 @@ pub struct LiveCopilotPipeline {
     recent_casting_ts_ms: Option<u64>,
     duty_steady_hand_pending: Option<(u8, u8)>,
     last_duty_action_mode: DutyActionLayoutMode,
+    stop_flag: Option<Arc<AtomicBool>>,
 }
 
 impl LiveCopilotPipeline {
@@ -451,7 +450,14 @@ impl LiveCopilotPipeline {
             recent_casting_ts_ms: None,
             duty_steady_hand_pending: None,
             last_duty_action_mode: DutyActionLayoutMode::Dual,
+            stop_flag: None,
         }
+    }
+
+    /// Install an optional cooperative cancellation flag so in-flight multi-threaded solves
+    /// abort promptly when monitoring stops.
+    pub fn set_stop_flag(&mut self, stop: Option<Arc<AtomicBool>>) {
+        self.stop_flag = stop;
     }
 
     pub fn last_duty_action_mode(&self) -> DutyActionLayoutMode {
@@ -525,6 +531,7 @@ impl LiveCopilotPipeline {
         self.recipe_initialized = false;
         self.locked_recipe_lookup = None;
         self.session_observed_max_cp = None;
+        reset_observed_cp_debounce();
         self.last_used_pinned_spec = false;
         self.reset_solver_search_cache();
         self.cached_solve = None;
@@ -646,6 +653,7 @@ impl LiveCopilotPipeline {
             self.recipe_initialized = false;
             self.locked_recipe_lookup = None;
             self.session_observed_max_cp = None;
+            reset_observed_cp_debounce();
             self.last_used_pinned_spec = false;
             self.reset_solver_search_cache();
             let _ = self
@@ -701,6 +709,7 @@ impl LiveCopilotPipeline {
                 self.recipe_initialized = false;
                 self.locked_recipe_lookup = None;
                 self.session_observed_max_cp = None;
+                reset_observed_cp_debounce();
                 self.last_used_pinned_spec = false;
                 self.reset_solver_search_cache();
                 self.cached_solve = None;
@@ -866,6 +875,7 @@ impl LiveCopilotPipeline {
                 prev_profile_cp.is_some_and(|prev_cp| prev_cp != cur_profile_key.cp);
             if manual_cp_edited {
                 self.session_observed_max_cp = None;
+                reset_observed_cp_debounce();
             }
 
             let mut skip_recipe_rescan = false;
@@ -879,6 +889,7 @@ impl LiveCopilotPipeline {
                         forced_resolve = true;
                     }
                     self.locked_recipe_lookup = None;
+                    reset_observed_cp_debounce();
                     self.session_observed_max_cp = obs
                         .cp
                         .map(|c| c.max.max(c.current).min(u32::from(u16::MAX)) as u16)
@@ -1443,17 +1454,17 @@ impl LiveCopilotPipeline {
                 .as_ref()
                 .expect("solver initialized")
                 .solver;
-            // TODO(Item 823 integration / Worker B): switch to
-            // `solver.solve_with_cancel(&state_copy, &spec_copy, stop_flag)` once Worker B
-            // exposes cooperative cancellation on `ExpertOnlineSolver`.
+            let cancel_flag = self.stop_flag.as_deref();
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                solver.solve(&state_copy, &spec_copy)
+                solver.solve_with_cancel(&state_copy, &spec_copy, cancel_flag)
             })) {
                 Ok(out) => {
-                    self.cached_solve = Some(out);
-                    self.cached_solve_step = Some(state_copy.step);
-                    self.last_solve_cfg_sig = Some(cfg_sig);
-                    solved_this_frame = true;
+                    if !cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        self.cached_solve = Some(out);
+                        self.cached_solve_step = Some(state_copy.step);
+                        self.last_solve_cfg_sig = Some(cfg_sig);
+                        solved_this_frame = true;
+                    }
                 }
                 Err(_) => {
                     solve_err = Some("实时求解器发生内部异常，已捕获并保持监控运行".to_string());
@@ -2064,9 +2075,7 @@ fn run_worker_loop(
     let mut applied_capture_pref = init_cfg.capture_backend_preference;
     let mut capturer =
         default_window_capturer_with_preference(app_platform_host_config(), applied_capture_pref);
-    // TODO(Item 823 integration / Worker A): attach stop flag via
-    // `capturer.set_stop_flag(Arc::clone(&stop))` once Worker A exposes cooperative
-    // capture cancellation on `WindowCapturer`.
+    capturer.set_stop_flag(Some(Arc::clone(&stop)));
     let mut reader = SynthesisFrameReader::default();
     let exp_reader = ExpBarReader::default();
     let char_stats_reader = CharacterStatsReader::default();
@@ -2083,15 +2092,15 @@ fn run_worker_loop(
     let mut last_calibration = init_cfg.calibration;
     let mut character_panel_open = false;
     let mut last_character_stats: Option<CharacterStatsReading> = None;
-    // Cached foreground state to avoid duplicate `target_geometry()` IPC calls on every 220ms frame.
+    // Fallback foreground flag when a capture backend reports no geometry for the current frame.
     let mut cached_target_is_foreground = true;
-    let mut last_geometry_poll: Option<Instant> = None;
 
     let init_spec = init_cfg
         .pinned_spec
         .clone()
         .unwrap_or_else(|| damaged_waterway_component_preset(&init_cfg.profile));
     let mut pipeline = LiveCopilotPipeline::new(init_spec, init_cfg.reset_seq);
+    pipeline.set_stop_flag(Some(Arc::clone(&stop)));
     let mut gcd_detector: Option<HotbarGcdDetector> = None;
     let mut gcd_detector_key: Option<(DoHJob, (u32, u32), GeometryCalibration)> = None;
 
@@ -2113,7 +2122,6 @@ fn run_worker_loop(
                 capturer.disconnect();
                 connected_info = None;
                 last_not_found_reported = false;
-                last_geometry_poll = None;
             }
         }
 
@@ -2134,7 +2142,6 @@ fn run_worker_loop(
         reader.known_max_cp = Some(u32::from(eff_cp));
 
         // 1. Ensure connected to FF14 window.
-        let mut connected_this_iter = false;
         if connected_info.is_none() {
             match capturer.connect(&ffxiv_window_selector()) {
                 Ok(info) => {
@@ -2165,9 +2172,7 @@ fn run_worker_loop(
                         info.title.clone(),
                         info.process_path.clone(),
                     ));
-                    connected_this_iter = true;
                     cached_target_is_foreground = true;
-                    last_geometry_poll = Some(Instant::now());
                     last_not_found_reported = false;
                     let _ = send_worker_update(
                         &tx,
@@ -2247,7 +2252,6 @@ fn run_worker_loop(
             Ok(f) => {
                 if transient_capture_failures > 0 {
                     transient_capture_failures = 0;
-                    last_geometry_poll = None;
                     let _ = send_worker_update(
                         &tx,
                         &wake_ctx,
@@ -2260,10 +2264,12 @@ fn run_worker_loop(
                 f
             }
             Err(PlatformError::WindowNotFound(_)) => {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 transient_capture_failures = 0;
                 capturer.disconnect();
                 connected_info = None;
-                last_geometry_poll = None;
                 reader.reset_live_offset();
                 char_stats_debouncer.reset();
                 character_panel_open = false;
@@ -2291,13 +2297,13 @@ fn run_worker_loop(
                 continue;
             }
             Err(err) => {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let geom = capturer.target_geometry().ok().flatten();
                 let window_still_exists = geom.is_some();
                 if let Some(g) = geom {
                     cached_target_is_foreground = g.is_foreground;
-                    last_geometry_poll = Some(Instant::now());
-                } else {
-                    last_geometry_poll = None;
                 }
                 transient_capture_failures = transient_capture_failures.saturating_add(1);
                 if window_still_exists || transient_capture_failures < TRANSIENT_FAILURE_TOLERANCE {
@@ -2315,7 +2321,6 @@ fn run_worker_loop(
                 transient_capture_failures = 0;
                 capturer.disconnect();
                 connected_info = None;
-                last_geometry_poll = None;
                 reader.reset_live_offset();
                 char_stats_debouncer.reset();
                 character_panel_open = false;
@@ -2351,22 +2356,16 @@ fn run_worker_loop(
         if frame_size_changed {
             reader.reset_live_offset();
             gcd_detector_key = None;
-            last_geometry_poll = None;
         }
         last_frame_size = Some(frame_size);
 
-        // Avoid duplicate per-frame `target_geometry()` IPC calls when geometry is already known
-        // for this frame or freshly polled within `TARGET_GEOMETRY_POLL_INTERVAL`.
-        // TODO(Item 823 integration / Worker A): read cached frame geometry directly from
-        // `CapturePipeline` once Worker A populates it during `capture_frame()`.
-        let should_poll_geometry = !connected_this_iter
-            && (frame_size_changed
-                || last_geometry_poll.is_none_or(|t| t.elapsed() >= TARGET_GEOMETRY_POLL_INTERVAL));
-        if should_poll_geometry {
-            if let Ok(Some(g)) = capturer.target_geometry() {
-                cached_target_is_foreground = g.is_foreground;
-            }
-            last_geometry_poll = Some(Instant::now());
+        // Reuse target window geometry cached during `capture_frame()` to avoid duplicate
+        // per-frame Hyprland IPC + `/proc` queries, falling back only if uncached.
+        if let Some(g) = capturer
+            .last_target_geometry()
+            .or_else(|| capturer.target_geometry().ok().flatten())
+        {
+            cached_target_is_foreground = g.is_foreground;
         }
         let target_is_foreground = cached_target_is_foreground;
 
@@ -2576,6 +2575,10 @@ fn run_worker_loop(
                     && let Some(det) = gcd_detector.as_mut()
                 {
                     det.reset_baselines();
+                }
+
+                if stop.load(Ordering::Relaxed) {
+                    break;
                 }
 
                 // Publish directly to local read-only WS/HTTP API when active.

@@ -7810,6 +7810,32 @@ mod tests {
         let server = Arc::new(local_api::LocalApiServer::start(0).expect("start local api"));
         state.local_api_server = Some(Arc::clone(&server));
 
+        // Simulate active crafting state on LocalApiServer as well so we verify clear_to_idle().
+        let active_profile = state.effective_profile();
+        let active_spec = damaged_waterway_component_preset(&active_profile);
+        let active_state = craft_sim::ExpertState::initial(&active_spec);
+        let active_bindings = local_api_bridge::build_bindings_snapshot_with_scale(
+            state.config.selected_job,
+            state.dat_snapshot.as_ref(),
+            (1920, 1080),
+            state.config.roi_calibration,
+            state.live.buffer_to_game_scale,
+        );
+        let (active_snap, _) = local_api_bridge::build_state_snapshot(
+            true,
+            true,
+            state.config.selected_job,
+            &active_profile,
+            &active_spec,
+            &active_state,
+            None,
+            false,
+            true,
+            None,
+            &active_bindings,
+        );
+        server.publish_state(active_snap, None);
+
         // Simulate active crafting state with transient warnings/banners/metrics populated.
         state.live.monitoring = true;
         state.live.window_connected = true;
@@ -7828,10 +7854,12 @@ mod tests {
             ..Default::default()
         });
         state.overlay_backend.set_enabled(true);
+        state.overlay_backend.set_paused(false);
         assert!(state.overlay_backend.is_enabled());
+        assert!(!state.overlay_backend.is_paused());
         assert!(state.effective_overlay_active());
 
-        // Stop monitoring: overlay host MUST disable immediately WITHOUT mutating config.overlay_enabled!
+        // Stop monitoring: overlay host MUST pause immediately WITHOUT disabling or mutating config.overlay_enabled!
         state.stop_monitoring();
 
         assert!(!state.live.monitoring);
@@ -7848,8 +7876,12 @@ mod tests {
             "effective_overlay_active must be false while monitoring is paused"
         );
         assert!(
-            !state.overlay_backend.is_enabled(),
-            "overlay_backend must be disabled immediately on stop_monitoring"
+            state.overlay_backend.is_enabled(),
+            "overlay_backend enabled preference must remain intact on stop_monitoring"
+        );
+        assert!(
+            state.overlay_backend.is_paused(),
+            "overlay_backend must be paused immediately on stop_monitoring"
         );
 
         // All stale live fields & debouncers MUST be cleared.
@@ -7888,15 +7920,19 @@ mod tests {
         assert_eq!(state_json["monitoring"], serde_json::json!(false));
         assert_eq!(state_json["window_open"], serde_json::json!(false));
         assert_eq!(state_json["craft_status"], serde_json::json!("idle"));
+        assert!(state_json["recipe"].is_null());
+        assert!(state_json["craft_state"].is_null());
         assert!(state_json["recommendation"].is_null());
 
-        // Resuming monitoring restores overlay_backend enabled state from config.overlay_enabled.
+        // Resuming monitoring unpauses overlay_backend while keeping enabled preference intact.
         state.start_monitoring();
         assert!(state.live.monitoring);
         assert!(state.effective_overlay_active());
         assert!(state.overlay_backend.is_enabled());
+        assert!(!state.overlay_backend.is_paused());
         state.stop_monitoring();
-        assert!(!state.overlay_backend.is_enabled());
+        assert!(state.overlay_backend.is_enabled());
+        assert!(state.overlay_backend.is_paused());
     }
 
     #[test]
@@ -8128,6 +8164,58 @@ mod tests {
         assert_eq!(
             p3.spec.max_cp, 600,
             "explicit manual CP edit must override locked session max_cp"
+        );
+
+        // Frame 4: After disconnect(), food CP from a prior craft must not leak via ObservedCpDebouncer
+        // into a fresh craft of the same recipe with obs.cp == None, and a pre-set stop_flag must
+        // cooperatively cancel solver search without caching partial output.
+        let _ = pipeline.disconnect(1_660);
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        pipeline.set_stop_flag(Some(Arc::clone(&cancel_flag)));
+        let obs_after_disconnect = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(
+                u32::from(init_spec.max_durability),
+                u32::from(init_spec.max_durability),
+            )),
+            progress: Some(ValuePair::new(0, init_spec.max_progress)),
+            quality: Some(ValuePair::new(0, init_spec.max_quality)),
+            cp: None,
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.98,
+        };
+        let p4 = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs_after_disconnect,
+                None,
+                None,
+                5.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                1_880,
+                None,
+            )
+            .expect("frame 4");
+        assert_eq!(
+            p4.spec.max_cp, 600,
+            "ObservedCpDebouncer must be reset on disconnect before starting a new craft"
+        );
+        assert!(
+            p4.solve_output.is_none(),
+            "cancelled solve_with_cancel must not cache partial solve output"
         );
     }
 }

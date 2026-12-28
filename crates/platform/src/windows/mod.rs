@@ -210,6 +210,18 @@ impl OverlayBackend for WindowsOverlayBackend {
         self.coordinator.set_target_foreground(is_foreground);
     }
 
+    fn set_target_foreground_hint(&self, is_foreground: Option<bool>) {
+        self.coordinator.set_target_foreground_hint(is_foreground);
+    }
+
+    fn clear_target_foreground_hint(&self) {
+        self.coordinator.clear_target_foreground_hint();
+    }
+
+    fn request_surface_recreate(&self) {
+        self.coordinator.request_surface_recreate();
+    }
+
     fn status(&self) -> OverlayHostStatus {
         self.coordinator.status()
     }

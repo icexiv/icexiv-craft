@@ -9,18 +9,20 @@ use ::overlay::RenderedFrame;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
-    HDC, ReleaseDC, SelectObject,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC,
+    SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOPMOST, MSG, PM_REMOVE,
     PeekMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_SHOWWINDOW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 use windows::core::PCWSTR;
 
+use crate::pipeline::{Win32OverlayZOrderState, Win32VisibilityAction};
 use crate::primitives::{OverlaySurface, OverlaySurfaceStatus};
 use crate::{PlatformError, TargetWindowGeometry};
 
@@ -33,10 +35,13 @@ unsafe extern "system" fn overlay_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// Reusable DIBSection + memory DC backing store (rebuilt only when canvas dimensions change).
+/// Reusable DIBSection + compatible memory DC backing store (rebuilt only when canvas dimensions change).
+///
+/// Never caches a long-lived `GetDC(None)` screen DC: `CreateCompatibleDC(None)` creates a screen-compatible
+/// memory DC directly and `UpdateLayeredWindow` receives `hdcDst = None` per MSDN so display mode and
+/// fullscreen transitions cannot leave a stale desktop DC.
 #[derive(Default)]
 struct LayeredDibBacking {
-    hdc_screen: isize,
     hdc_mem: isize,
     hbm: isize,
     bits_ptr: usize,
@@ -61,10 +66,6 @@ impl LayeredDibBacking {
                 let _ = DeleteDC(HDC(self.hdc_mem as *mut core::ffi::c_void));
                 self.hdc_mem = 0;
             }
-            if self.hdc_screen != 0 {
-                let _ = ReleaseDC(None, HDC(self.hdc_screen as *mut core::ffi::c_void));
-                self.hdc_screen = 0;
-            }
         }
         self.bits_ptr = 0;
         self.width = 0;
@@ -75,16 +76,14 @@ impl LayeredDibBacking {
         &mut self,
         width: u32,
         height: u32,
-    ) -> Result<(HDC, HDC, HBITMAP, *mut u8), PlatformError> {
-        if self.hdc_screen != 0
-            && self.hdc_mem != 0
+    ) -> Result<(HDC, HBITMAP, *mut u8), PlatformError> {
+        if self.hdc_mem != 0
             && self.hbm != 0
             && self.bits_ptr != 0
             && self.width == width
             && self.height == height
         {
             return Ok((
-                HDC(self.hdc_screen as *mut core::ffi::c_void),
                 HDC(self.hdc_mem as *mut core::ffi::c_void),
                 HBITMAP(self.hbm as *mut core::ffi::c_void),
                 self.bits_ptr as *mut u8,
@@ -93,15 +92,8 @@ impl LayeredDibBacking {
 
         self.release();
         unsafe {
-            let hdc_screen = GetDC(None);
-            if hdc_screen.is_invalid() {
-                return Err(PlatformError::OverlayUnavailable(
-                    "GetDC(None) 失败".to_string(),
-                ));
-            }
-            let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+            let hdc_mem = CreateCompatibleDC(None);
             if hdc_mem.is_invalid() {
-                let _ = ReleaseDC(None, hdc_screen);
                 return Err(PlatformError::OverlayUnavailable(
                     "CreateCompatibleDC 失败".to_string(),
                 ));
@@ -126,27 +118,24 @@ impl LayeredDibBacking {
                     Ok(bm) => {
                         let _ = DeleteObject(bm.into());
                         let _ = DeleteDC(hdc_mem);
-                        let _ = ReleaseDC(None, hdc_screen);
                         return Err(PlatformError::OverlayUnavailable(
                             "CreateDIBSection 返回空像素指针".to_string(),
                         ));
                     }
                     Err(e) => {
                         let _ = DeleteDC(hdc_mem);
-                        let _ = ReleaseDC(None, hdc_screen);
                         return Err(PlatformError::OverlayUnavailable(format!(
                             "CreateDIBSection 失败: {e}"
                         )));
                     }
                 };
 
-            self.hdc_screen = hdc_screen.0 as isize;
             self.hdc_mem = hdc_mem.0 as isize;
             self.hbm = hbm.0 as isize;
             self.bits_ptr = raw_bits as usize;
             self.width = width;
             self.height = height;
-            Ok((hdc_screen, hdc_mem, hbm, raw_bits.cast::<u8>()))
+            Ok((hdc_mem, hbm, raw_bits.cast::<u8>()))
         }
     }
 }
@@ -155,8 +144,7 @@ impl LayeredDibBacking {
 pub struct WindowsOverlaySurface {
     hwnd_raw: isize,
     backing: LayeredDibBacking,
-    rect: Option<TargetWindowGeometry>,
-    visible: bool,
+    zorder: Win32OverlayZOrderState,
     last_error: Option<String>,
 }
 
@@ -215,8 +203,7 @@ impl WindowsOverlaySurface {
             Ok(Self {
                 hwnd_raw: hwnd.0 as isize,
                 backing: LayeredDibBacking::default(),
-                rect: None,
-                visible: false,
+                zorder: Win32OverlayZOrderState::new(),
                 last_error: None,
             })
         }
@@ -224,6 +211,58 @@ impl WindowsOverlaySurface {
 
     fn hwnd(&self) -> Option<HWND> {
         (self.hwnd_raw != 0).then_some(HWND(self.hwnd_raw as *mut core::ffi::c_void))
+    }
+
+    fn apply_zorder_action(
+        &mut self,
+        hwnd: HWND,
+        action: Win32VisibilityAction,
+        from_post_present: bool,
+    ) {
+        match action {
+            Win32VisibilityAction::None => {}
+            Win32VisibilityAction::Hide => unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            },
+            Win32VisibilityAction::ShowNoRect => unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            },
+            Win32VisibilityAction::PromoteTopmost {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let res = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        x,
+                        y,
+                        width,
+                        height,
+                        SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                    )
+                };
+                match res {
+                    Ok(()) => {
+                        self.zorder.record_promote_result(true, from_post_present);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            x,
+                            y,
+                            width,
+                            height,
+                            from_post_present,
+                            "win32 overlay SetWindowPos(HWND_TOPMOST) failed"
+                        );
+                        self.zorder.record_promote_result(false, from_post_present);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -242,34 +281,18 @@ impl OverlaySurface for WindowsOverlaySurface {
                 "浮层窗口已销毁".to_string(),
             ));
         };
-        if self.rect != Some(rect) && rect.width > 0 && rect.height > 0 {
-            unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    rect.x,
-                    rect.y,
-                    rect.width as i32,
-                    rect.height as i32,
-                    SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                );
-            }
-            self.rect = Some(rect);
-        }
+        let action = self.zorder.on_set_rect(rect);
+        self.apply_zorder_action(hwnd, action, false);
         Ok(())
     }
 
     fn set_visible(&mut self, visible: bool) -> Result<(), PlatformError> {
         let Some(hwnd) = self.hwnd() else {
-            self.visible = false;
+            let _ = self.zorder.on_set_visible(false);
             return Ok(());
         };
-        if self.visible != visible {
-            unsafe {
-                let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
-            }
-            self.visible = visible;
-        }
+        let action = self.zorder.on_set_visible(visible);
+        self.apply_zorder_action(hwnd, action, false);
         Ok(())
     }
 
@@ -286,9 +309,10 @@ impl OverlaySurface for WindowsOverlaySurface {
             return Ok(());
         }
 
-        let (hdc_screen, hdc_mem, hbm, bits_ptr) = self.backing.ensure_size(w, h)?;
+        let (hdc_mem, hbm, bits_ptr) = self.backing.ensure_size(w, h)?;
         let dst_origin = self
-            .rect
+            .zorder
+            .rect()
             .map(|r| POINT { x: r.x, y: r.y })
             .unwrap_or_default();
 
@@ -311,7 +335,7 @@ impl OverlaySurface for WindowsOverlaySurface {
             };
             let res = UpdateLayeredWindow(
                 hwnd,
-                Some(hdc_screen),
+                None,
                 Some(&dst_origin),
                 Some(&size),
                 Some(hdc_mem),
@@ -323,10 +347,20 @@ impl OverlaySurface for WindowsOverlaySurface {
             SelectObject(hdc_mem, old);
             if let Err(e) = res {
                 let msg = format!("UpdateLayeredWindow 失败: {e}");
+                tracing::warn!(
+                    error = %e,
+                    width = w,
+                    height = h,
+                    x = dst_origin.x,
+                    y = dst_origin.y,
+                    "win32 overlay UpdateLayeredWindow failed"
+                );
                 self.last_error = Some(msg.clone());
                 return Err(PlatformError::OverlayUnavailable(msg));
             }
         }
+        let post_action = self.zorder.on_post_present(w, h);
+        self.apply_zorder_action(hwnd, post_action, true);
         self.last_error = None;
         Ok(())
     }
@@ -354,17 +388,19 @@ impl OverlaySurface for WindowsOverlaySurface {
             }
             self.hwnd_raw = 0;
         }
-        self.visible = false;
-        self.rect = None;
+        self.zorder.reset();
     }
 
     fn status(&self) -> OverlaySurfaceStatus {
         OverlaySurfaceStatus {
             connected: self.hwnd_raw != 0,
-            surface_active: self.hwnd_raw != 0 && self.visible,
-            visible: self.visible,
+            surface_active: self.hwnd_raw != 0 && self.zorder.is_visible(),
+            visible: self.zorder.is_visible(),
             bound_output: None,
-            canvas_size: self.rect.map(|r| (r.width.max(1), r.height.max(1))),
+            canvas_size: self
+                .zorder
+                .rect()
+                .map(|r| (r.width.max(1), r.height.max(1))),
             last_error: self.last_error.clone(),
         }
     }

@@ -16,9 +16,36 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PWSTR};
 
+use crate::pipeline::is_windows_target_overlay_foreground;
 use crate::primitives::{WindowInspector, WindowSnapshot};
 use crate::windows::ensure_per_monitor_v2_dpi_awareness;
 use crate::{PlatformError, TargetWindowGeometry, WindowInfo};
+
+fn is_overlay_foreground_for_target(
+    target_hwnd: HWND,
+    fg_hwnd: HWND,
+    target_minimized: bool,
+) -> bool {
+    let target_raw = target_hwnd.0 as usize;
+    let fg_raw = fg_hwnd.0 as usize;
+    if target_minimized || target_raw == 0 || fg_raw == 0 {
+        return false;
+    }
+    if fg_raw == target_raw {
+        return true;
+    }
+    let mut fg_pid: u32 = 0;
+    unsafe {
+        let _ = GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
+    }
+    is_windows_target_overlay_foreground(
+        target_raw,
+        fg_raw,
+        fg_pid,
+        std::process::id(),
+        target_minimized,
+    )
+}
 
 pub(crate) fn hwnd_to_string(hwnd: HWND) -> String {
     format!("0x{:x}", hwnd.0 as usize)
@@ -136,7 +163,8 @@ pub(crate) fn query_client_rect_screen(hwnd: HWND) -> Option<TargetWindowGeometr
             )
         };
         let dpi_scale = query_dpi_scale(hwnd);
-        let is_foreground = GetForegroundWindow() == hwnd;
+        let fg_hwnd = GetForegroundWindow();
+        let is_foreground = is_overlay_foreground_for_target(hwnd, fg_hwnd, minimized);
 
         Some(TargetWindowGeometry {
             x: origin.x,
@@ -279,7 +307,7 @@ impl WindowInspector for WindowsInspector {
             let client_rect = query_client_rect_screen(hwnd)
                 .ok_or_else(|| PlatformError::WindowNotFound(native_id.to_string()))?;
             let is_minimized = IsIconic(hwnd).as_bool();
-            let is_foreground = fg_hwnd == hwnd;
+            let is_foreground = is_overlay_foreground_for_target(hwnd, fg_hwnd, is_minimized);
             let mut client_rect = client_rect;
             client_rect.is_foreground = is_foreground;
             let dpi_scale = client_rect.dpi_scale;

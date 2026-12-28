@@ -30,7 +30,8 @@ pub mod windows;
 
 pub use pipeline::{
     CapturePipeline, FramePostProcessor, OverlayCoordinator, OverlayCoordinatorCore,
-    OverlayCoordinatorInput, OverlayEventWatcher, compute_client_crop, is_browser_window,
+    OverlayCoordinatorInput, OverlayEventWatcher, Win32OverlayZOrderState, Win32VisibilityAction,
+    compute_client_crop, is_browser_window, is_windows_target_overlay_foreground,
     matches_window_selector, resolve_windows_client_crop, score_window_candidate,
     select_best_window, snapshot_matches_selector,
 };
@@ -400,7 +401,17 @@ pub trait OverlayBackend: Send + Sync {
     fn set_frame_size_hint(&self, frame_size: Option<(u32, u32)>);
     fn set_font_bytes(&self, bytes: Option<Arc<[u8]>>);
     /// Optionally push foreground state observed from [`TargetWindowGeometry::is_foreground`].
-    fn set_target_foreground(&self, _is_foreground: bool) {}
+    fn set_target_foreground(&self, is_foreground: bool) {
+        self.set_target_foreground_hint(Some(is_foreground));
+    }
+    /// Set or clear (`None`) an external foreground hint for the target window.
+    fn set_target_foreground_hint(&self, _is_foreground: Option<bool>) {}
+    /// Clear any latched external foreground hint so live inspector state drives visibility.
+    fn clear_target_foreground_hint(&self) {
+        self.set_target_foreground_hint(None);
+    }
+    /// Request an asynchronous teardown and fresh recreation of the native overlay surface.
+    fn request_surface_recreate(&self) {}
     fn status(&self) -> OverlayHostStatus;
     fn shutdown(&self);
 }
@@ -418,7 +429,8 @@ struct NoopOverlayState {
     opacity: f32,
     layer_mask: LayerMask,
     frame_size_hint: Option<(u32, u32)>,
-    target_foreground: bool,
+    target_foreground_hint: Option<bool>,
+    recreate_generation: u64,
     viewport: Option<OverlayViewport>,
 }
 
@@ -438,7 +450,8 @@ impl NoopOverlayBackend {
                 opacity: 0.88,
                 layer_mask: LayerMask::all(),
                 frame_size_hint: None,
-                target_foreground: true,
+                target_foreground_hint: None,
+                recreate_generation: 0,
                 viewport: None,
             }),
         }
@@ -499,8 +512,18 @@ impl OverlayBackend for NoopOverlayBackend {
     fn set_font_bytes(&self, _bytes: Option<Arc<[u8]>>) {}
 
     fn set_target_foreground(&self, is_foreground: bool) {
+        self.set_target_foreground_hint(Some(is_foreground));
+    }
+
+    fn set_target_foreground_hint(&self, is_foreground: Option<bool>) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.target_foreground = is_foreground;
+            guard.target_foreground_hint = is_foreground;
+        }
+    }
+
+    fn request_surface_recreate(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.recreate_generation = guard.recreate_generation.wrapping_add(1);
         }
     }
 

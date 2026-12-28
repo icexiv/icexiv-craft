@@ -288,6 +288,18 @@ impl OverlayHost {
         self.coordinator.set_target_foreground(is_foreground);
     }
 
+    pub fn set_target_foreground_hint(&self, is_foreground: Option<bool>) {
+        self.coordinator.set_target_foreground_hint(is_foreground);
+    }
+
+    pub fn clear_target_foreground_hint(&self) {
+        self.coordinator.clear_target_foreground_hint();
+    }
+
+    pub fn request_surface_recreate(&self) {
+        self.coordinator.request_surface_recreate();
+    }
+
     pub fn status(&self) -> OverlayHostStatus {
         self.coordinator.status()
     }

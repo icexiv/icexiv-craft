@@ -1281,6 +1281,7 @@ impl OverlayCoordinatorCore {
 
     pub fn reset_render_cache(&mut self) {
         self.last_rendered_key = None;
+        self.last_discovery_attempt = None;
         self.surface_visible = false;
         self.renderer.reset_cache();
         self.frame_buf = RenderedFrame {
@@ -1703,6 +1704,7 @@ struct SharedCoordinatorInput {
     target_selector: WindowSelector,
     scene: Arc<OverlayScene>,
     scene_generation: u64,
+    recreate_generation: u64,
     opacity: f32,
     layer_mask: LayerMask,
     frame_size_hint: Option<(u32, u32)>,
@@ -1719,6 +1721,7 @@ impl SharedCoordinatorInput {
             target_selector,
             scene: Arc::new(OverlayScene::new()),
             scene_generation: 0,
+            recreate_generation: 0,
             opacity: 0.88,
             layer_mask: LayerMask::all(),
             frame_size_hint: None,
@@ -1836,6 +1839,44 @@ impl OverlayCoordinator {
     /// Whether overlay presentation is currently paused.
     pub fn is_paused(&self) -> bool {
         self.shared.lock().map(|g| g.input.paused).unwrap_or(false)
+    }
+
+    /// Set or clear (`None`) the external target-window foreground hint.
+    ///
+    /// Passing `None` resets any latched hint so the platform inspector's live foreground state
+    /// drives overlay visibility immediately.
+    pub fn set_target_foreground_hint(&self, is_foreground: Option<bool>) {
+        if let Ok(mut g) = self.shared.lock()
+            && g.input.target_foreground_hint != is_foreground
+        {
+            g.input.target_foreground_hint = is_foreground;
+            g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+            self.wake.notify_all();
+        }
+    }
+
+    /// Clear any latched external target-window foreground hint (`None`).
+    pub fn clear_target_foreground_hint(&self) {
+        self.set_target_foreground_hint(None);
+    }
+
+    /// Request an asynchronous teardown and fresh recreation of the native overlay surface.
+    ///
+    /// Bumps a monotonic recreation generation counter so rapid retries never race with the
+    /// background coordinator thread and bypass reconnect backoff immediately.
+    pub fn request_surface_recreate(&self) {
+        let should_start = if let Ok(mut g) = self.shared.lock() {
+            g.input.recreate_generation = g.input.recreate_generation.wrapping_add(1);
+            g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
+            g.status.last_error = None;
+            self.wake.notify_all();
+            g.input.is_active() && !g.shutdown
+        } else {
+            false
+        };
+        if should_start {
+            self.ensure_worker_started();
+        }
     }
 
     fn ensure_worker_started(&self) {
@@ -1988,13 +2029,19 @@ impl OverlayBackend for OverlayCoordinator {
     }
 
     fn set_target_foreground(&self, is_foreground: bool) {
-        if let Ok(mut g) = self.shared.lock()
-            && g.input.target_foreground_hint != Some(is_foreground)
-        {
-            g.input.target_foreground_hint = Some(is_foreground);
-            g.input.scene_generation = g.input.scene_generation.wrapping_add(1);
-            self.wake.notify_all();
-        }
+        self.set_target_foreground_hint(Some(is_foreground));
+    }
+
+    fn set_target_foreground_hint(&self, is_foreground: Option<bool>) {
+        OverlayCoordinator::set_target_foreground_hint(self, is_foreground);
+    }
+
+    fn clear_target_foreground_hint(&self) {
+        OverlayCoordinator::clear_target_foreground_hint(self);
+    }
+
+    fn request_surface_recreate(&self) {
+        OverlayCoordinator::request_surface_recreate(self);
     }
 
     fn status(&self) -> OverlayHostStatus {
@@ -2028,11 +2075,16 @@ fn wait_for_tick_or_change(
     wake: &Condvar,
     timeout: Duration,
     last_scene_gen: u64,
+    last_recreate_gen: u64,
 ) {
     let Ok(g) = shared.lock() else {
         return;
     };
-    if g.shutdown || !g.input.is_active() || g.input.scene_generation != last_scene_gen {
+    if g.shutdown
+        || !g.input.is_active()
+        || g.input.scene_generation != last_scene_gen
+        || g.input.recreate_generation != last_recreate_gen
+    {
         return;
     }
     let _ = wake.wait_timeout(g, timeout);
@@ -2057,6 +2109,10 @@ fn run_coordinator_loop(
     let mut last_connect_attempt = Instant::now() - RECONNECT_BACKOFF;
     let mut last_geo_poll = Instant::now() - EVENT_FALLBACK_POLL;
     let mut last_scene_gen = u64::MAX;
+    let mut last_recreate_gen = shared
+        .lock()
+        .map(|g| g.input.recreate_generation)
+        .unwrap_or(0);
 
     loop {
         let (config, input, shutdown) = {
@@ -2094,6 +2150,7 @@ fn run_coordinator_loop(
                 last_connect_attempt = Instant::now() - RECONNECT_BACKOFF;
                 last_geo_poll = Instant::now() - EVENT_FALLBACK_POLL;
                 last_scene_gen = u64::MAX;
+                last_recreate_gen = g.input.recreate_generation;
                 (g.config.clone(), g.input.clone(), g.shutdown)
             } else {
                 (g.config.clone(), g.input.clone(), g.shutdown)
@@ -2106,9 +2163,21 @@ fn run_coordinator_loop(
             continue;
         }
 
+        if input.recreate_generation != last_recreate_gen {
+            last_recreate_gen = input.recreate_generation;
+            if let Some(mut s) = surface.take() {
+                s.shutdown();
+            }
+            watcher = None;
+            core.reset_render_cache();
+            last_connect_attempt = Instant::now() - RECONNECT_BACKOFF;
+            last_geo_poll = Instant::now() - EVENT_FALLBACK_POLL;
+            last_scene_gen = u64::MAX;
+        }
+
         if surface.is_none() {
             if last_connect_attempt.elapsed() < RECONNECT_BACKOFF {
-                wait_for_tick_or_change(&shared, &wake, tick, last_scene_gen);
+                wait_for_tick_or_change(&shared, &wake, tick, last_scene_gen, last_recreate_gen);
                 continue;
             }
             last_connect_attempt = Instant::now();
@@ -2127,14 +2196,20 @@ fn run_coordinator_loop(
                         g.status.surface_active = false;
                         g.status.last_error = Some(err.to_string());
                     }
-                    wait_for_tick_or_change(&shared, &wake, tick, last_scene_gen);
+                    wait_for_tick_or_change(
+                        &shared,
+                        &wake,
+                        tick,
+                        last_scene_gen,
+                        last_recreate_gen,
+                    );
                     continue;
                 }
             }
         }
 
         let Some(surf) = surface.as_deref_mut() else {
-            wait_for_tick_or_change(&shared, &wake, tick, last_scene_gen);
+            wait_for_tick_or_change(&shared, &wake, tick, last_scene_gen, last_recreate_gen);
             continue;
         };
 
@@ -2170,7 +2245,7 @@ fn run_coordinator_loop(
                 }
                 continue;
             }
-            wait_for_tick_or_change(&shared, &wake, tick, last_scene_gen);
+            wait_for_tick_or_change(&shared, &wake, tick, last_scene_gen, last_recreate_gen);
             continue;
         }
 
@@ -2205,10 +2280,191 @@ fn run_coordinator_loop(
             core.reset_render_cache();
         }
 
-        wait_for_tick_or_change(&shared, &wake, tick, last_scene_gen);
+        wait_for_tick_or_change(&shared, &wake, tick, last_scene_gen, last_recreate_gen);
     }
 
     if let Some(mut s) = surface.take() {
         s.shutdown();
     }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 5. Cross-platform testable Win32 overlay Z-order & foreground helpers
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// Desired Win32 visibility/Z-order operation computed by [`Win32OverlayZOrderState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Win32VisibilityAction {
+    /// No Win32 Z-order or visibility call needed.
+    None,
+    /// Hide the layered window (`ShowWindow(hwnd, SW_HIDE)`).
+    Hide,
+    /// Show the window before geometry is known (`ShowWindow(hwnd, SW_SHOWNOACTIVATE)`).
+    ShowNoRect,
+    /// Re-assert `HWND_TOPMOST` position, size, and visibility in one atomic call
+    /// (`SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW)`).
+    PromoteTopmost {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+}
+
+/// Pure Z-order and visibility state machine shared by `WindowsOverlaySurface` and cross-platform tests.
+///
+/// Guarantees:
+/// - `on_set_visible(false)` invalidates `topmost_asserted` and `needs_post_present_topmost`
+///   while preserving `rect` so `UpdateLayeredWindow` never loses its screen origin.
+/// - Every `hidden -> visible` transition re-asserts `HWND_TOPMOST | SWP_SHOWWINDOW` even when
+///   `rect` is identical to the previous visible geometry.
+/// - The first `present()` after any `hidden -> visible` transition re-promotes `HWND_TOPMOST`
+///   once after `UpdateLayeredWindow` commits pixels so borderless-fullscreen DX11 windows do not
+///   bury the newly revealed layered surface.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Win32OverlayZOrderState {
+    rect: Option<TargetWindowGeometry>,
+    visible: bool,
+    topmost_asserted: bool,
+    needs_post_present_topmost: bool,
+}
+
+impl Win32OverlayZOrderState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn rect(&self) -> Option<TargetWindowGeometry> {
+        self.rect
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    pub fn is_topmost_asserted(&self) -> bool {
+        self.topmost_asserted
+    }
+
+    pub fn on_set_rect(&mut self, rect: TargetWindowGeometry) -> Win32VisibilityAction {
+        if rect.width == 0 || rect.height == 0 {
+            return Win32VisibilityAction::None;
+        }
+        let rect_changed = self.rect != Some(rect);
+        self.rect = Some(rect);
+        if !self.visible {
+            // Defer SetWindowPos(HWND_TOPMOST | SWP_SHOWWINDOW) until the window transitions to visible.
+            self.topmost_asserted = false;
+            return Win32VisibilityAction::None;
+        }
+        if rect_changed || !self.topmost_asserted {
+            Win32VisibilityAction::PromoteTopmost {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width as i32,
+                height: rect.height as i32,
+            }
+        } else {
+            Win32VisibilityAction::None
+        }
+    }
+
+    pub fn on_set_visible(&mut self, visible: bool) -> Win32VisibilityAction {
+        if !visible {
+            let was_visible = self.visible;
+            self.visible = false;
+            self.topmost_asserted = false;
+            self.needs_post_present_topmost = false;
+            return if was_visible {
+                Win32VisibilityAction::Hide
+            } else {
+                Win32VisibilityAction::None
+            };
+        }
+
+        let was_hidden = !self.visible;
+        self.visible = true;
+        if was_hidden {
+            self.topmost_asserted = false;
+            self.needs_post_present_topmost = true;
+        }
+        if was_hidden || !self.topmost_asserted {
+            if let Some(rect) = self.rect.filter(|r| r.width > 0 && r.height > 0) {
+                Win32VisibilityAction::PromoteTopmost {
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width as i32,
+                    height: rect.height as i32,
+                }
+            } else if was_hidden {
+                Win32VisibilityAction::ShowNoRect
+            } else {
+                Win32VisibilityAction::None
+            }
+        } else {
+            Win32VisibilityAction::None
+        }
+    }
+
+    pub fn on_post_present(
+        &mut self,
+        frame_width: u32,
+        frame_height: u32,
+    ) -> Win32VisibilityAction {
+        if !self.visible {
+            return Win32VisibilityAction::None;
+        }
+        if self.needs_post_present_topmost || !self.topmost_asserted {
+            let (x, y) = self.rect.map(|r| (r.x, r.y)).unwrap_or((0, 0));
+            let width = self
+                .rect
+                .map(|r| r.width)
+                .filter(|&w| w > 0)
+                .unwrap_or(frame_width) as i32;
+            let height = self
+                .rect
+                .map(|r| r.height)
+                .filter(|&h| h > 0)
+                .unwrap_or(frame_height) as i32;
+            if width > 0 && height > 0 {
+                return Win32VisibilityAction::PromoteTopmost {
+                    x,
+                    y,
+                    width,
+                    height,
+                };
+            }
+        }
+        Win32VisibilityAction::None
+    }
+
+    pub fn record_promote_result(&mut self, succeeded: bool, from_post_present: bool) {
+        self.topmost_asserted = succeeded;
+        if from_post_present && succeeded {
+            self.needs_post_present_topmost = false;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.rect = None;
+        self.visible = false;
+        self.topmost_asserted = false;
+        self.needs_post_present_topmost = false;
+    }
+}
+
+/// Windows overlay foreground rule: treat the target window as overlay-visible when it is not
+/// minimized and the active foreground window is either the target window itself or any window
+/// owned by the current helper process (so side-by-side settings changes immediately preview on top).
+pub fn is_windows_target_overlay_foreground(
+    target_hwnd_raw: usize,
+    fg_hwnd_raw: usize,
+    fg_pid: u32,
+    current_pid: u32,
+    target_minimized: bool,
+) -> bool {
+    if target_minimized || target_hwnd_raw == 0 || fg_hwnd_raw == 0 {
+        return false;
+    }
+    fg_hwnd_raw == target_hwnd_raw || (fg_pid != 0 && fg_pid == current_pid)
 }

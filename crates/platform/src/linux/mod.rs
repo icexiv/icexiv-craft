@@ -103,6 +103,18 @@ impl OverlayBackend for LinuxOverlayBackend {
         self.inner.set_target_foreground(is_foreground);
     }
 
+    fn set_target_foreground_hint(&self, is_foreground: Option<bool>) {
+        self.inner.set_target_foreground_hint(is_foreground);
+    }
+
+    fn clear_target_foreground_hint(&self) {
+        self.inner.clear_target_foreground_hint();
+    }
+
+    fn request_surface_recreate(&self) {
+        self.inner.request_surface_recreate();
+    }
+
     fn status(&self) -> OverlayHostStatus {
         self.inner.status()
     }

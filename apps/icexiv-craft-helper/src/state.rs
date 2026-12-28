@@ -1562,7 +1562,8 @@ impl AppState {
         self.live.window_status_text = "正在连接 FF14 游戏窗口…".to_string();
         let cfg = self.build_worker_config();
         self.runtime.start_worker(cfg);
-        // Resume overlay host while keeping `overlay_backend.set_enabled(config.overlay_enabled)` intact.
+        // Clear any stale foreground latch and resume overlay host while keeping `config.overlay_enabled` intact.
+        self.overlay_backend.clear_target_foreground_hint();
         self.overlay_backend
             .set_enabled(self.config.overlay_enabled);
         self.overlay_backend.set_paused(false);
@@ -1610,7 +1611,9 @@ impl AppState {
         self.live.window_status_text = "监控已暂停，点击「开始监控」恢复实机识别".to_string();
 
         // Pause overlay host immediately WITHOUT mutating `self.config.overlay_enabled`
-        // or disabling the user overlay preference on `overlay_backend`.
+        // or disabling the user overlay preference on `overlay_backend`, and clear any stale
+        // foreground latch so resuming always respects live inspector state.
+        self.overlay_backend.clear_target_foreground_hint();
         self.overlay_backend.set_paused(true);
 
         if let Some(ref server) = self.local_api_server {
@@ -2247,6 +2250,12 @@ impl AppState {
         if self.effective_overlay_active() {
             self.overlay_backend
                 .set_frame_size_hint(Some(payload.frame_size));
+            #[cfg(target_os = "windows")]
+            {
+                let _ = payload.target_is_foreground;
+                self.overlay_backend.clear_target_foreground_hint();
+            }
+            #[cfg(not(target_os = "windows"))]
             self.overlay_backend
                 .set_target_foreground(payload.target_is_foreground);
         }
@@ -3707,6 +3716,7 @@ impl AppState {
             Message::ToggleOverlay => {
                 self.overlay_enabled = !self.overlay_enabled;
                 self.config.overlay_enabled = self.overlay_enabled;
+                self.overlay_backend.clear_target_foreground_hint();
                 self.overlay_backend
                     .set_enabled(self.config.overlay_enabled);
                 self.overlay_backend.set_paused(!self.live.monitoring);
@@ -3827,9 +3837,10 @@ impl AppState {
             Message::RetryOverlay => {
                 self.overlay_enabled = true;
                 self.config.overlay_enabled = true;
-                self.overlay_backend.set_enabled(false);
+                self.overlay_backend.clear_target_foreground_hint();
                 self.overlay_backend.set_paused(!self.live.monitoring);
                 self.overlay_backend.set_enabled(true);
+                self.overlay_backend.request_surface_recreate();
                 if self.effective_overlay_active() {
                     self.sync_live_overlay_if_enabled();
                 }

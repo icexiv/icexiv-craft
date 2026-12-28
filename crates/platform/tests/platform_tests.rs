@@ -11,9 +11,10 @@ use platform::{
     CaptureBackendPreference, CapturePipeline, CropRect, FramePostProcessor, FrameSource,
     NoopOverlayBackend, OverlayBackend, OverlayCoordinator, OverlayCoordinatorCore,
     OverlayCoordinatorInput, OverlaySurface, OverlaySurfaceStatus, PixelFormat, PlatformError,
-    PlatformHostConfig, RawFrame, TargetWindowGeometry, WindowCapturer, WindowInfo,
-    WindowInspector, WindowSelector, WindowSnapshot, available_capture_backends,
-    compute_client_crop, default_overlay_backend_with_config, is_browser_window,
+    PlatformHostConfig, RawFrame, TargetWindowGeometry, Win32OverlayZOrderState,
+    Win32VisibilityAction, WindowCapturer, WindowInfo, WindowInspector, WindowSelector,
+    WindowSnapshot, available_capture_backends, compute_client_crop,
+    default_overlay_backend_with_config, is_browser_window, is_windows_target_overlay_foreground,
     matches_window_selector, resolve_windows_client_crop, score_window_candidate,
     select_best_window, snapshot_matches_selector,
 };
@@ -2096,4 +2097,385 @@ fn overlay_coordinator_set_paused_destroys_surface_and_condvar_sleeps_without_po
         shutdown_start.elapsed() < Duration::from_millis(500),
         "shutdown should wake Condvar and join immediately"
     );
+}
+
+#[test]
+fn overlay_coordinator_clears_target_foreground_hint_and_recreates_surface_reliably() {
+    let win = mk_window(
+        "0xbb",
+        "FFXIVGAME",
+        Some("ffxiv_dx11.exe"),
+        "FINAL FANTASY XIV",
+        1920,
+        1080,
+        true,
+    );
+    let snap = WindowSnapshot {
+        native_id: "0xbb".to_string(),
+        client_rect: TargetWindowGeometry {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            visible: true,
+            dpi_scale: 1.0,
+            is_foreground: true,
+        },
+        dpi_scale: 1.0,
+        is_foreground: true,
+        is_minimized: false,
+        process_name: Some("ffxiv_dx11.exe".to_string()),
+        process_path: None,
+        class_name: "FFXIVGAME".to_string(),
+        title: "FINAL FANTASY XIV".to_string(),
+        monitor: None,
+    };
+    let inspector_state = Arc::new(Mutex::new((vec![win], vec![snap])));
+    let query_calls = Arc::new(AtomicUsize::new(0));
+    let surface_counters = Arc::new(CountingSurfaceCounters::default());
+    let fail_next_create = Arc::new(AtomicBool::new(false));
+
+    let insp_state_fac = Arc::clone(&inspector_state);
+    let query_calls_fac = Arc::clone(&query_calls);
+    let surf_counters_fac = Arc::clone(&surface_counters);
+    let fail_create_fac = Arc::clone(&fail_next_create);
+
+    let cfg = PlatformHostConfig {
+        app_name: "test-overlay".to_string(),
+        overlay_namespace: "test-overlay-recreate".to_string(),
+        screen_capture_permission_hint: None,
+        initial_target: Some(WindowSelector::Class("FFXIVGAME".to_string())),
+    };
+    let coordinator = OverlayCoordinator::new(
+        "mock-counting-surface",
+        cfg,
+        Box::new(move || {
+            Box::new(CountingInspector {
+                state: Arc::clone(&insp_state_fac),
+                query_calls: Arc::clone(&query_calls_fac),
+            })
+        }),
+        Box::new(move |_| {
+            if fail_create_fac.swap(false, Ordering::AcqRel) {
+                return Err(PlatformError::OverlayUnavailable(
+                    "simulated transient create failure".to_string(),
+                ));
+            }
+            surf_counters_fac.created.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(CountingOverlaySurface {
+                counters: Arc::clone(&surf_counters_fac),
+                visible: false,
+                last_rect: None,
+            }))
+        }),
+    )
+    .with_tick_interval(Duration::from_millis(20))
+    .with_discovery_backoff(Duration::from_millis(50));
+
+    let mut scene = OverlayScene::new();
+    scene.push(
+        LAYER_A,
+        OverlayPrimitive::Rect {
+            space: CoordSpace::WindowFramePixel,
+            x: 16.0,
+            y: 16.0,
+            width: 64.0,
+            height: 64.0,
+            fill: Some(Color::GREEN),
+            stroke: None,
+            radius: 0.0,
+        },
+    );
+    coordinator.update_scene(scene);
+    coordinator.set_enabled(true);
+
+    let wait_until = |pred: &dyn Fn() -> bool, msg: &str| {
+        let start = Instant::now();
+        while !pred() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pred(), "{msg}");
+    };
+
+    // 1. Surface activates initially.
+    wait_until(
+        &|| coordinator.status().surface_active && coordinator.status().target_visible,
+        "initial surface must become active",
+    );
+    assert_eq!(surface_counters.created.load(Ordering::Relaxed), 1);
+
+    // 2. Latching target_foreground_hint = Some(false) suppresses overlay even though inspector says foreground.
+    coordinator.set_target_foreground(false);
+    wait_until(
+        &|| !coordinator.status().surface_active && !coordinator.status().target_visible,
+        "Some(false) foreground hint must hide overlay",
+    );
+
+    // 3. Clearing the hint via clear_target_foreground_hint() immediately restores visibility from live inspector.
+    coordinator.clear_target_foreground_hint();
+    wait_until(
+        &|| coordinator.status().surface_active && coordinator.status().target_visible,
+        "clear_target_foreground_hint() must restore overlay visibility",
+    );
+
+    // 4. set_target_foreground_hint(Some(false)) -> set_target_foreground_hint(None) works identically.
+    coordinator.set_target_foreground_hint(Some(false));
+    wait_until(
+        &|| !coordinator.status().surface_active,
+        "set_target_foreground_hint(Some(false)) must hide overlay",
+    );
+    coordinator.set_target_foreground_hint(None);
+    wait_until(
+        &|| coordinator.status().surface_active && coordinator.status().target_visible,
+        "set_target_foreground_hint(None) must restore overlay visibility",
+    );
+
+    // 5. request_surface_recreate() tears down the live surface and immediately creates a new one.
+    let presents_before = surface_counters.presents.load(Ordering::Relaxed);
+    coordinator.request_surface_recreate();
+    wait_until(
+        &|| {
+            surface_counters.shutdowns.load(Ordering::Relaxed) >= 1
+                && surface_counters.created.load(Ordering::Relaxed) >= 2
+                && surface_counters.presents.load(Ordering::Relaxed) > presents_before
+                && coordinator.status().surface_active
+        },
+        "request_surface_recreate() must tear down and recreate surface cleanly",
+    );
+    assert_eq!(surface_counters.shutdowns.load(Ordering::Relaxed), 1);
+    assert_eq!(surface_counters.created.load(Ordering::Relaxed), 2);
+
+    // 6. If recreate hits a transient create failure (entering reconnect backoff), a second
+    //    request_surface_recreate() bypasses the 2s backoff and immediately recovers.
+    fail_next_create.store(true, Ordering::Release);
+    coordinator.request_surface_recreate();
+    wait_until(
+        &|| {
+            surface_counters.shutdowns.load(Ordering::Relaxed) >= 2
+                && coordinator.status().last_error.is_some()
+        },
+        "simulated create failure must be observed after teardown",
+    );
+
+    let retry_start = Instant::now();
+    coordinator.request_surface_recreate();
+    wait_until(
+        &|| {
+            surface_counters.created.load(Ordering::Relaxed) >= 3
+                && coordinator.status().surface_active
+        },
+        "RetryOverlay recreate must bypass reconnect backoff immediately",
+    );
+    assert!(
+        retry_start.elapsed() < Duration::from_millis(800),
+        "request_surface_recreate() should bypass 2s reconnect backoff (took {:?})",
+        retry_start.elapsed()
+    );
+
+    coordinator.shutdown();
+}
+
+#[test]
+fn win32_overlay_zorder_state_reasserts_topmost_on_every_hide_show_and_post_present() {
+    let rect_a = TargetWindowGeometry {
+        x: 0,
+        y: 0,
+        width: 2560,
+        height: 1440,
+        visible: true,
+        dpi_scale: 1.5,
+        is_foreground: true,
+    };
+    let rect_b = TargetWindowGeometry {
+        x: 100,
+        y: 80,
+        width: 1920,
+        height: 1080,
+        visible: true,
+        dpi_scale: 1.0,
+        is_foreground: true,
+    };
+
+    let mut state = Win32OverlayZOrderState::new();
+    assert!(!state.is_visible());
+    assert!(!state.is_topmost_asserted());
+    assert_eq!(state.rect(), None);
+
+    // 1. Initial set_rect while hidden records geometry without calling SetWindowPos prematurely.
+    assert_eq!(state.on_set_rect(rect_a), Win32VisibilityAction::None);
+    assert_eq!(state.rect(), Some(rect_a));
+    assert!(!state.is_topmost_asserted());
+
+    // 2. Hidden -> visible transition MUST promote HWND_TOPMOST | SWP_SHOWWINDOW.
+    assert_eq!(
+        state.on_set_visible(true),
+        Win32VisibilityAction::PromoteTopmost {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        }
+    );
+    assert!(state.is_visible());
+    state.record_promote_result(true, false);
+    assert!(state.is_topmost_asserted());
+
+    // 3. First present after hidden -> visible transition re-promotes once after pixels commit.
+    assert_eq!(
+        state.on_post_present(2560, 1440),
+        Win32VisibilityAction::PromoteTopmost {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        }
+    );
+    state.record_promote_result(true, true);
+
+    // 4. Steady-state subsequent frames with identical rect emit zero redundant SetWindowPos calls.
+    assert_eq!(state.on_set_rect(rect_a), Win32VisibilityAction::None);
+    assert_eq!(state.on_set_visible(true), Win32VisibilityAction::None);
+    assert_eq!(
+        state.on_post_present(2560, 1440),
+        Win32VisibilityAction::None
+    );
+
+    // 5. set_visible(false) hides and invalidates topmost state while preserving rect origin/size.
+    assert_eq!(state.on_set_visible(false), Win32VisibilityAction::Hide);
+    assert!(!state.is_visible());
+    assert!(!state.is_topmost_asserted());
+    assert_eq!(state.rect(), Some(rect_a));
+    assert_eq!(state.on_set_visible(false), Win32VisibilityAction::None);
+
+    // 6. Hide -> show with IDENTICAL rect MUST re-assert HWND_TOPMOST (never skipped by rect cache!).
+    assert_eq!(state.on_set_rect(rect_a), Win32VisibilityAction::None);
+    assert_eq!(
+        state.on_set_visible(true),
+        Win32VisibilityAction::PromoteTopmost {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        }
+    );
+    state.record_promote_result(true, false);
+    assert_eq!(
+        state.on_post_present(2560, 1440),
+        Win32VisibilityAction::PromoteTopmost {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        }
+    );
+    state.record_promote_result(true, true);
+
+    // 7. Hide -> show WITHOUT calling set_rect still re-promotes using preserved rect.
+    assert_eq!(state.on_set_visible(false), Win32VisibilityAction::Hide);
+    assert_eq!(
+        state.on_set_visible(true),
+        Win32VisibilityAction::PromoteTopmost {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        }
+    );
+    // Simulate SetWindowPos failure: topmost_asserted remains false so post_present retries.
+    state.record_promote_result(false, false);
+    assert!(!state.is_topmost_asserted());
+    assert_eq!(
+        state.on_post_present(2560, 1440),
+        Win32VisibilityAction::PromoteTopmost {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        }
+    );
+    state.record_promote_result(true, true);
+    assert!(state.is_topmost_asserted());
+
+    // 8. Geometry move/resize while visible immediately promotes to new rect.
+    assert_eq!(
+        state.on_set_rect(rect_b),
+        Win32VisibilityAction::PromoteTopmost {
+            x: 100,
+            y: 80,
+            width: 1920,
+            height: 1080,
+        }
+    );
+    state.record_promote_result(true, false);
+
+    // 9. Reset clears all state; set_visible(true) before set_rect falls back to ShowNoRect,
+    //    then set_rect promotes immediately.
+    state.reset();
+    assert_eq!(state.rect(), None);
+    assert!(!state.is_visible());
+    assert_eq!(
+        state.on_set_visible(true),
+        Win32VisibilityAction::ShowNoRect
+    );
+    assert_eq!(
+        state.on_set_rect(rect_b),
+        Win32VisibilityAction::PromoteTopmost {
+            x: 100,
+            y: 80,
+            width: 1920,
+            height: 1080,
+        }
+    );
+}
+
+#[test]
+fn win32_overlay_foreground_rule_allows_target_and_own_process_unless_minimized() {
+    let ffxiv_hwnd = 0x1001;
+    let helper_hwnd = 0x2002;
+    let browser_hwnd = 0x3003;
+    let helper_pid = 4242;
+    let other_pid = 9999;
+
+    // FFXIV itself is foreground and not minimized -> visible.
+    assert!(is_windows_target_overlay_foreground(
+        ffxiv_hwnd, ffxiv_hwnd, 1111, helper_pid, false
+    ));
+    // Helper app (same PID) is foreground side-by-side while FFXIV is not minimized -> visible.
+    assert!(is_windows_target_overlay_foreground(
+        ffxiv_hwnd,
+        helper_hwnd,
+        helper_pid,
+        helper_pid,
+        false
+    ));
+    // Unrelated third-party window is foreground -> hidden.
+    assert!(!is_windows_target_overlay_foreground(
+        ffxiv_hwnd,
+        browser_hwnd,
+        other_pid,
+        helper_pid,
+        false
+    ));
+    // Target is minimized -> ALWAYS hidden even when helper or target HWND is foreground.
+    assert!(!is_windows_target_overlay_foreground(
+        ffxiv_hwnd,
+        helper_hwnd,
+        helper_pid,
+        helper_pid,
+        true
+    ));
+    assert!(!is_windows_target_overlay_foreground(
+        ffxiv_hwnd, ffxiv_hwnd, 1111, helper_pid, true
+    ));
+    // Null HWNDs -> hidden.
+    assert!(!is_windows_target_overlay_foreground(
+        ffxiv_hwnd, 0, helper_pid, helper_pid, false
+    ));
+    assert!(!is_windows_target_overlay_foreground(
+        0,
+        helper_hwnd,
+        helper_pid,
+        helper_pid,
+        false
+    ));
 }

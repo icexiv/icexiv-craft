@@ -730,6 +730,397 @@ pub fn flat_slider(
     resp
 }
 
+/// Center balanced midpoint (`u = 0.50`, matching `DEFAULT_STEP_COST_U`).
+pub const STRATEGY_CENTER_U: f32 = 0.5;
+/// Magnetic detent half-width around center (`±4.5%`, i.e. `[0.455, 0.545]` snaps to `0.50`).
+pub const STRATEGY_DETENT_HALF_WIDTH: f32 = 0.045;
+/// Thumb circle radius for the custom painted strategy slider.
+pub const STRATEGY_SLIDER_THUMB_R: f32 = 6.0;
+/// Horizontal thumb margin on each side of the strategy slider track.
+pub const STRATEGY_SLIDER_PAD_X: f32 = STRATEGY_SLIDER_THUMB_R + 1.5;
+/// Width of the crisp vector endpoint icons (shield / lightning bolt).
+pub const STRATEGY_ICON_SIZE: f32 = 13.0;
+
+/// Semantic colors for the center-out strategy slider and its endpoint vector icons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StrategySemanticColors {
+    /// Active center-out track fill endpoint & thumb ring accent.
+    pub accent: egui::Color32,
+    /// Center-out track fill origin color near the 50% midpoint.
+    pub fill_center: egui::Color32,
+    /// 50% center balanced tick color.
+    pub center_tick: egui::Color32,
+    /// Shield icon tint beside `求稳`.
+    pub safe_icon: egui::Color32,
+    /// Lightning bolt icon tint beside `省步`.
+    pub fast_icon: egui::Color32,
+    /// True when `u` sits within the neutral balanced center band.
+    pub is_balanced: bool,
+}
+
+/// Snap raw slider position `raw_u ∈ [0.0, 1.0]` to the exact 50% balanced midpoint
+/// whenever within `±4.5%` (`[0.455, 0.545]`), while allowing smooth 1% dragging outside
+/// the detent without sticking.
+pub fn apply_strategy_center_detent(raw_u: f32) -> f32 {
+    if !raw_u.is_finite() {
+        return STRATEGY_CENTER_U;
+    }
+    let clamped = raw_u.clamp(0.0, 1.0);
+    if (clamped - STRATEGY_CENTER_U).abs() <= STRATEGY_DETENT_HALF_WIDTH + 1e-6 {
+        STRATEGY_CENTER_U
+    } else {
+        ((clamped * 100.0).round() / 100.0).clamp(0.0, 1.0)
+    }
+}
+
+/// Compute center-out semantic colors for the strategy slider:
+/// - Left of center (`u < 0.47`): smooth emerald green fill, ring & shield tint.
+/// - At center (`0.47..=0.53`): crisp neutral brand blue ring & highlighted center tick.
+/// - Right of center (`u > 0.53`): smooth warm amber -> orange -> coral red fill, ring & bolt tint.
+/// - In `auto_mode`, colors are tastefully muted/desaturated while keeping hue & dot clearly legible.
+pub fn strategy_semantic_colors(u: f32, auto_mode: bool, p: Palette) -> StrategySemanticColors {
+    const BALANCED_HALF_BAND: f32 = 0.03;
+    let u = if u.is_finite() {
+        u.clamp(0.0, 1.0)
+    } else {
+        STRATEGY_CENTER_U
+    };
+
+    let (
+        blue,
+        safe_mild,
+        safe_max,
+        fast_amber,
+        fast_orange,
+        fast_coral,
+        auto_neutral,
+        icon_idle,
+        tick_idle,
+    ) = if p.dark {
+        (
+            egui::Color32::from_rgb(0x60, 0xA5, 0xFA),
+            egui::Color32::from_rgb(0x34, 0xD3, 0x99),
+            egui::Color32::from_rgb(0x22, 0xC5, 0x5E),
+            egui::Color32::from_rgb(0xFB, 0xBF, 0x24),
+            egui::Color32::from_rgb(0xFB, 0x92, 0x3C),
+            egui::Color32::from_rgb(0xF8, 0x71, 0x71),
+            egui::Color32::from_rgb(0x64, 0x74, 0x8B),
+            egui::Color32::from_rgb(0x8B, 0x97, 0xA8),
+            egui::Color32::from_rgb(0x70, 0x80, 0x98),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(0x25, 0x63, 0xEB),
+            egui::Color32::from_rgb(0x10, 0xB9, 0x81),
+            egui::Color32::from_rgb(0x05, 0x96, 0x69),
+            egui::Color32::from_rgb(0xE0, 0x8A, 0x08),
+            egui::Color32::from_rgb(0xEA, 0x58, 0x0C),
+            egui::Color32::from_rgb(0xDC, 0x26, 0x26),
+            egui::Color32::from_rgb(0x88, 0x96, 0xAA),
+            egui::Color32::from_rgb(0x64, 0x74, 0x8B),
+            egui::Color32::from_rgb(0x8B, 0x99, 0xAF),
+        )
+    };
+
+    let apply_auto_mute = |c: egui::Color32| {
+        if auto_mode {
+            lerp_color(c, auto_neutral, 0.44)
+        } else {
+            c
+        }
+    };
+
+    if (u - STRATEGY_CENTER_U).abs() <= BALANCED_HALF_BAND {
+        let accent = apply_auto_mute(blue);
+        StrategySemanticColors {
+            accent,
+            fill_center: accent,
+            center_tick: accent,
+            safe_icon: icon_idle,
+            fast_icon: icon_idle,
+            is_balanced: true,
+        }
+    } else if u < STRATEGY_CENTER_U {
+        let span = STRATEGY_CENTER_U - BALANCED_HALF_BAND;
+        let t = ((STRATEGY_CENTER_U - BALANCED_HALF_BAND - u) / span).clamp(0.0, 1.0);
+        let vivid = lerp_color(safe_mild, safe_max, t);
+        let icon_mix = (0.48 + 0.52 * t) * if auto_mode { 0.62 } else { 1.0 };
+        StrategySemanticColors {
+            accent: apply_auto_mute(vivid),
+            fill_center: apply_auto_mute(safe_mild),
+            center_tick: tick_idle,
+            safe_icon: lerp_color(icon_idle, vivid, icon_mix),
+            fast_icon: icon_idle,
+            is_balanced: false,
+        }
+    } else {
+        let span = STRATEGY_CENTER_U - BALANCED_HALF_BAND;
+        let t = ((u - (STRATEGY_CENTER_U + BALANCED_HALF_BAND)) / span).clamp(0.0, 1.0);
+        let vivid = if t <= 0.5 {
+            lerp_color(fast_amber, fast_orange, t * 2.0)
+        } else {
+            lerp_color(fast_orange, fast_coral, (t - 0.5) * 2.0)
+        };
+        let icon_mix = (0.48 + 0.52 * t) * if auto_mode { 0.62 } else { 1.0 };
+        StrategySemanticColors {
+            accent: apply_auto_mute(vivid),
+            fill_center: apply_auto_mute(fast_amber),
+            center_tick: tick_idle,
+            safe_icon: icon_idle,
+            fast_icon: lerp_color(icon_idle, vivid, icon_mix),
+            is_balanced: false,
+        }
+    }
+}
+
+/// Crisp vector shield icon painted via `egui::Painter` beside `求稳` (zero emoji/font dependency).
+pub fn draw_strategy_shield_icon(
+    ui: &mut egui::Ui,
+    color: egui::Color32,
+    dark: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(STRATEGY_ICON_SIZE, 16.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let c = rect.center();
+        // Strictly convex 6-point modern shield silhouette (~9px wide x 10.6px tall)
+        let pts = vec![
+            egui::pos2(c.x, c.y - 5.3),
+            egui::pos2(c.x + 4.4, c.y - 3.7),
+            egui::pos2(c.x + 4.0, c.y + 0.7),
+            egui::pos2(c.x, c.y + 5.3),
+            egui::pos2(c.x - 4.0, c.y + 0.7),
+            egui::pos2(c.x - 4.4, c.y - 3.7),
+        ];
+        let soft_fill = color.gamma_multiply(if dark { 0.22 } else { 0.14 });
+        ui.painter().add(egui::Shape::convex_polygon(
+            pts,
+            soft_fill,
+            egui::Stroke::new(1.35_f32, color),
+        ));
+        // Subtle crisp inner checkmark conveying stability/reliability
+        ui.painter().add(egui::Shape::line(
+            vec![
+                egui::pos2(c.x - 1.9, c.y + 0.2),
+                egui::pos2(c.x - 0.3, c.y + 1.8),
+                egui::pos2(c.x + 2.1, c.y - 1.3),
+            ],
+            egui::Stroke::new(1.25_f32, color),
+        ));
+    }
+    resp.on_hover_text(tooltip)
+}
+
+/// Crisp vector lightning bolt icon painted via `egui::Painter` beside `省步` (zero emoji/font dependency).
+pub fn draw_strategy_bolt_icon(
+    ui: &mut egui::Ui,
+    color: egui::Color32,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(STRATEGY_ICON_SIZE, 16.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let c = rect.center();
+        // Two overlapping convex shards form a razor-sharp symmetric bolt with zero concave artifact
+        let upper = vec![
+            egui::pos2(c.x + 1.1, c.y - 5.5),
+            egui::pos2(c.x - 3.9, c.y + 0.5),
+            egui::pos2(c.x + 0.6, c.y + 0.5),
+        ];
+        let lower = vec![
+            egui::pos2(c.x - 0.6, c.y - 0.5),
+            egui::pos2(c.x + 3.9, c.y - 0.5),
+            egui::pos2(c.x - 1.1, c.y + 5.5),
+        ];
+        ui.painter().add(egui::Shape::convex_polygon(
+            upper,
+            color,
+            egui::Stroke::NONE,
+        ));
+        ui.painter().add(egui::Shape::convex_polygon(
+            lower,
+            color,
+            egui::Stroke::NONE,
+        ));
+    }
+    resp.on_hover_text(tooltip)
+}
+
+/// Custom painted precision strategy slider with 5 subtle tick marks (prominent 50% center tick),
+/// ±4.5% center magnetic detent, and center-out semantic coloring (emerald safe / blue balanced /
+/// amber-to-coral fast; muted in Auto mode while preserving interactive Auto->Manual drag switching).
+pub fn strategy_slider(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    value: &mut f32,
+    track_width: f32,
+    auto_mode: bool,
+    p: Palette,
+) -> egui::Response {
+    let height = 24.0_f32;
+    let thumb_r = STRATEGY_SLIDER_THUMB_R;
+    let track_h = 4.0_f32;
+    let total_w = track_width.max(48.0) + STRATEGY_SLIDER_PAD_X * 2.0;
+
+    let (rect, mut resp) =
+        ui.allocate_exact_size(egui::vec2(total_w, height), egui::Sense::click_and_drag());
+    let _ = ui.make_persistent_id(("strategy_slider", id_salt));
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let usable_left = rect.min.x + STRATEGY_SLIDER_PAD_X;
+    let usable_right = rect.max.x - STRATEGY_SLIDER_PAD_X;
+    let usable_w = (usable_right - usable_left).max(1.0);
+
+    if (resp.dragged() || resp.clicked())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let raw_u = ((pos.x - usable_left) / usable_w).clamp(0.0, 1.0);
+        let next = apply_strategy_center_detent(raw_u);
+        if (next - *value).abs() > 1e-5 || (auto_mode && (resp.clicked() || resp.drag_started())) {
+            *value = next;
+            resp.mark_changed();
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let frac = value.clamp(0.0, 1.0);
+        let colors = strategy_semantic_colors(frac, auto_mode, p);
+        let center_y = rect.center().y;
+        let center_x = usable_left + usable_w * STRATEGY_CENTER_U;
+        let thumb_x = usable_left + usable_w * frac;
+        let painter = ui.painter();
+
+        // 1. Base track
+        let track_rect = egui::Rect::from_min_max(
+            egui::pos2(usable_left, center_y - track_h * 0.5),
+            egui::pos2(usable_right, center_y + track_h * 0.5),
+        );
+        let track_bg = if p.dark {
+            egui::Color32::from_rgb(0x2B, 0x35, 0x44)
+        } else {
+            egui::Color32::from_rgb(0xD8, 0xE0, 0xEC)
+        };
+        painter.rect_filled(track_rect, egui::CornerRadius::same(2), track_bg);
+
+        // 2. Subtle minor tick marks at 0%, 25%, 75%, 100%
+        let minor_tick_col = if p.dark {
+            egui::Color32::from_rgb(0x4B, 0x59, 0x6E)
+        } else {
+            egui::Color32::from_rgb(0xB4, 0xC0, 0xD2)
+        };
+        for tick_f in [0.0_f32, 0.25, 0.75, 1.0] {
+            let tx = usable_left + usable_w * tick_f;
+            painter.line_segment(
+                [
+                    egui::pos2(tx, center_y - 4.0),
+                    egui::pos2(tx, center_y + 4.0),
+                ],
+                egui::Stroke::new(1.1_f32, minor_tick_col),
+            );
+        }
+
+        // 3. Center-out semantic fill (from 50% midpoint to thumb)
+        let fill_span = (thumb_x - center_x).abs();
+        if fill_span > 1.0 {
+            let min_x = thumb_x.min(center_x);
+            let max_x = thumb_x.max(center_x);
+            let going_right = thumb_x > center_x;
+            let segments = 8usize;
+            let seg_w = (max_x - min_x) / segments as f32;
+            for idx in 0..segments {
+                let t = (idx as f32 + 0.5) / segments as f32;
+                let col = if going_right {
+                    lerp_color(colors.fill_center, colors.accent, t)
+                } else {
+                    lerp_color(colors.accent, colors.fill_center, t)
+                };
+                let sx0 = min_x + idx as f32 * seg_w;
+                let sx1 = if idx + 1 == segments {
+                    max_x
+                } else {
+                    sx0 + seg_w + 0.35
+                };
+                let seg_rect = egui::Rect::from_min_max(
+                    egui::pos2(sx0, track_rect.min.y),
+                    egui::pos2(sx1, track_rect.max.y),
+                );
+                let rounding = if idx == 0 && idx + 1 == segments {
+                    egui::CornerRadius::same(2)
+                } else if idx == 0 {
+                    egui::CornerRadius {
+                        nw: 2,
+                        sw: 2,
+                        ne: 0,
+                        se: 0,
+                    }
+                } else if idx + 1 == segments {
+                    egui::CornerRadius {
+                        nw: 0,
+                        sw: 0,
+                        ne: 2,
+                        se: 2,
+                    }
+                } else {
+                    egui::CornerRadius::ZERO
+                };
+                painter.rect_filled(seg_rect, rounding, col);
+            }
+        }
+
+        // 4. Prominent 50% center balanced tick (drawn cleanly over track so midpoint is unmistakable)
+        let center_tick_rect =
+            egui::Rect::from_center_size(egui::pos2(center_x, center_y), egui::vec2(1.8, 14.0));
+        painter.rect_filled(
+            center_tick_rect,
+            egui::CornerRadius::same(1),
+            colors.center_tick,
+        );
+
+        // 5. Tactile circular thumb with semantic ring accent
+        let thumb_center = egui::pos2(thumb_x, center_y);
+        if resp.hovered() || resp.dragged() {
+            painter.circle_filled(
+                thumb_center,
+                thumb_r + 3.5,
+                colors.accent.gamma_multiply(0.20),
+            );
+        }
+        if !p.dark {
+            painter.circle_filled(
+                egui::pos2(thumb_center.x, thumb_center.y + 0.8),
+                thumb_r + 0.4,
+                egui::Color32::from_black_alpha(28),
+            );
+        }
+        let thumb_fill = if auto_mode {
+            if p.dark {
+                egui::Color32::from_rgb(0x25, 0x2E, 0x3D)
+            } else {
+                egui::Color32::from_rgb(0xF1, 0xF5, 0xFA)
+            }
+        } else if p.dark {
+            egui::Color32::from_rgb(0xF1, 0xF5, 0xF9)
+        } else {
+            egui::Color32::WHITE
+        };
+        let ring_width = if auto_mode { 1.6_f32 } else { 1.9_f32 };
+        painter.circle(
+            thumb_center,
+            thumb_r,
+            thumb_fill,
+            egui::Stroke::new(ring_width, colors.accent),
+        );
+        if colors.is_balanced || auto_mode {
+            painter.circle_filled(thumb_center, 2.1, colors.accent);
+        }
+    }
+
+    resp
+}
+
 /// High-contrast square checkbox (3px corner radius, strong visible border, vector checkmark).
 #[allow(dead_code)]
 pub fn custom_checkbox(
@@ -1822,6 +2213,97 @@ mod tests {
                     "[{tag}] condition {cond:?} contrast {ratio:.2} < 4.5"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn strategy_center_detent_snaps_within_band_and_exits_smoothly() {
+        // Inside ±4.5% magnetic zone ([0.455, 0.545]) snaps cleanly to exact 0.50 balanced midpoint
+        for inside in [0.455_f32, 0.46, 0.48, 0.50, 0.52, 0.54, 0.545] {
+            assert!(
+                (apply_strategy_center_detent(inside) - STRATEGY_CENTER_U).abs() < 1e-6,
+                "expected {inside} inside ±4.5% detent to snap to 0.50"
+            );
+        }
+        // Just outside the detent band exits smoothly without sticking
+        assert!((apply_strategy_center_detent(0.454) - 0.45).abs() < 1e-6);
+        assert!((apply_strategy_center_detent(0.546) - 0.55).abs() < 1e-6);
+        assert!((apply_strategy_center_detent(0.20) - 0.20).abs() < 1e-6);
+        assert!((apply_strategy_center_detent(0.84) - 0.84).abs() < 1e-6);
+        // Endpoints & edge inputs clamp cleanly
+        assert!((apply_strategy_center_detent(-0.2) - 0.0).abs() < 1e-6);
+        assert!((apply_strategy_center_detent(0.0) - 0.0).abs() < 1e-6);
+        assert!((apply_strategy_center_detent(1.0) - 1.0).abs() < 1e-6);
+        assert!((apply_strategy_center_detent(1.5) - 1.0).abs() < 1e-6);
+        assert!((apply_strategy_center_detent(f32::NAN) - STRATEGY_CENTER_U).abs() < 1e-6);
+    }
+
+    #[test]
+    fn strategy_semantic_colors_cover_safe_green_balanced_blue_fast_red_and_auto_muting() {
+        for p in [Palette::LIGHT, Palette::DARK] {
+            let tag = if p.dark { "dark" } else { "light" };
+
+            // Safe left (u = 0.10): emerald green dominant + tinted shield icon
+            let safe = strategy_semantic_colors(0.10, false, p);
+            assert!(!safe.is_balanced, "[{tag}] u=0.10 must not be balanced");
+            assert!(
+                safe.accent.g() > safe.accent.r() && safe.accent.g() > safe.accent.b(),
+                "[{tag}] safe accent must be emerald green, got {:?}",
+                safe.accent
+            );
+            assert!(
+                safe.safe_icon.g() > safe.safe_icon.r(),
+                "[{tag}] safe shield icon must tint green, got {:?}",
+                safe.safe_icon
+            );
+
+            // Balanced center (u = 0.50): crisp brand blue dominant + highlighted center tick
+            let balanced = strategy_semantic_colors(0.50, false, p);
+            assert!(balanced.is_balanced, "[{tag}] u=0.50 must be balanced");
+            assert!(
+                balanced.accent.b() > balanced.accent.r()
+                    && balanced.accent.b() > balanced.accent.g(),
+                "[{tag}] balanced accent must be brand blue, got {:?}",
+                balanced.accent
+            );
+            assert_eq!(balanced.center_tick, balanced.accent);
+
+            // Fast mid-right (u = 0.72): warm amber-orange (R > G > B)
+            let fast_mid = strategy_semantic_colors(0.72, false, p);
+            assert!(!fast_mid.is_balanced);
+            assert!(
+                fast_mid.accent.r() > fast_mid.accent.g()
+                    && fast_mid.accent.g() > fast_mid.accent.b(),
+                "[{tag}] mid-fast accent must be warm amber-orange, got {:?}",
+                fast_mid.accent
+            );
+
+            // Max fast right (u = 1.00): coral red (R strongly > G) + warm-tinted bolt icon
+            let fast_max = strategy_semantic_colors(1.00, false, p);
+            assert!(!fast_max.is_balanced);
+            assert!(
+                fast_max.accent.r() > fast_max.accent.g() + 50,
+                "[{tag}] max-fast accent must reach coral red, got {:?}",
+                fast_max.accent
+            );
+            assert!(
+                fast_max.accent.g() < fast_mid.accent.g(),
+                "[{tag}] fast ramp must warm from amber toward coral red as u rises"
+            );
+            assert!(
+                fast_max.fast_icon.r() > fast_max.fast_icon.b(),
+                "[{tag}] fast bolt icon must tint warm coral, got {:?}",
+                fast_max.fast_icon
+            );
+
+            // Auto mode desaturates/mutes accent relative to vivid Manual mode while preserving hue
+            let safe_auto = strategy_semantic_colors(0.10, true, p);
+            let vivid_chroma = i32::from(safe.accent.g()) - i32::from(safe.accent.r());
+            let auto_chroma = i32::from(safe_auto.accent.g()) - i32::from(safe_auto.accent.r());
+            assert!(
+                auto_chroma > 0 && auto_chroma < vivid_chroma,
+                "[{tag}] auto mode must preserve emerald hue while desaturating (vivid={vivid_chroma}, auto={auto_chroma})"
+            );
         }
     }
 }

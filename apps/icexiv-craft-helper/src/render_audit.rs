@@ -1909,3 +1909,193 @@ pub fn render_fix826_plan_a_qa_pngs(out_dir: &Path) -> Result<Vec<PathBuf>, Stri
 
     Ok(written)
 }
+
+/// Render a composite showcase of the real Strategy Bar across Auto & Manual semantic states
+/// (Auto Balanced, Manual Safe-Green, Manual Balanced-Blue, Manual Fast-Amber, Manual Max-Fast-Red).
+#[cfg(test)]
+fn render_strategy_states_composite(dark: bool) -> RgbaImage {
+    let width = 620u32;
+    let height = 422u32;
+    let mode = if dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    let p = crate::theme::Palette::for_dark(dark);
+
+    let scenarios: [(&str, bool, f32, Option<&str>); 5] = [
+        (
+            "自动模式 · AI 托管均衡点（柔和降饱和）",
+            true,
+            0.48,
+            Some("自动·均衡"),
+        ),
+        (
+            "手动 · 求稳偏左（翡翠绿中心外扩 + 护盾微染）",
+            false,
+            0.14,
+            None,
+        ),
+        (
+            "手动 · 中点磁吸均衡（50% 品牌蓝锚点刻度）",
+            false,
+            0.50,
+            None,
+        ),
+        (
+            "手动 · 轻度省步（暖琥珀渐变外扩 + 闪电微染）",
+            false,
+            0.68,
+            None,
+        ),
+        (
+            "手动 · 极速省步（暖橙→珊瑚红 + 闪电高亮）",
+            false,
+            0.96,
+            None,
+        ),
+    ];
+
+    let states: Vec<AppState> = scenarios
+        .iter()
+        .map(|(_, auto, u, auto_lbl)| {
+            let mut st = AppState::audit_live_state(dark, false);
+            st.config.theme_mode = mode;
+            st.config.speed_auto = *auto;
+            st.config.speed_manual_u = *u;
+            st.live.effective_speed_u = Some(*u);
+            st.live.auto_stance_label = auto_lbl.map(ToString::to_string);
+            st
+        })
+        .collect();
+
+    let ctx = egui::Context::default();
+    setup_fonts(&ctx);
+    apply_theme(&ctx, mode);
+
+    let mut textures: HashMap<egui::TextureId, RgbaImage> = HashMap::new();
+    let mut last_output: Option<egui::FullOutput> = None;
+
+    for frame_idx in 0..3 {
+        let out = ctx.run(
+            make_raw_input(width, height, (frame_idx + 1) as f64 * 0.016),
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(p.bg)
+                            .inner_margin(egui::Margin::same(14)),
+                    )
+                    .show(ctx, |ui| {
+                        crate::theme::card_frame(p)
+                            .inner_margin(egui::Margin::symmetric(16, 13))
+                            .show(ui, |ui| {
+                                let inner_w = ui.available_width();
+                                ui.set_width(inner_w);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(if dark {
+                                            "策略滑块视觉态 · 暗色主题 (Dark)"
+                                        } else {
+                                            "策略滑块视觉态 · 亮色主题 (Light)"
+                                        })
+                                        .size(14.0)
+                                        .strong()
+                                        .color(p.text),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "5刻度 · 中点±4.5%磁吸 · 中心外扩语义色",
+                                                )
+                                                .size(11.0)
+                                                .color(p.text_muted),
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.add_space(10.0);
+
+                                let mut dummy_actions = Vec::new();
+                                for (idx, ((caption, _, _, _), st)) in
+                                    scenarios.iter().zip(states.iter()).enumerate()
+                                {
+                                    if idx > 0 {
+                                        ui.add_space(6.0);
+                                        let sep = ui
+                                            .allocate_exact_size(
+                                                egui::vec2(inner_w, 1.0),
+                                                egui::Sense::hover(),
+                                            )
+                                            .0;
+                                        ui.painter().hline(
+                                            sep.x_range(),
+                                            sep.center().y,
+                                            egui::Stroke::new(1.0_f32, p.border),
+                                        );
+                                        ui.add_space(6.0);
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(*caption)
+                                            .size(11.0)
+                                            .color(p.text_muted),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.push_id(("fix828_state_row", idx), |ui| {
+                                        crate::ui::live::render_strategy_bar(
+                                            ui,
+                                            st,
+                                            inner_w,
+                                            p,
+                                            &mut dummy_actions,
+                                        );
+                                    });
+                                }
+                            });
+                    });
+            },
+        );
+        apply_texture_deltas(&out.textures_delta, &mut textures);
+        last_output = Some(out);
+    }
+
+    let out = last_output.expect("frame output");
+    let bg_rgba = [p.bg.r(), p.bg.g(), p.bg.b(), 255];
+    rasterize_full_output(&ctx, &out, &textures, width, height, bg_rgba)
+}
+
+/// Render the 3 Item 828 headless QA PNGs into `out_dir`:
+/// 1. `fix828-strategy-min-width-light.png` (800x640 minimum window, light theme, single-row strategy bar)
+/// 2. `fix828-strategy-states-light.png` (light theme composite showing Safe-Green / Balanced-Blue / Fast-Red)
+/// 3. `fix828-strategy-states-dark.png` (dark theme composite showing the same states)
+#[cfg(test)]
+pub fn render_fix828_strategy_qa_pngs(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let mut written = Vec::new();
+
+    let mut min_light = AppState::audit_live_state(false, false);
+    min_light.overlay_enabled = true;
+    min_light.prefetch_visible_icons_blocking(std::time::Duration::from_secs(4));
+    let (img_min, _) = render_state_to_image(&mut min_light, 800, 640);
+    let p_min = out_dir.join("fix828-strategy-min-width-light.png");
+    img_min.save(&p_min).map_err(|e| e.to_string())?;
+    written.push(p_min);
+
+    let img_states_light = render_strategy_states_composite(false);
+    let p_states_light = out_dir.join("fix828-strategy-states-light.png");
+    img_states_light
+        .save(&p_states_light)
+        .map_err(|e| e.to_string())?;
+    written.push(p_states_light);
+
+    let img_states_dark = render_strategy_states_composite(true);
+    let p_states_dark = out_dir.join("fix828-strategy-states-dark.png");
+    img_states_dark
+        .save(&p_states_dark)
+        .map_err(|e| e.to_string())?;
+    written.push(p_states_dark);
+
+    Ok(written)
+}

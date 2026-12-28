@@ -9044,9 +9044,10 @@ mod tests {
         assert_eq!(opts.viewport.min_inner_size, Some(egui::vec2(800.0, 640.0)));
 
         // 2. Active craft at BOTH wide (1180x780) and minimum window (800x640)
-        for (label, w, h, expect_two_row_strategy) in [
-            ("wide-1180x780", 1180u32, 780u32, false),
-            ("min-800x640", 800u32, 640u32, true),
+        // Item 828: Strategy bar stays cleanly on ONE single horizontal row at both widths!
+        for (label, w, h) in [
+            ("wide-1180x780", 1180u32, 780u32),
+            ("min-800x640", 800u32, 640u32),
         ] {
             let mut state = AppState::audit_live_state(false, false);
             state.overlay_enabled = true;
@@ -9135,7 +9136,7 @@ mod tests {
                 );
             }
 
-            // Semantic 2-group Strategy Bar assertions (zero orphan readout line, generous slider >= 110px track!)
+            // Flexible single-row Strategy Bar assertions (zero overlap, generous track >= 90px at 800x640!)
             let s_lbl = find_exact(&texts, "策略");
             let s_auto = find_exact(&texts, "自动");
             let s_manual = find_exact(&texts, "手动");
@@ -9145,51 +9146,40 @@ mod tests {
             let expected_pct = format!("{:.2}%", state.current_lambda_pct_per_step());
             let s_pct = find_exact(&texts, &expected_pct);
 
-            // Group 1 must NEVER break internally
-            for g1 in [s_auto, s_manual, s_stance] {
+            // Group 1 and Group 2 must sit on ONE single horizontal row with zero internal break
+            for item in [s_auto, s_manual, s_stance, s_safe, s_fast, s_pct] {
                 assert!(
-                    (s_lbl.rect.center().y - g1.rect.center().y).abs() <= 4.0,
-                    "{label}: strategy Group 1 broke internally: {:?} vs {:?}",
+                    (s_lbl.rect.center().y - item.rect.center().y).abs() <= 4.0,
+                    "{label}: strategy bar must fit cleanly on a single row: {:?} vs {:?}",
                     s_lbl.rect,
-                    g1.rect
+                    item.rect
                 );
             }
-            // Group 2 must NEVER break internally (zero orphan 0.18% line!)
-            for g2 in [s_fast, s_pct] {
-                assert!(
-                    (s_safe.rect.center().y - g2.rect.center().y).abs() <= 4.0,
-                    "{label}: strategy Group 2 broke internally (orphan readout!): {:?} vs {:?}",
-                    s_safe.rect,
-                    g2.rect
-                );
-            }
-            // Slider span between 求稳 and 省步 must provide >= 110px track (+ thumb margins + gaps)
-            let slider_span = s_fast.rect.min.x - s_safe.rect.max.x;
+            // Strict left-to-right non-overlap across Group 1 -> Group 2 (with room for shield & bolt icons)
             assert!(
-                slider_span >= 130.0,
-                "{label}: strategy slider span too cramped ({slider_span:.1}px < 130px)"
+                s_stance.rect.max.x + 12.0 <= s_safe.rect.min.x,
+                "{label}: strategy Group 1 overlapped Group 2: {:?} vs {:?}",
+                s_stance.rect,
+                s_safe.rect
             );
-            if expect_two_row_strategy {
-                assert!(
-                    s_safe.rect.min.y >= s_lbl.rect.max.y + 4.0,
-                    "{label}: at minimum width Group 2 should drop cleanly onto Row 2: g1={:?}, g2={:?}",
-                    s_lbl.rect,
-                    s_safe.rect
-                );
-            } else {
-                assert!(
-                    (s_safe.rect.center().y - s_lbl.rect.center().y).abs() <= 4.0,
-                    "{label}: at wide width Group 1 & Group 2 should sit side by side: g1={:?}, g2={:?}",
-                    s_lbl.rect,
-                    s_safe.rect
-                );
-                assert!(
-                    s_stance.rect.max.x + 12.0 <= s_safe.rect.min.x,
-                    "{label}: wide Group 1 overlapped Group 2: {:?} vs {:?}",
-                    s_stance.rect,
-                    s_safe.rect
-                );
-            }
+            assert!(
+                s_fast.rect.max.x + 12.0 <= s_pct.rect.min.x,
+                "{label}: strategy 省步/bolt overlapped readout: {:?} vs {:?}",
+                s_fast.rect,
+                s_pct.rect
+            );
+            assert!(
+                s_pct.rect.max.x <= w as f32 - 8.0,
+                "{label}: strategy readout clipped right edge: {:?} (w={w})",
+                s_pct.rect
+            );
+            // Slider span between 求稳 and 省步 equals track_w + 2*(slider_gap=5 + thumb_pad=7.5) = track_w + 25px
+            let slider_span = s_fast.rect.min.x - s_safe.rect.max.x;
+            let approx_track_w = slider_span - (crate::theme::STRATEGY_SLIDER_PAD_X * 2.0 + 10.0);
+            assert!(
+                approx_track_w >= 90.0,
+                "{label}: strategy slider track too cramped ({approx_track_w:.1}px < 90px; span={slider_span:.1}px)"
+            );
 
             // Full-width Decision Card & Chart Card alignment
             let rects = render_audit::collect_rect_shapes(&out);
@@ -9310,11 +9300,54 @@ mod tests {
             "cancelling profile edit must restore prior non-overridden state"
         );
 
-        // 5. Optional QA PNG dump when ICEXIV_DUMP_FIX826_PNG_DIR is set
+        // 5. Optional QA PNG dump when ICEXIV_DUMP_FIX826_PNG_DIR / ICEXIV_DUMP_FIX828_PNG_DIR is set
         if let Ok(dump_dir) = std::env::var("ICEXIV_DUMP_FIX826_PNG_DIR") {
             let written = render_audit::render_fix826_plan_a_qa_pngs(&PathBuf::from(dump_dir))
                 .expect("render fix826 Plan A QA PNGs");
             assert_eq!(written.len(), 3);
         }
+        if let Ok(dump_dir) = std::env::var("ICEXIV_DUMP_FIX828_PNG_DIR") {
+            let written = render_audit::render_fix828_strategy_qa_pngs(&PathBuf::from(dump_dir))
+                .expect("render fix828 strategy slider QA PNGs");
+            assert_eq!(written.len(), 3);
+        }
+    }
+
+    #[test]
+    fn strategy_bar_flexible_layout_planner_single_row_and_wrap_threshold() {
+        let g1 = 198.0_f32;
+        let g2_fixed = 143.0_f32;
+
+        // 800x640 minimum window (~512px inner card width): stays on ONE row with generous track (~157px)
+        let min_win = crate::ui::live::plan_strategy_bar_layout(512.0, g1, g2_fixed);
+        assert!(min_win.single_row, "800x640 must fit on a single row");
+        assert!(
+            min_win.track_w >= 140.0 && min_win.track_w <= 170.0,
+            "800x640 track width should smoothly fill right gap (~140..170px), got {:.1}",
+            min_win.track_w
+        );
+
+        // 1180x780 wide window (~892px inner card width): stays inline and caps cleanly at 240px
+        let wide_win = crate::ui::live::plan_strategy_bar_layout(892.0, g1, g2_fixed);
+        assert!(wide_win.single_row, "1180x780 must fit on a single row");
+        assert!(
+            (wide_win.track_w - crate::ui::live::STRATEGY_MAX_TRACK_W).abs() < 1e-4,
+            "wide window track width should cap at 240px, got {:.1}",
+            wide_win.track_w
+        );
+
+        // Tight width right at 72px threshold still stays on one row
+        let threshold_in = g1 + 12.0 + g2_fixed + 2.0 + 72.0;
+        let at_thresh = crate::ui::live::plan_strategy_bar_layout(threshold_in, g1, g2_fixed);
+        assert!(at_thresh.single_row);
+        assert!((at_thresh.track_w - 72.0).abs() < 1e-4);
+
+        // Narrower than 72px remaining track cleanly wraps Group 2 onto Row 2
+        let wrapped = crate::ui::live::plan_strategy_bar_layout(threshold_in - 1.0, g1, g2_fixed);
+        assert!(
+            !wrapped.single_row,
+            "remaining track < 72px must wrap Group 2 onto Row 2"
+        );
+        assert!(wrapped.track_w >= 72.0 && wrapped.track_w <= 240.0);
     }
 }

@@ -7,10 +7,12 @@ use crate::config::OverlayPresetMode;
 use crate::icon_cache::{draw_item_icon, resolve_recipe_icon_id};
 use crate::state::{AppState, Message, SettingsTab, format_history_timestamp};
 use crate::theme::{
-    Palette, alt_frame, card_frame, condition_dot_color, condition_label_cn, danger_button,
-    danger_frame, danger_outline_button, disabled_button, dot_badge, draw_kpi_block, flat_slider,
-    keycap_badge, legend_toggle_chip, missing_hotbar_badge, pill_badge, primary_button,
-    secondary_button, segmented_toggle_2, segmented_toggle_2_ex, toggle_switch,
+    Palette, STRATEGY_ICON_SIZE, STRATEGY_SLIDER_PAD_X, alt_frame, card_frame, condition_dot_color,
+    condition_label_cn, danger_button, danger_frame, danger_outline_button, disabled_button,
+    dot_badge, draw_kpi_block, draw_strategy_bolt_icon, draw_strategy_shield_icon, keycap_badge,
+    legend_toggle_chip, missing_hotbar_badge, pill_badge, primary_button, secondary_button,
+    segmented_toggle_2, segmented_toggle_2_ex, strategy_semantic_colors, strategy_slider,
+    toggle_switch,
 };
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut Vec<Message>) {
@@ -803,13 +805,55 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
         });
 }
 
-/// Semantic 2-group responsive Strategy Bar:
-/// - Group 1 (atomic, never breaks internally): `策略` + `[自动 | 手动]` + `[自动·均衡]`
-/// - Group 2 (atomic, never breaks internally): `求稳` + generous slider (>=110px track) + `省步` + `0.18%`
+/// Minimum remaining track width required to keep Group 1 + Group 2 on ONE single row.
+pub(crate) const STRATEGY_MIN_SINGLE_ROW_TRACK_W: f32 = 72.0;
+/// Maximum track width cap so wide desktop viewports stay well-proportioned inline.
+pub(crate) const STRATEGY_MAX_TRACK_W: f32 = 240.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StrategyBarLayout {
+    pub single_row: bool,
+    pub track_w: f32,
+    pub group_gap: f32,
+}
+
+/// Pure flexible layout planner for the 2-group Strategy Bar:
+/// Keeps Group 1 and Group 2 on a single horizontal row whenever the dynamically computed
+/// remaining slider track width is `>= 72px` (clamped sensibly to `72..=240px`), and only
+/// wraps Group 2 cleanly onto Row 2 when remaining track width genuinely falls below `72px`.
+pub(crate) fn plan_strategy_bar_layout(
+    inner_w: f32,
+    group1_w: f32,
+    group2_non_track_w: f32,
+) -> StrategyBarLayout {
+    let group_gap = if inner_w >= 620.0 { 16.0 } else { 12.0 };
+    let safety_slack = 2.0_f32;
+    let remaining_track_w = inner_w - group1_w - group_gap - group2_non_track_w - safety_slack;
+    if remaining_track_w >= STRATEGY_MIN_SINGLE_ROW_TRACK_W {
+        StrategyBarLayout {
+            single_row: true,
+            track_w: remaining_track_w.clamp(STRATEGY_MIN_SINGLE_ROW_TRACK_W, STRATEGY_MAX_TRACK_W),
+            group_gap,
+        }
+    } else {
+        let row2_track_w = (inner_w - group2_non_track_w - safety_slack)
+            .clamp(STRATEGY_MIN_SINGLE_ROW_TRACK_W, STRATEGY_MAX_TRACK_W);
+        StrategyBarLayout {
+            single_row: false,
+            track_w: row2_track_w,
+            group_gap,
+        }
+    }
+}
+
+/// Flexible single-row Strategy Bar with custom semantic slider, ticks, center detent & vector icons:
+/// - Group 1 (atomic): `策略` + `[自动 | 手动]` + `[自动·均衡]`
+/// - Group 2 (atomic): `[shield]` `求稳` + `[custom semantic slider]` + `省步` `[bolt]` + `0.18%`
 ///
-/// Renders side-by-side when available width comfortably fits both groups with a generous slider;
-/// otherwise drops the ENTIRE Group 2 cleanly onto Row 2 so `0.18%` NEVER becomes an orphan line.
-fn render_strategy_bar(
+/// Stays cleanly on ONE row whenever remaining slider track width is `>= 72px` (filling the
+/// right gap smoothly at 800x640 minimum width), and only wraps Group 2 onto Row 2 if the
+/// remaining track width genuinely falls below `72px`.
+pub(crate) fn render_strategy_bar(
     ui: &mut egui::Ui,
     state: &AppState,
     inner_w: f32,
@@ -820,10 +864,13 @@ fn render_strategy_bar(
     let rate_pct = state.current_lambda_pct_per_step();
     let stance = state.stance_label();
     let rate_text = format!("{rate_pct:.2}%");
-    let item_gap = 6.0_f32;
-    let group_gap = 18.0_f32;
+    let sem_colors = strategy_semantic_colors(effective_u, state.config.speed_auto, p);
 
-    // Measure Group 1 exact width
+    let item_gap = 6.0_f32;
+    let icon_gap = 3.0_f32;
+    let slider_gap = 5.0_f32;
+
+    // Exact width measurements matching our `item_spacing.x = 0.0` + explicit `add_space` layout
     let measure_prop = |text: &str, size: f32| -> f32 {
         ui.fonts_mut(|f| {
             f.layout_no_wrap(text.to_string(), egui::FontId::proportional(size), p.text)
@@ -848,23 +895,38 @@ fn render_strategy_bar(
     let stance_w = measure_prop(&stance, 11.5) + 16.0;
     let group1_w = lbl_strategy_w + item_gap + seg_total_w + item_gap + stance_w;
 
-    // Measure Group 2 fixed components (`求稳` + `省步` + monospace readout + 3 internal gaps)
     let lbl_safe_w = measure_prop("求稳", 11.0);
     let lbl_fast_w = measure_prop("省步", 11.0);
-    let rate_w = measure_mono(&rate_text, 11.5).max(measure_mono("9.99%", 11.5));
-    let group2_fixed_w = lbl_safe_w + item_gap * 3.0 + lbl_fast_w + rate_w;
+    let rate_w = measure_mono(&rate_text, 11.5).max(measure_mono("1.50%", 11.5));
+    let group2_non_track_w = STRATEGY_ICON_SIZE
+        + icon_gap
+        + lbl_safe_w
+        + slider_gap
+        + STRATEGY_SLIDER_PAD_X * 2.0
+        + slider_gap
+        + lbl_fast_w
+        + icon_gap
+        + STRATEGY_ICON_SIZE
+        + item_gap
+        + rate_w;
 
-    // Single-row requires generous slider width (>=210px widget -> >=195px track) so narrow viewports
-    // like 800x640 drop the entire Group 2 cleanly onto Row 2 with a roomy slider and zero orphan readout.
-    let one_row_min_slider_w = 210.0_f32;
-    let fits_single_row = inner_w >= group1_w + group_gap + group2_fixed_w + one_row_min_slider_w;
+    let layout = plan_strategy_bar_layout(inner_w, group1_w, group2_non_track_w);
+
+    let (stance_fg, stance_bg) = if stance.contains("求稳") {
+        (p.progress, p.progress_soft)
+    } else if stance.contains("极速") || stance.contains("提速") {
+        (p.danger, p.danger_soft)
+    } else {
+        (p.accent_text, p.accent_soft)
+    };
 
     let draw_group1 = |ui: &mut egui::Ui, actions: &mut Vec<Message>| {
-        ui.spacing_mut().item_spacing.x = item_gap;
+        ui.spacing_mut().item_spacing.x = 0.0;
         ui.add(
             egui::Label::new(egui::RichText::new("策略").size(12.0).color(p.text_muted))
                 .wrap_mode(egui::TextWrapMode::Extend),
         );
+        ui.add_space(item_gap);
         let (auto_r, manual_r) = segmented_toggle_2(
             ui,
             "speed_mode_toggle",
@@ -880,29 +942,35 @@ fn render_strategy_bar(
         if manual_r.clicked() {
             actions.push(Message::SetSpeedAuto(false));
         }
-        pill_badge(ui, &stance, p.accent_text, p.accent_soft);
+        ui.add_space(item_gap);
+        pill_badge(ui, &stance, stance_fg, stance_bg);
     };
 
-    let draw_group2 = |ui: &mut egui::Ui, slider_w: f32, actions: &mut Vec<Message>| {
-        ui.spacing_mut().item_spacing.x = item_gap;
+    let draw_group2 = |ui: &mut egui::Ui, track_w: f32, actions: &mut Vec<Message>| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let safe_tip = "偏向稳健满品（降低步数惩罚，优先保满品率）";
+        let fast_tip = "偏向极速省步（提高步数惩罚，更积极压缩总工次）";
+
+        draw_strategy_shield_icon(ui, sem_colors.safe_icon, p.dark, safe_tip);
+        ui.add_space(icon_gap);
         ui.add(
             egui::Label::new(egui::RichText::new("求稳").size(11.0).color(p.text_muted))
                 .wrap_mode(egui::TextWrapMode::Extend),
-        );
+        )
+        .on_hover_text(safe_tip);
+        ui.add_space(slider_gap);
 
-        let mut u_val = (effective_u * 50.0).round() / 50.0;
+        let mut u_val = effective_u.clamp(0.0, 1.0);
         let slider_tip = if state.config.speed_auto {
-            "当前由 AI 根据满品率自动调节；拖动滑块可切换为手动"
+            "当前由 AI 根据满品率自动调节；拖动或点击滑块可切换为手动（中点 50% 带磁吸均衡刻度）"
         } else {
-            "向左更求稳、向右更省步"
+            "向左更求稳、向右更省步；拖动至中点附近自动磁吸对齐 50% 均衡点"
         };
-        let slider_resp = flat_slider(
+        let slider_resp = strategy_slider(
             ui,
             "live_speed_slider",
             &mut u_val,
-            0.0..=1.0,
-            0.02,
-            slider_w,
+            track_w,
             state.config.speed_auto,
             p,
         )
@@ -911,10 +979,15 @@ fn render_strategy_bar(
             actions.push(Message::SetSpeedManualU(u_val));
         }
 
+        ui.add_space(slider_gap);
         ui.add(
             egui::Label::new(egui::RichText::new("省步").size(11.0).color(p.text_muted))
                 .wrap_mode(egui::TextWrapMode::Extend),
-        );
+        )
+        .on_hover_text(fast_tip);
+        ui.add_space(icon_gap);
+        draw_strategy_bolt_icon(ui, sem_colors.fast_icon, fast_tip);
+        ui.add_space(item_gap);
 
         ui.add(
             egui::Label::new(
@@ -928,15 +1001,15 @@ fn render_strategy_bar(
         .on_hover_text("步数权重：每多走 1 步愿意牺牲的满品率折算权重（越低越求稳，越高越省步）");
     };
 
-    if fits_single_row {
-        let slider_w = (inner_w - group1_w - group_gap - group2_fixed_w).clamp(140.0, 210.0);
+    if layout.single_row {
         ui.allocate_ui_with_layout(
             egui::vec2(inner_w, 24.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 draw_group1(ui, actions);
-                ui.add_space(group_gap);
-                draw_group2(ui, slider_w, actions);
+                ui.add_space(layout.group_gap);
+                draw_group2(ui, layout.track_w, actions);
             },
         );
     } else {
@@ -949,13 +1022,12 @@ fn render_strategy_bar(
             },
         );
         ui.add_space(4.0);
-        // Row 2: Atomic Group 2 with generous slider track (>= 125px track)
-        let slider_w = (inner_w - group2_fixed_w - 4.0).clamp(136.0, 240.0);
+        // Row 2: Atomic Group 2 (only when remaining single-row track width < 72px)
         ui.allocate_ui_with_layout(
             egui::vec2(inner_w, 24.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                draw_group2(ui, slider_w, actions);
+                draw_group2(ui, layout.track_w, actions);
             },
         );
     }

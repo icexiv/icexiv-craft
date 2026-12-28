@@ -18,6 +18,9 @@ default-members = [
     "apps/icexiv-craft-helper",
     "apps/icexiv-craft-rl",
 ]
+exclude = [
+    "services/craft-telemetry",
+]
 resolver = "2"
 
 [workspace.package]

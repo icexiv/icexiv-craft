@@ -1,0 +1,38 @@
+[package]
+name = "icexiv-craft-telemetry"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85.1"
+authors = ["AzurIce"]
+license = "MIT"
+repository = "https://github.com/icexiv/icexiv-craft"
+homepage = "https://icexiv.top"
+publish = false
+description = "Standalone pure-Rust PostgreSQL 19 ingestion service for zero-PII FFXIV crafting telemetry"
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "tokio"] }
+deadpool-postgres = "0.14"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+telemetry = { path = "../../crates/telemetry", default-features = false }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-postgres = { version = "0.7", features = ["with-uuid-1"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+craft-sim = { path = "../../crates/craft-sim" }
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

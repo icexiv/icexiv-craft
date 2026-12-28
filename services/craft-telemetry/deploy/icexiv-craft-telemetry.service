@@ -1,0 +1,38 @@
+[Unit]
+Description=icexiv-craft Anonymous Telemetry Ingestion Service
+Documentation=https://github.com/icexiv/icexiv-craft
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=craft-telemetry
+Group=craft-telemetry
+WorkingDirectory=/opt/craft-telemetry
+EnvironmentFile=/etc/craft-telemetry/env
+ExecStart=/opt/craft-telemetry/icexiv-craft-telemetry
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictNamespaces=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -3,16 +3,21 @@
 //! Unified local SQLite crafting history store (`history.db`, WAL mode),
 //! offline JSONL session replay/comparison, and opt-in zero-PII incremental anonymous telemetry uploader.
 
+#[cfg(feature = "client")]
 pub mod client;
+#[cfg(feature = "client")]
 pub mod history;
+#[cfg(feature = "client")]
 pub mod replay;
 pub mod schema;
 
+#[cfg(feature = "client")]
 pub use client::{
     DEFAULT_HTTP_TIMEOUT_SECS, DEFAULT_TELEMETRY_ENDPOINT, DEFAULT_UPLOAD_BATCH_SIZE, FlushStats,
     TELEMETRY_URL_ENV_VAR, TelemetryClientStatus, TelemetryConfig, TelemetryError,
     TelemetryManager, resolve_telemetry_endpoint,
 };
+#[cfg(feature = "client")]
 pub use history::{
     ABORTED_PRUNE_AGE_SECS, ActionConfidence, DEFAULT_HISTORY_MAX_MB, HISTORY_DB_ENV_VAR,
     HistoryCrafterHeader, HistoryDb, HistoryError, HistoryExportRecordV1, HistoryOutcome,
@@ -21,6 +26,7 @@ pub use history::{
     RetentionStats, TraceCompleteness, compress_trace, decompress_trace, default_history_db_path,
     generate_session_id, resolve_history_db_path, unix_now_secs,
 };
+#[cfg(feature = "client")]
 pub use replay::{
     CraftLogCorpusSummary, CraftLogError, CraftLogEvent, CraftLogRecord, CraftLogSession,
     ReplayComparisonReport, ReplayStepComparison, ResidualSummary, SessionEndEvent,

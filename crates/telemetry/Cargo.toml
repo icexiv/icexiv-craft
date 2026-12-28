@@ -9,18 +9,30 @@ homepage.workspace = true
 publish.workspace = true
 description = "Local SQLite crafting history store (WAL, retention, JSONL export), zero-PII telemetry uploader, and offline replay"
 
+[features]
+default = ["client"]
+client = [
+    "dep:dirs",
+    "dep:flate2",
+    "dep:reqwest",
+    "dep:rusqlite",
+    "dep:thiserror",
+    "dep:tracing",
+    "dep:vision",
+]
+
 [dependencies]
 craft-sim.workspace = true
-dirs.workspace = true
-flate2.workspace = true
-reqwest.workspace = true
-rusqlite.workspace = true
+dirs = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
-vision.workspace = true
+thiserror = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+vision = { workspace = true, optional = true }
 
 [dev-dependencies]
 craft-rl.workspace = true

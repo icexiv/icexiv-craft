@@ -1,3 +1,4 @@
+#[cfg(feature = "client")]
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -11,6 +12,7 @@ use craft_sim::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "client")]
 use crate::replay::{CraftLogSession, StepSnapshotEvent};
 
 /// Schema version for `CraftTelemetryReportV1` / `CraftTelemetryBatchV1`.
@@ -617,6 +619,7 @@ impl CraftTelemetryReportV1 {
 
     /// Build a sanitized `CraftTelemetryReportV1` directly from a local `CraftLogSession`
     /// recorded by `solver`.
+    #[cfg(feature = "client")]
     pub fn from_craft_log_session(
         session: &CraftLogSession,
         app_version: impl Into<String>,
@@ -1198,8 +1201,7 @@ fn count_advancing_steps(steps: &[TelemetryStep]) -> u16 {
     let mut prev_step: Option<u16> = None;
     for s in steps {
         if s.is_terminal {
-            if let Some(p) = prev_step
-                && s.step > p
+            if prev_step.is_some_and(|p| s.step > p)
                 && !steps
                     .iter()
                     .any(|d| !d.is_terminal && d.inferred_actual_action.is_some())

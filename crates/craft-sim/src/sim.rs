@@ -2225,7 +2225,7 @@ impl ExpertSim {
             // 先用 Normal 试跑判断是否已终局，终局无需对球色分支展开
             if let Some(probe) =
                 Self::apply_step(state, spec, action, succeeded, CraftCondition::Normal)
-                && probe.next_state.is_terminal(spec)
+                    .filter(|p| p.next_state.is_terminal(spec))
             {
                 if len < out.len() {
                     out[len] = StepBranch {
@@ -2241,8 +2241,10 @@ impl ExpertSim {
                 if c_prob <= 1e-6 {
                     continue;
                 }
+                if len >= out.len() {
+                    break;
+                }
                 if let Some(step_out) = Self::apply_step(state, spec, action, succeeded, next_cond)
-                    && len < out.len()
                 {
                     out[len] = StepBranch {
                         prob: s_prob * c_prob,

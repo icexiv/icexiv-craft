@@ -234,9 +234,10 @@ SUBCOMMANDS:
 }
 
 fn format_version_banner(identity: &BuildIdentity) -> String {
+    let short_commit = crate::app_meta::identity_commit_short(identity);
     let mut out = format!(
-        "icexiv-craft-helper {} ({} / {})\nUI shell: egui (eframe)\nICXV max ABI: v{}\nUpdate endpoint: {}",
-        identity.display_version(),
+        "{}\nChannel: {} / {}\nUI shell: egui (eframe)\nICXV max ABI: v{}\nUpdate endpoint: {}",
+        crate::app_meta::format_cli_version_line(&identity.version, short_commit.as_deref()),
         identity.channel.label(),
         identity.distribution.label(),
         APP_MAX_ABI,
@@ -2975,13 +2976,29 @@ mod tests {
                 .all(|t| !t.text.contains("按 C 打开角色页")),
             "duplicate crafter stats/sync prompt must be removed from idle left card"
         );
-        let conn_count = idle_texts
+        let left_card_conn_count = idle_texts
             .iter()
-            .filter(|t| t.text.contains("已连接 FF14"))
+            .filter(|t| {
+                t.text.contains("已连接 FF14")
+                    && t.rect.min.x >= crate::ui::SIDEBAR_WIDTH
+                    && t.rect.min.x < 620.0
+                    && t.rect.max.y < 820.0 - crate::ui::STATUS_BAR_HEIGHT
+            })
             .count();
         assert_eq!(
-            conn_count, 1,
-            "FF14 connection status should appear once (right hero card), not duplicated in left card"
+            left_card_conn_count, 0,
+            "FF14 connection status must not be duplicated inside left craft status card"
+        );
+        let status_bar_conn_count = idle_texts
+            .iter()
+            .filter(|t| {
+                t.text.contains("已连接 FF14")
+                    && t.rect.min.y >= 820.0 - crate::ui::STATUS_BAR_HEIGHT
+            })
+            .count();
+        assert_eq!(
+            status_bar_conn_count, 1,
+            "FF14 connection status should appear cleanly once in the bottom status bar"
         );
         // Bottom text buttons "设置" / "深色外观" / "浅色外观" replaced by top-left icon buttons
         assert!(
@@ -5713,15 +5730,20 @@ mod tests {
             !texts_unid.iter().any(|t| t.text.contains("11250")),
             "unidentified live view must NEVER leak placeholder waterway limits"
         );
-        // Verify footer sync hint and capture latency never overlap horizontally
+        // Verify footer sync hint lives in left card while capture latency lives cleanly in bottom status bar
         if let (Some(hint), Some(lat)) = (
             texts_unid.iter().find(|t| t.text.contains("未同步")),
             texts_unid.iter().find(|t| t.text.ends_with("ms")),
         ) {
             assert!(
-                hint.rect.max.x + 4.0 <= lat.rect.min.x,
-                "footer sync hint {:?} overlapped latency {:?}",
+                !hint.rect.intersects(lat.rect),
+                "footer sync hint {:?} must never overlap capture latency {:?}",
                 hint.rect,
+                lat.rect
+            );
+            assert!(
+                lat.rect.min.y >= 820.0 - crate::ui::STATUS_BAR_HEIGHT,
+                "capture latency must live in the bottom status bar, got {:?}",
                 lat.rect
             );
         }
@@ -6685,5 +6707,463 @@ mod tests {
                 img.save(&p).expect("save fix816-replay-steps.png");
             }
         }
+    }
+
+    #[test]
+    fn fix820_equal_height_upper_cards_status_bar_commit_hash_and_clean_sidebar() {
+        // 1. CLI --version banner with and without commit hash
+        let mut id_with_hash = current_build_identity();
+        id_with_hash.version = "0.1.0".to_string();
+        id_with_hash.commit = Some("f605daf1234567890abcdef1234567890abcdef1".to_string());
+        let banner_with = format_version_banner(&id_with_hash);
+        assert_eq!(
+            banner_with.lines().next(),
+            Some("icexiv-craft-helper 0.1.0 (f605daf)"),
+            "CLI --version headline must match `icexiv-craft-helper 0.1.0 (<short>)`: {banner_with}"
+        );
+
+        let mut id_without_hash = id_with_hash.clone();
+        id_without_hash.commit = None;
+        let banner_without = format_version_banner(&id_without_hash);
+        assert_eq!(
+            banner_without.lines().next(),
+            Some("icexiv-craft-helper 0.1.0"),
+            "CLI --version headline without hash must omit parens: {banner_without}"
+        );
+
+        // 2. Settings -> Model tab updater version badge shows `v0.1.0 · <short>`
+        let mut settings_model = AppState::audit_settings_state(false);
+        settings_model.settings_tab = state::SettingsTab::Model;
+        let expected_badge = settings_model.version_badge_text();
+        assert!(
+            expected_badge.starts_with("v0.1.0 · "),
+            "settings updater badge must include short commit hash: {expected_badge}"
+        );
+        let (_, out_settings) = render_audit::render_state_to_image(&mut settings_model, 1180, 900);
+        let settings_texts = render_audit::collect_text_shapes(&out_settings);
+        assert!(
+            settings_texts.iter().any(|t| t.text == expected_badge),
+            "settings updater card must display '{expected_badge}'"
+        );
+
+        // Helper to locate painted left & right upper card RectShapes from FullOutput
+        let find_upper_cards =
+            |out: &eframe::egui::FullOutput, p: crate::theme::Palette, width: u32| {
+                let rects = render_audit::collect_rect_shapes(out);
+                let radius = eframe::egui::CornerRadius::same(crate::theme::RADIUS_CARD);
+                let main_left = crate::ui::SIDEBAR_WIDTH;
+                let mid_x = main_left + (width as f32 - main_left) * 0.44;
+                let mut candidates: Vec<eframe::egui::Rect> = rects
+                    .into_iter()
+                    .filter(|r| {
+                        r.fill == p.surface
+                            && r.stroke_color == p.border
+                            && r.corner_radius == radius
+                            && r.rect.min.x >= main_left
+                            && r.rect.height() >= 250.0
+                            && r.rect.width() < (width as f32 - main_left) * 0.75
+                    })
+                    .map(|r| r.rect)
+                    .collect();
+                candidates.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+                let left = candidates
+                    .iter()
+                    .copied()
+                    .find(|r| r.center().x < mid_x)
+                    .expect("left upper card rect must be painted");
+                let right = candidates
+                    .iter()
+                    .copied()
+                    .find(|r| r.center().x >= mid_x)
+                    .expect("right upper card rect must be painted");
+                (left, right)
+            };
+
+        let banned_status_words = ["GCD 驱动", "仅工次", "ICXV", "EXPV", "旧版模型"];
+
+        let assert_case = |label: &str,
+                           state: &mut AppState,
+                           w: u32,
+                           h: u32,
+                           expect_conn: &str,
+                           expect_ms: Option<&str>,
+                           expect_version: &str|
+         -> image::RgbaImage {
+            let p = state.palette();
+            let (img, out) = render_audit::render_state_to_image(state, w, h);
+            let (left_rect, right_rect) = find_upper_cards(&out, p, w);
+            assert!(
+                (left_rect.min.y - right_rect.min.y).abs() <= 0.5,
+                "{label}: upper cards min.y mismatch: left={left_rect:?}, right={right_rect:?}"
+            );
+            assert!(
+                (left_rect.max.y - right_rect.max.y).abs() <= 0.5,
+                "{label}: upper cards max.y mismatch: left={left_rect:?}, right={right_rect:?}"
+            );
+
+            let texts = render_audit::collect_text_shapes(&out);
+            let bar_top = h as f32 - crate::ui::STATUS_BAR_HEIGHT;
+
+            // Sidebar top header must NOT show old `v0.1.0` version label
+            assert!(
+                texts.iter().any(|t| {
+                    t.text == "icexiv-craft-helper"
+                        && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH
+                        && t.rect.max.y <= 60.0
+                }),
+                "{label}: sidebar title must remain visible at top-left"
+            );
+            assert!(
+                texts.iter().all(|t| {
+                    !(t.rect.max.x <= crate::ui::SIDEBAR_WIDTH
+                        && t.rect.max.y <= 60.0
+                        && t.text.starts_with("v0."))
+                }),
+                "{label}: old version string must be removed from sidebar top-left header"
+            );
+
+            // Bottom 24px status bar: visible, unoccluded, clean copy, zero overlap
+            let bar_texts: Vec<_> = texts
+                .iter()
+                .filter(|t| t.rect.min.y >= bar_top - 1.0 && t.rect.max.y <= h as f32 + 1.0)
+                .collect();
+            for bt in &bar_texts {
+                for bad in banned_status_words {
+                    assert!(
+                        !bt.text.contains(bad),
+                        "{label}: status bar must never contain invented copy '{bad}': {:?}",
+                        bt.text
+                    );
+                }
+            }
+            let conn_item = bar_texts
+                .iter()
+                .find(|t| t.text == expect_conn)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{label}: status bar missing '{expect_conn}'; got {:?}",
+                        bar_texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+                    )
+                });
+            let ver_item = bar_texts
+                .iter()
+                .find(|t| t.text == expect_version)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{label}: status bar missing version '{expect_version}'; got {:?}",
+                        bar_texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+                    )
+                });
+            assert!(
+                conn_item.rect.max.x + 8.0 <= ver_item.rect.min.x,
+                "{label}: status bar left {:?} overlapped right {:?}",
+                conn_item.rect,
+                ver_item.rect
+            );
+            if let Some(ms) = expect_ms {
+                let ms_item = bar_texts.iter().find(|t| t.text == ms).unwrap_or_else(|| {
+                    panic!(
+                        "{label}: status bar missing capture latency '{ms}'; got {:?}",
+                        bar_texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+                    )
+                });
+                assert!(
+                    ms_item.rect.max.x + 8.0 <= ver_item.rect.min.x,
+                    "{label}: status bar latency {:?} overlapped version {:?}",
+                    ms_item.rect,
+                    ver_item.rect
+                );
+                // Capture latency must NOT remain inside the left crafter stats card!
+                assert!(
+                    texts.iter().all(|t| {
+                        !(t.text.ends_with("ms")
+                            && t.rect.min.x >= left_rect.min.x
+                            && t.rect.max.x <= left_rect.max.x
+                            && t.rect.min.y >= left_rect.min.y
+                            && t.rect.max.y <= left_rect.max.y)
+                    }),
+                    "{label}: capture latency must be moved out of left card into bottom status bar"
+                );
+            }
+            img
+        };
+
+        let ver_with_hash = AppState::audit_live_state(false, false).version_badge_text();
+
+        // Case 1: Idle Light (connected) 1180x820
+        let mut idle_light = AppState::audit_live_idle_state(false);
+        assert_case(
+            "idle-light-1180",
+            &mut idle_light,
+            1180,
+            820,
+            "已连接 FF14 (3366×1319)",
+            Some("· 10.8ms"),
+            &ver_with_hash,
+        );
+
+        // Case 2: Idle Dark (disconnected, gray status dot) 1180x820
+        let mut idle_dark = AppState::audit_live_idle_state(true);
+        idle_dark.live.window_connected = false;
+        idle_dark.live.frame_size = None;
+        idle_dark.live.capture_ms = None;
+        idle_dark.live.window_status_text = "请启动 FF14 游戏窗口".to_string();
+        let img_dark_idle = assert_case(
+            "idle-dark-disconnected-1180",
+            &mut idle_dark,
+            1180,
+            820,
+            "未检测到 FF14",
+            None,
+            &ver_with_hash,
+        );
+
+        // Case 3: Idle Paused 1180x820
+        let mut idle_paused = AppState::audit_live_idle_state(false);
+        idle_paused.live.monitoring = false;
+        idle_paused.live.window_connected = false;
+        idle_paused.live.capture_ms = None;
+        assert_case(
+            "idle-paused-1180",
+            &mut idle_paused,
+            1180,
+            820,
+            "监控已暂停",
+            None,
+            &ver_with_hash,
+        );
+
+        // Case 4: Identifying recipe 1180x820
+        let mut identifying = AppState::audit_live_state(false, false);
+        identifying.live.recipe_identified = false;
+        identifying.live.recommendations.clear();
+        assert_case(
+            "identifying-1180",
+            &mut identifying,
+            1180,
+            820,
+            "已连接 FF14 (3366×1319)",
+            Some("· 11.4ms"),
+            &ver_with_hash,
+        );
+
+        // Case 5: Active crafting without buffs 1180x820
+        let mut active_nobuff = AppState::audit_live_state(false, false);
+        active_nobuff.live.active_buffs.clear();
+        assert_case(
+            "active-nobuff-1180",
+            &mut active_nobuff,
+            1180,
+            820,
+            "已连接 FF14 (3366×1319)",
+            Some("· 11.4ms"),
+            &ver_with_hash,
+        );
+
+        // Case 6: Active crafting Light with Buffs + #2/#3 alts 1180x820
+        let mut active_light = AppState::audit_live_state(false, false);
+        active_light.overlay_enabled = true;
+        if std::env::var_os("ICEXIV_DUMP_FIX820_PNG_DIR").is_some() {
+            active_light.prefetch_visible_icons_blocking(std::time::Duration::from_secs(4));
+        }
+        let img_light_active = assert_case(
+            "active-light-1180",
+            &mut active_light,
+            1180,
+            820,
+            "已连接 FF14 (3366×1319)",
+            Some("· 11.4ms"),
+            &ver_with_hash,
+        );
+
+        // Case 7: Active crafting with multi-line buffs (7 buffs) + #2/#3 alts 1180x820
+        let mut active_multibuff = AppState::audit_live_state(false, false);
+        active_multibuff.live.active_buffs = vec![
+            "内静 10".to_string(),
+            "改革 4".to_string(),
+            "崇敬 4".to_string(),
+            "掌握 7".to_string(),
+            "俭约 4".to_string(),
+            "阔步 1".to_string(),
+            "最终确认 5".to_string(),
+        ];
+        assert_case(
+            "active-multibuff-1180",
+            &mut active_multibuff,
+            1180,
+            820,
+            "已连接 FF14 (3366×1319)",
+            Some("· 11.4ms"),
+            &ver_with_hash,
+        );
+
+        // Case 8: Narrow window 960x680 (idle & active multi-line buffs + #2/#3 alts)
+        let mut narrow_idle = AppState::audit_live_idle_state(false);
+        assert_case(
+            "narrow-idle-960x680",
+            &mut narrow_idle,
+            960,
+            680,
+            "已连接 FF14 (3366×1319)",
+            Some("· 10.8ms"),
+            &ver_with_hash,
+        );
+        assert_case(
+            "narrow-active-multibuff-960x680",
+            &mut active_multibuff,
+            960,
+            680,
+            "已连接 FF14 (3366×1319)",
+            Some("· 11.4ms"),
+            &ver_with_hash,
+        );
+
+        // Case 9: Clean fallback when commit hash is absent
+        let mut no_hash = AppState::audit_live_idle_state(false);
+        no_hash.identity.commit = None;
+        assert_case(
+            "no-hash-fallback-1180",
+            &mut no_hash,
+            1180,
+            820,
+            "已连接 FF14 (3366×1319)",
+            Some("· 10.8ms"),
+            "v0.1.0",
+        );
+
+        if let Ok(dump_dir) = std::env::var("ICEXIV_DUMP_FIX820_PNG_DIR") {
+            let dir = PathBuf::from(dump_dir);
+            std::fs::create_dir_all(&dir).expect("create fix820 dump dir");
+            img_light_active
+                .save(dir.join("fix820-statusbar-light-active.png"))
+                .expect("save fix820-statusbar-light-active.png");
+            img_dark_idle
+                .save(dir.join("fix820-statusbar-dark-idle.png"))
+                .expect("save fix820-statusbar-dark-idle.png");
+        }
+    }
+
+    #[test]
+    fn fix820_sticky_topbar_stays_fixed_on_scroll_across_live_replay_and_settings() {
+        let find_y = |texts: &[render_audit::CollectedText], needle: &str| -> f32 {
+            texts
+                .iter()
+                .find(|t| t.text == needle || t.text.contains(needle))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected text '{needle}' not found; saw {:?}",
+                        texts.iter().take(40).map(|t| &t.text).collect::<Vec<_>>()
+                    )
+                })
+                .rect
+                .min
+                .y
+        };
+
+        // 1. Replay view with a long 26-step timeline table scrolling downward at 1180x620
+        let mut replay = AppState::audit_live_replay_state(false);
+        if let Some(ref mut rec) = replay.selected_replay_record {
+            let base = rec.steps.first().cloned().expect("replay base step");
+            rec.steps = (1..=26u16)
+                .map(|idx| {
+                    let mut st = base.clone();
+                    st.seq = idx;
+                    st.step = idx;
+                    st.progress = u32::from(idx) * 400;
+                    st.quality = u32::from(idx) * 1100;
+                    st.is_terminal = idx == 26;
+                    st
+                })
+                .collect();
+            rec.total_steps = 25;
+        }
+        let scroll_pt = eframe::egui::pos2(720.0, 340.0);
+        let (before_replay, after_replay) = render_audit::render_state_before_and_after_scroll(
+            &mut replay,
+            1180,
+            620,
+            scroll_pt,
+            -120.0,
+        );
+        let b_rep_texts = render_audit::collect_text_shapes(&before_replay);
+        let a_rep_texts = render_audit::collect_text_shapes(&after_replay);
+        let topbar_y_before = find_y(&b_rep_texts, "暂停监控");
+        let topbar_y_after = find_y(&a_rep_texts, "暂停监控");
+        let model_y_before = find_y(&b_rep_texts, "模型：");
+        let model_y_after = find_y(&a_rep_texts, "模型：");
+        let chart_hdr_before = find_y(&b_rep_texts, "复盘走势");
+        let chart_hdr_after = find_y(&a_rep_texts, "复盘走势");
+        assert!(
+            chart_hdr_after < chart_hdr_before - 40.0,
+            "replay content must scroll upward: before={chart_hdr_before}, after={chart_hdr_after}"
+        );
+        assert!(
+            (topbar_y_after - topbar_y_before).abs() <= 0.5 && topbar_y_after < 60.0,
+            "replay sticky topbar must stay fixed: before={topbar_y_before}, after={topbar_y_after}"
+        );
+        assert!(
+            (model_y_after - model_y_before).abs() <= 0.5,
+            "replay sticky topbar model selector must stay fixed: before={model_y_before}, after={model_y_after}"
+        );
+        let bar_y_after = find_y(&a_rep_texts, "已连接 FF14");
+        assert!(
+            bar_y_after >= 620.0 - crate::ui::STATUS_BAR_HEIGHT - 1.0,
+            "status bar must remain pinned at bottom after replay scroll: y={bar_y_after}"
+        );
+
+        // 2. Live page in a short narrow viewport (960x480) scrolling downward
+        let mut live_short = AppState::audit_live_state(false, false);
+        let (before_live, after_live) = render_audit::render_state_before_and_after_scroll(
+            &mut live_short,
+            960,
+            480,
+            eframe::egui::pos2(600.0, 280.0),
+            -110.0,
+        );
+        let b_live_texts = render_audit::collect_text_shapes(&before_live);
+        let a_live_texts = render_audit::collect_text_shapes(&after_live);
+        let live_top_before = find_y(&b_live_texts, "暂停监控");
+        let live_top_after = find_y(&a_live_texts, "暂停监控");
+        let live_body_before = find_y(&b_live_texts, "作业 5634");
+        let live_body_after = find_y(&a_live_texts, "作业 5634");
+        assert!(
+            live_body_after < live_body_before - 40.0,
+            "live short viewport content must scroll upward: before={live_body_before}, after={live_body_after}"
+        );
+        assert!(
+            (live_top_after - live_top_before).abs() <= 0.5 && live_top_after < 60.0,
+            "live sticky topbar must stay fixed when scrolling short viewport: before={live_top_before}, after={live_top_after}"
+        );
+
+        // 3. Settings page scrolling downward at 1180x480 keeps both topbar & settings tabs sticky
+        let mut settings_short = AppState::audit_settings_state(false);
+        settings_short.settings_tab = state::SettingsTab::Advanced;
+        let (before_set, after_set) = render_audit::render_state_before_and_after_scroll(
+            &mut settings_short,
+            1180,
+            480,
+            eframe::egui::pos2(720.0, 300.0),
+            -110.0,
+        );
+        let b_set_texts = render_audit::collect_text_shapes(&before_set);
+        let a_set_texts = render_audit::collect_text_shapes(&after_set);
+        let set_top_before = find_y(&b_set_texts, "开始监控");
+        let set_top_after = find_y(&a_set_texts, "开始监控");
+        let set_hdr_before = find_y(&b_set_texts, "返回实时助手");
+        let set_hdr_after = find_y(&a_set_texts, "返回实时助手");
+        let set_body_before = find_y(&b_set_texts, "匿名数据反馈");
+        let set_body_after = find_y(&a_set_texts, "匿名数据反馈");
+        assert!(
+            set_body_after < set_body_before - 40.0,
+            "settings content must scroll upward: before={set_body_before}, after={set_body_after}"
+        );
+        assert!(
+            (set_top_after - set_top_before).abs() <= 0.5,
+            "settings sticky topbar must stay fixed: before={set_top_before}, after={set_top_after}"
+        );
+        assert!(
+            (set_hdr_after - set_hdr_before).abs() <= 0.5,
+            "settings tab header bar must stay fixed: before={set_hdr_before}, after={set_hdr_after}"
+        );
     }
 }

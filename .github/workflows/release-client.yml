@@ -115,6 +115,7 @@ jobs:
             libxcb-xfixes0-dev
       - name: Build icexiv-craft-helper release binary
         env:
+          ICEXIV_BUILD_COMMIT: ${{ github.sha }}
           ICEXIV_CRAFT_HELPER_BUILD_VERSION: ${{ needs.plan.outputs.version }}
           ICEXIV_CRAFT_HELPER_BUILD_CHANNEL: ${{ needs.plan.outputs.channel }}
           ICEXIV_CRAFT_HELPER_BUILD_COMMIT: ${{ github.sha }}
@@ -169,6 +170,7 @@ jobs:
           rustup target list --installed
       - name: Build, verify, and package macos-aarch64
         env:
+          ICEXIV_BUILD_COMMIT: ${{ github.sha }}
           ICEXIV_CRAFT_HELPER_BUILD_VERSION: ${{ needs.plan.outputs.version }}
           ICEXIV_CRAFT_HELPER_BUILD_CHANNEL: ${{ needs.plan.outputs.channel }}
           ICEXIV_CRAFT_HELPER_BUILD_COMMIT: ${{ github.sha }}
@@ -213,6 +215,7 @@ jobs:
           retention-days: 7
       - name: Build, verify, and package macos-x86_64
         env:
+          ICEXIV_BUILD_COMMIT: ${{ github.sha }}
           ICEXIV_CRAFT_HELPER_BUILD_VERSION: ${{ needs.plan.outputs.version }}
           ICEXIV_CRAFT_HELPER_BUILD_CHANNEL: ${{ needs.plan.outputs.channel }}
           ICEXIV_CRAFT_HELPER_BUILD_COMMIT: ${{ github.sha }}

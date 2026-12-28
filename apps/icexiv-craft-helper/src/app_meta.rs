@@ -7,6 +7,19 @@ use updater::{BuildIdentity, MirrorSource, UpdaterConfig};
 pub const APP_NAME: &str = "icexiv-craft-helper";
 pub const APP_OVERLAY_NAMESPACE: &str = "icexiv-craft-helper-overlay";
 
+/// Short compile-time git commit hash (7 chars, plus `-dirty` when built from a dirty local tree),
+/// or empty string when git metadata is unavailable.
+pub const APP_COMMIT_SHORT: &str = match option_env!("ICEXIV_EMBEDDED_COMMIT_SHORT") {
+    Some(v) => v,
+    None => "",
+};
+
+/// Full compile-time git commit SHA (40 hex chars when available), or empty string when unavailable.
+pub const APP_COMMIT_FULL: &str = match option_env!("ICEXIV_EMBEDDED_COMMIT_FULL") {
+    Some(v) => v,
+    None => "",
+};
+
 /// Domestic primary release manifest endpoint (`icexiv.top`).
 pub const CN_LATEST_URL: &str = "https://icexiv.top/downloads/icexiv-craft-helper.json";
 
@@ -22,12 +35,79 @@ pub const GITHUB_LATEST_URL: &str =
 pub const GITHUB_DEV_LATEST_URL: &str =
     "https://github.com/icexiv/icexiv-craft/releases/download/dev-build/icexiv-craft-helper.json";
 
-/// Build compile-time [`BuildIdentity`] from `ICEXIV_CRAFT_HELPER_BUILD_*` env vars.
+pub fn app_commit_short() -> Option<&'static str> {
+    let trimmed = APP_COMMIT_SHORT.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+pub fn app_commit_full() -> Option<&'static str> {
+    let trimmed = APP_COMMIT_FULL.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+pub fn shorten_commit_hash(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(stem) = trimmed.strip_suffix("-dirty") {
+        let short: String = stem.chars().take(7).collect();
+        format!("{short}-dirty")
+    } else {
+        trimmed.chars().take(7).collect()
+    }
+}
+
+/// Resolve the displayable short commit hash for a [`BuildIdentity`], preserving any `-dirty`
+/// suffix embedded by `build.rs` when the identity matches the current binary's commit.
+pub fn identity_commit_short(identity: &BuildIdentity) -> Option<String> {
+    let id_commit = identity
+        .commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if let Some(embedded_full) = app_commit_full()
+        && id_commit.eq_ignore_ascii_case(embedded_full)
+        && let Some(embedded_short) = app_commit_short()
+    {
+        return Some(embedded_short.to_string());
+    }
+    Some(shorten_commit_hash(id_commit))
+}
+
+/// Format CLI `--version` headline:
+/// - with hash: `icexiv-craft-helper 0.1.0 (f605daf)`
+/// - without hash: `icexiv-craft-helper 0.1.0`
+pub fn format_cli_version_line(version: &str, commit_short: Option<&str>) -> String {
+    let ver = version.trim().trim_start_matches('v');
+    match commit_short.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(short) => format!("{APP_NAME} {ver} ({short})"),
+        None => format!("{APP_NAME} {ver}"),
+    }
+}
+
+/// Format UI version badge (bottom status bar & Settings updater card):
+/// - with hash: `v0.1.0 · f605daf`
+/// - without hash: `v0.1.0`
+pub fn format_version_badge(version: &str, commit_short: Option<&str>) -> String {
+    let trimmed = version.trim();
+    let base = if trimmed.starts_with("dev") || trimmed.starts_with("nightly") {
+        trimmed.to_string()
+    } else {
+        format!("v{}", trimmed.trim_start_matches('v'))
+    };
+    match commit_short.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(short) => format!("{base} · {short}"),
+        None => base,
+    }
+}
+
+/// Build compile-time [`BuildIdentity`] from `ICEXIV_CRAFT_HELPER_BUILD_*` env vars,
+/// automatically falling back to `build.rs`-embedded git commit metadata.
 pub fn current_build_identity() -> BuildIdentity {
     let exe = std::env::current_exe().ok();
     BuildIdentity::from_metadata(
         option_env!("ICEXIV_CRAFT_HELPER_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
-        option_env!("ICEXIV_CRAFT_HELPER_BUILD_COMMIT").filter(|s| !s.is_empty()),
+        option_env!("ICEXIV_CRAFT_HELPER_BUILD_COMMIT")
+            .filter(|s| !s.is_empty())
+            .or_else(app_commit_full),
         option_env!("ICEXIV_CRAFT_HELPER_BUILD_CHANNEL"),
         option_env!("ICEXIV_CRAFT_HELPER_BUILD_NUMBER").and_then(|v| v.parse().ok()),
         option_env!("ICEXIV_CRAFT_HELPER_BUILD_ATTEMPT").and_then(|v| v.parse().ok()),
@@ -143,8 +223,53 @@ mod tests {
     use platform::{WindowInfo, score_window_candidate};
 
     use super::{
-        ffxiv_window_selector_linux, ffxiv_window_selector_macos, ffxiv_window_selector_windows,
+        APP_COMMIT_FULL, APP_COMMIT_SHORT, ffxiv_window_selector_linux,
+        ffxiv_window_selector_macos, ffxiv_window_selector_windows, format_cli_version_line,
+        format_version_badge, shorten_commit_hash,
     };
+
+    #[test]
+    fn commit_hash_formatting_and_build_embedding() {
+        assert_eq!(
+            format_cli_version_line("0.1.0", Some("f605daf")),
+            "icexiv-craft-helper 0.1.0 (f605daf)"
+        );
+        assert_eq!(
+            format_cli_version_line("0.1.0", None),
+            "icexiv-craft-helper 0.1.0"
+        );
+        assert_eq!(
+            format_cli_version_line("v0.1.0", Some("")),
+            "icexiv-craft-helper 0.1.0"
+        );
+        assert_eq!(
+            format_version_badge("0.1.0", Some("f605daf")),
+            "v0.1.0 · f605daf"
+        );
+        assert_eq!(format_version_badge("0.1.0", None), "v0.1.0");
+        assert_eq!(
+            format_version_badge("dev-build", Some("f605daf")),
+            "dev-build · f605daf"
+        );
+        assert_eq!(
+            shorten_commit_hash("f605daf1234567890abcdef1234567890abcdef1"),
+            "f605daf"
+        );
+        assert_eq!(
+            shorten_commit_hash("f605daf1234567890-dirty"),
+            "f605daf-dirty"
+        );
+        // Inside this git workspace, build.rs must embed both short and full commit hashes.
+        assert!(
+            APP_COMMIT_SHORT.len() >= 7,
+            "APP_COMMIT_SHORT must be embedded from git: {APP_COMMIT_SHORT:?}"
+        );
+        assert_eq!(
+            APP_COMMIT_FULL.len(),
+            40,
+            "APP_COMMIT_FULL must be a 40-char SHA: {APP_COMMIT_FULL:?}"
+        );
+    }
 
     fn mk_win(
         class: &str,

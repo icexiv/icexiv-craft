@@ -18,6 +18,9 @@ use crate::theme::{
 /// Fixed minimalist sidebar width (never folds or mutates across window widths).
 pub const SIDEBAR_WIDTH: f32 = 224.0;
 
+/// Fixed minimalist global bottom status bar height.
+pub const STATUS_BAR_HEIGHT: f32 = 24.0;
+
 /// Desktop scroll source: allow wheel/trackpad + scrollbar drag, strictly disable left-click drag-to-scroll.
 pub const DESKTOP_SCROLL_SOURCE: egui::scroll_area::ScrollSource =
     egui::scroll_area::ScrollSource {
@@ -40,6 +43,29 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
             actions.push(Message::SelectLiveSession);
         }
     }
+
+    // Persistent minimalist 24px bottom status bar (full width, 1px top divider, light/dark adaptive)
+    let status_bar_bg = if p.dark { p.sidebar_bg } else { p.surface_alt };
+    egui::TopBottomPanel::bottom("status_bar")
+        .resizable(false)
+        .exact_height(STATUS_BAR_HEIGHT)
+        .frame(
+            egui::Frame::new()
+                .fill(status_bar_bg)
+                .stroke(egui::Stroke::NONE)
+                .inner_margin(egui::Margin::symmetric(12, 0)),
+        )
+        .show(ctx, |ui| {
+            let panel_rect = ui.max_rect().expand2(egui::vec2(12.0, 0.0));
+            ui.painter().line_segment(
+                [
+                    egui::pos2(panel_rect.min.x, panel_rect.min.y + 0.5),
+                    egui::pos2(panel_rect.max.x, panel_rect.min.y + 0.5),
+                ],
+                egui::Stroke::new(1.0_f32, p.border),
+            );
+            render_status_bar(ui, state, p, &mut actions);
+        });
 
     // Minimalist bottom sandbox control bar — ONLY rendered in `--sim` mode (zero footprint in production)
     if state.sim_mode {
@@ -66,7 +92,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
     }
 
     // Unified minimalist fixed-width left sidebar:
-    // Top pinned live item + scrollable recent SQLite history list + bottom Settings & theme footer
+    // Top pinned live item + scrollable recent SQLite history list
     egui::SidePanel::left("icexiv_sidebar")
         .resizable(false)
         .exact_width(SIDEBAR_WIDTH)
@@ -89,14 +115,22 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
             render_sidebar(ui, state, p, &mut actions);
         });
 
-    // Main Central Workspace
+    // Main Central Workspace: sticky top control bar + independently scrollable content area
     egui::CentralPanel::default()
-        .frame(
-            egui::Frame::new()
-                .fill(p.bg)
-                .inner_margin(egui::Margin::same(14)),
-        )
+        .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin {
+            left: 14,
+            right: 14,
+            top: 14,
+            bottom: 10,
+        }))
         .show(ctx, |ui| {
+            live::topbar_card(ui, state, p, &mut actions);
+            if state.page == NavPage::Settings {
+                ui.add_space(10.0);
+                settings::settings_header_bar(ui, state, p, &mut actions);
+            }
+            ui.add_space(10.0);
+
             if let Some(notice) = state.notice_banner.clone() {
                 let (frame, fg) = if notice.is_error {
                     (danger_frame(p), p.danger)
@@ -118,7 +152,12 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
             }
 
             egui::ScrollArea::vertical()
-                .id_salt(("central_scroll", state.page, state.settings_tab))
+                .id_salt((
+                    "central_scroll",
+                    state.page,
+                    state.settings_tab,
+                    state.chart_mode,
+                ))
                 .scroll_source(DESKTOP_SCROLL_SOURCE)
                 .animated(!state.scroll_to_ffxiv_paths)
                 .auto_shrink([false, false])
@@ -137,12 +176,138 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
+fn render_status_bar(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Vec<Message>) {
+    let connected = state.live.monitoring && state.live.window_connected;
+    let dot_color = if connected { p.progress } else { p.text_muted };
+    let conn_label = if !state.live.monitoring {
+        "监控已暂停".to_string()
+    } else if state.live.window_connected {
+        if let Some((w, h)) = state.live.frame_size.filter(|(w, h)| *w > 0 && *h > 0) {
+            format!("已连接 FF14 ({w}×{h})")
+        } else {
+            "已连接 FF14".to_string()
+        }
+    } else {
+        "未检测到 FF14".to_string()
+    };
+    let capture_ms_label = state
+        .live
+        .monitoring
+        .then_some(state.live.capture_ms)
+        .flatten()
+        .map(|ms| format!("· {ms:.1}ms"));
+
+    let left_tip = format!(
+        "抓帧后端: {} · 缩放: {:.2}x",
+        state.live.capture_backend_label, state.live.buffer_to_game_scale
+    );
+
+    let version_text = state.version_badge_text();
+    let version_tip = if let Some(full_sha) = state
+        .identity
+        .commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("Commit: {full_sha}\n点击复制版本信息")
+    } else {
+        "点击复制版本信息".to_string()
+    };
+
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+
+        // Bottom-left: connection status dot + clean connection label + capture latency (ms)
+        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(dot_rect.center(), 3.5, dot_color);
+
+        let conn_resp = ui.add(
+            egui::Label::new(
+                egui::RichText::new(&conn_label)
+                    .size(11.0)
+                    .color(if connected {
+                        p.text_secondary
+                    } else {
+                        p.text_muted
+                    }),
+            )
+            .wrap_mode(egui::TextWrapMode::Extend),
+        );
+        if connected {
+            conn_resp.on_hover_text(&left_tip);
+        }
+
+        if let Some(ms_txt) = capture_ms_label {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(ms_txt)
+                        .size(10.8)
+                        .monospace()
+                        .color(p.text_muted),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
+            )
+            .on_hover_text(&left_tip);
+        }
+
+        // Bottom-right: clickable version + short commit hash with full SHA tooltip & copy feedback
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+
+            let ver_galley = ui.fonts_mut(|f| {
+                f.layout_no_wrap(
+                    version_text.clone(),
+                    egui::FontId::monospace(10.8),
+                    p.text_muted,
+                )
+            });
+            let ver_sz = egui::vec2(ver_galley.size().x + 4.0, STATUS_BAR_HEIGHT - 2.0);
+            let (ver_rect, ver_resp) = ui.allocate_exact_size(ver_sz, egui::Sense::click());
+            if ver_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if ui.is_rect_visible(ver_rect) {
+                let fg = if ver_resp.hovered() {
+                    p.text
+                } else {
+                    p.text_muted
+                };
+                let galley = ui.fonts_mut(|f| {
+                    f.layout_no_wrap(version_text.clone(), egui::FontId::monospace(10.8), fg)
+                });
+                ui.painter().galley(
+                    egui::pos2(
+                        ver_rect.min.x + 2.0,
+                        (ver_rect.center().y - galley.size().y * 0.5).round(),
+                    ),
+                    galley,
+                    fg,
+                );
+            }
+            let ver_resp = ver_resp.on_hover_text(version_tip);
+            if ver_resp.clicked() {
+                ui.ctx().copy_text(state.version_copy_text());
+                actions.push(Message::MarkVersionCopied);
+            }
+
+            if state.version_copied_at.is_some() {
+                ui.add(
+                    egui::Label::new(egui::RichText::new("✓ 已复制").size(10.5).color(p.progress))
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            }
+        });
+    });
+}
+
 fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut Vec<Message>) {
     let nav_w = ui.available_width();
 
-    // Clean restrained brand header with pixel-exact shared vertical centerline across
-    // the 2-line title/version stack and both 26x26 vector icon buttons.
-    let (header_rect, _) = ui.allocate_exact_size(egui::vec2(nav_w, 36.0), egui::Sense::hover());
+    // Clean restrained single-line brand header (version moved to bottom-right status bar)
+    // with pixel-exact shared vertical centerline across title and both 26x26 vector icon buttons.
+    let (header_rect, _) = ui.allocate_exact_size(egui::vec2(nav_w, 30.0), egui::Sense::hover());
     let center_y = header_rect.center().y.round();
 
     if ui.is_rect_visible(header_rect) {
@@ -153,25 +318,10 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
                 p.text,
             )
         });
-        let ver_galley = ui.fonts_mut(|f| {
-            f.layout_no_wrap(
-                format!("v{}", state.identity.version),
-                egui::FontId::monospace(10.5),
-                p.text_muted,
-            )
-        });
-        let text_gap = 1.5_f32;
-        let stack_h = title_galley.size().y + text_gap + ver_galley.size().y;
-        let top_y = (center_y - stack_h * 0.5).round();
+        let top_y = (center_y - title_galley.size().y * 0.5).round();
         let text_x = header_rect.min.x + 2.0;
-        let title_h = title_galley.size().y;
         ui.painter()
             .galley(egui::pos2(text_x, top_y), title_galley, p.text);
-        ui.painter().galley(
-            egui::pos2(text_x, top_y + title_h + text_gap),
-            ver_galley,
-            p.text_muted,
-        );
     }
 
     let btn_sz = 26.0_f32;

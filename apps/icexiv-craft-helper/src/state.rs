@@ -776,6 +776,7 @@ pub enum Message {
     SetTelemetryOptIn(bool),
     ToggleTelemetryPreview,
     DismissBanner,
+    MarkVersionCopied,
     // Interactive --sim sandbox controls (only emitted when state.sim_mode == true)
     SimSelectScene(SimScene),
     SimStepRecommended,
@@ -873,6 +874,7 @@ pub struct AppState {
     pub telemetry: TelemetryManager,
     pub telemetry_preview_expanded: bool,
     pub notice_banner: Option<NoticeBanner>,
+    pub version_copied_at: Option<Instant>,
     // Async CDN + disk + memory FFXIV item icon cache
     pub icon_cache: ItemIconCache,
     // Strictly isolated mode (tests / --render-audit / --render-qa): never touches user XDG dirs
@@ -1073,6 +1075,7 @@ impl AppState {
             telemetry_preview_expanded: false,
             notice_banner: updated_from
                 .map(|v| NoticeBanner::info(format!("已从 v{v} 原子更新至当前版本"))),
+            version_copied_at: None,
             icon_cache: if isolated_mode {
                 ItemIconCache::with_dir(
                     crate::config::test_isolated_root_dir()
@@ -1465,11 +1468,44 @@ impl AppState {
             self.confirm_delete_replay_at = None;
             ctx.request_repaint();
         }
+        if let Some(copied_at) = self.version_copied_at {
+            if now.saturating_duration_since(copied_at) >= Duration::from_secs(2) {
+                self.version_copied_at = None;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
         if self.confirm_clear_history_at.is_some()
             || self.confirm_clear_chart_at.is_some()
             || self.confirm_delete_replay_at.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    /// Formatted version badge for the status bar & Settings updater card:
+    /// `v0.1.0 · f605daf` (or `v0.1.0` when commit hash is unavailable).
+    pub fn version_badge_text(&self) -> String {
+        let short = crate::app_meta::identity_commit_short(&self.identity);
+        crate::app_meta::format_version_badge(&self.identity.version, short.as_deref())
+    }
+
+    /// Plain version string copied to clipboard when clicking the status-bar version label.
+    pub fn version_copy_text(&self) -> String {
+        let short = crate::app_meta::identity_commit_short(&self.identity);
+        let headline =
+            crate::app_meta::format_cli_version_line(&self.identity.version, short.as_deref());
+        if let Some(full) = self
+            .identity
+            .commit
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            format!("{headline} ({full})")
+        } else {
+            headline
         }
     }
 
@@ -3715,6 +3751,9 @@ impl AppState {
             }
             Message::DismissBanner => {
                 self.notice_banner = None;
+            }
+            Message::MarkVersionCopied => {
+                self.version_copied_at = Some(Instant::now());
             }
             Message::SimSelectScene(scene) => {
                 if self.sim_mode {

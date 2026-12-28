@@ -15,6 +15,8 @@ fn main() {
     println!("cargo:rerun-if-changed=resources.rc");
     println!("cargo:rerun-if-changed=assets/icexiv-craft-helper.ico");
 
+    emit_git_commit_metadata();
+
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -295,4 +297,140 @@ fn find_gnu_windres_tool() -> Option<PathBuf> {
         "windres.exe",
         "windres",
     ])
+}
+
+fn emit_git_commit_metadata() {
+    println!("cargo:rerun-if-env-changed=ICEXIV_BUILD_COMMIT");
+    println!("cargo:rerun-if-env-changed=ICEXIV_CRAFT_HELPER_BUILD_COMMIT");
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+
+    let env_commit = [
+        "ICEXIV_BUILD_COMMIT",
+        "ICEXIV_CRAFT_HELPER_BUILD_COMMIT",
+        "GITHUB_SHA",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        env::var(key)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    });
+
+    if let Some(raw) = env_commit {
+        let short = shorten_commit(&raw);
+        println!("cargo:rustc-env=ICEXIV_EMBEDDED_COMMIT_FULL={raw}");
+        println!("cargo:rustc-env=ICEXIV_EMBEDDED_COMMIT_SHORT={short}");
+        return;
+    }
+
+    let Some(manifest_dir) = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from) else {
+        println!("cargo:rustc-env=ICEXIV_EMBEDDED_COMMIT_FULL=");
+        println!("cargo:rustc-env=ICEXIV_EMBEDDED_COMMIT_SHORT=");
+        return;
+    };
+
+    track_git_head_for_rerun(&manifest_dir);
+
+    let full = run_git(&manifest_dir, &["rev-parse", "HEAD"]).unwrap_or_default();
+    let mut short = run_git(&manifest_dir, &["rev-parse", "--short=7", "HEAD"]).unwrap_or_default();
+    if short.is_empty() && !full.is_empty() {
+        short = shorten_commit(&full);
+    }
+
+    if !short.is_empty() && is_git_dirty(&manifest_dir) && !short.ends_with("-dirty") {
+        short.push_str("-dirty");
+    }
+
+    println!("cargo:rustc-env=ICEXIV_EMBEDDED_COMMIT_FULL={full}");
+    println!("cargo:rustc-env=ICEXIV_EMBEDDED_COMMIT_SHORT={short}");
+}
+
+fn shorten_commit(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(stem) = trimmed.strip_suffix("-dirty") {
+        let short: String = stem.chars().take(7).collect();
+        format!("{short}-dirty")
+    } else {
+        trimmed.chars().take(7).collect()
+    }
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn is_git_dirty(cwd: &Path) -> bool {
+    let Ok(output) = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(cwd)
+        .output()
+    else {
+        return false;
+    };
+    output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+}
+
+fn resolve_git_path(cwd: &Path, raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw);
+    if p.is_absolute() { p } else { cwd.join(p) }
+}
+
+fn track_git_head_for_rerun(manifest_dir: &Path) {
+    let Some(git_dir_raw) = run_git(manifest_dir, &["rev-parse", "--git-dir"]) else {
+        return;
+    };
+    let git_dir = resolve_git_path(manifest_dir, &git_dir_raw);
+    let git_common_dir = run_git(manifest_dir, &["rev-parse", "--git-common-dir"])
+        .map(|raw| resolve_git_path(manifest_dir, &raw))
+        .unwrap_or_else(|| git_dir.clone());
+
+    let head_path = git_dir.join("HEAD");
+    if head_path.is_file() {
+        println!("cargo:rerun-if-changed={}", head_path.display());
+        if let Ok(head_contents) = fs::read_to_string(&head_path)
+            && let Some(ref_rel) = head_contents.trim().strip_prefix("ref:")
+        {
+            let ref_rel = ref_rel.trim();
+            if !ref_rel.is_empty() {
+                let candidate_local = git_dir.join(ref_rel);
+                let candidate_common = git_common_dir.join(ref_rel);
+                if candidate_local.is_file() {
+                    println!("cargo:rerun-if-changed={}", candidate_local.display());
+                } else if candidate_common.is_file() {
+                    println!("cargo:rerun-if-changed={}", candidate_common.display());
+                } else if let Some(parent) = candidate_common.parent()
+                    && parent.is_dir()
+                {
+                    // When a branch ref is currently packed in `packed-refs`, the next `git commit`
+                    // creates the loose ref file inside this directory without modifying HEAD or packed-refs.
+                    println!("cargo:rerun-if-changed={}", parent.display());
+                }
+            }
+        }
+    }
+
+    let index_path = git_dir.join("index");
+    if index_path.is_file() {
+        println!("cargo:rerun-if-changed={}", index_path.display());
+    }
+
+    let packed_refs = git_common_dir.join("packed-refs");
+    if packed_refs.is_file() {
+        println!("cargo:rerun-if-changed={}", packed_refs.display());
+    }
 }

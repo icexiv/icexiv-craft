@@ -19,6 +19,45 @@ pub struct CollectedText {
 }
 
 #[cfg(test)]
+#[derive(Debug, Clone)]
+pub struct CollectedRect {
+    pub rect: egui::Rect,
+    pub fill: egui::Color32,
+    pub stroke_color: egui::Color32,
+    pub corner_radius: egui::CornerRadius,
+}
+
+#[cfg(test)]
+pub fn collect_rect_shapes(out: &egui::FullOutput) -> Vec<CollectedRect> {
+    fn walk(shape: &egui::Shape, rects: &mut Vec<CollectedRect>) {
+        match shape {
+            egui::Shape::Rect(rs) => {
+                if rs.rect.width() > 0.0 && rs.rect.height() > 0.0 {
+                    rects.push(CollectedRect {
+                        rect: rs.rect,
+                        fill: rs.fill,
+                        stroke_color: rs.stroke.color,
+                        corner_radius: rs.corner_radius,
+                    });
+                }
+            }
+            egui::Shape::Vec(list) => {
+                for s in list {
+                    walk(s, rects);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut rects = Vec::new();
+    for clipped in &out.shapes {
+        walk(&clipped.shape, &mut rects);
+    }
+    rects
+}
+
+#[cfg(test)]
 pub fn collect_text_shapes(out: &egui::FullOutput) -> Vec<CollectedText> {
     fn walk(shape: &egui::Shape, texts: &mut Vec<CollectedText>) {
         match shape {
@@ -158,8 +197,8 @@ pub fn render_state_to_image(
     let mut textures: HashMap<egui::TextureId, RgbaImage> = HashMap::new();
     let mut last_output: Option<egui::FullOutput> = None;
 
-    // 2-frame warmup so egui layout sizing caches settle cleanly.
-    for frame_idx in 0..2 {
+    // 3-frame warmup so egui layout & shared equal-height card caches converge cleanly.
+    for frame_idx in 0..3 {
         let out = ctx.run(
             make_raw_input(width, height, (frame_idx + 1) as f64 * 0.016),
             |ctx| {
@@ -175,6 +214,53 @@ pub fn render_state_to_image(
     let bg_rgba = [bg.r(), bg.g(), bg.b(), 255];
     let img = rasterize_full_output(&ctx, &out, &textures, width, height, bg_rgba);
     (img, out)
+}
+
+/// Render an `AppState` headlessly before and after applying a vertical mouse-wheel scroll delta
+/// at `pointer_pos`, returning `(before_output, after_output)` for sticky-header scroll assertions.
+#[cfg(test)]
+pub fn render_state_before_and_after_scroll(
+    state: &mut AppState,
+    width: u32,
+    height: u32,
+    pointer_pos: egui::Pos2,
+    scroll_delta_y: f32,
+) -> (egui::FullOutput, egui::FullOutput) {
+    let ctx = egui::Context::default();
+    setup_fonts(&ctx);
+    apply_theme(&ctx, state.config.theme_mode);
+
+    let mut before_out: Option<egui::FullOutput> = None;
+    for frame_idx in 0..3 {
+        let mut raw = make_raw_input(width, height, (frame_idx + 1) as f64 * 0.016);
+        raw.events.push(egui::Event::PointerMoved(pointer_pos));
+        let out = ctx.run(raw, |ctx| {
+            ui::show(ctx, state);
+        });
+        before_out = Some(out);
+    }
+
+    let mut after_out: Option<egui::FullOutput> = None;
+    for frame_idx in 3..8 {
+        let mut raw = make_raw_input(width, height, (frame_idx + 1) as f64 * 0.016);
+        raw.events.push(egui::Event::PointerMoved(pointer_pos));
+        if frame_idx == 3 {
+            raw.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, scroll_delta_y),
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let out = ctx.run(raw, |ctx| {
+            ui::show(ctx, state);
+        });
+        after_out = Some(out);
+    }
+
+    (
+        before_out.expect("before scroll output"),
+        after_out.expect("after scroll output"),
+    )
 }
 
 /// Render an `AppState` headlessly after performing a synthetic primary mouse click at `click_pos`,

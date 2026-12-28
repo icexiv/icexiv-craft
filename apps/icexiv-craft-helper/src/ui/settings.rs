@@ -18,9 +18,6 @@ use crate::theme::{
 use crate::ui::DESKTOP_SCROLL_SOURCE;
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut Vec<Message>) {
-    settings_header_bar(ui, state, p, actions);
-    ui.add_space(10.0);
-
     match state.settings_tab {
         SettingsTab::General => {
             appearance_card(ui, state, p, actions);
@@ -49,7 +46,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
     }
 }
 
-fn settings_header_bar(
+pub(crate) fn settings_header_bar(
     ui: &mut egui::Ui,
     state: &AppState,
     p: Palette,
@@ -1212,16 +1209,20 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                 )
                 .wrap_mode(egui::TextWrapMode::Extend),
             );
-            pill_badge(
-                ui,
-                &state.identity.display_version(),
-                p.text_secondary,
-                p.surface_alt,
-            )
-            .on_hover_text(format!(
-                "平台：{platform} · {}",
-                state.install_update_mode_label()
-            ));
+            let version_badge = state.version_badge_text();
+            let mut version_tip =
+                format!("平台：{platform} · {}", state.install_update_mode_label());
+            if let Some(full_sha) = state
+                .identity
+                .commit
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                version_tip = format!("Commit: {full_sha}\n{version_tip}");
+            }
+            pill_badge(ui, &version_badge, p.text_secondary, p.surface_alt)
+                .on_hover_text(version_tip);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let busy = matches!(
@@ -1298,7 +1299,7 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
             UpdaterUiState::UpToDate => {
                 pill_badge(
                     ui,
-                    &format!("当前 {} 已是最新版本", state.identity.display_version()),
+                    &format!("当前 {} 已是最新版本", state.version_badge_text()),
                     p.progress,
                     p.progress_soft,
                 );

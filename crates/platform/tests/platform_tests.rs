@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1523,7 +1523,9 @@ fn hyprland_client_matches_selector_honors_process_path_and_rejects_terminals() 
     // Same Wine wrapper IS accepted when `/proc/<pid>/cmdline` proves `ffxiv_dx11.exe`
     assert!(clients[1].matches_selector_with_process_path(
         &linux_sel,
-        Some(Path::new("/home/user/LinuxGames/ffxiv/game/ffxiv_dx11.exe")),
+        Some(std::path::Path::new(
+            "/home/user/LinuxGames/ffxiv/game/ffxiv_dx11.exe"
+        )),
     ));
     // Steam Proton client is accepted and chosen over terminal + unverified wrapper
     let resolved = resolve_target_viewport_by_selector(&clients, &monitors, &linux_sel, None)

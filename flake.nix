@@ -106,6 +106,7 @@
             // {
               inherit cargoArtifacts;
               doCheck = false;
+              ICEXIV_BUILD_COMMIT = if self ? rev then self.rev else "";
               ICEXIV_CRAFT_HELPER_BUILD_DISTRIBUTION = "nix";
               ICEXIV_CRAFT_HELPER_BUILD_VERSION = "${version}-nix.${builtins.substring 0 12 revision}";
               ICEXIV_CRAFT_HELPER_BUILD_COMMIT = if self ? rev then self.rev else "";

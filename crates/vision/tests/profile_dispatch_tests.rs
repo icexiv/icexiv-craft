@@ -691,7 +691,8 @@ fn snapshot_load_and_from_file_roundtrip() {
     assert_eq!(snap.cfg.screen_width, 1920);
     assert!(!snap.has_any_file_changed());
     assert!(!snap.reload_if_changed().expect("no-op reload"));
-    assert!(snap.timestamps().ffxiv_cfg.is_some());
+    assert!(snap.timestamps().ffxiv_cfg.0.is_some());
+    assert!(snap.timestamps().ffxiv_cfg.1.is_some());
 }
 
 #[test]

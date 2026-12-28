@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use icexiv_data::dat::{AddonData, CommonDat, FfxivCfg, HotbarData, KeybindData};
 
@@ -7,6 +7,17 @@ use crate::control::{
     ControlDat, ControlMode, DEFAULT_CHARA_PARAM_DISP, DEFAULT_EXP_DISP, HudElement,
     parse_pad_mode_from_common_bytes,
 };
+
+/// Single-file change fingerprint: `(modified_time, byte_len)`.
+/// Combining `mtime` with file byte length avoids missing same-second overwrites
+/// on coarse-granularity filesystems.
+pub type FileStamp = (Option<SystemTime>, Option<u64>);
+
+/// Default retry count for transient mid-write `.DAT` / `FFXIV.cfg` reload failures.
+pub const DEFAULT_RELOAD_MAX_RETRIES: usize = 3;
+
+/// Default backoff between transient `.DAT` / `FFXIV.cfg` reload retries.
+pub const DEFAULT_RELOAD_RETRY_BACKOFF: Duration = Duration::from_millis(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileLoadError {
@@ -42,6 +53,29 @@ pub trait DatFile: Sized {
     fn from_file(path: &Path) -> ProfileResult<Self>;
 }
 
+fn file_label(path: &Path) -> &'static str {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return "DAT";
+    };
+    if name.eq_ignore_ascii_case("FFXIV.cfg") {
+        "FFXIV.cfg"
+    } else if name.eq_ignore_ascii_case("COMMON.DAT") {
+        "COMMON.DAT"
+    } else if name.eq_ignore_ascii_case("HOTBAR.DAT") {
+        "HOTBAR.DAT"
+    } else if name.eq_ignore_ascii_case("KEYBIND.DAT") {
+        "KEYBIND.DAT"
+    } else if name.eq_ignore_ascii_case("ADDON.DAT") {
+        "ADDON.DAT"
+    } else if name.eq_ignore_ascii_case("CONTROL0.DAT") {
+        "CONTROL0.DAT"
+    } else if name.eq_ignore_ascii_case("CONTROL1.DAT") {
+        "CONTROL1.DAT"
+    } else {
+        "DAT"
+    }
+}
+
 fn read_file_bytes(path: &Path) -> ProfileResult<Vec<u8>> {
     std::fs::read(path).map_err(|source| ProfileLoadError::Io {
         path: path.display().to_string(),
@@ -49,62 +83,90 @@ fn read_file_bytes(path: &Path) -> ProfileResult<Vec<u8>> {
     })
 }
 
-fn file_mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+fn read_non_empty_file_bytes(path: &Path) -> ProfileResult<Vec<u8>> {
+    let bytes = read_file_bytes(path)?;
+    if bytes.is_empty() {
+        return Err(ProfileLoadError::InvalidFormat {
+            file: file_label(path),
+            reason: "file is empty (0 bytes; likely mid-write truncation)".to_string(),
+        });
+    }
+    Ok(bytes)
+}
+
+fn file_stamp(path: &Path) -> FileStamp {
+    match std::fs::metadata(path) {
+        Ok(meta) => (meta.modified().ok(), Some(meta.len())),
+        Err(_) => (None, None),
+    }
+}
+
+fn read_required_stamp_non_empty(path: &Path) -> ProfileResult<FileStamp> {
+    let meta = std::fs::metadata(path).map_err(|source| ProfileLoadError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if meta.len() == 0 {
+        return Err(ProfileLoadError::InvalidFormat {
+            file: file_label(path),
+            reason: "file is empty (0 bytes; likely mid-write truncation)".to_string(),
+        });
+    }
+    Ok((meta.modified().ok(), Some(meta.len())))
 }
 
 impl DatFile for FfxivCfg {
     fn from_file(path: &Path) -> ProfileResult<Self> {
-        let bytes = read_file_bytes(path)?;
+        let bytes = read_non_empty_file_bytes(path)?;
         Ok(Self::parse_bytes(&bytes)?)
     }
 }
 
 impl DatFile for CommonDat {
     fn from_file(path: &Path) -> ProfileResult<Self> {
-        let bytes = read_file_bytes(path)?;
+        let bytes = read_non_empty_file_bytes(path)?;
         Ok(Self::parse_bytes(&bytes)?)
     }
 }
 
 impl DatFile for HotbarData {
     fn from_file(path: &Path) -> ProfileResult<Self> {
-        let bytes = read_file_bytes(path)?;
+        let bytes = read_non_empty_file_bytes(path)?;
         Ok(Self::parse(&bytes)?)
     }
 }
 
 impl DatFile for KeybindData {
     fn from_file(path: &Path) -> ProfileResult<Self> {
-        let bytes = read_file_bytes(path)?;
+        let bytes = read_non_empty_file_bytes(path)?;
         Ok(Self::parse(&bytes)?)
     }
 }
 
 impl DatFile for AddonData {
     fn from_file(path: &Path) -> ProfileResult<Self> {
-        let bytes = read_file_bytes(path)?;
+        let bytes = read_non_empty_file_bytes(path)?;
         Ok(Self::parse(&bytes)?)
     }
 }
 
 impl DatFile for ControlDat {
     fn from_file(path: &Path) -> ProfileResult<Self> {
-        let bytes = read_file_bytes(path)?;
+        let bytes = read_non_empty_file_bytes(path)?;
         Self::parse_bytes(&bytes)
     }
 }
 
-/// 7 个核心配置文件的最后修改时间（用于检测 FF14 周期节流落盘或切图强刷）
+/// 7 个核心配置文件的 `(mtime, byte_len)` 变更指纹（用于检测 FF14 落盘与同秒覆写）
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileTimestamps {
-    pub ffxiv_cfg: Option<SystemTime>,
-    pub common_dat: Option<SystemTime>,
-    pub hotbar_dat: Option<SystemTime>,
-    pub keybind_dat: Option<SystemTime>,
-    pub addon_dat: Option<SystemTime>,
-    pub control0_dat: Option<SystemTime>,
-    pub control1_dat: Option<SystemTime>,
+    pub ffxiv_cfg: FileStamp,
+    pub common_dat: FileStamp,
+    pub hotbar_dat: FileStamp,
+    pub keybind_dat: FileStamp,
+    pub addon_dat: FileStamp,
+    pub control0_dat: FileStamp,
+    pub control1_dat: FileStamp,
 }
 
 /// 单个 FF14 角色的完整只读配置快照（底层二进制/文本解析来自 `icexiv-data::dat` 与本 crate 的 `control` 解析器）
@@ -128,36 +190,61 @@ pub struct FfxivProfileSnapshot {
     pub loaded_at: SystemTime,
 }
 
-fn load_with_mtime<T: DatFile>(path: &Path) -> ProfileResult<(T, Option<SystemTime>)> {
-    let modified = file_mtime(path);
+fn load_with_mtime<T: DatFile>(path: &Path) -> ProfileResult<(T, FileStamp)> {
+    let stamp = read_required_stamp_non_empty(path)?;
     let value = T::from_file(path)?;
-    Ok((value, modified))
+    Ok((value, stamp))
 }
 
 fn load_common_and_mode_with_mtime(
     path: &Path,
-) -> ProfileResult<(CommonDat, ControlMode, Option<SystemTime>)> {
-    let modified = file_mtime(path);
-    let bytes = read_file_bytes(path)?;
+) -> ProfileResult<(CommonDat, ControlMode, FileStamp)> {
+    let stamp = read_required_stamp_non_empty(path)?;
+    let bytes = read_non_empty_file_bytes(path)?;
     let common = CommonDat::parse_bytes(&bytes)?;
     let control_mode = parse_pad_mode_from_common_bytes(&bytes)?;
-    Ok((common, control_mode, modified))
+    Ok((common, control_mode, stamp))
 }
 
-fn load_optional_with_mtime<T: DatFile>(
-    path: &Path,
-) -> ProfileResult<(Option<T>, Option<SystemTime>)> {
+fn load_optional_with_mtime<T: DatFile>(path: &Path) -> ProfileResult<(Option<T>, FileStamp)> {
     match std::fs::metadata(path) {
         Ok(meta) => {
-            let modified = meta.modified().ok();
+            if meta.len() == 0 {
+                return Err(ProfileLoadError::InvalidFormat {
+                    file: file_label(path),
+                    reason: "file is empty (0 bytes; likely mid-write truncation)".to_string(),
+                });
+            }
+            let stamp = (meta.modified().ok(), Some(meta.len()));
             let value = T::from_file(path)?;
-            Ok((Some(value), modified))
+            Ok((Some(value), stamp))
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok((None, None)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok((None, (None, None))),
         Err(source) => Err(ProfileLoadError::Io {
             path: path.display().to_string(),
             source,
         }),
+    }
+}
+
+fn retry_load<T, F>(max_retries: usize, backoff: Duration, mut load_fn: F) -> ProfileResult<T>
+where
+    F: FnMut() -> ProfileResult<T>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match load_fn() {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                if attempt >= max_retries {
+                    return Err(err);
+                }
+                attempt += 1;
+                if !backoff.is_zero() {
+                    std::thread::sleep(backoff);
+                }
+            }
+        }
     }
 }
 
@@ -266,83 +353,172 @@ impl FfxivProfileSnapshot {
         }
     }
 
-    /// 快速检查核心配置文件的 `mtime` 是否有任意变化（仅轻量 `stat` 系统调用）
+    /// 快速检查核心配置文件的 `(mtime, byte_len)` 是否有任意变化（仅轻量 `stat` 系统调用）
     pub fn has_any_file_changed(&self) -> bool {
-        file_mtime(&self.config_dir.join("FFXIV.cfg")) != self.file_timestamps.ffxiv_cfg
-            || file_mtime(&self.character_dir.join("COMMON.DAT")) != self.file_timestamps.common_dat
-            || file_mtime(&self.character_dir.join("HOTBAR.DAT")) != self.file_timestamps.hotbar_dat
-            || file_mtime(&self.character_dir.join("KEYBIND.DAT"))
+        file_stamp(&self.config_dir.join("FFXIV.cfg")) != self.file_timestamps.ffxiv_cfg
+            || file_stamp(&self.character_dir.join("COMMON.DAT")) != self.file_timestamps.common_dat
+            || file_stamp(&self.character_dir.join("HOTBAR.DAT")) != self.file_timestamps.hotbar_dat
+            || file_stamp(&self.character_dir.join("KEYBIND.DAT"))
                 != self.file_timestamps.keybind_dat
-            || file_mtime(&self.character_dir.join("ADDON.DAT")) != self.file_timestamps.addon_dat
-            || file_mtime(&self.character_dir.join("CONTROL0.DAT"))
+            || file_stamp(&self.character_dir.join("ADDON.DAT")) != self.file_timestamps.addon_dat
+            || file_stamp(&self.character_dir.join("CONTROL0.DAT"))
                 != self.file_timestamps.control0_dat
-            || file_mtime(&self.character_dir.join("CONTROL1.DAT"))
+            || file_stamp(&self.character_dir.join("CONTROL1.DAT"))
                 != self.file_timestamps.control1_dat
     }
 
-    /// 仅在任一底层文件 `mtime` 发生变化时按需重载对应文件，返回是否有更新
+    /// 仅在任一底层文件 `(mtime, byte_len)` 发生变化时按需重载对应文件，返回是否有更新。
+    ///
+    /// 内置 0 字节空文件防护与瞬时截断/共享锁重试（默认最多重试 3 次，每次间隔 30ms）；
+    /// 若重试耗尽仍失败，严格保留对应字段原有有效快照与时间戳，绝不覆盖为残缺/空数据。
     pub fn reload_if_changed(&mut self) -> ProfileResult<bool> {
+        self.reload_if_changed_with_retry(DEFAULT_RELOAD_MAX_RETRIES, DEFAULT_RELOAD_RETRY_BACKOFF)
+    }
+
+    /// 可配置重试次数与退避间隔的增量安全重载入口。
+    ///
+    /// 每个发生变化的文件独立尝试最多 `1 + max_retries` 次；单文件失败时保持其既有快照与
+    /// `FileTimestamps` 不变，其余已成功更新的文件仍会生效，并在最后返回首个失败错误。
+    pub fn reload_if_changed_with_retry(
+        &mut self,
+        max_retries: usize,
+        backoff: Duration,
+    ) -> ProfileResult<bool> {
         let mut changed = false;
+        let mut first_err: Option<ProfileLoadError> = None;
 
         let cfg_path = self.config_dir.join("FFXIV.cfg");
-        if file_mtime(&cfg_path) != self.file_timestamps.ffxiv_cfg {
-            let (cfg, mtime) = load_with_mtime::<FfxivCfg>(&cfg_path)?;
-            self.cfg = cfg;
-            self.file_timestamps.ffxiv_cfg = mtime;
-            changed = true;
+        if file_stamp(&cfg_path) != self.file_timestamps.ffxiv_cfg {
+            match retry_load(max_retries, backoff, || {
+                load_with_mtime::<FfxivCfg>(&cfg_path)
+            }) {
+                Ok((cfg, stamp)) => {
+                    self.cfg = cfg;
+                    self.file_timestamps.ffxiv_cfg = stamp;
+                    changed = true;
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
         }
 
         let common_path = self.character_dir.join("COMMON.DAT");
-        if file_mtime(&common_path) != self.file_timestamps.common_dat {
-            let (common, control_mode, mtime) = load_common_and_mode_with_mtime(&common_path)?;
-            self.common = common;
-            self.control_mode = control_mode;
-            self.file_timestamps.common_dat = mtime;
-            changed = true;
+        if file_stamp(&common_path) != self.file_timestamps.common_dat {
+            match retry_load(max_retries, backoff, || {
+                load_common_and_mode_with_mtime(&common_path)
+            }) {
+                Ok((common, control_mode, stamp)) => {
+                    self.common = common;
+                    self.control_mode = control_mode;
+                    self.file_timestamps.common_dat = stamp;
+                    changed = true;
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
         }
 
         let hotbar_path = self.character_dir.join("HOTBAR.DAT");
-        if file_mtime(&hotbar_path) != self.file_timestamps.hotbar_dat {
-            let (hotbar, mtime) = load_with_mtime::<HotbarData>(&hotbar_path)?;
-            self.hotbar = hotbar;
-            self.file_timestamps.hotbar_dat = mtime;
-            changed = true;
+        if file_stamp(&hotbar_path) != self.file_timestamps.hotbar_dat {
+            match retry_load(max_retries, backoff, || {
+                load_with_mtime::<HotbarData>(&hotbar_path)
+            }) {
+                Ok((hotbar, stamp)) => {
+                    self.hotbar = hotbar;
+                    self.file_timestamps.hotbar_dat = stamp;
+                    changed = true;
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
         }
 
         let keybind_path = self.character_dir.join("KEYBIND.DAT");
-        if file_mtime(&keybind_path) != self.file_timestamps.keybind_dat {
-            let (keybind, mtime) = load_with_mtime::<KeybindData>(&keybind_path)?;
-            self.keybind = keybind;
-            self.file_timestamps.keybind_dat = mtime;
-            changed = true;
+        if file_stamp(&keybind_path) != self.file_timestamps.keybind_dat {
+            match retry_load(max_retries, backoff, || {
+                load_with_mtime::<KeybindData>(&keybind_path)
+            }) {
+                Ok((keybind, stamp)) => {
+                    self.keybind = keybind;
+                    self.file_timestamps.keybind_dat = stamp;
+                    changed = true;
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
         }
 
         let addon_path = self.character_dir.join("ADDON.DAT");
-        if file_mtime(&addon_path) != self.file_timestamps.addon_dat {
-            let (addon, mtime) = load_with_mtime::<AddonData>(&addon_path)?;
-            self.addon = addon;
-            self.file_timestamps.addon_dat = mtime;
-            changed = true;
+        if file_stamp(&addon_path) != self.file_timestamps.addon_dat {
+            match retry_load(max_retries, backoff, || {
+                load_with_mtime::<AddonData>(&addon_path)
+            }) {
+                Ok((addon, stamp)) => {
+                    self.addon = addon;
+                    self.file_timestamps.addon_dat = stamp;
+                    changed = true;
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
         }
 
         let control0_path = self.character_dir.join("CONTROL0.DAT");
-        if file_mtime(&control0_path) != self.file_timestamps.control0_dat {
-            let (control0, mtime) = load_optional_with_mtime::<ControlDat>(&control0_path)?;
-            self.control0 = control0;
-            self.file_timestamps.control0_dat = mtime;
-            changed = true;
+        if file_stamp(&control0_path) != self.file_timestamps.control0_dat {
+            match retry_load(max_retries, backoff, || {
+                load_optional_with_mtime::<ControlDat>(&control0_path)
+            }) {
+                Ok((control0, stamp)) => {
+                    self.control0 = control0;
+                    self.file_timestamps.control0_dat = stamp;
+                    changed = true;
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
         }
 
         let control1_path = self.character_dir.join("CONTROL1.DAT");
-        if file_mtime(&control1_path) != self.file_timestamps.control1_dat {
-            let (control1, mtime) = load_optional_with_mtime::<ControlDat>(&control1_path)?;
-            self.control1 = control1;
-            self.file_timestamps.control1_dat = mtime;
-            changed = true;
+        if file_stamp(&control1_path) != self.file_timestamps.control1_dat {
+            match retry_load(max_retries, backoff, || {
+                load_optional_with_mtime::<ControlDat>(&control1_path)
+            }) {
+                Ok((control1, stamp)) => {
+                    self.control1 = control1;
+                    self.file_timestamps.control1_dat = stamp;
+                    changed = true;
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
         }
 
         if changed {
             self.loaded_at = SystemTime::now();
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(changed)
     }
@@ -540,6 +716,121 @@ mod tests {
         assert!(snap.is_hotbar_visible(0));
         assert!(snap.is_hotbar_visible(1));
         assert!(!snap.is_hotbar_visible(2));
+    }
+
+    #[test]
+    fn empty_files_rejected_without_clobbering_and_retry_recovers_when_valid_bytes_appear() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let char_id = "FFXIV_CHR0040000000000003";
+        let char_dir = write_base_profile(tmp.path(), char_id, "<GamePad Settings>\nPadMode\t1\n");
+        let control0_path = char_dir.join("CONTROL0.DAT");
+        std::fs::write(&control0_path, "HotbarDisp\t21\n").expect("write control0");
+
+        let mut snap = FfxivProfileSnapshot::load(tmp.path(), char_id).expect("load snapshot");
+        assert!(snap.is_gamepad_mode());
+        assert_eq!(snap.cfg.screen_width, 1920);
+        assert_eq!(snap.control0.as_ref().and_then(|c| c.hotbar_disp), Some(21));
+
+        let orig_common_stamp = snap.file_timestamps.common_dat;
+        let orig_cfg_stamp = snap.file_timestamps.ffxiv_cfg;
+        let orig_ctrl0_stamp = snap.file_timestamps.control0_dat;
+
+        // 1. Truncate COMMON.DAT, FFXIV.cfg, and CONTROL0.DAT to 0 bytes (simulating CREATE_ALWAYS).
+        let common_path = char_dir.join("COMMON.DAT");
+        let cfg_path = tmp.path().join("FFXIV.cfg");
+        std::fs::write(&common_path, b"").expect("truncate common");
+        std::fs::write(&cfg_path, b"").expect("truncate cfg");
+        std::fs::write(&control0_path, b"").expect("truncate control0");
+
+        // Zero-retry check fails immediately and preserves ALL previous valid fields & stamps.
+        let err = snap
+            .reload_if_changed_with_retry(0, Duration::ZERO)
+            .expect_err("0-byte files must be rejected");
+        assert!(
+            matches!(err, ProfileLoadError::InvalidFormat { .. }),
+            "expected InvalidFormat for 0-byte file, got {err:?}"
+        );
+        assert!(
+            snap.is_gamepad_mode(),
+            "COMMON.DAT empty truncation must not clobber PadMode"
+        );
+        assert_eq!(
+            snap.cfg.screen_width, 1920,
+            "FFXIV.cfg empty truncation must not clobber ScreenWidth"
+        );
+        assert_eq!(
+            snap.control0.as_ref().and_then(|c| c.hotbar_disp),
+            Some(21),
+            "CONTROL0.DAT empty truncation must not clobber HotbarDisp"
+        );
+        assert_eq!(snap.file_timestamps.common_dat, orig_common_stamp);
+        assert_eq!(snap.file_timestamps.ffxiv_cfg, orig_cfg_stamp);
+        assert_eq!(snap.file_timestamps.control0_dat, orig_ctrl0_stamp);
+
+        // 2. Restore FFXIV.cfg and CONTROL0.DAT, keep COMMON.DAT truncated, and spawn a thread
+        //    that writes valid COMMON.DAT bytes after 25ms so default 3x30ms retry recovers cleanly.
+        std::fs::write(
+            &cfg_path,
+            "UiBaseScale\t2\nUiHighScale\t0\nScreenWidth\t2560\nScreenHeight\t1440\n",
+        )
+        .expect("rewrite cfg");
+        std::fs::write(&control0_path, "HotbarDisp\t7\n").expect("rewrite control0");
+
+        let common_path_writer = common_path.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            std::fs::write(&common_path_writer, "<GamePad Settings>\nPadMode\t0\n")
+                .expect("write valid common after transient truncation");
+        });
+
+        let reloaded = snap
+            .reload_if_changed()
+            .expect("30ms retry should succeed once valid bytes appear");
+        writer.join().expect("writer thread");
+
+        assert!(reloaded);
+        assert!(!snap.is_gamepad_mode());
+        assert_eq!(snap.cfg.screen_width, 2560);
+        assert_eq!(snap.control0.as_ref().and_then(|c| c.hotbar_disp), Some(7));
+        assert!(!snap.has_any_file_changed());
+    }
+
+    #[test]
+    fn file_stamp_detects_same_mtime_byte_len_change() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let char_id = "FFXIV_CHR0040000000000004";
+        let char_dir = write_base_profile(tmp.path(), char_id, "<GamePad Settings>\nPadMode\t0\n");
+        let control0_path = char_dir.join("CONTROL0.DAT");
+        std::fs::write(&control0_path, "HotbarDisp\t3\n").expect("write initial control0");
+
+        let mut snap = FfxivProfileSnapshot::load(tmp.path(), char_id).expect("load snapshot");
+        let (orig_mtime, orig_len) = snap.file_timestamps.control0_dat;
+        let orig_mtime = orig_mtime.expect("mtime available");
+        assert_eq!(orig_len, Some("HotbarDisp\t3\n".len() as u64));
+        assert!(!snap.is_hotbar_visible(2));
+
+        // Overwrite with a different size and explicitly pin mtime back to the exact original timestamp.
+        let new_content = "HotbarDisp\t895\n";
+        assert_ne!(new_content.len() as u64, orig_len.unwrap());
+        std::fs::write(&control0_path, new_content).expect("overwrite control0");
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&control0_path)
+            .expect("open for set_modified");
+        f.set_modified(orig_mtime).expect("pin exact same mtime");
+        drop(f);
+
+        assert!(
+            snap.has_any_file_changed(),
+            "(mtime, byte_len) must detect same-mtime size change"
+        );
+        assert!(snap.reload_if_changed().expect("reload same-mtime update"));
+        assert!(snap.is_hotbar_visible(2));
+        assert_eq!(
+            snap.file_timestamps.control0_dat.1,
+            Some(new_content.len() as u64)
+        );
+        assert!(!snap.has_any_file_changed());
     }
 
     #[test]

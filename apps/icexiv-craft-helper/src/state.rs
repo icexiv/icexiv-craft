@@ -1583,6 +1583,7 @@ impl AppState {
         let final_updates = self.runtime.stop_worker();
         for upd in final_updates {
             match upd {
+                RuntimeUpdate::DatReloaded(snap) => self.apply_dat_reloaded(*snap),
                 RuntimeUpdate::Sampled(payload) => self.apply_runtime_sample(*payload),
                 RuntimeUpdate::SessionDisconnected(tr) => self.apply_session_disconnect(*tr),
                 _ => {}
@@ -2129,6 +2130,9 @@ impl AppState {
                 RuntimeUpdate::AutoSyncedCharacterStats { job, stats } => {
                     self.apply_auto_synced_character_stats(job, stats);
                 }
+                RuntimeUpdate::DatReloaded(snap) => {
+                    self.apply_dat_reloaded(*snap);
+                }
                 RuntimeUpdate::Sampled(payload) => {
                     self.apply_runtime_sample(*payload);
                 }
@@ -2203,6 +2207,25 @@ impl AppState {
         }
     }
 
+    /// Apply an event-driven `.DAT` / `FFXIV.cfg` hot-reload pushed by the background watcher.
+    ///
+    /// Does NOT bump `dat_snapshot_rev` (the worker already holds the updated snapshot and active
+    /// watcher on the same directories); refreshes diagnostics, active recommendation keybinds,
+    /// overlay scene, and local API bindings immediately.
+    pub fn apply_dat_reloaded(&mut self, snap: FfxivProfileSnapshot) {
+        if let Some(ref current) = self.dat_snapshot
+            && (current.config_dir != snap.config_dir || current.character_id != snap.character_id)
+        {
+            return;
+        }
+        self.dat_snapshot = Some(snap);
+        self.dat_load_error = None;
+        self.rebuild_dat_diagnostics();
+        self.refresh_recommendation_keybinds();
+        self.sync_live_overlay_if_enabled();
+        self.sync_local_api_health_and_bindings();
+    }
+
     /// Re-resolve keycaps and missing-from-hotbar flags for active recommendations after `.DAT` / job updates.
     pub fn refresh_recommendation_keybinds(&mut self) {
         let dat_loaded = self.dat_snapshot.is_some();
@@ -2261,12 +2284,11 @@ impl AppState {
                 .set_target_foreground(payload.target_is_foreground);
         }
 
-        // Hot-reload `.DAT` snapshot back to UI if background thread detected mtime change.
+        // Hot-reload `.DAT` snapshot back to UI if a legacy/test sample carried a reloaded snapshot.
         if payload.dat_reloaded
             && let Some(reloaded) = payload.reloaded_snapshot
         {
-            self.dat_snapshot = Some(reloaded);
-            self.rebuild_dat_diagnostics();
+            self.apply_dat_reloaded(reloaded);
         } else if prev_frame_size != Some(payload.frame_size) && self.dat_snapshot.is_some() {
             // 首次连接或游戏分辨率变化时刷新档案状态摘要，使分辨率显示与实测抓帧一致
             self.rebuild_dat_diagnostics();
@@ -7839,5 +7861,73 @@ pub(crate) fn derive_telemetry_goal_mode(
         }
     } else {
         TelemetryGoalMode::HardThreshold
+    }
+}
+
+#[cfg(test)]
+mod dat_reload_tests {
+    use super::*;
+    use ffprofile::{ControlDat, ControlMode, FileTimestamps};
+    use icexiv_data::dat::{AddonData, CommonDat, FfxivCfg, HotbarData, KeybindData};
+
+    fn make_test_snapshot(char_id: &str, width: u32, hotbar_disp: u16) -> FfxivProfileSnapshot {
+        let cfg = FfxivCfg {
+            screen_width: width,
+            screen_height: 1080,
+            ..Default::default()
+        };
+        FfxivProfileSnapshot {
+            config_dir: PathBuf::from("/tmp/ffxiv_cfg_test"),
+            character_id: char_id.to_string(),
+            character_dir: PathBuf::from(format!("/tmp/ffxiv_cfg_test/{char_id}")),
+            cfg,
+            common: CommonDat::default(),
+            hotbar: HotbarData::default(),
+            keybind: KeybindData::default(),
+            addon: AddonData::default(),
+            control_mode: ControlMode::KeyboardMouse,
+            control0: Some(ControlDat::with_hotbar_disp(hotbar_disp)),
+            control1: None,
+            file_timestamps: FileTimestamps::default(),
+            loaded_at: std::time::SystemTime::now(),
+        }
+    }
+
+    #[test]
+    fn apply_dat_reloaded_updates_snapshot_without_bumping_rev_and_ignores_stale_character() {
+        let mut state = AppState::audit_live_state(false, false);
+        let initial = make_test_snapshot("FFXIV_CHR0000000000000001", 1920, 0x0003);
+        state.dat_snapshot = Some(initial);
+        state.live.frame_size = None;
+        state.rebuild_dat_diagnostics();
+        let rev_before = state.dat_snapshot_rev;
+        assert!(state.dat_status_summary.contains("1920×1080"));
+
+        // 1. Hot-reload for the active character updates snapshot & diagnostics without bumping rev.
+        let updated = make_test_snapshot("FFXIV_CHR0000000000000001", 2560, 0x03FF);
+        state.apply_dat_reloaded(updated);
+        assert_eq!(state.dat_snapshot_rev, rev_before);
+        assert_eq!(state.dat_snapshot.as_ref().unwrap().cfg.screen_width, 2560);
+        assert_eq!(
+            state
+                .dat_snapshot
+                .as_ref()
+                .unwrap()
+                .control0
+                .as_ref()
+                .and_then(|c| c.hotbar_disp),
+            Some(0x03FF)
+        );
+        assert!(state.dat_status_summary.contains("2560×1080"));
+
+        // 2. Stale hot-reload from a different character is safely ignored.
+        let stale_other = make_test_snapshot("FFXIV_CHR0000000000000002", 1280, 0x0001);
+        state.apply_dat_reloaded(stale_other);
+        assert_eq!(state.dat_snapshot_rev, rev_before);
+        assert_eq!(
+            state.dat_snapshot.as_ref().unwrap().character_id,
+            "FFXIV_CHR0000000000000001"
+        );
+        assert_eq!(state.dat_snapshot.as_ref().unwrap().cfg.screen_width, 2560);
     }
 }

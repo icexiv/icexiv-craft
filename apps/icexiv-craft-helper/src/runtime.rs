@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -27,8 +27,8 @@ use craft_sim::{
     ExpertState, damaged_waterway_component_preset, terminal_winrate,
 };
 use ffprofile::{
-    AddonGeometryProjector, DutyActionLayoutMode, FfxivProfileSnapshot, GeometryCalibration,
-    PixelRect,
+    AddonGeometryProjector, DatFileWatcher, DutyActionLayoutMode, FfxivProfileSnapshot,
+    GeometryCalibration, PixelRect,
 };
 use local_api::LocalApiServer;
 use platform::{
@@ -57,8 +57,6 @@ pub const DEFAULT_HEURISTIC_SOLVER_BUDGET_MS: u64 = 180;
 
 /// Default solver search worker thread count.
 pub const DEFAULT_SOLVER_THREADS: usize = 4;
-/// `.DAT` / `FFXIV.cfg` `mtime` hot-reload interval.
-const DAT_MTIME_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Background capture polling interval while synthesis window is open (active crafting).
 pub(crate) const CAPTURE_POLL_ACTIVE_MS: u64 = 220;
 /// Background capture polling interval while FF14 is connected/visible but not crafting.
@@ -336,6 +334,7 @@ pub enum RuntimeUpdate {
         job: DoHJob,
         stats: CharacterStatsSyncResult,
     },
+    DatReloaded(Box<FfxivProfileSnapshot>),
     Sampled(Box<RuntimeSamplePayload>),
     SessionDisconnected(Box<SessionTransition>),
     Error(String),
@@ -2249,6 +2248,7 @@ pub struct LiveCraftRuntime {
     backend_name: &'static str,
     model_store: Arc<ActiveModelStore>,
     stop_flag: Option<Arc<AtomicBool>>,
+    worker_wake: Option<Arc<WorkerWakeSignal>>,
     worker_finished: Option<Arc<AtomicBool>>,
     shared_cfg: Option<Arc<Mutex<SharedWorkerConfig>>>,
     worker_rx: Option<Receiver<RuntimeUpdate>>,
@@ -2275,6 +2275,7 @@ impl LiveCraftRuntime {
             backend_name,
             model_store,
             stop_flag: None,
+            worker_wake: None,
             worker_finished: None,
             shared_cfg: None,
             worker_rx: None,
@@ -2305,7 +2306,8 @@ impl LiveCraftRuntime {
         let _ = self.stop_worker();
 
         let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
+        let wake = Arc::new(WorkerWakeSignal::new(Arc::clone(&stop)));
+        let wake_bg = Arc::clone(&wake);
         let finished = Arc::new(AtomicBool::new(false));
         let finished_bg = Arc::clone(&finished);
         let shared = Arc::new(Mutex::new(initial_cfg.clone()));
@@ -2319,7 +2321,7 @@ impl LiveCraftRuntime {
             .spawn(move || {
                 let _done_guard = FlagOnDrop(finished_bg);
                 run_worker_loop(
-                    stop_bg,
+                    wake_bg,
                     shared_bg,
                     model_store_bg,
                     tx,
@@ -2330,6 +2332,7 @@ impl LiveCraftRuntime {
             .ok();
 
         self.stop_flag = Some(stop);
+        self.worker_wake = Some(wake);
         self.worker_finished = Some(finished);
         self.shared_cfg = Some(shared);
         self.worker_rx = Some(rx);
@@ -2337,10 +2340,14 @@ impl LiveCraftRuntime {
     }
 
     /// Stop the background worker WITHOUT freezing the UI thread:
-    /// sets `stop = true`, polls completion for a short bounded grace window (`<= 75ms`)
-    /// draining any queued final updates, and if the worker is still unwinding (e.g. blocked
-    /// inside an OS capture call), hands `handle.join()` off to a tiny detached reaper thread.
+    /// sets `stop = true`, wakes the worker's `Condvar` immediately, polls completion for a short
+    /// bounded grace window (`<= 75ms`) draining any queued final updates, and if the worker is
+    /// still unwinding (e.g. blocked inside an OS capture call), hands `handle.join()` off to a
+    /// tiny detached reaper thread.
     pub fn stop_worker(&mut self) -> Vec<RuntimeUpdate> {
+        if let Some(wake) = self.worker_wake.take() {
+            wake.signal_stop();
+        }
         if let Some(flag) = self.stop_flag.take() {
             flag.store(true, Ordering::Release);
         }
@@ -2472,13 +2479,103 @@ impl LiveCraftRuntime {
     }
 }
 
-fn sleep_interruptible(stop: &AtomicBool, total_ms: u64) {
-    let mut slept = 0u64;
-    while slept < total_ms && !stop.load(Ordering::Relaxed) {
-        let step = (total_ms - slept).min(50);
-        thread::sleep(Duration::from_millis(step));
-        slept += step;
+/// Shared `Condvar` wakeup signal for `icexiv-live-worker`.
+/// Allows either `stop_worker()` OR `DatFileWatcher` (`dat_dirty`) to immediately
+/// wake `sleep_interruptible` while consuming 0% CPU while idle/paused/stopped.
+struct WorkerWakeSignal {
+    stop: Arc<AtomicBool>,
+    dat_dirty: AtomicBool,
+    lock: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl WorkerWakeSignal {
+    fn new(stop: Arc<AtomicBool>) -> Self {
+        Self {
+            stop,
+            dat_dirty: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            cvar: Condvar::new(),
+        }
     }
+
+    fn signal_stop(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop.store(true, Ordering::Release);
+        self.cvar.notify_all();
+    }
+
+    fn mark_dat_dirty(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.dat_dirty.store(true, Ordering::Release);
+        self.cvar.notify_all();
+    }
+
+    fn take_dat_dirty(&self) -> bool {
+        self.dat_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    fn clear_dat_dirty(&self) {
+        self.dat_dirty.store(false, Ordering::Release);
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    fn sleep_interruptible(&self, total_ms: u64) {
+        if total_ms == 0 || self.is_stopped() || self.dat_dirty.load(Ordering::Acquire) {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(total_ms);
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.stop.load(Ordering::Acquire) && !self.dat_dirty.load(Ordering::Acquire) {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, wait_res) = self
+                .cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+fn attach_dat_watcher(
+    snapshot: Option<&FfxivProfileSnapshot>,
+    wake: &Arc<WorkerWakeSignal>,
+) -> Option<DatFileWatcher> {
+    let snap = snapshot?;
+    let wake_cb = Arc::clone(wake);
+    let watcher = DatFileWatcher::start(
+        snap.config_dir.clone(),
+        snap.character_dir.clone(),
+        move || {
+            wake_cb.mark_dat_dirty();
+        },
+    );
+    if let Some(reason) = watcher.fallback_reason() {
+        tracing::warn!(
+            config_dir = %snap.config_dir.display(),
+            character_dir = %snap.character_dir.display(),
+            error = %reason,
+            "ffprofile OS watcher unavailable; degraded to lightweight fallback polling"
+        );
+    } else {
+        tracing::debug!(
+            config_dir = %snap.config_dir.display(),
+            character_dir = %snap.character_dir.display(),
+            "attached event-driven DatFileWatcher"
+        );
+    }
+    Some(watcher)
 }
 
 fn send_worker_update(
@@ -2497,13 +2594,14 @@ fn send_worker_update(
 }
 
 fn run_worker_loop(
-    stop: Arc<AtomicBool>,
+    wake: Arc<WorkerWakeSignal>,
     shared_cfg: Arc<Mutex<SharedWorkerConfig>>,
     model_store: Arc<ActiveModelStore>,
     tx: mpsc::Sender<RuntimeUpdate>,
     wake_ctx: Arc<Mutex<Option<egui::Context>>>,
     init_cfg: SharedWorkerConfig,
 ) {
+    let stop = Arc::clone(&wake.stop);
     let mut applied_capture_pref = init_cfg.capture_backend_preference;
     let mut capturer =
         default_window_capturer_with_preference(app_platform_host_config(), applied_capture_pref);
@@ -2516,7 +2614,7 @@ fn run_worker_loop(
 
     let mut local_snapshot: Option<FfxivProfileSnapshot> = init_cfg.snapshot.clone();
     let mut applied_snapshot_rev = init_cfg.snapshot_rev;
-    let mut last_dat_poll = Instant::now();
+    let mut dat_watcher = attach_dat_watcher(local_snapshot.as_ref(), &wake);
     let mut last_char_stats_poll = Instant::now()
         .checked_sub(CHARACTER_STATS_POLL_INTERVAL)
         .unwrap_or_else(Instant::now);
@@ -2541,7 +2639,7 @@ fn run_worker_loop(
     let mut transient_capture_failures: u8 = 0;
     const TRANSIENT_FAILURE_TOLERANCE: u8 = 3;
 
-    while !stop.load(Ordering::Relaxed) {
+    while !wake.is_stopped() {
         let cfg = match shared_cfg.lock() {
             Ok(g) => g.clone(),
             Err(_) => break,
@@ -2558,8 +2656,12 @@ fn run_worker_loop(
         }
 
         if cfg.snapshot_rev != applied_snapshot_rev {
+            // Release old directory handles cleanly before attaching to new character/path.
+            drop(dat_watcher.take());
+            wake.clear_dat_dirty();
             local_snapshot = cfg.snapshot.clone();
             applied_snapshot_rev = cfg.snapshot_rev;
+            dat_watcher = attach_dat_watcher(local_snapshot.as_ref(), &wake);
             reader.reset_live_offset();
             gcd_detector_key = None;
             char_stats_debouncer.reset();
@@ -2573,7 +2675,45 @@ fn run_worker_loop(
         let (_, _, eff_cp) = cfg.profile.effective_stats();
         reader.known_max_cp = Some(u32::from(eff_cp));
 
-        // 1. Ensure connected to FF14 window.
+        // 1. Event-driven `.DAT` / `FFXIV.cfg` hot-reload (runs even when FF14 window is
+        //    disconnected or minimized; woken immediately by `DatFileWatcher` via Condvar).
+        let dat_check_due = wake.take_dat_dirty()
+            || dat_watcher
+                .as_mut()
+                .is_some_and(DatFileWatcher::poll_fallback_due);
+        let mut dat_reloaded = false;
+        if dat_check_due
+            && let Some(ref mut snap) = local_snapshot
+            && snap.has_any_file_changed()
+        {
+            let prev_loaded_at = snap.loaded_at;
+            match snap.reload_if_changed() {
+                Ok(true) => {
+                    dat_reloaded = true;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "transient .DAT/FFXIV.cfg reload error after retries; preserving previous valid snapshot"
+                    );
+                    if snap.loaded_at != prev_loaded_at {
+                        dat_reloaded = true;
+                    }
+                }
+            }
+            if dat_reloaded {
+                reader.reset_live_offset();
+                gcd_detector_key = None;
+                let _ = send_worker_update(
+                    &tx,
+                    &wake_ctx,
+                    RuntimeUpdate::DatReloaded(Box::new(snap.clone())),
+                );
+            }
+        }
+
+        // 2. Ensure connected to FF14 window.
         if connected_info.is_none() {
             match capturer.connect(&ffxiv_window_selector()) {
                 Ok(info) => {
@@ -2634,10 +2774,7 @@ fn run_worker_loop(
                             },
                         );
                     }
-                    sleep_interruptible(
-                        &stop,
-                        compute_worker_poll_interval_ms(false, false, false),
-                    );
+                    wake.sleep_interruptible(compute_worker_poll_interval_ms(false, false, false));
                     continue;
                 }
                 Err(err) => {
@@ -2654,28 +2791,9 @@ fn run_worker_loop(
                         },
                     );
                     let _ = send_worker_update(&tx, &wake_ctx, RuntimeUpdate::Error(msg));
-                    sleep_interruptible(
-                        &stop,
-                        compute_worker_poll_interval_ms(false, false, false),
-                    );
+                    wake.sleep_interruptible(compute_worker_poll_interval_ms(false, false, false));
                     continue;
                 }
-            }
-        }
-
-        // 2. Periodically hot-reload `.DAT` (including `CONTROL0.DAT` / `CONTROL1.DAT`) and `FFXIV.cfg` when mtime changes.
-        let mut dat_reloaded = false;
-        let mut reloaded_snapshot_out: Option<FfxivProfileSnapshot> = None;
-        if last_dat_poll.elapsed() >= DAT_MTIME_POLL_INTERVAL {
-            last_dat_poll = Instant::now();
-            if let Some(ref mut snap) = local_snapshot
-                && snap.has_any_file_changed()
-                && let Ok(true) = snap.reload_if_changed()
-            {
-                reader.reset_live_offset();
-                gcd_detector_key = None;
-                dat_reloaded = true;
-                reloaded_snapshot_out = Some(snap.clone());
             }
         }
 
@@ -2696,7 +2814,7 @@ fn run_worker_loop(
                 f
             }
             Err(PlatformError::WindowNotFound(_)) => {
-                if stop.load(Ordering::Relaxed) {
+                if wake.is_stopped() {
                     break;
                 }
                 transient_capture_failures = 0;
@@ -2725,11 +2843,11 @@ fn run_worker_loop(
                         detail: "FF14 窗口已关闭，重新启动游戏后自动连接".to_string(),
                     },
                 );
-                sleep_interruptible(&stop, compute_worker_poll_interval_ms(false, false, false));
+                wake.sleep_interruptible(compute_worker_poll_interval_ms(false, false, false));
                 continue;
             }
             Err(err) => {
-                if stop.load(Ordering::Relaxed) {
+                if wake.is_stopped() {
                     break;
                 }
                 let geom = capturer.target_geometry().ok().flatten();
@@ -2747,7 +2865,7 @@ fn run_worker_loop(
                             detail: "游戏窗口暂不可见或已最小化（已保留当前制作状态）".to_string(),
                         },
                     );
-                    sleep_interruptible(&stop, compute_worker_poll_interval_ms(true, false, false));
+                    wake.sleep_interruptible(compute_worker_poll_interval_ms(true, false, false));
                     continue;
                 }
                 transient_capture_failures = 0;
@@ -2776,7 +2894,7 @@ fn run_worker_loop(
                         detail: format!("游戏窗口连接已断开，正在重连… ({err})"),
                     },
                 );
-                sleep_interruptible(&stop, compute_worker_poll_interval_ms(false, false, false));
+                wake.sleep_interruptible(compute_worker_poll_interval_ms(false, false, false));
                 continue;
             }
         };
@@ -2817,7 +2935,7 @@ fn run_worker_loop(
                     ),
                 },
             );
-            sleep_interruptible(&stop, compute_worker_poll_interval_ms(true, false, false));
+            wake.sleep_interruptible(compute_worker_poll_interval_ms(true, false, false));
             continue;
         };
 
@@ -2975,7 +3093,7 @@ fn run_worker_loop(
             read_out.buff_panel_empty,
             exp_bar,
             dat_reloaded,
-            reloaded_snapshot_out,
+            None,
             &cfg,
             rl_eval,
             unix_timestamp_ms(),
@@ -3011,7 +3129,7 @@ fn run_worker_loop(
                 }
                 sync_gcd_detector_with_pipeline(&mut pipeline, &mut gcd_detector);
 
-                if stop.load(Ordering::Relaxed) {
+                if wake.is_stopped() {
                     break;
                 }
 
@@ -3051,9 +3169,10 @@ fn run_worker_loop(
         }
 
         let poll_ms = compute_worker_poll_interval_ms(true, true, synthesis_window_open);
-        sleep_interruptible(&stop, poll_ms);
+        wake.sleep_interruptible(poll_ms);
     }
 
+    drop(dat_watcher);
     let tr = pipeline.disconnect(unix_timestamp_ms());
     if !tr.persist_ops.is_empty() {
         let _ = send_worker_update(
@@ -3063,4 +3182,48 @@ fn run_worker_loop(
         );
     }
     capturer.disconnect();
+}
+
+#[cfg(test)]
+mod wake_signal_tests {
+    use super::*;
+
+    #[test]
+    fn worker_wake_signal_wakes_immediately_on_dat_dirty_and_stop() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(WorkerWakeSignal::new(stop));
+
+        // 1. Waking via dat_dirty interrupts a long 2000ms sleep immediately.
+        let wake_bg = Arc::clone(&wake);
+        let t0 = Instant::now();
+        let handle = thread::spawn(move || {
+            wake_bg.sleep_interruptible(2_000);
+        });
+        thread::sleep(Duration::from_millis(20));
+        wake.mark_dat_dirty();
+        handle.join().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "dat_dirty must wake sleep_interruptible immediately, took {:?}",
+            t0.elapsed()
+        );
+        assert!(wake.take_dat_dirty());
+        assert!(!wake.take_dat_dirty());
+
+        // 2. Waking via signal_stop interrupts a long 2000ms sleep immediately.
+        let wake_bg2 = Arc::clone(&wake);
+        let t1 = Instant::now();
+        let handle2 = thread::spawn(move || {
+            wake_bg2.sleep_interruptible(2_000);
+        });
+        thread::sleep(Duration::from_millis(20));
+        wake.signal_stop();
+        handle2.join().unwrap();
+        assert!(
+            t1.elapsed() < Duration::from_millis(500),
+            "signal_stop must wake sleep_interruptible immediately, took {:?}",
+            t1.elapsed()
+        );
+        assert!(wake.is_stopped());
+    }
 }

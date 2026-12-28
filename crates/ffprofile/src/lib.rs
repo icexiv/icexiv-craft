@@ -9,6 +9,7 @@ pub mod control;
 pub mod geometry;
 pub mod locator;
 pub mod profile;
+pub mod watcher;
 
 pub use control::{
     ControlDat, ControlMode, DEFAULT_CHARA_PARAM_DISP, DEFAULT_EXP_DISP,
@@ -32,4 +33,11 @@ pub use locator::{
     parse_xivlauncher_game_path, parse_xlcore_launcher_ini_game_path, resolve_config_dir_input,
     sanitize_path_input,
 };
-pub use profile::{DatFile, FfxivProfileSnapshot, FileTimestamps, ProfileLoadError, ProfileResult};
+pub use profile::{
+    DEFAULT_RELOAD_MAX_RETRIES, DEFAULT_RELOAD_RETRY_BACKOFF, DatFile, FfxivProfileSnapshot,
+    FileStamp, FileTimestamps, ProfileLoadError, ProfileResult,
+};
+pub use watcher::{
+    DEFAULT_DEBOUNCE_DURATION, DEFAULT_MAX_WAIT_DURATION, DatFileWatcher, FALLBACK_POLL_INTERVAL,
+    WATCHED_CHARACTER_FILES, WATCHED_CONFIG_FILES,
+};

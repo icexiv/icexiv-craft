@@ -11,6 +11,7 @@ description = "Cross-platform FFXIV installation/character directory locator, .D
 
 [dependencies]
 icexiv-data.workspace = true
+notify.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true

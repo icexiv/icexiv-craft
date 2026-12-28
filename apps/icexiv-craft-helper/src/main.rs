@@ -1030,7 +1030,10 @@ mod tests {
             .expect("step 1");
         assert!(p1.tracked_state.buffs.quick_innovation_available);
 
-        // Same step #1: QuickInnovation cast while GCD is active -> must bypass tear gate and consume availability
+        // 3. Pipeline handles same-step QuickInnovation strictly via explicit GCD cycle:
+        //    - During `gcd_dim`, stays frozen in `Casting` (no legacy zero_step_specialist_passthrough!)
+        //    - After GCD recovers to bright -> 1-frame `PostGcdSettle` -> commits `(s_1, QuickInnovation, Exact)`
+        //      and updates `pending_state` to `s_1'` (`innovation = 1`, `quick_innovation_available = false`).
         let obs1_qi = SynthesisObservation {
             observed_buffs: Some(ObservedCraftingBuffs {
                 innovation: 1,
@@ -1048,11 +1051,21 @@ mod tests {
             baseline_ready: true,
             elapsed_ms: 0.5,
         });
-        let p1_qi = pipeline
+        let gcd_bright = Some(HotbarGcdReading {
+            gcd_active: false,
+            dimmed_slots: 0,
+            eligible_slots: 14,
+            dimmed_ratio: 0.0,
+            median_v_ratio: 1.0,
+            baseline_ready: true,
+            elapsed_ms: 0.5,
+        });
+        // Frame A: GCD dimmed -> Casting frozen (0 DB writes)
+        let p_cast = pipeline
             .ingest_sample(
                 "test",
                 "FFXIV",
-                obs1_qi,
+                obs1_qi.clone(),
                 None,
                 gcd_dim,
                 5.0,
@@ -1069,10 +1082,67 @@ mod tests {
                 1_250,
                 None,
             )
+            .expect("casting dim");
+        assert!(p_cast.casting_transition.is_casting_transition);
+        assert!(p_cast.persist_ops.is_empty());
+
+        // Frame B: GCD recovers to bright -> 1-frame PostGcdSettle wait (0 DB writes)
+        let p_recover = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs1_qi.clone(),
+                None,
+                gcd_bright,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_470,
+                None,
+            )
+            .expect("post-gcd settle wait");
+        assert!(p_recover.casting_transition.is_casting_transition);
+        assert!(p_recover.persist_ops.is_empty());
+
+        // Frame C: Settled post-GCD frame -> commits `(seq=1, step=1, QuickInnovation, Exact)`!
+        let p1_qi = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs1_qi,
+                None,
+                gcd_bright,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_690,
+                None,
+            )
             .expect("step 1 quick innovation");
         assert!(!p1_qi.casting_transition.is_casting_transition);
         assert_eq!(p1_qi.tracked_state.buffs.innovation, 1);
         assert!(!p1_qi.tracked_state.buffs.quick_innovation_available);
+        assert_eq!(p1_qi.inferred_action, Some(ExpertAction::QuickInnovation));
+        assert_eq!(
+            p1_qi.inferred_action_confidence,
+            Some(craft_session::ActionConfidence::Exact)
+        );
         assert!(
             p1_qi
                 .solve_output
@@ -1092,7 +1162,7 @@ mod tests {
                 "FFXIV",
                 obs1,
                 None,
-                None,
+                gcd_bright,
                 5.0,
                 3.0,
                 (1920, 1080),
@@ -1685,6 +1755,7 @@ mod tests {
 
         let spec = craft_sim::damaged_waterway_component_preset(&state.effective_profile());
         let mk_step = |step: u16| craft_session::SessionStepRecord {
+            seq: step,
             step,
             dt_ms: u32::from(step) * 2000,
             condition: CraftCondition::Normal,
@@ -1697,6 +1768,9 @@ mod tests {
             sturdy_streak: 0,
             physics_residual_ok: true,
             inferred_action: Some(ExpertAction::MuscleMemory),
+            inferred_action_confidence: Some(craft_session::ActionConfidence::Exact),
+            is_terminal: false,
+            terminal_inferred: false,
             mode: Some("auto".to_string()),
             speed_pref: Some(0.48),
             top3: vec![craft_session::SessionTopAction {
@@ -1722,7 +1796,6 @@ mod tests {
                 final_progress: 11250,
                 final_quality: 31520,
                 total_steps: 4,
-                allow_db_resume: false,
             },
             craft_session::SessionPersistOp::Finalize {
                 session_id: "craft_test_export_0001".to_string(),
@@ -3325,12 +3398,26 @@ mod tests {
             }),
             confidence: 0.99,
         };
+        // StepOnly mode (no hotbar): requires 2 consecutive stable frames of craft_step == 2
+        let p_a2_1 = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_step2.clone(),
+            Some(false),
+            6_250,
+        );
+        state.apply_runtime_sample(p_a2_1);
+        assert_eq!(
+            state.history_db.storage_stats().unwrap().total_sessions,
+            0,
+            "1st unconfirmed step-2 frame must wait for 2-frame stability in StepOnly mode"
+        );
         let p_a2 = ingest(&mut pipeline, &worker_cfg, obs_step2, Some(false), 6_500);
         state.apply_runtime_sample(p_a2);
         assert_eq!(
             state.history_db.storage_stats().unwrap().total_sessions,
             1,
-            "stepping to #2 must materialize the session in history.db"
+            "2-frame stable step #2 must materialize the session in history.db"
         );
         assert_eq!(state.history_recent.len(), 1);
         assert_eq!(
@@ -3339,9 +3426,8 @@ mod tests {
         );
         assert_eq!(state.history_recent[0].total_steps, 2);
 
-        // Close window mid-craft beyond the 10s Suspended grace window -> must finalize as Aborted
-        // internally in history.db (for 3-minute seamless resume), while completely hidden from
-        // sidebar `history_recent` and `history_stats.total_sessions`!
+        // Close window mid-craft beyond the 10s Suspended grace window -> cleanly finalizes as Aborted
+        // internally in history.db while completely hidden from sidebar `history_recent` and counters!
         for i in 0..4 {
             let p_close = ingest(
                 &mut pipeline,
@@ -3370,9 +3456,10 @@ mod tests {
             .load_session(&raw_db_rows[0].id)
             .expect("load aborted session")
             .expect("aborted session exists");
-        assert_eq!(aborted_rec.steps.len(), 2);
+        // `(s_t, a_t)` model: step 1 decision committed; s_2 stayed pending_state with no action taken
+        assert_eq!(aborted_rec.steps.len(), 1);
+        assert_eq!(aborted_rec.steps[0].seq, 1);
         assert_eq!(aborted_rec.steps[0].step, 1);
-        assert_eq!(aborted_rec.steps[1].step, 2);
 
         // ── Scenario 3b: Start crafting (Step #1 -> Step #2 -> Completed) ──
         let p_c1 = ingest(
@@ -3402,6 +3489,14 @@ mod tests {
             }),
             confidence: 0.99,
         };
+        let p_c2_1 = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_c2.clone(),
+            Some(false),
+            16_250,
+        );
+        state.apply_runtime_sample(p_c2_1);
         let p_c2 = ingest(&mut pipeline, &worker_cfg, obs_c2, Some(false), 16_500);
         state.apply_runtime_sample(p_c2);
         assert_eq!(state.history_recent.len(), 1);
@@ -3480,6 +3575,7 @@ mod tests {
         state.apply_runtime_sample(p_s1);
         assert_eq!(state.history_recent.len(), 1);
 
+        // ── Scenario 3c: Same-step 0-step specialist action (QuickInnovation) via GCD-driven mode ──
         let obs_s1_qi = SynthesisObservation {
             observed_buffs: Some(ObservedCraftingBuffs {
                 innovation: 1,
@@ -3488,12 +3584,97 @@ mod tests {
             }),
             ..obs_step1
         };
-        let p_s1_qi = ingest(&mut pipeline, &worker_cfg, obs_s1_qi, Some(false), 22_400);
+        let gcd_dim = Some(HotbarGcdReading {
+            gcd_active: true,
+            dimmed_slots: 8,
+            eligible_slots: 8,
+            dimmed_ratio: 1.0,
+            median_v_ratio: 0.55,
+            baseline_ready: true,
+            elapsed_ms: 0.4,
+        });
+        let gcd_bright = Some(HotbarGcdReading {
+            gcd_active: false,
+            dimmed_slots: 0,
+            eligible_slots: 8,
+            dimmed_ratio: 0.0,
+            median_v_ratio: 1.0,
+            baseline_ready: true,
+            elapsed_ms: 0.4,
+        });
+        let p_qi_cast = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs_s1_qi.clone(),
+                None,
+                gcd_dim,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                22_200,
+                None,
+            )
+            .expect("qi cast");
+        state.apply_runtime_sample(p_qi_cast);
+        let p_qi_rec = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs_s1_qi.clone(),
+                None,
+                gcd_bright,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                22_400,
+                None,
+            )
+            .expect("qi recover");
+        state.apply_runtime_sample(p_qi_rec);
+        let p_s1_qi = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs_s1_qi,
+                None,
+                gcd_bright,
+                5.0,
+                3.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                22_620,
+                None,
+            )
+            .expect("qi settled");
         state.apply_runtime_sample(p_s1_qi);
         assert_eq!(
             state.history_recent.len(),
             2,
-            "same-step QuickInnovation is a real crafting action and must start recording"
+            "same-step QuickInnovation via GCD-driven mode is a real crafting action and must start recording"
         );
         assert_eq!(
             state.history_recent[0].outcome,
@@ -4435,9 +4616,8 @@ mod tests {
         assert_eq!(state.history_recent[0].id, original_session_id);
         assert_eq!(state.live.synthesis_relocation_offset, (180.0, 90.0));
 
-        // Phase B: Long 12.0s panel drag (> 10s Suspended grace -> briefly Aborted in SQLite,
-        // completely hidden from UI sidebar), then resume at step 22 -> SQLite
-        // `find_recent_resumable_session` + `reopen_session` stitches the SAME row back into UI!
+        // Phase B: Long 12.0s panel drag (> 10s Suspended grace -> cleanly finalized as hidden Aborted,
+        // NO 180s implicit stitching), then re-entering at step 22 starts a clean new mid-craft session!
         for i in 0..5 {
             feed(
                 &mut pipeline,
@@ -4467,9 +4647,12 @@ mod tests {
         assert_eq!(
             state.history_recent.len(),
             1,
-            "re-acquiring dragged craft must stitch into the SAME row, never split duplicates"
+            "re-acquiring craft after >10s timeout starts a clean new mid-craft session"
         );
-        assert_eq!(state.history_recent[0].id, original_session_id);
+        assert_ne!(
+            state.history_recent[0].id, original_session_id,
+            "must NOT implicitly stitch across >10s timeout"
+        );
         assert_eq!(
             state.history_recent[0].outcome,
             telemetry::HistoryOutcome::InProgress
@@ -6031,5 +6214,476 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn fix816_gcd_driven_transition_model_missed_gcd_mid_edits_exp_freeze_and_honest_replay_ui() {
+        use craft_session::ActionConfidence as SessConf;
+        use runtime::{TrackingDriveMode, TurnGatePhase};
+        use telemetry::ActionConfidence as HistConf;
+
+        let mut state = AppState::new_isolated(None);
+        state.config.selected_job = DoHJob::Wvr;
+        state.live.monitoring = true;
+        state.config.active_profile_mut().level = 100;
+        state.config.active_profile_mut().craftsmanship = 5634;
+        state.config.active_profile_mut().control = 5629;
+        state.config.active_profile_mut().cp = 764;
+        state.config.active_profile_mut().set_specialist(true);
+
+        let profile = state.effective_profile();
+        let spec = damaged_waterway_component_preset(&profile);
+        let mut worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile: profile.clone(),
+            pinned_spec: Some(spec.clone()),
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 1,
+            reset_seq: 0,
+            local_api: None,
+        };
+        let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 0);
+
+        let gcd_bright = Some(HotbarGcdReading {
+            gcd_active: false,
+            dimmed_slots: 0,
+            eligible_slots: 8,
+            dimmed_ratio: 0.0,
+            median_v_ratio: 1.0,
+            baseline_ready: true,
+            elapsed_ms: 0.4,
+        });
+        let gcd_dim = Some(HotbarGcdReading {
+            gcd_active: true,
+            dimmed_slots: 8,
+            eligible_slots: 8,
+            dimmed_ratio: 1.0,
+            median_v_ratio: 0.52,
+            baseline_ready: true,
+            elapsed_ms: 0.4,
+        });
+
+        let ingest = |pl: &mut LiveCopilotPipeline,
+                      cfg: &SharedWorkerConfig,
+                      obs: SynthesisObservation,
+                      gcd: Option<HotbarGcdReading>,
+                      exp: ExpBarReading,
+                      ts_ms: u64| {
+            pl.ingest_sample(
+                "mock",
+                "FFXIV",
+                obs,
+                None,
+                gcd,
+                2.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                exp,
+                false,
+                None,
+                cfg,
+                None,
+                ts_ms,
+                None,
+            )
+            .expect("ingest")
+        };
+
+        let obs_s1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(60, 60)),
+            progress: Some(ValuePair::new(0, spec.max_progress)),
+            quality: Some(ValuePair::new(0, spec.max_quality)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let exp_crp = ExpBarReading {
+            job: Some(DoHJob::Crp),
+            level: Some(100),
+            ..Default::default()
+        };
+
+        // 1. Open s_1 -> Staging (0 DB writes) + Rule 4: `_Exp` showing CRP while window_open MUST NOT switch job!
+        let p_open = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_s1.clone(),
+            gcd_bright,
+            exp_crp.clone(),
+            1_000,
+        );
+        assert_eq!(
+            p_open.casting_transition.drive_mode,
+            TrackingDriveMode::GcdDriven
+        );
+        assert_eq!(p_open.casting_transition.gate_phase, TurnGatePhase::Settled);
+        assert!(p_open.persist_ops.is_empty());
+        state.apply_runtime_sample(p_open);
+        assert_eq!(
+            state.config.selected_job,
+            DoHJob::Wvr,
+            "_Exp must be frozen while craft window is open"
+        );
+        assert_eq!(
+            state.live_points.len(),
+            1,
+            "live chart splices pending_state s_1"
+        );
+
+        // 2. Idle OCR jitter on s_1 -> completely frozen (0 mutations, 0 DB writes, job still frozen WVR)
+        let obs_jitter = SynthesisObservation {
+            progress: Some(ValuePair::new(777, spec.max_progress)),
+            durability: Some(ValuePair::new(45, 60)),
+            ..obs_s1.clone()
+        };
+        let p_jit = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_jitter,
+            gcd_bright,
+            exp_crp.clone(),
+            1_220,
+        );
+        assert!(p_jit.persist_ops.is_empty());
+        assert_eq!(
+            p_jit.tracked_state.progress, 0,
+            "idle OCR jitter must NOT mutate progress"
+        );
+        assert_eq!(
+            p_jit.tracked_state.durability, 60,
+            "idle OCR jitter must NOT mutate durability"
+        );
+        state.apply_runtime_sample(p_jit);
+        assert_eq!(state.config.selected_job, DoHJob::Wvr);
+
+        // 3. Misclick non-crafting skill: GCD dim -> bright -> PostGcdSettle sees NO panel change -> 0 DB writes!
+        let p_mis1 = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_s1.clone(),
+            gcd_dim,
+            ExpBarReading::default(),
+            1_500,
+        );
+        assert!(p_mis1.casting_transition.is_casting_transition);
+        assert!(p_mis1.persist_ops.is_empty());
+        let p_mis2 = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_s1.clone(),
+            gcd_bright,
+            ExpBarReading::default(),
+            1_720,
+        );
+        assert!(p_mis2.casting_transition.is_casting_transition);
+        assert_eq!(
+            p_mis2.casting_transition.gate_phase,
+            TurnGatePhase::PostGcdSettle
+        );
+        assert!(p_mis2.persist_ops.is_empty());
+        let p_mis3 = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_s1.clone(),
+            gcd_bright,
+            ExpBarReading::default(),
+            1_940,
+        );
+        assert!(!p_mis3.casting_transition.is_casting_transition);
+        assert_eq!(p_mis3.casting_transition.gate_phase, TurnGatePhase::Settled);
+        assert!(
+            p_mis3.persist_ops.is_empty(),
+            "misclicked non-crafting skill must emit 0 DB writes"
+        );
+        state.apply_runtime_sample(p_mis3);
+        assert_eq!(state.history_db.storage_stats().unwrap().total_sessions, 0);
+
+        // 4. 0-step QuickInnovation via GCD dim -> bright -> PostGcdSettle:
+        //    commits seq=1, step=1, QuickInnovation (Exact) and switches pending_state to s_1'
+        let obs_s1_qi = SynthesisObservation {
+            observed_buffs: Some(ObservedCraftingBuffs {
+                innovation: 1,
+                confidence: 0.98,
+                ..Default::default()
+            }),
+            ..obs_s1.clone()
+        };
+        let _ = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_s1.clone(),
+            gcd_dim,
+            ExpBarReading::default(),
+            2_200,
+        );
+        let _ = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_s1_qi.clone(),
+            gcd_bright,
+            ExpBarReading::default(),
+            2_420,
+        );
+        let p_qi = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_s1_qi,
+            gcd_bright,
+            ExpBarReading::default(),
+            2_640,
+        );
+        assert_eq!(p_qi.inferred_action, Some(ExpertAction::QuickInnovation));
+        assert_eq!(p_qi.inferred_action_confidence, Some(SessConf::Exact));
+        state.apply_runtime_sample(p_qi);
+        let sess_id = state.history_recent[0].id.clone();
+
+        // 5. Mid-craft manual stats edit (LOWERING CP from 764 -> 664!) ->
+        //    Memory-only re-solve, ZERO DB writes while idle; syncs active DB header on next commit!
+        state.config.active_profile_mut().cp = 664;
+        let mut lowered_spec = spec.clone();
+        lowered_spec.max_cp = 664;
+        worker_cfg.profile.cp = 664;
+        worker_cfg.pinned_spec = Some(lowered_spec.clone());
+        worker_cfg.solver_rev += 1;
+        let p_edit = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_s1.clone(),
+            gcd_bright,
+            ExpBarReading::default(),
+            2_860,
+        );
+        assert_eq!(
+            p_edit.spec.max_cp, 664,
+            "lowering max_cp mid-craft must take effect unconditionally"
+        );
+        assert!(
+            p_edit.persist_ops.is_empty(),
+            "mid-craft stat edit while idle must emit 0 DB writes"
+        );
+        state.apply_runtime_sample(p_edit);
+
+        // 6. MissedGcdSync +1 step (MuscleMemory, step 1 -> step 2 without GCD, 2 stable frames):
+        //    Appends seq=2, step=1 (does NOT overwrite seq=1!), syncs DB header cp=664!
+        let mm_out = craft_sim::ExpertSim::apply_step(
+            &{
+                let mut s = craft_sim::ExpertState::initial(&lowered_spec);
+                s.cp = 764;
+                s.buffs.innovation = 1;
+                s.buffs.quick_innovation_available = false;
+                s
+            },
+            &lowered_spec,
+            ExpertAction::MuscleMemory,
+            true,
+            CraftCondition::Sturdy,
+        )
+        .expect("mm");
+        let obs_s2 = SynthesisObservation {
+            window_open: true,
+            step: Some(2),
+            durability: Some(ValuePair::new(u32::from(mm_out.next_state.durability), 60)),
+            progress: Some(ValuePair::new(
+                mm_out.next_state.progress,
+                spec.max_progress,
+            )),
+            quality: Some(ValuePair::new(0, spec.max_quality)),
+            cp: Some(ValuePair::new(u32::from(mm_out.next_state.cp), 664)),
+            condition: Some(CraftCondition::Sturdy),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs {
+                muscle_memory: 5,
+                confidence: 0.98,
+                ..Default::default()
+            }),
+            confidence: 0.99,
+        };
+        let p_m1 = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_s2.clone(),
+            gcd_bright,
+            ExpBarReading::default(),
+            3_100,
+        );
+        assert!(
+            p_m1.persist_ops.is_empty(),
+            "MissedGcdSync requires 2 consecutive stable frames"
+        );
+        let p_m2 = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_s2,
+            gcd_bright,
+            ExpBarReading::default(),
+            3_320,
+        );
+        assert!(p_m2.casting_transition.missed_gcd_sync);
+        assert_eq!(p_m2.inferred_action, Some(ExpertAction::MuscleMemory));
+        assert_eq!(p_m2.inferred_action_confidence, Some(SessConf::Exact));
+        state.apply_runtime_sample(p_m2);
+
+        // 7. MissedGcdSync +2 steps (step 2 -> step 4 without GCD, 2 stable frames):
+        //    Strictly stores `None` (no two-step blind guessing)!
+        let obs_s4 = SynthesisObservation {
+            window_open: true,
+            step: Some(4),
+            durability: Some(ValuePair::new(40, 60)),
+            progress: Some(ValuePair::new(
+                mm_out.next_state.progress + 1200,
+                spec.max_progress,
+            )),
+            quality: Some(ValuePair::new(0, spec.max_quality)),
+            cp: Some(ValuePair::new(620, 664)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let _ = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_s4.clone(),
+            gcd_bright,
+            ExpBarReading::default(),
+            3_600,
+        );
+        let p_jump = ingest(
+            &mut pipeline,
+            &worker_cfg,
+            obs_s4,
+            gcd_bright,
+            ExpBarReading::default(),
+            3_820,
+        );
+        assert!(p_jump.casting_transition.missed_gcd_sync);
+        assert_eq!(
+            p_jump.inferred_action, None,
+            "step_diff >= 2 must strictly record None"
+        );
+        assert_eq!(p_jump.inferred_action_confidence, None);
+        state.apply_runtime_sample(p_jump);
+
+        // Verify SQLite record: same session_id (no split), header cp synced to 664,
+        // seq 1,2 both step=1 (no overwrite!), seq 3 has step=2 & inferred_action=None!
+        let rec = state
+            .history_db
+            .load_session(&sess_id)
+            .expect("load")
+            .expect("session exists");
+        assert_eq!(
+            rec.cp, 664,
+            "active session DB header must sync lowered manual CP"
+        );
+        assert_eq!(rec.steps.len(), 3);
+        assert_eq!(
+            (
+                rec.steps[0].seq,
+                rec.steps[0].step,
+                rec.steps[0].inferred_action,
+                rec.steps[0].inferred_action_confidence
+            ),
+            (
+                1,
+                1,
+                Some(ExpertAction::QuickInnovation),
+                Some(HistConf::Exact)
+            )
+        );
+        assert_eq!(
+            (
+                rec.steps[1].seq,
+                rec.steps[1].step,
+                rec.steps[1].inferred_action,
+                rec.steps[1].inferred_action_confidence
+            ),
+            (
+                2,
+                1,
+                Some(ExpertAction::MuscleMemory),
+                Some(HistConf::Exact)
+            )
+        );
+        assert_eq!(
+            (
+                rec.steps[2].seq,
+                rec.steps[2].step,
+                rec.steps[2].inferred_action,
+                rec.steps[2].inferred_action_confidence
+            ),
+            (3, 2, None, None)
+        );
+
+        // 8. Rule 4 recovery: once craft window closes, `_Exp` auto-job-switch immediately resumes!
+        let obs_closed = SynthesisObservation {
+            window_open: false,
+            ..Default::default()
+        };
+        for i in 0..2u64 {
+            let pc = ingest(
+                &mut pipeline,
+                &worker_cfg,
+                obs_closed.clone(),
+                None,
+                exp_crp.clone(),
+                4_200 + i * 220,
+            );
+            state.apply_runtime_sample(pc);
+        }
+        assert_eq!(
+            state.config.selected_job,
+            DoHJob::Crp,
+            "_Exp auto-switch must resume once craft window closes"
+        );
+
+        // 9. Honest Replay Step Detail UI + Sidebar complete vs incomplete badges (Light & Dark)
+        for dark in [false, true] {
+            let mut replay_state = AppState::audit_live_replay_state(dark);
+            replay_state.config.chart_show_durability = true;
+            replay_state.config.chart_show_cp = true;
+            let (img, out) = render_audit::render_state_to_image(&mut replay_state, 1180, 1220);
+            let texts = render_audit::collect_text_shapes(&out);
+            for required in [
+                "步骤明细表",
+                "步骤",
+                "工次",
+                "释放技能",
+                "快速改革",
+                "坚信",
+                "仓促?",
+                "—",
+                "终局",
+                "满品",
+                "中途",
+                "不完整",
+            ] {
+                assert!(
+                    texts
+                        .iter()
+                        .any(|t| t.text == required || t.text.contains(required)),
+                    "dark={dark}: replay UI missing expected label '{required}'"
+                );
+            }
+            if !dark && let Ok(out_path) = std::env::var("ICEXIV_DUMP_FIX816_PNG_PATH") {
+                let p = std::path::PathBuf::from(out_path);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                img.save(&p).expect("save fix816-replay-steps.png");
+            }
+        }
     }
 }

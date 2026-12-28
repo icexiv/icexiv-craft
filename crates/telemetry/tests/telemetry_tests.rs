@@ -218,6 +218,7 @@ fn sample_new_session(id: &str, started_at: i64, seed: u32) -> NewHistorySession
 fn sample_history_steps(step_count: usize, seed: u32) -> Vec<HistoryStep> {
     (0..step_count)
         .map(|i| HistoryStep {
+            seq: (i + 1) as u16,
             step: (i + 1) as u16,
             dt: (i as u32) * 2400,
             condition: if i % 3 == 0 {
@@ -235,6 +236,9 @@ fn sample_history_steps(step_count: usize, seed: u32) -> Vec<HistoryStep> {
             sturdy_streak: if i % 3 == 1 { 1 } else { 0 },
             physics_residual_ok: i % 2 == 0,
             inferred_action: Some(ExpertAction::PreparatoryTouch),
+            inferred_action_confidence: Some(telemetry::ActionConfidence::Exact),
+            is_terminal: false,
+            terminal_inferred: false,
             mode: Some("auto".to_string()),
             speed_pref: Some(0.48),
             top3: vec![
@@ -1190,4 +1194,148 @@ fn telemetry_solver_mode_rl_sh_det_serde_and_sqlite_roundtrip() {
     let loaded = db.load_session("s_sh_det").expect("load").expect("present");
     assert_eq!(loaded.solver_mode, TelemetrySolverMode::RlShDet);
     assert_eq!(loaded.engine, "RL-SH");
+}
+
+#[test]
+fn history_step_legacy_trace_gz_backward_compat_and_new_fields_roundtrip() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+    use telemetry::{ActionConfidence, compress_trace, decompress_trace};
+
+    // 1. Legacy JSON payload without `seq`, `inferred_action_confidence`, or `is_terminal`
+    let legacy_json = r#"[
+        {
+            "step": 1,
+            "dt": 0,
+            "condition": "Normal",
+            "progress": 0,
+            "quality": 0,
+            "durability": 60,
+            "cp": 764,
+            "buffs_mask": 0,
+            "sturdy_streak": 0,
+            "physics_residual_ok": true,
+            "inferred_action": "MuscleMemory",
+            "top3": [],
+            "winrate": 0.92
+        },
+        {
+            "step": 2,
+            "dt": 2400,
+            "condition": "Sturdy",
+            "progress": 945,
+            "quality": 0,
+            "durability": 50,
+            "cp": 758,
+            "buffs_mask": 0,
+            "sturdy_streak": 1,
+            "physics_residual_ok": true,
+            "inferred_action": null,
+            "top3": []
+        }
+    ]"#;
+    // Direct JSON deserialization leaves `seq == 0`, with `effective_seq(idx) == idx + 1`
+    let raw_steps: Vec<HistoryStep> = serde_json::from_str(legacy_json).expect("legacy json");
+    assert_eq!(raw_steps.len(), 2);
+    assert_eq!(raw_steps[0].seq, 0);
+    assert_eq!(raw_steps[0].effective_seq(0), 1);
+    assert_eq!(raw_steps[1].effective_seq(1), 2);
+    assert_eq!(raw_steps[0].inferred_action_confidence, None);
+    assert!(!raw_steps[0].is_terminal);
+
+    // `decompress_trace` automatically normalizes legacy `seq == 0` -> 1, 2, ...
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(legacy_json.as_bytes()).expect("write gz");
+    let legacy_gz = enc.finish().expect("finish gz");
+    let hydrated = decompress_trace(&legacy_gz).expect("decompress legacy trace_gz");
+    assert_eq!(hydrated[0].seq, 1);
+    assert_eq!(hydrated[1].seq, 2);
+    assert_eq!(
+        hydrated[0].inferred_action,
+        Some(ExpertAction::MuscleMemory)
+    );
+    assert_eq!(hydrated[0].inferred_action_confidence, None);
+    assert!(!hydrated[0].is_terminal);
+
+    // 2. New format with 0-step same-craft_step rows (`seq=1,2` both `step=1`),
+    //    `Exact` / `Guessed` / `None` confidence, and standalone `is_terminal` row.
+    let new_steps = vec![
+        HistoryStep {
+            seq: 1,
+            step: 1,
+            dt: 0,
+            condition: CraftCondition::Normal,
+            progress: 0,
+            quality: 0,
+            durability: 60,
+            cp: 764,
+            buffs_mask: 0,
+            sturdy_streak: 0,
+            physics_residual_ok: true,
+            inferred_action: Some(ExpertAction::QuickInnovation),
+            inferred_action_confidence: Some(ActionConfidence::Exact),
+            is_terminal: false,
+            terminal_inferred: false,
+            mode: Some("auto".to_string()),
+            speed_pref: Some(0.5),
+            top3: Vec::new(),
+            winrate: Some(0.95),
+        },
+        HistoryStep {
+            seq: 2,
+            step: 1,
+            dt: 1200,
+            condition: CraftCondition::Normal,
+            progress: 0,
+            quality: 0,
+            durability: 60,
+            cp: 764,
+            buffs_mask: 0,
+            sturdy_streak: 0,
+            physics_residual_ok: true,
+            inferred_action: Some(ExpertAction::HastyTouch),
+            inferred_action_confidence: Some(ActionConfidence::Guessed),
+            is_terminal: false,
+            terminal_inferred: false,
+            mode: Some("auto".to_string()),
+            speed_pref: Some(0.5),
+            top3: Vec::new(),
+            winrate: Some(0.96),
+        },
+        HistoryStep {
+            seq: 3,
+            step: 2,
+            dt: 3600,
+            condition: CraftCondition::Normal,
+            progress: 11250,
+            quality: 31520,
+            durability: 50,
+            cp: 764,
+            buffs_mask: 0,
+            sturdy_streak: 0,
+            physics_residual_ok: true,
+            inferred_action: None,
+            inferred_action_confidence: None,
+            is_terminal: true,
+            terminal_inferred: false,
+            mode: None,
+            speed_pref: None,
+            top3: Vec::new(),
+            winrate: Some(1.0),
+        },
+    ];
+    let gz = compress_trace(&new_steps).expect("compress");
+    let decoded = decompress_trace(&gz).expect("decompress");
+    assert_eq!(decoded, new_steps);
+    assert_eq!(decoded[0].seq, 1);
+    assert_eq!(decoded[0].step, 1);
+    assert_eq!(decoded[1].seq, 2);
+    assert_eq!(decoded[1].step, 1);
+    assert_eq!(
+        decoded[1].inferred_action_confidence,
+        Some(ActionConfidence::Guessed)
+    );
+    assert!(decoded[2].is_terminal);
+    assert_eq!(decoded[2].inferred_action, None);
 }

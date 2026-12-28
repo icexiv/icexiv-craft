@@ -1,12 +1,11 @@
 use craft_session::{
-    CraftSessionMachine, ExpertStateTracker, LimitsDecision, RecipeLimitsStabilizer,
-    SESSION_SUSPEND_TIMEOUT_MS, SessionInput, SessionPersistOp, SessionPhase, SessionStepRecord,
-    SessionTerminalKind,
+    ActionConfidence, CraftSessionMachine, ExpertStateTracker, LimitsDecision,
+    RecipeLimitsStabilizer, SESSION_SUSPEND_TIMEOUT_MS, SessionInput, SessionPersistOp,
+    SessionPhase, SessionTerminalKind, SessionTopAction,
 };
 use craft_sim::{
-    ClosedInferMode, CraftCondition, CraftSessionOutcome, CrafterProfile, ExpertAction,
-    ExpertRecipeSpec, ExpertSim, ExpertState, damaged_waterway_component_preset,
-    infer_closed_session_outcome_with_mode,
+    CraftCondition, CraftSessionOutcome, CrafterProfile, ExpertAction, ExpertRecipeSpec, ExpertSim,
+    ExpertState, damaged_waterway_component_preset,
 };
 use vision::{ObservedCraftingBuffs, SynthesisObservation, ValuePair};
 
@@ -29,6 +28,8 @@ fn test_spec() -> ExpertRecipeSpec {
     let mut spec = damaged_waterway_component_preset(&test_profile());
     spec.max_progress = 12300;
     spec.max_quality = 2500;
+    spec.target_quality = Some(2500);
+    spec.quality_tiers = [0, 0, 2500];
     spec.max_durability = 60;
     spec.base_progress = 1500;
     spec.base_quality = 500;
@@ -63,12 +64,14 @@ fn frame_open(
         spec: spec.clone(),
         state,
         inferred_action,
+        inferred_action_confidence: inferred_action.map(|_| ActionConfidence::Exact),
         physics_residual_ok: true,
         top3: Vec::new(),
         winrate: None,
         mode: Some("auto".to_string()),
         speed_pref: Some(0.5),
         is_opening_frame,
+        is_transition: true,
     }
 }
 
@@ -445,7 +448,7 @@ fn t4_step_jump_6_to_62_to_7_and_11_to_61_to_12_blocked_without_rollback() {
 }
 
 #[test]
-fn t5_zero_cp_finisher_close_window_infers_completed_after_suspend_timeout() {
+fn t5_closed_window_terminal_inference_requires_gcd_casting_signal() {
     let spec = test_spec();
     // 11000/12300: BasicSynthesis (0 CP, 100% rate) gains 1500 * 1.2 = 1800 >= 1300 remaining!
     let pre_finish = mk_state(&spec, 14, 11000, 2500, 20, 0);
@@ -456,38 +459,14 @@ fn t5_zero_cp_finisher_close_window_infers_completed_after_suspend_timeout() {
     ));
     assert!(ExpertSim::progress_gain(&pre_finish, &spec, ExpertAction::BasicSynthesis) >= 1300);
 
-    // Direct check: without casting signal on AfterSuspendTimeout, MUST infer Completed
-    let (out, fin_st) = infer_closed_session_outcome_with_mode(
-        &pre_finish,
-        &spec,
-        None,
-        ClosedInferMode::AfterSuspendTimeout,
-    );
-    assert_eq!(out, CraftSessionOutcome::Completed);
-    assert_eq!(fin_st.unwrap().progress, spec.max_progress);
+    // Case A: WITHOUT casting signal, closing window at lethal range MUST NOT blind-guess Completed!
+    // It stays Suspended for 10s, then cleanly finalizes as hidden Aborted.
+    let mut m_no_gcd = CraftSessionMachine::new();
+    m_no_gcd.step(frame_open(&spec, pre_finish, None, false), 1_000, 1_000);
+    assert_eq!(m_no_gcd.phase(), SessionPhase::Active);
 
-    // Also verify: without casting signal, low durability (10) NOT in lethal finish range MUST NOT guess Failed!
-    let low_dur_not_lethal = mk_state(&spec, 5, 3000, 500, 10, 200);
-    let (out_low, _) = infer_closed_session_outcome_with_mode(
-        &low_dur_not_lethal,
-        &spec,
-        None,
-        ClosedInferMode::AfterSuspendTimeout,
-    );
-    assert_eq!(
-        out_low,
-        CraftSessionOutcome::AbortedOrUnknown,
-        "must never guess Broken solely from durability <= 10 without casting signal"
-    );
-
-    // Full state machine path: Active at 11000/12300 -> close window with had_recent_casting=false -> timeout -> Completed!
-    let mut m = CraftSessionMachine::new();
-    m.step(frame_open(&spec, pre_finish, None, false), 1_000, 1_000);
-    assert_eq!(m.phase(), SessionPhase::Active);
-
-    // Closed frames during grace window stay Suspended
     for i in 0..3u64 {
-        let tr = m.step(
+        let tr = m_no_gcd.step(
             SessionInput::FrameClosed {
                 had_recent_casting: false,
                 last_top1: Some(ExpertAction::BasicSynthesis),
@@ -499,8 +478,7 @@ fn t5_zero_cp_finisher_close_window_infers_completed_after_suspend_timeout() {
         assert!(tr.persist_ops.is_empty());
     }
 
-    // Timeout at +10_000ms -> Finalize(Completed) with progress == 12300!
-    let tr_done = m.step(
+    let tr_abort = m_no_gcd.step(
         SessionInput::FrameClosed {
             had_recent_casting: false,
             last_top1: Some(ExpertAction::BasicSynthesis),
@@ -508,15 +486,65 @@ fn t5_zero_cp_finisher_close_window_infers_completed_after_suspend_timeout() {
         2_000 + SESSION_SUSPEND_TIMEOUT_MS,
         1_012,
     );
-    assert_eq!(tr_done.snapshot.phase, SessionPhase::Idle);
+    assert_eq!(tr_abort.snapshot.phase, SessionPhase::Idle);
     assert!(matches!(
-        tr_done.persist_ops.as_slice(),
+        tr_abort.persist_ops.as_slice(),
         [SessionPersistOp::Finalize {
-            outcome: SessionTerminalKind::Completed,
-            final_progress: 12300,
+            outcome: SessionTerminalKind::Aborted,
             ..
         }]
     ));
+
+    // Case B: WITH confirmed recent GCD casting signal + 3 closed frames at lethal range ->
+    // appends `(s_last, BasicSynthesis, Guessed)` + standalone `is_terminal=true, terminal_inferred=true`!
+    let mut m_gcd = CraftSessionMachine::new();
+    m_gcd.step(frame_open(&spec, pre_finish, None, false), 1_000, 1_000);
+    for i in 0..2u64 {
+        let tr = m_gcd.step(
+            SessionInput::FrameClosed {
+                had_recent_casting: true,
+                last_top1: Some(ExpertAction::BasicSynthesis),
+            },
+            2_000 + i * 220,
+            1_002,
+        );
+        assert_eq!(tr.snapshot.phase, SessionPhase::Suspended);
+        assert!(tr.persist_ops.is_empty());
+    }
+    let tr_done = m_gcd.step(
+        SessionInput::FrameClosed {
+            had_recent_casting: true,
+            last_top1: Some(ExpertAction::BasicSynthesis),
+        },
+        2_440,
+        1_002,
+    );
+    assert_eq!(tr_done.snapshot.phase, SessionPhase::Idle);
+    let Some(SessionPersistOp::Finalize {
+        outcome,
+        final_progress,
+        steps,
+        ..
+    }) = tr_done.persist_ops.first()
+    else {
+        panic!("expected Finalize op");
+    };
+    assert_eq!(*outcome, SessionTerminalKind::Completed);
+    assert_eq!(*final_progress, 12300);
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].seq, 1);
+    assert_eq!(steps[0].step, 14);
+    assert_eq!(steps[0].inferred_action, Some(ExpertAction::BasicSynthesis));
+    assert_eq!(
+        steps[0].inferred_action_confidence,
+        Some(ActionConfidence::Guessed)
+    );
+    assert!(!steps[0].is_terminal);
+    assert_eq!(steps[1].seq, 2);
+    assert!(steps[1].is_terminal);
+    assert!(steps[1].terminal_inferred);
+    assert_eq!(steps[1].inferred_action, None);
+    assert_eq!(steps[1].progress, 12300);
 }
 
 #[test]
@@ -562,55 +590,19 @@ fn t6_window_drag_8s_suspend_and_seamless_resume_zero_split() {
 }
 
 #[test]
-fn t7_machine_resume_from_persisted_session_continues_without_split() {
+fn t7_mid_craft_join_starts_clean_new_session_without_implicit_stitching() {
     let spec = test_spec();
-    let mut m = CraftSessionMachine::new();
-    let prior = vec![SessionStepRecord {
-        step: 12,
-        dt_ms: 24_000,
-        condition: CraftCondition::Normal,
-        progress: 7500,
-        quality: 1500,
-        durability: 30,
-        cp: 380,
-        buffs: craft_sim::ExpertBuffs::default(),
-        steady_hand_left: 0,
-        sturdy_streak: 0,
-        physics_residual_ok: true,
-        inferred_action: None,
-        mode: Some("auto".to_string()),
-        speed_pref: Some(0.5),
-        top3: Vec::new(),
-        winrate: Some(0.85),
-    }];
     let st15 = mk_state(&spec, 15, 9500, 2100, 20, 260);
-    let tr_res = m.resume_from_persisted(
-        "craft_persisted_001".to_string(),
-        1_000,
-        spec.clone(),
-        st15,
-        prior,
-    );
-    assert_eq!(tr_res.snapshot.phase, SessionPhase::Active);
-    assert_eq!(
-        tr_res.snapshot.session_id.as_deref(),
-        Some("craft_persisted_001")
-    );
-    assert!(matches!(
-        tr_res.persist_ops.as_slice(),
-        [SessionPersistOp::Resume { session_id, total_steps: 15, .. }] if session_id == "craft_persisted_001"
-    ));
-
-    // Also verify cold-start mid-craft join from Idle sets `allow_db_resume: true`
-    let mut m2 = CraftSessionMachine::new();
-    let tr_join = m2.step(frame_open(&spec, st15, None, false), 50_000, 1_050);
+    let mut m = CraftSessionMachine::new();
+    let tr_join = m.step(frame_open(&spec, st15, None, false), 50_000, 1_050);
+    assert_eq!(tr_join.snapshot.phase, SessionPhase::Active);
     assert!(matches!(
         tr_join.persist_ops.as_slice(),
         [SessionPersistOp::Begin {
-            allow_db_resume: true,
             total_steps: 15,
+            steps,
             ..
-        }]
+        }] if steps.is_empty()
     ));
 }
 
@@ -665,4 +657,224 @@ fn t9_empty_open_close_craft_window_emits_zero_db_ops() {
         assert!(tr.persist_ops.is_empty());
     }
     assert_eq!(m.phase(), SessionPhase::Idle);
+}
+
+#[test]
+fn t10_transition_alignment_zero_step_seq_idle_freeze_and_standalone_terminal() {
+    let spec = test_spec();
+    let mut m = CraftSessionMachine::new();
+
+    let mk_top = |action: ExpertAction, winrate: f32| {
+        vec![SessionTopAction {
+            action,
+            winrate,
+            expected_quality: 2500,
+            completion_prob: 0.99,
+        }]
+    };
+
+    // 1. Open s_1 (step=1, Normal, top3=[QuickInnovation]) -> Staging (0 DB writes)
+    let s1 = mk_state(&spec, 1, 0, 0, 60, 764);
+    let tr1 = m.step(
+        SessionInput::FrameOpen {
+            spec: spec.clone(),
+            state: s1,
+            inferred_action: None,
+            inferred_action_confidence: None,
+            physics_residual_ok: true,
+            top3: mk_top(ExpertAction::QuickInnovation, 0.91),
+            winrate: Some(0.91),
+            mode: Some("auto".to_string()),
+            speed_pref: Some(0.5),
+            is_opening_frame: true,
+            is_transition: false,
+        },
+        1_000,
+        1_000,
+    );
+    assert_eq!(tr1.snapshot.phase, SessionPhase::Staging);
+    assert!(tr1.persist_ops.is_empty());
+    assert!(tr1.snapshot.committed_steps.is_empty());
+    assert_eq!(
+        tr1.snapshot.pending_state.as_ref().map(|p| p.state),
+        Some(s1)
+    );
+
+    // 2. Idle OCR jitter on step=1 (`is_transition: false`) -> frozen, 0 DB writes, pending_state untouched!
+    let mut s1_jitter = s1;
+    s1_jitter.progress = 999;
+    s1_jitter.durability = 55;
+    let tr_jit = m.step(
+        SessionInput::FrameOpen {
+            spec: spec.clone(),
+            state: s1_jitter,
+            inferred_action: None,
+            inferred_action_confidence: None,
+            physics_residual_ok: true,
+            top3: Vec::new(),
+            winrate: None,
+            mode: Some("auto".to_string()),
+            speed_pref: Some(0.5),
+            is_opening_frame: false,
+            is_transition: false,
+        },
+        1_250,
+        1_000,
+    );
+    assert_eq!(tr_jit.snapshot.phase, SessionPhase::Staging);
+    assert!(tr_jit.persist_ops.is_empty());
+    assert_eq!(
+        tr_jit
+            .snapshot
+            .pending_state
+            .as_ref()
+            .map(|p| p.state.progress),
+        Some(0),
+        "idle jitter must NEVER mutate frozen pending_state"
+    );
+
+    // 3. 0-step QuickInnovation at step=1 -> s_1' (step=1, innovation=1, top3=[Reflect]):
+    //    Commits seq=1 with (step=1, s_1, top3_for_s1=[QuickInnovation], action=QuickInnovation, Exact)
+    let mut s1_qi = s1;
+    s1_qi.buffs.innovation = 1;
+    s1_qi.buffs.quick_innovation_available = false;
+    let tr_qi = m.step(
+        SessionInput::FrameOpen {
+            spec: spec.clone(),
+            state: s1_qi,
+            inferred_action: Some(ExpertAction::QuickInnovation),
+            inferred_action_confidence: Some(ActionConfidence::Exact),
+            physics_residual_ok: true,
+            top3: mk_top(ExpertAction::Reflect, 0.93),
+            winrate: Some(0.93),
+            mode: Some("auto".to_string()),
+            speed_pref: Some(0.5),
+            is_opening_frame: false,
+            is_transition: true,
+        },
+        2_000,
+        1_001,
+    );
+    assert_eq!(tr_qi.snapshot.phase, SessionPhase::Active);
+    assert_eq!(tr_qi.snapshot.committed_steps.len(), 1);
+    let rec1 = &tr_qi.snapshot.committed_steps[0];
+    assert_eq!(rec1.seq, 1);
+    assert_eq!(rec1.step, 1);
+    assert_eq!(rec1.buffs.innovation, 0, "seq=1 stores pre-action s_1");
+    assert_eq!(rec1.top3[0].action, ExpertAction::QuickInnovation);
+    assert_eq!(rec1.inferred_action, Some(ExpertAction::QuickInnovation));
+    assert_eq!(
+        rec1.inferred_action_confidence,
+        Some(ActionConfidence::Exact)
+    );
+    assert!(!rec1.is_terminal);
+    assert_eq!(
+        tr_qi
+            .snapshot
+            .pending_state
+            .as_ref()
+            .map(|p| p.state.buffs.innovation),
+        Some(1)
+    );
+
+    // 4. Reflect advances step=1 -> step=2 (Sturdy, quality=1500):
+    //    Commits seq=2 with (step=1, s_1', top3_for_s1'=[Reflect], action=Reflect, Exact) — NEVER overwrites seq=1!
+    let mut s2 = mk_state(&spec, 2, 0, 1500, 50, 758);
+    s2.condition = CraftCondition::Sturdy;
+    let tr_ref = m.step(
+        SessionInput::FrameOpen {
+            spec: spec.clone(),
+            state: s2,
+            inferred_action: Some(ExpertAction::Reflect),
+            inferred_action_confidence: Some(ActionConfidence::Exact),
+            physics_residual_ok: true,
+            top3: mk_top(ExpertAction::BasicSynthesis, 0.96),
+            winrate: Some(0.96),
+            mode: Some("auto".to_string()),
+            speed_pref: Some(0.5),
+            is_opening_frame: false,
+            is_transition: true,
+        },
+        4_000,
+        1_003,
+    );
+    assert_eq!(tr_ref.snapshot.committed_steps.len(), 2);
+    assert_eq!(tr_ref.snapshot.committed_steps[0].seq, 1);
+    assert_eq!(tr_ref.snapshot.committed_steps[0].step, 1);
+    assert_eq!(
+        tr_ref.snapshot.committed_steps[0].inferred_action,
+        Some(ExpertAction::QuickInnovation)
+    );
+    let rec2 = &tr_ref.snapshot.committed_steps[1];
+    assert_eq!(rec2.seq, 2);
+    assert_eq!(
+        rec2.step, 1,
+        "both 0-step and advancing action share craft_step=1 without overwriting"
+    );
+    assert_eq!(rec2.buffs.innovation, 1);
+    assert_eq!(rec2.top3[0].action, ExpertAction::Reflect);
+    assert_eq!(rec2.inferred_action, Some(ExpertAction::Reflect));
+
+    // 5. Final action reaches terminal s_end (progress=12300, quality=2500) -> 2 frames confirm!
+    let s_end = mk_state(&spec, 3, 12300, 2500, 40, 758);
+    let tr_t1 = m.step(
+        SessionInput::FrameOpen {
+            spec: spec.clone(),
+            state: s_end,
+            inferred_action: Some(ExpertAction::BasicSynthesis),
+            inferred_action_confidence: Some(ActionConfidence::Exact),
+            physics_residual_ok: true,
+            top3: Vec::new(),
+            winrate: Some(1.0),
+            mode: Some("auto".to_string()),
+            speed_pref: Some(0.5),
+            is_opening_frame: false,
+            is_transition: true,
+        },
+        6_000,
+        1_005,
+    );
+    assert_eq!(tr_t1.snapshot.phase, SessionPhase::PendingTerminal);
+    assert!(tr_t1.persist_ops.is_empty());
+
+    let tr_t2 = m.step(
+        SessionInput::FrameOpen {
+            spec: spec.clone(),
+            state: s_end,
+            inferred_action: None,
+            inferred_action_confidence: None,
+            physics_residual_ok: true,
+            top3: Vec::new(),
+            winrate: Some(1.0),
+            mode: Some("auto".to_string()),
+            speed_pref: Some(0.5),
+            is_opening_frame: false,
+            is_transition: false,
+        },
+        6_250,
+        1_005,
+    );
+    assert_eq!(tr_t2.snapshot.phase, SessionPhase::Finalized);
+    assert_eq!(tr_t2.snapshot.committed_steps.len(), 4);
+    // seq=3 is the last decision step (s_2, Sturdy, BasicSynthesis, Exact)
+    let rec3 = &tr_t2.snapshot.committed_steps[2];
+    assert_eq!(rec3.seq, 3);
+    assert_eq!(rec3.step, 2);
+    assert_eq!(rec3.condition, CraftCondition::Sturdy);
+    assert_eq!(rec3.inferred_action, Some(ExpertAction::BasicSynthesis));
+    assert_eq!(
+        rec3.inferred_action_confidence,
+        Some(ActionConfidence::Exact)
+    );
+    assert!(!rec3.is_terminal);
+    // seq=4 is the standalone terminal event (s_end, is_terminal=true, inferred_action=None)
+    let rec4 = &tr_t2.snapshot.committed_steps[3];
+    assert_eq!(rec4.seq, 4);
+    assert_eq!(rec4.step, 3);
+    assert_eq!(rec4.progress, 12300);
+    assert_eq!(rec4.quality, 2500);
+    assert!(rec4.is_terminal);
+    assert_eq!(rec4.inferred_action, None);
+    assert_eq!(rec4.inferred_action_confidence, None);
+    assert_eq!(rec4.winrate, Some(1.0));
 }

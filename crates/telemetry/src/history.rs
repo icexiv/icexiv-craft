@@ -158,6 +158,18 @@ impl From<TelemetryOutcomeStatus> for HistoryOutcome {
     }
 }
 
+/// Confidence level of an inferred crafting action for a single `(s_t, a_t) -> s_{t+1}` step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionConfidence {
+    /// Clean single-step physical match (low residual with no near-tied runner-up)
+    /// or high-confidence direct buff-panel confirmation of a 0-step skill.
+    Exact,
+    /// Medium residual (`15..=140`), tied/ambiguous candidates, structural fallback,
+    /// or closed-window lethal-finish inference.
+    Guessed,
+}
+
 /// Top-K solver action snapshot saved inside a compressed crafting trace.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryTopAction {
@@ -172,6 +184,11 @@ pub struct HistoryTopAction {
 /// Single step entry stored inside `sessions.trace_gz` (compact gzipped JSON array).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryStep {
+    /// Monotonically increasing step sequence primary key (`1, 2, 3...`).
+    /// Legacy traces without `seq` deserialize as `0` and are normalized to `idx + 1`.
+    #[serde(default)]
+    pub seq: u16,
+    /// In-game synthesis panel step counter ("工次", `1, 1, 2, 3, 3, 4...`), state attribute only.
     pub step: u16,
     /// Elapsed milliseconds since session start (or previous step).
     pub dt: u32,
@@ -185,6 +202,15 @@ pub struct HistoryStep {
     pub physics_residual_ok: bool,
     pub inferred_action: Option<ExpertAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred_action_confidence: Option<ActionConfidence>,
+    /// Marks a standalone terminal outcome event (`s_end`, `inferred_action = None`).
+    #[serde(default)]
+    pub is_terminal: bool,
+    /// True when the terminal outcome was inferred from GCD press + immediate window close
+    /// rather than observed directly on an open terminal frame.
+    #[serde(default)]
+    pub terminal_inferred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_pref: Option<f32>,
@@ -196,6 +222,15 @@ pub struct HistoryStep {
 }
 
 impl HistoryStep {
+    /// Return the 1-based monotonic sequence number, falling back to `idx + 1` for legacy rows (`seq == 0`).
+    pub fn effective_seq(&self, idx: usize) -> u16 {
+        if self.seq > 0 {
+            self.seq
+        } else {
+            (idx + 1).min(u16::MAX as usize) as u16
+        }
+    }
+
     pub fn effective_winrate(&self) -> Option<f32> {
         self.winrate
             .or_else(|| self.top3.first().map(|a| a.winrate))
@@ -254,27 +289,102 @@ pub struct HistoryStorageStats {
     pub uploaded_count: u64,
 }
 
-/// Query criteria for finding a recent interrupted/in-progress session in SQLite
-/// that can be seamlessly resumed (e.g. after long window occlusion, pause/resume,
-/// or application restart).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResumeSessionQuery {
-    pub recipe_id: Option<u32>,
-    pub max_progress: u32,
-    pub max_quality: u32,
-    pub max_durability: u16,
-    pub step: u16,
-    pub progress: u32,
-    pub quality: u32,
-    pub now_secs: i64,
-    /// Maximum age in seconds from `COALESCE(ended_at, started_at)` (default 180s = 3 minutes).
-    pub max_age_secs: i64,
+/// Honest completeness facts derived directly from a session's recorded `steps`
+/// (zero guessing, 100% backward-compatible with legacy `trace_gz` records).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TraceCompleteness {
+    /// First recorded step starts at `craft_step > 1` (joined mid-craft).
+    pub started_mid_craft: bool,
+    /// First observed `craft_step` when `started_mid_craft` is true.
+    pub first_step: Option<u16>,
+    /// Trajectory contains missing step gaps (`next.step > prev.step + 1`).
+    pub has_step_gaps: bool,
+    /// Inclusive missing `craft_step` ranges `(start, end)`.
+    pub missing_ranges: Vec<(u16, u16)>,
+    /// Terminal outcome was inferred from GCD press + immediate window close.
+    pub terminal_inferred: bool,
 }
 
-impl ResumeSessionQuery {
-    pub const DEFAULT_MAX_AGE_SECS: i64 = 180;
-    pub const MAX_RESUME_STEP_GAP: u16 = 12;
+impl TraceCompleteness {
+    pub fn from_steps(steps: &[HistoryStep]) -> Self {
+        let mut out = Self::default();
+        if steps.is_empty() {
+            return out;
+        }
+        let first = steps[0].step;
+        if first > 1 {
+            out.started_mid_craft = true;
+            out.first_step = Some(first);
+        }
+        let mut prev_step = first;
+        for s in steps {
+            if s.is_terminal && s.terminal_inferred {
+                out.terminal_inferred = true;
+            }
+            if s.step > prev_step.saturating_add(1) {
+                out.has_step_gaps = true;
+                out.missing_ranges.push((prev_step + 1, s.step - 1));
+            }
+            if s.step > prev_step {
+                prev_step = s.step;
+            }
+        }
+        out
+    }
+
+    pub fn is_complete(&self) -> bool {
+        !self.started_mid_craft && !self.has_step_gaps && !self.terminal_inferred
+    }
+
+    /// Compact understated sidebar label (`None` for 100% complete records).
+    pub fn compact_badge_cn(&self) -> Option<&'static str> {
+        if self.is_complete() {
+            None
+        } else if self.started_mid_craft && !self.has_step_gaps && !self.terminal_inferred {
+            Some("中途")
+        } else {
+            Some("不完整")
+        }
+    }
+
+    /// Concise, factual explanation line for the replay page header (`None` for complete records).
+    pub fn detail_summary_cn(&self) -> Option<String> {
+        if self.is_complete() {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if self.started_mid_craft
+            && let Some(first) = self.first_step
+        {
+            parts.push(format!("从工次 #{first} 接入"));
+        }
+        if !self.missing_ranges.is_empty() {
+            let ranges: Vec<String> = self
+                .missing_ranges
+                .iter()
+                .map(|&(a, b)| {
+                    if a == b {
+                        format!("#{a}")
+                    } else {
+                        format!("#{a}–#{b}")
+                    }
+                })
+                .collect();
+            parts.push(format!("中间缺失 {}", ranges.join("、")));
+        }
+        if self.terminal_inferred {
+            parts.push("终局由关窗推断".to_string());
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("部分记录：{}", parts.join(" · ")))
+        }
+    }
 }
+
+/// Default retention age for hidden `aborted` rows before auto-pruning (seconds).
+pub const ABORTED_PRUNE_AGE_SECS: i64 = 60;
 
 /// Initial metadata passed when opening a new crafting session row in `history.db`.
 #[derive(Debug, Clone)]
@@ -311,6 +421,19 @@ pub struct NewHistorySession {
     pub platform: String,
 }
 
+/// Updated crafter stats / toggles header synced onto an active `sessions` row
+/// without splitting the session or mutating already-committed historical steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryCrafterHeader {
+    pub job_id: u8,
+    pub job_level: u8,
+    pub craftsmanship: u16,
+    pub control: u16,
+    pub cp: u16,
+    pub specialist: bool,
+    pub splendorous_175: bool,
+}
+
 /// Incremental step progress update written on every advancing crafting step.
 #[derive(Debug, Clone, Copy)]
 pub struct HistoryProgressUpdate<'a> {
@@ -320,7 +443,7 @@ pub struct HistoryProgressUpdate<'a> {
     pub total_steps: u16,
 }
 
-/// Lightweight summary row for fast replay list display (does not decompress `trace_gz`).
+/// Lightweight summary row for replay list display (with derived trace completeness metadata).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistorySessionSummary {
     pub id: String,
@@ -340,6 +463,7 @@ pub struct HistorySessionSummary {
     pub max_durability: u16,
     pub total_steps: u16,
     pub uploaded_at: Option<i64>,
+    pub completeness: TraceCompleteness,
 }
 
 impl HistorySessionSummary {
@@ -424,6 +548,12 @@ pub struct HistoryExportRecordV1 {
 }
 
 impl HistorySessionRecord {
+    /// Derive honest completeness facts (`started_mid_craft`, `has_step_gaps`, `terminal_inferred`)
+    /// directly from this record's stored steps.
+    pub fn completeness(&self) -> TraceCompleteness {
+        TraceCompleteness::from_steps(&self.steps)
+    }
+
     /// Convert this stored session into a canonical zero-PII `CraftTelemetryReportV1`
     /// (with deterministic SHA-256 `session_hash` and `physics_residual_ok` flags).
     pub fn to_telemetry_report(&self) -> CraftTelemetryReportV1 {
@@ -664,6 +794,38 @@ impl HistoryDb {
         Ok(())
     }
 
+    /// Synchronize updated crafter stats/toggles onto an active session row header
+    /// without splitting the session or altering already-committed history steps.
+    pub fn update_session_crafter_header(
+        &self,
+        id: &str,
+        header: &HistoryCrafterHeader,
+    ) -> Result<(), HistoryError> {
+        let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
+        conn.execute(
+            "UPDATE sessions
+             SET job_id = ?2,
+                 job_level = ?3,
+                 craftsmanship = ?4,
+                 control = ?5,
+                 cp = ?6,
+                 specialist = ?7,
+                 splendorous_175 = ?8
+             WHERE id = ?1",
+            params![
+                id,
+                i64::from(header.job_id),
+                i64::from(header.job_level),
+                i64::from(header.craftsmanship),
+                i64::from(header.control),
+                i64::from(header.cp),
+                i64::from(header.specialist),
+                i64::from(header.splendorous_175),
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Persist incremental step trace and counters for an `in_progress` session.
     pub fn update_session_progress(
         &self,
@@ -673,58 +835,12 @@ impl HistoryDb {
         let trace_gz = compress_trace(update.steps)?;
         let trace_bytes = trace_gz.len() as i64;
         let (advancing_steps, clean_transitions) = compute_step_counters(update.steps);
-        let total_steps = update
-            .total_steps
-            .max(update.steps.last().map_or(0, |s| s.step))
-            .max(update.steps.len().min(u16::MAX as usize) as u16);
+        let total_steps = compute_effective_total_steps(update.total_steps, update.steps);
 
         let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
         conn.execute(
             "UPDATE sessions
              SET final_progress = ?2,
-                 final_quality = ?3,
-                 total_steps = ?4,
-                 advancing_steps = ?5,
-                 clean_transitions = ?6,
-                 trace_gz = ?7,
-                 trace_bytes = ?8
-             WHERE id = ?1",
-            params![
-                id,
-                i64::from(update.final_progress),
-                i64::from(update.final_quality),
-                i64::from(total_steps),
-                i64::from(advancing_steps),
-                i64::from(clean_transitions),
-                trace_gz,
-                trace_bytes,
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Reopen a recently aborted session back to `in_progress` and update its trace,
-    /// allowing seamless continuity when a synthesis window briefly disappeared (e.g. dragged
-    /// or occluded) without splitting one craft into duplicate rows.
-    pub fn reopen_session(
-        &self,
-        id: &str,
-        update: &HistoryProgressUpdate<'_>,
-    ) -> Result<(), HistoryError> {
-        let trace_gz = compress_trace(update.steps)?;
-        let trace_bytes = trace_gz.len() as i64;
-        let (advancing_steps, clean_transitions) = compute_step_counters(update.steps);
-        let total_steps = update
-            .total_steps
-            .max(update.steps.last().map_or(0, |s| s.step))
-            .max(update.steps.len().min(u16::MAX as usize) as u16);
-
-        let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
-        conn.execute(
-            "UPDATE sessions
-             SET outcome = 'in_progress',
-                 ended_at = NULL,
-                 final_progress = ?2,
                  final_quality = ?3,
                  total_steps = ?4,
                  advancing_steps = ?5,
@@ -759,10 +875,7 @@ impl HistoryDb {
         let trace_gz = compress_trace(update.steps)?;
         let trace_bytes = trace_gz.len() as i64;
         let (advancing_steps, clean_transitions) = compute_step_counters(update.steps);
-        let total_steps = update
-            .total_steps
-            .max(update.steps.last().map_or(0, |s| s.step))
-            .max(update.steps.len().min(u16::MAX as usize) as u16);
+        let total_steps = compute_effective_total_steps(update.total_steps, update.steps);
 
         {
             let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
@@ -881,10 +994,8 @@ impl HistoryDb {
         let mut stats = RetentionStats::default();
         let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
 
-        // Always purge expired `aborted` rows older than the 3-minute resume window
-        // (never deletes `completed`, `broken`, or active `in_progress` sessions).
-        let aborted_cutoff =
-            aborted_now_secs.saturating_sub(ResumeSessionQuery::DEFAULT_MAX_AGE_SECS);
+        // Purge expired hidden `aborted` rows (never touches `completed`, `broken`, or `in_progress`).
+        let aborted_cutoff = aborted_now_secs.saturating_sub(ABORTED_PRUNE_AGE_SECS);
         stats.deleted_expired_aborted = conn.execute(
             "DELETE FROM sessions
              WHERE outcome = 'aborted'
@@ -1055,7 +1166,7 @@ impl HistoryDb {
                 recipe_id, recipe_name, is_expert, is_collectable,
                 job_id, outcome,
                 final_progress, max_progress, final_quality, max_quality,
-                target_quality, max_durability, total_steps, uploaded_at
+                target_quality, max_durability, total_steps, uploaded_at, trace_gz
              FROM sessions
              ORDER BY started_at DESC, rowid DESC
              LIMIT ?1"
@@ -1065,7 +1176,7 @@ impl HistoryDb {
                 recipe_id, recipe_name, is_expert, is_collectable,
                 job_id, outcome,
                 final_progress, max_progress, final_quality, max_quality,
-                target_quality, max_durability, total_steps, uploaded_at
+                target_quality, max_durability, total_steps, uploaded_at, trace_gz
              FROM sessions
              WHERE outcome != 'aborted'
              ORDER BY started_at DESC, rowid DESC
@@ -1073,6 +1184,10 @@ impl HistoryDb {
         };
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map(params![limit as i64], |row| {
+            let trace_gz: Vec<u8> = row.get(17)?;
+            let completeness = decompress_trace(&trace_gz)
+                .map(|steps| TraceCompleteness::from_steps(&steps))
+                .unwrap_or_default();
             Ok(HistorySessionSummary {
                 id: row.get(0)?,
                 started_at: row.get(1)?,
@@ -1091,6 +1206,7 @@ impl HistoryDb {
                 max_durability: row.get::<_, i64>(14)?.clamp(0, i64::from(u16::MAX)) as u16,
                 total_steps: row.get::<_, i64>(15)?.clamp(0, i64::from(u16::MAX)) as u16,
                 uploaded_at: row.get(16)?,
+                completeness,
             })
         })?;
         let mut out = Vec::new();
@@ -1109,65 +1225,6 @@ impl HistoryDb {
             Some(raw) => Ok(Some(raw.hydrate()?)),
             None => Ok(None),
         }
-    }
-
-    /// Find the most recent `in_progress` or `aborted` session within `query.max_age_secs`
-    /// (default 3 minutes) whose recipe limits and monotonic craft state match `query`,
-    /// enabling seamless cross-restart / long-occlusion continuation via [`Self::reopen_session`].
-    pub fn find_recent_resumable_session(
-        &self,
-        query: &ResumeSessionQuery,
-    ) -> Result<Option<HistorySessionRecord>, HistoryError> {
-        if query.step < 2 || query.max_progress == 0 || query.max_durability == 0 {
-            return Ok(None);
-        }
-        let max_age = query.max_age_secs.max(1);
-        let cutoff = query.now_secs.saturating_sub(max_age);
-        let raw_candidates = {
-            let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
-            let mut stmt = conn.prepare(SELECT_RECENT_RESUMABLE_SQL)?;
-            let rows = stmt.query_map(params![cutoff], row_to_raw_session)?;
-            let mut out = Vec::new();
-            for item in rows {
-                out.push(item?);
-            }
-            out
-        };
-
-        for raw in raw_candidates {
-            let Ok(rec) = raw.hydrate() else {
-                continue;
-            };
-            if !matches!(
-                rec.outcome,
-                HistoryOutcome::InProgress | HistoryOutcome::Aborted
-            ) {
-                continue;
-            }
-            if rec.max_progress != query.max_progress
-                || rec.max_quality != query.max_quality
-                || rec.max_durability != query.max_durability
-            {
-                continue;
-            }
-            if let (Some(a), Some(b)) = (rec.recipe_id, query.recipe_id)
-                && a != b
-            {
-                continue;
-            }
-            let prev_step = rec.total_steps.max(rec.steps.last().map_or(0, |s| s.step));
-            if query.step < prev_step
-                || query.step > prev_step.saturating_add(ResumeSessionQuery::MAX_RESUME_STEP_GAP)
-            {
-                continue;
-            }
-            if query.progress < rec.final_progress || query.quality < rec.final_quality {
-                continue;
-            }
-            return Ok(Some(rec));
-        }
-
-        Ok(None)
     }
 
     /// Query completed/broken/aborted sessions eligible for incremental anonymous upload
@@ -1266,12 +1323,29 @@ pub fn compress_trace(steps: &[HistoryStep]) -> Result<Vec<u8>, HistoryError> {
     Ok(encoder.finish()?)
 }
 
-/// Decompress a `trace_gz` blob back into `Vec<HistoryStep>`.
+/// Decompress a `trace_gz` blob back into `Vec<HistoryStep>`,
+/// normalizing legacy rows (`seq == 0`) to 1-based `idx + 1`.
 pub fn decompress_trace(gz: &[u8]) -> Result<Vec<HistoryStep>, HistoryError> {
     let mut decoder = GzDecoder::new(gz);
     let mut buf = Vec::new();
     decoder.read_to_end(&mut buf)?;
-    Ok(serde_json::from_slice(&buf)?)
+    let mut steps: Vec<HistoryStep> = serde_json::from_slice(&buf)?;
+    for (idx, step) in steps.iter_mut().enumerate() {
+        if step.seq == 0 {
+            step.seq = (idx + 1).min(u16::MAX as usize) as u16;
+        }
+    }
+    Ok(steps)
+}
+
+fn compute_effective_total_steps(hint: u16, steps: &[HistoryStep]) -> u16 {
+    let decision_count = steps
+        .iter()
+        .filter(|s| !s.is_terminal)
+        .count()
+        .min(u16::MAX as usize) as u16;
+    hint.max(steps.last().map_or(0, |s| s.step))
+        .max(decision_count)
 }
 
 fn compute_step_counters(steps: &[HistoryStep]) -> (u16, u16) {
@@ -1279,11 +1353,22 @@ fn compute_step_counters(steps: &[HistoryStep]) -> (u16, u16) {
     let mut prev_step: Option<u16> = None;
     let mut clean = 0u16;
     for s in steps {
-        if let Some(p) = prev_step {
-            if s.step > p {
+        if s.is_terminal {
+            if let Some(p) = prev_step
+                && s.step > p
+                && !steps
+                    .iter()
+                    .any(|d| !d.is_terminal && d.inferred_action.is_some())
+            {
                 advancing = advancing.saturating_add(1);
             }
-        } else if s.inferred_action.is_some() {
+            prev_step = Some(s.step);
+            continue;
+        }
+        let is_zero_step_action = s.inferred_action.is_some_and(|a| !a.advances_step());
+        if !is_zero_step_action
+            && (s.inferred_action.is_some() || prev_step.is_some_and(|p| s.step > p))
+        {
             advancing = advancing.saturating_add(1);
         }
         if s.physics_residual_ok {
@@ -1533,26 +1618,6 @@ const SELECT_FULL_SESSION_BY_ID_SQL: &str = "
         trace_gz, trace_bytes, uploaded_at
     FROM sessions
     WHERE id = ?1
-";
-
-const SELECT_RECENT_RESUMABLE_SQL: &str = "
-    SELECT
-        id, started_at, ended_at,
-        recipe_id, recipe_name, conditions_flag, rlvl,
-        is_expert, is_collectable, splendorous_175, cosmic_steady_hand_charges,
-        job_id, job_level, craftsmanship, control, cp, specialist,
-        model_id, model_abi, model_sha256, engine,
-        solver_mode, solver_strategy, speed_pref, budget_ms,
-        app_version, platform,
-        outcome, final_progress, max_progress, final_quality, max_quality,
-        target_quality, max_durability,
-        total_steps, advancing_steps, clean_transitions,
-        trace_gz, trace_bytes, uploaded_at
-    FROM sessions
-    WHERE outcome IN ('in_progress', 'aborted')
-      AND COALESCE(ended_at, started_at) >= ?1
-    ORDER BY started_at DESC, rowid DESC
-    LIMIT 3
 ";
 
 const SELECT_PENDING_UPLOADS_SQL: &str = "

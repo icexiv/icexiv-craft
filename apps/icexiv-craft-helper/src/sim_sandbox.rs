@@ -782,20 +782,16 @@ impl SimSandbox {
         upsert_chart_point(&mut self.chart_points, pt);
 
         let hstep = build_history_step(
+            (self.steps_history.len() + 1).min(u16::MAX as usize) as u16,
             st,
             spec,
             solve_output,
             inferred_action,
+            st.is_terminal(spec),
             speed_pref,
             self.steps_history.len() as u32 * 2_200,
         );
-        if let Some(last) = self.steps_history.last_mut()
-            && last.step == hstep.step
-        {
-            *last = hstep;
-        } else {
-            self.steps_history.push(hstep);
-        }
+        self.steps_history.push(hstep);
     }
 
     fn update_latest_chart_and_history(
@@ -1019,11 +1015,14 @@ fn ensure_endgame_stats_for_complete_preset(profile: &CrafterProfile) -> Crafter
     p
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_history_step(
+    seq: u16,
     st: &ExpertState,
     spec: &ExpertRecipeSpec,
     solve_output: Option<&ExpertSolveOutput>,
     inferred_action: Option<ExpertAction>,
+    is_terminal: bool,
     speed_pref: SpeedPreferenceMode,
     dt: u32,
 ) -> HistoryStep {
@@ -1049,7 +1048,9 @@ fn build_history_step(
         SpeedPreferenceMode::Manual(_) => "manual".to_string(),
     };
     let eff_u = solve_output.map(|o| o.effective_speed_pref);
+    let act = if is_terminal { None } else { inferred_action };
     HistoryStep {
+        seq,
         step: st.step,
         dt,
         condition: st.condition,
@@ -1060,7 +1061,10 @@ fn build_history_step(
         buffs_mask: encode_buffs_mask(&st.buffs, st.steady_hand_left),
         sturdy_streak: st.sturdy_streak,
         physics_residual_ok: true,
-        inferred_action,
+        inferred_action: act,
+        inferred_action_confidence: act.map(|_| telemetry::ActionConfidence::Exact),
+        is_terminal,
+        terminal_inferred: false,
         mode: Some(mode_str),
         speed_pref: eff_u,
         top3,
@@ -1360,6 +1364,7 @@ pub fn populate_sim_history_db(db: &HistoryDb) {
         rows.iter()
             .enumerate()
             .map(|(i, &(st, p, q, d, cp, cond, act, win))| HistoryStep {
+                seq: (i + 1) as u16,
                 step: st,
                 dt: (i as u32) * 2_200,
                 condition: cond,
@@ -1371,6 +1376,9 @@ pub fn populate_sim_history_db(db: &HistoryDb) {
                 sturdy_streak: u8::from(cond == CraftCondition::Sturdy),
                 physics_residual_ok: true,
                 inferred_action: Some(act),
+                inferred_action_confidence: Some(telemetry::ActionConfidence::Exact),
+                is_terminal: false,
+                terminal_inferred: false,
                 mode: Some("auto".to_string()),
                 speed_pref: Some(0.48),
                 top3: vec![HistoryTopAction {

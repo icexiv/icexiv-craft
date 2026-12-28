@@ -11,7 +11,8 @@ use craft_rl::{
     speed_pref_to_lambda,
 };
 use craft_session::{
-    SessionPersistOp, SessionPhase, SessionStepRecord, SessionTerminalKind, SessionTransition,
+    ActionConfidence as SessionActionConfidence, SessionPersistOp, SessionPhase, SessionSnapshot,
+    SessionStepRecord, SessionTerminalKind, SessionTransition,
 };
 #[cfg(test)]
 use craft_sim::infer_utility_profile;
@@ -37,12 +38,12 @@ use rl_models::{
 #[cfg(test)]
 use telemetry::CraftLogSession;
 use telemetry::{
-    HistoryDb, HistoryOutcome, HistoryProgressUpdate, HistorySessionRecord, HistorySessionSummary,
-    HistoryStep, HistoryStorageStats, HistoryTopAction, NewHistorySession, ResumeSessionQuery,
-    RetentionPolicy, TelemetryClientStatus, TelemetryConfig, TelemetryCrafterInfo,
-    TelemetryManager, TelemetryModelInfo, TelemetrySolverInfo, TelemetrySolverMode,
-    TelemetrySolverStrategy, current_platform_slug, encode_buffs_mask, generate_session_id,
-    sample_report_preview_json, unix_now_secs,
+    ActionConfidence, HistoryCrafterHeader, HistoryDb, HistoryOutcome, HistoryProgressUpdate,
+    HistorySessionRecord, HistorySessionSummary, HistoryStep, HistoryStorageStats,
+    HistoryTopAction, NewHistorySession, RetentionPolicy, TelemetryClientStatus, TelemetryConfig,
+    TelemetryCrafterInfo, TelemetryManager, TelemetryModelInfo, TelemetrySolverInfo,
+    TelemetrySolverMode, TelemetrySolverStrategy, current_platform_slug, encode_buffs_mask,
+    generate_session_id, sample_report_preview_json, unix_now_secs,
 };
 use updater::{
     BuildIdentity, ChannelRelease, Distribution, MirrorSource as UpdaterMirror, PlatformAsset,
@@ -782,15 +783,6 @@ pub enum Message {
     SimSetCondition(CraftCondition),
 }
 
-/// Optional DB-ID alias when `CraftSessionMachine` joins mid-craft and SQLite
-/// `find_recent_resumable_session` reopens an existing recent session row.
-#[derive(Debug, Clone)]
-struct ResumedDbSessionAlias {
-    machine_session_id: String,
-    db_session_id: String,
-    prefix_steps: Vec<HistoryStep>,
-}
-
 pub struct AppState {
     pub page: NavPage,
     pub settings_tab: SettingsTab,
@@ -852,7 +844,6 @@ pub struct AppState {
     pub selected_replay_summary: Option<HistorySessionSummary>,
     pub selected_replay_record: Option<HistorySessionRecord>,
     pub confirm_delete_replay_at: Option<Instant>,
-    session_db_alias: Option<ResumedDbSessionAlias>,
     // Overlay & Local API
     pub overlay_backend: Box<dyn OverlayBackend>,
     pub overlay_enabled: bool,
@@ -1058,7 +1049,6 @@ impl AppState {
             selected_replay_summary: None,
             selected_replay_record: None,
             confirm_delete_replay_at: None,
-            session_db_alias: None,
             overlay_backend,
             overlay_enabled: initial_overlay_enabled,
             local_api_server: None,
@@ -1381,7 +1371,6 @@ impl AppState {
         self.live.settling_detail = None;
         self.live.terminal_outcome = None;
         self.live.recommendations.clear();
-        self.session_db_alias = None;
         self.live.synthesis_relocation_offset = (0.0, 0.0);
         self.live.character_panel_open = false;
         self.live.last_observation = None;
@@ -1667,9 +1656,13 @@ impl AppState {
             self.rebuild_dat_diagnostics();
         }
 
-        // 2-frame debounced `_Exp` job & level auto-switching (respects manual job switch until
-        // in-game `_Exp` actually transitions to a different job; never overwrites manual override).
-        if let Some((detected_job, detected_level)) = self.exp_debouncer.observe(&payload.exp_bar) {
+        // Rule 4: Freeze `_Exp` automatic job/level switching while synthesis window is open;
+        // resume immediately once the craft window closes (manual job dropdown always works).
+        if payload.observation.window_open {
+            self.exp_debouncer.reset();
+        } else if let Some((detected_job, detected_level)) =
+            self.exp_debouncer.observe(&payload.exp_bar)
+        {
             let mut changed = false;
             if self.last_auto_detected_job != Some(detected_job) {
                 self.last_auto_detected_job = Some(detected_job);
@@ -1934,28 +1927,25 @@ impl AppState {
             self.live.expected_remaining_steps = None;
         }
 
-        // Update live Go-style telemetry chart curve (reset on new craft step <= 1).
-        if st.step <= 1
-            && self
-                .live_points
-                .last()
-                .is_some_and(|last| last.step > 1 || last.progress_pct > 1.0)
-        {
-            self.live_points.clear();
-            self.last_chart_step_key = None;
-        }
-        let step_key = (st.step, st.progress, st.quality);
-        if !self.live.is_settling && self.last_chart_step_key != Some(step_key) {
-            self.last_chart_step_key = Some(step_key);
-            let top1_win = self
+        // Splice live Go-style telemetry chart directly from committed steps + in-memory `pending_state`
+        // (zero drift between history.db, pending_state, and live chart; frozen during settling/idle jitter).
+        if !self.live.is_settling {
+            let live_top1_win = self
                 .live
                 .top1()
                 .map(|r| r.win_prob)
                 .or_else(|| payload.solve_output.as_ref().map(|o| o.win_prob));
-            let top1_act = self.live.top1().map(|r| r.name_cn.as_str());
-            let fallback_win = self.live_points.last().map(|p| p.winrate_pct);
-            let pt = build_chart_point(&st, spec, top1_win, top1_act, fallback_win);
-            upsert_chart_point(&mut self.live_points, pt);
+            let live_top1_act = self.live.top1().map(|r| r.name_cn.as_str());
+            let spliced = chart_points_from_session_snapshot(
+                &payload.session_snapshot,
+                spec,
+                live_top1_win,
+                live_top1_act,
+            );
+            if !spliced.is_empty() {
+                self.live_points = spliced;
+                self.last_chart_step_key = Some((st.step, st.progress, st.quality));
+            }
         }
 
         self.sync_live_overlay_if_enabled();
@@ -1970,7 +1960,6 @@ impl AppState {
         self.live.settling_detail = None;
         self.live.terminal_outcome = None;
         self.live.recommendations.clear();
-        self.session_db_alias = None;
         self.sync_live_overlay_if_enabled();
     }
 
@@ -3699,7 +3688,6 @@ impl AppState {
                         self.selected_replay_summary = None;
                         self.selected_replay_record = None;
                         self.hovered_replay_step = None;
-                        self.session_db_alias = None;
                         self.live.session_phase = SessionPhase::Idle;
                         self.reset_seq = self.reset_seq.saturating_add(1);
                         self.push_worker_config();
@@ -3857,7 +3845,7 @@ impl AppState {
     pub fn refresh_history_cache(&mut self) {
         let _ = self
             .history_db
-            .prune_expired_aborted(unix_now_secs(), ResumeSessionQuery::DEFAULT_MAX_AGE_SECS);
+            .prune_expired_aborted(unix_now_secs(), telemetry::ABORTED_PRUNE_AGE_SECS);
         self.history_stats = self.history_db.visible_storage_stats().unwrap_or_default();
         self.history_recent = self
             .history_db
@@ -3955,7 +3943,13 @@ impl AppState {
     fn convert_session_steps(steps: &[SessionStepRecord]) -> Vec<HistoryStep> {
         steps
             .iter()
-            .map(|s| HistoryStep {
+            .enumerate()
+            .map(|(idx, s)| HistoryStep {
+                seq: if s.seq > 0 {
+                    s.seq
+                } else {
+                    (idx + 1).min(u16::MAX as usize) as u16
+                },
                 step: s.step,
                 dt: s.dt_ms,
                 condition: s.condition,
@@ -3967,6 +3961,12 @@ impl AppState {
                 sturdy_streak: s.sturdy_streak,
                 physics_residual_ok: s.physics_residual_ok,
                 inferred_action: s.inferred_action,
+                inferred_action_confidence: s.inferred_action_confidence.map(|c| match c {
+                    SessionActionConfidence::Exact => ActionConfidence::Exact,
+                    SessionActionConfidence::Guessed => ActionConfidence::Guessed,
+                }),
+                is_terminal: s.is_terminal,
+                terminal_inferred: s.terminal_inferred,
                 mode: s.mode.clone(),
                 speed_pref: s.speed_pref,
                 top3: s
@@ -3984,46 +3984,29 @@ impl AppState {
             .collect()
     }
 
-    fn merge_steps_with_prefix(
-        prefix: &[HistoryStep],
-        incoming: &[HistoryStep],
-    ) -> Vec<HistoryStep> {
-        let mut out = prefix.to_vec();
-        for s in incoming {
-            if let Some(last) = out.last_mut()
-                && last.step == s.step
-            {
-                *last = s.clone();
-            } else if out.last().is_none_or(|last| s.step > last.step) {
-                out.push(s.clone());
-            }
+    fn current_crafter_header(&self) -> HistoryCrafterHeader {
+        let eff = self.effective_profile();
+        let (craft, ctrl, cp) = eff.effective_stats();
+        HistoryCrafterHeader {
+            job_id: self.config.selected_job.class_job_id(),
+            job_level: eff.level,
+            craftsmanship: craft,
+            control: ctrl,
+            cp,
+            specialist: eff.is_specialist(),
+            splendorous_175: eff.splendorous_good_bonus,
         }
-        out
-    }
-
-    fn resolve_session_id_and_steps(
-        &self,
-        machine_session_id: &str,
-        raw_steps: &[SessionStepRecord],
-    ) -> (String, Vec<HistoryStep>) {
-        let converted = Self::convert_session_steps(raw_steps);
-        if let Some(ref alias) = self.session_db_alias
-            && alias.machine_session_id == machine_session_id
-        {
-            let merged = Self::merge_steps_with_prefix(&alias.prefix_steps, &converted);
-            return (alias.db_session_id.clone(), merged);
-        }
-        (machine_session_id.to_string(), converted)
     }
 
     /// Execute ordered [`SessionPersistOp`] instructions produced by the single-source-of-truth
-    /// `CraftSessionMachine` against `self.history_db`.
+    /// `CraftSessionMachine` against `self.history_db` (zero cross-timeout/cross-restart stitching).
     pub fn execute_session_persist_ops(&mut self, ops: &[SessionPersistOp]) {
         if ops.is_empty() || !self.config.history_enabled {
             return;
         }
         let mut touched_db = false;
         let mut finalized_any = false;
+        let header = self.current_crafter_header();
 
         for op in ops {
             match op {
@@ -4035,50 +4018,8 @@ impl AppState {
                     final_progress,
                     final_quality,
                     total_steps,
-                    allow_db_resume,
                 } => {
                     let converted = Self::convert_session_steps(steps);
-                    if *allow_db_resume {
-                        let query = ResumeSessionQuery {
-                            recipe_id: spec.recipe_id,
-                            max_progress: spec.max_progress,
-                            max_quality: spec.max_quality,
-                            max_durability: spec.max_durability,
-                            step: *total_steps,
-                            progress: *final_progress,
-                            quality: *final_quality,
-                            now_secs: unix_now_secs(),
-                            max_age_secs: ResumeSessionQuery::DEFAULT_MAX_AGE_SECS,
-                        };
-                        if let Ok(Some(resumed)) =
-                            self.history_db.find_recent_resumable_session(&query)
-                        {
-                            let merged = Self::merge_steps_with_prefix(&resumed.steps, &converted);
-                            if self
-                                .history_db
-                                .reopen_session(
-                                    &resumed.id,
-                                    &HistoryProgressUpdate {
-                                        steps: &merged,
-                                        final_progress: *final_progress,
-                                        final_quality: *final_quality,
-                                        total_steps: *total_steps,
-                                    },
-                                )
-                                .is_ok()
-                            {
-                                self.session_db_alias = Some(ResumedDbSessionAlias {
-                                    machine_session_id: session_id.clone(),
-                                    db_session_id: resumed.id,
-                                    prefix_steps: resumed.steps,
-                                });
-                                touched_db = true;
-                                continue;
-                            }
-                        }
-                    }
-
-                    self.session_db_alias = None;
                     let new_sess =
                         self.build_new_history_session(session_id.clone(), *started_at, spec);
                     if self.history_db.begin_session(&new_sess).is_ok() {
@@ -4101,34 +4042,13 @@ impl AppState {
                     final_quality,
                     total_steps,
                 } => {
-                    let (db_id, merged) = self.resolve_session_id_and_steps(session_id, steps);
+                    let converted = Self::convert_session_steps(steps);
+                    let _ = self
+                        .history_db
+                        .update_session_crafter_header(session_id, &header);
                     if self
                         .history_db
                         .update_session_progress(
-                            &db_id,
-                            &HistoryProgressUpdate {
-                                steps: &merged,
-                                final_progress: *final_progress,
-                                final_quality: *final_quality,
-                                total_steps: *total_steps,
-                            },
-                        )
-                        .is_ok()
-                    {
-                        touched_db = true;
-                    }
-                }
-                SessionPersistOp::Resume {
-                    session_id,
-                    steps,
-                    final_progress,
-                    final_quality,
-                    total_steps,
-                } => {
-                    let converted = Self::convert_session_steps(steps);
-                    if self
-                        .history_db
-                        .reopen_session(
                             session_id,
                             &HistoryProgressUpdate {
                                 steps: &converted,
@@ -4152,14 +4072,10 @@ impl AppState {
                     total_steps,
                     ..
                 } => {
-                    let (db_id, merged) = self.resolve_session_id_and_steps(session_id, steps);
-                    if self
-                        .session_db_alias
-                        .as_ref()
-                        .is_some_and(|a| a.machine_session_id == *session_id)
-                    {
-                        self.session_db_alias = None;
-                    }
+                    let converted = Self::convert_session_steps(steps);
+                    let _ = self
+                        .history_db
+                        .update_session_crafter_header(session_id, &header);
                     let hist_outcome = match outcome {
                         SessionTerminalKind::Completed => HistoryOutcome::Completed,
                         SessionTerminalKind::Broken => HistoryOutcome::Broken,
@@ -4168,11 +4084,11 @@ impl AppState {
                     if self
                         .history_db
                         .finish_session(
-                            &db_id,
+                            session_id,
                             hist_outcome,
                             *ended_at,
                             &HistoryProgressUpdate {
-                                steps: &merged,
+                                steps: &converted,
                                 final_progress: *final_progress,
                                 final_quality: *final_quality,
                                 total_steps: *total_steps,
@@ -5958,8 +5874,87 @@ fn audit_waterway_curve() -> Vec<ChartPoint> {
         .collect()
 }
 
+/// Splice committed append-only decision steps + in-memory `pending_state` from `SessionSnapshot`
+/// into live chart points (1-to-1 aligned, zero same-step overwrite for 0-step skills).
+fn chart_points_from_session_snapshot(
+    snap: &SessionSnapshot,
+    spec: &ExpertRecipeSpec,
+    live_top1_win: Option<f32>,
+    live_top1_act: Option<&str>,
+) -> Vec<ChartPoint> {
+    let max_p = spec.max_progress.max(1) as f32;
+    let has_quality_goal = spec.max_quality > 0 || spec.target_quality.is_some_and(|q| q > 0);
+    let max_q = spec
+        .target_quality
+        .filter(|&q| q > 0)
+        .unwrap_or(spec.max_quality)
+        .max(1) as f32;
+    let max_d = spec.max_durability.max(1) as f32;
+    let max_c = spec.max_cp.max(1) as f32;
+
+    let mut pts = Vec::with_capacity(snap.committed_steps.len() + 1);
+    let mut last_win = 50.0_f32;
+
+    for s in &snap.committed_steps {
+        let win_pct = s
+            .winrate
+            .or_else(|| s.top3.first().map(|a| a.winrate))
+            .map(|w| (w * 100.0).clamp(0.0, 100.0))
+            .unwrap_or(last_win);
+        last_win = win_pct;
+        let action_cn = if s.is_terminal {
+            if s.durability == 0 && s.progress < spec.max_progress {
+                "制作失败（炸炉）".to_string()
+            } else if has_quality_goal
+                && s.quality >= spec.target_quality.unwrap_or(spec.max_quality)
+            {
+                "制作完成（满品）".to_string()
+            } else {
+                "制作完成".to_string()
+            }
+        } else {
+            match (s.inferred_action, s.inferred_action_confidence) {
+                (Some(act), Some(SessionActionConfidence::Guessed)) => {
+                    format!("{}?", act.name_cn())
+                }
+                (Some(act), _) => act.name_cn().to_string(),
+                (None, _) => "—".to_string(),
+            }
+        };
+        pts.push(ChartPoint {
+            step: s.step,
+            progress_pct: (s.progress as f32 / max_p * 100.0).clamp(0.0, 100.0),
+            quality_pct: if has_quality_goal {
+                (s.quality as f32 / max_q * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            },
+            winrate_pct: win_pct,
+            durability_pct: (f32::from(s.durability) / max_d * 100.0).clamp(0.0, 100.0),
+            cp_pct: (f32::from(s.cp) / max_c * 100.0).clamp(0.0, 100.0),
+            condition: s.condition,
+            action_cn,
+        });
+    }
+
+    if let Some(ref pending) = snap.pending_state {
+        let pending_win = live_top1_win.or(pending.winrate);
+        let fallback = (!pts.is_empty()).then_some(last_win);
+        pts.push(build_chart_point(
+            &pending.state,
+            spec,
+            pending_win,
+            live_top1_act,
+            fallback,
+        ));
+    }
+
+    pts
+}
+
 /// Convert a hydrated `HistorySessionRecord` (decompressed from `history.db` `trace_gz`)
-/// into pure-vector Go-style `ChartPoint`s for instant replay.
+/// into pure-vector Go-style `ChartPoint`s for instant replay (preserving every `seq` row
+/// including same-`craft_step` 0-step actions and standalone terminal rows).
 pub fn chart_points_from_history_session(rec: &HistorySessionRecord) -> Vec<ChartPoint> {
     if rec.steps.is_empty() {
         return Vec::new();
@@ -5981,36 +5976,49 @@ pub fn chart_points_from_history_session(rec: &HistorySessionRecord) -> Vec<Char
     let max_step_cp = rec.steps.iter().map(|s| s.cp).max().unwrap_or(0);
     let max_c = rec.cp.max(max_step_cp).max(1) as f32;
 
-    // Preserve chronological order while sorting any out-of-order steps and deduplicating same-step rows.
-    let mut ordered: Vec<&HistoryStep> = rec.steps.iter().collect();
-    if ordered.windows(2).any(|w| w[1].step < w[0].step) {
-        ordered.sort_by_key(|s| s.step);
+    let mut ordered: Vec<(usize, &HistoryStep)> = rec.steps.iter().enumerate().collect();
+    if ordered
+        .windows(2)
+        .any(|w| w[1].1.effective_seq(w[1].0) < w[0].1.effective_seq(w[0].0))
+    {
+        ordered.sort_by_key(|&(idx, s)| s.effective_seq(idx));
     }
 
+    let goal_q = rec
+        .target_quality
+        .filter(|&q| q > 0)
+        .unwrap_or(rec.max_quality);
     let mut last_win = 50.0_f32;
     let mut pts: Vec<ChartPoint> = Vec::with_capacity(ordered.len());
-    for s in ordered {
+    for (_, s) in ordered {
         let win_pct = s
             .effective_winrate()
             .map(|w| (w * 100.0).clamp(0.0, 100.0))
             .unwrap_or(last_win);
         last_win = win_pct;
-        let action_cn = s
-            .inferred_action
-            .or_else(|| s.top3.first().map(|a| a.action))
-            .map(|a| a.name_cn().to_string())
-            .unwrap_or_else(|| match rec.outcome {
-                HistoryOutcome::Completed => "制作完成".to_string(),
+        let action_cn = if s.is_terminal {
+            match rec.outcome {
                 HistoryOutcome::Broken => "制作失败（炸炉）".to_string(),
+                HistoryOutcome::Completed if goal_q > 0 && s.quality >= goal_q => {
+                    "制作完成（满品）".to_string()
+                }
+                HistoryOutcome::Completed => "制作完成".to_string(),
                 HistoryOutcome::Aborted => "制作中断".to_string(),
                 HistoryOutcome::InProgress => "进行中".to_string(),
-            });
+            }
+        } else {
+            match (s.inferred_action, s.inferred_action_confidence) {
+                (Some(act), Some(ActionConfidence::Guessed)) => format!("{}?", act.name_cn()),
+                (Some(act), _) => act.name_cn().to_string(),
+                (None, _) => "—".to_string(),
+            }
+        };
         let quality_pct = if has_quality_goal {
             (s.quality as f32 / max_q * 100.0).clamp(0.0, 100.0)
         } else {
             0.0
         };
-        let pt = ChartPoint {
+        pts.push(ChartPoint {
             step: s.step,
             progress_pct: (s.progress as f32 / max_p * 100.0).clamp(0.0, 100.0),
             quality_pct,
@@ -6019,8 +6027,7 @@ pub fn chart_points_from_history_session(rec: &HistorySessionRecord) -> Vec<Char
             cp_pct: (f32::from(s.cp) / max_c * 100.0).clamp(0.0, 100.0),
             condition: s.condition,
             action_cn,
-        };
-        upsert_chart_point(&mut pts, pt);
+        });
     }
     pts
 }
@@ -6277,40 +6284,84 @@ fn populate_audit_history_db(db: &HistoryDb) {
         (
             16,
             6840,
-            31520,
-            25,
-            301,
+            29400,
+            30,
+            325,
             CraftCondition::Good,
             ExpertAction::ByregotsBlessing,
             1.00,
         ),
         (
             17,
-            9400,
+            6840,
             31520,
             20,
-            283,
+            301,
             CraftCondition::Normal,
-            ExpertAction::Veneration,
+            ExpertAction::Groundwork,
             1.00,
         ),
         (
             18,
-            11250,
+            9400,
             31520,
-            10,
-            265,
+            15,
+            283,
             CraftCondition::Normal,
             ExpertAction::CarefulSynthesis,
             1.00,
         ),
     ];
-    let steps_full: Vec<HistoryStep> = full_curve
-        .iter()
-        .enumerate()
-        .map(|(i, &(st, p, q, d, cp, cond, act, win))| HistoryStep {
+    // Build complete 18-turn `(s_t, a_t)` trajectory + 0-step same-craft_step `seq` row +
+    // Exact / Guessed? / None confidence levels + standalone `is_terminal = true` outcome row.
+    let mut steps_full: Vec<HistoryStep> = Vec::with_capacity(full_curve.len() + 2);
+    // seq=1, step=#1: 0-step QuickInnovation (Exact) before step=#1 MuscleMemory (seq=2, step=#1)
+    steps_full.push(HistoryStep {
+        seq: 1,
+        step: 1,
+        dt: 0,
+        condition: CraftCondition::Normal,
+        progress: 0,
+        quality: 0,
+        durability: 60,
+        cp: 764,
+        buffs_mask: 0,
+        sturdy_streak: 0,
+        physics_residual_ok: true,
+        inferred_action: Some(ExpertAction::QuickInnovation),
+        inferred_action_confidence: Some(ActionConfidence::Exact),
+        is_terminal: false,
+        terminal_inferred: false,
+        mode: Some("auto".to_string()),
+        speed_pref: Some(0.48),
+        top3: vec![HistoryTopAction {
+            action: ExpertAction::QuickInnovation,
+            winrate: 0.90,
+            expected_quality: 31520,
+            completion_prob: 0.99,
+        }],
+        winrate: Some(0.90),
+    });
+    for (i, &(st, p, q, d, cp, cond, act, win)) in full_curve.iter().enumerate() {
+        let seq = (steps_full.len() + 1) as u16;
+        // Showcase all 3 honest confidence states on realistic turns:
+        // - turn #7 (idx 6): tied failed 0-CP guess -> `Guessed` (`仓促?`)
+        // - turn #11 (idx 10): unresolved step -> `None` (`—`, hover shows recommended skill)
+        // - all other turns: `Exact` (`技能名`)
+        let (inferred_action, inferred_action_confidence) = if i == 6 {
+            (
+                Some(ExpertAction::HastyTouch),
+                Some(ActionConfidence::Guessed),
+            )
+        } else if i == 10 {
+            (None, None)
+        } else {
+            (Some(act), Some(ActionConfidence::Exact))
+        };
+        steps_full.push(HistoryStep {
+            seq,
             step: st,
-            dt: (i as u32) * 2300,
+            dt: ((i + 1) as u32) * 2300,
             condition: cond,
             progress: p,
             quality: q,
@@ -6318,8 +6369,11 @@ fn populate_audit_history_db(db: &HistoryDb) {
             cp,
             buffs_mask: 0,
             sturdy_streak: u8::from(cond == CraftCondition::Sturdy),
-            physics_residual_ok: true,
-            inferred_action: Some(act),
+            physics_residual_ok: i != 10,
+            inferred_action,
+            inferred_action_confidence,
+            is_terminal: false,
+            terminal_inferred: false,
             mode: Some("auto".to_string()),
             speed_pref: Some(0.48),
             top3: vec![HistoryTopAction {
@@ -6329,8 +6383,31 @@ fn populate_audit_history_db(db: &HistoryDb) {
                 completion_prob: 0.99,
             }],
             winrate: Some(win),
-        })
-        .collect();
+        });
+    }
+    // Final standalone terminal outcome entry (`is_terminal = true`, `inferred_action = None`)
+    let term_seq = (steps_full.len() + 1) as u16;
+    steps_full.push(HistoryStep {
+        seq: term_seq,
+        step: 19,
+        dt: (term_seq as u32) * 2300,
+        condition: CraftCondition::Normal,
+        progress: 11250,
+        quality: 31520,
+        durability: 10,
+        cp: 276,
+        buffs_mask: 0,
+        sturdy_streak: 0,
+        physics_residual_ok: true,
+        inferred_action: None,
+        inferred_action_confidence: None,
+        is_terminal: true,
+        terminal_inferred: false,
+        mode: None,
+        speed_pref: None,
+        top3: Vec::new(),
+        winrate: Some(1.0),
+    });
     let _ = db.insert_completed_session(
         &mk_session(
             "audit_sess_04",
@@ -6347,82 +6424,12 @@ fn populate_audit_history_db(db: &HistoryDb) {
         &steps_full,
         11250,
         31520,
-        18,
+        19,
         &unlimited,
     );
 
-    // 2. Completed (non-max quality collectable with authentic non-linear trajectory)
+    // 2. Completed mid-craft join record (`中途`: joined from step #8, clean thereafter)
     let partial_curve: &[AuditStepRow] = &[
-        (
-            1,
-            0,
-            0,
-            60,
-            764,
-            CraftCondition::Normal,
-            ExpertAction::MuscleMemory,
-            0.84,
-        ),
-        (
-            2,
-            2450,
-            0,
-            50,
-            758,
-            CraftCondition::Normal,
-            ExpertAction::Veneration,
-            0.83,
-        ),
-        (
-            3,
-            5400,
-            0,
-            40,
-            740,
-            CraftCondition::Sturdy,
-            ExpertAction::Groundwork,
-            0.85,
-        ),
-        (
-            4,
-            7850,
-            0,
-            30,
-            722,
-            CraftCondition::Normal,
-            ExpertAction::Manipulation,
-            0.82,
-        ),
-        (
-            5,
-            7850,
-            2100,
-            25,
-            626,
-            CraftCondition::Normal,
-            ExpertAction::Innovation,
-            0.80,
-        ),
-        (
-            6,
-            7850,
-            4900,
-            25,
-            608,
-            CraftCondition::Normal,
-            ExpertAction::PreparatoryTouch,
-            0.78,
-        ),
-        (
-            7,
-            7850,
-            8200,
-            20,
-            568,
-            CraftCondition::Poor,
-            ExpertAction::PrudentTouch,
-            0.71,
-        ),
         (
             8,
             7850,
@@ -6495,19 +6502,20 @@ fn populate_audit_history_db(db: &HistoryDb) {
         ),
         (
             15,
-            9800,
+            9400,
             21400,
             10,
             307,
             CraftCondition::Normal,
             ExpertAction::BasicSynthesis,
-            0.0,
+            0.10,
         ),
     ];
-    let steps_partial: Vec<HistoryStep> = partial_curve
+    let mut steps_partial: Vec<HistoryStep> = partial_curve
         .iter()
         .enumerate()
         .map(|(i, &(st, p, q, d, cp, cond, act, win))| HistoryStep {
+            seq: (i + 1) as u16,
             step: st,
             dt: (i as u32) * 2300,
             condition: cond,
@@ -6519,6 +6527,9 @@ fn populate_audit_history_db(db: &HistoryDb) {
             sturdy_streak: u8::from(cond == CraftCondition::Sturdy),
             physics_residual_ok: true,
             inferred_action: Some(act),
+            inferred_action_confidence: Some(ActionConfidence::Exact),
+            is_terminal: false,
+            terminal_inferred: false,
             mode: Some("auto".to_string()),
             speed_pref: Some(0.48),
             top3: vec![HistoryTopAction {
@@ -6530,6 +6541,27 @@ fn populate_audit_history_db(db: &HistoryDb) {
             winrate: Some(win),
         })
         .collect();
+    steps_partial.push(HistoryStep {
+        seq: (steps_partial.len() + 1) as u16,
+        step: 16,
+        dt: 20_000,
+        condition: CraftCondition::Normal,
+        progress: 9800,
+        quality: 21400,
+        durability: 10,
+        cp: 307,
+        buffs_mask: 0,
+        sturdy_streak: 0,
+        physics_residual_ok: true,
+        inferred_action: None,
+        inferred_action_confidence: None,
+        is_terminal: true,
+        terminal_inferred: false,
+        mode: None,
+        speed_pref: None,
+        top3: Vec::new(),
+        winrate: Some(0.0),
+    });
     let _ = db.insert_completed_session(
         &mk_session(
             "audit_sess_03",
@@ -6546,16 +6578,42 @@ fn populate_audit_history_db(db: &HistoryDb) {
         &steps_partial,
         9800,
         21400,
-        15,
+        16,
         &unlimited,
     );
 
-    // 3. Broken (durability 0)
-    let mut broken_steps = steps_full[..9].to_vec();
-    if let Some(last) = broken_steps.last_mut() {
-        last.durability = 0;
-        last.winrate = Some(0.0);
-    }
+    // 3. Broken with step gap + closed-window inferred terminal (`不完整`)
+    let mut broken_steps: Vec<HistoryStep> = steps_full[1..5]
+        .iter()
+        .chain(steps_full[7..9].iter())
+        .cloned()
+        .enumerate()
+        .map(|(i, mut s)| {
+            s.seq = (i + 1) as u16;
+            s
+        })
+        .collect();
+    broken_steps.push(HistoryStep {
+        seq: (broken_steps.len() + 1) as u16,
+        step: 9,
+        dt: 21_000,
+        condition: CraftCondition::Normal,
+        progress: 6840,
+        quality: 12600,
+        durability: 0,
+        cp: 420,
+        buffs_mask: 0,
+        sturdy_streak: 0,
+        physics_residual_ok: true,
+        inferred_action: None,
+        inferred_action_confidence: None,
+        is_terminal: true,
+        terminal_inferred: true,
+        mode: None,
+        speed_pref: None,
+        top3: Vec::new(),
+        winrate: Some(0.0),
+    });
     let _ = db.insert_completed_session(
         &mk_session(
             "audit_sess_02",

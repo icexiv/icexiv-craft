@@ -1097,6 +1097,7 @@ pub fn render_refactor_suspended_ui_png(out_path: &Path) -> Result<(), String> {
     };
     let _ = state.history_db.begin_session(&new_sess);
     let step21 = telemetry::HistoryStep {
+        seq: 1,
         step: 21,
         dt: 42_000,
         condition: craft_sim::CraftCondition::Normal,
@@ -1108,6 +1109,9 @@ pub fn render_refactor_suspended_ui_png(out_path: &Path) -> Result<(), String> {
         sturdy_streak: 0,
         physics_residual_ok: true,
         inferred_action: None,
+        inferred_action_confidence: None,
+        is_terminal: false,
+        terminal_inferred: false,
         mode: Some("auto".to_string()),
         speed_pref: Some(0.5),
         top3: Vec::new(),

@@ -580,7 +580,40 @@ fn sidebar_history_item(
             row.total_steps,
             format_history_timestamp(row.started_at)
         );
-        let meta_max_w = (rect.max.x - pad_x - text_left).max(24.0);
+        let meta_right = if let Some(comp_tag) = row.completeness.compact_badge_cn() {
+            let tag_galley = ui.fonts_mut(|f| {
+                f.layout_no_wrap(
+                    comp_tag.to_string(),
+                    egui::FontId::proportional(9.2),
+                    p.text_muted,
+                )
+            });
+            let tag_pad_x = 4.0;
+            let tag_w = (tag_galley.size().x + tag_pad_x * 2.0).ceil();
+            let tag_h = (tag_galley.size().y + 2.0).ceil().max(13.0);
+            let tag_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.max.x - pad_x - tag_w, rect.max.y - 5.5 - tag_h),
+                egui::vec2(tag_w, tag_h),
+            );
+            ui.painter().rect_filled(
+                tag_rect,
+                egui::CornerRadius::same(RADIUS_PILL),
+                p.surface_alt,
+            );
+            ui.painter().galley(
+                egui::pos2(
+                    tag_rect.min.x + tag_pad_x,
+                    tag_rect.center().y - tag_galley.size().y * 0.5,
+                ),
+                tag_galley,
+                p.text_muted,
+            );
+            tag_rect.min.x - 4.0
+        } else {
+            rect.max.x - pad_x
+        };
+
+        let meta_max_w = (meta_right - text_left).max(24.0);
         let meta_galley = layout_truncated_single_line(
             ui,
             &meta_text,
@@ -594,7 +627,11 @@ fn sidebar_history_item(
             p.text_muted,
         );
     }
-    resp
+    if let Some(summary) = row.completeness.detail_summary_cn() {
+        resp.on_hover_text(summary)
+    } else {
+        resp
+    }
 }
 
 fn render_sim_sandbox_bar(

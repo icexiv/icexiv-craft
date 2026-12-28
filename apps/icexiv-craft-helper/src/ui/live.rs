@@ -1641,6 +1641,17 @@ fn history_replay_detail_view(
                     .truncate(),
                 )
                 .on_hover_text(format!("底层求解引擎：{}", rec.engine));
+                if let Some(comp_summary) = rec.completeness().detail_summary_cn() {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(comp_summary)
+                                .size(11.2)
+                                .color(p.text_muted),
+                        )
+                        .truncate(),
+                    );
+                }
             }
         });
 
@@ -1727,6 +1738,12 @@ fn history_replay_detail_view(
     if let Some(ref rec) = record
         && !rec.steps.is_empty()
     {
+        let decision_count = rec.steps.iter().filter(|s| !s.is_terminal).count();
+        let has_terminal_row = rec.steps.iter().any(|s| s.is_terminal);
+        let goal_q = rec
+            .target_quality
+            .filter(|&q| q > 0)
+            .unwrap_or(rec.max_quality);
         ui.add_space(10.0);
         card_frame(p)
             .inner_margin(egui::Margin::symmetric(14, 10))
@@ -1743,8 +1760,13 @@ fn history_replay_detail_view(
                         .wrap_mode(egui::TextWrapMode::Extend),
                     );
                     ui.add_space(6.0);
+                    let count_label = if has_terminal_row {
+                        format!("共 {decision_count} 步决策 + 终局")
+                    } else {
+                        format!("共 {decision_count} 步决策")
+                    };
                     ui.label(
-                        egui::RichText::new(format!("共 {} 条记录点", rec.steps.len()))
+                        egui::RichText::new(count_label)
                             .size(11.5)
                             .color(p.text_muted),
                     );
@@ -1755,12 +1777,13 @@ fn history_replay_detail_view(
                 let mut prev_prog: u32 = 0;
                 let mut prev_qual: u32 = 0;
                 egui::Grid::new("replay_step_timeline_grid")
-                    .num_columns(7)
-                    .min_col_width(((table_w - 84.0) / 7.0).clamp(64.0, 126.0))
-                    .spacing([14.0, 5.0])
+                    .num_columns(8)
+                    .min_col_width(((table_w - 84.0) / 8.0).clamp(44.0, 108.0))
+                    .spacing([11.0, 5.0])
                     .striped(true)
                     .show(ui, |ui| {
                         for hdr in [
+                            "步骤",
                             "工次",
                             "球色",
                             "释放技能",
@@ -1788,6 +1811,29 @@ fn history_replay_detail_view(
                                 || chart_hovered == Some(idx);
                             let row_col = if is_hl { p.accent_text } else { p.text };
 
+                            // Column 1: Monotonic sequence (`1, 2, 3...` or `终局`)
+                            let seq_text = if step.is_terminal {
+                                "终局".to_string()
+                            } else {
+                                format!("{}", step.effective_seq(idx))
+                            };
+                            let seq_resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(seq_text).size(11.2).monospace().color(
+                                        if step.is_terminal {
+                                            p.text_secondary
+                                        } else {
+                                            p.text_muted
+                                        },
+                                    ),
+                                )
+                                .sense(egui::Sense::hover()),
+                            );
+                            if seq_resp.hovered() {
+                                table_hovered = Some(idx);
+                            }
+
+                            // Column 2: In-game panel `craft_step` (`#1, #1, #2...`)
                             let step_resp = ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(format!("#{}", step.step))
@@ -1802,6 +1848,7 @@ fn history_replay_detail_view(
                                 table_hovered = Some(idx);
                             }
 
+                            // Column 3: Condition orb
                             let cond_resp = ui
                                 .horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0;
@@ -1825,20 +1872,90 @@ fn history_replay_detail_view(
                                 table_hovered = Some(idx);
                             }
 
-                            let action_name = step
-                                .inferred_action
-                                .or_else(|| step.top3.first().map(|a| a.action))
-                                .map(|a| a.name_cn())
-                                .unwrap_or("—");
-                            let act_resp = ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(action_name)
-                                        .size(11.8)
-                                        .strong()
-                                        .color(row_col),
-                                )
-                                .sense(egui::Sense::hover()),
-                            );
+                            // Column 4: Honest 3-level confidence action display or standalone terminal badge
+                            let rec_top1 = step.top3.first().map(|a| a.action.name_cn());
+                            let act_resp = if step.is_terminal {
+                                let (t_txt, t_fg, t_bg) = match rec.outcome {
+                                    HistoryOutcome::Broken => ("炸炉", p.danger, p.danger_soft),
+                                    HistoryOutcome::Completed
+                                        if goal_q > 0 && step.quality >= goal_q =>
+                                    {
+                                        ("满品", p.progress, p.progress_soft)
+                                    }
+                                    HistoryOutcome::Completed => {
+                                        ("完工", p.winrate, p.winrate_soft)
+                                    }
+                                    HistoryOutcome::Aborted => {
+                                        ("中断", p.text_muted, p.surface_alt)
+                                    }
+                                    HistoryOutcome::InProgress => {
+                                        ("终局", p.accent_text, p.accent_soft)
+                                    }
+                                };
+                                let r = pill_badge(ui, t_txt, t_fg, t_bg);
+                                if step.terminal_inferred {
+                                    r.on_hover_text("终局由按键信号 + 关窗推断")
+                                } else {
+                                    r
+                                }
+                            } else {
+                                match (step.inferred_action, step.inferred_action_confidence) {
+                                    (Some(act), Some(telemetry::ActionConfidence::Guessed)) => {
+                                        let label = format!("{}?", act.name_cn());
+                                        let tip = match rec_top1 {
+                                            Some(top) => format!(
+                                                "低置信度推断：{}\n当时推荐：{}",
+                                                act.name_cn(),
+                                                top
+                                            ),
+                                            None => format!("低置信度推断：{}", act.name_cn()),
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(label)
+                                                    .size(11.8)
+                                                    .strong()
+                                                    .color(p.winrate),
+                                            )
+                                            .sense(egui::Sense::hover()),
+                                        )
+                                        .on_hover_text(tip)
+                                    }
+                                    (Some(act), _) => {
+                                        let r = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(act.name_cn())
+                                                    .size(11.8)
+                                                    .strong()
+                                                    .color(row_col),
+                                            )
+                                            .sense(egui::Sense::hover()),
+                                        );
+                                        if let Some(top) = rec_top1 {
+                                            r.on_hover_text(format!("当时推荐：{top}"))
+                                        } else {
+                                            r
+                                        }
+                                    }
+                                    (None, _) => {
+                                        let tip = match rec_top1 {
+                                            Some(top) => {
+                                                format!("未推断实按技能\n当时推荐：{top}")
+                                            }
+                                            None => "未推断实按技能".to_string(),
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new("—")
+                                                    .size(11.8)
+                                                    .color(p.text_muted),
+                                            )
+                                            .sense(egui::Sense::hover()),
+                                        )
+                                        .on_hover_text(tip)
+                                    }
+                                }
+                            };
                             if act_resp.hovered() {
                                 table_hovered = Some(idx);
                             }
@@ -1885,6 +2002,11 @@ fn history_replay_detail_view(
                                 table_hovered = Some(idx);
                             }
 
+                            let dur_col = if step.durability == 0 {
+                                p.danger
+                            } else {
+                                p.text_secondary
+                            };
                             let res_resp = ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(format!(
@@ -1893,7 +2015,7 @@ fn history_replay_detail_view(
                                     ))
                                     .size(11.2)
                                     .monospace()
-                                    .color(p.text_secondary),
+                                    .color(dur_col),
                                 )
                                 .sense(egui::Sense::hover()),
                             );

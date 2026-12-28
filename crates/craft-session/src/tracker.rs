@@ -7,6 +7,8 @@ use craft_sim::{
 use serde::{Deserialize, Serialize};
 use vision::{CraftingBuffKind, ObservedCraftingBuffs, SynthesisObservation};
 
+use crate::session_machine::ActionConfidence;
+
 /// 配方三维上限签名：`(max_progress, max_quality, max_durability)`
 pub type RecipeLimits = (u32, u32, u16);
 
@@ -208,6 +210,8 @@ pub struct InferredStep {
     pub succeeded: bool,
     /// 匹配残差（0 表示与模拟器数值完全吻合）
     pub residual: i64,
+    /// 本拍推断置信度（`Exact` / `Guessed`）
+    pub confidence: ActionConfidence,
 }
 
 /// 连续视觉观测的增量状态跟踪器
@@ -232,6 +236,9 @@ pub struct ExpertStateTracker {
     state: ExpertState,
     last_recipe_sig: Option<RecipeLimits>,
     history: Vec<InferredStep>,
+    /// 本次 `ingest_observation` 调用针对单拍转移 `s_t -> s_{t+1}` 产出的推断动作与置信度；
+    /// 每次调用开头重置为 `None`，绝不复写上一拍旧技能。
+    last_transition_action: Option<(ExpertAction, ActionConfidence)>,
     last_window_open: bool,
     joined_mid_craft: bool,
     join_step: u16,
@@ -239,8 +246,6 @@ pub struct ExpertStateTracker {
     /// 记录最近一次推测出 0-CP 技能（「绝技」或「宇宙稳手」）前的状态快照，
     /// 若下一帧同工次内 CP 延迟下降（HUD 异步刷新）或 Buff 面板明确否定，可自动回滚误判并恢复充能。
     speculative_zero_cp_prev: Option<(ExpertAction, ExpertState)>,
-    /// 本炉开炉无消耗态自动锁定的实际满蓝上限（若后续实测 `obs.cp.current` 更高仅向上抬升，不回落）
-    session_max_cp_locked: Option<u16>,
     /// 当前是否处于已开搓的 `Active` 同炉锁定期（锁定配方上下限并启用全部 4 条物理硬不变量）
     session_active_locked: bool,
     /// 待 2 帧确认的正向大工次跳变 `(raw_step, progress, quality, durability, cp)`
@@ -261,12 +266,12 @@ impl ExpertStateTracker {
             spec,
             state,
             history: Vec::new(),
+            last_transition_action: None,
             last_window_open: false,
             joined_mid_craft: false,
             join_step: 1,
             efficiency_alert: None,
             speculative_zero_cp_prev: None,
-            session_max_cp_locked: None,
             session_active_locked: false,
             pending_large_step_jump: None,
             pending_new_craft_streak: 0,
@@ -331,6 +336,12 @@ impl ExpertStateTracker {
         &self.history
     }
 
+    /// 返回最近一次 `ingest_observation` 调用对本拍 `s_t -> s_{t+1}` 的干净单步推断结果
+    /// （静置帧、跨 `>=2` 工次跳变、半路接入首帧与失配帧一律返回 `None`）。
+    pub fn last_transition_action(&self) -> Option<(ExpertAction, ActionConfidence)> {
+        self.last_transition_action
+    }
+
     pub fn efficiency_alert(&self) -> Option<&EfficiencyCalibrationAlert> {
         self.efficiency_alert.as_ref()
     }
@@ -349,33 +360,9 @@ impl ExpertStateTracker {
             .and_then(|a| a.info_cn.as_deref())
     }
 
-    /// 返回本炉开炉自动锁定的实际满蓝上限（尚未开炉锁定时为 `None`）
-    pub fn locked_session_max_cp(&self) -> Option<u16> {
-        self.session_max_cp_locked
-    }
-
-    /// 供 UI 镜像同步后台线程已锁定的本炉满蓝上限
-    pub fn set_locked_session_max_cp(&mut self, locked: Option<u16>) {
-        self.session_max_cp_locked = locked;
-        if let Some(cp) = locked {
-            self.spec.max_cp = cp.max(self.state.cp);
-        }
-    }
-
-    /// 若本炉实测满蓝低于档案 `max_cp` 超过 10 点，返回柔和提示文案（绝不修改持久化档案）
-    pub fn low_session_cp_hint_cn(&self, profile_max_cp: u16) -> Option<String> {
-        let locked = self.session_max_cp_locked?;
-        if locked.saturating_add(10) < profile_max_cp {
-            Some(format!(
-                "提示: 本炉满蓝 {locked} < 档案 {profile_max_cp}（未吃食物/药水？）"
-            ))
-        } else {
-            None
-        }
-    }
-
-    /// 更换配方规格（若配方上限变化则自动重置内部 Buff；未变化时保留本炉锁定 `max_cp`、已校准效率与自动检测的 1.75× 主手被动）
-    pub fn set_spec(&mut self, mut spec: ExpertRecipeSpec) {
+    /// 更换配方规格（若配方上限变化则自动重置内部 Buff；
+    /// 未变化时无条件覆盖作业/加工/CP 与 1.75×/专家技开关，无论调高还是调低均立即生效，并在手动修正后清除效率偏差告警）。
+    pub fn set_spec(&mut self, spec: ExpertRecipeSpec) {
         let new_sig = (spec.max_progress, spec.max_quality, spec.max_durability);
         let changed = self.last_recipe_sig != Some(new_sig);
         if changed {
@@ -387,58 +374,24 @@ impl ExpertStateTracker {
             return;
         }
 
-        if let Some(locked) = self.session_max_cp_locked {
-            let eff = locked.max(self.state.cp);
-            self.session_max_cp_locked = Some(eff);
-            spec.max_cp = eff;
-        } else {
-            spec.max_cp = spec.max_cp.max(self.state.cp);
-        }
-        let model_changed = spec.base_progress != self.model_base_progress
-            || spec.base_quality != self.model_base_quality;
-        let splendorous_model_changed =
-            spec.splendorous_good_bonus != self.model_splendorous_good_bonus;
+        let stats_or_toggles_changed = spec.base_progress != self.spec.base_progress
+            || spec.base_quality != self.spec.base_quality
+            || spec.max_cp != self.spec.max_cp
+            || spec.splendorous_good_bonus != self.spec.splendorous_good_bonus
+            || spec.specialist != self.spec.specialist;
         let prev_charges_spec = self.spec.stellar_steady_hand_charges;
         let prev_mm_charges_spec = self.spec.material_miracle_charges;
         let prev_specialist = self.spec.specialist;
-        if model_changed {
-            self.model_base_progress = spec.base_progress;
-            self.model_base_quality = spec.base_quality;
-            self.model_splendorous_good_bonus = spec.splendorous_good_bonus;
+
+        self.model_base_progress = spec.base_progress;
+        self.model_base_quality = spec.base_quality;
+        self.model_splendorous_good_bonus = spec.splendorous_good_bonus;
+        self.spec = spec;
+        if stats_or_toggles_changed {
             self.quality_verified_non_good = false;
             self.efficiency_alert = None;
-            self.spec = spec;
-        } else {
-            let calibrated_p = self.spec.base_progress;
-            let calibrated_q = self.spec.base_quality;
-            let keep_cal = self
-                .efficiency_alert
-                .as_ref()
-                .is_some_and(|a| a.auto_calibrated);
-            let keep_splendorous = !splendorous_model_changed
-                && self
-                    .efficiency_alert
-                    .as_ref()
-                    .is_some_and(|a| a.splendorous_good_detected);
-            if splendorous_model_changed {
-                self.model_splendorous_good_bonus = spec.splendorous_good_bonus;
-                if let Some(ref mut alert) = self.efficiency_alert {
-                    alert.splendorous_good_detected = false;
-                    alert.info_cn = None;
-                    if !alert.auto_calibrated && alert.warning_cn.is_none() {
-                        self.efficiency_alert = None;
-                    }
-                }
-            }
-            self.spec = spec;
-            if keep_cal {
-                self.spec.base_progress = calibrated_p;
-                self.spec.base_quality = calibrated_q;
-            }
-            if keep_splendorous {
-                self.spec.splendorous_good_bonus = true;
-            }
         }
+
         // 若配方同上限但宇宙稳手/奇迹之材初始充能从 0 变更为正数（如从未知配方升级为精确宇宙任务），在开炉态补齐剩余充能
         if prev_charges_spec == 0
             && self.spec.stellar_steady_hand_charges > 0
@@ -496,6 +449,7 @@ impl ExpertStateTracker {
         self.spec = spec;
         self.state = state;
         self.history = history;
+        self.last_transition_action = None;
         self.last_window_open = window_open;
         self.efficiency_alert = efficiency_alert;
         self.speculative_zero_cp_prev = None;
@@ -513,12 +467,12 @@ impl ExpertStateTracker {
             self.spec.max_durability,
         ));
         self.history.clear();
+        self.last_transition_action = None;
         self.joined_mid_craft = false;
         self.join_step = 1;
         self.quality_verified_non_good = false;
         self.efficiency_alert = None;
         self.speculative_zero_cp_prev = None;
-        self.session_max_cp_locked = None;
         self.session_active_locked = false;
         self.pending_large_step_jump = None;
         self.pending_new_craft_streak = 0;
@@ -543,6 +497,14 @@ impl ExpertStateTracker {
     /// 3) 工次单调性与跳变上限护栏（`1↔7` 纠偏、`>+2` 需 2 帧+数值变动确认、非真新开局禁回退）；
     /// 4) 进展/品质单调不减与单步进展物理上界护栏（防丢位与多读一位假完工）+ 内静一致性。
     pub fn sanitize_observation(&self, obs: &SynthesisObservation) -> SynthesisObservation {
+        self.sanitize_observation_inner(obs, false)
+    }
+
+    fn sanitize_observation_inner(
+        &self,
+        obs: &SynthesisObservation,
+        step_jump_confirmed: bool,
+    ) -> SynthesisObservation {
         if !obs.window_open {
             return obs.clone();
         }
@@ -614,9 +576,10 @@ impl ExpertStateTracker {
                         .cp
                         .is_some_and(|c| c.current != u32::from(self.state.cp));
                 let confirmed_two_frames = stat_changed
-                    && self
-                        .pending_large_step_jump
-                        .is_some_and(|(prev_jump, _, _, _, _)| prev_jump == eff);
+                    && (step_jump_confirmed
+                        || self
+                            .pending_large_step_jump
+                            .is_some_and(|(prev_jump, _, _, _, _)| prev_jump == eff));
                 if !confirmed_two_frames {
                     eff = self.state.step;
                 }
@@ -757,6 +720,20 @@ impl ExpertStateTracker {
 
     /// 吸收一帧新的视觉观测，返回是否发生了有意义的制作状态变化（用于触发重求解）
     pub fn ingest_observation(&mut self, raw_obs: &SynthesisObservation) -> bool {
+        self.ingest_observation_inner(raw_obs, false)
+    }
+
+    /// 吸收一帧已由上层管线完成 2 帧工次稳定确认的视觉观测（跳过重复的 `pending_large_step_jump` 二次缓冲）
+    pub fn ingest_confirmed_observation(&mut self, raw_obs: &SynthesisObservation) -> bool {
+        self.ingest_observation_inner(raw_obs, true)
+    }
+
+    fn ingest_observation_inner(
+        &mut self,
+        raw_obs: &SynthesisObservation,
+        step_jump_confirmed: bool,
+    ) -> bool {
+        self.last_transition_action = None;
         if !raw_obs.window_open {
             let changed = self.last_window_open;
             self.last_window_open = false;
@@ -765,7 +742,7 @@ impl ExpertStateTracker {
             return changed;
         }
 
-        let sanitized = self.sanitize_observation(raw_obs);
+        let sanitized = self.sanitize_observation_inner(raw_obs, step_jump_confirmed);
         // 更新 2 帧确认计数器（大工次跳变 / Active 态真新开局）
         if self.last_window_open {
             if Self::obs_looks_like_true_new_craft(raw_obs)
@@ -940,9 +917,11 @@ impl ExpertStateTracker {
                         self.speculative_zero_cp_prev = Some((best_step.action, prev_state));
                     }
                     let act = best_step.action;
+                    let conf = best_step.confidence;
                     let succ = best_step.succeeded;
                     self.state = next_state;
                     self.history.push(best_step);
+                    self.last_transition_action = Some((act, conf));
                     let folded_zero_step = (prev_state.buffs.quick_innovation_available
                         && !self.state.buffs.quick_innovation_available)
                         || (prev_state.buffs.heart_and_soul_available
@@ -957,9 +936,11 @@ impl ExpertStateTracker {
                     // 当面板/食物/职业或未收录配方估算 rLvl 导致 Δprogress/Δquality 与模型偏差较大
                     // （残差 > 140）时，利用精确的 (Δdur, Δcp, 进展/品质方向) 仍可锁定真实技能并完成在线校准。
                     let act = struct_step.action;
+                    let conf = struct_step.confidence;
                     let succ = struct_step.succeeded;
                     self.state = next_state;
                     self.history.push(struct_step);
+                    self.last_transition_action = Some((act, conf));
                     if !raw_pq_regressed {
                         calibrated_this_step =
                             self.check_and_calibrate_efficiency(&prev_state, act, succ, obs);
@@ -969,20 +950,8 @@ impl ExpertStateTracker {
                     self.reconcile_durability_buff_contradictions(&prev_state, obs);
                     self.update_sturdy_streak_for_fallback(prev_state.sturdy_streak, 1, obs);
                 }
-            } else if step_diff == 2 {
-                // 支持跳帧（如实机两帧间隔 1.5s，从工次 2 跳到工次 4：掌握 + 崇敬）
-                if let Some((steps, next_state)) = self.match_two_steps(obs) {
-                    self.state = next_state;
-                    self.history.extend(steps);
-                } else {
-                    self.fallback_advance_ticks(step_diff);
-                    self.update_sturdy_streak_for_fallback(
-                        prev_state.sturdy_streak,
-                        step_diff,
-                        obs,
-                    );
-                }
             } else {
+                // 跨 >= 2 工次跳变：严禁双步盲猜，直接保守推进 Buff 回合数并严格记 `None`
                 self.fallback_advance_ticks(step_diff);
                 self.update_sturdy_streak_for_fallback(prev_state.sturdy_streak, step_diff, obs);
             }
@@ -1000,9 +969,11 @@ impl ExpertStateTracker {
                 }
                 if let Some((revised_step, revised_state)) = self.match_single_step(obs) {
                     let act = revised_step.action;
+                    let conf = revised_step.confidence;
                     let succ = revised_step.succeeded;
                     self.state = revised_state;
                     self.history.push(revised_step);
+                    self.last_transition_action = Some((act, conf));
                     calibrated_this_step =
                         self.check_and_calibrate_efficiency(&prev_before_zero_cp, act, succ, obs);
                 } else {
@@ -1014,8 +985,10 @@ impl ExpertStateTracker {
                     );
                 }
             }
-            // 同工次内可能使用了不推进工次的技能（专心致志 / 快速改革 / 设计变动）
-            self.detect_non_advancing_action(obs);
+            // 同工次内可能使用了不推进工次的技能（专心致志 / 快速改革 / 设计变动 / 最终确认 / 奇迹之材）
+            if let Some((zero_act, zero_conf)) = self.detect_non_advancing_action(obs) {
+                self.last_transition_action = Some((zero_act, zero_conf));
+            }
         }
 
         // 3. 始终将数值、球色与高置信直读 Buff 对齐到视觉观测真值
@@ -1055,27 +1028,12 @@ impl ExpertStateTracker {
             const MAX_PLAUSIBLE_CP: u16 = 1200;
             let cur_cp = (c.current as u16).min(MAX_PLAUSIBLE_CP);
             if lock_opening_cp && cur_cp > 0 {
-                // 开炉首步 / 无消耗态锁定本炉实际满蓝（拦截 < 80 CP 的明显 OCR 噪点如 `12`，避免锁死成 `CP 12/12`）
+                // 开炉首步拦截 < 80 CP 的明显 OCR 噪点（如 `12`），绝不暗中篡改或锁死 `spec.max_cp`
                 if cur_cp >= 80 || self.spec.max_cp < 200 {
                     self.state.cp = cur_cp;
-                    let eff_max = self.session_max_cp_locked.map_or(cur_cp, |l| l.max(cur_cp));
-                    self.session_max_cp_locked = Some(eff_max);
-                    self.spec.max_cp = eff_max;
-                }
-            } else if let Some(locked) = self.session_max_cp_locked {
-                // 单帧 OCR 偏大噪点不得超过已锁定满蓝 + 20（单步秘诀最多 +20 CP），防止永久拉高 max_cp 污染整炉特征
-                if cur_cp <= locked.saturating_add(20) {
-                    self.state.cp = cur_cp;
-                    let eff_max = locked.max(cur_cp);
-                    self.session_max_cp_locked = Some(eff_max);
-                    self.spec.max_cp = eff_max;
                 }
             } else {
                 self.state.cp = cur_cp;
-                let max_cp = (c.max as u16).min(MAX_PLAUSIBLE_CP).max(cur_cp);
-                if max_cp > self.spec.max_cp {
-                    self.spec.max_cp = max_cp;
-                }
             }
         }
         if let Some(cond) = obs.condition {
@@ -1386,7 +1344,7 @@ impl ExpertStateTracker {
 
     fn match_single_step(&self, obs: &SynthesisObservation) -> Option<(InferredStep, ExpertState)> {
         let next_cond = obs.condition.unwrap_or(CraftCondition::Normal);
-        let mut best: Option<(i64, InferredStep, ExpertState)> = None;
+        let mut candidates: Vec<(i64, ExpertAction, bool, ExpertState)> = Vec::with_capacity(40);
 
         for &action in ExpertAction::ALL {
             if !action.advances_step() || !ExpertSim::is_legal(&self.state, &self.spec, action) {
@@ -1454,25 +1412,36 @@ impl ExpertStateTracker {
                         continue;
                     }
                 }
-                let replace = match &best {
-                    None => true,
-                    Some((best_res, _, _)) => res < *best_res,
-                };
-                if replace {
-                    best = Some((
+                candidates.push((res, action, succeeded, out.next_state));
+            }
+        }
+
+        candidates.sort_by_key(|c| c.0);
+        let mut best: Option<(i64, InferredStep, ExpertState)> =
+            candidates
+                .first()
+                .map(|&(res, action, succeeded, next_state)| {
+                    // 三级置信度判定：低残差 (<= 15) 且无近似并列次优不同动作候选 (gap > 15) -> Exact，否则 Guessed
+                    let runner_up_res = candidates.iter().find(|c| c.1 != action).map(|c| c.0);
+                    let has_near_tie = runner_up_res.is_some_and(|r2| r2 <= res.saturating_add(15));
+                    let confidence = if res <= 15 && !has_near_tie {
+                        ActionConfidence::Exact
+                    } else {
+                        ActionConfidence::Guessed
+                    };
+                    (
                         res,
                         InferredStep {
                             from_step: self.state.step,
-                            to_step: out.next_state.step,
+                            to_step: next_state.step,
                             action,
                             succeeded,
                             residual: res,
+                            confidence,
                         },
-                        out.next_state,
-                    ));
-                }
-            }
-        }
+                        next_state,
+                    )
+                });
 
         // 兜底 1：玩家在单帧抓帧间隔内连按「快速改革 + 加工类技能」（跳过同工次 innovation=1 中间帧）
         if self.spec.specialist
@@ -1513,6 +1482,7 @@ impl ExpertStateTracker {
                             action,
                             succeeded: true,
                             residual: res,
+                            confidence: ActionConfidence::Guessed,
                         },
                         out.next_state,
                     ));
@@ -1567,6 +1537,7 @@ impl ExpertStateTracker {
                             action,
                             succeeded: true,
                             residual: res,
+                            confidence: ActionConfidence::Guessed,
                         },
                         out.next_state,
                     ));
@@ -1667,6 +1638,7 @@ impl ExpertStateTracker {
                         action,
                         succeeded: true,
                         residual: res,
+                        confidence: ActionConfidence::Guessed,
                     },
                     out.next_state,
                 ));
@@ -1675,7 +1647,9 @@ impl ExpertStateTracker {
         best.map(|(_, step, st)| (step, st))
     }
 
-    /// 校验实测非零 `Δprogress` / `Δquality`（排除失手 0 增量与满条截断），发现偏差时自动在线校准与告警。
+    /// 校验实测非零 `Δprogress` / `Δquality`（排除失手 0 增量与满条截断）：
+    /// 严禁暗中改写 `spec.base_progress` / `spec.base_quality` 系数；
+    /// 发现 >5% 偏差时仅触发明确 `efficiency_alert` 告警（提示检查三围 / 1.75x 开关并点「修正」）。
     fn check_and_calibrate_efficiency(
         &mut self,
         prev_state: &ExpertState,
@@ -1725,10 +1699,8 @@ impl ExpertStateTracker {
         let early_mid_join = !has_direct_buffs
             && self.joined_mid_craft
             && prev_state.step.saturating_sub(self.join_step) < 5;
-        // 统一收紧至 5% 阈值，彻底封死 4900/4800 默认三围 +14.96% 偏差漏网盲区
-        let calibrate_threshold = 0.05;
+        let alert_threshold = 0.05;
 
-        let mut changed = false;
         let mut alert = self
             .efficiency_alert
             .clone()
@@ -1744,6 +1716,7 @@ impl ExpertStateTracker {
                 splendorous_good_detected: false,
                 info_cn: None,
             });
+        alert.auto_calibrated = false;
 
         if actual_dp > 0 && !prog_capped && model_out.progress_gain > 0 {
             let ratio = actual_dp as f64 / model_out.progress_gain as f64;
@@ -1758,14 +1731,9 @@ impl ExpertStateTracker {
                     .clamp(1.0, 20_000.0) as u32;
                 let dev = (f64::from(implied) - f64::from(self.model_base_progress))
                     / f64::from(self.model_base_progress.max(1));
-                if dev.abs() > calibrate_threshold {
+                if dev.abs() > alert_threshold {
                     alert.observed_base_progress = Some(implied);
                     alert.progress_deviation_pct = Some((dev * 100.0) as f32);
-                    alert.auto_calibrated = true;
-                    if self.spec.base_progress != implied {
-                        self.spec.base_progress = implied;
-                        changed = true;
-                    }
                 }
             }
         }
@@ -1776,24 +1744,18 @@ impl ExpertStateTracker {
             let is_good_step = prev_state.condition == CraftCondition::Good;
 
             if is_good_step {
-                // 1. 高品质步自动检测肝武 / 宇宙工具主手 1.75× 被动（1.75 / 1.50 = 7/6 ≈ 1.1667，区间 1.14..=1.19）：
-                //    绝不篡改 base_quality，直接启用本炉 splendorous_good_bonus 并输出绿色友好提示。
                 let mut handled_splendorous = false;
                 if !self.spec.splendorous_good_bonus && !looks_like_prejoin_buff {
                     let cur_expected_dq = ExpertSim::quality_gain(prev_state, &self.spec, action);
                     if cur_expected_dq > 0 {
                         let good_ratio = actual_dq as f64 / cur_expected_dq as f64;
                         if (1.14..=1.19).contains(&good_ratio) {
-                            self.spec.splendorous_good_bonus = true;
                             alert.splendorous_good_detected = true;
                             alert.info_cn = Some(SPLENDOROUS_GOOD_DETECTED_HINT_CN.to_string());
-                            changed = true;
                             handled_splendorous = true;
                         }
                     }
                 }
-                // 2. 保护：若本炉已通过非 Good 步验证过 base_quality 准确（残差 < 2%），
-                //    或已通过非 Good 步校准过 base_quality，后续绝不因单步 Good 球篡改 base_quality。
                 if !handled_splendorous
                     && !self.quality_verified_non_good
                     && alert.observed_base_quality.is_none()
@@ -1805,18 +1767,12 @@ impl ExpertStateTracker {
                         .clamp(1.0, 20_000.0) as u32;
                     let dev = (f64::from(implied) - f64::from(self.model_base_quality))
                         / f64::from(self.model_base_quality.max(1));
-                    if dev.abs() > calibrate_threshold {
+                    if dev.abs() > alert_threshold {
                         alert.observed_base_quality = Some(implied);
                         alert.quality_deviation_pct = Some((dev * 100.0) as f32);
-                        alert.auto_calibrated = true;
-                        if self.spec.base_quality != implied {
-                            self.spec.base_quality = implied;
-                            changed = true;
-                        }
                     }
                 }
             } else {
-                // 非 Good 加工步：残差 < 2% 即确认模型 base_quality 准确
                 if (ratio - 1.0).abs() < 0.02 {
                     self.quality_verified_non_good = true;
                 }
@@ -1826,20 +1782,14 @@ impl ExpertStateTracker {
                         .clamp(1.0, 20_000.0) as u32;
                     let dev = (f64::from(implied) - f64::from(self.model_base_quality))
                         / f64::from(self.model_base_quality.max(1));
-                    if dev.abs() > calibrate_threshold {
+                    if dev.abs() > alert_threshold {
                         alert.observed_base_quality = Some(implied);
                         alert.quality_deviation_pct = Some((dev * 100.0) as f32);
-                        alert.auto_calibrated = true;
-                        if self.spec.base_quality != implied {
-                            self.spec.base_quality = implied;
-                            changed = true;
-                        }
                     }
                 }
             }
         }
 
-        // 偏差 > 5% 时生成醒目中文告警（防止三围/食物未同步导致整炉估算偏移）
         let p_warn = alert
             .progress_deviation_pct
             .filter(|pct| pct.abs() > 5.0)
@@ -1866,124 +1816,35 @@ impl ExpertStateTracker {
             });
 
         alert.warning_cn = match (p_warn, q_warn) {
-            (Some(pw), Some(qw)) => Some(format!("{pw}；{qw}，已在线校准，请核对职业/三围/食物")),
-            (Some(pw), None) => Some(format!("{pw}，已在线校准，请核对职业/三围/食物")),
-            (None, Some(qw)) => Some(format!("{qw}，已在线校准，请核对职业/三围/食物")),
+            (Some(pw), Some(qw)) => {
+                Some(format!("{pw}；{qw}，请核对职业/三围/1.75x开关并点「修正」"))
+            }
+            (Some(pw), None) => Some(format!("{pw}，请核对职业/三围/1.75x开关并点「修正」")),
+            (None, Some(qw)) => Some(format!("{qw}，请核对职业/三围/1.75x开关并点「修正」")),
             (None, None) => None,
         };
 
-        if alert.auto_calibrated
-            || alert.warning_cn.is_some()
-            || alert.splendorous_good_detected
-            || alert.info_cn.is_some()
+        if alert.warning_cn.is_some() || alert.splendorous_good_detected || alert.info_cn.is_some()
         {
             self.efficiency_alert = Some(alert);
         }
 
-        changed
+        // 严禁隐式篡改 spec 效率系数
+        false
     }
 
-    /// 常见双步跳帧匹配（如 2Hz 抓帧间隔内连按了两个 2 秒 Buff：掌握 + 崇敬）
-    fn match_two_steps(
-        &self,
+    fn detect_non_advancing_action(
+        &mut self,
         obs: &SynthesisObservation,
-    ) -> Option<(Vec<InferredStep>, ExpertState)> {
-        // 限制第一手仅枚举最常见的核心技能，保证耗时 < 0.5ms
-        const COMMON_ACTIONS: &[ExpertAction] = &[
-            ExpertAction::MuscleMemory,
-            ExpertAction::Reflect,
-            ExpertAction::Manipulation,
-            ExpertAction::Veneration,
-            ExpertAction::Innovation,
-            ExpertAction::WasteNot,
-            ExpertAction::WasteNot2,
-            ExpertAction::GreatStrides,
-            ExpertAction::Groundwork,
-            ExpertAction::CarefulSynthesis,
-            ExpertAction::BasicSynthesis,
-            ExpertAction::BasicTouch,
-            ExpertAction::StandardTouch,
-            ExpertAction::AdvancedTouch,
-            ExpertAction::PrudentTouch,
-            ExpertAction::PreparatoryTouch,
-            ExpertAction::MasterMend,
-            ExpertAction::ImmaculateMend,
-            ExpertAction::TricksOfTheTrade,
-            ExpertAction::Observe,
-            ExpertAction::TrainedPerfection,
-            ExpertAction::StellarSteadyHand,
-        ];
-
-        let next_cond = obs.condition.unwrap_or(CraftCondition::Normal);
-        let mut best: Option<(i64, Vec<InferredStep>, ExpertState)> = None;
-
-        for &a1 in COMMON_ACTIONS {
-            if !ExpertSim::is_legal(&self.state, &self.spec, a1) {
-                continue;
-            }
-            let Some(o1) =
-                ExpertSim::apply_step(&self.state, &self.spec, a1, true, CraftCondition::Normal)
-            else {
-                continue;
-            };
-            if o1.next_state.is_terminal(&self.spec) {
-                continue;
-            }
-            for &a2 in COMMON_ACTIONS {
-                if !ExpertSim::is_legal(&o1.next_state, &self.spec, a2) {
-                    continue;
-                }
-                let Some(o2) =
-                    ExpertSim::apply_step(&o1.next_state, &self.spec, a2, true, next_cond)
-                else {
-                    continue;
-                };
-                let res = score_observation_match(&o2.next_state, obs);
-                // 双步跳帧中，任何会引入减耐/保命 Buff（绝技/俭约/长期俭约/掌握）的组合，
-                // 必须同时具备有效 CP 与耐久观测且四项数值完全零残差吻合，杜绝跳帧幻觉出保命 Buff。
-                let introduces_dur_buff = is_durability_saving_action(a1)
-                    || is_durability_saving_action(a2)
-                    || a1 == ExpertAction::StellarSteadyHand
-                    || a2 == ExpertAction::StellarSteadyHand;
-                if introduces_dur_buff && (obs.cp.is_none() || obs.durability.is_none() || res != 0)
-                {
-                    continue;
-                }
-                let replace = match &best {
-                    None => true,
-                    Some((best_res, _, _)) => res < *best_res,
-                };
-                if replace {
-                    best = Some((
-                        res,
-                        vec![
-                            InferredStep {
-                                from_step: self.state.step,
-                                to_step: o1.next_state.step,
-                                action: a1,
-                                succeeded: true,
-                                residual: res,
-                            },
-                            InferredStep {
-                                from_step: o1.next_state.step,
-                                to_step: o2.next_state.step,
-                                action: a2,
-                                succeeded: true,
-                                residual: res,
-                            },
-                        ],
-                        o2.next_state,
-                    ));
-                }
-            }
-        }
-
-        best.and_then(|(res, steps, st)| (res <= 60).then_some((steps, st)))
-    }
-
-    fn detect_non_advancing_action(&mut self, obs: &SynthesisObservation) {
+    ) -> Option<(ExpertAction, ActionConfidence)> {
+        let mut detected: Option<(ExpertAction, ActionConfidence)> = None;
         let mut activated_material_miracle = false;
         if let Some(ref ob) = obs.observed_buffs {
+            let buff_conf = if ob.is_high_confidence() {
+                ActionConfidence::Exact
+            } else {
+                ActionConfidence::Guessed
+            };
             let obs_mm = if ob.is_high_confidence() {
                 (ob.material_miracle > 0).then_some(ob.material_miracle)
             } else {
@@ -2009,7 +1870,9 @@ impl ExpertStateTracker {
                     action: ExpertAction::MaterialMiracle,
                     succeeded: true,
                     residual: 0,
+                    confidence: buff_conf,
                 });
+                detected = Some((ExpertAction::MaterialMiracle, buff_conf));
             }
 
             let obs_fa = if ob.is_high_confidence() {
@@ -2036,7 +1899,9 @@ impl ExpertStateTracker {
                     action: ExpertAction::FinalAppraisal,
                     succeeded: true,
                     residual: 0,
+                    confidence: buff_conf,
                 });
+                detected = Some((ExpertAction::FinalAppraisal, buff_conf));
             }
         }
 
@@ -2058,7 +1923,9 @@ impl ExpertStateTracker {
                 action: ExpertAction::CarefulObservation,
                 succeeded: true,
                 residual: 0,
+                confidence: ActionConfidence::Exact,
             });
+            detected = Some((ExpertAction::CarefulObservation, ActionConfidence::Exact));
             // 设计变动为 h=0 新鲜重随：若新球为结实则置 streak = 1，否则清 0
             self.state.sturdy_streak =
                 if self.spec.conditions.tracks_sturdy_streak() && cond == CraftCondition::Sturdy {
@@ -2069,7 +1936,12 @@ impl ExpertStateTracker {
         }
 
         let Some(ref ob) = obs.observed_buffs else {
-            return;
+            return detected;
+        };
+        let buff_conf = if ob.is_high_confidence() {
+            ActionConfidence::Exact
+        } else {
+            ActionConfidence::Guessed
         };
         let obs_innovation = if ob.is_high_confidence() {
             Some(ob.innovation)
@@ -2104,7 +1976,9 @@ impl ExpertStateTracker {
                 action: ExpertAction::QuickInnovation,
                 succeeded: true,
                 residual: 0,
+                confidence: buff_conf,
             });
+            detected = Some((ExpertAction::QuickInnovation, buff_conf));
         }
 
         // 同工次内出现「专心致志」Buff → 精确扣除「专心致志」一次性次数
@@ -2117,8 +1991,12 @@ impl ExpertStateTracker {
                 action: ExpertAction::HeartAndSoul,
                 succeeded: true,
                 residual: 0,
+                confidence: buff_conf,
             });
+            detected = Some((ExpertAction::HeartAndSoul, buff_conf));
         }
+
+        detected
     }
 
     fn update_sturdy_streak_for_fallback(

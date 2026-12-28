@@ -24,11 +24,11 @@ pub use recipe_lookup::{
     recipe_spec_from_observation, recipe_spec_from_observation_with_layout,
 };
 pub use session_machine::{
-    CraftOpeningBaseline, CraftSessionMachine, SESSION_CLOSED_CLEAR_STREAK,
-    SESSION_FINALIZED_CLOSE_STREAK, SESSION_SUSPEND_TIMEOUT_MS, SessionInput, SessionPersistOp,
-    SessionPhase, SessionSnapshot, SessionStepKey, SessionStepRecord, SessionTerminalKind,
-    SessionTopAction, SessionTransition, encode_active_buffs_mask, has_craft_action_started,
-    is_true_opening_state,
+    ActionConfidence, CraftOpeningBaseline, CraftSessionMachine, PendingDecisionState,
+    SESSION_CLOSED_CLEAR_STREAK, SESSION_FINALIZED_CLOSE_STREAK, SESSION_SUSPEND_TIMEOUT_MS,
+    SessionInput, SessionPersistOp, SessionPhase, SessionSnapshot, SessionStepRecord,
+    SessionTerminalKind, SessionTopAction, SessionTransition, encode_active_buffs_mask,
+    has_craft_action_started, is_true_opening_state,
 };
 #[cfg(feature = "vision")]
 pub use tracker::{

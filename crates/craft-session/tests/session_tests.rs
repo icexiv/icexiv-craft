@@ -1,6 +1,6 @@
 use craft_rl::{ExpertOnlineSolver, ExpertSolverConfig, ExpertSolverEngine};
 use craft_session::{
-    ExpertStateTracker, LimitsDecision, RecipeDatabase, RecipeLimitsStabilizer,
+    ActionConfidence, ExpertStateTracker, LimitsDecision, RecipeDatabase, RecipeLimitsStabilizer,
     identify_recipe_from_limits, identify_recipe_from_limits_with_layout, recipe_spec_from_id,
     recipe_spec_from_observation,
 };
@@ -63,13 +63,19 @@ fn state_tracker_matches_steps_failures_and_live_frame_jump() {
         confidence: 0.95,
     };
     assert!(tracker.ingest_observation(&obs_open));
+    assert_eq!(tracker.last_transition_action(), None);
     assert!(tracker.ingest_observation(&obs_f1));
+    assert_eq!(
+        tracker.last_transition_action(),
+        Some((ExpertAction::MuscleMemory, ActionConfidence::Exact))
+    );
     assert_eq!(
         tracker.history().last().unwrap().action,
         ExpertAction::MuscleMemory
     );
     assert_eq!(tracker.state().buffs.muscle_memory, 5);
 
+    // Jumping >= 2 craft steps (`2 -> 4`) MUST NOT blind-guess 2-step combos: strictly returns None!
     let obs_f2 = SynthesisObservation {
         window_open: true,
         step: Some(4),
@@ -83,14 +89,21 @@ fn state_tracker_matches_steps_failures_and_live_frame_jump() {
         confidence: 0.93,
     };
     assert!(tracker.ingest_observation(&obs_f2));
+    assert_eq!(
+        tracker.last_transition_action(),
+        None,
+        "step_diff >= 2 must strictly yield None instead of blind two-step guessing"
+    );
     assert_eq!(tracker.state().buffs.muscle_memory, 3);
-    assert_eq!(tracker.state().buffs.manipulation, 7);
-    assert_eq!(tracker.state().buffs.veneration, 4);
+    assert_eq!(tracker.state().buffs.manipulation, 0);
+    assert_eq!(tracker.state().buffs.veneration, 0);
 
+    // Tied failure candidates (failed RapidSynthesis vs failed HastyTouch: both 0 CP, -10 dur, 0 prog, 0 qual)
+    // MUST be classified as `ActionConfidence::Guessed`, never `Exact`!
     let obs_fail_rapid = SynthesisObservation {
         window_open: true,
         step: Some(5),
-        durability: Some(ValuePair::new(25, 35)),
+        durability: Some(ValuePair::new(20, 35)),
         progress: Some(ValuePair::new(900, 5622)),
         quality: Some(ValuePair::new(0, 14204)),
         cp: Some(ValuePair::new(644, 764)),
@@ -100,12 +113,25 @@ fn state_tracker_matches_steps_failures_and_live_frame_jump() {
         confidence: 0.94,
     };
     assert!(tracker.ingest_observation(&obs_fail_rapid));
-    let last = tracker.history().last().unwrap();
-    assert!(!last.succeeded);
+    let (fail_act, fail_conf) = tracker
+        .last_transition_action()
+        .expect("failed 0-cp action inferred");
+    assert_eq!(
+        fail_conf,
+        ActionConfidence::Guessed,
+        "tied failed HastyTouch vs RapidSynthesis must be marked Guessed"
+    );
     assert!(matches!(
-        last.action,
+        fail_act,
         ExpertAction::RapidSynthesis | ExpertAction::HastyTouch
     ));
+    let last = tracker.history().last().unwrap();
+    assert!(!last.succeeded);
+    assert_eq!(last.confidence, ActionConfidence::Guessed);
+
+    // Idle same-step re-ingest MUST reset `last_transition_action` to None (never recycle old action)
+    let _ = tracker.ingest_observation(&obs_fail_rapid);
+    assert_eq!(tracker.last_transition_action(), None);
 }
 
 #[test]
@@ -285,9 +311,35 @@ fn recipe_limits_stabilizer_and_efficiency_calibration_5pct_threshold() {
     assert!(tracker.ingest_observation(&obs2));
     let alert = tracker
         .efficiency_alert()
-        .expect("+14.96% mismatch must trigger calibration");
-    assert!(alert.auto_calibrated);
+        .expect("+14.96% mismatch must trigger efficiency_alert warning");
+    assert!(
+        !alert.auto_calibrated,
+        "must NEVER implicitly mutate base_progress/base_quality"
+    );
+    assert!(
+        alert
+            .warning_cn
+            .as_deref()
+            .is_some_and(|w| w.contains("修正"))
+    );
+    assert_eq!(
+        tracker.spec().base_progress,
+        274,
+        "tracker must NOT silently overwrite spec.base_progress"
+    );
+    assert_eq!(alert.observed_base_progress, Some(315));
+
+    // Manual fix via set_spec (higher OR lower stats / CP) unconditionally overwrites spec and clears alert!
+    let mut fixed_spec = tracker.spec().clone();
+    fixed_spec.base_progress = 315;
+    fixed_spec.max_cp = 600; // lower than initial 764 — must NOT be blocked by monotonic-only lock!
+    tracker.set_spec(fixed_spec);
     assert_eq!(tracker.spec().base_progress, 315);
+    assert_eq!(tracker.spec().max_cp, 600);
+    assert!(
+        tracker.efficiency_alert().is_none(),
+        "manual spec fix must clear efficiency_alert"
+    );
 }
 
 #[test]

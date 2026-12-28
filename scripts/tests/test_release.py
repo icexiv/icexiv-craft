@@ -493,18 +493,19 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertIn("body_path: manifest/release-body.md", workflow)
         self.assertIn("generate_release_notes: false", workflow)
 
-    def test_app_changelog_exists_and_has_valid_unreleased_section(self) -> None:
+    def test_app_changelog_exists_and_has_valid_release_sections(self) -> None:
         self.assertTrue(
             release.APP_CHANGELOG_PATH.is_file(),
             f"missing {release.APP_CHANGELOG_PATH}",
         )
-        unreleased = release.load_unreleased_notes()
-        self.assertIsNotNone(unreleased)
-        assert unreleased is not None
-        self.assertIn("### 新增", unreleased)
-        self.assertIn("### 修复", unreleased)
-        self.assertIn("### 优化", unreleased)
-        self.assertIn("https://github.com/icexiv/icexiv-craft/commit/", unreleased)
+        raw = release.APP_CHANGELOG_PATH.read_text(encoding="utf-8")
+        sections = release.parse_changelog_sections(raw)
+        self.assertIn("unreleased", sections)
+        v010 = release.load_stable_release_notes("0.1.0")
+        self.assertIn("### 新增", v010)
+        self.assertIn("### 修复", v010)
+        self.assertIn("### 优化", v010)
+        self.assertIn("https://github.com/icexiv/icexiv-craft/commit/", v010)
 
     def test_changelog_section_parser_and_missing_stable_error(self) -> None:
         sample = (

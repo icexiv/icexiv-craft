@@ -658,8 +658,9 @@ impl CraftTelemetryReportV1 {
         let mut dedup_snaps: Vec<&StepSnapshotEvent> = Vec::new();
         for snap in &session.snapshots {
             let key = (snap.step, snap.solver_input.state.condition);
-            if let Some(last) = dedup_snaps.last_mut()
-                && (last.step, last.solver_input.state.condition) == key
+            if let Some(last) = dedup_snaps
+                .last_mut()
+                .filter(|last| (last.step, last.solver_input.state.condition) == key)
             {
                 *last = snap;
             } else {

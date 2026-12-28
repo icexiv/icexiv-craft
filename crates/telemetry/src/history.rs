@@ -396,9 +396,7 @@ impl TraceCompleteness {
             return None;
         }
         let mut parts: Vec<String> = Vec::new();
-        if self.started_mid_craft
-            && let Some(first) = self.first_step
-        {
+        if let Some(first) = self.first_step.filter(|_| self.started_mid_craft) {
             parts.push(format!("从工次 #{first} 接入"));
         }
         if !self.missing_ranges.is_empty() {
@@ -760,9 +758,7 @@ impl HistoryDb {
     /// ensure schema/migrations/indices exist, and recover any crash-orphaned `in_progress` rows to `aborted`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, HistoryError> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         let mut conn = Connection::open(&path)?;
@@ -1633,8 +1629,7 @@ fn compute_step_counters(steps: &[HistoryStep]) -> (u16, u16) {
     let mut clean = 0u16;
     for s in steps {
         if s.is_terminal {
-            if let Some(p) = prev_step
-                && s.step > p
+            if prev_step.is_some_and(|p| s.step > p)
                 && !steps
                     .iter()
                     .any(|d| !d.is_terminal && d.inferred_action.is_some())
@@ -1667,10 +1662,7 @@ fn compute_solver_step_means(steps: &[HistoryStep]) -> (f32, u32) {
         if s.is_terminal {
             continue;
         }
-        if let Some(ms) = s.solve_ms
-            && ms.is_finite()
-            && ms >= 0.0
-        {
+        if let Some(ms) = s.solve_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
             ms_sum += f64::from(ms);
             ms_count += 1;
         }

@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### 新增
+- 重构浮层实时提示为紧贴制作窗口的紧凑横条 HUD，支持自动避让停靠与设置页虚拟画布直观预览拖拽
 - 支持 38 技能（含「工匠的神技」与宇宙探索任务技能）及新版配方数据 ([62af0d1](https://github.com/icexiv/icexiv-craft/commit/62af0d1))
 - 底部新增全局状态栏与版本号展示，支持固定顶部操作栏及主界面上排卡片等高对齐 ([d3b78de](https://github.com/icexiv/icexiv-craft/commit/d3b78de))
 - 同步 icexiv.top 生产图标为 Windows、Linux、macOS 原生应用图标 ([f21ccf2](https://github.com/icexiv/icexiv-craft/commit/f21ccf2))

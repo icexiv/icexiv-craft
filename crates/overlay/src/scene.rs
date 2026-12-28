@@ -380,6 +380,40 @@ pub enum OverlayPrimitive {
         #[serde(default)]
         sparkline: Option<HudSparkline>,
     },
+    /// 紧凑横条式实时制作 HUD（显式外框 `(x, y, width, height)`；左半动作/键帽/核心指标，右半迷你走势图与胜率；无走势图且无指标行时渲染为单行极简待机胶囊）
+    HudStrip {
+        space: CoordSpace,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        bg_color: Color,
+        border_color: Color,
+        accent_color: Color,
+        /// 左侧主推荐动作名（或待机单行胶囊主文案）
+        action_name: String,
+        /// 可选独立高对比键帽（如 `"3"`、`"C+2"`、`"未在快捷栏"`）
+        #[serde(default)]
+        keycap: Option<String>,
+        /// 可选极短原因/状态标签（超宽自动省略，绝不换行撑高）
+        #[serde(default)]
+        reason_tag: Option<String>,
+        /// 左下紧凑单行指标（如 `"满品 96% · 完工 100% · 剩 18 步"`；为空且无走势图时自动居中单行排版）
+        #[serde(default)]
+        metrics_line: String,
+        /// 左下指标行文字颜色
+        #[serde(default)]
+        metrics_color: Option<Color>,
+        /// 右上角当前胜率读数（如 `"94%"`）
+        #[serde(default)]
+        winrate_label: Option<String>,
+        /// 右上角胜率读数文字颜色
+        #[serde(default)]
+        winrate_color: Option<Color>,
+        /// 右半迷你走势图（为空时不绘制右侧分栏）
+        #[serde(default)]
+        sparkline: Option<HudSparkline>,
+    },
 }
 
 /// 带图层归属的单条图元

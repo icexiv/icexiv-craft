@@ -635,3 +635,126 @@ fn renderer_reuses_pixmap_computes_dirty_rect_and_clears_union_without_ghosting(
     assert_eq!(renderer.pixmap_alloc_count(), 2);
     assert_eq!(dmg4, Some(DirtyRect::full(400, 240)));
 }
+
+#[test]
+fn hud_strip_dirty_rect_caching_zero_ghosting_and_pixmap_reuse() {
+    let renderer = OverlayRenderer::new_bitmap_only();
+    let vp = OverlayViewport::for_offline_preview(1280, 720, 1280, 720);
+
+    let spark = HudSparkline::new(vec![
+        SparklineSeries::new("WR", vec![0.60, 0.78, 0.94], Color::AMBER)
+            .with_fill(Color::AMBER.with_alpha(38)),
+        SparklineSeries::new("P", vec![0.10, 0.45, 0.80], Color::GREEN),
+    ]);
+
+    let make_active_strip = |x: f32, y: f32, action: &str| {
+        let mut scene = OverlayScene::new();
+        scene.push(
+            LAYER_0,
+            OverlayPrimitive::HudStrip {
+                space: CoordSpace::WindowFramePixel,
+                x,
+                y,
+                width: 440.0,
+                height: 78.0,
+                bg_color: Color::CARD_BG,
+                border_color: Color::AMBER.with_alpha(180),
+                accent_color: Color::AMBER,
+                action_name: action.to_string(),
+                keycap: Some("3".to_string()),
+                reason_tag: Some("BEST".to_string()),
+                metrics_line: "HQ 96% | FIN 100% | 12S".to_string(),
+                metrics_color: Some(Color::WHITE),
+                winrate_label: Some("96%".to_string()),
+                winrate_color: Some(Color::AMBER),
+                sparkline: Some(spark.clone()),
+            },
+        );
+        scene
+    };
+
+    // 1. Frame 1 renders active HudStrip at top dock position; tight DirtyRect and 1 Pixmap alloc.
+    let scene1 = make_active_strip(120.0, 90.0, "MUSCLE");
+    let (frame1, dmg1) =
+        renderer.render_to_size_with_damage(&scene1, LayerMask::all(), &vp, (1280, 720));
+    assert!(!frame1.is_fully_transparent);
+    assert_eq!(renderer.pixmap_alloc_count(), 1);
+    assert_eq!(dmg1, Some(DirtyRect::full(1280, 720)));
+    let dirty1 = renderer.last_dirty_rect().expect("hud strip frame1 dirty");
+    assert!(dirty1.x <= 120 && dirty1.right() >= 560);
+    assert!(dirty1.y <= 90 && dirty1.bottom() >= 168);
+    assert!(dirty1.width <= 460 && dirty1.height <= 96);
+
+    // 2. Frame 2 moves HudStrip (simulating Synthesis move / auto-dock flip) with zero ghosting.
+    let scene2 = make_active_strip(680.0, 520.0, "BYREGOT");
+    let (frame2, dmg2) =
+        renderer.render_to_size_with_damage(&scene2, LayerMask::all(), &vp, (1280, 720));
+    assert!(!frame2.is_fully_transparent);
+    assert_eq!(renderer.pixmap_alloc_count(), 1);
+    let dirty2 = renderer.last_dirty_rect().expect("hud strip frame2 dirty");
+    assert!(dirty2.x <= 680 && dirty2.right() >= 1120);
+    assert!(dirty2.y <= 520 && dirty2.bottom() >= 598);
+    assert_eq!(dmg2, Some(dirty1.union(dirty2)));
+    // Old strip interior must be completely transparent (zero ghosting).
+    assert_eq!(frame2.pixel(200, 120), Some([0, 0, 0, 0]));
+    assert_ne!(frame2.pixel(720, 555).unwrap()[3], 0);
+    let fresh2 = OverlayRenderer::new_bitmap_only().render_to_size(
+        &scene2,
+        LayerMask::all(),
+        &vp,
+        (1280, 720),
+    );
+    assert_eq!(frame2.rgba_premul, fresh2.rgba_premul);
+
+    // 3. Frame 3 renders compact single-line idle pill near canvas edge (clamped to canvas).
+    let mut scene3 = OverlayScene::new();
+    scene3.push(
+        LAYER_0,
+        OverlayPrimitive::HudStrip {
+            space: CoordSpace::WindowFramePixel,
+            x: 1180.0,
+            y: 700.0,
+            width: 280.0,
+            height: 36.0,
+            bg_color: Color::CARD_BG,
+            border_color: Color::CYAN.with_alpha(150),
+            accent_color: Color::CYAN,
+            action_name: "IDLE".to_string(),
+            keycap: None,
+            reason_tag: Some("READY".to_string()),
+            metrics_line: String::new(),
+            metrics_color: None,
+            winrate_label: None,
+            winrate_color: None,
+            sparkline: None,
+        },
+    );
+    let (frame3, dmg3) =
+        renderer.render_to_size_with_damage(&scene3, LayerMask::all(), &vp, (1280, 720));
+    assert!(!frame3.is_fully_transparent);
+    assert_eq!(renderer.pixmap_alloc_count(), 1);
+    let dirty3 = renderer.last_dirty_rect().expect("idle pill dirty");
+    assert!(dirty3.right() <= 1280 && dirty3.bottom() <= 720);
+    assert!(dirty3.width <= 300 && dirty3.height <= 52);
+    assert_eq!(dmg3, Some(dirty2.union(dirty3)));
+    let fresh3 = OverlayRenderer::new_bitmap_only().render_to_size(
+        &scene3,
+        LayerMask::all(),
+        &vp,
+        (1280, 720),
+    );
+    assert_eq!(frame3.rgba_premul, fresh3.rgba_premul);
+
+    // 4. Frame 4 clears to empty scene -> damage equals dirty3, entire frame is zeroed.
+    let (frame4, dmg4) = renderer.render_to_size_with_damage(
+        &OverlayScene::new(),
+        LayerMask::all(),
+        &vp,
+        (1280, 720),
+    );
+    assert!(frame4.is_fully_transparent);
+    assert_eq!(renderer.pixmap_alloc_count(), 1);
+    assert_eq!(renderer.last_dirty_rect(), None);
+    assert_eq!(dmg4, Some(dirty3));
+    assert!(frame4.rgba_premul.iter().all(|&b| b == 0));
+}

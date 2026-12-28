@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -60,15 +61,16 @@ use crate::app_meta::{
 };
 use crate::chart::{ChartPoint, ChartSourceMode};
 use crate::config::{
-    AppConfig, ManualStatsOverride, MirrorPreference, OverlayAnchor, OverlayPresetMode, ThemeMode,
+    AppConfig, HudDockSide, HudMode, ManualStatsOverride, MirrorPreference, OverlayAnchor,
+    OverlayPresetMode, ResolvedDockSide, ThemeMode, default_hud_free_anchor,
 };
 use crate::icon_cache::{ItemIconCache, default_icon_cache_dir, resolve_recipe_icon_id};
 use crate::local_api_bridge;
 use crate::overlay_builders::{
     CalibrationOffset, DebugOverlayWindowVisibility, ExpertHudRecommendation, ExpertHudSnapshot,
     KeyReadingsInput, build_addon_layout_scene_with_visibility, build_auxiliary_vision_roi_scene,
-    build_craft_sparkline, build_expert_copilot_scene, build_key_readings_scene,
-    build_vision_roi_scene,
+    build_craft_sparkline, build_expert_copilot_scene_with_placement, build_key_readings_scene,
+    build_vision_roi_scene, collect_addon_hud_obstacles,
 };
 use crate::runtime::{
     ExpJobLevelDebouncer, LiveCraftRuntime, RuntimeSamplePayload, RuntimeUpdate, SharedWorkerConfig,
@@ -735,10 +737,17 @@ pub enum Message {
         enabled: bool,
     },
     SetOverlayOpacity(f32),
+    #[allow(dead_code)]
     SetOverlayAnchor(OverlayAnchor),
     SetOverlayHideWhenIdle(bool),
+    #[allow(dead_code)]
     SetOverlayCompactMode(bool),
     SetOverlayShowSparkline(bool),
+    SetHudMode(HudMode),
+    SetHudDockSide(HudDockSide),
+    SetHudFreeAnchor([f32; 2]),
+    ResetHudFreeAnchor,
+    #[allow(dead_code)]
     AdjustOverlayMargin {
         dx: f32,
         dy: f32,
@@ -899,6 +908,7 @@ pub struct AppState {
     // Overlay & Local API
     pub overlay_backend: Box<dyn OverlayBackend>,
     pub overlay_enabled: bool,
+    pub last_resolved_hud_dock_side: Cell<Option<ResolvedDockSide>>,
     pub local_api_server: Option<Arc<LocalApiServer>>,
     pub local_api_status: String,
     // Updater & Telemetry
@@ -1122,6 +1132,7 @@ impl AppState {
             confirm_delete_replay_at: None,
             overlay_backend,
             overlay_enabled: initial_overlay_enabled,
+            last_resolved_hud_dock_side: Cell::new(None),
             local_api_server: None,
             local_api_status: "已关闭（仅 127.0.0.1 回环，需手动开启）".to_string(),
             updater_state: UpdaterUiState::Idle,
@@ -2889,6 +2900,20 @@ impl AppState {
                 .to_string();
     }
 
+    /// Effective FF14 viewport/frame size used for HUD placement & Settings Virtual HUD Canvas.
+    pub fn effective_overlay_viewport_size(&self) -> (u32, u32) {
+        if let Some((w, h)) = self.live.frame_size.filter(|&(w, h)| w > 0 && h > 0) {
+            return (w, h);
+        }
+        if let Some(ref snap) = self.dat_snapshot
+            && snap.cfg.screen_width > 0
+            && snap.cfg.screen_height > 0
+        {
+            return (snap.cfg.screen_width, snap.cfg.screen_height);
+        }
+        (1920, 1080)
+    }
+
     pub fn build_overlay_hud_snapshot(&self) -> ExpertHudSnapshot {
         let recs: Vec<ExpertHudRecommendation> = self
             .live
@@ -2940,6 +2965,44 @@ impl AppState {
         } else {
             None
         };
+
+        let viewport_size = self.effective_overlay_viewport_size();
+        let action_contents_visible = self.live.cosmic_steady_hand_charges > 0
+            || self.live.cosmic_steady_hand_max_charges > 0
+            || self.live.material_miracle_charges > 0
+            || self.live.material_miracle_max_charges > 0
+            || self.live.recommendations.iter().any(|r| {
+                matches!(
+                    r.action,
+                    ExpertAction::StellarSteadyHand | ExpertAction::MaterialMiracle
+                )
+            });
+        let synthesis_rect = self.live.synthesis_window_rect.or_else(|| {
+            self.dat_snapshot.as_ref().and_then(|snap| {
+                ffprofile::AddonGeometryProjector::new(
+                    &snap.addon,
+                    &snap.cfg,
+                    viewport_size,
+                    self.config.roi_calibration,
+                )
+                .with_buffer_to_game_scale(self.live.buffer_to_game_scale)
+                .project_addon("Synthesis")
+            })
+        });
+        let obstacle_rects = self
+            .dat_snapshot
+            .as_ref()
+            .map(|snap| {
+                collect_addon_hud_obstacles(
+                    snap,
+                    viewport_size,
+                    &self.config.roi_calibration,
+                    self.live.buffer_to_game_scale,
+                    self.live.character_panel_open,
+                    action_contents_visible,
+                )
+            })
+            .unwrap_or_default();
 
         let dat_loaded = self.dat_snapshot.is_some() || self.sim_mode;
         let crafting_identified = self.live.is_crafting && self.live.recipe_identified;
@@ -3014,14 +3077,21 @@ impl AppState {
             in_deterministic_kill_zone: self.live.in_deterministic_kill_zone,
             anchor: self.config.overlay_anchor.to_hud_anchor(),
             margin: (self.config.overlay_margin_x, self.config.overlay_margin_y),
-            show_hud_card: self.config.overlay_layers.craft_hud,
+            show_hud_card: self.config.overlay_layers.craft_hud
+                && self.config.hud_mode != HudMode::Hidden,
             show_hotbar_highlight: self.config.overlay_layers.hotbar_highlight,
             hide_when_idle: self.config.overlay_hide_when_idle,
             compact_mode: self.config.overlay_compact_mode,
-            show_sparkline: self.config.overlay_show_sparkline
-                && !self.config.overlay_compact_mode
-                && !self.live_points.is_empty(),
+            show_sparkline: self.config.overlay_show_sparkline,
             sparkline: build_craft_sparkline(progress_series, quality_series, winrate_series),
+            hud_mode: self.config.hud_mode,
+            hud_dock_side: self.config.hud_dock_side,
+            hud_free_anchor: self.config.hud_free_anchor,
+            viewport_size,
+            buffer_to_game_scale: self.live.buffer_to_game_scale,
+            synthesis_rect,
+            obstacle_rects,
+            last_resolved_dock_side: self.last_resolved_hud_dock_side.get(),
         }
     }
 
@@ -3174,11 +3244,14 @@ impl AppState {
             }));
         }
 
-        // 3. 推荐决策 HUD 卡片与下一步技能高亮层
+        // 3. 推荐决策 HUD 横条与下一步技能高亮层
         if layers.craft_hud || layers.hotbar_highlight {
-            scene.extend_from(build_expert_copilot_scene(
-                &self.build_overlay_hud_snapshot(),
-            ));
+            let (copilot_scene, resolved_side) =
+                build_expert_copilot_scene_with_placement(&self.build_overlay_hud_snapshot());
+            if let Some(side) = resolved_side {
+                self.last_resolved_hud_dock_side.set(Some(side));
+            }
+            scene.extend_from(copilot_scene);
         }
         scene
     }
@@ -3374,6 +3447,49 @@ impl AppState {
             }
             Message::SetOverlayShowSparkline(show) => {
                 self.config.overlay_show_sparkline = show;
+                self.sync_live_overlay_if_enabled();
+                self.persist_config();
+            }
+            Message::SetHudMode(mode) => {
+                self.config.hud_mode = mode;
+                if mode != HudMode::Hidden {
+                    self.config.overlay_layers.craft_hud = true;
+                }
+                self.last_resolved_hud_dock_side.set(None);
+                self.overlay_backend
+                    .set_layer_mask(self.config.overlay_layers.to_mask());
+                self.sync_live_overlay_if_enabled();
+                self.persist_config();
+            }
+            Message::SetHudDockSide(side) => {
+                self.config.hud_dock_side = side;
+                self.last_resolved_hud_dock_side.set(None);
+                self.sync_live_overlay_if_enabled();
+                self.persist_config();
+            }
+            Message::SetHudFreeAnchor([ax, ay]) => {
+                let next = [
+                    if ax.is_finite() {
+                        ax.clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    },
+                    if ay.is_finite() {
+                        ay.clamp(0.0, 1.0)
+                    } else {
+                        0.14
+                    },
+                ];
+                if (self.config.hud_free_anchor[0] - next[0]).abs() > 1e-4
+                    || (self.config.hud_free_anchor[1] - next[1]).abs() > 1e-4
+                {
+                    self.config.hud_free_anchor = next;
+                    self.sync_live_overlay_if_enabled();
+                    self.persist_config();
+                }
+            }
+            Message::ResetHudFreeAnchor => {
+                self.config.hud_free_anchor = default_hud_free_anchor();
                 self.sync_live_overlay_if_enabled();
                 self.persist_config();
             }

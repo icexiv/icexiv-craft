@@ -1700,7 +1700,434 @@ impl OverlayRenderer {
                 }
                 DirtyRect::from_bounds_clamped(x, y, x + card_w, y + card_h, 4.0, cw_u, ch_u)
             }
+
+            OverlayPrimitive::HudStrip {
+                space,
+                x,
+                y,
+                width,
+                height,
+                bg_color,
+                border_color,
+                accent_color,
+                action_name,
+                keycap,
+                reason_tag,
+                metrics_line,
+                metrics_color,
+                winrate_label,
+                winrate_color,
+                sparkline,
+            } => {
+                let (rx, ry, rw, rh) =
+                    viewport.map_rect(*space, *x, *y, *width, *height, render_scale);
+                if !is_finite_rect(rx, ry, rw, rh) || rw <= 12.0 || rh <= 12.0 {
+                    return None;
+                }
+                let cw = pixmap.width() as f32;
+                let ch = pixmap.height() as f32;
+                let edge_pad = (4.0 * ui_scale).max(4.0);
+                let sw = rw.min((cw - edge_pad * 2.0).max(24.0));
+                let sh = rh.min((ch - edge_pad * 2.0).max(16.0));
+                let sx = rx.clamp(edge_pad, (cw - sw - edge_pad).max(edge_pad));
+                let sy = ry.clamp(edge_pad, (ch - sh - edge_pad).max(edge_pad));
+                self.draw_hud_strip(
+                    pixmap,
+                    (sx, sy, sw, sh),
+                    *bg_color,
+                    *border_color,
+                    *accent_color,
+                    action_name,
+                    keycap.as_deref(),
+                    reason_tag.as_deref(),
+                    metrics_line,
+                    *metrics_color,
+                    winrate_label.as_deref(),
+                    *winrate_color,
+                    sparkline.as_ref(),
+                    opacity,
+                )
+            }
         }
+    }
+
+    /// 在显式外框 `(sx, sy, sw, sh)` 内渲染紧凑横条式 HUD（或单行待机胶囊），零嵌套重边框，并返回紧致像素脏矩形。
+    #[allow(clippy::too_many_arguments)]
+    fn draw_hud_strip(
+        &self,
+        pixmap: &mut Pixmap,
+        bounds: (f32, f32, f32, f32),
+        bg_color: Color,
+        border_color: Color,
+        accent_color: Color,
+        action_name: &str,
+        keycap: Option<&str>,
+        reason_tag: Option<&str>,
+        metrics_line: &str,
+        metrics_color: Option<Color>,
+        winrate_label: Option<&str>,
+        winrate_color: Option<Color>,
+        sparkline: Option<&crate::scene::HudSparkline>,
+        opacity: f32,
+    ) -> Option<DirtyRect> {
+        let (sx, sy, sw, sh) = bounds;
+        let cw_u = pixmap.width();
+        let ch_u = pixmap.height();
+        let active_spark = sparkline.filter(|sp| sp.series.iter().any(|sr| !sr.values.is_empty()));
+        let is_idle_pill = metrics_line.is_empty() && active_spark.is_none();
+
+        let s = if is_idle_pill {
+            (sh / 36.0).clamp(0.75, 2.2)
+        } else {
+            (sh / 78.0).clamp(0.72, 2.2)
+        };
+        let stroke_w = (1.15 * s).max(1.0);
+        let dirty_pad = (stroke_w * 0.5 + 2.5).max(4.0);
+        let radius = if is_idle_pill { 8.0 * s } else { 9.0 * s };
+
+        // 1. 暗玻璃外框 + 1px 克制描边 + 顶部 1px 柔和高光 + 左侧强调色竖条
+        fill_rounded_rect(
+            pixmap,
+            sx,
+            sy,
+            sw,
+            sh,
+            radius,
+            bg_color.scale_alpha(opacity),
+        );
+        stroke_rounded_rect(
+            pixmap,
+            sx,
+            sy,
+            sw,
+            sh,
+            radius,
+            border_color.scale_alpha(opacity),
+            stroke_w,
+            StrokeStyle::Solid,
+        );
+        draw_line(
+            pixmap,
+            sx + radius,
+            sy + (1.0 * s).max(1.0),
+            sx + sw - radius,
+            sy + (1.0 * s).max(1.0),
+            Color::rgba(255, 255, 255, 28).scale_alpha(opacity),
+            (1.0 * s).max(1.0),
+            StrokeStyle::Solid,
+        );
+        let bar_inset_y = if is_idle_pill { 8.0 * s } else { 12.0 * s };
+        fill_rounded_rect(
+            pixmap,
+            sx + 4.0 * s,
+            sy + bar_inset_y,
+            (3.0 * s).max(2.0),
+            (sh - bar_inset_y * 2.0).max(6.0),
+            1.5 * s,
+            accent_color.scale_alpha(opacity),
+        );
+
+        // 2. 待机单行极简胶囊模式（~36px 高）
+        if is_idle_pill {
+            let left_x = sx + 13.0 * s;
+            let right_limit = sx + sw - 12.0 * s;
+            let title_sz = (13.0 * s).clamp(10.0, 22.0);
+            let tag_sz = (11.5 * s).clamp(9.0, 19.0);
+            let (_, title_h) = self.measure_text("Ag", title_sz);
+            let (_, tag_h) = self.measure_text("Ag", tag_sz);
+
+            let mut reserved_right = 0.0f32;
+            if let Some(tag) = reason_tag.filter(|t| !t.is_empty()) {
+                let (tw, _) = self.measure_text(tag, tag_sz);
+                let max_tag_w = (sw * 0.48).max(40.0 * s);
+                let tag_fit = self.truncate_text_to_width(tag, tag_sz, max_tag_w);
+                let (fit_w, _) = self.measure_text(&tag_fit, tag_sz);
+                let tx = (right_limit - fit_w).max(left_x + 48.0 * s);
+                if tx + fit_w <= right_limit + 1.0 {
+                    self.draw_text(
+                        pixmap,
+                        &tag_fit,
+                        tx,
+                        sy + (sh - tag_h) * 0.5,
+                        tag_sz,
+                        Color::rgb(164, 176, 196).scale_alpha(opacity),
+                    );
+                    reserved_right = (right_limit - tx) + 10.0 * s;
+                } else {
+                    let _ = tw;
+                }
+            }
+
+            let title_avail = (right_limit - left_x - reserved_right).max(36.0 * s);
+            let title_fit = self.truncate_text_to_width(action_name, title_sz, title_avail);
+            self.draw_text(
+                pixmap,
+                &title_fit,
+                left_x,
+                sy + (sh - title_h) * 0.5,
+                title_sz,
+                Color::rgb(238, 244, 252).scale_alpha(opacity),
+            );
+            return DirtyRect::from_bounds_clamped(sx, sy, sx + sw, sy + sh, dirty_pad, cw_u, ch_u);
+        }
+
+        // 3. 活跃横向双栏 HUD 条（左 ~52% 推荐动作/键帽/单行核心指标 + 右 ~48% 走势图与胜率）
+        let has_right = active_spark.is_some();
+        let split_x = sx + sw * 0.52;
+        if has_right {
+            draw_line(
+                pixmap,
+                split_x,
+                sy + 11.0 * s,
+                split_x,
+                sy + sh - 11.0 * s,
+                Color::rgba(255, 255, 255, 22).scale_alpha(opacity),
+                (1.0 * s).max(1.0),
+                StrokeStyle::Solid,
+            );
+        }
+
+        let left_x = sx + 14.0 * s;
+        let left_right = if has_right {
+            split_x - 10.0 * s
+        } else {
+            sx + sw - 14.0 * s
+        };
+        let left_w = (left_right - left_x).max(60.0 * s);
+
+        let action_sz = (19.0 * s).clamp(13.0, 32.0);
+        let keycap_sz = (12.5 * s).clamp(9.5, 20.0);
+        let tag_sz = (10.5 * s).clamp(8.5, 17.0);
+        let metrics_sz = (11.8 * s).clamp(9.0, 19.0);
+
+        let (_, action_h) = self.measure_text("坚信Ag", action_sz);
+        let (_, kc_h) = self.measure_text("Ag", keycap_sz);
+        let (_, tag_h) = self.measure_text("Ag", tag_sz);
+        let (_, met_h) = self.measure_text("Ag", metrics_sz);
+
+        let kc_pad_x = 6.5 * s;
+        let kc_pad_y = 2.5 * s;
+        let kc_box_h = kc_h + kc_pad_y * 2.0;
+        let top_row_h = action_h.max(kc_box_h);
+        let block_gap = 7.5 * s;
+        let total_content_h = if metrics_line.is_empty() {
+            top_row_h
+        } else {
+            top_row_h + block_gap + met_h
+        };
+        let top_row_y = sy + ((sh - total_content_h) * 0.5).max(8.0 * s);
+
+        // 若无右侧走势图但有胜率读数，将其精致右对齐在顶部行最右侧
+        let mut top_row_right = left_right;
+        if !has_right && let Some(win_txt) = winrate_label.filter(|t| !t.is_empty()) {
+            let win_sz = (15.5 * s).clamp(11.0, 26.0);
+            let (ww, wh) = self.measure_text(win_txt, win_sz);
+            let wx = (top_row_right - ww).max(left_x + 80.0 * s);
+            let wy = top_row_y + (top_row_h - wh) * 0.5;
+            let wcol = winrate_color.unwrap_or(Color::AMBER).scale_alpha(opacity);
+            self.draw_text(pixmap, win_txt, wx, wy, win_sz, wcol);
+            self.draw_text(
+                pixmap,
+                win_txt,
+                wx + 0.45,
+                wy,
+                win_sz,
+                wcol.with_alpha((f32::from(wcol.a) * 0.55) as u8),
+            );
+            top_row_right = wx - 10.0 * s;
+        }
+
+        // 左上：推荐技能名 + 高对比键帽 + 可选短原因标签（自动省略绝不越界）
+        let kc_clean = keycap.filter(|k| !k.is_empty());
+        let kc_gap = 7.0 * s;
+        let kc_w = kc_clean
+            .map(|kc| self.measure_text(kc, keycap_sz).0 + kc_pad_x * 2.0)
+            .unwrap_or(0.0);
+        let kc_reserved = if kc_clean.is_some() {
+            kc_gap + kc_w
+        } else {
+            0.0
+        };
+        let action_avail = ((top_row_right - left_x) - kc_reserved).max(40.0 * s);
+        let action_fit = self.truncate_text_to_width(action_name, action_sz, action_avail);
+        let (action_w, _) = self.measure_text(&action_fit, action_sz);
+        let action_y = top_row_y + (top_row_h - action_h) * 0.5;
+        let name_col = Color::rgb(252, 254, 255).scale_alpha(opacity);
+        self.draw_text(pixmap, &action_fit, left_x, action_y, action_sz, name_col);
+        self.draw_text(
+            pixmap,
+            &action_fit,
+            left_x + 0.45,
+            action_y,
+            action_sz,
+            name_col.with_alpha((f32::from(name_col.a) * 0.60) as u8),
+        );
+
+        let mut cursor_x = left_x + action_w;
+        if let Some(kc) = kc_clean {
+            let kc_x = cursor_x + kc_gap;
+            let kc_y = top_row_y + (top_row_h - kc_box_h) * 0.5;
+            fill_rounded_rect(
+                pixmap,
+                kc_x,
+                kc_y,
+                kc_w,
+                kc_box_h,
+                4.0 * s,
+                Color::rgba(30, 39, 56, 245).scale_alpha(opacity),
+            );
+            stroke_rounded_rect(
+                pixmap,
+                kc_x,
+                kc_y,
+                kc_w,
+                kc_box_h,
+                4.0 * s,
+                accent_color.with_alpha(210).scale_alpha(opacity),
+                (1.1 * s).max(1.0),
+                StrokeStyle::Solid,
+            );
+            self.draw_text(
+                pixmap,
+                kc,
+                kc_x + kc_pad_x,
+                kc_y + kc_pad_y,
+                keycap_sz,
+                accent_color.scale_alpha(opacity),
+            );
+            cursor_x = kc_x + kc_w;
+        }
+
+        if let Some(tag) = reason_tag.filter(|t| !t.is_empty()) {
+            let tag_gap = 7.0 * s;
+            let rem_w = top_row_right - (cursor_x + tag_gap);
+            if rem_w >= 34.0 * s {
+                let tag_pad_x = 5.5 * s;
+                let tag_pad_y = 2.0 * s;
+                let tag_fit = self.truncate_text_to_width(
+                    tag,
+                    tag_sz,
+                    (rem_w - tag_pad_x * 2.0).max(14.0 * s),
+                );
+                let (tw, _) = self.measure_text(&tag_fit, tag_sz);
+                let tag_box_w = tw + tag_pad_x * 2.0;
+                let tag_box_h = tag_h + tag_pad_y * 2.0;
+                let tag_x = cursor_x + tag_gap;
+                let tag_y = top_row_y + (top_row_h - tag_box_h) * 0.5;
+                fill_rounded_rect(
+                    pixmap,
+                    tag_x,
+                    tag_y,
+                    tag_box_w,
+                    tag_box_h,
+                    3.5 * s,
+                    accent_color.with_alpha(24).scale_alpha(opacity),
+                );
+                self.draw_text(
+                    pixmap,
+                    &tag_fit,
+                    tag_x + tag_pad_x,
+                    tag_y + tag_pad_y,
+                    tag_sz,
+                    accent_color.with_alpha(230).scale_alpha(opacity),
+                );
+            }
+        }
+
+        let mut drawn_max_y = sy + sh;
+
+        // 左下：紧凑单行核心预估指标（无外框，清晰高可读）
+        if !metrics_line.is_empty() {
+            let metrics_y = top_row_y + top_row_h + block_gap;
+            let metrics_fit = self.truncate_text_to_width(metrics_line, metrics_sz, left_w);
+            let met_col = metrics_color
+                .unwrap_or(Color::rgb(206, 214, 228))
+                .scale_alpha(opacity);
+            self.draw_text(pixmap, &metrics_fit, left_x, metrics_y, metrics_sz, met_col);
+            drawn_max_y = drawn_max_y.max(metrics_y + met_h);
+        }
+
+        // 右半：极简图例 + 右上角当前胜率读数 + 无内边框迷你走势图
+        if let Some(sp) = active_spark {
+            let right_x = split_x + 11.0 * s;
+            let right_right = sx + sw - 12.0 * s;
+            let right_w = (right_right - right_x).max(60.0 * s);
+
+            let hdr_y = sy + 9.0 * s;
+            let win_sz = (14.5 * s).clamp(10.5, 24.0);
+            let leg_sz = (10.0 * s).clamp(8.5, 16.0);
+            let (_, win_h) = self.measure_text("94%", win_sz);
+            let (_, leg_h) = self.measure_text("胜率", leg_sz);
+
+            let mut max_leg_x = right_right;
+            if let Some(win_txt) = winrate_label.filter(|t| !t.is_empty()) {
+                let (ww, _) = self.measure_text(win_txt, win_sz);
+                let wx = (right_right - ww).max(right_x + 40.0 * s);
+                let wcol = winrate_color.unwrap_or(Color::AMBER).scale_alpha(opacity);
+                self.draw_text(pixmap, win_txt, wx, hdr_y, win_sz, wcol);
+                self.draw_text(
+                    pixmap,
+                    win_txt,
+                    wx + 0.45,
+                    hdr_y,
+                    win_sz,
+                    wcol.with_alpha((f32::from(wcol.a) * 0.55) as u8),
+                );
+                max_leg_x = wx - 7.0 * s;
+            }
+
+            let leg_y = hdr_y + (win_h - leg_h) * 0.5;
+            let line_mid_y = leg_y + leg_h * 0.52;
+            let swatch_w = 7.0 * s;
+            let mut leg_x = right_x;
+            for sr in &sp.series {
+                if sr.label.is_empty() {
+                    continue;
+                }
+                let (lw, _) = self.measure_text(&sr.label, leg_sz);
+                let item_w = swatch_w + 3.0 * s + lw;
+                if leg_x + item_w > max_leg_x + 0.5 {
+                    break;
+                }
+                draw_line(
+                    pixmap,
+                    leg_x,
+                    line_mid_y,
+                    leg_x + swatch_w,
+                    line_mid_y,
+                    sr.color.scale_alpha(opacity),
+                    (2.0 * s).max(1.4),
+                    StrokeStyle::Solid,
+                );
+                leg_x += swatch_w + 3.0 * s;
+                self.draw_text(
+                    pixmap,
+                    &sr.label,
+                    leg_x,
+                    leg_y,
+                    leg_sz,
+                    Color::rgba(176, 188, 206, 222).scale_alpha(opacity),
+                );
+                leg_x += lw + 8.0 * s;
+            }
+
+            let plot_y = hdr_y + win_h + 4.0 * s;
+            let plot_h = (sy + sh - 8.0 * s - plot_y).max(20.0 * s);
+            draw_sparkline_box(
+                pixmap,
+                right_x,
+                plot_y,
+                right_w,
+                plot_h,
+                Some(Color::rgba(255, 255, 255, 8).scale_alpha(opacity)),
+                None,
+                &sp.series,
+                s,
+                opacity,
+            );
+            drawn_max_y = drawn_max_y.max(plot_y + plot_h);
+        }
+        DirtyRect::from_bounds_clamped(sx, sy, sx + sw, drawn_max_y, dirty_pad, cw_u, ch_u)
     }
 
     fn truncate_text_to_width(&self, text: &str, px_size: f32, max_width: f32) -> String {

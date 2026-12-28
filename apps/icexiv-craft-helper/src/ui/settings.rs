@@ -4,7 +4,12 @@ use eframe::egui;
 use rl_models::{CompatibilityStatus, ModelCapabilities, ModelEntry};
 use updater::{UpdateChannel, current_platform_key};
 
-use crate::config::{MirrorPreference, OverlayAnchor, OverlayPresetMode, ThemeMode};
+use crate::config::{HudDockSide, HudMode, MirrorPreference, OverlayPresetMode, ThemeMode};
+use crate::overlay_builders::{
+    HUD_SYNTHESIS_GAP, HUD_VIEWPORT_MARGIN, HudPlacementInput, VirtualHudElementKind,
+    VirtualHudObstacle, collect_virtual_hud_elements, free_anchor_from_top_left,
+    resolve_hud_strip_placement,
+};
 use crate::state::{
     AppState, ChangelogModalTab, Message, PendingRetentionChange, SettingsTab, UpdaterUiState,
     format_character_button_label, friendly_model_display_name,
@@ -259,21 +264,6 @@ fn overlay_player_card(
             ui.spacing_mut().item_spacing = egui::vec2(14.0, 6.0);
             if toggle_switch(
                 ui,
-                "overlay_layer_craft_hud",
-                layers.craft_hud,
-                "实时决策卡片",
-                p,
-            )
-            .on_hover_text("关闭后可仅保留高亮键与关键识别读数，减少画面遮挡")
-            .clicked()
-            {
-                actions.push(Message::ToggleOverlayLayer {
-                    layer: "craft_hud",
-                    enabled: !layers.craft_hud,
-                });
-            }
-            if toggle_switch(
-                ui,
                 "overlay_layer_hotbar_highlight",
                 layers.hotbar_highlight,
                 "热键栏高亮",
@@ -306,123 +296,764 @@ fn overlay_player_card(
                 ui,
                 "overlay_hide_when_idle",
                 state.config.overlay_hide_when_idle,
-                "仅在制作中显示（待机自动隐藏）",
+                "仅在制作中显示",
                 p,
             )
-            .on_hover_text("开启后在跑图、打本、整理背包时自动隐藏浮层")
+            .on_hover_text("开启后在非制作状态自动隐藏浮层卡片")
             .clicked()
             {
                 actions.push(Message::SetOverlayHideWhenIdle(
                     !state.config.overlay_hide_when_idle,
                 ));
             }
-        });
-
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
-            ui.label(
-                egui::RichText::new("停靠位置")
-                    .size(12.0)
-                    .color(p.text_muted),
-            );
-            let anchor_idx = OverlayAnchor::ALL
-                .iter()
-                .position(|&a| a == state.config.overlay_anchor)
-                .unwrap_or(0);
-            if let Some(idx) = segmented_toggle_4(
-                ui,
-                "overlay_anchor_toggle",
-                OverlayAnchor::ALL.map(OverlayAnchor::label),
-                anchor_idx,
-                24.0,
-                p,
-            ) {
-                actions.push(Message::SetOverlayAnchor(OverlayAnchor::ALL[idx]));
-            }
-
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(format!(
-                    "不透明度 {:.0}%",
-                    state.config.overlay_opacity * 100.0
-                ))
-                .size(12.0)
-                .monospace()
-                .color(p.text_muted),
-            );
-            let mut opacity = state.config.overlay_opacity;
-            if flat_slider(
-                ui,
-                "settings_overlay_opacity_slider",
-                &mut opacity,
-                0.25..=1.0,
-                0.05,
-                116.0,
-                !state.overlay_enabled,
-                p,
-            )
-            .changed()
-            {
-                actions.push(Message::SetOverlayOpacity(opacity));
-            }
-        });
-
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(12.0, 6.0);
             if toggle_switch(
                 ui,
-                "overlay_compact_mode",
-                state.config.overlay_compact_mode,
-                "紧凑模式（精简高度）",
+                "overlay_show_sparkline",
+                state.config.overlay_show_sparkline,
+                "右侧迷你走势图",
                 p,
             )
-            .on_hover_text("仅保留推荐技能、按键与核心预估，减少画面占用")
+            .on_hover_text("在横条右侧展示胜率、进展与品质曲线")
             .clicked()
-            {
-                actions.push(Message::SetOverlayCompactMode(
-                    !state.config.overlay_compact_mode,
-                ));
-            }
-            if !state.config.overlay_compact_mode
-                && toggle_switch(
-                    ui,
-                    "overlay_show_sparkline",
-                    state.config.overlay_show_sparkline,
-                    "显示底部迷你走势图",
-                    p,
-                )
-                .clicked()
             {
                 actions.push(Message::SetOverlayShowSparkline(
                     !state.config.overlay_show_sparkline,
                 ));
             }
-
-            ui.label(
-                egui::RichText::new(format!(
-                    "边距 {:.0}×{:.0}px",
-                    state.config.overlay_margin_x, state.config.overlay_margin_y
-                ))
-                .size(11.5)
-                .monospace()
-                .color(p.text_muted),
-            );
-            if secondary_button(ui, "X-5", p).clicked() {
-                actions.push(Message::AdjustOverlayMargin { dx: -5.0, dy: 0.0 });
-            }
-            if secondary_button(ui, "X+5", p).clicked() {
-                actions.push(Message::AdjustOverlayMargin { dx: 5.0, dy: 0.0 });
-            }
-            if secondary_button(ui, "Y-5", p).clicked() {
-                actions.push(Message::AdjustOverlayMargin { dx: 0.0, dy: -5.0 });
-            }
-            if secondary_button(ui, "Y+5", p).clicked() {
-                actions.push(Message::AdjustOverlayMargin { dx: 0.0, dy: 5.0 });
-            }
         });
+
+        ui.add_space(10.0);
+        let sep = ui
+            .allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover())
+            .0;
+        ui.painter().hline(
+            sep.x_range(),
+            sep.center().y,
+            egui::Stroke::new(1.0_f32, p.border),
+        );
+        ui.add_space(10.0);
+
+        // Compute real (or representative fallback) HUD layout once for both the interactive canvas & readout.
+        let vp_u32 = state.effective_overlay_viewport_size();
+        let vp_size = (vp_u32.0 as f32, vp_u32.1 as f32);
+        let scale = state.live.buffer_to_game_scale.clamp(0.5, 4.0);
+        let (syn_rect, obstacles, is_real_dat) = collect_virtual_hud_elements(
+            state.dat_snapshot.as_ref(),
+            vp_u32,
+            &state.config.roi_calibration,
+            scale,
+            state.live.synthesis_window_rect,
+            false,
+            false,
+        );
+        let obstacle_rects: Vec<ffprofile::PixelRect> = obstacles.iter().map(|o| o.rect).collect();
+        let placement = resolve_hud_strip_placement(&HudPlacementInput {
+            mode: state.config.hud_mode,
+            dock_side: state.config.hud_dock_side,
+            free_anchor: state.config.hud_free_anchor,
+            viewport_size: vp_size,
+            scale,
+            synthesis_rect: Some(syn_rect),
+            obstacles: &obstacle_rects,
+            last_resolved_side: state.last_resolved_hud_dock_side.get(),
+            is_idle_pill: false,
+        });
+
+        let avail_w = ui.available_width();
+        let side_by_side = avail_w >= 720.0;
+        let aspect = (vp_size.0 / vp_size.1.max(1.0)).clamp(1.25, 2.5);
+        let canvas_w = if side_by_side {
+            (avail_w * 0.52).clamp(400.0, 464.0)
+        } else {
+            avail_w.min(460.0)
+        };
+        let canvas_h = (canvas_w / aspect).clamp(180.0, 286.0);
+
+        let render_controls = |ui: &mut egui::Ui, actions: &mut Vec<Message>| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 9.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+                    ui.label(
+                        egui::RichText::new("卡片位置")
+                            .size(12.5)
+                            .strong()
+                            .color(p.text),
+                    );
+                    let mode_idx = HudMode::ALL
+                        .iter()
+                        .position(|&m| m == state.config.hud_mode)
+                        .unwrap_or(0);
+                    if let Some(idx) = segmented_toggle_3(
+                        ui,
+                        "settings_hud_mode_toggle",
+                        HudMode::ALL.map(HudMode::label),
+                        mode_idx,
+                        25.0,
+                        p,
+                    ) {
+                        actions.push(Message::SetHudMode(HudMode::ALL[idx]));
+                    }
+                });
+
+                match state.config.hud_mode {
+                    HudMode::DockSynthesis => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+                            ui.label(
+                                egui::RichText::new("停靠方向")
+                                    .size(12.0)
+                                    .color(p.text_muted),
+                            );
+                            let side_idx = HudDockSide::ALL
+                                .iter()
+                                .position(|&s| s == state.config.hud_dock_side)
+                                .unwrap_or(0);
+                            if let Some(idx) = segmented_toggle_3(
+                                ui,
+                                "settings_hud_dock_side_toggle",
+                                HudDockSide::ALL.map(HudDockSide::label),
+                                side_idx,
+                                24.0,
+                                p,
+                            ) {
+                                actions.push(Message::SetHudDockSide(HudDockSide::ALL[idx]));
+                            }
+                        });
+                        let dock_note = if state.config.hud_dock_side == HudDockSide::Auto {
+                            format!(
+                                "自动避让结果：贴合制作窗{}（跟随制作窗移动）",
+                                placement.resolved_side.label()
+                            )
+                        } else {
+                            format!(
+                                "已固定在制作窗{}，宽度自动对齐制作窗",
+                                placement.resolved_side.label()
+                            )
+                        };
+                        ui.label(
+                            egui::RichText::new(dock_note)
+                                .size(11.5)
+                                .color(p.text_muted),
+                        );
+                    }
+                    HudMode::FreePosition => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+                            ui.label(
+                                egui::RichText::new("相对坐标")
+                                    .size(12.0)
+                                    .color(p.text_muted),
+                            );
+                            let ax = state.config.hud_free_anchor[0].clamp(0.0, 1.0) * 100.0;
+                            let ay = state.config.hud_free_anchor[1].clamp(0.0, 1.0) * 100.0;
+                            pill_badge(
+                                ui,
+                                &format!("X {ax:.0}% · Y {ay:.0}%"),
+                                p.accent_text,
+                                p.accent_soft,
+                            );
+                            if secondary_button(ui, "重置位置", p).clicked() {
+                                actions.push(Message::ResetHudFreeAnchor);
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(
+                                "直接在画布上拖动预览条即可调整，靠近边缘或制作窗自动吸附",
+                            )
+                            .size(11.5)
+                            .color(p.text_muted),
+                        );
+                    }
+                    HudMode::Hidden => {
+                        ui.label(
+                            egui::RichText::new("已隐藏决策卡片，仅保留热键栏高亮与关键识别读数")
+                                .size(11.5)
+                                .color(p.text_muted),
+                        );
+                    }
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                    ui.label(
+                        egui::RichText::new("不透明度")
+                            .size(12.0)
+                            .color(p.text_muted),
+                    );
+                    let mut opacity = state.config.overlay_opacity;
+                    if flat_slider(
+                        ui,
+                        "settings_overlay_opacity_slider",
+                        &mut opacity,
+                        0.25..=1.0,
+                        0.05,
+                        132.0,
+                        !state.overlay_enabled,
+                        p,
+                    )
+                    .changed()
+                    {
+                        actions.push(Message::SetOverlayOpacity(opacity));
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{:.0}%",
+                            state.config.overlay_opacity * 100.0
+                        ))
+                        .size(11.5)
+                        .monospace()
+                        .color(p.text_secondary),
+                    );
+                });
+
+                // Minimalist canvas element legend
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 4.0);
+                    let legend_items = [
+                        (egui::Color32::from_rgb(0x4A, 0xDA, 0x80), "制作窗"),
+                        (egui::Color32::from_rgb(0x64, 0x74, 0x8B), "热键栏 / HUD"),
+                        (egui::Color32::from_rgb(0xF4, 0xBA, 0x44), "浮层决策条"),
+                    ];
+                    for (dot_col, label) in legend_items {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (r, _) =
+                                ui.allocate_exact_size(egui::vec2(7.0, 14.0), egui::Sense::hover());
+                            ui.painter().circle_filled(r.center(), 3.0, dot_col);
+                            ui.label(egui::RichText::new(label).size(11.0).color(p.text_muted));
+                        });
+                    }
+                });
+            });
+        };
+
+        if side_by_side {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                render_virtual_hud_canvas(
+                    ui,
+                    egui::vec2(canvas_w, canvas_h),
+                    state.config.hud_mode,
+                    state.config.overlay_show_sparkline,
+                    vp_u32,
+                    scale,
+                    syn_rect,
+                    &obstacles,
+                    is_real_dat,
+                    placement.rect,
+                    p,
+                    actions,
+                );
+                ui.vertical(|ui| {
+                    ui.set_width((avail_w - canvas_w - 18.0).max(240.0));
+                    render_controls(ui, actions);
+                });
+            });
+        } else {
+            render_virtual_hud_canvas(
+                ui,
+                egui::vec2(canvas_w, canvas_h),
+                state.config.hud_mode,
+                state.config.overlay_show_sparkline,
+                vp_u32,
+                scale,
+                syn_rect,
+                &obstacles,
+                is_real_dat,
+                placement.rect,
+                p,
+                actions,
+            );
+            ui.add_space(10.0);
+            render_controls(ui, actions);
+        }
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_virtual_hud_canvas(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    hud_mode: HudMode,
+    show_sparkline: bool,
+    vp_u32: (u32, u32),
+    scale: f32,
+    syn_rect: ffprofile::PixelRect,
+    obstacles: &[VirtualHudObstacle],
+    is_real_dat: bool,
+    strip_rect: ffprofile::PixelRect,
+    p: Palette,
+    actions: &mut Vec<Message>,
+) {
+    let sense = if hud_mode == HudMode::FreePosition {
+        egui::Sense::click_and_drag()
+    } else {
+        egui::Sense::hover()
+    };
+    let (canvas_rect, resp) = ui.allocate_exact_size(size, sense);
+    let vp_w = vp_u32.0.max(320) as f32;
+    let vp_h = vp_u32.1.max(200) as f32;
+    let sx = canvas_rect.width() / vp_w;
+    let sy = canvas_rect.height() / vp_h;
+
+    let to_canvas = |r: ffprofile::PixelRect| -> egui::Rect {
+        egui::Rect::from_min_size(
+            egui::pos2(canvas_rect.min.x + r.x * sx, canvas_rect.min.y + r.y * sy),
+            egui::vec2((r.width * sx).max(6.0), (r.height * sy).max(4.0)),
+        )
+    };
+
+    let syn_c = to_canvas(syn_rect);
+    let mut strip_c = to_canvas(strip_rect);
+    let mut snap_x_line: Option<f32> = None;
+    let mut snap_y_line: Option<f32> = None;
+
+    // Interactive smooth drag + soft magnetic snapping in FreePosition mode
+    if hud_mode == HudMode::FreePosition {
+        let grab_id = ui.make_persistent_id("virtual_hud_canvas_grab_offset");
+        if resp.hovered()
+            && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
+        {
+            if strip_c.expand(6.0).contains(pos) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            } else {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+        }
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+
+        if resp.drag_started()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let offset = if strip_c.expand(8.0).contains(pos) {
+                pos - strip_c.min
+            } else {
+                strip_c.size() * 0.5
+            };
+            ui.ctx().data_mut(|d| d.insert_temp(grab_id, offset));
+        }
+
+        if (resp.dragged() || resp.clicked())
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let offset = if resp.clicked() && !resp.dragged() {
+                strip_c.size() * 0.5
+            } else {
+                ui.ctx()
+                    .data(|d| d.get_temp::<egui::Vec2>(grab_id))
+                    .unwrap_or(strip_c.size() * 0.5)
+            };
+            let raw_cx = pos.x - offset.x;
+            let raw_cy = pos.y - offset.y;
+            let mut gx = (raw_cx - canvas_rect.min.x) / sx;
+            let mut gy = (raw_cy - canvas_rect.min.y) / sy;
+
+            let margin = HUD_VIEWPORT_MARGIN * scale;
+            let gap = HUD_SYNTHESIS_GAP * scale;
+            let cw = strip_rect.width;
+            let ch = strip_rect.height;
+
+            // Soft magnetic snap targets in game-pixel coordinates (~8px in canvas space)
+            let snap_tol_x = 8.0 / sx.max(1e-3);
+            let snap_tol_y = 8.0 / sy.max(1e-3);
+
+            let x_targets: [(f32, f32); 6] = [
+                (margin, margin),
+                (vp_w - margin - cw, vp_w - margin),
+                ((vp_w - cw) * 0.5, vp_w * 0.5),
+                (syn_rect.x, syn_rect.x),
+                (
+                    syn_rect.x + (syn_rect.width - cw) * 0.5,
+                    syn_rect.x + syn_rect.width * 0.5,
+                ),
+                (
+                    syn_rect.x + syn_rect.width - cw,
+                    syn_rect.x + syn_rect.width,
+                ),
+            ];
+            let mut best_dx = snap_tol_x;
+            for (cand_x, guide_gx) in x_targets {
+                let d = (gx - cand_x).abs();
+                if d < best_dx {
+                    best_dx = d;
+                    gx = cand_x;
+                    snap_x_line = Some(canvas_rect.min.x + guide_gx * sx);
+                }
+            }
+
+            let y_targets: [(f32, f32); 5] = [
+                (margin, margin),
+                (vp_h - margin - ch, vp_h - margin),
+                ((vp_h - ch) * 0.5, vp_h * 0.5),
+                (syn_rect.y - gap - ch, syn_rect.y - gap),
+                (
+                    syn_rect.y + syn_rect.height + gap,
+                    syn_rect.y + syn_rect.height + gap,
+                ),
+            ];
+            let mut best_dy = snap_tol_y;
+            for (cand_y, guide_gy) in y_targets {
+                let d = (gy - cand_y).abs();
+                if d < best_dy {
+                    best_dy = d;
+                    gy = cand_y;
+                    snap_y_line = Some(canvas_rect.min.y + guide_gy * sy);
+                }
+            }
+
+            gx = gx.clamp(margin, (vp_w - margin - cw).max(margin));
+            gy = gy.clamp(margin, (vp_h - margin - ch).max(margin));
+
+            let anchor = free_anchor_from_top_left(gx, gy, cw, ch, (vp_w, vp_h), scale);
+            strip_c = to_canvas(ffprofile::PixelRect::new(gx, gy, cw, ch));
+            actions.push(Message::SetHudFreeAnchor(anchor));
+        }
+    }
+
+    if !ui.is_rect_visible(canvas_rect) {
+        return;
+    }
+
+    let painter = ui.painter_at(canvas_rect);
+    let muted_mode = hud_mode == HudMode::Hidden;
+
+    // 1. Sleek architectural dark viewport backdrop (gives authentic contrast in both Light & Dark themes)
+    let vp_bg = if p.dark {
+        egui::Color32::from_rgb(0x0B, 0x0F, 0x17)
+    } else {
+        egui::Color32::from_rgb(0x13, 0x1A, 0x26)
+    };
+    let vp_border = if p.dark {
+        p.border_strong
+    } else {
+        egui::Color32::from_rgb(0x2B, 0x36, 0x4A)
+    };
+    painter.rect(
+        canvas_rect,
+        egui::CornerRadius::same(7),
+        vp_bg,
+        egui::Stroke::new(1.0_f32, vp_border),
+        egui::StrokeKind::Inside,
+    );
+
+    // Subtle 4×3 architectural guide grid
+    let grid_col = egui::Color32::from_rgba_unmultiplied(148, 166, 198, 16);
+    for i in 1..4 {
+        let gx = canvas_rect.min.x + canvas_rect.width() * (i as f32 / 4.0);
+        painter.line_segment(
+            [
+                egui::pos2(gx, canvas_rect.min.y + 4.0),
+                egui::pos2(gx, canvas_rect.max.y - 4.0),
+            ],
+            egui::Stroke::new(1.0_f32, grid_col),
+        );
+    }
+    for j in 1..3 {
+        let gy = canvas_rect.min.y + canvas_rect.height() * (j as f32 / 3.0);
+        painter.line_segment(
+            [
+                egui::pos2(canvas_rect.min.x + 4.0, gy),
+                egui::pos2(canvas_rect.max.x - 4.0, gy),
+            ],
+            egui::Stroke::new(1.0_f32, grid_col),
+        );
+    }
+
+    // 2. Player real ADDON.DAT (or representative default) UI obstacle outlines
+    let alpha_scale = if muted_mode { 0.45 } else { 1.0 };
+    for obs in obstacles {
+        let r = to_canvas(obs.rect).intersect(canvas_rect.shrink(2.0));
+        if r.width() < 4.0 || r.height() < 3.0 {
+            continue;
+        }
+        let (fill, stroke, text_col) = match obs.kind {
+            VirtualHudElementKind::Hotbar => (
+                egui::Color32::from_rgba_unmultiplied(100, 120, 152, (28.0 * alpha_scale) as u8),
+                egui::Color32::from_rgba_unmultiplied(140, 162, 196, (95.0 * alpha_scale) as u8),
+                egui::Color32::from_rgba_unmultiplied(172, 188, 212, (195.0 * alpha_scale) as u8),
+            ),
+            VirtualHudElementKind::ParameterWidget => (
+                egui::Color32::from_rgba_unmultiplied(156, 126, 232, (24.0 * alpha_scale) as u8),
+                egui::Color32::from_rgba_unmultiplied(174, 146, 242, (92.0 * alpha_scale) as u8),
+                egui::Color32::from_rgba_unmultiplied(198, 176, 248, (195.0 * alpha_scale) as u8),
+            ),
+            VirtualHudElementKind::ExpBar => (
+                egui::Color32::from_rgba_unmultiplied(96, 148, 224, (18.0 * alpha_scale) as u8),
+                egui::Color32::from_rgba_unmultiplied(116, 166, 236, (72.0 * alpha_scale) as u8),
+                egui::Color32::from_rgba_unmultiplied(148, 184, 236, (165.0 * alpha_scale) as u8),
+            ),
+            VirtualHudElementKind::DutyAction => (
+                egui::Color32::from_rgba_unmultiplied(234, 184, 72, (22.0 * alpha_scale) as u8),
+                egui::Color32::from_rgba_unmultiplied(234, 184, 72, (96.0 * alpha_scale) as u8),
+                egui::Color32::from_rgba_unmultiplied(244, 204, 108, (195.0 * alpha_scale) as u8),
+            ),
+            VirtualHudElementKind::Character => (
+                egui::Color32::from_rgba_unmultiplied(148, 166, 198, (20.0 * alpha_scale) as u8),
+                egui::Color32::from_rgba_unmultiplied(148, 166, 198, (80.0 * alpha_scale) as u8),
+                egui::Color32::from_rgba_unmultiplied(178, 192, 212, (185.0 * alpha_scale) as u8),
+            ),
+        };
+        painter.rect(
+            r,
+            egui::CornerRadius::same(2),
+            fill,
+            egui::Stroke::new(1.0_f32, stroke),
+            egui::StrokeKind::Inside,
+        );
+        // Subtle hotbar slot ticks for visual clarity
+        if obs.kind == VirtualHudElementKind::Hotbar && r.width() >= 72.0 && r.height() <= 24.0 {
+            let tick_col =
+                egui::Color32::from_rgba_unmultiplied(148, 168, 198, (36.0 * alpha_scale) as u8);
+            for slot in 1..12 {
+                let tx = r.min.x + r.width() * (slot as f32 / 12.0);
+                painter.line_segment(
+                    [egui::pos2(tx, r.min.y + 1.5), egui::pos2(tx, r.max.y - 1.5)],
+                    egui::Stroke::new(0.75_f32, tick_col),
+                );
+            }
+        }
+        if r.width() >= 28.0 && r.height() >= 9.0 {
+            painter.text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                &obs.label,
+                egui::FontId::proportional(8.8),
+                text_col,
+            );
+        }
+    }
+
+    // 3. Synthesis window architectural outline (`制作窗`)
+    let syn_draw = syn_c.intersect(canvas_rect.shrink(2.0));
+    let syn_fill = egui::Color32::from_rgba_unmultiplied(74, 218, 128, (22.0 * alpha_scale) as u8);
+    let syn_stroke =
+        egui::Color32::from_rgba_unmultiplied(74, 218, 128, (148.0 * alpha_scale) as u8);
+    painter.rect(
+        syn_draw,
+        egui::CornerRadius::same(4),
+        syn_fill,
+        egui::Stroke::new(1.15_f32, syn_stroke),
+        egui::StrokeKind::Inside,
+    );
+    // Faint miniature header + progress/quality bar hints inside Synthesis outline
+    if syn_draw.height() >= 48.0 {
+        let bar_l = syn_draw.min.x + 10.0;
+        let bar_r = syn_draw.max.x - 10.0;
+        if bar_r > bar_l + 16.0 {
+            let y1 = syn_draw.center().y + 12.0;
+            let y2 = syn_draw.center().y + 20.0;
+            painter.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(bar_l, y1), egui::pos2(bar_r, y1 + 3.0)),
+                egui::CornerRadius::same(1),
+                egui::Color32::from_rgba_unmultiplied(74, 218, 128, (56.0 * alpha_scale) as u8),
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(bar_l, y2),
+                    egui::pos2(bar_l + (bar_r - bar_l) * 0.72, y2 + 3.0),
+                ),
+                egui::CornerRadius::same(1),
+                egui::Color32::from_rgba_unmultiplied(192, 138, 252, (64.0 * alpha_scale) as u8),
+            );
+        }
+    }
+    painter.text(
+        egui::pos2(syn_draw.center().x, syn_draw.center().y - 6.0),
+        egui::Align2::CENTER_CENTER,
+        "制作窗",
+        egui::FontId::proportional(11.0),
+        egui::Color32::from_rgba_unmultiplied(154, 238, 186, (232.0 * alpha_scale) as u8),
+    );
+
+    // 4. Magnetic alignment guide lines while dragging in FreePosition mode
+    let guide_col = egui::Color32::from_rgba_unmultiplied(96, 165, 250, 175);
+    if let Some(gx) = snap_x_line {
+        painter.line_segment(
+            [
+                egui::pos2(gx, canvas_rect.min.y + 3.0),
+                egui::pos2(gx, canvas_rect.max.y - 3.0),
+            ],
+            egui::Stroke::new(1.0_f32, guide_col),
+        );
+    }
+    if let Some(gy) = snap_y_line {
+        painter.line_segment(
+            [
+                egui::pos2(canvas_rect.min.x + 3.0, gy),
+                egui::pos2(canvas_rect.max.x - 3.0, gy),
+            ],
+            egui::Stroke::new(1.0_f32, guide_col),
+        );
+    }
+
+    // 5. HUD Strip Preview Block (or muted Hidden caption)
+    if hud_mode == HudMode::Hidden {
+        let cap_text = "仅显示热键栏高亮与关键读数";
+        let galley = painter.layout_no_wrap(
+            cap_text.to_string(),
+            egui::FontId::proportional(11.5),
+            egui::Color32::from_rgb(0xC8, 0xD2, 0xE2),
+        );
+        let pill_w = galley.size().x + 22.0;
+        let pill_h = galley.size().y + 12.0;
+        let pill_rect = egui::Rect::from_center_size(
+            egui::pos2(canvas_rect.center().x, canvas_rect.center().y),
+            egui::vec2(pill_w, pill_h),
+        );
+        painter.rect(
+            pill_rect,
+            egui::CornerRadius::same(6),
+            egui::Color32::from_rgba_unmultiplied(13, 18, 28, 224),
+            egui::Stroke::new(
+                1.0_f32,
+                egui::Color32::from_rgba_unmultiplied(148, 166, 198, 110),
+            ),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            egui::pos2(
+                pill_rect.center().x - galley.size().x * 0.5,
+                pill_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            egui::Color32::from_rgb(0xC8, 0xD2, 0xE2),
+        );
+    } else {
+        // Subtle docking tether lines in DockSynthesis mode
+        if hud_mode == HudMode::DockSynthesis {
+            let tether_col = egui::Color32::from_rgba_unmultiplied(244, 186, 68, 92);
+            let is_above = strip_c.center().y < syn_draw.center().y;
+            let (y_a, y_b) = if is_above {
+                (strip_c.max.y, syn_draw.min.y)
+            } else {
+                (syn_draw.max.y, strip_c.min.y)
+            };
+            if (y_b - y_a).abs() >= 1.0 && (y_b - y_a).abs() <= 24.0 {
+                for edge_x in [strip_c.min.x + 6.0, strip_c.max.x - 6.0] {
+                    painter.line_segment(
+                        [egui::pos2(edge_x, y_a), egui::pos2(edge_x, y_b)],
+                        egui::Stroke::new(1.0_f32, tether_col),
+                    );
+                }
+            }
+        }
+
+        // Miniature high-craft HUD strip preview block
+        let gold = egui::Color32::from_rgb(0xF4, 0xBA, 0x44);
+        let emerald = egui::Color32::from_rgb(0x4A, 0xDA, 0x80);
+        let violet = egui::Color32::from_rgb(0xC0, 0x8A, 0xFC);
+        let active_border = if hud_mode == HudMode::FreePosition
+            && (resp.dragged()
+                || resp
+                    .hover_pos()
+                    .is_some_and(|pos| strip_c.expand(6.0).contains(pos)))
+        {
+            egui::Color32::from_rgb(0x60, 0xA5, 0xFA)
+        } else {
+            gold
+        };
+        painter.rect(
+            strip_c,
+            egui::CornerRadius::same(4),
+            egui::Color32::from_rgba_unmultiplied(11, 15, 24, 244),
+            egui::Stroke::new(1.4_f32, active_border),
+            egui::StrokeKind::Inside,
+        );
+        // Left accent stripe
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(strip_c.min.x + 2.0, strip_c.min.y + 3.5),
+                egui::pos2(strip_c.min.x + 4.2, strip_c.max.y - 3.5),
+            ),
+            egui::CornerRadius::same(1),
+            gold,
+        );
+
+        let split_x = strip_c.min.x + strip_c.width() * 0.52;
+        if show_sparkline && strip_c.width() >= 96.0 {
+            painter.line_segment(
+                [
+                    egui::pos2(split_x, strip_c.min.y + 4.0),
+                    egui::pos2(split_x, strip_c.max.y - 4.0),
+                ],
+                egui::Stroke::new(
+                    0.8_f32,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                ),
+            );
+        }
+
+        // Left half miniature label (`坚信 [3]`)
+        let left_cx = if show_sparkline {
+            (strip_c.min.x + 6.0 + split_x) * 0.5
+        } else {
+            strip_c.center().x
+        };
+        painter.text(
+            egui::pos2(left_cx, strip_c.center().y),
+            egui::Align2::CENTER_CENTER,
+            "坚信 [3]",
+            egui::FontId::proportional((strip_c.height() * 0.44).clamp(8.5, 11.0)),
+            egui::Color32::from_rgb(0xF8, 0xFA, 0xFC),
+        );
+
+        // Right half miniature sparkline curves
+        if show_sparkline && strip_c.width() >= 96.0 {
+            let rx0 = split_x + 5.0;
+            let rx1 = strip_c.max.x - 5.0;
+            let ry0 = strip_c.min.y + 5.0;
+            let ry1 = strip_c.max.y - 4.5;
+            if rx1 > rx0 + 16.0 && ry1 > ry0 + 6.0 {
+                let rw = rx1 - rx0;
+                let rh = ry1 - ry0;
+                let pts = |vals: &[f32]| -> Vec<egui::Pos2> {
+                    let denom = (vals.len() - 1).max(1) as f32;
+                    vals.iter()
+                        .enumerate()
+                        .map(|(i, &v)| {
+                            egui::pos2(rx0 + (i as f32 / denom) * rw, ry1 - v.clamp(0.0, 1.0) * rh)
+                        })
+                        .collect()
+                };
+                painter.add(egui::Shape::line(
+                    pts(&[0.72, 0.78, 0.84, 0.81, 0.90, 0.95]),
+                    egui::Stroke::new(1.4_f32, gold),
+                ));
+                painter.add(egui::Shape::line(
+                    pts(&[0.10, 0.25, 0.42, 0.56, 0.72, 0.88]),
+                    egui::Stroke::new(1.1_f32, emerald),
+                ));
+                painter.add(egui::Shape::line(
+                    pts(&[0.05, 0.14, 0.30, 0.55, 0.78, 0.92]),
+                    egui::Stroke::new(1.1_f32, violet),
+                ));
+            }
+        }
+    }
+
+    // 6. Top-left crisp viewport metadata badge (`1600×900 · 实时布局` / `1920×1080 · 示例布局`)
+    let meta_text = format!(
+        "{}×{} · {}",
+        vp_u32.0,
+        vp_u32.1,
+        if is_real_dat {
+            "游戏布局"
+        } else {
+            "示例布局"
+        }
+    );
+    painter.text(
+        egui::pos2(canvas_rect.min.x + 8.0, canvas_rect.min.y + 7.0),
+        egui::Align2::LEFT_TOP,
+        meta_text,
+        egui::FontId::proportional(9.5),
+        egui::Color32::from_rgba_unmultiplied(166, 180, 204, 185),
+    );
 }
 
 // ── Tab 2: 游戏与目录 ──────────────────────────────────────────────────────────────────

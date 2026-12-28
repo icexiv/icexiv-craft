@@ -55,6 +55,67 @@ impl ThemeMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum HudMode {
+    #[default]
+    DockSynthesis,
+    FreePosition,
+    Hidden,
+}
+
+impl HudMode {
+    pub const ALL: [Self; 3] = [Self::DockSynthesis, Self::FreePosition, Self::Hidden];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DockSynthesis => "贴合制作窗",
+            Self::FreePosition => "自由位置",
+            Self::Hidden => "隐藏卡片",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HudDockSide {
+    #[default]
+    Auto,
+    Top,
+    Bottom,
+}
+
+impl HudDockSide {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Top, Self::Bottom];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动避让",
+            Self::Top => "固定上方",
+            Self::Bottom => "固定下方",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedDockSide {
+    Top,
+    Bottom,
+}
+
+impl ResolvedDockSide {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Top => "上方",
+            Self::Bottom => "下方",
+        }
+    }
+}
+
+pub fn default_hud_free_anchor() -> [f32; 2] {
+    [0.50, 0.14]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OverlayAnchor {
     #[default]
     TopLeft,
@@ -64,6 +125,7 @@ pub enum OverlayAnchor {
 }
 
 impl OverlayAnchor {
+    #[allow(dead_code)]
     pub const ALL: [Self; 4] = [
         Self::TopLeft,
         Self::TopRight,
@@ -71,6 +133,7 @@ impl OverlayAnchor {
         Self::BottomRight,
     ];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::TopLeft => "左上",
@@ -293,6 +356,12 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub overlay_show_sparkline: bool,
     #[serde(default)]
+    pub hud_mode: HudMode,
+    #[serde(default)]
+    pub hud_dock_side: HudDockSide,
+    #[serde(default = "default_hud_free_anchor")]
+    pub hud_free_anchor: [f32; 2],
+    #[serde(default)]
     pub capture_backend_preference: CaptureBackendPreference,
     pub roi_calibration: GeometryCalibration,
     pub speed_auto: bool,
@@ -360,6 +429,9 @@ impl Default for AppConfig {
             overlay_hide_when_idle: true,
             overlay_compact_mode: false,
             overlay_show_sparkline: true,
+            hud_mode: HudMode::DockSynthesis,
+            hud_dock_side: HudDockSide::Auto,
+            hud_free_anchor: default_hud_free_anchor(),
             capture_backend_preference: CaptureBackendPreference::Auto,
             roi_calibration: GeometryCalibration::default(),
             speed_auto: true,

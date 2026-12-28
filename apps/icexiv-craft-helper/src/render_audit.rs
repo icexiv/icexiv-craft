@@ -638,6 +638,9 @@ pub fn run_render_audit(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     written.push(fix821_clean_path);
     written.push(fix821_debug_path);
 
+    let fix825_written = render_fix825_qa_suite(out_dir)?;
+    written.extend(fix825_written);
+
     Ok(written)
 }
 
@@ -1701,4 +1704,175 @@ pub fn render_fix821_overlay_comparison_pair(
     render_with_preset(crate::config::OverlayPresetMode::Clean, clean_path)?;
     render_with_preset(crate::config::OverlayPresetMode::Debug, debug_path)?;
     Ok(())
+}
+
+/// Strictly headless QA suite for Item 825 (compact horizontal HUD strip + auto-docking obstacle
+/// avoidance + interactive Settings Virtual HUD Canvas):
+/// 1) `fix825-hud-strip-docked-clean.png`
+/// 2) `fix825-hud-strip-docked-bottom.png`
+/// 3) `fix825-settings-virtual-canvas-light.png`
+pub fn render_fix825_qa_suite(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let mut written = Vec::new();
+
+    let renderer = match overlay_cjk_font_bytes() {
+        Some(bytes) => overlay::OverlayRenderer::with_font_bytes(bytes),
+        None => overlay::OverlayRenderer::new_with_system_fonts(),
+    };
+    let (w, h) = (1600u32, 900u32);
+    let viewport = overlay::OverlayViewport::for_offline_preview(w, h, w, h);
+
+    let render_clean_overlay = |state: &AppState, out_path: &Path| -> Result<(), String> {
+        let scene = state.build_live_overlay_scene();
+        let mask =
+            crate::config::OverlayLayerFlags::from_preset(crate::config::OverlayPresetMode::Clean)
+                .to_mask();
+        let rendered = renderer.render_to_size(&scene, mask, &viewport, (w, h));
+
+        let mut canvas = RgbaImage::from_pixel(w, h, image::Rgba([18, 22, 30, 255]));
+        if let Some(ref snap) = state.dat_snapshot {
+            let proj = ffprofile::AddonGeometryProjector::new(
+                &snap.addon,
+                &snap.cfg,
+                (w, h),
+                state.config.roi_calibration,
+            );
+            for name in [
+                "_ParameterWidget",
+                "_ActionBar",
+                "_ActionBar01",
+                "_ActionBar02",
+                "_Exp",
+            ] {
+                if let Some(r) = proj.project_addon(name) {
+                    draw_subtle_panel(&mut canvas, r);
+                }
+            }
+            if let Some(syn_r) = state
+                .live
+                .synthesis_window_rect
+                .or_else(|| proj.project_addon("Synthesis"))
+            {
+                draw_subtle_panel(&mut canvas, syn_r);
+            }
+        } else if let Some(syn_r) = state.live.synthesis_window_rect {
+            draw_subtle_panel(&mut canvas, syn_r);
+        }
+
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let sr = rendered.rgba_premul[idx] as f32;
+                let sg = rendered.rgba_premul[idx + 1] as f32;
+                let sb = rendered.rgba_premul[idx + 2] as f32;
+                let sa = rendered.rgba_premul[idx + 3] as f32 / 255.0;
+                let bg = canvas.get_pixel(x, y).0;
+                let inv = 1.0 - sa;
+                canvas.put_pixel(
+                    x,
+                    y,
+                    image::Rgba([
+                        (sr + bg[0] as f32 * inv).clamp(0.0, 255.0) as u8,
+                        (sg + bg[1] as f32 * inv).clamp(0.0, 255.0) as u8,
+                        (sb + bg[2] as f32 * inv).clamp(0.0, 255.0) as u8,
+                        255,
+                    ]),
+                );
+            }
+        }
+        canvas.save(out_path).map_err(|e| e.to_string())
+    };
+
+    let build_hud_state = |syn_rect: ffprofile::PixelRect, include_duty: bool| -> AppState {
+        let mut s = build_fix821_overlay_comparison_state();
+        s.config.overlay_preset = crate::config::OverlayPresetMode::Clean;
+        s.config.overlay_layers =
+            crate::config::OverlayLayerFlags::from_preset(crate::config::OverlayPresetMode::Clean);
+        s.config.hud_mode = crate::config::HudMode::DockSynthesis;
+        s.config.hud_dock_side = crate::config::HudDockSide::Auto;
+        s.config.overlay_show_sparkline = true;
+        s.live.character_panel_open = false;
+        if !include_duty {
+            s.live.cosmic_steady_hand_charges = 0;
+            s.live.cosmic_steady_hand_max_charges = 0;
+        }
+        s.live.expected_remaining_steps = Some(18.0);
+        s.live.synthesis_window_rect = Some(syn_rect);
+        s.live.step = 8;
+        s.live.progress = vision::ValuePair::new(3620, 5622);
+        s.live.quality = vision::ValuePair::new(6840, 14204);
+        s.live.durability = vision::ValuePair::new(25, 35);
+        s.live.cp = vision::ValuePair::new(492, 664);
+        if let Some(ref mut obs) = s.live.last_observation {
+            obs.step = Some(8);
+            obs.progress = Some(s.live.progress);
+            obs.quality = Some(s.live.quality);
+            obs.durability = Some(s.live.durability);
+            obs.cp = Some(s.live.cp);
+        }
+        if let Some(top1) = s.live.recommendations.first_mut() {
+            top1.name_cn = "坚信".to_string();
+            top1.keybind = Some("3".to_string());
+            top1.reason_tag = "推进留耐".to_string();
+            top1.win_prob = 0.94;
+            top1.completion_prob = 1.0;
+        }
+        s.live_points = [
+            (1, 0.0, 0.0, 74.0),
+            (2, 22.0, 4.0, 78.0),
+            (3, 38.0, 12.0, 82.0),
+            (4, 50.0, 22.0, 80.0),
+            (5, 58.0, 31.0, 86.0),
+            (6, 62.0, 39.0, 90.0),
+            (7, 64.0, 45.0, 92.0),
+            (8, 64.0, 48.0, 94.0),
+        ]
+        .into_iter()
+        .map(|(step, prog, qual, win)| crate::chart::ChartPoint {
+            step,
+            progress_pct: prog,
+            quality_pct: qual,
+            winrate_pct: win,
+            durability_pct: 70.0,
+            cp_pct: 74.0,
+            action_cn: "坚信".to_string(),
+            condition: craft_sim::CraftCondition::Normal,
+        })
+        .collect();
+        s
+    };
+
+    // 1) Clean overlay: horizontal HUD strip docked neatly ABOVE the Synthesis window
+    let syn_top = ffprofile::PixelRect::new(594.0, 172.0, 476.0, 379.0);
+    let top_state = build_hud_state(syn_top, true);
+    let docked_clean_path = out_dir.join("fix825-hud-strip-docked-clean.png");
+    render_clean_overlay(&top_state, &docked_clean_path)?;
+    written.push(docked_clean_path);
+
+    // 2) Clean overlay: Top blocked by screen edge -> Auto-avoidance cleanly docks BELOW Synthesis
+    let syn_near_top = ffprofile::PixelRect::new(594.0, 26.0, 476.0, 379.0);
+    let bottom_state = build_hud_state(syn_near_top, false);
+    let docked_bottom_path = out_dir.join("fix825-hud-strip-docked-bottom.png");
+    render_clean_overlay(&bottom_state, &docked_bottom_path)?;
+    written.push(docked_bottom_path);
+
+    // 3) Light theme Settings -> 常规与浮层 page showing mode selector + interactive Virtual HUD Canvas
+    let mut settings_state = AppState::audit_settings_state(false);
+    settings_state.settings_tab = SettingsTab::General;
+    settings_state.overlay_enabled = true;
+    settings_state.config.overlay_enabled = true;
+    settings_state.config.hud_mode = crate::config::HudMode::DockSynthesis;
+    settings_state.config.hud_dock_side = crate::config::HudDockSide::Auto;
+    settings_state.config.overlay_show_sparkline = true;
+    settings_state.dat_snapshot = top_state.dat_snapshot.clone();
+    settings_state.live.frame_size = Some((1600, 900));
+    settings_state.live.synthesis_window_rect = Some(syn_top);
+    let (settings_img, _) = render_state_to_image(&mut settings_state, 1180, 860);
+    let settings_canvas_path = out_dir.join("fix825-settings-virtual-canvas-light.png");
+    settings_img
+        .save(&settings_canvas_path)
+        .map_err(|e| e.to_string())?;
+    written.push(settings_canvas_path);
+
+    Ok(written)
 }

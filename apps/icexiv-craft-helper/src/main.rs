@@ -2047,9 +2047,11 @@ mod tests {
         let ovl_scene = crate::overlay_builders::build_expert_copilot_scene(&hud);
         assert!(ovl_scene.items.iter().any(|item| matches!(
             &item.primitive,
-            overlay::OverlayPrimitive::HudCard { rows, .. }
-                if rows.iter().any(|r| r.value.contains("制作完成"))
-                    && rows.iter().all(|r| !r.value.contains("待机中"))
+            overlay::OverlayPrimitive::HudStrip {
+                action_name,
+                metrics_line,
+                ..
+            } if action_name.contains("制作完成") && !metrics_line.contains("待机中")
         )));
 
         // Main UI headless render check in both Light and Dark themes
@@ -2362,8 +2364,8 @@ mod tests {
         let ovl_scene = crate::overlay_builders::build_expert_copilot_scene(&hud);
         assert!(ovl_scene.items.iter().any(|item| matches!(
             &item.primitive,
-            overlay::OverlayPrimitive::HudCard { rows, .. }
-                if rows.iter().any(|r| r.value.contains("制作失败"))
+            overlay::OverlayPrimitive::HudStrip { action_name, .. }
+                if action_name.contains("制作失败")
         )));
 
         let (_, out) = render_audit::render_state_to_image(&mut state, 1180, 820);
@@ -4080,11 +4082,12 @@ mod tests {
         let scene = crate::overlay_builders::build_expert_copilot_scene(&hud);
         let filtered = scene.filter_by_mask(mask);
         assert!(
-            filtered
-                .items
-                .iter()
-                .all(|i| !matches!(i.primitive, overlay::OverlayPrimitive::HudCard { .. })),
-            "HudCard must not be rendered when craft_hud is disabled"
+            filtered.items.iter().all(|i| !matches!(
+                i.primitive,
+                overlay::OverlayPrimitive::HudCard { .. }
+                    | overlay::OverlayPrimitive::HudStrip { .. }
+            )),
+            "HUD card/strip must not be rendered when craft_hud is disabled"
         );
         assert!(
             filtered.count_in_layer(crate::overlay_builders::LAYER_HOTBAR_HIGHLIGHT) > 0,
@@ -4118,30 +4121,40 @@ mod tests {
         let idle_capsule =
             crate::overlay_builders::build_expert_copilot_scene(&idle.build_overlay_hud_snapshot());
         assert_eq!(idle_capsule.len(), 1);
-        if let overlay::OverlayPrimitive::HudCard { rows, .. } = &idle_capsule.items[0].primitive {
-            assert_eq!(
-                rows.len(),
-                1,
-                "idle fallback must be a compact 1-row capsule"
+        if let overlay::OverlayPrimitive::HudStrip {
+            height,
+            metrics_line,
+            sparkline,
+            ..
+        } = &idle_capsule.items[0].primitive
+        {
+            assert!(
+                *height <= 40.0,
+                "idle fallback must be a compact ~36px single-line pill, got {height}"
+            );
+            assert!(
+                metrics_line.is_empty() && sparkline.is_none(),
+                "idle pill must be single-line without metrics or sparkline"
             );
         } else {
-            panic!("expected compact HudCard capsule");
+            panic!("expected compact HudStrip idle pill");
         }
 
-        // 3. P0-07 & P1-10: Missing-from-hotbar alert + fixed card_w with long warning (zero horizontal jump)
-        let renderer = overlay::OverlayRenderer::new_bitmap_only();
-        let vp = overlay::OverlayViewport::new(
-            (0.0, 0.0, 1920.0, 1080.0),
-            (0.0, 0.0, 1920.0, 1080.0),
-            1.0,
-            (1920, 1080),
-            true,
-        );
+        // 3. P0-07 & P1-10: Missing-from-hotbar alert + fixed strip width/height under long warning
         let normal_scene =
             crate::overlay_builders::build_expert_copilot_scene(&s.build_overlay_hud_snapshot());
-        let normal_m = renderer
-            .measure_hud_card_layout(&normal_scene, overlay::LayerMask::all(), &vp, (1920, 1080))
-            .expect("normal layout");
+        let (normal_w, normal_h) = normal_scene
+            .items
+            .iter()
+            .find_map(|i| match i.primitive {
+                overlay::OverlayPrimitive::HudStrip { width, height, .. } => Some((width, height)),
+                _ => None,
+            })
+            .expect("normal HudStrip");
+        assert!(
+            (72.0..=84.0).contains(&normal_h),
+            "horizontal HUD strip height must stay compact (~74-84px), got {normal_h}"
+        );
 
         if let Some(top1) = s.live.recommendations.first_mut() {
             top1.missing_from_hotbar = true;
@@ -4153,28 +4166,17 @@ mod tests {
         );
         let warn_scene =
             crate::overlay_builders::build_expert_copilot_scene(&s.build_overlay_hud_snapshot());
-        let warn_m = renderer
-            .measure_hud_card_layout(&warn_scene, overlay::LayerMask::all(), &vp, (1920, 1080))
-            .expect("warn layout");
+        let (warn_w, warn_h) = warn_scene
+            .items
+            .iter()
+            .find_map(|i| match i.primitive {
+                overlay::OverlayPrimitive::HudStrip { width, height, .. } => Some((width, height)),
+                _ => None,
+            })
+            .expect("warn HudStrip");
         assert!(
-            (normal_m.card_w - warn_m.card_w).abs() < 0.5,
-            "HUD card width must stay fixed under long warning text ({} vs {})",
-            normal_m.card_w,
-            warn_m.card_w
-        );
-
-        // Compact mode significantly reduces height
-        s.update(Message::SetOverlayCompactMode(true));
-        let compact_scene =
-            crate::overlay_builders::build_expert_copilot_scene(&s.build_overlay_hud_snapshot());
-        let compact_m = renderer
-            .measure_hud_card_layout(&compact_scene, overlay::LayerMask::all(), &vp, (1920, 1080))
-            .expect("compact layout");
-        assert!(
-            compact_m.card_h < normal_m.card_h * 0.7,
-            "compact mode should substantially reduce HUD height ({} vs {})",
-            compact_m.card_h,
-            normal_m.card_h
+            (normal_w - warn_w).abs() < 0.5 && (normal_h - warn_h).abs() < 0.5,
+            "HUD strip dimensions must stay fixed under long warning text ({normal_w}x{normal_h} vs {warn_w}x{warn_h})"
         );
     }
 
@@ -7223,11 +7225,11 @@ mod tests {
         let clean_labels = collect_labels(&clean_scene);
         let debug_labels = collect_labels(&debug_scene);
 
-        // 2a. Clean mode MUST contain HUD card, hotbar highlight, and ALL key readings
+        // 2a. Clean mode MUST contain HUD strip, hotbar highlight, and ALL key readings
         assert!(
             clean_scene.items.iter().any(|i| i.layer == LAYER_CRAFT_HUD
-                && matches!(i.primitive, overlay::OverlayPrimitive::HudCard { .. })),
-            "Clean overlay must keep the recommendation HUD card"
+                && matches!(i.primitive, overlay::OverlayPrimitive::HudStrip { .. })),
+            "Clean overlay must keep the recommendation HUD strip"
         );
         assert!(
             clean_scene.count_in_layer(LAYER_HOTBAR_HIGHLIGHT) > 0,
@@ -7785,19 +7787,32 @@ mod tests {
             .items
             .iter()
             .filter_map(|i| match &i.primitive {
-                overlay::OverlayPrimitive::HudCard { rows, .. } => Some(rows),
+                overlay::OverlayPrimitive::HudStrip {
+                    action_name,
+                    reason_tag,
+                    metrics_line,
+                    ..
+                } => Some(
+                    [
+                        Some(action_name.as_str()),
+                        reason_tag.as_deref(),
+                        (!metrics_line.is_empty()).then_some(metrics_line.as_str()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>(),
+                ),
                 _ => None,
             })
             .flatten()
-            .map(|r| r.value.as_str())
             .collect();
         assert!(
             paused_texts.iter().all(|t| !t.contains("等待进入制作")),
-            "Paused HUD card must not hardcode waiting-to-craft copy: {paused_texts:?}"
+            "Paused HUD strip must not hardcode waiting-to-craft copy: {paused_texts:?}"
         );
         assert!(
             paused_texts.iter().any(|t| t.contains("监控已暂停")),
-            "Paused HUD card must reflect paused status: {paused_texts:?}"
+            "Paused HUD strip must reflect paused status: {paused_texts:?}"
         );
     }
 
@@ -8595,6 +8610,367 @@ mod tests {
             img_modal
                 .save(dir.join("fix824-changelog-modal-light.png"))
                 .expect("save fix824-changelog-modal-light.png");
+        }
+    }
+
+    #[test]
+    fn fix825_hud_strip_auto_dock_obstacle_avoidance_and_hysteresis() {
+        use crate::config::{HudDockSide, HudMode, ResolvedDockSide};
+        use crate::overlay_builders::{
+            HUD_STRIP_HEIGHT, HUD_STRIP_MAX_WIDTH, HUD_STRIP_MIN_WIDTH, HudPlacementInput,
+            resolve_hud_strip_placement,
+        };
+        use ffprofile::PixelRect;
+
+        let syn_mid = PixelRect::new(560.0, 220.0, 476.0, 379.0);
+
+        // 1. Clean viewport with zero obstacles: aligns flush with Synthesis width, docks Top on tie
+        let res_top = resolve_hud_strip_placement(&HudPlacementInput {
+            mode: HudMode::DockSynthesis,
+            dock_side: HudDockSide::Auto,
+            free_anchor: [0.5, 0.14],
+            viewport_size: (1600.0, 900.0),
+            scale: 1.0,
+            synthesis_rect: Some(syn_mid),
+            obstacles: &[],
+            last_resolved_side: None,
+            is_idle_pill: false,
+        });
+        assert_eq!(res_top.resolved_side, ResolvedDockSide::Top);
+        assert!((res_top.rect.width - 476.0).abs() < 0.5);
+        assert!((res_top.rect.height - HUD_STRIP_HEIGHT).abs() < 0.5);
+        assert!((res_top.rect.x - syn_mid.x).abs() < 0.5);
+        assert!((res_top.rect.y - (syn_mid.y - 10.0 - HUD_STRIP_HEIGHT)).abs() < 0.5);
+
+        // 2. Width clamping when Synthesis is wider than max (600px -> clamped to 520px & centered)
+        let syn_wide = PixelRect::new(500.0, 220.0, 600.0, 420.0);
+        let res_wide = resolve_hud_strip_placement(&HudPlacementInput {
+            mode: HudMode::DockSynthesis,
+            dock_side: HudDockSide::Auto,
+            free_anchor: [0.5, 0.14],
+            viewport_size: (1920.0, 1080.0),
+            scale: 1.0,
+            synthesis_rect: Some(syn_wide),
+            obstacles: &[],
+            last_resolved_side: None,
+            is_idle_pill: false,
+        });
+        assert!((res_wide.rect.width - HUD_STRIP_MAX_WIDTH).abs() < 0.5);
+        assert!(
+            ((res_wide.rect.x + res_wide.rect.width * 0.5) - (syn_wide.x + syn_wide.width * 0.5))
+                .abs()
+                < 0.5,
+            "clamped strip must remain horizontally centered on Synthesis"
+        );
+
+        // Narrow Synthesis (300px -> clamped up to 380px & centered)
+        let syn_narrow = PixelRect::new(600.0, 220.0, 300.0, 260.0);
+        let res_narrow = resolve_hud_strip_placement(&HudPlacementInput {
+            mode: HudMode::DockSynthesis,
+            dock_side: HudDockSide::Auto,
+            free_anchor: [0.5, 0.14],
+            viewport_size: (1600.0, 900.0),
+            scale: 1.0,
+            synthesis_rect: Some(syn_narrow),
+            obstacles: &[],
+            last_resolved_side: None,
+            is_idle_pill: false,
+        });
+        assert!((res_narrow.rect.width - HUD_STRIP_MIN_WIDTH).abs() < 0.5);
+        assert!(
+            ((res_narrow.rect.x + res_narrow.rect.width * 0.5)
+                - (syn_narrow.x + syn_narrow.width * 0.5))
+                .abs()
+                < 0.5
+        );
+
+        // 3. Top blocked by viewport top edge -> decisively flips to Bottom even if last_resolved == Top
+        let syn_near_top = PixelRect::new(560.0, 28.0, 476.0, 379.0);
+        let res_edge = resolve_hud_strip_placement(&HudPlacementInput {
+            mode: HudMode::DockSynthesis,
+            dock_side: HudDockSide::Auto,
+            free_anchor: [0.5, 0.14],
+            viewport_size: (1600.0, 900.0),
+            scale: 1.0,
+            synthesis_rect: Some(syn_near_top),
+            obstacles: &[],
+            last_resolved_side: Some(ResolvedDockSide::Top),
+            is_idle_pill: false,
+        });
+        assert_eq!(res_edge.resolved_side, ResolvedDockSide::Bottom);
+        assert!((res_edge.rect.y - (syn_near_top.y + syn_near_top.height + 10.0)).abs() < 0.5);
+
+        // 4. Top blocked by a visible hotbar obstacle -> flips cleanly to Bottom
+        let top_hotbar = PixelRect::new(520.0, 140.0, 540.0, 54.0);
+        let res_obs = resolve_hud_strip_placement(&HudPlacementInput {
+            mode: HudMode::DockSynthesis,
+            dock_side: HudDockSide::Auto,
+            free_anchor: [0.5, 0.14],
+            viewport_size: (1600.0, 900.0),
+            scale: 1.0,
+            synthesis_rect: Some(syn_mid),
+            obstacles: &[top_hotbar],
+            last_resolved_side: Some(ResolvedDockSide::Top),
+            is_idle_pill: false,
+        });
+        assert_eq!(res_obs.resolved_side, ResolvedDockSide::Bottom);
+        assert_eq!(res_obs.overlap_area, 0.0);
+
+        // 5. Hysteresis stability: tiny borderline graze (~200 px^2 < 450 px^2 margin) must NOT flip side!
+        let tiny_top_graze = PixelRect::new(560.0, 128.0, 20.0, 14.0); // overlaps Top candidate by ~200px^2
+        let res_hyst_hold = resolve_hud_strip_placement(&HudPlacementInput {
+            mode: HudMode::DockSynthesis,
+            dock_side: HudDockSide::Auto,
+            free_anchor: [0.5, 0.14],
+            viewport_size: (1600.0, 900.0),
+            scale: 1.0,
+            synthesis_rect: Some(syn_mid),
+            obstacles: &[tiny_top_graze],
+            last_resolved_side: Some(ResolvedDockSide::Top),
+            is_idle_pill: false,
+        });
+        assert_eq!(
+            res_hyst_hold.resolved_side,
+            ResolvedDockSide::Top,
+            "borderline graze below hysteresis margin must keep current dock side without jitter"
+        );
+
+        // Same stability when previously on Bottom with equal clear space (120px^2 top bias < 450px^2 margin)
+        let res_hyst_bot = resolve_hud_strip_placement(&HudPlacementInput {
+            mode: HudMode::DockSynthesis,
+            dock_side: HudDockSide::Auto,
+            free_anchor: [0.5, 0.14],
+            viewport_size: (1600.0, 900.0),
+            scale: 1.0,
+            synthesis_rect: Some(syn_mid),
+            obstacles: &[],
+            last_resolved_side: Some(ResolvedDockSide::Bottom),
+            is_idle_pill: false,
+        });
+        assert_eq!(
+            res_hyst_bot.resolved_side,
+            ResolvedDockSide::Bottom,
+            "hysteresis must prevent gratuitous flipping back from Bottom when scores are within margin"
+        );
+    }
+
+    #[test]
+    fn fix825_hidden_mode_omits_craft_hud_preserves_hotbar_and_key_readings() {
+        use crate::config::{HudMode, OverlayLayerFlags, OverlayPresetMode};
+        use crate::overlay_builders::{
+            LAYER_CRAFT_HUD, LAYER_HOTBAR_HIGHLIGHT, LAYER_KEY_READINGS,
+        };
+
+        let mut state = render_audit::build_fix821_overlay_comparison_state();
+        state.config.overlay_preset = OverlayPresetMode::Clean;
+        state.config.overlay_layers = OverlayLayerFlags::from_preset(OverlayPresetMode::Clean);
+        state.update(Message::SetHudMode(HudMode::Hidden));
+
+        let scene = state.build_live_overlay_scene();
+        assert_eq!(
+            scene.count_in_layer(LAYER_CRAFT_HUD),
+            0,
+            "Hidden mode must completely suppress LAYER_CRAFT_HUD"
+        );
+        assert!(
+            scene.count_in_layer(LAYER_HOTBAR_HIGHLIGHT) > 0,
+            "Hidden mode must preserve hotbar skill highlight"
+        );
+        assert!(
+            scene.count_in_layer(LAYER_KEY_READINGS) > 0,
+            "Hidden mode must preserve Item 821 LAYER_KEY_READINGS"
+        );
+
+        // Switching back to DockSynthesis immediately restores LAYER_CRAFT_HUD strip
+        state.update(Message::SetHudMode(HudMode::DockSynthesis));
+        let restored = state.build_live_overlay_scene();
+        assert_eq!(restored.count_in_layer(LAYER_CRAFT_HUD), 1);
+    }
+
+    #[test]
+    fn fix825_free_position_normalized_clamping_across_resolutions() {
+        use crate::config::{HudDockSide, HudMode};
+        use crate::overlay_builders::{
+            HUD_VIEWPORT_MARGIN, HudPlacementInput, free_anchor_from_top_left,
+            resolve_hud_strip_placement,
+        };
+
+        for (vw, vh, scale) in [
+            (1280.0, 720.0, 1.0),
+            (1920.0, 1080.0, 1.0),
+            (2560.0, 1440.0, 1.0),
+            (3840.0, 2160.0, 2.0),
+        ] {
+            let margin = HUD_VIEWPORT_MARGIN * scale;
+            // Out-of-bounds anchors clamp strictly inside [margin, vp - margin]
+            let tl = resolve_hud_strip_placement(&HudPlacementInput {
+                mode: HudMode::FreePosition,
+                dock_side: HudDockSide::Auto,
+                free_anchor: [-0.5, -2.0],
+                viewport_size: (vw, vh),
+                scale,
+                synthesis_rect: None,
+                obstacles: &[],
+                last_resolved_side: None,
+                is_idle_pill: false,
+            });
+            assert!((tl.rect.x - margin).abs() < 0.5);
+            assert!((tl.rect.y - margin).abs() < 0.5);
+
+            let br = resolve_hud_strip_placement(&HudPlacementInput {
+                mode: HudMode::FreePosition,
+                dock_side: HudDockSide::Auto,
+                free_anchor: [1.8, 3.0],
+                viewport_size: (vw, vh),
+                scale,
+                synthesis_rect: None,
+                obstacles: &[],
+                last_resolved_side: None,
+                is_idle_pill: false,
+            });
+            assert!((br.rect.x + br.rect.width - (vw - margin)).abs() < 0.5);
+            assert!((br.rect.y + br.rect.height - (vh - margin)).abs() < 0.5);
+
+            // Round-trip anchor -> top-left -> anchor stays invariant (zero resolution drift!)
+            let anchor = [0.73, 0.28];
+            let placed = resolve_hud_strip_placement(&HudPlacementInput {
+                mode: HudMode::FreePosition,
+                dock_side: HudDockSide::Auto,
+                free_anchor: anchor,
+                viewport_size: (vw, vh),
+                scale,
+                synthesis_rect: None,
+                obstacles: &[],
+                last_resolved_side: None,
+                is_idle_pill: false,
+            });
+            let round_trip = free_anchor_from_top_left(
+                placed.rect.x,
+                placed.rect.y,
+                placed.rect.width,
+                placed.rect.height,
+                (vw, vh),
+                scale,
+            );
+            assert!((round_trip[0] - anchor[0]).abs() < 1e-4);
+            assert!((round_trip[1] - anchor[1]).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn fix825_config_serde_backwards_compatibility_and_zero_redundant_hud_fields() {
+        use crate::config::{AppConfig, HudDockSide, HudMode, default_hud_free_anchor};
+
+        // 1. Legacy config JSON without `hud_mode`, `hud_dock_side`, or `hud_free_anchor` loads cleanly
+        let legacy_json = r#"{
+            "theme_mode": "dark",
+            "overlay_enabled": true,
+            "overlay_preset": "clean",
+            "overlay_opacity": 0.85,
+            "overlay_anchor": "top_right",
+            "overlay_margin_x": 24.0,
+            "overlay_margin_y": 24.0
+        }"#;
+        let parsed: AppConfig =
+            serde_json::from_str(legacy_json).expect("legacy config JSON must deserialize cleanly");
+        assert_eq!(parsed.hud_mode, HudMode::DockSynthesis);
+        assert_eq!(parsed.hud_dock_side, HudDockSide::Auto);
+        assert_eq!(parsed.hud_free_anchor, default_hud_free_anchor());
+        assert!(parsed.overlay_enabled);
+
+        // Round-trip serialization preserves explicit new HUD placement fields
+        let mut custom = parsed;
+        custom.hud_mode = HudMode::FreePosition;
+        custom.hud_dock_side = HudDockSide::Bottom;
+        custom.hud_free_anchor = [0.25, 0.80];
+        let serialized = serde_json::to_string(&custom).expect("serialize AppConfig");
+        let reloaded: AppConfig =
+            serde_json::from_str(&serialized).expect("re-deserialize AppConfig");
+        assert_eq!(reloaded.hud_mode, HudMode::FreePosition);
+        assert_eq!(reloaded.hud_dock_side, HudDockSide::Bottom);
+        assert_eq!(reloaded.hud_free_anchor, [0.25, 0.80]);
+
+        // 2. Active HudStrip omits ALL redundant game-panel fields (no recipe name, progress/quality
+        //    bars, durability, CP, buffs, status-normal, #2/#3, or capture latency)
+        let mut state = render_audit::build_fix821_overlay_comparison_state();
+        state.live.capture_ms = Some(17.4);
+        state.live.active_buffs = vec!["内静 5".to_string(), "改革 3".to_string()];
+        let scene = state.build_live_overlay_scene();
+        let strip = scene
+            .items
+            .iter()
+            .find_map(|i| match &i.primitive {
+                overlay::OverlayPrimitive::HudStrip {
+                    action_name,
+                    keycap,
+                    reason_tag,
+                    metrics_line,
+                    winrate_label,
+                    width,
+                    height,
+                    sparkline,
+                    ..
+                } => Some((
+                    action_name.as_str(),
+                    keycap.as_deref(),
+                    reason_tag.as_deref(),
+                    metrics_line.as_str(),
+                    winrate_label.as_deref(),
+                    *width,
+                    *height,
+                    sparkline.is_some(),
+                )),
+                _ => None,
+            })
+            .expect("active scene must emit HudStrip");
+
+        assert_eq!(strip.0, "坚信");
+        assert_eq!(strip.1, Some("3"));
+        assert!((380.0..=520.0).contains(&strip.5));
+        assert!((74.0..=84.0).contains(&strip.6));
+        assert!(strip.7, "active strip should carry right-half sparkline");
+        assert_eq!(strip.4, Some("96%"));
+        let all_text = format!(
+            "{} {} {} {}",
+            strip.0,
+            strip.1.unwrap_or(""),
+            strip.2.unwrap_or(""),
+            strip.3
+        );
+        for forbidden in [
+            "统一规格的强化纤维",
+            "状态正常",
+            "抓帧",
+            "内静",
+            "改革",
+            "CP",
+            "耐久",
+            "#2",
+            "#3",
+        ] {
+            assert!(
+                !all_text.contains(forbidden),
+                "HudStrip must not duplicate game-panel field '{forbidden}': {all_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn fix825_headless_qa_renders_three_pngs_and_settings_virtual_canvas() {
+        let out_dir = std::env::var_os("ICEXIV_FIX825_QA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("icexiv-fix825-qa-{}", std::process::id()))
+            });
+        let files = render_audit::render_fix825_qa_suite(&out_dir)
+            .expect("headless render_fix825_qa_suite must succeed");
+        assert_eq!(files.len(), 3);
+        for p in &files {
+            let meta = std::fs::metadata(p).expect("rendered PNG exists");
+            assert!(
+                meta.len() > 2_000,
+                "rendered PNG must be non-trivial: {p:?}"
+            );
         }
     }
 }

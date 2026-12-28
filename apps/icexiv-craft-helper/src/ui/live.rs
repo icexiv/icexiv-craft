@@ -403,20 +403,6 @@ pub(crate) fn topbar_card(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(7.0, 0.0);
 
-                    if let Some(update_label) = state.has_update_badge()
-                        && chip_button(
-                            ui,
-                            &update_label,
-                            p.winrate,
-                            p.winrate,
-                            egui::Color32::WHITE,
-                            false,
-                        )
-                        .clicked()
-                    {
-                        actions.push(Message::NavigateToSettingsTab(SettingsTab::Model));
-                    }
-
                     let badge_text = state.active_model.compact_badge();
                     let badge_w = ui.fonts_mut(|f| {
                         f.layout_no_wrap(

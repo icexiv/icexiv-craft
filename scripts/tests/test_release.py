@@ -485,6 +485,226 @@ class ReleaseScriptTests(unittest.TestCase):
             workflow.count("icexiv-craft-helper.app/Contents/Resources/icexiv-craft-helper.icns"),
             2,
         )
+        # Changelog wiring for both dev and stable channels.
+        self.assertIn("--changelog apps/icexiv-craft-helper/CHANGELOG.md", workflow)
+        self.assertIn("--channel stable", workflow)
+        self.assertIn("--channel dev", workflow)
+        self.assertIn("body_path: manifest/release-body.md", workflow)
+        self.assertIn("generate_release_notes: false", workflow)
+
+    def test_app_changelog_exists_and_has_valid_unreleased_section(self) -> None:
+        self.assertTrue(
+            release.APP_CHANGELOG_PATH.is_file(),
+            f"missing {release.APP_CHANGELOG_PATH}",
+        )
+        unreleased = release.load_unreleased_notes()
+        self.assertIsNotNone(unreleased)
+        assert unreleased is not None
+        self.assertIn("### 新增", unreleased)
+        self.assertIn("### 修复", unreleased)
+        self.assertIn("### 优化", unreleased)
+        self.assertIn("https://github.com/icexiv/icexiv-craft/commit/", unreleased)
+
+    def test_changelog_section_parser_and_missing_stable_error(self) -> None:
+        sample = (
+            "# 更新日志\n\n"
+            "## [Unreleased]\n\n"
+            "### 新增\n"
+            "- 新增右下角通知卡片 ([d3b78de](https://github.com/icexiv/icexiv-craft/commit/d3b78de))\n\n"
+            "## [0.2.0] - 2026-12-30\n\n"
+            "### 修复\n"
+            "- 修复收藏品品质判定 ([940336b](https://github.com/icexiv/icexiv-craft/commit/940336b))\n\n"
+            "## [0.1.0] - 2026-12-28\n\n"
+            "### 新增\n"
+            "<!-- empty section -->\n"
+        )
+        unreleased = release.extract_changelog_section(sample, "Unreleased")
+        self.assertIsNotNone(unreleased)
+        assert unreleased is not None
+        self.assertIn("新增右下角通知卡片", unreleased)
+
+        v020 = release.extract_stable_release_notes(sample, "v0.2.0")
+        self.assertIn("### 修复", v020)
+        self.assertIn("修复收藏品品质判定", v020)
+        self.assertNotIn("新增右下角通知卡片", v020)
+        self.assertEqual(v020, release.extract_stable_release_notes(sample, "0.2.0"))
+
+        # Missing version must fail loudly.
+        with self.assertRaisesRegex(ValueError, r"Missing or empty changelog section \[0\.3\.0\]"):
+            release.extract_stable_release_notes(sample, "v0.3.0")
+
+        # Heading-only / comment-only version section must also fail loudly.
+        with self.assertRaisesRegex(ValueError, r"Missing or empty changelog section \[0\.1\.0\]"):
+            release.extract_stable_release_notes(sample, "v0.1.0")
+
+        # CLI stable release-body writes exact section to both body and manifest notes.
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cl_path = tmp / "CHANGELOG.md"
+            cl_path.write_text(sample, encoding="utf-8")
+            body_out = tmp / "release-body.md"
+            notes_out = tmp / "release-notes.txt"
+            rc = release.main(
+                [
+                    "release-body",
+                    "--channel",
+                    "stable",
+                    "--version",
+                    "v0.2.0",
+                    "--changelog",
+                    str(cl_path),
+                    "--output",
+                    str(body_out),
+                    "--notes-output",
+                    str(notes_out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(body_out.read_text(encoding="utf-8").strip(), v020)
+            self.assertEqual(notes_out.read_text(encoding="utf-8").strip(), v020)
+
+            with self.assertRaisesRegex(ValueError, r"Missing or empty changelog section \[0\.9\.0\]"):
+                release.main(
+                    [
+                        "release-body",
+                        "--channel",
+                        "stable",
+                        "--version",
+                        "0.9.0",
+                        "--changelog",
+                        str(cl_path),
+                        "--output",
+                        str(body_out),
+                    ]
+                )
+
+    def test_dev_build_combines_unreleased_and_incremental_commits_with_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            dist = tmp / "dist"
+            for plat in ("linux-x86_64", "windows-x86_64"):
+                t = tmp / plat
+                t.mkdir()
+                name = (
+                    "icexiv-craft-helper.exe"
+                    if plat.startswith("windows")
+                    else "icexiv-craft-helper"
+                )
+                (t / name).write_bytes(b"dev-bin")
+                release.package(t, plat, "dev-build", dist, strip_binary=False)
+
+            cl_path = tmp / "CHANGELOG.md"
+            cl_path.write_text(
+                "# 更新日志\n\n"
+                "## [Unreleased]\n\n"
+                "### 新增\n"
+                "- 右下角更新提示卡片 ([d3b78de](https://github.com/icexiv/icexiv-craft/commit/d3b78de))\n",
+                encoding="utf-8",
+            )
+            changes_path = tmp / "changes.txt"
+            changes_path.write_text(
+                "- `940336b2168469100e4922330825716ed5b3c5c3` fix(recipe,ui): separate required_quality (#42)\n",
+                encoding="utf-8",
+            )
+            body_out = tmp / "release-body.md"
+            notes_out = tmp / "release-notes.txt"
+            commit = "66f6e1f0117ea3c3ea482eb083e1b80c24a4a7b0"
+
+            rc = release.main(
+                [
+                    "release-body",
+                    "--channel",
+                    "dev",
+                    "--directory",
+                    str(dist),
+                    "--commit",
+                    commit,
+                    "--published-at",
+                    "2026-12-28T05:00:00Z",
+                    "--changes-file",
+                    str(changes_path),
+                    "--changelog",
+                    str(cl_path),
+                    "--output",
+                    str(body_out),
+                    "--notes-output",
+                    str(notes_out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            body = body_out.read_text(encoding="utf-8")
+            notes = notes_out.read_text(encoding="utf-8")
+
+            self.assertIn("### 待发布变更（Unreleased）", body)
+            self.assertIn("右下角更新提示卡片", body)
+            self.assertIn(
+                "[940336b](https://github.com/icexiv/icexiv-craft/commit/940336b2168469100e4922330825716ed5b3c5c3)",
+                body,
+            )
+            self.assertIn("[#42](https://github.com/icexiv/icexiv-craft/issues/42)", body)
+
+            self.assertTrue(notes.startswith("Dev 构建（66f6e1f）"))
+            self.assertIn("右下角更新提示卡片", notes)
+            self.assertIn("### 近期提交", notes)
+            self.assertIn(
+                "[940336b](https://github.com/icexiv/icexiv-craft/commit/940336b2168469100e4922330825716ed5b3c5c3)",
+                notes,
+            )
+            self.assertIn("[#42](https://github.com/icexiv/icexiv-craft/issues/42)", notes)
+
+    def test_changelog_draft_path_filtering_categorization_and_links(self) -> None:
+        self.assertTrue(release.is_client_facing_path("apps/icexiv-craft-helper/src/main.rs"))
+        self.assertTrue(release.is_client_facing_path("crates/overlay/src/lib.rs"))
+        self.assertTrue(release.is_client_facing_path("crates/updater/src/lib.rs"))
+        self.assertTrue(release.is_client_facing_path("crates/local-api/src/lib.rs"))
+        self.assertFalse(release.is_client_facing_path("apps/icexiv-craft-rl/src/main.rs"))
+        self.assertFalse(release.is_client_facing_path("crates/craft-rl/src/model.rs"))
+        self.assertFalse(release.is_client_facing_path("scripts/train_rl.py"))
+
+        commits = [
+            {
+                "sha": "66ed087000000000000000000000000000000000",
+                "subject": "feat(training): add R2 zero-cost regularizer",
+                "files": ["crates/craft-rl/src/train.rs", "scripts/train.py"],
+            },
+            {
+                "sha": "d3b78de11b054bfee56a8a213de77fab30bc6ae2",
+                "subject": "feat(helper): add bottom status bar (#18)",
+                "files": ["apps/icexiv-craft-helper/src/ui/mod.rs"],
+            },
+            {
+                "sha": "940336b2168469100e4922330825716ed5b3c5c3",
+                "subject": "fix(recipe,ui): separate required_quality recipes from collectables #21",
+                "files": ["crates/craft-session/src/recipe_lookup.rs"],
+            },
+            {
+                "sha": "6fde142f35c432571aa4b05969c8b7a2ba42514b",
+                "subject": "refactor(overlay): unify key readings layer",
+                "files": ["crates/overlay/src/lib.rs"],
+            },
+        ]
+        draft = release.format_changelog_draft(commits)
+        self.assertNotIn("regularizer", draft)
+        self.assertIn("### 新增", draft)
+        self.assertIn("### 修复", draft)
+        self.assertIn("### 优化", draft)
+        self.assertIn(
+            "[d3b78de](https://github.com/icexiv/icexiv-craft/commit/d3b78de11b054bfee56a8a213de77fab30bc6ae2)",
+            draft,
+        )
+        self.assertIn("[#18](https://github.com/icexiv/icexiv-craft/issues/18)", draft)
+        self.assertIn("[#21](https://github.com/icexiv/icexiv-craft/issues/21)", draft)
+
+        # CLI smoke test against current repo history.
+        with tempfile.TemporaryDirectory() as tmp_str:
+            out = Path(tmp_str) / "draft.md"
+            rc = release.main(
+                ["changelog-draft", "--since", "f605daf", "--output", str(out)]
+            )
+            self.assertEqual(rc, 0)
+            rendered = out.read_text(encoding="utf-8")
+            self.assertTrue(rendered.startswith("## [Unreleased]"))
+            self.assertIn("https://github.com/icexiv/icexiv-craft/commit/", rendered)
 
 
 if __name__ == "__main__":

@@ -42,9 +42,25 @@ DEFAULT_MIN_UPDATER_VERSION = "0.1.0"
 LEGACY_BUILD_NUMBER_OFFSET = 10
 REPO_ROOT = Path(__file__).resolve().parents[1]
 APP_ASSETS_DIR = REPO_ROOT / "apps" / "icexiv-craft-helper" / "assets"
+APP_CHANGELOG_PATH = REPO_ROOT / "apps" / "icexiv-craft-helper" / "CHANGELOG.md"
 MACOS_ICON_PATH = APP_ASSETS_DIR / "icexiv-craft-helper.icns"
 LINUX_ICON_PATH = APP_ASSETS_DIR / "icexiv-craft-helper.png"
 LINUX_DESKTOP_PATH = APP_ASSETS_DIR / "icexiv-craft-helper.desktop"
+CLIENT_CHANGELOG_PATHS = (
+    "apps/icexiv-craft-helper",
+    "crates/platform",
+    "crates/overlay",
+    "crates/vision",
+    "crates/craft-session",
+    "crates/updater",
+    "crates/local-api",
+)
+_CHANGELOG_HEADING_RE = re.compile(r"^##\s+\[([^\]]+)\](?:\s*-\s*.*)?\s*$")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\([^)]+\)")
+_ISSUE_REF_RE = re.compile(r"(?<![A-Za-z0-9_/\[\-])#(\d+)\b")
+_COMMIT_LINE_RE = re.compile(r"^(?:-\s+)?`?([0-9a-fA-F]{7,40})`?\s+(.+)$")
+_CONVENTIONAL_PREFIX_RE = re.compile(r"^([a-zA-Z]+)(?:\([^)]*\))?!?:\s*(.+)$")
 
 
 def effective_build_number(
@@ -196,12 +212,274 @@ def render_dev_release_title(
     return f"icexiv-craft-helper {version} ({commit[:7]})"
 
 
+def _normalize_changelog_key(raw: str) -> str:
+    cleaned = raw.strip()
+    if cleaned.lower() == "unreleased":
+        return "unreleased"
+    return cleaned.lstrip("v")
+
+
+def _has_meaningful_changelog_content(body: str) -> bool:
+    without_comments = _HTML_COMMENT_RE.sub("", body)
+    for raw_line in without_comments.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            continue
+        return True
+    return False
+
+
+def parse_changelog_sections(text: str) -> dict[str, str]:
+    """Parse Keep a Changelog `## [version]` sections into a normalized dict."""
+    sections: dict[str, str] = {}
+    current_key: str | None = None
+    buf: list[str] = []
+    for line in text.splitlines():
+        m = _CHANGELOG_HEADING_RE.match(line.strip())
+        if m:
+            if current_key is not None:
+                sections[current_key] = "\n".join(buf).strip()
+            current_key = _normalize_changelog_key(m.group(1))
+            buf = []
+        elif current_key is not None:
+            buf.append(line)
+    if current_key is not None:
+        sections[current_key] = "\n".join(buf).strip()
+    return sections
+
+
+def extract_changelog_section(text: str, version_or_tag: str) -> str | None:
+    """Return non-empty body for a `[version]` or `[Unreleased]` section, else None."""
+    key = _normalize_changelog_key(version_or_tag)
+    body = parse_changelog_sections(text).get(key)
+    if body is None or not _has_meaningful_changelog_content(body):
+        return None
+    return body
+
+
+def extract_stable_release_notes(
+    text: str,
+    version_or_tag: str,
+    *,
+    changelog_path: Path | str = APP_CHANGELOG_PATH,
+) -> str:
+    """Extract the exact `[X.Y.Z]` section for a stable release tag; fail if missing/empty."""
+    ver = _normalize_changelog_key(version_or_tag)
+    if not ver or ver == "unreleased":
+        raise ValueError(f"invalid stable version/tag for changelog lookup: {version_or_tag!r}")
+    body = extract_changelog_section(text, ver)
+    if body is None:
+        raise ValueError(
+            f"Missing or empty changelog section [{ver}] in {changelog_path}. "
+            f"Add user-facing notes under `## [{ver}]` before publishing stable release v{ver}."
+        )
+    return body
+
+
+def load_stable_release_notes(
+    version_or_tag: str,
+    *,
+    changelog_path: Path = APP_CHANGELOG_PATH,
+) -> str:
+    if not changelog_path.is_file():
+        raise ValueError(f"missing changelog file: {changelog_path}")
+    return extract_stable_release_notes(
+        changelog_path.read_text(encoding="utf-8"),
+        version_or_tag,
+        changelog_path=changelog_path,
+    )
+
+
+def load_unreleased_notes(*, changelog_path: Path = APP_CHANGELOG_PATH) -> str | None:
+    if not changelog_path.is_file():
+        return None
+    return extract_changelog_section(changelog_path.read_text(encoding="utf-8"), "Unreleased")
+
+
+def linkify_issue_refs(text: str, *, github_repo: str = DEFAULT_GITHUB_REPO) -> str:
+    """Convert bare `#123` references into clickable GitHub links without touching existing links."""
+    out: list[str] = []
+    pos = 0
+    for match in _MARKDOWN_LINK_RE.finditer(text):
+        prefix = text[pos : match.start()]
+        out.append(
+            _ISSUE_REF_RE.sub(
+                lambda m: f"[#{m.group(1)}](https://github.com/{github_repo}/issues/{m.group(1)})",
+                prefix,
+            )
+        )
+        out.append(match.group(0))
+        pos = match.end()
+    tail = text[pos:]
+    out.append(
+        _ISSUE_REF_RE.sub(
+            lambda m: f"[#{m.group(1)}](https://github.com/{github_repo}/issues/{m.group(1)})",
+            tail,
+        )
+    )
+    return "".join(out)
+
+
+def linkify_commit_line(line: str, *, github_repo: str = DEFAULT_GITHUB_REPO) -> str:
+    """Format a commit bullet with a clickable short commit hash link and `#PR/#Issue` links."""
+    stripped = line.strip()
+    if not stripped:
+        return ""
+    if "](https://" in stripped:
+        body = stripped[2:].strip() if stripped.startswith("- ") else stripped
+        return f"- {linkify_issue_refs(body, github_repo=github_repo)}"
+    m = _COMMIT_LINE_RE.match(stripped)
+    if m:
+        sha, subject = m.group(1), m.group(2).strip()
+        short = sha[:7]
+        linked_subject = linkify_issue_refs(subject, github_repo=github_repo)
+        return f"- [{short}](https://github.com/{github_repo}/commit/{sha}) {linked_subject}"
+    body = stripped[2:].strip() if stripped.startswith("- ") else stripped
+    return f"- {linkify_issue_refs(body, github_repo=github_repo)}"
+
+
+def is_client_facing_path(path: str) -> bool:
+    normalized = path.replace("\\", "/").lstrip("./")
+    return any(
+        normalized == prefix or normalized.startswith(f"{prefix}/")
+        for prefix in CLIENT_CHANGELOG_PATHS
+    )
+
+
+def filter_client_commits(commits: list[dict]) -> list[dict]:
+    """Filter commit dicts (`sha`, `subject`, `files`) to client-facing paths only."""
+    result: list[dict] = []
+    for item in commits:
+        files = item.get("files") or []
+        if any(is_client_facing_path(f) for f in files):
+            result.append(item)
+    return result
+
+
+def categorize_commit_subject(subject: str) -> tuple[str, str]:
+    text = subject.strip()
+    m = _CONVENTIONAL_PREFIX_RE.match(text)
+    if m:
+        kind = m.group(1).lower()
+        desc = m.group(2).strip()
+        if kind == "feat":
+            return ("新增", desc)
+        if kind == "fix":
+            return ("修复", desc)
+        return ("优化", desc)
+    return ("优化", text)
+
+
+def format_changelog_draft(
+    commits: list[dict],
+    *,
+    github_repo: str = DEFAULT_GITHUB_REPO,
+) -> str:
+    """Render categorized Markdown changelog draft for client-facing commits."""
+    filtered = filter_client_commits(commits)
+    buckets: dict[str, list[str]] = {"新增": [], "修复": [], "优化": []}
+    for item in filtered:
+        sha = str(item["sha"]).strip()
+        subject = str(item["subject"]).strip()
+        if not sha or not subject:
+            continue
+        category, desc = categorize_commit_subject(subject)
+        linked_desc = linkify_issue_refs(desc, github_repo=github_repo)
+        short = sha[:7]
+        commit_link = f"[{short}](https://github.com/{github_repo}/commit/{sha})"
+        buckets[category].append(f"- {linked_desc} ({commit_link})")
+
+    lines = ["## [Unreleased]"]
+    any_entry = False
+    for section in ("新增", "修复", "优化"):
+        entries = buckets[section]
+        if not entries:
+            continue
+        any_entry = True
+        lines.append("")
+        lines.append(f"### {section}")
+        lines.extend(entries)
+    if not any_entry:
+        lines.append("")
+        lines.append("<!-- 暂无客户端相关变更 -->")
+    return "\n".join(lines) + "\n"
+
+
+def _resolve_default_since_ref(repo_root: Path) -> str | None:
+    for cmd in (
+        ["git", "describe", "--tags", "--abbrev=0", "--exclude=dev-build"],
+        ["git", "describe", "--tags", "--abbrev=0"],
+    ):
+        proc = subprocess.run(
+            cmd,
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    return None
+
+
+def collect_git_commits(
+    repo_root: Path,
+    *,
+    since: str | None = None,
+    until: str = "HEAD",
+    max_count: int = 50,
+) -> list[dict]:
+    """Collect non-merge commits with changed file paths from git log."""
+    since_ref = since if since is not None else _resolve_default_since_ref(repo_root)
+    rev_spec = f"{since_ref}..{until}" if since_ref else until
+    cmd = [
+        "git",
+        "log",
+        "--no-merges",
+        f"--max-count={max_count}",
+        "--name-only",
+        "--pretty=format:__COMMIT__%H%x1f%s",
+        rev_spec,
+        "--",
+        *CLIENT_CHANGELOG_PATHS,
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ValueError(f"git log failed: {proc.stderr.strip()}")
+    commits: list[dict] = []
+    current: dict | None = None
+    for raw_line in proc.stdout.splitlines():
+        if raw_line.startswith("__COMMIT__"):
+            if current is not None:
+                commits.append(current)
+            payload = raw_line[len("__COMMIT__") :]
+            sha, _, subject = payload.partition("\x1f")
+            current = {"sha": sha.strip(), "subject": subject.strip(), "files": []}
+        else:
+            path = raw_line.strip()
+            if path and current is not None:
+                current["files"].append(path)
+    if current is not None:
+        commits.append(current)
+    return commits
+
+
 def render_dev_manifest_notes(
     commit: str,
     build: int | None = None,
     *,
     changes: list[str] | None = None,
-    max_items: int = 5,
+    unreleased_notes: str | None = None,
+    max_items: int = 10,
+    github_repo: str = DEFAULT_GITHUB_REPO,
 ) -> str:
     if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
         raise ValueError(f"commit must be a 40-char hex SHA: {commit}")
@@ -210,9 +488,26 @@ def render_dev_manifest_notes(
     ):
         raise ValueError(f"build must be a positive integer: {build!r}")
     lines = [f"Dev 构建（{commit[:7]}）"]
-    cleaned = [line.strip() for line in (changes or []) if line.strip()]
-    for entry in cleaned[:max_items]:
-        lines.append(entry if entry.startswith("- ") else f"- {entry}")
+    unreleased_clean = (
+        unreleased_notes.strip()
+        if unreleased_notes and _has_meaningful_changelog_content(unreleased_notes)
+        else ""
+    )
+    cleaned = [
+        linkify_commit_line(line, github_repo=github_repo)
+        for line in (changes or [])
+        if line.strip()
+    ]
+    if unreleased_clean:
+        lines.append("")
+        lines.append(unreleased_clean)
+        if cleaned:
+            lines.append("")
+            lines.append("### 近期提交")
+            lines.extend(cleaned[:max_items])
+    else:
+        for entry in cleaned[:max_items]:
+            lines.append(entry)
     return "\n".join(lines)
 
 
@@ -239,6 +534,7 @@ def render_dev_release_body(
     published_at: str,
     version: str = "dev-build",
     changes: list[str] | None = None,
+    unreleased_notes: str | None = None,
     github_repo: str = DEFAULT_GITHUB_REPO,
     workflow_run_url: str | None = None,
 ) -> str:
@@ -272,13 +568,17 @@ def render_dev_release_body(
     if not {"linux-x86_64", "windows-x86_64"}.issubset(found_platforms):
         raise ValueError("required linux-x86_64 and windows-x86_64 packages are missing")
 
-    cleaned_changes = [line.strip() for line in (changes or []) if line.strip()]
+    cleaned_changes = [
+        linkify_commit_line(line, github_repo=github_repo)
+        for line in (changes or [])
+        if line.strip()
+    ]
     if cleaned_changes:
-        changes_block = "\n".join(
-            entry if entry.startswith("- ") else f"- {entry}" for entry in cleaned_changes
-        )
+        changes_block = "\n".join(cleaned_changes)
     else:
-        changes_block = f"- `{short_sha}` Rolling dev-build"
+        changes_block = (
+            f"- [{short_sha}](https://github.com/{github_repo}/commit/{commit}) Rolling dev-build"
+        )
 
     meta_lines = [
         f"- **Commit**: [`{short_sha}`](https://github.com/{github_repo}/commit/{commit}) (`{commit}`)",
@@ -292,11 +592,16 @@ def render_dev_release_body(
         ]
     )
 
+    unreleased_block = ""
+    if unreleased_notes and _has_meaningful_changelog_content(unreleased_notes):
+        unreleased_block = f"### 待发布变更（Unreleased）\n\n{unreleased_notes.strip()}\n\n"
+
     return (
         f"滚动开发版（`{version}`），每次推送 `main` 自动清空旧附件并覆盖为最新构建，文件名保持固定不含 commit hash。\n\n"
         + "\n".join(meta_lines)
         + "\n\n"
-        "### 近期变更\n\n"
+        + unreleased_block
+        + "### 近期变更\n\n"
         f"{changes_block}\n\n"
         "### 资产与 SHA-256 校验\n\n"
         "| 平台 | 文件名 | 大小 | SHA-256 |\n"
@@ -526,8 +831,9 @@ def main(argv: list[str] | None = None) -> int:
     man.add_argument("--output", type=Path, required=True)
 
     body = sub.add_parser("release-body")
-    body.add_argument("--directory", type=Path, required=True)
-    body.add_argument("--commit", required=True)
+    body.add_argument("--channel", choices=CHANNELS, default="dev")
+    body.add_argument("--directory", type=Path, default=None)
+    body.add_argument("--commit", default=None)
     body.add_argument("--build", type=int, default=None)
     body.add_argument("--attempt", type=int, default=None)
     body.add_argument("--version", default="dev-build")
@@ -537,8 +843,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     body.add_argument("--workflow-run-url", default=None)
     body.add_argument("--changes-file", type=Path, default=None)
+    body.add_argument("--changelog", type=Path, default=None)
+    body.add_argument("--github-repo", default=DEFAULT_GITHUB_REPO)
     body.add_argument("--output", type=Path, required=True)
     body.add_argument("--notes-output", type=Path, default=None)
+
+    draft = sub.add_parser(
+        "changelog-draft",
+        help="Generate categorized Markdown changelog draft from client-facing git commits",
+    )
+    draft.add_argument("--since", default=None, help="Starting git tag or ref (exclusive)")
+    draft.add_argument("--until", default="HEAD", help="Ending git ref (inclusive)")
+    draft.add_argument("--max-count", type=int, default=50)
+    draft.add_argument("--github-repo", default=DEFAULT_GITHUB_REPO)
+    draft.add_argument("--output", type=Path, default=None)
 
     args = parser.parse_args(argv)
 
@@ -574,9 +892,29 @@ def main(argv: list[str] | None = None) -> int:
         print(f"wrote manifest: {args.output}")
         return 0
     if args.command == "release-body":
+        if args.channel == "stable":
+            changelog_path = args.changelog or APP_CHANGELOG_PATH
+            stable_notes = load_stable_release_notes(
+                args.version, changelog_path=changelog_path
+            )
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(stable_notes + "\n", encoding="utf-8")
+            if args.notes_output is not None:
+                args.notes_output.parent.mkdir(parents=True, exist_ok=True)
+                args.notes_output.write_text(stable_notes + "\n", encoding="utf-8")
+            print(f"wrote stable release body: {args.output}")
+            return 0
+
+        if args.directory is None or not args.commit:
+            raise ValueError("dev release-body requires --directory and --commit")
         changes: list[str] = []
         if args.changes_file is not None and args.changes_file.is_file():
             changes = args.changes_file.read_text(encoding="utf-8").splitlines()
+        unreleased = (
+            load_unreleased_notes(changelog_path=args.changelog)
+            if args.changelog is not None
+            else None
+        )
         rendered_body = render_dev_release_body(
             args.directory,
             commit=args.commit,
@@ -585,6 +923,8 @@ def main(argv: list[str] | None = None) -> int:
             published_at=args.published_at,
             version=args.version,
             changes=changes,
+            unreleased_notes=unreleased,
+            github_repo=args.github_repo,
             workflow_run_url=args.workflow_run_url,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -596,11 +936,28 @@ def main(argv: list[str] | None = None) -> int:
                     args.commit,
                     args.build,
                     changes=changes,
+                    unreleased_notes=unreleased,
+                    github_repo=args.github_repo,
                 )
                 + "\n",
                 encoding="utf-8",
             )
         print(f"wrote release body: {args.output}")
+        return 0
+    if args.command == "changelog-draft":
+        commits = collect_git_commits(
+            REPO_ROOT,
+            since=args.since,
+            until=args.until,
+            max_count=args.max_count,
+        )
+        rendered = format_changelog_draft(commits, github_repo=args.github_repo)
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(rendered, encoding="utf-8")
+            print(f"wrote changelog draft: {args.output}")
+        else:
+            sys.stdout.write(rendered)
         return 0
 
     parser.print_help()

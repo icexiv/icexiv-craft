@@ -283,18 +283,32 @@ jobs:
           mkdir -p manifest
           : > manifest/changes.txt
           if git rev-parse -q --verify refs/tags/dev-build >/dev/null 2>&1; then
-            git log --no-merges --max-count=10 --pretty=format:'- `%h` %s' refs/tags/dev-build..HEAD > manifest/changes.txt || true
+            git log --no-merges --max-count=10 --pretty=format:'- [%h](https://github.com/${{ github.repository }}/commit/%H) %s' refs/tags/dev-build..HEAD > manifest/changes.txt || true
           fi
           if [ ! -s manifest/changes.txt ]; then
-            git log --no-merges --max-count=10 --pretty=format:'- `%h` %s' HEAD > manifest/changes.txt || true
+            git log --no-merges --max-count=10 --pretty=format:'- [%h](https://github.com/${{ github.repository }}/commit/%H) %s' HEAD > manifest/changes.txt || true
           fi
           python3 scripts/release.py release-body \
+            --channel dev \
             --directory dist \
             --commit "$GITHUB_SHA" \
             --version "${{ needs.plan.outputs.version }}" \
             --published-at "${{ needs.plan.outputs.published_at }}" \
             --workflow-run-url "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             --changes-file manifest/changes.txt \
+            --changelog apps/icexiv-craft-helper/CHANGELOG.md \
+            --github-repo "${{ github.repository }}" \
+            --output manifest/release-body.md \
+            --notes-output manifest/release-notes.txt
+      - name: Extract stable release notes from CHANGELOG.md
+        if: needs.plan.outputs.channel == 'stable'
+        run: |
+          mkdir -p manifest
+          python3 scripts/release.py release-body \
+            --channel stable \
+            --version "${{ needs.plan.outputs.version }}" \
+            --changelog apps/icexiv-craft-helper/CHANGELOG.md \
+            --github-repo "${{ github.repository }}" \
             --output manifest/release-body.md \
             --notes-output manifest/release-notes.txt
       - name: Generate eorzea.json-aligned release manifest
@@ -369,10 +383,10 @@ jobs:
           tag_name: ${{ needs.plan.outputs.tag }}
           target_commitish: ${{ github.sha }}
           name: ${{ needs.plan.outputs.release_name }}
-          body_path: ${{ needs.plan.outputs.channel == 'dev' && 'manifest/release-body.md' || '' }}
+          body_path: manifest/release-body.md
           prerelease: ${{ needs.plan.outputs.channel == 'dev' || contains(github.ref_name, '-') }}
           make_latest: ${{ needs.plan.outputs.channel == 'stable' && !contains(github.ref_name, '-') && 'true' || 'false' }}
-          generate_release_notes: ${{ needs.plan.outputs.channel == 'stable' }}
+          generate_release_notes: false
           files: dist/*
           fail_on_unmatched_files: true
       - uses: actions/upload-artifact@v4

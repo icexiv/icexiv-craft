@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app_meta;
+mod changelog;
 mod chart;
 mod config;
 mod icon_cache;
@@ -8217,5 +8218,383 @@ mod tests {
             p4.solve_output.is_none(),
             "cancelled solve_with_cancel must not cache partial solve output"
         );
+    }
+
+    #[test]
+    fn fix824_routine_notices_stay_in_status_bar_and_never_open_floating_card() {
+        let mut s = AppState::audit_live_state(false, false);
+        s.set_notice("已删除该条制作记录");
+        s.update(Message::MarkVersionCopied);
+        assert!(
+            !s.should_show_update_card(),
+            "routine notices and copy feedback must not open the bottom-right floating update card"
+        );
+        let (w, h) = (1180u32, 820u32);
+        let bar_top = h as f32 - crate::ui::STATUS_BAR_HEIGHT;
+        let (_, out) = render_audit::render_state_to_image(&mut s, w, h);
+        let texts = render_audit::collect_text_shapes(&out);
+        let notice_txt = texts
+            .iter()
+            .find(|t| t.text.contains("已删除该条制作记录"))
+            .expect("routine notice should render quietly inline in the status bar");
+        assert!(
+            notice_txt.rect.min.y >= bar_top - 1.0 && notice_txt.rect.max.y <= h as f32 + 1.0,
+            "routine notice ({:?}) must stay strictly inside bottom status bar (top={bar_top})",
+            notice_txt.rect
+        );
+    }
+
+    #[test]
+    fn fix824_update_card_dismiss_reopen_and_persistence() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "icexiv-fix824-dismiss-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
+        let cfg_path = tmp_dir.join("config.json");
+
+        let make_release =
+            |ver: &str, tag: &str, commit: &str, notes: &str| updater::ChannelRelease {
+                version: ver.to_string(),
+                tag: tag.to_string(),
+                commit: commit.to_string(),
+                build: Some(25),
+                attempt: Some(1),
+                published_at: "2026-12-28T05:00:00Z".to_string(),
+                release_notes: notes.to_string(),
+                release_notes_url: Some(format!(
+                    "https://github.com/icexiv/icexiv-craft/releases/tag/{tag}"
+                )),
+                min_updater_version: "0.1.0".to_string(),
+                assets: std::collections::BTreeMap::new(),
+            };
+
+        let rel_v020 = make_release(
+            "0.2.0",
+            "v0.2.0",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "### 新增\n- 右下角更新提示卡片 ([d3b78de](https://github.com/icexiv/icexiv-craft/commit/d3b78de))\n",
+        );
+
+        let mut s = AppState::new_isolated(None);
+        s.isolated_mode = false;
+        s.config_path = cfg_path.clone();
+        s.incoming_update_release = Some(rel_v020.clone());
+        s.updater_state = state::UpdaterUiState::Available {
+            version: rel_v020.display_version(),
+            notes: rel_v020.release_notes.clone(),
+            filename: "icexiv-craft-helper-v0.2.0-linux-x86_64.tar.gz".to_string(),
+            size_bytes: 12_500_000,
+            source_label: "国内镜像".to_string(),
+            archive_url_label: "https://cdn.icexiv.top/releases/icexiv-craft/v0.2.0/pkg.tar.gz"
+                .to_string(),
+        };
+
+        assert!(s.should_show_update_card());
+        assert_eq!(s.update_card_title().as_deref(), Some("发现新版本 v0.2.0"));
+
+        // Dismiss -> persisted to config.json
+        s.update(Message::DismissUpdateCard);
+        assert!(s.is_current_update_dismissed());
+        assert!(!s.should_show_update_card());
+        assert_eq!(
+            s.config.dismissed_update_id.as_deref(),
+            Some("v0.2.0:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        // Reload config on a fresh state with the same release -> stays dismissed
+        let reloaded_cfg = crate::config::AppConfig::load_from(&cfg_path);
+        assert_eq!(
+            reloaded_cfg.dismissed_update_id.as_deref(),
+            Some("v0.2.0:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        let mut s2 = AppState::new_isolated(None);
+        s2.config = reloaded_cfg;
+        s2.incoming_update_release = Some(rel_v020.clone());
+        s2.updater_state = s.updater_state.clone();
+        assert!(
+            !s2.should_show_update_card(),
+            "same dismissed update must not re-pop on next launch"
+        );
+
+        // Clicking status bar pill re-opens the Update Card
+        s2.update(Message::ReopenUpdateCard);
+        assert!(s2.should_show_update_card());
+
+        // Newer release arrives -> pops again even without manual reopen
+        let rel_v030 = make_release(
+            "0.3.0",
+            "v0.3.0",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "### 修复\n- 下一版本修复\n",
+        );
+        s2.update_card_force_open = false;
+        s2.incoming_update_release = Some(rel_v030.clone());
+        s2.updater_state = state::UpdaterUiState::Available {
+            version: rel_v030.display_version(),
+            notes: rel_v030.release_notes.clone(),
+            filename: "icexiv-craft-helper-v0.3.0-linux-x86_64.tar.gz".to_string(),
+            size_bytes: 12_800_000,
+            source_label: "国内镜像".to_string(),
+            archive_url_label: "https://cdn.icexiv.top/releases/icexiv-craft/v0.3.0/pkg.tar.gz"
+                .to_string(),
+        };
+        assert!(
+            s2.should_show_update_card(),
+            "newer release must automatically pop even if older release was dismissed"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn fix824_headless_notifications_geometry_non_overlap_and_qa_pngs() {
+        let (w, h) = (1180u32, 820u32);
+        let bar_top = h as f32 - crate::ui::STATUS_BAR_HEIGHT;
+
+        let find_upper_cards = |out: &eframe::egui::FullOutput,
+                                p: crate::theme::Palette|
+         -> (eframe::egui::Rect, eframe::egui::Rect) {
+            let rects = render_audit::collect_rect_shapes(out);
+            let radius = eframe::egui::CornerRadius::same(crate::theme::RADIUS_CARD);
+            let main_left = crate::ui::SIDEBAR_WIDTH;
+            let mid_x = main_left + (w as f32 - main_left) * 0.44;
+            let mut candidates: Vec<eframe::egui::Rect> = rects
+                .into_iter()
+                .filter(|r| {
+                    r.fill == p.surface
+                        && r.stroke_color == p.border
+                        && r.corner_radius == radius
+                        && r.rect.min.x >= main_left
+                        && r.rect.height() >= 250.0
+                        && r.rect.width() < (w as f32 - main_left) * 0.75
+                })
+                .map(|r| r.rect)
+                .collect();
+            candidates.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+            let left = candidates
+                .iter()
+                .copied()
+                .find(|r| r.center().x < mid_x)
+                .expect("left upper card");
+            let right = candidates
+                .iter()
+                .copied()
+                .find(|r| r.center().x >= mid_x)
+                .expect("right upper card");
+            (left, right)
+        };
+
+        let incoming_release = updater::ChannelRelease {
+            version: "0.2.0".to_string(),
+            tag: "v0.2.0".to_string(),
+            commit: "940336b2168469100e4922330825716ed5b3c5c3".to_string(),
+            build: Some(26),
+            attempt: Some(1),
+            published_at: "2026-12-28T05:00:00Z".to_string(),
+            release_notes: "### 新增\n- 右下角版本更新提示卡片，发现新版本时不再引起主界面位移 ([d3b78de](https://github.com/icexiv/icexiv-craft/commit/d3b78de))\n- 内置更新日志查看器，支持点击提交编号跳转 GitHub ([66f6e1f](https://github.com/icexiv/icexiv-craft/commit/66f6e1f))\n\n### 修复\n- 区分需品质普通配方与收藏品配方的目标品质判定 ([940336b](https://github.com/icexiv/icexiv-craft/commit/940336b))\n".to_string(),
+            release_notes_url: Some("https://github.com/icexiv/icexiv-craft/releases/tag/v0.2.0".to_string()),
+            min_updater_version: "0.1.0".to_string(),
+            assets: std::collections::BTreeMap::new(),
+        };
+
+        // 0. Baseline light state without any notifications (to verify zero layout shift)
+        let mut baseline = AppState::audit_live_state(false, false);
+        let p_light = baseline.palette();
+        let (_, base_out) = render_audit::render_state_to_image(&mut baseline, w, h);
+        let (base_left, base_right) = find_upper_cards(&base_out, p_light);
+
+        // 1. Light theme: Version Update Card ONLY above bottom status bar (no generic toast)
+        let mut light_state = AppState::audit_live_state(false, false);
+        light_state.incoming_update_release = Some(incoming_release.clone());
+        light_state.updater_state = state::UpdaterUiState::Available {
+            version: incoming_release.display_version(),
+            notes: incoming_release.release_notes.clone(),
+            filename: "icexiv-craft-helper-v0.2.0-windows-x86_64.zip".to_string(),
+            size_bytes: 13_200_000,
+            source_label: "国内镜像".to_string(),
+            archive_url_label: "https://cdn.icexiv.top/releases/icexiv-craft/v0.2.0/pkg.zip"
+                .to_string(),
+        };
+
+        let (img_light, out_light) = render_audit::render_state_to_image(&mut light_state, w, h);
+        let (notif_left, notif_right) = find_upper_cards(&out_light, p_light);
+        assert!(
+            (base_left.min.y - notif_left.min.y).abs() <= 0.5
+                && (base_left.max.y - notif_left.max.y).abs() <= 0.5
+                && (base_right.min.y - notif_right.min.y).abs() <= 0.5
+                && (base_right.max.y - notif_right.max.y).abs() <= 0.5,
+            "showing bottom-right update card must cause zero layout shift on main cards"
+        );
+
+        let light_texts = render_audit::collect_text_shapes(&out_light);
+        let upd_title = light_texts
+            .iter()
+            .find(|t| t.text == "发现新版本 v0.2.0")
+            .expect("update card title must be visible");
+        let upd_btn = light_texts
+            .iter()
+            .find(|t| t.text == "立即更新")
+            .expect("update card primary action must be visible");
+        let _notes_btn = light_texts
+            .iter()
+            .find(|t| t.text == "更新内容")
+            .expect("update card changelog action must be visible");
+        let _later_btn = light_texts
+            .iter()
+            .find(|t| t.text == "稍后")
+            .expect("update card dismiss action must be visible");
+
+        assert!(
+            upd_title.rect.max.y < upd_btn.rect.min.y,
+            "update card title ({:?}) must sit above action row ({:?})",
+            upd_title.rect,
+            upd_btn.rect
+        );
+        assert!(
+            upd_btn.rect.max.y <= bar_top - 4.0,
+            "update card bottom ({}) must stay strictly above status bar top ({bar_top})",
+            upd_btn.rect.max.y
+        );
+
+        // 2. Dark theme: dismissed update pill next to v0.1.0 · <sha7> in status bar (no floating overlay)
+        let mut dark_state = AppState::audit_live_state(true, false);
+        dark_state.incoming_update_release = Some(incoming_release.clone());
+        dark_state.updater_state = light_state.updater_state.clone();
+        dark_state.update(Message::DismissUpdateCard);
+        let expected_ver = dark_state.version_badge_text();
+
+        let (img_dark, out_dark) = render_audit::render_state_to_image(&mut dark_state, w, h);
+        let dark_texts = render_audit::collect_text_shapes(&out_dark);
+        assert!(
+            dark_texts.iter().all(|t| t.text != "立即更新"),
+            "dismissed update card must not render when collapsed to status bar pill"
+        );
+        let bar_texts: Vec<_> = dark_texts
+            .iter()
+            .filter(|t| t.rect.min.y >= bar_top - 1.0 && t.rect.max.y <= h as f32 + 1.0)
+            .collect();
+        let pill_txt = bar_texts
+            .iter()
+            .find(|t| t.text == "有更新")
+            .expect("status bar must show dismissed update pill '有更新'");
+        let ver_txt = bar_texts
+            .iter()
+            .find(|t| t.text == expected_ver)
+            .expect("status bar must show version text next to update pill");
+        assert!(
+            pill_txt.rect.max.x + 4.0 <= ver_txt.rect.min.x,
+            "status bar update pill ({:?}) must sit cleanly to the left of version ({:?})",
+            pill_txt.rect,
+            ver_txt.rect
+        );
+
+        // 3. Light theme: Changelog modal showing formatted bullets and clickable commit hash pills
+        let mut modal_state = AppState::audit_live_state(false, false);
+        modal_state.incoming_update_release = Some(incoming_release);
+        modal_state.updater_state = light_state.updater_state.clone();
+        modal_state.update(Message::DismissUpdateCard);
+        modal_state.update(Message::OpenChangelogModal(
+            state::ChangelogModalTab::CurrentHistory,
+        ));
+
+        let (img_modal, out_modal) = render_audit::render_state_to_image(&mut modal_state, w, h);
+        let modal_texts = render_audit::collect_text_shapes(&out_modal);
+        assert!(
+            modal_texts.iter().any(|t| t.text == "更新日志"),
+            "changelog modal header must be visible"
+        );
+        assert!(
+            modal_texts.iter().any(|t| t.text == "新增"),
+            "changelog modal must render 新增 section"
+        );
+        let commit_pill = modal_texts
+            .iter()
+            .find(|t| t.text == "d3b78de")
+            .expect("changelog modal must render clickable commit hash pill d3b78de");
+        assert!(
+            modal_texts.iter().any(|t| t.text == "62af0d1"),
+            "changelog modal must render clickable commit hash pill 62af0d1"
+        );
+        assert!(
+            modal_texts.iter().any(|t| t.text == "80f8afb"),
+            "changelog modal must render clickable commit hash pill 80f8afb"
+        );
+        assert!(
+            modal_texts.iter().all(|t| !t.text.contains("覆盖层")),
+            "changelog modal must consistently use 浮层 rather than 覆盖层"
+        );
+
+        // Verify clicking the commit hash pill emits OpenUrl with the exact GitHub commit URL
+        let click_ctx = eframe::egui::Context::default();
+        crate::theme::setup_fonts(&click_ctx);
+        crate::theme::apply_theme(&click_ctx, modal_state.config.theme_mode);
+        let click_pos = commit_pill.rect.center();
+        let mut collected_urls: Vec<String> = Vec::new();
+        for frame_idx in 0..5 {
+            let mut raw = eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(w as f32, h as f32),
+                )),
+                time: Some((frame_idx + 1) as f64 * 0.016),
+                ..Default::default()
+            };
+            match frame_idx {
+                2 => {
+                    raw.events
+                        .push(eframe::egui::Event::PointerMoved(click_pos));
+                    raw.events.push(eframe::egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: eframe::egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: eframe::egui::Modifiers::NONE,
+                    });
+                }
+                3 => {
+                    raw.events
+                        .push(eframe::egui::Event::PointerMoved(click_pos));
+                    raw.events.push(eframe::egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: eframe::egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: eframe::egui::Modifiers::NONE,
+                    });
+                }
+                _ => {}
+            }
+            let out = click_ctx.run(raw, |ctx| {
+                ui::show(ctx, &mut modal_state);
+            });
+            for cmd in out.platform_output.commands {
+                if let eframe::egui::OutputCommand::OpenUrl(open) = cmd {
+                    collected_urls.push(open.url);
+                }
+            }
+        }
+        assert!(
+            collected_urls
+                .iter()
+                .any(|u| u == "https://github.com/icexiv/icexiv-craft/commit/d3b78de"),
+            "clicking commit hash pill must emit OpenUrl for commit d3b78de, got: {collected_urls:?}"
+        );
+
+        if let Ok(dump_dir) = std::env::var("ICEXIV_DUMP_FIX824_PNG_DIR") {
+            let dir = PathBuf::from(dump_dir);
+            std::fs::create_dir_all(&dir).expect("create fix824 dump dir");
+            img_light
+                .save(dir.join("fix824-update-card-light.png"))
+                .expect("save fix824-update-card-light.png");
+            img_dark
+                .save(dir.join("fix824-update-card-dark.png"))
+                .expect("save fix824-update-card-dark.png");
+            img_modal
+                .save(dir.join("fix824-changelog-modal-light.png"))
+                .expect("save fix824-changelog-modal-light.png");
+        }
     }
 }

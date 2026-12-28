@@ -6,7 +6,7 @@ use updater::{UpdateChannel, current_platform_key};
 
 use crate::config::{MirrorPreference, OverlayAnchor, OverlayPresetMode, ThemeMode};
 use crate::state::{
-    AppState, Message, PendingRetentionChange, SettingsTab, UpdaterUiState,
+    AppState, ChangelogModalTab, Message, PendingRetentionChange, SettingsTab, UpdaterUiState,
     format_character_button_label, friendly_model_display_name,
 };
 use crate::theme::{
@@ -1247,6 +1247,7 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                 .on_hover_text(version_tip);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                 let busy = matches!(
                     state.updater_state,
                     UpdaterUiState::Checking | UpdaterUiState::Downloading { .. }
@@ -1255,6 +1256,11 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                     let _ = disabled_button(ui, "检查中…", p);
                 } else if secondary_button(ui, "检查更新", p).clicked() {
                     actions.push(Message::CheckForUpdates);
+                }
+                if secondary_button(ui, "更新日志", p).clicked() {
+                    actions.push(Message::OpenChangelogModal(
+                        ChangelogModalTab::CurrentHistory,
+                    ));
                 }
             });
         });
@@ -1354,8 +1360,14 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                             .color(p.text_muted),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                             if primary_button(ui, "下载更新", p).clicked() {
                                 actions.push(Message::StartDownloadUpdate);
+                            }
+                            if secondary_button(ui, "更新内容", p).clicked() {
+                                actions.push(Message::OpenChangelogModal(
+                                    ChangelogModalTab::IncomingUpdate,
+                                ));
                             }
                         });
                     });

@@ -1,4 +1,5 @@
 pub mod live;
+pub mod notifications;
 pub mod settings;
 
 use eframe::egui;
@@ -8,11 +9,12 @@ use crate::chart::ChartSourceMode;
 use crate::icon_cache::{ItemIconCache, paint_item_icon_in_rect, resolve_recipe_icon_id};
 use crate::sim_sandbox::{SIM_CONDITIONS, SimRecipeKind, SimScene, sim_condition_label_cn};
 use crate::state::{
-    AppState, HistoryFilter, Message, NavPage, SettingsTab, format_history_timestamp,
+    AppState, ChangelogModalTab, HistoryFilter, Message, NavPage, SettingsTab,
+    format_history_timestamp,
 };
 use crate::theme::{
     Palette, RADIUS_CONTROL, RADIUS_PILL, SidebarIconKind, chip_button, condition_dot_color,
-    danger_frame, dot_badge, secondary_button, sidebar_icon_button_at,
+    dot_badge, secondary_button, sidebar_icon_button_at,
 };
 
 /// Fixed minimalist sidebar width (never folds or mutates across window widths).
@@ -34,9 +36,11 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
     let p = state.palette();
     let mut actions: Vec<Message> = Vec::new();
 
-    // Global desktop keyboard shortcut: Esc exits manual stats edit, Settings, or Replay
+    // Global desktop keyboard shortcut: Esc closes Changelog modal, exits manual stats edit, Settings, or Replay
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        if state.stats_editing {
+        if state.changelog_modal.is_some() {
+            actions.push(Message::CloseChangelogModal);
+        } else if state.stats_editing {
             actions.push(Message::CancelManualStatsEdit);
         } else if state.page == NavPage::Settings || state.chart_mode == ChartSourceMode::Replay {
             actions.push(Message::SelectLiveSession);
@@ -130,26 +134,6 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
             }
             ui.add_space(10.0);
 
-            if let Some(notice) = state.notice_banner.clone() {
-                let (frame, fg) = if notice.is_error {
-                    (danger_frame(p), p.danger)
-                } else {
-                    (crate::theme::accent_frame(p), p.accent_text)
-                };
-                frame.show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&notice.text).size(12.5).color(fg));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if secondary_button(ui, "关闭", p).clicked() {
-                                actions.push(Message::DismissBanner);
-                            }
-                        });
-                    });
-                });
-                ui.add_space(8.0);
-            }
-
             egui::ScrollArea::vertical()
                 .id_salt((
                     "central_scroll",
@@ -169,6 +153,11 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                     ui.add_space(6.0);
                 });
         });
+
+    // Bottom-right floating version update card (zero layout shift)
+    // and centered In-App Changelog Viewer Modal.
+    notifications::show_bottom_right_notifications(ctx, state, p, &mut actions);
+    notifications::show_changelog_modal(ctx, state, p, &mut actions);
 
     for msg in actions {
         state.update(msg);
@@ -209,9 +198,9 @@ fn render_status_bar(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        format!("Commit: {full_sha}\n点击复制版本信息")
+        format!("Commit: {full_sha}\n点击查看更新日志 · 右键复制版本信息")
     } else {
-        "点击复制版本信息".to_string()
+        "点击查看更新日志 · 右键复制版本信息".to_string()
     };
 
     ui.horizontal_centered(|ui| {
@@ -251,6 +240,57 @@ fn render_status_bar(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &
             .on_hover_text(&left_tip);
         }
 
+        // Quiet inline status-bar notice (replaces generic floating toasts & noisy top banners)
+        if let Some(ref notice) = state.notice_banner {
+            let notice_max_w = (ui.available_width() - 250.0).max(0.0);
+            if notice_max_w >= 80.0 {
+                ui.add(
+                    egui::Label::new(egui::RichText::new("·").size(10.8).color(p.text_muted))
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
+                let fg = if notice.is_error {
+                    p.danger
+                } else {
+                    p.text_secondary
+                };
+                let tip = if notice.is_error {
+                    format!("{}\n点击关闭", notice.text)
+                } else {
+                    notice.text.clone()
+                };
+                let sense = if notice.is_error {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                };
+                let mut dismissed = false;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(notice_max_w, STATUS_BAR_HEIGHT - 2.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let resp = ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(&notice.text).size(10.8).color(fg),
+                                )
+                                .truncate()
+                                .sense(sense),
+                            )
+                            .on_hover_text(tip);
+                        if notice.is_error && resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if notice.is_error && resp.clicked() {
+                            dismissed = true;
+                        }
+                    },
+                );
+                if dismissed {
+                    actions.push(Message::DismissBanner);
+                }
+            }
+        }
+
         // Bottom-right: clickable version + short commit hash with full SHA tooltip & copy feedback
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
@@ -287,8 +327,18 @@ fn render_status_bar(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &
             }
             let ver_resp = ver_resp.on_hover_text(version_tip);
             if ver_resp.clicked() {
+                actions.push(Message::OpenChangelogModal(
+                    ChangelogModalTab::CurrentHistory,
+                ));
+            } else if ver_resp.secondary_clicked() {
                 ui.ctx().copy_text(state.version_copy_text());
                 actions.push(Message::MarkVersionCopied);
+            }
+
+            if let Some(pill_resp) = notifications::status_bar_update_pill(ui, state, p)
+                && pill_resp.clicked()
+            {
+                actions.push(Message::ReopenUpdateCard);
             }
 
             if state.version_copied_at.is_some() {

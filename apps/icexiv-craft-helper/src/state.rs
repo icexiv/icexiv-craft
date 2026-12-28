@@ -151,6 +151,12 @@ impl HistoryFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangelogModalTab {
+    IncomingUpdate,
+    CurrentHistory,
+}
+
 #[derive(Debug, Clone)]
 pub struct NoticeBanner {
     pub text: String,
@@ -816,6 +822,11 @@ pub enum Message {
     SetTelemetryOptIn(bool),
     ToggleTelemetryPreview,
     DismissBanner,
+    DismissUpdateCard,
+    ReopenUpdateCard,
+    OpenChangelogModal(ChangelogModalTab),
+    SetChangelogModalTab(ChangelogModalTab),
+    CloseChangelogModal,
     MarkVersionCopied,
     // Interactive --sim sandbox controls (only emitted when state.sim_mode == true)
     SimSelectScene(SimScene),
@@ -893,6 +904,8 @@ pub struct AppState {
     // Updater & Telemetry
     pub updater_state: UpdaterUiState,
     pub last_available_update: Option<UpdateAvailable>,
+    pub incoming_update_release: Option<ChannelRelease>,
+    pub update_card_force_open: bool,
     pub staged_update: Option<StagedUpdate>,
     pub confirm_apply_update: bool,
     pub apply_update_error: Option<(String, Option<PathBuf>)>,
@@ -917,6 +930,7 @@ pub struct AppState {
     pub telemetry_preview_expanded: bool,
     wake_ctx_attached: bool,
     pub notice_banner: Option<NoticeBanner>,
+    pub changelog_modal: Option<ChangelogModalTab>,
     pub version_copied_at: Option<Instant>,
     // Async CDN + disk + memory FFXIV item icon cache
     pub icon_cache: ItemIconCache,
@@ -1112,6 +1126,8 @@ impl AppState {
             local_api_status: "已关闭（仅 127.0.0.1 回环，需手动开启）".to_string(),
             updater_state: UpdaterUiState::Idle,
             last_available_update: None,
+            incoming_update_release: None,
+            update_card_force_open: false,
             staged_update: None,
             confirm_apply_update: false,
             apply_update_error: None,
@@ -1132,7 +1148,8 @@ impl AppState {
             telemetry_preview_expanded: false,
             wake_ctx_attached: false,
             notice_banner: updated_from
-                .map(|v| NoticeBanner::info(format!("已从 v{v} 原子更新至当前版本"))),
+                .map(|v| NoticeBanner::info(format!("已从 v{v} 更新至当前版本"))),
+            changelog_modal: None,
             version_copied_at: None,
             icon_cache: if isolated_mode {
                 ItemIconCache::with_dir(
@@ -1518,6 +1535,113 @@ impl AppState {
 
     pub fn set_error_notice(&mut self, text: impl Into<String>) {
         self.notice_banner = Some(NoticeBanner::error(text));
+    }
+
+    /// Stable target identifier for the currently known incoming update release.
+    pub fn current_update_id(&self) -> Option<String> {
+        if let Some(ref rel) = self.incoming_update_release {
+            return Some(crate::changelog::update_target_id(
+                &rel.tag,
+                &rel.version,
+                &rel.commit,
+            ));
+        }
+        if let Some(ref avail) = self.last_available_update {
+            let rel = &avail.release;
+            return Some(crate::changelog::update_target_id(
+                &rel.tag,
+                &rel.version,
+                &rel.commit,
+            ));
+        }
+        match &self.updater_state {
+            UpdaterUiState::Available { version, .. }
+            | UpdaterUiState::Downloading { version, .. }
+            | UpdaterUiState::Staged { version, .. }
+            | UpdaterUiState::ManualOnly { version, .. } => Some(version.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn has_pending_update(&self) -> bool {
+        matches!(
+            self.updater_state,
+            UpdaterUiState::Available { .. }
+                | UpdaterUiState::Downloading { .. }
+                | UpdaterUiState::Staged { .. }
+                | UpdaterUiState::ManualOnly { .. }
+        )
+    }
+
+    pub fn is_current_update_dismissed(&self) -> bool {
+        if !self.has_pending_update() || self.update_card_force_open {
+            return false;
+        }
+        self.current_update_id().is_some_and(|id| {
+            self.config
+                .dismissed_update_id
+                .as_deref()
+                .is_some_and(|d| d == id)
+        })
+    }
+
+    pub fn should_show_update_card(&self) -> bool {
+        self.has_pending_update() && !self.is_current_update_dismissed()
+    }
+
+    pub fn update_card_title(&self) -> Option<String> {
+        let rel = self
+            .incoming_update_release
+            .as_ref()
+            .or_else(|| self.last_available_update.as_ref().map(|a| &a.release));
+        if let Some(r) = rel {
+            return Some(crate::changelog::format_update_card_title(
+                &r.version,
+                Some(&r.tag),
+                Some(&r.commit),
+            ));
+        }
+        match &self.updater_state {
+            UpdaterUiState::Available { version, .. }
+            | UpdaterUiState::Downloading { version, .. }
+            | UpdaterUiState::Staged { version, .. }
+            | UpdaterUiState::ManualOnly { version, .. } => Some(
+                crate::changelog::format_update_card_title(version, None, None),
+            ),
+            _ => None,
+        }
+    }
+
+    pub fn incoming_release_notes(&self) -> Option<&str> {
+        if let Some(ref rel) = self.incoming_update_release
+            && !rel.release_notes.trim().is_empty()
+        {
+            return Some(rel.release_notes.as_str());
+        }
+        if let Some(ref avail) = self.last_available_update
+            && !avail.release.release_notes.trim().is_empty()
+        {
+            return Some(avail.release.release_notes.as_str());
+        }
+        if let UpdaterUiState::Available { notes, .. } = &self.updater_state
+            && !notes.trim().is_empty()
+        {
+            return Some(notes.as_str());
+        }
+        None
+    }
+
+    pub fn incoming_release_notes_url(&self) -> Option<&str> {
+        self.incoming_update_release
+            .as_ref()
+            .and_then(|r| r.release_notes_url.as_deref())
+            .or_else(|| {
+                self.last_available_update
+                    .as_ref()
+                    .and_then(|a| a.release.release_notes_url.as_deref())
+            })
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://"))
     }
 
     /// Expire transient UI timers (4s auto-dismiss for normal notices, 3s stats sync pulse,
@@ -3903,6 +4027,36 @@ impl AppState {
             Message::DismissBanner => {
                 self.notice_banner = None;
             }
+            Message::DismissUpdateCard => {
+                if let Some(id) = self.current_update_id() {
+                    self.config.dismissed_update_id = Some(id);
+                    self.persist_config();
+                }
+                self.update_card_force_open = false;
+                self.confirm_apply_update = false;
+            }
+            Message::ReopenUpdateCard => {
+                self.update_card_force_open = true;
+            }
+            Message::OpenChangelogModal(tab) => {
+                let effective_tab = if tab == ChangelogModalTab::IncomingUpdate
+                    && !self.has_pending_update()
+                    && self.incoming_release_notes().is_none()
+                {
+                    ChangelogModalTab::CurrentHistory
+                } else {
+                    tab
+                };
+                self.changelog_modal = Some(effective_tab);
+            }
+            Message::SetChangelogModalTab(tab) => {
+                if self.changelog_modal.is_some() {
+                    self.changelog_modal = Some(tab);
+                }
+            }
+            Message::CloseChangelogModal => {
+                self.changelog_modal = None;
+            }
             Message::MarkVersionCopied => {
                 self.version_copied_at = Some(Instant::now());
             }
@@ -4768,7 +4922,7 @@ impl AppState {
                         }
                         Err((false, err)) => {
                             self.model_status_banner =
-                                Some(format!("下载模型失败: {}", sanitize_model_error(&err)));
+                                Some(format!("下载模型失败：{}", sanitize_model_error(&err)));
                         }
                     }
                 }
@@ -4776,12 +4930,16 @@ impl AppState {
                     Ok(UpdateCheckOutcome::UpToDate { .. }) => {
                         if !silent {
                             self.last_available_update = None;
+                            self.incoming_update_release = None;
+                            self.update_card_force_open = false;
                             self.updater_state = UpdaterUiState::UpToDate;
                         }
                     }
                     Ok(UpdateCheckOutcome::UnpublishedChannel(ch)) => {
                         if !silent {
                             self.last_available_update = None;
+                            self.incoming_update_release = None;
+                            self.update_card_force_open = false;
                             self.updater_state =
                                 UpdaterUiState::Error(format!("{}通道尚未发布版本", ch.label()));
                         }
@@ -4799,15 +4957,24 @@ impl AppState {
                                 avail.asset.url.clone()
                             },
                         };
+                        self.incoming_update_release = Some(avail.release.clone());
                         self.last_available_update = Some(*avail);
                         self.updater_state = st;
+                        if !silent {
+                            self.update_card_force_open = true;
+                        }
                     }
                     Ok(UpdateCheckOutcome::ManualUpdateOnly { release, reason }) => {
                         self.last_available_update = None;
+                        let rel = *release;
                         self.updater_state = UpdaterUiState::ManualOnly {
-                            version: release.display_version(),
+                            version: rel.display_version(),
                             reason: reason.message(),
                         };
+                        self.incoming_update_release = Some(rel);
+                        if !silent {
+                            self.update_card_force_open = true;
+                        }
                     }
                     Err(e) => {
                         if !silent {
@@ -5159,6 +5326,7 @@ impl AppState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn has_update_badge(&self) -> Option<String> {
         match &self.updater_state {
             UpdaterUiState::Available { version, .. }

@@ -325,6 +325,8 @@ pub struct AppConfig {
     pub crafter_stats: Option<LegacyCrafterStatsConfig>,
     pub update_channel: UpdateChannel,
     pub mirror_preference: MirrorPreference,
+    #[serde(default)]
+    pub dismissed_update_id: Option<String>,
     pub chart_show_durability: bool,
     pub chart_show_cp: bool,
     pub history_enabled: bool,
@@ -378,6 +380,7 @@ impl Default for AppConfig {
             crafter_stats: None,
             update_channel: UpdateChannel::Stable,
             mirror_preference: MirrorPreference::CnFirst,
+            dismissed_update_id: None,
             chart_show_durability: false,
             chart_show_cp: false,
             history_enabled: true,

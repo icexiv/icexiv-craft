@@ -347,29 +347,30 @@ class ReleaseScriptTests(unittest.TestCase):
             self.assertNotIn("#19", parsed["channels"]["dev"]["release_notes"])
 
     def test_effective_build_number_migration_offset_is_monotonic_and_synced(self) -> None:
-        self.assertEqual(release.LEGACY_BUILD_NUMBER_OFFSET, 10)
+        self.assertEqual(release.LEGACY_BUILD_NUMBER_OFFSET, 100)
         b1 = release.effective_build_number(1)
         b2 = release.effective_build_number(2)
         b3 = release.effective_build_number(3)
-        # Legacy icexiv/icexiv-craft-helper published up to dev build 3.
-        self.assertGreater(b1, 3)
-        self.assertEqual(b1, 11)
-        self.assertEqual(b2, 12)
-        self.assertEqual(b3, 13)
+        # Original release-client.yml reached run_number 33 (effective build 43) before splitting build-client.yml.
+        self.assertGreater(b1, 43)
+        self.assertEqual(b1, 101)
+        self.assertEqual(b2, 102)
+        self.assertEqual(b3, 103)
         for bad in (0, -1, True):
             with self.assertRaises(ValueError):
                 release.effective_build_number(bad)
 
-        workflow = (REPO_ROOT / ".github" / "workflows" / "release-client.yml").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn(
-            f"legacy_build_offset={release.LEGACY_BUILD_NUMBER_OFFSET}",
-            workflow,
-        )
-        self.assertIn('--build "${{ needs.plan.outputs.build }}"', workflow)
-        self.assertNotIn('--build "$GITHUB_RUN_NUMBER"', workflow)
-        self.assertNotIn("ICEXIV_CRAFT_HELPER_BUILD_NUMBER: ${{ github.run_number }}", workflow)
+        for wf_name in ("build-client.yml", "release-client.yml"):
+            workflow = (REPO_ROOT / ".github" / "workflows" / wf_name).read_text(
+                encoding="utf-8"
+            )
+            self.assertIn(
+                f"legacy_build_offset={release.LEGACY_BUILD_NUMBER_OFFSET}",
+                workflow,
+            )
+            self.assertIn('--build "${{ needs.plan.outputs.build }}"', workflow)
+            self.assertNotIn('--build "$GITHUB_RUN_NUMBER"', workflow)
+            self.assertNotIn("ICEXIV_CRAFT_HELPER_BUILD_NUMBER: ${{ github.run_number }}", workflow)
 
     def test_macos_bundle_uses_effective_build_number_and_numeric_short_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -448,50 +449,437 @@ class ReleaseScriptTests(unittest.TestCase):
             [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
         )
 
-    def test_release_client_workflow_dev_build_overwrite_and_macos_latest(self) -> None:
-        workflow = (REPO_ROOT / ".github" / "workflows" / "release-client.yml").read_text(
+    def test_decoupled_client_workflows_runner_hygiene_and_nonblocking_mirror(self) -> None:
+        build_wf = (REPO_ROOT / ".github" / "workflows" / "build-client.yml").read_text(
             encoding="utf-8"
         )
-        # Keep macos-latest; never pin macos-15 or other numeric runner labels.
-        self.assertIsNone(re.search(r"macos-\d+", workflow))
-        self.assertEqual(len(re.findall(r"runs-on:\s*macos-latest\b", workflow)), 1)
-        self.assertEqual(len(re.findall(r"os:\s*macos-latest\b", workflow)), 0)
-        self.assertIn("targets: aarch64-apple-darwin, x86_64-apple-darwin", workflow)
-        self.assertIn("name: macos-aarch64", workflow)
-        self.assertIn("name: macos-x86_64", workflow)
+        release_wf = (REPO_ROOT / ".github" / "workflows" / "release-client.yml").read_text(
+            encoding="utf-8"
+        )
+        ci_wf = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+
+        # Security: NEVER use self-hosted runners in ci.yml or pull_request workflows.
+        self.assertNotIn("self-hosted", ci_wf)
+        self.assertNotIn("pull_request:", build_wf)
+        self.assertNotIn("pull_request:", release_wf)
+
+        # Decoupling: build-client handles main push + workflow_call; release-client handles v* tags only.
+        self.assertIn("branches: [main]", build_wf)
+        self.assertIn("workflow_call:", build_wf)
+        self.assertNotIn('tags: ["v*"]', build_wf)
+        self.assertIn('tags: ["v*"]', release_wf)
+        self.assertNotIn("branches: [main]", release_wf)
+
+        # Mac mini self-hosted runner with repo variable override and macos-15 hosted fallback.
+        self.assertIn("vars.MACOS_RELEASE_RUNNER", build_wf)
+        self.assertIn('["self-hosted","macOS","ARM64","icexiv-craft-release"]', build_wf)
+        self.assertIn("macos-15", build_wf)
+        self.assertIn("macos-latest", build_wf)
+        self.assertIn("runs-on: ${{ fromJSON(needs.plan.outputs.macos_runs_on) }}", build_wf)
+        self.assertIn("/usr/bin/xcrun --sdk macosx --show-sdk-path", build_wf)
+        self.assertIn("rustup target add aarch64-apple-darwin x86_64-apple-darwin", build_wf)
+        self.assertIn("rm -rf dist && mkdir -p dist", build_wf)
+        self.assertIn("targets: aarch64-apple-darwin, x86_64-apple-darwin", build_wf)
+        self.assertIn("name: macos-aarch64", build_wf)
+        self.assertIn("name: macos-x86_64", build_wf)
+
+        # Channel-neutral binary compilation for lossless zero-rebuild promotion.
+        self.assertIn(
+            "ICEXIV_CRAFT_HELPER_BUILD_VERSION: ${{ needs.plan.outputs.binary_version }}",
+            build_wf,
+        )
+        self.assertIn(
+            "ICEXIV_CRAFT_HELPER_BUILD_CHANNEL: ${{ needs.plan.outputs.binary_channel }}",
+            build_wf,
+        )
+        self.assertIn('--binary-version "${{ needs.plan.outputs.binary_version }}"', build_wf)
+        self.assertIn('--binary-channel "${{ needs.plan.outputs.binary_channel }}"', build_wf)
+        self.assertIn("ICEXIV_CRAFT_HELPER_BUILD_TIMESTAMP:", build_wf)
 
         # Fixed dev-build version (no commit hash or build number in archive filename).
-        self.assertIn('version="dev-build"', workflow)
-        self.assertNotIn('version="dev-${GITHUB_SHA::7}', workflow)
-        self.assertIn("ICEXIV_CRAFT_HELPER_BUILD_TIMESTAMP:", workflow)
+        self.assertIn('version="dev-build"', build_wf)
+        self.assertNotIn('version="dev-${GITHUB_SHA::7}', build_wf)
 
         # Clear previous dev-build assets BEFORE softprops/action-gh-release uploads new assets.
-        clear_idx = workflow.index("Clear previous dev-build release assets")
-        delete_idx = workflow.index("deleteReleaseAsset")
-        upload_idx = workflow.index("uses: softprops/action-gh-release@v2")
+        clear_idx = build_wf.index("Clear previous dev-build release assets")
+        delete_idx = build_wf.index("deleteReleaseAsset")
+        upload_idx = build_wf.index("uses: softprops/action-gh-release@v2")
         self.assertLess(clear_idx, delete_idx)
         self.assertLess(delete_idx, upload_idx)
 
         # Dynamic Release title (without build counter) and body_path + Actions run URL wired for dev-build updates.
-        self.assertIn('release_name="icexiv-craft-helper dev-build (${GITHUB_SHA::7})"', workflow)
-        self.assertNotIn("· #${build_number}", workflow)
+        self.assertIn('release_name="icexiv-craft-helper dev-build (${commit::7})"', build_wf)
+        self.assertNotIn("· #${build_number}", build_wf)
         self.assertIn(
             '--workflow-run-url "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"',
-            workflow,
+            build_wf,
         )
-        self.assertIn("name: ${{ needs.plan.outputs.release_name }}", workflow)
-        self.assertIn("body_path:", workflow)
-        self.assertIn("manifest/release-body.md", workflow)
+        self.assertIn("name: ${{ needs.plan.outputs.release_name }}", build_wf)
+        self.assertIn("body_path: manifest/release-body.md", build_wf)
+        self.assertIn("generate_release_notes: false", build_wf)
         self.assertEqual(
-            workflow.count("icexiv-craft-helper.app/Contents/Resources/icexiv-craft-helper.icns"),
+            build_wf.count("icexiv-craft-helper.app/Contents/Resources/icexiv-craft-helper.icns"),
             2,
         )
-        # Changelog wiring for both dev and stable channels.
-        self.assertIn("--changelog apps/icexiv-craft-helper/CHANGELOG.md", workflow)
-        self.assertIn("--channel stable", workflow)
-        self.assertIn("--channel dev", workflow)
-        self.assertIn("body_path: manifest/release-body.md", workflow)
-        self.assertIn("generate_release_notes: false", workflow)
+        self.assertIn("--changelog apps/icexiv-craft-helper/CHANGELOG.md", build_wf)
+        self.assertIn("--channel stable", build_wf)
+        self.assertIn("--channel dev", build_wf)
+
+        # release-client.yml promote fast-path + fallback workflow_call wiring.
+        self.assertIn("force_rebuild:", release_wf)
+        self.assertIn("scripts/release.py check-promote", release_wf)
+        self.assertIn("scripts/release.py promote-assets", release_wf)
+        self.assertIn("uses: ./.github/workflows/build-client.yml", release_wf)
+        self.assertIn("--changelog apps/icexiv-craft-helper/CHANGELOG.md", release_wf)
+
+        # Non-blocking mirror job conditions in BOTH workflows (optional macOS failure must not skip CDN mirror).
+        self.assertIn(
+            "if: always() && !cancelled() && needs.plan.result == 'success' && needs.release.result == 'success'",
+            build_wf,
+        )
+        self.assertIn(
+            "if: always() && !cancelled() && needs.plan.result == 'success' && needs.promote.result == 'success'",
+            release_wf,
+        )
+
+    def _build_dev_release_fixture(
+        self,
+        tmp: Path,
+        *,
+        commit: str,
+        binary_version: str | None = "0.2.0",
+        binary_channel: str | None = "stable",
+        include_platforms: tuple[str, ...] = release.PLATFORMS,
+        inject_macos_symlink: bool = False,
+    ) -> tuple[Path, Path, dict, dict[str, bytes]]:
+        dev_dist = tmp / "dev-assets"
+        bin_payloads: dict[str, bytes] = {}
+        for plat in include_platforms:
+            t = tmp / f"target-{plat}"
+            t.mkdir(parents=True, exist_ok=True)
+            bin_name = (
+                "icexiv-craft-helper.exe"
+                if plat.startswith("windows")
+                else "icexiv-craft-helper"
+            )
+            payload = f"channel-neutral-binary-{plat}-{commit[:7]}".encode()
+            bin_payloads[plat] = payload
+            (t / bin_name).write_bytes(payload)
+            with mock.patch.dict(os.environ, {"BUILD_NUMBER": "101"}, clear=False):
+                archive = release.package(t, plat, "dev-build", dev_dist, strip_binary=False)
+            if inject_macos_symlink and plat == "macos-aarch64":
+                # Re-wrap with an extra symlink entry to prove promote preserves symlinks verbatim.
+                tmp_tar = archive.with_suffix(".symlink.tmp")
+                with tarfile.open(archive, "r:gz") as src_tf, tarfile.open(tmp_tar, "w:gz") as dst_tf:
+                    for member in src_tf.getmembers():
+                        fp = src_tf.extractfile(member) if member.isfile() else None
+                        dst_tf.addfile(member, fp)
+                    sym = tarfile.TarInfo("icexiv-craft-helper.app/Contents/Resources/current-icon.icns")
+                    sym.type = tarfile.SYMTYPE
+                    sym.linkname = "icexiv-craft-helper.icns"
+                    sym.mode = 0o777
+                    dst_tf.addfile(sym)
+                tmp_tar.replace(archive)
+
+        manifest = release.build_manifest(
+            dev_dist,
+            channel="dev",
+            commit=commit,
+            version="dev-build",
+            tag="dev-build",
+            build=101,
+            attempt=1,
+            published_at="2026-12-28T12:00:00Z",
+            release_notes=f"Dev 构建（{commit[:7]}）",
+            binary_version=binary_version,
+            binary_channel=binary_channel,
+        )
+        manifest_path = dev_dist / "icexiv-craft-helper.json"
+        release.write_manifest_atomic(manifest_path, manifest)
+        return dev_dist, manifest_path, manifest, bin_payloads
+
+    def test_evaluate_promote_candidate_and_cli_check_promote(self) -> None:
+        commit = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _, manifest_path, manifest, _ = self._build_dev_release_fixture(
+                tmp,
+                commit=commit,
+                binary_version="0.2.0",
+                binary_channel="stable",
+            )
+
+            ok, reason = release.evaluate_promote_candidate(
+                manifest, expected_commit=commit, target_version="0.2.0"
+            )
+            self.assertTrue(ok, reason)
+            self.assertEqual(
+                release.main(
+                    [
+                        "check-promote",
+                        "--manifest",
+                        str(manifest_path),
+                        "--commit",
+                        commit,
+                        "--version",
+                        "0.2.0",
+                    ]
+                ),
+                0,
+            )
+
+            # Reject commit mismatch.
+            ok, reason = release.evaluate_promote_candidate(
+                manifest, expected_commit="f" * 40, target_version="0.2.0"
+            )
+            self.assertFalse(ok)
+            self.assertIn("commit mismatch", reason)
+
+            # Reject binary_version mismatch.
+            ok, reason = release.evaluate_promote_candidate(
+                manifest, expected_commit=commit, target_version="0.3.0"
+            )
+            self.assertFalse(ok)
+            self.assertIn("binary_version mismatch", reason)
+
+            # Reject legacy/pre-refactor dev-build manifest lacking binary_version/binary_channel.
+            legacy_manifest = json.loads(json.dumps(manifest))
+            legacy_manifest["channels"]["dev"].pop("binary_version")
+            legacy_manifest["channels"]["dev"].pop("binary_channel")
+            ok, reason = release.evaluate_promote_candidate(
+                legacy_manifest, expected_commit=commit, target_version="0.2.0"
+            )
+            self.assertFalse(ok)
+            self.assertIn("binary_version mismatch", reason)
+
+            # Reject binary compiled with BUILD_CHANNEL=dev.
+            dev_ch_manifest = json.loads(json.dumps(manifest))
+            dev_ch_manifest["channels"]["dev"]["binary_channel"] = "dev"
+            ok, reason = release.evaluate_promote_candidate(
+                dev_ch_manifest, expected_commit=commit, target_version="0.2.0"
+            )
+            self.assertFalse(ok)
+            self.assertIn("binary_channel mismatch", reason)
+
+            # Reject when any macOS archive is missing (only 3 of 4 platforms).
+            missing_macos = json.loads(json.dumps(manifest))
+            missing_macos["channels"]["dev"]["assets"].pop("macos-x86_64")
+            ok, reason = release.evaluate_promote_candidate(
+                missing_macos, expected_commit=commit, target_version="0.2.0"
+            )
+            self.assertFalse(ok)
+            self.assertIn("macos-x86_64", reason)
+            missing_path = tmp / "missing-macos.json"
+            release.write_manifest_atomic(missing_path, missing_macos)
+            self.assertEqual(
+                release.main(
+                    [
+                        "check-promote",
+                        "--manifest",
+                        str(missing_path),
+                        "--commit",
+                        commit,
+                        "--version",
+                        "0.2.0",
+                    ]
+                ),
+                2,
+            )
+
+    def test_promote_assets_repackages_all_platforms_preserves_macos_perms_and_builds_manifest(
+        self,
+    ) -> None:
+        commit = "1234567890abcdef1234567890abcdef12345678"
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            dev_dist, dev_manifest_path, dev_manifest, payloads = (
+                self._build_dev_release_fixture(
+                    tmp,
+                    commit=commit,
+                    binary_version="0.2.0",
+                    binary_channel="stable",
+                    inject_macos_symlink=True,
+                )
+            )
+            changelog = tmp / "CHANGELOG.md"
+            changelog.write_text(
+                "# 更新日志\n\n"
+                "## [0.2.0] - 2026-12-29\n\n"
+                "### 新增\n"
+                "- 零重编译同提交晋升正式发布\n",
+                encoding="utf-8",
+            )
+            out_dir = tmp / "promoted-dist"
+            manifest_out = tmp / "manifest" / "manifest.json"
+            body_out = tmp / "manifest" / "release-body.md"
+            notes_out = tmp / "manifest" / "release-notes.txt"
+
+            rc = release.main(
+                [
+                    "promote-assets",
+                    "--source-dir",
+                    str(dev_dist),
+                    "--dev-manifest",
+                    str(dev_manifest_path),
+                    "--commit",
+                    commit,
+                    "--version",
+                    "0.2.0",
+                    "--tag",
+                    "v0.2.0",
+                    "--build",
+                    "134",
+                    "--attempt",
+                    "1",
+                    "--published-at",
+                    "2026-12-29T08:00:00Z",
+                    "--changelog",
+                    str(changelog),
+                    "--output-dir",
+                    str(out_dir),
+                    "--manifest-output",
+                    str(manifest_out),
+                    "--body-output",
+                    str(body_out),
+                    "--notes-output",
+                    str(notes_out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            formal_manifest = json.loads(manifest_out.read_text(encoding="utf-8"))
+            self.assertEqual(
+                formal_manifest,
+                json.loads((out_dir / "icexiv-craft-helper.json").read_text(encoding="utf-8")),
+            )
+            stable = formal_manifest["channels"]["stable"]
+            self.assertIsNone(formal_manifest["channels"]["dev"])
+            self.assertEqual(stable["version"], "0.2.0")
+            self.assertEqual(stable["tag"], "v0.2.0")
+            self.assertEqual(stable["commit"], commit)
+            self.assertEqual(stable["build"], 134)
+            self.assertEqual(stable["attempt"], 1)
+            self.assertEqual(stable["binary_version"], "0.2.0")
+            self.assertEqual(stable["binary_channel"], "stable")
+            self.assertIn("零重编译同提交晋升正式发布", stable["release_notes"])
+            self.assertEqual(
+                body_out.read_text(encoding="utf-8").strip(),
+                stable["release_notes"],
+            )
+            self.assertEqual(
+                notes_out.read_text(encoding="utf-8").strip(),
+                stable["release_notes"],
+            )
+
+            dev_assets = dev_manifest["channels"]["dev"]["assets"]
+            self.assertEqual(set(stable["assets"].keys()), set(release.PLATFORMS))
+
+            # Linux & Windows archives are copied cleanly with identical SHA-256 and renamed filenames.
+            for plat in ("linux-x86_64", "windows-x86_64"):
+                entry = stable["assets"][plat]
+                expected_name = release.expected_archive_filename(plat, "0.2.0")
+                self.assertEqual(entry["filename"], expected_name)
+                promoted_file = out_dir / expected_name
+                self.assertTrue(promoted_file.is_file())
+                self.assertEqual(entry["sha256"], dev_assets[plat]["sha256"])
+                self.assertEqual(entry["sha256"], release.sha256_file(promoted_file))
+                self.assertEqual(entry["size"], promoted_file.stat().st_size)
+                self.assertEqual(
+                    entry["url"],
+                    f"https://cdn.icexiv.top/releases/icexiv-craft/v0.2.0/{expected_name}",
+                )
+
+            # macOS .app.tar.gz archives update Info.plist while preserving 0o755 +x, symlinks, and exact binary bytes.
+            for plat in ("macos-aarch64", "macos-x86_64"):
+                entry = stable["assets"][plat]
+                expected_name = release.expected_archive_filename(plat, "0.2.0")
+                self.assertEqual(entry["filename"], expected_name)
+                promoted_file = out_dir / expected_name
+                self.assertTrue(promoted_file.is_file())
+                self.assertEqual(entry["sha256"], release.sha256_file(promoted_file))
+                self.assertEqual(entry["size"], promoted_file.stat().st_size)
+
+                with tarfile.open(promoted_file, "r:gz") as tf:
+                    members = {m.name: m for m in tf.getmembers()}
+                    plist_member = members["icexiv-craft-helper.app/Contents/Info.plist"]
+                    plist = plistlib.loads(tf.extractfile(plist_member).read())
+                    self.assertEqual(plist["CFBundleShortVersionString"], "0.2.0")
+                    self.assertEqual(plist["CFBundleVersion"], "134")
+                    self.assertEqual(plist["CFBundleIdentifier"], "top.icexiv.craft-helper")
+                    self.assertEqual(plist["CFBundleIconFile"], "icexiv-craft-helper.icns")
+
+                    bin_member = members[
+                        "icexiv-craft-helper.app/Contents/MacOS/icexiv-craft-helper"
+                    ]
+                    self.assertEqual(bin_member.mode & 0o777, 0o755)
+                    self.assertEqual(tf.extractfile(bin_member).read(), payloads[plat])
+
+                    icon_member = members[
+                        "icexiv-craft-helper.app/Contents/Resources/icexiv-craft-helper.icns"
+                    ]
+                    self.assertTrue(icon_member.isfile())
+
+                    if plat == "macos-aarch64":
+                        sym_member = members[
+                            "icexiv-craft-helper.app/Contents/Resources/current-icon.icns"
+                        ]
+                        self.assertTrue(sym_member.issym())
+                        self.assertEqual(sym_member.linkname, "icexiv-craft-helper.icns")
+
+    def test_promote_assets_rejects_sha256_mismatch_and_missing_changelog(self) -> None:
+        commit = "abcdef0123456789abcdef0123456789abcdef01"
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            dev_dist, _, dev_manifest, _ = self._build_dev_release_fixture(
+                tmp,
+                commit=commit,
+                binary_version="0.2.0",
+                binary_channel="stable",
+            )
+            changelog = tmp / "CHANGELOG.md"
+            changelog.write_text(
+                "# 更新日志\n\n## [0.2.0] - 2026-12-29\n\n### 修复\n- 校验测试\n",
+                encoding="utf-8",
+            )
+
+            # Corrupt 1 byte of the Windows archive (keeping identical file size) -> must fail SHA-256 check!
+            win_file = dev_dist / release.expected_archive_filename("windows-x86_64", "dev-build")
+            raw = bytearray(win_file.read_bytes())
+            raw[-1] ^= 0xFF
+            win_file.write_bytes(bytes(raw))
+
+            out_dir = tmp / "promoted-bad"
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                release.promote_assets(
+                    dev_dist,
+                    dev_manifest=dev_manifest,
+                    commit=commit,
+                    version="0.2.0",
+                    tag="v0.2.0",
+                    build=135,
+                    published_at="2026-12-29T08:00:00Z",
+                    output_dir=out_dir,
+                    changelog_path=changelog,
+                )
+            self.assertFalse((out_dir / "icexiv-craft-helper.json").exists())
+
+            # Missing changelog section must fail before promoting.
+            empty_cl = tmp / "EMPTY_CHANGELOG.md"
+            empty_cl.write_text("# 更新日志\n\n## [Unreleased]\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"Missing or empty changelog section \[0\.2\.0\]"):
+                release.promote_assets(
+                    dev_dist,
+                    dev_manifest=dev_manifest,
+                    commit=commit,
+                    version="0.2.0",
+                    tag="v0.2.0",
+                    build=135,
+                    published_at="2026-12-29T08:00:00Z",
+                    output_dir=tmp / "promoted-nocl",
+                    changelog_path=empty_cl,
+                )
 
     def test_app_changelog_exists_and_has_valid_release_sections(self) -> None:
         self.assertTrue(

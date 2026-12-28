@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
+import io
 import json
 import os
 import plistlib
@@ -36,10 +38,14 @@ DEV_FIXED_VERSIONS = ("dev-build", "dev")
 DEFAULT_CDN_BASE_URL = "https://cdn.icexiv.top/releases/icexiv-craft"
 DEFAULT_GITHUB_REPO = "icexiv/icexiv-craft"
 DEFAULT_MIN_UPDATER_VERSION = "0.1.0"
-# Historical migration offset: legacy repo icexiv/icexiv-craft-helper published
-# dev build 3 to https://icexiv.top/downloads/icexiv-craft-helper.json before
-# migrating to icexiv/icexiv-craft where github.run_number restarted at 1.
-LEGACY_BUILD_NUMBER_OFFSET = 10
+# Historical migration offset:
+# 1. Legacy repo icexiv/icexiv-craft-helper published up to dev build 3 before migrating.
+# 2. Original release-client.yml in icexiv/icexiv-craft reached github.run_number 33
+#    (effective build 43 with +10 offset) before splitting out build-client.yml.
+# Because GitHub Actions github.run_number restarts at 1 for a new workflow file,
+# a +100 offset guarantees build-client.yml run #1 emits build 101 (> 43) and stays
+# strictly monotonically increasing for mirror_release.py and the client updater.
+LEGACY_BUILD_NUMBER_OFFSET = 100
 REPO_ROOT = Path(__file__).resolve().parents[1]
 APP_ASSETS_DIR = REPO_ROOT / "apps" / "icexiv-craft-helper" / "assets"
 APP_CHANGELOG_PATH = REPO_ROOT / "apps" / "icexiv-craft-helper" / "CHANGELOG.md"
@@ -99,14 +105,18 @@ def expected_archive_filename(platform: str, version: str) -> str:
     return f"{stem}.tar.gz"
 
 
-def _workspace_package_version() -> str:
-    cargo_toml = REPO_ROOT / "Cargo.toml"
+def workspace_package_version(repo_root: Path = REPO_ROOT) -> str:
+    cargo_toml = repo_root / "Cargo.toml"
     if cargo_toml.is_file():
         data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
         ws_ver = data.get("workspace", {}).get("package", {}).get("version")
         if isinstance(ws_ver, str) and ws_ver.strip():
             return ws_ver.strip().split("-")[0]
     return "0.1.0"
+
+
+def _workspace_package_version() -> str:
+    return workspace_package_version()
 
 
 def _macos_short_version(version: str) -> str:
@@ -639,6 +649,8 @@ def build_manifest(
     github_repo: str = DEFAULT_GITHUB_REPO,
     cdn_base_url: str = DEFAULT_CDN_BASE_URL,
     min_updater_version: str = DEFAULT_MIN_UPDATER_VERSION,
+    binary_version: str | None = None,
+    binary_channel: str | None = None,
     existing_manifest: dict | None = None,
 ) -> dict:
     if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
@@ -710,7 +722,352 @@ def build_manifest(
     }
     if attempt is not None:
         channel_entry["attempt"] = attempt
+    if binary_version is not None:
+        cleaned_bv = binary_version.strip().lstrip("v")
+        if not cleaned_bv or not re.fullmatch(r"[A-Za-z0-9._+-]+", cleaned_bv):
+            raise ValueError(f"invalid binary_version: {binary_version!r}")
+        channel_entry["binary_version"] = cleaned_bv
+    if binary_channel is not None:
+        if binary_channel not in CHANNELS:
+            raise ValueError(f"invalid binary_channel: {binary_channel!r}")
+        channel_entry["binary_channel"] = binary_channel
     manifest["channels"][channel] = channel_entry
+    return manifest
+
+
+def _normalize_tar_member_name(name: str) -> str:
+    cleaned = name.replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.rstrip("/")
+
+
+def _validate_safe_archive_path(name: str) -> str:
+    cleaned = name.replace("\\", "/")
+    if not cleaned or cleaned.startswith("/") or ":" in cleaned:
+        raise ValueError(f"unsafe archive member path: {name!r}")
+    parts = [p for p in cleaned.split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError(f"unsafe archive member path: {name!r}")
+    return "/".join(parts)
+
+
+def evaluate_promote_candidate(
+    manifest: dict,
+    *,
+    expected_commit: str,
+    target_version: str,
+    required_platforms: tuple[str, ...] = PLATFORMS,
+) -> tuple[bool, str]:
+    """Check whether a dev-build manifest can be promoted losslessly to a formal stable release."""
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", expected_commit):
+        return (False, f"invalid expected commit SHA: {expected_commit!r}")
+    normalized_target = target_version.strip().lstrip("v")
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?", normalized_target):
+        return (False, f"invalid target version: {target_version!r}")
+
+    if not isinstance(manifest, dict) or manifest.get("schema") != 1:
+        return (False, "dev-build manifest missing schema == 1")
+    channels = manifest.get("channels")
+    if not isinstance(channels, dict):
+        return (False, "dev-build manifest missing channels object")
+    dev = channels.get("dev")
+    if not isinstance(dev, dict):
+        return (False, "dev-build manifest has no dev channel entry")
+
+    dev_commit = str(dev.get("commit") or "").strip()
+    if dev_commit.lower() != expected_commit.lower():
+        return (
+            False,
+            f"commit mismatch: dev-build has {dev_commit or '<missing>'}, expected {expected_commit}",
+        )
+
+    dev_version = str(dev.get("version") or "").strip()
+    if dev_version not in DEV_FIXED_VERSIONS:
+        return (False, f"unexpected dev-build version label: {dev_version!r}")
+
+    binary_version = dev.get("binary_version")
+    if not isinstance(binary_version, str) or binary_version.strip().lstrip("v") != normalized_target:
+        return (
+            False,
+            f"binary_version mismatch: dev-build has {binary_version!r}, expected {normalized_target!r}",
+        )
+
+    binary_channel = dev.get("binary_channel")
+    if binary_channel != "stable":
+        return (
+            False,
+            f"binary_channel mismatch: dev-build has {binary_channel!r}, expected 'stable'",
+        )
+
+    assets = dev.get("assets")
+    if not isinstance(assets, dict):
+        return (False, "dev-build manifest missing assets mapping")
+
+    missing = [plat for plat in required_platforms if plat not in assets]
+    if missing:
+        return (False, f"dev-build missing required platform archive(s): {', '.join(missing)}")
+
+    for plat in required_platforms:
+        entry = assets.get(plat)
+        if not isinstance(entry, dict):
+            return (False, f"dev-build asset entry for {plat} is invalid")
+        expected_name = expected_archive_filename(plat, dev_version)
+        if entry.get("filename") != expected_name:
+            return (
+                False,
+                f"dev-build asset filename mismatch for {plat}: got {entry.get('filename')!r}, expected {expected_name!r}",
+            )
+        digest = entry.get("sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            return (False, f"dev-build asset for {plat} has invalid sha256: {digest!r}")
+        size = entry.get("size")
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            return (False, f"dev-build asset for {plat} has invalid size: {size!r}")
+
+    return (
+        True,
+        f"eligible: dev-build commit {expected_commit[:7]} matches all {len(required_platforms)} platforms with channel-neutral binary v{normalized_target}",
+    )
+
+
+def _verify_windows_archive(archive_path: Path) -> None:
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise ValueError(f"corrupt zip entry {bad!r} in {archive_path.name}")
+        names = {info.filename: info for info in zf.infolist()}
+        exe_info = names.get("icexiv-craft-helper.exe")
+        if exe_info is None or exe_info.file_size <= 0:
+            raise ValueError(f"missing or empty icexiv-craft-helper.exe in {archive_path.name}")
+
+
+def _verify_linux_archive(archive_path: Path) -> None:
+    found_bin = False
+    with tarfile.open(archive_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            norm = _validate_safe_archive_path(member.name)
+            if member.isfile():
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    raise ValueError(f"cannot read member {member.name!r} from {archive_path.name}")
+                # Stream-read to verify gzip/tar integrity without loading huge binaries into RAM.
+                while extracted.read(65536):
+                    pass
+                if norm == "icexiv-craft-helper":
+                    if member.size <= 0:
+                        raise ValueError(f"empty icexiv-craft-helper binary in {archive_path.name}")
+                    if (member.mode & 0o111) == 0:
+                        raise ValueError(
+                            f"Linux binary in {archive_path.name} is missing execute permission (mode={oct(member.mode)})"
+                        )
+                    found_bin = True
+    if not found_bin:
+        raise ValueError(f"missing icexiv-craft-helper binary in {archive_path.name}")
+
+
+def _repackage_macos_app_tarball(
+    src_archive: Path,
+    dst_archive: Path,
+    *,
+    short_version: str,
+    bundle_version: str,
+) -> None:
+    """Repackage a macOS .app.tar.gz updating Info.plist versions while preserving POSIX modes, symlinks, and exact binary bytes."""
+    plist_target = "icexiv-craft-helper.app/Contents/Info.plist"
+    binary_target = "icexiv-craft-helper.app/Contents/MacOS/icexiv-craft-helper"
+    icon_target = "icexiv-craft-helper.app/Contents/Resources/icexiv-craft-helper.icns"
+
+    dst_archive.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst_archive.with_name(dst_archive.name + ".tmp")
+
+    plist_updated = False
+    src_binary_sha: str | None = None
+    src_binary_mode: int | None = None
+    found_icon = False
+
+    try:
+        with tarfile.open(src_archive, "r:gz") as src_tf, tarfile.open(tmp_dst, "w:gz") as dst_tf:
+            for member in src_tf.getmembers():
+                norm = _validate_safe_archive_path(member.name)
+                new_info = copy.copy(member)
+                new_info.pax_headers = dict(member.pax_headers) if member.pax_headers else {}
+
+                if norm == plist_target and member.isfile():
+                    raw_fp = src_tf.extractfile(member)
+                    if raw_fp is None:
+                        raise ValueError(f"unable to read {plist_target} from {src_archive.name}")
+                    plist_data = plistlib.loads(raw_fp.read())
+                    if not isinstance(plist_data, dict):
+                        raise ValueError(f"invalid Info.plist root object in {src_archive.name}")
+                    plist_data["CFBundleShortVersionString"] = short_version
+                    plist_data["CFBundleVersion"] = bundle_version
+                    updated_bytes = plistlib.dumps(plist_data)
+                    new_info.size = len(updated_bytes)
+                    new_info.pax_headers.pop("size", None)
+                    dst_tf.addfile(new_info, io.BytesIO(updated_bytes))
+                    plist_updated = True
+                elif member.isfile():
+                    raw_fp = src_tf.extractfile(member)
+                    if raw_fp is None:
+                        raise ValueError(f"unable to read {member.name!r} from {src_archive.name}")
+                    if norm == binary_target:
+                        payload = raw_fp.read()
+                        if not payload:
+                            raise ValueError(f"empty macOS binary in {src_archive.name}")
+                        src_binary_sha = hashlib.sha256(payload).hexdigest()
+                        src_binary_mode = member.mode & 0o777
+                        if (src_binary_mode & 0o111) == 0:
+                            raise ValueError(
+                                f"macOS binary in {src_archive.name} is missing execute permission (mode={oct(member.mode)})"
+                            )
+                        dst_tf.addfile(new_info, io.BytesIO(payload))
+                    else:
+                        if norm == icon_target:
+                            found_icon = True
+                        dst_tf.addfile(new_info, raw_fp)
+                else:
+                    # Directories, symlinks, hardlinks: preserve TarInfo verbatim (mode, linkname, type).
+                    dst_tf.addfile(new_info)
+
+        if not plist_updated:
+            raise ValueError(f"missing {plist_target} in {src_archive.name}")
+        if src_binary_sha is None or src_binary_mode is None:
+            raise ValueError(f"missing {binary_target} in {src_archive.name}")
+        if not found_icon:
+            raise ValueError(f"missing {icon_target} in {src_archive.name}")
+
+        # Post-write verification: re-read repackaged archive to confirm exact binary bytes, mode, and Info.plist.
+        with tarfile.open(tmp_dst, "r:gz") as verify_tf:
+            by_name = {_normalize_tar_member_name(m.name): m for m in verify_tf.getmembers()}
+            plist_member = by_name.get(plist_target)
+            bin_member = by_name.get(binary_target)
+            if plist_member is None or bin_member is None:
+                raise ValueError(f"repackaged {dst_archive.name} missing required bundle members")
+            plist_fp = verify_tf.extractfile(plist_member)
+            bin_fp = verify_tf.extractfile(bin_member)
+            assert plist_fp is not None and bin_fp is not None
+            verified_plist = plistlib.loads(plist_fp.read())
+            if verified_plist.get("CFBundleShortVersionString") != short_version:
+                raise ValueError("repackaged Info.plist CFBundleShortVersionString mismatch")
+            if verified_plist.get("CFBundleVersion") != bundle_version:
+                raise ValueError("repackaged Info.plist CFBundleVersion mismatch")
+            dst_binary_sha = hashlib.sha256(bin_fp.read()).hexdigest()
+            if dst_binary_sha != src_binary_sha:
+                raise ValueError("repackaged macOS binary bytes diverged from source")
+            if (bin_member.mode & 0o777) != src_binary_mode:
+                raise ValueError(
+                    f"repackaged macOS binary mode changed: expected {oct(src_binary_mode)}, got {oct(bin_member.mode & 0o777)}"
+                )
+
+        tmp_dst.replace(dst_archive)
+    except Exception:
+        if tmp_dst.exists():
+            tmp_dst.unlink()
+        raise
+
+
+def promote_assets(
+    source_dir: Path,
+    *,
+    dev_manifest: dict,
+    commit: str,
+    version: str,
+    tag: str,
+    build: int,
+    published_at: str,
+    output_dir: Path,
+    attempt: int | None = None,
+    changelog_path: Path = APP_CHANGELOG_PATH,
+    github_repo: str = DEFAULT_GITHUB_REPO,
+    cdn_base_url: str = DEFAULT_CDN_BASE_URL,
+    manifest_output: Path | None = None,
+    body_output: Path | None = None,
+    notes_output: Path | None = None,
+) -> dict:
+    """Verify same-commit dev-build archives and promote them losslessly to a formal stable release."""
+    normalized_version = version.strip().lstrip("v")
+    eligible, reason = evaluate_promote_candidate(
+        dev_manifest,
+        expected_commit=commit,
+        target_version=normalized_version,
+    )
+    if not eligible:
+        raise ValueError(f"cannot promote dev-build: {reason}")
+
+    stable_notes = load_stable_release_notes(
+        normalized_version, changelog_path=changelog_path
+    )
+    dev_assets = dev_manifest["channels"]["dev"]["assets"]
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    short_version = _macos_short_version(normalized_version)
+    bundle_version = str(build)
+
+    for plat in PLATFORMS:
+        asset = dev_assets[plat]
+        src_path = source_dir / asset["filename"]
+        if not src_path.is_file():
+            raise ValueError(f"missing downloaded dev-build archive for {plat}: {src_path}")
+
+        actual_size = src_path.stat().st_size
+        expected_size = int(asset["size"])
+        if actual_size != expected_size:
+            raise ValueError(
+                f"size mismatch for {src_path.name}: expected {expected_size}, got {actual_size}"
+            )
+        actual_sha = sha256_file(src_path)
+        expected_sha = str(asset["sha256"]).lower()
+        if actual_sha.lower() != expected_sha:
+            raise ValueError(
+                f"SHA-256 mismatch for {src_path.name}: expected {expected_sha}, got {actual_sha}"
+            )
+
+        dst_path = output_dir / expected_archive_filename(plat, normalized_version)
+        if plat.startswith("windows"):
+            _verify_windows_archive(src_path)
+            shutil.copyfile(src_path, dst_path)
+            if sha256_file(dst_path).lower() != expected_sha:
+                raise ValueError(f"copied Windows archive SHA-256 mismatch: {dst_path.name}")
+        elif plat.startswith("macos"):
+            _repackage_macos_app_tarball(
+                src_path,
+                dst_path,
+                short_version=short_version,
+                bundle_version=bundle_version,
+            )
+        else:
+            _verify_linux_archive(src_path)
+            shutil.copyfile(src_path, dst_path)
+            if sha256_file(dst_path).lower() != expected_sha:
+                raise ValueError(f"copied Linux archive SHA-256 mismatch: {dst_path.name}")
+
+    manifest = build_manifest(
+        output_dir,
+        channel="stable",
+        commit=commit,
+        version=normalized_version,
+        tag=tag,
+        build=build,
+        attempt=attempt,
+        published_at=published_at,
+        release_notes=stable_notes,
+        github_repo=github_repo,
+        cdn_base_url=cdn_base_url,
+        binary_version=normalized_version,
+        binary_channel="stable",
+    )
+
+    write_manifest_atomic(output_dir / "icexiv-craft-helper.json", manifest)
+    if manifest_output is not None:
+        write_manifest_atomic(manifest_output, manifest)
+    if body_output is not None:
+        body_output.parent.mkdir(parents=True, exist_ok=True)
+        body_output.write_text(stable_notes + "\n", encoding="utf-8")
+    if notes_output is not None:
+        notes_output.parent.mkdir(parents=True, exist_ok=True)
+        notes_output.write_text(stable_notes + "\n", encoding="utf-8")
+
     return manifest
 
 
@@ -842,7 +1199,45 @@ def main(argv: list[str] | None = None) -> int:
     man.add_argument("--release-notes", default="")
     man.add_argument("--release-notes-file", type=Path, default=None)
     man.add_argument("--cdn-base-url", default=DEFAULT_CDN_BASE_URL)
+    man.add_argument("--binary-version", default=None)
+    man.add_argument("--binary-channel", choices=CHANNELS, default=None)
     man.add_argument("--output", type=Path, required=True)
+
+    sub.add_parser(
+        "workspace-version",
+        help="Print Cargo workspace package version (SemVer) from Cargo.toml",
+    )
+
+    check_promote = sub.add_parser(
+        "check-promote",
+        help="Check whether a dev-build manifest is eligible for zero-rebuild promotion",
+    )
+    check_promote.add_argument("--manifest", type=Path, required=True)
+    check_promote.add_argument("--commit", required=True)
+    check_promote.add_argument("--version", required=True)
+
+    promote = sub.add_parser(
+        "promote-assets",
+        help="Verify dev-build archives and repackage them into a formal stable release",
+    )
+    promote.add_argument("--source-dir", type=Path, required=True)
+    promote.add_argument("--dev-manifest", type=Path, required=True)
+    promote.add_argument("--commit", required=True)
+    promote.add_argument("--version", required=True)
+    promote.add_argument("--tag", required=True)
+    promote.add_argument("--build", type=int, required=True)
+    promote.add_argument("--attempt", type=int, default=None)
+    promote.add_argument(
+        "--published-at",
+        default=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    promote.add_argument("--changelog", type=Path, default=APP_CHANGELOG_PATH)
+    promote.add_argument("--github-repo", default=DEFAULT_GITHUB_REPO)
+    promote.add_argument("--cdn-base-url", default=DEFAULT_CDN_BASE_URL)
+    promote.add_argument("--output-dir", type=Path, required=True)
+    promote.add_argument("--manifest-output", type=Path, default=None)
+    promote.add_argument("--body-output", type=Path, default=None)
+    promote.add_argument("--notes-output", type=Path, default=None)
 
     body = sub.add_parser("release-body")
     body.add_argument("--channel", choices=CHANNELS, default="dev")
@@ -881,6 +1276,50 @@ def main(argv: list[str] | None = None) -> int:
         archive = package(args.target, args.platform, args.version, args.output)
         print(f"packaged: {archive}")
         return 0
+    if args.command == "workspace-version":
+        print(workspace_package_version())
+        return 0
+    if args.command == "check-promote":
+        if not args.manifest.is_file():
+            print(f"not eligible: missing manifest {args.manifest}", file=sys.stderr)
+            return 2
+        try:
+            dev_manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            print(f"not eligible: invalid JSON in {args.manifest}: {exc}", file=sys.stderr)
+            return 2
+        eligible, reason = evaluate_promote_candidate(
+            dev_manifest,
+            expected_commit=args.commit,
+            target_version=args.version,
+        )
+        print(reason)
+        return 0 if eligible else 2
+    if args.command == "promote-assets":
+        if not args.dev_manifest.is_file():
+            raise ValueError(f"missing dev manifest: {args.dev_manifest}")
+        dev_manifest = json.loads(args.dev_manifest.read_text(encoding="utf-8"))
+        manifest = promote_assets(
+            args.source_dir,
+            dev_manifest=dev_manifest,
+            commit=args.commit,
+            version=args.version,
+            tag=args.tag,
+            build=args.build,
+            attempt=args.attempt,
+            published_at=args.published_at,
+            output_dir=args.output_dir,
+            changelog_path=args.changelog,
+            github_repo=args.github_repo,
+            cdn_base_url=args.cdn_base_url,
+            manifest_output=args.manifest_output,
+            body_output=args.body_output,
+            notes_output=args.notes_output,
+        )
+        print(
+            f"promoted {len(manifest['channels']['stable']['assets'])} platform archives for {args.tag} to {args.output_dir}"
+        )
+        return 0
     if args.command == "manifest":
         existing = (
             json.loads(args.output.read_text(encoding="utf-8"))
@@ -901,6 +1340,8 @@ def main(argv: list[str] | None = None) -> int:
             published_at=args.published_at,
             release_notes=notes,
             cdn_base_url=args.cdn_base_url,
+            binary_version=args.binary_version,
+            binary_channel=args.binary_channel,
             existing_manifest=existing,
         )
         write_manifest_atomic(args.output, manifest)

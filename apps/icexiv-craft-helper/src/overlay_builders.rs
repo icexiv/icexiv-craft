@@ -11,9 +11,9 @@ use overlay::{
     OverlayPrimitive, OverlayScene, SparklineSeries, StrokeStyle,
 };
 use vision::{
-    ActionDispatch, AnchorPrior, CharacterWindowRois, ExpBarReading, ExpBarRois,
-    ParameterWidgetRois, SkillDispatchTable, SynthesisObservation, SynthesisWindowRois, ValuePair,
-    WindowCalibration, resolve_hotbar_action,
+    ActionDispatch, AnchorPrior, CharacterStatsReading, CharacterWindowRois, ExpBarReading,
+    ExpBarRois, ParameterWidgetRois, SkillDispatchTable, SynthesisObservation, SynthesisWindowRois,
+    ValuePair, WindowCalibration, resolve_hotbar_action,
 };
 
 /// 业务图层常量（映射至通用 `overlay::OverlayLayer(u8)` 编号）
@@ -22,6 +22,8 @@ pub const LAYER_VISION_ROIS: OverlayLayer = OverlayLayer::new(1);
 pub const LAYER_CRAFT_HUD: OverlayLayer = OverlayLayer::new(2);
 pub const LAYER_CUSTOM: OverlayLayer = OverlayLayer::new(3);
 pub const LAYER_HOTBAR_HIGHLIGHT: OverlayLayer = OverlayLayer::new(4);
+/// 关键识别框与实时读数（简洁模式与调试模式共享同一套轻量识别框：步数/进展/品质/耐久/状态/CP/特殊技/角色三围）
+pub const LAYER_KEY_READINGS: OverlayLayer = OverlayLayer::new(5);
 
 /// `FfxivProfileSnapshot` 语义别名
 pub type DatSnapshot = FfxivProfileSnapshot;
@@ -270,6 +272,10 @@ pub fn build_addon_layout_scene_with_visibility(
             DutyActionLayoutMode::Dual => 2u8,
         };
         for slot_idx in 0..slot_count {
+            // 制作窗开启时，特殊1（slot 0）已由共享层 `LAYER_KEY_READINGS` 轻量绘制，避免调试模式重叠双画
+            if slot_idx == 0 && visibility.synthesis_open {
+                continue;
+            }
             if let Some(slot_rect) =
                 projector.project_duty_action_slot(visibility.duty_action_layout_mode, slot_idx)
             {
@@ -456,7 +462,206 @@ pub fn build_addon_layout_scene_with_visibility(
     scene
 }
 
-/// 将 `WindowCalibration` 标定框、`SynthesisWindowRois` 归一化子区域与可选实时视觉观测构建为 `OverlayScene`
+/// 关键识别框与实时读数构建输入（简洁模式与调试模式共用，零重复实现）
+pub struct KeyReadingsInput<'a> {
+    pub snapshot: Option<&'a DatSnapshot>,
+    pub frame_size: (u32, u32),
+    pub calibration: &'a CalibrationOffset,
+    pub buffer_to_game_scale: f32,
+    pub synthesis_calibration: Option<&'a WindowCalibration>,
+    pub synthesis_rois: &'a SynthesisWindowRois,
+    pub observation: Option<&'a SynthesisObservation>,
+    pub cp_reading: Option<ValuePair>,
+    pub action_contents_visible: bool,
+    pub duty_action_layout_mode: DutyActionLayoutMode,
+    pub duty_steady_hand_charges: Option<(u8, u8)>,
+    pub character_panel_open: bool,
+    pub character_stats: Option<&'a CharacterStatsReading>,
+}
+
+/// 构建「关键识别框与实时读数」共享图层（`LAYER_KEY_READINGS`）：
+/// - 简洁模式直接开启该图层，轻量叠加当前关键识别框与实时读数（细边框、克制半透明底、紧凑小字）；
+/// - 调试模式完全复用同一套关键识别框，只在下方/外围额外叠加窗口外框、热键栏网格与辅助调试 ROI。
+///
+/// 包含内容：
+/// 1. 制作窗口打开时：步数、进展、品质、耐久、状态/球色、`_ParameterWidget` CP 读数、可选 `_ActionContents` 宇宙稳手充能读数；
+/// 2. 角色面板（`Character`）打开并识别到三围时：作业 / 加工 / CP 识别框与读数。
+pub fn build_key_readings_scene(input: &KeyReadingsInput<'_>) -> OverlayScene {
+    let mut scene = OverlayScene::new();
+    let synthesis_open = input.observation.is_some_and(|o| o.window_open);
+
+    // 1. 制作窗口关键识别读数（步数 / 进展 / 品质 / 耐久 / 状态）
+    if synthesis_open && let Some(cal) = input.synthesis_calibration {
+        let obs = input.observation;
+
+        let step_label = obs
+            .and_then(|o| o.step)
+            .map(|s| format!("#{s}"))
+            .unwrap_or_else(|| "步数 --".to_string());
+        push_key_reading_box(
+            &mut scene,
+            cal.to_pixel_rect(input.synthesis_rois.step_count),
+            &step_label,
+            Color::AMBER,
+        );
+
+        let prog_label = obs
+            .and_then(|o| o.progress)
+            .map(|p| format!("进展 {}/{}", p.current, p.max))
+            .unwrap_or_else(|| "进展 --".to_string());
+        push_key_reading_box(
+            &mut scene,
+            cal.to_pixel_rect(input.synthesis_rois.progress),
+            &prog_label,
+            Color::GREEN,
+        );
+
+        let qual_label = obs
+            .and_then(|o| o.quality)
+            .map(|q| format!("品质 {}/{}", q.current, q.max))
+            .unwrap_or_else(|| "品质 --".to_string());
+        push_key_reading_box_below(
+            &mut scene,
+            cal.to_pixel_rect(input.synthesis_rois.quality),
+            &qual_label,
+            Color::VIOLET,
+        );
+
+        let dur_label = obs
+            .and_then(|o| o.durability)
+            .map(|d| format!("耐久 {}/{}", d.current, d.max))
+            .unwrap_or_else(|| "耐久 --".to_string());
+        push_key_reading_box(
+            &mut scene,
+            cal.to_pixel_rect(input.synthesis_rois.durability),
+            &dur_label,
+            Color::CYAN,
+        );
+
+        let (cond_label, cond_color) = match obs.and_then(|o| o.condition) {
+            Some(cond) => (cond.name_cn().to_string(), condition_color(cond)),
+            None => ("状态 --".to_string(), Color::WHITE),
+        };
+        push_key_reading_box(
+            &mut scene,
+            cal.to_pixel_rect(input.synthesis_rois.condition_text),
+            &cond_label,
+            cond_color,
+        );
+    }
+
+    if let Some(snapshot) = input.snapshot {
+        let projector = AddonGeometryProjector::new(
+            &snapshot.addon,
+            &snapshot.cfg,
+            input.frame_size,
+            *input.calibration,
+        )
+        .with_buffer_to_game_scale(input.buffer_to_game_scale);
+
+        // 1b. 制作窗口打开时：`_ParameterWidget` CP 数字紧凑框与读数
+        if synthesis_open && let Some(entry) = snapshot.addon.get_by_name("_ParameterWidget") {
+            let projected = projector.project_entry(entry);
+            let cal = WindowCalibration::from_prior(AnchorPrior {
+                projected_window: projected,
+                base_width: f32::from(entry.width.max(1)),
+                base_height: f32::from(entry.height.max(1)),
+            });
+            let rois = ParameterWidgetRois::default();
+            let cp_label = input
+                .cp_reading
+                .map(|cp| format!("CP {}/{}", cp.current, cp.max))
+                .unwrap_or_else(|| "CP --".to_string());
+            push_key_reading_box_below(
+                &mut scene,
+                cal.to_pixel_rect(rois.cp_value),
+                &cp_label,
+                Color::rgb(206, 168, 255),
+            );
+        }
+
+        // 1c. 制作窗口打开且含宇宙稳手充能/推荐时：紧凑绘制 `特殊1 · 1/2` 读数
+        if synthesis_open
+            && input.action_contents_visible
+            && let Some(slot_rect) =
+                projector.project_duty_action_slot(input.duty_action_layout_mode, 0)
+        {
+            let slot_zero = input
+                .duty_steady_hand_charges
+                .is_some_and(|(rem, max)| max > 0 && rem == 0);
+            let slot_col = if slot_zero {
+                Color::rgb(176, 184, 196)
+            } else {
+                Color::AMBER
+            };
+            let base = vision::duty_action_1_shortcut(&snapshot.keybind)
+                .map(|s| format!("特殊1 ({})", format_compact_shortcut(s)))
+                .unwrap_or_else(|| "特殊1".to_string());
+            let slot_label = match input.duty_steady_hand_charges {
+                Some((0, max)) if max > 0 => format!("{base} · 不可用(0/{max})"),
+                Some((rem, max)) if max > 0 => format!("{base} · {rem}/{max}"),
+                _ => base,
+            };
+            push_key_reading_box_below(&mut scene, slot_rect, &slot_label, slot_col);
+        }
+
+        // 2. 角色面板 (`Character`) 打开并识别到三围时：绘制三围紧凑框与实时读数（作业 / 加工 / CP）
+        if input.character_panel_open
+            && let Some(stats) = input.character_stats
+            && (stats.craftsmanship.is_some() || stats.control.is_some() || stats.max_cp.is_some())
+            && let Some(entry) = snapshot.addon.get_by_name("Character")
+        {
+            let cal = character_window_calibration(&projector, entry, Some(stats));
+            let rois = CharacterWindowRois::default();
+            if let Some(craft) = stats.craftsmanship {
+                push_key_reading_box(
+                    &mut scene,
+                    cal.to_pixel_rect(rois.craftsmanship),
+                    &format!("作业 {craft}"),
+                    Color::GREEN,
+                );
+            }
+            if let Some(ctrl) = stats.control {
+                push_key_reading_box_below(
+                    &mut scene,
+                    cal.to_pixel_rect(rois.control),
+                    &format!("加工 {ctrl}"),
+                    Color::CYAN,
+                );
+            }
+            if let Some(max_cp) = stats.max_cp {
+                push_key_reading_box_below(
+                    &mut scene,
+                    cal.to_pixel_rect(rois.max_cp),
+                    &format!("CP {max_cp}"),
+                    Color::rgb(206, 168, 255),
+                );
+            }
+        }
+    }
+
+    scene
+}
+
+fn character_window_calibration(
+    projector: &AddonGeometryProjector<'_>,
+    entry: &icexiv_data::dat::AddonConfigEntry,
+    character_stats: Option<&CharacterStatsReading>,
+) -> WindowCalibration {
+    let mut projected = projector.project_entry(entry);
+    if let Some(stats) = character_stats {
+        projected.x += stats.relocation_offset.0;
+        projected.y += stats.relocation_offset.1;
+    }
+    WindowCalibration::from_prior(AnchorPrior {
+        projected_window: projected,
+        base_width: f32::from(entry.width.max(1)),
+        base_height: f32::from(entry.height.max(1)),
+    })
+}
+
+/// 将 `WindowCalibration` 标定外框、顶部标定头与纯调试辅助子区域（锚点/HQ%/状态球）构建为 `LAYER_VISION_ROIS` 调试场景。
+/// 关键识别框（步数/进展/品质/耐久/状态文字）由共享的 `build_key_readings_scene`（`LAYER_KEY_READINGS`）绘制，零重复。
 pub fn build_vision_roi_scene(
     calibration: &WindowCalibration,
     rois: &SynthesisWindowRois,
@@ -556,43 +761,7 @@ pub fn build_vision_roi_scene(
         },
     );
 
-    // 3. 耐久 / 进展 / 品质 / HQ率 / 状态球 / 步数子 ROI
-    let dur_label = observation
-        .and_then(|o| o.durability)
-        .map(|d| format!("耐久 {}/{}", d.current, d.max))
-        .unwrap_or_else(|| "ROI: 耐久".to_string());
-    push_roi_box(
-        &mut scene,
-        calibration.to_pixel_rect(rois.durability),
-        &dur_label,
-        Color::CYAN,
-        StrokeStyle::Solid,
-    );
-
-    let prog_label = observation
-        .and_then(|o| o.progress)
-        .map(|p| format!("进展 {}/{}", p.current, p.max))
-        .unwrap_or_else(|| "ROI: 进展".to_string());
-    push_roi_box(
-        &mut scene,
-        calibration.to_pixel_rect(rois.progress),
-        &prog_label,
-        Color::GREEN,
-        StrokeStyle::Solid,
-    );
-
-    let qual_label = observation
-        .and_then(|o| o.quality)
-        .map(|q| format!("品质 {}/{}", q.current, q.max))
-        .unwrap_or_else(|| "ROI: 品质".to_string());
-    push_roi_box(
-        &mut scene,
-        calibration.to_pixel_rect(rois.quality),
-        &qual_label,
-        Color::VIOLET,
-        StrokeStyle::Solid,
-    );
-
+    // 3. 纯调试辅助子 ROI（HQ% 与独立状态球框 + 准星；关键数值框已由 `LAYER_KEY_READINGS` 共享绘制）
     push_roi_box(
         &mut scene,
         calibration.to_pixel_rect(rois.hq_rate),
@@ -604,10 +773,10 @@ pub fn build_vision_roi_scene(
         },
     );
 
-    let (cond_label, cond_color) = match observation.and_then(|o| o.condition) {
-        Some(cond) => (format!("状态: {}", cond.name_cn()), condition_color(cond)),
-        None => ("ROI: 状态文字".to_string(), Color::WHITE),
-    };
+    let cond_color = observation
+        .and_then(|o| o.condition)
+        .map(condition_color)
+        .unwrap_or(Color::WHITE);
     let orb_rect = calibration.to_pixel_rect(rois.condition_orb);
     let (ocx, ocy) = orb_rect.center();
     push_roi_box_below(
@@ -628,48 +797,32 @@ pub fn build_vision_roi_scene(
             stroke_width: 1.2,
         },
     );
-    push_roi_box(
-        &mut scene,
-        calibration.to_pixel_rect(rois.condition_text),
-        &cond_label,
-        cond_color,
-        StrokeStyle::Solid,
-    );
-
-    let step_label = observation
-        .and_then(|o| o.step)
-        .map(|s| format!("步数 #{s}"))
-        .unwrap_or_else(|| "ROI: 步数".to_string());
-    push_roi_box(
-        &mut scene,
-        calibration.to_pixel_rect(rois.step_count),
-        &step_label,
-        Color::AMBER,
-        StrokeStyle::Solid,
-    );
 
     scene
 }
 
-/// 在 `LAYER_VISION_ROIS` 图层绘制辅助 OCR 窗口调试框：
-/// - 状态栏 (`_ParameterWidget`) 外框 + CP条 / CP数值 ROI（常驻 HUD）
+/// 在 `LAYER_VISION_ROIS` 图层绘制辅助 OCR 窗口外框与纯调试 ROI：
+/// - 状态栏 (`_ParameterWidget`) 外框 + `ROI: CP条`（制作窗关闭时补画 `CP数值` 调试 ROI；制作窗打开时由 `LAYER_KEY_READINGS` 共享绘制）
 /// - 经验条 (`_Exp`) 外框 + 职业/等级 OCR ROI（常驻 HUD）
-/// - 角色面板 (`Character`) 外框 + 作业精度 / 加工精度 / 制作力 / CP条 / 状态页角标 ROI（仅当 `character_panel_open == true` 时绘制）
+/// - 角色面板 (`Character`) 外框 + 状态页角标 + `ROI: CP条`（未识别到具体三围数字时补画 `ROI: 作业精度/加工精度/制作力` 调试占位框；已识别到数字时由 `LAYER_KEY_READINGS` 共享绘制）
+#[allow(clippy::too_many_arguments)]
 pub fn build_auxiliary_vision_roi_scene(
     snapshot: &DatSnapshot,
     frame_size: (u32, u32),
     calibration: &CalibrationOffset,
     buffer_to_game_scale: f32,
+    synthesis_open: bool,
     cp_reading: Option<ValuePair>,
     exp_bar: Option<&ExpBarReading>,
     character_panel_open: bool,
+    character_stats: Option<&CharacterStatsReading>,
 ) -> OverlayScene {
     let mut scene = OverlayScene::new();
     let projector =
         AddonGeometryProjector::new(&snapshot.addon, &snapshot.cfg, frame_size, *calibration)
             .with_buffer_to_game_scale(buffer_to_game_scale);
 
-    // 1. 状态栏 (_ParameterWidget): CP 进度条 + CP 数值 OCR ROI
+    // 1. 状态栏 (_ParameterWidget): 外框 + CP 进度条调试 ROI（非制作时补画 CP 数值 ROI）
     if let Some(entry) = snapshot.addon.get_by_name("_ParameterWidget") {
         let projected = projector.project_entry(entry);
         let cal = WindowCalibration::from_prior(AnchorPrior {
@@ -725,26 +878,24 @@ pub fn build_auxiliary_vision_roi_scene(
                 gap: 3.0,
             },
         );
-        let cp_label = cp_reading
-            .map(|cp| format!("CP {}/{}", cp.current, cp.max))
-            .unwrap_or_else(|| "ROI: CP数值".to_string());
-        push_roi_box_below(
-            &mut scene,
-            cal.to_pixel_rect(rois.cp_value),
-            &cp_label,
-            Color::rgb(206, 168, 255),
-            StrokeStyle::Solid,
-        );
+        if !synthesis_open {
+            let cp_label = cp_reading
+                .map(|cp| format!("CP {}/{}", cp.current, cp.max))
+                .unwrap_or_else(|| "ROI: CP数值".to_string());
+            push_roi_box_below(
+                &mut scene,
+                cal.to_pixel_rect(rois.cp_value),
+                &cp_label,
+                Color::rgb(206, 168, 255),
+                StrokeStyle::Solid,
+            );
+        }
     }
 
-    // 2. 角色面板 (Character): 仅当视觉检测到角色状态页实际打开时才绘制三围 OCR ROI，平时关闭状态彻底隐藏
+    // 2. 角色面板 (Character): 仅当视觉检测到角色状态页实际打开时绘制外框与纯调试 ROI
     if character_panel_open && let Some(entry) = snapshot.addon.get_by_name("Character") {
-        let projected = projector.project_entry(entry);
-        let cal = WindowCalibration::from_prior(AnchorPrior {
-            projected_window: projected,
-            base_width: f32::from(entry.width.max(1)),
-            base_height: f32::from(entry.height.max(1)),
-        });
+        let cal = character_window_calibration(&projector, entry, character_stats);
+        let projected = cal.window_rect();
         let rois = CharacterWindowRois::default();
 
         scene.push(
@@ -805,27 +956,34 @@ pub fn build_auxiliary_vision_roi_scene(
                 gap: 3.0,
             },
         );
-        push_roi_box_below(
-            &mut scene,
-            cal.to_pixel_rect(rois.max_cp),
-            "ROI: 制作力",
-            Color::rgb(206, 168, 255),
-            StrokeStyle::Solid,
-        );
-        push_roi_box(
-            &mut scene,
-            cal.to_pixel_rect(rois.craftsmanship),
-            "ROI: 作业精度",
-            Color::GREEN,
-            StrokeStyle::Solid,
-        );
-        push_roi_box_below(
-            &mut scene,
-            cal.to_pixel_rect(rois.control),
-            "ROI: 加工精度",
-            Color::CYAN,
-            StrokeStyle::Solid,
-        );
+        // 若三围读数已由 `LAYER_KEY_READINGS` 绘制则不再重复叠画，否则保留调试 ROI 占位框便于校准位置
+        if character_stats.and_then(|s| s.max_cp).is_none() {
+            push_roi_box_below(
+                &mut scene,
+                cal.to_pixel_rect(rois.max_cp),
+                "ROI: 制作力",
+                Color::rgb(206, 168, 255),
+                StrokeStyle::Solid,
+            );
+        }
+        if character_stats.and_then(|s| s.craftsmanship).is_none() {
+            push_roi_box(
+                &mut scene,
+                cal.to_pixel_rect(rois.craftsmanship),
+                "ROI: 作业精度",
+                Color::GREEN,
+                StrokeStyle::Solid,
+            );
+        }
+        if character_stats.and_then(|s| s.control).is_none() {
+            push_roi_box_below(
+                &mut scene,
+                cal.to_pixel_rect(rois.control),
+                "ROI: 加工精度",
+                Color::CYAN,
+                StrokeStyle::Solid,
+            );
+        }
     }
 
     // 3. 经验条 (_Exp): 职业名 + 等级识别 ROI
@@ -1788,6 +1946,55 @@ pub fn build_custom_rect_scene(name: &str, rect: PixelRect, color: Color) -> Ove
         },
     );
     scene
+}
+
+fn push_key_reading_box(scene: &mut OverlayScene, rect: PixelRect, label: &str, color: Color) {
+    push_key_reading_box_with_label_y(scene, rect, label, color, (rect.y - 16.0).max(2.0));
+}
+
+fn push_key_reading_box_below(
+    scene: &mut OverlayScene,
+    rect: PixelRect,
+    label: &str,
+    color: Color,
+) {
+    push_key_reading_box_with_label_y(scene, rect, label, color, rect.y + rect.height + 2.0);
+}
+
+fn push_key_reading_box_with_label_y(
+    scene: &mut OverlayScene,
+    rect: PixelRect,
+    label: &str,
+    color: Color,
+    label_y: f32,
+) {
+    scene.push(
+        LAYER_KEY_READINGS,
+        OverlayPrimitive::Rect {
+            space: CoordSpace::WindowFramePixel,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            fill: Some(color.with_alpha(12)),
+            stroke: Some((color.with_alpha(205), 1.25, StrokeStyle::Solid)),
+            radius: 2.0,
+        },
+    );
+    scene.push(
+        LAYER_KEY_READINGS,
+        OverlayPrimitive::Label {
+            space: CoordSpace::WindowFramePixel,
+            x: rect.x,
+            y: label_y,
+            text: label.to_string(),
+            text_color: color,
+            bg_color: Color::rgba(14, 18, 26, 196),
+            font_size: 10.5,
+            padding: (3.5, 1.5),
+            radius: 2.5,
+        },
+    );
 }
 
 fn push_roi_box(

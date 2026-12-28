@@ -632,6 +632,12 @@ pub fn run_render_audit(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     render_refactor_suspended_ui_png(&refactor_suspended_path)?;
     written.push(refactor_suspended_path);
 
+    let fix821_clean_path = out_dir.join("fix821-overlay-clean.png");
+    let fix821_debug_path = out_dir.join("fix821-overlay-debug.png");
+    render_fix821_overlay_comparison_pair(&fix821_clean_path, &fix821_debug_path)?;
+    written.push(fix821_clean_path);
+    written.push(fix821_debug_path);
+
     Ok(written)
 }
 
@@ -1427,4 +1433,260 @@ fn render_overlay_hud_qa_composite() -> RgbaImage {
         }
     }
     out
+}
+
+/// Construct the shared rich scenario used for Clean vs Debug overlay verification & comparison renders
+/// (`1600×900` frame):
+/// - `Synthesis` open (`#1`, `进展 0/5622`, `品质 0/14204`, `耐久 35/35`, `高品质`)
+/// - `Character` open with recognized 3-stats (`作业 5634`, `加工 5629`, `CP 764`)
+/// - `_ParameterWidget` (`CP 664/664`)
+/// - `_ActionContents` (`特殊1 · 1/2`)
+/// - `_Exp` (`裁衣匠 Lv.100`)
+/// - Visible hotbars (`_ActionBar`, `_ActionBar01`, `_ActionBar02`) with Top-1 skill highlight
+/// - TopRight Recommendation HUD Card
+pub fn build_fix821_overlay_comparison_state() -> AppState {
+    let mk_entry = |name: &str,
+                    x_pct: f32,
+                    y_pct: f32,
+                    w: u16,
+                    h: u16,
+                    scale: f32,
+                    flags: u32,
+                    visible: u8| {
+        let mut b = [0u8; 32];
+        b[0..4].copy_from_slice(&icexiv_data::dat::addon::addon_name_crc(name).to_le_bytes());
+        b[4..8].copy_from_slice(&x_pct.to_le_bytes());
+        b[8..12].copy_from_slice(&y_pct.to_le_bytes());
+        b[12..16].copy_from_slice(&scale.to_le_bytes());
+        b[16..20].copy_from_slice(&flags.to_le_bytes());
+        b[20..22].copy_from_slice(&w.to_le_bytes());
+        b[22..24].copy_from_slice(&h.to_le_bytes());
+        b[24] = icexiv_data::dat::AddonAnchor::Center as u8;
+        b[25] = visible;
+        b[27] = 255;
+        b
+    };
+
+    let entries = [
+        mk_entry("Synthesis", 52.0, 29.0, 476, 379, 1.0, 0, 1),
+        mk_entry("Character", 17.5, 44.0, 736, 622, 0.70, 0, 1),
+        mk_entry("_ActionContents", 52.0, 58.0, 180, 120, 1.0, 0, 1),
+        mk_entry("_ParameterWidget", 52.0, 71.0, 512, 44, 1.0, 0, 1),
+        mk_entry("_ActionBar", 52.0, 81.0, 624, 72, 0.85, 0x0100, 1),
+        mk_entry("_ActionBar01", 52.0, 88.5, 624, 72, 0.85, 0x0100, 1),
+        mk_entry("_ActionBar02", 84.5, 74.0, 331, 121, 0.85, 0x0201, 1),
+        mk_entry("_Exp", 52.0, 96.0, 486, 44, 1.0, 0, 1),
+    ];
+
+    let mut raw_addon = vec![0u8; 0x70];
+    raw_addon[16..20].copy_from_slice(b"ADDN");
+    raw_addon[0x60..0x64].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    for eb in &entries {
+        raw_addon.extend_from_slice(eb);
+    }
+    raw_addon.extend_from_slice(&16u32.to_le_bytes());
+    raw_addon.extend_from_slice(&1u32.to_le_bytes());
+    raw_addon.extend_from_slice(&2u16.to_le_bytes());
+    raw_addon.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    raw_addon.extend_from_slice(&0u32.to_le_bytes());
+    for _ in 0..entries.len() {
+        raw_addon.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let addon = icexiv_data::dat::AddonData::parse(&raw_addon).expect("parse synthetic addon");
+    let cfg = icexiv_data::dat::FfxivCfg {
+        screen_width: 1600,
+        screen_height: 900,
+        ..Default::default()
+    };
+    let snap = ffprofile::FfxivProfileSnapshot {
+        config_dir: PathBuf::from("mock"),
+        character_dir: PathBuf::from("mock/FFXIV_CHR_FIX821"),
+        character_id: "FFXIV_CHR_FIX821".to_string(),
+        cfg,
+        addon,
+        hotbar: icexiv_data::dat::HotbarData::default(),
+        common: icexiv_data::dat::CommonDat::default(),
+        keybind: icexiv_data::dat::KeybindData::default(),
+        file_timestamps: Default::default(),
+        loaded_at: std::time::SystemTime::now(),
+    };
+
+    let proj = ffprofile::AddonGeometryProjector::new(
+        &snap.addon,
+        &snap.cfg,
+        (1600, 900),
+        ffprofile::GeometryCalibration::default(),
+    );
+    let syn_rect = proj.project_addon("Synthesis").expect("Synthesis rect");
+    let hb0_slot2 = proj.project_hotbar_slot(0, 2).expect("HB1 slot 3 rect");
+    let hb0_slot5 = proj.project_hotbar_slot(0, 5).expect("HB1 slot 6 rect");
+
+    let mut state = AppState::audit_live_state(false, false);
+    state.config.overlay_anchor = OverlayAnchor::TopRight;
+    state.config.overlay_margin_x = 20.0;
+    state.config.overlay_margin_y = 20.0;
+    state.config.overlay_compact_mode = false;
+    state.config.overlay_show_sparkline = true;
+    state.dat_snapshot = Some(snap);
+    state.live.frame_size = Some((1600, 900));
+    state.live.recipe_id = Some(38124);
+    state.live.recipe_name = "统一规格的强化纤维".to_string();
+    state.live.recipe_category = crate::state::RecipeCategory::Cosmic;
+    state.live.cosmic_steady_hand_charges = 1;
+    state.live.cosmic_steady_hand_max_charges = 2;
+    state.live.duty_action_layout_mode = ffprofile::DutyActionLayoutMode::Dual;
+    state.live.step = 1;
+    state.live.progress = vision::ValuePair::new(0, 5622);
+    state.live.quality = vision::ValuePair::new(0, 14204);
+    state.live.target_quality = 14204;
+    state.live.durability = vision::ValuePair::new(35, 35);
+    state.live.cp = vision::ValuePair::new(664, 664);
+    state.live.condition = craft_sim::CraftCondition::Good;
+    state.live.synthesis_window_rect = Some(syn_rect);
+    state.live.synthesis_relocation_offset = (0.0, 0.0);
+    state.live.synthesis_rois = vision::SynthesisWindowRois::default().with_normal_hq_offset();
+    state.live.character_panel_open = true;
+    state.live.last_character_stats = Some(vision::CharacterStatsReading {
+        window_open: true,
+        craftsmanship: Some(5634),
+        control: Some(5629),
+        max_cp: Some(764),
+        confidence: 0.98,
+        relocation_offset: (0.0, 0.0),
+        elapsed_ms: 4.2,
+    });
+    state.live.last_observation = Some(vision::SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(vision::ValuePair::new(35, 35)),
+        progress: Some(vision::ValuePair::new(0, 5622)),
+        quality: Some(vision::ValuePair::new(0, 14204)),
+        cp: Some(vision::ValuePair::new(664, 664)),
+        condition: Some(craft_sim::CraftCondition::Good),
+        crafter_level: Some(100),
+        observed_buffs: None,
+        confidence: 0.98,
+    });
+    state.live.last_exp_bar = Some(vision::ExpBarReading {
+        job: Some(craft_sim::DoHJob::Wvr),
+        level: Some(100),
+        job_score: 0.97,
+        level_confidence: 0.96,
+        ..Default::default()
+    });
+    if let Some(top1) = state.live.recommendations.first_mut() {
+        top1.action = craft_sim::ExpertAction::MuscleMemory;
+        top1.name_cn = "坚信".to_string();
+        top1.keybind = Some("3".to_string());
+        top1.hotbar_slot_rect = Some(hb0_slot2);
+        top1.missing_from_hotbar = false;
+        top1.reason_tag = "起手高效推进".to_string();
+        top1.expected_quality = 14204;
+        top1.win_prob = 0.96;
+        top1.completion_prob = 1.0;
+        top1.delta_cp = -6;
+        top1.delta_durability = -10;
+    }
+    if let Some(top2) = state.live.recommendations.get_mut(1) {
+        top2.action = craft_sim::ExpertAction::Reflect;
+        top2.name_cn = "闲静".to_string();
+        top2.keybind = Some("6".to_string());
+        top2.hotbar_slot_rect = Some(hb0_slot5);
+        top2.missing_from_hotbar = false;
+        top2.reason_tag = "起手内静".to_string();
+    }
+    state
+}
+
+fn draw_subtle_panel(canvas: &mut RgbaImage, rect: ffprofile::PixelRect) {
+    let x0 = rect.x.round().max(0.0) as u32;
+    let y0 = rect.y.round().max(0.0) as u32;
+    let x1 = (rect.x + rect.width).round().min(canvas.width() as f32) as u32;
+    let y1 = (rect.y + rect.height).round().min(canvas.height() as f32) as u32;
+    let fill = [24u8, 29, 39, 255];
+    for y in y0..y1 {
+        for x in x0..x1 {
+            canvas.put_pixel(x, y, image::Rgba(fill));
+        }
+    }
+}
+
+/// Strictly headless side-by-side comparison PNG generator for Clean vs Debug overlay modes:
+/// - `clean_path`: Clean preset (`OverlayPresetMode::Clean`) — HUD card + recommended skill highlight + lightweight key recognition boxes & readings, zero outer frames/grids.
+/// - `debug_path`: Debug preset (`OverlayPresetMode::Debug`) — exact same scene with all window outer frames, calibration header, auxiliary ROIs, and hotbar grids overlaid.
+pub fn render_fix821_overlay_comparison_pair(
+    clean_path: &Path,
+    debug_path: &Path,
+) -> Result<(), String> {
+    let state = build_fix821_overlay_comparison_state();
+    let scene = state.build_live_overlay_scene();
+    let (w, h) = (1600u32, 900u32);
+    let viewport = overlay::OverlayViewport::for_offline_preview(w, h, w, h);
+    let renderer = match overlay_cjk_font_bytes() {
+        Some(bytes) => overlay::OverlayRenderer::with_font_bytes(bytes),
+        None => overlay::OverlayRenderer::new_with_system_fonts(),
+    };
+
+    let build_backdrop = || {
+        let mut canvas = RgbaImage::from_pixel(w, h, image::Rgba([18, 22, 30, 255]));
+        if let Some(ref snap) = state.dat_snapshot {
+            let proj = ffprofile::AddonGeometryProjector::new(
+                &snap.addon,
+                &snap.cfg,
+                (w, h),
+                state.config.roi_calibration,
+            );
+            for name in [
+                "Synthesis",
+                "Character",
+                "_ActionContents",
+                "_ParameterWidget",
+                "_ActionBar",
+                "_ActionBar01",
+                "_ActionBar02",
+                "_Exp",
+            ] {
+                if let Some(r) = proj.project_addon(name) {
+                    draw_subtle_panel(&mut canvas, r);
+                }
+            }
+        }
+        canvas
+    };
+
+    let render_with_preset =
+        |preset: crate::config::OverlayPresetMode, out_path: &Path| -> Result<(), String> {
+            let mask = crate::config::OverlayLayerFlags::from_preset(preset).to_mask();
+            let rendered = renderer.render_to_size(&scene, mask, &viewport, (w, h));
+            let mut canvas = build_backdrop();
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = ((y * w + x) * 4) as usize;
+                    let sr = rendered.rgba_premul[idx] as f32;
+                    let sg = rendered.rgba_premul[idx + 1] as f32;
+                    let sb = rendered.rgba_premul[idx + 2] as f32;
+                    let sa = rendered.rgba_premul[idx + 3] as f32 / 255.0;
+                    let bg = canvas.get_pixel(x, y).0;
+                    let inv = 1.0 - sa;
+                    canvas.put_pixel(
+                        x,
+                        y,
+                        image::Rgba([
+                            (sr + bg[0] as f32 * inv).clamp(0.0, 255.0) as u8,
+                            (sg + bg[1] as f32 * inv).clamp(0.0, 255.0) as u8,
+                            (sb + bg[2] as f32 * inv).clamp(0.0, 255.0) as u8,
+                            255,
+                        ]),
+                    );
+                }
+            }
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            canvas.save(out_path).map_err(|e| e.to_string())
+        };
+
+    render_with_preset(crate::config::OverlayPresetMode::Clean, clean_path)?;
+    render_with_preset(crate::config::OverlayPresetMode::Debug, debug_path)?;
+    Ok(())
 }

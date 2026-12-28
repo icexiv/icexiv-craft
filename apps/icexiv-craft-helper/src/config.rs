@@ -13,7 +13,8 @@ use telemetry::{DEFAULT_HISTORY_MAX_MB, RetentionPolicy};
 use updater::UpdateChannel;
 
 use crate::overlay_builders::{
-    LAYER_ADDON_LAYOUT, LAYER_CRAFT_HUD, LAYER_CUSTOM, LAYER_HOTBAR_HIGHLIGHT, LAYER_VISION_ROIS,
+    LAYER_ADDON_LAYOUT, LAYER_CRAFT_HUD, LAYER_CUSTOM, LAYER_HOTBAR_HIGHLIGHT, LAYER_KEY_READINGS,
+    LAYER_VISION_ROIS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -105,6 +106,13 @@ impl OverlayPresetMode {
             Self::Debug => "调试",
         }
     }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Clean => "简洁：推荐卡片、高亮键与关键识别读数",
+            Self::Debug => "调试：额外显示窗口外框与布局网格",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -130,6 +138,8 @@ impl MirrorPreference {
 pub struct OverlayLayerFlags {
     pub craft_hud: bool,
     pub hotbar_highlight: bool,
+    #[serde(default = "default_true")]
+    pub key_readings: bool,
     pub addon_layout: bool,
     pub vision_roi: bool,
     pub custom_rect: bool,
@@ -147,6 +157,7 @@ impl OverlayLayerFlags {
             OverlayPresetMode::Clean => Self {
                 craft_hud: true,
                 hotbar_highlight: true,
+                key_readings: true,
                 addon_layout: false,
                 vision_roi: false,
                 custom_rect: false,
@@ -154,6 +165,7 @@ impl OverlayLayerFlags {
             OverlayPresetMode::Debug => Self {
                 craft_hud: true,
                 hotbar_highlight: true,
+                key_readings: true,
                 addon_layout: true,
                 vision_roi: true,
                 custom_rect: true,
@@ -165,6 +177,7 @@ impl OverlayLayerFlags {
         let mut mask = LayerMask::none();
         mask.set(LAYER_CRAFT_HUD, self.craft_hud);
         mask.set(LAYER_HOTBAR_HIGHLIGHT, self.hotbar_highlight);
+        mask.set(LAYER_KEY_READINGS, self.key_readings);
         mask.set(LAYER_ADDON_LAYOUT, self.addon_layout);
         mask.set(LAYER_VISION_ROIS, self.vision_roi);
         mask.set(LAYER_CUSTOM, self.custom_rect);
@@ -174,6 +187,7 @@ impl OverlayLayerFlags {
     pub fn any_enabled(self) -> bool {
         self.craft_hud
             || self.hotbar_highlight
+            || self.key_readings
             || self.addon_layout
             || self.vision_roi
             || self.custom_rect

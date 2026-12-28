@@ -363,6 +363,8 @@ pub(crate) fn topbar_card(
                     !state.overlay_enabled,
                     p,
                 );
+                let clean_r = clean_r.on_hover_text(OverlayPresetMode::Clean.description());
+                let debug_r = debug_r.on_hover_text(OverlayPresetMode::Debug.description());
                 if clean_r.clicked() {
                     actions.push(Message::SetOverlayPreset(OverlayPresetMode::Clean));
                 }

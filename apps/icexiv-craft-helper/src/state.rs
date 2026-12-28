@@ -51,8 +51,8 @@ use updater::{
     current_platform_key,
 };
 use vision::{
-    ActionDispatch, ExpBarReading, SkillDispatchTable, SynthesisObservation, SynthesisWindowRois,
-    ValuePair, WindowCalibration,
+    ActionDispatch, CharacterStatsReading, ExpBarReading, SkillDispatchTable, SynthesisObservation,
+    SynthesisWindowRois, ValuePair, WindowCalibration,
 };
 
 use crate::app_meta::{
@@ -66,8 +66,9 @@ use crate::icon_cache::{ItemIconCache, default_icon_cache_dir, resolve_recipe_ic
 use crate::local_api_bridge;
 use crate::overlay_builders::{
     CalibrationOffset, DebugOverlayWindowVisibility, ExpertHudRecommendation, ExpertHudSnapshot,
-    build_addon_layout_scene_with_visibility, build_auxiliary_vision_roi_scene,
-    build_craft_sparkline, build_expert_copilot_scene, build_vision_roi_scene,
+    KeyReadingsInput, build_addon_layout_scene_with_visibility, build_auxiliary_vision_roi_scene,
+    build_craft_sparkline, build_expert_copilot_scene, build_key_readings_scene,
+    build_vision_roi_scene,
 };
 use crate::runtime::{
     ExpJobLevelDebouncer, LiveCraftRuntime, RuntimeSamplePayload, RuntimeUpdate, SharedWorkerConfig,
@@ -315,6 +316,7 @@ pub struct LiveCraftView {
     pub synthesis_relocation_offset: (f32, f32),
     pub synthesis_rois: SynthesisWindowRois,
     pub character_panel_open: bool,
+    pub last_character_stats: Option<CharacterStatsReading>,
     pub last_observation: Option<SynthesisObservation>,
     pub last_exp_bar: Option<ExpBarReading>,
 }
@@ -375,6 +377,7 @@ impl LiveCraftView {
             synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois: SynthesisWindowRois::default(),
             character_panel_open: false,
+            last_character_stats: None,
             last_observation: None,
             last_exp_bar: None,
         }
@@ -1376,6 +1379,7 @@ impl AppState {
         self.live.recommendations.clear();
         self.live.synthesis_relocation_offset = (0.0, 0.0);
         self.live.character_panel_open = false;
+        self.live.last_character_stats = None;
         self.live.last_observation = None;
         self.live.last_exp_bar = None;
         self.live.window_status_text = "监控已暂停，点击「开始监控」恢复实机识别".to_string();
@@ -1676,6 +1680,7 @@ impl AppState {
         self.live.synthesis_relocation_offset = payload.synthesis_relocation_offset;
         self.live.synthesis_rois = payload.synthesis_rois;
         self.live.character_panel_open = payload.character_panel_open;
+        self.live.last_character_stats = payload.character_stats_reading;
         self.live.duty_action_layout_mode = payload.duty_action_layout_mode;
         self.live.last_observation = Some(payload.observation.clone());
         self.live.last_exp_bar = Some(payload.exp_bar.clone());
@@ -2846,7 +2851,38 @@ impl AppState {
             duty_action_layout_mode: self.live.duty_action_layout_mode,
             duty_steady_hand_charges,
         };
+        let cp_reading = self
+            .live
+            .last_observation
+            .as_ref()
+            .and_then(|o| o.cp)
+            .or_else(|| self.live.is_crafting.then_some(self.live.cp));
+        let locked_synthesis_cal =
+            if synthesis_open && let Some(locked_rect) = self.live.synthesis_window_rect {
+                let (base_width, base_height) = self
+                    .dat_snapshot
+                    .as_ref()
+                    .and_then(|snap| snap.addon.get_by_name("Synthesis"))
+                    .map(|entry| {
+                        (
+                            f32::from(entry.width.max(1)),
+                            f32::from(entry.height.max(1)),
+                        )
+                    })
+                    .unwrap_or((476.0, 379.0));
+                Some(WindowCalibration {
+                    origin_x: locked_rect.x,
+                    origin_y: locked_rect.y,
+                    eff_scale: (locked_rect.width / base_width + locked_rect.height / base_height)
+                        * 0.5,
+                    base_width,
+                    base_height,
+                })
+            } else {
+                None
+            };
 
+        // 1. 调试层：窗口外框、热键栏网格与辅助调试 ROI（仅调试模式开启）
         if let Some(ref snap) = self.dat_snapshot {
             scene.extend_from(build_addon_layout_scene_with_visibility(
                 snap,
@@ -2860,50 +2896,45 @@ impl AppState {
                 self.live.synthesis_relocation_offset,
                 visibility,
             ));
-            let cp_reading = self
-                .live
-                .last_observation
-                .as_ref()
-                .and_then(|o| o.cp)
-                .or_else(|| self.live.is_crafting.then_some(self.live.cp));
             scene.extend_from(build_auxiliary_vision_roi_scene(
                 snap,
                 frame_size,
                 &self.config.roi_calibration,
                 self.live.buffer_to_game_scale,
+                synthesis_open,
                 cp_reading,
                 self.live.last_exp_bar.as_ref(),
                 self.live.character_panel_open,
+                self.live.last_character_stats.as_ref(),
             ));
         }
 
-        if synthesis_open && let Some(locked_rect) = self.live.synthesis_window_rect {
-            let (base_width, base_height) = self
-                .dat_snapshot
-                .as_ref()
-                .and_then(|snap| snap.addon.get_by_name("Synthesis"))
-                .map(|entry| {
-                    (
-                        f32::from(entry.width.max(1)),
-                        f32::from(entry.height.max(1)),
-                    )
-                })
-                .unwrap_or((476.0, 379.0));
-            let locked_cal = WindowCalibration {
-                origin_x: locked_rect.x,
-                origin_y: locked_rect.y,
-                eff_scale: (locked_rect.width / base_width + locked_rect.height / base_height)
-                    * 0.5,
-                base_width,
-                base_height,
-            };
+        if let Some(ref locked_cal) = locked_synthesis_cal {
             scene.extend_from(build_vision_roi_scene(
-                &locked_cal,
+                locked_cal,
                 &self.live.synthesis_rois,
                 self.live.last_observation.as_ref(),
             ));
         }
 
+        // 2. 共享关键识别框与实时读数层（简洁模式与调试模式完全共用，零重复实现）
+        scene.extend_from(build_key_readings_scene(&KeyReadingsInput {
+            snapshot: self.dat_snapshot.as_ref(),
+            frame_size,
+            calibration: &self.config.roi_calibration,
+            buffer_to_game_scale: self.live.buffer_to_game_scale,
+            synthesis_calibration: locked_synthesis_cal.as_ref(),
+            synthesis_rois: &self.live.synthesis_rois,
+            observation: self.live.last_observation.as_ref(),
+            cp_reading,
+            action_contents_visible,
+            duty_action_layout_mode: self.live.duty_action_layout_mode,
+            duty_steady_hand_charges,
+            character_panel_open: self.live.character_panel_open,
+            character_stats: self.live.last_character_stats.as_ref(),
+        }));
+
+        // 3. 推荐决策 HUD 卡片与下一步技能高亮层
         scene.extend_from(build_expert_copilot_scene(
             &self.build_overlay_hud_snapshot(),
         ));
@@ -3058,6 +3089,7 @@ impl AppState {
                 match layer {
                     "craft_hud" => self.config.overlay_layers.craft_hud = enabled,
                     "hotbar_highlight" => self.config.overlay_layers.hotbar_highlight = enabled,
+                    "key_readings" => self.config.overlay_layers.key_readings = enabled,
                     "addon_layout" => self.config.overlay_layers.addon_layout = enabled,
                     "vision_roi" => self.config.overlay_layers.vision_roi = enabled,
                     "custom_rect" => self.config.overlay_layers.custom_rect = enabled,
@@ -5146,6 +5178,7 @@ impl AppState {
             synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois: SynthesisWindowRois::default(),
             character_panel_open: false,
+            last_character_stats: None,
             last_observation: None,
             last_exp_bar: None,
         };

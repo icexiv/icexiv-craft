@@ -7166,4 +7166,210 @@ mod tests {
             "settings tab header bar must stay fixed: before={set_hdr_before}, after={set_hdr_after}"
         );
     }
+
+    #[test]
+    fn fix821_clean_vs_debug_overlay_layering_and_shared_key_readings() {
+        use crate::config::OverlayLayerFlags;
+        use crate::overlay_builders::{
+            LAYER_ADDON_LAYOUT, LAYER_CRAFT_HUD, LAYER_HOTBAR_HIGHLIGHT, LAYER_KEY_READINGS,
+            LAYER_VISION_ROIS,
+        };
+
+        // 1. Backward-compatible config deserialization: legacy JSON without `key_readings` defaults to true
+        let legacy_json = r#"{"craft_hud":true,"hotbar_highlight":true,"addon_layout":false,"vision_roi":false,"custom_rect":false}"#;
+        let parsed_flags: OverlayLayerFlags =
+            serde_json::from_str(legacy_json).expect("deserialize legacy OverlayLayerFlags");
+        assert!(parsed_flags.key_readings);
+        assert_eq!(
+            parsed_flags,
+            OverlayLayerFlags::from_preset(OverlayPresetMode::Clean)
+        );
+        assert_eq!(
+            OverlayPresetMode::Clean.description(),
+            "简洁：推荐卡片、高亮键与关键识别读数"
+        );
+        assert_eq!(
+            OverlayPresetMode::Debug.description(),
+            "调试：额外显示窗口外框与布局网格"
+        );
+
+        // 2. Full rich scenario (Synthesis open + Character 3-stats + _ParameterWidget + _ActionContents + _Exp + 3 Hotbars)
+        let state = render_audit::build_fix821_overlay_comparison_state();
+        let full_scene = state.build_live_overlay_scene();
+
+        let clean_mask = OverlayLayerFlags::from_preset(OverlayPresetMode::Clean).to_mask();
+        let debug_mask = OverlayLayerFlags::from_preset(OverlayPresetMode::Debug).to_mask();
+        let clean_scene = full_scene.filter_by_mask(clean_mask);
+        let debug_scene = full_scene.filter_by_mask(debug_mask);
+
+        fn collect_labels(sc: &overlay::OverlayScene) -> Vec<&str> {
+            sc.items
+                .iter()
+                .filter_map(|i| match &i.primitive {
+                    overlay::OverlayPrimitive::Label { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        let clean_labels = collect_labels(&clean_scene);
+        let debug_labels = collect_labels(&debug_scene);
+
+        // 2a. Clean mode MUST contain HUD card, hotbar highlight, and ALL key readings
+        assert!(
+            clean_scene.items.iter().any(|i| i.layer == LAYER_CRAFT_HUD
+                && matches!(i.primitive, overlay::OverlayPrimitive::HudCard { .. })),
+            "Clean overlay must keep the recommendation HUD card"
+        );
+        assert!(
+            clean_scene.count_in_layer(LAYER_HOTBAR_HIGHLIGHT) > 0,
+            "Clean overlay must keep the recommended skill highlight"
+        );
+        assert!(
+            clean_scene.count_in_layer(LAYER_KEY_READINGS) > 0,
+            "Clean overlay must include shared key recognition boxes"
+        );
+
+        let expected_key_readings = [
+            "#1",
+            "进展 0/5622",
+            "品质 0/14204",
+            "耐久 35/35",
+            "高品质",
+            "CP 664/664",
+            "特殊1 · 1/2",
+            "作业 5634",
+            "加工 5629",
+            "CP 764",
+        ];
+        for expected in expected_key_readings {
+            assert!(
+                clean_labels.contains(&expected),
+                "Clean overlay missing key reading '{expected}': {clean_labels:?}"
+            );
+        }
+
+        // 2b. Clean mode MUST NOT contain hotbar grids, crosshairs, window outer frames, calibration headers, or debug ROIs
+        assert!(
+            clean_scene
+                .items
+                .iter()
+                .all(|i| !matches!(i.primitive, overlay::OverlayPrimitive::Grid { .. })),
+            "Clean overlay must NOT render hotbar grids"
+        );
+        assert!(
+            clean_scene
+                .items
+                .iter()
+                .all(|i| !matches!(i.primitive, overlay::OverlayPrimitive::Crosshair { .. })),
+            "Clean overlay must NOT render debug crosshairs"
+        );
+        assert_eq!(clean_scene.count_in_layer(LAYER_ADDON_LAYOUT), 0);
+        assert_eq!(clean_scene.count_in_layer(LAYER_VISION_ROIS), 0);
+        for forbidden in [
+            "HB1",
+            "HB2",
+            "HB3",
+            "视觉标定",
+            "制作作业 (Synthesis)",
+            "角色面板 (Character)",
+            "状态栏 (_ParameterWidget)",
+            "经验条 (_Exp)",
+            "经验条:",
+            "锚点: 作业中止",
+            "ROI: CP条",
+            "ROI: HQ%",
+            "状态球",
+            "状态页角标",
+            "任务指令 (_ActionContents",
+            "特殊2",
+        ] {
+            assert!(
+                clean_labels.iter().all(|t| !t.contains(forbidden)),
+                "Clean overlay must NOT contain debug label '{forbidden}': {clean_labels:?}"
+            );
+        }
+
+        // 2c. Debug mode MUST share the EXACT SAME key readings (zero duplicates!) AND overlay all outer frames, grids & debug ROIs
+        for expected in expected_key_readings {
+            let count = debug_labels.iter().filter(|&&t| t == expected).count();
+            assert_eq!(
+                count, 1,
+                "Debug overlay must share key reading '{expected}' exactly once without duplication (got {count}): {debug_labels:?}"
+            );
+        }
+        assert!(
+            debug_scene
+                .items
+                .iter()
+                .any(|i| matches!(i.primitive, overlay::OverlayPrimitive::Grid { .. })),
+            "Debug overlay must include hotbar grids"
+        );
+        for expected_debug in [
+            "HB1",
+            "HB2",
+            "HB3",
+            "视觉标定 已识别",
+            "制作作业 (Synthesis)",
+            "角色面板 (Character)",
+            "状态栏 (_ParameterWidget)",
+            "经验条 (_Exp)",
+            "经验条: 裁衣匠 Lv.100",
+            "锚点: 作业中止",
+            "ROI: CP条",
+            "ROI: HQ%",
+            "状态球",
+            "状态页角标",
+            "任务指令 (_ActionContents",
+            "特殊2",
+        ] {
+            assert!(
+                debug_labels.iter().any(|t| t.contains(expected_debug)),
+                "Debug overlay missing expected debug element '{expected_debug}': {debug_labels:?}"
+            );
+        }
+
+        // 3. Idle + Character panel open (pressing C outside crafting): Clean mode draws ONLY the 3-stat readings
+        let mut char_only_state = render_audit::build_fix821_overlay_comparison_state();
+        char_only_state.live.is_crafting = false;
+        char_only_state.live.synthesis_window_rect = None;
+        char_only_state.live.last_observation = Some(SynthesisObservation {
+            window_open: false,
+            ..Default::default()
+        });
+        let char_clean_scene = char_only_state
+            .build_live_overlay_scene()
+            .filter_by_mask(clean_mask);
+        let char_clean_labels = collect_labels(&char_clean_scene);
+        for expected in ["作业 5634", "加工 5629", "CP 764"] {
+            assert!(
+                char_clean_labels.contains(&expected),
+                "Idle Character-open Clean mode must show '{expected}': {char_clean_labels:?}"
+            );
+        }
+        for forbidden in [
+            "进展",
+            "品质",
+            "耐久",
+            "CP 664/664",
+            "角色面板",
+            "HB1",
+            "经验条",
+        ] {
+            assert!(
+                char_clean_labels.iter().all(|t| !t.contains(forbidden)),
+                "Idle Character-open Clean mode must hide '{forbidden}': {char_clean_labels:?}"
+            );
+        }
+
+        // 4. Optional headless comparison PNG dump when requested via env var
+        if let Ok(out_dir) = std::env::var("ICEXIV_DUMP_FIX821_DIR") {
+            let dir = std::path::PathBuf::from(out_dir);
+            render_audit::render_fix821_overlay_comparison_pair(
+                &dir.join("fix821-overlay-clean.png"),
+                &dir.join("fix821-overlay-debug.png"),
+            )
+            .expect("render fix821 Clean vs Debug overlay PNGs");
+        }
+    }
 }

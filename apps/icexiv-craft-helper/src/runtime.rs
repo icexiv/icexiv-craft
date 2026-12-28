@@ -253,6 +253,7 @@ pub struct RuntimeSamplePayload {
     pub synthesis_relocation_offset: (f32, f32),
     pub synthesis_rois: SynthesisWindowRois,
     pub character_panel_open: bool,
+    pub character_stats_reading: Option<CharacterStatsReading>,
     pub duty_action_layout_mode: DutyActionLayoutMode,
     #[allow(dead_code)]
     pub duty_steady_hand: Option<DutySteadyHandObservation>,
@@ -637,6 +638,7 @@ impl LiveCopilotPipeline {
                 synthesis_relocation_offset: (0.0, 0.0),
                 synthesis_rois,
                 character_panel_open: false,
+                character_stats_reading: None,
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand: None,
                 recipe_identified: self.recipe_initialized,
@@ -697,6 +699,7 @@ impl LiveCopilotPipeline {
                 synthesis_relocation_offset: (0.0, 0.0),
                 synthesis_rois,
                 character_panel_open: false,
+                character_stats_reading: None,
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand,
                 recipe_identified: self.recipe_initialized,
@@ -852,6 +855,7 @@ impl LiveCopilotPipeline {
                 synthesis_relocation_offset: (0.0, 0.0),
                 synthesis_rois,
                 character_panel_open: false,
+                character_stats_reading: None,
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand,
                 recipe_identified: false,
@@ -1383,6 +1387,7 @@ impl LiveCopilotPipeline {
             synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois,
             character_panel_open: false,
+            character_stats_reading: None,
             duty_action_layout_mode: self.last_duty_action_mode,
             duty_steady_hand,
             recipe_identified: self.recipe_initialized,
@@ -1443,6 +1448,7 @@ impl LiveCopilotPipeline {
             synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois,
             character_panel_open: false,
+            character_stats_reading: None,
             duty_action_layout_mode: self.last_duty_action_mode,
             duty_steady_hand,
             recipe_identified: self.recipe_initialized,
@@ -1817,6 +1823,7 @@ fn run_worker_loop(
     let mut last_frame_size: Option<(u32, u32)> = None;
     let mut last_calibration = init_cfg.calibration;
     let mut character_panel_open = false;
+    let mut last_character_stats: Option<CharacterStatsReading> = None;
 
     let init_spec = init_cfg
         .pinned_spec
@@ -1854,6 +1861,7 @@ fn run_worker_loop(
             gcd_detector_key = None;
             char_stats_debouncer.reset();
             character_panel_open = false;
+            last_character_stats = None;
         }
         if cfg.calibration != last_calibration {
             last_calibration = cfg.calibration;
@@ -1968,6 +1976,7 @@ fn run_worker_loop(
                 reader.reset_live_offset();
                 char_stats_debouncer.reset();
                 character_panel_open = false;
+                last_character_stats = None;
                 let tr = pipeline.disconnect(unix_timestamp_ms());
                 if !tr.persist_ops.is_empty() {
                     let _ = tx.send(RuntimeUpdate::SessionDisconnected(Box::new(tr)));
@@ -1999,6 +2008,7 @@ fn run_worker_loop(
                 reader.reset_live_offset();
                 char_stats_debouncer.reset();
                 character_panel_open = false;
+                last_character_stats = None;
                 let tr = pipeline.disconnect(unix_timestamp_ms());
                 if !tr.persist_ops.is_empty() {
                     let _ = tx.send(RuntimeUpdate::SessionDisconnected(Box::new(tr)));
@@ -2082,6 +2092,7 @@ fn run_worker_loop(
                     buffer_to_game_scale,
                 );
                 character_panel_open = char_reading.window_open;
+                last_character_stats = char_reading.window_open.then(|| char_reading.clone());
                 let target_opt = if let Some((stable_job, stable_lv)) = stable_exp {
                     Some((stable_job, stable_lv.unwrap_or(cfg.profile.level)))
                 } else if exp_bar.job.is_some_and(|j| j != cfg.job) {
@@ -2103,6 +2114,7 @@ fn run_worker_loop(
             }
         } else {
             character_panel_open = false;
+            last_character_stats = None;
             char_stats_debouncer.reset_pending();
         }
 
@@ -2198,6 +2210,7 @@ fn run_worker_loop(
                 payload.target_is_foreground = target_is_foreground;
                 payload.synthesis_relocation_offset = read_relocation_offset;
                 payload.character_panel_open = character_panel_open;
+                payload.character_stats_reading = last_character_stats.clone();
                 if payload.duty_steady_hand.is_none()
                     && (payload.spec.stellar_steady_hand_charges > 0
                         || payload.tracked_state.steady_hand_charges > 0

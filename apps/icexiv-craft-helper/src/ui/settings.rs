@@ -216,12 +216,19 @@ fn overlay_player_card(
                 !state.overlay_enabled,
                 p,
             );
+            let clean_r = clean_r.on_hover_text(OverlayPresetMode::Clean.description());
+            let debug_r = debug_r.on_hover_text(OverlayPresetMode::Debug.description());
             if clean_r.clicked() {
                 actions.push(Message::SetOverlayPreset(OverlayPresetMode::Clean));
             }
             if debug_r.clicked() {
                 actions.push(Message::SetOverlayPreset(OverlayPresetMode::Debug));
             }
+            ui.label(
+                egui::RichText::new(state.config.overlay_preset.description())
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
         });
 
         if state.overlay_enabled
@@ -257,7 +264,7 @@ fn overlay_player_card(
                 "实时决策卡片",
                 p,
             )
-            .on_hover_text("关闭后可仅保留热键栏金框高亮，不遮挡游戏画面")
+            .on_hover_text("关闭后可仅保留高亮键与关键识别读数，减少画面遮挡")
             .clicked()
             {
                 actions.push(Message::ToggleOverlayLayer {
@@ -272,12 +279,27 @@ fn overlay_player_card(
                 "热键栏高亮",
                 p,
             )
-            .on_hover_text("在游戏热键栏对应技能格上绘制金色边框高亮")
+            .on_hover_text("在游戏热键栏或特殊技能栏对应技能格上绘制高亮框")
             .clicked()
             {
                 actions.push(Message::ToggleOverlayLayer {
                     layer: "hotbar_highlight",
                     enabled: !layers.hotbar_highlight,
+                });
+            }
+            if toggle_switch(
+                ui,
+                "overlay_layer_key_readings",
+                layers.key_readings,
+                "关键识别读数",
+                p,
+            )
+            .on_hover_text("轻量显示制作步数、进展、品质、耐久、状态、CP 与角色三围识别框及读数")
+            .clicked()
+            {
+                actions.push(Message::ToggleOverlayLayer {
+                    layer: "key_readings",
+                    enabled: !layers.key_readings,
                 });
             }
             if toggle_switch(
@@ -1758,7 +1780,7 @@ fn advanced_debug_and_api_card(
                 "热键栏布局线",
                 p,
             )
-            .on_hover_text("在游戏画面叠加绘制读取到的热键栏与制作窗口对齐线")
+            .on_hover_text("调试层：额外叠加显示热键栏网格、制作窗与常驻控件外框")
             .clicked()
             {
                 actions.push(Message::ToggleOverlayLayer {
@@ -1773,7 +1795,7 @@ fn advanced_debug_and_api_card(
                 "画面识别框",
                 p,
             )
-            .on_hover_text("在游戏画面叠加绘制数值与状态球的视觉识别区域框")
+            .on_hover_text("调试层：额外叠加显示标定状态头、锚点、状态球与辅助 ROI 外框")
             .clicked()
             {
                 actions.push(Message::ToggleOverlayLayer {

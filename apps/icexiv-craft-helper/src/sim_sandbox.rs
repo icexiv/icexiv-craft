@@ -900,6 +900,7 @@ impl SimSandbox {
             synthesis_relocation_offset: (0.0, 0.0),
             synthesis_rois: SynthesisWindowRois::default(),
             character_panel_open: false,
+            last_character_stats: None,
             last_observation: None,
             last_exp_bar: None,
         };

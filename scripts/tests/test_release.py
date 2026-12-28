@@ -544,6 +544,19 @@ class ReleaseScriptTests(unittest.TestCase):
             release_wf,
         )
 
+        # Mirror jobs route to self-hosted Mac mini by default with ubuntu-latest hosted fallback.
+        for wf in (build_wf, release_wf):
+            self.assertIn("runs-on: ${{ needs.plan.outputs.mirror_runs_on }}", wf)
+            self.assertIn(
+                'mirror_runs_on=\'["self-hosted","macOS","ARM64","icexiv-craft-release"]\'',
+                wf,
+            )
+            self.assertIn('mirror_runs_on=\'["ubuntu-latest"]\'', wf)
+        self.assertIn("vars.MACOS_RELEASE_RUNNER", release_wf)
+        # Promote job stays on fast ubuntu-latest (GitHub-to-GitHub), reserving Mac mini for builds and TOS mirror.
+        promote_section = release_wf[release_wf.index("  promote:") : release_wf.index("  mirror:")]
+        self.assertIn("runs-on: ubuntu-latest", promote_section)
+
     def _build_dev_release_fixture(
         self,
         tmp: Path,

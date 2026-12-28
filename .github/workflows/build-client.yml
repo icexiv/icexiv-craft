@@ -84,6 +84,7 @@ jobs:
       macos_runner: ${{ steps.plan.outputs.macos_runner }}
       macos_runs_on: ${{ steps.plan.outputs.macos_runs_on }}
       macos_runner_mode: ${{ steps.plan.outputs.macos_runner_mode }}
+      mirror_runs_on: ${{ steps.plan.outputs.mirror_runs_on }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -154,14 +155,17 @@ jobs:
             self-hosted)
               macos_runs_on='["self-hosted","macOS","ARM64","icexiv-craft-release"]'
               macos_runner_mode="self-hosted"
+              mirror_runs_on='["self-hosted","macOS","ARM64","icexiv-craft-release"]'
               ;;
             macos-15)
               macos_runs_on='"macos-15"'
               macos_runner_mode="hosted"
+              mirror_runs_on='["ubuntu-latest"]'
               ;;
             macos-latest)
               macos_runs_on='"macos-latest"'
               macos_runner_mode="hosted"
+              mirror_runs_on='["ubuntu-latest"]'
               ;;
             *)
               echo "error: unsupported macOS runner '$runner_choice' (expected self-hosted, macos-15, or macos-latest)" >&2
@@ -183,6 +187,7 @@ jobs:
             echo "macos_runner=$runner_choice"
             echo "macos_runs_on=$macos_runs_on"
             echo "macos_runner_mode=$macos_runner_mode"
+            echo "mirror_runs_on=$mirror_runs_on"
           } >> "$GITHUB_OUTPUT"
 
   build:
@@ -567,4 +572,5 @@ jobs:
       manifest-file: manifest.json
       manifest-name: icexiv-craft-helper
       merge-channel: ${{ needs.plan.outputs.channel }}
+      runs-on: ${{ needs.plan.outputs.mirror_runs_on }}
     secrets: inherit

@@ -1457,8 +1457,8 @@ pub fn populate_sim_history_db(db: &HistoryDb) {
                 winrate: Some(win),
                 root_u: Some(win),
                 root_est_steps: None,
-                solve_ms: Some(35.0),
-                solve_sims: Some(4200),
+                solve_ms: Some(19.6),
+                solve_sims: Some(4260),
             })
             .collect()
     };

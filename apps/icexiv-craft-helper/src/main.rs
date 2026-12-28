@@ -1892,8 +1892,9 @@ mod tests {
             .expect("strategy label present");
 
         s1.live.step = 15;
-        s1.live.solve_elapsed_ms = 41.7;
-        s1.live.simulations = 12_300;
+        s1.live.solve_elapsed_ms = 20.3;
+        s1.live.solve_elapsed_us = 20_300;
+        s1.live.simulations = 4_580;
         if let Some(top1) = s1.live.recommendations.first_mut() {
             top1.win_prob = 0.873;
             top1.expected_quality = 30980;
@@ -1989,8 +1990,8 @@ mod tests {
             winrate: Some(0.91),
             root_u: Some(0.91),
             root_est_steps: Some(12.0),
-            solve_ms: Some(34.5),
-            solve_sims: Some(3900),
+            solve_ms: Some(19.5),
+            solve_sims: Some(4200),
         };
         let steps: Vec<_> = (1..=4).map(mk_step).collect();
         let now_s = telemetry::unix_now_secs();
@@ -8234,8 +8235,8 @@ mod tests {
                     winrate: Some(0.9),
                     root_u: Some(0.9),
                     root_est_steps: Some(4.0),
-                    solve_ms: Some(30.0),
-                    solve_sims: Some(3200),
+                    solve_ms: Some(19.2),
+                    solve_sims: Some(4150),
                 })
                 .collect()
         };
@@ -8424,8 +8425,8 @@ mod tests {
                 winrate: Some(0.91),
                 root_u: Some(0.89),
                 root_est_steps: Some(14.5),
-                solve_ms: Some(40.0),
-                solve_sims: Some(4600),
+                solve_ms: Some(19.8),
+                solve_sims: Some(4320),
             }
         };
         let steps = vec![
@@ -8494,8 +8495,8 @@ mod tests {
             state.dat_available_actions_mask
         );
         assert_eq!(rep.solver.threads, 4);
-        assert!((rep.solver.mean_step_ms - 40.0).abs() < 0.01);
-        assert_eq!(rep.solver.mean_sims_per_step, 4600);
+        assert!((rep.solver.mean_step_ms - 19.8).abs() < 0.01);
+        assert_eq!(rep.solver.mean_sims_per_step, 4320);
         assert_eq!(rep.outcome.start_step, 1);
         assert_eq!(rep.outcome.user_override_count, 1);
         assert_eq!(rep.steps[1].action_succeeded, Some(false));
@@ -13128,6 +13129,15 @@ mod tests {
         assert_eq!(runtime::DEFAULT_SOLVER_THREADS, 4);
 
         let state = AppState::audit_live_state(false, false);
+        assert!((state.live.solve_elapsed_ms - 19.8).abs() < 0.01);
+        assert_eq!(state.live.solve_elapsed_us, 19_800);
+        assert_eq!(state.live.simulations, 4_320);
+        let visits_sum: u64 = state.live.recommendations.iter().map(|r| r.visits).sum();
+        assert!(
+            visits_sum <= state.live.simulations,
+            "audit recommendation visits ({visits_sum}) must not exceed simulations ({})",
+            state.live.simulations
+        );
         state.model_store.clear();
         let heur_info = state.telemetry_solver_info();
         assert_eq!(heur_info.budget_ms, 180);

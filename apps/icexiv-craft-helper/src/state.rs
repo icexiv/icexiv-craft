@@ -6034,9 +6034,9 @@ impl AppState {
                 "掌握 5".to_string(),
             ],
             splendorous_auto_detected: true,
-            solve_elapsed_ms: 50.1,
-            solve_elapsed_us: 50_100,
-            simulations: 10_840,
+            solve_elapsed_ms: 19.8,
+            solve_elapsed_us: 19_800,
+            simulations: 4_320,
             effective_speed_u: Some(0.48),
             auto_stance_label: Some("自动·均衡".to_string()),
             expected_remaining_steps: Some(18.0),
@@ -6051,7 +6051,7 @@ impl AppState {
                     win_prob: 0.942,
                     expected_quality: 31520,
                     completion_prob: 0.986,
-                    visits: 4200,
+                    visits: 1_680,
                     policy_prior: Some(0.68),
                     delta_cp: -40,
                     delta_durability: -10,
@@ -6067,7 +6067,7 @@ impl AppState {
                     win_prob: 0.918,
                     expected_quality: 31180,
                     completion_prob: 0.991,
-                    visits: 1620,
+                    visits: 650,
                     policy_prior: Some(0.21),
                     delta_cp: -25,
                     delta_durability: -3,
@@ -6083,7 +6083,7 @@ impl AppState {
                     win_prob: 0.889,
                     expected_quality: 30640,
                     completion_prob: 0.988,
-                    visits: 640,
+                    visits: 260,
                     policy_prior: Some(0.08),
                     delta_cp: -32,
                     delta_durability: -5,
@@ -7357,8 +7357,8 @@ fn populate_audit_history_db(db: &HistoryDb) {
         winrate: Some(0.90),
         root_u: Some(0.90),
         root_est_steps: Some(18.0),
-        solve_ms: Some(36.0),
-        solve_sims: Some(4200),
+        solve_ms: Some(19.2),
+        solve_sims: Some(4180),
     });
     for (i, &(st, p, q, d, cp, cond, act, win)) in full_curve.iter().enumerate() {
         let seq = (steps_full.len() + 1) as u16;
@@ -7404,8 +7404,8 @@ fn populate_audit_history_db(db: &HistoryDb) {
             winrate: Some(win),
             root_u: Some(win),
             root_est_steps: Some((18usize.saturating_sub(i)) as f32),
-            solve_ms: Some(38.0),
-            solve_sims: Some(4500),
+            solve_ms: Some(19.8),
+            solve_sims: Some(4320),
         });
     }
     // Final standalone terminal outcome entry (`is_terminal = true`, `inferred_action = None`)
@@ -7570,8 +7570,8 @@ fn populate_audit_history_db(db: &HistoryDb) {
             winrate: Some(win),
             root_u: Some(win),
             root_est_steps: Some((8usize.saturating_sub(i)) as f32),
-            solve_ms: Some(34.0),
-            solve_sims: Some(4100),
+            solve_ms: Some(19.4),
+            solve_sims: Some(4120),
         })
         .collect();
     steps_partial.push(HistoryStep {

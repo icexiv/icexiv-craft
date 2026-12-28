@@ -1279,8 +1279,8 @@ pub fn render_refactor_suspended_ui_png(out_path: &Path) -> Result<(), String> {
         winrate: Some(0.98),
         root_u: Some(0.98),
         root_est_steps: Some(2.0),
-        solve_ms: Some(32.0),
-        solve_sims: Some(3800),
+        solve_ms: Some(19.6),
+        solve_sims: Some(4260),
     };
     let _ = state.history_db.update_session_progress(
         &new_sess.id,

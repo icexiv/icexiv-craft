@@ -2160,6 +2160,7 @@ fn sidebar_history_item(
             HistoryOutcome::Broken => ("炸炉", p.danger, p.danger_soft),
             HistoryOutcome::InProgress => ("制作中", p.accent_text, p.accent_soft),
             HistoryOutcome::Aborted => ("中断", p.text_muted, p.surface_alt),
+            HistoryOutcome::OcrLost => ("断开", p.text_muted, p.surface_alt),
         };
 
         let badge_galley = ui.fonts_mut(|f| {

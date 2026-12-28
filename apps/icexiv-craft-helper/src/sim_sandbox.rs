@@ -22,8 +22,8 @@ use craft_sim::{
 use ffprofile::PixelRect;
 use telemetry::{
     HistoryDb, HistoryOutcome, HistoryStep, HistoryTopAction, NewHistorySession, RetentionPolicy,
-    TelemetrySolverMode, TelemetrySolverStrategy, current_platform_slug, encode_buffs_mask,
-    unix_now_secs, unix_timestamp_ms,
+    TelemetryGoalMode, TelemetrySolverMode, TelemetrySolverStrategy, current_platform_slug,
+    encode_state_buffs_mask, unix_now_secs, unix_timestamp_ms,
 };
 use vision::{SynthesisWindowRois, ValuePair};
 
@@ -1047,6 +1047,26 @@ fn build_history_step(
     };
     let eff_u = solve_output.map(|o| o.effective_speed_pref);
     let act = if is_terminal { None } else { inferred_action };
+    let root_u = terminal_winrate(st, spec).or_else(|| solve_output.map(|o| o.win_prob));
+    let root_est_steps = if is_terminal {
+        Some(0.0)
+    } else {
+        solve_output.and_then(|o| {
+            o.expected_remaining_steps.or_else(|| {
+                o.recommendations
+                    .first()
+                    .and_then(|r| r.expected_remaining_steps)
+            })
+        })
+    };
+    let solve_ms = solve_output.map(|o| {
+        if o.elapsed_us > 0 {
+            (o.elapsed_us as f32) / 1000.0
+        } else {
+            o.elapsed_ms as f32
+        }
+    });
+    let solve_sims = solve_output.map(|o| o.simulations.min(u64::from(u32::MAX)) as u32);
     HistoryStep {
         seq,
         step: st.step,
@@ -1056,17 +1076,22 @@ fn build_history_step(
         quality: st.quality,
         durability: st.durability,
         cp: st.cp,
-        buffs_mask: encode_buffs_mask(&st.buffs, st.steady_hand_left),
+        buffs_mask: encode_state_buffs_mask(st),
         sturdy_streak: st.sturdy_streak,
         physics_residual_ok: true,
         inferred_action: act,
         inferred_action_confidence: act.map(|_| telemetry::ActionConfidence::Exact),
+        action_succeeded: act.map(|_| true),
         is_terminal,
         terminal_inferred: false,
         mode: Some(mode_str),
         speed_pref: eff_u,
         top3,
         winrate,
+        root_u,
+        root_est_steps,
+        solve_ms,
+        solve_sims,
     }
 }
 
@@ -1141,6 +1166,7 @@ pub fn populate_sim_history_db(db: &HistoryDb) {
                       target_q: Option<u32>,
                       max_d: u16| NewHistorySession {
         id: id.to_string(),
+        report_uuid: None,
         started_at,
         recipe_id: Some(recipe_id),
         recipe_name: recipe_name.to_string(),
@@ -1150,16 +1176,32 @@ pub fn populate_sim_history_db(db: &HistoryDb) {
         is_collectable,
         splendorous_175: false,
         cosmic_steady_hand_charges: 0,
+        material_miracle_charges: 0,
+        initial_quality: 0,
         max_progress: max_p,
         max_quality: max_q,
         target_quality: target_q,
         max_durability: max_d,
+        goal_mode: if max_q == 0 {
+            TelemetryGoalMode::PureCompletion
+        } else if is_collectable {
+            TelemetryGoalMode::MultiTier
+        } else if is_expert || target_q.is_some() {
+            TelemetryGoalMode::HardThreshold
+        } else {
+            TelemetryGoalMode::StandardHq
+        },
+        collectible_thresholds: {
+            let tq = target_q.unwrap_or(max_q);
+            [tq, tq, tq]
+        },
         job_id: DoHJob::Wvr.class_job_id(),
         job_level: 100,
         craftsmanship: 5634,
         control: 5629,
         cp: 764,
         specialist: false,
+        available_actions_mask: 0x3F_FFFF_FFFF,
         model_id: "craft-rl-v1".to_string(),
         model_abi: 1,
         model_sha256: "89c2706bff04".to_string(),
@@ -1170,6 +1212,8 @@ pub fn populate_sim_history_db(db: &HistoryDb) {
         solver_strategy: TelemetrySolverStrategy::Auto,
         speed_pref: 0.48,
         budget_ms: 50,
+        solver_threads: 4,
+        cpu_isa: crate::state::current_telemetry_cpu_isa(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         platform: current_platform_slug(),
     };
@@ -1375,6 +1419,7 @@ pub fn populate_sim_history_db(db: &HistoryDb) {
                 physics_residual_ok: true,
                 inferred_action: Some(act),
                 inferred_action_confidence: Some(telemetry::ActionConfidence::Exact),
+                action_succeeded: Some(true),
                 is_terminal: false,
                 terminal_inferred: false,
                 mode: Some("auto".to_string()),
@@ -1386,6 +1431,10 @@ pub fn populate_sim_history_db(db: &HistoryDb) {
                     completion_prob: 0.99,
                 }],
                 winrate: Some(win),
+                root_u: Some(win),
+                root_est_steps: None,
+                solve_ms: Some(35.0),
+                solve_sims: Some(4200),
             })
             .collect()
     };

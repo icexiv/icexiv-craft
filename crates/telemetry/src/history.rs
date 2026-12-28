@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,10 +15,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::schema::{
-    CraftTelemetryReportV1, TELEMETRY_REPORT_SCHEMA_VERSION, TelemetryCrafterInfo,
-    TelemetryModelInfo, TelemetryOutcome, TelemetryOutcomeStatus, TelemetryRecipeInfo,
-    TelemetryReportInput, TelemetrySolverInfo, TelemetrySolverMode, TelemetrySolverStrategy,
-    TelemetryStep, current_platform_slug,
+    CraftTelemetryReportV1, TELEMETRY_REPORT_SCHEMA_VERSION, TelemetryActionConf, TelemetryCpuIsa,
+    TelemetryCrafterInfo, TelemetryGoalMode, TelemetryModelInfo, TelemetryOutcome,
+    TelemetryOutcomeStatus, TelemetryRecipeInfo, TelemetryReportInput, TelemetrySolverInfo,
+    TelemetrySolverMode, TelemetrySolverStrategy, TelemetryStep, current_platform_slug,
+    generate_uuid_v4, is_valid_uuid_v4,
 };
 
 /// Environment variable overriding the default SQLite history database path.
@@ -26,7 +28,7 @@ pub const HISTORY_DB_ENV_VAR: &str = "ICEXIV_CRAFT_HELPER_HISTORY_DB";
 /// Default maximum disk budget for `history.db` (MB).
 pub const DEFAULT_HISTORY_MAX_MB: u32 = 50;
 
-/// Minimum total steps required for incremental anonymous telemetry upload.
+/// Minimum advancing steps required for incremental anonymous telemetry upload.
 pub const MIN_UPLOAD_STEPS: u16 = 3;
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -99,7 +101,7 @@ pub fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Generate a stable, sortable, process-unique crafting session ID (zero PII).
+/// Generate a stable, sortable, process-unique local SQLite primary key (never uploaded).
 pub fn generate_session_id() -> String {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -118,6 +120,7 @@ pub enum HistoryOutcome {
     Completed,
     Broken,
     Aborted,
+    OcrLost,
 }
 
 impl HistoryOutcome {
@@ -127,6 +130,7 @@ impl HistoryOutcome {
             Self::Completed => "completed",
             Self::Broken => "broken",
             Self::Aborted => "aborted",
+            Self::OcrLost => "ocr_lost",
         }
     }
 
@@ -135,6 +139,7 @@ impl HistoryOutcome {
             "completed" => Self::Completed,
             "broken" => Self::Broken,
             "aborted" => Self::Aborted,
+            "ocr_lost" => Self::OcrLost,
             _ => Self::InProgress,
         }
     }
@@ -143,6 +148,7 @@ impl HistoryOutcome {
         match self {
             Self::Completed => TelemetryOutcomeStatus::Completed,
             Self::Broken => TelemetryOutcomeStatus::Broken,
+            Self::OcrLost => TelemetryOutcomeStatus::OcrLost,
             Self::Aborted | Self::InProgress => TelemetryOutcomeStatus::Aborted,
         }
     }
@@ -154,6 +160,7 @@ impl From<TelemetryOutcomeStatus> for HistoryOutcome {
             TelemetryOutcomeStatus::Completed => Self::Completed,
             TelemetryOutcomeStatus::Broken => Self::Broken,
             TelemetryOutcomeStatus::Aborted => Self::Aborted,
+            TelemetryOutcomeStatus::OcrLost => Self::OcrLost,
         }
     }
 }
@@ -203,6 +210,9 @@ pub struct HistoryStep {
     pub inferred_action: Option<ExpertAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inferred_action_confidence: Option<ActionConfidence>,
+    /// Whether the inferred action succeeded (`Some(false)` for failed Rapid/Hasty/Daring).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_succeeded: Option<bool>,
     /// Marks a standalone terminal outcome event (`s_end`, `inferred_action = None`).
     #[serde(default)]
     pub is_terminal: bool,
@@ -219,6 +229,18 @@ pub struct HistoryStep {
     /// Explicit winrate for this step (preserves terminal 1.0 / 0.0 when `top3` is empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub winrate: Option<f32>,
+    /// Solver root expected utility `U ∈ [0.0, 1.0]` for this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_u: Option<f32>,
+    /// Solver root expected remaining advancing steps for this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_est_steps: Option<f32>,
+    /// Solver elapsed duration for this step (milliseconds, used to compute `mean_step_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solve_ms: Option<f32>,
+    /// Solver simulation count for this step (used to compute `mean_sims_per_step`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solve_sims: Option<u32>,
 }
 
 impl HistoryStep {
@@ -237,6 +259,16 @@ impl HistoryStep {
     }
 
     pub fn to_telemetry_step(&self) -> TelemetryStep {
+        let mut buffs_mask = self.buffs_mask;
+        // Backfill sturdy_streak bits 54..=57 for legacy traces that stored it only in the side field.
+        if ((buffs_mask >> 54) & 0xF) == 0 && self.sturdy_streak > 0 {
+            buffs_mask |= u64::from(self.sturdy_streak.min(15)) << 54;
+        }
+        let action_conf = match self.inferred_action_confidence {
+            Some(ActionConfidence::Exact) => TelemetryActionConf::Exact,
+            Some(ActionConfidence::Guessed) => TelemetryActionConf::Guessed,
+            None => TelemetryActionConf::Unresolved,
+        };
         TelemetryStep {
             step: self.step,
             condition: self.condition,
@@ -244,10 +276,15 @@ impl HistoryStep {
             quality: self.quality,
             durability: self.durability,
             cp: self.cp,
-            buffs_mask: self.buffs_mask,
+            buffs_mask,
             recommended_action: self.top3.first().map(|a| a.action),
             inferred_actual_action: self.inferred_action,
+            action_conf,
+            action_succeeded: self.action_succeeded,
+            is_terminal: self.is_terminal,
             top1_winrate: self.effective_winrate(),
+            root_u: self.root_u,
+            root_est_steps: self.root_est_steps,
             physics_residual_ok: self.physics_residual_ok,
         }
     }
@@ -389,13 +426,15 @@ impl TraceCompleteness {
     }
 }
 
-/// Default retention age for hidden `aborted` rows before auto-pruning (seconds).
+/// Default retention age for hidden `aborted` / `ocr_lost` rows before auto-pruning (seconds).
 pub const ABORTED_PRUNE_AGE_SECS: i64 = 60;
 
 /// Initial metadata passed when opening a new crafting session row in `history.db`.
 #[derive(Debug, Clone)]
 pub struct NewHistorySession {
     pub id: String,
+    /// Optional explicit per-craft UUID v4; when `None` or invalid, `begin_session` generates a fresh UUID v4.
+    pub report_uuid: Option<String>,
     pub started_at: i64,
     pub recipe_id: Option<u32>,
     pub recipe_name: String,
@@ -405,16 +444,21 @@ pub struct NewHistorySession {
     pub is_collectable: bool,
     pub splendorous_175: bool,
     pub cosmic_steady_hand_charges: u8,
+    pub material_miracle_charges: u8,
+    pub initial_quality: u32,
     pub max_progress: u32,
     pub max_quality: u32,
     pub target_quality: Option<u32>,
     pub max_durability: u16,
+    pub goal_mode: TelemetryGoalMode,
+    pub collectible_thresholds: [u32; 3],
     pub job_id: u8,
     pub job_level: u8,
     pub craftsmanship: u16,
     pub control: u16,
     pub cp: u16,
     pub specialist: bool,
+    pub available_actions_mask: u64,
     pub model_id: String,
     pub model_abi: u32,
     pub model_sha256: String,
@@ -423,6 +467,8 @@ pub struct NewHistorySession {
     pub solver_strategy: TelemetrySolverStrategy,
     pub speed_pref: f32,
     pub budget_ms: u32,
+    pub solver_threads: u8,
+    pub cpu_isa: TelemetryCpuIsa,
     pub app_version: String,
     pub platform: String,
 }
@@ -438,6 +484,7 @@ pub struct HistoryCrafterHeader {
     pub cp: u16,
     pub specialist: bool,
     pub splendorous_175: bool,
+    pub available_actions_mask: u64,
 }
 
 /// Incremental step progress update written on every advancing crafting step.
@@ -490,6 +537,7 @@ impl HistorySessionSummary {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistorySessionRecord {
     pub id: String,
+    pub report_uuid: String,
     pub started_at: i64,
     pub ended_at: Option<i64>,
     pub recipe_id: Option<u32>,
@@ -500,12 +548,17 @@ pub struct HistorySessionRecord {
     pub is_collectable: bool,
     pub splendorous_175: bool,
     pub cosmic_steady_hand_charges: u8,
+    pub material_miracle_charges: u8,
+    pub initial_quality: u32,
+    pub goal_mode: TelemetryGoalMode,
+    pub collectible_thresholds: [u32; 3],
     pub job_id: u8,
     pub job_level: u8,
     pub craftsmanship: u16,
     pub control: u16,
     pub cp: u16,
     pub specialist: bool,
+    pub available_actions_mask: u64,
     pub model_id: String,
     pub model_abi: u32,
     pub model_sha256: String,
@@ -514,6 +567,10 @@ pub struct HistorySessionRecord {
     pub solver_strategy: TelemetrySolverStrategy,
     pub speed_pref: f32,
     pub budget_ms: u32,
+    pub solver_threads: u8,
+    pub cpu_isa: TelemetryCpuIsa,
+    pub mean_step_ms: f32,
+    pub mean_sims_per_step: u32,
     pub app_version: String,
     pub platform: String,
     pub outcome: HistoryOutcome,
@@ -528,6 +585,7 @@ pub struct HistorySessionRecord {
     pub clean_transitions: u16,
     pub trace_bytes: u64,
     pub uploaded_at: Option<i64>,
+    pub upload_rejected_at: Option<i64>,
     pub steps: Vec<HistoryStep>,
 }
 
@@ -535,6 +593,7 @@ pub struct HistorySessionRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryExportRecordV1 {
     pub schema_version: u32,
+    pub session_id: String,
     pub session_hash: String,
     pub started_at: i64,
     pub ended_at: Option<i64>,
@@ -561,15 +620,41 @@ impl HistorySessionRecord {
     }
 
     /// Convert this stored session into a canonical zero-PII `CraftTelemetryReportV1`
-    /// (with deterministic SHA-256 `session_hash` and `physics_residual_ok` flags).
-    pub fn to_telemetry_report(&self) -> CraftTelemetryReportV1 {
+    /// with per-craft UUID v4 `session_id` and optional anonymous `install_id`.
+    pub fn to_telemetry_report_with_install_id(
+        &self,
+        install_id: Option<&str>,
+    ) -> CraftTelemetryReportV1 {
         let model =
             TelemetryModelInfo::sanitized(&self.model_id, self.model_abi, &self.model_sha256);
+        let (computed_ms, computed_sims) = compute_solver_step_means(&self.steps);
+        let mean_step_ms = if self.mean_step_ms > 0.0 {
+            self.mean_step_ms
+        } else {
+            computed_ms
+        };
+        let mean_sims_per_step = if self.mean_sims_per_step > 0 {
+            self.mean_sims_per_step
+        } else {
+            computed_sims
+        };
         let solver = TelemetrySolverInfo {
             mode: self.solver_mode,
             strategy: self.solver_strategy,
             speed_pref: self.speed_pref,
             budget_ms: self.budget_ms,
+            threads: self.solver_threads,
+            cpu_isa: self.cpu_isa,
+            mean_step_ms,
+            mean_sims_per_step,
+        };
+        let initial_quality = if self.initial_quality > 0 {
+            self.initial_quality
+        } else {
+            self.steps
+                .first()
+                .filter(|s| s.step == 1)
+                .map_or(0, |s| s.quality)
         };
         let recipe = TelemetryRecipeInfo {
             recipe_id: self.recipe_id,
@@ -579,6 +664,13 @@ impl HistorySessionRecord {
             is_collectable: self.is_collectable,
             splendorous_175: self.splendorous_175,
             cosmic_steady_hand_charges: self.cosmic_steady_hand_charges,
+            initial_quality,
+            max_progress: self.max_progress,
+            max_quality: self.max_quality,
+            max_durability: self.max_durability,
+            goal_mode: self.goal_mode,
+            collectible_thresholds: self.collectible_thresholds,
+            material_miracle_charges: self.material_miracle_charges,
         };
         let crafter = TelemetryCrafterInfo {
             job_id: self.job_id,
@@ -587,6 +679,7 @@ impl HistorySessionRecord {
             control: self.control,
             cp: self.cp,
             specialist: self.specialist,
+            available_actions_mask: self.available_actions_mask,
         };
         let steps: Vec<TelemetryStep> = self
             .steps
@@ -605,6 +698,8 @@ impl HistorySessionRecord {
         };
 
         CraftTelemetryReportV1::build(TelemetryReportInput {
+            session_id: Some(self.report_uuid.clone()),
+            install_id: install_id.map(ToString::to_string),
             app_version,
             platform,
             model,
@@ -620,11 +715,18 @@ impl HistorySessionRecord {
         })
     }
 
+    /// Convert this stored session into a canonical zero-PII `CraftTelemetryReportV1`
+    /// without attaching an `install_id`.
+    pub fn to_telemetry_report(&self) -> CraftTelemetryReportV1 {
+        self.to_telemetry_report_with_install_id(None)
+    }
+
     /// Convert this stored session into a lossless zero-PII JSONL export record.
     pub fn to_export_record(&self) -> HistoryExportRecordV1 {
         let report = self.to_telemetry_report();
         HistoryExportRecordV1 {
             schema_version: TELEMETRY_REPORT_SCHEMA_VERSION,
+            session_id: report.session_id,
             session_hash: report.session_hash,
             started_at: self.started_at,
             ended_at: self.ended_at,
@@ -655,7 +757,7 @@ pub struct HistoryDb {
 
 impl HistoryDb {
     /// Open (or create) `history.db` at `path`, configure WAL + incremental vacuum,
-    /// ensure schema/indices exist, and recover any crash-orphaned `in_progress` rows to `aborted`.
+    /// ensure schema/migrations/indices exist, and recover any crash-orphaned `in_progress` rows to `aborted`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, HistoryError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
@@ -663,7 +765,7 @@ impl HistoryDb {
         {
             fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(&path)?;
+        let mut conn = Connection::open(&path)?;
         conn.execute_batch(
             "PRAGMA auto_vacuum = INCREMENTAL;
              PRAGMA journal_mode = WAL;
@@ -671,6 +773,7 @@ impl HistoryDb {
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_schema(&mut conn)?;
 
         let db = Self {
             path,
@@ -683,12 +786,13 @@ impl HistoryDb {
     /// Open an isolated, purely in-memory SQLite `HistoryDb` (zero disk I/O).
     /// Used by `--sim` interactive UI sandbox mode and isolated tests.
     pub fn open_in_memory() -> Result<Self, HistoryError> {
-        let conn = Connection::open_in_memory()?;
+        let mut conn = Connection::open_in_memory()?;
         conn.execute_batch(
             "PRAGMA auto_vacuum = INCREMENTAL;
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_schema(&mut conn)?;
         Ok(Self {
             path: PathBuf::from(":memory:"),
             conn: Mutex::new(conn),
@@ -735,35 +839,50 @@ impl HistoryDb {
             session.model_abi,
             &session.model_sha256,
         );
+        let report_uuid = session
+            .report_uuid
+            .as_deref()
+            .filter(|id| is_valid_uuid_v4(id))
+            .map(ToString::to_string)
+            .unwrap_or_else(generate_uuid_v4);
 
         conn.execute(
             "INSERT OR REPLACE INTO sessions (
-                id, started_at, ended_at,
+                id, report_uuid, started_at, ended_at,
                 recipe_id, recipe_name, conditions_flag, rlvl,
                 is_expert, is_collectable, splendorous_175, cosmic_steady_hand_charges,
+                material_miracle_charges, initial_quality, goal_mode,
+                collectible_t1, collectible_t2, collectible_t3,
                 job_id, job_level, craftsmanship, control, cp, specialist,
+                available_actions_mask,
                 model_id, model_abi, model_sha256, engine,
                 solver_mode, solver_strategy, speed_pref, budget_ms,
+                solver_threads, cpu_isa, mean_step_ms, mean_sims_per_step,
                 app_version, platform,
                 outcome, final_progress, max_progress, final_quality, max_quality,
                 target_quality, max_durability,
                 total_steps, advancing_steps, clean_transitions,
-                trace_gz, trace_bytes, uploaded_at
+                trace_gz, trace_bytes, uploaded_at, upload_rejected_at
             ) VALUES (
-                ?1, ?2, NULL,
-                ?3, ?4, ?5, ?6,
-                ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, ?15, ?16,
-                ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24,
-                ?25, ?26,
-                'in_progress', 0, ?27, 0, ?28,
-                ?29, ?30,
+                ?1, ?2, ?3, NULL,
+                ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14,
+                ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21, ?22, ?23,
+                ?24,
+                ?25, ?26, ?27, ?28,
+                ?29, ?30, ?31, ?32,
+                ?33, ?34, 0.0, 0,
+                ?35, ?36,
+                'in_progress', 0, ?37, 0, ?38,
+                ?39, ?40,
                 0, 0, 0,
-                ?31, ?32, NULL
+                ?41, ?42, NULL, NULL
             )",
             params![
                 session.id,
+                report_uuid,
                 session.started_at,
                 session.recipe_id.map(i64::from),
                 session.recipe_name,
@@ -773,12 +892,19 @@ impl HistoryDb {
                 i64::from(session.is_collectable),
                 i64::from(session.splendorous_175),
                 i64::from(session.cosmic_steady_hand_charges),
+                i64::from(session.material_miracle_charges),
+                i64::from(session.initial_quality),
+                session.goal_mode.as_str(),
+                i64::from(session.collectible_thresholds[0]),
+                i64::from(session.collectible_thresholds[1]),
+                i64::from(session.collectible_thresholds[2]),
                 i64::from(session.job_id),
                 i64::from(session.job_level),
                 i64::from(session.craftsmanship),
                 i64::from(session.control),
                 i64::from(session.cp),
                 i64::from(session.specialist),
+                session.available_actions_mask as i64,
                 sanitized_model.model_id,
                 i64::from(sanitized_model.abi_version),
                 sanitized_model.sha256_prefix,
@@ -787,6 +913,8 @@ impl HistoryDb {
                 solver_strategy_to_str(session.solver_strategy),
                 f64::from(session.speed_pref.clamp(0.0, 1.0)),
                 i64::from(session.budget_ms),
+                i64::from(session.solver_threads),
+                session.cpu_isa.as_str(),
                 session.app_version,
                 session.platform,
                 i64::from(session.max_progress),
@@ -816,7 +944,8 @@ impl HistoryDb {
                  control = ?5,
                  cp = ?6,
                  specialist = ?7,
-                 splendorous_175 = ?8
+                 splendorous_175 = ?8,
+                 available_actions_mask = ?9
              WHERE id = ?1",
             params![
                 id,
@@ -827,6 +956,7 @@ impl HistoryDb {
                 i64::from(header.cp),
                 i64::from(header.specialist),
                 i64::from(header.splendorous_175),
+                header.available_actions_mask as i64,
             ],
         )?;
         Ok(())
@@ -842,6 +972,7 @@ impl HistoryDb {
         let trace_bytes = trace_gz.len() as i64;
         let (advancing_steps, clean_transitions) = compute_step_counters(update.steps);
         let total_steps = compute_effective_total_steps(update.total_steps, update.steps);
+        let (mean_step_ms, mean_sims_per_step) = compute_solver_step_means(update.steps);
 
         let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
         conn.execute(
@@ -851,8 +982,10 @@ impl HistoryDb {
                  total_steps = ?4,
                  advancing_steps = ?5,
                  clean_transitions = ?6,
-                 trace_gz = ?7,
-                 trace_bytes = ?8
+                 mean_step_ms = ?7,
+                 mean_sims_per_step = ?8,
+                 trace_gz = ?9,
+                 trace_bytes = ?10
              WHERE id = ?1",
             params![
                 id,
@@ -861,6 +994,8 @@ impl HistoryDb {
                 i64::from(total_steps),
                 i64::from(advancing_steps),
                 i64::from(clean_transitions),
+                f64::from(mean_step_ms),
+                i64::from(mean_sims_per_step),
                 trace_gz,
                 trace_bytes,
             ],
@@ -882,6 +1017,7 @@ impl HistoryDb {
         let trace_bytes = trace_gz.len() as i64;
         let (advancing_steps, clean_transitions) = compute_step_counters(update.steps);
         let total_steps = compute_effective_total_steps(update.total_steps, update.steps);
+        let (mean_step_ms, mean_sims_per_step) = compute_solver_step_means(update.steps);
 
         {
             let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
@@ -894,8 +1030,10 @@ impl HistoryDb {
                      total_steps = ?6,
                      advancing_steps = ?7,
                      clean_transitions = ?8,
-                     trace_gz = ?9,
-                     trace_bytes = ?10
+                     mean_step_ms = ?9,
+                     mean_sims_per_step = ?10,
+                     trace_gz = ?11,
+                     trace_bytes = ?12
                  WHERE id = ?1",
                 params![
                     id,
@@ -906,6 +1044,8 @@ impl HistoryDb {
                     i64::from(total_steps),
                     i64::from(advancing_steps),
                     i64::from(clean_transitions),
+                    f64::from(mean_step_ms),
+                    i64::from(mean_sims_per_step),
                     trace_gz,
                     trace_bytes,
                 ],
@@ -920,7 +1060,7 @@ impl HistoryDb {
         )
     }
 
-    /// Convenience one-shot insert of a completed/broken/aborted crafting session.
+    /// Convenience one-shot insert of a completed/broken/aborted/ocr_lost crafting session.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_completed_session(
         &self,
@@ -948,7 +1088,7 @@ impl HistoryDb {
         )
     }
 
-    /// Delete expired `aborted` rows older than `max_age_secs` (beyond the seamless resume
+    /// Delete expired `aborted` / `ocr_lost` rows older than `max_age_secs` (beyond the seamless resume
     /// window) without touching any `completed`, `broken`, or active `in_progress` rows.
     pub fn prune_expired_aborted(
         &self,
@@ -959,7 +1099,7 @@ impl HistoryDb {
         let cutoff = now_secs.saturating_sub(max_age_secs.max(1));
         let deleted = conn.execute(
             "DELETE FROM sessions
-             WHERE outcome = 'aborted'
+             WHERE outcome IN ('aborted', 'ocr_lost')
                AND COALESCE(ended_at, started_at) < ?1",
             params![cutoff],
         )?;
@@ -1000,11 +1140,11 @@ impl HistoryDb {
         let mut stats = RetentionStats::default();
         let conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
 
-        // Purge expired hidden `aborted` rows (never touches `completed`, `broken`, or `in_progress`).
+        // Purge expired hidden `aborted` / `ocr_lost` rows (never touches `completed`, `broken`, or `in_progress`).
         let aborted_cutoff = aborted_now_secs.saturating_sub(ABORTED_PRUNE_AGE_SECS);
         stats.deleted_expired_aborted = conn.execute(
             "DELETE FROM sessions
-             WHERE outcome = 'aborted'
+             WHERE outcome IN ('aborted', 'ocr_lost')
                AND COALESCE(ended_at, started_at) < ?1",
             params![aborted_cutoff],
         )?;
@@ -1068,13 +1208,14 @@ impl HistoryDb {
         Ok(stats)
     }
 
-    /// Query storage footprint and upload status counters (including hidden `aborted` rows).
+    /// Query storage footprint and upload status counters (including hidden `aborted` / `ocr_lost` rows).
     pub fn storage_stats(&self) -> Result<HistoryStorageStats, HistoryError> {
         self.storage_stats_inner(true)
     }
 
     /// Query UI-visible storage counters (`total_sessions` counts only `completed`, `broken`,
-    /// and active `in_progress` sessions, excluding hidden `aborted` resume buffers).
+    /// and active `in_progress` sessions, while `pending_upload_count` strictly matches the
+    /// exact SQL upload eligibility filter `query_pending_uploads`).
     pub fn visible_storage_stats(&self) -> Result<HistoryStorageStats, HistoryError> {
         self.storage_stats_inner(false)
     }
@@ -1088,16 +1229,13 @@ impl HistoryDb {
             conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?
         } else {
             conn.query_row(
-                "SELECT COUNT(*) FROM sessions WHERE outcome != 'aborted'",
+                "SELECT COUNT(*) FROM sessions WHERE outcome NOT IN ('aborted', 'ocr_lost')",
                 [],
                 |r| r.get(0),
             )?
         };
         let pending_upload_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sessions
-             WHERE outcome != 'in_progress'
-               AND uploaded_at IS NULL
-               AND total_steps >= ?1",
+            COUNT_PENDING_UPLOADS_SQL,
             params![i64::from(MIN_UPLOAD_STEPS)],
             |r| r.get(0),
         )?;
@@ -1152,7 +1290,7 @@ impl HistoryDb {
     }
 
     /// List most recent UI-visible sessions (`completed`, `broken`, and active `in_progress`),
-    /// completely hiding internal `aborted` resume rows from the sidebar and history counters.
+    /// completely hiding internal `aborted` / `ocr_lost` resume rows from the sidebar and history counters.
     pub fn list_recent_visible_sessions(
         &self,
         limit: usize,
@@ -1184,7 +1322,7 @@ impl HistoryDb {
                 final_progress, max_progress, final_quality, max_quality,
                 target_quality, max_durability, total_steps, uploaded_at, trace_gz
              FROM sessions
-             WHERE outcome != 'aborted'
+             WHERE outcome NOT IN ('aborted', 'ocr_lost')
              ORDER BY started_at DESC, rowid DESC
              LIMIT ?1"
         };
@@ -1233,8 +1371,8 @@ impl HistoryDb {
         }
     }
 
-    /// Query completed/broken/aborted sessions eligible for incremental anonymous upload
-    /// (`WHERE outcome != 'in_progress' AND uploaded_at IS NULL AND total_steps >= 3 ORDER BY started_at ASC LIMIT ?1`).
+    /// Query completed/broken/aborted/ocr_lost sessions eligible for incremental anonymous upload
+    /// (`WHERE outcome != 'in_progress' AND uploaded_at IS NULL AND upload_rejected_at IS NULL AND advancing_steps >= 3`).
     pub fn query_pending_uploads(
         &self,
         limit: usize,
@@ -1272,6 +1410,36 @@ impl HistoryDb {
             )?;
             for id in ids {
                 updated += stmt.execute(params![uploaded_at, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Atomically mark a batch of session IDs as permanently rejected by the telemetry server
+    /// (HTTP 400 / 413 / 422) so they are removed from the upload queue without inflating
+    /// `uploaded_count` and never head-of-line block newer sessions behind them.
+    pub fn mark_upload_rejected(
+        &self,
+        ids: &[String],
+        rejected_at: i64,
+    ) -> Result<usize, HistoryError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().map_err(|_| HistoryError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE sessions
+                 SET upload_rejected_at = ?1
+                 WHERE id = ?2
+                   AND uploaded_at IS NULL
+                   AND upload_rejected_at IS NULL",
+            )?;
+            for id in ids {
+                updated += stmt.execute(params![rejected_at, id])?;
             }
         }
         tx.commit()?;
@@ -1319,6 +1487,111 @@ impl HistoryDb {
         writer.flush()?;
         Ok(exported)
     }
+}
+
+/// Idempotently add newly introduced telemetry columns onto pre-existing `history.db` tables
+/// and backfill valid per-row UUID v4 `report_uuid` values for legacy rows.
+fn migrate_schema(conn: &mut Connection) -> Result<(), HistoryError> {
+    let mut existing_cols = HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in rows {
+            existing_cols.insert(col?);
+        }
+    }
+
+    const MIGRATIONS: &[(&str, &str)] = &[
+        (
+            "report_uuid",
+            "ALTER TABLE sessions ADD COLUMN report_uuid TEXT",
+        ),
+        (
+            "initial_quality",
+            "ALTER TABLE sessions ADD COLUMN initial_quality INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "goal_mode",
+            "ALTER TABLE sessions ADD COLUMN goal_mode TEXT NOT NULL DEFAULT 'standard_hq'",
+        ),
+        (
+            "collectible_t1",
+            "ALTER TABLE sessions ADD COLUMN collectible_t1 INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "collectible_t2",
+            "ALTER TABLE sessions ADD COLUMN collectible_t2 INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "collectible_t3",
+            "ALTER TABLE sessions ADD COLUMN collectible_t3 INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "material_miracle_charges",
+            "ALTER TABLE sessions ADD COLUMN material_miracle_charges INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "available_actions_mask",
+            "ALTER TABLE sessions ADD COLUMN available_actions_mask INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "solver_threads",
+            "ALTER TABLE sessions ADD COLUMN solver_threads INTEGER NOT NULL DEFAULT 4",
+        ),
+        (
+            "cpu_isa",
+            "ALTER TABLE sessions ADD COLUMN cpu_isa TEXT NOT NULL DEFAULT 'scalar'",
+        ),
+        (
+            "mean_step_ms",
+            "ALTER TABLE sessions ADD COLUMN mean_step_ms REAL NOT NULL DEFAULT 0.0",
+        ),
+        (
+            "mean_sims_per_step",
+            "ALTER TABLE sessions ADD COLUMN mean_sims_per_step INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "upload_rejected_at",
+            "ALTER TABLE sessions ADD COLUMN upload_rejected_at INTEGER",
+        ),
+    ];
+
+    for &(col, alter_sql) in MIGRATIONS {
+        if !existing_cols.contains(col) {
+            conn.execute_batch(alter_sql)?;
+        }
+    }
+
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_upload_v2
+         ON sessions(started_at)
+         WHERE uploaded_at IS NULL AND upload_rejected_at IS NULL;",
+    )?;
+
+    // Backfill missing/legacy `report_uuid` rows with stable per-craft UUID v4 values.
+    let missing_ids: Vec<String> = {
+        let mut stmt =
+            conn.prepare("SELECT id FROM sessions WHERE report_uuid IS NULL OR report_uuid = ''")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for id in rows {
+            ids.push(id?);
+        }
+        ids
+    };
+    if !missing_ids.is_empty() {
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("UPDATE sessions SET report_uuid = ?1 WHERE id = ?2")?;
+            for id in missing_ids {
+                let uuid = generate_uuid_v4();
+                stmt.execute(params![uuid, id])?;
+            }
+        }
+        tx.commit()?;
+    }
+
+    Ok(())
 }
 
 /// Compress a step slice into a compact gzipped JSON blob.
@@ -1383,6 +1656,38 @@ fn compute_step_counters(steps: &[HistoryStep]) -> (u16, u16) {
         prev_step = Some(s.step);
     }
     (advancing, clean)
+}
+
+fn compute_solver_step_means(steps: &[HistoryStep]) -> (f32, u32) {
+    let mut ms_sum = 0.0f64;
+    let mut ms_count = 0u64;
+    let mut sims_sum = 0u64;
+    let mut sims_count = 0u64;
+    for s in steps {
+        if s.is_terminal {
+            continue;
+        }
+        if let Some(ms) = s.solve_ms
+            && ms.is_finite()
+            && ms >= 0.0
+        {
+            ms_sum += f64::from(ms);
+            ms_count += 1;
+        }
+        if let Some(sims) = s.solve_sims {
+            sims_sum = sims_sum.saturating_add(u64::from(sims));
+            sims_count += 1;
+        }
+    }
+    let mean_ms = if ms_count > 0 {
+        (((ms_sum / ms_count as f64) * 100.0).round() / 100.0) as f32
+    } else {
+        0.0
+    };
+    let mean_sims = sims_sum
+        .checked_div(sims_count)
+        .map_or(0, |avg| avg.min(u64::from(u32::MAX)) as u32);
+    (mean_ms, mean_sims)
 }
 
 fn compute_db_footprint_bytes(db_path: &Path) -> u64 {
@@ -1451,6 +1756,7 @@ fn solver_strategy_from_str(s: &str) -> TelemetrySolverStrategy {
 
 struct RawSessionRow {
     id: String,
+    report_uuid: String,
     started_at: i64,
     ended_at: Option<i64>,
     recipe_id: Option<u32>,
@@ -1461,12 +1767,17 @@ struct RawSessionRow {
     is_collectable: bool,
     splendorous_175: bool,
     cosmic_steady_hand_charges: u8,
+    material_miracle_charges: u8,
+    initial_quality: u32,
+    goal_mode: TelemetryGoalMode,
+    collectible_thresholds: [u32; 3],
     job_id: u8,
     job_level: u8,
     craftsmanship: u16,
     control: u16,
     cp: u16,
     specialist: bool,
+    available_actions_mask: u64,
     model_id: String,
     model_abi: u32,
     model_sha256: String,
@@ -1475,6 +1786,10 @@ struct RawSessionRow {
     solver_strategy: TelemetrySolverStrategy,
     speed_pref: f32,
     budget_ms: u32,
+    solver_threads: u8,
+    cpu_isa: TelemetryCpuIsa,
+    mean_step_ms: f32,
+    mean_sims_per_step: u32,
     app_version: String,
     platform: String,
     outcome: HistoryOutcome,
@@ -1490,6 +1805,7 @@ struct RawSessionRow {
     trace_gz: Vec<u8>,
     trace_bytes: u64,
     uploaded_at: Option<i64>,
+    upload_rejected_at: Option<i64>,
 }
 
 impl RawSessionRow {
@@ -1497,6 +1813,7 @@ impl RawSessionRow {
         let steps = decompress_trace(&self.trace_gz)?;
         Ok(HistorySessionRecord {
             id: self.id,
+            report_uuid: self.report_uuid,
             started_at: self.started_at,
             ended_at: self.ended_at,
             recipe_id: self.recipe_id,
@@ -1507,12 +1824,17 @@ impl RawSessionRow {
             is_collectable: self.is_collectable,
             splendorous_175: self.splendorous_175,
             cosmic_steady_hand_charges: self.cosmic_steady_hand_charges,
+            material_miracle_charges: self.material_miracle_charges,
+            initial_quality: self.initial_quality,
+            goal_mode: self.goal_mode,
+            collectible_thresholds: self.collectible_thresholds,
             job_id: self.job_id,
             job_level: self.job_level,
             craftsmanship: self.craftsmanship,
             control: self.control,
             cp: self.cp,
             specialist: self.specialist,
+            available_actions_mask: self.available_actions_mask,
             model_id: self.model_id,
             model_abi: self.model_abi,
             model_sha256: self.model_sha256,
@@ -1521,6 +1843,10 @@ impl RawSessionRow {
             solver_strategy: self.solver_strategy,
             speed_pref: self.speed_pref,
             budget_ms: self.budget_ms,
+            solver_threads: self.solver_threads,
+            cpu_isa: self.cpu_isa,
+            mean_step_ms: self.mean_step_ms,
+            mean_sims_per_step: self.mean_sims_per_step,
             app_version: self.app_version,
             platform: self.platform,
             outcome: self.outcome,
@@ -1535,148 +1861,184 @@ impl RawSessionRow {
             clean_transitions: self.clean_transitions,
             trace_bytes: self.trace_bytes,
             uploaded_at: self.uploaded_at,
+            upload_rejected_at: self.upload_rejected_at,
             steps,
         })
     }
 }
 
 fn row_to_raw_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSessionRow> {
+    let raw_uuid = row.get::<_, Option<String>>(1)?;
+    let report_uuid = raw_uuid
+        .filter(|id| is_valid_uuid_v4(id))
+        .unwrap_or_else(generate_uuid_v4);
     Ok(RawSessionRow {
         id: row.get(0)?,
-        started_at: row.get(1)?,
-        ended_at: row.get(2)?,
-        recipe_id: row.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u32),
-        recipe_name: row.get(4)?,
+        report_uuid,
+        started_at: row.get(2)?,
+        ended_at: row.get(3)?,
+        recipe_id: row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u32),
+        recipe_name: row.get(5)?,
         conditions_flag: row
-            .get::<_, Option<i64>>(5)?
-            .unwrap_or(0)
-            .clamp(0, i64::from(u16::MAX)) as u16,
-        rlvl: row
             .get::<_, Option<i64>>(6)?
             .unwrap_or(0)
             .clamp(0, i64::from(u16::MAX)) as u16,
-        is_expert: row.get::<_, i64>(7)? != 0,
-        is_collectable: row.get::<_, i64>(8)? != 0,
-        splendorous_175: row.get::<_, i64>(9)? != 0,
-        cosmic_steady_hand_charges: row.get::<_, i64>(10)?.clamp(0, 255) as u8,
-        job_id: row.get::<_, i64>(11)?.clamp(0, 255) as u8,
-        job_level: row.get::<_, i64>(12)?.clamp(0, 255) as u8,
-        craftsmanship: row.get::<_, i64>(13)?.clamp(0, i64::from(u16::MAX)) as u16,
-        control: row.get::<_, i64>(14)?.clamp(0, i64::from(u16::MAX)) as u16,
-        cp: row.get::<_, i64>(15)?.clamp(0, i64::from(u16::MAX)) as u16,
-        specialist: row.get::<_, i64>(16)? != 0,
-        model_id: row.get::<_, Option<String>>(17)?.unwrap_or_default(),
-        model_abi: row.get::<_, Option<i64>>(18)?.unwrap_or(0).max(0) as u32,
-        model_sha256: row.get::<_, Option<String>>(19)?.unwrap_or_default(),
-        engine: row.get::<_, Option<String>>(20)?.unwrap_or_default(),
+        rlvl: row
+            .get::<_, Option<i64>>(7)?
+            .unwrap_or(0)
+            .clamp(0, i64::from(u16::MAX)) as u16,
+        is_expert: row.get::<_, i64>(8)? != 0,
+        is_collectable: row.get::<_, i64>(9)? != 0,
+        splendorous_175: row.get::<_, i64>(10)? != 0,
+        cosmic_steady_hand_charges: row.get::<_, i64>(11)?.clamp(0, 255) as u8,
+        material_miracle_charges: row.get::<_, Option<i64>>(12)?.unwrap_or(0).clamp(0, 255) as u8,
+        initial_quality: row.get::<_, Option<i64>>(13)?.unwrap_or(0).max(0) as u32,
+        goal_mode: TelemetryGoalMode::from_db_str(
+            row.get::<_, Option<String>>(14)?.as_deref().unwrap_or(""),
+        ),
+        collectible_thresholds: [
+            row.get::<_, Option<i64>>(15)?.unwrap_or(0).max(0) as u32,
+            row.get::<_, Option<i64>>(16)?.unwrap_or(0).max(0) as u32,
+            row.get::<_, Option<i64>>(17)?.unwrap_or(0).max(0) as u32,
+        ],
+        job_id: row.get::<_, i64>(18)?.clamp(0, 255) as u8,
+        job_level: row.get::<_, i64>(19)?.clamp(0, 255) as u8,
+        craftsmanship: row.get::<_, i64>(20)?.clamp(0, i64::from(u16::MAX)) as u16,
+        control: row.get::<_, i64>(21)?.clamp(0, i64::from(u16::MAX)) as u16,
+        cp: row.get::<_, i64>(22)?.clamp(0, i64::from(u16::MAX)) as u16,
+        specialist: row.get::<_, i64>(23)? != 0,
+        available_actions_mask: row.get::<_, Option<i64>>(24)?.unwrap_or(0) as u64,
+        model_id: row.get::<_, Option<String>>(25)?.unwrap_or_default(),
+        model_abi: row.get::<_, Option<i64>>(26)?.unwrap_or(0).max(0) as u32,
+        model_sha256: row.get::<_, Option<String>>(27)?.unwrap_or_default(),
+        engine: row.get::<_, Option<String>>(28)?.unwrap_or_default(),
         solver_mode: solver_mode_from_str(
-            row.get::<_, Option<String>>(21)?.as_deref().unwrap_or(""),
+            row.get::<_, Option<String>>(29)?.as_deref().unwrap_or(""),
         ),
         solver_strategy: solver_strategy_from_str(
-            row.get::<_, Option<String>>(22)?.as_deref().unwrap_or(""),
+            row.get::<_, Option<String>>(30)?.as_deref().unwrap_or(""),
         ),
-        speed_pref: row.get::<_, Option<f64>>(23)?.unwrap_or(0.5) as f32,
-        budget_ms: row.get::<_, Option<i64>>(24)?.unwrap_or(50).max(0) as u32,
-        app_version: row.get::<_, Option<String>>(25)?.unwrap_or_default(),
-        platform: row.get::<_, Option<String>>(26)?.unwrap_or_default(),
-        outcome: HistoryOutcome::from_db_str(&row.get::<_, String>(27)?),
-        final_progress: row.get::<_, i64>(28)?.max(0) as u32,
-        max_progress: row.get::<_, i64>(29)?.max(0) as u32,
-        final_quality: row.get::<_, i64>(30)?.max(0) as u32,
-        max_quality: row.get::<_, i64>(31)?.max(0) as u32,
-        target_quality: row.get::<_, Option<i64>>(32)?.map(|v| v.max(0) as u32),
-        max_durability: row.get::<_, i64>(33)?.clamp(0, i64::from(u16::MAX)) as u16,
-        total_steps: row.get::<_, i64>(34)?.clamp(0, i64::from(u16::MAX)) as u16,
-        advancing_steps: row.get::<_, i64>(35)?.clamp(0, i64::from(u16::MAX)) as u16,
-        clean_transitions: row.get::<_, i64>(36)?.clamp(0, i64::from(u16::MAX)) as u16,
-        trace_gz: row.get(37)?,
-        trace_bytes: row.get::<_, i64>(38)?.max(0) as u64,
-        uploaded_at: row.get(39)?,
+        speed_pref: row.get::<_, Option<f64>>(31)?.unwrap_or(0.5) as f32,
+        budget_ms: row.get::<_, Option<i64>>(32)?.unwrap_or(50).max(0) as u32,
+        solver_threads: row.get::<_, Option<i64>>(33)?.unwrap_or(4).clamp(0, 255) as u8,
+        cpu_isa: TelemetryCpuIsa::from_db_str(
+            row.get::<_, Option<String>>(34)?.as_deref().unwrap_or(""),
+        ),
+        mean_step_ms: row.get::<_, Option<f64>>(35)?.unwrap_or(0.0).max(0.0) as f32,
+        mean_sims_per_step: row.get::<_, Option<i64>>(36)?.unwrap_or(0).max(0) as u32,
+        app_version: row.get::<_, Option<String>>(37)?.unwrap_or_default(),
+        platform: row.get::<_, Option<String>>(38)?.unwrap_or_default(),
+        outcome: HistoryOutcome::from_db_str(&row.get::<_, String>(39)?),
+        final_progress: row.get::<_, i64>(40)?.max(0) as u32,
+        max_progress: row.get::<_, i64>(41)?.max(0) as u32,
+        final_quality: row.get::<_, i64>(42)?.max(0) as u32,
+        max_quality: row.get::<_, i64>(43)?.max(0) as u32,
+        target_quality: row.get::<_, Option<i64>>(44)?.map(|v| v.max(0) as u32),
+        max_durability: row.get::<_, i64>(45)?.clamp(0, i64::from(u16::MAX)) as u16,
+        total_steps: row.get::<_, i64>(46)?.clamp(0, i64::from(u16::MAX)) as u16,
+        advancing_steps: row.get::<_, i64>(47)?.clamp(0, i64::from(u16::MAX)) as u16,
+        clean_transitions: row.get::<_, i64>(48)?.clamp(0, i64::from(u16::MAX)) as u16,
+        trace_gz: row.get(49)?,
+        trace_bytes: row.get::<_, i64>(50)?.max(0) as u64,
+        uploaded_at: row.get(51)?,
+        upload_rejected_at: row.get(52)?,
     })
 }
 
-const FULL_COLUMNS: &str = "
-    id, started_at, ended_at,
-    recipe_id, recipe_name, conditions_flag, rlvl,
-    is_expert, is_collectable, splendorous_175, cosmic_steady_hand_charges,
-    job_id, job_level, craftsmanship, control, cp, specialist,
-    model_id, model_abi, model_sha256, engine,
-    solver_mode, solver_strategy, speed_pref, budget_ms,
-    app_version, platform,
-    outcome, final_progress, max_progress, final_quality, max_quality,
-    target_quality, max_durability,
-    total_steps, advancing_steps, clean_transitions,
-    trace_gz, trace_bytes, uploaded_at
-";
-
 const SELECT_FULL_SESSION_BY_ID_SQL: &str = "
     SELECT
-        id, started_at, ended_at,
+        id, report_uuid, started_at, ended_at,
         recipe_id, recipe_name, conditions_flag, rlvl,
         is_expert, is_collectable, splendorous_175, cosmic_steady_hand_charges,
+        material_miracle_charges, initial_quality, goal_mode,
+        collectible_t1, collectible_t2, collectible_t3,
         job_id, job_level, craftsmanship, control, cp, specialist,
+        available_actions_mask,
         model_id, model_abi, model_sha256, engine,
         solver_mode, solver_strategy, speed_pref, budget_ms,
+        solver_threads, cpu_isa, mean_step_ms, mean_sims_per_step,
         app_version, platform,
         outcome, final_progress, max_progress, final_quality, max_quality,
         target_quality, max_durability,
         total_steps, advancing_steps, clean_transitions,
-        trace_gz, trace_bytes, uploaded_at
+        trace_gz, trace_bytes, uploaded_at, upload_rejected_at
     FROM sessions
     WHERE id = ?1
 ";
 
+const COUNT_PENDING_UPLOADS_SQL: &str = "
+    SELECT COUNT(*)
+    FROM sessions
+    WHERE outcome != 'in_progress'
+      AND uploaded_at IS NULL
+      AND upload_rejected_at IS NULL
+      AND advancing_steps >= ?1
+";
+
 const SELECT_PENDING_UPLOADS_SQL: &str = "
     SELECT
-        id, started_at, ended_at,
+        id, report_uuid, started_at, ended_at,
         recipe_id, recipe_name, conditions_flag, rlvl,
         is_expert, is_collectable, splendorous_175, cosmic_steady_hand_charges,
+        material_miracle_charges, initial_quality, goal_mode,
+        collectible_t1, collectible_t2, collectible_t3,
         job_id, job_level, craftsmanship, control, cp, specialist,
+        available_actions_mask,
         model_id, model_abi, model_sha256, engine,
         solver_mode, solver_strategy, speed_pref, budget_ms,
+        solver_threads, cpu_isa, mean_step_ms, mean_sims_per_step,
         app_version, platform,
         outcome, final_progress, max_progress, final_quality, max_quality,
         target_quality, max_durability,
         total_steps, advancing_steps, clean_transitions,
-        trace_gz, trace_bytes, uploaded_at
+        trace_gz, trace_bytes, uploaded_at, upload_rejected_at
     FROM sessions
     WHERE outcome != 'in_progress'
       AND uploaded_at IS NULL
-      AND total_steps >= ?1
+      AND upload_rejected_at IS NULL
+      AND advancing_steps >= ?1
     ORDER BY started_at ASC, rowid ASC
     LIMIT ?2
 ";
 
 const SELECT_EXPORT_ALL_SQL: &str = "
     SELECT
-        id, started_at, ended_at,
+        id, report_uuid, started_at, ended_at,
         recipe_id, recipe_name, conditions_flag, rlvl,
         is_expert, is_collectable, splendorous_175, cosmic_steady_hand_charges,
+        material_miracle_charges, initial_quality, goal_mode,
+        collectible_t1, collectible_t2, collectible_t3,
         job_id, job_level, craftsmanship, control, cp, specialist,
+        available_actions_mask,
         model_id, model_abi, model_sha256, engine,
         solver_mode, solver_strategy, speed_pref, budget_ms,
+        solver_threads, cpu_isa, mean_step_ms, mean_sims_per_step,
         app_version, platform,
         outcome, final_progress, max_progress, final_quality, max_quality,
         target_quality, max_durability,
         total_steps, advancing_steps, clean_transitions,
-        trace_gz, trace_bytes, uploaded_at
+        trace_gz, trace_bytes, uploaded_at, upload_rejected_at
     FROM sessions
     ORDER BY started_at ASC, rowid ASC
 ";
 
 const SELECT_EXPORT_SINCE_SQL: &str = "
     SELECT
-        id, started_at, ended_at,
+        id, report_uuid, started_at, ended_at,
         recipe_id, recipe_name, conditions_flag, rlvl,
         is_expert, is_collectable, splendorous_175, cosmic_steady_hand_charges,
+        material_miracle_charges, initial_quality, goal_mode,
+        collectible_t1, collectible_t2, collectible_t3,
         job_id, job_level, craftsmanship, control, cp, specialist,
+        available_actions_mask,
         model_id, model_abi, model_sha256, engine,
         solver_mode, solver_strategy, speed_pref, budget_ms,
+        solver_threads, cpu_isa, mean_step_ms, mean_sims_per_step,
         app_version, platform,
         outcome, final_progress, max_progress, final_quality, max_quality,
         target_quality, max_durability,
         total_steps, advancing_steps, clean_transitions,
-        trace_gz, trace_bytes, uploaded_at
+        trace_gz, trace_bytes, uploaded_at, upload_rejected_at
     FROM sessions
     WHERE started_at >= ?1
     ORDER BY started_at ASC, rowid ASC
@@ -1685,6 +2047,7 @@ const SELECT_EXPORT_SINCE_SQL: &str = "
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
+    report_uuid TEXT,
     started_at INTEGER NOT NULL,
     ended_at INTEGER,
     recipe_id INTEGER,
@@ -1695,12 +2058,19 @@ CREATE TABLE IF NOT EXISTS sessions (
     is_collectable INTEGER NOT NULL DEFAULT 0,
     splendorous_175 INTEGER NOT NULL DEFAULT 0,
     cosmic_steady_hand_charges INTEGER NOT NULL DEFAULT 0,
+    material_miracle_charges INTEGER NOT NULL DEFAULT 0,
+    initial_quality INTEGER NOT NULL DEFAULT 0,
+    goal_mode TEXT NOT NULL DEFAULT 'standard_hq',
+    collectible_t1 INTEGER NOT NULL DEFAULT 0,
+    collectible_t2 INTEGER NOT NULL DEFAULT 0,
+    collectible_t3 INTEGER NOT NULL DEFAULT 0,
     job_id INTEGER NOT NULL DEFAULT 0,
     job_level INTEGER NOT NULL DEFAULT 100,
     craftsmanship INTEGER NOT NULL DEFAULT 0,
     control INTEGER NOT NULL DEFAULT 0,
     cp INTEGER NOT NULL DEFAULT 0,
     specialist INTEGER NOT NULL DEFAULT 0,
+    available_actions_mask INTEGER NOT NULL DEFAULT 0,
     model_id TEXT,
     model_abi INTEGER,
     model_sha256 TEXT,
@@ -1709,6 +2079,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     solver_strategy TEXT,
     speed_pref REAL,
     budget_ms INTEGER,
+    solver_threads INTEGER NOT NULL DEFAULT 4,
+    cpu_isa TEXT NOT NULL DEFAULT 'scalar',
+    mean_step_ms REAL NOT NULL DEFAULT 0.0,
+    mean_sims_per_step INTEGER NOT NULL DEFAULT 0,
     app_version TEXT,
     platform TEXT,
     outcome TEXT NOT NULL,
@@ -1723,12 +2097,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     clean_transitions INTEGER NOT NULL DEFAULT 0,
     trace_gz BLOB NOT NULL,
     trace_bytes INTEGER NOT NULL DEFAULT 0,
-    uploaded_at INTEGER
+    uploaded_at INTEGER,
+    upload_rejected_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_upload ON sessions(started_at) WHERE uploaded_at IS NULL;
 ";
-
-// Keep FULL_COLUMNS referenced only in tests or remove if unused.
-#[allow(dead_code)]
-const _FULL_COLUMNS_CHECK: &str = FULL_COLUMNS;

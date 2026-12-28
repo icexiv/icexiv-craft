@@ -239,6 +239,8 @@ pub struct ExpertStateTracker {
     /// 本次 `ingest_observation` 调用针对单拍转移 `s_t -> s_{t+1}` 产出的推断动作与置信度；
     /// 每次调用开头重置为 `None`，绝不复写上一拍旧技能。
     last_transition_action: Option<(ExpertAction, ActionConfidence)>,
+    /// 本次 `ingest_observation` 推断动作是否成功（用于区分高速/仓促/大胆成败；无动作时为 `None`）。
+    last_transition_succeeded: Option<bool>,
     last_window_open: bool,
     joined_mid_craft: bool,
     join_step: u16,
@@ -267,6 +269,7 @@ impl ExpertStateTracker {
             state,
             history: Vec::new(),
             last_transition_action: None,
+            last_transition_succeeded: None,
             last_window_open: false,
             joined_mid_craft: false,
             join_step: 1,
@@ -340,6 +343,11 @@ impl ExpertStateTracker {
     /// （静置帧、跨 `>=2` 工次跳变、半路接入首帧与失配帧一律返回 `None`）。
     pub fn last_transition_action(&self) -> Option<(ExpertAction, ActionConfidence)> {
         self.last_transition_action
+    }
+
+    /// 返回最近一次 `ingest_observation` 推断动作是否成功（`Some(false)` 表示高速/仓促/大胆失手）。
+    pub fn last_transition_succeeded(&self) -> Option<bool> {
+        self.last_transition_succeeded
     }
 
     pub fn efficiency_alert(&self) -> Option<&EfficiencyCalibrationAlert> {
@@ -461,6 +469,7 @@ impl ExpertStateTracker {
         self.state = state;
         self.history = history;
         self.last_transition_action = None;
+        self.last_transition_succeeded = None;
         self.last_window_open = window_open;
         self.efficiency_alert = efficiency_alert;
         self.speculative_zero_cp_prev = None;
@@ -479,6 +488,7 @@ impl ExpertStateTracker {
         ));
         self.history.clear();
         self.last_transition_action = None;
+        self.last_transition_succeeded = None;
         self.joined_mid_craft = false;
         self.join_step = 1;
         self.quality_verified_non_good = false;
@@ -745,6 +755,7 @@ impl ExpertStateTracker {
         step_jump_confirmed: bool,
     ) -> bool {
         self.last_transition_action = None;
+        self.last_transition_succeeded = None;
         if !raw_obs.window_open {
             let changed = self.last_window_open;
             self.last_window_open = false;
@@ -933,6 +944,7 @@ impl ExpertStateTracker {
                     self.state = next_state;
                     self.history.push(best_step);
                     self.last_transition_action = Some((act, conf));
+                    self.last_transition_succeeded = Some(succ);
                     let folded_zero_step = (prev_state.buffs.quick_innovation_available
                         && !self.state.buffs.quick_innovation_available)
                         || (prev_state.buffs.heart_and_soul_available
@@ -952,6 +964,7 @@ impl ExpertStateTracker {
                     self.state = next_state;
                     self.history.push(struct_step);
                     self.last_transition_action = Some((act, conf));
+                    self.last_transition_succeeded = Some(succ);
                     if !raw_pq_regressed {
                         calibrated_this_step =
                             self.check_and_calibrate_efficiency(&prev_state, act, succ, obs);
@@ -985,6 +998,7 @@ impl ExpertStateTracker {
                     self.state = revised_state;
                     self.history.push(revised_step);
                     self.last_transition_action = Some((act, conf));
+                    self.last_transition_succeeded = Some(succ);
                     calibrated_this_step =
                         self.check_and_calibrate_efficiency(&prev_before_zero_cp, act, succ, obs);
                 } else {
@@ -999,6 +1013,7 @@ impl ExpertStateTracker {
             // 同工次内可能使用了不推进工次的技能（专心致志 / 快速改革 / 设计变动 / 最终确认 / 奇迹之材）
             if let Some((zero_act, zero_conf)) = self.detect_non_advancing_action(obs) {
                 self.last_transition_action = Some((zero_act, zero_conf));
+                self.last_transition_succeeded = Some(true);
             }
         }
 

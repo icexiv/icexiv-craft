@@ -1655,6 +1655,7 @@ fn history_replay_detail_view(
                 HistoryOutcome::Broken => ("炸炉", p.danger, p.danger_soft),
                 HistoryOutcome::InProgress => ("制作中", p.accent_text, p.accent_soft),
                 HistoryOutcome::Aborted => ("中断", p.text_muted, p.surface_alt),
+                HistoryOutcome::OcrLost => ("断开", p.text_muted, p.surface_alt),
             };
 
             ui.horizontal(|ui| {
@@ -2077,6 +2078,9 @@ fn history_replay_detail_view(
                                     }
                                     HistoryOutcome::Aborted => {
                                         ("中断", p.text_muted, p.surface_alt)
+                                    }
+                                    HistoryOutcome::OcrLost => {
+                                        ("断开", p.text_muted, p.surface_alt)
                                     }
                                     HistoryOutcome::InProgress => {
                                         ("终局", p.accent_text, p.accent_soft)

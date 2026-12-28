@@ -1,6 +1,6 @@
 use std::io::Write;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -9,10 +9,10 @@ use flate2::write::GzEncoder;
 use thiserror::Error;
 
 use crate::history::{HistoryDb, HistoryError, unix_now_secs};
-use crate::schema::{CraftTelemetryBatchV1, TELEMETRY_REPORT_SCHEMA_VERSION};
+use crate::schema::{CraftTelemetryBatchV1, TELEMETRY_REPORT_SCHEMA_VERSION, is_valid_uuid_v4};
 
-/// Default anonymous telemetry ingestion endpoint (`analytics.icexiv.top`).
-pub const DEFAULT_TELEMETRY_ENDPOINT: &str = "https://analytics.icexiv.top/v1/craft-telemetry";
+/// Default anonymous telemetry ingestion endpoint (`craft.icexiv.top/api/telemetry`).
+pub const DEFAULT_TELEMETRY_ENDPOINT: &str = "https://craft.icexiv.top/api/telemetry";
 
 /// Environment variable overriding the default telemetry ingestion endpoint.
 pub const TELEMETRY_URL_ENV_VAR: &str = "ICEXIV_CRAFT_HELPER_TELEMETRY_URL";
@@ -55,6 +55,10 @@ pub fn resolve_telemetry_endpoint(config_override: Option<&str>) -> String {
 pub struct TelemetryConfig {
     /// Opt-in flag (**defaults to `false`**).
     pub opt_in: bool,
+    /// Optional anonymous pure random UUID v4 installation identifier (never hardware-derived).
+    pub install_id: Option<String>,
+    /// Optional real application build version used in the HTTP `User-Agent` header.
+    pub app_version: Option<String>,
     /// Optional explicit endpoint override (takes precedence over env var and default).
     pub endpoint_override: Option<String>,
     /// Maximum sessions uploaded per HTTP batch (default 20).
@@ -73,6 +77,8 @@ impl Default for TelemetryConfig {
     fn default() -> Self {
         Self {
             opt_in: false,
+            install_id: None,
+            app_version: None,
             endpoint_override: None,
             batch_size: DEFAULT_UPLOAD_BATCH_SIZE,
             connect_timeout: Duration::from_secs(3),
@@ -89,6 +95,7 @@ pub struct FlushStats {
     pub batches_attempted: usize,
     pub attempted: usize,
     pub uploaded: usize,
+    pub rejected: usize,
     pub retained: usize,
 }
 
@@ -105,9 +112,11 @@ struct TelemetryInner {
     opt_in: AtomicBool,
     flush_in_flight: AtomicBool,
     disable_network: bool,
+    install_id: RwLock<Option<String>>,
     history: Arc<HistoryDb>,
     batch_size: usize,
     endpoint: String,
+    user_agent: String,
     client: reqwest::blocking::Client,
 }
 
@@ -118,6 +127,16 @@ pub struct TelemetryManager {
     inner: Arc<TelemetryInner>,
 }
 
+impl std::fmt::Debug for TelemetryManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelemetryManager")
+            .field("opt_in", &self.is_opt_in())
+            .field("endpoint", &self.inner.endpoint)
+            .field("disable_network", &self.inner.disable_network)
+            .finish()
+    }
+}
+
 impl TelemetryManager {
     pub fn new(history: Arc<HistoryDb>, config: TelemetryConfig) -> Result<Self, TelemetryError> {
         let endpoint = resolve_telemetry_endpoint(config.endpoint_override.as_deref());
@@ -126,10 +145,11 @@ impl TelemetryManager {
             return Err(TelemetryError::InsecureEndpoint(endpoint));
         }
 
+        let user_agent = build_user_agent(config.app_version.as_deref());
         let mut builder = reqwest::blocking::Client::builder()
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout)
-            .user_agent(concat!("icexiv-craft-helper/", env!("CARGO_PKG_VERSION")));
+            .user_agent(&user_agent);
         if !config.allow_insecure_http && !is_loopback_http {
             builder = builder.https_only(true);
         }
@@ -140,14 +160,18 @@ impl TelemetryManager {
             .build()
             .map_err(|e| TelemetryError::HttpClient(e.to_string()))?;
 
+        let sanitized_install_id = config.install_id.filter(|id| is_valid_uuid_v4(id));
+
         Ok(Self {
             inner: Arc::new(TelemetryInner {
                 opt_in: AtomicBool::new(config.opt_in),
                 flush_in_flight: AtomicBool::new(false),
                 disable_network: config.disable_network,
+                install_id: RwLock::new(sanitized_install_id),
                 history,
                 batch_size: config.batch_size.clamp(1, 100),
                 endpoint,
+                user_agent,
                 client,
             }),
         })
@@ -181,12 +205,30 @@ impl TelemetryManager {
         }
     }
 
+    /// Update the active anonymous `install_id` (validated as RFC 4122 UUID v4).
+    pub fn set_install_id(&self, install_id: Option<String>) {
+        let clean = install_id.filter(|id| is_valid_uuid_v4(id));
+        if let Ok(mut guard) = self.inner.install_id.write() {
+            *guard = clean;
+        }
+    }
+
+    /// Current active anonymous `install_id` (UUID v4), if set.
+    pub fn install_id(&self) -> Option<String> {
+        self.inner.install_id.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Active HTTP `User-Agent` string sent with telemetry requests.
+    pub fn user_agent(&self) -> &str {
+        &self.inner.user_agent
+    }
+
     /// Active telemetry endpoint URL.
     pub fn endpoint(&self) -> &str {
         &self.inner.endpoint
     }
 
-    /// Number of eligible completed sessions waiting for upload (`uploaded_at IS NULL`).
+    /// Number of eligible sessions waiting for upload (`uploaded_at IS NULL AND upload_rejected_at IS NULL`).
     pub fn pending_count(&self) -> u64 {
         self.inner
             .history
@@ -223,6 +265,28 @@ impl TelemetryManager {
         }
     }
 
+    /// Schedule a one-shot delayed background flush (e.g. 5s after GUI startup) to drain
+    /// offline queued sessions automatically on restart.
+    ///
+    /// Returns `true` iff a background startup flush was scheduled (`opt_in && !disable_network && pending_count > 0`).
+    pub fn trigger_delayed_background_flush(&self, delay: Duration) -> bool {
+        if self.inner.disable_network || !self.is_opt_in() || self.pending_count() == 0 {
+            return false;
+        }
+        let mgr = self.clone();
+        thread::Builder::new()
+            .name("telemetry-startup-flush".to_string())
+            .spawn(move || {
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+                if mgr.is_opt_in() && !mgr.inner.disable_network && mgr.pending_count() > 0 {
+                    mgr.trigger_background_flush();
+                }
+            })
+            .is_ok()
+    }
+
     /// Trigger a non-blocking background flush thread if opt-in is enabled and no flush
     /// is already running.
     pub fn trigger_background_flush(&self) {
@@ -251,8 +315,10 @@ impl TelemetryManager {
 
     /// Synchronously upload pending eligible sessions from `history.db` in batches of `batch_size`.
     /// Respects `opt_in` strictly: when disabled, sends 0 HTTP requests.
-    /// On HTTP 2xx/409, atomically marks `uploaded_at` in SQLite; on failure, silently retains
-    /// `uploaded_at IS NULL` for future retry.
+    /// - HTTP 2xx / 409: atomically marks `uploaded_at` in SQLite.
+    /// - HTTP 400 / 413 / 422: isolates permanently rejected sessions with `upload_rejected_at`
+    ///   so they never head-of-line block newer sessions behind them.
+    /// - HTTP 408 / 429 / 5xx / network errors: retains `uploaded_at IS NULL` for future retry.
     pub fn flush_blocking(&self) -> FlushStats {
         if self.inner.disable_network || !self.is_opt_in() {
             return FlushStats::default();
@@ -284,14 +350,16 @@ fn flush_inner(inner: &TelemetryInner) -> FlushStats {
             break;
         }
 
+        let current_install_id = inner.install_id.read().ok().and_then(|g| g.clone());
         let ids: Vec<String> = pending.iter().map(|r| r.id.clone()).collect();
         let reports = pending
             .iter()
-            .map(|r| r.to_telemetry_report())
+            .map(|r| r.to_telemetry_report_with_install_id(current_install_id.as_deref()))
             .collect::<Vec<_>>();
         let batch_len = reports.len();
         let batch = CraftTelemetryBatchV1 {
             schema_version: TELEMETRY_REPORT_SCHEMA_VERSION,
+            install_id: current_install_id.clone(),
             reports,
         };
 
@@ -315,9 +383,82 @@ fn flush_inner(inner: &TelemetryInner) -> FlushStats {
                     }
                 }
             }
+            UploadOutcome::PermanentReject => {
+                let now = unix_now_secs();
+                if batch_len == 1 {
+                    match inner.history.mark_upload_rejected(&ids, now) {
+                        Ok(marked) => {
+                            stats.rejected += marked;
+                            if marked == 0 {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                error = %err,
+                                "failed to mark rejected telemetry session in SQLite"
+                            );
+                            stats.retained += batch_len;
+                            break;
+                        }
+                    }
+                } else {
+                    // Multi-report batch hit 400/413/422: isolate report-by-report so a single bad
+                    // payload or 413 size cap never drops valid sibling reports or blocks newer batches.
+                    let mut retry_later_hit = false;
+                    for (idx, (id, report)) in ids.iter().zip(batch.reports).enumerate() {
+                        let single_batch = CraftTelemetryBatchV1 {
+                            schema_version: TELEMETRY_REPORT_SCHEMA_VERSION,
+                            install_id: current_install_id.clone(),
+                            reports: vec![report],
+                        };
+                        match post_gzip_batch(&inner.client, &inner.endpoint, &single_batch) {
+                            UploadOutcome::Delivered => {
+                                match inner.history.mark_uploaded(std::slice::from_ref(id), now) {
+                                    Ok(marked) => stats.uploaded += marked,
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            error = %err,
+                                            "failed to mark single session uploaded in SQLite"
+                                        );
+                                        stats.retained += batch_len.saturating_sub(idx);
+                                        retry_later_hit = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            UploadOutcome::PermanentReject => {
+                                match inner
+                                    .history
+                                    .mark_upload_rejected(std::slice::from_ref(id), now)
+                                {
+                                    Ok(marked) => stats.rejected += marked,
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            error = %err,
+                                            "failed to mark single rejected session in SQLite"
+                                        );
+                                        stats.retained += batch_len.saturating_sub(idx);
+                                        retry_later_hit = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            UploadOutcome::RetryLater => {
+                                stats.retained += batch_len.saturating_sub(idx);
+                                retry_later_hit = true;
+                                break;
+                            }
+                        }
+                    }
+                    if retry_later_hit {
+                        break;
+                    }
+                }
+            }
             UploadOutcome::RetryLater => {
                 stats.retained += batch_len;
-                // Stop draining on first network/server error to avoid hammering an offline endpoint.
+                // Stop draining on first transient network/server error to avoid hammering an offline endpoint.
                 break;
             }
         }
@@ -328,6 +469,7 @@ fn flush_inner(inner: &TelemetryInner) -> FlushStats {
 
 enum UploadOutcome {
     Delivered,
+    PermanentReject,
     RetryLater,
 }
 
@@ -337,7 +479,7 @@ fn post_gzip_batch(
     batch: &CraftTelemetryBatchV1,
 ) -> UploadOutcome {
     let Ok(json_bytes) = serde_json::to_vec(batch) else {
-        return UploadOutcome::RetryLater;
+        return UploadOutcome::PermanentReject;
     };
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     if encoder.write_all(&json_bytes).is_err() {
@@ -356,16 +498,28 @@ fn post_gzip_batch(
             TELEMETRY_REPORT_SCHEMA_VERSION.to_string(),
         )
         .header("X-Batch-Size", batch.reports.len().to_string());
+    if let Some(ref install_id) = batch.install_id {
+        req = req.header("X-Install-Id", install_id);
+    }
     if batch.reports.len() == 1 {
-        req = req.header("X-Session-Hash", &batch.reports[0].session_hash);
+        req = req
+            .header("X-Session-Id", &batch.reports[0].session_id)
+            .header("X-Session-Hash", &batch.reports[0].session_hash);
     }
 
     match req.body(gzip_bytes).send() {
         Ok(r) if r.status().is_success() || r.status().as_u16() == 409 => UploadOutcome::Delivered,
+        Ok(r) if matches!(r.status().as_u16(), 400 | 413 | 422) => {
+            tracing::debug!(
+                status = r.status().as_u16(),
+                "telemetry server permanently rejected payload; marking upload_rejected_at"
+            );
+            UploadOutcome::PermanentReject
+        }
         Ok(r) => {
             tracing::debug!(
                 status = r.status().as_u16(),
-                "telemetry server returned non-success status; retaining uploaded_at IS NULL"
+                "telemetry server returned retryable status; retaining uploaded_at IS NULL"
             );
             UploadOutcome::RetryLater
         }
@@ -377,6 +531,21 @@ fn post_gzip_batch(
             UploadOutcome::RetryLater
         }
     }
+}
+
+fn build_user_agent(app_version: Option<&str>) -> String {
+    let raw = app_version.unwrap_or(env!("CARGO_PKG_VERSION")).trim();
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+        .take(32)
+        .collect();
+    let ver = if clean.is_empty() {
+        env!("CARGO_PKG_VERSION")
+    } else {
+        clean.as_str()
+    };
+    format!("icexiv-craft-helper/{ver}")
 }
 
 fn is_loopback_http_url(url: &str) -> bool {

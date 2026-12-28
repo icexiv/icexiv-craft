@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
@@ -16,12 +16,14 @@ use telemetry::{
     HistoryDb, HistoryExportRecordV1, HistoryOutcome, HistoryProgressUpdate, HistoryStep,
     HistoryTopAction, NewHistorySession, RetentionPolicy, SessionEndEvent, SessionStartEvent,
     StepSnapshotEvent, StepTransitionEvent, TELEMETRY_REPORT_SCHEMA_VERSION,
-    TELEMETRY_SCHEMA_VERSION, TelemetryConfig, TelemetryCrafterInfo, TelemetryCrafterStats,
-    TelemetryError, TelemetryManager, TelemetryModelInfo, TelemetryObservation,
+    TELEMETRY_SCHEMA_VERSION, TelemetryActionConf, TelemetryBuffsExtras, TelemetryConfig,
+    TelemetryCpuIsa, TelemetryCrafterInfo, TelemetryCrafterStats, TelemetryError,
+    TelemetryGoalMode, TelemetryManager, TelemetryModelInfo, TelemetryObservation,
     TelemetryOutcomeStatus, TelemetryRecipeInfo, TelemetryRecipeMeta, TelemetryRecommendation,
     TelemetryReportInput, TelemetrySolverInfo, TelemetrySolverInput, TelemetrySolverMode,
     TelemetrySolverOutput, TelemetrySolverStrategy, TelemetryStep, TransitionResidual,
-    decode_buffs_mask, encode_buffs_mask, resolve_telemetry_endpoint,
+    decode_buffs_mask, decode_buffs_mask_full, encode_buffs_mask, encode_buffs_mask_full,
+    encode_state_buffs_mask, generate_uuid_v4, is_valid_uuid_v4, resolve_telemetry_endpoint,
     sample_default_report_preview_json, validate_zero_pii_json,
 };
 use vision::SynthesisLayoutKind;
@@ -35,6 +37,7 @@ struct CapturedRequest {
 struct MockTelemetryServer {
     endpoint_url: String,
     status_code: Arc<AtomicU16>,
+    status_queue: Arc<Mutex<VecDeque<u16>>>,
     request_count: Arc<AtomicUsize>,
     captured: Arc<Mutex<Vec<CapturedRequest>>>,
     stop: Arc<AtomicBool>,
@@ -47,11 +50,13 @@ impl MockTelemetryServer {
         listener.set_nonblocking(true).expect("nonblocking");
         let addr = listener.local_addr().expect("local_addr");
         let status_code = Arc::new(AtomicU16::new(initial_status));
+        let status_queue = Arc::new(Mutex::new(VecDeque::new()));
         let request_count = Arc::new(AtomicUsize::new(0));
         let captured = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
 
         let status_bg = Arc::clone(&status_code);
+        let queue_bg = Arc::clone(&status_queue);
         let count_bg = Arc::clone(&request_count);
         let captured_bg = Arc::clone(&captured);
         let stop_bg = Arc::clone(&stop);
@@ -68,11 +73,20 @@ impl MockTelemetryServer {
                                 list.push(req);
                             }
                         }
-                        let code = status_bg.load(Ordering::Acquire);
+                        let code = queue_bg
+                            .lock()
+                            .ok()
+                            .and_then(|mut q| q.pop_front())
+                            .unwrap_or_else(|| status_bg.load(Ordering::Acquire));
                         let reason = match code {
                             200 => "OK",
                             202 => "Accepted",
+                            400 => "Bad Request",
+                            408 => "Request Timeout",
                             409 => "Conflict",
+                            413 => "Payload Too Large",
+                            422 => "Unprocessable Entity",
+                            429 => "Too Many Requests",
                             500 => "Internal Server Error",
                             _ => "Error",
                         };
@@ -91,8 +105,9 @@ impl MockTelemetryServer {
         });
 
         Self {
-            endpoint_url: format!("http://{addr}/v1/craft-telemetry"),
+            endpoint_url: format!("http://{addr}/api/telemetry"),
             status_code,
+            status_queue,
             request_count,
             captured,
             stop,
@@ -102,6 +117,14 @@ impl MockTelemetryServer {
 
     fn set_status(&self, code: u16) {
         self.status_code.store(code, Ordering::Release);
+    }
+
+    fn push_statuses(&self, codes: &[u16]) {
+        if let Ok(mut q) = self.status_queue.lock() {
+            for &c in codes {
+                q.push_back(c);
+            }
+        }
     }
 
     fn count(&self) -> usize {
@@ -183,6 +206,7 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Option<CapturedRequest
 fn sample_new_session(id: &str, started_at: i64, seed: u32) -> NewHistorySession {
     NewHistorySession {
         id: id.to_string(),
+        report_uuid: None,
         started_at,
         recipe_id: Some(36401 + seed),
         recipe_name: format!("损毁的水道部件 #{seed}"),
@@ -192,16 +216,21 @@ fn sample_new_session(id: &str, started_at: i64, seed: u32) -> NewHistorySession
         is_collectable: true,
         splendorous_175: false,
         cosmic_steady_hand_charges: 0,
+        material_miracle_charges: 0,
+        initial_quality: 0,
         max_progress: 11250,
         max_quality: 31520,
         target_quality: Some(31500),
         max_durability: 60,
+        goal_mode: TelemetryGoalMode::HardThreshold,
+        collectible_thresholds: [31500, 31500, 31500],
         job_id: DoHJob::Wvr.class_job_id(),
         job_level: 100,
         craftsmanship: 5634,
         control: 5629,
         cp: 764,
         specialist: true,
+        available_actions_mask: 0x3F_FFFF_FFFF,
         model_id: "/home/alice/secret/models/craft-rl-v1.bin".to_string(),
         model_abi: 5,
         model_sha256: "da869f0336bbdbd928685ce024a618de".to_string(),
@@ -210,6 +239,8 @@ fn sample_new_session(id: &str, started_at: i64, seed: u32) -> NewHistorySession
         solver_strategy: TelemetrySolverStrategy::Auto,
         speed_pref: 0.48,
         budget_ms: 50,
+        solver_threads: 4,
+        cpu_isa: TelemetryCpuIsa::Avx2,
         app_version: "0.1.0".to_string(),
         platform: "linux-x86_64".to_string(),
     }
@@ -237,6 +268,7 @@ fn sample_history_steps(step_count: usize, seed: u32) -> Vec<HistoryStep> {
             physics_residual_ok: i % 2 == 0,
             inferred_action: Some(ExpertAction::PreparatoryTouch),
             inferred_action_confidence: Some(telemetry::ActionConfidence::Exact),
+            action_succeeded: Some(true),
             is_terminal: false,
             terminal_inferred: false,
             mode: Some("auto".to_string()),
@@ -256,6 +288,10 @@ fn sample_history_steps(step_count: usize, seed: u32) -> Vec<HistoryStep> {
                 },
             ],
             winrate: Some(0.9125),
+            root_u: Some(0.9125),
+            root_est_steps: Some((step_count.saturating_sub(i)) as f32),
+            solve_ms: Some(36.0),
+            solve_sims: Some(4000),
         })
         .collect()
 }
@@ -280,12 +316,19 @@ fn sample_report(
             buffs_mask: encode_buffs_mask(&ExpertBuffs::default(), 0),
             recommended_action: Some(ExpertAction::PreparatoryTouch),
             inferred_actual_action: Some(ExpertAction::PreparatoryTouch),
+            action_conf: TelemetryActionConf::Exact,
+            action_succeeded: Some(true),
+            is_terminal: false,
             top1_winrate: Some(0.9125),
+            root_u: Some(0.9125),
+            root_est_steps: Some((step_count.saturating_sub(i)) as f32),
             physics_residual_ok: i % 2 == 0,
         })
         .collect();
 
     CraftTelemetryReportV1::build(TelemetryReportInput {
+        session_id: None,
+        install_id: Some(generate_uuid_v4()),
         app_version: "0.1.0".to_string(),
         platform: "linux-x86_64".to_string(),
         model: TelemetryModelInfo::sanitized(
@@ -298,6 +341,10 @@ fn sample_report(
             strategy: TelemetrySolverStrategy::Auto,
             speed_pref: 0.48,
             budget_ms: 50,
+            threads: 4,
+            cpu_isa: TelemetryCpuIsa::Avx2,
+            mean_step_ms: 36.0,
+            mean_sims_per_step: 4000,
         },
         recipe: TelemetryRecipeInfo {
             recipe_id: Some(36401 + seed),
@@ -307,6 +354,13 @@ fn sample_report(
             is_collectable: true,
             splendorous_175: false,
             cosmic_steady_hand_charges: 0,
+            initial_quality: 0,
+            max_progress: 11250,
+            max_quality: 31520,
+            max_durability: 60,
+            goal_mode: TelemetryGoalMode::HardThreshold,
+            collectible_thresholds: [31500, 31500, 31500],
+            material_miracle_charges: 0,
         },
         crafter: TelemetryCrafterInfo {
             job_id: DoHJob::Wvr.class_job_id(),
@@ -315,6 +369,7 @@ fn sample_report(
             control: 5629,
             cp: 764,
             specialist: true,
+            available_actions_mask: 0x3F_FFFF_FFFF,
         },
         steps,
         status,
@@ -586,6 +641,10 @@ fn physics_residual_ok_and_clean_transition_count_from_craft_log() {
             strategy: TelemetrySolverStrategy::Auto,
             speed_pref: 0.5,
             budget_ms: 50,
+            threads: 4,
+            cpu_isa: TelemetryCpuIsa::Avx2,
+            mean_step_ms: 0.0,
+            mean_sims_per_step: 0,
         },
         true,
     );
@@ -980,7 +1039,7 @@ fn unified_uploader_uploads_eligible_once_marks_uploaded_at_and_prevents_duplica
     let reqs = server.take_requests();
     assert_eq!(reqs.len(), 1);
     let req = &reqs[0];
-    assert_eq!(req.path, "/v1/craft-telemetry");
+    assert_eq!(req.path, "/api/telemetry");
     assert_eq!(
         req.headers.get("content-encoding").map(String::as_str),
         Some("gzip")
@@ -1276,12 +1335,17 @@ fn history_step_legacy_trace_gz_backward_compat_and_new_fields_roundtrip() {
             physics_residual_ok: true,
             inferred_action: Some(ExpertAction::QuickInnovation),
             inferred_action_confidence: Some(ActionConfidence::Exact),
+            action_succeeded: Some(true),
             is_terminal: false,
             terminal_inferred: false,
             mode: Some("auto".to_string()),
             speed_pref: Some(0.5),
             top3: Vec::new(),
             winrate: Some(0.95),
+            root_u: Some(0.95),
+            root_est_steps: Some(2.0),
+            solve_ms: Some(18.5),
+            solve_sims: Some(2100),
         },
         HistoryStep {
             seq: 2,
@@ -1297,12 +1361,17 @@ fn history_step_legacy_trace_gz_backward_compat_and_new_fields_roundtrip() {
             physics_residual_ok: true,
             inferred_action: Some(ExpertAction::HastyTouch),
             inferred_action_confidence: Some(ActionConfidence::Guessed),
+            action_succeeded: Some(false),
             is_terminal: false,
             terminal_inferred: false,
             mode: Some("auto".to_string()),
             speed_pref: Some(0.5),
             top3: Vec::new(),
             winrate: Some(0.96),
+            root_u: Some(0.96),
+            root_est_steps: Some(1.0),
+            solve_ms: Some(21.5),
+            solve_sims: Some(2500),
         },
         HistoryStep {
             seq: 3,
@@ -1318,12 +1387,17 @@ fn history_step_legacy_trace_gz_backward_compat_and_new_fields_roundtrip() {
             physics_residual_ok: true,
             inferred_action: None,
             inferred_action_confidence: None,
+            action_succeeded: None,
             is_terminal: true,
             terminal_inferred: false,
             mode: None,
             speed_pref: None,
             top3: Vec::new(),
             winrate: Some(1.0),
+            root_u: Some(1.0),
+            root_est_steps: Some(0.0),
+            solve_ms: None,
+            solve_sims: None,
         },
     ];
     let gz = compress_trace(&new_steps).expect("compress");
@@ -1339,4 +1413,533 @@ fn history_step_legacy_trace_gz_backward_compat_and_new_fields_roundtrip() {
     );
     assert!(decoded[2].is_terminal);
     assert_eq!(decoded[2].inferred_action, None);
+}
+
+#[test]
+fn default_endpoint_and_custom_user_agent_and_uuid_v4_uniqueness() {
+    assert_eq!(
+        DEFAULT_TELEMETRY_ENDPOINT,
+        "https://craft.icexiv.top/api/telemetry"
+    );
+
+    // Pure random UUID v4 validation & uniqueness.
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..64 {
+        let u = generate_uuid_v4();
+        assert!(is_valid_uuid_v4(&u), "invalid uuid v4: {u}");
+        assert!(seen.insert(u), "duplicate uuid v4 generated");
+    }
+    assert!(!is_valid_uuid_v4("craft_1700000000000_12345_0001"));
+    assert!(!is_valid_uuid_v4("550e8400-e29b-11d4-a716-446655440000")); // version 1, not 4
+    assert!(!is_valid_uuid_v4("550e8400-e29b-41d4-c716-446655440000")); // invalid variant
+
+    // Two identical crafts stored in SQLite must have identical session_hash yet distinct UUID v4 session_id!
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = Arc::new(HistoryDb::open(tmp.path().join("dup.db")).expect("open"));
+    let steps = sample_history_steps(4, 7);
+    let s1 = sample_new_session("craft_dup_1", 1_750_000_001, 7);
+    let s2 = sample_new_session("craft_dup_2", 1_750_000_002, 7);
+    db.insert_completed_session(
+        &s1,
+        HistoryOutcome::Completed,
+        1_750_000_010,
+        &steps,
+        11250,
+        31520,
+        4,
+        &RetentionPolicy::default(),
+    )
+    .expect("insert 1");
+    db.insert_completed_session(
+        &s2,
+        HistoryOutcome::Completed,
+        1_750_000_020,
+        &steps,
+        11250,
+        31520,
+        4,
+        &RetentionPolicy::default(),
+    )
+    .expect("insert 2");
+
+    let r1 = db
+        .load_session("craft_dup_1")
+        .unwrap()
+        .unwrap()
+        .to_telemetry_report();
+    let r2 = db
+        .load_session("craft_dup_2")
+        .unwrap()
+        .unwrap()
+        .to_telemetry_report();
+    assert!(is_valid_uuid_v4(&r1.session_id));
+    assert!(is_valid_uuid_v4(&r2.session_id));
+    assert_ne!(
+        r1.session_id, r2.session_id,
+        "identical repeat crafts must receive distinct session_id UUID v4"
+    );
+    assert_eq!(
+        r1.session_hash, r2.session_hash,
+        "identical crafts preserve deterministic content checksum"
+    );
+
+    // Custom app build version flows into HTTP User-Agent header & X-Install-Id header.
+    let server = MockTelemetryServer::start(200);
+    let install_id = generate_uuid_v4();
+    let mgr = TelemetryManager::new(
+        Arc::clone(&db),
+        TelemetryConfig {
+            opt_in: true,
+            install_id: Some(install_id.clone()),
+            app_version: Some("0.9.42-rc1".to_string()),
+            endpoint_override: Some(server.endpoint_url.clone()),
+            allow_insecure_http: true,
+            ..TelemetryConfig::default()
+        },
+    )
+    .expect("mgr");
+    assert_eq!(mgr.user_agent(), "icexiv-craft-helper/0.9.42-rc1");
+    let stats = mgr.flush_blocking();
+    assert_eq!(stats.uploaded, 2);
+
+    let reqs = server.take_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0].headers.get("user-agent").map(String::as_str),
+        Some("icexiv-craft-helper/0.9.42-rc1")
+    );
+    assert_eq!(
+        reqs[0].headers.get("x-install-id").map(String::as_str),
+        Some(install_id.as_str())
+    );
+    let mut decoder = GzDecoder::new(reqs[0].body.as_slice());
+    let mut body = String::new();
+    decoder.read_to_string(&mut body).expect("gunzip");
+    validate_zero_pii_json(&body).expect("batch zero PII");
+    let batch: CraftTelemetryBatchV1 = serde_json::from_str(&body).expect("parse batch");
+    assert_eq!(batch.install_id.as_deref(), Some(install_id.as_str()));
+    assert_eq!(batch.reports.len(), 2);
+    assert_ne!(batch.reports[0].session_id, batch.reports[1].session_id);
+    assert_eq!(
+        batch.reports[0].install_id.as_deref(),
+        Some(install_id.as_str())
+    );
+}
+
+#[test]
+fn buffs_mask_bits_0_to_63_roundtrip_including_material_miracle_and_sturdy_streak() {
+    let buffs = ExpertBuffs {
+        inner_quiet: 10,
+        waste_not: 8,
+        innovation: 4,
+        veneration: 4,
+        great_strides: 3,
+        muscle_memory: 5,
+        manipulation: 8,
+        final_appraisal: 5,
+        combo: ExpertCombo::StandardTouch,
+        expedience: true,
+        trained_perfection_available: true,
+        trained_perfection_active: true,
+        heart_and_soul_available: true,
+        heart_and_soul_active: true,
+        quick_innovation_available: true,
+        careful_observation_charges: 3,
+    };
+
+    // Case 1: material_miracle_left in 0..=15 -> stored cleanly in bits 44..=47, bits 58..=63 == 0
+    let extras_short = TelemetryBuffsExtras {
+        steady_hand_left: 5,
+        material_miracle_left: 12,
+        material_miracle_charges: 4,
+        steady_hand_charges: 3,
+        sturdy_streak: 9,
+    };
+    let mask_short = encode_buffs_mask_full(&buffs, extras_short);
+    assert_eq!((mask_short >> 41) & 0x7, 5);
+    assert_eq!((mask_short >> 44) & 0xF, 12);
+    assert_eq!((mask_short >> 48) & 0x7, 4);
+    assert_eq!((mask_short >> 51) & 0x7, 3);
+    assert_eq!((mask_short >> 54) & 0xF, 9);
+    assert_eq!((mask_short >> 58) & 0x3F, 0);
+    let (dec_b, dec_e) = decode_buffs_mask_full(mask_short);
+    assert_eq!(dec_b, buffs);
+    assert_eq!(dec_e, extras_short);
+
+    // Case 2: real FF14 7.55 45-second countdown -> bits 44..=47 saturate to 15, bits 58..=63 preserve exact 45!
+    let mut st = ExpertState {
+        step: 5,
+        durability: 40,
+        progress: 2400,
+        quality: 6800,
+        cp: 520,
+        condition: CraftCondition::Sturdy,
+        buffs,
+        steady_hand_left: 3,
+        steady_hand_charges: 2,
+        sturdy_streak: 4,
+        material_miracle_left: 45,
+        material_miracle_charges: 1,
+    };
+    let mask_45 = encode_state_buffs_mask(&st);
+    assert_eq!((mask_45 >> 44) & 0xF, 15);
+    assert_eq!((mask_45 >> 58) & 0x3F, 45);
+    let (dec_b2, dec_e2) = decode_buffs_mask_full(mask_45);
+    assert_eq!(dec_b2, buffs);
+    assert_eq!(dec_e2.material_miracle_left, 45);
+    assert_eq!(dec_e2.material_miracle_charges, 1);
+    assert_eq!(dec_e2.steady_hand_charges, 2);
+    assert_eq!(dec_e2.sturdy_streak, 4);
+
+    // Zero case leaves upper bits clean.
+    st.material_miracle_left = 0;
+    st.material_miracle_charges = 0;
+    st.steady_hand_charges = 0;
+    st.sturdy_streak = 0;
+    let mask_zero = encode_state_buffs_mask(&st);
+    assert_eq!(mask_zero >> 44, 0);
+}
+
+#[test]
+fn permanent_400_413_422_never_head_of_line_block_newer_batches_while_408_429_500_retry() {
+    let server = MockTelemetryServer::start(200);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = Arc::new(HistoryDb::open(tmp.path().join("hol.db")).expect("open"));
+
+    for i in 1..=3u32 {
+        let sess = sample_new_session(&format!("s_hol_{i}"), 1_750_000_000 + i64::from(i), i);
+        db.insert_completed_session(
+            &sess,
+            HistoryOutcome::Completed,
+            1_750_000_100 + i64::from(i),
+            &sample_history_steps(4, i),
+            11250,
+            31520,
+            4,
+            &RetentionPolicy::default(),
+        )
+        .expect("insert");
+    }
+
+    // Batch size = 2:
+    // Req 1: batch [s1, s2] -> 422 (PermanentReject -> splits to single reports)
+    // Req 2: single [s1] -> 400 (PermanentReject -> marked upload_rejected_at)
+    // Req 3: single [s2] -> 200 (Delivered -> marked uploaded_at)
+    // Req 4: next batch [s3] -> 200 (Delivered -> NOT head-of-line blocked by s1!)
+    server.push_statuses(&[422, 400, 200, 200]);
+
+    let mgr = TelemetryManager::new(
+        Arc::clone(&db),
+        TelemetryConfig {
+            opt_in: true,
+            endpoint_override: Some(server.endpoint_url.clone()),
+            batch_size: 2,
+            allow_insecure_http: true,
+            ..TelemetryConfig::default()
+        },
+    )
+    .expect("mgr");
+
+    let stats = mgr.flush_blocking();
+    assert_eq!(stats.rejected, 1);
+    assert_eq!(stats.uploaded, 2);
+    assert_eq!(stats.retained, 0);
+    assert_eq!(mgr.pending_count(), 0);
+    assert_eq!(mgr.uploaded_count(), 2);
+
+    let r1 = db.load_session("s_hol_1").unwrap().unwrap();
+    let r2 = db.load_session("s_hol_2").unwrap().unwrap();
+    let r3 = db.load_session("s_hol_3").unwrap().unwrap();
+    assert!(r1.upload_rejected_at.is_some());
+    assert!(r1.uploaded_at.is_none());
+    assert!(r2.uploaded_at.is_some());
+    assert!(r3.uploaded_at.is_some());
+
+    // 408 / 429 must still be treated as RetryLater (not permanently rejected).
+    let sess4 = sample_new_session("s_retry_429", 1_750_000_200, 4);
+    db.insert_completed_session(
+        &sess4,
+        HistoryOutcome::Completed,
+        1_750_000_210,
+        &sample_history_steps(4, 4),
+        11250,
+        31520,
+        4,
+        &RetentionPolicy::default(),
+    )
+    .expect("insert 4");
+
+    for code in [408u16, 429u16] {
+        server.set_status(code);
+        let st = mgr.flush_blocking();
+        assert_eq!(st.rejected, 0, "status {code} must NOT permanently reject");
+        assert_eq!(st.retained, 1, "status {code} must retain for retry");
+        assert_eq!(mgr.pending_count(), 1);
+    }
+
+    // 409 Conflict is idempotent Delivered.
+    server.set_status(409);
+    let st_409 = mgr.flush_blocking();
+    assert_eq!(st_409.uploaded, 1);
+    assert_eq!(mgr.pending_count(), 0);
+}
+
+#[test]
+fn delayed_startup_flush_drains_offline_queue_automatically() {
+    let server = MockTelemetryServer::start(200);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = Arc::new(HistoryDb::open(tmp.path().join("startup.db")).expect("open"));
+
+    let sess = sample_new_session("s_startup_queued", 1_750_000_000, 1);
+    db.insert_completed_session(
+        &sess,
+        HistoryOutcome::Completed,
+        1_750_000_020,
+        &sample_history_steps(4, 1),
+        11250,
+        31520,
+        4,
+        &RetentionPolicy::default(),
+    )
+    .expect("insert");
+
+    // Disabled / opt-out manager must NOT schedule startup flush.
+    let off_mgr = TelemetryManager::new(
+        Arc::clone(&db),
+        TelemetryConfig {
+            opt_in: false,
+            endpoint_override: Some(server.endpoint_url.clone()),
+            allow_insecure_http: true,
+            ..TelemetryConfig::default()
+        },
+    )
+    .expect("off mgr");
+    assert!(!off_mgr.trigger_delayed_background_flush(Duration::from_millis(10)));
+
+    // Opt-in manager with pending rows schedules and drains automatically.
+    let on_mgr = TelemetryManager::new(
+        Arc::clone(&db),
+        TelemetryConfig {
+            opt_in: true,
+            endpoint_override: Some(server.endpoint_url.clone()),
+            allow_insecure_http: true,
+            ..TelemetryConfig::default()
+        },
+    )
+    .expect("on mgr");
+    assert!(on_mgr.trigger_delayed_background_flush(Duration::from_millis(20)));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while on_mgr.pending_count() > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(on_mgr.pending_count(), 0);
+    assert_eq!(on_mgr.uploaded_count(), 1);
+    assert_eq!(server.count(), 1);
+}
+
+#[test]
+fn eligibility_allows_aborted_and_ocr_lost_with_3_advancing_steps_and_excludes_short_mid_joins() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = HistoryDb::open(tmp.path().join("elig.db")).expect("open");
+    let unlimited = RetentionPolicy {
+        enabled: true,
+        max_days: None,
+        max_mb: None,
+    };
+
+    // 1. Mid-craft join at step 15 with only 2 observed steps -> advancing_steps = 2 < 3 -> EXCLUDED!
+    let mut mid_join_steps = sample_history_steps(2, 1);
+    mid_join_steps[0].step = 15;
+    mid_join_steps[1].step = 16;
+    db.insert_completed_session(
+        &sample_new_session("s_mid_short", 1_750_000_001, 1),
+        HistoryOutcome::Completed,
+        1_750_000_010,
+        &mid_join_steps,
+        11250,
+        31520,
+        16,
+        &unlimited,
+    )
+    .expect("insert mid short");
+
+    // 2. Aborted with 3 advancing steps -> ELIGIBLE!
+    db.insert_completed_session(
+        &sample_new_session("s_aborted_3", 1_750_000_002, 2),
+        HistoryOutcome::Aborted,
+        1_750_000_011,
+        &sample_history_steps(3, 2),
+        5000,
+        8000,
+        3,
+        &unlimited,
+    )
+    .expect("insert aborted 3");
+
+    // 3. OcrLost with 3 advancing steps -> ELIGIBLE!
+    db.insert_completed_session(
+        &sample_new_session("s_ocr_lost_3", 1_750_000_003, 3),
+        HistoryOutcome::OcrLost,
+        1_750_000_012,
+        &sample_history_steps(3, 3),
+        5000,
+        8000,
+        3,
+        &unlimited,
+    )
+    .expect("insert ocr_lost 3");
+
+    let pending = db.query_pending_uploads(20).expect("query");
+    let ids: Vec<&str> = pending.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["s_aborted_3", "s_ocr_lost_3"]);
+    assert_eq!(
+        db.visible_storage_stats().unwrap().pending_upload_count,
+        pending.len() as u64
+    );
+    assert_eq!(
+        db.storage_stats().unwrap().pending_upload_count,
+        pending.len() as u64
+    );
+
+    let rep_ocr = pending[1].to_telemetry_report();
+    assert_eq!(rep_ocr.outcome.status, TelemetryOutcomeStatus::OcrLost);
+    assert!(rep_ocr.is_eligible());
+
+    let rep_short = db
+        .load_session("s_mid_short")
+        .unwrap()
+        .unwrap()
+        .to_telemetry_report();
+    assert_eq!(rep_short.outcome.start_step, 15);
+    assert!(!rep_short.is_eligible());
+}
+
+#[test]
+fn legacy_sqlite_schema_migrates_idempotently_and_backfills_report_uuid() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("legacy_history.db");
+
+    // Create a pre-migration legacy history.db with the original 40-column table (no report_uuid, etc.).
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER,
+                recipe_id INTEGER,
+                recipe_name TEXT NOT NULL,
+                conditions_flag INTEGER,
+                rlvl INTEGER,
+                is_expert INTEGER NOT NULL DEFAULT 0,
+                is_collectable INTEGER NOT NULL DEFAULT 0,
+                splendorous_175 INTEGER NOT NULL DEFAULT 0,
+                cosmic_steady_hand_charges INTEGER NOT NULL DEFAULT 0,
+                job_id INTEGER NOT NULL DEFAULT 0,
+                job_level INTEGER NOT NULL DEFAULT 100,
+                craftsmanship INTEGER NOT NULL DEFAULT 0,
+                control INTEGER NOT NULL DEFAULT 0,
+                cp INTEGER NOT NULL DEFAULT 0,
+                specialist INTEGER NOT NULL DEFAULT 0,
+                model_id TEXT,
+                model_abi INTEGER,
+                model_sha256 TEXT,
+                engine TEXT,
+                solver_mode TEXT,
+                solver_strategy TEXT,
+                speed_pref REAL,
+                budget_ms INTEGER,
+                app_version TEXT,
+                platform TEXT,
+                outcome TEXT NOT NULL,
+                final_progress INTEGER NOT NULL DEFAULT 0,
+                max_progress INTEGER NOT NULL DEFAULT 0,
+                final_quality INTEGER NOT NULL DEFAULT 0,
+                max_quality INTEGER NOT NULL DEFAULT 0,
+                target_quality INTEGER,
+                max_durability INTEGER NOT NULL DEFAULT 0,
+                total_steps INTEGER NOT NULL DEFAULT 0,
+                advancing_steps INTEGER NOT NULL DEFAULT 0,
+                clean_transitions INTEGER NOT NULL DEFAULT 0,
+                trace_gz BLOB NOT NULL,
+                trace_bytes INTEGER NOT NULL DEFAULT 0,
+                uploaded_at INTEGER
+            );",
+        )
+        .expect("create legacy table");
+
+        let trace_gz = telemetry::compress_trace(&sample_history_steps(4, 1)).expect("compress");
+        conn.execute(
+            "INSERT INTO sessions (
+                id, started_at, ended_at, recipe_id, recipe_name, conditions_flag, rlvl,
+                is_expert, is_collectable, splendorous_175, cosmic_steady_hand_charges,
+                job_id, job_level, craftsmanship, control, cp, specialist,
+                model_id, model_abi, model_sha256, engine,
+                solver_mode, solver_strategy, speed_pref, budget_ms,
+                app_version, platform, outcome,
+                final_progress, max_progress, final_quality, max_quality,
+                target_quality, max_durability,
+                total_steps, advancing_steps, clean_transitions,
+                trace_gz, trace_bytes, uploaded_at
+            ) VALUES (
+                'craft_legacy_001', 1750000000, 1750000050, 36401, '旧版配方', 1011, 776,
+                1, 0, 0, 0,
+                13, 100, 5634, 5629, 764, 1,
+                'craft-rl-v1', 5, 'abcdef012345', 'RL-PUCT',
+                'rl_puct', 'auto', 0.48, 50,
+                '0.1.0', 'linux-x86_64', 'completed',
+                11250, 11250, 31520, 31520,
+                31500, 60,
+                4, 4, 2,
+                ?1, ?2, NULL
+            )",
+            rusqlite::params![trace_gz, trace_gz.len() as i64],
+        )
+        .expect("insert legacy row");
+    }
+
+    // Open twice to confirm migration is 100% idempotent and preserves the backfilled UUID.
+    let uuid_first = {
+        let db = HistoryDb::open(&db_path).expect("migrate legacy db");
+        let rec = db
+            .load_session("craft_legacy_001")
+            .expect("load migrated")
+            .expect("row preserved");
+        assert!(is_valid_uuid_v4(&rec.report_uuid));
+        let report = rec.to_telemetry_report();
+        assert_eq!(report.session_id, rec.report_uuid);
+        let json = serde_json::to_string(&report).expect("serialize");
+        validate_zero_pii_json(&json).expect("migrated report zero PII");
+        rec.report_uuid
+    };
+
+    let db2 = HistoryDb::open(&db_path).expect("reopen migrated db");
+    let rec2 = db2
+        .load_session("craft_legacy_001")
+        .expect("load second")
+        .expect("row preserved");
+    assert_eq!(rec2.report_uuid, uuid_first);
+}
+
+#[test]
+fn validate_zero_pii_rejects_non_uuid_session_id_and_install_id() {
+    assert!(
+        validate_zero_pii_json(
+            r#"{"session_id":"craft_1700000000000_12345_0001","schema_version":1}"#
+        )
+        .is_err()
+    );
+    assert!(
+        validate_zero_pii_json(
+            r#"{"session_id":"550e8400-e29b-41d4-a716-446655440000","install_id":"MAC-AA-BB-CC","schema_version":1}"#
+        )
+        .is_err()
+    );
+    assert!(
+        validate_zero_pii_json(
+            r#"{"session_id":"550e8400-e29b-41d4-a716-446655440000","install_id":"9f8c2a1b-4d7e-4c9a-9b3f-123456789abc","schema_version":1}"#
+        )
+        .is_ok()
+    );
 }

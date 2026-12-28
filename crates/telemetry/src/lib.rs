@@ -32,9 +32,12 @@ pub use replay::{
 };
 pub use schema::{
     CraftTelemetryBatchV1, CraftTelemetryReportV1, FORBIDDEN_PII_KEYS, MIN_TELEMETRY_STEPS,
-    TELEMETRY_REPORT_SCHEMA_VERSION, TelemetryCrafterInfo, TelemetryModelInfo, TelemetryOutcome,
-    TelemetryOutcomeStatus, TelemetryRecipeInfo, TelemetryReportInput, TelemetrySolverInfo,
-    TelemetrySolverMode, TelemetrySolverStrategy, TelemetryStep, current_platform_slug,
-    decode_buffs_mask, encode_buffs_mask, sample_default_report_preview_json,
-    sample_report_preview_json, validate_zero_pii_json,
+    SAMPLE_PREVIEW_INSTALL_ID, TELEMETRY_REPORT_SCHEMA_VERSION, TelemetryActionConf,
+    TelemetryBuffsExtras, TelemetryCpuIsa, TelemetryCrafterInfo, TelemetryGoalMode,
+    TelemetryModelInfo, TelemetryOutcome, TelemetryOutcomeStatus, TelemetryRecipeInfo,
+    TelemetryReportInput, TelemetrySolverInfo, TelemetrySolverMode, TelemetrySolverStrategy,
+    TelemetryStep, current_platform_slug, decode_buffs_mask, decode_buffs_mask_full,
+    encode_buffs_mask, encode_buffs_mask_full, encode_state_buffs_mask, generate_uuid_v4,
+    is_valid_uuid_v4, sample_default_report_preview_json, sample_report_preview_json,
+    validate_zero_pii_json,
 };

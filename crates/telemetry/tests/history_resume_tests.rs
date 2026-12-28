@@ -1,12 +1,14 @@
 use craft_sim::CraftCondition;
 use telemetry::{
     HistoryDb, HistoryOutcome, HistoryProgressUpdate, HistoryStep, NewHistorySession,
-    RetentionPolicy, TelemetrySolverMode, TelemetrySolverStrategy, TraceCompleteness,
+    RetentionPolicy, TelemetryCpuIsa, TelemetryGoalMode, TelemetrySolverMode,
+    TelemetrySolverStrategy, TraceCompleteness,
 };
 
 fn make_session(id: &str, started_at: i64) -> NewHistorySession {
     NewHistorySession {
         id: id.to_string(),
+        report_uuid: None,
         started_at,
         recipe_id: Some(38251),
         recipe_name: "损毁的水道部件".to_string(),
@@ -16,16 +18,21 @@ fn make_session(id: &str, started_at: i64) -> NewHistorySession {
         is_collectable: true,
         splendorous_175: false,
         cosmic_steady_hand_charges: 0,
+        material_miracle_charges: 0,
+        initial_quality: 0,
         max_progress: 11250,
         max_quality: 31520,
         target_quality: Some(31500),
         max_durability: 60,
+        goal_mode: TelemetryGoalMode::HardThreshold,
+        collectible_thresholds: [31500, 31500, 31500],
         job_id: 13,
         job_level: 100,
         craftsmanship: 5634,
         control: 5629,
         cp: 764,
         specialist: true,
+        available_actions_mask: 0x3F_FFFF_FFFF,
         model_id: "test-model".to_string(),
         model_abi: 1,
         model_sha256: "abcdef012345".to_string(),
@@ -34,6 +41,8 @@ fn make_session(id: &str, started_at: i64) -> NewHistorySession {
         solver_strategy: TelemetrySolverStrategy::Auto,
         speed_pref: 0.5,
         budget_ms: 50,
+        solver_threads: 4,
+        cpu_isa: TelemetryCpuIsa::Avx2,
         app_version: "0.1.0".to_string(),
         platform: "linux-x86_64".to_string(),
     }
@@ -54,12 +63,17 @@ fn make_step(step: u16, progress: u32, quality: u32, durability: u16) -> History
         physics_residual_ok: true,
         inferred_action: None,
         inferred_action_confidence: None,
+        action_succeeded: None,
         is_terminal: false,
         terminal_inferred: false,
         mode: Some("auto".to_string()),
         speed_pref: Some(0.5),
         top3: Vec::new(),
         winrate: Some(0.9),
+        root_u: Some(0.9),
+        root_est_steps: None,
+        solve_ms: None,
+        solve_sims: None,
     }
 }
 

@@ -2322,7 +2322,9 @@ fn telemetry_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut
                 )
                 .wrap_mode(egui::TextWrapMode::Extend),
             );
-            if telemetry_status.opt_in {
+            if state.telemetry_endpoint_error.is_some() {
+                pill_badge(ui, "端点无效 · 已关闭", p.danger, p.danger_soft);
+            } else if telemetry_status.opt_in {
                 if state.sim_mode {
                     pill_badge(ui, "沙盒模式 · 已禁用上传", p.winrate, p.winrate_soft);
                 } else {
@@ -2332,6 +2334,11 @@ fn telemetry_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut
                 pill_badge(ui, "默认关闭", p.text_muted, p.surface_alt);
             }
         });
+
+        if let Some(ref err_msg) = state.telemetry_endpoint_error {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(err_msg).size(11.5).color(p.danger));
+        }
 
         ui.add_space(6.0);
         if toggle_switch(
@@ -2365,6 +2372,9 @@ fn telemetry_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut
             };
             if secondary_button(ui, preview_lbl, p).clicked() {
                 actions.push(Message::ToggleTelemetryPreview);
+            }
+            if secondary_button(ui, "重置匿名 ID", p).clicked() {
+                actions.push(Message::ResetTelemetryInstallId);
             }
         });
 

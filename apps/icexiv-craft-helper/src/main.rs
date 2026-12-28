@@ -1768,10 +1768,14 @@ mod tests {
             cp: 764u16.saturating_sub(step * 18),
             buffs: craft_sim::ExpertBuffs::default(),
             steady_hand_left: 0,
+            steady_hand_charges: 0,
+            material_miracle_left: 0,
+            material_miracle_charges: 0,
             sturdy_streak: 0,
             physics_residual_ok: true,
             inferred_action: Some(ExpertAction::MuscleMemory),
             inferred_action_confidence: Some(craft_session::ActionConfidence::Exact),
+            action_succeeded: Some(true),
             is_terminal: false,
             terminal_inferred: false,
             mode: Some("auto".to_string()),
@@ -1783,6 +1787,10 @@ mod tests {
                 completion_prob: 0.99,
             }],
             winrate: Some(0.91),
+            root_u: Some(0.91),
+            root_est_steps: Some(12.0),
+            solve_ms: Some(34.5),
+            solve_sims: Some(3900),
         };
         let steps: Vec<_> = (1..=4).map(mk_step).collect();
         let now_s = telemetry::unix_now_secs();
@@ -8001,15 +8009,45 @@ mod tests {
         let now_s = telemetry::unix_now_secs();
         let profile = state.effective_profile();
         let spec = damaged_waterway_component_preset(&profile);
+        let mk_steps = |n: u16| -> Vec<telemetry::HistoryStep> {
+            (1..=n)
+                .map(|step| telemetry::HistoryStep {
+                    seq: step,
+                    step,
+                    dt: u32::from(step) * 2000,
+                    condition: CraftCondition::Normal,
+                    progress: u32::from(step) * 2500,
+                    quality: u32::from(step) * 6000,
+                    durability: 60u16.saturating_sub(step * 5),
+                    cp: 764u16.saturating_sub(step * 18),
+                    buffs_mask: 0,
+                    sturdy_streak: 0,
+                    physics_residual_ok: true,
+                    inferred_action: Some(ExpertAction::BasicSynthesis),
+                    inferred_action_confidence: Some(telemetry::ActionConfidence::Exact),
+                    action_succeeded: Some(true),
+                    is_terminal: false,
+                    terminal_inferred: false,
+                    mode: Some("auto".to_string()),
+                    speed_pref: Some(0.5),
+                    top3: Vec::new(),
+                    winrate: Some(0.9),
+                    root_u: Some(0.9),
+                    root_est_steps: Some(4.0),
+                    solve_ms: Some(30.0),
+                    solve_sims: Some(3200),
+                })
+                .collect()
+        };
         let sess =
-            state.build_new_history_session("fix823_cache_test_01".to_string(), now_s, &spec);
+            state.build_new_history_session("fix823_cache_test_01".to_string(), now_s, &spec, 0);
         state
             .history_db
             .insert_completed_session(
                 &sess,
                 telemetry::HistoryOutcome::Completed,
                 now_s + 5,
-                &[],
+                &mk_steps(4),
                 spec.max_progress,
                 spec.max_quality,
                 4,
@@ -8036,15 +8074,19 @@ mod tests {
         assert_eq!(state.telemetry_status().pending_count, 1);
 
         // Entering Settings tab refreshes immediately even when cache is fresh.
-        let sess2 =
-            state.build_new_history_session("fix823_cache_test_02".to_string(), now_s + 10, &spec);
+        let sess2 = state.build_new_history_session(
+            "fix823_cache_test_02".to_string(),
+            now_s + 10,
+            &spec,
+            0,
+        );
         state
             .history_db
             .insert_completed_session(
                 &sess2,
                 telemetry::HistoryOutcome::Completed,
                 now_s + 15,
-                &[],
+                &mk_steps(4),
                 spec.max_progress,
                 spec.max_quality,
                 4,
@@ -8058,6 +8100,222 @@ mod tests {
         // Clearing history refreshes cached telemetry_status immediately.
         state.update(Message::ClearHistoryDb);
         assert_eq!(state.telemetry_status().pending_count, 0);
+    }
+
+    #[test]
+    fn telemetry_install_id_generation_reset_preview_and_invalid_override_consistency() {
+        let mut state = AppState::new_isolated(None);
+        assert!(!state.config.telemetry_opt_in);
+        assert!(state.config.install_id.is_none());
+
+        // Preview JSON transparently includes a valid UUID v4 install_id even before opt-in.
+        let preview_before = state.telemetry_preview_json();
+        telemetry::validate_zero_pii_json(&preview_before).expect("preview zero PII");
+        let parsed_before: telemetry::CraftTelemetryReportV1 =
+            serde_json::from_str(&preview_before).expect("parse preview");
+        assert!(
+            parsed_before
+                .install_id
+                .as_deref()
+                .is_some_and(telemetry::is_valid_uuid_v4)
+        );
+        assert!(telemetry::is_valid_uuid_v4(&parsed_before.session_id));
+
+        // First opt-in auto-generates a pure random UUID v4 install_id and surfaces it in preview.
+        state.update(Message::SetTelemetryOptIn(true));
+        assert!(state.config.telemetry_opt_in);
+        let id1 = state
+            .config
+            .install_id
+            .clone()
+            .expect("install_id generated on first opt-in");
+        assert!(telemetry::is_valid_uuid_v4(&id1));
+        assert_eq!(state.telemetry.install_id().as_deref(), Some(id1.as_str()));
+        let parsed_after: telemetry::CraftTelemetryReportV1 =
+            serde_json::from_str(&state.telemetry_preview_json()).expect("parse preview");
+        assert_eq!(parsed_after.install_id.as_deref(), Some(id1.as_str()));
+
+        // Resetting anonymous ID generates a fresh distinct UUID v4 and updates preview + manager.
+        state.update(Message::ResetTelemetryInstallId);
+        let id2 = state
+            .config
+            .install_id
+            .clone()
+            .expect("install_id present after reset");
+        assert!(telemetry::is_valid_uuid_v4(&id2));
+        assert_ne!(id1, id2);
+        assert_eq!(state.telemetry.install_id().as_deref(), Some(id2.as_str()));
+        let parsed_reset: telemetry::CraftTelemetryReportV1 =
+            serde_json::from_str(&state.telemetry_preview_json()).expect("parse preview");
+        assert_eq!(parsed_reset.install_id.as_deref(), Some(id2.as_str()));
+
+        // Invalid non-HTTPS endpoint override surfaces cleanly and keeps switch & status consistent.
+        let bad_cfg = telemetry::TelemetryConfig {
+            opt_in: true,
+            endpoint_override: Some("http://craft.icexiv.top/api/telemetry".to_string()),
+            allow_insecure_http: false,
+            ..telemetry::TelemetryConfig::default()
+        };
+        let err = telemetry::TelemetryManager::new(Arc::clone(&state.history_db), bad_cfg)
+            .expect_err("non-HTTPS non-loopback override must fail");
+        state.telemetry_endpoint_error = Some(err.to_string());
+        state.config.telemetry_endpoint_override =
+            Some("http://craft.icexiv.top/api/telemetry".to_string());
+        state.config.telemetry_opt_in = false;
+        state.telemetry.set_opt_in(false);
+        state.refresh_history_cache();
+        assert_eq!(
+            state.config.telemetry_opt_in,
+            state.telemetry_status().opt_in
+        );
+
+        // Re-enabling opt-in clears the invalid override cleanly.
+        state.update(Message::SetTelemetryOptIn(true));
+        assert!(state.telemetry_endpoint_error.is_none());
+        assert!(state.config.telemetry_endpoint_override.is_none());
+        assert!(state.config.telemetry_opt_in);
+        assert!(state.telemetry_status().opt_in);
+    }
+
+    #[test]
+    fn telemetry_session_persist_populates_rl_ready_fields_and_buffs_mask_bits() {
+        let mut state = AppState::new_isolated(None);
+        state.dat_available_actions_mask = (1u64 << ExpertAction::MuscleMemory.bit_index())
+            | (1u64 << ExpertAction::MaterialMiracle.bit_index());
+        let mut spec = damaged_waterway_component_preset(&state.effective_profile());
+        spec.material_miracle_charges = 2;
+        spec.stellar_steady_hand_charges = 1;
+        spec.quality_tiers = [10000, 20000, 31500];
+
+        let buffs = craft_sim::ExpertBuffs {
+            final_appraisal: 4,
+            ..Default::default()
+        };
+        let mk_step = |step: u16, rec: ExpertAction, actual: ExpertAction, ok: bool| {
+            craft_session::SessionStepRecord {
+                seq: step,
+                step,
+                dt_ms: u32::from(step) * 2000,
+                condition: CraftCondition::Sturdy,
+                progress: u32::from(step) * 2500,
+                quality: 500 + u32::from(step - 1) * 4000,
+                durability: 60u16.saturating_sub(step * 5),
+                cp: 764u16.saturating_sub(step * 18),
+                buffs,
+                steady_hand_left: 2,
+                steady_hand_charges: 1,
+                material_miracle_left: 43,
+                material_miracle_charges: 2,
+                sturdy_streak: 3,
+                physics_residual_ok: true,
+                inferred_action: Some(actual),
+                inferred_action_confidence: Some(craft_session::ActionConfidence::Exact),
+                action_succeeded: Some(ok),
+                is_terminal: false,
+                terminal_inferred: false,
+                mode: Some("auto".to_string()),
+                speed_pref: Some(0.48),
+                top3: vec![craft_session::SessionTopAction {
+                    action: rec,
+                    winrate: 0.91,
+                    expected_quality: 31520,
+                    completion_prob: 0.99,
+                }],
+                winrate: Some(0.91),
+                root_u: Some(0.89),
+                root_est_steps: Some(14.5),
+                solve_ms: Some(40.0),
+                solve_sims: Some(4600),
+            }
+        };
+        let steps = vec![
+            mk_step(
+                1,
+                ExpertAction::MuscleMemory,
+                ExpertAction::MuscleMemory,
+                true,
+            ),
+            mk_step(
+                2,
+                ExpertAction::Veneration,
+                ExpertAction::RapidSynthesis,
+                false,
+            ),
+            mk_step(
+                3,
+                ExpertAction::BasicSynthesis,
+                ExpertAction::BasicSynthesis,
+                true,
+            ),
+        ];
+        let now_s = telemetry::unix_now_secs();
+        let mut final_st = craft_sim::ExpertState::initial(&spec);
+        final_st.step = 4;
+        final_st.progress = spec.max_progress;
+        final_st.quality = 31500;
+        state.execute_session_persist_ops(&[
+            craft_session::SessionPersistOp::Begin {
+                session_id: "craft_rl_ready_01".to_string(),
+                started_at: now_s - 20,
+                spec: spec.clone(),
+                steps: steps.clone(),
+                final_progress: spec.max_progress,
+                final_quality: 31500,
+                total_steps: 4,
+            },
+            craft_session::SessionPersistOp::Finalize {
+                session_id: "craft_rl_ready_01".to_string(),
+                outcome: craft_session::SessionTerminalKind::Completed,
+                ended_at: now_s,
+                spec: spec.clone(),
+                final_state: final_st,
+                steps,
+                final_progress: spec.max_progress,
+                final_quality: 31500,
+                total_steps: 4,
+            },
+        ]);
+
+        let rec = state
+            .history_db
+            .load_session("craft_rl_ready_01")
+            .unwrap()
+            .expect("session stored");
+        let rep = rec.to_telemetry_report();
+        assert!(telemetry::is_valid_uuid_v4(&rep.session_id));
+        assert_eq!(rep.recipe.initial_quality, 500);
+        assert_eq!(rep.recipe.max_progress, spec.max_progress);
+        assert_eq!(rep.recipe.max_quality, spec.max_quality);
+        assert_eq!(rep.recipe.max_durability, spec.max_durability);
+        assert_eq!(rep.recipe.material_miracle_charges, 2);
+        assert_eq!(rep.recipe.collectible_thresholds, [10000, 20000, 31500]);
+        assert_eq!(
+            rep.crafter.available_actions_mask,
+            state.dat_available_actions_mask
+        );
+        assert_eq!(rep.solver.threads, 4);
+        assert!((rep.solver.mean_step_ms - 40.0).abs() < 0.01);
+        assert_eq!(rep.solver.mean_sims_per_step, 4600);
+        assert_eq!(rep.outcome.start_step, 1);
+        assert_eq!(rep.outcome.user_override_count, 1);
+        assert_eq!(rep.steps[1].action_succeeded, Some(false));
+        assert_eq!(
+            rep.steps[0].action_conf,
+            telemetry::TelemetryActionConf::Exact
+        );
+        assert_eq!(rep.steps[0].root_u, Some(0.89));
+        assert_eq!(rep.steps[0].root_est_steps, Some(14.5));
+
+        let (dec_buffs, dec_extras) = telemetry::decode_buffs_mask_full(rep.steps[0].buffs_mask);
+        assert_eq!(dec_buffs.final_appraisal, 4);
+        assert_eq!(dec_extras.steady_hand_left, 2);
+        assert_eq!(dec_extras.steady_hand_charges, 1);
+        assert_eq!(dec_extras.material_miracle_left, 43);
+        assert_eq!(dec_extras.material_miracle_charges, 2);
+        assert_eq!(dec_extras.sturdy_streak, 3);
+
+        let json = serde_json::to_string(&rep).expect("serialize");
+        telemetry::validate_zero_pii_json(&json).expect("zero PII");
     }
 
     #[test]

@@ -134,10 +134,14 @@ pub struct SessionStepRecord {
     pub cp: u16,
     pub buffs: ExpertBuffs,
     pub steady_hand_left: u8,
+    pub steady_hand_charges: u8,
+    pub material_miracle_left: u8,
+    pub material_miracle_charges: u8,
     pub sturdy_streak: u8,
     pub physics_residual_ok: bool,
     pub inferred_action: Option<ExpertAction>,
     pub inferred_action_confidence: Option<ActionConfidence>,
+    pub action_succeeded: Option<bool>,
     /// True for the standalone terminal outcome entry (`s_end`, `inferred_action = None`).
     pub is_terminal: bool,
     /// True when the terminal outcome was inferred from GCD press + immediate window close.
@@ -146,6 +150,10 @@ pub struct SessionStepRecord {
     pub speed_pref: Option<f32>,
     pub top3: Vec<SessionTopAction>,
     pub winrate: Option<f32>,
+    pub root_u: Option<f32>,
+    pub root_est_steps: Option<f32>,
+    pub solve_ms: Option<f32>,
+    pub solve_sims: Option<u32>,
 }
 
 /// Frozen in-memory decision state `s_t` awaiting the player's action `a_t`.
@@ -155,6 +163,10 @@ pub struct PendingDecisionState {
     pub state: ExpertState,
     pub top3: Vec<SessionTopAction>,
     pub winrate: Option<f32>,
+    pub root_u: Option<f32>,
+    pub root_est_steps: Option<f32>,
+    pub solve_ms: Option<f32>,
+    pub solve_sims: Option<u32>,
     pub mode: Option<String>,
     pub speed_pref: Option<f32>,
 }
@@ -169,6 +181,10 @@ impl PendingDecisionState {
             state: args.state,
             top3: args.top3.clone(),
             winrate,
+            root_u: args.root_u,
+            root_est_steps: args.root_est_steps,
+            solve_ms: args.solve_ms,
+            solve_sims: args.solve_sims,
             mode: args.mode.clone(),
             speed_pref: args.speed_pref,
         }
@@ -181,6 +197,18 @@ impl PendingDecisionState {
             self.winrate = args
                 .winrate
                 .or_else(|| args.top3.first().map(|a| a.winrate));
+            if args.root_u.is_some() {
+                self.root_u = args.root_u;
+            }
+            if args.root_est_steps.is_some() {
+                self.root_est_steps = args.root_est_steps;
+            }
+            if args.solve_ms.is_some() {
+                self.solve_ms = args.solve_ms;
+            }
+            if args.solve_sims.is_some() {
+                self.solve_sims = args.solve_sims;
+            }
             self.mode = args.mode.clone();
             self.speed_pref = args.speed_pref;
         } else if self.winrate.is_none() && args.winrate.is_some() {
@@ -283,9 +311,15 @@ pub enum SessionInput {
         inferred_action: Option<ExpertAction>,
         /// Confidence level for `inferred_action` (`None` whenever `inferred_action` is `None`).
         inferred_action_confidence: Option<ActionConfidence>,
+        /// Whether `inferred_action` succeeded (`Some(false)` for failed Rapid/Hasty/Daring).
+        inferred_action_succeeded: Option<bool>,
         physics_residual_ok: bool,
         top3: Vec<SessionTopAction>,
         winrate: Option<f32>,
+        root_u: Option<f32>,
+        root_est_steps: Option<f32>,
+        solve_ms: Option<f32>,
+        solve_sims: Option<u32>,
         mode: Option<String>,
         speed_pref: Option<f32>,
         /// True when the raw sanitized observation shows step==1, prog==0, dur==max_dur.
@@ -384,6 +418,7 @@ struct PendingTerminalCandidate {
     terminal_state: ExpertState,
     inferred_action: Option<ExpertAction>,
     inferred_action_confidence: Option<ActionConfidence>,
+    inferred_action_succeeded: Option<bool>,
     physics_residual_ok: bool,
     /// True when the terminal state was already observed on the first join frame
     /// (so there is no separate prior `s_last -> s_end` decision step to append).
@@ -516,6 +551,10 @@ impl CraftSessionMachine {
                             state: pt.terminal_state,
                             top3: Vec::new(),
                             winrate: terminal_winrate(&pt.terminal_state, &a.spec),
+                            root_u: terminal_winrate(&pt.terminal_state, &a.spec),
+                            root_est_steps: Some(0.0),
+                            solve_ms: None,
+                            solve_sims: None,
                             mode: a.pending.mode.clone(),
                             speed_pref: a.pending.speed_pref,
                         }
@@ -585,9 +624,14 @@ impl CraftSessionMachine {
                 state,
                 inferred_action,
                 inferred_action_confidence,
+                inferred_action_succeeded,
                 physics_residual_ok,
                 top3,
                 winrate,
+                root_u,
+                root_est_steps,
+                solve_ms,
+                solve_sims,
                 mode,
                 speed_pref,
                 is_opening_frame,
@@ -598,9 +642,14 @@ impl CraftSessionMachine {
                     state,
                     inferred_action,
                     inferred_action_confidence: inferred_action.and(inferred_action_confidence),
+                    inferred_action_succeeded: inferred_action.and(inferred_action_succeeded),
                     physics_residual_ok,
                     top3,
                     winrate,
+                    root_u,
+                    root_est_steps,
+                    solve_ms,
+                    solve_sims,
                     mode,
                     speed_pref,
                     is_opening_frame,
@@ -854,6 +903,8 @@ impl CraftSessionMachine {
                 terminal_state: final_st,
                 inferred_action,
                 inferred_action_confidence: inferred_conf,
+                inferred_action_succeeded: inferred_action
+                    .map(|_| matches!(outcome, CraftSessionOutcome::Completed)),
                 physics_residual_ok: act.last_physics_ok,
                 joined_already_terminal: false,
                 terminal_inferred: true,
@@ -967,6 +1018,7 @@ impl CraftSessionMachine {
                 terminal_state: args.state,
                 inferred_action: None,
                 inferred_action_confidence: None,
+                inferred_action_succeeded: None,
                 physics_residual_ok: args.physics_residual_ok,
                 joined_already_terminal: true,
                 terminal_inferred: false,
@@ -1052,6 +1104,7 @@ impl CraftSessionMachine {
                     terminal_state: args.state,
                     inferred_action: args.inferred_action,
                     inferred_action_confidence: args.inferred_action_confidence,
+                    inferred_action_succeeded: args.inferred_action_succeeded,
                     physics_residual_ok: args.physics_residual_ok,
                     joined_already_terminal: false,
                     terminal_inferred: false,
@@ -1079,6 +1132,7 @@ impl CraftSessionMachine {
             dec_dt_ms,
             args.inferred_action,
             args.inferred_action_confidence,
+            args.inferred_action_succeeded,
             args.physics_residual_ok,
         );
         let steps = vec![first_step];
@@ -1181,6 +1235,7 @@ impl CraftSessionMachine {
                 if pt.inferred_action.is_none() && args.inferred_action.is_some() {
                     pt.inferred_action = args.inferred_action;
                     pt.inferred_action_confidence = args.inferred_action_confidence;
+                    pt.inferred_action_succeeded = args.inferred_action_succeeded;
                 }
                 let dec_dt_ms = finished_act
                     .pending
@@ -1239,6 +1294,7 @@ impl CraftSessionMachine {
                 terminal_state: args.state,
                 inferred_action: args.inferred_action,
                 inferred_action_confidence: args.inferred_action_confidence,
+                inferred_action_succeeded: args.inferred_action_succeeded,
                 physics_residual_ok: args.physics_residual_ok,
                 joined_already_terminal: false,
                 terminal_inferred: false,
@@ -1289,6 +1345,7 @@ impl CraftSessionMachine {
             dec_dt_ms,
             args.inferred_action,
             args.inferred_action_confidence,
+            args.inferred_action_succeeded,
             args.physics_residual_ok,
         );
         act.steps.push(committed);
@@ -1310,9 +1367,14 @@ struct OpenFrameArgs {
     state: ExpertState,
     inferred_action: Option<ExpertAction>,
     inferred_action_confidence: Option<ActionConfidence>,
+    inferred_action_succeeded: Option<bool>,
     physics_residual_ok: bool,
     top3: Vec<SessionTopAction>,
     winrate: Option<f32>,
+    root_u: Option<f32>,
+    root_est_steps: Option<f32>,
+    solve_ms: Option<f32>,
+    solve_sims: Option<u32>,
     mode: Option<String>,
     speed_pref: Option<f32>,
     is_opening_frame: bool,
@@ -1413,6 +1475,7 @@ fn infer_closed_finisher_action(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_decision_step_record(
     seq: u16,
     pending: &PendingDecisionState,
@@ -1420,6 +1483,7 @@ fn build_decision_step_record(
     dt_ms: u32,
     inferred_action: Option<ExpertAction>,
     inferred_action_confidence: Option<ActionConfidence>,
+    action_succeeded: Option<bool>,
     physics_residual_ok: bool,
 ) -> SessionStepRecord {
     let st = &pending.state;
@@ -1438,16 +1502,24 @@ fn build_decision_step_record(
         cp: st.cp,
         buffs: st.buffs,
         steady_hand_left: st.steady_hand_left,
+        steady_hand_charges: st.steady_hand_charges,
+        material_miracle_left: st.material_miracle_left,
+        material_miracle_charges: st.material_miracle_charges,
         sturdy_streak: st.sturdy_streak,
         physics_residual_ok,
         inferred_action,
         inferred_action_confidence: inferred_action.and(inferred_action_confidence),
+        action_succeeded: inferred_action.and(action_succeeded),
         is_terminal: false,
         terminal_inferred: false,
         mode: pending.mode.clone(),
         speed_pref: pending.speed_pref,
         top3: pending.top3.clone(),
         winrate: eff_win,
+        root_u: pending.root_u,
+        root_est_steps: pending.root_est_steps,
+        solve_ms: pending.solve_ms,
+        solve_sims: pending.solve_sims,
     }
 }
 
@@ -1459,6 +1531,7 @@ fn build_terminal_event_record(
     physics_residual_ok: bool,
     terminal_inferred: bool,
 ) -> SessionStepRecord {
+    let term_u = terminal_winrate(terminal_state, spec);
     SessionStepRecord {
         seq,
         step: terminal_state.step,
@@ -1470,16 +1543,24 @@ fn build_terminal_event_record(
         cp: terminal_state.cp,
         buffs: terminal_state.buffs,
         steady_hand_left: terminal_state.steady_hand_left,
+        steady_hand_charges: terminal_state.steady_hand_charges,
+        material_miracle_left: terminal_state.material_miracle_left,
+        material_miracle_charges: terminal_state.material_miracle_charges,
         sturdy_streak: terminal_state.sturdy_streak,
         physics_residual_ok,
         inferred_action: None,
         inferred_action_confidence: None,
+        action_succeeded: None,
         is_terminal: true,
         terminal_inferred,
         mode: None,
         speed_pref: None,
         top3: Vec::new(),
-        winrate: terminal_winrate(terminal_state, spec),
+        winrate: term_u,
+        root_u: term_u,
+        root_est_steps: Some(0.0),
+        solve_ms: None,
+        solve_sims: None,
     }
 }
 
@@ -1500,6 +1581,7 @@ fn append_terminal_pair(
             dec_dt_ms,
             pt.inferred_action,
             pt.inferred_action_confidence,
+            pt.inferred_action_succeeded,
             pt.physics_residual_ok,
         ));
     }

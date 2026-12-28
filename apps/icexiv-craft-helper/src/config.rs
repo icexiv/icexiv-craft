@@ -402,6 +402,8 @@ pub struct AppConfig {
     pub history_max_days: Option<u32>,
     pub history_max_mb: Option<u32>,
     pub telemetry_opt_in: bool,
+    #[serde(default)]
+    pub install_id: Option<String>,
     pub telemetry_endpoint_override: Option<String>,
 }
 
@@ -459,6 +461,7 @@ impl Default for AppConfig {
             history_max_days: None,
             history_max_mb: Some(DEFAULT_HISTORY_MAX_MB),
             telemetry_opt_in: false,
+            install_id: None,
             telemetry_endpoint_override: None,
         }
     }

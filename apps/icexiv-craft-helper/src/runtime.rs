@@ -1331,6 +1331,7 @@ impl LiveCopilotPipeline {
         // 4. Feed ExpertStateTracker ONLY on confirmed initial lock or settled transition.
         let mut state_changed = duty_changed;
         let mut transition_action: Option<(ExpertAction, ActionConfidence)> = None;
+        let mut transition_succeeded: Option<bool> = None;
         if should_ingest_tracker {
             if self
                 .tracker
@@ -1340,6 +1341,7 @@ impl LiveCopilotPipeline {
             }
             if is_transition {
                 transition_action = self.tracker.last_transition_action();
+                transition_succeeded = self.tracker.last_transition_succeeded();
             }
             if obs
                 .observed_buffs
@@ -1506,6 +1508,30 @@ impl LiveCopilotPipeline {
                 let top1_win = terminal_winrate(&st, &sp)
                     .or_else(|| top3.first().map(|r| r.winrate))
                     .or_else(|| self.cached_solve.as_ref().map(|o| o.win_prob));
+                let root_u = terminal_winrate(&st, &sp)
+                    .or_else(|| self.cached_solve.as_ref().map(|o| o.win_prob));
+                let root_est_steps = if st.is_terminal(&sp) {
+                    Some(0.0)
+                } else {
+                    self.cached_solve.as_ref().and_then(|o| {
+                        o.expected_remaining_steps.or_else(|| {
+                            o.recommendations
+                                .first()
+                                .and_then(|r| r.expected_remaining_steps)
+                        })
+                    })
+                };
+                let solve_ms = self.cached_solve.as_ref().map(|o| {
+                    if o.elapsed_us > 0 {
+                        (o.elapsed_us as f32) / 1000.0
+                    } else {
+                        o.elapsed_ms as f32
+                    }
+                });
+                let solve_sims = self
+                    .cached_solve
+                    .as_ref()
+                    .map(|o| o.simulations.min(u64::from(u32::MAX)) as u32);
                 let mode_str = match cfg.speed_preference {
                     SpeedPreferenceMode::Auto => "auto".to_string(),
                     SpeedPreferenceMode::Manual(_) => "manual".to_string(),
@@ -1519,9 +1545,14 @@ impl LiveCopilotPipeline {
                         state: st,
                         inferred_action,
                         inferred_action_confidence,
+                        inferred_action_succeeded: transition_succeeded,
                         physics_residual_ok: self.tracker.efficiency_alert().is_none(),
                         top3,
                         winrate: top1_win,
+                        root_u,
+                        root_est_steps,
+                        solve_ms,
+                        solve_sims,
                         mode: Some(mode_str),
                         speed_pref,
                         is_opening_frame: is_opening,

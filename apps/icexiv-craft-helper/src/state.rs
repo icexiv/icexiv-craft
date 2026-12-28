@@ -41,10 +41,12 @@ use telemetry::CraftLogSession;
 use telemetry::{
     ActionConfidence, HistoryCrafterHeader, HistoryDb, HistoryOutcome, HistoryProgressUpdate,
     HistorySessionRecord, HistorySessionSummary, HistoryStep, HistoryStorageStats,
-    HistoryTopAction, NewHistorySession, RetentionPolicy, TelemetryClientStatus, TelemetryConfig,
-    TelemetryCrafterInfo, TelemetryManager, TelemetryModelInfo, TelemetrySolverInfo,
-    TelemetrySolverMode, TelemetrySolverStrategy, current_platform_slug, encode_buffs_mask,
-    generate_session_id, sample_report_preview_json, unix_now_secs,
+    HistoryTopAction, NewHistorySession, RetentionPolicy, TelemetryBuffsExtras,
+    TelemetryClientStatus, TelemetryConfig, TelemetryCpuIsa, TelemetryCrafterInfo,
+    TelemetryGoalMode, TelemetryManager, TelemetryModelInfo, TelemetrySolverInfo,
+    TelemetrySolverMode, TelemetrySolverStrategy, current_platform_slug, encode_buffs_mask_full,
+    generate_session_id, generate_uuid_v4, is_valid_uuid_v4, sample_report_preview_json,
+    unix_now_secs,
 };
 use updater::{
     BuildIdentity, ChannelRelease, Distribution, MirrorSource as UpdaterMirror, PlatformAsset,
@@ -829,6 +831,7 @@ pub enum Message {
     CancelClearHistoryDb,
     ClearHistoryDb,
     SetTelemetryOptIn(bool),
+    ResetTelemetryInstallId,
     ToggleTelemetryPreview,
     DismissBanner,
     DismissUpdateCard,
@@ -870,6 +873,7 @@ pub struct AppState {
     pub dat_snapshot: Option<FfxivProfileSnapshot>,
     pub dat_snapshot_rev: u64,
     pub dat_mapped_skill_count: usize,
+    pub dat_available_actions_mask: u64,
     pub dat_status_summary: String,
     pub dat_load_error: Option<String>,
     pub dat_diagnostics: Vec<DatDiagnosticRow>,
@@ -939,6 +943,7 @@ pub struct AppState {
     pub cached_telemetry_status: TelemetryClientStatus,
     pub telemetry_status_refreshed_at: Instant,
     pub telemetry_preview_expanded: bool,
+    pub telemetry_endpoint_error: Option<String>,
     wake_ctx_attached: bool,
     pub notice_banner: Option<NoticeBanner>,
     pub changelog_modal: Option<ChangelogModalTab>,
@@ -996,6 +1001,11 @@ impl AppState {
             p.cp = p.cp.max(764);
             p.manipulation = true;
         }
+        let mut generated_install_id = false;
+        if config.telemetry_opt_in && !config.install_id.as_deref().is_some_and(is_valid_uuid_v4) {
+            config.install_id = Some(generate_uuid_v4());
+            generated_install_id = true;
+        }
         let identity = current_build_identity();
 
         let overlay_backend: Box<dyn OverlayBackend> = if isolated_mode {
@@ -1036,22 +1046,34 @@ impl AppState {
 
         let telemetry_cfg = TelemetryConfig {
             opt_in: config.telemetry_opt_in,
+            install_id: config.install_id.clone(),
+            app_version: Some(identity.version.clone()),
             endpoint_override: config.telemetry_endpoint_override.clone(),
             disable_network: sim_mode || isolated_history,
             ..TelemetryConfig::default()
         };
-        let telemetry = TelemetryManager::new(Arc::clone(&history_db), telemetry_cfg)
-            .unwrap_or_else(|_| {
+        let mut telemetry_endpoint_error: Option<String> = None;
+        let telemetry = match TelemetryManager::new(Arc::clone(&history_db), telemetry_cfg) {
+            Ok(mgr) => mgr,
+            Err(err) => {
+                telemetry_endpoint_error = Some(err.to_string());
+                config.telemetry_opt_in = false;
                 TelemetryManager::new(
                     Arc::clone(&history_db),
                     TelemetryConfig {
                         opt_in: false,
+                        install_id: config.install_id.clone(),
+                        app_version: Some(identity.version.clone()),
                         disable_network: sim_mode || isolated_history,
                         ..TelemetryConfig::default()
                     },
                 )
                 .expect("fallback default telemetry manager")
-            });
+            }
+        };
+        if generated_install_id && !sim_mode && !isolated_history {
+            let _ = config.save_to(&config_path);
+        }
 
         let cached_telemetry_status = TelemetryClientStatus {
             opt_in: telemetry.is_opt_in(),
@@ -1111,6 +1133,7 @@ impl AppState {
             dat_snapshot: None,
             dat_snapshot_rev: 0,
             dat_mapped_skill_count: 0,
+            dat_available_actions_mask: 0,
             dat_status_summary: "尚未检测到 FF14 角色配置目录".to_string(),
             dat_load_error: None,
             dat_diagnostics: Vec::new(),
@@ -1159,6 +1182,7 @@ impl AppState {
             cached_telemetry_status,
             telemetry_status_refreshed_at,
             telemetry_preview_expanded: false,
+            telemetry_endpoint_error,
             wake_ctx_attached: false,
             notice_banner: updated_from
                 .map(|v| NoticeBanner::info(format!("已从 v{v} 更新至当前版本"))),
@@ -1217,6 +1241,9 @@ impl AppState {
         if !state.isolated_mode && !state.sim_mode {
             state.spawn_refresh_model_manifest(true);
             state.spawn_update_check(true, Some(Duration::from_secs(4)));
+            state
+                .telemetry
+                .trigger_delayed_background_flush(Duration::from_secs(5));
         }
         state
     }
@@ -2581,6 +2608,7 @@ impl AppState {
         self.dat_snapshot = None;
         self.active_character_id = None;
         self.dat_mapped_skill_count = 0;
+        self.dat_available_actions_mask = 0;
         self.dat_diagnostics.clear();
         self.dat_status_summary = summary;
         self.dat_load_error = error;
@@ -2847,6 +2875,7 @@ impl AppState {
         let Some(ref snap) = self.dat_snapshot else {
             self.dat_diagnostics.clear();
             self.dat_mapped_skill_count = 0;
+            self.dat_available_actions_mask = 0;
             return;
         };
         let frame_size = self.live.frame_size.unwrap_or((
@@ -2861,11 +2890,16 @@ impl AppState {
             self.config.roi_calibration,
             self.live.buffer_to_game_scale,
         );
-        let mapped_count = ExpertAction::ALL
-            .iter()
-            .filter(|a| table.get(**a).is_available())
-            .count();
+        let mut mapped_count = 0usize;
+        let mut actions_mask = 0u64;
+        for &act in ExpertAction::ALL {
+            if table.get(act).is_available() {
+                mapped_count += 1;
+                actions_mask |= 1u64 << act.bit_index();
+            }
+        }
         self.dat_mapped_skill_count = mapped_count;
+        self.dat_available_actions_mask = actions_mask;
 
         let char_short = self
             .active_character_id
@@ -4382,10 +4416,33 @@ impl AppState {
                 }
             }
             Message::SetTelemetryOptIn(enabled) => {
+                if enabled {
+                    if self.telemetry_endpoint_error.is_some() {
+                        self.config.telemetry_endpoint_override = None;
+                        self.telemetry_endpoint_error = None;
+                    }
+                    if !self
+                        .config
+                        .install_id
+                        .as_deref()
+                        .is_some_and(is_valid_uuid_v4)
+                    {
+                        let fresh = generate_uuid_v4();
+                        self.config.install_id = Some(fresh.clone());
+                        self.telemetry.set_install_id(Some(fresh));
+                    }
+                }
                 self.config.telemetry_opt_in = enabled;
                 self.telemetry.set_opt_in(enabled);
                 self.refresh_history_cache();
                 self.persist_config();
+            }
+            Message::ResetTelemetryInstallId => {
+                let fresh = generate_uuid_v4();
+                self.config.install_id = Some(fresh.clone());
+                self.telemetry.set_install_id(Some(fresh));
+                self.persist_config();
+                self.set_notice("已重置匿名统计 ID");
             }
             Message::ToggleTelemetryPreview => {
                 self.telemetry_preview_expanded = !self.telemetry_preview_expanded;
@@ -4535,8 +4592,17 @@ impl AppState {
         if let Some(fin) = out.terminal_to_record
             && self.config.history_enabled
         {
-            let new_sess =
-                self.build_new_history_session(generate_session_id(), fin.started_at, &fin.spec);
+            let init_q = fin
+                .steps
+                .first()
+                .filter(|s| s.step == 1)
+                .map_or(0, |s| s.quality);
+            let new_sess = self.build_new_history_session(
+                generate_session_id(),
+                fin.started_at,
+                &fin.spec,
+                init_q,
+            );
             let _ = self.history_db.insert_completed_session(
                 &new_sess,
                 fin.outcome,
@@ -4608,12 +4674,14 @@ impl AppState {
         id: String,
         started_at: i64,
         spec: &ExpertRecipeSpec,
+        initial_quality: u32,
     ) -> NewHistorySession {
         let model = self.telemetry_model_info();
         let crafter = self.telemetry_crafter_info();
         let solver = self.telemetry_solver_info();
         NewHistorySession {
             id,
+            report_uuid: Some(generate_uuid_v4()),
             started_at,
             recipe_id: spec.recipe_id,
             recipe_name: if spec.name_cn.trim().is_empty() {
@@ -4628,16 +4696,21 @@ impl AppState {
             is_collectable: spec.is_collectable,
             splendorous_175: spec.splendorous_good_bonus,
             cosmic_steady_hand_charges: spec.stellar_steady_hand_charges,
+            material_miracle_charges: spec.material_miracle_charges,
+            initial_quality,
             max_progress: spec.max_progress,
             max_quality: spec.max_quality,
             target_quality: spec.target_quality,
             max_durability: spec.max_durability,
+            goal_mode: derive_telemetry_goal_mode(spec, self.config.collectible_goal_mode),
+            collectible_thresholds: spec.effective_quality_tiers(),
             job_id: crafter.job_id,
             job_level: crafter.level,
             craftsmanship: crafter.craftsmanship,
             control: crafter.control,
             cp: crafter.cp,
             specialist: crafter.specialist,
+            available_actions_mask: crafter.available_actions_mask,
             model_id: model.model_id,
             model_abi: model.abi_version,
             model_sha256: model.sha256_prefix,
@@ -4646,6 +4719,8 @@ impl AppState {
             solver_strategy: solver.strategy,
             speed_pref: solver.speed_pref,
             budget_ms: solver.budget_ms,
+            solver_threads: solver.threads,
+            cpu_isa: solver.cpu_isa,
             app_version: self.identity.version.clone(),
             platform: current_platform_slug(),
         }
@@ -4668,7 +4743,16 @@ impl AppState {
                 quality: s.quality,
                 durability: s.durability,
                 cp: s.cp,
-                buffs_mask: encode_buffs_mask(&s.buffs, s.steady_hand_left),
+                buffs_mask: encode_buffs_mask_full(
+                    &s.buffs,
+                    TelemetryBuffsExtras {
+                        steady_hand_left: s.steady_hand_left,
+                        material_miracle_left: s.material_miracle_left,
+                        material_miracle_charges: s.material_miracle_charges,
+                        steady_hand_charges: s.steady_hand_charges,
+                        sturdy_streak: s.sturdy_streak,
+                    },
+                ),
                 sturdy_streak: s.sturdy_streak,
                 physics_residual_ok: s.physics_residual_ok,
                 inferred_action: s.inferred_action,
@@ -4676,6 +4760,7 @@ impl AppState {
                     SessionActionConfidence::Exact => ActionConfidence::Exact,
                     SessionActionConfidence::Guessed => ActionConfidence::Guessed,
                 }),
+                action_succeeded: s.action_succeeded,
                 is_terminal: s.is_terminal,
                 terminal_inferred: s.terminal_inferred,
                 mode: s.mode.clone(),
@@ -4691,6 +4776,10 @@ impl AppState {
                     })
                     .collect(),
                 winrate: s.winrate,
+                root_u: s.root_u,
+                root_est_steps: s.root_est_steps,
+                solve_ms: s.solve_ms,
+                solve_sims: s.solve_sims,
             })
             .collect()
     }
@@ -4706,6 +4795,7 @@ impl AppState {
             cp,
             specialist: eff.is_specialist(),
             splendorous_175: eff.splendorous_good_bonus,
+            available_actions_mask: self.dat_available_actions_mask,
         }
     }
 
@@ -4731,8 +4821,16 @@ impl AppState {
                     total_steps,
                 } => {
                     let converted = Self::convert_session_steps(steps);
-                    let new_sess =
-                        self.build_new_history_session(session_id.clone(), *started_at, spec);
+                    let initial_quality = steps
+                        .first()
+                        .filter(|s| s.step == 1)
+                        .map_or(0, |s| s.quality);
+                    let new_sess = self.build_new_history_session(
+                        session_id.clone(),
+                        *started_at,
+                        spec,
+                        initial_quality,
+                    );
                     if self.history_db.begin_session(&new_sess).is_ok() {
                         let _ = self.history_db.update_session_progress(
                             session_id,
@@ -5605,6 +5703,9 @@ impl AppState {
 
     /// Explicitly refresh `cached_telemetry_status` from SQLite (`visible_storage_stats`).
     pub fn refresh_telemetry_status_cache(&mut self) {
+        let _ = self
+            .history_db
+            .prune_expired_aborted(unix_now_secs(), telemetry::ABORTED_PRUNE_AGE_SECS);
         self.history_stats = self.history_db.visible_storage_stats().unwrap_or_default();
         self.sync_telemetry_status_from_history_stats();
     }
@@ -5641,6 +5742,7 @@ impl AppState {
             control: p.control,
             cp: p.cp,
             specialist: p.heart_and_soul || p.quick_innovation,
+            available_actions_mask: self.dat_available_actions_mask,
         }
     }
 
@@ -5663,12 +5765,17 @@ impl AppState {
             },
             speed_pref: self.effective_speed_u(),
             budget_ms,
+            threads: 4,
+            cpu_isa: current_telemetry_cpu_isa(),
+            mean_step_ms: 0.0,
+            mean_sims_per_step: 0,
         }
     }
 
     pub fn telemetry_preview_json(&self) -> String {
         sample_report_preview_json(
             &self.identity.version,
+            self.config.install_id.as_deref(),
             self.telemetry_model_info(),
             self.telemetry_crafter_info(),
             self.telemetry_solver_info(),
@@ -6753,6 +6860,7 @@ pub fn chart_points_from_history_session(rec: &HistorySessionRecord) -> Vec<Char
                 }
                 HistoryOutcome::Completed => "制作完成".to_string(),
                 HistoryOutcome::Aborted => "制作中断".to_string(),
+                HistoryOutcome::OcrLost => "识别断开".to_string(),
                 HistoryOutcome::InProgress => "进行中".to_string(),
             }
         } else {
@@ -6844,6 +6952,7 @@ fn populate_audit_history_db(db: &HistoryDb) {
                       target_q: Option<u32>,
                       max_d: u16| NewHistorySession {
         id: id.to_string(),
+        report_uuid: None,
         started_at,
         recipe_id: Some(recipe_id),
         recipe_name: recipe_name.to_string(),
@@ -6853,16 +6962,24 @@ fn populate_audit_history_db(db: &HistoryDb) {
         is_collectable: false,
         splendorous_175: false,
         cosmic_steady_hand_charges: 0,
+        material_miracle_charges: 0,
+        initial_quality: 0,
         max_progress: max_p,
         max_quality: max_q,
         target_quality: target_q,
         max_durability: max_d,
+        goal_mode: TelemetryGoalMode::HardThreshold,
+        collectible_thresholds: {
+            let tq = target_q.unwrap_or(max_q);
+            [tq, tq, tq]
+        },
         job_id: DoHJob::Wvr.class_job_id(),
         job_level: 100,
         craftsmanship: 5634,
         control: 5629,
         cp: 764,
         specialist: true,
+        available_actions_mask: 0x3F_FFFF_FFFF,
         model_id: "craft-rl-v1".to_string(),
         model_abi: 5,
         model_sha256: "c9c7585772ba".to_string(),
@@ -6873,6 +6990,8 @@ fn populate_audit_history_db(db: &HistoryDb) {
         solver_strategy: TelemetrySolverStrategy::Auto,
         speed_pref: 0.48,
         budget_ms: 50,
+        solver_threads: 4,
+        cpu_isa: current_telemetry_cpu_isa(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         platform: current_platform_slug(),
     };
@@ -7079,6 +7198,7 @@ fn populate_audit_history_db(db: &HistoryDb) {
         physics_residual_ok: true,
         inferred_action: Some(ExpertAction::QuickInnovation),
         inferred_action_confidence: Some(ActionConfidence::Exact),
+        action_succeeded: Some(true),
         is_terminal: false,
         terminal_inferred: false,
         mode: Some("auto".to_string()),
@@ -7090,6 +7210,10 @@ fn populate_audit_history_db(db: &HistoryDb) {
             completion_prob: 0.99,
         }],
         winrate: Some(0.90),
+        root_u: Some(0.90),
+        root_est_steps: Some(18.0),
+        solve_ms: Some(36.0),
+        solve_sims: Some(4200),
     });
     for (i, &(st, p, q, d, cp, cond, act, win)) in full_curve.iter().enumerate() {
         let seq = (steps_full.len() + 1) as u16;
@@ -7121,6 +7245,7 @@ fn populate_audit_history_db(db: &HistoryDb) {
             physics_residual_ok: i != 10,
             inferred_action,
             inferred_action_confidence,
+            action_succeeded: inferred_action.map(|_| i != 6),
             is_terminal: false,
             terminal_inferred: false,
             mode: Some("auto".to_string()),
@@ -7132,6 +7257,10 @@ fn populate_audit_history_db(db: &HistoryDb) {
                 completion_prob: 0.99,
             }],
             winrate: Some(win),
+            root_u: Some(win),
+            root_est_steps: Some((18usize.saturating_sub(i)) as f32),
+            solve_ms: Some(38.0),
+            solve_sims: Some(4500),
         });
     }
     // Final standalone terminal outcome entry (`is_terminal = true`, `inferred_action = None`)
@@ -7150,12 +7279,17 @@ fn populate_audit_history_db(db: &HistoryDb) {
         physics_residual_ok: true,
         inferred_action: None,
         inferred_action_confidence: None,
+        action_succeeded: None,
         is_terminal: true,
         terminal_inferred: false,
         mode: None,
         speed_pref: None,
         top3: Vec::new(),
         winrate: Some(1.0),
+        root_u: Some(1.0),
+        root_est_steps: Some(0.0),
+        solve_ms: None,
+        solve_sims: None,
     });
     let _ = db.insert_completed_session(
         &mk_session(
@@ -7277,6 +7411,7 @@ fn populate_audit_history_db(db: &HistoryDb) {
             physics_residual_ok: true,
             inferred_action: Some(act),
             inferred_action_confidence: Some(ActionConfidence::Exact),
+            action_succeeded: Some(true),
             is_terminal: false,
             terminal_inferred: false,
             mode: Some("auto".to_string()),
@@ -7288,6 +7423,10 @@ fn populate_audit_history_db(db: &HistoryDb) {
                 completion_prob: 0.99,
             }],
             winrate: Some(win),
+            root_u: Some(win),
+            root_est_steps: Some((8usize.saturating_sub(i)) as f32),
+            solve_ms: Some(34.0),
+            solve_sims: Some(4100),
         })
         .collect();
     steps_partial.push(HistoryStep {
@@ -7304,12 +7443,17 @@ fn populate_audit_history_db(db: &HistoryDb) {
         physics_residual_ok: true,
         inferred_action: None,
         inferred_action_confidence: None,
+        action_succeeded: None,
         is_terminal: true,
         terminal_inferred: false,
         mode: None,
         speed_pref: None,
         top3: Vec::new(),
         winrate: Some(0.0),
+        root_u: Some(0.0),
+        root_est_steps: Some(0.0),
+        solve_ms: None,
+        solve_sims: None,
     });
     let _ = db.insert_completed_session(
         &mk_session(
@@ -7356,12 +7500,17 @@ fn populate_audit_history_db(db: &HistoryDb) {
         physics_residual_ok: true,
         inferred_action: None,
         inferred_action_confidence: None,
+        action_succeeded: None,
         is_terminal: true,
         terminal_inferred: true,
         mode: None,
         speed_pref: None,
         top3: Vec::new(),
         winrate: Some(0.0),
+        root_u: Some(0.0),
+        root_est_steps: Some(0.0),
+        solve_ms: None,
+        solve_sims: None,
     });
     let _ = db.insert_completed_session(
         &mk_session(
@@ -7397,5 +7546,43 @@ fn is_retention_mb_stricter(current: Option<u32>, next: Option<u32>) -> bool {
         (_, None) => false,
         (None, Some(_)) => true,
         (Some(cur), Some(nxt)) => nxt < cur,
+    }
+}
+
+pub(crate) fn current_telemetry_cpu_isa() -> TelemetryCpuIsa {
+    match craft_rl::simd_ops::detected_simd_isa() {
+        craft_rl::simd_ops::SimdIsa::Avx512 => TelemetryCpuIsa::Avx512,
+        craft_rl::simd_ops::SimdIsa::Avx2 => TelemetryCpuIsa::Avx2,
+        craft_rl::simd_ops::SimdIsa::Sse2 => TelemetryCpuIsa::Sse2,
+        craft_rl::simd_ops::SimdIsa::Neon => TelemetryCpuIsa::Neon,
+        craft_rl::simd_ops::SimdIsa::Scalar => TelemetryCpuIsa::Scalar,
+    }
+}
+
+pub(crate) fn derive_telemetry_goal_mode(
+    spec: &ExpertRecipeSpec,
+    collectible_goal_mode: CollectibleGoalMode,
+) -> TelemetryGoalMode {
+    let tiers = spec.effective_quality_tiers();
+    let weights = spec.effective_utility_weights();
+    if weights.w_hq > 1e-5 {
+        return TelemetryGoalMode::StandardHq;
+    }
+    let max_weighted_q = (0..3)
+        .filter(|&k| weights.w_tiers[k] > 1e-5)
+        .map(|k| tiers[k])
+        .max()
+        .unwrap_or(0);
+    if max_weighted_q == 0 {
+        return TelemetryGoalMode::PureCompletion;
+    }
+    let positive_tiers = weights.w_tiers.iter().filter(|&&w| w > 1e-5).count();
+    if spec.is_collectable || positive_tiers >= 2 || tiers[0] < tiers[2] {
+        match collectible_goal_mode {
+            CollectibleGoalMode::TopTier => TelemetryGoalMode::TopTier,
+            CollectibleGoalMode::MultiTier => TelemetryGoalMode::MultiTier,
+        }
+    } else {
+        TelemetryGoalMode::HardThreshold
     }
 }

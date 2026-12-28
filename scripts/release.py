@@ -424,6 +424,18 @@ def _resolve_default_since_ref(repo_root: Path) -> str | None:
     return None
 
 
+def _git_ref_exists(repo_root: Path, ref: str) -> bool:
+    """Return True if `ref` resolves to a valid commit in `repo_root`."""
+    proc = subprocess.run(
+        ["git", "rev-parse", "-q", "--verify", f"{ref}^{{commit}}"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
 def collect_git_commits(
     repo_root: Path,
     *,
@@ -433,6 +445,8 @@ def collect_git_commits(
 ) -> list[dict]:
     """Collect non-merge commits with changed file paths from git log."""
     since_ref = since if since is not None else _resolve_default_since_ref(repo_root)
+    if since_ref and not _git_ref_exists(repo_root, since_ref):
+        since_ref = None
     rev_spec = f"{since_ref}..{until}" if since_ref else until
     cmd = [
         "git",
@@ -852,6 +866,7 @@ def main(argv: list[str] | None = None) -> int:
         "changelog-draft",
         help="Generate categorized Markdown changelog draft from client-facing git commits",
     )
+    draft.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="Git repository root")
     draft.add_argument("--since", default=None, help="Starting git tag or ref (exclusive)")
     draft.add_argument("--until", default="HEAD", help="Ending git ref (inclusive)")
     draft.add_argument("--max-count", type=int, default=50)
@@ -946,7 +961,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "changelog-draft":
         commits = collect_git_commits(
-            REPO_ROOT,
+            args.repo_root,
             since=args.since,
             until=args.until,
             max_count=args.max_count,

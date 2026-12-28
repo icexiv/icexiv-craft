@@ -3,6 +3,7 @@ import os
 import plistlib
 import re
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -695,16 +696,103 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertIn("[#18](https://github.com/icexiv/icexiv-craft/issues/18)", draft)
         self.assertIn("[#21](https://github.com/icexiv/icexiv-craft/issues/21)", draft)
 
-        # CLI smoke test against current repo history.
+        # Self-contained temp git repo CLI smoke test (safe on shallow CI clones).
         with tempfile.TemporaryDirectory() as tmp_str:
-            out = Path(tmp_str) / "draft.md"
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            repo.mkdir()
+
+            def git(*args: str) -> str:
+                proc = subprocess.run(
+                    ["git", *args],
+                    cwd=repo,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return proc.stdout.strip()
+
+            git("init")
+            git("config", "user.name", "Release Test")
+            git("config", "user.email", "release-test@example.com")
+            git("config", "commit.gpgsign", "false")
+
+            (repo / "README.md").write_text("base\n", encoding="utf-8")
+            git("add", "README.md")
+            git("commit", "-m", "chore: initial base commit")
+            base_sha = git("rev-parse", "HEAD")
+
+            # Training-only commit should be excluded from client changelog draft.
+            train_file = repo / "crates/craft-rl/src/train.rs"
+            train_file.parent.mkdir(parents=True, exist_ok=True)
+            train_file.write_text("// training change\n", encoding="utf-8")
+            git("add", "crates/craft-rl/src/train.rs")
+            git("commit", "-m", "feat(training): add synthetic regularizer")
+
+            # Client-facing feat commit should be categorized under 新增 with commit & issue links.
+            ui_file = repo / "apps/icexiv-craft-helper/src/ui/live.rs"
+            ui_file.parent.mkdir(parents=True, exist_ok=True)
+            ui_file.write_text("// ui change\n", encoding="utf-8")
+            git("add", "apps/icexiv-craft-helper/src/ui/live.rs")
+            git("commit", "-m", "feat(helper): upgrade strategy slider (#42)")
+            ui_sha = git("rev-parse", "HEAD")
+
+            # Client-facing fix commit should be categorized under 修复.
+            sess_file = repo / "crates/craft-session/src/recipe_lookup.rs"
+            sess_file.parent.mkdir(parents=True, exist_ok=True)
+            sess_file.write_text("// session fix\n", encoding="utf-8")
+            git("add", "crates/craft-session/src/recipe_lookup.rs")
+            git("commit", "-m", "fix(session): handle collectable goal")
+            sess_sha = git("rev-parse", "HEAD")
+
+            out = tmp / "draft.md"
             rc = release.main(
-                ["changelog-draft", "--since", "f605daf", "--output", str(out)]
+                [
+                    "changelog-draft",
+                    "--repo-root",
+                    str(repo),
+                    "--since",
+                    base_sha,
+                    "--output",
+                    str(out),
+                ]
             )
             self.assertEqual(rc, 0)
             rendered = out.read_text(encoding="utf-8")
             self.assertTrue(rendered.startswith("## [Unreleased]"))
-            self.assertIn("https://github.com/icexiv/icexiv-craft/commit/", rendered)
+            self.assertNotIn("synthetic regularizer", rendered)
+            self.assertIn("### 新增", rendered)
+            self.assertIn("### 修复", rendered)
+            self.assertIn(
+                f"[{ui_sha[:7]}](https://github.com/icexiv/icexiv-craft/commit/{ui_sha})",
+                rendered,
+            )
+            self.assertIn(
+                f"[{sess_sha[:7]}](https://github.com/icexiv/icexiv-craft/commit/{sess_sha})",
+                rendered,
+            )
+            self.assertIn(
+                "[#42](https://github.com/icexiv/icexiv-craft/issues/42)",
+                rendered,
+            )
+
+            # Absent --since ref (e.g. shallow clone) must gracefully fall back to HEAD instead of failing.
+            out_fallback = tmp / "draft-fallback.md"
+            rc_fallback = release.main(
+                [
+                    "changelog-draft",
+                    "--repo-root",
+                    str(repo),
+                    "--since",
+                    "deadbeefdeadbeef",
+                    "--output",
+                    str(out_fallback),
+                ]
+            )
+            self.assertEqual(rc_fallback, 0)
+            fallback_rendered = out_fallback.read_text(encoding="utf-8")
+            self.assertIn(ui_sha[:7], fallback_rendered)
+            self.assertNotIn("synthetic regularizer", fallback_rendered)
 
 
 if __name__ == "__main__":

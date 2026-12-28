@@ -59,7 +59,7 @@ pub fn collect_rect_shapes(out: &egui::FullOutput) -> Vec<CollectedRect> {
 
 #[cfg(test)]
 pub fn collect_text_shapes(out: &egui::FullOutput) -> Vec<CollectedText> {
-    fn walk(shape: &egui::Shape, texts: &mut Vec<CollectedText>) {
+    fn walk(shape: &egui::Shape, clip_rect: egui::Rect, texts: &mut Vec<CollectedText>) {
         match shape {
             egui::Shape::Text(ts) => {
                 let local = if ts.galley.mesh_bounds.is_positive() {
@@ -68,14 +68,22 @@ pub fn collect_text_shapes(out: &egui::FullOutput) -> Vec<CollectedText> {
                     ts.galley.rect
                 };
                 let r = local.translate(ts.pos.to_vec2());
+                let visible = r.intersect(clip_rect);
                 let t = ts.galley.text().trim().to_string();
-                if !t.is_empty() && r.width() > 0.0 && r.height() > 0.0 {
-                    texts.push(CollectedText { text: t, rect: r });
+                if !t.is_empty()
+                    && visible.is_positive()
+                    && visible.width() > 0.5
+                    && visible.height() > 0.5
+                {
+                    texts.push(CollectedText {
+                        text: t,
+                        rect: visible,
+                    });
                 }
             }
             egui::Shape::Vec(list) => {
                 for s in list {
-                    walk(s, texts);
+                    walk(s, clip_rect, texts);
                 }
             }
             _ => {}
@@ -84,7 +92,7 @@ pub fn collect_text_shapes(out: &egui::FullOutput) -> Vec<CollectedText> {
 
     let mut texts = Vec::new();
     for clipped in &out.shapes {
-        walk(&clipped.shape, &mut texts);
+        walk(&clipped.shape, clipped.clip_rect, &mut texts);
     }
     texts
 }
@@ -2098,4 +2106,68 @@ pub fn render_fix828_strategy_qa_pngs(out_dir: &Path) -> Result<Vec<PathBuf>, St
     written.push(p_states_dark);
 
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_text_shapes_intersects_clip_rect_and_skips_clipped_out_text() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let out = ctx.run(make_raw_input(400, 200, 0.016), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let clip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 100.0));
+                let clipped_painter = ui.painter().with_clip_rect(clip);
+                let font = egui::FontId::proportional(12.0);
+                // Fully inside clip_rect
+                clipped_painter.text(
+                    egui::pos2(10.0, 20.0),
+                    egui::Align2::LEFT_TOP,
+                    "visible-inside",
+                    font.clone(),
+                    egui::Color32::BLACK,
+                );
+                // Partially crossing bottom clip boundary y=100
+                clipped_painter.text(
+                    egui::pos2(10.0, 95.0),
+                    egui::Align2::LEFT_TOP,
+                    "partial-edge",
+                    font.clone(),
+                    egui::Color32::BLACK,
+                );
+                // Completely outside clip_rect (e.g. scrolled behind bottom status bar)
+                clipped_painter.text(
+                    egui::pos2(10.0, 120.0),
+                    egui::Align2::LEFT_TOP,
+                    "clipped-outside",
+                    font,
+                    egui::Color32::BLACK,
+                );
+            });
+        });
+
+        let texts = collect_text_shapes(&out);
+        let inside = texts
+            .iter()
+            .find(|t| t.text == "visible-inside")
+            .expect("visible-inside should be collected");
+        assert!(inside.rect.max.y <= 100.0);
+
+        let partial = texts
+            .iter()
+            .find(|t| t.text == "partial-edge")
+            .expect("partial-edge should be collected with clipped rect");
+        assert!(
+            partial.rect.max.y <= 100.0 + 1e-3,
+            "partial text rect must be clipped to clip_rect bottom: {:?}",
+            partial.rect
+        );
+
+        assert!(
+            texts.iter().all(|t| t.text != "clipped-outside"),
+            "text completely outside clip_rect must be omitted"
+        );
+    }
 }

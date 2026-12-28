@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app_meta;
+mod atomic_io;
 mod changelog;
 mod chart;
 mod config;
@@ -15,18 +16,24 @@ mod state;
 mod theme;
 mod ui;
 
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use eframe::egui;
 use ffprofile::default_data_locator;
 use platform::default_overlay_backend_with_config;
 use rl_models::{APP_MAX_ABI, ModelManager};
 use telemetry::{HistoryDb, resolve_history_db_path};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use updater::{BuildIdentity, UpdateChannel, UpdateCheckOutcome, Updater, cleanup_old_binary};
 
 use crate::app_meta::{
     CN_LATEST_URL, app_platform_host_config, app_updater_config, current_build_identity,
 };
+use crate::atomic_io::{AtomicTempFile, DEFAULT_PERSIST_ATTEMPTS, DEFAULT_PERSIST_BACKOFF};
 
 use crate::config::ThemeMode;
 use crate::sim_sandbox::SimScene;
@@ -292,26 +299,219 @@ fn run_export_jsonl(
     let db_path = resolve_history_db_path(db_override);
     let db = HistoryDb::open(&db_path).map_err(|e| e.to_string())?;
     if let Some(out_path) = out {
-        if let Some(parent) = out_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let tmp_path = out_path.with_extension("jsonl.tmp");
-        let file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
-        let mut writer = std::io::BufWriter::new(file);
-        let count = db
-            .export_jsonl(days, None, &mut writer)
+        let parent = out_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let mut tmp = AtomicTempFile::new_in(parent, "export-jsonl").map_err(|e| e.to_string())?;
+        let count = {
+            let file = tmp.as_file_mut().map_err(|e| e.to_string())?;
+            let mut writer = io::BufWriter::new(file);
+            let count = db
+                .export_jsonl(days, None, &mut writer)
+                .map_err(|e| e.to_string())?;
+            writer.flush().map_err(|e| e.to_string())?;
+            count
+        };
+        tmp.sync_all().map_err(|e| e.to_string())?;
+        tmp.persist_with_retry(out_path, DEFAULT_PERSIST_ATTEMPTS, DEFAULT_PERSIST_BACKOFF)
             .map_err(|e| e.to_string())?;
-        drop(writer);
-        std::fs::rename(&tmp_path, out_path).map_err(|e| e.to_string())?;
         Ok(count)
     } else {
-        let stdout = std::io::stdout();
-        let mut handle = std::io::BufWriter::new(stdout.lock());
+        let stdout = io::stdout();
+        let mut handle = io::BufWriter::new(stdout.lock());
         db.export_jsonl(days, None, &mut handle)
             .map_err(|e| e.to_string())
     }
+}
+
+/// Maximum size of a single application log file before rotation (2 MiB).
+const LOG_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum number of log files retained (active `.log` + `.log.1` + `.log.2` = 3 files total).
+const LOG_MAX_FILES: usize = 3;
+
+fn default_log_file_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from(".local/share"))
+        .join("icexiv-craft-helper")
+        .join("logs")
+        .join("icexiv-craft-helper.log")
+}
+
+/// Pure-std bounded rotating file writer keeping at most `max_files` files (active file plus
+/// `max_files - 1` rotated `.1`, `.2`, ... backups), rotating cleanly when writing would exceed
+/// `max_bytes`.
+struct RotatingFileWriter {
+    base_path: PathBuf,
+    max_bytes: u64,
+    max_files: usize,
+    current_size: u64,
+    file: Option<File>,
+}
+
+impl RotatingFileWriter {
+    fn new(base_path: PathBuf, max_bytes: u64, max_files: usize) -> io::Result<Self> {
+        if let Some(parent) = base_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&base_path)?;
+        let current_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            base_path,
+            max_bytes: max_bytes.max(1),
+            max_files: max_files.max(1),
+            current_size,
+            file: Some(file),
+        })
+    }
+
+    fn rotated_path(base_path: &Path, index: usize) -> PathBuf {
+        let mut name = base_path.as_os_str().to_os_string();
+        name.push(format!(".{index}"));
+        PathBuf::from(name)
+    }
+
+    fn rotate(&mut self) -> io::Result<()> {
+        // Explicitly close the active file handle before renaming (required on Windows).
+        if let Some(mut f) = self.file.take() {
+            let _ = f.flush();
+        }
+        let max_backups = self.max_files.saturating_sub(1);
+        if max_backups > 0 {
+            let oldest = Self::rotated_path(&self.base_path, max_backups);
+            if oldest.exists() {
+                let _ = fs::remove_file(&oldest);
+            }
+            for idx in (1..max_backups).rev() {
+                let src = Self::rotated_path(&self.base_path, idx);
+                let dst = Self::rotated_path(&self.base_path, idx + 1);
+                if src.exists() {
+                    let _ = fs::rename(&src, &dst);
+                }
+            }
+            if self.base_path.exists() {
+                let first_backup = Self::rotated_path(&self.base_path, 1);
+                let _ = fs::rename(&self.base_path, &first_backup);
+            }
+        }
+        let fresh = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.base_path)?;
+        self.file = Some(fresh);
+        self.current_size = 0;
+        Ok(())
+    }
+}
+
+impl Write for RotatingFileWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.current_size > 0
+            && self.current_size.saturating_add(buf.len() as u64) > self.max_bytes
+        {
+            self.rotate()?;
+        }
+        if self.file.is_none() {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.base_path)?;
+            self.current_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            self.file = Some(file);
+        }
+        let written = self
+            .file
+            .as_mut()
+            .expect("rotating log file handle open")
+            .write(buf)?;
+        self.current_size = self.current_size.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(file) = self.file.as_mut() {
+            file.flush()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct RotatingLogMakeWriter {
+    inner: Arc<Mutex<RotatingFileWriter>>,
+}
+
+struct LockedRotatingLogWriter<'a> {
+    guard: MutexGuard<'a, RotatingFileWriter>,
+}
+
+impl Write for LockedRotatingLogWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.guard.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.guard.flush()
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingLogMakeWriter {
+    type Writer = LockedRotatingLogWriter<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        LockedRotatingLogWriter { guard }
+    }
+}
+
+fn init_gui_logging(sim_mode: bool) {
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
+    if !sim_mode && !crate::config::is_cargo_test_process() {
+        let log_path = default_log_file_path();
+        match RotatingFileWriter::new(log_path.clone(), LOG_MAX_FILE_BYTES, LOG_MAX_FILES) {
+            Ok(writer) => {
+                let make_writer = RotatingLogMakeWriter {
+                    inner: Arc::new(Mutex::new(writer)),
+                };
+                let stderr_layer = tracing_subscriber::fmt::layer().with_writer(io::stderr);
+                let file_layer = tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(make_writer);
+                let _ = tracing_subscriber::registry()
+                    .with(env_filter)
+                    .with(stderr_layer)
+                    .with(file_layer)
+                    .try_init();
+                return;
+            }
+            Err(err) => {
+                let _ = tracing_subscriber::fmt()
+                    .with_env_filter(env_filter)
+                    .try_init();
+                tracing::warn!(
+                    path = %log_path.display(),
+                    error = %err,
+                    "failed to initialize rotating file logger; continuing with stderr logging only"
+                );
+                return;
+            }
+        }
+    }
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .try_init();
 }
 
 pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icexiv-craft-helper.png");
@@ -391,10 +591,15 @@ impl eframe::App for DesktopApp {
             apply_theme(ctx, self.last_theme);
         }
         if self.state.should_exit_for_update {
+            self.state.flush_pending_config_save();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
         ui::show(ctx, &mut self.state);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.state.flush_pending_config_save();
     }
 }
 
@@ -535,12 +740,7 @@ fn main() {
             sim_mode,
             sim_scene,
         } => {
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-                )
-                .init();
+            init_gui_logging(sim_mode);
 
             if !sim_mode && let Some(old_path) = cleanup_old {
                 let _ = cleanup_old_binary(&old_path);
@@ -10964,5 +11164,346 @@ mod tests {
                 .save(dir.join("fix834-red-dots-settings-dark.png"))
                 .expect("save fix834-red-dots-settings-dark.png");
         }
+    }
+
+    #[test]
+    fn item836_config_downgrade_unknown_enums_preserves_all_user_settings() {
+        let dir =
+            std::env::temp_dir().join(format!("icexiv_item836_downgrade_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir downgrade test");
+        let cfg_path = dir.join("config.json");
+
+        // Simulate a future v0.2 config.json where ALL 10 embedded enums have unknown future
+        // variants (plus null/unknown collection entries and schema_version = 2), alongside real
+        // user settings that MUST survive rollback intact.
+        let future_json = r#"{
+            "schema_version": 2,
+            "theme_mode": "high_contrast_future",
+            "overlay_enabled": true,
+            "overlay_preset": "ultra_minimal_v2",
+            "overlay_opacity": 0.75,
+            "overlay_anchor": "center_screen_v2",
+            "hud_mode": "floating_island_v2",
+            "hud_dock_side": "left_rail_v2",
+            "capture_backend_preference": "screen_capture_kit_v2",
+            "speed_auto": false,
+            "speed_manual_u": 0.35,
+            "collectible_goal_mode": "adaptive_tier_v2",
+            "active_model_id": "craft-rl-v2-beta",
+            "local_api_enabled": true,
+            "local_api_port": 19191,
+            "ffxiv_config_dir_override": "/custom/ffxiv/cfg",
+            "selected_character_id": "FFXIV_CHR0040000123456789",
+            "selected_job": "FutureArtisan",
+            "synced_jobs": ["Wvr", "FutureArtisan", "Gsm"],
+            "manual_stats_overrides": {
+                "Wvr": { "level": 100, "craftsmanship": 5810, "control": 5790, "cp": 770, "splendorous_good_bonus": true },
+                "FutureArtisan": { "level": 100, "craftsmanship": 9999, "control": 9999, "cp": 999 }
+            },
+            "update_channel": "beta_future",
+            "mirror_preference": "cloudflare_r2_v2",
+            "history_max_mb": 120,
+            "telemetry_opt_in": true,
+            "future_unknown_field": { "nested": [1, 2, 3] }
+        }"#;
+        fs::write(&cfg_path, future_json).expect("write future config.json");
+
+        let (cfg, warning) = AppConfig::load_from_with_report(&cfg_path);
+        assert!(
+            warning.is_none(),
+            "downgrade with unknown enum variants must not trigger corrupt warning: {warning:?}"
+        );
+        assert_eq!(cfg.schema_version, 2);
+
+        // Every unknown enum gracefully fell back to its safe default
+        assert_eq!(cfg.theme_mode, ThemeMode::Light);
+        assert_eq!(cfg.overlay_preset, OverlayPresetMode::Clean);
+        assert_eq!(cfg.overlay_anchor, crate::config::OverlayAnchor::TopLeft);
+        assert_eq!(cfg.hud_mode, crate::config::HudMode::DockSynthesis);
+        assert_eq!(cfg.hud_dock_side, crate::config::HudDockSide::Auto);
+        assert_eq!(
+            cfg.capture_backend_preference,
+            platform::CaptureBackendPreference::Auto
+        );
+        assert_eq!(
+            cfg.collectible_goal_mode,
+            craft_rl::CollectibleGoalMode::MultiTier
+        );
+        assert_eq!(cfg.selected_job, DoHJob::Wvr);
+        assert_eq!(cfg.update_channel, UpdateChannel::Stable);
+        assert_eq!(
+            cfg.mirror_preference,
+            crate::config::MirrorPreference::CnFirst
+        );
+
+        // All non-enum user settings & valid collection entries survived untouched
+        assert!(cfg.overlay_enabled);
+        assert!((cfg.overlay_opacity - 0.75).abs() < 1e-5);
+        assert!(!cfg.speed_auto);
+        assert!((cfg.speed_manual_u - 0.35).abs() < 1e-5);
+        assert_eq!(cfg.active_model_id.as_deref(), Some("craft-rl-v2-beta"));
+        assert!(cfg.local_api_enabled);
+        assert_eq!(cfg.local_api_port, 19191);
+        assert_eq!(
+            cfg.ffxiv_config_dir_override,
+            Some(PathBuf::from("/custom/ffxiv/cfg"))
+        );
+        assert_eq!(
+            cfg.selected_character_id.as_deref(),
+            Some("FFXIV_CHR0040000123456789")
+        );
+        assert!(cfg.synced_jobs.contains(&DoHJob::Wvr));
+        assert!(cfg.synced_jobs.contains(&DoHJob::Gsm));
+        assert_eq!(cfg.synced_jobs.len(), 2);
+        assert_eq!(cfg.manual_stats_overrides.len(), 1);
+        assert_eq!(cfg.manual_stats_overrides[&DoHJob::Wvr].craftsmanship, 5810);
+        assert_eq!(cfg.history_max_mb, Some(120));
+        assert!(cfg.telemetry_opt_in);
+
+        // Fresh default config serializes schema_version = 1
+        let fresh = AppConfig::default();
+        assert_eq!(fresh.schema_version, crate::config::CONFIG_SCHEMA_VERSION);
+        let serialized = serde_json::to_string(&fresh).expect("serialize default");
+        assert!(serialized.contains("\"schema_version\":1"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item836_corrupt_config_creates_backup_and_read_failure_blocks_clobber() {
+        let dir =
+            std::env::temp_dir().join(format!("icexiv_item836_corrupt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir corrupt test");
+        let cfg_path = dir.join("config.json");
+
+        // 1. Corrupt non-empty JSON -> quarantined to config.json.corrupt.<ts> + warning
+        let broken = r#"{"theme_mode": "dark", "speed_manual_u": "#;
+        fs::write(&cfg_path, broken).expect("write corrupt config");
+        let (cfg, warning) = AppConfig::load_from_with_report(&cfg_path);
+        assert_eq!(cfg.schema_version, crate::config::CONFIG_SCHEMA_VERSION);
+        let warn = warning.expect("corrupt config must return ConfigLoadWarning");
+        assert!(!warn.read_failed);
+        assert!(warn.message.contains("损坏"));
+        let backup = warn.backup_path.expect("corrupt backup path");
+        assert!(backup.exists(), "backup file must exist on disk");
+        let backup_name = backup.file_name().unwrap().to_string_lossy();
+        assert!(
+            backup_name.starts_with("config.json.corrupt."),
+            "unexpected corrupt backup filename: {backup_name}"
+        );
+        assert_eq!(fs::read_to_string(&backup).unwrap(), broken);
+
+        // 2. Non-NotFound read error (directory at path triggers EISDIR on all OSes/UIDs) ->
+        //    returns read_failed = true and blocks AppState::persist_config() from clobbering!
+        let unreadable_dir_cfg = dir.join("unreadable.json");
+        fs::create_dir_all(&unreadable_dir_cfg).expect("mkdir unreadable sentinel");
+        let (_cfg2, io_warn) = AppConfig::load_from_with_report(&unreadable_dir_cfg);
+        let io_warn = io_warn.expect("unreadable config must return warning");
+        assert!(io_warn.read_failed);
+        assert!(io_warn.backup_path.is_none());
+
+        let protected_file = dir.join("protected.json");
+        fs::write(&protected_file, "DO_NOT_CLOBBER").expect("write sentinel");
+        let mut st = AppState::new_isolated(None);
+        st.config_path = protected_file.clone();
+        st.config_read_failed = true;
+        st.update(Message::SetThemeMode(ThemeMode::Dark));
+        assert_eq!(
+            fs::read_to_string(&protected_file).unwrap(),
+            "DO_NOT_CLOBBER",
+            "persist_config must not overwrite config file when startup read_failed is true"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item836_debounced_slider_updates_coalesce_until_flush_or_exit() {
+        let dir =
+            std::env::temp_dir().join(format!("icexiv_item836_debounce_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir debounce test");
+        let cfg_path = dir.join("config.json");
+
+        let mut st = AppState::new_isolated(None);
+        st.config_path = cfg_path.clone();
+        st.sim_mode = false;
+        assert!(!cfg_path.exists());
+
+        // Rapid continuous drag updates must coalesce with 0 immediate disk writes
+        for step in 1..=12 {
+            st.update(Message::SetSpeedManualU(step as f32 * 0.05));
+            st.update(Message::SetOverlayOpacity(0.30 + step as f32 * 0.05));
+            st.update(Message::SetHudFreeAnchor([
+                0.20 + step as f32 * 0.03,
+                0.15 + step as f32 * 0.02,
+            ]));
+        }
+        assert!(
+            !cfg_path.exists(),
+            "continuous slider/drag controls must NOT synchronously write config.json"
+        );
+        assert!(st.config_dirty_since.is_some());
+
+        // Before 350ms idle elapses, flush_config_if_due does nothing
+        assert!(!st.flush_config_if_due(std::time::Duration::from_millis(350)));
+        assert!(!cfg_path.exists());
+
+        // Once 350ms idle elapses, flush_config_if_due writes final coalesced state once
+        st.config_dirty_since =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(400));
+        assert!(st.flush_config_if_due(std::time::Duration::from_millis(350)));
+        assert!(st.config_dirty_since.is_none());
+        assert!(cfg_path.exists());
+
+        let reloaded = AppConfig::load_from(&cfg_path);
+        assert!((reloaded.speed_manual_u - 0.60).abs() < 1e-4);
+        assert!((reloaded.overlay_opacity - 0.90).abs() < 1e-4);
+        assert!((reloaded.hud_free_anchor[0] - 0.56).abs() < 1e-4);
+        assert!((reloaded.hud_free_anchor[1] - 0.39).abs() < 1e-4);
+
+        // Immediate flush on exit (`flush_pending_config_save`) persists even before 350ms
+        st.update(Message::SetSpeedManualU(0.85));
+        assert!(st.config_dirty_since.is_some());
+        st.flush_pending_config_save();
+        assert!(st.config_dirty_since.is_none());
+        let reloaded_exit = AppConfig::load_from(&cfg_path);
+        assert!((reloaded_exit.speed_manual_u - 0.85).abs() < 1e-4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item836_manual_stats_keystrokes_do_not_write_disk_before_apply() {
+        let dir =
+            std::env::temp_dir().join(format!("icexiv_item836_stats_edit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir stats edit test");
+        let cfg_path = dir.join("config.json");
+
+        let mut st = AppState::audit_live_state(false, false);
+        st.config_path = cfg_path.clone();
+        st.sim_mode = false;
+        st.config.save_to(&cfg_path).expect("save baseline config");
+        let baseline_disk = fs::read_to_string(&cfg_path).expect("read baseline");
+
+        // Enter edit mode + type partial/valid keystrokes + toggle flags -> zero disk writes!
+        st.update(Message::EnterManualStatsOverride);
+        st.update(Message::UpdateStatLevel("99".to_string()));
+        st.update(Message::UpdateStatCraftsmanship("5900".to_string()));
+        st.update(Message::UpdateStatControl("5850".to_string()));
+        st.update(Message::UpdateStatMaxCp("785".to_string()));
+        st.update(Message::ToggleSpecialist(true));
+        st.update(Message::ToggleSplendorous(true));
+
+        assert_eq!(
+            fs::read_to_string(&cfg_path).expect("read mid-edit"),
+            baseline_disk,
+            "mid-edit stats keystrokes must NOT persist partial edits to disk before Apply"
+        );
+
+        // Cancel restores in-memory state and leaves disk untouched
+        st.update(Message::CancelManualStatsEdit);
+        assert!(!st.stats_editing);
+        assert!(!st.is_manual_stats_override());
+        assert_eq!(
+            fs::read_to_string(&cfg_path).expect("read after cancel"),
+            baseline_disk
+        );
+
+        // Re-edit and click Apply -> persists cleanly to disk
+        st.update(Message::EnterManualStatsOverride);
+        st.update(Message::UpdateStatLevel("99".to_string()));
+        st.update(Message::UpdateStatCraftsmanship("5900".to_string()));
+        st.update(Message::UpdateStatControl("5850".to_string()));
+        st.update(Message::UpdateStatMaxCp("785".to_string()));
+        st.update(Message::ApplyManualStatsEdit);
+        assert!(!st.stats_editing);
+
+        let applied = AppConfig::load_from(&cfg_path);
+        let ov = applied
+            .manual_stats_overrides
+            .get(&applied.selected_job)
+            .expect("applied manual override persisted");
+        assert_eq!(ov.level, 99);
+        assert_eq!(ov.craftsmanship, 5900);
+        assert_eq!(ov.control, 5850);
+        assert_eq!(ov.cp, 785);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item836_rotating_file_logger_rotates_cleanly_at_max_bytes() {
+        let dir =
+            std::env::temp_dir().join(format!("icexiv_item836_log_rotate_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let base_log = dir.join("icexiv-craft-helper.log");
+
+        // Cap at 3 files x 100 bytes
+        let mut writer = RotatingFileWriter::new(base_log.clone(), 100, 3).expect("open log");
+        for idx in 0..8u32 {
+            writeln!(writer, "entry-{idx:02}: {}", "x".repeat(40)).expect("write log line");
+        }
+        writer.flush().expect("flush log");
+        drop(writer);
+
+        let rot1 = RotatingFileWriter::rotated_path(&base_log, 1);
+        let rot2 = RotatingFileWriter::rotated_path(&base_log, 2);
+        let rot3 = RotatingFileWriter::rotated_path(&base_log, 3);
+        assert!(base_log.exists(), "active log file must exist");
+        assert!(rot1.exists(), "first rotated log (.1) must exist");
+        assert!(rot2.exists(), "second rotated log (.2) must exist");
+        assert!(
+            !rot3.exists(),
+            "must never exceed max_files=3 (.3 must not exist)"
+        );
+
+        for path in [&base_log, &rot1, &rot2] {
+            let len = fs::metadata(path).unwrap().len();
+            assert!(
+                len > 0 && len <= 100,
+                "log file {} expected 1..=100 bytes, got {len}",
+                path.display()
+            );
+        }
+        let active_text = fs::read_to_string(&base_log).unwrap();
+        assert!(
+            active_text.contains("entry-07"),
+            "latest log entry must reside in active log file: {active_text}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item836_export_jsonl_writes_atomically_without_stray_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("icexiv_item836_export_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir export test");
+        let db_path = dir.join("history.db");
+        let out_path = dir.join("exported.jsonl");
+
+        let db = HistoryDb::open(&db_path).expect("open temp history db");
+        drop(db);
+
+        let count = run_export_jsonl(Some(&out_path), None, Some(&db_path)).expect("export jsonl");
+        assert_eq!(count, 0);
+        assert!(out_path.exists());
+
+        let stray: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            stray.is_empty(),
+            "stray temp files after export-jsonl: {stray:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

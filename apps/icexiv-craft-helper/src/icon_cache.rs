@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use craft_session::RecipeDatabase;
 use eframe::egui;
 
+use crate::atomic_io::atomic_write_bytes;
 use crate::theme::Palette;
 
 /// Official IceXIV CDN icon base URL (`https://cdn.icexiv.top/assets/icons/{icon_id}.webp`).
@@ -19,6 +20,18 @@ pub const ICON_CDN_BASE: &str = "https://cdn.icexiv.top/assets/icons";
 
 /// Maximum accepted icon payload size (bytes) to guard against malformed responses.
 const MAX_ICON_BYTES: usize = 512 * 1024;
+
+/// Maximum number of cached `.webp` icon files retained on disk.
+pub const MAX_CACHED_ICON_FILES: usize = 2_000;
+
+/// Maximum total byte footprint of cached `.webp` icon files retained on disk (50 MiB).
+pub const MAX_CACHED_ICON_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Lazy pruning cadence (number of disk cache writes between directory sweeps).
+const PRUNE_EVERY_N_WRITES: usize = 32;
+
+/// Minimum age before sweeping an unrecognized or same-PID temp file during lazy pruning.
+const ORPHAN_TEMP_MAX_AGE: Duration = Duration::from_secs(60);
 
 /// Cooldown before retrying a failed icon fetch (allows automatic recovery when network returns).
 pub const FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
@@ -75,13 +88,93 @@ fn load_icon_from_disk(cache_dir: &Path, icon_id: u32) -> Option<egui::ColorImag
     decode_webp_to_color_image(&bytes)
 }
 
+fn is_orphan_temp_icon_file(name: &str, mtime: Option<SystemTime>, now: SystemTime) -> bool {
+    let current_pid = std::process::id();
+    let is_stale = mtime
+        .and_then(|t| now.duration_since(t).ok())
+        .is_some_and(|age| age >= ORPHAN_TEMP_MAX_AGE);
+
+    if let Some((_, pid_str)) = name.rsplit_once(".webp.tmp.") {
+        return pid_str.parse::<u32>().ok() != Some(current_pid) || is_stale;
+    }
+    if let Some(rest) = name.strip_prefix(".icon-")
+        && let Some((_, tail)) = rest.split_once(".tmp.")
+    {
+        let pid_str = tail.split('.').next().unwrap_or("");
+        return pid_str.parse::<u32>().ok() != Some(current_pid) || is_stale;
+    }
+    false
+}
+
+/// Sweep orphaned `.tmp.*` files and lazily prune the oldest `.webp` files whenever `cache_dir`
+/// exceeds `max_files` or `max_bytes`. Returns the total number of files removed.
+pub(crate) fn prune_icon_cache_dir(cache_dir: &Path, max_files: usize, max_bytes: u64) -> usize {
+    let Ok(read_dir) = fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    let mut icons: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let mtime = meta.modified().ok();
+        if is_orphan_temp_icon_file(&name, mtime, now) {
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) == Some("webp") {
+            let len = meta.len();
+            total_bytes = total_bytes.saturating_add(len);
+            icons.push((path, len, mtime.unwrap_or(SystemTime::UNIX_EPOCH)));
+        }
+    }
+
+    if icons.len() <= max_files && total_bytes <= max_bytes {
+        return removed;
+    }
+
+    icons.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    let mut remaining_files = icons.len();
+    for (path, len, _) in icons {
+        if remaining_files <= max_files && total_bytes <= max_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+            remaining_files = remaining_files.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+    removed
+}
+
+pub(crate) fn write_icon_bytes_atomic(
+    cache_dir: &Path,
+    icon_id: u32,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let final_path = cache_file_path(cache_dir, icon_id);
+    atomic_write_bytes(&final_path, &format!("icon-{icon_id}"), bytes)
+}
+
 fn fetch_and_cache_icon(
     client: &reqwest::blocking::Client,
     cache_dir: &Path,
     icon_id: u32,
-) -> Option<egui::ColorImage> {
+) -> Option<(egui::ColorImage, bool)> {
     if let Some(img) = load_icon_from_disk(cache_dir, icon_id) {
-        return Some(img);
+        return Some((img, false));
     }
     let url = cdn_icon_url(icon_id);
     let resp = client.get(&url).send().ok()?;
@@ -93,14 +186,19 @@ fn fetch_and_cache_icon(
         return None;
     }
     let img = decode_webp_to_color_image(&bytes)?;
-    if fs::create_dir_all(cache_dir).is_ok() {
-        let final_path = cache_file_path(cache_dir, icon_id);
-        let tmp_path = cache_dir.join(format!("{icon_id}.webp.tmp.{}", std::process::id()));
-        if fs::write(&tmp_path, &bytes).is_ok() {
-            let _ = fs::rename(&tmp_path, &final_path);
+    let wrote_disk = match write_icon_bytes_atomic(cache_dir, icon_id, &bytes) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::debug!(
+                icon_id,
+                cache_dir = %cache_dir.display(),
+                error = %err,
+                "failed to persist icon to disk cache"
+            );
+            false
         }
-    }
-    Some(img)
+    };
+    Some((img, wrote_disk))
 }
 
 fn build_http_client(timeout: Duration) -> Option<reqwest::blocking::Client> {
@@ -187,16 +285,32 @@ impl ItemIconCache {
         let _ = thread::Builder::new()
             .name("icexiv-icon-fetcher".to_string())
             .spawn(move || {
+                let _ =
+                    prune_icon_cache_dir(&cache_dir, MAX_CACHED_ICON_FILES, MAX_CACHED_ICON_BYTES);
                 let client = if network_enabled {
                     build_http_client(Duration::from_secs(6))
                 } else {
                     None
                 };
+                let mut writes_since_prune = 0usize;
                 while let Ok(icon_id) = req_rx.recv() {
                     let result = if let Some(img) = load_icon_from_disk(&cache_dir, icon_id) {
                         Some(Arc::new(img))
                     } else if let Some(ref http) = client {
-                        fetch_and_cache_icon(http, &cache_dir, icon_id).map(Arc::new)
+                        fetch_and_cache_icon(http, &cache_dir, icon_id).map(|(img, wrote)| {
+                            if wrote {
+                                writes_since_prune += 1;
+                                if writes_since_prune >= PRUNE_EVERY_N_WRITES {
+                                    writes_since_prune = 0;
+                                    let _ = prune_icon_cache_dir(
+                                        &cache_dir,
+                                        MAX_CACHED_ICON_FILES,
+                                        MAX_CACHED_ICON_BYTES,
+                                    );
+                                }
+                            }
+                            Arc::new(img)
+                        })
                     } else {
                         None
                     };
@@ -271,7 +385,7 @@ impl ItemIconCache {
                 break;
             }
             if let Some(ref http) = client
-                && let Some(img) = fetch_and_cache_icon(http, &self.cache_dir, icon_id)
+                && let Some((img, _wrote)) = fetch_and_cache_icon(http, &self.cache_dir, icon_id)
             {
                 self.decoded.insert(icon_id, Arc::new(img));
                 self.pending.remove(&icon_id);
@@ -406,6 +520,80 @@ mod tests {
         // Once 60s cooldown elapses, icon is eligible to retry automatically
         cache.set_failed_at_for_test(999999, now - FAILED_RETRY_COOLDOWN - Duration::from_secs(1));
         assert!(!cache.is_in_failure_cooldown(999999, now));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icon_cache_prunes_oldest_files_by_count_bytes_and_sweeps_orphan_temps() {
+        let dir = std::env::temp_dir().join(format!(
+            "icexiv_craft_icon_cache_prune_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create icon cache test dir");
+
+        // Orphaned temp files from another PID (both legacy `.webp.tmp.<pid>` and new `.icon-...`)
+        let dead_pid = std::process::id().wrapping_add(100_000);
+        let legacy_orphan = dir.join(format!("1001.webp.tmp.{dead_pid}"));
+        let new_orphan = dir.join(format!(".icon-1002.tmp.{dead_pid}.deadbeef.1"));
+        fs::write(&legacy_orphan, b"partial-legacy").expect("write legacy orphan");
+        fs::write(&new_orphan, b"partial-new").expect("write new orphan");
+
+        // Write 5 `.webp` files with distinct timestamps (staggered slightly for deterministic ordering)
+        for idx in 1u32..=5 {
+            let payload = vec![idx as u8; 100];
+            write_icon_bytes_atomic(&dir, idx, &payload).expect("atomic icon write");
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // Atomic write must not leave any stray `.tmp.` files behind
+        let stray_temps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.contains(".tmp.") && !name.contains(&dead_pid.to_string())
+            })
+            .collect();
+        assert!(
+            stray_temps.is_empty(),
+            "unexpected stray temp files: {stray_temps:?}"
+        );
+
+        // Prune to max 3 files: sweeps both orphans + evicts oldest 2 icons (1.webp, 2.webp)
+        let removed_count = prune_icon_cache_dir(&dir, 3, 10 * 1024);
+        assert_eq!(removed_count, 4);
+        assert!(!legacy_orphan.exists());
+        assert!(!new_orphan.exists());
+        assert!(!cache_file_path(&dir, 1).exists());
+        assert!(!cache_file_path(&dir, 2).exists());
+        assert!(cache_file_path(&dir, 3).exists());
+        assert!(cache_file_path(&dir, 4).exists());
+        assert!(cache_file_path(&dir, 5).exists());
+
+        // Prune by byte budget (150 bytes with 100-byte files -> only newest 1 file survives)
+        let removed_bytes = prune_icon_cache_dir(&dir, 100, 150);
+        assert_eq!(removed_bytes, 2);
+        assert!(!cache_file_path(&dir, 3).exists());
+        assert!(!cache_file_path(&dir, 4).exists());
+        assert!(cache_file_path(&dir, 5).exists());
+
+        // Dropping an unpersisted AtomicTempFile cleans up its temp file immediately
+        {
+            let mut tmp = crate::atomic_io::AtomicTempFile::new_in(&dir, "icon-drop-test")
+                .expect("create temp");
+            tmp.write_all(b"aborted").expect("write temp");
+        }
+        let leftover_drop_temps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("icon-drop-test"))
+            .collect();
+        assert!(
+            leftover_drop_temps.is_empty(),
+            "dropped AtomicTempFile must remove its temporary file"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

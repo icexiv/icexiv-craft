@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use craft_rl::{CollectibleGoalMode, SpeedPreferenceMode};
 use craft_sim::{CrafterProfile, CrafterProfileSet, DoHJob};
@@ -12,10 +15,29 @@ use serde::{Deserialize, Serialize};
 use telemetry::{DEFAULT_HISTORY_MAX_MB, RetentionPolicy};
 use updater::UpdateChannel;
 
+use crate::atomic_io::atomic_write_bytes;
 use crate::overlay_builders::{
     LAYER_ADDON_LAYOUT, LAYER_CRAFT_HUD, LAYER_CUSTOM, LAYER_HOTBAR_HIGHLIGHT, LAYER_KEY_READINGS,
     LAYER_VISION_ROIS,
 };
+
+/// Current `config.json` schema version written by this build.
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+const CONFIG_READ_RETRY_ATTEMPTS: usize = 3;
+const CONFIG_READ_RETRY_BACKOFF: Duration = Duration::from_millis(30);
+
+/// Non-fatal startup diagnostic emitted when `config.json` could not be read or parsed cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigLoadWarning {
+    /// Human-readable notice suitable for the status bar / UI banner.
+    pub message: String,
+    /// Backup path created when an unparseable `config.json` was quarantined (`config.json.corrupt.<ts>`).
+    pub backup_path: Option<PathBuf>,
+    /// `true` when reading `config.json` failed with a non-`NotFound` I/O error after retries.
+    /// Callers must NOT immediately overwrite `config.json` with defaults while this is `true`.
+    pub read_failed: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -299,8 +321,140 @@ impl LegacyCrafterStatsConfig {
     }
 }
 
+fn default_config_schema_version() -> u32 {
+    CONFIG_SCHEMA_VERSION
+}
+
 fn default_selected_job() -> DoHJob {
     DoHJob::Wvr
+}
+
+fn default_update_channel() -> UpdateChannel {
+    UpdateChannel::Stable
+}
+
+/// Leniently deserialize a field via `serde_json::Value`, falling back to `fallback()` with a
+/// `tracing::warn!` if the value is `null` or an unknown/incompatible variant (e.g. when rolling
+/// back from a newer app version).
+fn deserialize_or_fallback<'de, D, T, F>(deserializer: D, fallback: F) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+    F: FnOnce() -> T,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    if raw.is_null() {
+        return Ok(fallback());
+    }
+    match serde_json::from_value::<T>(raw.clone()) {
+        Ok(val) => Ok(val),
+        Err(err) => {
+            tracing::warn!(
+                type_name = std::any::type_name::<T>(),
+                raw_value = %raw,
+                error = %err,
+                "unknown or invalid config enum value; falling back to default"
+            );
+            Ok(fallback())
+        }
+    }
+}
+
+/// Reusable lenient deserializer for config enums implementing [`Default`].
+fn deserialize_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    deserialize_or_fallback(deserializer, T::default)
+}
+
+fn deserialize_selected_job_or_default<'de, D>(deserializer: D) -> Result<DoHJob, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_or_fallback(deserializer, default_selected_job)
+}
+
+fn deserialize_update_channel_or_default<'de, D>(deserializer: D) -> Result<UpdateChannel, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_or_fallback(deserializer, default_update_channel)
+}
+
+fn deserialize_doh_job_set_or_empty<'de, D>(deserializer: D) -> Result<HashSet<DoHJob>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Array(items) = raw else {
+        if !raw.is_null() {
+            tracing::warn!(raw_value = %raw, "invalid synced_jobs value in config.json; ignoring");
+        }
+        return Ok(HashSet::new());
+    };
+    let mut out = HashSet::with_capacity(items.len());
+    for item in items {
+        match serde_json::from_value::<DoHJob>(item.clone()) {
+            Ok(job) => {
+                out.insert(job);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    raw_value = %item,
+                    error = %err,
+                    "ignoring unknown DoHJob entry in synced_jobs"
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn deserialize_manual_stats_overrides_lenient<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<DoHJob, ManualStatsOverride>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Object(map) = raw else {
+        if !raw.is_null() {
+            tracing::warn!(
+                raw_value = %raw,
+                "invalid manual_stats_overrides value in config.json; ignoring"
+            );
+        }
+        return Ok(HashMap::new());
+    };
+    let mut out = HashMap::with_capacity(map.len());
+    for (k, v) in map {
+        let job = match serde_json::from_value::<DoHJob>(serde_json::Value::String(k.clone())) {
+            Ok(job) => job,
+            Err(err) => {
+                tracing::warn!(
+                    key = %k,
+                    error = %err,
+                    "ignoring unknown DoHJob key in manual_stats_overrides"
+                );
+                continue;
+            }
+        };
+        match serde_json::from_value::<ManualStatsOverride>(v.clone()) {
+            Ok(ov) => {
+                out.insert(job, ov);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    key = %k,
+                    error = %err,
+                    "ignoring invalid ManualStatsOverride entry in config.json"
+                );
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Independent manual crafter stats override decoupled from per-job auto-synced profiles.
@@ -337,13 +491,17 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(default = "default_config_schema_version")]
+    pub schema_version: u32,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub theme_mode: ThemeMode,
     #[serde(default)]
     pub overlay_enabled: bool,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub overlay_preset: OverlayPresetMode,
     pub overlay_layers: OverlayLayerFlags,
     pub overlay_opacity: f32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub overlay_anchor: OverlayAnchor,
     #[serde(default = "default_overlay_margin")]
     pub overlay_margin_x: f32,
@@ -355,18 +513,18 @@ pub struct AppConfig {
     pub overlay_compact_mode: bool,
     #[serde(default = "default_true")]
     pub overlay_show_sparkline: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub hud_mode: HudMode,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub hud_dock_side: HudDockSide,
     #[serde(default = "default_hud_free_anchor")]
     pub hud_free_anchor: [f32; 2],
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub capture_backend_preference: CaptureBackendPreference,
     pub roi_calibration: GeometryCalibration,
     pub speed_auto: bool,
     pub speed_manual_u: f32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub collectible_goal_mode: CollectibleGoalMode,
     pub active_model_id: Option<String>,
     #[serde(default)]
@@ -376,15 +534,21 @@ pub struct AppConfig {
     pub ffxiv_config_dir_override: Option<PathBuf>,
     pub ffxiv_game_dir_override: Option<PathBuf>,
     pub selected_character_id: Option<String>,
-    #[serde(default = "default_selected_job")]
+    #[serde(
+        default = "default_selected_job",
+        deserialize_with = "deserialize_selected_job_or_default"
+    )]
     pub selected_job: DoHJob,
     /// Per-job auto-synced crafter stats (updated silently by background OCR / ExpBar).
     pub crafter_profiles: CrafterProfileSet,
     /// Jobs whose stats have been auto-synced at least once via in-game Character OCR.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_doh_job_set_or_empty")]
     pub synced_jobs: HashSet<DoHJob>,
     /// Independent per-job manual stats override (strictly decoupled from auto-synced slots).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_manual_stats_overrides_lenient"
+    )]
     pub manual_stats_overrides: HashMap<DoHJob, ManualStatsOverride>,
     /// Legacy single-slot manual stats override; migrated into `manual_stats_overrides` on load.
     #[serde(default, skip_serializing)]
@@ -392,7 +556,12 @@ pub struct AppConfig {
     /// Legacy single-job field; migrated into `crafter_profiles` on load if present.
     #[serde(default, skip_serializing)]
     pub crafter_stats: Option<LegacyCrafterStatsConfig>,
+    #[serde(
+        default = "default_update_channel",
+        deserialize_with = "deserialize_update_channel_or_default"
+    )]
     pub update_channel: UpdateChannel,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub mirror_preference: MirrorPreference,
     #[serde(default)]
     pub dismissed_update_id: Option<String>,
@@ -420,6 +589,7 @@ impl Default for AppConfig {
             p.set_specialist(false);
         }
         Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
             theme_mode: ThemeMode::Light,
             overlay_enabled: false,
             overlay_preset: OverlayPresetMode::Clean,
@@ -545,11 +715,96 @@ impl AppConfig {
         PathBuf::from(".config/icexiv-craft-helper/config.json")
     }
 
+    #[allow(dead_code)]
     pub fn load_from(path: &Path) -> Self {
-        let mut cfg = fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
-            .unwrap_or_default();
+        Self::load_from_with_report(path).0
+    }
+
+    /// Load `config.json` with corrupt-file quarantine and transient I/O retry protection:
+    /// - Missing file (`NotFound`): silently returns defaults.
+    /// - Transient I/O error (not `NotFound`): retries 3 × 30 ms; if still unreadable, returns
+    ///   defaults with `ConfigLoadWarning { read_failed: true }` so callers do NOT immediately
+    ///   clobber the unreadable file on startup.
+    /// - Existing non-empty file that fails UTF-8 or JSON parsing: backs up the file to
+    ///   `<file>.corrupt.<unix_ts>` in the same directory, logs `tracing::error!`, and returns
+    ///   defaults with a user-facing [`ConfigLoadWarning`].
+    pub fn load_from_with_report(path: &Path) -> (Self, Option<ConfigLoadWarning>) {
+        let raw_bytes = match read_bytes_with_retry(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return (Self::default(), None);
+            }
+            Err(err) => {
+                tracing::error!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to read config.json after retries; using defaults without overwriting file"
+                );
+                return (
+                    Self::default(),
+                    Some(ConfigLoadWarning {
+                        message: format!(
+                            "读取配置文件失败（已保留原文件未覆盖，暂用默认设置）：{err}"
+                        ),
+                        backup_path: None,
+                        read_failed: true,
+                    }),
+                );
+            }
+        };
+
+        if raw_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            tracing::warn!(
+                path = %path.display(),
+                "config.json is empty; using default configuration"
+            );
+            return (Self::default(), None);
+        }
+
+        let parse_result = std::str::from_utf8(&raw_bytes)
+            .map_err(|e| format!("invalid UTF-8: {e}"))
+            .and_then(|s| serde_json::from_str::<Self>(s).map_err(|e| e.to_string()));
+
+        let mut cfg = match parse_result {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                let backup_path = backup_corrupt_config(path);
+                tracing::error!(
+                    path = %path.display(),
+                    backup_path = ?backup_path,
+                    error = %err,
+                    "failed to parse config.json; backed up corrupt file and reset to defaults"
+                );
+                let message = match &backup_path {
+                    Some(bak) => {
+                        let name = bak
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| bak.display().to_string());
+                        format!("配置文件已损坏，已备份至 {name} 并恢复默认设置")
+                    }
+                    None => "配置文件已损坏，已恢复默认设置（备份创建失败）".to_string(),
+                };
+                return (
+                    Self::default(),
+                    Some(ConfigLoadWarning {
+                        message,
+                        backup_path,
+                        read_failed: false,
+                    }),
+                );
+            }
+        };
+
+        if cfg.schema_version == 0 {
+            cfg.schema_version = CONFIG_SCHEMA_VERSION;
+        } else if cfg.schema_version > CONFIG_SCHEMA_VERSION {
+            tracing::info!(
+                loaded_schema = cfg.schema_version,
+                supported_schema = CONFIG_SCHEMA_VERSION,
+                "loaded newer config.json schema in downgrade-safe mode"
+            );
+        }
 
         // Migrate legacy single-slot `manual_stats_override` into per-job map once if present.
         if let Some(legacy_ov) = cfg.manual_stats_override.take() {
@@ -571,17 +826,65 @@ impl AppConfig {
             p.set_specialist(legacy.specialist);
             p.splendorous_good_bonus = legacy.splendorous_good_bonus;
         }
-        cfg
+        (cfg, None)
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
         let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, body).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-        Ok(())
+        atomic_write_bytes(path, "config", body.as_bytes()).map_err(|e| e.to_string())
     }
+}
+
+fn read_bytes_with_retry(path: &Path) -> io::Result<Vec<u8>> {
+    let mut attempt = 0;
+    loop {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(err),
+            Err(err) if attempt < CONFIG_READ_RETRY_ATTEMPTS => {
+                attempt += 1;
+                tracing::warn!(
+                    path = %path.display(),
+                    attempt,
+                    error = %err,
+                    "transient error reading config.json; retrying"
+                );
+                thread::sleep(CONFIG_READ_RETRY_BACKOFF);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn backup_corrupt_config(path: &Path) -> Option<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.json".to_string());
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+
+    let mut candidate = parent.join(format!("{base_name}.corrupt.{ts}"));
+    if candidate.exists() {
+        for idx in 1..=100u32 {
+            let alt = parent.join(format!("{base_name}.corrupt.{ts}.{idx}"));
+            if !alt.exists() {
+                candidate = alt;
+                break;
+            }
+        }
+    }
+
+    if fs::rename(path, &candidate).is_ok() {
+        return Some(candidate);
+    }
+    if fs::copy(path, &candidate).is_ok() {
+        return Some(candidate);
+    }
+    None
 }

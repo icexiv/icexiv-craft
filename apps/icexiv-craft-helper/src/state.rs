@@ -847,11 +847,20 @@ pub enum Message {
     SimSetCondition(CraftCondition),
 }
 
+pub const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
+
 pub struct AppState {
     pub page: NavPage,
     pub settings_tab: SettingsTab,
     pub config: AppConfig,
     pub config_path: PathBuf,
+    /// Timestamp of the latest debounced config mutation awaiting disk flush (e.g. sliders/drag).
+    pub config_dirty_since: Option<Instant>,
+    /// `true` when initial `config.json` load encountered a non-`NotFound` I/O read failure;
+    /// prevents automatic saves from overwriting an unreadable user config file.
+    pub config_read_failed: bool,
+    /// Last `config.json` save error, if any.
+    pub config_save_error: Option<String>,
     pub identity: BuildIdentity,
     pub live: LiveCraftView,
     pub runtime: LiveCraftRuntime,
@@ -974,21 +983,24 @@ impl AppState {
 
     fn new_internal(updated_from: Option<String>, sim_mode: bool, isolated_history: bool) -> Self {
         let isolated_mode = isolated_history || crate::config::is_cargo_test_process();
-        let (config_path, mut config) = if isolated_history && !sim_mode {
+        let (config_path, mut config, config_load_warning) = if isolated_history && !sim_mode {
             let iso_cfg = crate::config::test_isolated_root_dir()
                 .join("config")
                 .join("config.json");
-            (iso_cfg, AppConfig::default())
+            (iso_cfg, AppConfig::default(), None)
         } else if sim_mode && isolated_history {
             let iso_cfg = crate::config::test_isolated_root_dir()
                 .join("sim")
                 .join("config.json");
-            (iso_cfg, AppConfig::default())
+            (iso_cfg, AppConfig::default(), None)
         } else {
             let cfg_path = AppConfig::default_config_path();
-            let cfg = AppConfig::load_from(&cfg_path);
-            (cfg_path, cfg)
+            let (cfg, warn) = AppConfig::load_from_with_report(&cfg_path);
+            (cfg_path, cfg, warn)
         };
+        let config_read_failed = config_load_warning
+            .as_ref()
+            .is_some_and(|warn| warn.read_failed);
         if sim_mode {
             // Preserve user's theme/model/job preferences read-only, while ensuring the in-memory
             // active crafter profile meets 7.55 food+syrup endgame stats for waterway expert crafts
@@ -1028,6 +1040,9 @@ impl AppState {
         } else if isolated_history {
             Arc::new(HistoryDb::open_in_memory().expect("open isolated in-memory history"))
         } else {
+            // TODO(Item 836): Integration hook (Worker 2) — replace `HistoryDb::open_default()`
+            // with `HistoryDb::open_default_with_recovery()` and surface any corrupt-DB recovery
+            // notice via `notice_banner` instead of silently falling back to a temp-dir SQLite DB.
             Arc::new(HistoryDb::open_default().unwrap_or_else(|_| {
                 let fallback = std::env::temp_dir().join(format!(
                     "icexiv-craft-helper-history-{}.db",
@@ -1071,8 +1086,19 @@ impl AppState {
                 .expect("fallback default telemetry manager")
             }
         };
-        if generated_install_id && !sim_mode && !isolated_history {
-            let _ = config.save_to(&config_path);
+        let mut config_save_error = None;
+        if generated_install_id
+            && !sim_mode
+            && !isolated_history
+            && !config_read_failed
+            && let Err(err) = config.save_to(&config_path)
+        {
+            tracing::warn!(
+                path = %config_path.display(),
+                error = %err,
+                "failed to persist newly generated install_id to config.json"
+            );
+            config_save_error = Some(err);
         }
 
         let cached_telemetry_status = TelemetryClientStatus {
@@ -1113,6 +1139,9 @@ impl AppState {
                 .unwrap_or_default(),
             config,
             config_path,
+            config_dirty_since: None,
+            config_read_failed,
+            config_save_error,
             identity,
             live,
             runtime,
@@ -1184,8 +1213,11 @@ impl AppState {
             telemetry_preview_expanded: false,
             telemetry_endpoint_error,
             wake_ctx_attached: false,
-            notice_banner: updated_from
-                .map(|v| NoticeBanner::info(format!("已从 v{v} 更新至当前版本"))),
+            notice_banner: if let Some(warn) = config_load_warning {
+                Some(NoticeBanner::error(warn.message))
+            } else {
+                updated_from.map(|v| NoticeBanner::info(format!("已从 v{v} 更新至当前版本")))
+            },
             changelog_modal: None,
             version_copied_at: None,
             icon_cache: if isolated_mode {
@@ -1239,6 +1271,9 @@ impl AppState {
         let mut state = Self::new(updated_from);
         state.start_monitoring();
         if !state.isolated_mode && !state.sim_mode {
+            // TODO(Item 836): Integration hook (Worker 1) — run
+            // `updater::cleanup_stale_updater_artifacts(...)` on a background thread at startup
+            // to prune stale staging directories and leftover `.old.*.exe` / `.old.*` backups.
             state.spawn_refresh_model_manifest(true);
             state.spawn_update_check(true, Some(Duration::from_secs(4)));
             state
@@ -1397,11 +1432,66 @@ impl AppState {
         self.overlay_backend.status()
     }
 
-    fn persist_config(&self) {
+    /// Mark `config` as dirty so rapid continuous UI controls (sliders / free-anchor drag)
+    /// coalesce into a single disk write after [`CONFIG_SAVE_DEBOUNCE`] idle (or on app exit).
+    pub fn mark_config_dirty(&mut self) {
         if self.sim_mode {
             return;
         }
-        let _ = self.config.save_to(&self.config_path);
+        self.config_dirty_since = Some(Instant::now());
+    }
+
+    /// Immediately flush any pending debounced config save to disk (called on app exit).
+    pub fn flush_pending_config_save(&mut self) {
+        if self.config_dirty_since.is_some() {
+            self.persist_config();
+        }
+    }
+
+    /// Flush a pending debounced config save if at least `debounce` has elapsed since the latest
+    /// continuous edit. Returns `true` if a flush was triggered.
+    pub fn flush_config_if_due(&mut self, debounce: Duration) -> bool {
+        if let Some(since) = self.config_dirty_since
+            && since.elapsed() >= debounce
+        {
+            self.persist_config();
+            return true;
+        }
+        false
+    }
+
+    fn persist_config(&mut self) {
+        self.config_dirty_since = None;
+        if self.sim_mode {
+            return;
+        }
+        if self.config_read_failed {
+            tracing::warn!(
+                path = %self.config_path.display(),
+                "skipping config.json save because startup read failed; refusing to overwrite unreadable file"
+            );
+            return;
+        }
+        match self.config.save_to(&self.config_path) {
+            Ok(()) => {
+                self.config_save_error = None;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.config_path.display(),
+                    error = %err,
+                    "failed to save config.json"
+                );
+                let already_showing_same = self
+                    .config_save_error
+                    .as_deref()
+                    .is_some_and(|prev| prev == err);
+                self.config_save_error = Some(err.clone());
+                if !already_showing_same {
+                    self.set_error_notice(format!("保存配置失败：{err}"));
+                }
+            }
+        }
     }
 
     fn sync_stats_inputs_from_profile(&mut self) {
@@ -1974,6 +2064,12 @@ impl AppState {
         }
         self.poll_net_events(ctx);
         self.tick_ephemeral_timers(ctx);
+        if !self.flush_config_if_due(CONFIG_SAVE_DEBOUNCE)
+            && let Some(since) = self.config_dirty_since
+        {
+            let remaining = CONFIG_SAVE_DEBOUNCE.saturating_sub(since.elapsed());
+            ctx.request_repaint_after(remaining.max(Duration::from_millis(16)));
+        }
 
         if self.page == NavPage::Settings
             && self.settings_tab == SettingsTab::Advanced
@@ -3662,7 +3758,7 @@ impl AppState {
                 self.overlay_backend
                     .set_opacity(self.config.overlay_opacity);
                 self.sync_live_overlay_if_enabled();
-                self.persist_config();
+                self.mark_config_dirty();
             }
             Message::SetOverlayAnchor(anchor) => {
                 self.config.overlay_anchor = anchor;
@@ -3719,7 +3815,7 @@ impl AppState {
                 {
                     self.config.hud_free_anchor = next;
                     self.sync_live_overlay_if_enabled();
-                    self.persist_config();
+                    self.mark_config_dirty();
                 }
             }
             Message::ResetHudFreeAnchor => {
@@ -3784,7 +3880,7 @@ impl AppState {
                 self.config.speed_auto = false;
                 self.config.speed_manual_u = u.clamp(0.0, 1.0);
                 self.push_worker_config();
-                self.persist_config();
+                self.mark_config_dirty();
                 if self.sim_mode {
                     self.sim_sync_config_and_resolve();
                 }
@@ -3855,7 +3951,6 @@ impl AppState {
                 self.sync_stats_inputs_from_profile();
                 self.solver_rev = self.solver_rev.wrapping_add(1);
                 self.push_worker_config();
-                self.persist_config();
                 if self.sim_mode {
                     self.sim_sync_config_and_resolve();
                 }
@@ -3920,7 +4015,6 @@ impl AppState {
                     }
                     self.solver_rev = self.solver_rev.wrapping_add(1);
                     self.push_worker_config();
-                    self.persist_config();
                     if self.sim_mode {
                         self.sim_sync_config_and_resolve();
                     }
@@ -3957,7 +4051,6 @@ impl AppState {
                     self.ensure_manual_override_mut().level = v;
                     self.solver_rev = self.solver_rev.wrapping_add(1);
                     self.push_worker_config();
-                    self.persist_config();
                     if self.sim_mode {
                         self.sim_sync_config_and_resolve();
                     }
@@ -3974,7 +4067,6 @@ impl AppState {
                     self.ensure_manual_override_mut().craftsmanship = v;
                     self.solver_rev = self.solver_rev.wrapping_add(1);
                     self.push_worker_config();
-                    self.persist_config();
                     if self.sim_mode {
                         self.sim_sync_config_and_resolve();
                     }
@@ -3991,7 +4083,6 @@ impl AppState {
                     self.ensure_manual_override_mut().control = v;
                     self.solver_rev = self.solver_rev.wrapping_add(1);
                     self.push_worker_config();
-                    self.persist_config();
                     if self.sim_mode {
                         self.sim_sync_config_and_resolve();
                     }
@@ -4009,7 +4100,6 @@ impl AppState {
                     self.live.cp.max = u32::from(v);
                     self.solver_rev = self.solver_rev.wrapping_add(1);
                     self.push_worker_config();
-                    self.persist_config();
                     if self.sim_mode {
                         self.sim_sync_config_and_resolve();
                     }
@@ -4022,7 +4112,9 @@ impl AppState {
                 p.set_specialist(v);
                 self.solver_rev = self.solver_rev.wrapping_add(1);
                 self.push_worker_config();
-                self.persist_config();
+                if !self.stats_editing {
+                    self.persist_config();
+                }
                 if self.sim_mode {
                     self.sim_sync_config_and_resolve();
                 }
@@ -4035,7 +4127,9 @@ impl AppState {
                 }
                 self.solver_rev = self.solver_rev.wrapping_add(1);
                 self.push_worker_config();
-                self.persist_config();
+                if !self.stats_editing {
+                    self.persist_config();
+                }
                 if self.sim_mode {
                     self.sim_sync_config_and_resolve();
                 }

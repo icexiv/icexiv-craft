@@ -518,13 +518,23 @@ impl ExpertStateTracker {
     /// 3) 工次单调性与跳变上限护栏（`1↔7` 纠偏、`>+2` 需 2 帧+数值变动确认、非真新开局禁回退）；
     /// 4) 进展/品质单调不减与单步进展物理上界护栏（防丢位与多读一位假完工）+ 内静一致性。
     pub fn sanitize_observation(&self, obs: &SynthesisObservation) -> SynthesisObservation {
-        self.sanitize_observation_inner(obs, false)
+        self.sanitize_observation_inner(obs, false, &[])
+    }
+
+    /// 带 `step_alternatives`（视觉 OCR 备选工次列表）的观测物理校验与纠偏
+    pub fn sanitize_observation_with_step_alternatives(
+        &self,
+        obs: &SynthesisObservation,
+        step_alternatives: &[u16],
+    ) -> SynthesisObservation {
+        self.sanitize_observation_inner(obs, false, step_alternatives)
     }
 
     fn sanitize_observation_inner(
         &self,
         obs: &SynthesisObservation,
         step_jump_confirmed: bool,
+        step_alternatives: &[u16],
     ) -> SynthesisObservation {
         if !obs.window_open {
             return obs.clone();
@@ -573,45 +583,60 @@ impl ExpertStateTracker {
         };
         let same_recipe = obs_sig.is_none() || obs_sig == self.last_recipe_sig;
 
-        // 物理不变量 3：工次单调性与跳变上限护栏
-        // TODO(Item 841): When Worker A exposes `step_alternatives` on `SynthesisObservation`,
-        // check `self.state.step + 1` in `step_alternatives` as a step-continuity tie-breaker before clamping.
+        // 物理不变量 3：工次单调性与跳变上限护栏（支持 `step_alternatives` 连续性消歧：优先 prev+1，其次 prev）
+        let alt_tie_break = |prev_step: u16| -> Option<u16> {
+            let next_step = prev_step.saturating_add(1);
+            if step_alternatives.contains(&next_step) {
+                Some(next_step)
+            } else if step_alternatives.contains(&prev_step) {
+                Some(prev_step)
+            } else {
+                None
+            }
+        };
         if at_zero_pq_full_dur && confirmed_empty_buffs && (!is_active_craft || new_craft_confirmed)
         {
             out.step = Some(1);
-        } else if self.last_window_open
-            && same_recipe
-            && let Some(raw_step) = out.step
-        {
-            let mut eff =
-                correct_step_one_to_seven_jump(self.state.step, raw_step).unwrap_or(raw_step);
+        } else if self.last_window_open && same_recipe {
+            if let Some(raw_step) = out.step {
+                let mut eff =
+                    correct_step_one_to_seven_jump(self.state.step, raw_step).unwrap_or(raw_step);
 
-            // 正向大跳变 (> +2)：需连续 2 帧读到同一工次且伴随数值变动才放行，否则保持前工次
-            if eff > self.state.step.saturating_add(2) {
-                let stat_changed = out
-                    .progress
-                    .is_some_and(|p| p.current != self.state.progress)
-                    || out.quality.is_some_and(|q| q.current != self.state.quality)
-                    || out
-                        .durability
-                        .is_some_and(|d| d.current != u32::from(self.state.durability))
-                    || out
-                        .cp
-                        .is_some_and(|c| c.current != u32::from(self.state.cp));
-                let confirmed_two_frames = stat_changed
-                    && (step_jump_confirmed
-                        || self
-                            .pending_large_step_jump
-                            .is_some_and(|(prev_jump, _, _, _, _)| prev_jump == eff));
-                if !confirmed_two_frames {
-                    eff = self.state.step;
+                // 正向大跳变 (> +2)：若 OCR 备选包含 `prev + 1` 优先按步数连续性消歧；
+                // 否则需连续 2 帧读到同一工次且伴随数值变动才放行，未确认则按备选或保持前工次
+                if eff > self.state.step.saturating_add(2) {
+                    let next_step = self.state.step.saturating_add(1);
+                    if step_alternatives.contains(&next_step) {
+                        eff = next_step;
+                    } else {
+                        let stat_changed = out
+                            .progress
+                            .is_some_and(|p| p.current != self.state.progress)
+                            || out.quality.is_some_and(|q| q.current != self.state.quality)
+                            || out
+                                .durability
+                                .is_some_and(|d| d.current != u32::from(self.state.durability))
+                            || out
+                                .cp
+                                .is_some_and(|c| c.current != u32::from(self.state.cp));
+                        let confirmed_two_frames = stat_changed
+                            && (step_jump_confirmed
+                                || self
+                                    .pending_large_step_jump
+                                    .is_some_and(|(prev_jump, _, _, _, _)| prev_jump == eff));
+                        if !confirmed_two_frames {
+                            eff = alt_tie_break(self.state.step).unwrap_or(self.state.step);
+                        }
+                    }
+                } else if eff < self.state.step && !new_craft_confirmed {
+                    // 逆向回退：非真新开局一律视为 OCR 噪点，优先以 `step_alternatives`（prev+1 > prev）消歧，否则钳回前工次
+                    eff = alt_tie_break(self.state.step).unwrap_or(self.state.step);
                 }
-            } else if eff < self.state.step && !new_craft_confirmed {
-                // 逆向回退：非真新开局一律视为 OCR 噪点，禁止触发 rolled_back 裂炉
-                eff = self.state.step;
-            }
 
-            out.step = Some(eff);
+                out.step = Some(eff);
+            } else if !new_craft_confirmed && let Some(rescued) = alt_tie_break(self.state.step) {
+                out.step = Some(rescued);
+            }
         }
 
         let eff_step = out.step.unwrap_or(self.state.step);
@@ -692,13 +717,11 @@ impl ExpertStateTracker {
                 && self.last_window_open
                 && same_recipe
                 && !restarted
-                && !(step_jump_confirmed && ob.is_high_confidence())
+                && !(step_jump_confirmed
+                    && (ob.is_high_confidence() || ob.has_confident_inner_quiet()))
             {
                 let iq_conf = ob
-                    .slots
-                    .iter()
-                    .find(|s| s.kind == CraftingBuffKind::InnerQuiet)
-                    .map(|s| s.value_confidence)
+                    .inner_quiet_self_heal_confidence()
                     .unwrap_or(ob.confidence);
                 let step_diff = eff_step.saturating_sub(self.state.step);
                 let prev_iq = self.state.buffs.inner_quiet;
@@ -748,18 +771,37 @@ impl ExpertStateTracker {
 
     /// 吸收一帧新的视觉观测，返回是否发生了有意义的制作状态变化（用于触发重求解）
     pub fn ingest_observation(&mut self, raw_obs: &SynthesisObservation) -> bool {
-        self.ingest_observation_inner(raw_obs, false)
+        self.ingest_observation_inner(raw_obs, false, &[])
+    }
+
+    /// 吸收一帧带 `step_alternatives` 备选工次的视觉观测
+    pub fn ingest_observation_with_step_alternatives(
+        &mut self,
+        raw_obs: &SynthesisObservation,
+        step_alternatives: &[u16],
+    ) -> bool {
+        self.ingest_observation_inner(raw_obs, false, step_alternatives)
     }
 
     /// 吸收一帧已由上层管线完成 2 帧工次稳定确认的视觉观测（跳过重复的 `pending_large_step_jump` 二次缓冲）
     pub fn ingest_confirmed_observation(&mut self, raw_obs: &SynthesisObservation) -> bool {
-        self.ingest_observation_inner(raw_obs, true)
+        self.ingest_observation_inner(raw_obs, true, &[])
+    }
+
+    /// 吸收一帧已由上层管线完成 2 帧稳定确认且带 `step_alternatives` 备选工次的视觉观测
+    pub fn ingest_confirmed_observation_with_step_alternatives(
+        &mut self,
+        raw_obs: &SynthesisObservation,
+        step_alternatives: &[u16],
+    ) -> bool {
+        self.ingest_observation_inner(raw_obs, true, step_alternatives)
     }
 
     fn ingest_observation_inner(
         &mut self,
         raw_obs: &SynthesisObservation,
         step_jump_confirmed: bool,
+        step_alternatives: &[u16],
     ) -> bool {
         self.last_transition_action = None;
         self.last_transition_succeeded = None;
@@ -771,7 +813,8 @@ impl ExpertStateTracker {
             return changed;
         }
 
-        let sanitized = self.sanitize_observation_inner(raw_obs, step_jump_confirmed);
+        let sanitized =
+            self.sanitize_observation_inner(raw_obs, step_jump_confirmed, step_alternatives);
         // 更新 2 帧确认计数器（大工次跳变 / Active 态真新开局）
         if self.last_window_open {
             if Self::obs_looks_like_true_new_craft(raw_obs)
@@ -798,7 +841,9 @@ impl ExpertStateTracker {
                         || raw_obs
                             .cp
                             .is_some_and(|c| c.current != u32::from(self.state.cp));
-                    if sanitized.step == Some(eff_raw) {
+                    if sanitized.step == Some(eff_raw)
+                        || sanitized.step == Some(self.state.step.saturating_add(1))
+                    {
                         self.pending_large_step_jump = None;
                     } else if stat_changed {
                         self.pending_large_step_jump = Some((
@@ -1156,17 +1201,31 @@ impl ExpertStateTracker {
             return;
         }
 
-        // 部分遮挡降级路径：仅同步已明确读出的高置信单槽
+        // 部分遮挡降级路径：
+        // - 内静优先使用单槽自愈置信度（不受其他无关/低分槽位拖累，同时拒绝数字低置信噪点误覆写）；
+        if ob.has_confident_inner_quiet() {
+            let best_iq = ob
+                .slots
+                .iter()
+                .filter(|s| s.kind == CraftingBuffKind::InnerQuiet && s.value.is_some())
+                .max_by(|a, b| {
+                    let sa = a.name_score * 0.65 + a.value_confidence * 0.35;
+                    let sb = b.name_score * 0.65 + b.value_confidence * 0.35;
+                    sa.total_cmp(&sb)
+                })
+                .and_then(|s| s.value)
+                .unwrap_or(ob.inner_quiet);
+            if best_iq > 0 {
+                self.state.buffs.inner_quiet = best_iq.min(10);
+            }
+        }
+        // - 其余 Buff 仅同步已明确读出的高置信单槽
         for slot in &ob.slots {
-            if slot.name_score < 0.55 {
+            if slot.kind == CraftingBuffKind::InnerQuiet || slot.name_score < 0.55 {
                 continue;
             }
             match slot.kind {
-                CraftingBuffKind::InnerQuiet => {
-                    if let Some(v) = slot.value {
-                        self.state.buffs.inner_quiet = v.min(10);
-                    }
-                }
+                CraftingBuffKind::InnerQuiet => unreachable!(),
                 CraftingBuffKind::MuscleMemory => {
                     if let Some(v) = slot.value {
                         self.state.buffs.muscle_memory = v;
@@ -2201,36 +2260,50 @@ fn score_observation_match(candidate: &ExpertState, obs: &SynthesisObservation) 
         let dq = (i64::from(candidate.quality) - i64::from(q.current)).abs();
         err += (dq - 2).max(0);
     }
-    if let Some(ref ob) = obs.observed_buffs
-        && ob.is_high_confidence()
-    {
-        let b = &candidate.buffs;
-        err += (i64::from(b.inner_quiet) - i64::from(ob.inner_quiet)).abs() * 30;
-        err += (i64::from(b.muscle_memory) - i64::from(ob.muscle_memory)).abs() * 35;
-        err += (i64::from(b.manipulation) - i64::from(ob.manipulation)).abs() * 35;
-        err += (i64::from(b.waste_not) - i64::from(ob.waste_not)).abs() * 35;
-        err += (i64::from(b.veneration) - i64::from(ob.veneration)).abs() * 40;
-        err += (i64::from(b.innovation) - i64::from(ob.innovation)).abs() * 40;
-        err += (i64::from(b.great_strides) - i64::from(ob.great_strides)).abs() * 35;
-        if b.heart_and_soul_active != ob.heart_and_soul_active {
-            err += 40;
-        }
-        if b.trained_perfection_active != ob.trained_perfection_active {
-            err += 40;
-        }
-        if b.expedience != ob.expedience {
-            err += 35;
-        }
-        err += (i64::from(b.final_appraisal) - i64::from(ob.final_appraisal)).abs() * 35;
-        err +=
-            (i64::from(candidate.steady_hand_left) - i64::from(ob.cosmic_steady_hand)).abs() * 40;
-        let cand_mm = candidate.material_miracle_left;
-        let obs_mm = ob.material_miracle;
-        if (cand_mm > 0) != (obs_mm > 0) {
-            err += 45;
-        } else if cand_mm > 0 {
-            let mm_diff = (i64::from(cand_mm) - i64::from(obs_mm)).abs();
-            err += (mm_diff - 3).max(0) * 5;
+    if let Some(ref ob) = obs.observed_buffs {
+        if ob.is_high_confidence() {
+            let b = &candidate.buffs;
+            err += (i64::from(b.inner_quiet) - i64::from(ob.inner_quiet)).abs() * 30;
+            err += (i64::from(b.muscle_memory) - i64::from(ob.muscle_memory)).abs() * 35;
+            err += (i64::from(b.manipulation) - i64::from(ob.manipulation)).abs() * 35;
+            err += (i64::from(b.waste_not) - i64::from(ob.waste_not)).abs() * 35;
+            err += (i64::from(b.veneration) - i64::from(ob.veneration)).abs() * 40;
+            err += (i64::from(b.innovation) - i64::from(ob.innovation)).abs() * 40;
+            err += (i64::from(b.great_strides) - i64::from(ob.great_strides)).abs() * 35;
+            if b.heart_and_soul_active != ob.heart_and_soul_active {
+                err += 40;
+            }
+            if b.trained_perfection_active != ob.trained_perfection_active {
+                err += 40;
+            }
+            if b.expedience != ob.expedience {
+                err += 35;
+            }
+            err += (i64::from(b.final_appraisal) - i64::from(ob.final_appraisal)).abs() * 35;
+            err += (i64::from(candidate.steady_hand_left) - i64::from(ob.cosmic_steady_hand)).abs()
+                * 40;
+            let cand_mm = candidate.material_miracle_left;
+            let obs_mm = ob.material_miracle;
+            if (cand_mm > 0) != (obs_mm > 0) {
+                err += 45;
+            } else if cand_mm > 0 {
+                let mm_diff = (i64::from(cand_mm) - i64::from(obs_mm)).abs();
+                err += (mm_diff - 3).max(0) * 5;
+            }
+        } else if ob.has_confident_inner_quiet() {
+            let obs_iq = ob
+                .slots
+                .iter()
+                .filter(|s| s.kind == CraftingBuffKind::InnerQuiet && s.value.is_some())
+                .max_by(|a, b| {
+                    let sa = a.name_score * 0.65 + a.value_confidence * 0.35;
+                    let sb = b.name_score * 0.65 + b.value_confidence * 0.35;
+                    sa.total_cmp(&sb)
+                })
+                .and_then(|s| s.value)
+                .unwrap_or(ob.inner_quiet)
+                .min(10);
+            err += (i64::from(candidate.buffs.inner_quiet) - i64::from(obs_iq)).abs() * 30;
         }
     }
     err

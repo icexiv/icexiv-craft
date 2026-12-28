@@ -6575,31 +6575,41 @@ pub fn chart_points_from_craft_log(session: &CraftLogSession) -> Vec<ChartPoint>
     pts
 }
 
-fn resolve_action_keybind_and_rect(
+pub(crate) fn resolve_action_keybind_and_rect(
     action: ExpertAction,
     table: Option<&SkillDispatchTable>,
 ) -> (Option<String>, Option<PixelRect>) {
-    let disp = table.map(|t| t.get(action));
-    match disp {
-        Some(ActionDispatch::Keybind {
+    let Some(t) = table else {
+        return (None, None);
+    };
+    match t.get(action) {
+        ActionDispatch::Keybind {
             shortcut,
+            bar,
             projected_rect,
             ..
-        }) => (Some(shortcut.to_string()), *projected_rect),
-        Some(ActionDispatch::HotbarClick {
+        } => {
+            let visible_rect = if *bar == 255 || t.is_hotbar_hud_visible(*bar) {
+                *projected_rect
+            } else {
+                None
+            };
+            (Some(shortcut.to_string()), visible_rect)
+        }
+        ActionDispatch::HotbarClick {
             bar: 255,
             slot,
             projected_rect,
-        }) => (Some(format!("特殊{}", slot + 1)), Some(*projected_rect)),
-        Some(ActionDispatch::HotbarClick {
+        } => (Some(format!("特殊{}", slot + 1)), Some(*projected_rect)),
+        ActionDispatch::HotbarClick {
             bar,
             slot,
             projected_rect,
-        }) => (
+        } => (
             Some(format!("栏{}-{}", bar + 1, slot + 1)),
             Some(*projected_rect),
         ),
-        _ => (None, None),
+        ActionDispatch::Missing => (None, None),
     }
 }
 

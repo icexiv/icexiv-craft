@@ -18,6 +18,8 @@
 - 暂停监控时自动休眠浮层、取消后台求解并清空本地 API 状态，降低待机与暂停时的 CPU 占用 ([80f8afb](https://github.com/icexiv/icexiv-craft/commit/80f8afb))
 
 ### 修复
+- 修复 Windows 浮层窗口 Z 序、GDI 设备上下文清理、前台窗口提示锁存与 `RetryOverlay` 自动重建，提升切换窗口后的浮层可见性与稳定性 ([f301c2d](https://github.com/icexiv/icexiv-craft/commit/f301c2d))
+- 修复工次 OCR 区域截断与备选工次连续性消歧、高光背景下内静层数识别与单槽自愈、同工次状态分歧同步，以及窗口化或隐藏热键栏场景下热键栏 GCD 检测看门狗自动降级
 - 区分需品质普通配方与收藏品配方的目标品质判定及界面显示 ([940336b](https://github.com/icexiv/icexiv-craft/commit/940336b))
 - 强化 FF14 窗口白名单校验并在绑定后持续复核，避免误绑终端或其它应用窗口 ([36339c9](https://github.com/icexiv/icexiv-craft/commit/36339c9))
 - 优化浮层脏检查、锁定配方查询、非阻塞停止监控与界面重绘节流，降低空载与后台开销 ([66f6e1f](https://github.com/icexiv/icexiv-craft/commit/66f6e1f))

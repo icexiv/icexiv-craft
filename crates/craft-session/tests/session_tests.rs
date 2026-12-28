@@ -9,7 +9,10 @@ use craft_sim::{
     ExpertState, LowWinrateSeverity, RecipeMatchSource, damaged_waterway_component_preset,
     evaluate_low_winrate_alert, handle_material_preset,
 };
-use vision::{ObservedCraftingBuffs, SynthesisObservation, ValuePair};
+use vision::{
+    BuffSlotLayout, CraftingBuffKind, ObservedBuffSlot, ObservedCraftingBuffs,
+    SynthesisObservation, ValuePair,
+};
 
 fn owner_wvr_profile() -> CrafterProfile {
     CrafterProfile {
@@ -1330,5 +1333,162 @@ fn tracker_same_step_tricks_divergence_syncs_condition_cp_and_iq_without_corrupt
         tracker.state().buffs.careful_observation_charges,
         2,
         "clamped-step P/Q/D movement must NOT steal CarefulObservation charges"
+    );
+}
+
+#[test]
+fn tracker_step_alternatives_continuity_tie_breaker_rescues_clamped_and_implausible_steps() {
+    let mut prof = owner_wvr_profile();
+    prof.cp = 668;
+    prof.set_specialist(true);
+    let spec = damaged_waterway_component_preset(&prof);
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+
+    // Lock mid-craft at Step #53
+    let obs_s53 = SynthesisObservation {
+        window_open: true,
+        step: Some(53),
+        durability: Some(ValuePair::new(25, 60)),
+        progress: Some(ValuePair::new(2740, spec.max_progress)),
+        quality: Some(ValuePair::new(4000, spec.max_quality)),
+        cp: Some(ValuePair::new(480, 668)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: None,
+        confidence: 0.95,
+    };
+    assert!(tracker.ingest_observation(&obs_s53));
+    assert_eq!(tracker.state().step, 53);
+
+    // Case 1: Regression (raw step clipped to 5) with step_alternatives containing both prev (53) and prev+1 (54) -> prefers prev+1 (54).
+    let obs_clipped_to_5 = SynthesisObservation {
+        step: Some(5),
+        durability: Some(ValuePair::new(15, 60)),
+        quality: Some(ValuePair::new(4975, spec.max_quality)),
+        cp: Some(ValuePair::new(462, 668)),
+        ..obs_s53.clone()
+    };
+    let san_regress_next =
+        tracker.sanitize_observation_with_step_alternatives(&obs_clipped_to_5, &[53, 54]);
+    assert_eq!(
+        san_regress_next.step,
+        Some(54),
+        "regression must prefer prev_step + 1 over prev_step in step_alternatives"
+    );
+
+    // Case 2: Regression with only prev_step (53) in step_alternatives -> keeps prev_step (53).
+    let san_regress_prev =
+        tracker.sanitize_observation_with_step_alternatives(&obs_clipped_to_5, &[53]);
+    assert_eq!(san_regress_prev.step, Some(53));
+
+    // Case 3: Implausible forward jump (> +2, e.g. 53 -> 84) with prev_step + 1 (54) in step_alternatives -> rescues to 54.
+    let obs_jump_84 = SynthesisObservation {
+        step: Some(84),
+        durability: Some(ValuePair::new(15, 60)),
+        quality: Some(ValuePair::new(4975, spec.max_quality)),
+        cp: Some(ValuePair::new(462, 668)),
+        ..obs_s53.clone()
+    };
+    let san_jump = tracker.sanitize_observation_with_step_alternatives(&obs_jump_84, &[54]);
+    assert_eq!(
+        san_jump.step,
+        Some(54),
+        "implausible jump > +2 must rescue to prev_step + 1 when present in step_alternatives"
+    );
+
+    // Case 4: Missing primary step (None) with prev_step + 1 (54) in step_alternatives -> rescues to 54.
+    let obs_none_step = SynthesisObservation {
+        step: None,
+        durability: Some(ValuePair::new(15, 60)),
+        quality: Some(ValuePair::new(4975, spec.max_quality)),
+        cp: Some(ValuePair::new(462, 668)),
+        ..obs_s53.clone()
+    };
+    let san_none = tracker.sanitize_observation_with_step_alternatives(&obs_none_step, &[54]);
+    assert_eq!(san_none.step, Some(54));
+
+    // Case 5: Full ingest_observation_with_step_alternatives advances tracker cleanly from 53 -> 54 without arming a bogus jump.
+    assert!(tracker.ingest_observation_with_step_alternatives(&obs_clipped_to_5, &[54]));
+    assert_eq!(tracker.state().step, 54);
+    assert_eq!(tracker.state().durability, 15);
+    assert_eq!(tracker.state().quality, 4975);
+}
+
+#[test]
+fn tracker_inner_quiet_self_heal_uses_slot_confidence_despite_unrecognized_slots() {
+    let mut prof = owner_wvr_profile();
+    prof.cp = 668;
+    prof.set_specialist(true);
+    let spec = damaged_waterway_component_preset(&prof);
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+
+    let obs_open = SynthesisObservation {
+        window_open: true,
+        step: Some(20),
+        durability: Some(ValuePair::new(30, 60)),
+        progress: Some(ValuePair::new(2000, spec.max_progress)),
+        quality: Some(ValuePair::new(4000, spec.max_quality)),
+        cp: Some(ValuePair::new(500, 668)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            inner_quiet: 4,
+            confidence: 0.92,
+            ..Default::default()
+        }),
+        confidence: 0.95,
+    };
+    assert!(tracker.ingest_confirmed_observation(&obs_open));
+    assert_eq!(tracker.state().buffs.inner_quiet, 4);
+
+    // Unrelated buff slot is unrecognized (unrecognized_slots == 1, overall panel confidence == 0.42 < 0.58),
+    // so `is_high_confidence()` is FALSE, while InnerQuiet slot itself is confident (`has_confident_inner_quiet() == true`).
+    let mut partial_confident_iq = ObservedCraftingBuffs {
+        inner_quiet: 8,
+        unrecognized_slots: 1,
+        confidence: 0.42,
+        slots: vec![ObservedBuffSlot {
+            row: 0,
+            col: 0,
+            kind: CraftingBuffKind::InnerQuiet,
+            label_cn: "内静".to_string(),
+            value: Some(8),
+            name_score: 0.80,
+            value_confidence: 0.78,
+            layout: BuffSlotLayout::default_at(0, 0),
+        }],
+        ..Default::default()
+    };
+    assert!(!partial_confident_iq.is_high_confidence());
+    assert!(partial_confident_iq.has_confident_inner_quiet());
+
+    let obs_iq8 = SynthesisObservation {
+        observed_buffs: Some(partial_confident_iq.clone()),
+        ..obs_open.clone()
+    };
+    assert!(tracker.ingest_confirmed_observation(&obs_iq8));
+    assert_eq!(
+        tracker.state().buffs.inner_quiet,
+        8,
+        "confident InnerQuiet slot must self-heal even when unrelated buff slots lower overall panel confidence"
+    );
+
+    // Conversely, a low-confidence noisy InnerQuiet digit on an unconfident panel must NOT overwrite IQ!
+    partial_confident_iq.inner_quiet = 3;
+    partial_confident_iq.slots[0].value = Some(3);
+    partial_confident_iq.slots[0].name_score = 0.56;
+    partial_confident_iq.slots[0].value_confidence = 0.20;
+    assert!(!partial_confident_iq.is_high_confidence());
+    assert!(!partial_confident_iq.has_confident_inner_quiet());
+
+    let obs_noisy_iq3 = SynthesisObservation {
+        observed_buffs: Some(partial_confident_iq),
+        ..obs_open
+    };
+    let _ = tracker.ingest_confirmed_observation(&obs_noisy_iq3);
+    assert_eq!(
+        tracker.state().buffs.inner_quiet,
+        8,
+        "low-confidence InnerQuiet digit must NOT overwrite tracked InnerQuiet"
     );
 }

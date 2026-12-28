@@ -12499,4 +12499,534 @@ mod tests {
         );
         assert_eq!(r_to2.casting_transition.gate_phase, TurnGatePhase::Settled);
     }
+
+    #[test]
+    fn item841_pipeline_step_alternatives_continuity_rescue_end_to_end() {
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5300,
+            control: 5100,
+            cp: 668,
+            manipulation: true,
+            heart_and_soul: true,
+            quick_innovation: true,
+            food: None,
+            potion: None,
+            splendorous_good_bonus: false,
+        };
+        let mut spec = damaged_waterway_component_preset(&profile);
+        spec.specialist = true;
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: Some(spec.clone()),
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 1,
+            reset_seq: 0,
+            local_api: None,
+        };
+
+        let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 0);
+        let obs_s53 = SynthesisObservation {
+            window_open: true,
+            step: Some(53),
+            durability: Some(ValuePair::new(25, 60)),
+            progress: Some(ValuePair::new(2740, spec.max_progress)),
+            quality: Some(ValuePair::new(4000, spec.max_quality)),
+            cp: Some(ValuePair::new(480, 668)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.96,
+        };
+        let r0 = pipeline
+            .ingest_sample_with_duty_and_step_alternatives(
+                "mock",
+                "FFXIV",
+                obs_s53.clone(),
+                &[],
+                None,
+                None,
+                None,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("open step 53");
+        assert_eq!(r0.tracked_state.step, 53);
+
+        // Two consecutive frames where raw step OCR regresses to 5 (clipped '4'),
+        // while `step_alternatives` carries 54 (`prev_step + 1`).
+        let obs_clipped_5 = SynthesisObservation {
+            step: Some(5),
+            durability: Some(ValuePair::new(15, 60)),
+            quality: Some(ValuePair::new(4975, spec.max_quality)),
+            cp: Some(ValuePair::new(462, 668)),
+            ..obs_s53
+        };
+        let r1 = pipeline
+            .ingest_sample_with_duty_and_step_alternatives(
+                "mock",
+                "FFXIV",
+                obs_clipped_5.clone(),
+                &[54],
+                None,
+                None,
+                None,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_100,
+                None,
+            )
+            .expect("clipped f1");
+        assert_eq!(
+            r1.tracked_state.step, 53,
+            "1st frame must wait for 2-frame step_advance_streak"
+        );
+
+        let r2 = pipeline
+            .ingest_sample_with_duty_and_step_alternatives(
+                "mock",
+                "FFXIV",
+                obs_clipped_5,
+                &[54],
+                None,
+                None,
+                None,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_200,
+                None,
+            )
+            .expect("clipped f2");
+        assert_eq!(
+            r2.tracked_state.step, 54,
+            "step_alternatives=[54] must rescue clipped step 5 -> 54 end-to-end in LiveCopilotPipeline"
+        );
+        assert_eq!(r2.tracked_state.durability, 15);
+        assert_eq!(r2.tracked_state.quality, 4975);
+    }
+
+    #[test]
+    fn item841_watchdog_force_demote_locks_real_hotbar_gcd_detector() {
+        use vision::{ActionDispatch, HotbarGcdDetector, SkillDispatchTable};
+
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5300,
+            control: 5100,
+            cp: 668,
+            manipulation: true,
+            heart_and_soul: true,
+            quick_innovation: true,
+            food: None,
+            potion: None,
+            splendorous_good_bonus: false,
+        };
+        let mut spec = damaged_waterway_component_preset(&profile);
+        spec.specialist = true;
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: Some(spec.clone()),
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 1,
+            reset_seq: 0,
+            local_api: None,
+        };
+
+        // Construct a real HotbarGcdDetector with 4 visible in-frame slots and warm up its baseline.
+        let mk_slot = |idx: u8| ActionDispatch::HotbarClick {
+            bar: 0,
+            slot: idx,
+            projected_rect: ffprofile::PixelRect::new(
+                100.0 + f32::from(idx) * 60.0,
+                800.0,
+                48.0,
+                48.0,
+            ),
+        };
+        let table = SkillDispatchTable::from_entries(
+            DoHJob::Wvr,
+            (1371, 1000),
+            vec![
+                (ExpertAction::BasicSynthesis, mk_slot(0)),
+                (ExpertAction::CarefulSynthesis, mk_slot(1)),
+                (ExpertAction::BasicTouch, mk_slot(2)),
+                (ExpertAction::Veneration, mk_slot(3)),
+            ],
+        );
+        let mut gcd_detector = Some(HotbarGcdDetector::from_dispatch_table(&table));
+        let bright_frame =
+            image::RgbaImage::from_pixel(1371, 1000, image::Rgba([210, 210, 210, 255]));
+        let dim_frame = image::RgbaImage::from_pixel(1371, 1000, image::Rgba([70, 70, 70, 255]));
+        let _ = gcd_detector
+            .as_mut()
+            .unwrap()
+            .observe_frame(&bright_frame, Some(668));
+        let g_warm = gcd_detector
+            .as_mut()
+            .unwrap()
+            .observe_frame(&bright_frame, Some(668));
+        assert!(g_warm.baseline_ready);
+        assert!(!g_warm.gcd_active);
+
+        let mk_obs = |step: u16, dur: u32, prog: u32| SynthesisObservation {
+            window_open: true,
+            step: Some(step),
+            durability: Some(ValuePair::new(dur, 60)),
+            progress: Some(ValuePair::new(prog, spec.max_progress)),
+            quality: Some(ValuePair::new(0, spec.max_quality)),
+            cp: Some(ValuePair::new(668, 668)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.96,
+        };
+
+        let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 0);
+        // Open craft in GcdDriven mode using live detector output.
+        let g0 = gcd_detector
+            .as_mut()
+            .unwrap()
+            .observe_frame(&bright_frame, Some(668));
+        let _ = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                mk_obs(1, 60, 0),
+                None,
+                Some(g0),
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("open");
+        runtime::sync_gcd_detector_with_pipeline(&mut pipeline, &mut gcd_detector);
+        assert!(!gcd_detector.as_ref().unwrap().is_demoted());
+
+        // Trigger 2 MissedGcdSync transitions (steps 1 -> 2 -> 3 while hotbar stays bright).
+        for (step, dur, prog, t1, t2) in [
+            (2u16, 50u32, 900u32, 1_200u64, 1_300u64),
+            (3u16, 40u32, 1800u32, 1_600u64, 1_700u64),
+        ] {
+            for ts in [t1, t2] {
+                let g = gcd_detector
+                    .as_mut()
+                    .unwrap()
+                    .observe_frame(&bright_frame, Some(668));
+                let _ = pipeline
+                    .ingest_sample(
+                        "mock",
+                        "FFXIV",
+                        mk_obs(step, dur, prog),
+                        None,
+                        Some(g),
+                        2.0,
+                        1.0,
+                        (1371, 1000),
+                        None,
+                        SynthesisWindowRois::default(),
+                        Some(true),
+                        ExpBarReading::default(),
+                        false,
+                        None,
+                        &worker_cfg,
+                        None,
+                        ts,
+                        None,
+                    )
+                    .expect("miss step");
+                runtime::sync_gcd_detector_with_pipeline(&mut pipeline, &mut gcd_detector);
+            }
+        }
+
+        // Production sync helper MUST have called `det.force_demote()`.
+        let det = gcd_detector.as_mut().unwrap();
+        assert!(
+            det.is_demoted(),
+            "watchdog demotion must call HotbarGcdDetector::force_demote()"
+        );
+        // Subsequent frames (bright or dimmed) must permanently report baseline_ready == false & gcd_active == false.
+        let g_after_bright = det.observe_frame(&bright_frame, Some(668));
+        assert!(!g_after_bright.baseline_ready);
+        assert!(!g_after_bright.gcd_active);
+        let g_after_dim = det.observe_frame(&dim_frame, Some(668));
+        assert!(!g_after_dim.baseline_ready);
+        assert!(!g_after_dim.gcd_active);
+    }
+
+    #[test]
+    fn item841_settled_inner_quiet_self_heals_with_low_non_iq_slot_confidence() {
+        use std::cell::Cell;
+        use vision::{BuffSlotLayout, CraftingBuffKind, ObservedBuffSlot, ObservedCraftingBuffs};
+
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5300,
+            control: 5100,
+            cp: 668,
+            manipulation: true,
+            heart_and_soul: true,
+            quick_innovation: true,
+            food: None,
+            potion: None,
+            splendorous_good_bonus: false,
+        };
+        let mut spec = damaged_waterway_component_preset(&profile);
+        spec.specialist = true;
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: Some(spec.clone()),
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 1,
+            reset_seq: 0,
+            local_api: None,
+        };
+
+        let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 0);
+        let solve_count = Cell::new(0usize);
+        let on_solve = |_s: u16| solve_count.set(solve_count.get() + 1);
+
+        let obs_iq4 = SynthesisObservation {
+            window_open: true,
+            step: Some(54),
+            durability: Some(ValuePair::new(15, 60)),
+            progress: Some(ValuePair::new(2740, spec.max_progress)),
+            quality: Some(ValuePair::new(4975, spec.max_quality)),
+            cp: Some(ValuePair::new(466, 668)),
+            condition: Some(CraftCondition::Sturdy),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs {
+                inner_quiet: 4,
+                confidence: 0.94,
+                ..Default::default()
+            }),
+            confidence: 0.96,
+        };
+        let r0 = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_iq4.clone(),
+                None,
+                None,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_000,
+                Some(&on_solve),
+            )
+            .expect("open iq4");
+        assert_eq!(r0.tracked_state.buffs.inner_quiet, 4);
+        assert_eq!(solve_count.get(), 1);
+
+        // Panel has an unrelated unrecognized buff slot (unrecognized_slots == 1, overall confidence == 0.42),
+        // so `is_high_confidence()` is FALSE, while InnerQuiet 8 slot is confident (`has_confident_inner_quiet() == true`).
+        let partial_iq8 = ObservedCraftingBuffs {
+            inner_quiet: 8,
+            unrecognized_slots: 1,
+            confidence: 0.42,
+            slots: vec![ObservedBuffSlot {
+                row: 0,
+                col: 0,
+                kind: CraftingBuffKind::InnerQuiet,
+                label_cn: "内静".to_string(),
+                value: Some(8),
+                name_score: 0.82,
+                value_confidence: 0.80,
+                layout: BuffSlotLayout::default_at(0, 0),
+            }],
+            ..Default::default()
+        };
+        assert!(!partial_iq8.is_high_confidence());
+        assert!(partial_iq8.has_confident_inner_quiet());
+
+        let obs_iq8 = SynthesisObservation {
+            observed_buffs: Some(partial_iq8),
+            ..obs_iq4
+        };
+        // Frame 1: debounced, stays at IQ 4 with 0 re-solves
+        let r1 = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_iq8.clone(),
+                None,
+                None,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_100,
+                Some(&on_solve),
+            )
+            .expect("iq8 f1");
+        assert_eq!(r1.tracked_state.buffs.inner_quiet, 4);
+        assert_eq!(solve_count.get(), 1);
+
+        // Frame 2: 2-frame settled divergence confirmed -> self-heals IQ 4 -> 8 and re-solves!
+        let r2 = pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_iq8,
+                None,
+                None,
+                2.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_200,
+                Some(&on_solve),
+            )
+            .expect("iq8 f2");
+        assert_eq!(
+            r2.tracked_state.buffs.inner_quiet, 8,
+            "confident InnerQuiet slot must self-heal in Settled even when unrelated buff slots lower panel confidence"
+        );
+        assert_eq!(solve_count.get(), 2);
+    }
+
+    #[test]
+    fn item841_hidden_hotbar_excluded_from_gcd_and_overlay_highlight() {
+        use vision::{ActionDispatch, HotbarGcdDetector, SkillDispatchTable};
+
+        let visible_rect = ffprofile::PixelRect::new(200.0, 800.0, 48.0, 48.0);
+        let hidden_rect = ffprofile::PixelRect::new(260.0, 800.0, 48.0, 48.0);
+        let shortcut_vis = ffprofile::Shortcut {
+            key: icexiv_data::dat::XivKeyCode(0x31), // '1'
+            modifiers: icexiv_data::dat::KeyModifiers::default(),
+        };
+        let shortcut_hid = ffprofile::Shortcut {
+            key: icexiv_data::dat::XivKeyCode(0x32), // '2'
+            modifiers: icexiv_data::dat::KeyModifiers::default(),
+        };
+
+        let table = SkillDispatchTable::from_entries(
+            DoHJob::Wvr,
+            (1920, 1080),
+            vec![
+                (
+                    ExpertAction::BasicSynthesis,
+                    ActionDispatch::Keybind {
+                        shortcut: shortcut_vis,
+                        bar: 0,
+                        slot: 0,
+                        projected_rect: Some(visible_rect),
+                    },
+                ),
+                (
+                    ExpertAction::BasicTouch,
+                    ActionDispatch::Keybind {
+                        shortcut: shortcut_hid,
+                        bar: 1,
+                        slot: 0,
+                        projected_rect: Some(hidden_rect),
+                    },
+                ),
+            ],
+        )
+        .with_hotbar_hud_visibility(0, true)
+        .with_hotbar_hud_visibility(1, false);
+
+        // 1. HotbarGcdDetector excludes hidden hotbar 1 and keeps visible hotbar 0.
+        let det = HotbarGcdDetector::from_dispatch_table(&table);
+        assert_eq!(det.slot_count(), 1);
+        assert!(det.slots().all(|s| s.bar == 0));
+
+        // 2. Helper UI keybind/overlay resolver preserves keybind label on hidden bar
+        //    but suppresses its projected overlay highlight rect!
+        let (kb_vis, rect_vis) =
+            state::resolve_action_keybind_and_rect(ExpertAction::BasicSynthesis, Some(&table));
+        assert!(kb_vis.is_some());
+        assert_eq!(rect_vis, Some(visible_rect));
+
+        let (kb_hid, rect_hid) =
+            state::resolve_action_keybind_and_rect(ExpertAction::BasicTouch, Some(&table));
+        assert!(kb_hid.is_some());
+        assert_eq!(
+            rect_hid, None,
+            "hidden hotbar keybind must keep keybind label but suppress overlay highlight rect"
+        );
+    }
 }

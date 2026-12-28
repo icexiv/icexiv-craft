@@ -679,12 +679,60 @@ impl LiveCopilotPipeline {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn ingest_sample_with_duty(
         &mut self,
         backend_name: &str,
         window_title: &str,
         obs: SynthesisObservation,
+        condition_classification: Option<ConditionClassification>,
+        hotbar_gcd: Option<HotbarGcdReading>,
+        duty_steady_hand: Option<DutySteadyHandObservation>,
+        capture_ms: f32,
+        read_ms: f32,
+        frame_size: (u32, u32),
+        synthesis_window_rect: Option<PixelRect>,
+        synthesis_rois: SynthesisWindowRois,
+        buff_panel_empty: Option<bool>,
+        exp_bar: ExpBarReading,
+        dat_reloaded: bool,
+        reloaded_snapshot: Option<FfxivProfileSnapshot>,
+        cfg: &SharedWorkerConfig,
+        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        ts_ms: u64,
+        on_solve_start: Option<&dyn Fn(u16)>,
+    ) -> Result<RuntimeSamplePayload, String> {
+        self.ingest_sample_with_duty_and_step_alternatives(
+            backend_name,
+            window_title,
+            obs,
+            &[],
+            condition_classification,
+            hotbar_gcd,
+            duty_steady_hand,
+            capture_ms,
+            read_ms,
+            frame_size,
+            synthesis_window_rect,
+            synthesis_rois,
+            buff_panel_empty,
+            exp_bar,
+            dat_reloaded,
+            reloaded_snapshot,
+            cfg,
+            rl_model,
+            ts_ms,
+            on_solve_start,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_sample_with_duty_and_step_alternatives(
+        &mut self,
+        backend_name: &str,
+        window_title: &str,
+        obs: SynthesisObservation,
+        step_alternatives: &[u16],
         condition_classification: Option<ConditionClassification>,
         hotbar_gcd: Option<HotbarGcdReading>,
         duty_steady_hand: Option<DutySteadyHandObservation>,
@@ -881,7 +929,9 @@ impl LiveCopilotPipeline {
         // 1b. Physics sanity preview for spec lookup & gate evaluation, preserving `raw_obs`
         //     so tracker only runs on confirmed transitions or initial lock.
         let raw_obs = obs;
-        let obs = self.tracker.sanitize_observation(&raw_obs);
+        let obs = self
+            .tracker
+            .sanitize_observation_with_step_alternatives(&raw_obs, step_alternatives);
 
         // 2. Update recipe spec from pinned manual override or live observation limits.
         //    Manual stats / CP / toggle edits unconditionally overwrite `spec` (higher OR lower)
@@ -1138,7 +1188,20 @@ impl LiveCopilotPipeline {
             .map(|p| p.max)
             .filter(|&m| m > 0)
             .unwrap_or(self.tracker.spec().max_progress);
-        let raw_step_eff = raw_obs.step.unwrap_or(prev_state.step);
+        let raw_step_eff = {
+            let raw_implausible = match raw_obs.step {
+                None => true,
+                Some(s) => s < prev_state.step || s > prev_state.step.saturating_add(2),
+            };
+            if raw_implausible
+                && !step_alternatives.is_empty()
+                && let Some(rescued) = obs.step
+            {
+                rescued
+            } else {
+                raw_obs.step.unwrap_or(prev_state.step)
+            }
+        };
         let step_diff_for_term = raw_step_eff.saturating_sub(prev_state.step);
         let dur_zero_physically_valid = raw_obs.durability.is_some_and(|d| {
             d.current == 0
@@ -1496,7 +1559,10 @@ impl LiveCopilotPipeline {
         if should_ingest_tracker {
             if self
                 .tracker
-                .ingest_confirmed_observation(&ingest_obs_for_tracker)
+                .ingest_confirmed_observation_with_step_alternatives(
+                    &ingest_obs_for_tracker,
+                    step_alternatives,
+                )
             {
                 state_changed = true;
             }
@@ -1507,7 +1573,7 @@ impl LiveCopilotPipeline {
             if obs
                 .observed_buffs
                 .as_ref()
-                .is_none_or(|b| !b.is_high_confidence())
+                .is_none_or(|b| !b.is_high_confidence() && !b.has_confident_inner_quiet())
                 && buff_panel_empty == Some(true)
                 && !self.tracker.state().active_buff_capsules().is_empty()
             {
@@ -1905,12 +1971,30 @@ fn detect_settled_state_divergence(
         .filter(|&d| d < prev.durability && prev.durability.saturating_sub(d) <= 20);
     let pqd_moved = progress.is_some() || quality.is_some() || durability.is_some();
 
-    // (d) High-confidence observed_buffs.inner_quiet differs from prev_state.buffs.inner_quiet.
+    // (d) Confident observed_buffs.inner_quiet differs from prev_state.buffs.inner_quiet:
+    //     accept either full high-confidence panel (which also catches IQ -> 0) OR a confident
+    //     single InnerQuiet slot via `has_confident_inner_quiet()` (unaffected by unrelated low-score slots).
     let inner_quiet = obs
         .observed_buffs
         .as_ref()
-        .filter(|b| b.is_high_confidence())
-        .map(|b| b.inner_quiet.min(10))
+        .filter(|b| b.is_high_confidence() || b.has_confident_inner_quiet())
+        .map(|b| {
+            if b.is_high_confidence() {
+                b.inner_quiet.min(10)
+            } else {
+                b.slots
+                    .iter()
+                    .filter(|s| s.kind == CraftingBuffKind::InnerQuiet && s.value.is_some())
+                    .max_by(|a, b| {
+                        let sa = a.name_score * 0.65 + a.value_confidence * 0.35;
+                        let sb = b.name_score * 0.65 + b.value_confidence * 0.35;
+                        sa.total_cmp(&sb)
+                    })
+                    .and_then(|s| s.value)
+                    .unwrap_or(b.inner_quiet)
+                    .min(10)
+            }
+        })
         .filter(|&iq| iq != prev.buffs.inner_quiet);
 
     let buff_sig = obs.observed_buffs.as_ref().map_or(0u64, |b| {
@@ -2052,6 +2136,24 @@ fn lock_same_step_pqd(obs: &mut SynthesisObservation, prev: &ExpertState) {
     }
     if let Some(ref mut d) = obs.durability {
         d.current = u32::from(prev.durability).min(d.max);
+    }
+}
+
+/// Apply pending GCD detector lifecycle actions emitted by `LiveCopilotPipeline`'s health watchdog:
+/// `force_demote()` permanently locks the current detector instance to `StepOnly`, whereas
+/// `reset_baselines()` clears learned brightness baselines without demoting.
+pub(crate) fn sync_gcd_detector_with_pipeline(
+    pipeline: &mut LiveCopilotPipeline,
+    gcd_detector: &mut Option<HotbarGcdDetector>,
+) {
+    let force_demote = pipeline.take_need_gcd_force_demote();
+    let baseline_reset = pipeline.take_need_gcd_baseline_reset();
+    if let Some(det) = gcd_detector.as_mut() {
+        if force_demote {
+            det.force_demote();
+        } else if baseline_reset {
+            det.reset_baselines();
+        }
     }
 }
 
@@ -2844,10 +2946,11 @@ fn run_worker_loop(
         };
 
         let synthesis_window_open = read_out.observation.window_open;
-        match pipeline.ingest_sample_with_duty(
+        match pipeline.ingest_sample_with_duty_and_step_alternatives(
             captured.backend_name.as_ref(),
             win_title,
             read_out.observation,
+            &read_out.step_alternatives,
             read_out.condition_classification,
             hotbar_gcd,
             duty_steady_hand,
@@ -2893,17 +2996,7 @@ fn run_worker_loop(
                         payload.duty_action_layout_mode = mode;
                     }
                 }
-                if pipeline.take_need_gcd_force_demote()
-                    && let Some(det) = gcd_detector.as_mut()
-                {
-                    // TODO(Item 841): Call `det.force_demote()` once Worker A adds `HotbarGcdDetector::force_demote()`.
-                    det.reset_baselines();
-                }
-                if pipeline.take_need_gcd_baseline_reset()
-                    && let Some(det) = gcd_detector.as_mut()
-                {
-                    det.reset_baselines();
-                }
+                sync_gcd_detector_with_pipeline(&mut pipeline, &mut gcd_detector);
 
                 if stop.load(Ordering::Relaxed) {
                     break;

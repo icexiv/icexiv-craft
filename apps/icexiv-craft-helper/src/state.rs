@@ -5886,7 +5886,11 @@ impl AppState {
             ExpertSolverEngine::PureRl => TelemetrySolverMode::PureRl,
             ExpertSolverEngine::HeuristicMcts => TelemetrySolverMode::Heuristic,
         };
-        let budget_ms = if has_rl { 50 } else { 180 };
+        let budget_ms = if has_rl {
+            crate::runtime::DEFAULT_RL_SOLVER_BUDGET_MS as u32
+        } else {
+            crate::runtime::DEFAULT_HEURISTIC_SOLVER_BUDGET_MS as u32
+        };
         TelemetrySolverInfo {
             mode,
             strategy: if self.config.speed_auto {
@@ -5896,7 +5900,7 @@ impl AppState {
             },
             speed_pref: self.effective_speed_u(),
             budget_ms,
-            threads: 4,
+            threads: crate::runtime::DEFAULT_SOLVER_THREADS as u8,
             cpu_isa: current_telemetry_cpu_isa(),
             mean_step_ms: 0.0,
             mean_sims_per_step: 0,
@@ -7130,8 +7134,8 @@ fn populate_audit_history_db(db: &HistoryDb) {
         solver_mode: TelemetrySolverMode::RlPuct,
         solver_strategy: TelemetrySolverStrategy::Auto,
         speed_pref: 0.48,
-        budget_ms: 50,
-        solver_threads: 4,
+        budget_ms: crate::runtime::DEFAULT_RL_SOLVER_BUDGET_MS as u32,
+        solver_threads: crate::runtime::DEFAULT_SOLVER_THREADS as u8,
         cpu_isa: current_telemetry_cpu_isa(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         platform: current_platform_slug(),

@@ -1,6 +1,6 @@
 //! Pure-local interactive UI debugging sandbox (`--sim`).
 //!
-//! Drives the real `ExpertOnlineSolver` (`RL-PUCT` 50ms + local `craft-rl-v1` weights when
+//! Drives the real `ExpertOnlineSolver` (`RL-PUCT` 20ms + local `craft-rl-v1` weights when
 //! present, graceful `HeuristicMcts` fallback otherwise), real `ExpertSim` physics + `CN 7.55`
 //! orb transition model (`CalibratedOrbModel::cn_live_755` with 2-Turn Robust HMM), real
 //! `Overlay` HUD pipeline, and an isolated in-memory SQLite `HistoryDb` — strictly zero writes
@@ -252,7 +252,7 @@ impl SimSandbox {
                     rl_model,
                     ExpertSolverConfig {
                         budget_ms,
-                        num_threads: 4,
+                        num_threads: crate::runtime::DEFAULT_SOLVER_THREADS,
                         speed_preference: speed_pref,
                         collectible_goal_mode: goal_mode,
                         seed,
@@ -381,7 +381,11 @@ impl SimSandbox {
 
         let spec = Self::build_recipe_spec(kind, job, profile);
         let state = ExpertState::initial(&spec);
-        let budget = if rl_model.is_some() { 50 } else { 120 };
+        let budget = if rl_model.is_some() {
+            crate::runtime::DEFAULT_RL_SOLVER_BUDGET_MS
+        } else {
+            120
+        };
         let solved = self.solve_state(&state, &spec, rl_model, speed_pref, budget);
         self.push_step_telemetry(&state, &spec, Some(&solved), None, speed_pref);
         self.spec = Some(spec);
@@ -409,7 +413,11 @@ impl SimSandbox {
             .as_ref()
             .and_then(|o| o.recommendations.first().map(|r| r.action))
             .or_else(|| {
-                let budget = if rl_model.is_some() { 50 } else { 120 };
+                let budget = if rl_model.is_some() {
+                    crate::runtime::DEFAULT_RL_SOLVER_BUDGET_MS
+                } else {
+                    120
+                };
                 let out = self.solve_state(&cur_state, &spec, rl_model.clone(), speed_pref, budget);
                 out.recommendations.first().map(|r| r.action)
             });
@@ -435,7 +443,11 @@ impl SimSandbox {
             self.recorded_terminal = true;
             self.build_frame_output(profile, record_now)
         } else {
-            let budget = if rl_model.is_some() { 50 } else { 120 };
+            let budget = if rl_model.is_some() {
+                crate::runtime::DEFAULT_RL_SOLVER_BUDGET_MS
+            } else {
+                120
+            };
             let solved = self.solve_state(&next_state, &spec, rl_model, speed_pref, budget);
             self.push_step_telemetry(&next_state, &spec, Some(&solved), Some(action), speed_pref);
             self.last_solve = Some(solved);
@@ -478,7 +490,11 @@ impl SimSandbox {
             self.last_solve = None;
             self.update_latest_chart_and_history(&state, &spec, None, speed_pref);
         } else {
-            let budget = if rl_model.is_some() { 50 } else { 120 };
+            let budget = if rl_model.is_some() {
+                crate::runtime::DEFAULT_RL_SOLVER_BUDGET_MS
+            } else {
+                120
+            };
             let solved = self.solve_state(&state, &spec, rl_model, speed_pref, budget);
             self.update_latest_chart_and_history(&state, &spec, Some(&solved), speed_pref);
             self.last_solve = Some(solved);
@@ -540,7 +556,11 @@ impl SimSandbox {
         if state.is_terminal(&spec) {
             self.last_solve = None;
         } else {
-            let budget = if rl_model.is_some() { 50 } else { 120 };
+            let budget = if rl_model.is_some() {
+                crate::runtime::DEFAULT_RL_SOLVER_BUDGET_MS
+            } else {
+                120
+            };
             let solved = self.solve_state(&state, &spec, rl_model, speed_pref, budget);
             self.update_latest_chart_and_history(&state, &spec, Some(&solved), speed_pref);
             self.last_solve = Some(solved);
@@ -601,7 +621,11 @@ impl SimSandbox {
         if state.is_terminal(&spec) {
             self.last_solve = None;
         } else {
-            let final_budget = if rl_model.is_some() { 50 } else { 120 };
+            let final_budget = if rl_model.is_some() {
+                crate::runtime::DEFAULT_RL_SOLVER_BUDGET_MS
+            } else {
+                120
+            };
             let solved = self.solve_state(&state, &spec, rl_model, speed_pref, final_budget);
             self.update_latest_chart_and_history(&state, &spec, Some(&solved), speed_pref);
             self.last_solve = Some(solved);
@@ -1211,8 +1235,8 @@ pub fn populate_sim_history_db(db: &HistoryDb) {
         solver_mode: TelemetrySolverMode::RlPuct,
         solver_strategy: TelemetrySolverStrategy::Auto,
         speed_pref: 0.48,
-        budget_ms: 50,
-        solver_threads: 4,
+        budget_ms: crate::runtime::DEFAULT_RL_SOLVER_BUDGET_MS as u32,
+        solver_threads: crate::runtime::DEFAULT_SOLVER_THREADS as u8,
         cpu_isa: crate::state::current_telemetry_cpu_isa(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         platform: current_platform_slug(),

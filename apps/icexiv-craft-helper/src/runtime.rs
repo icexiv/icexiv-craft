@@ -48,6 +48,15 @@ use crate::app_meta::{app_platform_host_config, ffxiv_window_selector};
 
 /// Safety timeout for GCD dimming casting gate (ms).
 const CASTING_GATE_TIMEOUT_MS: u64 = 3_200;
+
+/// Default per-step solver time budget (ms) when RL weights are loaded (`RL-PUCT`).
+pub const DEFAULT_RL_SOLVER_BUDGET_MS: u64 = 20;
+
+/// Default per-step solver time budget (ms) for heuristic MCTS fallback without RL weights.
+pub const DEFAULT_HEURISTIC_SOLVER_BUDGET_MS: u64 = 180;
+
+/// Default solver search worker thread count.
+pub const DEFAULT_SOLVER_THREADS: usize = 4;
 /// `.DAT` / `FFXIV.cfg` `mtime` hot-reload interval.
 const DAT_MTIME_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Background capture polling interval while synthesis window is open (active crafting).
@@ -1609,7 +1618,11 @@ impl LiveCopilotPipeline {
 
         // 5. Solve with `RL-PUCT` (`ExpertSolverEngine::RlPuct`), gracefully falling back to `HeuristicMcts`.
         let effective_engine = ExpertSolverEngine::default_for_weights(rl_model.is_some());
-        let budget_ms = if rl_model.is_some() { 50 } else { 180 };
+        let budget_ms = if rl_model.is_some() {
+            DEFAULT_RL_SOLVER_BUDGET_MS
+        } else {
+            DEFAULT_HEURISTIC_SOLVER_BUDGET_MS
+        };
         let cur_spec = self.tracker.spec();
         let eff_tiers = cur_spec.effective_quality_tiers();
         let eff_weights = cur_spec.effective_utility_weights().as_array();
@@ -1676,7 +1689,7 @@ impl LiveCopilotPipeline {
                         rl_model,
                         ExpertSolverConfig {
                             budget_ms,
-                            num_threads: 4,
+                            num_threads: DEFAULT_SOLVER_THREADS,
                             speed_preference: cfg.speed_preference,
                             collectible_goal_mode: cfg.collectible_goal_mode,
                             ..Default::default()

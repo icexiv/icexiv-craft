@@ -9001,39 +9001,46 @@ mod tests {
             ver_txt.rect
         );
 
-        // 3. Light theme: Changelog modal showing formatted bullets and clickable commit hash pills
+        // 3a. Light theme: Changelog modal (IncomingUpdate tab) using synthetic release notes
+        //     to deterministically verify formatted bullets and clickable commit hash pills.
         let mut modal_state = AppState::audit_live_state(false, false);
         modal_state.incoming_update_release = Some(incoming_release);
         modal_state.updater_state = light_state.updater_state.clone();
         modal_state.update(Message::DismissUpdateCard);
         modal_state.update(Message::OpenChangelogModal(
-            state::ChangelogModalTab::CurrentHistory,
+            state::ChangelogModalTab::IncomingUpdate,
         ));
 
-        let (img_modal, out_modal) = render_audit::render_state_to_image(&mut modal_state, w, h);
-        let modal_texts = render_audit::collect_text_shapes(&out_modal);
+        let (_, out_incoming_modal) = render_audit::render_state_to_image(&mut modal_state, w, h);
+        let incoming_modal_texts = render_audit::collect_text_shapes(&out_incoming_modal);
         assert!(
-            modal_texts.iter().any(|t| t.text == "更新日志"),
+            incoming_modal_texts.iter().any(|t| t.text == "更新日志"),
             "changelog modal header must be visible"
         );
         assert!(
-            modal_texts.iter().any(|t| t.text == "新增"),
-            "changelog modal must render 新增 section"
+            incoming_modal_texts.iter().any(|t| t.text == "新增"),
+            "incoming changelog modal must render 新增 section"
         );
-        let commit_pill = modal_texts
+        assert!(
+            incoming_modal_texts.iter().any(|t| t.text == "修复"),
+            "incoming changelog modal must render 修复 section"
+        );
+        let incoming_commit_pill = incoming_modal_texts
             .iter()
             .find(|t| t.text == "d3b78de")
-            .expect("changelog modal must render clickable commit hash pill d3b78de");
+            .expect("incoming changelog modal must render clickable commit hash pill d3b78de");
         assert!(
-            modal_texts.iter().any(|t| t.text == "62af0d1"),
-            "changelog modal must render clickable commit hash pill 62af0d1"
+            incoming_modal_texts.iter().any(|t| t.text == "66f6e1f"),
+            "incoming changelog modal must render clickable commit hash pill 66f6e1f"
         );
         assert!(
-            modal_texts.iter().any(|t| t.text == "80f8afb"),
-            "changelog modal must render clickable commit hash pill 80f8afb"
+            incoming_modal_texts.iter().any(|t| t.text == "940336b"),
+            "incoming changelog modal must render clickable commit hash pill 940336b"
         );
         assert!(
-            modal_texts.iter().all(|t| !t.text.contains("覆盖层")),
+            incoming_modal_texts
+                .iter()
+                .all(|t| !t.text.contains("覆盖层")),
             "changelog modal must consistently use 浮层 rather than 覆盖层"
         );
 
@@ -9041,7 +9048,7 @@ mod tests {
         let click_ctx = eframe::egui::Context::default();
         crate::theme::setup_fonts(&click_ctx);
         crate::theme::apply_theme(&click_ctx, modal_state.config.theme_mode);
-        let click_pos = commit_pill.rect.center();
+        let click_pos = incoming_commit_pill.rect.center();
         let mut collected_urls: Vec<String> = Vec::new();
         for frame_idx in 0..5 {
             let mut raw = eframe::egui::RawInput {
@@ -9089,6 +9096,90 @@ mod tests {
                 .iter()
                 .any(|u| u == "https://github.com/icexiv/icexiv-craft/commit/d3b78de"),
             "clicking commit hash pill must emit OpenUrl for commit d3b78de, got: {collected_urls:?}"
+        );
+
+        // 3b. Light theme: Real embedded CHANGELOG.md tab renders v0.1.0 cleanly with clickable
+        //     commit hash pills and consistent 浮层 terminology (no brittle historic hash pins).
+        modal_state.update(Message::SetChangelogModalTab(
+            state::ChangelogModalTab::CurrentHistory,
+        ));
+        let (img_modal, out_modal) = render_audit::render_state_to_image(&mut modal_state, w, h);
+        let modal_texts = render_audit::collect_text_shapes(&out_modal);
+        assert!(
+            modal_texts.iter().any(|t| t.text == "更新日志"),
+            "embedded changelog modal header must be visible"
+        );
+        assert!(
+            modal_texts.iter().any(|t| t.text == "v0.1.0"),
+            "embedded changelog modal must render v0.1.0 release badge"
+        );
+        assert!(
+            modal_texts.iter().any(|t| t.text == "新增"),
+            "embedded changelog modal must render 新增 section"
+        );
+        let embedded_commit_pill = modal_texts
+            .iter()
+            .find(|t| changelog::is_commit_hash_label(&t.text))
+            .expect("embedded changelog modal must render at least one clickable commit hash pill");
+        assert!(
+            modal_texts.iter().all(|t| !t.text.contains("覆盖层")),
+            "embedded changelog modal must consistently use 浮层 rather than 覆盖层"
+        );
+
+        // Verify clicking the rendered embedded changelog commit hash pill emits OpenUrl
+        let emb_click_ctx = eframe::egui::Context::default();
+        crate::theme::setup_fonts(&emb_click_ctx);
+        crate::theme::apply_theme(&emb_click_ctx, modal_state.config.theme_mode);
+        let emb_click_pos = embedded_commit_pill.rect.center();
+        let expected_emb_url = format!(
+            "https://github.com/icexiv/icexiv-craft/commit/{}",
+            embedded_commit_pill.text
+        );
+        let mut emb_urls: Vec<String> = Vec::new();
+        for frame_idx in 0..5 {
+            let mut raw = eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(w as f32, h as f32),
+                )),
+                time: Some((frame_idx + 1) as f64 * 0.016),
+                ..Default::default()
+            };
+            match frame_idx {
+                2 => {
+                    raw.events
+                        .push(eframe::egui::Event::PointerMoved(emb_click_pos));
+                    raw.events.push(eframe::egui::Event::PointerButton {
+                        pos: emb_click_pos,
+                        button: eframe::egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: eframe::egui::Modifiers::NONE,
+                    });
+                }
+                3 => {
+                    raw.events
+                        .push(eframe::egui::Event::PointerMoved(emb_click_pos));
+                    raw.events.push(eframe::egui::Event::PointerButton {
+                        pos: emb_click_pos,
+                        button: eframe::egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: eframe::egui::Modifiers::NONE,
+                    });
+                }
+                _ => {}
+            }
+            let out = emb_click_ctx.run(raw, |ctx| {
+                ui::show(ctx, &mut modal_state);
+            });
+            for cmd in out.platform_output.commands {
+                if let eframe::egui::OutputCommand::OpenUrl(open) = cmd {
+                    emb_urls.push(open.url);
+                }
+            }
+        }
+        assert!(
+            emb_urls.iter().any(|u| u == &expected_emb_url),
+            "clicking embedded changelog commit pill must emit OpenUrl {expected_emb_url}, got: {emb_urls:?}"
         );
 
         if let Ok(dump_dir) = std::env::var("ICEXIV_DUMP_FIX824_PNG_DIR") {
@@ -13028,5 +13119,18 @@ mod tests {
             rect_hid, None,
             "hidden hotbar keybind must keep keybind label but suppress overlay highlight rect"
         );
+    }
+
+    #[test]
+    fn default_rl_solver_budget_is_20ms_4t() {
+        assert_eq!(runtime::DEFAULT_RL_SOLVER_BUDGET_MS, 20);
+        assert_eq!(runtime::DEFAULT_HEURISTIC_SOLVER_BUDGET_MS, 180);
+        assert_eq!(runtime::DEFAULT_SOLVER_THREADS, 4);
+
+        let state = AppState::audit_live_state(false, false);
+        state.model_store.clear();
+        let heur_info = state.telemetry_solver_info();
+        assert_eq!(heur_info.budget_ms, 180);
+        assert_eq!(heur_info.threads, 4);
     }
 }

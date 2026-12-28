@@ -96,7 +96,8 @@ jobs:
         run: |
           cargo run --locked -p icexiv-craft-rl --bin model_manifest -- \
             --verify models/manifest.json \
-            --weights-dir staged-weights
+            --weights-dir staged-weights \
+            --release-tag "$RELEASE_TAG"
       - name: Stage release artifacts and verify publish tooling
         run: |
           python3 -m unittest discover -s scripts/tests -v

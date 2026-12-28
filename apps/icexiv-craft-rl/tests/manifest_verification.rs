@@ -10,17 +10,20 @@ use craft_rl::{
     canonical_feature_schema_v1,
 };
 use icexiv_craft_rl::manifest::{
-    MANIFEST_SCHEMA_VERSION, generate_manifest, load_registry, serialize_manifest,
-    validate_capabilities_against_binary, verify_manifest_file, verify_manifest_file_with_options,
-    verify_manifest_struct,
+    MANIFEST_SCHEMA_VERSION, generate_manifest, generate_manifest_with_existing, load_registry,
+    serialize_manifest, validate_capabilities_against_binary, verify_manifest_file,
+    verify_manifest_file_for_release, verify_manifest_file_with_options, verify_manifest_struct,
+    verify_manifest_struct_for_release,
 };
 
-const CANONICAL_EXPECTED: &[(&str, &str, u32, u64, &str)] = &[(
+const CANONICAL_EXPECTED: &[(&str, &str, &str, u32, u64, &str, &str)] = &[(
     "craft-rl-v1",
+    "v1",
     "craft-rl-v1.icxv",
     1,
     522_032,
     "89c2706bff044cdb38f8a70aff5123ea63cb18fae8145d5271f05e482261bf3a",
+    "0521ad1744f066ce",
 )];
 
 fn workspace_root() -> &'static Path {
@@ -189,20 +192,28 @@ fn test_committed_manifest_matches_registry_and_contract() {
         Some("https://github.com/icexiv/icexiv-craft/releases/download")
     );
 
-    for (expected_id, expected_file, expected_abi, expected_size, expected_sha) in
-        CANONICAL_EXPECTED
+    for (
+        expected_id,
+        expected_version,
+        expected_file,
+        expected_abi,
+        expected_size,
+        expected_sha,
+        expected_fnv,
+    ) in CANONICAL_EXPECTED
     {
         let m = verified
             .models
             .iter()
             .find(|m| m.id == *expected_id)
             .unwrap_or_else(|| panic!("missing model {expected_id}"));
-        assert_eq!(m.version, "v1");
+        let expected_tag = format!("model-{}", m.version);
+        assert_eq!(m.version, *expected_version);
         assert_eq!(m.filename, *expected_file);
         assert_eq!(m.abi_version, *expected_abi);
         assert_eq!(m.size_bytes, *expected_size);
         assert_eq!(m.sha256, *expected_sha);
-        assert_eq!(m.fnv1a_64.as_deref(), Some("0521ad1744f066ce"));
+        assert_eq!(m.fnv1a_64.as_deref(), Some(*expected_fnv));
         assert_eq!(m.format, "icxv");
         assert_eq!(m.arch.feature_dim, 128);
         assert_eq!(m.arch.hidden_dim, 192);
@@ -215,7 +226,7 @@ fn test_committed_manifest_matches_registry_and_contract() {
             Some(
                 format!(
                     "https://cdn.icexiv.top/releases/icexiv-craft/{}/{}",
-                    registry.release_tag, expected_file
+                    expected_tag, expected_file
                 )
                 .as_str()
             )
@@ -225,7 +236,7 @@ fn test_committed_manifest_matches_registry_and_contract() {
             Some(
                 format!(
                     "https://github.com/icexiv/icexiv-craft/releases/download/{}/{}",
-                    registry.release_tag, expected_file
+                    expected_tag, expected_file
                 )
                 .as_str()
             )
@@ -420,4 +431,237 @@ suite = "unit-test"
     let mut corrupted = synth_bytes.clone();
     corrupted[128] ^= 0x55;
     assert!(IcxvCheckpoint::from_bytes(&corrupted).is_err());
+}
+
+#[test]
+fn test_multi_model_coexistence_generate_and_tag_filtered_verify() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("artifacts/v1")).expect("mkdir artifacts");
+    std::fs::create_dir_all(root.join("models")).expect("mkdir models");
+    let staged_dir = root.join("staged-weights");
+    std::fs::create_dir_all(&staged_dir).expect("mkdir staged");
+
+    let ckpt_v1 = make_synthetic_icxv_checkpoint(16, 1);
+    let bytes_v1 = ckpt_v1.to_bytes().expect("serialize v1");
+    let path_v1 = root.join("artifacts/v1/craft-rl-v1.icxv");
+    std::fs::write(&path_v1, &bytes_v1).expect("write v1");
+
+    let ckpt_1228 = make_synthetic_icxv_checkpoint(24, 1);
+    let bytes_1228 = ckpt_1228.to_bytes().expect("serialize v1-1228");
+    let path_1228 = root.join("artifacts/v1/craft-rl-v1-1228.icxv");
+    std::fs::write(&path_1228, &bytes_1228).expect("write v1-1228");
+
+    let reg_toml = r#"
+schema_version = 1
+release_tag = "model-v1-1228"
+generated_at = "2026-12-28T12:00:00Z"
+
+[base_mirrors]
+cn_cdn = "https://cdn.icexiv.top/releases/icexiv-craft"
+github_release = "https://github.com/icexiv/icexiv-craft/releases/download"
+
+[[models]]
+id = "craft-rl-v1"
+version = "v1"
+display_name = "Synthetic Craft RL v1"
+summary = "Historical baseline checkpoint"
+released_at = "2026-12-27T21:35:00Z"
+source_path = "artifacts/v1/craft-rl-v1.icxv"
+published_filename = "craft-rl-v1.icxv"
+capabilities = [
+  "expert_puct",
+  "unified_utility",
+  "splendorous_175",
+  "cosmic_steady_hand",
+  "step_penalty_slider",
+  "expected_steps",
+  "auto_speed_mode",
+]
+min_app_version = "0.2.0"
+deprecated = false
+default = false
+
+[models.benchmarks]
+suite = "unit-test-v1"
+
+[[models]]
+id = "craft-rl-v1-1228"
+version = "v1-1228"
+display_name = "Synthetic Craft RL v1-1228"
+summary = "Current hotfix checkpoint"
+released_at = "2026-12-28T12:00:00Z"
+source_path = "artifacts/v1/craft-rl-v1-1228.icxv"
+published_filename = "craft-rl-v1-1228.icxv"
+capabilities = [
+  "expert_puct",
+  "unified_utility",
+  "splendorous_175",
+  "cosmic_steady_hand",
+  "step_penalty_slider",
+  "expected_steps",
+  "auto_speed_mode",
+]
+min_app_version = "0.2.0"
+deprecated = false
+default = true
+
+[models.benchmarks]
+suite = "unit-test-v1-1228"
+"#;
+    let reg_path = root.join("models/registry.toml");
+    std::fs::write(&reg_path, reg_toml).expect("write registry");
+    let registry = load_registry(&reg_path).expect("load registry");
+
+    // 1. Generate multi-model manifest with both local weights present
+    let manifest = generate_manifest(&registry, root, None).expect("generate multi-model manifest");
+    assert_eq!(manifest.default_model_id, "craft-rl-v1-1228");
+    assert_eq!(manifest.models.len(), 2);
+
+    let m_v1 = manifest
+        .models
+        .iter()
+        .find(|m| m.id == "craft-rl-v1")
+        .expect("v1 entry");
+    let m_1228 = manifest
+        .models
+        .iter()
+        .find(|m| m.id == "craft-rl-v1-1228")
+        .expect("v1-1228 entry");
+    assert_eq!(
+        m_v1.urls.cn_cdn.as_deref(),
+        Some("https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.icxv")
+    );
+    assert_eq!(
+        m_v1.urls.github_release.as_deref(),
+        Some("https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.icxv")
+    );
+    assert_eq!(
+        m_1228.urls.cn_cdn.as_deref(),
+        Some("https://cdn.icexiv.top/releases/icexiv-craft/model-v1-1228/craft-rl-v1-1228.icxv")
+    );
+    assert_eq!(
+        m_1228.urls.github_release.as_deref(),
+        Some(
+            "https://github.com/icexiv/icexiv-craft/releases/download/model-v1-1228/craft-rl-v1-1228.icxv"
+        )
+    );
+
+    // 2. Reject generate_manifest when release_tag matches no model version
+    let err = generate_manifest(&registry, root, Some("model-v1-1230")).unwrap_err();
+    assert!(
+        err.contains("does not match any model version"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Remove historical v1 binary and regenerate via --existing-manifest reuse
+    std::fs::remove_file(&path_v1).expect("remove historical local weight");
+    let err = generate_manifest(&registry, root, None).unwrap_err();
+    assert!(
+        err.contains("failed to read weights"),
+        "unexpected error without existing manifest: {err}"
+    );
+    let reused = generate_manifest_with_existing(&registry, root, None, Some(&manifest))
+        .expect("reuse historical entry from existing manifest");
+    assert_eq!(reused, manifest);
+
+    // Existing manifest reuse must reject version/filename mismatch on historical entry
+    let mut mismatched_existing = manifest.clone();
+    mismatched_existing.models[0].filename = "other.icxv".to_string();
+    let err = generate_manifest_with_existing(&registry, root, None, Some(&mismatched_existing))
+        .unwrap_err();
+    assert!(
+        err.contains("filename mismatch"),
+        "unexpected reuse error: {err}"
+    );
+
+    // 4. Write manifest.json and verify with only the current tag's weight in staged-weights
+    let man_path = root.join("models/manifest.json");
+    std::fs::write(&man_path, serialize_manifest(&manifest).unwrap()).expect("write manifest");
+    std::fs::write(staged_dir.join("craft-rl-v1-1228.icxv"), &bytes_1228)
+        .expect("stage current weight");
+
+    verify_manifest_file_for_release(
+        &man_path,
+        &registry,
+        root,
+        Some(&staged_dir),
+        true,
+        Some("model-v1-1228"),
+    )
+    .expect("tag-filtered verification passes with only current tag weight");
+
+    // Unfiltered verification must fail because historical v1 weight is not in staged-weights
+    let err = verify_manifest_file(&man_path, &registry, root, Some(&staged_dir)).unwrap_err();
+    assert!(
+        err.contains("failed to read weights"),
+        "unexpected unfiltered error: {err}"
+    );
+
+    // Unmatched release_tag filter must fail
+    let err = verify_manifest_file_for_release(
+        &man_path,
+        &registry,
+        root,
+        Some(&staged_dir),
+        true,
+        Some("model-v1-1230"),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("does not match any model entry"),
+        "unexpected unmatched-tag error: {err}"
+    );
+
+    // Historical entries must still enforce metadata, ABI, SHA-256 format, and 1:1 URL checks
+    let mut bad_hist_url = manifest.clone();
+    bad_hist_url.models[0].urls.cn_cdn = Some(
+        "https://cdn.icexiv.top/releases/icexiv-craft/model-v1-1228/craft-rl-v1.icxv".to_string(),
+    );
+    let err = verify_manifest_struct_for_release(
+        &bad_hist_url,
+        &registry,
+        root,
+        Some(&staged_dir),
+        true,
+        Some("model-v1-1228"),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("1:1"),
+        "unexpected historical URL error: {err}"
+    );
+
+    let mut bad_hist_sha = manifest.clone();
+    bad_hist_sha.models[0].sha256 = "not-a-sha256".to_string();
+    let err = verify_manifest_struct_for_release(
+        &bad_hist_sha,
+        &registry,
+        root,
+        Some(&staged_dir),
+        true,
+        Some("model-v1-1228"),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("invalid sha256"),
+        "unexpected historical sha error: {err}"
+    );
+
+    // 5. Stray historical .icxv file inside staged-weights must be rejected to prevent contamination
+    std::fs::write(staged_dir.join("craft-rl-v1.icxv"), &bytes_v1)
+        .expect("inject stray historical weight");
+    let err = verify_manifest_file_for_release(
+        &man_path,
+        &registry,
+        root,
+        Some(&staged_dir),
+        true,
+        Some("model-v1-1228"),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("historical weight file"),
+        "unexpected contamination error: {err}"
+    );
 }

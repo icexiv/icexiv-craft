@@ -128,15 +128,29 @@ pub fn validate_capabilities_against_binary(
     capabilities: &[String],
     ckpt: &IcxvCheckpoint,
 ) -> Result<(), String> {
+    validate_capabilities_against_dims(
+        model_id,
+        capabilities,
+        u32::from(ckpt.header.abi_version),
+        usize::from(ckpt.header.feature_dim),
+        usize::from(ckpt.header.num_actions),
+        usize::from(ckpt.header.num_value_logits),
+    )
+}
+
+fn validate_capabilities_against_dims(
+    model_id: &str,
+    capabilities: &[String],
+    abi_version: u32,
+    feature_dim: usize,
+    num_actions: usize,
+    num_value_logits: usize,
+) -> Result<(), String> {
     if capabilities.is_empty() {
         return Err(format!(
             "model {model_id:?}: capabilities list must not be empty"
         ));
     }
-    let abi_version = u32::from(ckpt.header.abi_version);
-    let feature_dim = usize::from(ckpt.header.feature_dim);
-    let num_actions = usize::from(ckpt.header.num_actions);
-    let num_value_logits = usize::from(ckpt.header.num_value_logits);
     if abi_version == 0 || abi_version > MAX_SUPPORTED_ABI {
         return Err(format!(
             "model {model_id:?}: unsupported ICXV abi_version {abi_version} (supported 1..={MAX_SUPPORTED_ABI})"
@@ -181,6 +195,28 @@ pub fn validate_capabilities_against_binary(
     Ok(())
 }
 
+fn is_valid_fnv1a_64(value: &str) -> bool {
+    value.len() == 16
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn load_manifest(path: &Path) -> Result<ModelManifest, String> {
+    let raw =
+        fs::read(path).map_err(|e| format!("failed to read manifest {}: {e}", path.display()))?;
+    if raw.len() > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "manifest {} is {} bytes, exceeding {} byte limit",
+            path.display(),
+            raw.len(),
+            MAX_MANIFEST_BYTES
+        ));
+    }
+    serde_json::from_slice::<ModelManifest>(&raw)
+        .map_err(|e| format!("failed to parse manifest JSON {}: {e}", path.display()))
+}
+
 pub fn load_registry(path: &Path) -> Result<RegistryConfig, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("failed to read registry {}: {e}", path.display()))?;
@@ -192,6 +228,15 @@ pub fn generate_manifest(
     registry: &RegistryConfig,
     repo_root: &Path,
     release_tag_override: Option<&str>,
+) -> Result<ModelManifest, String> {
+    generate_manifest_with_existing(registry, repo_root, release_tag_override, None)
+}
+
+pub fn generate_manifest_with_existing(
+    registry: &RegistryConfig,
+    repo_root: &Path,
+    release_tag_override: Option<&str>,
+    existing_manifest: Option<&ModelManifest>,
 ) -> Result<ModelManifest, String> {
     if registry.schema_version != MANIFEST_SCHEMA_VERSION {
         return Err(format!(
@@ -206,9 +251,29 @@ pub fn generate_manifest(
 
     let release_tag = release_tag_override.unwrap_or(&registry.release_tag);
     validate_model_release_tag(release_tag)?;
+
+    let mut existing_by_id = BTreeMap::new();
+    if let Some(existing) = existing_manifest {
+        if existing.schema_version != MANIFEST_SCHEMA_VERSION {
+            return Err(format!(
+                "existing manifest schema_version mismatch: got {}, expected {MANIFEST_SCHEMA_VERSION}",
+                existing.schema_version
+            ));
+        }
+        for m in &existing.models {
+            if existing_by_id.insert(m.id.as_str(), m).is_some() {
+                return Err(format!(
+                    "duplicate model id {:?} in existing manifest",
+                    m.id
+                ));
+            }
+        }
+    }
+
     let mut seen_ids = BTreeSet::new();
     let mut seen_filenames = BTreeSet::new();
     let mut default_ids = Vec::new();
+    let mut matched_release_tag_count = 0usize;
     let mut models = Vec::with_capacity(registry.models.len());
 
     for entry in &registry.models {
@@ -236,44 +301,14 @@ pub fn generate_manifest(
             default_ids.push(entry.id.clone());
         }
 
-        let bin_path = resolve_repo_path(repo_root, &entry.source_path);
-        let bytes = fs::read(&bin_path).map_err(|e| {
-            format!(
-                "failed to read weights for {:?} at {}: {e}",
-                entry.id,
-                bin_path.display()
-            )
-        })?;
-        let ckpt = IcxvCheckpoint::from_bytes(&bytes).map_err(|e| {
-            format!(
-                "ICXV validation failed for {:?} ({}): {e}",
-                entry.id,
-                bin_path.display()
-            )
-        })?;
-        let model = IcxvModel::try_from_checkpoint(ckpt.clone()).map_err(|e| {
-            format!(
-                "ICXV runtime validation failed for {:?} ({}): {e}",
-                entry.id,
-                bin_path.display()
-            )
-        })?;
-        let abi_version = u32::from(ckpt.header.abi_version);
-        check_icxv_version_abi_gate(&entry.version, abi_version, MAX_SUPPORTED_ABI)
-            .map_err(|e| format!("model {:?}: {e}", entry.id))?;
-        let expected_tag = release_tag_from_model_version(&entry.version)?;
-        if release_tag != expected_tag {
-            return Err(format!(
-                "model {:?}: release_tag {:?} must strictly equal {:?} for version {:?}",
-                entry.id, release_tag, expected_tag, entry.version
-            ));
+        let entry_tag = release_tag_from_model_version(&entry.version)?;
+        let is_target_release = entry_tag == release_tag;
+        if is_target_release {
+            matched_release_tag_count += 1;
         }
-        validate_capabilities_against_binary(&entry.id, &entry.capabilities, &ckpt)?;
-
-        let sha256 = sha256_hex(&bytes);
         let urls = build_model_urls(
             &registry.base_mirrors,
-            release_tag,
+            &entry_tag,
             &entry.published_filename,
         )?;
         let capabilities = ModelCapabilities::new(
@@ -283,6 +318,113 @@ pub fn generate_manifest(
                 .map(|s| ModelCapability::from(s.as_str())),
         );
 
+        let bin_path = resolve_repo_path(repo_root, &entry.source_path);
+        let (abi_version, arch, sha256, fnv1a_64, size_bytes) = if !is_target_release
+            && !bin_path.exists()
+            && let Some(existing) = existing_by_id.get(entry.id.as_str())
+        {
+            if existing.version != entry.version {
+                return Err(format!(
+                    "model {:?}: cannot reuse existing manifest entry due to version mismatch (existing {:?} vs registry {:?})",
+                    entry.id, existing.version, entry.version
+                ));
+            }
+            if existing.filename != entry.published_filename {
+                return Err(format!(
+                    "model {:?}: cannot reuse existing manifest entry due to filename mismatch (existing {:?} vs registry {:?})",
+                    entry.id, existing.filename, entry.published_filename
+                ));
+            }
+            if existing.format != ICXV_FORMAT {
+                return Err(format!(
+                    "model {:?}: cannot reuse existing manifest entry with unexpected format {:?}",
+                    entry.id, existing.format
+                ));
+            }
+            if existing.capabilities != capabilities {
+                return Err(format!(
+                    "model {:?}: cannot reuse existing manifest entry due to capabilities mismatch",
+                    entry.id
+                ));
+            }
+            check_icxv_version_abi_gate(&entry.version, existing.abi_version, MAX_SUPPORTED_ABI)
+                .map_err(|e| format!("model {:?}: {e}", entry.id))?;
+            validate_capabilities_against_dims(
+                &entry.id,
+                &entry.capabilities,
+                existing.abi_version,
+                existing.arch.feature_dim,
+                existing.arch.action_dim,
+                existing.arch.value_heads,
+            )?;
+            if existing.arch.hidden_dim == 0 || existing.arch.param_count == 0 {
+                return Err(format!(
+                    "model {:?}: existing manifest entry has invalid arch {:?}",
+                    entry.id, existing.arch
+                ));
+            }
+            if !is_valid_sha256(&existing.sha256) {
+                return Err(format!(
+                    "model {:?}: existing manifest entry has invalid sha256 {:?}",
+                    entry.id, existing.sha256
+                ));
+            }
+            if existing.size_bytes == 0 || existing.size_bytes > MAX_MODEL_BYTES {
+                return Err(format!(
+                    "model {:?}: existing manifest entry has invalid size_bytes {}",
+                    entry.id, existing.size_bytes
+                ));
+            }
+            if let Some(fnv) = existing.fnv1a_64.as_deref()
+                && !is_valid_fnv1a_64(fnv)
+            {
+                return Err(format!(
+                    "model {:?}: existing manifest entry has invalid fnv1a_64 {:?}",
+                    entry.id, fnv
+                ));
+            }
+
+            (
+                existing.abi_version,
+                existing.arch.clone(),
+                existing.sha256.clone(),
+                existing.fnv1a_64.clone(),
+                existing.size_bytes,
+            )
+        } else {
+            let bytes = fs::read(&bin_path).map_err(|e| {
+                format!(
+                    "failed to read weights for {:?} at {}: {e}",
+                    entry.id,
+                    bin_path.display()
+                )
+            })?;
+            let ckpt = IcxvCheckpoint::from_bytes(&bytes).map_err(|e| {
+                format!(
+                    "ICXV validation failed for {:?} ({}): {e}",
+                    entry.id,
+                    bin_path.display()
+                )
+            })?;
+            let model = IcxvModel::try_from_checkpoint(ckpt.clone()).map_err(|e| {
+                format!(
+                    "ICXV runtime validation failed for {:?} ({}): {e}",
+                    entry.id,
+                    bin_path.display()
+                )
+            })?;
+            let abi_version = u32::from(ckpt.header.abi_version);
+            check_icxv_version_abi_gate(&entry.version, abi_version, MAX_SUPPORTED_ABI)
+                .map_err(|e| format!("model {:?}: {e}", entry.id))?;
+            validate_capabilities_against_binary(&entry.id, &entry.capabilities, &ckpt)?;
+
+            let sha256 = sha256_hex(&bytes);
+            let arch = ModelArch::from_icxv(&ckpt, model.num_params());
+            let fnv1a_64 = Some(format_fnv1a_64(ckpt.fnv1a_64));
+            let size_bytes = bytes.len() as u64;
+            (abi_version, arch, sha256, fnv1a_64, size_bytes)
+        };
+
         models.push(ModelEntry {
             id: entry.id.clone(),
             version: entry.version.clone(),
@@ -291,17 +433,23 @@ pub fn generate_manifest(
             released_at: entry.released_at.clone(),
             abi_version,
             format: ICXV_FORMAT.to_string(),
-            arch: ModelArch::from_icxv(&ckpt, model.num_params()),
+            arch,
             capabilities,
             sha256,
-            fnv1a_64: Some(format_fnv1a_64(ckpt.fnv1a_64)),
-            size_bytes: bytes.len() as u64,
+            fnv1a_64,
+            size_bytes,
             filename: entry.published_filename.clone(),
             urls,
             benchmarks: entry.benchmarks.clone(),
             min_app_version: entry.min_app_version.clone(),
             deprecated: entry.deprecated,
         });
+    }
+
+    if matched_release_tag_count == 0 {
+        return Err(format!(
+            "registry release_tag {release_tag:?} does not match any model version in registry"
+        ));
     }
 
     if default_ids.len() != 1 {
@@ -389,29 +537,33 @@ pub fn verify_manifest_file_with_options(
     weights_dir_override: Option<&Path>,
     verify_weights: bool,
 ) -> Result<ModelManifest, String> {
-    let raw = fs::read(manifest_path)
-        .map_err(|e| format!("failed to read manifest {}: {e}", manifest_path.display()))?;
-    if raw.len() > MAX_MANIFEST_BYTES {
-        return Err(format!(
-            "manifest {} is {} bytes, exceeding {} byte limit",
-            manifest_path.display(),
-            raw.len(),
-            MAX_MANIFEST_BYTES
-        ));
-    }
-    let manifest: ModelManifest = serde_json::from_slice(&raw).map_err(|e| {
-        format!(
-            "failed to parse manifest JSON {}: {e}",
-            manifest_path.display()
-        )
-    })?;
+    verify_manifest_file_for_release(
+        manifest_path,
+        registry,
+        repo_root,
+        weights_dir_override,
+        verify_weights,
+        None,
+    )
+}
 
-    verify_manifest_struct_with_options(
+pub fn verify_manifest_file_for_release(
+    manifest_path: &Path,
+    registry: &RegistryConfig,
+    repo_root: &Path,
+    weights_dir_override: Option<&Path>,
+    verify_weights: bool,
+    release_tag_filter: Option<&str>,
+) -> Result<ModelManifest, String> {
+    let manifest = load_manifest(manifest_path)?;
+
+    verify_manifest_struct_for_release(
         &manifest,
         registry,
         repo_root,
         weights_dir_override,
         verify_weights,
+        release_tag_filter,
     )?;
     Ok(manifest)
 }
@@ -422,7 +574,14 @@ pub fn verify_manifest_struct(
     repo_root: &Path,
     weights_dir_override: Option<&Path>,
 ) -> Result<(), String> {
-    verify_manifest_struct_with_options(manifest, registry, repo_root, weights_dir_override, true)
+    verify_manifest_struct_for_release(
+        manifest,
+        registry,
+        repo_root,
+        weights_dir_override,
+        true,
+        None,
+    )
 }
 
 pub fn verify_manifest_struct_with_options(
@@ -431,6 +590,24 @@ pub fn verify_manifest_struct_with_options(
     repo_root: &Path,
     weights_dir_override: Option<&Path>,
     verify_weights: bool,
+) -> Result<(), String> {
+    verify_manifest_struct_for_release(
+        manifest,
+        registry,
+        repo_root,
+        weights_dir_override,
+        verify_weights,
+        None,
+    )
+}
+
+pub fn verify_manifest_struct_for_release(
+    manifest: &ModelManifest,
+    registry: &RegistryConfig,
+    repo_root: &Path,
+    weights_dir_override: Option<&Path>,
+    verify_weights: bool,
+    release_tag_filter: Option<&str>,
 ) -> Result<(), String> {
     if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
         return Err(format!(
@@ -446,6 +623,9 @@ pub fn verify_manifest_struct_with_options(
         return Err("manifest contains no models".to_string());
     }
     validate_model_release_tag(&registry.release_tag)?;
+    if let Some(target_tag) = release_tag_filter {
+        validate_model_release_tag(target_tag)?;
+    }
 
     let mut manifest_by_id = BTreeMap::new();
     let mut seen_filenames = BTreeSet::new();
@@ -481,6 +661,9 @@ pub fn verify_manifest_struct_with_options(
     }
 
     let mut expected_default = None;
+    let mut matched_filter_count = 0usize;
+    let mut historical_filenames = BTreeSet::new();
+
     for reg in &registry.models {
         if reg.default && expected_default.replace(reg.id.as_str()).is_some() {
             return Err("registry designates more than one default model".to_string());
@@ -551,7 +734,18 @@ pub fn verify_manifest_struct_with_options(
             ));
         }
 
-        if verify_weights {
+        let entry_tag = release_tag_from_model_version(&entry.version)?;
+        let matches_filter = match release_tag_filter {
+            Some(target_tag) => entry_tag == target_tag,
+            None => true,
+        };
+        if matches_filter {
+            matched_filter_count += 1;
+        } else {
+            historical_filenames.insert(entry.filename.as_str());
+        }
+
+        if verify_weights && matches_filter {
             let bin_path = match weights_dir_override {
                 Some(dir) => dir.join(&entry.filename),
                 None => resolve_repo_path(repo_root, &reg.source_path),
@@ -670,6 +864,27 @@ pub fn verify_manifest_struct_with_options(
                 entry.version,
                 entry.version
             ));
+        }
+    }
+
+    if let Some(target_tag) = release_tag_filter {
+        if matched_filter_count == 0 {
+            return Err(format!(
+                "release_tag filter {target_tag:?} does not match any model entry in manifest"
+            ));
+        }
+        if verify_weights && let Some(dir) = weights_dir_override {
+            for historical_file in &historical_filenames {
+                let stray_path = dir.join(historical_file);
+                if stray_path.symlink_metadata().is_ok() {
+                    return Err(format!(
+                        "weights directory {} contains historical weight file {:?} that does not match release_tag {:?} (remove stale historical weights to prevent cross-tag contamination)",
+                        dir.display(),
+                        historical_file,
+                        target_tag
+                    ));
+                }
+            }
         }
     }
 

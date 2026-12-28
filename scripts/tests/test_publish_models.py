@@ -455,6 +455,282 @@ class PublishModelsTest(unittest.TestCase):
             self.assertIn("s3://icexiv/releases/icexiv-craft/model-v1/", out)
             self.assertIn("craft-rl-v1.icxv", out)
 
+    def _make_multi_model_workspace(self, root: Path) -> tuple[Path, Path, bytes, bytes]:
+        bin_v1 = make_synthetic_icxv_v1(hidden_dim=16, ff_dim=16, num_blocks=1)
+        bin_1228 = make_synthetic_icxv_v1(hidden_dim=24, ff_dim=24, num_blocks=1)
+        hdr_v1 = publish_models.inspect_icxv_bytes(bin_v1)
+        hdr_1228 = publish_models.inspect_icxv_bytes(bin_1228)
+
+        models_dir = root / "models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        reg_path = models_dir / "registry.toml"
+        reg_path.write_text(
+            """schema_version = 1
+release_tag = "model-v1-1228"
+generated_at = "2026-12-28T12:00:00Z"
+
+[base_mirrors]
+cn_cdn = "https://cdn.icexiv.top/releases/icexiv-craft"
+github_release = "https://github.com/icexiv/icexiv-craft/releases/download"
+
+[[models]]
+id = "craft-rl-v1"
+version = "v1"
+display_name = "Synthetic Craft RL v1"
+summary = "Historical baseline checkpoint"
+released_at = "2026-12-27T21:35:00Z"
+source_path = "artifacts/v1/craft-rl-v1.icxv"
+published_filename = "craft-rl-v1.icxv"
+capabilities = [
+  "expert_puct",
+  "unified_utility",
+  "splendorous_175",
+  "cosmic_steady_hand",
+  "step_penalty_slider",
+  "expected_steps",
+  "auto_speed_mode",
+]
+min_app_version = "0.2.0"
+deprecated = false
+default = false
+
+[models.benchmarks]
+suite = "unit-v1"
+
+[[models]]
+id = "craft-rl-v1-1228"
+version = "v1-1228"
+display_name = "Synthetic Craft RL v1-1228"
+summary = "Current hotfix checkpoint"
+released_at = "2026-12-28T12:00:00Z"
+source_path = "artifacts/v1/craft-rl-v1-1228.icxv"
+published_filename = "craft-rl-v1-1228.icxv"
+capabilities = [
+  "expert_puct",
+  "unified_utility",
+  "splendorous_175",
+  "cosmic_steady_hand",
+  "step_penalty_slider",
+  "expected_steps",
+  "auto_speed_mode",
+]
+min_app_version = "0.2.0"
+deprecated = false
+default = true
+
+[models.benchmarks]
+suite = "unit-v1-1228"
+""",
+            encoding="utf-8",
+        )
+
+        caps = [
+            "expert_puct",
+            "unified_utility",
+            "splendorous_175",
+            "cosmic_steady_hand",
+            "step_penalty_slider",
+            "expected_steps",
+            "auto_speed_mode",
+        ]
+        manifest = {
+            "schema_version": 1,
+            "generated_at": "2026-12-28T12:00:00Z",
+            "base_mirrors": {
+                "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft",
+                "github_release": "https://github.com/icexiv/icexiv-craft/releases/download",
+            },
+            "default_model_id": "craft-rl-v1-1228",
+            "models": [
+                {
+                    "id": "craft-rl-v1",
+                    "version": "v1",
+                    "display_name": "Synthetic Craft RL v1",
+                    "summary": "Historical baseline checkpoint",
+                    "released_at": "2026-12-27T21:35:00Z",
+                    "abi_version": hdr_v1.abi_version,
+                    "format": "icxv",
+                    "arch": {
+                        "feature_dim": hdr_v1.feature_dim,
+                        "hidden_dim": hdr_v1.hidden_dim,
+                        "num_res_blocks": hdr_v1.num_res_blocks,
+                        "action_dim": hdr_v1.action_dim,
+                        "value_heads": hdr_v1.value_heads,
+                        "param_count": hdr_v1.param_count,
+                    },
+                    "capabilities": caps,
+                    "sha256": hdr_v1.sha256,
+                    "fnv1a_64": hdr_v1.fnv1a_64,
+                    "size_bytes": hdr_v1.size_bytes,
+                    "filename": "craft-rl-v1.icxv",
+                    "urls": {
+                        "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.icxv",
+                        "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.icxv",
+                    },
+                    "benchmarks": {"suite": "unit-v1"},
+                    "min_app_version": "0.2.0",
+                    "deprecated": False,
+                },
+                {
+                    "id": "craft-rl-v1-1228",
+                    "version": "v1-1228",
+                    "display_name": "Synthetic Craft RL v1-1228",
+                    "summary": "Current hotfix checkpoint",
+                    "released_at": "2026-12-28T12:00:00Z",
+                    "abi_version": hdr_1228.abi_version,
+                    "format": "icxv",
+                    "arch": {
+                        "feature_dim": hdr_1228.feature_dim,
+                        "hidden_dim": hdr_1228.hidden_dim,
+                        "num_res_blocks": hdr_1228.num_res_blocks,
+                        "action_dim": hdr_1228.action_dim,
+                        "value_heads": hdr_1228.value_heads,
+                        "param_count": hdr_1228.param_count,
+                    },
+                    "capabilities": caps,
+                    "sha256": hdr_1228.sha256,
+                    "fnv1a_64": hdr_1228.fnv1a_64,
+                    "size_bytes": hdr_1228.size_bytes,
+                    "filename": "craft-rl-v1-1228.icxv",
+                    "urls": {
+                        "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft/model-v1-1228/craft-rl-v1-1228.icxv",
+                        "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v1-1228/craft-rl-v1-1228.icxv",
+                    },
+                    "benchmarks": {"suite": "unit-v1-1228"},
+                    "min_app_version": "0.2.0",
+                    "deprecated": False,
+                },
+            ],
+        }
+        manifest_path = models_dir / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        return reg_path, manifest_path, bin_v1, bin_1228
+
+    def test_multi_model_coexistence_stage_only_current_tag_weights(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path, manifest_path, _bin_v1, bin_1228 = self._make_multi_model_workspace(root)
+            staged_weights = root / "staged-weights"
+            staged_weights.mkdir()
+            (staged_weights / "craft-rl-v1-1228.icxv").write_bytes(bin_1228)
+
+            manifest, _reg, records = publish_models.validate_manifest_and_weights(
+                root,
+                reg_path,
+                manifest_path,
+                weights_dir=staged_weights,
+                target_tag="model-v1-1228",
+            )
+            self.assertEqual(len(records), 2)
+
+            dist_dir = root / "dist"
+            out_manifest = publish_models.stage_dist(
+                manifest, records, dist_dir, release_tag="model-v1-1228"
+            )
+            self.assertEqual(
+                sorted(p.name for p in dist_dir.iterdir()),
+                ["craft-rl-v1-1228.icxv", "manifest.json"],
+            )
+            self.assertEqual(
+                hashlib.sha256((dist_dir / "craft-rl-v1-1228.icxv").read_bytes()).hexdigest(),
+                hashlib.sha256(bin_1228).hexdigest(),
+            )
+
+            staged = json.loads(out_manifest.read_text(encoding="utf-8"))
+            self.assertEqual(len(staged["models"]), 2)
+            by_id = {m["id"]: m for m in staged["models"]}
+            self.assertEqual(
+                by_id["craft-rl-v1"]["urls"]["cn_cdn"],
+                "https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.icxv",
+            )
+            self.assertEqual(
+                by_id["craft-rl-v1"]["urls"]["github_release"],
+                "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.icxv",
+            )
+            self.assertEqual(
+                by_id["craft-rl-v1-1228"]["urls"]["cn_cdn"],
+                "https://cdn.icexiv.top/releases/icexiv-craft/model-v1-1228/craft-rl-v1-1228.icxv",
+            )
+            self.assertEqual(
+                by_id["craft-rl-v1-1228"]["urls"]["github_release"],
+                "https://github.com/icexiv/icexiv-craft/releases/download/model-v1-1228/craft-rl-v1-1228.icxv",
+            )
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                publish_models.print_publish_plan(
+                    records,
+                    dist_dir,
+                    "model-v1-1228",
+                    publish_models.DEFAULT_DEPLOY_HOST,
+                    "run-42",
+                    dry_run=True,
+                )
+            out = buf.getvalue()
+            self.assertIn("[retained historical: model-v1]", out)
+            self.assertIn("s3://icexiv/releases/icexiv-craft/model-v1/craft-rl-v1.icxv", out)
+            self.assertIn(
+                "s3://icexiv/releases/icexiv-craft/model-v1-1228/craft-rl-v1-1228.icxv", out
+            )
+
+    def test_multi_model_coexistence_rejects_unmatched_tag_and_stale_historical_weight(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path, manifest_path, bin_v1, bin_1228 = self._make_multi_model_workspace(root)
+            staged_weights = root / "staged-weights"
+            staged_weights.mkdir()
+            (staged_weights / "craft-rl-v1-1228.icxv").write_bytes(bin_1228)
+
+            # Unmatched --tag must fail in validate_manifest_and_weights
+            with self.assertRaisesRegex(ValueError, "no model entry matches --tag"):
+                publish_models.validate_manifest_and_weights(
+                    root,
+                    reg_path,
+                    manifest_path,
+                    weights_dir=staged_weights,
+                    target_tag="model-v1-1230",
+                )
+
+            # Unmatched --tag must also fail in stage_dist
+            manifest, _reg, records = publish_models.validate_manifest_and_weights(
+                root,
+                reg_path,
+                manifest_path,
+                weights_dir=staged_weights,
+                target_tag="model-v1-1228",
+            )
+            with self.assertRaisesRegex(ValueError, "must strictly match at least one model-\\* entry"):
+                publish_models.stage_dist(
+                    manifest, records, root / "dist", release_tag="model-v1-1230"
+                )
+
+            # Historical metadata tampering must still fail under target_tag filtering
+            tampered = json.loads(manifest_path.read_text(encoding="utf-8"))
+            tampered["models"][0]["urls"]["cn_cdn"] = (
+                "https://cdn.icexiv.top/releases/icexiv-craft/model-v1-1228/craft-rl-v1.icxv"
+            )
+            bad_manifest = root / "bad_hist_manifest.json"
+            bad_manifest.write_text(json.dumps(tampered), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "1:1"):
+                publish_models.validate_manifest_and_weights(
+                    root,
+                    reg_path,
+                    bad_manifest,
+                    weights_dir=staged_weights,
+                    target_tag="model-v1-1228",
+                )
+
+            # Mixing historical .icxv into staged-weights must be rejected to prevent contamination
+            (staged_weights / "craft-rl-v1.icxv").write_bytes(bin_v1)
+            with self.assertRaisesRegex(ValueError, "historical weight file"):
+                publish_models.validate_manifest_and_weights(
+                    root,
+                    reg_path,
+                    manifest_path,
+                    weights_dir=staged_weights,
+                    target_tag="model-v1-1228",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

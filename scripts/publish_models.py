@@ -465,6 +465,9 @@ def validate_capabilities(model_id: str, capabilities: list[str], header: IcxvHe
         raise ValueError(f"model {model_id!r}: missing base capability 'expert_puct'")
 
 
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 def validate_manifest_and_weights(
     repo_root: Path,
     registry_path: Path,
@@ -472,6 +475,7 @@ def validate_manifest_and_weights(
     *,
     weights_dir: Path | None = None,
     verify_weights: bool = True,
+    target_tag: str | None = None,
 ) -> tuple[dict, dict, list[dict]]:
     raw_manifest = manifest_path.read_bytes()
     if len(raw_manifest) > MAX_MANIFEST_BYTES:
@@ -484,6 +488,8 @@ def validate_manifest_and_weights(
     if manifest.get("schema_version") != MANIFEST_SCHEMA_VERSION:
         raise ValueError(f"unexpected schema_version: {manifest.get('schema_version')!r}")
     validate_model_release_tag(registry.get("release_tag", ""), label="registry release_tag")
+    if target_tag is not None:
+        validate_model_release_tag(target_tag, label="target_tag")
 
     mirrors = manifest.get("base_mirrors", {})
     for k in ("cn_cdn", "github_release"):
@@ -519,6 +525,7 @@ def validate_manifest_and_weights(
 
     records = []
     seen_filenames: set[str] = set()
+    historical_entries: list[tuple[str, str, str]] = []
     for reg in reg_models:
         mid = reg["id"]
         entry = man_by_id.get(mid)
@@ -546,6 +553,25 @@ def validate_manifest_and_weights(
 
         if entry["capabilities"] != reg["capabilities"]:
             raise ValueError(f"model {mid!r}: capabilities mismatch between manifest and registry")
+        if entry.get("min_app_version") != reg.get("min_app_version"):
+            raise ValueError(
+                f"model {mid!r}: min_app_version mismatch manifest={entry.get('min_app_version')!r} "
+                f"vs registry={reg.get('min_app_version')!r}"
+            )
+        if bool(entry.get("deprecated", False)) != bool(reg.get("deprecated", False)):
+            raise ValueError(
+                f"model {mid!r}: deprecated flag mismatch manifest={entry.get('deprecated')!r} "
+                f"vs registry={reg.get('deprecated')!r}"
+            )
+
+        sha256_val = entry.get("sha256", "")
+        if not isinstance(sha256_val, str) or not SHA256_RE.match(sha256_val):
+            raise ValueError(f"model {mid!r}: invalid sha256 {sha256_val!r}")
+        size_bytes = entry.get("size_bytes")
+        if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes <= 0:
+            raise ValueError(f"model {mid!r}: invalid size_bytes {size_bytes!r}")
+
+        entry_tag = parsed_version.release_tag()
 
         if weights_dir is not None:
             source_path = weights_dir / filename
@@ -554,7 +580,8 @@ def validate_manifest_and_weights(
             if not source_path.is_absolute():
                 source_path = repo_root / source_path
 
-        if verify_weights:
+        should_verify_bin = verify_weights and (target_tag is None or entry_tag == target_tag)
+        if should_verify_bin:
             data = source_path.read_bytes()
             header = inspect_icxv_bytes(data)
             validate_capabilities(mid, entry["capabilities"], header)
@@ -585,6 +612,8 @@ def validate_manifest_and_weights(
                 raise ValueError(
                     f"model {mid!r}: fnv1a_64 {entry.get('fnv1a_64')} != binary {header.fnv1a_64}"
                 )
+        elif verify_weights and target_tag is not None and weights_dir is not None:
+            historical_entries.append((mid, entry_tag, filename))
 
         urls = entry["urls"]
         cn_url = urls.get("cn_cdn", "")
@@ -626,6 +655,19 @@ def validate_manifest_and_weights(
             }
         )
 
+    if target_tag is not None:
+        if not any(rec["tag"] == target_tag for rec in records):
+            raise ValueError(f"no model entry matches --tag {target_tag!r}")
+        if verify_weights and weights_dir is not None:
+            for mid, entry_tag, filename in historical_entries:
+                stale_path = weights_dir / filename
+                if stale_path.exists() or stale_path.is_symlink():
+                    raise ValueError(
+                        f"weights_dir {weights_dir} contains historical weight file {filename!r} "
+                        f"(model {mid!r}, tag {entry_tag!r}) that does not match --tag {target_tag!r} "
+                        "(remove stale historical weights to prevent cross-tag upload contamination)"
+                    )
+
     return manifest, registry, records
 
 
@@ -641,23 +683,24 @@ def stage_dist(
             old.unlink()
 
     staged_manifest = json.loads(json.dumps(manifest))
-    cn_base = staged_manifest["base_mirrors"]["cn_cdn"].rstrip("/")
-    gh_base = staged_manifest["base_mirrors"]["github_release"].rstrip("/")
     if release_tag:
-        tag_version = parse_model_release_tag(release_tag, label="release_tag")
-        for entry in staged_manifest["models"]:
-            entry_version_str = entry.get("version", "")
-            entry_version = parse_model_version(entry_version_str, label=f"model {entry['id']!r} version")
-            if tag_version != entry_version:
+        validate_model_release_tag(release_tag, label="release_tag")
+        to_stage = [rec for rec in records if rec["tag"] == release_tag]
+        if not to_stage:
+            available_tags = sorted({rec["tag"] for rec in records})
+            if len(available_tags) == 1:
                 raise ValueError(
-                    f"model {entry['id']!r}: --tag {release_tag!r} (version {tag_version}) conflicts with manifest version "
-                    f"{entry_version_str!r} (tag must strictly equal model-{entry_version_str}; update models/registry.toml and models/manifest.json first)"
+                    f"--tag {release_tag!r} matches no model entry in manifest "
+                    f"(must strictly equal {available_tags[0]}; update models/registry.toml and models/manifest.json first)"
                 )
-            fname = entry["filename"]
-            entry["urls"]["cn_cdn"] = f"{cn_base}/{release_tag}/{fname}"
-            entry["urls"]["github_release"] = f"{gh_base}/{release_tag}/{fname}"
+            raise ValueError(
+                f"--tag {release_tag!r} matches no model entry in manifest "
+                f"(must strictly match at least one model-* entry; available tags: {', '.join(available_tags)})"
+            )
+    else:
+        to_stage = records
 
-    for rec in records:
+    for rec in to_stage:
         dst = dist_dir / rec["filename"]
         shutil.copy2(rec["source_path"], dst)
         copied_sha = hashlib.sha256(dst.read_bytes()).hexdigest()
@@ -683,14 +726,24 @@ def print_publish_plan(
     dry_run: bool,
 ) -> None:
     mode = "DRY-RUN" if dry_run else "STAGED"
+    current_records = [rec for rec in records if rec["tag"] == release_tag]
+    historical_records = [rec for rec in records if rec["tag"] != release_tag]
     print(f"=== {DEFAULT_REPO_NAME} RL model publish ({mode}) ===")
-    print(f"Verified {len(records)} canonical ICXV checkpoints -> {dist_dir}/ (tag={release_tag})")
-    for rec in records:
-        tos_key = f"releases/{DEFAULT_REPO_NAME}/{release_tag}/{rec['filename']}"
+    print(
+        f"Verified {len(current_records)} current ICXV checkpoint(s) for {release_tag} "
+        f"({len(records)} total in manifest) -> {dist_dir}/"
+    )
+    for rec in current_records:
         print(
             f"  - {rec['id']:<22} abi=v{rec['abi_version']} {rec['size_bytes']:>7}B "
             f"{rec['filename']:<20} sha256={rec['sha256'][:12]}... "
-            f"tos=s3://{DEFAULT_TOS_BUCKET}/{tos_key}"
+            f"tos=s3://{DEFAULT_TOS_BUCKET}/{rec['tos_key']}"
+        )
+    for rec in historical_records:
+        print(
+            f"  - {rec['id']:<22} abi=v{rec['abi_version']} {rec['size_bytes']:>7}B "
+            f"{rec['filename']:<20} sha256={rec['sha256'][:12]}... "
+            f"[retained historical: {rec['tag']}] tos=s3://{DEFAULT_TOS_BUCKET}/{rec['tos_key']}"
         )
 
     tmp_remote = f"{DEFAULT_MANIFEST_NAME}.json.{run_id}.tmp"
@@ -725,7 +778,11 @@ def main() -> int:
     parser.add_argument("--manifest", type=Path, default=Path("models/manifest.json"))
     parser.add_argument("--weights-dir", type=Path, default=None, help="Optional directory containing published *.icxv files")
     parser.add_argument("--dist", type=Path, default=Path("dist"))
-    parser.add_argument("--tag", default=None, help="Override 1:1 model-* release tag in dist/manifest.json")
+    parser.add_argument(
+        "--tag",
+        default=None,
+        help="Target 1:1 model-* release tag to validate and stage into dist/ (preserves historical entries in dist/manifest.json)",
+    )
     parser.add_argument("--deploy-host", default=DEFAULT_DEPLOY_HOST)
     parser.add_argument("--run-id", default="manual")
     parser.add_argument(
@@ -761,12 +818,14 @@ def main() -> int:
         manifest_path,
         weights_dir=weights_dir,
         verify_weights=not args.metadata_only,
+        target_tag=None if args.metadata_only else args.tag,
     )
 
     if args.verify_only or args.metadata_only:
         mode = "metadata-only" if args.metadata_only else "full-icxv"
+        tag_info = f", tag={args.tag}" if (args.tag and not args.metadata_only) else ""
         print(
-            f"OK: verified {manifest_path} ({len(records)} models, default={manifest['default_model_id']}, mode={mode})"
+            f"OK: verified {manifest_path} ({len(records)} models, default={manifest['default_model_id']}, mode={mode}{tag_info})"
         )
         return 0
 

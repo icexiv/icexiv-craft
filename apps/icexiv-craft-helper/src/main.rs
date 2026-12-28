@@ -6960,13 +6960,14 @@ mod tests {
             "CLI --version headline without hash must omit parens: {banner_without}"
         );
 
-        // 2. Settings -> Model tab updater version badge shows `v0.1.0 · <short>`
+        // 2. Settings -> Model tab updater version badge shows `v<pkg> · <short>`
         let mut settings_model = AppState::audit_settings_state(false);
         settings_model.settings_tab = state::SettingsTab::Model;
         let expected_badge = settings_model.version_badge_text();
+        let expected_prefix = format!("v{} · ", env!("CARGO_PKG_VERSION"));
         assert!(
-            expected_badge.starts_with("v0.1.0 · "),
-            "settings updater badge must include short commit hash: {expected_badge}"
+            expected_badge.starts_with(&expected_prefix),
+            "settings updater badge must include short commit hash with prefix '{expected_prefix}': {expected_badge}"
         );
         let (_, out_settings) = render_audit::render_state_to_image(&mut settings_model, 1180, 900);
         let settings_texts = render_audit::collect_text_shapes(&out_settings);
@@ -7250,6 +7251,7 @@ mod tests {
         // Case 9: Clean fallback when commit hash is absent
         let mut no_hash = AppState::audit_live_idle_state(false);
         no_hash.identity.commit = None;
+        let expected_no_hash = format!("v{}", env!("CARGO_PKG_VERSION"));
         assert_case(
             "no-hash-fallback-1180",
             &mut no_hash,
@@ -7257,7 +7259,7 @@ mod tests {
             820,
             "已连接 FF14 (3366×1319)",
             Some("· 10.8ms"),
-            "v0.1.0",
+            &expected_no_hash,
         );
 
         if let Ok(dump_dir) = std::env::var("ICEXIV_DUMP_FIX820_PNG_DIR") {

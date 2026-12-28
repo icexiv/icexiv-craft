@@ -4,17 +4,17 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-29
+
 ### 新增
-- 读取并解析角色目录下的 `CONTROL0.DAT`（键鼠）与 `CONTROL1.DAT`（手柄）以及 `COMMON.DAT` 中的 `PadMode` 控制模式，同步纳入 2 秒 `mtime` 热重载监听
-- 当检测到当前角色处于手柄模式（`PadMode = 1`）时，在主界面及「设置 → 游戏与目录」展示清晰克制的提示说明，告知暂未适配手柄十字热键栏、热键栏高亮与键位提示目前仅支持键鼠模式
+- 支持读取角色目录下的 `CONTROL0.DAT`、`CONTROL1.DAT` 与 `COMMON.DAT`（`PadMode`）；当角色处于手柄模式时，主界面与「设置 → 游戏与目录」会提示热键栏高亮与键位提示目前仅支持键鼠模式 ([14ebc89](https://github.com/icexiv/icexiv-craft/commit/14ebc89))
 
 ### 优化
-- 调整调试浮层 `HB{n}` 栏号标签绘制位置到热键栏外框左上角内侧，避免多排热键栏紧凑垂直叠放时标签落在上一排栏号旁造成错排误读
-- 连接 FF14 后，档案状态摘要优先展示实测抓帧分辨率（未连接且非普通窗口模式时优先读取 `FullScreenWidth × FullScreenHeight`），避免与底部连接分辨率显示不一致
-- 简洁模式下非推荐状态的任务特殊技能读数框（`特殊1`）改用弱化中性虚线样式，避免与推荐技能高亮金框混淆
+- 将 `.DAT` 与 `FFXIV.cfg` 热重载升级为基于系统文件事件监听（`notify` + 200ms 尾沿防抖、空文件拦截与 30ms 重试），待机零轮询且约 200ms 响应 ([0ee54f4](https://github.com/icexiv/icexiv-craft/commit/0ee54f4))
+- 调整调试浮层 `HB{n}` 栏号标签位置、非推荐态「特殊 1」虚线样式及抓帧分辨率摘要，并将 `--render-audit` 与演示样本耗时对齐至默认 4 线程 / 20ms 档位（`19.8ms · 4320 次模拟`） ([14ebc89](https://github.com/icexiv/icexiv-craft/commit/14ebc89), [6457a44](https://github.com/icexiv/icexiv-craft/commit/6457a44))
 
 ### 修复
-- 彻底修复从未切换过 HUD 布局槽位的角色热键栏完全不高亮、设置页游戏布局预览缺少热键栏、自动避让丢失热键栏障碍物、无快捷键热键栏技能误报未放置以及热键栏 GCD 视觉检测静默降级的问题：不再信任 `ADDON.DAT` `default_entries` 中的 `visibility` 字节，统一改以 `COMMON.DAT`（`PadMode`）选中的 `CONTROL0.DAT` / `CONTROL1.DAT`（`HotbarDisp`、`CharaParamDisp`、`ExpDisp`）作为 HUD 控件可见性的唯一真值
+- 修复热键栏可见性判定：改读 `CONTROL0.DAT` / `CONTROL1.DAT` 与 `COMMON.DAT` `PadMode` 作为 HUD 控件显示真值，解决 4K 等从未切换过 HUD 布局槽位的角色热键栏不高亮、布局预览缺失与「特殊 1」框偏移问题 ([14ebc89](https://github.com/icexiv/icexiv-craft/commit/14ebc89))
 
 ## [0.1.0] - 2026-12-28
 

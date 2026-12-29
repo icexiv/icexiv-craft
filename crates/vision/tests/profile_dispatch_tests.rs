@@ -1145,3 +1145,424 @@ fn duty_action_steady_hand_charges_fraction_greyed_out_and_single_slot_regressio
     assert_eq!(obs_flat.observed_charges, None);
     assert_eq!(obs_flat.source, DutySteadyHandObservationSource::Unknown);
 }
+
+#[test]
+fn duty_action_real_50pct_multiply_dim_catches_steady_hand_and_material_miracle_where_hsv_s_fails()
+{
+    use ffprofile::{DutyActionLayoutMode, PixelRect};
+    use image::{Rgba, RgbaImage};
+    use vision::{
+        DutySteadyHandObservationSource, IconSampleRegion, detect_duty_action_charges,
+        detect_duty_steady_hand_charges, rgb_to_hsv, sample_icon_luminance_chroma,
+    };
+
+    let scale = 1.44f32;
+    let wx = 80.0f32;
+    let wy = 60.0f32;
+    let widget = PixelRect::new(wx, wy, 180.0 * scale, 120.0 * scale);
+
+    let draw_slot_rgb = |img: &mut RgbaImage,
+                         lx: f32,
+                         ly: f32,
+                         border_rgb: [u8; 3],
+                         body_hi: [u8; 3],
+                         body_lo: [u8; 3]|
+     -> PixelRect {
+        let sx = (wx + lx * scale).round() as u32;
+        let sy = (wy + ly * scale).round() as u32;
+        let sw = (48.0 * scale).round() as u32;
+        let sh = (48.0 * scale).round() as u32;
+        for dy in 0..sh {
+            for dx in 0..sw {
+                let border = dx < 5 || dx + 5 >= sw || dy < 5 || dy + 5 >= sh;
+                let rgb = if border {
+                    border_rgb
+                } else if (dx + dy) % 7 < 4 {
+                    body_hi
+                } else {
+                    body_lo
+                };
+                img.put_pixel(sx + dx, sy + dy, Rgba([rgb[0], rgb[1], rgb[2], 255]));
+            }
+        }
+        PixelRect::new(sx as f32, sy as f32, sw as f32, sh as f32)
+    };
+
+    let mul50 = |rgb: [u8; 3]| -> [u8; 3] {
+        [
+            (f32::from(rgb[0]) * 0.50).round() as u8,
+            (f32::from(rgb[1]) * 0.50).round() as u8,
+            (f32::from(rgb[2]) * 0.50).round() as u8,
+        ]
+    };
+
+    // 1. StellarSteadyHand (001953): bright mean_V≈0.58, mean_Chroma≈0.23, HSV S≈0.40+.
+    //    Under real DX11 MultiplyRGB=50 (0.50×), HSV S stays ~0.40 (old S<0.14 completely misses!).
+    let ssh_hi = [178u8, 144, 106];
+    let ssh_lo = [108u8, 88, 64];
+    let ssh_dim_hi = mul50(ssh_hi);
+    let ssh_dim_lo = mul50(ssh_lo);
+    let (_, ssh_dim_s, _) = rgb_to_hsv(ssh_dim_hi[0], ssh_dim_hi[1], ssh_dim_hi[2]);
+    assert!(
+        ssh_dim_s > 0.35,
+        "real 0.50x multiply preserves high HSV S={ssh_dim_s:.3}, proving old S<0.14 fails"
+    );
+
+    let mut ssh_bright_img = RgbaImage::from_pixel(440, 320, Rgba([34, 38, 44, 255]));
+    let left_rect = draw_slot_rgb(
+        &mut ssh_bright_img,
+        38.0,
+        26.0,
+        [228, 192, 98],
+        ssh_hi,
+        ssh_lo,
+    );
+    draw_slot_rgb(
+        &mut ssh_bright_img,
+        93.0,
+        26.0,
+        [228, 192, 98],
+        [190, 160, 120],
+        [110, 92, 70],
+    );
+    let obs_ssh_bright =
+        detect_duty_steady_hand_charges(&ssh_bright_img, widget, 2, DutyActionLayoutMode::Dual);
+    assert_ne!(
+        obs_ssh_bright.source,
+        DutySteadyHandObservationSource::GreyedOutIcon,
+        "bright Steady Hand without digits must never false-zero: {obs_ssh_bright:?}"
+    );
+
+    let mut ssh_dim_img = RgbaImage::from_pixel(440, 320, Rgba([34, 38, 44, 255]));
+    draw_slot_rgb(
+        &mut ssh_dim_img,
+        38.0,
+        26.0,
+        [164, 140, 92],
+        ssh_dim_hi,
+        ssh_dim_lo,
+    );
+    draw_slot_rgb(
+        &mut ssh_dim_img,
+        93.0,
+        26.0,
+        [228, 192, 98],
+        [190, 160, 120],
+        [110, 92, 70],
+    );
+    let obs_ssh_dim =
+        detect_duty_steady_hand_charges(&ssh_dim_img, widget, 2, DutyActionLayoutMode::Dual);
+    assert_eq!(
+        obs_ssh_dim.source,
+        DutySteadyHandObservationSource::GreyedOutIcon,
+        "0.50x multiply dimmed Steady Hand must hit GreyedOutIcon: {obs_ssh_dim:?}"
+    );
+    assert_eq!(obs_ssh_dim.observed_charges, Some(0));
+    assert!((obs_ssh_dim.icon_mean_value - 0.29).abs() < 0.04);
+    assert!((obs_ssh_dim.icon_mean_chroma - 0.115).abs() < 0.04);
+
+    // 2. MaterialMiracle (061277, BC7): bright mean_V≈0.794, mean_Chroma≈0.404 -> 0.50× V≈0.398, Chroma≈0.202, S≈0.51.
+    let mm_hi = [238u8, 178, 116];
+    let mm_lo = [156u8, 116, 76];
+    let mm_dim_hi = mul50(mm_hi);
+    let mm_dim_lo = mul50(mm_lo);
+    let (_, mm_dim_s, _) = rgb_to_hsv(mm_dim_hi[0], mm_dim_hi[1], mm_dim_hi[2]);
+    assert!(mm_dim_s > 0.45);
+
+    let mut mm_dim_img = RgbaImage::from_pixel(440, 320, Rgba([34, 38, 44, 255]));
+    draw_slot_rgb(
+        &mut mm_dim_img,
+        38.0,
+        26.0,
+        [164, 140, 92],
+        mm_dim_hi,
+        mm_dim_lo,
+    );
+    draw_slot_rgb(
+        &mut mm_dim_img,
+        93.0,
+        26.0,
+        [228, 192, 98],
+        [190, 160, 120],
+        [110, 92, 70],
+    );
+    let obs_mm_dim = detect_duty_action_charges(
+        &mm_dim_img,
+        widget,
+        Action::MaterialMiracle,
+        2,
+        DutyActionLayoutMode::Dual,
+        255,
+        None,
+        None,
+    );
+    assert_eq!(
+        obs_mm_dim.source,
+        DutySteadyHandObservationSource::GreyedOutIcon,
+        "0.50x multiply dimmed MaterialMiracle must hit GreyedOutIcon: {obs_mm_dim:?}"
+    );
+    assert_eq!(obs_mm_dim.observed_charges, Some(0));
+
+    // 3. Semi-transparent `_ActionContents` (alpha < 220): cold-start disables absolute threshold -> Unknown;
+    //    providing a known bright baseline still reliably detects the 0.50× drop!
+    let obs_translucent_cold = detect_duty_action_charges(
+        &ssh_dim_img,
+        widget,
+        Action::StellarSteadyHand,
+        2,
+        DutyActionLayoutMode::Dual,
+        180,
+        None,
+        None,
+    );
+    assert_eq!(
+        obs_translucent_cold.source,
+        DutySteadyHandObservationSource::Unknown,
+        "translucent _ActionContents (alpha=180) must disable cold-start absolute threshold"
+    );
+
+    let bright_base = sample_icon_luminance_chroma(
+        &ssh_bright_img,
+        left_rect,
+        IconSampleRegion::DUTY_ACTION_BODY,
+    )
+    .expect("bright baseline");
+    let obs_translucent_rel = detect_duty_action_charges(
+        &ssh_dim_img,
+        widget,
+        Action::StellarSteadyHand,
+        2,
+        DutyActionLayoutMode::Dual,
+        180,
+        Some(bright_base),
+        None,
+    );
+    assert_eq!(
+        obs_translucent_rel.source,
+        DutySteadyHandObservationSource::GreyedOutIcon,
+        "relative bright baseline must still catch 0.50x dim on translucent bar"
+    );
+}
+
+#[test]
+fn specialist_availability_detector_from_profile_snapshot_collects_multi_bar_preserves_alpha_and_integrates_gcd_gain()
+ {
+    use ffprofile::PixelRect;
+    use image::{Rgba, RgbaImage};
+    use vision::{
+        HotbarGcdDetector, HotbarSpecialistAvailabilityDetector, IconAvailabilityConfig,
+        IconAvailabilityState, SkillDispatchTable, shipped_job_invariant_hotbar_bright_v,
+    };
+
+    let cfg = FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t0\n").expect("cfg");
+    let common = CommonDat::parse(
+        "HotbarCommon01\t0\nHotbarCommon02\t0\nHotbarCommon03\t0\nHotbarCommon04\t0\n",
+    )
+    .expect("common");
+
+    let (t_co, id_co) = action_binding_id(DoHJob::Wvr, Action::CarefulObservation).unwrap();
+    let (t_hs, id_hs) = action_binding_id(DoHJob::Wvr, Action::HeartAndSoul).unwrap();
+    let (t_qi, id_qi) = action_binding_id(DoHJob::Wvr, Action::QuickInnovation).unwrap();
+    let (t_inno, id_inno) = action_binding_id(DoHJob::Wvr, Action::Innovation).unwrap();
+    let (t_ven, id_ven) = action_binding_id(DoHJob::Wvr, Action::Veneration).unwrap();
+    let (t_cs, id_cs) = action_binding_id(DoHJob::Wvr, Action::CarefulSynthesis).unwrap();
+
+    // Bar 0 (visible, alpha=255): CO, HS, QI, Innovation, Veneration, CarefulSynthesis
+    // Bar 1 (visible, alpha=160): duplicate CO & QI
+    // Bar 2 (hidden via CONTROL0): duplicate CO (must be ignored)
+    // Bar 3 (visible, alpha=255, placed partially off right edge): HS on slot 11 (clipped, must be ignored)
+    let job_id = DoHJob::Wvr.class_job_id();
+    let hotbar = HotbarData::parse(&build_synthetic_hotbar(&[
+        (id_co, job_id, 0, 0, t_co),
+        (id_hs, job_id, 0, 1, t_hs),
+        (id_qi, job_id, 0, 2, t_qi),
+        (id_inno, job_id, 0, 3, t_inno),
+        (id_ven, job_id, 0, 4, t_ven),
+        (id_cs, job_id, 0, 5, t_cs),
+        (id_co, job_id, 1, 0, t_co),
+        (id_qi, job_id, 1, 1, t_qi),
+        (id_co, job_id, 2, 0, t_co),
+        (id_hs, job_id, 3, 11, t_hs),
+    ]))
+    .expect("hotbar");
+
+    let e_bar0 = encode_addon_entry(
+        "_ActionBar",
+        40.0,
+        75.0,
+        1.0,
+        0x0100,
+        624,
+        72,
+        AddonAnchor::Center,
+        3,
+    );
+    let mut e_bar1 = encode_addon_entry(
+        "_ActionBar01",
+        40.0,
+        86.0,
+        1.0,
+        0x0100,
+        624,
+        72,
+        AddonAnchor::Center,
+        3,
+    );
+    e_bar1[27] = 160; // semi-transparent bar
+    let e_bar2 = encode_addon_entry(
+        "_ActionBar02",
+        40.0,
+        64.0,
+        1.0,
+        0x0100,
+        624,
+        72,
+        AddonAnchor::Center,
+        3,
+    );
+    let e_bar3 = encode_addon_entry(
+        "_ActionBar03",
+        99.0,
+        50.0,
+        1.0,
+        0x0100,
+        624,
+        72,
+        AddonAnchor::Center,
+        3,
+    );
+
+    let addon =
+        AddonData::parse(&build_synthetic_addon(&[e_bar0, e_bar1, e_bar2, e_bar3])).expect("addon");
+    let keybind = KeybindData::parse(&build_synthetic_keybind(&[])).expect("kb");
+
+    let snap = FfxivProfileSnapshot {
+        config_dir: PathBuf::new(),
+        character_id: "SYNTHETIC".to_string(),
+        character_dir: PathBuf::new(),
+        cfg,
+        common,
+        addon,
+        hotbar,
+        keybind,
+        control_mode: ControlMode::KeyboardMouse,
+        // Bars 0, 1, 3 visible; bar 2 hidden
+        control0: Some(ControlDat::with_hotbar_disp((1 << 0) | (1 << 1) | (1 << 3))),
+        control1: None,
+        gearset: None,
+        file_timestamps: FileTimestamps::default(),
+        loaded_at: std::time::SystemTime::now(),
+    };
+
+    let frame_size = (1280, 720);
+    let mut spec_det = HotbarSpecialistAvailabilityDetector::from_profile_snapshot(
+        DoHJob::Wvr,
+        &snap,
+        frame_size,
+        GeometryCalibration::default(),
+        1.0,
+        IconAvailabilityConfig::default(),
+    );
+
+    // Must collect 5 slots: bar0 (CO, HS, QI) + bar1 (CO, QI); bar2 hidden & bar3 clipped excluded
+    assert_eq!(spec_det.slot_count(), 5);
+    assert!(spec_det.slots().all(|s| s.bar != 2 && s.bar != 3));
+    assert!(
+        spec_det
+            .slots()
+            .filter(|s| s.bar == 0)
+            .all(|s| s.alpha == 255)
+    );
+    assert!(
+        spec_det
+            .slots()
+            .filter(|s| s.bar == 1)
+            .all(|s| s.alpha == 160)
+    );
+
+    // Warm up HotbarGcdDetector at 0.85× screen brightness gain
+    let table = SkillDispatchTable::build(
+        DoHJob::Wvr,
+        &snap,
+        frame_size,
+        GeometryCalibration::default(),
+    );
+    let mut gcd_det = HotbarGcdDetector::from_dispatch_table(&table);
+    let screen_gain = 0.85f32;
+    let mut frame = RgbaImage::from_pixel(frame_size.0, frame_size.1, Rgba([18, 20, 24, 255]));
+    let fill = |img: &mut RgbaImage, r: PixelRect, rgb: [u8; 3]| {
+        let x0 = r.x.floor().max(0.0) as u32;
+        let y0 = r.y.floor().max(0.0) as u32;
+        let x1 = (r.x + r.width).ceil().min(frame_size.0 as f32) as u32;
+        let y1 = (r.y + r.height).ceil().min(frame_size.1 as f32) as u32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                img.put_pixel(x, y, Rgba([rgb[0], rgb[1], rgb[2], 255]));
+            }
+        }
+    };
+    for slot in gcd_det.slots() {
+        let ref_v = shipped_job_invariant_hotbar_bright_v(slot.action).unwrap_or(0.60);
+        let v_u8 = (ref_v * screen_gain * 255.0).round().clamp(0.0, 255.0) as u8;
+        fill(
+            &mut frame,
+            slot.rect,
+            [v_u8, v_u8.saturating_sub(30), v_u8.saturating_sub(60)],
+        );
+    }
+    let _ = gcd_det.observe_frame(&frame, Some(600));
+    let _ = gcd_det.observe_frame(&frame, Some(600));
+    let gain = gcd_det
+        .bright_reference_gain()
+        .expect("gcd detector must report bright_reference_gain");
+    assert!(
+        (gain - screen_gain).abs() < 0.03,
+        "expected bright_reference_gain ≈ {screen_gain}, got {gain}"
+    );
+
+    // Paint specialist slots: CO bright on bar 0 (scaled 0.85×), HS 0.50× dimmed on bar 0 (scaled 0.85×*0.50),
+    // QI bright on bar 0.
+    let scale_rgb = |rgb: [u8; 3], f: f32| -> [u8; 3] {
+        [
+            (f32::from(rgb[0]) * f).round() as u8,
+            (f32::from(rgb[1]) * f).round() as u8,
+            (f32::from(rgb[2]) * f).round() as u8,
+        ]
+    };
+    let slots_snapshot: Vec<_> = spec_det.slots().copied().collect();
+    for s in slots_snapshot {
+        match (s.action, s.bar) {
+            (Action::CarefulObservation, 0) => {
+                fill(&mut frame, s.rect, scale_rgb([164, 140, 114], screen_gain))
+            }
+            (Action::CarefulObservation, 1) => fill(
+                &mut frame,
+                s.rect,
+                scale_rgb([164, 140, 114], screen_gain * 0.50),
+            ),
+            (Action::HeartAndSoul, 0) => fill(
+                &mut frame,
+                s.rect,
+                scale_rgb([136, 110, 85], screen_gain * 0.50),
+            ),
+            (Action::QuickInnovation, _) => {
+                fill(&mut frame, s.rect, scale_rgb([174, 118, 67], screen_gain))
+            }
+            _ => {}
+        }
+    }
+
+    let reading = spec_det.observe_frame(&frame, None, Some(gain), false);
+    assert_eq!(
+        reading.careful_observation.state,
+        IconAvailabilityState::Bright
+    );
+    assert_eq!(
+        reading.heart_and_soul.state,
+        IconAvailabilityState::Disabled
+    );
+    assert_eq!(
+        reading.quick_innovation.state,
+        IconAvailabilityState::Bright
+    );
+}

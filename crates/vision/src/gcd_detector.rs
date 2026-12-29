@@ -5,6 +5,10 @@ use ffprofile::PixelRect;
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
+use crate::icon_availability::{
+    IconSampleRegion, sample_icon_luminance_chroma, sample_region_within_frame,
+    shipped_job_invariant_hotbar_bright_v,
+};
 use crate::{ActionDispatch, SkillDispatchTable};
 
 /// 永远可用、无前提条件/无回合限制/不受俭约与球色置灰影响的常驻制作技能及其基础 CP 消耗
@@ -311,6 +315,40 @@ impl HotbarGcdDetector {
         self.demoted
     }
 
+    /// 计算当前热键栏常驻亮态技能相对客户端原生贴图的同屏亮态参照增益（中位数 `baseline_v / shipped_v`），
+    /// 供 `HotbarSpecialistAvailabilityDetector` 与 `_ActionContents` 冷启动判暗自动适配 HDR / ReShade / 显示器亮度差异。
+    pub fn bright_reference_gain(&self) -> Option<f32> {
+        if self.demoted {
+            return None;
+        }
+        let mut gains: Vec<f32> = self
+            .slots
+            .iter()
+            .filter_map(|tracked| {
+                let shipped_v = shipped_job_invariant_hotbar_bright_v(tracked.slot.action)?;
+                let base_v = tracked.baseline_v?;
+                if base_v < self.config.min_valid_baseline_v
+                    || tracked.idle_samples < self.min_idle_samples_required
+                    || shipped_v <= 1e-4
+                {
+                    return None;
+                }
+                Some((base_v / shipped_v).clamp(0.55, 1.60))
+            })
+            .collect();
+        if gains.is_empty() {
+            return None;
+        }
+        gains.sort_by(|a, b| a.total_cmp(b));
+        let mid = gains.len() / 2;
+        let median = if gains.len() % 2 == 1 {
+            gains[mid]
+        } else {
+            0.5 * (gains[mid - 1] + gains[mid])
+        };
+        Some(median)
+    }
+
     /// 分析单帧热键栏亮度，返回本帧是否处于 GCD 大面积变灰状态与诊断统计。
     ///
     /// - `current_cp`: 本帧视觉读出的当前剩余 CP；所有 `cp_cost > current_cp` 的技能格将被排除，
@@ -434,6 +472,16 @@ impl HotbarGcdDetector {
     }
 }
 
+fn gcd_sample_region(cfg: &HotbarGcdConfig) -> IconSampleRegion {
+    IconSampleRegion {
+        x0: cfg.inner_x0,
+        x1: cfg.inner_x1,
+        y0: cfg.inner_y0,
+        y1: cfg.inner_y1,
+        exclude_bottom_right: None,
+    }
+}
+
 /// 校验槽位中心内缩采样矩形 `[inner_x0..inner_x1, inner_y0..inner_y1]` 是否严格完整落入 `[0..fw, 0..fh]`
 /// （不接受任何边缘裁切与钳位，彻底防止仅露出的顶部快捷键亮白残片混入 GCD 检测）。
 fn inner_sample_rect_within_frame(
@@ -442,59 +490,18 @@ fn inner_sample_rect_within_frame(
     fh: u32,
     cfg: &HotbarGcdConfig,
 ) -> bool {
-    if fw == 0 || fh == 0 || rect.width < 4.0 || rect.height < 4.0 {
-        return false;
-    }
-    let raw_x0 = (rect.x + rect.width * cfg.inner_x0).floor();
-    let raw_x1 = (rect.x + rect.width * cfg.inner_x1).ceil();
-    let raw_y0 = (rect.y + rect.height * cfg.inner_y0).floor();
-    let raw_y1 = (rect.y + rect.height * cfg.inner_y1).ceil();
-    raw_x0 >= 0.0
-        && raw_y0 >= 0.0
-        && raw_x1 <= fw as f32
-        && raw_y1 <= fh as f32
-        && raw_x1 > raw_x0 + 1.0
-        && raw_y1 > raw_y0 + 1.0
+    sample_region_within_frame(rect, fw, fh, gcd_sample_region(cfg))
 }
 
 /// 裁取单个热键栏图标的中心内缩区（避开边框、左上快捷键文字与左下粉色 CP 数字），
-/// 统计像素平均 HSV `V` 亮度（范围 `0.0..=1.0`）。
+/// 复用统一 [`sample_icon_luminance_chroma`] 统计像素平均明度 `V`（范围 `0.0..=1.0`）。
 /// 若中心内缩采样区任意一边超出画面边界（槽位被窗口边缘部分裁切），直接返回 `None` 而绝不钳位采样。
 pub fn measure_slot_inner_mean_v(
     frame: &RgbaImage,
     rect: PixelRect,
     cfg: &HotbarGcdConfig,
 ) -> Option<f32> {
-    let (fw, fh) = frame.dimensions();
-    if !inner_sample_rect_within_frame(rect, fw, fh, cfg) {
-        return None;
-    }
-
-    let x0 = (rect.x + rect.width * cfg.inner_x0).floor() as u32;
-    let x1 = (rect.x + rect.width * cfg.inner_x1).ceil() as u32;
-    let y0 = (rect.y + rect.height * cfg.inner_y0).floor() as u32;
-    let y1 = (rect.y + rect.height * cfg.inner_y1).ceil() as u32;
-
-    let raw = frame.as_raw();
-    let row_bytes = (fw as usize) * 4;
-    let mut sum_v = 0u64;
-    let mut count = 0u64;
-
-    for y in y0..y1 {
-        let row_off = (y as usize) * row_bytes;
-        for x in x0..x1 {
-            let off = row_off + (x as usize) * 4;
-            let v = raw[off].max(raw[off + 1]).max(raw[off + 2]);
-            sum_v += u64::from(v);
-            count += 1;
-        }
-    }
-
-    if count == 0 {
-        None
-    } else {
-        Some((sum_v as f64 / (count as f64 * 255.0)) as f32)
-    }
+    sample_icon_luminance_chroma(frame, rect, gcd_sample_region(cfg)).map(|s| s.mean_v)
 }
 
 #[cfg(test)]

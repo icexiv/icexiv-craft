@@ -10,6 +10,7 @@ pub mod dispatch;
 pub mod exp_bar;
 pub mod font_bank;
 pub mod gcd_detector;
+pub mod icon_availability;
 pub mod observation;
 pub mod reader;
 pub mod text_match;
@@ -46,7 +47,8 @@ pub use digit_ocr::{
 };
 pub use dispatch::{
     ActionDispatch, DutySteadyHandObservation, DutySteadyHandObservationSource, SkillDispatchTable,
-    detect_duty_action_layout_mode, detect_duty_steady_hand_charges, duty_action_1_shortcut,
+    detect_duty_action_charges, detect_duty_action_layout_mode, detect_duty_steady_hand_charges,
+    duty_action_1_shortcut,
 };
 pub use exp_bar::{ExpBarReader, ExpBarReading, read_exp_text_row};
 pub use font_bank::{
@@ -56,6 +58,15 @@ pub use font_bank::{
 pub use gcd_detector::{
     ALWAYS_AVAILABLE_GCD_ACTIONS, HotbarGcdConfig, HotbarGcdDetector, HotbarGcdReading,
     HotbarGcdSlot, measure_slot_inner_mean_v, unconditional_action_cp_cost,
+};
+pub use icon_availability::{
+    HotbarSpecialistAvailabilityDetector, HotbarSpecialistReading, IconAvailabilityAssessment,
+    IconAvailabilityConfig, IconAvailabilityState, IconLuminanceChroma, IconSampleRegion,
+    IconSampleRegionKind, IconShippedReference, MIN_OPAQUE_ALPHA_FOR_COLD_START,
+    SPECIALIST_AVAILABILITY_ACTIONS, SpecialistActionAvailability, SpecialistHotbarSlot,
+    classify_icon_against_baseline, classify_icon_cold_start, rects_overlap,
+    sample_icon_luminance_chroma, sample_region_within_frame, shipped_icon_reference,
+    shipped_job_invariant_hotbar_bright_v,
 };
 pub use observation::{FrameObserver, SynthesisObservation, ValuePair, VisionError};
 pub use reader::{

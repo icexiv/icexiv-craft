@@ -5553,9 +5553,10 @@ mod tests {
                 layout_confidence: 0.90,
                 observed_charges: charges,
                 ocr_fraction: charges.map(|c| (c, 2)),
-                icon_mean_saturation: if charges == Some(0) { 0.06 } else { 0.32 },
-                icon_mean_value: if charges == Some(0) { 0.30 } else { 0.60 },
-                icon_high_sat_ratio: if charges == Some(0) { 0.02 } else { 0.55 },
+                icon_mean_value: if charges == Some(0) { 0.29 } else { 0.58 },
+                icon_p90_value: if charges == Some(0) { 0.45 } else { 0.90 },
+                icon_mean_chroma: if charges == Some(0) { 0.11 } else { 0.23 },
+                icon_p90_chroma: if charges == Some(0) { 0.18 } else { 0.35 },
                 source: src,
                 confidence: 0.85,
             }

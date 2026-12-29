@@ -510,18 +510,28 @@ impl LiveCopilotPipeline {
         self.last_duty_action_mode
     }
 
-    /// 预判当前帧对应配方是否具备任务指令 1（宇宙稳手 / 奇迹之材，互斥）充能上限，
+    /// 预判当前帧对应配方是否具备任务指令 1（宇宙稳手 / 奇迹之材，互斥）及其静态充能上限，
     /// 供后台帧循环在 `ingest` 前按需执行 `<0.2ms` `_ActionContents` 充能识别。
-    pub fn expected_steady_hand_max_charges(
+    pub fn expected_duty_action_max_charges(
         &self,
         obs: &SynthesisObservation,
         cfg: &SharedWorkerConfig,
         layout_kind: SynthesisLayoutKind,
-    ) -> u8 {
+    ) -> Option<(ExpertAction, u8)> {
+        let pick = |ssh: u8, mm: u8| -> Option<(ExpertAction, u8)> {
+            if ssh > 0 {
+                Some((ExpertAction::StellarSteadyHand, ssh))
+            } else if mm > 0 {
+                Some((ExpertAction::MaterialMiracle, mm))
+            } else {
+                None
+            }
+        };
         if let Some(ref pinned) = cfg.pinned_spec {
-            return pinned
-                .stellar_steady_hand_charges
-                .max(pinned.material_miracle_charges);
+            return pick(
+                pinned.stellar_steady_hand_charges,
+                pinned.material_miracle_charges,
+            );
         }
         if let (Some(p), Some(q), Some(d)) = (obs.progress, obs.quality, obs.durability)
             && p.max > 0
@@ -534,11 +544,11 @@ impl LiveCopilotPipeline {
                 && !self.last_used_pinned_spec
                 && self.locked_recipe_lookup == Some((cur_limits, cur_profile_key))
             {
-                return self
-                    .tracker
-                    .spec()
-                    .stellar_steady_hand_charges
-                    .max(self.tracker.spec().material_miracle_charges);
+                let spec = self.tracker.spec();
+                return pick(
+                    spec.stellar_steady_hand_charges,
+                    spec.material_miracle_charges,
+                );
             }
             if let Some(spec) = identify_recipe_from_limits_with_layout(
                 cur_limits,
@@ -548,19 +558,18 @@ impl LiveCopilotPipeline {
                 obs.condition,
                 true,
                 layout_kind.as_collectable_hint(),
+            ) && let Some(found) = pick(
+                spec.stellar_steady_hand_charges,
+                spec.material_miracle_charges,
             ) {
-                let max_c = spec
-                    .stellar_steady_hand_charges
-                    .max(spec.material_miracle_charges);
-                if max_c > 0 {
-                    return max_c;
-                }
+                return Some(found);
             }
         }
-        self.tracker
-            .spec()
-            .stellar_steady_hand_charges
-            .max(self.tracker.spec().material_miracle_charges)
+        let spec = self.tracker.spec();
+        pick(
+            spec.stellar_steady_hand_charges,
+            spec.material_miracle_charges,
+        )
     }
 
     #[allow(dead_code)]
@@ -3206,15 +3215,14 @@ fn run_worker_loop(
 
         let read_relocation_offset = read_out.relocation_offset;
         let duty_steady_hand = if read_out.observation.window_open {
-            let expected_max = pipeline.expected_steady_hand_max_charges(
+            if let Some((duty_action, expected_max)) = pipeline.expected_duty_action_max_charges(
                 &read_out.observation,
                 &cfg,
                 SynthesisLayoutKind::from_rois(
                     &read_out.effective_rois,
                     read_out.observation.window_open,
                 ),
-            );
-            if expected_max > 0 {
+            ) {
                 let duty_proj = AddonGeometryProjector::new(
                     &snap.addon,
                     &snap.cfg,
@@ -3222,14 +3230,26 @@ fn run_worker_loop(
                     cfg.calibration,
                 )
                 .with_buffer_to_game_scale(buffer_to_game_scale);
+                let duty_alpha = snap
+                    .addon
+                    .get_by_name("_ActionContents")
+                    .map(|e| e.alpha)
+                    .unwrap_or(255);
+                let bright_gain = gcd_detector
+                    .as_ref()
+                    .and_then(HotbarGcdDetector::bright_reference_gain);
                 duty_proj
                     .project_action_contents_window()
                     .map(|widget_rect| {
-                        vision::detect_duty_steady_hand_charges(
+                        vision::detect_duty_action_charges(
                             &captured.image,
                             widget_rect,
+                            duty_action,
                             expected_max,
                             pipeline.last_duty_action_mode(),
+                            duty_alpha,
+                            None,
+                            bright_gain,
                         )
                     })
             } else {

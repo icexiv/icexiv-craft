@@ -8,8 +8,12 @@ use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::{action_level_requirement, resolve_hotbar_action};
-use crate::condition::rgb_to_hsv;
 use crate::digit_ocr::{DigitFontFamily, DigitReadMode, read_fraction_with_family};
+use crate::icon_availability::{
+    IconAvailabilityAssessment, IconAvailabilityConfig, IconAvailabilityState, IconLuminanceChroma,
+    IconSampleRegion, IconSampleRegionKind, classify_icon_against_baseline,
+    classify_icon_cold_start, sample_icon_luminance_chroma, shipped_icon_reference,
+};
 
 /// 直接从 `KEYBIND.DAT` 的公开 `bindings` 字段读取任务指令 1（左格 / 宇宙稳手）快捷键：
 /// 优先 `HOTBAR_CONTENTS_ACT_L`，兼容回退 `CONTENT_ACTION_1` / `CONTENTS_ACTION_1`。
@@ -117,20 +121,20 @@ pub fn detect_duty_action_layout_mode(
     (prior, 0.25)
 }
 
-/// `_ActionContents` 宇宙稳手（左格）剩余次数与可用性视觉观测来源
+/// `_ActionContents` 任务指令 1（左格：宇宙稳手 / 奇迹之材）剩余次数与可用性视觉观测来源
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DutySteadyHandObservationSource {
-    /// `_ActionContents` 为单槽模式（仅宇宙返回，无左格宇宙稳手），剩余次数必为 0
+    /// `_ActionContents` 为单槽模式（仅宇宙返回，无左格任务制作技能），剩余次数必为 0
     SingleSlotLayout,
     /// 左格右下角 `x/y` 充能分数 OCR 精确命中（`max == expected_max && cur <= max`）
     ChargeFractionOcr,
-    /// 左格图标主体呈低饱和灰暗不可用态（0 次）
+    /// 左格图标主体呈 `0.50×` 乘暗/灰暗不可用态（0 次）
     GreyedOutIcon,
-    /// 本帧无法可靠判定（遮挡 / 低置信 / 越界），调用方维持原状态不变
+    /// 本帧无法可靠判定（遮挡 / 低置信 / 越界 / 半透明无基线），调用方维持原状态不变
     Unknown,
 }
 
-/// `_ActionContents` 宇宙稳手（左格）实时视觉观测结果
+/// `_ActionContents` 任务指令 1（左格：宇宙稳手 / 奇迹之材）实时视觉观测结果
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DutySteadyHandObservation {
     pub layout_mode: DutyActionLayoutMode,
@@ -139,69 +143,115 @@ pub struct DutySteadyHandObservation {
     pub observed_charges: Option<u8>,
     /// 若经由 `x/y` 分数 OCR 命中，记录原始 `(cur, max)`
     pub ocr_fraction: Option<(u8, u8)>,
-    /// 左格图标主体平均饱和度（排除金框与右下角充能角标）
-    pub icon_mean_saturation: f32,
-    /// 左格图标主体平均明度（排除金框与右下角充能角标）
+    /// 左格图标主体平均明度（`mean(max(r,g,b)/255)`，排除金框与右下角充能角标）
     pub icon_mean_value: f32,
-    /// 左格图标主体高饱和像素占比（`S >= 0.30 && V >= 0.35`）
-    pub icon_high_sat_ratio: f32,
+    /// 左格图标主体 90 分位明度（`p90(max(r,g,b)/255)`）
+    pub icon_p90_value: f32,
+    /// 左格图标主体平均 RGB 色度（`mean((max-min)/255)`，排除金框与右下角充能角标）
+    pub icon_mean_chroma: f32,
+    /// 左格图标主体 90 分位 RGB 色度（`p90((max-min)/255)`）
+    pub icon_p90_chroma: f32,
     pub source: DutySteadyHandObservationSource,
     pub confidence: f32,
 }
 
-/// 检测 `_ActionContents` 宇宙稳手（左格）单/双槽布局、右下角 `x/y` 剩余次数与灰暗不可用态（< 0.2ms）：
-/// - `expected_max_charges`: 当前配方静态宇宙稳手充能上限（`1..=4`）；为 `0` 时直接返回 `Unknown`。
-/// - 单槽高置信（`Single`, `conf >= 0.55`）=> 仅有宇宙返回，无宇宙稳手，返回 `Some(0)`。
-/// - 双槽（`Dual`）=> 投影左格 48×48 外金框，联合检测：
-///   1. 图标主体饱和度/明度（排除外金框与右下角角标区），判别 0 次灰暗不可用态；
-///   2. 左格右下角内框 `[0.42..0.95, 0.65..0.93]`（含偏移兜底 `[0.42..0.96, 0.66..0.96]`）读取 `x/y` 分数，
-///      校验 `max == expected_max_charges && cur <= expected_max_charges`。
+/// 检测 `_ActionContents` 宇宙稳手（左格）单/双槽布局、右下角 `x/y` 剩余次数与 `0.50×` 乘暗不可用态（< 0.2ms）。
+///
+/// 等价于以 [`ExpertAction::StellarSteadyHand`]、`addon_alpha = 255`、无自定义基线/增益调用
+/// [`detect_duty_action_charges`]。
 pub fn detect_duty_steady_hand_charges(
     frame: &RgbaImage,
     widget_rect: PixelRect,
     expected_max_charges: u8,
     prior_layout: DutyActionLayoutMode,
 ) -> DutySteadyHandObservation {
+    detect_duty_action_charges(
+        frame,
+        widget_rect,
+        ExpertAction::StellarSteadyHand,
+        expected_max_charges,
+        prior_layout,
+        255,
+        None,
+        None,
+    )
+}
+
+/// 统一检测 `_ActionContents` 任务指令 1（左格，支持 `StellarSteadyHand 001953` 与 `MaterialMiracle 061277`）
+/// 的单/双槽布局、右下角 `x/y` 充能数字与 `0.50× V + Chroma` 乘暗不可用态（< 0.2ms）：
+/// - `expected_max_charges`: 当前配方静态充能上限（`1..=4`）；为 `0` 时直接返回 `Unknown`。
+/// - 单槽高置信（`Single`, `conf >= 0.55`）=> 仅有宇宙返回，无左格任务技能，返回 `Some(0)`。
+/// - 双槽（`Dual`）=> 投影左格 48×48 外金框，联合检测：
+///   1. 在扣除 14% 外金框与右下角角标区的主体 ROI 上通过公共 `V + Chroma` 模块判别 `0.50×` 乘暗不可用态
+///      （优先相对亮态基线，冷启动无基线时按对应贴图实测参考值 + 可选同屏亮态参照增益判定；
+///      半透明栏 `addon_alpha < 220` 保守关闭无基线绝对判暗）；
+///   2. 左格右下角内框 `[0.42..0.95, 0.65..0.93]`（含偏移兜底 `[0.42..0.96, 0.66..0.96]`）读取 `x/y` 分数，
+///      校验 `max == expected_max_charges && cur <= expected_max_charges`。
+#[allow(clippy::too_many_arguments)]
+pub fn detect_duty_action_charges(
+    frame: &RgbaImage,
+    widget_rect: PixelRect,
+    duty_action: ExpertAction,
+    expected_max_charges: u8,
+    prior_layout: DutyActionLayoutMode,
+    addon_alpha: u8,
+    bright_baseline: Option<IconLuminanceChroma>,
+    bright_reference_gain: Option<f32>,
+) -> DutySteadyHandObservation {
     let (layout_mode, layout_confidence) =
         detect_duty_action_layout_mode(frame, widget_rect, prior_layout);
-    let unknown = |mode, lconf, mean_s, mean_v, hs_ratio| DutySteadyHandObservation {
+    let unknown = |mode, lconf, stats: IconLuminanceChroma| DutySteadyHandObservation {
         layout_mode: mode,
         layout_confidence: lconf,
         observed_charges: None,
         ocr_fraction: None,
-        icon_mean_saturation: mean_s,
-        icon_mean_value: mean_v,
-        icon_high_sat_ratio: hs_ratio,
+        icon_mean_value: stats.mean_v,
+        icon_p90_value: stats.p90_v,
+        icon_mean_chroma: stats.mean_chroma,
+        icon_p90_chroma: stats.p90_chroma,
         source: DutySteadyHandObservationSource::Unknown,
         confidence: 0.0,
     };
 
     if expected_max_charges == 0 {
-        return unknown(layout_mode, layout_confidence, 0.0, 0.0, 0.0);
+        return unknown(
+            layout_mode,
+            layout_confidence,
+            IconLuminanceChroma::default(),
+        );
     }
 
-    // 1. 明确判出单槽模式（仅宇宙返回，无左格宇宙稳手）-> 剩余次数必为 0
+    // 1. 明确判出单槽模式（仅宇宙返回，无左格任务制作技能）-> 剩余次数必为 0
     if layout_mode == DutyActionLayoutMode::Single && layout_confidence >= 0.55 {
         return DutySteadyHandObservation {
             layout_mode,
             layout_confidence,
             observed_charges: Some(0),
             ocr_fraction: None,
-            icon_mean_saturation: 0.0,
             icon_mean_value: 0.0,
-            icon_high_sat_ratio: 0.0,
+            icon_p90_value: 0.0,
+            icon_mean_chroma: 0.0,
+            icon_p90_chroma: 0.0,
             source: DutySteadyHandObservationSource::SingleSlotLayout,
             confidence: layout_confidence,
         };
     }
 
     if layout_mode != DutyActionLayoutMode::Dual {
-        return unknown(layout_mode, layout_confidence, 0.0, 0.0, 0.0);
+        return unknown(
+            layout_mode,
+            layout_confidence,
+            IconLuminanceChroma::default(),
+        );
     }
 
     let (fw, fh) = frame.dimensions();
     let Some((lx, ly, lw, lh)) = DutyActionLayoutMode::Dual.slot_local_rect(0) else {
-        return unknown(layout_mode, layout_confidence, 0.0, 0.0, 0.0);
+        return unknown(
+            layout_mode,
+            layout_confidence,
+            IconLuminanceChroma::default(),
+        );
     };
     let sx = widget_rect.width / DutyActionLayoutMode::WIDGET_BASE_WIDTH;
     let sy = widget_rect.height / DutyActionLayoutMode::WIDGET_BASE_HEIGHT;
@@ -216,7 +266,11 @@ pub fn detect_duty_steady_hand_charges(
         || slot_x + slot_w > fw as f32 + 1.0
         || slot_y + slot_h > fh as f32 + 1.0
     {
-        return unknown(layout_mode, layout_confidence, 0.0, 0.0, 0.0);
+        return unknown(
+            layout_mode,
+            layout_confidence,
+            IconLuminanceChroma::default(),
+        );
     }
 
     let rx0 = slot_x.round().clamp(0.0, fw.saturating_sub(1) as f32) as u32;
@@ -224,52 +278,36 @@ pub fn detect_duty_steady_hand_charges(
     let rw = (slot_w.round() as u32).min(fw.saturating_sub(rx0));
     let rh = (slot_h.round() as u32).min(fh.saturating_sub(ry0));
     if rw < 20 || rh < 20 {
-        return unknown(layout_mode, layout_confidence, 0.0, 0.0, 0.0);
+        return unknown(
+            layout_mode,
+            layout_confidence,
+            IconLuminanceChroma::default(),
+        );
     }
 
-    // 2. 测量左格图标主体（扣除 14% 外金框与右下角充能角标区）饱和度与明度
-    let mut sum_s = 0.0f32;
-    let mut sum_v = 0.0f32;
-    let mut high_sat = 0u32;
-    let mut body_cnt = 0u32;
-    let bx0 = (rw * 14) / 100;
-    let bx1 = (rw * 86) / 100;
-    let by0 = (rh * 14) / 100;
-    let by1 = (rh * 80) / 100;
-    let badge_cut_x = (rw * 40) / 100;
-    let badge_cut_y = (rh * 58) / 100;
-    for dy in by0..by1 {
-        for dx in bx0..bx1 {
-            if dx >= badge_cut_x && dy >= badge_cut_y {
-                continue;
-            }
-            let p = frame.get_pixel(rx0 + dx, ry0 + dy);
-            let (_, s, v) = rgb_to_hsv(p[0], p[1], p[2]);
-            sum_s += s;
-            sum_v += v;
-            if s >= 0.30 && v >= 0.35 {
-                high_sat += 1;
-            }
-            body_cnt += 1;
-        }
-    }
-    let icon_mean_saturation = if body_cnt > 0 {
-        sum_s / body_cnt as f32
+    // 2. 通过公共 `V + Chroma` 模块提取左格图标主体明度与色度，并判定 0.50× 乘暗不可用态
+    let slot_rect = PixelRect::new(rx0 as f32, ry0 as f32, rw as f32, rh as f32);
+    let icon_stats =
+        sample_icon_luminance_chroma(frame, slot_rect, IconSampleRegion::DUTY_ACTION_BODY)
+            .unwrap_or_default();
+    let avail_cfg = IconAvailabilityConfig::default();
+    let availability = if let Some(base) = bright_baseline {
+        classify_icon_against_baseline(icon_stats, base, None, &avail_cfg)
+    } else if let Some(reference) =
+        shipped_icon_reference(duty_action, IconSampleRegionKind::DutyActionBody)
+    {
+        classify_icon_cold_start(
+            icon_stats,
+            reference,
+            addon_alpha,
+            bright_reference_gain,
+            None,
+            &avail_cfg,
+        )
     } else {
-        0.0
+        IconAvailabilityAssessment::default()
     };
-    let icon_mean_value = if body_cnt > 0 {
-        sum_v / body_cnt as f32
-    } else {
-        0.0
-    };
-    let icon_high_sat_ratio = if body_cnt > 0 {
-        high_sat as f32 / body_cnt as f32
-    } else {
-        0.0
-    };
-    let is_greyed_out =
-        icon_mean_saturation < 0.14 && icon_high_sat_ratio < 0.10 && icon_mean_value < 0.55;
+    let is_disabled = availability.state == IconAvailabilityState::Disabled;
 
     // 3. 裁切左格右下角 `x/y` 充能数字区（主框紧贴内框避开金色底边，兜底框兼容 ±2px 垂直偏移）
     let expected_u32 = u32::from(expected_max_charges);
@@ -312,8 +350,8 @@ pub fn detect_duty_steady_hand_charges(
         let cand = try_read(DigitReadMode::HudOverlay, DigitFontFamily::Regular)
             .or_else(|| try_read(DigitReadMode::HudOverlay, DigitFontFamily::Auto))
             .or_else(|| {
-                // 仅在无描边高对比合成图上回退 DarkPanel，避免亮色背景误触发
-                if is_greyed_out || icon_mean_value < 0.48 {
+                // 仅在置暗或暗底合成图上回退 DarkPanel，避免亮色背景误触发
+                if is_disabled || icon_stats.mean_v < 0.48 {
                     try_read(DigitReadMode::DarkPanel, DigitFontFamily::Regular)
                         .or_else(|| try_read(DigitReadMode::DarkPanel, DigitFontFamily::Auto))
                 } else {
@@ -331,45 +369,40 @@ pub fn detect_duty_steady_hand_charges(
     }
 
     if let Some((cur, max, conf)) = best_ocr
-        && (cur == 0 || !is_greyed_out)
+        && (cur == 0 || !is_disabled)
     {
         return DutySteadyHandObservation {
             layout_mode,
             layout_confidence,
             observed_charges: Some(cur),
             ocr_fraction: Some((cur, max)),
-            icon_mean_saturation,
-            icon_mean_value,
-            icon_high_sat_ratio,
+            icon_mean_value: icon_stats.mean_v,
+            icon_p90_value: icon_stats.p90_v,
+            icon_mean_chroma: icon_stats.mean_chroma,
+            icon_p90_chroma: icon_stats.p90_chroma,
             source: DutySteadyHandObservationSource::ChargeFractionOcr,
             confidence: conf,
         };
     }
 
-    // 4. 图标明显低饱和灰暗不可用态 -> 判为 0 次
-    if is_greyed_out && layout_confidence >= 0.50 {
-        let sat_margin = (0.14 - icon_mean_saturation).clamp(0.0, 0.14) / 0.14;
-        let conf = (0.68 + 0.27 * sat_margin).clamp(0.65, 0.95);
+    // 4. 图标主体呈 0.50× 乘暗/灰暗不可用态 -> 判为 0 次
+    if is_disabled && layout_confidence >= 0.50 {
+        let conf = availability.confidence.clamp(0.65, 0.95);
         return DutySteadyHandObservation {
             layout_mode,
             layout_confidence,
             observed_charges: Some(0),
             ocr_fraction: None,
-            icon_mean_saturation,
-            icon_mean_value,
-            icon_high_sat_ratio,
+            icon_mean_value: icon_stats.mean_v,
+            icon_p90_value: icon_stats.p90_v,
+            icon_mean_chroma: icon_stats.mean_chroma,
+            icon_p90_chroma: icon_stats.p90_chroma,
             source: DutySteadyHandObservationSource::GreyedOutIcon,
             confidence: conf,
         };
     }
 
-    unknown(
-        layout_mode,
-        layout_confidence,
-        icon_mean_saturation,
-        icon_mean_value,
-        icon_high_sat_ratio,
-    )
+    unknown(layout_mode, layout_confidence, icon_stats)
 }
 
 /// 单个制作技能的外部执行通道

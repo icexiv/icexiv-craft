@@ -20,7 +20,7 @@ use crate::theme::{
     Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, SidebarIconKind, alt_frame, chip_button,
     condition_colors, condition_dot_color, condition_effect_cn, condition_label_cn, dot_badge,
     paint_update_red_dot, pill_badge, primary_button, secondary_button, segmented_toggle_3,
-    sidebar_icon_button_at, toggle_switch,
+    sidebar_icon_button_at,
 };
 
 /// Official IceXIV product homepage opened when clicking the top-left sidebar brand link.
@@ -1299,10 +1299,9 @@ fn render_sidebar_profile_summary(
     let is_any_override = is_stats_override || is_mult_override;
     let is_synced = state.config.synced_jobs.contains(&job);
     let sync_pulse = state.stats_sync_flash_at.is_some_and(|(j, _)| j == job);
-    let show_spec = state.active_profile().is_specialist();
 
-    // Line 1: `裁衣匠 Lv.100` + optional `[专家]` micro-tag + crisp `[修正]` button
-    // Strictly allocated at exact `nav_w` so long job names (e.g. `炼金术士 Lv.100`) + tag + `修正`
+    // Line 1: `裁衣匠 Lv.100` + crisp `[修正]` button
+    // Strictly allocated at exact `nav_w` so long job names (e.g. `炼金术士 Lv.100`) + `修正`
     // can never push SidePanel wider than `SIDEBAR_MIN_WIDTH` or overlap each other.
     let (row_rect, _) = ui.allocate_exact_size(egui::vec2(nav_w, 20.0), egui::Sense::hover());
     let cy = row_rect.center().y;
@@ -1312,14 +1311,14 @@ fn render_sidebar_profile_summary(
             p.winrate_soft,
             p.winrate.gamma_multiply(0.65),
             p.winrate,
-            "当前职业手动修正/覆盖生效中，点击编辑职业、三围、高品质倍率与专家技",
+            "当前职业手动修正/覆盖生效中，点击编辑职业、三围与高品质倍率",
         )
     } else {
         (
             p.surface,
             p.border,
             p.text_secondary,
-            "点击修改生产职业、三围、高品质倍率与专家技设置",
+            "点击修改生产职业、三围与高品质倍率",
         )
     };
     let btn_galley = ui.fonts_mut(|f| {
@@ -1370,28 +1369,8 @@ fn render_sidebar_profile_summary(
         actions.push(Message::EnterManualStatsOverride);
     }
 
-    let gap = 3.5_f32;
-    let tag_pad_x = 3.5_f32;
-    let tag_h = 15.0_f32;
-    let spec_tag = show_spec.then(|| {
-        let fg = p.quality;
-        let bg = p.quality_soft;
-        let galley = ui.fonts_mut(|f| {
-            f.layout_no_wrap("专家".to_string(), egui::FontId::proportional(9.4), fg)
-        });
-        let w = (galley.size().x + tag_pad_x * 2.0).ceil();
-        (
-            galley,
-            w,
-            fg,
-            bg,
-            "已启用专家技（专心致志 / 快速改革 / 慎重观察）",
-        )
-    });
-
-    let reserved_tags_w = spec_tag.as_ref().map_or(0.0, |(_, w, ..)| gap + *w);
     let job_text = format!("{} Lv.{}", job.full_name_cn(), prof.level);
-    let max_job_w = (btn_rect.min.x - row_rect.min.x - reserved_tags_w - 4.0).max(24.0);
+    let max_job_w = (btn_rect.min.x - row_rect.min.x - 4.0).max(24.0);
     let job_galley = layout_truncated_single_line(
         ui,
         &job_text,
@@ -1399,42 +1378,12 @@ fn render_sidebar_profile_summary(
         p.text,
         max_job_w,
     );
-    let job_w = job_galley.size().x;
     if ui.is_rect_visible(row_rect) {
         ui.painter().galley(
             egui::pos2(row_rect.min.x, (cy - job_galley.size().y * 0.5).round()),
             job_galley,
             p.text,
         );
-    }
-
-    let cursor_x = row_rect.min.x + job_w + gap;
-    let right_limit = btn_rect.min.x - 3.0;
-    if let Some((galley, w, fg, bg, tip)) = spec_tag
-        && cursor_x + w <= right_limit + 0.5
-    {
-        let rect = egui::Rect::from_min_size(
-            egui::pos2(cursor_x, (cy - tag_h * 0.5).round()),
-            egui::vec2(w, tag_h),
-        );
-        if ui.is_rect_visible(rect) {
-            ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(4), bg);
-            ui.painter().galley(
-                egui::pos2(
-                    rect.min.x + tag_pad_x,
-                    rect.center().y - galley.size().y * 0.5,
-                ),
-                galley,
-                fg,
-            );
-        }
-        ui.interact(
-            rect,
-            ui.make_persistent_id("sidebar_profile_spec_tag"),
-            egui::Sense::hover(),
-        )
-        .on_hover_text(tip);
     }
 
     ui.add_space(2.0);
@@ -1865,7 +1814,7 @@ fn sidebar_slim_progress_bar(
 }
 
 /// Modal dialog opened by clicking the sidebar「修正」button, consolidating ALL character profile
-/// controls (job selector, level, craftsmanship, control, CP, Good multiplier override, specialist toggle).
+/// controls (job selector, level, craftsmanship, control, CP, Good multiplier override).
 fn render_profile_editor_modal(
     ctx: &egui::Context,
     state: &mut AppState,
@@ -2126,7 +2075,7 @@ fn render_profile_editor_modal(
 
                     ui.add_space(12.0);
 
-                    // Multiplier override & Specialist block
+                    // Good multiplier override block
                     alt_frame(p)
                         .inner_margin(egui::Margin::symmetric(12, 10))
                         .show(ui, |ui| {
@@ -2279,45 +2228,6 @@ fn render_profile_editor_modal(
                                 );
                             }
                             det_resp.on_hover_text(build_main_hand_tooltip(&mh, job));
-
-                            ui.add_space(7.0);
-                            let (inner_sep, _) = ui.allocate_exact_size(
-                                egui::vec2(block_w, 1.0),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().rect_filled(inner_sep, 0, p.border);
-                            ui.add_space(7.0);
-
-                            let specialist = state.active_profile().is_specialist();
-                            ui.horizontal(|ui| {
-                                if toggle_switch(
-                                    ui,
-                                    "live_specialist_toggle",
-                                    specialist,
-                                    "专家技",
-                                    p,
-                                )
-                                .on_hover_text(
-                                    "当前职业是否装备专家证（允许推荐专心致志 / 快速改革 / 慎重观察）",
-                                )
-                                .clicked()
-                                {
-                                    actions.push(Message::ToggleSpecialist(!specialist));
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new("专心 / 快改 / 慎重")
-                                                    .size(11.0)
-                                                    .color(p.text_muted),
-                                            )
-                                            .wrap_mode(egui::TextWrapMode::Extend),
-                                        );
-                                    },
-                                );
-                            });
                         });
 
                     ui.add_space(14.0);

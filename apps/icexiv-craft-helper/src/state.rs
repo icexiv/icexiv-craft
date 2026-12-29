@@ -1032,7 +1032,6 @@ pub struct AppState {
         Option<ManualStatsOverride>,
         GoodMultiplierOverride,
         bool,
-        bool,
     )>,
     pub stats_validation_error: Option<String>,
     pub stats_sync_flash_at: Option<(DoHJob, Instant)>,
@@ -4285,13 +4284,8 @@ impl AppState {
                         let prev_ov = self.config.manual_stats_overrides.get(&job).cloned();
                         let prev_mult = self.config.good_multiplier_override(job);
                         let prev_prof = self.config.active_profile();
-                        self.stats_edit_snapshot = Some((
-                            job,
-                            prev_ov,
-                            prev_mult,
-                            prev_prof.splendorous_good_bonus,
-                            prev_prof.is_specialist(),
-                        ));
+                        self.stats_edit_snapshot =
+                            Some((job, prev_ov, prev_mult, prev_prof.splendorous_good_bonus));
                     } else {
                         self.stats_edit_snapshot = None;
                     }
@@ -4326,13 +4320,8 @@ impl AppState {
                     let prev_ov = self.config.manual_stats_overrides.get(&job).cloned();
                     let prev_mult = self.config.good_multiplier_override(job);
                     let prev_prof = self.config.active_profile();
-                    self.stats_edit_snapshot = Some((
-                        job,
-                        prev_ov,
-                        prev_mult,
-                        prev_prof.splendorous_good_bonus,
-                        prev_prof.is_specialist(),
-                    ));
+                    self.stats_edit_snapshot =
+                        Some((job, prev_ov, prev_mult, prev_prof.splendorous_good_bonus));
                 }
                 let _ = self.ensure_manual_override_mut();
                 self.stats_editing = true;
@@ -4383,7 +4372,7 @@ impl AppState {
             Message::CancelManualStatsEdit => {
                 self.stats_editing = false;
                 self.stats_validation_error = None;
-                if let Some((snap_job, prev_ov, prev_mult, prev_splend, prev_spec)) =
+                if let Some((snap_job, prev_ov, prev_mult, prev_splend)) =
                     self.stats_edit_snapshot.take()
                     && snap_job == self.config.selected_job
                 {
@@ -4396,7 +4385,6 @@ impl AppState {
                         .set_good_multiplier_override(snap_job, prev_mult);
                     let prof = self.config.active_profile_mut();
                     prof.splendorous_good_bonus = prev_splend;
-                    prof.set_specialist(prev_spec);
                     let eff = self.effective_profile();
                     if !self.live.is_crafting {
                         self.live.cp.max = u32::from(eff.cp);
@@ -4506,9 +4494,7 @@ impl AppState {
                 p.set_specialist(v);
                 self.solver_rev = self.solver_rev.wrapping_add(1);
                 self.push_worker_config();
-                if !self.stats_editing {
-                    self.persist_config();
-                }
+                self.persist_config();
                 if self.sim_mode {
                     self.sim_sync_config_and_resolve();
                 }

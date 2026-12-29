@@ -1420,8 +1420,16 @@ mod tests {
                 "dark={dark}: Hero missing-from-hotbar warning strip must be rendered"
             );
             assert!(
-                texts.iter().any(|t| t.text == "专家"),
-                "dark={dark}: Sidebar profile summary compact specialist tag must be rendered"
+                texts
+                    .iter()
+                    .any(|t| t.text == "专家技能" && t.rect.min.x > crate::ui::SIDEBAR_WIDTH),
+                "dark={dark}: Decision card specialist toggle must be rendered in main pane"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .all(|t| !(t.text == "专家" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH + 1.0)),
+                "dark={dark}: Sidebar profile summary must not show specialist tag"
             );
             assert!(
                 texts.iter().all(|t| !t.text.contains("同步三围 (C)")),
@@ -3136,7 +3144,8 @@ mod tests {
             "buff row (y={buff_y}) must be strictly below durability/CP row (y={dur_y})"
         );
 
-        // Override mode renders profile editor modal with 恢复自动 / 高品质倍率 (自动/1.75×/1.50×) / 专家技 / 保存 / 取消
+        // Override mode renders profile editor modal with 恢复自动 / 高品质倍率 (自动/1.75×/1.50×) / 保存 / 取消
+        // and does NOT include specialist toggle (specialist lives in the Decision Recommendation card).
         let mut ov_s = AppState::audit_live_override_state(false);
         let (_, out_ov) = render_audit::render_state_to_image(&mut ov_s, 1180, 820);
         let ov_texts = render_audit::collect_text_shapes(&out_ov);
@@ -3145,8 +3154,26 @@ mod tests {
         assert!(ov_texts.iter().any(|t| t.text == "高品质倍率"));
         assert!(ov_texts.iter().any(|t| t.text == "1.75×"));
         assert!(ov_texts.iter().any(|t| t.text == "1.50×"));
-        assert!(ov_texts.iter().any(|t| t.text == "专家技"));
-        assert!(ov_texts.iter().all(|t| t.text != "专家证"));
+        assert!(
+            ov_texts
+                .iter()
+                .all(|t| t.text != "专家技" && t.text != "专家证")
+        );
+        // Verify specialist toggle is NOT inside the centered profile editor modal area
+        let modal_header = ov_texts
+            .iter()
+            .find(|t| t.text == "角色属性与职业设置")
+            .expect("profile editor modal header");
+        let modal_save = ov_texts
+            .iter()
+            .find(|t| t.text == "保存")
+            .expect("profile editor modal save button");
+        assert!(
+            ov_texts.iter().all(|t| !(t.text == "专家技能"
+                && t.rect.min.y >= modal_header.rect.min.y
+                && t.rect.max.y <= modal_save.rect.max.y)),
+            "specialist toggle must not appear inside the profile editor modal"
+        );
 
         // History detail view from Settings switches back to main area & renders Return button
         let mut rep_s = AppState::audit_live_state(false, false);
@@ -9732,7 +9759,7 @@ mod tests {
             // Global zero overlap & bounds assertion across the entire screen
             assert_no_pairwise_overlap(label, &texts, w as f32, h as f32);
 
-            // Clutter-free main surface: NO inline 1.75x 肝武 / 专家技 toggles, NO verbose "步数权重 " prefix,
+            // Clutter-free main surface: NO old inline 1.75x 肝武 toggle, NO verbose "步数权重 " prefix,
             // and NO duplicate top「当前实时」pill when active craft is merged into bottom Live Status Card!
             assert!(
                 texts.iter().all(|t| !t.text.contains("步数权重")
@@ -9740,6 +9767,24 @@ mod tests {
                     && t.text != "专家技"
                     && t.text != "当前实时"),
                 "{label}: main surface must not contain old inline toggles, verbose 步数权重 prefix, or duplicate top 当前实时 box"
+            );
+
+            // Specialist toggle sits cleanly on the Decision Recommendation header row (right pane, aligned with 决策推荐)
+            let dec_title = find_exact(&texts, "决策推荐");
+            let spec_toggle = find_exact(&texts, "专家技能");
+            assert!(
+                spec_toggle.rect.min.x > crate::ui::SIDEBAR_WIDTH
+                    && (spec_toggle.rect.center().y - dec_title.rect.center().y).abs() <= 4.0
+                    && spec_toggle.rect.max.x <= w as f32 - 8.0,
+                "{label}: 专家技能 toggle must align on Decision header row: dec={:?} spec={:?}",
+                dec_title.rect,
+                spec_toggle.rect
+            );
+            assert!(
+                texts
+                    .iter()
+                    .all(|t| !(t.text == "专家" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH + 1.0)),
+                "{label}: bottom-left character profile must not render 专家 tag"
             );
 
             // Sidebar bottom merged live status card & character profile strictly inside sidebar & above status bar
@@ -9752,7 +9797,6 @@ mod tests {
                 "掌握 5",
                 "裁衣匠 Lv.100",
                 "1.75×",
-                "专家",
                 "修正",
             ] {
                 let item = find_exact(&texts, needle);
@@ -9961,7 +10005,6 @@ mod tests {
             "高品质倍率",
             "1.75×",
             "1.50×",
-            "专家技",
             "恢复自动",
             "取消",
             "保存",
@@ -9971,6 +10014,10 @@ mod tests {
                 "profile editor modal missing '{req}'"
             );
         }
+        assert!(
+            modal_texts.iter().all(|t| t.text != "专家技"),
+            "profile editor modal must not contain specialist toggle"
+        );
         // Switching job inside modal keeps modal open & updates job inputs cleanly
         edit_dark.update(Message::SelectJob(DoHJob::Bsm));
         assert!(
@@ -9981,9 +10028,35 @@ mod tests {
         edit_dark.update(Message::CancelManualStatsEdit);
         assert!(!edit_dark.stats_editing);
 
-        // Cancel reverts newly created override when user opened 修正 and clicked 取消
+        // Zero layout shift when toggling 专家技能 ON <-> OFF in Decision Recommendation header,
+        // and cancelling profile edit modal never touches specialist state.
+        let mut toggle_shift_state = AppState::audit_live_state(false, false);
+        toggle_shift_state
+            .config
+            .active_profile_mut()
+            .set_specialist(true);
+        let (_, out_on) = render_audit::render_state_to_image(&mut toggle_shift_state, 1180, 780);
+        let texts_on = render_audit::collect_text_shapes(&out_on);
+        let spec_on = find_exact(&texts_on, "专家技能").rect;
+        let dec_on = find_exact(&texts_on, "决策推荐").rect;
+
+        toggle_shift_state.update(Message::ToggleSpecialist(false));
+        let (_, out_off) = render_audit::render_state_to_image(&mut toggle_shift_state, 1180, 780);
+        let texts_off = render_audit::collect_text_shapes(&out_off);
+        let spec_off = find_exact(&texts_off, "专家技能").rect;
+        let dec_off = find_exact(&texts_off, "决策推荐").rect;
+        assert!(
+            (spec_on.min.x - spec_off.min.x).abs() <= 0.1
+                && (spec_on.min.y - spec_off.min.y).abs() <= 0.1
+                && (dec_on.min.y - dec_off.min.y).abs() <= 0.1,
+            "toggling specialist must cause 0px layout shift: on={spec_on:?} off={spec_off:?}"
+        );
+
+        // Cancel reverts newly created override when user opened 修正 and clicked 取消,
+        // while preserving specialist state untouched.
         let mut cancel_test = AppState::audit_live_state(false, false);
         assert!(!cancel_test.is_manual_stats_override());
+        assert!(cancel_test.active_profile().is_specialist());
         cancel_test.update(Message::EnterManualStatsOverride);
         assert!(cancel_test.is_manual_stats_override());
         cancel_test.update(Message::UpdateStatCraftsmanship("5999".to_string()));
@@ -9992,6 +10065,10 @@ mod tests {
         assert!(
             !cancel_test.is_manual_stats_override(),
             "cancelling profile edit must restore prior non-overridden state"
+        );
+        assert!(
+            cancel_test.active_profile().is_specialist(),
+            "cancelling profile edit must not alter specialist state"
         );
 
         // 5. Optional QA PNG dump when ICEXIV_DUMP_FIX826_PNG_DIR / ICEXIV_DUMP_FIX828_PNG_DIR is set
@@ -11566,13 +11643,12 @@ mod tests {
         st.config.save_to(&cfg_path).expect("save baseline config");
         let baseline_disk = fs::read_to_string(&cfg_path).expect("read baseline");
 
-        // Enter edit mode + type partial/valid keystrokes + toggle flags -> zero disk writes!
+        // Enter edit mode + type partial/valid keystrokes + toggle Good multiplier -> zero disk writes!
         st.update(Message::EnterManualStatsOverride);
         st.update(Message::UpdateStatLevel("99".to_string()));
         st.update(Message::UpdateStatCraftsmanship("5900".to_string()));
         st.update(Message::UpdateStatControl("5850".to_string()));
         st.update(Message::UpdateStatMaxCp("785".to_string()));
-        st.update(Message::ToggleSpecialist(true));
         st.update(Message::ToggleSplendorous(true));
 
         assert_eq!(

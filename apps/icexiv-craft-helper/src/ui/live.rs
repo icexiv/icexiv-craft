@@ -575,8 +575,8 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
             let inner_w = ui.available_width();
             ui.set_width(inner_w);
 
-            // Row 1: Fixed-height Header (22px >= pill_badge height so toggling badges causes 0px shift)
-            const HEADER_ROW_H: f32 = 22.0;
+            // Row 1: Fixed-height Header (24px >= toggle_switch & pill_badge height so toggling causes 0px shift)
+            const HEADER_ROW_H: f32 = 24.0;
             ui.allocate_ui_with_layout(
                 egui::vec2(inner_w, HEADER_ROW_H),
                 egui::Layout::left_to_right(egui::Align::Center),
@@ -601,37 +601,68 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                         } else if state.live.in_deterministic_kill_zone {
                             pill_badge(ui, "确定性斩杀", p.progress, p.progress_soft);
                         }
-                        if state.live.simulations > 0 || state.live.solve_elapsed_ms > 0.0 {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let telemetry = format!(
-                                        "{:.1}ms · {} 次模拟",
-                                        state.live.solve_elapsed_ms, state.live.simulations
-                                    );
-                                    let tel_color = if state.live.is_settling {
-                                        p.text_muted.gamma_multiply(0.55)
-                                    } else {
-                                        p.text_muted
-                                    };
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(telemetry)
-                                                .size(11.0)
-                                                .monospace()
-                                                .color(tel_color),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Extend),
-                                    )
-                                    .on_hover_text(format!(
-                                        "求解引擎：{} · {}",
-                                        state.live.engine_badge,
-                                        state.active_model.tech_summary()
-                                    ));
-                                },
-                            );
-                        }
                     }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+
+                        let specialist = state.active_profile().is_specialist();
+                        let spec_tip = format!(
+                            "允许推荐当前职业（{}）的专家技能（专心致志 / 快速改革 / 慎重观察），按职业单独保存",
+                            state.config.selected_job.full_name_cn()
+                        );
+                        if toggle_switch(
+                            ui,
+                            "decision_specialist_toggle",
+                            specialist,
+                            "专家技能",
+                            p,
+                        )
+                        .on_hover_text(spec_tip)
+                        .clicked()
+                        {
+                            actions.push(Message::ToggleSpecialist(!specialist));
+                        }
+
+                        if state.live.is_crafting
+                            && (state.live.simulations > 0 || state.live.solve_elapsed_ms > 0.0)
+                        {
+                            let (sep_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(1.0, 12.0),
+                                egui::Sense::hover(),
+                            );
+                            if ui.is_rect_visible(sep_rect) {
+                                ui.painter().vline(
+                                    sep_rect.center().x,
+                                    sep_rect.y_range(),
+                                    egui::Stroke::new(1.0_f32, p.border),
+                                );
+                            }
+                            let telemetry = format!(
+                                "{:.1}ms · {} 次模拟",
+                                state.live.solve_elapsed_ms, state.live.simulations
+                            );
+                            let tel_color = if state.live.is_settling {
+                                p.text_muted.gamma_multiply(0.55)
+                            } else {
+                                p.text_muted
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(telemetry)
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(tel_color),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            )
+                            .on_hover_text(format!(
+                                "求解引擎：{} · {}",
+                                state.live.engine_badge,
+                                state.active_model.tech_summary()
+                            ));
+                        }
+                    });
                 },
             );
 

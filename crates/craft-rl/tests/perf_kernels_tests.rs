@@ -963,10 +963,10 @@ fn independent_verify_finishable(
         }
         seen.insert(key, st.progress);
 
-        let next_cond = if st.condition == CraftCondition::GoodOmen {
-            CraftCondition::Good
-        } else {
-            CraftCondition::Normal
+        let next_cond = match st.condition {
+            CraftCondition::GoodOmen => CraftCondition::Good,
+            CraftCondition::Robust => CraftCondition::Sturdy,
+            _ => CraftCondition::Normal,
         };
 
         for &act in &PROG_ACTS {
@@ -1278,18 +1278,7 @@ fn expand_chance_branches_into_matches_vec_version_field_by_field() {
     let mut spec_iid = handle_material_preset(&prof);
     spec_iid.conditions = ConditionWeights::expert_7x_default();
 
-    let conds = [
-        CraftCondition::Normal,
-        CraftCondition::Good,
-        CraftCondition::Excellent,
-        CraftCondition::Poor,
-        CraftCondition::Centered,
-        CraftCondition::Sturdy,
-        CraftCondition::Pliant,
-        CraftCondition::Malleable,
-        CraftCondition::Primed,
-        CraftCondition::GoodOmen,
-    ];
+    let conds = CraftCondition::ALL;
 
     let specs = [&spec_hmm, &spec_markov, &spec_iid];
     let mut total_checked = 0usize;
@@ -1318,13 +1307,12 @@ fn expand_chance_branches_into_matches_vec_version_field_by_field() {
                     } else {
                         ExpertCombo::None
                     };
-                    st.sturdy_streak = if cond == CraftCondition::Sturdy { 1 } else { 0 };
 
                     let mut buf = [StepBranch {
                         prob: 0.0,
                         succeeded: false,
                         state: st,
-                    }; 20];
+                    }; 22];
 
                     for &act in ExpertAction::ALL {
                         let expected = ExpertSim::expand_chance_branches(&st, spec, act);

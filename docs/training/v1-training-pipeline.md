@@ -124,7 +124,7 @@ Byte-for-byte aligned with Rust `icxv.rs`:
   1. `b1_lv50_64_no_manip`: Lv50–64 without Manipulation
   2. `b2_lv65_89_historical`: Lv65–89 historical progression
   3. `b3_trained_eye_final_appraisal`: `TrainedEye` and `FinalAppraisal` probes
-  4. `b4_diverse_expert_robust_and_no_hmm`: Diverse high-difficulty expert (Robust 2-turn HMM & non-HMM)
+  4. `b4_diverse_expert_robust_and_no_hmm`: Diverse high-difficulty expert (observable 11-state `Robust -> Sturdy` & non-Robust flags)
   5. `b5_fragile_durability_20_45`: Fragile durability `D20–D45`
   6. `b6_cosmic_dual_duty_ssh_mm`: Cosmic dual duty actions (`StellarSteadyHand` + `MaterialMiracle`)
   7. `b7_multitier_toptier_and_u_elasticity`: Paired `MultiTier ↔ TopTier` switching and `u` speed elasticity

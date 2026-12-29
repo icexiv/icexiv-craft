@@ -24,12 +24,12 @@
 ```text
 icexiv-craft/
 ├── crates/
-│   ├── craft-sim/              # 纯 FF14 制作物理模拟、10球转移模型、预设与工匠档案（零 RL/GUI 依赖）
+│   ├── craft-sim/              # 纯 FF14 制作物理模拟、11球转移模型、预设与工匠档案（零 RL/GUI 依赖）
 │   ├── craft-rl/               # ICXV v1 128d/38a 特征编码、SIMD 推理、SH-Det/PUCT 搜索与 ModelManifest
 │   ├── ffprofile/              # 跨平台 FF14 目录探测、.DAT/FFXIV.cfg 快照与 ADDON.DAT 几何投影（依赖 icexiv-data::dat）
 │   ├── overlay/                # 平台无关的 tiny-skia 预乘 RGBA8888 离屏渲染核（零 workspace 依赖）
 │   ├── platform/               # 跨平台只读窗口抓取与点击穿透 Overlay 宿主（仅依赖 overlay）
-│   ├── vision/                 # 制作窗口 OCR、10 种状态球识别、Buff/GCD 检测与技能热键映射（依赖 craft-sim, ffprofile）
+│   ├── vision/                 # 制作窗口 OCR、11 种状态球识别、Buff/GCD 检测与技能热键映射（依赖 craft-sim, ffprofile）
 │   ├── craft-session/          # 实时状态追踪、防抖与基于 icexiv-data 的本地/离线配方库与反查
 │   ├── rl-models/              # 模型清单拉取、双镜像下载、ABI 检查、本地探测与热切换（依赖 craft-rl）
 │   ├── telemetry/              # 本地 WAL SQLite 制作记录、去隐私上报与离线回放（依赖 craft-sim, vision）

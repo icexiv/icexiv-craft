@@ -687,6 +687,29 @@ impl LiveCopilotPipeline {
         )
     }
 
+    /// Return the effective FF14 `ConditionsFlag` for vision candidate masking when a recipe is locked
+    /// (including MaterialMiracle 6-orb bits whenever charges or active timer are present).
+    pub fn active_vision_conditions_flag(
+        &self,
+        pinned_spec: Option<&ExpertRecipeSpec>,
+    ) -> Option<u16> {
+        if let Some(pinned) = pinned_spec {
+            let mut flag = pinned.conditions.source_flag?;
+            if pinned.material_miracle_charges > 0 || self.tracker.state().material_miracle_left > 0
+            {
+                for &(cond, _) in &craft_sim::MATERIAL_MIRACLE_DIST {
+                    flag |= cond.conditions_flag_bit();
+                }
+            }
+            return Some(flag);
+        }
+        if self.recipe_initialized {
+            self.tracker.effective_vision_conditions_flag()
+        } else {
+            None
+        }
+    }
+
     #[allow(dead_code, clippy::too_many_arguments)]
     pub fn ingest_sample_with_duty(
         &mut self,
@@ -936,8 +959,9 @@ impl LiveCopilotPipeline {
 
         // 1b. Physics sanity preview for spec lookup & gate evaluation, preserving `raw_obs`
         //     so tracker only runs on confirmed transitions or initial lock.
-        let raw_obs = obs;
-        let obs = self
+        let mut raw_obs = obs;
+        let mut condition_classification = condition_classification;
+        let mut obs = self
             .tracker
             .sanitize_observation_with_step_alternatives(&raw_obs, step_alternatives);
 
@@ -1158,6 +1182,23 @@ impl LiveCopilotPipeline {
                 session_snapshot: self.current_snapshot_noop(),
                 persist_ops: Vec::new(),
             });
+        }
+
+        // 2b. Once recipe is locked, enforce ConditionsFlag candidate masking on condition classification
+        //     (so even frame 1 of a newly identified recipe benefits from exact flag masking).
+        if let Some(flag) = self.tracker.effective_vision_conditions_flag()
+            && let Some(ref cls) = condition_classification
+            && !cls.condition.is_observable_under_flag(flag)
+        {
+            let re_fused = vision::fuse_condition_signals_with_flag(
+                cls.orb,
+                cls.text.clone(),
+                None,
+                Some(flag),
+            );
+            raw_obs.condition = Some(re_fused.condition);
+            obs.condition = Some(re_fused.condition);
+            condition_classification = Some(re_fused);
         }
 
         // 3. Explicit dual drive mode (GcdDriven when hotbar baseline_ready == true and not demoted; StepOnly otherwise).
@@ -2940,6 +2981,7 @@ fn run_worker_loop(
         };
 
         // 4. Vision readers: Synthesis window + _Exp job/level + Hotbar GCD.
+        reader.conditions_flag = pipeline.active_vision_conditions_flag(cfg.pinned_spec.as_ref());
         let mut read_out = reader.read_frame_with_scale(
             &captured.image,
             snap,

@@ -346,11 +346,12 @@ fn recipe_limits_stabilizer_and_efficiency_calibration_5pct_threshold() {
 }
 
 #[test]
-fn tracker_buff_sync_sturdy_streak_and_zero_step_specialist_consumption() {
+fn tracker_buff_sync_robust_transition_and_zero_step_specialist_consumption() {
     let mut prof = owner_wvr_profile();
     prof.set_specialist(true);
     let spec = damaged_waterway_component_preset(&prof);
     let mut tracker = ExpertStateTracker::new(spec.clone());
+    assert_eq!(tracker.effective_vision_conditions_flag(), Some(1523));
 
     let obs_step1 = SynthesisObservation {
         window_open: true,
@@ -368,7 +369,6 @@ fn tracker_buff_sync_sturdy_streak_and_zero_step_specialist_consumption() {
         confidence: 0.99,
     };
     assert!(tracker.ingest_observation(&obs_step1));
-    assert_eq!(tracker.state().sturdy_streak, 0);
     assert!(tracker.state().buffs.quick_innovation_available);
 
     // Same-step QuickInnovation permanently consumes availability
@@ -384,13 +384,13 @@ fn tracker_buff_sync_sturdy_streak_and_zero_step_specialist_consumption() {
     assert_eq!(tracker.state().buffs.innovation, 1);
     assert!(!tracker.state().buffs.quick_innovation_available);
 
-    // Next step with Sturdy -> sturdy_streak = 1
+    // Next step with observable Robust -> tracked directly with halved durability cost
     let reflect_out = ExpertSim::apply_step(
         tracker.state(),
         tracker.spec(),
         ExpertAction::Reflect,
         true,
-        CraftCondition::Sturdy,
+        CraftCondition::Robust,
     )
     .expect("reflect");
     let obs_step2 = SynthesisObservation {
@@ -412,7 +412,7 @@ fn tracker_buff_sync_sturdy_streak_and_zero_step_specialist_consumption() {
             u32::from(reflect_out.next_state.cp),
             u32::from(spec.max_cp),
         )),
-        condition: Some(CraftCondition::Sturdy),
+        condition: Some(CraftCondition::Robust),
         crafter_level: Some(100),
         observed_buffs: Some(ObservedCraftingBuffs {
             inner_quiet: 2,
@@ -423,7 +423,7 @@ fn tracker_buff_sync_sturdy_streak_and_zero_step_specialist_consumption() {
         confidence: 0.99,
     };
     assert!(tracker.ingest_observation(&obs_step2));
-    assert_eq!(tracker.state().sturdy_streak, 1);
+    assert_eq!(tracker.state().condition, CraftCondition::Robust);
     assert!(!tracker.state().buffs.quick_innovation_available);
 
     let solver = ExpertOnlineSolver::with_engine(
@@ -772,7 +772,6 @@ fn tracker_syncs_material_miracle_and_final_appraisal_without_misattributing_car
     }));
     assert_eq!(tracker.state().material_miracle_left, 45);
     assert_eq!(tracker.state().material_miracle_charges, 1);
-    assert_eq!(tracker.state().sturdy_streak, 0);
     assert_eq!(
         tracker.state().buffs.careful_observation_charges,
         3,

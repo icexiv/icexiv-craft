@@ -133,7 +133,7 @@ python3 scripts/publish_models.py --verify-only \
 
 ### 4.3 `CalibratedOrbModel::cn_live_755()` 校准溯源与复核
 
-- `crates/craft-sim/src/sim.rs` 中的 `CalibratedOrbModel::cn_live_755()` 是基于作者私有国服 7.55 制作日志（49 份 JSONL、1,140 条干净转移）做 Bayesian Dirichlet 收缩得到的经验参数，原始私有日志未随开源仓分发；其中 `Flag=1523` 的两回合 `Robust` HMM 属于经验建模假设。
+- `crates/craft-sim/src/sim.rs` 中的 `CalibratedOrbModel::cn_live_755()` 给出国服 7.55 的 11 态可观测状态球新鲜抽样权重（包含 `Flag=1523` 独立的 `Sturdy` 结实 `p_S ≈ 0.1074` 与 `Robust` 强韧 `p_R ≈ 0.0924`），并严格遵循游戏内确定性后继规则 `Robust -> Sturdy (100%)` 与 `GoodOmen -> Good (100%)`。
 - 仓库提供纯 Python 标准库脚本 `scripts/verify_orb_calibration.py`，可用于校验已公布常数的收缩代数关系或基于社区导出的去隐私 JSONL 日志重新拟合对比：
 
 ```sh

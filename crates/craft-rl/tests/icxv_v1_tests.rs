@@ -2895,18 +2895,7 @@ fn features_v1_optimized_encode_matches_scalar_reference_over_1024_diverse_state
         (low_lv, UtilityWeights::continuous_hq(), 0.85),
     ];
 
-    let all_conds = [
-        CraftCondition::Normal,
-        CraftCondition::Good,
-        CraftCondition::Excellent,
-        CraftCondition::Poor,
-        CraftCondition::Centered,
-        CraftCondition::Sturdy,
-        CraftCondition::Pliant,
-        CraftCondition::Malleable,
-        CraftCondition::Primed,
-        CraftCondition::GoodOmen,
-    ];
+    let all_conds = CraftCondition::ALL;
     let all_combos = [
         ExpertCombo::None,
         ExpertCombo::BasicTouch,
@@ -2938,7 +2927,6 @@ fn features_v1_optimized_encode_matches_scalar_reference_over_1024_diverse_state
         st.durability = (rng.next_u64() % max_d_gen.max(1)) as u16;
         st.cp = (rng.next_u64() % max_c_gen.max(1)) as u16;
         st.condition = all_conds[(rng.next_u64() as usize) % all_conds.len()];
-        st.sturdy_streak = (rng.next_u64() % 20) as u8;
         st.buffs.inner_quiet = (rng.next_u64() % 11) as u8;
         st.buffs.muscle_memory = if st.step <= 6 {
             (rng.next_u64() % 7) as u8
@@ -3088,15 +3076,12 @@ fn features_v1_optimized_encode_matches_scalar_reference_over_1024_diverse_state
         );
 
         // Group 6 exact transition table reference
-        let mut next_buf = [(CraftCondition::Normal, 0.0f32); 10];
-        let next_len = spec
-            .conditions
-            .write_next_distribution_with_streak_and_miracle(
-                st.condition,
-                st.sturdy_streak,
-                view.material_miracle_left > 0,
-                &mut next_buf,
-            );
+        let mut next_buf = [(CraftCondition::Normal, 0.0f32); 11];
+        let next_len = spec.conditions.write_next_distribution_with_miracle(
+            st.condition,
+            view.material_miracle_left > 0,
+            &mut next_buf,
+        );
         let mut ref_next = [0.0f32; 10];
         let mut sum_next = 0.0f32;
         for &(c, pr) in &next_buf[..next_len] {
@@ -3126,12 +3111,10 @@ fn features_v1_optimized_encode_matches_scalar_reference_over_1024_diverse_state
         );
         check_dim(
             95,
-            if view.material_miracle_left > 0 {
-                0.0
+            if view.material_miracle_left == 0 && st.condition == CraftCondition::Robust {
+                1.0
             } else {
-                spec.conditions
-                    .robust_belief_given_streak(st.condition, st.sturdy_streak)
-                    .clamp(0.0, 1.0)
+                0.0
             },
         );
 
@@ -3209,4 +3192,50 @@ fn features_v1_optimized_encode_matches_scalar_reference_over_1024_diverse_state
         max_err < 1e-6,
         "max_err across {total_states} states = {max_err:.3e}"
     );
+}
+
+#[test]
+fn features_v1_11state_robust_abi1_compatibility() {
+    let profile = CrafterProfile::default();
+    let spec = damaged_waterway_component_preset(&profile);
+    let ctx = StaticFeatureContextV1::from_spec(&spec, 0.5, false);
+
+    // Group 7 stationary marginal folds pi(Sturdy) + pi(Robust) into f[85]
+    let p_s = spec.conditions.prob_of(CraftCondition::Sturdy);
+    let p_r = spec.conditions.prob_of(CraftCondition::Robust);
+    assert!((p_s - 0.1074).abs() < 1e-3);
+    assert!((p_r - 0.0924).abs() < 1e-3);
+    let expected_stat_slot5 = (p_s + 2.0 * p_r) / (1.0 + p_r);
+    assert!((ctx.root_template()[85] - expected_stat_slot5).abs() < 1e-5);
+
+    // Robust (non-miracle): Group 5 f[65]=1.0, Group 6 f[75]=1.0 (100% next Sturdy), Group 8 f[95]=1.0
+    let mut st_rob = ExpertState::initial(&spec);
+    st_rob.step = 5;
+    st_rob.condition = CraftCondition::Robust;
+    let f_rob = ctx.encode(CraftStateExtView::from_state_and_spec(&st_rob, &spec));
+    assert_eq!(f_rob[65], 1.0);
+    assert_eq!(f_rob[75], 1.0);
+    for k in 0..10 {
+        if k != 5 {
+            assert_eq!(f_rob[60 + k], 0.0);
+            assert_eq!(f_rob[70 + k], 0.0);
+        }
+    }
+    assert_eq!(f_rob[95], 1.0);
+
+    // Sturdy (non-miracle): Group 5 f[65]=1.0, Group 6 f[75]=p_S+p_R (fresh dist), Group 8 f[95]=0.0
+    let mut st_sty = st_rob;
+    st_sty.condition = CraftCondition::Sturdy;
+    let f_sty = ctx.encode(CraftStateExtView::from_state_and_spec(&st_sty, &spec));
+    assert_eq!(f_sty[65], 1.0);
+    assert!((f_sty[75] - (p_s + p_r)).abs() < 1e-5);
+    assert_eq!(f_sty[95], 0.0);
+
+    // Robust under MaterialMiracle: Group 6 = miracle dist, Group 8 f[95]=0.0
+    let mut st_mm = st_rob;
+    st_mm.material_miracle_left = 30;
+    let f_mm = ctx.encode(CraftStateExtView::from_state_and_spec(&st_mm, &spec));
+    assert_eq!(f_mm[65], 1.0);
+    assert!((f_mm[75] - 0.20).abs() < 1e-5);
+    assert_eq!(f_mm[95], 0.0);
 }

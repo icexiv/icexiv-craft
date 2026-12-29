@@ -7,8 +7,9 @@ use vision::{
     BuffSlotLayout, CharacterStatsReader, ConditionTextHint, CraftingBuffKind, DigitReadMode,
     ExpBarReader, ParameterWidgetRois, SynthesisBuffReader, SynthesisFrameReader,
     SynthesisWindowRois, ValuePair, WindowCalibration, analyze_condition_text,
-    analyze_condition_text_without_templates, classify_condition_joint, classify_condition_orb,
-    fuse_condition_signals, read_exp_text_row, read_fraction, read_uint,
+    analyze_condition_text_without_templates, classify_condition_joint,
+    classify_condition_joint_with_flag, classify_condition_orb, fuse_condition_signals,
+    observable_condition_mask, parse_condition_text, read_exp_text_row, read_fraction, read_uint,
     verify_condition_with_text,
 };
 
@@ -504,6 +505,14 @@ fn joint_classifier_disambiguates_overlapping_hues_by_char_count_and_templates()
             core: [137, 255, 255],
             fg: Rgba([223, 155, 4, 255]),
         },
+        // 强韧实机共享天蓝/青蓝球，靠中文模板 ZNCC 精准区分结实 vs 强韧
+        JointCase {
+            label: "强韧",
+            expected: CraftCondition::Robust,
+            outer: [50, 156, 209],
+            core: [137, 255, 255],
+            fg: Rgba([223, 155, 4, 255]),
+        },
         // 通常 vs 高品质 vs 最高品质 vs 低品质
         JointCase {
             label: "通常",
@@ -609,6 +618,79 @@ fn joint_classifier_disambiguates_overlapping_hues_by_char_count_and_templates()
         let joint = classify_condition_joint(&rainbow, Some(&exc_txt), None);
         assert_eq!(joint.condition, CraftCondition::Excellent);
         assert_eq!(joint.text.as_ref().unwrap().estimated_char_count, 4);
+    }
+}
+
+#[test]
+fn robust_vs_sturdy_classification_and_conditions_flag_masking() {
+    assert_eq!(vision::ALL_CONDITIONS.len(), 11);
+    assert_eq!(parse_condition_text("强韧"), Some(CraftCondition::Robust));
+    assert_eq!(parse_condition_text("robust"), Some(CraftCondition::Robust));
+    assert_eq!(parse_condition_text("Robust"), Some(CraftCondition::Robust));
+    assert_eq!(parse_condition_text("结实"), Some(CraftCondition::Sturdy));
+
+    // Verify observable_condition_mask rules:
+    // 1) Flags 1363 & 1491 have bit 10 (Robust) WITHOUT bit 5 (Sturdy) -> Sturdy MUST STILL be allowed!
+    for flag in [1363u16, 1491u16] {
+        let mask = observable_condition_mask(Some(flag));
+        assert!(mask[10], "flag {flag} must allow Robust");
+        assert!(
+            mask[5],
+            "flag {flag} has bit 10 Robust so Sturdy (next turn) must also be observable"
+        );
+        assert!(!mask[9], "flag {flag} must exclude GoodOmen");
+        assert!(!mask[2], "flag {flag} must exclude Excellent");
+    }
+    // 2) Flag 1523 (Waterway) allows Robust & Sturdy, excludes GoodOmen / Excellent / Poor
+    let mask_1523 = observable_condition_mask(Some(1523));
+    assert!(mask_1523[5] && mask_1523[10]);
+    assert!(!mask_1523[9] && !mask_1523[2] && !mask_1523[3]);
+    // 3) Flag 499 (Sturdy without Robust) allows Sturdy, excludes Robust
+    let mask_499 = observable_condition_mask(Some(499));
+    assert!(mask_499[5] && !mask_499[10]);
+    // 4) Standard flag 15 allows only Normal/Good/Excellent/Poor
+    let mask_15 = observable_condition_mask(Some(15));
+    assert!(mask_15[0] && mask_15[1] && mask_15[2] && mask_15[3]);
+    assert!(!mask_15[5] && !mask_15[9] && !mask_15[10]);
+
+    // Same sky-blue orb (H≈207°), separated strictly by glowing gold Chinese text ZNCC
+    let sky_blue_orb = make_synthetic_orb([50, 156, 209], [160, 245, 255], 24);
+    if let (Some(raw_robust), Some(raw_sturdy)) = (
+        render_cjk_condition_text("强韧", 20.0, Rgba([223, 155, 4, 255])),
+        render_cjk_condition_text("结实", 20.0, Rgba([223, 155, 4, 255])),
+    ) {
+        let glow_robust = add_outer_glow(&raw_robust, [205, 145, 32], 0.65);
+        let glow_sturdy = add_outer_glow(&raw_sturdy, [205, 145, 32], 0.65);
+
+        let r_unmasked = classify_condition_joint(&sky_blue_orb, Some(&glow_robust), None);
+        let s_unmasked = classify_condition_joint(&sky_blue_orb, Some(&glow_sturdy), None);
+        assert_eq!(r_unmasked.condition, CraftCondition::Robust);
+        assert_eq!(s_unmasked.condition, CraftCondition::Sturdy);
+
+        // Under flag=1491 (bit 10 without bit 5): BOTH Robust and Sturdy must classify accurately
+        let r_1491 =
+            classify_condition_joint_with_flag(&sky_blue_orb, Some(&glow_robust), None, Some(1491));
+        let s_1491 =
+            classify_condition_joint_with_flag(&sky_blue_orb, Some(&glow_sturdy), None, Some(1491));
+        assert_eq!(r_1491.condition, CraftCondition::Robust);
+        assert_eq!(s_1491.condition, CraftCondition::Sturdy);
+
+        // Under flag=499 (no Robust bit 10): Robust candidate is masked out -> falls back to Sturdy
+        let r_499 =
+            classify_condition_joint_with_flag(&sky_blue_orb, Some(&glow_robust), None, Some(499));
+        assert_eq!(r_499.condition, CraftCondition::Sturdy);
+    }
+
+    // Under flag=1523 (no GoodOmen): GoodOmen cannot be emitted even with orange orb + 好兆头 text
+    if let Some(go_txt) = render_cjk_condition_text("好兆头", 20.0, Rgba([245, 165, 60, 255])) {
+        let orange_orb = make_synthetic_orb([245, 150, 38], [255, 225, 160], 24);
+        let masked =
+            classify_condition_joint_with_flag(&orange_orb, Some(&go_txt), None, Some(1523));
+        assert_ne!(
+            masked.condition,
+            CraftCondition::GoodOmen,
+            "flag=1523 must mask out GoodOmen"
+        );
     }
 }
 

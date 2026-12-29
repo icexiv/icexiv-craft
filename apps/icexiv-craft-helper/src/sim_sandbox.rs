@@ -87,12 +87,13 @@ pub enum SimRecipeKind {
     Normal750,
 }
 
-/// All 9 interactive orb conditions exposed in the sandbox dropdown.
-pub const SIM_CONDITIONS: [CraftCondition; 9] = [
+/// All 10 interactive orb conditions exposed in the sandbox dropdown (including observable `Robust` / 强韧).
+pub const SIM_CONDITIONS: [CraftCondition; 10] = [
     CraftCondition::Normal,
     CraftCondition::Good,
     CraftCondition::Excellent,
     CraftCondition::Sturdy,
+    CraftCondition::Robust,
     CraftCondition::Pliant,
     CraftCondition::Primed,
     CraftCondition::Centered,
@@ -100,20 +101,9 @@ pub const SIM_CONDITIONS: [CraftCondition; 9] = [
     CraftCondition::GoodOmen,
 ];
 
-/// Compact condition label used in the sandbox condition dropdown.
+/// Compact condition label used in the sandbox condition dropdown (verbatim CN 7.55 EXD text).
 pub const fn sim_condition_label_cn(cond: CraftCondition) -> &'static str {
-    match cond {
-        CraftCondition::Normal => "普通",
-        CraftCondition::Good => "高品质",
-        CraftCondition::Excellent => "最高品质",
-        CraftCondition::Poor => "低品质",
-        CraftCondition::Sturdy => "结实",
-        CraftCondition::Pliant => "高效",
-        CraftCondition::Primed => "长持续",
-        CraftCondition::Centered => "安定",
-        CraftCondition::Malleable => "大进展",
-        CraftCondition::GoodOmen => "良兆",
-    }
+    cond.name_cn()
 }
 
 /// Result produced whenever the sandbox advances or updates, ready to project onto `AppState`.
@@ -478,12 +468,6 @@ impl SimSandbox {
             return self.build_frame_output(profile, false);
         };
         state.condition = cond;
-        state.sturdy_streak =
-            if spec.conditions.tracks_sturdy_streak() && cond == CraftCondition::Sturdy {
-                1
-            } else {
-                0
-            };
         self.state = Some(state);
 
         if state.is_terminal(&spec) {
@@ -1101,7 +1085,6 @@ fn build_history_step(
         durability: st.durability,
         cp: st.cp,
         buffs_mask: encode_state_buffs_mask(st),
-        sturdy_streak: st.sturdy_streak,
         physics_residual_ok: true,
         inferred_action: act,
         inferred_action_confidence: act.map(|_| telemetry::ActionConfidence::Exact),
@@ -1439,7 +1422,6 @@ pub fn populate_sim_history_db(db: &HistoryDb) {
                 durability: d,
                 cp,
                 buffs_mask: 0,
-                sturdy_streak: u8::from(cond == CraftCondition::Sturdy),
                 physics_residual_ok: true,
                 inferred_action: Some(act),
                 inferred_action_confidence: Some(telemetry::ActionConfidence::Exact),

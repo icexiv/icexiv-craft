@@ -627,9 +627,20 @@ pub fn run_render_audit(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     winfix2_settings.dat_status_summary =
         "已加载 角色 1 (…00001) · 裁衣匠 已映射 31 技能 · 1626×828".to_string();
 
+    let mut live_robust = AppState::audit_live_state(false, false);
+    live_robust.overlay_enabled = true;
+    live_robust.live.condition = craft_sim::CraftCondition::Robust;
+    if let Some(first_rec) = live_robust.live.recommendations.first_mut() {
+        first_rec.reason_tag = "强韧省耐 · 下工次必结实".to_string();
+    }
+    if let Some(last_pt) = live_robust.live_points.last_mut() {
+        last_pt.condition = craft_sim::CraftCondition::Robust;
+    }
+
     let mut ui_cases: Vec<(&str, AppState, u32, u32)> = vec![
         ("ui-verify-live-light.png", live_light, 1180, 820),
         ("ui-verify-live-dark.png", live_dark, 1180, 820),
+        ("ui-verify-robust-light.png", live_robust, 1180, 820),
         ("ui-verify-idle-light.png", idle_light, 1180, 820),
         ("ui-verify-override-light.png", override_light, 1180, 820),
         ("ui-verify-history-light.png", history_light, 1180, 820),
@@ -1278,7 +1289,6 @@ pub fn render_refactor_suspended_ui_png(out_path: &Path) -> Result<(), String> {
         durability: 30,
         cp: 240,
         buffs_mask: 0,
-        sturdy_streak: 0,
         physics_residual_ok: true,
         inferred_action: None,
         inferred_action_confidence: None,

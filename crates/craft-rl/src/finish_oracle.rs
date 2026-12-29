@@ -489,7 +489,6 @@ impl ProgressFinishOracle {
             },
             steady_hand_left: state.steady_hand_left,
             steady_hand_charges: state.steady_hand_charges,
-            sturdy_streak: 0,
             material_miracle_left: 0,
             material_miracle_charges: 0,
         }
@@ -520,7 +519,6 @@ impl ProgressFinishOracle {
         let cond = state.condition;
         let step0_malleable = cond == CraftCondition::Malleable;
         let step0_pliant = cond == CraftCondition::Pliant;
-        let step0_sturdy = cond == CraftCondition::Sturdy;
         let step0_primed = cond == CraftCondition::Primed;
         let ven_mult = if p.job_level >= 15 { 1.5f32 } else { 1.0f32 };
 
@@ -639,7 +637,11 @@ impl ProgressFinishOracle {
         } else {
             0.0
         };
-        let sturdy_dur_bonus = if step0_sturdy { 10.0 } else { 0.0 };
+        let sturdy_dur_bonus = match cond {
+            CraftCondition::Sturdy => 10.0,
+            CraftCondition::Robust => 20.0,
+            _ => 0.0,
+        };
         let base_eff_dur = f32::from(state.durability)
             + manip_dur
             + wn_dur
@@ -770,10 +772,10 @@ impl ProgressFinishOracle {
                 }
             }
 
-            let next_cond = if cur.condition == CraftCondition::GoodOmen {
-                CraftCondition::Good
-            } else {
-                CraftCondition::Normal
+            let next_cond = match cur.condition {
+                CraftCondition::GoodOmen => CraftCondition::Good,
+                CraftCondition::Robust => CraftCondition::Sturdy,
+                _ => CraftCondition::Normal,
             };
 
             let chosen = Self::pick_greedy_progress_action(&cur, spec, params, prog_rem)?;
@@ -940,10 +942,10 @@ impl ProgressFinishOracle {
                 }
             }
 
-            let next_cond = if cur.condition == CraftCondition::GoodOmen {
-                CraftCondition::Good
-            } else {
-                CraftCondition::Normal
+            let next_cond = match cur.condition {
+                CraftCondition::GoodOmen => CraftCondition::Good,
+                CraftCondition::Robust => CraftCondition::Sturdy,
+                _ => CraftCondition::Normal,
             };
             let chosen = Self::pick_smart_greedy_progress_action(&cur, spec, params, prog_rem)?;
             let step_next_cond = if chosen.advances_step() {
@@ -1206,10 +1208,10 @@ impl ProgressFinishOracle {
         }
         *node_budget -= 1;
 
-        let next_cond = if state.condition == CraftCondition::GoodOmen {
-            CraftCondition::Good
-        } else {
-            CraftCondition::Normal
+        let next_cond = match state.condition {
+            CraftCondition::GoodOmen => CraftCondition::Good,
+            CraftCondition::Robust => CraftCondition::Sturdy,
+            _ => CraftCondition::Normal,
         };
 
         let hint_act = if cacheable {
@@ -1472,10 +1474,10 @@ impl ProgressFinishOracle {
                     }
                 }
             }
-            let next_cond = if cur.condition == CraftCondition::GoodOmen {
-                CraftCondition::Good
-            } else {
-                CraftCondition::Normal
+            let next_cond = match cur.condition {
+                CraftCondition::GoodOmen => CraftCondition::Good,
+                CraftCondition::Robust => CraftCondition::Sturdy,
+                _ => CraftCondition::Normal,
             };
             let chosen = if use_smart {
                 Self::pick_smart_greedy_progress_action(&cur, spec, params, prog_rem)?
@@ -1602,10 +1604,10 @@ impl ProgressFinishOracle {
         }; 20];
         let mut pure_len = 0usize;
 
-        let worst_next_cond = if state.condition == CraftCondition::GoodOmen {
-            CraftCondition::Good
-        } else {
-            CraftCondition::Normal
+        let worst_next_cond = match state.condition {
+            CraftCondition::GoodOmen => CraftCondition::Good,
+            CraftCondition::Robust => CraftCondition::Sturdy,
+            _ => CraftCondition::Normal,
         };
         let steps_after_adv = if horizon >= UNLIMITED_FINISH_HORIZON {
             horizon
@@ -2224,6 +2226,7 @@ mod tests {
             CraftCondition::Sturdy,
             CraftCondition::Primed,
             CraftCondition::GoodOmen,
+            CraftCondition::Robust,
         ];
         let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
         let mut next_u64 = || {
@@ -2285,10 +2288,10 @@ mod tests {
                     }
                     let act = legal[(next_u64() as usize) % legal.len()];
                     let nc = if act.advances_step() {
-                        if cur.condition == CraftCondition::GoodOmen {
-                            CraftCondition::Good
-                        } else {
-                            CraftCondition::Normal
+                        match cur.condition {
+                            CraftCondition::GoodOmen => CraftCondition::Good,
+                            CraftCondition::Robust => CraftCondition::Sturdy,
+                            _ => CraftCondition::Normal,
                         }
                     } else {
                         cur.condition

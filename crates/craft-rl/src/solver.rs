@@ -4024,7 +4024,7 @@ struct RlTtEntry {
 }
 
 /// 显式机会节点转移边（16 字节，4 条/缓存行，0 跨行）：
-/// 编码「成功/失败 × 下一球色（含 RobustHmm b(k) 转移概率）+ 并发虚拟损失计数」
+/// 编码「成功/失败 × 下一球色（含 11 态可见 `Robust -> Sturdy` 转移概率）+ 并发虚拟损失计数」
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct RlChanceBranch {
@@ -4204,8 +4204,7 @@ fn hash_expert_state(s: &ExpertState) -> u64 {
     let w0 = u64::from(s.step)
         | (u64::from(s.durability) << 16)
         | (u64::from(s.cp) << 32)
-        | (u64::from(s.condition as u8) << 48)
-        | (u64::from(s.sturdy_streak) << 56);
+        | (u64::from(s.condition as u8) << 48);
     let w1 = u64::from(s.progress) | (u64::from(s.quality) << 32);
     let b = &s.buffs;
     let flags: u8 = u8::from(b.expedience)
@@ -4272,19 +4271,9 @@ fn compute_spec_search_fingerprint(
         mix(&mut h, u64::from(cond as u8));
         mix(&mut h, u64::from(prob.to_bits()));
     }
-    // 区分 RobustHmm vs 标准条件模型（按 streak=1/2 转移分布指纹）
-    for &(cond, prob) in &spec
-        .conditions
-        .next_distribution_with_streak(CraftCondition::Sturdy, 1)
-    {
+    // 区分 StandardMarkov vs LegacyIid（按 Good 下一球转移分布指纹）
+    for &(cond, prob) in &spec.conditions.next_distribution(CraftCondition::Good) {
         mix(&mut h, u64::from(cond as u8) ^ 0xA5);
-        mix(&mut h, u64::from(prob.to_bits()));
-    }
-    for &(cond, prob) in &spec
-        .conditions
-        .next_distribution_with_streak(CraftCondition::Sturdy, 2)
-    {
-        mix(&mut h, u64::from(cond as u8) ^ 0x5A);
         mix(&mut h, u64::from(prob.to_bits()));
     }
     h
@@ -4943,8 +4932,8 @@ fn expand_rl_node(
     (idx, eval)
 }
 
-/// 零堆分配懒展开动作边对应的全部显式机会节点分支（成功率 × 下一球色条件转移，完整支持 RobustHmm b(k)）。
-/// 直接在栈上生成条件分布，仅对成功/失败各做 1 次终局试探，避免展开阶段重复执行 8~14 次完整 `apply_step` 与堆分配。
+/// 零堆分配懒展开动作边对应的全部显式机会节点分支（成功率 × 下一球色条件转移，支持 11 态可见 `Robust -> Sturdy` 确定性单分支展开）。
+/// 直接在栈上生成条件分布，仅对成功/失败各做 1 次终局试探，避免展开阶段重复执行多次完整 `apply_step` 与堆分配。
 fn ensure_chance_branches_expanded(
     arena: &mut RlPuctArena,
     cur_state: &ExpertState,
@@ -4964,7 +4953,7 @@ fn ensure_chance_branches_expanded(
     }
 
     let succ_rate = f32::from(ExpertSim::success_rate(cur_state, action)) / 100.0;
-    let mut cond_buf = [(CraftCondition::Normal, 0.0f32); 10];
+    let mut cond_buf = [(CraftCondition::Normal, 0.0f32); 11];
     let cond_len =
         spec.conditions
             .write_action_condition_distribution(cur_state, action, &mut cond_buf);
@@ -9537,7 +9526,7 @@ fn compute_action_priors(
                 }
                 _ => {}
             },
-            CraftCondition::Sturdy => match act {
+            CraftCondition::Sturdy | CraftCondition::Robust => match act {
                 ExpertAction::DaringTouch
                     if state.durability > d_cost.saturating_add(5) && !in_byregot_window =>
                 {
@@ -10110,7 +10099,7 @@ fn pick_expert_rollout_action(
                 return Some(ExpertAction::HastyTouch);
             }
         }
-        CraftCondition::Sturdy => {
+        CraftCondition::Sturdy | CraftCondition::Robust => {
             if state.buffs.expedience
                 && state.durability
                     > ExpertSim::durability_cost(state, ExpertAction::DaringTouch) + 5
@@ -10337,7 +10326,7 @@ fn classify_strategy_tag_with_ctx(
     match state.condition {
         CraftCondition::Pliant => "高效省蓝",
         CraftCondition::Primed => "长持续续Buff",
-        CraftCondition::GoodOmen => "良兆预铺",
+        CraftCondition::GoodOmen => "好兆头预铺",
         CraftCondition::Centered if action == ExpertAction::RapidSynthesis => "安定赌高速",
         CraftCondition::Centered
             if matches!(action, ExpertAction::HastyTouch | ExpertAction::DaringTouch) =>
@@ -10346,6 +10335,8 @@ fn classify_strategy_tag_with_ctx(
         }
         CraftCondition::Malleable if action.is_progress_action() => "大进展推进",
         CraftCondition::Sturdy if ExpertSim::base_durability_cost(action) >= 10 => "结实省耐",
+        CraftCondition::Robust if ExpertSim::base_durability_cost(action) >= 10 => "强韧省耐",
+        CraftCondition::Robust => "强韧连结实",
         CraftCondition::Good | CraftCondition::Excellent => match action {
             ExpertAction::TricksOfTheTrade => "秘诀回蓝",
             ExpertAction::PreciseTouch => "红球集中提品",

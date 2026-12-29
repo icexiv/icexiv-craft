@@ -529,55 +529,39 @@ impl ExpertBuffs {
 /// 实机校准状态球转移动力学模型（可开关，默认 `LegacyIid` 兼容历史序列化）
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub enum OrbTransitionModel {
-    /// 原版静态独立同分布球表（仅保留 `Excellent -> Poor` 与 `GoodOmen -> Good` 确定性规则）
+    /// 静态独立同分布新鲜抽样球表（保留确定性后继规则：`Excellent -> Poor`、`GoodOmen -> Good`、`Robust -> Sturdy`）
     #[default]
     LegacyIid,
     /// 实机校准的常规 4 球 FF14 马尔可夫动力学：
     /// - `Normal` 下按 `from_normal` 抽样 `{Normal, Good, Excellent}`
     /// - `Good -> Normal` (100%)、`Excellent -> Poor` (100%)、`Poor -> Normal` (100%)
     ///
-    /// 注：`ConditionWeights::entries` 始终保存对应精确平稳非黑球边际分布（用于神经网络 64 维特征 `p_cond`）。
+    /// 注：`ConditionWeights::entries` 始终保存对应精确平稳非黑球边际分布。
     StandardMarkov {
         from_normal: Vec<(CraftCondition, f32)>,
-    },
-    /// 精确 FF14 两回合 `Robust`（强结实 `bit 10`）隐状态马尔可夫模型（2-Turn Robust HMM）：
-    /// - 隐状态 `h = 0`（常规重随）以 `p_sturdy_fresh` 抽普通单回合结实（`h' = 0`），
-    ///   以 `p_robust_fresh` 抽强结实首回合（显示为 `Sturdy`，`h' = 1`），
-    ///   其余非结实球色按 `fresh_non_sturdy` 抽样（`h' = 0`），总和严格归一化为 `1.0`。
-    /// - 隐状态 `h = 1`（强结实第二回合）以 `1.0` 概率强制出 `Sturdy` 并重置 `h' = 0`。
-    /// - 对外部仅观测 `sturdy_streak = k`（连续结实次数，零作弊、不窥探服务端隐状态）的求解器与模拟器，
-    ///   精确贝叶斯滤波后验 `b(k) = P(h_t = 1 | y_{1:t})` 给出与服务端隐状态过程严格同分布的前向转移律：
-    ///   `P(Sturdy | k) = b(k) + (1 - b(k)) * (p_S + p_R)`，`P(c | k) = (1 - b(k)) * fresh[c]`。
-    ///
-    /// 注：`ConditionWeights::entries` 始终保存对应精确平稳边际分布：
-    /// `pi(Sturdy) = (p_S + 2 * p_R) / (1 + p_R)`，`pi(c) = fresh[c] / (1 + p_R)`。
-    RobustHmm {
-        p_sturdy_fresh: f32,
-        p_robust_fresh: f32,
-        fresh_non_sturdy: Vec<(CraftCondition, f32)>,
     },
 }
 
 /// 出球模型经验校准参数配置（Bayesian Dirichlet 收缩拟合）。
 ///
 /// 溯源与适用说明：
-/// - 默认参数由作者私有国服 7.55 制作日志（49 份 JSONL、1,140 条有效转移）做 Dirichlet 收缩拟合得到；
-///   原始日志未随公开仓库分发，其中 `Flag=1523` 的两回合 `Robust` HMM 属于经验建模假设而非服务端公开公式。
-/// - 在独立 56 题 250 步基准及 7.55 水道 200 局「社区无 HMM / 静态球表」敏感性对照中，
-///   `RL-PUCT 20ms` 达标率（dataset HMM 97.5% vs community 无 HMM 98.0%）与求解器排序均不依赖该假设。
-/// - 任何社区导出的去隐私 JSONL 日志均可通过仓库内 `scripts/verify_orb_calibration.py` 独立复核或重新拟合。
+/// - 默认参数由国服 7.55 制作日志做 Bayesian Dirichlet 收缩拟合得到；
+/// - 对 `Flag=1523` 保留校准的独立新鲜抽样权重 `Sturdy (p_S ≈ 0.1074)` 与 `Robust (p_R ≈ 0.0924)`，
+///   其中可见 `Robust`（强韧）严格遵循游戏内确定性转移 `Robust -> Sturdy (100%)`，
+///   普通 `Sturdy`（结实）严格遵循正常新鲜抽样分布。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CalibratedOrbModel {
     /// 是否启用经验校准（`false` 时完全回退为静态 EXD 表）
     pub enabled: bool,
-    /// Lv90-100 常规 4 球 `Normal -> (Normal, Good, Excellent)` 收缩后验（社区 86/12/2% M=100 先验 + 私有采样 N=307）
+    /// Lv90-100 常规 4 球 `Normal -> (Normal, Good, Excellent)` 收缩后验（社区 86/12/2% M=100 先验 + 实机采样 N=307）
     pub std_endgame_from_normal: [f32; 3],
     /// Lv63-89 常规 4 球 `Normal -> (Normal, Good, Excellent)`（保留品质保证特性 + 精确 Good/Poor->Normal）
     pub std_mid_from_normal: [f32; 3],
     /// Lv1-62 常规 4 球 `Normal -> (Normal, Good, Excellent)`
     pub std_low_from_normal: [f32; 3],
-    /// `Flag=1523` 水道高难 `Robust` 2-turn HMM 新鲜抽样经验权重（EXD 先验 M=150 + 私有采样 N_fresh≈721 收缩）
+    /// `Flag=1523` 水道高难 `Sturdy`（结实）新鲜抽样经验权重
     pub flag1523_p_sturdy_fresh: f32,
+    /// `Flag=1523` 水道高难 `Robust`（强韧）新鲜抽样经验权重
     pub flag1523_p_robust_fresh: f32,
     /// `[Normal, Good, Centered, Pliant, Malleable, Primed]` 新鲜抽样权重（与 p_S + p_R 总和为 1.0）
     pub flag1523_fresh_non_sturdy: [f32; 6],
@@ -719,65 +703,9 @@ impl ConditionWeights {
         }
     }
 
-    /// 由新鲜抽样参数构造精确 `RobustHmm` 表，并自动填充精确平稳边际权重 `entries`
-    pub fn from_robust_hmm(
-        p_sturdy_fresh: f32,
-        p_robust_fresh: f32,
-        fresh_non_sturdy: Vec<(CraftCondition, f32)>,
-        source_flag: Option<u16>,
-    ) -> Self {
-        let ps = p_sturdy_fresh.max(0.0);
-        let pr = p_robust_fresh.max(0.0);
-        let ns_sum: f32 = fresh_non_sturdy
-            .iter()
-            .filter(|(c, _)| *c != CraftCondition::Sturdy)
-            .map(|(_, w)| w.max(0.0))
-            .sum();
-        let total = (ps + pr + ns_sum).max(1e-6);
-        let ps_n = ps / total;
-        let pr_n = pr / total;
-        let norm_ns: Vec<(CraftCondition, f32)> = fresh_non_sturdy
-            .into_iter()
-            .filter(|(c, w)| *c != CraftCondition::Sturdy && *w > 0.0)
-            .map(|(c, w)| (c, w.max(0.0) / total))
-            .collect();
-
-        let denom = 1.0 + pr_n;
-        let mut entries = Vec::with_capacity(norm_ns.len() + 1);
-        for &(c, w) in &norm_ns {
-            entries.push((c, w / denom));
-        }
-        let marg_sturdy = (ps_n + 2.0 * pr_n) / denom;
-        if marg_sturdy > 1e-6 {
-            let pos = entries
-                .iter()
-                .position(|(c, _)| {
-                    matches!(
-                        c,
-                        CraftCondition::Pliant
-                            | CraftCondition::Malleable
-                            | CraftCondition::Primed
-                            | CraftCondition::GoodOmen
-                    )
-                })
-                .unwrap_or(entries.len());
-            entries.insert(pos, (CraftCondition::Sturdy, marg_sturdy));
-        }
-        let mut table = Self {
-            entries,
-            transition_model: OrbTransitionModel::RobustHmm {
-                p_sturdy_fresh: ps_n,
-                p_robust_fresh: pr_n,
-                fresh_non_sturdy: norm_ns,
-            },
-            source_flag,
-        };
-        table.normalize();
-        table
-    }
-
-    /// 构造实机校准的 `ConditionsFlag` 概率表（防过拟合原则：仅校准有实机显著证据的 `Flag=1523` 与 Lv90-100 常规 4 球，
-    /// 对其余含 `bit 10 Robust` 的高难表仅施加结构性 2-turn HMM 物理，对其余无样本表保持原 EXD 表）
+    /// 构造实机校准的 `ConditionsFlag` 概率表（显式 11 态新鲜抽样权重：
+    /// `Flag=1523` 使用校准 `Sturdy (p_S ≈ 0.1074)` + `Robust (p_R ≈ 0.0924)`，
+    /// 常规 4 球使用 `StandardMarkov`，其余含 `bit 10 Robust` 配方按 EXD 显式生成 `Robust` 权重）
     pub fn calibrated_from_conditions_flag(
         flag: u16,
         job_level: u8,
@@ -792,65 +720,42 @@ impl ConditionWeights {
         }
         if flag == crate::presets::WATERWAY_CONDITIONS_FLAG {
             let ns = &cal.flag1523_fresh_non_sturdy;
-            return Self::from_robust_hmm(
-                cal.flag1523_p_sturdy_fresh,
-                cal.flag1523_p_robust_fresh,
-                vec![
-                    (CraftCondition::Normal, ns[0]),
-                    (CraftCondition::Good, ns[1]),
-                    (CraftCondition::Centered, ns[2]),
-                    (CraftCondition::Pliant, ns[3]),
-                    (CraftCondition::Malleable, ns[4]),
-                    (CraftCondition::Primed, ns[5]),
-                ],
-                Some(flag),
-            );
+            let mut entries = vec![
+                (CraftCondition::Normal, ns[0]),
+                (CraftCondition::Good, ns[1]),
+                (CraftCondition::Centered, ns[2]),
+                (CraftCondition::Sturdy, cal.flag1523_p_sturdy_fresh),
+                (CraftCondition::Pliant, ns[3]),
+                (CraftCondition::Malleable, ns[4]),
+                (CraftCondition::Primed, ns[5]),
+                (CraftCondition::Robust, cal.flag1523_p_robust_fresh),
+            ];
+            entries.retain(|(_, w)| *w > 1e-7);
+            let mut table = Self {
+                entries,
+                transition_model: OrbTransitionModel::LegacyIid,
+                source_flag: Some(flag),
+            };
+            table.normalize();
+            return table;
         }
-
-        let has_robust = (flag & (1 << 10)) != 0;
-        if !has_robust {
-            return Self::from_conditions_flag(flag);
-        }
-
-        let has_sturdy = (flag & (1 << 5)) != 0;
-        let p_s_raw = if has_sturdy { 0.11f32 } else { 0.0f32 };
-        let p_r_raw = if has_sturdy { 0.10f32 } else { 0.12f32 };
-        let mut non_sturdy: Vec<(CraftCondition, f32)> = Vec::new();
-        let mut special_sum = p_s_raw + p_r_raw;
-        let specials: &[(u16, CraftCondition, f32)] = &[
-            (1 << 1, CraftCondition::Good, 0.12),
-            (1 << 2, CraftCondition::Excellent, 0.04),
-            (1 << 4, CraftCondition::Centered, 0.14),
-            (1 << 6, CraftCondition::Pliant, 0.12),
-            (1 << 7, CraftCondition::Malleable, 0.11),
-            (1 << 8, CraftCondition::Primed, 0.13),
-            (1 << 9, CraftCondition::GoodOmen, 0.10),
-        ];
-        for &(bit, cond, w) in specials {
-            if flag & bit != 0 {
-                non_sturdy.push((cond, w));
-                special_sum += w;
-            }
-        }
-        let normal_w = (1.0 - special_sum).max(0.18);
-        non_sturdy.insert(0, (CraftCondition::Normal, normal_w));
-        Self::from_robust_hmm(p_s_raw, p_r_raw, non_sturdy, Some(flag))
+        Self::from_conditions_flag(flag)
     }
 
-    /// 按 FF14 `RecipeLevelTable.ConditionsFlag` 位掩码构造归一化状态球概率表（原版静态 i.i.d.）
+    /// 按 FF14 `RecipeLevelTable.ConditionsFlag` 位掩码构造归一化 11 态新鲜抽样概率表
     ///
     /// 位定义（与 FF14 `RecipeLevelTable.ConditionsFlag` 严格一致）：
     /// - bit 0 (1): Normal（通常）
     /// - bit 1 (2): Good（高品质）
-    /// - bit 2 (4): Excellent（最高品质）
+    /// - bit 2 (4): Excellent（最高品质，下步必出低品质）
     /// - bit 3 (8): Poor（低品质，仅在 Excellent 后触发，不直接随机抽样）
     /// - bit 4 (16): Centered（安定）
     /// - bit 5 (32): Sturdy（结实）
     /// - bit 6 (64): Pliant（高效）
     /// - bit 7 (128): Malleable（大进展）
     /// - bit 8 (256): Primed（长持续）
-    /// - bit 9 (512): GoodOmen（良兆/好兆头）
-    /// - bit 10 (1024): Robust（强结实：触发后本步与下一步均为结实，反映为更高的结实静态占比）
+    /// - bit 9 (512): GoodOmen（好兆头，下步必出高品质）
+    /// - bit 10 (1024): Robust（强韧，耐久消耗减半且下步必出结实）
     pub fn from_conditions_flag(flag: u16) -> Self {
         if flag == 0b0000_0000_1111 {
             return Self::standard_recipe();
@@ -860,33 +765,24 @@ impl ConditionWeights {
         let mut special_sum = 0.0f32;
         let has_sturdy = (flag & (1 << 5)) != 0;
         let has_robust = (flag & (1 << 10)) != 0;
+        let sturdy_w = if has_robust { 0.11 } else { 0.15 };
+        let robust_w = if has_sturdy { 0.10 } else { 0.12 };
         let specials: &[(u16, CraftCondition, f32)] = &[
             (1 << 1, CraftCondition::Good, 0.12),
             (1 << 2, CraftCondition::Excellent, 0.04),
             (1 << 4, CraftCondition::Centered, 0.14),
-            (1 << 5, CraftCondition::Sturdy, 0.15),
+            (1 << 5, CraftCondition::Sturdy, sturdy_w),
             (1 << 6, CraftCondition::Pliant, 0.12),
             (1 << 7, CraftCondition::Malleable, 0.11),
             (1 << 8, CraftCondition::Primed, 0.13),
             (1 << 9, CraftCondition::GoodOmen, 0.10),
+            (1 << 10, CraftCondition::Robust, robust_w),
         ];
         for &(bit, cond, w) in specials {
             if flag & bit != 0 {
                 entries.push((cond, w));
                 special_sum += w;
             }
-        }
-        if has_robust {
-            let extra_sturdy = if has_sturdy { 0.17 } else { 0.22 };
-            if let Some((_, w)) = entries
-                .iter_mut()
-                .find(|(c, _)| *c == CraftCondition::Sturdy)
-            {
-                *w += extra_sturdy;
-            } else {
-                entries.push((CraftCondition::Sturdy, extra_sturdy));
-            }
-            special_sum += extra_sturdy;
         }
 
         let normal_w = (1.0 - special_sum).max(0.18);
@@ -900,13 +796,7 @@ impl ConditionWeights {
         table
     }
 
-    /// 是否需要追踪连续结实步数 `sturdy_streak`（仅 `RobustHmm` 模式开启）
-    #[inline]
-    pub fn tracks_sturdy_streak(&self) -> bool {
-        matches!(self.transition_model, OrbTransitionModel::RobustHmm { .. })
-    }
-
-    /// 查询指定状态球在当前静态/平稳概率表中的归一化权重（未出现则返回 `0.0`）
+    /// 查询指定状态球在当前新鲜/基准概率表中的归一化权重（未出现则返回 `0.0`）
     pub fn prob_of(&self, cond: CraftCondition) -> f32 {
         self.entries
             .iter()
@@ -926,51 +816,52 @@ impl ConditionWeights {
         }
     }
 
-    /// 计算 `RobustHmm` 下给定当前球色与连续结实次数 `sturdy_streak` 的精确贝叶斯隐状态后验
-    /// `b = P(h_t = 1 | y_{1:t})`（即当前回合为 2-turn Robust 首回合、导致下一回合必出 `Sturdy` 的概率）
-    pub fn robust_belief_given_streak(&self, current: CraftCondition, sturdy_streak: u8) -> f32 {
-        let OrbTransitionModel::RobustHmm {
-            p_sturdy_fresh,
-            p_robust_fresh,
-            ..
-        } = &self.transition_model
-        else {
-            return 0.0;
+    /// 零堆分配栈上写入精确平稳边际分布（显式计入 `Robust -> Sturdy (100%)` 的两回合驻留占比；
+    /// 对 `StandardMarkov` 直接输出 `entries` 已预计算的平稳分布）。
+    #[inline]
+    pub fn write_stationary_distribution(&self, out: &mut [(CraftCondition, f32); 11]) -> usize {
+        let mut len = 0usize;
+        let mut push = |c: CraftCondition, p: f32| {
+            if p > 1e-7 && len < out.len() {
+                out[len] = (c, p);
+                len += 1;
+            }
         };
-        if current != CraftCondition::Sturdy {
-            return 0.0;
+        match &self.transition_model {
+            OrbTransitionModel::StandardMarkov { .. } => {
+                for &(c, p) in &self.entries {
+                    push(c, p);
+                }
+            }
+            OrbTransitionModel::LegacyIid => {
+                let p_r = self.prob_of(CraftCondition::Robust).max(0.0);
+                if p_r <= 1e-7 {
+                    for &(c, p) in &self.entries {
+                        push(c, p);
+                    }
+                } else {
+                    let denom = 1.0 + p_r;
+                    let mut saw_sturdy = false;
+                    for &(c, p) in &self.entries {
+                        if c == CraftCondition::Sturdy {
+                            saw_sturdy = true;
+                            push(CraftCondition::Sturdy, (p.max(0.0) + p_r) / denom);
+                        } else {
+                            push(c, p.max(0.0) / denom);
+                        }
+                    }
+                    if !saw_sturdy {
+                        push(CraftCondition::Sturdy, p_r / denom);
+                    }
+                }
+            }
         }
-        let ps = p_sturdy_fresh.max(0.0);
-        let pr = p_robust_fresh.max(0.0);
-        if pr <= 1e-7 {
-            return 0.0;
-        }
-        if sturdy_streak == 0 {
-            let denom = ps + 2.0 * pr;
-            return if denom > 1e-7 {
-                (pr / denom).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-        }
-        let mut b = 0.0f32;
-        let k = sturdy_streak.min(16);
-        for _ in 0..k {
-            let one_minus_b = 1.0 - b;
-            let num = one_minus_b * pr;
-            let den = one_minus_b * (ps + pr) + b;
-            b = if den > 1e-9 {
-                (num / den).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-        }
-        b
+        len
     }
 
     /// 零堆分配栈上写入新鲜抽样分布（与 [`Self::fresh_distribution`] 严格一致）
     #[inline]
-    pub fn write_fresh_distribution(&self, out: &mut [(CraftCondition, f32); 10]) -> usize {
+    pub fn write_fresh_distribution(&self, out: &mut [(CraftCondition, f32); 11]) -> usize {
         let mut len = 0usize;
         let mut push = |c: CraftCondition, p: f32| {
             if len < out.len() {
@@ -989,26 +880,13 @@ impl ConditionWeights {
                     push(c, p);
                 }
             }
-            OrbTransitionModel::RobustHmm {
-                p_sturdy_fresh,
-                p_robust_fresh,
-                fresh_non_sturdy,
-            } => {
-                for &(c, p) in fresh_non_sturdy {
-                    push(c, p);
-                }
-                let p_s_tot = (p_sturdy_fresh + p_robust_fresh).clamp(0.0, 1.0);
-                if p_s_tot > 1e-7 {
-                    push(CraftCondition::Sturdy, p_s_tot);
-                }
-            }
         }
         len
     }
 
     /// 零堆分配栈上写入宇宙探索「材料奇迹」6 球固定分布（始终写入 6 项）
     #[inline]
-    pub fn write_material_miracle_distribution(out: &mut [(CraftCondition, f32); 10]) -> usize {
+    pub fn write_material_miracle_distribution(out: &mut [(CraftCondition, f32); 11]) -> usize {
         for (dst, &entry) in out.iter_mut().zip(MATERIAL_MIRACLE_DIST.iter()) {
             *dst = entry;
         }
@@ -1017,12 +895,11 @@ impl ConditionWeights {
 
     /// 零堆分配栈上写入下一步状态球的精确条件转移分布（支持 `MaterialMiracle` 生效期 6 球分布覆盖）
     #[inline]
-    pub fn write_next_distribution_with_streak_and_miracle(
+    pub fn write_next_distribution_with_miracle(
         &self,
         current: CraftCondition,
-        sturdy_streak: u8,
         material_miracle_active: bool,
-        out: &mut [(CraftCondition, f32); 10],
+        out: &mut [(CraftCondition, f32); 11],
     ) -> usize {
         if material_miracle_active {
             return Self::write_material_miracle_distribution(out);
@@ -1034,6 +911,10 @@ impl ConditionWeights {
             }
             CraftCondition::GoodOmen => {
                 out[0] = (CraftCondition::Good, 1.0);
+                return 1;
+            }
+            CraftCondition::Robust => {
+                out[0] = (CraftCondition::Sturdy, 1.0);
                 return 1;
             }
             _ => {}
@@ -1061,40 +942,18 @@ impl ConditionWeights {
                     }
                 }
             },
-            OrbTransitionModel::RobustHmm {
-                p_sturdy_fresh,
-                p_robust_fresh,
-                fresh_non_sturdy,
-            } => {
-                let b = self.robust_belief_given_streak(current, sturdy_streak);
-                let one_minus_b = (1.0 - b).max(0.0);
-                let p_s_next =
-                    (b + one_minus_b * (p_sturdy_fresh + p_robust_fresh)).clamp(0.0, 1.0);
-                if one_minus_b > 1e-7 {
-                    for &(cond, w) in fresh_non_sturdy {
-                        let p = one_minus_b * w;
-                        if p > 1e-7 {
-                            push(cond, p);
-                        }
-                    }
-                }
-                if p_s_next > 1e-7 {
-                    push(CraftCondition::Sturdy, p_s_next);
-                }
-            }
         }
         len
     }
 
-    /// 零堆分配栈上写入下一步状态球的精确条件转移分布（与 [`Self::next_distribution_with_streak`] 严格一致）
+    /// 零堆分配栈上写入下一步状态球的精确条件转移分布（与 [`Self::next_distribution`] 严格一致）
     #[inline]
-    pub fn write_next_distribution_with_streak(
+    pub fn write_next_distribution(
         &self,
         current: CraftCondition,
-        sturdy_streak: u8,
-        out: &mut [(CraftCondition, f32); 10],
+        out: &mut [(CraftCondition, f32); 11],
     ) -> usize {
-        self.write_next_distribution_with_streak_and_miracle(current, sturdy_streak, false, out)
+        self.write_next_distribution_with_miracle(current, false, out)
     }
 
     /// 零堆分配栈上写入在 `state` 下执行 `action` 后的精确下一状态球分布（自动处理不抽球、材料奇迹 6 球分布、设计变动新鲜重随与常规转移）
@@ -1103,7 +962,7 @@ impl ConditionWeights {
         &self,
         state: &ExpertState,
         action: ExpertAction,
-        out: &mut [(CraftCondition, f32); 10],
+        out: &mut [(CraftCondition, f32); 11],
     ) -> usize {
         if !action.rolls_condition() {
             out[0] = (state.condition, 1.0);
@@ -1115,39 +974,23 @@ impl ConditionWeights {
         if action == ExpertAction::CarefulObservation {
             return self.write_fresh_distribution(out);
         }
-        self.write_next_distribution_with_streak(state.condition, state.sturdy_streak, out)
+        self.write_next_distribution(state.condition, out)
     }
 
-    /// 新鲜抽样分布（用于「设计变动」`CarefulObservation` 强制重随球色，等价于 `h = 0`）
+    /// 新鲜抽样分布（用于「设计变动」`CarefulObservation` 强制重随球色）
     pub fn fresh_distribution(&self) -> Vec<(CraftCondition, f32)> {
         match &self.transition_model {
             OrbTransitionModel::LegacyIid => self.entries.clone(),
             OrbTransitionModel::StandardMarkov { from_normal } => from_normal.clone(),
-            OrbTransitionModel::RobustHmm {
-                p_sturdy_fresh,
-                p_robust_fresh,
-                fresh_non_sturdy,
-            } => {
-                let mut out = Vec::with_capacity(fresh_non_sturdy.len() + 1);
-                out.extend(fresh_non_sturdy.iter().copied());
-                let p_s_tot = (p_sturdy_fresh + p_robust_fresh).clamp(0.0, 1.0);
-                if p_s_tot > 1e-7 {
-                    out.push((CraftCondition::Sturdy, p_s_tot));
-                }
-                out
-            }
         }
     }
 
-    /// 依据当前球色与可观测连续结实次数 `sturdy_streak` 返回下一步状态球的精确条件转移分布
-    pub fn next_distribution_with_streak(
-        &self,
-        current: CraftCondition,
-        sturdy_streak: u8,
-    ) -> Vec<(CraftCondition, f32)> {
+    /// 依据当前球色返回下一步状态球的精确条件转移分布
+    pub fn next_distribution(&self, current: CraftCondition) -> Vec<(CraftCondition, f32)> {
         match current {
             CraftCondition::Excellent => return vec![(CraftCondition::Poor, 1.0)],
             CraftCondition::GoodOmen => return vec![(CraftCondition::Good, 1.0)],
+            CraftCondition::Robust => return vec![(CraftCondition::Sturdy, 1.0)],
             _ => {}
         }
         match &self.transition_model {
@@ -1158,35 +1001,7 @@ impl ConditionWeights {
                 }
                 _ => from_normal.clone(),
             },
-            OrbTransitionModel::RobustHmm {
-                p_sturdy_fresh,
-                p_robust_fresh,
-                fresh_non_sturdy,
-            } => {
-                let b = self.robust_belief_given_streak(current, sturdy_streak);
-                let one_minus_b = (1.0 - b).max(0.0);
-                let p_s_next =
-                    (b + one_minus_b * (p_sturdy_fresh + p_robust_fresh)).clamp(0.0, 1.0);
-                let mut out = Vec::with_capacity(fresh_non_sturdy.len() + 1);
-                if one_minus_b > 1e-7 {
-                    for &(cond, w) in fresh_non_sturdy {
-                        let p = one_minus_b * w;
-                        if p > 1e-7 {
-                            out.push((cond, p));
-                        }
-                    }
-                }
-                if p_s_next > 1e-7 {
-                    out.push((CraftCondition::Sturdy, p_s_next));
-                }
-                out
-            }
         }
-    }
-
-    /// 依据当前球色返回下一步状态球的精确条件转移分布
-    pub fn next_distribution(&self, current: CraftCondition) -> Vec<(CraftCondition, f32)> {
-        self.next_distribution_with_streak(current, 0)
     }
 
     /// 使用均匀随机数 `u ∈ [0, 1)` 执行一次新鲜重随（用于 `CarefulObservation`）
@@ -1196,27 +1011,6 @@ impl ConditionWeights {
             OrbTransitionModel::LegacyIid => Self::sample_from_slice(&self.entries, u),
             OrbTransitionModel::StandardMarkov { from_normal } => {
                 Self::sample_from_slice(from_normal, u)
-            }
-            OrbTransitionModel::RobustHmm {
-                p_sturdy_fresh,
-                p_robust_fresh,
-                fresh_non_sturdy,
-            } => {
-                let p_s_tot = p_sturdy_fresh + p_robust_fresh;
-                if u < p_s_tot {
-                    return CraftCondition::Sturdy;
-                }
-                let mut acc = p_s_tot;
-                for &(cond, prob) in fresh_non_sturdy {
-                    acc += prob;
-                    if u <= acc {
-                        return cond;
-                    }
-                }
-                fresh_non_sturdy
-                    .last()
-                    .map(|(c, _)| *c)
-                    .unwrap_or(CraftCondition::Normal)
             }
         }
     }
@@ -1236,17 +1030,13 @@ impl ConditionWeights {
             .unwrap_or(CraftCondition::Normal)
     }
 
-    /// 使用均匀随机数 `u ∈ [0, 1)` 结合当前球色与 `sturdy_streak` 采样下一步状态球（零堆分配热路径）
+    /// 使用均匀随机数 `u ∈ [0, 1)` 采样下一步状态球（零堆分配热路径）
     #[inline]
-    pub fn sample_next_with_streak(
-        &self,
-        current: CraftCondition,
-        sturdy_streak: u8,
-        u: f32,
-    ) -> CraftCondition {
+    pub fn sample_next(&self, current: CraftCondition, u: f32) -> CraftCondition {
         match current {
             CraftCondition::Excellent => return CraftCondition::Poor,
             CraftCondition::GoodOmen => return CraftCondition::Good,
+            CraftCondition::Robust => return CraftCondition::Sturdy,
             _ => {}
         }
         match &self.transition_model {
@@ -1255,36 +1045,7 @@ impl ConditionWeights {
                 CraftCondition::Good | CraftCondition::Poor => CraftCondition::Normal,
                 _ => Self::sample_from_slice(from_normal, u),
             },
-            OrbTransitionModel::RobustHmm {
-                p_sturdy_fresh,
-                p_robust_fresh,
-                fresh_non_sturdy,
-            } => {
-                let b = self.robust_belief_given_streak(current, sturdy_streak);
-                let one_minus_b = (1.0 - b).max(0.0);
-                let p_s_next = b + one_minus_b * (p_sturdy_fresh + p_robust_fresh);
-                if u < p_s_next {
-                    return CraftCondition::Sturdy;
-                }
-                let mut acc = p_s_next;
-                for &(cond, w) in fresh_non_sturdy {
-                    acc += one_minus_b * w;
-                    if u <= acc {
-                        return cond;
-                    }
-                }
-                fresh_non_sturdy
-                    .last()
-                    .map(|(c, _)| *c)
-                    .unwrap_or(CraftCondition::Normal)
-            }
         }
-    }
-
-    /// 使用均匀随机数 `u ∈ [0, 1)` 采样一个下一状态球
-    #[inline]
-    pub fn sample_next(&self, current: CraftCondition, u: f32) -> CraftCondition {
-        self.sample_next_with_streak(current, 0, u)
     }
 
     /// 使用均匀随机数 `u ∈ [0, 1)` 按宇宙探索「材料奇迹」6 球分布采样下一状态球
@@ -1320,7 +1081,7 @@ impl ConditionWeights {
         if action == ExpertAction::CarefulObservation {
             return self.sample_fresh(u);
         }
-        self.sample_next_with_streak(state.condition, state.sturdy_streak, u)
+        self.sample_next(state.condition, u)
     }
 }
 
@@ -1411,6 +1172,7 @@ impl ExpertRecipeSpec {
                 | CraftCondition::Malleable
                 | CraftCondition::Primed
                 | CraftCondition::GoodOmen
+                | CraftCondition::Robust
         )
     }
 
@@ -1542,9 +1304,6 @@ pub struct ExpertState {
     /// 本炉剩余宇宙稳手充能次数（非宇宙探索配方为 `0`）
     #[serde(default)]
     pub steady_hand_charges: u8,
-    /// 可观测连续 `Sturdy`（结实）回合计数（仅在 `RobustHmm` 校准模式下维护；非结实或传统模式下恒为 `0`）
-    #[serde(default)]
-    pub sturdy_streak: u8,
     /// 宇宙探索「材料奇迹」剩余生效时长（单位：秒，0..=45；激活置 45，后续每动作按动画耗时扣 2s/3s）
     #[serde(default)]
     pub material_miracle_left: u8,
@@ -1575,7 +1334,6 @@ impl ExpertState {
             },
             steady_hand_left: 0,
             steady_hand_charges: spec.stellar_steady_hand_charges,
-            sturdy_streak: 0,
             material_miracle_left: 0,
             material_miracle_charges: spec.material_miracle_charges,
         }
@@ -1724,7 +1482,7 @@ impl ExpertSim {
         }
     }
 
-    /// 计算实际耐久消耗（`TrainedPerfection` 归零；`WasteNot` 减半向上取整；`Sturdy` 结实叠加再减半向上取整）
+    /// 计算实际耐久消耗（`TrainedPerfection` 归零；`WasteNot` 减半向上取整；`Sturdy` 结实 / `Robust` 强韧叠加再减半向上取整）
     pub fn durability_cost(state: &ExpertState, action: ExpertAction) -> u16 {
         let base = Self::base_durability_cost(action);
         if base == 0 {
@@ -1738,7 +1496,10 @@ impl ExpertSim {
         } else {
             base
         };
-        if state.condition == CraftCondition::Sturdy {
+        if matches!(
+            state.condition,
+            CraftCondition::Sturdy | CraftCondition::Robust
+        ) {
             after_wn.div_ceil(2)
         } else {
             after_wn
@@ -1920,7 +1681,8 @@ impl ExpertSim {
             | CraftCondition::Pliant
             | CraftCondition::Malleable
             | CraftCondition::Primed
-            | CraftCondition::GoodOmen => 4,
+            | CraftCondition::GoodOmen
+            | CraftCondition::Robust => 4,
             CraftCondition::Good => {
                 if spec.splendorous_good_bonus {
                     7
@@ -2155,39 +1917,9 @@ impl ExpertSim {
             _ => {}
         }
 
-        // 8. 更新下一状态球及可观测连续结实计数（材料奇迹生效期间与触发当回合 sturdy_streak 恒归 0）
-        let miracle_rolled =
-            action == ExpertAction::MaterialMiracle || state.material_miracle_left > 0;
-        if action == ExpertAction::MaterialMiracle {
+        // 8. 更新下一状态球（所有推进工次动作以及「设计变动」/「材料奇迹」均更新球色）
+        if action.rolls_condition() {
             next.condition = next_condition;
-            next.sturdy_streak = 0;
-        } else if action == ExpertAction::CarefulObservation {
-            next.condition = next_condition;
-            next.sturdy_streak = if !miracle_rolled
-                && spec.conditions.tracks_sturdy_streak()
-                && next_condition == CraftCondition::Sturdy
-            {
-                1
-            } else {
-                0
-            };
-        } else if action.advances_step() {
-            next.condition = next_condition;
-            next.sturdy_streak = if !miracle_rolled
-                && spec.conditions.tracks_sturdy_streak()
-                && next_condition == CraftCondition::Sturdy
-            {
-                if state.condition == CraftCondition::Sturdy && state.sturdy_streak == 0 {
-                    // Mid-craft attach on Sturdy has unknown prior streak (0 -> stationary belief);
-                    // observing a consecutive Sturdy next step transitions to streak=2 (not 1)
-                    // to avoid inverting the Robust HMM posterior upward.
-                    2
-                } else {
-                    state.sturdy_streak.saturating_add(1).min(12)
-                }
-            } else {
-                0
-            };
         }
 
         Some(ActionOutcome {
@@ -2200,18 +1932,18 @@ impl ExpertSim {
         })
     }
 
-    /// 零堆分配版本：将单个动作的完整机会节点概率转移分支写入栈缓冲区 `out`，返回写入条数（`0..=20`）。
+    /// 零堆分配版本：将单个动作的完整机会节点概率转移分支写入栈缓冲区 `out`，返回写入条数（`0..=22`）。
     pub fn expand_chance_branches_into(
         state: &ExpertState,
         spec: &ExpertRecipeSpec,
         action: ExpertAction,
-        out: &mut [StepBranch; 20],
+        out: &mut [StepBranch; 22],
     ) -> usize {
         if !Self::is_legal(state, spec, action) {
             return 0;
         }
         let succ_rate = f32::from(Self::success_rate(state, action)) / 100.0;
-        let mut cond_buf = [(CraftCondition::Normal, 0.0f32); 10];
+        let mut cond_buf = [(CraftCondition::Normal, 0.0f32); 11];
         let cond_len =
             spec.conditions
                 .write_action_condition_distribution(state, action, &mut cond_buf);
@@ -2268,7 +2000,7 @@ impl ExpertSim {
             prob: 0.0,
             succeeded: false,
             state: *state,
-        }; 20];
+        }; 22];
         let len = Self::expand_chance_branches_into(state, spec, action, &mut buf);
         buf[..len].to_vec()
     }

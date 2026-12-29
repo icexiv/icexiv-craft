@@ -184,7 +184,7 @@ pub fn resolve_exd_conditions(rlvl: u16, is_expert: bool, job_level: u8) -> Cond
 
 /// Apply continuous Dirichlet perturbation strictly on the active (non-zero) support of `base`.
 /// Forbidden conditions remain strictly 0.0; `Normal` is floored at `min_normal`.
-/// Preserves `StandardMarkov` and `RobustHmm` transition structures when perturbing calibrated tables.
+/// Preserves `StandardMarkov` and 11-state `Robust` transition structures when perturbing calibrated tables.
 pub fn perturb_conditions_dirichlet(
     base: &ConditionWeights,
     concentration: f32,
@@ -233,32 +233,6 @@ pub fn perturb_conditions_dirichlet(
                 },
                 source_flag: base.source_flag,
             };
-        }
-        OrbTransitionModel::RobustHmm {
-            p_sturdy_fresh,
-            p_robust_fresh,
-            fresh_non_sturdy,
-        } => {
-            let kappa = concentration.max(2.0);
-            let ps_g = if *p_sturdy_fresh > 1e-6 {
-                sample_gamma((kappa * p_sturdy_fresh + 0.12).max(0.15), rng).max(1e-4)
-            } else {
-                0.0
-            };
-            let pr_g = if *p_robust_fresh > 1e-6 {
-                sample_gamma((kappa * p_robust_fresh + 0.12).max(0.15), rng).max(1e-4)
-            } else {
-                0.0
-            };
-            let mut ns_g = Vec::with_capacity(fresh_non_sturdy.len());
-            for &(cond, w) in fresh_non_sturdy {
-                if w <= 0.0 {
-                    continue;
-                }
-                let g = sample_gamma((kappa * w + 0.12).max(0.15), rng).max(1e-4);
-                ns_g.push((cond, g));
-            }
-            return ConditionWeights::from_robust_hmm(ps_g, pr_g, ns_g, base.source_flag);
         }
         OrbTransitionModel::LegacyIid => {}
     }
@@ -2564,8 +2538,8 @@ pub fn build_validation_suite(seed: u64) -> Vec<UniversalTask> {
 /// without mutating the original frozen suite definitions:
 /// - Standard 4-ball recipes (`source_flag == Some(15)` or non-OOD standard 4-ball):
 ///   `StandardMarkov` (`Good/Poor -> Normal` 100%, `Excellent -> Poor` 100%, Lv90-100 Bayesian `86.0/12.0/2.0%`).
-/// - `Flag=1523` Waterway & high-difficulty recipes: Bayesian-shrunk `Flag=1523` + exact 2-turn `RobustHmm`.
-/// - Other EXD flags with `bit 10 Robust` (`1363`, `1459`, `1491`): structural EXD `RobustHmm` (zero 1523 leakage).
+/// - `Flag=1523` Waterway & high-difficulty recipes: calibrated 11-state `Flag=1523` (`Sturdy` + observable `Robust -> Sturdy`).
+/// - Other EXD flags with `bit 10 Robust` (`1363`, `1459`, `1491`): structural EXD 11-state `Robust` (zero 1523 leakage).
 /// - All other 39 EXD flags without `bit 10` & Track 4 OOD Dirichlet tasks: preserved untouched (zero overfitting).
 pub fn calibrate_task_orb_model(task: &UniversalTask, cal: &CalibratedOrbModel) -> UniversalTask {
     if !cal.enabled {

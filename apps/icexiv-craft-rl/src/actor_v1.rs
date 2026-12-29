@@ -1693,7 +1693,7 @@ fn chance_puct_search_with_arena(
         prob: 0.0,
         succeeded: true,
         state: *root_state,
-    }; 20];
+    }; 22];
     let mut sims = 0u32;
     while sims < cfg.sims && arena.nodes.len() < 16_384 {
         arena.path.clear();
@@ -2257,7 +2257,7 @@ impl StepSearchMachine {
             prob: 0.0,
             succeeded: true,
             state: root_state,
-        }; 20];
+        }; 22];
 
         while self.sims_done < self.cfg.sims && self.arena.nodes.len() < 16_384 {
             self.arena.path.clear();

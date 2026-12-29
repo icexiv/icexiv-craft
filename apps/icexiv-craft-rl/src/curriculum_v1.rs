@@ -525,9 +525,9 @@ pub fn sample_standard_orb_dynamics(
     }
 }
 
-/// Sample a continuous `RobustHmm` distribution with perturbed `(p_S, p_R)` over diverse non-sturdy
-/// expert condition pools (never hardcoded to a single flag like `1523`).
-pub fn sample_continuous_robust_hmm(
+/// Sample a continuous 11-state expert distribution with explicit `(Sturdy, Robust)` fresh weights
+/// over diverse non-sturdy expert condition pools (never hardcoded to a single flag like `1523`).
+pub fn sample_continuous_robust_orb_dynamics(
     source_flag: Option<u16>,
     rng: &mut FastRng,
 ) -> ConditionWeights {
@@ -540,11 +540,16 @@ pub fn sample_continuous_robust_hmm(
         CraftCondition::GoodOmen,
     ];
 
-    let p_sturdy_fresh = rng.gen_range_f32(0.03, 0.19);
+    let has_sturdy_bit = source_flag.is_none_or(|f| (f & (1 << 5)) != 0);
+    let p_sturdy_fresh = if has_sturdy_bit {
+        rng.gen_range_f32(0.03, 0.19)
+    } else {
+        0.0
+    };
     let p_robust_fresh = rng.gen_range_f32(0.04, 0.17);
     let rem = (1.0 - p_sturdy_fresh - p_robust_fresh).max(0.45);
 
-    let mut chosen = Vec::with_capacity(7);
+    let mut chosen = Vec::with_capacity(9);
     if let Some(flag) = source_flag {
         const BITS: &[(u16, CraftCondition, f32)] = &[
             (1 << 1, CraftCondition::Good, 0.13),
@@ -575,19 +580,25 @@ pub fn sample_continuous_robust_hmm(
     for (_, w) in &mut chosen {
         *w = (*w / raw_sum) * rem;
     }
+    if p_sturdy_fresh > 1e-6 {
+        chosen.push((CraftCondition::Sturdy, p_sturdy_fresh));
+    }
+    chosen.push((CraftCondition::Robust, p_robust_fresh));
 
-    ConditionWeights::from_robust_hmm(p_sturdy_fresh, p_robust_fresh, chosen, source_flag)
+    let mut cw = ConditionWeights::from_entries(chosen);
+    cw.source_flag = source_flag;
+    cw
 }
 
 /// Sample full-spectrum expert orb dynamics (`LegacyIid` across all EXD flags + sparse masks +
-/// Dirichlet, AND continuous `RobustHmm` with perturbed `(p_S, p_R)`).
+/// Dirichlet, AND continuous 11-state `Robust` with perturbed `(p_S, p_R)`).
 pub fn sample_expert_orb_dynamics(
     preferred_flag: Option<u16>,
     rng: &mut FastRng,
 ) -> ConditionWeights {
     let mode = rng.next_f32();
     if mode < 0.38 {
-        // Continuous RobustHmm (not pinned to 1523!)
+        // Continuous 11-state Robust (not pinned to 1523!)
         let flag = if rng.next_f32() < 0.45 {
             preferred_flag.or_else(|| {
                 let (_, f) =
@@ -597,7 +608,7 @@ pub fn sample_expert_orb_dynamics(
         } else {
             None
         };
-        return sample_continuous_robust_hmm(flag, rng);
+        return sample_continuous_robust_orb_dynamics(flag, rng);
     }
 
     // LegacyIid across all 48 official EXD flags + sparse random masks + Dirichlet perturbation
@@ -1366,7 +1377,7 @@ pub fn is_normal_four_ball_top_tier_task(t: &CurriculumTaskV1) -> bool {
 
 /// Dedicated Wing B procedural sampler for Lv100 Bucket-4 hard-threshold experts
 /// (`D ∈ {50, 55, 60, 65, 70, 80}`, `HardThreshold w=(0,0,0,1)`, no cosmic duty actions,
-/// unlimited horizon, balanced ~50% continuous `RobustHmm` + ~50% diverse `NoHMM` flags).
+/// unlimited horizon, balanced ~50% continuous 11-state `Robust` + ~50% diverse non-Robust flags).
 /// Uses purely procedural synthesis (never oversampling the tiny Wing-A EXD expert pool).
 fn sample_wing_b_bucket4_hard_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
     const B4_DURS: [u16; 6] = [50, 55, 60, 65, 70, 80];
@@ -1400,7 +1411,7 @@ fn sample_wing_b_bucket4_hard_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
         splendorous_good_bonus: rng.next_f32() < 0.45,
         specialist: rng.next_f32() < 0.45,
     };
-    // Balanced ~50% continuous RobustHmm + ~50% diverse NoHMM (LegacyIid across EXD flags / sparse masks)
+    // Balanced ~50% continuous 11-state Robust + ~50% diverse non-Robust (LegacyIid across EXD flags / sparse masks)
     let conditions = if rng.next_f32() < 0.50 {
         let flag = if rng.next_f32() < 0.45 {
             let (_, f) =
@@ -1409,12 +1420,12 @@ fn sample_wing_b_bucket4_hard_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
         } else {
             None
         };
-        sample_continuous_robust_hmm(flag, rng)
+        sample_continuous_robust_orb_dynamics(flag, rng)
     } else {
         let base = if rng.next_f32() < 0.72 {
             let (_, f) =
                 EXPERT_RLVL_CONDITIONS_FLAGS[rng.gen_usize(EXPERT_RLVL_CONDITIONS_FLAGS.len())];
-            ConditionWeights::from_conditions_flag(f)
+            ConditionWeights::from_conditions_flag(f & !(1 << 10))
         } else {
             const POOL: [CraftCondition; 7] = [
                 CraftCondition::Good,
@@ -2168,11 +2179,14 @@ mod tests {
 
             match &s.conditions.transition_model {
                 OrbTransitionModel::StandardMarkov { .. } => orb_std_mk += 1,
-                OrbTransitionModel::LegacyIid => orb_iid += 1,
-                OrbTransitionModel::RobustHmm { .. } => {
-                    orb_hmm += 1;
-                    if s.conditions.source_flag != Some(WATERWAY_CONDITIONS_FLAG) {
-                        hmm_non_1523 += 1;
+                OrbTransitionModel::LegacyIid => {
+                    if s.conditions.prob_of(CraftCondition::Robust) > 1e-6 {
+                        orb_hmm += 1;
+                        if s.conditions.source_flag != Some(WATERWAY_CONDITIONS_FLAG) {
+                            hmm_non_1523 += 1;
+                        }
+                    } else {
+                        orb_iid += 1;
                     }
                 }
             }
@@ -2204,9 +2218,10 @@ mod tests {
             }
             if is_bucket4_hard_expert_task(&t) {
                 bucket4_hard_expert += 1;
-                match &s.conditions.transition_model {
-                    OrbTransitionModel::RobustHmm { .. } => bucket4_hmm += 1,
-                    _ => bucket4_no_hmm += 1,
+                if s.conditions.prob_of(CraftCondition::Robust) > 1e-6 {
+                    bucket4_hmm += 1;
+                } else {
+                    bucket4_no_hmm += 1;
                 }
             }
             if t.level_tier == LevelTier::Ext80Lv110 {
@@ -2353,7 +2368,7 @@ mod tests {
         assert!(orb_hmm > 3000);
         assert!(
             hmm_non_1523 > 2000,
-            "RobustHmm must not be hardcoded to Flag 1523"
+            "11-state Robust tasks must not be hardcoded to Flag 1523"
         );
 
         // Utility simplex corners + ~50% Q_3 < Q_max on multi-tier

@@ -2309,5 +2309,6 @@ fn condition_color(cond: CraftCondition) -> Color {
         CraftCondition::Malleable => Color::rgb(120, 200, 255),
         CraftCondition::Primed => Color::VIOLET,
         CraftCondition::GoodOmen => Color::rgb(255, 166, 102),
+        CraftCondition::Robust => Color::rgb(96, 232, 255),
     }
 }

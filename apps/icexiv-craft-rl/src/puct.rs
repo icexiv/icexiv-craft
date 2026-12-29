@@ -9,8 +9,8 @@ use crate::sim::{
 };
 
 /// Expand calibrated Chance-Node transition branches `(prob, succeeded, next_state)` for `(state, action)`.
-/// Uses `spec.conditions.next_distribution_with_streak(state.condition, state.sturdy_streak)` so that
-/// `RobustHmm` 2-turn conditional probabilities `P(c_{t+1} | c_t, k_t)` and `StandardMarkov` (`Good/Poor -> Normal`)
+/// Uses `spec.conditions.next_distribution(state.condition)` so that
+/// observable 11-state `Robust -> Sturdy (100%)` and `StandardMarkov` (`Good/Poor -> Normal`)
 /// are applied instead of flattened static i.i.d. weights whenever calibrated mode is enabled.
 #[inline]
 pub fn expand_chance_branches(

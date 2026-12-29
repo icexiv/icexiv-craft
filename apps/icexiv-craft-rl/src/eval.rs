@@ -556,10 +556,7 @@ pub fn evaluate_puct_dual_spec(
             let mut active_u_cnt = 0usize;
 
             while !state.is_terminal(&env_task.spec) && steps < MAX_EPISODE_STEPS {
-                let mut search_state = state;
-                if !search_task.spec.conditions.tracks_sturdy_streak() {
-                    search_state.sturdy_streak = 0;
-                }
+                let search_state = state;
                 let active_u = match mode {
                     StepCostMode::Fixed(u) => u.clamp(0.0, 1.0),
                     StepCostMode::Auto => {
@@ -693,10 +690,7 @@ pub fn evaluate_gumbel_dual_spec(
             let mut active_u_cnt = 0usize;
 
             while !state.is_terminal(&env_task.spec) && steps < MAX_EPISODE_STEPS {
-                let mut search_state = state;
-                if !search_task.spec.conditions.tracks_sturdy_streak() {
-                    search_state.sturdy_streak = 0;
-                }
+                let search_state = state;
                 let active_u = match mode {
                     StepCostMode::Fixed(u) => u.clamp(0.0, 1.0),
                     StepCostMode::Auto => {

@@ -75,7 +75,7 @@ pub const CONDITION_ORDER: [CraftCondition; RL_NUM_CONDITIONS] = [
     CraftCondition::GoodOmen,
 ];
 
-/// 状态球规范下标 `[0..10)`
+/// 状态球规范下标 `[0..10)`（`ICXV abi=1` 10 维兼容映射：`Robust` 与 `Sturdy` 当步耐久物理完全一致，共享槽位 5）
 #[inline]
 pub const fn condition_index(cond: CraftCondition) -> usize {
     match cond {
@@ -84,7 +84,7 @@ pub const fn condition_index(cond: CraftCondition) -> usize {
         CraftCondition::Excellent => 2,
         CraftCondition::Poor => 3,
         CraftCondition::Centered => 4,
-        CraftCondition::Sturdy => 5,
+        CraftCondition::Sturdy | CraftCondition::Robust => 5,
         CraftCondition::Pliant => 6,
         CraftCondition::Malleable => 7,
         CraftCondition::Primed => 8,
@@ -157,12 +157,14 @@ pub fn rl_terminal_reward(state: &ExpertState, spec: &ExpertRecipeSpec) -> f32 {
     (0.02 + 0.68 * q_ratio * q_ratio * q_ratio + hit_bonus).min(1.0)
 }
 
-/// 编码归一化静态球态分布 `p_cond in Delta^9`
+/// 编码归一化静态平稳球态分布 `p_cond in Delta^9`（11 态平稳边际映射到 10 维：`pi(Sturdy) + pi(Robust) -> slot 5`）
 #[inline]
 pub fn encode_condition_probs(spec: &ExpertRecipeSpec) -> [f32; RL_NUM_CONDITIONS] {
     let mut probs = [0.0f32; RL_NUM_CONDITIONS];
+    let mut stat_buf = [(CraftCondition::Normal, 0.0f32); 11];
+    let stat_len = spec.conditions.write_stationary_distribution(&mut stat_buf);
     let mut sum = 0.0f32;
-    for &(cond, w) in &spec.conditions.entries {
+    for &(cond, w) in &stat_buf[..stat_len] {
         let clamped = w.max(0.0);
         probs[condition_index(cond)] += clamped;
         sum += clamped;

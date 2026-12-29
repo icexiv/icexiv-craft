@@ -268,7 +268,7 @@ pub const EXPERT_PRESETS: &[BuiltinExpertPresetEntry] = &[
     },
 ];
 
-/// 构造内置高难预设：「损毁的水道部件」（100级5星 `rLvl=776`, `ConditionsFlag=1523` 无良兆高结实）
+/// 构造内置高难预设：「损毁的水道部件」（100级5星 `rLvl=776`, `ConditionsFlag=1523` 无好兆头、含强韧）
 pub fn damaged_waterway_component_preset(profile: &CrafterProfile) -> ExpertRecipeSpec {
     // RecipeLevelTable[776]: job_level=100, progress_div=180, quality_div=180, progress_mod=100, quality_mod=100
     let (craftsmanship, control, cp) = profile.effective_stats();

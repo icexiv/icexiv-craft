@@ -61,6 +61,7 @@ pub const fn condition_key(cond: CraftCondition) -> &'static str {
         CraftCondition::Malleable => "Malleable",
         CraftCondition::Primed => "Primed",
         CraftCondition::GoodOmen => "GoodOmen",
+        CraftCondition::Robust => "Robust",
     }
 }
 

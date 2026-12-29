@@ -909,13 +909,6 @@ impl ExpertStateTracker {
             }
             self.reset();
             self.snap_observed_fields(obs, lock_opening_cp);
-            self.state.sturdy_streak = if self.spec.conditions.tracks_sturdy_streak()
-                && self.state.condition == CraftCondition::Sturdy
-            {
-                1
-            } else {
-                0
-            };
             return true;
         }
 
@@ -937,8 +930,6 @@ impl ExpertStateTracker {
             if obs.step.is_none() && self.state.step <= 1 {
                 self.state.step = 2;
             }
-            // 中途接入未知历史连续结实次数，置 0 以自动启用精确平稳后验 P(h=1 | y=Sturdy)
-            self.state.sturdy_streak = 0;
             return true;
         }
 
@@ -1024,12 +1015,10 @@ impl ExpertStateTracker {
                 } else {
                     self.fallback_advance_ticks(1);
                     self.reconcile_durability_buff_contradictions(&prev_state, obs);
-                    self.update_sturdy_streak_for_fallback(prev_state.sturdy_streak, 1, obs);
                 }
             } else {
                 // 跨 >= 2 工次跳变：严禁双步盲猜，直接保守推进 Buff 回合数并严格记 `None`
                 self.fallback_advance_ticks(step_diff);
-                self.update_sturdy_streak_for_fallback(prev_state.sturdy_streak, step_diff, obs);
             }
         } else if obs_step == self.state.step {
             // 若上一帧工次递增时因 CP HUD 延迟刷新被误判为 0 蓝的「绝技」或「宇宙稳手」，而本帧同工次内 CP 补降，
@@ -1055,11 +1044,6 @@ impl ExpertStateTracker {
                         self.check_and_calibrate_efficiency(&prev_before_zero_cp, act, succ, obs);
                 } else {
                     self.fallback_advance_ticks(1);
-                    self.update_sturdy_streak_for_fallback(
-                        prev_before_zero_cp.sturdy_streak,
-                        1,
-                        obs,
-                    );
                 }
             }
             // 同工次内可能使用了不推进工次的技能（专心致志 / 快速改革 / 设计变动 / 最终确认 / 奇迹之材）
@@ -1086,7 +1070,20 @@ impl ExpertStateTracker {
             || self.state.steady_hand_charges != prev_state.steady_hand_charges
             || self.state.material_miracle_left != prev_state.material_miracle_left
             || self.state.material_miracle_charges != prev_state.material_miracle_charges
-            || self.state.sturdy_streak != prev_state.sturdy_streak
+    }
+
+    /// 返回适用于视觉层 `ConditionsFlag` 候选掩码过滤的有效位掩码。
+    ///
+    /// 若配方具备宇宙探索「奇迹之材」充能或当前正处于奇迹之材生效期，自动并入 6 种奇迹状态位，
+    /// 避免在稀疏宇宙配方（如 `1363` 不含大进展）中误屏蔽奇迹之材生成的合法球色。
+    pub fn effective_vision_conditions_flag(&self) -> Option<u16> {
+        let mut flag = self.spec.conditions.source_flag?;
+        if self.spec.material_miracle_charges > 0 || self.state.material_miracle_left > 0 {
+            for &(cond, _) in &craft_sim::MATERIAL_MIRACLE_DIST {
+                flag |= cond.conditions_flag_bit();
+            }
+        }
+        Some(flag)
     }
 
     fn snap_observed_fields(&mut self, obs: &SynthesisObservation, lock_opening_cp: bool) {
@@ -1116,11 +1113,6 @@ impl ExpertStateTracker {
         }
         if let Some(cond) = obs.condition {
             self.state.condition = cond;
-            if !self.spec.conditions.tracks_sturdy_streak() || cond != CraftCondition::Sturdy {
-                self.state.sturdy_streak = 0;
-            }
-        } else if !self.spec.conditions.tracks_sturdy_streak() {
-            self.state.sturdy_streak = 0;
         }
         if let Some(ref ob) = obs.observed_buffs {
             self.sync_observed_buffs(ob);
@@ -1946,7 +1938,7 @@ impl ExpertStateTracker {
                     .map(|s| s.value.unwrap_or(45))
             };
             // 同工次内「奇迹之材」从 0 变为激活 → 优先归因给 MaterialMiracle，
-            // 绝不把奇迹之材触发的即时 6 球刷新误扣给 CarefulObservation 或置 sturdy_streak=1！
+            // 绝不把奇迹之材触发的即时 6 球刷新误扣给 CarefulObservation！
             if let Some(mm_secs) = obs_mm
                 && self.state.material_miracle_left == 0
             {
@@ -1955,7 +1947,6 @@ impl ExpertStateTracker {
                 self.state.material_miracle_charges =
                     self.state.material_miracle_charges.saturating_sub(1);
                 self.state.buffs.combo = craft_sim::ExpertCombo::None;
-                self.state.sturdy_streak = 0;
                 self.history.push(InferredStep {
                     from_step: self.state.step,
                     to_step: self.state.step,
@@ -2032,13 +2023,6 @@ impl ExpertStateTracker {
                 confidence: ActionConfidence::Exact,
             });
             detected = Some((ExpertAction::CarefulObservation, ActionConfidence::Exact));
-            // 设计变动为 h=0 新鲜重随：若新球为结实则置 streak = 1，否则清 0
-            self.state.sturdy_streak =
-                if self.spec.conditions.tracks_sturdy_streak() && cond == CraftCondition::Sturdy {
-                    1
-                } else {
-                    0
-                };
         }
 
         let Some(ref ob) = obs.observed_buffs else {
@@ -2100,31 +2084,6 @@ impl ExpertStateTracker {
         }
 
         detected
-    }
-
-    fn update_sturdy_streak_for_fallback(
-        &mut self,
-        prev_streak: u8,
-        step_diff: u16,
-        obs: &SynthesisObservation,
-    ) {
-        if !self.spec.conditions.tracks_sturdy_streak() {
-            self.state.sturdy_streak = 0;
-            return;
-        }
-        let next_cond = obs.condition.unwrap_or(CraftCondition::Normal);
-        if next_cond != CraftCondition::Sturdy {
-            self.state.sturdy_streak = 0;
-        } else if step_diff == 1 {
-            if self.state.condition == CraftCondition::Sturdy && prev_streak == 0 {
-                self.state.sturdy_streak = 2;
-            } else {
-                self.state.sturdy_streak = prev_streak.saturating_add(1).min(12);
-            }
-        } else {
-            // 多步跳帧未观测中间球色，置 0 以回退精确平稳后验 P(h=1 | y=Sturdy)
-            self.state.sturdy_streak = 0;
-        }
     }
 
     fn fallback_advance_ticks(&mut self, steps: u16) {

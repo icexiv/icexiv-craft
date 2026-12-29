@@ -24,7 +24,7 @@ use craft_sim::{
     UtilityWeights, ff14_hq_prob, unified_quality_utility,
 };
 
-use crate::neural::{CONDITION_ORDER, condition_index, encode_condition_probs};
+use crate::neural::{condition_index, encode_condition_probs};
 
 /// Total ICXV v1 feature dimension (`8 * f32x16`).
 pub const ICXV_FEATURE_DIM_V1: usize = 128;
@@ -85,19 +85,13 @@ fn log1p_u16_lut(n: u16, lut: &[f32], scale: f32) -> f32 {
 fn compute_normalized_next_dist(
     spec: &ExpertRecipeSpec,
     cond: CraftCondition,
-    sturdy_streak: u8,
     miracle_active: bool,
 ) -> [f32; 10] {
     let mut out = [0.0f32; 10];
-    let mut next_buf = [(CraftCondition::Normal, 0.0f32); 10];
-    let next_len = spec
-        .conditions
-        .write_next_distribution_with_streak_and_miracle(
-            cond,
-            sturdy_streak,
-            miracle_active,
-            &mut next_buf,
-        );
+    let mut next_buf = [(CraftCondition::Normal, 0.0f32); 11];
+    let next_len =
+        spec.conditions
+            .write_next_distribution_with_miracle(cond, miracle_active, &mut next_buf);
     let mut next_sum = 0.0f32;
     for &(c, prob) in &next_buf[..next_len] {
         let clamped = prob.max(0.0);
@@ -424,9 +418,7 @@ pub struct StaticFeatureContextV1 {
     inv_max_dur: f32,
     inv_max_cp: f32,
     next_dist_miracle: [f32; 10],
-    next_dist_by_cond: [[f32; 10]; 10],
-    next_dist_sturdy: [[f32; 10]; 17],
-    robust_belief_sturdy: [f32; 17],
+    next_dist_by_cond: [[f32; 10]; 11],
     params: FastAnalyticParams,
     is_multi_tier: bool,
     horizon_active_default: bool,
@@ -500,20 +492,11 @@ impl StaticFeatureContextV1 {
         template[126] = if horizon_active { 1.0 } else { 0.0 };
         template[127] = if is_multi_tier { 1.0 } else { 0.0 };
 
-        let next_dist_miracle = compute_normalized_next_dist(spec, CraftCondition::Normal, 0, true);
-        let mut next_dist_by_cond = [[0.0f32; 10]; 10];
-        for &cond in &CONDITION_ORDER {
-            let idx = condition_index(cond);
-            next_dist_by_cond[idx] = compute_normalized_next_dist(spec, cond, 0, false);
+        let next_dist_miracle = compute_normalized_next_dist(spec, CraftCondition::Normal, true);
+        let mut next_dist_by_cond = [[0.0f32; 10]; 11];
+        for cond in CraftCondition::ALL {
+            next_dist_by_cond[cond as usize] = compute_normalized_next_dist(spec, cond, false);
         }
-        let next_dist_sturdy: [[f32; 10]; 17] = std::array::from_fn(|streak| {
-            compute_normalized_next_dist(spec, CraftCondition::Sturdy, streak as u8, false)
-        });
-        let robust_belief_sturdy: [f32; 17] = std::array::from_fn(|streak| {
-            spec.conditions
-                .robust_belief_given_streak(CraftCondition::Sturdy, streak as u8)
-                .clamp(0.0, 1.0)
-        });
 
         let q_ref = q_ref_u32 as f32;
         Self {
@@ -548,8 +531,6 @@ impl StaticFeatureContextV1 {
             inv_max_cp: 1.0 / max_cp_f,
             next_dist_miracle,
             next_dist_by_cond,
-            next_dist_sturdy,
-            robust_belief_sturdy,
             params,
             is_multi_tier,
             horizon_active_default: horizon_active,
@@ -772,34 +753,32 @@ impl StaticFeatureContextV1 {
             .unwrap_or_else(|| ExpertSim::is_legal(state, spec, ExpertAction::TrainedEye));
         f[59] = if trained_eye_legal { 1.0 } else { 0.0 };
 
-        // ---- Group 5 [60..70): Current observed condition one-hot (10d) ----
+        // ---- Group 5 [60..70): Current observed condition one-hot (10d; Sturdy & Robust both map to f[65]) ----
         let cond_idx = condition_index(state.condition);
         f[60 + cond_idx] = 1.0;
 
         // ---- Group 6 [70..80): Next-step exact conditional transition distribution (10d) ----
-        let streak_idx = usize::from(state.sturdy_streak.min(16));
+        // Robust -> deterministic f[75]=1.0 (Sturdy); Sturdy -> fresh dist with p_S+p_R folded into f[75]
         let next_dist = if view.material_miracle_left > 0 {
             &self.next_dist_miracle
-        } else if state.condition == CraftCondition::Sturdy {
-            &self.next_dist_sturdy[streak_idx]
         } else {
-            &self.next_dist_by_cond[cond_idx]
+            &self.next_dist_by_cond[state.condition as usize]
         };
         f[70..80].copy_from_slice(next_dist);
 
-        // ---- Group 7 [80..90): Static marginal orb table (already in template) ----
+        // ---- Group 7 [80..90): Static stationary marginal orb table (already in template) ----
 
-        // ---- Group 8 [90..97): Log step / horizon / levels / expert / robust_b_k / can_hq ----
+        // ---- Group 8 [90..97): Log step / horizon / levels / expert / is_robust / can_hq ----
         f[90] = log1p_u16_lut(state.step, &luts.scale20, 20.0);
         f[91] = match view.max_steps_remaining {
             Some(rem) => log1p_u16_lut(rem, &luts.scale20, 20.0),
             None => 0.0,
         };
         // f[92], f[93], f[94] already in template
-        f[95] = if view.material_miracle_left > 0 || state.condition != CraftCondition::Sturdy {
-            0.0
+        f[95] = if view.material_miracle_left == 0 && state.condition == CraftCondition::Robust {
+            1.0
         } else {
-            self.robust_belief_sturdy[streak_idx]
+            0.0
         };
         if let Some(can_hq) = view.can_hq {
             f[96] = if can_hq { 1.0 } else { 0.0 };
@@ -1164,7 +1143,7 @@ fn lagrangian_progress_ub(
     let cond = state.condition;
     let step0_malleable = cond == CraftCondition::Malleable;
     let step0_pliant = cond == CraftCondition::Pliant;
-    let step0_sturdy = cond == CraftCondition::Sturdy;
+    let step0_sturdy = matches!(cond, CraftCondition::Sturdy | CraftCondition::Robust);
     let step0_primed = cond == CraftCondition::Primed;
     let ven_mult = if p.job_level >= 15 { 1.5f32 } else { 1.0f32 };
 
@@ -1370,10 +1349,10 @@ fn bounded_greedy_finish_steps(
                 }
             }
         }
-        let next_cond = if cur.condition == CraftCondition::GoodOmen {
-            CraftCondition::Good
-        } else {
-            CraftCondition::Normal
+        let next_cond = match cur.condition {
+            CraftCondition::GoodOmen => CraftCondition::Good,
+            CraftCondition::Robust => CraftCondition::Sturdy,
+            _ => CraftCondition::Normal,
         };
         let chosen = pick_lightweight_progress_action(&cur, spec, p, prog_rem)?;
         let out = ExpertSim::apply_step(&cur, spec, chosen, true, next_cond)?;

@@ -1143,3 +1143,155 @@ async fn retention_loop_runs_sweeps_survives_errors_and_exits_immediately_on_shu
         .unwrap();
     assert!(storage_slow.prune_calls().is_empty());
 }
+
+#[test]
+fn accepts_11state_robust_condition_and_legacy_v010_v011_payloads() {
+    // 1. New 11-state payload containing CraftCondition::Robust -> Sturdy
+    let step_robust = TelemetryStep {
+        step: 1,
+        condition: craft_sim::CraftCondition::Robust,
+        progress: 0,
+        quality: 0,
+        durability: 60,
+        cp: 764,
+        buffs_mask: 0,
+        recommended_action: Some(craft_sim::ExpertAction::PreparatoryTouch),
+        inferred_actual_action: Some(craft_sim::ExpertAction::PreparatoryTouch),
+        action_conf: TelemetryActionConf::Exact,
+        action_succeeded: Some(true),
+        is_terminal: false,
+        top1_winrate: Some(0.96),
+        root_u: Some(0.96),
+        root_est_steps: Some(15.0),
+        physics_residual_ok: true,
+    };
+    let step_sturdy = TelemetryStep {
+        step: 2,
+        condition: craft_sim::CraftCondition::Sturdy,
+        durability: 50,
+        ..step_robust.clone()
+    };
+    let step_normal = TelemetryStep {
+        step: 3,
+        condition: craft_sim::CraftCondition::Normal,
+        durability: 45,
+        ..step_robust.clone()
+    };
+    let report = CraftTelemetryReportV1::build(TelemetryReportInput {
+        session_id: None,
+        install_id: None,
+        app_version: "0.1.2".to_string(),
+        platform: "linux-x86_64".to_string(),
+        model: TelemetryModelInfo::sanitized("craft-rl-v1", 1, "89c2706b"),
+        solver: TelemetrySolverInfo {
+            mode: TelemetrySolverMode::RlPuct,
+            strategy: TelemetrySolverStrategy::Auto,
+            speed_pref: 0.5,
+            budget_ms: 20,
+            threads: 4,
+            cpu_isa: TelemetryCpuIsa::Avx2,
+            mean_step_ms: 19.5,
+            mean_sims_per_step: 2200,
+        },
+        recipe: TelemetryRecipeInfo {
+            recipe_id: Some(38251),
+            rlvl: 776,
+            conditions_flag: 1523,
+            is_expert: true,
+            is_collectable: false,
+            splendorous_175: false,
+            cosmic_steady_hand_charges: 0,
+            initial_quality: 0,
+            max_progress: 11250,
+            max_quality: 31520,
+            max_durability: 60,
+            goal_mode: TelemetryGoalMode::HardThreshold,
+            collectible_thresholds: [31500, 31500, 31500],
+            material_miracle_charges: 0,
+        },
+        crafter: TelemetryCrafterInfo {
+            job_id: 5,
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            specialist: true,
+            available_actions_mask: 0,
+        },
+        steps: vec![step_robust, step_sturdy.clone(), step_normal.clone()],
+        status: TelemetryOutcomeStatus::Completed,
+        final_progress: 11250,
+        final_quality: 31520,
+        total_steps: 3,
+        advancing_steps_override: Some(3),
+    });
+    let batch = sample_batch(vec![report], None);
+    let json = serde_json::to_string(&batch).unwrap();
+    assert!(json.contains("\"Robust\""));
+    let rows = icexiv_craft_telemetry::validation::parse_and_validate_batch(&json)
+        .expect("server must accept 11-state Robust telemetry payload");
+    assert_eq!(rows.len(), 1);
+    let decoded_steps =
+        icexiv_craft_telemetry::validation::decompress_steps(&rows[0].trace_gz).unwrap();
+    assert_eq!(decoded_steps[0].condition, craft_sim::CraftCondition::Robust);
+    assert_eq!(decoded_steps[1].condition, craft_sim::CraftCondition::Sturdy);
+
+    // 2. Legacy v0.1.0 / v0.1.1 payload with only 10-state conditions and legacy sturdy_streak bits 54..=57 set
+    let legacy_step = TelemetryStep {
+        buffs_mask: (3u64 << 54),
+        ..step_sturdy
+    };
+    let legacy_report = CraftTelemetryReportV1::build(TelemetryReportInput {
+        session_id: None,
+        install_id: None,
+        app_version: "0.1.1".to_string(),
+        platform: "windows-x86_64".to_string(),
+        model: TelemetryModelInfo::sanitized("craft-rl-v1", 1, "89c2706b"),
+        solver: TelemetrySolverInfo {
+            mode: TelemetrySolverMode::RlPuct,
+            strategy: TelemetrySolverStrategy::Auto,
+            speed_pref: 0.5,
+            budget_ms: 20,
+            threads: 4,
+            cpu_isa: TelemetryCpuIsa::Avx2,
+            mean_step_ms: 19.5,
+            mean_sims_per_step: 2200,
+        },
+        recipe: TelemetryRecipeInfo {
+            recipe_id: Some(38251),
+            rlvl: 776,
+            conditions_flag: 1523,
+            is_expert: true,
+            is_collectable: false,
+            splendorous_175: false,
+            cosmic_steady_hand_charges: 0,
+            initial_quality: 0,
+            max_progress: 11250,
+            max_quality: 31520,
+            max_durability: 60,
+            goal_mode: TelemetryGoalMode::HardThreshold,
+            collectible_thresholds: [31500, 31500, 31500],
+            material_miracle_charges: 0,
+        },
+        crafter: TelemetryCrafterInfo {
+            job_id: 5,
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            specialist: true,
+            available_actions_mask: 0,
+        },
+        steps: vec![legacy_step.clone(), legacy_step, step_normal],
+        status: TelemetryOutcomeStatus::Completed,
+        final_progress: 11250,
+        final_quality: 31520,
+        total_steps: 3,
+        advancing_steps_override: Some(3),
+    });
+    let legacy_batch = sample_batch(vec![legacy_report], None);
+    let legacy_json = serde_json::to_string(&legacy_batch).unwrap();
+    let legacy_rows = icexiv_craft_telemetry::validation::parse_and_validate_batch(&legacy_json)
+        .expect("server must remain backward-compatible with v0.1.0/v0.1.1 payloads");
+    assert_eq!(legacy_rows.len(), 1);
+}

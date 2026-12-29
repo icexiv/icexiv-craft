@@ -1972,7 +1972,6 @@ mod tests {
             steady_hand_charges: 0,
             material_miracle_left: 0,
             material_miracle_charges: 0,
-            sturdy_streak: 0,
             physics_residual_ok: true,
             inferred_action: Some(ExpertAction::MuscleMemory),
             inferred_action_confidence: Some(craft_session::ActionConfidence::Exact),
@@ -2993,15 +2992,15 @@ mod tests {
                 !s.live.recommendations.is_empty(),
                 "solver must produce live recommendations after switching to {cond:?}"
             );
-            // Switching to Pliant (高效) must halve CP costs (or stay <= normal)
-            if cond == CraftCondition::Sturdy {
+            // Switching to Robust (强韧) must be tracked natively and solve cleanly
+            if cond == CraftCondition::Robust {
                 assert_eq!(
                     s.sim_sandbox
                         .as_ref()
                         .and_then(|sb| sb.state)
-                        .map(|st| st.sturdy_streak),
-                    Some(1),
-                    "switching to Sturdy on CN 7.55 waterway must sync sturdy_streak = 1"
+                        .map(|st| st.condition),
+                    Some(CraftCondition::Robust),
+                    "switching to Robust on CN 7.55 waterway must sync CraftCondition::Robust"
                 );
             }
         }
@@ -3031,27 +3030,24 @@ mod tests {
         use crate::runtime::CharacterStatsSyncResult;
         use crate::theme::{condition_effect_cn, condition_label_cn};
 
-        // 1. All 10 craft conditions have exact CN labels & mechanism hover descriptions
-        let all_conds = [
-            CraftCondition::Normal,
-            CraftCondition::Good,
-            CraftCondition::Excellent,
-            CraftCondition::Poor,
-            CraftCondition::Centered,
-            CraftCondition::Sturdy,
-            CraftCondition::Pliant,
-            CraftCondition::Malleable,
-            CraftCondition::Primed,
-            CraftCondition::GoodOmen,
-        ];
-        for c in all_conds {
-            assert!(!condition_label_cn(c).is_empty());
+        // 1. All 11 craft conditions have verbatim CN 7.55 EXD labels & hover descriptions
+        for c in CraftCondition::ALL {
+            assert_eq!(condition_label_cn(c), c.name_cn());
             assert!(!condition_effect_cn(c).is_empty());
         }
-        assert_eq!(condition_label_cn(CraftCondition::Normal), "普通");
-        assert_eq!(condition_label_cn(CraftCondition::GoodOmen), "良兆");
+        assert_eq!(condition_label_cn(CraftCondition::Normal), "通常");
+        assert_eq!(condition_label_cn(CraftCondition::GoodOmen), "好兆头");
+        assert_eq!(condition_label_cn(CraftCondition::Robust), "强韧");
+        assert_eq!(condition_effect_cn(CraftCondition::Normal), "通常状态。");
         assert!(condition_effect_cn(CraftCondition::Good).contains("1.75"));
-        assert!(condition_effect_cn(CraftCondition::GoodOmen).contains("高品质"));
+        assert_eq!(
+            condition_effect_cn(CraftCondition::GoodOmen),
+            "下个工次必定出现高品质状态。"
+        );
+        assert_eq!(
+            condition_effect_cn(CraftCondition::Robust),
+            "耐久消耗减半，下个工次必定出现结实状态。"
+        );
 
         // 2. Manual stats override is strictly decoupled from background auto-sync
         let mut s = AppState::audit_live_state(false, false);
@@ -8236,7 +8232,6 @@ mod tests {
                     durability: 60u16.saturating_sub(step * 5),
                     cp: 764u16.saturating_sub(step * 18),
                     buffs_mask: 0,
-                    sturdy_streak: 0,
                     physics_residual_ok: true,
                     inferred_action: Some(ExpertAction::BasicSynthesis),
                     inferred_action_confidence: Some(telemetry::ActionConfidence::Exact),
@@ -8421,7 +8416,6 @@ mod tests {
                 steady_hand_charges: 1,
                 material_miracle_left: 43,
                 material_miracle_charges: 2,
-                sturdy_streak: 3,
                 physics_residual_ok: true,
                 inferred_action: Some(actual),
                 inferred_action_confidence: Some(craft_session::ActionConfidence::Exact),
@@ -8527,7 +8521,6 @@ mod tests {
         assert_eq!(dec_extras.steady_hand_charges, 1);
         assert_eq!(dec_extras.material_miracle_left, 43);
         assert_eq!(dec_extras.material_miracle_charges, 2);
-        assert_eq!(dec_extras.sturdy_streak, 3);
 
         let json = serde_json::to_string(&rep).expect("serialize");
         telemetry::validate_zero_pii_json(&json).expect("zero PII");

@@ -10,7 +10,7 @@
 //! 1. `Lv50To64NoManip` (`60`): Lv50–64 without Manipulation boundary
 //! 2. `Lv65To89Historical` (`60`): Lv65–89 historical normal + expert
 //! 3. `UndergearedFourBallSpecial` (`60`): Under-geared 4-ball + Rapid / FinalAppraisal boundary
-//! 4. `DiverseExpertRobustAndNoHmm` (`80`): Diverse experts (40 continuous `RobustHmm` + 40 non-HMM)
+//! 4. `DiverseExpertRobustAndNoHmm` (`80`): Diverse experts (40 continuous 11-state `Robust` + 40 non-Robust)
 //! 5. `FragileDurability` (`60`): Fragile durability `D ∈ {20, 25, 30, 35, 40, 45}`
 //! 6. `CosmicDualDutyActions` (`60`): Cosmic dual duty actions SSH (`1..=4`) & MM (`1..=4`)
 //! 7. `MultiTierVsTopTierElasticity` (`60`): 30 paired same-seed contrasts (MultiTier vs TopTier + `u` elasticity)
@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 use crate::curriculum_v1::{
     CleanCatalogEntry, CleanExdCatalog, CurriculumTaskV1, CurriculumWing, LevelTier, MechanicTags,
     UtilityCorner, instantiate_clean_exd_entry, is_spec_bench56_holdout,
-    is_spec_val_ood_v1_reserved, sample_continuous_robust_hmm, sample_standard_orb_dynamics,
-    sanitize_val_ood_synthetic_key,
+    is_spec_val_ood_v1_reserved, sample_continuous_robust_orb_dynamics,
+    sample_standard_orb_dynamics, sanitize_val_ood_synthetic_key,
 };
 use crate::features::UtilityWeights;
 use crate::rng::FastRng;
@@ -51,7 +51,7 @@ pub enum ValOodBucket {
     Lv65To89Historical,
     /// 3) Under-geared 4-ball + Rapid/FinalAppraisal boundary (60)
     UndergearedFourBallSpecial,
-    /// 4) Diverse experts with continuous RobustHmm and non-HMM (80)
+    /// 4) Diverse experts with continuous 11-state Robust and non-Robust flags (80)
     DiverseExpertRobustAndNoHmm,
     /// 5) Fragile durability D20–D45 (60)
     FragileDurability,
@@ -613,7 +613,7 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
         );
     }
 
-    // ── Bucket 4 (80): Diverse experts (40 continuous RobustHmm + 40 non-HMM LegacyIid) ──
+    // ── Bucket 4 (80): Diverse experts (40 continuous 11-state Robust + 40 non-Robust LegacyIid) ──
     for idx in 0..80usize {
         let ep_seed = mix_ep_seed(ep_seed_base, 4000 + idx as u64);
         let use_hmm = idx < 40;
@@ -628,14 +628,14 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
             rng.gen_range_i32(710, 805) as u16
         };
         let conds = if use_hmm {
-            // Diverse non-1523 RobustHmm with continuous (p_S, p_R)
+            // Diverse non-1523 11-state Robust with continuous (p_S, p_R)
             let flag = match idx % 4 {
-                0 => Some(1491u16), // Robust + GoodOmen, no Centered
+                0 => Some(1491u16), // Robust without fresh Sturdy
                 1 => Some(1971u16), // Robust + GoodOmen + Pliant + Primed
-                2 => None,          // Random subset RobustHmm
+                2 => None,          // Random subset Robust
                 _ => Some(WATERWAY_CONDITIONS_FLAG),
             };
-            sample_continuous_robust_hmm(flag, &mut rng)
+            sample_continuous_robust_orb_dynamics(flag, &mut rng)
         } else {
             // Strictly non-HMM LegacyIid across diverse EXD flags + Dirichlet
             let (_, flag) =
@@ -709,7 +709,7 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
         let rlvl = 743 + (idx % 16) as u16;
         let conds = if is_expert {
             if idx % 4 == 0 {
-                sample_continuous_robust_hmm(None, &mut rng)
+                sample_continuous_robust_orb_dynamics(None, &mut rng)
             } else {
                 let flag = [995u16, 499, 435, 1011][(idx / 2) % 4];
                 perturb_conditions_dirichlet(
@@ -789,7 +789,7 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
         let conds = if is_expert {
             let flag = [995u16, 515, 499, 1011, 1523][idx % 5];
             if flag == 1523 {
-                sample_continuous_robust_hmm(Some(flag), &mut rng)
+                sample_continuous_robust_orb_dynamics(Some(flag), &mut rng)
             } else {
                 ConditionWeights::from_conditions_flag(flag)
             }
@@ -995,7 +995,7 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
         let rlvl = 820 + (idx as u16) * 2;
         let conds = if is_expert {
             if idx % 2 == 0 {
-                sample_continuous_robust_hmm(None, &mut rng)
+                sample_continuous_robust_orb_dynamics(None, &mut rng)
             } else {
                 let flag = [1011u16, 995, 1491, 499][idx % 4];
                 perturb_conditions_dirichlet(

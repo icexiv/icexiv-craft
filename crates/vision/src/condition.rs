@@ -9,8 +9,8 @@ use crate::text_match::{
     best_shift_zncc, rasterize_text_template, resample_bilinear, shared_cjk_font,
 };
 
-/// 全部 10 种 FF14 标准与高难制作状态（固定索引顺序，便于向量化打分）
-pub const ALL_CONDITIONS: [CraftCondition; 10] = [
+/// 全部 11 种 FF14 标准与高难可观测制作状态（固定索引顺序，便于向量化打分）
+pub const ALL_CONDITIONS: [CraftCondition; 11] = [
     CraftCondition::Normal,
     CraftCondition::Good,
     CraftCondition::Excellent,
@@ -21,6 +21,7 @@ pub const ALL_CONDITIONS: [CraftCondition; 10] = [
     CraftCondition::Malleable,
     CraftCondition::Primed,
     CraftCondition::GoodOmen,
+    CraftCondition::Robust,
 ];
 
 fn condition_index(cond: CraftCondition) -> usize {
@@ -35,10 +36,11 @@ fn condition_index(cond: CraftCondition) -> usize {
         CraftCondition::Malleable => 7,
         CraftCondition::Primed => 8,
         CraftCondition::GoodOmen => 9,
+        CraftCondition::Robust => 10,
     }
 }
 
-/// FF14 国服状态封闭词表条目（`GoodOmen` 同时兼容「良兆」与「好兆头」两种译名）
+/// FF14 国服状态封闭词表条目（`GoodOmen` 同时兼容官方「好兆头」与旧译「良兆」）
 #[derive(Debug, Clone, Copy)]
 struct VocabEntry {
     condition: CraftCondition,
@@ -60,6 +62,11 @@ const CONDITION_VOCAB: &[VocabEntry] = &[
     VocabEntry {
         condition: CraftCondition::Sturdy,
         label: "结实",
+        char_count: 2,
+    },
+    VocabEntry {
+        condition: CraftCondition::Robust,
+        label: "强韧",
         char_count: 2,
     },
     VocabEntry {
@@ -161,7 +168,7 @@ pub struct ConditionTextAnalysis {
     pub used_template_matching: bool,
     /// 按 `ALL_CONDITIONS` 顺序存储的各状态最佳模板 ZNCC 分数（无模板时为 0）
     #[serde(skip)]
-    pub condition_template_scores: [f32; 10],
+    pub condition_template_scores: [f32; 11],
     /// 状态文字核心是否为高饱和暖金色（FF14 特殊高亮状态特征，用于弱化与白字「通常」/暗字「低品质」的误混）
     #[serde(skip)]
     pub text_is_warm_gold: bool,
@@ -250,6 +257,8 @@ pub fn parse_condition_text(text: &str) -> Option<CraftCondition> {
         Some(CraftCondition::Malleable)
     } else if t.contains("长持续") || lower.contains("primed") {
         Some(CraftCondition::Primed)
+    } else if t.contains("强韧") || lower.contains("robust") {
+        Some(CraftCondition::Robust)
     } else if t.contains("好兆头") || t.contains("良兆") || lower.contains("good omen") {
         Some(CraftCondition::GoodOmen)
     } else {
@@ -533,12 +542,12 @@ pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
     }
 }
 
-/// 根据状态球 HSV 特征计算全部 10 种状态的连续软似然分数（`[0.0, 1.0]`）。
-/// 相邻色相（如蓝系的 `Sturdy` / `Malleable`、暖色系的 `GoodOmen` / `Centered`）保留平滑重叠权重，
-/// 供联合分类器结合 `condition_text` 字数与模板匹配精准消歧。
-pub fn orb_condition_likelihoods(orb: &OrbClassification) -> [f32; 10] {
+/// 根据状态球 HSV 特征计算全部 11 种状态的连续软似然分数（`[0.0, 1.0]`）。
+/// 相邻色相（如蓝系的 `Sturdy` / `Robust` / `Malleable`、暖色系的 `GoodOmen` / `Centered`）保留平滑重叠权重，
+/// 其中 `Robust`（强韧）与 `Sturdy`（结实）共享天蓝球原型 `(202°, 28°)`，由联合分类器结合中文模板 ZNCC 精准消歧。
+pub fn orb_condition_likelihoods(orb: &OrbClassification) -> [f32; 11] {
     let s = orb.stats;
-    let mut scores = [0.02f32; 10];
+    let mut scores = [0.02f32; 11];
 
     // 1. 低品质（暗球）
     let poor_score = if s.peak_value < 0.56 || s.bright_ratio < 0.06 {
@@ -574,7 +583,7 @@ pub fn orb_condition_likelihoods(orb: &OrbClassification) -> [f32; 10] {
     };
     scores[condition_index(CraftCondition::Normal)] = normal_score;
 
-    // 4. 其余 7 种彩色状态球：饱和度因子 × 色相高斯核（蓝系刻意给予较宽容 sigma 便于文字消歧）
+    // 4. 其余 8 种彩色状态球：饱和度因子 × 色相高斯核（`Robust` 与 `Sturdy` 共享天蓝球原型）
     let chromatic_gate = if s.peak_value < 0.52 || s.bright_ratio < 0.05 {
         0.08
     } else if exc_score >= 0.78 {
@@ -589,6 +598,7 @@ pub fn orb_condition_likelihoods(orb: &OrbClassification) -> [f32; 10] {
         (CraftCondition::Centered, 58.0, 20.0),
         (CraftCondition::Pliant, 122.0, 34.0),
         (CraftCondition::Sturdy, 202.0, 28.0),
+        (CraftCondition::Robust, 202.0, 28.0),
         (CraftCondition::Malleable, 232.0, 28.0),
         (CraftCondition::Primed, 288.0, 28.0),
     ];
@@ -600,9 +610,13 @@ pub fn orb_condition_likelihoods(orb: &OrbClassification) -> [f32; 10] {
         scores[condition_index(cond)] = sc;
     }
 
-    // 保证主分类胜出者在球色似然中不低于其置信度下界
+    // 保证主分类胜出者在球色似然中不低于其置信度下界（`Robust` 与 `Sturdy` 同色，保持对称下界）
     let primary_idx = condition_index(orb.condition);
     scores[primary_idx] = scores[primary_idx].max(orb.confidence * 0.92);
+    if orb.condition == CraftCondition::Sturdy {
+        let robust_idx = condition_index(CraftCondition::Robust);
+        scores[robust_idx] = scores[robust_idx].max(orb.confidence * 0.92);
+    }
     scores
 }
 
@@ -831,7 +845,7 @@ fn analyze_condition_text_inner(
     // 5. 封闭词表中文模板归一化互相关（ZNCC）
     let mut top_candidate = None;
     let mut second_candidate = None;
-    let mut condition_template_scores = [0.0f32; 10];
+    let mut condition_template_scores = [0.0f32; 11];
     let mut used_template_matching = false;
 
     if enable_templates && let Some(bank) = get_template_bank() {
@@ -915,16 +929,48 @@ fn analyze_condition_text_inner(
     })
 }
 
+/// 根据可选 `ConditionsFlag` 构建 11 态合法可观测掩码（`None` 或 `Some(0)` 表示全部放行）。
+///
+/// 关键游戏规则：若 `bit 10 (Robust)` 置位，即便 `bit 5 (Sturdy)` 未置位（如 `1363`/`1491`），
+/// `Sturdy` 仍作为 `Robust` 的下一回合确定性后继合法可观测，由 [`CraftCondition::is_observable_under_flag`] 保证。
+pub fn observable_condition_mask(conditions_flag: Option<u16>) -> [bool; 11] {
+    let Some(flag) = conditions_flag.filter(|&f| f != 0) else {
+        return [true; 11];
+    };
+    let mut mask = [false; 11];
+    let mut any = false;
+    for (idx, &cond) in ALL_CONDITIONS.iter().enumerate() {
+        if cond.is_observable_under_flag(flag) {
+            mask[idx] = true;
+            any = true;
+        }
+    }
+    if !any {
+        return [true; 11];
+    }
+    mask
+}
+
 /// 联合分类器：融合 `condition_orb` HSV + `condition_text` 视觉特征（字数/宽长比 + 封闭词表中文模板 ZNCC）
-/// + 可选外部 `ConditionTextHint`，输出全部 10 种 FF14 状态的高置信识别结果。
+/// + 可选外部 `ConditionTextHint`，输出全部 11 种 FF14 可观测状态的高置信识别结果。
 pub fn classify_condition_joint(
     orb_rgba: &RgbaImage,
     text_rgba: Option<&RgbaImage>,
     text_hint: Option<&ConditionTextHint>,
 ) -> ConditionClassification {
+    classify_condition_joint_with_flag(orb_rgba, text_rgba, text_hint, None)
+}
+
+/// 支持可选配方 `ConditionsFlag` 候选掩码过滤的联合分类器。
+pub fn classify_condition_joint_with_flag(
+    orb_rgba: &RgbaImage,
+    text_rgba: Option<&RgbaImage>,
+    text_hint: Option<&ConditionTextHint>,
+    conditions_flag: Option<u16>,
+) -> ConditionClassification {
     let orb = classify_condition_orb(orb_rgba);
     let text = text_rgba.and_then(analyze_condition_text);
-    fuse_condition_signals(orb, text, text_hint)
+    fuse_condition_signals_with_flag(orb, text, text_hint, conditions_flag)
 }
 
 /// 融合已提取的状态球分类、文字视觉分析与可选外部文本提示（便于离线与无字体降级测试直接调用）
@@ -933,8 +979,49 @@ pub fn fuse_condition_signals(
     text: Option<ConditionTextAnalysis>,
     text_hint: Option<&ConditionTextHint>,
 ) -> ConditionClassification {
+    fuse_condition_signals_with_flag(orb, text, text_hint, None)
+}
+
+/// 支持可选配方 `ConditionsFlag` 候选掩码过滤的信号融合函数。
+pub fn fuse_condition_signals_with_flag(
+    orb: OrbClassification,
+    text: Option<ConditionTextAnalysis>,
+    text_hint: Option<&ConditionTextHint>,
+    conditions_flag: Option<u16>,
+) -> ConditionClassification {
+    let allowed = observable_condition_mask(conditions_flag);
+    let orb_scores = orb_condition_likelihoods(&orb);
+
     let Some(ref text_analysis) = text else {
-        let (cond, conf) = verify_condition_with_text(orb, text_hint);
+        let (raw_cond, raw_conf) = verify_condition_with_text(orb, text_hint);
+        if allowed[condition_index(raw_cond)] {
+            return ConditionClassification {
+                condition: raw_cond,
+                confidence: raw_conf,
+                orb,
+                text: None,
+            };
+        }
+        // 若无文字时球主判不在当前配方合法候选集内，则从合法候选中取球似然（+提示）最高者
+        let mut best_idx = None;
+        let mut best_score = f32::NEG_INFINITY;
+        for (idx, &cond) in ALL_CONDITIONS.iter().enumerate() {
+            if !allowed[idx] {
+                continue;
+            }
+            let mut sc = orb_scores[idx];
+            if let Some(hint) = text_hint
+                && hint.parsed == Some(cond)
+            {
+                sc += hint.confidence * 0.45;
+            }
+            if sc > best_score {
+                best_score = sc;
+                best_idx = Some(idx);
+            }
+        }
+        let cond = best_idx.map_or(raw_cond, |i| ALL_CONDITIONS[i]);
+        let conf = best_score.clamp(0.45, 0.95);
         return ConditionClassification {
             condition: cond,
             confidence: conf,
@@ -943,44 +1030,56 @@ pub fn fuse_condition_signals(
         };
     };
 
-    let orb_scores = orb_condition_likelihoods(&orb);
     let len_scores = char_count_likelihoods(text_analysis);
 
     // 判断模板匹配置信度：
-    // 与所有“球色未排除的合理竞争者”（orb_scores[j] >= 0.12 或为球主判）计算有效边际，
-    // 防止共用“品质”二字的「高品质」vs「低品质」在亮球场景下误拉低边际。
+    // 仅在合法候选集内找 Top-1 与“球色未排除的合理竞争者”（orb_scores[j] >= 0.12 或为球主判）计算有效边际，
+    // 防止共用“品质”二字的「高品质」vs「低品质」在亮球场景下或被配方掩码排除的候选误拉低边际。
     let orb_primary_idx = condition_index(orb.condition);
-    let top_tmpl_score = text_analysis
-        .top_candidate
-        .as_ref()
-        .map(|c| c.score)
-        .unwrap_or(0.0);
-    let effective_tmpl_margin = if let Some(top) = &text_analysis.top_candidate {
-        let top_idx = condition_index(top.condition);
+    let mut best_allowed_tmpl: Option<(usize, f32)> = None;
+    let mut second_allowed_tmpl = 0.0f32;
+    if text_analysis.used_template_matching {
+        for (idx, &sc) in text_analysis.condition_template_scores.iter().enumerate() {
+            if !allowed[idx] {
+                continue;
+            }
+            match best_allowed_tmpl {
+                None => best_allowed_tmpl = Some((idx, sc)),
+                Some((_bi, bsc)) if sc > bsc => {
+                    second_allowed_tmpl = bsc;
+                    best_allowed_tmpl = Some((idx, sc));
+                }
+                Some((bi, _)) if idx != bi && sc > second_allowed_tmpl => {
+                    second_allowed_tmpl = sc;
+                }
+                _ => {}
+            }
+        }
+    }
+    let top_tmpl_score = best_allowed_tmpl.map(|(_, s)| s).unwrap_or(0.0);
+    let effective_tmpl_margin = if let Some((top_idx, top_score)) = best_allowed_tmpl {
         let mut best_rival: Option<f32> = None;
         for (j, &sc) in text_analysis.condition_template_scores.iter().enumerate() {
-            if j == top_idx {
+            if j == top_idx || !allowed[j] {
                 continue;
             }
             if orb_scores[j] >= 0.12 || j == orb_primary_idx {
                 best_rival = Some(best_rival.map_or(sc, |b| b.max(sc)));
             }
         }
-        let rival = best_rival.unwrap_or_else(|| {
-            text_analysis
-                .second_candidate
-                .as_ref()
-                .map(|c| c.score)
-                .unwrap_or(0.0)
-        });
-        (top.score - rival).max(0.0)
+        let rival = best_rival.unwrap_or(second_allowed_tmpl);
+        (top_score - rival).max(0.0)
     } else {
         0.0
     };
     let has_strong_tmpl = text_analysis.used_template_matching && top_tmpl_score >= 0.35;
 
-    let mut combined = [0.0f32; 10];
+    let mut combined = [0.0f32; 11];
     for (idx, &cond) in ALL_CONDITIONS.iter().enumerate() {
+        if !allowed[idx] {
+            combined[idx] = -1.0;
+            continue;
+        }
         let o = orb_scores[idx];
         let l = len_scores[idx];
 
@@ -989,8 +1088,8 @@ pub fn fuse_condition_signals(
             // 将 ZNCC 映射到 [0.02, 1.0]
             let t = ((raw_t - 0.10) / 0.72).clamp(0.02, 1.0);
             // 球色 × 字数结构门控 + 中文封闭词表模板 ZNCC：
-            // 当中文模板高度确信且显著领先于球色候选（如「高品质」压倒闪动误判的「长持续」），
-            // 由中文词表主导决策，绝不让单帧脉冲偏色的状态球盖过旁边的中文大字。
+            // 当中文模板高度确信且显著领先于球色候选（如「高品质」压倒闪动误判的「长持续」，
+            // 或「强韧」与「结实」共享天蓝球但 ZNCC 边际显著领先），由中文词表主导决策。
             let orb_len = o * (0.28 + 0.72 * l);
             let tmpl_w = if top_tmpl_score >= 0.52 && effective_tmpl_margin >= 0.08 {
                 0.65
@@ -1022,11 +1121,14 @@ pub fn fuse_condition_signals(
         combined[idx] = score;
     }
 
-    let mut best_idx = 0usize;
+    let mut best_idx = allowed.iter().position(|&ok| ok).unwrap_or(0);
     let mut second_score = 0.0f32;
     for (i, &sc) in combined.iter().enumerate() {
+        if !allowed[i] {
+            continue;
+        }
         if sc > combined[best_idx] {
-            second_score = combined[best_idx];
+            second_score = combined[best_idx].max(0.0);
             best_idx = i;
         } else if i != best_idx && sc > second_score {
             second_score = sc;
@@ -1034,10 +1136,12 @@ pub fn fuse_condition_signals(
     }
 
     let best_cond = ALL_CONDITIONS[best_idx];
-    let best_score = combined[best_idx];
+    let best_score = combined[best_idx].max(0.0);
     let margin = (best_score - second_score).max(0.0);
     let mut conf = (0.55 + best_score * 0.30 + margin * 0.45).clamp(0.45, 0.99);
-    if best_cond == orb.condition && len_scores[best_idx] >= 0.85 {
+    let orb_matches = best_cond == orb.condition
+        || (best_cond == CraftCondition::Robust && orb.condition == CraftCondition::Sturdy);
+    if orb_matches && len_scores[best_idx] >= 0.85 {
         conf = (conf + 0.05).clamp(0.45, 0.99);
     }
 
@@ -1049,9 +1153,9 @@ pub fn fuse_condition_signals(
     }
 }
 
-/// 根据 `condition_text` 观测到的字数与物理宽长比，计算 10 种状态的字长结构兼容性（`[0.03, 1.0]`）
-fn char_count_likelihoods(text: &ConditionTextAnalysis) -> [f32; 10] {
-    let mut out = [0.05f32; 10];
+/// 根据 `condition_text` 观测到的字数与物理宽长比，计算 11 种状态的字长结构兼容性（`[0.03, 1.0]`）
+fn char_count_likelihoods(text: &ConditionTextAnalysis) -> [f32; 11] {
+    let mut out = [0.05f32; 11];
     let est = text.estimated_char_count;
     let ar = text.aspect_ratio;
     let conf = text.char_count_confidence;
@@ -1062,6 +1166,7 @@ fn char_count_likelihoods(text: &ConditionTextAnalysis) -> [f32; 10] {
             CraftCondition::Normal
             | CraftCondition::Centered
             | CraftCondition::Sturdy
+            | CraftCondition::Robust
             | CraftCondition::Pliant => &[2],
             CraftCondition::GoodOmen => &[2, 3],
             CraftCondition::Good
@@ -1311,7 +1416,7 @@ fn build_template_bank() -> Option<TemplateBank> {
             templates.push(t);
         }
     }
-    if templates.len() >= 10 {
+    if templates.len() >= 11 {
         Some(TemplateBank { templates })
     } else {
         None

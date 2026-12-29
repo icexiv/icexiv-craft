@@ -264,7 +264,6 @@ fn sample_history_steps(step_count: usize, seed: u32) -> Vec<HistoryStep> {
             durability: 60u16.saturating_sub(((i % 6) as u16) * 5),
             cp: 764u16.saturating_sub((i as u16) * 18),
             buffs_mask: encode_buffs_mask(&ExpertBuffs::default(), 0),
-            sturdy_streak: if i % 3 == 1 { 1 } else { 0 },
             physics_residual_ok: i % 2 == 0,
             inferred_action: Some(ExpertAction::PreparatoryTouch),
             inferred_action_confidence: Some(telemetry::ActionConfidence::Exact),
@@ -445,7 +444,6 @@ fn physics_residual_ok_and_clean_transition_count_from_craft_log() {
         buffs: ExpertBuffs::default(),
         steady_hand_left: 0,
         steady_hand_charges: 0,
-        sturdy_streak: 0,
         material_miracle_left: 0,
         material_miracle_charges: 0,
     };
@@ -1331,10 +1329,9 @@ fn history_step_legacy_trace_gz_backward_compat_and_new_fields_roundtrip() {
             durability: 60,
             cp: 764,
             buffs_mask: 0,
-            sturdy_streak: 0,
             physics_residual_ok: true,
             inferred_action: Some(ExpertAction::QuickInnovation),
-            inferred_action_confidence: Some(ActionConfidence::Exact),
+            inferred_action_confidence: Some(telemetry::ActionConfidence::Exact),
             action_succeeded: Some(true),
             is_terminal: false,
             terminal_inferred: false,
@@ -1357,7 +1354,6 @@ fn history_step_legacy_trace_gz_backward_compat_and_new_fields_roundtrip() {
             durability: 60,
             cp: 764,
             buffs_mask: 0,
-            sturdy_streak: 0,
             physics_residual_ok: true,
             inferred_action: Some(ExpertAction::HastyTouch),
             inferred_action_confidence: Some(ActionConfidence::Guessed),
@@ -1383,7 +1379,6 @@ fn history_step_legacy_trace_gz_backward_compat_and_new_fields_roundtrip() {
             durability: 50,
             cp: 764,
             buffs_mask: 0,
-            sturdy_streak: 0,
             physics_residual_ok: true,
             inferred_action: None,
             inferred_action_confidence: None,
@@ -1527,7 +1522,7 @@ fn default_endpoint_and_custom_user_agent_and_uuid_v4_uniqueness() {
 }
 
 #[test]
-fn buffs_mask_bits_0_to_63_roundtrip_including_material_miracle_and_sturdy_streak() {
+fn buffs_mask_bits_0_to_63_roundtrip_including_material_miracle_and_legacy_compat() {
     let buffs = ExpertBuffs {
         inner_quiet: 10,
         waste_not: 8,
@@ -1547,57 +1542,92 @@ fn buffs_mask_bits_0_to_63_roundtrip_including_material_miracle_and_sturdy_strea
         careful_observation_charges: 3,
     };
 
-    // Case 1: material_miracle_left in 0..=15 -> stored cleanly in bits 44..=47, bits 58..=63 == 0
+    // Case 1: material_miracle_left in 0..=15 -> stored cleanly in bits 44..=47, reserved 54..=57 == 0, bits 58..=63 == 0
     let extras_short = TelemetryBuffsExtras {
         steady_hand_left: 5,
         material_miracle_left: 12,
         material_miracle_charges: 4,
         steady_hand_charges: 3,
-        sturdy_streak: 9,
     };
     let mask_short = encode_buffs_mask_full(&buffs, extras_short);
     assert_eq!((mask_short >> 41) & 0x7, 5);
     assert_eq!((mask_short >> 44) & 0xF, 12);
     assert_eq!((mask_short >> 48) & 0x7, 4);
     assert_eq!((mask_short >> 51) & 0x7, 3);
-    assert_eq!((mask_short >> 54) & 0xF, 9);
+    assert_eq!((mask_short >> 54) & 0xF, 0);
     assert_eq!((mask_short >> 58) & 0x3F, 0);
     let (dec_b, dec_e) = decode_buffs_mask_full(mask_short);
     assert_eq!(dec_b, buffs);
     assert_eq!(dec_e, extras_short);
 
-    // Case 2: real FF14 7.55 45-second countdown -> bits 44..=47 saturate to 15, bits 58..=63 preserve exact 45!
+    // Case 2: real FF14 7.55 45-second countdown + legacy bits 54..=57 set are ignored cleanly
     let mut st = ExpertState {
         step: 5,
         durability: 40,
         progress: 2400,
         quality: 6800,
         cp: 520,
-        condition: CraftCondition::Sturdy,
+        condition: CraftCondition::Robust,
         buffs,
         steady_hand_left: 3,
         steady_hand_charges: 2,
-        sturdy_streak: 4,
         material_miracle_left: 45,
         material_miracle_charges: 1,
     };
     let mask_45 = encode_state_buffs_mask(&st);
     assert_eq!((mask_45 >> 44) & 0xF, 15);
+    assert_eq!((mask_45 >> 54) & 0xF, 0);
     assert_eq!((mask_45 >> 58) & 0x3F, 45);
-    let (dec_b2, dec_e2) = decode_buffs_mask_full(mask_45);
+    // Simulate legacy v0.1.0/v0.1.1 payload having bits 54..=57 populated
+    let legacy_mask_45 = mask_45 | (9u64 << 54);
+    let (dec_b2, dec_e2) = decode_buffs_mask_full(legacy_mask_45);
     assert_eq!(dec_b2, buffs);
     assert_eq!(dec_e2.material_miracle_left, 45);
     assert_eq!(dec_e2.material_miracle_charges, 1);
     assert_eq!(dec_e2.steady_hand_charges, 2);
-    assert_eq!(dec_e2.sturdy_streak, 4);
 
     // Zero case leaves upper bits clean.
     st.material_miracle_left = 0;
     st.material_miracle_charges = 0;
     st.steady_hand_charges = 0;
-    st.sturdy_streak = 0;
     let mask_zero = encode_state_buffs_mask(&st);
     assert_eq!(mask_zero >> 44, 0);
+
+    // Case 3: Robust condition roundtrip through HistoryStep & TelemetryStep
+    let robust_step = HistoryStep {
+        seq: 1,
+        step: 5,
+        dt: 1200,
+        condition: CraftCondition::Robust,
+        progress: 2400,
+        quality: 6800,
+        durability: 40,
+        cp: 520,
+        buffs_mask: mask_45,
+        physics_residual_ok: true,
+        inferred_action: Some(ExpertAction::PreparatoryTouch),
+        inferred_action_confidence: Some(telemetry::ActionConfidence::Exact),
+        action_succeeded: Some(true),
+        is_terminal: false,
+        terminal_inferred: false,
+        mode: Some("auto".to_string()),
+        speed_pref: Some(0.5),
+        top3: Vec::new(),
+        winrate: Some(0.95),
+        root_u: Some(0.95),
+        root_est_steps: Some(12.0),
+        solve_ms: Some(19.0),
+        solve_sims: Some(1800),
+    };
+    let json = serde_json::to_string(&robust_step).expect("serialize Robust HistoryStep");
+    assert!(json.contains("\"Robust\""));
+    let roundtrip: HistoryStep =
+        serde_json::from_str(&json).expect("deserialize Robust HistoryStep");
+    assert_eq!(roundtrip.condition, CraftCondition::Robust);
+    assert_eq!(
+        roundtrip.to_telemetry_step().condition,
+        CraftCondition::Robust
+    );
 }
 
 #[test]

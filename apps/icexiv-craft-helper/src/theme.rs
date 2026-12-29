@@ -397,32 +397,22 @@ fn build_visuals(p: Palette) -> egui::Visuals {
 }
 
 pub fn condition_label_cn(cond: CraftCondition) -> &'static str {
-    match cond {
-        CraftCondition::Normal => "普通",
-        CraftCondition::Good => "高品质",
-        CraftCondition::Excellent => "最高品质",
-        CraftCondition::Poor => "低品质",
-        CraftCondition::Centered => "安定",
-        CraftCondition::Sturdy => "结实",
-        CraftCondition::Pliant => "高效",
-        CraftCondition::Malleable => "大进展",
-        CraftCondition::Primed => "长持续",
-        CraftCondition::GoodOmen => "良兆",
-    }
+    cond.name_cn()
 }
 
 pub fn condition_effect_cn(cond: CraftCondition) -> &'static str {
     match cond {
-        CraftCondition::Normal => "无特殊效果",
-        CraftCondition::Good => "品质提升变为 1.5 倍（装备辉煌/宇宙肝武主手为 1.75 倍）",
-        CraftCondition::Excellent => "品质提升变为 4.0 倍",
-        CraftCondition::Poor => "品质提升变为 0.5 倍",
-        CraftCondition::Centered => "作业与加工技能成功率 +25%",
-        CraftCondition::Sturdy => "耐久消耗减半",
-        CraftCondition::Pliant => "制作力 (CP) 消耗减半",
-        CraftCondition::Primed => "本次附加的增益状态持续回合 +2",
-        CraftCondition::Malleable => "进展提升变为 1.5 倍",
-        CraftCondition::GoodOmen => "下一回合必定变为「高品质」",
+        CraftCondition::Normal => "通常状态。",
+        CraftCondition::Good => "品质上升量是通常状态的1.5倍（辉煌/宇宙主手为1.75倍）。",
+        CraftCondition::Excellent => "品质上升量是通常状态的4倍。",
+        CraftCondition::Poor => "品质上升量是通常状态的一半。",
+        CraftCondition::Centered => "技能成功率提高25%。",
+        CraftCondition::Sturdy => "耐久消耗减半。",
+        CraftCondition::Pliant => "技能的制作力消耗减半。",
+        CraftCondition::Primed => "技能效果多持续2次作业时间。",
+        CraftCondition::Malleable => "作业的进展推动量是通常状态的1.5倍。",
+        CraftCondition::GoodOmen => "下个工次必定出现高品质状态。",
+        CraftCondition::Robust => "耐久消耗减半，下个工次必定出现结实状态。",
     }
 }
 
@@ -478,6 +468,10 @@ pub fn condition_colors(cond: CraftCondition, dark: bool) -> (egui::Color32, egu
             egui::Color32::from_rgb(0xB8, 0x40, 0x06),
             egui::Color32::WHITE,
         ),
+        CraftCondition::Robust => (
+            egui::Color32::from_rgb(0x03, 0x69, 0xA1),
+            egui::Color32::WHITE,
+        ),
     }
 }
 
@@ -493,6 +487,7 @@ pub fn condition_dot_color(cond: CraftCondition) -> egui::Color32 {
         CraftCondition::Malleable => egui::Color32::from_rgb(0x14, 0xB8, 0xA6),
         CraftCondition::Primed => egui::Color32::from_rgb(0x8B, 0x5C, 0xF6),
         CraftCondition::GoodOmen => egui::Color32::from_rgb(0xF9, 0x73, 0x16),
+        CraftCondition::Robust => egui::Color32::from_rgb(0x0E, 0xA5, 0xE9),
     }
 }
 
@@ -2222,18 +2217,7 @@ mod tests {
 
     #[test]
     fn light_and_dark_palettes_meet_wcag_aa_contrast() {
-        let all_conds = [
-            CraftCondition::Normal,
-            CraftCondition::Good,
-            CraftCondition::Excellent,
-            CraftCondition::Poor,
-            CraftCondition::Centered,
-            CraftCondition::Sturdy,
-            CraftCondition::Pliant,
-            CraftCondition::Malleable,
-            CraftCondition::Primed,
-            CraftCondition::GoodOmen,
-        ];
+        let all_conds = CraftCondition::ALL;
 
         for p in [Palette::LIGHT, Palette::DARK] {
             let tag = if p.dark { "dark" } else { "light" };

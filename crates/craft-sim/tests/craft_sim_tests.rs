@@ -31,7 +31,7 @@ fn all_expert_conditions_and_buff_mechanics() {
     assert_eq!(spec.base_progress, 315);
     assert_eq!(spec.base_quality, 347);
 
-    // GoodOmen -> Good (100%), Excellent -> Poor (100%)
+    // GoodOmen -> Good (100%), Excellent -> Poor (100%), Robust -> Sturdy (100%)
     assert_eq!(
         spec.conditions.next_distribution(CraftCondition::GoodOmen),
         vec![(CraftCondition::Good, 1.0)]
@@ -40,6 +40,13 @@ fn all_expert_conditions_and_buff_mechanics() {
         spec.conditions.next_distribution(CraftCondition::Excellent),
         vec![(CraftCondition::Poor, 1.0)]
     );
+    assert_eq!(
+        spec.conditions.next_distribution(CraftCondition::Robust),
+        vec![(CraftCondition::Sturdy, 1.0)]
+    );
+    assert_eq!(CraftCondition::ALL.len(), 11);
+    assert_eq!(CraftCondition::Robust.name_cn(), "强韧");
+    assert_eq!(CraftCondition::Robust.conditions_flag_bit(), 1024);
 
     // Primed -> +2 buff duration
     let mut s = ExpertState::initial(&spec);
@@ -82,24 +89,26 @@ fn all_expert_conditions_and_buff_mechanics() {
     assert_eq!(ExpertSim::cp_cost(&s, ExpertAction::Observe), 4);
     assert_eq!(ExpertSim::cp_cost(&s, ExpertAction::PrudentTouch), 13);
 
-    // Sturdy -> half durability cost rounded up, stacks with Waste Not, overridden by Trained Perfection
-    s.condition = CraftCondition::Sturdy;
-    s.buffs.waste_not = 0;
-    assert_eq!(ExpertSim::durability_cost(&s, ExpertAction::Groundwork), 10);
-    assert_eq!(ExpertSim::durability_cost(&s, ExpertAction::BasicTouch), 5);
-    assert_eq!(
-        ExpertSim::durability_cost(&s, ExpertAction::PrudentTouch),
-        3
-    );
+    // Sturdy & Robust -> half durability cost rounded up, stacks with Waste Not, overridden by Trained Perfection
+    for cond in [CraftCondition::Sturdy, CraftCondition::Robust] {
+        s.condition = cond;
+        s.buffs.waste_not = 0;
+        assert_eq!(ExpertSim::durability_cost(&s, ExpertAction::Groundwork), 10);
+        assert_eq!(ExpertSim::durability_cost(&s, ExpertAction::BasicTouch), 5);
+        assert_eq!(
+            ExpertSim::durability_cost(&s, ExpertAction::PrudentTouch),
+            3
+        );
 
-    s.buffs.waste_not = 4;
-    assert_eq!(ExpertSim::durability_cost(&s, ExpertAction::Groundwork), 5);
-    assert_eq!(ExpertSim::durability_cost(&s, ExpertAction::BasicTouch), 3);
+        s.buffs.waste_not = 4;
+        assert_eq!(ExpertSim::durability_cost(&s, ExpertAction::Groundwork), 5);
+        assert_eq!(ExpertSim::durability_cost(&s, ExpertAction::BasicTouch), 3);
 
-    s.buffs.trained_perfection_active = true;
-    assert_eq!(ExpertSim::durability_cost(&s, ExpertAction::Groundwork), 0);
-    s.buffs.trained_perfection_active = false;
-    s.buffs.waste_not = 0;
+        s.buffs.trained_perfection_active = true;
+        assert_eq!(ExpertSim::durability_cost(&s, ExpertAction::Groundwork), 0);
+        s.buffs.trained_perfection_active = false;
+        s.buffs.waste_not = 0;
+    }
 
     // Centered -> +25% success rate
     assert_eq!(
@@ -213,7 +222,7 @@ fn durability_zero_breaks_before_manipulation_and_steady_hand_mechanics() {
 }
 
 #[test]
-fn calibrated_orb_model_cn_live_755_and_robust_hmm_equivalence() {
+fn calibrated_orb_model_cn_live_755_and_11state_robust_transitions() {
     let cal = CalibratedOrbModel::cn_live_755();
     assert!(cal.enabled);
 
@@ -230,32 +239,70 @@ fn calibrated_orb_model_cn_live_755_and_robust_hmm_equivalence() {
 
     let cw1523 =
         ConditionWeights::calibrated_from_conditions_flag(WATERWAY_CONDITIONS_FLAG, 100, 776, &cal);
-    assert!(cw1523.tracks_sturdy_streak());
     assert!(matches!(
         cw1523.transition_model,
-        OrbTransitionModel::RobustHmm { .. }
+        OrbTransitionModel::LegacyIid
     ));
     assert_eq!(
         conditions_flag_for_rlvl(776),
         Some(WATERWAY_CONDITIONS_FLAG)
     );
 
-    let p_s_given = |cond: CraftCondition, k: u8| -> f32 {
-        cw1523
-            .next_distribution_with_streak(cond, k)
-            .iter()
-            .find(|(c, _)| *c == CraftCondition::Sturdy)
-            .map(|(_, p)| *p)
-            .unwrap_or(0.0)
-    };
-    let p0 = p_s_given(CraftCondition::Normal, 0);
-    let p1 = p_s_given(CraftCondition::Sturdy, 1);
-    let p2 = p_s_given(CraftCondition::Sturdy, 2);
-    let p3 = p_s_given(CraftCondition::Sturdy, 3);
-    assert!((p0 - 0.1998).abs() < 0.005);
-    assert!(p1 > 0.54 && p1 < 0.60);
-    assert!(p2 > 0.24 && p2 < 0.30);
-    assert!(p3 > p2);
+    // Flag=1523 emits separate calibrated Sturdy (~0.1074) and Robust (~0.0924) fresh weights
+    assert!((cw1523.prob_of(CraftCondition::Sturdy) - 0.1074).abs() < 0.001);
+    assert!((cw1523.prob_of(CraftCondition::Robust) - 0.0924).abs() < 0.001);
+    assert_eq!(cw1523.prob_of(CraftCondition::GoodOmen), 0.0);
+
+    // Robust -> deterministic 100% Sturdy; Sturdy -> normal fresh distribution
+    assert_eq!(
+        cw1523.next_distribution(CraftCondition::Robust),
+        vec![(CraftCondition::Sturdy, 1.0)]
+    );
+    assert_eq!(
+        cw1523.next_distribution(CraftCondition::Sturdy),
+        cw1523.fresh_distribution()
+    );
+    assert_eq!(
+        cw1523.next_distribution(CraftCondition::Normal),
+        cw1523.fresh_distribution()
+    );
+
+    // Stationary marginal accounts for Robust -> Sturdy 2-turn occupancy:
+    // pi(Sturdy) + pi(Robust) == (p_S + 2*p_R) / (1 + p_R) ~= 0.2675
+    let mut stat_buf = [(CraftCondition::Normal, 0.0f32); 11];
+    let stat_len = cw1523.write_stationary_distribution(&mut stat_buf);
+    let stat_sum: f32 = stat_buf[..stat_len].iter().map(|(_, p)| *p).sum();
+    assert!((stat_sum - 1.0).abs() < 1e-5);
+    let pi_s: f32 = stat_buf[..stat_len]
+        .iter()
+        .find(|(c, _)| *c == CraftCondition::Sturdy)
+        .map(|(_, p)| *p)
+        .unwrap_or(0.0);
+    let pi_r: f32 = stat_buf[..stat_len]
+        .iter()
+        .find(|(c, _)| *c == CraftCondition::Robust)
+        .map(|(_, p)| *p)
+        .unwrap_or(0.0);
+    assert!(((pi_s + pi_r) - (0.1074 + 2.0 * 0.0924) / (1.0 + 0.0924)).abs() < 1e-3);
+
+    // Flags 1363 & 1491: bit 10 Robust set WITHOUT bit 5 Sturdy => p_S = 0.0, p_R > 0,
+    // yet Sturdy is still legally observable as Robust's deterministic next turn!
+    for flag in [1363u16, 1491u16] {
+        let cw = ConditionWeights::calibrated_from_conditions_flag(flag, 100, 729, &cal);
+        assert_eq!(cw.prob_of(CraftCondition::Sturdy), 0.0);
+        assert!(cw.prob_of(CraftCondition::Robust) > 0.05);
+        assert_eq!(
+            cw.next_distribution(CraftCondition::Robust),
+            vec![(CraftCondition::Sturdy, 1.0)]
+        );
+        assert!(CraftCondition::Robust.is_observable_under_flag(flag));
+        assert!(CraftCondition::Sturdy.is_observable_under_flag(flag));
+    }
+    // Flag 1459: both bit 5 and bit 10 set
+    let cw1459 = ConditionWeights::calibrated_from_conditions_flag(1459, 100, 757, &cal);
+    assert!(cw1459.prob_of(CraftCondition::Sturdy) > 0.05);
+    assert!(cw1459.prob_of(CraftCondition::Robust) > 0.05);
+    assert!(!CraftCondition::GoodOmen.is_observable_under_flag(1523));
 
     let default_prof = CrafterProfile::default();
     assert!(!default_prof.is_specialist());
@@ -268,25 +315,13 @@ fn calibrated_orb_model_cn_live_755_and_robust_hmm_equivalence() {
     let _ = UtilityWeights::default();
 
     // Verify zero-alloc stack distribution helpers match Vec helpers bit-for-bit
-    let mut buf = [(CraftCondition::Normal, 0.0f32); 10];
+    let mut buf = [(CraftCondition::Normal, 0.0f32); 11];
     for cw in [&std100, &cw1523] {
         let flen = cw.write_fresh_distribution(&mut buf);
         assert_eq!(&buf[..flen], cw.fresh_distribution().as_slice());
-        for cond in [
-            CraftCondition::Normal,
-            CraftCondition::Good,
-            CraftCondition::Excellent,
-            CraftCondition::Poor,
-            CraftCondition::Sturdy,
-            CraftCondition::GoodOmen,
-        ] {
-            for streak in 0..=3u8 {
-                let nlen = cw.write_next_distribution_with_streak(cond, streak, &mut buf);
-                assert_eq!(
-                    &buf[..nlen],
-                    cw.next_distribution_with_streak(cond, streak).as_slice()
-                );
-            }
+        for cond in CraftCondition::ALL {
+            let nlen = cw.write_next_distribution(cond, &mut buf);
+            assert_eq!(&buf[..nlen], cw.next_distribution(cond).as_slice());
         }
     }
 }
@@ -791,7 +826,7 @@ fn material_miracle_timer_6orb_distribution_and_zero_heap_stack_writer() {
     spec.material_miracle_charges = 2;
     let mut st = ExpertState::initial(&spec);
     st.step = 3;
-    st.sturdy_streak = 2;
+    st.condition = CraftCondition::Robust;
     st.buffs.combo = ExpertCombo::BasicTouch;
 
     assert!(ExpertSim::is_legal(
@@ -804,8 +839,8 @@ fn material_miracle_timer_6orb_distribution_and_zero_heap_stack_writer() {
     assert!(ExpertAction::MaterialMiracle.rolls_condition());
     assert_eq!(ExpertAction::MaterialMiracle.animation_seconds(), 2);
 
-    // Zero-heap stack writer emits exact 6-orb MATERIAL_MIRACLE_DIST
-    let mut buf = [(CraftCondition::Normal, 0.0f32); 10];
+    // Zero-heap stack writer emits exact 6-orb MATERIAL_MIRACLE_DIST (overriding Robust -> Sturdy)
+    let mut buf = [(CraftCondition::Normal, 0.0f32); 11];
     let n = spec.conditions.write_action_condition_distribution(
         &st,
         ExpertAction::MaterialMiracle,
@@ -813,13 +848,15 @@ fn material_miracle_timer_6orb_distribution_and_zero_heap_stack_writer() {
     );
     assert_eq!(n, 6);
     assert_eq!(&buf[..n], &MATERIAL_MIRACLE_DIST);
-    let n2 = spec
-        .conditions
-        .write_next_distribution_with_streak_and_miracle(CraftCondition::Sturdy, 2, true, &mut buf);
+    let n2 = spec.conditions.write_next_distribution_with_miracle(
+        CraftCondition::Robust,
+        true,
+        &mut buf,
+    );
     assert_eq!(n2, 6);
     assert_eq!(&buf[..n2], &MATERIAL_MIRACLE_DIST);
 
-    // Cast MaterialMiracle: charges 2->1, left=45, step unchanged, combo cleared, sturdy_streak=0
+    // Cast MaterialMiracle: charges 2->1, left=45, step unchanged, combo cleared
     let out_mm = ExpertSim::apply_step(
         &st,
         &spec,
@@ -832,7 +869,6 @@ fn material_miracle_timer_6orb_distribution_and_zero_heap_stack_writer() {
     assert_eq!(out_mm.next_state.material_miracle_charges, 1);
     assert_eq!(out_mm.next_state.material_miracle_left, 45);
     assert_eq!(out_mm.next_state.buffs.combo, ExpertCombo::None);
-    assert_eq!(out_mm.next_state.sturdy_streak, 0);
     assert_eq!(out_mm.next_state.condition, CraftCondition::Sturdy);
 
     // Cannot recast while active (left > 0)
@@ -842,7 +878,7 @@ fn material_miracle_timer_6orb_distribution_and_zero_heap_stack_writer() {
         ExpertAction::MaterialMiracle
     ));
 
-    // Buff action ticks -2s, synthesis action ticks -3s, sturdy_streak remains 0 during miracle
+    // Buff action ticks -2s, synthesis action ticks -3s
     let out_ven = ExpertSim::apply_step(
         &out_mm.next_state,
         &spec,
@@ -852,7 +888,6 @@ fn material_miracle_timer_6orb_distribution_and_zero_heap_stack_writer() {
     )
     .expect("Veneration legal");
     assert_eq!(out_ven.next_state.material_miracle_left, 43);
-    assert_eq!(out_ven.next_state.sturdy_streak, 0);
 
     let out_syn = ExpertSim::apply_step(
         &out_ven.next_state,
@@ -863,7 +898,6 @@ fn material_miracle_timer_6orb_distribution_and_zero_heap_stack_writer() {
     )
     .expect("BasicSynthesis legal");
     assert_eq!(out_syn.next_state.material_miracle_left, 40);
-    assert_eq!(out_syn.next_state.sturdy_streak, 0);
 
     // While active, write_action_condition_distribution for advancing action uses 6-orb miracle dist
     let n3 = spec.conditions.write_action_condition_distribution(

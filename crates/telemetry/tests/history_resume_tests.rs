@@ -59,7 +59,6 @@ fn make_step(step: u16, progress: u32, quality: u32, durability: u16) -> History
         durability,
         cp: 764u16.saturating_sub(step * 20),
         buffs_mask: 0,
-        sturdy_streak: 0,
         physics_residual_ok: true,
         inferred_action: None,
         inferred_action_confidence: None,

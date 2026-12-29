@@ -822,8 +822,6 @@ pub struct TelemetryBuffsExtras {
     pub material_miracle_charges: u8,
     /// Remaining Cosmic `StellarSteadyHand` charges (`0..=7`, stored in bits `51..=53`).
     pub steady_hand_charges: u8,
-    /// Consecutive `Sturdy` orb streak (`0..=15`, stored in bits `54..=57`).
-    pub sturdy_streak: u8,
 }
 
 const fn clamp_u8(v: u8, max: u8) -> u8 {
@@ -853,7 +851,7 @@ const fn clamp_u8(v: u8, max: u8) -> u8 {
 /// - `44..=47` (4b): `material_miracle_left` (`0..=15`; saturates at `15` when `> 15` so 4-bit readers never wrap to `0`)
 /// - `48..=50` (3b): `material_miracle_charges` (`0..=7`; FF14 7.55 uses `0..=4`)
 /// - `51..=53` (3b): `steady_hand_charges` (`0..=7`; FF14 7.55 uses `0..=4`)
-/// - `54..=57` (4b): `sturdy_streak` (`0..=15`)
+/// - `54..=57` (4b): reserved (legacy `v0.1.0`/`v0.1.1` `sturdy_streak`; written as `0`, ignored on decode)
 /// - `58..=63` (6b): `material_miracle_left_ext` (`0` when `material_miracle_left <= 15`; exact seconds `16..=63` when `> 15` for lossless FF14 45s countdown encoding)
 pub const fn encode_buffs_mask_full(buffs: &ExpertBuffs, extras: TelemetryBuffsExtras) -> u64 {
     let combo_bits: u64 = match buffs.combo {
@@ -898,7 +896,6 @@ pub const fn encode_buffs_mask_full(buffs: &ExpertBuffs, extras: TelemetryBuffsE
     mask |= (mm_lo as u64 & 0xF) << 44;
     mask |= (clamp_u8(extras.material_miracle_charges, 7) as u64) << 48;
     mask |= (clamp_u8(extras.steady_hand_charges, 7) as u64) << 51;
-    mask |= (clamp_u8(extras.sturdy_streak, 15) as u64) << 54;
     mask |= (mm_ext as u64 & 0x3F) << 58;
     mask
 }
@@ -912,7 +909,6 @@ pub const fn encode_state_buffs_mask(state: &ExpertState) -> u64 {
             material_miracle_left: state.material_miracle_left,
             material_miracle_charges: state.material_miracle_charges,
             steady_hand_charges: state.steady_hand_charges,
-            sturdy_streak: state.sturdy_streak,
         },
     )
 }
@@ -926,7 +922,6 @@ pub const fn encode_buffs_mask(buffs: &ExpertBuffs, steady_hand_left: u8) -> u64
             material_miracle_left: 0,
             material_miracle_charges: 0,
             steady_hand_charges: 0,
-            sturdy_streak: 0,
         },
     )
 }
@@ -965,7 +960,6 @@ pub const fn decode_buffs_mask_full(mask: u64) -> (ExpertBuffs, TelemetryBuffsEx
         material_miracle_left,
         material_miracle_charges: ((mask >> 48) & 0x7) as u8,
         steady_hand_charges: ((mask >> 51) & 0x7) as u8,
-        sturdy_streak: ((mask >> 54) & 0xF) as u8,
     };
     (buffs, extras)
 }
@@ -1005,13 +999,7 @@ pub fn sample_report_preview_json(
 
     buffs_s1.muscle_memory = 4;
     buffs_s1.veneration = 4;
-    let mask_s3 = encode_buffs_mask_full(
-        &buffs_s1,
-        TelemetryBuffsExtras {
-            sturdy_streak: 1,
-            ..TelemetryBuffsExtras::default()
-        },
-    );
+    let mask_s3 = encode_buffs_mask_full(&buffs_s1, TelemetryBuffsExtras::default());
 
     let effective_install_id = install_id
         .filter(|id| is_valid_uuid_v4(id))

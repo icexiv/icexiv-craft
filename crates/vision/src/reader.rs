@@ -11,7 +11,8 @@ use crate::calibration::{
     AnchorPrior, ParameterWidgetRois, SynthesisWindowRois, WindowCalibration,
 };
 use crate::condition::{
-    ConditionClassification, ConditionTextHint, OrbClassification, classify_condition_joint,
+    ConditionClassification, ConditionTextHint, OrbClassification,
+    classify_condition_joint_with_flag,
 };
 use crate::digit_ocr::{
     DigitFontFamily, DigitReadMode, FractionReadResult, UintReadResult, binarize_roi,
@@ -148,6 +149,8 @@ pub struct SynthesisFrameReader {
     pub parameter_rois: ParameterWidgetRois,
     /// 可选已知最大 CP（用于填充 `ValuePair::max`，未指定时用 CP 进度条比例估算或设为 current）
     pub known_max_cp: Option<u32>,
+    /// 可选当前活动配方的有效 `ConditionsFlag`（用于候选状态掩码过滤；`None` 时开放全部 11 种状态）
+    pub conditions_flag: Option<u16>,
     /// 先验框读不到制作窗时，是否启用整帧轻量化自动重定位（默认开启）
     pub auto_relocate: bool,
     /// 空闲态整屏重定位最小冷却间隔（默认 1.5s；首帧 / 重置后 / `window_open: true -> false` 跃迁均立即放行）
@@ -162,6 +165,7 @@ impl Default for SynthesisFrameReader {
             synthesis_rois: SynthesisWindowRois::default(),
             parameter_rois: ParameterWidgetRois::default(),
             known_max_cp: None,
+            conditions_flag: None,
             auto_relocate: true,
             relocate_cooldown: DEFAULT_RELOCATE_COOLDOWN,
             live_offset: Mutex::new(LiveOffsetState::default()),
@@ -176,6 +180,7 @@ impl Clone for SynthesisFrameReader {
             synthesis_rois: self.synthesis_rois,
             parameter_rois: self.parameter_rois,
             known_max_cp: self.known_max_cp,
+            conditions_flag: self.conditions_flag,
             auto_relocate: self.auto_relocate,
             relocate_cooldown: self.relocate_cooldown,
             live_offset: Mutex::new(cached),
@@ -186,6 +191,11 @@ impl Clone for SynthesisFrameReader {
 impl SynthesisFrameReader {
     pub fn with_max_cp(mut self, max_cp: u32) -> Self {
         self.known_max_cp = Some(max_cp);
+        self
+    }
+
+    pub fn with_conditions_flag(mut self, flag: Option<u16>) -> Self {
+        self.conditions_flag = flag;
         self
     }
 
@@ -638,8 +648,14 @@ impl SynthesisFrameReader {
         let orb_rect = syn_cal.to_clamped_pixel_rect(self.synthesis_rois.condition_orb, fw, fh);
         let text_rect = syn_cal.to_clamped_pixel_rect(self.synthesis_rois.condition_text, fw, fh);
         let text_crop = crop_rect(frame, text_rect);
-        let cond_cls = crop_rect(frame, orb_rect)
-            .map(|orb_crop| classify_condition_joint(&orb_crop, text_crop.as_ref(), text_hint));
+        let cond_cls = crop_rect(frame, orb_rect).map(|orb_crop| {
+            classify_condition_joint_with_flag(
+                &orb_crop,
+                text_crop.as_ref(),
+                text_hint,
+                self.conditions_flag,
+            )
+        });
         let orb_cls = cond_cls.as_ref().map(|c| c.orb);
         let (condition, cond_conf): (Option<CraftCondition>, f32) = match &cond_cls {
             Some(cls) => (Some(cls.condition), cls.confidence),

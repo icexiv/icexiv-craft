@@ -112,7 +112,7 @@ impl DoHJob {
     }
 }
 
-/// 制作状态（覆盖标准 4 种球色 + 高难度/宇宙探索特殊状态）
+/// 制作状态（覆盖标准 4 种球色 + 高难度/宇宙探索 7 种特殊状态，共 11 种可观测状态）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CraftCondition {
     Normal,
@@ -125,10 +125,11 @@ pub enum CraftCondition {
     Malleable,
     Primed,
     GoodOmen,
+    Robust,
 }
 
 impl CraftCondition {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Normal,
         Self::Good,
         Self::Excellent,
@@ -139,7 +140,47 @@ impl CraftCondition {
         Self::Malleable,
         Self::Primed,
         Self::GoodOmen,
+        Self::Robust,
     ];
+
+    /// 对应 FF14 `RecipeLevelTable.ConditionsFlag` 中的位掩码（bit 0..=10）
+    pub const fn conditions_flag_bit(self) -> u16 {
+        match self {
+            Self::Normal => 1 << 0,
+            Self::Good => 1 << 1,
+            Self::Excellent => 1 << 2,
+            Self::Poor => 1 << 3,
+            Self::Centered => 1 << 4,
+            Self::Sturdy => 1 << 5,
+            Self::Pliant => 1 << 6,
+            Self::Malleable => 1 << 7,
+            Self::Primed => 1 << 8,
+            Self::GoodOmen => 1 << 9,
+            Self::Robust => 1 << 10,
+        }
+    }
+
+    /// 在给定 FF14 `RecipeLevelTable.ConditionsFlag` 位掩码下，该状态是否在实机中合法可观测。
+    ///
+    /// 特别注意确定性后继规则：
+    /// - `bit 10 (Robust)` 必定在下一回合触发 `Sturdy`，因此即便 `bit 5 (Sturdy)` 未置位（如 `1363/1491`），`Sturdy` 仍合法可观测；
+    /// - `bit 9 (GoodOmen)` 必定在下一回合触发 `Good`；
+    /// - `bit 2 (Excellent)` 必定在下一回合触发 `Poor`。
+    pub const fn is_observable_under_flag(self, flag: u16) -> bool {
+        match self {
+            Self::Normal => (flag & (1 << 0)) != 0,
+            Self::Good => (flag & ((1 << 1) | (1 << 9))) != 0,
+            Self::Excellent => (flag & (1 << 2)) != 0,
+            Self::Poor => (flag & ((1 << 3) | (1 << 2))) != 0,
+            Self::Centered => (flag & (1 << 4)) != 0,
+            Self::Sturdy => (flag & ((1 << 5) | (1 << 10))) != 0,
+            Self::Pliant => (flag & (1 << 6)) != 0,
+            Self::Malleable => (flag & (1 << 7)) != 0,
+            Self::Primed => (flag & (1 << 8)) != 0,
+            Self::GoodOmen => (flag & (1 << 9)) != 0,
+            Self::Robust => (flag & (1 << 10)) != 0,
+        }
+    }
 
     pub const fn name_cn(self) -> &'static str {
         match self {
@@ -153,6 +194,7 @@ impl CraftCondition {
             Self::Malleable => "大进展",
             Self::Primed => "长持续",
             Self::GoodOmen => "好兆头",
+            Self::Robust => "强韧",
         }
     }
 }

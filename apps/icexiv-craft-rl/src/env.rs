@@ -585,7 +585,6 @@ mod tests {
                 .expect("MaterialMiracle legal");
             assert_eq!(after_mm.material_miracle_left, 45);
             assert_eq!(after_mm.material_miracle_charges, 1);
-            assert_eq!(after_mm.sturdy_streak, 0);
             assert!(
                 allowed(after_mm.condition),
                 "MaterialMiracle cast must roll 6-orb dist, got {:?}",

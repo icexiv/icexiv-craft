@@ -217,7 +217,6 @@ pub struct HistoryStep {
     pub durability: u16,
     pub cp: u16,
     pub buffs_mask: u64,
-    pub sturdy_streak: u8,
     pub physics_residual_ok: bool,
     pub inferred_action: Option<ExpertAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -271,11 +270,7 @@ impl HistoryStep {
     }
 
     pub fn to_telemetry_step(&self) -> TelemetryStep {
-        let mut buffs_mask = self.buffs_mask;
-        // Backfill sturdy_streak bits 54..=57 for legacy traces that stored it only in the side field.
-        if ((buffs_mask >> 54) & 0xF) == 0 && self.sturdy_streak > 0 {
-            buffs_mask |= u64::from(self.sturdy_streak.min(15)) << 54;
-        }
+        let buffs_mask = self.buffs_mask;
         let action_conf = match self.inferred_action_confidence {
             Some(ActionConfidence::Exact) => TelemetryActionConf::Exact,
             Some(ActionConfidence::Guessed) => TelemetryActionConf::Guessed,

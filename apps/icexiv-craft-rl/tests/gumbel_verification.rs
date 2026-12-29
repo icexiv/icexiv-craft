@@ -229,7 +229,7 @@ fn test_gumbel_distribution_moments_and_search_integration() {
         }
     }
 
-    // 3. Wall-clock budget Sequential Halving with calibrated 2-turn Robust HMM + sturdy_streak
+    // 3. Wall-clock budget Sequential Halving with calibrated 11-state observable Robust -> Sturdy
     use icexiv_craft_rl::sim::{
         CalibratedOrbModel, ConditionWeights, CraftCondition, WATERWAY_CONDITIONS_FLAG,
     };
@@ -238,8 +238,7 @@ fn test_gumbel_distribution_moments_and_search_integration() {
     cal_spec.conditions =
         ConditionWeights::calibrated_from_conditions_flag(WATERWAY_CONDITIONS_FLAG, 100, 776, &cal);
     let mut cal_state = ExpertState::initial(&cal_spec);
-    cal_state.condition = CraftCondition::Sturdy;
-    cal_state.sturdy_streak = 1;
+    cal_state.condition = CraftCondition::Robust;
     let cfg_ms = GumbelConfig::v5_infer_with_budget_ms(5, 16, 0.1);
     let res_ms = gumbel_puct_search_v5(
         &cal_state, &cal_spec, tiers, weights, 0.5, &eval, &cfg_ms, 99,

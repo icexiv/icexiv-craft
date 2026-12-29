@@ -589,7 +589,7 @@ fn test_v3_universal_utility_exd_conditions_and_expv_v1_v2_compat() {
         0.0
     );
 
-    // 2. Teamcraft & EXD condition rules (48 real flags + Waterway 1523 GoodOmen=0 & Sturdy~28.6%)
+    // 2. Teamcraft & EXD condition rules (48 real flags + Waterway 1523 GoodOmen=0 & separate Sturdy + Robust)
     let std_hi = standard_conditions_for_level(100);
     assert!((std_hi.prob_of(CraftCondition::Good) - 0.25).abs() < 1e-5);
     assert!((std_hi.prob_of(CraftCondition::Excellent) - 0.04).abs() < 1e-5);
@@ -599,7 +599,8 @@ fn test_v3_universal_utility_exd_conditions_and_expv_v1_v2_compat() {
     assert_eq!(EXPERT_RLVL_CONDITIONS_FLAGS.len(), 48);
     let ww_cond = resolve_exd_conditions(776, true, 100);
     assert_eq!(ww_cond.prob_of(CraftCondition::GoodOmen), 0.0);
-    assert!((ww_cond.prob_of(CraftCondition::Sturdy) - (0.32 / 1.12)).abs() < 1e-3);
+    assert!((ww_cond.prob_of(CraftCondition::Sturdy) - (0.11 / 1.01)).abs() < 1e-3);
+    assert!((ww_cond.prob_of(CraftCondition::Robust) - (0.10 / 1.01)).abs() < 1e-3);
 
     // Dirichlet perturbation preserves zero support
     let mut rng = FastRng::new(0xD181_C41E);
@@ -607,6 +608,7 @@ fn test_v3_universal_utility_exd_conditions_and_expv_v1_v2_compat() {
     assert_eq!(pert.prob_of(CraftCondition::GoodOmen), 0.0);
     assert_eq!(pert.prob_of(CraftCondition::Excellent), 0.0);
     assert!(pert.prob_of(CraftCondition::Sturdy) > 0.0);
+    assert!(pert.prob_of(CraftCondition::Robust) > 0.0);
     assert!(pert.prob_of(CraftCondition::Normal) >= 0.099);
 
     // 3. EXPV v1 (56d), EXPV v2 (60d), & EXPV v3 (62d) roundtrip + prefix match + warm-start lifting
@@ -1459,185 +1461,83 @@ fn calibrated_orb_robust_hmm_and_puct_chance_branches_verified() {
 
     let cal = CalibratedOrbModel::cn_live_755();
 
-    // 1. Flag=1523 RobustHmm probability normalization across all streaks k=0..=10 + fresh draw
+    // 1. Flag=1523 11-state observable Robust probability normalization & transitions
     let cw1523 =
         ConditionWeights::calibrated_from_conditions_flag(WATERWAY_CONDITIONS_FLAG, 100, 776, &cal);
     assert!(matches!(
         cw1523.transition_model,
-        OrbTransitionModel::RobustHmm { .. }
+        OrbTransitionModel::LegacyIid
     ));
-    assert!(cw1523.tracks_sturdy_streak());
 
-    let marg_sum: f32 = cw1523.entries.iter().map(|(_, p)| *p).sum();
-    assert!(
-        (marg_sum - 1.0).abs() < 1e-5,
-        "1523 stationary marginal must sum to 1.0, got {marg_sum}"
-    );
     let fresh_sum: f32 = cw1523.fresh_distribution().iter().map(|(_, p)| *p).sum();
     assert!(
         (fresh_sum - 1.0).abs() < 1e-5,
         "1523 fresh draw must sum to 1.0, got {fresh_sum}"
     );
-    for cond in [
-        CraftCondition::Normal,
-        CraftCondition::Good,
-        CraftCondition::Centered,
-        CraftCondition::Sturdy,
-        CraftCondition::Pliant,
-        CraftCondition::Malleable,
-        CraftCondition::Primed,
-    ] {
-        for streak in 0u8..=10 {
-            let dist = cw1523.next_distribution_with_streak(cond, streak);
-            let s: f32 = dist.iter().map(|(_, p)| *p).sum();
-            assert!(
-                (s - 1.0).abs() < 1e-5,
-                "1523 next_distribution({cond:?}, k={streak}) must sum to 1.0, got {s}"
-            );
-            assert!(dist.iter().all(|(_, p)| *p >= 0.0 && *p <= 1.0));
-        }
+    for cond in CraftCondition::ALL {
+        let dist = cw1523.next_distribution(cond);
+        let s: f32 = dist.iter().map(|(_, p)| *p).sum();
+        assert!(
+            (s - 1.0).abs() < 1e-5,
+            "1523 next_distribution({cond:?}) must sum to 1.0, got {s}"
+        );
+        assert!(dist.iter().all(|(_, p)| *p >= 0.0 && *p <= 1.0));
     }
 
-    // Verify streak oscillation: P(S|k=0) ~ 20.0%, P(S|k=1) ~ 57.0%, P(S|k=2) ~ 26.9%
-    let p_s_given = |cond: CraftCondition, k: u8| -> f32 {
-        cw1523
-            .next_distribution_with_streak(cond, k)
-            .iter()
-            .find(|(c, _)| *c == CraftCondition::Sturdy)
-            .map(|(_, p)| *p)
-            .unwrap_or(0.0)
-    };
-    let p0 = p_s_given(CraftCondition::Normal, 0);
-    let p1 = p_s_given(CraftCondition::Sturdy, 1);
-    let p2 = p_s_given(CraftCondition::Sturdy, 2);
-    let p3 = p_s_given(CraftCondition::Sturdy, 3);
-    assert!((p0 - 0.1998).abs() < 0.005, "p0={p0}");
-    assert!(p1 > 0.54 && p1 < 0.60, "p1={p1}");
-    assert!(p2 > 0.24 && p2 < 0.30, "p2={p2}");
-    assert!(
-        p3 > p2,
-        "even-odd HMM oscillation requires p3 > p2: p3={p3}, p2={p2}"
-    );
-
-    // 2. Exact analytical 3-step joint trajectory equivalence:
-    // Observable belief-state filter vs Oracle hidden-state 2-turn Robust HMM (error < 1e-6!)
+    // Verify observable 11-state rules: Robust -> Sturdy (100%), Sturdy -> fresh distribution
     let ps = cal.flag1523_p_sturdy_fresh;
     let pr = cal.flag1523_p_robust_fresh;
-    let pns = 1.0 - ps - pr;
-    for y1 in [0usize, 1] {
-        for y2 in [0usize, 1] {
-            for y3 in [0usize, 1] {
-                // Oracle HMM exact joint prob starting from h0=0
-                let mut oracle_prob = 0.0f64;
-                for h1 in [0usize, 1] {
-                    let p_step1 = match (y1, h1) {
-                        (0, 0) => f64::from(pns),
-                        (1, 0) => f64::from(ps),
-                        (1, 1) => f64::from(pr),
-                        _ => 0.0,
-                    };
-                    if p_step1 == 0.0 {
-                        continue;
-                    }
-                    for h2 in [0usize, 1] {
-                        let p_step2 = if h1 == 1 {
-                            if y2 == 1 && h2 == 0 { 1.0 } else { 0.0 }
-                        } else {
-                            match (y2, h2) {
-                                (0, 0) => f64::from(pns),
-                                (1, 0) => f64::from(ps),
-                                (1, 1) => f64::from(pr),
-                                _ => 0.0,
-                            }
-                        };
-                        if p_step2 == 0.0 {
-                            continue;
-                        }
-                        let p_step3 = if h2 == 1 {
-                            if y3 == 1 { 1.0 } else { 0.0 }
-                        } else if y3 == 1 {
-                            f64::from(ps + pr)
-                        } else {
-                            f64::from(pns)
-                        };
-                        oracle_prob += p_step1 * p_step2 * p_step3;
-                    }
-                }
-                // Belief-state sequential predictive prob
-                let mut belief_prob = 1.0f64;
-                let mut cur_cond = CraftCondition::Normal;
-                let mut cur_k = 0u8;
-                for y in [y1, y2, y3] {
-                    let ps_next = f64::from(p_s_given(cur_cond, cur_k));
-                    if y == 1 {
-                        belief_prob *= ps_next;
-                        cur_cond = CraftCondition::Sturdy;
-                        cur_k += 1;
-                    } else {
-                        belief_prob *= 1.0 - ps_next;
-                        cur_cond = CraftCondition::Normal;
-                        cur_k = 0;
-                    }
-                }
-                assert!(
-                    (oracle_prob - belief_prob).abs() < 1e-6,
-                    "3-step joint mismatch for ({y1},{y2},{y3}): oracle={oracle_prob}, belief={belief_prob}"
-                );
-            }
-        }
-    }
+    assert!((cw1523.prob_of(CraftCondition::Sturdy) - ps).abs() < 1e-4);
+    assert!((cw1523.prob_of(CraftCondition::Robust) - pr).abs() < 1e-4);
+    assert_eq!(
+        cw1523.next_distribution(CraftCondition::Robust),
+        vec![(CraftCondition::Sturdy, 1.0)]
+    );
+    assert_eq!(
+        cw1523.next_distribution(CraftCondition::Sturdy),
+        cw1523.fresh_distribution()
+    );
 
-    // 3. Monte Carlo 80,000-step check of Flag=1523 stationary marginal & streak-1/2 conditional
+    // 2. Monte Carlo 80,000-step check of Flag=1523 stationary marginal (Sturdy + Robust occupancy)
     let mut rng = FastRng::new(0xD152_3000_0001);
     let mut c = CraftCondition::Normal;
-    let mut k = 0u8;
     let mut sturdy_cnt = 0usize;
+    let mut robust_cnt = 0usize;
     let mut pliant_cnt = 0usize;
-    let mut k1_s = 0usize;
-    let mut k1_tot = 0usize;
-    let mut k2_s = 0usize;
-    let mut k2_tot = 0usize;
     let n_mc = 80_000usize;
     for _ in 0..n_mc {
-        let nxt = cw1523.sample_next_with_streak(c, k, rng.next_f32());
-        if k == 1 {
-            k1_tot += 1;
-            if nxt == CraftCondition::Sturdy {
-                k1_s += 1;
-            }
-        } else if k == 2 {
-            k2_tot += 1;
-            if nxt == CraftCondition::Sturdy {
-                k2_s += 1;
-            }
+        let nxt = cw1523.sample_next(c, rng.next_f32());
+        if c == CraftCondition::Robust {
+            assert_eq!(nxt, CraftCondition::Sturdy);
         }
-        if nxt == CraftCondition::Sturdy {
-            sturdy_cnt += 1;
-            k = k.saturating_add(1).min(12);
-        } else {
-            if nxt == CraftCondition::Pliant {
-                pliant_cnt += 1;
-            }
-            k = 0;
+        match nxt {
+            CraftCondition::Sturdy => sturdy_cnt += 1,
+            CraftCondition::Robust => robust_cnt += 1,
+            CraftCondition::Pliant => pliant_cnt += 1,
+            _ => {}
         }
         c = nxt;
     }
     let emp_s = sturdy_cnt as f32 / n_mc as f32;
+    let emp_r = robust_cnt as f32 / n_mc as f32;
     let emp_pl = pliant_cnt as f32 / n_mc as f32;
-    let emp_k1 = k1_s as f32 / k1_tot as f32;
-    let emp_k2 = k2_s as f32 / k2_tot as f32;
+    let exp_s = (ps + pr) / (1.0 + pr);
+    let exp_r = pr / (1.0 + pr);
+    let exp_pl = cw1523.prob_of(CraftCondition::Pliant) / (1.0 + pr);
     assert!(
-        (emp_s - cw1523.prob_of(CraftCondition::Sturdy)).abs() < 0.008,
-        "emp_s={emp_s}"
+        (emp_s - exp_s).abs() < 0.008,
+        "emp_s={emp_s}, exp_s={exp_s}"
     );
     assert!(
-        (emp_pl - cw1523.prob_of(CraftCondition::Pliant)).abs() < 0.006,
-        "emp_pl={emp_pl}"
+        (emp_r - exp_r).abs() < 0.006,
+        "emp_r={emp_r}, exp_r={exp_r}"
     );
-    assert!((emp_k1 - p1).abs() < 0.015, "emp_k1={emp_k1}, p1={p1}");
-    assert!((emp_k2 - p2).abs() < 0.020, "emp_k2={emp_k2}, p2={p2}");
+    assert!(
+        (emp_pl - exp_pl).abs() < 0.006,
+        "emp_pl={emp_pl}, exp_pl={exp_pl}"
+    );
 
-    // 4. Standard 4-ball Lv100 calibration: Good/Poor -> Normal (100%), Excellent -> Poor (100%)
+    // 3. Standard 4-ball Lv100 calibration: Good/Poor -> Normal (100%), Excellent -> Poor (100%)
     let cw_std =
         ConditionWeights::calibrated_from_conditions_flag(STANDARD_CONDITIONS_FLAG, 100, 770, &cal);
     assert!(matches!(
@@ -1669,55 +1569,48 @@ fn calibrated_orb_robust_hmm_and_puct_chance_branches_verified() {
         "Lv100 P(Good|Normal)={p_good_n}"
     );
 
-    // 5. PUCT Chance-Node branch expansion uses calibrated conditional transition weights
+    // 4. PUCT Chance-Node branch expansion: Robust -> 1 deterministic Sturdy branch; Sturdy -> fresh dist
     let mut cal_spec = waterway_1523_spec(true, 764, 5629);
     cal_spec.conditions = cw1523.clone();
-    let mut st1 = ExpertState::initial(&cal_spec);
-    st1.step = 5;
-    st1.condition = CraftCondition::Sturdy;
-    st1.sturdy_streak = 1;
-    let br1 = expand_chance_branches(&st1, &cal_spec, ExpertAction::BasicTouch);
-    let sum1: f32 = br1.iter().map(|b| b.prob).sum();
-    assert!(
-        (sum1 - 1.0).abs() < 1e-5,
-        "PUCT branches must sum to 1.0, got {sum1}"
+    let mut st_rob = ExpertState::initial(&cal_spec);
+    st_rob.step = 5;
+    st_rob.condition = CraftCondition::Robust;
+    let br_rob = expand_chance_branches(&st_rob, &cal_spec, ExpertAction::BasicTouch);
+    assert_eq!(
+        br_rob.len(),
+        1,
+        "Robust must expand 1 deterministic Sturdy branch"
     );
-    let br1_s = br1
-        .iter()
-        .find(|b| b.state.condition == CraftCondition::Sturdy)
-        .expect("must include Sturdy branch");
-    assert!(
-        (br1_s.prob - p1).abs() < 1e-5,
-        "streak=1 branch prob must equal p1"
-    );
-    assert_eq!(br1_s.state.sturdy_streak, 2);
+    assert_eq!(br_rob[0].state.condition, CraftCondition::Sturdy);
+    assert!((br_rob[0].prob - 1.0).abs() < 1e-5);
 
-    // Probabilistic action (RapidSynthesis = 50% on Sturdy) splits success/fail cleanly & sums to 1.0
-    let br_rapid = expand_chance_branches(&st1, &cal_spec, ExpertAction::RapidSynthesis);
+    // Probabilistic action (RapidSynthesis = 50% on Robust) splits success/fail, both -> Sturdy
+    let br_rapid = expand_chance_branches(&st_rob, &cal_spec, ExpertAction::RapidSynthesis);
+    assert_eq!(br_rapid.len(), 2);
+    assert!(
+        br_rapid
+            .iter()
+            .all(|b| b.state.condition == CraftCondition::Sturdy)
+    );
     let sum_rapid: f32 = br_rapid.iter().map(|b| b.prob).sum();
     assert!((sum_rapid - 1.0).abs() < 1e-5);
-    let rapid_s_prob: f32 = br_rapid
-        .iter()
-        .filter(|b| b.state.condition == CraftCondition::Sturdy)
-        .map(|b| b.prob)
-        .sum();
-    assert!((rapid_s_prob - p1).abs() < 1e-5);
 
-    // CarefulObservation draws from h=0 fresh distribution & resets streak to 1 if Sturdy else 0
-    let br_co = expand_chance_branches(&st1, &cal_spec, ExpertAction::CarefulObservation);
+    // CarefulObservation on Robust draws from fresh distribution (including both Sturdy and Robust)
+    let br_co = expand_chance_branches(&st_rob, &cal_spec, ExpertAction::CarefulObservation);
     let sum_co: f32 = br_co.iter().map(|b| b.prob).sum();
     assert!((sum_co - 1.0).abs() < 1e-5);
     let co_s = br_co
         .iter()
         .find(|b| b.state.condition == CraftCondition::Sturdy)
         .expect("CarefulObservation must include Sturdy");
-    assert!(
-        (co_s.prob - p0).abs() < 1e-5,
-        "CarefulObservation must use fresh prob p0"
-    );
-    assert_eq!(co_s.state.sturdy_streak, 1);
+    let co_r = br_co
+        .iter()
+        .find(|b| b.state.condition == CraftCondition::Robust)
+        .expect("CarefulObservation must include Robust");
+    assert!((co_s.prob - ps).abs() < 1e-4);
+    assert!((co_r.prob - pr).abs() < 1e-4);
 
-    // 6. Anti-overfitting check: non-Robust EXD flags stay LegacyIid; Robust-only flag 1491 gives P(S|k=1)=1.0
+    // 5. Anti-overfitting check: non-Robust EXD flags stay identical; Robust-only flag 1491 gives p_S=0, p_R>0
     for &non_rob_flag in &[115u16, 499, 627, 995] {
         let orig = ConditionWeights::from_conditions_flag(non_rob_flag);
         let cal_f = ConditionWeights::calibrated_from_conditions_flag(non_rob_flag, 100, 774, &cal);
@@ -1727,18 +1620,14 @@ fn calibrated_orb_robust_hmm_and_puct_chance_branches_verified() {
         );
     }
     let cw1491 = ConditionWeights::calibrated_from_conditions_flag(1491, 100, 772, &cal);
-    let p1_1491 = cw1491
-        .next_distribution_with_streak(CraftCondition::Sturdy, 1)
-        .iter()
-        .find(|(c, _)| *c == CraftCondition::Sturdy)
-        .map(|(_, p)| *p)
-        .unwrap_or(0.0);
-    assert!(
-        (p1_1491 - 1.0).abs() < 1e-5,
-        "Robust-only flag 1491 (no bit 5 Sturdy) must guarantee 100% Sturdy on streak=1, got {p1_1491}"
+    assert_eq!(cw1491.prob_of(CraftCondition::Sturdy), 0.0);
+    assert!(cw1491.prob_of(CraftCondition::Robust) > 0.05);
+    assert_eq!(
+        cw1491.next_distribution(CraftCondition::Robust),
+        vec![(CraftCondition::Sturdy, 1.0)]
     );
 
-    // 7. Frozen 500-ep suite remains 100% LegacyIid, while calibrated clone upgrades T1/T2/Robust only
+    // 6. Frozen 500-ep suite remains 100% LegacyIid, while calibrated clone upgrades T1/T2 & preserves Robust tasks
     let frozen = build_frozen_universal_benchmark_suite(BENCH_CORE_SUITE_SEED);
     assert!(frozen.iter().all(|t| matches!(
         t.spec.conditions.transition_model,
@@ -1754,22 +1643,17 @@ fn calibrated_orb_robust_hmm_and_puct_chance_branches_verified() {
             )
         })
         .count();
-    let n_rob_hmm = cal_suite
+    let n_rob = cal_suite
         .iter()
-        .filter(|t| {
-            matches!(
-                t.spec.conditions.transition_model,
-                OrbTransitionModel::RobustHmm { .. }
-            )
-        })
+        .filter(|t| t.spec.conditions.prob_of(CraftCondition::Robust) > 1e-6)
         .count();
     assert!(
         n_std_mk >= 80,
         "expected >=80 StandardMarkov tasks in calibrated 500-ep, got {n_std_mk}"
     );
     assert!(
-        n_rob_hmm >= 200,
-        "expected >=200 RobustHmm tasks in calibrated 500-ep, got {n_rob_hmm}"
+        n_rob >= 200,
+        "expected >=200 Robust-bearing tasks in calibrated 500-ep, got {n_rob}"
     );
 }
 

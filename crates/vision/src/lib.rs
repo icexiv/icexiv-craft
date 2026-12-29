@@ -30,9 +30,10 @@ pub use character_stats::{CharacterStatsReader, CharacterStatsReading};
 pub use condition::{
     ALL_CONDITIONS, ConditionClassification, ConditionTextAnalysis, ConditionTextCandidate,
     ConditionTextHint, OrbClassification, OrbHsvStats, analyze_condition_text,
-    analyze_condition_text_without_templates, classify_condition_joint, classify_condition_orb,
-    fuse_condition_signals, orb_condition_likelihoods, parse_condition_text, rgb_to_hsv,
-    verify_condition_with_text,
+    analyze_condition_text_without_templates, classify_condition_joint,
+    classify_condition_joint_with_flag, classify_condition_orb, fuse_condition_signals,
+    fuse_condition_signals_with_flag, observable_condition_mask, orb_condition_likelihoods,
+    parse_condition_text, rgb_to_hsv, verify_condition_with_text,
 };
 pub use digit_ocr::{
     ConnectedComponent, DigitAltCandidate, DigitFontFamily, DigitReadDetailed, DigitReadMode,

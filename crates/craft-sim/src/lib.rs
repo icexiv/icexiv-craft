@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Pure FFXIV crafting rules, physics simulator, calibrated 10-orb transition model,
+//! Pure FFXIV crafting rules, physics simulator, calibrated 11-orb transition model,
 //! recipe presets, quality/HQ utility functions, and crafter profiles.
 //!
 //! Zero RL, solver, GUI, or external recipe-table dependencies.

@@ -41,8 +41,9 @@ use telemetry::{unix_now_secs, unix_timestamp_ms};
 use vision::{
     CharacterStatsReader, CharacterStatsReading, ConditionClassification, CraftingBuffKind,
     DutySteadyHandObservation, ExpBarReader, ExpBarReading, HotbarGcdDetector, HotbarGcdReading,
-    SkillDispatchTable, SynthesisFrameReader, SynthesisLayoutKind, SynthesisObservation,
-    SynthesisWindowRois,
+    HotbarSpecialistAvailabilityDetector, HotbarSpecialistReading, IconAvailabilityConfig,
+    IconAvailabilityState, SkillDispatchTable, SynthesisFrameReader, SynthesisLayoutKind,
+    SynthesisObservation, SynthesisWindowRois,
 };
 
 use crate::app_meta::{app_platform_host_config, ffxiv_window_selector};
@@ -52,6 +53,19 @@ use crate::autopilot::{
 
 /// Safety timeout for GCD dimming casting gate (ms).
 const CASTING_GATE_TIMEOUT_MS: u64 = 3_200;
+
+/// Consecutive stable `Settled` frames required before committing hotbar specialist availability.
+const SPECIALIST_AVAILABILITY_DEBOUNCE_FRAMES: u8 = 3;
+
+/// 「设计变动」热键栏亮态同步写入的内部充能值（纯无状态 `亮=3 / 灰=0`）。
+///
+/// 原因与实测依据：
+/// - FF14 热键栏无剩余次数数字，仅对不可用状态（次数耗尽或缺少能工巧匠图纸）统一施加 `0.50× MultiplyRGB` 变暗；
+/// - 6 组敏感高难配方 3,600 局配对消融（生产 `ExpertOnlineSolver` 1T 20ms）实测：
+///   `Disabled` 75.00%、`Oracle` 精确计数 78.00%、`亮=1` 78.89%（会推迟首次使用 +11.4 步，紧 CP 配方单题最差掉 -5.33 pp）、
+///   `亮=3` 79.89%（单题最差仅 -0.67 pp），统计非劣且彻底避免炉内 3→2→1 计数漂移与闪断；
+/// - 注意：后续 UI 切勿将该内部值 `3` 当作精确剩余次数展示。
+const CAREFUL_OBSERVATION_BRIGHT_CHARGES: u8 = 3;
 
 /// Default per-step solver time budget (ms) when RL weights are loaded (`RL-PUCT`).
 pub const DEFAULT_RL_SOLVER_BUDGET_MS: u64 = 20;
@@ -440,6 +454,44 @@ impl SettledStateDivergenceSig {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct SpecialistAvailabilityDebouncer {
+    co_pending: Option<(IconAvailabilityState, u8)>,
+    hs_pending: Option<(IconAvailabilityState, u8)>,
+    qi_pending: Option<(IconAvailabilityState, u8)>,
+    /// Whether `CarefulObservation` has ever been observed `Bright` during the current craft session.
+    co_seen_bright_in_session: bool,
+}
+
+impl SpecialistAvailabilityDebouncer {
+    fn clear_streaks(&mut self) {
+        self.co_pending = None;
+        self.hs_pending = None;
+        self.qi_pending = None;
+    }
+
+    fn reset_session(&mut self) {
+        self.clear_streaks();
+        self.co_seen_bright_in_session = false;
+    }
+
+    fn advance_streak(
+        slot: &mut Option<(IconAvailabilityState, u8)>,
+        state: IconAvailabilityState,
+    ) -> Option<IconAvailabilityState> {
+        if state == IconAvailabilityState::Unknown {
+            *slot = None;
+            return None;
+        }
+        let streak = match *slot {
+            Some((prev, n)) if prev == state => n.saturating_add(1),
+            _ => 1,
+        };
+        *slot = Some((state, streak));
+        (streak >= SPECIALIST_AVAILABILITY_DEBOUNCE_FRAMES).then_some(state)
+    }
+}
+
 /// Headlessly unit-testable capture-observation -> tracker -> casting-gate -> RL-PUCT solver
 /// -> single-source-of-truth `CraftSessionMachine` pipeline.
 pub struct LiveCopilotPipeline {
@@ -475,6 +527,8 @@ pub struct LiveCopilotPipeline {
     duty_steady_hand_pending: Option<(u8, u8)>,
     last_duty_action_mode: DutyActionLayoutMode,
     last_cosmic_duty_limit: CosmicDutyLimit,
+    specialist_debouncer: SpecialistAvailabilityDebouncer,
+    need_specialist_baseline_reset: bool,
     stop_flag: Option<Arc<AtomicBool>>,
 }
 
@@ -509,6 +563,8 @@ impl LiveCopilotPipeline {
             duty_steady_hand_pending: None,
             last_duty_action_mode: DutyActionLayoutMode::Dual,
             last_cosmic_duty_limit: CosmicDutyLimit::Unlimited,
+            specialist_debouncer: SpecialistAvailabilityDebouncer::default(),
+            need_specialist_baseline_reset: false,
             stop_flag: None,
         }
     }
@@ -523,18 +579,51 @@ impl LiveCopilotPipeline {
         self.last_duty_action_mode
     }
 
-    /// 预判当前帧对应配方是否具备任务指令 1（宇宙稳手 / 奇迹之材，互斥）充能上限，
+    pub fn turn_gate(&self) -> TurnGatePhase {
+        self.turn_gate
+    }
+
+    pub fn is_terminal_state(&self) -> bool {
+        self.tracker.state().is_terminal(self.tracker.spec())
+    }
+
+    pub fn is_specialist_enabled(&self) -> bool {
+        self.tracker.spec().specialist
+    }
+
+    pub fn take_need_specialist_baseline_reset(&mut self) -> bool {
+        std::mem::take(&mut self.need_specialist_baseline_reset)
+    }
+
+    fn reset_specialist_availability_state(&mut self, request_baseline_reset: bool) {
+        self.specialist_debouncer.reset_session();
+        if request_baseline_reset {
+            self.need_specialist_baseline_reset = true;
+        }
+    }
+
+    /// 预判当前帧对应配方是否具备任务指令 1（宇宙稳手 / 奇迹之材，互斥）及其静态充能上限，
     /// 供后台帧循环在 `ingest` 前按需执行 `<0.2ms` `_ActionContents` 充能识别。
-    pub fn expected_steady_hand_max_charges(
+    pub fn expected_duty_action_max_charges(
         &self,
         obs: &SynthesisObservation,
         cfg: &SharedWorkerConfig,
         layout_kind: SynthesisLayoutKind,
-    ) -> u8 {
+    ) -> Option<(ExpertAction, u8)> {
+        let pick = |ssh: u8, mm: u8| -> Option<(ExpertAction, u8)> {
+            if ssh > 0 {
+                Some((ExpertAction::StellarSteadyHand, ssh))
+            } else if mm > 0 {
+                Some((ExpertAction::MaterialMiracle, mm))
+            } else {
+                None
+            }
+        };
         if let Some(ref pinned) = cfg.pinned_spec {
-            return pinned
-                .stellar_steady_hand_charges
-                .max(pinned.material_miracle_charges);
+            return pick(
+                pinned.stellar_steady_hand_charges,
+                pinned.material_miracle_charges,
+            );
         }
         if let (Some(p), Some(q), Some(d)) = (obs.progress, obs.quality, obs.durability)
             && p.max > 0
@@ -547,11 +636,11 @@ impl LiveCopilotPipeline {
                 && !self.last_used_pinned_spec
                 && self.locked_recipe_lookup == Some((cur_limits, cur_profile_key))
             {
-                return self
-                    .tracker
-                    .spec()
-                    .stellar_steady_hand_charges
-                    .max(self.tracker.spec().material_miracle_charges);
+                let spec = self.tracker.spec();
+                return pick(
+                    spec.stellar_steady_hand_charges,
+                    spec.material_miracle_charges,
+                );
             }
             if let Some(spec) = identify_recipe_from_limits_with_layout(
                 cur_limits,
@@ -561,19 +650,18 @@ impl LiveCopilotPipeline {
                 obs.condition,
                 true,
                 layout_kind.as_collectable_hint(),
+            ) && let Some(found) = pick(
+                spec.stellar_steady_hand_charges,
+                spec.material_miracle_charges,
             ) {
-                let max_c = spec
-                    .stellar_steady_hand_charges
-                    .max(spec.material_miracle_charges);
-                if max_c > 0 {
-                    return max_c;
-                }
+                return Some(found);
             }
         }
-        self.tracker
-            .spec()
-            .stellar_steady_hand_charges
-            .max(self.tracker.spec().material_miracle_charges)
+        let spec = self.tracker.spec();
+        pick(
+            spec.stellar_steady_hand_charges,
+            spec.material_miracle_charges,
+        )
     }
 
     #[allow(dead_code)]
@@ -646,6 +734,7 @@ impl LiveCopilotPipeline {
         self.new_craft_open_streak = 0;
         self.gate_suppressed_until_clear = false;
         self.duty_steady_hand_pending = None;
+        self.reset_specialist_availability_state(request_gcd_reset);
         if request_gcd_reset {
             self.need_gcd_baseline_reset = true;
         }
@@ -770,7 +859,7 @@ impl LiveCopilotPipeline {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn ingest_sample_with_duty_and_step_alternatives(
         &mut self,
         backend_name: &str,
@@ -794,8 +883,59 @@ impl LiveCopilotPipeline {
         ts_ms: u64,
         on_solve_start: Option<&dyn Fn(u16)>,
     ) -> Result<RuntimeSamplePayload, String> {
+        self.ingest_sample_with_duty_specialist_and_step_alternatives(
+            backend_name,
+            window_title,
+            obs,
+            step_alternatives,
+            condition_classification,
+            hotbar_gcd,
+            duty_steady_hand,
+            None,
+            capture_ms,
+            read_ms,
+            frame_size,
+            synthesis_window_rect,
+            synthesis_rois,
+            buff_panel_empty,
+            exp_bar,
+            dat_reloaded,
+            reloaded_snapshot,
+            cfg,
+            rl_model,
+            ts_ms,
+            on_solve_start,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_sample_with_duty_specialist_and_step_alternatives(
+        &mut self,
+        backend_name: &str,
+        window_title: &str,
+        obs: SynthesisObservation,
+        step_alternatives: &[u16],
+        condition_classification: Option<ConditionClassification>,
+        hotbar_gcd: Option<HotbarGcdReading>,
+        duty_steady_hand: Option<DutySteadyHandObservation>,
+        hotbar_specialist: Option<HotbarSpecialistReading>,
+        capture_ms: f32,
+        read_ms: f32,
+        frame_size: (u32, u32),
+        synthesis_window_rect: Option<PixelRect>,
+        synthesis_rois: SynthesisWindowRois,
+        buff_panel_empty: Option<bool>,
+        exp_bar: ExpBarReading,
+        dat_reloaded: bool,
+        reloaded_snapshot: Option<FfxivProfileSnapshot>,
+        cfg: &SharedWorkerConfig,
+        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        ts_ms: u64,
+        on_solve_start: Option<&dyn Fn(u16)>,
+    ) -> Result<RuntimeSamplePayload, String> {
         self.last_cosmic_duty_limit = cfg.cosmic_duty_limit;
         let mut forced_resolve = false;
+        let mut session_reset_this_frame = false;
         if cfg.reset_seq != self.last_reset_seq {
             self.last_reset_seq = cfg.reset_seq;
             self.tracker.reset();
@@ -817,11 +957,143 @@ impl LiveCopilotPipeline {
             self.recent_casting_ts_ms = None;
             self.clear_casting_gate(true);
             forced_resolve = true;
+            session_reset_this_frame = true;
         }
 
         let layout_kind = SynthesisLayoutKind::from_rois(&synthesis_rois, obs.window_open);
 
+        // Guard (P1): while Suspended or during Staging/Finalized close debounce (`closed_streak > 0`),
+        // an incomplete observation lacking BOTH durability and progress MUST NOT be treated as a valid
+        // open/resume frame (cannot reset `closed_streak` / `suspended_since_ms` or mutate tracker).
+        if obs.window_open
+            && obs.durability.is_none()
+            && obs.progress.is_none()
+            && self.session_machine.has_pending_close_debounce()
+        {
+            self.specialist_debouncer.clear_streaks();
+            if self.session_machine.is_suspend_timeout_expired(ts_ms) {
+                let tr = self.session_machine.step(
+                    SessionInput::FrameClosed {
+                        had_recent_casting: false,
+                        last_top1: None,
+                    },
+                    ts_ms,
+                    unix_now_secs(),
+                );
+                self.sync_lock_flags(tr.lock_recipe_limits);
+                let mut closed_obs = obs;
+                closed_obs.window_open = false;
+                if tr.snapshot.phase == SessionPhase::Idle {
+                    let _ = self.tracker.ingest_observation(&closed_obs);
+                    self.limits_stabilizer.clear();
+                    self.recipe_initialized = false;
+                    self.locked_recipe_lookup = None;
+                    self.session_observed_max_cp = None;
+                    reset_observed_cp_debounce();
+                    self.last_used_pinned_spec = false;
+                    self.reset_solver_search_cache();
+                    self.cached_solve = None;
+                    self.cached_solve_step = None;
+                    self.last_solve_cfg_sig = None;
+                    self.recent_casting_ts_ms = None;
+                    self.clear_casting_gate(true);
+                }
+                return Ok(RuntimeSamplePayload {
+                    backend_name: backend_name.to_string(),
+                    window_title: window_title.to_string(),
+                    capture_ms,
+                    read_ms,
+                    frame_size,
+                    buffer_to_game_scale: 1.0,
+                    target_is_foreground: true,
+                    observation: closed_obs,
+                    condition_classification,
+                    exp_bar,
+                    synthesis_window_rect: None,
+                    synthesis_relocation_offset: (0.0, 0.0),
+                    synthesis_rois,
+                    character_panel_open: false,
+                    character_stats_reading: None,
+                    duty_action_layout_mode: self.last_duty_action_mode,
+                    duty_steady_hand: None,
+                    cosmic_duty_used_in_craft: self.tracker.cosmic_duty_used_in_craft(),
+                    cosmic_duty_effective_charges: self
+                        .tracker
+                        .effective_cosmic_duty_charges(cfg.cosmic_duty_limit),
+                    recipe_identified: self.recipe_initialized,
+                    spec: self.tracker.spec().clone(),
+                    tracked_state: *self.tracker.state(),
+                    solve_output: self.cached_solve.clone(),
+                    solve_step: self.cached_solve_step,
+                    casting_transition: CastingTransitionDiag {
+                        drive_mode: self.last_drive_mode,
+                        gate_phase: self.turn_gate,
+                        ..CastingTransitionDiag::default()
+                    },
+                    dat_reloaded,
+                    reloaded_snapshot,
+                    physics_residual_ok: self.tracker.efficiency_alert().is_none(),
+                    splendorous_good_detected: self.tracker.splendorous_good_detected(),
+                    efficiency_alert: self.tracker.efficiency_alert().cloned(),
+                    inferred_action: None,
+                    inferred_action_confidence: None,
+                    finished_session: tr.snapshot.finished_session,
+                    session_snapshot: tr.snapshot,
+                    persist_ops: tr.persist_ops,
+                    autopilot_status: AutopilotUiStatus::Disabled,
+                });
+            }
+
+            let mut suppressed_obs = obs;
+            suppressed_obs.window_open = false;
+            return Ok(RuntimeSamplePayload {
+                backend_name: backend_name.to_string(),
+                window_title: window_title.to_string(),
+                capture_ms,
+                read_ms,
+                frame_size,
+                buffer_to_game_scale: 1.0,
+                target_is_foreground: true,
+                observation: suppressed_obs,
+                condition_classification,
+                exp_bar,
+                synthesis_window_rect: None,
+                synthesis_relocation_offset: (0.0, 0.0),
+                synthesis_rois,
+                character_panel_open: false,
+                character_stats_reading: None,
+                duty_action_layout_mode: self.last_duty_action_mode,
+                duty_steady_hand: None,
+                cosmic_duty_used_in_craft: self.tracker.cosmic_duty_used_in_craft(),
+                cosmic_duty_effective_charges: self
+                    .tracker
+                    .effective_cosmic_duty_charges(cfg.cosmic_duty_limit),
+                recipe_identified: self.recipe_initialized,
+                spec: self.tracker.spec().clone(),
+                tracked_state: *self.tracker.state(),
+                solve_output: self.cached_solve.clone(),
+                solve_step: self.cached_solve_step,
+                casting_transition: CastingTransitionDiag {
+                    drive_mode: self.last_drive_mode,
+                    gate_phase: self.turn_gate,
+                    ..CastingTransitionDiag::default()
+                },
+                dat_reloaded,
+                reloaded_snapshot,
+                physics_residual_ok: self.tracker.efficiency_alert().is_none(),
+                splendorous_good_detected: self.tracker.splendorous_good_detected(),
+                efficiency_alert: self.tracker.efficiency_alert().cloned(),
+                inferred_action: None,
+                inferred_action_confidence: None,
+                finished_session: None,
+                session_snapshot: self.current_snapshot_noop(),
+                persist_ops: Vec::new(),
+                autopilot_status: AutopilotUiStatus::Disabled,
+            });
+        }
+
         if !obs.window_open {
+            self.specialist_debouncer.clear_streaks();
             let pre_close_top1 = self
                 .cached_solve
                 .as_ref()
@@ -937,6 +1209,7 @@ impl LiveCopilotPipeline {
             .limits_stabilizer
             .observe_with_opening(raw_limits, raw_is_opening);
         if matches!(decision, LimitsDecision::IgnoreGlitch { .. }) {
+            self.specialist_debouncer.clear_streaks();
             return Ok(RuntimeSamplePayload {
                 backend_name: backend_name.to_string(),
                 window_title: window_title.to_string(),
@@ -1052,6 +1325,7 @@ impl LiveCopilotPipeline {
                         self.cached_solve_step = None;
                         self.clear_casting_gate(true);
                         forced_resolve = true;
+                        session_reset_this_frame = true;
                     }
                     self.locked_recipe_lookup = None;
                     reset_observed_cp_debounce();
@@ -1167,6 +1441,7 @@ impl LiveCopilotPipeline {
 
         // Guard: never feed an uninitialized cold-start placeholder recipe into tracker, solver, or UI.
         if !self.recipe_initialized {
+            self.specialist_debouncer.clear_streaks();
             self.cached_solve = None;
             self.cached_solve_step = None;
             return Ok(RuntimeSamplePayload {
@@ -1254,8 +1529,9 @@ impl LiveCopilotPipeline {
             }
         }
 
-        let raw_signal_a =
-            drive_mode == TrackingDriveMode::GcdDriven && hotbar_gcd.is_some_and(|g| g.gcd_active);
+        let prev_turn_gate = self.turn_gate;
+        let gcd_active = hotbar_gcd.is_some_and(|g| g.gcd_active);
+        let raw_signal_a = drive_mode == TrackingDriveMode::GcdDriven && gcd_active;
         if !raw_signal_a {
             self.gate_suppressed_until_clear = false;
         }
@@ -1308,10 +1584,12 @@ impl LiveCopilotPipeline {
                 self.settled_cond_divergence_streak = None;
                 self.settled_state_divergence_streak = None;
                 self.new_craft_open_streak = 0;
+                self.specialist_debouncer.clear_streaks();
                 self.turn_gate = TurnGatePhase::Settled;
             }
             TurnGatePhase::Casting { since_ms } => {
                 self.duty_steady_hand_pending = None;
+                self.specialist_debouncer.clear_streaks();
                 self.recent_casting_ts_ms = Some(ts_ms);
                 if raw_signal_a {
                     let elapsed_ms = ts_ms.saturating_sub(since_ms);
@@ -1393,6 +1671,7 @@ impl LiveCopilotPipeline {
                 }
             }
             TurnGatePhase::PostGcdSettle => {
+                self.specialist_debouncer.clear_streaks();
                 // 1 frame after GCD recovered to bright: check whether panel state actually changed.
                 let step_advanced = raw_step_eff > prev_state.step;
                 let same_step_changed = raw_step_eff == prev_state.step
@@ -1438,6 +1717,7 @@ impl LiveCopilotPipeline {
                     self.settled_cond_divergence_streak = None;
                     self.settled_state_divergence_streak = None;
                     self.duty_steady_hand_pending = None;
+                    self.specialist_debouncer.clear_streaks();
                     self.recent_casting_ts_ms = Some(ts_ms);
                     self.turn_gate = TurnGatePhase::Casting { since_ms: ts_ms };
                     let detail = hotbar_gcd
@@ -1495,6 +1775,8 @@ impl LiveCopilotPipeline {
                         self.duty_steady_hand_pending = None;
                         self.sync_lock_flags(false);
                         self.reset_gcd_watchdog();
+                        self.reset_specialist_availability_state(true);
+                        session_reset_this_frame = true;
                         should_ingest_tracker = true;
                         call_session_machine = true;
                     }
@@ -1623,7 +1905,9 @@ impl LiveCopilotPipeline {
                         } else {
                             duty_changed =
                                 self.update_duty_charges_debounced(duty_steady_hand, raw_signal_a);
-                            if self.session_machine.phase() == SessionPhase::Suspended {
+                            if self.session_machine.phase() == SessionPhase::Suspended
+                                && (raw_obs.durability.is_some() || raw_obs.progress.is_some())
+                            {
                                 call_session_machine = true;
                             }
                         }
@@ -1666,6 +1950,29 @@ impl LiveCopilotPipeline {
         }
 
         let is_terminal_state = self.tracker.state().is_terminal(self.tracker.spec());
+        let craft_step_restarted = self.tracker.state().step < prev_state.step;
+        if craft_step_restarted {
+            self.reset_specialist_availability_state(true);
+        }
+
+        // 4b. Hotbar specialist availability (CarefulObservation / HeartAndSoul / QuickInnovation):
+        //     strictly sampled ONLY while window_open && Settled && !gcd_active && non-terminal && specialist.
+        let allow_specialist_sample = !session_reset_this_frame
+            && !craft_step_restarted
+            && prev_turn_gate == TurnGatePhase::Settled
+            && self.turn_gate == TurnGatePhase::Settled
+            && !gcd_active
+            && !is_terminal_obs
+            && !is_terminal_state
+            && self.tracker.spec().specialist;
+        if allow_specialist_sample {
+            if self.update_specialist_availability_debounced(hotbar_specialist, &raw_obs, &obs) {
+                state_changed = true;
+            }
+        } else {
+            self.specialist_debouncer.clear_streaks();
+        }
+
         if is_terminal_state {
             self.reset_solver_search_cache();
             self.cached_solve = None;
@@ -1673,7 +1980,7 @@ impl LiveCopilotPipeline {
             self.last_solve_cfg_sig = None;
             self.recent_casting_ts_ms = None;
         } else {
-            if self.tracker.state().step < prev_state.step {
+            if craft_step_restarted {
                 self.reset_solver_search_cache();
             }
             // Hard invariant: never keep emitting a stale cached_solve computed for condition A
@@ -2044,6 +2351,133 @@ impl LiveCopilotPipeline {
         }
         false
     }
+
+    /// 热键栏 3 专家技（设计变动 / 专心致志 / 快速改革）可用性 3 帧防抖同步
+    /// （严格执行「设计变动 亮=3/灰=0」与可逆自愈、改革中门控快速改革、开炉 0 图纸联动）
+    fn update_specialist_availability_debounced(
+        &mut self,
+        reading: Option<HotbarSpecialistReading>,
+        raw_obs: &SynthesisObservation,
+        obs: &SynthesisObservation,
+    ) -> bool {
+        let Some(reading) = reading else {
+            self.specialist_debouncer.clear_streaks();
+            return false;
+        };
+        if reading.gcd_suppressed || !self.tracker.spec().specialist {
+            self.specialist_debouncer.clear_streaks();
+            return false;
+        }
+
+        if reading.careful_observation.state == IconAvailabilityState::Bright
+            || reading.careful_observation.learned_baseline_slots > 0
+        {
+            self.specialist_debouncer.co_seen_bright_in_session = true;
+        }
+
+        let mut changed = false;
+
+        // 1. 设计变动（CarefulObservation）：纯无状态「亮=3 / 灰=0」，Unknown 保持原值不动。
+        //    热键栏无次数角标仅做 0.50× 置暗；3,600 局配对消融实测亮=3（79.89%，单题最差 -0.67 pp）
+        //    全面优于亮=1（78.89%，推迟首用 +11.4 步且紧 CP 单题最差 -5.33 pp）并与 Oracle（78.00%）统计非劣，
+        //    同时避免炉内 3→2→1 计数漂移；注意 UI 切勿将内部值 3 当作精确剩余次数展示。
+        let co_confirmed = SpecialistAvailabilityDebouncer::advance_streak(
+            &mut self.specialist_debouncer.co_pending,
+            reading.careful_observation.state,
+        );
+        if let Some(co_state) = co_confirmed {
+            match co_state {
+                IconAvailabilityState::Disabled => {
+                    changed |= self.tracker.set_careful_observation_charges(0);
+                }
+                IconAvailabilityState::Bright => {
+                    changed |= self
+                        .tracker
+                        .set_careful_observation_charges(CAREFUL_OBSERVATION_BRIGHT_CHARGES);
+                }
+                IconAvailabilityState::Unknown => {}
+            }
+        }
+
+        // 2. 专心致志（HeartAndSoul）：Disabled -> false；Bright（且 !heart_and_soul_active）-> true；Unknown 不动
+        let hs_confirmed = SpecialistAvailabilityDebouncer::advance_streak(
+            &mut self.specialist_debouncer.hs_pending,
+            reading.heart_and_soul.state,
+        );
+        if let Some(hs_state) = hs_confirmed {
+            match hs_state {
+                IconAvailabilityState::Disabled => {
+                    changed |= self.tracker.set_heart_and_soul_available(false);
+                }
+                IconAvailabilityState::Bright => {
+                    if !self.tracker.state().buffs.heart_and_soul_active {
+                        changed |= self.tracker.set_heart_and_soul_available(true);
+                    }
+                }
+                IconAvailabilityState::Unknown => {}
+            }
+        }
+
+        // 3. 快速改革（QuickInnovation）：仅在 innovation == 0 且本帧未观测到 Innovation > 0 时采样
+        let innovation_active = self.tracker.state().buffs.innovation > 0
+            || obs_has_innovation(raw_obs)
+            || obs_has_innovation(obs);
+        if innovation_active {
+            self.specialist_debouncer.qi_pending = None;
+        } else if let Some(qi_state) = SpecialistAvailabilityDebouncer::advance_streak(
+            &mut self.specialist_debouncer.qi_pending,
+            reading.quick_innovation.state,
+        ) {
+            match qi_state {
+                IconAvailabilityState::Disabled => {
+                    changed |= self.tracker.set_quick_innovation_available(false);
+                }
+                IconAvailabilityState::Bright => {
+                    changed |= self.tracker.set_quick_innovation_available(true);
+                }
+                IconAvailabilityState::Unknown => {}
+            }
+        }
+
+        // 4. 开炉 0 图纸联动：step == 1 连续 3 帧测到设计变动冷启动 Disabled（且本炉从未见过亮态），
+        //    对当前返回 Unknown（未放可见栏）的专心致志 / 快速改革同步置 false（有可见栏的仍独立判定）。
+        if co_confirmed == Some(IconAvailabilityState::Disabled)
+            && self.tracker.state().step <= 1
+            && !self.specialist_debouncer.co_seen_bright_in_session
+            && reading.careful_observation.learned_baseline_slots == 0
+        {
+            if reading.heart_and_soul.state == IconAvailabilityState::Unknown {
+                changed |= self.tracker.set_heart_and_soul_available(false);
+            }
+            if !innovation_active
+                && reading.quick_innovation.state == IconAvailabilityState::Unknown
+            {
+                changed |= self.tracker.set_quick_innovation_available(false);
+            }
+        }
+
+        if changed {
+            self.cached_solve = None;
+            self.cached_solve_step = None;
+            self.reset_solver_search_cache();
+        }
+        changed
+    }
+}
+
+fn obs_has_innovation(obs: &SynthesisObservation) -> bool {
+    obs.observed_buffs.as_ref().is_some_and(|ob| {
+        if ob.is_high_confidence() {
+            ob.innovation > 0
+        } else {
+            ob.innovation > 0
+                || ob.slots.iter().any(|s| {
+                    s.kind == CraftingBuffKind::Innovation
+                        && s.name_score >= 0.55
+                        && s.value.is_none_or(|v| v > 0)
+                })
+        }
+    })
 }
 
 fn detect_settled_state_divergence(
@@ -2253,6 +2687,18 @@ pub(crate) fn sync_gcd_detector_with_pipeline(
         } else if baseline_reset {
             det.reset_baselines();
         }
+    }
+}
+
+/// Apply pending specialist availability detector baseline reset when a craft session resets or switches.
+pub(crate) fn sync_specialist_detector_with_pipeline(
+    pipeline: &mut LiveCopilotPipeline,
+    specialist_detector: &mut Option<HotbarSpecialistAvailabilityDetector>,
+) {
+    if pipeline.take_need_specialist_baseline_reset()
+        && let Some(det) = specialist_detector.as_mut()
+    {
+        det.reset_baselines();
     }
 }
 
@@ -2754,6 +3200,7 @@ fn run_worker_loop(
     let mut autopilot = AutopilotController::new();
     let mut input_executor = default_input_executor();
     let mut gcd_detector: Option<HotbarGcdDetector> = None;
+    let mut specialist_detector: Option<HotbarSpecialistAvailabilityDetector> = None;
     let mut gcd_detector_key: Option<(DoHJob, (u32, u32), GeometryCalibration, u32)> = None;
 
     let mut connected_info: Option<(String, String, Option<PathBuf>)> = None;
@@ -2787,6 +3234,7 @@ fn run_worker_loop(
             dat_watcher = attach_dat_watcher(local_snapshot.as_ref(), &wake);
             reader.reset_live_offset();
             gcd_detector_key = None;
+            specialist_detector = None;
             char_stats_debouncer.reset();
             character_panel_open = false;
             last_character_stats = None;
@@ -2949,6 +3397,8 @@ fn run_worker_loop(
                 character_panel_open = false;
                 last_character_stats = None;
                 let tr = pipeline.disconnect(unix_timestamp_ms());
+                sync_gcd_detector_with_pipeline(&mut pipeline, &mut gcd_detector);
+                sync_specialist_detector_with_pipeline(&mut pipeline, &mut specialist_detector);
                 if !tr.persist_ops.is_empty() {
                     let _ = send_worker_update(
                         &tx,
@@ -3001,6 +3451,8 @@ fn run_worker_loop(
                 character_panel_open = false;
                 last_character_stats = None;
                 let tr = pipeline.disconnect(unix_timestamp_ms());
+                sync_gcd_detector_with_pipeline(&mut pipeline, &mut gcd_detector);
+                sync_specialist_detector_with_pipeline(&mut pipeline, &mut specialist_detector);
                 if !tr.persist_ops.is_empty() {
                     let _ = send_worker_update(
                         &tx,
@@ -3146,12 +3598,48 @@ fn run_worker_loop(
                 buffer_to_game_scale,
             );
             gcd_detector = Some(HotbarGcdDetector::from_dispatch_table(&table));
+            specialist_detector =
+                Some(HotbarSpecialistAvailabilityDetector::from_profile_snapshot(
+                    cfg.job,
+                    snap,
+                    frame_size,
+                    cfg.calibration,
+                    buffer_to_game_scale,
+                    IconAvailabilityConfig::default(),
+                ));
             gcd_detector_key = Some(gcd_key);
         }
 
         let hotbar_gcd = if read_out.observation.window_open {
             gcd_detector.as_mut().map(|det| {
                 det.observe_frame(&captured.image, read_out.observation.cp.map(|c| c.current))
+            })
+        } else {
+            None
+        };
+
+        let bright_gain = gcd_detector
+            .as_ref()
+            .and_then(HotbarGcdDetector::bright_reference_gain);
+        let gcd_active = hotbar_gcd.is_some_and(|g| g.gcd_active);
+        let specialist_enabled = cfg
+            .pinned_spec
+            .as_ref()
+            .map_or(cfg.profile.is_specialist(), |s| s.specialist)
+            || pipeline.is_specialist_enabled();
+        let hotbar_specialist = if read_out.observation.window_open
+            && pipeline.turn_gate() == TurnGatePhase::Settled
+            && !gcd_active
+            && !pipeline.is_terminal_state()
+            && specialist_enabled
+        {
+            specialist_detector.as_mut().map(|det| {
+                det.observe_frame(
+                    &captured.image,
+                    read_out.synthesis_window_rect,
+                    bright_gain,
+                    false,
+                )
             })
         } else {
             None
@@ -3169,15 +3657,14 @@ fn run_worker_loop(
 
         let read_relocation_offset = read_out.relocation_offset;
         let duty_steady_hand = if read_out.observation.window_open {
-            let expected_max = pipeline.expected_steady_hand_max_charges(
+            if let Some((duty_action, expected_max)) = pipeline.expected_duty_action_max_charges(
                 &read_out.observation,
                 &cfg,
                 SynthesisLayoutKind::from_rois(
                     &read_out.effective_rois,
                     read_out.observation.window_open,
                 ),
-            );
-            if expected_max > 0 {
+            ) {
                 let duty_proj = AddonGeometryProjector::new(
                     &snap.addon,
                     &snap.cfg,
@@ -3185,14 +3672,23 @@ fn run_worker_loop(
                     cfg.calibration,
                 )
                 .with_buffer_to_game_scale(buffer_to_game_scale);
+                let duty_alpha = snap
+                    .addon
+                    .get_by_name("_ActionContents")
+                    .map(|e| e.alpha)
+                    .unwrap_or(255);
                 duty_proj
                     .project_action_contents_window()
                     .map(|widget_rect| {
-                        vision::detect_duty_steady_hand_charges(
+                        vision::detect_duty_action_charges(
                             &captured.image,
                             widget_rect,
+                            duty_action,
                             expected_max,
                             pipeline.last_duty_action_mode(),
+                            duty_alpha,
+                            None,
+                            bright_gain,
                         )
                     })
             } else {
@@ -3203,7 +3699,7 @@ fn run_worker_loop(
         };
 
         let synthesis_window_open = read_out.observation.window_open;
-        match pipeline.ingest_sample_with_duty_and_step_alternatives(
+        match pipeline.ingest_sample_with_duty_specialist_and_step_alternatives(
             captured.backend_name.as_ref(),
             win_title,
             read_out.observation,
@@ -3211,6 +3707,7 @@ fn run_worker_loop(
             read_out.condition_classification,
             hotbar_gcd,
             duty_steady_hand,
+            hotbar_specialist,
             capture_ms,
             read_out.elapsed_ms,
             frame_size,
@@ -3254,6 +3751,7 @@ fn run_worker_loop(
                     }
                 }
                 sync_gcd_detector_with_pipeline(&mut pipeline, &mut gcd_detector);
+                sync_specialist_detector_with_pipeline(&mut pipeline, &mut specialist_detector);
 
                 if wake.is_stopped() {
                     break;
@@ -3391,5 +3889,823 @@ mod wake_signal_tests {
             t1.elapsed()
         );
         assert!(wake.is_stopped());
+    }
+}
+
+#[cfg(test)]
+mod specialist_availability_tests {
+    use super::*;
+    use image::{Rgba, RgbaImage};
+    use vision::{ObservedCraftingBuffs, SpecialistHotbarSlot, ValuePair};
+
+    fn fill_slot(img: &mut RgbaImage, rect: PixelRect, rgb: [u8; 3]) {
+        let x0 = rect.x as u32;
+        let y0 = rect.y as u32;
+        let x1 = (rect.x + rect.width) as u32;
+        let y1 = (rect.y + rect.height) as u32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                img.put_pixel(x, y, Rgba([rgb[0], rgb[1], rgb[2], 255]));
+            }
+        }
+    }
+
+    fn dim_50pct(rgb: [u8; 3]) -> [u8; 3] {
+        [
+            (f32::from(rgb[0]) * 0.50).round() as u8,
+            (f32::from(rgb[1]) * 0.50).round() as u8,
+            (f32::from(rgb[2]) * 0.50).round() as u8,
+        ]
+    }
+
+    fn specialist_test_cfg() -> (ExpertRecipeSpec, SharedWorkerConfig) {
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5600,
+            control: 5500,
+            cp: 700,
+            manipulation: true,
+            heart_and_soul: true,
+            quick_innovation: true,
+            food: None,
+            potion: None,
+            splendorous_good_bonus: false,
+        };
+        let mut spec = damaged_waterway_component_preset(&profile);
+        spec.specialist = true;
+        let cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: Some(spec.clone()),
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: CosmicDutyLimit::Unlimited,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 1,
+            reset_seq: 1,
+            local_api: None,
+        };
+        (spec, cfg)
+    }
+
+    fn gcd_reading(active: bool) -> HotbarGcdReading {
+        HotbarGcdReading {
+            gcd_active: active,
+            dimmed_slots: if active { 6 } else { 0 },
+            eligible_slots: 8,
+            dimmed_ratio: if active { 0.75 } else { 0.0 },
+            median_v_ratio: if active { 0.51 } else { 1.0 },
+            baseline_ready: true,
+            elapsed_ms: 0.3,
+        }
+    }
+
+    fn make_obs(
+        spec: &ExpertRecipeSpec,
+        step: u16,
+        condition: CraftCondition,
+        innovation: u8,
+    ) -> SynthesisObservation {
+        let mut buffs = ObservedCraftingBuffs::confirmed_empty();
+        buffs.innovation = innovation;
+        buffs.confidence = 0.98;
+        SynthesisObservation {
+            window_open: true,
+            step: Some(step),
+            durability: Some(ValuePair::new(
+                u32::from(spec.max_durability),
+                u32::from(spec.max_durability),
+            )),
+            progress: Some(ValuePair::new(0, spec.max_progress)),
+            quality: Some(ValuePair::new(0, spec.max_quality)),
+            cp: Some(ValuePair::new(
+                u32::from(spec.max_cp),
+                u32::from(spec.max_cp),
+            )),
+            condition: Some(condition),
+            crafter_level: Some(100),
+            observed_buffs: Some(buffs),
+            confidence: 0.98,
+        }
+    }
+
+    #[test]
+    fn specialist_e2e_co_bright_to_dim_blocks_solver_gcd_freezes_and_recovers_reversibly() {
+        let (spec, cfg) = specialist_test_cfg();
+        let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 1);
+
+        let rect_co = PixelRect::new(20.0, 20.0, 56.0, 56.0);
+        let rect_hs = PixelRect::new(90.0, 20.0, 56.0, 56.0);
+        let rect_qi = PixelRect::new(160.0, 20.0, 56.0, 56.0);
+        let co_bright = [164u8, 140, 114];
+        let hs_bright = [136u8, 110, 85];
+        let qi_bright = [174u8, 118, 67];
+
+        let mut det = HotbarSpecialistAvailabilityDetector::new(
+            vec![
+                SpecialistHotbarSlot {
+                    action: ExpertAction::CarefulObservation,
+                    bar: 0,
+                    slot: 0,
+                    rect: rect_co,
+                    alpha: 255,
+                },
+                SpecialistHotbarSlot {
+                    action: ExpertAction::HeartAndSoul,
+                    bar: 0,
+                    slot: 1,
+                    rect: rect_hs,
+                    alpha: 255,
+                },
+                SpecialistHotbarSlot {
+                    action: ExpertAction::QuickInnovation,
+                    bar: 0,
+                    slot: 2,
+                    rect: rect_qi,
+                    alpha: 255,
+                },
+            ],
+            IconAvailabilityConfig::default(),
+        );
+
+        let mk_frame = |co_dim: bool, hs_dim: bool, qi_dim: bool| {
+            let mut img = RgbaImage::from_pixel(260, 100, Rgba([20, 22, 26, 255]));
+            fill_slot(
+                &mut img,
+                rect_co,
+                if co_dim {
+                    dim_50pct(co_bright)
+                } else {
+                    co_bright
+                },
+            );
+            fill_slot(
+                &mut img,
+                rect_hs,
+                if hs_dim {
+                    dim_50pct(hs_bright)
+                } else {
+                    hs_bright
+                },
+            );
+            fill_slot(
+                &mut img,
+                rect_qi,
+                if qi_dim {
+                    dim_50pct(qi_bright)
+                } else {
+                    qi_bright
+                },
+            );
+            img
+        };
+
+        let obs_s1 = make_obs(&spec, 1, CraftCondition::Normal, 0);
+        let bright_img = mk_frame(false, false, false);
+        let co_dim_img = mk_frame(true, false, false);
+        let all_dim_img = mk_frame(true, true, true);
+
+        // 0. Opening frame locks initial state (`Unlocked -> Settled`, charges starts at 3).
+        let p0 = pipeline
+            .ingest_sample_with_duty_specialist_and_step_alternatives(
+                "mock",
+                "FFXIV",
+                obs_s1.clone(),
+                &[],
+                None,
+                Some(gcd_reading(false)),
+                None,
+                None,
+                1.0,
+                1.0,
+                (260, 100),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("open craft");
+        assert_eq!(pipeline.turn_gate(), TurnGatePhase::Settled);
+        assert_eq!(p0.tracked_state.buffs.careful_observation_charges, 3);
+
+        // 1. 3 consecutive Bright frames keep `CarefulObservation` at 3 (`亮=3 / 灰=0`) and learn baseline.
+        for i in 0..3u64 {
+            let reading = det.observe_frame(&bright_img, None, Some(1.0), false);
+            let p = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s1.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(false)),
+                    None,
+                    Some(reading),
+                    1.0,
+                    1.0,
+                    (260, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    1_200 + i * 220,
+                    None,
+                )
+                .expect("bright frame");
+            assert_eq!(p.tracked_state.buffs.careful_observation_charges, 3);
+        }
+
+        // 2. Global 2s-3s GCD dimming (`Casting` + `PostGcdSettle`) MUST freeze & clear streaks!
+        // Feed 2 Settled dim frames first (not yet committed), then enter GCD dimming for 3 frames.
+        for i in 0..2u64 {
+            let reading = det.observe_frame(&co_dim_img, None, Some(1.0), false);
+            let p = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s1.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(false)),
+                    None,
+                    Some(reading),
+                    1.0,
+                    1.0,
+                    (260, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    2_000 + i * 220,
+                    None,
+                )
+                .expect("pre-gcd dim");
+            assert_eq!(p.tracked_state.buffs.careful_observation_charges, 3);
+        }
+        // Enter Casting (gcd_active = true) for 3 frames with ALL icons dimmed 0.50x
+        for i in 0..3u64 {
+            let reading = det.observe_frame(&all_dim_img, None, Some(1.0), false);
+            let p = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s1.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(true)),
+                    None,
+                    Some(reading),
+                    1.0,
+                    1.0,
+                    (260, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    2_600 + i * 220,
+                    None,
+                )
+                .expect("casting frame");
+            assert_eq!(p.tracked_state.buffs.careful_observation_charges, 3);
+            assert!(p.tracked_state.buffs.heart_and_soul_available);
+            assert!(p.tracked_state.buffs.quick_innovation_available);
+        }
+        // Recover from Casting -> PostGcdSettle (1 frame), then PostGcdSettle -> Settled (1 frame):
+        // even with dimmed icons, neither frame may commit!
+        for i in 0..2u64 {
+            let reading = det.observe_frame(&all_dim_img, None, Some(1.0), false);
+            let p = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s1.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(false)),
+                    None,
+                    Some(reading),
+                    1.0,
+                    1.0,
+                    (260, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    3_400 + i * 220,
+                    None,
+                )
+                .expect("post-gcd settle");
+            assert_eq!(p.tracked_state.buffs.careful_observation_charges, 3);
+            assert!(p.tracked_state.buffs.heart_and_soul_available);
+            assert!(p.tracked_state.buffs.quick_innovation_available);
+        }
+        assert_eq!(pipeline.turn_gate(), TurnGatePhase::Settled);
+
+        // 3. Now back in Settled: because GCD cleared prior streaks, 1st & 2nd dim frames keep
+        //    charges == 3; 3rd consecutive dim frame zeroes charges & immediately re-solves!
+        for i in 0..3u64 {
+            let reading = det.observe_frame(&co_dim_img, None, Some(1.0), false);
+            let p = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s1.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(false)),
+                    None,
+                    Some(reading),
+                    1.0,
+                    1.0,
+                    (260, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    4_000 + i * 220,
+                    None,
+                )
+                .expect("settled co dim");
+            if i < 2 {
+                assert_eq!(
+                    p.tracked_state.buffs.careful_observation_charges,
+                    3,
+                    "frame {} must stay debounced",
+                    i + 1
+                );
+            } else {
+                assert_eq!(p.tracked_state.buffs.careful_observation_charges, 0);
+                // Because CO was previously seen Bright in this session, step==1 0-delineation
+                // linkage must NOT disable HeartAndSoul or QuickInnovation.
+                assert!(p.tracked_state.buffs.heart_and_soul_available);
+                assert!(p.tracked_state.buffs.quick_innovation_available);
+                let solve = p
+                    .solve_output
+                    .expect("must immediately re-solve when CarefulObservation drops to 0");
+                assert!(
+                    !solve.recommendations.is_empty(),
+                    "solver must immediately provide another legal recommendation"
+                );
+                assert!(
+                    solve
+                        .recommendations
+                        .iter()
+                        .all(|r| r.action != ExpertAction::CarefulObservation),
+                    "solver must NOT recommend CarefulObservation once charges == 0"
+                );
+            }
+        }
+
+        // 4. Reversible self-heal: occlusion/dim clears -> 3 consecutive Bright frames restore 0 -> 3!
+        for i in 0..3u64 {
+            let reading = det.observe_frame(&bright_img, None, Some(1.0), false);
+            let p = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s1.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(false)),
+                    None,
+                    Some(reading),
+                    1.0,
+                    1.0,
+                    (260, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    5_000 + i * 220,
+                    None,
+                )
+                .expect("bright recovery");
+            if i < 2 {
+                assert_eq!(p.tracked_state.buffs.careful_observation_charges, 0);
+            } else {
+                assert_eq!(
+                    p.tracked_state.buffs.careful_observation_charges, 3,
+                    "3 consecutive Bright frames must self-heal CarefulObservation back to 3"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn specialist_e2e_quick_innovation_gated_by_innovation_and_hs_dim_disables() {
+        let (spec, cfg) = specialist_test_cfg();
+        let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 1);
+
+        let rect_hs = PixelRect::new(20.0, 20.0, 56.0, 56.0);
+        let rect_qi = PixelRect::new(90.0, 20.0, 56.0, 56.0);
+        let hs_bright = [136u8, 110, 85];
+        let qi_bright = [174u8, 118, 67];
+
+        let mut det = HotbarSpecialistAvailabilityDetector::new(
+            vec![
+                SpecialistHotbarSlot {
+                    action: ExpertAction::HeartAndSoul,
+                    bar: 0,
+                    slot: 1,
+                    rect: rect_hs,
+                    alpha: 255,
+                },
+                SpecialistHotbarSlot {
+                    action: ExpertAction::QuickInnovation,
+                    bar: 0,
+                    slot: 2,
+                    rect: rect_qi,
+                    alpha: 255,
+                },
+            ],
+            IconAvailabilityConfig::default(),
+        );
+
+        let mut dim_both = RgbaImage::from_pixel(200, 100, Rgba([20, 22, 26, 255]));
+        fill_slot(&mut dim_both, rect_hs, dim_50pct(hs_bright));
+        fill_slot(&mut dim_both, rect_qi, dim_50pct(qi_bright));
+
+        // Step 1 open
+        let obs_s1 = make_obs(&spec, 1, CraftCondition::Normal, 0);
+        let _ = pipeline
+            .ingest_sample_with_duty_specialist_and_step_alternatives(
+                "mock",
+                "FFXIV",
+                obs_s1,
+                &[],
+                None,
+                Some(gcd_reading(false)),
+                None,
+                None,
+                1.0,
+                1.0,
+                (200, 100),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("open");
+
+        // Advance to Step 2 with regular 18 CP Innovation active (`innovation = 4`, CP 700 -> 682)
+        let mut obs_s2_inno = make_obs(&spec, 2, CraftCondition::Normal, 4);
+        obs_s2_inno.cp = Some(ValuePair::new(682, 700));
+        // 2 frames to advance step in Settled without GCD
+        for i in 0..2u64 {
+            let _ = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s2_inno.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(false)),
+                    None,
+                    None,
+                    1.0,
+                    1.0,
+                    (200, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    1_300 + i * 220,
+                    None,
+                )
+                .expect("advance to step 2 with innovation");
+        }
+
+        // Feed 4 Settled frames where BOTH HeartAndSoul & QuickInnovation icons are 0.50x dimmed
+        // while `innovation == 4`:
+        // - HeartAndSoul MUST be disabled on frame 3;
+        // - QuickInnovation MUST remain `true` (gated while `innovation > 0`)!
+        for i in 0..4u64 {
+            let reading = det.observe_frame(&dim_both, None, Some(1.0), false);
+            let p = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s2_inno.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(false)),
+                    None,
+                    Some(reading),
+                    1.0,
+                    1.0,
+                    (200, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    2_000 + i * 220,
+                    None,
+                )
+                .expect("dim during innovation");
+            assert_eq!(p.tracked_state.buffs.innovation, 4);
+            assert!(
+                p.tracked_state.buffs.quick_innovation_available,
+                "QuickInnovation must NOT be falsely disabled while regular Innovation > 0"
+            );
+            if i < 2 {
+                assert!(p.tracked_state.buffs.heart_and_soul_available);
+            } else {
+                assert!(
+                    !p.tracked_state.buffs.heart_and_soul_available,
+                    "HeartAndSoul must be disabled after 3 consecutive dimmed Settled frames"
+                );
+                let solve = p.solve_output.expect("re-solved after HS disabled");
+                assert!(
+                    solve
+                        .recommendations
+                        .iter()
+                        .all(|r| r.action != ExpertAction::HeartAndSoul),
+                    "solver must not recommend HeartAndSoul once disabled"
+                );
+            }
+        }
+
+        // Once Innovation expires (`innovation == 0`), QuickInnovation dimming disables after 3 frames.
+        let mut obs_s6_no_inno = make_obs(&spec, 6, CraftCondition::Normal, 0);
+        obs_s6_no_inno.cp = Some(ValuePair::new(664, 700));
+        for i in 0..2u64 {
+            let _ = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s6_no_inno.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(false)),
+                    None,
+                    None,
+                    1.0,
+                    1.0,
+                    (200, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    3_200 + i * 220,
+                    None,
+                )
+                .expect("advance past innovation");
+        }
+        for i in 0..3u64 {
+            let reading = det.observe_frame(&dim_both, None, Some(1.0), false);
+            let p = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s6_no_inno.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(false)),
+                    None,
+                    Some(reading),
+                    1.0,
+                    1.0,
+                    (200, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    4_000 + i * 220,
+                    None,
+                )
+                .expect("qi dim after innovation expired");
+            if i < 2 {
+                assert!(p.tracked_state.buffs.quick_innovation_available);
+            } else {
+                assert!(!p.tracked_state.buffs.quick_innovation_available);
+                let solve = p.solve_output.expect("re-solved after QI disabled");
+                assert!(
+                    solve
+                        .recommendations
+                        .iter()
+                        .all(|r| r.action != ExpertAction::QuickInnovation),
+                    "solver must not recommend QuickInnovation once disabled"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn specialist_e2e_step1_zero_delineation_cold_start_and_craft_reset_cleanup() {
+        let (spec, cfg) = specialist_test_cfg();
+        let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 1);
+
+        // Only CarefulObservation is placed on a visible hotbar; HeartAndSoul & QuickInnovation
+        // are absent (returning Unknown).
+        let rect_co = PixelRect::new(20.0, 20.0, 56.0, 56.0);
+        let co_bright = [164u8, 140, 114];
+        let mut det = Some(HotbarSpecialistAvailabilityDetector::new(
+            vec![SpecialistHotbarSlot {
+                action: ExpertAction::CarefulObservation,
+                bar: 0,
+                slot: 0,
+                rect: rect_co,
+                alpha: 255,
+            }],
+            IconAvailabilityConfig::default(),
+        ));
+
+        let mut co_dim_img = RgbaImage::from_pixel(120, 100, Rgba([20, 22, 26, 255]));
+        fill_slot(&mut co_dim_img, rect_co, dim_50pct(co_bright));
+        let mut co_bright_img = RgbaImage::from_pixel(120, 100, Rgba([20, 22, 26, 255]));
+        fill_slot(&mut co_bright_img, rect_co, co_bright);
+
+        let obs_s1 = make_obs(&spec, 1, CraftCondition::Normal, 0);
+        let _ = pipeline
+            .ingest_sample_with_duty_specialist_and_step_alternatives(
+                "mock",
+                "FFXIV",
+                obs_s1.clone(),
+                &[],
+                None,
+                Some(gcd_reading(false)),
+                None,
+                None,
+                1.0,
+                1.0,
+                (120, 100),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("open craft 1");
+
+        // 3 consecutive cold-start Disabled frames at step == 1 disable CO AND cascade to
+        // Unknown HeartAndSoul / QuickInnovation!
+        for i in 0..3u64 {
+            let reading = det
+                .as_mut()
+                .unwrap()
+                .observe_frame(&co_dim_img, None, Some(1.0), false);
+            let p = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s1.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(false)),
+                    None,
+                    Some(reading),
+                    1.0,
+                    1.0,
+                    (120, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    1_200 + i * 220,
+                    None,
+                )
+                .expect("zero delineation frame");
+            if i < 2 {
+                assert_eq!(p.tracked_state.buffs.careful_observation_charges, 3);
+                assert!(p.tracked_state.buffs.heart_and_soul_available);
+                assert!(p.tracked_state.buffs.quick_innovation_available);
+            } else {
+                assert_eq!(p.tracked_state.buffs.careful_observation_charges, 0);
+                assert!(
+                    !p.tracked_state.buffs.heart_and_soul_available,
+                    "step==1 cold-start CO Disabled must cascade to Unknown HeartAndSoul"
+                );
+                assert!(
+                    !p.tracked_state.buffs.quick_innovation_available,
+                    "step==1 cold-start CO Disabled must cascade to Unknown QuickInnovation"
+                );
+                let solve = p.solve_output.expect("re-solved after 0-delineation lock");
+                assert!(solve.recommendations.iter().all(|r| !matches!(
+                    r.action,
+                    ExpertAction::CarefulObservation
+                        | ExpertAction::HeartAndSoul
+                        | ExpertAction::QuickInnovation
+                )));
+            }
+        }
+
+        // Start Craft #2 via reset_seq bump: baselines & session flags must reset cleanly so
+        // Craft #2 restores bright specialist availability with zero leakage from Craft #1!
+        let _ = det
+            .as_mut()
+            .unwrap()
+            .observe_frame(&co_bright_img, None, Some(1.0), false);
+        assert!(
+            det.as_ref()
+                .unwrap()
+                .learned_baselines()
+                .iter()
+                .any(|(_, _, _, b)| b.is_some()),
+            "precondition: detector learned a baseline in Craft #1"
+        );
+        let mut cfg_c2 = cfg.clone();
+        cfg_c2.reset_seq = 2;
+        let p_c2 = pipeline
+            .ingest_sample_with_duty_specialist_and_step_alternatives(
+                "mock",
+                "FFXIV",
+                obs_s1.clone(),
+                &[],
+                None,
+                Some(gcd_reading(false)),
+                None,
+                None,
+                1.0,
+                1.0,
+                (120, 100),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg_c2,
+                None,
+                3_000,
+                None,
+            )
+            .expect("open craft 2");
+        sync_specialist_detector_with_pipeline(&mut pipeline, &mut det);
+        assert!(
+            det.as_ref()
+                .unwrap()
+                .learned_baselines()
+                .iter()
+                .all(|(_, _, _, b)| b.is_none()),
+            "resetting craft must clear HotbarSpecialistAvailabilityDetector baselines"
+        );
+        assert_eq!(p_c2.tracked_state.buffs.careful_observation_charges, 3);
+        assert!(p_c2.tracked_state.buffs.heart_and_soul_available);
+        assert!(p_c2.tracked_state.buffs.quick_innovation_available);
     }
 }

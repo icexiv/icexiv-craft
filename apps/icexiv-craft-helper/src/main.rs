@@ -1422,8 +1422,16 @@ mod tests {
                 "dark={dark}: Hero missing-from-hotbar warning strip must be rendered"
             );
             assert!(
-                texts.iter().any(|t| t.text == "专家"),
-                "dark={dark}: Sidebar profile summary compact specialist tag must be rendered"
+                texts
+                    .iter()
+                    .any(|t| t.text == "专家技能" && t.rect.min.x > crate::ui::SIDEBAR_WIDTH),
+                "dark={dark}: Decision card specialist toggle must be rendered in main pane"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .all(|t| !(t.text == "专家" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH + 1.0)),
+                "dark={dark}: Sidebar profile summary must not show specialist tag"
             );
             assert!(
                 texts.iter().all(|t| !t.text.contains("同步三围 (C)")),
@@ -2453,8 +2461,11 @@ mod tests {
         );
 
         let hud = state.build_overlay_hud_snapshot();
-        let spark = hud.sparkline.as_ref().expect("sparkline must persist");
-        assert!((spark.series[0].values.last().copied().unwrap_or(0.0) - 1.0).abs() < 1e-6);
+        assert!(!hud.is_crafting);
+        assert!(
+            hud.sparkline.is_none(),
+            "idle/unidentified HUD snapshot must not attach stale previous-craft sparkline"
+        );
     }
 
     #[test]
@@ -3142,7 +3153,8 @@ mod tests {
             "buff row (y={buff_y}) must be strictly below durability/CP row (y={dur_y})"
         );
 
-        // Override mode renders profile editor modal with 恢复自动 / 高品质倍率 (自动/1.75×/1.50×) / 专家技 / 保存 / 取消
+        // Override mode renders profile editor modal with 恢复自动 / 高品质倍率 (自动/1.75×/1.50×) / 保存 / 取消
+        // and does NOT include specialist toggle (specialist lives in the Decision Recommendation card).
         let mut ov_s = AppState::audit_live_override_state(false);
         let (_, out_ov) = render_audit::render_state_to_image(&mut ov_s, 1180, 820);
         let ov_texts = render_audit::collect_text_shapes(&out_ov);
@@ -3151,8 +3163,26 @@ mod tests {
         assert!(ov_texts.iter().any(|t| t.text == "高品质倍率"));
         assert!(ov_texts.iter().any(|t| t.text == "1.75×"));
         assert!(ov_texts.iter().any(|t| t.text == "1.50×"));
-        assert!(ov_texts.iter().any(|t| t.text == "专家技"));
-        assert!(ov_texts.iter().all(|t| t.text != "专家证"));
+        assert!(
+            ov_texts
+                .iter()
+                .all(|t| t.text != "专家技" && t.text != "专家证")
+        );
+        // Verify specialist toggle is NOT inside the centered profile editor modal area
+        let modal_header = ov_texts
+            .iter()
+            .find(|t| t.text == "角色属性与职业设置")
+            .expect("profile editor modal header");
+        let modal_save = ov_texts
+            .iter()
+            .find(|t| t.text == "保存")
+            .expect("profile editor modal save button");
+        assert!(
+            ov_texts.iter().all(|t| !(t.text == "专家技能"
+                && t.rect.min.y >= modal_header.rect.min.y
+                && t.rect.max.y <= modal_save.rect.max.y)),
+            "specialist toggle must not appear inside the profile editor modal"
+        );
 
         // History detail view from Settings switches back to main area & renders Return button
         let mut rep_s = AppState::audit_live_state(false, false);
@@ -5546,9 +5576,10 @@ mod tests {
                 layout_confidence: 0.90,
                 observed_charges: charges,
                 ocr_fraction: charges.map(|c| (c, 2)),
-                icon_mean_saturation: if charges == Some(0) { 0.06 } else { 0.32 },
-                icon_mean_value: if charges == Some(0) { 0.30 } else { 0.60 },
-                icon_high_sat_ratio: if charges == Some(0) { 0.02 } else { 0.55 },
+                icon_mean_value: if charges == Some(0) { 0.29 } else { 0.58 },
+                icon_p90_value: if charges == Some(0) { 0.45 } else { 0.90 },
+                icon_mean_chroma: if charges == Some(0) { 0.11 } else { 0.23 },
+                icon_p90_chroma: if charges == Some(0) { 0.18 } else { 0.35 },
                 source: src,
                 confidence: 0.85,
             }
@@ -9759,7 +9790,7 @@ mod tests {
             // Global zero overlap & bounds assertion across the entire screen
             assert_no_pairwise_overlap(label, &texts, w as f32, h as f32);
 
-            // Clutter-free main surface: NO inline 1.75x 肝武 / 专家技 toggles, NO verbose "步数权重 " prefix,
+            // Clutter-free main surface: NO old inline 1.75x 肝武 toggle, NO verbose "步数权重 " prefix,
             // and NO duplicate top「当前实时」pill when active craft is merged into bottom Live Status Card!
             assert!(
                 texts.iter().all(|t| !t.text.contains("步数权重")
@@ -9767,6 +9798,24 @@ mod tests {
                     && t.text != "专家技"
                     && t.text != "当前实时"),
                 "{label}: main surface must not contain old inline toggles, verbose 步数权重 prefix, or duplicate top 当前实时 box"
+            );
+
+            // Specialist toggle sits cleanly on the Decision Recommendation header row (right pane, aligned with 决策推荐)
+            let dec_title = find_exact(&texts, "决策推荐");
+            let spec_toggle = find_exact(&texts, "专家技能");
+            assert!(
+                spec_toggle.rect.min.x > crate::ui::SIDEBAR_WIDTH
+                    && (spec_toggle.rect.center().y - dec_title.rect.center().y).abs() <= 4.0
+                    && spec_toggle.rect.max.x <= w as f32 - 8.0,
+                "{label}: 专家技能 toggle must align on Decision header row: dec={:?} spec={:?}",
+                dec_title.rect,
+                spec_toggle.rect
+            );
+            assert!(
+                texts
+                    .iter()
+                    .all(|t| !(t.text == "专家" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH + 1.0)),
+                "{label}: bottom-left character profile must not render 专家 tag"
             );
 
             // Sidebar bottom merged live status card & character profile strictly inside sidebar & above status bar
@@ -9779,7 +9828,6 @@ mod tests {
                 "掌握 5",
                 "裁衣匠 Lv.100",
                 "1.75×",
-                "专家",
                 "修正",
             ] {
                 let item = find_exact(&texts, needle);
@@ -10002,7 +10050,6 @@ mod tests {
             "高品质倍率",
             "1.75×",
             "1.50×",
-            "专家技",
             "恢复自动",
             "取消",
             "保存",
@@ -10012,6 +10059,10 @@ mod tests {
                 "profile editor modal missing '{req}'"
             );
         }
+        assert!(
+            modal_texts.iter().all(|t| t.text != "专家技"),
+            "profile editor modal must not contain specialist toggle"
+        );
         // Switching job inside modal keeps modal open & updates job inputs cleanly
         edit_dark.update(Message::SelectJob(DoHJob::Bsm));
         assert!(
@@ -10022,9 +10073,35 @@ mod tests {
         edit_dark.update(Message::CancelManualStatsEdit);
         assert!(!edit_dark.stats_editing);
 
-        // Cancel reverts newly created override when user opened 修正 and clicked 取消
+        // Zero layout shift when toggling 专家技能 ON <-> OFF in Decision Recommendation header,
+        // and cancelling profile edit modal never touches specialist state.
+        let mut toggle_shift_state = AppState::audit_live_state(false, false);
+        toggle_shift_state
+            .config
+            .active_profile_mut()
+            .set_specialist(true);
+        let (_, out_on) = render_audit::render_state_to_image(&mut toggle_shift_state, 1180, 780);
+        let texts_on = render_audit::collect_text_shapes(&out_on);
+        let spec_on = find_exact(&texts_on, "专家技能").rect;
+        let dec_on = find_exact(&texts_on, "决策推荐").rect;
+
+        toggle_shift_state.update(Message::ToggleSpecialist(false));
+        let (_, out_off) = render_audit::render_state_to_image(&mut toggle_shift_state, 1180, 780);
+        let texts_off = render_audit::collect_text_shapes(&out_off);
+        let spec_off = find_exact(&texts_off, "专家技能").rect;
+        let dec_off = find_exact(&texts_off, "决策推荐").rect;
+        assert!(
+            (spec_on.min.x - spec_off.min.x).abs() <= 0.1
+                && (spec_on.min.y - spec_off.min.y).abs() <= 0.1
+                && (dec_on.min.y - dec_off.min.y).abs() <= 0.1,
+            "toggling specialist must cause 0px layout shift: on={spec_on:?} off={spec_off:?}"
+        );
+
+        // Cancel reverts newly created override when user opened 修正 and clicked 取消,
+        // while preserving specialist state untouched.
         let mut cancel_test = AppState::audit_live_state(false, false);
         assert!(!cancel_test.is_manual_stats_override());
+        assert!(cancel_test.active_profile().is_specialist());
         cancel_test.update(Message::EnterManualStatsOverride);
         assert!(cancel_test.is_manual_stats_override());
         cancel_test.update(Message::UpdateStatCraftsmanship("5999".to_string()));
@@ -10033,6 +10110,10 @@ mod tests {
         assert!(
             !cancel_test.is_manual_stats_override(),
             "cancelling profile edit must restore prior non-overridden state"
+        );
+        assert!(
+            cancel_test.active_profile().is_specialist(),
+            "cancelling profile edit must not alter specialist state"
         );
 
         // 5. Optional QA PNG dump when ICEXIV_DUMP_FIX826_PNG_DIR / ICEXIV_DUMP_FIX828_PNG_DIR is set
@@ -11609,13 +11690,12 @@ mod tests {
         st.config.save_to(&cfg_path).expect("save baseline config");
         let baseline_disk = fs::read_to_string(&cfg_path).expect("read baseline");
 
-        // Enter edit mode + type partial/valid keystrokes + toggle flags -> zero disk writes!
+        // Enter edit mode + type partial/valid keystrokes + toggle Good multiplier -> zero disk writes!
         st.update(Message::EnterManualStatsOverride);
         st.update(Message::UpdateStatLevel("99".to_string()));
         st.update(Message::UpdateStatCraftsmanship("5900".to_string()));
         st.update(Message::UpdateStatControl("5850".to_string()));
         st.update(Message::UpdateStatMaxCp("785".to_string()));
-        st.update(Message::ToggleSpecialist(true));
         st.update(Message::ToggleSplendorous(true));
 
         assert_eq!(
@@ -13825,9 +13905,10 @@ mod tests {
                 layout_confidence: 0.92,
                 observed_charges: Some(charges),
                 ocr_fraction: Some((charges, 2)),
-                icon_mean_saturation: if charges == 0 { 0.06 } else { 0.32 },
                 icon_mean_value: if charges == 0 { 0.30 } else { 0.60 },
-                icon_high_sat_ratio: if charges == 0 { 0.02 } else { 0.55 },
+                icon_p90_value: if charges == 0 { 0.45 } else { 0.90 },
+                icon_mean_chroma: if charges == 0 { 0.11 } else { 0.23 },
+                icon_p90_chroma: if charges == 0 { 0.18 } else { 0.35 },
                 source: DutySteadyHandObservationSource::GreyedOutIcon,
                 confidence: 0.90,
             })
@@ -14195,5 +14276,1134 @@ mod tests {
             "Cosmic duty limit card must be moved out of SettingsTab::Model onto Home decision card"
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ghost_unidentified_frame_from_idle_suppresses_hud_and_stale_sparkline() {
+        use craft_session::SessionPhase;
+        let mut state = AppState::new_isolated(None);
+        state.live.monitoring = true;
+        state.live.window_connected = true;
+        state.config.overlay_hide_when_idle = true;
+
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+        let init_spec = damaged_waterway_component_preset(&profile);
+        let mut pipeline = LiveCopilotPipeline::new(init_spec.clone(), 0);
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: None,
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 0,
+            reset_seq: 0,
+            local_api: None,
+        };
+
+        // 1. Complete a real craft so `state.live_points` is populated, then close window back to Idle.
+        let obs_step1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(60, 60)),
+            progress: Some(ValuePair::new(0, 11250)),
+            quality: Some(ValuePair::new(0, 31520)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let p1 = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs_step1,
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("step 1");
+        assert!(p1.recipe_identified);
+        state.apply_runtime_sample(p1);
+        assert!(state.live.is_crafting);
+        assert!(!state.live_points.is_empty());
+
+        // Close window cleanly back to Idle (Staging -> Idle after 3 closed frames).
+        let closed_obs = SynthesisObservation {
+            window_open: false,
+            ..Default::default()
+        };
+        for i in 0..3 {
+            let p_closed = pipeline
+                .ingest_sample(
+                    "test",
+                    "FFXIV",
+                    closed_obs.clone(),
+                    None,
+                    None,
+                    4.0,
+                    2.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    None,
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    2_000 + i * 250,
+                    None,
+                )
+                .expect("closed frame");
+            state.apply_runtime_sample(p_closed);
+        }
+        assert!(!state.live.is_crafting);
+        assert_eq!(state.live.session_phase, SessionPhase::Idle);
+        assert!(
+            !state.live_points.is_empty(),
+            "previous craft live_points remain available for main-window chart"
+        );
+
+        // 2. Inject ghost frame (window_open=true, dur=None, prog=None, quality=86/9, step=16) from Idle.
+        let ghost_obs = SynthesisObservation {
+            window_open: true,
+            step: Some(16),
+            durability: None,
+            progress: None,
+            quality: Some(ValuePair::new(86, 9)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Poor),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.65,
+        };
+        let p_ghost = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                ghost_obs,
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                5_000,
+                None,
+            )
+            .expect("ghost frame");
+        assert!(!p_ghost.recipe_identified);
+        state.apply_runtime_sample(p_ghost);
+
+        assert!(
+            !state.live.is_crafting,
+            "unidentified ghost observation lacking dur & prog MUST NOT flip is_crafting=true"
+        );
+        assert!(!state.live.recipe_identified);
+
+        let hud_ghost = state.build_overlay_hud_snapshot();
+        assert!(!hud_ghost.is_crafting);
+        assert!(
+            hud_ghost.sparkline.is_none(),
+            "ghost/idle HUD snapshot MUST NOT emit stale previous-craft sparkline"
+        );
+        let scene_ghost = crate::overlay_builders::build_expert_copilot_scene(&hud_ghost);
+        assert!(
+            !scene_ghost
+                .items
+                .iter()
+                .any(|item| matches!(&item.primitive, overlay::OverlayPrimitive::HudStrip { .. })),
+            "ghost observation from Idle MUST NOT pop up floating「等待求解…」HUD strip"
+        );
+
+        // 3. Even when an unidentified frame DOES carry a progress limit (so is_crafting=true, recipe_identified=false),
+        //    the HUD snapshot MUST STILL suppress stale previous-craft sparkline.
+        let unid_with_prog = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: None,
+            progress: Some(ValuePair::new(0, 99999)),
+            quality: Some(ValuePair::new(0, 88888)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.90,
+        };
+        let p_unid = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                unid_with_prog,
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                6_000,
+                None,
+            )
+            .expect("unidentified with progress");
+        assert!(!p_unid.recipe_identified);
+        state.apply_runtime_sample(p_unid);
+        assert!(state.live.is_crafting);
+        assert!(!state.live.recipe_identified);
+        let hud_unid = state.build_overlay_hud_snapshot();
+        assert!(
+            hud_unid.sparkline.is_none(),
+            "unidentified craft HUD MUST NEVER attach previous craft live_points as sparkline"
+        );
+    }
+
+    #[test]
+    fn suspended_and_close_debounce_ignore_incomplete_frames_and_still_timeout_to_idle() {
+        use craft_session::SessionPhase;
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+        let init_spec = damaged_waterway_component_preset(&profile);
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: None,
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 0,
+            reset_seq: 0,
+            local_api: None,
+        };
+
+        let make_active_pipeline = |start_ts: u64| -> LiveCopilotPipeline {
+            let mut pipeline = LiveCopilotPipeline::new(init_spec.clone(), 0);
+            let obs1 = SynthesisObservation {
+                window_open: true,
+                step: Some(1),
+                durability: Some(ValuePair::new(60, 60)),
+                progress: Some(ValuePair::new(0, 11250)),
+                quality: Some(ValuePair::new(0, 31520)),
+                cp: Some(ValuePair::new(764, 764)),
+                condition: Some(CraftCondition::Normal),
+                crafter_level: Some(100),
+                observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+                confidence: 0.99,
+            };
+            let _ = pipeline
+                .ingest_sample(
+                    "test",
+                    "FFXIV",
+                    obs1,
+                    None,
+                    None,
+                    4.0,
+                    2.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    start_ts,
+                    None,
+                )
+                .expect("step 1");
+
+            // Advance to step 2 (2 consecutive frames in StepOnly mode) -> Active
+            let obs2 = SynthesisObservation {
+                window_open: true,
+                step: Some(2),
+                durability: Some(ValuePair::new(50, 60)),
+                progress: Some(ValuePair::new(1500, 11250)),
+                quality: Some(ValuePair::new(0, 31520)),
+                cp: Some(ValuePair::new(758, 764)),
+                condition: Some(CraftCondition::Normal),
+                crafter_level: Some(100),
+                observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+                confidence: 0.99,
+            };
+            let mut last_phase = SessionPhase::Idle;
+            for dt in [250u64, 500] {
+                let p = pipeline
+                    .ingest_sample(
+                        "test",
+                        "FFXIV",
+                        obs2.clone(),
+                        None,
+                        None,
+                        4.0,
+                        2.0,
+                        (1920, 1080),
+                        None,
+                        SynthesisWindowRois::default(),
+                        Some(true),
+                        ExpBarReading::default(),
+                        false,
+                        None,
+                        &worker_cfg,
+                        None,
+                        start_ts + dt,
+                        None,
+                    )
+                    .expect("step 2");
+                last_phase = p.session_snapshot.phase;
+            }
+            assert_eq!(last_phase, SessionPhase::Active);
+            pipeline
+        };
+
+        let bogus_incomplete = SynthesisObservation {
+            window_open: true,
+            step: Some(16),
+            durability: None,
+            progress: None,
+            quality: Some(ValuePair::new(86, 9)),
+            cp: Some(ValuePair::new(758, 764)),
+            condition: Some(CraftCondition::Poor),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.65,
+        };
+        let closed_obs = SynthesisObservation {
+            window_open: false,
+            ..Default::default()
+        };
+
+        // Case A: Suspended + periodic bogus `dur=None, prog=None` frames every 2s + closed frame at 10.5s -> Idle
+        let mut p_a = make_active_pipeline(1_000);
+        let p_susp = p_a
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                closed_obs.clone(),
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                10_000,
+                None,
+            )
+            .expect("enter suspended");
+        assert_eq!(p_susp.session_snapshot.phase, SessionPhase::Suspended);
+
+        for ts in [12_000u64, 14_000, 16_000, 18_000] {
+            let p_bogus = p_a
+                .ingest_sample(
+                    "test",
+                    "FFXIV",
+                    bogus_incomplete.clone(),
+                    None,
+                    None,
+                    4.0,
+                    2.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    None,
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("bogus frame in suspended");
+            assert_eq!(
+                p_bogus.session_snapshot.phase,
+                SessionPhase::Suspended,
+                "incomplete frame at ts={ts} must NOT resume Suspended to Active"
+            );
+            assert!(
+                !p_bogus.observation.window_open,
+                "suppressed incomplete frame must not flash HUD open"
+            );
+        }
+
+        let p_timeout = p_a
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                closed_obs.clone(),
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                20_500,
+                None,
+            )
+            .expect("timeout close");
+        assert_eq!(
+            p_timeout.session_snapshot.phase,
+            SessionPhase::Idle,
+            "Suspended must still time out to Idle after 10s despite periodic incomplete frames"
+        );
+        assert!(matches!(
+            p_timeout.finished_session,
+            Some((CraftSessionOutcome::AbortedOrUnknown, _))
+        ));
+
+        // Case B: Suspended receiving ONLY bogus `dur=None, prog=None` frames past 10s ALSO times out to Idle
+        let mut p_b = make_active_pipeline(1_000);
+        let p_susp_b = p_b
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                closed_obs.clone(),
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                30_000,
+                None,
+            )
+            .expect("enter suspended B");
+        assert_eq!(p_susp_b.session_snapshot.phase, SessionPhase::Suspended);
+        for ts in [32_000u64, 34_000, 36_000, 38_000] {
+            let p = p_b
+                .ingest_sample(
+                    "test",
+                    "FFXIV",
+                    bogus_incomplete.clone(),
+                    None,
+                    None,
+                    4.0,
+                    2.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    None,
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("bogus frame B");
+            assert_eq!(p.session_snapshot.phase, SessionPhase::Suspended);
+        }
+        let p_expired_b = p_b
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                bogus_incomplete.clone(),
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                40_500,
+                None,
+            )
+            .expect("expired bogus frame B");
+        assert_eq!(p_expired_b.session_snapshot.phase, SessionPhase::Idle);
+        assert!(matches!(
+            p_expired_b.finished_session,
+            Some((CraftSessionOutcome::AbortedOrUnknown, _))
+        ));
+
+        // Case C: Staging with closed_streak == 1 ignores bogus `dur=None, prog=None` frames without resetting debounce
+        let mut p_c = LiveCopilotPipeline::new(init_spec, 0);
+        let obs1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(60, 60)),
+            progress: Some(ValuePair::new(0, 11250)),
+            quality: Some(ValuePair::new(0, 31520)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let p_stg = p_c
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs1,
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                50_000,
+                None,
+            )
+            .expect("enter staging");
+        assert_eq!(p_stg.session_snapshot.phase, SessionPhase::Staging);
+
+        // 1 closed frame -> closed_streak = 1
+        let p_c1 = p_c
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                closed_obs.clone(),
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                50_250,
+                None,
+            )
+            .expect("staging closed 1");
+        assert_eq!(p_c1.session_snapshot.phase, SessionPhase::Staging);
+
+        // 2 bogus incomplete frames must NOT promote Staging -> Active or reset closed_streak
+        for ts in [50_500u64, 50_750] {
+            let p_bg = p_c
+                .ingest_sample(
+                    "test",
+                    "FFXIV",
+                    bogus_incomplete.clone(),
+                    None,
+                    None,
+                    4.0,
+                    2.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    None,
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("bogus in staging");
+            assert_eq!(p_bg.session_snapshot.phase, SessionPhase::Staging);
+        }
+
+        // Only 2 more closed frames needed to reach total 3 -> Idle
+        let p_c2 = p_c
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                closed_obs.clone(),
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                51_000,
+                None,
+            )
+            .expect("staging closed 2");
+        assert_eq!(p_c2.session_snapshot.phase, SessionPhase::Staging);
+
+        let p_c3 = p_c
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                closed_obs,
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                51_250,
+                None,
+            )
+            .expect("staging closed 3");
+        assert_eq!(
+            p_c3.session_snapshot.phase,
+            SessionPhase::Idle,
+            "Staging closed_streak must NOT be reset by incomplete frames"
+        );
+    }
+
+    struct ScopedTestTempDir(PathBuf);
+
+    impl ScopedTestTempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "icexiv-craft-helper-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create isolated test temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScopedTestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn changelog_unread_dot_fresh_install_upgrade_ack_and_persistence() {
+        let mk_id = |ver: &str, commit: Option<&str>| {
+            BuildIdentity::from_metadata(ver, commit, Some("stable"), None, None, false, None, None)
+        };
+
+        // 1. Fresh first-time install (no config.json on disk):
+        //    must initialize `last_seen_changelog_version` to current version -> NO false red dot,
+        //    and persist baseline so future upgrades ARE detected.
+        let tmp_fresh = ScopedTestTempDir::new("cl-fresh");
+        let cfg_fresh = tmp_fresh.path().join("config.json");
+        assert!(!cfg_fresh.exists());
+
+        let state_v011 =
+            AppState::new_with_config_path_for_test(cfg_fresh.clone(), mk_id("0.1.1", None), None);
+        assert!(
+            !state_v011.has_unread_changelog(),
+            "fresh install must not show spurious unread changelog red dot"
+        );
+        assert_eq!(
+            state_v011.config.last_seen_changelog_version.as_deref(),
+            Some("0.1.1")
+        );
+        assert!(
+            cfg_fresh.exists(),
+            "fresh install should persist initialized last_seen_changelog_version baseline"
+        );
+        let reloaded_fresh = crate::config::AppConfig::load_from(&cfg_fresh);
+        assert_eq!(
+            reloaded_fresh.last_seen_changelog_version.as_deref(),
+            Some("0.1.1")
+        );
+
+        // Relaunch same version -> still NO red dot
+        let relaunched_v011 =
+            AppState::new_with_config_path_for_test(cfg_fresh.clone(), mk_id("0.1.1", None), None);
+        assert!(!relaunched_v011.has_unread_changelog());
+
+        // 2. Upgrade to newer version 0.1.2 -> red dot lights up!
+        let mut upgraded_v012 =
+            AppState::new_with_config_path_for_test(cfg_fresh.clone(), mk_id("0.1.2", None), None);
+        assert!(
+            upgraded_v012.has_unread_changelog(),
+            "upgrading from 0.1.1 to 0.1.2 must light up unread changelog red dot"
+        );
+        assert_eq!(
+            upgraded_v012.config.last_seen_changelog_version.as_deref(),
+            Some("0.1.1")
+        );
+
+        // Opening changelog modal immediately clears red dot and persists 0.1.2
+        upgraded_v012.update(Message::OpenChangelogModal(
+            state::ChangelogModalTab::CurrentHistory,
+        ));
+        assert!(
+            !upgraded_v012.has_unread_changelog(),
+            "opening changelog modal must immediately extinguish red dot"
+        );
+        assert_eq!(
+            upgraded_v012.config.last_seen_changelog_version.as_deref(),
+            Some("0.1.2")
+        );
+        let reloaded_v012 = crate::config::AppConfig::load_from(&cfg_fresh);
+        assert_eq!(
+            reloaded_v012.last_seen_changelog_version.as_deref(),
+            Some("0.1.2")
+        );
+
+        // Relaunch 0.1.2 -> remains read until next version
+        let relaunched_v012 =
+            AppState::new_with_config_path_for_test(cfg_fresh, mk_id("0.1.2", None), None);
+        assert!(!relaunched_v012.has_unread_changelog());
+
+        // 3. Legacy user upgrading from old config.json lacking `last_seen_changelog_version`:
+        //    backward-compatible deserialization + red dot lights up!
+        let tmp_legacy = ScopedTestTempDir::new("cl-legacy");
+        let cfg_legacy = tmp_legacy.path().join("config.json");
+        std::fs::write(
+            &cfg_legacy,
+            r#"{"schema_version": 1, "theme_mode": "dark"}"#,
+        )
+        .expect("write legacy config");
+
+        let mut legacy_state =
+            AppState::new_with_config_path_for_test(cfg_legacy.clone(), mk_id("0.1.1", None), None);
+        assert_eq!(legacy_state.config.theme_mode, config::ThemeMode::Dark);
+        assert_eq!(legacy_state.config.last_seen_changelog_version, None);
+        assert!(
+            legacy_state.has_unread_changelog(),
+            "legacy config without last_seen_changelog_version must light up red dot"
+        );
+        // Opening via IncomingUpdate entry point also marks read & persists
+        legacy_state.update(Message::OpenChangelogModal(
+            state::ChangelogModalTab::IncomingUpdate,
+        ));
+        assert!(!legacy_state.has_unread_changelog());
+        let reloaded_legacy = crate::config::AppConfig::load_from(&cfg_legacy);
+        assert_eq!(
+            reloaded_legacy.last_seen_changelog_version.as_deref(),
+            Some("0.1.1")
+        );
+
+        // 4. Self-updater launch with `--updated-from 0.1.0` on missing config still lights red dot
+        let tmp_upd = ScopedTestTempDir::new("cl-updated-from");
+        let cfg_upd = tmp_upd.path().join("config.json");
+        let updated_state = AppState::new_with_config_path_for_test(
+            cfg_upd,
+            mk_id("0.1.1", None),
+            Some("0.1.0".to_string()),
+        );
+        assert!(
+            updated_state.has_unread_changelog(),
+            "--updated-from relaunch must light up unread changelog red dot"
+        );
+
+        // 5. Rolling dev-build commit upgrade lights up red dot again
+        let tmp_dev = ScopedTestTempDir::new("cl-dev");
+        let cfg_dev = tmp_dev.path().join("config.json");
+        let dev_a = BuildIdentity::from_metadata(
+            "dev-build",
+            Some("1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            Some("dev"),
+            Some(10),
+            None,
+            false,
+            None,
+            None,
+        );
+        let dev_b = BuildIdentity::from_metadata(
+            "dev-build",
+            Some("2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            Some("dev"),
+            Some(11),
+            None,
+            false,
+            None,
+            None,
+        );
+        let state_dev_a = AppState::new_with_config_path_for_test(cfg_dev.clone(), dev_a, None);
+        assert!(!state_dev_a.has_unread_changelog());
+        let mut state_dev_b = AppState::new_with_config_path_for_test(cfg_dev.clone(), dev_b, None);
+        assert!(
+            state_dev_b.has_unread_changelog(),
+            "upgrading rolling dev-build commit must re-trigger unread changelog red dot"
+        );
+        state_dev_b.update(Message::OpenChangelogModal(
+            state::ChangelogModalTab::CurrentHistory,
+        ));
+        assert!(!state_dev_b.has_unread_changelog());
+    }
+
+    #[test]
+    fn changelog_modal_split_layout_status_bar_button_red_dot_and_qa_pngs() {
+        let w = 1180u32;
+        let h = 820u32;
+        let bar_top = h as f32 - ui::STATUS_BAR_HEIGHT;
+        let tmp_dir = ScopedTestTempDir::new("cl-qa");
+
+        // 1. Light theme: Main UI with unread red dot vs read (zero layout shift!)
+        let cfg_light = tmp_dir.path().join("light_config.json");
+        let mut light_read = AppState::audit_live_state(false, false);
+        light_read.config_path = cfg_light.clone();
+        light_read.config.last_seen_changelog_version = Some(light_read.changelog_version_token());
+        assert!(!light_read.has_unread_changelog());
+
+        let (_, out_light_read) = render_audit::render_state_to_image(&mut light_read, w, h);
+        let read_texts = render_audit::collect_text_shapes(&out_light_read);
+        let read_btn = read_texts
+            .iter()
+            .find(|t| t.text == "更新日志" && t.rect.min.y >= bar_top - 1.0)
+            .expect("status bar must render '更新日志' button in read state");
+        let read_ver = read_texts
+            .iter()
+            .find(|t| t.text == light_read.version_badge_text() && t.rect.min.y >= bar_top - 1.0)
+            .expect("status bar must render version text in read state");
+        assert!(
+            read_ver.rect.max.x + 4.0 <= read_btn.rect.min.x,
+            "version text ({:?}) must sit cleanly to the left of '更新日志' button ({:?})",
+            read_ver.rect,
+            read_btn.rect
+        );
+        let light_dot_col = crate::theme::update_dot_color(light_read.palette());
+        let read_bar_dots: Vec<_> = render_audit::collect_circle_shapes(&out_light_read)
+            .into_iter()
+            .filter(|c| {
+                c.fill == light_dot_col
+                    && (c.radius - 3.0).abs() <= 0.1
+                    && c.center.y >= bar_top - 1.0
+            })
+            .collect();
+        assert!(
+            read_bar_dots.is_empty(),
+            "read state must show zero red dots in status bar, got: {read_bar_dots:?}"
+        );
+
+        // Simulate upgrade from older version 0.1.0 -> unread red dot ON!
+        let mut light_unread = AppState::audit_live_state(false, false);
+        light_unread.config_path = cfg_light.clone();
+        light_unread.config.last_seen_changelog_version = Some("0.1.0".to_string());
+        assert!(light_unread.has_unread_changelog());
+
+        let (img_light_unread, out_light_unread) =
+            render_audit::render_state_to_image(&mut light_unread, w, h);
+        let unread_texts = render_audit::collect_text_shapes(&out_light_unread);
+        let unread_btn = unread_texts
+            .iter()
+            .find(|t| t.text == "更新日志" && t.rect.min.y >= bar_top - 1.0)
+            .expect("status bar must render '更新日志' button in unread state");
+        let unread_ver = unread_texts
+            .iter()
+            .find(|t| t.text == light_unread.version_badge_text() && t.rect.min.y >= bar_top - 1.0)
+            .expect("status bar must render version text in unread state");
+        // Strictly zero layout shift between dot ON and dot OFF
+        assert!(
+            (read_btn.rect.min.x - unread_btn.rect.min.x).abs() <= 0.1
+                && (read_btn.rect.width() - unread_btn.rect.width()).abs() <= 0.1
+                && (read_ver.rect.min.x - unread_ver.rect.min.x).abs() <= 0.1,
+            "unread red dot must cause zero layout shift in status bar"
+        );
+        let unread_bar_dots: Vec<_> = render_audit::collect_circle_shapes(&out_light_unread)
+            .into_iter()
+            .filter(|c| {
+                c.fill == light_dot_col
+                    && (c.radius - 3.0).abs() <= 0.1
+                    && c.center.y >= bar_top
+                    && c.center.x >= unread_btn.rect.min.x
+            })
+            .collect();
+        assert_eq!(
+            unread_bar_dots.len(),
+            1,
+            "unread state must paint exactly one 6px red dot on status-bar '更新日志' button, got: {unread_bar_dots:?}"
+        );
+
+        // 2. Click status-bar '更新日志' button -> opens modal, extinguishes red dot, persists!
+        let (img_light_modal_v011, out_light_modal_v011) =
+            render_audit::render_state_with_click_to_image(
+                &mut light_unread,
+                w,
+                h,
+                unread_btn.rect.center(),
+            );
+        assert_eq!(
+            light_unread.changelog_modal,
+            Some(state::ChangelogModalTab::CurrentHistory),
+            "clicking status-bar '更新日志' button must open changelog modal"
+        );
+        assert!(
+            !light_unread.has_unread_changelog(),
+            "clicking status-bar '更新日志' button must immediately clear unread state"
+        );
+        let persisted_light = crate::config::AppConfig::load_from(&cfg_light);
+        assert_eq!(
+            persisted_light.last_seen_changelog_version.as_deref(),
+            Some(light_unread.changelog_version_token().as_str()),
+            "clicking status-bar '更新日志' button must persist last_seen_changelog_version"
+        );
+
+        // Verify two-column split layout & default selected current running version
+        let expected_running_ver = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            light_unread.changelog_selected_version.as_deref(),
+            Some(expected_running_ver),
+            "modal must default to currently running version {expected_running_ver}"
+        );
+        let modal_v011_texts = render_audit::collect_text_shapes(&out_light_modal_v011);
+        assert!(
+            modal_v011_texts
+                .iter()
+                .all(|t| !t.text.contains("本文件记录") && !t.text.contains("Keep a Changelog")),
+            "modal must strictly ignore non-version preamble text"
+        );
+        let left_v010 = modal_v011_texts
+            .iter()
+            .find(|t| t.text == "v0.1.0" && t.rect.min.y < bar_top)
+            .expect("left version list must show v0.1.0");
+        let left_v011 = modal_v011_texts
+            .iter()
+            .find(|t| t.text == "v0.1.1" && t.rect.min.y < bar_top)
+            .expect("left version list must show v0.1.1");
+        let right_current_badge = modal_v011_texts
+            .iter()
+            .find(|t| t.text == "当前版本")
+            .expect("right detail pane must show 当前版本 badge for running version");
+        let has_embedded_unreleased = crate::changelog::embedded_changelog_versions()
+            .iter()
+            .any(|v| v.id == "unreleased");
+        if has_embedded_unreleased {
+            let left_unrel = modal_v011_texts
+                .iter()
+                .find(|t| t.text == "未发布" && t.rect.min.y < bar_top)
+                .expect("left version list must show 未发布 when Unreleased is populated");
+            assert!(
+                left_unrel.rect.max.x + 20.0 < right_current_badge.rect.min.x,
+                "未发布 entry must stay strictly left of right detail pane"
+            );
+        }
+        let right_current_section = modal_v011_texts
+            .iter()
+            .find(|t| {
+                matches!(t.text.as_str(), "新增" | "优化" | "修复")
+                    && t.rect.min.x > left_v010.rect.max.x + 20.0
+            })
+            .expect("right detail pane must render current version section headings");
+        assert!(
+            left_v010.rect.max.x + 20.0 < right_current_badge.rect.min.x
+                && left_v011.rect.max.x + 20.0 < right_current_section.rect.min.x,
+            "left version list must stay strictly left of right detail pane"
+        );
+        // Status bar red dot must be extinguished immediately while modal is open
+        let modal_bar_dots: Vec<_> = render_audit::collect_circle_shapes(&out_light_modal_v011)
+            .into_iter()
+            .filter(|c| {
+                c.fill == light_dot_col && (c.radius - 3.0).abs() <= 0.1 && c.center.y >= bar_top
+            })
+            .collect();
+        assert!(
+            modal_bar_dots.is_empty(),
+            "status bar red dot must extinguish immediately once modal opens"
+        );
+
+        // 3. Click `v0.1.0` in left version list -> right pane switches to v0.1.0 with zero modal shift
+        let find_modal_frame = |out: &eframe::egui::FullOutput, p: crate::theme::Palette| {
+            let r_modal = eframe::egui::CornerRadius::same(crate::theme::RADIUS_CARD + 2);
+            render_audit::collect_rect_shapes(out)
+                .into_iter()
+                .find(|r| {
+                    r.fill == p.surface
+                        && r.stroke_color == p.border_strong
+                        && r.corner_radius == r_modal
+                        && r.rect.width() >= 500.0
+                })
+                .map(|r| r.rect)
+                .expect("changelog modal outer frame rect")
+        };
+        let modal_rect_v011 = find_modal_frame(&out_light_modal_v011, light_unread.palette());
+
+        let (img_light_modal_v010, out_light_modal_v010) =
+            render_audit::render_state_with_click_to_image(
+                &mut light_unread,
+                w,
+                h,
+                left_v010.rect.center(),
+            );
+        assert_eq!(
+            light_unread.changelog_selected_version.as_deref(),
+            Some("0.1.0"),
+            "clicking v0.1.0 row in left list must switch selected version to 0.1.0"
+        );
+        let modal_rect_v010 = find_modal_frame(&out_light_modal_v010, light_unread.palette());
+        assert!(
+            (modal_rect_v011.min.x - modal_rect_v010.min.x).abs() <= 0.5
+                && (modal_rect_v011.min.y - modal_rect_v010.min.y).abs() <= 0.5
+                && (modal_rect_v011.width() - modal_rect_v010.width()).abs() <= 0.5
+                && (modal_rect_v011.height() - modal_rect_v010.height()).abs() <= 0.5,
+            "switching versions must cause zero modal layout jitter: v011={modal_rect_v011:?}, v010={modal_rect_v010:?}"
+        );
+        let modal_v010_texts = render_audit::collect_text_shapes(&out_light_modal_v010);
+        assert!(
+            modal_v010_texts
+                .iter()
+                .any(|t| t.text.contains("首个正式版发布")),
+            "switching to v0.1.0 must display v0.1.0 release notes in right pane"
+        );
+
+        // 4. Dark theme: Main UI with unread red dot, then open modal, then close modal (dot stays off)
+        let cfg_dark = tmp_dir.path().join("dark_config.json");
+        let mut dark_state = AppState::audit_live_state(true, false);
+        dark_state.config_path = cfg_dark;
+        dark_state.config.last_seen_changelog_version = Some("0.1.0".to_string());
+        let dark_dot_col = crate::theme::update_dot_color(dark_state.palette());
+
+        let (img_dark_unread, out_dark_unread) =
+            render_audit::render_state_to_image(&mut dark_state, w, h);
+        let dark_unread_texts = render_audit::collect_text_shapes(&out_dark_unread);
+        let dark_btn = dark_unread_texts
+            .iter()
+            .find(|t| t.text == "更新日志" && t.rect.min.y >= bar_top - 1.0)
+            .expect("dark status bar must render '更新日志' button");
+        let dark_unread_dots: Vec<_> = render_audit::collect_circle_shapes(&out_dark_unread)
+            .into_iter()
+            .filter(|c| {
+                c.fill == dark_dot_col && (c.radius - 3.0).abs() <= 0.1 && c.center.y >= bar_top
+            })
+            .collect();
+        assert_eq!(
+            dark_unread_dots.len(),
+            1,
+            "dark unread state must paint 1 red dot on status-bar '更新日志' button"
+        );
+
+        let (img_dark_modal, out_dark_modal) = render_audit::render_state_with_click_to_image(
+            &mut dark_state,
+            w,
+            h,
+            dark_btn.rect.center(),
+        );
+        assert!(!dark_state.has_unread_changelog());
+        let dark_modal_texts = render_audit::collect_text_shapes(&out_dark_modal);
+        assert!(
+            dark_modal_texts
+                .iter()
+                .all(|t| !t.text.contains("本文件记录") && !t.text.contains("Keep a Changelog"))
+        );
+        assert!(dark_modal_texts.iter().any(|t| t.text == "当前版本"));
+
+        dark_state.update(Message::CloseChangelogModal);
+        let (img_dark_read, out_dark_read) =
+            render_audit::render_state_to_image(&mut dark_state, w, h);
+        let dark_read_dots: Vec<_> = render_audit::collect_circle_shapes(&out_dark_read)
+            .into_iter()
+            .filter(|c| {
+                c.fill == dark_dot_col && (c.radius - 3.0).abs() <= 0.1 && c.center.y >= bar_top
+            })
+            .collect();
+        assert!(
+            dark_read_dots.is_empty(),
+            "after closing changelog modal, dark status-bar red dot must remain extinguished"
+        );
+
+        if let Ok(dump_dir) = std::env::var("ICEXIV_DUMP_CHANGELOG_QA_DIR") {
+            let dir = PathBuf::from(dump_dir);
+            std::fs::create_dir_all(&dir).expect("create changelog QA dump dir");
+            img_light_unread
+                .save(dir.join("01-light-main-unread-dot.png"))
+                .expect("save 01-light-main-unread-dot.png");
+            img_light_modal_v011
+                .save(dir.join("02-light-changelog-modal-v011.png"))
+                .expect("save 02-light-changelog-modal-v011.png");
+            img_light_modal_v010
+                .save(dir.join("03-light-changelog-modal-v010.png"))
+                .expect("save 03-light-changelog-modal-v010.png");
+            img_dark_unread
+                .save(dir.join("04-dark-main-unread-dot.png"))
+                .expect("save 04-dark-main-unread-dot.png");
+            img_dark_modal
+                .save(dir.join("05-dark-changelog-modal.png"))
+                .expect("save 05-dark-changelog-modal.png");
+            img_dark_read
+                .save(dir.join("06-dark-main-read-no-dot.png"))
+                .expect("save 06-dark-main-read-no-dot.png");
+        }
     }
 }

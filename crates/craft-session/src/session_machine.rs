@@ -597,6 +597,26 @@ impl CraftSessionMachine {
         self.phase
     }
 
+    /// Returns true when the session is suspended or has an active close-debounce streak
+    /// (`Staging` / `Finalized` with `closed_streak > 0`).
+    pub fn has_pending_close_debounce(&self) -> bool {
+        match self.phase {
+            SessionPhase::Suspended => true,
+            SessionPhase::Staging => self.staging.as_ref().is_some_and(|s| s.closed_streak > 0),
+            SessionPhase::Finalized => self.finalized.as_ref().is_some_and(|f| f.closed_streak > 0),
+            SessionPhase::Idle | SessionPhase::Active | SessionPhase::PendingTerminal => false,
+        }
+    }
+
+    /// Returns true when the session is in `Suspended` and its suspend grace window has elapsed.
+    pub fn is_suspend_timeout_expired(&self, now_ms: u64) -> bool {
+        self.phase == SessionPhase::Suspended
+            && self.active.as_ref().is_some_and(|act| {
+                act.suspended_since_ms
+                    .is_some_and(|since| now_ms.saturating_sub(since) >= self.suspend_timeout_ms)
+            })
+    }
+
     pub fn active_session_id(&self) -> Option<&str> {
         self.active.as_ref().map(|a| a.session_id.as_str())
     }

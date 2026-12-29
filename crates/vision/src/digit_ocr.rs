@@ -93,6 +93,15 @@ pub fn read_uint_with_family(
     read_uint_with_bank(roi, mode, family, active_font_bank())
 }
 
+/// 从 ROI 裁剪图像中按指定字族识别无符号整数并返回 Top-2 备选候选及前景能量解释率 `coverage`
+pub(crate) fn read_uint_with_family_and_coverage(
+    roi: &RgbaImage,
+    mode: DigitReadMode,
+    family: DigitFontFamily,
+) -> Option<(UintReadResult, f32)> {
+    read_uint_with_bank_and_coverage(roi, mode, family, active_font_bank())
+}
+
 /// 使用显式模板库按指定字族识别无符号整数（供原生/离线隔离测试调用）
 pub fn read_uint_with_bank(
     roi: &RgbaImage,
@@ -100,6 +109,15 @@ pub fn read_uint_with_bank(
     family: DigitFontFamily,
     bank: &FontBank,
 ) -> Option<UintReadResult> {
+    read_uint_with_bank_and_coverage(roi, mode, family, bank).map(|(res, _)| res)
+}
+
+fn read_uint_with_bank_and_coverage(
+    roi: &RgbaImage,
+    mode: DigitReadMode,
+    family: DigitFontFamily,
+    bank: &FontBank,
+) -> Option<(UintReadResult, f32)> {
     let detailed = read_digit_string_with_bank(roi, mode, false, false, family, bank)?;
     let value = parse_uint_text(&detailed.text)?;
     let mut alternatives = Vec::new();
@@ -111,11 +129,14 @@ pub fn read_uint_with_bank(
             alternatives.push(v);
         }
     }
-    Some(UintReadResult {
-        value,
-        confidence: detailed.confidence,
-        alternatives,
-    })
+    Some((
+        UintReadResult {
+            value,
+            confidence: detailed.confidence,
+            alternatives,
+        },
+        detailed.coverage,
+    ))
 }
 
 /// 使用斜体常规字族（右倾 `AXIS` + 直立 `Regular` 兜底）识别无符号整数（如 FF14「内静」斜体堆叠角标）
@@ -193,6 +214,15 @@ pub fn read_fraction_with_family(
     read_fraction_with_bank(roi, mode, family, active_font_bank())
 }
 
+/// 从 ROI 裁剪图像中按指定字族识别分数对并返回 Top-2 备选候选及前景能量解释率 `coverage`
+pub(crate) fn read_fraction_with_family_and_coverage(
+    roi: &RgbaImage,
+    mode: DigitReadMode,
+    family: DigitFontFamily,
+) -> Option<(FractionReadResult, f32)> {
+    read_fraction_with_bank_and_coverage(roi, mode, family, active_font_bank())
+}
+
 /// 使用显式模板库按指定字族识别分数对（供原生/离线隔离测试调用）
 pub fn read_fraction_with_bank(
     roi: &RgbaImage,
@@ -200,6 +230,15 @@ pub fn read_fraction_with_bank(
     family: DigitFontFamily,
     bank: &FontBank,
 ) -> Option<FractionReadResult> {
+    read_fraction_with_bank_and_coverage(roi, mode, family, bank).map(|(res, _)| res)
+}
+
+fn read_fraction_with_bank_and_coverage(
+    roi: &RgbaImage,
+    mode: DigitReadMode,
+    family: DigitFontFamily,
+    bank: &FontBank,
+) -> Option<(FractionReadResult, f32)> {
     let detailed = read_digit_string_with_bank(roi, mode, true, false, family, bank)?;
     let pair = parse_fraction_text(&detailed.text)?;
     let mut alternatives = Vec::new();
@@ -211,11 +250,14 @@ pub fn read_fraction_with_bank(
             alternatives.push(p);
         }
     }
-    Some(FractionReadResult {
-        pair,
-        confidence: detailed.confidence,
-        alternatives,
-    })
+    Some((
+        FractionReadResult {
+            pair,
+            confidence: detailed.confidence,
+            alternatives,
+        },
+        detailed.coverage,
+    ))
 }
 
 /// 从 ROI 裁剪图像中识别 `MM:SS` 倒计时（如 `04:30`、`00:45`、`12:00`），返回 `(总秒数, 置信度)`。

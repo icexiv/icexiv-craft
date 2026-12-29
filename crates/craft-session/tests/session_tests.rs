@@ -1287,17 +1287,23 @@ fn tracker_same_step_tricks_divergence_syncs_condition_cp_and_iq_without_corrupt
         "clamped-step TricksOfTheTrade sync must NOT push a bogus CarefulObservation into history"
     );
 
-    // Genuine same-step CarefulObservation (0 CP delta, P/Q/D unchanged, Sturdy -> Centered) MUST still be detected!
+    // Same-step condition change (Sturdy -> Centered) MUST immediately sync state.condition so
+    // the solver reacts to the new orb, WITHOUT guessing or deducting CarefulObservation charges
+    // (availability is driven exclusively by stateless bright=3/dim=0 hotbar dim detection).
     let obs_careful = SynthesisObservation {
         condition: Some(CraftCondition::Centered),
         ..obs_tricks_clamped.clone()
     };
     assert!(tracker.ingest_confirmed_observation(&obs_careful));
     assert_eq!(tracker.state().condition, CraftCondition::Centered);
-    assert_eq!(tracker.state().buffs.careful_observation_charges, 2);
     assert_eq!(
-        tracker.history().last().map(|h| h.action),
-        Some(ExpertAction::CarefulObservation)
+        tracker.state().buffs.careful_observation_charges,
+        3,
+        "same-step condition change must NOT deduct CarefulObservation charges in tracker"
+    );
+    assert!(
+        tracker.history().is_empty(),
+        "same-step condition change must NOT push a guessed CarefulObservation into history"
     );
 
     // Unconfirmed single-frame sanitize_observation keeps durability clamped on same step (max_drop = 0),
@@ -1330,7 +1336,7 @@ fn tracker_same_step_tricks_divergence_syncs_condition_cp_and_iq_without_corrupt
     assert_eq!(tracker.state().condition, CraftCondition::Normal);
     assert_eq!(
         tracker.state().buffs.careful_observation_charges,
-        2,
+        3,
         "clamped-step P/Q/D movement must NOT steal CarefulObservation charges"
     );
 }
@@ -1749,5 +1755,335 @@ fn cosmic_duty_limit_multi_craft_shared_charges_and_rollback_invariants() {
         mm_tracker.cosmic_duty_used_in_craft(),
         0,
         "reopening a fresh unconsumed craft after Step-1 0-step skill quit must reset used_in_craft"
+    );
+}
+
+#[test]
+fn tracker_specialist_setters_clamp_by_specialist_level_and_active_state() {
+    let mut prof = owner_wvr_profile();
+    prof.set_specialist(true);
+    let mut spec = damaged_waterway_component_preset(&prof);
+    spec.job_level = 100;
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+
+    // Initial specialist state: co=3, hs=true, qi=true
+    assert_eq!(tracker.state().buffs.careful_observation_charges, 3);
+    assert!(tracker.state().buffs.heart_and_soul_available);
+    assert!(tracker.state().buffs.quick_innovation_available);
+
+    // CarefulObservation clamping (upper bound 3) and change detection
+    assert!(!tracker.set_careful_observation_charges(5));
+    assert_eq!(tracker.state().buffs.careful_observation_charges, 3);
+    assert!(tracker.set_careful_observation_charges(1));
+    assert_eq!(tracker.state().buffs.careful_observation_charges, 1);
+    assert!(!tracker.set_careful_observation_charges(1));
+    assert!(tracker.set_careful_observation_charges(0));
+    assert_eq!(tracker.state().buffs.careful_observation_charges, 0);
+    assert!(tracker.set_careful_observation_charges(1));
+    assert_eq!(tracker.state().buffs.careful_observation_charges, 1);
+
+    // HeartAndSoul: active flag forces available -> false
+    assert!(tracker.set_heart_and_soul_available(false));
+    assert!(!tracker.state().buffs.heart_and_soul_available);
+    assert!(!tracker.set_heart_and_soul_available(false));
+    assert!(tracker.set_heart_and_soul_available(true));
+    assert!(tracker.state().buffs.heart_and_soul_available);
+    tracker.buffs_mut().heart_and_soul_active = true;
+    assert!(tracker.set_heart_and_soul_available(true));
+    assert!(!tracker.state().buffs.heart_and_soul_available);
+    assert!(!tracker.set_heart_and_soul_available(true));
+
+    // QuickInnovation toggle
+    assert!(tracker.set_quick_innovation_available(false));
+    assert!(!tracker.state().buffs.quick_innovation_available);
+    assert!(tracker.set_quick_innovation_available(true));
+    assert!(tracker.state().buffs.quick_innovation_available);
+
+    // Non-specialist always clamps to 0 / false
+    let mut non_spec = spec.clone();
+    non_spec.specialist = false;
+    let mut non_spec_tracker = ExpertStateTracker::new(non_spec);
+    assert!(!non_spec_tracker.set_careful_observation_charges(1));
+    assert!(!non_spec_tracker.set_heart_and_soul_available(true));
+    assert!(!non_spec_tracker.set_quick_innovation_available(true));
+    assert_eq!(
+        non_spec_tracker.state().buffs.careful_observation_charges,
+        0
+    );
+    assert!(!non_spec_tracker.state().buffs.heart_and_soul_available);
+    assert!(!non_spec_tracker.state().buffs.quick_innovation_available);
+
+    // Low job levels clamp per-skill unlock thresholds (55 / 86 / 96)
+    let mut lv50 = spec.clone();
+    lv50.job_level = 50;
+    let mut t50 = ExpertStateTracker::new(lv50);
+    assert!(!t50.set_careful_observation_charges(1));
+    assert!(!t50.set_heart_and_soul_available(true));
+    assert!(!t50.set_quick_innovation_available(true));
+
+    let mut lv85 = spec;
+    lv85.job_level = 85;
+    let mut t85 = ExpertStateTracker::new(lv85);
+    assert!(t85.set_careful_observation_charges(1));
+    assert_eq!(t85.state().buffs.careful_observation_charges, 1);
+    assert!(!t85.set_heart_and_soul_available(true));
+    assert!(!t85.set_quick_innovation_available(true));
+}
+
+#[test]
+fn tracker_same_step_condition_change_updates_condition_without_deducting_careful_observation() {
+    use vision::ObservedCraftingBuffs;
+
+    let mut prof = owner_wvr_profile();
+    prof.set_specialist(true);
+    let mut spec = damaged_waterway_component_preset(&prof);
+    spec.material_miracle_charges = 2;
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+
+    let obs_step1 = SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(
+            u32::from(spec.max_durability),
+            u32::from(spec.max_durability),
+        )),
+        progress: Some(ValuePair::new(0, spec.max_progress)),
+        quality: Some(ValuePair::new(0, spec.max_quality)),
+        cp: Some(ValuePair::new(
+            u32::from(spec.max_cp),
+            u32::from(spec.max_cp),
+        )),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+        confidence: 0.98,
+    };
+    assert!(tracker.ingest_observation(&obs_step1));
+    assert_eq!(tracker.state().buffs.careful_observation_charges, 3);
+
+    // Same-step condition change (Normal -> Good) must update condition & return true,
+    // while preserving careful_observation_charges == 3 (no count drift or flicker).
+    let obs_good = SynthesisObservation {
+        condition: Some(CraftCondition::Good),
+        ..obs_step1.clone()
+    };
+    assert!(tracker.ingest_observation(&obs_good));
+    assert_eq!(tracker.state().condition, CraftCondition::Good);
+    assert_eq!(tracker.state().buffs.careful_observation_charges, 3);
+
+    // Same-step condition change during active MaterialMiracle 45s also updates condition cleanly
+    // without touching careful_observation_charges.
+    let mut mm_buffs = ObservedCraftingBuffs::confirmed_empty();
+    mm_buffs.material_miracle = 45;
+    mm_buffs.confidence = 0.96;
+    let obs_mm = SynthesisObservation {
+        condition: Some(CraftCondition::Sturdy),
+        observed_buffs: Some(mm_buffs.clone()),
+        ..obs_step1.clone()
+    };
+    assert!(tracker.ingest_observation(&obs_mm));
+    assert_eq!(tracker.state().material_miracle_left, 45);
+    assert_eq!(tracker.state().buffs.careful_observation_charges, 3);
+
+    let mut mm_later = mm_buffs;
+    mm_later.material_miracle = 42;
+    let obs_mm_orb = SynthesisObservation {
+        condition: Some(CraftCondition::Pliant),
+        observed_buffs: Some(mm_later),
+        ..obs_step1
+    };
+    assert!(tracker.ingest_observation(&obs_mm_orb));
+    assert_eq!(tracker.state().condition, CraftCondition::Pliant);
+    assert_eq!(tracker.state().buffs.careful_observation_charges, 3);
+}
+
+#[test]
+fn tracker_sync_observed_buffs_handles_primed_quick_innovation_without_hurting_regular_innovation()
+{
+    use vision::{CraftingBuffKind, ObservedBuffSlot, ObservedCraftingBuffs};
+
+    let mut prof = owner_wvr_profile();
+    prof.set_specialist(true);
+    let spec = damaged_waterway_component_preset(&prof);
+
+    // Case 1: Primed QuickInnovation -> innovation == 3 with 0 CP drop consumes quick_innovation_available
+    // (even via sync_observed_buffs when step advances with 0 CP drop, e.g. step OCR catch-up).
+    let mut tracker_qi = ExpertStateTracker::new(spec.clone());
+    let obs_s1 = SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(60, 60)),
+        progress: Some(ValuePair::new(0, spec.max_progress)),
+        quality: Some(ValuePair::new(0, spec.max_quality)),
+        cp: Some(ValuePair::new(
+            u32::from(spec.max_cp),
+            u32::from(spec.max_cp),
+        )),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+        confidence: 0.98,
+    };
+    assert!(tracker_qi.ingest_observation(&obs_s1));
+    // Advance to step 2 (Observe / MuscleMemory) with Primed orb so step > 1
+    let mm_out = ExpertSim::apply_step(
+        tracker_qi.state(),
+        tracker_qi.spec(),
+        ExpertAction::MuscleMemory,
+        true,
+        CraftCondition::Primed,
+    )
+    .expect("muscle memory");
+    let obs_s2_primed = SynthesisObservation {
+        step: Some(2),
+        durability: Some(ValuePair::new(u32::from(mm_out.next_state.durability), 60)),
+        progress: Some(ValuePair::new(
+            mm_out.next_state.progress,
+            spec.max_progress,
+        )),
+        quality: Some(ValuePair::new(0, spec.max_quality)),
+        cp: Some(ValuePair::new(
+            u32::from(mm_out.next_state.cp),
+            u32::from(spec.max_cp),
+        )),
+        condition: Some(CraftCondition::Primed),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            muscle_memory: 5,
+            confidence: 0.96,
+            ..Default::default()
+        }),
+        ..obs_s1.clone()
+    };
+    assert!(tracker_qi.ingest_observation(&obs_s2_primed));
+    assert!(tracker_qi.state().buffs.quick_innovation_available);
+
+    // Trigger sync_observed_buffs directly on step 2 -> 3 jump (no CP drop, innovation = 3 from Primed QI)
+    let obs_qi_primed_sync = SynthesisObservation {
+        step: Some(3),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            muscle_memory: 4,
+            innovation: 3,
+            confidence: 0.96,
+            ..Default::default()
+        }),
+        ..obs_s2_primed.clone()
+    };
+    assert!(tracker_qi.ingest_observation(&obs_qi_primed_sync));
+    assert_eq!(tracker_qi.state().buffs.innovation, 3);
+    assert!(
+        !tracker_qi.state().buffs.quick_innovation_available,
+        "Primed QuickInnovation (0 CP drop -> innovation=3) must consume quick_innovation_available"
+    );
+
+    // Case 2: Partial-occlusion slot path also catches Primed QuickInnovation (0 CP drop -> innovation=3)
+    let mut tracker_partial = ExpertStateTracker::new(spec.clone());
+    assert!(tracker_partial.ingest_observation(&obs_s1));
+    assert!(tracker_partial.ingest_observation(&obs_s2_primed));
+    let partial_qi = SynthesisObservation {
+        step: Some(3),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            innovation: 3,
+            confidence: 0.40,
+            unrecognized_slots: 1,
+            slots: vec![ObservedBuffSlot {
+                row: 0,
+                col: 0,
+                kind: CraftingBuffKind::Innovation,
+                label_cn: "改革".to_string(),
+                value: Some(3),
+                name_score: 0.90,
+                value_confidence: 0.92,
+                layout: vision::BuffSlotLayout::default_at(0, 0),
+            }],
+            ..Default::default()
+        }),
+        ..obs_s2_primed.clone()
+    };
+    assert!(tracker_partial.ingest_observation(&partial_qi));
+    assert_eq!(tracker_partial.state().buffs.innovation, 3);
+    assert!(!tracker_partial.state().buffs.quick_innovation_available);
+
+    // Case 3: Regular 18 CP Innovation on Normal (4 turns) and Primed (6 turns) MUST NOT consume quick_innovation_available
+    for (cond, expected_inno) in [(CraftCondition::Normal, 4u8), (CraftCondition::Primed, 6u8)] {
+        let mut tracker_reg = ExpertStateTracker::new(spec.clone());
+        assert!(tracker_reg.ingest_observation(&obs_s1));
+        let mut s2 = obs_s2_primed.clone();
+        s2.condition = Some(cond);
+        assert!(tracker_reg.ingest_observation(&s2));
+        let inno_out = ExpertSim::apply_step(
+            tracker_reg.state(),
+            tracker_reg.spec(),
+            ExpertAction::Innovation,
+            true,
+            CraftCondition::Normal,
+        )
+        .expect("regular innovation");
+        assert_eq!(inno_out.next_state.buffs.innovation, expected_inno);
+        let obs_reg_inno = SynthesisObservation {
+            step: Some(3),
+            durability: Some(ValuePair::new(
+                u32::from(inno_out.next_state.durability),
+                60,
+            )),
+            progress: Some(ValuePair::new(
+                inno_out.next_state.progress,
+                spec.max_progress,
+            )),
+            quality: Some(ValuePair::new(
+                inno_out.next_state.quality,
+                spec.max_quality,
+            )),
+            cp: Some(ValuePair::new(
+                u32::from(inno_out.next_state.cp),
+                u32::from(spec.max_cp),
+            )),
+            condition: Some(CraftCondition::Normal),
+            observed_buffs: Some(ObservedCraftingBuffs {
+                muscle_memory: 4,
+                innovation: expected_inno,
+                confidence: 0.96,
+                ..Default::default()
+            }),
+            ..obs_s1.clone()
+        };
+        assert!(tracker_reg.ingest_observation(&obs_reg_inno));
+        assert!(
+            tracker_reg.state().buffs.quick_innovation_available,
+            "regular 18 CP Innovation ({cond:?} -> {expected_inno}) must NOT consume quick_innovation_available"
+        );
+    }
+
+    // Case 4: Frame skip over regular 18 CP Innovation (4 turns) + BasicTouch (18 CP -> innovation=3)
+    // drops CP by 36 -> must NOT falsely consume quick_innovation_available!
+    let mut tracker_skip = ExpertStateTracker::new(spec.clone());
+    assert!(tracker_skip.ingest_observation(&obs_s1));
+    assert!(tracker_skip.ingest_observation(&obs_s2_primed));
+    let obs_skip_inno3 = SynthesisObservation {
+        step: Some(4),
+        durability: Some(ValuePair::new(40, 60)),
+        progress: Some(ValuePair::new(
+            mm_out.next_state.progress,
+            spec.max_progress,
+        )),
+        quality: Some(ValuePair::new(600, spec.max_quality)),
+        cp: Some(ValuePair::new(
+            u32::from(mm_out.next_state.cp - 36),
+            u32::from(spec.max_cp),
+        )),
+        condition: Some(CraftCondition::Normal),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            inner_quiet: 1,
+            muscle_memory: 3,
+            innovation: 3,
+            confidence: 0.96,
+            ..Default::default()
+        }),
+        ..obs_s1
+    };
+    assert!(tracker_skip.ingest_confirmed_observation(&obs_skip_inno3));
+    assert_eq!(tracker_skip.state().buffs.innovation, 3);
+    assert!(
+        tracker_skip.state().buffs.quick_innovation_available,
+        "regular Innovation + 1 step (CP dropped by 36, innovation=3) must NOT consume quick_innovation_available"
     );
 }

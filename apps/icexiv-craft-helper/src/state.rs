@@ -65,7 +65,7 @@ use crate::app_meta::{
 use crate::autopilot::{AutopilotUiStatus, SIM_AUTOPILOT_INTERVAL_MS};
 use crate::chart::{ChartPoint, ChartSourceMode};
 use crate::config::{
-    AppConfig, ConfigLoadWarning, GoodMultiplierOverride, HudDockSide, HudMode,
+    AppConfig, ConfigLoadOrigin, ConfigLoadWarning, GoodMultiplierOverride, HudDockSide, HudMode,
     ManualStatsOverride, MirrorPreference, OverlayAnchor, OverlayPresetMode, ResolvedDockSide,
     ThemeMode, default_hud_free_anchor,
 };
@@ -1027,6 +1027,7 @@ pub enum Message {
     ReopenUpdateCard,
     OpenChangelogModal(ChangelogModalTab),
     SetChangelogModalTab(ChangelogModalTab),
+    SelectChangelogVersion(String),
     CloseChangelogModal,
     MarkVersionCopied,
     // Interactive --sim sandbox controls (only emitted when state.sim_mode == true)
@@ -1087,7 +1088,6 @@ pub struct AppState {
         DoHJob,
         Option<ManualStatsOverride>,
         GoodMultiplierOverride,
-        bool,
         bool,
     )>,
     pub stats_validation_error: Option<String>,
@@ -1153,6 +1153,7 @@ pub struct AppState {
     wake_ctx_attached: bool,
     pub notice_banner: Option<NoticeBanner>,
     pub changelog_modal: Option<ChangelogModalTab>,
+    pub changelog_selected_version: Option<String>,
     pub version_copied_at: Option<Instant>,
     // Async CDN + disk + memory FFXIV item icon cache
     pub icon_cache: ItemIconCache,
@@ -1183,22 +1184,73 @@ impl AppState {
     }
 
     fn new_internal(updated_from: Option<String>, sim_mode: bool, isolated_history: bool) -> Self {
+        Self::new_internal_with_overrides(
+            updated_from,
+            sim_mode,
+            isolated_history,
+            None,
+            None,
+            false,
+        )
+    }
+
+    /// Test-only isolated constructor bound to a caller-supplied temporary `config.json` path
+    /// and [`BuildIdentity`] so real startup/upgrade/persistence flows can be verified end-to-end
+    /// without touching host XDG directories.
+    #[cfg(test)]
+    pub fn new_with_config_path_for_test(
+        config_path: PathBuf,
+        identity: BuildIdentity,
+        updated_from: Option<String>,
+    ) -> Self {
+        Self::new_internal_with_overrides(
+            updated_from,
+            false,
+            true,
+            Some(config_path),
+            Some(identity),
+            true,
+        )
+    }
+
+    fn new_internal_with_overrides(
+        updated_from: Option<String>,
+        sim_mode: bool,
+        isolated_history: bool,
+        explicit_config_path: Option<PathBuf>,
+        explicit_identity: Option<BuildIdentity>,
+        allow_startup_config_persist: bool,
+    ) -> Self {
         let isolated_mode = isolated_history || crate::config::is_cargo_test_process();
-        let (config_path, mut config, config_load_warning) = if isolated_history && !sim_mode {
-            let iso_cfg = crate::config::test_isolated_root_dir()
-                .join("config")
-                .join("config.json");
-            (iso_cfg, AppConfig::default(), None)
-        } else if sim_mode && isolated_history {
-            let iso_cfg = crate::config::test_isolated_root_dir()
-                .join("sim")
-                .join("config.json");
-            (iso_cfg, AppConfig::default(), None)
-        } else {
-            let cfg_path = AppConfig::default_config_path();
-            let (cfg, warn) = AppConfig::load_from_with_report(&cfg_path);
-            (cfg_path, cfg, warn)
-        };
+        let (config_path, mut config, config_load_origin, config_load_warning) =
+            if let Some(cfg_path) = explicit_config_path {
+                let (cfg, origin, warn) = AppConfig::load_from_with_status(&cfg_path);
+                (cfg_path, cfg, origin, warn)
+            } else if isolated_history && !sim_mode {
+                let iso_cfg = crate::config::test_isolated_root_dir()
+                    .join("config")
+                    .join("config.json");
+                (
+                    iso_cfg,
+                    AppConfig::default(),
+                    ConfigLoadOrigin::Missing,
+                    None,
+                )
+            } else if sim_mode && isolated_history {
+                let iso_cfg = crate::config::test_isolated_root_dir()
+                    .join("sim")
+                    .join("config.json");
+                (
+                    iso_cfg,
+                    AppConfig::default(),
+                    ConfigLoadOrigin::Missing,
+                    None,
+                )
+            } else {
+                let cfg_path = AppConfig::default_config_path();
+                let (cfg, origin, warn) = AppConfig::load_from_with_status(&cfg_path);
+                (cfg_path, cfg, origin, warn)
+            };
         let config_read_failed = config_load_warning
             .as_ref()
             .is_some_and(|warn| warn.read_failed);
@@ -1219,7 +1271,14 @@ impl AppState {
             config.install_id = Some(generate_uuid_v4());
             generated_install_id = true;
         }
-        let identity = current_build_identity();
+        let identity = explicit_identity.unwrap_or_else(current_build_identity);
+        let current_changelog_token = changelog_version_token_for_identity(&identity);
+        let should_persist_changelog_seen = apply_startup_changelog_seen_policy(
+            &mut config,
+            config_load_origin,
+            &current_changelog_token,
+            updated_from.is_some(),
+        );
 
         let overlay_backend: Box<dyn OverlayBackend> = if isolated_mode {
             Box::new(platform::NoopOverlayBackend::new())
@@ -1283,16 +1342,16 @@ impl AppState {
             }
         };
         let mut config_save_error = None;
-        if generated_install_id
-            && !sim_mode
-            && !isolated_history
-            && !config_read_failed
+        let can_persist_startup_config =
+            !sim_mode && !config_read_failed && (!isolated_history || allow_startup_config_persist);
+        if (generated_install_id || should_persist_changelog_seen)
+            && can_persist_startup_config
             && let Err(err) = config.save_to(&config_path)
         {
             tracing::warn!(
                 path = %config_path.display(),
                 error = %err,
-                "failed to persist newly generated install_id to config.json"
+                "failed to persist startup config updates to config.json"
             );
             config_save_error = Some(err);
         }
@@ -1416,6 +1475,7 @@ impl AppState {
                 updated_from,
             ),
             changelog_modal: None,
+            changelog_selected_version: None,
             version_copied_at: None,
             icon_cache: if isolated_mode {
                 ItemIconCache::with_dir(
@@ -2388,6 +2448,38 @@ impl AppState {
         }
     }
 
+    /// Canonical version token stored in `config.last_seen_changelog_version`.
+    pub fn changelog_version_token(&self) -> String {
+        changelog_version_token_for_identity(&self.identity)
+    }
+
+    /// True when the current running version has not yet been acknowledged in the changelog viewer.
+    pub fn has_unread_changelog(&self) -> bool {
+        let current = self.changelog_version_token();
+        match self.config.last_seen_changelog_version.as_deref() {
+            Some(seen) => {
+                normalize_seen_changelog_version(seen) != normalize_seen_changelog_version(&current)
+            }
+            None => true,
+        }
+    }
+
+    /// Mark the current running version's changelog as read and persist immediately.
+    pub fn mark_changelog_seen(&mut self) {
+        let current = self.changelog_version_token();
+        let already_seen = self
+            .config
+            .last_seen_changelog_version
+            .as_deref()
+            .is_some_and(|seen| {
+                normalize_seen_changelog_version(seen) == normalize_seen_changelog_version(&current)
+            });
+        if !already_seen {
+            self.config.last_seen_changelog_version = Some(current);
+            self.persist_config();
+        }
+    }
+
     /// Formatted version badge for the status bar & Settings updater card:
     /// `v0.1.0 · f605daf` (or `v0.1.0` when commit hash is unavailable).
     pub fn version_badge_text(&self) -> String {
@@ -2763,6 +2855,27 @@ impl AppState {
 
         // Crafting window is open! Check whether recipe limits have been identified before showing spec/solver.
         if !payload.recipe_identified {
+            let has_core_reading =
+                payload.observation.durability.is_some() || payload.observation.progress.is_some();
+            if !self.live.is_crafting && !has_core_reading {
+                // Entering from Idle with an unidentified observation lacking both durability and progress:
+                // keep the floating HUD quiet instead of popping up a ghost「等待求解…」card.
+                self.live.is_crafting = false;
+                self.live.recipe_identified = false;
+                self.live.is_settling = false;
+                self.live.settling_detail = None;
+                self.live.terminal_outcome = None;
+                self.live.in_deterministic_kill_zone = false;
+                self.live.expected_remaining_steps = None;
+                self.live.recommendations.clear();
+                self.live.low_winrate_warning = None;
+                self.live.window_status_text = format!(
+                    "已连接 FF14（{}×{} · {:.1}ms）· 正在识别配方",
+                    payload.frame_size.0, payload.frame_size.1, payload.capture_ms
+                );
+                self.sync_live_overlay_if_enabled();
+                return;
+            }
             self.live.is_crafting = true;
             self.live.recipe_identified = false;
             self.live.is_settling = false;
@@ -3827,21 +3940,27 @@ impl AppState {
             })
             .collect();
 
-        let progress_series: Vec<f32> = self
-            .live_points
-            .iter()
-            .map(|p| p.progress_pct / 100.0)
-            .collect();
-        let quality_series: Vec<f32> = self
-            .live_points
-            .iter()
-            .map(|p| p.quality_pct / 100.0)
-            .collect();
-        let winrate_series: Vec<f32> = self
-            .live_points
-            .iter()
-            .map(|p| p.winrate_pct / 100.0)
-            .collect();
+        let crafting_identified = self.live.is_crafting && self.live.recipe_identified;
+        let sparkline = if crafting_identified {
+            let progress_series: Vec<f32> = self
+                .live_points
+                .iter()
+                .map(|p| p.progress_pct / 100.0)
+                .collect();
+            let quality_series: Vec<f32> = self
+                .live_points
+                .iter()
+                .map(|p| p.quality_pct / 100.0)
+                .collect();
+            let winrate_series: Vec<f32> = self
+                .live_points
+                .iter()
+                .map(|p| p.winrate_pct / 100.0)
+                .collect();
+            build_craft_sparkline(progress_series, quality_series, winrate_series)
+        } else {
+            None
+        };
 
         let recipe_source_tag = if self.live.is_crafting {
             if self.live.recipe_identified {
@@ -3892,7 +4011,6 @@ impl AppState {
             .unwrap_or_default();
 
         let dat_loaded = self.dat_snapshot.is_some() || self.sim_mode;
-        let crafting_identified = self.live.is_crafting && self.live.recipe_identified;
         ExpertHudSnapshot {
             recipe_name: if self.live.is_crafting {
                 if self.live.recipe_identified {
@@ -3976,7 +4094,7 @@ impl AppState {
             hide_when_idle: self.config.overlay_hide_when_idle,
             compact_mode: self.config.overlay_compact_mode,
             show_sparkline: self.config.overlay_show_sparkline,
-            sparkline: build_craft_sparkline(progress_series, quality_series, winrate_series),
+            sparkline,
             hud_mode: self.config.hud_mode,
             hud_dock_side: self.config.hud_dock_side,
             hud_free_anchor: self.config.hud_free_anchor,
@@ -4503,13 +4621,8 @@ impl AppState {
                         let prev_ov = self.config.manual_stats_overrides.get(&job).cloned();
                         let prev_mult = self.config.good_multiplier_override(job);
                         let prev_prof = self.config.active_profile();
-                        self.stats_edit_snapshot = Some((
-                            job,
-                            prev_ov,
-                            prev_mult,
-                            prev_prof.splendorous_good_bonus,
-                            prev_prof.is_specialist(),
-                        ));
+                        self.stats_edit_snapshot =
+                            Some((job, prev_ov, prev_mult, prev_prof.splendorous_good_bonus));
                     } else {
                         self.stats_edit_snapshot = None;
                     }
@@ -4544,13 +4657,8 @@ impl AppState {
                     let prev_ov = self.config.manual_stats_overrides.get(&job).cloned();
                     let prev_mult = self.config.good_multiplier_override(job);
                     let prev_prof = self.config.active_profile();
-                    self.stats_edit_snapshot = Some((
-                        job,
-                        prev_ov,
-                        prev_mult,
-                        prev_prof.splendorous_good_bonus,
-                        prev_prof.is_specialist(),
-                    ));
+                    self.stats_edit_snapshot =
+                        Some((job, prev_ov, prev_mult, prev_prof.splendorous_good_bonus));
                 }
                 let _ = self.ensure_manual_override_mut();
                 self.stats_editing = true;
@@ -4601,7 +4709,7 @@ impl AppState {
             Message::CancelManualStatsEdit => {
                 self.stats_editing = false;
                 self.stats_validation_error = None;
-                if let Some((snap_job, prev_ov, prev_mult, prev_splend, prev_spec)) =
+                if let Some((snap_job, prev_ov, prev_mult, prev_splend)) =
                     self.stats_edit_snapshot.take()
                     && snap_job == self.config.selected_job
                 {
@@ -4614,7 +4722,6 @@ impl AppState {
                         .set_good_multiplier_override(snap_job, prev_mult);
                     let prof = self.config.active_profile_mut();
                     prof.splendorous_good_bonus = prev_splend;
-                    prof.set_specialist(prev_spec);
                     let eff = self.effective_profile();
                     if !self.live.is_crafting {
                         self.live.cp.max = u32::from(eff.cp);
@@ -4724,9 +4831,7 @@ impl AppState {
                 p.set_specialist(v);
                 self.solver_rev = self.solver_rev.wrapping_add(1);
                 self.push_worker_config();
-                if !self.stats_editing {
-                    self.persist_config();
-                }
+                self.persist_config();
                 if self.sim_mode {
                     self.sim_sync_config_and_resolve();
                 }
@@ -5181,6 +5286,7 @@ impl AppState {
                 self.update_card_force_open = true;
             }
             Message::OpenChangelogModal(tab) => {
+                self.mark_changelog_seen();
                 let effective_tab = if tab == ChangelogModalTab::IncomingUpdate
                     && !self.has_pending_update()
                     && self.incoming_release_notes().is_none()
@@ -5189,11 +5295,29 @@ impl AppState {
                 } else {
                     tab
                 };
+                self.changelog_selected_version = crate::changelog::resolve_default_version_id(
+                    crate::changelog::embedded_changelog_versions(),
+                    &self.identity.version,
+                );
                 self.changelog_modal = Some(effective_tab);
             }
             Message::SetChangelogModalTab(tab) => {
                 if self.changelog_modal.is_some() {
+                    if tab == ChangelogModalTab::CurrentHistory
+                        && self.changelog_selected_version.is_none()
+                    {
+                        self.changelog_selected_version =
+                            crate::changelog::resolve_default_version_id(
+                                crate::changelog::embedded_changelog_versions(),
+                                &self.identity.version,
+                            );
+                    }
                     self.changelog_modal = Some(tab);
+                }
+            }
+            Message::SelectChangelogVersion(version_id) => {
+                if self.changelog_modal.is_some() {
+                    self.changelog_selected_version = Some(version_id);
                 }
             }
             Message::CloseChangelogModal => {
@@ -8484,6 +8608,85 @@ pub(crate) fn resolve_startup_history_db(
                 )),
                 false,
             )
+        }
+    }
+}
+
+/// Normalize a persisted `last_seen_changelog_version` token for comparison.
+pub(crate) fn normalize_seen_changelog_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Build the canonical version token persisted in `config.last_seen_changelog_version`:
+/// - Stable builds: `"0.1.1"` (leading `v` stripped)
+/// - Rolling dev builds (`dev-build` / `dev` / `nightly`): includes short commit or build number
+///   so upgrading between dev builds also lights up the unread changelog indicator.
+pub(crate) fn changelog_version_token_for_identity(identity: &BuildIdentity) -> String {
+    let ver = identity.version.trim();
+    let is_rolling_dev = matches!(ver, "dev-build" | "dev" | "nightly")
+        || ver.starts_with("dev-")
+        || ver.starts_with("nightly");
+    if is_rolling_dev {
+        if let Some(short) = crate::app_meta::identity_commit_short(identity) {
+            return format!("{ver}:{short}");
+        }
+        if let Some(build) = identity.build {
+            return format!("{ver}:#{build}");
+        }
+        return ver.to_string();
+    }
+    ver.strip_prefix('v')
+        .or_else(|| ver.strip_prefix('V'))
+        .unwrap_or(ver)
+        .trim()
+        .to_string()
+}
+
+/// Apply the startup unread-changelog policy on `config.last_seen_changelog_version`.
+///
+/// Returns `true` when the caller should persist the initialized baseline to disk:
+/// - Launched via self-updater (`updated_from_present == true`): ensures unread indicator lights up.
+/// - Fresh first-time install (`ConfigLoadOrigin::Missing` without `updated_from`): initializes
+///   `last_seen_changelog_version` to the current running version so first-run users do not see a
+///   spurious "just updated" red dot, and asks caller to persist the baseline.
+/// - Existing user config (`ConfigLoadOrigin::Loaded`): leaves stored value untouched so legacy
+///   configs (`None`) and older versions (`Some(old)`) both trigger the red dot until opened.
+/// - Empty / corrupt / unreadable config: initializes in memory without overwriting disk.
+pub(crate) fn apply_startup_changelog_seen_policy(
+    config: &mut AppConfig,
+    origin: ConfigLoadOrigin,
+    current_token: &str,
+    updated_from_present: bool,
+) -> bool {
+    if updated_from_present {
+        if config
+            .last_seen_changelog_version
+            .as_deref()
+            .is_some_and(|seen| {
+                normalize_seen_changelog_version(seen)
+                    == normalize_seen_changelog_version(current_token)
+            })
+        {
+            config.last_seen_changelog_version = None;
+        }
+        return false;
+    }
+
+    match origin {
+        ConfigLoadOrigin::Missing => {
+            config.last_seen_changelog_version = Some(current_token.to_string());
+            true
+        }
+        ConfigLoadOrigin::Loaded => false,
+        ConfigLoadOrigin::Empty | ConfigLoadOrigin::Corrupt | ConfigLoadOrigin::ReadFailed => {
+            config.last_seen_changelog_version = Some(current_token.to_string());
+            false
         }
     }
 }

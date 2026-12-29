@@ -335,6 +335,51 @@ impl ExpertStateTracker {
         self.state.material_miracle_left = left.min(45);
     }
 
+    /// 由热键栏可用性视觉检测同步当前炉「设计变动」剩余次数（返回状态是否实际改变）
+    pub fn set_careful_observation_charges(&mut self, charges: u8) -> bool {
+        let target = if !self.spec.specialist || self.spec.job_level < 55 {
+            0
+        } else {
+            charges.min(3)
+        };
+        if self.state.buffs.careful_observation_charges == target {
+            return false;
+        }
+        self.state.buffs.careful_observation_charges = target;
+        true
+    }
+
+    /// 由热键栏可用性视觉检测同步当前炉「专心致志」可用状态（返回状态是否实际改变）
+    pub fn set_heart_and_soul_available(&mut self, available: bool) -> bool {
+        let target = if !self.spec.specialist
+            || self.spec.job_level < 86
+            || self.state.buffs.heart_and_soul_active
+        {
+            false
+        } else {
+            available
+        };
+        if self.state.buffs.heart_and_soul_available == target {
+            return false;
+        }
+        self.state.buffs.heart_and_soul_available = target;
+        true
+    }
+
+    /// 由热键栏可用性视觉检测同步当前炉「快速改革」可用状态（返回状态是否实际改变）
+    pub fn set_quick_innovation_available(&mut self, available: bool) -> bool {
+        let target = if !self.spec.specialist || self.spec.job_level < 96 {
+            false
+        } else {
+            available
+        };
+        if self.state.buffs.quick_innovation_available == target {
+            return false;
+        }
+        self.state.buffs.quick_innovation_available = target;
+        true
+    }
+
     pub fn history(&self) -> &[InferredStep] {
         &self.history
     }
@@ -908,7 +953,8 @@ impl ExpertStateTracker {
                 }
             }
             self.reset();
-            self.snap_observed_fields(obs, lock_opening_cp);
+            let reset_cp = self.state.cp;
+            self.snap_observed_fields(obs, lock_opening_cp, reset_cp);
             return true;
         }
 
@@ -926,7 +972,8 @@ impl ExpertStateTracker {
             self.joined_mid_craft = true;
             let effective_join_step = if obs_step > 1 { obs_step } else { 2 };
             self.join_step = effective_join_step;
-            self.snap_observed_fields(obs, lock_opening_cp);
+            let reset_cp = self.state.cp;
+            self.snap_observed_fields(obs, lock_opening_cp, reset_cp);
             if obs.step.is_none() && self.state.step <= 1 {
                 self.state.step = 2;
             }
@@ -1054,7 +1101,7 @@ impl ExpertStateTracker {
         }
 
         // 3. 始终将数值、球色与高置信直读 Buff 对齐到视觉观测真值
-        self.snap_observed_fields(obs, lock_opening_cp);
+        self.snap_observed_fields(obs, lock_opening_cp, prev_state.cp);
 
         was_closed
             || calibrated_this_step
@@ -1086,7 +1133,15 @@ impl ExpertStateTracker {
         Some(flag)
     }
 
-    fn snap_observed_fields(&mut self, obs: &SynthesisObservation, lock_opening_cp: bool) {
+    fn snap_observed_fields(
+        &mut self,
+        obs: &SynthesisObservation,
+        lock_opening_cp: bool,
+        prev_cp: u16,
+    ) {
+        let cp_decreased = obs
+            .cp
+            .is_some_and(|c| i64::from(prev_cp) - i64::from(c.current) > 2);
         if let Some(step) = obs.step {
             self.state.step = step;
         }
@@ -1115,7 +1170,7 @@ impl ExpertStateTracker {
             self.state.condition = cond;
         }
         if let Some(ref ob) = obs.observed_buffs {
-            self.sync_observed_buffs(ob);
+            self.sync_observed_buffs(ob, cp_decreased);
         }
         // 终极物理兜底：品质为 0 时绝不允许残留内静层数
         if self.state.quality == 0 {
@@ -1126,7 +1181,7 @@ impl ExpertStateTracker {
     /// 以制作窗口 Buff 面板无状态直读结果为真源同步内部 Buff：
     /// - 高置信整面板可读（含空面板）：全量对齐所有可见 Buff（彻底根治猜错崇敬/改革、CP 延迟漏判与中途接入漂移）；
     /// - 局部槽位受遮挡（存在未识别槽位）：仅同步已高置信读出的具体槽位，不盲目清零其余 Buff。
-    fn sync_observed_buffs(&mut self, ob: &ObservedCraftingBuffs) {
+    fn sync_observed_buffs(&mut self, ob: &ObservedCraftingBuffs, cp_decreased: bool) {
         let prev_innovation = self.state.buffs.innovation;
         if ob.is_high_confidence() {
             let prev_steady_left = self.state.steady_hand_left;
@@ -1155,11 +1210,14 @@ impl ExpertStateTracker {
                 if ob.heart_and_soul_active {
                     b.heart_and_soul_available = false;
                 }
-                // 快速改革（0 步 0 CP，赋予 1 回合「改革」）：
+                // 快速改革（0 步 0 CP，赋予 1 回合「改革」，长持续 Primed 下赋予 3 回合）：
                 // 1) 开炉第 1 步出现任意「改革」（常规改革必定推进至第 2 步）；
-                // 2) 非中途接入时改革从 0 直接跳至 1（常规改革赋予 4/6 回合，绝不会从 0 直接变 1）。
+                // 2) 非中途接入且无 CP 扣减时改革从 0 直接跳至 1 或 3（常规 18 CP 改革赋予 4/6 回合，绝不误伤）。
                 if (self.state.step <= 1 && ob.innovation > 0)
-                    || (prev_innovation == 0 && ob.innovation == 1 && !self.joined_mid_craft)
+                    || (prev_innovation == 0
+                        && matches!(ob.innovation, 1 | 3)
+                        && !cp_decreased
+                        && !self.joined_mid_craft)
                 {
                     b.quick_innovation_available = false;
                 }
@@ -1241,7 +1299,10 @@ impl ExpertStateTracker {
                 CraftingBuffKind::Innovation => {
                     if let Some(v) = slot.value {
                         if (self.state.step <= 1 && v > 0)
-                            || (prev_innovation == 0 && v == 1 && !self.joined_mid_craft)
+                            || (prev_innovation == 0
+                                && matches!(v, 1 | 3)
+                                && !cp_decreased
+                                && !self.joined_mid_craft)
                         {
                             self.state.buffs.quick_innovation_available = false;
                         }
@@ -1922,7 +1983,6 @@ impl ExpertStateTracker {
         obs: &SynthesisObservation,
     ) -> Option<(ExpertAction, ActionConfidence)> {
         let mut detected: Option<(ExpertAction, ActionConfidence)> = None;
-        let mut activated_material_miracle = false;
         if let Some(ref ob) = obs.observed_buffs {
             let buff_conf = if ob.is_high_confidence() {
                 ActionConfidence::Exact
@@ -1937,12 +1997,9 @@ impl ExpertStateTracker {
                     .find(|s| s.kind == CraftingBuffKind::MaterialMiracle && s.name_score >= 0.55)
                     .map(|s| s.value.unwrap_or(45))
             };
-            // 同工次内「奇迹之材」从 0 变为激活 → 优先归因给 MaterialMiracle，
-            // 绝不把奇迹之材触发的即时 6 球刷新误扣给 CarefulObservation！
             if let Some(mm_secs) = obs_mm
                 && self.state.material_miracle_left == 0
             {
-                activated_material_miracle = true;
                 self.state.material_miracle_left = mm_secs.min(45);
                 self.state.material_miracle_charges =
                     self.state.material_miracle_charges.saturating_sub(1);
@@ -1991,39 +2048,6 @@ impl ExpertStateTracker {
         let cp_unchanged = obs
             .cp
             .is_none_or(|c| (i64::from(c.current) - i64::from(self.state.cp)).abs() <= 2);
-        let pqd_unchanged = obs
-            .progress
-            .is_none_or(|p| p.current == self.state.progress)
-            && obs.quality.is_none_or(|q| q.current == self.state.quality)
-            && obs
-                .durability
-                .is_none_or(|d| d.current == u32::from(self.state.durability));
-
-        if !activated_material_miracle
-            && self.state.material_miracle_left == 0
-            && cp_unchanged
-            && pqd_unchanged
-            && let Some(cond) = obs.condition
-            && cond != self.state.condition
-            && self.state.buffs.careful_observation_charges > 0
-        {
-            // 同一工次内仅球色发生变化（CP 与 P/Q/D 均不变）→ 推断使用了「慎重观察 / 设计变动」
-            // 若 CP 发生变化（如「秘诀」+20 CP 而工次 OCR 卡住未递增），严禁误扣设计变动充能或污染历史！
-            self.state.buffs.careful_observation_charges = self
-                .state
-                .buffs
-                .careful_observation_charges
-                .saturating_sub(1);
-            self.history.push(InferredStep {
-                from_step: self.state.step,
-                to_step: self.state.step,
-                action: ExpertAction::CarefulObservation,
-                succeeded: true,
-                residual: 0,
-                confidence: ActionConfidence::Exact,
-            });
-            detected = Some((ExpertAction::CarefulObservation, ActionConfidence::Exact));
-        }
 
         let Some(ref ob) = obs.observed_buffs else {
             return detected;

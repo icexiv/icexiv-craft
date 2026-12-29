@@ -608,7 +608,7 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
 
                         let specialist = state.active_profile().is_specialist();
                         let spec_tip = format!(
-                            "允许推荐当前职业（{}）的专家技能（专心致志 / 快速改革 / 慎重观察），按职业单独保存",
+                            "允许推荐当前职业（{}）的专家技能（专心致志 / 快速改革 / 设计变动），按职业单独保存",
                             state.config.selected_job.full_name_cn()
                         );
                         if toggle_switch(

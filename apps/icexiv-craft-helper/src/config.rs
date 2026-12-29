@@ -27,6 +27,22 @@ pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 const CONFIG_READ_RETRY_ATTEMPTS: usize = 3;
 const CONFIG_READ_RETRY_BACKOFF: Duration = Duration::from_millis(30);
 
+/// Outcome classification of loading `config.json` from disk, used to distinguish
+/// fresh first-time installations (`Missing`) from existing user configurations (`Loaded`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigLoadOrigin {
+    /// No `config.json` existed on disk (fresh first-time installation).
+    Missing,
+    /// Existing valid `config.json` was loaded from disk.
+    Loaded,
+    /// Existing `config.json` was empty or whitespace-only.
+    Empty,
+    /// Existing `config.json` was corrupt and quarantined to `.corrupt.<ts>`.
+    Corrupt,
+    /// Reading `config.json` failed with a non-`NotFound` I/O error.
+    ReadFailed,
+}
+
 /// Non-fatal startup diagnostic emitted when `config.json` could not be read or parsed cleanly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigLoadWarning {
@@ -640,6 +656,10 @@ pub struct AppConfig {
     pub mirror_preference: MirrorPreference,
     #[serde(default)]
     pub dismissed_update_id: Option<String>,
+    /// Last app version whose changelog has been viewed by the user.
+    /// Backward-compatible: legacy `config.json` files without this field deserialize as `None`.
+    #[serde(default)]
+    pub last_seen_changelog_version: Option<String>,
     pub chart_show_durability: bool,
     pub chart_show_cp: bool,
     pub history_enabled: bool,
@@ -701,6 +721,7 @@ impl Default for AppConfig {
             update_channel: UpdateChannel::default(),
             mirror_preference: MirrorPreference::CnFirst,
             dismissed_update_id: None,
+            last_seen_changelog_version: None,
             chart_show_durability: false,
             chart_show_cp: false,
             history_enabled: true,
@@ -827,19 +848,27 @@ impl AppConfig {
         Self::load_from_with_report(path).0
     }
 
-    /// Load `config.json` with corrupt-file quarantine and transient I/O retry protection:
-    /// - Missing file (`NotFound`): silently returns defaults.
+    pub fn load_from_with_report(path: &Path) -> (Self, Option<ConfigLoadWarning>) {
+        let (cfg, _origin, warn) = Self::load_from_with_status(path);
+        (cfg, warn)
+    }
+
+    /// Load `config.json` with origin classification (`Missing` vs `Loaded` vs `Empty` / `Corrupt`
+    /// / `ReadFailed`), corrupt-file quarantine, and transient I/O retry protection:
+    /// - Missing file (`NotFound`): silently returns defaults with [`ConfigLoadOrigin::Missing`].
     /// - Transient I/O error (not `NotFound`): retries 3 × 30 ms; if still unreadable, returns
     ///   defaults with `ConfigLoadWarning { read_failed: true }` so callers do NOT immediately
     ///   clobber the unreadable file on startup.
     /// - Existing non-empty file that fails UTF-8 or JSON parsing: backs up the file to
     ///   `<file>.corrupt.<unix_ts>` in the same directory, logs `tracing::error!`, and returns
     ///   defaults with a user-facing [`ConfigLoadWarning`].
-    pub fn load_from_with_report(path: &Path) -> (Self, Option<ConfigLoadWarning>) {
+    pub fn load_from_with_status(
+        path: &Path,
+    ) -> (Self, ConfigLoadOrigin, Option<ConfigLoadWarning>) {
         let raw_bytes = match read_bytes_with_retry(path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return (Self::default(), None);
+                return (Self::default(), ConfigLoadOrigin::Missing, None);
             }
             Err(err) => {
                 tracing::error!(
@@ -849,6 +878,7 @@ impl AppConfig {
                 );
                 return (
                     Self::default(),
+                    ConfigLoadOrigin::ReadFailed,
                     Some(ConfigLoadWarning {
                         message: format!(
                             "读取配置文件失败（已保留原文件未覆盖，暂用默认设置）：{err}"
@@ -865,7 +895,7 @@ impl AppConfig {
                 path = %path.display(),
                 "config.json is empty; using default configuration"
             );
-            return (Self::default(), None);
+            return (Self::default(), ConfigLoadOrigin::Empty, None);
         }
 
         let parse_result = std::str::from_utf8(&raw_bytes)
@@ -894,6 +924,7 @@ impl AppConfig {
                 };
                 return (
                     Self::default(),
+                    ConfigLoadOrigin::Corrupt,
                     Some(ConfigLoadWarning {
                         message,
                         backup_path,
@@ -943,7 +974,7 @@ impl AppConfig {
             p.set_specialist(legacy.specialist);
             p.splendorous_good_bonus = legacy.splendorous_good_bonus;
         }
-        (cfg, None)
+        (cfg, ConfigLoadOrigin::Loaded, None)
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {

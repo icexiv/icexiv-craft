@@ -78,7 +78,7 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                 ],
                 egui::Stroke::new(1.0_f32, p.border),
             );
-            render_status_bar(ui, state, p, &mut actions);
+            render_status_bar(ui, state, status_bar_bg, p, &mut actions);
         });
 
     // Minimalist bottom sandbox control bar — ONLY rendered in `--sim` mode (zero footprint in production)
@@ -180,7 +180,13 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
-fn render_status_bar(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut Vec<Message>) {
+fn render_status_bar(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    status_bar_bg: egui::Color32,
+    p: Palette,
+    actions: &mut Vec<Message>,
+) {
     let connected = state.live.monitoring && state.live.window_connected;
     let dot_color = if connected { p.progress } else { p.text_muted };
     let conn_label = if !state.live.monitoring {
@@ -258,7 +264,7 @@ fn render_status_bar(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &
 
         // Quiet inline status-bar notice (replaces generic floating toasts & noisy top banners)
         if let Some(ref notice) = state.notice_banner {
-            let notice_max_w = (ui.available_width() - 250.0).max(0.0);
+            let notice_max_w = (ui.available_width() - 310.0).max(0.0);
             if notice_max_w >= 80.0 {
                 ui.add(
                     egui::Label::new(egui::RichText::new("·").size(10.8).color(p.text_muted))
@@ -307,9 +313,16 @@ fn render_status_bar(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &
             }
         }
 
-        // Bottom-right: clickable version + short commit hash with full SHA tooltip & copy feedback
+        // Bottom-right: compact 「更新日志」 button (with unread red dot after version upgrade)
+        // + clickable version + short commit hash + optional dismissed update pill + copy feedback
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+
+            if status_bar_changelog_button(ui, state, status_bar_bg, p).clicked() {
+                actions.push(Message::OpenChangelogModal(
+                    ChangelogModalTab::CurrentHistory,
+                ));
+            }
 
             let ver_galley = ui.fonts_mut(|f| {
                 f.layout_no_wrap(
@@ -365,6 +378,73 @@ fn render_status_bar(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &
             }
         });
     });
+}
+
+/// Compact, zero-layout-shift bottom-right status-bar button opening the Changelog modal.
+/// Paints a subtle 6px unread red dot at its top-right corner when the user has not yet viewed
+/// the current version's changelog after an upgrade.
+fn status_bar_changelog_button(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    status_bar_bg: egui::Color32,
+    p: Palette,
+) -> egui::Response {
+    let label = "更新日志";
+    let font_id = egui::FontId::proportional(10.8);
+    let measured =
+        ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id.clone(), p.text_secondary));
+    let pad_x = 6.5_f32;
+    let w = (measured.size().x + pad_x * 2.0).ceil();
+    let h = 18.0_f32;
+
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let has_unread = state.has_unread_changelog();
+    if ui.is_rect_visible(rect) {
+        let (fill, border, fg) = if resp.hovered() {
+            (p.surface_hover, p.border_strong, p.text)
+        } else {
+            (
+                if p.dark { p.surface_alt } else { p.surface },
+                p.border,
+                p.text_secondary,
+            )
+        };
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(RADIUS_PILL),
+            fill,
+            egui::Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, fg));
+        ui.painter().galley(
+            egui::pos2(
+                rect.center().x - galley.size().x * 0.5,
+                (rect.center().y - galley.size().y * 0.5).round(),
+            ),
+            galley,
+            fg,
+        );
+        if has_unread {
+            paint_update_red_dot(
+                ui.painter(),
+                egui::pos2(rect.max.x - 1.5, rect.min.y + 2.0),
+                status_bar_bg,
+                p,
+            );
+        }
+    }
+
+    let tip = if has_unread {
+        "查看更新日志（当前版本有未读更新）"
+    } else {
+        "查看更新日志"
+    };
+    resp.on_hover_text(tip)
 }
 
 /// Decode and Lanczos-supersample the embedded application logo once per process,

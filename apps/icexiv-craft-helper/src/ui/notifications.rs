@@ -6,8 +6,9 @@
 use eframe::egui;
 
 use crate::changelog::{
-    ChangelogBlock, EMBEDDED_CHANGELOG_MD, GITHUB_RELEASES_URL, InlineSpan,
-    extract_release_notes_preview, parse_markdown_changelog,
+    ChangelogBlock, ChangelogVersionEntry, GITHUB_RELEASES_URL, InlineSpan,
+    embedded_changelog_versions, extract_release_notes_preview, parse_incoming_release_notes,
+    resolve_default_version_index, version_entry_matches,
 };
 use crate::state::{AppState, ChangelogModalTab, Message, UpdaterUiState};
 use crate::theme::{
@@ -537,8 +538,8 @@ pub fn show_changelog_modal(
             }
         });
 
-    let modal_w = (screen.width() - 64.0).clamp(480.0, 660.0);
-    let modal_max_h = (screen.height() - 68.0).clamp(380.0, 640.0);
+    let modal_w = (screen.width() - 64.0).clamp(560.0, 780.0);
+    let modal_max_h = (screen.height() - 68.0).clamp(400.0, 620.0);
     let has_incoming = state.has_pending_update() || state.incoming_release_notes().is_some();
 
     let dialog_resp = egui::Area::new(egui::Id::new("icexiv_changelog_modal_dialog"))
@@ -563,7 +564,8 @@ pub fn show_changelog_modal(
                 })
                 .inner_margin(egui::Margin::symmetric(18, 15))
                 .show(ui, |ui| {
-                    ui.set_width(modal_w - 36.0);
+                    let inner_w = modal_w - 36.0;
+                    ui.set_width(inner_w);
                     ui.set_max_height(modal_max_h - 30.0);
 
                     // Header row
@@ -635,37 +637,41 @@ pub fn show_changelog_modal(
                     }
 
                     ui.add_space(10.0);
-                    let sep_w = ui.available_width();
+                    let sep_w = inner_w;
                     let (sep_rect, _) =
                         ui.allocate_exact_size(egui::vec2(sep_w, 1.0), egui::Sense::hover());
                     ui.painter().rect_filled(sep_rect, 0, p.border);
                     ui.add_space(10.0);
 
-                    // Scrollable Markdown body
-                    let scroll_h = (modal_max_h - if has_incoming { 172.0 } else { 138.0 })
-                        .clamp(200.0, 450.0);
-                    let markdown_source = match active_tab {
-                        ChangelogModalTab::IncomingUpdate => state
-                            .incoming_release_notes()
-                            .unwrap_or("暂无该版本的详细更新说明。"),
-                        ChangelogModalTab::CurrentHistory => EMBEDDED_CHANGELOG_MD,
-                    };
-                    let blocks = parse_markdown_changelog(markdown_source);
+                    // Fixed-height body container so switching versions causes zero layout jitter
+                    let body_h = (modal_max_h - if has_incoming { 174.0 } else { 140.0 })
+                        .clamp(220.0, 440.0);
 
-                    egui::ScrollArea::vertical()
-                        .id_salt((
-                            "icexiv_changelog_scroll",
-                            active_tab == ChangelogModalTab::IncomingUpdate,
-                        ))
-                        .scroll_source(DESKTOP_SCROLL_SOURCE)
-                        .max_height(scroll_h)
-                        .min_scrolled_height(scroll_h.min(240.0))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width() - 4.0);
-                            render_changelog_blocks(ui, &blocks, p);
-                            ui.add_space(6.0);
-                        });
+                    match active_tab {
+                        ChangelogModalTab::IncomingUpdate => {
+                            let markdown_source = state
+                                .incoming_release_notes()
+                                .unwrap_or("暂无该版本的详细更新说明。");
+                            let blocks = parse_incoming_release_notes(markdown_source);
+                            egui::ScrollArea::vertical()
+                                .id_salt("icexiv_changelog_incoming_scroll")
+                                .scroll_source(DESKTOP_SCROLL_SOURCE)
+                                .max_height(body_h)
+                                .min_scrolled_height(body_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_width((ui.available_width() - 6.0).max(200.0));
+                                    render_changelog_blocks(ui, &blocks, p);
+                                    ui.add_space(6.0);
+                                });
+                        }
+                        ChangelogModalTab::CurrentHistory => {
+                            let entries = embedded_changelog_versions();
+                            render_versioned_changelog_split(
+                                ui, entries, state, inner_w, body_h, p, actions,
+                            );
+                        }
+                    }
 
                     ui.add_space(10.0);
                     let (foot_sep, _) =
@@ -716,6 +722,284 @@ pub fn show_changelog_modal(
                 });
         });
     ctx.move_to_top(dialog_resp.response.layer_id);
+}
+
+/// Two-column versioned changelog viewer:
+/// - Left: fixed-width scrollable version list (label + date + running-version indicator)
+/// - Right: independently scrollable content pane for the currently selected version only
+fn render_versioned_changelog_split(
+    ui: &mut egui::Ui,
+    entries: &[ChangelogVersionEntry],
+    state: &AppState,
+    inner_w: f32,
+    body_h: f32,
+    p: Palette,
+    actions: &mut Vec<Message>,
+) {
+    if entries.is_empty() {
+        ui.allocate_ui_with_layout(
+            egui::vec2(inner_w, body_h),
+            egui::Layout::centered_and_justified(egui::Direction::TopDown),
+            |ui| {
+                ui.label(
+                    egui::RichText::new("暂无版本更新记录")
+                        .size(12.5)
+                        .color(p.text_muted),
+                );
+            },
+        );
+        return;
+    }
+
+    let selected_idx = state
+        .changelog_selected_version
+        .as_deref()
+        .and_then(|id| entries.iter().position(|e| e.id == id))
+        .or_else(|| resolve_default_version_index(entries, &state.identity.version))
+        .unwrap_or(0);
+    let selected_entry = &entries[selected_idx];
+
+    let list_w = 166.0_f32.min(inner_w * 0.34);
+    let divider_gap_left = 10.0_f32;
+    let divider_w = 1.0_f32;
+    let divider_gap_right = 14.0_f32;
+    let detail_w = (inner_w - list_w - divider_gap_left - divider_w - divider_gap_right).max(240.0);
+
+    ui.allocate_ui_with_layout(
+        egui::vec2(inner_w, body_h),
+        egui::Layout::left_to_right(egui::Align::Min),
+        |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+
+            // Left column: fixed-width scrollable version list
+            ui.allocate_ui_with_layout(
+                egui::vec2(list_w, body_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("icexiv_changelog_version_list")
+                        .scroll_source(DESKTOP_SCROLL_SOURCE)
+                        .max_width(list_w)
+                        .max_height(body_h)
+                        .min_scrolled_height(body_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let row_w = (ui.available_width().min(list_w) - 4.0).max(110.0);
+                            ui.set_width(row_w);
+                            for (idx, entry) in entries.iter().enumerate() {
+                                let is_selected = idx == selected_idx;
+                                let is_running =
+                                    version_entry_matches(entry, &state.identity.version);
+                                if changelog_version_list_row(
+                                    ui,
+                                    row_w,
+                                    entry,
+                                    is_selected,
+                                    is_running,
+                                    p,
+                                )
+                                .clicked()
+                                    && !is_selected
+                                {
+                                    actions.push(Message::SelectChangelogVersion(entry.id.clone()));
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+                },
+            );
+
+            ui.add_space(divider_gap_left);
+            let (div_rect, _) =
+                ui.allocate_exact_size(egui::vec2(divider_w, body_h), egui::Sense::hover());
+            ui.painter().rect_filled(div_rect, 0, p.border);
+            ui.add_space(divider_gap_right);
+
+            // Right column: scrollable detail pane for the selected version only
+            ui.allocate_ui_with_layout(
+                egui::vec2(detail_w, body_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("icexiv_changelog_detail_scroll", selected_entry.id.as_str()))
+                        .scroll_source(DESKTOP_SCROLL_SOURCE)
+                        .max_width(detail_w)
+                        .max_height(body_h)
+                        .min_scrolled_height(body_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let content_w = (ui.available_width().min(detail_w) - 6.0).max(200.0);
+                            ui.set_width(content_w);
+
+                            // Selected version title + running/unreleased badge + date
+                            let is_running =
+                                version_entry_matches(selected_entry, &state.identity.version);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&selected_entry.title)
+                                            .size(14.5)
+                                            .strong()
+                                            .color(p.text),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                                if is_running {
+                                    pill_badge(ui, "当前版本", p.progress, p.progress_soft);
+                                } else if selected_entry.is_unreleased {
+                                    pill_badge(ui, "开发中", p.accent_text, p.accent_soft);
+                                }
+                                if let Some(ref date) = selected_entry.date {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(date)
+                                                    .size(11.2)
+                                                    .monospace()
+                                                    .color(p.text_muted),
+                                            );
+                                        },
+                                    );
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            let (hdr_sep, _) = ui.allocate_exact_size(
+                                egui::vec2(content_w, 1.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                hdr_sep,
+                                0,
+                                p.border.gamma_multiply(if p.dark { 0.8 } else { 0.7 }),
+                            );
+                            ui.add_space(10.0);
+
+                            render_changelog_blocks(ui, &selected_entry.blocks, p);
+                            ui.add_space(8.0);
+                        });
+                },
+            );
+        },
+    );
+}
+
+fn changelog_version_list_row(
+    ui: &mut egui::Ui,
+    width: f32,
+    entry: &ChangelogVersionEntry,
+    is_selected: bool,
+    is_running: bool,
+    p: Palette,
+) -> egui::Response {
+    let row_h = 44.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    if ui.is_rect_visible(rect) {
+        let (fill, stroke, title_col, sub_col) = if is_selected {
+            (
+                p.accent_soft,
+                egui::Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)),
+                p.accent_text,
+                p.text_secondary,
+            )
+        } else if resp.hovered() {
+            (p.surface_hover, egui::Stroke::NONE, p.text, p.text_muted)
+        } else {
+            (
+                egui::Color32::TRANSPARENT,
+                egui::Stroke::NONE,
+                p.text_secondary,
+                p.text_muted,
+            )
+        };
+
+        if fill != egui::Color32::TRANSPARENT || stroke != egui::Stroke::NONE {
+            ui.painter().rect(
+                rect,
+                egui::CornerRadius::same(RADIUS_CONTROL),
+                fill,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        if is_selected {
+            let accent_bar = egui::Rect::from_min_max(
+                egui::pos2(rect.min.x + 1.5, rect.min.y + 7.0),
+                egui::pos2(rect.min.x + 4.5, rect.max.y - 7.0),
+            );
+            ui.painter()
+                .rect_filled(accent_bar, egui::CornerRadius::same(2), p.accent);
+        }
+
+        let left_x = rect.min.x + 11.0;
+        let right_x = rect.max.x - 8.0;
+
+        // Line 1: Version label + optional compact "当前" badge
+        let label_galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(
+                entry.list_label.clone(),
+                egui::FontId::proportional(12.2),
+                title_col,
+            )
+        });
+        let line1_cy = rect.min.y + 14.5;
+        ui.painter().galley(
+            egui::pos2(left_x, (line1_cy - label_galley.size().y * 0.5).round()),
+            label_galley,
+            title_col,
+        );
+
+        if is_running {
+            let tag_galley = ui.fonts_mut(|f| {
+                f.layout_no_wrap(
+                    "当前".to_string(),
+                    egui::FontId::proportional(9.6),
+                    p.progress,
+                )
+            });
+            let tag_w = (tag_galley.size().x + 9.0).ceil();
+            let tag_h = 15.0_f32;
+            let tag_rect = egui::Rect::from_min_size(
+                egui::pos2(right_x - tag_w, (line1_cy - tag_h * 0.5).round()),
+                egui::vec2(tag_w, tag_h),
+            );
+            ui.painter()
+                .rect_filled(tag_rect, egui::CornerRadius::same(4), p.progress_soft);
+            ui.painter().galley(
+                egui::pos2(
+                    tag_rect.center().x - tag_galley.size().x * 0.5,
+                    (tag_rect.center().y - tag_galley.size().y * 0.5).round(),
+                ),
+                tag_galley,
+                p.progress,
+            );
+        }
+
+        // Line 2: Date (or "Unreleased" for unreleased section)
+        let sub_text = entry.date.as_deref().unwrap_or(if entry.is_unreleased {
+            "Unreleased"
+        } else {
+            "历史版本"
+        });
+        let sub_galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(sub_text.to_string(), egui::FontId::monospace(10.3), sub_col)
+        });
+        let line2_cy = rect.min.y + 31.5;
+        ui.painter().galley(
+            egui::pos2(left_x, (line2_cy - sub_galley.size().y * 0.5).round()),
+            sub_galley,
+            sub_col,
+        );
+    }
+
+    resp
 }
 
 fn render_changelog_blocks(ui: &mut egui::Ui, blocks: &[ChangelogBlock], p: Palette) {

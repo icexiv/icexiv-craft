@@ -14415,4 +14415,458 @@ mod tests {
             "Staging closed_streak must NOT be reset by incomplete frames"
         );
     }
+
+    struct ScopedTestTempDir(PathBuf);
+
+    impl ScopedTestTempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "icexiv-craft-helper-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create isolated test temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScopedTestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn changelog_unread_dot_fresh_install_upgrade_ack_and_persistence() {
+        let mk_id = |ver: &str, commit: Option<&str>| {
+            BuildIdentity::from_metadata(ver, commit, Some("stable"), None, None, false, None, None)
+        };
+
+        // 1. Fresh first-time install (no config.json on disk):
+        //    must initialize `last_seen_changelog_version` to current version -> NO false red dot,
+        //    and persist baseline so future upgrades ARE detected.
+        let tmp_fresh = ScopedTestTempDir::new("cl-fresh");
+        let cfg_fresh = tmp_fresh.path().join("config.json");
+        assert!(!cfg_fresh.exists());
+
+        let state_v011 =
+            AppState::new_with_config_path_for_test(cfg_fresh.clone(), mk_id("0.1.1", None), None);
+        assert!(
+            !state_v011.has_unread_changelog(),
+            "fresh install must not show spurious unread changelog red dot"
+        );
+        assert_eq!(
+            state_v011.config.last_seen_changelog_version.as_deref(),
+            Some("0.1.1")
+        );
+        assert!(
+            cfg_fresh.exists(),
+            "fresh install should persist initialized last_seen_changelog_version baseline"
+        );
+        let reloaded_fresh = crate::config::AppConfig::load_from(&cfg_fresh);
+        assert_eq!(
+            reloaded_fresh.last_seen_changelog_version.as_deref(),
+            Some("0.1.1")
+        );
+
+        // Relaunch same version -> still NO red dot
+        let relaunched_v011 =
+            AppState::new_with_config_path_for_test(cfg_fresh.clone(), mk_id("0.1.1", None), None);
+        assert!(!relaunched_v011.has_unread_changelog());
+
+        // 2. Upgrade to newer version 0.1.2 -> red dot lights up!
+        let mut upgraded_v012 =
+            AppState::new_with_config_path_for_test(cfg_fresh.clone(), mk_id("0.1.2", None), None);
+        assert!(
+            upgraded_v012.has_unread_changelog(),
+            "upgrading from 0.1.1 to 0.1.2 must light up unread changelog red dot"
+        );
+        assert_eq!(
+            upgraded_v012.config.last_seen_changelog_version.as_deref(),
+            Some("0.1.1")
+        );
+
+        // Opening changelog modal immediately clears red dot and persists 0.1.2
+        upgraded_v012.update(Message::OpenChangelogModal(
+            state::ChangelogModalTab::CurrentHistory,
+        ));
+        assert!(
+            !upgraded_v012.has_unread_changelog(),
+            "opening changelog modal must immediately extinguish red dot"
+        );
+        assert_eq!(
+            upgraded_v012.config.last_seen_changelog_version.as_deref(),
+            Some("0.1.2")
+        );
+        let reloaded_v012 = crate::config::AppConfig::load_from(&cfg_fresh);
+        assert_eq!(
+            reloaded_v012.last_seen_changelog_version.as_deref(),
+            Some("0.1.2")
+        );
+
+        // Relaunch 0.1.2 -> remains read until next version
+        let relaunched_v012 =
+            AppState::new_with_config_path_for_test(cfg_fresh, mk_id("0.1.2", None), None);
+        assert!(!relaunched_v012.has_unread_changelog());
+
+        // 3. Legacy user upgrading from old config.json lacking `last_seen_changelog_version`:
+        //    backward-compatible deserialization + red dot lights up!
+        let tmp_legacy = ScopedTestTempDir::new("cl-legacy");
+        let cfg_legacy = tmp_legacy.path().join("config.json");
+        std::fs::write(
+            &cfg_legacy,
+            r#"{"schema_version": 1, "theme_mode": "dark"}"#,
+        )
+        .expect("write legacy config");
+
+        let mut legacy_state =
+            AppState::new_with_config_path_for_test(cfg_legacy.clone(), mk_id("0.1.1", None), None);
+        assert_eq!(legacy_state.config.theme_mode, config::ThemeMode::Dark);
+        assert_eq!(legacy_state.config.last_seen_changelog_version, None);
+        assert!(
+            legacy_state.has_unread_changelog(),
+            "legacy config without last_seen_changelog_version must light up red dot"
+        );
+        // Opening via IncomingUpdate entry point also marks read & persists
+        legacy_state.update(Message::OpenChangelogModal(
+            state::ChangelogModalTab::IncomingUpdate,
+        ));
+        assert!(!legacy_state.has_unread_changelog());
+        let reloaded_legacy = crate::config::AppConfig::load_from(&cfg_legacy);
+        assert_eq!(
+            reloaded_legacy.last_seen_changelog_version.as_deref(),
+            Some("0.1.1")
+        );
+
+        // 4. Self-updater launch with `--updated-from 0.1.0` on missing config still lights red dot
+        let tmp_upd = ScopedTestTempDir::new("cl-updated-from");
+        let cfg_upd = tmp_upd.path().join("config.json");
+        let updated_state = AppState::new_with_config_path_for_test(
+            cfg_upd,
+            mk_id("0.1.1", None),
+            Some("0.1.0".to_string()),
+        );
+        assert!(
+            updated_state.has_unread_changelog(),
+            "--updated-from relaunch must light up unread changelog red dot"
+        );
+
+        // 5. Rolling dev-build commit upgrade lights up red dot again
+        let tmp_dev = ScopedTestTempDir::new("cl-dev");
+        let cfg_dev = tmp_dev.path().join("config.json");
+        let dev_a = BuildIdentity::from_metadata(
+            "dev-build",
+            Some("1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            Some("dev"),
+            Some(10),
+            None,
+            false,
+            None,
+            None,
+        );
+        let dev_b = BuildIdentity::from_metadata(
+            "dev-build",
+            Some("2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            Some("dev"),
+            Some(11),
+            None,
+            false,
+            None,
+            None,
+        );
+        let state_dev_a = AppState::new_with_config_path_for_test(cfg_dev.clone(), dev_a, None);
+        assert!(!state_dev_a.has_unread_changelog());
+        let mut state_dev_b = AppState::new_with_config_path_for_test(cfg_dev.clone(), dev_b, None);
+        assert!(
+            state_dev_b.has_unread_changelog(),
+            "upgrading rolling dev-build commit must re-trigger unread changelog red dot"
+        );
+        state_dev_b.update(Message::OpenChangelogModal(
+            state::ChangelogModalTab::CurrentHistory,
+        ));
+        assert!(!state_dev_b.has_unread_changelog());
+    }
+
+    #[test]
+    fn changelog_modal_split_layout_status_bar_button_red_dot_and_qa_pngs() {
+        let w = 1180u32;
+        let h = 820u32;
+        let bar_top = h as f32 - ui::STATUS_BAR_HEIGHT;
+        let tmp_dir = ScopedTestTempDir::new("cl-qa");
+
+        // 1. Light theme: Main UI with unread red dot vs read (zero layout shift!)
+        let cfg_light = tmp_dir.path().join("light_config.json");
+        let mut light_read = AppState::audit_live_state(false, false);
+        light_read.config_path = cfg_light.clone();
+        light_read.config.last_seen_changelog_version = Some(light_read.changelog_version_token());
+        assert!(!light_read.has_unread_changelog());
+
+        let (_, out_light_read) = render_audit::render_state_to_image(&mut light_read, w, h);
+        let read_texts = render_audit::collect_text_shapes(&out_light_read);
+        let read_btn = read_texts
+            .iter()
+            .find(|t| t.text == "更新日志" && t.rect.min.y >= bar_top - 1.0)
+            .expect("status bar must render '更新日志' button in read state");
+        let read_ver = read_texts
+            .iter()
+            .find(|t| t.text == light_read.version_badge_text() && t.rect.min.y >= bar_top - 1.0)
+            .expect("status bar must render version text in read state");
+        assert!(
+            read_ver.rect.max.x + 4.0 <= read_btn.rect.min.x,
+            "version text ({:?}) must sit cleanly to the left of '更新日志' button ({:?})",
+            read_ver.rect,
+            read_btn.rect
+        );
+        let light_dot_col = crate::theme::update_dot_color(light_read.palette());
+        let read_bar_dots: Vec<_> = render_audit::collect_circle_shapes(&out_light_read)
+            .into_iter()
+            .filter(|c| {
+                c.fill == light_dot_col
+                    && (c.radius - 3.0).abs() <= 0.1
+                    && c.center.y >= bar_top - 1.0
+            })
+            .collect();
+        assert!(
+            read_bar_dots.is_empty(),
+            "read state must show zero red dots in status bar, got: {read_bar_dots:?}"
+        );
+
+        // Simulate upgrade from older version 0.1.0 -> unread red dot ON!
+        let mut light_unread = AppState::audit_live_state(false, false);
+        light_unread.config_path = cfg_light.clone();
+        light_unread.config.last_seen_changelog_version = Some("0.1.0".to_string());
+        assert!(light_unread.has_unread_changelog());
+
+        let (img_light_unread, out_light_unread) =
+            render_audit::render_state_to_image(&mut light_unread, w, h);
+        let unread_texts = render_audit::collect_text_shapes(&out_light_unread);
+        let unread_btn = unread_texts
+            .iter()
+            .find(|t| t.text == "更新日志" && t.rect.min.y >= bar_top - 1.0)
+            .expect("status bar must render '更新日志' button in unread state");
+        let unread_ver = unread_texts
+            .iter()
+            .find(|t| t.text == light_unread.version_badge_text() && t.rect.min.y >= bar_top - 1.0)
+            .expect("status bar must render version text in unread state");
+        // Strictly zero layout shift between dot ON and dot OFF
+        assert!(
+            (read_btn.rect.min.x - unread_btn.rect.min.x).abs() <= 0.1
+                && (read_btn.rect.width() - unread_btn.rect.width()).abs() <= 0.1
+                && (read_ver.rect.min.x - unread_ver.rect.min.x).abs() <= 0.1,
+            "unread red dot must cause zero layout shift in status bar"
+        );
+        let unread_bar_dots: Vec<_> = render_audit::collect_circle_shapes(&out_light_unread)
+            .into_iter()
+            .filter(|c| {
+                c.fill == light_dot_col
+                    && (c.radius - 3.0).abs() <= 0.1
+                    && c.center.y >= bar_top
+                    && c.center.x >= unread_btn.rect.min.x
+            })
+            .collect();
+        assert_eq!(
+            unread_bar_dots.len(),
+            1,
+            "unread state must paint exactly one 6px red dot on status-bar '更新日志' button, got: {unread_bar_dots:?}"
+        );
+
+        // 2. Click status-bar '更新日志' button -> opens modal, extinguishes red dot, persists!
+        let (img_light_modal_v011, out_light_modal_v011) =
+            render_audit::render_state_with_click_to_image(
+                &mut light_unread,
+                w,
+                h,
+                unread_btn.rect.center(),
+            );
+        assert_eq!(
+            light_unread.changelog_modal,
+            Some(state::ChangelogModalTab::CurrentHistory),
+            "clicking status-bar '更新日志' button must open changelog modal"
+        );
+        assert!(
+            !light_unread.has_unread_changelog(),
+            "clicking status-bar '更新日志' button must immediately clear unread state"
+        );
+        let persisted_light = crate::config::AppConfig::load_from(&cfg_light);
+        assert_eq!(
+            persisted_light.last_seen_changelog_version.as_deref(),
+            Some(light_unread.changelog_version_token().as_str()),
+            "clicking status-bar '更新日志' button must persist last_seen_changelog_version"
+        );
+
+        // Verify two-column split layout & default selected current running version (0.1.1)
+        assert_eq!(
+            light_unread.changelog_selected_version.as_deref(),
+            Some("0.1.1"),
+            "modal must default to currently running version 0.1.1"
+        );
+        let modal_v011_texts = render_audit::collect_text_shapes(&out_light_modal_v011);
+        assert!(
+            modal_v011_texts
+                .iter()
+                .all(|t| !t.text.contains("本文件记录") && !t.text.contains("Keep a Changelog")),
+            "modal must strictly ignore non-version preamble text"
+        );
+        let left_v010 = modal_v011_texts
+            .iter()
+            .find(|t| t.text == "v0.1.0" && t.rect.min.y < bar_top)
+            .expect("left version list must show v0.1.0");
+        let left_unrel = modal_v011_texts
+            .iter()
+            .find(|t| t.text == "未发布" && t.rect.min.y < bar_top)
+            .expect("left version list must show 未发布 when Unreleased is populated");
+        let right_current_badge = modal_v011_texts
+            .iter()
+            .find(|t| t.text == "当前版本")
+            .expect("right detail pane must show 当前版本 badge for running version");
+        let right_v011_content = modal_v011_texts
+            .iter()
+            .find(|t| t.text.contains("CONTROL0.DAT") || t.text.contains("热键栏可见性判定"))
+            .expect("right detail pane must render v0.1.1 changes");
+        assert!(
+            left_v010.rect.max.x + 20.0 < right_current_badge.rect.min.x
+                && left_unrel.rect.max.x + 20.0 < right_v011_content.rect.min.x,
+            "left version list must stay strictly left of right detail pane"
+        );
+        // Status bar red dot must be extinguished immediately while modal is open
+        let modal_bar_dots: Vec<_> = render_audit::collect_circle_shapes(&out_light_modal_v011)
+            .into_iter()
+            .filter(|c| {
+                c.fill == light_dot_col && (c.radius - 3.0).abs() <= 0.1 && c.center.y >= bar_top
+            })
+            .collect();
+        assert!(
+            modal_bar_dots.is_empty(),
+            "status bar red dot must extinguish immediately once modal opens"
+        );
+
+        // 3. Click `v0.1.0` in left version list -> right pane switches to v0.1.0 with zero modal shift
+        let find_modal_frame = |out: &eframe::egui::FullOutput, p: crate::theme::Palette| {
+            let r_modal = eframe::egui::CornerRadius::same(crate::theme::RADIUS_CARD + 2);
+            render_audit::collect_rect_shapes(out)
+                .into_iter()
+                .find(|r| {
+                    r.fill == p.surface
+                        && r.stroke_color == p.border_strong
+                        && r.corner_radius == r_modal
+                        && r.rect.width() >= 500.0
+                })
+                .map(|r| r.rect)
+                .expect("changelog modal outer frame rect")
+        };
+        let modal_rect_v011 = find_modal_frame(&out_light_modal_v011, light_unread.palette());
+
+        let (img_light_modal_v010, out_light_modal_v010) =
+            render_audit::render_state_with_click_to_image(
+                &mut light_unread,
+                w,
+                h,
+                left_v010.rect.center(),
+            );
+        assert_eq!(
+            light_unread.changelog_selected_version.as_deref(),
+            Some("0.1.0"),
+            "clicking v0.1.0 row in left list must switch selected version to 0.1.0"
+        );
+        let modal_rect_v010 = find_modal_frame(&out_light_modal_v010, light_unread.palette());
+        assert!(
+            (modal_rect_v011.min.x - modal_rect_v010.min.x).abs() <= 0.5
+                && (modal_rect_v011.min.y - modal_rect_v010.min.y).abs() <= 0.5
+                && (modal_rect_v011.width() - modal_rect_v010.width()).abs() <= 0.5
+                && (modal_rect_v011.height() - modal_rect_v010.height()).abs() <= 0.5,
+            "switching versions must cause zero modal layout jitter: v011={modal_rect_v011:?}, v010={modal_rect_v010:?}"
+        );
+        let modal_v010_texts = render_audit::collect_text_shapes(&out_light_modal_v010);
+        assert!(
+            modal_v010_texts
+                .iter()
+                .any(|t| t.text.contains("首个正式版发布")),
+            "switching to v0.1.0 must display v0.1.0 release notes in right pane"
+        );
+
+        // 4. Dark theme: Main UI with unread red dot, then open modal, then close modal (dot stays off)
+        let cfg_dark = tmp_dir.path().join("dark_config.json");
+        let mut dark_state = AppState::audit_live_state(true, false);
+        dark_state.config_path = cfg_dark;
+        dark_state.config.last_seen_changelog_version = Some("0.1.0".to_string());
+        let dark_dot_col = crate::theme::update_dot_color(dark_state.palette());
+
+        let (img_dark_unread, out_dark_unread) =
+            render_audit::render_state_to_image(&mut dark_state, w, h);
+        let dark_unread_texts = render_audit::collect_text_shapes(&out_dark_unread);
+        let dark_btn = dark_unread_texts
+            .iter()
+            .find(|t| t.text == "更新日志" && t.rect.min.y >= bar_top - 1.0)
+            .expect("dark status bar must render '更新日志' button");
+        let dark_unread_dots: Vec<_> = render_audit::collect_circle_shapes(&out_dark_unread)
+            .into_iter()
+            .filter(|c| {
+                c.fill == dark_dot_col && (c.radius - 3.0).abs() <= 0.1 && c.center.y >= bar_top
+            })
+            .collect();
+        assert_eq!(
+            dark_unread_dots.len(),
+            1,
+            "dark unread state must paint 1 red dot on status-bar '更新日志' button"
+        );
+
+        let (img_dark_modal, out_dark_modal) = render_audit::render_state_with_click_to_image(
+            &mut dark_state,
+            w,
+            h,
+            dark_btn.rect.center(),
+        );
+        assert!(!dark_state.has_unread_changelog());
+        let dark_modal_texts = render_audit::collect_text_shapes(&out_dark_modal);
+        assert!(
+            dark_modal_texts
+                .iter()
+                .all(|t| !t.text.contains("本文件记录") && !t.text.contains("Keep a Changelog"))
+        );
+        assert!(dark_modal_texts.iter().any(|t| t.text == "当前版本"));
+
+        dark_state.update(Message::CloseChangelogModal);
+        let (img_dark_read, out_dark_read) =
+            render_audit::render_state_to_image(&mut dark_state, w, h);
+        let dark_read_dots: Vec<_> = render_audit::collect_circle_shapes(&out_dark_read)
+            .into_iter()
+            .filter(|c| {
+                c.fill == dark_dot_col && (c.radius - 3.0).abs() <= 0.1 && c.center.y >= bar_top
+            })
+            .collect();
+        assert!(
+            dark_read_dots.is_empty(),
+            "after closing changelog modal, dark status-bar red dot must remain extinguished"
+        );
+
+        if let Ok(dump_dir) = std::env::var("ICEXIV_DUMP_CHANGELOG_QA_DIR") {
+            let dir = PathBuf::from(dump_dir);
+            std::fs::create_dir_all(&dir).expect("create changelog QA dump dir");
+            img_light_unread
+                .save(dir.join("01-light-main-unread-dot.png"))
+                .expect("save 01-light-main-unread-dot.png");
+            img_light_modal_v011
+                .save(dir.join("02-light-changelog-modal-v011.png"))
+                .expect("save 02-light-changelog-modal-v011.png");
+            img_light_modal_v010
+                .save(dir.join("03-light-changelog-modal-v010.png"))
+                .expect("save 03-light-changelog-modal-v010.png");
+            img_dark_unread
+                .save(dir.join("04-dark-main-unread-dot.png"))
+                .expect("save 04-dark-main-unread-dot.png");
+            img_dark_modal
+                .save(dir.join("05-dark-changelog-modal.png"))
+                .expect("save 05-dark-changelog-modal.png");
+            img_dark_read
+                .save(dir.join("06-dark-main-read-no-dot.png"))
+                .expect("save 06-dark-main-read-no-dot.png");
+        }
+    }
 }

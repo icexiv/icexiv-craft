@@ -246,6 +246,7 @@ fn synthetic_hotbar_keybind_addon_and_dispatch_end_to_end() {
         control_mode: ControlMode::KeyboardMouse,
         control0: Some(ControlDat::with_hotbar_disp((1 << 0) | (1 << 1) | (1 << 4))),
         control1: None,
+        gearset: None,
         file_timestamps: FileTimestamps::default(),
         loaded_at: std::time::SystemTime::now(),
     };
@@ -801,6 +802,7 @@ fn stellar_steady_hand_general_action_26_hotbar_contents_act_l_and_visual_mode()
         control_mode: ControlMode::KeyboardMouse,
         control0: Some(ControlDat::with_hotbar_disp((1 << 0) | (1 << 1) | (1 << 4))),
         control1: None,
+        gearset: None,
         file_timestamps: FileTimestamps::default(),
         loaded_at: std::time::SystemTime::now(),
     };

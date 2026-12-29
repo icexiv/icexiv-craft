@@ -34,6 +34,7 @@ pub const WATCHED_CHARACTER_FILES: &[&str] = &[
     "HOTBAR.DAT",
     "KEYBIND.DAT",
     "ADDON.DAT",
+    "GEARSET.DAT",
 ];
 
 /// Directory + filename whitelist filter for [`DatFileWatcher`].
@@ -402,6 +403,10 @@ mod tests {
             ),
             make_event(
                 EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                "/ffxiv_cfg/FFXIV_CHR0040000000000001/gearset.dat",
+            ),
+            make_event(
+                EventKind::Modify(ModifyKind::Data(DataChange::Content)),
                 "/ffxiv_cfg/ffxiv.cfg",
             ),
         ];
@@ -448,7 +453,7 @@ mod tests {
             ),
             make_event(
                 EventKind::Modify(ModifyKind::Data(DataChange::Content)),
-                "/ffxiv_cfg/FFXIV_CHR0040000000000001/GEARSET.DAT",
+                "/ffxiv_cfg/FFXIV_CHR0040000000000001/MACRO.DAT",
             ),
             make_event(
                 EventKind::Create(CreateKind::File),
@@ -611,7 +616,7 @@ mod tests {
 
         // 1. Write non-whitelisted files -> must NOT trigger callback.
         std::fs::write(char_dir.join("UISAVE.DAT"), b"ignored").expect("write uisave");
-        std::fs::write(char_dir.join("GEARSET.DAT"), b"ignored").expect("write gearset");
+        std::fs::write(char_dir.join("MACRO.DAT"), b"ignored").expect("write macro");
         thread::sleep(Duration::from_millis(120));
         assert_eq!(
             *signal.0.lock().unwrap(),
@@ -635,19 +640,36 @@ mod tests {
         let count_after_ctrl0 = *guard;
         drop(guard);
 
-        // 3. Write whitelisted FFXIV.cfg -> must wake callback again.
-        std::fs::write(config_dir.join("FFXIV.cfg"), "ScreenWidth\t2560\n").expect("update cfg");
+        // 3. Write whitelisted GEARSET.DAT -> must wake callback promptly.
+        std::fs::write(
+            char_dir.join("GEARSET.DAT"),
+            crate::gearset::GearsetData::default().to_bytes(),
+        )
+        .expect("update gearset");
         let guard = lock.lock().unwrap();
         let (guard, timeout) = cvar
             .wait_timeout_while(guard, Duration::from_secs(2), |c| *c <= count_after_ctrl0)
             .unwrap();
         assert!(
             !timeout.timed_out() && *guard > count_after_ctrl0,
+            "GEARSET.DAT modification must trigger real OS watcher callback"
+        );
+        let count_after_gearset = *guard;
+        drop(guard);
+
+        // 4. Write whitelisted FFXIV.cfg -> must wake callback again.
+        std::fs::write(config_dir.join("FFXIV.cfg"), "ScreenWidth\t2560\n").expect("update cfg");
+        let guard = lock.lock().unwrap();
+        let (guard, timeout) = cvar
+            .wait_timeout_while(guard, Duration::from_secs(2), |c| *c <= count_after_gearset)
+            .unwrap();
+        assert!(
+            !timeout.timed_out() && *guard > count_after_gearset,
             "FFXIV.cfg modification must trigger real OS watcher callback"
         );
         drop(guard);
 
-        // 4. Dropping watcher must exit its thread cleanly without blocking.
+        // 5. Dropping watcher must exit its thread cleanly without blocking.
         drop(watcher);
     }
 }

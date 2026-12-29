@@ -1491,3 +1491,83 @@ fn tracker_inner_quiet_self_heal_uses_slot_confidence_despite_unrecognized_slots
         "low-confidence InnerQuiet digit must NOT overwrite tracked InnerQuiet"
     );
 }
+
+#[test]
+fn embedded_recipe_db_v4_contains_all_136_good_175_tools_and_928_doh_main_hands() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let db = RecipeDatabase::embedded();
+    assert_eq!(
+        db.good_175_tool_ids().len(),
+        136,
+        "CN 7.55 GathererCrafterTool (col[0]==1 && col[1]==25) must contain all 136 DoH 1.75x tools"
+    );
+    assert_eq!(
+        db.doh_main_hand_tools().len(),
+        928,
+        "CN 7.55 Item DoH MainHand metadata must contain all 928 MainHand tools"
+    );
+    assert!(db.good_175_tool_ids().windows(2).all(|w| w[0] < w[1]));
+    assert!(
+        db.doh_main_hand_tools()
+            .windows(2)
+            .all(|w| w[0].item_id < w[1].item_id)
+    );
+
+    // 6.x Splendorous Stages 3..=7 & 7.x Cosmic Stages 9..=20 -> 1.75x (including HQ/Collectable normalization)
+    for id in [38737u32, 41191, 45679, 49153, 51785] {
+        assert!(db.is_good_175_tool(id), "tool {id} must be 1.75x");
+        assert!(
+            db.is_good_175_tool(id + 1_000_000),
+            "HQ-offset tool {id} must normalize and match 1.75x"
+        );
+        assert!(
+            db.is_good_175_tool(id + 500_000),
+            "Collectable-offset tool {id} must normalize and match 1.75x"
+        );
+        let meta = db
+            .doh_main_hand_tool(id)
+            .unwrap_or_else(|| panic!("missing DoH tool metadata for {id}"));
+        assert!(!meta.name.is_empty());
+        assert!(meta.icon_id > 0);
+    }
+
+    // 5.5 Resplendent (33154), Splendorous Stg 1 (38715), Cosmic Stg 1 (45591) -> NOT 1.75x,
+    // yet MUST still have localized name & icon_id in doh_main_hand_tools.
+    for id in [33154u32, 38715, 45591] {
+        assert!(!db.is_good_175_tool(id), "tool {id} must NOT be 1.75x");
+        let meta = db
+            .doh_main_hand_tool(id)
+            .unwrap_or_else(|| panic!("missing 1.50x DoH tool metadata for {id}"));
+        assert!(!meta.name.is_empty());
+        assert!(meta.icon_id > 0);
+    }
+    assert!(!db.is_good_175_tool(0));
+    assert!(db.doh_main_hand_tool(0).is_none());
+
+    // Deterministic v4 gzip round-trip preserves both tables identically
+    let bytes = db.to_gzip_bytes().expect("encode v4 snapshot");
+    let roundtrip = RecipeDatabase::from_gzip_bytes(&bytes).expect("decode v4 snapshot");
+    assert_eq!(roundtrip.good_175_tool_ids(), db.good_175_tool_ids());
+    assert_eq!(roundtrip.doh_main_hand_tools(), db.doh_main_hand_tools());
+
+    // Backward-compatible deserialization of a minimal v3 snapshot (no v4 sections)
+    let mut raw_v3 = Vec::new();
+    raw_v3.extend_from_slice(b"ICXR");
+    raw_v3.extend_from_slice(&3u32.to_le_bytes());
+    let ver = b"test-v3";
+    raw_v3.extend_from_slice(&(ver.len() as u16).to_le_bytes());
+    raw_v3.extend_from_slice(ver);
+    for _ in 0..4 {
+        raw_v3.extend_from_slice(&0u32.to_le_bytes()); // rlvls, level_adjust, recipes, items
+    }
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&raw_v3).expect("write v3");
+    let gz_v3 = enc.finish().expect("finish v3");
+    let parsed_v3 = RecipeDatabase::from_gzip_bytes(&gz_v3).expect("decode legacy v3");
+    assert_eq!(parsed_v3.game_version(), "test-v3");
+    assert!(parsed_v3.good_175_tool_ids().is_empty());
+    assert!(parsed_v3.doh_main_hand_tools().is_empty());
+}

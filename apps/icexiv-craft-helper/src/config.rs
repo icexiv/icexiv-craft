@@ -446,6 +446,88 @@ where
     Ok(out)
 }
 
+/// Per-job Good-condition quality multiplier override mode (`Auto` / `Force175` / `Force150`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoodMultiplierOverride {
+    /// Auto-detect from synced `GEARSET.DAT` MainHand (with mid-craft Good-orb numerical fallback).
+    #[default]
+    Auto,
+    /// Force `1.75×` Good bonus (卓越/宇宙肝武主手), taking priority over auto-detection.
+    Force175,
+    /// Force `1.50×` standard Good bonus, taking priority over auto-detection.
+    Force150,
+}
+
+impl GoodMultiplierOverride {
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Auto => 0,
+            Self::Force175 => 1,
+            Self::Force150 => 2,
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Force175,
+            2 => Self::Force150,
+            _ => Self::Auto,
+        }
+    }
+
+    pub const fn is_manual(self) -> bool {
+        !matches!(self, Self::Auto)
+    }
+}
+
+fn deserialize_good_multiplier_overrides_lenient<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<DoHJob, GoodMultiplierOverride>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Object(map) = raw else {
+        if !raw.is_null() {
+            tracing::warn!(
+                raw_value = %raw,
+                "invalid good_multiplier_overrides value in config.json; ignoring"
+            );
+        }
+        return Ok(HashMap::new());
+    };
+    let mut out = HashMap::with_capacity(map.len());
+    for (k, v) in map {
+        let job = match serde_json::from_value::<DoHJob>(serde_json::Value::String(k.clone())) {
+            Ok(job) => job,
+            Err(err) => {
+                tracing::warn!(
+                    key = %k,
+                    error = %err,
+                    "ignoring unknown DoHJob key in good_multiplier_overrides"
+                );
+                continue;
+            }
+        };
+        match serde_json::from_value::<GoodMultiplierOverride>(v.clone()) {
+            Ok(mode) => {
+                if mode.is_manual() {
+                    out.insert(job, mode);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    key = %k,
+                    error = %err,
+                    "ignoring invalid GoodMultiplierOverride entry in config.json"
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Independent manual crafter stats override decoupled from per-job auto-synced profiles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -539,6 +621,13 @@ pub struct AppConfig {
         deserialize_with = "deserialize_manual_stats_overrides_lenient"
     )]
     pub manual_stats_overrides: HashMap<DoHJob, ManualStatsOverride>,
+    /// Independent per-job Good multiplier override (`Auto` / `Force175` / `Force150`).
+    /// Manual override (`Force175` / `Force150`) always takes priority over `GEARSET.DAT` & mid-craft detection.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_good_multiplier_overrides_lenient"
+    )]
+    pub good_multiplier_overrides: HashMap<DoHJob, GoodMultiplierOverride>,
     /// Legacy single-slot manual stats override; migrated into `manual_stats_overrides` on load.
     #[serde(default, skip_serializing)]
     pub manual_stats_override: Option<ManualStatsOverride>,
@@ -606,6 +695,7 @@ impl Default for AppConfig {
             crafter_profiles: profiles,
             synced_jobs: HashSet::new(),
             manual_stats_overrides: HashMap::new(),
+            good_multiplier_overrides: HashMap::new(),
             manual_stats_override: None,
             crafter_stats: None,
             update_channel: UpdateChannel::default(),
@@ -664,23 +754,54 @@ impl AppConfig {
         self.manual_stats_overrides.get(&self.selected_job)
     }
 
-    /// Compute the effective `CrafterProfile` used by solver/UI/telemetry:
-    /// - When the current job has a manual override, uses manual level/craftsmanship/control/cp strictly;
+    pub fn good_multiplier_override(&self, job: DoHJob) -> GoodMultiplierOverride {
+        self.good_multiplier_overrides
+            .get(&job)
+            .copied()
+            .unwrap_or(GoodMultiplierOverride::Auto)
+    }
+
+    pub fn current_good_multiplier_override(&self) -> GoodMultiplierOverride {
+        self.good_multiplier_override(self.selected_job)
+    }
+
+    pub fn set_good_multiplier_override(&mut self, job: DoHJob, mode: GoodMultiplierOverride) {
+        if mode.is_manual() {
+            self.good_multiplier_overrides.insert(job, mode);
+        } else {
+            self.good_multiplier_overrides.remove(&job);
+        }
+    }
+
+    /// Compute the effective `CrafterProfile` with an already-resolved Good multiplier flag:
+    /// - When the current job has a manual stats override, uses manual level/craftsmanship/control/cp strictly;
     /// - Otherwise uses the job's auto-synced profile.
-    ///
-    /// Specialist skill permission (`专家技`) and independent `1.75x 肝武` always compose cleanly.
-    pub fn effective_profile(&self, auto_detected_splendorous: bool) -> CrafterProfile {
+    pub fn effective_profile_with_multiplier(&self, effective_175: bool) -> CrafterProfile {
         let mut p = self.crafter_profiles.get(self.selected_job).clone();
         if let Some(ov) = self.manual_stats_overrides.get(&self.selected_job) {
             p.level = ov.level.clamp(1, 100);
             p.craftsmanship = ov.craftsmanship;
             p.control = ov.control;
             p.cp = ov.cp;
-            p.splendorous_good_bonus = ov.splendorous_good_bonus;
-        } else {
-            p.splendorous_good_bonus = p.splendorous_good_bonus || auto_detected_splendorous;
         }
+        p.splendorous_good_bonus = effective_175;
         p
+    }
+
+    /// Compute the effective `CrafterProfile` used by solver/UI/telemetry when `GEARSET.DAT`
+    /// is not evaluated externally (e.g. cold startup / legacy callers).
+    pub fn effective_profile(&self, auto_detected_splendorous: bool) -> CrafterProfile {
+        let effective_175 = match self.current_good_multiplier_override() {
+            GoodMultiplierOverride::Force175 => true,
+            GoodMultiplierOverride::Force150 => false,
+            GoodMultiplierOverride::Auto => {
+                self.crafter_profiles
+                    .get(self.selected_job)
+                    .splendorous_good_bonus
+                    || auto_detected_splendorous
+            }
+        };
+        self.effective_profile_with_multiplier(effective_175)
     }
 
     pub fn speed_mode(&self) -> SpeedPreferenceMode {
@@ -797,6 +918,16 @@ impl AppConfig {
             cfg.manual_stats_overrides
                 .entry(cfg.selected_job)
                 .or_insert(legacy_ov);
+        }
+
+        // Migrate legacy `ManualStatsOverride.splendorous_good_bonus == true` into explicit `Force175`
+        // when `good_multiplier_overrides` has no entry yet for that job.
+        for (&job, ov) in &cfg.manual_stats_overrides {
+            if ov.splendorous_good_bonus {
+                cfg.good_multiplier_overrides
+                    .entry(job)
+                    .or_insert(GoodMultiplierOverride::Force175);
+            }
         }
 
         // Migrate legacy single-job `crafter_stats` into `crafter_profiles` once if present.

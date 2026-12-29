@@ -3114,7 +3114,7 @@ mod tests {
         assert!(live_texts.iter().any(|t| t.text == "最近记录"));
         assert!(live_texts.iter().any(|t| t.text == "#14"));
         assert!(live_texts.iter().any(|t| t.text == "修正"));
-        assert!(live_texts.iter().any(|t| t.text == "1.75x"));
+        assert!(live_texts.iter().any(|t| t.text == "1.75×"));
         assert!(
             live_texts
                 .iter()
@@ -3136,13 +3136,15 @@ mod tests {
             "buff row (y={buff_y}) must be strictly below durability/CP row (y={dur_y})"
         );
 
-        // Override mode renders profile editor modal with 恢复自动 / 1.75x 肝武 / 专家技 / 保存 / 取消
+        // Override mode renders profile editor modal with 恢复自动 / 高品质倍率 (自动/1.75×/1.50×) / 专家技 / 保存 / 取消
         let mut ov_s = AppState::audit_live_override_state(false);
         let (_, out_ov) = render_audit::render_state_to_image(&mut ov_s, 1180, 820);
         let ov_texts = render_audit::collect_text_shapes(&out_ov);
         assert!(ov_texts.iter().any(|t| t.text == "手动修正"));
         assert!(ov_texts.iter().any(|t| t.text == "恢复自动"));
-        assert!(ov_texts.iter().any(|t| t.text == "1.75x 肝武"));
+        assert!(ov_texts.iter().any(|t| t.text == "高品质倍率"));
+        assert!(ov_texts.iter().any(|t| t.text == "1.75×"));
+        assert!(ov_texts.iter().any(|t| t.text == "1.50×"));
         assert!(ov_texts.iter().any(|t| t.text == "专家技"));
         assert!(ov_texts.iter().all(|t| t.text != "专家证"));
 
@@ -4946,6 +4948,7 @@ mod tests {
             control_mode: ffprofile::ControlMode::KeyboardMouse,
             control0: None,
             control1: None,
+            gearset: None,
             file_timestamps: Default::default(),
             loaded_at: std::time::SystemTime::now(),
         };
@@ -5184,6 +5187,7 @@ mod tests {
                 control_mode: ffprofile::ControlMode::KeyboardMouse,
                 control0: None,
                 control1: None,
+                gearset: None,
                 file_timestamps: Default::default(),
                 loaded_at: std::time::SystemTime::now(),
             }
@@ -5824,6 +5828,7 @@ mod tests {
             control_mode: ffprofile::ControlMode::KeyboardMouse,
             control0: None,
             control1: None,
+            gearset: None,
             file_timestamps: Default::default(),
             loaded_at: std::time::SystemTime::now(),
         });
@@ -7353,6 +7358,7 @@ mod tests {
             control_mode: ffprofile::ControlMode::KeyboardMouse,
             control0: None,
             control1: None,
+            gearset: None,
             file_timestamps: Default::default(),
             loaded_at: std::time::SystemTime::now(),
         });
@@ -9745,7 +9751,7 @@ mod tests {
                 "改革 3",
                 "掌握 5",
                 "裁衣匠 Lv.100",
-                "1.75x",
+                "1.75×",
                 "专家",
                 "修正",
             ] {
@@ -9952,7 +9958,9 @@ mod tests {
             "制作力 (CP)",
             "作业精度",
             "加工精度",
-            "1.75x 肝武",
+            "高品质倍率",
+            "1.75×",
+            "1.50×",
             "专家技",
             "恢复自动",
             "取消",
@@ -13346,6 +13354,7 @@ mod tests {
                 chara_param_disp: Some(true),
                 exp_disp: Some(true),
             }),
+            gearset: None,
             file_timestamps: Default::default(),
             loaded_at: std::time::SystemTime::now(),
         };
@@ -13575,5 +13584,100 @@ mod tests {
                 .any(|t| t.text.contains("手柄十字热键栏")),
             "Settings gamepad notice must explain cross hotbar / KB+M scope"
         );
+    }
+
+    #[test]
+    fn issue1_gearset_mainhand_ui_states_zero_overlap_and_zero_layout_shift() {
+        use crate::config::GoodMultiplierOverride;
+
+        let check_no_overlap =
+            |label: &str, texts: &[render_audit::CollectedText], w: u32, h: u32| {
+                for t in texts {
+                    assert!(
+                        t.rect.max.x <= w as f32 + 2.0 && t.rect.max.y <= h as f32 + 2.0,
+                        "{label}: out-of-bounds text {:?} rect={:?} ({w}x{h})",
+                        t.text,
+                        t.rect
+                    );
+                    assert!(
+                        !t.text.contains("辉煌"),
+                        "{label}: stale CN term 辉煌 must be replaced with 卓越: {:?}",
+                        t.text
+                    );
+                }
+                for (i, a) in texts.iter().enumerate() {
+                    for b in &texts[(i + 1)..] {
+                        let ra = a.rect.shrink(1.0);
+                        let rb = b.rect.shrink(1.0);
+                        if ra.is_positive() && rb.is_positive() && ra.intersects(rb) {
+                            panic!(
+                                "{label}: text overlap between {:?} ({:?}) and {:?} ({:?})",
+                                a.text, a.rect, b.text, b.rect
+                            );
+                        }
+                    }
+                }
+            };
+
+        // Compare vertical baseline of the stats row across synced 1.75× / 1.50× / unsynced / manual / in-craft
+        // to prove strictly 0.0px vertical layout shift.
+        for (w, h) in [(1180u32, 820u32), (800u32, 640u32)] {
+            let mut baseline_stats_y: Option<f32> = None;
+            for (label, setup, expected_needles) in [
+                ("auto-175", 0u8, vec!["超空间缝针", "自动识别", "1.75×"]),
+                ("auto-150", 1u8, vec!["卓越缝针", "自动识别", "1.50×"]),
+                ("unsynced", 2u8, vec!["套装未同步", "1.50×"]),
+                (
+                    "manual-override",
+                    3u8,
+                    vec!["超空间缝针", "手动覆盖", "1.50×"],
+                ),
+                ("in-craft-fallback", 4u8, vec!["局内检测", "1.75×"]),
+            ] {
+                let mut s = AppState::audit_live_state(false, false);
+                s.auto_splendorous_jobs.clear();
+                s.config.active_profile_mut().splendorous_good_bonus = false;
+                match setup {
+                    0 => s.attach_synthetic_gearset(DoHJob::Wvr, 49_153, false, false),
+                    1 => s.attach_synthetic_gearset(DoHJob::Wvr, 38_720, false, false),
+                    2 => s.attach_synthetic_gearset(DoHJob::Wvr, 49_153, true, false),
+                    3 => {
+                        s.attach_synthetic_gearset(DoHJob::Wvr, 49_153, false, false);
+                        s.update(Message::SetGoodMultiplierOverride(
+                            GoodMultiplierOverride::Force150,
+                        ));
+                    }
+                    _ => {
+                        if let Some(ref mut snap) = s.dat_snapshot {
+                            snap.gearset = None;
+                        }
+                        s.auto_splendorous_jobs.insert(DoHJob::Wvr);
+                    }
+                }
+                let (_, out) = render_audit::render_state_to_image(&mut s, w, h);
+                let texts = render_audit::collect_text_shapes(&out);
+                check_no_overlap(&format!("{label}-{w}x{h}"), &texts, w, h);
+                for needle in expected_needles {
+                    assert!(
+                        texts.iter().any(|t| t.text == needle),
+                        "{label}-{w}x{h}: missing expected text '{needle}' in {:?}",
+                        texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+                    );
+                }
+                let stats_y = texts
+                    .iter()
+                    .find(|t| t.text.starts_with("作业 5634"))
+                    .map(|t| t.rect.min.y)
+                    .expect("stats row");
+                if let Some(prev_y) = baseline_stats_y {
+                    assert!(
+                        (stats_y - prev_y).abs() <= 0.5,
+                        "{label}-{w}x{h}: layout shift detected (stats_y={stats_y}, prev_y={prev_y})"
+                    );
+                } else {
+                    baseline_stats_y = Some(stats_y);
+                }
+            }
+        }
     }
 }

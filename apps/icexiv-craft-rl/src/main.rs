@@ -454,7 +454,7 @@ fn run_export_recipes_cmd(args: &[String]) -> Result<(), String> {
         .filter(|r| r.stellar_steady_hand_charges > 0)
         .count();
     println!(
-        "Exported {} ({written} bytes gzipped): game_version={}, recipes={}, rlvls={}, items={}, cosmic={}, cosmic_ssh={}",
+        "Exported {} ({written} bytes gzipped): game_version={}, recipes={}, rlvls={}, items={}, cosmic={}, cosmic_ssh={}, good_175_tools={}, doh_main_hand_tools={}",
         out_path.display(),
         db.game_version(),
         db.recipes().len(),
@@ -462,6 +462,8 @@ fn run_export_recipes_cmd(args: &[String]) -> Result<(), String> {
         db.items().len(),
         cosmic_count,
         ssh_count,
+        db.good_175_tool_ids().len(),
+        db.doh_main_hand_tools().len(),
     );
     Ok(())
 }

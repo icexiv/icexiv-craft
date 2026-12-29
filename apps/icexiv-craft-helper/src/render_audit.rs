@@ -700,6 +700,110 @@ pub fn run_render_audit(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let fix825_written = render_fix825_qa_suite(out_dir)?;
     written.extend(fix825_written);
 
+    let gearset_written = render_gearset_mainhand_audit_suite(out_dir)?;
+    written.extend(gearset_written);
+
+    Ok(written)
+}
+
+/// Headless QA suite for `icexiv/icexiv-craft#1` (`GEARSET.DAT` MainHand auto-detection &
+/// Good multiplier display across Light and Dark themes).
+pub fn render_gearset_mainhand_audit_suite(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let mut written = Vec::new();
+
+    for (theme_slug, dark) in [("light", false), ("dark", true)] {
+        // 1. Auto-detected 1.75× (Cosmic Stage 17 WVR `超空间缝针`, real weapon icon prefetched)
+        let mut s_175 = AppState::audit_live_state(dark, false);
+        s_175.overlay_enabled = true;
+        s_175.auto_splendorous_jobs.clear();
+        s_175.attach_synthetic_gearset(craft_sim::DoHJob::Wvr, 49_153, false, false);
+        s_175.prefetch_visible_icons_blocking(std::time::Duration::from_secs(6));
+        let (img_175, _) = render_state_to_image(&mut s_175, 1180, 820);
+        let p_175 = out_dir.join(format!("gearset-auto-175-{theme_slug}.png"));
+        img_175.save(&p_175).map_err(|e| e.to_string())?;
+        written.push(p_175);
+
+        // 2. Auto-detected 1.50× (Splendorous Stage 1 WVR `卓越缝针`, real weapon icon prefetched)
+        let mut s_150 = AppState::audit_live_state(dark, false);
+        s_150.overlay_enabled = false;
+        s_150.auto_splendorous_jobs.clear();
+        s_150.attach_synthetic_gearset(craft_sim::DoHJob::Wvr, 38_720, false, false);
+        s_150.prefetch_visible_icons_blocking(std::time::Duration::from_secs(6));
+        let (img_150, _) = render_state_to_image(&mut s_150, 1180, 820);
+        let p_150 = out_dir.join(format!("gearset-auto-150-{theme_slug}.png"));
+        img_150.save(&p_150).map_err(|e| e.to_string())?;
+        written.push(p_150);
+
+        // 3. Unsynced gearset (`has_unsaved_changes = true` -> explicit「套装未同步」)
+        let mut s_unsynced = AppState::audit_live_state(dark, false);
+        s_unsynced.overlay_enabled = false;
+        s_unsynced.auto_splendorous_jobs.clear();
+        s_unsynced
+            .config
+            .active_profile_mut()
+            .splendorous_good_bonus = false;
+        s_unsynced.attach_synthetic_gearset(craft_sim::DoHJob::Wvr, 49_153, true, false);
+        s_unsynced.prefetch_visible_icons_blocking(std::time::Duration::from_secs(6));
+        let (img_unsynced, _) = render_state_to_image(&mut s_unsynced, 1180, 820);
+        let p_unsynced = out_dir.join(format!("gearset-unsynced-{theme_slug}.png"));
+        img_unsynced.save(&p_unsynced).map_err(|e| e.to_string())?;
+        written.push(p_unsynced);
+
+        // 4. Manual override modal expanded (synced 1.75× weapon overridden to 1.50× in「修正」modal)
+        let mut s_modal = AppState::audit_live_state(dark, false);
+        s_modal.auto_splendorous_jobs.clear();
+        s_modal.attach_synthetic_gearset(craft_sim::DoHJob::Wvr, 49_153, false, false);
+        s_modal.update(crate::state::Message::EnterManualStatsOverride);
+        s_modal.update(crate::state::Message::SetGoodMultiplierOverride(
+            crate::config::GoodMultiplierOverride::Force150,
+        ));
+        s_modal.prefetch_visible_icons_blocking(std::time::Duration::from_secs(6));
+        let (img_modal, _) = render_state_to_image(&mut s_modal, 1180, 820);
+        let p_modal = out_dir.join(format!("gearset-override-modal-{theme_slug}.png"));
+        img_modal.save(&p_modal).map_err(|e| e.to_string())?;
+        written.push(p_modal);
+
+        // 5. Manual override active on main card (saved 1.50× override over synced 1.75× weapon)
+        s_modal.update(crate::state::Message::ApplyManualStatsEdit);
+        let (img_active_ov, _) = render_state_to_image(&mut s_modal, 1180, 820);
+        let p_active_ov = out_dir.join(format!("gearset-override-active-{theme_slug}.png"));
+        img_active_ov
+            .save(&p_active_ov)
+            .map_err(|e| e.to_string())?;
+        written.push(p_active_ov);
+
+        // 6. Offline / no-icon fallback (empty offline ItemIconCache -> crisp minimal placeholder)
+        let mut s_offline = AppState::audit_live_state(dark, false);
+        s_offline.auto_splendorous_jobs.clear();
+        s_offline.attach_synthetic_gearset(craft_sim::DoHJob::Wvr, 49_153, false, false);
+        let empty_cache_dir = std::env::temp_dir().join(format!(
+            "icexiv-audit-offline-icons-{}-{theme_slug}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&empty_cache_dir);
+        s_offline.icon_cache = crate::icon_cache::ItemIconCache::with_dir(empty_cache_dir, false);
+        let (img_offline, _) = render_state_to_image(&mut s_offline, 1180, 820);
+        let p_offline = out_dir.join(format!("gearset-offline-noicon-{theme_slug}.png"));
+        img_offline.save(&p_offline).map_err(|e| e.to_string())?;
+        written.push(p_offline);
+
+        // 7. Mid-craft Good-orb numerical fallback (`局内检测` + `1.75×`, no synced GEARSET.DAT)
+        let mut s_incraft = AppState::audit_live_state(dark, false);
+        s_incraft.overlay_enabled = false;
+        if let Some(ref mut snap) = s_incraft.dat_snapshot {
+            snap.gearset = None;
+        }
+        s_incraft
+            .auto_splendorous_jobs
+            .insert(craft_sim::DoHJob::Wvr);
+        s_incraft.prefetch_visible_icons_blocking(std::time::Duration::from_secs(6));
+        let (img_incraft, _) = render_state_to_image(&mut s_incraft, 1180, 820);
+        let p_incraft = out_dir.join(format!("gearset-incraft-fallback-{theme_slug}.png"));
+        img_incraft.save(&p_incraft).map_err(|e| e.to_string())?;
+        written.push(p_incraft);
+    }
+
     Ok(written)
 }
 
@@ -762,6 +866,7 @@ fn render_winfix2_debug_overlay_png(out_path: &Path) -> Result<(), String> {
         control_mode: ffprofile::ControlMode::KeyboardMouse,
         control0: None,
         control1: None,
+        gearset: None,
         file_timestamps: Default::default(),
         loaded_at: std::time::SystemTime::now(),
     };
@@ -893,6 +998,7 @@ pub fn render_winfix3_hud_wrap_png(out_path: &Path) -> Result<(), String> {
         control_mode: ffprofile::ControlMode::KeyboardMouse,
         control0: None,
         control1: None,
+        gearset: None,
         file_timestamps: Default::default(),
         loaded_at: std::time::SystemTime::now(),
     };
@@ -1013,6 +1119,7 @@ pub fn render_winfix3_fullscreen_tip_png(out_path: &Path) -> Result<(), String> 
         control_mode: ffprofile::ControlMode::KeyboardMouse,
         control0: None,
         control1: None,
+        gearset: None,
         file_timestamps: Default::default(),
         loaded_at: std::time::SystemTime::now(),
     };
@@ -1102,6 +1209,7 @@ pub fn render_refactor_duty_overlay_png(out_path: &Path) -> Result<(), String> {
         control_mode: ffprofile::ControlMode::KeyboardMouse,
         control0: None,
         control1: None,
+        gearset: None,
         file_timestamps: Default::default(),
         loaded_at: std::time::SystemTime::now(),
     };
@@ -1605,6 +1713,7 @@ pub fn build_fix821_overlay_comparison_state() -> AppState {
         control_mode: ffprofile::ControlMode::KeyboardMouse,
         control0: Some(ffprofile::ControlDat::with_hotbar_disp(0b111)),
         control1: None,
+        gearset: None,
         file_timestamps: Default::default(),
         loaded_at: std::time::SystemTime::now(),
     };

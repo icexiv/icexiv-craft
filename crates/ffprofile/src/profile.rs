@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use icexiv_data::dat::{AddonData, CommonDat, FfxivCfg, HotbarData, KeybindData};
+use icexiv_data::dat::{AddonData, CommonDat, FfxivCfg, GearsetData, HotbarData, KeybindData};
 
 use crate::control::{
     ControlDat, ControlMode, DEFAULT_CHARA_PARAM_DISP, DEFAULT_EXP_DISP, HudElement,
@@ -19,13 +19,14 @@ pub const DEFAULT_RELOAD_MAX_RETRIES: usize = 3;
 /// Default backoff between transient `.DAT` / `FFXIV.cfg` reload retries.
 pub const DEFAULT_RELOAD_RETRY_BACKOFF: Duration = Duration::from_millis(30);
 
-const FILE_BIT_FFXIV_CFG: u8 = 1 << 0;
-const FILE_BIT_COMMON_DAT: u8 = 1 << 1;
-const FILE_BIT_HOTBAR_DAT: u8 = 1 << 2;
-const FILE_BIT_KEYBIND_DAT: u8 = 1 << 3;
-const FILE_BIT_ADDON_DAT: u8 = 1 << 4;
-const FILE_BIT_CONTROL0_DAT: u8 = 1 << 5;
-const FILE_BIT_CONTROL1_DAT: u8 = 1 << 6;
+const FILE_BIT_FFXIV_CFG: u16 = 1 << 0;
+const FILE_BIT_COMMON_DAT: u16 = 1 << 1;
+const FILE_BIT_HOTBAR_DAT: u16 = 1 << 2;
+const FILE_BIT_KEYBIND_DAT: u16 = 1 << 3;
+const FILE_BIT_ADDON_DAT: u16 = 1 << 4;
+const FILE_BIT_CONTROL0_DAT: u16 = 1 << 5;
+const FILE_BIT_CONTROL1_DAT: u16 = 1 << 6;
+const FILE_BIT_GEARSET_DAT: u16 = 1 << 7;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileLoadError {
@@ -79,6 +80,8 @@ fn file_label(path: &Path) -> &'static str {
         "CONTROL0.DAT"
     } else if name.eq_ignore_ascii_case("CONTROL1.DAT") {
         "CONTROL1.DAT"
+    } else if name.eq_ignore_ascii_case("GEARSET.DAT") {
+        "GEARSET.DAT"
     } else {
         "DAT"
     }
@@ -165,7 +168,14 @@ impl DatFile for ControlDat {
     }
 }
 
-/// 7 个核心配置文件的 `(mtime, byte_len)` 变更指纹（用于检测 FF14 落盘与同秒覆写）
+impl DatFile for GearsetData {
+    fn from_file(path: &Path) -> ProfileResult<Self> {
+        let bytes = read_non_empty_file_bytes(path)?;
+        Ok(Self::parse(&bytes)?)
+    }
+}
+
+/// 8 个核心配置文件的 `(mtime, byte_len)` 变更指纹（用于检测 FF14 落盘与同秒覆写）
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileTimestamps {
     pub ffxiv_cfg: FileStamp,
@@ -175,10 +185,11 @@ pub struct FileTimestamps {
     pub addon_dat: FileStamp,
     pub control0_dat: FileStamp,
     pub control1_dat: FileStamp,
+    pub gearset_dat: FileStamp,
     /// Bitmask of files that failed with a transient load/truncation error on an earlier
     /// reload attempt and must be force-reloaded on the next check even if the rewritten
     /// file lands on the same coarse `(mtime, byte_len)` as the pre-truncation snapshot.
-    pending_reload_mask: u8,
+    pending_reload_mask: u16,
 }
 
 impl FileTimestamps {
@@ -188,19 +199,19 @@ impl FileTimestamps {
         self.pending_reload_mask != 0
     }
 
-    const fn is_pending(&self, bit: u8) -> bool {
+    const fn is_pending(&self, bit: u16) -> bool {
         (self.pending_reload_mask & bit) != 0
     }
 
-    fn mark_pending(&mut self, bit: u8) {
+    fn mark_pending(&mut self, bit: u16) {
         self.pending_reload_mask |= bit;
     }
 
-    fn clear_pending(&mut self, bit: u8) {
+    fn clear_pending(&mut self, bit: u16) {
         self.pending_reload_mask &= !bit;
     }
 
-    fn needs_reload(&self, bit: u8, current: FileStamp, recorded: FileStamp) -> bool {
+    fn needs_reload(&self, bit: u16, current: FileStamp, recorded: FileStamp) -> bool {
         self.is_pending(bit) || current != recorded
     }
 }
@@ -222,6 +233,8 @@ pub struct FfxivProfileSnapshot {
     pub control0: Option<ControlDat>,
     /// `CONTROL1.DAT`（手柄模式 HUD 显隐开关；文件缺失时为 `None`）
     pub control1: Option<ControlDat>,
+    /// `GEARSET.DAT`（角色套装与当前激活装备快照；文件缺失时为 `None`）
+    pub gearset: Option<GearsetData>,
     pub file_timestamps: FileTimestamps,
     pub loaded_at: SystemTime,
 }
@@ -308,6 +321,8 @@ impl FfxivProfileSnapshot {
             load_optional_with_mtime::<ControlDat>(&character_dir.join("CONTROL0.DAT"))?;
         let (control1, control1_dat) =
             load_optional_with_mtime::<ControlDat>(&character_dir.join("CONTROL1.DAT"))?;
+        let (gearset, gearset_dat) =
+            load_optional_with_mtime::<GearsetData>(&character_dir.join("GEARSET.DAT"))?;
 
         Ok(Self {
             config_dir: config_dir.to_path_buf(),
@@ -321,6 +336,7 @@ impl FfxivProfileSnapshot {
             control_mode,
             control0,
             control1,
+            gearset,
             file_timestamps: FileTimestamps {
                 ffxiv_cfg,
                 common_dat,
@@ -329,6 +345,7 @@ impl FfxivProfileSnapshot {
                 addon_dat,
                 control0_dat,
                 control1_dat,
+                gearset_dat,
                 pending_reload_mask: 0,
             },
             loaded_at: SystemTime::now(),
@@ -411,6 +428,8 @@ impl FfxivProfileSnapshot {
                 != self.file_timestamps.control0_dat
             || file_stamp(&self.character_dir.join("CONTROL1.DAT"))
                 != self.file_timestamps.control1_dat
+            || file_stamp(&self.character_dir.join("GEARSET.DAT"))
+                != self.file_timestamps.gearset_dat
     }
 
     /// 仅在任一底层文件 `(mtime, byte_len)` 发生变化（或前次瞬时失败待重试）时按需重载对应文件，返回是否有更新。
@@ -636,6 +655,34 @@ impl FfxivProfileSnapshot {
                 }
                 Err(err) => {
                     self.file_timestamps.mark_pending(FILE_BIT_CONTROL1_DAT);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        let gearset_path = self.character_dir.join("GEARSET.DAT");
+        if self.file_timestamps.needs_reload(
+            FILE_BIT_GEARSET_DAT,
+            file_stamp(&gearset_path),
+            self.file_timestamps.gearset_dat,
+        ) {
+            match retry_load(
+                "GEARSET.DAT",
+                max_retries,
+                backoff,
+                || load_optional_with_mtime::<GearsetData>(&gearset_path),
+                &mut on_retry,
+            ) {
+                Ok((gearset, stamp)) => {
+                    self.gearset = gearset;
+                    self.file_timestamps.gearset_dat = stamp;
+                    self.file_timestamps.clear_pending(FILE_BIT_GEARSET_DAT);
+                    changed = true;
+                }
+                Err(err) => {
+                    self.file_timestamps.mark_pending(FILE_BIT_GEARSET_DAT);
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
@@ -1026,6 +1073,95 @@ mod tests {
                 .reload_if_changed()
                 .expect("subsequent reload is no-op")
         );
+    }
+
+    #[test]
+    fn gearset_dat_loads_hot_reloads_and_preserves_state_on_zero_byte_truncation() {
+        use crate::gearset::{GEARSET_FLAG_EXISTS, GearsetData};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let char_id = "FFXIV_CHR0040000000000006";
+        let char_dir = write_base_profile(tmp.path(), char_id, "<GamePad Settings>\nPadMode\t0\n");
+
+        // Initially absent -> gearset is None
+        let mut snap = FfxivProfileSnapshot::load(tmp.path(), char_id).expect("load snapshot");
+        assert!(snap.gearset.is_none());
+        assert!(!snap.has_any_file_changed());
+
+        // Write valid synced GEARSET.DAT with WVR (cj=13) + 1.75x MainHand (49153)
+        let gearset_path = char_dir.join("GEARSET.DAT");
+        let mut gs1 = GearsetData {
+            current_gearset_index: 4,
+            has_unsaved_changes: false,
+            ..Default::default()
+        };
+        gs1.entries[4].id = 4;
+        gs1.entries[4].name = "裁衣".to_string();
+        gs1.entries[4].class_job_id = 13;
+        gs1.entries[4].flags = GEARSET_FLAG_EXISTS;
+        gs1.entries[4].items[0].item_id = 49153;
+        std::fs::write(&gearset_path, gs1.to_bytes()).expect("write gearset 1");
+
+        assert!(snap.has_any_file_changed());
+        assert!(snap.reload_if_changed().expect("reload created gearset"));
+        let active1 = snap
+            .gearset
+            .as_ref()
+            .and_then(GearsetData::synced_active_gearset)
+            .expect("synced gearset 1");
+        assert_eq!(active1.class_job_id, 13);
+        assert_eq!(active1.main_hand().base_item_id(), 49153);
+        let orig_gs_stamp = snap.file_timestamps.gearset_dat;
+
+        // Simulate 0-byte mid-write truncation -> fails without clearing valid gearset, marks pending retry
+        std::fs::write(&gearset_path, b"").expect("truncate gearset");
+        let err = snap
+            .reload_if_changed_with_retry(0, Duration::ZERO)
+            .expect_err("0-byte GEARSET.DAT must fail");
+        assert!(matches!(
+            err,
+            ProfileLoadError::InvalidFormat {
+                file: "GEARSET.DAT",
+                ..
+            }
+        ));
+        assert!(snap.file_timestamps.has_pending_retries());
+        assert_eq!(
+            snap.gearset
+                .as_ref()
+                .and_then(GearsetData::synced_active_gearset)
+                .map(|e| e.main_hand().base_item_id()),
+            Some(49153),
+            "0-byte truncation must preserve previous valid gearset"
+        );
+
+        // Rewrite GEARSET.DAT with same byte length (45,689) and same pinned mtime, now unsaved/changed weapon
+        let mut gs2 = gs1.clone();
+        gs2.entries[4].items[0].item_id = 38715; // 1.50x tool
+        gs2.has_unsaved_changes = true;
+        std::fs::write(&gearset_path, gs2.to_bytes()).expect("write gearset 2");
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&gearset_path)
+            .expect("open gearset");
+        f.set_modified(orig_gs_stamp.0.expect("orig mtime"))
+            .expect("pin original mtime");
+        drop(f);
+        assert_eq!(file_stamp(&gearset_path), orig_gs_stamp);
+
+        // pending_reload_mask guarantees reload happens despite identical (mtime, byte_len)
+        assert!(snap.has_any_file_changed());
+        assert!(snap.reload_if_changed().expect("reload pending gearset"));
+        let reloaded = snap.gearset.as_ref().expect("gearset present");
+        assert!(reloaded.has_unsaved_changes);
+        assert!(reloaded.synced_active_gearset().is_none());
+        assert_eq!(
+            reloaded
+                .active_gearset()
+                .map(|e| e.main_hand().base_item_id()),
+            Some(38715)
+        );
+        assert!(!snap.file_timestamps.has_pending_retries());
     }
 
     #[test]

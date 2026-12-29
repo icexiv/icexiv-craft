@@ -403,7 +403,7 @@ pub fn condition_label_cn(cond: CraftCondition) -> &'static str {
 pub fn condition_effect_cn(cond: CraftCondition) -> &'static str {
     match cond {
         CraftCondition::Normal => "通常状态。",
-        CraftCondition::Good => "品质上升量是通常状态的1.5倍（辉煌/宇宙主手为1.75倍）。",
+        CraftCondition::Good => "品质上升量是通常状态的1.5倍（卓越/宇宙肝武主手为1.75倍）。",
         CraftCondition::Excellent => "品质上升量是通常状态的4倍。",
         CraftCondition::Poor => "品质上升量是通常状态的一半。",
         CraftCondition::Centered => "技能成功率提高25%。",

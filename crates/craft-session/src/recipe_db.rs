@@ -35,9 +35,10 @@ pub const MATERIAL_MIRACLE_ACTION_ID: u32 = 41_269;
 const SNAPSHOT_MAGIC: &[u8; 4] = b"ICXR";
 /// Snapshot format version:
 /// - v1: base tables + recipes + items
-/// - v2: adds `ItemRecord.icon_id` (current embedded offline `recipes.icexiv.gz`)
+/// - v2: adds `ItemRecord.icon_id`
 /// - v3: adds `RecipeRecord.material_miracle_charges` extracted from `WKSMissionToDo` (action 41269)
-const SNAPSHOT_FORMAT_VERSION: u32 = 3;
+/// - v4: adds `good_175_tool_ids` (`GathererCrafterTool`) + `doh_main_hand_tools` (`Item` DoH MainHand metadata)
+const SNAPSHOT_FORMAT_VERSION: u32 = 4;
 
 const EMBEDDED_SNAPSHOT_GZ: &[u8] = include_bytes!("../data/recipes.icexiv.gz");
 
@@ -80,11 +81,22 @@ pub struct RecipeLevelRecord {
 }
 
 /// Minimal crafted-item metadata extracted from FFXIV `Item`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ItemRecord {
     pub id: u32,
     pub name: String,
     pub always_collectable: bool,
+    pub icon_id: u32,
+}
+
+/// Compact DoH MainHand tool metadata extracted from FFXIV `Item`
+/// (`EquipSlotCategory == 1` and `ItemUICategory` in `{12, 14, 16, 18, 20, 22, 24, 26}`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DohToolRecord {
+    pub item_id: u32,
+    pub name: String,
     pub icon_id: u32,
 }
 
@@ -119,6 +131,10 @@ pub struct RecipeDatabase {
     level_adjust: Vec<u16>,
     recipes: Vec<RecipeRecord>,
     items: Vec<ItemRecord>,
+    /// Sorted `Item` row IDs from `GathererCrafterTool` with `col[0] == 1 && col[1] == 25` (`1.75×` Good bonus).
+    good_175_tool_ids: Vec<u32>,
+    /// Sorted compact metadata for all DoH MainHand tools (`EquipSlotCategory == 1`, `ItemUICategory` in `{12,14,16,18,20,22,24,26}`).
+    doh_main_hand_tools: Vec<DohToolRecord>,
 }
 
 static ACTIVE_DB: OnceLock<RwLock<Arc<RecipeDatabase>>> = OnceLock::new();
@@ -360,7 +376,37 @@ impl RecipeDatabase {
         }
         recipes.sort_by_key(|r| r.id);
 
-        // 5. Item (only items referenced by valid recipes)
+        // 5. GathererCrafterTool (structured 1.75× Good-condition DoH tool IDs: col[0] == 1 && col[1] == 25)
+        let mut good_175_tool_ids: Vec<u32> = Vec::new();
+        if let Ok(gct_sheet) = pack.open_sheet("GathererCrafterTool").await {
+            expect_columns(
+                "GathererCrafterTool",
+                gct_sheet.header(),
+                &[(0, ColumnType::UInt8), (1, ColumnType::UInt8)],
+            )?;
+            let mut pages = gct_sheet
+                .pages(Language::None)
+                .map_err(|e| RecipeDbError::Excel {
+                    sheet: "GathererCrafterTool",
+                    message: e.to_string(),
+                })?;
+            while let Some(page) = pages.next().await.map_err(|e| RecipeDbError::Excel {
+                sheet: "GathererCrafterTool",
+                message: e.to_string(),
+            })? {
+                for row in page.rows() {
+                    let effect_type = field_u32(&row, 0, "GathererCrafterTool")?;
+                    let effect_param = field_u32(&row, 1, "GathererCrafterTool")?;
+                    if effect_type == 1 && effect_param == 25 {
+                        good_175_tool_ids.push(row.id());
+                    }
+                }
+            }
+            good_175_tool_ids.sort_unstable();
+            good_175_tool_ids.dedup();
+        }
+
+        // 6. Item (items referenced by valid recipes + compact DoH MainHand tool metadata)
         let item_sheet = pack
             .open_sheet("Item")
             .await
@@ -368,9 +414,18 @@ impl RecipeDatabase {
                 sheet: "Item",
                 message: e.to_string(),
             })?;
-        expect_columns("Item", item_sheet.header(), &[(10, ColumnType::UInt16)])?;
+        expect_columns(
+            "Item",
+            item_sheet.header(),
+            &[
+                (10, ColumnType::UInt16),
+                (15, ColumnType::UInt8),
+                (17, ColumnType::UInt8),
+            ],
+        )?;
         let item_lang = choose_preferred_language(item_sheet.header());
         let mut items = Vec::with_capacity(needed_items.len());
+        let mut doh_main_hand_tools: Vec<DohToolRecord> = Vec::with_capacity(1024);
         let mut pages = item_sheet
             .pages(item_lang)
             .map_err(|e| RecipeDbError::Excel {
@@ -383,7 +438,12 @@ impl RecipeDatabase {
         })? {
             for row in page.rows() {
                 let id = row.id();
-                if !needed_items.contains(&id) {
+                let is_needed_recipe_item = needed_items.contains(&id);
+                let ui_cat = field_u32(&row, 15, "Item")?;
+                let equip_slot = field_u32(&row, 17, "Item")?;
+                let is_doh_main_hand =
+                    equip_slot == 1 && matches!(ui_cat, 12 | 14 | 16 | 18 | 20 | 22 | 24 | 26);
+                if !is_needed_recipe_item && !is_doh_main_hand {
                     continue;
                 }
                 let name9 = field_string(&row, 9, "Item")?;
@@ -393,16 +453,26 @@ impl RecipeDatabase {
                     field_string(&row, 0, "Item")?
                 };
                 let icon_id = field_u32(&row, 10, "Item")?;
-                let always_collectable = field_bool(&row, 37, "Item")?;
-                items.push(ItemRecord {
-                    id,
-                    name,
-                    always_collectable,
-                    icon_id,
-                });
+                if is_needed_recipe_item {
+                    let always_collectable = field_bool(&row, 37, "Item")?;
+                    items.push(ItemRecord {
+                        id,
+                        name: name.clone(),
+                        always_collectable,
+                        icon_id,
+                    });
+                }
+                if is_doh_main_hand {
+                    doh_main_hand_tools.push(DohToolRecord {
+                        item_id: id,
+                        name,
+                        icon_id,
+                    });
+                }
             }
         }
         items.sort_by_key(|it| it.id);
+        doh_main_hand_tools.sort_by_key(|t| t.item_id);
 
         Ok(Self {
             game_version,
@@ -410,6 +480,8 @@ impl RecipeDatabase {
             level_adjust,
             recipes,
             items,
+            good_175_tool_ids,
+            doh_main_hand_tools,
         })
     }
 
@@ -451,6 +523,36 @@ impl RecipeDatabase {
 
     pub fn items(&self) -> &[ItemRecord] {
         &self.items
+    }
+
+    /// Sorted `Item` row IDs from `GathererCrafterTool` that grant the `1.75×` Good bonus.
+    pub fn good_175_tool_ids(&self) -> &[u32] {
+        &self.good_175_tool_ids
+    }
+
+    /// Returns `true` if `raw_item_id` (plain, HQ `+1_000_000`, or Collectable `+500_000`)
+    /// is listed in `GathererCrafterTool` with the `1.75×` Good quality bonus (`col[0]==1 && col[1]==25`).
+    pub fn is_good_175_tool(&self, raw_item_id: u32) -> bool {
+        let base_id = raw_item_id % 500_000;
+        base_id > 0 && self.good_175_tool_ids.binary_search(&base_id).is_ok()
+    }
+
+    /// Sorted compact DoH MainHand tool metadata (`Item` rows with `EquipSlotCategory == 1`
+    /// and `ItemUICategory` in `{12, 14, 16, 18, 20, 22, 24, 26}`).
+    pub fn doh_main_hand_tools(&self) -> &[DohToolRecord] {
+        &self.doh_main_hand_tools
+    }
+
+    /// Look up compact DoH MainHand tool metadata (`name`, `icon_id`) by raw or base `item_id`.
+    pub fn doh_main_hand_tool(&self, raw_item_id: u32) -> Option<&DohToolRecord> {
+        let base_id = raw_item_id % 500_000;
+        if base_id == 0 {
+            return None;
+        }
+        self.doh_main_hand_tools
+            .binary_search_by_key(&base_id, |t| t.item_id)
+            .ok()
+            .map(|idx| &self.doh_main_hand_tools[idx])
     }
 
     pub fn item(&self, item_id: u32) -> Option<&ItemRecord> {
@@ -550,6 +652,18 @@ impl RecipeDatabase {
             raw.push(u8::from(it.always_collectable));
             write_u32(&mut raw, it.icon_id);
             write_str(&mut raw, &it.name)?;
+        }
+
+        write_u32(&mut raw, self.good_175_tool_ids.len() as u32);
+        for &id in &self.good_175_tool_ids {
+            write_u32(&mut raw, id);
+        }
+
+        write_u32(&mut raw, self.doh_main_hand_tools.len() as u32);
+        for tool in &self.doh_main_hand_tools {
+            write_u32(&mut raw, tool.item_id);
+            write_u32(&mut raw, tool.icon_id);
+            write_str(&mut raw, &tool.name)?;
         }
 
         let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
@@ -664,6 +778,29 @@ impl RecipeDatabase {
             });
         }
 
+        let (good_175_tool_ids, doh_main_hand_tools) = if version >= 4 {
+            let gct_len = cur.read_u32()? as usize;
+            let mut gct = Vec::with_capacity(gct_len);
+            for _ in 0..gct_len {
+                gct.push(cur.read_u32()?);
+            }
+            let tool_len = cur.read_u32()? as usize;
+            let mut tools = Vec::with_capacity(tool_len);
+            for _ in 0..tool_len {
+                let item_id = cur.read_u32()?;
+                let icon_id = cur.read_u32()?;
+                let name = cur.read_str()?;
+                tools.push(DohToolRecord {
+                    item_id,
+                    name,
+                    icon_id,
+                });
+            }
+            (gct, tools)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         if cur.remaining() != 0 {
             return Err(RecipeDbError::InvalidSnapshot(format!(
                 "{} trailing bytes after snapshot payload",
@@ -677,6 +814,8 @@ impl RecipeDatabase {
             level_adjust,
             recipes,
             items,
+            good_175_tool_ids,
+            doh_main_hand_tools,
         })
     }
 

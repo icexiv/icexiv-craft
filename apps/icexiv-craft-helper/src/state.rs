@@ -12,8 +12,8 @@ use craft_rl::{
     speed_pref_to_lambda,
 };
 use craft_session::{
-    ActionConfidence as SessionActionConfidence, SessionPersistOp, SessionPhase, SessionSnapshot,
-    SessionStepRecord, SessionTerminalKind, SessionTransition,
+    ActionConfidence as SessionActionConfidence, RecipeDatabase, SessionPersistOp, SessionPhase,
+    SessionSnapshot, SessionStepRecord, SessionTerminalKind, SessionTransition,
 };
 #[cfg(test)]
 use craft_sim::infer_utility_profile;
@@ -24,8 +24,9 @@ use craft_sim::{
 };
 use eframe::egui;
 use ffprofile::{
-    CharacterDir, DutyActionLayoutMode, FfxivProfileSnapshot, LocatedPath, LocationSource,
-    PixelRect, config_dir_from_process_path, config_dirs_from_game_dir, default_data_locator,
+    CharacterDir, DutyActionLayoutMode, FfxivProfileSnapshot, GEARSET_FLAG_EXISTS,
+    GEARSET_INDEX_NONE, GearsetData, LocatedPath, LocationSource, PixelRect,
+    config_dir_from_process_path, config_dirs_from_game_dir, default_data_locator,
     discover_characters, game_dir_from_process_path, resolve_config_dir_input, sanitize_path_input,
 };
 use local_api::LocalApiServer;
@@ -63,8 +64,9 @@ use crate::app_meta::{
 };
 use crate::chart::{ChartPoint, ChartSourceMode};
 use crate::config::{
-    AppConfig, ConfigLoadWarning, HudDockSide, HudMode, ManualStatsOverride, MirrorPreference,
-    OverlayAnchor, OverlayPresetMode, ResolvedDockSide, ThemeMode, default_hud_free_anchor,
+    AppConfig, ConfigLoadWarning, GoodMultiplierOverride, HudDockSide, HudMode,
+    ManualStatsOverride, MirrorPreference, OverlayAnchor, OverlayPresetMode, ResolvedDockSide,
+    ThemeMode, default_hud_free_anchor,
 };
 use crate::icon_cache::{ItemIconCache, default_icon_cache_dir, resolve_recipe_icon_id};
 use crate::local_api_bridge;
@@ -706,6 +708,135 @@ pub enum NetEvent {
         target: FilePickTarget,
         path: Option<PathBuf>,
     },
+    SqpackActivated {
+        sqpack_dir: PathBuf,
+        result: Result<String, String>,
+    },
+}
+
+/// Source that determined the active Good-condition quality multiplier (`1.75×` or `1.50×`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoodMultiplierSource {
+    /// Manual override active (`Force175` or `Force150`) — always takes top priority.
+    ManualOverride,
+    /// Synced `GEARSET.DAT` active gearset matches the current DoH job and resolved MainHand tool.
+    GearsetAuto,
+    /// Mid-craft Good-orb numerical fallback detected `1.75×` (`actual_dq / expected_dq`).
+    InCraftDetected,
+    /// `GEARSET.DAT` is loaded but unsynced (`has_unsaved_changes`, `0xFF`, mismatch, or job mismatch);
+    /// preserves the existing multiplier without forcibly overwriting it.
+    GearsetUnsynced,
+    /// No `GEARSET.DAT` loaded, no manual override, and no mid-craft detection.
+    Default,
+}
+
+/// Reason why `GEARSET.DAT` could not be trusted for synced MainHand auto-detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GearsetUnsyncedReason {
+    /// Player manually swapped equipment without clicking "Update Gearset" (`has_unsaved_changes != 0`).
+    UnsavedChanges,
+    /// `current_gearset_index == 0xFF` or slot does not exist.
+    NoActiveGearset,
+    /// Active gearset has `HasEquipMismatch` (`flags & 0x04`) or empty MainHand.
+    EquipMismatch,
+    /// Active synced gearset belongs to another `ClassJob` (`class_job_id != selected_job`).
+    JobMismatch { gearset_class_job_id: u8 },
+}
+
+impl GearsetUnsyncedReason {
+    pub fn detail_cn(self, active_job: DoHJob) -> String {
+        match self {
+            Self::UnsavedChanges => {
+                "当前装备有未保存变更，请在游戏内点击「更新套装」以恢复自动识别".to_string()
+            }
+            Self::NoActiveGearset => {
+                "当前未选中已保存套装，请在游戏内切换或保存生产套装".to_string()
+            }
+            Self::EquipMismatch => {
+                "当前套装存在装备不完整标记，请在游戏内检查并更新套装".to_string()
+            }
+            Self::JobMismatch {
+                gearset_class_job_id,
+            } => {
+                if let Some(other) = DoHJob::from_class_job_id(gearset_class_job_id) {
+                    format!(
+                        "游戏当前激活套装为「{}」，与当前选中职业「{}」不一致",
+                        other.full_name_cn(),
+                        active_job.full_name_cn()
+                    )
+                } else {
+                    format!(
+                        "游戏当前激活套装不是「{}」，切换生产套装后自动识别主手",
+                        active_job.full_name_cn()
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Complete resolved MainHand weapon & Good multiplier state for UI, solver, and diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MainHandResolution {
+    pub effective_175: bool,
+    pub source: GoodMultiplierSource,
+    pub manual_override: GoodMultiplierOverride,
+    pub main_hand_item_id: Option<u32>,
+    pub weapon_name: Option<String>,
+    pub icon_id: Option<u32>,
+    pub gearset_name: Option<String>,
+    pub gearset_unsynced: Option<GearsetUnsyncedReason>,
+    pub gearset_detected_175: Option<bool>,
+    pub in_craft_detected_175: bool,
+}
+
+impl MainHandResolution {
+    pub const fn multiplier_label(&self) -> &'static str {
+        if self.effective_175 {
+            "1.75×"
+        } else {
+            "1.50×"
+        }
+    }
+}
+
+/// Synthetic `GEARSET.DAT` preset selectable in `--sim` sandbox mode (pure in-memory, never touches user files).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimGearsetPreset {
+    Synced175,
+    Synced150,
+    Unsynced,
+    None,
+}
+
+impl SimGearsetPreset {
+    pub const ALL: [Self; 4] = [Self::Synced175, Self::Synced150, Self::Unsynced, Self::None];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Synced175 => "套装1.75×",
+            Self::Synced150 => "套装1.50×",
+            Self::Unsynced => "未同步",
+            Self::None => "无套装",
+        }
+    }
+}
+
+/// Resolve an FFXIV `game/sqpack` directory from a game install root, `game/` dir, or `sqpack/` dir.
+pub fn resolve_sqpack_dir_from_candidate(candidate: &Path) -> Option<PathBuf> {
+    if candidate.join("sqpack").is_dir() {
+        Some(candidate.join("sqpack"))
+    } else if candidate.join("game").join("sqpack").is_dir() {
+        Some(candidate.join("game").join("sqpack"))
+    } else if candidate
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("sqpack"))
+        && candidate.is_dir()
+    {
+        Some(candidate.to_path_buf())
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -775,7 +906,9 @@ pub enum Message {
     UpdateStatMaxCp(String),
     UpdateStatLevel(String),
     ToggleSpecialist(bool),
+    #[allow(dead_code)]
     ToggleSplendorous(bool),
+    SetGoodMultiplierOverride(GoodMultiplierOverride),
     // Chart & History Replay
     #[allow(dead_code)]
     SetChartMode(ChartSourceMode),
@@ -845,6 +978,7 @@ pub enum Message {
     SimStepRecommended,
     SimNewCraft(SimRecipeKind),
     SimSetCondition(CraftCondition),
+    SimSetGearsetPreset(SimGearsetPreset),
 }
 
 pub const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
@@ -889,10 +1023,17 @@ pub struct AppState {
     pub config_dir_input: String,
     pub game_dir_input: String,
     pub running_game_process_path: Option<PathBuf>,
+    pub activated_sqpack_dir: Option<PathBuf>,
     pub scroll_to_ffxiv_paths: bool,
     // Character stats inputs & feedback
     pub stats_editing: bool,
-    stats_edit_snapshot: Option<(DoHJob, Option<ManualStatsOverride>, bool, bool)>,
+    stats_edit_snapshot: Option<(
+        DoHJob,
+        Option<ManualStatsOverride>,
+        GoodMultiplierOverride,
+        bool,
+        bool,
+    )>,
     pub stats_validation_error: Option<String>,
     pub stats_sync_flash_at: Option<(DoHJob, Instant)>,
     pub stats_level_input: String,
@@ -964,6 +1105,7 @@ pub struct AppState {
     // Pure-local interactive UI sandbox mode (`--sim` only; false/None in production)
     pub sim_mode: bool,
     pub sim_sandbox: Option<SimSandbox>,
+    pub sim_gearset_preset: SimGearsetPreset,
 }
 
 impl AppState {
@@ -1162,6 +1304,7 @@ impl AppState {
             dat_load_error: None,
             dat_diagnostics: Vec::new(),
             running_game_process_path: None,
+            activated_sqpack_dir: None,
             scroll_to_ffxiv_paths: false,
             reset_seq: 0,
             exp_debouncer: ExpJobLevelDebouncer::default(),
@@ -1228,6 +1371,7 @@ impl AppState {
             isolated_mode,
             sim_mode,
             sim_sandbox: sim_mode.then(SimSandbox::new),
+            sim_gearset_preset: SimGearsetPreset::None,
         };
 
         state.load_local_models_catalog();
@@ -1255,6 +1399,7 @@ impl AppState {
     /// telemetry network uploads, and drives the real `ExpertOnlineSolver` + `ExpertSim`.
     pub fn new_for_sim(scene: SimScene) -> Self {
         let mut state = Self::new_internal(None, true, true);
+        state.apply_sim_gearset_preset(SimGearsetPreset::Synced175);
         state.apply_sim_scene(scene);
         state
     }
@@ -1298,14 +1443,159 @@ impl AppState {
         self.config.current_manual_override().is_some()
     }
 
-    pub fn is_splendorous_auto_detected(&self) -> bool {
+    pub fn is_in_craft_splendorous_detected(&self) -> bool {
         self.auto_splendorous_jobs
             .contains(&self.config.selected_job)
     }
 
+    pub fn is_splendorous_auto_detected(&self) -> bool {
+        self.is_in_craft_splendorous_detected()
+            || self.resolve_main_hand().gearset_detected_175 == Some(true)
+    }
+
+    /// Resolve MainHand weapon metadata and effective Good multiplier (`1.75×` vs `1.50×`) for `job`.
+    ///
+    /// Resolution priority:
+    /// 1. Manual override (`Force175` / `Force150`) ALWAYS wins.
+    /// 2. Synced `GEARSET.DAT` matching `job` (`!has_unsaved_changes`, slot `0..100`, `Exists`, `!HasEquipMismatch`).
+    /// 3. Mid-craft Good-orb numerical fallback (`actual_dq / expected_dq`).
+    /// 4. Unsynced `GEARSET.DAT` preserves the job's existing multiplier without forcibly overwriting it.
+    pub fn resolve_main_hand_for_job(&self, job: DoHJob) -> MainHandResolution {
+        let manual_override = self.config.good_multiplier_override(job);
+        let in_craft_detected_175 = self.auto_splendorous_jobs.contains(&job);
+
+        let mut main_hand_item_id: Option<u32> = None;
+        let mut weapon_name: Option<String> = None;
+        let mut icon_id: Option<u32> = None;
+        let mut gearset_name: Option<String> = None;
+        let mut gearset_unsynced: Option<GearsetUnsyncedReason> = None;
+        let mut gearset_detected_175: Option<bool> = None;
+
+        if let Some(gs) = self.dat_snapshot.as_ref().and_then(|s| s.gearset.as_ref()) {
+            if gs.has_unsaved_changes {
+                gearset_unsynced = Some(GearsetUnsyncedReason::UnsavedChanges);
+            } else if gs.current_gearset_index >= 100 {
+                gearset_unsynced = Some(GearsetUnsyncedReason::NoActiveGearset);
+            } else {
+                match gs.user_slot(usize::from(gs.current_gearset_index)) {
+                    None => {
+                        gearset_unsynced = Some(GearsetUnsyncedReason::NoActiveGearset);
+                    }
+                    Some(entry) if !entry.exists() => {
+                        gearset_unsynced = Some(GearsetUnsyncedReason::NoActiveGearset);
+                    }
+                    Some(entry) if entry.has_equip_mismatch() => {
+                        gearset_unsynced = Some(GearsetUnsyncedReason::EquipMismatch);
+                    }
+                    Some(entry) if entry.class_job_id != job.class_job_id() => {
+                        gearset_unsynced = Some(GearsetUnsyncedReason::JobMismatch {
+                            gearset_class_job_id: entry.class_job_id,
+                        });
+                    }
+                    Some(entry) => {
+                        let base_id = entry.main_hand().base_item_id();
+                        if base_id == 0 {
+                            gearset_unsynced = Some(GearsetUnsyncedReason::EquipMismatch);
+                        } else {
+                            let db = RecipeDatabase::global();
+                            let is_175 = db.is_good_175_tool(base_id);
+                            let tool = db.doh_main_hand_tool(base_id);
+                            main_hand_item_id = Some(base_id);
+                            weapon_name = tool
+                                .map(|t| t.name.clone())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| db.item_name(base_id).map(str::to_string))
+                                .or_else(|| Some(format!("主手 #{base_id}")));
+                            icon_id = tool
+                                .map(|t| t.icon_id)
+                                .or_else(|| db.item_icon_id(base_id))
+                                .filter(|&id| id > 0);
+                            if !entry.name.is_empty() {
+                                gearset_name = Some(entry.name.clone());
+                            }
+                            gearset_detected_175 = Some(is_175);
+                        }
+                    }
+                }
+            }
+        }
+
+        let (effective_175, source) = match manual_override {
+            GoodMultiplierOverride::Force175 => (true, GoodMultiplierSource::ManualOverride),
+            GoodMultiplierOverride::Force150 => (false, GoodMultiplierSource::ManualOverride),
+            GoodMultiplierOverride::Auto => {
+                if let Some(gs_175) = gearset_detected_175 {
+                    if gs_175 {
+                        (true, GoodMultiplierSource::GearsetAuto)
+                    } else if in_craft_detected_175 {
+                        (true, GoodMultiplierSource::InCraftDetected)
+                    } else {
+                        (false, GoodMultiplierSource::GearsetAuto)
+                    }
+                } else if in_craft_detected_175 {
+                    (true, GoodMultiplierSource::InCraftDetected)
+                } else if gearset_unsynced.is_some() {
+                    (
+                        self.config.crafter_profiles.get(job).splendorous_good_bonus,
+                        GoodMultiplierSource::GearsetUnsynced,
+                    )
+                } else {
+                    (
+                        self.config.crafter_profiles.get(job).splendorous_good_bonus,
+                        GoodMultiplierSource::Default,
+                    )
+                }
+            }
+        };
+
+        MainHandResolution {
+            effective_175,
+            source,
+            manual_override,
+            main_hand_item_id,
+            weapon_name,
+            icon_id,
+            gearset_name,
+            gearset_unsynced,
+            gearset_detected_175,
+            in_craft_detected_175,
+        }
+    }
+
+    pub fn resolve_main_hand(&self) -> MainHandResolution {
+        self.resolve_main_hand_for_job(self.config.selected_job)
+    }
+
+    /// Synchronize the active job's baseline `splendorous_good_bonus` from synced `GEARSET.DAT`.
+    ///
+    /// - When `GEARSET.DAT` is synced and matches `selected_job`: updates the baseline flag and
+    ///   clears stale `auto_splendorous_jobs` when switching to a `1.50×` tool.
+    /// - When `GEARSET.DAT` is unsynced or absent: leaves the existing multiplier untouched.
+    ///
+    /// Returns `true` if the effective multiplier for `selected_job` changed.
+    pub fn sync_gearset_main_hand_state(&mut self) -> bool {
+        let job = self.config.selected_job;
+        let prev_effective = self.effective_profile().splendorous_good_bonus;
+        let res = self.resolve_main_hand_for_job(job);
+        if let Some(gs_175) = res.gearset_detected_175 {
+            self.config
+                .crafter_profiles
+                .get_mut(job)
+                .splendorous_good_bonus = gs_175;
+            if !gs_175 {
+                self.auto_splendorous_jobs.remove(&job);
+            }
+        }
+        let next_res = self.resolve_main_hand_for_job(job);
+        self.live.splendorous_auto_detected =
+            next_res.in_craft_detected_175 || next_res.gearset_detected_175 == Some(true);
+        next_res.effective_175 != prev_effective
+    }
+
     pub fn effective_profile(&self) -> CrafterProfile {
+        let res = self.resolve_main_hand();
         self.config
-            .effective_profile(self.is_splendorous_auto_detected())
+            .effective_profile_with_multiplier(res.effective_175)
     }
 
     /// List all locally installed ABI-compatible models for the topbar inline dropdown selector.
@@ -1639,6 +1929,9 @@ impl AppState {
             .item_icon_id
             .or_else(|| resolve_recipe_icon_id(self.live.recipe_id, &self.live.recipe_name))
         {
+            ids.push(id);
+        }
+        if let Some(id) = self.resolve_main_hand().icon_id {
             ids.push(id);
         }
         if let Some(ref rec) = self.selected_replay_record
@@ -2220,8 +2513,13 @@ impl AppState {
         }
         self.dat_snapshot = Some(snap);
         self.dat_load_error = None;
+        let multiplier_changed = self.sync_gearset_main_hand_state();
         self.rebuild_dat_diagnostics();
         self.refresh_recommendation_keybinds();
+        if multiplier_changed {
+            self.solver_rev = self.solver_rev.wrapping_add(1);
+            self.push_worker_config();
+        }
         self.sync_live_overlay_if_enabled();
         self.sync_local_api_health_and_bindings();
     }
@@ -2319,6 +2617,7 @@ impl AppState {
                 }
             }
             if changed {
+                self.sync_gearset_main_hand_state();
                 if !self.is_manual_stats_override() {
                     self.sync_stats_inputs_from_profile();
                 }
@@ -2332,7 +2631,7 @@ impl AppState {
         if payload.splendorous_good_detected {
             let newly_detected = self.auto_splendorous_jobs.insert(self.config.selected_job);
             self.live.splendorous_auto_detected = true;
-            if newly_detected && !self.is_manual_stats_override() {
+            if newly_detected && !self.config.current_good_multiplier_override().is_manual() {
                 self.push_worker_config();
             }
         } else {
@@ -2613,16 +2912,17 @@ impl AppState {
     /// `...\game\My Games\FINAL FANTASY XIV - A Realm Reborn` and hot-load automatically.
     pub fn on_running_game_process_detected(&mut self, process_path: PathBuf) {
         self.running_game_process_path = Some(process_path.clone());
-        if let Some(game_dir) = game_dir_from_process_path(&process_path)
-            && !self.detected_game_dirs.iter().any(|d| d.path == game_dir)
-        {
-            self.detected_game_dirs.insert(
-                0,
-                LocatedPath {
-                    path: game_dir,
-                    source: LocationSource::RunningProcess,
-                },
-            );
+        if let Some(game_dir) = game_dir_from_process_path(&process_path) {
+            if !self.detected_game_dirs.iter().any(|d| d.path == game_dir) {
+                self.detected_game_dirs.insert(
+                    0,
+                    LocatedPath {
+                        path: game_dir.clone(),
+                        source: LocationSource::RunningProcess,
+                    },
+                );
+            }
+            self.try_activate_sqpack_async(&game_dir);
         }
         self.try_init_native_font_bank();
 
@@ -2650,6 +2950,30 @@ impl AppState {
         {
             self.dat_load_error = None;
         }
+    }
+
+    /// Spawn a one-shot background thread to activate live `sqpack` Excel data (including
+    /// `GathererCrafterTool` and `Item` DoH tool metadata) without stalling the UI thread.
+    pub fn try_activate_sqpack_async(&mut self, candidate: &Path) {
+        if self.isolated_mode || cfg!(test) {
+            return;
+        }
+        let Some(sqpack_dir) = resolve_sqpack_dir_from_candidate(candidate) else {
+            return;
+        };
+        if self.activated_sqpack_dir.as_ref() == Some(&sqpack_dir) {
+            return;
+        }
+        self.activated_sqpack_dir = Some(sqpack_dir.clone());
+        let tx = self.net_tx.clone();
+        let _ = thread::Builder::new()
+            .name("icexiv-sqpack-loader".to_string())
+            .spawn(move || {
+                let result = RecipeDatabase::activate_sqpack_dir(&sqpack_dir)
+                    .map(|db| db.game_version().to_string())
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(NetEvent::SqpackActivated { sqpack_dir, result });
+            });
     }
 
     /// Keep `config_dir_input` / `game_dir_input` directly showing the real auto-detected
@@ -2833,26 +3157,14 @@ impl AppState {
         let explicit_game = self.config.ffxiv_game_dir_override.clone();
         self.detected_game_dirs = locator.locate_game_installs(explicit_game.as_deref());
         if !self.isolated_mode && !cfg!(test) {
-            for candidate in explicit_game
+            let candidates: Vec<PathBuf> = explicit_game
                 .iter()
-                .chain(self.detected_game_dirs.iter().map(|lp| &lp.path))
-            {
-                let sqpack = if candidate.join("sqpack").is_dir() {
-                    Some(candidate.join("sqpack"))
-                } else if candidate.join("game").join("sqpack").is_dir() {
-                    Some(candidate.join("game").join("sqpack"))
-                } else if candidate
-                    .file_name()
-                    .is_some_and(|n| n.eq_ignore_ascii_case("sqpack"))
-                    && candidate.is_dir()
-                {
-                    Some(candidate.clone())
-                } else {
-                    None
-                };
-                if let Some(sqpack_dir) = sqpack
-                    && craft_session::RecipeDatabase::activate_sqpack_dir(&sqpack_dir).is_ok()
-                {
+                .cloned()
+                .chain(self.detected_game_dirs.iter().map(|lp| lp.path.clone()))
+                .collect();
+            for candidate in candidates {
+                if resolve_sqpack_dir_from_candidate(&candidate).is_some() {
+                    self.try_activate_sqpack_async(&candidate);
                     break;
                 }
             }
@@ -2987,6 +3299,7 @@ impl AppState {
         self.dat_snapshot = Some(snap);
         self.dat_load_error = None;
         self.dat_snapshot_rev = self.dat_snapshot_rev.wrapping_add(1);
+        self.sync_gearset_main_hand_state();
         self.rebuild_dat_diagnostics();
         self.refresh_recommendation_keybinds();
         self.push_worker_config();
@@ -3970,16 +4283,22 @@ impl AppState {
                     self.stats_validation_error = None;
                     if self.stats_editing {
                         let prev_ov = self.config.manual_stats_overrides.get(&job).cloned();
+                        let prev_mult = self.config.good_multiplier_override(job);
                         let prev_prof = self.config.active_profile();
                         self.stats_edit_snapshot = Some((
                             job,
                             prev_ov,
+                            prev_mult,
                             prev_prof.splendorous_good_bonus,
                             prev_prof.is_specialist(),
                         ));
                     } else {
                         self.stats_edit_snapshot = None;
                     }
+                    if self.sim_mode && self.sim_gearset_preset != SimGearsetPreset::None {
+                        self.apply_sim_gearset_preset(self.sim_gearset_preset);
+                    }
+                    self.sync_gearset_main_hand_state();
                     self.sync_stats_inputs_from_profile();
                     let eff = self.effective_profile();
                     if !self.live.is_crafting {
@@ -4005,10 +4324,12 @@ impl AppState {
                 let job = self.config.selected_job;
                 if !self.stats_editing {
                     let prev_ov = self.config.manual_stats_overrides.get(&job).cloned();
+                    let prev_mult = self.config.good_multiplier_override(job);
                     let prev_prof = self.config.active_profile();
                     self.stats_edit_snapshot = Some((
                         job,
                         prev_ov,
+                        prev_mult,
                         prev_prof.splendorous_good_bonus,
                         prev_prof.is_specialist(),
                     ));
@@ -4062,7 +4383,7 @@ impl AppState {
             Message::CancelManualStatsEdit => {
                 self.stats_editing = false;
                 self.stats_validation_error = None;
-                if let Some((snap_job, prev_ov, prev_splend, prev_spec)) =
+                if let Some((snap_job, prev_ov, prev_mult, prev_splend, prev_spec)) =
                     self.stats_edit_snapshot.take()
                     && snap_job == self.config.selected_job
                 {
@@ -4071,6 +4392,8 @@ impl AppState {
                     } else {
                         self.config.manual_stats_overrides.remove(&snap_job);
                     }
+                    self.config
+                        .set_good_multiplier_override(snap_job, prev_mult);
                     let prof = self.config.active_profile_mut();
                     prof.splendorous_good_bonus = prev_splend;
                     prof.set_specialist(prev_spec);
@@ -4092,9 +4415,12 @@ impl AppState {
             Message::ResetManualStatsOverride => {
                 let job = self.config.selected_job;
                 self.config.manual_stats_overrides.remove(&job);
+                self.config
+                    .set_good_multiplier_override(job, GoodMultiplierOverride::Auto);
                 self.stats_editing = false;
                 self.stats_edit_snapshot = None;
                 self.stats_validation_error = None;
+                self.sync_gearset_main_hand_state();
                 self.sync_stats_inputs_from_profile();
                 let eff = self.effective_profile();
                 if !self.live.is_crafting {
@@ -4188,10 +4514,23 @@ impl AppState {
                 }
             }
             Message::ToggleSplendorous(v) => {
-                self.config.active_profile_mut().splendorous_good_bonus = v;
+                let mode = if v {
+                    GoodMultiplierOverride::Force175
+                } else {
+                    GoodMultiplierOverride::Force150
+                };
+                self.update(Message::SetGoodMultiplierOverride(mode));
+            }
+            Message::SetGoodMultiplierOverride(mode) => {
                 let job = self.config.selected_job;
+                self.config.set_good_multiplier_override(job, mode);
+                let resolved_175 = match mode {
+                    GoodMultiplierOverride::Force175 => true,
+                    GoodMultiplierOverride::Force150 => false,
+                    GoodMultiplierOverride::Auto => self.resolve_main_hand().effective_175,
+                };
                 if let Some(ov) = self.config.manual_stats_overrides.get_mut(&job) {
-                    ov.splendorous_good_bonus = v;
+                    ov.splendorous_good_bonus = resolved_175;
                 }
                 self.solver_rev = self.solver_rev.wrapping_add(1);
                 self.push_worker_config();
@@ -4665,7 +5004,94 @@ impl AppState {
                     self.sim_set_condition(cond);
                 }
             }
+            Message::SimSetGearsetPreset(preset) => {
+                if self.sim_mode {
+                    self.apply_sim_gearset_preset(preset);
+                    self.sim_sync_config_and_resolve();
+                }
+            }
         }
+    }
+
+    /// Apply a pure in-memory synthetic `GEARSET.DAT` preset for `--sim` / headless audits
+    /// without touching any real user directory.
+    pub fn apply_sim_gearset_preset(&mut self, preset: SimGearsetPreset) {
+        self.sim_gearset_preset = preset;
+        let job = self.config.selected_job;
+        let job_offset = u32::from(job.job_index());
+        match preset {
+            SimGearsetPreset::Synced175 => {
+                // Cosmic Exploration Stage 17 (`超空间*`, 49148..=49155, 1.75×)
+                self.attach_synthetic_gearset(job, 49_148 + job_offset, false, false);
+            }
+            SimGearsetPreset::Synced150 => {
+                // Splendorous Stage 1 (`卓越*`, 38715..=38722, 1.50×)
+                self.attach_synthetic_gearset(job, 38_715 + job_offset, false, false);
+            }
+            SimGearsetPreset::Unsynced => {
+                self.attach_synthetic_gearset(job, 49_148 + job_offset, true, false);
+            }
+            SimGearsetPreset::None => {
+                if let Some(ref mut snap) = self.dat_snapshot {
+                    snap.gearset = None;
+                }
+                self.auto_splendorous_jobs.remove(&job);
+                self.config.active_profile_mut().splendorous_good_bonus = false;
+                self.sync_gearset_main_hand_state();
+            }
+        }
+    }
+
+    /// Attach a synthetic in-memory `GEARSET.DAT` snapshot to `self.dat_snapshot` (creating a
+    /// minimal snapshot container if absent) for tests, `--sim`, and `--render-audit`.
+    pub fn attach_synthetic_gearset(
+        &mut self,
+        job: DoHJob,
+        main_hand_item_id: u32,
+        has_unsaved_changes: bool,
+        no_active_index: bool,
+    ) {
+        let mut gs = GearsetData {
+            current_gearset_index: if no_active_index {
+                GEARSET_INDEX_NONE
+            } else {
+                0
+            },
+            has_unsaved_changes,
+            ..Default::default()
+        };
+        gs.entries[0].id = 0;
+        gs.entries[0].name = job.full_name_cn().to_string();
+        gs.entries[0].class_job_id = job.class_job_id();
+        gs.entries[0].item_level = 765;
+        gs.entries[0].flags = GEARSET_FLAG_EXISTS;
+        gs.entries[0].items[0].item_id = main_hand_item_id;
+
+        if let Some(ref mut snap) = self.dat_snapshot {
+            snap.gearset = Some(gs);
+        } else {
+            self.dat_snapshot = Some(FfxivProfileSnapshot {
+                config_dir: PathBuf::new(),
+                character_id: "SYNTHETIC_GEARSET".to_string(),
+                character_dir: PathBuf::new(),
+                cfg: icexiv_data::dat::FfxivCfg {
+                    screen_width: 1920,
+                    screen_height: 1080,
+                    ..Default::default()
+                },
+                common: icexiv_data::dat::CommonDat::default(),
+                hotbar: icexiv_data::dat::HotbarData::default(),
+                keybind: icexiv_data::dat::KeybindData::default(),
+                addon: icexiv_data::dat::AddonData::default(),
+                control_mode: ffprofile::ControlMode::KeyboardMouse,
+                control0: None,
+                control1: None,
+                gearset: Some(gs),
+                file_timestamps: ffprofile::FileTimestamps::default(),
+                loaded_at: std::time::SystemTime::now(),
+            });
+        }
+        self.sync_gearset_main_hand_state();
     }
 
     pub fn apply_sim_scene(&mut self, scene: SimScene) {
@@ -5695,6 +6121,26 @@ impl AppState {
                         }
                     }
                 }
+                NetEvent::SqpackActivated { sqpack_dir, result } => match result {
+                    Ok(game_ver) => {
+                        tracing::info!(
+                            sqpack_dir = %sqpack_dir.display(),
+                            game_version = %game_ver,
+                            "activated live FFXIV SqPack RecipeDatabase (including GathererCrafterTool)"
+                        );
+                        if self.sync_gearset_main_hand_state() {
+                            self.solver_rev = self.solver_rev.wrapping_add(1);
+                            self.push_worker_config();
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            sqpack_dir = %sqpack_dir.display(),
+                            error = %err,
+                            "live FFXIV SqPack RecipeDatabase unavailable; continuing with embedded offline snapshot"
+                        );
+                    }
+                },
                 NetEvent::FilePicked { target, path } => {
                     let Some(picked) = path else {
                         continue;
@@ -6039,6 +6485,9 @@ impl AppState {
             p.splendorous_good_bonus = false;
         }
         s.auto_splendorous_jobs.insert(DoHJob::Wvr);
+        if let Some(ref mut snap) = s.dat_snapshot {
+            snap.gearset = None;
+        }
         s.sync_stats_inputs_from_profile();
         s.stats_sync_status =
             Some("已同步 裁衣匠 Lv.100：作业 5634 / 加工 5629 / CP 764".to_string());
@@ -6249,6 +6698,9 @@ impl AppState {
         s.config.chart_show_cp = false;
         s.active_model = audit_v1_model_info();
         s.dat_mapped_skill_count = 34;
+        if let Some(ref mut snap) = s.dat_snapshot {
+            snap.gearset = None;
+        }
         s
     }
 
@@ -7880,6 +8332,7 @@ mod dat_reload_tests {
             control_mode: ControlMode::KeyboardMouse,
             control0: Some(ControlDat::with_hotbar_disp(hotbar_disp)),
             control1: None,
+            gearset: None,
             file_timestamps: FileTimestamps::default(),
             loaded_at: std::time::SystemTime::now(),
         }
@@ -7921,5 +8374,188 @@ mod dat_reload_tests {
             "FFXIV_CHR0000000000000001"
         );
         assert_eq!(state.dat_snapshot.as_ref().unwrap().cfg.screen_width, 2560);
+    }
+
+    #[test]
+    fn gearset_main_hand_resolution_priority_unsynced_and_manual_override() {
+        let mut state = AppState::audit_live_idle_state(false);
+        state.config.selected_job = DoHJob::Wvr;
+        state.auto_splendorous_jobs.clear();
+        state.config.active_profile_mut().splendorous_good_bonus = false;
+
+        // 1. Synced GEARSET.DAT with Cosmic Stage 17 WVR tool (49153 = 超空间缝针, 1.75×)
+        state.attach_synthetic_gearset(DoHJob::Wvr, 49_153, false, false);
+        let r1 = state.resolve_main_hand();
+        assert!(r1.effective_175);
+        assert_eq!(r1.source, GoodMultiplierSource::GearsetAuto);
+        assert_eq!(r1.gearset_detected_175, Some(true));
+        assert_eq!(r1.weapon_name.as_deref(), Some("超空间缝针"));
+        assert!(r1.icon_id.is_some_and(|id| id > 0));
+        assert!(state.effective_profile().splendorous_good_bonus);
+
+        // 2. Manual override Force150 ALWAYS wins over synced 1.75× GEARSET.DAT
+        state.update(Message::SetGoodMultiplierOverride(
+            GoodMultiplierOverride::Force150,
+        ));
+        let r2 = state.resolve_main_hand();
+        assert!(!r2.effective_175);
+        assert_eq!(r2.source, GoodMultiplierSource::ManualOverride);
+        assert_eq!(r2.gearset_detected_175, Some(true));
+        assert!(!state.effective_profile().splendorous_good_bonus);
+
+        // 3. Reverting to Auto restores synced 1.75× GEARSET.DAT immediately
+        state.update(Message::SetGoodMultiplierOverride(
+            GoodMultiplierOverride::Auto,
+        ));
+        assert!(state.effective_profile().splendorous_good_bonus);
+        assert_eq!(
+            state.resolve_main_hand().source,
+            GoodMultiplierSource::GearsetAuto
+        );
+
+        // 4. Unsynced GEARSET.DAT (has_unsaved_changes=true) preserves existing multiplier (1.75×)
+        //    without forcibly overwriting and surfaces GearsetUnsynced
+        state.attach_synthetic_gearset(DoHJob::Wvr, 38_720, true, false);
+        let r4 = state.resolve_main_hand();
+        assert!(
+            r4.effective_175,
+            "unsynced gearset must NOT forcibly overwrite previously known multiplier"
+        );
+        assert_eq!(r4.source, GoodMultiplierSource::GearsetUnsynced);
+        assert_eq!(
+            r4.gearset_unsynced,
+            Some(GearsetUnsyncedReason::UnsavedChanges)
+        );
+
+        // 5. Hot-reload via apply_dat_reloaded to synced 1.50× tool (38720 = 卓越缝针) clears stale
+        //    mid-craft detection, drops multiplier to 1.50×, and bumps solver_rev!
+        state.auto_splendorous_jobs.insert(DoHJob::Wvr);
+        let mut reloaded_snap = state.dat_snapshot.clone().expect("snap");
+        let mut gs150 = GearsetData {
+            current_gearset_index: 0,
+            has_unsaved_changes: false,
+            ..Default::default()
+        };
+        gs150.entries[0].id = 0;
+        gs150.entries[0].class_job_id = DoHJob::Wvr.class_job_id();
+        gs150.entries[0].flags = GEARSET_FLAG_EXISTS;
+        gs150.entries[0].items[0].item_id = 38_720; // Splendorous Stage 1 WVR (1.50×)
+        reloaded_snap.gearset = Some(gs150);
+
+        let solver_rev_before = state.solver_rev;
+        state.apply_dat_reloaded(reloaded_snap);
+        assert_ne!(state.solver_rev, solver_rev_before);
+        let r5 = state.resolve_main_hand();
+        assert!(!r5.effective_175);
+        assert_eq!(r5.source, GoodMultiplierSource::GearsetAuto);
+        assert_eq!(r5.gearset_detected_175, Some(false));
+        assert!(r5.weapon_name.is_some());
+        assert!(!state.auto_splendorous_jobs.contains(&DoHJob::Wvr));
+
+        // 6. Active gearset belonging to a different job (CRP=8 while selected_job=WVR=13) -> JobMismatch
+        state.attach_synthetic_gearset(DoHJob::Crp, 49_148, false, false);
+        let r6 = state.resolve_main_hand();
+        assert!(!r6.effective_175);
+        assert_eq!(r6.source, GoodMultiplierSource::GearsetUnsynced);
+        assert_eq!(
+            r6.gearset_unsynced,
+            Some(GearsetUnsyncedReason::JobMismatch {
+                gearset_class_job_id: DoHJob::Crp.class_job_id()
+            })
+        );
+
+        // 7. Mid-craft Good-orb numerical fallback still self-corrects while gearset is unsynced!
+        state.auto_splendorous_jobs.insert(DoHJob::Wvr);
+        let r7 = state.resolve_main_hand();
+        assert!(r7.effective_175);
+        assert_eq!(r7.source, GoodMultiplierSource::InCraftDetected);
+        assert!(r7.gearset_unsynced.is_some());
+
+        // 8. Manual Force150 beats even mid-craft detection; Force175 beats synced 1.50×!
+        state.update(Message::SetGoodMultiplierOverride(
+            GoodMultiplierOverride::Force150,
+        ));
+        assert!(!state.resolve_main_hand().effective_175);
+        assert_eq!(
+            state.resolve_main_hand().source,
+            GoodMultiplierSource::ManualOverride
+        );
+
+        state.attach_synthetic_gearset(DoHJob::Wvr, 38_720, false, false);
+        state.update(Message::SetGoodMultiplierOverride(
+            GoodMultiplierOverride::Force175,
+        ));
+        assert!(state.resolve_main_hand().effective_175);
+        assert_eq!(
+            state.resolve_main_hand().source,
+            GoodMultiplierSource::ManualOverride
+        );
+
+        // 9. current_gearset_index == 0xFF -> NoActiveGearset
+        state.update(Message::ResetManualStatsOverride);
+        state.attach_synthetic_gearset(DoHJob::Wvr, 49_153, false, true);
+        let r9 = state.resolve_main_hand();
+        assert_eq!(r9.source, GoodMultiplierSource::GearsetUnsynced);
+        assert_eq!(
+            r9.gearset_unsynced,
+            Some(GearsetUnsyncedReason::NoActiveGearset)
+        );
+    }
+
+    #[test]
+    fn good_multiplier_override_persists_in_temp_config_and_migrates_legacy_splendorous() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "icexiv_good_mult_override_cfg_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let cfg_path = tmp_dir.join("config.json");
+
+        let mut cfg = AppConfig::default();
+        cfg.set_good_multiplier_override(DoHJob::Wvr, GoodMultiplierOverride::Force150);
+        cfg.set_good_multiplier_override(DoHJob::Crp, GoodMultiplierOverride::Force175);
+        cfg.save_to(&cfg_path).expect("save config");
+
+        let (loaded, warn) = AppConfig::load_from_with_report(&cfg_path);
+        assert!(warn.is_none());
+        assert_eq!(
+            loaded.good_multiplier_override(DoHJob::Wvr),
+            GoodMultiplierOverride::Force150
+        );
+        assert_eq!(
+            loaded.good_multiplier_override(DoHJob::Crp),
+            GoodMultiplierOverride::Force175
+        );
+        assert_eq!(
+            loaded.good_multiplier_override(DoHJob::Cul),
+            GoodMultiplierOverride::Auto
+        );
+
+        // Legacy config without `good_multiplier_overrides` migrates manual splendorous=true -> Force175
+        let legacy_path = tmp_dir.join("legacy_config.json");
+        std::fs::write(
+            &legacy_path,
+            r#"{
+                "schema_version": 1,
+                "selected_job": "Wvr",
+                "manual_stats_overrides": {
+                    "Wvr": { "level": 100, "craftsmanship": 5600, "control": 5600, "cp": 760, "splendorous_good_bonus": true },
+                    "Bsm": { "level": 100, "craftsmanship": 5600, "control": 5600, "cp": 760, "splendorous_good_bonus": false }
+                }
+            }"#,
+        )
+        .expect("write legacy");
+        let (migrated, warn2) = AppConfig::load_from_with_report(&legacy_path);
+        assert!(warn2.is_none());
+        assert_eq!(
+            migrated.good_multiplier_override(DoHJob::Wvr),
+            GoodMultiplierOverride::Force175
+        );
+        assert_eq!(
+            migrated.good_multiplier_override(DoHJob::Bsm),
+            GoodMultiplierOverride::Auto
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

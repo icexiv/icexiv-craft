@@ -14,8 +14,8 @@ pub mod session_machine;
 pub mod tracker;
 
 pub use recipe_db::{
-    ItemRecord, MATERIAL_MIRACLE_ACTION_ID, RecipeDatabase, RecipeDbError, RecipeLevelRecord,
-    RecipeRecord, SQPACK_DIR_ENV_VAR, STELLAR_STEADY_HAND_ACTION_ID,
+    DohToolRecord, ItemRecord, MATERIAL_MIRACLE_ACTION_ID, RecipeDatabase, RecipeDbError,
+    RecipeLevelRecord, RecipeRecord, SQPACK_DIR_ENV_VAR, STELLAR_STEADY_HAND_ACTION_ID,
 };
 #[cfg(feature = "vision")]
 pub use recipe_lookup::{

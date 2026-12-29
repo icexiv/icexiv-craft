@@ -694,6 +694,7 @@ fn hidden_hotbars_are_excluded_from_gcd_sampling() {
         control_mode: ControlMode::KeyboardMouse,
         control0: Some(ControlDat::with_hotbar_disp(0b01)),
         control1: None,
+        gearset: None,
         file_timestamps: FileTimestamps::default(),
         loaded_at: std::time::SystemTime::now(),
     };
@@ -817,6 +818,7 @@ fn never_switched_hud_layout_and_pad_mode_use_control_dat_as_sole_visibility_tru
         control_mode: ControlMode::KeyboardMouse,
         control0: Some(ControlDat::with_hotbar_disp(0b00_0000_0011)),
         control1: Some(ControlDat::with_hotbar_disp(0b00_0000_0100)), // bar 2 only
+        gearset: None,
         file_timestamps: FileTimestamps::default(),
         loaded_at: std::time::SystemTime::now(),
     };

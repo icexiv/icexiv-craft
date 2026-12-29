@@ -9,17 +9,18 @@ use eframe::egui;
 use telemetry::{HistoryOutcome, HistorySessionSummary};
 
 use crate::chart::ChartSourceMode;
+use crate::config::GoodMultiplierOverride;
 use crate::icon_cache::{ItemIconCache, paint_item_icon_in_rect, resolve_recipe_icon_id};
 use crate::sim_sandbox::{SIM_CONDITIONS, SimRecipeKind, SimScene, sim_condition_label_cn};
 use crate::state::{
-    AppState, ChangelogModalTab, HistoryFilter, Message, NavPage, SettingsTab,
-    format_history_timestamp,
+    AppState, ChangelogModalTab, GoodMultiplierSource, HistoryFilter, Message, NavPage,
+    SettingsTab, SimGearsetPreset, format_history_timestamp,
 };
 use crate::theme::{
     Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, SidebarIconKind, alt_frame, chip_button,
     condition_colors, condition_dot_color, condition_effect_cn, condition_label_cn, dot_badge,
-    paint_update_red_dot, pill_badge, primary_button, secondary_button, sidebar_icon_button_at,
-    toggle_switch,
+    paint_update_red_dot, pill_badge, primary_button, secondary_button, segmented_toggle_3,
+    sidebar_icon_button_at, toggle_switch,
 };
 
 /// Official IceXIV product homepage opened when clicking the top-left sidebar brand link.
@@ -602,7 +603,8 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
             state.dat_mapped_skill_count > 0,
             state.live.cosmic_steady_hand_charges > 0,
             state.live.material_miracle_charges > 0,
-            state.is_manual_stats_override(),
+            state.is_manual_stats_override()
+                || state.config.current_good_multiplier_override().is_manual(),
             state
                 .config
                 .synced_jobs
@@ -610,9 +612,9 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
         ],
     ));
     let default_zone3_h = if on_live_page {
-        if state.live.is_crafting { 176.0 } else { 96.0 }
+        if state.live.is_crafting { 196.0 } else { 116.0 }
     } else {
-        78.0
+        98.0
     };
     let est_zone3_h = ui
         .ctx()
@@ -1284,39 +1286,40 @@ fn render_sidebar_collapsed_live_pill(
 
 fn render_sidebar_profile_summary(
     ui: &mut egui::Ui,
-    state: &AppState,
+    state: &mut AppState,
     nav_w: f32,
     p: Palette,
     actions: &mut Vec<Message>,
 ) {
     let job = state.config.selected_job;
     let prof = state.effective_profile();
-    let is_override = state.is_manual_stats_override();
+    let mh = state.resolve_main_hand();
+    let is_stats_override = state.is_manual_stats_override();
+    let is_mult_override = mh.manual_override.is_manual();
+    let is_any_override = is_stats_override || is_mult_override;
     let is_synced = state.config.synced_jobs.contains(&job);
     let sync_pulse = state.stats_sync_flash_at.is_some_and(|(j, _)| j == job);
-    let auto_splend = state.is_splendorous_auto_detected();
-    let show_splend = auto_splend || prof.splendorous_good_bonus;
     let show_spec = state.active_profile().is_specialist();
 
-    // Line 1: `裁衣匠 Lv.100` + subtle micro-tags (`1.75x`, `专家` only when enabled) + crisp `修正` button
-    // Strictly allocated at exact `nav_w` so long job names (e.g. `炼金术士 Lv.100`) + tags + `修正`
+    // Line 1: `裁衣匠 Lv.100` + optional `[专家]` micro-tag + crisp `[修正]` button
+    // Strictly allocated at exact `nav_w` so long job names (e.g. `炼金术士 Lv.100`) + tag + `修正`
     // can never push SidePanel wider than `SIDEBAR_MIN_WIDTH` or overlap each other.
     let (row_rect, _) = ui.allocate_exact_size(egui::vec2(nav_w, 20.0), egui::Sense::hover());
     let cy = row_rect.center().y;
 
-    let (btn_bg, btn_border, btn_fg, btn_tip) = if is_override {
+    let (btn_bg, btn_border, btn_fg, btn_tip) = if is_any_override {
         (
             p.winrate_soft,
             p.winrate.gamma_multiply(0.65),
             p.winrate,
-            "当前职业手动修正生效中，点击编辑职业、三围、1.75x 肝武与专家技",
+            "当前职业手动修正/覆盖生效中，点击编辑职业、三围、高品质倍率与专家技",
         )
     } else {
         (
             p.surface,
             p.border,
             p.text_secondary,
-            "点击修改生产职业、三围、1.75x 肝武与专家技设置",
+            "点击修改生产职业、三围、高品质倍率与专家技设置",
         )
     };
     let btn_galley = ui.fonts_mut(|f| {
@@ -1367,30 +1370,9 @@ fn render_sidebar_profile_summary(
         actions.push(Message::EnterManualStatsOverride);
     }
 
-    // Pre-measure optional micro-tags so we reserve exact room before the `修正` button.
     let gap = 3.5_f32;
     let tag_pad_x = 3.5_f32;
     let tag_h = 15.0_f32;
-    let splend_tag = show_splend.then(|| {
-        let (fg, bg, tip) = if auto_splend && !is_override {
-            (
-                p.progress,
-                p.progress_soft,
-                "已自动检出辉煌/宇宙肝武主手 1.75 倍高品质加成",
-            )
-        } else {
-            (
-                p.accent_text,
-                p.accent_soft,
-                "已启用辉煌/宇宙肝武主手 1.75 倍高品质加成",
-            )
-        };
-        let galley = ui.fonts_mut(|f| {
-            f.layout_no_wrap("1.75x".to_string(), egui::FontId::proportional(9.4), fg)
-        });
-        let w = (galley.size().x + tag_pad_x * 2.0).ceil();
-        (galley, w, fg, bg, tip)
-    });
     let spec_tag = show_spec.then(|| {
         let fg = p.quality;
         let bg = p.quality_soft;
@@ -1407,14 +1389,7 @@ fn render_sidebar_profile_summary(
         )
     });
 
-    let mut reserved_tags_w = 0.0_f32;
-    if let Some((_, w, ..)) = &splend_tag {
-        reserved_tags_w += gap + *w;
-    }
-    if let Some((_, w, ..)) = &spec_tag {
-        reserved_tags_w += gap + *w;
-    }
-
+    let reserved_tags_w = spec_tag.as_ref().map_or(0.0, |(_, w, ..)| gap + *w);
     let job_text = format!("{} Lv.{}", job.full_name_cn(), prof.level);
     let max_job_w = (btn_rect.min.x - row_rect.min.x - reserved_tags_w - 4.0).max(24.0);
     let job_galley = layout_truncated_single_line(
@@ -1433,35 +1408,8 @@ fn render_sidebar_profile_summary(
         );
     }
 
-    let mut cursor_x = row_rect.min.x + job_w + gap;
+    let cursor_x = row_rect.min.x + job_w + gap;
     let right_limit = btn_rect.min.x - 3.0;
-    if let Some((galley, w, fg, bg, tip)) = splend_tag
-        && cursor_x + w <= right_limit + 0.5
-    {
-        let rect = egui::Rect::from_min_size(
-            egui::pos2(cursor_x, (cy - tag_h * 0.5).round()),
-            egui::vec2(w, tag_h),
-        );
-        if ui.is_rect_visible(rect) {
-            ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(4), bg);
-            ui.painter().galley(
-                egui::pos2(
-                    rect.min.x + tag_pad_x,
-                    rect.center().y - galley.size().y * 0.5,
-                ),
-                galley,
-                fg,
-            );
-        }
-        ui.interact(
-            rect,
-            ui.make_persistent_id("sidebar_profile_splend_tag"),
-            egui::Sense::hover(),
-        )
-        .on_hover_text(tip);
-        cursor_x = rect.max.x + gap;
-    }
     if let Some((galley, w, fg, bg, tip)) = spec_tag
         && cursor_x + w <= right_limit + 0.5
     {
@@ -1521,14 +1469,174 @@ fn render_sidebar_profile_summary(
     }
     stats_resp.on_hover_text(stats_tip);
 
-    // Optional quiet 3rd line only for transient sync pulse, active manual override, or unsynced hint
+    ui.add_space(2.0);
+
+    // Line 3 (Fixed 18px height -> strictly 0px layout shift across all states):
+    // MainHand weapon icon + elided weapon/status name | source badge + active Good multiplier (1.75× / 1.50×)
+    let (mh_rect, mh_resp) = ui.allocate_exact_size(egui::vec2(nav_w, 18.0), egui::Sense::hover());
+    let mh_cy = mh_rect.center().y;
+    let badge_h = 15.0_f32;
+    let badge_pad_x = 4.0_f32;
+
+    let mult_text = mh.multiplier_label();
+    let (mult_fg, mult_bg, mult_stroke) = match (mh.effective_175, mh.source) {
+        (true, GoodMultiplierSource::ManualOverride) => (
+            p.accent_text,
+            p.accent_soft,
+            egui::Stroke::new(1.0_f32, p.accent.gamma_multiply(0.35)),
+        ),
+        (true, _) => (p.progress, p.progress_soft, egui::Stroke::NONE),
+        (false, GoodMultiplierSource::ManualOverride) => (
+            p.winrate,
+            p.winrate_soft,
+            egui::Stroke::new(1.0_f32, p.winrate.gamma_multiply(0.35)),
+        ),
+        (false, _) => (
+            p.text_secondary,
+            p.surface_alt,
+            egui::Stroke::new(1.0_f32, p.border),
+        ),
+    };
+    let mult_galley = ui.fonts_mut(|f| {
+        f.layout_no_wrap(mult_text.to_string(), egui::FontId::monospace(9.5), mult_fg)
+    });
+    let mult_w = (mult_galley.size().x + badge_pad_x * 2.0).ceil();
+    let mult_rect = egui::Rect::from_min_size(
+        egui::pos2(mh_rect.max.x - mult_w, (mh_cy - badge_h * 0.5).round()),
+        egui::vec2(mult_w, badge_h),
+    );
+
+    let source_pill: Option<(&'static str, egui::Color32, egui::Color32)> = match mh.source {
+        GoodMultiplierSource::ManualOverride => Some(("手动覆盖", p.winrate, p.winrate_soft)),
+        GoodMultiplierSource::GearsetAuto => {
+            if mh.effective_175 {
+                Some(("自动识别", p.progress, p.progress_soft))
+            } else {
+                Some(("自动识别", p.text_secondary, p.surface_alt))
+            }
+        }
+        GoodMultiplierSource::InCraftDetected => Some(("局内检测", p.progress, p.progress_soft)),
+        GoodMultiplierSource::GearsetUnsynced | GoodMultiplierSource::Default => None,
+    };
+
+    let mut right_edge = mult_rect.min.x;
+    let source_layout = source_pill.map(|(lbl, fg, bg)| {
+        let galley = ui
+            .fonts_mut(|f| f.layout_no_wrap(lbl.to_string(), egui::FontId::proportional(9.2), fg));
+        let pad = 3.5_f32;
+        let w = (galley.size().x + pad * 2.0).ceil();
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(right_edge - 3.0 - w, (mh_cy - badge_h * 0.5).round()),
+            egui::vec2(w, badge_h),
+        );
+        right_edge = rect.min.x;
+        (galley, rect, pad, fg, bg)
+    });
+
+    if ui.is_rect_visible(mh_rect) {
+        // Right-aligned multiplier pill
+        ui.painter().rect(
+            mult_rect,
+            egui::CornerRadius::same(4),
+            mult_bg,
+            mult_stroke,
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            egui::pos2(
+                mult_rect.center().x - mult_galley.size().x * 0.5,
+                mult_rect.center().y - mult_galley.size().y * 0.5,
+            ),
+            mult_galley,
+            mult_fg,
+        );
+
+        // Source micro-tag (when applicable)
+        if let Some((galley, rect, pad, fg, bg)) = source_layout {
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(4), bg);
+            ui.painter().galley(
+                egui::pos2(rect.min.x + pad, rect.center().y - galley.size().y * 0.5),
+                galley,
+                fg,
+            );
+        }
+
+        // Left side: synced weapon icon + elided name, OR unsynced warning, OR clean text fallback
+        let left_limit = (right_edge - 4.0).max(mh_rect.min.x + 16.0);
+        if let Some(ref weapon_name) = mh.weapon_name {
+            let icon_sz = 16.0_f32;
+            let icon_rect = egui::Rect::from_min_size(
+                egui::pos2(mh_rect.min.x, (mh_cy - icon_sz * 0.5).round()),
+                egui::vec2(icon_sz, icon_sz),
+            );
+            paint_item_icon_in_rect(ui, &mut state.icon_cache, mh.icon_id, icon_rect, p);
+
+            let text_left = icon_rect.max.x + 4.5;
+            let max_text_w = (left_limit - text_left).max(16.0);
+            let name_galley = layout_truncated_single_line(
+                ui,
+                weapon_name,
+                egui::FontId::proportional(10.5),
+                p.text,
+                max_text_w,
+            );
+            ui.painter().galley(
+                egui::pos2(text_left, (mh_cy - name_galley.size().y * 0.5).round()),
+                name_galley,
+                p.text,
+            );
+        } else if mh.gearset_unsynced.is_some() {
+            let dot_c = egui::pos2(mh_rect.min.x + 3.5, mh_cy);
+            ui.painter().circle_filled(dot_c, 3.0, p.winrate);
+            let text_left = dot_c.x + 6.5;
+            let max_text_w = (left_limit - text_left).max(16.0);
+            let unsync_galley = layout_truncated_single_line(
+                ui,
+                "套装未同步",
+                egui::FontId::proportional(10.4),
+                p.winrate,
+                max_text_w,
+            );
+            ui.painter().galley(
+                egui::pos2(text_left, (mh_cy - unsync_galley.size().y * 0.5).round()),
+                unsync_galley,
+                p.winrate,
+            );
+        } else {
+            let (lbl, col) = match mh.source {
+                GoodMultiplierSource::ManualOverride | GoodMultiplierSource::InCraftDetected => {
+                    ("主手倍率", p.text_secondary)
+                }
+                _ => ("主手倍率", p.text_muted),
+            };
+            let max_text_w = (left_limit - mh_rect.min.x).max(16.0);
+            let lbl_galley = layout_truncated_single_line(
+                ui,
+                lbl,
+                egui::FontId::proportional(10.4),
+                col,
+                max_text_w,
+            );
+            ui.painter().galley(
+                egui::pos2(mh_rect.min.x, (mh_cy - lbl_galley.size().y * 0.5).round()),
+                lbl_galley,
+                col,
+            );
+        }
+    }
+
+    let mh_tooltip = build_main_hand_tooltip(&mh, job);
+    mh_resp.on_hover_text(mh_tooltip);
+
+    // Optional quiet 4th line only for transient sync pulse, active manual override, or unsynced stats hint
     if sync_pulse {
         ui.add_space(1.5);
         ui.add(
             egui::Label::new(egui::RichText::new("✓ 已同步").size(9.8).color(p.progress))
                 .truncate(),
         );
-    } else if is_override {
+    } else if is_stats_override {
         ui.add_space(1.5);
         ui.add(
             egui::Label::new(
@@ -1550,6 +1658,60 @@ fn render_sidebar_profile_summary(
         )
         .on_hover_text(stats_tip);
     }
+}
+
+fn build_main_hand_tooltip(mh: &crate::state::MainHandResolution, job: DoHJob) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("高品质品质倍率：{}", mh.multiplier_label()));
+    if let Some(ref weapon) = mh.weapon_name {
+        if let Some(ref gs_name) = mh.gearset_name {
+            lines.push(format!("当前主手：{weapon}（套装：{gs_name}）"));
+        } else {
+            lines.push(format!("当前主手：{weapon}"));
+        }
+    }
+    match mh.source {
+        GoodMultiplierSource::ManualOverride => {
+            lines.push("来源：手动覆盖（优先于套装自动识别与局内检测）".to_string());
+            if let Some(gs_175) = mh.gearset_detected_175 {
+                let gs_lbl = if gs_175 { "1.75×" } else { "1.50×" };
+                lines.push(format!("套装自动识别值：{gs_lbl}"));
+            } else if let Some(reason) = mh.gearset_unsynced {
+                lines.push(format!("套装状态：{}", reason.detail_cn(job)));
+            }
+        }
+        GoodMultiplierSource::GearsetAuto => {
+            if mh.effective_175 {
+                lines.push(
+                    "来源：GEARSET.DAT 套装自动识别（卓越/宇宙肝武主手 1.75× 加成）".to_string(),
+                );
+            } else {
+                lines.push("来源：GEARSET.DAT 套装自动识别（常规主手 1.50×）".to_string());
+            }
+        }
+        GoodMultiplierSource::InCraftDetected => {
+            lines.push("来源：局内高品质工次数值反推检出 1.75× 加成".to_string());
+            if let Some(reason) = mh.gearset_unsynced {
+                lines.push(format!("套装状态：{}", reason.detail_cn(job)));
+            }
+        }
+        GoodMultiplierSource::GearsetUnsynced => {
+            if let Some(reason) = mh.gearset_unsynced {
+                lines.push(format!("套装未同步：{}", reason.detail_cn(job)));
+            }
+            lines.push(
+                "暂保留当前倍率不强制覆写；制作中遇到高品质球将自动校核，也可点「修正」手动覆盖"
+                    .to_string(),
+            );
+        }
+        GoodMultiplierSource::Default => {
+            lines.push(
+                "未读取到 GEARSET.DAT，默认按 1.50×（局内遇高品质自动校核，或点「修正」手动覆盖）"
+                    .to_string(),
+            );
+        }
+    }
+    lines.join("\n")
 }
 
 fn sidebar_compact_badge(
@@ -1703,10 +1865,10 @@ fn sidebar_slim_progress_bar(
 }
 
 /// Modal dialog opened by clicking the sidebar「修正」button, consolidating ALL character profile
-/// controls (job selector, level, craftsmanship, control, CP, 1.75x relic toggle, specialist toggle).
+/// controls (job selector, level, craftsmanship, control, CP, Good multiplier override, specialist toggle).
 fn render_profile_editor_modal(
     ctx: &egui::Context,
-    state: &AppState,
+    state: &mut AppState,
     p: Palette,
     actions: &mut Vec<Message>,
 ) {
@@ -1728,7 +1890,7 @@ fn render_profile_editor_modal(
         });
 
     let job = state.config.selected_job;
-    let prof = state.effective_profile();
+    let mh = state.resolve_main_hand();
     let is_override = state.is_manual_stats_override();
     let modal_w = (screen.width() - 40.0).clamp(320.0, 384.0);
 
@@ -1964,53 +2126,167 @@ fn render_profile_editor_modal(
 
                     ui.add_space(12.0);
 
-                    // Toggles block: 1.75x 肝武 & 专家技
+                    // Multiplier override & Specialist block
                     alt_frame(p)
                         .inner_margin(egui::Margin::symmetric(12, 10))
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let splendorous = prof.splendorous_good_bonus;
+                            let block_w = ui.available_width();
+                            ui.set_width(block_w);
+
+                            // Good multiplier override: Auto / 1.75× / 1.50×
                             ui.horizontal(|ui| {
-                                if toggle_switch(
-                                    ui,
-                                    "live_splendorous_toggle",
-                                    splendorous,
-                                    "1.75x 肝武",
-                                    p,
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new("高品质倍率")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(p.text),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
                                 )
                                 .on_hover_text(
-                                    "装备辉煌/宇宙肝武主手时开启（高品质球品质提升 1.75 倍）",
-                                )
-                                .clicked()
-                                {
-                                    actions.push(Message::ToggleSplendorous(!splendorous));
-                                }
+                                    "选择高品质球品质倍率：自动模式读取 GEARSET.DAT 同步主手（卓越/宇宙肝武为 1.75×，常规工具为 1.50×），手动覆盖始终优先",
+                                );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if state.is_splendorous_auto_detected() {
-                                            sidebar_compact_badge(
-                                                ui,
-                                                "自动检出",
-                                                p.progress,
-                                                p.progress_soft,
-                                                false,
-                                            );
-                                        } else {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new("高品质 1.75 倍")
-                                                        .size(11.0)
-                                                        .color(p.text_muted),
-                                                )
-                                                .wrap_mode(egui::TextWrapMode::Extend),
-                                            );
+                                        if let Some(idx) = segmented_toggle_3(
+                                            ui,
+                                            "profile_good_multiplier_override",
+                                            ["自动", "1.75×", "1.50×"],
+                                            mh.manual_override.index(),
+                                            24.0,
+                                            p,
+                                        ) {
+                                            actions.push(Message::SetGoodMultiplierOverride(
+                                                GoodMultiplierOverride::from_index(idx),
+                                            ));
                                         }
                                     },
                                 );
                             });
 
-                            ui.add_space(6.0);
+                            ui.add_space(5.0);
+
+                            // Quiet fixed-height live MainHand detection readout
+                            let (det_rect, det_resp) = ui.allocate_exact_size(
+                                egui::vec2(block_w, 18.0),
+                                egui::Sense::hover(),
+                            );
+                            if ui.is_rect_visible(det_rect) {
+                                let dcy = det_rect.center().y;
+                                let mut text_x = det_rect.min.x;
+                                if mh.weapon_name.is_some() {
+                                    let icon_sz = 16.0_f32;
+                                    let icon_rect = egui::Rect::from_min_size(
+                                        egui::pos2(det_rect.min.x, (dcy - icon_sz * 0.5).round()),
+                                        egui::vec2(icon_sz, icon_sz),
+                                    );
+                                    paint_item_icon_in_rect(
+                                        ui,
+                                        &mut state.icon_cache,
+                                        mh.icon_id,
+                                        icon_rect,
+                                        p,
+                                    );
+                                    text_x = icon_rect.max.x + 5.0;
+                                } else if mh.gearset_unsynced.is_some() {
+                                    let dot_c = egui::pos2(det_rect.min.x + 4.0, dcy);
+                                    ui.painter().circle_filled(dot_c, 3.0, p.winrate);
+                                    text_x = dot_c.x + 7.0;
+                                }
+
+                                let (summary_txt, summary_col) =
+                                    if let Some(ref weapon) = mh.weapon_name {
+                                        let gs_mult = if mh.gearset_detected_175 == Some(true) {
+                                            "1.75×"
+                                        } else {
+                                            "1.50×"
+                                        };
+                                        if mh.manual_override.is_manual() {
+                                            (
+                                                format!(
+                                                    "{weapon}（套装 {gs_mult} · 已手动覆盖为 {}）",
+                                                    mh.multiplier_label()
+                                                ),
+                                                p.winrate,
+                                            )
+                                        } else {
+                                            (
+                                                format!("{weapon} · 套装自动识别 {gs_mult}"),
+                                                if mh.effective_175 {
+                                                    p.progress
+                                                } else {
+                                                    p.text_secondary
+                                                },
+                                            )
+                                        }
+                                    } else if mh.gearset_unsynced.is_some() {
+                                        if mh.manual_override.is_manual() {
+                                            (
+                                                format!(
+                                                    "套装未同步 · 已手动覆盖为 {}",
+                                                    mh.multiplier_label()
+                                                ),
+                                                p.winrate,
+                                            )
+                                        } else if mh.in_craft_detected_175 {
+                                            (
+                                                "套装未同步 · 局内检测 1.75×（卓越/宇宙肝武）"
+                                                    .to_string(),
+                                                p.progress,
+                                            )
+                                        } else {
+                                            (
+                                                "套装未同步（更新游戏套装后自动识别，或在此手动覆盖）"
+                                                    .to_string(),
+                                                p.winrate,
+                                            )
+                                        }
+                                    } else if mh.manual_override.is_manual() {
+                                        (
+                                            format!(
+                                                "已手动覆盖为 {}（优先于自动识别）",
+                                                mh.multiplier_label()
+                                            ),
+                                            p.winrate,
+                                        )
+                                    } else if mh.in_craft_detected_175 {
+                                        (
+                                            "局内检测：已检出 1.75× 高品质加成（卓越/宇宙肝武）"
+                                                .to_string(),
+                                            p.progress,
+                                        )
+                                    } else {
+                                        (
+                                            "未读取到 GEARSET.DAT（默认 1.50×，局内遇高品质自动校核）"
+                                                .to_string(),
+                                            p.text_muted,
+                                        )
+                                    };
+                                let max_w = (det_rect.max.x - text_x).max(24.0);
+                                let galley = layout_truncated_single_line(
+                                    ui,
+                                    &summary_txt,
+                                    egui::FontId::proportional(10.8),
+                                    summary_col,
+                                    max_w,
+                                );
+                                ui.painter().galley(
+                                    egui::pos2(text_x, (dcy - galley.size().y * 0.5).round()),
+                                    galley,
+                                    summary_col,
+                                );
+                            }
+                            det_resp.on_hover_text(build_main_hand_tooltip(&mh, job));
+
+                            ui.add_space(7.0);
+                            let (inner_sep, _) = ui.allocate_exact_size(
+                                egui::vec2(block_w, 1.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(inner_sep, 0, p.border);
+                            ui.add_space(7.0);
 
                             let specialist = state.active_profile().is_specialist();
                             ui.horizontal(|ui| {
@@ -2053,7 +2329,7 @@ fn render_profile_editor_modal(
                     // Footer actions: 恢复自动 (left) | 取消 / 保存 (right)
                     ui.horizontal(|ui| {
                         if secondary_button(ui, "恢复自动", p)
-                            .on_hover_text("清空当前职业手动修正，立即恢复后台自动同步三围")
+                            .on_hover_text("清空当前职业手动修正与倍率覆盖，恢复自动同步")
                             .clicked()
                         {
                             actions.push(Message::ResetManualStatsOverride);
@@ -2375,5 +2651,25 @@ fn render_sim_sandbox_bar(
                 actions.push(Message::SimSetCondition(selected));
             }
         });
+
+        v_sep(ui);
+
+        // Synthetic GEARSET.DAT preset selector (exercise synced 1.75× / 1.50× / unsynced / none)
+        let mut gs_preset = state.sim_gearset_preset;
+        egui::ComboBox::from_id_salt("sim_gearset_combo")
+            .width(82.0)
+            .selected_text(
+                egui::RichText::new(gs_preset.label())
+                    .size(11.5)
+                    .color(p.text),
+            )
+            .show_ui(ui, |ui| {
+                for preset in SimGearsetPreset::ALL {
+                    ui.selectable_value(&mut gs_preset, preset, preset.label());
+                }
+            });
+        if gs_preset != state.sim_gearset_preset {
+            actions.push(Message::SimSetGearsetPreset(gs_preset));
+        }
     });
 }

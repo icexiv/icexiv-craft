@@ -6,6 +6,7 @@
 //! - `ADDON.DAT` + `FFXIV.cfg` UI geometry projector ([`AddonGeometryProjector`])
 
 pub mod control;
+pub mod gearset;
 pub mod geometry;
 pub mod locator;
 pub mod profile;
@@ -15,6 +16,14 @@ pub use control::{
     ControlDat, ControlMode, DEFAULT_CHARA_PARAM_DISP, DEFAULT_EXP_DISP,
     DEFAULT_HOTBAR_DISP_GAMEPAD, DEFAULT_HOTBAR_DISP_KEYBOARD, HOTBAR_DISP_MASK, HudElement,
     parse_pad_mode_from_common_bytes, parse_pad_mode_from_common_str,
+};
+pub use gearset::{
+    GEARSET_CURRENT_VERSION, GEARSET_ENTRY_SIZE_LEGACY, GEARSET_ENTRY_SIZE_V6D, GEARSET_FILE_ID,
+    GEARSET_FLAG_DISPLAY_FACEWEAR, GEARSET_FLAG_DISPLAY_HEADGEAR, GEARSET_FLAG_DISPLAY_WEAPON,
+    GEARSET_FLAG_EXISTS, GEARSET_FLAG_HAS_EQUIP_MISMATCH, GEARSET_FLAG_VISOR_TOGGLED,
+    GEARSET_INDEX_NONE, GEARSET_ITEM_COUNT, GEARSET_ITEM_SIZE, GEARSET_SLOT_COUNT,
+    GEARSET_USER_SLOT_LIMIT, GEARSET_VERSION_GLAMOUR_PLATE, GEARSET_VERSION_GLASSES,
+    GEARSET_XOR_KEY, GEARSET_XOR_MARKER, GearsetData, GearsetEntry, GearsetEquipSlot, GearsetItem,
 };
 pub use geometry::{AddonGeometryProjector, DutyActionLayoutMode, GeometryCalibration, PixelRect};
 pub use icexiv_data::dat::{HotbarCommandType, Shortcut};

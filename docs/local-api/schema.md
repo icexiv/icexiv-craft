@@ -75,7 +75,7 @@
 | `max_cp` | `u16` | 最大制作力（CP） |
 | `specialist` | `bool` | 是否允许推荐专家技能（`heart_and_soul \|\| quick_innovation`） |
 | `manipulation` | `bool` | 是否已解锁掌握（Manipulation） |
-| `splendorous_good_bonus` | `bool` | 是否启用辉煌/宇宙肝武主手高品质 `1.75×` 加成 |
+| `splendorous_good_bonus` | `bool` | 是否启用卓越/宇宙肝武主手高品质 `1.75×` 加成 |
 
 ### `RecipeSummaryDto`
 

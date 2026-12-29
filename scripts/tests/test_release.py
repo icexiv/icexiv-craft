@@ -557,6 +557,171 @@ class ReleaseScriptTests(unittest.TestCase):
         promote_section = release_wf[release_wf.index("  promote:") : release_wf.index("  mirror:")]
         self.assertIn("runs-on: ubuntu-latest", promote_section)
 
+    def _extract_build_client_plan_script(self) -> str:
+        build_wf = (REPO_ROOT / ".github" / "workflows" / "build-client.yml").read_text(
+            encoding="utf-8"
+        )
+        match = re.search(
+            r"(?ms)^      - id: plan\n.*?^        run: \|\n(.*?)^  build:\n",
+            build_wf,
+        )
+        self.assertIsNotNone(match, "failed to locate plan step run block in build-client.yml")
+        assert match is not None
+        lines = match.group(1).splitlines()
+        dedented = [line[10:] if line.startswith(" " * 10) else line for line in lines]
+        return "\n".join(dedented) + "\n"
+
+    def _run_build_client_plan(self, extra_env: dict[str, str]) -> dict[str, str]:
+        script = self._extract_build_client_plan_script()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            out_file = Path(tmp_str) / "github_output.txt"
+            out_file.touch()
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "GITHUB_OUTPUT": str(out_file),
+                "GITHUB_RUN_NUMBER": "35",
+                "GITHUB_SHA": "1bfc527000000000000000000000000000000000",
+                "GITHUB_EVENT_NAME": "",
+                "GITHUB_REF": "",
+                "INPUT_PUBLISH_DEV": "",
+                "INPUT_CHANNEL": "",
+                "INPUT_VERSION": "",
+                "INPUT_TAG": "",
+                "INPUT_RELEASE_NAME": "",
+                "INPUT_BUILD_NUMBER": "",
+                "INPUT_PUBLISHED_AT": "2026-12-29T12:00:00Z",
+                "INPUT_COMMIT": "",
+                "INPUT_PUBLISH": "",
+                "INPUT_MACOS_RUNNER": "",
+                "VAR_MACOS_RELEASE_RUNNER": "",
+            }
+            env.update(extra_env)
+            proc = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", script],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"build-client.yml plan script failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+            )
+            outputs: dict[str, str] = {}
+            for line in out_file.read_text(encoding="utf-8").splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    outputs[k] = v
+            return outputs
+
+    def test_build_client_plan_handles_workflow_call_from_tag_push_and_dispatch(self) -> None:
+        build_wf = (REPO_ROOT / ".github" / "workflows" / "build-client.yml").read_text(
+            encoding="utf-8"
+        )
+        # Never rely on GITHUB_EVENT_NAME / github.event_name == workflow_call: GitHub Actions
+        # preserves the caller's trigger event name (e.g. "push" or "workflow_dispatch").
+        self.assertNotRegex(build_wf, r"GITHUB_EVENT_NAME.*workflow_call")
+        self.assertNotRegex(build_wf, r"github\.event_name.*workflow_call")
+
+        commit = "1bfc527abcdef0123456789abcdef01234567890"
+
+        # 1. Exact v0.1.2 regression: release-client.yml triggered by tag push invokes build-client.yml
+        #    via workflow_call, so GITHUB_EVENT_NAME is "push" and GITHUB_REF is "refs/tags/v0.1.2".
+        out_tag_push = self._run_build_client_plan(
+            {
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_REF": "refs/tags/v0.1.2",
+                "INPUT_CHANNEL": "stable",
+                "INPUT_VERSION": "0.1.2",
+                "INPUT_TAG": "v0.1.2",
+                "INPUT_RELEASE_NAME": "icexiv-craft-helper v0.1.2",
+                "INPUT_BUILD_NUMBER": "135",
+                "INPUT_COMMIT": commit,
+                "INPUT_PUBLISH": "true",
+            }
+        )
+        self.assertEqual(out_tag_push["publish"], "true")
+        self.assertEqual(out_tag_push["channel"], "stable")
+        self.assertEqual(out_tag_push["tag"], "v0.1.2")
+        self.assertEqual(out_tag_push["version"], "0.1.2")
+        self.assertEqual(out_tag_push["binary_version"], "0.1.2")
+        self.assertEqual(out_tag_push["binary_channel"], "stable")
+        self.assertEqual(out_tag_push["release_name"], "icexiv-craft-helper v0.1.2")
+        self.assertEqual(out_tag_push["build"], "135")
+        self.assertEqual(out_tag_push["commit"], commit)
+
+        # 2. Minimal workflow_call env (GITHUB_EVENT_NAME=push + GITHUB_REF=refs/tags/v0.1.2 + INPUT_CHANNEL=stable).
+        out_minimal = self._run_build_client_plan(
+            {
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_REF": "refs/tags/v0.1.2",
+                "INPUT_CHANNEL": "stable",
+            }
+        )
+        self.assertEqual(out_minimal["publish"], "true")
+        self.assertEqual(out_minimal["channel"], "stable")
+        self.assertEqual(out_minimal["tag"], "v0.1.2")
+        self.assertEqual(out_minimal["version"], "0.1.2")
+        self.assertEqual(out_minimal["binary_version"], "0.1.2")
+
+        # 3. release-client.yml triggered by workflow_dispatch on main -> fallback workflow_call must stay stable.
+        out_caller_dispatch = self._run_build_client_plan(
+            {
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "GITHUB_REF": "refs/heads/main",
+                "INPUT_CHANNEL": "stable",
+                "INPUT_VERSION": "0.1.2",
+                "INPUT_TAG": "v0.1.2",
+                "INPUT_RELEASE_NAME": "icexiv-craft-helper v0.1.2",
+                "INPUT_PUBLISH": "true",
+            }
+        )
+        self.assertEqual(out_caller_dispatch["publish"], "true")
+        self.assertEqual(out_caller_dispatch["channel"], "stable")
+        self.assertEqual(out_caller_dispatch["tag"], "v0.1.2")
+
+        # 4. workflow_call with explicit publish=false respects caller opt-out.
+        out_dry_call = self._run_build_client_plan(
+            {
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_REF": "refs/tags/v0.1.2",
+                "INPUT_CHANNEL": "stable",
+                "INPUT_VERSION": "0.1.2",
+                "INPUT_TAG": "v0.1.2",
+                "INPUT_PUBLISH": "false",
+            }
+        )
+        self.assertEqual(out_dry_call["publish"], "false")
+        self.assertEqual(out_dry_call["channel"], "stable")
+        self.assertEqual(out_dry_call["tag"], "v0.1.2")
+
+        # 5. Direct push to main still publishes dev-build with channel-neutral workspace SemVer binary.
+        out_main_push = self._run_build_client_plan(
+            {
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_REF": "refs/heads/main",
+            }
+        )
+        self.assertEqual(out_main_push["publish"], "true")
+        self.assertEqual(out_main_push["channel"], "dev")
+        self.assertEqual(out_main_push["tag"], "dev-build")
+        self.assertEqual(out_main_push["version"], "dev-build")
+        self.assertEqual(out_main_push["binary_channel"], "stable")
+        self.assertEqual(out_main_push["binary_version"], release.workspace_package_version())
+
+        # 6. Direct workflow_dispatch on main with publish_dev=false stays unpublished.
+        out_dispatch_nopub = self._run_build_client_plan(
+            {
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "GITHUB_REF": "refs/heads/main",
+                "INPUT_PUBLISH_DEV": "false",
+            }
+        )
+        self.assertEqual(out_dispatch_nopub["publish"], "false")
+        self.assertEqual(out_dispatch_nopub["channel"], "none")
+
     def _build_dev_release_fixture(
         self,
         tmp: Path,

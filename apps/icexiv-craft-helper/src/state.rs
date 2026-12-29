@@ -1118,8 +1118,9 @@ impl AppState {
     }
 
     /// Headless-safe isolated constructor (used by `--render-audit` / `--render-qa` and unit tests):
-    /// identical to [`Self::new`] except it uses an in-memory SQLite `HistoryDb` and disables
-    /// network telemetry so audit/test runs never touch `~/.local/share/icexiv-craft-helper/history.db`.
+    /// identical to [`Self::new`] except it uses an in-memory SQLite `HistoryDb`, disables
+    /// network telemetry, and skips auto-scanning host FFXIV directories so audit/test runs never
+    /// depend on or touch host `~/.config` / `~/.local/share` / FFXIV `.DAT` files.
     pub fn new_isolated(updated_from: Option<String>) -> Self {
         Self::new_internal(updated_from, false, true)
     }
@@ -1437,6 +1438,13 @@ impl AppState {
         state.load_local_models_catalog();
         if sim_mode {
             state.dat_status_summary = "SIM 沙盒 · 模拟快捷栏已就绪".to_string();
+        } else if isolated_history {
+            // Isolated/test constructor must never scan host FFXIV directories or bind real ports,
+            // keeping unit tests and offline render audits deterministic across dev machines and CI.
+            state.overlay_backend.set_paused(!state.live.monitoring);
+            state
+                .overlay_backend
+                .set_enabled(state.config.overlay_enabled);
         } else {
             let _ = state.refresh_data_paths_and_load_dat();
             if state.config.local_api_enabled {

@@ -3440,6 +3440,12 @@ mod tests {
         assert!(iso.isolated_mode);
         assert!(iso.config_path.starts_with(&tmp));
         assert_eq!(iso.history_db.path(), std::path::Path::new(":memory:"));
+        assert!(
+            iso.dat_snapshot.is_none()
+                && iso.detected_config_dirs.is_empty()
+                && iso.detected_game_dirs.is_empty(),
+            "AppState::new_isolated must never scan host FFXIV directories"
+        );
     }
 
     #[test]
@@ -13918,17 +13924,41 @@ mod tests {
 
         let hud_ghost = state.build_overlay_hud_snapshot();
         assert!(!hud_ghost.is_crafting);
+        assert!(!hud_ghost.dat_loaded);
         assert!(
             hud_ghost.sparkline.is_none(),
             "ghost/idle HUD snapshot MUST NOT emit stale previous-craft sparkline"
         );
-        let scene_ghost = crate::overlay_builders::build_expert_copilot_scene(&hud_ghost);
+        // Without a loaded FFXIV .DAT directory, Idle only emits the compact no-DAT guidance pill,
+        // NEVER an active crafting「等待求解…」HUD strip or stale sparkline.
+        let scene_ghost_no_dat = crate::overlay_builders::build_expert_copilot_scene(&hud_ghost);
+        for item in &scene_ghost_no_dat.items {
+            if let overlay::OverlayPrimitive::HudStrip {
+                action_name,
+                height,
+                sparkline,
+                ..
+            } = &item.primitive
+            {
+                assert_eq!(
+                    action_name, "未配置 FF14 目录",
+                    "ghost observation from Idle without DAT may only show the idle no-DAT guidance pill, got '{action_name}'"
+                );
+                assert!(*height <= 40.0);
+                assert!(sparkline.is_none());
+            }
+        }
+        // With FFXIV .DAT loaded (real configured user), overlay_hide_when_idle suppresses all HudStrip primitives.
+        let mut hud_ghost_with_dat = hud_ghost;
+        hud_ghost_with_dat.dat_loaded = true;
+        let scene_ghost_with_dat =
+            crate::overlay_builders::build_expert_copilot_scene(&hud_ghost_with_dat);
         assert!(
-            !scene_ghost
+            !scene_ghost_with_dat
                 .items
                 .iter()
                 .any(|item| matches!(&item.primitive, overlay::OverlayPrimitive::HudStrip { .. })),
-            "ghost observation from Idle MUST NOT pop up floating「等待求解…」HUD strip"
+            "ghost observation from Idle with DAT loaded MUST NOT pop up floating「等待求解…」HUD strip"
         );
 
         // 3. Even when an unidentified frame DOES carry a progress limit (so is_crafting=true, recipe_identified=false),

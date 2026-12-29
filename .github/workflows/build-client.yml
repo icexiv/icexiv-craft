@@ -132,12 +132,23 @@ jobs:
           binary_version="$workspace_version"
           binary_channel="stable"
 
-          if [ "$GITHUB_EVENT_NAME" = "workflow_call" ]; then
+          # In GitHub Actions, a reusable workflow invoked via `workflow_call` inherits the
+          # caller's GITHUB_EVENT_NAME (e.g. "push" on tag push or "workflow_dispatch"),
+          # NEVER "workflow_call". Detect reusable-workflow calls via explicit workflow_call
+          # inputs (`INPUT_CHANNEL` / `INPUT_TAG` / `INPUT_VERSION`) instead.
+          if [ -n "$INPUT_CHANNEL" ] || [ -n "$INPUT_TAG" ] || [ -n "$INPUT_VERSION" ]; then
             channel="${INPUT_CHANNEL:-stable}"
             publish="${INPUT_PUBLISH:-true}"
-            version="$INPUT_VERSION"
             tag="$INPUT_TAG"
-            release_name="$INPUT_RELEASE_NAME"
+            if [ -z "$tag" ] && [[ "$GITHUB_REF" == refs/tags/* ]]; then
+              tag="${GITHUB_REF#refs/tags/}"
+            fi
+            version="${INPUT_VERSION:-${tag#v}}"
+            release_name="${INPUT_RELEASE_NAME:-icexiv-craft-helper ${tag}}"
+            if [ -z "$version" ] || [ -z "$tag" ]; then
+              echo "error: workflow_call requires non-empty version and tag (got version='$version', tag='$tag')" >&2
+              exit 1
+            fi
             if [ "$channel" = "stable" ]; then
               binary_version="${version#v}"
             fi

@@ -1,3 +1,4 @@
+use craft_session::CosmicDutyLimit;
 use craft_sim::DoHJob;
 use eframe::egui;
 use telemetry::HistoryOutcome;
@@ -8,12 +9,11 @@ use crate::config::OverlayPresetMode;
 use crate::icon_cache::{draw_item_icon, resolve_recipe_icon_id};
 use crate::state::{AppState, Message, SettingsTab, format_history_timestamp};
 use crate::theme::{
-    Palette, STRATEGY_ICON_SIZE, STRATEGY_SLIDER_PAD_X, alt_frame, card_frame,
-    compact_toggle_switch, condition_dot_color, condition_label_cn, danger_button, danger_frame,
-    danger_outline_button, disabled_button, dot_badge, draw_kpi_block, draw_strategy_bolt_icon,
-    draw_strategy_shield_icon, keycap_badge, legend_toggle_chip, missing_hotbar_badge,
-    paint_update_red_dot, pill_badge, primary_button, secondary_button, segmented_toggle_2,
-    segmented_toggle_2_ex, strategy_semantic_colors, strategy_slider, toggle_switch,
+    Palette, STRATEGY_ICON_SIZE, STRATEGY_SLIDER_PAD_X, alt_frame, card_frame, condition_dot_color,
+    condition_label_cn, danger_button, danger_frame, danger_outline_button, disabled_button,
+    dot_badge, draw_kpi_block, draw_strategy_bolt_icon, draw_strategy_shield_icon, keycap_badge,
+    legend_toggle_chip, missing_hotbar_badge, paint_update_red_dot, pill_badge, primary_button,
+    secondary_button, segmented_toggle_2, strategy_semantic_colors, strategy_slider, toggle_switch,
 };
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut Vec<Message>) {
@@ -231,194 +231,517 @@ fn gamepad_mode_guidance_banner(ui: &mut egui::Ui, p: Palette) {
         });
 }
 
+/// Resolve `(label, dot_color, text_color, bg_color)` for the current live session status.
+fn resolve_topbar_status_visual(
+    state: &AppState,
+    p: Palette,
+) -> (&'static str, egui::Color32, egui::Color32, egui::Color32) {
+    if state.live.is_crafting {
+        if !state.live.recipe_identified {
+            ("识别中", p.accent, p.accent_text, p.accent_soft)
+        } else if let Some(term) = state.live.terminal_outcome {
+            if !term.completed {
+                ("炸炉", p.danger, p.danger, p.danger_soft)
+            } else if term.pure_completion {
+                ("已完工", p.progress, p.progress, p.progress_soft)
+            } else if term.reached_goal {
+                ("已满品", p.progress, p.progress, p.progress_soft)
+            } else {
+                ("已完工", p.winrate, p.winrate, p.winrate_soft)
+            }
+        } else if state.live.window_temporarily_hidden {
+            ("暂不可见", p.winrate, p.winrate, p.winrate_soft)
+        } else {
+            ("制作中", p.progress, p.progress, p.progress_soft)
+        }
+    } else if state.live.session_phase == craft_session::SessionPhase::Suspended {
+        ("挂起中", p.winrate, p.winrate, p.winrate_soft)
+    } else if state.live.window_connected {
+        ("待机中", p.accent, p.accent_text, p.accent_soft)
+    } else if state.live.monitoring {
+        ("等待游戏", p.text_muted, p.text_muted, p.surface_alt)
+    } else {
+        ("已暂停", p.text_muted, p.text_muted, p.surface_alt)
+    }
+}
+
+/// Render a clean, borderless `左文字 — 紧邻左对齐控件` setting cell (`width × row_h`) directly on the card surface.
+#[allow(clippy::too_many_arguments)]
+fn draw_topbar_flat_item(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    item_w: f32,
+    row_h: f32,
+    label_slot_w: f32,
+    label: &str,
+    tooltip: &str,
+    clickable_label: bool,
+    p: Palette,
+    add_controls: impl FnOnce(&mut egui::Ui, f32),
+) -> egui::Response {
+    let (item_rect, _) = ui.allocate_exact_size(egui::vec2(item_w, row_h), egui::Sense::hover());
+    let mut label_resp_opt: Option<egui::Response> = None;
+
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(item_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.set_min_size(egui::vec2(item_w, row_h));
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            let lbl_id = ui.make_persistent_id((id_salt, "lbl"));
+            let galley = ui.fonts_mut(|f| {
+                f.layout_no_wrap(label.to_string(), egui::FontId::proportional(12.5), p.text)
+            });
+            let text_sz = galley.size().ceil();
+            let slot_w = label_slot_w.max(text_sz.x + 8.0);
+            let (slot_rect, _) =
+                ui.allocate_exact_size(egui::vec2(slot_w, row_h), egui::Sense::hover());
+            let text_rect = egui::Rect::from_min_size(
+                egui::pos2(slot_rect.min.x, slot_rect.center().y - text_sz.y * 0.5),
+                text_sz,
+            );
+            let sense = if clickable_label {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            };
+            let l_resp = ui.interact(text_rect, lbl_id, sense);
+            if clickable_label && l_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if ui.is_rect_visible(text_rect) {
+                ui.painter().galley(text_rect.min, galley, p.text);
+            }
+            label_resp_opt = Some(l_resp.on_hover_text(tooltip));
+
+            let rem_w = ui.available_width().max(0.0);
+            add_controls(ui, rem_w);
+        },
+    );
+
+    label_resp_opt.expect("flat item label response")
+}
+
+/// Unified dropdown trigger (`width × 24px`, `p.surface_alt` fill matching `segmented_toggle`, crisp vector chevron)
+/// shared across `求解模型` and `宇宙限定`.
+fn draw_unified_dropdown_trigger(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    width: f32,
+    selected_text: &str,
+    text_color: egui::Color32,
+    has_red_dot: bool,
+    p: Palette,
+) -> egui::Response {
+    let height = 24.0_f32;
+    let id = ui.make_persistent_id(id_salt);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let resp = ui.interact(rect, id, egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    if ui.is_rect_visible(rect) {
+        let is_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+        let bg = if is_open || resp.hovered() {
+            p.surface_hover
+        } else {
+            p.surface_alt
+        };
+        let border = if is_open {
+            p.accent
+        } else if resp.hovered() {
+            p.border_strong
+        } else {
+            p.border
+        };
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(crate::theme::RADIUS_CONTROL.saturating_sub(2)),
+            bg,
+            egui::Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+
+        let pad_x = 8.5_f32;
+        let chevron_zone = 18.0_f32;
+        let max_text_w = (rect.width() - pad_x - chevron_zone).max(16.0);
+        let font_id = egui::FontId::proportional(11.5);
+        let galley = ui.fonts_mut(|f| {
+            let full = f.layout_no_wrap(selected_text.to_string(), font_id.clone(), text_color);
+            if full.size().x <= max_text_w {
+                return full;
+            }
+            let chars: Vec<char> = selected_text.chars().collect();
+            let mut lo = 0usize;
+            let mut hi = chars.len();
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                let cand: String = chars[..mid].iter().chain(std::iter::once(&'…')).collect();
+                if f.layout_no_wrap(cand, font_id.clone(), text_color).size().x <= max_text_w {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let truncated: String = chars[..lo].iter().chain(std::iter::once(&'…')).collect();
+            f.layout_no_wrap(truncated, font_id, text_color)
+        });
+        let text_pos = egui::pos2(rect.min.x + pad_x, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, text_color);
+
+        // Crisp vector chevron `▾`
+        let cx = rect.max.x - 10.5;
+        let cy = rect.center().y + 0.5;
+        let chev_col = if is_open || resp.hovered() {
+            p.text
+        } else {
+            p.text_secondary
+        };
+        let chev_stroke = egui::Stroke::new(1.35_f32, chev_col);
+        ui.painter().line_segment(
+            [egui::pos2(cx - 3.4, cy - 1.6), egui::pos2(cx, cy + 1.9)],
+            chev_stroke,
+        );
+        ui.painter().line_segment(
+            [egui::pos2(cx, cy + 1.9), egui::pos2(cx + 3.4, cy - 1.6)],
+            chev_stroke,
+        );
+
+        if has_red_dot {
+            let dot_painter = ui
+                .painter()
+                .with_clip_rect(ui.clip_rect().union(rect.expand(6.0)));
+            paint_update_red_dot(
+                &dot_painter,
+                egui::pos2(rect.max.x - 1.0, rect.min.y + 1.0),
+                p.surface,
+                p,
+            );
+        }
+    }
+
+    resp
+}
+
 pub(crate) fn topbar_card(
     ui: &mut egui::Ui,
     state: &AppState,
     p: Palette,
     actions: &mut Vec<Message>,
 ) {
-    let narrow = ui.available_width() < 600.0;
+    let narrow = ui.available_width() < 640.0;
     let margin = if narrow {
-        egui::Margin::symmetric(9, 7)
+        egui::Margin::symmetric(8, 8)
     } else {
-        egui::Margin::symmetric(12, 8)
+        egui::Margin::symmetric(14, 9)
     };
-    let gap_x = if narrow { 5.0 } else { 7.0 };
+    let col_gap = if narrow { 6.0 } else { 18.0 };
+    const ROW_H: f32 = 26.0;
+    const ROW_GAP: f32 = 8.0;
 
     card_frame(p).inner_margin(margin).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(gap_x, 0.0);
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        let inner_w = ui.available_width();
+        ui.set_width(inner_w);
 
-            // Visual weight governance: primary solid blue only when paused ("开始监控");
-            // restrained secondary button when actively monitoring ("暂停监控").
-            let monitor_clicked = if state.live.monitoring {
-                secondary_button(ui, "暂停监控", p).clicked()
-            } else {
-                primary_button(ui, "开始监控", p).clicked()
-            };
-            if monitor_clicked {
-                actions.push(Message::ToggleMonitoring);
-            }
-
-            if toggle_switch(
-                ui,
-                "topbar_overlay_switch",
-                state.overlay_enabled,
-                "悬浮浮层",
-                p,
+        let label_slot_w = ui.fonts_mut(|f| {
+            f.layout_no_wrap(
+                "实时监控".to_string(),
+                egui::FontId::proportional(12.5),
+                p.text,
             )
-            .clicked()
-            {
-                actions.push(Message::ToggleOverlay);
-            }
+            .size()
+            .x
+            .ceil()
+                + if narrow { 6.0 } else { 10.0 }
+        });
+        let avail_cols = (inner_w - col_gap * 2.0).max(360.0);
+        let (col1_w, col2_w, col3_w) = if narrow {
+            let c2 = (label_slot_w + 135.0).min(avail_cols * 0.40).ceil();
+            let c3 = (label_slot_w + 90.0)
+                .min((avail_cols - c2) * 0.47)
+                .floor()
+                .max(120.0);
+            let c1 = (avail_cols - c2 - c3).max(120.0);
+            (c1, c2, c3)
+        } else {
+            let base = (avail_cols / 3.0).floor();
+            (base, base, avail_cols - base * 2.0)
+        };
+        let dropdown_w = (col3_w - label_slot_w - 2.0)
+            .min(col2_w - label_slot_w - 2.0)
+            .clamp(86.0, 154.0);
+        let ctrl_gap = if narrow { 5.0 } else { 8.0 };
 
-            let (clean_r, debug_r) = segmented_toggle_2_ex(
-                ui,
-                "topbar_overlay_preset",
-                "简洁",
-                "调试",
-                state.config.overlay_preset == OverlayPresetMode::Clean,
-                26.0,
-                !state.overlay_enabled,
-                p,
-            );
-            let clean_r = clean_r.on_hover_text(OverlayPresetMode::Clean.description());
-            let debug_r = debug_r.on_hover_text(OverlayPresetMode::Debug.description());
-            if clean_r.clicked() {
-                actions.push(Message::SetOverlayPreset(OverlayPresetMode::Clean));
-            }
-            if debug_r.clicked() {
-                actions.push(Message::SetOverlayPreset(OverlayPresetMode::Debug));
-            }
+        // ── Row 1 (3 columns): [实时监控]  |  [悬浮浮层 (+ 开启时显示 简洁/调试)]  |  [求解模型] ──
+        ui.allocate_ui_with_layout(
+            egui::vec2(inner_w, ROW_H),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
-            if state.live.is_crafting {
-                if !state.live.recipe_identified {
-                    dot_badge(ui, "识别中", p.accent, p.accent_text, p.accent_soft);
-                } else if let Some(term) = state.live.terminal_outcome {
-                    if !term.completed {
-                        dot_badge(ui, "炸炉", p.danger, p.danger, p.danger_soft);
-                    } else if term.pure_completion {
-                        dot_badge(ui, "已完工", p.progress, p.progress, p.progress_soft);
-                    } else if term.reached_goal {
-                        dot_badge(ui, "已满品", p.progress, p.progress, p.progress_soft);
-                    } else {
-                        dot_badge(ui, "已完工", p.winrate, p.winrate, p.winrate_soft);
-                    }
-                } else if state.live.window_temporarily_hidden {
-                    dot_badge(ui, "暂不可见", p.winrate, p.winrate, p.winrate_soft);
+                // Col (1, 1): 实时监控
+                let mon_tip = if state.live.monitoring {
+                    "实时画面监控运行中：点击可暂停后台窗口抓帧与实时识别"
                 } else {
-                    dot_badge(ui, "制作中", p.progress, p.progress, p.progress_soft);
+                    "实时画面监控已暂停：点击开启并自动连接 FF14 游戏窗口"
+                };
+                let (status_lbl, dot_col, status_fg, status_bg) =
+                    resolve_topbar_status_visual(state, p);
+                let mon_lbl_resp = draw_topbar_flat_item(
+                    ui,
+                    "flat_monitoring",
+                    col1_w,
+                    ROW_H,
+                    label_slot_w,
+                    "实时监控",
+                    mon_tip,
+                    true,
+                    p,
+                    |ui, _rem_w| {
+                        ui.spacing_mut().item_spacing = egui::vec2(ctrl_gap, 0.0);
+                        if toggle_switch(ui, "topbar_monitor_switch", state.live.monitoring, "", p)
+                            .on_hover_text(mon_tip)
+                            .clicked()
+                        {
+                            actions.push(Message::ToggleMonitoring);
+                        }
+                        dot_badge(ui, status_lbl, dot_col, status_fg, status_bg);
+                    },
+                );
+                if mon_lbl_resp.clicked() {
+                    actions.push(Message::ToggleMonitoring);
                 }
-            } else if state.live.session_phase == craft_session::SessionPhase::Suspended {
-                dot_badge(ui, "挂起中", p.winrate, p.winrate, p.winrate_soft);
-            } else if state.live.window_connected {
-                dot_badge(ui, "待机中", p.accent, p.accent_text, p.accent_soft);
-            } else if state.live.monitoring {
-                dot_badge(ui, "等待游戏", p.text_muted, p.text_muted, p.surface_alt);
-            } else {
-                dot_badge(ui, "已暂停", p.text_muted, p.text_muted, p.surface_alt);
-            }
 
-            let remaining_right_w = ui.available_width();
+                ui.add_space(col_gap);
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(gap_x, 0.0);
+                // Col (1, 2): 悬浮浮层 (合并浮层模式：仅在打开悬浮浮层时显示 简洁/调试)
+                let ov_tip = "游戏内透明悬浮浮层：开启后可切换「简洁 / 调试」浮层显示模式";
+                let ov_lbl_resp = draw_topbar_flat_item(
+                    ui,
+                    "flat_overlay",
+                    col2_w,
+                    ROW_H,
+                    label_slot_w,
+                    "悬浮浮层",
+                    ov_tip,
+                    true,
+                    p,
+                    |ui, _rem_w| {
+                        ui.spacing_mut().item_spacing = egui::vec2(ctrl_gap, 0.0);
+                        if toggle_switch(ui, "topbar_overlay_switch", state.overlay_enabled, "", p)
+                            .on_hover_text(ov_tip)
+                            .clicked()
+                        {
+                            actions.push(Message::ToggleOverlay);
+                        }
+                        if state.overlay_enabled {
+                            let (clean_r, debug_r) = segmented_toggle_2(
+                                ui,
+                                "topbar_overlay_preset",
+                                "简洁",
+                                "调试",
+                                state.config.overlay_preset == OverlayPresetMode::Clean,
+                                24.0,
+                                p,
+                            );
+                            if clean_r
+                                .on_hover_text(OverlayPresetMode::Clean.description())
+                                .clicked()
+                            {
+                                actions.push(Message::SetOverlayPreset(OverlayPresetMode::Clean));
+                            }
+                            if debug_r
+                                .on_hover_text(OverlayPresetMode::Debug.description())
+                                .clicked()
+                            {
+                                actions.push(Message::SetOverlayPreset(OverlayPresetMode::Debug));
+                            }
+                        }
+                    },
+                );
+                if ov_lbl_resp.clicked() {
+                    actions.push(Message::ToggleOverlay);
+                }
 
-                let badge_text = state.active_model.compact_badge();
-                let badge_w = ui.fonts_mut(|f| {
-                    f.layout_no_wrap(
-                        badge_text.clone(),
-                        egui::FontId::proportional(11.5),
-                        p.accent_text,
-                    )
-                    .size()
-                    .x
-                });
-                let max_combo_w = (remaining_right_w - 46.0).clamp(58.0, 178.0);
-                let combo_w = (badge_w + 28.0).clamp(58.0, max_combo_w);
-                let model_options = state.local_compatible_models();
-                let has_model_upd = state.has_model_update();
+                ui.add_space(col_gap);
+
+                // Col (1, 3): 求解模型
                 let model_tip = state.model_selector_tooltip();
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let combo_resp = egui::ComboBox::from_id_salt("topbar_model_selector")
-                    .width(combo_w)
-                    .selected_text(egui::RichText::new(&badge_text).size(11.5).color(
-                        if state.active_model.loaded_in_memory {
+                let has_model_upd = state.has_model_update();
+                let model_loaded = state.active_model.loaded_in_memory;
+                let _ = draw_topbar_flat_item(
+                    ui,
+                    "flat_model",
+                    col3_w,
+                    ROW_H,
+                    label_slot_w,
+                    "求解模型",
+                    &model_tip,
+                    false,
+                    p,
+                    |ui, _rem_w| {
+                        let badge_text = state.active_model.compact_badge();
+                        let text_col = if model_loaded {
                             p.accent_text
                         } else {
                             p.text_secondary
-                        },
-                    ))
-                    .show_ui(ui, |ui| {
-                        if model_options.is_empty() {
-                            ui.set_min_width(116.0);
-                        } else {
-                            ui.set_min_width(200.0);
-                            let is_none = !state.active_model.loaded_in_memory;
-                            if ui.selectable_label(is_none, "无").clicked() && !is_none {
-                                actions.push(Message::UnloadModel);
-                            }
-                            for opt in &model_options {
-                                let is_active = state.active_model.loaded_in_memory
-                                    && opt.id == state.active_model.id;
-                                if ui.selectable_label(is_active, &opt.label).clicked()
-                                    && !is_active
-                                {
-                                    actions.push(Message::ActivateModel(opt.id.clone()));
+                        };
+                        let trigger_resp = draw_unified_dropdown_trigger(
+                            ui,
+                            "topbar_model_selector",
+                            dropdown_w,
+                            &badge_text,
+                            text_col,
+                            has_model_upd,
+                            p,
+                        )
+                        .on_hover_text(&model_tip);
+
+                        let model_options = state.local_compatible_models();
+                        egui::Popup::menu(&trigger_resp).show(|ui| {
+                            if model_options.is_empty() {
+                                ui.set_min_width(132.0);
+                            } else {
+                                ui.set_min_width(210.0);
+                                let is_none = !model_loaded;
+                                if ui.selectable_label(is_none, "无").clicked() && !is_none {
+                                    actions.push(Message::UnloadModel);
+                                    ui.close();
                                 }
+                                for opt in &model_options {
+                                    let is_active = model_loaded && opt.id == state.active_model.id;
+                                    if ui.selectable_label(is_active, &opt.label).clicked()
+                                        && !is_active
+                                    {
+                                        actions.push(Message::ActivateModel(opt.id.clone()));
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
                             }
-                            ui.separator();
-                        }
-                        let mut manage_resp = ui.selectable_label(false, "管理模型...");
-                        if has_model_upd && ui.is_rect_visible(manage_resp.rect) {
-                            let halo = if manage_resp.hovered() {
-                                p.surface_hover
-                            } else {
-                                p.surface
-                            };
-                            let row_right = manage_resp.rect.max.x.min(ui.clip_rect().max.x);
-                            let dot_x = (row_right - 8.0).max(manage_resp.rect.min.x + 74.0);
-                            paint_update_red_dot(
-                                ui.painter(),
-                                egui::pos2(dot_x, manage_resp.rect.center().y),
-                                halo,
-                                p,
-                            );
-                            let manage_tip = if model_options.is_empty() {
-                                "有默认推荐模型可供下载，前往模型与更新"
-                            } else {
-                                "有新版兼容模型可用，前往模型与更新"
-                            };
-                            manage_resp = manage_resp.on_hover_text(manage_tip);
-                        }
-                        if manage_resp.clicked() {
-                            actions.push(Message::NavigateToSettingsTab(SettingsTab::Model));
-                        }
-                    })
-                    .response;
-                if has_model_upd && ui.is_rect_visible(combo_resp.rect) {
-                    let dot_painter = ui
-                        .painter()
-                        .with_clip_rect(ui.clip_rect().union(combo_resp.rect.expand(6.0)));
-                    paint_update_red_dot(
-                        &dot_painter,
-                        egui::pos2(combo_resp.rect.max.x - 1.0, combo_resp.rect.min.y + 1.0),
-                        p.surface,
-                        p,
-                    );
-                }
-                combo_resp.on_hover_text(model_tip);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new("模型：")
-                            .size(12.0)
-                            .color(p.text_secondary),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Extend),
+                            let mut manage_resp = ui.selectable_label(false, "管理模型...");
+                            if has_model_upd && ui.is_rect_visible(manage_resp.rect) {
+                                let halo = if manage_resp.hovered() {
+                                    p.surface_hover
+                                } else {
+                                    p.surface
+                                };
+                                let row_right = manage_resp.rect.max.x.min(ui.clip_rect().max.x);
+                                let dot_x = (row_right - 8.0).max(manage_resp.rect.min.x + 74.0);
+                                paint_update_red_dot(
+                                    ui.painter(),
+                                    egui::pos2(dot_x, manage_resp.rect.center().y),
+                                    halo,
+                                    p,
+                                );
+                                let manage_tip = if model_options.is_empty() {
+                                    "有默认推荐模型可供下载，前往模型与更新"
+                                } else {
+                                    "有新版兼容模型可用，前往模型与更新"
+                                };
+                                manage_resp = manage_resp.on_hover_text(manage_tip);
+                            }
+                            if manage_resp.clicked() {
+                                actions.push(Message::NavigateToSettingsTab(SettingsTab::Model));
+                                ui.close();
+                            }
+                        });
+                    },
                 );
-            });
-        });
+            },
+        );
+
+        ui.add_space(ROW_GAP);
+
+        // ── Row 2 (3-column grid, Cols 1 & 2): [自动挡位]  |  [宇宙限定] ──
+        ui.allocate_ui_with_layout(
+            egui::vec2(inner_w, ROW_H),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+
+                // Col (2, 1): 自动挡位
+                let auto_tip = if state.sim_mode {
+                    "自动执行推荐一选（沙盒模拟）"
+                } else {
+                    "游戏前台制作时自动执行推荐一选（需以管理员身份运行）"
+                };
+                let auto_lbl_resp = draw_topbar_flat_item(
+                    ui,
+                    "flat_autopilot",
+                    col1_w,
+                    ROW_H,
+                    label_slot_w,
+                    "自动挡位",
+                    auto_tip,
+                    true,
+                    p,
+                    |ui, _rem_w| {
+                        ui.spacing_mut().item_spacing = egui::vec2(ctrl_gap, 0.0);
+                        if toggle_switch(
+                            ui,
+                            "topbar_autopilot_switch",
+                            state.autopilot_enabled,
+                            "",
+                            p,
+                        )
+                        .on_hover_text(auto_tip)
+                        .clicked()
+                        {
+                            actions.push(Message::SetAutopilotEnabled(!state.autopilot_enabled));
+                        }
+
+                        let show_auto_badge = !(state.live.is_crafting
+                            && state.live.is_settling
+                            && matches!(
+                                state.live.autopilot_status,
+                                AutopilotUiStatus::Dispatched { .. } | AutopilotUiStatus::Standby
+                            ));
+                        let max_badge_w = (ui.available_width() - 2.0).max(0.0);
+                        if show_auto_badge
+                            && max_badge_w >= 44.0
+                            && let Some((auto_lbl, auto_tone, auto_hover)) =
+                                state.live.autopilot_status.header_badge()
+                        {
+                            let (fg, bg) = match auto_tone {
+                                AutopilotBadgeTone::Accent => (p.accent_text, p.accent_soft),
+                                AutopilotBadgeTone::Progress => (p.progress, p.progress_soft),
+                                AutopilotBadgeTone::Warning => (p.warning_text, p.warning_bg),
+                                AutopilotBadgeTone::Danger => (p.danger, p.danger_soft),
+                            };
+                            pill_badge_clamped_with_tip(
+                                ui,
+                                auto_lbl,
+                                fg,
+                                bg,
+                                max_badge_w,
+                                &auto_hover,
+                            );
+                        }
+                    },
+                );
+                if auto_lbl_resp.clicked() {
+                    actions.push(Message::SetAutopilotEnabled(!state.autopilot_enabled));
+                }
+
+                ui.add_space(col_gap);
+
+                // Col (2, 2): 宇宙限定
+                draw_topbar_cosmic_flat_item(
+                    ui,
+                    state,
+                    col2_w,
+                    ROW_H,
+                    label_slot_w,
+                    dropdown_w,
+                    p,
+                    actions,
+                );
+            },
+        );
     });
 }
 
@@ -485,11 +808,22 @@ fn pill_badge_clamped(
     bg: egui::Color32,
     max_w: f32,
 ) {
+    pill_badge_clamped_with_tip(ui, text, fg, bg, max_w, text);
+}
+
+fn pill_badge_clamped_with_tip(
+    ui: &mut egui::Ui,
+    text: &str,
+    fg: egui::Color32,
+    bg: egui::Color32,
+    max_w: f32,
+    hover_tip: &str,
+) {
     if max_w < 24.0 || text.is_empty() {
         return;
     }
     let font_id = egui::FontId::proportional(11.5);
-    let pad_x = 8.0_f32;
+    let pad_x = if max_w < 80.0 { 5.5_f32 } else { 8.0_f32 };
     let pad_y = 3.0_f32;
     let max_text_w = (max_w - pad_x * 2.0).max(8.0);
     let galley = ui.fonts_mut(|f| {
@@ -526,7 +860,140 @@ fn pill_badge_clamped(
         let pos = egui::pos2(rect.min.x + pad_x, rect.center().y - galley.size().y * 0.5);
         ui.painter().galley(pos, galley, fg);
     }
-    resp.on_hover_text(text);
+    resp.on_hover_text(hover_tip);
+}
+
+/// Borderless flat `宇宙限定` item (`Row 2, Col 2` of `topbar_card`): left label + left-floated dropdown & status.
+#[allow(clippy::too_many_arguments)]
+fn draw_topbar_cosmic_flat_item(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    col_w: f32,
+    row_h: f32,
+    label_slot_w: f32,
+    dropdown_w: f32,
+    p: Palette,
+    actions: &mut Vec<Message>,
+) {
+    let limit = state.config.cosmic_duty_limit;
+    let is_cosmic_live = state.live.is_crafting && state.live.has_cosmic_duty_recipe();
+    let obs_c = state.live.observed_cosmic_duty_charges();
+    let used_c = state.live.cosmic_duty_used_in_craft;
+    let eff_c = state.live.effective_cosmic_duty_charges_for(limit);
+
+    let hover_tip = if is_cosmic_live {
+        format!(
+            "宇宙探索限定技单炉限额：{}\n游戏实际剩余总充能：{obs_c} 次 · 本炉已用：{used_c} 次 · 本炉求解器可用：{eff_c} 次\n用于多炉共享「宇宙稳手 / 奇迹之材」充能的任务，限制单炉投入上限为后续炉次保留次数",
+            limit.label_cn()
+        )
+    } else {
+        format!(
+            "宇宙探索限定技单炉限额：{}\n限制单炉最多使用的「宇宙稳手 / 奇迹之材」次数，方便多炉共享充能任务为后续炉次保留次数（常规非宇宙配方不受影响）",
+            limit.label_cn()
+        )
+    };
+
+    let _ = draw_topbar_flat_item(
+        ui,
+        "flat_cosmic_limit",
+        col_w,
+        row_h,
+        label_slot_w,
+        "宇宙限定",
+        &hover_tip,
+        false,
+        p,
+        |ui, rem_w| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+
+            let max_badge_w = (rem_w - dropdown_w - 10.0).max(0.0);
+            let show_separate_badge =
+                is_cosmic_live && limit != CosmicDutyLimit::Unlimited && max_badge_w >= 54.0;
+
+            let (selected_text, text_col) = match limit {
+                CosmicDutyLimit::Unlimited => ("不限".to_string(), p.text),
+                CosmicDutyLimit::Zero => (
+                    limit.label_cn().to_string(),
+                    if is_cosmic_live {
+                        p.warning_text
+                    } else {
+                        p.accent_text
+                    },
+                ),
+                CosmicDutyLimit::Max1 | CosmicDutyLimit::Max2 => {
+                    let cap = limit.per_craft_cap().unwrap_or(1);
+                    let reached = is_cosmic_live && used_c >= cap;
+                    let txt = if is_cosmic_live && !show_separate_badge {
+                        if reached {
+                            format!("限{cap}次 · 已满")
+                        } else {
+                            format!("限{cap}次 · 余{eff_c}")
+                        }
+                    } else {
+                        limit.label_cn().to_string()
+                    };
+                    let col = if reached {
+                        p.warning_text
+                    } else {
+                        p.accent_text
+                    };
+                    (txt, col)
+                }
+            };
+
+            let trigger_resp = draw_unified_dropdown_trigger(
+                ui,
+                "topbar_cosmic_duty_limit_combo",
+                dropdown_w,
+                &selected_text,
+                text_col,
+                false,
+                p,
+            )
+            .on_hover_text(&hover_tip);
+
+            if show_separate_badge {
+                let (badge_txt, fg, bg) = match limit {
+                    CosmicDutyLimit::Unlimited => unreachable!(),
+                    CosmicDutyLimit::Zero => ("本炉保留".to_string(), p.warning_text, p.warning_bg),
+                    CosmicDutyLimit::Max1 | CosmicDutyLimit::Max2 => {
+                        let cap = limit.per_craft_cap().unwrap_or(1);
+                        if used_c >= cap {
+                            ("已达上限".to_string(), p.warning_text, p.warning_bg)
+                        } else {
+                            (format!("可投 {eff_c} 次"), p.accent_text, p.accent_soft)
+                        }
+                    }
+                };
+                pill_badge_clamped(ui, &badge_txt, fg, bg, max_badge_w);
+            }
+
+            egui::Popup::menu(&trigger_resp).show(|ui| {
+                ui.set_min_width(188.0);
+                ui.label(
+                    egui::RichText::new("宇宙探索限定技单炉限额")
+                        .size(11.5)
+                        .strong()
+                        .color(p.text),
+                );
+                if is_cosmic_live {
+                    ui.label(
+                        egui::RichText::new(format!("实际总余 {obs_c} 次 · 本炉已用 {used_c} 次"))
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
+                }
+                ui.separator();
+                for opt in CosmicDutyLimit::ALL {
+                    let active = opt == limit;
+                    if ui.selectable_label(active, opt.label_cn()).clicked() && !active {
+                        actions.push(Message::SetCosmicDutyLimit(opt));
+                        ui.close();
+                    }
+                }
+            });
+        },
+    );
 }
 
 /// Draw an exact-height, single-row KPI strip with adaptive spacing so it never wraps.
@@ -593,39 +1060,6 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                         )
                         .wrap_mode(egui::TextWrapMode::Extend),
                     );
-                    ui.add_space(4.0);
-                    let auto_tip = if state.sim_mode {
-                        "自动挡（沙盒演示）：开启后自动按一选逐步推进本炉模拟，完工后自动停止"
-                    } else {
-                        "自动挡（单炉内生效）：当模型推荐出一选且 FF14 处于前台时，自动发送快捷键或点击热键栏槽位（启动默认关闭）"
-                    };
-                    if compact_toggle_switch(
-                        ui,
-                        "decision_autopilot_switch",
-                        state.autopilot_enabled,
-                        "自动挡",
-                        p,
-                    )
-                    .on_hover_text(auto_tip)
-                    .clicked()
-                    {
-                        actions.push(Message::SetAutopilotEnabled(!state.autopilot_enabled));
-                    }
-                    let show_auto_badge = !(state.live.is_crafting
-                        && state.live.is_settling
-                        && matches!(state.live.autopilot_status, AutopilotUiStatus::Dispatched { .. } | AutopilotUiStatus::Standby));
-                    if show_auto_badge
-                        && let Some((auto_lbl, auto_tone, auto_hover)) =
-                            state.live.autopilot_status.header_badge()
-                    {
-                        let (fg, bg) = match auto_tone {
-                            AutopilotBadgeTone::Accent => (p.accent_text, p.accent_soft),
-                            AutopilotBadgeTone::Progress => (p.progress, p.progress_soft),
-                            AutopilotBadgeTone::Warning => (p.warning_text, p.warning_bg),
-                            AutopilotBadgeTone::Danger => (p.danger, p.danger_soft),
-                        };
-                        pill_badge(ui, auto_lbl, fg, bg).on_hover_text(auto_hover);
-                    }
                     if state.live.is_crafting {
                         if state.live.is_settling {
                             let badge = pill_badge(ui, "技能结算中", p.winrate, p.winrate_soft);

@@ -1571,3 +1571,183 @@ fn embedded_recipe_db_v4_contains_all_136_good_175_tools_and_928_doh_main_hands(
     assert!(parsed_v3.good_175_tool_ids().is_empty());
     assert!(parsed_v3.doh_main_hand_tools().is_empty());
 }
+
+#[test]
+fn cosmic_duty_limit_multi_craft_shared_charges_and_rollback_invariants() {
+    use craft_session::CosmicDutyLimit;
+
+    let mut prof = owner_wvr_profile();
+    prof.cp = 668;
+    prof.set_specialist(false);
+    let mut spec = damaged_waterway_component_preset(&prof);
+    spec.stellar_steady_hand_charges = 2;
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+
+    // 1. Craft #1 opens at 2/2 mission charges with CosmicDutyLimit::Max1.
+    let craft1_open = SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(60, 60)),
+        progress: Some(ValuePair::new(0, spec.max_progress)),
+        quality: Some(ValuePair::new(0, spec.max_quality)),
+        cp: Some(ValuePair::new(668, 668)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+        confidence: 0.96,
+    };
+    assert!(tracker.ingest_confirmed_observation(&craft1_open));
+    assert!(!tracker.sync_observed_duty_charges(2));
+    assert_eq!(tracker.cosmic_duty_opening_baseline(), Some(2));
+    assert_eq!(tracker.cosmic_duty_used_in_craft(), 0);
+    assert_eq!(tracker.state().steady_hand_charges, 2);
+    assert_eq!(
+        tracker.effective_cosmic_duty_charges(CosmicDutyLimit::Unlimited),
+        2
+    );
+    assert_eq!(
+        tracker.effective_cosmic_duty_charges(CosmicDutyLimit::Max1),
+        1
+    );
+    assert_eq!(
+        tracker.effective_cosmic_duty_charges(CosmicDutyLimit::Zero),
+        0
+    );
+    let clamped_s1 = tracker.solver_state_with_cosmic_limit(CosmicDutyLimit::Max1);
+    assert_eq!(clamped_s1.steady_hand_charges, 1);
+    assert_eq!(
+        tracker.state().steady_hand_charges,
+        2,
+        "clamping solver state must never mutate true tracked game charges"
+    );
+
+    // 2. Test 0-CP speculative rollback: Step 1 -> Step 2 initially looks like 0-CP StellarSteadyHand
+    //    (before CP HUD drops & without buff panel), then same-step delayed CP drop reveals Veneration (-18 CP).
+    let step2_delayed_cp = SynthesisObservation {
+        step: Some(2),
+        observed_buffs: None,
+        ..craft1_open.clone()
+    };
+    assert!(tracker.ingest_confirmed_observation(&step2_delayed_cp));
+    if tracker.last_transition_action().map(|(a, _)| a) == Some(ExpertAction::StellarSteadyHand) {
+        assert_eq!(tracker.cosmic_duty_used_in_craft(), 1);
+        let step2_cp_settled = SynthesisObservation {
+            step: Some(2),
+            cp: Some(ValuePair::new(650, 668)),
+            observed_buffs: Some(ObservedCraftingBuffs {
+                veneration: 4,
+                confidence: 0.94,
+                ..Default::default()
+            }),
+            ..craft1_open.clone()
+        };
+        assert!(tracker.ingest_confirmed_observation(&step2_cp_settled));
+        assert_eq!(
+            tracker.cosmic_duty_used_in_craft(),
+            0,
+            "delayed CP rollback of speculative StellarSteadyHand must restore used_in_craft to 0"
+        );
+        assert_eq!(tracker.state().steady_hand_charges, 2);
+    }
+
+    // 3. Genuine StellarSteadyHand cast at Step 2 -> Step 3 in Craft #1:
+    //    1 charge remains in-game (1/2), while Max1 per-craft budget is now exhausted (effective = 0).
+    let step3_ssh = SynthesisObservation {
+        step: Some(3),
+        cp: Some(ValuePair::new(650, 668)),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            veneration: 3,
+            cosmic_steady_hand: 5,
+            confidence: 0.95,
+            ..Default::default()
+        }),
+        ..craft1_open.clone()
+    };
+    assert!(tracker.ingest_confirmed_observation(&step3_ssh));
+    assert!(!tracker.sync_observed_duty_charges(1));
+    assert_eq!(tracker.state().steady_hand_charges, 1);
+    assert_eq!(tracker.cosmic_duty_used_in_craft(), 1);
+    assert_eq!(
+        tracker.effective_cosmic_duty_charges(CosmicDutyLimit::Max1),
+        0,
+        "after 1 cast under Max1, Craft #1 effective solver charges must clamp to 0 to preserve 2nd charge"
+    );
+    assert_eq!(
+        tracker
+            .solver_state_with_cosmic_limit(CosmicDutyLimit::Max1)
+            .steady_hand_charges,
+        0
+    );
+    assert_eq!(
+        tracker.state().steady_hand_charges,
+        1,
+        "true in-game charge count must stay 1"
+    );
+
+    // 4. Craft #1 finishes and Craft #2 opens with carried-over 1/2 charge on `_ActionContents`.
+    //    `sync_observed_duty_charges(1)` at Craft #2 opening MUST set baseline = 1 and keep used_in_craft = 0!
+    let closed_obs = SynthesisObservation {
+        window_open: false,
+        ..Default::default()
+    };
+    assert!(tracker.ingest_confirmed_observation(&closed_obs));
+    assert!(tracker.ingest_confirmed_observation(&craft1_open));
+    assert_eq!(tracker.cosmic_duty_used_in_craft(), 0);
+    assert_eq!(tracker.cosmic_duty_opening_baseline(), None);
+    assert!(
+        tracker.sync_observed_duty_charges(1),
+        "Craft #2 opening sync 2 -> 1 must report charge update for re-solve"
+    );
+    assert_eq!(tracker.cosmic_duty_opening_baseline(), Some(1));
+    assert_eq!(
+        tracker.cosmic_duty_used_in_craft(),
+        0,
+        "carried-over mission charge reduction (1/2 at Craft #2 opening) must NOT count as used_in_craft"
+    );
+    assert_eq!(tracker.state().steady_hand_charges, 1);
+    assert_eq!(
+        tracker.effective_cosmic_duty_charges(CosmicDutyLimit::Max1),
+        1,
+        "Craft #2 must receive the preserved 1 charge under Max1"
+    );
+
+    // 5. Even if Buff panel is occluded when Craft #2 spends its charge, `_ActionContents` dropping 1 -> 0
+    //    synchronizes used_in_craft = 1 and clamps effective charges to 0.
+    assert!(tracker.sync_observed_duty_charges(0));
+    assert_eq!(tracker.state().steady_hand_charges, 0);
+    assert_eq!(tracker.cosmic_duty_used_in_craft(), 1);
+    assert_eq!(
+        tracker.effective_cosmic_duty_charges(CosmicDutyLimit::Max1),
+        0
+    );
+
+    // 6. 0-step MaterialMiracle cast at Step 1 followed by window close & fresh Craft #2 opening resets used_in_craft.
+    let mut mm_spec = spec;
+    mm_spec.stellar_steady_hand_charges = 0;
+    mm_spec.material_miracle_charges = 2;
+    let mut mm_tracker = ExpertStateTracker::new(mm_spec.clone());
+    assert!(mm_tracker.ingest_confirmed_observation(&craft1_open));
+    let step1_mm = SynthesisObservation {
+        observed_buffs: Some(ObservedCraftingBuffs {
+            material_miracle: 45,
+            confidence: 0.95,
+            ..Default::default()
+        }),
+        ..craft1_open.clone()
+    };
+    assert!(mm_tracker.ingest_confirmed_observation(&step1_mm));
+    assert_eq!(mm_tracker.cosmic_duty_used_in_craft(), 1);
+    assert_eq!(
+        mm_tracker
+            .solver_state_with_cosmic_limit(CosmicDutyLimit::Max1)
+            .material_miracle_charges,
+        0
+    );
+    assert!(mm_tracker.ingest_confirmed_observation(&closed_obs));
+    assert!(mm_tracker.ingest_confirmed_observation(&craft1_open));
+    assert_eq!(
+        mm_tracker.cosmic_duty_used_in_craft(),
+        0,
+        "reopening a fresh unconsumed craft after Step-1 0-step skill quit must reset used_in_craft"
+    );
+}

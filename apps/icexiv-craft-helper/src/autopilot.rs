@@ -90,23 +90,20 @@ impl AutopilotUiStatus {
             Self::Standby => Some((
                 "自动待命",
                 AutopilotBadgeTone::Accent,
-                "自动挡已开启：模型推荐出一选且 FF14 处于前台时将自动执行".to_string(),
+                "游戏前台制作时自动执行推荐一选（需以管理员身份运行）".to_string(),
             )),
             Self::WaitingForeground { action } => Some((
                 "等待游戏前台",
                 AutopilotBadgeTone::Warning,
                 format!(
-                    "待执行一选「{}」：请切回 FF14 游戏窗口（仅在 FF14 处于前台时发送输入）",
+                    "待执行「{}」：切回游戏前台后自动触发（需以管理员身份运行）",
                     action.name_cn()
                 ),
             )),
             Self::WaitingMouseRelease { action } => Some((
                 "等待松开鼠标",
                 AutopilotBadgeTone::Warning,
-                format!(
-                    "待点击一选「{}」：检测到正在按住鼠标键，松开后自动点击热键栏并回位光标",
-                    action.name_cn()
-                ),
+                format!("待点击「{}」：松开鼠标按键后自动触发", action.name_cn()),
             )),
             Self::Dispatched {
                 step,
@@ -136,7 +133,7 @@ impl AutopilotUiStatus {
             Self::CraftFinished => Some((
                 "本炉已结束",
                 AutopilotBadgeTone::Progress,
-                "本炉制作已结束；手动点击「开始制作」开启下一炉后将继续自动执行".to_string(),
+                "本炉已结束，开启下一炉后继续自动执行".to_string(),
             )),
             Self::Blocked {
                 short_badge,
@@ -1608,32 +1605,50 @@ mod tests {
             let (_, out_on) = render_state_to_image(&mut s_on, w, h);
 
             let texts_on = collect_text_shapes(&out_on);
-            assert!(
-                texts_on.iter().any(|t| t.text == "自动挡"),
-                "{w}x{h}: Decision header must render '自动挡' switch label"
-            );
-            assert!(
-                texts_on.iter().any(|t| t.text == "等待游戏前台"),
-                "{w}x{h}: Decision header must render '等待游戏前台' status pill"
-            );
-
-            // Check zero text overlap on the header row
-            let hdr_y = texts_on
+            let t_mon = texts_on
+                .iter()
+                .find(|t| t.text == "实时监控")
+                .expect("实时监控");
+            let t_auto = texts_on
+                .iter()
+                .find(|t| t.text == "自动挡位")
+                .unwrap_or_else(|| panic!("{w}x{h}: Topbar must render '自动挡位' label"));
+            let t_wait = texts_on
+                .iter()
+                .find(|t| {
+                    if w >= 1000 {
+                        t.text == "等待游戏前台"
+                    } else {
+                        t.text == "等待游戏前台"
+                            || (t.text.starts_with("等待") && t.text.ends_with('…'))
+                    }
+                })
+                .unwrap_or_else(|| {
+                    panic!("{w}x{h}: Topbar must render '等待游戏前台' status pill")
+                });
+            let t_dec = texts_on
                 .iter()
                 .find(|t| t.text == "决策推荐")
-                .expect("决策推荐")
-                .rect
-                .center()
-                .y;
-            let row_texts: Vec<_> = texts_on
+                .expect("决策推荐");
+            assert!(
+                t_auto.rect.min.y > t_mon.rect.max.y && t_auto.rect.max.y < t_dec.rect.min.y,
+                "{w}x{h}: '自动挡位' must live inside topbar_card Row 2 (above decision_card)"
+            );
+            assert!(
+                (t_auto.rect.center().y - t_wait.rect.center().y).abs() <= 4.0,
+                "{w}x{h}: '自动挡位' and its status pill must align on topbar Row 2"
+            );
+
+            // Check zero text overlap across the entire topbar
+            let topbar_texts: Vec<_> = texts_on
                 .iter()
-                .filter(|t| (t.rect.center().y - hdr_y).abs() <= 10.0)
+                .filter(|t| t.rect.max.y < t_dec.rect.min.y)
                 .collect();
-            for (i, a) in row_texts.iter().enumerate() {
-                for b in &row_texts[(i + 1)..] {
+            for (i, a) in topbar_texts.iter().enumerate() {
+                for b in &topbar_texts[(i + 1)..] {
                     assert!(
                         !a.rect.shrink(1.0).intersects(b.rect.shrink(1.0)),
-                        "{w}x{h}: header overlap between {:?} ({:?}) and {:?} ({:?})",
+                        "{w}x{h}: topbar overlap between {:?} ({:?}) and {:?} ({:?})",
                         a.text,
                         a.rect,
                         b.text,
@@ -1642,9 +1657,9 @@ mod tests {
                 }
             }
 
-            // Decision card height must be invariant (<= 0.1px delta) between OFF and ON!
+            // Both Topbar and Decision card heights must be invariant (<= 0.1px delta) between OFF and ON!
             let min_full_w = (w as f32 - crate::ui::SIDEBAR_WIDTH) * 0.85;
-            let dec_h = |out: &eframe::egui::FullOutput| -> f32 {
+            let pane_card_heights = |out: &eframe::egui::FullOutput| -> (f32, f32) {
                 let mut cards: Vec<_> = collect_rect_shapes(out)
                     .into_iter()
                     .filter(|r| {
@@ -1652,19 +1667,19 @@ mod tests {
                             && r.stroke_color == p.border
                             && r.corner_radius == card_radius
                             && r.rect.min.x >= crate::ui::SIDEBAR_WIDTH
-                            && r.rect.height() >= 150.0
+                            && r.rect.height() >= 60.0
                             && r.rect.width() >= min_full_w
                     })
                     .map(|r| r.rect)
                     .collect();
                 cards.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
-                cards[0].height()
+                (cards[0].height(), cards[1].height())
             };
-            let h_off = dec_h(&out_off);
-            let h_on = dec_h(&out_on);
+            let (top_off, dec_off) = pane_card_heights(&out_off);
+            let (top_on, dec_on) = pane_card_heights(&out_on);
             assert!(
-                (h_off - h_on).abs() <= 0.1,
-                "{w}x{h}: toggling 自动挡 must cause 0px vertical shift (off={h_off:.2}, on={h_on:.2})"
+                (top_off - top_on).abs() <= 0.1 && (dec_off - dec_on).abs() <= 0.1,
+                "{w}x{h}: toggling 自动挡 must cause 0px vertical shift (top: {top_off:.2} vs {top_on:.2}, dec: {dec_off:.2} vs {dec_on:.2})"
             );
         }
 

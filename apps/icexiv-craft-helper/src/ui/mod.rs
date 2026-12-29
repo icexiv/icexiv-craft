@@ -947,13 +947,18 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
         );
     }
 
-    // Compact wrapped row: recipe category badge (preserving Item 822!) + buff chips
-    let has_cosmic_sh = state.live.cosmic_steady_hand_charges > 0
+    // Compact wrapped row: recipe category badge (preserving Item 822!) + actual duty charges + per-craft budget hint + buff chips
+    let has_cosmic_sh = (state.live.cosmic_steady_hand_charges > 0
+        || state.live.cosmic_steady_hand_max_charges > 0)
         && state
             .active_model
             .capabilities
             .supports_cosmic_steady_hand();
-    let has_material_miracle = state.live.material_miracle_charges > 0;
+    let has_material_miracle =
+        state.live.material_miracle_charges > 0 || state.live.material_miracle_max_charges > 0;
+    let cosmic_budget_hint = state
+        .live
+        .cosmic_budget_hint_cn(state.config.cosmic_duty_limit);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(3.5, 3.0);
         sidebar_compact_badge(
@@ -964,22 +969,64 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
             false,
         );
         if has_cosmic_sh {
+            let (fg, bg) = if state.live.cosmic_steady_hand_charges > 0 {
+                (p.accent_text, p.accent_soft)
+            } else {
+                (p.text_muted, p.surface)
+            };
             sidebar_compact_badge(
                 ui,
                 &format!("宇宙稳手 {}次", state.live.cosmic_steady_hand_charges),
-                p.accent_text,
-                p.accent_soft,
+                fg,
+                bg,
                 false,
-            );
+            )
+            .on_hover_text(format!(
+                "游戏内实际剩余总充能：{}/{} 次",
+                state.live.cosmic_steady_hand_charges,
+                state
+                    .live
+                    .cosmic_steady_hand_max_charges
+                    .max(state.live.cosmic_steady_hand_charges)
+            ));
         }
         if has_material_miracle {
+            let (fg, bg) = if state.live.material_miracle_charges > 0 {
+                (p.accent_text, p.accent_soft)
+            } else {
+                (p.text_muted, p.surface)
+            };
             sidebar_compact_badge(
                 ui,
                 &format!("奇迹之材 {}次", state.live.material_miracle_charges),
-                p.accent_text,
-                p.accent_soft,
+                fg,
+                bg,
                 false,
-            );
+            )
+            .on_hover_text(format!(
+                "游戏内实际剩余总充能：{}/{} 次",
+                state.live.material_miracle_charges,
+                state
+                    .live
+                    .material_miracle_max_charges
+                    .max(state.live.material_miracle_charges)
+            ));
+        }
+        if let Some(ref hint) = cosmic_budget_hint {
+            let eff_c = state
+                .live
+                .effective_cosmic_duty_charges_for(state.config.cosmic_duty_limit);
+            let (fg, bg) = if eff_c == 0 {
+                (p.warning_text, p.warning_bg)
+            } else {
+                (p.progress, p.progress_soft)
+            };
+            sidebar_compact_badge(ui, hint, fg, bg, false).on_hover_text(format!(
+                "单炉限定技限额：{}\n游戏实际剩余总充能：{} 次 · 本炉已用：{} 次 · 本炉求解器可用预算：{eff_c} 次",
+                state.config.cosmic_duty_limit.label_cn(),
+                state.live.observed_cosmic_duty_charges(),
+                state.live.cosmic_duty_used_in_craft,
+            ));
         }
         for buff in &state.live.active_buffs {
             sidebar_compact_badge(ui, buff, p.quality, p.quality_soft, false);

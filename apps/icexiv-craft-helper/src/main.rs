@@ -1189,6 +1189,7 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -1688,6 +1689,7 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -2073,6 +2075,7 @@ mod tests {
             pinned_spec: Some(init_spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -2312,6 +2315,7 @@ mod tests {
             pinned_spec: Some(init_spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -2474,6 +2478,7 @@ mod tests {
             pinned_spec: Some(init_spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -3220,26 +3225,38 @@ mod tests {
             "sidebar bottom text buttons must be replaced by header icon buttons"
         );
 
-        // 3. Overlay toggle switch has zero horizontal width jitter between OFF and ON
+        // 3. Overlay toggle hides `简洁 | 调试` when OFF, reveals it when ON, and causes 0px shift on Column 3 (`求解模型`)
         let mut live = AppState::audit_live_state(false, false);
         live.overlay_enabled = false;
         let (_, out_off) = render_audit::render_state_to_image(&mut live, 1180, 820);
-        let preset_x_off = render_audit::collect_text_shapes(&out_off)
-            .into_iter()
-            .find(|t| t.text == "简洁")
+        let texts_off = render_audit::collect_text_shapes(&out_off);
+        assert!(
+            texts_off
+                .iter()
+                .all(|t| t.text != "简洁" && t.text != "调试"),
+            "简洁 / 调试 must be hidden when 悬浮浮层 is OFF"
+        );
+        let model_x_off = texts_off
+            .iter()
+            .find(|t| t.text == "求解模型")
             .map(|t| t.rect.min.x)
-            .expect("preset toggle visible when overlay off");
+            .expect("求解模型 visible when overlay off");
 
         live.overlay_enabled = true;
         let (_, out_on) = render_audit::render_state_to_image(&mut live, 1180, 820);
-        let preset_x_on = render_audit::collect_text_shapes(&out_on)
-            .into_iter()
-            .find(|t| t.text == "简洁")
-            .map(|t| t.rect.min.x)
-            .expect("preset toggle visible when overlay on");
+        let texts_on = render_audit::collect_text_shapes(&out_on);
         assert!(
-            (preset_x_off - preset_x_on).abs() < 0.5,
-            "overlay toggle switch must not shift neighboring controls: off={preset_x_off}, on={preset_x_on}"
+            texts_on.iter().any(|t| t.text == "简洁") && texts_on.iter().any(|t| t.text == "调试"),
+            "简洁 / 调试 must appear when 悬浮浮层 is ON"
+        );
+        let model_x_on = texts_on
+            .iter()
+            .find(|t| t.text == "求解模型")
+            .map(|t| t.rect.min.x)
+            .expect("求解模型 visible when overlay on");
+        assert!(
+            (model_x_off - model_x_on).abs() < 0.5,
+            "toggling 悬浮浮层 (showing/hiding 简洁/调试) must not shift Column 3: off={model_x_off}, on={model_x_on}"
         );
 
         // 4. Multi-step history chart curves: proportional step X mapping, food CP normalization,
@@ -3458,6 +3475,7 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -4610,6 +4628,7 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -4724,6 +4743,7 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -5335,6 +5355,7 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -5492,6 +5513,7 @@ mod tests {
             pinned_spec: Some(cosmic_spec.clone()),
             speed_preference: craft_rl::SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: ffprofile::GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -5879,6 +5901,7 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::default(),
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -6154,21 +6177,21 @@ mod tests {
         }
         let label_none = texts_closed
             .iter()
-            .find(|t| t.text == "模型：" && t.rect.min.y < 80.0)
-            .expect("topbar must render '模型：' label");
+            .find(|t| t.text == "求解模型" && t.rect.min.y < 80.0)
+            .expect("topbar must render '求解模型' tile title");
         let combo_none = texts_closed
             .iter()
             .find(|t| t.text == "无" && t.rect.min.y < 80.0)
-            .expect("topbar unloaded combobox must render '无'");
+            .expect("topbar unloaded dropdown must render '无'");
         assert!(
             label_none.rect.max.x < combo_none.rect.min.x,
-            "模型： label ({:?}) must sit to the left of 无 combobox ({:?})",
+            "求解模型 label ({:?}) must sit to the left of 无 dropdown ({:?})",
             label_none.rect,
             combo_none.rect
         );
         assert!(
             (label_none.rect.center().y - combo_none.rect.center().y).abs() <= 4.0,
-            "模型： label and 无 combobox must be vertically centered: label={:?} combo={:?}",
+            "求解模型 label and 无 dropdown must be vertically centered: label={:?} combo={:?}",
             label_none.rect,
             combo_none.rect
         );
@@ -6199,8 +6222,8 @@ mod tests {
         let texts_narrow = render_audit::collect_text_shapes(&out_narrow);
         let label_narrow = texts_narrow
             .iter()
-            .find(|t| t.text == "模型：" && t.rect.min.y < 80.0)
-            .expect("narrow topbar must render '模型：'");
+            .find(|t| t.text == "求解模型" && t.rect.min.y < 80.0)
+            .expect("narrow topbar must render '求解模型'");
         let combo_narrow = texts_narrow
             .iter()
             .find(|t| t.text == "无" && t.rect.min.y < 80.0)
@@ -6220,8 +6243,8 @@ mod tests {
         let texts_dark = render_audit::collect_text_shapes(&out_dark);
         let label_dark = texts_dark
             .iter()
-            .find(|t| t.text == "模型：" && t.rect.min.y < 80.0)
-            .expect("dark topbar must render '模型：'");
+            .find(|t| t.text == "求解模型" && t.rect.min.y < 80.0)
+            .expect("dark topbar must render '求解模型'");
         let combo_dark = texts_dark
             .iter()
             .find(|t| t.text == loaded_badge && t.rect.min.y < 80.0)
@@ -6492,6 +6515,7 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -7320,10 +7344,10 @@ mod tests {
         );
         let b_rep_texts = render_audit::collect_text_shapes(&before_replay);
         let a_rep_texts = render_audit::collect_text_shapes(&after_replay);
-        let topbar_y_before = find_y(&b_rep_texts, "暂停监控");
-        let topbar_y_after = find_y(&a_rep_texts, "暂停监控");
-        let model_y_before = find_y(&b_rep_texts, "模型：");
-        let model_y_after = find_y(&a_rep_texts, "模型：");
+        let topbar_y_before = find_y(&b_rep_texts, "实时监控");
+        let topbar_y_after = find_y(&a_rep_texts, "实时监控");
+        let model_y_before = find_y(&b_rep_texts, "求解模型");
+        let model_y_after = find_y(&a_rep_texts, "求解模型");
         let chart_hdr_before = find_y(&b_rep_texts, "复盘走势");
         let chart_hdr_after = find_y(&a_rep_texts, "复盘走势");
         assert!(
@@ -7373,8 +7397,8 @@ mod tests {
         );
         let b_live_texts = render_audit::collect_text_shapes(&before_live);
         let a_live_texts = render_audit::collect_text_shapes(&after_live);
-        let live_top_before = find_y(&b_live_texts, "暂停监控");
-        let live_top_after = find_y(&a_live_texts, "暂停监控");
+        let live_top_before = find_y(&b_live_texts, "实时监控");
+        let live_top_after = find_y(&a_live_texts, "实时监控");
         let live_body_before = find_y(&b_live_texts, "进展 · 品质 · 胜率走势");
         let live_body_after = find_y(&a_live_texts, "进展 · 品质 · 胜率走势");
         assert!(
@@ -7399,8 +7423,8 @@ mod tests {
         );
         let b_nd_texts = render_audit::collect_text_shapes(&before_no_dat);
         let a_nd_texts = render_audit::collect_text_shapes(&after_no_dat);
-        let nd_top_before = find_y(&b_nd_texts, "暂停监控");
-        let nd_top_after = find_y(&a_nd_texts, "暂停监控");
+        let nd_top_before = find_y(&b_nd_texts, "实时监控");
+        let nd_top_after = find_y(&a_nd_texts, "实时监控");
         let nd_hero_before = find_y(&b_nd_texts, "坯料加工");
         let nd_hero_after = find_y(&a_nd_texts, "坯料加工");
         assert!(
@@ -7424,8 +7448,8 @@ mod tests {
         );
         let b_set_texts = render_audit::collect_text_shapes(&before_set);
         let a_set_texts = render_audit::collect_text_shapes(&after_set);
-        let set_top_before = find_y(&b_set_texts, "开始监控");
-        let set_top_after = find_y(&a_set_texts, "开始监控");
+        let set_top_before = find_y(&b_set_texts, "实时监控");
+        let set_top_after = find_y(&a_set_texts, "实时监控");
         let set_hdr_before = find_y(&b_set_texts, "返回实时助手");
         let set_hdr_after = find_y(&a_set_texts, "返回实时助手");
         let set_body_before = find_y(&b_set_texts, "匿名数据反馈");
@@ -7742,6 +7766,7 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -8585,6 +8610,7 @@ mod tests {
             pinned_spec: None,
             speed_preference: craft_rl::SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::default(),
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -9778,39 +9804,53 @@ mod tests {
                 stats_row.rect
             );
 
-            // Topbar: all controls on one row, strictly left-to-right non-overlapping
-            let t_pause = find_exact(&texts, "暂停监控");
+            // Topbar: borderless 3-column x 2-row flat settings grid (left label + left-floated control)
+            // Row 1 (3 cols): [实时监控 -> 制作中] | [悬浮浮层 -> 简洁 -> 调试] | [求解模型 -> Craft RL]
+            // Row 2 (2 cols): [自动挡位]           | [宇宙限定 -> 不限]
+            let t_mon = find_exact(&texts, "实时监控");
+            let t_status = find_exact(&texts, "制作中");
             let t_overlay = find_exact(&texts, "悬浮浮层");
             let t_clean = find_exact(&texts, "简洁");
             let t_debug = find_exact(&texts, "调试");
-            let t_status = find_exact(&texts, "制作中");
-            let t_model_lbl = find_exact(&texts, "模型：");
+            let t_model_lbl = find_exact(&texts, "求解模型");
             let t_model_val = find_prefix(&texts, "Craft RL");
-            let topbar_items = [
-                t_pause,
+            let topbar_r1 = [
+                t_mon,
+                t_status,
                 t_overlay,
                 t_clean,
                 t_debug,
-                t_status,
                 t_model_lbl,
                 t_model_val,
             ];
-            for pair in topbar_items.windows(2) {
+            for pair in topbar_r1.windows(2) {
                 assert!(
-                    pair[0].rect.max.x + 2.0 <= pair[1].rect.min.x,
-                    "{label}: topbar items overlapped: {:?} ({:?}) vs {:?} ({:?})",
-                    pair[0].text,
-                    pair[0].rect,
-                    pair[1].text,
-                    pair[1].rect
-                );
-                assert!(
-                    (pair[0].rect.center().y - pair[1].rect.center().y).abs() <= 4.0,
-                    "{label}: topbar items misaligned vertically: {:?} vs {:?}",
-                    pair[0].rect,
-                    pair[1].rect
+                    pair[0].rect.max.x + 1.5 <= pair[1].rect.min.x
+                        && (pair[0].rect.center().y - pair[1].rect.center().y).abs() <= 4.0,
+                    "{label}: topbar row1 misaligned/overlapped: {:?} vs {:?}",
+                    pair[0],
+                    pair[1]
                 );
             }
+            let t_autopilot = find_exact(&texts, "自动挡位");
+            let t_cosmic_lbl = find_exact(&texts, "宇宙限定");
+            let t_cosmic_val = find_exact(&texts, "不限");
+            let topbar_r2 = [t_autopilot, t_cosmic_lbl, t_cosmic_val];
+            for pair in topbar_r2.windows(2) {
+                assert!(
+                    pair[0].rect.max.x + 1.5 <= pair[1].rect.min.x
+                        && (pair[0].rect.center().y - pair[1].rect.center().y).abs() <= 4.0,
+                    "{label}: topbar row2 misaligned/overlapped: {:?} vs {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+            assert!(
+                t_autopilot.rect.min.y >= t_mon.rect.max.y + 3.0
+                    && (t_mon.rect.min.x - t_autopilot.rect.min.x).abs() <= 2.5
+                    && (t_overlay.rect.min.x - t_cosmic_lbl.rect.min.x).abs() <= 2.5,
+                "{label}: 3-col x 2-row borderless settings columns must align strictly on column left edges"
+            );
 
             // Flexible single-row Strategy Bar assertions (zero overlap, generous track >= 90px at 800x640!)
             let s_lbl = find_exact(&texts, "策略");
@@ -11264,10 +11304,12 @@ mod tests {
             "expected 6px red dot on sidebar gear button, dots={light_dots:?}"
         );
         assert!(
-            light_dots
-                .iter()
-                .any(|c| c.center.x > w as f32 - 80.0 && c.center.y <= 55.0),
-            "expected 6px red dot on top-right model selector button, dots={light_dots:?}"
+            light_dots.iter().any(|c| {
+                c.center.x >= model_badge_upd.rect.max.x
+                    && c.center.x <= model_badge_upd.rect.max.x + 110.0
+                    && c.center.y <= 55.0
+            }),
+            "expected 6px red dot on topbar model selector button, dots={light_dots:?}"
         );
         assert!(
             light_dots.iter().any(|c| {
@@ -11792,6 +11834,7 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -12012,6 +12055,7 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -12142,6 +12186,7 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -12319,6 +12364,7 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -12700,6 +12746,7 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -12843,6 +12890,7 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -13009,6 +13057,7 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: craft_session::CosmicDutyLimit::Unlimited,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -13680,5 +13729,471 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cosmic_duty_limit_pipeline_clamping_config_roundtrip_and_distinct_ui_hud_display() {
+        use crate::state::SettingsTab;
+        use craft_session::CosmicDutyLimit;
+        use vision::{
+            DutySteadyHandObservation, DutySteadyHandObservationSource, ExpBarReading,
+            SynthesisObservation, SynthesisWindowRois, ValuePair,
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "icexiv-cosmic-duty-limit-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp test dir");
+        let cfg_path = tmp_dir.join("config.json");
+
+        // 1. Legacy & future-unknown downgrade resilience + serde roundtrip
+        std::fs::write(&cfg_path, r#"{"theme_mode":"dark","speed_auto":false}"#)
+            .expect("write legacy");
+        let (legacy_cfg, warn_legacy) = AppConfig::load_from_with_report(&cfg_path);
+        assert!(warn_legacy.is_none());
+        assert_eq!(legacy_cfg.cosmic_duty_limit, CosmicDutyLimit::Unlimited);
+
+        std::fs::write(
+            &cfg_path,
+            r#"{"theme_mode":"dark","cosmic_duty_limit":"future_cap_99"}"#,
+        )
+        .expect("write unknown enum");
+        let (downgraded_cfg, warn_down) = AppConfig::load_from_with_report(&cfg_path);
+        assert!(warn_down.is_none());
+        assert_eq!(downgraded_cfg.theme_mode, config::ThemeMode::Dark);
+        assert_eq!(downgraded_cfg.cosmic_duty_limit, CosmicDutyLimit::Unlimited);
+
+        let mut app = AppState::audit_settings_state(false);
+        app.config_path = cfg_path.clone();
+        app.sim_mode = false;
+        app.update(Message::SetCosmicDutyLimit(CosmicDutyLimit::Max1));
+        assert_eq!(app.config.cosmic_duty_limit, CosmicDutyLimit::Max1);
+        let (reloaded_cfg, _) = AppConfig::load_from_with_report(&cfg_path);
+        assert_eq!(reloaded_cfg.cosmic_duty_limit, CosmicDutyLimit::Max1);
+
+        // 2. End-to-end 2-craft LiveCopilotPipeline shared-charge budget clamping
+        let mut profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5412,
+            control: 5260,
+            cp: 668,
+            manipulation: true,
+            splendorous_good_bonus: true,
+            ..CrafterProfile::default()
+        };
+        profile.set_specialist(false);
+        let mut cosmic_spec = craft_sim::damaged_waterway_component_preset(&profile);
+        cosmic_spec.stellar_steady_hand_charges = 2;
+
+        let mut pipeline = LiveCopilotPipeline::new(cosmic_spec.clone(), 0);
+        let mut worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile: profile.clone(),
+            pinned_spec: Some(cosmic_spec.clone()),
+            speed_preference: craft_rl::SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: CosmicDutyLimit::Zero,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 0,
+            reset_seq: 0,
+            local_api: None,
+        };
+
+        let open_obs = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(60, 60)),
+            progress: Some(ValuePair::new(0, cosmic_spec.max_progress)),
+            quality: Some(ValuePair::new(0, cosmic_spec.max_quality)),
+            cp: Some(ValuePair::new(668, 668)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(vision::ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.96,
+        };
+        let mk_duty = |charges: u8| {
+            Some(DutySteadyHandObservation {
+                layout_mode: ffprofile::DutyActionLayoutMode::Dual,
+                layout_confidence: 0.92,
+                observed_charges: Some(charges),
+                ocr_fraction: Some((charges, 2)),
+                icon_mean_saturation: if charges == 0 { 0.06 } else { 0.32 },
+                icon_mean_value: if charges == 0 { 0.30 } else { 0.60 },
+                icon_high_sat_ratio: if charges == 0 { 0.02 } else { 0.55 },
+                source: DutySteadyHandObservationSource::GreyedOutIcon,
+                confidence: 0.90,
+            })
+        };
+        let duty_2 = mk_duty(2);
+        let duty_1 = mk_duty(1);
+
+        // Under CosmicDutyLimit::Zero, true tracked charges stay 2 while effective solver budget is 0
+        // (and StellarSteadyHand is strictly illegal in recommendations).
+        let mut ts = 1_000u64;
+        let mut sample_zero = None;
+        for _ in 0..2 {
+            ts += 100;
+            sample_zero = Some(
+                pipeline
+                    .ingest_sample_with_duty(
+                        "test",
+                        "FFXIV",
+                        open_obs.clone(),
+                        None,
+                        None,
+                        duty_2,
+                        1.0,
+                        1.0,
+                        (1920, 1080),
+                        None,
+                        SynthesisWindowRois::default(),
+                        Some(true),
+                        ExpBarReading::default(),
+                        false,
+                        None,
+                        &worker_cfg,
+                        None,
+                        ts,
+                        None,
+                    )
+                    .expect("process zero-limit opening"),
+            );
+        }
+        let sample_zero = sample_zero.expect("sample_zero");
+        assert_eq!(sample_zero.tracked_state.steady_hand_charges, 2);
+        assert_eq!(sample_zero.cosmic_duty_used_in_craft, 0);
+        assert_eq!(sample_zero.cosmic_duty_effective_charges, 0);
+        let recs_zero = &sample_zero
+            .solve_output
+            .as_ref()
+            .expect("solve output under Zero")
+            .recommendations;
+        assert!(
+            recs_zero
+                .iter()
+                .all(|r| r.action != ExpertAction::StellarSteadyHand),
+            "CosmicDutyLimit::Zero must never recommend StellarSteadyHand"
+        );
+
+        // Live toggle Zero -> Max1 invalidates SolveConfigSignature without mutating solver_rev
+        let solve_starts = std::cell::Cell::new(0usize);
+        let on_solve = |_step: u16| solve_starts.set(solve_starts.get() + 1);
+        worker_cfg.cosmic_duty_limit = CosmicDutyLimit::Max1;
+        ts += 100;
+        let sample_max1_open = pipeline
+            .ingest_sample_with_duty(
+                "test",
+                "FFXIV",
+                open_obs.clone(),
+                None,
+                None,
+                duty_2,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                ts,
+                Some(&on_solve),
+            )
+            .expect("process max1 toggle");
+        assert_eq!(
+            solve_starts.get(),
+            1,
+            "switching cosmic_duty_limit must immediately trigger a fresh solve"
+        );
+        assert_eq!(sample_max1_open.tracked_state.steady_hand_charges, 2);
+        assert_eq!(sample_max1_open.cosmic_duty_effective_charges, 1);
+
+        // Cast StellarSteadyHand once in Craft #1 -> observed = 1, used_in_craft = 1, effective = 0
+        let step2_ssh = SynthesisObservation {
+            step: Some(2),
+            observed_buffs: Some(vision::ObservedCraftingBuffs {
+                cosmic_steady_hand: 5,
+                confidence: 0.95,
+                ..Default::default()
+            }),
+            ..open_obs.clone()
+        };
+        let mut sample_after_1 = None;
+        for _ in 0..2 {
+            ts += 120;
+            sample_after_1 = Some(
+                pipeline
+                    .ingest_sample_with_duty(
+                        "test",
+                        "FFXIV",
+                        step2_ssh.clone(),
+                        None,
+                        None,
+                        duty_1,
+                        1.0,
+                        1.0,
+                        (1920, 1080),
+                        None,
+                        SynthesisWindowRois::default(),
+                        Some(false),
+                        ExpBarReading::default(),
+                        false,
+                        None,
+                        &worker_cfg,
+                        None,
+                        ts,
+                        None,
+                    )
+                    .expect("process craft1 after 1st ssh"),
+            );
+        }
+        let sample_after_1 = sample_after_1.expect("sample_after_1");
+        assert_eq!(
+            sample_after_1.tracked_state.steady_hand_charges, 1,
+            "actual remaining game charges must remain 1"
+        );
+        assert_eq!(sample_after_1.cosmic_duty_used_in_craft, 1);
+        assert_eq!(
+            sample_after_1.cosmic_duty_effective_charges, 0,
+            "Max1 budget exhausted for Craft #1 -> solver effective charges must clamp to 0"
+        );
+        assert!(
+            sample_after_1
+                .solve_output
+                .as_ref()
+                .expect("solve after 1st ssh")
+                .recommendations
+                .iter()
+                .all(|r| r.action != ExpertAction::StellarSteadyHand),
+            "after hitting Max1 cap in Craft #1, solver must never spend the 2nd charge"
+        );
+
+        // Close Craft #1 briefly (<10s Suspended quick-restart path) and open Craft #2
+        // with carried-over 1/2 charge on `_ActionContents` (2 frames confirm new craft + 2nd open frame debounces 1/2)
+        let closed_obs = SynthesisObservation {
+            window_open: false,
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            ts += 120;
+            let _ = pipeline
+                .ingest_sample_with_duty(
+                    "test",
+                    "FFXIV",
+                    closed_obs.clone(),
+                    None,
+                    None,
+                    None,
+                    1.0,
+                    1.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    None,
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("close craft1");
+        }
+        let mut craft2_open_sample = None;
+        for _ in 0..3 {
+            ts += 120;
+            craft2_open_sample = Some(
+                pipeline
+                    .ingest_sample_with_duty(
+                        "test",
+                        "FFXIV",
+                        open_obs.clone(),
+                        None,
+                        None,
+                        duty_1,
+                        1.0,
+                        1.0,
+                        (1920, 1080),
+                        None,
+                        SynthesisWindowRois::default(),
+                        Some(true),
+                        ExpBarReading::default(),
+                        false,
+                        None,
+                        &worker_cfg,
+                        None,
+                        ts,
+                        None,
+                    )
+                    .expect("open craft2"),
+            );
+        }
+        let craft2_open_sample = craft2_open_sample.expect("craft2_open_sample");
+        assert_eq!(craft2_open_sample.tracked_state.steady_hand_charges, 1);
+        assert_eq!(
+            craft2_open_sample.cosmic_duty_used_in_craft, 0,
+            "Craft #2 must start with used_in_craft = 0 despite opening at 1/2 total charges"
+        );
+        assert_eq!(
+            craft2_open_sample.cosmic_duty_effective_charges, 1,
+            "Craft #2 must have 1 effective charge available for the solver"
+        );
+
+        // 3. Distinct Overlay readout (actual 1/2) vs HUD budget hint (本炉限1已满 / 本炉限1次)
+        //    + headless UI non-overlap & 0.0px vertical shift across all 4 limits
+        let mut ui_state = render_audit::build_fix821_overlay_comparison_state();
+        ui_state.config.cosmic_duty_limit = CosmicDutyLimit::Max1;
+        ui_state.live.cosmic_steady_hand_charges = 1;
+        ui_state.live.cosmic_steady_hand_max_charges = 2;
+        ui_state.live.cosmic_duty_used_in_craft = 1;
+        ui_state.live.cosmic_duty_effective_charges = 0;
+
+        let scene = ui_state.build_live_overlay_scene();
+        let has_true_key_reading = scene.items.iter().any(|it| {
+            it.layer == overlay_builders::LAYER_KEY_READINGS
+                && matches!(
+                    &it.primitive,
+                    overlay::OverlayPrimitive::Label { text, .. } if text.contains("1/2")
+                )
+        });
+        assert!(
+            has_true_key_reading,
+            "LAYER_KEY_READINGS must continue showing actual 1/2 in-game charge count"
+        );
+        let has_hud_budget_tag = scene.items.iter().any(|it| {
+            it.layer == overlay_builders::LAYER_CRAFT_HUD
+                && matches!(
+                    &it.primitive,
+                    overlay::OverlayPrimitive::HudStrip { metrics_line, .. }
+                        if metrics_line.contains("本炉限1已满")
+                )
+        });
+        assert!(
+            has_hud_budget_tag,
+            "LAYER_CRAFT_HUD must display per-craft budget tag '本炉限1已满' alongside metrics"
+        );
+
+        for (w, h) in [(1180u32, 780u32), (800u32, 640u32)] {
+            let mut baseline_chart_y: Option<f32> = None;
+            for (limit, used, obs_c, settling) in [
+                (CosmicDutyLimit::Unlimited, 0u8, 2u8, false),
+                (CosmicDutyLimit::Max1, 0u8, 2u8, false),
+                (CosmicDutyLimit::Max1, 1u8, 1u8, false),
+                (CosmicDutyLimit::Max1, 1u8, 1u8, true),
+                (CosmicDutyLimit::Zero, 0u8, 2u8, false),
+            ] {
+                let mut s = AppState::audit_live_state(false, false);
+                s.config.cosmic_duty_limit = limit;
+                s.live.cosmic_steady_hand_charges = obs_c;
+                s.live.cosmic_steady_hand_max_charges = 2;
+                s.live.cosmic_duty_used_in_craft = used;
+                s.live.cosmic_duty_effective_charges = limit.effective_charges(obs_c, used);
+                s.live.is_settling = settling;
+                let (_, out) = render_audit::render_state_to_image(&mut s, w, h);
+                let texts = render_audit::collect_text_shapes(&out);
+                assert!(
+                    texts
+                        .iter()
+                        .any(|t| t.text == format!("宇宙稳手 {obs_c}次")),
+                    "sidebar must keep showing actual total charges '宇宙稳手 {obs_c}次' ({w}x{h})"
+                );
+                if let Some(expected_hint) = limit.format_budget_hint_cn(obs_c, used) {
+                    assert!(
+                        texts.iter().any(|t| t.text == expected_hint),
+                        "sidebar must also show distinct per-craft budget badge '{expected_hint}' ({w}x{h})"
+                    );
+                }
+                for (i, a) in texts.iter().enumerate() {
+                    for b in &texts[(i + 1)..] {
+                        let ra = a.rect.shrink(1.0);
+                        let rb = b.rect.shrink(1.0);
+                        if ra.is_positive() && rb.is_positive() && ra.intersects(rb) {
+                            panic!(
+                                "Live cosmic limit overlap ({w}x{h}, {limit:?}, used={used}, settling={settling}): {:?} ({:?}) and {:?} ({:?})",
+                                a.text, a.rect, b.text, b.rect
+                            );
+                        }
+                    }
+                }
+                let chart_y = texts
+                    .iter()
+                    .find(|t| t.text.contains("胜率走势"))
+                    .map(|t| t.rect.min.y)
+                    .expect("trend chart header");
+                if let Some(prev_y) = baseline_chart_y {
+                    assert!(
+                        (chart_y - prev_y).abs() <= 0.1,
+                        "decision_card height must remain strictly invariant ({w}x{h}: {chart_y} vs {prev_y})"
+                    );
+                } else {
+                    baseline_chart_y = Some(chart_y);
+                }
+            }
+        }
+
+        // Topbar panel ComboBox audit (moved into topbar_card Row 2 alongside 自动挡, above 决策推荐)
+        // + confirm removed from SettingsTab::Model
+        let mut home_non_cosmic = AppState::audit_live_state(false, false);
+        home_non_cosmic.config.cosmic_duty_limit = CosmicDutyLimit::Unlimited;
+        let (_, out_home) = render_audit::render_state_to_image(&mut home_non_cosmic, 1180, 780);
+        let home_texts = render_audit::collect_text_shapes(&out_home);
+        let t_mon = home_texts
+            .iter()
+            .find(|t| t.text == "实时监控")
+            .expect("实时监控");
+        let t_dec = home_texts
+            .iter()
+            .find(|t| t.text == "决策推荐")
+            .expect("决策推荐");
+        let t_cosmic = home_texts
+            .iter()
+            .find(|t| t.text == "宇宙限定")
+            .expect("Topbar must display '宇宙限定' flat setting item");
+        assert!(
+            t_cosmic.rect.min.y > t_mon.rect.max.y && t_cosmic.rect.max.y < t_dec.rect.min.y,
+            "'宇宙限定' item must sit inside topbar_card Row 3 above '决策推荐'"
+        );
+        let t_unlimited = home_texts
+            .iter()
+            .find(|t| t.text == "不限" && t.rect.max.y < t_dec.rect.min.y)
+            .expect("Topbar must display '不限' selected value in unified dropdown");
+        let (_, out_cosmic_open) = render_audit::render_state_with_click_to_image(
+            &mut home_non_cosmic,
+            1180,
+            780,
+            t_unlimited.rect.center(),
+        );
+        let open_texts = render_audit::collect_text_shapes(&out_cosmic_open);
+        for opt_lbl in ["限用 1 次", "限用 2 次", "本次不用 (0次)"] {
+            assert!(
+                open_texts.iter().any(|t| t.text == opt_lbl),
+                "opened cosmic dropdown must list '{opt_lbl}'"
+            );
+        }
+
+        let mut settings_state = AppState::audit_settings_state(false);
+        settings_state.settings_tab = SettingsTab::Model;
+        settings_state.config.cosmic_duty_limit = CosmicDutyLimit::Max1;
+        let (_, out_settings) = render_audit::render_state_to_image(&mut settings_state, 1180, 780);
+        let settings_texts = render_audit::collect_text_shapes(&out_settings);
+        assert!(
+            !settings_texts
+                .iter()
+                .any(|t| t.text == "宇宙探索限定技单炉限额"),
+            "Cosmic duty limit card must be moved out of SettingsTab::Model onto Home decision card"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

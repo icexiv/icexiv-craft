@@ -1746,6 +1746,7 @@ pub fn toggle_switch(
 }
 
 /// Compact 20px-tall pill toggle switch designed for 22px card header rows (0.0px vertical shift).
+#[allow(dead_code)]
 pub fn compact_toggle_switch(
     ui: &mut egui::Ui,
     id_salt: &str,

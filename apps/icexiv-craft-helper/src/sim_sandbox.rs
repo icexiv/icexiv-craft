@@ -13,7 +13,7 @@ use craft_rl::{
     CollectibleGoalMode, ExpertOnlineSolver, ExpertSolveOutput, ExpertSolverConfig,
     ExpertSolverEngine, MlpPolicyValueEvaluator, SpeedPreferenceMode,
 };
-use craft_session::normal_750_recipe_preset;
+use craft_session::{CosmicDutyLimit, normal_750_recipe_preset};
 use craft_sim::{
     ActionOutcome, CraftCondition, CrafterProfile, DoHJob, ExpertAction, ExpertRecipeSpec,
     ExpertSim, ExpertState, STANDARD_CONDITIONS_FLAG, conditions_flag_for_rlvl,
@@ -143,6 +143,8 @@ pub struct SimSandbox {
     pub last_solve: Option<ExpertSolveOutput>,
     pub hidden_hotbar_actions: HashSet<ExpertAction>,
     pub collectible_goal_mode: CollectibleGoalMode,
+    pub cosmic_duty_limit: CosmicDutyLimit,
+    pub cosmic_duty_used_in_craft: u8,
     cached_solver: Option<CachedSimSolver>,
     chart_points: Vec<ChartPoint>,
     steps_history: Vec<HistoryStep>,
@@ -162,6 +164,8 @@ impl SimSandbox {
             last_solve: None,
             hidden_hotbar_actions: HashSet::new(),
             collectible_goal_mode: CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: CosmicDutyLimit::Unlimited,
+            cosmic_duty_used_in_craft: 0,
             cached_solver: None,
             chart_points: Vec::new(),
             steps_history: Vec::new(),
@@ -251,11 +255,14 @@ impl SimSandbox {
                 ),
             });
         }
+        let solver_state = self
+            .cosmic_duty_limit
+            .clamp_solver_state(state, self.cosmic_duty_used_in_craft);
         self.cached_solver
             .as_ref()
             .expect("sim solver initialized")
             .solver
-            .solve(state, spec)
+            .solve(&solver_state, spec)
     }
 
     fn step_sim_once(
@@ -272,6 +279,12 @@ impl SimSandbox {
             .conditions
             .sample_next_for_action(state, action, u_cond);
         let outcome = ExpertSim::apply_step(state, spec, action, succeeded, next_cond)?;
+        if matches!(
+            action,
+            ExpertAction::StellarSteadyHand | ExpertAction::MaterialMiracle
+        ) {
+            self.cosmic_duty_used_in_craft = self.cosmic_duty_used_in_craft.saturating_add(1);
+        }
         Some((outcome, next_cond))
     }
 
@@ -299,6 +312,7 @@ impl SimSandbox {
         self.scene = scene;
         self.hidden_hotbar_actions.clear();
         self.recorded_terminal = false;
+        self.cosmic_duty_used_in_craft = 0;
         self.reset_solver_search_cache();
 
         match scene {
@@ -363,9 +377,11 @@ impl SimSandbox {
         self.recipe_kind = kind;
         self.hidden_hotbar_actions.clear();
         self.recorded_terminal = false;
+        self.cosmic_duty_used_in_craft = 0;
         self.reset_solver_search_cache();
         self.started_at = unix_now_secs();
         self.started_ms = unix_timestamp_ms();
+        self.cosmic_duty_used_in_craft = 0;
         self.chart_points.clear();
         self.steps_history.clear();
 
@@ -572,6 +588,7 @@ impl SimSandbox {
     ) {
         self.started_at = unix_now_secs();
         self.started_ms = unix_timestamp_ms();
+        self.cosmic_duty_used_in_craft = 0;
         self.chart_points.clear();
         self.steps_history.clear();
 
@@ -697,6 +714,7 @@ impl SimSandbox {
     ) {
         self.started_at = unix_now_secs();
         self.started_ms = unix_timestamp_ms();
+        self.cosmic_duty_used_in_craft = 0;
         self.chart_points.clear();
         self.steps_history.clear();
 
@@ -843,6 +861,13 @@ impl SimSandbox {
                 .is_some_and(|r| r.is_cosmic);
         let recipe_category = RecipeCategory::from_spec(spec, is_cosmic_recipe);
 
+        let observed_cosmic = if spec.stellar_steady_hand_charges > 0 {
+            st.steady_hand_charges
+        } else if spec.material_miracle_charges > 0 {
+            st.material_miracle_charges
+        } else {
+            0
+        };
         let mut live = LiveCraftView {
             monitoring: true,
             window_connected: true,
@@ -870,6 +895,10 @@ impl SimSandbox {
             cosmic_steady_hand_max_charges: spec.stellar_steady_hand_charges,
             material_miracle_charges: st.material_miracle_charges,
             material_miracle_max_charges: spec.material_miracle_charges,
+            cosmic_duty_used_in_craft: self.cosmic_duty_used_in_craft,
+            cosmic_duty_effective_charges: self
+                .cosmic_duty_limit
+                .effective_charges(observed_cosmic, self.cosmic_duty_used_in_craft),
             duty_action_layout_mode: ffprofile::DutyActionLayoutMode::Dual,
             step: st.step,
             condition: st.condition,

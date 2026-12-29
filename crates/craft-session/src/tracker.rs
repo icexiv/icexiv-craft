@@ -245,9 +245,13 @@ pub struct ExpertStateTracker {
     joined_mid_craft: bool,
     join_step: u16,
     efficiency_alert: Option<EfficiencyCalibrationAlert>,
-    /// 记录最近一次推测出 0-CP 技能（「绝技」或「宇宙稳手」）前的状态快照，
+    /// 记录最近一次推测出 0-CP 技能（「绝技」或「宇宙稳手」）前的状态快照与本炉已用限定技计数，
     /// 若下一帧同工次内 CP 延迟下降（HUD 异步刷新）或 Buff 面板明确否定，可自动回滚误判并恢复充能。
-    speculative_zero_cp_prev: Option<(ExpertAction, ExpertState)>,
+    speculative_zero_cp_prev: Option<(ExpertAction, ExpertState, u8)>,
+    /// 本炉开局首次由 `_ActionContents` 防抖确认的任务剩余总充能基线（用于区分跨炉继承减少与本炉实际消耗）
+    cosmic_duty_opening_baseline: Option<u8>,
+    /// 本炉内已实际施放的宇宙探索限定技能次数（「宇宙稳手」/「奇迹之材」）
+    cosmic_duty_used_in_craft: u8,
     /// 当前是否处于已开搓的 `Active` 同炉锁定期（锁定配方上下限并启用全部 4 条物理硬不变量）
     session_active_locked: bool,
     /// 待 2 帧确认的正向大工次跳变 `(raw_step, progress, quality, durability, cp)`
@@ -275,6 +279,8 @@ impl ExpertStateTracker {
             join_step: 1,
             efficiency_alert: None,
             speculative_zero_cp_prev: None,
+            cosmic_duty_opening_baseline: None,
+            cosmic_duty_used_in_craft: 0,
             session_active_locked: false,
             pending_large_step_jump: None,
             pending_new_craft_streak: 0,
@@ -333,6 +339,97 @@ impl ExpertStateTracker {
     /// 手动微调当前奇迹之材 Buff 剩余秒数（供诊断抽屉纠偏）
     pub fn set_material_miracle_left(&mut self, left: u8) {
         self.state.material_miracle_left = left.min(45);
+    }
+
+    /// 返回本炉内已消耗的宇宙探索限定技能次数（「宇宙稳手」/「奇迹之材」）。
+    pub fn cosmic_duty_used_in_craft(&self) -> u8 {
+        self.cosmic_duty_used_in_craft
+    }
+
+    /// 返回本炉首次由 `_ActionContents` 防抖确认的任务剩余总充能基线。
+    pub fn cosmic_duty_opening_baseline(&self) -> Option<u8> {
+        self.cosmic_duty_opening_baseline
+    }
+
+    /// 返回当前配方下游戏内实际追踪到的宇宙探索限定技剩余总充能次数（无宇宙限定技时返回 `0`）。
+    pub fn observed_cosmic_duty_charges(&self) -> u8 {
+        if self.spec.stellar_steady_hand_charges > 0 {
+            self.state.steady_hand_charges
+        } else if self.spec.material_miracle_charges > 0 {
+            self.state.material_miracle_charges
+        } else {
+            0
+        }
+    }
+
+    /// 返回按 `limit` 本炉剩余限额钳位后的求解器有效可用充能次数：
+    /// `effective_charges = min(observed_charges, per_craft_limit.saturating_sub(used_in_craft))`。
+    pub fn effective_cosmic_duty_charges(&self, limit: crate::CosmicDutyLimit) -> u8 {
+        limit.effective_charges(
+            self.observed_cosmic_duty_charges(),
+            self.cosmic_duty_used_in_craft,
+        )
+    }
+
+    /// 构造供在线求解器使用的状态副本（仅按本炉剩余限额钳位 `steady_hand_charges` / `material_miracle_charges`，
+    /// 绝不篡改 `self.state()` 中反映游戏内真实剩余总充能的读数）。
+    pub fn solver_state_with_cosmic_limit(&self, limit: crate::CosmicDutyLimit) -> ExpertState {
+        limit.clamp_solver_state(&self.state, self.cosmic_duty_used_in_craft)
+    }
+
+    /// 由 `_ActionContents` 任务指令 1（宇宙稳手 / 奇迹之材，互斥）防抖读数同步真实剩余总充能：
+    /// - 首次读数建立本炉开局充能基线（例如第 2 炉开局读到 `1/2`，基线记为 `1`、`used_in_craft` 保持 `0`）；
+    /// - 后续同炉内若读数较开局基线下降，自动向上对齐 `used_in_craft = max(used_in_craft, baseline - obs_c)`，
+    ///   确保即使 Buff 面板受遮挡也能准确累计本炉消耗；
+    /// - 返回真实剩余总充能或本炉已用计数是否发生变化（用于触发重求解）。
+    pub fn sync_observed_duty_charges(&mut self, obs_charges: u8) -> bool {
+        let ssh_max = self.spec.stellar_steady_hand_charges;
+        let mm_max = self.spec.material_miracle_charges;
+        let recipe_max = ssh_max.max(mm_max);
+        if recipe_max == 0 {
+            return false;
+        }
+        let obs_c = obs_charges.min(recipe_max);
+        let prev_used = self.cosmic_duty_used_in_craft;
+        let mut charges_changed = false;
+
+        if ssh_max > 0 && self.state.steady_hand_charges != obs_c {
+            self.state.steady_hand_charges = obs_c;
+            charges_changed = true;
+        } else if ssh_max == 0 && mm_max > 0 && self.state.material_miracle_charges != obs_c {
+            self.state.material_miracle_charges = obs_c;
+            charges_changed = true;
+        }
+
+        match self.cosmic_duty_opening_baseline {
+            None => {
+                let base = obs_c
+                    .saturating_add(self.cosmic_duty_used_in_craft)
+                    .min(recipe_max);
+                self.cosmic_duty_opening_baseline = Some(base);
+            }
+            Some(base) => {
+                if obs_c > base && self.cosmic_duty_used_in_craft == 0 {
+                    self.cosmic_duty_opening_baseline = Some(obs_c);
+                } else {
+                    let visual_used = base.saturating_sub(obs_c);
+                    if visual_used > self.cosmic_duty_used_in_craft {
+                        self.cosmic_duty_used_in_craft = visual_used;
+                    }
+                }
+            }
+        }
+
+        charges_changed || self.cosmic_duty_used_in_craft != prev_used
+    }
+
+    fn note_cosmic_duty_action(&mut self, action: ExpertAction) {
+        if matches!(
+            action,
+            ExpertAction::StellarSteadyHand | ExpertAction::MaterialMiracle
+        ) {
+            self.cosmic_duty_used_in_craft = self.cosmic_duty_used_in_craft.saturating_add(1);
+        }
     }
 
     pub fn history(&self) -> &[InferredStep] {
@@ -473,6 +570,18 @@ impl ExpertStateTracker {
         self.last_window_open = window_open;
         self.efficiency_alert = efficiency_alert;
         self.speculative_zero_cp_prev = None;
+        self.cosmic_duty_used_in_craft = self
+            .history
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.action,
+                    ExpertAction::StellarSteadyHand | ExpertAction::MaterialMiracle
+                )
+            })
+            .count()
+            .min(usize::from(u8::MAX)) as u8;
+        self.cosmic_duty_opening_baseline = None;
     }
 
     /// 一键重置为开炉初始状态
@@ -494,6 +603,8 @@ impl ExpertStateTracker {
         self.quality_verified_non_good = false;
         self.efficiency_alert = None;
         self.speculative_zero_cp_prev = None;
+        self.cosmic_duty_opening_baseline = None;
+        self.cosmic_duty_used_in_craft = 0;
         self.session_active_locked = false;
         self.pending_large_step_jump = None;
         self.pending_new_craft_streak = 0;
@@ -884,7 +995,16 @@ impl ExpertStateTracker {
                 .is_some_and(|d| d.max > 0 && d.current == d.max)
             && obs.observed_buffs.as_ref().is_none_or(|b| b.is_empty());
         let restarted = obs_step <= 1
-            && (self.state.step > 1 || self.state.progress > 0 || self.state.quality > 0);
+            && (self.state.step > 1
+                || self.state.progress > 0
+                || self.state.quality > 0
+                || (was_closed
+                    && is_unconsumed_opening
+                    && obs
+                        .observed_buffs
+                        .as_ref()
+                        .is_some_and(|b| b.is_high_confidence() && b.is_empty())
+                    && (!self.history.is_empty() || self.cosmic_duty_used_in_craft > 0)));
         let lock_opening_cp =
             obs_step == 1 || ((was_closed || recipe_changed || restarted) && is_unconsumed_opening);
 
@@ -974,17 +1094,20 @@ impl ExpertStateTracker {
                     (None, None) => None,
                 };
 
+                let prev_cosmic_used = self.cosmic_duty_used_in_craft;
                 if let Some((best_step, next_state)) = chosen {
                     if matches!(
                         best_step.action,
                         ExpertAction::TrainedPerfection | ExpertAction::StellarSteadyHand
                     ) {
-                        self.speculative_zero_cp_prev = Some((best_step.action, prev_state));
+                        self.speculative_zero_cp_prev =
+                            Some((best_step.action, prev_state, prev_cosmic_used));
                     }
                     let act = best_step.action;
                     let conf = best_step.confidence;
                     let succ = best_step.succeeded;
                     self.state = next_state;
+                    self.note_cosmic_duty_action(act);
                     self.history.push(best_step);
                     self.last_transition_action = Some((act, conf));
                     self.last_transition_succeeded = Some(succ);
@@ -1001,10 +1124,18 @@ impl ExpertStateTracker {
                 {
                     // 当面板/食物/职业或未收录配方估算 rLvl 导致 Δprogress/Δquality 与模型偏差较大
                     // （残差 > 140）时，利用精确的 (Δdur, Δcp, 进展/品质方向) 仍可锁定真实技能并完成在线校准。
+                    if matches!(
+                        struct_step.action,
+                        ExpertAction::TrainedPerfection | ExpertAction::StellarSteadyHand
+                    ) {
+                        self.speculative_zero_cp_prev =
+                            Some((struct_step.action, prev_state, prev_cosmic_used));
+                    }
                     let act = struct_step.action;
                     let conf = struct_step.confidence;
                     let succ = struct_step.succeeded;
                     self.state = next_state;
+                    self.note_cosmic_duty_action(act);
                     self.history.push(struct_step);
                     self.last_transition_action = Some((act, conf));
                     self.last_transition_succeeded = Some(succ);
@@ -1023,12 +1154,14 @@ impl ExpertStateTracker {
         } else if obs_step == self.state.step {
             // 若上一帧工次递增时因 CP HUD 延迟刷新被误判为 0 蓝的「绝技」或「宇宙稳手」，而本帧同工次内 CP 补降，
             // 自动回滚该误判并恢复充能，再按真实 CP 差值重匹配（例如「崇敬」「改革」「掌握」「阔步」）。
-            if let Some((spec_act, prev_before_zero_cp)) = self.speculative_zero_cp_prev
+            if let Some((spec_act, prev_before_zero_cp, prev_used_before_zero_cp)) =
+                self.speculative_zero_cp_prev
                 && let Some(c) = obs.cp
                 && (c.current as u16) < prev_before_zero_cp.cp
             {
                 self.speculative_zero_cp_prev = None;
                 self.state = prev_before_zero_cp;
+                self.cosmic_duty_used_in_craft = prev_used_before_zero_cp;
                 if self.history.last().is_some_and(|h| h.action == spec_act) {
                     self.history.pop();
                 }
@@ -1037,6 +1170,7 @@ impl ExpertStateTracker {
                     let conf = revised_step.confidence;
                     let succ = revised_step.succeeded;
                     self.state = revised_state;
+                    self.note_cosmic_duty_action(act);
                     self.history.push(revised_step);
                     self.last_transition_action = Some((act, conf));
                     self.last_transition_succeeded = Some(succ);
@@ -1127,6 +1261,12 @@ impl ExpertStateTracker {
     /// - 高置信整面板可读（含空面板）：全量对齐所有可见 Buff（彻底根治猜错崇敬/改革、CP 延迟漏判与中途接入漂移）；
     /// - 局部槽位受遮挡（存在未识别槽位）：仅同步已高置信读出的具体槽位，不盲目清零其余 Buff。
     fn sync_observed_buffs(&mut self, ob: &ObservedCraftingBuffs) {
+        let already_matched_ssh = self
+            .last_transition_action
+            .is_some_and(|(a, _)| a == ExpertAction::StellarSteadyHand);
+        let already_matched_mm = self
+            .last_transition_action
+            .is_some_and(|(a, _)| a == ExpertAction::MaterialMiracle);
         let prev_innovation = self.state.buffs.innovation;
         if ob.is_high_confidence() {
             let prev_steady_left = self.state.steady_hand_left;
@@ -1165,27 +1305,32 @@ impl ExpertStateTracker {
                 }
             }
             if obs_steady == 0 {
-                // 若上一帧仅靠 0-CP 猜了「宇宙稳手」，而本帧高置信 Buff 面板无此状态，撤销误扣的充能
-                if let Some((ExpertAction::StellarSteadyHand, prev_st)) =
+                // 若上一帧仅靠 0-CP 猜了「宇宙稳手」，而本帧高置信 Buff 面板无此状态，撤销误扣的充能与本炉已用计数
+                if let Some((ExpertAction::StellarSteadyHand, prev_st, prev_used)) =
                     self.speculative_zero_cp_prev
                 {
                     self.state.steady_hand_charges = prev_st.steady_hand_charges;
+                    self.cosmic_duty_used_in_craft = prev_used;
                 }
                 self.state.steady_hand_left = 0;
             } else {
-                // Buff 面板新出现「宇宙稳手」或回合数向上刷新（且单步推断未提前扣减）时自动扣减 1 次充能
-                if obs_steady > prev_steady_left {
+                // Buff 面板新出现「宇宙稳手」或回合数向上刷新（且本帧单步推断尚未扣减）时自动扣减 1 次充能并计入本炉消耗
+                if !already_matched_ssh && obs_steady > prev_steady_left {
                     self.state.steady_hand_charges =
                         self.state.steady_hand_charges.saturating_sub(1);
+                    self.cosmic_duty_used_in_craft =
+                        self.cosmic_duty_used_in_craft.saturating_add(1);
                 }
                 self.state.steady_hand_left = obs_steady;
             }
             if obs_miracle == 0 {
                 self.state.material_miracle_left = 0;
             } else {
-                if prev_miracle_left == 0 {
+                if !already_matched_mm && prev_miracle_left == 0 {
                     self.state.material_miracle_charges =
                         self.state.material_miracle_charges.saturating_sub(1);
+                    self.cosmic_duty_used_in_craft =
+                        self.cosmic_duty_used_in_craft.saturating_add(1);
                 }
                 self.state.material_miracle_left = obs_miracle;
             }
@@ -1271,9 +1416,11 @@ impl ExpertStateTracker {
                 }
                 CraftingBuffKind::CosmicSteadyHand => {
                     let obs_v = slot.value.unwrap_or(1).clamp(1, 5);
-                    if obs_v > self.state.steady_hand_left {
+                    if !already_matched_ssh && obs_v > self.state.steady_hand_left {
                         self.state.steady_hand_charges =
                             self.state.steady_hand_charges.saturating_sub(1);
+                        self.cosmic_duty_used_in_craft =
+                            self.cosmic_duty_used_in_craft.saturating_add(1);
                     }
                     self.state.steady_hand_left = obs_v;
                 }
@@ -1284,9 +1431,11 @@ impl ExpertStateTracker {
                 }
                 CraftingBuffKind::MaterialMiracle => {
                     let obs_v = slot.value.unwrap_or(1).clamp(1, 45);
-                    if self.state.material_miracle_left == 0 {
+                    if !already_matched_mm && self.state.material_miracle_left == 0 {
                         self.state.material_miracle_charges =
                             self.state.material_miracle_charges.saturating_sub(1);
+                        self.cosmic_duty_used_in_craft =
+                            self.cosmic_duty_used_in_craft.saturating_add(1);
                     }
                     self.state.material_miracle_left = obs_v;
                 }
@@ -1946,6 +2095,7 @@ impl ExpertStateTracker {
                 self.state.material_miracle_left = mm_secs.min(45);
                 self.state.material_miracle_charges =
                     self.state.material_miracle_charges.saturating_sub(1);
+                self.cosmic_duty_used_in_craft = self.cosmic_duty_used_in_craft.saturating_add(1);
                 self.state.buffs.combo = craft_sim::ExpertCombo::None;
                 self.history.push(InferredStep {
                     from_step: self.state.step,

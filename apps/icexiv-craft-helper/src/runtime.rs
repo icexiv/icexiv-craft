@@ -17,10 +17,11 @@ use craft_rl::{
     ExpertSolverEngine, MlpPolicyValueEvaluator, SpeedPreferenceMode,
 };
 use craft_session::{
-    ActionConfidence, CraftSessionMachine, EfficiencyCalibrationAlert, ExpertStateTracker,
-    LimitsDecision, RecipeLimitsStabilizer, SessionInput, SessionPersistOp, SessionPhase,
-    SessionSnapshot, SessionTopAction, SessionTransition, identify_recipe_from_limits_with_layout,
-    identify_recipe_from_pq_with_layout, is_true_opening_state, reset_observed_cp_debounce,
+    ActionConfidence, CosmicDutyLimit, CraftSessionMachine, EfficiencyCalibrationAlert,
+    ExpertStateTracker, LimitsDecision, RecipeLimitsStabilizer, SessionInput, SessionPersistOp,
+    SessionPhase, SessionSnapshot, SessionTopAction, SessionTransition,
+    identify_recipe_from_limits_with_layout, identify_recipe_from_pq_with_layout,
+    is_true_opening_state, reset_observed_cp_debounce,
 };
 use craft_sim::{
     CraftCondition, CraftSessionOutcome, CrafterProfile, DoHJob, ExpertAction, ExpertRecipeSpec,
@@ -257,6 +258,7 @@ pub struct SharedWorkerConfig {
     pub pinned_spec: Option<ExpertRecipeSpec>,
     pub speed_preference: SpeedPreferenceMode,
     pub collectible_goal_mode: CollectibleGoalMode,
+    pub cosmic_duty_limit: CosmicDutyLimit,
     pub calibration: GeometryCalibration,
     pub capture_backend_preference: CaptureBackendPreference,
     pub snapshot: Option<FfxivProfileSnapshot>,
@@ -291,6 +293,8 @@ pub struct RuntimeSamplePayload {
     pub duty_action_layout_mode: DutyActionLayoutMode,
     #[allow(dead_code)]
     pub duty_steady_hand: Option<DutySteadyHandObservation>,
+    pub cosmic_duty_used_in_craft: u8,
+    pub cosmic_duty_effective_charges: u8,
     /// True once a real recipe has been pinned or identified from live observation limits
     /// (prevents cold-start placeholder specs from ever leaking into solver or UI).
     pub recipe_identified: bool,
@@ -366,6 +370,9 @@ struct SolveConfigSignature {
     solver_engine: ExpertSolverEngine,
     speed_pref_bits: (bool, u32),
     collectible_goal_mode: CollectibleGoalMode,
+    cosmic_duty_limit: CosmicDutyLimit,
+    effective_steady_hand_charges: u8,
+    effective_material_miracle_charges: u8,
     model_rev: u64,
     solver_rev: u64,
 }
@@ -467,6 +474,7 @@ pub struct LiveCopilotPipeline {
     recent_casting_ts_ms: Option<u64>,
     duty_steady_hand_pending: Option<(u8, u8)>,
     last_duty_action_mode: DutyActionLayoutMode,
+    last_cosmic_duty_limit: CosmicDutyLimit,
     stop_flag: Option<Arc<AtomicBool>>,
 }
 
@@ -500,6 +508,7 @@ impl LiveCopilotPipeline {
             recent_casting_ts_ms: None,
             duty_steady_hand_pending: None,
             last_duty_action_mode: DutyActionLayoutMode::Dual,
+            last_cosmic_duty_limit: CosmicDutyLimit::Unlimited,
             stop_flag: None,
         }
     }
@@ -785,10 +794,12 @@ impl LiveCopilotPipeline {
         ts_ms: u64,
         on_solve_start: Option<&dyn Fn(u16)>,
     ) -> Result<RuntimeSamplePayload, String> {
+        self.last_cosmic_duty_limit = cfg.cosmic_duty_limit;
         let mut forced_resolve = false;
         if cfg.reset_seq != self.last_reset_seq {
             self.last_reset_seq = cfg.reset_seq;
             self.tracker.reset();
+            self.duty_steady_hand_pending = None;
             self.limits_stabilizer.clear();
             self.recipe_initialized = false;
             self.locked_recipe_lookup = None;
@@ -856,6 +867,7 @@ impl LiveCopilotPipeline {
                 self.cached_solve_step = None;
                 self.last_solve_cfg_sig = None;
                 self.recent_casting_ts_ms = None;
+                self.duty_steady_hand_pending = None;
                 self.clear_casting_gate(true);
             }
 
@@ -877,6 +889,10 @@ impl LiveCopilotPipeline {
                 character_stats_reading: None,
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand: None,
+                cosmic_duty_used_in_craft: self.tracker.cosmic_duty_used_in_craft(),
+                cosmic_duty_effective_charges: self
+                    .tracker
+                    .effective_cosmic_duty_charges(cfg.cosmic_duty_limit),
                 recipe_identified: self.recipe_initialized,
                 spec: self.tracker.spec().clone(),
                 tracked_state: tracked_state_out,
@@ -939,6 +955,10 @@ impl LiveCopilotPipeline {
                 character_stats_reading: None,
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand,
+                cosmic_duty_used_in_craft: self.tracker.cosmic_duty_used_in_craft(),
+                cosmic_duty_effective_charges: self
+                    .tracker
+                    .effective_cosmic_duty_charges(cfg.cosmic_duty_limit),
                 recipe_identified: self.recipe_initialized,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
@@ -1167,6 +1187,8 @@ impl LiveCopilotPipeline {
                 character_stats_reading: None,
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand,
+                cosmic_duty_used_in_craft: 0,
+                cosmic_duty_effective_charges: 0,
                 recipe_identified: false,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
@@ -1470,6 +1492,8 @@ impl LiveCopilotPipeline {
                         self.step_advance_streak = None;
                         self.settled_cond_divergence_streak = None;
                         self.settled_state_divergence_streak = None;
+                        self.duty_steady_hand_pending = None;
+                        self.sync_lock_flags(false);
                         self.reset_gcd_watchdog();
                         should_ingest_tracker = true;
                         call_session_machine = true;
@@ -1673,6 +1697,9 @@ impl LiveCopilotPipeline {
         let cur_spec = self.tracker.spec();
         let eff_tiers = cur_spec.effective_quality_tiers();
         let eff_weights = cur_spec.effective_utility_weights().as_array();
+        let solver_state_preview = self
+            .tracker
+            .solver_state_with_cosmic_limit(cfg.cosmic_duty_limit);
         let cfg_sig = SolveConfigSignature {
             max_progress: cur_spec.max_progress,
             max_quality: cur_spec.max_quality,
@@ -1699,9 +1726,18 @@ impl LiveCopilotPipeline {
             solver_engine: effective_engine,
             speed_pref_bits: cfg.speed_preference.signature_bits(),
             collectible_goal_mode: cfg.collectible_goal_mode,
+            cosmic_duty_limit: cfg.cosmic_duty_limit,
+            effective_steady_hand_charges: solver_state_preview.steady_hand_charges,
+            effective_material_miracle_charges: solver_state_preview.material_miracle_charges,
             model_rev: cfg.model_rev,
             solver_rev: cfg.solver_rev,
         };
+        let cosmic_limit_changed = self
+            .last_solve_cfg_sig
+            .is_some_and(|prev| prev.cosmic_duty_limit != cfg.cosmic_duty_limit);
+        if cosmic_limit_changed {
+            self.reset_solver_search_cache();
+        }
         let cfg_changed = self.last_solve_cfg_sig != Some(cfg_sig);
 
         let mut solved_this_frame = false;
@@ -1709,10 +1745,10 @@ impl LiveCopilotPipeline {
         if !is_terminal_state
             && (state_changed || self.cached_solve.is_none() || cfg_changed || forced_resolve)
         {
-            let state_copy = *self.tracker.state();
+            let solver_state = solver_state_preview;
             let spec_copy = self.tracker.spec().clone();
             if let Some(cb) = on_solve_start {
-                cb(state_copy.step);
+                cb(solver_state.step);
             }
             let speed_sig = cfg.speed_preference.signature_bits();
             let need_rebuild = !matches!(
@@ -1751,12 +1787,12 @@ impl LiveCopilotPipeline {
                 .solver;
             let cancel_flag = self.stop_flag.as_deref();
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                solver.solve_with_cancel(&state_copy, &spec_copy, cancel_flag)
+                solver.solve_with_cancel(&solver_state, &spec_copy, cancel_flag)
             })) {
                 Ok(out) => {
                     if !cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                         self.cached_solve = Some(out);
-                        self.cached_solve_step = Some(state_copy.step);
+                        self.cached_solve_step = Some(solver_state.step);
                         self.last_solve_cfg_sig = Some(cfg_sig);
                         solved_this_frame = true;
                     }
@@ -1882,6 +1918,10 @@ impl LiveCopilotPipeline {
             character_stats_reading: None,
             duty_action_layout_mode: self.last_duty_action_mode,
             duty_steady_hand,
+            cosmic_duty_used_in_craft: self.tracker.cosmic_duty_used_in_craft(),
+            cosmic_duty_effective_charges: self
+                .tracker
+                .effective_cosmic_duty_charges(cfg.cosmic_duty_limit),
             recipe_identified: self.recipe_initialized,
             spec: sp,
             tracked_state: st,
@@ -1944,6 +1984,10 @@ impl LiveCopilotPipeline {
             character_stats_reading: None,
             duty_action_layout_mode: self.last_duty_action_mode,
             duty_steady_hand,
+            cosmic_duty_used_in_craft: self.tracker.cosmic_duty_used_in_craft(),
+            cosmic_duty_effective_charges: self
+                .tracker
+                .effective_cosmic_duty_charges(self.last_cosmic_duty_limit),
             recipe_identified: self.recipe_initialized,
             spec: self.tracker.spec().clone(),
             tracked_state: *self.tracker.state(),
@@ -1988,16 +2032,9 @@ impl LiveCopilotPipeline {
                     _ => 1,
                 };
                 self.duty_steady_hand_pending = Some((obs_c, count));
-                if count >= 2 {
-                    if ssh_max > 0 && self.tracker.state().steady_hand_charges != obs_c {
-                        self.tracker.set_steady_hand_charges(obs_c);
-                        self.reset_solver_search_cache();
-                        return true;
-                    } else if mm_max > 0 && self.tracker.state().material_miracle_charges != obs_c {
-                        self.tracker.set_material_miracle_charges(obs_c);
-                        self.reset_solver_search_cache();
-                        return true;
-                    }
+                if count >= 2 && self.tracker.sync_observed_duty_charges(obs_c) {
+                    self.reset_solver_search_cache();
+                    return true;
                 }
             } else {
                 self.duty_steady_hand_pending = None;

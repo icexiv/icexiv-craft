@@ -12,8 +12,8 @@ use craft_rl::{
     speed_pref_to_lambda,
 };
 use craft_session::{
-    ActionConfidence as SessionActionConfidence, RecipeDatabase, SessionPersistOp, SessionPhase,
-    SessionSnapshot, SessionStepRecord, SessionTerminalKind, SessionTransition,
+    ActionConfidence as SessionActionConfidence, CosmicDutyLimit, RecipeDatabase, SessionPersistOp,
+    SessionPhase, SessionSnapshot, SessionStepRecord, SessionTerminalKind, SessionTransition,
 };
 #[cfg(test)]
 use craft_sim::infer_utility_profile;
@@ -343,6 +343,8 @@ pub struct LiveCraftView {
     pub cosmic_steady_hand_max_charges: u8,
     pub material_miracle_charges: u8,
     pub material_miracle_max_charges: u8,
+    pub cosmic_duty_used_in_craft: u8,
+    pub cosmic_duty_effective_charges: u8,
     pub duty_action_layout_mode: DutyActionLayoutMode,
     pub step: u16,
     pub condition: CraftCondition,
@@ -402,6 +404,8 @@ impl LiveCraftView {
             cosmic_steady_hand_max_charges: 0,
             material_miracle_charges: 0,
             material_miracle_max_charges: 0,
+            cosmic_duty_used_in_craft: 0,
+            cosmic_duty_effective_charges: 0,
             duty_action_layout_mode: DutyActionLayoutMode::Dual,
             step: 0,
             condition: CraftCondition::Normal,
@@ -437,6 +441,53 @@ impl LiveCraftView {
 
     pub fn top1(&self) -> Option<&RecommendationView> {
         self.recommendations.first()
+    }
+
+    /// Returns `true` when the active recipe carries a Cosmic Exploration duty action (`宇宙稳手` or `奇迹之材`).
+    pub fn has_cosmic_duty_recipe(&self) -> bool {
+        self.cosmic_steady_hand_max_charges > 0
+            || self.cosmic_steady_hand_charges > 0
+            || self.material_miracle_max_charges > 0
+            || self.material_miracle_charges > 0
+    }
+
+    /// Actual observed remaining duty charges in-game (un-clamped).
+    pub fn observed_cosmic_duty_charges(&self) -> u8 {
+        if self.cosmic_steady_hand_max_charges > 0 || self.cosmic_steady_hand_charges > 0 {
+            self.cosmic_steady_hand_charges
+        } else if self.material_miracle_max_charges > 0 || self.material_miracle_charges > 0 {
+            self.material_miracle_charges
+        } else {
+            0
+        }
+    }
+
+    /// Effective solver-available duty charges under `limit` for the current craft:
+    /// `min(observed_charges, per_craft_limit.saturating_sub(used_in_craft))`.
+    pub fn effective_cosmic_duty_charges_for(&self, limit: CosmicDutyLimit) -> u8 {
+        limit.effective_charges(
+            self.observed_cosmic_duty_charges(),
+            self.cosmic_duty_used_in_craft,
+        )
+    }
+
+    /// Concise Chinese budget status hint when a non-`Unlimited` cap is active on a cosmic duty craft.
+    pub fn cosmic_budget_hint_cn(&self, limit: CosmicDutyLimit) -> Option<String> {
+        if !self.is_crafting || !self.has_cosmic_duty_recipe() {
+            return None;
+        }
+        limit.format_budget_hint_cn(
+            self.observed_cosmic_duty_charges(),
+            self.cosmic_duty_used_in_craft,
+        )
+    }
+
+    /// Ultra-compact in-game Overlay HUD tag when a non-`Unlimited` cap is active on a cosmic duty craft.
+    pub fn cosmic_hud_budget_tag_cn(&self, limit: CosmicDutyLimit) -> Option<String> {
+        if !self.is_crafting || !self.has_cosmic_duty_recipe() {
+            return None;
+        }
+        limit.format_hud_budget_tag_cn(self.cosmic_duty_used_in_craft)
     }
 }
 
@@ -899,6 +950,7 @@ pub enum Message {
     SetSpeedAuto(bool),
     SetSpeedManualU(f32),
     SetCollectibleGoalMode(CollectibleGoalMode),
+    SetCosmicDutyLimit(CosmicDutyLimit),
     // Production job switcher & crafter stats manual override
     SelectJob(DoHJob),
     EnterManualStatsOverride,
@@ -1822,6 +1874,7 @@ impl AppState {
             pinned_spec: None,
             speed_preference: self.config.speed_mode(),
             collectible_goal_mode: self.config.collectible_goal_mode,
+            cosmic_duty_limit: self.config.cosmic_duty_limit,
             calibration: self.config.roi_calibration,
             capture_backend_preference: self.config.capture_backend_preference,
             snapshot: self.dat_snapshot.clone(),
@@ -2727,6 +2780,8 @@ impl AppState {
             self.live.cosmic_steady_hand_max_charges = 0;
             self.live.material_miracle_charges = 0;
             self.live.material_miracle_max_charges = 0;
+            self.live.cosmic_duty_used_in_craft = 0;
+            self.live.cosmic_duty_effective_charges = 0;
             self.live.step = payload.observation.step.unwrap_or(1);
             self.live.condition = payload
                 .observation
@@ -2779,6 +2834,8 @@ impl AppState {
         self.live.cosmic_steady_hand_max_charges = spec.stellar_steady_hand_charges;
         self.live.material_miracle_charges = st.material_miracle_charges;
         self.live.material_miracle_max_charges = spec.material_miracle_charges;
+        self.live.cosmic_duty_used_in_craft = payload.cosmic_duty_used_in_craft;
+        self.live.cosmic_duty_effective_charges = payload.cosmic_duty_effective_charges;
         self.live.step = st.step;
         self.live.condition = st.condition;
         self.live.progress = ValuePair {
@@ -2925,7 +2982,7 @@ impl AppState {
         if !self.live.monitoring {
             self.live.autopilot_status = AutopilotUiStatus::Blocked {
                 short_badge: "监控已暂停".to_string(),
-                reason: "当前监控已暂停，点击左上角「开始监控」后自动挡将自动生效".to_string(),
+                reason: "当前监控已暂停，开启「实时监控」后自动生效".to_string(),
                 is_error: false,
             };
             return;
@@ -3899,6 +3956,12 @@ impl AppState {
                 .supports_expected_steps()
                 .then_some(self.live.expected_remaining_steps)
                 .flatten(),
+            cosmic_budget_hint: crafting_identified
+                .then(|| {
+                    self.live
+                        .cosmic_hud_budget_tag_cn(self.config.cosmic_duty_limit)
+                })
+                .flatten(),
             win_prob: self
                 .live
                 .terminal_outcome
@@ -4416,6 +4479,20 @@ impl AppState {
                     if self.sim_mode {
                         self.sim_sync_config_and_resolve();
                     }
+                }
+            }
+            Message::SetCosmicDutyLimit(limit) => {
+                if self.config.cosmic_duty_limit != limit {
+                    self.config.cosmic_duty_limit = limit;
+                    self.live.cosmic_duty_effective_charges =
+                        self.live.effective_cosmic_duty_charges_for(limit);
+                    self.solver_rev = self.solver_rev.wrapping_add(1);
+                    self.push_worker_config();
+                    self.persist_config();
+                    if self.sim_mode {
+                        self.sim_sync_config_and_resolve();
+                    }
+                    self.sync_live_overlay_if_enabled();
                 }
             }
             Message::SelectJob(job) => {
@@ -5244,6 +5321,7 @@ impl AppState {
         let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
         let speed_pref = self.config.speed_mode();
         sandbox.collectible_goal_mode = self.config.collectible_goal_mode;
+        sandbox.cosmic_duty_limit = self.config.cosmic_duty_limit;
         let out = sandbox.load_scene(scene, job, &profile, rl_model, speed_pref);
         self.sim_sandbox = Some(sandbox);
         self.page = NavPage::Live;
@@ -5262,6 +5340,7 @@ impl AppState {
         let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
         let speed_pref = self.config.speed_mode();
         sandbox.collectible_goal_mode = self.config.collectible_goal_mode;
+        sandbox.cosmic_duty_limit = self.config.cosmic_duty_limit;
         let out = sandbox.step_recommended(&profile, rl_model, speed_pref);
         self.sim_sandbox = Some(sandbox);
         self.apply_sim_frame_output(out);
@@ -5276,6 +5355,7 @@ impl AppState {
         let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
         let speed_pref = self.config.speed_mode();
         sandbox.collectible_goal_mode = self.config.collectible_goal_mode;
+        sandbox.cosmic_duty_limit = self.config.cosmic_duty_limit;
         let out = sandbox.start_new_craft(kind, job, &profile, rl_model, speed_pref);
         self.sim_sandbox = Some(sandbox);
         self.page = NavPage::Live;
@@ -5294,6 +5374,7 @@ impl AppState {
         let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
         let speed_pref = self.config.speed_mode();
         sandbox.collectible_goal_mode = self.config.collectible_goal_mode;
+        sandbox.cosmic_duty_limit = self.config.cosmic_duty_limit;
         let out = sandbox.set_condition(cond, &profile, rl_model, speed_pref);
         self.sim_sandbox = Some(sandbox);
         self.apply_sim_frame_output(out);
@@ -5307,6 +5388,7 @@ impl AppState {
         let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
         let speed_pref = self.config.speed_mode();
         sandbox.collectible_goal_mode = self.config.collectible_goal_mode;
+        sandbox.cosmic_duty_limit = self.config.cosmic_duty_limit;
         let out = sandbox.sync_config_and_resolve(&profile, rl_model, speed_pref);
         self.sim_sandbox = Some(sandbox);
         self.apply_sim_frame_output(out);
@@ -6661,6 +6743,8 @@ impl AppState {
             cosmic_steady_hand_max_charges: 0,
             material_miracle_charges: 0,
             material_miracle_max_charges: 0,
+            cosmic_duty_used_in_craft: 0,
+            cosmic_duty_effective_charges: 0,
             duty_action_layout_mode: DutyActionLayoutMode::Dual,
             step: 14,
             condition: CraftCondition::Sturdy,

@@ -1536,6 +1536,8 @@ pub struct ExpertHudSnapshot {
     pub stance_badge: Option<String>,
     /// 预计剩余推进步数（`ICXV v1` 价值头或确定性斩杀/终局树样本）
     pub expected_remaining_steps: Option<f32>,
+    /// 宇宙探索限定技本炉限额简标（如 `本炉限1次` / `本炉限1已满` / `本炉不用`），与视觉读数层的实际总充能严格区分
+    pub cosmic_budget_hint: Option<String>,
     pub win_prob: Option<f32>,
     pub in_deterministic_kill_zone: bool,
     pub anchor: HudAnchor,
@@ -1816,6 +1818,13 @@ pub fn build_expert_copilot_scene_with_placement(
         .filter(|s| s.is_finite() && *s >= 0.5)
         .map(|s| format!(" · 剩 {:.0} 步", s.round()))
         .unwrap_or_default();
+    let cosmic_suffix = hud
+        .cosmic_budget_hint
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" · {s}"))
+        .unwrap_or_default();
+    let extra_suffix = format!("{steps_suffix}{cosmic_suffix}");
 
     let (action_name, keycap, reason_tag, metrics_line, metrics_color, accent_color) =
         if suppress_hotbar_and_recs {
@@ -1872,32 +1881,32 @@ pub fn build_expert_copilot_scene_with_placement(
             let metrics = if hud.in_deterministic_kill_zone {
                 if top1.expected_quality > 0 {
                     format!(
-                        "稳斩满品 {} · 完工 100%{steps_suffix}",
+                        "稳斩满品 {} · 完工 100%{extra_suffix}",
                         top1.expected_quality
                     )
                 } else {
-                    format!("稳斩完工 100%{steps_suffix}")
+                    format!("稳斩完工 100%{extra_suffix}")
                 }
             } else if top1.max_quality_prob >= 0.01 {
                 format!(
-                    "满品 {:.0}% · 完工 {:.0}%{steps_suffix}",
+                    "满品 {:.0}% · 完工 {:.0}%{extra_suffix}",
                     top1.max_quality_prob * 100.0,
                     top1.completion_prob * 100.0,
                 )
             } else if let Some(tq) = hud.target_quality.filter(|&t| t > 0) {
                 format!(
-                    "均品 {}/{tq} · 完工 {:.0}%{steps_suffix}",
+                    "均品 {}/{tq} · 完工 {:.0}%{extra_suffix}",
                     top1.expected_quality,
                     top1.completion_prob * 100.0,
                 )
             } else if top1.expected_quality > 0 {
                 format!(
-                    "均品 {} · 完工 {:.0}%{steps_suffix}",
+                    "均品 {} · 完工 {:.0}%{extra_suffix}",
                     top1.expected_quality,
                     top1.completion_prob * 100.0,
                 )
             } else {
-                format!("完工 {:.0}%{steps_suffix}", top1.completion_prob * 100.0)
+                format!("完工 {:.0}%{extra_suffix}", top1.completion_prob * 100.0)
             };
 
             let met_col = if top1_break_risk {

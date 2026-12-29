@@ -38,6 +38,112 @@ pub enum ActionConfidence {
     Guessed,
 }
 
+/// Per-craft usage budget cap for Cosmic Exploration duty actions (`宇宙稳手` / `奇迹之材`),
+/// allowing multi-craft missions that share mission-level charges to reserve charges for later crafts
+/// without mutating true observed in-game charge counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CosmicDutyLimit {
+    /// No per-craft cap; solver may spend all observed remaining charges.
+    #[default]
+    Unlimited,
+    /// Spend at most 1 duty charge in the current craft.
+    Max1,
+    /// Spend at most 2 duty charges in the current craft.
+    Max2,
+    /// Do not spend any duty charges in the current craft (`0`).
+    Zero,
+}
+
+impl CosmicDutyLimit {
+    pub const ALL: [Self; 4] = [Self::Unlimited, Self::Max1, Self::Max2, Self::Zero];
+
+    /// Optional per-craft maximum number of duty action uses (`None` = unlimited).
+    pub const fn per_craft_cap(self) -> Option<u8> {
+        match self {
+            Self::Unlimited => None,
+            Self::Max1 => Some(1),
+            Self::Max2 => Some(2),
+            Self::Zero => Some(0),
+        }
+    }
+
+    /// Full Chinese UI label for settings / dropdown menus.
+    pub const fn label_cn(self) -> &'static str {
+        match self {
+            Self::Unlimited => "不限",
+            Self::Max1 => "限用 1 次",
+            Self::Max2 => "限用 2 次",
+            Self::Zero => "本次不用 (0次)",
+        }
+    }
+
+    /// Compact Chinese UI badge label for inline HUD / live header bars.
+    pub const fn short_label_cn(self) -> &'static str {
+        match self {
+            Self::Unlimited => "不限",
+            Self::Max1 => "限1次",
+            Self::Max2 => "限2次",
+            Self::Zero => "不用(0)",
+        }
+    }
+
+    /// Remaining per-craft solver budget given `used_in_craft` (`None` = unlimited).
+    pub const fn remaining_budget(self, used_in_craft: u8) -> Option<u8> {
+        match self.per_craft_cap() {
+            None => None,
+            Some(cap) => Some(cap.saturating_sub(used_in_craft)),
+        }
+    }
+
+    /// Clamps observed remaining in-game charges to the current craft's remaining budget:
+    /// `effective_charges = min(observed_charges, per_craft_limit.saturating_sub(used_in_craft))`.
+    pub fn effective_charges(self, observed_charges: u8, used_in_craft: u8) -> u8 {
+        match self.remaining_budget(used_in_craft) {
+            None => observed_charges,
+            Some(rem) => observed_charges.min(rem),
+        }
+    }
+
+    /// Returns a solver-ready copy of `state` whose Cosmic Exploration duty charges
+    /// (`steady_hand_charges` and `material_miracle_charges`) are clamped to this craft's remaining budget,
+    /// leaving the caller's authoritative `state` intact.
+    pub fn clamp_solver_state(self, state: &ExpertState, used_in_craft: u8) -> ExpertState {
+        let mut out = *state;
+        out.steady_hand_charges = self.effective_charges(state.steady_hand_charges, used_in_craft);
+        out.material_miracle_charges =
+            self.effective_charges(state.material_miracle_charges, used_in_craft);
+        out
+    }
+
+    /// Formats a concise HUD / UI status hint when a non-`Unlimited` cap is active on a cosmic duty craft,
+    /// clearly distinguishing per-craft solver budget from actual remaining mission charges.
+    pub fn format_budget_hint_cn(self, observed_charges: u8, used_in_craft: u8) -> Option<String> {
+        let cap = self.per_craft_cap()?;
+        if cap == 0 {
+            return Some("本炉不用".to_string());
+        }
+        let eff = self.effective_charges(observed_charges, used_in_craft);
+        if used_in_craft >= cap {
+            Some(format!("本炉限{cap}次(已达上限)"))
+        } else {
+            Some(format!("本炉限{cap}次(可投{eff})"))
+        }
+    }
+
+    /// Ultra-compact 4–6 char tag for the narrow in-game `HudStrip` metrics line.
+    pub fn format_hud_budget_tag_cn(self, used_in_craft: u8) -> Option<String> {
+        let cap = self.per_craft_cap()?;
+        if cap == 0 {
+            Some("本炉不用".to_string())
+        } else if used_in_craft >= cap {
+            Some(format!("本炉限{cap}已满"))
+        } else {
+            Some(format!("本炉限{cap}次"))
+        }
+    }
+}
+
 /// Bitmask encoding only *active* crafting buffs (excludes static availability/charge flags
 /// like `trained_perfection_available`, `heart_and_soul_available`, `quick_innovation_available`,
 /// `careful_observation_charges`).

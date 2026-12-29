@@ -6,6 +6,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use craft_rl::{CollectibleGoalMode, SpeedPreferenceMode};
+use craft_session::CosmicDutyLimit;
 use craft_sim::{CrafterProfile, CrafterProfileSet, DoHJob};
 use ffprofile::GeometryCalibration;
 use local_api::DEFAULT_LOCAL_API_PORT;
@@ -597,6 +598,8 @@ pub struct AppConfig {
     pub speed_manual_u: f32,
     #[serde(default, deserialize_with = "deserialize_or_default")]
     pub collectible_goal_mode: CollectibleGoalMode,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub cosmic_duty_limit: CosmicDutyLimit,
     pub active_model_id: Option<String>,
     #[serde(default)]
     pub active_model_path: Option<PathBuf>,
@@ -684,6 +687,7 @@ impl Default for AppConfig {
             speed_auto: true,
             speed_manual_u: 0.50,
             collectible_goal_mode: CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit: CosmicDutyLimit::Unlimited,
             active_model_id: None,
             active_model_path: None,
             local_api_enabled: false,

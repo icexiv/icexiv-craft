@@ -3,6 +3,7 @@
 
 mod app_meta;
 mod atomic_io;
+mod autopilot;
 mod changelog;
 mod chart;
 mod config;

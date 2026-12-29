@@ -908,6 +908,7 @@ impl SimSandbox {
             last_character_stats: None,
             last_observation: None,
             last_exp_bar: None,
+            autopilot_status: crate::autopilot::AutopilotUiStatus::Disabled,
         };
 
         if let Some(ref out) = self.last_solve {

@@ -2,17 +2,18 @@ use craft_sim::DoHJob;
 use eframe::egui;
 use telemetry::HistoryOutcome;
 
+use crate::autopilot::{AutopilotBadgeTone, AutopilotUiStatus};
 use crate::chart::{ChartSourceMode, draw_telemetry_chart};
 use crate::config::OverlayPresetMode;
 use crate::icon_cache::{draw_item_icon, resolve_recipe_icon_id};
 use crate::state::{AppState, Message, SettingsTab, format_history_timestamp};
 use crate::theme::{
-    Palette, STRATEGY_ICON_SIZE, STRATEGY_SLIDER_PAD_X, alt_frame, card_frame, condition_dot_color,
-    condition_label_cn, danger_button, danger_frame, danger_outline_button, disabled_button,
-    dot_badge, draw_kpi_block, draw_strategy_bolt_icon, draw_strategy_shield_icon, keycap_badge,
-    legend_toggle_chip, missing_hotbar_badge, paint_update_red_dot, pill_badge, primary_button,
-    secondary_button, segmented_toggle_2, segmented_toggle_2_ex, strategy_semantic_colors,
-    strategy_slider, toggle_switch,
+    Palette, STRATEGY_ICON_SIZE, STRATEGY_SLIDER_PAD_X, alt_frame, card_frame,
+    compact_toggle_switch, condition_dot_color, condition_label_cn, danger_button, danger_frame,
+    danger_outline_button, disabled_button, dot_badge, draw_kpi_block, draw_strategy_bolt_icon,
+    draw_strategy_shield_icon, keycap_badge, legend_toggle_chip, missing_hotbar_badge,
+    paint_update_red_dot, pill_badge, primary_button, secondary_button, segmented_toggle_2,
+    segmented_toggle_2_ex, strategy_semantic_colors, strategy_slider, toggle_switch,
 };
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut Vec<Message>) {
@@ -575,8 +576,8 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
             let inner_w = ui.available_width();
             ui.set_width(inner_w);
 
-            // Row 1: Fixed-height Header (22px >= pill_badge height so toggling badges causes 0px shift)
-            const HEADER_ROW_H: f32 = 22.0;
+            // Row 1: Fixed-height Header (23px >= pill_badge height across CJK system fonts so toggling badges causes 0px shift)
+            const HEADER_ROW_H: f32 = 23.0;
             ui.allocate_ui_with_layout(
                 egui::vec2(inner_w, HEADER_ROW_H),
                 egui::Layout::left_to_right(egui::Align::Center),
@@ -592,6 +593,39 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                         )
                         .wrap_mode(egui::TextWrapMode::Extend),
                     );
+                    ui.add_space(4.0);
+                    let auto_tip = if state.sim_mode {
+                        "自动挡（沙盒演示）：开启后自动按一选逐步推进本炉模拟，完工后自动停止"
+                    } else {
+                        "自动挡（单炉内生效）：当模型推荐出一选且 FF14 处于前台时，自动发送快捷键或点击热键栏槽位（启动默认关闭）"
+                    };
+                    if compact_toggle_switch(
+                        ui,
+                        "decision_autopilot_switch",
+                        state.autopilot_enabled,
+                        "自动挡",
+                        p,
+                    )
+                    .on_hover_text(auto_tip)
+                    .clicked()
+                    {
+                        actions.push(Message::SetAutopilotEnabled(!state.autopilot_enabled));
+                    }
+                    let show_auto_badge = !(state.live.is_crafting
+                        && state.live.is_settling
+                        && matches!(state.live.autopilot_status, AutopilotUiStatus::Dispatched { .. } | AutopilotUiStatus::Standby));
+                    if show_auto_badge
+                        && let Some((auto_lbl, auto_tone, auto_hover)) =
+                            state.live.autopilot_status.header_badge()
+                    {
+                        let (fg, bg) = match auto_tone {
+                            AutopilotBadgeTone::Accent => (p.accent_text, p.accent_soft),
+                            AutopilotBadgeTone::Progress => (p.progress, p.progress_soft),
+                            AutopilotBadgeTone::Warning => (p.warning_text, p.warning_bg),
+                            AutopilotBadgeTone::Danger => (p.danger, p.danger_soft),
+                        };
+                        pill_badge(ui, auto_lbl, fg, bg).on_hover_text(auto_hover);
+                    }
                     if state.live.is_crafting {
                         if state.live.is_settling {
                             let badge = pill_badge(ui, "技能结算中", p.winrate, p.winrate_soft);

@@ -1742,9 +1742,33 @@ pub fn toggle_switch(
     label: &str,
     p: Palette,
 ) -> egui::Response {
-    let track_w = 34.0_f32;
-    let track_h = 19.0_f32;
-    let gap = if label.is_empty() { 0.0 } else { 7.0 };
+    toggle_switch_sized(ui, id_salt, checked, label, 34.0, 19.0, 6.5, 24.0, p)
+}
+
+/// Compact 20px-tall pill toggle switch designed for 22px card header rows (0.0px vertical shift).
+pub fn compact_toggle_switch(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    checked: bool,
+    label: &str,
+    p: Palette,
+) -> egui::Response {
+    toggle_switch_sized(ui, id_salt, checked, label, 30.0, 17.0, 5.7, 20.0, p)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_switch_sized(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    checked: bool,
+    label: &str,
+    track_w: f32,
+    track_h: f32,
+    thumb_r: f32,
+    min_h: f32,
+    p: Palette,
+) -> egui::Response {
+    let gap = if label.is_empty() { 0.0 } else { 6.5 };
     let font_id = egui::FontId::proportional(12.0);
     let text_col = if checked { p.text } else { p.text_secondary };
     let galley = (!label.is_empty())
@@ -1754,7 +1778,7 @@ pub fn toggle_switch(
     let total_h = galley
         .as_ref()
         .map_or(track_h, |g| g.size().y.ceil())
-        .max(24.0);
+        .max(min_h);
 
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::click());
     if resp.hovered() {
@@ -1800,9 +1824,9 @@ pub fn toggle_switch(
             egui::StrokeKind::Inside,
         );
 
-        let thumb_r = 6.5_f32;
-        let thumb_min_x = track_rect.min.x + 3.0 + thumb_r;
-        let thumb_max_x = track_rect.max.x - 3.0 - thumb_r;
+        let pad = ((track_h - thumb_r * 2.0) * 0.5).max(2.2);
+        let thumb_min_x = track_rect.min.x + pad + thumb_r;
+        let thumb_max_x = track_rect.max.x - pad - thumb_r;
         let thumb_x = egui::lerp(thumb_min_x..=thumb_max_x, t);
         let thumb_center = egui::pos2(thumb_x, track_rect.center().y);
         let thumb_fill = if checked || !p.dark {

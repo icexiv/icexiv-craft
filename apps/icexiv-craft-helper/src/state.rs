@@ -62,6 +62,7 @@ use vision::{
 use crate::app_meta::{
     app_platform_host_config, app_updater_config, current_build_identity, ffxiv_window_selector,
 };
+use crate::autopilot::{AutopilotUiStatus, SIM_AUTOPILOT_INTERVAL_MS};
 use crate::chart::{ChartPoint, ChartSourceMode};
 use crate::config::{
     AppConfig, ConfigLoadWarning, GoodMultiplierOverride, HudDockSide, HudMode,
@@ -368,6 +369,7 @@ pub struct LiveCraftView {
     pub last_character_stats: Option<CharacterStatsReading>,
     pub last_observation: Option<SynthesisObservation>,
     pub last_exp_bar: Option<ExpBarReading>,
+    pub autopilot_status: AutopilotUiStatus,
 }
 
 impl LiveCraftView {
@@ -429,6 +431,7 @@ impl LiveCraftView {
             last_character_stats: None,
             last_observation: None,
             last_exp_bar: None,
+            autopilot_status: AutopilotUiStatus::Disabled,
         }
     }
 
@@ -863,6 +866,7 @@ pub enum Message {
     SelectLiveSession,
     ToggleThemeQuick,
     ToggleMonitoring,
+    SetAutopilotEnabled(bool),
     ToggleOverlay,
     SetOverlayPreset(OverlayPresetMode),
     ToggleOverlayLayer {
@@ -1102,6 +1106,9 @@ pub struct AppState {
     pub icon_cache: ItemIconCache,
     // Strictly isolated mode (tests / --render-audit / --render-qa): never touches user XDG dirs
     pub isolated_mode: bool,
+    /// Runtime automatic Top-1 execution toggle ("自动挡", always `false` at startup for safety).
+    pub autopilot_enabled: bool,
+    sim_autopilot_last_step_at: Option<Instant>,
     // Pure-local interactive UI sandbox mode (`--sim` only; false/None in production)
     pub sim_mode: bool,
     pub sim_sandbox: Option<SimSandbox>,
@@ -1369,6 +1376,8 @@ impl AppState {
                 ItemIconCache::with_dir(default_icon_cache_dir(), true)
             },
             isolated_mode,
+            autopilot_enabled: false,
+            sim_autopilot_last_step_at: None,
             sim_mode,
             sim_sandbox: sim_mode.then(SimSandbox::new),
             sim_gearset_preset: SimGearsetPreset::None,
@@ -1845,6 +1854,7 @@ impl AppState {
     pub fn start_monitoring(&mut self) {
         if self.sim_mode {
             self.live.monitoring = true;
+            self.refresh_autopilot_idle_status();
             return;
         }
         self.live.monitoring = true;
@@ -1852,6 +1862,8 @@ impl AppState {
         self.live.window_status_text = "正在连接 FF14 游戏窗口…".to_string();
         let cfg = self.build_worker_config();
         self.runtime.start_worker(cfg);
+        self.runtime.set_autopilot_enabled(self.autopilot_enabled);
+        self.refresh_autopilot_idle_status();
         // Clear any stale foreground latch and resume overlay host while keeping `config.overlay_enabled` intact.
         self.overlay_backend.clear_target_foreground_hint();
         self.overlay_backend
@@ -1868,6 +1880,7 @@ impl AppState {
     pub fn stop_monitoring(&mut self) {
         if self.sim_mode {
             self.live.monitoring = false;
+            self.refresh_autopilot_idle_status();
             return;
         }
         let final_updates = self.runtime.stop_worker();
@@ -1900,6 +1913,7 @@ impl AppState {
         self.live.last_exp_bar = None;
         self.exp_debouncer.reset();
         self.live.window_status_text = "监控已暂停，点击「开始监控」恢复实机识别".to_string();
+        self.refresh_autopilot_idle_status();
 
         // Pause overlay host immediately WITHOUT mutating `self.config.overlay_enabled`
         // or disabling the user overlay preference on `overlay_backend`, and clear any stale
@@ -2369,6 +2383,7 @@ impl AppState {
         }
 
         if self.sim_mode {
+            self.tick_sim_autopilot(ctx);
             return;
         }
         let updates = self.runtime.drain_updates();
@@ -2406,7 +2421,10 @@ impl AppState {
                         self.live.is_settling = false;
                         self.live.terminal_outcome = None;
                         self.live.recommendations.clear();
+                        self.refresh_autopilot_idle_status();
                         self.sync_live_overlay_if_enabled();
+                    } else if self.dat_snapshot.is_none() {
+                        self.refresh_autopilot_idle_status();
                     }
                 }
                 RuntimeUpdate::WindowVisibility { visible, detail } => {
@@ -2569,6 +2587,11 @@ impl AppState {
         self.live.duty_action_layout_mode = payload.duty_action_layout_mode;
         self.live.last_observation = Some(payload.observation.clone());
         self.live.last_exp_bar = Some(payload.exp_bar.clone());
+        self.live.autopilot_status = if self.autopilot_enabled {
+            payload.autopilot_status
+        } else {
+            AutopilotUiStatus::Disabled
+        };
         if self.effective_overlay_active() {
             self.overlay_backend
                 .set_frame_size_hint(Some(payload.frame_size));
@@ -2889,7 +2912,119 @@ impl AppState {
         self.live.settling_detail = None;
         self.live.terminal_outcome = None;
         self.live.recommendations.clear();
+        self.refresh_autopilot_idle_status();
         self.sync_live_overlay_if_enabled();
+    }
+
+    /// Recompute local Autopilot UI status when idle, disconnected, paused, or in `--sim` sandbox.
+    pub fn refresh_autopilot_idle_status(&mut self) {
+        if !self.autopilot_enabled {
+            self.live.autopilot_status = AutopilotUiStatus::Disabled;
+            return;
+        }
+        if !self.live.monitoring {
+            self.live.autopilot_status = AutopilotUiStatus::Blocked {
+                short_badge: "监控已暂停".to_string(),
+                reason: "当前监控已暂停，点击左上角「开始监控」后自动挡将自动生效".to_string(),
+                is_error: false,
+            };
+            return;
+        }
+        if self.sim_mode {
+            if let Some(top1) = self.live.top1()
+                && top1.missing_from_hotbar
+            {
+                self.live.autopilot_status = AutopilotUiStatus::Blocked {
+                    short_badge: "一选缺快捷栏".to_string(),
+                    reason: format!(
+                        "沙盒模拟：一选「{}」未在快捷栏，已暂停自动推进",
+                        top1.name_cn
+                    ),
+                    is_error: false,
+                };
+            } else if self.live.terminal_outcome.is_some() {
+                self.live.autopilot_status = AutopilotUiStatus::CraftFinished;
+            } else {
+                self.live.autopilot_status = AutopilotUiStatus::Standby;
+            }
+            return;
+        }
+        if self.dat_snapshot.is_none() {
+            self.live.autopilot_status = AutopilotUiStatus::Blocked {
+                short_badge: "未加载配置".to_string(),
+                reason: "尚未检测到 FF14 角色配置目录（.DAT），无法解析技能快捷键".to_string(),
+                is_error: false,
+            };
+        } else if self.is_ffxiv_gamepad_mode() {
+            self.live.autopilot_status = AutopilotUiStatus::Blocked {
+                short_badge: "手柄不支持".to_string(),
+                reason: "当前角色为手柄模式，自动挡目前仅支持键鼠模式".to_string(),
+                is_error: false,
+            };
+        } else if self.live.terminal_outcome.is_some() {
+            self.live.autopilot_status = AutopilotUiStatus::CraftFinished;
+        } else if let Some(top1) = self.live.top1()
+            && top1.missing_from_hotbar
+        {
+            self.live.autopilot_status = AutopilotUiStatus::Blocked {
+                short_badge: "一选缺快捷栏".to_string(),
+                reason: format!("一选「{}」未放置在当前职业快捷栏", top1.name_cn),
+                is_error: false,
+            };
+        } else {
+            self.live.autopilot_status = AutopilotUiStatus::Standby;
+        }
+    }
+
+    fn tick_sim_autopilot(&mut self, ctx: &egui::Context) {
+        if !self.autopilot_enabled || !self.live.monitoring {
+            self.refresh_autopilot_idle_status();
+            return;
+        }
+        if self.live.top1().is_some_and(|r| r.missing_from_hotbar) {
+            self.refresh_autopilot_idle_status();
+            return;
+        }
+        let can_step = self
+            .sim_sandbox
+            .as_ref()
+            .is_some_and(crate::sim_sandbox::SimSandbox::can_step)
+            && self.live.top1().is_some();
+        if !can_step {
+            self.refresh_autopilot_idle_status();
+            return;
+        }
+
+        let interval = Duration::from_millis(SIM_AUTOPILOT_INTERVAL_MS);
+        let now = Instant::now();
+        let last = *self.sim_autopilot_last_step_at.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed >= interval {
+            let prev_step = self.live.step;
+            let executed_action = self.live.top1().map(|r| r.action);
+            self.sim_step_recommended();
+            self.sim_autopilot_last_step_at = Some(Instant::now());
+            if self.live.terminal_outcome.is_some() {
+                self.live.autopilot_status = AutopilotUiStatus::CraftFinished;
+            } else if let Some(action) = executed_action {
+                self.live.autopilot_status = AutopilotUiStatus::Dispatched {
+                    step: prev_step,
+                    action,
+                    via_click: false,
+                    attempt: 1,
+                };
+            }
+            if self
+                .sim_sandbox
+                .as_ref()
+                .is_some_and(crate::sim_sandbox::SimSandbox::can_step)
+            {
+                ctx.request_repaint_after(interval);
+            }
+        } else {
+            let rem = interval.saturating_sub(elapsed);
+            ctx.request_repaint_after(rem.max(Duration::from_millis(16)));
+        }
     }
 
     /// Display path for local SQLite history database in Settings (never hardcoded Linux paths).
@@ -4090,6 +4225,12 @@ impl AppState {
                     self.start_monitoring();
                 }
             }
+            Message::SetAutopilotEnabled(enabled) => {
+                self.autopilot_enabled = enabled;
+                self.runtime.set_autopilot_enabled(enabled);
+                self.sim_autopilot_last_step_at = enabled.then(Instant::now);
+                self.refresh_autopilot_idle_status();
+            }
             Message::ToggleOverlay => {
                 self.overlay_enabled = !self.overlay_enabled;
                 self.config.overlay_enabled = self.overlay_enabled;
@@ -5176,6 +5317,7 @@ impl AppState {
         self.live.splendorous_auto_detected = self.is_splendorous_auto_detected();
         self.live_points = out.chart_points;
         self.last_chart_step_key = None;
+        self.refresh_autopilot_idle_status();
 
         if let Some(fin) = out.terminal_to_record
             && self.config.history_enabled
@@ -6610,6 +6752,7 @@ impl AppState {
             last_character_stats: None,
             last_observation: None,
             last_exp_bar: None,
+            autopilot_status: AutopilotUiStatus::Disabled,
         };
         s.live_points = audit_waterway_curve();
         s.config.chart_show_durability = false;

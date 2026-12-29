@@ -45,6 +45,9 @@ use vision::{
 };
 
 use crate::app_meta::{app_platform_host_config, ffxiv_window_selector};
+use crate::autopilot::{
+    AutopilotController, AutopilotTickInput, AutopilotUiStatus, default_input_executor,
+};
 
 /// Safety timeout for GCD dimming casting gate (ms).
 const CASTING_GATE_TIMEOUT_MS: u64 = 3_200;
@@ -311,6 +314,7 @@ pub struct RuntimeSamplePayload {
     pub finished_session: Option<(CraftSessionOutcome, ExpertState)>,
     pub session_snapshot: SessionSnapshot,
     pub persist_ops: Vec<SessionPersistOp>,
+    pub autopilot_status: AutopilotUiStatus,
 }
 
 /// Events streamed from background capture/solver thread to UI main thread.
@@ -893,6 +897,7 @@ impl LiveCopilotPipeline {
                 finished_session: tr.snapshot.finished_session,
                 session_snapshot: tr.snapshot,
                 persist_ops: tr.persist_ops,
+                autopilot_status: AutopilotUiStatus::Disabled,
             });
         }
 
@@ -954,6 +959,7 @@ impl LiveCopilotPipeline {
                 finished_session: None,
                 session_snapshot: self.current_snapshot_noop(),
                 persist_ops: Vec::new(),
+                autopilot_status: AutopilotUiStatus::Disabled,
             });
         }
 
@@ -1181,6 +1187,7 @@ impl LiveCopilotPipeline {
                 finished_session: None,
                 session_snapshot: self.current_snapshot_noop(),
                 persist_ops: Vec::new(),
+                autopilot_status: AutopilotUiStatus::Disabled,
             });
         }
 
@@ -1897,6 +1904,7 @@ impl LiveCopilotPipeline {
             finished_session,
             session_snapshot,
             persist_ops,
+            autopilot_status: AutopilotUiStatus::Disabled,
         })
     }
 
@@ -1952,6 +1960,7 @@ impl LiveCopilotPipeline {
             finished_session: None,
             session_snapshot: self.current_snapshot_noop(),
             persist_ops: Vec::new(),
+            autopilot_status: AutopilotUiStatus::Disabled,
         }
     }
 
@@ -2288,6 +2297,7 @@ impl Drop for FlagOnDrop {
 pub struct LiveCraftRuntime {
     backend_name: &'static str,
     model_store: Arc<ActiveModelStore>,
+    autopilot_enabled: Arc<AtomicBool>,
     stop_flag: Option<Arc<AtomicBool>>,
     worker_wake: Option<Arc<WorkerWakeSignal>>,
     worker_finished: Option<Arc<AtomicBool>>,
@@ -2315,6 +2325,7 @@ impl LiveCraftRuntime {
         Self {
             backend_name,
             model_store,
+            autopilot_enabled: Arc::new(AtomicBool::new(false)),
             stop_flag: None,
             worker_wake: None,
             worker_finished: None,
@@ -2332,6 +2343,19 @@ impl LiveCraftRuntime {
 
     pub fn is_running(&self) -> bool {
         self.worker_handle.is_some()
+    }
+
+    /// Enable or disable automatic Top-1 recommendation execution ("自动挡") and wake the worker.
+    pub fn set_autopilot_enabled(&self, enabled: bool) {
+        self.autopilot_enabled.store(enabled, Ordering::Release);
+        if let Some(ref wake) = self.worker_wake {
+            wake.mark_autopilot_dirty();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_autopilot_enabled(&self) -> bool {
+        self.autopilot_enabled.load(Ordering::Acquire)
     }
 
     /// Attach an `egui::Context` wake handle so the background worker wakes the UI
@@ -2354,6 +2378,7 @@ impl LiveCraftRuntime {
         let shared = Arc::new(Mutex::new(initial_cfg.clone()));
         let shared_bg = Arc::clone(&shared);
         let model_store_bg = Arc::clone(&self.model_store);
+        let autopilot_bg = Arc::clone(&self.autopilot_enabled);
         let wake_ctx_bg = Arc::clone(&self.wake_ctx);
         let (tx, rx) = mpsc::channel();
 
@@ -2365,6 +2390,7 @@ impl LiveCraftRuntime {
                     wake_bg,
                     shared_bg,
                     model_store_bg,
+                    autopilot_bg,
                     tx,
                     wake_ctx_bg,
                     initial_cfg,
@@ -2526,6 +2552,7 @@ impl LiveCraftRuntime {
 struct WorkerWakeSignal {
     stop: Arc<AtomicBool>,
     dat_dirty: AtomicBool,
+    autopilot_dirty: AtomicBool,
     lock: Mutex<()>,
     cvar: Condvar,
 }
@@ -2535,6 +2562,7 @@ impl WorkerWakeSignal {
         Self {
             stop,
             dat_dirty: AtomicBool::new(false),
+            autopilot_dirty: AtomicBool::new(false),
             lock: Mutex::new(()),
             cvar: Condvar::new(),
         }
@@ -2552,6 +2580,12 @@ impl WorkerWakeSignal {
         self.cvar.notify_all();
     }
 
+    fn mark_autopilot_dirty(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.autopilot_dirty.store(true, Ordering::Release);
+        self.cvar.notify_all();
+    }
+
     fn take_dat_dirty(&self) -> bool {
         self.dat_dirty.swap(false, Ordering::AcqRel)
     }
@@ -2565,12 +2599,19 @@ impl WorkerWakeSignal {
     }
 
     fn sleep_interruptible(&self, total_ms: u64) {
-        if total_ms == 0 || self.is_stopped() || self.dat_dirty.load(Ordering::Acquire) {
+        if total_ms == 0
+            || self.is_stopped()
+            || self.dat_dirty.load(Ordering::Acquire)
+            || self.autopilot_dirty.swap(false, Ordering::AcqRel)
+        {
             return;
         }
         let deadline = Instant::now() + Duration::from_millis(total_ms);
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !self.stop.load(Ordering::Acquire) && !self.dat_dirty.load(Ordering::Acquire) {
+        while !self.stop.load(Ordering::Acquire)
+            && !self.dat_dirty.load(Ordering::Acquire)
+            && !self.autopilot_dirty.swap(false, Ordering::AcqRel)
+        {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
@@ -2638,6 +2679,7 @@ fn run_worker_loop(
     wake: Arc<WorkerWakeSignal>,
     shared_cfg: Arc<Mutex<SharedWorkerConfig>>,
     model_store: Arc<ActiveModelStore>,
+    autopilot_enabled: Arc<AtomicBool>,
     tx: mpsc::Sender<RuntimeUpdate>,
     wake_ctx: Arc<Mutex<Option<egui::Context>>>,
     init_cfg: SharedWorkerConfig,
@@ -2672,6 +2714,8 @@ fn run_worker_loop(
         .unwrap_or_else(|| damaged_waterway_component_preset(&init_cfg.profile));
     let mut pipeline = LiveCopilotPipeline::new(init_spec, init_cfg.reset_seq);
     pipeline.set_stop_flag(Some(Arc::clone(&stop)));
+    let mut autopilot = AutopilotController::new();
+    let mut input_executor = default_input_executor();
     let mut gcd_detector: Option<HotbarGcdDetector> = None;
     let mut gcd_detector_key: Option<(DoHJob, (u32, u32), GeometryCalibration, u32)> = None;
 
@@ -2693,6 +2737,7 @@ fn run_worker_loop(
                 capturer.disconnect();
                 connected_info = None;
                 last_not_found_reported = false;
+                autopilot.reset_all();
             }
         }
 
@@ -2861,6 +2906,7 @@ fn run_worker_loop(
                 transient_capture_failures = 0;
                 capturer.disconnect();
                 connected_info = None;
+                autopilot.reset_all();
                 reader.reset_live_offset();
                 char_stats_debouncer.reset();
                 character_panel_open = false;
@@ -2912,6 +2958,7 @@ fn run_worker_loop(
                 transient_capture_failures = 0;
                 capturer.disconnect();
                 connected_info = None;
+                autopilot.reset_all();
                 reader.reset_live_offset();
                 char_stats_debouncer.reset();
                 character_panel_open = false;
@@ -3174,6 +3221,46 @@ fn run_worker_loop(
                 if wake.is_stopped() {
                     break;
                 }
+
+                // Automatic Top-1 recommendation execution ("自动挡"): strictly foreground-gated & single-craft.
+                let auto_on = autopilot_enabled.load(Ordering::Acquire);
+                let target_native_id = connected_info.as_ref().map(|(id, _, _)| id.as_str());
+                let auto_dispatch_table =
+                    if auto_on && payload.observation.window_open && payload.recipe_identified {
+                        Some(SkillDispatchTable::build_with_scale_and_duty_mode(
+                            cfg.job,
+                            snap,
+                            payload.frame_size,
+                            cfg.calibration,
+                            buffer_to_game_scale,
+                            payload.duty_action_layout_mode,
+                        ))
+                    } else {
+                        None
+                    };
+                let top1_action = payload
+                    .solve_output
+                    .as_ref()
+                    .and_then(|o| o.recommendations.first().map(|r| r.action));
+                payload.autopilot_status = autopilot.tick(
+                    AutopilotTickInput {
+                        enabled: auto_on,
+                        target_native_id,
+                        window_open: payload.observation.window_open,
+                        recipe_identified: payload.recipe_identified,
+                        is_casting_transition: payload.casting_transition.is_casting_transition,
+                        drive_mode: payload.casting_transition.drive_mode,
+                        is_gamepad_mode: snap.is_gamepad_mode(),
+                        frame_size: payload.frame_size,
+                        spec: &payload.spec,
+                        state: &payload.tracked_state,
+                        top1_action,
+                        solve_step: payload.solve_step,
+                        dispatch_table: auto_dispatch_table.as_ref(),
+                        now_ms: unix_timestamp_ms(),
+                    },
+                    input_executor.as_mut(),
+                );
 
                 // Publish directly to local read-only WS/HTTP API when active.
                 if let Some(ref api) = cfg.local_api {

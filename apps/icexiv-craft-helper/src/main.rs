@@ -14702,11 +14702,12 @@ mod tests {
             "clicking status-bar '更新日志' button must persist last_seen_changelog_version"
         );
 
-        // Verify two-column split layout & default selected current running version (0.1.1)
+        // Verify two-column split layout & default selected current running version
+        let expected_running_ver = env!("CARGO_PKG_VERSION");
         assert_eq!(
             light_unread.changelog_selected_version.as_deref(),
-            Some("0.1.1"),
-            "modal must default to currently running version 0.1.1"
+            Some(expected_running_ver),
+            "modal must default to currently running version {expected_running_ver}"
         );
         let modal_v011_texts = render_audit::collect_text_shapes(&out_light_modal_v011);
         assert!(
@@ -14719,21 +14720,37 @@ mod tests {
             .iter()
             .find(|t| t.text == "v0.1.0" && t.rect.min.y < bar_top)
             .expect("left version list must show v0.1.0");
-        let left_unrel = modal_v011_texts
+        let left_v011 = modal_v011_texts
             .iter()
-            .find(|t| t.text == "未发布" && t.rect.min.y < bar_top)
-            .expect("left version list must show 未发布 when Unreleased is populated");
+            .find(|t| t.text == "v0.1.1" && t.rect.min.y < bar_top)
+            .expect("left version list must show v0.1.1");
         let right_current_badge = modal_v011_texts
             .iter()
             .find(|t| t.text == "当前版本")
             .expect("right detail pane must show 当前版本 badge for running version");
-        let right_v011_content = modal_v011_texts
+        let has_embedded_unreleased = crate::changelog::embedded_changelog_versions()
             .iter()
-            .find(|t| t.text.contains("CONTROL0.DAT") || t.text.contains("热键栏可见性判定"))
-            .expect("right detail pane must render v0.1.1 changes");
+            .any(|v| v.id == "unreleased");
+        if has_embedded_unreleased {
+            let left_unrel = modal_v011_texts
+                .iter()
+                .find(|t| t.text == "未发布" && t.rect.min.y < bar_top)
+                .expect("left version list must show 未发布 when Unreleased is populated");
+            assert!(
+                left_unrel.rect.max.x + 20.0 < right_current_badge.rect.min.x,
+                "未发布 entry must stay strictly left of right detail pane"
+            );
+        }
+        let right_current_section = modal_v011_texts
+            .iter()
+            .find(|t| {
+                matches!(t.text.as_str(), "新增" | "优化" | "修复")
+                    && t.rect.min.x > left_v010.rect.max.x + 20.0
+            })
+            .expect("right detail pane must render current version section headings");
         assert!(
             left_v010.rect.max.x + 20.0 < right_current_badge.rect.min.x
-                && left_unrel.rect.max.x + 20.0 < right_v011_content.rect.min.x,
+                && left_v011.rect.max.x + 20.0 < right_current_section.rect.min.x,
             "left version list must stay strictly left of right detail pane"
         );
         // Status bar red dot must be extinguished immediately while modal is open

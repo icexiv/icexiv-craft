@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### 新增
+- 新增第 11 种制作状态「强韧」完整支持：实机直接识别「强韧」状态球与文字，按游戏内确定性规则（耐久消耗减半且下个工次 100% 出现「结实」）进行求解与推演，并在主界面、浮层、历史复盘、沙盒与本地 API 中原生展示 ([6b0e8f1](https://github.com/icexiv/icexiv-craft/commit/6b0e8f1))
+
+### 优化
+- 按当前配方 `ConditionsFlag` 候选掩码过滤不可能出现的状态球（完整保留仅含强韧位的配方在下一工次出现「结实」及「奇迹之材」生效期的合法状态），提升实机状态识别稳健性 ([6b0e8f1](https://github.com/icexiv/icexiv-craft/commit/6b0e8f1))
+- 将全部 11 种制作状态名称与悬停说明对齐国服游戏内官方文案（如「通常」「好兆头」「强韧」及对应效果说明） ([6b0e8f1](https://github.com/icexiv/icexiv-craft/commit/6b0e8f1))
+
 ## [0.1.1] - 2026-12-29
 
 ### 新增

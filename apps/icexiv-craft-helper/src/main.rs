@@ -2456,8 +2456,11 @@ mod tests {
         );
 
         let hud = state.build_overlay_hud_snapshot();
-        let spark = hud.sparkline.as_ref().expect("sparkline must persist");
-        assert!((spark.series[0].values.last().copied().unwrap_or(0.0) - 1.0).abs() < 1e-6);
+        assert!(!hud.is_crafting);
+        assert!(
+            hud.sparkline.is_none(),
+            "idle/unidentified HUD snapshot must not attach stale previous-craft sparkline"
+        );
     }
 
     #[test]
@@ -13755,5 +13758,661 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ghost_unidentified_frame_from_idle_suppresses_hud_and_stale_sparkline() {
+        use craft_session::SessionPhase;
+        let mut state = AppState::new_isolated(None);
+        state.live.monitoring = true;
+        state.live.window_connected = true;
+        state.config.overlay_hide_when_idle = true;
+
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+        let init_spec = damaged_waterway_component_preset(&profile);
+        let mut pipeline = LiveCopilotPipeline::new(init_spec.clone(), 0);
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: None,
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 0,
+            reset_seq: 0,
+            local_api: None,
+        };
+
+        // 1. Complete a real craft so `state.live_points` is populated, then close window back to Idle.
+        let obs_step1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(60, 60)),
+            progress: Some(ValuePair::new(0, 11250)),
+            quality: Some(ValuePair::new(0, 31520)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let p1 = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs_step1,
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("step 1");
+        assert!(p1.recipe_identified);
+        state.apply_runtime_sample(p1);
+        assert!(state.live.is_crafting);
+        assert!(!state.live_points.is_empty());
+
+        // Close window cleanly back to Idle (Staging -> Idle after 3 closed frames).
+        let closed_obs = SynthesisObservation {
+            window_open: false,
+            ..Default::default()
+        };
+        for i in 0..3 {
+            let p_closed = pipeline
+                .ingest_sample(
+                    "test",
+                    "FFXIV",
+                    closed_obs.clone(),
+                    None,
+                    None,
+                    4.0,
+                    2.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    None,
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    2_000 + i * 250,
+                    None,
+                )
+                .expect("closed frame");
+            state.apply_runtime_sample(p_closed);
+        }
+        assert!(!state.live.is_crafting);
+        assert_eq!(state.live.session_phase, SessionPhase::Idle);
+        assert!(
+            !state.live_points.is_empty(),
+            "previous craft live_points remain available for main-window chart"
+        );
+
+        // 2. Inject ghost frame (window_open=true, dur=None, prog=None, quality=86/9, step=16) from Idle.
+        let ghost_obs = SynthesisObservation {
+            window_open: true,
+            step: Some(16),
+            durability: None,
+            progress: None,
+            quality: Some(ValuePair::new(86, 9)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Poor),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.65,
+        };
+        let p_ghost = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                ghost_obs,
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                5_000,
+                None,
+            )
+            .expect("ghost frame");
+        assert!(!p_ghost.recipe_identified);
+        state.apply_runtime_sample(p_ghost);
+
+        assert!(
+            !state.live.is_crafting,
+            "unidentified ghost observation lacking dur & prog MUST NOT flip is_crafting=true"
+        );
+        assert!(!state.live.recipe_identified);
+
+        let hud_ghost = state.build_overlay_hud_snapshot();
+        assert!(!hud_ghost.is_crafting);
+        assert!(
+            hud_ghost.sparkline.is_none(),
+            "ghost/idle HUD snapshot MUST NOT emit stale previous-craft sparkline"
+        );
+        let scene_ghost = crate::overlay_builders::build_expert_copilot_scene(&hud_ghost);
+        assert!(
+            !scene_ghost
+                .items
+                .iter()
+                .any(|item| matches!(&item.primitive, overlay::OverlayPrimitive::HudStrip { .. })),
+            "ghost observation from Idle MUST NOT pop up floating「等待求解…」HUD strip"
+        );
+
+        // 3. Even when an unidentified frame DOES carry a progress limit (so is_crafting=true, recipe_identified=false),
+        //    the HUD snapshot MUST STILL suppress stale previous-craft sparkline.
+        let unid_with_prog = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: None,
+            progress: Some(ValuePair::new(0, 99999)),
+            quality: Some(ValuePair::new(0, 88888)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.90,
+        };
+        let p_unid = pipeline
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                unid_with_prog,
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                6_000,
+                None,
+            )
+            .expect("unidentified with progress");
+        assert!(!p_unid.recipe_identified);
+        state.apply_runtime_sample(p_unid);
+        assert!(state.live.is_crafting);
+        assert!(!state.live.recipe_identified);
+        let hud_unid = state.build_overlay_hud_snapshot();
+        assert!(
+            hud_unid.sparkline.is_none(),
+            "unidentified craft HUD MUST NEVER attach previous craft live_points as sparkline"
+        );
+    }
+
+    #[test]
+    fn suspended_and_close_debounce_ignore_incomplete_frames_and_still_timeout_to_idle() {
+        use craft_session::SessionPhase;
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+        let init_spec = damaged_waterway_component_preset(&profile);
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: None,
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 0,
+            reset_seq: 0,
+            local_api: None,
+        };
+
+        let make_active_pipeline = |start_ts: u64| -> LiveCopilotPipeline {
+            let mut pipeline = LiveCopilotPipeline::new(init_spec.clone(), 0);
+            let obs1 = SynthesisObservation {
+                window_open: true,
+                step: Some(1),
+                durability: Some(ValuePair::new(60, 60)),
+                progress: Some(ValuePair::new(0, 11250)),
+                quality: Some(ValuePair::new(0, 31520)),
+                cp: Some(ValuePair::new(764, 764)),
+                condition: Some(CraftCondition::Normal),
+                crafter_level: Some(100),
+                observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+                confidence: 0.99,
+            };
+            let _ = pipeline
+                .ingest_sample(
+                    "test",
+                    "FFXIV",
+                    obs1,
+                    None,
+                    None,
+                    4.0,
+                    2.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    start_ts,
+                    None,
+                )
+                .expect("step 1");
+
+            // Advance to step 2 (2 consecutive frames in StepOnly mode) -> Active
+            let obs2 = SynthesisObservation {
+                window_open: true,
+                step: Some(2),
+                durability: Some(ValuePair::new(50, 60)),
+                progress: Some(ValuePair::new(1500, 11250)),
+                quality: Some(ValuePair::new(0, 31520)),
+                cp: Some(ValuePair::new(758, 764)),
+                condition: Some(CraftCondition::Normal),
+                crafter_level: Some(100),
+                observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+                confidence: 0.99,
+            };
+            let mut last_phase = SessionPhase::Idle;
+            for dt in [250u64, 500] {
+                let p = pipeline
+                    .ingest_sample(
+                        "test",
+                        "FFXIV",
+                        obs2.clone(),
+                        None,
+                        None,
+                        4.0,
+                        2.0,
+                        (1920, 1080),
+                        None,
+                        SynthesisWindowRois::default(),
+                        Some(true),
+                        ExpBarReading::default(),
+                        false,
+                        None,
+                        &worker_cfg,
+                        None,
+                        start_ts + dt,
+                        None,
+                    )
+                    .expect("step 2");
+                last_phase = p.session_snapshot.phase;
+            }
+            assert_eq!(last_phase, SessionPhase::Active);
+            pipeline
+        };
+
+        let bogus_incomplete = SynthesisObservation {
+            window_open: true,
+            step: Some(16),
+            durability: None,
+            progress: None,
+            quality: Some(ValuePair::new(86, 9)),
+            cp: Some(ValuePair::new(758, 764)),
+            condition: Some(CraftCondition::Poor),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.65,
+        };
+        let closed_obs = SynthesisObservation {
+            window_open: false,
+            ..Default::default()
+        };
+
+        // Case A: Suspended + periodic bogus `dur=None, prog=None` frames every 2s + closed frame at 10.5s -> Idle
+        let mut p_a = make_active_pipeline(1_000);
+        let p_susp = p_a
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                closed_obs.clone(),
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                10_000,
+                None,
+            )
+            .expect("enter suspended");
+        assert_eq!(p_susp.session_snapshot.phase, SessionPhase::Suspended);
+
+        for ts in [12_000u64, 14_000, 16_000, 18_000] {
+            let p_bogus = p_a
+                .ingest_sample(
+                    "test",
+                    "FFXIV",
+                    bogus_incomplete.clone(),
+                    None,
+                    None,
+                    4.0,
+                    2.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    None,
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("bogus frame in suspended");
+            assert_eq!(
+                p_bogus.session_snapshot.phase,
+                SessionPhase::Suspended,
+                "incomplete frame at ts={ts} must NOT resume Suspended to Active"
+            );
+            assert!(
+                !p_bogus.observation.window_open,
+                "suppressed incomplete frame must not flash HUD open"
+            );
+        }
+
+        let p_timeout = p_a
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                closed_obs.clone(),
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                20_500,
+                None,
+            )
+            .expect("timeout close");
+        assert_eq!(
+            p_timeout.session_snapshot.phase,
+            SessionPhase::Idle,
+            "Suspended must still time out to Idle after 10s despite periodic incomplete frames"
+        );
+        assert!(matches!(
+            p_timeout.finished_session,
+            Some((CraftSessionOutcome::AbortedOrUnknown, _))
+        ));
+
+        // Case B: Suspended receiving ONLY bogus `dur=None, prog=None` frames past 10s ALSO times out to Idle
+        let mut p_b = make_active_pipeline(1_000);
+        let p_susp_b = p_b
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                closed_obs.clone(),
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                30_000,
+                None,
+            )
+            .expect("enter suspended B");
+        assert_eq!(p_susp_b.session_snapshot.phase, SessionPhase::Suspended);
+        for ts in [32_000u64, 34_000, 36_000, 38_000] {
+            let p = p_b
+                .ingest_sample(
+                    "test",
+                    "FFXIV",
+                    bogus_incomplete.clone(),
+                    None,
+                    None,
+                    4.0,
+                    2.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    None,
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("bogus frame B");
+            assert_eq!(p.session_snapshot.phase, SessionPhase::Suspended);
+        }
+        let p_expired_b = p_b
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                bogus_incomplete.clone(),
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                40_500,
+                None,
+            )
+            .expect("expired bogus frame B");
+        assert_eq!(p_expired_b.session_snapshot.phase, SessionPhase::Idle);
+        assert!(matches!(
+            p_expired_b.finished_session,
+            Some((CraftSessionOutcome::AbortedOrUnknown, _))
+        ));
+
+        // Case C: Staging with closed_streak == 1 ignores bogus `dur=None, prog=None` frames without resetting debounce
+        let mut p_c = LiveCopilotPipeline::new(init_spec, 0);
+        let obs1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(60, 60)),
+            progress: Some(ValuePair::new(0, 11250)),
+            quality: Some(ValuePair::new(0, 31520)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let p_stg = p_c
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                obs1,
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                50_000,
+                None,
+            )
+            .expect("enter staging");
+        assert_eq!(p_stg.session_snapshot.phase, SessionPhase::Staging);
+
+        // 1 closed frame -> closed_streak = 1
+        let p_c1 = p_c
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                closed_obs.clone(),
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                50_250,
+                None,
+            )
+            .expect("staging closed 1");
+        assert_eq!(p_c1.session_snapshot.phase, SessionPhase::Staging);
+
+        // 2 bogus incomplete frames must NOT promote Staging -> Active or reset closed_streak
+        for ts in [50_500u64, 50_750] {
+            let p_bg = p_c
+                .ingest_sample(
+                    "test",
+                    "FFXIV",
+                    bogus_incomplete.clone(),
+                    None,
+                    None,
+                    4.0,
+                    2.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    None,
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("bogus in staging");
+            assert_eq!(p_bg.session_snapshot.phase, SessionPhase::Staging);
+        }
+
+        // Only 2 more closed frames needed to reach total 3 -> Idle
+        let p_c2 = p_c
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                closed_obs.clone(),
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                51_000,
+                None,
+            )
+            .expect("staging closed 2");
+        assert_eq!(p_c2.session_snapshot.phase, SessionPhase::Staging);
+
+        let p_c3 = p_c
+            .ingest_sample(
+                "test",
+                "FFXIV",
+                closed_obs,
+                None,
+                None,
+                4.0,
+                2.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                None,
+                ExpBarReading::default(),
+                false,
+                None,
+                &worker_cfg,
+                None,
+                51_250,
+                None,
+            )
+            .expect("staging closed 3");
+        assert_eq!(
+            p_c3.session_snapshot.phase,
+            SessionPhase::Idle,
+            "Staging closed_streak must NOT be reset by incomplete frames"
+        );
     }
 }

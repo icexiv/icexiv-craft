@@ -3513,3 +3513,534 @@ fn character_stats_reader_relocate_cooldown_static_skip_and_immediate_first_fram
     assert!(!res_reset.window_open);
     assert_eq!(reader.relocate_scan_count(), 3);
 }
+
+/// 辅助函数：使用离线模板库字形在合成制作窗 ROI 中渲染清晰抗锯齿数字/分数（支持测试直接验证数值与窗口守卫）
+fn draw_bank_text_in_roi(
+    img: &mut RgbaImage,
+    cal: &WindowCalibration,
+    roi: vision::NormalizedRect,
+    bank: &vision::font_bank::FamilyBank,
+    text: &str,
+    fg_rgb: [u8; 3],
+) {
+    use vision::font_bank::CANON_H;
+    let r = cal.to_pixel_rect(roi);
+    let rx = r.x.round() as i32;
+    let ry = r.y.round() as i32;
+    let rw = r.width.round() as usize;
+    let rh = r.height.round() as usize;
+    if rw < 8 || rh < 8 {
+        return;
+    }
+
+    let glyph_h = ((rh as f32) * 0.62).round().clamp(10.0, 26.0) as usize;
+    let spacing = ((1.5 * cal.eff_scale).round() as i32).max(1);
+    let mut rendered: Vec<(usize, Vec<f32>)> = Vec::new();
+    let mut total_w = 0i32;
+    for (idx, ch) in text.chars().enumerate() {
+        let g = bank
+            .base_with_slash
+            .iter()
+            .find(|t| t.ch == ch)
+            .unwrap_or_else(|| panic!("missing offline glyph '{ch}'"));
+        let tw = ((g.w as f32 / CANON_H as f32) * glyph_h as f32)
+            .round()
+            .max(2.0) as usize;
+        let bmp = vision::resample_bilinear(&g.raw, g.w, CANON_H, tw, glyph_h);
+        if idx > 0 {
+            total_w += spacing;
+        }
+        total_w += tw as i32;
+        rendered.push((tw, bmp));
+    }
+
+    let start_x = rx + ((rw as i32 - total_w) / 2).max(2);
+    let start_y = ry + ((rh as i32 - glyph_h as i32) / 2).max(1);
+    let (fw, fh) = img.dimensions();
+    let mut cursor = start_x;
+    for (idx, (tw, bmp)) in rendered.iter().enumerate() {
+        if idx > 0 {
+            cursor += spacing;
+        }
+        for gy in 0..glyph_h {
+            for gx in 0..*tw {
+                let a = bmp[gy * tw + gx].clamp(0.0, 1.0);
+                if a < 0.02 {
+                    continue;
+                }
+                let px = cursor + gx as i32;
+                let py = start_y + gy as i32;
+                if px >= 0 && py >= 0 && (px as u32) < fw && (py as u32) < fh {
+                    let bg = img.get_pixel(px as u32, py as u32);
+                    let blend = |f: u8, b: u8| -> u8 {
+                        (f32::from(f) * a + f32::from(b) * (1.0 - a)).round() as u8
+                    };
+                    img.put_pixel(
+                        px as u32,
+                        py as u32,
+                        Rgba([
+                            blend(fg_rgb[0], bg[0]),
+                            blend(fg_rgb[1], bg[1]),
+                            blend(fg_rgb[2], bg[2]),
+                            255,
+                        ]),
+                    );
+                }
+            }
+        }
+        cursor += *tw as i32;
+    }
+}
+
+/// 辅助函数：在合成帧上绘制 FF14 制作窗上半区（含精确横贯水平分割线、`durability_blocks` 与指定核心字段）
+#[allow(clippy::too_many_arguments)]
+fn draw_synthetic_synthesis_panel_frame(
+    frame_w: u32,
+    frame_h: u32,
+    cal: &WindowCalibration,
+    collapsed: bool,
+    with_divider: bool,
+    durability: Option<(&str, u16)>,
+    progress: Option<&str>,
+    quality: Option<&str>,
+    step: Option<&str>,
+) -> RgbaImage {
+    // 亮色多样 3D 场景背景（折叠窗测试下半区 `y >= 0.50` 保持此背景，无任何 `abort_button`）
+    let mut img = RgbaImage::from_fn(frame_w, frame_h, |x, y| {
+        let r = (195 + ((x / 17 + y / 23) % 35) as u8).min(245);
+        let g = (205 + ((x / 13 + y / 19) % 30) as u8).min(248);
+        let b = (218 + ((x / 29 + y / 11) % 28) as u8).min(252);
+        Rgba([r, g, b, 255])
+    });
+
+    let win_w = (cal.base_width * cal.eff_scale).round() as u32;
+    let win_h = (cal.base_height * cal.eff_scale).round() as u32;
+    let ox = cal.origin_x.round() as u32;
+    let oy = cal.origin_y.round() as u32;
+    let panel_h = if collapsed {
+        (win_h as f32 * 0.49).round() as u32
+    } else {
+        win_h
+    };
+
+    // 暗灰中性面板主体（模拟真实 FF14 轻微纵向渐变 luma 38..46）
+    for dy in 0..panel_h {
+        let y = oy + dy;
+        if y >= frame_h {
+            break;
+        }
+        let v = (40.0 + (dy as f32 / win_h.max(1) as f32) * 6.0).round() as u8;
+        for dx in 0..win_w {
+            let x = ox + dx;
+            if x >= frame_w {
+                break;
+            }
+            img.put_pixel(x, y, Rgba([v, v, v + 2, 255]));
+        }
+    }
+
+    // 精确横贯全窗水平分割线（`DIVIDER_NORM_Y = 87.9 / 568.5`）
+    if with_divider {
+        let scale_ratio = (cal.eff_scale / 1.5).max(0.5);
+        let groove_dy = (2.0 * scale_ratio).round().max(1.0) as u32;
+        let div_y = oy + ((87.9 / 568.5) * win_h as f32).round() as u32;
+        let div_cx = cal.origin_x + (356.5 / 714.0) * win_w as f32;
+        let div_half_w = 0.5 * (686.0 / 714.0) * win_w as f32;
+        let x0 = (div_cx - div_half_w).round().max(0.0) as u32;
+        let x1 = (div_cx + div_half_w).round().min((frame_w - 1) as f32) as u32;
+        for x in x0..=x1 {
+            if div_y >= groove_dy {
+                img.put_pixel(x, div_y - groove_dy, Rgba([22, 22, 24, 255]));
+            }
+            if div_y < frame_h {
+                img.put_pixel(x, div_y, Rgba([126, 126, 130, 255]));
+            }
+        }
+    }
+
+    let rois = SynthesisWindowRois::default().with_normal_hq_offset();
+    let bank = vision::offline_font_bank();
+
+    // 耐久文字 + 8 格物理耐久方块
+    if let Some((dur_txt, lit_dur)) = durability {
+        draw_bank_text_in_roi(
+            &mut img,
+            cal,
+            rois.durability,
+            &bank.geometric,
+            dur_txt,
+            [236, 238, 242],
+        );
+        let bar = cal.to_clamped_pixel_rect(rois.durability_blocks, frame_w, frame_h);
+        let bx0 = bar.x.floor() as u32;
+        let by0 = bar.y.floor() as u32;
+        let bw = bar.width.round() as u32;
+        let bh = bar.height.round() as u32;
+        // 先填充暗空槽
+        for y in by0..(by0 + bh).min(frame_h) {
+            for x in bx0..(bx0 + bw).min(frame_w) {
+                img.put_pixel(x, y, Rgba([28, 28, 32, 255]));
+            }
+        }
+        // 点亮对应半格/满格耐久方块（对齐 `synthesis.uld` 槽位中心 `7.0 + i * 13.0`，宽 `11.5` 逻辑像素覆盖 `4.0`/`10.0` 双采样点）
+        let mut rem = lit_dur;
+        for i in 0..8u32 {
+            let slot_x0 = bx0 + (((1.0 + i as f32 * 13.0) / 105.0) * bw as f32).round() as u32;
+            let slot_w = ((11.5 / 105.0) * bw as f32).round().max(2.0) as u32;
+            let lit_w = if rem >= 10 {
+                rem -= 10;
+                slot_w
+            } else if rem >= 5 {
+                rem = 0;
+                (slot_w / 2).max(1)
+            } else {
+                0
+            };
+            if lit_w > 0 {
+                for y in (by0 + 1)..(by0 + bh.saturating_sub(1)).min(frame_h) {
+                    for x in slot_x0..(slot_x0 + lit_w).min(frame_w) {
+                        img.put_pixel(x, y, Rgba([120, 224, 246, 255]));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(prog_txt) = progress {
+        draw_bank_text_in_roi(
+            &mut img,
+            cal,
+            rois.progress,
+            &bank.condensed,
+            prog_txt,
+            [236, 238, 240],
+        );
+    }
+    if let Some(qual_txt) = quality {
+        draw_bank_text_in_roi(
+            &mut img,
+            cal,
+            rois.quality,
+            &bank.condensed,
+            qual_txt,
+            [236, 238, 240],
+        );
+    }
+    if let Some(step_txt) = step {
+        draw_bank_text_in_roi(
+            &mut img,
+            cal,
+            rois.step_count,
+            &bank.geometric,
+            step_txt,
+            [236, 238, 242],
+        );
+    }
+
+    // 状态球（通常白球）
+    let orb = cal.to_pixel_rect(rois.condition_orb);
+    let ocx = (orb.x + orb.width * 0.5) as i32;
+    let ocy = (orb.y + orb.height * 0.5) as i32;
+    let rad = (orb.width.min(orb.height) * 0.38).round().max(4.0) as i32;
+    for dy in -rad..=rad {
+        for dx in -rad..=rad {
+            if dx * dx + dy * dy <= rad * rad {
+                let px = (ocx + dx).clamp(0, frame_w as i32 - 1) as u32;
+                let py = (ocy + dy).clamp(0, frame_h as i32 - 1) as u32;
+                img.put_pixel(px, py, Rgba([228, 234, 240, 255]));
+            }
+        }
+    }
+
+    img
+}
+
+#[test]
+fn dark_night_town_false_abort_button_and_bogus_step_quality_rejected() {
+    let syn_cal = WindowCalibration {
+        origin_x: 600.0,
+        origin_y: 200.0,
+        eff_scale: 1.5,
+        base_width: 476.0,
+        base_height: 379.0,
+    };
+    let rois = SynthesisWindowRois::default();
+    let bank = vision::offline_font_bank();
+
+    // 构造两类夜间主城误检场景：
+    // 1. 真实夜间主城 3D 场景（暗石板地 + 暗夜蓝天 + 以太之光青蓝辉光 + 路灯暖光）；
+    // 2. 极端纯暗灰场景（即便上半区碰巧接近暗灰底色，也必须因无分割线 + 无耐久/进展 + 非法品质 86/9 被拦截）。
+    let make_night_town_frame = |uniform_dark: bool| -> RgbaImage {
+        let mut img = if uniform_dark {
+            RgbaImage::from_pixel(1920, 1080, Rgba([40, 40, 44, 255]))
+        } else {
+            RgbaImage::from_fn(1920, 1080, |x, y| {
+                if y < 380 {
+                    // 暗夜蓝紫天空 + 以太之光青色光柱
+                    let in_crystal = (760..=920).contains(&x) && y > 180;
+                    if in_crystal {
+                        Rgba([62, 165, 220, 255])
+                    } else {
+                        Rgba([24, 34, 62, 255])
+                    }
+                } else {
+                    // 暗夜石板地 + 不均匀灯光斑驳
+                    let wave = ((x / 19 + y / 13) % 40) as u8;
+                    Rgba([26 + wave, 28 + wave, 34 + wave, 255])
+                }
+            })
+        };
+
+        // 在 `abort_button` ROI 内制造暗底 + ~3% 白色玩家铭牌噪点（旧版 signature 会直接误过）
+        let ab = syn_cal.to_clamped_pixel_rect(rois.abort_button, 1920, 1080);
+        let ax0 = ab.x.floor() as u32;
+        let ay0 = ab.y.floor() as u32;
+        let ax1 = (ab.x + ab.width).ceil() as u32;
+        let ay1 = (ab.y + ab.height).ceil() as u32;
+        let mut idx = 0u32;
+        for y in ay0..ay1.min(1080) {
+            for x in ax0..ax1.min(1920) {
+                idx += 1;
+                if idx.is_multiple_of(30) {
+                    img.put_pixel(x, y, Rgba([235, 238, 242, 255]));
+                } else {
+                    img.put_pixel(x, y, Rgba([44, 44, 48, 255]));
+                }
+            }
+        }
+
+        // 在 `step_count` 与 `quality` 填入清晰伪数字 `16` 与 `86/9`，但不画水平分割线、耐久与进展
+        draw_bank_text_in_roi(
+            &mut img,
+            &syn_cal,
+            rois.step_count,
+            &bank.geometric,
+            "16",
+            [236, 238, 242],
+        );
+        draw_bank_text_in_roi(
+            &mut img,
+            &syn_cal,
+            rois.quality,
+            &bank.condensed,
+            "86/9",
+            [236, 238, 240],
+        );
+        img
+    };
+
+    for uniform_dark in [false, true] {
+        let night_img = make_night_town_frame(uniform_dark);
+
+        // 1. 冷启动先验路径（无 live_offset）
+        let reader = SynthesisFrameReader::default().with_auto_relocate(false);
+        let out = reader.read_frame_calibrated(&night_img, &syn_cal, None, None);
+        assert!(
+            !out.observation.window_open,
+            "night town scene (uniform_dark={uniform_dark}) must NEVER trigger window_open=true: {:?}",
+            out.observation
+        );
+        assert!(out.observation.durability.is_none());
+        assert!(out.observation.progress.is_none());
+        assert!(out.observation.quality.is_none());
+
+        // 2. 热路径（先用真制作窗缓存 live_offset，再切到夜间主城画面）
+        let open_cal = WindowCalibration {
+            origin_x: syn_cal.origin_x + 12.0,
+            origin_y: syn_cal.origin_y + 8.0,
+            ..syn_cal
+        };
+        let open_img = draw_synthetic_synthesis_panel_frame(
+            1920,
+            1080,
+            &open_cal,
+            false,
+            true,
+            Some(("60/60", 60)),
+            Some("1200/5622"),
+            Some("3400/14204"),
+            Some("7"),
+        );
+        let out_open = reader.read_frame_calibrated(&open_img, &syn_cal, None, None);
+        assert!(out_open.observation.window_open);
+
+        let out_hot = reader.read_frame_calibrated(&night_img, &syn_cal, None, None);
+        assert!(
+            !out_hot.observation.window_open,
+            "warm live_offset hot path must NEVER keep window_open=true on night town scene (uniform_dark={uniform_dark}): {:?}",
+            out_hot.observation
+        );
+    }
+}
+
+#[test]
+fn invalid_quality_progress_and_step_values_rejected_by_reader() {
+    let syn_cal = WindowCalibration {
+        origin_x: 560.0,
+        origin_y: 180.0,
+        eff_scale: 1.5,
+        base_width: 476.0,
+        base_height: 379.0,
+    };
+    let reader = SynthesisFrameReader::default().with_auto_relocate(false);
+
+    // 1. 非法品质读数：86/9 (current > max 且 max < 50)、100/50 (current > max)、10/0 (max == 0 && current > 0) 均必须被拒收
+    for bogus_qual in ["86/9", "100/50", "10/0"] {
+        let img = draw_synthetic_synthesis_panel_frame(
+            1920,
+            1080,
+            &syn_cal,
+            false,
+            true,
+            Some(("80/80", 80)),
+            Some("0/4500"),
+            Some(bogus_qual),
+            Some("1"),
+        );
+        let out = reader.read_frame_calibrated(&img, &syn_cal, None, None);
+        assert!(out.observation.window_open);
+        assert_eq!(
+            out.observation.quality, None,
+            "invalid quality '{bogus_qual}' must be rejected, got {:?}",
+            out.observation.quality
+        );
+    }
+
+    // 2. 合法品质边界：0/0（不可 HQ 配方）与 50/60（全库最小非零上限 60）必须正常放行
+    for (valid_qual, expected) in [
+        ("0/0", ValuePair::new(0, 0)),
+        ("50/60", ValuePair::new(50, 60)),
+    ] {
+        let img = draw_synthetic_synthesis_panel_frame(
+            1920,
+            1080,
+            &syn_cal,
+            false,
+            true,
+            Some(("80/80", 80)),
+            Some("0/4500"),
+            Some(valid_qual),
+            Some("1"),
+        );
+        let out = reader.read_frame_calibrated(&img, &syn_cal, None, None);
+        assert!(out.observation.window_open);
+        assert_eq!(
+            out.observation.quality,
+            Some(expected),
+            "valid quality '{valid_qual}' must pass"
+        );
+    }
+
+    // 3. 非法工次 step = 0 必须被拒收
+    let img_step0 = draw_synthetic_synthesis_panel_frame(
+        1920,
+        1080,
+        &syn_cal,
+        false,
+        true,
+        Some(("80/80", 80)),
+        Some("0/4500"),
+        Some("0/10500"),
+        Some("0"),
+    );
+    let out_step0 = reader.read_frame_calibrated(&img_step0, &syn_cal, None, None);
+    assert!(out_step0.observation.window_open);
+    assert_eq!(
+        out_step0.observation.step, None,
+        "invalid step = 0 must be rejected"
+    );
+
+    // 4. 非法进展 current > max（5000/4500）必须被拒收（移除 +50_000 宽容后不再放行）
+    let img_bad_prog = draw_synthetic_synthesis_panel_frame(
+        1920,
+        1080,
+        &syn_cal,
+        false,
+        true,
+        Some(("80/80", 80)),
+        Some("5000/4500"),
+        Some("0/10500"),
+        Some("3"),
+    );
+    let out_bad_prog = reader.read_frame_calibrated(&img_bad_prog, &syn_cal, None, None);
+    assert!(out_bad_prog.observation.window_open);
+    assert_eq!(
+        out_bad_prog.observation.progress, None,
+        "invalid progress 5000/4500 (current > max) must be rejected"
+    );
+}
+
+#[test]
+fn collapsed_synthesis_window_without_abort_button_stays_open_and_accurate() {
+    for scale in [1.0f32, 1.5f32] {
+        let syn_cal = WindowCalibration {
+            origin_x: 540.0,
+            origin_y: 180.0,
+            eff_scale: scale,
+            base_width: 476.0,
+            base_height: 379.0,
+        };
+        let reader = SynthesisFrameReader::default().with_auto_relocate(false);
+
+        // 折叠制作窗：上半区 y < 0.48 完整保留（含水平分割线与核心读数），下半区 y >= 0.50 为亮色 3D 背景且无 abort_button
+        let collapsed_img = draw_synthetic_synthesis_panel_frame(
+            1920,
+            1080,
+            &syn_cal,
+            true,
+            true,
+            Some(("60/60", 60)),
+            Some("1200/5622"),
+            Some("3400/14204"),
+            Some("7"),
+        );
+        let out = reader.read_frame_calibrated(&collapsed_img, &syn_cal, None, None);
+        assert!(
+            out.observation.window_open,
+            "collapsed window at scale={scale} must stay window_open=true without abort_button"
+        );
+        assert_eq!(
+            out.observation.durability,
+            Some(ValuePair::new(60, 60)),
+            "scale={scale}"
+        );
+        assert_eq!(
+            out.observation.progress,
+            Some(ValuePair::new(1200, 5622)),
+            "scale={scale}"
+        );
+        assert_eq!(
+            out.observation.quality,
+            Some(ValuePair::new(3400, 14204)),
+            "scale={scale}"
+        );
+        assert_eq!(out.observation.step, Some(7), "scale={scale}");
+
+        // 折叠窗下即使耐久瞬间被遮挡（durability = None），只要水平分割线 + 上半区暗灰面板签名 + 进展/品质/工次在线仍保持 window_open=true
+        let collapsed_no_dur = draw_synthetic_synthesis_panel_frame(
+            1920,
+            1080,
+            &syn_cal,
+            true,
+            true,
+            None,
+            Some("1200/5622"),
+            Some("3400/14204"),
+            Some("7"),
+        );
+        let out_no_dur = reader.read_frame_calibrated(&collapsed_no_dur, &syn_cal, None, None);
+        assert!(
+            out_no_dur.observation.window_open,
+            "collapsed window with upper-panel signature + divider + prog/qual/step must stay open at scale={scale}"
+        );
+        assert_eq!(
+            out_no_dur.observation.progress,
+            Some(ValuePair::new(1200, 5622))
+        );
+        assert_eq!(
+            out_no_dur.observation.quality,
+            Some(ValuePair::new(3400, 14204))
+        );
+        assert_eq!(out_no_dur.observation.step, Some(7));
+    }
+}

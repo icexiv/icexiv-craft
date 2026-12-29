@@ -806,6 +806,125 @@ impl LiveCopilotPipeline {
 
         let layout_kind = SynthesisLayoutKind::from_rois(&synthesis_rois, obs.window_open);
 
+        // Guard (P1): while Suspended or during Staging/Finalized close debounce (`closed_streak > 0`),
+        // an incomplete observation lacking BOTH durability and progress MUST NOT be treated as a valid
+        // open/resume frame (cannot reset `closed_streak` / `suspended_since_ms` or mutate tracker).
+        if obs.window_open
+            && obs.durability.is_none()
+            && obs.progress.is_none()
+            && self.session_machine.has_pending_close_debounce()
+        {
+            if self.session_machine.is_suspend_timeout_expired(ts_ms) {
+                let tr = self.session_machine.step(
+                    SessionInput::FrameClosed {
+                        had_recent_casting: false,
+                        last_top1: None,
+                    },
+                    ts_ms,
+                    unix_now_secs(),
+                );
+                self.sync_lock_flags(tr.lock_recipe_limits);
+                let mut closed_obs = obs;
+                closed_obs.window_open = false;
+                if tr.snapshot.phase == SessionPhase::Idle {
+                    let _ = self.tracker.ingest_observation(&closed_obs);
+                    self.limits_stabilizer.clear();
+                    self.recipe_initialized = false;
+                    self.locked_recipe_lookup = None;
+                    self.session_observed_max_cp = None;
+                    reset_observed_cp_debounce();
+                    self.last_used_pinned_spec = false;
+                    self.reset_solver_search_cache();
+                    self.cached_solve = None;
+                    self.cached_solve_step = None;
+                    self.last_solve_cfg_sig = None;
+                    self.recent_casting_ts_ms = None;
+                    self.clear_casting_gate(true);
+                }
+                return Ok(RuntimeSamplePayload {
+                    backend_name: backend_name.to_string(),
+                    window_title: window_title.to_string(),
+                    capture_ms,
+                    read_ms,
+                    frame_size,
+                    buffer_to_game_scale: 1.0,
+                    target_is_foreground: true,
+                    observation: closed_obs,
+                    condition_classification,
+                    exp_bar,
+                    synthesis_window_rect: None,
+                    synthesis_relocation_offset: (0.0, 0.0),
+                    synthesis_rois,
+                    character_panel_open: false,
+                    character_stats_reading: None,
+                    duty_action_layout_mode: self.last_duty_action_mode,
+                    duty_steady_hand: None,
+                    recipe_identified: self.recipe_initialized,
+                    spec: self.tracker.spec().clone(),
+                    tracked_state: *self.tracker.state(),
+                    solve_output: self.cached_solve.clone(),
+                    solve_step: self.cached_solve_step,
+                    casting_transition: CastingTransitionDiag {
+                        drive_mode: self.last_drive_mode,
+                        gate_phase: self.turn_gate,
+                        ..CastingTransitionDiag::default()
+                    },
+                    dat_reloaded,
+                    reloaded_snapshot,
+                    physics_residual_ok: self.tracker.efficiency_alert().is_none(),
+                    splendorous_good_detected: self.tracker.splendorous_good_detected(),
+                    efficiency_alert: self.tracker.efficiency_alert().cloned(),
+                    inferred_action: None,
+                    inferred_action_confidence: None,
+                    finished_session: tr.snapshot.finished_session,
+                    session_snapshot: tr.snapshot,
+                    persist_ops: tr.persist_ops,
+                });
+            }
+
+            let mut suppressed_obs = obs;
+            suppressed_obs.window_open = false;
+            return Ok(RuntimeSamplePayload {
+                backend_name: backend_name.to_string(),
+                window_title: window_title.to_string(),
+                capture_ms,
+                read_ms,
+                frame_size,
+                buffer_to_game_scale: 1.0,
+                target_is_foreground: true,
+                observation: suppressed_obs,
+                condition_classification,
+                exp_bar,
+                synthesis_window_rect: None,
+                synthesis_relocation_offset: (0.0, 0.0),
+                synthesis_rois,
+                character_panel_open: false,
+                character_stats_reading: None,
+                duty_action_layout_mode: self.last_duty_action_mode,
+                duty_steady_hand: None,
+                recipe_identified: self.recipe_initialized,
+                spec: self.tracker.spec().clone(),
+                tracked_state: *self.tracker.state(),
+                solve_output: self.cached_solve.clone(),
+                solve_step: self.cached_solve_step,
+                casting_transition: CastingTransitionDiag {
+                    drive_mode: self.last_drive_mode,
+                    gate_phase: self.turn_gate,
+                    ..CastingTransitionDiag::default()
+                },
+                dat_reloaded,
+                reloaded_snapshot,
+                physics_residual_ok: self.tracker.efficiency_alert().is_none(),
+                splendorous_good_detected: self.tracker.splendorous_good_detected(),
+                efficiency_alert: self.tracker.efficiency_alert().cloned(),
+                inferred_action: None,
+                inferred_action_confidence: None,
+                finished_session: None,
+                session_snapshot: self.current_snapshot_noop(),
+                persist_ops: Vec::new(),
+            });
+        }
+
         if !obs.window_open {
             let pre_close_top1 = self
                 .cached_solve
@@ -1592,7 +1711,9 @@ impl LiveCopilotPipeline {
                         } else {
                             duty_changed =
                                 self.update_duty_charges_debounced(duty_steady_hand, raw_signal_a);
-                            if self.session_machine.phase() == SessionPhase::Suspended {
+                            if self.session_machine.phase() == SessionPhase::Suspended
+                                && (raw_obs.durability.is_some() || raw_obs.progress.is_some())
+                            {
                                 call_session_machine = true;
                             }
                         }

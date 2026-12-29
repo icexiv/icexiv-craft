@@ -2686,6 +2686,27 @@ impl AppState {
 
         // Crafting window is open! Check whether recipe limits have been identified before showing spec/solver.
         if !payload.recipe_identified {
+            let has_core_reading =
+                payload.observation.durability.is_some() || payload.observation.progress.is_some();
+            if !self.live.is_crafting && !has_core_reading {
+                // Entering from Idle with an unidentified observation lacking both durability and progress:
+                // keep the floating HUD quiet instead of popping up a ghost「等待求解…」card.
+                self.live.is_crafting = false;
+                self.live.recipe_identified = false;
+                self.live.is_settling = false;
+                self.live.settling_detail = None;
+                self.live.terminal_outcome = None;
+                self.live.in_deterministic_kill_zone = false;
+                self.live.expected_remaining_steps = None;
+                self.live.recommendations.clear();
+                self.live.low_winrate_warning = None;
+                self.live.window_status_text = format!(
+                    "已连接 FF14（{}×{} · {:.1}ms）· 正在识别配方",
+                    payload.frame_size.0, payload.frame_size.1, payload.capture_ms
+                );
+                self.sync_live_overlay_if_enabled();
+                return;
+            }
             self.live.is_crafting = true;
             self.live.recipe_identified = false;
             self.live.is_settling = false;
@@ -3634,21 +3655,27 @@ impl AppState {
             })
             .collect();
 
-        let progress_series: Vec<f32> = self
-            .live_points
-            .iter()
-            .map(|p| p.progress_pct / 100.0)
-            .collect();
-        let quality_series: Vec<f32> = self
-            .live_points
-            .iter()
-            .map(|p| p.quality_pct / 100.0)
-            .collect();
-        let winrate_series: Vec<f32> = self
-            .live_points
-            .iter()
-            .map(|p| p.winrate_pct / 100.0)
-            .collect();
+        let crafting_identified = self.live.is_crafting && self.live.recipe_identified;
+        let sparkline = if crafting_identified {
+            let progress_series: Vec<f32> = self
+                .live_points
+                .iter()
+                .map(|p| p.progress_pct / 100.0)
+                .collect();
+            let quality_series: Vec<f32> = self
+                .live_points
+                .iter()
+                .map(|p| p.quality_pct / 100.0)
+                .collect();
+            let winrate_series: Vec<f32> = self
+                .live_points
+                .iter()
+                .map(|p| p.winrate_pct / 100.0)
+                .collect();
+            build_craft_sparkline(progress_series, quality_series, winrate_series)
+        } else {
+            None
+        };
 
         let recipe_source_tag = if self.live.is_crafting {
             if self.live.recipe_identified {
@@ -3699,7 +3726,6 @@ impl AppState {
             .unwrap_or_default();
 
         let dat_loaded = self.dat_snapshot.is_some() || self.sim_mode;
-        let crafting_identified = self.live.is_crafting && self.live.recipe_identified;
         ExpertHudSnapshot {
             recipe_name: if self.live.is_crafting {
                 if self.live.recipe_identified {
@@ -3777,7 +3803,7 @@ impl AppState {
             hide_when_idle: self.config.overlay_hide_when_idle,
             compact_mode: self.config.overlay_compact_mode,
             show_sparkline: self.config.overlay_show_sparkline,
-            sparkline: build_craft_sparkline(progress_series, quality_series, winrate_series),
+            sparkline,
             hud_mode: self.config.hud_mode,
             hud_dock_side: self.config.hud_dock_side,
             hud_free_anchor: self.config.hud_free_anchor,

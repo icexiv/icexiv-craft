@@ -1074,6 +1074,63 @@ fn is_premature_completion(
     has_safe_quality_continuation(state, spec)
 }
 
+/// 返回严格硬门槛（`RequiredQuality > 0`）配方的最低合格品质门槛 `Some(req_q)`：
+/// 在这类配方中，进展满但 `quality < req_q` 时制作直接失败（终局效用严格为 `0.0`，与炸炉完全等价）。
+///
+/// 对所有 `reqQ == 0` 配方一律返回 `None`，确保常规 HQ、纯完工及收藏品（含 `MultiTier` 与 `TopTier`）
+/// 完整保留原有的低耐久防炸炉完工安全护栏：
+/// - `spec.is_collectable == true`（收藏品无论目标档位均可低品质保底完工）
+/// - `weights.w_hq > 1e-5`（常规可 HQ 配方，NQ 完工仍保有正价值）
+/// - `max_quality == 0` 或多档阶梯（`positive_tiers != 1 || tiers[0] < tiers[2]`）
+#[inline]
+fn hard_threshold_required_quality(spec: &ExpertRecipeSpec) -> Option<u32> {
+    if spec.is_collectable || spec.max_quality == 0 {
+        return None;
+    }
+    let weights = spec.effective_utility_weights();
+    if weights.w_hq > 1e-5 {
+        return None;
+    }
+    let tiers = spec.effective_quality_tiers();
+    let positive_tiers = weights.w_tiers.iter().filter(|&&w| w > 1e-5).count();
+    if positive_tiers != 1 || tiers[0] < tiers[2] {
+        return None;
+    }
+    let req_q = weights.effective_max_quality_goal(spec, tiers);
+    (req_q > 0).then_some(req_q.min(spec.max_quality))
+}
+
+/// 当前是否处于「严格 `reqQ > 0` 硬门槛配方且品质尚未达标（`quality < reqQ`）」区间：
+/// 此区间内任何未达标完工效用恒为 `0`，不应触发「保完工」安全护栏。
+#[inline]
+fn is_unmet_hard_req_q(state: &ExpertState, spec: &ExpertRecipeSpec) -> bool {
+    hard_threshold_required_quality(spec).is_some_and(|req_q| state.quality < req_q)
+}
+
+/// 判断动作在 `reqQ > 0 && quality < reqQ` 下是否会直接推满进展导致未达标失败（终局效用恒为 `0`）：
+/// - 对 100% 确定性作业/精密动作：必然以 `quality + q_gain < reqQ` 立刻失败（若 `DelicateSynthesis` 同回合刚好达标则返回 `false`）；
+/// - 对带失败率的作业动作（如 `RapidSynthesis`）：成功即未达标失败（0 收益）、失手则空耗耐久（0 正期望），严格劣于任何非完工生存/提品分支；
+/// - 若 `final_appraisal > 0` 则进展封顶在 `max_progress - 1`，不会触发提前失败。
+#[inline]
+fn is_under_req_q_early_finish(
+    state: &ExpertState,
+    spec: &ExpertRecipeSpec,
+    action: ExpertAction,
+) -> bool {
+    let Some(req_q) = hard_threshold_required_quality(spec) else {
+        return false;
+    };
+    if state.quality >= req_q || state.buffs.final_appraisal > 0 {
+        return false;
+    }
+    let p_gain = ExpertSim::progress_gain(state, spec, action);
+    if p_gain == 0 || state.progress.saturating_add(p_gain) < spec.max_progress {
+        return false;
+    }
+    let q_gain = ExpertSim::quality_gain(state, spec, action);
+    state.quality.saturating_add(q_gain) < req_q
+}
+
 /// 判断动作是否属于「当前同类 Buff 仍有剩余回合，无意义重复刷新浪费回合与 CP」的退化操作
 #[inline]
 fn is_redundant_buff_refresh(state: &ExpertState, action: ExpertAction) -> bool {
@@ -1172,6 +1229,9 @@ fn has_safe_durability_recovery(state: &ExpertState, spec: &ExpertRecipeSpec) ->
 }
 
 /// 判断动作是否属于「当前可安全修耐时仍低耐久（<=15）硬赌随机耗耐动作（高速/仓促/冒进）」
+///
+/// 对 `reqQ > 0 && quality < reqQ` 硬门槛配方，未达标保完工无意义，仅拦截失败即炸炉的致命赌命
+/// （`is_rng_lethal_gamble`），放开非致命低耐久正期望提品/推进赌招（如结实/安定球 5 耐仓促/冒进）。
 #[inline]
 fn is_unsafe_low_dur_gamble(
     state: &ExpertState,
@@ -1180,6 +1240,9 @@ fn is_unsafe_low_dur_gamble(
 ) -> bool {
     if is_rng_lethal_gamble(state, spec, action) {
         return true;
+    }
+    if is_unmet_hard_req_q(state, spec) {
+        return false;
     }
     if ExpertSim::success_rate(state, action) >= 100 {
         return false;
@@ -2057,13 +2120,15 @@ impl ExpertOnlineSolver {
         let has_recovery = has_safe_durability_recovery(state, spec);
         let safe_continuation = target_q > 0 && has_safe_quality_continuation(state, spec);
         let explicit_rem = explicit_remaining_steps(state, self.config.max_steps_limit);
-        let oracle_safe = if is_low_margin_for_finish(state, spec, explicit_rem) {
-            Some(with_tls_finish_oracle(|o| {
-                o.safe_action_mask(state, spec, horizon)
-            }))
-        } else {
-            None
-        };
+        let unmet_hard_req_q = is_unmet_hard_req_q(state, spec);
+        let oracle_safe =
+            if !unmet_hard_req_q && is_low_margin_for_finish(state, spec, explicit_rem) {
+                Some(with_tls_finish_oracle(|o| {
+                    o.safe_action_mask(state, spec, horizon)
+                }))
+            } else {
+                None
+            };
 
         // 对所有合法动作按低裕度 ProgressFinishOracle 确定性完工安全掩码 + 低耐生存护栏 + 严格劣势动作分级
         // 注意：满耐回耐与重复最终确认作为独立 `dominated` 键排在有效动作之后，不标为 `is_hazard` 避免 UI 期望品质误归零
@@ -2426,8 +2491,16 @@ impl ExpertOnlineSolver {
         // 2. 多线程根并行 Time-Adaptive Sequential Halving (`SH-Det`) + 显式 Chance Node + 跨步 DAG 树复用
         // 树搜索自带多步随机球色前瞻：仅在已满品 / 极危耐久（<=10）/ 显式步数截断临近时施加最坏全白球确定性硬掩码，
         // 避免在中盘错误封杀高难必需的比尔格/高速制作/仓促高期望线路。
-        let use_root_oracle =
-            quality_met || state.durability <= 10 || explicit_rem.is_some_and(|r| r <= 8);
+        // 注意：对 `reqQ > 0 && quality < reqQ` 硬门槛配方，未达标完工效用恒为 0，禁用纯进展白球完工硬掩码。
+        let hard_req_q = hard_threshold_required_quality(spec);
+        let unmet_hard_req_q = hard_req_q.is_some_and(|req_q| state.quality < req_q);
+        let comp_eps = if hard_req_q.is_some() {
+            0.0f64
+        } else {
+            f64::from(HARD_THRESHOLD_COMPLETION_EPS)
+        };
+        let use_root_oracle = !unmet_hard_req_q
+            && (quality_met || state.durability <= 10 || explicit_rem.is_some_and(|r| r <= 8));
         let oracle_safe_stack = use_root_oracle.then(|| {
             with_tls_finish_oracle(|o| {
                 let (_, _, mask, has_safe) = o.safe_action_mask_stack(state, spec, horizon);
@@ -2596,7 +2669,7 @@ impl ExpertOnlineSolver {
             if st.visits > 0 {
                 let v = st.visits as f64;
                 q_vals[i] = if is_conditioned_v5 {
-                    ((st.value_sum + f64::from(HARD_THRESHOLD_COMPLETION_EPS) * st.completed_sum
+                    ((st.value_sum + comp_eps * st.completed_sum
                         - f64::from(lambda_eff) * st.steps_sum)
                         / v) as f32
                 } else {
@@ -2757,8 +2830,8 @@ impl ExpertOnlineSolver {
 
         // 严格遵循 Gumbel/SH-Det 策略改进原则：主安全带内按 `sh_score = log_prob + sigma(completedQ)` 选招，
         // 既利用对数封顶 `sigma(q)` 让真实更优动作翻盘，又用先验正则屏蔽 1% 低先验动作（如开局空观察）的价值头过拟合噪声。
-        // 若当前目标品质几乎不可达（u_best < 0.02），优先保障完工率而非放弃。
-        let prioritize_completion = u_best < 0.02;
+        // 若当前目标品质几乎不可达（u_best < 0.02）且非 `reqQ > 0` 未达标硬门槛，优先保障完工率而非放弃。
+        let prioritize_completion = !unmet_hard_req_q && u_best < 0.02;
         recs.sort_by(|a, b| {
             a.lethal_or_gamble
                 .cmp(&b.lethal_or_gamble)
@@ -3059,8 +3132,16 @@ impl ExpertOnlineSolver {
         // 2. 多线程根并行纯神经显式 Chance-Node PUCT + 跨步 DAG 树复用
         // 树搜索自带多步随机球色前瞻：仅在已满品 / 极危耐久（<=10）/ 显式步数截断临近时施加最坏全白球确定性硬掩码，
         // 避免在中盘错误封杀高难必需的比尔格/高速制作/仓促高期望线路。
-        let use_root_oracle =
-            quality_met || state.durability <= 10 || explicit_rem.is_some_and(|r| r <= 8);
+        // 注意：对 `reqQ > 0 && quality < reqQ` 硬门槛配方，未达标完工效用恒为 0，禁用纯进展白球完工硬掩码。
+        let hard_req_q = hard_threshold_required_quality(spec);
+        let unmet_hard_req_q = hard_req_q.is_some_and(|req_q| state.quality < req_q);
+        let comp_eps = if hard_req_q.is_some() {
+            0.0f64
+        } else {
+            f64::from(HARD_THRESHOLD_COMPLETION_EPS)
+        };
+        let use_root_oracle = !unmet_hard_req_q
+            && (quality_met || state.durability <= 10 || explicit_rem.is_some_and(|r| r <= 8));
         let oracle_safe_stack = use_root_oracle.then(|| {
             with_tls_finish_oracle(|o| {
                 let (_, _, mask, has_safe) = o.safe_action_mask_stack(state, spec, horizon);
@@ -3293,7 +3374,7 @@ impl ExpertOnlineSolver {
                 let objective_score = if st.visits > 0 {
                     if is_conditioned_v5 {
                         let q_steps = st.steps_sum / v;
-                        mean_val + f64::from(HARD_THRESHOLD_COMPLETION_EPS) * (st.completed_sum / v)
+                        mean_val + comp_eps * (st.completed_sum / v)
                             - f64::from(lambda_eff) * q_steps
                     } else {
                         let q_undisc = st.undisc_sum / v;
@@ -3355,7 +3436,7 @@ impl ExpertOnlineSolver {
             })
             .collect();
 
-        let prioritize_completion = u_best < 0.02;
+        let prioritize_completion = !unmet_hard_req_q && u_best < 0.02;
         recs.sort_by(|a, b| {
             a.lethal_or_gamble
                 .cmp(&b.lethal_or_gamble)
@@ -3732,7 +3813,8 @@ impl ExpertOnlineSolver {
 // 纯神经 Chance-Node PUCT 搜索核心（叶节点纯 MlpPolicyValueEvaluator）
 // ═══════════════════════════════════════════════════════════
 
-/// RL 低耐生存安全护栏判定：拦截即刻炸炉、低耐失败即炸炉与可安全修耐时的低耐随机赌命动作
+/// RL 低耐生存与硬门槛安全护栏判定：拦截即刻炸炉、低耐失败即炸炉、未达 `reqQ` 提前完工失败
+/// 与可安全修耐时的低耐随机赌命动作（`reqQ > 0 && quality < reqQ` 时放开非致命低耐赌招）
 #[inline]
 fn is_rl_guarded_hazard(
     state: &ExpertState,
@@ -3742,6 +3824,7 @@ fn is_rl_guarded_hazard(
 ) -> bool {
     is_instant_break(state, spec, action)
         || is_rng_lethal_gamble(state, spec, action)
+        || is_under_req_q_early_finish(state, spec, action)
         || (has_recovery && is_unsafe_low_dur_gamble(state, spec, action))
 }
 
@@ -3842,6 +3925,8 @@ struct RlStaticEvalContext {
     quality_tiers: [u32; 3],
     weights: UtilityWeights,
     goal_q: u32,
+    hard_req_q: Option<u32>,
+    completion_eps: f32,
     max_steps_limit: Option<u16>,
     is_graded_or_hq: bool,
     is_universal_v2: bool,
@@ -3860,6 +3945,12 @@ impl RlStaticEvalContext {
         let quality_tiers = spec.effective_quality_tiers();
         let weights = spec.effective_utility_weights();
         let goal_q = weights.effective_max_quality_goal(spec, quality_tiers);
+        let hard_req_q = hard_threshold_required_quality(spec);
+        let completion_eps = if hard_req_q.is_some() {
+            0.0
+        } else {
+            HARD_THRESHOLD_COMPLETION_EPS
+        };
         let model = neural.model();
         let icxv = model.as_icxv();
         let feat_ctx = StaticFeatureContextV1::new(
@@ -3875,6 +3966,8 @@ impl RlStaticEvalContext {
             quality_tiers,
             weights,
             goal_q,
+            hard_req_q,
+            completion_eps,
             max_steps_limit,
             is_graded_or_hq: is_graded_or_hq_recipe(spec),
             is_universal_v2: true,
@@ -4252,6 +4345,7 @@ fn compute_spec_search_fingerprint(
     mix(&mut h, u64::from(spec.job_level));
     mix(&mut h, u64::from(spec.max_cp));
     mix(&mut h, u64::from(spec.is_expert));
+    mix(&mut h, u64::from(spec.is_collectable));
     mix(&mut h, u64::from(spec.manipulation_unlocked));
     mix(&mut h, u64::from(spec.specialist));
     mix(&mut h, u64::from(spec.splendorous_good_bonus));
@@ -4298,6 +4392,8 @@ struct RlPuctArena {
     legacy_node_undisc: Vec<[f32; 3]>,
     tt: Vec<RlTtEntry>,
     tt_gen: u32,
+    /// 树内目标函数完工率微偏置：`reqQ > 0` 硬门槛配方为 `0.0`，其余配方为 `HARD_THRESHOLD_COMPLETION_EPS`
+    completion_eps: f32,
     /// 回溯路径：`(node_idx, edge_idx, branch_idx, step_inc)`
     path: Vec<(u32, u32, u32, f32)>,
 }
@@ -4314,6 +4410,7 @@ impl RlPuctArena {
             legacy_node_undisc: Vec::new(),
             tt: Vec::new(),
             tt_gen: 1,
+            completion_eps: HARD_THRESHOLD_COMPLETION_EPS,
             path: Vec::with_capacity(64),
         }
     }
@@ -4705,6 +4802,10 @@ fn legal_safe_actions_stack(
     let mut all_len = 0usize;
     let mut all_mask = [false; RL_NUM_ACTIONS];
 
+    let mut fallback_legal = [ExpertAction::MuscleMemory; RL_NUM_ACTIONS];
+    let mut fallback_len = 0usize;
+    let mut fallback_mask = [false; RL_NUM_ACTIONS];
+
     let mut safe_legal = [ExpertAction::MuscleMemory; RL_NUM_ACTIONS];
     let mut safe_len = 0usize;
     let mut safe_mask = [false; RL_NUM_ACTIONS];
@@ -4718,6 +4819,11 @@ fn legal_safe_actions_stack(
             all_legal[all_len] = act;
             all_len += 1;
             all_mask[i] = true;
+            if act != ExpertAction::FinalAppraisal {
+                fallback_legal[fallback_len] = act;
+                fallback_len += 1;
+                fallback_mask[i] = true;
+            }
             let hazard = is_rl_guarded_hazard(state, spec, act, has_recovery)
                 || is_dominated_rl_action(state, spec, act);
             if !hazard {
@@ -4744,10 +4850,17 @@ fn legal_safe_actions_stack(
         }
     }
 
-    if oracle_safe_mask.is_some() && oracle_len > 0 {
+    // 0-step FinalAppraisal alone (when every step-advancing action is already a hazard) cannot
+    // roll a new orb or recover durability/CP — treat as dead-end so we never loop FinalAppraisal.
+    let only_useless_fa = safe_len == 1 && safe_legal[0] == ExpertAction::FinalAppraisal;
+    let oracle_only_useless_fa = oracle_len == 1 && oracle_legal[0] == ExpertAction::FinalAppraisal;
+
+    if oracle_safe_mask.is_some() && oracle_len > 0 && !oracle_only_useless_fa {
         (oracle_legal, oracle_len, oracle_mask)
-    } else if safe_len > 0 {
+    } else if safe_len > 0 && !only_useless_fa {
         (safe_legal, safe_len, safe_mask)
+    } else if fallback_len > 0 {
+        (fallback_legal, fallback_len, fallback_mask)
     } else {
         (all_legal, all_len, all_mask)
     }
@@ -5208,7 +5321,7 @@ fn edge_objective_score_at(
 ) -> f32 {
     let edge = &arena.edges[edge_idx];
     if is_conditioned_v5 {
-        edge.q_value + HARD_THRESHOLD_COMPLETION_EPS * edge.q_completed - lambda_eff * edge.q_steps
+        edge.q_value + arena.completion_eps * edge.q_completed - lambda_eff * edge.q_steps
     } else {
         let q_undisc = arena
             .legacy_edge_undisc
@@ -5228,7 +5341,7 @@ fn node_objective_score_at(
 ) -> f32 {
     let node = &arena.nodes[node_idx];
     if is_conditioned_v5 {
-        node.q_value + HARD_THRESHOLD_COMPLETION_EPS * node.q_completed - lambda_eff * node.q_steps
+        node.q_value + arena.completion_eps * node.q_completed - lambda_eff * node.q_steps
     } else {
         let q_undisc = arena
             .legacy_node_undisc
@@ -5635,9 +5748,13 @@ fn step_through_chance_node(
         return None;
     }
 
-    // 显式步数截断临近时在内部节点叠加 ProgressFinishOracle 安全掩码（零堆分配栈版本）
+    // 显式步数截断临近时在内部节点叠加 ProgressFinishOracle 安全掩码（零堆分配栈版本）；
+    // 对 `reqQ > 0 && quality < reqQ` 硬门槛未达标节点跳过纯进展完工硬掩码。
     let explicit_rem = explicit_remaining_steps(&next_state, cfg.max_steps_limit);
-    let child_idx = if !next_state.is_terminal(spec) && explicit_rem.is_some_and(|r| r <= 6) {
+    let child_idx = if !next_state.is_terminal(spec)
+        && !is_unmet_hard_req_q(&next_state, spec)
+        && explicit_rem.is_some_and(|r| r <= 6)
+    {
         let horizon = remaining_steps_horizon(&next_state, cfg.max_steps_limit);
         let (mask, has_safe) = with_tls_finish_oracle(|o| {
             let (_, _, m, hs) = o.safe_action_mask_stack(&next_state, spec, horizon);
@@ -5866,6 +5983,7 @@ fn prepare_persistent_root_with_cap(
     tree.arena.reset(0, 48);
     tree.arena
         .ensure_fixed_capacity_ex(max_nodes, max_edges, max_branches);
+    tree.arena.completion_eps = eval_ctx.completion_eps;
     tree.spec_fp = spec_fp;
     tree.cached_u_eff = u_eff;
     tree.cached_backup_mode = cfg.decision_backup_mode;
@@ -5898,6 +6016,9 @@ fn rl_terminal_eval(
         } else {
             rl_terminal_reward(state, spec)
         };
+        let failed_hard_req_q = eval_ctx
+            .hard_req_q
+            .is_some_and(|req_q| state.quality < req_q);
         let max_qual = if state.quality >= eval_ctx.goal_q {
             1.0
         } else {
@@ -5914,7 +6035,11 @@ fn rl_terminal_eval(
             completed: 1.0,
             max_qual,
             q_ratio: None,
-            expected_steps: Some(0.0),
+            expected_steps: Some(if failed_hard_req_q {
+                BROKEN_TERMINAL_PENALTY_STEPS
+            } else {
+                0.0
+            }),
             u_std: 0.0,
         }
     } else {
@@ -6426,6 +6551,7 @@ fn run_rl_puct_worker_with_arena_ctx(
     };
     let backup_mode = cfg.decision_backup_mode;
 
+    arena.completion_eps = eval_ctx.completion_eps;
     let mut rng = FastRng::new(seed);
     let root_idx = if let Some(idx) = existing_root_idx {
         idx
@@ -7291,7 +7417,7 @@ fn evaluate_leaf_lockfree(
         .max_actions_per_node()
         .min(MAX_PRECOMPUTED_LEAF_ACTIONS);
     let explicit_rem = explicit_remaining_steps(&state, cfg.max_steps_limit);
-    let safe_stack = if explicit_rem.is_some_and(|r| r <= 6) {
+    let safe_stack = if !is_unmet_hard_req_q(&state, spec) && explicit_rem.is_some_and(|r| r <= 6) {
         let horizon = remaining_steps_horizon(&state, cfg.max_steps_limit);
         Some(with_tls_finish_oracle(|o| {
             let (_, _, m, hs) = o.safe_action_mask_stack(&state, spec, horizon);
@@ -8143,6 +8269,7 @@ fn run_rl_sh_det_worker_with_arena_ctx(
     };
 
     let root_max_actions = sh_cfg.max_considered_actions.clamp(1, RL_NUM_ACTIONS);
+    arena.completion_eps = eval_ctx.completion_eps;
     let mut rng = FastRng::new(seed);
     let root_idx = if let Some(idx) = existing_root_idx {
         idx
@@ -12830,5 +12957,612 @@ mod tests {
             "mid-flight cancel on 400ms RlShDet must abort promptly, got {elapsed_s:?}"
         );
         assert!(!out_s_mid.recommendations.is_empty());
+    }
+
+    #[test]
+    fn req_q_unmet_guards_skip_premature_completion_while_preserving_req_q_zero_controls() {
+        // Build a hard-threshold reqQ > 0 expert spec (water_otter-like, reqQ=17000)
+        let mut req_spec = test_recipe_spec(7920, 17240);
+        req_spec.job_level = 90;
+        req_spec.recipe_job_level = 90;
+        req_spec.max_cp = 685;
+        req_spec.target_quality = Some(17000);
+        req_spec.quality_tiers = [17000, 17000, 17000];
+        req_spec.utility_weights = UtilityWeights::hard_threshold();
+        req_spec.is_collectable = false;
+        req_spec.specialist = false;
+        req_spec.base_progress = 214;
+        req_spec.base_quality = 243;
+
+        // Build reqQ == 0 controls: Normal HQ, Collectable MultiTier, Collectable TopTier, Pure Completion
+        let mut normal_hq = req_spec.clone();
+        normal_hq.is_expert = false;
+        normal_hq.target_quality = None;
+        normal_hq.quality_tiers = [17240, 17240, 17240];
+        normal_hq.utility_weights = UtilityWeights::hq_with_full_bonus(0.25);
+
+        let mut coll_multi = req_spec.clone();
+        coll_multi.is_collectable = true;
+        coll_multi.target_quality = Some(16000);
+        coll_multi.quality_tiers = [8000, 12000, 16000];
+        coll_multi.utility_weights = UtilityWeights::multi_tier(0.25, 0.30, 0.45);
+
+        let coll_top = CollectibleGoalMode::TopTier.apply_to_spec(&coll_multi);
+
+        let mut pure_comp = req_spec.clone();
+        pure_comp.max_quality = 0;
+        pure_comp.target_quality = None;
+        pure_comp.quality_tiers = [0, 0, 0];
+        pure_comp.utility_weights = UtilityWeights::pure_completion();
+
+        // 1. Predicate classification: ONLY true reqQ > 0 non-collectable hard-threshold returns Some(reqQ)
+        assert_eq!(hard_threshold_required_quality(&req_spec), Some(17000));
+        assert_eq!(hard_threshold_required_quality(&normal_hq), None);
+        assert_eq!(hard_threshold_required_quality(&coll_multi), None);
+        assert_eq!(hard_threshold_required_quality(&coll_top), None);
+        assert_eq!(hard_threshold_required_quality(&pure_comp), None);
+
+        // 2. is_unsafe_low_dur_gamble at dur = 15 with MasterMend available:
+        //    - reqQ > 0 && quality < reqQ: allows non-lethal HastyTouch / DaringTouch / RapidSynthesis
+        //    - reqQ > 0 && quality >= reqQ: keeps blocking low-dur gambles
+        //    - reqQ == 0 controls (Normal HQ, Collectable MultiTier & TopTier): keeps blocking low-dur gambles
+        let mut low_dur_unmet = ExpertState::initial(&req_spec);
+        low_dur_unmet.step = 15;
+        low_dur_unmet.durability = 15;
+        low_dur_unmet.cp = 100;
+        low_dur_unmet.progress = 5000;
+        low_dur_unmet.quality = 14000;
+        low_dur_unmet.condition = CraftCondition::Centered;
+        low_dur_unmet.buffs.expedience = true;
+        low_dur_unmet.buffs.trained_perfection_available = false;
+        assert!(has_safe_durability_recovery(&low_dur_unmet, &req_spec));
+        assert!(!is_unsafe_low_dur_gamble(
+            &low_dur_unmet,
+            &req_spec,
+            ExpertAction::HastyTouch
+        ));
+        assert!(!is_unsafe_low_dur_gamble(
+            &low_dur_unmet,
+            &req_spec,
+            ExpertAction::DaringTouch
+        ));
+        assert!(!is_unsafe_low_dur_gamble(
+            &low_dur_unmet,
+            &req_spec,
+            ExpertAction::RapidSynthesis
+        ));
+        // Still blocks lethal RNG gambles where d_cost >= durability
+        let mut lethal_gamble_st = low_dur_unmet;
+        lethal_gamble_st.durability = 10;
+        assert!(is_unsafe_low_dur_gamble(
+            &lethal_gamble_st,
+            &req_spec,
+            ExpertAction::HastyTouch
+        ));
+        // Sturdy (d_cost = 5 < dur = 10) is non-lethal -> allowed when reqQ unmet!
+        lethal_gamble_st.condition = CraftCondition::Sturdy;
+        assert!(!is_unsafe_low_dur_gamble(
+            &lethal_gamble_st,
+            &req_spec,
+            ExpertAction::HastyTouch
+        ));
+
+        // Once quality >= reqQ, existing low-dur gamble protection is restored
+        let mut low_dur_met = low_dur_unmet;
+        low_dur_met.quality = 17000;
+        assert!(is_unsafe_low_dur_gamble(
+            &low_dur_met,
+            &req_spec,
+            ExpertAction::HastyTouch
+        ));
+
+        // All reqQ == 0 controls preserve existing low-dur gamble protection 100%
+        for ctrl in [&normal_hq, &coll_multi, &coll_top] {
+            assert!(
+                is_unsafe_low_dur_gamble(&low_dur_unmet, ctrl, ExpertAction::HastyTouch),
+                "reqQ==0 control {} must keep is_unsafe_low_dur_gamble active",
+                ctrl.name_cn
+            );
+            assert!(is_unsafe_low_dur_gamble(
+                &low_dur_unmet,
+                ctrl,
+                ExpertAction::RapidSynthesis
+            ));
+        }
+
+        // 3. Under-reqQ early finish detection & terminal evaluation
+        let mut near_finish_unmet = ExpertState::initial(&req_spec);
+        near_finish_unmet.step = 20;
+        near_finish_unmet.durability = 10;
+        near_finish_unmet.cp = 40;
+        near_finish_unmet.progress = 7800; // 1 BasicSynthesis (256) finishes progress!
+        near_finish_unmet.quality = 15500; // < 17000 reqQ
+        near_finish_unmet.condition = CraftCondition::Normal;
+        near_finish_unmet.buffs.trained_perfection_available = false;
+
+        assert!(is_under_req_q_early_finish(
+            &near_finish_unmet,
+            &req_spec,
+            ExpertAction::BasicSynthesis
+        ));
+        assert!(is_under_req_q_early_finish(
+            &near_finish_unmet,
+            &req_spec,
+            ExpertAction::CarefulSynthesis
+        ));
+        assert!(is_under_req_q_early_finish(
+            &near_finish_unmet,
+            &req_spec,
+            ExpertAction::RapidSynthesis
+        ));
+        assert!(!is_under_req_q_early_finish(
+            &near_finish_unmet,
+            &req_spec,
+            ExpertAction::Observe
+        ));
+        // FinalAppraisal prevents completion -> not an early finish
+        let mut with_fa = near_finish_unmet;
+        with_fa.buffs.final_appraisal = 5;
+        assert!(!is_under_req_q_early_finish(
+            &with_fa,
+            &req_spec,
+            ExpertAction::BasicSynthesis
+        ));
+        // DelicateSynthesis that hits reqQ in the same step IS allowed!
+        let mut delicate_win = near_finish_unmet;
+        delicate_win.quality = 16900;
+        delicate_win.buffs.inner_quiet = 10;
+        assert!(!is_under_req_q_early_finish(
+            &delicate_win,
+            &req_spec,
+            ExpertAction::DelicateSynthesis
+        ));
+        // DelicateSynthesis that still falls short of reqQ IS blocked!
+        let mut delicate_fail = near_finish_unmet;
+        delicate_fail.quality = 15000;
+        delicate_fail.buffs.inner_quiet = 0;
+        assert!(is_under_req_q_early_finish(
+            &delicate_fail,
+            &req_spec,
+            ExpertAction::DelicateSynthesis
+        ));
+        // reqQ == 0 controls are NEVER flagged as under-reqQ early finish
+        for ctrl in [&normal_hq, &coll_multi, &coll_top, &pure_comp] {
+            assert!(!is_under_req_q_early_finish(
+                &near_finish_unmet,
+                ctrl,
+                ExpertAction::BasicSynthesis
+            ));
+        }
+
+        // Terminal eval for under-reqQ completed state must incur BROKEN_TERMINAL_PENALTY_STEPS
+        // and zero completion_eps so -lambda * steps never rewards suicide completion!
+        let net = make_zero_icxv_evaluator(16, 0);
+        let ctx_req = RlStaticEvalContext::new(&req_spec, &net, 0.38, None);
+        assert_eq!(ctx_req.hard_req_q, Some(17000));
+        assert_eq!(ctx_req.completion_eps, 0.0);
+        let mut failed_done = near_finish_unmet;
+        failed_done.progress = req_spec.max_progress;
+        let eval_fail = rl_terminal_eval(&failed_done, &req_spec, &ctx_req);
+        assert_eq!(eval_fail.value, 0.0);
+        assert_eq!(
+            eval_fail.expected_steps,
+            Some(BROKEN_TERMINAL_PENALTY_STEPS)
+        );
+
+        let mut ok_done = failed_done;
+        ok_done.quality = 17000;
+        let eval_ok = rl_terminal_eval(&ok_done, &req_spec, &ctx_req);
+        assert_eq!(eval_ok.value, 1.0);
+        assert_eq!(eval_ok.expected_steps, Some(0.0));
+
+        // reqQ == 0 controls keep HARD_THRESHOLD_COMPLETION_EPS and 0.0 terminal steps
+        let ctx_ctrl = RlStaticEvalContext::new(&coll_top, &net, 0.38, None);
+        assert_eq!(ctx_ctrl.hard_req_q, None);
+        assert_eq!(ctx_ctrl.completion_eps, HARD_THRESHOLD_COMPLETION_EPS);
+        let eval_ctrl = rl_terminal_eval(&failed_done, &coll_top, &ctx_ctrl);
+        assert_eq!(eval_ctrl.expected_steps, Some(0.0));
+
+        // 4. End-to-end RL solver checks at dur = 10, near progress finish, quality < reqQ:
+        //    Non-finishing actions (Observe / PrudentTouch) exist, so NO RL engine may pick an
+        //    under-reqQ finishing action!
+        for engine in [
+            ExpertSolverEngine::PureRl,
+            ExpertSolverEngine::RlPuct,
+            ExpertSolverEngine::RlShDet,
+        ] {
+            let cfg = ExpertSolverConfig {
+                budget_ms: 15,
+                num_threads: 1,
+                seed: 87801,
+                enable_adaptive_time: false,
+                ..Default::default()
+            };
+            let solver = ExpertOnlineSolver::with_engine(engine, Some(Arc::clone(&net)), cfg);
+            let out = solver.solve(&near_finish_unmet, &req_spec);
+            assert!(
+                !out.recommendations.is_empty(),
+                "{engine:?} must return recommendations"
+            );
+            let top = out.recommendations[0].action;
+            assert!(
+                !is_under_req_q_early_finish(&near_finish_unmet, &req_spec, top),
+                "{engine:?} must NOT pick under-reqQ early finish {top:?} when non-finishing actions exist"
+            );
+        }
+
+        // 5. Once quality >= reqQ at dur = 10, kill-zone / completion oracle finishes cleanly!
+        let mut near_finish_met = near_finish_unmet;
+        near_finish_met.quality = 17000;
+        for engine in [
+            ExpertSolverEngine::PureRl,
+            ExpertSolverEngine::RlPuct,
+            ExpertSolverEngine::RlShDet,
+        ] {
+            let cfg = ExpertSolverConfig {
+                budget_ms: 15,
+                num_threads: 1,
+                seed: 87802,
+                ..Default::default()
+            };
+            let solver = ExpertOnlineSolver::with_engine(engine, Some(Arc::clone(&net)), cfg);
+            let out = solver.solve(&near_finish_met, &req_spec);
+            assert!(
+                out.in_deterministic_kill_zone,
+                "{engine:?} must enter kill zone when quality >= reqQ"
+            );
+            assert_eq!(out.win_prob, 1.0);
+            let top = out.recommendations[0].action;
+            assert!(
+                near_finish_met
+                    .progress
+                    .saturating_add(ExpertSim::progress_gain(&near_finish_met, &req_spec, top))
+                    >= req_spec.max_progress,
+                "{engine:?} must finish progress cleanly once quality >= reqQ, got {top:?}"
+            );
+        }
+
+        // 6. Dead-end state (reqQ > 0, quality < reqQ, dur = 10, cp = 0: every legal action either
+        //    breaks durability or finishes under reqQ): every engine degrades cleanly without panic!
+        let mut dead_end = near_finish_unmet;
+        dead_end.cp = 0;
+        dead_end.buffs.expedience = false;
+        let legal_dead = ExpertSim::legal_actions(&dead_end, &req_spec);
+        assert!(!legal_dead.is_empty());
+        assert!(legal_dead.iter().all(|&a| {
+            is_instant_break(&dead_end, &req_spec, a)
+                || is_under_req_q_early_finish(&dead_end, &req_spec, a)
+        }));
+        for engine in [
+            ExpertSolverEngine::PureRl,
+            ExpertSolverEngine::RlPuct,
+            ExpertSolverEngine::RlShDet,
+            ExpertSolverEngine::HeuristicMcts,
+        ] {
+            let cfg = ExpertSolverConfig {
+                budget_ms: 10,
+                num_threads: 1,
+                seed: 87803,
+                ..Default::default()
+            };
+            let solver = ExpertOnlineSolver::with_engine(engine, Some(Arc::clone(&net)), cfg);
+            let out = solver.solve(&dead_end, &req_spec);
+            assert!(
+                !out.recommendations.is_empty(),
+                "{engine:?} must degrade cleanly on dead-end state"
+            );
+            assert!(
+                ExpertSim::is_legal(&dead_end, &req_spec, out.recommendations[0].action),
+                "{engine:?} dead-end fallback must return a legal action"
+            );
+        }
+
+        // Dead-end with cp = 5 (only 0-step FinalAppraisal is non-hazard): RL engines must NOT
+        // loop FinalAppraisal until cp = 0; they fall back cleanly to step-advancing legal actions.
+        let mut dead_end_fa = dead_end;
+        dead_end_fa.cp = 5;
+        let (fa_cands, fa_len, _) =
+            legal_safe_actions_stack(&dead_end_fa, &req_spec, None, RL_NUM_ACTIONS);
+        assert!(fa_len > 0);
+        assert!(
+            !fa_cands[..fa_len].contains(&ExpertAction::FinalAppraisal),
+            "dead-end fallback must not loop 0-step FinalAppraisal when no step-advancing recovery exists"
+        );
+
+        // 7. reqQ == 0 control at dur = 10, cp = 7, near progress finish (low-dur completion safety):
+        //    PureRl / RlPuct / RlShDet MUST retain ProgressFinishOracle completion mask!
+        let mut ctrl_salvage = near_finish_unmet;
+        ctrl_salvage.cp = 7;
+        ctrl_salvage.quality = 10000; // between tier 1 (8000) and tier 2 (12000) on coll_multi
+        for engine in [
+            ExpertSolverEngine::PureRl,
+            ExpertSolverEngine::RlPuct,
+            ExpertSolverEngine::RlShDet,
+        ] {
+            let cfg = ExpertSolverConfig {
+                budget_ms: 15,
+                num_threads: 1,
+                seed: 87804,
+                enable_adaptive_time: false,
+                ..Default::default()
+            };
+            let solver = ExpertOnlineSolver::with_engine(engine, Some(Arc::clone(&net)), cfg);
+            let out = solver.solve(&ctrl_salvage, &coll_multi);
+            assert!(!out.recommendations.is_empty());
+            let top = out.recommendations[0].action;
+            assert!(
+                !is_instant_break(&ctrl_salvage, &coll_multi, top),
+                "reqQ==0 control {engine:?} must keep low-dur safety guard and never instant-break"
+            );
+        }
+    }
+
+    #[test]
+    fn req_q_low_win_prob_and_dur10_oracle_regression_checks() {
+        // Synthetic ICXV evaluator with u_mean ~ sigmoid(-6.0) ~ 0.00247 (< 0.02 -> triggers
+        // prioritize_completion on reqQ == 0!), p_comp ~ 0.00247, and strong policy prior on Observe.
+        let make_low_u_net = |favored: ExpertAction, boost: f32| -> Arc<MlpPolicyValueEvaluator> {
+            let f_dim = crate::features_v1::ICXV_FEATURE_DIM_V1;
+            let num_actions = RL_NUM_ACTIONS;
+            let hidden = 16usize;
+            let head_spec = HeadSpec {
+                entries: vec![
+                    HeadSpecEntry {
+                        head_kind: HeadKind::URaw,
+                        offset: 0,
+                        dim: 1,
+                        transform: HeadTransform::Sigmoid,
+                        flags: 1,
+                        range_min: 0.0,
+                        range_max: 1.0,
+                    },
+                    HeadSpecEntry {
+                        head_kind: HeadKind::ESteps,
+                        offset: 1,
+                        dim: 1,
+                        transform: HeadTransform::Sigmoid,
+                        flags: 1,
+                        range_min: 0.0,
+                        range_max: 80.0,
+                    },
+                    HeadSpecEntry {
+                        head_kind: HeadKind::PComp,
+                        offset: 2,
+                        dim: 1,
+                        transform: HeadTransform::Sigmoid,
+                        flags: 1,
+                        range_min: 0.0,
+                        range_max: 1.0,
+                    },
+                    HeadSpecEntry {
+                        head_kind: HeadKind::PFull,
+                        offset: 3,
+                        dim: 1,
+                        transform: HeadTransform::Sigmoid,
+                        flags: 1,
+                        range_min: 0.0,
+                        range_max: 1.0,
+                    },
+                    HeadSpecEntry {
+                        head_kind: HeadKind::EQualityRatio,
+                        offset: 4,
+                        dim: 1,
+                        transform: HeadTransform::Sigmoid,
+                        flags: 1,
+                        range_min: 0.0,
+                        range_max: 1.0,
+                    },
+                    HeadSpecEntry {
+                        head_kind: HeadKind::PTier1,
+                        offset: 5,
+                        dim: 1,
+                        transform: HeadTransform::Sigmoid,
+                        flags: 1,
+                        range_min: 0.0,
+                        range_max: 1.0,
+                    },
+                    HeadSpecEntry {
+                        head_kind: HeadKind::PTier2,
+                        offset: 6,
+                        dim: 1,
+                        transform: HeadTransform::Sigmoid,
+                        flags: 1,
+                        range_min: 0.0,
+                        range_max: 1.0,
+                    },
+                    HeadSpecEntry {
+                        head_kind: HeadKind::PTier3,
+                        offset: 7,
+                        dim: 1,
+                        transform: HeadTransform::Sigmoid,
+                        flags: 1,
+                        range_min: 0.0,
+                        range_max: 1.0,
+                    },
+                ],
+            };
+            let mut policy = LinearParams::zeros(num_actions, hidden);
+            policy.bias[action_index(favored)] = boost;
+            let mut value = LinearParams::zeros(8, hidden);
+            value.bias[0] = -6.0; // URaw ~ 0.00247 (< 0.02!)
+            value.bias[1] = -2.0; // ESteps ~ 9.5
+            value.bias[2] = -6.0; // PComp ~ 0.00247
+            value.bias[3] = -6.0; // PFull ~ 0.00247
+            let ckpt = IcxvCheckpoint {
+                header: IcxvHeader {
+                    abi_version: ICXV_ABI_VERSION_V1,
+                    header_size: ICXV_HEADER_SIZE as u16,
+                    tlv_count: 3,
+                    flags: ICXV_FLAG_HAS_HEAD_ACT,
+                    weight_dtype: WeightDtype::Fp32,
+                    backbone_id: BackboneId::PreLnSilu,
+                    reserved0: 0,
+                    feature_dim: f_dim as u16,
+                    hidden_dim: hidden as u16,
+                    ff_dim: hidden as u16,
+                    num_blocks: 0,
+                    num_actions: num_actions as u16,
+                    num_value_logits: 8,
+                    reserved1: 0,
+                    feature_mask_lo: ICXV_DEFAULT_FEATURE_MASK_LO,
+                    feature_mask_hi: ICXV_DEFAULT_FEATURE_MASK_HI,
+                    tensor_offset: 0,
+                    tensor_bytes: 0,
+                },
+                action_table: canonical_action_table_v1(),
+                feature_schema: canonical_feature_schema_v1(),
+                head_spec,
+                film_spec: None,
+                metadata_json: None,
+                weights: IcxvWeights {
+                    stem: LinearParams::zeros(hidden, f_dim),
+                    film: None,
+                    blocks: Vec::new(),
+                    head_ln: LayerNormParams::identity(hidden),
+                    policy,
+                    value,
+                },
+                fnv1a_64: 0,
+                sha256: [0u8; 32],
+            };
+            let bytes = ckpt.to_bytes().expect("serialize low-u ICXV");
+            Arc::new(MlpPolicyValueEvaluator::from_bytes(&bytes).expect("load low-u ICXV"))
+        };
+
+        let mut req_spec = test_recipe_spec(7920, 17240);
+        req_spec.job_level = 90;
+        req_spec.recipe_job_level = 90;
+        req_spec.max_cp = 685;
+        req_spec.target_quality = Some(17000);
+        req_spec.quality_tiers = [17000, 17000, 17000];
+        req_spec.utility_weights = UtilityWeights::hard_threshold();
+        req_spec.is_collectable = false;
+        req_spec.specialist = false;
+        req_spec.base_progress = 214;
+        req_spec.base_quality = 243;
+
+        let mut normal_hq = req_spec.clone();
+        normal_hq.is_expert = false;
+        normal_hq.target_quality = None;
+        normal_hq.quality_tiers = [17240, 17240, 17240];
+        normal_hq.utility_weights = UtilityWeights::hq_with_full_bonus(0.25);
+
+        // Test A: dur = 10, cp = 106, progress = 6500 (prog_rem = 1420: MasterMend 88 CP -> dur=40,
+        //         cp=18 -> Veneration + 4x BasicSynthesis = 1540 >= 1420 finishes deterministically;
+        //         Observe drops cp to 99 so neither MasterMend+Veneration (106 CP) nor 10-dur lines
+        //         (max 1155) can reach 1420 -> ProgressFinishOracle masks Observe out!)
+        let mut dur10_state = ExpertState::initial(&req_spec);
+        dur10_state.step = 20;
+        dur10_state.durability = 10;
+        dur10_state.cp = 106;
+        dur10_state.progress = 6500;
+        dur10_state.quality = 14000;
+        dur10_state.condition = CraftCondition::Normal;
+        dur10_state.buffs.trained_perfection_available = false;
+
+        // Confirm ProgressFinishOracle itself considers MasterMend safe and Observe unsafe here
+        let (mask, has_safe) = with_tls_finish_oracle(|o| {
+            let (_, _, m, hs) =
+                o.safe_action_mask_stack(&dur10_state, &req_spec, UNLIMITED_FINISH_HORIZON);
+            (m, hs)
+        });
+        assert!(has_safe);
+        assert!(mask[ExpertAction::MasterMend.bit_index() as usize]);
+        assert!(!mask[ExpertAction::Observe.bit_index() as usize]);
+
+        let net_obs = make_low_u_net(ExpertAction::Observe, 6.0);
+        for engine in [ExpertSolverEngine::RlPuct, ExpertSolverEngine::RlShDet] {
+            let cfg = ExpertSolverConfig {
+                budget_ms: 15,
+                num_threads: 1,
+                top_k: 8,
+                seed: 87810,
+                enable_adaptive_time: false,
+                ..Default::default()
+            };
+            // On reqQ > 0 && quality < reqQ: use_root_oracle MUST be off, so Observe is NOT masked
+            // out and receives search visits!
+            let solver_req =
+                ExpertOnlineSolver::with_engine(engine, Some(Arc::clone(&net_obs)), cfg.clone());
+            let out_req = solver_req.solve(&dur10_state, &req_spec);
+            assert!(
+                out_req
+                    .recommendations
+                    .iter()
+                    .any(|r| r.action == ExpertAction::Observe && r.visits > 0),
+                "{engine:?} on unmet reqQ>0 at dur=10 must NOT apply oracle mask that bans Observe, recs={:?}",
+                out_req
+                    .recommendations
+                    .iter()
+                    .map(|r| (r.action, r.visits))
+                    .collect::<Vec<_>>()
+            );
+
+            // On reqQ == 0 control (Normal HQ): use_root_oracle MUST stay ON -> masks Observe (0 visits), picks MasterMend!
+            let solver_ctrl =
+                ExpertOnlineSolver::with_engine(engine, Some(Arc::clone(&net_obs)), cfg);
+            let out_ctrl = solver_ctrl.solve(&dur10_state, &normal_hq);
+            assert!(
+                !out_ctrl
+                    .recommendations
+                    .iter()
+                    .any(|r| r.action == ExpertAction::Observe && r.visits > 0),
+                "{engine:?} on reqQ==0 control at dur=10 must mask Observe via ProgressFinishOracle"
+            );
+            assert_eq!(
+                out_ctrl.recommendations[0].action,
+                ExpertAction::MasterMend,
+                "{engine:?} on reqQ==0 control at dur=10 must keep ProgressFinishOracle guard intact"
+            );
+        }
+
+        // Test B: prioritize_completion (u_best < 0.02) at dur = 20 (above dur<=10 oracle threshold):
+        //         progress = 7800 (1 BasicSynthesis finishes craft with comp=1.0), quality = 0.
+        //         On Normal HQ (reqQ==0): u_best < 0.02 triggers prioritize_completion -> picks BasicSynthesis (comp=1.0)!
+        //         On reqQ > 0 && quality < reqQ: BasicSynthesis is blocked & prioritize_completion is OFF -> picks Observe!
+        let mut low_u_state = dur10_state;
+        low_u_state.durability = 20;
+        low_u_state.cp = 7; // Only Observe (7 CP) and 0-CP actions (BasicSynthesis / HastyTouch) are legal!
+        low_u_state.progress = 7800;
+        low_u_state.quality = 0;
+
+        // Mild Observe preference so both Observe and BasicSynthesis clear min_trusted_visits
+        let net_low_u_mild = make_low_u_net(ExpertAction::Observe, 0.3);
+        for engine in [ExpertSolverEngine::RlPuct, ExpertSolverEngine::RlShDet] {
+            let cfg = ExpertSolverConfig {
+                budget_ms: 15,
+                num_threads: 1,
+                seed: 87811,
+                enable_adaptive_time: false,
+                ..Default::default()
+            };
+            let solver_req = ExpertOnlineSolver::with_engine(
+                engine,
+                Some(Arc::clone(&net_low_u_mild)),
+                cfg.clone(),
+            );
+            let out_req = solver_req.solve(&low_u_state, &req_spec);
+            assert!(
+                !is_under_req_q_early_finish(
+                    &low_u_state,
+                    &req_spec,
+                    out_req.recommendations[0].action
+                ),
+                "{engine:?} on unmet reqQ>0 with u_best<0.02 must NOT prioritize early completion, got {:?}",
+                out_req.recommendations[0].action
+            );
+
+            let solver_ctrl =
+                ExpertOnlineSolver::with_engine(engine, Some(Arc::clone(&net_low_u_mild)), cfg);
+            let out_ctrl = solver_ctrl.solve(&low_u_state, &normal_hq);
+            let top_ctrl = out_ctrl.recommendations[0].action;
+            assert!(
+                low_u_state
+                    .progress
+                    .saturating_add(ExpertSim::progress_gain(&low_u_state, &normal_hq, top_ctrl))
+                    >= normal_hq.max_progress,
+                "{engine:?} on reqQ==0 control with u_best<0.02 must retain prioritize_completion salvage, got {top_ctrl:?}"
+            );
+        }
     }
 }

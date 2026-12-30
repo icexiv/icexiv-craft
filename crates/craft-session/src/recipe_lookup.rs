@@ -9,6 +9,7 @@ use craft_sim::{
 };
 use vision::{DutyActionIconKind, SynthesisObservation, ValuePair};
 
+use crate::cosmic::CosmicMissionRecord;
 use crate::recipe_db::RecipeDatabase;
 
 /// `_ActionContents` 任务指令 1 观测结果映射出的配方消歧提示。
@@ -59,6 +60,32 @@ pub struct RecipeCollisionInfo {
 pub struct RecipeIdentificationResult {
     pub spec: ExpertRecipeSpec,
     pub collision: RecipeCollisionInfo,
+    /// When the resolved primary recipe is a Cosmic Exploration recipe (`is_cosmic`),
+    /// its owning `WKSMissionUnit.RowId` (`None` for non-Cosmic or fallback recipes).
+    pub cosmic_mission_id: Option<u16>,
+}
+
+/// Alias matching design/domain terminology for [`RecipeIdentificationResult`].
+pub type RecipeLookupResult = RecipeIdentificationResult;
+
+impl RecipeIdentificationResult {
+    /// Look up the full static [`CosmicMissionRecord`] from the active global [`RecipeDatabase`],
+    /// if this result resolved to a Cosmic Exploration recipe.
+    pub fn cosmic_mission(&self) -> Option<CosmicMissionRecord> {
+        let db = RecipeDatabase::global();
+        self.cosmic_mission_in(&db).cloned()
+    }
+
+    /// Look up the full static [`CosmicMissionRecord`] from a specific [`RecipeDatabase`].
+    pub fn cosmic_mission_in<'a>(&self, db: &'a RecipeDatabase) -> Option<&'a CosmicMissionRecord> {
+        self.cosmic_mission_id
+            .and_then(|mid| db.cosmic_mission(mid))
+            .or_else(|| {
+                self.spec
+                    .recipe_id
+                    .and_then(|rid| db.cosmic_mission_for_recipe(rid))
+            })
+    }
 }
 
 /// 根据配方 rlvl 与工匠三围计算 `(base_progress, base_quality)`（查 `icexiv-data` 配方库 `RecipeLevelTable`）。
@@ -1015,6 +1042,7 @@ fn identify_recipe_from_limits_with_effective_cp(
     Some(RecipeIdentificationResult {
         spec,
         collision: RecipeCollisionInfo::default(),
+        cosmic_mission_id: None,
     })
 }
 
@@ -1214,7 +1242,16 @@ fn resolve_candidate_pool(
         effective_max_cp,
         is_collectable_layout,
     );
-    RecipeIdentificationResult { spec, collision }
+    let cosmic_mission_id = primary.recipe_id.and_then(|rid| {
+        db.recipe(rid)
+            .and_then(|r| r.cosmic_mission_id)
+            .or_else(|| db.cosmic_mission_for_recipe(rid).map(|m| m.mission_id))
+    });
+    RecipeIdentificationResult {
+        spec,
+        collision,
+        cosmic_mission_id,
+    }
 }
 
 fn sort_candidates(

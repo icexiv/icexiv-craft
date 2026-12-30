@@ -6,6 +6,7 @@
 //! - Recipe limit glitch stabilization ([`RecipeLimitsStabilizer`])
 //! - Offline/local FFXIV recipe reverse-lookup from observed `(max_progress, max_quality, max_durability)`
 
+pub mod cosmic;
 pub mod recipe_db;
 #[cfg(feature = "vision")]
 pub mod recipe_lookup;
@@ -13,6 +14,14 @@ pub mod session_machine;
 #[cfg(feature = "vision")]
 pub mod tracker;
 
+pub use cosmic::{
+    CosmicDeliverable, CosmicMissionArchetype, CosmicMissionMeta, CosmicMissionRecipeEntry,
+    CosmicMissionRecord, CosmicMissionStage, CosmicRecipeRole, apply_stage_multiplier,
+    class_job_id_to_doh, classify_mission_archetype, expected_single_craft_score,
+    max_single_craft_score, min_quality_for_target_score, score_collectable,
+    score_collectable_pct, score_normal_hq, score_required_quality, score_single_craft,
+    score_single_craft_with_multiplier,
+};
 pub use recipe_db::{
     DohToolRecord, ItemRecord, MATERIAL_MIRACLE_ACTION_ID, RecipeDatabase, RecipeDbError,
     RecipeLevelRecord, RecipeRecord, SQPACK_DIR_ENV_VAR, STELLAR_STEADY_HAND_ACTION_ID,
@@ -20,7 +29,7 @@ pub use recipe_db::{
 #[cfg(feature = "vision")]
 pub use recipe_lookup::{
     CandidateDutyActionVariant, DutyActionDisambiguationHint, ObservedCpDebouncer,
-    RecipeCollisionInfo, RecipeDisambiguationHints, RecipeIdentificationResult,
+    RecipeCollisionInfo, RecipeDisambiguationHints, RecipeIdentificationResult, RecipeLookupResult,
     base_efficiency_for_rlvl, identify_recipe_detailed, identify_recipe_detailed_with_cp_floor,
     identify_recipe_from_limits, identify_recipe_from_limits_with_hints,
     identify_recipe_from_limits_with_layout, identify_recipe_from_limits_with_layout_and_cp_floor,

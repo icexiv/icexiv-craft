@@ -5,10 +5,13 @@
 //! - `RecipeLevelTable`
 //! - `GathererCrafterLvAdjustTable`
 //! - `Recipe`
-//! - `Item` (CN/EN name + `AlwaysCollectable`/`IsCollectable`)
-//! - `WKSMissionUnit`, `WKSMissionRecipe`, `WKSMissionToDo` (Cosmic Exploration + Stellar Steady Hand / Material Miracle charges)
+//! - `Item` (CN/EN name + `CanBeHq`/`AlwaysCollectable`/`IsCollectable` + DoH MainHand tools)
+//! - `GathererCrafterTool` (`1.75×` Good-condition DoH tool IDs)
+//! - `WKSMissionUnit`, `WKSMissionToDo`, `WKSMissionToDoEvalutionItem`, `WKSMissionToDoEvalutionRefin`,
+//!   `WKSMissionToDoRecover`, `WKSItemInfo`, `WKSMissionSupplyItem`, `WKSMissionRecipe`
+//!   (full Cosmic Exploration mission metadata + Stellar Steady Hand / Material Miracle charges)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -21,6 +24,11 @@ use icexiv_data::excel::{ColumnType, Excel, Exh, Language, Value};
 use icexiv_data::sqpack::{SqPack, local::Local};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::cosmic::{
+    CosmicDeliverable, CosmicMissionRecipeEntry, CosmicMissionRecord, CosmicMissionStage,
+    CosmicRecipeRole,
+};
 
 /// Optional environment variable pointing to a local FFXIV `game/sqpack` directory
 /// for live Excel decoding via `icexiv-data`.
@@ -38,7 +46,8 @@ const SNAPSHOT_MAGIC: &[u8; 4] = b"ICXR";
 /// - v2: adds `ItemRecord.icon_id`
 /// - v3: adds `RecipeRecord.material_miracle_charges` extracted from `WKSMissionToDo` (action 41269)
 /// - v4: adds `good_175_tool_ids` (`GathererCrafterTool`) + `doh_main_hand_tools` (`Item` DoH MainHand metadata)
-const SNAPSHOT_FORMAT_VERSION: u32 = 4;
+/// - v5: adds `RecipeRecord.cosmic_mission_id` + full static `cosmic_missions` (`WKSMissionUnit` & linked EXD tables)
+const SNAPSHOT_FORMAT_VERSION: u32 = 5;
 
 const EMBEDDED_SNAPSHOT_GZ: &[u8] = include_bytes!("../data/recipes.icexiv.gz");
 
@@ -118,8 +127,10 @@ pub struct RecipeRecord {
     pub is_cosmic: bool,
     pub stellar_steady_hand_charges: u8,
     /// Cosmic Exploration `MaterialMiracle` (`材料奇迹`, Action ID 41269) charges extracted from `WKSMissionToDo`.
-    /// Note: embedded v2 offline snapshot decodes this as `0` until regenerated from live SqPack (v3).
     pub material_miracle_charges: u8,
+    /// Owning Cosmic Exploration `WKSMissionUnit.RowId` (`None` for non-Cosmic recipes or v1-v4 snapshots).
+    #[serde(default)]
+    pub cosmic_mission_id: Option<u16>,
 }
 
 /// Complete FFXIV crafting recipe catalog loaded from local SqPack (`icexiv-data`)
@@ -135,6 +146,12 @@ pub struct RecipeDatabase {
     good_175_tool_ids: Vec<u32>,
     /// Sorted compact metadata for all DoH MainHand tools (`EquipSlotCategory == 1`, `ItemUICategory` in `{12,14,16,18,20,22,24,26}`).
     doh_main_hand_tools: Vec<DohToolRecord>,
+    /// Sorted static metadata for all Cosmic Exploration crafting missions (`WKSMissionUnit`).
+    cosmic_missions: Vec<CosmicMissionRecord>,
+    /// O(1) lookup from `mission_id` -> index in `cosmic_missions` (`u16::MAX` = absent).
+    cosmic_mission_index_by_id: Vec<u16>,
+    /// O(1) lookup from `recipe_id` -> index in `cosmic_missions`.
+    cosmic_mission_index_by_recipe: HashMap<u32, u16>,
 }
 
 static ACTIVE_DB: OnceLock<RwLock<Arc<RecipeDatabase>>> = OnceLock::new();
@@ -296,10 +313,7 @@ impl RecipeDatabase {
             }
         }
 
-        // 3. Cosmic Exploration (WKSMissionRecipe + WKSMissionToDo + WKSMissionUnit)
-        let cosmic_by_recipe = load_wks_cosmic_links(&pack).await?;
-
-        // 4. Recipe
+        // 3. Recipe (all valid DoH recipes + extra raw columns needed for Cosmic mission enrichment)
         let recipe_sheet = pack
             .open_sheet("Recipe")
             .await
@@ -315,15 +329,28 @@ impl RecipeDatabase {
                 (2, ColumnType::UInt16),
                 (3, ColumnType::UInt16),
                 (4, ColumnType::Int32),
+                (5, ColumnType::UInt8),
+                (6, ColumnType::Int32),
+                (8, ColumnType::Int32),
+                (10, ColumnType::Int32),
+                (12, ColumnType::Int32),
+                (14, ColumnType::Int32),
+                (16, ColumnType::Int32),
+                (18, ColumnType::Int32),
+                (20, ColumnType::Int32),
+                (25, ColumnType::UInt8),
                 (26, ColumnType::UInt16),
                 (27, ColumnType::UInt16),
                 (28, ColumnType::UInt16),
                 (29, ColumnType::UInt32),
                 (30, ColumnType::UInt16),
                 (31, ColumnType::UInt16),
+                (44, ColumnType::UInt8),
+                (45, ColumnType::UInt16),
             ],
         )?;
         let mut recipes = Vec::new();
+        let mut recipe_extras: HashMap<u32, RawRecipeExtra> = HashMap::new();
         let mut needed_items: BTreeSet<u32> = BTreeSet::new();
         let mut pages = recipe_sheet
             .pages(Language::None)
@@ -344,6 +371,12 @@ impl RecipeDatabase {
                 let rid = row.id();
                 let recipe_level = field_u32(&row, 2, "Recipe")? as u16;
                 let max_level_scaling = field_u32(&row, 3, "Recipe")? as u8;
+                let amount_result = field_u32(&row, 5, "Recipe")? as u8;
+                let mut ingredients = [0u32; 8];
+                for (slot, ing_slot) in ingredients.iter_mut().enumerate() {
+                    *ing_slot = field_u32(&row, 6 + slot * 2, "Recipe")?;
+                }
+                let material_quality_factor = field_u32(&row, 25, "Recipe")? as u8;
                 let progress_factor = field_u32(&row, 26, "Recipe")? as u16;
                 let quality_factor = field_u32(&row, 27, "Recipe")? as u16;
                 let durability_factor = field_u32(&row, 28, "Recipe")? as u16;
@@ -351,10 +384,22 @@ impl RecipeDatabase {
                 let req_craftsmanship = field_u32(&row, 30, "Recipe")? as u16;
                 let req_control = field_u32(&row, 31, "Recipe")? as u16;
                 let is_expert = field_bool(&row, 43, "Recipe")?;
-                let cosmic_charges = cosmic_by_recipe.get(&rid).copied();
-                let (ssh_charges, mm_charges) = cosmic_charges.unwrap_or((0, 0));
+                let collectable_meta_key = field_u32(&row, 44, "Recipe")? as u8;
+                let collectable_meta = field_u32(&row, 45, "Recipe")? as u16;
 
                 needed_items.insert(item_id);
+                recipe_extras.insert(
+                    rid,
+                    RawRecipeExtra {
+                        item_id,
+                        amount_result,
+                        ingredients,
+                        material_quality_factor,
+                        required_quality,
+                        collectable_meta_key,
+                        collectable_meta,
+                    },
+                );
                 recipes.push(RecipeRecord {
                     id: rid,
                     item_id,
@@ -368,15 +413,16 @@ impl RecipeDatabase {
                     req_craftsmanship,
                     req_control,
                     is_expert,
-                    is_cosmic: cosmic_charges.is_some(),
-                    stellar_steady_hand_charges: ssh_charges,
-                    material_miracle_charges: mm_charges,
+                    is_cosmic: false,
+                    stellar_steady_hand_charges: 0,
+                    material_miracle_charges: 0,
+                    cosmic_mission_id: None,
                 });
             }
         }
         recipes.sort_by_key(|r| r.id);
 
-        // 5. GathererCrafterTool (structured 1.75× Good-condition DoH tool IDs: col[0] == 1 && col[1] == 25)
+        // 4. GathererCrafterTool (structured 1.75× Good-condition DoH tool IDs: col[0] == 1 && col[1] == 25)
         let mut good_175_tool_ids: Vec<u32> = Vec::new();
         if let Ok(gct_sheet) = pack.open_sheet("GathererCrafterTool").await {
             expect_columns(
@@ -406,7 +452,7 @@ impl RecipeDatabase {
             good_175_tool_ids.dedup();
         }
 
-        // 6. Item (items referenced by valid recipes + compact DoH MainHand tool metadata)
+        // 5. Item (items referenced by valid recipes + compact DoH MainHand tool metadata)
         let item_sheet = pack
             .open_sheet("Item")
             .await
@@ -425,6 +471,7 @@ impl RecipeDatabase {
         )?;
         let item_lang = choose_preferred_language(item_sheet.header());
         let mut items = Vec::with_capacity(needed_items.len());
+        let mut item_flags: HashMap<u32, (bool, bool)> = HashMap::with_capacity(needed_items.len());
         let mut doh_main_hand_tools: Vec<DohToolRecord> = Vec::with_capacity(1024);
         let mut pages = item_sheet
             .pages(item_lang)
@@ -454,7 +501,10 @@ impl RecipeDatabase {
                 };
                 let icon_id = field_u32(&row, 10, "Item")?;
                 if is_needed_recipe_item {
+                    let can_be_hq = field_bool(&row, 27, "Item")?;
                     let always_collectable = field_bool(&row, 37, "Item")?;
+                    let is_collectable = always_collectable || field_bool(&row, 38, "Item")?;
+                    item_flags.insert(id, (can_be_hq, is_collectable));
                     items.push(ItemRecord {
                         id,
                         name: name.clone(),
@@ -474,6 +524,20 @@ impl RecipeDatabase {
         items.sort_by_key(|it| it.id);
         doh_main_hand_tools.sort_by_key(|t| t.item_id);
 
+        // 6. Cosmic Exploration missions + recipe linkage
+        let (cosmic_missions, cosmic_recipe_links) =
+            load_wks_cosmic_missions(&pack, &recipe_extras, &item_flags).await?;
+        for r in &mut recipes {
+            if let Some(&(mission_id, ssh_charges, mm_charges)) = cosmic_recipe_links.get(&r.id) {
+                r.is_cosmic = true;
+                r.cosmic_mission_id = Some(mission_id);
+                r.stellar_steady_hand_charges = ssh_charges;
+                r.material_miracle_charges = mm_charges;
+            }
+        }
+        let (cosmic_mission_index_by_id, cosmic_mission_index_by_recipe) =
+            build_cosmic_indexes(&cosmic_missions);
+
         Ok(Self {
             game_version,
             rlvls,
@@ -482,6 +546,9 @@ impl RecipeDatabase {
             items,
             good_175_tool_ids,
             doh_main_hand_tools,
+            cosmic_missions,
+            cosmic_mission_index_by_id,
+            cosmic_mission_index_by_recipe,
         })
     }
 
@@ -555,6 +622,41 @@ impl RecipeDatabase {
             .map(|idx| &self.doh_main_hand_tools[idx])
     }
 
+    /// All Cosmic Exploration crafting mission records sorted ascending by `mission_id`.
+    pub fn cosmic_missions(&self) -> &[CosmicMissionRecord] {
+        &self.cosmic_missions
+    }
+
+    /// O(1) lookup of a Cosmic Exploration crafting mission by `WKSMissionUnit.RowId`.
+    #[inline]
+    pub fn cosmic_mission(&self, mission_id: u16) -> Option<&CosmicMissionRecord> {
+        let idx = *self
+            .cosmic_mission_index_by_id
+            .get(usize::from(mission_id))?;
+        (idx != u16::MAX)
+            .then(|| self.cosmic_missions.get(usize::from(idx)))
+            .flatten()
+    }
+
+    /// O(1) lookup of the owning Cosmic Exploration mission for any valid Cosmic `recipe_id`.
+    #[inline]
+    pub fn cosmic_mission_for_recipe(&self, recipe_id: u32) -> Option<&CosmicMissionRecord> {
+        let &idx = self.cosmic_mission_index_by_recipe.get(&recipe_id)?;
+        self.cosmic_missions.get(usize::from(idx))
+    }
+
+    /// O(1) lookup returning both the owning [`CosmicMissionRecord`] and the matching
+    /// [`CosmicMissionRecipeEntry`] for a Cosmic `recipe_id`.
+    #[inline]
+    pub fn cosmic_recipe_entry(
+        &self,
+        recipe_id: u32,
+    ) -> Option<(&CosmicMissionRecord, &CosmicMissionRecipeEntry)> {
+        let mission = self.cosmic_mission_for_recipe(recipe_id)?;
+        let entry = mission.recipe_entry(recipe_id)?;
+        Some((mission, entry))
+    }
+
     pub fn item(&self, item_id: u32) -> Option<&ItemRecord> {
         self.items
             .binary_search_by_key(&item_id, |it| it.id)
@@ -600,9 +702,9 @@ impl RecipeDatabase {
             .map(|it| it.icon_id)
     }
 
-    /// Encode this database into the deterministic compact gzipped binary snapshot (`ICXR` v3).
+    /// Encode this database into the deterministic compact gzipped binary snapshot (`ICXR` v5).
     pub fn to_gzip_bytes(&self) -> Result<Vec<u8>, RecipeDbError> {
-        let mut raw = Vec::with_capacity(512 * 1024);
+        let mut raw = Vec::with_capacity(640 * 1024);
         raw.extend_from_slice(SNAPSHOT_MAGIC);
         write_u32(&mut raw, SNAPSHOT_FORMAT_VERSION);
         write_str(&mut raw, &self.game_version)?;
@@ -644,6 +746,7 @@ impl RecipeDatabase {
             raw.push(flags);
             raw.push(r.stellar_steady_hand_charges);
             raw.push(r.material_miracle_charges);
+            write_u16(&mut raw, r.cosmic_mission_id.unwrap_or(0));
         }
 
         write_u32(&mut raw, self.items.len() as u32);
@@ -666,12 +769,76 @@ impl RecipeDatabase {
             write_str(&mut raw, &tool.name)?;
         }
 
+        write_u32(&mut raw, self.cosmic_missions.len() as u32);
+        for m in &self.cosmic_missions {
+            write_u16(&mut raw, m.mission_id);
+            write_str(&mut raw, &m.name_cn)?;
+            raw.push(m.primary_job);
+            raw.push(m.secondary_job);
+            raw.push(m.rank);
+            write_u16(&mut raw, m.time_limit_secs);
+            let flags = u8::from(m.is_emergency)
+                | (u8::from(m.is_mastery_3stage) << 1)
+                | (u8::from(m.is_level_synced) << 2);
+            raw.push(flags);
+            raw.push(m.todo_mode);
+            write_u32(&mut raw, m.bronze_score);
+            write_u32(&mut raw, m.silver_score);
+            write_u32(&mut raw, m.gold_score);
+            write_u16(&mut raw, m.supply_count);
+            write_u32(&mut raw, m.duty_action_id);
+            raw.push(m.duty_action_charges);
+
+            let deliv_len = u8::try_from(m.deliverables.len()).map_err(|_| {
+                RecipeDbError::InvalidSnapshot("too many cosmic deliverables (>255)".to_string())
+            })?;
+            raw.push(deliv_len);
+            for d in &m.deliverables {
+                write_u32(&mut raw, d.item_id);
+                raw.push(d.required_qty);
+            }
+
+            let stage_len = u8::try_from(m.stages.len()).map_err(|_| {
+                RecipeDbError::InvalidSnapshot("too many cosmic stages (>255)".to_string())
+            })?;
+            raw.push(stage_len);
+            for s in &m.stages {
+                write_u32(&mut raw, s.target_score);
+                write_u16(&mut raw, s.score_multiplier_pct);
+                write_u16(&mut raw, s.recover_time_secs);
+                raw.push(s.recover_charges);
+            }
+
+            let rec_len = u8::try_from(m.recipes.len()).map_err(|_| {
+                RecipeDbError::InvalidSnapshot("too many cosmic recipes (>255)".to_string())
+            })?;
+            raw.push(rec_len);
+            for r in &m.recipes {
+                write_u32(&mut raw, r.recipe_id);
+                raw.push(r.role.as_u8());
+                write_u32(&mut raw, r.item_id);
+                raw.push(r.amount_result);
+                let rflags = u8::from(r.can_be_hq)
+                    | (u8::from(r.is_collectable) << 1)
+                    | (u8::from(r.refin_thresholds.is_some()) << 2);
+                raw.push(rflags);
+                raw.push(r.material_quality_factor);
+                write_u32(&mut raw, r.required_quality);
+                raw.push(r.eval_category);
+                if let Some([low, mid, high]) = r.refin_thresholds {
+                    write_u16(&mut raw, low);
+                    write_u16(&mut raw, mid);
+                    write_u16(&mut raw, high);
+                }
+            }
+        }
+
         let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
         encoder.write_all(&raw)?;
         Ok(encoder.finish()?)
     }
 
-    /// Decode a compact gzipped binary snapshot (`ICXR` v1 / v2 / v3).
+    /// Decode a compact gzipped binary snapshot (`ICXR` v1 / v2 / v3 / v4 / v5).
     pub fn from_gzip_bytes(bytes: &[u8]) -> Result<Self, RecipeDbError> {
         let mut decoder = GzDecoder::new(bytes);
         let mut raw = Vec::new();
@@ -744,6 +911,12 @@ impl RecipeDatabase {
             let flags = cur.read_u8()?;
             let stellar_steady_hand_charges = cur.read_u8()?;
             let material_miracle_charges = if version >= 3 { cur.read_u8()? } else { 0 };
+            let cosmic_mission_id = if version >= 5 {
+                let mid = cur.read_u16()?;
+                (mid != 0).then_some(mid)
+            } else {
+                None
+            };
             recipes.push(RecipeRecord {
                 id,
                 item_id,
@@ -760,6 +933,7 @@ impl RecipeDatabase {
                 is_cosmic: (flags & 2) != 0,
                 stellar_steady_hand_charges,
                 material_miracle_charges,
+                cosmic_mission_id,
             });
         }
 
@@ -801,12 +975,122 @@ impl RecipeDatabase {
             (Vec::new(), Vec::new())
         };
 
+        let cosmic_missions = if version >= 5 {
+            let mission_len = cur.read_u32()? as usize;
+            let mut missions = Vec::with_capacity(mission_len);
+            for _ in 0..mission_len {
+                let mission_id = cur.read_u16()?;
+                let name_cn = cur.read_str()?;
+                let primary_job = cur.read_u8()?;
+                let secondary_job = cur.read_u8()?;
+                let rank = cur.read_u8()?;
+                let time_limit_secs = cur.read_u16()?;
+                let flags = cur.read_u8()?;
+                let todo_mode = cur.read_u8()?;
+                let bronze_score = cur.read_u32()?;
+                let silver_score = cur.read_u32()?;
+                let gold_score = cur.read_u32()?;
+                let supply_count = cur.read_u16()?;
+                let duty_action_id = cur.read_u32()?;
+                let duty_action_charges = cur.read_u8()?;
+
+                let deliv_len = usize::from(cur.read_u8()?);
+                let mut deliverables = Vec::with_capacity(deliv_len);
+                for _ in 0..deliv_len {
+                    let item_id = cur.read_u32()?;
+                    let required_qty = cur.read_u8()?;
+                    deliverables.push(CosmicDeliverable {
+                        item_id,
+                        required_qty,
+                    });
+                }
+
+                let stage_len = usize::from(cur.read_u8()?);
+                let mut stages = Vec::with_capacity(stage_len);
+                for _ in 0..stage_len {
+                    let target_score = cur.read_u32()?;
+                    let score_multiplier_pct = cur.read_u16()?;
+                    let recover_time_secs = cur.read_u16()?;
+                    let recover_charges = cur.read_u8()?;
+                    stages.push(CosmicMissionStage {
+                        target_score,
+                        score_multiplier_pct,
+                        recover_time_secs,
+                        recover_charges,
+                    });
+                }
+
+                let rec_len = usize::from(cur.read_u8()?);
+                let mut mission_recipes = Vec::with_capacity(rec_len);
+                for _ in 0..rec_len {
+                    let recipe_id = cur.read_u32()?;
+                    let role_raw = cur.read_u8()?;
+                    let role = CosmicRecipeRole::from_u8(role_raw).ok_or_else(|| {
+                        RecipeDbError::InvalidSnapshot(format!(
+                            "invalid cosmic recipe role: {role_raw}"
+                        ))
+                    })?;
+                    let item_id = cur.read_u32()?;
+                    let amount_result = cur.read_u8()?;
+                    let rflags = cur.read_u8()?;
+                    let material_quality_factor = cur.read_u8()?;
+                    let required_quality = cur.read_u32()?;
+                    let eval_category = cur.read_u8()?;
+                    let refin_thresholds = if (rflags & 4) != 0 {
+                        Some([cur.read_u16()?, cur.read_u16()?, cur.read_u16()?])
+                    } else {
+                        None
+                    };
+                    mission_recipes.push(CosmicMissionRecipeEntry {
+                        recipe_id,
+                        role,
+                        item_id,
+                        amount_result,
+                        can_be_hq: (rflags & 1) != 0,
+                        is_collectable: (rflags & 2) != 0,
+                        material_quality_factor,
+                        required_quality,
+                        eval_category,
+                        refin_thresholds,
+                    });
+                }
+
+                missions.push(CosmicMissionRecord {
+                    mission_id,
+                    name_cn,
+                    primary_job,
+                    secondary_job,
+                    rank,
+                    time_limit_secs,
+                    is_emergency: (flags & 1) != 0,
+                    is_mastery_3stage: (flags & 2) != 0,
+                    is_level_synced: (flags & 4) != 0,
+                    todo_mode,
+                    bronze_score,
+                    silver_score,
+                    gold_score,
+                    supply_count,
+                    duty_action_id,
+                    duty_action_charges,
+                    deliverables,
+                    stages,
+                    recipes: mission_recipes,
+                });
+            }
+            missions
+        } else {
+            Vec::new()
+        };
+
         if cur.remaining() != 0 {
             return Err(RecipeDbError::InvalidSnapshot(format!(
                 "{} trailing bytes after snapshot payload",
                 cur.remaining()
             )));
         }
+
+        let (cosmic_mission_index_by_id, cosmic_mission_index_by_recipe) =
+            build_cosmic_indexes(&cosmic_missions);
 
         Ok(Self {
             game_version,
@@ -816,6 +1100,9 @@ impl RecipeDatabase {
             items,
             good_175_tool_ids,
             doh_main_hand_tools,
+            cosmic_missions,
+            cosmic_mission_index_by_id,
+            cosmic_mission_index_by_recipe,
         })
     }
 
@@ -834,16 +1121,62 @@ impl RecipeDatabase {
     }
 }
 
-async fn load_wks_cosmic_links(
-    pack: &SqPack<Local>,
-) -> Result<BTreeMap<u32, (u8, u8)>, RecipeDbError> {
-    let mut recipe_to_charges: BTreeMap<u32, (u8, u8)> = BTreeMap::new();
+struct RawRecipeExtra {
+    item_id: u32,
+    amount_result: u8,
+    ingredients: [u32; 8],
+    material_quality_factor: u8,
+    required_quality: u32,
+    collectable_meta_key: u8,
+    collectable_meta: u16,
+}
 
-    // WKSMissionRecipe: cols 0..5 hold up to 5 linked Recipe IDs per mission recipe row
-    let Ok(wr_sheet) = pack.open_sheet("WKSMissionRecipe").await else {
-        return Ok(recipe_to_charges);
+#[derive(Debug, Clone, Copy, Default)]
+struct RawWksToDo {
+    action_id: u32,
+    charges: u8,
+    mode: u8,
+    target_score: u32,
+    deliverables: [(u16, u8); 3],
+    eval_item_group_id: u16,
+    score_multiplier_pct: u16,
+    recover_id: u16,
+}
+
+fn build_cosmic_indexes(missions: &[CosmicMissionRecord]) -> (Vec<u16>, HashMap<u32, u16>) {
+    let max_id = missions.iter().map(|m| m.mission_id).max().unwrap_or(0);
+    let mut by_id = if missions.is_empty() {
+        Vec::new()
+    } else {
+        vec![u16::MAX; usize::from(max_id) + 1]
     };
-    let mut wks_recipes: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut by_recipe = HashMap::with_capacity(missions.len() * 2);
+    for (idx, m) in missions.iter().enumerate() {
+        if let Ok(slot) = u16::try_from(idx) {
+            if let Some(cell) = by_id.get_mut(usize::from(m.mission_id)) {
+                *cell = slot;
+            }
+            for r in &m.recipes {
+                by_recipe.insert(r.recipe_id, slot);
+            }
+        }
+    }
+    (by_id, by_recipe)
+}
+
+async fn load_wks_cosmic_missions(
+    pack: &SqPack<Local>,
+    recipe_extras: &HashMap<u32, RawRecipeExtra>,
+    item_flags: &HashMap<u32, (bool, bool)>,
+) -> Result<(Vec<CosmicMissionRecord>, HashMap<u32, (u16, u8, u8)>), RecipeDbError> {
+    let mut missions: Vec<CosmicMissionRecord> = Vec::new();
+    let mut recipe_links: HashMap<u32, (u16, u8, u8)> = HashMap::new();
+
+    // 1. WKSMissionRecipe: cols 0..5 hold up to 5 linked Recipe IDs per mission recipe row
+    let Ok(wr_sheet) = pack.open_sheet("WKSMissionRecipe").await else {
+        return Ok((missions, recipe_links));
+    };
+    let mut wks_recipes: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut pages = wr_sheet
         .pages(Language::None)
         .map_err(|e| RecipeDbError::Excel {
@@ -868,9 +1201,197 @@ async fn load_wks_cosmic_links(
         }
     }
 
-    // WKSMissionToDo: col 0 = special action ID (46843 = Stellar Steady Hand, 41269 = Material Miracle), col 1 = charges
-    let mut todo_duty_actions: BTreeMap<u32, (u8, u8)> = BTreeMap::new();
+    // 2. WKSItemInfo: col[0] = Item.RowId, col[2] = WKSItemSubCategory (3=intermediate, 4=final, 5=bait)
+    let mut wks_item_infos: HashMap<u16, (u32, u8)> = HashMap::new();
+    if let Ok(wi_sheet) = pack.open_sheet("WKSItemInfo").await {
+        expect_columns(
+            "WKSItemInfo",
+            wi_sheet.header(),
+            &[(0, ColumnType::UInt32), (2, ColumnType::UInt8)],
+        )?;
+        let mut pages = wi_sheet
+            .pages(Language::None)
+            .map_err(|e| RecipeDbError::Excel {
+                sheet: "WKSItemInfo",
+                message: e.to_string(),
+            })?;
+        while let Some(page) = pages.next().await.map_err(|e| RecipeDbError::Excel {
+            sheet: "WKSItemInfo",
+            message: e.to_string(),
+        })? {
+            for row in page.rows() {
+                if let Ok(id) = u16::try_from(row.id()) {
+                    let item_id = field_u32(&row, 0, "WKSItemInfo")?;
+                    let sub_cat = field_u32(&row, 2, "WKSItemInfo")? as u8;
+                    wks_item_infos.insert(id, (item_id, sub_cat));
+                }
+            }
+        }
+    }
+
+    // 3. WKSMissionSupplyItem: 3 interleaved pairs (WKSItemInfo ID, qty) in cols 0..6
+    let mut wks_supplies: HashMap<u16, [(u16, u16); 3]> = HashMap::new();
+    if let Ok(ws_sheet) = pack.open_sheet("WKSMissionSupplyItem").await {
+        expect_columns(
+            "WKSMissionSupplyItem",
+            ws_sheet.header(),
+            &[
+                (0, ColumnType::UInt16),
+                (1, ColumnType::UInt16),
+                (2, ColumnType::UInt16),
+                (3, ColumnType::UInt16),
+                (4, ColumnType::UInt16),
+                (5, ColumnType::UInt16),
+            ],
+        )?;
+        let mut pages = ws_sheet
+            .pages(Language::None)
+            .map_err(|e| RecipeDbError::Excel {
+                sheet: "WKSMissionSupplyItem",
+                message: e.to_string(),
+            })?;
+        while let Some(page) = pages.next().await.map_err(|e| RecipeDbError::Excel {
+            sheet: "WKSMissionSupplyItem",
+            message: e.to_string(),
+        })? {
+            for row in page.rows() {
+                if let Ok(id) = u16::try_from(row.id()) {
+                    let pairs = [
+                        (
+                            field_u32(&row, 0, "WKSMissionSupplyItem")? as u16,
+                            field_u32(&row, 1, "WKSMissionSupplyItem")? as u16,
+                        ),
+                        (
+                            field_u32(&row, 2, "WKSMissionSupplyItem")? as u16,
+                            field_u32(&row, 3, "WKSMissionSupplyItem")? as u16,
+                        ),
+                        (
+                            field_u32(&row, 4, "WKSMissionSupplyItem")? as u16,
+                            field_u32(&row, 5, "WKSMissionSupplyItem")? as u16,
+                        ),
+                    ];
+                    wks_supplies.insert(id, pairs);
+                }
+            }
+        }
+    }
+
+    // 4. WKSMissionToDoRecover: col[0] = recover_time_secs, col[1] = recover_charges
+    let mut wks_recovers: HashMap<u16, (u16, u8)> = HashMap::new();
+    if let Ok(rec_sheet) = pack.open_sheet("WKSMissionToDoRecover").await {
+        expect_columns(
+            "WKSMissionToDoRecover",
+            rec_sheet.header(),
+            &[(0, ColumnType::UInt16), (1, ColumnType::UInt8)],
+        )?;
+        let mut pages = rec_sheet
+            .pages(Language::None)
+            .map_err(|e| RecipeDbError::Excel {
+                sheet: "WKSMissionToDoRecover",
+                message: e.to_string(),
+            })?;
+        while let Some(page) = pages.next().await.map_err(|e| RecipeDbError::Excel {
+            sheet: "WKSMissionToDoRecover",
+            message: e.to_string(),
+        })? {
+            for row in page.rows() {
+                if let Ok(id) = u16::try_from(row.id()) {
+                    let secs = field_u32(&row, 0, "WKSMissionToDoRecover")? as u16;
+                    let charges = field_u32(&row, 1, "WKSMissionToDoRecover")? as u8;
+                    wks_recovers.insert(id, (secs, charges));
+                }
+            }
+        }
+    }
+
+    // 5. WKSMissionToDoEvalutionRefin: cols 0..3 = [low, mid, high] percent thresholds
+    let mut wks_refins: HashMap<u16, [u16; 3]> = HashMap::new();
+    if let Ok(refin_sheet) = pack.open_sheet("WKSMissionToDoEvalutionRefin").await {
+        expect_columns(
+            "WKSMissionToDoEvalutionRefin",
+            refin_sheet.header(),
+            &[
+                (0, ColumnType::UInt16),
+                (1, ColumnType::UInt16),
+                (2, ColumnType::UInt16),
+            ],
+        )?;
+        let mut pages = refin_sheet
+            .pages(Language::None)
+            .map_err(|e| RecipeDbError::Excel {
+                sheet: "WKSMissionToDoEvalutionRefin",
+                message: e.to_string(),
+            })?;
+        while let Some(page) = pages.next().await.map_err(|e| RecipeDbError::Excel {
+            sheet: "WKSMissionToDoEvalutionRefin",
+            message: e.to_string(),
+        })? {
+            for row in page.rows() {
+                if let Ok(id) = u16::try_from(row.id()) {
+                    wks_refins.insert(
+                        id,
+                        [
+                            field_u32(&row, 0, "WKSMissionToDoEvalutionRefin")? as u16,
+                            field_u32(&row, 1, "WKSMissionToDoEvalutionRefin")? as u16,
+                            field_u32(&row, 2, "WKSMissionToDoEvalutionRefin")? as u16,
+                        ],
+                    );
+                }
+            }
+        }
+    }
+
+    // 6. WKSMissionToDoEvalutionItem (Variant 2 subrows): parent row.id() -> Vec<WKSItemInfo.RowId>
+    let mut wks_eval_items: HashMap<u16, Vec<u16>> = HashMap::new();
+    if let Ok(ev_sheet) = pack.open_sheet("WKSMissionToDoEvalutionItem").await {
+        expect_columns(
+            "WKSMissionToDoEvalutionItem",
+            ev_sheet.header(),
+            &[(0, ColumnType::UInt16)],
+        )?;
+        let mut pages = ev_sheet
+            .pages(Language::None)
+            .map_err(|e| RecipeDbError::Excel {
+                sheet: "WKSMissionToDoEvalutionItem",
+                message: e.to_string(),
+            })?;
+        while let Some(page) = pages.next().await.map_err(|e| RecipeDbError::Excel {
+            sheet: "WKSMissionToDoEvalutionItem",
+            message: e.to_string(),
+        })? {
+            for row in page.rows() {
+                if let Ok(group_id) = u16::try_from(row.id()) {
+                    let wi_id = field_u32(&row, 0, "WKSMissionToDoEvalutionItem")? as u16;
+                    if wi_id > 0 {
+                        wks_eval_items.entry(group_id).or_default().push(wi_id);
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. WKSMissionToDo: all objective, duty-action, deliverable, eval, multiplier & recovery fields
+    let mut wks_todos: HashMap<u16, RawWksToDo> = HashMap::new();
     if let Ok(wt_sheet) = pack.open_sheet("WKSMissionToDo").await {
+        expect_columns(
+            "WKSMissionToDo",
+            wt_sheet.header(),
+            &[
+                (0, ColumnType::UInt32),
+                (1, ColumnType::UInt8),
+                (2, ColumnType::UInt8),
+                (3, ColumnType::UInt32),
+                (4, ColumnType::UInt16),
+                (5, ColumnType::UInt16),
+                (6, ColumnType::UInt16),
+                (7, ColumnType::UInt16),
+                (8, ColumnType::UInt16),
+                (9, ColumnType::UInt16),
+                (15, ColumnType::UInt16),
+                (19, ColumnType::UInt16),
+                (20, ColumnType::UInt16),
+            ],
+        )?;
         let mut pages = wt_sheet
             .pages(Language::None)
             .map_err(|e| RecipeDbError::Excel {
@@ -882,25 +1403,56 @@ async fn load_wks_cosmic_links(
             message: e.to_string(),
         })? {
             for row in page.rows() {
-                let action_id = field_u32(&row, 0, "WKSMissionToDo")?;
-                let charges = field_u32(&row, 1, "WKSMissionToDo")? as u8;
-                match action_id {
-                    STELLAR_STEADY_HAND_ACTION_ID => {
-                        let entry = todo_duty_actions.entry(row.id()).or_insert((0, 0));
-                        entry.0 = entry.0.max(charges);
-                    }
-                    MATERIAL_MIRACLE_ACTION_ID => {
-                        let entry = todo_duty_actions.entry(row.id()).or_insert((0, 0));
-                        entry.1 = entry.1.max(charges);
-                    }
-                    _ => {}
+                if let Ok(id) = u16::try_from(row.id()) {
+                    let raw = RawWksToDo {
+                        action_id: field_u32(&row, 0, "WKSMissionToDo")?,
+                        charges: field_u32(&row, 1, "WKSMissionToDo")? as u8,
+                        mode: field_u32(&row, 2, "WKSMissionToDo")? as u8,
+                        target_score: field_u32(&row, 3, "WKSMissionToDo")?,
+                        deliverables: [
+                            (
+                                field_u32(&row, 4, "WKSMissionToDo")? as u16,
+                                field_u32(&row, 5, "WKSMissionToDo")? as u8,
+                            ),
+                            (
+                                field_u32(&row, 6, "WKSMissionToDo")? as u16,
+                                field_u32(&row, 7, "WKSMissionToDo")? as u8,
+                            ),
+                            (
+                                field_u32(&row, 8, "WKSMissionToDo")? as u16,
+                                field_u32(&row, 9, "WKSMissionToDo")? as u8,
+                            ),
+                        ],
+                        eval_item_group_id: field_u32(&row, 15, "WKSMissionToDo")? as u16,
+                        score_multiplier_pct: field_u32(&row, 19, "WKSMissionToDo")? as u16,
+                        recover_id: field_u32(&row, 20, "WKSMissionToDo")? as u16,
+                    };
+                    wks_todos.insert(id, raw);
                 }
             }
         }
     }
 
-    // WKSMissionUnit: col 13 = MissionToDo[0], col 21 = MissionRecipe
+    // 8. WKSMissionUnit: join all crafting units (1,224 single-job DoH + 16 dual-class DoL+DoH)
     if let Ok(wu_sheet) = pack.open_sheet("WKSMissionUnit").await {
+        expect_columns(
+            "WKSMissionUnit",
+            wu_sheet.header(),
+            &[
+                (2, ColumnType::UInt16),
+                (3, ColumnType::UInt16),
+                (8, ColumnType::UInt8),
+                (9, ColumnType::UInt16),
+                (11, ColumnType::UInt32),
+                (12, ColumnType::UInt32),
+                (13, ColumnType::UInt16),
+                (14, ColumnType::UInt16),
+                (15, ColumnType::UInt16),
+                (19, ColumnType::UInt16),
+                (20, ColumnType::UInt8),
+                (21, ColumnType::UInt16),
+            ],
+        )?;
         let lang = choose_preferred_language(wu_sheet.header());
         let mut pages = wu_sheet.pages(lang).map_err(|e| RecipeDbError::Excel {
             sheet: "WKSMissionUnit",
@@ -911,22 +1463,231 @@ async fn load_wks_cosmic_links(
             message: e.to_string(),
         })? {
             for row in page.rows() {
-                let todo_id = field_u32(&row, 13, "WKSMissionUnit")?;
+                let primary_job = field_u32(&row, 2, "WKSMissionUnit")? as u8;
+                let secondary_job = field_u32(&row, 3, "WKSMissionUnit")? as u8;
                 let mr_id = field_u32(&row, 21, "WKSMissionUnit")?;
-                let (ssh_charges, mm_charges) =
-                    todo_duty_actions.get(&todo_id).copied().unwrap_or((0, 0));
-                if let Some(rids) = wks_recipes.get(&mr_id) {
-                    for &rid in rids {
-                        let entry = recipe_to_charges.entry(rid).or_insert((0, 0));
-                        entry.0 = entry.0.max(ssh_charges);
-                        entry.1 = entry.1.max(mm_charges);
+                let is_crafting =
+                    (9..=16).contains(&primary_job) || (9..=16).contains(&secondary_job);
+                if !is_crafting || mr_id == 0 {
+                    continue;
+                }
+                let Ok(mission_id) = u16::try_from(row.id()) else {
+                    continue;
+                };
+
+                let name_cn = field_string(&row, 0, "WKSMissionUnit")?;
+                let is_emergency = field_bool(&row, 5, "WKSMissionUnit")?;
+                let is_mastery_3stage = field_bool(&row, 6, "WKSMissionUnit")?;
+                let rank = field_u32(&row, 8, "WKSMissionUnit")? as u8;
+                let time_limit_secs = field_u32(&row, 9, "WKSMissionUnit")? as u16;
+                let silver_score = field_u32(&row, 11, "WKSMissionUnit")?;
+                let gold_score = field_u32(&row, 12, "WKSMissionUnit")?;
+                let todo_ids = [
+                    field_u32(&row, 13, "WKSMissionUnit")? as u16,
+                    field_u32(&row, 14, "WKSMissionUnit")? as u16,
+                    field_u32(&row, 15, "WKSMissionUnit")? as u16,
+                ];
+                let supply_id = field_u32(&row, 19, "WKSMissionUnit")? as u16;
+                let is_level_synced = field_u32(&row, 20, "WKSMissionUnit")? != 0;
+
+                let todo_slots: Vec<RawWksToDo> = todo_ids
+                    .iter()
+                    .filter(|&&tid| tid > 0)
+                    .filter_map(|tid| wks_todos.get(tid).copied())
+                    .collect();
+                let todo0 = todo_slots.first().copied();
+
+                let todo_mode = if is_emergency || todo_slots.iter().any(|t| t.mode == 5) {
+                    5
+                } else {
+                    todo0.map_or(0, |t| t.mode)
+                };
+                let bronze_score = todo0.map_or(0, |t| if t.mode == 4 { t.target_score } else { 0 });
+
+                let mut ssh_charges = 0u8;
+                let mut mm_charges = 0u8;
+                for t in &todo_slots {
+                    match t.action_id {
+                        STELLAR_STEADY_HAND_ACTION_ID => {
+                            ssh_charges = ssh_charges.max(t.charges);
+                        }
+                        MATERIAL_MIRACLE_ACTION_ID => {
+                            mm_charges = mm_charges.max(t.charges);
+                        }
+                        _ => {}
                     }
                 }
+                let (duty_action_id, duty_action_charges) = if ssh_charges > 0 {
+                    (STELLAR_STEADY_HAND_ACTION_ID, ssh_charges)
+                } else if mm_charges > 0 {
+                    (MATERIAL_MIRACLE_ACTION_ID, mm_charges)
+                } else {
+                    (0, 0)
+                };
+
+                let mut deliverables = Vec::new();
+                if todo_mode == 3
+                    && let Some(t0) = todo0
+                {
+                    for &(wi_id, qty) in &t0.deliverables {
+                        if wi_id > 0
+                            && qty > 0
+                            && let Some(&(item_id, _)) = wks_item_infos.get(&wi_id)
+                        {
+                            deliverables.push(CosmicDeliverable {
+                                item_id,
+                                required_qty: qty,
+                            });
+                        }
+                    }
+                }
+
+                let mut stages = Vec::new();
+                if is_mastery_3stage {
+                    for t in &todo_slots {
+                        let (recover_time_secs, recover_charges) = wks_recovers
+                            .get(&t.recover_id)
+                            .copied()
+                            .unwrap_or((0, 0));
+                        stages.push(CosmicMissionStage {
+                            target_score: t.target_score,
+                            score_multiplier_pct: t.score_multiplier_pct,
+                            recover_time_secs,
+                            recover_charges,
+                        });
+                    }
+                }
+
+                let mut eval_category_by_item: HashMap<u32, u8> = HashMap::new();
+                for t in &todo_slots {
+                    if t.eval_item_group_id > 0
+                        && let Some(wi_ids) = wks_eval_items.get(&t.eval_item_group_id)
+                    {
+                        for &wi_id in wi_ids {
+                            if let Some(&(item_id, sub_cat)) = wks_item_infos.get(&wi_id) {
+                                eval_category_by_item.insert(item_id, sub_cat);
+                            }
+                        }
+                    }
+                }
+
+                let valid_rids: Vec<u32> = wks_recipes
+                    .get(&mr_id)
+                    .map(|rids| {
+                        rids.iter()
+                            .copied()
+                            .filter(|rid| recipe_extras.contains_key(rid))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let mut used_as_ingredient: HashSet<u32> = HashSet::new();
+                for &rid in &valid_rids {
+                    if let Some(extra) = recipe_extras.get(&rid) {
+                        for &ing_id in &extra.ingredients {
+                            if ing_id > 0 {
+                                used_as_ingredient.insert(ing_id);
+                            }
+                        }
+                    }
+                }
+
+                // Resolve crafting supply box count: prefer supply entry directly consumed as a
+                // recipe ingredient, else non-bait WKSItemInfo (sub_category != 5), else first non-zero.
+                let supply_count = wks_supplies
+                    .get(&supply_id)
+                    .map(|pairs| {
+                        let by_ing = pairs.iter().find_map(|&(wi_id, qty)| {
+                            if wi_id == 0 || qty == 0 {
+                                return None;
+                            }
+                            let (item_id, _) = wks_item_infos.get(&wi_id).copied()?;
+                            used_as_ingredient.contains(&item_id).then_some(qty)
+                        });
+                        if let Some(q) = by_ing {
+                            return q;
+                        }
+                        let non_bait = pairs.iter().find_map(|&(wi_id, qty)| {
+                            if wi_id == 0 || qty == 0 {
+                                return None;
+                            }
+                            let (_, sub_cat) = wks_item_infos.get(&wi_id).copied()?;
+                            (sub_cat != 5).then_some(qty)
+                        });
+                        if let Some(q) = non_bait {
+                            return q;
+                        }
+                        pairs
+                            .iter()
+                            .find_map(|&(wi_id, qty)| (wi_id > 0 && qty > 0).then_some(qty))
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0);
+
+                let mut mission_recipes = Vec::with_capacity(valid_rids.len());
+                for &rid in &valid_rids {
+                    let extra = &recipe_extras[&rid];
+                    let (can_be_hq, is_collectable) =
+                        item_flags.get(&extra.item_id).copied().unwrap_or((false, false));
+                    let eval_category = eval_category_by_item
+                        .get(&extra.item_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let role = if used_as_ingredient.contains(&extra.item_id) || eval_category == 3
+                    {
+                        CosmicRecipeRole::Intermediate
+                    } else if todo_mode == 3 {
+                        CosmicRecipeRole::Final
+                    } else {
+                        CosmicRecipeRole::Repeatable
+                    };
+                    let refin_thresholds = if is_collectable && extra.collectable_meta_key == 7 {
+                        wks_refins.get(&extra.collectable_meta).copied()
+                    } else {
+                        None
+                    };
+                    mission_recipes.push(CosmicMissionRecipeEntry {
+                        recipe_id: rid,
+                        role,
+                        item_id: extra.item_id,
+                        amount_result: extra.amount_result,
+                        can_be_hq,
+                        is_collectable,
+                        material_quality_factor: extra.material_quality_factor,
+                        required_quality: extra.required_quality,
+                        eval_category,
+                        refin_thresholds,
+                    });
+                    recipe_links.insert(rid, (mission_id, ssh_charges, mm_charges));
+                }
+
+                missions.push(CosmicMissionRecord {
+                    mission_id,
+                    name_cn,
+                    primary_job,
+                    secondary_job,
+                    rank,
+                    time_limit_secs,
+                    is_emergency,
+                    is_mastery_3stage,
+                    is_level_synced,
+                    todo_mode,
+                    bronze_score,
+                    silver_score,
+                    gold_score,
+                    supply_count,
+                    duty_action_id,
+                    duty_action_charges,
+                    deliverables,
+                    stages,
+                    recipes: mission_recipes,
+                });
             }
         }
     }
 
-    Ok(recipe_to_charges)
+    missions.sort_by_key(|m| m.mission_id);
+    Ok((missions, recipe_links))
 }
 
 fn resolve_sqpack_dir(dir: &Path) -> PathBuf {

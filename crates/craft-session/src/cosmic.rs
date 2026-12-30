@@ -1,0 +1,508 @@
+//! Pure-function Cosmic Exploration (CN 7.55) static mission domain types,
+//! deterministic archetype classification, and exact single-craft scoring helpers.
+//!
+//! All formulas are decoupled from solver policy / UI and verified against CN 7.55
+//! EXD tables (`WKSMissionUnit`, `WKSMissionToDo`, `WKSMissionToDoEvalutionItem`,
+//! `WKSMissionToDoEvalutionRefin`, `WKSMissionToDoRecover`, `WKSItemInfo`,
+//! `WKSMissionSupplyItem`, `WKSMissionRecipe`, `Recipe`, `Item`) and live gameplay
+//! samples.
+
+use craft_sim::{DoHJob, ff14_hq_prob};
+use serde::{Deserialize, Serialize};
+
+/// Role of a crafting recipe inside a Cosmic Exploration mission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CosmicRecipeRole {
+    /// Intermediate component consumed by a final recipe in the same mission (`eval_category == 3`).
+    Intermediate = 0,
+    /// Deliverable final product in a fixed-deliverable (`todo_mode == 3`) mission (`eval_category == 4`).
+    Final = 1,
+    /// Repeatable score-based product (`todo_mode == 4` or `todo_mode == 5` emergency).
+    Repeatable = 2,
+}
+
+impl CosmicRecipeRole {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Intermediate),
+            1 => Some(Self::Final),
+            2 => Some(Self::Repeatable),
+            _ => None,
+        }
+    }
+}
+
+/// One required deliverable item entry for fixed-deliverable (`todo_mode == 3`) missions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CosmicDeliverable {
+    pub item_id: u32,
+    pub required_qty: u8,
+}
+
+/// One stage definition for 3-stage mastery (`【超难】`) Cosmic missions (`ToDo[0..3]`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CosmicMissionStage {
+    /// Cumulative score target to clear this stage (`0` on the unbounded final Stage 3).
+    pub target_score: u32,
+    /// Stage score multiplier in percent (`100`, `150`, `200`).
+    pub score_multiplier_pct: u16,
+    /// Bonus seconds refunded upon clearing this stage (`WKSMissionToDoRecover.col[0]`).
+    pub recover_time_secs: u16,
+    /// Bonus duty-action charges refunded upon clearing this stage (`WKSMissionToDoRecover.col[1]`).
+    pub recover_charges: u8,
+}
+
+/// Static metadata for one crafting recipe belonging to a Cosmic Exploration mission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CosmicMissionRecipeEntry {
+    pub recipe_id: u32,
+    pub role: CosmicRecipeRole,
+    pub item_id: u32,
+    pub amount_result: u8,
+    pub can_be_hq: bool,
+    pub is_collectable: bool,
+    pub material_quality_factor: u8,
+    pub required_quality: u32,
+    /// `WKSItemInfo.col[2]` (`WKSItemSubCategory`): `3` = intermediate, `4` = final, `0` = none.
+    pub eval_category: u8,
+    /// `WKSMissionToDoEvalutionRefin` `[low, mid, high]` integer percent thresholds for collectables.
+    pub refin_thresholds: Option<[u16; 3]>,
+}
+
+/// Static CN 7.55 Cosmic Exploration crafting mission metadata decoded from `WKSMissionUnit` and linked tables.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CosmicMissionRecord {
+    pub mission_id: u16,
+    pub name_cn: String,
+    /// Official FFXIV `ClassJob` ID (`9..=16` = CRP..CUL; `17..=19` = MIN/BTN/FSH on dual-class missions).
+    pub primary_job: u8,
+    /// Official FFXIV `ClassJob` ID for dual-class missions (`9..=16`), or `0` if single-job.
+    pub secondary_job: u8,
+    /// Mission rank/tier (`1`=D, `2`=C, `3`=B, `4`=A-1, `5`=A-2【高难】, `6`=A-3【高难+/超难】).
+    pub rank: u8,
+    /// Time limit in seconds (`0` = no time limit).
+    pub time_limit_secs: u16,
+    pub is_emergency: bool,
+    pub is_mastery_3stage: bool,
+    pub is_level_synced: bool,
+    /// Mission objective mode: `3` = fixed deliverables, `4` = score-based, `5` = emergency.
+    pub todo_mode: u8,
+    pub bronze_score: u32,
+    pub silver_score: u32,
+    pub gold_score: u32,
+    pub supply_count: u16,
+    /// Duty action ID (`0` = none, `46843` = Stellar Steady Hand, `41269` = Material Miracle).
+    pub duty_action_id: u32,
+    pub duty_action_charges: u8,
+    /// Required deliverable items and counts (populated for `todo_mode == 3`).
+    pub deliverables: Vec<CosmicDeliverable>,
+    /// Stage definitions for 3-stage mastery missions (`ToDo[0..3]`).
+    pub stages: Vec<CosmicMissionStage>,
+    /// Crafting recipes linked to this mission.
+    pub recipes: Vec<CosmicMissionRecipeEntry>,
+}
+
+/// Alias matching design/audit terminology for static Cosmic mission metadata.
+pub type CosmicMissionMeta = CosmicMissionRecord;
+
+impl CosmicMissionRecord {
+    /// Classify this mission deterministically into its structural [`CosmicMissionArchetype`].
+    pub fn archetype(&self) -> CosmicMissionArchetype {
+        classify_mission_archetype(self)
+    }
+
+    /// Look up one linked [`CosmicMissionRecipeEntry`] by `recipe_id`.
+    pub fn recipe_entry(&self, recipe_id: u32) -> Option<&CosmicMissionRecipeEntry> {
+        self.recipes.iter().find(|r| r.recipe_id == recipe_id)
+    }
+
+    /// Total required deliverable count across all `deliverables` slots (for `todo_mode == 3`).
+    pub fn total_deliverable_qty(&self) -> u16 {
+        self.deliverables
+            .iter()
+            .map(|d| u16::from(d.required_qty))
+            .sum()
+    }
+
+    /// Resolve the crafting [`DoHJob`] for this mission (checks `primary_job` first, then `secondary_job`).
+    pub fn doh_job(&self) -> Option<DoHJob> {
+        class_job_id_to_doh(self.primary_job).or_else(|| class_job_id_to_doh(self.secondary_job))
+    }
+
+    /// Whether this mission is a dual-class (DoL + DoH) mission.
+    #[inline]
+    pub const fn is_dual_class(&self) -> bool {
+        self.secondary_job != 0
+    }
+}
+
+/// Convert an official FFXIV `ClassJob` ID (`9..=16`) into a [`DoHJob`].
+#[inline]
+pub const fn class_job_id_to_doh(class_job_id: u8) -> Option<DoHJob> {
+    if class_job_id >= 9 && class_job_id <= 16 {
+        DoHJob::from_job_index(class_job_id - 9)
+    } else {
+        None
+    }
+}
+
+/// High-level structural archetype of a Cosmic Exploration crafting mission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CosmicMissionArchetype {
+    /// 2-recipe sequential chain with zero spare supply (`supply_count == 1`, e.g. `U586`, `U1067`, `U45`).
+    ZeroRetryChain,
+    /// 2-recipe sequential chain with spare supply box(es) (`supply_count > required`, e.g. `U31`, `U1065`, `U1066`).
+    SpareRetryChain,
+    /// Score-based (`todo_mode == 4`) 2-box mission whose Gold threshold is `1000` (`U1060`, `U1390`, `U580`, `U582`, `U569`).
+    DualBoxGold1000,
+    /// Zero-spare multi-craft mission requiring every craft to max out for Gold (`U1392`, `U1523`, `U1527`, `U30`, `U1056`).
+    FixedZeroSpareMulti,
+    /// 3-stage `【超难】` mastery mission with `1.0x/1.5x/2.0x` multipliers & time/charge recovery (`U1395`, `U1396`, `U1397`).
+    Mastery3Stage,
+    /// Single- or multi-deliverable non-chain mission with spare supply box(es) (`U24`, `U25`, `U26`, `U28`, `U1061`).
+    SpareSingleOrMulti,
+    /// Dual-class (DoL + DoH) hybrid scoring mission (`U496..=U511`).
+    DualClass,
+    /// Emergency critical delivery mission (`todo_mode == 5` / `is_emergency == true`).
+    Emergency,
+    /// Fallback single-craft zero-spare mission (`deliv == 1 && supply <= 1`).
+    StandardSingle,
+}
+
+/// Deterministically classify a [`CosmicMissionRecord`] into its [`CosmicMissionArchetype`].
+pub fn classify_mission_archetype(mission: &CosmicMissionRecord) -> CosmicMissionArchetype {
+    if mission.is_emergency || mission.todo_mode == 5 {
+        return CosmicMissionArchetype::Emergency;
+    }
+    if mission.is_mastery_3stage || mission.stages.len() >= 3 {
+        return CosmicMissionArchetype::Mastery3Stage;
+    }
+    if mission.secondary_job != 0 {
+        return CosmicMissionArchetype::DualClass;
+    }
+
+    let has_intermediate = mission
+        .recipes
+        .iter()
+        .any(|r| r.role == CosmicRecipeRole::Intermediate);
+    let total_deliv = mission.total_deliverable_qty();
+
+    if has_intermediate {
+        return if mission.supply_count <= total_deliv.max(1) {
+            CosmicMissionArchetype::ZeroRetryChain
+        } else {
+            CosmicMissionArchetype::SpareRetryChain
+        };
+    }
+
+    if mission.todo_mode == 4 {
+        if mission.supply_count == 2 && mission.gold_score == 1_000 {
+            return CosmicMissionArchetype::DualBoxGold1000;
+        }
+        let max_single = mission
+            .recipes
+            .first()
+            .map(max_single_craft_score)
+            .unwrap_or(0);
+        if mission.supply_count >= 2
+            && max_single > 0
+            && u32::from(mission.supply_count).saturating_mul(max_single) <= mission.gold_score
+        {
+            return CosmicMissionArchetype::FixedZeroSpareMulti;
+        }
+        if mission.supply_count > 1 {
+            return CosmicMissionArchetype::SpareSingleOrMulti;
+        }
+        return CosmicMissionArchetype::StandardSingle;
+    }
+
+    // Fixed-deliverable non-chain (`todo_mode == 3`)
+    if total_deliv >= 2 && mission.supply_count <= total_deliv {
+        return CosmicMissionArchetype::FixedZeroSpareMulti;
+    }
+    if mission.supply_count > total_deliv.max(1) {
+        return CosmicMissionArchetype::SpareSingleOrMulti;
+    }
+    CosmicMissionArchetype::StandardSingle
+}
+
+/// Apply a Cosmic stage score multiplier percentage (`100` = `1.0x`, `150` = `1.5x`, `200` = `2.0x`).
+#[inline]
+pub const fn apply_stage_multiplier(base_score: u32, multiplier_pct: u16) -> u32 {
+    ((base_score as u64 * multiplier_pct as u64) / 100) as u32
+}
+
+/// Exact CN 7.55 single-craft base score for a Cosmic collectable given integer floor percent
+/// `pct = (quality * 100) / max_quality` and `WKSMissionToDoEvalutionRefin` `[low, mid, high]`.
+///
+/// Verified against `ffxiv_dx11.exe` RE and live gameplay samples (`2287/2470 -> 840`, `2185/2470 -> 760`):
+/// - `pct < low` => `0`
+/// - `low <= pct < mid` => `100`
+/// - `mid <= pct < high` => `300`
+/// - `high <= pct <= 100` => `700 + (pct - high) * (300 / (100 - high))`
+///   (exact integer steps `10`/`20`/`30` per `1%` for `high ∈ {70, 85, 90}`, reaching `1000` at `100%`).
+#[inline]
+pub const fn score_collectable_pct(pct: u32, refin: [u16; 3]) -> u32 {
+    let low = refin[0] as u32;
+    let mid = refin[1] as u32;
+    let high = refin[2] as u32;
+    let p = if pct > 100 { 100 } else { pct };
+    if p < low {
+        0
+    } else if p < mid {
+        100
+    } else if p < high {
+        300
+    } else if high >= 100 {
+        1_000
+    } else {
+        let span = 100 - high;
+        // For all official CN 7.55 presets (high in {70, 85, 90}), `span` divides 300 exactly
+        // (step = 10, 20, 30), so `(p - high) * (300 / span) == (p - high) * 300 / span`.
+        700 + ((p - high) * 300) / span
+    }
+}
+
+/// Exact CN 7.55 single-craft base score for a Cosmic collectable given raw `(quality, max_quality)`
+/// and `WKSMissionToDoEvalutionRefin` `[low, mid, high]`.
+#[inline]
+pub const fn score_collectable(quality: u32, max_quality: u32, refin: [u16; 3]) -> u32 {
+    if max_quality == 0 {
+        return 0;
+    }
+    let q = if quality > max_quality {
+        max_quality
+    } else {
+        quality
+    };
+    let pct = ((q as u64 * 100) / (max_quality as u64)) as u32;
+    score_collectable_pct(pct, refin)
+}
+
+/// Exact CN 7.55 single-craft base score for a Normal HQ Cosmic recipe (`eval_category` 3 or 4).
+///
+/// - Final (`eval_category == 4`): `200` (NQ) / `800` (HQ)
+/// - Intermediate (`eval_category == 3`): `80` (NQ) / `250` (HQ)
+#[inline]
+pub const fn score_normal_hq(eval_category: u8, is_hq: bool) -> u32 {
+    match (eval_category, is_hq) {
+        (4, true) => 800,
+        (4, false) => 200,
+        (3, true) => 250,
+        (3, false) => 80,
+        _ => 0,
+    }
+}
+
+/// Exact CN 7.55 single-craft base score for a hard-gated `required_quality > 0` Cosmic recipe.
+///
+/// - Intermediate (`eval_category == 3`): `80` if `completed && quality >= required_quality` else `0`
+/// - Final (`eval_category == 4`): `1000` if `completed && quality >= required_quality` else `0`
+#[inline]
+pub const fn score_required_quality(
+    eval_category: u8,
+    quality: u32,
+    required_quality: u32,
+    completed: bool,
+) -> u32 {
+    if !completed || required_quality == 0 || quality < required_quality {
+        return 0;
+    }
+    match eval_category {
+        3 => 80,
+        4 => 1_000,
+        _ => 0,
+    }
+}
+
+/// Maximum achievable single-craft base score (at `100%` multiplier) for a [`CosmicMissionRecipeEntry`].
+#[inline]
+pub const fn max_single_craft_score(entry: &CosmicMissionRecipeEntry) -> u32 {
+    if entry.eval_category == 0 {
+        return 0;
+    }
+    if entry.is_collectable {
+        if entry.refin_thresholds.is_some() {
+            return 1_000;
+        }
+        return 0;
+    }
+    if entry.required_quality > 0 {
+        return match entry.eval_category {
+            3 => 80,
+            4 => 1_000,
+            _ => 0,
+        };
+    }
+    if entry.can_be_hq {
+        return score_normal_hq(entry.eval_category, true);
+    }
+    0
+}
+
+/// Exact realized single-craft base score (before stage multiplier) for any Cosmic recipe entry.
+///
+/// - `completed`: whether progress reached `max_progress` without failing.
+/// - `is_hq`: realized HQ outcome (only consulted when `entry.can_be_hq && !entry.is_collectable && entry.required_quality == 0`).
+pub const fn score_single_craft(
+    entry: &CosmicMissionRecipeEntry,
+    max_quality: u32,
+    quality: u32,
+    completed: bool,
+    is_hq: bool,
+) -> u32 {
+    if !completed || entry.eval_category == 0 {
+        return 0;
+    }
+    if entry.required_quality > 0 && quality < entry.required_quality {
+        return 0;
+    }
+    if entry.is_collectable {
+        return match entry.refin_thresholds {
+            Some(refin) => score_collectable(quality, max_quality, refin),
+            None => 0,
+        };
+    }
+    if entry.required_quality > 0 {
+        return score_required_quality(entry.eval_category, quality, entry.required_quality, true);
+    }
+    if entry.can_be_hq {
+        return score_normal_hq(entry.eval_category, is_hq);
+    }
+    0
+}
+
+/// Exact realized single-craft score with stage multiplier applied (`score * multiplier_pct / 100`).
+#[inline]
+pub const fn score_single_craft_with_multiplier(
+    entry: &CosmicMissionRecipeEntry,
+    max_quality: u32,
+    quality: u32,
+    completed: bool,
+    is_hq: bool,
+    multiplier_pct: u16,
+) -> u32 {
+    let base = score_single_craft(entry, max_quality, quality, completed, is_hq);
+    apply_stage_multiplier(base, multiplier_pct)
+}
+
+/// Expected single-craft score (before stage multiplier) given raw `(quality, max_quality)`:
+/// - Deterministic for collectables and `required_quality > 0` recipes;
+/// - Uses the exact FFXIV `ff14_hq_prob(quality, max_quality)` lookup for Normal HQ recipes.
+pub fn expected_single_craft_score(
+    entry: &CosmicMissionRecipeEntry,
+    max_quality: u32,
+    quality: u32,
+    completed: bool,
+) -> f64 {
+    if !completed || entry.eval_category == 0 {
+        return 0.0;
+    }
+    if entry.is_collectable || entry.required_quality > 0 {
+        return f64::from(score_single_craft(entry, max_quality, quality, true, false));
+    }
+    if entry.can_be_hq {
+        let p_hq = f64::from(ff14_hq_prob(quality, max_quality));
+        let nq = f64::from(score_normal_hq(entry.eval_category, false));
+        let hq = f64::from(score_normal_hq(entry.eval_category, true));
+        return nq + p_hq * (hq - nq);
+    }
+    0.0
+}
+
+/// Compute the exact minimum raw quality `q ∈ [0, max_quality]` needed to deterministically achieve
+/// `apply_stage_multiplier(base_score(q), multiplier_pct) >= target_score`.
+///
+/// Semantics by recipe kind:
+/// - `target_score == 0`: returns `Some(0)`.
+/// - Collectable (`is_collectable` + `refin_thresholds`): finds the minimum integer floor percent
+///   `pct ∈ [0, 100]` meeting `target_score`, then returns `ceil(pct * max_quality / 100)` so that
+///   `score(q) >= target_score` and (when `q > 0`) `score(q - 1) < target_score`.
+/// - Hard-gate `required_quality > 0`: returns `Some(entry.required_quality)` if the fixed clear score
+///   meets `target_score` and `required_quality <= max_quality`, else `None`.
+/// - Normal HQ (`can_be_hq`): returns `Some(0)` if NQ already meets `target_score`, `Some(max_quality)`
+///   if guaranteed HQ (`100%`) meets `target_score`, else `None`.
+pub fn min_quality_for_target_score(
+    max_quality: u32,
+    entry: &CosmicMissionRecipeEntry,
+    multiplier_pct: u16,
+    target_score: u32,
+) -> Option<u32> {
+    if target_score == 0 {
+        return Some(0);
+    }
+    if multiplier_pct == 0 || entry.eval_category == 0 {
+        return None;
+    }
+
+    if entry.is_collectable {
+        let refin = entry.refin_thresholds?;
+        if max_quality == 0 {
+            return None;
+        }
+        // Scan all candidate threshold/step percentages in ascending order for exact consistency
+        // with `score_collectable_pct` + `apply_stage_multiplier`.
+        let low = u32::from(refin[0]).min(100);
+        let mid = u32::from(refin[1]).min(100);
+        let high = u32::from(refin[2]).min(100);
+
+        let mut min_pct: Option<u32> = None;
+        for cand_pct in [low, mid] {
+            if apply_stage_multiplier(score_collectable_pct(cand_pct, refin), multiplier_pct)
+                >= target_score
+            {
+                min_pct = Some(cand_pct);
+                break;
+            }
+        }
+        if min_pct.is_none() {
+            for cand_pct in high..=100 {
+                if apply_stage_multiplier(score_collectable_pct(cand_pct, refin), multiplier_pct)
+                    >= target_score
+                {
+                    min_pct = Some(cand_pct);
+                    break;
+                }
+            }
+        }
+        let pct = min_pct?;
+        // Exact minimum integer raw quality `q` with `(q * 100) / max_quality >= pct`:
+        // `q = ceil(pct * max_quality / 100)`.
+        let q = (u64::from(pct) * u64::from(max_quality)).div_ceil(100) as u32;
+        let q = q.max(entry.required_quality);
+        return (q <= max_quality).then_some(q);
+    }
+
+    if entry.required_quality > 0 {
+        let clear_base =
+            score_required_quality(entry.eval_category, entry.required_quality, entry.required_quality, true);
+        if apply_stage_multiplier(clear_base, multiplier_pct) >= target_score
+            && entry.required_quality <= max_quality
+        {
+            return Some(entry.required_quality);
+        }
+        return None;
+    }
+
+    if entry.can_be_hq {
+        let nq = apply_stage_multiplier(score_normal_hq(entry.eval_category, false), multiplier_pct);
+        if nq >= target_score {
+            return Some(0);
+        }
+        let hq = apply_stage_multiplier(score_normal_hq(entry.eval_category, true), multiplier_pct);
+        if hq >= target_score {
+            return Some(max_quality);
+        }
+        return None;
+    }
+
+    None
+}

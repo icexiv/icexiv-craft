@@ -17748,6 +17748,15 @@ mod tests {
                 "Active U1060 Craft #2 must render dynamic makeup target badge ({theme_slug})"
             );
             assert!(
+                texts_u1060.iter().any(|t| t.text == "达标率"),
+                "Active U1060 Craft #2 hero card must display 达标率 instead of 满品率 ({theme_slug})"
+            );
+            assert!(
+                texts_u1060.iter().any(|t| t.text == "预估 / 目标")
+                    && texts_u1060.iter().any(|t| t.text.contains("(63%)")),
+                "Active U1060 Craft #2 hero card must display explicit makeup quality target (63%) ({theme_slug})"
+            );
+            assert!(
                 texts_u1060.iter().any(|t| t.text.contains("任务模式自动调度")),
                 "Active Cosmic mission must show auto-managed duty row without conflicting controls ({theme_slug})"
             );
@@ -17770,6 +17779,14 @@ mod tests {
             assert!(
                 texts_u1396.iter().any(|t| t.text.contains("阶段2")),
                 "U1396 Stage 2 must display 阶段2 multiplier in mission strip ({theme_slug})"
+            );
+            assert!(
+                texts_u1396.iter().any(|t| t.text == "宇宙稳手 池余 4/4"),
+                "U1396 Stage 2 sidebar card must show mission-pool 宇宙稳手 池余 4/4 ({theme_slug})"
+            );
+            assert!(
+                !texts_u1396.iter().any(|t| t.text == "宇宙稳手 可用 1"),
+                "U1396 Stage 2 sidebar card must NOT show conflicting single-craft 可用 1 ({theme_slug})"
             );
             if let Some(ref d) = out_dir {
                 img_u1396

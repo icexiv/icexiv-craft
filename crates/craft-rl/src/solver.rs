@@ -3718,8 +3718,22 @@ impl ExpertOnlineSolver {
             };
         }
 
+        // 0. 尊重统一品质目标（如宇宙任务补分炉 `target_quality < max_quality` 或纯完工 `0`）：
+        //    当 `target_q == spec.max_quality` 时 `override_spec = None`，与原版位级等价；
+        //    当 `target_q < spec.max_quality` 时把搜索/斩杀/终局评估上限收敛到 `target_q`，
+        //    避免无模型 MCTS 仍按 100% 满品继续堆品质与步数。
+        let tiers = spec.effective_quality_tiers();
+        let weights = spec.effective_utility_weights();
+        let target_q = weights.effective_max_quality_goal(spec, tiers);
+        let override_spec = (target_q < spec.max_quality).then(|| {
+            let mut s = spec.clone();
+            s.max_quality = target_q;
+            s
+        });
+        let search_spec = override_spec.as_ref().unwrap_or(spec);
+
         // 1. 先跑极速确定性斩杀检测器
-        let kill_hit = detect_deterministic_kill_zone(state, spec);
+        let kill_hit = detect_deterministic_kill_zone(state, search_spec);
         let in_kill_zone = kill_hit.is_some();
 
         // 若已在斩杀线内，用较短时间预算（最多 60ms）补充 Top-2/3 备选对比，减少延迟；
@@ -3748,7 +3762,7 @@ impl ExpertOnlineSolver {
             if num_threads == 1 {
                 let (sims, worker_stats) = run_mcts_worker_with_cancel(
                     *state,
-                    spec,
+                    search_spec,
                     self.evaluator.as_ref(),
                     &self.config,
                     deadline,
@@ -3779,7 +3793,7 @@ impl ExpertOnlineSolver {
                     pool_guard.get_or_insert_with(|| PersistentSearchPool::new(needed_workers));
                 let all_res = pool.run_heuristic_mcts(
                     *state,
-                    spec,
+                    search_spec,
                     &self.evaluator,
                     &self.config,
                     deadline,
@@ -3799,7 +3813,7 @@ impl ExpertOnlineSolver {
             }
         }
 
-        let safe_continuation = has_safe_quality_continuation(state, spec);
+        let safe_continuation = target_q > 0 && has_safe_quality_continuation(state, search_spec);
         let has_recovery = has_safe_durability_recovery(state, spec);
         let mut recs: Vec<(bool, bool, f64, ActionRecommendation)> = legal
             .iter()
@@ -3819,14 +3833,14 @@ impl ExpertOnlineSolver {
                     && state.progress.saturating_add(p_gain) >= spec.max_progress;
                 let premature = safe_continuation
                     && det_finish
-                    && state.quality.saturating_add(q_gain) < spec.max_quality;
+                    && state.quality.saturating_add(q_gain) < target_q;
                 let broken_or_gamble = is_instant_break(state, spec, action)
                     || is_rng_lethal_gamble(state, spec, action)
                     || (has_recovery && is_unsafe_low_dur_gamble(state, spec, action))
                     || is_redundant_buff_refresh(state, action);
 
                 let expected_quality = if is_kill_act {
-                    spec.max_quality
+                    state.quality.max(target_q).min(spec.max_quality)
                 } else {
                     (st.quality_sum / v)
                         .round()
@@ -3846,7 +3860,7 @@ impl ExpertOnlineSolver {
                 let tag = if is_kill_act {
                     "斩杀收尾"
                 } else {
-                    classify_strategy_tag_with_ctx(state, spec, action, safe_continuation)
+                    classify_strategy_tag_with_ctx(state, search_spec, action, safe_continuation)
                 };
 
                 Some((
@@ -3892,13 +3906,13 @@ impl ExpertOnlineSolver {
 
         // 兜底：极端短预算时若 recs 为空，至少按先验返回 Top-K 合法动作
         if final_recs.is_empty() {
-            let mut pv = self.evaluator.evaluate(state, spec, &legal);
+            let mut pv = self.evaluator.evaluate(state, search_spec, &legal);
             pv.priors.sort_by(|a, b| {
-                let a_bad = is_premature_completion(state, spec, a.0)
+                let a_bad = is_premature_completion(state, search_spec, a.0)
                     || is_instant_break(state, spec, a.0)
                     || is_unsafe_low_dur_gamble(state, spec, a.0)
                     || is_redundant_buff_refresh(state, a.0);
-                let b_bad = is_premature_completion(state, spec, b.0)
+                let b_bad = is_premature_completion(state, search_spec, b.0)
                     || is_instant_break(state, spec, b.0)
                     || is_unsafe_low_dur_gamble(state, spec, b.0)
                     || is_redundant_buff_refresh(state, b.0);
@@ -3917,7 +3931,7 @@ impl ExpertOnlineSolver {
                     delta_durability: delta_dur,
                     strategy_tag: classify_strategy_tag_with_ctx(
                         state,
-                        spec,
+                        search_spec,
                         act,
                         safe_continuation,
                     )
@@ -3929,7 +3943,6 @@ impl ExpertOnlineSolver {
         }
 
         let elapsed_us = start.elapsed().as_micros() as u64;
-        let target_q = effective_target_quality(spec);
         let (win_prob, pred_comp, pred_mq) = if in_kill_zone {
             (1.0, 1.0, 1.0)
         } else if let Some(top1) = final_recs.first() {
@@ -14373,5 +14386,90 @@ mod tests {
             Some(ExpertAction::StellarSteadyHand),
             "high reserve penalty on easy craft must save StellarSteadyHand instead of wasting it"
         );
+    }
+
+    #[test]
+    fn heuristic_mcts_respects_reduced_target_quality_override() {
+        let mut profile = craft_sim::CrafterProfile::default();
+        profile.level = 100;
+        profile.craftsmanship = 5634;
+        profile.control = 5629;
+        profile.cp = 764;
+        let mut full_spec = craft_sim::damaged_waterway_component_preset(&profile);
+        full_spec.max_progress = 9700;
+        full_spec.max_quality = 17300;
+        full_spec.target_quality = Some(17300);
+        full_spec.quality_tiers = [17300, 17300, 17300];
+        full_spec.utility_weights = UtilityWeights::hard_threshold();
+
+        let mut makeup_spec = full_spec.clone();
+        let tq = 10_899;
+        makeup_spec.target_quality = Some(tq);
+        makeup_spec.quality_tiers = [tq, tq, tq];
+        makeup_spec.utility_weights = UtilityWeights::hard_threshold();
+
+        // Case 1: Quality already reached makeup target (11,000 >= 10,899) with limited CP/durability:
+        // makeup_spec can immediately kill-zone finish progress, while full_spec (17,300) cannot.
+        let mut st_met = ExpertState::initial(&makeup_spec);
+        st_met.step = 14;
+        st_met.progress = 9200;
+        st_met.quality = 11_000;
+        st_met.durability = 20;
+        st_met.cp = 60;
+
+        let cfg = ExpertSolverConfig {
+            budget_ms: 40,
+            num_threads: 1,
+            seed: 7,
+            ..Default::default()
+        };
+        let solver = ExpertOnlineSolver::with_engine(ExpertSolverEngine::HeuristicMcts, None, cfg);
+        let out_makeup = solver.solve(&st_met, &makeup_spec);
+        let out_full = solver.solve(&st_met, &full_spec);
+
+        assert!(
+            out_makeup.in_deterministic_kill_zone,
+            "once quality >= makeup target (10,899), HeuristicMcts must immediately enter deterministic kill zone"
+        );
+        assert!(
+            (out_makeup.win_prob - 1.0).abs() < 1e-5,
+            "makeup target already met must report 100% win_prob"
+        );
+        assert!(
+            out_makeup
+                .recommendations
+                .first()
+                .is_some_and(|r| ExpertSim::progress_gain(&st_met, &makeup_spec, r.action) > 0),
+            "makeup craft past target must finish progress immediately instead of pushing quality"
+        );
+        assert!(
+            !out_full.in_deterministic_kill_zone,
+            "full 17,300 target must NOT prematurely kill-zone at 11,000 quality"
+        );
+
+        // Case 2: Early craft (quality 2,290) targeting 10,899 must reach higher goal probability and
+        // cap expected_quality around target rather than chasing 17,300
+        let mut st_early = ExpertState::initial(&makeup_spec);
+        st_early.step = 6;
+        st_early.progress = 0;
+        st_early.quality = 2290;
+        st_early.durability = 70;
+        st_early.cp = 624;
+        st_early.buffs.inner_quiet = 4;
+        let out_early_makeup = solver.solve(&st_early, &makeup_spec);
+        let out_early_full = solver.solve(&st_early, &full_spec);
+        assert!(
+            out_early_makeup.win_prob >= out_early_full.win_prob,
+            "63% makeup target win_prob ({}) should be >= 100% full target ({})",
+            out_early_makeup.win_prob,
+            out_early_full.win_prob
+        );
+        if let Some(top1) = out_early_makeup.recommendations.first() {
+            assert!(
+                top1.expected_quality <= tq,
+                "makeup target search should cap expected_quality at target_q={tq}, got {}",
+                top1.expected_quality
+            );
+        }
     }
 }

@@ -1252,6 +1252,19 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                             }
 
                             // Sub-row 3: Fixed-height single-line compact inline KPI metrics row
+                            let makeup_target = if state.config.experimental_cosmic_mission_mode
+                                && state.live.cosmic_mission.state.is_active()
+                            {
+                                state
+                                    .live
+                                    .cosmic_mission
+                                    .directive
+                                    .as_ref()
+                                    .and_then(|d| d.target_quality_override)
+                                    .filter(|&tq| tq < state.live.quality.max)
+                            } else {
+                                None
+                            };
                             let win_str = if state.live.in_deterministic_kill_zone {
                                 "100% 稳斩".to_string()
                             } else {
@@ -1262,10 +1275,34 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                             } else {
                                 p.winrate
                             };
-                            let qual_str = if state.live.quality.max > 0 {
-                                format!("{} / {}", top1.expected_quality, state.live.quality.max)
-                            } else {
-                                "纯完工".to_string()
+                            let (win_lbl, qual_lbl, qual_str) = match makeup_target {
+                                Some(0) => (
+                                    "达标率",
+                                    "目标品质",
+                                    "纯完工 · 已达标".to_string(),
+                                ),
+                                Some(tq) => {
+                                    let pct = ((u64::from(tq) * 100)
+                                        / u64::from(state.live.quality.max.max(1)))
+                                    .min(99);
+                                    (
+                                        "达标率",
+                                        "预估 / 目标",
+                                        format!("{} / {} ({pct}%)", top1.expected_quality, tq),
+                                    )
+                                }
+                                None => (
+                                    "满品率",
+                                    "预估品质",
+                                    if state.live.quality.max > 0 {
+                                        format!(
+                                            "{} / {}",
+                                            top1.expected_quality, state.live.quality.max
+                                        )
+                                    } else {
+                                        "纯完工".to_string()
+                                    },
+                                ),
                             };
                             let comp_str = format!("{:.1}%", top1.completion_prob * 100.0);
                             let cost_str =
@@ -1280,8 +1317,8 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                             };
 
                             let mut kpis: Vec<(&str, &str, egui::Color32)> = vec![
-                                ("满品率", &win_str, win_col),
-                                ("预估品质", &qual_str, p.quality),
+                                (win_lbl, &win_str, win_col),
+                                (qual_lbl, &qual_str, p.quality),
                                 ("完工率", &comp_str, p.progress),
                                 ("消耗", &cost_str, p.text),
                             ];
@@ -1491,6 +1528,15 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
             };
 
             if state.live.is_crafting || state.live.recommendations.len() > 1 {
+                let has_makeup_target = state.config.experimental_cosmic_mission_mode
+                    && state.live.cosmic_mission.state.is_active()
+                    && state
+                        .live
+                        .cosmic_mission
+                        .directive
+                        .as_ref()
+                        .and_then(|d| d.target_quality_override)
+                        .is_some_and(|tq| tq < state.live.quality.max);
                 ui.add_space(1.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(inner_w, ALT_BLOCK_H),
@@ -1510,6 +1556,7 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                     idx + 2,
                                     alt,
                                     caps.supports_expected_steps(),
+                                    has_makeup_target,
                                     p,
                                 );
                             } else {
@@ -1981,6 +2028,7 @@ fn draw_alt_row(
     rank: usize,
     alt: &crate::state::RecommendationView,
     show_steps: bool,
+    has_makeup_target: bool,
     p: Palette,
 ) {
     let metric = if alt.visits == 0 {
@@ -2006,8 +2054,9 @@ fn draw_alt_row(
         } else {
             String::new()
         };
+        let win_prefix = if has_makeup_target { "达标" } else { "满品" };
         format!(
-            "满品 {:.0}% · 均品 {} · CP {:+} 耐 {:+}{steps_part}",
+            "{win_prefix} {:.0}% · 均品 {} · CP {:+} 耐 {:+}{steps_part}",
             alt.win_prob * 100.0,
             alt.expected_quality,
             alt.delta_cp,

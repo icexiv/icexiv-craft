@@ -1158,24 +1158,52 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
                 state.config.cosmic_duty_limit_enabled,
                 state.config.cosmic_duty_per_craft_limit,
             );
-            let (pool_obs, pool_max) = duty_st.pool_display();
+            let mission_active = state.config.experimental_cosmic_mission_mode
+                && state.live.cosmic_mission.state.is_active();
+            let (obs_rem, obs_max) = duty_st.pool_display();
+            let (pool_obs, pool_max, usable_now, mode_desc) = if mission_active {
+                let active_m = state.live.cosmic_mission.state.active();
+                let pool_max = active_m.map_or(obs_max, |m| {
+                    m.duty_charges_max_known
+                        .max(m.duty_initial_charges)
+                        .max(obs_max)
+                });
+                let pool_obs = match obs_rem {
+                    Some(rem) => Some(rem.min(pool_max)),
+                    None => active_m.map(|m| m.duty_charges_left.min(pool_max)),
+                };
+                let allow_now = state
+                    .live
+                    .cosmic_mission
+                    .directive
+                    .as_ref()
+                    .map_or(true, |d| d.allow_duty_action);
+                let mode_desc = if allow_now {
+                    "任务模式自动调度"
+                } else {
+                    "任务模式留备"
+                };
+                (pool_obs, pool_max, allow_now, mode_desc.to_string())
+            } else {
+                let limit_desc = if duty_st.limit_enabled {
+                    format!(
+                        "每炉限制 {} 次（本炉余量 {}）",
+                        duty_st.per_craft_limit,
+                        duty_st.budget_remaining()
+                    )
+                } else {
+                    "每炉不限次".to_string()
+                };
+                (obs_rem, obs_max, duty_st.effective_usable(), limit_desc)
+            };
             let badge_text = match pool_obs {
                 Some(rem) => format!("{} {rem}/{pool_max}", kind.name_cn()),
                 None => format!("{} —/{pool_max}", kind.name_cn()),
             };
             let (fg, bg) = match pool_obs {
                 Some(0) => (p.winrate, p.winrate_soft),
-                Some(_) if duty_st.effective_usable() => (p.accent_text, p.accent_soft),
+                Some(_) if usable_now => (p.accent_text, p.accent_soft),
                 _ => (p.text_muted, p.surface),
-            };
-            let limit_desc = if duty_st.limit_enabled {
-                format!(
-                    "每炉限制 {} 次（本炉余量 {}）",
-                    duty_st.per_craft_limit,
-                    duty_st.budget_remaining()
-                )
-            } else {
-                "每炉不限次".to_string()
             };
             let pool_desc = match pool_obs {
                 Some(0) => format!("游戏内实际充能 0/{pool_max}（已耗尽）"),
@@ -1183,7 +1211,7 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
                 None => format!("游戏内实际充能 —/{pool_max}（未读到任务指令栏）"),
             };
             let tip = format!(
-                "{}：本炉已用 {} 次 · {limit_desc} · {pool_desc}",
+                "{}：本炉已用 {} 次 · {mode_desc} · {pool_desc}",
                 kind.name_cn(),
                 duty_st.used_this_craft,
             );

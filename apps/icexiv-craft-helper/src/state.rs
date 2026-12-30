@@ -4088,13 +4088,28 @@ impl AppState {
                 )
             });
         let duty_steady_hand_charges = if self.live.cosmic_duty_state.action_kind.is_some() {
-            let max_charges = self.live.cosmic_duty_state.recipe_max_charges;
-            (max_charges > 0).then(|| {
-                (
-                    self.live.cosmic_duty_state.effective_remaining(),
-                    max_charges,
-                )
-            })
+            if self.config.experimental_cosmic_mission_mode
+                && let Some(active_m) = self.live.cosmic_mission.state.active()
+            {
+                let max_charges = active_m
+                    .duty_charges_max_known
+                    .max(active_m.duty_initial_charges)
+                    .max(self.live.cosmic_duty_state.recipe_max_charges);
+                let rem = if self.live.cosmic_duty_state.action_contents_exhausted {
+                    0
+                } else {
+                    active_m.duty_charges_left
+                };
+                (max_charges > 0).then_some((rem, max_charges))
+            } else {
+                let max_charges = self.live.cosmic_duty_state.recipe_max_charges;
+                (max_charges > 0).then(|| {
+                    (
+                        self.live.cosmic_duty_state.effective_remaining(),
+                        max_charges,
+                    )
+                })
+            }
         } else if self.live.cosmic_steady_hand_max_charges > 0 {
             Some((
                 self.live.cosmic_steady_hand_charges,

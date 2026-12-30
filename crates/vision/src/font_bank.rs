@@ -1449,6 +1449,10 @@ fn build_offline_regular_banks_with_font(
                 draw_seg(&mut buf, bw, bh, l + c, b, ri - c, b, r);
                 draw_seg(&mut buf, bw, bh, l, t + c, l, b - c, r);
                 draw_seg(&mut buf, bw, bh, ri, t + c, ri, b - c, r);
+                draw_seg(&mut buf, bw, bh, l, t + c, l + c, t, r);
+                draw_seg(&mut buf, bw, bh, ri - c, t, ri, t + c, r);
+                draw_seg(&mut buf, bw, bh, l, b - c, l + c, b, r);
+                draw_seg(&mut buf, bw, bh, ri - c, b, ri, b - c, r);
             }
             '1' => {
                 // 靠右垂直竖干 + 清晰左上斜衬线（对齐 FF14 工次/通用无衬线 `1`）
@@ -1458,16 +1462,22 @@ fn build_offline_regular_banks_with_font(
             }
             '2' => {
                 draw_seg(&mut buf, bw, bh, l + c, t, ri - c, t, r);
+                draw_seg(&mut buf, bw, bh, l, t + c * 0.8, l + c, t, r);
+                draw_seg(&mut buf, bw, bh, ri - c, t, ri, t + c, r);
                 draw_seg(&mut buf, bw, bh, ri, t + c, ri, m - 1.5, r);
                 draw_seg(&mut buf, bw, bh, ri, m - 1.5, l, b, r);
                 draw_seg(&mut buf, bw, bh, l, b, ri, b, r);
             }
             '3' => {
                 draw_seg(&mut buf, bw, bh, l + c, t, ri - c, t, r);
-                draw_seg(&mut buf, bw, bh, ri, t + c, ri, m - c, r);
-                draw_seg(&mut buf, bw, bh, cx - 1.0, m, ri - c, m, r);
-                draw_seg(&mut buf, bw, bh, ri, m + c, ri, b - c, r);
+                draw_seg(&mut buf, bw, bh, l, t + c * 0.8, l + c, t, r);
+                draw_seg(&mut buf, bw, bh, ri - c, t, ri, t + c, r);
+                draw_seg(&mut buf, bw, bh, ri, t + c, ri, m - c * 0.7, r);
+                draw_seg(&mut buf, bw, bh, cx - 2.6, m, ri - c * 0.7, m, r);
+                draw_seg(&mut buf, bw, bh, ri, m + c * 0.7, ri, b - c, r);
+                draw_seg(&mut buf, bw, bh, ri, b - c, ri - c, b, r);
                 draw_seg(&mut buf, bw, bh, l + c, b, ri - c, b, r);
+                draw_seg(&mut buf, bw, bh, l, b - c * 0.8, l + c, b, r);
             }
             '4' => {
                 let vx = ri - 4.0;
@@ -1684,6 +1694,173 @@ mod tests {
                     res.value, res.confidence
                 );
             }
+        }
+    }
+
+    #[test]
+    fn offline_sdf_regular_bank_without_system_font_reads_duty_fractions_0_to_4() {
+        use crate::digit_ocr::read_fraction_with_bank;
+
+        let condensed = build_offline_condensed_bank();
+        let (geometric, geometric_italic) = build_offline_geometric_banks();
+        let (regular_sdf, regular_italic_sdf) = build_offline_regular_banks_with_font(None);
+        let sdf_only_bank = FontBank {
+            is_native: false,
+            condensed,
+            geometric,
+            geometric_italic,
+            regular: regular_sdf,
+            regular_italic: regular_italic_sdf,
+            blocky_regular: build_blocky_bank(BlockyStyle::Regular),
+            blocky_condensed: build_blocky_bank(BlockyStyle::Condensed),
+            blocky_wide: build_blocky_bank(BlockyStyle::Wide),
+        };
+
+        const G0_LARGE: &[&str] = &[
+            "..######..",
+            ".##....##.",
+            "##......##",
+            "##......##",
+            "##......##",
+            "##......##",
+            "##......##",
+            "##......##",
+            "##......##",
+            "##......##",
+            "##......##",
+            "##......##",
+            "##......##",
+            "##......##",
+            ".##....##.",
+            "..######..",
+        ];
+        const G2_LARGE: &[&str] = &[
+            ".########.",
+            "##......##",
+            "........##",
+            "........##",
+            ".......##.",
+            "......##..",
+            ".....##...",
+            "....##....",
+            "...##.....",
+            "..##......",
+            ".##.......",
+            "##........",
+            "##........",
+            "##########",
+            "##########",
+            "##########",
+        ];
+        const GSLASH_LARGE: &[&str] = &[
+            "........##",
+            ".......##.",
+            ".......##.",
+            "......##..",
+            "......##..",
+            ".....##...",
+            ".....##...",
+            "....##....",
+            "....##....",
+            "...##.....",
+            "...##.....",
+            "..##......",
+            "..##......",
+            ".##.......",
+            ".##.......",
+            "##........",
+        ];
+        const G1: &[&str] = &[
+            "...##...", "..###...", ".####...", "...##...", "...##...", "...##...", "...##...",
+            "...##...", "...##...", "...##...", "...##...", ".######.",
+        ];
+        const G2: &[&str] = &[
+            ".######.", "##....##", "......##", "......##", ".....##.", "....##..", "...##...",
+            "..##....", ".##.....", "##......", "########", "########",
+        ];
+        const G3: &[&str] = &[
+            ".######.", "##....##", "......##", "......##", ".....##.", "..#####.", ".....##.",
+            "......##", "......##", "##....##", ".######.", "..####..",
+        ];
+        const G4: &[&str] = &[
+            ".....##.", "....###.", "...####.", "..##.##.", ".##..##.", "##...##.", "########",
+            "########", ".....##.", ".....##.", ".....##.", ".....##.",
+        ];
+        const GSLASH: &[&str] = &[
+            "......##", "......##", ".....##.", ".....##.", "....##..", "....##..", "...##...",
+            "...##...", "..##....", "..##....", ".##.....", "##......",
+        ];
+
+        let draw_hud_frac = |left: &[&str],
+                             slash: &[&str],
+                             right: &[&str],
+                             step: u32,
+                             w: u32,
+                             h: u32|
+         -> RgbaImage {
+            let mut img = RgbaImage::from_pixel(w, h, Rgba([150, 120, 88, 255]));
+            let glyphs = [left, slash, right];
+            for (gi, g) in glyphs.iter().enumerate() {
+                let gx0 = 5u32 + (gi as u32) * step;
+                let gy0 = 5u32;
+                for (y, row) in g.iter().enumerate() {
+                    for (x, b) in row.bytes().enumerate() {
+                        if b == b'#' {
+                            for oy in -1i32..=1 {
+                                for ox in -1i32..=1 {
+                                    let px = (gx0 + x as u32) as i32 + ox;
+                                    let py = (gy0 + y as u32) as i32 + oy;
+                                    if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
+                                        img.put_pixel(
+                                            px as u32,
+                                            py as u32,
+                                            Rgba([18, 18, 22, 255]),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (y, row) in g.iter().enumerate() {
+                    for (x, b) in row.bytes().enumerate() {
+                        if b == b'#' {
+                            img.put_pixel(
+                                gx0 + x as u32,
+                                gy0 + y as u32,
+                                Rgba([248, 248, 250, 255]),
+                            );
+                        }
+                    }
+                }
+            }
+            img
+        };
+
+        for (label, img, exp_c, exp_m) in [
+            (
+                "0/2_16px",
+                draw_hud_frac(G0_LARGE, GSLASH_LARGE, G2_LARGE, 12, 46, 26),
+                0u32,
+                2u32,
+            ),
+            ("1/2", draw_hud_frac(G1, GSLASH, G2, 10, 40, 23), 1, 2),
+            ("2/2", draw_hud_frac(G2, GSLASH, G2, 10, 40, 23), 2, 2),
+            ("3/4", draw_hud_frac(G3, GSLASH, G4, 10, 40, 23), 3, 4),
+            ("4/4", draw_hud_frac(G4, GSLASH, G4, 10, 40, 23), 4, 4),
+        ] {
+            let r = read_fraction_with_bank(
+                &img,
+                DigitReadMode::HudOverlay,
+                DigitFontFamily::Regular,
+                &sdf_only_bank,
+            )
+            .unwrap_or_else(|| panic!("[{label}] SDF-only Regular failed to read"));
+            assert_eq!(
+                (r.pair.current, r.pair.max),
+                (exp_c, exp_m),
+                "[{label}] SDF-only Regular misread: {r:?}"
+            );
         }
     }
 }

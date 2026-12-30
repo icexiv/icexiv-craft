@@ -733,11 +733,16 @@ pub fn detect_duty_action_charges_for_candidates(
                 return Some((res.pair.current as u8, res.pair.max as u8, res.confidence));
             }
             // 若主判分母受角标金边微扰（如 `2` 误读 `7`），仅当备选分母唯一命中候选上限集合
-            // （或唯一命中已分类左格图标对应的上限）时采用
+            // （或唯一命中已分类左格图标对应的上限）时采用；同时在亮态图标（`!is_disabled`）下
+            // 严禁把误读分子（如 `8/4`）通过备选改写成假 `0/y`。
             let matching_alts: Vec<_> = res
                 .alternatives
                 .iter()
-                .filter(|a| matches_allowed_max(a.max) && a.current <= a.max)
+                .filter(|a| {
+                    matches_allowed_max(a.max)
+                        && a.current <= a.max
+                        && (a.current > 0 || is_disabled)
+                })
                 .collect();
             if matching_alts.len() == 1 && res.confidence >= 0.66 {
                 let a = matching_alts[0];

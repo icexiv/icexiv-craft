@@ -182,7 +182,8 @@ pub struct HotbarGcdDetector {
     slots: Vec<TrackedSlot>,
     /// 强制重置基线后需额外稳定 1 帧再激活检测（防止 3.2s 超时重置后在抖动画面上立刻二次误触发）
     min_idle_samples_required: u32,
-    /// 运行时看门狗永久降级标志（置位后本实例永久返回 `baseline_ready = false, gcd_active = false`）
+    /// 运行时看门狗本炉降级标志（置位后本炉持续返回 `baseline_ready = false, gcd_active = false`；
+    /// 新炉开局 / 待机重置时由 [`Self::clear_demotion`] 解除以恢复 `GcdDriven`）
     demoted: bool,
 }
 
@@ -303,14 +304,23 @@ impl HotbarGcdDetector {
         self.min_idle_samples_required = 2;
     }
 
-    /// 永久降级当前检测器实例（供运行时看门狗在检测到失灵 GCD 时干净回退至 `StepOnly`），
-    /// 清空基线并确保后续 `observe_frame` 始终返回 `baseline_ready = false, gcd_active = false`。
+    /// 降级当前检测器实例（供运行时看门狗在检测到本炉失灵 GCD 时干净回退至 `StepOnly`），
+    /// 清空基线并确保在调用 [`Self::clear_demotion`] 前 `observe_frame` 始终返回 `baseline_ready = false, gcd_active = false`。
     pub fn force_demote(&mut self) {
         self.demoted = true;
         self.reset_baselines();
     }
 
-    /// 当前检测器实例是否已被运行时看门狗永久降级
+    /// 解除本炉看门狗降级标志并重置亮态基线（新炉开局 / 切回待机 / 断开重连时调用），
+    /// 使下一炉重新采样亮态基线并恢复 `GcdDriven` 模式。
+    pub fn clear_demotion(&mut self) {
+        if self.demoted {
+            self.demoted = false;
+            self.reset_baselines();
+        }
+    }
+
+    /// 当前检测器实例是否已被运行时看门狗降级
     pub fn is_demoted(&self) -> bool {
         self.demoted
     }
@@ -725,5 +735,52 @@ mod tests {
             r_real_gcd.gcd_active,
             "uniform GCD sweep after warmup must trigger: {r_real_gcd:?}"
         );
+    }
+
+    #[test]
+    fn force_demote_blocks_until_clear_demotion_restores_gcd_detection() {
+        let base_vals = vec![200u8; 6];
+        let dimmed_vals = vec![105u8; 6];
+        let (base_frame, slots) = make_synthetic_hotbar_frame(&base_vals);
+        let (dimmed_frame, _) = make_synthetic_hotbar_frame(&dimmed_vals);
+        let mut detector = HotbarGcdDetector::new(slots, HotbarGcdConfig::default());
+
+        let _ = detector.observe_frame(&base_frame, Some(664));
+        assert!(
+            detector
+                .observe_frame(&base_frame, Some(664))
+                .baseline_ready
+        );
+
+        // Watchdog demotes for current craft; reset_baselines alone must NOT undo demotion.
+        detector.force_demote();
+        assert!(detector.is_demoted());
+        detector.reset_baselines();
+        assert!(detector.is_demoted());
+        for _ in 0..3 {
+            let r = detector.observe_frame(&base_frame, Some(664));
+            assert!(!r.baseline_ready);
+            assert!(!r.gcd_active);
+        }
+
+        // Next craft clears demotion; after 2-frame warmup baseline_ready & gcd_active recover!
+        detector.clear_demotion();
+        assert!(!detector.is_demoted());
+        assert!(
+            !detector
+                .observe_frame(&base_frame, Some(664))
+                .baseline_ready
+        );
+        assert!(
+            !detector
+                .observe_frame(&base_frame, Some(664))
+                .baseline_ready
+        );
+        let r_ready = detector.observe_frame(&base_frame, Some(664));
+        assert!(r_ready.baseline_ready);
+        assert!(!r_ready.gcd_active);
+        let r_gcd = detector.observe_frame(&dimmed_frame, Some(664));
+        assert!(r_gcd.baseline_ready);
+        assert!(r_gcd.gcd_active);
     }
 }

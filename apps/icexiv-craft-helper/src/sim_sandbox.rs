@@ -933,7 +933,7 @@ impl SimSandbox {
             buffer_to_game_scale: 1.0,
             capture_ms: Some(0.4),
             capture_backend_label: "sim-sandbox".to_string(),
-            session_phase: craft_session::SessionPhase::Active,
+            session_phase: craft_session::SessionPhase::Crafting,
             is_crafting: true,
             recipe_identified: true,
             is_settling: false,

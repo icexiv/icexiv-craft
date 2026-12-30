@@ -87,16 +87,17 @@ fn t1_double_terminal_frame_never_spawns_zombie_in_progress_row() {
     let mut begins = 0usize;
     let mut finalizes = Vec::new();
 
-    // Step 1 Staging
+    // Step 1 Crafting (unstarted, db_opened=false)
     let tr1 = m.step(
         frame_open(&spec, mk_state(&spec, 1, 0, 0, 60, 764), None, true),
         1_000,
         1_000,
     );
-    assert_eq!(tr1.snapshot.phase, SessionPhase::Staging);
+    assert_eq!(tr1.snapshot.phase, SessionPhase::Crafting);
+    assert!(!tr1.snapshot.has_started);
     assert!(tr1.persist_ops.is_empty());
 
-    // Step 2 Active
+    // Step 2 Crafting (started, db_opened=true)
     let tr2 = m.step(
         frame_open(
             &spec,
@@ -107,7 +108,8 @@ fn t1_double_terminal_frame_never_spawns_zombie_in_progress_row() {
         2_000,
         1_001,
     );
-    assert_eq!(tr2.snapshot.phase, SessionPhase::Active);
+    assert_eq!(tr2.snapshot.phase, SessionPhase::Crafting);
+    assert!(tr2.snapshot.has_started);
     begins += tr2
         .persist_ops
         .iter()
@@ -115,10 +117,11 @@ fn t1_double_terminal_frame_never_spawns_zombie_in_progress_row() {
         .count();
     assert_eq!(begins, 1);
 
-    // 1st terminal frame -> PendingTerminal (no Finalize yet)
+    // 1st terminal frame -> Crafting with pending_terminal=true (no Finalize yet)
     let done_st = mk_state(&spec, 12, 12300, 2500, 20, 300);
     let tr_term1 = m.step(frame_open(&spec, done_st, None, false), 10_000, 1_010);
-    assert_eq!(tr_term1.snapshot.phase, SessionPhase::PendingTerminal);
+    assert_eq!(tr_term1.snapshot.phase, SessionPhase::Crafting);
+    assert!(tr_term1.snapshot.pending_terminal);
     assert!(tr_term1.persist_ops.is_empty());
 
     // 2nd confirming terminal frame -> Finalized + single Finalize(Completed)
@@ -221,7 +224,8 @@ fn t2_single_frame_fake_break_30_to_0_is_blocked_physically() {
         2_000,
         1_002,
     );
-    assert_eq!(tr_act.snapshot.phase, SessionPhase::Active);
+    assert_eq!(tr_act.snapshot.phase, SessionPhase::Crafting);
+    assert!(tr_act.snapshot.has_started);
     let sid = tr_act
         .snapshot
         .session_id
@@ -257,7 +261,8 @@ fn t2_single_frame_fake_break_30_to_0_is_blocked_physically() {
     // Even feeding raw 0/60 directly to CraftSessionMachine must be rejected by defense-in-depth!
     let raw_fake_st = mk_state(&spec, 26, 9000, 2200, 0, 320);
     let tr_fake = machine.step(frame_open(&spec, raw_fake_st, None, false), 2_220, 1_002);
-    assert_eq!(tr_fake.snapshot.phase, SessionPhase::Active);
+    assert_eq!(tr_fake.snapshot.phase, SessionPhase::Crafting);
+    assert!(!tr_fake.snapshot.pending_terminal);
     assert_eq!(tr_fake.snapshot.session_id.as_deref(), Some(sid.as_str()));
 
     // Recover real 30/60 -> advance to step #27 with 20/60 -> same session_id, zero Broken split
@@ -275,7 +280,8 @@ fn t2_single_frame_fake_break_30_to_0_is_blocked_physically() {
         3_000,
         1_003,
     );
-    assert_eq!(tr27.snapshot.phase, SessionPhase::Active);
+    assert_eq!(tr27.snapshot.phase, SessionPhase::Crafting);
+    assert!(tr27.snapshot.has_started);
     assert_eq!(tr27.snapshot.session_id.as_deref(), Some(sid.as_str()));
     assert!(
         !tr27
@@ -469,9 +475,15 @@ fn t5_closed_window_terminal_inference_requires_gcd_casting_signal() {
     // Case A: WITHOUT casting signal, closing window at lethal range MUST NOT blind-guess Completed
     // and MUST stay Suspended indefinitely (even at +30s / +60s) without Aborted timeout!
     let mut m_no_gcd = CraftSessionMachine::new();
+    let prev_finish = mk_state(&spec, 13, 9500, 2500, 30, 0);
+    let tr_stg_no_gcd = m_no_gcd.step(frame_open(&spec, prev_finish, None, false), 500, 1_000);
+    assert_eq!(tr_stg_no_gcd.snapshot.phase, SessionPhase::Crafting);
+    assert!(!tr_stg_no_gcd.snapshot.has_started);
+    assert!(tr_stg_no_gcd.persist_ops.is_empty());
     let tr_start = m_no_gcd.step(frame_open(&spec, pre_finish, None, false), 1_000, 1_000);
     let sid_no_gcd = tr_start.snapshot.session_id.expect("session_id");
-    assert_eq!(m_no_gcd.phase(), SessionPhase::Active);
+    assert_eq!(m_no_gcd.phase(), SessionPhase::Crafting);
+    assert!(m_no_gcd.has_started());
 
     for (i, ts) in [2_000u64, 2_500, 3_000, 12_000, 32_000, 62_000]
         .into_iter()
@@ -513,7 +525,10 @@ fn t5_closed_window_terminal_inference_requires_gcd_casting_signal() {
     // Case B: WITH confirmed recent GCD casting signal + 3 closed frames at lethal range ->
     // appends `(s_last, BasicSynthesis, Guessed)` + standalone `is_terminal=true, terminal_inferred=true`!
     let mut m_gcd = CraftSessionMachine::new();
+    m_gcd.step(frame_open(&spec, prev_finish, None, false), 500, 1_000);
     m_gcd.step(frame_open(&spec, pre_finish, None, false), 1_000, 1_000);
+    assert_eq!(m_gcd.phase(), SessionPhase::Crafting);
+    assert!(m_gcd.has_started());
     for i in 0..2u64 {
         let tr = m_gcd.step(
             SessionInput::FrameClosed {
@@ -548,20 +563,22 @@ fn t5_closed_window_terminal_inference_requires_gcd_casting_signal() {
     };
     assert_eq!(*outcome, SessionTerminalKind::Completed);
     assert_eq!(*final_progress, 12300);
-    assert_eq!(steps.len(), 2);
+    assert_eq!(steps.len(), 3);
     assert_eq!(steps[0].seq, 1);
-    assert_eq!(steps[0].step, 14);
-    assert_eq!(steps[0].inferred_action, Some(ExpertAction::BasicSynthesis));
+    assert_eq!(steps[0].step, 13);
+    assert_eq!(steps[1].seq, 2);
+    assert_eq!(steps[1].step, 14);
+    assert_eq!(steps[1].inferred_action, Some(ExpertAction::BasicSynthesis));
     assert_eq!(
-        steps[0].inferred_action_confidence,
+        steps[1].inferred_action_confidence,
         Some(ActionConfidence::Guessed)
     );
-    assert!(!steps[0].is_terminal);
-    assert_eq!(steps[1].seq, 2);
-    assert!(steps[1].is_terminal);
-    assert!(steps[1].terminal_inferred);
-    assert_eq!(steps[1].inferred_action, None);
-    assert_eq!(steps[1].progress, 12300);
+    assert!(!steps[1].is_terminal);
+    assert_eq!(steps[2].seq, 3);
+    assert!(steps[2].is_terminal);
+    assert!(steps[2].terminal_inferred);
+    assert_eq!(steps[2].inferred_action, None);
+    assert_eq!(steps[2].progress, 12300);
 }
 
 #[test]
@@ -569,13 +586,23 @@ fn t6_window_drag_8s_suspend_and_seamless_resume_zero_split() {
     let spec = test_spec();
     let mut m = CraftSessionMachine::new();
 
+    let tr_stg = m.step(
+        frame_open(&spec, mk_state(&spec, 4, 3000, 800, 50, 520), None, false),
+        500,
+        1_000,
+    );
+    assert_eq!(tr_stg.snapshot.phase, SessionPhase::Crafting);
+    assert!(!tr_stg.snapshot.has_started);
+    assert!(tr_stg.persist_ops.is_empty());
+
     let tr_act = m.step(
         frame_open(&spec, mk_state(&spec, 5, 4500, 800, 40, 500), None, false),
         1_000,
         1_000,
     );
     let sid = tr_act.snapshot.session_id.expect("session_id");
-    assert_eq!(tr_act.snapshot.phase, SessionPhase::Active);
+    assert_eq!(tr_act.snapshot.phase, SessionPhase::Crafting);
+    assert!(tr_act.snapshot.has_started);
 
     // 8 seconds of window loss (dragging / scaling): stays Suspended with zero Finalize!
     for sec in 0..=8u64 {
@@ -599,7 +626,8 @@ fn t6_window_drag_8s_suspend_and_seamless_resume_zero_split() {
         10_500,
         1_011,
     );
-    assert_eq!(tr_res.snapshot.phase, SessionPhase::Active);
+    assert_eq!(tr_res.snapshot.phase, SessionPhase::Crafting);
+    assert!(tr_res.snapshot.has_started);
     assert_eq!(tr_res.snapshot.session_id.as_deref(), Some(sid.as_str()));
     assert!(matches!(
         tr_res.persist_ops.as_slice(),
@@ -608,20 +636,73 @@ fn t6_window_drag_8s_suspend_and_seamless_resume_zero_split() {
 }
 
 #[test]
-fn t7_mid_craft_join_starts_clean_new_session_without_implicit_stitching() {
+fn t7_mid_craft_join_stages_zero_db_until_first_action_and_idle_terminal_ignored() {
     let spec = test_spec();
-    let st15 = mk_state(&spec, 15, 9500, 2100, 20, 260);
+    let s8 = mk_state(&spec, 8, 5000, 1000, 40, 400);
     let mut m = CraftSessionMachine::new();
-    let tr_join = m.step(frame_open(&spec, st15, None, false), 50_000, 1_050);
-    assert_eq!(tr_join.snapshot.phase, SessionPhase::Active);
+
+    // 1. Mid-craft join at #8 -> enters Crafting(db_opened=false) with 0 DB writes and no session_id!
+    let tr_join = m.step(frame_open(&spec, s8, None, false), 50_000, 1_050);
+    assert_eq!(tr_join.snapshot.phase, SessionPhase::Crafting);
+    assert!(!tr_join.snapshot.has_started);
+    assert!(tr_join.snapshot.session_id.is_none());
+    assert!(tr_join.persist_ops.is_empty());
+    assert!(!tr_join.lock_recipe_limits);
+
+    // 2. Sitting idle at #8 for multiple frames (even with is_transition=true and identical state,
+    //    or phantom step glitch 8 -> 9 with zero resource/stat/buff delta) stays unstarted with 0 DB writes!
+    for i in 1..=4u64 {
+        let tr_idle = m.step(frame_open(&spec, s8, None, false), 50_000 + i * 220, 1_051);
+        assert_eq!(tr_idle.snapshot.phase, SessionPhase::Crafting);
+        assert!(!tr_idle.snapshot.has_started);
+        assert!(tr_idle.persist_ops.is_empty());
+    }
+    let mut phantom_s9 = s8;
+    phantom_s9.step = 9;
+    let tr_phantom = m.step(frame_open(&spec, phantom_s9, None, false), 51_000, 1_051);
+    assert_eq!(tr_phantom.snapshot.phase, SessionPhase::Crafting);
+    assert!(!tr_phantom.snapshot.has_started);
+    assert!(
+        tr_phantom.persist_ops.is_empty(),
+        "phantom step increment with zero physical delta must NOT trigger Begin"
+    );
+
+    // 3. First genuine skill #8 -> #9 emits [Begin] with s_8 recorded as seq=1 (step=8) and sets db_opened=true!
+    let s9 = mk_state(&spec, 9, 6500, 1000, 30, 393);
+    let tr_act = m.step(
+        frame_open(&spec, s9, Some(ExpertAction::CarefulSynthesis), false),
+        52_000,
+        1_052,
+    );
+    assert_eq!(tr_act.snapshot.phase, SessionPhase::Crafting);
+    assert!(tr_act.snapshot.has_started);
+    assert!(tr_act.lock_recipe_limits);
     assert!(matches!(
-        tr_join.persist_ops.as_slice(),
+        tr_act.persist_ops.as_slice(),
         [SessionPersistOp::Begin {
-            total_steps: 15,
+            total_steps: 9,
             steps,
             ..
-        }] if steps.is_empty()
+        }] if steps.len() == 1
+            && steps[0].seq == 1
+            && steps[0].step == 8
+            && steps[0].progress == 5000
+            && steps[0].inferred_action == Some(ExpertAction::CarefulSynthesis)
     ));
+
+    // 4. Idle receiving an already-completed or already-broken frame stays Idle with 0 DB writes!
+    let mut m_term = CraftSessionMachine::new();
+    let already_done = mk_state(&spec, 16, spec.max_progress, 2500, 10, 120);
+    let tr_done = m_term.step(frame_open(&spec, already_done, None, false), 1_000, 1_000);
+    assert_eq!(tr_done.snapshot.phase, SessionPhase::Idle);
+    assert!(tr_done.snapshot.session_id.is_none());
+    assert!(tr_done.persist_ops.is_empty());
+
+    let already_broken = mk_state(&spec, 16, 9000, 1200, 0, 120);
+    let tr_brk = m_term.step(frame_open(&spec, already_broken, None, false), 1_220, 1_000);
+    assert_eq!(tr_brk.snapshot.phase, SessionPhase::Idle);
+    assert!(tr_brk.snapshot.session_id.is_none());
+    assert!(tr_brk.persist_ops.is_empty());
 }
 
 #[test]
@@ -629,13 +710,19 @@ fn t8_disconnect_finalizes_active_or_suspended_session_immediately() {
     let spec = test_spec();
     let mut m = CraftSessionMachine::new();
 
+    m.step(
+        frame_open(&spec, mk_state(&spec, 3, 1500, 500, 50, 620), None, false),
+        500,
+        1_000,
+    );
     let tr_act = m.step(
         frame_open(&spec, mk_state(&spec, 4, 3000, 500, 40, 600), None, false),
         1_000,
         1_000,
     );
     let sid = tr_act.snapshot.session_id.expect("sid");
-    assert_eq!(m.phase(), SessionPhase::Active);
+    assert_eq!(m.phase(), SessionPhase::Crafting);
+    assert!(m.has_started());
 
     let tr_disc = m.step(SessionInput::Disconnect, 2_000, 1_002);
     assert_eq!(tr_disc.snapshot.phase, SessionPhase::Idle);
@@ -660,7 +747,8 @@ fn t9_empty_open_close_craft_window_emits_zero_db_ops() {
         1_000,
         1_000,
     );
-    assert_eq!(tr1.snapshot.phase, SessionPhase::Staging);
+    assert_eq!(tr1.snapshot.phase, SessionPhase::Crafting);
+    assert!(!tr1.snapshot.has_started);
     assert!(tr1.persist_ops.is_empty());
 
     for i in 0..3u64 {
@@ -716,7 +804,8 @@ fn t10_transition_alignment_zero_step_seq_idle_freeze_and_standalone_terminal() 
         1_000,
         1_000,
     );
-    assert_eq!(tr1.snapshot.phase, SessionPhase::Staging);
+    assert_eq!(tr1.snapshot.phase, SessionPhase::Crafting);
+    assert!(!tr1.snapshot.has_started);
     assert!(tr1.persist_ops.is_empty());
     assert!(tr1.snapshot.committed_steps.is_empty());
     assert_eq!(
@@ -750,7 +839,8 @@ fn t10_transition_alignment_zero_step_seq_idle_freeze_and_standalone_terminal() 
         1_250,
         1_000,
     );
-    assert_eq!(tr_jit.snapshot.phase, SessionPhase::Staging);
+    assert_eq!(tr_jit.snapshot.phase, SessionPhase::Crafting);
+    assert!(!tr_jit.snapshot.has_started);
     assert!(tr_jit.persist_ops.is_empty());
     assert_eq!(
         tr_jit
@@ -789,7 +879,8 @@ fn t10_transition_alignment_zero_step_seq_idle_freeze_and_standalone_terminal() 
         2_000,
         1_001,
     );
-    assert_eq!(tr_qi.snapshot.phase, SessionPhase::Active);
+    assert_eq!(tr_qi.snapshot.phase, SessionPhase::Crafting);
+    assert!(tr_qi.snapshot.has_started);
     assert_eq!(tr_qi.snapshot.committed_steps.len(), 1);
     let rec1 = &tr_qi.snapshot.committed_steps[0];
     assert_eq!(rec1.seq, 1);
@@ -878,7 +969,8 @@ fn t10_transition_alignment_zero_step_seq_idle_freeze_and_standalone_terminal() 
         6_000,
         1_005,
     );
-    assert_eq!(tr_t1.snapshot.phase, SessionPhase::PendingTerminal);
+    assert_eq!(tr_t1.snapshot.phase, SessionPhase::Crafting);
+    assert!(tr_t1.snapshot.pending_terminal);
     assert!(tr_t1.persist_ops.is_empty());
 
     let tr_t2 = m.step(
@@ -934,10 +1026,15 @@ fn t10_occlusion_60s_resume_and_multiframe_reopen_new_craft_confirmation() {
 
     // 1. Long occlusion (60s) + reopen at same step #19 -> resumes exact same session with zero split
     let mut m = CraftSessionMachine::new();
+    let s18 = mk_state(&spec, 18, 7500, 1800, 40, 280);
     let s19 = mk_state(&spec, 19, 9000, 1800, 30, 260);
+    let tr_stg = m.step(frame_open(&spec, s18, None, false), 500, 1_000);
+    assert_eq!(tr_stg.snapshot.phase, SessionPhase::Crafting);
+    assert!(!tr_stg.snapshot.has_started);
     let tr_start = m.step(frame_open(&spec, s19, None, false), 1_000, 1_000);
     let sid = tr_start.snapshot.session_id.clone().expect("session_id");
-    assert_eq!(tr_start.snapshot.phase, SessionPhase::Active);
+    assert_eq!(tr_start.snapshot.phase, SessionPhase::Crafting);
+    assert!(tr_start.snapshot.has_started);
 
     for dt_ms in [2_000u64, 15_000, 35_000, 65_000] {
         let tr = m.step(
@@ -978,13 +1075,14 @@ fn t10_occlusion_60s_resume_and_multiframe_reopen_new_craft_confirmation() {
     assert_eq!(tr_g3.snapshot.phase, SessionPhase::Suspended);
     assert!(tr_g3.persist_ops.is_empty());
 
-    // Next frame matches same craft #19 -> seamlessly resumes Suspended -> Active with same session_id!
+    // Next frame matches same craft #19 -> seamlessly resumes Suspended -> Crafting with same session_id!
     let tr_resume = m.step(frame_open(&spec, s19, None, false), 66_660, 1_066);
-    assert_eq!(tr_resume.snapshot.phase, SessionPhase::Active);
+    assert_eq!(tr_resume.snapshot.phase, SessionPhase::Crafting);
+    assert!(tr_resume.snapshot.has_started);
     assert_eq!(tr_resume.snapshot.session_id.as_deref(), Some(sid.as_str()));
     assert!(tr_resume.persist_ops.is_empty());
 
-    // 3. Re-suspend, then 2 consecutive matching frames of 4-field #1 opener -> Aborted + fresh Staging!
+    // 3. Re-suspend, then 2 consecutive matching frames of 4-field #1 opener -> Aborted + fresh unstarted Crafting!
     let _ = m.step(
         SessionInput::FrameClosed {
             had_recent_casting: false,
@@ -999,7 +1097,8 @@ fn t10_occlusion_60s_resume_and_multiframe_reopen_new_craft_confirmation() {
     assert_eq!(tr_o1.snapshot.phase, SessionPhase::Suspended);
     assert!(tr_o1.persist_ops.is_empty());
     let tr_o2 = m.step(frame_open(&spec, opener, None, true), 71_220, 1_071);
-    assert_eq!(tr_o2.snapshot.phase, SessionPhase::Staging);
+    assert_eq!(tr_o2.snapshot.phase, SessionPhase::Crafting);
+    assert!(!tr_o2.snapshot.has_started);
     assert!(matches!(
         tr_o2.persist_ops.as_slice(),
         [SessionPersistOp::Finalize {
@@ -1009,8 +1108,9 @@ fn t10_occlusion_60s_resume_and_multiframe_reopen_new_craft_confirmation() {
         }] if session_id == &sid
     ));
 
-    // 4. Recipe limits change on reopen requires 3 consecutive matching frames -> Aborted + new Active!
+    // 4. Recipe limits change on reopen requires 3 consecutive matching frames -> Aborted + new unstarted Crafting!
     let mut m_rec = CraftSessionMachine::new();
+    m_rec.step(frame_open(&spec, s18, None, false), 500, 1_000);
     let tr_r0 = m_rec.step(frame_open(&spec, s19, None, false), 1_000, 1_000);
     let sid_r = tr_r0.snapshot.session_id.clone().expect("sid_r");
     m_rec.step(
@@ -1032,22 +1132,22 @@ fn t10_occlusion_60s_resume_and_multiframe_reopen_new_craft_confirmation() {
         assert!(tr.persist_ops.is_empty());
     }
     let tr_r3 = m_rec.step(frame_open(&other_spec, other_st, None, false), 3_440, 1_003);
-    assert_eq!(tr_r3.snapshot.phase, SessionPhase::Active);
-    assert_ne!(tr_r3.snapshot.session_id.as_deref(), Some(sid_r.as_str()));
+    assert_eq!(tr_r3.snapshot.phase, SessionPhase::Crafting);
+    assert!(!tr_r3.snapshot.has_started);
+    assert!(tr_r3.snapshot.session_id.is_none());
     assert!(matches!(
         tr_r3.persist_ops.as_slice(),
-        [
-            SessionPersistOp::Finalize {
-                session_id,
-                outcome: SessionTerminalKind::Aborted,
-                ..
-            },
-            SessionPersistOp::Begin { .. }
-        ] if session_id == &sid_r
+        [SessionPersistOp::Finalize {
+            session_id,
+            outcome: SessionTerminalKind::Aborted,
+            ..
+        }] if session_id == &sid_r
     ));
 
     // 5. Mid-craft regression on reopen (same recipe, step 4 < 19) requires 3 consecutive matching frames
+    //    -> Aborted + new unstarted Crafting (0 Begin until an action executes in the new craft)!
     let mut m_reg = CraftSessionMachine::new();
+    m_reg.step(frame_open(&spec, s18, None, false), 500, 1_000);
     let tr_m0 = m_reg.step(frame_open(&spec, s19, None, false), 1_000, 1_000);
     let sid_m = tr_m0.snapshot.session_id.clone().expect("sid_m");
     m_reg.step(
@@ -1070,17 +1170,214 @@ fn t10_occlusion_60s_resume_and_multiframe_reopen_new_craft_confirmation() {
         assert!(tr.persist_ops.is_empty());
     }
     let tr_m3 = m_reg.step(frame_open(&spec, new_mid_s4, None, false), 3_440, 1_003);
-    assert_eq!(tr_m3.snapshot.phase, SessionPhase::Active);
-    assert_ne!(tr_m3.snapshot.session_id.as_deref(), Some(sid_m.as_str()));
+    assert_eq!(tr_m3.snapshot.phase, SessionPhase::Crafting);
+    assert!(!tr_m3.snapshot.has_started);
+    assert!(tr_m3.snapshot.session_id.is_none());
     assert!(matches!(
         tr_m3.persist_ops.as_slice(),
-        [
-            SessionPersistOp::Finalize {
-                session_id,
-                outcome: SessionTerminalKind::Aborted,
-                ..
+        [SessionPersistOp::Finalize {
+            session_id,
+            outcome: SessionTerminalKind::Aborted,
+            ..
+        }] if session_id == &sid_m
+    ));
+}
+
+#[test]
+fn t11_unstarted_crafting_one_shot_closed_window_and_unified_pending_terminal() {
+    // 1. Low-progress recipe at #1 (Crafting, db_opened=false) + recent casting + 3 closed frames -> [Begin, Finalize(Completed)]
+    let mut low_spec = test_spec();
+    low_spec.max_progress = 1200;
+    let s1 = mk_state(&low_spec, 1, 0, 0, 60, 764);
+    assert!(ExpertSim::progress_gain(&s1, &low_spec, ExpertAction::BasicSynthesis) >= 1200);
+
+    let mut m_step1 = CraftSessionMachine::new();
+    let tr_open = m_step1.step(frame_open(&low_spec, s1, None, true), 1_000, 1_000);
+    assert_eq!(tr_open.snapshot.phase, SessionPhase::Crafting);
+    assert!(!tr_open.snapshot.has_started);
+    assert!(tr_open.persist_ops.is_empty());
+
+    // First 2 closed frames without craft_log_confirmed stay in unstarted Crafting (do not flash Suspended)
+    for i in 0..2u64 {
+        let tr = m_step1.step(
+            SessionInput::FrameClosed {
+                had_recent_casting: true,
+                last_top1: Some(ExpertAction::BasicSynthesis),
+                craft_log_confirmed: false,
             },
-            SessionPersistOp::Begin { total_steps: 4, .. }
-        ] if session_id == &sid_m
+            1_300 + i * 220,
+            1_001,
+        );
+        assert_eq!(tr.snapshot.phase, SessionPhase::Crafting);
+        assert!(!tr.snapshot.has_started);
+        assert!(tr.persist_ops.is_empty());
+    }
+    // 3rd closed frame infers 1-shot completion and emits [Begin, Finalize(Completed)]
+    let tr_done1 = m_step1.step(
+        SessionInput::FrameClosed {
+            had_recent_casting: true,
+            last_top1: Some(ExpertAction::BasicSynthesis),
+            craft_log_confirmed: false,
+        },
+        1_740,
+        1_001,
+    );
+    assert_eq!(tr_done1.snapshot.phase, SessionPhase::Idle);
+    assert!(matches!(
+        tr_done1.snapshot.finished_session,
+        Some((CraftSessionOutcome::Completed, st)) if st.progress == low_spec.max_progress
+    ));
+    assert_eq!(tr_done1.persist_ops.len(), 2);
+    assert!(matches!(
+        tr_done1.persist_ops.as_slice(),
+        [
+            SessionPersistOp::Begin { steps: b_steps, .. },
+            SessionPersistOp::Finalize {
+                outcome: SessionTerminalKind::Completed,
+                final_progress,
+                steps: f_steps,
+                ..
+            }
+        ] if *final_progress == low_spec.max_progress
+            && b_steps.len() == 2
+            && f_steps.len() == 2
+            && f_steps[0].step == 1
+            && f_steps[0].inferred_action == Some(ExpertAction::BasicSynthesis)
+            && f_steps[0].inferred_action_confidence == Some(ActionConfidence::Guessed)
+            && f_steps[1].is_terminal
+            && f_steps[1].terminal_inferred
+    ));
+
+    // 2. Mid-craft #8 in Crafting(db_opened=false) (last hit kills progress) + craft_log_confirmed + had_recent_casting=true
+    //    -> immediately emits [Begin, Finalize(Completed)] with step=8 decision + inferred terminal!
+    let spec = test_spec();
+    let s8_lethal = mk_state(&spec, 8, 11_000, 2500, 20, 40);
+    let mut m_mid = CraftSessionMachine::new();
+    let tr_m_open = m_mid.step(frame_open(&spec, s8_lethal, None, false), 2_000, 1_002);
+    assert_eq!(tr_m_open.snapshot.phase, SessionPhase::Crafting);
+    assert!(!tr_m_open.snapshot.has_started);
+    assert!(tr_m_open.persist_ops.is_empty());
+
+    let tr_m_done = m_mid.step(
+        SessionInput::FrameClosed {
+            had_recent_casting: true,
+            last_top1: Some(ExpertAction::BasicSynthesis),
+            craft_log_confirmed: true,
+        },
+        2_440,
+        1_002,
+    );
+    assert_eq!(tr_m_done.snapshot.phase, SessionPhase::Idle);
+    assert!(matches!(
+        tr_m_done.snapshot.finished_session,
+        Some((CraftSessionOutcome::Completed, st)) if st.progress == spec.max_progress
+    ));
+    assert!(matches!(
+        tr_m_done.persist_ops.as_slice(),
+        [
+            SessionPersistOp::Begin { .. },
+            SessionPersistOp::Finalize {
+                outcome: SessionTerminalKind::Completed,
+                steps,
+                ..
+            }
+        ] if steps.len() == 2
+            && steps[0].step == 8
+            && steps[0].inferred_action == Some(ExpertAction::BasicSynthesis)
+            && steps[1].is_terminal
+            && steps[1].terminal_inferred
+    ));
+
+    // 3. Same 1-shot-able unstarted Crafting state WITHOUT casting signal -> 0 DB writes back to Idle!
+    let mut m_idle = CraftSessionMachine::new();
+    m_idle.step(frame_open(&spec, s8_lethal, None, false), 3_000, 1_003);
+    let tr_idle = m_idle.step(
+        SessionInput::FrameClosed {
+            had_recent_casting: false,
+            last_top1: Some(ExpertAction::BasicSynthesis),
+            craft_log_confirmed: true,
+        },
+        3_440,
+        1_003,
+    );
+    assert_eq!(tr_idle.snapshot.phase, SessionPhase::Idle);
+    assert!(tr_idle.persist_ops.is_empty());
+    assert!(tr_idle.snapshot.finished_session.is_none());
+
+    // 4. Mid-craft #8 in unstarted Crafting with had_recent_casting=true but NOT 1-hit finishable/breakable
+    //    (AbortedOrUnknown) -> treated as unstarted, 0 DB writes back to Idle!
+    let s8_far = mk_state(&spec, 8, 3_000, 500, 40, 300);
+    let mut m_far = CraftSessionMachine::new();
+    m_far.step(frame_open(&spec, s8_far, None, false), 4_000, 1_004);
+    let tr_far = m_far.step(
+        SessionInput::FrameClosed {
+            had_recent_casting: true,
+            last_top1: Some(ExpertAction::BasicSynthesis),
+            craft_log_confirmed: true,
+        },
+        4_440,
+        1_004,
+    );
+    assert_eq!(tr_far.snapshot.phase, SessionPhase::Idle);
+    assert!(tr_far.persist_ops.is_empty());
+    assert!(tr_far.snapshot.finished_session.is_none());
+
+    // 5. Unified pending_terminal on unstarted Crafting(db_opened=false):
+    //    (a) 2-frame confirm -> [Begin, Finalize(Completed)] + Finalized
+    let mut m_1shot_confirm = CraftSessionMachine::new();
+    m_1shot_confirm.step(frame_open(&low_spec, s1, None, true), 5_000, 1_005);
+    let s2_done = mk_state(&low_spec, 2, low_spec.max_progress, 0, 50, 764);
+    let tr_pt1 = m_1shot_confirm.step(
+        frame_open(
+            &low_spec,
+            s2_done,
+            Some(ExpertAction::BasicSynthesis),
+            false,
+        ),
+        5_500,
+        1_005,
+    );
+    assert_eq!(tr_pt1.snapshot.phase, SessionPhase::Crafting);
+    assert!(!tr_pt1.snapshot.has_started);
+    assert!(tr_pt1.snapshot.pending_terminal);
+    assert!(tr_pt1.persist_ops.is_empty());
+    let tr_pt2 = m_1shot_confirm.step(frame_open(&low_spec, s2_done, None, false), 5_720, 1_005);
+    assert_eq!(tr_pt2.snapshot.phase, SessionPhase::Finalized);
+    assert!(matches!(
+        tr_pt2.persist_ops.as_slice(),
+        [
+            SessionPersistOp::Begin { .. },
+            SessionPersistOp::Finalize {
+                outcome: SessionTerminalKind::Completed,
+                ..
+            }
+        ]
+    ));
+
+    //    (b) 1-frame pending_terminal followed by Disconnect -> [Begin, Finalize(Completed)] + Idle
+    let mut m_1shot_disc = CraftSessionMachine::new();
+    m_1shot_disc.step(frame_open(&low_spec, s1, None, true), 6_000, 1_006);
+    m_1shot_disc.step(
+        frame_open(
+            &low_spec,
+            s2_done,
+            Some(ExpertAction::BasicSynthesis),
+            false,
+        ),
+        6_500,
+        1_006,
+    );
+    assert!(m_1shot_disc.has_pending_terminal());
+    let tr_disc = m_1shot_disc.step(SessionInput::Disconnect, 6_720, 1_006);
+    assert_eq!(tr_disc.snapshot.phase, SessionPhase::Idle);
+    assert!(matches!(
+        tr_disc.persist_ops.as_slice(),
+        [
+            SessionPersistOp::Begin { .. },
+            SessionPersistOp::Finalize {
+                outcome: SessionTerminalKind::Completed,
+                ..
+            }
+        ]
     ));
 }

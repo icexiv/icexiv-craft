@@ -545,6 +545,10 @@ pub struct LiveCopilotPipeline {
     last_used_pinned_spec: bool,
     cached_solver: Option<CachedOnlineSolver>,
     session_machine: CraftSessionMachine,
+    /// Pre-terminal `ExpertStateTracker` snapshot captured right before ingesting the 1st
+    /// terminal frame that arms `pending_terminal` inside `SessionPhase::Crafting`, so a
+    /// non-terminal 2nd frame cleanly restores tracker & solver state and clears `pending_terminal`.
+    pre_terminal_tracker_snapshot: Option<ExpertStateTracker>,
     cached_solve: Option<ExpertSolveOutput>,
     cached_solve_step: Option<u16>,
     last_reset_seq: u64,
@@ -594,6 +598,7 @@ impl LiveCopilotPipeline {
             last_used_pinned_spec: false,
             cached_solver: None,
             session_machine: CraftSessionMachine::new(),
+            pre_terminal_tracker_snapshot: None,
             cached_solve: None,
             cached_solve_step: None,
             last_reset_seq: init_reset_seq,
@@ -966,6 +971,7 @@ impl LiveCopilotPipeline {
         let tr = self
             .session_machine
             .step(SessionInput::Disconnect, ts_ms, unix_now_secs());
+        self.pre_terminal_tracker_snapshot = None;
         self.sync_lock_flags(tr.lock_recipe_limits);
         self.tracker.reset();
         self.limits_stabilizer.clear();
@@ -1463,6 +1469,9 @@ impl LiveCopilotPipeline {
                 ts_ms,
                 unix_now_secs(),
             );
+            if !tr.snapshot.pending_terminal {
+                self.pre_terminal_tracker_snapshot = None;
+            }
             self.sync_lock_flags(tr.lock_recipe_limits);
 
             let mut tracked_state_out = *self.tracker.state();
@@ -1830,6 +1839,48 @@ impl LiveCopilotPipeline {
             });
         }
 
+        // 1a. `pending_terminal` 2nd-frame guard BEFORE tracker sanitization:
+        //     Frame 1 already ingested the candidate terminal state into `self.tracker`. If we
+        //     sanitized Frame 2 against that poisoned terminal tracker, monotonicity clamping would
+        //     force Frame 2 back to terminal and trigger a false confirmation! Evaluate raw
+        //     terminality against the pre-terminal snapshot first, and restore `self.tracker`
+        //     immediately whenever Frame 2 is genuinely non-terminal.
+        let mut reverted_from_pending_terminal = false;
+        if self.session_machine.has_pending_terminal() {
+            let ref_state = self
+                .pre_terminal_tracker_snapshot
+                .as_ref()
+                .map(|t| *t.state())
+                .unwrap_or(*self.tracker.state());
+            let raw_eff_max_prog = obs
+                .progress
+                .map(|p| p.max)
+                .filter(|&m| m > 0)
+                .unwrap_or(self.tracker.spec().max_progress);
+            let raw_step_for_term = obs.step.unwrap_or(self.tracker.state().step);
+            let step_diff_for_term = raw_step_for_term.saturating_sub(ref_state.step);
+            let max_drop_for_term = if step_diff_for_term == 0 {
+                0
+            } else {
+                step_diff_for_term.saturating_mul(20)
+            };
+            let raw_dur_zero_valid = obs.durability.is_some_and(|d| {
+                d.current == 0 && u32::from(ref_state.durability) <= u32::from(max_drop_for_term)
+            });
+            let raw_is_terminal_obs = obs
+                .progress
+                .is_some_and(|p| raw_eff_max_prog > 0 && p.current >= raw_eff_max_prog)
+                || raw_dur_zero_valid;
+
+            if !raw_is_terminal_obs
+                && let Some(prev_tracker) = self.pre_terminal_tracker_snapshot.take()
+            {
+                self.tracker = prev_tracker;
+                reverted_from_pending_terminal = true;
+                forced_resolve = true;
+            }
+        }
+
         // 1b. Physics sanity preview for spec lookup & gate evaluation, preserving `raw_obs`
         //     so tracker only runs on confirmed transitions or initial lock.
         let mut raw_obs = obs;
@@ -1899,6 +1950,21 @@ impl LiveCopilotPipeline {
             let stabilized_limits = match decision {
                 LimitsDecision::Switch { limits, is_initial } => {
                     if !is_initial {
+                        if self.session_machine.has_started()
+                            || self.session_machine.has_pending_terminal()
+                        {
+                            let tr_disc = self.session_machine.step(
+                                SessionInput::Disconnect,
+                                ts_ms,
+                                unix_now_secs(),
+                            );
+                            self.sync_lock_flags(tr_disc.lock_recipe_limits);
+                            preflight_persist_ops.extend(tr_disc.persist_ops);
+                            if tr_disc.snapshot.finished_session.is_some() {
+                                preflight_finished_session = tr_disc.snapshot.finished_session;
+                            }
+                        }
+                        self.pre_terminal_tracker_snapshot = None;
                         self.reset_solver_search_cache();
                         self.cached_solve = None;
                         self.cached_solve_step = None;
@@ -2166,11 +2232,15 @@ impl LiveCopilotPipeline {
             }
         };
         let step_diff_for_term = raw_step_eff.saturating_sub(prev_state.step);
+        let max_dur_drop_for_term = if step_diff_for_term == 0 {
+            0
+        } else {
+            step_diff_for_term.saturating_mul(20)
+        };
         let dur_zero_physically_valid = raw_obs.durability.is_some_and(|d| {
             d.current == 0
                 && (self.turn_gate == TurnGatePhase::Unlocked
-                    || u32::from(prev_state.durability)
-                        <= u32::from(step_diff_for_term.max(1).saturating_mul(20)))
+                    || u32::from(prev_state.durability) <= u32::from(max_dur_drop_for_term))
         });
         let is_terminal_obs = obs
             .progress
@@ -2309,18 +2379,20 @@ impl LiveCopilotPipeline {
                 self.step_advance_streak = None;
                 self.settled_cond_divergence_streak = None;
                 self.settled_state_divergence_streak = None;
-                self.turn_gate = if raw_signal_a && !self.gate_suppressed_until_clear {
-                    self.recent_casting_ts_ms = Some(ts_ms);
-                    TurnGatePhase::Casting { since_ms: ts_ms }
-                } else {
-                    TurnGatePhase::Settled
-                };
+                self.turn_gate =
+                    if raw_signal_a && !self.gate_suppressed_until_clear && !is_terminal_obs {
+                        self.recent_casting_ts_ms = Some(ts_ms);
+                        TurnGatePhase::Casting { since_ms: ts_ms }
+                    } else {
+                        TurnGatePhase::Settled
+                    };
             }
             TurnGatePhase::Settled => {
                 if drive_mode == TrackingDriveMode::GcdDriven
                     && raw_signal_a
                     && !self.gate_suppressed_until_clear
                     && !is_terminal_obs
+                    && !self.session_machine.has_pending_terminal()
                 {
                     self.step_advance_streak = None;
                     self.settled_cond_divergence_streak = None;
@@ -2356,11 +2428,12 @@ impl LiveCopilotPipeline {
                     ));
                 }
 
-                // Subcase A: 2nd confirming frame while in PendingTerminal
-                if self.session_machine.phase() == SessionPhase::PendingTerminal {
+                // Subcase A: 2nd frame while `pending_terminal` is armed (confirming terminal or reverting false glitch)
+                if self.session_machine.has_pending_terminal() {
                     call_session_machine = true;
-                    if !is_terminal_obs {
-                        // False 1st terminal glitch reverted -> remain Settled without advancing
+                    if !is_terminal_obs || reverted_from_pending_terminal {
+                        // False 1st terminal glitch reverted -> tracker already restored to pre-terminal
+                        // snapshot; clear partial streaks and let session_machine clear pending_terminal cleanly.
                         self.step_advance_streak = None;
                         self.settled_cond_divergence_streak = None;
                         self.settled_state_divergence_streak = None;
@@ -2369,7 +2442,7 @@ impl LiveCopilotPipeline {
                     && (prev_state.step > 1 || prev_state.progress > 0 || prev_state.quality > 0)
                     && !is_terminal_obs
                 {
-                    // Subcase B: Genuine fresh opening while Active / Finalized
+                    // Subcase B: Genuine fresh opening while Crafting / Finalized
                     self.new_craft_open_streak = self.new_craft_open_streak.saturating_add(1);
                     let need_frames = if self.session_machine.phase() == SessionPhase::Finalized {
                         1
@@ -2381,6 +2454,26 @@ impl LiveCopilotPipeline {
                         self.step_advance_streak = None;
                         self.settled_cond_divergence_streak = None;
                         self.settled_state_divergence_streak = None;
+                        if self.session_machine.has_started()
+                            || self.session_machine.has_pending_terminal()
+                        {
+                            // Runtime already confirmed 2 consecutive `#1` opening frames:
+                            // finalize prior active craft cleanly now so session_machine starts
+                            // the new craft from `Idle -> Crafting(db_opened=false)` on this exact
+                            // frame (2 frames total instead of 2x2 double-debouncing).
+                            let tr_disc = self.session_machine.step(
+                                SessionInput::Disconnect,
+                                ts_ms,
+                                unix_now_secs(),
+                            );
+                            self.sync_lock_flags(tr_disc.lock_recipe_limits);
+                            preflight_persist_ops.extend(tr_disc.persist_ops);
+                            if tr_disc.snapshot.finished_session.is_some() {
+                                preflight_finished_session = tr_disc.snapshot.finished_session;
+                            }
+                            self.pre_terminal_tracker_snapshot = None;
+                        }
+                        self.tracker.reset();
                         self.clear_recipe_disambiguation();
                         self.locked_recipe_lookup = None;
                         self.init_cosmic_duty_budget_for_current_spec(
@@ -2388,6 +2481,11 @@ impl LiveCopilotPipeline {
                         );
                         self.reset_gcd_watchdog();
                         self.reset_specialist_availability_state(true);
+                        self.recent_casting_ts_ms = None;
+                        self.reset_solver_search_cache();
+                        self.cached_solve = None;
+                        self.cached_solve_step = None;
+                        forced_resolve = true;
                         session_reset_this_frame = true;
                         should_ingest_tracker = true;
                         call_session_machine = true;
@@ -2528,7 +2626,14 @@ impl LiveCopilotPipeline {
             }
         }
 
+        if reverted_from_pending_terminal {
+            call_session_machine = true;
+        }
+
         // 4. Feed ExpertStateTracker ONLY on confirmed initial lock or settled transition.
+        let tracker_before_ingest = (!self.session_machine.has_pending_terminal()
+            && should_ingest_tracker)
+            .then(|| self.tracker.clone());
         let mut state_changed = duty_changed;
         let mut transition_action: Option<(ExpertAction, ActionConfidence)> = None;
         let mut transition_succeeded: Option<bool> = None;
@@ -2811,6 +2916,13 @@ impl LiveCopilotPipeline {
                     ts_ms,
                     unix_now_secs(),
                 );
+                if tr.snapshot.pending_terminal {
+                    if self.pre_terminal_tracker_snapshot.is_none() {
+                        self.pre_terminal_tracker_snapshot = tracker_before_ingest;
+                    }
+                } else {
+                    self.pre_terminal_tracker_snapshot = None;
+                }
                 self.sync_lock_flags(tr.lock_recipe_limits);
                 (
                     tr.snapshot.clone(),
@@ -3472,8 +3584,9 @@ fn lock_same_step_pqd(obs: &mut SynthesisObservation, prev: &ExpertState) {
 }
 
 /// Apply pending GCD detector lifecycle actions emitted by `LiveCopilotPipeline`'s health watchdog:
-/// `force_demote()` permanently locks the current detector instance to `StepOnly`, whereas
-/// `reset_baselines()` clears learned brightness baselines without demoting.
+/// `force_demote()` locks the detector to `StepOnly` for the remainder of the current craft,
+/// `clear_demotion()` restores `GcdDriven` sampling once the pipeline resets for a new craft / Idle,
+/// and `reset_baselines()` clears learned brightness baselines without demoting.
 pub(crate) fn sync_gcd_detector_with_pipeline(
     pipeline: &mut LiveCopilotPipeline,
     gcd_detector: &mut Option<HotbarGcdDetector>,
@@ -3483,6 +3596,8 @@ pub(crate) fn sync_gcd_detector_with_pipeline(
     if let Some(det) = gcd_detector.as_mut() {
         if force_demote {
             det.force_demote();
+        } else if det.is_demoted() && !pipeline.is_gcd_demoted_for_session() {
+            det.clear_demotion();
         } else if baseline_reset {
             det.reset_baselines();
         }
@@ -5905,7 +6020,8 @@ mod specialist_availability_tests {
                 sid = id;
             }
             if dt == 2_220 {
-                assert_eq!(p.session_snapshot.phase, SessionPhase::Active);
+                assert_eq!(p.session_snapshot.phase, SessionPhase::Crafting);
+                assert!(p.session_snapshot.has_started);
                 assert!(!p.tracked_state.buffs.trained_perfection_available);
             }
         }
@@ -5962,11 +6078,12 @@ mod specialist_availability_tests {
         assert!(pg3.persist_ops.is_empty());
         assert!(!pg3.tracked_state.buffs.trained_perfection_available);
 
-        // 4. Reopen same craft at #19 -> resumes Suspended -> Active seamlessly with exact same session_id,
+        // 4. Reopen same craft at #19 -> resumes Suspended -> Crafting seamlessly with exact same session_id,
         //    trained_perfection_available == false, and intact hotbar bright baselines!
         let p_resume = ingest(&mut pipeline, obs_s19, None, 66_660, &cfg);
         sync_specialist_detector_with_pipeline(&mut pipeline, &mut det);
-        assert_eq!(p_resume.session_snapshot.phase, SessionPhase::Active);
+        assert_eq!(p_resume.session_snapshot.phase, SessionPhase::Crafting);
+        assert!(p_resume.session_snapshot.has_started);
         assert_eq!(
             p_resume.session_snapshot.session_id.as_deref(),
             Some(sid.as_str())
@@ -6159,7 +6276,8 @@ mod specialist_availability_tests {
                     None,
                 )
                 .expect("opener frame 2");
-            assert_eq!(p2.session_snapshot.phase, SessionPhase::Staging);
+            assert_eq!(p2.session_snapshot.phase, SessionPhase::Crafting);
+            assert!(!p2.session_snapshot.has_started);
             assert!(p2.tracked_state.buffs.trained_perfection_available);
             assert_eq!(p2.tracked_state.step, 1);
             assert!(matches!(
@@ -6236,25 +6354,23 @@ mod specialist_availability_tests {
                     None,
                 )
                 .expect("recipe change confirmed");
-            assert_eq!(p3.session_snapshot.phase, SessionPhase::Active);
+            assert_eq!(p3.session_snapshot.phase, SessionPhase::Crafting);
+            assert!(!p3.session_snapshot.has_started);
             assert_eq!(p3.spec.max_progress, 5622);
             assert_eq!(p3.spec.max_durability, 35);
             assert_eq!(p3.tracked_state.step, 4);
             assert!(p3.tracked_state.buffs.trained_perfection_available);
             assert!(matches!(
                 p3.persist_ops.as_slice(),
-                [
-                    SessionPersistOp::Finalize {
-                        session_id,
-                        outcome: craft_session::SessionTerminalKind::Aborted,
-                        ..
-                    },
-                    SessionPersistOp::Begin { total_steps: 4, .. }
-                ] if session_id == &sid
+                [SessionPersistOp::Finalize {
+                    session_id,
+                    outcome: craft_session::SessionTerminalKind::Aborted,
+                    ..
+                }] if session_id == &sid
             ));
         }
 
-        // Case C: 3 consecutive matching frames of mid-craft regression (same recipe, step 4 < 19) -> Aborted + reset!
+        // Case C: 3 consecutive matching frames of mid-craft regression (same recipe, step 4 < 19) -> Aborted + reset to Staging!
         {
             let (mut pl, sid, _) = start_suspended_at_19(&cfg);
             let mut reg_obs = make_obs(&spec, 4, CraftCondition::Normal, 0);
@@ -6310,19 +6426,17 @@ mod specialist_availability_tests {
                     None,
                 )
                 .expect("regression confirmed");
-            assert_eq!(p3.session_snapshot.phase, SessionPhase::Active);
+            assert_eq!(p3.session_snapshot.phase, SessionPhase::Crafting);
+            assert!(!p3.session_snapshot.has_started);
             assert_eq!(p3.tracked_state.step, 4);
             assert!(p3.tracked_state.buffs.trained_perfection_available);
             assert!(matches!(
                 p3.persist_ops.as_slice(),
-                [
-                    SessionPersistOp::Finalize {
-                        session_id,
-                        outcome: craft_session::SessionTerminalKind::Aborted,
-                        ..
-                    },
-                    SessionPersistOp::Begin { total_steps: 4, .. }
-                ] if session_id == &sid
+                [SessionPersistOp::Finalize {
+                    session_id,
+                    outcome: craft_session::SessionTerminalKind::Aborted,
+                    ..
+                }] if session_id == &sid
             ));
         }
 
@@ -7443,9 +7557,34 @@ mod specialist_availability_tests {
         assert_eq!(pl.craft_log_open_streak(), 0);
         assert!(p_idle.persist_ops.is_empty());
 
-        // 2. Active craft: passing craft_log_open=true while window_open=true MUST keep streak 0.
-        let p_act = ingest(&mut pl, open_step3.clone(), true, 2_000);
-        assert_eq!(p_act.session_snapshot.phase, SessionPhase::Active);
+        // 2. Started craft (mid-craft join enters unstarted Crafting -> 1st real step sets db_opened=true):
+        //    passing craft_log_open=true while window_open=true MUST keep streak 0.
+        let p_stg = ingest(&mut pl, open_step3.clone(), true, 1_500);
+        assert_eq!(p_stg.session_snapshot.phase, SessionPhase::Crafting);
+        assert!(!p_stg.session_snapshot.has_started);
+        assert_eq!(pl.craft_log_open_streak(), 0);
+        assert!(p_stg.persist_ops.is_empty());
+
+        let open_step4 = SynthesisObservation {
+            durability: Some(vision::ValuePair {
+                current: 40,
+                max: spec.max_durability as u32,
+            }),
+            progress: Some(vision::ValuePair {
+                current: 4500,
+                max: spec.max_progress,
+            }),
+            cp: Some(vision::ValuePair {
+                current: 593,
+                max: spec.max_cp as u32,
+            }),
+            step: Some(4),
+            ..open_step3
+        };
+        let _ = ingest(&mut pl, open_step4.clone(), true, 1_800);
+        let p_act = ingest(&mut pl, open_step4, true, 2_000);
+        assert_eq!(p_act.session_snapshot.phase, SessionPhase::Crafting);
+        assert!(p_act.session_snapshot.has_started);
         assert_eq!(pl.craft_log_open_streak(), 0);
         let sid = p_act
             .session_snapshot
@@ -7486,5 +7625,510 @@ mod specialist_availability_tests {
                 ..
             }] if session_id == &sid
         ));
+    }
+
+    #[test]
+    fn pending_terminal_frame2_non_terminal_reverts_cleanly_for_active_and_staging() {
+        use vision::{HotbarGcdReading, ValuePair};
+
+        let (spec, cfg) = specialist_test_cfg();
+        let gcd_idle = HotbarGcdReading {
+            gcd_active: false,
+            eligible_slots: 6,
+            dimmed_slots: 0,
+            dimmed_ratio: 0.0,
+            median_v_ratio: 1.0,
+            baseline_ready: true,
+            elapsed_ms: 0.2,
+        };
+        let gcd_dim = HotbarGcdReading {
+            gcd_active: true,
+            eligible_slots: 6,
+            dimmed_slots: 6,
+            dimmed_ratio: 1.0,
+            median_v_ratio: 0.55,
+            baseline_ready: true,
+            elapsed_ms: 0.2,
+        };
+        let mk_obs = |step: u16, prog: u32, qual: u32, dur: u32, cp: u32| SynthesisObservation {
+            window_open: true,
+            step: Some(step),
+            durability: Some(ValuePair::new(dur, u32::from(spec.max_durability))),
+            progress: Some(ValuePair::new(prog, spec.max_progress)),
+            quality: Some(ValuePair::new(qual, spec.max_quality)),
+            cp: Some(ValuePair::new(cp, u32::from(spec.max_cp))),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let step_pl = |pl: &mut LiveCopilotPipeline,
+                       obs: SynthesisObservation,
+                       gcd: Option<HotbarGcdReading>,
+                       ts: u64| {
+            pl.ingest_sample(
+                "mock",
+                "FFXIV",
+                obs,
+                None,
+                gcd,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                ts,
+                None,
+            )
+            .expect("ingest")
+        };
+
+        // Case A: Started Crafting(db_opened=true) -> 1-frame false progress-terminal glitch ->
+        //         pending_terminal -> Frame 2 real non-terminal frame MUST truly revert (NOT fake Finalized!)
+        //         and restore pre-terminal tracker state + solver recommendations!
+        {
+            let mut pl = LiveCopilotPipeline::new(spec.clone(), cfg.reset_seq);
+            let p_step8 = spec.max_progress.saturating_sub(1800);
+            let p_step9 = spec.max_progress.saturating_sub(900);
+            let obs8 = mk_obs(8, p_step8, 1000, 20, u32::from(spec.max_cp) - 100);
+            let p8 = step_pl(&mut pl, obs8.clone(), Some(gcd_idle), 1_000);
+            assert_eq!(p8.session_snapshot.phase, SessionPhase::Crafting);
+            assert!(!p8.session_snapshot.has_started);
+
+            // Advance 8 -> 9 via GCD casting (physically valid +900 progress, -10 durability -> dur=10)
+            // so craft sets db_opened=true.
+            let obs9 = mk_obs(9, p_step9, 1000, 10, u32::from(spec.max_cp) - 100);
+            let _ = step_pl(&mut pl, obs8, Some(gcd_dim), 1_200);
+            let _ = step_pl(&mut pl, obs9.clone(), Some(gcd_idle), 1_500);
+            let p_act = step_pl(&mut pl, obs9.clone(), Some(gcd_idle), 1_720);
+            assert_eq!(p_act.session_snapshot.phase, SessionPhase::Crafting);
+            assert!(p_act.session_snapshot.has_started);
+            assert_eq!(p_act.tracked_state.durability, 10);
+            let sid = p_act.session_snapshot.session_id.clone().expect("sid");
+
+            // Unified durability-0 guard: same-step (`step_diff == 0`) 10 -> 0 MUST be rejected!
+            let obs9_same_step_zero = mk_obs(9, p_step9, 1000, 0, u32::from(spec.max_cp) - 100);
+            let _ = step_pl(&mut pl, obs9.clone(), Some(gcd_dim), 2_000);
+            let _ = step_pl(&mut pl, obs9_same_step_zero.clone(), Some(gcd_idle), 2_220);
+            let p_same_zero = step_pl(&mut pl, obs9_same_step_zero, Some(gcd_idle), 2_440);
+            assert_eq!(p_same_zero.session_snapshot.phase, SessionPhase::Crafting);
+            assert!(
+                !p_same_zero.session_snapshot.pending_terminal,
+                "same-step 10 -> 0 durability glitch must NOT arm pending_terminal"
+            );
+            assert_eq!(p_same_zero.tracked_state.durability, 10);
+
+            // Frame 1 false terminal glitch via GCD settle: step=10 reads progress=max_progress!
+            let obs10_fake_done = mk_obs(
+                10,
+                spec.max_progress,
+                1000,
+                10,
+                u32::from(spec.max_cp) - 100,
+            );
+            let _ = step_pl(&mut pl, obs9.clone(), Some(gcd_dim), 3_000);
+            let _ = step_pl(&mut pl, obs10_fake_done.clone(), Some(gcd_idle), 3_220);
+            let p_pt = step_pl(&mut pl, obs10_fake_done, Some(gcd_idle), 3_440);
+            assert_eq!(p_pt.session_snapshot.phase, SessionPhase::Crafting);
+            assert!(p_pt.session_snapshot.pending_terminal);
+            assert!(p_pt.persist_ops.is_empty());
+
+            // Frame 2 real live frame returns to non-terminal obs9 -> MUST clear pending_terminal,
+            // restore tracker state to step=9/p_step9, restore solver recommendations, 0 Finalize!
+            let p_rev = step_pl(&mut pl, obs9.clone(), Some(gcd_idle), 3_660);
+            assert_eq!(p_rev.session_snapshot.phase, SessionPhase::Crafting);
+            assert!(p_rev.session_snapshot.has_started);
+            assert!(
+                !p_rev.session_snapshot.pending_terminal,
+                "non-terminal frame 2 must truly clear pending_terminal"
+            );
+            assert_eq!(
+                p_rev.session_snapshot.session_id.as_deref(),
+                Some(sid.as_str())
+            );
+            assert_eq!(p_rev.tracked_state.step, 9);
+            assert_eq!(p_rev.tracked_state.progress, p_step9);
+            assert_eq!(p_rev.tracked_state.durability, 10);
+            assert!(
+                p_rev.solve_output.is_some(),
+                "solver output must be restored on revert"
+            );
+            assert!(p_rev.persist_ops.is_empty());
+            assert!(p_rev.finished_session.is_none());
+
+            // Now a REAL 2-frame terminal (durability 10 -> 0 on step 10) MUST confirm to Finalized!
+            let obs10_real_brk = mk_obs(10, p_step9, 1000, 0, u32::from(spec.max_cp) - 100);
+            let _ = step_pl(&mut pl, obs9, Some(gcd_dim), 4_000);
+            let _ = step_pl(&mut pl, obs10_real_brk.clone(), Some(gcd_idle), 4_220);
+            let p_brk1 = step_pl(&mut pl, obs10_real_brk.clone(), Some(gcd_idle), 4_440);
+            assert_eq!(p_brk1.session_snapshot.phase, SessionPhase::Crafting);
+            assert!(p_brk1.session_snapshot.pending_terminal);
+            let p_brk2 = step_pl(&mut pl, obs10_real_brk, Some(gcd_idle), 4_660);
+            assert_eq!(p_brk2.session_snapshot.phase, SessionPhase::Finalized);
+            assert!(matches!(
+                p_brk2.finished_session,
+                Some((CraftSessionOutcome::Failed, st)) if st.durability == 0
+            ));
+        }
+
+        // Case B: Unstarted Crafting(db_opened=false) 1-shot false terminal -> pending_terminal ->
+        //         Frame 2 real step #1 MUST clear pending_terminal with 0 DB ops and db_opened=false!
+        {
+            let mut low_spec = spec.clone();
+            low_spec.max_progress = 900;
+            let mut low_cfg = cfg.clone();
+            low_cfg.pinned_spec = Some(low_spec.clone());
+            let mut pl = LiveCopilotPipeline::new(low_spec.clone(), low_cfg.reset_seq);
+            let mk_low_obs = |step: u16, prog: u32, dur: u32| SynthesisObservation {
+                window_open: true,
+                step: Some(step),
+                durability: Some(ValuePair::new(dur, u32::from(low_spec.max_durability))),
+                progress: Some(ValuePair::new(prog, low_spec.max_progress)),
+                quality: Some(ValuePair::new(0, low_spec.max_quality)),
+                cp: Some(ValuePair::new(
+                    u32::from(low_spec.max_cp),
+                    u32::from(low_spec.max_cp),
+                )),
+                condition: Some(CraftCondition::Normal),
+                crafter_level: Some(100),
+                observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+                confidence: 0.99,
+            };
+            let step_low = |pl: &mut LiveCopilotPipeline,
+                            obs: SynthesisObservation,
+                            gcd: Option<HotbarGcdReading>,
+                            ts: u64| {
+                pl.ingest_sample(
+                    "mock",
+                    "FFXIV",
+                    obs,
+                    None,
+                    gcd,
+                    1.0,
+                    1.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &low_cfg,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("ingest")
+            };
+
+            let obs1 = mk_low_obs(1, 0, u32::from(low_spec.max_durability));
+            let p1 = step_low(&mut pl, obs1.clone(), Some(gcd_idle), 1_000);
+            assert_eq!(p1.session_snapshot.phase, SessionPhase::Crafting);
+            assert!(!p1.session_snapshot.has_started);
+
+            let obs2_fake_done = mk_low_obs(
+                2,
+                low_spec.max_progress,
+                u32::from(low_spec.max_durability) - 10,
+            );
+            let _ = step_low(&mut pl, obs1.clone(), Some(gcd_dim), 1_200);
+            let _ = step_low(&mut pl, obs2_fake_done.clone(), Some(gcd_idle), 1_420);
+            let p_pt = step_low(&mut pl, obs2_fake_done, Some(gcd_idle), 1_640);
+            assert_eq!(p_pt.session_snapshot.phase, SessionPhase::Crafting);
+            assert!(!p_pt.session_snapshot.has_started);
+            assert!(p_pt.session_snapshot.pending_terminal);
+            assert!(p_pt.persist_ops.is_empty());
+
+            let p_rev = step_low(&mut pl, obs1, Some(gcd_idle), 1_860);
+            assert_eq!(p_rev.session_snapshot.phase, SessionPhase::Crafting);
+            assert!(!p_rev.session_snapshot.has_started);
+            assert!(
+                !p_rev.session_snapshot.pending_terminal,
+                "1-shot unstarted false terminal must clear pending_terminal cleanly"
+            );
+            assert_eq!(p_rev.tracked_state.step, 1);
+            assert_eq!(p_rev.tracked_state.progress, 0);
+            assert!(p_rev.solve_output.is_some());
+            assert!(p_rev.persist_ops.is_empty());
+        }
+    }
+
+    #[test]
+    fn gcd_watchdog_demotion_recovers_on_next_craft_and_continuous_active_new_craft_takes_two_frames()
+     {
+        use vision::{ActionDispatch, HotbarGcdDetector, SkillDispatchTable, ValuePair};
+
+        let (spec, cfg) = specialist_test_cfg();
+        let mk_slot = |idx: u8| ActionDispatch::HotbarClick {
+            bar: 0,
+            slot: idx,
+            projected_rect: ffprofile::PixelRect::new(
+                100.0 + f32::from(idx) * 60.0,
+                800.0,
+                48.0,
+                48.0,
+            ),
+        };
+        let table = SkillDispatchTable::from_entries(
+            DoHJob::Wvr,
+            (1371, 1000),
+            vec![
+                (ExpertAction::BasicSynthesis, mk_slot(0)),
+                (ExpertAction::CarefulSynthesis, mk_slot(1)),
+                (ExpertAction::BasicTouch, mk_slot(2)),
+                (ExpertAction::Veneration, mk_slot(3)),
+            ],
+        );
+        let mut gcd_detector = Some(HotbarGcdDetector::from_dispatch_table(&table));
+        let bright_frame =
+            image::RgbaImage::from_pixel(1371, 1000, image::Rgba([210, 210, 210, 255]));
+        // Warm up baseline
+        let _ = gcd_detector
+            .as_mut()
+            .unwrap()
+            .observe_frame(&bright_frame, Some(u32::from(spec.max_cp)));
+        assert!(
+            gcd_detector
+                .as_mut()
+                .unwrap()
+                .observe_frame(&bright_frame, Some(u32::from(spec.max_cp)))
+                .baseline_ready
+        );
+
+        let mk_obs = |step: u16, dur: u32, prog: u32| SynthesisObservation {
+            window_open: true,
+            step: Some(step),
+            durability: Some(ValuePair::new(dur, u32::from(spec.max_durability))),
+            progress: Some(ValuePair::new(prog, spec.max_progress)),
+            quality: Some(ValuePair::new(0, spec.max_quality)),
+            cp: Some(ValuePair::new(
+                u32::from(spec.max_cp),
+                u32::from(spec.max_cp),
+            )),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+
+        let mut pl = LiveCopilotPipeline::new(spec.clone(), cfg.reset_seq);
+        // 1. Open Craft #1 in GcdDriven mode
+        let g0 = gcd_detector
+            .as_mut()
+            .unwrap()
+            .observe_frame(&bright_frame, Some(u32::from(spec.max_cp)));
+        let p0 = pl
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                mk_obs(1, u32::from(spec.max_durability), 0),
+                None,
+                Some(g0),
+                1.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("open craft 1");
+        sync_gcd_detector_with_pipeline(&mut pl, &mut gcd_detector);
+        assert_eq!(
+            p0.casting_transition.drive_mode,
+            TrackingDriveMode::GcdDriven
+        );
+
+        // 2. Trigger 2 MissedGcdSync transitions (steps 1 -> 2 -> 3) -> demotes to StepOnly!
+        let mut last_sid = None;
+        for (step, dur, prog, t1, t2) in [
+            (
+                2u16,
+                u32::from(spec.max_durability) - 10,
+                900u32,
+                1_200u64,
+                1_420u64,
+            ),
+            (
+                3u16,
+                u32::from(spec.max_durability) - 20,
+                1800u32,
+                1_800u64,
+                2_020u64,
+            ),
+        ] {
+            for ts in [t1, t2] {
+                let g = gcd_detector
+                    .as_mut()
+                    .unwrap()
+                    .observe_frame(&bright_frame, Some(u32::from(spec.max_cp)));
+                let p = pl
+                    .ingest_sample(
+                        "mock",
+                        "FFXIV",
+                        mk_obs(step, dur, prog),
+                        None,
+                        Some(g),
+                        1.0,
+                        1.0,
+                        (1371, 1000),
+                        None,
+                        SynthesisWindowRois::default(),
+                        Some(true),
+                        ExpBarReading::default(),
+                        false,
+                        None,
+                        &cfg,
+                        None,
+                        ts,
+                        None,
+                    )
+                    .expect("miss step");
+                sync_gcd_detector_with_pipeline(&mut pl, &mut gcd_detector);
+                if p.session_snapshot.session_id.is_some() {
+                    last_sid = p.session_snapshot.session_id.clone();
+                }
+            }
+        }
+        assert!(pl.is_gcd_demoted_for_session());
+        assert!(gcd_detector.as_ref().unwrap().is_demoted());
+        let sid1 = last_sid.expect("active craft 1 sid");
+
+        // 3. Continuous Active -> direct fresh `#1` new craft (WITHOUT closing window!)
+        //    MUST complete in EXACTLY 2 frames (not 2x2 = 4 frames!), finalize Craft #1 as Aborted,
+        //    enter Staging for Craft #2, AND clear HotbarGcdDetector::demoted!
+        let obs_new1 = mk_obs(1, u32::from(spec.max_durability), 0);
+        let g_n1 = gcd_detector
+            .as_mut()
+            .unwrap()
+            .observe_frame(&bright_frame, Some(u32::from(spec.max_cp)));
+        let p_n1 = pl
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_new1.clone(),
+                None,
+                Some(g_n1),
+                1.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                2_400,
+                None,
+            )
+            .expect("new craft frame 1");
+        sync_gcd_detector_with_pipeline(&mut pl, &mut gcd_detector);
+        assert_eq!(p_n1.session_snapshot.phase, SessionPhase::Crafting);
+        assert!(p_n1.session_snapshot.has_started);
+        assert!(p_n1.persist_ops.is_empty());
+
+        let g_n2 = gcd_detector
+            .as_mut()
+            .unwrap()
+            .observe_frame(&bright_frame, Some(u32::from(spec.max_cp)));
+        let p_n2 = pl
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_new1.clone(),
+                None,
+                Some(g_n2),
+                1.0,
+                1.0,
+                (1371, 1000),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                2_620,
+                None,
+            )
+            .expect("new craft frame 2");
+        sync_gcd_detector_with_pipeline(&mut pl, &mut gcd_detector);
+        assert_eq!(
+            p_n2.session_snapshot.phase,
+            SessionPhase::Crafting,
+            "continuous Crafting(db_opened=true) -> fresh #1 must switch to unstarted Crafting in exactly 2 frames"
+        );
+        assert!(!p_n2.session_snapshot.has_started);
+        assert_eq!(p_n2.tracked_state.step, 1);
+        assert!(matches!(
+            p_n2.persist_ops.as_slice(),
+            [SessionPersistOp::Finalize {
+                session_id,
+                outcome: craft_session::SessionTerminalKind::Aborted,
+                ..
+            }] if session_id == &sid1
+        ));
+        assert!(
+            !pl.is_gcd_demoted_for_session(),
+            "pipeline watchdog must reset on new craft"
+        );
+        assert!(
+            !gcd_detector.as_ref().unwrap().is_demoted(),
+            "HotbarGcdDetector::demoted must be cleared for next craft"
+        );
+
+        // 4. Warm up 2 bright frames on Craft #2 -> automatically recovers TrackingDriveMode::GcdDriven!
+        let mut recovered_gcd_driven = false;
+        for i in 0..3u64 {
+            let g = gcd_detector
+                .as_mut()
+                .unwrap()
+                .observe_frame(&bright_frame, Some(u32::from(spec.max_cp)));
+            let p = pl
+                .ingest_sample(
+                    "mock",
+                    "FFXIV",
+                    obs_new1.clone(),
+                    None,
+                    Some(g),
+                    1.0,
+                    1.0,
+                    (1371, 1000),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    3_000 + i * 220,
+                    None,
+                )
+                .expect("warmup frame");
+            sync_gcd_detector_with_pipeline(&mut pl, &mut gcd_detector);
+            if p.casting_transition.drive_mode == TrackingDriveMode::GcdDriven {
+                recovered_gcd_driven = true;
+            }
+        }
+        assert!(
+            recovered_gcd_driven,
+            "next craft must automatically recover GcdDriven after prior-craft watchdog demotion"
+        );
     }
 }

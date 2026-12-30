@@ -6933,7 +6933,7 @@ impl AppState {
             buffer_to_game_scale: 1.0,
             capture_ms: Some(11.4),
             capture_backend_label: "ext-image-copy-capture-v1".to_string(),
-            session_phase: SessionPhase::Active,
+            session_phase: SessionPhase::Crafting,
             is_crafting: true,
             recipe_identified: true,
             is_settling: false,

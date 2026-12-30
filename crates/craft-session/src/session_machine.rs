@@ -68,32 +68,27 @@ pub fn encode_active_buffs_mask(buffs: &ExpertBuffs, steady_hand_left: u8) -> u6
     mask
 }
 
-/// Authoritative phase of the single-source-of-truth crafting session state machine.
+/// Authoritative phase of the single-source-of-truth crafting session state machine (4-state model).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SessionPhase {
     /// No active crafting window or session; DB guaranteed to have no `in_progress` row.
     #[default]
     Idle,
-    /// Synthesis window opened at step #1, player has not executed any crafting action yet
-    /// (buffered in memory only as `pending_state`; zero DB rows created).
-    Staging,
-    /// Craft is actively underway; exactly one `in_progress` DB row matches `session_id`.
-    Active,
-    /// First physically valid terminal frame observed (`progress >= max_progress` or
-    /// `durability == 0 && prev_dur <= 20`); awaiting 2nd confirming frame or window close.
-    PendingTerminal,
-    /// Synthesis window temporarily lost during an active craft (e.g. dragging, scaling, Alt+Tab);
-    /// UI explicitly renders "挂起 · 等待制作窗 (#N)" in lockstep with DB `in_progress`.
+    /// Synthesis window is open and crafting is underway:
+    /// - before the first observed action (`db_opened == false`), state is buffered in memory
+    ///   with zero DB writes;
+    /// - once the first action settles (`db_opened == true`), exactly one `in_progress` DB row
+    ///   matches `session_id`;
+    /// - when the 1st physically valid terminal frame is observed, `pending_terminal` is armed
+    ///   awaiting 2nd-frame confirmation or immediate window close.
+    Crafting,
+    /// Synthesis window temporarily lost during a started craft (`db_opened == true`,
+    /// `pending_terminal == None`); UI explicitly renders "挂起 · 等待制作窗 (#N)" in lockstep
+    /// with DB `in_progress`.
     Suspended,
     /// Craft finalized inside an open window (or just completed); locked idempotently so
     /// repeated terminal frames can NEVER spawn a second zombie `in_progress` row.
     Finalized,
-}
-
-impl SessionPhase {
-    pub const fn is_active_like(self) -> bool {
-        matches!(self, Self::Active | Self::PendingTerminal | Self::Suspended)
-    }
 }
 
 /// Terminal outcome emitted on finalization.
@@ -224,24 +219,31 @@ impl PendingDecisionState {
     }
 }
 
-/// Opening state baseline captured when a synthesis window first appears at step #1.
+/// Baseline state captured when a synthesis window first enters `Staging`
+/// (either at step `#1` or on a mid-craft join `#k`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CraftOpeningBaseline {
+    pub step: u16,
     pub progress: u32,
     pub quality: u32,
     pub durability: u16,
     pub cp: u16,
+    pub condition: CraftCondition,
     pub active_buffs_mask: u64,
+    pub material_miracle_left: u8,
 }
 
 impl CraftOpeningBaseline {
     pub fn from_state(st: &ExpertState) -> Self {
         Self {
+            step: st.step,
             progress: st.progress,
             quality: st.quality,
             durability: st.durability,
             cp: st.cp,
+            condition: st.condition,
             active_buffs_mask: encode_active_buffs_mask(&st.buffs, st.steady_hand_left),
+            material_miracle_left: st.material_miracle_left,
         }
     }
 
@@ -252,9 +254,9 @@ impl CraftOpeningBaseline {
     }
 }
 
-/// Returns `true` iff the player has genuinely started crafting (executed at least one
-/// crafting action, joined mid-craft at `step >= 2` with consistent non-opening state,
-/// or activated a 0-step specialist buff relative to the opening baseline).
+/// Returns `true` iff the player has genuinely executed at least one crafting action
+/// relative to `baseline` (when staged in `Staging`, either from `#1` or mid-craft `#k`),
+/// or if a standalone state (`baseline == None`) already exhibits non-opening craft activity.
 pub fn has_craft_action_started(
     st: &ExpertState,
     spec: &ExpertRecipeSpec,
@@ -266,30 +268,37 @@ pub fn has_craft_action_started(
         return true;
     }
 
-    if st.step <= 1 {
-        if active_buffs != 0 && baseline.is_none_or(|b| active_buffs != b.active_buffs_mask) {
-            return true;
+    if let Some(base) = baseline {
+        let buff_changed = active_buffs != base.active_buffs_mask
+            || st.material_miracle_left != base.material_miracle_left;
+        let cp_consumed = st.cp < base.cp && st.cp < spec.max_cp;
+
+        if st.step <= base.step {
+            // Same-step 0-step action (e.g. Heart & Soul, Quick Innovation, Final Appraisal,
+            // Careful Observation, Material Miracle): require genuine buff, condition, or CP change.
+            return buff_changed || st.condition != base.condition || cp_consumed;
         }
-        return false;
+
+        // Step advanced (`st.step > base.step`): require at least one physical change relative to
+        // `base` so a phantom step OCR glitch with identical stats does not open a DB session.
+        return st.is_terminal(spec)
+            || st.progress > base.progress
+            || st.quality > base.quality
+            || st.durability != base.durability
+            || st.cp != base.cp
+            || buff_changed
+            || st.condition != base.condition;
     }
 
-    if st.is_terminal(spec)
+    if st.step <= 1 {
+        return active_buffs != 0 || st.material_miracle_left != 0;
+    }
+
+    st.is_terminal(spec)
         || st.progress > 0
         || (spec.max_durability > 0 && st.durability < spec.max_durability)
         || active_buffs != 0
-    {
-        return true;
-    }
-    match baseline {
-        None => true,
-        Some(base) => {
-            st.progress > base.progress
-                || st.quality > base.quality
-                || st.durability < base.durability
-                || (st.cp < base.cp && st.cp < spec.max_cp)
-                || active_buffs != base.active_buffs_mask
-        }
-    }
+        || st.material_miracle_left != 0
 }
 
 /// Returns `true` iff the given open-window state looks like a genuine fresh craft opening
@@ -399,6 +408,12 @@ pub enum SessionPersistOp {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SessionSnapshot {
     pub phase: SessionPhase,
+    /// True once at least one crafting action has settled and the DB `in_progress` row is opened
+    /// (`Crafting` with `db_opened == true`, or `Suspended`).
+    pub has_started: bool,
+    /// True while the 1st physically valid terminal frame is awaiting 2nd-frame confirmation
+    /// or immediate window close (`Crafting` with `pending_terminal.is_some()`).
+    pub pending_terminal: bool,
     pub session_id: Option<String>,
     pub spec: Option<ExpertRecipeSpec>,
     pub state: Option<ExpertState>,
@@ -416,18 +431,8 @@ pub struct SessionSnapshot {
 pub struct SessionTransition {
     pub snapshot: SessionSnapshot,
     pub persist_ops: Vec<SessionPersistOp>,
-    /// Whether recipe limits should be locked (true while `Active` / `PendingTerminal` / `Suspended`).
+    /// Whether recipe limits should be locked (`Suspended`, or `Crafting` once `db_opened == true`).
     pub lock_recipe_limits: bool,
-}
-
-#[derive(Debug, Clone)]
-struct StagingState {
-    started_at: i64,
-    started_ms: u64,
-    spec: ExpertRecipeSpec,
-    baseline: CraftOpeningBaseline,
-    pending: PendingDecisionState,
-    closed_streak: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -438,9 +443,10 @@ struct PendingTerminalCandidate {
     inferred_action_confidence: Option<ActionConfidence>,
     inferred_action_succeeded: Option<bool>,
     physics_residual_ok: bool,
-    /// True when the terminal state was already observed on the first join frame
-    /// (so there is no separate prior `s_last -> s_end` decision step to append).
-    joined_already_terminal: bool,
+    /// True when the prior decision step `(s_last, a_last)` should be appended before the
+    /// standalone terminal event; false when finalizing an already-physically-terminal
+    /// closed state (Priority 1) where no new decision transition occurred.
+    include_decision_step: bool,
     /// True when the terminal outcome was inferred from GCD press + immediate window close.
     terminal_inferred: bool,
 }
@@ -466,11 +472,12 @@ enum ReopenNewCraftCandidate {
 
 #[derive(Debug, Clone)]
 struct ActiveState {
-    session_id: String,
+    session_id: Option<String>,
     started_at: i64,
     started_ms: u64,
     db_opened: bool,
     spec: ExpertRecipeSpec,
+    baseline: Option<CraftOpeningBaseline>,
     pending: PendingDecisionState,
     last_physics_ok: bool,
     steps: Vec<SessionStepRecord>,
@@ -489,11 +496,10 @@ struct FinalizedState {
     closed_streak: u8,
 }
 
-/// Pure, synchronous, single-source-of-truth crafting session state machine.
+/// Pure, synchronous, single-source-of-truth crafting session state machine (4-state model).
 #[derive(Debug, Clone)]
 pub struct CraftSessionMachine {
     phase: SessionPhase,
-    staging: Option<StagingState>,
     active: Option<ActiveState>,
     finalized: Option<FinalizedState>,
     session_seq: u64,
@@ -510,7 +516,6 @@ impl CraftSessionMachine {
     pub fn new() -> Self {
         Self {
             phase: SessionPhase::Idle,
-            staging: None,
             active: None,
             finalized: None,
             session_seq: 0,
@@ -522,14 +527,37 @@ impl CraftSessionMachine {
         self.phase
     }
 
+    /// Returns true once at least one crafting action has settled and the DB `in_progress` row
+    /// is opened (`Suspended`, or `Crafting` with `db_opened == true`).
+    pub fn has_started(&self) -> bool {
+        match self.phase {
+            SessionPhase::Suspended => true,
+            SessionPhase::Crafting => self.active.as_ref().is_some_and(|a| a.db_opened),
+            SessionPhase::Idle | SessionPhase::Finalized => false,
+        }
+    }
+
+    /// Returns true while in `Crafting` with the 1st physically valid terminal frame awaiting
+    /// 2nd-frame confirmation or window close.
+    pub fn has_pending_terminal(&self) -> bool {
+        self.phase == SessionPhase::Crafting
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.pending_terminal.is_some())
+    }
+
     /// Returns true when the session is suspended or has an active close-debounce streak
-    /// (`Staging` / `Finalized` with `closed_streak > 0`).
+    /// (unstarted `Crafting(!db_opened)` or `Finalized` with `closed_streak > 0`).
     pub fn has_pending_close_debounce(&self) -> bool {
         match self.phase {
             SessionPhase::Suspended => true,
-            SessionPhase::Staging => self.staging.as_ref().is_some_and(|s| s.closed_streak > 0),
+            SessionPhase::Crafting => self
+                .active
+                .as_ref()
+                .is_some_and(|a| !a.db_opened && a.closed_streak > 0),
             SessionPhase::Finalized => self.finalized.as_ref().is_some_and(|f| f.closed_streak > 0),
-            SessionPhase::Idle | SessionPhase::Active | SessionPhase::PendingTerminal => false,
+            SessionPhase::Idle => false,
         }
     }
 
@@ -542,7 +570,7 @@ impl CraftSessionMachine {
     }
 
     pub fn active_session_id(&self) -> Option<&str> {
-        self.active.as_ref().map(|a| a.session_id.as_str())
+        self.active.as_ref().and_then(|a| a.session_id.as_deref())
     }
 
     /// Build a read-only snapshot of the current machine state without mutating anything.
@@ -563,6 +591,8 @@ impl CraftSessionMachine {
         match self.phase {
             SessionPhase::Idle => SessionSnapshot {
                 phase: SessionPhase::Idle,
+                has_started: false,
+                pending_terminal: false,
                 session_id: None,
                 spec: None,
                 state: None,
@@ -572,21 +602,7 @@ impl CraftSessionMachine {
                 committed_steps: Vec::new(),
                 pending_state: None,
             },
-            SessionPhase::Staging => {
-                let stg = self.staging.as_ref();
-                SessionSnapshot {
-                    phase: SessionPhase::Staging,
-                    session_id: None,
-                    spec: stg.map(|s| s.spec.clone()),
-                    state: stg.map(|s| s.pending.state),
-                    last_terminal_outcome: None,
-                    finished_session,
-                    step_count: 0,
-                    committed_steps: Vec::new(),
-                    pending_state: stg.map(|s| s.pending.clone()),
-                }
-            }
-            SessionPhase::Active | SessionPhase::PendingTerminal | SessionPhase::Suspended => {
+            SessionPhase::Crafting | SessionPhase::Suspended => {
                 let act = self.active.as_ref();
                 let display_state = act.map(|a| {
                     a.pending_terminal
@@ -613,7 +629,9 @@ impl CraftSessionMachine {
                 });
                 SessionSnapshot {
                     phase: self.phase,
-                    session_id: act.map(|a| a.session_id.clone()),
+                    has_started: act.is_some_and(|a| a.db_opened),
+                    pending_terminal: act.is_some_and(|a| a.pending_terminal.is_some()),
+                    session_id: act.and_then(|a| a.session_id.clone()),
                     spec: act.map(|a| a.spec.clone()),
                     state: display_state,
                     last_terminal_outcome: None,
@@ -627,6 +645,8 @@ impl CraftSessionMachine {
                 let fin = self.finalized.as_ref();
                 SessionSnapshot {
                     phase: SessionPhase::Finalized,
+                    has_started: false,
+                    pending_terminal: false,
                     session_id: None,
                     spec: fin.map(|f| f.spec.clone()),
                     state: fin.map(|f| f.final_state),
@@ -647,7 +667,7 @@ impl CraftSessionMachine {
     ) -> SessionTransition {
         let snapshot = self.build_snapshot(finished_session);
         SessionTransition {
-            lock_recipe_limits: self.phase.is_active_like(),
+            lock_recipe_limits: self.has_started(),
             snapshot,
             persist_ops,
         }
@@ -658,12 +678,11 @@ impl CraftSessionMachine {
         match input {
             SessionInput::Reset => {
                 self.phase = SessionPhase::Idle;
-                self.staging = None;
                 self.active = None;
                 self.finalized = None;
                 self.make_transition(Vec::new(), None)
             }
-            SessionInput::Disconnect => self.handle_disconnect(now_secs),
+            SessionInput::Disconnect => self.handle_disconnect(now_ms, now_secs),
             SessionInput::FrameClosed {
                 had_recent_casting,
                 last_top1,
@@ -717,8 +736,7 @@ impl CraftSessionMachine {
         }
     }
 
-    fn handle_disconnect(&mut self, now_secs: i64) -> SessionTransition {
-        self.staging = None;
+    fn handle_disconnect(&mut self, now_ms: u64, now_secs: i64) -> SessionTransition {
         self.finalized = None;
         if let Some(mut act) = self.active.take() {
             if let Some(pt) = act.pending_terminal.take() {
@@ -729,9 +747,12 @@ impl CraftSessionMachine {
                     .saturating_sub(act.started_ms)
                     .min(u64::from(u32::MAX)) as u32;
                 append_terminal_pair(&mut act.steps, &act.pending, &act.spec, &pt, dt_ms, dt_ms);
+                let session_id = act
+                    .session_id
+                    .unwrap_or_else(|| self.next_session_id(now_ms));
                 if !act.db_opened {
                     ops.push(SessionPersistOp::Begin {
-                        session_id: act.session_id.clone(),
+                        session_id: session_id.clone(),
                         started_at: act.started_at,
                         spec: act.spec.clone(),
                         steps: act.steps.clone(),
@@ -741,7 +762,7 @@ impl CraftSessionMachine {
                     });
                 }
                 ops.push(SessionPersistOp::Finalize {
-                    session_id: act.session_id,
+                    session_id,
                     outcome: pt.kind,
                     ended_at: now_secs,
                     spec: act.spec,
@@ -760,9 +781,12 @@ impl CraftSessionMachine {
                 self.phase = SessionPhase::Idle;
                 return self.make_transition(Vec::new(), None);
             }
+            let session_id = act
+                .session_id
+                .unwrap_or_else(|| self.next_session_id(now_ms));
             let final_state = act.pending.state;
             let op = SessionPersistOp::Finalize {
-                session_id: act.session_id,
+                session_id,
                 outcome: SessionTerminalKind::Aborted,
                 ended_at: now_secs,
                 spec: act.spec,
@@ -792,23 +816,6 @@ impl CraftSessionMachine {
     ) -> SessionTransition {
         match self.phase {
             SessionPhase::Idle => self.make_transition(Vec::new(), None),
-            SessionPhase::Staging => {
-                if craft_log_confirmed {
-                    self.staging = None;
-                    self.phase = SessionPhase::Idle;
-                    return self.make_transition(Vec::new(), None);
-                }
-                if let Some(ref mut stg) = self.staging {
-                    stg.closed_streak = stg.closed_streak.saturating_add(1);
-                    if stg.closed_streak >= SESSION_CLOSED_CLEAR_STREAK {
-                        self.staging = None;
-                        self.phase = SessionPhase::Idle;
-                    }
-                } else {
-                    self.phase = SessionPhase::Idle;
-                }
-                self.make_transition(Vec::new(), None)
-            }
             SessionPhase::Finalized => {
                 if craft_log_confirmed {
                     self.finalized = None;
@@ -826,10 +833,20 @@ impl CraftSessionMachine {
                 }
                 self.make_transition(Vec::new(), None)
             }
-            SessionPhase::PendingTerminal => {
-                // 1 frame physically valid terminal followed immediately by window close ->
-                // commit (s_last, a_last) + standalone terminal event and finalize immediately!
-                if let Some(mut act) = self.active.take() {
+            SessionPhase::Crafting | SessionPhase::Suspended => {
+                let Some(ref mut act) = self.active else {
+                    self.phase = SessionPhase::Idle;
+                    return self.make_transition(Vec::new(), None);
+                };
+
+                // Branch A: 1-frame physically valid terminal followed immediately by window close
+                // -> commit (s_last, a_last) + standalone terminal event and finalize immediately!
+                if act.pending_terminal.is_some() {
+                    let mut act = self.active.take().expect("active present");
+                    let pt = act
+                        .pending_terminal
+                        .take()
+                        .expect("pending_terminal present");
                     let mut ops = Vec::new();
                     let term_dt_ms = now_ms
                         .saturating_sub(act.started_ms)
@@ -839,57 +856,53 @@ impl CraftSessionMachine {
                         .entered_ms
                         .saturating_sub(act.started_ms)
                         .min(u64::from(u32::MAX)) as u32;
-                    let (kind, final_st) = if let Some(pt) = act.pending_terminal.take() {
-                        append_terminal_pair(
-                            &mut act.steps,
-                            &act.pending,
-                            &act.spec,
-                            &pt,
-                            dec_dt_ms,
-                            term_dt_ms,
-                        );
-                        (pt.kind, pt.terminal_state)
-                    } else {
-                        (SessionTerminalKind::Aborted, act.pending.state)
-                    };
+                    append_terminal_pair(
+                        &mut act.steps,
+                        &act.pending,
+                        &act.spec,
+                        &pt,
+                        dec_dt_ms,
+                        term_dt_ms,
+                    );
+                    let session_id = act
+                        .session_id
+                        .unwrap_or_else(|| self.next_session_id(now_ms));
                     if !act.db_opened {
                         ops.push(SessionPersistOp::Begin {
-                            session_id: act.session_id.clone(),
+                            session_id: session_id.clone(),
                             started_at: act.started_at,
                             spec: act.spec.clone(),
                             steps: act.steps.clone(),
-                            final_progress: final_st.progress,
-                            final_quality: final_st.quality,
-                            total_steps: final_st.step,
+                            final_progress: pt.terminal_state.progress,
+                            final_quality: pt.terminal_state.quality,
+                            total_steps: pt.terminal_state.step,
                         });
                     }
                     ops.push(SessionPersistOp::Finalize {
-                        session_id: act.session_id,
-                        outcome: kind,
+                        session_id,
+                        outcome: pt.kind,
                         ended_at: now_secs,
                         spec: act.spec,
-                        final_state: final_st,
+                        final_state: pt.terminal_state,
                         steps: act.steps,
-                        final_progress: final_st.progress,
-                        final_quality: final_st.quality,
-                        total_steps: final_st.step,
+                        final_progress: pt.terminal_state.progress,
+                        final_quality: pt.terminal_state.quality,
+                        total_steps: pt.terminal_state.step,
                     });
                     self.phase = SessionPhase::Idle;
-                    return self.make_transition(ops, Some((kind.to_craft_outcome(), final_st)));
+                    return self.make_transition(
+                        ops,
+                        Some((pt.kind.to_craft_outcome(), pt.terminal_state)),
+                    );
                 }
-                self.phase = SessionPhase::Idle;
-                self.make_transition(Vec::new(), None)
-            }
-            SessionPhase::Active | SessionPhase::Suspended => {
-                let Some(ref mut act) = self.active else {
-                    self.phase = SessionPhase::Idle;
-                    return self.make_transition(Vec::new(), None);
-                };
+
+                // Branch B: Unified closed-window settlement for Crafting (db_opened=false/true)
+                // and Suspended.
                 act.closed_streak = act.closed_streak.saturating_add(1);
                 act.reopen_candidate = None;
                 act.new_craft_streak = 0;
                 let eff_top1 = last_top1.or_else(|| act.pending.top1_action());
-                self.phase = SessionPhase::Suspended;
+                let db_opened = act.db_opened;
 
                 if craft_log_confirmed {
                     // Priority 1: Physically already terminal (`progress >= max_progress` or `durability == 0`).
@@ -918,7 +931,7 @@ impl CraftSessionMachine {
 
                     // Priority 2: With recent casting signal, run `ImmediateWithCastingSignal` FIRST
                     // so 2-frame craft log confirmation never downgrades a normal 1-hit finish/break
-                    // before the 3-frame GCD close streak completes.
+                    // (including 1-shot unstarted crafts!) before the 3-frame close streak completes.
                     if had_recent_casting {
                         let (outcome, inferred_st) = infer_closed_session_outcome_with_mode(
                             &act.pending.state,
@@ -940,43 +953,62 @@ impl CraftSessionMachine {
                         }
                     }
 
-                    // Priority 3: Without recent casting signal (or ambiguous inference), strictly
-                    // classify as `Aborted` (Plan A: zero false `Completed` / zero blind-guessed `Broken`).
-                    return self.finalize_active_closed(
-                        CraftSessionOutcome::AbortedOrUnknown,
-                        None,
-                        None,
-                        now_ms,
-                        now_secs,
-                    );
-                }
-
-                // Wait for 3 consecutive closed frames before acting on strong casting signal
-                if act.closed_streak >= SESSION_CLOSED_CLEAR_STREAK && had_recent_casting {
-                    let (outcome, inferred_st) = infer_closed_session_outcome_with_mode(
-                        &act.pending.state,
-                        &act.spec,
-                        eff_top1,
-                        ClosedInferMode::ImmediateWithCastingSignal,
-                    );
-                    if matches!(
-                        outcome,
-                        CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
-                    ) {
+                    // Priority 3: Without recent casting signal (or ambiguous inference):
+                    // if DB was opened, finalize strictly as `Aborted`; otherwise discard with 0 DB writes.
+                    if db_opened {
                         return self.finalize_active_closed(
-                            outcome,
-                            inferred_st,
-                            eff_top1,
+                            CraftSessionOutcome::AbortedOrUnknown,
+                            None,
+                            None,
                             now_ms,
                             now_secs,
                         );
                     }
+                    self.active = None;
+                    self.phase = SessionPhase::Idle;
+                    return self.make_transition(Vec::new(), None);
                 }
 
-                // Stay Suspended indefinitely while the synthesis window is occluded/hidden
-                // without aborting or splitting the craft; exit only on deterministic completion/
-                // failure, explicit lifecycle disconnect/reset, craft-log confirmation, or
-                // multi-frame confirmed new craft.
+                // Wait for 3 consecutive closed frames before acting on strong casting signal
+                // or discarding an unstarted Crafting window.
+                if act.closed_streak >= SESSION_CLOSED_CLEAR_STREAK {
+                    if had_recent_casting {
+                        let (outcome, inferred_st) = infer_closed_session_outcome_with_mode(
+                            &act.pending.state,
+                            &act.spec,
+                            eff_top1,
+                            ClosedInferMode::ImmediateWithCastingSignal,
+                        );
+                        if matches!(
+                            outcome,
+                            CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
+                        ) {
+                            return self.finalize_active_closed(
+                                outcome,
+                                inferred_st,
+                                eff_top1,
+                                now_ms,
+                                now_secs,
+                            );
+                        }
+                    }
+
+                    if !db_opened {
+                        self.active = None;
+                        self.phase = SessionPhase::Idle;
+                        return self.make_transition(Vec::new(), None);
+                    }
+
+                    self.phase = SessionPhase::Suspended;
+                    return self.make_transition(Vec::new(), None);
+                }
+
+                // Fewer than 3 closed frames and no craft_log_confirmed:
+                // - unstarted craft stays in `Crafting` (debounces 3 frames without flashing Suspended);
+                // - started craft immediately transitions to `Suspended` (shows amber Suspended card).
+                if db_opened {
+                    self.phase = SessionPhase::Suspended;
+                }
                 self.make_transition(Vec::new(), None)
             }
         }
@@ -1045,7 +1077,7 @@ impl CraftSessionMachine {
                 inferred_action_succeeded: inferred_action
                     .map(|_| matches!(outcome, CraftSessionOutcome::Completed)),
                 physics_residual_ok: act.last_physics_ok,
-                joined_already_terminal: !terminal_inferred,
+                include_decision_step: terminal_inferred,
                 terminal_inferred,
             };
             append_terminal_pair(
@@ -1058,10 +1090,13 @@ impl CraftSessionMachine {
             );
         }
 
+        let session_id = act
+            .session_id
+            .unwrap_or_else(|| self.next_session_id(now_ms));
         let mut ops = Vec::new();
         if !act.db_opened {
             ops.push(SessionPersistOp::Begin {
-                session_id: act.session_id.clone(),
+                session_id: session_id.clone(),
                 started_at: act.started_at,
                 spec: act.spec.clone(),
                 steps: act.steps.clone(),
@@ -1071,7 +1106,7 @@ impl CraftSessionMachine {
             });
         }
         ops.push(SessionPersistOp::Finalize {
-            session_id: act.session_id,
+            session_id,
             outcome: kind,
             ended_at: now_secs,
             spec: act.spec,
@@ -1097,7 +1132,7 @@ impl CraftSessionMachine {
             SessionPhase::Finalized => {
                 // Anti-zombie invariant: while staying on the finished craft's terminal frame,
                 // ignore all repeated frames idempotently (ZERO DB ops!).
-                // Only a genuine fresh opening (`step == 1 && prog == 0 && dur == max_dur`) starts a new Staging session.
+                // Only a genuine fresh non-terminal opening starts a new Crafting(db_opened=false).
                 if is_opening && !args.state.is_terminal(&args.spec) {
                     self.finalized = None;
                     self.phase = SessionPhase::Idle;
@@ -1109,9 +1144,8 @@ impl CraftSessionMachine {
                 self.make_transition(Vec::new(), None)
             }
             SessionPhase::Idle => self.start_from_idle(args, now_ms, now_secs),
-            SessionPhase::Staging => self.step_staging(args, now_ms, now_secs),
-            SessionPhase::Active | SessionPhase::PendingTerminal | SessionPhase::Suspended => {
-                self.step_active_family(args, is_opening, now_ms, now_secs)
+            SessionPhase::Crafting | SessionPhase::Suspended => {
+                self.step_crafting_or_suspended(args, is_opening, now_ms, now_secs)
             }
         }
     }
@@ -1122,190 +1156,37 @@ impl CraftSessionMachine {
         now_ms: u64,
         now_secs: i64,
     ) -> SessionTransition {
-        let started = has_craft_action_started(&args.state, &args.spec, args.inferred_action, None);
-        let pending = PendingDecisionState::from_args(&args, now_ms);
-        if !started {
-            self.staging = Some(StagingState {
-                started_at: now_secs,
-                started_ms: now_ms,
-                spec: args.spec,
-                baseline: CraftOpeningBaseline::from_state(&args.state),
-                pending,
-                closed_streak: 0,
-            });
-            self.phase = SessionPhase::Staging;
+        // Already physically terminal on arrival (0 playable steps, assistant never participated):
+        // stay in `Idle` with zero DB writes so history is never polluted.
+        if classify_terminal(&args.state, &args.spec, None).is_some() {
+            self.active = None;
+            self.phase = SessionPhase::Idle;
             return self.make_transition(Vec::new(), None);
         }
 
-        // Mid-craft join (`step >= 2` or already active): start a clean new session
-        // (zero implicit cross-timeout/cross-restart stitching; `started_mid_craft` is naturally
-        // derived from `steps[0].step > 1`).
-        let session_id = self.next_session_id(now_ms);
-        let begin_op = SessionPersistOp::Begin {
-            session_id: session_id.clone(),
-            started_at: now_secs,
-            spec: args.spec.clone(),
-            steps: Vec::new(),
-            final_progress: args.state.progress,
-            final_quality: args.state.quality,
-            total_steps: args.state.step,
-        };
-
-        let pending_term =
-            classify_terminal(&args.state, &args.spec, None).map(|kind| PendingTerminalCandidate {
-                kind,
-                terminal_state: args.state,
-                inferred_action: None,
-                inferred_action_confidence: None,
-                inferred_action_succeeded: None,
-                physics_residual_ok: args.physics_residual_ok,
-                joined_already_terminal: true,
-                terminal_inferred: false,
-            });
-        let next_phase = if pending_term.is_some() {
-            SessionPhase::PendingTerminal
-        } else {
-            SessionPhase::Active
-        };
+        // Unified single entry (`Idle -> Crafting(db_opened=false)`) for both `#1` openings
+        // and mid-craft `#k` joins: zero DB writes until the player executes an action.
+        let pending = PendingDecisionState::from_args(&args, now_ms);
         self.active = Some(ActiveState {
-            session_id,
+            session_id: None,
             started_at: now_secs,
             started_ms: now_ms,
-            db_opened: true,
+            db_opened: false,
             spec: args.spec,
+            baseline: Some(CraftOpeningBaseline::from_state(&args.state)),
             pending,
             last_physics_ok: args.physics_residual_ok,
             steps: Vec::new(),
-            pending_terminal: pending_term,
-            new_craft_streak: 0,
-            reopen_candidate: None,
-            closed_streak: 0,
-        });
-        self.phase = next_phase;
-        self.make_transition(vec![begin_op], None)
-    }
-
-    fn step_staging(
-        &mut self,
-        args: OpenFrameArgs,
-        now_ms: u64,
-        now_secs: i64,
-    ) -> SessionTransition {
-        let Some(ref mut stg) = self.staging else {
-            self.phase = SessionPhase::Idle;
-            return self.start_from_idle(args, now_ms, now_secs);
-        };
-        stg.closed_streak = 0;
-
-        let prev_sig = recipe_sig(&stg.spec);
-        let new_sig = recipe_sig(&args.spec);
-        if prev_sig != new_sig && args.state.step <= 1 {
-            // Recipe changed while still in Staging (no actions yet): reset staging baseline cleanly
-            stg.started_at = now_secs;
-            stg.started_ms = now_ms;
-            stg.spec = args.spec.clone();
-            stg.baseline = CraftOpeningBaseline::from_state(&args.state);
-            stg.pending = PendingDecisionState::from_args(&args, now_ms);
-            return self.make_transition(Vec::new(), None);
-        }
-        stg.spec = args.spec.clone();
-        stg.baseline.sync_opening_full_cp(&args.state, &args.spec);
-
-        let started = has_craft_action_started(
-            &args.state,
-            &args.spec,
-            args.inferred_action,
-            Some(stg.baseline),
-        );
-        let transitioned = is_state_transition(&stg.pending.state, &args);
-
-        if !started || !transitioned {
-            // Stay frozen on `stg.pending.state` (0 DB writes; only refresh recommendations if updated)
-            stg.pending.refresh_recommendations_if_needed(&args);
-            return self.make_transition(Vec::new(), None);
-        }
-
-        // First action executed! Check if 1-shot craft immediately entered terminal state:
-        if let Some(kind) = classify_terminal(&args.state, &args.spec, Some(&stg.pending.state)) {
-            let stg = self.staging.take().expect("staging present");
-            let session_id = self.next_session_id(now_ms);
-            self.active = Some(ActiveState {
-                session_id,
-                started_at: stg.started_at,
-                started_ms: stg.started_ms,
-                db_opened: false,
-                spec: args.spec,
-                pending: stg.pending,
-                last_physics_ok: args.physics_residual_ok,
-                steps: Vec::new(),
-                pending_terminal: Some(PendingTerminalCandidate {
-                    kind,
-                    terminal_state: args.state,
-                    inferred_action: args.inferred_action,
-                    inferred_action_confidence: args.inferred_action_confidence,
-                    inferred_action_succeeded: args.inferred_action_succeeded,
-                    physics_residual_ok: args.physics_residual_ok,
-                    joined_already_terminal: false,
-                    terminal_inferred: false,
-                }),
-                new_craft_streak: 0,
-                reopen_candidate: None,
-                closed_streak: 0,
-            });
-            self.phase = SessionPhase::PendingTerminal;
-            return self.make_transition(Vec::new(), None);
-        }
-
-        // Normal first transition `s_1 --(a_1)--> s_2`:
-        // Atomically append `seq = 1` for `(s_1, top3_for_s1, a_1, conf_1)` and switch `pending = s_2`.
-        let stg = self.staging.take().expect("staging present");
-        let dec_dt_ms = stg
-            .pending
-            .entered_ms
-            .saturating_sub(stg.started_ms)
-            .min(u64::from(u32::MAX)) as u32;
-        let first_step = build_decision_step_record(
-            1,
-            &stg.pending,
-            &args.spec,
-            dec_dt_ms,
-            args.inferred_action,
-            args.inferred_action_confidence,
-            args.inferred_action_succeeded,
-            args.physics_residual_ok,
-        );
-        let steps = vec![first_step];
-        let next_pending = PendingDecisionState::from_args(&args, now_ms);
-        let session_id = self.next_session_id(now_ms);
-        let begin_op = SessionPersistOp::Begin {
-            session_id: session_id.clone(),
-            started_at: stg.started_at,
-            spec: args.spec.clone(),
-            steps: steps.clone(),
-            final_progress: args.state.progress,
-            final_quality: args.state.quality,
-            total_steps: args.state.step,
-        };
-
-        self.active = Some(ActiveState {
-            session_id,
-            started_at: stg.started_at,
-            started_ms: stg.started_ms,
-            db_opened: true,
-            spec: args.spec,
-            pending: next_pending,
-            last_physics_ok: args.physics_residual_ok,
-            steps,
             pending_terminal: None,
             new_craft_streak: 0,
             reopen_candidate: None,
             closed_streak: 0,
         });
-        self.phase = SessionPhase::Active;
-        self.make_transition(vec![begin_op], None)
+        self.phase = SessionPhase::Crafting;
+        self.make_transition(Vec::new(), None)
     }
 
-    fn step_active_family(
+    fn step_crafting_or_suspended(
         &mut self,
         args: OpenFrameArgs,
         is_opening: bool,
@@ -1444,8 +1325,46 @@ impl CraftSessionMachine {
         act.closed_streak = 0;
         act.reopen_candidate = None;
 
-        // 1b. Check for genuine fresh new craft opening while continuously Active:
-        if !was_suspended && (is_strong_opener || is_opening) && prior_progressed {
+        // 2. Unstarted `Crafting(!db_opened)`: allow in-place recipe switch or mid-craft -> #1 reset
+        //    with zero DB writes, and sync full-CP opening baseline for food/potion detection.
+        if !act.db_opened {
+            if recipe_sig(&act.spec) != recipe_sig(&args.spec) {
+                if classify_terminal(&args.state, &args.spec, None).is_some() {
+                    self.active = None;
+                    self.phase = SessionPhase::Idle;
+                    return self.make_transition(Vec::new(), None);
+                }
+                act.started_at = now_secs;
+                act.started_ms = now_ms;
+                act.spec = args.spec.clone();
+                act.baseline = Some(CraftOpeningBaseline::from_state(&args.state));
+                act.pending = PendingDecisionState::from_args(&args, now_ms);
+                act.last_physics_ok = args.physics_residual_ok;
+                act.pending_terminal = None;
+                act.new_craft_streak = 0;
+                return self.make_transition(Vec::new(), None);
+            }
+
+            if is_true_opening_state(&args.state, &args.spec) && prior_progressed {
+                act.started_at = now_secs;
+                act.started_ms = now_ms;
+                act.spec = args.spec.clone();
+                act.baseline = Some(CraftOpeningBaseline::from_state(&args.state));
+                act.pending = PendingDecisionState::from_args(&args, now_ms);
+                act.last_physics_ok = args.physics_residual_ok;
+                act.pending_terminal = None;
+                act.new_craft_streak = 0;
+                return self.make_transition(Vec::new(), None);
+            }
+
+            if let Some(ref mut base) = act.baseline {
+                base.sync_opening_full_cp(&args.state, &args.spec);
+            }
+        }
+
+        // 3. Genuine fresh `#1` new-craft opener while continuously `Crafting(db_opened=true)`:
+        //    2-frame debounce -> finalize prior craft as Aborted and enter fresh `Crafting(db_opened=false)`.
+        if !was_suspended && act.db_opened && (is_strong_opener || is_opening) && prior_progressed {
             act.new_craft_streak = act.new_craft_streak.saturating_add(1);
             if act.new_craft_streak >= SESSION_REOPEN_OPENING_CONFIRM_STREAK {
                 let mut prev_tr = self.finalize_active_closed(
@@ -1471,21 +1390,36 @@ impl CraftSessionMachine {
             act.new_craft_streak = 0;
         }
 
-        // 2. Keep active spec synchronized (same locked limits; updates calibrated base efficiency / max_cp)
+        // 4. Keep spec & physics status synchronized (same locked limits once `db_opened == true`).
         act.spec = args.spec.clone();
         act.last_physics_ok = args.physics_residual_ok;
 
-        // 3. Evaluate terminal state with physical invariant + 2-frame confirmation (`PendingTerminal`)
-        let term_kind = classify_terminal(&args.state, &args.spec, Some(&act.pending.state));
+        let transitioned = is_state_transition(&act.pending.state, &args);
+        let action_started = act.db_opened
+            || has_craft_action_started(
+                &args.state,
+                &args.spec,
+                args.inferred_action,
+                act.baseline,
+            );
+
+        // 5. Unified 2-frame terminal confirmation (`pending_terminal`) for BOTH `db_opened == false`
+        //    and `db_opened == true` (guarded against non-transition idle jitter while unstarted).
+        let allow_terminal_check =
+            act.db_opened || act.pending_terminal.is_some() || (transitioned && action_started);
+        let term_kind = if allow_terminal_check {
+            classify_terminal(&args.state, &args.spec, Some(&act.pending.state))
+        } else {
+            None
+        };
         if let Some(kind) = term_kind {
-            if self.phase == SessionPhase::PendingTerminal
-                && act
-                    .pending_terminal
-                    .as_ref()
-                    .is_some_and(|prev| prev.kind == kind)
+            if act
+                .pending_terminal
+                .as_ref()
+                .is_some_and(|prev| prev.kind == kind)
             {
                 // 2nd confirming terminal frame -> append (s_last, a_last) + standalone terminal event,
-                // emit Finalize once, and lock idempotently in `Finalized`!
+                // emit `[Begin? (if !db_opened), Finalize(kind)]` once, and lock in `Finalized`!
                 let mut finished_act = self.active.take().expect("active present");
                 let mut pt = finished_act
                     .pending_terminal
@@ -1514,10 +1448,13 @@ impl CraftSessionMachine {
                     term_dt_ms,
                 );
 
+                let session_id = finished_act
+                    .session_id
+                    .unwrap_or_else(|| self.next_session_id(now_ms));
                 let mut ops = Vec::new();
                 if !finished_act.db_opened {
                     ops.push(SessionPersistOp::Begin {
-                        session_id: finished_act.session_id.clone(),
+                        session_id: session_id.clone(),
                         started_at: finished_act.started_at,
                         spec: finished_act.spec.clone(),
                         steps: finished_act.steps.clone(),
@@ -1527,7 +1464,7 @@ impl CraftSessionMachine {
                     });
                 }
                 ops.push(SessionPersistOp::Finalize {
-                    session_id: finished_act.session_id,
+                    session_id,
                     outcome: kind,
                     ended_at: now_secs,
                     spec: finished_act.spec.clone(),
@@ -1548,7 +1485,7 @@ impl CraftSessionMachine {
                 return self.make_transition(ops, Some((kind.to_craft_outcome(), args.state)));
             }
 
-            // 1st physically valid terminal frame -> enter `PendingTerminal` (0 DB ops yet!)
+            // 1st physically valid terminal frame -> arm `pending_terminal` inside `Crafting` (0 DB ops!)
             act.pending_terminal = Some(PendingTerminalCandidate {
                 kind,
                 terminal_state: args.state,
@@ -1556,42 +1493,26 @@ impl CraftSessionMachine {
                 inferred_action_confidence: args.inferred_action_confidence,
                 inferred_action_succeeded: args.inferred_action_succeeded,
                 physics_residual_ok: args.physics_residual_ok,
-                joined_already_terminal: false,
+                include_decision_step: true,
                 terminal_inferred: false,
             });
-            self.phase = SessionPhase::PendingTerminal;
+            self.phase = SessionPhase::Crafting;
             return self.make_transition(Vec::new(), None);
         }
 
-        // Non-terminal frame: if we entered PendingTerminal from Staging (not yet opened in DB),
-        // discard the false glitch and return cleanly to Staging!
-        if self.phase == SessionPhase::PendingTerminal && !act.db_opened {
-            let act = self.active.take().expect("active present");
-            self.staging = Some(StagingState {
-                started_at: act.started_at,
-                started_ms: act.started_ms,
-                spec: act.spec,
-                baseline: CraftOpeningBaseline::from_state(&act.pending.state),
-                pending: act.pending,
-                closed_streak: 0,
-            });
-            self.phase = SessionPhase::Staging;
-            return self.make_transition(Vec::new(), None);
-        }
-
-        // Discard any unconfirmed terminal glitch and resume `Active`.
+        // Non-terminal frame: clear any unconfirmed terminal glitch and ensure phase is `Crafting`.
         act.pending_terminal = None;
-        self.phase = SessionPhase::Active;
+        self.phase = SessionPhase::Crafting;
 
-        // 4. Freeze when idle (zero DB writes, zero mutation to `pending.state`!).
-        if !is_state_transition(&act.pending.state, &args) {
+        // 6. Freeze when idle or unstarted without genuine action delta (zero DB writes!).
+        if !transitioned || !action_started {
             act.pending.refresh_recommendations_if_needed(&args);
             return self.make_transition(Vec::new(), None);
         }
 
-        // 5. Action settled `s_t --(a_t)--> s_{t+1}`:
+        // 7. Action settled `s_t --(a_t)--> s_{t+1}`:
         //    Atomically append `(seq, step=s_t.step, s_t, top3_for_s_t, a_t, conf)` (NEVER overwrite!),
-        //    then switch `pending_state` to `s_{t+1}`!
+        //    switch `pending_state` to `s_{t+1}`, and emit `[Begin]` on first action or `[UpsertStep]` thereafter!
         let next_seq = (act.steps.len() + 1).min(u16::MAX as usize) as u16;
         let dec_dt_ms = act
             .pending
@@ -1611,12 +1532,36 @@ impl CraftSessionMachine {
         act.steps.push(committed);
         act.pending = PendingDecisionState::from_args(&args, now_ms);
 
-        let op = SessionPersistOp::UpsertStep {
-            session_id: act.session_id.clone(),
-            steps: act.steps.clone(),
-            final_progress: args.state.progress,
-            final_quality: args.state.quality,
-            total_steps: args.state.step,
+        let op = if !act.db_opened {
+            let session_id = {
+                let seq = self.session_seq;
+                self.session_seq = self.session_seq.wrapping_add(1);
+                format!("{}_{now_ms:013}_{seq:04}", self.id_prefix)
+            };
+            act.session_id = Some(session_id.clone());
+            act.db_opened = true;
+            act.baseline = None;
+            SessionPersistOp::Begin {
+                session_id,
+                started_at: act.started_at,
+                spec: act.spec.clone(),
+                steps: act.steps.clone(),
+                final_progress: args.state.progress,
+                final_quality: args.state.quality,
+                total_steps: args.state.step,
+            }
+        } else {
+            let session_id = act
+                .session_id
+                .clone()
+                .expect("db_opened active session must have session_id");
+            SessionPersistOp::UpsertStep {
+                session_id,
+                steps: act.steps.clone(),
+                final_progress: args.state.progress,
+                final_quality: args.state.quality,
+                total_steps: args.state.step,
+            }
         };
         self.make_transition(vec![op], None)
     }
@@ -1650,6 +1595,7 @@ fn is_state_transition(prev: &ExpertState, args: &OpenFrameArgs) -> bool {
         let cur_buffs = encode_active_buffs_mask(&args.state.buffs, args.state.steady_hand_left);
         return args.inferred_action.is_some()
             || cur_buffs != prev_buffs
+            || args.state.material_miracle_left != prev.material_miracle_left
             || args.state.condition != prev.condition
             || args.state.cp != prev.cp;
     }
@@ -1830,7 +1776,7 @@ fn append_terminal_pair(
     dec_dt_ms: u32,
     term_dt_ms: u32,
 ) {
-    if !pt.joined_already_terminal {
+    if pt.include_decision_step {
         let dec_seq = (steps.len() + 1).min(u16::MAX as usize) as u16;
         steps.push(build_decision_step_record(
             dec_seq,
@@ -1921,16 +1867,33 @@ mod craft_log_tests {
         }
     }
 
+    fn activate_at(
+        m: &mut CraftSessionMachine,
+        spec: &ExpertRecipeSpec,
+        prev_state: ExpertState,
+        active_state: ExpertState,
+    ) -> String {
+        let tr_stg = m.step(mk_open(spec, prev_state, false), 500, 1_000);
+        assert_eq!(tr_stg.snapshot.phase, SessionPhase::Crafting);
+        assert!(!tr_stg.snapshot.has_started);
+        assert!(tr_stg.persist_ops.is_empty());
+        let tr_act = m.step(mk_open(spec, active_state, false), 1_000, 1_000);
+        assert_eq!(tr_act.snapshot.phase, SessionPhase::Crafting);
+        assert!(tr_act.snapshot.has_started);
+        tr_act.snapshot.session_id.expect("session_id")
+    }
+
     #[test]
     fn craft_log_confirmed_suspended_without_casting_strictly_aborts_even_in_finish_range() {
         let spec = test_spec();
+        let prev = mk_state(&spec, 13, 9_500, 12_000, 20, 40);
         let pre_finish = mk_state(&spec, 14, 11_000, 12_000, 10, 40);
         assert!(ExpertSim::progress_gain(&pre_finish, &spec, ExpertAction::BasicSynthesis) >= 1300);
 
         let mut m = CraftSessionMachine::new();
-        let tr_open = m.step(mk_open(&spec, pre_finish, false), 1_000, 1_000);
-        let sid = tr_open.snapshot.session_id.expect("session_id");
-        assert_eq!(m.phase(), SessionPhase::Active);
+        let sid = activate_at(&mut m, &spec, prev, pre_finish);
+        assert_eq!(m.phase(), SessionPhase::Crafting);
+        assert!(m.has_started());
 
         // 1st closed frame without craft_log_confirmed -> Suspended
         let tr_s = m.step(
@@ -1969,11 +1932,12 @@ mod craft_log_tests {
     #[test]
     fn craft_log_confirmed_suspended_with_casting_runs_immediate_infer_before_abort() {
         let spec = test_spec();
+        let prev = mk_state(&spec, 13, 9_500, 12_000, 30, 40);
         let pre_finish = mk_state(&spec, 14, 11_000, 12_000, 20, 40);
         assert!(ExpertSim::progress_gain(&pre_finish, &spec, ExpertAction::BasicSynthesis) >= 1300);
 
         let mut m = CraftSessionMachine::new();
-        m.step(mk_open(&spec, pre_finish, false), 1_000, 1_000);
+        let _ = activate_at(&mut m, &spec, prev, pre_finish);
 
         // 1st closed frame -> Suspended (closed_streak == 1)
         let tr1 = m.step(
@@ -2020,11 +1984,12 @@ mod craft_log_tests {
     #[test]
     fn craft_log_confirmed_physically_terminal_in_suspended_respects_priority_one() {
         let spec = test_spec();
+        let st_prev = mk_state(&spec, 13, 9_500, 12_000, 30, 40);
+        let st_mid = mk_state(&spec, 14, 11_000, 12_000, 20, 40);
 
         // Case 1: progress >= max_progress directly in Suspended -> Completed (even without casting)
         let mut m_done = CraftSessionMachine::new();
-        let st_mid = mk_state(&spec, 14, 11_000, 12_000, 20, 40);
-        m_done.step(mk_open(&spec, st_mid, false), 1_000, 1_000);
+        let _ = activate_at(&mut m_done, &spec, st_prev, st_mid);
         m_done.step(
             SessionInput::FrameClosed {
                 had_recent_casting: false,
@@ -2055,7 +2020,7 @@ mod craft_log_tests {
 
         // Case 2: durability == 0 directly in Suspended -> Broken (even without casting)
         let mut m_brk = CraftSessionMachine::new();
-        m_brk.step(mk_open(&spec, st_mid, false), 1_000, 1_000);
+        let _ = activate_at(&mut m_brk, &spec, st_prev, st_mid);
         m_brk.step(
             SessionInput::FrameClosed {
                 had_recent_casting: false,
@@ -2089,14 +2054,15 @@ mod craft_log_tests {
     fn craft_log_confirmed_settles_staging_finalized_and_pending_terminal_immediately() {
         let spec = test_spec();
 
-        // 1. Staging -> Idle immediately on 1st confirmed frame
+        // 1. Unstarted Crafting(!db_opened) -> Idle immediately on 1st confirmed frame (no casting -> 0 DB ops)
         let mut m_stg = CraftSessionMachine::new();
         m_stg.step(
             mk_open(&spec, mk_state(&spec, 1, 0, 0, 60, 764), true),
             1_000,
             1_000,
         );
-        assert_eq!(m_stg.phase(), SessionPhase::Staging);
+        assert_eq!(m_stg.phase(), SessionPhase::Crafting);
+        assert!(!m_stg.has_started());
         let tr_stg = m_stg.step(
             SessionInput::FrameClosed {
                 had_recent_casting: false,
@@ -2111,10 +2077,11 @@ mod craft_log_tests {
 
         // 2. Finalized -> Idle immediately on 1st confirmed frame
         let mut m_fin = CraftSessionMachine::new();
-        m_fin.step(
-            mk_open(&spec, mk_state(&spec, 10, 9_000, 8_000, 20, 100), false),
-            1_000,
-            1_000,
+        let _ = activate_at(
+            &mut m_fin,
+            &spec,
+            mk_state(&spec, 9, 7_500, 8_000, 30, 100),
+            mk_state(&spec, 10, 9_000, 8_000, 20, 100),
         );
         let done_st = mk_state(&spec, 11, spec.max_progress, 8_000, 10, 100);
         m_fin.step(mk_open(&spec, done_st, false), 2_000, 1_002);
@@ -2132,16 +2099,18 @@ mod craft_log_tests {
         assert_eq!(tr_fin.snapshot.phase, SessionPhase::Idle);
         assert!(tr_fin.persist_ops.is_empty());
 
-        // 3. PendingTerminal -> Finalize(pt.kind) + Idle immediately
+        // 3. Crafting(db_opened == true, pending_terminal == true) -> Finalize(pt.kind) + Idle immediately
         let mut m_pt = CraftSessionMachine::new();
-        m_pt.step(
-            mk_open(&spec, mk_state(&spec, 10, 9_000, 8_000, 10, 100), false),
-            1_000,
-            1_000,
+        let _ = activate_at(
+            &mut m_pt,
+            &spec,
+            mk_state(&spec, 9, 7_500, 8_000, 20, 100),
+            mk_state(&spec, 10, 9_000, 8_000, 10, 100),
         );
         let brk_st = mk_state(&spec, 11, 9_000, 8_000, 0, 100);
         m_pt.step(mk_open(&spec, brk_st, false), 2_000, 1_002);
-        assert_eq!(m_pt.phase(), SessionPhase::PendingTerminal);
+        assert_eq!(m_pt.phase(), SessionPhase::Crafting);
+        assert!(m_pt.has_pending_terminal());
         let tr_pt = m_pt.step(
             SessionInput::FrameClosed {
                 had_recent_casting: false,

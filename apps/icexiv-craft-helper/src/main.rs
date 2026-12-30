@@ -2272,8 +2272,9 @@ mod tests {
         assert!(p22.solve_output.is_none());
         assert_eq!(
             p22.session_snapshot.phase,
-            craft_session::SessionPhase::PendingTerminal
+            craft_session::SessionPhase::Crafting
         );
+        assert!(p22.session_snapshot.pending_terminal);
         state.apply_runtime_sample(p22);
 
         // 2nd confirming terminal frame finalizes idempotently with 100% winrate
@@ -14395,7 +14396,7 @@ mod tests {
                     .expect("step 2");
                 last_phase = p.session_snapshot.phase;
             }
-            assert_eq!(last_phase, SessionPhase::Active);
+            assert_eq!(last_phase, SessionPhase::Crafting);
             pipeline
         };
 
@@ -14620,7 +14621,8 @@ mod tests {
                 None,
             )
             .expect("enter staging");
-        assert_eq!(p_stg.session_snapshot.phase, SessionPhase::Staging);
+        assert_eq!(p_stg.session_snapshot.phase, SessionPhase::Crafting);
+        assert!(!p_stg.session_snapshot.has_started);
 
         // 1 closed frame -> closed_streak = 1
         let p_c1 = p_c
@@ -14645,7 +14647,8 @@ mod tests {
                 None,
             )
             .expect("staging closed 1");
-        assert_eq!(p_c1.session_snapshot.phase, SessionPhase::Staging);
+        assert_eq!(p_c1.session_snapshot.phase, SessionPhase::Crafting);
+        assert!(!p_c1.session_snapshot.has_started);
 
         // 2 bogus incomplete frames must NOT promote Staging -> Active or reset closed_streak
         for ts in [50_500u64, 50_750] {
@@ -14671,7 +14674,8 @@ mod tests {
                     None,
                 )
                 .expect("bogus in staging");
-            assert_eq!(p_bg.session_snapshot.phase, SessionPhase::Staging);
+            assert_eq!(p_bg.session_snapshot.phase, SessionPhase::Crafting);
+            assert!(!p_bg.session_snapshot.has_started);
         }
 
         // Only 2 more closed frames needed to reach total 3 -> Idle
@@ -14697,7 +14701,8 @@ mod tests {
                 None,
             )
             .expect("staging closed 2");
-        assert_eq!(p_c2.session_snapshot.phase, SessionPhase::Staging);
+        assert_eq!(p_c2.session_snapshot.phase, SessionPhase::Crafting);
+        assert!(!p_c2.session_snapshot.has_started);
 
         let p_c3 = p_c
             .ingest_sample(
@@ -15331,7 +15336,7 @@ mod tests {
                 .expect("ingest active frame");
             app_state.apply_runtime_sample(p);
         }
-        assert_eq!(app_state.live.session_phase, SessionPhase::Active);
+        assert_eq!(app_state.live.session_phase, SessionPhase::Crafting);
         assert!(app_state.live.is_crafting);
         assert!(app_state.live.recipe_identified);
         let active_name = app_state.live.recipe_name.clone();

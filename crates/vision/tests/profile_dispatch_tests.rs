@@ -1363,11 +1363,12 @@ fn specialist_availability_detector_from_profile_snapshot_collects_multi_bar_pre
     let (t_co, id_co) = action_binding_id(DoHJob::Wvr, Action::CarefulObservation).unwrap();
     let (t_hs, id_hs) = action_binding_id(DoHJob::Wvr, Action::HeartAndSoul).unwrap();
     let (t_qi, id_qi) = action_binding_id(DoHJob::Wvr, Action::QuickInnovation).unwrap();
+    let (t_tp, id_tp) = action_binding_id(DoHJob::Wvr, Action::TrainedPerfection).unwrap();
     let (t_inno, id_inno) = action_binding_id(DoHJob::Wvr, Action::Innovation).unwrap();
     let (t_ven, id_ven) = action_binding_id(DoHJob::Wvr, Action::Veneration).unwrap();
     let (t_cs, id_cs) = action_binding_id(DoHJob::Wvr, Action::CarefulSynthesis).unwrap();
 
-    // Bar 0 (visible, alpha=255): CO, HS, QI, Innovation, Veneration, CarefulSynthesis
+    // Bar 0 (visible, alpha=255): CO, HS, QI, Innovation, Veneration, CarefulSynthesis, TrainedPerfection
     // Bar 1 (visible, alpha=160): duplicate CO & QI
     // Bar 2 (hidden via CONTROL0): duplicate CO (must be ignored)
     // Bar 3 (visible, alpha=255, placed partially off right edge): HS on slot 11 (clipped, must be ignored)
@@ -1379,6 +1380,7 @@ fn specialist_availability_detector_from_profile_snapshot_collects_multi_bar_pre
         (id_inno, job_id, 0, 3, t_inno),
         (id_ven, job_id, 0, 4, t_ven),
         (id_cs, job_id, 0, 5, t_cs),
+        (id_tp, job_id, 0, 6, t_tp),
         (id_co, job_id, 1, 0, t_co),
         (id_qi, job_id, 1, 1, t_qi),
         (id_co, job_id, 2, 0, t_co),
@@ -1464,8 +1466,8 @@ fn specialist_availability_detector_from_profile_snapshot_collects_multi_bar_pre
         IconAvailabilityConfig::default(),
     );
 
-    // Must collect 5 slots: bar0 (CO, HS, QI) + bar1 (CO, QI); bar2 hidden & bar3 clipped excluded
-    assert_eq!(spec_det.slot_count(), 5);
+    // Must collect 6 slots: bar0 (CO, HS, QI, TP) + bar1 (CO, QI); bar2 hidden & bar3 clipped excluded
+    assert_eq!(spec_det.slot_count(), 6);
     assert!(spec_det.slots().all(|s| s.bar != 2 && s.bar != 3));
     assert!(
         spec_det
@@ -1548,6 +1550,11 @@ fn specialist_availability_detector_from_profile_snapshot_collects_multi_bar_pre
             (Action::QuickInnovation, _) => {
                 fill(&mut frame, s.rect, scale_rgb([174, 118, 67], screen_gain))
             }
+            (Action::TrainedPerfection, 0) => fill(
+                &mut frame,
+                s.rect,
+                scale_rgb([190, 134, 79], screen_gain * 0.50),
+            ),
             _ => {}
         }
     }
@@ -1564,5 +1571,9 @@ fn specialist_availability_detector_from_profile_snapshot_collects_multi_bar_pre
     assert_eq!(
         reading.quick_innovation.state,
         IconAvailabilityState::Bright
+    );
+    assert_eq!(
+        reading.trained_perfection.state,
+        IconAvailabilityState::Disabled
     );
 }

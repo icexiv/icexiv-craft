@@ -1651,6 +1651,48 @@ fn tracker_specialist_setters_clamp_by_specialist_level_and_active_state() {
 }
 
 #[test]
+fn tracker_trained_perfection_setter_guards_level_and_active_buff_independent_of_specialist() {
+    // 1. Non-specialist Lv.100: starts available, toggles cleanly, and clamps to false while active
+    let mut prof = owner_wvr_profile();
+    prof.set_specialist(false);
+    let mut spec = damaged_waterway_component_preset(&prof);
+    spec.job_level = 100;
+    spec.specialist = false;
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+
+    assert!(tracker.state().buffs.trained_perfection_available);
+    assert!(!tracker.state().buffs.trained_perfection_active);
+    assert!(!tracker.set_trained_perfection_available(true));
+    assert!(tracker.set_trained_perfection_available(false));
+    assert!(!tracker.state().buffs.trained_perfection_available);
+    assert!(!tracker.set_trained_perfection_available(false));
+    assert!(tracker.set_trained_perfection_available(true));
+    assert!(tracker.state().buffs.trained_perfection_available);
+
+    // Active buff guard: never re-enable while `trained_perfection_active` is up
+    tracker.buffs_mut().trained_perfection_active = true;
+    assert!(tracker.set_trained_perfection_available(true));
+    assert!(!tracker.state().buffs.trained_perfection_available);
+    assert!(!tracker.set_trained_perfection_available(true));
+    assert!(!tracker.state().buffs.trained_perfection_available);
+
+    // Once active buff is consumed, can be re-enabled only when !active
+    tracker.buffs_mut().trained_perfection_active = false;
+    assert!(tracker.set_trained_perfection_available(true));
+    assert!(tracker.state().buffs.trained_perfection_available);
+
+    // 2. Lv.<100 guard (even when specialist == true): always clamps to false
+    let mut lv99 = spec;
+    lv99.job_level = 99;
+    lv99.specialist = true;
+    let mut t99 = ExpertStateTracker::new(lv99);
+    assert!(!t99.state().buffs.trained_perfection_available);
+    assert!(!t99.set_trained_perfection_available(true));
+    assert!(!t99.state().buffs.trained_perfection_available);
+    assert!(!t99.set_trained_perfection_available(false));
+}
+
+#[test]
 fn tracker_same_step_condition_change_updates_condition_without_deducting_careful_observation() {
     use vision::ObservedCraftingBuffs;
 

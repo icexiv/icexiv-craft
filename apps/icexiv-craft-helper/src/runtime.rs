@@ -448,6 +448,7 @@ struct SpecialistAvailabilityDebouncer {
     co_pending: Option<(IconAvailabilityState, u8)>,
     hs_pending: Option<(IconAvailabilityState, u8)>,
     qi_pending: Option<(IconAvailabilityState, u8)>,
+    tp_pending: Option<(IconAvailabilityState, u8)>,
     /// Whether `CarefulObservation` has ever been observed `Bright` during the current craft session.
     co_seen_bright_in_session: bool,
 }
@@ -457,6 +458,7 @@ impl SpecialistAvailabilityDebouncer {
         self.co_pending = None;
         self.hs_pending = None;
         self.qi_pending = None;
+        self.tp_pending = None;
     }
 
     fn reset_session(&mut self) {
@@ -576,6 +578,11 @@ impl LiveCopilotPipeline {
 
     pub fn is_specialist_enabled(&self) -> bool {
         self.tracker.spec().specialist
+    }
+
+    pub fn is_hotbar_availability_enabled(&self) -> bool {
+        let spec = self.tracker.spec();
+        spec.specialist || spec.job_level >= 100
     }
 
     pub fn take_need_specialist_baseline_reset(&mut self) -> bool {
@@ -1914,8 +1921,9 @@ impl LiveCopilotPipeline {
             self.reset_specialist_availability_state(true);
         }
 
-        // 4b. Hotbar specialist availability (CarefulObservation / HeartAndSoul / QuickInnovation):
-        //     strictly sampled ONLY while window_open && Settled && !gcd_active && non-terminal && specialist.
+        // 4b. Hotbar availability (CarefulObservation / HeartAndSoul / QuickInnovation / TrainedPerfection):
+        //     strictly sampled ONLY while window_open && Settled && !gcd_active && non-terminal
+        //     && (spec.specialist || spec.job_level >= 100).
         let allow_specialist_sample = !session_reset_this_frame
             && !craft_step_restarted
             && prev_turn_gate == TurnGatePhase::Settled
@@ -1923,7 +1931,7 @@ impl LiveCopilotPipeline {
             && !gcd_active
             && !is_terminal_obs
             && !is_terminal_state
-            && self.tracker.spec().specialist;
+            && (self.tracker.spec().specialist || self.tracker.spec().job_level >= 100);
         if allow_specialist_sample {
             if self.update_specialist_availability_debounced(hotbar_specialist, &raw_obs, &obs) {
                 state_changed = true;
@@ -2296,8 +2304,11 @@ impl LiveCopilotPipeline {
         false
     }
 
-    /// 热键栏 3 专家技（设计变动 / 专心致志 / 快速改革）可用性 3 帧防抖同步
-    /// （严格执行「设计变动 亮=3/灰=0」与可逆自愈、改革中门控快速改革、开炉 0 图纸联动）
+    /// 热键栏可用性 3 帧防抖同步：
+    /// - 3 专家技（设计变动 / 专心致志 / 快速改革）仅在 `spec.specialist` 时同步
+    ///   （含「设计变动 亮=3/灰=0」与可逆自愈、改革中门控快速改革、开炉 0 图纸联动）；
+    /// - 通用技「工匠的绝技」（TrainedPerfection）在 `spec.job_level >= 100` 时独立同步
+    ///   （与专家证与 0 图纸联动完全解耦，且在 `trained_perfection_active` 期间绝不重开）。
     fn update_specialist_availability_debounced(
         &mut self,
         reading: Option<HotbarSpecialistReading>,
@@ -2308,96 +2319,129 @@ impl LiveCopilotPipeline {
             self.specialist_debouncer.clear_streaks();
             return false;
         };
-        if reading.gcd_suppressed || !self.tracker.spec().specialist {
+        let is_specialist = self.tracker.spec().specialist;
+        let has_trained_perfection = self.tracker.spec().job_level >= 100;
+        if reading.gcd_suppressed || (!is_specialist && !has_trained_perfection) {
             self.specialist_debouncer.clear_streaks();
             return false;
         }
 
-        if reading.careful_observation.state == IconAvailabilityState::Bright
-            || reading.careful_observation.learned_baseline_slots > 0
-        {
-            self.specialist_debouncer.co_seen_bright_in_session = true;
-        }
-
         let mut changed = false;
 
-        // 1. 设计变动（CarefulObservation）：纯无状态「亮=3 / 灰=0」，Unknown 保持原值不动。
-        //    热键栏无次数角标仅做 0.50× 置暗；3,600 局配对消融实测亮=3（79.89%，单题最差 -0.67 pp）
-        //    全面优于亮=1（78.89%，推迟首用 +11.4 步且紧 CP 单题最差 -5.33 pp）并与 Oracle（78.00%）统计非劣，
-        //    同时避免炉内 3→2→1 计数漂移；注意 UI 切勿将内部值 3 当作精确剩余次数展示。
-        let co_confirmed = SpecialistAvailabilityDebouncer::advance_streak(
-            &mut self.specialist_debouncer.co_pending,
-            reading.careful_observation.state,
-        );
-        if let Some(co_state) = co_confirmed {
-            match co_state {
-                IconAvailabilityState::Disabled => {
-                    changed |= self.tracker.set_careful_observation_charges(0);
-                }
-                IconAvailabilityState::Bright => {
-                    changed |= self
-                        .tracker
-                        .set_careful_observation_charges(CAREFUL_OBSERVATION_BRIGHT_CHARGES);
-                }
-                IconAvailabilityState::Unknown => {}
+        if is_specialist {
+            if reading.careful_observation.state == IconAvailabilityState::Bright
+                || reading.careful_observation.learned_baseline_slots > 0
+            {
+                self.specialist_debouncer.co_seen_bright_in_session = true;
             }
-        }
 
-        // 2. 专心致志（HeartAndSoul）：Disabled -> false；Bright（且 !heart_and_soul_active）-> true；Unknown 不动
-        let hs_confirmed = SpecialistAvailabilityDebouncer::advance_streak(
-            &mut self.specialist_debouncer.hs_pending,
-            reading.heart_and_soul.state,
-        );
-        if let Some(hs_state) = hs_confirmed {
-            match hs_state {
-                IconAvailabilityState::Disabled => {
+            // 1. 设计变动（CarefulObservation）：纯无状态「亮=3 / 灰=0」，Unknown 保持原值不动。
+            //    热键栏无次数角标仅做 0.50× 置暗；3,600 局配对消融实测亮=3（79.89%，单题最差 -0.67 pp）
+            //    全面优于亮=1（78.89%，推迟首用 +11.4 步且紧 CP 单题最差 -5.33 pp）并与 Oracle（78.00%）统计非劣，
+            //    同时避免炉内 3→2→1 计数漂移；注意 UI 切勿将内部值 3 当作精确剩余次数展示。
+            let co_confirmed = SpecialistAvailabilityDebouncer::advance_streak(
+                &mut self.specialist_debouncer.co_pending,
+                reading.careful_observation.state,
+            );
+            if let Some(co_state) = co_confirmed {
+                match co_state {
+                    IconAvailabilityState::Disabled => {
+                        changed |= self.tracker.set_careful_observation_charges(0);
+                    }
+                    IconAvailabilityState::Bright => {
+                        changed |= self
+                            .tracker
+                            .set_careful_observation_charges(CAREFUL_OBSERVATION_BRIGHT_CHARGES);
+                    }
+                    IconAvailabilityState::Unknown => {}
+                }
+            }
+
+            // 2. 专心致志（HeartAndSoul）：Disabled -> false；Bright（且 !heart_and_soul_active）-> true；Unknown 不动
+            let hs_confirmed = SpecialistAvailabilityDebouncer::advance_streak(
+                &mut self.specialist_debouncer.hs_pending,
+                reading.heart_and_soul.state,
+            );
+            if let Some(hs_state) = hs_confirmed {
+                match hs_state {
+                    IconAvailabilityState::Disabled => {
+                        changed |= self.tracker.set_heart_and_soul_available(false);
+                    }
+                    IconAvailabilityState::Bright => {
+                        if !self.tracker.state().buffs.heart_and_soul_active {
+                            changed |= self.tracker.set_heart_and_soul_available(true);
+                        }
+                    }
+                    IconAvailabilityState::Unknown => {}
+                }
+            }
+
+            // 3. 快速改革（QuickInnovation）：仅在 innovation == 0 且本帧未观测到 Innovation > 0 时采样
+            let innovation_active = self.tracker.state().buffs.innovation > 0
+                || obs_has_innovation(raw_obs)
+                || obs_has_innovation(obs);
+            if innovation_active {
+                self.specialist_debouncer.qi_pending = None;
+            } else if let Some(qi_state) = SpecialistAvailabilityDebouncer::advance_streak(
+                &mut self.specialist_debouncer.qi_pending,
+                reading.quick_innovation.state,
+            ) {
+                match qi_state {
+                    IconAvailabilityState::Disabled => {
+                        changed |= self.tracker.set_quick_innovation_available(false);
+                    }
+                    IconAvailabilityState::Bright => {
+                        changed |= self.tracker.set_quick_innovation_available(true);
+                    }
+                    IconAvailabilityState::Unknown => {}
+                }
+            }
+
+            // 4. 开炉 0 图纸联动：step == 1 连续 3 帧测到设计变动冷启动 Disabled（且本炉从未见过亮态），
+            //    对当前返回 Unknown（未放可见栏）的专心致志 / 快速改革同步置 false（有可见栏的仍独立判定）。
+            //    严格绝不触碰 Lv.100 通用非专家技「工匠的绝技」(TrainedPerfection)。
+            if co_confirmed == Some(IconAvailabilityState::Disabled)
+                && self.tracker.state().step <= 1
+                && !self.specialist_debouncer.co_seen_bright_in_session
+                && reading.careful_observation.learned_baseline_slots == 0
+            {
+                if reading.heart_and_soul.state == IconAvailabilityState::Unknown {
                     changed |= self.tracker.set_heart_and_soul_available(false);
                 }
-                IconAvailabilityState::Bright => {
-                    if !self.tracker.state().buffs.heart_and_soul_active {
-                        changed |= self.tracker.set_heart_and_soul_available(true);
-                    }
-                }
-                IconAvailabilityState::Unknown => {}
-            }
-        }
-
-        // 3. 快速改革（QuickInnovation）：仅在 innovation == 0 且本帧未观测到 Innovation > 0 时采样
-        let innovation_active = self.tracker.state().buffs.innovation > 0
-            || obs_has_innovation(raw_obs)
-            || obs_has_innovation(obs);
-        if innovation_active {
-            self.specialist_debouncer.qi_pending = None;
-        } else if let Some(qi_state) = SpecialistAvailabilityDebouncer::advance_streak(
-            &mut self.specialist_debouncer.qi_pending,
-            reading.quick_innovation.state,
-        ) {
-            match qi_state {
-                IconAvailabilityState::Disabled => {
+                if !innovation_active
+                    && reading.quick_innovation.state == IconAvailabilityState::Unknown
+                {
                     changed |= self.tracker.set_quick_innovation_available(false);
                 }
-                IconAvailabilityState::Bright => {
-                    changed |= self.tracker.set_quick_innovation_available(true);
-                }
-                IconAvailabilityState::Unknown => {}
             }
+        } else {
+            self.specialist_debouncer.co_pending = None;
+            self.specialist_debouncer.hs_pending = None;
+            self.specialist_debouncer.qi_pending = None;
         }
 
-        // 4. 开炉 0 图纸联动：step == 1 连续 3 帧测到设计变动冷启动 Disabled（且本炉从未见过亮态），
-        //    对当前返回 Unknown（未放可见栏）的专心致志 / 快速改革同步置 false（有可见栏的仍独立判定）。
-        if co_confirmed == Some(IconAvailabilityState::Disabled)
-            && self.tracker.state().step <= 1
-            && !self.specialist_debouncer.co_seen_bright_in_session
-            && reading.careful_observation.learned_baseline_slots == 0
-        {
-            if reading.heart_and_soul.state == IconAvailabilityState::Unknown {
-                changed |= self.tracker.set_heart_and_soul_available(false);
+        // 5. 工匠的绝技（TrainedPerfection，Lv.100 通用非专家技）：
+        //    Disabled -> false；Bright（且 !trained_perfection_active）-> true；Unknown 不动。
+        if has_trained_perfection {
+            let tp_confirmed = SpecialistAvailabilityDebouncer::advance_streak(
+                &mut self.specialist_debouncer.tp_pending,
+                reading.trained_perfection.state,
+            );
+            if let Some(tp_state) = tp_confirmed {
+                match tp_state {
+                    IconAvailabilityState::Disabled => {
+                        changed |= self.tracker.set_trained_perfection_available(false);
+                    }
+                    IconAvailabilityState::Bright => {
+                        if !self.tracker.state().buffs.trained_perfection_active {
+                            changed |= self.tracker.set_trained_perfection_available(true);
+                        }
+                    }
+                    IconAvailabilityState::Unknown => {}
+                }
             }
-            if !innovation_active
-                && reading.quick_innovation.state == IconAvailabilityState::Unknown
-            {
-                changed |= self.tracker.set_quick_innovation_available(false);
-            }
+        } else {
+            self.specialist_debouncer.tp_pending = None;
         }
 
         if changed {
@@ -3528,16 +3572,15 @@ fn run_worker_loop(
             .as_ref()
             .and_then(HotbarGcdDetector::bright_reference_gain);
         let gcd_active = hotbar_gcd.is_some_and(|g| g.gcd_active);
-        let specialist_enabled = cfg
-            .pinned_spec
-            .as_ref()
-            .map_or(cfg.profile.is_specialist(), |s| s.specialist)
-            || pipeline.is_specialist_enabled();
+        let availability_polling_enabled = cfg.pinned_spec.as_ref().map_or(
+            cfg.profile.is_specialist() || cfg.profile.level >= 100,
+            |s| s.specialist || s.job_level >= 100,
+        ) || pipeline.is_hotbar_availability_enabled();
         let hotbar_specialist = if read_out.observation.window_open
             && pipeline.turn_gate() == TurnGatePhase::Settled
             && !gcd_active
             && !pipeline.is_terminal_state()
-            && specialist_enabled
+            && availability_polling_enabled
         {
             specialist_detector.as_mut().map(|det| {
                 det.observe_frame(
@@ -4509,6 +4552,10 @@ mod specialist_availability_tests {
                     !p.tracked_state.buffs.quick_innovation_available,
                     "step==1 cold-start CO Disabled must cascade to Unknown QuickInnovation"
                 );
+                assert!(
+                    p.tracked_state.buffs.trained_perfection_available,
+                    "step==1 zero-delineation specialist cascade must NEVER disable TrainedPerfection"
+                );
                 let solve = p.solve_output.expect("re-solved after 0-delineation lock");
                 assert!(solve.recommendations.iter().all(|r| !matches!(
                     r.action,
@@ -4572,5 +4619,314 @@ mod specialist_availability_tests {
         assert_eq!(p_c2.tracked_state.buffs.careful_observation_charges, 3);
         assert!(p_c2.tracked_state.buffs.heart_and_soul_available);
         assert!(p_c2.tracked_state.buffs.quick_innovation_available);
+        assert!(p_c2.tracked_state.buffs.trained_perfection_available);
+    }
+
+    #[test]
+    fn trained_perfection_non_specialist_lv100_3frame_settled_debounce_sync_and_active_guard() {
+        let (mut spec, mut cfg) = specialist_test_cfg();
+        spec.specialist = false;
+        spec.job_level = 100;
+        cfg.profile.set_specialist(false);
+        cfg.profile.level = 100;
+        cfg.pinned_spec = Some(spec.clone());
+
+        let mut pipeline = LiveCopilotPipeline::new(spec.clone(), 1);
+        assert!(!pipeline.is_specialist_enabled());
+        assert!(pipeline.is_hotbar_availability_enabled());
+
+        let rect_tp = PixelRect::new(20.0, 20.0, 56.0, 56.0);
+        let tp_bright = [190u8, 134, 79];
+        let mut det = HotbarSpecialistAvailabilityDetector::new(
+            vec![SpecialistHotbarSlot {
+                action: ExpertAction::TrainedPerfection,
+                bar: 0,
+                slot: 4,
+                rect: rect_tp,
+                alpha: 255,
+            }],
+            IconAvailabilityConfig::default(),
+        );
+
+        let mut bright_img = RgbaImage::from_pixel(120, 100, Rgba([20, 22, 26, 255]));
+        fill_slot(&mut bright_img, rect_tp, tp_bright);
+        let mut dim_img = RgbaImage::from_pixel(120, 100, Rgba([20, 22, 26, 255]));
+        fill_slot(&mut dim_img, rect_tp, dim_50pct(tp_bright));
+
+        // 0. Open craft at step 1 -> Settled with trained_perfection_available == true
+        let obs_s1 = make_obs(&spec, 1, CraftCondition::Normal, 0);
+        let p0 = pipeline
+            .ingest_sample_with_duty_specialist_and_step_alternatives(
+                "mock",
+                "FFXIV",
+                obs_s1.clone(),
+                &[],
+                None,
+                Some(gcd_reading(false)),
+                None,
+                None,
+                1.0,
+                1.0,
+                (120, 100),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("open non-specialist lv100 craft");
+        assert_eq!(pipeline.turn_gate(), TurnGatePhase::Settled);
+        assert!(p0.tracked_state.buffs.trained_perfection_available);
+        assert_eq!(p0.tracked_state.buffs.careful_observation_charges, 0);
+        assert!(!p0.tracked_state.buffs.heart_and_soul_available);
+        assert!(!p0.tracked_state.buffs.quick_innovation_available);
+
+        // 1. 2 dimmed frames followed by a GCD casting cycle must NOT commit (streak cleared on GCD)
+        for i in 0..2u64 {
+            let reading = det.observe_frame(&dim_img, None, Some(1.0), false);
+            let p = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s1.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(false)),
+                    None,
+                    Some(reading),
+                    1.0,
+                    1.0,
+                    (120, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    1_200 + i * 220,
+                    None,
+                )
+                .expect("pre-gcd tp dim");
+            assert!(p.tracked_state.buffs.trained_perfection_available);
+        }
+        // Enter Casting (gcd_active = true), then recover through PostGcdSettle -> Settled
+        let r_gcd = det.observe_frame(&dim_img, None, Some(1.0), false);
+        let p_cast = pipeline
+            .ingest_sample_with_duty_specialist_and_step_alternatives(
+                "mock",
+                "FFXIV",
+                obs_s1.clone(),
+                &[],
+                None,
+                Some(gcd_reading(true)),
+                None,
+                Some(r_gcd),
+                1.0,
+                1.0,
+                (120, 100),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                1_700,
+                None,
+            )
+            .expect("casting");
+        assert!(p_cast.tracked_state.buffs.trained_perfection_available);
+        for i in 0..2u64 {
+            let reading = det.observe_frame(&dim_img, None, Some(1.0), false);
+            let p = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s1.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(false)),
+                    None,
+                    Some(reading),
+                    1.0,
+                    1.0,
+                    (120, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    2_000 + i * 220,
+                    None,
+                )
+                .expect("post-gcd settle");
+            assert!(p.tracked_state.buffs.trained_perfection_available);
+        }
+        assert_eq!(pipeline.turn_gate(), TurnGatePhase::Settled);
+
+        // 2. 3 consecutive Settled Disabled frames disable TrainedPerfection on frame 3 & re-solve
+        for i in 0..3u64 {
+            let reading = det.observe_frame(&dim_img, None, Some(1.0), false);
+            let p = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s1.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(false)),
+                    None,
+                    Some(reading),
+                    1.0,
+                    1.0,
+                    (120, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    2_600 + i * 220,
+                    None,
+                )
+                .expect("settled tp dim");
+            if i < 2 {
+                assert!(p.tracked_state.buffs.trained_perfection_available);
+            } else {
+                assert!(!p.tracked_state.buffs.trained_perfection_available);
+                let solve = p
+                    .solve_output
+                    .expect("must immediately re-solve when TrainedPerfection is disabled");
+                assert!(
+                    solve
+                        .recommendations
+                        .iter()
+                        .all(|r| r.action != ExpertAction::TrainedPerfection),
+                    "solver must not recommend TrainedPerfection once disabled"
+                );
+            }
+        }
+
+        // 3. Reversible self-heal: 3 consecutive Settled Bright frames restore true when !active
+        for i in 0..3u64 {
+            let reading = det.observe_frame(&bright_img, None, Some(1.0), false);
+            let p = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s1.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(false)),
+                    None,
+                    Some(reading),
+                    1.0,
+                    1.0,
+                    (120, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    3_400 + i * 220,
+                    None,
+                )
+                .expect("settled tp bright self-heal");
+            if i < 2 {
+                assert!(!p.tracked_state.buffs.trained_perfection_available);
+            } else {
+                assert!(p.tracked_state.buffs.trained_perfection_available);
+            }
+        }
+
+        // 4. Active-buff guard: once TrainedPerfection is active on the buff bar, even 3+ Bright
+        //    hotbar readings MUST NOT re-enable trained_perfection_available.
+        let mut obs_s2_tp_active = make_obs(&spec, 2, CraftCondition::Normal, 0);
+        if let Some(ref mut ob) = obs_s2_tp_active.observed_buffs {
+            ob.trained_perfection_active = true;
+        }
+        // Advance to step 2 (2 frames in Settled)
+        for i in 0..2u64 {
+            let _ = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s2_tp_active.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(false)),
+                    None,
+                    None,
+                    1.0,
+                    1.0,
+                    (120, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(false),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    4_200 + i * 220,
+                    None,
+                )
+                .expect("advance to step 2 with tp active");
+        }
+        for i in 0..4u64 {
+            let reading = det.observe_frame(&bright_img, None, Some(1.0), false);
+            let p = pipeline
+                .ingest_sample_with_duty_specialist_and_step_alternatives(
+                    "mock",
+                    "FFXIV",
+                    obs_s2_tp_active.clone(),
+                    &[],
+                    None,
+                    Some(gcd_reading(false)),
+                    None,
+                    Some(reading),
+                    1.0,
+                    1.0,
+                    (120, 100),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(false),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    4_800 + i * 220,
+                    None,
+                )
+                .expect("bright while tp active");
+            assert!(p.tracked_state.buffs.trained_perfection_active);
+            assert!(
+                !p.tracked_state.buffs.trained_perfection_available,
+                "Bright readings must NEVER re-enable TrainedPerfection while active buff is up"
+            );
+        }
+
+        // 5. Non-specialist Lv.99 has hotbar availability polling disabled
+        let mut lv99_spec = spec;
+        lv99_spec.job_level = 99;
+        let lv99_pipeline = LiveCopilotPipeline::new(lv99_spec, 1);
+        assert!(!lv99_pipeline.is_hotbar_availability_enabled());
     }
 }

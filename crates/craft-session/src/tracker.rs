@@ -380,6 +380,20 @@ impl ExpertStateTracker {
         true
     }
 
+    /// 由热键栏可用性视觉检测同步当前炉「工匠的绝技」可用状态（返回状态是否实际改变）
+    pub fn set_trained_perfection_available(&mut self, available: bool) -> bool {
+        let target = if self.spec.job_level < 100 || self.state.buffs.trained_perfection_active {
+            false
+        } else {
+            available
+        };
+        if self.state.buffs.trained_perfection_available == target {
+            return false;
+        }
+        self.state.buffs.trained_perfection_available = target;
+        true
+    }
+
     pub fn history(&self) -> &[InferredStep] {
         &self.history
     }

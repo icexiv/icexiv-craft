@@ -11,11 +11,12 @@ use crate::actions::resolve_hotbar_action;
 /// 避免透出的 3D 场景底色造成误判。
 pub const MIN_OPAQUE_ALPHA_FOR_COLD_START: u8 = 220;
 
-/// 面向专精制作技能热键栏可用性视觉检测的目标技能集合（3 专家技）
-pub const SPECIALIST_AVAILABILITY_ACTIONS: [ExpertAction; 3] = [
+/// 面向热键栏一次性/限次可用性视觉检测的目标技能集合（3 专家技 + Lv.100 通用技「工匠的绝技」）
+pub const SPECIALIST_AVAILABILITY_ACTIONS: [ExpertAction; 4] = [
     ExpertAction::CarefulObservation,
     ExpertAction::HeartAndSoul,
     ExpertAction::QuickInnovation,
+    ExpertAction::TrainedPerfection,
 ];
 
 /// 图标内部干净采样区定义（归一化至槽位外框 `0.0..=1.0`），用于扣除边框、左上快捷键文字、
@@ -121,6 +122,7 @@ pub struct IconShippedReference {
 /// - 奇迹之材 (`41269` / `061277_hr1.tex`, BC7)
 /// - 设计变动 (`100395..100402` / `001984_hr1.tex`)
 /// - 专心致志 (`100419..100426` / `001996_hr1.tex`)
+/// - 工匠的绝技 (`100475..=100482` / `001998_hr1.tex`)
 /// - 快速改革 (`100459..100466` / `001999_hr1.tex`)
 pub const fn shipped_icon_reference(
     action: ExpertAction,
@@ -333,6 +335,48 @@ pub const fn shipped_icon_reference(
                     p90_v: 0.4824,
                     mean_chroma: 0.1847,
                     p90_chroma: 0.3373,
+                    sample_count: 2373,
+                },
+            })
+        }
+        (ExpertAction::TrainedPerfection, IconSampleRegionKind::HotbarInner) => {
+            Some(IconShippedReference {
+                action,
+                icon_id: 1998,
+                region_kind,
+                bright: IconLuminanceChroma {
+                    mean_v: 0.7458,
+                    p90_v: 0.9647,
+                    mean_chroma: 0.4364,
+                    p90_chroma: 0.7098,
+                    sample_count: 1575,
+                },
+                disabled_50pct: IconLuminanceChroma {
+                    mean_v: 0.3729,
+                    p90_v: 0.4824,
+                    mean_chroma: 0.2181,
+                    p90_chroma: 0.3529,
+                    sample_count: 1575,
+                },
+            })
+        }
+        (ExpertAction::TrainedPerfection, IconSampleRegionKind::DutyActionBody) => {
+            Some(IconShippedReference {
+                action,
+                icon_id: 1998,
+                region_kind,
+                bright: IconLuminanceChroma {
+                    mean_v: 0.7789,
+                    p90_v: 0.9647,
+                    mean_chroma: 0.4673,
+                    p90_chroma: 0.7098,
+                    sample_count: 2373,
+                },
+                disabled_50pct: IconLuminanceChroma {
+                    mean_v: 0.3893,
+                    p90_v: 0.4824,
+                    mean_chroma: 0.2333,
+                    p90_chroma: 0.3569,
                     sample_count: 2373,
                 },
             })
@@ -745,13 +789,14 @@ impl SpecialistActionAvailability {
     }
 }
 
-/// 3 个专家技能（设计变动 / 专心致志 / 快速改革）单帧热键栏可用性联合观测结果
+/// 热键栏可用性联合观测结果（设计变动 / 专心致志 / 快速改革 / 工匠的绝技）
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HotbarSpecialistReading {
     pub careful_observation: SpecialistActionAvailability,
     pub heart_and_soul: SpecialistActionAvailability,
     pub quick_innovation: SpecialistActionAvailability,
-    /// 是否因当前处于制作 GCD 全栏压暗期而抑制了专家技可用性判定
+    pub trained_perfection: SpecialistActionAvailability,
+    /// 是否因当前处于制作 GCD 全栏压暗期而抑制了可用性判定
     pub gcd_suppressed: bool,
     pub elapsed_ms: f32,
 }
@@ -762,6 +807,7 @@ impl HotbarSpecialistReading {
             ExpertAction::CarefulObservation => Some(&self.careful_observation),
             ExpertAction::HeartAndSoul => Some(&self.heart_and_soul),
             ExpertAction::QuickInnovation => Some(&self.quick_innovation),
+            ExpertAction::TrainedPerfection => Some(&self.trained_perfection),
             _ => None,
         }
     }
@@ -926,7 +972,7 @@ impl HotbarSpecialistAvailabilityDetector {
         }
     }
 
-    /// 观测单帧 3 个专家技能的热键栏可用性。
+    /// 观测单帧热键栏可用性（设计变动 / 专心致志 / 快速改革 / 工匠的绝技）。
     ///
     /// - `synthesis_window_rect`: 当前制作窗外框；与制作窗重叠的槽位本帧自动剔除；
     /// - `bright_reference_gain`: 可选同屏常驻亮态参照增益（来自 `HotbarGcdDetector::bright_reference_gain()`）；
@@ -951,13 +997,18 @@ impl HotbarSpecialistAvailabilityDetector {
                     ExpertAction::QuickInnovation,
                     synthesis_window_rect,
                 ),
+                trained_perfection: self.empty_with_learned_counts(
+                    ExpertAction::TrainedPerfection,
+                    synthesis_window_rect,
+                ),
                 gcd_suppressed: true,
                 elapsed_ms: start.elapsed().as_secs_f32() * 1000.0,
             };
         }
 
         let cfg = self.config;
-        let mut per_action_samples: [(usize, usize, usize, Vec<IconAvailabilityAssessment>); 3] = [
+        let mut per_action_samples: [(usize, usize, usize, Vec<IconAvailabilityAssessment>); 4] = [
+            (0, 0, 0, Vec::new()),
             (0, 0, 0, Vec::new()),
             (0, 0, 0, Vec::new()),
             (0, 0, 0, Vec::new()),
@@ -1056,11 +1107,19 @@ impl HotbarSpecialistAvailabilityDetector {
             per_action_samples[2].2,
             &per_action_samples[2].3,
         );
+        let trained_perfection = aggregate_specialist_action(
+            ExpertAction::TrainedPerfection,
+            per_action_samples[3].0,
+            per_action_samples[3].1,
+            per_action_samples[3].2,
+            &per_action_samples[3].3,
+        );
 
         HotbarSpecialistReading {
             careful_observation,
             heart_and_soul,
             quick_innovation,
+            trained_perfection,
             gcd_suppressed: false,
             elapsed_ms: start.elapsed().as_secs_f32() * 1000.0,
         }
@@ -1096,6 +1155,7 @@ fn specialist_action_index(action: ExpertAction) -> Option<usize> {
         ExpertAction::CarefulObservation => Some(0),
         ExpertAction::HeartAndSoul => Some(1),
         ExpertAction::QuickInnovation => Some(2),
+        ExpertAction::TrainedPerfection => Some(3),
         _ => None,
     }
 }
@@ -1349,6 +1409,10 @@ mod tests {
                 ExpertAction::QuickInnovation,
                 IconSampleRegionKind::HotbarInner,
             ),
+            (
+                ExpertAction::TrainedPerfection,
+                IconSampleRegionKind::HotbarInner,
+            ),
         ];
         for (action, kind) in cases {
             let reference = shipped_icon_reference(action, kind).expect("shipped reference");
@@ -1532,5 +1596,110 @@ mod tests {
             IconAvailabilityState::Bright
         );
         assert_eq!(r_hdr.heart_and_soul.state, IconAvailabilityState::Disabled);
+    }
+
+    #[test]
+    fn trained_perfection_shipped_reference_and_detector_classification() {
+        let cfg = IconAvailabilityConfig::default();
+        let ref_hb = shipped_icon_reference(
+            ExpertAction::TrainedPerfection,
+            IconSampleRegionKind::HotbarInner,
+        )
+        .expect("TrainedPerfection HotbarInner shipped ref");
+        assert_eq!(ref_hb.icon_id, 1998);
+        assert_eq!(ref_hb.bright.sample_count, 1575);
+        assert_eq!(ref_hb.disabled_50pct.sample_count, 1575);
+
+        let ref_duty = shipped_icon_reference(
+            ExpertAction::TrainedPerfection,
+            IconSampleRegionKind::DutyActionBody,
+        )
+        .expect("TrainedPerfection DutyActionBody shipped ref");
+        assert_eq!(ref_duty.icon_id, 1998);
+        assert_eq!(ref_duty.bright.sample_count, 2373);
+
+        // Cold-start bright / 0.50x dim / translucent bar guard
+        assert_eq!(
+            classify_icon_cold_start(ref_hb.bright, ref_hb, 255, None, None, &cfg).state,
+            IconAvailabilityState::Bright
+        );
+        assert_eq!(
+            classify_icon_cold_start(ref_hb.disabled_50pct, ref_hb, 255, None, None, &cfg).state,
+            IconAvailabilityState::Disabled
+        );
+        assert_eq!(
+            classify_icon_cold_start(ref_hb.disabled_50pct, ref_hb, 180, None, None, &cfg).state,
+            IconAvailabilityState::Unknown
+        );
+
+        // Detector tracking + multi-slot OR-bright / AND-dark + GCD suppression + reading.get()
+        let rect_tp_1 = PixelRect::new(20.0, 20.0, 56.0, 56.0);
+        let rect_tp_2 = PixelRect::new(90.0, 20.0, 56.0, 56.0);
+        let mut det = HotbarSpecialistAvailabilityDetector::new(
+            vec![
+                SpecialistHotbarSlot {
+                    action: ExpertAction::TrainedPerfection,
+                    bar: 0,
+                    slot: 4,
+                    rect: rect_tp_1,
+                    alpha: 255,
+                },
+                SpecialistHotbarSlot {
+                    action: ExpertAction::TrainedPerfection,
+                    bar: 1,
+                    slot: 4,
+                    rect: rect_tp_2,
+                    alpha: 255,
+                },
+            ],
+            cfg,
+        );
+        assert_eq!(det.slot_count(), 2);
+
+        // Approximate 001998_hr1.tex bright stats: mean_v ≈ 0.75 (190), mean_chroma ≈ 0.44 (111)
+        let tp_bright = [190u8, 134, 79];
+        let mut frame = RgbaImage::from_pixel(180, 100, Rgba([20, 22, 26, 255]));
+        fill_slot_with_color(&mut frame, rect_tp_1, tp_bright);
+        fill_slot_with_color(&mut frame, rect_tp_2, tp_bright);
+
+        let r_bright = det.observe_frame(&frame, None, Some(1.0), false);
+        assert_eq!(
+            r_bright.trained_perfection.state,
+            IconAvailabilityState::Bright
+        );
+        assert_eq!(
+            r_bright.get(ExpertAction::TrainedPerfection),
+            Some(&r_bright.trained_perfection)
+        );
+        assert_eq!(r_bright.trained_perfection.learned_baseline_slots, 2);
+
+        // OR-bright: one slot dimmed, one slot bright -> still Bright
+        let mut mixed = frame.clone();
+        fill_slot_with_color(&mut mixed, rect_tp_1, scale_rgb_50pct(tp_bright));
+        let r_mixed = det.observe_frame(&mixed, None, Some(1.0), false);
+        assert_eq!(
+            r_mixed.trained_perfection.state,
+            IconAvailabilityState::Bright
+        );
+
+        // AND-dark: both slots 0.50x dimmed -> Disabled
+        let mut all_dim = frame.clone();
+        fill_slot_with_color(&mut all_dim, rect_tp_1, scale_rgb_50pct(tp_bright));
+        fill_slot_with_color(&mut all_dim, rect_tp_2, scale_rgb_50pct(tp_bright));
+        let r_dim = det.observe_frame(&all_dim, None, Some(1.0), false);
+        assert_eq!(
+            r_dim.trained_perfection.state,
+            IconAvailabilityState::Disabled
+        );
+        assert_eq!(r_dim.trained_perfection.disabled_slots, 2);
+
+        // GCD suppression returns Unknown while preserving learned baseline count
+        let r_gcd = det.observe_frame(&all_dim, None, Some(1.0), true);
+        assert!(r_gcd.gcd_suppressed);
+        assert_eq!(
+            r_gcd.trained_perfection.state,
+            IconAvailabilityState::Unknown
+        );
+        assert_eq!(r_gcd.trained_perfection.learned_baseline_slots, 2);
     }
 }

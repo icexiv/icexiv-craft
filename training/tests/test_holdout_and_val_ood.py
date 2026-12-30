@@ -73,22 +73,35 @@ class TestHoldoutAndValOod(unittest.TestCase):
                         )
                     )
 
-    def test_val_ood_v1_has_11_buckets_550_episodes_and_zero_overlap(self) -> None:
+    def test_val_ood_v1_has_11_buckets_530_episodes_and_zero_overlap(self) -> None:
         spec = json.loads(DEFAULT_VAL_OOD_PATH.read_text(encoding="utf-8"))
         self.assertEqual(spec["name"], "val_ood_v1")
         self.assertEqual(spec["total_buckets"], 11)
-        self.assertEqual(spec["total_episodes"], 550)
+        self.assertEqual(spec["total_episodes"], 530)
         self.assertEqual(len(spec["buckets"]), 11)
 
         bucket_ids = [b["bucket_id"] for b in spec["buckets"]]
-        self.assertEqual(len(set(bucket_ids)), 11)
-        for req_bid in (
-            "b2_lv90_expert",
-            "b4_robust_plus_sturdy",
-            "b4_robust_only_ps0",
-            "b4_no_robust",
-        ):
-            self.assertIn(req_bid, bucket_ids)
+        # Must match Rust ValOodBucket::ALL 1:1 ordering and per-bucket episode counts
+        self.assertEqual(
+            bucket_ids,
+            [
+                "b1_lv50_64_no_manip",
+                "b2_lv65_89_historical",
+                "b2_lv90_expert",
+                "b3_trained_eye_final_appraisal",
+                "b4_robust_plus_sturdy",
+                "b4_robust_only_ps0",
+                "b4_no_robust",
+                "b5_fragile_durability_20_45",
+                "b6_cosmic_dual_duty_ssh_mm",
+                "b7_multitier_toptier_and_u_elasticity",
+                "b8_8x_extrapolation_lv110",
+            ],
+        )
+        self.assertEqual(
+            [int(b["target_episodes"]) for b in spec["buckets"]],
+            [60, 60, 40, 60, 30, 30, 30, 60, 60, 60, 40],
+        )
 
         # Verify every bucket hits its target_episodes and deterministic seeds are unique
         seeds = []
@@ -130,7 +143,7 @@ class TestHoldoutAndValOod(unittest.TestCase):
 
         # Strict 0-overlap assertion against bench56_holdout.json
         num_cases, total_eps = assert_zero_overlap(DEFAULT_VAL_OOD_PATH, DEFAULT_HOLDOUT_PATH)
-        self.assertEqual(total_eps, 550)
+        self.assertEqual(total_eps, 530)
         self.assertGreaterEqual(num_cases, 28)
 
     def test_holdout_filter_catches_injected_leakage(self) -> None:

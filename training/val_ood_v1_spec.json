@@ -1,10 +1,10 @@
 {
   "schema_version": 2,
   "name": "val_ood_v1",
-  "description": "Deterministic 550-episode OOD validation suite spanning 11 unseen sub-buckets (including Lv90 Expert and B4 split into RobustPlusSturdy / RobustOnly_pS0 / NoRobust) with strictly zero overlap against bench56_holdout.json.",
+  "description": "Deterministic 530-episode OOD validation suite spanning 11 unseen sub-buckets (aligned 1:1 with Rust ValOodBucket::ALL: Lv90 Expert + B4 split into RobustPlusSturdy / RobustOnly_pS0 / NoRobust, Ext80Lv110 = 40) with strictly zero overlap against bench56_holdout.json.",
   "master_seed": 20261227,
   "total_buckets": 11,
-  "total_episodes": 550,
+  "total_episodes": 530,
   "holdout_reference": "training/bench56_holdout.json",
   "buckets": [
     {
@@ -190,6 +190,76 @@
       ]
     },
     {
+      "bucket_id": "b2_lv90_expert",
+      "title": "Lv90 Endwalker Expert (Hard Threshold & Collectable)",
+      "description": "Unseen Lv90 expert recipes covering 6.x hard-threshold (reqQ > 0) and collectable experts.",
+      "target_episodes": 40,
+      "cases": [
+        {
+          "case_id": "b2_lv90_expert_hard_threshold_a",
+          "recipe_id": 910251,
+          "rlvl": 643,
+          "job_level": 90,
+          "max_progress": 7350,
+          "max_quality": 16850,
+          "max_durability": 60,
+          "craftsmanship": 4040,
+          "control": 4020,
+          "max_cp": 700,
+          "has_manipulation": true,
+          "is_expert": true,
+          "condition_model": "expert_no_robust_good_omen",
+          "objective": "hard_threshold",
+          "quality_tiers": [
+            16850,
+            16850,
+            16850
+          ],
+          "utility_weights": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "speed_pref_u": 0.15,
+          "duty_actions": [],
+          "episodes": 24,
+          "seed": 13692556751978268232
+        },
+        {
+          "case_id": "b2_lv90_expert_collectable_b",
+          "recipe_id": 910252,
+          "rlvl": 621,
+          "job_level": 90,
+          "max_progress": 7650,
+          "max_quality": 17400,
+          "max_durability": 60,
+          "craftsmanship": 3880,
+          "control": 3820,
+          "max_cp": 685,
+          "has_manipulation": true,
+          "is_expert": true,
+          "condition_model": "expert_no_robust_centered_pliant",
+          "objective": "collectable_tiers",
+          "quality_tiers": [
+            8800,
+            13200,
+            17400
+          ],
+          "utility_weights": [
+            0.0,
+            0.25,
+            0.3,
+            0.45
+          ],
+          "speed_pref_u": 0.25,
+          "duty_actions": [],
+          "episodes": 16,
+          "seed": 5078920270474264969
+        }
+      ]
+    },
+    {
       "bucket_id": "b3_trained_eye_final_appraisal",
       "title": "TrainedEye and FinalAppraisal Mechanics",
       "description": "Scenarios testing TrainedEye instant quality cap on lower-level recipes and FinalAppraisal progress clamping.",
@@ -286,76 +356,6 @@
           "duty_actions": [],
           "episodes": 20,
           "seed": 12804547091746668098
-        }
-      ]
-    },
-    {
-      "bucket_id": "b2_lv90_expert",
-      "title": "Lv90 Endwalker Expert (Hard Threshold & Collectable)",
-      "description": "Unseen Lv90 expert recipes covering 6.x hard-threshold (reqQ > 0) and collectable experts.",
-      "target_episodes": 40,
-      "cases": [
-        {
-          "case_id": "b2_lv90_expert_hard_threshold_a",
-          "recipe_id": 910251,
-          "rlvl": 643,
-          "job_level": 90,
-          "max_progress": 7350,
-          "max_quality": 16850,
-          "max_durability": 60,
-          "craftsmanship": 4040,
-          "control": 4020,
-          "max_cp": 700,
-          "has_manipulation": true,
-          "is_expert": true,
-          "condition_model": "expert_no_robust_good_omen",
-          "objective": "hard_threshold",
-          "quality_tiers": [
-            16850,
-            16850,
-            16850
-          ],
-          "utility_weights": [
-            0.0,
-            0.0,
-            0.0,
-            1.0
-          ],
-          "speed_pref_u": 0.15,
-          "duty_actions": [],
-          "episodes": 20,
-          "seed": 13692556751978268232
-        },
-        {
-          "case_id": "b2_lv90_expert_collectable_b",
-          "recipe_id": 910252,
-          "rlvl": 621,
-          "job_level": 90,
-          "max_progress": 7650,
-          "max_quality": 17400,
-          "max_durability": 60,
-          "craftsmanship": 3880,
-          "control": 3820,
-          "max_cp": 685,
-          "has_manipulation": true,
-          "is_expert": true,
-          "condition_model": "expert_no_robust_centered_pliant",
-          "objective": "collectable_tiers",
-          "quality_tiers": [
-            8800,
-            13200,
-            17400
-          ],
-          "utility_weights": [
-            0.0,
-            0.25,
-            0.3,
-            0.45
-          ],
-          "speed_pref_u": 0.25,
-          "duty_actions": [],
-          "episodes": 20,
-          "seed": 5078920270474264969
         }
       ]
     },
@@ -918,7 +918,7 @@
       "bucket_id": "b8_8x_extrapolation_lv110",
       "title": "8.0 Extrapolation (Lv110, CP 900-1150, D90-100)",
       "description": "Forward-extrapolation recipes simulating 8.x Lv110 crafters with high CP (900-1150), high durability (90-100), and >80-step horizons.",
-      "target_episodes": 60,
+      "target_episodes": 40,
       "cases": [
         {
           "case_id": "b8_lv110_cp920_d90_hq",
@@ -943,7 +943,7 @@
           ],
           "speed_pref_u": 0.25,
           "duty_actions": [],
-          "episodes": 20,
+          "episodes": 14,
           "seed": 16123270932578319592
         },
         {
@@ -974,7 +974,7 @@
           ],
           "speed_pref_u": 0.0,
           "duty_actions": [],
-          "episodes": 20,
+          "episodes": 13,
           "seed": 12325589062211247896
         },
         {
@@ -1010,7 +1010,7 @@
           ],
           "stellar_steady_hand_charges": 2,
           "material_miracle_charges": 1,
-          "episodes": 20,
+          "episodes": 13,
           "seed": 12764829737136230450
         }
       ]

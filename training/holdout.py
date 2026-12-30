@@ -250,11 +250,11 @@ class HoldoutFilter:
 
 
 def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, Any]:
-    """Construct the deterministic 480-episode `val_ood_v1` validation specification.
+    """Construct the deterministic 530-episode `val_ood_v1` validation specification.
 
-    8 unseen sub-buckets x 60 episodes = 480 episodes total, strictly disjoint from
-    all 56 benchmark recipes and equivalent entries on both `recipe_id` and
-    `(rlvl, max_progress, max_quality, max_durability)`.
+    11 unseen sub-buckets totaling 530 episodes (aligned 1:1 with Rust `ValOodBucket::ALL`),
+    strictly disjoint from all 71 benchmark holdout recipe IDs and 63 `(rlvl, max_progress,
+    max_quality, max_durability)` 4-tuples.
     """
     hf = holdout or HoldoutFilter.from_file(DEFAULT_HOLDOUT_PATH)
 
@@ -402,6 +402,56 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
             ],
         },
         {
+            "bucket_id": "b2_lv90_expert",
+            "title": "Lv90 Endwalker Expert (Hard Threshold & Collectable)",
+            "description": "Unseen Lv90 expert recipes covering 6.x hard-threshold (reqQ > 0) and collectable experts.",
+            "target_episodes": 40,
+            "cases": [
+                {
+                    "case_id": "b2_lv90_expert_hard_threshold_a",
+                    "recipe_id": 910251,
+                    "rlvl": 643,
+                    "job_level": 90,
+                    "max_progress": 7350,
+                    "max_quality": 16850,
+                    "max_durability": 60,
+                    "craftsmanship": 4040,
+                    "control": 4020,
+                    "max_cp": 700,
+                    "has_manipulation": True,
+                    "is_expert": True,
+                    "condition_model": "expert_no_robust_good_omen",
+                    "objective": "hard_threshold",
+                    "quality_tiers": [16850, 16850, 16850],
+                    "utility_weights": [0.0, 0.0, 0.0, 1.0],
+                    "speed_pref_u": 0.15,
+                    "duty_actions": [],
+                    "episodes": 24,
+                },
+                {
+                    "case_id": "b2_lv90_expert_collectable_b",
+                    "recipe_id": 910252,
+                    "rlvl": 621,
+                    "job_level": 90,
+                    "max_progress": 7650,
+                    "max_quality": 17400,
+                    "max_durability": 60,
+                    "craftsmanship": 3880,
+                    "control": 3820,
+                    "max_cp": 685,
+                    "has_manipulation": True,
+                    "is_expert": True,
+                    "condition_model": "expert_no_robust_centered_pliant",
+                    "objective": "collectable_tiers",
+                    "quality_tiers": [8800, 13200, 17400],
+                    "utility_weights": [0.0, 0.25, 0.30, 0.45],
+                    "speed_pref_u": 0.25,
+                    "duty_actions": [],
+                    "episodes": 16,
+                },
+            ],
+        },
+        {
             "bucket_id": "b3_trained_eye_final_appraisal",
             "title": "TrainedEye and FinalAppraisal Mechanics",
             "description": "Scenarios testing TrainedEye instant quality cap on lower-level recipes and FinalAppraisal progress clamping.",
@@ -468,56 +518,6 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
                     "utility_weights": [0.0, 0.0, 0.0, 1.0],
                     "speed_pref_u": 0.0,
                     "required_actions_probe": ["FinalAppraisal"],
-                    "duty_actions": [],
-                    "episodes": 20,
-                },
-            ],
-        },
-        {
-            "bucket_id": "b2_lv90_expert",
-            "title": "Lv90 Endwalker Expert (Hard Threshold & Collectable)",
-            "description": "Unseen Lv90 expert recipes covering 6.x hard-threshold (reqQ > 0) and collectable experts.",
-            "target_episodes": 40,
-            "cases": [
-                {
-                    "case_id": "b2_lv90_expert_hard_threshold_a",
-                    "recipe_id": 910251,
-                    "rlvl": 643,
-                    "job_level": 90,
-                    "max_progress": 7350,
-                    "max_quality": 16850,
-                    "max_durability": 60,
-                    "craftsmanship": 4040,
-                    "control": 4020,
-                    "max_cp": 700,
-                    "has_manipulation": True,
-                    "is_expert": True,
-                    "condition_model": "expert_no_robust_good_omen",
-                    "objective": "hard_threshold",
-                    "quality_tiers": [16850, 16850, 16850],
-                    "utility_weights": [0.0, 0.0, 0.0, 1.0],
-                    "speed_pref_u": 0.15,
-                    "duty_actions": [],
-                    "episodes": 20,
-                },
-                {
-                    "case_id": "b2_lv90_expert_collectable_b",
-                    "recipe_id": 910252,
-                    "rlvl": 621,
-                    "job_level": 90,
-                    "max_progress": 7650,
-                    "max_quality": 17400,
-                    "max_durability": 60,
-                    "craftsmanship": 3880,
-                    "control": 3820,
-                    "max_cp": 685,
-                    "has_manipulation": True,
-                    "is_expert": True,
-                    "condition_model": "expert_no_robust_centered_pliant",
-                    "objective": "collectable_tiers",
-                    "quality_tiers": [8800, 13200, 17400],
-                    "utility_weights": [0.0, 0.25, 0.30, 0.45],
-                    "speed_pref_u": 0.25,
                     "duty_actions": [],
                     "episodes": 20,
                 },
@@ -925,7 +925,7 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
             "bucket_id": "b8_8x_extrapolation_lv110",
             "title": "8.0 Extrapolation (Lv110, CP 900-1150, D90-100)",
             "description": "Forward-extrapolation recipes simulating 8.x Lv110 crafters with high CP (900-1150), high durability (90-100), and >80-step horizons.",
-            "target_episodes": 60,
+            "target_episodes": 40,
             "cases": [
                 {
                     "case_id": "b8_lv110_cp920_d90_hq",
@@ -945,7 +945,7 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
                     "utility_weights": [1.0, 0.0, 0.0, 0.0],
                     "speed_pref_u": 0.25,
                     "duty_actions": [],
-                    "episodes": 20,
+                    "episodes": 14,
                 },
                 {
                     "case_id": "b8_lv110_cp1040_d95_expert",
@@ -966,7 +966,7 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
                     "utility_weights": [0.0, 0.0, 0.0, 1.0],
                     "speed_pref_u": 0.0,
                     "duty_actions": [],
-                    "episodes": 20,
+                    "episodes": 13,
                 },
                 {
                     "case_id": "b8_lv110_cp1150_d100_long_tiers",
@@ -989,7 +989,7 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
                     "duty_actions": ["StellarSteadyHand", "MaterialMiracle"],
                     "stellar_steady_hand_charges": 2,
                     "material_miracle_charges": 1,
-                    "episodes": 20,
+                    "episodes": 13,
                 },
             ],
         },
@@ -1009,9 +1009,9 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
             )
         total_episodes += b_eps
 
-    if len(buckets) != 11 or total_episodes != 550:
+    if len(buckets) != 11 or total_episodes != 530:
         raise ValueError(
-            f"val_ood_v1 must have 11 buckets and 550 episodes, got {len(buckets)} / {total_episodes}"
+            f"val_ood_v1 must have 11 buckets and 530 episodes, got {len(buckets)} / {total_episodes}"
         )
 
     violations = hf.find_overlaps(all_cases)
@@ -1022,8 +1022,9 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
         "schema_version": 2,
         "name": "val_ood_v1",
         "description": (
-            "Deterministic 550-episode OOD validation suite spanning 11 unseen sub-buckets "
-            "(including Lv90 Expert and B4 split into RobustPlusSturdy / RobustOnly_pS0 / NoRobust) "
+            "Deterministic 530-episode OOD validation suite spanning 11 unseen sub-buckets "
+            "(aligned 1:1 with Rust ValOodBucket::ALL: Lv90 Expert + B4 split into "
+            "RobustPlusSturdy / RobustOnly_pS0 / NoRobust, Ext80Lv110 = 40) "
             "with strictly zero overlap against bench56_holdout.json."
         ),
         "master_seed": 20261227,

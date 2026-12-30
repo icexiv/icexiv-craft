@@ -1870,12 +1870,14 @@ fn sample_b2_lv80_90_historical_expert_task(
         let recipe_level = rng.gen_range_i32(611, 648) as u16;
         let base_progress = rng.gen_range_i32(190, 310) as u32;
         let base_quality = rng.gen_range_i32(215, 360) as u32;
-        let max_cp = rng.gen_range_i32(620, 735) as u16;
-        let dur_scale = (f32::from(max_durability) / 60.0).clamp(0.85, 1.25);
-        let cp_scale = (f32::from(max_cp) / 685.0).clamp(0.85, 1.15);
-        let tilde_p0 = rng.gen_range_f32(18.0, 40.0) * dur_scale.sqrt();
-        let tilde_q0 =
-            rng.gen_range_f32(52.0, 102.0) * (dur_scale * cp_scale).sqrt().clamp(0.85, 1.25);
+        let max_cp = rng.gen_range_i32(635, 735) as u16;
+        // Calibrate synthetic Lv90 expert upper tail jointly with (D/60, CP/700) into the
+        // real 6.x solvable envelope (tq in [55, 82]; hardest real 6.x is D70/CP705/tq=77.2).
+        let dur_scale = (f32::from(max_durability) / 60.0).clamp(0.88, 1.18);
+        let cp_scale = (f32::from(max_cp) / 700.0).clamp(0.90, 1.06);
+        let budget_scale = (dur_scale * cp_scale).sqrt();
+        let tilde_p0 = (rng.gen_range_f32(18.0, 34.0) * budget_scale).clamp(16.0, 38.0);
+        let tilde_q0 = (rng.gen_range_f32(55.0, 76.0) * budget_scale).clamp(55.0, 82.0);
         let max_quality = ((tilde_q0 * base_quality as f32).round() as u32).max(base_quality * 14);
         let raw_max_progress =
             ((tilde_p0 * base_progress as f32).round() as u32).max(base_progress * 5);

@@ -51,8 +51,9 @@ use crate::azshard::{
     AZSHARD_TOP_Q_K, AzShardHeader, AzShardReader, AzShardRecord, AzShardWriter,
 };
 use crate::curriculum_v1::{
-    CurriculumTaskV1, LevelTier, MechanicTags, is_b3_tight_cp_four_ball_standard_hq_task,
-    is_bucket4_hard_expert_task, is_normal_four_ball_top_tier_task, sample_curriculum_v1_task,
+    CurriculumTaskV1, LevelTier, MechanicTags, UtilityCorner,
+    is_b3_tight_cp_four_ball_standard_hq_task, is_bucket4_hard_expert_task,
+    is_normal_four_ball_top_tier_task, sample_curriculum_v1_task,
 };
 use crate::env::{MAX_EPISODE_STEPS, sample_next_state};
 use crate::features::{
@@ -4277,10 +4278,22 @@ fn eval_single_val_ood_case(
     let mut preds_u = Vec::with_capacity(32);
     let mut preds_s = Vec::with_capacity(32);
     let mut adv_before = Vec::with_capacity(32);
+    let mut step50_preds_u = Vec::new();
+    let req_q = if task.utility_corner == UtilityCorner::HardThreshold {
+        task.quality_tiers[0]
+    } else {
+        0
+    };
+    let req_q_episode = req_q > 0;
 
     let mut steps = 0usize;
     let mut adv_steps = 0usize;
     let mut sims_total = 0u64;
+    let mut solve_elapsed_us = 0u64;
+    let mut step50_steps = 0usize;
+    let mut step50_observe_steps = 0usize;
+    let mut step50_careful_obs_steps = 0usize;
+    let mut premature_byregot = false;
     let mut truncated = false;
 
     while !state.is_terminal(spec) {
@@ -4309,6 +4322,7 @@ fn eval_single_val_ood_case(
             ..ChancePuctConfig::default()
         };
         let search_seed = rng.next_u64();
+        let step_t0 = Instant::now();
         let Some(out) = chance_puct_search_v1_with_ctx(
             &state,
             task,
@@ -4321,12 +4335,23 @@ fn eval_single_val_ood_case(
         ) else {
             break;
         };
+        solve_elapsed_us += step_t0.elapsed().as_micros() as u64;
         preds_u.push(out.root_nn_u_raw);
         preds_s.push(out.root_nn_steps);
         adv_before.push(adv_steps);
         sims_total += u64::from(out.simulations);
 
         let act = out.best_action;
+        if steps >= 50 {
+            step50_steps += 1;
+            step50_preds_u.push(out.root_nn_u_raw);
+            if act == ExpertAction::Observe {
+                step50_observe_steps += 1;
+            } else if act == ExpertAction::CarefulObservation {
+                step50_careful_obs_steps += 1;
+            }
+        }
+        let pre_quality = state.quality;
         if act.advances_step() {
             adv_steps += 1;
         }
@@ -4335,9 +4360,17 @@ fn eval_single_val_ood_case(
         let Some(next_st) = sample_next_state(&state, spec, act, &mut rng) else {
             break;
         };
+        if req_q_episode
+            && pre_quality < req_q
+            && act == ExpertAction::ByregotsBlessing
+            && next_st.quality < req_q
+        {
+            premature_byregot = true;
+        }
         state = next_st;
     }
 
+    let broken = state.is_broken(spec);
     let completed = state.is_completed(spec) && !truncated;
     let utility = if completed {
         task.terminal_utility(&state)
@@ -4353,24 +4386,36 @@ fn eval_single_val_ood_case(
         let true_rem = adv_steps.saturating_sub(adv_before[i]) as f32;
         s_err_sum += f64::from((preds_s[i] - true_rem).abs());
     }
+    let step50_u_signed_err_sum: f64 = step50_preds_u.iter().map(|&p| f64::from(p - utility)).sum();
 
     ValOodEpisodeOutcome {
         case_index: case.case_index,
         bucket: case.bucket,
         completed,
+        broken,
+        truncated,
         full_goal,
         utility,
         steps,
         adv_steps,
         sims_total,
         elapsed_us: t0.elapsed().as_micros() as u64,
+        solve_elapsed_us,
         u_raw_abs_err_sum: u_err_sum,
         e_steps_abs_err_sum: s_err_sum,
         cal_samples: preds_u.len(),
+        e_steps_cal_samples: preds_s.len(),
+        step50_steps,
+        step50_u_signed_err_sum,
+        step50_u_cal_samples: step50_preds_u.len(),
+        step50_observe_steps,
+        step50_careful_obs_steps,
+        req_q_episode,
+        premature_byregot,
     }
 }
 
-/// Evaluate a [`PolicyValueOracle`] across the frozen 480-episode unseen OOD validation suite
+/// Evaluate a [`PolicyValueOracle`] across the frozen 530-episode unseen OOD validation suite
 /// (`val_ood_v1`) on a multi-threaded Rayon pool (`sims_per_step = 0` runs Pure Oracle +
 /// `ProgressFinishOracle` safe mask; `sims_per_step > 0` runs explicit Chance-Node PUCT).
 pub fn run_val_ood_v1_eval(
@@ -4396,9 +4441,15 @@ struct ActiveValOodCase<'a> {
     preds_u: Vec<f32>,
     preds_s: Vec<f32>,
     adv_before: Vec<usize>,
+    step50_preds_u: Vec<f32>,
     steps: usize,
     adv_steps: usize,
     sims_total: u64,
+    step50_steps: usize,
+    step50_observe_steps: usize,
+    step50_careful_obs_steps: usize,
+    req_q: u32,
+    premature_byregot: bool,
     truncated: bool,
 }
 
@@ -4413,6 +4464,11 @@ impl<'a> ActiveValOodCase<'a> {
             task.horizon_limit.is_some(),
         );
         let root_ctx = model.prepare_root_from_features(feat_ctx.root_template());
+        let req_q = if task.utility_corner == UtilityCorner::HardThreshold {
+            task.quality_tiers[0]
+        } else {
+            0
+        };
         Self {
             case,
             t0: Instant::now(),
@@ -4423,9 +4479,15 @@ impl<'a> ActiveValOodCase<'a> {
             preds_u: Vec::with_capacity(32),
             preds_s: Vec::with_capacity(32),
             adv_before: Vec::with_capacity(32),
+            step50_preds_u: Vec::new(),
             steps: 0,
             adv_steps: 0,
             sims_total: 0,
+            step50_steps: 0,
+            step50_observe_steps: 0,
+            step50_careful_obs_steps: 0,
+            req_q,
+            premature_byregot: false,
             truncated: false,
         }
     }
@@ -4437,6 +4499,16 @@ impl<'a> ActiveValOodCase<'a> {
         self.sims_total += u64::from(out.simulations);
 
         let act = out.best_action;
+        if self.steps >= 50 {
+            self.step50_steps += 1;
+            self.step50_preds_u.push(out.root_nn_u_raw);
+            if act == ExpertAction::Observe {
+                self.step50_observe_steps += 1;
+            } else if act == ExpertAction::CarefulObservation {
+                self.step50_careful_obs_steps += 1;
+            }
+        }
+        let pre_quality = self.state.quality;
         if act.advances_step() {
             self.adv_steps += 1;
         }
@@ -4447,6 +4519,13 @@ impl<'a> ActiveValOodCase<'a> {
         else {
             return false;
         };
+        if self.req_q > 0
+            && pre_quality < self.req_q
+            && act == ExpertAction::ByregotsBlessing
+            && next_st.quality < self.req_q
+        {
+            self.premature_byregot = true;
+        }
         self.state = next_st;
         true
     }
@@ -4454,6 +4533,7 @@ impl<'a> ActiveValOodCase<'a> {
     fn finalize(self) -> ValOodEpisodeOutcome {
         let task = &self.case.task;
         let spec = &task.spec;
+        let broken = self.state.is_broken(spec);
         let completed = self.state.is_completed(spec) && !self.truncated;
         let utility = if completed {
             task.terminal_utility(&self.state)
@@ -4468,19 +4548,36 @@ impl<'a> ActiveValOodCase<'a> {
             let true_rem = self.adv_steps.saturating_sub(self.adv_before[i]) as f32;
             s_err_sum += f64::from((self.preds_s[i] - true_rem).abs());
         }
+        let step50_u_signed_err_sum: f64 = self
+            .step50_preds_u
+            .iter()
+            .map(|&p| f64::from(p - utility))
+            .sum();
+        let elapsed_us = self.t0.elapsed().as_micros() as u64;
         ValOodEpisodeOutcome {
             case_index: self.case.case_index,
             bucket: self.case.bucket,
             completed,
+            broken,
+            truncated: self.truncated,
             full_goal,
             utility,
             steps: self.steps,
             adv_steps: self.adv_steps,
             sims_total: self.sims_total,
-            elapsed_us: self.t0.elapsed().as_micros() as u64,
+            elapsed_us,
+            solve_elapsed_us: elapsed_us,
             u_raw_abs_err_sum: u_err_sum,
             e_steps_abs_err_sum: s_err_sum,
             cal_samples: self.preds_u.len(),
+            e_steps_cal_samples: self.preds_s.len(),
+            step50_steps: self.step50_steps,
+            step50_u_signed_err_sum,
+            step50_u_cal_samples: self.step50_preds_u.len(),
+            step50_observe_steps: self.step50_observe_steps,
+            step50_careful_obs_steps: self.step50_careful_obs_steps,
+            req_q_episode: self.req_q > 0,
+            premature_byregot: self.premature_byregot,
         }
     }
 }
@@ -4757,8 +4854,10 @@ pub fn run_val_ood_v1_eval_with_options(
 /// wall-clock millisecond budgets across the frozen 530-episode 11-bucket `val_ood_v1` suite.
 ///
 /// Uses the exact production `ExpertSolverConfig` defaults (tree reuse + adaptive time +
-/// `ICXV` `c_scale = 0.30` via `effective_sh_det_config`). Set `episode_workers = 1` for
-/// strictly uncontended wall-clock measurements.
+/// `ICXV` `c_scale = 0.30` via `effective_sh_det_config`), persistently reusing one
+/// `ExpertOnlineSolver` instance per worker thread (`set_seed` + `reset_search_cache` per
+/// episode) to avoid repeated search-pool teardown and arena jitter. Set `episode_workers = 1`
+/// for strictly uncontended wall-clock and single-solver RSS measurements.
 pub fn run_val_ood_v1_prod_eval(
     weights_path: &Path,
     engine: ExpertSolverEngine,
@@ -4771,89 +4870,182 @@ pub fn run_val_ood_v1_prod_eval(
     let t0 = Instant::now();
     let workers = episode_workers.clamp(1, 64);
     let s_threads = search_threads.clamp(1, 16);
-    let run_case = |case: &ValOodCase| -> ValOodEpisodeOutcome {
-        let task = &case.task;
-        let mut spec = task.spec.clone();
-        spec.quality_tiers = task.quality_tiers;
-        spec.utility_weights = task.utility_weights;
-        let solver_cfg = ExpertSolverConfig {
+
+    let make_solver = || -> ExpertOnlineSolver {
+        let base_cfg = ExpertSolverConfig {
             budget_ms: budget_ms.max(1),
             num_threads: s_threads,
             top_k: 4,
-            seed: case.episode_seed ^ 0x9E37_79B9_7F4A_7C15,
-            speed_preference: SpeedPreferenceMode::Manual(task.step_cost_u.clamp(0.0, 1.0)),
-            max_steps_limit: task.horizon_limit,
             collectible_goal_mode: CollectibleGoalMode::MultiTier,
             ..ExpertSolverConfig::default()
         };
-        let solver = ExpertOnlineSolver::with_engine(engine, Some(Arc::clone(&eval)), solver_cfg);
-        let mut state = ExpertState::initial(&spec);
-        let mut rng = FastRng::new(case.episode_seed);
-        let mut steps = 0usize;
-        let mut adv_steps = 0usize;
-        let mut sims_total = 0u64;
-        let mut truncated = false;
-        let ep_t0 = Instant::now();
-
-        while !state.is_terminal(&spec) {
-            if let Some(h_lim) = task.horizon_limit
-                && adv_steps >= usize::from(h_lim)
-            {
-                truncated = true;
-                break;
-            }
-            if steps >= MAX_EPISODE_STEPS {
-                truncated = true;
-                break;
-            }
-            let out = solver.solve(&state, &spec);
-            sims_total += out.simulations;
-            let chosen = out.recommendations.first().map(|r| r.action).or_else(|| {
-                let (legal, legal_len, _, _) =
-                    legal_actions_and_mask(&state, &spec, &[true; NUM_ACTIONS]);
-                (legal_len > 0).then_some(legal[0])
-            });
-            let Some(act) = chosen else {
-                break;
-            };
-            if act.advances_step() {
-                adv_steps += 1;
-            }
-            steps += 1;
-            let Some(next_st) = sample_next_state(&state, &spec, act, &mut rng) else {
-                break;
-            };
-            state = next_st;
-        }
-
-        let completed = state.is_completed(&spec) && !truncated;
-        let utility = if completed {
-            task.terminal_utility(&state)
-        } else {
-            0.0
-        };
-        let full_goal = completed && task.reached_full_goal(&state);
-        ValOodEpisodeOutcome {
-            case_index: case.case_index,
-            bucket: case.bucket,
-            completed,
-            full_goal,
-            utility,
-            steps,
-            adv_steps,
-            sims_total,
-            elapsed_us: ep_t0.elapsed().as_micros() as u64,
-            u_raw_abs_err_sum: 0.0,
-            e_steps_abs_err_sum: 0.0,
-            cal_samples: 0,
-        }
+        ExpertOnlineSolver::with_engine(engine, Some(Arc::clone(&eval)), base_cfg)
     };
 
+    let run_case_with_solver =
+        |slot: &mut Option<ExpertOnlineSolver>, case: &ValOodCase| -> ValOodEpisodeOutcome {
+            let task = &case.task;
+            let mut spec = task.spec.clone();
+            spec.quality_tiers = task.quality_tiers;
+            spec.utility_weights = task.utility_weights;
+            let mut solver = slot
+                .take()
+                .expect("persistent worker ExpertOnlineSolver")
+                .with_speed_preference(SpeedPreferenceMode::Manual(
+                    task.step_cost_u.clamp(0.0, 1.0),
+                ))
+                .with_max_steps_limit(task.horizon_limit);
+            solver.set_seed(case.episode_seed ^ 0x9E37_79B9_7F4A_7C15);
+            solver.reset_search_cache();
+
+            let mut state = ExpertState::initial(&spec);
+            let mut rng = FastRng::new(case.episode_seed);
+            let mut preds_u = Vec::with_capacity(40);
+            let mut preds_s: Vec<Option<f32>> = Vec::with_capacity(40);
+            let mut adv_before = Vec::with_capacity(40);
+            let mut step50_preds_u = Vec::new();
+            let req_q = if task.utility_corner == UtilityCorner::HardThreshold {
+                task.quality_tiers[0]
+            } else {
+                0
+            };
+            let req_q_episode = req_q > 0;
+
+            let mut steps = 0usize;
+            let mut adv_steps = 0usize;
+            let mut sims_total = 0u64;
+            let mut solve_elapsed_us = 0u64;
+            let mut step50_steps = 0usize;
+            let mut step50_observe_steps = 0usize;
+            let mut step50_careful_obs_steps = 0usize;
+            let mut premature_byregot = false;
+            let mut truncated = false;
+            let ep_t0 = Instant::now();
+
+            while !state.is_terminal(&spec) {
+                if let Some(h_lim) = task.horizon_limit
+                    && adv_steps >= usize::from(h_lim)
+                {
+                    truncated = true;
+                    break;
+                }
+                if steps >= MAX_EPISODE_STEPS {
+                    truncated = true;
+                    break;
+                }
+                let out = solver.solve(&state, &spec);
+                sims_total += out.simulations;
+                solve_elapsed_us += out.elapsed_us;
+                let pred_u = if out.win_prob.is_finite() {
+                    out.win_prob
+                } else {
+                    0.0
+                };
+                preds_u.push(pred_u);
+                preds_s.push(out.expected_remaining_steps.filter(|s| s.is_finite()));
+                adv_before.push(adv_steps);
+
+                let chosen = out.recommendations.first().map(|r| r.action).or_else(|| {
+                    let (legal, legal_len, _, _) =
+                        legal_actions_and_mask(&state, &spec, &[true; NUM_ACTIONS]);
+                    (legal_len > 0).then_some(legal[0])
+                });
+                let Some(act) = chosen else {
+                    break;
+                };
+                if steps >= 50 {
+                    step50_steps += 1;
+                    step50_preds_u.push(pred_u);
+                    if act == ExpertAction::Observe {
+                        step50_observe_steps += 1;
+                    } else if act == ExpertAction::CarefulObservation {
+                        step50_careful_obs_steps += 1;
+                    }
+                }
+                let pre_quality = state.quality;
+                if act.advances_step() {
+                    adv_steps += 1;
+                }
+                steps += 1;
+                let Some(next_st) = sample_next_state(&state, &spec, act, &mut rng) else {
+                    break;
+                };
+                if req_q_episode
+                    && pre_quality < req_q
+                    && act == ExpertAction::ByregotsBlessing
+                    && next_st.quality < req_q
+                {
+                    premature_byregot = true;
+                }
+                state = next_st;
+            }
+
+            *slot = Some(solver);
+
+            let broken = state.is_broken(&spec);
+            let completed = state.is_completed(&spec) && !truncated;
+            let utility = if completed {
+                task.terminal_utility(&state)
+            } else {
+                0.0
+            };
+            let full_goal = completed && task.reached_full_goal(&state);
+
+            let mut u_err_sum = 0.0f64;
+            let mut s_err_sum = 0.0f64;
+            let mut s_cal_samples = 0usize;
+            for i in 0..preds_u.len() {
+                u_err_sum += f64::from((preds_u[i] - utility).abs());
+                if let Some(ps) = preds_s[i] {
+                    let true_rem = adv_steps.saturating_sub(adv_before[i]) as f32;
+                    s_err_sum += f64::from((ps - true_rem).abs());
+                    s_cal_samples += 1;
+                }
+            }
+            let step50_u_signed_err_sum: f64 =
+                step50_preds_u.iter().map(|&p| f64::from(p - utility)).sum();
+
+            ValOodEpisodeOutcome {
+                case_index: case.case_index,
+                bucket: case.bucket,
+                completed,
+                broken,
+                truncated,
+                full_goal,
+                utility,
+                steps,
+                adv_steps,
+                sims_total,
+                elapsed_us: ep_t0.elapsed().as_micros() as u64,
+                solve_elapsed_us,
+                u_raw_abs_err_sum: u_err_sum,
+                e_steps_abs_err_sum: s_err_sum,
+                cal_samples: preds_u.len(),
+                e_steps_cal_samples: s_cal_samples,
+                step50_steps,
+                step50_u_signed_err_sum,
+                step50_u_cal_samples: step50_preds_u.len(),
+                step50_observe_steps,
+                step50_careful_obs_steps,
+                req_q_episode,
+                premature_byregot,
+            }
+        };
+
     let outcomes: Vec<ValOodEpisodeOutcome> = if workers == 1 {
-        suite.iter().map(run_case).collect()
+        let mut solver_slot = Some(make_solver());
+        suite
+            .iter()
+            .map(|c| run_case_with_solver(&mut solver_slot, c))
+            .collect()
     } else {
         let pool = build_actor_thread_pool(workers);
-        pool.install(|| suite.par_iter().map(run_case).collect())
+        pool.install(|| {
+            suite
+                .par_iter()
+                .map_init(|| Some(make_solver()), run_case_with_solver)
+                .collect()
+        })
     };
     let wall_secs = t0.elapsed().as_secs_f64();
     Ok(aggregate_val_ood_report(&outcomes, wall_secs))

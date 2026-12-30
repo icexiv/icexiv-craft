@@ -236,7 +236,7 @@ fn make_synthetic_spec(
     spec
 }
 
-/// Build the complete frozen deterministic 480-episode unseen OOD validation suite (`val_ood_v1`).
+/// Build the complete frozen deterministic 530-episode unseen OOD validation suite (`val_ood_v1`).
 pub fn build_frozen_val_ood_v1() -> Vec<ValOodCase> {
     build_frozen_val_ood_v1_with_seed(VAL_OOD_V1_SEED, VAL_OOD_V1_EP_SEED)
 }
@@ -620,13 +620,20 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
             let max_dur = [55u16, 60, 65, 70][idx % 4];
             let bp = rng.gen_range_i32(205, 300) as u32;
             let bq = rng.gen_range_i32(230, 345) as u32;
-            let mut max_p = (rng.gen_range_f32(22.0, 37.0) * bp as f32).round() as u32;
-            let max_q = (rng.gen_range_f32(60.0, 96.0) * bq as f32).round() as u32;
             let max_cp = if idx % 3 == 0 {
-                rng.gen_range_i32(640, 680) as u16
+                rng.gen_range_i32(645, 685) as u16
             } else {
                 rng.gen_range_i32(685, 730) as u16
             };
+            // Calibrate synthetic Lv90 expert upper tail jointly with (D/60, CP/700) into the
+            // real 6.x solvable envelope (tq in [55, 82]; hardest real 6.x is D70/CP705/tq=77.2).
+            let dur_scale = (f32::from(max_dur) / 60.0).clamp(0.88, 1.18);
+            let cp_scale = (f32::from(max_cp) / 700.0).clamp(0.90, 1.06);
+            let budget_scale = (dur_scale * cp_scale).sqrt();
+            let tilde_p = (rng.gen_range_f32(20.0, 33.0) * budget_scale).clamp(18.0, 36.0);
+            let tilde_q = (rng.gen_range_f32(55.0, 76.0) * budget_scale).clamp(55.0, 82.0);
+            let mut max_p = (tilde_p * bp as f32).round() as u32;
+            let max_q = (tilde_q * bq as f32).round() as u32;
             let rlvl = [611u16, 621, 641, 642, 643, 644][idx % 6];
             loop {
                 max_p = sanitize_val_ood_synthetic_key(rlvl, max_p, max_q, max_dur);
@@ -1336,36 +1343,120 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
     cases
 }
 
+/// Read current process peak RSS (`VmHWM`) in MiB from `/proc/self/status` on Linux
+/// (pure safe Rust, zero unsafe code; returns `0.0` if unavailable).
+pub fn read_peak_rss_mib() -> f64 {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 0.0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kib = rest
+                .split_whitespace()
+                .next()
+                .and_then(|tok| tok.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            return kib / 1024.0;
+        }
+    }
+    0.0
+}
+
 /// Per-episode evaluation outcome collected on `val_ood_v1`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValOodEpisodeOutcome {
     pub case_index: usize,
     pub bucket: ValOodBucket,
     pub completed: bool,
+    #[serde(default)]
+    pub broken: bool,
+    #[serde(default)]
+    pub truncated: bool,
     pub full_goal: bool,
     pub utility: f32,
     pub steps: usize,
     pub adv_steps: usize,
     pub sims_total: u64,
+    /// Whole-episode wall-clock duration in microseconds.
     pub elapsed_us: u64,
+    /// Cumulative solver-reported per-step inference/search duration in microseconds.
+    #[serde(default)]
+    pub solve_elapsed_us: u64,
     pub u_raw_abs_err_sum: f64,
     pub e_steps_abs_err_sum: f64,
     pub cal_samples: usize,
+    /// Number of steps with finite predicted remaining steps (defaults to `cal_samples` if 0).
+    #[serde(default)]
+    pub e_steps_cal_samples: usize,
+    /// Number of decisions made at 0-based `step >= 50`.
+    #[serde(default)]
+    pub step50_steps: usize,
+    /// Sum of signed `(pred_u - true_utility)` over `step >= 50`.
+    #[serde(default)]
+    pub step50_u_signed_err_sum: f64,
+    /// Number of `step >= 50` value predictions contributing to `step50_u_signed_err_sum`.
+    #[serde(default)]
+    pub step50_u_cal_samples: usize,
+    /// Count of `Observe` actions taken at `step >= 50`.
+    #[serde(default)]
+    pub step50_observe_steps: usize,
+    /// Count of `CarefulObservation` actions taken at `step >= 50`.
+    #[serde(default)]
+    pub step50_careful_obs_steps: usize,
+    /// Whether this episode is a hard-threshold `reqQ > 0` recipe.
+    #[serde(default)]
+    pub req_q_episode: bool,
+    /// On `reqQ > 0` episodes: whether `ByregotsBlessing` was cast while `quality < reqQ`
+    /// and left `quality < reqQ` after clearing Inner Quiet.
+    #[serde(default)]
+    pub premature_byregot: bool,
 }
 
-/// Aggregated metrics for a single bucket or the entire 480-episode suite.
+/// Aggregated metrics for a single bucket or the entire 530-episode suite.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ValOodBucketMetrics {
     pub label: String,
     pub episodes: usize,
     pub completion_rate: f32,
     pub full_goal_rate: f32,
+    #[serde(default)]
+    pub breaks: usize,
+    #[serde(default)]
+    pub break_rate: f32,
+    #[serde(default)]
+    pub timeouts: usize,
+    #[serde(default)]
+    pub timeout_rate: f32,
     pub mean_steps: f32,
     pub mean_adv_steps: f32,
     pub mean_utility: f32,
     pub u_raw_mae: f32,
     pub e_steps_mae: f32,
     pub mean_sims_per_step: f32,
+    /// Mean solver-reported milliseconds per step (`solve_elapsed_us / (steps * 1000)`).
+    #[serde(default)]
+    pub mean_ms_per_step: f32,
+    /// Total decisions made at 0-based `step >= 50`.
+    #[serde(default)]
+    pub step50_steps: usize,
+    /// Signed mean `(pred_u - true_utility)` at `step >= 50`.
+    #[serde(default)]
+    pub step50_u_bias: f32,
+    /// Share of `Observe` actions at `step >= 50`.
+    #[serde(default)]
+    pub step50_obs_rate: f32,
+    /// Share of `CarefulObservation` actions at `step >= 50`.
+    #[serde(default)]
+    pub step50_careful_obs_rate: f32,
+    /// Number of hard-threshold `reqQ > 0` episodes in this bucket.
+    #[serde(default)]
+    pub req_q_episodes: usize,
+    /// Number of `reqQ > 0` episodes with premature `ByregotsBlessing`.
+    #[serde(default)]
+    pub premature_byregot_episodes: usize,
+    /// `premature_byregot_episodes / req_q_episodes` (0.0 when `req_q_episodes == 0`).
+    #[serde(default)]
+    pub premature_byregot_rate: f32,
 }
 
 /// Complete per-bucket + overall `val_ood_v1` evaluation report.
@@ -1376,6 +1467,9 @@ pub struct ValOodReport {
     pub total_sims: u64,
     pub wall_secs: f64,
     pub sims_per_sec: f64,
+    /// Process peak RSS (`VmHWM`) in MiB captured at report aggregation time.
+    #[serde(default)]
+    pub peak_rss_mib: f64,
 }
 
 fn aggregate_slice(label: &str, items: &[&ValOodEpisodeOutcome]) -> ValOodBucketMetrics {
@@ -1389,19 +1483,57 @@ fn aggregate_slice(label: &str, items: &[&ValOodEpisodeOutcome]) -> ValOodBucket
     let nf = n as f64;
     let comp = items.iter().filter(|e| e.completed).count() as f64;
     let full = items.iter().filter(|e| e.full_goal).count() as f64;
+    let breaks = items.iter().filter(|e| e.broken).count();
+    let timeouts = items.iter().filter(|e| e.truncated).count();
     let steps_sum: usize = items.iter().map(|e| e.steps).sum();
     let adv_sum: usize = items.iter().map(|e| e.adv_steps).sum();
     let util_sum: f64 = items.iter().map(|e| f64::from(e.utility)).sum();
     let sims_sum: u64 = items.iter().map(|e| e.sims_total).sum();
+    let solve_us_sum: u64 = items
+        .iter()
+        .map(|e| {
+            if e.solve_elapsed_us > 0 {
+                e.solve_elapsed_us
+            } else {
+                e.elapsed_us
+            }
+        })
+        .sum();
     let u_err_sum: f64 = items.iter().map(|e| e.u_raw_abs_err_sum).sum();
     let s_err_sum: f64 = items.iter().map(|e| e.e_steps_abs_err_sum).sum();
     let cal_n: usize = items.iter().map(|e| e.cal_samples).sum();
+    let s_cal_n: usize = items
+        .iter()
+        .map(|e| {
+            if e.e_steps_cal_samples > 0 {
+                e.e_steps_cal_samples
+            } else if e.e_steps_abs_err_sum > 0.0 {
+                e.cal_samples
+            } else {
+                0
+            }
+        })
+        .sum();
+    let step50_steps: usize = items.iter().map(|e| e.step50_steps).sum();
+    let step50_u_bias_sum: f64 = items.iter().map(|e| e.step50_u_signed_err_sum).sum();
+    let step50_u_cal_n: usize = items.iter().map(|e| e.step50_u_cal_samples).sum();
+    let step50_obs_sum: usize = items.iter().map(|e| e.step50_observe_steps).sum();
+    let step50_cobs_sum: usize = items.iter().map(|e| e.step50_careful_obs_steps).sum();
+    let req_q_episodes = items.iter().filter(|e| e.req_q_episode).count();
+    let premature_byregot_episodes = items
+        .iter()
+        .filter(|e| e.req_q_episode && e.premature_byregot)
+        .count();
 
     ValOodBucketMetrics {
         label: label.to_string(),
         episodes: n,
         completion_rate: (comp / nf) as f32,
         full_goal_rate: (full / nf) as f32,
+        breaks,
+        break_rate: (breaks as f64 / nf) as f32,
+        timeouts,
+        timeout_rate: (timeouts as f64 / nf) as f32,
         mean_steps: (steps_sum as f64 / nf) as f32,
         mean_adv_steps: (adv_sum as f64 / nf) as f32,
         mean_utility: (util_sum / nf) as f32,
@@ -1410,13 +1542,41 @@ fn aggregate_slice(label: &str, items: &[&ValOodEpisodeOutcome]) -> ValOodBucket
         } else {
             0.0
         },
-        e_steps_mae: if cal_n > 0 {
-            (s_err_sum / cal_n as f64) as f32
+        e_steps_mae: if s_cal_n > 0 {
+            (s_err_sum / s_cal_n as f64) as f32
         } else {
             0.0
         },
         mean_sims_per_step: if steps_sum > 0 {
             (sims_sum as f64 / steps_sum as f64) as f32
+        } else {
+            0.0
+        },
+        mean_ms_per_step: if steps_sum > 0 {
+            (solve_us_sum as f64 / (steps_sum as f64 * 1000.0)) as f32
+        } else {
+            0.0
+        },
+        step50_steps,
+        step50_u_bias: if step50_u_cal_n > 0 {
+            (step50_u_bias_sum / step50_u_cal_n as f64) as f32
+        } else {
+            0.0
+        },
+        step50_obs_rate: if step50_steps > 0 {
+            (step50_obs_sum as f64 / step50_steps as f64) as f32
+        } else {
+            0.0
+        },
+        step50_careful_obs_rate: if step50_steps > 0 {
+            (step50_cobs_sum as f64 / step50_steps as f64) as f32
+        } else {
+            0.0
+        },
+        req_q_episodes,
+        premature_byregot_episodes,
+        premature_byregot_rate: if req_q_episodes > 0 {
+            (premature_byregot_episodes as f64 / req_q_episodes as f64) as f32
         } else {
             0.0
         },
@@ -1439,57 +1599,87 @@ pub fn aggregate_val_ood_report(outcomes: &[ValOodEpisodeOutcome], wall_secs: f6
     } else {
         0.0
     };
+    let peak_rss_mib = read_peak_rss_mib();
     ValOodReport {
         overall,
         buckets,
         total_sims,
         wall_secs,
         sims_per_sec,
+        peak_rss_mib,
     }
 }
 
 impl ValOodReport {
-    /// Render a readable per-bucket summary table (completion / full-goal / steps / utility / MAE).
+    /// Render a readable per-bucket summary table (completion / full-goal / breaks / timeouts /
+    /// steps / utility / ms/step / U_MAE / S_MAE / step>=50 bias & Observe / premature Byregot).
     pub fn format_table(&self) -> String {
         let mut s = String::new();
         let _ = writeln!(
             s,
-            "{:<30} | {:>4} | {:>7} | {:>7} | {:>6} | {:>7} | {:>7} | {:>7}",
-            "Bucket", "Eps", "Comp%", "Full%", "Steps", "Util", "U_MAE", "S_MAE"
+            "{:<30} | {:>4} | {:>7} | {:>7} | {:>3} | {:>3} | {:>6} | {:>7} | {:>6} | {:>7} | {:>6} | {:>7} | {:>7} | {:>6}",
+            "Bucket",
+            "Eps",
+            "Comp%",
+            "Full%",
+            "Brk",
+            "TO",
+            "Steps",
+            "Util",
+            "ms/st",
+            "U_MAE",
+            "S_MAE",
+            "s50Bias",
+            "s50Obs%",
+            "PreByr"
         );
-        let _ = writeln!(s, "{}", "-".repeat(95));
+        let _ = writeln!(s, "{}", "-".repeat(144));
         for b in &self.buckets {
             let _ = writeln!(
                 s,
-                "{:<30} | {:>4} | {:>6.2}% | {:>6.2}% | {:>6.2} | {:>7.4} | {:>7.4} | {:>7.2}",
+                "{:<30} | {:>4} | {:>6.2}% | {:>6.2}% | {:>3} | {:>3} | {:>6.2} | {:>7.4} | {:>6.2} | {:>7.4} | {:>6.2} | {:>+7.4} | {:>6.2}% | {:>2}/{:<3}",
                 b.label,
                 b.episodes,
                 b.completion_rate * 100.0,
                 b.full_goal_rate * 100.0,
+                b.breaks,
+                b.timeouts,
                 b.mean_steps,
                 b.mean_utility,
+                b.mean_ms_per_step,
                 b.u_raw_mae,
                 b.e_steps_mae,
+                b.step50_u_bias,
+                b.step50_obs_rate * 100.0,
+                b.premature_byregot_episodes,
+                b.req_q_episodes,
             );
         }
-        let _ = writeln!(s, "{}", "-".repeat(95));
+        let _ = writeln!(s, "{}", "-".repeat(144));
         let o = &self.overall;
         let _ = writeln!(
             s,
-            "{:<30} | {:>4} | {:>6.2}% | {:>6.2}% | {:>6.2} | {:>7.4} | {:>7.4} | {:>7.2}",
+            "{:<30} | {:>4} | {:>6.2}% | {:>6.2}% | {:>3} | {:>3} | {:>6.2} | {:>7.4} | {:>6.2} | {:>7.4} | {:>6.2} | {:>+7.4} | {:>6.2}% | {:>2}/{:<3}",
             o.label,
             o.episodes,
             o.completion_rate * 100.0,
             o.full_goal_rate * 100.0,
+            o.breaks,
+            o.timeouts,
             o.mean_steps,
             o.mean_utility,
+            o.mean_ms_per_step,
             o.u_raw_mae,
             o.e_steps_mae,
+            o.step50_u_bias,
+            o.step50_obs_rate * 100.0,
+            o.premature_byregot_episodes,
+            o.req_q_episodes,
         );
         let _ = writeln!(
             s,
-            "Total sims: {} | Wall: {:.2}s | Throughput: {:.0} sims/s",
-            self.total_sims, self.wall_secs, self.sims_per_sec
+            "Total sims: {} | Wall: {:.2}s | Throughput: {:.0} sims/s | Peak RSS: {:.2} MiB",
+            self.total_sims, self.wall_secs, self.sims_per_sec, self.peak_rss_mib
         );
         s
     }
@@ -1720,6 +1910,19 @@ mod tests {
             lv90_hard_cnt, 24,
             "Lv90Expert must include 24 hard-threshold reqQ > 0 cases"
         );
+        // Synthetic Lv90 expert upper tail must stay inside real 6.x solvable envelope (tq <= 82.5)
+        for c in suite_a
+            .iter()
+            .filter(|c| c.bucket == ValOodBucket::Lv90Expert)
+        {
+            if c.task.wing == crate::curriculum_v1::CurriculumWing::WingBSynthetic {
+                let tq = c.task.spec.max_quality as f32 / c.task.spec.base_quality.max(1) as f32;
+                assert!(
+                    (54.0..=82.5).contains(&tq),
+                    "Lv90Expert synthetic tq={tq:.2} out of calibrated 6.x envelope [54.0, 82.5]"
+                );
+            }
+        }
 
         // Verify Bucket 7 has 30 paired same-seed contrast episodes
         let b7: Vec<&ValOodCase> = suite_a
@@ -1743,41 +1946,101 @@ mod tests {
         let outcomes = vec![
             ValOodEpisodeOutcome {
                 case_index: 0,
-                bucket: ValOodBucket::Lv50To64NoManip,
+                bucket: ValOodBucket::Lv90Expert,
                 completed: true,
+                broken: false,
+                truncated: false,
                 full_goal: true,
                 utility: 1.0,
                 steps: 14,
                 adv_steps: 14,
                 sims_total: 1400,
                 elapsed_us: 1000,
+                solve_elapsed_us: 14_000,
                 u_raw_abs_err_sum: 1.4,
                 e_steps_abs_err_sum: 28.0,
                 cal_samples: 14,
+                e_steps_cal_samples: 14,
+                step50_steps: 0,
+                step50_u_signed_err_sum: 0.0,
+                step50_u_cal_samples: 0,
+                step50_observe_steps: 0,
+                step50_careful_obs_steps: 0,
+                req_q_episode: true,
+                premature_byregot: false,
             },
             ValOodEpisodeOutcome {
                 case_index: 1,
-                bucket: ValOodBucket::Ext80Lv110,
-                completed: true,
+                bucket: ValOodBucket::Lv90Expert,
+                completed: false,
+                broken: true,
+                truncated: false,
                 full_goal: false,
-                utility: 0.5,
-                steps: 20,
-                adv_steps: 19,
-                sims_total: 2000,
+                utility: 0.0,
+                steps: 55,
+                adv_steps: 52,
+                sims_total: 5500,
                 elapsed_us: 2000,
-                u_raw_abs_err_sum: 4.0,
-                e_steps_abs_err_sum: 60.0,
-                cal_samples: 20,
+                solve_elapsed_us: 110_000,
+                u_raw_abs_err_sum: 11.0,
+                e_steps_abs_err_sum: 55.0,
+                cal_samples: 55,
+                e_steps_cal_samples: 55,
+                step50_steps: 5,
+                step50_u_signed_err_sum: 1.25,
+                step50_u_cal_samples: 5,
+                step50_observe_steps: 2,
+                step50_careful_obs_steps: 1,
+                req_q_episode: true,
+                premature_byregot: true,
+            },
+            ValOodEpisodeOutcome {
+                case_index: 2,
+                bucket: ValOodBucket::Ext80Lv110,
+                completed: false,
+                broken: false,
+                truncated: true,
+                full_goal: false,
+                utility: 0.0,
+                steps: 85,
+                adv_steps: 80,
+                sims_total: 8500,
+                elapsed_us: 3000,
+                solve_elapsed_us: 170_000,
+                u_raw_abs_err_sum: 17.0,
+                e_steps_abs_err_sum: 85.0,
+                cal_samples: 85,
+                e_steps_cal_samples: 85,
+                step50_steps: 35,
+                step50_u_signed_err_sum: 3.5,
+                step50_u_cal_samples: 35,
+                step50_observe_steps: 7,
+                step50_careful_obs_steps: 0,
+                req_q_episode: false,
+                premature_byregot: false,
             },
         ];
         let rep = aggregate_val_ood_report(&outcomes, 0.5);
-        assert_eq!(rep.overall.episodes, 2);
-        assert!((rep.overall.completion_rate - 1.0).abs() < 1e-6);
-        assert!((rep.overall.full_goal_rate - 0.5).abs() < 1e-6);
-        assert!((rep.overall.mean_utility - 0.75).abs() < 1e-6);
-        assert_eq!(rep.total_sims, 3400);
+        assert_eq!(rep.overall.episodes, 3);
+        assert_eq!(rep.overall.breaks, 1);
+        assert_eq!(rep.overall.timeouts, 1);
+        assert!((rep.overall.break_rate - 1.0 / 3.0).abs() < 1e-5);
+        assert!((rep.overall.timeout_rate - 1.0 / 3.0).abs() < 1e-5);
+        // solve_elapsed_us_sum = 294_000 us over 154 steps => 1.90909 ms/step
+        assert!((rep.overall.mean_ms_per_step - (294.0 / 154.0)).abs() < 1e-4);
+        assert_eq!(rep.overall.step50_steps, 40);
+        assert!((rep.overall.step50_u_bias - (4.75 / 40.0)).abs() < 1e-5);
+        assert!((rep.overall.step50_obs_rate - (9.0 / 40.0)).abs() < 1e-5);
+        assert!((rep.overall.step50_careful_obs_rate - (1.0 / 40.0)).abs() < 1e-5);
+        assert_eq!(rep.overall.req_q_episodes, 2);
+        assert_eq!(rep.overall.premature_byregot_episodes, 1);
+        assert!((rep.overall.premature_byregot_rate - 0.5).abs() < 1e-5);
+        assert_eq!(rep.total_sims, 15_400);
+        #[cfg(target_os = "linux")]
+        assert!(rep.peak_rss_mib > 0.0);
         let table = rep.format_table();
         assert!(table.contains("OVERALL (530)"));
-        assert!(table.contains("1_Lv50-64无掌握边界"));
+        assert!(table.contains("Peak RSS:"));
+        assert!(table.contains("PreByr"));
     }
 }

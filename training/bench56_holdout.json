@@ -1,9 +1,12 @@
 {
-  "schema_version": 1,
-  "description": "Zero-leakage holdout blacklist derived read-only from craft-solver-bench recipes_2x_to_7x.json (56 benchmark recipes + equivalent same-parameter Waterway recipe IDs 38246..38253 + all (rlvl, max_progress, max_quality, max_durability) 4-tuples).",
+  "schema_version": 2,
+  "description": "Zero-leakage holdout blacklist derived read-only from craft-solver-bench recipes_2x_to_7x.json (45 single-craft) + cosmic_missions_7x.json (10 WKSMissionUnit missions / 14 recipes) + legacy 56/57th recipe (37986 flag=1491) + equivalent Waterway IDs 38246..38253 + all (rlvl, max_progress, max_quality, max_durability) 4-tuples.",
   "source_dataset": "craft-solver-bench/dataset/recipes_2x_to_7x.json",
-  "source_sha256": "a05a73e8520825ccbe39925c28d248b1de4e7cdffa4a0d35e1f4523362d77c86",
-  "bench_recipe_count": 56,
+  "source_sha256": "1c1a3fc61b8d5aa6b27e23d5e77d4882b21360604f28668fe200e331f9b7addc",
+  "cosmic_dataset": "craft-solver-bench/dataset/cosmic_missions_7x.json",
+  "cosmic_sha256": "62ba484bc1c06588370363664056b365a34bc75bb4d908a588a824514f90610d",
+  "bench_recipe_count": 45,
+  "cosmic_recipe_count": 14,
   "bench_recipe_ids": [
     1395,
     1436,
@@ -46,21 +49,26 @@
     35830,
     35959,
     36088,
-    36193,
-    36205,
-    36227,
-    36992,
-    37002,
-    37006,
     37430,
-    37520,
-    37531,
     37834,
-    37984,
-    38199,
-    38200,
     38243,
     38247
+  ],
+  "cosmic_recipe_ids": [
+    36205,
+    36206,
+    36999,
+    37005,
+    37006,
+    37520,
+    37526,
+    37527,
+    37530,
+    37531,
+    37984,
+    38198,
+    38199,
+    38200
   ],
   "equivalent_recipe_ids": [
     38246,
@@ -116,15 +124,23 @@
     36088,
     36193,
     36205,
+    36206,
     36227,
     36992,
+    36999,
     37002,
+    37005,
     37006,
     37430,
     37520,
+    37526,
+    37527,
+    37530,
     37531,
     37834,
     37984,
+    37986,
+    38198,
     38199,
     38200,
     38243,
@@ -385,6 +401,12 @@
       70
     ],
     [
+      723,
+      4200,
+      14600,
+      65
+    ],
+    [
       728,
       9700,
       17300,
@@ -401,6 +423,12 @@
       4700,
       14900,
       20
+    ],
+    [
+      743,
+      9500,
+      24000,
+      60
     ],
     [
       748,
@@ -428,9 +456,33 @@
     ],
     [
       755,
+      8900,
+      23000,
+      40
+    ],
+    [
+      755,
       12000,
       32300,
       65
+    ],
+    [
+      757,
+      7500,
+      21000,
+      35
+    ],
+    [
+      757,
+      9800,
+      27900,
+      50
+    ],
+    [
+      759,
+      9000,
+      23000,
+      50
     ],
     [
       759,
@@ -455,6 +507,18 @@
       7600,
       21100,
       55
+    ],
+    [
+      772,
+      7700,
+      26000,
+      50
+    ],
+    [
+      773,
+      7800,
+      25100,
+      60
     ],
     [
       774,
@@ -484,7 +548,8 @@
       "max_quality": 2000,
       "max_durability": 80,
       "category": "normal",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 1436,
@@ -494,7 +559,8 @@
       "max_quality": 2500,
       "max_durability": 80,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 1506,
@@ -504,7 +570,8 @@
       "max_quality": 2200,
       "max_durability": 80,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 3498,
@@ -514,7 +581,8 @@
       "max_quality": 3600,
       "max_durability": 80,
       "category": "normal",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 3558,
@@ -524,7 +592,8 @@
       "max_quality": 4200,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 4376,
@@ -534,7 +603,8 @@
       "max_quality": 4600,
       "max_durability": 80,
       "category": "normal",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 5166,
@@ -544,7 +614,8 @@
       "max_quality": 7200,
       "max_durability": 80,
       "category": "normal",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 6118,
@@ -554,7 +625,8 @@
       "max_quality": 12000,
       "max_durability": 80,
       "category": "normal",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 30266,
@@ -564,7 +636,8 @@
       "max_quality": 2750,
       "max_durability": 80,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 30887,
@@ -574,7 +647,8 @@
       "max_quality": 2900,
       "max_durability": 80,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 30977,
@@ -584,7 +658,8 @@
       "max_quality": 2900,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 31095,
@@ -594,7 +669,8 @@
       "max_quality": 2800,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 31165,
@@ -604,7 +680,8 @@
       "max_quality": 2700,
       "max_durability": 70,
       "category": "normal",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 31347,
@@ -614,7 +691,8 @@
       "max_quality": 3300,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 31866,
@@ -624,7 +702,8 @@
       "max_quality": 3390,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 31987,
@@ -634,7 +713,8 @@
       "max_quality": 3800,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 32339,
@@ -644,7 +724,8 @@
       "max_quality": 4800,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 32555,
@@ -654,7 +735,8 @@
       "max_quality": 5200,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 33073,
@@ -664,7 +746,8 @@
       "max_quality": 6100,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 33379,
@@ -674,7 +757,8 @@
       "max_quality": 7900,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 33753,
@@ -684,7 +768,8 @@
       "max_quality": 12323,
       "max_durability": 60,
       "category": "expert_ishgard",
-      "objective_type": "collectable_tiers"
+      "objective_type": "collectable_tiers",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 33801,
@@ -694,7 +779,8 @@
       "max_quality": 8500,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 34415,
@@ -704,7 +790,8 @@
       "max_quality": 15656,
       "max_durability": 50,
       "category": "expert_ishgard",
-      "objective_type": "collectable_tiers"
+      "objective_type": "collectable_tiers",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 34473,
@@ -714,7 +801,8 @@
       "max_quality": 15474,
       "max_durability": 55,
       "category": "expert_ishgard",
-      "objective_type": "collectable_tiers"
+      "objective_type": "collectable_tiers",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 34481,
@@ -724,7 +812,8 @@
       "max_quality": 9500,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 34603,
@@ -734,7 +823,8 @@
       "max_quality": 14321,
       "max_durability": 55,
       "category": "expert_resplendent",
-      "objective_type": "collectable_tiers"
+      "objective_type": "collectable_tiers",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 34611,
@@ -744,7 +834,8 @@
       "max_quality": 14854,
       "max_durability": 55,
       "category": "expert_resplendent",
-      "objective_type": "collectable_tiers"
+      "objective_type": "collectable_tiers",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 34619,
@@ -754,7 +845,8 @@
       "max_quality": 16156,
       "max_durability": 60,
       "category": "expert_resplendent",
-      "objective_type": "collectable_tiers"
+      "objective_type": "collectable_tiers",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 34800,
@@ -764,7 +856,8 @@
       "max_quality": 10920,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 35026,
@@ -774,7 +867,8 @@
       "max_quality": 12628,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 35409,
@@ -784,7 +878,8 @@
       "max_quality": 11154,
       "max_durability": 60,
       "category": "expert_splendorous",
-      "objective_type": "collectable_tiers"
+      "objective_type": "collectable_tiers",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 35491,
@@ -794,7 +889,8 @@
       "max_quality": 17240,
       "max_durability": 60,
       "category": "expert_splendorous",
-      "objective_type": "hard_threshold"
+      "objective_type": "hard_threshold",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 35499,
@@ -804,7 +900,8 @@
       "max_quality": 14040,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 35608,
@@ -814,7 +911,8 @@
       "max_quality": 13050,
       "max_durability": 60,
       "category": "expert_splendorous",
-      "objective_type": "collectable_tiers"
+      "objective_type": "collectable_tiers",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 35683,
@@ -824,7 +922,8 @@
       "max_quality": 15368,
       "max_durability": 60,
       "category": "expert_splendorous",
-      "objective_type": "collectable_tiers"
+      "objective_type": "collectable_tiers",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 35691,
@@ -834,7 +933,8 @@
       "max_quality": 16308,
       "max_durability": 60,
       "category": "expert_splendorous",
-      "objective_type": "collectable_tiers"
+      "objective_type": "collectable_tiers",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 35699,
@@ -844,7 +944,8 @@
       "max_quality": 20066,
       "max_durability": 70,
       "category": "expert_splendorous",
-      "objective_type": "hard_threshold"
+      "objective_type": "hard_threshold",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 35829,
@@ -854,7 +955,8 @@
       "max_quality": 12000,
       "max_durability": 80,
       "category": "normal",
-      "objective_type": "collectable_tiers"
+      "objective_type": "collectable_tiers",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 35830,
@@ -864,7 +966,8 @@
       "max_quality": 16500,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 35959,
@@ -874,7 +977,8 @@
       "max_quality": 17600,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 36088,
@@ -884,7 +988,8 @@
       "max_quality": 18700,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 36193,
@@ -893,18 +998,31 @@
       "max_progress": 8500,
       "max_quality": 14000,
       "max_durability": 80,
-      "category": "cosmic_normal",
-      "objective_type": "cosmic_collectable"
+      "category": "legacy_cosmic_holdout",
+      "objective_type": "cosmic_collectable",
+      "source": "legacy_bench57"
     },
     {
       "recipe_id": 36205,
-      "id": "dt_7_21_cosmic_moon_explus_20d",
+      "id": "dt_7_21_sinus_u31_chain_mm1_r36205",
       "rlvl": 742,
       "max_progress": 4700,
       "max_quality": 14900,
       "max_durability": 20,
-      "category": "cosmic_expert",
-      "objective_type": "hard_threshold"
+      "category": "sequential_chain",
+      "objective_type": "hard_threshold",
+      "source": "cosmic_missions_7x"
+    },
+    {
+      "recipe_id": 36206,
+      "id": "dt_7_21_sinus_u31_chain_mm1_r36206",
+      "rlvl": 743,
+      "max_progress": 9500,
+      "max_quality": 24000,
+      "max_durability": 60,
+      "category": "sequential_chain",
+      "objective_type": "hq_max_quality",
+      "source": "cosmic_missions_7x"
     },
     {
       "recipe_id": 36227,
@@ -913,8 +1031,9 @@
       "max_progress": 11400,
       "max_quality": 29800,
       "max_durability": 70,
-      "category": "cosmic_expert",
-      "objective_type": "hard_threshold"
+      "category": "legacy_cosmic_holdout",
+      "objective_type": "cosmic_collectable",
+      "source": "legacy_bench57"
     },
     {
       "recipe_id": 36992,
@@ -923,8 +1042,20 @@
       "max_progress": 7200,
       "max_quality": 24100,
       "max_durability": 80,
-      "category": "cosmic_normal",
-      "objective_type": "cosmic_collectable"
+      "category": "legacy_cosmic_holdout",
+      "objective_type": "cosmic_collectable",
+      "source": "legacy_bench57"
+    },
+    {
+      "recipe_id": 36999,
+      "id": "dt_7_31_phaenna_u582_multi_mm1_r36999",
+      "rlvl": 723,
+      "max_progress": 4200,
+      "max_quality": 14600,
+      "max_durability": 65,
+      "category": "limited_multi",
+      "objective_type": "cosmic_collectable",
+      "source": "cosmic_missions_7x"
     },
     {
       "recipe_id": 37002,
@@ -933,18 +1064,31 @@
       "max_progress": 10200,
       "max_quality": 27900,
       "max_durability": 55,
-      "category": "cosmic_expert",
-      "objective_type": "cosmic_collectable"
+      "category": "legacy_cosmic_holdout",
+      "objective_type": "cosmic_collectable",
+      "source": "legacy_bench57"
+    },
+    {
+      "recipe_id": 37005,
+      "id": "dt_7_31_phaenna_u586_chain_mm1_zero_retry_r37005",
+      "rlvl": 755,
+      "max_progress": 8900,
+      "max_quality": 23000,
+      "max_durability": 40,
+      "category": "sequential_chain",
+      "objective_type": "hard_threshold",
+      "source": "cosmic_missions_7x"
     },
     {
       "recipe_id": 37006,
-      "id": "dt_7_31_cosmic_phaenna_explus_iii",
+      "id": "dt_7_31_phaenna_u586_chain_mm1_zero_retry_r37006",
       "rlvl": 755,
       "max_progress": 12000,
       "max_quality": 32300,
       "max_durability": 65,
-      "category": "cosmic_expert",
-      "objective_type": "hard_threshold"
+      "category": "sequential_chain",
+      "objective_type": "hard_threshold",
+      "source": "cosmic_missions_7x"
     },
     {
       "recipe_id": 37430,
@@ -954,27 +1098,63 @@
       "max_quality": 19000,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 37520,
-      "id": "dt_7_41_cosmic_oizys_ex_ssh1",
+      "id": "dt_7_41_oizys_u1060_multi_ssh1_r37520",
       "rlvl": 728,
       "max_progress": 9700,
       "max_quality": 17300,
       "max_durability": 70,
-      "category": "cosmic_expert",
-      "objective_type": "cosmic_collectable"
+      "category": "limited_multi",
+      "objective_type": "cosmic_collectable",
+      "source": "cosmic_missions_7x"
+    },
+    {
+      "recipe_id": 37526,
+      "id": "dt_7_41_oizys_u1065_chain_ssh1_r37526",
+      "rlvl": 757,
+      "max_progress": 7500,
+      "max_quality": 21000,
+      "max_durability": 35,
+      "category": "sequential_chain",
+      "objective_type": "hard_threshold",
+      "source": "cosmic_missions_7x"
+    },
+    {
+      "recipe_id": 37527,
+      "id": "dt_7_41_oizys_u1065_chain_ssh1_r37527",
+      "rlvl": 757,
+      "max_progress": 9800,
+      "max_quality": 27900,
+      "max_durability": 50,
+      "category": "sequential_chain",
+      "objective_type": "cosmic_collectable",
+      "source": "cosmic_missions_7x"
+    },
+    {
+      "recipe_id": 37530,
+      "id": "dt_7_41_oizys_u1067_chain_ssh1_zero_retry_r37530",
+      "rlvl": 759,
+      "max_progress": 9000,
+      "max_quality": 23000,
+      "max_durability": 50,
+      "category": "sequential_chain",
+      "objective_type": "hard_threshold",
+      "source": "cosmic_missions_7x"
     },
     {
       "recipe_id": 37531,
-      "id": "dt_7_41_cosmic_oizys_explus_iii",
+      "id": "dt_7_41_oizys_u1067_chain_ssh1_zero_retry_r37531",
       "rlvl": 759,
       "max_progress": 12500,
       "max_quality": 33500,
       "max_durability": 70,
-      "category": "cosmic_expert",
-      "objective_type": "hard_threshold"
+      "category": "sequential_chain",
+      "objective_type": "hard_threshold",
+      "source": "cosmic_missions_7x"
     },
     {
       "recipe_id": 37834,
@@ -984,37 +1164,63 @@
       "max_quality": 21200,
       "max_durability": 70,
       "category": "master",
-      "objective_type": "hq_max_quality"
+      "objective_type": "hq_max_quality",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 37984,
-      "id": "dt_7_51_cosmic_auxesia_normal_ssh2",
+      "id": "dt_7_51_auxesia_u1392_multi_ssh2_normal_r37984",
       "rlvl": 771,
       "max_progress": 7600,
       "max_quality": 21100,
       "max_durability": 55,
-      "category": "cosmic_normal",
-      "objective_type": "cosmic_collectable"
+      "category": "limited_multi",
+      "objective_type": "cosmic_collectable",
+      "source": "cosmic_missions_7x"
+    },
+    {
+      "recipe_id": 37986,
+      "id": "dt_7_51_cosmic_auxesia_explus_robust",
+      "rlvl": 772,
+      "max_progress": 7700,
+      "max_quality": 26000,
+      "max_durability": 50,
+      "category": "legacy_cosmic_holdout",
+      "objective_type": "cosmic_collectable",
+      "source": "legacy_bench57"
+    },
+    {
+      "recipe_id": 38198,
+      "id": "dt_7_51_auxesia_u1395_timed_mm2_r38198",
+      "rlvl": 773,
+      "max_progress": 7800,
+      "max_quality": 25100,
+      "max_durability": 60,
+      "category": "timed_3stage",
+      "objective_type": "cosmic_collectable",
+      "source": "cosmic_missions_7x"
     },
     {
       "recipe_id": 38199,
-      "id": "dt_7_51_cosmic_auxesia_master_ii_ssh4",
+      "id": "dt_7_51_auxesia_u1396_timed_ssh4_r38199",
       "rlvl": 774,
       "max_progress": 6900,
       "max_quality": 22100,
       "max_durability": 45,
-      "category": "cosmic_expert",
-      "objective_type": "cosmic_collectable"
+      "category": "timed_3stage",
+      "objective_type": "cosmic_collectable",
+      "source": "cosmic_missions_7x"
     },
     {
       "recipe_id": 38200,
-      "id": "dt_7_51_cosmic_auxesia_master_iii_mm4",
+      "id": "dt_7_51_auxesia_u1397_timed_mm4_r38200",
       "rlvl": 775,
       "max_progress": 7400,
       "max_quality": 26300,
       "max_durability": 80,
-      "category": "cosmic_expert",
-      "objective_type": "cosmic_collectable"
+      "category": "timed_3stage",
+      "objective_type": "cosmic_collectable",
+      "source": "cosmic_missions_7x"
     },
     {
       "recipe_id": 38243,
@@ -1024,7 +1230,8 @@
       "max_quality": 14204,
       "max_durability": 35,
       "category": "master",
-      "objective_type": "hard_threshold"
+      "objective_type": "hard_threshold",
+      "source": "recipes_2x_to_7x"
     },
     {
       "recipe_id": 38247,
@@ -1034,7 +1241,8 @@
       "max_quality": 31520,
       "max_durability": 60,
       "category": "expert_aqueduct",
-      "objective_type": "hard_threshold"
+      "objective_type": "hard_threshold",
+      "source": "recipes_2x_to_7x"
     }
   ]
 }

@@ -1,20 +1,24 @@
 #![forbid(unsafe_code)]
 
-//! Independent frozen 480-episode unseen OOD validation suite (`val_ood_v1`).
+//! Independent frozen 530-episode unseen OOD validation suite (`val_ood_v1`).
 //!
-//! Strictly disjoint from both the 56-recipe benchmark (`BENCH56_HOLDOUT_*`) AND `curriculum_v1`
-//! (both Wing A EXD and Wing B Synthetic) via canonical `(rlvl, P, Q, D)` 4-tuple hashing
+//! Strictly disjoint from both the benchmark holdout (`BENCH56_HOLDOUT_*`, covering 45 single-craft,
+//! 14 cosmic exploration mission recipes, and legacy 56/57th) AND `curriculum_v1` (both Wing A EXD
+//! and Wing B Synthetic) via canonical `(rlvl, P, Q, D)` 4-tuple hashing
 //! ([`is_val_ood_v1_reserved_key`]).
 //!
-//! ## 8 Buckets (`480` episodes total)
+//! ## 11 Buckets (`530` episodes total)
 //! 1. `Lv50To64NoManip` (`60`): Lv50–64 without Manipulation boundary
 //! 2. `Lv65To89Historical` (`60`): Lv65–89 historical normal + expert
-//! 3. `UndergearedFourBallSpecial` (`60`): Under-geared 4-ball + Rapid / FinalAppraisal boundary
-//! 4. `DiverseExpertRobustAndNoHmm` (`80`): Diverse experts (40 continuous 11-state `Robust` + 40 non-Robust)
-//! 5. `FragileDurability` (`60`): Fragile durability `D ∈ {20, 25, 30, 35, 40, 45}`
-//! 6. `CosmicDualDutyActions` (`60`): Cosmic dual duty actions SSH (`1..=4`) & MM (`1..=4`)
-//! 7. `MultiTierVsTopTierElasticity` (`60`): 30 paired same-seed contrasts (MultiTier vs TopTier + `u` elasticity)
-//! 8. `Ext80Lv110` (`40`): 8.0 numeric extrapolation (`Lv110`, `CP 900–1150`, `D90–D100`)
+//! 3. `Lv90Expert` (`40`): Independent Lv90 Endwalker expert (hard-threshold `reqQ > 0` + collectable)
+//! 4. `UndergearedFourBallSpecial` (`60`): Under-geared 4-ball + Rapid / FinalAppraisal boundary
+//! 5. `B4RobustPlusSturdy` (`30`): Diverse experts with 11-state `Robust+Sturdy` (`1459 / 1523`)
+//! 6. `B4RobustOnlyPS0` (`30`): Diverse experts with 11-state pure `Robust` (`p_S = 0`, `1363 / 1491`)
+//! 7. `B4NoRobust` (`30`): Diverse non-Robust experts (`p_R = 0`)
+//! 8. `FragileDurability` (`60`): Fragile durability `D ∈ {20, 25, 30, 35, 40, 45}`
+//! 9. `CosmicDualDutyActions` (`60`): Cosmic dual duty actions SSH (`1..=4`) & MM (`1..=4`)
+//! 10. `MultiTierVsTopTierElasticity` (`60`): 30 paired same-seed contrasts (MultiTier vs TopTier + `u` elasticity)
+//! 11. `Ext80Lv110` (`40`): 8.0 numeric extrapolation (`Lv110`, `CP 900–1150`, `D90–D100`)
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -30,8 +34,8 @@ use crate::curriculum_v1::{
 use crate::features::UtilityWeights;
 use crate::rng::FastRng;
 use crate::sim::{
-    ConditionWeights, EXPERT_RLVL_CONDITIONS_FLAGS, ExpertRecipeSpec, OrbTransitionModel,
-    RecipeMatchSource, WATERWAY_CONDITIONS_FLAG,
+    ConditionWeights, CraftCondition, EXPERT_RLVL_CONDITIONS_FLAGS, ExpertRecipeSpec,
+    OrbTransitionModel, RecipeMatchSource, WATERWAY_CONDITIONS_FLAG,
 };
 use crate::universal::perturb_conditions_dirichlet;
 
@@ -40,19 +44,25 @@ pub const VAL_OOD_V1_SEED: u64 = 0x00D1_4800_2026_7711;
 /// Frozen episode rollout base seed for `val_ood_v1`.
 pub const VAL_OOD_V1_EP_SEED: u64 = 0xE901_4800_2026_9933;
 /// Total frozen validation episodes in `val_ood_v1`.
-pub const VAL_OOD_V1_TOTAL_EPISODES: usize = 480;
+pub const VAL_OOD_V1_TOTAL_EPISODES: usize = 530;
 
-/// The 8 independent unseen OOD validation buckets.
+/// The 11 independent unseen OOD validation buckets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ValOodBucket {
     /// 1) Lv50–64 without Manipulation boundary (60)
     Lv50To64NoManip,
     /// 2) Lv65–89 historical normal + expert (60)
     Lv65To89Historical,
+    /// 2b) Independent Lv90 Endwalker expert: hard-threshold `reqQ > 0` + collectable (40)
+    Lv90Expert,
     /// 3) Under-geared 4-ball + Rapid/FinalAppraisal boundary (60)
     UndergearedFourBallSpecial,
-    /// 4) Diverse experts with continuous 11-state Robust and non-Robust flags (80)
-    DiverseExpertRobustAndNoHmm,
+    /// 4a) B4_RobustPlusSturdy: 11-state `Robust+Sturdy` (`1459 / 1523`, `p_S > 0, p_R > 0`) (30)
+    B4RobustPlusSturdy,
+    /// 4b) B4_RobustOnly_pS0: 11-state pure `Robust` (`1363 / 1491`, `p_S == 0, p_R > 0`) (30)
+    B4RobustOnlyPS0,
+    /// 4c) B4_NoRobust: diverse non-Robust expert flags (`p_R == 0`) (30)
+    B4NoRobust,
     /// 5) Fragile durability D20–D45 (60)
     FragileDurability,
     /// 6) Cosmic dual duty actions SSH / MM (60)
@@ -64,11 +74,14 @@ pub enum ValOodBucket {
 }
 
 impl ValOodBucket {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 11] = [
         Self::Lv50To64NoManip,
         Self::Lv65To89Historical,
+        Self::Lv90Expert,
         Self::UndergearedFourBallSpecial,
-        Self::DiverseExpertRobustAndNoHmm,
+        Self::B4RobustPlusSturdy,
+        Self::B4RobustOnlyPS0,
+        Self::B4NoRobust,
         Self::FragileDurability,
         Self::CosmicDualDutyActions,
         Self::MultiTierVsTopTierElasticity,
@@ -79,12 +92,15 @@ impl ValOodBucket {
         match self {
             Self::Lv50To64NoManip => 0,
             Self::Lv65To89Historical => 1,
-            Self::UndergearedFourBallSpecial => 2,
-            Self::DiverseExpertRobustAndNoHmm => 3,
-            Self::FragileDurability => 4,
-            Self::CosmicDualDutyActions => 5,
-            Self::MultiTierVsTopTierElasticity => 6,
-            Self::Ext80Lv110 => 7,
+            Self::Lv90Expert => 2,
+            Self::UndergearedFourBallSpecial => 3,
+            Self::B4RobustPlusSturdy => 4,
+            Self::B4RobustOnlyPS0 => 5,
+            Self::B4NoRobust => 6,
+            Self::FragileDurability => 7,
+            Self::CosmicDualDutyActions => 8,
+            Self::MultiTierVsTopTierElasticity => 9,
+            Self::Ext80Lv110 => 10,
         }
     }
 
@@ -92,8 +108,11 @@ impl ValOodBucket {
         match self {
             Self::Lv50To64NoManip => 60,
             Self::Lv65To89Historical => 60,
+            Self::Lv90Expert => 40,
             Self::UndergearedFourBallSpecial => 60,
-            Self::DiverseExpertRobustAndNoHmm => 80,
+            Self::B4RobustPlusSturdy => 30,
+            Self::B4RobustOnlyPS0 => 30,
+            Self::B4NoRobust => 30,
             Self::FragileDurability => 60,
             Self::CosmicDualDutyActions => 60,
             Self::MultiTierVsTopTierElasticity => 60,
@@ -105,8 +124,11 @@ impl ValOodBucket {
         match self {
             Self::Lv50To64NoManip => "1_Lv50-64无掌握边界",
             Self::Lv65To89Historical => "2_Lv65-89历史普通+高难",
+            Self::Lv90Expert => "2b_Lv90高难(硬门槛+收藏)",
             Self::UndergearedFourBallSpecial => "3_压装等4球+神速/最终确认",
-            Self::DiverseExpertRobustAndNoHmm => "4_多样高难(Robust+无HMM)",
+            Self::B4RobustPlusSturdy => "4a_B4_RobustPlusSturdy",
+            Self::B4RobustOnlyPS0 => "4b_B4_RobustOnly_pS0",
+            Self::B4NoRobust => "4c_B4_NoRobust",
             Self::FragileDurability => "5_脆耐D20-D45",
             Self::CosmicDualDutyActions => "6_宇宙双任务技SSH/MM",
             Self::MultiTierVsTopTierElasticity => "7_MultiTier/TopTier+u对照",
@@ -531,6 +553,151 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
         push_case(ValOodBucket::Lv65To89Historical, idx, None, ep_seed, task);
     }
 
+    // ── Bucket 2b (40): Independent Lv90 Endwalker Expert (24 hard-threshold reqQ > 0 + 16 collectable) ──
+    let b2_lv90_order = shuffled_indices(cat.val_lv90_expert.len(), &mut rng);
+    let mut b2_lv90_cur = 0usize;
+    let mut b2_lv90_used_keys: HashSet<(u16, u32, u32, u16)> = HashSet::new();
+    for idx in 0..40usize {
+        let ep_seed = mix_ep_seed(ep_seed_base, 2500 + idx as u64);
+        let is_hard = idx < 24;
+        let exd_task = if idx < 16 {
+            let mut found = None;
+            while let Some(entry) =
+                take_next_unique_exd(&cat.val_lv90_expert, &b2_lv90_order, &mut b2_lv90_cur)
+            {
+                if let Some(mut t) =
+                    instantiate_clean_exd_entry(entry, LevelTier::Lv80To90, true, &mut rng)
+                {
+                    let key = (
+                        t.spec.recipe_level,
+                        t.spec.max_progress,
+                        t.spec.max_quality,
+                        t.spec.max_durability,
+                    );
+                    if t.spec.job_level == 90
+                        && t.spec.is_expert
+                        && t.spec.max_quality > 0
+                        && b2_lv90_used_keys.insert(key)
+                    {
+                        t.spec.stellar_steady_hand_charges = 0;
+                        t.spec.material_miracle_charges = 0;
+                        t.mechanics.ssh_charges = 0;
+                        t.mechanics.material_miracle_charges = 0;
+                        t.mechanics.trained_eye_eligible = false;
+                        let mq = t.spec.max_quality;
+                        if is_hard {
+                            t.quality_tiers = [mq, mq, mq];
+                            t.utility_weights = UtilityWeights::hard_threshold();
+                            t.utility_corner = UtilityCorner::HardThreshold;
+                            t.spec.quality_tiers = t.quality_tiers;
+                            t.spec.utility_weights = t.utility_weights;
+                            t.spec.target_quality = Some(mq);
+                        } else {
+                            let q1 = ((mq as f32 * 0.50).round() as u32).max(1);
+                            let q2 = ((mq as f32 * 0.75).round() as u32).max(q1 + 1);
+                            t.quality_tiers = [q1, q2, mq];
+                            t.utility_weights = UtilityWeights::multi_tier(0.20, 0.30, 0.50);
+                            t.utility_corner = UtilityCorner::MultiTier;
+                            t.spec.quality_tiers = t.quality_tiers;
+                            t.spec.utility_weights = t.utility_weights;
+                            t.spec.target_quality = Some(mq);
+                            t.spec.is_collectable = true;
+                        }
+                        t.horizon_limit = None;
+                        t.step_cost_u = 0.30;
+                        found = Some(t);
+                        break;
+                    }
+                }
+            }
+            found
+        } else {
+            None
+        };
+        let task = if let Some(t) = exd_task {
+            t
+        } else {
+            let max_dur = [55u16, 60, 65, 70][idx % 4];
+            let bp = rng.gen_range_i32(205, 300) as u32;
+            let bq = rng.gen_range_i32(230, 345) as u32;
+            let mut max_p = (rng.gen_range_f32(22.0, 37.0) * bp as f32).round() as u32;
+            let max_q = (rng.gen_range_f32(60.0, 96.0) * bq as f32).round() as u32;
+            let max_cp = if idx % 3 == 0 {
+                rng.gen_range_i32(640, 680) as u16
+            } else {
+                rng.gen_range_i32(685, 730) as u16
+            };
+            let rlvl = [611u16, 621, 641, 642, 643, 644][idx % 6];
+            loop {
+                max_p = sanitize_val_ood_synthetic_key(rlvl, max_p, max_q, max_dur);
+                if b2_lv90_used_keys.insert((rlvl, max_p, max_q, max_dur)) {
+                    break;
+                }
+                max_p = max_p.saturating_add(1);
+            }
+            let flag = [435u16, 499, 627, 995, 1011][idx % 5];
+            let conds = perturb_conditions_dirichlet(
+                &ConditionWeights::from_conditions_flag(flag),
+                12.0,
+                0.12,
+                &mut rng,
+            );
+            let (tiers, weights, corner) = if is_hard {
+                (
+                    [max_q, max_q, max_q],
+                    UtilityWeights::hard_threshold(),
+                    UtilityCorner::HardThreshold,
+                )
+            } else {
+                let q1 = (max_q as f32 * 0.48).round() as u32;
+                let q2 = (max_q as f32 * 0.74).round() as u32;
+                (
+                    [q1, q2, max_q],
+                    UtilityWeights::multi_tier(0.20, 0.30, 0.50),
+                    UtilityCorner::MultiTier,
+                )
+            };
+            let mechanics = MechanicTags {
+                specialist: idx % 2 == 0,
+                splendorous_good_bonus: idx % 3 == 0,
+                ..MechanicTags::default()
+            };
+            let mut spec = make_synthetic_spec(
+                format!(
+                    "Val2b_Lv90Expert_{}_D{max_dur}",
+                    if is_hard { "HardReqQ" } else { "Collect" }
+                ),
+                rlvl,
+                max_p,
+                max_q,
+                max_dur,
+                bp,
+                bq,
+                90,
+                max_cp,
+                true,
+                true,
+                conds,
+                tiers,
+                weights,
+                mechanics,
+            );
+            spec.is_collectable = !is_hard;
+            CurriculumTaskV1 {
+                spec,
+                quality_tiers: tiers,
+                utility_weights: weights,
+                step_cost_u: 0.30,
+                horizon_limit: None,
+                mechanics,
+                wing: CurriculumWing::WingBSynthetic,
+                level_tier: LevelTier::Lv80To90,
+                utility_corner: corner,
+            }
+        };
+        push_case(ValOodBucket::Lv90Expert, idx, None, ep_seed, task);
+    }
+
     // ── Bucket 3 (60): Under-geared 4-ball + Rapid / FinalAppraisal boundary ──
     for idx in 0..60usize {
         let ep_seed = mix_ep_seed(ep_seed_base, 3000 + idx as u64);
@@ -613,10 +780,9 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
         );
     }
 
-    // ── Bucket 4 (80): Diverse experts (40 continuous 11-state Robust + 40 non-Robust LegacyIid) ──
-    for idx in 0..80usize {
+    // ── Bucket 4a (30): B4_RobustPlusSturdy (1459 / 1523, p_S > 0, p_R > 0) ──
+    for idx in 0..30usize {
         let ep_seed = mix_ep_seed(ep_seed_base, 4000 + idx as u64);
-        let use_hmm = idx < 40;
         let max_dur = [50u16, 55, 60, 65, 70, 80][idx % 6];
         let bp = rng.gen_range_i32(250, 390) as u32;
         let bq = rng.gen_range_i32(280, 440) as u32;
@@ -627,25 +793,14 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
         } else {
             rng.gen_range_i32(710, 805) as u16
         };
-        let conds = if use_hmm {
-            // Diverse non-1523 11-state Robust with continuous (p_S, p_R)
-            let flag = match idx % 4 {
-                0 => Some(1491u16), // Robust without fresh Sturdy
-                1 => Some(1971u16), // Robust + GoodOmen + Pliant + Primed
-                2 => None,          // Random subset Robust
-                _ => Some(WATERWAY_CONDITIONS_FLAG),
-            };
-            sample_continuous_robust_orb_dynamics(flag, &mut rng)
+        let flag = if idx % 2 == 0 {
+            WATERWAY_CONDITIONS_FLAG // 1523
         } else {
-            // Strictly non-HMM LegacyIid across diverse EXD flags + Dirichlet
-            let (_, flag) =
-                EXPERT_RLVL_CONDITIONS_FLAGS[(idx * 5) % EXPERT_RLVL_CONDITIONS_FLAGS.len()];
-            let base = ConditionWeights::from_conditions_flag(flag & !(1 << 10));
-            let cw =
-                perturb_conditions_dirichlet(&base, rng.gen_range_f32(5.0, 22.0), 0.10, &mut rng);
-            debug_assert!(matches!(cw.transition_model, OrbTransitionModel::LegacyIid));
-            cw
+            1459u16
         };
+        let conds = sample_continuous_robust_orb_dynamics(Some(flag), &mut rng);
+        debug_assert!(conds.prob_of(CraftCondition::Robust) > 1e-6);
+        debug_assert!(conds.prob_of(CraftCondition::Sturdy) > 1e-6);
         let rlvl = 762 + (idx % 12) as u16;
         let tiers = [max_q, max_q, max_q];
         let weights = UtilityWeights::hard_threshold();
@@ -655,10 +810,7 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
             ..MechanicTags::default()
         };
         let spec = make_synthetic_spec(
-            format!(
-                "Val4_Expert_{}_D{max_dur}",
-                if use_hmm { "RobustHMM" } else { "NoHMM" }
-            ),
+            format!("Val4a_B4_RobustPlusSturdy_f{flag}_D{max_dur}"),
             rlvl,
             max_p,
             max_q,
@@ -685,13 +837,125 @@ pub fn build_frozen_val_ood_v1_with_seed(suite_seed: u64, ep_seed_base: u64) -> 
             level_tier: LevelTier::Lv91To100,
             utility_corner: UtilityCorner::HardThreshold,
         };
-        push_case(
-            ValOodBucket::DiverseExpertRobustAndNoHmm,
-            idx,
-            None,
-            ep_seed,
-            task,
+        push_case(ValOodBucket::B4RobustPlusSturdy, idx, None, ep_seed, task);
+    }
+
+    // ── Bucket 4b (30): B4_RobustOnly_pS0 (1363 / 1491, p_S == 0, p_R > 0) ──
+    for idx in 0..30usize {
+        let ep_seed = mix_ep_seed(ep_seed_base, 4100 + idx as u64);
+        let max_dur = [50u16, 55, 60, 65, 70, 80][idx % 6];
+        let bp = rng.gen_range_i32(250, 390) as u32;
+        let bq = rng.gen_range_i32(280, 440) as u32;
+        let max_p = (rng.gen_range_f32(22.0, 38.0) * bp as f32).round() as u32;
+        let max_q = (rng.gen_range_f32(64.0, 102.0) * bq as f32).round() as u32;
+        let max_cp = if idx % 3 == 0 {
+            rng.gen_range_i32(635, 685) as u16
+        } else {
+            rng.gen_range_i32(710, 805) as u16
+        };
+        let flag = if idx % 2 == 0 { 1491u16 } else { 1363u16 };
+        let conds = sample_continuous_robust_orb_dynamics(Some(flag), &mut rng);
+        debug_assert!(conds.prob_of(CraftCondition::Robust) > 1e-6);
+        debug_assert!(conds.prob_of(CraftCondition::Sturdy) <= 1e-6);
+        let rlvl = 756 + (idx % 12) as u16;
+        let tiers = [max_q, max_q, max_q];
+        let weights = UtilityWeights::hard_threshold();
+        let mechanics = MechanicTags {
+            specialist: idx % 2 == 0,
+            splendorous_good_bonus: idx % 3 == 0,
+            ..MechanicTags::default()
+        };
+        let spec = make_synthetic_spec(
+            format!("Val4b_B4_RobustOnly_pS0_f{flag}_D{max_dur}"),
+            rlvl,
+            max_p,
+            max_q,
+            max_dur,
+            bp,
+            bq,
+            100,
+            max_cp,
+            true,
+            true,
+            conds,
+            tiers,
+            weights,
+            mechanics,
         );
+        let task = CurriculumTaskV1 {
+            spec,
+            quality_tiers: tiers,
+            utility_weights: weights,
+            step_cost_u: 0.38,
+            horizon_limit: None,
+            mechanics,
+            wing: CurriculumWing::WingBSynthetic,
+            level_tier: LevelTier::Lv91To100,
+            utility_corner: UtilityCorner::HardThreshold,
+        };
+        push_case(ValOodBucket::B4RobustOnlyPS0, idx, None, ep_seed, task);
+    }
+
+    // ── Bucket 4c (30): B4_NoRobust (diverse non-Robust EXD flags, p_R == 0) ──
+    for idx in 0..30usize {
+        let ep_seed = mix_ep_seed(ep_seed_base, 4200 + idx as u64);
+        let max_dur = [50u16, 55, 60, 65, 70, 80][idx % 6];
+        let bp = rng.gen_range_i32(250, 390) as u32;
+        let bq = rng.gen_range_i32(280, 440) as u32;
+        let max_p = (rng.gen_range_f32(22.0, 38.0) * bp as f32).round() as u32;
+        let max_q = (rng.gen_range_f32(64.0, 102.0) * bq as f32).round() as u32;
+        let max_cp = if idx % 3 == 0 {
+            rng.gen_range_i32(635, 685) as u16
+        } else {
+            rng.gen_range_i32(710, 805) as u16
+        };
+        let (_, flag) =
+            EXPERT_RLVL_CONDITIONS_FLAGS[(idx * 5) % EXPERT_RLVL_CONDITIONS_FLAGS.len()];
+        let base = ConditionWeights::from_conditions_flag(flag & !(1 << 10));
+        let conds =
+            perturb_conditions_dirichlet(&base, rng.gen_range_f32(5.0, 22.0), 0.10, &mut rng);
+        debug_assert!(matches!(
+            conds.transition_model,
+            OrbTransitionModel::LegacyIid
+        ));
+        debug_assert!(conds.prob_of(CraftCondition::Robust) <= 1e-6);
+        let rlvl = 762 + (idx % 12) as u16;
+        let tiers = [max_q, max_q, max_q];
+        let weights = UtilityWeights::hard_threshold();
+        let mechanics = MechanicTags {
+            specialist: idx % 2 == 0,
+            splendorous_good_bonus: idx % 3 == 0,
+            ..MechanicTags::default()
+        };
+        let spec = make_synthetic_spec(
+            format!("Val4c_B4_NoRobust_D{max_dur}"),
+            rlvl,
+            max_p,
+            max_q,
+            max_dur,
+            bp,
+            bq,
+            100,
+            max_cp,
+            true,
+            true,
+            conds,
+            tiers,
+            weights,
+            mechanics,
+        );
+        let task = CurriculumTaskV1 {
+            spec,
+            quality_tiers: tiers,
+            utility_weights: weights,
+            step_cost_u: 0.38,
+            horizon_limit: None,
+            mechanics,
+            wing: CurriculumWing::WingBSynthetic,
+            level_tier: LevelTier::Lv91To100,
+            utility_corner: UtilityCorner::HardThreshold,
+        };
+        push_case(ValOodBucket::B4NoRobust, idx, None, ep_seed, task);
     }
 
     // ── Bucket 5 (60): Fragile durability D ∈ {20, 25, 30, 35, 40, 45} ──
@@ -1162,7 +1426,8 @@ fn aggregate_slice(label: &str, items: &[&ValOodEpisodeOutcome]) -> ValOodBucket
 /// Aggregate per-episode `val_ood_v1` outcomes into per-bucket and overall summaries.
 pub fn aggregate_val_ood_report(outcomes: &[ValOodEpisodeOutcome], wall_secs: f64) -> ValOodReport {
     let all_refs: Vec<&ValOodEpisodeOutcome> = outcomes.iter().collect();
-    let overall = aggregate_slice("OVERALL (480)", &all_refs);
+    let overall_label = format!("OVERALL ({VAL_OOD_V1_TOTAL_EPISODES})");
+    let overall = aggregate_slice(&overall_label, &all_refs);
     let mut buckets = Vec::with_capacity(ValOodBucket::ALL.len());
     for b in ValOodBucket::ALL {
         let sub: Vec<&ValOodEpisodeOutcome> = outcomes.iter().filter(|e| e.bucket == b).collect();
@@ -1238,11 +1503,11 @@ mod tests {
     use crate::curriculum_v1::{is_spec_val_ood_v1_reserved, sample_curriculum_v1_task};
 
     #[test]
-    fn val_ood_v1_exact_480_counts_zero_leakage_and_100pct_deterministic() {
+    fn val_ood_v1_exact_530_counts_zero_leakage_and_100pct_deterministic() {
         let suite_a = build_frozen_val_ood_v1();
         let suite_b = build_frozen_val_ood_v1();
-        assert_eq!(suite_a.len(), 480);
-        assert_eq!(suite_b.len(), 480);
+        assert_eq!(suite_a.len(), VAL_OOD_V1_TOTAL_EPISODES);
+        assert_eq!(suite_b.len(), VAL_OOD_V1_TOTAL_EPISODES);
 
         // 100% deterministic reproducibility check
         for (a, b) in suite_a.iter().zip(suite_b.iter()) {
@@ -1392,7 +1657,8 @@ mod tests {
             );
         }
 
-        // Verify Bucket 1..8 domain invariants
+        // Verify Bucket 1..11 domain invariants (including Lv90Expert & B4 3-way split)
+        let mut lv90_hard_cnt = 0usize;
         for c in &suite_a {
             let s = &c.task.spec;
             match c.bucket {
@@ -1402,6 +1668,31 @@ mod tests {
                 }
                 ValOodBucket::Lv65To89Historical => {
                     assert!((65..=89).contains(&s.job_level));
+                }
+                ValOodBucket::Lv90Expert => {
+                    assert_eq!(s.job_level, 90);
+                    assert!(s.is_expert);
+                    assert_eq!(s.stellar_steady_hand_charges, 0);
+                    assert_eq!(s.material_miracle_charges, 0);
+                    if c.task.is_hard_step_quality() {
+                        lv90_hard_cnt += 1;
+                    }
+                }
+                ValOodBucket::B4RobustPlusSturdy => {
+                    assert!(s.is_expert);
+                    assert!(s.conditions.prob_of(CraftCondition::Robust) > 1e-6);
+                    assert!(s.conditions.prob_of(CraftCondition::Sturdy) > 1e-6);
+                    assert!(matches!(s.conditions.source_flag, Some(1459 | 1523)));
+                }
+                ValOodBucket::B4RobustOnlyPS0 => {
+                    assert!(s.is_expert);
+                    assert!(s.conditions.prob_of(CraftCondition::Robust) > 1e-6);
+                    assert!(s.conditions.prob_of(CraftCondition::Sturdy) <= 1e-6);
+                    assert!(matches!(s.conditions.source_flag, Some(1363 | 1491)));
+                }
+                ValOodBucket::B4NoRobust => {
+                    assert!(s.is_expert);
+                    assert!(s.conditions.prob_of(CraftCondition::Robust) <= 1e-6);
                 }
                 ValOodBucket::FragileDurability => {
                     assert!((20..=45).contains(&s.max_durability));
@@ -1425,6 +1716,10 @@ mod tests {
                 _ => {}
             }
         }
+        assert_eq!(
+            lv90_hard_cnt, 24,
+            "Lv90Expert must include 24 hard-threshold reqQ > 0 cases"
+        );
 
         // Verify Bucket 7 has 30 paired same-seed contrast episodes
         let b7: Vec<&ValOodCase> = suite_a
@@ -1482,7 +1777,7 @@ mod tests {
         assert!((rep.overall.mean_utility - 0.75).abs() < 1e-6);
         assert_eq!(rep.total_sims, 3400);
         let table = rep.format_table();
-        assert!(table.contains("OVERALL (480)"));
+        assert!(table.contains("OVERALL (530)"));
         assert!(table.contains("1_Lv50-64无掌握边界"));
     }
 }

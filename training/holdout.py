@@ -1,13 +1,16 @@
 """0-leakage benchmark holdout blacklist and `val_ood_v1` validation spec generator/checker.
 
-Strictly reads `/home/azurice/Files/_ffxiv/craft-solver-bench/dataset/recipes_2x_to_7x.json`
-in read-only mode to produce `training/bench56_holdout.json`, including:
-  - All 56 benchmark `recipe_id`s
+Strictly reads `/home/azurice/Files/_ffxiv/craft-solver-bench/dataset/`
+(`recipes_2x_to_7x.json` and `cosmic_missions_7x.json`) in read-only mode to produce
+`training/bench56_holdout.json`, including:
+  - All legacy 56 benchmark `recipe_id`s + 57th recipe (`37986`, `flag=1491`)
+  - All 45 single-craft benchmark recipes (`recipes_2x_to_7x.json`)
+  - All 14 cosmic exploration `WKSMissionUnit` recipes (`cosmic_missions_7x.json`)
   - Equivalent same-parameter Waterway recipe IDs (`38246`..`38253`, all 8 DoH jobs)
   - All unique `(rlvl, max_progress, max_quality, max_durability)` 4-tuples
 
 Provides `HoldoutFilter` and `assert_zero_overlap` to guarantee zero training or
-`val_ood_v1` leakage against the 56-recipe benchmark suite.
+`val_ood_v1` leakage against all benchmark suites.
 """
 
 from __future__ import annotations
@@ -21,6 +24,9 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 DEFAULT_BENCH_DATASET = Path(
     "/home/azurice/Files/_ffxiv/craft-solver-bench/dataset/recipes_2x_to_7x.json"
+)
+DEFAULT_COSMIC_DATASET = Path(
+    "/home/azurice/Files/_ffxiv/craft-solver-bench/dataset/cosmic_missions_7x.json"
 )
 TRAINING_DIR = Path(__file__).resolve().parent
 DEFAULT_HOLDOUT_PATH = TRAINING_DIR / "bench56_holdout.json"
@@ -39,74 +45,146 @@ EQUIVALENT_WATERWAY_IDS: Tuple[int, ...] = (
     38253,
 )
 
+# Historical single-craft recipes (prior 56/57-recipe track) retained in the holdout blacklist
+# even after cosmic recipes split out into `cosmic_missions_7x.json`:
+# - 57th recipe: 37986 (dt_7_51_cosmic_auxesia_explus_robust, flag=1491, (772, 7700, 26000, 50))
+# - Prior cosmic entries in the 56-recipe track (kept for strict backward-compatible zero leakage).
+LEGACY_EXTRA_HOLDOUT: Tuple[Tuple[int, str, Tuple[int, int, int, int]], ...] = (
+    (36193, "dt_7_21_cosmic_moon_normal", (701, 8500, 14000, 80)),
+    (36205, "dt_7_21_cosmic_moon_explus_20d", (742, 4700, 14900, 20)),
+    (36227, "dt_7_21_cosmic_moon_explus_iii", (748, 11400, 29800, 70)),
+    (36992, "dt_7_31_cosmic_phaenna_normal_995", (751, 7200, 24100, 80)),
+    (37002, "dt_7_31_cosmic_phaenna_explus_i", (753, 10200, 27900, 55)),
+    (37006, "dt_7_31_cosmic_phaenna_explus_iii", (755, 12000, 32300, 65)),
+    (37520, "dt_7_41_cosmic_oizys_ex_ssh1", (728, 9700, 17300, 70)),
+    (37531, "dt_7_41_cosmic_oizys_explus_iii", (759, 12500, 33500, 70)),
+    (37984, "dt_7_51_cosmic_auxesia_normal_ssh2", (771, 7600, 21100, 55)),
+    (37986, "dt_7_51_cosmic_auxesia_explus_robust", (772, 7700, 26000, 50)),
+    (38199, "dt_7_51_cosmic_auxesia_master_ii_ssh4", (774, 6900, 22100, 45)),
+    (38200, "dt_7_51_cosmic_auxesia_master_iii_mm4", (775, 7400, 26300, 80)),
+)
+
 ParamTuple = Tuple[int, int, int, int]  # (rlvl, max_progress, max_quality, max_durability)
 
 
 def build_bench56_holdout(
     bench_dataset_path: Union[str, Path] = DEFAULT_BENCH_DATASET,
+    cosmic_dataset_path: Union[str, Path] = DEFAULT_COSMIC_DATASET,
 ) -> Dict[str, Any]:
-    """Read the 56-recipe benchmark JSON (read-only) and construct the holdout blacklist dict."""
+    """Read craft-solver-bench single-craft & cosmic JSONs (read-only) and build holdout blacklist."""
     src = Path(bench_dataset_path)
     raw_bytes = src.read_bytes()
     src_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     data = json.loads(raw_bytes.decode("utf-8"))
     recipes = data["recipes"]
-    if len(recipes) != 56:
-        raise ValueError(f"expected 56 recipes in {src}, found {len(recipes)}")
+    if len(recipes) not in (45, 56, 57):
+        raise ValueError(f"unexpected recipe count in {src}: {len(recipes)}")
 
-    bench_ids = sorted(int(r["recipe_id"]) for r in recipes)
-    equiv_ids = sorted(EQUIVALENT_WATERWAY_IDS)
-    all_excluded_ids = sorted(set(bench_ids) | set(equiv_ids))
-
+    entries_by_id: Dict[int, Dict[str, Any]] = {}
     tuples_set: Set[ParamTuple] = set()
-    entries: List[Dict[str, Any]] = []
+    bench_ids_set: Set[int] = set()
+
     for r in recipes:
+        rid = int(r["recipe_id"])
         t: ParamTuple = (
             int(r["rlvl"]),
             int(r["max_progress"]),
             int(r["max_quality"]),
             int(r["durability"]),
         )
+        bench_ids_set.add(rid)
         tuples_set.add(t)
-        entries.append(
-            {
-                "recipe_id": int(r["recipe_id"]),
-                "id": str(r["id"]),
+        entries_by_id[rid] = {
+            "recipe_id": rid,
+            "id": str(r["id"]),
+            "rlvl": t[0],
+            "max_progress": t[1],
+            "max_quality": t[2],
+            "max_durability": t[3],
+            "category": str(r.get("category", "")),
+            "objective_type": str(r.get("objective_type", "")),
+            "source": "recipes_2x_to_7x",
+        }
+
+    cosmic_src = Path(cosmic_dataset_path)
+    cosmic_sha256 = ""
+    cosmic_ids_set: Set[int] = set()
+    if cosmic_src.exists():
+        c_raw = cosmic_src.read_bytes()
+        cosmic_sha256 = hashlib.sha256(c_raw).hexdigest()
+        c_data = json.loads(c_raw.decode("utf-8"))
+        for m in c_data.get("missions", []):
+            for r in m.get("recipes", []):
+                rid = int(r["recipe_id"])
+                rlvl = int(r["rlvl"] if "rlvl" in r else r["recipe_level"])
+                dur = int(r["durability"] if "durability" in r else r["max_durability"])
+                t = (rlvl, int(r["max_progress"]), int(r["max_quality"]), dur)
+                cosmic_ids_set.add(rid)
+                tuples_set.add(t)
+                if rid not in entries_by_id:
+                    entries_by_id[rid] = {
+                        "recipe_id": rid,
+                        "id": str(r.get("id", f"{m.get('id', 'cosmic')}_{rid}")),
+                        "rlvl": t[0],
+                        "max_progress": t[1],
+                        "max_quality": t[2],
+                        "max_durability": t[3],
+                        "category": str(m.get("category", "cosmic_mission")),
+                        "objective_type": str(r.get("objective_type", "cosmic_collectable")),
+                        "source": "cosmic_missions_7x",
+                    }
+
+    # Always preserve legacy 56/57th recipe holdouts (including 37986 flag=1491)
+    for rid, tag, t in LEGACY_EXTRA_HOLDOUT:
+        tuples_set.add(t)
+        if rid not in entries_by_id:
+            entries_by_id[rid] = {
+                "recipe_id": rid,
+                "id": tag,
                 "rlvl": t[0],
                 "max_progress": t[1],
                 "max_quality": t[2],
                 "max_durability": t[3],
-                "category": str(r.get("category", "")),
-                "objective_type": str(r.get("objective_type", "")),
+                "category": "legacy_cosmic_holdout",
+                "objective_type": "cosmic_collectable",
+                "source": "legacy_bench57",
             }
-        )
 
+    equiv_ids = sorted(EQUIVALENT_WATERWAY_IDS)
+    all_excluded_ids = sorted(set(entries_by_id.keys()) | set(equiv_ids))
     param_tuples = [list(t) for t in sorted(tuples_set)]
+    entries = sorted(entries_by_id.values(), key=lambda x: x["recipe_id"])
+
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "description": (
             "Zero-leakage holdout blacklist derived read-only from craft-solver-bench "
-            "recipes_2x_to_7x.json (56 benchmark recipes + equivalent same-parameter "
-            "Waterway recipe IDs 38246..38253 + all (rlvl, max_progress, "
-            "max_quality, max_durability) 4-tuples)."
+            "recipes_2x_to_7x.json (45 single-craft) + cosmic_missions_7x.json (10 WKSMissionUnit "
+            "missions / 14 recipes) + legacy 56/57th recipe (37986 flag=1491) + equivalent "
+            "Waterway IDs 38246..38253 + all (rlvl, max_progress, max_quality, max_durability) 4-tuples."
         ),
         "source_dataset": "craft-solver-bench/dataset/recipes_2x_to_7x.json",
         "source_sha256": src_sha256,
-        "bench_recipe_count": len(bench_ids),
-        "bench_recipe_ids": bench_ids,
+        "cosmic_dataset": "craft-solver-bench/dataset/cosmic_missions_7x.json",
+        "cosmic_sha256": cosmic_sha256,
+        "bench_recipe_count": len(bench_ids_set),
+        "cosmic_recipe_count": len(cosmic_ids_set),
+        "bench_recipe_ids": sorted(bench_ids_set),
+        "cosmic_recipe_ids": sorted(cosmic_ids_set),
         "equivalent_recipe_ids": equiv_ids,
         "excluded_recipe_ids": all_excluded_ids,
         "tuple_schema": ["rlvl", "max_progress", "max_quality", "max_durability"],
         "excluded_param_tuples": param_tuples,
-        "bench_entries": sorted(entries, key=lambda x: x["recipe_id"]),
+        "bench_entries": entries,
     }
 
 
 def write_bench56_holdout(
     output_path: Union[str, Path] = DEFAULT_HOLDOUT_PATH,
     bench_dataset_path: Union[str, Path] = DEFAULT_BENCH_DATASET,
+    cosmic_dataset_path: Union[str, Path] = DEFAULT_COSMIC_DATASET,
 ) -> Dict[str, Any]:
-    payload = build_bench56_holdout(bench_dataset_path)
+    payload = build_bench56_holdout(bench_dataset_path, cosmic_dataset_path)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(
@@ -384,7 +462,7 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
                     "max_cp": 745,
                     "has_manipulation": True,
                     "is_expert": True,
-                    "condition_model": "expert_no_hmm_malleable_primed",
+                    "condition_model": "expert_no_robust_malleable_primed",
                     "objective": "hard_threshold",
                     "quality_tiers": [25800, 25800, 25800],
                     "utility_weights": [0.0, 0.0, 0.0, 1.0],
@@ -396,13 +474,63 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
             ],
         },
         {
-            "bucket_id": "b4_diverse_expert_robust_and_no_hmm",
-            "title": "Diverse High-Difficulty Expert (Robust HMM and Non-HMM)",
-            "description": "Unseen expert recipes mixing 2-turn Robust HMM and non-HMM expert orb tables across varied progress/quality ratios.",
-            "target_episodes": 60,
+            "bucket_id": "b2_lv90_expert",
+            "title": "Lv90 Endwalker Expert (Hard Threshold & Collectable)",
+            "description": "Unseen Lv90 expert recipes covering 6.x hard-threshold (reqQ > 0) and collectable experts.",
+            "target_episodes": 40,
             "cases": [
                 {
-                    "case_id": "b4_expert_robust_2turn_hmm_a",
+                    "case_id": "b2_lv90_expert_hard_threshold_a",
+                    "recipe_id": 910251,
+                    "rlvl": 643,
+                    "job_level": 90,
+                    "max_progress": 7350,
+                    "max_quality": 16850,
+                    "max_durability": 60,
+                    "craftsmanship": 4040,
+                    "control": 4020,
+                    "max_cp": 700,
+                    "has_manipulation": True,
+                    "is_expert": True,
+                    "condition_model": "expert_no_robust_good_omen",
+                    "objective": "hard_threshold",
+                    "quality_tiers": [16850, 16850, 16850],
+                    "utility_weights": [0.0, 0.0, 0.0, 1.0],
+                    "speed_pref_u": 0.15,
+                    "duty_actions": [],
+                    "episodes": 20,
+                },
+                {
+                    "case_id": "b2_lv90_expert_collectable_b",
+                    "recipe_id": 910252,
+                    "rlvl": 621,
+                    "job_level": 90,
+                    "max_progress": 7650,
+                    "max_quality": 17400,
+                    "max_durability": 60,
+                    "craftsmanship": 3880,
+                    "control": 3820,
+                    "max_cp": 685,
+                    "has_manipulation": True,
+                    "is_expert": True,
+                    "condition_model": "expert_no_robust_centered_pliant",
+                    "objective": "collectable_tiers",
+                    "quality_tiers": [8800, 13200, 17400],
+                    "utility_weights": [0.0, 0.25, 0.30, 0.45],
+                    "speed_pref_u": 0.25,
+                    "duty_actions": [],
+                    "episodes": 20,
+                },
+            ],
+        },
+        {
+            "bucket_id": "b4_robust_plus_sturdy",
+            "title": "B4_RobustPlusSturdy (1459 / 1523)",
+            "description": "Unseen 11-state observable Robust+Sturdy expert recipes (flags 1459/1523, p_S>0, p_R>0).",
+            "target_episodes": 30,
+            "cases": [
+                {
+                    "case_id": "b4_expert_robust_plus_sturdy_1523",
                     "recipe_id": 910401,
                     "rlvl": 778,
                     "job_level": 100,
@@ -414,16 +542,99 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
                     "max_cp": 760,
                     "has_manipulation": True,
                     "is_expert": True,
-                    "condition_model": "robust_2turn_hmm",
+                    "condition_model": "expert_11state_robust_plus_sturdy",
+                    "conditions_flag": 1523,
                     "objective": "hard_threshold",
                     "quality_tiers": [32400, 32400, 32400],
                     "utility_weights": [0.0, 0.0, 0.0, 1.0],
                     "speed_pref_u": 0.0,
                     "duty_actions": [],
-                    "episodes": 20,
+                    "episodes": 15,
                 },
                 {
-                    "case_id": "b4_expert_no_hmm_good_omen",
+                    "case_id": "b4_expert_robust_plus_sturdy_1459",
+                    "recipe_id": 910404,
+                    "rlvl": 769,
+                    "job_level": 100,
+                    "max_progress": 10400,
+                    "max_quality": 29200,
+                    "max_durability": 60,
+                    "craftsmanship": 5640,
+                    "control": 5420,
+                    "max_cp": 750,
+                    "has_manipulation": True,
+                    "is_expert": True,
+                    "condition_model": "expert_11state_robust_plus_sturdy",
+                    "conditions_flag": 1459,
+                    "objective": "hard_threshold",
+                    "quality_tiers": [29200, 29200, 29200],
+                    "utility_weights": [0.0, 0.0, 0.0, 1.0],
+                    "speed_pref_u": 0.15,
+                    "duty_actions": [],
+                    "episodes": 15,
+                },
+            ],
+        },
+        {
+            "bucket_id": "b4_robust_only_ps0",
+            "title": "B4_RobustOnly_pS0 (1363 / 1491)",
+            "description": "Unseen 11-state pure-Robust expert recipes with zero fresh Sturdy (flags 1363/1491, p_S=0, p_R>0).",
+            "target_episodes": 30,
+            "cases": [
+                {
+                    "case_id": "b4_expert_robust_only_ps0_1491",
+                    "recipe_id": 910405,
+                    "rlvl": 772,
+                    "job_level": 100,
+                    "max_progress": 9650,
+                    "max_quality": 27600,
+                    "max_durability": 55,
+                    "craftsmanship": 5620,
+                    "control": 5410,
+                    "max_cp": 750,
+                    "has_manipulation": True,
+                    "is_expert": True,
+                    "condition_model": "expert_11state_robust_only_ps0",
+                    "conditions_flag": 1491,
+                    "objective": "hard_threshold",
+                    "quality_tiers": [27600, 27600, 27600],
+                    "utility_weights": [0.0, 0.0, 0.0, 1.0],
+                    "speed_pref_u": 0.10,
+                    "duty_actions": [],
+                    "episodes": 15,
+                },
+                {
+                    "case_id": "b4_expert_robust_only_ps0_1363",
+                    "recipe_id": 910406,
+                    "rlvl": 727,
+                    "job_level": 100,
+                    "max_progress": 8850,
+                    "max_quality": 25200,
+                    "max_durability": 60,
+                    "craftsmanship": 5560,
+                    "control": 5340,
+                    "max_cp": 740,
+                    "has_manipulation": True,
+                    "is_expert": True,
+                    "condition_model": "expert_11state_robust_only_ps0",
+                    "conditions_flag": 1363,
+                    "objective": "hard_threshold",
+                    "quality_tiers": [25200, 25200, 25200],
+                    "utility_weights": [0.0, 0.0, 0.0, 1.0],
+                    "speed_pref_u": 0.20,
+                    "duty_actions": [],
+                    "episodes": 15,
+                },
+            ],
+        },
+        {
+            "bucket_id": "b4_no_robust",
+            "title": "B4_NoRobust",
+            "description": "Unseen non-Robust expert recipes across GoodOmen / Centered / Pliant / Malleable / Primed flags.",
+            "target_episodes": 30,
+            "cases": [
+                {
+                    "case_id": "b4_expert_no_robust_good_omen",
                     "recipe_id": 910402,
                     "rlvl": 766,
                     "job_level": 100,
@@ -435,16 +646,16 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
                     "max_cp": 745,
                     "has_manipulation": True,
                     "is_expert": True,
-                    "condition_model": "expert_no_hmm_good_omen",
+                    "condition_model": "expert_no_robust_good_omen",
                     "objective": "hard_threshold",
                     "quality_tiers": [28900, 28900, 28900],
                     "utility_weights": [0.0, 0.0, 0.0, 1.0],
                     "speed_pref_u": 0.15,
                     "duty_actions": [],
-                    "episodes": 20,
+                    "episodes": 15,
                 },
                 {
-                    "case_id": "b4_expert_no_hmm_centered_pliant",
+                    "case_id": "b4_expert_no_robust_centered_pliant",
                     "recipe_id": 910403,
                     "rlvl": 734,
                     "job_level": 100,
@@ -456,13 +667,13 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
                     "max_cp": 725,
                     "has_manipulation": True,
                     "is_expert": True,
-                    "condition_model": "expert_no_hmm_centered_pliant",
+                    "condition_model": "expert_no_robust_centered_pliant",
                     "objective": "collectable_tiers",
                     "quality_tiers": [14000, 19500, 24600],
                     "utility_weights": [0.0, 0.25, 0.30, 0.45],
                     "speed_pref_u": 0.25,
                     "duty_actions": [],
-                    "episodes": 20,
+                    "episodes": 15,
                 },
             ],
         },
@@ -485,7 +696,7 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
                     "max_cp": 735,
                     "has_manipulation": True,
                     "is_expert": True,
-                    "condition_model": "expert_no_hmm_sturdy_pliant",
+                    "condition_model": "expert_no_robust_sturdy_pliant",
                     "objective": "hard_threshold",
                     "quality_tiers": [16200, 16200, 16200],
                     "utility_weights": [0.0, 0.0, 0.0, 1.0],
@@ -526,7 +737,7 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
                     "max_cp": 750,
                     "has_manipulation": True,
                     "is_expert": True,
-                    "condition_model": "robust_2turn_hmm",
+                    "condition_model": "expert_11state_robust_plus_sturdy",
                     "objective": "collectable_tiers",
                     "quality_tiers": [12000, 16800, 21400],
                     "utility_weights": [0.0, 0.25, 0.30, 0.45],
@@ -556,7 +767,7 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
                     "has_manipulation": True,
                     "is_expert": True,
                     "is_cosmic": True,
-                    "condition_model": "expert_no_hmm_malleable_primed",
+                    "condition_model": "expert_no_robust_malleable_primed",
                     "objective": "cosmic_collectable",
                     "quality_tiers": [13500, 19000, 24400],
                     "utility_weights": [0.0, 0.25, 0.30, 0.45],
@@ -580,7 +791,7 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
                     "has_manipulation": True,
                     "is_expert": True,
                     "is_cosmic": True,
-                    "condition_model": "robust_2turn_hmm",
+                    "condition_model": "expert_11state_robust_plus_sturdy",
                     "objective": "hard_threshold",
                     "quality_tiers": [30800, 30800, 30800],
                     "utility_weights": [0.0, 0.0, 0.0, 1.0],
@@ -636,7 +847,7 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
                     "max_cp": 740,
                     "has_manipulation": True,
                     "is_expert": True,
-                    "condition_model": "expert_no_hmm_malleable_primed",
+                    "condition_model": "expert_no_robust_malleable_primed",
                     "objective": "collectable_tiers",
                     "quality_tiers": [14500, 20500, 26400],
                     "utility_weights": [0.0, 0.25, 0.30, 0.45],
@@ -658,7 +869,7 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
                     "max_cp": 740,
                     "has_manipulation": True,
                     "is_expert": True,
-                    "condition_model": "expert_no_hmm_malleable_primed",
+                    "condition_model": "expert_no_robust_malleable_primed",
                     "objective": "hard_threshold",
                     "quality_tiers": [14500, 20500, 26400],
                     "utility_weights": [0.0, 0.0, 0.0, 1.0],
@@ -749,7 +960,7 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
                     "max_cp": 1040,
                     "has_manipulation": True,
                     "is_expert": True,
-                    "condition_model": "robust_2turn_hmm",
+                    "condition_model": "expert_11state_robust_plus_sturdy",
                     "objective": "hard_threshold",
                     "quality_tiers": [49000, 49000, 49000],
                     "utility_weights": [0.0, 0.0, 0.0, 1.0],
@@ -770,7 +981,7 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
                     "max_cp": 1150,
                     "has_manipulation": True,
                     "is_expert": True,
-                    "condition_model": "expert_no_hmm_malleable_primed",
+                    "condition_model": "expert_no_robust_malleable_primed",
                     "objective": "collectable_tiers",
                     "quality_tiers": [32000, 45000, 58500],
                     "utility_weights": [0.0, 0.25, 0.30, 0.45],
@@ -798,9 +1009,9 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
             )
         total_episodes += b_eps
 
-    if len(buckets) != 8 or total_episodes != 480:
+    if len(buckets) != 11 or total_episodes != 550:
         raise ValueError(
-            f"val_ood_v1 must have 8 buckets and 480 episodes, got {len(buckets)} / {total_episodes}"
+            f"val_ood_v1 must have 11 buckets and 550 episodes, got {len(buckets)} / {total_episodes}"
         )
 
     violations = hf.find_overlaps(all_cases)
@@ -808,11 +1019,12 @@ def build_val_ood_v1_spec(holdout: Optional[HoldoutFilter] = None) -> Dict[str, 
         raise ValueError(f"val_ood_v1 overlaps bench56 holdout: {violations}")
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "name": "val_ood_v1",
         "description": (
-            "Deterministic 480-episode OOD validation suite spanning 8 unseen sub-buckets "
-            "(60 episodes/bucket) with strictly zero overlap against bench56_holdout.json."
+            "Deterministic 550-episode OOD validation suite spanning 11 unseen sub-buckets "
+            "(including Lv90 Expert and B4 split into RobustPlusSturdy / RobustOnly_pS0 / NoRobust) "
+            "with strictly zero overlap against bench56_holdout.json."
         ),
         "master_seed": 20261227,
         "total_buckets": len(buckets),

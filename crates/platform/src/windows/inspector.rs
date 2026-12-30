@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PWSTR};
 
-use crate::pipeline::is_windows_target_overlay_foreground;
+use crate::pipeline::{is_windows_target_overlay_foreground, should_skip_window_pid};
 use crate::primitives::{WindowInspector, WindowSnapshot};
 use crate::windows::ensure_per_monitor_v2_dpi_awareness;
 use crate::{PlatformError, TargetWindowGeometry, WindowInfo};
@@ -202,6 +202,13 @@ fn query_window_title_and_class(hwnd: HWND) -> (String, String) {
 
 fn query_window_info(hwnd: HWND) -> Option<WindowInfo> {
     unsafe {
+        // Check owning PID BEFORE GetWindowTextW / GetClassNameW / OpenProcess so a background
+        // thread never sends synchronous WM_GETTEXT to our own UI window during shutdown.
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if should_skip_window_pid(pid, std::process::id()) {
+            return None;
+        }
         if !IsWindow(Some(hwnd)).as_bool() {
             return None;
         }
@@ -303,6 +310,14 @@ impl WindowInspector for WindowsInspector {
                 }
                 return Err(PlatformError::WindowNotFound(native_id.to_string()));
             }
+            let mut pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if should_skip_window_pid(pid, std::process::id()) {
+                if let Ok(mut cache) = self.query_cache.lock() {
+                    *cache = None;
+                }
+                return Err(PlatformError::WindowNotFound(native_id.to_string()));
+            }
             let fg_hwnd = GetForegroundWindow();
             let client_rect = query_client_rect_screen(hwnd)
                 .ok_or_else(|| PlatformError::WindowNotFound(native_id.to_string()))?;
@@ -312,8 +327,6 @@ impl WindowInspector for WindowsInspector {
             client_rect.is_foreground = is_foreground;
             let dpi_scale = client_rect.dpi_scale;
 
-            let mut pid: u32 = 0;
-            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
             let hwnd_raw = hwnd.0 as isize;
             let fg_hwnd_raw = fg_hwnd.0 as isize;
 

@@ -1919,10 +1919,17 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                 let busy = matches!(
                     state.updater_state,
-                    UpdaterUiState::Checking | UpdaterUiState::Downloading { .. }
+                    UpdaterUiState::Checking
+                        | UpdaterUiState::Downloading { .. }
+                        | UpdaterUiState::Applying { .. }
                 );
                 if busy {
-                    let _ = disabled_button(ui, "检查中…", p);
+                    let label = if matches!(state.updater_state, UpdaterUiState::Applying { .. }) {
+                        "正在更新…"
+                    } else {
+                        "检查中…"
+                    };
+                    let _ = disabled_button(ui, label, p);
                 } else if secondary_button(ui, "检查更新", p).clicked() {
                     actions.push(Message::CheckForUpdates);
                 }
@@ -2122,6 +2129,18 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                         });
                     });
                 }
+            }
+            UpdaterUiState::Applying { version } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+                    pill_badge(
+                        ui,
+                        &format!("正在替换 {}…", format_ui_version(version)),
+                        p.progress,
+                        p.progress_soft,
+                    );
+                    let _ = disabled_button(ui, "正在替换并重启…", p);
+                });
             }
             UpdaterUiState::ManualOnly { version, reason } => {
                 pill_badge(

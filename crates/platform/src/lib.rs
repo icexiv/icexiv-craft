@@ -33,7 +33,7 @@ pub use pipeline::{
     OverlayCoordinatorInput, OverlayEventWatcher, Win32OverlayZOrderState, Win32VisibilityAction,
     compute_client_crop, is_browser_window, is_windows_target_overlay_foreground,
     matches_window_selector, resolve_windows_client_crop, score_window_candidate,
-    select_best_window, snapshot_matches_selector,
+    select_best_window, should_skip_window_pid, snapshot_matches_selector,
 };
 pub use primitives::{
     CropRect, FrameSource, MonitorSnapshot, OverlaySurface, OverlaySurfaceStatus, PixelFormat,

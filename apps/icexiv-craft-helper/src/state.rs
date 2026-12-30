@@ -51,8 +51,8 @@ use telemetry::{
 };
 use updater::{
     BuildIdentity, ChannelRelease, Distribution, MirrorSource as UpdaterMirror, PlatformAsset,
-    StagedUpdate, UpdateAvailable, UpdateChannel, UpdateCheckOutcome, Updater, UpdaterError,
-    current_platform_key,
+    RelaunchPlan, StagedUpdate, UpdateAvailable, UpdateChannel, UpdateCheckOutcome, Updater,
+    UpdaterConfig, UpdaterError, apply_staged_with_config, current_platform_key,
 };
 use vision::{
     ActionDispatch, CharacterStatsReading, ExpBarReading, SkillDispatchTable, SynthesisObservation,
@@ -684,6 +684,9 @@ pub enum UpdaterUiState {
         version: String,
         sha256_verified: bool,
     },
+    Applying {
+        version: String,
+    },
     ManualOnly {
         version: String,
         reason: String,
@@ -750,6 +753,7 @@ pub enum NetEvent {
         version: String,
         result: Result<StagedUpdate, (bool, String)>,
     },
+    UpdateApplyFinished(Result<RelaunchPlan, String>),
     FilePicked {
         target: FilePickTarget,
         path: Option<PathBuf>,
@@ -1141,6 +1145,7 @@ pub struct AppState {
     pub telemetry_preview_expanded: bool,
     pub telemetry_endpoint_error: Option<String>,
     wake_ctx_attached: bool,
+    egui_ctx: Option<egui::Context>,
     pub notice_banner: Option<NoticeBanner>,
     pub changelog_modal: Option<ChangelogModalTab>,
     pub changelog_selected_version: Option<String>,
@@ -1457,6 +1462,7 @@ impl AppState {
             telemetry_preview_expanded: false,
             telemetry_endpoint_error,
             wake_ctx_attached: false,
+            egui_ctx: None,
             notice_banner: build_startup_notice_banner(
                 config_load_warning,
                 history_startup_notice,
@@ -1951,8 +1957,32 @@ impl AppState {
     /// Attach an `egui::Context` wake handle to the background runtime worker so every real
     /// `RuntimeUpdate` triggers an immediate event-driven UI repaint.
     pub fn set_egui_ctx(&mut self, ctx: egui::Context) {
-        self.runtime.set_wake_ctx(ctx);
+        self.runtime.set_wake_ctx(ctx.clone());
+        self.egui_ctx = Some(ctx);
         self.wake_ctx_attached = true;
+    }
+
+    /// Flush pending config writes and send shutdown signals to all background subsystems
+    /// (`runtime`, `overlay_backend`, `local_api_server`) before process exit.
+    ///
+    /// Idempotent and bounded: safe to invoke both when dispatching auto-update exit and
+    /// again from `eframe::App::on_exit`.
+    pub fn prepare_for_exit(&mut self) {
+        self.flush_pending_config_save();
+        if !self.sim_mode {
+            let final_updates = self.runtime.stop_worker();
+            for upd in final_updates {
+                if let RuntimeUpdate::SessionDisconnected(tr) = upd {
+                    self.apply_session_disconnect(*tr);
+                }
+            }
+            self.live.monitoring = false;
+        }
+        self.overlay_backend.clear_target_foreground_hint();
+        self.overlay_backend.shutdown();
+        if let Some(srv) = self.local_api_server.take() {
+            srv.shutdown();
+        }
     }
 
     /// Start background read-only FF14 window monitoring & real-time solver thread.
@@ -2092,6 +2122,7 @@ impl AppState {
             UpdaterUiState::Available { version, .. }
             | UpdaterUiState::Downloading { version, .. }
             | UpdaterUiState::Staged { version, .. }
+            | UpdaterUiState::Applying { version }
             | UpdaterUiState::ManualOnly { version, .. } => Some(version.clone()),
             _ => None,
         }
@@ -2103,6 +2134,7 @@ impl AppState {
             UpdaterUiState::Available { .. }
                 | UpdaterUiState::Downloading { .. }
                 | UpdaterUiState::Staged { .. }
+                | UpdaterUiState::Applying { .. }
                 | UpdaterUiState::ManualOnly { .. }
         )
     }
@@ -2337,6 +2369,7 @@ impl AppState {
             UpdaterUiState::Available { version, .. }
             | UpdaterUiState::Downloading { version, .. }
             | UpdaterUiState::Staged { version, .. }
+            | UpdaterUiState::Applying { version }
             | UpdaterUiState::ManualOnly { version, .. } => Some(
                 crate::changelog::format_update_card_title(version, None, None),
             ),
@@ -2588,7 +2621,9 @@ impl AppState {
             || self.model_download.is_some()
             || matches!(
                 self.updater_state,
-                UpdaterUiState::Checking | UpdaterUiState::Downloading { .. }
+                UpdaterUiState::Checking
+                    | UpdaterUiState::Downloading { .. }
+                    | UpdaterUiState::Applying { .. }
             );
         if has_async_net {
             ctx.request_repaint_after(Duration::from_millis(80));
@@ -5682,7 +5717,7 @@ impl AppState {
         ModelManager::new(cfg)
     }
 
-    fn build_updater(&self) -> Result<Updater, updater::UpdaterError> {
+    fn build_updater_config(&self) -> UpdaterConfig {
         let mut cfg =
             app_updater_config(self.config.mirror_preference == MirrorPreference::GithubFirst);
         if self.isolated_mode {
@@ -5691,7 +5726,11 @@ impl AppState {
                 .join("updater")
                 .join("staging");
         }
-        Updater::new(cfg)
+        cfg
+    }
+
+    fn build_updater(&self) -> Result<Updater, updater::UpdaterError> {
+        Updater::new(self.build_updater_config())
     }
 
     /// Spawn a lightweight background startup task to prune stale updater staging directories
@@ -5843,6 +5882,11 @@ impl AppState {
 
     /// Spawn a non-blocking background thread to check for application updates.
     pub fn spawn_update_check(&mut self, silent: bool, delay: Option<Duration>) {
+        if self.should_exit_for_update
+            || matches!(self.updater_state, UpdaterUiState::Applying { .. })
+        {
+            return;
+        }
         if !silent && matches!(self.updater_state, UpdaterUiState::Checking) {
             return;
         }
@@ -5876,7 +5920,12 @@ impl AppState {
 
     /// Spawn a non-blocking background thread to download and stage the update archive.
     pub fn spawn_download_update(&mut self) {
-        if matches!(self.updater_state, UpdaterUiState::Downloading { .. }) {
+        if self.should_exit_for_update
+            || matches!(
+                self.updater_state,
+                UpdaterUiState::Downloading { .. } | UpdaterUiState::Applying { .. }
+            )
+        {
             return;
         }
         let Some(avail) = self.last_available_update.clone() else {
@@ -6002,8 +6051,14 @@ impl AppState {
             });
     }
 
-    /// Execute the real `updater.apply_staged(&staged)` replacement and spawn the relaunch plan.
+    /// Stop background services, flush pending config, and asynchronously apply the verified
+    /// staged update on a dedicated worker thread so the UI message pump never blocks.
     pub fn execute_apply_staged_update(&mut self) {
+        if self.should_exit_for_update
+            || matches!(self.updater_state, UpdaterUiState::Applying { .. })
+        {
+            return;
+        }
         self.confirm_apply_update = false;
         if self.sim_mode {
             self.set_error_notice("沙盒模式不执行程序替换。");
@@ -6014,43 +6069,74 @@ impl AppState {
                 Some(("未找到已就绪的更新包，请重新下载更新。".to_string(), None));
             return;
         };
-        let fallback_dir = staged.archive_path.parent().map(Path::to_path_buf);
-        let updater = match self.build_updater() {
-            Ok(u) => u,
-            Err(e) => {
-                self.apply_update_error = Some((format!("初始化更新器失败：{e}"), fallback_dir));
-                return;
-            }
+        self.apply_update_error = None;
+        let version = match &self.updater_state {
+            UpdaterUiState::Staged { version, .. } => version.clone(),
+            _ => staged.version.clone(),
         };
-        match updater.apply_staged(&staged) {
-            Ok(plan) => {
-                if self.isolated_mode {
-                    self.set_notice(format!(
-                        "更新替换已就绪（隔离模式跳过实际重启：{}）",
-                        plan.executable.display()
-                    ));
-                    return;
+
+        // Perform lightweight flush & service teardown before replacing the binary or spawning
+        // the new version (releases capture/overlay workers and local API TCP port).
+        self.flush_pending_config_save();
+        self.stop_monitoring();
+        if let Some(srv) = self.local_api_server.take() {
+            srv.shutdown();
+        }
+        self.push_worker_config();
+
+        self.updater_state = UpdaterUiState::Applying {
+            version: version.clone(),
+        };
+        self.set_notice("正在替换程序并准备重启…");
+
+        let fallback_dir = staged.archive_path.parent().map(Path::to_path_buf);
+        let cfg = self.build_updater_config();
+        let tx = self.net_tx.clone();
+        let wake_ctx = self.egui_ctx.clone();
+        if let Some(ref ctx) = wake_ctx {
+            ctx.request_repaint();
+        }
+        if let Err(err) = thread::Builder::new()
+            .name("icexiv-update-apply".to_string())
+            .spawn(move || {
+                let res = apply_staged_with_config(&cfg, &staged).map_err(|e| e.to_string());
+                let _ = tx.send(NetEvent::UpdateApplyFinished(res));
+                if let Some(ctx) = wake_ctx {
+                    ctx.request_repaint();
                 }
-                match std::process::Command::new(&plan.executable)
-                    .args(&plan.args)
-                    .spawn()
-                {
-                    Ok(_) => {
-                        self.should_exit_for_update = true;
-                        self.set_notice("正在重启至新版本…");
-                    }
-                    Err(e) => {
-                        self.apply_update_error = Some((
-                            format!("已替换程序但自动重启失败：{e}，请手动重新打开应用"),
-                            fallback_dir,
-                        ));
-                    }
-                }
-            }
-            Err(e) => {
-                self.apply_update_error = Some((format!("应用更新失败：{e}"), fallback_dir));
+            })
+        {
+            self.updater_state = UpdaterUiState::Staged {
+                version,
+                sha256_verified: true,
+            };
+            let msg = format!("无法启动更新线程：{err}");
+            self.apply_update_error = Some((msg.clone(), fallback_dir));
+            self.set_error_notice(msg);
+            if self.config.local_api_enabled
+                && self.local_api_server.is_none()
+                && !self.sim_mode
+                && !self.isolated_mode
+            {
+                self.start_local_api();
             }
         }
+    }
+
+    fn spawn_relaunched_process(plan: &RelaunchPlan) -> std::io::Result<std::process::Child> {
+        let mut cmd = std::process::Command::new(&plan.executable);
+        cmd.args(&plan.args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        }
+        cmd.spawn()
     }
 
     /// Drain completed/in-progress async network events without blocking the UI thread.
@@ -6271,6 +6357,77 @@ impl AppState {
                         }
                         Err((false, e)) => {
                             self.updater_state = UpdaterUiState::Error(e);
+                        }
+                    }
+                }
+                NetEvent::UpdateApplyFinished(result) => {
+                    let version = match &self.updater_state {
+                        UpdaterUiState::Applying { version }
+                        | UpdaterUiState::Staged { version, .. } => version.clone(),
+                        _ => self
+                            .staged_update
+                            .as_ref()
+                            .map(|s| s.version.clone())
+                            .unwrap_or_default(),
+                    };
+                    let fallback_dir = self
+                        .staged_update
+                        .as_ref()
+                        .and_then(|s| s.archive_path.parent().map(Path::to_path_buf));
+                    match result {
+                        Ok(plan) => {
+                            self.flush_pending_config_save();
+                            if self.isolated_mode {
+                                self.updater_state = UpdaterUiState::Staged {
+                                    version,
+                                    sha256_verified: true,
+                                };
+                                self.set_notice(format!(
+                                    "更新替换已就绪（隔离模式跳过实际重启：{}）",
+                                    plan.executable.display()
+                                ));
+                            } else {
+                                match Self::spawn_relaunched_process(&plan) {
+                                    Ok(_) => {
+                                        self.should_exit_for_update = true;
+                                        self.set_notice("正在重启至新版本…");
+                                    }
+                                    Err(e) => {
+                                        let msg = format!(
+                                            "已替换程序但自动重启失败：{e}，请手动重新打开应用"
+                                        );
+                                        self.updater_state = UpdaterUiState::Staged {
+                                            version,
+                                            sha256_verified: true,
+                                        };
+                                        self.apply_update_error = Some((msg.clone(), fallback_dir));
+                                        self.set_error_notice(msg);
+                                        if self.config.local_api_enabled
+                                            && self.local_api_server.is_none()
+                                            && !self.sim_mode
+                                            && !self.isolated_mode
+                                        {
+                                            self.start_local_api();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("应用更新失败：{e}");
+                            self.updater_state = UpdaterUiState::Staged {
+                                version,
+                                sha256_verified: true,
+                            };
+                            self.apply_update_error = Some((msg.clone(), fallback_dir));
+                            self.set_error_notice(msg);
+                            if self.config.local_api_enabled
+                                && self.local_api_server.is_none()
+                                && !self.sim_mode
+                                && !self.isolated_mode
+                            {
+                                self.start_local_api();
+                            }
                         }
                     }
                 }
@@ -6600,6 +6757,7 @@ impl AppState {
         match &self.updater_state {
             UpdaterUiState::Available { version, .. }
             | UpdaterUiState::Staged { version, .. }
+            | UpdaterUiState::Applying { version }
             | UpdaterUiState::ManualOnly { version, .. } => {
                 if version.starts_with('v')
                     || version.starts_with("dev")
@@ -8788,6 +8946,115 @@ mod dat_reload_tests {
             migrated.good_multiplier_override(DoHJob::Bsm),
             GoodMultiplierOverride::Auto
         );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn async_apply_staged_update_is_non_blocking_guards_reentry_and_handles_results() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "icexiv_async_apply_update_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        let mut state = AppState::new_isolated(None);
+        state.config_path = tmp_dir.join("config.json");
+        state.mark_config_dirty();
+
+        // Bind a local API server on an ephemeral loopback port to verify teardown frees it.
+        let api = LocalApiServer::start(0).expect("start ephemeral local api");
+        state.local_api_server = Some(Arc::new(api));
+
+        // Use a non-existent extracted_dir so the background thread fails fast without touching
+        // any real executable on disk.
+        let missing_extracted = tmp_dir.join("missing_extracted");
+        state.staged_update = Some(StagedUpdate {
+            version: "0.2.0".to_string(),
+            archive_path: tmp_dir.join("pkg.tar.gz"),
+            extracted_dir: missing_extracted,
+            archive_format: "tar.gz".to_string(),
+            source: UpdaterMirror::CnCdn,
+        });
+        state.updater_state = UpdaterUiState::Staged {
+            version: "0.2.0".to_string(),
+            sha256_verified: true,
+        };
+        state.confirm_apply_update = true;
+
+        // 1. Triggering ConfirmApplyStagedUpdate immediately flushes config, releases local_api,
+        //    and transitions to Applying without blocking.
+        state.update(Message::ConfirmApplyStagedUpdate);
+        assert!(
+            matches!(
+                state.updater_state,
+                UpdaterUiState::Applying { ref version } if version == "0.2.0"
+            ),
+            "expected Applying state immediately after confirm, got {:?}",
+            state.updater_state
+        );
+        assert!(!state.confirm_apply_update);
+        assert!(!state.should_exit_for_update);
+        assert!(
+            state.local_api_server.is_none(),
+            "local_api_server must be stopped and released before applying update"
+        );
+        assert!(
+            state.config_path.is_file(),
+            "pending config save must be flushed before applying update"
+        );
+        assert!(state.has_pending_update());
+        assert_eq!(state.current_update_id().as_deref(), Some("0.2.0"));
+
+        // 2. Re-entrant ConfirmApplyStagedUpdate while Applying is ignored cleanly.
+        state.update(Message::ConfirmApplyStagedUpdate);
+        assert!(matches!(state.updater_state, UpdaterUiState::Applying { .. }));
+
+        // 3. Poll until the background apply thread delivers its error event and restores Staged.
+        let ctx = egui::Context::default();
+        let wait_start = Instant::now();
+        while matches!(state.updater_state, UpdaterUiState::Applying { .. })
+            && wait_start.elapsed() < Duration::from_secs(3)
+        {
+            state.poll_net_events(&ctx);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            matches!(
+                state.updater_state,
+                UpdaterUiState::Staged { ref version, sha256_verified: true } if version == "0.2.0"
+            ),
+            "failed apply must restore Staged state for retry, got {:?}",
+            state.updater_state
+        );
+        assert!(
+            state.apply_update_error.is_some(),
+            "failed apply must surface readable error"
+        );
+        assert!(!state.should_exit_for_update);
+
+        // 4. Simulated UpdateApplyFinished(Ok(plan)) in isolated_mode flushes config and stays alive.
+        state.updater_state = UpdaterUiState::Applying {
+            version: "0.2.0".to_string(),
+        };
+        state.push_test_net_event(NetEvent::UpdateApplyFinished(Ok(RelaunchPlan {
+            executable: tmp_dir.join("fake-new-exe"),
+            args: vec!["--updated-from".to_string(), "0.1.3".to_string()],
+        })));
+        state.poll_net_events(&ctx);
+        assert!(!state.should_exit_for_update);
+        assert!(matches!(
+            state.updater_state,
+            UpdaterUiState::Staged { ref version, .. } if version == "0.2.0"
+        ));
+
+        // 5. prepare_for_exit() is idempotent and flushes config + shuts down subsystems cleanly.
+        state.mark_config_dirty();
+        state.prepare_for_exit();
+        state.prepare_for_exit();
+        assert!(!state.live.monitoring);
+        assert!(state.local_api_server.is_none());
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

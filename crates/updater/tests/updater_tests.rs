@@ -11,10 +11,11 @@ use flate2::write::GzEncoder;
 #[cfg(unix)]
 use updater::extract_tar_gz_safe;
 use updater::{
-    BuildIdentity, ChannelRelease, ManualUpdateReason, MirrorSource, StaleCleanupReport,
-    UpdateChannel, UpdateCheckOutcome, Updater, UpdaterConfig, UpdaterError, apply_linux_binary,
-    apply_macos_bundle, apply_windows_binary, cleanup_old_binary, cleanup_stale_updater_artifacts,
-    is_readonly_macos_volume, is_remote_newer, sha256_hex, validate_archive_member_path,
+    BuildIdentity, ChannelRelease, ManualUpdateReason, MirrorSource, StagedUpdate,
+    StaleCleanupReport, UpdateChannel, UpdateCheckOutcome, Updater, UpdaterConfig, UpdaterError,
+    apply_linux_binary, apply_macos_bundle, apply_staged_with_config, apply_windows_binary,
+    cleanup_old_binary, cleanup_stale_updater_artifacts, is_readonly_macos_volume, is_remote_newer,
+    sha256_hex, validate_archive_member_path,
 };
 
 struct MockRoute {
@@ -1202,4 +1203,103 @@ fn cleanup_stale_updater_artifacts_prunes_staging_and_backups() {
     assert!(!mac_new_crashed.exists());
     assert!(mac_bundle.is_dir(), "active .app bundle must remain intact");
     assert!(mac_other_app.is_dir(), "other .app must remain intact");
+}
+
+#[test]
+fn apply_staged_with_config_works_locally_without_http_client() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let exe_name = if cfg!(target_os = "windows") {
+        "icexiv-craft-helper.exe"
+    } else {
+        "icexiv-craft-helper"
+    };
+    let current_exe = tmp.path().join(exe_name);
+    std::fs::write(&current_exe, b"old-binary-v0.1.3").expect("write old binary");
+
+    let extracted_dir = tmp.path().join("staging").join("extracted");
+    std::fs::create_dir_all(&extracted_dir).expect("mkdir extracted");
+    std::fs::write(extracted_dir.join(exe_name), b"new-binary-v0.1.4").expect("write new binary");
+
+    let staged = StagedUpdate {
+        version: "0.1.4".to_string(),
+        archive_path: tmp.path().join("staging").join("pkg.tar.gz"),
+        extracted_dir,
+        archive_format: "tar.gz".to_string(),
+        source: MirrorSource::CnCdn,
+    };
+
+    // 1. Missing current_exe -> ManualOnly
+    let mut cfg_no_exe = UpdaterConfig::for_app(
+        "icexiv-craft-helper",
+        BuildIdentity::from_metadata(
+            "0.1.3",
+            None,
+            Some("stable"),
+            None,
+            None,
+            false,
+            Some("portable"),
+            None,
+        ),
+        vec![],
+    );
+    cfg_no_exe.current_exe = None;
+    cfg_no_exe.staging_root = tmp.path().join("staging");
+    assert!(matches!(
+        apply_staged_with_config(&cfg_no_exe, &staged),
+        Err(UpdaterError::ManualOnly(_))
+    ));
+
+    // 2. Nix distribution -> ManualOnly
+    let mut cfg_nix = UpdaterConfig::for_app(
+        "icexiv-craft-helper",
+        BuildIdentity::from_metadata(
+            "0.1.3",
+            None,
+            Some("stable"),
+            None,
+            None,
+            true,
+            Some("nix"),
+            Some(&current_exe),
+        ),
+        vec![],
+    );
+    cfg_nix.current_exe = Some(current_exe.clone());
+    cfg_nix.staging_root = tmp.path().join("staging");
+    assert!(matches!(
+        apply_staged_with_config(&cfg_nix, &staged),
+        Err(UpdaterError::ManualOnly(_))
+    ));
+
+    // 3. Normal portable local replacement succeeds directly via apply_staged_with_config
+    #[cfg(target_os = "linux")]
+    {
+        let mut cfg = UpdaterConfig::for_app(
+            "icexiv-craft-helper",
+            BuildIdentity::from_metadata(
+                "0.1.3",
+                None,
+                Some("stable"),
+                None,
+                None,
+                false,
+                Some("portable"),
+                Some(&current_exe),
+            ),
+            vec![],
+        );
+        cfg.current_exe = Some(current_exe.clone());
+        cfg.staging_root = tmp.path().join("staging");
+        let plan = apply_staged_with_config(&cfg, &staged).expect("local apply_staged_with_config");
+        assert_eq!(plan.executable, current_exe);
+        assert_eq!(
+            plan.args,
+            vec!["--updated-from".to_string(), "0.1.3".to_string()]
+        );
+        assert_eq!(
+            std::fs::read(&current_exe).expect("read replaced"),
+            b"new-binary-v0.1.4"
+        );
+    }
 }

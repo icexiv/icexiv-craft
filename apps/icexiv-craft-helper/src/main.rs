@@ -555,9 +555,25 @@ fn build_native_options_for_mode(sim_mode: bool) -> eframe::NativeOptions {
     }
 }
 
+#[cfg(not(test))]
+const UPDATE_EXIT_WATCHDOG_MS: u64 = 1_500;
+
+fn spawn_update_exit_watchdog() {
+    #[cfg(not(test))]
+    {
+        let _ = std::thread::Builder::new()
+            .name("icexiv-update-exit-watchdog".to_string())
+            .spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(UPDATE_EXIT_WATCHDOG_MS));
+                std::process::exit(0);
+            });
+    }
+}
+
 struct DesktopApp {
     state: AppState,
     last_theme: ThemeMode,
+    exit_for_update_dispatched: bool,
 }
 
 impl DesktopApp {
@@ -576,7 +592,26 @@ impl DesktopApp {
         state.set_egui_ctx(cc.egui_ctx.clone());
         let last_theme = state.config.theme_mode;
         apply_theme(&cc.egui_ctx, last_theme);
-        Self { state, last_theme }
+        Self {
+            state,
+            last_theme,
+            exit_for_update_dispatched: false,
+        }
+    }
+
+    fn dispatch_update_exit_if_needed(&mut self, ctx: &egui::Context) -> bool {
+        if !self.state.should_exit_for_update {
+            return false;
+        }
+        if !self.exit_for_update_dispatched {
+            self.exit_for_update_dispatched = true;
+            self.state.prepare_for_exit();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
+            spawn_update_exit_watchdog();
+        }
+        true
     }
 }
 
@@ -590,16 +625,20 @@ impl eframe::App for DesktopApp {
             self.last_theme = self.state.config.theme_mode;
             apply_theme(ctx, self.last_theme);
         }
-        if self.state.should_exit_for_update {
-            self.state.flush_pending_config_save();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if self.dispatch_update_exit_if_needed(ctx) {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.label("正在重启至新版本…");
+                });
+            });
             return;
         }
         ui::show(ctx, &mut self.state);
+        let _ = self.dispatch_update_exit_if_needed(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.state.flush_pending_config_save();
+        self.state.prepare_for_exit();
     }
 }
 
@@ -743,7 +782,24 @@ fn main() {
             init_gui_logging(sim_mode);
 
             if !sim_mode && let Some(old_path) = cleanup_old {
-                let _ = cleanup_old_binary(&old_path);
+                let _ = std::thread::Builder::new()
+                    .name("icexiv-cleanup-old-bin".to_string())
+                    .spawn(move || match cleanup_old_binary(&old_path) {
+                        Ok(removed) => {
+                            tracing::info!(
+                                path = %old_path.display(),
+                                removed,
+                                "background cleanup_old_binary completed"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                path = %old_path.display(),
+                                error = %err,
+                                "background cleanup_old_binary failed"
+                            );
+                        }
+                    });
             }
 
             let options = build_native_options_for_mode(sim_mode);
@@ -15351,6 +15407,65 @@ mod tests {
             empty_texts
                 .iter()
                 .any(|t| t.rect.min.x < 240.0 && t.text == "等待制作窗恢复")
+        );
+    }
+
+    #[test]
+    fn desktop_app_update_exit_dispatches_hide_and_close_once_and_applying_ui_renders() {
+        let mut s = AppState::audit_live_state(false, false);
+        s.updater_state = state::UpdaterUiState::Applying {
+            version: "v0.1.4".to_string(),
+        };
+        assert!(s.has_app_update());
+        assert!(s.has_pending_update());
+
+        // Applying state renders cleanly in Settings -> Model & Update tab and Update Card.
+        s.page = NavPage::Settings;
+        s.settings_tab = state::SettingsTab::Model;
+        s.update_card_force_open = true;
+        let (_, out) = render_audit::render_state_to_image(&mut s, 1180, 820);
+        let texts = render_audit::collect_text_shapes(&out);
+        assert!(
+            texts.iter().any(|t| t.text.contains("正在替换并重启")),
+            "Applying UI must show disabled applying status text"
+        );
+
+        // DesktopApp::dispatch_update_exit_if_needed sends Visible(false) + Close once.
+        let ctx = egui::Context::default();
+        let mut app = DesktopApp {
+            state: AppState::new_isolated(None),
+            last_theme: ThemeMode::Light,
+            exit_for_update_dispatched: false,
+        };
+        assert!(!app.dispatch_update_exit_if_needed(&ctx));
+        assert!(!app.exit_for_update_dispatched);
+
+        app.state.should_exit_for_update = true;
+        let full_out = ctx.run(egui::RawInput::default(), |ctx| {
+            assert!(app.dispatch_update_exit_if_needed(ctx));
+            assert!(app.exit_for_update_dispatched);
+            // Second call on same/next frame must not duplicate commands.
+            assert!(app.dispatch_update_exit_if_needed(ctx));
+        });
+        let cmds = &full_out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .commands;
+        assert!(
+            cmds.contains(&egui::ViewportCommand::Visible(false)),
+            "update exit must immediately hide old window: {cmds:?}"
+        );
+        assert!(
+            cmds.contains(&egui::ViewportCommand::Close),
+            "update exit must dispatch Close command: {cmds:?}"
+        );
+        assert_eq!(
+            cmds.iter()
+                .filter(|c| matches!(c, egui::ViewportCommand::Close))
+                .count(),
+            1,
+            "Close command must be dispatched only once"
         );
     }
 }

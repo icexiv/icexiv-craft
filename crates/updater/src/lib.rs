@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -743,46 +743,7 @@ impl Updater {
 
     /// Apply a verified staged update to the active installation and return the relaunch command.
     pub fn apply_staged(&self, staged: &StagedUpdate) -> Result<RelaunchPlan, UpdaterError> {
-        let exe =
-            self.config.current_exe.as_deref().ok_or_else(|| {
-                UpdaterError::ManualOnly("无法定位当前可执行文件路径".to_string())
-            })?;
-
-        if self.config.identity.distribution == Distribution::Nix || is_nix_store_path(exe) {
-            return Err(UpdaterError::ManualOnly(
-                ManualUpdateReason::NixPackage.message(),
-            ));
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            let target = std::env::var_os("APPIMAGE")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| exe.to_path_buf());
-            let new_bin = find_extracted_binary(&staged.extracted_dir, &self.config.app_name)?;
-            apply_linux_binary(&target, &new_bin, &self.config.identity.version)
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            let win_bin = format!("{}.exe", self.config.app_name);
-            let new_bin = find_extracted_binary(&staged.extracted_dir, &win_bin)?;
-            apply_windows_binary(exe, &new_bin, &self.config.identity.version)
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            let bundle = find_enclosing_macos_bundle(exe).ok_or_else(|| {
-                UpdaterError::ManualOnly("当前非 .app Bundle 启动，请手动替换".to_string())
-            })?;
-            let new_bundle = find_extracted_macos_bundle(&staged.extracted_dir)?;
-            apply_macos_bundle_with_hint(
-                &bundle,
-                &new_bundle,
-                &self.config.identity.version,
-                self.config.readonly_macos_volume_hint.as_deref(),
-            )
-        }
+        apply_staged_with_config(&self.config, staged)
     }
 
     fn detect_manual_only_reason(&self, release: &ChannelRelease) -> Option<ManualUpdateReason> {
@@ -1538,11 +1499,70 @@ pub fn cleanup_stale_updater_artifacts(
     report
 }
 
-/// Spawn the relaunched process from a [`RelaunchPlan`].
+/// Apply a verified staged update using only local filesystem operations (without constructing
+/// an HTTP client or Tokio runtime) and return the relaunch command.
+pub fn apply_staged_with_config(
+    config: &UpdaterConfig,
+    staged: &StagedUpdate,
+) -> Result<RelaunchPlan, UpdaterError> {
+    let exe = config
+        .current_exe
+        .as_deref()
+        .ok_or_else(|| UpdaterError::ManualOnly("无法定位当前可执行文件路径".to_string()))?;
+
+    if config.identity.distribution == Distribution::Nix || is_nix_store_path(exe) {
+        return Err(UpdaterError::ManualOnly(
+            ManualUpdateReason::NixPackage.message(),
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let target = std::env::var_os("APPIMAGE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| exe.to_path_buf());
+        let new_bin = find_extracted_binary(&staged.extracted_dir, &config.app_name)?;
+        apply_linux_binary(&target, &new_bin, &config.identity.version)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let win_bin = format!("{}.exe", config.app_name);
+        let new_bin = find_extracted_binary(&staged.extracted_dir, &win_bin)?;
+        apply_windows_binary(exe, &new_bin, &config.identity.version)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let bundle = find_enclosing_macos_bundle(exe).ok_or_else(|| {
+            UpdaterError::ManualOnly("当前非 .app Bundle 启动，请手动替换".to_string())
+        })?;
+        let new_bundle = find_extracted_macos_bundle(&staged.extracted_dir)?;
+        apply_macos_bundle_with_hint(
+            &bundle,
+            &new_bundle,
+            &config.identity.version,
+            config.readonly_macos_volume_hint.as_deref(),
+        )
+    }
+}
+
+/// Spawn the relaunched process from a [`RelaunchPlan`] with detached stdio (and detached
+/// process-group flags on Windows so the child never inherits parent console/pipes).
 pub fn spawn_relaunch(plan: &RelaunchPlan) -> Result<(), UpdaterError> {
-    Command::new(&plan.executable)
-        .args(&plan.args)
-        .spawn()
+    let mut cmd = Command::new(&plan.executable);
+    cmd.args(&plan.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.spawn()
         .map(|_| ())
         .map_err(|e| UpdaterError::ApplyFailed(format!("重启新进程失败: {e}")))
 }

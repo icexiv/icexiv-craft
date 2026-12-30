@@ -1743,6 +1743,21 @@ struct CoordinatorShared {
     status: OverlayHostStatus,
 }
 
+const OVERLAY_SHUTDOWN_GRACE_MS: u64 = 75;
+
+struct FlagOnDrop(Arc<AtomicBool>);
+
+impl Drop for FlagOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct OverlayWorkerHandle {
+    handle: JoinHandle<()>,
+    finished: Arc<AtomicBool>,
+}
+
 /// Thread-safe [`OverlayBackend`] powered by [`OverlayCoordinatorCore`], [`WindowInspector`],
 /// and [`OverlaySurface`].
 ///
@@ -1758,7 +1773,7 @@ pub struct OverlayCoordinator {
     inspector_factory: Arc<InspectorFactory>,
     surface_factory: Arc<SurfaceFactory>,
     watcher_factory: Option<Arc<EventWatcherFactory>>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<Option<OverlayWorkerHandle>>,
 }
 
 impl OverlayCoordinator {
@@ -1907,7 +1922,11 @@ impl OverlayCoordinator {
             })
             .unwrap_or_else(|_| "desktop-overlay".to_string());
 
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+
         if let Ok(handle) = thread::Builder::new().name(thread_name).spawn(move || {
+            let _done_guard = FlagOnDrop(finished_bg);
             run_coordinator_loop(
                 shared,
                 wake,
@@ -1918,7 +1937,7 @@ impl OverlayCoordinator {
                 discovery_backoff,
             );
         }) {
-            *guard = Some(handle);
+            *guard = Some(OverlayWorkerHandle { handle, finished });
         }
     }
 }
@@ -2062,10 +2081,28 @@ impl OverlayBackend for OverlayCoordinator {
             g.status.target_visible = false;
             self.wake.notify_all();
         }
-        if let Ok(mut worker) = self.worker.lock()
-            && let Some(handle) = worker.take()
-        {
-            let _ = handle.join();
+        let worker_opt = self.worker.lock().ok().and_then(|mut w| w.take());
+        if let Some(OverlayWorkerHandle { handle, finished }) = worker_opt {
+            let deadline = Instant::now() + Duration::from_millis(OVERLAY_SHUTDOWN_GRACE_MS);
+            let mut exited = finished.load(Ordering::Acquire);
+            while !exited && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+                exited = finished.load(Ordering::Acquire);
+            }
+            if exited {
+                let _ = handle.join();
+            } else {
+                tracing::warn!(
+                    backend = self.backend,
+                    grace_ms = OVERLAY_SHUTDOWN_GRACE_MS,
+                    "overlay worker still unwinding past shutdown grace window; handing join off to detached reaper"
+                );
+                let _ = thread::Builder::new()
+                    .name("overlay-worker-reaper".to_string())
+                    .spawn(move || {
+                        let _ = handle.join();
+                    });
+            }
         }
     }
 }
@@ -2451,6 +2488,16 @@ impl Win32OverlayZOrderState {
         self.topmost_asserted = false;
         self.needs_post_present_topmost = false;
     }
+}
+
+/// Windows inspector self-window filter: skip invalid (`pid == 0`) handles and any `HWND`
+/// belonging to the current process before calling `GetWindowTextW` / `GetClassNameW` / `OpenProcess`.
+///
+/// On Windows, calling `GetWindowTextW` across threads on an `HWND` owned by the current process
+/// issues a synchronous `SendMessageW(WM_GETTEXT)` with no timeout, which permanently deadlocks if
+/// the UI thread has stopped pumping messages and is waiting in `Drop` / `shutdown()`.
+pub fn should_skip_window_pid(pid: u32, current_pid: u32) -> bool {
+    pid == 0 || pid == current_pid
 }
 
 /// Windows overlay foreground rule: treat the target window as overlay-visible when it is not

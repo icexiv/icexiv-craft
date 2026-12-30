@@ -16,7 +16,7 @@ use platform::{
     WindowSnapshot, available_capture_backends, compute_client_crop,
     default_overlay_backend_with_config, is_browser_window, is_windows_target_overlay_foreground,
     matches_window_selector, resolve_windows_client_crop, score_window_candidate,
-    select_best_window, snapshot_matches_selector,
+    select_best_window, should_skip_window_pid, snapshot_matches_selector,
 };
 
 const LAYER_A: OverlayLayer = OverlayLayer::new(0);
@@ -2478,4 +2478,111 @@ fn win32_overlay_foreground_rule_allows_target_and_own_process_unless_minimized(
         helper_pid,
         false
     ));
+}
+
+#[test]
+fn win32_should_skip_window_pid_filters_zero_and_self_pid() {
+    assert!(should_skip_window_pid(0, 4242));
+    assert!(should_skip_window_pid(4242, 4242));
+    assert!(should_skip_window_pid(0, 0));
+    assert!(!should_skip_window_pid(1001, 4242));
+    assert!(!should_skip_window_pid(u32::MAX, 4242));
+}
+
+#[test]
+fn overlay_coordinator_shutdown_returns_within_bounded_grace_when_worker_is_blocked() {
+    struct BlockingInspector {
+        entered: Arc<AtomicBool>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl WindowInspector for BlockingInspector {
+        fn list_windows(&self) -> Result<Vec<WindowInfo>, PlatformError> {
+            self.entered.store(true, Ordering::Release);
+            let (lock, cvar) = &*self.release;
+            let mut guard = lock.lock().expect("lock release");
+            while !*guard {
+                let (next, _) = cvar
+                    .wait_timeout(guard, Duration::from_secs(5))
+                    .expect("wait release");
+                guard = next;
+                if *guard {
+                    break;
+                }
+            }
+            Ok(Vec::new())
+        }
+
+        fn query_window(&self, native_id: &str) -> Result<WindowSnapshot, PlatformError> {
+            Err(PlatformError::WindowNotFound(native_id.to_string()))
+        }
+    }
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let surface_counters = Arc::new(CountingSurfaceCounters::default());
+
+    let entered_fac = Arc::clone(&entered);
+    let release_fac = Arc::clone(&release);
+    let surf_counters_fac = Arc::clone(&surface_counters);
+
+    let cfg = PlatformHostConfig {
+        app_name: "test-overlay".to_string(),
+        overlay_namespace: "test-overlay-bounded-shutdown".to_string(),
+        screen_capture_permission_hint: None,
+        initial_target: Some(WindowSelector::Class("FFXIVGAME".to_string())),
+    };
+    let coordinator = OverlayCoordinator::new(
+        "mock-blocking-surface",
+        cfg,
+        Box::new(move || {
+            Box::new(BlockingInspector {
+                entered: Arc::clone(&entered_fac),
+                release: Arc::clone(&release_fac),
+            })
+        }),
+        Box::new(move |_| {
+            surf_counters_fac.created.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(CountingOverlaySurface {
+                counters: Arc::clone(&surf_counters_fac),
+                visible: false,
+                last_rect: None,
+            }))
+        }),
+    )
+    .with_tick_interval(Duration::from_millis(10))
+    .with_discovery_backoff(Duration::from_millis(10));
+
+    coordinator.set_enabled(true);
+
+    // Wait until the worker is genuinely stuck inside list_windows().
+    let wait_enter = Instant::now();
+    while !entered.load(Ordering::Acquire) && wait_enter.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        entered.load(Ordering::Acquire),
+        "overlay worker should have entered blocking list_windows()"
+    );
+
+    // Shutdown (and subsequent Drop) must return within bounded grace (~75ms) without deadlocking.
+    let shutdown_start = Instant::now();
+    coordinator.shutdown();
+    let shutdown_elapsed = shutdown_start.elapsed();
+    assert!(
+        shutdown_elapsed < Duration::from_millis(500),
+        "OverlayCoordinator::shutdown() blocked for {shutdown_elapsed:?} instead of returning after bounded grace"
+    );
+
+    let drop_start = Instant::now();
+    drop(coordinator);
+    assert!(
+        drop_start.elapsed() < Duration::from_millis(100),
+        "Drop after shutdown must be a fast no-op"
+    );
+
+    // Release the background worker so the detached reaper thread exits cleanly.
+    let (lock, cvar) = &*release;
+    *lock.lock().expect("lock release") = true;
+    cvar.notify_all();
 }

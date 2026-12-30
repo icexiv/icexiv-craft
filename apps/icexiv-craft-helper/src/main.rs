@@ -5608,6 +5608,8 @@ mod tests {
                 icon_p90_chroma: if charges == Some(0) { 0.18 } else { 0.35 },
                 source: src,
                 confidence: 0.85,
+                detected_icon_kind: vision::DutyActionIconKind::Unknown,
+                icon_kind_confidence: 0.0,
             }
         };
 

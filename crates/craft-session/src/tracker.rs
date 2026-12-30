@@ -472,20 +472,32 @@ impl ExpertStateTracker {
             self.efficiency_alert = None;
         }
 
-        // 若配方同上限但宇宙稳手/奇迹之材初始充能从 0 变更为正数（如从未知配方升级为精确宇宙任务），在开炉态补齐剩余充能
-        if prev_charges_spec == 0
-            && self.spec.stellar_steady_hand_charges > 0
-            && self.state.step <= 1
-            && self.state.steady_hand_charges == 0
-        {
-            self.state.steady_hand_charges = self.spec.stellar_steady_hand_charges;
+        // 同上限配方消歧/重解析时同步任务技能充能（绝不破坏当前工次、进度、品质、耐久、CP 与活跃 Buff）：
+        // - 静态上限降为 0 或降低时立即钳制/清零当前剩余次数；
+        // - 从 0 升级为正数（例如高难 rlvl=742 由无技能 36207 消歧为奇迹之材 36205）且当前剩余为 0 时补齐上限。
+        if self.spec.stellar_steady_hand_charges != prev_charges_spec {
+            if self.spec.stellar_steady_hand_charges == 0 {
+                self.state.steady_hand_charges = 0;
+            } else if prev_charges_spec == 0 && self.state.steady_hand_charges == 0 {
+                self.state.steady_hand_charges = self.spec.stellar_steady_hand_charges;
+            } else {
+                self.state.steady_hand_charges = self
+                    .state
+                    .steady_hand_charges
+                    .min(self.spec.stellar_steady_hand_charges);
+            }
         }
-        if prev_mm_charges_spec == 0
-            && self.spec.material_miracle_charges > 0
-            && self.state.step <= 1
-            && self.state.material_miracle_charges == 0
-        {
-            self.state.material_miracle_charges = self.spec.material_miracle_charges;
+        if self.spec.material_miracle_charges != prev_mm_charges_spec {
+            if self.spec.material_miracle_charges == 0 {
+                self.state.material_miracle_charges = 0;
+            } else if prev_mm_charges_spec == 0 && self.state.material_miracle_charges == 0 {
+                self.state.material_miracle_charges = self.spec.material_miracle_charges;
+            } else {
+                self.state.material_miracle_charges = self
+                    .state
+                    .material_miracle_charges
+                    .min(self.spec.material_miracle_charges);
+            }
         }
         // 同步专家证开关变更：关闭时立刻清零专家可用次数，开启时按职业等级补齐可用次数
         if !self.spec.specialist {

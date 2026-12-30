@@ -1,11 +1,46 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub use ab_glyph::FontArc;
 use ab_glyph::{Font, PxScale, ScaleFont, point};
-use image::RgbaImage;
+use ffprofile::PixelRect;
+use image::{RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
+
+use crate::calibration::NormalizedRect;
+
+/// 暗底面板文字提取的默认水平字块合并最大间距倍率（相对行高 `line_h`），
+/// 保持状态/Buff/经验条等既有调用方行为完全不变。
+pub const DEFAULT_TEXT_INTER_GAP_RATIO: f32 = 0.95;
+
+/// `Synthesis` 顶部 N47 配方标题的水平字块合并最大间距倍率（相对行高 `line_h`）：
+/// 足以桥接全角空格 `\u{3000}` 与 ASCII 空格，同时继续拒绝右侧 `> 4 * line_h` 的「工次」/`#step` 噪声。
+pub const RECIPE_TITLE_INTER_GAP_RATIO: f32 = 1.8;
+
+/// N47 配方标题匹配允许的最小前景字高（像素），过小时安全返回 `None`。
+pub const RECIPE_TITLE_MIN_CROP_HEIGHT: usize = 6;
+
+/// N47 配方标题封闭词表匹配的最低安全得分门槛（低于此值回退原有参数消歧，防跨语言或遮挡误判）。
+pub const RECIPE_TITLE_MIN_SCORE: f32 = 0.45;
+
+/// N47 配方标题封闭词表匹配的最低 Top-1 / Top-2 边际门槛。
+pub const RECIPE_TITLE_MIN_MARGIN: f32 = 0.020;
+
+/// N47 配方标题单帧直接确认锁定的高置信得分门槛。
+pub const RECIPE_TITLE_HIGH_CONF_SCORE: f32 = 0.60;
+
+/// N47 配方标题单帧直接确认锁定的高置信边际门槛。
+pub const RECIPE_TITLE_HIGH_CONF_MARGIN: f32 = 0.12;
+
+/// 进程内有界配方标题模板缓存上限（LRU 淘汰，重复开炉 < 0.5 ms）。
+const RECIPE_TITLE_MATCHER_CACHE_CAPACITY: usize = 32;
+
+/// Pass 2 差分列 ZNCC 重排的近邻窗口（相对 Top-1 全局分差在此范围内进入局部字列消歧）。
+const HYBRID_DIFF_SPAN_WINDOW: f32 = 0.12;
+const HYBRID_DIFF_SPAN_MAX_SHORTLIST: usize = 8;
+const HYBRID_GLOBAL_WEIGHT: f32 = 0.40;
+const HYBRID_DIFF_SPAN_WEIGHT: f32 = 0.60;
 
 static SHARED_CJK_FONT: OnceLock<Option<FontArc>> = OnceLock::new();
 
@@ -81,8 +116,12 @@ fn load_cjk_font() -> Option<FontArc> {
     None
 }
 
-/// 将给定文本用 `font` 光栅化为紧致裁剪后的灰度覆盖图（值域 `[0.0, 1.0]`），返回 `(pixels, width, height)`。
-fn rasterize_tight_glyph_bitmap(font: &FontArc, label: &str) -> Option<(Vec<f32>, usize, usize)> {
+/// 将给定文本用 `font` 光栅化为紧致裁剪后的灰度覆盖图（值域 `[0.0, 1.0]`），
+/// 返回 `(pixels, width, height, char_x_spans_in_tight_crop)`。
+fn rasterize_tight_glyph_bitmap(
+    font: &FontArc,
+    label: &str,
+) -> Option<(Vec<f32>, usize, usize, Vec<(f32, f32)>)> {
     let px_size = 36.0f32;
     let scale = PxScale::from(px_size);
     let scaled = font.as_scaled(scale);
@@ -90,20 +129,28 @@ fn rasterize_tight_glyph_bitmap(font: &FontArc, label: &str) -> Option<(Vec<f32>
     let letter_spacing = px_size * 0.04;
 
     let mut glyphs = Vec::new();
+    let mut raw_char_bounds: Vec<(f32, f32)> = Vec::with_capacity(label.chars().count());
     let mut pen_x = 4.0f32;
     for ch in label.chars() {
+        let start_x = pen_x;
         let gid = font.glyph_id(ch);
         if gid.0 == 0 {
             if ch.is_whitespace() {
                 pen_x += px_size * 0.30 + letter_spacing;
+                raw_char_bounds.push((start_x, pen_x));
                 continue;
             }
             return None;
         }
         let g = gid.with_scale_and_position(scale, point(pen_x, baseline));
-        pen_x += scaled.h_advance(gid) + letter_spacing;
+        let advance = scaled.h_advance(gid);
+        pen_x += advance + letter_spacing;
         if let Some(outlined) = font.outline_glyph(g) {
+            let bounds = outlined.px_bounds();
+            raw_char_bounds.push((bounds.min.x, bounds.max.x));
             glyphs.push(outlined);
+        } else {
+            raw_char_bounds.push((start_x, start_x + advance));
         }
     }
     if glyphs.is_empty() {
@@ -156,7 +203,16 @@ fn rasterize_tight_glyph_bitmap(font: &FontArc, label: &str) -> Option<(Vec<f32>
         }
     }
 
-    Some((tight, cw, ch))
+    let char_spans: Vec<(f32, f32)> = raw_char_bounds
+        .into_iter()
+        .map(|(bx0, bx1)| {
+            let rel0 = (bx0 - min_x as f32).clamp(0.0, cw as f32);
+            let rel1 = (bx1 - min_x as f32).clamp(rel0, cw as f32);
+            (rel0, rel1)
+        })
+        .collect();
+
+    Some((tight, cw, ch, char_spans))
 }
 
 /// 将给定文本光栅化为紧致包围盒，双线性重采样至 `(target_w, target_h)`，
@@ -170,7 +226,7 @@ pub fn rasterize_text_template(
     if target_w == 0 || target_h == 0 {
         return None;
     }
-    let (tight, cw, ch) = rasterize_tight_glyph_bitmap(font, label)?;
+    let (tight, cw, ch, _) = rasterize_tight_glyph_bitmap(font, label)?;
     let resized = resample_bilinear(&tight, cw, ch, target_w, target_h);
     normalize_zero_mean_unit(&resized)
 }
@@ -243,6 +299,22 @@ pub fn best_shift_zncc_range(
     x0: usize,
     x1: usize,
 ) -> f32 {
+    best_shift_zncc_range_with_max_shift(obs, tmpl_norm, w, h, x0, x1, 1, 1)
+}
+
+/// 在 `[-max_sx..=+max_sx]` × `[-max_sy..=+max_sy]` 微移范围内、仅对水平列区间 `[x0, x1)` 计算最佳 ZNCC
+/// （Pass 2 差分字符列重排使用 `max_sx = 2, max_sy = 1`，吸收长标题跨字体累积的 ±2px 水平相位漂移）。
+#[allow(clippy::too_many_arguments)]
+pub fn best_shift_zncc_range_with_max_shift(
+    obs: &[f32],
+    tmpl_norm: &[f32],
+    w: usize,
+    h: usize,
+    x0: usize,
+    x1: usize,
+    max_sx: i32,
+    max_sy: i32,
+) -> f32 {
     let needed = w.saturating_mul(h);
     if w == 0 || h == 0 || obs.len() < needed || tmpl_norm.len() < needed {
         return -1.0;
@@ -252,11 +324,14 @@ pub fn best_shift_zncc_range(
     if x0 >= x1 {
         return -1.0;
     }
+    let max_sx = max_sx.clamp(0, 4);
+    let max_sy = max_sy.clamp(0, 2);
 
     let mut best = -1.0f32;
-    for sy in -1i32..=1 {
-        for sx in -1i32..=1 {
-            let mut sum = 0.0f32;
+    for sy in -max_sy..=max_sy {
+        for sx in -max_sx..=max_sx {
+            let mut sum_o = 0.0f32;
+            let mut sum_t = 0.0f32;
             let mut count = 0usize;
             for y in 0..h {
                 let oy = y as i32 + sy;
@@ -268,14 +343,16 @@ pub fn best_shift_zncc_range(
                     if ox < 0 || ox >= w as i32 {
                         continue;
                     }
-                    sum += obs[oy as usize * w + ox as usize];
+                    sum_o += obs[oy as usize * w + ox as usize];
+                    sum_t += tmpl_norm[y * w + x];
                     count += 1;
                 }
             }
             if count == 0 {
                 continue;
             }
-            let mean = sum / count as f32;
+            let mean_o = sum_o / count as f32;
+            let mean_t = sum_t / count as f32;
             let mut dot = 0.0f32;
             let mut obs_sq = 0.0f32;
             let mut tmpl_sq = 0.0f32;
@@ -289,8 +366,8 @@ pub fn best_shift_zncc_range(
                     if ox < 0 || ox >= w as i32 {
                         continue;
                     }
-                    let ov = obs[oy as usize * w + ox as usize] - mean;
-                    let tv = tmpl_norm[y * w + x];
+                    let ov = obs[oy as usize * w + ox as usize] - mean_o;
+                    let tv = tmpl_norm[y * w + x] - mean_t;
                     dot += ov * tv;
                     obs_sq += ov * ov;
                     tmpl_sq += tv * tv;
@@ -326,6 +403,16 @@ impl TextForegroundCrop {
 /// 从暗底面板 ROI 提取单行亮色（白/金/红/青/绿）前景文字的紧致归一化灰度图，
 /// 可直接送入 [`ClosedVocabMatcher::match_crop`] 或 [`resample_bilinear`] + [`best_shift_zncc`]。
 pub fn extract_dark_panel_text_crop(roi: &RgbaImage) -> Option<TextForegroundCrop> {
+    extract_dark_panel_text_crop_with_gap(roi, DEFAULT_TEXT_INTER_GAP_RATIO)
+}
+
+/// 同 [`extract_dark_panel_text_crop`]，允许自定义水平字块合并最大间距倍率 `max_inter_gap_ratio`
+/// （以主行高 `line_h` 为单位，例如配方标题传 [`RECIPE_TITLE_INTER_GAP_RATIO`] = `1.8` 以桥接全角/ASCII 空格，
+/// 同时拒绝右侧远端角标）。
+pub fn extract_dark_panel_text_crop_with_gap(
+    roi: &RgbaImage,
+    max_inter_gap_ratio: f32,
+) -> Option<TextForegroundCrop> {
     let (w, h) = roi.dimensions();
     if w < 8 || h < 6 {
         return None;
@@ -404,7 +491,7 @@ pub fn extract_dark_panel_text_crop(roi: &RgbaImage) -> Option<TextForegroundCro
         }
         col_counts[x] = cnt;
     }
-    let (min_x, max_x) = find_dominant_horizontal_cluster(&col_counts, line_h)?;
+    let (min_x, max_x) = find_dominant_horizontal_cluster(&col_counts, line_h, max_inter_gap_ratio)?;
 
     // 5. 紧致裁剪主文字团块的垂直边界
     let mut min_y = band_y1;
@@ -464,7 +551,11 @@ fn find_dominant_row_band(row_counts: &[usize]) -> Option<(usize, usize)> {
     best.map(|(_, s, e)| (s, e))
 }
 
-fn find_dominant_horizontal_cluster(col_counts: &[usize], line_h: f32) -> Option<(usize, usize)> {
+fn find_dominant_horizontal_cluster(
+    col_counts: &[usize],
+    line_h: f32,
+    max_inter_gap_ratio: f32,
+) -> Option<(usize, usize)> {
     let mut runs: Vec<(usize, usize, usize)> = Vec::new();
     let mut x = 0usize;
     while x < col_counts.len() {
@@ -487,7 +578,7 @@ fn find_dominant_horizontal_cluster(col_counts: &[usize], line_h: f32) -> Option
         return None;
     }
 
-    let max_inter_gap = (line_h * 0.95).ceil() as usize;
+    let max_inter_gap = (line_h * max_inter_gap_ratio.max(0.5)).ceil() as usize;
     let mut best_cluster: Option<(usize, usize, usize)> = None; // (mass, start, end)
     let mut cur_start = runs[0].0;
     let mut cur_end = runs[0].1;
@@ -523,6 +614,26 @@ pub struct TextTemplate {
     pub aspect_ratio: f32,
     /// 已做零均值单位 L2 范数归一化的灰度模板（长度 `width * height`）
     pub norm_pixels: Vec<f32>,
+    /// 每个字符在模板坐标 `0..=width` 中对应的水平列区间 `[x0, x1)`（用于 Pass 2 差分列 ZNCC 重排）
+    pub char_x_spans: Vec<(usize, usize)>,
+}
+
+fn scale_char_x_spans(
+    raw_spans: &[(f32, f32)],
+    cw: usize,
+    target_w: usize,
+) -> Vec<(usize, usize)> {
+    let scale_x = target_w as f32 / cw.max(1) as f32;
+    raw_spans
+        .iter()
+        .map(|&(rel0, rel1)| {
+            let tx0 = (rel0 * scale_x).floor() as usize;
+            let tx1 = (rel1 * scale_x).ceil() as usize;
+            let tx0 = tx0.min(target_w.saturating_sub(1));
+            let tx1 = tx1.max(tx0 + 1).min(target_w);
+            (tx0, tx1)
+        })
+        .collect()
 }
 
 impl TextTemplate {
@@ -532,14 +643,15 @@ impl TextTemplate {
             return None;
         }
         let label = label.into();
-        let (tight, cw, ch) = rasterize_tight_glyph_bitmap(font, &label)?;
+        let (tight, cw, ch, raw_spans) = rasterize_tight_glyph_bitmap(font, &label)?;
         let natural_ar = cw as f32 / ch.max(1) as f32;
         let target_w = (natural_ar * target_h as f32)
             .round()
-            .clamp((target_h as f32 * 0.5).max(4.0), target_h as f32 * 24.0)
+            .clamp((target_h as f32 * 0.5).max(4.0), target_h as f32 * 32.0)
             as usize;
         let resized = resample_bilinear(&tight, cw, ch, target_w, target_h);
         let norm_pixels = normalize_zero_mean_unit(&resized)?;
+        let char_x_spans = scale_char_x_spans(&raw_spans, cw, target_w);
         Some(Self {
             char_count: label.chars().count(),
             label,
@@ -547,6 +659,7 @@ impl TextTemplate {
             height: target_h,
             aspect_ratio: natural_ar,
             norm_pixels,
+            char_x_spans,
         })
     }
 
@@ -561,10 +674,11 @@ impl TextTemplate {
             return None;
         }
         let label = label.into();
-        let (tight, cw, ch) = rasterize_tight_glyph_bitmap(font, &label)?;
+        let (tight, cw, ch, raw_spans) = rasterize_tight_glyph_bitmap(font, &label)?;
         let natural_ar = cw as f32 / ch.max(1) as f32;
         let resized = resample_bilinear(&tight, cw, ch, target_w, target_h);
         let norm_pixels = normalize_zero_mean_unit(&resized)?;
+        let char_x_spans = scale_char_x_spans(&raw_spans, cw, target_w);
         Some(Self {
             char_count: label.chars().count(),
             label,
@@ -572,6 +686,7 @@ impl TextTemplate {
             height: target_h,
             aspect_ratio: natural_ar,
             norm_pixels,
+            char_x_spans,
         })
     }
 }
@@ -695,11 +810,373 @@ impl ClosedVocabMatcher {
         })
     }
 
+    /// 对已提取的前景文字裁剪图执行 2-Pass Hybrid Diff-Span ZNCC 封闭词表匹配：
+    /// - Pass 1：全局 `[-1..+1]` 移位 ZNCC + 物理宽长比门控；
+    /// - Pass 2：当 Top 候选在 `0.12` 分差内接近且存在局部字符差异（如 1 字之差「名/巨/魔匠药」、
+    ///   「合金块/板/锭」等）时，对每个差异字符列区间以 `[-2..+2]` 水平移位计算局部 ZNCC，
+    ///   并以 `0.40 * global + 0.60 * mean_diff_span_zncc` 混合重排。
+    pub fn match_crop_hybrid(&self, crop: &TextForegroundCrop) -> Option<TextMatchResult> {
+        if crop.width < 6
+            || crop.height < RECIPE_TITLE_MIN_CROP_HEIGHT
+            || crop.pixels.len() < crop.width * crop.height
+        {
+            return None;
+        }
+        let obs_ar = crop.aspect_ratio();
+        let mut resampled_cache: HashMap<(usize, usize), Vec<f32>> = HashMap::new();
+        let mut scored: Vec<(usize, TextMatchCandidate)> = Vec::with_capacity(self.templates.len());
+
+        for (tmpl_idx, (index, tmpl)) in self.templates.iter().enumerate() {
+            let ar_diff = (obs_ar - tmpl.aspect_ratio).abs();
+            let max_ar_diff = (tmpl.aspect_ratio * 0.45).max(1.35);
+            if ar_diff > max_ar_diff {
+                continue;
+            }
+            let obs_vec = resampled_cache
+                .entry((tmpl.width, tmpl.height))
+                .or_insert_with(|| {
+                    resample_bilinear(
+                        &crop.pixels,
+                        crop.width,
+                        crop.height,
+                        tmpl.width,
+                        tmpl.height,
+                    )
+                });
+            let raw_zncc = best_shift_zncc(obs_vec, &tmpl.norm_pixels, tmpl.width, tmpl.height);
+            let penalty_grace = (tmpl.aspect_ratio * 0.20).max(0.45);
+            let ar_penalty = if ar_diff > penalty_grace {
+                ((ar_diff - penalty_grace) / tmpl.aspect_ratio.max(1.0)) * 0.45
+            } else {
+                0.0
+            };
+            let score = (raw_zncc - ar_penalty).clamp(-1.0, 1.0);
+            scored.push((
+                tmpl_idx,
+                TextMatchCandidate {
+                    index: *index,
+                    label: tmpl.label.clone(),
+                    score,
+                    raw_zncc,
+                },
+            ));
+        }
+
+        scored.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
+        if scored.is_empty() {
+            return None;
+        }
+
+        if scored.len() >= 2 {
+            let top1_score = scored[0].1.score;
+            let shortlist_len = scored
+                .iter()
+                .take(HYBRID_DIFF_SPAN_MAX_SHORTLIST)
+                .take_while(|(_, c)| c.score >= top1_score - HYBRID_DIFF_SPAN_WINDOW)
+                .count();
+            if shortlist_len >= 2 {
+                let shortlist_chars: Vec<Vec<char>> = scored[..shortlist_len]
+                    .iter()
+                    .map(|(ti, _)| self.templates[*ti].1.label.chars().collect())
+                    .collect();
+
+                if let Some(per_cand_spans) = compute_localized_diff_char_spans(&shortlist_chars) {
+                    let mut reranked: Vec<(usize, TextMatchCandidate)> =
+                        Vec::with_capacity(shortlist_len);
+                    for (slot, (tmpl_idx, cand)) in
+                        scored[..shortlist_len].iter().cloned().enumerate()
+                    {
+                        let (_, tmpl) = &self.templates[tmpl_idx];
+                        let char_ranges = &per_cand_spans[slot];
+                        if char_ranges.is_empty() || tmpl.char_x_spans.len() != tmpl.char_count {
+                            reranked.push((tmpl_idx, cand));
+                            continue;
+                        }
+                        let obs_vec = resampled_cache
+                            .entry((tmpl.width, tmpl.height))
+                            .or_insert_with(|| {
+                                resample_bilinear(
+                                    &crop.pixels,
+                                    crop.width,
+                                    crop.height,
+                                    tmpl.width,
+                                    tmpl.height,
+                                )
+                            });
+                        let mut sum_local = 0.0f32;
+                        let mut span_cnt = 0usize;
+                        for &(c0, c1) in char_ranges {
+                            let Some((mut x0, mut x1)) =
+                                merge_char_x_span(&tmpl.char_x_spans, c0, c1)
+                            else {
+                                continue;
+                            };
+                            x0 = x0.saturating_sub(1);
+                            x1 = (x1 + 1).min(tmpl.width);
+                            // 对极窄字符（如 ASCII 数字 `1`）对称扩窗至至少 6 列，保证局部方差稳定
+                            if x1.saturating_sub(x0) < 6 && tmpl.width >= 6 {
+                                let mid = (x0 + x1) / 2;
+                                x0 = mid.saturating_sub(3);
+                                x1 = (x0 + 6).min(tmpl.width);
+                                x0 = x1.saturating_sub(6);
+                            }
+                            let local = best_shift_zncc_range_with_max_shift(
+                                obs_vec,
+                                &tmpl.norm_pixels,
+                                tmpl.width,
+                                tmpl.height,
+                                x0,
+                                x1,
+                                2,
+                                1,
+                            );
+                            if local > -0.99 {
+                                sum_local += local;
+                                span_cnt += 1;
+                            }
+                        }
+                        let mut updated = cand;
+                        if span_cnt > 0 {
+                            let mean_local = sum_local / span_cnt as f32;
+                            updated.score = (HYBRID_GLOBAL_WEIGHT * updated.score
+                                + HYBRID_DIFF_SPAN_WEIGHT * mean_local)
+                                .clamp(-1.0, 1.0);
+                        }
+                        reranked.push((tmpl_idx, updated));
+                    }
+                    reranked.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
+                    for (slot, item) in reranked.into_iter().enumerate() {
+                        scored[slot] = item;
+                    }
+                }
+            }
+        }
+
+        let best = scored.first()?.1.clone();
+        let second = scored.get(1).map(|(_, c)| c.clone());
+        Some(TextMatchResult {
+            best,
+            second,
+            aspect_ratio: obs_ar,
+            bbox_size: (crop.width as u32, crop.height as u32),
+        })
+    }
+
     /// 直接从暗底面板 ROI 图像提取前景文字并执行封闭词表 ZNCC 匹配。
     pub fn match_dark_panel_roi(&self, roi: &RgbaImage) -> Option<TextMatchResult> {
         let crop = extract_dark_panel_text_crop(roi)?;
         self.match_crop(&crop)
     }
+
+    /// 直接从暗底面板 ROI 图像（使用指定 `max_inter_gap_ratio`）提取前景文字并执行 2-Pass Hybrid Diff-Span 匹配。
+    pub fn match_dark_panel_roi_hybrid(
+        &self,
+        roi: &RgbaImage,
+        max_inter_gap_ratio: f32,
+    ) -> Option<TextMatchResult> {
+        let crop = extract_dark_panel_text_crop_with_gap(roi, max_inter_gap_ratio)?;
+        self.match_crop_hybrid(&crop)
+    }
+}
+
+/// 找出近邻候选集合中的局部差异字符区间（每项为该候选的 `Vec<(char_start, char_end_exclusive)>`）。
+/// 若候选间不存在可局部化的共享前后缀/同长局部差异则返回 `None`（保持 Pass 1 全局分排序）。
+fn compute_localized_diff_char_spans(shortlist: &[Vec<char>]) -> Option<Vec<Vec<(usize, usize)>>> {
+    if shortlist.len() < 2 {
+        return None;
+    }
+    let first_len = shortlist[0].len();
+    if first_len < 2 {
+        return None;
+    }
+
+    // 情形 1：所有近邻候选字符数完全相同（覆盖全部 1~k 字替换碰撞，如名/巨/魔匠药、合金块/板/锭）
+    if shortlist.iter().all(|s| s.len() == first_len) {
+        let mut diff_positions: Vec<usize> = Vec::new();
+        for pos in 0..first_len {
+            let ch0 = shortlist[0][pos];
+            if shortlist[1..].iter().any(|s| s[pos] != ch0) {
+                diff_positions.push(pos);
+            }
+        }
+        let max_localized = (first_len / 2).max(2).min(first_len.saturating_sub(1));
+        if diff_positions.is_empty() || diff_positions.len() > max_localized {
+            return None;
+        }
+        // 将相邻差异位合并为连续闭开区间 `[start, end)`
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut cur_s = diff_positions[0];
+        let mut cur_e = cur_s + 1;
+        for &p in diff_positions.iter().skip(1) {
+            if p == cur_e {
+                cur_e = p + 1;
+            } else {
+                spans.push((cur_s, cur_e));
+                cur_s = p;
+                cur_e = p + 1;
+            }
+        }
+        spans.push((cur_s, cur_e));
+        return Some(vec![spans; shortlist.len()]);
+    }
+
+    // 情形 2：不等长但共享公共前缀/后缀
+    let min_len = shortlist.iter().map(Vec::len).min()?;
+    let mut prefix = 0usize;
+    while prefix < min_len {
+        let ch0 = shortlist[0][prefix];
+        if shortlist[1..].iter().all(|s| s[prefix] == ch0) {
+            prefix += 1;
+        } else {
+            break;
+        }
+    }
+    let mut suffix = 0usize;
+    while prefix + suffix < min_len {
+        let ch0 = shortlist[0][shortlist[0].len() - 1 - suffix];
+        if shortlist[1..]
+            .iter()
+            .all(|s| s[s.len() - 1 - suffix] == ch0)
+        {
+            suffix += 1;
+        } else {
+            break;
+        }
+    }
+    if prefix + suffix == 0 {
+        return None;
+    }
+
+    let mut per_cand = Vec::with_capacity(shortlist.len());
+    for s in shortlist {
+        let end = s.len().saturating_sub(suffix);
+        if prefix < end && (end - prefix) < s.len() {
+            per_cand.push(vec![(prefix, end)]);
+        } else {
+            return None;
+        }
+    }
+    Some(per_cand)
+}
+
+fn merge_char_x_span(
+    char_x_spans: &[(usize, usize)],
+    c0: usize,
+    c1: usize,
+) -> Option<(usize, usize)> {
+    if c0 >= c1 || c1 > char_x_spans.len() {
+        return None;
+    }
+    let mut min_x = usize::MAX;
+    let mut max_x = 0usize;
+    for &(sx0, sx1) in &char_x_spans[c0..c1] {
+        min_x = min_x.min(sx0);
+        max_x = max_x.max(sx1);
+    }
+    (min_x < max_x).then_some((min_x, max_x))
+}
+
+static RECIPE_TITLE_MATCHER_CACHE: OnceLock<Mutex<VecDeque<(Vec<String>, Arc<ClosedVocabMatcher>)>>> =
+    OnceLock::new();
+
+fn cached_recipe_title_matcher(candidate_names: &[String]) -> Option<Arc<ClosedVocabMatcher>> {
+    if candidate_names.len() <= 1 || shared_cjk_font().is_none() {
+        return None;
+    }
+    let cache = RECIPE_TITLE_MATCHER_CACHE.get_or_init(|| {
+        Mutex::new(VecDeque::with_capacity(RECIPE_TITLE_MATCHER_CACHE_CAPACITY))
+    });
+    if let Ok(mut guard) = cache.lock()
+        && let Some(pos) = guard.iter().position(|(k, _)| k.as_slice() == candidate_names)
+        && let Some(entry) = guard.remove(pos)
+    {
+        let matcher = Arc::clone(&entry.1);
+        guard.push_front(entry);
+        return Some(matcher);
+    }
+
+    let built = Arc::new(ClosedVocabMatcher::from_labels(candidate_names)?);
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(pos) = guard.iter().position(|(k, _)| k.as_slice() == candidate_names) {
+            guard.remove(pos);
+        }
+        guard.push_front((candidate_names.to_vec(), Arc::clone(&built)));
+        while guard.len() > RECIPE_TITLE_MATCHER_CACHE_CAPACITY {
+            guard.pop_back();
+        }
+    }
+    Some(built)
+}
+
+/// 从整帧画面与已锁定的 `Synthesis` 窗口像素框按 `recipe_title_roi` 裁剪并提取 N47 配方标题前景图
+/// （使用 `1.8 * line_h` 间距桥接 `\u{3000}` / ASCII 空格并拒绝右侧「工次」/`#step` 噪声）。
+pub fn extract_recipe_title_crop(
+    frame: &RgbaImage,
+    synthesis_window_rect: PixelRect,
+    recipe_title_roi: NormalizedRect,
+) -> Option<TextForegroundCrop> {
+    if synthesis_window_rect.width < 64.0 || synthesis_window_rect.height < 48.0 {
+        return None;
+    }
+    let (fw, fh) = frame.dimensions();
+    if fw < 16 || fh < 16 {
+        return None;
+    }
+    let x = (synthesis_window_rect.x + recipe_title_roi.x * synthesis_window_rect.width)
+        .round()
+        .clamp(0.0, fw.saturating_sub(1) as f32) as u32;
+    let y = (synthesis_window_rect.y + recipe_title_roi.y * synthesis_window_rect.height)
+        .round()
+        .clamp(0.0, fh.saturating_sub(1) as f32) as u32;
+    let w = (recipe_title_roi.width * synthesis_window_rect.width)
+        .round()
+        .max(0.0) as u32;
+    let h = (recipe_title_roi.height * synthesis_window_rect.height)
+        .round()
+        .max(0.0) as u32;
+    let w = w.min(fw.saturating_sub(x));
+    let h = h.min(fh.saturating_sub(y));
+    if w < 12 || h < RECIPE_TITLE_MIN_CROP_HEIGHT as u32 {
+        return None;
+    }
+    let sub = imageops::crop_imm(frame, x, y, w, h).to_image();
+    let crop = extract_dark_panel_text_crop_with_gap(&sub, RECIPE_TITLE_INTER_GAP_RATIO)?;
+    (crop.height >= RECIPE_TITLE_MIN_CROP_HEIGHT).then_some(crop)
+}
+
+/// 在给定碰撞候选配方名集合上对已提取的 N47 标题裁剪图执行有界缓存 + 2-Pass Hybrid Diff-Span 匹配。
+///
+/// 安全门控：当 `candidate_names.len() <= 1`、共享 CJK 字体不可用、裁剪字高 `< 6px`，
+/// 或匹配得分 / Top-1 边际低于安全门槛（`score < 0.45 || margin < 0.020`）时安全返回 `None`。
+pub fn match_recipe_title_candidates(
+    crop: &TextForegroundCrop,
+    candidate_names: &[String],
+) -> Option<TextMatchResult> {
+    if candidate_names.len() <= 1 || crop.height < RECIPE_TITLE_MIN_CROP_HEIGHT {
+        return None;
+    }
+    let matcher = cached_recipe_title_matcher(candidate_names)?;
+    let res = matcher.match_crop_hybrid(crop)?;
+    if res.best.score >= RECIPE_TITLE_MIN_SCORE && res.margin() >= RECIPE_TITLE_MIN_MARGIN {
+        Some(res)
+    } else {
+        None
+    }
+}
+
+/// 按需从整帧画面执行 `Synthesis` N47 配方标题封闭词表消歧：
+/// 仅在 `candidate_names.len() > 1` 时裁剪并匹配（单配方调用零开销直接返回 `None`）。
+pub fn match_recipe_title_in_frame(
+    frame: &RgbaImage,
+    synthesis_window_rect: PixelRect,
+    recipe_title_roi: NormalizedRect,
+    candidate_names: &[String],
+) -> Option<TextMatchResult> {
+    if candidate_names.len() <= 1 {
+        return None;
+    }
+    let crop = extract_recipe_title_crop(frame, synthesis_window_rect, recipe_title_roi)?;
+    match_recipe_title_candidates(&crop, candidate_names)
 }
 
 #[cfg(test)]
@@ -868,5 +1345,124 @@ mod tests {
         // 空白暗底面板应安全返回 None
         let blank = RgbaImage::from_pixel(120, 28, Rgba([36, 36, 40, 255]));
         assert!(matcher.match_dark_panel_roi(&blank).is_none());
+    }
+
+    #[test]
+    fn recipe_title_cropper_bridges_fullwidth_space_and_rejects_far_right_step_badge() {
+        let Some(font) = shared_cjk_font() else {
+            return;
+        };
+        let bg = Rgba([48, 48, 50, 255]);
+        let fg = Rgba([238, 225, 197, 255]);
+
+        // 1. 全角空格 `\u{3000}` 桥接测试：默认 0.95*line_h 会截断，而 1.8*line_h 完整保留全串
+        let spaced_title = "管弦乐琴乐谱：高贝扎四天王之战\u{3000}～禁断的记忆～";
+        let roi = render_label_on_panel(font, spaced_title, 20.0, bg, fg);
+        let default_crop = extract_dark_panel_text_crop(&roi).expect("default crop");
+        let bridged_crop =
+            extract_dark_panel_text_crop_with_gap(&roi, RECIPE_TITLE_INTER_GAP_RATIO)
+                .expect("bridged crop");
+        assert!(
+            bridged_crop.width > default_crop.width + 60,
+            "1.8*line_h must bridge full-width space (bridged_w={} vs default_w={})",
+            bridged_crop.width,
+            default_crop.width
+        );
+
+        // 2. 右侧远端「工次」/ `#54` 角标（间距 > 4 * line_h）必须被拒绝，不污染标题裁剪宽度
+        let title_img = render_label_on_panel(font, "损毁的水道部件", 20.0, bg, fg);
+        let badge_img = render_label_on_panel(font, "#54", 18.0, bg, Rgba([248, 220, 120, 255]));
+        let gap_px = 110u32; // > 5 * line_h
+        let combined_w = title_img.width() + gap_px + badge_img.width();
+        let combined_h = title_img.height().max(badge_img.height());
+        let mut combined = RgbaImage::from_pixel(combined_w, combined_h, bg);
+        imageops::overlay(&mut combined, &title_img, 0, 0);
+        imageops::overlay(
+            &mut combined,
+            &badge_img,
+            i64::from(title_img.width() + gap_px),
+            0,
+        );
+
+        let clean_ref =
+            extract_dark_panel_text_crop_with_gap(&title_img, RECIPE_TITLE_INTER_GAP_RATIO)
+                .expect("clean title crop");
+        let cropped =
+            extract_dark_panel_text_crop_with_gap(&combined, RECIPE_TITLE_INTER_GAP_RATIO)
+                .expect("combined crop");
+        assert!(
+            cropped.width.abs_diff(clean_ref.width) <= 2,
+            "far-right badge must be rejected: cropped_w={} vs clean_w={}",
+            cropped.width,
+            clean_ref.width
+        );
+    }
+
+    #[test]
+    fn hybrid_diff_span_zncc_resolves_cosmic_one_char_diff_triples_and_respects_gates() {
+        let Some(font) = shared_cjk_font() else {
+            return;
+        };
+        let bg = Rgba([48, 48, 50, 255]);
+        let fg = Rgba([238, 225, 197, 255]);
+
+        let triples: [&[&str]; 3] = [
+            &[
+                "宇宙探索用的名匠药",
+                "宇宙探索用的巨匠药",
+                "宇宙探索用的魔匠药",
+            ],
+            &["特定用途的合金块", "特定用途的合金板", "特定用途的合金锭"],
+            &[
+                "宇宙探索用的红滴糖",
+                "宇宙探索用的绿滴糖",
+                "宇宙探索用的黄滴糖",
+            ],
+        ];
+
+        for triple in triples {
+            let candidates: Vec<String> = triple.iter().map(|s| (*s).to_string()).collect();
+            let matcher = ClosedVocabMatcher::from_labels(&candidates).expect("build matcher");
+            for px_size in [14.0f32, 21.0f32] {
+                for (expected_idx, &label) in triple.iter().enumerate() {
+                    let roi = render_label_on_panel(font, label, px_size, bg, fg);
+                    let crop =
+                        extract_dark_panel_text_crop_with_gap(&roi, RECIPE_TITLE_INTER_GAP_RATIO)
+                            .expect("extract crop");
+                    let res = matcher
+                        .match_crop_hybrid(&crop)
+                        .unwrap_or_else(|| panic!("hybrid match failed for {label} @ {px_size}px"));
+                    assert_eq!(
+                        res.best.index,
+                        expected_idx,
+                        "expected {label} @ {px_size}px, got {} (score={:.3}, margin={:.3})",
+                        res.best.label,
+                        res.best.score,
+                        res.margin()
+                    );
+                    assert!(
+                        res.best.score >= 0.70 && res.margin() >= 0.08,
+                        "weak hybrid separation for {label} @ {px_size}px: score={:.3}, margin={:.3}",
+                        res.best.score,
+                        res.margin()
+                    );
+
+                    // 走有界 LRU 缓存入口同样精确命中（且单候选直接返回 None）
+                    let cached_res = match_recipe_title_candidates(&crop, &candidates)
+                        .expect("cached recipe title match");
+                    assert_eq!(cached_res.best.label, label);
+                    assert!(match_recipe_title_candidates(&crop, &candidates[..1]).is_none());
+                }
+            }
+        }
+
+        // 过矮裁剪图（height < 6px）必须安全返回 None
+        let tiny_crop = TextForegroundCrop {
+            pixels: vec![1.0; 40 * 5],
+            width: 40,
+            height: 5,
+        };
+        let cands = vec!["宇宙探索用的名匠药".to_string(), "宇宙探索用的巨匠药".to_string()];
+        assert!(match_recipe_title_candidates(&tiny_crop, &cands).is_none());
     }
 }

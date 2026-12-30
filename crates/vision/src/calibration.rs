@@ -163,6 +163,10 @@ impl WindowCalibration {
 /// 见 [`ParameterWidgetRois`]。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SynthesisWindowRois {
+    /// 制作窗口顶部 `synthesis.uld` N47 配方名称安全区（逻辑 `(58, 13, 330×26) / (476×379)`，
+    /// 跨普通 HQ / 收藏品 Compact / 折叠态 / 制作模拟器 100% 不变，避开右侧「工次」与 `#step` 角标）
+    #[serde(default = "default_recipe_title_roi")]
+    pub recipe_title: NormalizedRect,
     pub abort_button: NormalizedRect,
     pub durability: NormalizedRect,
     /// 耐久数字正下方 `synthesis.uld` id=87..94 的 8 个 `14×14` 耐久方块槽位区（用于耐久物理交叉校验）
@@ -174,6 +178,12 @@ pub struct SynthesisWindowRois {
     pub condition_orb: NormalizedRect,
     pub condition_text: NormalizedRect,
     pub step_count: NormalizedRect,
+}
+
+const fn default_recipe_title_roi() -> NormalizedRect {
+    // 严格对应 `synthesis.uld` N47 标题安全区：逻辑 (58, 13, 330×26) / (476×379)
+    // 100% 覆盖全库最宽配方（322px < 330px），严格位于「工次」(y >= 38) 上方与工次数字/#step (x >= 390) 左侧
+    NormalizedRect::new(0.122, 0.034, 0.693, 0.069)
 }
 
 const fn default_durability_blocks_roi() -> NormalizedRect {
@@ -209,6 +219,7 @@ impl SynthesisWindowRois {
 impl Default for SynthesisWindowRois {
     fn default() -> Self {
         Self {
+            recipe_title: default_recipe_title_roi(),
             abort_button: NormalizedRect::new(0.736, 0.890, 0.235, 0.055),
             durability: NormalizedRect::new(0.029, 0.222, 0.224, 0.064),
             durability_blocks: default_durability_blocks_roi(),

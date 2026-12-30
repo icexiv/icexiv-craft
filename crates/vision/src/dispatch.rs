@@ -121,12 +121,218 @@ pub fn detect_duty_action_layout_mode(
     (prior, 0.25)
 }
 
+/// `_ActionContents` 左格任务制作技能图标分类（宇宙稳手 `001953` vs 奇迹之材 `061277`）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DutyActionIconKind {
+    StellarSteadyHand,
+    MaterialMiracle,
+    #[default]
+    Unknown,
+}
+
+impl DutyActionIconKind {
+    pub const fn as_expert_action(self) -> Option<ExpertAction> {
+        match self {
+            Self::StellarSteadyHand => Some(ExpertAction::StellarSteadyHand),
+            Self::MaterialMiracle => Some(ExpertAction::MaterialMiracle),
+            Self::Unknown => None,
+        }
+    }
+
+    pub const fn from_expert_action(action: ExpertAction) -> Self {
+        match action {
+            ExpertAction::StellarSteadyHand => Self::StellarSteadyHand,
+            ExpertAction::MaterialMiracle => Self::MaterialMiracle,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// 左格 4×4 网格中严格避开外金框与右下角 `x/y` 充能角标区 `[0.40.., 0.58..]` 的 10 个干净采样格。
+const DUTY_ICON_CLEAN_CELLS: [(usize, usize); 10] = [
+    (0, 0),
+    (1, 0),
+    (2, 0),
+    (3, 0),
+    (0, 1),
+    (1, 1),
+    (2, 1),
+    (3, 1),
+    (0, 2),
+    (0, 3),
+];
+
+/// 宇宙稳手（Action 46843, icon 1953）在 10 个干净采样格上的离线归一化亮度 + 拮抗色度统计签名（30 维）。
+const STELLAR_STEADY_HAND_ICON_DESC: [f32; 30] = [
+    -0.4309, 0.0491, 0.1193, -0.0693, 0.2125, 0.2692, -0.0727, 0.1568, 0.2556, -0.5777, 0.0334,
+    0.0734, 0.0714, 0.1896, 0.2824, 0.1421, 0.2983, 0.3125, 0.1678, 0.2381, 0.3175, -0.0475,
+    0.1508, 0.2438, 0.2067, 0.2180, 0.3196, 0.6100, 0.1027, 0.2591,
+];
+
+/// 奇迹之材（Action 41269, icon 61277）在 10 个干净采样格上的离线归一化亮度 + 拮抗色度统计签名（30 维）。
+const MATERIAL_MIRACLE_ICON_DESC: [f32; 30] = [
+    -0.3482, 0.1491, 0.0605, 0.0349, 0.1647, 0.1833, 0.0052, 0.2495, 0.2733, -0.4141, 0.4513,
+    0.4052, -0.2704, 0.1589, 0.1254, 0.4963, 0.0691, 0.1469, 0.5247, 0.0721, 0.2433, 0.1986,
+    0.1721, 0.4721, -0.2652, 0.1236, 0.0914, 0.0382, -0.0138, -0.0224,
+];
+
+const DUTY_ICON_MIN_SCORE: f32 = 0.72;
+const DUTY_ICON_MIN_MARGIN: f32 = 0.10;
+const DUTY_ICON_MIN_MEAN_V: f32 = 0.32;
+const DUTY_ICON_MIN_MEAN_CHROMA: f32 = 0.08;
+
+/// 使用离线 10 格归一化亮度 + 拮抗色度统计签名分类 `_ActionContents` 左格任务制作技能图标
+/// （`StellarSteadyHand` vs `MaterialMiracle`，严格排除外金框与右下角 `x/y` 充能角标区）。
+///
+/// 当图标处于灰暗不可用态（`is_disabled` 或明度/色度过低）、区域越界、得分 `< 0.72` 或
+/// 双类边际 `< 0.10` 时，安全返回 `(DutyActionIconKind::Unknown, 0.0)`。
+pub fn classify_duty_action_left_slot_icon(
+    frame: &RgbaImage,
+    slot_rect: PixelRect,
+    is_disabled: bool,
+) -> (DutyActionIconKind, f32) {
+    if is_disabled {
+        return (DutyActionIconKind::Unknown, 0.0);
+    }
+    let (fw, fh) = frame.dimensions();
+    if slot_rect.width < 20.0
+        || slot_rect.height < 20.0
+        || slot_rect.x < 0.0
+        || slot_rect.y < 0.0
+        || slot_rect.x + slot_rect.width > fw as f32 + 1.0
+        || slot_rect.y + slot_rect.height > fh as f32 + 1.0
+    {
+        return (DutyActionIconKind::Unknown, 0.0);
+    }
+
+    const X_START: f32 = 0.14;
+    const X_SPAN: f32 = 0.72;
+    const Y_START: f32 = 0.14;
+    const Y_SPAN: f32 = 0.66;
+
+    let mut raw = [0.0f32; 30];
+    let mut sum_v = 0.0f32;
+    let mut sum_chroma = 0.0f32;
+    let mut total_px = 0u32;
+
+    for (ci, &(gx, gy)) in DUTY_ICON_CLEAN_CELLS.iter().enumerate() {
+        let fx0 = X_START + (gx as f32) * (X_SPAN * 0.25);
+        let fx1 = X_START + ((gx + 1) as f32) * (X_SPAN * 0.25);
+        let fy0 = Y_START + (gy as f32) * (Y_SPAN * 0.25);
+        let fy1 = Y_START + ((gy + 1) as f32) * (Y_SPAN * 0.25);
+
+        let px0 = (slot_rect.x + fx0 * slot_rect.width)
+            .floor()
+            .clamp(0.0, fw.saturating_sub(1) as f32) as u32;
+        let px1 = (slot_rect.x + fx1 * slot_rect.width)
+            .ceil()
+            .clamp(0.0, fw as f32) as u32;
+        let py0 = (slot_rect.y + fy0 * slot_rect.height)
+            .floor()
+            .clamp(0.0, fh.saturating_sub(1) as f32) as u32;
+        let py1 = (slot_rect.y + fy1 * slot_rect.height)
+            .ceil()
+            .clamp(0.0, fh as f32) as u32;
+
+        if px0 >= px1 || py0 >= py1 {
+            return (DutyActionIconKind::Unknown, 0.0);
+        }
+
+        let mut sr = 0.0f32;
+        let mut sg = 0.0f32;
+        let mut sb = 0.0f32;
+        let mut n = 0u32;
+        for y in py0..py1 {
+            for x in px0..px1 {
+                let p = frame.get_pixel(x, y);
+                let r = f32::from(p[0]) / 255.0;
+                let g = f32::from(p[1]) / 255.0;
+                let b = f32::from(p[2]) / 255.0;
+                let mx = r.max(g).max(b);
+                let mn = r.min(g).min(b);
+                sum_v += mx;
+                sum_chroma += mx - mn;
+                sr += r;
+                sg += g;
+                sb += b;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return (DutyActionIconKind::Unknown, 0.0);
+        }
+        total_px += n;
+        let inv_n = 1.0 / n as f32;
+        let mr = sr * inv_n;
+        let mg = sg * inv_n;
+        let mb = sb * inv_n;
+        raw[ci * 3] = 0.299 * mr + 0.587 * mg + 0.114 * mb;
+        raw[ci * 3 + 1] = mr - mg;
+        raw[ci * 3 + 2] = 0.5 * (mr + mg) - mb;
+    }
+
+    if total_px == 0 {
+        return (DutyActionIconKind::Unknown, 0.0);
+    }
+    let mean_v = sum_v / total_px as f32;
+    let mean_chroma = sum_chroma / total_px as f32;
+    if mean_v < DUTY_ICON_MIN_MEAN_V || mean_chroma < DUTY_ICON_MIN_MEAN_CHROMA {
+        return (DutyActionIconKind::Unknown, 0.0);
+    }
+
+    let luma_mean: f32 = (0..10).map(|i| raw[i * 3]).sum::<f32>() / 10.0;
+    let luma_norm = (0..10)
+        .map(|i| (raw[i * 3] - luma_mean).powi(2))
+        .sum::<f32>()
+        .sqrt();
+    let chroma_norm = (0..10)
+        .map(|i| raw[i * 3 + 1].powi(2) + raw[i * 3 + 2].powi(2))
+        .sum::<f32>()
+        .sqrt();
+    if luma_norm < 0.05 || chroma_norm < 0.05 {
+        return (DutyActionIconKind::Unknown, 0.0);
+    }
+
+    let mut desc = [0.0f32; 30];
+    for i in 0..10 {
+        desc[i * 3] = (raw[i * 3] - luma_mean) / luma_norm;
+        desc[i * 3 + 1] = raw[i * 3 + 1] / chroma_norm;
+        desc[i * 3 + 2] = raw[i * 3 + 2] / chroma_norm;
+    }
+
+    let score_against = |ref_desc: &[f32; 30]| -> f32 {
+        let luma_dot: f32 = (0..10).map(|i| desc[i * 3] * ref_desc[i * 3]).sum();
+        let chroma_dot: f32 = (0..10)
+            .map(|i| desc[i * 3 + 1] * ref_desc[i * 3 + 1] + desc[i * 3 + 2] * ref_desc[i * 3 + 2])
+            .sum();
+        0.45 * luma_dot + 0.55 * chroma_dot
+    };
+
+    let ssh_score = score_against(&STELLAR_STEADY_HAND_ICON_DESC);
+    let mm_score = score_against(&MATERIAL_MIRACLE_ICON_DESC);
+
+    let (best_kind, best_score, second_score) = if ssh_score >= mm_score {
+        (DutyActionIconKind::StellarSteadyHand, ssh_score, mm_score)
+    } else {
+        (DutyActionIconKind::MaterialMiracle, mm_score, ssh_score)
+    };
+    let margin = best_score - second_score;
+    if best_score >= DUTY_ICON_MIN_SCORE && margin >= DUTY_ICON_MIN_MARGIN {
+        let conf = ((best_score - 0.50) * 1.4)
+            .min(0.55 + margin * 2.0)
+            .clamp(0.55, 0.99);
+        (best_kind, conf)
+    } else {
+        (DutyActionIconKind::Unknown, 0.0)
+    }
+}
+
 /// `_ActionContents` 任务指令 1（左格：宇宙稳手 / 奇迹之材）剩余次数与可用性视觉观测来源
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DutySteadyHandObservationSource {
     /// `_ActionContents` 为单槽模式（仅宇宙返回，无左格任务制作技能），剩余次数必为 0
     SingleSlotLayout,
-    /// 左格右下角 `x/y` 充能分数 OCR 精确命中（`max == expected_max && cur <= max`）
+    /// 左格右下角 `x/y` 充能分数 OCR 精确命中（`max` 命中候选上限集合且 `cur <= max`）
     ChargeFractionOcr,
     /// 左格图标主体呈 `0.50×` 乘暗/灰暗不可用态（0 次）
     GreyedOutIcon,
@@ -153,6 +359,13 @@ pub struct DutySteadyHandObservation {
     pub icon_p90_chroma: f32,
     pub source: DutySteadyHandObservationSource,
     pub confidence: f32,
+    /// 左格任务技能图标分类结果（`StellarSteadyHand` / `MaterialMiracle` / `Unknown`；
+    /// 单槽、灰暗不可用态或低边际时安全返回 `Unknown`）
+    #[serde(default)]
+    pub detected_icon_kind: DutyActionIconKind,
+    /// 左格图标分类置信度（`0.0..=1.0`）
+    #[serde(default)]
+    pub icon_kind_confidence: f32,
 }
 
 /// 检测 `_ActionContents` 宇宙稳手（左格）单/双槽布局、右下角 `x/y` 剩余次数与 `0.50×` 乘暗不可用态（< 0.2ms）。
@@ -178,15 +391,7 @@ pub fn detect_duty_steady_hand_charges(
 }
 
 /// 统一检测 `_ActionContents` 任务指令 1（左格，支持 `StellarSteadyHand 001953` 与 `MaterialMiracle 061277`）
-/// 的单/双槽布局、右下角 `x/y` 充能数字与 `0.50× V + Chroma` 乘暗不可用态（< 0.2ms）：
-/// - `expected_max_charges`: 当前配方静态充能上限（`1..=4`）；为 `0` 时直接返回 `Unknown`。
-/// - 单槽高置信（`Single`, `conf >= 0.55`）=> 仅有宇宙返回，无左格任务技能，返回 `Some(0)`。
-/// - 双槽（`Dual`）=> 投影左格 48×48 外金框，联合检测：
-///   1. 在扣除 14% 外金框与右下角角标区的主体 ROI 上通过公共 `V + Chroma` 模块判别 `0.50×` 乘暗不可用态
-///      （优先相对亮态基线，冷启动无基线时按对应贴图实测参考值 + 可选同屏亮态参照增益判定；
-///      半透明栏 `addon_alpha < 220` 保守关闭无基线绝对判暗）；
-///   2. 左格右下角内框 `[0.42..0.95, 0.65..0.93]`（含偏移兜底 `[0.42..0.96, 0.66..0.96]`）读取 `x/y` 分数，
-///      校验 `max == expected_max_charges && cur <= expected_max_charges`。
+/// 的单/双槽布局、左格图标分类、右下角 `x/y` 充能数字与 `0.50× V + Chroma` 乘暗不可用态（< 0.2ms）。
 #[allow(clippy::too_many_arguments)]
 pub fn detect_duty_action_charges(
     frame: &RgbaImage,
@@ -198,9 +403,59 @@ pub fn detect_duty_action_charges(
     bright_baseline: Option<IconLuminanceChroma>,
     bright_reference_gain: Option<f32>,
 ) -> DutySteadyHandObservation {
+    if expected_max_charges == 0 {
+        let (layout_mode, layout_confidence) =
+            detect_duty_action_layout_mode(frame, widget_rect, prior_layout);
+        return DutySteadyHandObservation {
+            layout_mode,
+            layout_confidence,
+            observed_charges: None,
+            ocr_fraction: None,
+            icon_mean_value: 0.0,
+            icon_p90_value: 0.0,
+            icon_mean_chroma: 0.0,
+            icon_p90_chroma: 0.0,
+            source: DutySteadyHandObservationSource::Unknown,
+            confidence: 0.0,
+            detected_icon_kind: DutyActionIconKind::Unknown,
+            icon_kind_confidence: 0.0,
+        };
+    }
+    let single = [(duty_action, expected_max_charges)];
+    detect_duty_action_charges_for_candidates(
+        frame,
+        widget_rect,
+        &single,
+        prior_layout,
+        addon_alpha,
+        bright_baseline,
+        bright_reference_gain,
+    )
+}
+
+/// 面向同参碰撞候选集合的多候选 `_ActionContents` 检测（< 0.25ms）：
+/// - `candidate_actions`: 同 `(job, P, Q, D, layout)` 碰撞组中所有含任务技能候选的 `(ExpertAction, max_charges)` 列表（仅含 `max > 0` 项）；
+/// - 区分单槽（无左格任务制作技能 => `SingleSlotLayout`, `observed_charges = Some(0)`）与双槽（有左格任务技能）；
+/// - 在双槽下联合执行左格图标分类（`StellarSteadyHand 001953` vs `MaterialMiracle 061277`）、
+///   多候选 `max_charges` 集合的 `x/y` 分数 OCR，以及 `0.50× V + Chroma` 乘暗不可用态检测；
+/// - 灰暗不可用态或低边际时 `detected_icon_kind` 安全回退 `Unknown`，保持单/双槽与 `max_charges` 识别可靠。
+#[allow(clippy::too_many_arguments)]
+pub fn detect_duty_action_charges_for_candidates(
+    frame: &RgbaImage,
+    widget_rect: PixelRect,
+    candidate_actions: &[(ExpertAction, u8)],
+    prior_layout: DutyActionLayoutMode,
+    addon_alpha: u8,
+    bright_baseline: Option<IconLuminanceChroma>,
+    bright_reference_gain: Option<f32>,
+) -> DutySteadyHandObservation {
     let (layout_mode, layout_confidence) =
         detect_duty_action_layout_mode(frame, widget_rect, prior_layout);
-    let unknown = |mode, lconf, stats: IconLuminanceChroma| DutySteadyHandObservation {
+    let make_unknown = |mode,
+                        lconf,
+                        stats: IconLuminanceChroma,
+                        icon_kind: DutyActionIconKind,
+                        icon_conf: f32| DutySteadyHandObservation {
         layout_mode: mode,
         layout_confidence: lconf,
         observed_charges: None,
@@ -211,13 +466,30 @@ pub fn detect_duty_action_charges(
         icon_p90_chroma: stats.p90_chroma,
         source: DutySteadyHandObservationSource::Unknown,
         confidence: 0.0,
+        detected_icon_kind: icon_kind,
+        icon_kind_confidence: icon_conf,
     };
 
-    if expected_max_charges == 0 {
-        return unknown(
+    let mut allowed_maxes: Vec<u8> = Vec::new();
+    let mut distinct_actions: Vec<ExpertAction> = Vec::new();
+    for &(act, max_c) in candidate_actions {
+        if max_c == 0 {
+            continue;
+        }
+        if !allowed_maxes.contains(&max_c) {
+            allowed_maxes.push(max_c);
+        }
+        if !distinct_actions.contains(&act) {
+            distinct_actions.push(act);
+        }
+    }
+    if allowed_maxes.is_empty() {
+        return make_unknown(
             layout_mode,
             layout_confidence,
             IconLuminanceChroma::default(),
+            DutyActionIconKind::Unknown,
+            0.0,
         );
     }
 
@@ -234,23 +506,29 @@ pub fn detect_duty_action_charges(
             icon_p90_chroma: 0.0,
             source: DutySteadyHandObservationSource::SingleSlotLayout,
             confidence: layout_confidence,
+            detected_icon_kind: DutyActionIconKind::Unknown,
+            icon_kind_confidence: 0.0,
         };
     }
 
     if layout_mode != DutyActionLayoutMode::Dual {
-        return unknown(
+        return make_unknown(
             layout_mode,
             layout_confidence,
             IconLuminanceChroma::default(),
+            DutyActionIconKind::Unknown,
+            0.0,
         );
     }
 
     let (fw, fh) = frame.dimensions();
     let Some((lx, ly, lw, lh)) = DutyActionLayoutMode::Dual.slot_local_rect(0) else {
-        return unknown(
+        return make_unknown(
             layout_mode,
             layout_confidence,
             IconLuminanceChroma::default(),
+            DutyActionIconKind::Unknown,
+            0.0,
         );
     };
     let sx = widget_rect.width / DutyActionLayoutMode::WIDGET_BASE_WIDTH;
@@ -266,10 +544,12 @@ pub fn detect_duty_action_charges(
         || slot_x + slot_w > fw as f32 + 1.0
         || slot_y + slot_h > fh as f32 + 1.0
     {
-        return unknown(
+        return make_unknown(
             layout_mode,
             layout_confidence,
             IconLuminanceChroma::default(),
+            DutyActionIconKind::Unknown,
+            0.0,
         );
     }
 
@@ -278,39 +558,111 @@ pub fn detect_duty_action_charges(
     let rw = (slot_w.round() as u32).min(fw.saturating_sub(rx0));
     let rh = (slot_h.round() as u32).min(fh.saturating_sub(ry0));
     if rw < 20 || rh < 20 {
-        return unknown(
+        return make_unknown(
             layout_mode,
             layout_confidence,
             IconLuminanceChroma::default(),
+            DutyActionIconKind::Unknown,
+            0.0,
         );
     }
 
-    // 2. 通过公共 `V + Chroma` 模块提取左格图标主体明度与色度，并判定 0.50× 乘暗不可用态
+    // 2. 先提取左格主体明度/色度并尝试亮态图标分类（后续若确认 0.50× 乘暗则安全清回 Unknown）
     let slot_rect = PixelRect::new(rx0 as f32, ry0 as f32, rw as f32, rh as f32);
     let icon_stats =
         sample_icon_luminance_chroma(frame, slot_rect, IconSampleRegion::DUTY_ACTION_BODY)
             .unwrap_or_default();
+    let (raw_icon_kind, raw_icon_conf) =
+        classify_duty_action_left_slot_icon(frame, slot_rect, false);
+
     let avail_cfg = IconAvailabilityConfig::default();
     let availability = if let Some(base) = bright_baseline {
         classify_icon_against_baseline(icon_stats, base, None, &avail_cfg)
-    } else if let Some(reference) =
-        shipped_icon_reference(duty_action, IconSampleRegionKind::DutyActionBody)
+    } else if let Some(matched_act) = raw_icon_kind
+        .as_expert_action()
+        .filter(|a| distinct_actions.contains(a))
     {
-        classify_icon_cold_start(
-            icon_stats,
-            reference,
-            addon_alpha,
-            bright_reference_gain,
-            None,
-            &avail_cfg,
-        )
+        shipped_icon_reference(matched_act, IconSampleRegionKind::DutyActionBody)
+            .map(|reference| {
+                classify_icon_cold_start(
+                    icon_stats,
+                    reference,
+                    addon_alpha,
+                    bright_reference_gain,
+                    None,
+                    &avail_cfg,
+                )
+            })
+            .unwrap_or_default()
+    } else if distinct_actions.len() == 1 {
+        shipped_icon_reference(distinct_actions[0], IconSampleRegionKind::DutyActionBody)
+            .map(|reference| {
+                classify_icon_cold_start(
+                    icon_stats,
+                    reference,
+                    addon_alpha,
+                    bright_reference_gain,
+                    None,
+                    &avail_cfg,
+                )
+            })
+            .unwrap_or_default()
     } else {
-        IconAvailabilityAssessment::default()
+        // 碰撞组同时包含稳手与奇迹之材且图标分类未决：保守要求所有候选贴图参考一致判暗，防止亮态稳手被奇迹之材参考误判暗
+        let mut all_disabled = true;
+        let mut min_conf = 1.0f32;
+        let mut any_ref = false;
+        let mut last_assess = IconAvailabilityAssessment::default();
+        for &act in &distinct_actions {
+            if let Some(reference) =
+                shipped_icon_reference(act, IconSampleRegionKind::DutyActionBody)
+            {
+                any_ref = true;
+                let a = classify_icon_cold_start(
+                    icon_stats,
+                    reference,
+                    addon_alpha,
+                    bright_reference_gain,
+                    None,
+                    &avail_cfg,
+                );
+                if a.state != IconAvailabilityState::Disabled {
+                    all_disabled = false;
+                } else {
+                    min_conf = min_conf.min(a.confidence);
+                }
+                last_assess = a;
+            }
+        }
+        if any_ref && all_disabled {
+            IconAvailabilityAssessment {
+                state: IconAvailabilityState::Disabled,
+                v_ratio: last_assess.v_ratio,
+                chroma_ratio: last_assess.chroma_ratio,
+                confidence: min_conf,
+            }
+        } else {
+            IconAvailabilityAssessment::default()
+        }
     };
     let is_disabled = availability.state == IconAvailabilityState::Disabled;
+    let (detected_icon_kind, icon_kind_confidence) = if is_disabled {
+        (DutyActionIconKind::Unknown, 0.0)
+    } else {
+        (raw_icon_kind, raw_icon_conf)
+    };
 
-    // 3. 裁切左格右下角 `x/y` 充能数字区（主框紧贴内框避开金色底边，兜底框兼容 ±2px 垂直偏移）
-    let expected_u32 = u32::from(expected_max_charges);
+    // 3. 裁切左格右下角 `x/y` 充能数字区（支持多候选 `max_charges` 集合）
+    let matches_allowed_max = |m: u32| -> bool {
+        u8::try_from(m).is_ok_and(|m8| allowed_maxes.contains(&m8))
+    };
+    let matches_detected_kind_max = |m: u32| -> bool {
+        let Some(act) = detected_icon_kind.as_expert_action() else {
+            return false;
+        };
+        u8::try_from(m).is_ok_and(|m8| candidate_actions.contains(&(act, m8)))
+    };
+
     let badge_windows: &[(f32, f32, f32, f32)] = &[
         (0.42, 0.65, 0.53, 0.28), // 主框 [0.42..0.95, 0.65..0.93]
         (0.42, 0.66, 0.54, 0.30), // 垂直微偏兜底 [0.42..0.96, 0.66..0.96]
@@ -330,18 +682,29 @@ pub fn detect_duty_action_charges(
             if res.confidence < 0.62 {
                 return None;
             }
-            if res.pair.max == expected_u32 && res.pair.current <= expected_u32 {
+            if matches_allowed_max(res.pair.max) && res.pair.current <= res.pair.max {
                 return Some((res.pair.current as u8, res.pair.max as u8, res.confidence));
             }
-            // 若主判分母受角标金边微扰（如 `2` 误读 `7`），仅当唯一备选分母精确吻合配方上限时采用
+            // 若主判分母受角标金边微扰（如 `2` 误读 `7`），仅当备选分母唯一命中候选上限集合
+            // （或唯一命中已分类左格图标对应的上限）时采用
             let matching_alts: Vec<_> = res
                 .alternatives
                 .iter()
-                .filter(|a| a.max == expected_u32 && a.current <= expected_u32)
+                .filter(|a| matches_allowed_max(a.max) && a.current <= a.max)
                 .collect();
             if matching_alts.len() == 1 && res.confidence >= 0.66 {
                 let a = matching_alts[0];
                 return Some((a.current as u8, a.max as u8, res.confidence * 0.94));
+            }
+            if matching_alts.len() > 1 && res.confidence >= 0.66 {
+                let kind_alts: Vec<_> = matching_alts
+                    .into_iter()
+                    .filter(|a| matches_detected_kind_max(a.max))
+                    .collect();
+                if kind_alts.len() == 1 {
+                    let a = kind_alts[0];
+                    return Some((a.current as u8, a.max as u8, res.confidence * 0.94));
+                }
             }
             None
         };
@@ -382,10 +745,12 @@ pub fn detect_duty_action_charges(
             icon_p90_chroma: icon_stats.p90_chroma,
             source: DutySteadyHandObservationSource::ChargeFractionOcr,
             confidence: conf,
+            detected_icon_kind,
+            icon_kind_confidence,
         };
     }
 
-    // 4. 图标主体呈 0.50× 乘暗/灰暗不可用态 -> 判为 0 次
+    // 4. 图标主体呈 0.50× 乘暗/灰暗不可用态 -> 判为 0 次（detected_icon_kind 已安全置为 Unknown）
     if is_disabled && layout_confidence >= 0.50 {
         let conf = availability.confidence.clamp(0.65, 0.95);
         return DutySteadyHandObservation {
@@ -399,10 +764,18 @@ pub fn detect_duty_action_charges(
             icon_p90_chroma: icon_stats.p90_chroma,
             source: DutySteadyHandObservationSource::GreyedOutIcon,
             confidence: conf,
+            detected_icon_kind: DutyActionIconKind::Unknown,
+            icon_kind_confidence: 0.0,
         };
     }
 
-    unknown(layout_mode, layout_confidence, icon_stats)
+    make_unknown(
+        layout_mode,
+        layout_confidence,
+        icon_stats,
+        detected_icon_kind,
+        icon_kind_confidence,
+    )
 }
 
 /// 单个制作技能的外部执行通道

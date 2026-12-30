@@ -109,3 +109,24 @@ fn normal_hq_offset_aligns_hq_rate_below_quality_bar_and_covers_percent() {
     let center_y = normal.hq_rate.y + normal.hq_rate.height * 0.5;
     assert!((center_y - 0.425).abs() < 0.01);
 }
+
+#[test]
+fn recipe_title_n47_roi_is_layout_invariant_and_avoids_step_labels() {
+    let default_rois = SynthesisWindowRois::default();
+    let normal_rois = default_rois.with_normal_hq_offset();
+    assert!(default_rois.recipe_title.is_valid());
+    assert_eq!(default_rois.recipe_title, NormalizedRect::new(0.122, 0.034, 0.693, 0.069));
+    // N47 位于 TimelineId=0，跨普通 HQ / 收藏品 Compact / 折叠态 / 制作模拟器 100% 不变
+    assert_eq!(normal_rois.recipe_title, default_rois.recipe_title);
+    // 严格位于「工次」标签 (y >= 38 / 379) 上方与工次数字 / Debug `#step` (x >= 390 / 476) 左侧
+    let right_logical_x = (default_rois.recipe_title.x + default_rois.recipe_title.width) * 476.0;
+    let bottom_logical_y = (default_rois.recipe_title.y + default_rois.recipe_title.height) * 379.0;
+    assert!(
+        right_logical_x <= 389.0,
+        "recipe_title right edge {right_logical_x:.1} must stay left of step badge x>=390"
+    );
+    assert!(
+        bottom_logical_y <= 39.5,
+        "recipe_title bottom edge {bottom_logical_y:.1} must stay clear of 工次 y>=38"
+    );
+}

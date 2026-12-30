@@ -4,12 +4,62 @@ use std::sync::OnceLock;
 
 use craft_sim::{
     CalibratedOrbModel, ConditionWeights, CraftCondition, CrafterProfile, DoHJob, EXPERT_PRESETS,
-    ExpertRecipeSpec, RecipeMatchSource, UtilityWeights, conditions_flag_for_rlvl,
+    ExpertAction, ExpertRecipeSpec, RecipeMatchSource, UtilityWeights, conditions_flag_for_rlvl,
     infer_utility_profile, resolve_condition_weights,
 };
-use vision::{SynthesisObservation, ValuePair};
+use vision::{DutyActionIconKind, SynthesisObservation, ValuePair};
 
 use crate::recipe_db::RecipeDatabase;
+
+/// `_ActionContents` 任务指令 1 观测结果映射出的配方消歧提示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DutyActionDisambiguationHint {
+    /// 单槽模式（仅有宇宙返回，无左格任务制作技能）-> 仅保留 `ssh == 0 && mm == 0` 候选。
+    SingleSlotNoDutyAction,
+    /// 双槽模式（存在左格任务制作技能）-> 保留具备对应技能类型与/或静态充能上限 `y` 的候选。
+    DualSlot {
+        kind: Option<DutyActionIconKind>,
+        max_charges: Option<u8>,
+    },
+}
+
+/// 3 路精准配方消歧提示：融合 `Synthesis` N47 配方标题匹配与 `_ActionContents` 任务技能观测。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecipeDisambiguationHints<'a> {
+    pub matched_recipe_name: Option<&'a str>,
+    pub duty_action: Option<DutyActionDisambiguationHint>,
+}
+
+/// 碰撞组内出现的一种非零任务制作技能变体 `(action, max_charges)`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CandidateDutyActionVariant {
+    pub action: ExpertAction,
+    pub max_charges: u8,
+}
+
+/// `(job, P, Q, D, layout)` 同参碰撞组元数据，供调用方按需触发 N47 标题识别与 `_ActionContents` 观测。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecipeCollisionInfo {
+    /// 应用当前消歧提示后剩余的同参候选数量（`1` 表示已唯一锁定）
+    pub matched_count: usize,
+    /// 是否由跨职业回退路径命中
+    pub is_cross_job: bool,
+    /// 当前候选集合中去重后的配方名列表（确定顺序，可直接作为 N47 封闭词表与缓存键）
+    pub distinct_candidate_names: Vec<String>,
+    /// 候选集合中是否存在任意具备任务制作技能（宇宙稳手 / 奇迹之材）的配方
+    pub any_candidate_has_duty_charges: bool,
+    /// 候选集合中全部去重后的非零任务技能变体（供多候选 `_ActionContents` 观测）
+    pub candidate_duty_variants: Vec<CandidateDutyActionVariant>,
+    /// 候选集合内部是否存在任务技能类型或充能上限分歧（含「有技能 vs 无技能」）
+    pub has_duty_action_ambiguity: bool,
+}
+
+/// 带碰撞组元数据的完整配方识别结果。
+#[derive(Debug, Clone)]
+pub struct RecipeIdentificationResult {
+    pub spec: ExpertRecipeSpec,
+    pub collision: RecipeCollisionInfo,
+}
 
 /// 根据配方 rlvl 与工匠三围计算 `(base_progress, base_quality)`（查 `icexiv-data` 配方库 `RecipeLevelTable`）。
 pub fn base_efficiency_for_rlvl(rlvl: u16, profile: &CrafterProfile) -> (u32, u32) {
@@ -294,6 +344,31 @@ pub fn identify_recipe_from_pq_with_layout(
     treat_unknown_as_expert: bool,
     is_collectable_layout: Option<bool>,
 ) -> Option<ExpertRecipeSpec> {
+    identify_recipe_from_pq_detailed(
+        pq_limits,
+        profile,
+        job,
+        obs_cp,
+        obs_condition,
+        treat_unknown_as_expert,
+        is_collectable_layout,
+        &RecipeDisambiguationHints::default(),
+    )
+    .map(|r| r.spec)
+}
+
+/// 同 [`identify_recipe_from_pq_with_layout`]，支持接入 3 路消歧提示并返回碰撞组元数据。
+#[allow(clippy::too_many_arguments)]
+pub fn identify_recipe_from_pq_detailed(
+    pq_limits: (u32, u32),
+    profile: &CrafterProfile,
+    job: Option<DoHJob>,
+    obs_cp: Option<ValuePair>,
+    obs_condition: Option<CraftCondition>,
+    treat_unknown_as_expert: bool,
+    is_collectable_layout: Option<bool>,
+    hints: &RecipeDisambiguationHints<'_>,
+) -> Option<RecipeIdentificationResult> {
     let (max_progress, max_quality) = pq_limits;
     if max_progress == 0 {
         return None;
@@ -417,7 +492,7 @@ pub fn identify_recipe_from_pq_with_layout(
         return None;
     }
 
-    identify_recipe_from_limits_with_layout(
+    identify_recipe_detailed(
         (max_progress, max_quality, first_dur),
         profile,
         job,
@@ -425,6 +500,7 @@ pub fn identify_recipe_from_pq_with_layout(
         obs_condition,
         treat_unknown_as_expert,
         is_collectable_layout,
+        hints,
     )
 }
 
@@ -540,6 +616,33 @@ pub fn identify_recipe_from_limits_with_layout(
     treat_unknown_as_expert: bool,
     is_collectable_layout: Option<bool>,
 ) -> Option<ExpertRecipeSpec> {
+    identify_recipe_detailed(
+        limits,
+        profile,
+        job,
+        obs_cp,
+        obs_condition,
+        treat_unknown_as_expert,
+        is_collectable_layout,
+        &RecipeDisambiguationHints::default(),
+    )
+    .map(|r| r.spec)
+}
+
+/// 3 路精准配方识别入口：按 `(job, P, Q, D, layout)` 检索候选，在决胜排序前应用
+/// `Synthesis` N47 配方名提示与 `_ActionContents` 任务技能提示过滤同参碰撞，并返回
+/// 完整 [`RecipeIdentificationResult`]（含碰撞候选名与任务技能变体元数据）。
+#[allow(clippy::too_many_arguments)]
+pub fn identify_recipe_detailed(
+    limits: (u32, u32, u16),
+    profile: &CrafterProfile,
+    job: Option<DoHJob>,
+    obs_cp: Option<ValuePair>,
+    obs_condition: Option<CraftCondition>,
+    treat_unknown_as_expert: bool,
+    is_collectable_layout: Option<bool>,
+    hints: &RecipeDisambiguationHints<'_>,
+) -> Option<RecipeIdentificationResult> {
     let (max_progress, _, max_durability) = limits;
     if max_progress == 0 || max_durability == 0 {
         return None;
@@ -560,7 +663,33 @@ pub fn identify_recipe_from_limits_with_layout(
         obs_condition,
         treat_unknown_as_expert,
         is_collectable_layout,
+        hints,
     )
+}
+
+/// 同 [`identify_recipe_detailed`]，仅返回识别出的 [`ExpertRecipeSpec`]。
+#[allow(clippy::too_many_arguments)]
+pub fn identify_recipe_from_limits_with_hints(
+    limits: (u32, u32, u16),
+    profile: &CrafterProfile,
+    job: Option<DoHJob>,
+    obs_cp: Option<ValuePair>,
+    obs_condition: Option<CraftCondition>,
+    treat_unknown_as_expert: bool,
+    is_collectable_layout: Option<bool>,
+    hints: &RecipeDisambiguationHints<'_>,
+) -> Option<ExpertRecipeSpec> {
+    identify_recipe_detailed(
+        limits,
+        profile,
+        job,
+        obs_cp,
+        obs_condition,
+        treat_unknown_as_expert,
+        is_collectable_layout,
+        hints,
+    )
+    .map(|r| r.spec)
 }
 
 /// 无状态显式版本：由调用方显式传入已防抖的 `cp_floor`（例如当前炉已锁定的高水位 `max_cp`），
@@ -590,7 +719,9 @@ pub fn identify_recipe_from_limits_with_layout_and_cp_floor(
         obs_condition,
         treat_unknown_as_expert,
         is_collectable_layout,
+        &RecipeDisambiguationHints::default(),
     )
+    .map(|r| r.spec)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -602,7 +733,8 @@ fn identify_recipe_from_limits_with_effective_cp(
     obs_condition: Option<CraftCondition>,
     treat_unknown_as_expert: bool,
     is_collectable_layout: Option<bool>,
-) -> Option<ExpertRecipeSpec> {
+    hints: &RecipeDisambiguationHints<'_>,
+) -> Option<RecipeIdentificationResult> {
     let (max_progress, max_quality, max_durability) = limits;
     if max_progress == 0 || max_durability == 0 {
         return None;
@@ -766,49 +898,37 @@ fn identify_recipe_from_limits_with_effective_cp(
 
     // 优先级 1：同职业精确命中
     if !exact_job_matches.is_empty() {
-        sort_candidates(
-            &mut exact_job_matches,
-            crafter_level,
-            obs_implies_expert,
-            is_collectable_layout,
-        );
-        let matched_count = exact_job_matches.len();
-        let primary = &exact_job_matches[0];
-        return Some(build_matched_spec(
+        return Some(resolve_candidate_pool(
             &db,
-            primary,
-            matched_count,
+            exact_job_matches,
             false,
             limits,
             profile,
             craftsmanship,
             control,
             effective_max_cp,
+            crafter_level,
+            obs_implies_expert,
             is_collectable_layout,
+            hints,
         ));
     }
 
     // 优先级 2：跨职业精确命中
     if !cross_job_matches.is_empty() {
-        sort_candidates(
-            &mut cross_job_matches,
-            crafter_level,
-            obs_implies_expert,
-            is_collectable_layout,
-        );
-        let matched_count = cross_job_matches.len();
-        let primary = &cross_job_matches[0];
-        return Some(build_matched_spec(
+        return Some(resolve_candidate_pool(
             &db,
-            primary,
-            matched_count,
+            cross_job_matches,
             true,
             limits,
             profile,
             craftsmanship,
             control,
             effective_max_cp,
+            crafter_level,
+            obs_implies_expert,
             is_collectable_layout,
+            hints,
         ));
     }
 
@@ -839,7 +959,7 @@ fn identify_recipe_from_limits_with_effective_cp(
     // 未知配方兜底：FF14 收藏品与「完成所需品质 > 0」配方共用无 HQ% 橙框，不能单凭版式推定为收藏品
     let (quality_tiers, utility_weights) =
         infer_utility_profile(max_quality, None, is_expert, false, false);
-    Some(ExpertRecipeSpec {
+    let spec = ExpertRecipeSpec {
         name_cn: format!("未收录配方 ({max_progress}/{max_quality}/{max_durability})"),
         recipe_level: estimated_rlvl,
         max_progress,
@@ -864,7 +984,210 @@ fn identify_recipe_from_limits_with_effective_cp(
         splendorous_good_bonus: profile.splendorous_good_bonus,
         quality_tiers,
         utility_weights,
+    };
+    Some(RecipeIdentificationResult {
+        spec,
+        collision: RecipeCollisionInfo::default(),
     })
+}
+
+fn filter_candidates_by_duty_hint(
+    candidates: &[MatchedRecipeCandidate],
+    hint: DutyActionDisambiguationHint,
+) -> Vec<MatchedRecipeCandidate> {
+    match hint {
+        DutyActionDisambiguationHint::SingleSlotNoDutyAction => candidates
+            .iter()
+            .filter(|c| c.stellar_steady_hand_charges == 0 && c.material_miracle_charges == 0)
+            .cloned()
+            .collect(),
+        DutyActionDisambiguationHint::DualSlot { kind, max_charges } => {
+            let matches_all = |c: &MatchedRecipeCandidate| -> bool {
+                if c.stellar_steady_hand_charges == 0 && c.material_miracle_charges == 0 {
+                    return false;
+                }
+                match (kind, max_charges) {
+                    (Some(DutyActionIconKind::StellarSteadyHand), Some(y)) => {
+                        c.stellar_steady_hand_charges == y
+                    }
+                    (Some(DutyActionIconKind::MaterialMiracle), Some(y)) => {
+                        c.material_miracle_charges == y
+                    }
+                    (Some(DutyActionIconKind::StellarSteadyHand), None) => {
+                        c.stellar_steady_hand_charges > 0
+                    }
+                    (Some(DutyActionIconKind::MaterialMiracle), None) => {
+                        c.material_miracle_charges > 0
+                    }
+                    (Some(DutyActionIconKind::Unknown) | None, Some(y)) => {
+                        c.stellar_steady_hand_charges == y || c.material_miracle_charges == y
+                    }
+                    (Some(DutyActionIconKind::Unknown) | None, None) => true,
+                }
+            };
+            let strict: Vec<_> = candidates
+                .iter()
+                .filter(|c| matches_all(c))
+                .cloned()
+                .collect();
+            if !strict.is_empty() {
+                return strict;
+            }
+            // 若 (kind, max_charges) 组合过严无命中，先退回仅按 max_charges 过滤，再退回仅按 kind，最后退回任意有技能候选
+            if let Some(y) = max_charges {
+                let by_max: Vec<_> = candidates
+                    .iter()
+                    .filter(|c| {
+                        c.stellar_steady_hand_charges == y || c.material_miracle_charges == y
+                    })
+                    .cloned()
+                    .collect();
+                if !by_max.is_empty() {
+                    return by_max;
+                }
+            }
+            if let Some(k) = kind.filter(|&k| k != DutyActionIconKind::Unknown) {
+                let by_kind: Vec<_> = candidates
+                    .iter()
+                    .filter(|c| match k {
+                        DutyActionIconKind::StellarSteadyHand => c.stellar_steady_hand_charges > 0,
+                        DutyActionIconKind::MaterialMiracle => c.material_miracle_charges > 0,
+                        DutyActionIconKind::Unknown => false,
+                    })
+                    .cloned()
+                    .collect();
+                if !by_kind.is_empty() {
+                    return by_kind;
+                }
+            }
+            candidates
+                .iter()
+                .filter(|c| c.stellar_steady_hand_charges > 0 || c.material_miracle_charges > 0)
+                .cloned()
+                .collect()
+        }
+    }
+}
+
+fn collect_collision_info(
+    candidates: &[MatchedRecipeCandidate],
+    is_cross_job: bool,
+) -> RecipeCollisionInfo {
+    let mut distinct_candidate_names: Vec<String> = Vec::new();
+    let mut candidate_duty_variants: Vec<CandidateDutyActionVariant> = Vec::new();
+    let mut first_duty_sig: Option<(u8, u8)> = None;
+    let mut has_duty_action_ambiguity = false;
+
+    for c in candidates {
+        if !distinct_candidate_names.contains(&c.name_cn) {
+            distinct_candidate_names.push(c.name_cn.clone());
+        }
+        if c.stellar_steady_hand_charges > 0 {
+            let v = CandidateDutyActionVariant {
+                action: ExpertAction::StellarSteadyHand,
+                max_charges: c.stellar_steady_hand_charges,
+            };
+            if !candidate_duty_variants.contains(&v) {
+                candidate_duty_variants.push(v);
+            }
+        }
+        if c.material_miracle_charges > 0 {
+            let v = CandidateDutyActionVariant {
+                action: ExpertAction::MaterialMiracle,
+                max_charges: c.material_miracle_charges,
+            };
+            if !candidate_duty_variants.contains(&v) {
+                candidate_duty_variants.push(v);
+            }
+        }
+        let sig = (c.stellar_steady_hand_charges, c.material_miracle_charges);
+        match first_duty_sig {
+            None => first_duty_sig = Some(sig),
+            Some(prev) if prev != sig => has_duty_action_ambiguity = true,
+            _ => {}
+        }
+    }
+
+    RecipeCollisionInfo {
+        matched_count: candidates.len(),
+        is_cross_job,
+        distinct_candidate_names,
+        any_candidate_has_duty_charges: !candidate_duty_variants.is_empty(),
+        candidate_duty_variants,
+        has_duty_action_ambiguity,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_candidate_pool(
+    db: &RecipeDatabase,
+    mut pool: Vec<MatchedRecipeCandidate>,
+    is_cross_job: bool,
+    limits: (u32, u32, u16),
+    profile: &CrafterProfile,
+    craftsmanship: u16,
+    control: u16,
+    effective_max_cp: u16,
+    crafter_level: u8,
+    obs_implies_expert: bool,
+    is_collectable_layout: Option<bool>,
+    hints: &RecipeDisambiguationHints<'_>,
+) -> RecipeIdentificationResult {
+    // 1. 先按已确认视觉物理特征（高难状态球、收藏/紧凑橙框版式）收窄候选池（仅在有匹配时收窄）
+    if obs_implies_expert {
+        let exp: Vec<_> = pool.iter().filter(|c| c.is_expert).cloned().collect();
+        if !exp.is_empty() {
+            pool = exp;
+        }
+    }
+    if let Some(vis_collectable) = is_collectable_layout {
+        let lay: Vec<_> = pool
+            .iter()
+            .filter(|c| (c.is_collectable || c.target_quality.is_some()) == vis_collectable)
+            .cloned()
+            .collect();
+        if !lay.is_empty() {
+            pool = lay;
+        }
+    }
+
+    // 2. 在决胜排序前应用 N47 配方标题提示与 `_ActionContents` 任务技能提示
+    if let Some(name) = hints.matched_recipe_name {
+        let by_name: Vec<_> = pool.iter().filter(|c| c.name_cn == name).cloned().collect();
+        if !by_name.is_empty() {
+            pool = by_name;
+        }
+    }
+    if let Some(duty_hint) = hints.duty_action {
+        let by_duty = filter_candidates_by_duty_hint(&pool, duty_hint);
+        if !by_duty.is_empty() {
+            pool = by_duty;
+        }
+    }
+
+    // 3. 排序并汇总剩余碰撞元数据
+    sort_candidates(
+        &mut pool,
+        crafter_level,
+        obs_implies_expert,
+        is_collectable_layout,
+    );
+    let collision = collect_collision_info(&pool, is_cross_job);
+    let matched_count = pool.len();
+    let primary = &pool[0];
+    let spec = build_matched_spec(
+        db,
+        primary,
+        matched_count,
+        is_cross_job,
+        limits,
+        profile,
+        craftsmanship,
+        control,
+        effective_max_cp,
+        is_collectable_layout,
+    );
+    RecipeIdentificationResult { spec, collision }
 }
 
 fn sort_candidates(

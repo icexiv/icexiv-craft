@@ -2267,3 +2267,294 @@ fn tracker_match_single_step_accepts_buff_confirmed_trained_perfection_with_unre
     );
     assert!(tracker_denied.state().buffs.trained_perfection_available);
 }
+
+#[test]
+fn exhaustive_three_way_disambiguation_resolves_100pct_cosmic_expert_and_duty_action_recipes() {
+    use craft_session::{
+        CandidateDutyActionVariant, DutyActionDisambiguationHint, RecipeDatabase,
+        RecipeDisambiguationHints, identify_recipe_detailed, reset_observed_cp_debounce,
+    };
+    use craft_sim::{CrafterProfile, DoHJob, ExpertAction};
+    use vision::DutyActionIconKind;
+
+    reset_observed_cp_debounce();
+    let db = RecipeDatabase::embedded();
+    let profile = CrafterProfile {
+        level: 100,
+        craftsmanship: 5400,
+        control: 5000,
+        cp: 640,
+        manipulation: true,
+        heart_and_soul: true,
+        quick_innovation: true,
+        splendorous_good_bonus: false,
+        ..CrafterProfile::default()
+    };
+
+    let compute_recipe_key = |r: &craft_session::RecipeRecord| -> Option<(DoHJob, (u32, u32, u16), bool, String)> {
+        let job = DoHJob::from_job_index(r.job_id)?;
+        let (eff_rlvl, base_dur) = if r.max_level_scaling != 0 {
+            let synced = profile.level.min(r.max_level_scaling);
+            (db.level_adjust(synced)?, 80u16)
+        } else {
+            let rec = db.rlvl(r.recipe_level)?;
+            (r.recipe_level, rec.max_durability)
+        };
+        let rlvl = db.rlvl(eff_rlvl)?;
+        let p = rlvl.max_progress * u32::from(r.progress_factor) / 100;
+        let q = rlvl.max_quality * u32::from(r.quality_factor) / 100;
+        let d = (u32::from(base_dur) * u32::from(r.durability_factor) / 100) as u16;
+        if p == 0 || d == 0 {
+            return None;
+        }
+        let compact = db.is_item_collectable(r.item_id) || r.required_quality > 0;
+        let name = db.item_name(r.item_id)?.to_string();
+        Some((job, (p, q, d), compact, name))
+    };
+
+    let duty_hint_for = |r: &craft_session::RecipeRecord| -> DutyActionDisambiguationHint {
+        if r.stellar_steady_hand_charges > 0 {
+            DutyActionDisambiguationHint::DualSlot {
+                kind: Some(DutyActionIconKind::StellarSteadyHand),
+                max_charges: Some(r.stellar_steady_hand_charges),
+            }
+        } else if r.material_miracle_charges > 0 {
+            DutyActionDisambiguationHint::DualSlot {
+                kind: Some(DutyActionIconKind::MaterialMiracle),
+                max_charges: Some(r.material_miracle_charges),
+            }
+        } else {
+            DutyActionDisambiguationHint::SingleSlotNoDutyAction
+        }
+    };
+
+    // 1. Exhaustive verification: 432/432 (100%) Cosmic Expert recipes resolve to unique recipe_id
+    let mut cosmic_expert_total = 0usize;
+    let mut cosmic_expert_unique = 0usize;
+    for r in db.recipes().iter().filter(|r| r.is_cosmic && r.is_expert) {
+        cosmic_expert_total += 1;
+        let (job, limits, compact, name) =
+            compute_recipe_key(r).expect("valid cosmic expert recipe key");
+        let hints = RecipeDisambiguationHints {
+            matched_recipe_name: Some(&name),
+            duty_action: Some(duty_hint_for(r)),
+        };
+        let res = identify_recipe_detailed(
+            limits,
+            &profile,
+            Some(job),
+            None,
+            None,
+            true,
+            Some(compact),
+            &hints,
+        )
+        .unwrap_or_else(|| panic!("lookup failed for cosmic expert recipe {}", r.id));
+        assert_eq!(
+            res.spec.recipe_id,
+            Some(r.id),
+            "cosmic expert recipe {} ({name}) misidentified as {:?}",
+            r.id,
+            res.spec.recipe_id
+        );
+        assert_eq!(
+            res.collision.matched_count, 1,
+            "cosmic expert recipe {} ({name}) still had {} matches",
+            r.id, res.collision.matched_count
+        );
+        assert_eq!(res.spec.name_cn, name);
+        cosmic_expert_unique += 1;
+    }
+    assert_eq!(cosmic_expert_total, 432, "expected 432 Cosmic Expert recipes in ICXR");
+    assert_eq!(cosmic_expert_unique, 432);
+
+    // 2. Exhaustive verification: 608/608 (100%) duty-action Cosmic recipes resolve to unique recipe_id
+    let mut duty_cosmic_total = 0usize;
+    let mut duty_cosmic_unique = 0usize;
+    for r in db.recipes().iter().filter(|r| {
+        r.is_cosmic && (r.stellar_steady_hand_charges > 0 || r.material_miracle_charges > 0)
+    }) {
+        duty_cosmic_total += 1;
+        let (job, limits, compact, name) =
+            compute_recipe_key(r).expect("valid cosmic duty recipe key");
+        let hints = RecipeDisambiguationHints {
+            matched_recipe_name: Some(&name),
+            duty_action: Some(duty_hint_for(r)),
+        };
+        let res = identify_recipe_detailed(
+            limits,
+            &profile,
+            Some(job),
+            None,
+            None,
+            true,
+            Some(compact),
+            &hints,
+        )
+        .unwrap_or_else(|| panic!("lookup failed for cosmic duty recipe {}", r.id));
+        assert_eq!(
+            res.spec.recipe_id,
+            Some(r.id),
+            "cosmic duty recipe {} ({name}) misidentified as {:?}",
+            r.id,
+            res.spec.recipe_id
+        );
+        assert_eq!(res.collision.matched_count, 1);
+        assert_eq!(res.spec.name_cn, name);
+        duty_cosmic_unique += 1;
+    }
+    assert_eq!(
+        duty_cosmic_total, 608,
+        "expected 608 duty-action Cosmic recipes in ICXR"
+    );
+    assert_eq!(duty_cosmic_unique, 608);
+
+    // 3. Explicit verification of all 5 Cosmic Expert rlvl=742 identical-name pairs (MM x1 vs 无技能)
+    let rlvl742_pairs: [(DoHJob, u32, u32); 5] = [
+        (DoHJob::Crp, 36205, 36207),
+        (DoHJob::Ltw, 36457, 36459),
+        (DoHJob::Wvr, 36520, 36522),
+        (DoHJob::Alc, 36583, 36585),
+        (DoHJob::Cul, 36646, 36648),
+    ];
+    for (job, mm_rid, none_rid) in rlvl742_pairs {
+        let base = identify_recipe_detailed(
+            (4700, 14900, 20),
+            &profile,
+            Some(job),
+            None,
+            None,
+            true,
+            Some(true),
+            &RecipeDisambiguationHints::default(),
+        )
+        .expect("rlvl 742 pair lookup");
+        assert_eq!(base.collision.matched_count, 2);
+        assert!(base.collision.any_candidate_has_duty_charges);
+        assert!(base.collision.has_duty_action_ambiguity);
+        assert!(
+            base.collision
+                .candidate_duty_variants
+                .contains(&CandidateDutyActionVariant {
+                    action: ExpertAction::MaterialMiracle,
+                    max_charges: 1,
+                })
+        );
+        // Even with icon kind Unknown, DualSlot { kind: None, max_charges: Some(1) } uniquely resolves mm_rid!
+        let dual_res = identify_recipe_detailed(
+            (4700, 14900, 20),
+            &profile,
+            Some(job),
+            None,
+            None,
+            true,
+            Some(true),
+            &RecipeDisambiguationHints {
+                matched_recipe_name: None,
+                duty_action: Some(DutyActionDisambiguationHint::DualSlot {
+                    kind: None,
+                    max_charges: Some(1),
+                }),
+            },
+        )
+        .expect("dual disambiguation");
+        assert_eq!(dual_res.spec.recipe_id, Some(mm_rid));
+        assert_eq!(dual_res.spec.material_miracle_charges, 1);
+        assert_eq!(dual_res.collision.matched_count, 1);
+        assert!(!dual_res.spec.name_cn.contains("同参配方"));
+
+        // SingleSlotNoDutyAction uniquely resolves none_rid!
+        let single_res = identify_recipe_detailed(
+            (4700, 14900, 20),
+            &profile,
+            Some(job),
+            None,
+            None,
+            true,
+            Some(true),
+            &RecipeDisambiguationHints {
+                matched_recipe_name: None,
+                duty_action: Some(DutyActionDisambiguationHint::SingleSlotNoDutyAction),
+            },
+        )
+        .expect("single disambiguation");
+        assert_eq!(single_res.spec.recipe_id, Some(none_rid));
+        assert_eq!(single_res.spec.material_miracle_charges, 0);
+        assert_eq!(single_res.collision.matched_count, 1);
+        assert!(!single_res.spec.name_cn.contains("同参配方"));
+    }
+
+    // 4. Explicit verification of non-expert (CRP, 7128/960/25, compact=false) multi-action collision group
+    let base_7128 = identify_recipe_detailed(
+        (7128, 960, 25),
+        &profile,
+        Some(DoHJob::Crp),
+        None,
+        None,
+        true,
+        Some(false),
+        &RecipeDisambiguationHints::default(),
+    )
+    .expect("7128/960/25 group");
+    assert!(base_7128.collision.matched_count >= 6);
+    assert!(base_7128.collision.any_candidate_has_duty_charges);
+    assert!(base_7128.collision.has_duty_action_ambiguity);
+    assert!(
+        base_7128
+            .collision
+            .candidate_duty_variants
+            .contains(&CandidateDutyActionVariant {
+                action: ExpertAction::MaterialMiracle,
+                max_charges: 1,
+            })
+    );
+    assert!(
+        base_7128
+            .collision
+            .candidate_duty_variants
+            .contains(&CandidateDutyActionVariant {
+                action: ExpertAction::StellarSteadyHand,
+                max_charges: 2,
+            })
+    );
+    // Duty hint DualSlot(MM, 1) uniquely isolates 36975 even without recipe name!
+    let mm_7128 = identify_recipe_detailed(
+        (7128, 960, 25),
+        &profile,
+        Some(DoHJob::Crp),
+        None,
+        None,
+        true,
+        Some(false),
+        &RecipeDisambiguationHints {
+            matched_recipe_name: None,
+            duty_action: Some(DutyActionDisambiguationHint::DualSlot {
+                kind: Some(DutyActionIconKind::MaterialMiracle),
+                max_charges: Some(1),
+            }),
+        },
+    )
+    .expect("7128 MM disambiguation");
+    assert_eq!(mm_7128.spec.recipe_id, Some(36975));
+    assert_eq!(mm_7128.spec.material_miracle_charges, 1);
+    assert_eq!(mm_7128.spec.stellar_steady_hand_charges, 0);
+    assert_eq!(mm_7128.collision.matched_count, 1);
+
+    // SingleSlotNoDutyAction filters out all SSH/MM recipes in 7128/960/25
+    let single_7128 = identify_recipe_detailed(
+        (7128, 960, 25),
+        &profile,
+        Some(DoHJob::Crp),
+        None,
+        None,
+        true,
+        Some(false),
+        &RecipeDisambiguationHints {
+            matched_recipe_name: None,
+            duty_action: Some(DutyActionDisambiguationHint::SingleSlotNoDutyAction),
+        },
+    )
+    .expect("7128 single disambiguation");
+    assert_eq!(single_7128.spec.stellar_steady_hand_charges, 0);
+    assert_eq!(single_7128.spec.material_miracle_charges, 0);
+}

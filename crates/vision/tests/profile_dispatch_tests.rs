@@ -1577,3 +1577,268 @@ fn specialist_availability_detector_from_profile_snapshot_collects_multi_bar_pre
         IconAvailabilityState::Disabled
     );
 }
+
+#[test]
+fn duty_action_left_slot_icon_classification_and_multi_candidate_max_charges() {
+    use ffprofile::{DutyActionLayoutMode, PixelRect};
+    use image::{Rgba, RgbaImage};
+    use vision::{
+        DutyActionIconKind, DutySteadyHandObservationSource,
+        classify_duty_action_left_slot_icon, detect_duty_action_charges_for_candidates,
+    };
+
+    let scale = 1.5f32;
+    let wx = 60.0f32;
+    let wy = 40.0f32;
+    let widget = PixelRect::new(wx, wy, 180.0 * scale, 120.0 * scale);
+
+    // 4×4 网格单元格 RGB 近似：还原 SSH (底左暖亮、顶右暗) vs MM (中右亮金、顶右高彩橙红、底左冷暗) 的空间特征
+    let paint_pattern_slot =
+        |img: &mut RgbaImage, lx: f32, ly: f32, cells: &[[u8; 3]; 16], mul: f32| -> PixelRect {
+            let sx = (wx + lx * scale).round() as u32;
+            let sy = (wy + ly * scale).round() as u32;
+            let sw = (48.0 * scale).round() as u32;
+            let sh = (48.0 * scale).round() as u32;
+            for dy in 0..sh {
+                for dx in 0..sw {
+                    let fx = dx as f32 / sw as f32;
+                    let fy = dy as f32 / sh as f32;
+                    let border = dx < 5 || dx + 5 >= sw || dy < 5 || dy + 5 >= sh;
+                    let rgb = if border {
+                        if mul < 0.75 {
+                            [164u8, 140, 92]
+                        } else {
+                            [228u8, 192, 98]
+                        }
+                    } else {
+                        let gx = (((fx - 0.14) / 0.72) * 4.0).floor().clamp(0.0, 3.0) as usize;
+                        let gy = (((fy - 0.14) / 0.66) * 4.0).floor().clamp(0.0, 3.0) as usize;
+                        let base = cells[gy * 4 + gx];
+                        let delta: i16 = if (dx + dy) % 7 < 3 { 14 } else { -14 };
+                        [
+                            (i16::from(base[0]) + delta).clamp(0, 255) as u8,
+                            (i16::from(base[1]) + delta).clamp(0, 255) as u8,
+                            (i16::from(base[2]) + delta).clamp(0, 255) as u8,
+                        ]
+                    };
+                    let eff_mul = if border { 1.0 } else { mul };
+                    img.put_pixel(
+                        sx + dx,
+                        sy + dy,
+                        Rgba([
+                            (f32::from(rgb[0]) * eff_mul).round().clamp(0.0, 255.0) as u8,
+                            (f32::from(rgb[1]) * eff_mul).round().clamp(0.0, 255.0) as u8,
+                            (f32::from(rgb[2]) * eff_mul).round().clamp(0.0, 255.0) as u8,
+                            255,
+                        ]),
+                    );
+                }
+            }
+            PixelRect::new(sx as f32, sy as f32, sw as f32, sh as f32)
+        };
+
+    // Row-major 4×4 synthetic RGB patches matching real SSH (001953: mean_v≈0.58, mean_chroma≈0.23)
+    // vs real MM (061277: mean_v≈0.79, mean_chroma≈0.40) clean cells
+    let ssh_cells: [[u8; 3]; 16] = [
+        [72, 65, 50],
+        [136, 112, 82],
+        [130, 112, 82],
+        [46, 42, 32],
+        [156, 134, 100],
+        [178, 146, 112],
+        [174, 148, 112],
+        [130, 112, 84],
+        [178, 152, 116],
+        [120, 104, 80],
+        [120, 104, 80],
+        [120, 104, 80],
+        [226, 214, 180],
+        [120, 104, 80],
+        [120, 104, 80],
+        [120, 104, 80],
+    ];
+    let mm_cells: [[u8; 3]; 16] = [
+        [118, 86, 86],
+        [184, 148, 122],
+        [192, 138, 100],
+        [142, 44, 24],
+        [134, 100, 88],
+        [244, 229, 198],
+        [250, 234, 184],
+        [226, 188, 92],
+        [130, 103, 94],
+        [180, 140, 100],
+        [180, 140, 100],
+        [180, 140, 100],
+        [164, 167, 171],
+        [180, 140, 100],
+        [180, 140, 100],
+        [180, 140, 100],
+    ];
+    // Blue Return-like icon (unrelated to both SSH and MM)
+    let blue_cells: [[u8; 3]; 16] = [[80, 110, 210]; 16];
+
+    let paint_badge_text = |img: &mut RgbaImage, slot: PixelRect, cur: u8, max_c: u8| {
+        const G0: &[&str] = &[
+            "..####..", ".##..##.", "##....##", "##....##", "##....##", "##....##", "##....##",
+            "##....##", "##....##", "##....##", ".##..##.", "..####..",
+        ];
+        const G1: &[&str] = &[
+            "...##...", "..###...", ".####...", "...##...", "...##...", "...##...", "...##...",
+            "...##...", "...##...", "...##...", "...##...", ".######.",
+        ];
+        const G2: &[&str] = &[
+            ".######.", "##....##", "......##", "......##", ".....##.", "....##..", "...##...",
+            "..##....", ".##.....", "##......", "########", "########",
+        ];
+        const GSLASH: &[&str] = &[
+            "......##", "......##", ".....##.", ".....##.", "....##..", "....##..", "...##...",
+            "...##...", "..##....", "..##....", ".##.....", "##......",
+        ];
+        let glyph_for = |v: u8| match v {
+            0 => G0,
+            1 => G1,
+            _ => G2,
+        };
+        let glyphs: [&[&str]; 3] = [glyph_for(cur), GSLASH, glyph_for(max_c)];
+        let sx = slot.x.round() as u32;
+        let sy = slot.y.round() as u32;
+        let sw = slot.width.round() as u32;
+        let sh = slot.height.round() as u32;
+        let base_x = sx + (sw * 48) / 100;
+        let base_y = sy + (sh * 70) / 100;
+        for (gi, g) in glyphs.iter().enumerate() {
+            let gx0 = base_x + (gi as u32) * 10;
+            for (y, row) in g.iter().enumerate() {
+                for (x, b) in row.bytes().enumerate() {
+                    if b == b'#' {
+                        for oy in -1i32..=1 {
+                            for ox in -1i32..=1 {
+                                let px = (gx0 + x as u32) as i32 + ox;
+                                let py = (base_y + y as u32) as i32 + oy;
+                                if px >= 0
+                                    && py >= 0
+                                    && (px as u32) < img.width()
+                                    && (py as u32) < img.height()
+                                {
+                                    img.put_pixel(px as u32, py as u32, Rgba([22, 22, 26, 255]));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (y, row) in g.iter().enumerate() {
+                for (x, b) in row.bytes().enumerate() {
+                    if b == b'#' {
+                        let px = gx0 + x as u32;
+                        let py = base_y + y as u32;
+                        if px < img.width() && py < img.height() {
+                            img.put_pixel(px, py, Rgba([248, 248, 250, 255]));
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let multi_cands = [
+        (Action::MaterialMiracle, 1u8),
+        (Action::StellarSteadyHand, 2u8),
+    ];
+
+    // 1. Dual slot with MaterialMiracle icon + bright `1/1` badge in bottom-right
+    let mut mm_img = RgbaImage::from_pixel(440, 320, Rgba([28, 32, 38, 255]));
+    let mm_slot = paint_pattern_slot(&mut mm_img, 38.0, 26.0, &mm_cells, 1.0);
+    paint_pattern_slot(&mut mm_img, 93.0, 26.0, &blue_cells, 1.0);
+    paint_badge_text(&mut mm_img, mm_slot, 1, 1);
+
+    let (mm_cls, mm_conf) = classify_duty_action_left_slot_icon(&mm_img, mm_slot, false);
+    assert_eq!(
+        mm_cls,
+        DutyActionIconKind::MaterialMiracle,
+        "MaterialMiracle left-slot icon must classify cleanly despite bright 1/1 badge (conf={mm_conf:.3})"
+    );
+    assert!(mm_conf >= 0.65);
+
+    let obs_mm = detect_duty_action_charges_for_candidates(
+        &mm_img,
+        widget,
+        &multi_cands,
+        DutyActionLayoutMode::Dual,
+        255,
+        None,
+        None,
+    );
+    assert_eq!(obs_mm.layout_mode, DutyActionLayoutMode::Dual);
+    assert_eq!(obs_mm.detected_icon_kind, DutyActionIconKind::MaterialMiracle);
+    assert_eq!(obs_mm.source, DutySteadyHandObservationSource::ChargeFractionOcr);
+    assert_eq!(obs_mm.ocr_fraction, Some((1, 1)));
+    assert_eq!(obs_mm.observed_charges, Some(1));
+
+    // 2. Dual slot with StellarSteadyHand icon + `2/2` badge -> matches second candidate max_charges=2!
+    let mut ssh_img = RgbaImage::from_pixel(440, 320, Rgba([28, 32, 38, 255]));
+    let ssh_slot = paint_pattern_slot(&mut ssh_img, 38.0, 26.0, &ssh_cells, 1.0);
+    paint_pattern_slot(&mut ssh_img, 93.0, 26.0, &blue_cells, 1.0);
+    paint_badge_text(&mut ssh_img, ssh_slot, 2, 2);
+
+    let obs_ssh = detect_duty_action_charges_for_candidates(
+        &ssh_img,
+        widget,
+        &multi_cands,
+        DutyActionLayoutMode::Dual,
+        255,
+        None,
+        None,
+    );
+    assert_eq!(obs_ssh.layout_mode, DutyActionLayoutMode::Dual);
+    assert_eq!(obs_ssh.detected_icon_kind, DutyActionIconKind::StellarSteadyHand);
+    assert_eq!(obs_ssh.source, DutySteadyHandObservationSource::ChargeFractionOcr);
+    assert_eq!(obs_ssh.ocr_fraction, Some((2, 2)));
+    assert_eq!(obs_ssh.observed_charges, Some(2));
+
+    // 3. Greyed-out / 0.50× dimmed icon -> icon classifier safely returns Unknown while GreyedOutIcon/0 works
+    let (disabled_cls, _) = classify_duty_action_left_slot_icon(&mm_img, mm_slot, true);
+    assert_eq!(disabled_cls, DutyActionIconKind::Unknown);
+
+    let mut dim_img = RgbaImage::from_pixel(440, 320, Rgba([28, 32, 38, 255]));
+    paint_pattern_slot(&mut dim_img, 38.0, 26.0, &ssh_cells, 0.50);
+    paint_pattern_slot(&mut dim_img, 93.0, 26.0, &blue_cells, 1.0);
+    let obs_dim = detect_duty_action_charges_for_candidates(
+        &dim_img,
+        widget,
+        &[(Action::StellarSteadyHand, 2)],
+        DutyActionLayoutMode::Dual,
+        255,
+        None,
+        None,
+    );
+    assert_eq!(obs_dim.source, DutySteadyHandObservationSource::GreyedOutIcon);
+    assert_eq!(obs_dim.observed_charges, Some(0));
+    assert_eq!(obs_dim.detected_icon_kind, DutyActionIconKind::Unknown);
+
+    // 4. Unrelated blue icon -> safely Unknown (never misclassified as SSH or MM)
+    let mut blue_img = RgbaImage::from_pixel(440, 320, Rgba([28, 32, 38, 255]));
+    let blue_slot = paint_pattern_slot(&mut blue_img, 38.0, 26.0, &blue_cells, 1.0);
+    assert_eq!(
+        classify_duty_action_left_slot_icon(&blue_img, blue_slot, false).0,
+        DutyActionIconKind::Unknown
+    );
+
+    // 5. Single-slot layout (no left crafting duty action) -> SingleSlotLayout, observed_charges=Some(0), Unknown icon
+    let mut single_img = RgbaImage::from_pixel(440, 320, Rgba([28, 32, 38, 255]));
+    paint_pattern_slot(&mut single_img, 68.0, 26.0, &blue_cells, 1.0);
+    let obs_single = detect_duty_action_charges_for_candidates(
+        &single_img,
+        widget,
+        &multi_cands,
+        DutyActionLayoutMode::Dual,
+        255,
+        None,
+        None,
+    );
+    assert_eq!(obs_single.layout_mode, DutyActionLayoutMode::Single);
+    assert_eq!(obs_single.source, DutySteadyHandObservationSource::SingleSlotLayout);
+    assert_eq!(obs_single.observed_charges, Some(0));
+    assert_eq!(obs_single.detected_icon_kind, DutyActionIconKind::Unknown);
+}

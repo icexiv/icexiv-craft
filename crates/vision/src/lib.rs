@@ -46,9 +46,10 @@ pub use digit_ocr::{
     read_uint_with_family, select_dominant_line, split_wide_components,
 };
 pub use dispatch::{
-    ActionDispatch, DutySteadyHandObservation, DutySteadyHandObservationSource, SkillDispatchTable,
-    detect_duty_action_charges, detect_duty_action_layout_mode, detect_duty_steady_hand_charges,
-    duty_action_1_shortcut,
+    ActionDispatch, DutyActionIconKind, DutySteadyHandObservation, DutySteadyHandObservationSource,
+    SkillDispatchTable, classify_duty_action_left_slot_icon, detect_duty_action_charges,
+    detect_duty_action_charges_for_candidates, detect_duty_action_layout_mode,
+    detect_duty_steady_hand_charges, duty_action_1_shortcut,
 };
 pub use exp_bar::{ExpBarReader, ExpBarReading, read_exp_text_row};
 pub use font_bank::{
@@ -74,7 +75,12 @@ pub use reader::{
     measure_cp_bar_fill_ratio, reconcile_cp_with_bar, reconcile_durability_with_blocks,
 };
 pub use text_match::{
-    ClosedVocabMatcher, FontArc, TextForegroundCrop, TextMatchCandidate, TextMatchResult,
-    TextTemplate, best_shift_zncc, best_shift_zncc_range, extract_dark_panel_text_crop,
-    normalize_zero_mean_unit, rasterize_text_template, resample_bilinear, shared_cjk_font,
+    ClosedVocabMatcher, DEFAULT_TEXT_INTER_GAP_RATIO, FontArc, RECIPE_TITLE_HIGH_CONF_MARGIN,
+    RECIPE_TITLE_HIGH_CONF_SCORE, RECIPE_TITLE_INTER_GAP_RATIO, RECIPE_TITLE_MIN_CROP_HEIGHT,
+    RECIPE_TITLE_MIN_MARGIN, RECIPE_TITLE_MIN_SCORE, TextForegroundCrop, TextMatchCandidate,
+    TextMatchResult, TextTemplate, best_shift_zncc, best_shift_zncc_range,
+    best_shift_zncc_range_with_max_shift, extract_dark_panel_text_crop,
+    extract_dark_panel_text_crop_with_gap, extract_recipe_title_crop,
+    match_recipe_title_candidates, match_recipe_title_in_frame, normalize_zero_mean_unit,
+    rasterize_text_template, resample_bilinear, shared_cjk_font,
 };

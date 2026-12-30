@@ -734,13 +734,20 @@ struct FinishReserve {
 fn base_normal_synth_potencies(spec: &ExpertRecipeSpec) -> (u32, u32, u32) {
     let bp = spec.base_progress.max(1);
     let basic_pot = if spec.job_level < 31 { 100 } else { 120 };
-    let careful_pot = if spec.job_level < 82 { 150 } else { 180 };
-    let ground_pot = if spec.job_level < 86 { 300 } else { 360 };
-    (
-        bp * basic_pot / 100,
-        bp * careful_pot / 100,
-        bp * ground_pot / 100,
-    )
+    let p_basic = bp * basic_pot / 100;
+    let p_careful = if spec.job_level >= ExpertAction::CarefulSynthesis.level_requirement() {
+        let careful_pot = if spec.job_level < 82 { 150 } else { 180 };
+        bp * careful_pot / 100
+    } else {
+        0
+    };
+    let p_ground = if spec.job_level >= ExpertAction::Groundwork.level_requirement() {
+        let ground_pot = if spec.job_level < 86 { 300 } else { 360 };
+        bp * ground_pot / 100
+    } else {
+        0
+    };
+    (p_basic, p_careful, p_ground)
 }
 
 /// 计算当前状态在「后续全白球 + 100% 确定性动作」下收尾剩余进展的最少耐久与 CP 预留
@@ -753,6 +760,10 @@ fn compute_finish_reserve(state: &ExpertState, spec: &ExpertRecipeSpec) -> Finis
             min_steps: 0,
         };
     }
+
+    let has_veneration = spec.job_level >= ExpertAction::Veneration.level_requirement();
+    let has_careful = spec.job_level >= ExpertAction::CarefulSynthesis.level_requirement();
+    let has_groundwork = spec.job_level >= ExpertAction::Groundwork.level_requirement();
 
     let (p_basic, p_careful, p_ground) = base_normal_synth_potencies(spec);
     let p_vene_basic = (p_basic * 150) / 100;
@@ -775,33 +786,32 @@ fn compute_finish_reserve(state: &ExpertState, spec: &ExpertRecipeSpec) -> Finis
             min_steps: 1,
         };
     }
-    if prog_rem <= p_careful {
+    if has_careful && prog_rem <= p_careful {
         return FinishReserve {
             min_dur: 1,
             min_cp: 7,
             min_steps: 1,
         };
     }
-    // 3. 2 步制作 (0 CP, 11 dur) 或 崇敬+模范 (25 CP, 1 dur)
+    // 3. 2 步制作 (0 CP, 11 dur) 或 已有崇敬+模范 (7 CP, 1 dur)
     if prog_rem <= p_basic * 2 {
+        let can_one_step_vene_careful =
+            has_careful && state.buffs.veneration >= 1 && prog_rem <= p_vene_careful;
         return FinishReserve {
-            min_dur: if state.buffs.veneration >= 1 && prog_rem <= p_vene_careful {
+            min_dur: if can_one_step_vene_careful {
                 1
             } else if state.buffs.waste_not >= 1 {
                 6
             } else {
                 11
             },
-            min_cp: if state.buffs.veneration >= 1 && prog_rem <= p_vene_careful {
-                7
-            } else {
-                0
-            },
+            min_cp: if can_one_step_vene_careful { 7 } else { 0 },
             min_steps: 2,
         };
     }
     // 4. 崇敬+模范 (1 步耐久)
-    if prog_rem <= p_vene_careful {
+    if has_careful && (state.buffs.veneration >= 1 || has_veneration) && prog_rem <= p_vene_careful
+    {
         let cp = if state.buffs.veneration >= 1 { 7 } else { 25 };
         return FinishReserve {
             min_dur: 1,
@@ -810,7 +820,7 @@ fn compute_finish_reserve(state: &ExpertState, spec: &ExpertRecipeSpec) -> Finis
         };
     }
     // 5. 2 步模范制作 (14 CP, 11 dur) — 等同于满威力坯料但更省耐久和 CP
-    if prog_rem <= p_careful * 2 {
+    if has_careful && prog_rem <= p_careful * 2 {
         return FinishReserve {
             min_dur: if state.buffs.waste_not >= 1 { 6 } else { 11 },
             min_cp: 14,
@@ -818,47 +828,107 @@ fn compute_finish_reserve(state: &ExpertState, spec: &ExpertRecipeSpec) -> Finis
         };
     }
     // 6. 崇敬 + 坯料制作 或 崇敬 + 2 步模范
-    if prog_rem <= p_vene_ground.max(p_vene_careful * 2) {
+    if has_veneration
+        && (has_groundwork || has_careful)
+        && prog_rem <= p_vene_ground.max(p_vene_careful * 2)
+    {
         let vene_cp = if state.buffs.veneration >= 2 { 0 } else { 18 };
-        if prog_rem <= p_vene_careful * 2 {
+        if has_careful && prog_rem <= p_vene_careful * 2 {
             return FinishReserve {
                 min_dur: if state.buffs.waste_not >= 2 { 6 } else { 11 },
                 min_cp: vene_cp + 14,
                 min_steps: 3,
             };
         }
+        if has_groundwork {
+            return FinishReserve {
+                min_dur: if state.buffs.trained_perfection_active {
+                    1
+                } else if state.buffs.waste_not >= 1 {
+                    10
+                } else {
+                    20
+                },
+                min_cp: vene_cp + 18,
+                min_steps: 2,
+            };
+        }
+    }
+
+    // 7. 较大剩余进展：按当前等级已解锁的最优确定性作业组合估算收尾资源
+    if has_groundwork && has_veneration {
+        let unit_p = p_vene_ground.max(1);
+        let gw_steps = prog_rem.div_ceil(unit_p).min(12) as u16;
+        let vene_casts = gw_steps.div_ceil(4);
+        let vene_cp = if state.buffs.veneration >= 2 {
+            vene_casts.saturating_sub(1) * 18
+        } else {
+            vene_casts * 18
+        };
+        let min_dur = (gw_steps * 20).saturating_sub(if state.buffs.trained_perfection_active {
+            20
+        } else {
+            0
+        });
+        let min_cp = vene_cp + gw_steps * 18;
         return FinishReserve {
-            min_dur: if state.buffs.trained_perfection_active {
-                1
-            } else if state.buffs.waste_not >= 1 {
-                10
-            } else {
-                20
-            },
-            min_cp: vene_cp + 18,
-            min_steps: 2,
+            min_dur: min_dur.max(1),
+            min_cp,
+            min_steps: (gw_steps + vene_casts).min(20) as u8,
         };
     }
 
-    // 7. 较大剩余进展：按崇敬 + 坯料/模范估算确定性收尾资源
-    let unit_p = p_vene_ground.max(1);
-    let gw_steps = prog_rem.div_ceil(unit_p).min(12) as u16;
-    let vene_casts = gw_steps.div_ceil(4);
-    let vene_cp = if state.buffs.veneration >= 2 {
-        vene_casts.saturating_sub(1) * 18
-    } else {
-        vene_casts * 18
-    };
-    let min_dur = (gw_steps * 20).saturating_sub(if state.buffs.trained_perfection_active {
-        20
-    } else {
-        0
-    });
-    let min_cp = vene_cp + gw_steps * 18;
+    if has_careful && has_veneration {
+        let unit_p = p_vene_careful.max(1);
+        let synth_steps = prog_rem.div_ceil(unit_p).min(60) as u16;
+        let vene_casts = synth_steps
+            .saturating_sub(u16::from(state.buffs.veneration))
+            .div_ceil(4);
+        let eff_wn = state
+            .buffs
+            .waste_not
+            .saturating_sub(vene_casts.min(u16::from(u8::MAX)) as u8);
+        let pre_steps = synth_steps.saturating_sub(1);
+        let wn_cover = pre_steps.min(u16::from(eff_wn));
+        let min_dur = (pre_steps - wn_cover) * 10 + wn_cover * 5 + 1;
+        let min_cp = vene_casts * 18 + synth_steps * 7;
+        return FinishReserve {
+            min_dur: min_dur.max(1),
+            min_cp,
+            min_steps: (synth_steps + vene_casts).min(20) as u8,
+        };
+    }
+
+    if has_veneration {
+        let unit_p = p_vene_basic.max(1);
+        let synth_steps = prog_rem.div_ceil(unit_p).min(60) as u16;
+        let vene_casts = synth_steps
+            .saturating_sub(u16::from(state.buffs.veneration))
+            .div_ceil(4);
+        let eff_wn = state
+            .buffs
+            .waste_not
+            .saturating_sub(vene_casts.min(u16::from(u8::MAX)) as u8);
+        let pre_steps = synth_steps.saturating_sub(1);
+        let wn_cover = pre_steps.min(u16::from(eff_wn));
+        let min_dur = (pre_steps - wn_cover) * 10 + wn_cover * 5 + 1;
+        let min_cp = vene_casts * 18;
+        return FinishReserve {
+            min_dur: min_dur.max(1),
+            min_cp,
+            min_steps: (synth_steps + vene_casts).min(20) as u8,
+        };
+    }
+
+    // Lv < 15：仅解锁 0 CP 制作（无崇敬、无模范制作、无坯料制作）
+    let basic_steps = prog_rem.div_ceil(p_basic.max(1)).min(60) as u16;
+    let pre_steps = basic_steps.saturating_sub(1);
+    let wn_cover = pre_steps.min(u16::from(state.buffs.waste_not));
+    let min_dur = (pre_steps - wn_cover) * 10 + wn_cover * 5 + 1;
     FinishReserve {
         min_dur: min_dur.max(1),
-        min_cp,
-        min_steps: (gw_steps + vene_casts).min(20) as u8,
+        min_cp: 0,
+        min_steps: basic_steps.min(20) as u8,
     }
 }
 
@@ -872,7 +942,17 @@ fn can_finish_deterministically(state: &ExpertState, spec: &ExpertRecipeSpec) ->
     }
 
     let prog_rem = spec.max_progress.saturating_sub(state.progress);
+    let has_veneration = spec.job_level >= ExpertAction::Veneration.level_requirement();
+    let has_careful = spec.job_level >= ExpertAction::CarefulSynthesis.level_requirement();
+    let has_groundwork = spec.job_level >= ExpertAction::Groundwork.level_requirement();
+    let has_master_mend = spec.job_level >= ExpertAction::MasterMend.level_requirement();
+    let has_manipulation = spec.job_level >= ExpertAction::Manipulation.level_requirement()
+        && spec.manipulation_unlocked;
+    let has_immaculate = spec.job_level >= ExpertAction::ImmaculateMend.level_requirement();
+    let has_tp = spec.job_level >= ExpertAction::TrainedPerfection.level_requirement();
+
     let (p_basic, p_careful, p_ground) = base_normal_synth_potencies(spec);
+    let p_vene_basic = (p_basic * 150) / 100;
     let p_vene_careful = (p_careful * 150) / 100;
     let p_vene_ground = (p_ground * 150) / 100;
 
@@ -880,22 +960,26 @@ fn can_finish_deterministically(state: &ExpertState, spec: &ExpertRecipeSpec) ->
     if prog_rem <= p_basic {
         return true;
     }
-    if prog_rem <= p_careful && state.cp >= 7 {
+    if has_careful && prog_rem <= p_careful && state.cp >= 7 {
         return true;
     }
-    if state.buffs.veneration >= 1 && prog_rem <= (p_basic * 150) / 100 {
+    if state.buffs.veneration >= 1 && prog_rem <= p_vene_basic {
         return true;
     }
-    if state.buffs.veneration >= 1 && prog_rem <= p_vene_careful && state.cp >= 7 {
+    if !has_groundwork && has_veneration && prog_rem <= p_vene_basic && state.cp >= 18 {
         return true;
     }
-    if prog_rem <= p_vene_careful && state.cp >= 25 {
+    if has_careful && state.buffs.veneration >= 1 && prog_rem <= p_vene_careful && state.cp >= 7 {
         return true;
     }
-    if prog_rem <= p_ground
+    if has_careful && has_veneration && prog_rem <= p_vene_careful && state.cp >= 25 {
+        return true;
+    }
+    if has_groundwork
+        && prog_rem <= p_ground
         && state.cp >= 18
         && (state.durability >= ExpertSim::durability_cost(state, ExpertAction::Groundwork)
-            || state.buffs.trained_perfection_available)
+            || (has_tp && state.buffs.trained_perfection_available))
     {
         return true;
     }
@@ -907,12 +991,13 @@ fn can_finish_deterministically(state: &ExpertState, spec: &ExpertRecipeSpec) ->
     } else {
         0
     };
-    let tp_dur =
-        if state.buffs.trained_perfection_active || state.buffs.trained_perfection_available {
-            20
-        } else {
-            0
-        };
+    let tp_dur = if state.buffs.trained_perfection_active
+        || (has_tp && state.buffs.trained_perfection_available)
+    {
+        20
+    } else {
+        0
+    };
     let direct_dur = state
         .durability
         .saturating_add(manip_dur)
@@ -921,18 +1006,52 @@ fn can_finish_deterministically(state: &ExpertState, spec: &ExpertRecipeSpec) ->
         return true;
     }
 
+    // 低等级（未解锁坯料制作）低 CP 场景：校验纯 0 CP 制作链（允许当前耐久或已解锁精修/掌握补耐完成）
+    if !has_groundwork && res.min_cp > 0 {
+        let basic_steps = prog_rem.div_ceil(p_basic.max(1)).min(60) as u16;
+        let pre_steps = basic_steps.saturating_sub(1);
+        let wn_cover = pre_steps.min(u16::from(state.buffs.waste_not));
+        let basic_min_dur = ((pre_steps - wn_cover) * 10 + wn_cover * 5 + 1).max(1);
+        let basic_manip_dur = if state.durability > 10 {
+            u16::from(state.buffs.manipulation).min(basic_steps) * 5
+        } else {
+            0
+        };
+        let basic_direct_dur = state.durability.saturating_add(basic_manip_dur);
+        if basic_direct_dur >= basic_min_dur {
+            return true;
+        }
+        let need_extra = basic_min_dur.saturating_sub(basic_direct_dur);
+        let mut rem_cp = state.cp;
+        let mut gained = 0u16;
+        while gained < need_extra {
+            if has_master_mend && rem_cp >= 88 {
+                rem_cp -= 88;
+                gained = gained.saturating_add(30);
+            } else if has_manipulation && state.durability > 10 && rem_cp >= 96 {
+                rem_cp -= 96;
+                gained = gained.saturating_add(35);
+            } else {
+                break;
+            }
+        }
+        if gained >= need_extra {
+            return true;
+        }
+    }
+
     // 尝试用巧夺天工 / 精修 / 掌握补足收尾耐久
     let need_extra_dur = res.min_dur.saturating_sub(direct_dur);
     let mut rem_cp = state.cp;
     let mut gained_dur = 0u16;
     while gained_dur < need_extra_dur {
-        if spec.job_level >= 98 && spec.max_durability >= 40 && rem_cp >= 112 + res.min_cp {
+        if has_immaculate && spec.max_durability >= 40 && rem_cp >= 112 + res.min_cp {
             rem_cp -= 112;
             gained_dur = gained_dur.saturating_add(spec.max_durability.saturating_sub(10).max(25));
-        } else if rem_cp >= 88 + res.min_cp {
+        } else if has_master_mend && rem_cp >= 88 + res.min_cp {
             rem_cp -= 88;
             gained_dur = gained_dur.saturating_add(30);
-        } else if spec.manipulation_unlocked && state.durability > 10 && rem_cp >= 96 + res.min_cp {
+        } else if has_manipulation && state.durability > 10 && rem_cp >= 96 + res.min_cp {
             rem_cp -= 96;
             gained_dur = gained_dur.saturating_add(35);
         } else {
@@ -944,7 +1063,12 @@ fn can_finish_deterministically(state: &ExpertState, spec: &ExpertRecipeSpec) ->
     }
 
     // 补充检查：崇敬+坯料直接收尾
-    if prog_rem <= p_vene_ground && state.cp >= 36 && direct_dur >= 20 {
+    if has_groundwork
+        && has_veneration
+        && prog_rem <= p_vene_ground
+        && state.cp >= 36
+        && direct_dur >= 20
+    {
         return true;
     }
 
@@ -1706,16 +1830,25 @@ fn estimate_max_reachable_quality(state: &ExpertState, spec: &ExpertRecipeSpec) 
     if state.quality >= spec.max_quality {
         return spec.max_quality;
     }
+    let has_tp = spec.job_level >= ExpertAction::TrainedPerfection.level_requirement();
+    let has_immaculate = spec.job_level >= ExpertAction::ImmaculateMend.level_requirement();
+    let has_manipulation = spec.job_level >= ExpertAction::Manipulation.level_requirement()
+        && spec.manipulation_unlocked;
+    let has_master_mend = spec.job_level >= ExpertAction::MasterMend.level_requirement();
     let eff_dur = u32::from(state.durability)
         + u32::from(state.buffs.manipulation) * 5
-        + if state.buffs.trained_perfection_active || state.buffs.trained_perfection_available {
+        + if state.buffs.trained_perfection_active
+            || (has_tp && state.buffs.trained_perfection_available)
+        {
             20
         } else {
             0
         }
-        + if state.cp >= 112 {
+        + if has_immaculate && state.cp >= 112 {
             u32::from(spec.max_durability)
-        } else if state.cp >= 88 {
+        } else if has_manipulation && state.cp >= 96 {
+            40
+        } else if has_master_mend && state.cp >= 88 {
             30
         } else {
             0
@@ -8911,10 +9044,18 @@ fn estimate_state_projection(state: &ExpertState, spec: &ExpertRecipeSpec) -> (u
     } else {
         0.0
     };
+    let has_tp = spec.job_level >= ExpertAction::TrainedPerfection.level_requirement();
+    let has_heart_and_soul = spec.job_level >= ExpertAction::HeartAndSoul.level_requirement();
+    let has_quick_inno = spec.job_level >= ExpertAction::QuickInnovation.level_requirement();
+    let has_byregot = spec.job_level >= ExpertAction::ByregotsBlessing.level_requirement();
+    let has_inno = spec.job_level >= ExpertAction::Innovation.level_requirement();
+
     let base_eff_dur = f32::from(state.durability)
         + manip_usable_dur
         + f32::from(state.buffs.waste_not) * 4.5
-        + if state.buffs.trained_perfection_active || state.buffs.trained_perfection_available {
+        + if state.buffs.trained_perfection_active
+            || (has_tp && state.buffs.trained_perfection_available)
+        {
             20.0
         } else {
             0.0
@@ -8922,7 +9063,8 @@ fn estimate_state_projection(state: &ExpertState, spec: &ExpertRecipeSpec) -> (u
     let mut spare_cp = f32::from(state.cp.saturating_sub(res.min_cp));
     // 专心致志 / 设计变动等专家资源折算少量额外期望收益
     if spec.specialist
-        && (state.buffs.heart_and_soul_available || state.buffs.heart_and_soul_active)
+        && ((has_heart_and_soul && state.buffs.heart_and_soul_available)
+            || state.buffs.heart_and_soul_active)
     {
         spare_cp += 12.0;
     }
@@ -8938,14 +9080,14 @@ fn estimate_state_projection(state: &ExpertState, spec: &ExpertRecipeSpec) -> (u
     let iq = f32::from(state.buffs.inner_quiet);
     let bq = spec.base_quality as f32;
 
-    // 1. 预留阔步 + (改革) + 比尔格终结器潜力（即使当前 IQ == 0 也能规划满内静后收尾！）
+    // 1. 预留阔步 + (改革) + 比尔格终结器潜力（仅 Lv50+ 已解锁比尔格时启用）
     let gs_cost = if state.buffs.great_strides > 0 {
         0.0
     } else {
         32.0
     };
     let inno_fin_cost = if state.buffs.innovation > 0
-        || (spec.specialist && state.buffs.quick_innovation_available)
+        || (spec.specialist && has_quick_inno && state.buffs.quick_innovation_available)
     {
         0.0
     } else {
@@ -8955,7 +9097,8 @@ fn estimate_state_projection(state: &ExpertState, spec: &ExpertRecipeSpec) -> (u
     let finisher_dur = 10.0;
 
     // 把剩余 CP 在「回耐 (~2.4 CP/dur)」与「改革+加工 (~22 CP/步 + 10 dur/步)」间做连续均衡分配
-    let (touch_cp_pool, touch_dur_pool, use_finisher) = if spare_cp >= finisher_cp
+    let (touch_cp_pool, touch_dur_pool, use_finisher) = if has_byregot
+        && spare_cp >= finisher_cp
         && (spare_dur + (spare_cp - finisher_cp) / 2.4) >= finisher_dur
     {
         (spare_cp - finisher_cp, spare_dur - finisher_dur, true)
@@ -8973,15 +9116,22 @@ fn estimate_state_projection(state: &ExpertState, spec: &ExpertRecipeSpec) -> (u
 
     // 估算可执行的有效加工步数（含部分 0 CP 仓促/冒进/集中/精炼连击收益）
     let touch_steps = (eff_touch_cp / 21.0).min(eff_touch_dur / 9.0).max(0.0);
-    let iq_gain = (touch_steps * 1.35).min(10.0 - iq);
+    let iq_gain = if spec.job_level >= 11 {
+        (touch_steps * 1.35).min(10.0 - iq)
+    } else {
+        0.0
+    };
     let iq_end = (iq + iq_gain).min(10.0);
     let avg_iq = 0.5 * (iq + iq_end);
 
-    // 加工阶段产出（改革 1.5x + 平均威力 1.38x）
-    let touch_quality = touch_steps * bq * 1.38 * (1.0 + 0.1 * avg_iq) * 1.42;
+    // 加工阶段产出（Lv26+ 含改革 1.5x 加成，低等级按无改革估算）
+    let inno_factor = if has_inno { 1.42 } else { 1.0 };
+    let touch_quality = touch_steps * bq * 1.38 * (1.0 + 0.1 * avg_iq) * inno_factor;
 
     // 阔步 + 改革 + 比尔格终结产出
-    let byregot_quality = if use_finisher && iq_end >= 2.0 {
+    let byregot_quality = if !has_byregot {
+        0.0
+    } else if use_finisher && iq_end >= 2.0 {
         let mult = if state.buffs.great_strides > 0 || spare_cp >= finisher_cp {
             2.5
         } else {
@@ -9029,6 +9179,9 @@ fn estimate_state_value(state: &ExpertState, spec: &ExpertRecipeSpec) -> f32 {
 
 /// 判断当前是否已进入「阔步 + 改革 + 比尔格」收尾品质窗口
 fn should_enter_byregot_finisher(state: &ExpertState, spec: &ExpertRecipeSpec) -> bool {
+    if spec.job_level < ExpertAction::ByregotsBlessing.level_requirement() {
+        return false;
+    }
     let iq = state.buffs.inner_quiet;
     if iq < 7 || state.quality >= spec.max_quality {
         return false;
@@ -9050,10 +9203,12 @@ fn should_enter_byregot_finisher(state: &ExpertState, spec: &ExpertRecipeSpec) -
     if iq < 9 {
         return false;
     }
+    let has_quick_inno = spec.job_level >= ExpertAction::QuickInnovation.level_requirement();
+    let has_tp = spec.job_level >= ExpertAction::TrainedPerfection.level_requirement();
     let res = compute_finish_reserve(state, spec);
     let gs_cp = if state.buffs.great_strides > 0 { 0 } else { 32 };
     let inno_cp = if state.buffs.innovation > 0
-        || (spec.specialist && state.buffs.quick_innovation_available)
+        || (spec.specialist && has_quick_inno && state.buffs.quick_innovation_available)
     {
         0
     } else {
@@ -9069,7 +9224,9 @@ fn should_enter_byregot_finisher(state: &ExpertState, spec: &ExpertRecipeSpec) -
         .durability
         .saturating_add(u16::from(state.buffs.manipulation) * 5)
         .saturating_add(
-            if state.buffs.trained_perfection_active || state.buffs.trained_perfection_available {
+            if state.buffs.trained_perfection_active
+                || (has_tp && state.buffs.trained_perfection_available)
+            {
                 20
             } else {
                 0
@@ -9089,12 +9246,16 @@ fn compute_action_priors(
 ) -> Vec<(ExpertAction, f32)> {
     let prog_rem = spec.max_progress.saturating_sub(state.progress);
     let qual_rem = spec.max_quality.saturating_sub(state.quality);
-    let (_p_basic, p_careful, p_ground) = base_normal_synth_potencies(spec);
-    // 当剩余进展已压到 1 个坯料（或 2 个模范）以内且无活跃崇敬/坚信时，直接进入品质/续航阶段，
+    let (p_basic, p_careful, p_ground) = base_normal_synth_potencies(spec);
+    let p_best_10dur = p_careful.max(p_basic);
+    let p_best_det = p_ground.max(p_best_10dur);
+    // 当剩余进展已压到 1 个坯料（或当前等级已解锁的最优单步作业）以内且无活跃崇敬/坚信时，直接进入品质/续航阶段，
     // 避免白球无谓浪费耐久再磨小额进展（品质期可用精密制作或收尾 2 步作业干净落袋）。
-    let progress_ready = prog_rem <= p_careful
-        || (prog_rem <= p_ground && state.buffs.veneration == 0 && state.buffs.muscle_memory == 0);
-    let need_major_prog = prog_rem > p_ground;
+    let progress_ready = prog_rem <= p_best_10dur
+        || (prog_rem <= p_best_det
+            && state.buffs.veneration == 0
+            && state.buffs.muscle_memory == 0);
+    let need_major_prog = prog_rem > p_best_det;
     let missing_dur = spec.max_durability.saturating_sub(state.durability);
     let cond = state.condition;
     let safe_cont = has_safe_quality_continuation(state, spec);
@@ -9168,13 +9329,15 @@ fn compute_action_priors(
         // 3. 品质已满：全力确定性推满进展收尾
         if qual_rem == 0 {
             match act {
-                ExpertAction::Veneration if state.buffs.veneration == 0 && prog_rem > p_ground => {
+                ExpertAction::Veneration
+                    if state.buffs.veneration == 0 && prog_rem > p_best_det =>
+                {
                     w = 10.0;
                 }
                 ExpertAction::Groundwork if d_cost <= state.durability => w = 9.0,
                 ExpertAction::RapidSynthesis if state.steady_hand_left > 0 => w = 13.0,
                 ExpertAction::StellarSteadyHand
-                    if state.steady_hand_left == 0 && prog_rem > p_ground =>
+                    if state.steady_hand_left == 0 && prog_rem > p_best_det =>
                 {
                     w = 11.0;
                 }
@@ -9373,7 +9536,7 @@ fn compute_action_priors(
                     && state.durability.saturating_sub(d_cost) > 5
                     && state.buffs.innovation == 0
                     && state.buffs.great_strides == 0
-                    && prog_rem > p_ground * 2
+                    && prog_rem > p_best_det * 2
                 {
                     w *= if state.buffs.muscle_memory > 0 || state.buffs.veneration > 0 {
                         4.8
@@ -9407,7 +9570,7 @@ fn compute_action_priors(
                 }
             }
             ExpertAction::DelicateSynthesis => {
-                if prog_rem > p_careful
+                if prog_rem > p_best_10dur
                     && state.buffs.innovation > 0
                     && state.buffs.inner_quiet >= 4
                 {
@@ -9616,7 +9779,7 @@ fn compute_action_priors(
                 ExpertAction::RapidSynthesis
                     if !progress_ready
                         && state.durability > 15
-                        && prog_rem > p_ground * 2
+                        && prog_rem > p_best_det * 2
                         && state.buffs.innovation == 0 =>
                 {
                     w *= 4.5;
@@ -9826,7 +9989,8 @@ fn pick_finish_progress_action(
     spec: &ExpertRecipeSpec,
 ) -> Option<ExpertAction> {
     let prog_rem = spec.max_progress.saturating_sub(state.progress);
-    let (_, _, p_ground) = base_normal_synth_potencies(spec);
+    let (p_basic, p_careful, p_ground) = base_normal_synth_potencies(spec);
+    let p_best_det = p_ground.max(p_careful).max(p_basic);
 
     // 1. 尝试一步直接完工（优先 0 CP 制作 -> 稳手必中高速 -> 模范 -> 集中 -> 坯料 -> 俭约制作；最终确认激活时无法一步完工）
     if state.buffs.final_appraisal == 0 {
@@ -9872,7 +10036,7 @@ fn pick_finish_progress_action(
 
     // 3. 剩余进展大时补崇敬再推
     if state.buffs.veneration == 0
-        && prog_rem > p_ground
+        && prog_rem > p_best_det
         && ExpertSim::is_legal(state, spec, ExpertAction::Veneration)
         && state.cp >= 18
     {
@@ -9880,7 +10044,6 @@ fn pick_finish_progress_action(
     }
 
     // 3.5 高耐久（>= 25）且 CP 不足以纯靠确定性技能推完大额进展时，在高耐缓冲期安全尝试 0 CP 高速制作
-    let (p_basic, _, _) = base_normal_synth_potencies(spec);
     let max_basic_total = p_basic.saturating_mul(u32::from(state.durability.div_ceil(10)));
     if state.durability >= 25
         && prog_rem > max_basic_total
@@ -9928,7 +10091,9 @@ fn pick_expert_rollout_action(
 ) -> Option<ExpertAction> {
     let prog_rem = spec.max_progress.saturating_sub(state.progress);
     let qual_rem = spec.max_quality.saturating_sub(state.quality);
-    let (_, p_careful, p_ground) = base_normal_synth_potencies(spec);
+    let (p_basic, p_careful, p_ground) = base_normal_synth_potencies(spec);
+    let p_best_10dur = p_careful.max(p_basic);
+    let p_best_det = p_ground.max(p_best_10dur);
     let cond = state.condition;
     let missing_dur = spec.max_durability.saturating_sub(state.durability);
 
@@ -9957,8 +10122,10 @@ fn pick_expert_rollout_action(
     }
 
     let res = compute_finish_reserve(state, spec);
-    let progress_ready = prog_rem <= p_careful
-        || (prog_rem <= p_ground && state.buffs.veneration == 0 && state.buffs.muscle_memory == 0);
+    let progress_ready = prog_rem <= p_best_10dur
+        || (prog_rem <= p_best_det
+            && state.buffs.veneration == 0
+            && state.buffs.muscle_memory == 0);
     let in_byregot = should_enter_byregot_finisher(state, spec);
 
     // 3. 紧急耐久保护（防止后续断耐炸炉：dur <= 10 无视掌握层数立即修耐，dur <= 15 优先回耐）
@@ -10045,7 +10212,7 @@ fn pick_expert_rollout_action(
 
         // 坚信或大额进展期开崇敬
         if state.buffs.veneration == 0
-            && prog_rem > p_ground
+            && prog_rem > p_best_det
             && state.cp >= res.min_cp + 60
             && rollout_action_ok(state, spec, ExpertAction::Veneration, false)
         {
@@ -10057,7 +10224,7 @@ fn pick_expert_rollout_action(
             if state.durability > 15
                 && (cond == CraftCondition::Centered
                     || cond == CraftCondition::Malleable
-                    || prog_rem > p_ground * 3)
+                    || prog_rem > p_best_det * 3)
                 && rollout_action_ok(state, spec, ExpertAction::RapidSynthesis, false)
                 && rollout_keeps_finishable(state, spec, ExpertAction::RapidSynthesis)
             {
@@ -10073,6 +10240,12 @@ fn pick_expert_rollout_action(
                 && rollout_keeps_finishable(state, spec, ExpertAction::CarefulSynthesis)
             {
                 return Some(ExpertAction::CarefulSynthesis);
+            }
+            if spec.job_level < ExpertAction::CarefulSynthesis.level_requirement()
+                && rollout_action_ok(state, spec, ExpertAction::BasicSynthesis, false)
+                && rollout_keeps_finishable(state, spec, ExpertAction::BasicSynthesis)
+            {
+                return Some(ExpertAction::BasicSynthesis);
             }
         }
     }
@@ -10356,7 +10529,7 @@ fn pick_expert_rollout_action(
     }
 
     // 改革+高内静下若进展还差 1 个模范以上，可用精密制作一石二鸟同步推品+落入单步作业收尾区
-    if prog_rem > p_careful
+    if prog_rem > p_best_10dur
         && state.buffs.innovation > 0
         && state.buffs.inner_quiet >= 6
         && state.cp >= res.min_cp + 110
@@ -13563,6 +13736,340 @@ mod tests {
                     >= normal_hq.max_progress,
                 "{engine:?} on reqQ==0 control with u_best<0.02 must retain prioritize_completion salvage, got {top_ctrl:?}"
             );
+        }
+    }
+
+    fn make_level_test_spec(
+        job_level: u8,
+        base_progress: u32,
+        max_progress: u32,
+    ) -> ExpertRecipeSpec {
+        ExpertRecipeSpec {
+            name_cn: format!("Lv{job_level} 技能解锁校验配方"),
+            recipe_level: u16::from(job_level),
+            max_progress,
+            max_quality: 1000,
+            max_durability: 40,
+            base_progress,
+            base_quality: 100,
+            req_craftsmanship: 0,
+            job_level,
+            max_cp: 400,
+            is_expert: false,
+            is_collectable: false,
+            manipulation_unlocked: job_level >= 65,
+            specialist: false,
+            conditions: ConditionWeights::standard_recipe(),
+            recipe_id: None,
+            target_quality: None,
+            recipe_job_level: job_level,
+            stellar_steady_hand_charges: 0,
+            material_miracle_charges: 0,
+            match_source: RecipeMatchSource::ManualPreset,
+            splendorous_good_bonus: false,
+            quality_tiers: [1000, 1000, 1000],
+            utility_weights: UtilityWeights::continuous_hq(),
+        }
+    }
+
+    #[test]
+    fn finish_reserve_and_det_finish_respect_job_level_unlocks() {
+        // 0. Potency table gates CarefulSynthesis (Lv62) and Groundwork (Lv72)
+        assert_eq!(
+            base_normal_synth_potencies(&make_level_test_spec(10, 100, 1000)),
+            (100, 0, 0)
+        );
+        assert_eq!(
+            base_normal_synth_potencies(&make_level_test_spec(61, 100, 1000)),
+            (120, 0, 0)
+        );
+        assert_eq!(
+            base_normal_synth_potencies(&make_level_test_spec(62, 100, 1000)),
+            (120, 150, 0)
+        );
+        assert_eq!(
+            base_normal_synth_potencies(&make_level_test_spec(71, 100, 1000)),
+            (120, 150, 0)
+        );
+        assert_eq!(
+            base_normal_synth_potencies(&make_level_test_spec(72, 100, 1000)),
+            (120, 150, 300)
+        );
+        assert_eq!(
+            base_normal_synth_potencies(&make_level_test_spec(100, 100, 1000)),
+            (120, 180, 360)
+        );
+
+        // 1. Lv < 15: Veneration (Lv15), CarefulSynthesis (Lv62), Groundwork (Lv72) are ALL locked
+        // 1a. Lv5 also lacks MasterMend (Lv7): dur=10, cp=100, prog_rem=150 cannot finish deterministically
+        {
+            let mut spec = make_level_test_spec(5, 100, 150);
+            spec.manipulation_unlocked = true; // even if flag is stale, Lv5 < Lv65 must block it
+            let mut st = ExpertState::initial(&spec);
+            st.step = 5;
+            st.durability = 10;
+            st.cp = 100;
+            st.buffs.trained_perfection_available = true; // stale default must be gated by Lv100
+            let res = compute_finish_reserve(&st, &spec);
+            assert_eq!((res.min_dur, res.min_cp, res.min_steps), (11, 0, 2));
+            assert!(
+                !can_finish_deterministically(&st, &spec),
+                "Lv5 must not assume MasterMend/Veneration/CarefulSynthesis/TrainedPerfection"
+            );
+            assert!(!with_tls_finish_oracle(|o| {
+                o.can_finish(&st, &spec, UNLIMITED_FINISH_HORIZON)
+            }));
+        }
+
+        // 1b. Lv10 has MasterMend (Lv7) but lacks Veneration (Lv15) and CarefulSynthesis (Lv62)
+        {
+            let spec = make_level_test_spec(10, 100, 150);
+            let mut st = ExpertState::initial(&spec);
+            st.step = 5;
+            st.durability = 10;
+            st.cp = 50; // enough for locked Careful(7)/Vene(18), insufficient for MasterMend(88)
+            let res = compute_finish_reserve(&st, &spec);
+            assert_eq!((res.min_dur, res.min_cp, res.min_steps), (11, 0, 2));
+            assert!(
+                !can_finish_deterministically(&st, &spec),
+                "Lv10 must not assume Veneration or CarefulSynthesis at dur=10, cp=50"
+            );
+            assert!(!with_tls_finish_oracle(|o| {
+                o.can_finish(&st, &spec, UNLIMITED_FINISH_HORIZON)
+            }));
+
+            // With 88 CP, MasterMend (Lv7) + 2x BasicSynthesis IS deterministically finishable
+            st.cp = 88;
+            assert!(can_finish_deterministically(&st, &spec));
+            assert!(with_tls_finish_oracle(|o| {
+                o.can_finish(&st, &spec, UNLIMITED_FINISH_HORIZON)
+            }));
+
+            // Larger prog_rem=450 at Lv14: 5x BasicSynthesis needs 41 dur; dur=10 + 1x MasterMend(88) -> 40 dur < 41
+            let spec14 = make_level_test_spec(14, 100, 450);
+            let mut st14 = ExpertState::initial(&spec14);
+            st14.step = 5;
+            st14.durability = 10;
+            st14.cp = 106; // 88 + 18: would finish if Veneration were unlocked, impossible at Lv14!
+            let res14 = compute_finish_reserve(&st14, &spec14);
+            assert_eq!((res14.min_dur, res14.min_cp, res14.min_steps), (41, 0, 5));
+            assert!(
+                !can_finish_deterministically(&st14, &spec14),
+                "Lv14 must not assume Veneration (Lv15) for large remaining progress"
+            );
+            assert!(!with_tls_finish_oracle(|o| {
+                o.can_finish(&st14, &spec14, UNLIMITED_FINISH_HORIZON)
+            }));
+        }
+
+        // 2. Lv 15..61: Veneration unlocked, CarefulSynthesis (Lv62) & Groundwork (Lv72) locked
+        {
+            // Lv15: Veneration + BasicSynthesis finishes prog_rem=150 at dur=10, cp=18, but NOT at cp=7
+            let spec15 = make_level_test_spec(15, 100, 150);
+            let mut st15 = ExpertState::initial(&spec15);
+            st15.step = 5;
+            st15.durability = 10;
+            st15.cp = 7;
+            assert!(
+                !can_finish_deterministically(&st15, &spec15),
+                "Lv15 must not assume CarefulSynthesis (7 CP)"
+            );
+            assert!(!with_tls_finish_oracle(|o| {
+                o.can_finish(&st15, &spec15, UNLIMITED_FINISH_HORIZON)
+            }));
+            st15.cp = 18;
+            assert!(
+                can_finish_deterministically(&st15, &spec15),
+                "Lv15 should recognize Veneration(18 CP) + BasicSynthesis"
+            );
+            assert!(with_tls_finish_oracle(|o| {
+                o.can_finish(&st15, &spec15, UNLIMITED_FINISH_HORIZON)
+            }));
+
+            // Lv61: still 1 level below CarefulSynthesis (Lv62)
+            let spec61 = make_level_test_spec(61, 100, 225);
+            let mut st61 = ExpertState::initial(&spec61);
+            st61.step = 5;
+            st61.durability = 10;
+            st61.cp = 25; // enough for locked Veneration+CarefulSynthesis, insufficient for 2x Basic
+            assert!(
+                !can_finish_deterministically(&st61, &spec61),
+                "Lv61 must not assume Veneration+CarefulSynthesis"
+            );
+            assert!(!with_tls_finish_oracle(|o| {
+                o.can_finish(&st61, &spec61, UNLIMITED_FINISH_HORIZON)
+            }));
+
+            // Lv61 large progress (prog_rem=450): Veneration + 3x BasicSynthesis needs 21 dur, 18 CP
+            let mut spec61_big = make_level_test_spec(61, 100, 450);
+            spec61_big.manipulation_unlocked = true; // Lv61 < Lv65 must ignore stale flag
+            let mut st61_big = ExpertState::initial(&spec61_big);
+            st61_big.step = 5;
+            st61_big.durability = 20;
+            st61_big.cp = 36;
+            let res61 = compute_finish_reserve(&st61_big, &spec61_big);
+            assert_eq!((res61.min_dur, res61.min_cp, res61.min_steps), (21, 18, 4));
+            assert!(
+                !can_finish_deterministically(&st61_big, &spec61_big),
+                "Lv61 must not assume Groundwork or CarefulSynthesis at dur=20, cp=36"
+            );
+            assert!(!with_tls_finish_oracle(|o| {
+                o.can_finish(&st61_big, &spec61_big, UNLIMITED_FINISH_HORIZON)
+            }));
+
+            // Lv61 with 0 CP and 30 dur on prog_rem=350: pure 0-CP 3x BasicSynthesis (360 >= 350) works
+            let spec61_zero = make_level_test_spec(61, 100, 350);
+            let mut st61_zero = ExpertState::initial(&spec61_zero);
+            st61_zero.step = 5;
+            st61_zero.durability = 30;
+            st61_zero.cp = 0;
+            assert!(can_finish_deterministically(&st61_zero, &spec61_zero));
+            assert!(with_tls_finish_oracle(|o| {
+                o.can_finish(&st61_zero, &spec61_zero, UNLIMITED_FINISH_HORIZON)
+            }));
+
+            // Lv49 must not enter Byregot finisher window (unlocks Lv50)
+            let spec49 = make_level_test_spec(49, 100, 500);
+            let mut st49 = ExpertState::initial(&spec49);
+            st49.step = 10;
+            st49.buffs.inner_quiet = 10;
+            assert!(!should_enter_byregot_finisher(&st49, &spec49));
+        }
+
+        // 3. Lv 62..71: CarefulSynthesis unlocked, Groundwork (Lv72) still locked
+        {
+            let spec62 = make_level_test_spec(62, 100, 225);
+            let mut st62 = ExpertState::initial(&spec62);
+            st62.step = 5;
+            st62.durability = 10;
+            st62.cp = 25;
+            assert!(
+                can_finish_deterministically(&st62, &spec62),
+                "Lv62 should unlock Veneration + CarefulSynthesis (225 prog, 25 CP, 1 dur)"
+            );
+            assert!(with_tls_finish_oracle(|o| {
+                o.can_finish(&st62, &spec62, UNLIMITED_FINISH_HORIZON)
+            }));
+
+            // Lv71 with bp=100, prog_rem=450, dur=20, cp=18, veneration=1:
+            // Groundwork (Lv72) would finish in 1 step (450 prog, 18 CP, 20 dur),
+            // whereas Lv71 only has CarefulSynthesis (225 with vene + 150 without = 375 < 450).
+            let spec71 = make_level_test_spec(71, 100, 450);
+            let mut st71 = ExpertState::initial(&spec71);
+            st71.step = 5;
+            st71.durability = 20;
+            st71.cp = 18;
+            st71.buffs.veneration = 1;
+            let res71 = compute_finish_reserve(&st71, &spec71);
+            assert_eq!(
+                (res71.min_dur, res71.min_cp, res71.min_steps),
+                (11, 32, 3),
+                "Lv71 must reserve Veneration + 2x CarefulSynthesis, never locked Groundwork"
+            );
+            assert!(
+                !can_finish_deterministically(&st71, &spec71),
+                "Lv71 must not assume Groundwork (Lv72) for prog_rem=450 at dur=20, cp=18, vene=1"
+            );
+            assert!(!with_tls_finish_oracle(|o| {
+                o.can_finish(&st71, &spec71, UNLIMITED_FINISH_HORIZON)
+            }));
+
+            // Lv71 with stale trained_perfection_available=true must not assume Groundwork + TrainedPerfection
+            let spec71_tp = make_level_test_spec(71, 100, 300);
+            let mut st71_tp = ExpertState::initial(&spec71_tp);
+            st71_tp.step = 5;
+            st71_tp.durability = 10;
+            st71_tp.cp = 18;
+            st71_tp.buffs.trained_perfection_available = true;
+            assert!(
+                !can_finish_deterministically(&st71_tp, &spec71_tp),
+                "Lv71 must not assume locked Groundwork or TrainedPerfection at dur=10, cp=18"
+            );
+            assert!(!with_tls_finish_oracle(|o| {
+                o.can_finish(&st71_tp, &spec71_tp, UNLIMITED_FINISH_HORIZON)
+            }));
+
+            // Lv64 large progress (prog_rem=900, bp=100): Veneration + 4x CarefulSynthesis (31 dur, 46 CP)
+            // rather than locked Groundwork (40 dur, 54 CP), so dur=35, cp=50 IS deterministically finishable.
+            let spec64 = make_level_test_spec(64, 100, 900);
+            let mut st64 = ExpertState::initial(&spec64);
+            st64.step = 5;
+            st64.durability = 35;
+            st64.cp = 50;
+            let res64 = compute_finish_reserve(&st64, &spec64);
+            assert_eq!((res64.min_dur, res64.min_cp, res64.min_steps), (31, 46, 5));
+            assert!(
+                can_finish_deterministically(&st64, &spec64),
+                "Lv64 should finish prog_rem=900 via Veneration + 4x CarefulSynthesis (31 dur, 46 CP)"
+            );
+            assert!(with_tls_finish_oracle(|o| {
+                o.can_finish(&st64, &spec64, UNLIMITED_FINISH_HORIZON)
+            }));
+
+            // Lv65 pick_finish_progress_action should open Veneration when prog_rem > p_careful (150)
+            // even though prog_rem <= locked p_ground (300).
+            let spec65 = make_level_test_spec(65, 100, 260);
+            let mut st65 = ExpertState::initial(&spec65);
+            st65.step = 5;
+            st65.durability = 30;
+            st65.cp = 50;
+            st65.quality = spec65.max_quality;
+            assert_eq!(
+                pick_finish_progress_action(&st65, &spec65),
+                Some(ExpertAction::Veneration),
+                "Lv65 finish progress should compare against unlocked p_careful, not locked p_ground"
+            );
+        }
+
+        // 4. Lv 72+ and Lv 100: Groundwork unlocked, exact existing behavior preserved
+        {
+            let spec72 = make_level_test_spec(72, 100, 900);
+            let mut st72 = ExpertState::initial(&spec72);
+            st72.step = 5;
+            st72.durability = 40;
+            st72.cp = 54;
+            let res72 = compute_finish_reserve(&st72, &spec72);
+            assert_eq!(
+                (res72.min_dur, res72.min_cp, res72.min_steps),
+                (40, 54, 3),
+                "Lv72 unlocks Groundwork: Veneration + 2x Groundwork (40 dur, 54 CP, 3 steps)"
+            );
+            assert!(can_finish_deterministically(&st72, &spec72));
+            assert!(with_tls_finish_oracle(|o| {
+                o.can_finish(&st72, &spec72, UNLIMITED_FINISH_HORIZON)
+            }));
+
+            let spec72_one = make_level_test_spec(72, 100, 300);
+            let mut st72_one = ExpertState::initial(&spec72_one);
+            st72_one.step = 5;
+            st72_one.durability = 20;
+            st72_one.cp = 18;
+            assert!(can_finish_deterministically(&st72_one, &spec72_one));
+            assert!(with_tls_finish_oracle(|o| {
+                o.can_finish(&st72_one, &spec72_one, UNLIMITED_FINISH_HORIZON)
+            }));
+
+            // Lv100 regression check across every finish-reserve branch
+            let spec100 = make_level_test_spec(100, 100, 2000);
+            let base_st = ExpertState::initial(&spec100);
+            let check_lv100 = |prog_rem: u32, expected: (u16, u16, u8)| {
+                let mut st = base_st;
+                st.step = 5;
+                st.progress = spec100.max_progress - prog_rem;
+                let r = compute_finish_reserve(&st, &spec100);
+                assert_eq!(
+                    (r.min_dur, r.min_cp, r.min_steps),
+                    expected,
+                    "Lv100 reserve mismatch for prog_rem={prog_rem}"
+                );
+            };
+            check_lv100(120, (1, 0, 1)); // 1x BasicSynthesis
+            check_lv100(180, (1, 7, 1)); // 1x CarefulSynthesis
+            check_lv100(240, (11, 0, 2)); // 2x BasicSynthesis
+            check_lv100(270, (1, 25, 2)); // Veneration + CarefulSynthesis
+            check_lv100(360, (11, 14, 2)); // 2x CarefulSynthesis
+            check_lv100(540, (11, 32, 3)); // Veneration + 2x CarefulSynthesis
+            check_lv100(1000, (40, 54, 3)); // Veneration + 2x Groundwork
         }
     }
 }

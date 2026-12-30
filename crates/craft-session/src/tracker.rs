@@ -242,6 +242,8 @@ pub struct ExpertStateTracker {
     /// 本次 `ingest_observation` 推断动作是否成功（用于区分高速/仓促/大胆成败；无动作时为 `None`）。
     last_transition_succeeded: Option<bool>,
     last_window_open: bool,
+    /// 当前是否已观测到本炉进入有效制作状态（用于区分“遮挡后恢复同一炉”与“首次半路接入”）
+    has_observed_active_craft: bool,
     joined_mid_craft: bool,
     join_step: u16,
     efficiency_alert: Option<EfficiencyCalibrationAlert>,
@@ -271,6 +273,7 @@ impl ExpertStateTracker {
             last_transition_action: None,
             last_transition_succeeded: None,
             last_window_open: false,
+            has_observed_active_craft: false,
             joined_mid_craft: false,
             join_step: 1,
             efficiency_alert: None,
@@ -530,6 +533,12 @@ impl ExpertStateTracker {
         self.last_transition_action = None;
         self.last_transition_succeeded = None;
         self.last_window_open = window_open;
+        self.has_observed_active_craft = window_open
+            || state.step > 1
+            || state.progress > 0
+            || state.quality > 0
+            || (self.spec.max_durability > 0 && state.durability < self.spec.max_durability)
+            || !state.active_buff_capsules().is_empty();
         self.efficiency_alert = efficiency_alert;
         self.speculative_zero_cp_prev = None;
     }
@@ -548,6 +557,7 @@ impl ExpertStateTracker {
         self.history.clear();
         self.last_transition_action = None;
         self.last_transition_succeeded = None;
+        self.has_observed_active_craft = false;
         self.joined_mid_craft = false;
         self.join_step = 1;
         self.quality_verified_non_good = false;
@@ -558,10 +568,12 @@ impl ExpertStateTracker {
         self.pending_new_craft_streak = 0;
     }
 
-    /// 判断一帧观测是否具备「真新开局」物理特征（`step <= 1 && progress == 0 && dur == max_dur`）
+    /// 判断一帧观测是否具备「真新开局」4 字段物理特征
+    /// （`step == 1 && progress == 0 && quality == 0 && dur == max_dur` 且无活跃 Buff）
     fn obs_looks_like_true_new_craft(obs: &SynthesisObservation) -> bool {
-        obs.step.is_some_and(|s| s <= 1)
+        obs.step == Some(1)
             && obs.progress.is_some_and(|p| p.current == 0)
+            && obs.quality.is_some_and(|q| q.current == 0)
             && obs
                 .durability
                 .is_some_and(|d| d.max > 0 && d.current == d.max)
@@ -600,10 +612,12 @@ impl ExpertStateTracker {
         }
         let mut out = obs.clone();
 
-        let is_active_craft = self.last_window_open
+        let continuous_or_locked = self.last_window_open || self.session_active_locked;
+        let is_active_craft = continuous_or_locked
             && (self.session_active_locked
                 || self.state.step > 1
                 || self.state.progress > 0
+                || self.state.quality > 0
                 || (self.spec.max_durability > 0
                     && self.state.durability < self.spec.max_durability));
 
@@ -611,7 +625,7 @@ impl ExpertStateTracker {
         let new_craft_confirmed =
             true_new_craft && (!self.session_active_locked || self.pending_new_craft_streak >= 1);
 
-        // 物理不变量 1：Active 同炉锁定配方上下限（除非已确认连续 2 帧真新开局）
+        // 物理不变量 1：Active 态锁死配方上下限（除非已确认连续 2 帧真新开局）
         if self.session_active_locked && !new_craft_confirmed && self.spec.max_progress > 0 {
             if let Some(ref mut p) = out.progress {
                 p.max = self.spec.max_progress;
@@ -656,7 +670,7 @@ impl ExpertStateTracker {
         if at_zero_pq_full_dur && confirmed_empty_buffs && (!is_active_craft || new_craft_confirmed)
         {
             out.step = Some(1);
-        } else if self.last_window_open && same_recipe {
+        } else if continuous_or_locked && same_recipe {
             if let Some(raw_step) = out.step {
                 let mut eff =
                     correct_step_one_to_seven_jump(self.state.step, raw_step).unwrap_or(raw_step);
@@ -704,7 +718,7 @@ impl ExpertStateTracker {
             && (self.state.step > 1 || self.state.progress > 0 || self.state.quality > 0);
 
         // 物理不变量 2：耐久降幅护栏（未确认同工次禁降；2 帧确认同工次分歧放行 <= 20，单步最大降幅 <= 20，跨步 <= 20 * step_diff）
-        if self.last_window_open && same_recipe && !restarted && eff_step >= self.state.step {
+        if continuous_or_locked && same_recipe && !restarted && eff_step >= self.state.step {
             let step_diff = eff_step.saturating_sub(self.state.step);
             if let Some(ref mut d) = out.durability {
                 let prev_dur = u32::from(self.state.durability);
@@ -720,7 +734,7 @@ impl ExpertStateTracker {
         }
 
         // 物理不变量 4：进展 / 品质单调不减守恒 + 粘连丢位纠偏 + 单步进展物理上界护栏
-        if self.last_window_open && same_recipe && !restarted && eff_step >= self.state.step {
+        if continuous_or_locked && same_recipe && !restarted && eff_step >= self.state.step {
             let step_diff = eff_step.saturating_sub(self.state.step);
             if let Some(p) = out.progress {
                 if p.current < self.state.progress {
@@ -773,7 +787,7 @@ impl ExpertStateTracker {
                 ob.inner_quiet = 0;
                 ob.slots.retain(|s| s.kind != CraftingBuffKind::InnerQuiet);
             } else if ob.inner_quiet == 7
-                && self.last_window_open
+                && continuous_or_locked
                 && same_recipe
                 && !restarted
                 && !(step_jump_confirmed
@@ -875,9 +889,9 @@ impl ExpertStateTracker {
         let sanitized =
             self.sanitize_observation_inner(raw_obs, step_jump_confirmed, step_alternatives);
         // 更新 2 帧确认计数器（大工次跳变 / Active 态真新开局）
-        if self.last_window_open {
+        if self.last_window_open || self.session_active_locked {
             if Self::obs_looks_like_true_new_craft(raw_obs)
-                && (self.state.step > 1 || self.state.progress > 0)
+                && (self.state.step > 1 || self.state.progress > 0 || self.state.quality > 0)
             {
                 self.pending_new_craft_streak = self.pending_new_craft_streak.saturating_add(1);
             } else {
@@ -973,15 +987,25 @@ impl ExpertStateTracker {
         }
 
         // 1.5 中途接入正在进行的制作（窗口此前未观测且直接落在工次 > 1，或首帧漏读工次但已有进展/扣耐/Buff）：
-        // 绝不拿虚拟初始 step=1 与当前中盘画面做差值反推，避免凭空编造「绝技激活」或误解锁 TrainedEye/MuscleMemory/Reflect；
-        // 直接对齐全部实机可见字段并保持干净无活跃 Buff，同时返回 true 立即触发首帧求解。
+        // 仅在首次半路接入（无既有同炉活跃/挂起状态，或上一炉已到达终态）时重置；
+        // 若此前已跟踪同一炉且遮挡后在相同或更后工次重开，严禁 `self.reset()`，完整保留绝技/专家/任务技能次数与历史！
         let looks_mid_craft = obs_step > 1
             || obs.progress.is_some_and(|p| p.current > 0)
             || obs
                 .durability
                 .is_some_and(|d| d.max > 0 && d.current < d.max)
             || obs.observed_buffs.as_ref().is_some_and(|b| !b.is_empty());
-        if was_closed && looks_mid_craft {
+        let is_same_suspended_craft = (self.has_observed_active_craft
+            || self.session_active_locked)
+            && !self.state.is_terminal(&self.spec)
+            && !recipe_changed
+            && !restarted
+            && obs_step >= self.state.step
+            && obs
+                .progress
+                .is_none_or(|p| p.current >= self.state.progress)
+            && obs.quality.is_none_or(|q| q.current >= self.state.quality);
+        if was_closed && looks_mid_craft && !is_same_suspended_craft {
             self.reset();
             self.joined_mid_craft = true;
             let effective_join_step = if obs_step > 1 { obs_step } else { 2 };
@@ -991,6 +1015,7 @@ impl ExpertStateTracker {
             if obs.step.is_none() && self.state.step <= 1 {
                 self.state.step = 2;
             }
+            self.has_observed_active_craft = true;
             return true;
         }
 
@@ -1116,6 +1141,14 @@ impl ExpertStateTracker {
 
         // 3. 始终将数值、球色与高置信直读 Buff 对齐到视觉观测真值
         self.snap_observed_fields(obs, lock_opening_cp, prev_state.cp);
+        if self.state.step > 1
+            || self.state.progress > 0
+            || self.state.quality > 0
+            || (self.spec.max_durability > 0 && self.state.durability < self.spec.max_durability)
+            || !self.state.active_buff_capsules().is_empty()
+        {
+            self.has_observed_active_craft = true;
+        }
 
         was_closed
             || calibrated_this_step
@@ -1521,23 +1554,41 @@ impl ExpertStateTracker {
                     continue;
                 };
                 let res = score_observation_match(&out.next_state, obs);
-                // 原则：绝不轻易臆造减耐/保命 Buff（俭约/长期俭约/掌握/绝技），防止低耐久动作看起来不致命！
+                // 原则：绝不轻易臆造减耐/保命 Buff（俭约/长期俭约/掌握），防止低耐久动作看起来不致命！
                 // 推断此类 Buff 必须同时具备有效 CP 与耐久观测，且 CP 与耐久均完全零误差吻合。
+                // 对于 0 蓝 0 耗耐的「工匠的绝技」（TrainedPerfection），采用与「宇宙稳手」一致的
+                // `buff_confirmed / buff_denied` 判据：若 Buff 面板直接确认 `trained_perfection_active`，
+                // 允许存在其他无关 Buff 1 回合误差而不要求严格 `res == 0`；无面板确认时仍要求精确吻合。
                 if is_durability_saving_action(action) {
-                    let (Some(c), Some(d)) = (obs.cp, obs.durability) else {
-                        continue;
-                    };
-                    if i64::from(out.next_state.cp) != i64::from(c.current)
-                        || i64::from(out.next_state.durability) != i64::from(d.current)
-                    {
-                        continue;
-                    }
-                    if matches!(
-                        action,
-                        ExpertAction::TrainedPerfection | ExpertAction::StellarSteadyHand
-                    ) && res != 0
-                    {
-                        continue;
+                    if action == ExpertAction::TrainedPerfection {
+                        let buff_confirmed = obs
+                            .observed_buffs
+                            .as_ref()
+                            .is_some_and(|ob| ob.trained_perfection_active);
+                        let buff_denied = obs.observed_buffs.as_ref().is_some_and(|ob| {
+                            ob.is_high_confidence() && !ob.trained_perfection_active
+                        });
+                        if buff_denied
+                            || (!buff_confirmed
+                                && (obs.cp.is_none()
+                                    || obs.durability.is_none()
+                                    || i64::from(out.next_state.cp)
+                                        != i64::from(obs.cp.unwrap().current)
+                                    || i64::from(out.next_state.durability)
+                                        != i64::from(obs.durability.unwrap().current)
+                                    || res != 0))
+                        {
+                            continue;
+                        }
+                    } else {
+                        let (Some(c), Some(d)) = (obs.cp, obs.durability) else {
+                            continue;
+                        };
+                        if i64::from(out.next_state.cp) != i64::from(c.current)
+                            || i64::from(out.next_state.durability) != i64::from(d.current)
+                        {
+                            continue;
+                        }
                     }
                 }
                 // 宇宙稳手同样为 0 蓝 0 耗耐动作：若 Buff 面板高置信可读但无稳手，严禁猜测；
@@ -2139,6 +2190,7 @@ impl ExpertStateTracker {
             .material_miracle_left
             .saturating_sub(dec.saturating_mul(3));
         self.state.buffs.expedience = false;
+        self.state.buffs.combo = ExpertCombo::None;
     }
 
     /// 当当前追踪状态带有减耐/掌握 Buff 却无法匹配单步观测时，尝试清空这些高危 Buff 后重新匹配，

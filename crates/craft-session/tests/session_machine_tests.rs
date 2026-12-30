@@ -1,7 +1,7 @@
 use craft_session::{
     ActionConfidence, CraftSessionMachine, ExpertStateTracker, LimitsDecision,
-    RecipeLimitsStabilizer, SESSION_SUSPEND_TIMEOUT_MS, SessionInput, SessionPersistOp,
-    SessionPhase, SessionTerminalKind, SessionTopAction,
+    RecipeLimitsStabilizer, SessionInput, SessionPersistOp, SessionPhase, SessionTerminalKind,
+    SessionTopAction,
 };
 use craft_sim::{
     CraftCondition, CraftSessionOutcome, CrafterProfile, ExpertAction, ExpertRecipeSpec, ExpertSim,
@@ -464,33 +464,40 @@ fn t5_closed_window_terminal_inference_requires_gcd_casting_signal() {
     ));
     assert!(ExpertSim::progress_gain(&pre_finish, &spec, ExpertAction::BasicSynthesis) >= 1300);
 
-    // Case A: WITHOUT casting signal, closing window at lethal range MUST NOT blind-guess Completed!
-    // It stays Suspended for 10s, then cleanly finalizes as hidden Aborted.
+    // Case A: WITHOUT casting signal, closing window at lethal range MUST NOT blind-guess Completed
+    // and MUST stay Suspended indefinitely (even at +30s / +60s) without Aborted timeout!
     let mut m_no_gcd = CraftSessionMachine::new();
-    m_no_gcd.step(frame_open(&spec, pre_finish, None, false), 1_000, 1_000);
+    let tr_start = m_no_gcd.step(frame_open(&spec, pre_finish, None, false), 1_000, 1_000);
+    let sid_no_gcd = tr_start.snapshot.session_id.expect("session_id");
     assert_eq!(m_no_gcd.phase(), SessionPhase::Active);
 
-    for i in 0..3u64 {
+    for (i, ts) in [2_000u64, 2_500, 3_000, 12_000, 32_000, 62_000]
+        .into_iter()
+        .enumerate()
+    {
         let tr = m_no_gcd.step(
             SessionInput::FrameClosed {
                 had_recent_casting: false,
                 last_top1: Some(ExpertAction::BasicSynthesis),
             },
-            2_000 + i * 500,
-            1_002,
+            ts,
+            1_002 + i as i64 * 10,
         );
-        assert_eq!(tr.snapshot.phase, SessionPhase::Suspended);
+        assert_eq!(
+            tr.snapshot.phase,
+            SessionPhase::Suspended,
+            "without casting signal, session must remain Suspended at ts={ts}"
+        );
+        assert_eq!(
+            tr.snapshot.session_id.as_deref(),
+            Some(sid_no_gcd.as_str()),
+            "session_id must remain intact while Suspended"
+        );
         assert!(tr.persist_ops.is_empty());
     }
 
-    let tr_abort = m_no_gcd.step(
-        SessionInput::FrameClosed {
-            had_recent_casting: false,
-            last_top1: Some(ExpertAction::BasicSynthesis),
-        },
-        2_000 + SESSION_SUSPEND_TIMEOUT_MS,
-        1_012,
-    );
+    // Explicit Disconnect cleanly finalizes the Suspended craft as Aborted -> Idle
+    let tr_abort = m_no_gcd.step(SessionInput::Disconnect, 63_000, 1_063);
     assert_eq!(tr_abort.snapshot.phase, SessionPhase::Idle);
     assert!(matches!(
         tr_abort.persist_ops.as_slice(),
@@ -912,4 +919,157 @@ fn t10_transition_alignment_zero_step_seq_idle_freeze_and_standalone_terminal() 
     assert_eq!(rec4.inferred_action, None);
     assert_eq!(rec4.inferred_action_confidence, None);
     assert_eq!(rec4.winrate, Some(1.0));
+}
+
+#[test]
+fn t10_occlusion_60s_resume_and_multiframe_reopen_new_craft_confirmation() {
+    let spec = test_spec();
+
+    // 1. Long occlusion (60s) + reopen at same step #19 -> resumes exact same session with zero split
+    let mut m = CraftSessionMachine::new();
+    let s19 = mk_state(&spec, 19, 9000, 1800, 30, 260);
+    let tr_start = m.step(frame_open(&spec, s19, None, false), 1_000, 1_000);
+    let sid = tr_start.snapshot.session_id.clone().expect("session_id");
+    assert_eq!(tr_start.snapshot.phase, SessionPhase::Active);
+
+    for dt_ms in [2_000u64, 15_000, 35_000, 65_000] {
+        let tr = m.step(
+            SessionInput::FrameClosed {
+                had_recent_casting: false,
+                last_top1: None,
+            },
+            dt_ms,
+            1_000 + (dt_ms / 1_000) as i64,
+        );
+        assert_eq!(tr.snapshot.phase, SessionPhase::Suspended);
+        assert!(tr.persist_ops.is_empty());
+    }
+
+    // 2. Single-frame OCR glitches on reopen (1-frame #1 opener, 1-frame recipe limits change,
+    //    or 1-frame step/progress regression) MUST NOT abort the suspended craft!
+    let opener = mk_state(&spec, 1, 0, 0, 60, 764);
+    let tr_g1 = m.step(frame_open(&spec, opener, None, true), 66_000, 1_066);
+    assert_eq!(tr_g1.snapshot.phase, SessionPhase::Suspended);
+    assert!(tr_g1.persist_ops.is_empty());
+
+    let mut other_spec = spec.clone();
+    other_spec.max_progress = 8800;
+    other_spec.max_quality = 18000;
+    other_spec.max_durability = 80;
+    let other_st = mk_state(&other_spec, 4, 2000, 500, 60, 600);
+    let tr_g2 = m.step(
+        frame_open(&other_spec, other_st, None, false),
+        66_220,
+        1_066,
+    );
+    assert_eq!(tr_g2.snapshot.phase, SessionPhase::Suspended);
+    assert!(tr_g2.persist_ops.is_empty());
+
+    let regressed_st = mk_state(&spec, 9, 900, 1800, 30, 260);
+    let tr_g3 = m.step(frame_open(&spec, regressed_st, None, false), 66_440, 1_066);
+    assert_eq!(tr_g3.snapshot.phase, SessionPhase::Suspended);
+    assert!(tr_g3.persist_ops.is_empty());
+
+    // Next frame matches same craft #19 -> seamlessly resumes Suspended -> Active with same session_id!
+    let tr_resume = m.step(frame_open(&spec, s19, None, false), 66_660, 1_066);
+    assert_eq!(tr_resume.snapshot.phase, SessionPhase::Active);
+    assert_eq!(tr_resume.snapshot.session_id.as_deref(), Some(sid.as_str()));
+    assert!(tr_resume.persist_ops.is_empty());
+
+    // 3. Re-suspend, then 2 consecutive matching frames of 4-field #1 opener -> Aborted + fresh Staging!
+    let _ = m.step(
+        SessionInput::FrameClosed {
+            had_recent_casting: false,
+            last_top1: None,
+        },
+        70_000,
+        1_070,
+    );
+    assert_eq!(m.phase(), SessionPhase::Suspended);
+    let tr_o1 = m.step(frame_open(&spec, opener, None, true), 71_000, 1_071);
+    assert_eq!(tr_o1.snapshot.phase, SessionPhase::Suspended);
+    assert!(tr_o1.persist_ops.is_empty());
+    let tr_o2 = m.step(frame_open(&spec, opener, None, true), 71_220, 1_071);
+    assert_eq!(tr_o2.snapshot.phase, SessionPhase::Staging);
+    assert!(matches!(
+        tr_o2.persist_ops.as_slice(),
+        [SessionPersistOp::Finalize {
+            session_id,
+            outcome: SessionTerminalKind::Aborted,
+            ..
+        }] if session_id == &sid
+    ));
+
+    // 4. Recipe limits change on reopen requires 3 consecutive matching frames -> Aborted + new Active!
+    let mut m_rec = CraftSessionMachine::new();
+    let tr_r0 = m_rec.step(frame_open(&spec, s19, None, false), 1_000, 1_000);
+    let sid_r = tr_r0.snapshot.session_id.clone().expect("sid_r");
+    m_rec.step(
+        SessionInput::FrameClosed {
+            had_recent_casting: false,
+            last_top1: None,
+        },
+        2_000,
+        1_002,
+    );
+    for i in 0..2u64 {
+        let tr = m_rec.step(
+            frame_open(&other_spec, other_st, None, false),
+            3_000 + i * 220,
+            1_003,
+        );
+        assert_eq!(tr.snapshot.phase, SessionPhase::Suspended);
+        assert!(tr.persist_ops.is_empty());
+    }
+    let tr_r3 = m_rec.step(frame_open(&other_spec, other_st, None, false), 3_440, 1_003);
+    assert_eq!(tr_r3.snapshot.phase, SessionPhase::Active);
+    assert_ne!(tr_r3.snapshot.session_id.as_deref(), Some(sid_r.as_str()));
+    assert!(matches!(
+        tr_r3.persist_ops.as_slice(),
+        [
+            SessionPersistOp::Finalize {
+                session_id,
+                outcome: SessionTerminalKind::Aborted,
+                ..
+            },
+            SessionPersistOp::Begin { .. }
+        ] if session_id == &sid_r
+    ));
+
+    // 5. Mid-craft regression on reopen (same recipe, step 4 < 19) requires 3 consecutive matching frames
+    let mut m_reg = CraftSessionMachine::new();
+    let tr_m0 = m_reg.step(frame_open(&spec, s19, None, false), 1_000, 1_000);
+    let sid_m = tr_m0.snapshot.session_id.clone().expect("sid_m");
+    m_reg.step(
+        SessionInput::FrameClosed {
+            had_recent_casting: false,
+            last_top1: None,
+        },
+        2_000,
+        1_002,
+    );
+    let new_mid_s4 = mk_state(&spec, 4, 2000, 500, 40, 620);
+    for i in 0..2u64 {
+        let tr = m_reg.step(
+            frame_open(&spec, new_mid_s4, None, false),
+            3_000 + i * 220,
+            1_003,
+        );
+        assert_eq!(tr.snapshot.phase, SessionPhase::Suspended);
+        assert!(tr.persist_ops.is_empty());
+    }
+    let tr_m3 = m_reg.step(frame_open(&spec, new_mid_s4, None, false), 3_440, 1_003);
+    assert_eq!(tr_m3.snapshot.phase, SessionPhase::Active);
+    assert_ne!(tr_m3.snapshot.session_id.as_deref(), Some(sid_m.as_str()));
+    assert!(matches!(
+        tr_m3.persist_ops.as_slice(),
+        [
+            SessionPersistOp::Finalize {
+                session_id,
+                outcome: SessionTerminalKind::Aborted,
+                ..
+            },
+            SessionPersistOp::Begin { total_steps: 4, .. }
+        ] if session_id == &sid_m
+    ));
 }

@@ -1616,7 +1616,7 @@ pub fn build_expert_copilot_scene_with_placement(
                     y: rect.y - 3.5,
                     width: rect.width + 7.0,
                     height: rect.height + 7.0,
-                    fill: Some(hl_color.with_alpha(32)),
+                    fill: None,
                     stroke: Some((hl_color.with_alpha(248), 3.0, StrokeStyle::Solid)),
                     radius: 6.0,
                 },

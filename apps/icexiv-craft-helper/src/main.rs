@@ -3691,8 +3691,7 @@ mod tests {
         );
         assert_eq!(state.history_recent[0].total_steps, 2);
 
-        // Close window mid-craft beyond the 10s Suspended grace window -> cleanly finalizes as Aborted
-        // internally in history.db while completely hidden from sidebar `history_recent` and counters!
+        // Close window mid-craft for >10s -> stays Suspended (InProgress) without 10s Aborted timeout!
         for i in 0..4 {
             let p_close = ingest(
                 &mut pipeline,
@@ -3701,8 +3700,22 @@ mod tests {
                 None,
                 7_000 + i * 3_500,
             );
+            assert_eq!(
+                p_close.session_snapshot.phase,
+                craft_session::SessionPhase::Suspended
+            );
             state.apply_runtime_sample(p_close);
         }
+        assert_eq!(state.history_recent.len(), 1);
+        assert_eq!(
+            state.history_recent[0].outcome,
+            telemetry::HistoryOutcome::InProgress
+        );
+
+        // Explicit disconnect (e.g. stop monitoring / shutdown) cleanly finalizes as Aborted
+        // internally in history.db while completely hidden from sidebar `history_recent` and counters!
+        let tr_disc = pipeline.disconnect(22_000);
+        state.apply_session_disconnect(tr_disc);
         assert_eq!(
             state.history_recent.len(),
             0,
@@ -3954,10 +3967,18 @@ mod tests {
                 None,
                 23_000 + i * 3_500,
             );
+            assert_eq!(
+                p_close.session_snapshot.phase,
+                craft_session::SessionPhase::Suspended
+            );
             state.apply_runtime_sample(p_close);
         }
-        // Aborted session is hidden in UI (only the 1 completed session stays visible),
-        // while still retained briefly in SQLite for seamless resume.
+        assert_eq!(state.history_recent.len(), 2);
+
+        // Explicit disconnect cleanly finalizes the Suspended session as hidden Aborted in UI
+        // (only the 1 completed session stays visible in sidebar `history_recent`).
+        let tr_disc2 = pipeline.disconnect(38_000);
+        state.apply_session_disconnect(tr_disc2);
         assert_eq!(state.history_recent.len(), 1);
         assert_eq!(
             state.history_recent[0].outcome,
@@ -4881,8 +4902,8 @@ mod tests {
         assert_eq!(state.history_recent[0].id, original_session_id);
         assert_eq!(state.live.synthesis_relocation_offset, (180.0, 90.0));
 
-        // Phase B: Long 12.0s panel drag (> 10s Suspended grace -> cleanly finalized as hidden Aborted,
-        // NO 180s implicit stitching), then re-entering at step 22 starts a clean new mid-craft session!
+        // Phase B: Long 12.0s+ occlusion -> stays Suspended indefinitely (NEVER aborts/splits on 10s timeout!),
+        // and re-entering the SAME craft at step 22 seamlessly resumes the exact same `original_session_id`!
         for i in 0..5 {
             feed(
                 &mut pipeline,
@@ -4894,12 +4915,14 @@ mod tests {
         }
         assert_eq!(
             state.history_recent.len(),
-            0,
-            "temporarily aborted craft must not surface as 中断 in UI sidebar"
+            1,
+            "12s+ occlusion must keep the suspended craft InProgress without Aborted split"
         );
-        let raw_mid = state.history_db.list_recent_sessions(5).expect("raw mid");
-        assert_eq!(raw_mid.len(), 1);
-        assert_eq!(raw_mid[0].outcome, telemetry::HistoryOutcome::Aborted);
+        assert_eq!(state.history_recent[0].id, original_session_id);
+        assert_eq!(
+            state.history_recent[0].outcome,
+            telemetry::HistoryOutcome::InProgress
+        );
 
         let obs_s22 = SynthesisObservation {
             step: Some(22),
@@ -4908,21 +4931,41 @@ mod tests {
             cp: Some(ValuePair::new(192, 664)),
             ..obs_s21
         };
-        feed(&mut pipeline, &mut state, obs_s22, (210.0, 110.0), 20_000);
+        // StepOnly mode requires 2 consecutive frames to advance 21 -> 22
+        feed(
+            &mut pipeline,
+            &mut state,
+            obs_s22.clone(),
+            (210.0, 110.0),
+            20_000,
+        );
+        feed(&mut pipeline, &mut state, obs_s22, (210.0, 110.0), 20_250);
         assert_eq!(
             state.history_recent.len(),
             1,
-            "re-acquiring craft after >10s timeout starts a clean new mid-craft session"
+            "re-acquiring same craft after >10s occlusion must NOT split history"
         );
-        assert_ne!(
+        assert_eq!(
             state.history_recent[0].id, original_session_id,
-            "must NOT implicitly stitch across >10s timeout"
+            "same craft resumed after >10s occlusion must keep exact same session_id"
         );
         assert_eq!(
             state.history_recent[0].outcome,
             telemetry::HistoryOutcome::InProgress
         );
         assert_eq!(state.history_recent[0].total_steps, 22);
+
+        // Explicit disconnect cleanly finalizes as hidden Aborted (never surfaces as 中断 in UI sidebar)
+        let tr_disc = pipeline.disconnect(25_000);
+        state.apply_session_disconnect(tr_disc);
+        assert_eq!(
+            state.history_recent.len(),
+            0,
+            "aborted craft must not surface as 中断 in UI sidebar"
+        );
+        let raw_mid = state.history_db.list_recent_sessions(5).expect("raw mid");
+        assert_eq!(raw_mid.len(), 1);
+        assert_eq!(raw_mid[0].outcome, telemetry::HistoryOutcome::Aborted);
     }
 
     #[test]
@@ -14133,7 +14176,9 @@ mod tests {
             ..Default::default()
         };
 
-        // Case A: Suspended + periodic bogus `dur=None, prog=None` frames every 2s + closed frame at 10.5s -> Idle
+        // Case A: Suspended + periodic bogus `dur=None, prog=None` frames + closed frames past 10s (30s/60s):
+        // Guard P1 MUST keep suppressing bogus frames without flashing HUD open, and Suspended MUST
+        // persist indefinitely (zero 10s Aborted timeout) until explicit disconnect!
         let mut p_a = make_active_pipeline(1_000);
         let p_susp = p_a
             .ingest_sample(
@@ -14159,7 +14204,7 @@ mod tests {
             .expect("enter suspended");
         assert_eq!(p_susp.session_snapshot.phase, SessionPhase::Suspended);
 
-        for ts in [12_000u64, 14_000, 16_000, 18_000] {
+        for ts in [12_000u64, 14_000, 16_000, 18_000, 35_000, 70_000] {
             let p_bogus = p_a
                 .ingest_sample(
                     "test",
@@ -14185,15 +14230,16 @@ mod tests {
             assert_eq!(
                 p_bogus.session_snapshot.phase,
                 SessionPhase::Suspended,
-                "incomplete frame at ts={ts} must NOT resume Suspended to Active"
+                "incomplete frame at ts={ts} must NOT resume Suspended to Active or time out"
             );
             assert!(
                 !p_bogus.observation.window_open,
                 "suppressed incomplete frame must not flash HUD open"
             );
+            assert!(p_bogus.persist_ops.is_empty());
         }
 
-        let p_timeout = p_a
+        let p_still_susp = p_a
             .ingest_sample(
                 "test",
                 "FFXIV",
@@ -14211,22 +14257,31 @@ mod tests {
                 None,
                 &worker_cfg,
                 None,
-                20_500,
+                75_000,
                 None,
             )
-            .expect("timeout close");
+            .expect("closed frame past 60s");
         assert_eq!(
-            p_timeout.session_snapshot.phase,
-            SessionPhase::Idle,
-            "Suspended must still time out to Idle after 10s despite periodic incomplete frames"
+            p_still_susp.session_snapshot.phase,
+            SessionPhase::Suspended,
+            "Suspended must persist past 10s/60s occlusion without Aborted timeout"
         );
+        assert!(p_still_susp.finished_session.is_none());
+
+        // Explicit disconnect cleanly finalizes Suspended -> Idle (Aborted)
+        let tr_disc = p_a.disconnect(76_000);
+        assert_eq!(tr_disc.snapshot.phase, SessionPhase::Idle);
         assert!(matches!(
-            p_timeout.finished_session,
+            tr_disc.snapshot.finished_session,
             Some((CraftSessionOutcome::AbortedOrUnknown, _))
         ));
 
-        // Case B: Suspended receiving ONLY bogus `dur=None, prog=None` frames past 10s ALSO times out to Idle
+        // Case B: While Suspended > 10s, AppState overlay HUD stays hidden with zero stale sparkline
         let mut p_b = make_active_pipeline(1_000);
+        let mut app_state = AppState::new_isolated(None);
+        app_state.live.monitoring = true;
+        app_state.live.window_connected = true;
+        app_state.config.overlay_hide_when_idle = true;
         let p_susp_b = p_b
             .ingest_sample(
                 "test",
@@ -14250,7 +14305,15 @@ mod tests {
             )
             .expect("enter suspended B");
         assert_eq!(p_susp_b.session_snapshot.phase, SessionPhase::Suspended);
-        for ts in [32_000u64, 34_000, 36_000, 38_000] {
+        app_state.apply_runtime_sample(p_susp_b);
+        let hud_susp = app_state.build_overlay_hud_snapshot();
+        assert!(!hud_susp.is_crafting);
+        assert!(hud_susp.recommendations.is_empty());
+        assert!(
+            hud_susp.sparkline.is_none(),
+            "overlay HUD must stay hidden with zero stale sparkline while Suspended"
+        );
+        for ts in [32_000u64, 45_000, 90_000] {
             let p = p_b
                 .ingest_sample(
                     "test",
@@ -14274,34 +14337,12 @@ mod tests {
                 )
                 .expect("bogus frame B");
             assert_eq!(p.session_snapshot.phase, SessionPhase::Suspended);
+            assert!(!p.observation.window_open);
+            app_state.apply_runtime_sample(p);
+            let hud_bg = app_state.build_overlay_hud_snapshot();
+            assert!(!hud_bg.is_crafting);
+            assert!(hud_bg.sparkline.is_none());
         }
-        let p_expired_b = p_b
-            .ingest_sample(
-                "test",
-                "FFXIV",
-                bogus_incomplete.clone(),
-                None,
-                None,
-                4.0,
-                2.0,
-                (1920, 1080),
-                None,
-                SynthesisWindowRois::default(),
-                None,
-                ExpBarReading::default(),
-                false,
-                None,
-                &worker_cfg,
-                None,
-                40_500,
-                None,
-            )
-            .expect("expired bogus frame B");
-        assert_eq!(p_expired_b.session_snapshot.phase, SessionPhase::Idle);
-        assert!(matches!(
-            p_expired_b.finished_session,
-            Some((CraftSessionOutcome::AbortedOrUnknown, _))
-        ));
 
         // Case C: Staging with closed_streak == 1 ignores bogus `dur=None, prog=None` frames without resetting debounce
         let mut p_c = LiveCopilotPipeline::new(init_spec, 0);
@@ -14915,6 +14956,48 @@ mod tests {
             img_dark_read
                 .save(dir.join("06-dark-main-read-no-dot.png"))
                 .expect("save 06-dark-main-read-no-dot.png");
+        }
+    }
+
+    #[test]
+    fn layer_hotbar_highlight_has_no_interior_fill_and_preserves_outer_and_inner_strokes() {
+        use overlay::OverlayPrimitive;
+        use overlay_builders::{LAYER_HOTBAR_HIGHLIGHT, build_expert_copilot_scene};
+
+        let state = render_audit::build_fix821_overlay_comparison_state();
+        let hud = state.build_overlay_hud_snapshot();
+        assert!(
+            hud.recommendations
+                .first()
+                .and_then(|r| r.hotbar_slot_rect)
+                .is_some(),
+            "precondition: top-1 recommendation must have hotbar_slot_rect"
+        );
+
+        let scene = build_expert_copilot_scene(&hud);
+        let rects: Vec<_> = scene
+            .items
+            .iter()
+            .filter(|item| item.layer == LAYER_HOTBAR_HIGHLIGHT)
+            .filter_map(|item| match &item.primitive {
+                OverlayPrimitive::Rect { fill, stroke, .. } => Some((fill, stroke)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rects.len() >= 2,
+            "top-1 highlight must emit outer gold frame + inner white frame (got {})",
+            rects.len()
+        );
+        for (i, (fill, stroke)) in rects.iter().enumerate() {
+            assert!(
+                fill.is_none(),
+                "LAYER_HOTBAR_HIGHLIGHT rect #{i} must have fill: None so BitBlt capture never tints HOTBAR_INNER"
+            );
+            assert!(
+                stroke.is_some(),
+                "LAYER_HOTBAR_HIGHLIGHT rect #{i} must preserve its stroke"
+            );
         }
     }
 }

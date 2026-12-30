@@ -27,10 +27,11 @@ pub use recipe_lookup::{
 };
 pub use session_machine::{
     ActionConfidence, CraftOpeningBaseline, CraftSessionMachine, PendingDecisionState,
-    SESSION_CLOSED_CLEAR_STREAK, SESSION_FINALIZED_CLOSE_STREAK, SESSION_SUSPEND_TIMEOUT_MS,
-    SessionInput, SessionPersistOp, SessionPhase, SessionSnapshot, SessionStepRecord,
-    SessionTerminalKind, SessionTopAction, SessionTransition, encode_active_buffs_mask,
-    has_craft_action_started, is_true_opening_state,
+    SESSION_CLOSED_CLEAR_STREAK, SESSION_FINALIZED_CLOSE_STREAK,
+    SESSION_REOPEN_CHANGE_CONFIRM_STREAK, SESSION_REOPEN_OPENING_CONFIRM_STREAK, SessionInput,
+    SessionPersistOp, SessionPhase, SessionSnapshot, SessionStepRecord, SessionTerminalKind,
+    SessionTopAction, SessionTransition, encode_active_buffs_mask, has_craft_action_started,
+    is_strong_new_craft_opener, is_true_opening_state,
 };
 #[cfg(feature = "vision")]
 pub use tracker::{

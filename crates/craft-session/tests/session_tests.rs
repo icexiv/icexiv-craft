@@ -1949,3 +1949,321 @@ fn tracker_sync_observed_buffs_handles_primed_quick_innovation_without_hurting_r
         "regular Innovation + 1 step (CP dropped by 36, innovation=3) must NOT consume quick_innovation_available"
     );
 }
+
+#[test]
+fn tracker_occlusion_same_craft_resume_preserves_limited_use_flags_and_history() {
+    let mut prof = owner_wvr_profile();
+    prof.set_specialist(true);
+    let mut spec = damaged_waterway_component_preset(&prof);
+    spec.stellar_steady_hand_charges = 2;
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+
+    let obs_s1 = SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(60, 60)),
+        progress: Some(ValuePair::new(0, spec.max_progress)),
+        quality: Some(ValuePair::new(0, spec.max_quality)),
+        cp: Some(ValuePair::new(
+            u32::from(spec.max_cp),
+            u32::from(spec.max_cp),
+        )),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+        confidence: 0.99,
+    };
+    assert!(tracker.ingest_observation(&obs_s1));
+
+    // Step 2: TrainedPerfection (consumes trained_perfection_available -> false)
+    let mut tp_buffs = ObservedCraftingBuffs::confirmed_empty();
+    tp_buffs.trained_perfection_active = true;
+    tp_buffs.confidence = 0.99;
+    let obs_s2_tp = SynthesisObservation {
+        step: Some(2),
+        observed_buffs: Some(tp_buffs),
+        ..obs_s1.clone()
+    };
+    assert!(tracker.ingest_observation(&obs_s2_tp));
+    assert!(!tracker.state().buffs.trained_perfection_available);
+    assert!(tracker.state().buffs.trained_perfection_active);
+    assert_eq!(
+        tracker.last_transition_action().map(|(a, _)| a),
+        Some(ExpertAction::TrainedPerfection)
+    );
+
+    // Simulate reaching step #19 with consumed specialist & duty charges
+    tracker.set_careful_observation_charges(1);
+    tracker.set_heart_and_soul_available(false);
+    tracker.set_quick_innovation_available(false);
+    tracker.set_steady_hand_charges(1);
+    let obs_s19 = SynthesisObservation {
+        step: Some(19),
+        durability: Some(ValuePair::new(30, 60)),
+        progress: Some(ValuePair::new(8000, spec.max_progress)),
+        quality: Some(ValuePair::new(15000, spec.max_quality)),
+        cp: Some(ValuePair::new(300, u32::from(spec.max_cp))),
+        observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+        ..obs_s1.clone()
+    };
+    assert!(tracker.ingest_confirmed_observation(&obs_s19));
+    tracker.set_session_active(true);
+    let history_len_before = tracker.history().len();
+    assert_eq!(tracker.state().step, 19);
+    assert!(!tracker.state().buffs.trained_perfection_available);
+
+    // Window closes (occluded / hidden) -> last_window_open becomes false
+    let closed_obs = SynthesisObservation {
+        window_open: false,
+        ..Default::default()
+    };
+    assert!(tracker.ingest_observation(&closed_obs));
+
+    // Reopen SAME craft at step #19: MUST NOT reset tracker!
+    assert!(tracker.ingest_observation(&obs_s19));
+    assert_eq!(tracker.state().step, 19);
+    assert!(
+        !tracker.state().buffs.trained_perfection_available,
+        "reopening same suspended craft must preserve trained_perfection_available == false"
+    );
+    assert_eq!(tracker.state().buffs.careful_observation_charges, 1);
+    assert!(!tracker.state().buffs.heart_and_soul_available);
+    assert!(!tracker.state().buffs.quick_innovation_available);
+    assert_eq!(tracker.state().steady_hand_charges, 1);
+    assert_eq!(tracker.history().len(), history_len_before);
+
+    // Close again, then reopen at step #20 (progressed 1 step while occluded): still preserves all flags!
+    assert!(tracker.ingest_observation(&closed_obs));
+    let next_out = ExpertSim::apply_step(
+        tracker.state(),
+        tracker.spec(),
+        ExpertAction::BasicSynthesis,
+        true,
+        CraftCondition::Normal,
+    )
+    .expect("basic synthesis");
+    let obs_s20 = SynthesisObservation {
+        step: Some(20),
+        durability: Some(ValuePair::new(
+            u32::from(next_out.next_state.durability),
+            60,
+        )),
+        progress: Some(ValuePair::new(
+            next_out.next_state.progress,
+            spec.max_progress,
+        )),
+        quality: Some(ValuePair::new(
+            next_out.next_state.quality,
+            spec.max_quality,
+        )),
+        cp: Some(ValuePair::new(
+            u32::from(next_out.next_state.cp),
+            u32::from(spec.max_cp),
+        )),
+        observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+        ..obs_s1
+    };
+    assert!(tracker.ingest_observation(&obs_s20));
+    assert_eq!(tracker.state().step, 20);
+    assert_eq!(
+        tracker.last_transition_action().map(|(a, _)| a),
+        Some(ExpertAction::BasicSynthesis)
+    );
+    assert!(!tracker.state().buffs.trained_perfection_available);
+    assert_eq!(tracker.state().buffs.careful_observation_charges, 1);
+    assert!(!tracker.state().buffs.heart_and_soul_available);
+    assert!(!tracker.state().buffs.quick_innovation_available);
+    assert_eq!(tracker.state().steady_hand_charges, 1);
+}
+
+#[test]
+fn tracker_fallback_advance_ticks_clears_stale_basic_touch_combo() {
+    use craft_sim::ExpertCombo;
+
+    let prof = owner_wvr_profile();
+    let spec = damaged_waterway_component_preset(&prof);
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+
+    let obs_s1 = SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(60, 60)),
+        progress: Some(ValuePair::new(0, spec.max_progress)),
+        quality: Some(ValuePair::new(0, spec.max_quality)),
+        cp: Some(ValuePair::new(
+            u32::from(spec.max_cp),
+            u32::from(spec.max_cp),
+        )),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+        confidence: 0.99,
+    };
+    assert!(tracker.ingest_observation(&obs_s1));
+
+    // Step 2: BasicTouch -> sets buffs.combo = ExpertCombo::BasicTouch (unlocks RefinedTouch)
+    let bt_out = ExpertSim::apply_step(
+        tracker.state(),
+        tracker.spec(),
+        ExpertAction::BasicTouch,
+        true,
+        CraftCondition::Normal,
+    )
+    .expect("basic touch");
+    assert_eq!(bt_out.next_state.buffs.combo, ExpertCombo::BasicTouch);
+    let obs_s2 = SynthesisObservation {
+        step: Some(2),
+        durability: Some(ValuePair::new(u32::from(bt_out.next_state.durability), 60)),
+        progress: Some(ValuePair::new(
+            bt_out.next_state.progress,
+            spec.max_progress,
+        )),
+        quality: Some(ValuePair::new(bt_out.next_state.quality, spec.max_quality)),
+        cp: Some(ValuePair::new(
+            u32::from(bt_out.next_state.cp),
+            u32::from(spec.max_cp),
+        )),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            inner_quiet: 1,
+            confidence: 0.99,
+            ..Default::default()
+        }),
+        ..obs_s1.clone()
+    };
+    assert!(tracker.ingest_observation(&obs_s2));
+    assert_eq!(tracker.state().buffs.combo, ExpertCombo::BasicTouch);
+    assert!(ExpertSim::is_legal(
+        tracker.state(),
+        tracker.spec(),
+        ExpertAction::RefinedTouch
+    ));
+
+    // Multi-step jump `2 -> 4` triggers `fallback_advance_ticks(2)` -> MUST clear combo to None!
+    let obs_s4 = SynthesisObservation {
+        step: Some(4),
+        durability: Some(ValuePair::new(30, 60)),
+        progress: Some(ValuePair::new(1000, spec.max_progress)),
+        quality: Some(ValuePair::new(bt_out.next_state.quality, spec.max_quality)),
+        cp: Some(ValuePair::new(
+            u32::from(bt_out.next_state.cp.saturating_sub(20)),
+            u32::from(spec.max_cp),
+        )),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            inner_quiet: 1,
+            confidence: 0.99,
+            ..Default::default()
+        }),
+        ..obs_s1
+    };
+    assert!(tracker.ingest_confirmed_observation(&obs_s4));
+    assert_eq!(tracker.state().step, 4);
+    assert_eq!(
+        tracker.state().buffs.combo,
+        ExpertCombo::None,
+        "fallback_advance_ticks must clear stale BasicTouch combo so RefinedTouch is never unlocked falsely"
+    );
+    assert!(!ExpertSim::is_legal(
+        tracker.state(),
+        tracker.spec(),
+        ExpertAction::RefinedTouch
+    ));
+}
+
+#[test]
+fn tracker_match_single_step_accepts_buff_confirmed_trained_perfection_with_unrelated_buff_mismatch()
+ {
+    let prof = owner_wvr_profile();
+    let spec = damaged_waterway_component_preset(&prof);
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+
+    let obs_s1 = SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(60, 60)),
+        progress: Some(ValuePair::new(0, spec.max_progress)),
+        quality: Some(ValuePair::new(0, spec.max_quality)),
+        cp: Some(ValuePair::new(
+            u32::from(spec.max_cp),
+            u32::from(spec.max_cp),
+        )),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+        confidence: 0.99,
+    };
+    assert!(tracker.ingest_observation(&obs_s1));
+
+    // Seed tracker with `veneration = 3` (1 turn off from real panel's `veneration = 1` after step)
+    tracker.buffs_mut().veneration = 3;
+    assert!(tracker.state().buffs.trained_perfection_available);
+
+    // Step 2: Player casts TrainedPerfection (0 CP, 0 dur); observed_buffs directly confirms
+    // `trained_perfection_active == true`, while unrelated `veneration` reads 1 instead of 2 (res = 40 != 0).
+    let obs_s2_tp = SynthesisObservation {
+        step: Some(2),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            veneration: 1,
+            trained_perfection_active: true,
+            confidence: 0.98,
+            ..Default::default()
+        }),
+        ..obs_s1.clone()
+    };
+    assert!(tracker.ingest_observation(&obs_s2_tp));
+    assert_eq!(
+        tracker.last_transition_action().map(|(a, _)| a),
+        Some(ExpertAction::TrainedPerfection),
+        "buff-confirmed TrainedPerfection must match despite unrelated 1-turn buff mismatch"
+    );
+    assert!(tracker.state().buffs.trained_perfection_active);
+    assert!(!tracker.state().buffs.trained_perfection_available);
+
+    // Conversely, when high-confidence buff panel denies `trained_perfection_active` (false),
+    // tracker MUST NOT guess TrainedPerfection even on a 0-CP/0-dur step advance!
+    let mut tracker_denied = ExpertStateTracker::new(spec);
+    assert!(tracker_denied.ingest_observation(&obs_s1));
+    let mm_out = ExpertSim::apply_step(
+        tracker_denied.state(),
+        tracker_denied.spec(),
+        ExpertAction::MuscleMemory,
+        true,
+        CraftCondition::Normal,
+    )
+    .expect("muscle memory");
+    let obs_s2_mm = SynthesisObservation {
+        step: Some(2),
+        durability: Some(ValuePair::new(u32::from(mm_out.next_state.durability), 60)),
+        progress: Some(ValuePair::new(
+            mm_out.next_state.progress,
+            tracker_denied.spec().max_progress,
+        )),
+        cp: Some(ValuePair::new(
+            u32::from(mm_out.next_state.cp),
+            u32::from(tracker_denied.spec().max_cp),
+        )),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            muscle_memory: 5,
+            confidence: 0.99,
+            ..Default::default()
+        }),
+        ..obs_s1.clone()
+    };
+    assert!(tracker_denied.ingest_observation(&obs_s2_mm));
+    let obs_s3_denied = SynthesisObservation {
+        step: Some(3),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            muscle_memory: 4,
+            trained_perfection_active: false,
+            confidence: 0.99,
+            ..Default::default()
+        }),
+        ..obs_s2_mm
+    };
+    assert!(tracker_denied.ingest_observation(&obs_s3_denied));
+    assert_ne!(
+        tracker_denied.last_transition_action().map(|(a, _)| a),
+        Some(ExpertAction::TrainedPerfection),
+        "high-confidence buff panel without TrainedPerfection must deny guessing TrainedPerfection"
+    );
+    assert!(tracker_denied.state().buffs.trained_perfection_available);
+}

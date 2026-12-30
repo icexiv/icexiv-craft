@@ -22,9 +22,13 @@ pub const SESSION_CLOSED_CLEAR_STREAK: u8 = 3;
 /// Consecutive closed-window frames before transitioning `Finalized -> Idle`.
 pub const SESSION_FINALIZED_CLOSE_STREAK: u8 = 2;
 
-/// Default grace period (ms) for `Suspended` state while waiting for a temporarily hidden/dragged
-/// synthesis window to reappear without splitting the craft or marking it aborted prematurely.
-pub const SESSION_SUSPEND_TIMEOUT_MS: u64 = 10_000;
+/// Consecutive matching frames required on reopen to confirm a strong 4-field `#1` new craft
+/// (`step == 1 && progress == 0 && quality == 0 && durability == max_durability`).
+pub const SESSION_REOPEN_OPENING_CONFIRM_STREAK: u8 = 2;
+
+/// Consecutive matching frames required on reopen to confirm a recipe-limits change or
+/// sustained mid-craft regression (`step / progress / quality` lower than the suspended craft).
+pub const SESSION_REOPEN_CHANGE_CONFIRM_STREAK: u8 = 3;
 
 /// Confidence level of an inferred crafting action for a single `(s_t, a_t) -> s_{t+1}` transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -298,6 +302,18 @@ pub fn is_true_opening_state(st: &ExpertState, spec: &ExpertRecipeSpec) -> bool 
         && encode_active_buffs_mask(&st.buffs, st.steady_hand_left) == 0
 }
 
+/// Returns `true` iff the given open-window state matches the strong 4-field `#1` opener
+/// fingerprint (`step == 1 && progress == 0 && quality == 0 && durability == max_durability`,
+/// with no active buffs).
+pub fn is_strong_new_craft_opener(st: &ExpertState, spec: &ExpertRecipeSpec) -> bool {
+    st.step == 1
+        && st.progress == 0
+        && st.quality == 0
+        && spec.max_durability > 0
+        && st.durability == spec.max_durability
+        && encode_active_buffs_mask(&st.buffs, st.steady_hand_left) == 0
+}
+
 /// Event fed into [`CraftSessionMachine::step`].
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
@@ -426,6 +442,25 @@ struct PendingTerminalCandidate {
     terminal_inferred: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReopenNewCraftCandidate {
+    Opening {
+        limits: (u32, u32, u16),
+        streak: u8,
+    },
+    RecipeChanged {
+        limits: (u32, u32, u16),
+        streak: u8,
+    },
+    MidCraftRegression {
+        limits: (u32, u32, u16),
+        last_step: u16,
+        last_progress: u32,
+        last_quality: u32,
+        streak: u8,
+    },
+}
+
 #[derive(Debug, Clone)]
 struct ActiveState {
     session_id: String,
@@ -438,8 +473,8 @@ struct ActiveState {
     steps: Vec<SessionStepRecord>,
     pending_terminal: Option<PendingTerminalCandidate>,
     new_craft_streak: u8,
+    reopen_candidate: Option<ReopenNewCraftCandidate>,
     closed_streak: u8,
-    suspended_since_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -458,7 +493,6 @@ pub struct CraftSessionMachine {
     staging: Option<StagingState>,
     active: Option<ActiveState>,
     finalized: Option<FinalizedState>,
-    suspend_timeout_ms: u64,
     session_seq: u64,
     id_prefix: String,
 }
@@ -476,15 +510,9 @@ impl CraftSessionMachine {
             staging: None,
             active: None,
             finalized: None,
-            suspend_timeout_ms: SESSION_SUSPEND_TIMEOUT_MS,
             session_seq: 0,
             id_prefix: format!("craft_{:05}", std::process::id()),
         }
-    }
-
-    pub fn with_suspend_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.suspend_timeout_ms = timeout_ms.max(500);
-        self
     }
 
     pub fn phase(&self) -> SessionPhase {
@@ -502,13 +530,12 @@ impl CraftSessionMachine {
         }
     }
 
-    /// Returns true when the session is in `Suspended` and its suspend grace window has elapsed.
-    pub fn is_suspend_timeout_expired(&self, now_ms: u64) -> bool {
-        self.phase == SessionPhase::Suspended
-            && self.active.as_ref().is_some_and(|act| {
-                act.suspended_since_ms
-                    .is_some_and(|since| now_ms.saturating_sub(since) >= self.suspend_timeout_ms)
-            })
+    /// Returns the locked recipe spec and last confirmed turn state while in `SessionPhase::Suspended`.
+    pub fn suspended_craft_snapshot(&self) -> Option<(&ExpertRecipeSpec, &ExpertState)> {
+        if self.phase != SessionPhase::Suspended {
+            return None;
+        }
+        self.active.as_ref().map(|a| (&a.spec, &a.pending.state))
     }
 
     pub fn active_session_id(&self) -> Option<&str> {
@@ -838,8 +865,8 @@ impl CraftSessionMachine {
                     return self.make_transition(Vec::new(), None);
                 };
                 act.closed_streak = act.closed_streak.saturating_add(1);
-                let suspended_since = *act.suspended_since_ms.get_or_insert(now_ms);
-                let elapsed_ms = now_ms.saturating_sub(suspended_since);
+                act.reopen_candidate = None;
+                act.new_craft_streak = 0;
                 let eff_top1 = last_top1.or_else(|| act.pending.top1_action());
                 self.phase = SessionPhase::Suspended;
 
@@ -865,21 +892,10 @@ impl CraftSessionMachine {
                     }
                 }
 
-                // Wait out suspend grace window (10s default) so dragging / scaling / Alt+Tab
-                // seamlessly resumes the exact same in-memory craft with zero DB split!
-                if elapsed_ms < self.suspend_timeout_ms {
-                    return self.make_transition(Vec::new(), None);
-                }
-
-                // Grace window expired without a confirmed GCD casting signal:
-                // NEVER blind-guess Completed or Broken — cleanly finalize as hidden Aborted.
-                self.finalize_active_closed(
-                    CraftSessionOutcome::AbortedOrUnknown,
-                    None,
-                    None,
-                    now_ms,
-                    now_secs,
-                )
+                // Stay Suspended indefinitely while the synthesis window is occluded/hidden
+                // without aborting or splitting the craft; exit only on deterministic completion/
+                // failure, explicit lifecycle disconnect/reset, or multi-frame confirmed new craft.
+                self.make_transition(Vec::new(), None)
             }
         }
     }
@@ -1058,8 +1074,8 @@ impl CraftSessionMachine {
             steps: Vec::new(),
             pending_terminal: pending_term,
             new_craft_streak: 0,
+            reopen_candidate: None,
             closed_streak: 0,
-            suspended_since_ms: None,
         });
         self.phase = next_phase;
         self.make_transition(vec![begin_op], None)
@@ -1129,8 +1145,8 @@ impl CraftSessionMachine {
                     terminal_inferred: false,
                 }),
                 new_craft_streak: 0,
+                reopen_candidate: None,
                 closed_streak: 0,
-                suspended_since_ms: None,
             });
             self.phase = SessionPhase::PendingTerminal;
             return self.make_transition(Vec::new(), None);
@@ -1178,8 +1194,8 @@ impl CraftSessionMachine {
             steps,
             pending_terminal: None,
             new_craft_streak: 0,
+            reopen_candidate: None,
             closed_streak: 0,
-            suspended_since_ms: None,
         });
         self.phase = SessionPhase::Active;
         self.make_transition(vec![begin_op], None)
@@ -1198,15 +1214,136 @@ impl CraftSessionMachine {
         };
 
         let was_suspended = self.phase == SessionPhase::Suspended;
-        act.closed_streak = 0;
-        act.suspended_since_ms = None;
+        let prior_progressed = act.pending.state.step > 1
+            || act.pending.state.progress > 0
+            || act.pending.state.quality > 0;
+        let is_strong_opener = is_strong_new_craft_opener(&args.state, &args.spec);
+        let prev_limits = (
+            act.spec.max_progress,
+            act.spec.max_quality,
+            act.spec.max_durability,
+        );
+        let new_limits = (
+            args.spec.max_progress,
+            args.spec.max_quality,
+            args.spec.max_durability,
+        );
 
-        // 1. Check for genuine fresh new craft opening while Active/Suspended:
-        if is_opening && (act.pending.state.step > 1 || act.pending.state.progress > 0) {
+        // 1. Multi-frame confirmed new-craft detection when reopening from `Suspended`
+        //    (NEVER trust a single noisy OCR frame to abort/reset a suspended craft!).
+        if was_suspended {
+            let recipe_limits_changed =
+                new_limits.0 > 0 && new_limits.2 > 0 && new_limits != prev_limits;
+            let mid_craft_regressed = args.state.step < act.pending.state.step
+                || args.state.progress < act.pending.state.progress
+                || args.state.quality < act.pending.state.quality;
+
+            let confirmed_new_craft = if prior_progressed && is_strong_opener {
+                let next_streak = match act.reopen_candidate {
+                    Some(ReopenNewCraftCandidate::Opening { limits, streak })
+                        if limits == new_limits =>
+                    {
+                        streak.saturating_add(1)
+                    }
+                    _ => 1,
+                };
+                act.reopen_candidate = Some(ReopenNewCraftCandidate::Opening {
+                    limits: new_limits,
+                    streak: next_streak,
+                });
+                if next_streak < SESSION_REOPEN_OPENING_CONFIRM_STREAK {
+                    return self.make_transition(Vec::new(), None);
+                }
+                true
+            } else if recipe_limits_changed {
+                let next_streak = match act.reopen_candidate {
+                    Some(ReopenNewCraftCandidate::RecipeChanged { limits, streak })
+                        if limits == new_limits =>
+                    {
+                        streak.saturating_add(1)
+                    }
+                    _ => 1,
+                };
+                act.reopen_candidate = Some(ReopenNewCraftCandidate::RecipeChanged {
+                    limits: new_limits,
+                    streak: next_streak,
+                });
+                if next_streak < SESSION_REOPEN_CHANGE_CONFIRM_STREAK {
+                    return self.make_transition(Vec::new(), None);
+                }
+                true
+            } else if mid_craft_regressed {
+                let consistent = match act.reopen_candidate {
+                    Some(ReopenNewCraftCandidate::MidCraftRegression {
+                        limits,
+                        last_step,
+                        last_progress,
+                        last_quality,
+                        ..
+                    }) if limits == new_limits => {
+                        args.state.step >= last_step
+                            && args.state.step <= last_step.saturating_add(2)
+                            && args.state.progress >= last_progress
+                            && args.state.quality >= last_quality
+                    }
+                    _ => false,
+                };
+                let next_streak = if consistent {
+                    match act.reopen_candidate {
+                        Some(ReopenNewCraftCandidate::MidCraftRegression { streak, .. }) => {
+                            streak.saturating_add(1)
+                        }
+                        _ => 1,
+                    }
+                } else {
+                    1
+                };
+                act.reopen_candidate = Some(ReopenNewCraftCandidate::MidCraftRegression {
+                    limits: new_limits,
+                    last_step: args.state.step,
+                    last_progress: args.state.progress,
+                    last_quality: args.state.quality,
+                    streak: next_streak,
+                });
+                if next_streak < SESSION_REOPEN_CHANGE_CONFIRM_STREAK {
+                    return self.make_transition(Vec::new(), None);
+                }
+                true
+            } else {
+                act.reopen_candidate = None;
+                false
+            };
+
+            if confirmed_new_craft {
+                // Multi-frame confirmed new craft: cleanly finalize the prior suspended craft as
+                // Aborted and start the new craft cleanly from Idle.
+                let mut prev_tr = self.finalize_active_closed(
+                    CraftSessionOutcome::AbortedOrUnknown,
+                    None,
+                    None,
+                    now_ms,
+                    now_secs,
+                );
+                let next_tr = self.start_from_idle(args, now_ms, now_secs);
+                prev_tr.persist_ops.extend(next_tr.persist_ops);
+                return SessionTransition {
+                    snapshot: SessionSnapshot {
+                        finished_session: prev_tr.snapshot.finished_session,
+                        ..next_tr.snapshot
+                    },
+                    persist_ops: prev_tr.persist_ops,
+                    lock_recipe_limits: next_tr.lock_recipe_limits,
+                };
+            }
+        }
+
+        act.closed_streak = 0;
+        act.reopen_candidate = None;
+
+        // 1b. Check for genuine fresh new craft opening while continuously Active:
+        if !was_suspended && (is_strong_opener || is_opening) && prior_progressed {
             act.new_craft_streak = act.new_craft_streak.saturating_add(1);
-            if was_suspended || act.new_craft_streak >= 2 {
-                // Previous craft ended while hidden without a confirmed casting signal:
-                // cleanly finalize as Aborted (no blind guessing) and start fresh Staging.
+            if act.new_craft_streak >= SESSION_REOPEN_OPENING_CONFIRM_STREAK {
                 let mut prev_tr = self.finalize_active_closed(
                     CraftSessionOutcome::AbortedOrUnknown,
                     None,

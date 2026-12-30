@@ -103,20 +103,21 @@ pub fn conditions_flag_for_rlvl(rlvl: u16) -> Option<u16> {
 
 /// 按配方类型自动填充四类统一效用语义 `(quality_tiers, utility_weights)`：
 /// 1. 纯完工（`max_quality == 0`）：`tiers = [0, 0, 0]`, `w = (0, 1, 0, 0)`
-/// 2. 多档收藏 / 宇宙探索三档阶梯（`is_collectable || is_cosmic`）：`tiers = [0.50*Q, 0.75*Q, Q]`, `w = (0, 0.25, 0.30, 0.45)`
-/// 3. 硬门槛高难（`is_expert || target_quality.is_some()`）：`tiers = [Q_req; 3]`, `w = (0, 0, 0, 1)`
-/// 4. 常规可 HQ（非高难/非收藏/非宇宙）：`tiers = [Q_max; 3]`, `w = (0.75, 0, 0, 0.25)`（连续 HQ 概率 + 满品偏好）
+/// 2. 收藏品三档阶梯（`is_collectable`）：`tiers = [0.50*Q, 0.75*Q, Q]`, `w = (0, 0.25, 0.30, 0.45)`
+///    （宇宙收藏品真实 `refin_thresholds` 见 [`infer_cosmic_utility_profile`]；非收藏品宇宙配方不再强行套用 3 档收藏品）
+/// 3. 硬门槛高难 / 需品质（`is_expert || target_quality.is_some()`）：`tiers = [Q_req; 3]`, `w = (0, 0, 0, 1)`
+/// 4. 常规可 HQ（非高难/非收藏/无硬门槛）：`tiers = [Q_max; 3]`, `w = (0.75, 0, 0, 0.25)`（连续 HQ 概率 + 满品偏好）
 pub fn infer_utility_profile(
     max_quality: u32,
     target_quality: Option<u32>,
     is_expert: bool,
     is_collectable: bool,
-    is_cosmic: bool,
+    _is_cosmic: bool,
 ) -> ([u32; 3], UtilityWeights) {
     if max_quality == 0 {
         return ([0, 0, 0], UtilityWeights::pure_completion());
     }
-    if is_collectable || is_cosmic {
+    if is_collectable {
         let q3 = target_quality
             .filter(|&q| q > 0)
             .unwrap_or(max_quality)
@@ -137,6 +138,58 @@ pub fn infer_utility_profile(
         [max_quality, max_quality, max_quality],
         UtilityWeights::hq_with_full_bonus(0.25),
     )
+}
+
+/// 宇宙探索配方的精确效用语义推断（接入 `WKSMissionToDoEvalutionRefin` 三档门槛与普通 HQ / 硬门槛区分）：
+/// 1. 纯完工（`max_quality == 0`）：`tiers = [0, 0, 0]`, `w = (0, 1, 0, 0)`；
+/// 2. 宇宙收藏品（`is_collectable == true`）：
+///    - 若存在有效 `refin_thresholds = Some([low, mid, high])`（全非零且 `low < mid < high < 100`）：
+///      映射宇宙收藏品三大得分阶跃断点 `[mid% (300分), high% (700分), 100% (1000分)]`：
+///      `q1 = ceil(max_q * mid / 100)`、`q2 = ceil(max_q * high / 100)`、`q3 = max_q`，
+///      权重 `UtilityWeights::multi_tier(0.30, 0.40, 0.30)`（精确对齐 `300 / 700 / 1000` 得分曲线，
+///      且 `goal_q = q3 = max_q` 与 `model-v1` 多档特征分布完全自洽）；
+///    - 缺失或异常 `refin_thresholds` 时回退到标准收藏品 `[50%, 75%, 100%]` + `multi_tier(0.25, 0.30, 0.45)`；
+/// 3. 硬品质门槛（`target_quality.filter(|&q| q > 0).is_some()`）：
+///    `tiers = [Q_req; 3]`, `w = UtilityWeights::hard_threshold()`；
+/// 4. 非收藏品宇宙普通 HQ（`!is_collectable && can_be_hq && required_quality == 0`，
+///    包括高难 HQ 如 U31 成品与常规 HQ 如 U583/U1523/U1527）：
+///    `tiers = [max_q; 3]`, `w = UtilityWeights::hq_with_full_bonus(0.25)`；
+/// 5. 其余回退到 [`infer_utility_profile`]。
+pub fn infer_cosmic_utility_profile(
+    max_quality: u32,
+    target_quality: Option<u32>,
+    is_expert: bool,
+    is_collectable: bool,
+    can_be_hq: bool,
+    refin_thresholds: Option<[u16; 3]>,
+) -> ([u32; 3], UtilityWeights) {
+    if max_quality == 0 {
+        return ([0, 0, 0], UtilityWeights::pure_completion());
+    }
+    let hard_req = target_quality
+        .filter(|&q| q > 0)
+        .map(|q| q.min(max_quality));
+    if is_collectable {
+        if let Some([_low, mid, high]) = refin_thresholds
+            .filter(|&[low, mid, high]| low > 0 && mid > low && high > mid && high < 100)
+        {
+            let q3 = max_quality.max(1);
+            let q1 = ((u64::from(mid) * u64::from(q3)).div_ceil(100) as u32).clamp(1, q3);
+            let q2 = ((u64::from(high) * u64::from(q3)).div_ceil(100) as u32).clamp(q1, q3);
+            return ([q1, q2, q3], UtilityWeights::multi_tier(0.30, 0.40, 0.30));
+        }
+        return infer_utility_profile(max_quality, hard_req, is_expert, true, true);
+    }
+    if let Some(qt) = hard_req {
+        return ([qt, qt, qt], UtilityWeights::hard_threshold());
+    }
+    if can_be_hq {
+        return (
+            [max_quality, max_quality, max_quality],
+            UtilityWeights::hq_with_full_bonus(0.25),
+        );
+    }
+    infer_utility_profile(max_quality, None, is_expert, false, true)
 }
 
 /// 依据配方 `rlvl`、制作者等级、显式 `conditions_flag` 与 `is_expert` 解析实机校准归一化状态球权重表

@@ -16498,4 +16498,605 @@ mod tests {
                 .expect("save normal_craft_light.png");
         }
     }
+
+    #[test]
+    fn cosmic_bug2_stop_and_start_monitoring_clears_pending_manual_duty_budget() {
+        use craft_session::{
+            CosmicDutyActionKind, CosmicDutyActionPerCraftLimit, CosmicDutyCraftState,
+            DutyCraftBudget, RecipeDatabase,
+        };
+
+        let mut state = AppState::new_isolated(None);
+        let db = RecipeDatabase::embedded();
+        let u1392_spec = craft_session::recipe_spec_from_id(37_984, &state.effective_profile())
+            .expect("U1392 r37984");
+        state.live.cosmic_duty_state = CosmicDutyCraftState::for_spec(
+            &u1392_spec,
+            db.cosmic_mission_for_recipe(37_984),
+            CosmicDutyActionPerCraftLimit::Auto,
+        );
+        assert_eq!(
+            state.live.cosmic_duty_state.action_kind,
+            Some(CosmicDutyActionKind::StellarSteadyHand)
+        );
+
+        // User applies manual mid-craft override (Count(0)) during active monitoring
+        state.update(Message::SetCurrentCraftDutyBudget(DutyCraftBudget::Count(
+            0,
+        )));
+        assert!(
+            state
+                .build_worker_config()
+                .manual_duty_budget_override
+                .is_some(),
+            "manual override must be staged before stop_monitoring"
+        );
+        assert!(state.live.cosmic_duty_state.manual_override);
+
+        // Stopping monitoring MUST clear both `pending_manual_duty_budget` and `live.cosmic_duty_state`
+        state.stop_monitoring();
+        assert_eq!(
+            state.build_worker_config().manual_duty_budget_override,
+            None,
+            "stop_monitoring must clear pending_manual_duty_budget"
+        );
+        assert_eq!(
+            state.live.cosmic_duty_state,
+            CosmicDutyCraftState::default(),
+            "stop_monitoring must reset live.cosmic_duty_state to Default"
+        );
+
+        // Even if a stale override were somehow queued while stopped, `start_monitoring()` clears it
+        // so a brand-new LiveCopilotPipeline (`last_manual_duty_override_seq = 0`) never replays it.
+        state.update(Message::SetCurrentCraftDutyBudget(DutyCraftBudget::Count(
+            0,
+        )));
+        assert!(
+            state
+                .build_worker_config()
+                .manual_duty_budget_override
+                .is_some()
+        );
+        state.start_monitoring();
+        let fresh_cfg = state.build_worker_config();
+        state.stop_monitoring();
+        assert_eq!(
+            fresh_cfg.manual_duty_budget_override, None,
+            "start_monitoring must never carry a stale manual override into a fresh worker"
+        );
+
+        // Feed fresh_cfg into a brand-new LiveCopilotPipeline on U1392: must NOT have manual_override!
+        let mut fresh_pipeline = runtime::LiveCopilotPipeline::new(u1392_spec.clone(), 0);
+        let mut pinned_cfg = fresh_cfg;
+        pinned_cfg.pinned_spec = Some(u1392_spec.clone());
+        pinned_cfg.cosmic_duty_per_craft_limit = CosmicDutyActionPerCraftLimit::Auto;
+        let obs_s1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(
+                u32::from(u1392_spec.max_durability),
+                u32::from(u1392_spec.max_durability),
+            )),
+            progress: Some(ValuePair::new(0, u1392_spec.max_progress)),
+            quality: Some(ValuePair::new(0, u1392_spec.max_quality)),
+            cp: Some(ValuePair::new(
+                u32::from(u1392_spec.max_cp),
+                u32::from(u1392_spec.max_cp),
+            )),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(vision::ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let p_new = fresh_pipeline
+            .ingest_sample(
+                "mock",
+                "FFXIV",
+                obs_s1,
+                None,
+                None,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &pinned_cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("new craft after restart");
+        assert!(
+            !p_new.cosmic_duty_state.manual_override,
+            "new craft after stop/start_monitoring must not inherit old manual_override"
+        );
+        assert_eq!(
+            p_new.cosmic_duty_state.current_craft_budget,
+            DutyCraftBudget::Count(1)
+        );
+        assert!(p_new.cosmic_duty_state.effective_usable());
+
+        // ClearHistoryDb must also clear pending_manual_duty_budget & live.cosmic_duty_state
+        state.live.cosmic_duty_state = CosmicDutyCraftState::for_spec(
+            &u1392_spec,
+            db.cosmic_mission_for_recipe(37_984),
+            CosmicDutyActionPerCraftLimit::Auto,
+        );
+        state.update(Message::SetCurrentCraftDutyBudget(DutyCraftBudget::Count(
+            0,
+        )));
+        assert!(
+            state
+                .build_worker_config()
+                .manual_duty_budget_override
+                .is_some()
+        );
+        state.update(Message::ClearHistoryDb);
+        assert_eq!(
+            state.build_worker_config().manual_duty_budget_override,
+            None
+        );
+        assert_eq!(
+            state.live.cosmic_duty_state,
+            CosmicDutyCraftState::default()
+        );
+    }
+
+    #[test]
+    fn cosmic_bug3_entering_suspended_clears_duty_availability_pending() {
+        use craft_session::{CosmicDutyActionPerCraftLimit, DutyCraftBudget};
+        use ffprofile::DutyActionLayoutMode;
+        use vision::{
+            DutyActionIconKind, DutySteadyHandObservation, DutySteadyHandObservationSource,
+            HotbarGcdReading, IconAvailabilityState, ObservedCraftingBuffs,
+        };
+
+        let prof = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 664,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+        let u1392_spec = craft_session::recipe_spec_from_id(37_984, &prof).expect("r37984");
+        let cfg = SharedWorkerConfig {
+            job: DoHJob::Crp,
+            profile: prof,
+            pinned_spec: Some(u1392_spec.clone()),
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_per_craft_limit: CosmicDutyActionPerCraftLimit::Auto,
+            manual_duty_budget_override: None,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 1,
+            solver_rev: 1,
+            reset_seq: 1,
+            local_api: None,
+        };
+        let mut pipeline = runtime::LiveCopilotPipeline::new(u1392_spec.clone(), 0);
+        let gcd_off = HotbarGcdReading {
+            gcd_active: false,
+            dimmed_slots: 0,
+            eligible_slots: 8,
+            dimmed_ratio: 0.0,
+            median_v_ratio: 1.0,
+            baseline_ready: true,
+            elapsed_ms: 0.4,
+        };
+        let mk_avail = |avail: IconAvailabilityState| DutySteadyHandObservation {
+            layout_mode: DutyActionLayoutMode::Dual,
+            layout_confidence: 0.96,
+            observed_charges: None,
+            ocr_fraction: None,
+            icon_mean_value: if avail == IconAvailabilityState::Disabled {
+                0.29
+            } else {
+                0.61
+            },
+            icon_p90_value: if avail == IconAvailabilityState::Disabled {
+                0.45
+            } else {
+                0.90
+            },
+            icon_mean_chroma: if avail == IconAvailabilityState::Disabled {
+                0.11
+            } else {
+                0.24
+            },
+            icon_p90_chroma: if avail == IconAvailabilityState::Disabled {
+                0.18
+            } else {
+                0.35
+            },
+            detected_icon_kind: DutyActionIconKind::StellarSteadyHand,
+            icon_kind_confidence: 0.95,
+            availability_state: avail,
+            source: if avail == IconAvailabilityState::Disabled {
+                DutySteadyHandObservationSource::GreyedOutIcon
+            } else {
+                DutySteadyHandObservationSource::ChargeFractionOcr
+            },
+            confidence: 0.95,
+        };
+        let obs_open = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(
+                u32::from(u1392_spec.max_durability),
+                u32::from(u1392_spec.max_durability),
+            )),
+            progress: Some(ValuePair::new(0, u1392_spec.max_progress)),
+            quality: Some(ValuePair::new(0, u1392_spec.max_quality)),
+            cp: Some(ValuePair::new(664, 664)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let obs_closed = SynthesisObservation {
+            window_open: false,
+            ..Default::default()
+        };
+
+        // 1. Open craft in settled Bright state, then advance 1 real action (Step 2 Veneration)
+        //    so the craft is started (`db_opened == true`) and window occlusion enters `Suspended`.
+        let p0 = pipeline
+            .ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs_open.clone(),
+                None,
+                Some(gcd_off),
+                Some(mk_avail(IconAvailabilityState::Bright)),
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("open");
+        assert_eq!(
+            p0.cosmic_duty_state.current_craft_budget,
+            DutyCraftBudget::Count(1)
+        );
+        assert!(!p0.cosmic_duty_state.action_contents_exhausted);
+
+        let obs_step2 = SynthesisObservation {
+            step: Some(2),
+            cp: Some(ValuePair::new(646, 664)),
+            observed_buffs: Some(ObservedCraftingBuffs {
+                veneration: 4,
+                confidence: 0.99,
+                ..Default::default()
+            }),
+            ..obs_open
+        };
+        for ts in [1_100u64, 1_180] {
+            let p_s2 = pipeline
+                .ingest_sample_with_duty(
+                    "mock",
+                    "FFXIV",
+                    obs_step2.clone(),
+                    None,
+                    Some(gcd_off),
+                    Some(mk_avail(IconAvailabilityState::Bright)),
+                    1.0,
+                    1.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("step 2 veneration");
+            assert!(!p_s2.cosmic_duty_state.action_contents_exhausted);
+        }
+
+        // 2. Pre-occlusion 1-frame Disabled noise (count = 1, must NOT commit yet)
+        let p_pre = pipeline
+            .ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs_step2.clone(),
+                None,
+                Some(gcd_off),
+                Some(mk_avail(IconAvailabilityState::Disabled)),
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                1_250,
+                None,
+            )
+            .expect("pre-occlusion noise");
+        assert!(!p_pre.cosmic_duty_state.action_contents_exhausted);
+
+        // 3. Window occluded -> enters SessionPhase::Suspended (must clear duty_availability_pending!)
+        let p_susp = pipeline
+            .ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs_closed,
+                None,
+                None,
+                None,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                1_500,
+                None,
+            )
+            .expect("suspended");
+        assert_eq!(
+            p_susp.session_snapshot.phase,
+            craft_session::SessionPhase::Suspended
+        );
+        assert!(!p_susp.cosmic_duty_state.action_contents_exhausted);
+
+        // 4. Resume same craft with 1 frame of Disabled noise: MUST NOT combine with pre-occlusion frame!
+        let p_res1 = pipeline
+            .ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs_step2.clone(),
+                None,
+                Some(gcd_off),
+                Some(mk_avail(IconAvailabilityState::Disabled)),
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                1_750,
+                None,
+            )
+            .expect("resume noise 1");
+        assert!(
+            !p_res1.cosmic_duty_state.action_contents_exhausted,
+            "1 pre-occlusion frame + 1 post-resume frame across Suspended must NOT flip action_contents_exhausted"
+        );
+        assert!(p_res1.cosmic_duty_state.effective_usable());
+
+        // 5. A 2nd consecutive Disabled frame after resume DOES confirm exhaustion cleanly
+        let p_res2 = pipeline
+            .ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs_step2,
+                None,
+                Some(gcd_off),
+                Some(mk_avail(IconAvailabilityState::Disabled)),
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                2_000,
+                None,
+            )
+            .expect("resume confirm 2");
+        assert!(p_res2.cosmic_duty_state.action_contents_exhausted);
+        assert!(!p_res2.cosmic_duty_state.effective_usable());
+    }
+
+    #[test]
+    fn cosmic_bug4_overlay_duty_charges_align_with_per_craft_budget() {
+        use craft_session::{CosmicDutyActionPerCraftLimit, CosmicDutyCraftState, DutyCraftBudget};
+        use ffprofile::DutyActionLayoutMode;
+
+        let mut s = AppState::new_isolated(None);
+        let mk_entry = |name: &str, x_pct: f32, y_pct: f32, w: u16, h: u16, scale: f32| {
+            let mut b = vec![0u8; 28];
+            let hash = icexiv_data::dat::addon_name_crc(name);
+            b[0..4].copy_from_slice(&hash.to_le_bytes());
+            b[4..8].copy_from_slice(&x_pct.to_le_bytes());
+            b[8..12].copy_from_slice(&y_pct.to_le_bytes());
+            b[12..16].copy_from_slice(&scale.to_le_bytes());
+            b[16..20].copy_from_slice(&0u32.to_le_bytes());
+            b[20..22].copy_from_slice(&w.to_le_bytes());
+            b[22..24].copy_from_slice(&h.to_le_bytes());
+            b[24] = icexiv_data::dat::AddonAnchor::Center as u8;
+            b[25] = 3;
+            b[27] = 255;
+            b
+        };
+        let mut raw_addon = vec![0u8; 0x70];
+        raw_addon[16..20].copy_from_slice(b"ADDN");
+        raw_addon[0x60..0x64].copy_from_slice(&1u32.to_le_bytes());
+        raw_addon.extend_from_slice(&mk_entry("_ActionContents", 50.0, 74.0, 180, 120, 1.3));
+        raw_addon.extend_from_slice(&16u32.to_le_bytes());
+        raw_addon.extend_from_slice(&1u32.to_le_bytes());
+        raw_addon.extend_from_slice(&2u16.to_le_bytes());
+        raw_addon.extend_from_slice(&1u16.to_le_bytes());
+        raw_addon.extend_from_slice(&0u32.to_le_bytes());
+        raw_addon.extend_from_slice(&0u32.to_le_bytes());
+        let addon = icexiv_data::dat::AddonData::parse(&raw_addon).expect("parse addon");
+        s.dat_snapshot = Some(ffprofile::FfxivProfileSnapshot {
+            config_dir: PathBuf::from("mock"),
+            character_dir: PathBuf::from("mock/SYNTH"),
+            character_id: "SYNTH".to_string(),
+            cfg: icexiv_data::dat::FfxivCfg {
+                screen_width: 1440,
+                screen_height: 820,
+                ..Default::default()
+            },
+            addon,
+            hotbar: Default::default(),
+            common: Default::default(),
+            keybind: Default::default(),
+            control_mode: ffprofile::ControlMode::KeyboardMouse,
+            control0: None,
+            control1: None,
+            gearset: None,
+            file_timestamps: Default::default(),
+            loaded_at: std::time::SystemTime::now(),
+        });
+        s.live.frame_size = Some((1440, 820));
+        s.live.duty_action_layout_mode = DutyActionLayoutMode::Dual;
+        s.live.is_crafting = true;
+        s.live.recipe_identified = true;
+        s.live.last_observation = Some(SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            ..Default::default()
+        });
+        s.config.overlay_preset = crate::config::OverlayPresetMode::Debug;
+        s.config.overlay_layers =
+            crate::config::OverlayLayerFlags::from_preset(crate::config::OverlayPresetMode::Debug);
+
+        let mut spec = damaged_waterway_component_preset(&s.effective_profile());
+        spec.stellar_steady_hand_charges = 3;
+        spec.material_miracle_charges = 0;
+        // Simulate raw tracker still showing 3/3 while Auto per-craft cap locks budget to Count(1)
+        s.live.cosmic_steady_hand_charges = 3;
+        s.live.cosmic_steady_hand_max_charges = 3;
+
+        let overlay_label_contains = |st: &AppState, needle: &str| -> bool {
+            let scene = st.build_live_overlay_scene();
+            scene.items.iter().any(|item| {
+                matches!(
+                    &item.primitive,
+                    overlay::OverlayPrimitive::Label { text, .. } if text.contains(needle)
+                )
+            })
+        };
+
+        // 1. Auto -> Count(1) on 3-charge recipe: overlay MUST show 1/3 (not tracker's 3/3!)
+        s.live.cosmic_duty_state =
+            CosmicDutyCraftState::for_spec(&spec, None, CosmicDutyActionPerCraftLimit::One);
+        assert!(
+            overlay_label_contains(&s, "特殊1 · 1/3"),
+            "Count(1) budget must show 特殊1 · 1/3 on overlay"
+        );
+        assert!(!overlay_label_contains(&s, "特殊1 · 3/3"));
+
+        // 2. After 1 use (Count(0)), even though tracker still has 2/3, overlay MUST show 不可用(0/3)
+        s.live.cosmic_steady_hand_charges = 2;
+        s.live.cosmic_duty_state.sync_uses_this_craft(1);
+        assert!(
+            overlay_label_contains(&s, "特殊1 · 不可用(0/3)"),
+            "Exhausted Count(0) per-craft budget must show 特殊1 · 不可用(0/3)"
+        );
+
+        // 3. Unlimited budget with 1 use -> shows physical remaining 2/3; after 3 uses -> 不可用(0/3)
+        s.live.cosmic_duty_state =
+            CosmicDutyCraftState::for_spec(&spec, None, CosmicDutyActionPerCraftLimit::Unlimited);
+        s.live.cosmic_duty_state.sync_uses_this_craft(1);
+        assert!(
+            overlay_label_contains(&s, "特殊1 · 2/3"),
+            "Unlimited with used=1/max=3 must show 特殊1 · 2/3"
+        );
+        s.live.cosmic_duty_state.sync_uses_this_craft(3);
+        assert!(
+            overlay_label_contains(&s, "特殊1 · 不可用(0/3)"),
+            "Unlimited with used=3/max=3 must show 特殊1 · 不可用(0/3)"
+        );
+
+        // 4. Exhausted _ActionContents -> 不可用(0/3); manual override Count(1) -> 1/3
+        s.live.cosmic_duty_state =
+            CosmicDutyCraftState::for_spec(&spec, None, CosmicDutyActionPerCraftLimit::Two);
+        s.live.cosmic_duty_state.set_action_contents_exhausted(true);
+        assert!(overlay_label_contains(&s, "特殊1 · 不可用(0/3)"));
+        s.live
+            .cosmic_duty_state
+            .apply_manual_override(DutyCraftBudget::Count(1));
+        assert!(overlay_label_contains(&s, "特殊1 · 1/3"));
+    }
+
+    #[test]
+    fn cosmic_bug5_rl_features_consistent_for_cosmic_collectable_and_hq() {
+        use craft_rl::{CraftStateExtView, StaticFeatureContextV1};
+        use craft_sim::{ExpertState, UtilityWeights};
+
+        let prof = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 664,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+
+        // 1. Cosmic collectable U1392 (r37984, refin [50, 60, 85])
+        let coll_spec = craft_session::recipe_spec_from_id(37_984, &prof).expect("r37984");
+        let coll_st = ExpertState::initial(&coll_spec);
+        let coll_ctx = StaticFeatureContextV1::from_spec(&coll_spec, 0.5, false);
+        let coll_f = coll_ctx.encode(CraftStateExtView::from_state_and_spec(&coll_st, &coll_spec));
+        assert_eq!(coll_f[121], 0.0, "w_hq must be 0.0 for cosmic collectable");
+        assert!((coll_f[122] - 0.30).abs() < 1e-5);
+        assert!((coll_f[123] - 0.40).abs() < 1e-5);
+        assert!((coll_f[124] - 0.30).abs() < 1e-5);
+        assert_eq!(coll_f[127], 1.0, "is_multi_tier must be 1.0");
+        assert_eq!(
+            coll_spec
+                .effective_utility_weights()
+                .effective_max_quality_goal(&coll_spec, coll_spec.effective_quality_tiers()),
+            coll_spec.max_quality,
+            "goal_q must remain 100% max_quality for full 1000-pt score"
+        );
+
+        // 2. Cosmic Normal HQ (r38124)
+        let hq_spec = craft_session::recipe_spec_from_id(38_124, &prof).expect("r38124");
+        let hq_st = ExpertState::initial(&hq_spec);
+        let hq_ctx = StaticFeatureContextV1::from_spec(&hq_spec, 0.5, false);
+        let hq_f = hq_ctx.encode(CraftStateExtView::from_state_and_spec(&hq_st, &hq_spec));
+        assert_eq!(
+            hq_spec.utility_weights,
+            UtilityWeights::hq_with_full_bonus(0.25)
+        );
+        assert!((hq_f[121] - 0.75).abs() < 1e-5, "w_hq must be 0.75");
+        assert_eq!(hq_f[122], 0.0);
+        assert_eq!(hq_f[123], 0.0);
+        assert!((hq_f[124] - 0.25).abs() < 1e-5);
+        assert_eq!(hq_f[127], 0.0, "is_multi_tier must be 0.0 for Normal HQ");
+    }
 }

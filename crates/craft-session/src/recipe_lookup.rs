@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use craft_sim::{
     CalibratedOrbModel, ConditionWeights, CraftCondition, CrafterProfile, DoHJob, EXPERT_PRESETS,
     ExpertAction, ExpertRecipeSpec, RecipeMatchSource, UtilityWeights, conditions_flag_for_rlvl,
-    infer_utility_profile, resolve_condition_weights,
+    infer_cosmic_utility_profile, infer_utility_profile, resolve_condition_weights,
 };
 use vision::{DutyActionIconKind, SynthesisObservation, ValuePair};
 
@@ -158,7 +158,9 @@ pub fn recipe_spec_from_id(recipe_id: u32, profile: &CrafterProfile) -> Option<E
                 .then_some(rlvl.conditions_flag)
         })
         .or_else(|| conditions_flag_for_rlvl(effective_rlvl));
-    let (quality_tiers, utility_weights) = infer_utility_profile(
+    let (quality_tiers, utility_weights) = infer_spec_utility_profile(
+        &db,
+        Some(recipe_id),
         max_quality,
         target_quality,
         r.is_expert,
@@ -1353,7 +1355,9 @@ fn build_matched_spec(
     } else {
         primary.target_quality
     };
-    let (quality_tiers, utility_weights) = infer_utility_profile(
+    let (quality_tiers, utility_weights) = infer_spec_utility_profile(
+        db,
+        primary.recipe_id,
         max_quality,
         effective_target_quality,
         primary.is_expert,
@@ -1392,6 +1396,40 @@ fn build_matched_spec(
         quality_tiers,
         utility_weights,
     }
+}
+
+/// Resolve `(quality_tiers, utility_weights)` for a matched/known recipe, consulting
+/// `CosmicMissionRecipeEntry` (`refin_thresholds`, `can_be_hq`, `is_collectable`) for Cosmic recipes
+/// while leaving all non-Cosmic recipes 100% unchanged.
+fn infer_spec_utility_profile(
+    db: &RecipeDatabase,
+    recipe_id: Option<u32>,
+    max_quality: u32,
+    target_quality: Option<u32>,
+    is_expert: bool,
+    is_collectable: bool,
+    is_cosmic: bool,
+) -> ([u32; 3], UtilityWeights) {
+    if let Some((_, entry)) = recipe_id
+        .filter(|_| is_cosmic)
+        .and_then(|rid| db.cosmic_recipe_entry(rid))
+    {
+        return infer_cosmic_utility_profile(
+            max_quality,
+            target_quality,
+            is_expert,
+            is_collectable || entry.is_collectable,
+            entry.can_be_hq,
+            entry.refin_thresholds,
+        );
+    }
+    infer_utility_profile(
+        max_quality,
+        target_quality,
+        is_expert,
+        is_collectable,
+        is_cosmic,
+    )
 }
 
 fn active_recipe_levels(db: &RecipeDatabase) -> &'static [(u16, bool)] {

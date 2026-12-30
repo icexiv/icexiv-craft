@@ -15,7 +15,8 @@ pub use presets::{
     BuiltinExpertPresetEntry, EXPERT_PRESETS, EXPERT_RLVL_CONDITIONS_FLAGS, ExpertRecipePreset,
     LowWinrateAlert, LowWinrateSeverity, STANDARD_CONDITIONS_FLAG, WATERWAY_CONDITIONS_FLAG,
     conditions_flag_for_rlvl, damaged_waterway_component_preset, evaluate_low_winrate_alert,
-    handle_material_preset, infer_utility_profile, resolve_condition_weights,
+    handle_material_preset, infer_cosmic_utility_profile, infer_utility_profile,
+    resolve_condition_weights,
 };
 pub use profile::{ConsumableSelection, CrafterProfile, CrafterProfileSet};
 pub use sim::{

@@ -1116,3 +1116,264 @@ fn tracker_duty_uses_single_decrement_rollback_recovery_and_manual_use_at_zero_b
     assert_eq!(budget.current_craft_budget, DutyCraftBudget::Count(0));
     assert_eq!(budget.used_this_craft, 2);
 }
+
+#[test]
+fn cosmic_duty_unlimited_and_manual_override_enforce_physical_charge_ceiling() {
+    use craft_session::{
+        CosmicDutyActionKind, CosmicDutyActionPerCraftLimit, CosmicDutyCraftState, DutyCraftBudget,
+    };
+
+    let mut spec = craft_sim::damaged_waterway_component_preset(&CrafterProfile::default());
+    spec.stellar_steady_hand_charges = 2;
+    spec.material_miracle_charges = 0;
+    let base_st = craft_sim::ExpertState::initial(&spec);
+
+    // 1. Unlimited budget + occluded _ActionContents (action_contents_exhausted == false):
+    //    spending all `recipe_max_charges` MUST flip `effective_usable()` to false and
+    //    `apply_lit_as_1_to_solver_state()` to 0 instead of overwriting tracker 0 back to 1!
+    let mut cs =
+        CosmicDutyCraftState::for_spec(&spec, None, CosmicDutyActionPerCraftLimit::Unlimited);
+    assert_eq!(
+        cs.action_kind,
+        Some(CosmicDutyActionKind::StellarSteadyHand)
+    );
+    assert_eq!(cs.current_craft_budget, DutyCraftBudget::Unlimited);
+    assert_eq!(cs.physical_remaining_charges(), 2);
+    assert_eq!(cs.effective_remaining_budget(), 2);
+    assert!(cs.effective_usable());
+    assert_eq!(
+        cs.apply_lit_as_1_to_solver_state(base_st)
+            .steady_hand_charges,
+        1
+    );
+
+    assert!(cs.sync_uses_this_craft(1));
+    assert_eq!(cs.physical_remaining_charges(), 1);
+    assert_eq!(cs.effective_remaining_budget(), 1);
+    assert!(cs.effective_usable());
+
+    assert!(cs.sync_uses_this_craft(2));
+    assert!(!cs.action_contents_exhausted);
+    assert_eq!(cs.used_this_craft, 2);
+    assert_eq!(cs.physical_remaining_charges(), 0);
+    assert!(!cs.effective_usable());
+    assert_eq!(cs.effective_remaining_budget(), 0);
+    let mut exhausted_tracker_st = base_st;
+    exhausted_tracker_st.steady_hand_charges = 0;
+    assert_eq!(
+        cs.apply_lit_as_1_to_solver_state(exhausted_tracker_st)
+            .steady_hand_charges,
+        0,
+        "exhausted physical charges under Unlimited must never emit phantom 1 to solver"
+    );
+
+    // 2. Manual override after all physical charges are spent must clamp Count(n) to 0
+    //    and keep effective_usable() == false even for Unlimited!
+    assert!(cs.apply_manual_override(DutyCraftBudget::Count(2)));
+    assert_eq!(cs.current_craft_budget, DutyCraftBudget::Count(0));
+    assert!(!cs.effective_usable());
+    assert_eq!(cs.effective_remaining_budget(), 0);
+    assert_eq!(
+        cs.apply_lit_as_1_to_solver_state(exhausted_tracker_st)
+            .steady_hand_charges,
+        0
+    );
+
+    assert!(cs.apply_manual_override(DutyCraftBudget::Unlimited));
+    assert!(!cs.manual_override_allows_while_exhausted);
+    assert!(!cs.effective_usable());
+    assert_eq!(cs.effective_remaining_budget(), 0);
+    assert_eq!(
+        cs.apply_lit_as_1_to_solver_state(exhausted_tracker_st)
+            .steady_hand_charges,
+        0
+    );
+
+    // 3. Mid-craft manual override clamps finite Count(n) to physical remaining (max - used)
+    let mut cs3 = CosmicDutyCraftState::for_spec(&spec, None, CosmicDutyActionPerCraftLimit::One);
+    assert_eq!(cs3.effective_remaining_budget(), 1);
+    assert!(cs3.sync_uses_this_craft(1));
+    assert_eq!(cs3.effective_remaining_budget(), 0);
+    assert!(cs3.apply_manual_override(DutyCraftBudget::Count(2)));
+    assert_eq!(
+        cs3.current_craft_budget,
+        DutyCraftBudget::Count(1),
+        "Count(2) with max=2, used=1 must clamp to physical remaining 1"
+    );
+    assert_eq!(cs3.effective_remaining_budget(), 1);
+    assert!(cs3.effective_usable());
+}
+
+#[test]
+fn cosmic_utility_profile_uses_real_refin_thresholds_hq_and_req_q_exhaustively() {
+    use craft_session::{RecipeDisambiguationHints, identify_recipe_detailed, recipe_spec_from_id};
+    use craft_sim::{UtilityWeights, infer_cosmic_utility_profile};
+
+    let db = RecipeDatabase::embedded();
+    let profile = CrafterProfile {
+        level: 100,
+        craftsmanship: 5634,
+        control: 5629,
+        cp: 664,
+        manipulation: true,
+        ..CrafterProfile::default()
+    };
+
+    // 1. Representative Cosmic collectables covering all 5 CN 7.55 refin_thresholds presets:
+    //    [20, 40, 70], [30, 50, 70], [40, 55, 70] (U24), [50, 60, 85] (U1060/U1392/U1395), [60, 70, 90] (U43)
+    let expected_weights = UtilityWeights::multi_tier(0.30, 0.40, 0.30);
+    for refin in [
+        [20u16, 40, 70],
+        [30, 50, 70],
+        [40, 55, 70],
+        [50, 60, 85],
+        [60, 70, 90],
+    ] {
+        let mission_entry = db
+            .cosmic_missions()
+            .iter()
+            .flat_map(|m| m.recipes.iter())
+            .find(|e| e.is_collectable && e.refin_thresholds == Some(refin))
+            .unwrap_or_else(|| panic!("embedded DB must contain refin {refin:?}"));
+        let spec =
+            recipe_spec_from_id(mission_entry.recipe_id, &profile).expect("collectable spec");
+        let q3 = spec.max_quality;
+        let q1 = ((u64::from(refin[1]) * u64::from(q3)).div_ceil(100) as u32).clamp(1, q3);
+        let q2 = ((u64::from(refin[2]) * u64::from(q3)).div_ceil(100) as u32).clamp(q1, q3);
+        assert!(spec.is_collectable);
+        assert_eq!(
+            spec.quality_tiers,
+            [q1, q2, q3],
+            "refin={refin:?} r{} must map to [mid%, high%, 100%]",
+            mission_entry.recipe_id
+        );
+        assert_eq!(spec.utility_weights, expected_weights);
+        assert!(
+            score_collectable(q1, q3, refin) >= 300,
+            "q1 must cross 300-pt mid threshold"
+        );
+        assert!(
+            score_collectable(q2, q3, refin) >= 700,
+            "q2 must cross 700-pt high threshold"
+        );
+        assert_eq!(score_collectable(q3, q3, refin), 1000);
+    }
+
+    // Spot check specific missions named in spec: U24 ([40,55,70]), U43 ([60,70,90]), U1392 ([50,60,85])
+    for &(mid, expected_refin) in &[
+        (24u16, [40u16, 55, 70]),
+        (43, [60, 70, 90]),
+        (1392, [50, 60, 85]),
+    ] {
+        let m = db.cosmic_mission(mid).expect("mission");
+        let entry = m
+            .recipes
+            .iter()
+            .find(|e| e.refin_thresholds == Some(expected_refin))
+            .expect("collectable entry");
+        let spec = recipe_spec_from_id(entry.recipe_id, &profile).expect("spec");
+        let q3 = spec.max_quality;
+        let q1 = ((u64::from(expected_refin[1]) * u64::from(q3)).div_ceil(100) as u32).clamp(1, q3);
+        let q2 =
+            ((u64::from(expected_refin[2]) * u64::from(q3)).div_ceil(100) as u32).clamp(q1, q3);
+        assert_eq!(spec.quality_tiers, [q1, q2, q3]);
+        assert_eq!(spec.utility_weights, expected_weights);
+    }
+
+    // Live lookup path (`build_matched_spec` via `identify_recipe_detailed`) for U1392 (r37984)
+    let r37984_spec = recipe_spec_from_id(37984, &profile).expect("r37984");
+    let u1392_job = db.cosmic_mission(1392).unwrap().doh_job().unwrap();
+    let live_u1392 = identify_recipe_detailed(
+        (
+            r37984_spec.max_progress,
+            r37984_spec.max_quality,
+            r37984_spec.max_durability,
+        ),
+        &profile,
+        Some(u1392_job),
+        Some(ValuePair::new(664, 664)),
+        Some(CraftCondition::Normal),
+        false,
+        Some(true),
+        &RecipeDisambiguationHints {
+            matched_recipe_name: Some(&r37984_spec.name_cn),
+            duty_action: None,
+        },
+    )
+    .expect("live lookup U1392");
+    assert_eq!(live_u1392.spec.recipe_id, Some(37984));
+    assert_eq!(live_u1392.spec.quality_tiers, r37984_spec.quality_tiers);
+    assert_eq!(live_u1392.spec.utility_weights, expected_weights);
+
+    // 2. Non-collectable Cosmic Normal HQ recipes (U583, U1523, U1527, 38124, and Expert Normal HQ U31 final 36206):
+    //    must use standard HQ probability utility instead of 3-tier collectable!
+    let hq_rids = [
+        db.cosmic_mission(583).unwrap().recipes[0].recipe_id,
+        db.cosmic_mission(1523).unwrap().recipes[0].recipe_id,
+        db.cosmic_mission(1527).unwrap().recipes[0].recipe_id,
+        db.cosmic_mission(31).unwrap().recipes[1].recipe_id, // 36206 (Expert Normal HQ!)
+        38124,
+    ];
+    for rid in hq_rids {
+        let spec = recipe_spec_from_id(rid, &profile).expect("cosmic HQ spec");
+        assert!(
+            !spec.is_collectable,
+            "cosmic HQ recipe {rid} must not be collectable"
+        );
+        assert_eq!(spec.target_quality, None);
+        assert_eq!(
+            spec.quality_tiers,
+            [spec.max_quality, spec.max_quality, spec.max_quality],
+            "cosmic HQ recipe {rid} must have [max_q; 3]"
+        );
+        assert_eq!(
+            spec.utility_weights,
+            UtilityWeights::hq_with_full_bonus(0.25),
+            "cosmic HQ recipe {rid} must use standard HQ utility"
+        );
+    }
+
+    // 3. Hard-quality-gate Cosmic recipes (`required_quality > 0`): U31 inter (36205), U586, U1067 (37530, 37531)
+    for rid in [36205u32, 37530, 37531] {
+        let rec = db.recipe(rid).expect("reqQ recipe");
+        assert!(rec.required_quality > 0);
+        let spec = recipe_spec_from_id(rid, &profile).expect("reqQ spec");
+        assert!(!spec.is_collectable);
+        assert_eq!(spec.target_quality, Some(rec.required_quality));
+        assert_eq!(
+            spec.quality_tiers,
+            [
+                rec.required_quality,
+                rec.required_quality,
+                rec.required_quality
+            ]
+        );
+        assert_eq!(spec.utility_weights, UtilityWeights::hard_threshold());
+    }
+
+    // 4. Exhaustive check across ALL 1,584 Cosmic recipes in embedded DB
+    for m in db.cosmic_missions() {
+        for entry in &m.recipes {
+            let spec = recipe_spec_from_id(entry.recipe_id, &profile)
+                .unwrap_or_else(|| panic!("r{} must build spec", entry.recipe_id));
+            let (exp_tiers, exp_weights) = infer_cosmic_utility_profile(
+                spec.max_quality,
+                (entry.required_quality > 0).then_some(entry.required_quality),
+                spec.is_expert,
+                entry.is_collectable,
+                entry.can_be_hq,
+                entry.refin_thresholds,
+            );
+            assert_eq!(
+                spec.quality_tiers, exp_tiers,
+                "U{} r{} tiers mismatch",
+                m.mission_id, entry.recipe_id
+            );
+            assert_eq!(
+                spec.utility_weights, exp_weights,
+                "U{} r{} weights mismatch",
+                m.mission_id, entry.recipe_id
+            );
+        }
+    }
+}

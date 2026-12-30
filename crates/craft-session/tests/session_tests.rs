@@ -997,11 +997,35 @@ fn required_quality_recipes_37805_38243_are_not_collectables_while_true_collecta
     assert!(live_true_coll.is_collectable);
     assert!(live_true_coll.quality_tiers[0] < live_true_coll.quality_tiers[2]);
 
-    // 6. Cosmic 3-tier recipe (e.g. 38124) must still preserve multi-tier utility profile
-    let cosmic_spec = recipe_spec_from_id(38124, &profile).expect("cosmic recipe 38124");
-    assert!(!cosmic_spec.is_collectable);
-    assert!(cosmic_spec.quality_tiers[0] < cosmic_spec.quality_tiers[2]);
-    assert_eq!(cosmic_spec.utility_weights.w_hq, 0.0);
+    // 6. Cosmic Normal HQ recipe (38124, `!is_collectable && can_be_hq && required_quality == 0`)
+    //    must use standard HQ probability utility, while a true Cosmic collectable (37984, U1392
+    //    `refin_thresholds = [50, 60, 85]`) uses real 3-tier `[mid%, high%, 100%]` multi-tier utility!
+    let cosmic_hq_spec = recipe_spec_from_id(38124, &profile).expect("cosmic HQ recipe 38124");
+    assert!(!cosmic_hq_spec.is_collectable);
+    assert_eq!(cosmic_hq_spec.target_quality, None);
+    assert_eq!(
+        cosmic_hq_spec.quality_tiers,
+        [
+            cosmic_hq_spec.max_quality,
+            cosmic_hq_spec.max_quality,
+            cosmic_hq_spec.max_quality
+        ]
+    );
+    assert!(cosmic_hq_spec.utility_weights.w_hq > 0.0);
+
+    let cosmic_coll_spec = recipe_spec_from_id(37984, &profile).expect("cosmic collectable 37984");
+    assert!(cosmic_coll_spec.is_collectable);
+    assert!(cosmic_coll_spec.quality_tiers[0] < cosmic_coll_spec.quality_tiers[1]);
+    assert!(cosmic_coll_spec.quality_tiers[1] < cosmic_coll_spec.quality_tiers[2]);
+    assert_eq!(
+        cosmic_coll_spec.quality_tiers[2],
+        cosmic_coll_spec.max_quality
+    );
+    assert_eq!(cosmic_coll_spec.utility_weights.w_hq, 0.0);
+    assert_eq!(
+        cosmic_coll_spec.utility_weights,
+        UtilityWeights::multi_tier(0.30, 0.40, 0.30)
+    );
 }
 
 #[test]

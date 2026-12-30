@@ -1489,6 +1489,7 @@ impl LiveCopilotPipeline {
                 self.settled_state_divergence_streak = None;
                 self.pending_recipe_name_hint = None;
                 self.pending_duty_action_hint = None;
+                self.duty_availability_pending = None;
                 self.new_craft_open_streak = 0;
                 if self.suspended_closed_frames >= SESSION_CLOSED_CLEAR_STREAK
                     && matches!(

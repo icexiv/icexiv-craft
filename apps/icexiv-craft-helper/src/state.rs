@@ -1942,7 +1942,7 @@ impl AppState {
             .expect("manual_stats_override initialized")
     }
 
-    fn build_worker_config(&self) -> SharedWorkerConfig {
+    pub(crate) fn build_worker_config(&self) -> SharedWorkerConfig {
         SharedWorkerConfig {
             job: self.config.selected_job,
             profile: self.effective_profile(),
@@ -1996,6 +1996,8 @@ impl AppState {
                     self.apply_session_disconnect_with_options(*tr, false, false);
                 }
             }
+            self.pending_manual_duty_budget = None;
+            self.live.cosmic_duty_state = CosmicDutyCraftState::default();
             self.live.monitoring = false;
         }
         self.overlay_backend.clear_target_foreground_hint();
@@ -2025,6 +2027,8 @@ impl AppState {
             self.live.monitoring = true;
             return;
         }
+        self.pending_manual_duty_budget = None;
+        self.live.cosmic_duty_state = CosmicDutyCraftState::default();
         self.live.monitoring = true;
         self.live.last_error = None;
         self.live.window_status_text = "正在连接 FF14 游戏窗口…".to_string();
@@ -2057,6 +2061,8 @@ impl AppState {
                 _ => {}
             }
         }
+        self.pending_manual_duty_budget = None;
+        self.live.cosmic_duty_state = CosmicDutyCraftState::default();
         self.live.monitoring = false;
         self.live.window_connected = false;
         self.live.window_temporarily_hidden = false;
@@ -2903,6 +2909,7 @@ impl AppState {
             } else {
                 self.live.recipe_identified = false;
                 self.live.cosmic_duty_state = CosmicDutyCraftState::default();
+                self.pending_manual_duty_budget = None;
                 self.live.window_status_text = format!(
                     "已连接 FF14（{}×{}）· 准备就绪",
                     payload.frame_size.0, payload.frame_size.1
@@ -3112,6 +3119,8 @@ impl AppState {
         self.live.session_phase = tr.snapshot.phase;
         self.live.is_crafting = false;
         self.live.recipe_identified = false;
+        self.live.cosmic_duty_state = CosmicDutyCraftState::default();
+        self.pending_manual_duty_budget = None;
         self.live.is_settling = false;
         self.live.settling_detail = None;
         self.live.terminal_outcome = None;
@@ -4057,7 +4066,8 @@ impl AppState {
             .last_observation
             .as_ref()
             .is_some_and(|o| o.window_open);
-        let action_contents_visible = self.live.cosmic_steady_hand_charges > 0
+        let action_contents_visible = self.live.cosmic_duty_state.action_kind.is_some()
+            || self.live.cosmic_steady_hand_charges > 0
             || self.live.cosmic_steady_hand_max_charges > 0
             || self.live.material_miracle_charges > 0
             || self.live.material_miracle_max_charges > 0
@@ -4067,24 +4077,24 @@ impl AppState {
                     ExpertAction::StellarSteadyHand | ExpertAction::MaterialMiracle
                 )
             });
-        let duty_steady_hand_charges = if self.live.cosmic_steady_hand_max_charges > 0 {
-            let eff_rem = if self.live.cosmic_duty_state.action_kind.is_some()
-                && !self.live.cosmic_duty_state.effective_usable()
-            {
-                0
-            } else {
-                self.live.cosmic_steady_hand_charges
-            };
-            Some((eff_rem, self.live.cosmic_steady_hand_max_charges))
+        let duty_steady_hand_charges = if self.live.cosmic_duty_state.action_kind.is_some() {
+            let max_charges = self.live.cosmic_duty_state.recipe_max_charges;
+            (max_charges > 0).then(|| {
+                (
+                    self.live.cosmic_duty_state.effective_remaining_budget(),
+                    max_charges,
+                )
+            })
+        } else if self.live.cosmic_steady_hand_max_charges > 0 {
+            Some((
+                self.live.cosmic_steady_hand_charges,
+                self.live.cosmic_steady_hand_max_charges,
+            ))
         } else if self.live.material_miracle_max_charges > 0 {
-            let eff_rem = if self.live.cosmic_duty_state.action_kind.is_some()
-                && !self.live.cosmic_duty_state.effective_usable()
-            {
-                0
-            } else {
-                self.live.material_miracle_charges
-            };
-            Some((eff_rem, self.live.material_miracle_max_charges))
+            Some((
+                self.live.material_miracle_charges,
+                self.live.material_miracle_max_charges,
+            ))
         } else {
             None
         };
@@ -5157,6 +5167,8 @@ impl AppState {
                         self.selected_replay_summary = None;
                         self.selected_replay_record = None;
                         self.hovered_replay_step = None;
+                        self.pending_manual_duty_budget = None;
+                        self.live.cosmic_duty_state = CosmicDutyCraftState::default();
                         self.live.session_phase = SessionPhase::Idle;
                         self.reset_seq = self.reset_seq.saturating_add(1);
                         self.push_worker_config();

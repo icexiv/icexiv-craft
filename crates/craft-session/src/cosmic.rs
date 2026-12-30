@@ -302,20 +302,25 @@ impl CosmicDutyCraftState {
 
     /// Apply a user's manual mid-craft adjustment to `本炉剩余` for THIS craft only.
     ///
-    /// If the user explicitly chooses a usable budget (`>= 1` or `Unlimited`) while
-    /// `_ActionContents` is dimmed/exhausted, sets `manual_override_allows_while_exhausted = true`
+    /// Clamps finite `Count(n)` budgets to the physical remaining charges in this craft
+    /// (`recipe_max_charges - used_this_craft`). If the user explicitly chooses a usable
+    /// budget (`>= 1` or `Unlimited`) while `_ActionContents` is dimmed/exhausted and at
+    /// least 1 physical charge remains, sets `manual_override_allows_while_exhausted = true`
     /// so a falsely occluded icon never fights the user during this craft.
     pub fn apply_manual_override(&mut self, budget: DutyCraftBudget) -> bool {
         if self.action_kind.is_none() {
             return false;
         }
-        let allows_while_exhausted = self.action_contents_exhausted && budget.allows_use();
-        let changed = self.current_craft_budget != budget
+        let physical_rem = self.physical_remaining_charges();
+        let clamped_budget = budget.clamp_to_recipe_max(physical_rem);
+        let allows_while_exhausted =
+            self.action_contents_exhausted && clamped_budget.allows_use() && physical_rem > 0;
+        let changed = self.current_craft_budget != clamped_budget
             || !self.manual_override
             || self.manual_override_allows_while_exhausted != allows_while_exhausted;
-        self.anchor_budget = budget;
+        self.anchor_budget = clamped_budget;
         self.anchor_uses = self.used_this_craft;
-        self.current_craft_budget = budget;
+        self.current_craft_budget = clamped_budget;
         self.manual_override = true;
         self.manual_override_allows_while_exhausted = allows_while_exhausted;
         changed
@@ -341,16 +346,55 @@ impl CosmicDutyCraftState {
         }
     }
 
+    /// Physical upper bound on remaining duty-action charges in this craft
+    /// (`recipe_max_charges.saturating_sub(used_this_craft)`).
+    #[inline]
+    pub const fn physical_remaining_charges(self) -> u8 {
+        if self.action_kind.is_none() {
+            return 0;
+        }
+        self.recipe_max_charges.saturating_sub(self.used_this_craft)
+    }
+
     /// Binary `0/1` (`LitAs1`) effective usability fed to `ExpertOnlineSolver`.
+    ///
+    /// Hard-enforces the physical single-craft ceiling `used_this_craft < recipe_max_charges`
+    /// (stage charge recovery only occurs after craft settlement, never mid-craft), preventing
+    /// phantom usability under `Unlimited` or manual override when `_ActionContents` is occluded.
     #[inline]
     pub const fn effective_usable(self) -> bool {
-        if self.action_kind.is_none() || self.recipe_max_charges == 0 {
+        if self.action_kind.is_none()
+            || self.recipe_max_charges == 0
+            || self.used_this_craft >= self.recipe_max_charges
+        {
             return false;
         }
         let budget_allows = self.current_craft_budget.allows_use();
         let game_allows =
             !self.action_contents_exhausted || self.manual_override_allows_while_exhausted;
         budget_allows && game_allows
+    }
+
+    /// Unified effective remaining usable charges for this craft (for Overlay / UI display):
+    /// - Returns `0` whenever `!self.effective_usable()`;
+    /// - For `DutyCraftBudget::Unlimited`, returns physical remaining `recipe_max_charges - used_this_craft`;
+    /// - For `DutyCraftBudget::Count(n)`, returns `n.min(recipe_max_charges - used_this_craft)`.
+    #[inline]
+    pub const fn effective_remaining_budget(self) -> u8 {
+        if !self.effective_usable() {
+            return 0;
+        }
+        let physical_rem = self.physical_remaining_charges();
+        match self.current_craft_budget {
+            DutyCraftBudget::Unlimited => physical_rem,
+            DutyCraftBudget::Count(n) => {
+                if n < physical_rem {
+                    n
+                } else {
+                    physical_rem
+                }
+            }
+        }
     }
 
     /// Apply binary `0/1` (`LitAs1`) Cosmic duty-action charges at the solver-input boundary

@@ -637,6 +637,14 @@ pub fn sample_expert_orb_dynamics(
     preferred_flag: Option<u16>,
     rng: &mut FastRng,
 ) -> ConditionWeights {
+    sample_expert_orb_dynamics_with_robust_prob(preferred_flag, 0.16, rng)
+}
+
+fn sample_expert_orb_dynamics_with_robust_prob(
+    preferred_flag: Option<u16>,
+    rewrite_robust_prob: f32,
+    rng: &mut FastRng,
+) -> ConditionWeights {
     // When an EXD recipe carries an authentic bit-10 Robust flag (1363/1491/1459/1523), preserve
     // its exact bitmask support (so p_S=0 recipes like 1363/1491 always stay p_S=0!).
     if let Some(pf) = preferred_flag
@@ -654,18 +662,26 @@ pub fn sample_expert_orb_dynamics(
         };
     }
 
+    let is_frozen_val = (rewrite_robust_prob - 0.44).abs() < 1e-6;
     let mode = rng.next_f32();
-    if mode < 0.44 {
+    if mode < rewrite_robust_prob {
         // Continuous 11-state Robust covering explicit p_S=0 (1363/1491), Robust+Sturdy (1459/1523),
-        // and random subsets (40% p_S=0, 60% p_S>0).
+        // and random subsets (40% p_S=0, 60% p_S>0). In training mode (non-frozen-val), EXD pools
+        // already supply authentic p_S=0 recipes, so bias synthetic rewrites slightly toward 1459/1523
+        // to keep overall p_S=0 in [5.0%, 6.5%] and Robust+Sturdy in [6.5%, 8.0%].
+        let (ps0_cut, std_cut) = if is_frozen_val {
+            (0.30, 0.60)
+        } else {
+            (0.15, 0.65)
+        };
         let r = rng.next_f32();
-        let flag = if r < 0.30 {
+        let flag = if r < ps0_cut {
             Some(if rng.next_f32() < 0.50 {
                 1363u16
             } else {
                 1491u16
             })
-        } else if r < 0.60 {
+        } else if r < std_cut {
             Some(if rng.next_f32() < 0.50 {
                 1459u16
             } else {
@@ -678,7 +694,12 @@ pub fn sample_expert_orb_dynamics(
     }
 
     // Non-Robust expert flags across official EXD flags + sparse random masks + Dirichlet perturbation
-    let base = if mode < 0.80 {
+    let non_rob_exd_cut = if is_frozen_val {
+        0.80
+    } else {
+        rewrite_robust_prob + 0.643 * (1.0 - rewrite_robust_prob)
+    };
+    let base = if mode < non_rob_exd_cut {
         let flag = preferred_flag.unwrap_or_else(|| {
             let (_, f) =
                 EXPERT_RLVL_CONDITIONS_FLAGS[rng.gen_usize(EXPERT_RLVL_CONDITIONS_FLAGS.len())];
@@ -1116,7 +1137,12 @@ pub(crate) fn instantiate_clean_exd_entry(
     );
 
     let conditions = if r.is_expert || entry.conditions_flag.is_some() {
-        sample_expert_orb_dynamics(entry.conditions_flag, rng)
+        if for_val_ood {
+            // Keep frozen val_ood_v1 530-episode orb sampling bit-identical to Stage 2 baselines
+            sample_expert_orb_dynamics_with_robust_prob(entry.conditions_flag, 0.44, rng)
+        } else {
+            sample_expert_orb_dynamics(entry.conditions_flag, rng)
+        }
     } else {
         sample_standard_orb_dynamics(job_level, eff_rlvl, rng)
     };
@@ -1198,12 +1224,12 @@ fn sample_wing_a_task(tier: LevelTier, rng: &mut FastRng) -> Option<CurriculumTa
             } else if roll < 0.14 && !cat.train_lv80_90.is_empty() {
                 // Over-leveled Lv100 crafting Lv80-90 recipe (TrainedEye eligible)
                 &cat.train_lv80_90
-            } else if roll < 0.24 && !cat.train_lv91_100_robust_ps0.is_empty() {
-                // Explicit coverage of real EXD p_S=0 pure-Robust (flag=1363/1491) cosmic experts
+            } else if roll < 0.18 && !cat.train_lv91_100_robust_ps0.is_empty() {
+                // Balanced 4% coverage of real EXD p_S=0 pure-Robust (flag=1363/1491) cosmic experts
                 &cat.train_lv91_100_robust_ps0
-            } else if roll < 0.44 && !cat.train_lv91_100_expert.is_empty() {
+            } else if roll < 0.42 && !cat.train_lv91_100_expert.is_empty() {
                 &cat.train_lv91_100_expert
-            } else if roll < 0.62 && !cat.train_lv91_100_cosmic.is_empty() {
+            } else if roll < 0.60 && !cat.train_lv91_100_cosmic.is_empty() {
                 &cat.train_lv91_100_cosmic
             } else {
                 &cat.train_lv91_100
@@ -1488,10 +1514,10 @@ fn sample_wing_b_bucket4_hard_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
         splendorous_good_bonus: rng.next_f32() < 0.45,
         specialist: rng.next_f32() < 0.45,
     };
-    // Balanced 3-regime 11-state coverage matching B4 validation sub-buckets:
-    // ~30% RobustPlusSturdy (1459/1523 or random p_S>0), ~25% RobustOnly_pS0 (1363/1491), ~45% NoRobust
+    // Rebalanced 3-regime 11-state coverage protecting non-Robust endgame expert capacity:
+    // ~22% RobustPlusSturdy (1459/1523 or random p_S>0), ~18% RobustOnly_pS0 (1363/1491), ~60% NoRobust
     let orb_roll = rng.next_f32();
-    let conditions = if orb_roll < 0.30 {
+    let conditions = if orb_roll < 0.22 {
         let flag = if rng.next_f32() < 0.70 {
             Some(if rng.next_f32() < 0.50 {
                 1459u16
@@ -1505,7 +1531,7 @@ fn sample_wing_b_bucket4_hard_expert(rng: &mut FastRng) -> CurriculumTaskV1 {
             Some(f | (1 << 10) | (1 << 5))
         };
         sample_continuous_robust_orb_dynamics(flag, rng)
-    } else if orb_roll < 0.55 {
+    } else if orb_roll < 0.40 {
         let flag = if rng.next_f32() < 0.75 {
             Some(if rng.next_f32() < 0.50 {
                 1363u16
@@ -2225,15 +2251,15 @@ fn sample_b3_tight_cp_four_ball_standard_hq_task(
 /// - **45% Wing A** (remaining non-holdout real EXD recipes) + **55% Wing B** (procedural synthesis)
 /// - **Level distribution**: 11.5% Lv50–64, 9.0% Lv65–79, 19.5% Lv80–90 (expanded B2 Lv80–90
 ///   covering both 5.x Lv80–89 and 6.x Lv90 hard-threshold + collectable experts), 52.0% Lv91–100
-///   (with ~18% Bucket-4 hard-threshold endgame expert [30% Robust+Sturdy / 25% RobustOnly_pS0 /
-///   45% NoRobust], ~9% normal 4-ball `TopTier` `Q_3=Q_max`, and ~7% B3 tight-CP 4-ball
+///   (with ~18% Bucket-4 hard-threshold endgame expert [22% Robust+Sturdy / 18% RobustOnly_pS0 /
+///   60% NoRobust], ~9% normal 4-ball `TopTier` `Q_3=Q_max`, and ~8% B3 tight-CP 4-ball
 ///   `StandardHq` `gear 0.03..0.28`), 8.0% 8.0 Lv110
 /// - **Strictly 0 overlap** with `BENCH56_HOLDOUT_RECIPE_IDS` and `BENCH56_HOLDOUT_KEYS`.
 pub fn sample_curriculum_v1_task(rng: &mut FastRng) -> CurriculumTaskV1 {
     let tier = sample_level_tier(rng);
     const LV91_100_BUCKET4_WING_B_PROB: f32 = 0.340;
     const LV91_100_NORMAL_TOP_TIER_PROB: f32 = 0.065;
-    const LV91_100_B3_TIGHT_STD_HQ_PROB: f32 = 0.085;
+    const LV91_100_B3_TIGHT_STD_HQ_PROB: f32 = 0.100;
     const LV80_90_HISTORICAL_EXPERT_PROB: f32 = 0.440;
     const WING_A_PROB_NON_B4_NON_EXT80: f32 = 0.45 / 0.7432;
 
@@ -2657,11 +2683,16 @@ mod tests {
             "Bucket-4 hard-expert share must be in [16%, 21%], got {:.2}%",
             b4_frac * 100.0,
         );
+        let b4_no_rob_frac = frac(bucket4_no_robust);
+        let orb_rob_ps0_frac = frac(orb_robust_only_ps0);
+        let orb_rob_std_frac = frac(orb_robust_plus_sturdy);
+        let total_rob_frac = orb_rob_ps0_frac + orb_rob_std_frac;
         assert!(
-            bucket4_robust_plus_sturdy > 1800
-                && bucket4_robust_ps0 > 1500
-                && bucket4_no_robust > 2800,
-            "Bucket-4 slice must cover Robust+Sturdy ({bucket4_robust_plus_sturdy}), RobustOnly_pS0 ({bucket4_robust_ps0}), and NoRobust ({bucket4_no_robust})"
+            bucket4_robust_plus_sturdy > 1600
+                && bucket4_robust_ps0 > 1300
+                && b4_no_rob_frac >= 0.105,
+            "Bucket-4 slice must protect B4_NoRobust >= 10.5% (got rob+std={bucket4_robust_plus_sturdy}, rob_ps0={bucket4_robust_ps0}, no_rob={:.2}%)",
+            b4_no_rob_frac * 100.0
         );
         assert!(
             (0.065..=0.115).contains(&n4t_frac),
@@ -2674,14 +2705,14 @@ mod tests {
             b2_89_frac * 100.0
         );
         assert!(
-            (0.04..=0.09).contains(&lv90_exp_frac) && lv90_hard_frac >= 0.02,
-            "Lv90 expert share must close the Lv90 gap (lv90_exp={:.2}%, lv90_hard={:.2}%)",
+            (0.055..=0.065).contains(&lv90_exp_frac) && lv90_hard_frac >= 0.036,
+            "Lv90 expert share must stay in [5.5%, 6.5%] with hard >= 3.6% (got lv90_exp={:.2}%, lv90_hard={:.2}%)",
             lv90_exp_frac * 100.0,
             lv90_hard_frac * 100.0
         );
         assert!(
-            (0.055..=0.095).contains(&b3_tight_frac),
-            "Bucket-3 tight-CP 4-ball StandardHq share must be in [5.5%, 9.5%], got {:.2}%",
+            (0.078..=0.085).contains(&b3_tight_frac),
+            "Bucket-3 tight-CP 4-ball StandardHq share must be in [7.8%, 8.5%], got {:.2}%",
             b3_tight_frac * 100.0
         );
 
@@ -2727,13 +2758,25 @@ mod tests {
             frac(finite_horizon)
         );
 
-        // Orb dynamics coverage (including p_S=0 Robust-only!)
+        // Orb dynamics coverage (rebalanced Robust share: total 12-14%, p_S=0 5.0-6.5%, rob+std 6.5-8.0%)
         assert!(orb_std_mk > 5000);
         assert!(orb_no_robust > 5000);
-        assert!(orb_robust_plus_sturdy > 2500);
         assert!(
-            orb_robust_only_ps0 > 2000,
-            "p_S=0 pure-Robust (1363/1491) must have strong coverage, got {orb_robust_only_ps0}"
+            (0.120..=0.140).contains(&total_rob_frac),
+            "Total Robust share must be in [12.0%, 14.0%], got {:.2}% (pS0={:.2}%, rob+std={:.2}%)",
+            total_rob_frac * 100.0,
+            orb_rob_ps0_frac * 100.0,
+            orb_rob_std_frac * 100.0
+        );
+        assert!(
+            (0.050..=0.065).contains(&orb_rob_ps0_frac),
+            "p_S=0 pure-Robust share must be in [5.0%, 6.5%], got {:.2}%",
+            orb_rob_ps0_frac * 100.0
+        );
+        assert!(
+            (0.065..=0.080).contains(&orb_rob_std_frac),
+            "Robust+Sturdy share must be in [6.5%, 8.0%], got {:.2}%",
+            orb_rob_std_frac * 100.0
         );
         assert!(
             robust_non_1523 > 3000,

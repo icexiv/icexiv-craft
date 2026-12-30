@@ -1281,13 +1281,18 @@ fn render_cosmic_duty_limit_row(
                 egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)
             };
             let font_id = egui::FontId::proportional(11.5);
+            // Lock a fixed 14px line height so the counter galley height and baseline stay
+            // strictly invariant across `—` vs ASCII digits even on headless Linux runners
+            // without system CJK fonts.
+            let mk_fmt = |color: egui::Color32| egui::TextFormat {
+                font_id: font_id.clone(),
+                color,
+                line_height: Some(14.0),
+                ..Default::default()
+            };
             let mut job = egui::text::LayoutJob::default();
             let counter_tip = if !has_cosmic_duty {
-                job.append(
-                    "已用 — · 可用 —",
-                    0.0,
-                    egui::TextFormat::simple(font_id, disabled_fg),
-                );
+                job.append("已用 — · 可用 —", 0.0, mk_fmt(disabled_fg));
                 "本炉宇宙技能已用与当前可用次数（只读，每开新炉自动归零）".to_string()
             } else {
                 let eff_rem = duty_st.effective_remaining();
@@ -1303,18 +1308,10 @@ fn render_cosmic_duty_limit_row(
                 job.append(
                     &format!("已用 {}", duty_st.used_this_craft),
                     0.0,
-                    egui::TextFormat::simple(font_id.clone(), p.text_secondary),
+                    mk_fmt(p.text_secondary),
                 );
-                job.append(
-                    " · ",
-                    0.0,
-                    egui::TextFormat::simple(font_id.clone(), p.text_muted),
-                );
-                job.append(
-                    &format!("可用 {eff_rem}"),
-                    0.0,
-                    egui::TextFormat::simple(font_id, avail_col),
-                );
+                job.append(" · ", 0.0, mk_fmt(p.text_muted));
+                job.append(&format!("可用 {eff_rem}"), 0.0, mk_fmt(avail_col));
                 if duty_st.observed_pool_remaining.is_some() {
                     format!(
                         "本炉已用 {} 次（依据任务指令栏 x/y 实测）· 局内充能剩余 {}/{} · 本炉限制余量 {} → 当前实际可用 {} 次",

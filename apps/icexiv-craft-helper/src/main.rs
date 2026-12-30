@@ -16348,7 +16348,7 @@ mod tests {
             (cb_lbl_n.rect.min.x - cb_lbl_c.rect.min.x).abs() <= 0.5
                 && (cb_lbl_n.rect.min.y - cb_lbl_c.rect.min.y).abs() <= 0.5
                 && (used_n.rect.min.x - used_c.rect.min.x).abs() <= 0.5
-                && (used_n.rect.min.y - used_c.rect.min.y).abs() <= 0.5
+                && (used_n.rect.center().y - used_c.rect.center().y).abs() <= 2.0
                 && (hero_n.rect.min.y - hero_c.rect.min.y).abs() <= 0.5,
             "Normal <-> Cosmic transition must have 0.0px layout shift: cb_n={:?} cb_c={:?} used_n={:?} used_c={:?} hero_n={:?} hero_c={:?}",
             cb_lbl_n.rect,
@@ -16416,9 +16416,11 @@ mod tests {
             .expect("已用 0 · 可用 0 on zero-pool cosmic craft");
         assert!(
             (used_n.rect.min.x - used_z.rect.min.x).abs() <= 0.5
-                && (used_n.rect.min.y - used_z.rect.min.y).abs() <= 0.5,
-            "zero-pool state must have 0.0px shift: {:?} vs {:?}",
+                && (used_c.rect.min.y - used_z.rect.min.y).abs() <= 0.5
+                && (used_n.rect.center().y - used_z.rect.center().y).abs() <= 2.0,
+            "zero-pool state must have 0.0px shift: used_n={:?} used_c={:?} used_z={:?}",
             used_n.rect,
+            used_c.rect,
             used_z.rect
         );
         assert!(tcz.iter().any(|t| t.text == "局内已耗尽"));

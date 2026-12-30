@@ -41,13 +41,14 @@ use platform::{
 use rl_models::ActiveModelStore;
 use telemetry::{unix_now_secs, unix_timestamp_ms};
 use vision::{
-    CharacterStatsReader, CharacterStatsReading, ConditionClassification, CraftingBuffKind,
-    DutyActionIconKind, DutySteadyHandObservation, DutySteadyHandObservationSource, ExpBarReader,
-    ExpBarReading, HotbarGcdDetector, HotbarGcdReading, HotbarSpecialistAvailabilityDetector,
-    HotbarSpecialistReading, IconAvailabilityConfig, IconAvailabilityState,
-    RECIPE_TITLE_HIGH_CONF_MARGIN, RECIPE_TITLE_HIGH_CONF_SCORE, RECIPE_TITLE_MIN_MARGIN,
-    RECIPE_TITLE_MIN_SCORE, SkillDispatchTable, SynthesisFrameReader, SynthesisLayoutKind,
-    SynthesisObservation, SynthesisWindowRois, TextMatchResult,
+    CharacterStatsReader, CharacterStatsReading, ConditionClassification, CraftLogReader,
+    CraftingBuffKind, DutyActionIconKind, DutySteadyHandObservation,
+    DutySteadyHandObservationSource, ExpBarReader, ExpBarReading, HotbarGcdDetector,
+    HotbarGcdReading, HotbarSpecialistAvailabilityDetector, HotbarSpecialistReading,
+    IconAvailabilityConfig, IconAvailabilityState, RECIPE_TITLE_HIGH_CONF_MARGIN,
+    RECIPE_TITLE_HIGH_CONF_SCORE, RECIPE_TITLE_MIN_MARGIN, RECIPE_TITLE_MIN_SCORE,
+    SkillDispatchTable, SynthesisFrameReader, SynthesisLayoutKind, SynthesisObservation,
+    SynthesisWindowRois, TextMatchResult,
 };
 
 use crate::app_meta::{app_platform_host_config, ffxiv_window_selector};
@@ -57,6 +58,10 @@ const CASTING_GATE_TIMEOUT_MS: u64 = 3_200;
 
 /// Consecutive stable `Settled` frames required before committing hotbar specialist availability.
 const SPECIALIST_AVAILABILITY_DEBOUNCE_FRAMES: u8 = 3;
+
+/// Consecutive closed-window frames detecting `RecipeNote` or `WKSRecipeNotebook` required
+/// to confirm craft termination (filters fade transitions and single-frame glitches).
+pub const CRAFT_LOG_OPEN_CONFIRM_STREAK: u8 = 2;
 
 /// 「设计变动」热键栏亮态同步写入的内部充能值（纯无状态 `亮=3 / 灰=0`）。
 ///
@@ -552,6 +557,7 @@ pub struct LiveCopilotPipeline {
     new_craft_open_streak: u8,
     reopen_new_craft_candidate: Option<PipelineReopenCandidate>,
     suspended_closed_frames: u8,
+    craft_log_open_streak: u8,
     gate_suppressed_until_clear: bool,
     need_gcd_baseline_reset: bool,
     recent_casting_ts_ms: Option<u64>,
@@ -596,6 +602,7 @@ impl LiveCopilotPipeline {
             new_craft_open_streak: 0,
             reopen_new_craft_candidate: None,
             suspended_closed_frames: 0,
+            craft_log_open_streak: 0,
             gate_suppressed_until_clear: false,
             need_gcd_baseline_reset: false,
             recent_casting_ts_ms: None,
@@ -852,6 +859,11 @@ impl LiveCopilotPipeline {
         self.session_machine.phase()
     }
 
+    #[allow(dead_code)]
+    pub fn craft_log_open_streak(&self) -> u8 {
+        self.craft_log_open_streak
+    }
+
     pub fn disconnect(&mut self, ts_ms: u64) -> SessionTransition {
         let tr = self
             .session_machine
@@ -872,6 +884,7 @@ impl LiveCopilotPipeline {
         self.recent_casting_ts_ms = None;
         self.reopen_new_craft_candidate = None;
         self.suspended_closed_frames = 0;
+        self.craft_log_open_streak = 0;
         self.clear_casting_gate(true);
         tr
     }
@@ -1172,6 +1185,60 @@ impl LiveCopilotPipeline {
         ts_ms: u64,
         on_solve_start: Option<&dyn Fn(u16)>,
     ) -> Result<RuntimeSamplePayload, String> {
+        self.ingest_sample_with_full_observations_and_craft_log(
+            backend_name,
+            window_title,
+            obs,
+            step_alternatives,
+            condition_classification,
+            hotbar_gcd,
+            duty_steady_hand,
+            hotbar_specialist,
+            recipe_title_match,
+            false,
+            capture_ms,
+            read_ms,
+            frame_size,
+            synthesis_window_rect,
+            synthesis_rois,
+            buff_panel_empty,
+            exp_bar,
+            dat_reloaded,
+            reloaded_snapshot,
+            cfg,
+            rl_model,
+            ts_ms,
+            on_solve_start,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_sample_with_full_observations_and_craft_log(
+        &mut self,
+        backend_name: &str,
+        window_title: &str,
+        obs: SynthesisObservation,
+        step_alternatives: &[u16],
+        condition_classification: Option<ConditionClassification>,
+        hotbar_gcd: Option<HotbarGcdReading>,
+        duty_steady_hand: Option<DutySteadyHandObservation>,
+        hotbar_specialist: Option<HotbarSpecialistReading>,
+        recipe_title_match: Option<&TextMatchResult>,
+        craft_log_open: bool,
+        capture_ms: f32,
+        read_ms: f32,
+        frame_size: (u32, u32),
+        synthesis_window_rect: Option<PixelRect>,
+        synthesis_rois: SynthesisWindowRois,
+        buff_panel_empty: Option<bool>,
+        exp_bar: ExpBarReading,
+        dat_reloaded: bool,
+        reloaded_snapshot: Option<FfxivProfileSnapshot>,
+        cfg: &SharedWorkerConfig,
+        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        ts_ms: u64,
+        on_solve_start: Option<&dyn Fn(u16)>,
+    ) -> Result<RuntimeSamplePayload, String> {
         let mut forced_resolve = false;
         let mut session_reset_this_frame = false;
         let mut preflight_persist_ops: Vec<SessionPersistOp> = Vec::new();
@@ -1217,6 +1284,7 @@ impl LiveCopilotPipeline {
             && self.session_machine.has_pending_close_debounce()
         {
             self.specialist_debouncer.clear_streaks();
+            self.craft_log_open_streak = 0;
             let mut suppressed_obs = obs;
             suppressed_obs.window_open = false;
             return Ok(RuntimeSamplePayload {
@@ -1275,10 +1343,22 @@ impl LiveCopilotPipeline {
                 .recent_casting_ts_ms
                 .is_some_and(|t| ts_ms.saturating_sub(t) <= 6_000);
 
+            let craft_log_confirmed = if self.session_machine.phase() == SessionPhase::Idle {
+                self.craft_log_open_streak = 0;
+                false
+            } else if craft_log_open {
+                self.craft_log_open_streak = self.craft_log_open_streak.saturating_add(1);
+                self.craft_log_open_streak >= CRAFT_LOG_OPEN_CONFIRM_STREAK
+            } else {
+                self.craft_log_open_streak = 0;
+                false
+            };
+
             let tr = self.session_machine.step(
                 SessionInput::FrameClosed {
                     had_recent_casting,
                     last_top1: pre_close_top1,
+                    craft_log_confirmed,
                 },
                 ts_ms,
                 unix_now_secs(),
@@ -1286,11 +1366,8 @@ impl LiveCopilotPipeline {
             self.sync_lock_flags(tr.lock_recipe_limits);
 
             let mut tracked_state_out = *self.tracker.state();
-            if let Some((outcome, final_st)) = tr.snapshot.finished_session
-                && matches!(
-                    outcome,
-                    CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
-                )
+            if let Some((CraftSessionOutcome::Completed | CraftSessionOutcome::Failed, final_st)) =
+                tr.snapshot.finished_session
             {
                 tracked_state_out = final_st;
             }
@@ -1327,6 +1404,7 @@ impl LiveCopilotPipeline {
                 self.last_solve_cfg_sig = None;
                 self.recent_casting_ts_ms = None;
                 self.suspended_closed_frames = 0;
+                self.craft_log_open_streak = 0;
                 self.clear_casting_gate(true);
             }
 
@@ -1382,6 +1460,7 @@ impl LiveCopilotPipeline {
         //     the prior suspended craft as Aborted and reset tracker/baselines, while single-frame OCR
         //     glitches are ignored and same-craft resumes preserve all tracker & hotbar state!
         self.suspended_closed_frames = 0;
+        self.craft_log_open_streak = 0;
         if let Some((susp_spec, susp_state)) = self.session_machine.suspended_craft_snapshot() {
             let susp_limits = (
                 susp_spec.max_progress,
@@ -3759,6 +3838,10 @@ fn run_worker_loop(
     let mut char_stats_debouncer = CharacterStatsDebouncer::default();
 
     let mut local_snapshot: Option<FfxivProfileSnapshot> = init_cfg.snapshot.clone();
+    let mut craft_log_reader = local_snapshot
+        .as_ref()
+        .map(|snap| CraftLogReader::from_profile_snapshot(snap, init_cfg.calibration, 1.0))
+        .unwrap_or_default();
     let mut applied_snapshot_rev = init_cfg.snapshot_rev;
     let mut applied_job = init_cfg.job;
     let mut dat_watcher = attach_dat_watcher(local_snapshot.as_ref(), &wake);
@@ -3808,6 +3891,11 @@ fn run_worker_loop(
             drop(dat_watcher.take());
             wake.clear_dat_dirty();
             local_snapshot = cfg.snapshot.clone();
+            if let Some(ref snap) = local_snapshot {
+                craft_log_reader.update_from_snapshot(snap, cfg.calibration, 1.0);
+            } else {
+                craft_log_reader = CraftLogReader::default();
+            }
             applied_snapshot_rev = cfg.snapshot_rev;
             dat_watcher = attach_dat_watcher(local_snapshot.as_ref(), &wake);
             reader.reset_live_offset();
@@ -3847,6 +3935,7 @@ fn run_worker_loop(
         if cfg.calibration != last_calibration {
             last_calibration = cfg.calibration;
             reader.reset_live_offset();
+            craft_log_reader.set_calibration(cfg.calibration);
         }
         let (_, _, eff_cp) = cfg.profile.effective_stats();
         reader.known_max_cp = Some(u32::from(eff_cp));
@@ -3880,6 +3969,7 @@ fn run_worker_loop(
             }
             if dat_reloaded {
                 reader.reset_live_offset();
+                craft_log_reader.update_addon_and_cfg(snap.addon.clone(), snap.cfg.clone());
                 gcd_detector_key = None;
                 let _ = send_worker_update(
                     &tx,
@@ -4309,7 +4399,18 @@ fn run_worker_loop(
         };
 
         let synthesis_window_open = read_out.observation.window_open;
-        match pipeline.ingest_sample_with_full_observations(
+        // Zero steady-state overhead gate: ONLY run CraftLogReader when synthesis window is
+        // closed AND the session is not already Idle (0.00 ms during active craft & idle).
+        let craft_log_open =
+            if !synthesis_window_open && pipeline.session_phase() != SessionPhase::Idle {
+                craft_log_reader.set_calibration(cfg.calibration);
+                craft_log_reader.set_buffer_to_game_scale(buffer_to_game_scale);
+                craft_log_reader.detect_open(&captured.image).is_some()
+            } else {
+                false
+            };
+
+        match pipeline.ingest_sample_with_full_observations_and_craft_log(
             captured.backend_name.as_ref(),
             win_title,
             read_out.observation,
@@ -4319,6 +4420,7 @@ fn run_worker_loop(
             duty_steady_hand,
             hotbar_specialist,
             recipe_title_match.as_ref(),
+            craft_log_open,
             capture_ms,
             read_out.elapsed_ms,
             frame_size,
@@ -7124,5 +7226,149 @@ mod specialist_availability_tests {
         assert_eq!(c2_final.spec.recipe_id, Some(36207));
         assert_eq!(c2_final.spec.material_miracle_charges, 0);
         assert_eq!(c2_final.tracked_state.material_miracle_charges, 0);
+    }
+
+    #[test]
+    fn craft_log_two_frame_debounce_and_idle_active_gating() {
+        let prof = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            heart_and_soul: true,
+            quick_innovation: true,
+            food: None,
+            potion: None,
+            splendorous_good_bonus: false,
+        };
+        let spec = damaged_waterway_component_preset(&prof);
+        let cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile: prof,
+            pinned_spec: Some(spec.clone()),
+            speed_preference: SpeedPreferenceMode::default(),
+            collectible_goal_mode: CollectibleGoalMode::default(),
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 1,
+            model_rev: 1,
+            solver_rev: 1,
+            reset_seq: 1,
+            local_api: None,
+        };
+        let mut pl = LiveCopilotPipeline::new(spec.clone(), cfg.reset_seq);
+
+        let closed_obs = SynthesisObservation {
+            window_open: false,
+            ..SynthesisObservation::default()
+        };
+        let open_step3 = SynthesisObservation {
+            window_open: true,
+            durability: Some(vision::ValuePair {
+                current: 40,
+                max: spec.max_durability as u32,
+            }),
+            progress: Some(vision::ValuePair {
+                current: 3000,
+                max: spec.max_progress,
+            }),
+            quality: Some(vision::ValuePair {
+                current: 1200,
+                max: spec.max_quality,
+            }),
+            cp: Some(vision::ValuePair {
+                current: 600,
+                max: spec.max_cp as u32,
+            }),
+            condition: Some(CraftCondition::Normal),
+            step: Some(3),
+            ..SynthesisObservation::default()
+        };
+
+        let ingest = |pipeline: &mut LiveCopilotPipeline,
+                      obs: SynthesisObservation,
+                      craft_log_open: bool,
+                      ts_ms: u64| {
+            pipeline
+                .ingest_sample_with_full_observations_and_craft_log(
+                    "mock",
+                    "FFXIV",
+                    obs,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    craft_log_open,
+                    1.0,
+                    1.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    ts_ms,
+                    None,
+                )
+                .expect("ingest")
+        };
+
+        // 1. In Idle phase: passing craft_log_open=true MUST NOT increment streak or emit ops.
+        assert_eq!(pl.session_phase(), SessionPhase::Idle);
+        let p_idle = ingest(&mut pl, closed_obs.clone(), true, 1_000);
+        assert_eq!(p_idle.session_snapshot.phase, SessionPhase::Idle);
+        assert_eq!(pl.craft_log_open_streak(), 0);
+        assert!(p_idle.persist_ops.is_empty());
+
+        // 2. Active craft: passing craft_log_open=true while window_open=true MUST keep streak 0.
+        let p_act = ingest(&mut pl, open_step3.clone(), true, 2_000);
+        assert_eq!(p_act.session_snapshot.phase, SessionPhase::Active);
+        assert_eq!(pl.craft_log_open_streak(), 0);
+        let sid = p_act
+            .session_snapshot
+            .session_id
+            .clone()
+            .expect("active session_id");
+
+        // 3. 1st closed frame with craft_log_open=true -> Suspended (streak == 1, NOT finalized yet!)
+        let p_hit1 = ingest(&mut pl, closed_obs.clone(), true, 2_550);
+        assert_eq!(p_hit1.session_snapshot.phase, SessionPhase::Suspended);
+        assert_eq!(pl.craft_log_open_streak(), 1);
+        assert!(p_hit1.persist_ops.is_empty());
+
+        // 4. Intervening miss frame resets debounce streak to 0 and keeps Suspended.
+        let p_miss = ingest(&mut pl, closed_obs.clone(), false, 3_100);
+        assert_eq!(p_miss.session_snapshot.phase, SessionPhase::Suspended);
+        assert_eq!(pl.craft_log_open_streak(), 0);
+        assert!(p_miss.persist_ops.is_empty());
+
+        // 5. 1st hit after reset -> streak == 1, still Suspended.
+        let p_hit2a = ingest(&mut pl, closed_obs.clone(), true, 3_650);
+        assert_eq!(p_hit2a.session_snapshot.phase, SessionPhase::Suspended);
+        assert_eq!(pl.craft_log_open_streak(), 1);
+        assert!(p_hit2a.persist_ops.is_empty());
+
+        // 6. 2nd consecutive hit -> cleanly finalizes Suspended -> Idle with Finalize(Aborted),
+        //    resets streak/caches/tracker cleanly!
+        let p_hit2b = ingest(&mut pl, closed_obs, true, 4_200);
+        assert_eq!(p_hit2b.session_snapshot.phase, SessionPhase::Idle);
+        assert_eq!(pl.craft_log_open_streak(), 0);
+        assert!(!p_hit2b.recipe_identified);
+        assert!(p_hit2b.solve_output.is_none());
+        assert!(matches!(
+            p_hit2b.persist_ops.as_slice(),
+            [SessionPersistOp::Finalize {
+                session_id,
+                outcome: craft_session::SessionTerminalKind::Aborted,
+                ..
+            }] if session_id == &sid
+        ));
     }
 }

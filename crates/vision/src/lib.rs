@@ -5,6 +5,7 @@ pub mod buff_reader;
 pub mod calibration;
 pub mod character_stats;
 pub mod condition;
+pub mod craft_log;
 pub mod digit_ocr;
 pub mod dispatch;
 pub mod exp_bar;
@@ -35,6 +36,15 @@ pub use condition::{
     classify_condition_joint_with_flag, classify_condition_orb, fuse_condition_signals,
     fuse_condition_signals_with_flag, observable_condition_mask, orb_condition_likelihoods,
     parse_condition_text, rgb_to_hsv, verify_condition_with_text,
+};
+pub use craft_log::{
+    CRAFT_LOG_CRAFTABLE_LABEL_MIN_ZNCC, CRAFT_LOG_MIN_TITLE_BAR_HEIGHT_PX,
+    CRAFT_LOG_QUICK_SYNTH_MIN_ZNCC, CRAFT_LOG_START_BUTTON_MIN_ZNCC,
+    CRAFT_LOG_TITLE_BAR_LOGICAL_HEIGHT, CRAFT_LOG_TITLE_MIN_MARGIN, CRAFT_LOG_TITLE_MIN_ZNCC,
+    CraftLogDetection, CraftLogLandmark, CraftLogReader, CraftLogRectSource, CraftLogWindowKind,
+    RECIPE_NOTE_BASE_HEIGHT, RECIPE_NOTE_BASE_WIDTH, RECIPE_NOTE_ULD_DEFAULT_X_PCT,
+    RECIPE_NOTE_ULD_DEFAULT_Y_PCT, WKS_RECIPE_NOTEBOOK_BASE_HEIGHT, WKS_RECIPE_NOTEBOOK_BASE_WIDTH,
+    WKS_RECIPE_NOTEBOOK_ULD_DEFAULT_X_PCT, WKS_RECIPE_NOTEBOOK_ULD_DEFAULT_Y_PCT,
 };
 pub use digit_ocr::{
     ConnectedComponent, DigitAltCandidate, DigitFontFamily, DigitReadDetailed, DigitReadMode,

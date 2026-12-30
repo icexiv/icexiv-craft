@@ -154,6 +154,7 @@ fn t1_double_terminal_frame_never_spawns_zombie_in_progress_row() {
         SessionInput::FrameClosed {
             had_recent_casting: false,
             last_top1: None,
+            craft_log_confirmed: false,
         },
         11_200,
         1_012,
@@ -163,6 +164,7 @@ fn t1_double_terminal_frame_never_spawns_zombie_in_progress_row() {
         SessionInput::FrameClosed {
             had_recent_casting: false,
             last_top1: None,
+            craft_log_confirmed: false,
         },
         11_420,
         1_012,
@@ -479,6 +481,7 @@ fn t5_closed_window_terminal_inference_requires_gcd_casting_signal() {
             SessionInput::FrameClosed {
                 had_recent_casting: false,
                 last_top1: Some(ExpertAction::BasicSynthesis),
+                craft_log_confirmed: false,
             },
             ts,
             1_002 + i as i64 * 10,
@@ -516,6 +519,7 @@ fn t5_closed_window_terminal_inference_requires_gcd_casting_signal() {
             SessionInput::FrameClosed {
                 had_recent_casting: true,
                 last_top1: Some(ExpertAction::BasicSynthesis),
+                craft_log_confirmed: false,
             },
             2_000 + i * 220,
             1_002,
@@ -527,6 +531,7 @@ fn t5_closed_window_terminal_inference_requires_gcd_casting_signal() {
         SessionInput::FrameClosed {
             had_recent_casting: true,
             last_top1: Some(ExpertAction::BasicSynthesis),
+            craft_log_confirmed: false,
         },
         2_440,
         1_002,
@@ -578,6 +583,7 @@ fn t6_window_drag_8s_suspend_and_seamless_resume_zero_split() {
             SessionInput::FrameClosed {
                 had_recent_casting: false,
                 last_top1: None,
+                craft_log_confirmed: false,
             },
             2_000 + sec * 1_000,
             1_002 + sec as i64,
@@ -662,6 +668,7 @@ fn t9_empty_open_close_craft_window_emits_zero_db_ops() {
             SessionInput::FrameClosed {
                 had_recent_casting: false,
                 last_top1: None,
+                craft_log_confirmed: false,
             },
             2_000 + i * 220,
             1_002,
@@ -937,6 +944,7 @@ fn t10_occlusion_60s_resume_and_multiframe_reopen_new_craft_confirmation() {
             SessionInput::FrameClosed {
                 had_recent_casting: false,
                 last_top1: None,
+                craft_log_confirmed: false,
             },
             dt_ms,
             1_000 + (dt_ms / 1_000) as i64,
@@ -981,6 +989,7 @@ fn t10_occlusion_60s_resume_and_multiframe_reopen_new_craft_confirmation() {
         SessionInput::FrameClosed {
             had_recent_casting: false,
             last_top1: None,
+            craft_log_confirmed: false,
         },
         70_000,
         1_070,
@@ -1008,6 +1017,7 @@ fn t10_occlusion_60s_resume_and_multiframe_reopen_new_craft_confirmation() {
         SessionInput::FrameClosed {
             had_recent_casting: false,
             last_top1: None,
+            craft_log_confirmed: false,
         },
         2_000,
         1_002,
@@ -1044,6 +1054,7 @@ fn t10_occlusion_60s_resume_and_multiframe_reopen_new_craft_confirmation() {
         SessionInput::FrameClosed {
             had_recent_casting: false,
             last_top1: None,
+            craft_log_confirmed: false,
         },
         2_000,
         1_002,

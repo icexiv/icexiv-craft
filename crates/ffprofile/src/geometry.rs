@@ -144,6 +144,10 @@ impl<'a> AddonGeometryProjector<'a> {
         self.cfg
     }
 
+    pub fn addon(&self) -> &AddonData {
+        self.addon
+    }
+
     pub fn calibration(&self) -> GeometryCalibration {
         self.calibration
     }
@@ -292,6 +296,16 @@ impl<'a> AddonGeometryProjector<'a> {
     pub fn project_character_window(&self) -> Option<PixelRect> {
         let entry = self.addon.character_window()?;
         Some(self.project_entry(entry))
+    }
+
+    /// 投影普通制作笔记窗口（`RecipeNote`，逻辑基准 `900 × 650`）像素框
+    pub fn project_recipe_note_window(&self) -> Option<PixelRect> {
+        self.project_addon("RecipeNote")
+    }
+
+    /// 投影宇宙制作笔记窗口（`WKSRecipeNotebook`，逻辑基准 `738 × 417`）像素框
+    pub fn project_wks_recipe_notebook_window(&self) -> Option<PixelRect> {
+        self.project_addon("WKSRecipeNotebook")
     }
 
     /// 投影任务指令悬浮控件（`_ActionContents`，逻辑基准 `180 × 120`）像素框

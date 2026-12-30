@@ -348,6 +348,9 @@ pub enum SessionInput {
     FrameClosed {
         had_recent_casting: bool,
         last_top1: Option<ExpertAction>,
+        /// True when 2-frame debounced `RecipeNote` / `WKSRecipeNotebook` detection positively
+        /// confirms that crafting has ended (mutually exclusive with `Synthesis` at engine level).
+        craft_log_confirmed: bool,
     },
     /// Monitoring paused, game window disconnected, or app shutting down:
     /// immediately finalize any `Active` / `PendingTerminal` / `Suspended` session.
@@ -664,7 +667,14 @@ impl CraftSessionMachine {
             SessionInput::FrameClosed {
                 had_recent_casting,
                 last_top1,
-            } => self.handle_frame_closed(had_recent_casting, last_top1, now_ms, now_secs),
+                craft_log_confirmed,
+            } => self.handle_frame_closed(
+                had_recent_casting,
+                last_top1,
+                craft_log_confirmed,
+                now_ms,
+                now_secs,
+            ),
             SessionInput::FrameOpen {
                 spec,
                 state,
@@ -776,12 +786,18 @@ impl CraftSessionMachine {
         &mut self,
         had_recent_casting: bool,
         last_top1: Option<ExpertAction>,
+        craft_log_confirmed: bool,
         now_ms: u64,
         now_secs: i64,
     ) -> SessionTransition {
         match self.phase {
             SessionPhase::Idle => self.make_transition(Vec::new(), None),
             SessionPhase::Staging => {
+                if craft_log_confirmed {
+                    self.staging = None;
+                    self.phase = SessionPhase::Idle;
+                    return self.make_transition(Vec::new(), None);
+                }
                 if let Some(ref mut stg) = self.staging {
                     stg.closed_streak = stg.closed_streak.saturating_add(1);
                     if stg.closed_streak >= SESSION_CLOSED_CLEAR_STREAK {
@@ -794,6 +810,11 @@ impl CraftSessionMachine {
                 self.make_transition(Vec::new(), None)
             }
             SessionPhase::Finalized => {
+                if craft_log_confirmed {
+                    self.finalized = None;
+                    self.phase = SessionPhase::Idle;
+                    return self.make_transition(Vec::new(), None);
+                }
                 if let Some(ref mut fin) = self.finalized {
                     fin.closed_streak = fin.closed_streak.saturating_add(1);
                     if fin.closed_streak >= SESSION_FINALIZED_CLOSE_STREAK {
@@ -870,6 +891,66 @@ impl CraftSessionMachine {
                 let eff_top1 = last_top1.or_else(|| act.pending.top1_action());
                 self.phase = SessionPhase::Suspended;
 
+                if craft_log_confirmed {
+                    // Priority 1: Physically already terminal (`progress >= max_progress` or `durability == 0`).
+                    if act.spec.max_progress > 0
+                        && act.pending.state.progress >= act.spec.max_progress
+                    {
+                        return self.finalize_active_closed_with_inference(
+                            CraftSessionOutcome::Completed,
+                            None,
+                            None,
+                            false,
+                            now_ms,
+                            now_secs,
+                        );
+                    }
+                    if act.pending.state.durability == 0 {
+                        return self.finalize_active_closed_with_inference(
+                            CraftSessionOutcome::Failed,
+                            None,
+                            None,
+                            false,
+                            now_ms,
+                            now_secs,
+                        );
+                    }
+
+                    // Priority 2: With recent casting signal, run `ImmediateWithCastingSignal` FIRST
+                    // so 2-frame craft log confirmation never downgrades a normal 1-hit finish/break
+                    // before the 3-frame GCD close streak completes.
+                    if had_recent_casting {
+                        let (outcome, inferred_st) = infer_closed_session_outcome_with_mode(
+                            &act.pending.state,
+                            &act.spec,
+                            eff_top1,
+                            ClosedInferMode::ImmediateWithCastingSignal,
+                        );
+                        if matches!(
+                            outcome,
+                            CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
+                        ) {
+                            return self.finalize_active_closed(
+                                outcome,
+                                inferred_st,
+                                eff_top1,
+                                now_ms,
+                                now_secs,
+                            );
+                        }
+                    }
+
+                    // Priority 3: Without recent casting signal (or ambiguous inference), strictly
+                    // classify as `Aborted` (Plan A: zero false `Completed` / zero blind-guessed `Broken`).
+                    return self.finalize_active_closed(
+                        CraftSessionOutcome::AbortedOrUnknown,
+                        None,
+                        None,
+                        now_ms,
+                        now_secs,
+                    );
+                }
+
                 // Wait for 3 consecutive closed frames before acting on strong casting signal
                 if act.closed_streak >= SESSION_CLOSED_CLEAR_STREAK && had_recent_casting {
                     let (outcome, inferred_st) = infer_closed_session_outcome_with_mode(
@@ -894,7 +975,8 @@ impl CraftSessionMachine {
 
                 // Stay Suspended indefinitely while the synthesis window is occluded/hidden
                 // without aborting or splitting the craft; exit only on deterministic completion/
-                // failure, explicit lifecycle disconnect/reset, or multi-frame confirmed new craft.
+                // failure, explicit lifecycle disconnect/reset, craft-log confirmation, or
+                // multi-frame confirmed new craft.
                 self.make_transition(Vec::new(), None)
             }
         }
@@ -905,6 +987,25 @@ impl CraftSessionMachine {
         outcome: CraftSessionOutcome,
         inferred_st: Option<ExpertState>,
         eff_top1: Option<ExpertAction>,
+        now_ms: u64,
+        now_secs: i64,
+    ) -> SessionTransition {
+        self.finalize_active_closed_with_inference(
+            outcome,
+            inferred_st,
+            eff_top1,
+            true,
+            now_ms,
+            now_secs,
+        )
+    }
+
+    fn finalize_active_closed_with_inference(
+        &mut self,
+        outcome: CraftSessionOutcome,
+        inferred_st: Option<ExpertState>,
+        eff_top1: Option<ExpertAction>,
+        terminal_inferred: bool,
         now_ms: u64,
         now_secs: i64,
     ) -> SessionTransition {
@@ -923,8 +1024,11 @@ impl CraftSessionMachine {
             outcome,
             CraftSessionOutcome::Completed | CraftSessionOutcome::Failed
         ) {
-            let (inferred_action, inferred_conf) =
-                infer_closed_finisher_action(&act.pending.state, &act.spec, eff_top1, outcome);
+            let (inferred_action, inferred_conf) = if terminal_inferred {
+                infer_closed_finisher_action(&act.pending.state, &act.spec, eff_top1, outcome)
+            } else {
+                (None, None)
+            };
             let dec_dt_ms = act
                 .pending
                 .entered_ms
@@ -941,8 +1045,8 @@ impl CraftSessionMachine {
                 inferred_action_succeeded: inferred_action
                     .map(|_| matches!(outcome, CraftSessionOutcome::Completed)),
                 physics_residual_ok: act.last_physics_ok,
-                joined_already_terminal: false,
-                terminal_inferred: true,
+                joined_already_terminal: !terminal_inferred,
+                terminal_inferred,
             };
             append_terminal_pair(
                 &mut act.steps,
@@ -1748,4 +1852,312 @@ fn append_terminal_pair(
         pt.physics_residual_ok,
         pt.terminal_inferred,
     ));
+}
+
+#[cfg(test)]
+mod craft_log_tests {
+    use super::*;
+    use craft_sim::{CrafterProfile, damaged_waterway_component_preset};
+
+    fn test_spec() -> ExpertRecipeSpec {
+        let prof = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            heart_and_soul: true,
+            quick_innovation: true,
+            food: None,
+            potion: None,
+            splendorous_good_bonus: false,
+        };
+        let mut spec = damaged_waterway_component_preset(&prof);
+        spec.max_progress = 12300;
+        spec.max_quality = 2500;
+        spec.target_quality = Some(2500);
+        spec.quality_tiers = [0, 0, 2500];
+        spec.max_durability = 60;
+        spec.base_progress = 1500;
+        spec.base_quality = 500;
+        spec
+    }
+
+    fn mk_state(
+        spec: &ExpertRecipeSpec,
+        step: u16,
+        progress: u32,
+        quality: u32,
+        durability: u16,
+        cp: u16,
+    ) -> ExpertState {
+        let mut st = ExpertState::initial(spec);
+        st.step = step;
+        st.progress = progress;
+        st.quality = quality;
+        st.durability = durability;
+        st.cp = cp;
+        st
+    }
+
+    fn mk_open(spec: &ExpertRecipeSpec, state: ExpertState, is_opening: bool) -> SessionInput {
+        SessionInput::FrameOpen {
+            spec: spec.clone(),
+            state,
+            inferred_action: None,
+            inferred_action_confidence: None,
+            inferred_action_succeeded: None,
+            physics_residual_ok: true,
+            top3: Vec::new(),
+            winrate: None,
+            root_u: None,
+            root_est_steps: None,
+            solve_ms: None,
+            solve_sims: None,
+            mode: None,
+            speed_pref: None,
+            is_opening_frame: is_opening,
+            is_transition: false,
+        }
+    }
+
+    #[test]
+    fn craft_log_confirmed_suspended_without_casting_strictly_aborts_even_in_finish_range() {
+        let spec = test_spec();
+        let pre_finish = mk_state(&spec, 14, 11_000, 12_000, 10, 40);
+        assert!(ExpertSim::progress_gain(&pre_finish, &spec, ExpertAction::BasicSynthesis) >= 1300);
+
+        let mut m = CraftSessionMachine::new();
+        let tr_open = m.step(mk_open(&spec, pre_finish, false), 1_000, 1_000);
+        let sid = tr_open.snapshot.session_id.expect("session_id");
+        assert_eq!(m.phase(), SessionPhase::Active);
+
+        // 1st closed frame without craft_log_confirmed -> Suspended
+        let tr_s = m.step(
+            SessionInput::FrameClosed {
+                had_recent_casting: false,
+                last_top1: Some(ExpertAction::BasicSynthesis),
+                craft_log_confirmed: false,
+            },
+            1_500,
+            1_001,
+        );
+        assert_eq!(tr_s.snapshot.phase, SessionPhase::Suspended);
+        assert!(tr_s.persist_ops.is_empty());
+
+        // 2nd closed frame with craft_log_confirmed=true & had_recent_casting=false -> strictly Aborted!
+        let tr_end = m.step(
+            SessionInput::FrameClosed {
+                had_recent_casting: false,
+                last_top1: Some(ExpertAction::BasicSynthesis),
+                craft_log_confirmed: true,
+            },
+            2_050,
+            1_002,
+        );
+        assert_eq!(tr_end.snapshot.phase, SessionPhase::Idle);
+        assert!(matches!(
+            tr_end.persist_ops.as_slice(),
+            [SessionPersistOp::Finalize {
+                session_id,
+                outcome: SessionTerminalKind::Aborted,
+                ..
+            }] if session_id == &sid
+        ));
+    }
+
+    #[test]
+    fn craft_log_confirmed_suspended_with_casting_runs_immediate_infer_before_abort() {
+        let spec = test_spec();
+        let pre_finish = mk_state(&spec, 14, 11_000, 12_000, 20, 40);
+        assert!(ExpertSim::progress_gain(&pre_finish, &spec, ExpertAction::BasicSynthesis) >= 1300);
+
+        let mut m = CraftSessionMachine::new();
+        m.step(mk_open(&spec, pre_finish, false), 1_000, 1_000);
+
+        // 1st closed frame -> Suspended (closed_streak == 1)
+        let tr1 = m.step(
+            SessionInput::FrameClosed {
+                had_recent_casting: true,
+                last_top1: Some(ExpertAction::BasicSynthesis),
+                craft_log_confirmed: false,
+            },
+            1_500,
+            1_001,
+        );
+        assert_eq!(tr1.snapshot.phase, SessionPhase::Suspended);
+
+        // 2nd closed frame (closed_streak == 2 < 3!) with craft_log_confirmed=true + had_recent_casting=true
+        // MUST prioritize ImmediateWithCastingSignal and settle as Completed (terminal_inferred = true)!
+        let tr2 = m.step(
+            SessionInput::FrameClosed {
+                had_recent_casting: true,
+                last_top1: Some(ExpertAction::BasicSynthesis),
+                craft_log_confirmed: true,
+            },
+            2_050,
+            1_002,
+        );
+        assert_eq!(tr2.snapshot.phase, SessionPhase::Idle);
+        let Some(SessionPersistOp::Finalize {
+            outcome,
+            final_progress,
+            steps,
+            ..
+        }) = tr2.persist_ops.first()
+        else {
+            panic!("expected Finalize op");
+        };
+        assert_eq!(*outcome, SessionTerminalKind::Completed);
+        assert_eq!(*final_progress, spec.max_progress);
+        assert!(
+            steps
+                .last()
+                .is_some_and(|s| s.is_terminal && s.terminal_inferred)
+        );
+    }
+
+    #[test]
+    fn craft_log_confirmed_physically_terminal_in_suspended_respects_priority_one() {
+        let spec = test_spec();
+
+        // Case 1: progress >= max_progress directly in Suspended -> Completed (even without casting)
+        let mut m_done = CraftSessionMachine::new();
+        let st_mid = mk_state(&spec, 14, 11_000, 12_000, 20, 40);
+        m_done.step(mk_open(&spec, st_mid, false), 1_000, 1_000);
+        m_done.step(
+            SessionInput::FrameClosed {
+                had_recent_casting: false,
+                last_top1: None,
+                craft_log_confirmed: false,
+            },
+            1_500,
+            1_001,
+        );
+        m_done.active.as_mut().unwrap().pending.state.progress = spec.max_progress;
+        let tr_done = m_done.step(
+            SessionInput::FrameClosed {
+                had_recent_casting: false,
+                last_top1: None,
+                craft_log_confirmed: true,
+            },
+            2_000,
+            1_002,
+        );
+        assert_eq!(tr_done.snapshot.phase, SessionPhase::Idle);
+        assert!(matches!(
+            tr_done.persist_ops.as_slice(),
+            [SessionPersistOp::Finalize {
+                outcome: SessionTerminalKind::Completed,
+                ..
+            }]
+        ));
+
+        // Case 2: durability == 0 directly in Suspended -> Broken (even without casting)
+        let mut m_brk = CraftSessionMachine::new();
+        m_brk.step(mk_open(&spec, st_mid, false), 1_000, 1_000);
+        m_brk.step(
+            SessionInput::FrameClosed {
+                had_recent_casting: false,
+                last_top1: None,
+                craft_log_confirmed: false,
+            },
+            1_500,
+            1_001,
+        );
+        m_brk.active.as_mut().unwrap().pending.state.durability = 0;
+        let tr_brk = m_brk.step(
+            SessionInput::FrameClosed {
+                had_recent_casting: false,
+                last_top1: None,
+                craft_log_confirmed: true,
+            },
+            2_000,
+            1_002,
+        );
+        assert_eq!(tr_brk.snapshot.phase, SessionPhase::Idle);
+        assert!(matches!(
+            tr_brk.persist_ops.as_slice(),
+            [SessionPersistOp::Finalize {
+                outcome: SessionTerminalKind::Broken,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn craft_log_confirmed_settles_staging_finalized_and_pending_terminal_immediately() {
+        let spec = test_spec();
+
+        // 1. Staging -> Idle immediately on 1st confirmed frame
+        let mut m_stg = CraftSessionMachine::new();
+        m_stg.step(
+            mk_open(&spec, mk_state(&spec, 1, 0, 0, 60, 764), true),
+            1_000,
+            1_000,
+        );
+        assert_eq!(m_stg.phase(), SessionPhase::Staging);
+        let tr_stg = m_stg.step(
+            SessionInput::FrameClosed {
+                had_recent_casting: false,
+                last_top1: None,
+                craft_log_confirmed: true,
+            },
+            1_500,
+            1_001,
+        );
+        assert_eq!(tr_stg.snapshot.phase, SessionPhase::Idle);
+        assert!(tr_stg.persist_ops.is_empty());
+
+        // 2. Finalized -> Idle immediately on 1st confirmed frame
+        let mut m_fin = CraftSessionMachine::new();
+        m_fin.step(
+            mk_open(&spec, mk_state(&spec, 10, 9_000, 8_000, 20, 100), false),
+            1_000,
+            1_000,
+        );
+        let done_st = mk_state(&spec, 11, spec.max_progress, 8_000, 10, 100);
+        m_fin.step(mk_open(&spec, done_st, false), 2_000, 1_002);
+        m_fin.step(mk_open(&spec, done_st, false), 2_200, 1_002);
+        assert_eq!(m_fin.phase(), SessionPhase::Finalized);
+        let tr_fin = m_fin.step(
+            SessionInput::FrameClosed {
+                had_recent_casting: false,
+                last_top1: None,
+                craft_log_confirmed: true,
+            },
+            2_700,
+            1_003,
+        );
+        assert_eq!(tr_fin.snapshot.phase, SessionPhase::Idle);
+        assert!(tr_fin.persist_ops.is_empty());
+
+        // 3. PendingTerminal -> Finalize(pt.kind) + Idle immediately
+        let mut m_pt = CraftSessionMachine::new();
+        m_pt.step(
+            mk_open(&spec, mk_state(&spec, 10, 9_000, 8_000, 10, 100), false),
+            1_000,
+            1_000,
+        );
+        let brk_st = mk_state(&spec, 11, 9_000, 8_000, 0, 100);
+        m_pt.step(mk_open(&spec, brk_st, false), 2_000, 1_002);
+        assert_eq!(m_pt.phase(), SessionPhase::PendingTerminal);
+        let tr_pt = m_pt.step(
+            SessionInput::FrameClosed {
+                had_recent_casting: false,
+                last_top1: None,
+                craft_log_confirmed: true,
+            },
+            2_500,
+            1_002,
+        );
+        assert_eq!(tr_pt.snapshot.phase, SessionPhase::Idle);
+        assert!(matches!(
+            tr_pt.persist_ops.as_slice(),
+            [SessionPersistOp::Finalize {
+                outcome: SessionTerminalKind::Broken,
+                ..
+            }]
+        ));
+    }
 }

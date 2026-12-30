@@ -2291,27 +2291,27 @@ fn exhaustive_three_way_disambiguation_resolves_100pct_cosmic_expert_and_duty_ac
         ..CrafterProfile::default()
     };
 
-    let compute_recipe_key =
-        |r: &craft_session::RecipeRecord| -> Option<(DoHJob, (u32, u32, u16), bool, String)> {
-            let job = DoHJob::from_job_index(r.job_id)?;
-            let (eff_rlvl, base_dur) = if r.max_level_scaling != 0 {
-                let synced = profile.level.min(r.max_level_scaling);
-                (db.level_adjust(synced)?, 80u16)
-            } else {
-                let rec = db.rlvl(r.recipe_level)?;
-                (r.recipe_level, rec.max_durability)
-            };
-            let rlvl = db.rlvl(eff_rlvl)?;
-            let p = rlvl.max_progress * u32::from(r.progress_factor) / 100;
-            let q = rlvl.max_quality * u32::from(r.quality_factor) / 100;
-            let d = (u32::from(base_dur) * u32::from(r.durability_factor) / 100) as u16;
-            if p == 0 || d == 0 {
-                return None;
-            }
-            let compact = db.is_item_collectable(r.item_id) || r.required_quality > 0;
-            let name = db.item_name(r.item_id)?.to_string();
-            Some((job, (p, q, d), compact, name))
+    type RecipeKey = (DoHJob, (u32, u32, u16), bool, String);
+    let compute_recipe_key = |r: &craft_session::RecipeRecord| -> Option<RecipeKey> {
+        let job = DoHJob::from_job_index(r.job_id)?;
+        let (eff_rlvl, base_dur) = if r.max_level_scaling != 0 {
+            let synced = profile.level.min(r.max_level_scaling);
+            (db.level_adjust(synced)?, 80u16)
+        } else {
+            let rec = db.rlvl(r.recipe_level)?;
+            (r.recipe_level, rec.max_durability)
         };
+        let rlvl = db.rlvl(eff_rlvl)?;
+        let p = rlvl.max_progress * u32::from(r.progress_factor) / 100;
+        let q = rlvl.max_quality * u32::from(r.quality_factor) / 100;
+        let d = (u32::from(base_dur) * u32::from(r.durability_factor) / 100) as u16;
+        if p == 0 || d == 0 {
+            return None;
+        }
+        let compact = db.is_item_collectable(r.item_id) || r.required_quality > 0;
+        let name = db.item_name(r.item_id)?.to_string();
+        Some((job, (p, q, d), compact, name))
+    };
 
     let duty_hint_for = |r: &craft_session::RecipeRecord| -> DutyActionDisambiguationHint {
         if r.stellar_steady_hand_charges > 0 {

@@ -14,8 +14,9 @@ use craft_rl::{
     ExpertSolverEngine, MlpPolicyValueEvaluator, SpeedPreferenceMode,
 };
 use craft_session::{
-    COSMIC_DUTY_LIMIT_DEFAULT, CosmicDutyActionKind, CosmicDutyCraftState,
-    normal_750_recipe_preset, recipe_spec_from_id,
+    COSMIC_DUTY_LIMIT_DEFAULT, CosmicCraftDirective, CosmicCraftOutcome, CosmicDutyActionKind,
+    CosmicDutyCraftState, CosmicMissionInput, CosmicMissionMachine, CosmicMissionUiSnapshot,
+    RecipeDatabase, normal_750_recipe_preset, recipe_spec_from_id,
 };
 use craft_sim::{
     ActionOutcome, CraftCondition, CrafterProfile, DoHJob, ExpertAction, ExpertRecipeSpec,
@@ -46,6 +47,14 @@ pub enum SimScene {
     Complete,
     Broken,
     MissingHotbar,
+    /// Experimental Cosmic mission scenario: U1060 dual-box 1000-score makeup craft (Craft #2).
+    CosmicU1060,
+    /// Experimental Cosmic mission scenario: U1067 2-craft chain sharing 1 Stellar Steady Hand.
+    CosmicU1067,
+    /// Experimental Cosmic mission scenario: U1396 3-stage mastery (`【超难】`, Stage 2 1.5x).
+    CosmicU1396,
+    /// Experimental Cosmic mission scenario: mid-craft join automatic fallback to single-craft mode.
+    CosmicFallback,
 }
 
 impl SimScene {
@@ -57,6 +66,20 @@ impl SimScene {
         Self::MissingHotbar,
     ];
 
+    pub const COSMIC_MISSION_PRESETS: [Self; 4] = [
+        Self::CosmicU1060,
+        Self::CosmicU1067,
+        Self::CosmicU1396,
+        Self::CosmicFallback,
+    ];
+
+    pub const fn is_cosmic_mission_preset(self) -> bool {
+        matches!(
+            self,
+            Self::CosmicU1060 | Self::CosmicU1067 | Self::CosmicU1396 | Self::CosmicFallback
+        )
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Live => "制作中",
@@ -64,6 +87,10 @@ impl SimScene {
             Self::Complete => "满品",
             Self::Broken => "炸炉",
             Self::MissingHotbar => "缺快捷键",
+            Self::CosmicU1060 => "U1060 双箱补分",
+            Self::CosmicU1067 => "U1067 双链留备",
+            Self::CosmicU1396 => "U1396 超难3段",
+            Self::CosmicFallback => "宇宙中途回退",
         }
     }
 
@@ -74,8 +101,12 @@ impl SimScene {
             "complete" => Ok(Self::Complete),
             "broken" => Ok(Self::Broken),
             "missing-hotbar" | "missing_hotbar" => Ok(Self::MissingHotbar),
+            "cosmic-u1060" | "cosmic_u1060" => Ok(Self::CosmicU1060),
+            "cosmic-u1067" | "cosmic_u1067" => Ok(Self::CosmicU1067),
+            "cosmic-u1396" | "cosmic_u1396" => Ok(Self::CosmicU1396),
+            "cosmic-fallback" | "cosmic_fallback" => Ok(Self::CosmicFallback),
             other => Err(format!(
-                "无效的 --sim-scene 值: {other}（可选: live|idle|complete|broken|missing-hotbar）"
+                "无效的 --sim-scene 值: {other}（可选: live|idle|complete|broken|missing-hotbar|cosmic-u1060|cosmic-u1067|cosmic-u1396|cosmic-fallback）"
             )),
         }
     }
@@ -139,6 +170,7 @@ struct CachedSimSolver {
     budget_ms: u64,
     speed_sig: (bool, u32),
     collectible_goal_mode: CollectibleGoalMode,
+    duty_reserve_penalty_bits: u32,
     solver: ExpertOnlineSolver,
 }
 
@@ -153,7 +185,9 @@ pub struct SimSandbox {
     pub collectible_goal_mode: CollectibleGoalMode,
     pub cosmic_duty_limit_enabled: bool,
     pub cosmic_duty_per_craft_limit: u8,
+    pub experimental_cosmic_mission_mode: bool,
     pub cosmic_duty_state: CosmicDutyCraftState,
+    pub cosmic_mission: CosmicMissionMachine,
     cached_solver: Option<CachedSimSolver>,
     chart_points: Vec<ChartPoint>,
     steps_history: Vec<HistoryStep>,
@@ -175,7 +209,9 @@ impl SimSandbox {
             collectible_goal_mode: CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
             cosmic_duty_state: CosmicDutyCraftState::default(),
+            cosmic_mission: CosmicMissionMachine::new(),
             cached_solver: None,
             chart_points: Vec::new(),
             steps_history: Vec::new(),
@@ -234,6 +270,33 @@ impl SimSandbox {
         }
     }
 
+    fn active_cosmic_directive(&self, spec: &ExpertRecipeSpec) -> CosmicCraftDirective {
+        if !self.experimental_cosmic_mission_mode {
+            return CosmicCraftDirective::inactive();
+        }
+        let Some(rid) = spec.recipe_id else {
+            return CosmicCraftDirective::inactive();
+        };
+        self.cosmic_mission
+            .craft_directive(rid, spec.max_quality, unix_timestamp_ms())
+    }
+
+    pub fn finish_cosmic_mission(
+        &mut self,
+        profile: &CrafterProfile,
+        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        speed_pref: SpeedPreferenceMode,
+    ) -> SimFrameOutput {
+        let db = RecipeDatabase::global();
+        self.cosmic_mission.handle_input(
+            CosmicMissionInput::ManualFinish {
+                now_ms: unix_timestamp_ms(),
+            },
+            &db,
+        );
+        self.sync_config_and_resolve(profile, rl_model, speed_pref)
+    }
+
     fn solve_state(
         &mut self,
         state: &ExpertState,
@@ -242,18 +305,49 @@ impl SimSandbox {
         speed_pref: SpeedPreferenceMode,
         budget_ms: u64,
     ) -> ExpertSolveOutput {
-        let solver_state = if self.cosmic_duty_state.action_kind.is_some() {
+        let directive = self.active_cosmic_directive(spec);
+        let mut solver_state = if self.cosmic_duty_state.action_kind.is_some() {
             self.cosmic_duty_state
                 .apply_lit_as_1_to_solver_state(*state)
         } else {
             *state
         };
+        let mut eff_spec = spec.clone();
+        let mut eff_speed = speed_pref;
+        let mut reserve_pen = 0.0f32;
+        if directive.active {
+            reserve_pen = directive.duty_reserve_penalty;
+            if let Some(u) = directive.speed_pref_override {
+                eff_speed = SpeedPreferenceMode::Manual(u);
+            }
+            if let Some(tq) = directive.target_quality_override {
+                crate::runtime::apply_cosmic_target_quality_override(&mut eff_spec, tq);
+            }
+            let usable = u8::from(
+                directive.allow_duty_action
+                    && self.cosmic_duty_state.action_kind.is_some()
+                    && !self.cosmic_duty_state.action_contents_exhausted
+                    && self.cosmic_duty_state.pool_remaining() > 0,
+            );
+            match self.cosmic_duty_state.action_kind {
+                Some(CosmicDutyActionKind::StellarSteadyHand) => {
+                    solver_state.steady_hand_charges = usable;
+                    solver_state.material_miracle_charges = 0;
+                }
+                Some(CosmicDutyActionKind::MaterialMiracle) => {
+                    solver_state.material_miracle_charges = usable;
+                    solver_state.steady_hand_charges = 0;
+                }
+                None => {}
+            }
+        }
         let engine = ExpertSolverEngine::default_for_weights(rl_model.is_some());
         let model_ptr = rl_model
             .as_ref()
             .map_or(0usize, |m| Arc::as_ptr(m) as usize);
-        let speed_sig = speed_pref.signature_bits();
+        let speed_sig = eff_speed.signature_bits();
         let goal_mode = self.collectible_goal_mode;
+        let pen_bits = reserve_pen.to_bits();
         let need_rebuild = !matches!(
             &self.cached_solver,
             Some(entry)
@@ -262,6 +356,7 @@ impl SimSandbox {
                     && entry.budget_ms == budget_ms
                     && entry.speed_sig == speed_sig
                     && entry.collectible_goal_mode == goal_mode
+                    && entry.duty_reserve_penalty_bits == pen_bits
         );
         if need_rebuild {
             let seed = self.next_u64();
@@ -271,14 +366,16 @@ impl SimSandbox {
                 budget_ms,
                 speed_sig,
                 collectible_goal_mode: goal_mode,
+                duty_reserve_penalty_bits: pen_bits,
                 solver: ExpertOnlineSolver::with_engine(
                     engine,
                     rl_model,
                     ExpertSolverConfig {
                         budget_ms,
                         num_threads: crate::runtime::DEFAULT_SOLVER_THREADS,
-                        speed_preference: speed_pref,
+                        speed_preference: eff_speed,
                         collectible_goal_mode: goal_mode,
+                        duty_action_reserve_penalty: reserve_pen,
                         seed,
                         ..Default::default()
                     },
@@ -289,7 +386,7 @@ impl SimSandbox {
             .as_ref()
             .expect("sim solver initialized")
             .solver
-            .solve(&solver_state, spec)
+            .solve(&solver_state, &eff_spec)
     }
 
     fn step_sim_once(
@@ -397,7 +494,251 @@ impl SimSandbox {
                 self.rollout_to_broken(spec, rl_model, speed_pref);
                 self.build_frame_output(profile, false)
             }
+            SimScene::CosmicU1060 => {
+                self.load_cosmic_mission_scene(SimScene::CosmicU1060, profile, rl_model, speed_pref)
+            }
+            SimScene::CosmicU1067 => {
+                self.load_cosmic_mission_scene(SimScene::CosmicU1067, profile, rl_model, speed_pref)
+            }
+            SimScene::CosmicU1396 => {
+                self.load_cosmic_mission_scene(SimScene::CosmicU1396, profile, rl_model, speed_pref)
+            }
+            SimScene::CosmicFallback => self.load_cosmic_mission_scene(
+                SimScene::CosmicFallback,
+                profile,
+                rl_model,
+                speed_pref,
+            ),
         }
+    }
+
+    fn load_cosmic_mission_scene(
+        &mut self,
+        scene: SimScene,
+        profile: &CrafterProfile,
+        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        speed_pref: SpeedPreferenceMode,
+    ) -> SimFrameOutput {
+        self.experimental_cosmic_mission_mode = true;
+        self.recipe_kind = SimRecipeKind::CosmicSteadyHand;
+        self.cosmic_mission = CosmicMissionMachine::new();
+        let db = RecipeDatabase::global();
+        let now = unix_timestamp_ms();
+        let rollout_profile = ensure_endgame_stats_for_complete_preset(profile);
+
+        // Pre-seed 1 completed Gold mission in session history so the left sidebar's collapsible
+        // mission group + child craft records can be inspected immediately alongside the active run.
+        if let Some(m1392) = db.cosmic_mission(1392)
+            && let Some(r0) = m1392.recipes.first()
+        {
+            let max_q_seed = recipe_spec_from_id(r0.recipe_id, &rollout_profile)
+                .map_or(21_100, |s| s.max_quality);
+            let t0 = now.saturating_sub(420_000);
+            self.cosmic_mission
+                .handle_input(CosmicMissionInput::MissionBoardClosed { now_ms: t0 }, &db);
+            self.cosmic_mission.handle_input(
+                CosmicMissionInput::CraftOpened {
+                    recipe_id: r0.recipe_id,
+                    max_quality: max_q_seed,
+                    is_opening_step1: true,
+                    observed_duty_charges: Some(m1392.duty_action_charges),
+                    now_ms: t0 + 2_000,
+                },
+                &db,
+            );
+            self.cosmic_mission.handle_input(
+                CosmicMissionInput::CraftFinished {
+                    recipe_id: r0.recipe_id,
+                    outcome: CosmicCraftOutcome::Completed,
+                    final_quality: max_q_seed,
+                    max_quality: max_q_seed,
+                    duty_uses: 1,
+                    steps: 16,
+                    duration_ms: 36_000,
+                    observed_pool_remaining: Some(1),
+                    session_id: Some("sim_seed_m1392_1".to_string()),
+                    now_ms: t0 + 38_000,
+                },
+                &db,
+            );
+            self.cosmic_mission.handle_input(
+                CosmicMissionInput::CraftOpened {
+                    recipe_id: r0.recipe_id,
+                    max_quality: max_q_seed,
+                    is_opening_step1: true,
+                    observed_duty_charges: Some(1),
+                    now_ms: t0 + 42_000,
+                },
+                &db,
+            );
+            self.cosmic_mission.handle_input(
+                CosmicMissionInput::CraftFinished {
+                    recipe_id: r0.recipe_id,
+                    outcome: CosmicCraftOutcome::Completed,
+                    final_quality: max_q_seed,
+                    max_quality: max_q_seed,
+                    duty_uses: 1,
+                    steps: 15,
+                    duration_ms: 34_000,
+                    observed_pool_remaining: Some(0),
+                    session_id: Some("sim_seed_m1392_2".to_string()),
+                    now_ms: t0 + 76_000,
+                },
+                &db,
+            );
+        }
+
+        let target_rid = match scene {
+            SimScene::CosmicU1060 => {
+                // U1060: Craft #1 finished at 88% (760/1000) spending 1 SSH -> Craft #2 makeup (63%)
+                let rid = db
+                    .cosmic_mission(1060)
+                    .and_then(|m| m.recipes.first())
+                    .map_or(37_520, |r| r.recipe_id);
+                let spec = recipe_spec_from_id(rid, &rollout_profile)
+                    .unwrap_or_else(|| damaged_waterway_component_preset(&rollout_profile));
+                let q88 = (spec.max_quality * 88) / 100 + 1;
+                let t = now.saturating_sub(65_000);
+                self.cosmic_mission
+                    .handle_input(CosmicMissionInput::MissionBoardClosed { now_ms: t }, &db);
+                self.cosmic_mission.handle_input(
+                    CosmicMissionInput::CraftOpened {
+                        recipe_id: rid,
+                        max_quality: spec.max_quality,
+                        is_opening_step1: true,
+                        observed_duty_charges: Some(1),
+                        now_ms: t + 2_000,
+                    },
+                    &db,
+                );
+                self.cosmic_mission.handle_input(
+                    CosmicMissionInput::CraftFinished {
+                        recipe_id: rid,
+                        outcome: CosmicCraftOutcome::Completed,
+                        final_quality: q88,
+                        max_quality: spec.max_quality,
+                        duty_uses: 1,
+                        steps: 19,
+                        duration_ms: 44_000,
+                        observed_pool_remaining: Some(0),
+                        session_id: Some("sim_u1060_1".to_string()),
+                        now_ms: t + 46_000,
+                    },
+                    &db,
+                );
+                self.cosmic_mission.handle_input(
+                    CosmicMissionInput::CraftOpened {
+                        recipe_id: rid,
+                        max_quality: spec.max_quality,
+                        is_opening_step1: true,
+                        observed_duty_charges: Some(0),
+                        now_ms: now.saturating_sub(12_000),
+                    },
+                    &db,
+                );
+                rid
+            }
+            SimScene::CosmicU1067 => {
+                // U1067: 2-craft ZeroRetryChain sharing 1 SSH -> currently on Craft #1 Intermediate (conserve!)
+                let rid = db
+                    .cosmic_mission(1067)
+                    .and_then(|m| m.recipes.first())
+                    .map_or(37_530, |r| r.recipe_id);
+                let spec = recipe_spec_from_id(rid, &rollout_profile)
+                    .unwrap_or_else(|| damaged_waterway_component_preset(&rollout_profile));
+                let t = now.saturating_sub(25_000);
+                self.cosmic_mission
+                    .handle_input(CosmicMissionInput::MissionBoardClosed { now_ms: t }, &db);
+                self.cosmic_mission.handle_input(
+                    CosmicMissionInput::CraftOpened {
+                        recipe_id: rid,
+                        max_quality: spec.max_quality,
+                        is_opening_step1: true,
+                        observed_duty_charges: Some(1),
+                        now_ms: t + 2_000,
+                    },
+                    &db,
+                );
+                rid
+            }
+            SimScene::CosmicU1396 => {
+                // U1396: 3-stage Mastery3Stage -> Craft #1 cleared Stage 1 (+1000, +180s, +2 SSH) -> Stage 2 1.5x!
+                let rid = db
+                    .cosmic_mission(1396)
+                    .and_then(|m| m.recipes.first())
+                    .map_or(38_199, |r| r.recipe_id);
+                let spec = recipe_spec_from_id(rid, &rollout_profile)
+                    .unwrap_or_else(|| damaged_waterway_component_preset(&rollout_profile));
+                let t = now.saturating_sub(80_000);
+                self.cosmic_mission
+                    .handle_input(CosmicMissionInput::MissionBoardClosed { now_ms: t }, &db);
+                self.cosmic_mission.handle_input(
+                    CosmicMissionInput::CraftOpened {
+                        recipe_id: rid,
+                        max_quality: spec.max_quality,
+                        is_opening_step1: true,
+                        observed_duty_charges: Some(4),
+                        now_ms: t + 2_000,
+                    },
+                    &db,
+                );
+                self.cosmic_mission.handle_input(
+                    CosmicMissionInput::CraftFinished {
+                        recipe_id: rid,
+                        outcome: CosmicCraftOutcome::Completed,
+                        final_quality: spec.max_quality,
+                        max_quality: spec.max_quality,
+                        duty_uses: 2,
+                        steps: 18,
+                        duration_ms: 48_000,
+                        observed_pool_remaining: Some(2),
+                        session_id: Some("sim_u1396_1".to_string()),
+                        now_ms: t + 50_000,
+                    },
+                    &db,
+                );
+                self.cosmic_mission.handle_input(
+                    CosmicMissionInput::CraftOpened {
+                        recipe_id: rid,
+                        max_quality: spec.max_quality,
+                        is_opening_step1: true,
+                        observed_duty_charges: Some(4),
+                        now_ms: now.saturating_sub(15_000),
+                    },
+                    &db,
+                );
+                rid
+            }
+            _ => {
+                // CosmicFallback: mid-craft join on U1060 without armed start -> FallbackSingleCraft!
+                let rid = db
+                    .cosmic_mission(1060)
+                    .and_then(|m| m.recipes.first())
+                    .map_or(37_520, |r| r.recipe_id);
+                let spec = recipe_spec_from_id(rid, &rollout_profile)
+                    .unwrap_or_else(|| damaged_waterway_component_preset(&rollout_profile));
+                self.cosmic_mission.handle_input(
+                    CosmicMissionInput::CraftOpened {
+                        recipe_id: rid,
+                        max_quality: spec.max_quality,
+                        is_opening_step1: false,
+                        observed_duty_charges: Some(1),
+                        now_ms: now.saturating_sub(10_000),
+                    },
+                    &db,
+                );
+                rid
+            }
+        };
+
+        let spec = recipe_spec_from_id(target_rid, &rollout_profile)
+            .unwrap_or_else(|| damaged_waterway_component_preset(&rollout_profile));
+        self.rng_state = 0x7550_C053_0000_0042;
+        self.rollout_to_midgame(spec, 6, rl_model, speed_pref);
+        if scene == SimScene::CosmicU1060 {
+            let _ = self.cosmic_duty_state.sync_observed_pool_charges(0);
+        }
+        self.build_frame_output(&rollout_profile, false)
     }
 
     /// Start a brand-new craft at Step #1 for the chosen recipe kind (`ExpertWaterway` or `Normal750`).
@@ -945,6 +1286,12 @@ impl SimSandbox {
             material_miracle_charges: st.material_miracle_charges,
             material_miracle_max_charges: spec.material_miracle_charges,
             cosmic_duty_state: self.cosmic_duty_state,
+            cosmic_mission: if self.experimental_cosmic_mission_mode {
+                let dir = self.active_cosmic_directive(spec);
+                self.cosmic_mission.ui_snapshot(dir.active.then_some(dir))
+            } else {
+                CosmicMissionUiSnapshot::default()
+            },
             duty_action_layout_mode: ffprofile::DutyActionLayoutMode::Dual,
             step: st.step,
             condition: st.condition,

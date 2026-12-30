@@ -1,4 +1,6 @@
-use craft_session::COSMIC_DUTY_LIMIT_MAX;
+use craft_session::{
+    COSMIC_DUTY_LIMIT_MAX, CosmicMissionArchetype, CosmicMissionState, CosmicStarTier,
+};
 use craft_sim::DoHJob;
 use eframe::egui;
 use telemetry::HistoryOutcome;
@@ -109,6 +111,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
         ui.add_space(10.0);
     }
 
+    // 2e. Experimental slim Cosmic Mission strip (~38px, Scheme B): shown ONLY when the
+    //     experimental toggle is enabled AND a Cosmic mission is Active / Fallback / Completed.
+    if state.config.experimental_cosmic_mission_mode
+        && state.live.cosmic_mission.state.should_show_strip()
+    {
+        cosmic_mission_strip_card(ui, state, p, actions);
+        ui.add_space(8.0);
+    }
+
     // 3. Card 1 (100% Full Width): Decision Recommendations + Semantic 2-Group Strategy Bar
     decision_card(ui, state, p, actions);
 
@@ -117,6 +128,367 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
     // 4. Card 2 (100% Full Width): Pure-vector Telemetry Chart with generous vertical height
     let chart_h = (ui.available_height() - 86.0).clamp(140.0, 380.0);
     telemetry_chart_card(ui, state, chart_h, p, actions);
+}
+
+fn cosmic_mission_strip_card(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    p: Palette,
+    actions: &mut Vec<Message>,
+) {
+    let snap = &state.live.cosmic_mission;
+    let border_col = match &snap.state {
+        CosmicMissionState::Active(_) => p.accent.gamma_multiply(0.60),
+        CosmicMissionState::FallbackSingleCraft { .. } => p.warning_border,
+        CosmicMissionState::Completed(_) => p.progress.gamma_multiply(0.65),
+        _ => p.border,
+    };
+
+    egui::Frame::new()
+        .fill(p.surface)
+        .stroke(egui::Stroke::new(1.0_f32, border_col))
+        .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_CARD))
+        .inner_margin(egui::Margin::symmetric(12, 7))
+        .show(ui, |ui| {
+            let inner_w = ui.available_width();
+            ui.set_width(inner_w);
+            const STRIP_INNER_H: f32 = 24.0;
+
+            match &snap.state {
+                CosmicMissionState::Active(m) => {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(inner_w, STRIP_INNER_H),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_size(egui::vec2(inner_w, STRIP_INNER_H));
+                            ui.set_max_height(STRIP_INNER_H);
+                            ui.spacing_mut().item_spacing.x = 7.0;
+
+                            if crate::theme::chip_button(
+                                ui,
+                                "结束本轮",
+                                p.surface_alt,
+                                p.border,
+                                p.text_secondary,
+                                false,
+                            )
+                            .on_hover_text("手动结束当前宇宙任务追踪，下一场任务重新开始")
+                            .clicked()
+                            {
+                                actions.push(Message::FinishCosmicMission);
+                            }
+
+                            if let Some(ref dir) = snap.directive
+                                && !dir.decision_badge_cn.is_empty()
+                            {
+                                let (fg, bg) = if dir.target_quality_override.is_some()
+                                    || dir.speed_pref_override.is_some()
+                                {
+                                    (p.progress, p.progress_soft)
+                                } else if dir.duty_reserve_penalty > 0.0 {
+                                    (p.winrate, p.winrate_soft)
+                                } else {
+                                    (p.accent_text, p.accent_soft)
+                                };
+                                pill_badge(ui, &dir.decision_badge_cn, fg, bg)
+                                    .on_hover_text(&dir.detail_cn);
+                            }
+
+                            if let Some(kind) = m.duty_action_kind {
+                                let short_kind = match kind {
+                                    craft_session::CosmicDutyActionKind::StellarSteadyHand => "稳手",
+                                    craft_session::CosmicDutyActionKind::MaterialMiracle => "奇迹",
+                                };
+                                let pool_txt = format!(
+                                    "{short_kind} {}/{}",
+                                    m.duty_charges_left,
+                                    m.duty_charges_max_known.max(m.duty_initial_charges)
+                                );
+                                let (fg, bg) = if m.duty_charges_left > 0 {
+                                    (p.accent_text, p.accent_soft)
+                                } else {
+                                    (p.text_muted, p.surface_alt)
+                                };
+                                pill_badge(ui, &pool_txt, fg, bg).on_hover_text(format!(
+                                    "整场任务{}剩余池：{}/{}",
+                                    kind.name_cn(),
+                                    m.duty_charges_left,
+                                    m.duty_charges_max_known.max(m.duty_initial_charges)
+                                ));
+                            }
+
+                            // Compact score progress readout + mini progress bar with silver tick
+                            let target = m.display_target_score();
+                            let score_txt = if target > 0 {
+                                format!("{} / {}", m.estimated_score, target)
+                            } else {
+                                format!("{} 分", m.estimated_score)
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(score_txt)
+                                        .size(11.5)
+                                        .monospace()
+                                        .strong()
+                                        .color(p.text),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            )
+                            .on_hover_text(format!(
+                                "预计累计评价分：{}（银星 {} / 金星 {}）",
+                                m.estimated_score, m.silver_score, m.gold_score
+                            ));
+
+                            if target > 0 && inner_w >= 640.0 {
+                                let track_w = 74.0_f32;
+                                let (track_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(track_w, 6.0),
+                                    egui::Sense::hover(),
+                                );
+                                if ui.is_rect_visible(track_rect) {
+                                    let painter = ui.painter();
+                                    painter.rect_filled(
+                                        track_rect,
+                                        egui::CornerRadius::same(3),
+                                        p.surface_alt,
+                                    );
+                                    let fill_ratio =
+                                        (m.estimated_score as f32 / target as f32).clamp(0.0, 1.0);
+                                    if fill_ratio > 0.0 {
+                                        let fill_rect = egui::Rect::from_min_size(
+                                            track_rect.min,
+                                            egui::vec2(
+                                                (track_w * fill_ratio).max(3.0),
+                                                track_rect.height(),
+                                            ),
+                                        );
+                                        let fill_col = if m.star_tier() == CosmicStarTier::Gold {
+                                            p.winrate
+                                        } else {
+                                            p.accent
+                                        };
+                                        painter.rect_filled(
+                                            fill_rect,
+                                            egui::CornerRadius::same(3),
+                                            fill_col,
+                                        );
+                                    }
+                                    if m.silver_score > 0 && m.silver_score < target {
+                                        let sx = track_rect.min.x
+                                            + track_w
+                                                * (m.silver_score as f32 / target as f32)
+                                                    .clamp(0.05, 0.95);
+                                        painter.vline(
+                                            sx,
+                                            track_rect.y_range(),
+                                            egui::Stroke::new(1.5_f32, p.surface),
+                                        );
+                                    }
+                                }
+                            }
+
+                            // Remaining left space: mission tag + title + crate/stage meta
+                            let left_w = ui.available_width().max(80.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(left_w, STRIP_INNER_H),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_size(egui::vec2(left_w, STRIP_INNER_H));
+                                    ui.set_max_height(STRIP_INNER_H);
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                                    pill_badge(ui, "宇宙任务", p.accent_text, p.accent_soft);
+
+                                    let meta_txt = if m.archetype
+                                        == CosmicMissionArchetype::Mastery3Stage
+                                    {
+                                        format!(
+                                            "阶段{} · {:.1}×",
+                                            m.stage_idx + 1,
+                                            f32::from(m.stage_multiplier_pct) / 100.0
+                                        )
+                                    } else if m.total_intermediates_held() > 0 {
+                                        format!(
+                                            "剩 {} 箱 · 持半成品 {}",
+                                            m.crates_left,
+                                            m.total_intermediates_held()
+                                        )
+                                    } else {
+                                        format!("剩 {} 箱", m.crates_left)
+                                    };
+                                    let meta_w = ui.fonts_mut(|f| {
+                                        f.layout_no_wrap(
+                                            meta_txt.clone(),
+                                            egui::FontId::proportional(11.0),
+                                            p.text_muted,
+                                        )
+                                        .size()
+                                        .x
+                                    });
+                                    let title_max_w = (ui.available_width() - meta_w - 10.0).max(40.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(title_max_w, STRIP_INNER_H),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_max_width(title_max_w);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&m.mission_name)
+                                                        .size(12.2)
+                                                        .strong()
+                                                        .color(p.text),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(format!(
+                                                "{} (U{})",
+                                                m.mission_name, m.mission_id
+                                            ));
+                                        },
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(meta_txt)
+                                                .size(11.0)
+                                                .color(p.text_muted),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                },
+                            );
+                        },
+                    );
+                }
+                CosmicMissionState::FallbackSingleCraft {
+                    mission_name,
+                    reason,
+                    ..
+                } => {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(inner_w, STRIP_INNER_H),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_size(egui::vec2(inner_w, STRIP_INNER_H));
+                            ui.set_max_height(STRIP_INNER_H);
+                            ui.spacing_mut().item_spacing.x = 8.0;
+
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("下场新任务自动恢复")
+                                        .size(11.0)
+                                        .color(p.text_muted),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+
+                            let left_w = ui.available_width().max(80.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(left_w, STRIP_INNER_H),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_size(egui::vec2(left_w, STRIP_INNER_H));
+                                    ui.set_max_height(STRIP_INNER_H);
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                                    pill_badge(ui, "单炉回退", p.warning_text, p.warning_bg);
+                                    let msg = if mission_name.is_empty() {
+                                        reason.short_label_cn().to_string()
+                                    } else {
+                                        format!("{} · {}", mission_name, reason.short_label_cn())
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&msg)
+                                                .size(12.0)
+                                                .color(p.text_secondary),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(msg);
+                                },
+                            );
+                        },
+                    );
+                }
+                CosmicMissionState::Completed(c) => {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(inner_w, STRIP_INNER_H),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_size(egui::vec2(inner_w, STRIP_INNER_H));
+                            ui.set_max_height(STRIP_INNER_H);
+                            ui.spacing_mut().item_spacing.x = 7.0;
+
+                            if crate::theme::chip_button(
+                                ui,
+                                "收起",
+                                p.surface_alt,
+                                p.border,
+                                p.text_muted,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                actions.push(Message::FinishCosmicMission);
+                            }
+
+                            let (star_fg, star_bg) = match c.star_tier {
+                                CosmicStarTier::Gold => (p.winrate, p.winrate_soft),
+                                CosmicStarTier::Silver => (p.accent_text, p.accent_soft),
+                                _ => (p.progress, p.progress_soft),
+                            };
+                            let star_lbl = if c.star_tier == CosmicStarTier::None {
+                                "已结束"
+                            } else {
+                                c.star_tier.label_cn()
+                            };
+                            pill_badge(ui, star_lbl, star_fg, star_bg);
+
+                            let score_txt = if c.target_score > 0 {
+                                format!("{} / {}", c.estimated_score, c.target_score)
+                            } else {
+                                format!("{} 分", c.estimated_score)
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(score_txt)
+                                        .size(11.5)
+                                        .monospace()
+                                        .strong()
+                                        .color(p.text),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+
+                            let left_w = ui.available_width().max(80.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(left_w, STRIP_INNER_H),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_size(egui::vec2(left_w, STRIP_INNER_H));
+                                    ui.set_max_height(STRIP_INNER_H);
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                                    pill_badge(ui, "本轮完成", p.progress, p.progress_soft);
+                                    let txt = format!("{} · {} 炉", c.mission_name, c.crafts.len());
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&txt)
+                                                .size(12.0)
+                                                .strong()
+                                                .color(p.text),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(txt);
+                                },
+                            );
+                        },
+                    );
+                }
+                _ => {}
+            }
+        });
 }
 
 fn no_dat_guidance_banner(
@@ -1211,6 +1583,9 @@ fn render_cosmic_duty_limit_row(
     let has_cosmic_duty = state.live.is_crafting
         && state.live.recipe_identified
         && state.live.cosmic_duty_state.action_kind.is_some();
+    let mission_auto_managed = state.config.experimental_cosmic_mission_mode
+        && state.live.cosmic_mission.state.is_active()
+        && has_cosmic_duty;
     let limit_enabled = state.config.cosmic_duty_limit_enabled;
     let per_craft_limit = state
         .config
@@ -1227,6 +1602,49 @@ fn render_cosmic_duty_limit_row(
             ui.set_min_size(egui::vec2(inner_w, 24.0));
             ui.set_max_height(24.0);
             ui.spacing_mut().item_spacing.x = 8.0;
+
+            if mission_auto_managed {
+                if let Some(duty_kind) = duty_st.action_kind {
+                    pill_badge(
+                        ui,
+                        &format!("{} · 任务模式自动调度", duty_kind.name_cn()),
+                        p.accent_text,
+                        p.accent_soft,
+                    )
+                    .on_hover_text(
+                        "当前处于宇宙探索任务级模式，已自动接管本炉技能保留代价与放行策略（回退单炉或关闭实验开关后恢复手动单炉限制）",
+                    );
+                }
+                let pool_rem = state
+                    .live
+                    .cosmic_mission
+                    .state
+                    .active()
+                    .map_or(duty_st.pool_remaining(), |m| m.duty_charges_left);
+                let pool_max = state
+                    .live
+                    .cosmic_mission
+                    .state
+                    .active()
+                    .map_or(duty_st.recipe_max_charges, |m| {
+                        m.duty_charges_max_known.max(m.duty_initial_charges)
+                    });
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "本炉已用 {} · 任务池余 {pool_rem}/{pool_max}",
+                            duty_st.used_this_craft
+                        ))
+                        .size(11.5)
+                        .color(p.text_secondary),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
+                if duty_st.action_contents_exhausted || pool_rem == 0 {
+                    pill_badge(ui, "局内已耗尽", p.winrate, p.winrate_soft);
+                }
+                return;
+            }
 
             // 1. Enable-limit checkbox: render unchecked when `!has_cosmic_duty` without
             //    ever overwriting persisted `config.cosmic_duty_limit_enabled`.

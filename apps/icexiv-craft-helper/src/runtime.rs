@@ -17,18 +17,20 @@ use craft_rl::{
     ExpertSolverEngine, MlpPolicyValueEvaluator, SpeedPreferenceMode,
 };
 use craft_session::{
-    ActionConfidence, CosmicDutyActionKind, CosmicDutyCraftState, CraftSessionMachine,
-    DutyActionDisambiguationHint, EfficiencyCalibrationAlert, ExpertStateTracker, LimitsDecision,
-    RecipeCollisionInfo, RecipeDisambiguationHints, RecipeLimitsStabilizer,
+    ActionConfidence, CosmicCraftDirective, CosmicCraftOutcome, CosmicDutyActionKind,
+    CosmicDutyCraftState, CosmicMissionInput, CosmicMissionMachine, CosmicMissionUiSnapshot,
+    CosmicNotebookObservation, CraftSessionMachine, DutyActionDisambiguationHint,
+    EfficiencyCalibrationAlert, ExpertStateTracker, LimitsDecision, RecipeCollisionInfo,
+    RecipeDatabase, RecipeDisambiguationHints, RecipeLimitsStabilizer,
     SESSION_CLOSED_CLEAR_STREAK, SESSION_REOPEN_CHANGE_CONFIRM_STREAK,
     SESSION_REOPEN_OPENING_CONFIRM_STREAK, SessionInput, SessionPersistOp, SessionPhase,
-    SessionSnapshot, SessionTopAction, SessionTransition, identify_recipe_detailed,
-    identify_recipe_detailed_with_cp_floor, identify_recipe_from_pq_detailed,
-    is_true_opening_state, reset_observed_cp_debounce,
+    SessionSnapshot, SessionTerminalKind, SessionTopAction, SessionTransition,
+    identify_recipe_detailed, identify_recipe_detailed_with_cp_floor,
+    identify_recipe_from_pq_detailed, is_true_opening_state, reset_observed_cp_debounce,
 };
 use craft_sim::{
     CraftCondition, CraftSessionOutcome, CrafterProfile, DoHJob, ExpertAction, ExpertRecipeSpec,
-    ExpertState, damaged_waterway_component_preset, terminal_winrate,
+    ExpertState, UtilityWeights, damaged_waterway_component_preset, terminal_winrate,
 };
 use ffprofile::{
     AddonGeometryProjector, DatFileWatcher, DutyActionLayoutMode, FfxivProfileSnapshot,
@@ -49,7 +51,8 @@ use vision::{
     IconAvailabilityConfig, IconAvailabilityState, RECIPE_TITLE_HIGH_CONF_MARGIN,
     RECIPE_TITLE_HIGH_CONF_SCORE, RECIPE_TITLE_MIN_MARGIN, RECIPE_TITLE_MIN_SCORE,
     SkillDispatchTable, SynthesisFrameReader, SynthesisLayoutKind, SynthesisObservation,
-    SynthesisWindowRois, TextMatchResult,
+    SynthesisWindowRois, TextMatchResult, WksMissionBoardDebouncer, WksMissionBoardReader,
+    WksRecipeNotebookReader, WksRecipeNotebookReading,
 };
 
 use crate::app_meta::{app_platform_host_config, ffxiv_window_selector};
@@ -281,6 +284,8 @@ pub struct SharedWorkerConfig {
     pub collectible_goal_mode: CollectibleGoalMode,
     pub cosmic_duty_limit_enabled: bool,
     pub cosmic_duty_per_craft_limit: u8,
+    pub experimental_cosmic_mission_mode: bool,
+    pub cosmic_mission_finish_seq: u64,
     pub calibration: GeometryCalibration,
     pub capture_backend_preference: CaptureBackendPreference,
     pub snapshot: Option<FfxivProfileSnapshot>,
@@ -316,6 +321,7 @@ pub struct RuntimeSamplePayload {
     #[allow(dead_code)]
     pub duty_steady_hand: Option<DutySteadyHandObservation>,
     pub cosmic_duty_state: CosmicDutyCraftState,
+    pub cosmic_mission_snapshot: CosmicMissionUiSnapshot,
     /// True once a real recipe has been pinned or identified from live observation limits
     /// (prevents cold-start placeholder specs from ever leaking into solver or UI).
     pub recipe_identified: bool,
@@ -392,6 +398,8 @@ struct SolveConfigSignature {
     solver_engine: ExpertSolverEngine,
     speed_pref_bits: (bool, u32),
     collectible_goal_mode: CollectibleGoalMode,
+    duty_reserve_penalty_bits: u32,
+    cosmic_target_quality_override: Option<u32>,
     model_rev: u64,
     solver_rev: u64,
 }
@@ -402,6 +410,7 @@ struct CachedOnlineSolver {
     budget_ms: u64,
     speed_sig: (bool, u32),
     collectible_goal_mode: CollectibleGoalMode,
+    duty_reserve_penalty_bits: u32,
     solver: ExpertOnlineSolver,
 }
 
@@ -575,6 +584,12 @@ pub struct LiveCopilotPipeline {
     last_duty_action_mode: DutyActionLayoutMode,
     cosmic_duty_state: CosmicDutyCraftState,
     cosmic_duty_recipe_key: Option<(Option<u32>, Option<CosmicDutyActionKind>, u8)>,
+    cosmic_mission: CosmicMissionMachine,
+    cosmic_mission_board_debouncer: WksMissionBoardDebouncer,
+    last_experimental_cosmic_mode: bool,
+    last_cosmic_mission_finish_seq: u64,
+    cosmic_craft_opened_announced: bool,
+    cosmic_craft_opened_ms: u64,
     specialist_debouncer: SpecialistAvailabilityDebouncer,
     need_specialist_baseline_reset: bool,
     stop_flag: Option<Arc<AtomicBool>>,
@@ -624,6 +639,12 @@ impl LiveCopilotPipeline {
             last_duty_action_mode: DutyActionLayoutMode::Dual,
             cosmic_duty_state: CosmicDutyCraftState::default(),
             cosmic_duty_recipe_key: None,
+            cosmic_mission: CosmicMissionMachine::new(),
+            cosmic_mission_board_debouncer: WksMissionBoardDebouncer::default(),
+            last_experimental_cosmic_mode: false,
+            last_cosmic_mission_finish_seq: 0,
+            cosmic_craft_opened_announced: false,
+            cosmic_craft_opened_ms: 0,
             specialist_debouncer: SpecialistAvailabilityDebouncer::default(),
             need_specialist_baseline_reset: false,
             stop_flag: None,
@@ -643,6 +664,101 @@ impl LiveCopilotPipeline {
     #[allow(dead_code)]
     pub fn cosmic_duty_state(&self) -> CosmicDutyCraftState {
         self.cosmic_duty_state
+    }
+
+    #[allow(dead_code)]
+    pub fn cosmic_mission_machine(&self) -> &CosmicMissionMachine {
+        &self.cosmic_mission
+    }
+
+    /// Out-of-craft Cosmic Exploration vision hook (invoked ONLY when
+    /// `experimental_cosmic_mission_mode == true` AND `!synthesis_window_open`, zero in-craft cost).
+    pub fn ingest_cosmic_out_of_craft(
+        &mut self,
+        mission_board_open: bool,
+        notebook: Option<&WksRecipeNotebookReading>,
+        job: DoHJob,
+        now_ms: u64,
+    ) {
+        let db = RecipeDatabase::global();
+        if self.cosmic_mission_board_debouncer.observe(mission_board_open) {
+            self.cosmic_mission
+                .handle_input(CosmicMissionInput::MissionBoardClosed { now_ms }, &db);
+        }
+        if let Some(nb) = notebook
+            && let Some(obs) = resolve_cosmic_notebook_observation(nb, job, &db)
+        {
+            self.cosmic_mission
+                .handle_input(CosmicMissionInput::NotebookObserved { obs, now_ms }, &db);
+        }
+        self.cosmic_mission
+            .handle_input(CosmicMissionInput::Tick { now_ms }, &db);
+    }
+
+    fn build_cosmic_mission_ui_snapshot(
+        &self,
+        enabled: bool,
+        now_ms: u64,
+    ) -> CosmicMissionUiSnapshot {
+        if !enabled {
+            return CosmicMissionUiSnapshot::default();
+        }
+        let directive = if self.recipe_initialized
+            && let Some(rid) = self.tracker.spec().recipe_id
+        {
+            let d = self
+                .cosmic_mission
+                .craft_directive(rid, self.tracker.spec().max_quality, now_ms);
+            d.active.then_some(d)
+        } else {
+            None
+        };
+        self.cosmic_mission.ui_snapshot(directive)
+    }
+
+    fn apply_cosmic_mission_finalized_ops(&mut self, ops: &[SessionPersistOp], now_ms: u64) {
+        let db = RecipeDatabase::global();
+        for op in ops {
+            if let SessionPersistOp::Finalize {
+                session_id,
+                outcome,
+                spec,
+                final_state,
+                total_steps,
+                ..
+            } = op
+            {
+                if let Some(rid) = spec.recipe_id
+                    && db.cosmic_mission_for_recipe(rid).is_some()
+                {
+                    let cosmic_outcome = match outcome {
+                        SessionTerminalKind::Completed => CosmicCraftOutcome::Completed,
+                        SessionTerminalKind::Broken => CosmicCraftOutcome::Failed,
+                        SessionTerminalKind::Aborted => CosmicCraftOutcome::Aborted,
+                    };
+                    let duty_uses = self.cosmic_duty_state.used_this_craft;
+                    let duration_ms = now_ms.saturating_sub(self.cosmic_craft_opened_ms);
+                    self.cosmic_mission.handle_input(
+                        CosmicMissionInput::CraftFinished {
+                            recipe_id: rid,
+                            outcome: cosmic_outcome,
+                            final_quality: final_state.quality,
+                            max_quality: spec.max_quality,
+                            duty_uses,
+                            steps: *total_steps,
+                            duration_ms,
+                            observed_pool_remaining: self
+                                .cosmic_duty_state
+                                .observed_pool_remaining,
+                            session_id: Some(session_id.clone()),
+                            now_ms,
+                        },
+                        &db,
+                    );
+                }
+                self.cosmic_craft_opened_announced = false;
+            }
+        }
     }
 
     fn cosmic_duty_recipe_key_for_spec(
@@ -963,6 +1079,7 @@ impl LiveCopilotPipeline {
         self.locked_recipe_lookup = None;
         self.clear_recipe_disambiguation();
         self.clear_cosmic_duty_budget();
+        self.cosmic_craft_opened_announced = false;
         self.session_observed_max_cp = None;
         reset_observed_cp_debounce();
         self.last_used_pinned_spec = false;
@@ -1341,8 +1458,40 @@ impl LiveCopilotPipeline {
             if tr.snapshot.finished_session.is_some() {
                 preflight_finished_session = tr.snapshot.finished_session;
             }
+            self.cosmic_craft_opened_announced = false;
             forced_resolve = true;
             session_reset_this_frame = true;
+        }
+
+        if !cfg.experimental_cosmic_mission_mode {
+            if self.last_experimental_cosmic_mode {
+                let db = RecipeDatabase::global();
+                self.cosmic_mission
+                    .handle_input(CosmicMissionInput::Reset, &db);
+                self.cosmic_mission_board_debouncer.reset();
+                self.cosmic_craft_opened_announced = false;
+                self.last_experimental_cosmic_mode = false;
+                self.reset_solver_search_cache();
+                self.cached_solve = None;
+                self.cached_solve_step = None;
+                self.last_solve_cfg_sig = None;
+                forced_resolve = true;
+            }
+        } else {
+            if !self.last_experimental_cosmic_mode {
+                self.last_experimental_cosmic_mode = true;
+                self.cosmic_craft_opened_announced = false;
+                self.last_solve_cfg_sig = None;
+                forced_resolve = true;
+            }
+            if cfg.cosmic_mission_finish_seq != self.last_cosmic_mission_finish_seq {
+                self.last_cosmic_mission_finish_seq = cfg.cosmic_mission_finish_seq;
+                let db = RecipeDatabase::global();
+                self.cosmic_mission
+                    .handle_input(CosmicMissionInput::ManualFinish { now_ms: ts_ms }, &db);
+                self.last_solve_cfg_sig = None;
+                forced_resolve = true;
+            }
         }
 
         let job_switched = self.last_job.is_some_and(|prev| prev != cfg.job);
@@ -1396,6 +1545,10 @@ impl LiveCopilotPipeline {
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand: None,
                 cosmic_duty_state: self.cosmic_duty_state,
+                cosmic_mission_snapshot: self.build_cosmic_mission_ui_snapshot(
+                    cfg.experimental_cosmic_mission_mode,
+                    ts_ms,
+                ),
                 recipe_identified: self.recipe_initialized,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
@@ -1508,6 +1661,12 @@ impl LiveCopilotPipeline {
             let mut persist_ops = preflight_persist_ops;
             persist_ops.extend(tr.persist_ops);
             let finished_session = tr.snapshot.finished_session.or(preflight_finished_session);
+            if cfg.experimental_cosmic_mission_mode {
+                self.apply_cosmic_mission_finalized_ops(&persist_ops, ts_ms);
+                if tr.snapshot.phase == SessionPhase::Idle {
+                    self.cosmic_craft_opened_announced = false;
+                }
+            }
 
             return Ok(RuntimeSamplePayload {
                 backend_name: backend_name.to_string(),
@@ -1528,6 +1687,10 @@ impl LiveCopilotPipeline {
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand: None,
                 cosmic_duty_state: self.cosmic_duty_state,
+                cosmic_mission_snapshot: self.build_cosmic_mission_ui_snapshot(
+                    cfg.experimental_cosmic_mission_mode,
+                    ts_ms,
+                ),
                 recipe_identified: self.recipe_initialized,
                 spec: self.tracker.spec().clone(),
                 tracked_state: tracked_state_out,
@@ -1725,6 +1888,10 @@ impl LiveCopilotPipeline {
                         duty_action_layout_mode: self.last_duty_action_mode,
                         duty_steady_hand: None,
                         cosmic_duty_state: self.cosmic_duty_state,
+                        cosmic_mission_snapshot: self.build_cosmic_mission_ui_snapshot(
+                            cfg.experimental_cosmic_mission_mode,
+                            ts_ms,
+                        ),
                         recipe_identified: self.recipe_initialized,
                         spec: self.tracker.spec().clone(),
                         tracked_state: *self.tracker.state(),
@@ -1803,6 +1970,10 @@ impl LiveCopilotPipeline {
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand,
                 cosmic_duty_state: self.cosmic_duty_state,
+                cosmic_mission_snapshot: self.build_cosmic_mission_ui_snapshot(
+                    cfg.experimental_cosmic_mission_mode,
+                    ts_ms,
+                ),
                 recipe_identified: self.recipe_initialized,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
@@ -2124,6 +2295,10 @@ impl LiveCopilotPipeline {
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand,
                 cosmic_duty_state: CosmicDutyCraftState::default(),
+                cosmic_mission_snapshot: self.build_cosmic_mission_ui_snapshot(
+                    cfg.experimental_cosmic_mission_mode,
+                    ts_ms,
+                ),
                 recipe_identified: false,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
@@ -2731,6 +2906,64 @@ impl LiveCopilotPipeline {
             }
         }
 
+        // 4.5. Sync experimental Cosmic Mission state machine before solving (zero cost when OFF).
+        let cosmic_directive = if cfg.experimental_cosmic_mission_mode {
+            let db = RecipeDatabase::global();
+            if self.recipe_initialized {
+                let spec_ref = self.tracker.spec();
+                let st_ref = self.tracker.state();
+                if !self.cosmic_craft_opened_announced {
+                    self.cosmic_craft_opened_announced = true;
+                    self.cosmic_craft_opened_ms = ts_ms;
+                    if let Some(rid) = spec_ref.recipe_id
+                        && db.cosmic_mission_for_recipe(rid).is_some()
+                    {
+                        let is_opening_step1 = st_ref.step <= 1 && st_ref.progress == 0;
+                        self.cosmic_mission.handle_input(
+                            CosmicMissionInput::CraftOpened {
+                                recipe_id: rid,
+                                max_quality: spec_ref.max_quality,
+                                is_opening_step1,
+                                observed_duty_charges: self
+                                    .cosmic_duty_state
+                                    .observed_pool_remaining,
+                                now_ms: ts_ms,
+                            },
+                            &db,
+                        );
+                    } else {
+                        self.cosmic_mission.handle_input(
+                            CosmicMissionInput::NonCosmicCraftOpened { now_ms: ts_ms },
+                            &db,
+                        );
+                    }
+                }
+                if let Some(kind) = self.cosmic_duty_state.action_kind {
+                    self.cosmic_mission.handle_input(
+                        CosmicMissionInput::CraftDutyUsed {
+                            kind,
+                            uses_this_craft: self.cosmic_duty_state.used_this_craft,
+                            observed_pool_remaining: self
+                                .cosmic_duty_state
+                                .observed_pool_remaining,
+                            now_ms: ts_ms,
+                        },
+                        &db,
+                    );
+                }
+                if let Some(rid) = spec_ref.recipe_id {
+                    self.cosmic_mission
+                        .craft_directive(rid, spec_ref.max_quality, ts_ms)
+                } else {
+                    CosmicCraftDirective::inactive()
+                }
+            } else {
+                CosmicCraftDirective::inactive()
+            }
+        } else {
+            CosmicCraftDirective::inactive()
+        };
+
         // 5. Solve with `RL-PUCT` (`ExpertSolverEngine::RlPuct`), gracefully falling back to `HeuristicMcts`.
         let effective_engine = ExpertSolverEngine::default_for_weights(rl_model.is_some());
         let budget_ms = if rl_model.is_some() {
@@ -2742,6 +2975,31 @@ impl LiveCopilotPipeline {
         let conditions_mask = cur_spec.conditions.source_flag.unwrap_or(0);
         let eff_tiers = cur_spec.effective_quality_tiers();
         let eff_weights = cur_spec.effective_utility_weights().as_array();
+        let effective_duty_usable_for_solver = if cosmic_directive.active {
+            cosmic_directive.allow_duty_action
+                && self.cosmic_duty_state.action_kind.is_some()
+                && !self.cosmic_duty_state.action_contents_exhausted
+                && self.cosmic_duty_state.pool_remaining() > 0
+        } else {
+            self.cosmic_duty_state.effective_usable()
+        };
+        let effective_reserve_penalty = if cosmic_directive.active {
+            cosmic_directive.duty_reserve_penalty
+        } else {
+            0.0
+        };
+        let effective_speed_preference = if cosmic_directive.active
+            && let Some(u) = cosmic_directive.speed_pref_override
+        {
+            SpeedPreferenceMode::Manual(u)
+        } else {
+            cfg.speed_preference
+        };
+        let effective_target_quality_override = if cosmic_directive.active {
+            cosmic_directive.target_quality_override
+        } else {
+            None
+        };
         let cfg_sig = SolveConfigSignature {
             max_progress: cur_spec.max_progress,
             max_quality: cur_spec.max_quality,
@@ -2755,7 +3013,7 @@ impl LiveCopilotPipeline {
             recipe_job_level: cur_spec.recipe_job_level,
             stellar_steady_hand_charges: cur_spec.stellar_steady_hand_charges,
             material_miracle_charges: cur_spec.material_miracle_charges,
-            effective_duty_usable: self.cosmic_duty_state.effective_usable(),
+            effective_duty_usable: effective_duty_usable_for_solver,
             is_expert: cur_spec.is_expert,
             is_collectable: cur_spec.is_collectable,
             specialist: cur_spec.specialist,
@@ -2768,8 +3026,10 @@ impl LiveCopilotPipeline {
                 eff_weights[3].to_bits(),
             ],
             solver_engine: effective_engine,
-            speed_pref_bits: cfg.speed_preference.signature_bits(),
+            speed_pref_bits: effective_speed_preference.signature_bits(),
             collectible_goal_mode: cfg.collectible_goal_mode,
+            duty_reserve_penalty_bits: effective_reserve_penalty.to_bits(),
+            cosmic_target_quality_override: effective_target_quality_override,
             model_rev: cfg.model_rev,
             solver_rev: cfg.solver_rev,
         };
@@ -2781,14 +3041,32 @@ impl LiveCopilotPipeline {
             && (state_changed || self.cached_solve.is_none() || cfg_changed || forced_resolve)
         {
             let raw_state_copy = *self.tracker.state();
-            let state_copy = self
+            let mut state_copy = self
                 .cosmic_duty_state
                 .apply_lit_as_1_to_solver_state(raw_state_copy);
-            let spec_copy = self.tracker.spec().clone();
+            if cosmic_directive.active {
+                let usable = u8::from(effective_duty_usable_for_solver);
+                match self.cosmic_duty_state.action_kind {
+                    Some(CosmicDutyActionKind::StellarSteadyHand) => {
+                        state_copy.steady_hand_charges = usable;
+                        state_copy.material_miracle_charges = 0;
+                    }
+                    Some(CosmicDutyActionKind::MaterialMiracle) => {
+                        state_copy.material_miracle_charges = usable;
+                        state_copy.steady_hand_charges = 0;
+                    }
+                    None => {}
+                }
+            }
+            let mut spec_copy = self.tracker.spec().clone();
+            if let Some(tq) = effective_target_quality_override {
+                apply_cosmic_target_quality_override(&mut spec_copy, tq);
+            }
             if let Some(cb) = on_solve_start {
                 cb(state_copy.step);
             }
-            let speed_sig = cfg.speed_preference.signature_bits();
+            let speed_sig = effective_speed_preference.signature_bits();
+            let pen_bits = effective_reserve_penalty.to_bits();
             let need_rebuild = !matches!(
                 &self.cached_solver,
                 Some(entry)
@@ -2797,6 +3075,7 @@ impl LiveCopilotPipeline {
                         && entry.budget_ms == budget_ms
                         && entry.speed_sig == speed_sig
                         && entry.collectible_goal_mode == cfg.collectible_goal_mode
+                        && entry.duty_reserve_penalty_bits == pen_bits
             );
             if need_rebuild {
                 self.cached_solver = Some(CachedOnlineSolver {
@@ -2805,14 +3084,16 @@ impl LiveCopilotPipeline {
                     budget_ms,
                     speed_sig,
                     collectible_goal_mode: cfg.collectible_goal_mode,
+                    duty_reserve_penalty_bits: pen_bits,
                     solver: ExpertOnlineSolver::with_engine(
                         effective_engine,
                         rl_model,
                         ExpertSolverConfig {
                             budget_ms,
                             num_threads: DEFAULT_SOLVER_THREADS,
-                            speed_preference: cfg.speed_preference,
+                            speed_preference: effective_speed_preference,
                             collectible_goal_mode: cfg.collectible_goal_mode,
+                            duty_action_reserve_penalty: effective_reserve_penalty,
                             ..Default::default()
                         },
                     ),
@@ -2950,6 +3231,9 @@ impl LiveCopilotPipeline {
             persist_ops = preflight_persist_ops;
         }
         let finished_session = finished_session.or(preflight_finished_session);
+        if cfg.experimental_cosmic_mission_mode {
+            self.apply_cosmic_mission_finalized_ops(&persist_ops, ts_ms);
+        }
 
         Ok(RuntimeSamplePayload {
             backend_name: backend_name.to_string(),
@@ -2970,6 +3254,10 @@ impl LiveCopilotPipeline {
             duty_action_layout_mode: self.last_duty_action_mode,
             duty_steady_hand,
             cosmic_duty_state: self.cosmic_duty_state,
+            cosmic_mission_snapshot: self.build_cosmic_mission_ui_snapshot(
+                cfg.experimental_cosmic_mission_mode,
+                ts_ms,
+            ),
             recipe_identified: self.recipe_initialized,
             spec: sp,
             tracked_state: st,
@@ -3032,6 +3320,10 @@ impl LiveCopilotPipeline {
             duty_action_layout_mode: self.last_duty_action_mode,
             duty_steady_hand,
             cosmic_duty_state: self.cosmic_duty_state,
+            cosmic_mission_snapshot: self.build_cosmic_mission_ui_snapshot(
+                self.last_experimental_cosmic_mode,
+                unix_timestamp_ms(),
+            ),
             recipe_identified: self.recipe_initialized,
             spec: self.tracker.spec().clone(),
             tracked_state: *self.tracker.state(),
@@ -4200,6 +4492,10 @@ fn run_worker_loop(
         .as_ref()
         .map(|snap| CraftLogReader::from_profile_snapshot(snap, init_cfg.calibration, 1.0))
         .unwrap_or_default();
+    let mut wks_mission_board_reader = local_snapshot
+        .as_ref()
+        .map(|snap| WksMissionBoardReader::from_profile_snapshot(snap, init_cfg.calibration, 1.0))
+        .unwrap_or_default();
     let mut applied_snapshot_rev = init_cfg.snapshot_rev;
     let mut applied_job = init_cfg.job;
     let mut dat_watcher = attach_dat_watcher(local_snapshot.as_ref(), &wake);
@@ -4251,8 +4547,10 @@ fn run_worker_loop(
             local_snapshot = cfg.snapshot.clone();
             if let Some(ref snap) = local_snapshot {
                 craft_log_reader.update_from_snapshot(snap, cfg.calibration, 1.0);
+                wks_mission_board_reader.update_from_snapshot(snap, cfg.calibration, 1.0);
             } else {
                 craft_log_reader = CraftLogReader::default();
+                wks_mission_board_reader = WksMissionBoardReader::default();
             }
             applied_snapshot_rev = cfg.snapshot_rev;
             dat_watcher = attach_dat_watcher(local_snapshot.as_ref(), &wake);
@@ -4294,6 +4592,7 @@ fn run_worker_loop(
             last_calibration = cfg.calibration;
             reader.reset_live_offset();
             craft_log_reader.set_calibration(cfg.calibration);
+            wks_mission_board_reader.set_calibration(cfg.calibration);
         }
         let (_, _, eff_cp) = cfg.profile.effective_stats();
         reader.known_max_cp = Some(u32::from(eff_cp));
@@ -4328,6 +4627,7 @@ fn run_worker_loop(
             if dat_reloaded {
                 reader.reset_live_offset();
                 craft_log_reader.update_addon_and_cfg(snap.addon.clone(), snap.cfg.clone());
+                wks_mission_board_reader.update_addon_and_cfg(snap.addon.clone(), snap.cfg.clone());
                 gcd_detector_key = None;
                 let _ = send_worker_update(
                     &tx,
@@ -4775,16 +5075,39 @@ fn run_worker_loop(
         };
 
         let synthesis_window_open = read_out.observation.window_open;
+        let sample_now_ms = unix_timestamp_ms();
+        // Experimental Cosmic Exploration out-of-craft observers (WKSMission presence +
+        // WKSRecipeNotebook opportunistic inventory): strictly 0.00 ms when toggle is OFF
+        // or while Synthesis is open!
+        let mut wks_notebook_detected_open = false;
+        if cfg.experimental_cosmic_mission_mode && !synthesis_window_open {
+            wks_mission_board_reader.set_calibration(cfg.calibration);
+            wks_mission_board_reader.set_buffer_to_game_scale(buffer_to_game_scale);
+            craft_log_reader.set_calibration(cfg.calibration);
+            craft_log_reader.set_buffer_to_game_scale(buffer_to_game_scale);
+            let board_open = wks_mission_board_reader.detect_open(&captured.image).is_some();
+            let nb_reading =
+                WksRecipeNotebookReader::detect_and_read(&craft_log_reader, &captured.image);
+            wks_notebook_detected_open = nb_reading.is_some();
+            pipeline.ingest_cosmic_out_of_craft(
+                board_open,
+                nb_reading.as_ref(),
+                cfg.job,
+                sample_now_ms,
+            );
+        }
+
         // Zero steady-state overhead gate: ONLY run CraftLogReader when synthesis window is
         // closed AND the session is not already Idle (0.00 ms during active craft & idle).
-        let craft_log_open =
-            if !synthesis_window_open && pipeline.session_phase() != SessionPhase::Idle {
-                craft_log_reader.set_calibration(cfg.calibration);
-                craft_log_reader.set_buffer_to_game_scale(buffer_to_game_scale);
-                craft_log_reader.detect_open(&captured.image).is_some()
-            } else {
-                false
-            };
+        let craft_log_open = if wks_notebook_detected_open {
+            true
+        } else if !synthesis_window_open && pipeline.session_phase() != SessionPhase::Idle {
+            craft_log_reader.set_calibration(cfg.calibration);
+            craft_log_reader.set_buffer_to_game_scale(buffer_to_game_scale);
+            craft_log_reader.detect_open(&captured.image).is_some()
+        } else {
+            false
+        };
 
         match pipeline.ingest_sample_with_full_observations_and_craft_log(
             captured.backend_name.as_ref(),
@@ -4808,7 +5131,7 @@ fn run_worker_loop(
             None,
             &cfg,
             rl_eval,
-            unix_timestamp_ms(),
+            sample_now_ms,
             Some(&on_solve_start),
         ) {
             Ok(mut payload) => {
@@ -4895,6 +5218,84 @@ fn run_worker_loop(
         );
     }
     capturer.disconnect();
+}
+
+/// Cross-validate a [`WksRecipeNotebookReading`] (`N22` difficulty, `N25` durability, `N30` max_quality)
+/// against [`RecipeDatabase`] Cosmic recipes (never relying on `N19/N28` which the post-accept blue
+/// splash banner sweeps across!) to produce a structured [`CosmicNotebookObservation`].
+pub(crate) fn resolve_cosmic_notebook_observation(
+    nb: &WksRecipeNotebookReading,
+    job: DoHJob,
+    db: &RecipeDatabase,
+) -> Option<CosmicNotebookObservation> {
+    let job_idx = job.job_index();
+    let mut job_matches: Vec<(u16, u32)> = Vec::new();
+    let mut any_matches: Vec<(u16, u32)> = Vec::new();
+
+    for r in db.recipes() {
+        let Some(mission_id) = r.cosmic_mission_id else {
+            continue;
+        };
+        let Some(rl) = db.rlvl(r.recipe_level) else {
+            continue;
+        };
+        let max_p = (rl.max_progress * u32::from(r.progress_factor)) / 100;
+        let max_d = ((u32::from(rl.max_durability) * u32::from(r.durability_factor)) / 100) as u16;
+        let max_q = (rl.max_quality * u32::from(r.quality_factor)) / 100;
+        if max_p == nb.difficulty && max_d == nb.durability && (nb.max_quality == 0 || max_q == nb.max_quality) {
+            if r.job_id == job_idx {
+                job_matches.push((mission_id, r.id));
+            }
+            any_matches.push((mission_id, r.id));
+        }
+    }
+
+    let chosen = if job_matches.len() == 1 {
+        job_matches[0]
+    } else if !job_matches.is_empty() {
+        // If multiple recipes in the same job share (P, Q, D), only accept if they all belong
+        // to the same mission (or if craftable/held uniquely disambiguates).
+        let first_m = job_matches[0].0;
+        if job_matches.iter().all(|&(m, _)| m == first_m) {
+            job_matches[0]
+        } else {
+            return None;
+        }
+    } else if any_matches.len() == 1 {
+        any_matches[0]
+    } else {
+        return None;
+    };
+
+    Some(CosmicNotebookObservation {
+        mission_id: chosen.0,
+        recipe_id: chosen.1,
+        craftable_count: nb.craftable_count,
+        held_nq: nb.held_nq,
+        held_hq_or_collectable: nb.held_hq_or_collectable,
+        material_req_per_craft: nb.material_req_per_craft,
+        material_owned_nq: nb.material_owned_nq,
+        material_owned_hq: nb.material_owned_hq,
+        material_self_consistent: nb.material_self_consistent,
+        observed_duty_charges: None,
+    })
+}
+
+/// Apply an automatic Cosmic mission makeup quality target `target_q < spec.max_quality`
+/// onto a local copy of [`ExpertRecipeSpec`] right at the solver-input boundary.
+pub(crate) fn apply_cosmic_target_quality_override(spec: &mut ExpertRecipeSpec, target_q: u32) {
+    if spec.max_quality == 0 || target_q >= spec.max_quality {
+        return;
+    }
+    if target_q == 0 {
+        spec.target_quality = None;
+        spec.quality_tiers = [0, 0, 0];
+        spec.utility_weights = UtilityWeights::pure_completion();
+    } else {
+        spec.target_quality = Some(target_q);
+        spec.quality_tiers = [target_q, target_q, target_q];
+        spec.utility_weights = UtilityWeights::hard_threshold();
+    }
 }
 
 #[cfg(test)]
@@ -4990,6 +5391,8 @@ mod specialist_availability_tests {
             collectible_goal_mode: CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: CaptureBackendPreference::Auto,
             snapshot: None,
@@ -7633,6 +8036,8 @@ mod specialist_availability_tests {
             collectible_goal_mode: CollectibleGoalMode::default(),
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: CaptureBackendPreference::Auto,
             snapshot: None,

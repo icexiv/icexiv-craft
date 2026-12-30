@@ -308,6 +308,11 @@ impl<'a> AddonGeometryProjector<'a> {
         self.project_addon("WKSRecipeNotebook")
     }
 
+    /// 投影宇宙探索任务板窗口（`WKSMission`，`ADDON.DAT` CRC32 `0x968b3803`，逻辑基准 `990 × 642`）像素框
+    pub fn project_wks_mission_window(&self) -> Option<PixelRect> {
+        self.project_addon("WKSMission")
+    }
+
     /// 投影任务指令悬浮控件（`_ActionContents`，逻辑基准 `180 × 120`）像素框
     pub fn project_action_contents_window(&self) -> Option<PixelRect> {
         self.project_addon("_ActionContents")

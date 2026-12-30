@@ -7,6 +7,7 @@
 //! - Offline/local FFXIV recipe reverse-lookup from observed `(max_progress, max_quality, max_durability)`
 
 pub mod cosmic;
+pub mod cosmic_mission;
 pub mod recipe_db;
 #[cfg(feature = "vision")]
 pub mod recipe_lookup;
@@ -22,6 +23,14 @@ pub use cosmic::{
     max_single_craft_score, min_quality_for_target_score, score_collectable, score_collectable_pct,
     score_normal_hq, score_required_quality, score_single_craft,
     score_single_craft_with_multiplier,
+};
+pub use cosmic_mission::{
+    ActiveCosmicMission, COSMIC_COLLECTABLE_TARGET_SAFETY_MARGIN_PCT,
+    COSMIC_MISSION_BOARD_ARM_TTL_MS, COSMIC_MISSION_HISTORY_LIMIT,
+    COSMIC_MISSION_IDLE_TIMEOUT_MS, CompletedCosmicMission, CosmicActiveCraftStub,
+    CosmicCraftDirective, CosmicCraftOutcome, CosmicFallbackReason, CosmicMissionCraftRecord,
+    CosmicMissionInput, CosmicMissionMachine, CosmicMissionState, CosmicMissionUiSnapshot,
+    CosmicNotebookObservation, CosmicRecipeProgress, CosmicStarTier,
 };
 pub use recipe_db::{
     DohToolRecord, ItemRecord, MATERIAL_MIRACLE_ACTION_ID, RecipeDatabase, RecipeDbError,

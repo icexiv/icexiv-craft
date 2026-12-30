@@ -46,6 +46,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
             ui.add_space(10.0);
             telemetry_card(ui, state, p, actions);
             ui.add_space(10.0);
+            experimental_features_card(ui, state, p, actions);
+            ui.add_space(10.0);
             advanced_debug_and_api_card(ui, state, p, actions);
         }
     }
@@ -2209,6 +2211,65 @@ fn format_ui_version(version: &str) -> String {
 }
 
 // ── Tab 4: 记录与高级 ──────────────────────────────────────────────────────────────────
+
+fn experimental_features_card(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    p: Palette,
+    actions: &mut Vec<Message>,
+) {
+    let enabled = state.config.experimental_cosmic_mission_mode;
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("实验性功能")
+                        .size(14.0)
+                        .strong()
+                        .color(p.text),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
+            );
+            if enabled {
+                pill_badge(ui, "已开启", p.winrate, p.winrate_soft);
+            } else {
+                pill_badge(ui, "默认关闭", p.text_muted, p.surface_alt);
+            }
+        });
+
+        ui.add_space(7.0);
+        if toggle_switch(
+            ui,
+            "settings_experimental_cosmic_mission_mode",
+            enabled,
+            "宇宙探索任务级模式（实验性）",
+            p,
+        )
+        .clicked()
+        {
+            actions.push(Message::SetExperimentalCosmicMissionMode(!enabled));
+        }
+
+        ui.add_space(7.0);
+        alt_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 3.0;
+            for line in [
+                "• 开启后按整场宇宙任务追踪材料、评分与技能池，自动决定每炉是否使用宇宙技能与目标品质；",
+                "• 需在接任务前保持助手开启；若中途开启、漏帧脱轨或状态不完整，将自动回退至默认单炉模式；",
+                "• 不读取透明目的列表（_ToDoList），也不要求手动打开「当前任务」窗口。",
+            ] {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(line).size(11.5).color(p.text_secondary))
+                        .wrap(),
+                );
+            }
+        });
+    });
+}
 
 fn history_storage_card(
     ui: &mut egui::Ui,

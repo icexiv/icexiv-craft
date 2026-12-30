@@ -4,6 +4,10 @@ pub mod settings;
 
 use std::sync::OnceLock;
 
+use craft_session::{
+    ActiveCosmicMission, CompletedCosmicMission, CosmicCraftOutcome, CosmicMissionCraftRecord,
+    CosmicStarTier,
+};
 use craft_sim::DoHJob;
 use eframe::egui;
 use telemetry::{HistoryOutcome, HistorySessionSummary};
@@ -723,6 +727,13 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
         .iter()
         .filter(|r| history_filter.matches(r))
         .collect();
+    let show_cosmic_mission_tree = state.config.experimental_cosmic_mission_mode
+        && (state.live.cosmic_mission.state.active().is_some()
+            || !state.live.cosmic_mission.history.is_empty());
+    let active_cosmic_mission = state.live.cosmic_mission.state.active().cloned();
+    let completed_cosmic_missions = state.live.cosmic_mission.history.clone();
+    let expanded_missions = state.cosmic_mission_expanded.clone();
+    let collapsed_active = state.cosmic_mission_collapsed_active.clone();
     let icon_cache = &mut state.icon_cache;
     egui::ScrollArea::vertical()
         .id_salt("sidebar_recent_history_scroll")
@@ -737,7 +748,33 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
             // resizable SidePanel's min_rect beyond its current width.
             let list_w = ui.available_width().min(nav_w).floor().max(1.0);
             ui.set_width(list_w);
-            if filtered_rows.is_empty() {
+
+            if show_cosmic_mission_tree {
+                if let Some(ref m) = active_cosmic_mission {
+                    let expanded = !collapsed_active.contains(&m.instance_id);
+                    render_sidebar_active_cosmic_mission(ui, list_w, m, expanded, p, actions);
+                    ui.add_space(4.0);
+                }
+                for cm in &completed_cosmic_missions {
+                    let expanded = expanded_missions.contains(&cm.instance_id);
+                    render_sidebar_completed_cosmic_mission(ui, list_w, cm, expanded, p, actions);
+                    ui.add_space(4.0);
+                }
+                if !filtered_rows.is_empty() {
+                    let (sep, _) =
+                        ui.allocate_exact_size(egui::vec2(list_w, 5.0), egui::Sense::hover());
+                    if ui.is_rect_visible(sep) {
+                        ui.painter().hline(
+                            sep.x_range(),
+                            sep.center().y,
+                            egui::Stroke::new(1.0_f32, p.border),
+                        );
+                    }
+                    ui.add_space(3.0);
+                }
+            }
+
+            if filtered_rows.is_empty() && !show_cosmic_mission_tree {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add_space(4.0);
@@ -2704,6 +2741,34 @@ fn render_sim_sandbox_bar(
             }
         }
 
+        // Compact Cosmic mission experimental presets dropdown
+        let cosmic_selected_lbl = if active_scene.is_cosmic_mission_preset() {
+            active_scene.label()
+        } else {
+            "宇宙任务演练"
+        };
+        egui::ComboBox::from_id_salt("sim_cosmic_mission_preset_combo")
+            .width(104.0)
+            .selected_text(
+                egui::RichText::new(cosmic_selected_lbl)
+                    .size(11.0)
+                    .color(if active_scene.is_cosmic_mission_preset() {
+                        p.accent_text
+                    } else {
+                        p.text_secondary
+                    }),
+            )
+            .show_ui(ui, |ui| {
+                for preset in SimScene::COSMIC_MISSION_PRESETS {
+                    if ui
+                        .selectable_label(active_scene == preset, preset.label())
+                        .clicked()
+                    {
+                        actions.push(Message::SimSelectScene(preset));
+                    }
+                }
+            });
+
         v_sep(ui);
 
         // Simulation step & new craft controls
@@ -2791,4 +2856,386 @@ fn render_sim_sandbox_bar(
             actions.push(Message::SimSetGearsetPreset(gs_preset));
         }
     });
+}
+
+fn render_sidebar_active_cosmic_mission(
+    ui: &mut egui::Ui,
+    list_w: f32,
+    m: &ActiveCosmicMission,
+    expanded: bool,
+    p: Palette,
+    actions: &mut Vec<Message>,
+) {
+    let target = m.display_target_score();
+    let total_crafts = m.crafts.len() + usize::from(m.active_craft.is_some());
+    let meta = if target > 0 {
+        format!("{total_crafts} 炉 · 预计 {}/{target}", m.estimated_score)
+    } else {
+        format!("{total_crafts} 炉 · 预计 {} 分", m.estimated_score)
+    };
+    let clicked = render_sidebar_cosmic_parent_row(
+        ui,
+        list_w,
+        m.instance_id,
+        &m.mission_name,
+        &meta,
+        "进行中",
+        p.accent_text,
+        p.accent_soft,
+        true,
+        expanded,
+        p,
+    );
+    if clicked {
+        actions.push(Message::ToggleCosmicMissionExpand(m.instance_id));
+    }
+    if expanded {
+        render_sidebar_cosmic_children(ui, list_w, &m.crafts, m.active_craft.as_ref(), p);
+    }
+}
+
+fn render_sidebar_completed_cosmic_mission(
+    ui: &mut egui::Ui,
+    list_w: f32,
+    cm: &CompletedCosmicMission,
+    expanded: bool,
+    p: Palette,
+    actions: &mut Vec<Message>,
+) {
+    let (badge_lbl, badge_fg, badge_bg) = match cm.star_tier {
+        CosmicStarTier::Gold => ("金星", p.winrate, p.winrate_soft),
+        CosmicStarTier::Silver => ("银星", p.accent_text, p.accent_soft),
+        CosmicStarTier::Bronze => ("铜星", p.progress, p.progress_soft),
+        CosmicStarTier::None => ("已结束", p.text_muted, p.surface_alt),
+    };
+    let meta = if cm.target_score > 0 {
+        format!(
+            "{} 炉 · {}/{}",
+            cm.crafts.len(),
+            cm.estimated_score,
+            cm.target_score
+        )
+    } else {
+        format!("{} 炉 · {} 分", cm.crafts.len(), cm.estimated_score)
+    };
+    let clicked = render_sidebar_cosmic_parent_row(
+        ui,
+        list_w,
+        cm.instance_id,
+        &cm.mission_name,
+        &meta,
+        badge_lbl,
+        badge_fg,
+        badge_bg,
+        false,
+        expanded,
+        p,
+    );
+    if clicked {
+        actions.push(Message::ToggleCosmicMissionExpand(cm.instance_id));
+    }
+    if expanded {
+        render_sidebar_cosmic_children(ui, list_w, &cm.crafts, None, p);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sidebar_cosmic_parent_row(
+    ui: &mut egui::Ui,
+    list_w: f32,
+    instance_id: u64,
+    title: &str,
+    meta: &str,
+    badge_text: &str,
+    badge_fg: egui::Color32,
+    badge_bg: egui::Color32,
+    is_live: bool,
+    expanded: bool,
+    p: Palette,
+) -> bool {
+    let row_h = 38.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(list_w, row_h), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.hovered() {
+            p.surface_hover
+        } else if is_live {
+            p.surface_alt
+        } else {
+            p.surface
+        };
+        let border = if is_live {
+            p.accent.gamma_multiply(0.55)
+        } else {
+            p.border
+        };
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(RADIUS_CONTROL),
+            fill,
+            egui::Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+
+        let pad_x = 7.0_f32;
+        let line1_cy = rect.min.y + 12.0;
+        let line2_cy = rect.min.y + 27.5;
+
+        // Right-aligned compact badge
+        let badge_galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(
+                badge_text.to_string(),
+                egui::FontId::proportional(9.8),
+                badge_fg,
+            )
+        });
+        let badge_w = (badge_galley.size().x + 10.0).ceil();
+        let badge_h = 15.0_f32;
+        let badge_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.max.x - pad_x - badge_w, (line1_cy - badge_h * 0.5).round()),
+            egui::vec2(badge_w, badge_h),
+        );
+        ui.painter().rect_filled(
+            badge_rect,
+            egui::CornerRadius::same(4),
+            badge_bg,
+        );
+        ui.painter().galley(
+            egui::pos2(
+                badge_rect.center().x - badge_galley.size().x * 0.5,
+                (badge_rect.center().y - badge_galley.size().y * 0.5).round(),
+            ),
+            badge_galley,
+            badge_fg,
+        );
+
+        // Pure-vector disclosure chevron (font-independent, zero missing-glyph boxes)
+        let mut cursor_x = rect.min.x + pad_x;
+        let chev_cx = cursor_x + 4.0;
+        let chev_pts = if expanded {
+            vec![
+                egui::pos2(chev_cx - 3.2, line1_cy - 1.6),
+                egui::pos2(chev_cx + 3.2, line1_cy - 1.6),
+                egui::pos2(chev_cx, line1_cy + 2.4),
+            ]
+        } else {
+            vec![
+                egui::pos2(chev_cx - 1.6, line1_cy - 3.2),
+                egui::pos2(chev_cx + 2.4, line1_cy),
+                egui::pos2(chev_cx - 1.6, line1_cy + 3.2),
+            ]
+        };
+        ui.painter()
+            .add(egui::Shape::convex_polygon(chev_pts, p.text_muted, egui::Stroke::NONE));
+        cursor_x += 11.0;
+
+        if is_live {
+            ui.painter()
+                .circle_filled(egui::pos2(cursor_x + 3.0, line1_cy), 3.0, p.progress);
+            cursor_x += 9.0;
+        }
+
+        let title_max_w = (badge_rect.min.x - cursor_x - 5.0).max(24.0);
+        let title_galley = layout_truncated_single_line(
+            ui,
+            title,
+            egui::FontId::proportional(11.5),
+            p.text,
+            title_max_w,
+        );
+        ui.painter().galley(
+            egui::pos2(cursor_x, (line1_cy - title_galley.size().y * 0.5).round()),
+            title_galley,
+            p.text,
+        );
+
+        // Line 2: indented compact craft count & estimated score
+        let meta_x = rect.min.x + pad_x + 11.0;
+        let meta_max_w = (rect.max.x - pad_x - meta_x).max(24.0);
+        let meta_galley = layout_truncated_single_line(
+            ui,
+            meta,
+            egui::FontId::proportional(10.2),
+            p.text_muted,
+            meta_max_w,
+        );
+        ui.painter().galley(
+            egui::pos2(meta_x, (line2_cy - meta_galley.size().y * 0.5).round()),
+            meta_galley,
+            p.text_muted,
+        );
+    }
+
+    let tip = format!("{title}（点击展开/收起子炉明细 · #{instance_id}）");
+    resp.on_hover_text(tip).clicked()
+}
+
+fn render_sidebar_cosmic_children(
+    ui: &mut egui::Ui,
+    list_w: f32,
+    crafts: &[CosmicMissionCraftRecord],
+    active_stub: Option<&craft_session::CosmicActiveCraftStub>,
+    p: Palette,
+) {
+    if crafts.is_empty() && active_stub.is_none() {
+        return;
+    }
+    let indent_x = 12.0_f32;
+    let rail_x = ui.cursor().min.x + indent_x;
+    let start_y = ui.cursor().min.y + 2.0;
+
+    ui.add_space(2.0);
+    for rec in crafts {
+        let reached_full = rec.max_quality > 0 && rec.final_quality >= rec.max_quality;
+        let badge_txt = rec.outcome.badge_cn(reached_full, rec.is_hq);
+        let (badge_fg, badge_bg) = match rec.outcome {
+            CosmicCraftOutcome::Completed if reached_full || rec.is_hq == Some(true) => {
+                (p.progress, p.progress_soft)
+            }
+            CosmicCraftOutcome::Completed => (p.winrate, p.winrate_soft),
+            CosmicCraftOutcome::Failed => (p.danger, p.danger_soft),
+            CosmicCraftOutcome::Aborted => (p.text_muted, p.surface_alt),
+        };
+        let tip = format!(
+            "#{} {} · {}步 · 品质 {}/{} · +{}分 · 任务技 {}次",
+            rec.seq,
+            rec.recipe_name,
+            rec.steps,
+            rec.final_quality,
+            rec.max_quality,
+            rec.score_delta,
+            rec.duty_uses
+        );
+        render_sidebar_cosmic_child_row(
+            ui,
+            list_w,
+            indent_x + 8.0,
+            &format!("#{}", rec.seq),
+            &rec.recipe_name,
+            badge_txt,
+            badge_fg,
+            badge_bg,
+            false,
+            &tip,
+            p,
+        );
+    }
+
+    if let Some(stub) = active_stub {
+        let tip = format!(
+            "#{} {} · 正在制作 · 本炉已用任务技 {}次",
+            stub.seq, stub.recipe_name, stub.duty_uses_in_craft
+        );
+        render_sidebar_cosmic_child_row(
+            ui,
+            list_w,
+            indent_x + 8.0,
+            &format!("#{}", stub.seq),
+            &stub.recipe_name,
+            "制作中",
+            p.accent_text,
+            p.accent_soft,
+            true,
+            &tip,
+            p,
+        );
+    }
+
+    let end_y = ui.cursor().min.y - 2.0;
+    if end_y > start_y {
+        ui.painter().vline(
+            rail_x,
+            egui::Rangef::new(start_y, end_y),
+            egui::Stroke::new(1.5_f32, p.border_strong),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sidebar_cosmic_child_row(
+    ui: &mut egui::Ui,
+    list_w: f32,
+    left_pad: f32,
+    idx_txt: &str,
+    name: &str,
+    badge_txt: &str,
+    badge_fg: egui::Color32,
+    badge_bg: egui::Color32,
+    highlighted: bool,
+    tooltip: &str,
+    p: Palette,
+) {
+    let row_h = 22.0_f32;
+    let (full_rect, resp) = ui.allocate_exact_size(egui::vec2(list_w, row_h), egui::Sense::hover());
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(full_rect.min.x + left_pad, full_rect.min.y + 1.0),
+        egui::pos2(full_rect.max.x, full_rect.max.y - 1.0),
+    );
+    if ui.is_rect_visible(rect) {
+        if highlighted {
+            ui.painter().rect(
+                rect,
+                egui::CornerRadius::same(4),
+                p.accent_soft.gamma_multiply(0.55),
+                egui::Stroke::new(1.0_f32, p.accent.gamma_multiply(0.45)),
+                egui::StrokeKind::Inside,
+            );
+        } else if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(4), p.surface_hover);
+        }
+
+        let cy = rect.center().y;
+        let badge_galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(
+                badge_txt.to_string(),
+                egui::FontId::proportional(9.5),
+                badge_fg,
+            )
+        });
+        let bw = (badge_galley.size().x + 8.0).ceil();
+        let bh = 14.0_f32;
+        let brect = egui::Rect::from_min_size(
+            egui::pos2(rect.max.x - 4.0 - bw, (cy - bh * 0.5).round()),
+            egui::vec2(bw, bh),
+        );
+        ui.painter()
+            .rect_filled(brect, egui::CornerRadius::same(3), badge_bg);
+        ui.painter().galley(
+            egui::pos2(
+                brect.center().x - badge_galley.size().x * 0.5,
+                (brect.center().y - badge_galley.size().y * 0.5).round(),
+            ),
+            badge_galley,
+            badge_fg,
+        );
+
+        let idx_galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(idx_txt.to_string(), egui::FontId::monospace(9.8), p.text_muted)
+        });
+        let idx_x = rect.min.x + 5.0;
+        let name_x = idx_x + idx_galley.size().x + 4.0;
+        ui.painter().galley(
+            egui::pos2(idx_x, (cy - idx_galley.size().y * 0.5).round()),
+            idx_galley,
+            p.text_muted,
+        );
+
+        let name_max_w = (brect.min.x - name_x - 4.0).max(16.0);
+        let name_galley = layout_truncated_single_line(
+            ui,
+            name,
+            egui::FontId::proportional(10.8),
+            if highlighted { p.text } else { p.text_secondary },
+            name_max_w,
+        );
+        ui.painter().galley(
+            egui::pos2(name_x, (cy - name_galley.size().y * 0.5).round()),
+            name_galley,
+            if highlighted { p.text } else { p.text_secondary },
+        );
+    }
+    resp.on_hover_text(tooltip);
 }

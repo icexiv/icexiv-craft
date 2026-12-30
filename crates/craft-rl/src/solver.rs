@@ -613,6 +613,11 @@ pub struct ExpertSolverConfig {
     /// 是否启用零负债动态单步时间预算分配（ATM：强迫/压倒优势/必胜步早停，并将省时结转给中盘胶着分叉步，默认 `true`）
     #[serde(default = "default_adaptive_time")]
     pub enable_adaptive_time: bool,
+    /// 可选宇宙探索任务技能单次保留代价（默认 `0.0`，为 `0.0` 时与原版位级等价）。
+    /// 当 `> 0.0` 时，本炉每消耗 1 次 `StellarSteadyHand` / `MaterialMiracle`，在节点/终点价值评估中扣除该保留代价，
+    /// 使求解器自动权衡“本炉顺手就省给后续炉次 vs 本炉要翻车时果断交技能救场”。
+    #[serde(default)]
+    pub duty_action_reserve_penalty: f32,
 }
 
 impl Default for ExpertSolverConfig {
@@ -631,8 +636,26 @@ impl Default for ExpertSolverConfig {
             enable_tree_reuse: true,
             decision_backup_mode: DecisionBackupMode::SampleMean,
             enable_adaptive_time: true,
+            duty_action_reserve_penalty: 0.0,
         }
     }
+}
+
+#[inline]
+fn sanitize_duty_reserve_penalty(raw: f32) -> f32 {
+    if raw.is_finite() && raw > 0.0 {
+        raw.min(1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+const fn is_cosmic_duty_action(action: ExpertAction) -> bool {
+    matches!(
+        action,
+        ExpertAction::StellarSteadyHand | ExpertAction::MaterialMiracle
+    )
 }
 
 /// 单条推荐动作详情
@@ -2265,7 +2288,8 @@ impl ExpertOnlineSolver {
 
         // 对所有合法动作按低裕度 ProgressFinishOracle 确定性完工安全掩码 + 低耐生存护栏 + 严格劣势动作分级
         // 注意：满耐回耐与重复最终确认作为独立 `dominated` 键排在有效动作之后，不标为 `is_hazard` 避免 UI 期望品质误归零
-        let mut ranked: Vec<(bool, bool, bool, bool, f32, ExpertAction)> = eval
+        let duty_pen = sanitize_duty_reserve_penalty(self.config.duty_action_reserve_penalty);
+        let mut ranked: Vec<(bool, bool, bool, bool, f32, f32, ExpertAction)> = eval
             .priors
             .iter()
             .map(|&(action, prior)| {
@@ -2283,11 +2307,17 @@ impl ExpertOnlineSolver {
                 let premature = safe_continuation
                     && det_finish
                     && state.quality.saturating_add(q_gain) < target_q;
+                let rank_score = if duty_pen > 0.0 && is_cosmic_duty_action(action) {
+                    (prior - duty_pen).max(0.0)
+                } else {
+                    prior
+                };
                 (
                     oracle_unsafe,
                     lethal_or_gamble,
                     dominated,
                     premature,
+                    rank_score,
                     prior,
                     action,
                 )
@@ -2312,7 +2342,7 @@ impl ExpertOnlineSolver {
         let recs: Vec<ActionRecommendation> = ranked
             .into_iter()
             .take(self.config.top_k.max(1))
-            .map(|(oracle_unsafe, lethal, _dominated, _, prior, action)| {
+            .map(|(oracle_unsafe, lethal, _dominated, _, _rank_score, prior, action)| {
                 let is_hazard = lethal
                     || (oracle_safe
                         .as_ref()
@@ -4527,6 +4557,8 @@ struct RlPuctArena {
     tt_gen: u32,
     /// 树内目标函数完工率微偏置：`reqQ > 0` 硬门槛配方为 `0.0`，其余配方为 `HARD_THRESHOLD_COMPLETION_EPS`
     completion_eps: f32,
+    /// 可选宇宙任务技能单次保留代价（默认 `0.0`）
+    duty_action_reserve_penalty: f32,
     /// 回溯路径：`(node_idx, edge_idx, branch_idx, step_inc)`
     path: Vec<(u32, u32, u32, f32)>,
 }
@@ -4544,6 +4576,7 @@ impl RlPuctArena {
             tt: Vec::new(),
             tt_gen: 1,
             completion_eps: HARD_THRESHOLD_COMPLETION_EPS,
+            duty_action_reserve_penalty: 0.0,
             path: Vec::with_capacity(64),
         }
     }
@@ -4819,6 +4852,7 @@ struct PersistentRlTree {
     cached_u_eff: f32,
     cached_backup_mode: DecisionBackupMode,
     cached_max_steps_limit: Option<u16>,
+    cached_duty_reserve_penalty_bits: u32,
     cached_seed: u64,
     initialized: bool,
     /// 零负债动态时间银行（每炉重置为 `0.0`，恒保证 `>= 0.0` 且 `mean_ms <= budget_ms`）
@@ -4833,6 +4867,7 @@ impl PersistentRlTree {
             cached_u_eff: f32::NAN,
             cached_backup_mode: DecisionBackupMode::SampleMean,
             cached_max_steps_limit: None,
+            cached_duty_reserve_penalty_bits: 0,
             cached_seed: 0,
             initialized: false,
             time_bank_ms: 0.0,
@@ -5539,31 +5574,61 @@ fn recompute_edge_from_chance_branches(
         mq_acc[g] += p * child.q_max_qual;
     }
 
+    let duty_pen = if arena.duty_action_reserve_penalty > 0.0 && is_cosmic_duty_action(e_action) {
+        arena.duty_action_reserve_penalty
+    } else {
+        0.0
+    };
+
     if p_vis[0] > 1e-8 && p_vis[1] > 1e-8 {
         let tot = (p_tot[0] + p_tot[1]).max(1e-8);
         let w0 = p_tot[0] / (tot * p_vis[0]);
         let w1 = p_tot[1] / (tot * p_vis[1]);
         let edge = &mut arena.edges[edge_idx];
-        edge.q_value = w0 * v_acc[0] + w1 * v_acc[1];
+        let raw_q = w0 * v_acc[0] + w1 * v_acc[1];
+        edge.q_value = if duty_pen > 0.0 {
+            (raw_q - duty_pen).max(0.0)
+        } else {
+            raw_q
+        };
         edge.q_steps = w0 * st_acc[0] + w1 * st_acc[1];
         edge.q_completed = w0 * comp_acc[0] + w1 * comp_acc[1];
         edge.q_max_qual = w0 * mq_acc[0] + w1 * mq_acc[1];
         if !is_conditioned_v5 && let Some(leg) = arena.legacy_edge_undisc.get_mut(edge_idx) {
-            leg[0] = w0 * u_acc[0] + w1 * u_acc[1];
-            leg[1] = w0 * ur_acc[0] + w1 * ur_acc[1];
+            let raw_u = w0 * u_acc[0] + w1 * u_acc[1];
+            let raw_ur = w0 * ur_acc[0] + w1 * ur_acc[1];
+            if duty_pen > 0.0 {
+                leg[0] = (raw_u - duty_pen).max(0.0);
+                leg[1] = (raw_ur - duty_pen).max(0.0);
+            } else {
+                leg[0] = raw_u;
+                leg[1] = raw_ur;
+            }
         }
     } else {
         let p_sum = p_vis[0] + p_vis[1];
         if p_sum > 1e-8 {
             let inv = 1.0 / p_sum;
             let edge = &mut arena.edges[edge_idx];
-            edge.q_value = (v_acc[0] + v_acc[1]) * inv;
+            let raw_q = (v_acc[0] + v_acc[1]) * inv;
+            edge.q_value = if duty_pen > 0.0 {
+                (raw_q - duty_pen).max(0.0)
+            } else {
+                raw_q
+            };
             edge.q_steps = (st_acc[0] + st_acc[1]) * inv;
             edge.q_completed = (comp_acc[0] + comp_acc[1]) * inv;
             edge.q_max_qual = (mq_acc[0] + mq_acc[1]) * inv;
             if !is_conditioned_v5 && let Some(leg) = arena.legacy_edge_undisc.get_mut(edge_idx) {
-                leg[0] = (u_acc[0] + u_acc[1]) * inv;
-                leg[1] = (ur_acc[0] + ur_acc[1]) * inv;
+                let raw_u = (u_acc[0] + u_acc[1]) * inv;
+                let raw_ur = (ur_acc[0] + ur_acc[1]) * inv;
+                if duty_pen > 0.0 {
+                    leg[0] = (raw_u - duty_pen).max(0.0);
+                    leg[1] = (raw_ur - duty_pen).max(0.0);
+                } else {
+                    leg[0] = raw_u;
+                    leg[1] = raw_ur;
+                }
             }
         }
     }
@@ -6066,6 +6131,8 @@ fn prepare_persistent_root_with_cap(
         tree.time_bank_ms = 0.0;
     }
 
+    let duty_pen = sanitize_duty_reserve_penalty(cfg.duty_action_reserve_penalty);
+    let duty_pen_bits = duty_pen.to_bits();
     let compatible = allow_reuse
         && tree.initialized
         && root_state.step > 1
@@ -6073,7 +6140,8 @@ fn prepare_persistent_root_with_cap(
         && tree.cached_seed == cfg.seed
         && (tree.cached_u_eff - u_eff).abs() <= 0.03
         && tree.cached_backup_mode == cfg.decision_backup_mode
-        && tree.cached_max_steps_limit == cfg.max_steps_limit;
+        && tree.cached_max_steps_limit == cfg.max_steps_limit
+        && tree.cached_duty_reserve_penalty_bits == duty_pen_bits;
 
     let compact_nodes = if max_nodes == RL_MAX_NODES_SINGLE {
         RL_COMPACT_TRIGGER_NODES
@@ -6117,10 +6185,12 @@ fn prepare_persistent_root_with_cap(
     tree.arena
         .ensure_fixed_capacity_ex(max_nodes, max_edges, max_branches);
     tree.arena.completion_eps = eval_ctx.completion_eps;
+    tree.arena.duty_action_reserve_penalty = duty_pen;
     tree.spec_fp = spec_fp;
     tree.cached_u_eff = u_eff;
     tree.cached_backup_mode = cfg.decision_backup_mode;
     tree.cached_max_steps_limit = cfg.max_steps_limit;
+    tree.cached_duty_reserve_penalty_bits = duty_pen_bits;
     tree.cached_seed = cfg.seed;
     tree.initialized = true;
     let (root_idx, _) = expand_rl_node(
@@ -6685,6 +6755,8 @@ fn run_rl_puct_worker_with_arena_ctx(
     let backup_mode = cfg.decision_backup_mode;
 
     arena.completion_eps = eval_ctx.completion_eps;
+    arena.duty_action_reserve_penalty =
+        sanitize_duty_reserve_penalty(cfg.duty_action_reserve_penalty);
     let mut rng = FastRng::new(seed);
     let root_idx = if let Some(idx) = existing_root_idx {
         idx
@@ -8403,6 +8475,8 @@ fn run_rl_sh_det_worker_with_arena_ctx(
 
     let root_max_actions = sh_cfg.max_considered_actions.clamp(1, RL_NUM_ACTIONS);
     arena.completion_eps = eval_ctx.completion_eps;
+    arena.duty_action_reserve_penalty =
+        sanitize_duty_reserve_penalty(cfg.duty_action_reserve_penalty);
     let mut rng = FastRng::new(seed);
     let root_idx = if let Some(idx) = existing_root_idx {
         idx
@@ -8826,23 +8900,51 @@ fn run_mcts_worker_with_cancel(
             }
         };
 
-        // 3. 回传更新路径统计
-        nodes[root_idx].visits += 1;
-        nodes[root_idx].value_sum += outcome.value;
-        for &(node_idx, edge_idx) in &path {
-            if node_idx != root_idx {
+        // 3. 回传更新路径统计（若配置了宇宙任务技能保留代价，则按路径中消耗的宇宙技能次数扣除搜索价值，
+        //    同时保持 completed_sum / max_qual_sum / quality_sum 为纯净物理概率）
+        let duty_pen = sanitize_duty_reserve_penalty(cfg.duty_action_reserve_penalty);
+        if duty_pen == 0.0 {
+            nodes[root_idx].visits += 1;
+            nodes[root_idx].value_sum += outcome.value;
+            for &(node_idx, edge_idx) in &path {
+                if node_idx != root_idx {
+                    nodes[node_idx].visits += 1;
+                    nodes[node_idx].value_sum += outcome.value;
+                }
+                let edge = &mut nodes[node_idx].actions[edge_idx];
+                edge.visits += 1;
+                edge.value_sum += outcome.value;
+                edge.quality_sum += f64::from(outcome.final_quality);
+                if outcome.completed {
+                    edge.completed_sum += 1.0;
+                }
+                if outcome.reached_max_quality {
+                    edge.max_qual_sum += 1.0;
+                }
+            }
+        } else {
+            let mut suffix_pen = 0.0f32;
+            for &(node_idx, edge_idx) in path.iter().rev() {
+                let edge = &mut nodes[node_idx].actions[edge_idx];
+                if is_cosmic_duty_action(edge.action) {
+                    suffix_pen += duty_pen;
+                }
+                let adj_val = (outcome.value - suffix_pen).max(0.0);
+                edge.visits += 1;
+                edge.value_sum += adj_val;
+                edge.quality_sum += f64::from(outcome.final_quality);
+                if outcome.completed {
+                    edge.completed_sum += 1.0;
+                }
+                if outcome.reached_max_quality {
+                    edge.max_qual_sum += 1.0;
+                }
                 nodes[node_idx].visits += 1;
-                nodes[node_idx].value_sum += outcome.value;
+                nodes[node_idx].value_sum += adj_val;
             }
-            let edge = &mut nodes[node_idx].actions[edge_idx];
-            edge.visits += 1;
-            edge.value_sum += outcome.value;
-            edge.quality_sum += f64::from(outcome.final_quality);
-            if outcome.completed {
-                edge.completed_sum += 1.0;
-            }
-            if outcome.reached_max_quality {
-                edge.max_qual_sum += 1.0;
+            if path.is_empty() {
+                nodes[root_idx].visits += 1;
+                nodes[root_idx].value_sum += outcome.value;
             }
         }
 
@@ -14129,5 +14231,147 @@ mod tests {
             check_lv100(540, (11, 32, 3)); // Veneration + 2x CarefulSynthesis
             check_lv100(1000, (40, 54, 3)); // Veneration + 2x Groundwork
         }
+    }
+
+    #[test]
+    fn duty_action_reserve_penalty_zero_is_bit_exact_and_positive_penalizes_duty_edges() {
+        use craft_sim::CrafterProfile;
+
+        let mut profile = CrafterProfile::default();
+        profile.level = 100;
+        profile.craftsmanship = 5600;
+        profile.control = 5600;
+        profile.cp = 760;
+
+        let mut spec = craft_sim::damaged_waterway_component_preset(&profile);
+        spec.stellar_steady_hand_charges = 1;
+        spec.max_progress = 2000;
+        spec.max_quality = 4000;
+        spec.max_durability = 60;
+        spec.target_quality = Some(4000);
+
+        let mut state = ExpertState::initial(&spec);
+        state.step = 3;
+        state.progress = 800;
+        state.quality = 1500;
+        state.durability = 40;
+        state.cp = 500;
+        state.steady_hand_charges = 1;
+
+        // 1. Default penalty == 0.0 must be bit-identical to explicit 0.0
+        let cfg_default = ExpertSolverConfig {
+            budget_ms: 40,
+            num_threads: 1,
+            seed: 0x1234_5678,
+            ..Default::default()
+        };
+        assert_eq!(cfg_default.duty_action_reserve_penalty, 0.0);
+        let cfg_zero = ExpertSolverConfig {
+            duty_action_reserve_penalty: 0.0,
+            ..cfg_default.clone()
+        };
+        let s_def = ExpertOnlineSolver::with_engine(
+            ExpertSolverEngine::HeuristicMcts,
+            None,
+            cfg_default.clone(),
+        );
+        let s_zero =
+            ExpertOnlineSolver::with_engine(ExpertSolverEngine::HeuristicMcts, None, cfg_zero);
+        let out_def = s_def.solve(&state, &spec);
+        let out_zero = s_zero.solve(&state, &spec);
+        assert_eq!(
+            out_def.recommendations.first().map(|r| r.action),
+            out_zero.recommendations.first().map(|r| r.action),
+            "duty_action_reserve_penalty=0.0 must match default identically"
+        );
+
+        // 2. Direct edge-recompute test on RlPuctArena: duty edge incurs exact reserve penalty
+        //    while non-duty edge is untouched, and completion_prob / max_qual_prob stay pure.
+        let mut arena = RlPuctArena::new();
+        arena.duty_action_reserve_penalty = 0.15;
+        let child_node = RlDecisionNode {
+            visits: 10,
+            edge_visits_sum: 9,
+            edge_start: 0,
+            edge_len: 0,
+            nn_value: 0.90,
+            nn_completed: 0.95,
+            nn_max_qual: 0.90,
+            nn_expected_steps: 5.0,
+            q_value: 0.90,
+            q_completed: 0.95,
+            q_max_qual: 0.90,
+            q_steps: 5.0,
+            v_sum: 9.0,
+            st_sum: 50.0,
+            c_sum: 9.5,
+            mq_sum: 9.0,
+            is_terminal: false,
+            _pad: [0; 2],
+        };
+        arena.nodes.push(child_node);
+        arena.node_states.push(state);
+        arena.node_u_std.push(0);
+
+        arena.branches.push(RlChanceBranch {
+            child_node: 0,
+            prob: 1.0,
+            visits: 10,
+            vloss: 0,
+            next_cond: CraftCondition::Normal,
+            succeeded: true,
+        });
+        arena.branches.push(RlChanceBranch {
+            child_node: 0,
+            prob: 1.0,
+            visits: 10,
+            vloss: 0,
+            next_cond: CraftCondition::Normal,
+            succeeded: true,
+        });
+
+        let mut ssh_edge = RlActionEdge::new(ExpertAction::StellarSteadyHand, 0.5, -0.693);
+        ssh_edge.set_chance_span(0, 1);
+        let mut basic_edge = RlActionEdge::new(ExpertAction::BasicTouch, 0.5, -0.693);
+        basic_edge.set_chance_span(1, 1);
+        arena.edges.push(ssh_edge);
+        arena.edges.push(basic_edge);
+
+        recompute_edge_from_chance_branches(&mut arena, 0, 0.0, 0.993, true);
+        recompute_edge_from_chance_branches(&mut arena, 1, 1.0, 0.993, true);
+
+        // Duty action edge q_value drops by 0.15 (0.90 -> 0.75), while physical probs remain 0.95 / 0.90
+        assert!((arena.edges[0].q_value - 0.75).abs() < 1e-5);
+        assert!((arena.edges[0].q_completed - 0.95).abs() < 1e-5);
+        assert!((arena.edges[0].q_max_qual - 0.90).abs() < 1e-5);
+        // Non-duty action edge stays untouched at 0.90
+        assert!((arena.edges[1].q_value - 0.90).abs() < 1e-5);
+
+        // High reserve penalty on easy craft avoids spending SSH when standard actions already win
+        let mut easy_spec = spec.clone();
+        easy_spec.max_progress = 600;
+        easy_spec.max_quality = 1000;
+        easy_spec.target_quality = Some(1000);
+        let mut easy_st = ExpertState::initial(&easy_spec);
+        easy_st.steady_hand_charges = 1;
+        easy_st.quality = 900;
+        easy_st.progress = 300;
+        easy_st.durability = 50;
+        easy_st.cp = 500;
+        let cfg_conserve = ExpertSolverConfig {
+            budget_ms: 50,
+            num_threads: 1,
+            seed: 42,
+            duty_action_reserve_penalty: 0.35,
+            ..Default::default()
+        };
+        let solver_conserve =
+            ExpertOnlineSolver::with_engine(ExpertSolverEngine::HeuristicMcts, None, cfg_conserve);
+        let out_conserve = solver_conserve.solve(&easy_st, &easy_spec);
+        assert_ne!(
+            out_conserve.recommendations.first().map(|r| r.action),
+            Some(ExpertAction::StellarSteadyHand),
+            "high reserve penalty on easy craft must save StellarSteadyHand instead of wasting it"
+        );
     }
 }

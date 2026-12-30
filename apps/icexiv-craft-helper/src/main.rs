@@ -1266,6 +1266,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -1775,6 +1777,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -2162,6 +2166,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -2404,6 +2410,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -2571,6 +2579,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -3582,6 +3592,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -4757,6 +4769,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -4873,6 +4887,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -5508,6 +5524,8 @@ mod tests {
             collectible_goal_mode: CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -5667,6 +5685,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: ffprofile::GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -6101,6 +6121,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::default(),
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -6716,6 +6738,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -7968,6 +7992,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -8813,6 +8839,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::default(),
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -12147,6 +12175,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -12369,6 +12399,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -12501,6 +12533,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -12680,6 +12714,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -13063,6 +13099,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -13208,6 +13246,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -13376,6 +13416,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -14079,6 +14121,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -14316,6 +14360,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -15284,6 +15330,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -15806,6 +15854,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: 1,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -16743,6 +16793,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: 1,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -17024,6 +17076,8 @@ mod tests {
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: 2,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -17465,5 +17519,295 @@ mod tests {
         assert_eq!(hq_f[123], 0.0);
         assert!((hq_f[124] - 0.25).abs() < 1e-5);
         assert_eq!(hq_f[127], 0.0, "is_multi_tier must be 0.0 for Normal HQ");
+    }
+
+    #[test]
+    fn experimental_cosmic_mission_config_default_off_and_roundtrip_isolated() {
+        let dir = std::env::temp_dir().join(format!(
+            "icexiv-cosmic-cfg-test-{}-{}",
+            std::process::id(),
+            telemetry::unix_timestamp_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg_path = dir.join("config.json");
+
+        // 1. Legacy config without experimental field defaults to false
+        std::fs::write(&cfg_path, r#"{"schema_version": 1}"#).expect("write legacy");
+        let (loaded, _, _) = config::AppConfig::load_from_with_status(&cfg_path);
+        assert!(!loaded.experimental_cosmic_mission_mode);
+
+        // 2. Roundtrip true -> reload -> true
+        let mut cfg = config::AppConfig::default();
+        assert!(!cfg.experimental_cosmic_mission_mode);
+        cfg.experimental_cosmic_mission_mode = true;
+        cfg.save_to(&cfg_path).expect("save");
+        let (reloaded, _, _) = config::AppConfig::load_from_with_status(&cfg_path);
+        assert!(reloaded.experimental_cosmic_mission_mode);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn experimental_cosmic_mission_pipeline_gating_clean_start_and_fallback() {
+        use craft_session::{CosmicFallbackReason, CosmicMissionState};
+        use craft_sim::{CraftCondition, CrafterProfile, DoHJob};
+        use ffprofile::GeometryCalibration;
+        use runtime::{LiveCopilotPipeline, SharedWorkerConfig};
+        use vision::{ExpBarReading, SynthesisObservation, SynthesisWindowRois, ValuePair};
+
+        let prof = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+        let u1060_spec = craft_session::recipe_spec_from_id(37_520, &prof).expect("r37520 U1060");
+        let mut cfg = SharedWorkerConfig {
+            job: DoHJob::Crp,
+            profile: prof,
+            pinned_spec: Some(u1060_spec.clone()),
+            speed_preference: craft_rl::SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: 1,
+            experimental_cosmic_mission_mode: false,
+            cosmic_mission_finish_seq: 0,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 1,
+            reset_seq: 1,
+            local_api: None,
+        };
+        let obs_step1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(
+                u32::from(u1060_spec.max_durability),
+                u32::from(u1060_spec.max_durability),
+            )),
+            progress: Some(ValuePair::new(0, u1060_spec.max_progress)),
+            quality: Some(ValuePair::new(0, u1060_spec.max_quality)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.99,
+        };
+
+        // 1. Toggle OFF: cosmic_mission_snapshot stays strictly Idle & empty
+        let mut pl = LiveCopilotPipeline::new(u1060_spec.clone(), cfg.reset_seq);
+        let p_off = pl
+            .ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs_step1.clone(),
+                None,
+                None,
+                None,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                1_000,
+                None,
+            )
+            .expect("off frame");
+        assert_eq!(p_off.cosmic_mission_snapshot.state, CosmicMissionState::Idle);
+        assert!(p_off.cosmic_mission_snapshot.directive.is_none());
+
+        // 2. Toggle ON without WKSMission armed -> clean mid-craft fallback (never guesses!)
+        cfg.experimental_cosmic_mission_mode = true;
+        cfg.reset_seq = 2;
+        let p_fb = pl
+            .ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs_step1.clone(),
+                None,
+                None,
+                None,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                2_000,
+                None,
+            )
+            .expect("fallback frame");
+        assert!(matches!(
+            p_fb.cosmic_mission_snapshot.state,
+            CosmicMissionState::FallbackSingleCraft {
+                mission_id: Some(1060),
+                reason: CosmicFallbackReason::MidCraftJoin,
+                ..
+            }
+        ));
+        assert!(p_fb.cosmic_mission_snapshot.directive.is_none());
+
+        // 3. WKSMission board 2f open -> 2f closed arms clean start -> Step #1 enters Active!
+        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 5_000);
+        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 5_200);
+        pl.ingest_cosmic_out_of_craft(false, None, DoHJob::Crp, 5_400);
+        pl.ingest_cosmic_out_of_craft(false, None, DoHJob::Crp, 5_600);
+        assert!(matches!(
+            pl.cosmic_mission_machine().state(),
+            CosmicMissionState::ArmedFromMissionBoard { .. }
+        ));
+        cfg.reset_seq = 3;
+        let p_act = pl
+            .ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs_step1,
+                None,
+                None,
+                None,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                6_000,
+                None,
+            )
+            .expect("active frame");
+        assert!(p_act.cosmic_mission_snapshot.state.is_active());
+        assert!(p_act.cosmic_mission_snapshot.directive.is_some());
+    }
+
+    #[test]
+    fn experimental_cosmic_mission_headless_ui_render_and_visual_qa() {
+        let out_dir = std::env::var_os("ICEXIV_COSMIC_QA_OUT_DIR").map(std::path::PathBuf::from);
+        if let Some(ref d) = out_dir {
+            std::fs::create_dir_all(d).expect("create QA out dir");
+        }
+
+        for (theme_slug, dark) in [("light", false), ("dark", true)] {
+            // 1. Settings -> Advanced tab (experimental switch OFF & ON)
+            let mut s_set = state::AppState::audit_settings_state(dark);
+            s_set.settings_tab = state::SettingsTab::Advanced;
+            s_set.config.experimental_cosmic_mission_mode = true;
+            let (img_set, out_set) = render_audit::render_state_to_image(&mut s_set, 1180, 860);
+            let texts_set = render_audit::collect_text_shapes(&out_set);
+            assert!(
+                texts_set.iter().any(|t| t.text.contains("实验性功能")),
+                "Settings Advanced tab must render 实验性功能 card ({theme_slug})"
+            );
+            assert!(
+                texts_set
+                    .iter()
+                    .any(|t| t.text.contains("宇宙探索任务级模式")),
+                "Settings Advanced tab must render cosmic mission toggle ({theme_slug})"
+            );
+            if let Some(ref d) = out_dir {
+                img_set
+                    .save(d.join(format!("cosmic-settings-{theme_slug}.png")))
+                    .expect("save settings png");
+            }
+
+            // 2. Live U1060 Active (right slim mission strip + left collapsible sidebar tree)
+            let mut s_u1060 = state::AppState::new_for_sim(sim_sandbox::SimScene::CosmicU1060);
+            s_u1060.config.theme_mode = if dark {
+                config::ThemeMode::Dark
+            } else {
+                config::ThemeMode::Light
+            };
+            let (img_u1060, out_u1060) =
+                render_audit::render_state_to_image(&mut s_u1060, 1180, 820);
+            let texts_u1060 = render_audit::collect_text_shapes(&out_u1060);
+            assert!(
+                texts_u1060.iter().any(|t| t.text.contains("宇宙任务")),
+                "Active U1060 must render right-pane cosmic mission strip ({theme_slug})"
+            );
+            assert!(
+                texts_u1060.iter().any(|t| t.text.contains("补分目标")),
+                "Active U1060 Craft #2 must render dynamic makeup target badge ({theme_slug})"
+            );
+            assert!(
+                texts_u1060.iter().any(|t| t.text.contains("任务模式自动调度")),
+                "Active Cosmic mission must show auto-managed duty row without conflicting controls ({theme_slug})"
+            );
+            if let Some(ref d) = out_dir {
+                img_u1060
+                    .save(d.join(format!("cosmic-u1060-active-{theme_slug}.png")))
+                    .expect("save u1060 png");
+            }
+
+            // 3. Live U1396 Mastery 3-Stage Active (Stage 2 1.5x)
+            let mut s_u1396 = state::AppState::new_for_sim(sim_sandbox::SimScene::CosmicU1396);
+            s_u1396.config.theme_mode = if dark {
+                config::ThemeMode::Dark
+            } else {
+                config::ThemeMode::Light
+            };
+            let (img_u1396, out_u1396) =
+                render_audit::render_state_to_image(&mut s_u1396, 1180, 820);
+            let texts_u1396 = render_audit::collect_text_shapes(&out_u1396);
+            assert!(
+                texts_u1396.iter().any(|t| t.text.contains("阶段2")),
+                "U1396 Stage 2 must display 阶段2 multiplier in mission strip ({theme_slug})"
+            );
+            if let Some(ref d) = out_dir {
+                img_u1396
+                    .save(d.join(format!("cosmic-u1396-stage2-{theme_slug}.png")))
+                    .expect("save u1396 png");
+            }
+
+            // 4. Live FallbackSingleCraft (soft amber banner + manual single-craft duty controls intact)
+            let mut s_fb = state::AppState::new_for_sim(sim_sandbox::SimScene::CosmicFallback);
+            s_fb.config.theme_mode = if dark {
+                config::ThemeMode::Dark
+            } else {
+                config::ThemeMode::Light
+            };
+            let (img_fb, out_fb) = render_audit::render_state_to_image(&mut s_fb, 1180, 820);
+            let texts_fb = render_audit::collect_text_shapes(&out_fb);
+            assert!(
+                texts_fb.iter().any(|t| t.text.contains("单炉回退")),
+                "Fallback scene must render amber 单炉回退 strip ({theme_slug})"
+            );
+            assert!(
+                texts_fb.iter().any(|t| t.text.contains("宇宙技能限制")),
+                "Fallback scene must restore standard single-craft 宇宙技能限制 controls ({theme_slug})"
+            );
+            if let Some(ref d) = out_dir {
+                img_fb
+                    .save(d.join(format!("cosmic-fallback-{theme_slug}.png")))
+                    .expect("save fallback png");
+            }
+
+            // 5. Toggle OFF: zero mission strip, zero extra UI
+            s_u1060.update(state::Message::SetExperimentalCosmicMissionMode(false));
+            let (_, out_off) = render_audit::render_state_to_image(&mut s_u1060, 1180, 820);
+            let texts_off = render_audit::collect_text_shapes(&out_off);
+            assert!(
+                !texts_off.iter().any(|t| t.text == "宇宙任务" || t.text == "单炉回退"),
+                "When experimental toggle is OFF, cosmic mission strip must be completely hidden ({theme_slug})"
+            );
+        }
     }
 }

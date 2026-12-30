@@ -5,6 +5,7 @@ pub mod buff_reader;
 pub mod calibration;
 pub mod character_stats;
 pub mod condition;
+pub mod cosmic_windows;
 pub mod craft_log;
 pub mod digit_ocr;
 pub mod dispatch;
@@ -36,6 +37,16 @@ pub use condition::{
     classify_condition_joint_with_flag, classify_condition_orb, fuse_condition_signals,
     fuse_condition_signals_with_flag, observable_condition_mask, orb_condition_likelihoods,
     parse_condition_text, rgb_to_hsv, verify_condition_with_text,
+};
+pub use cosmic_windows::{
+    WKS_MISSION_BASE_HEIGHT, WKS_MISSION_BASE_WIDTH, WKS_MISSION_BOARD_DEBOUNCE_FRAMES,
+    WKS_MISSION_MIN_TITLE_BAR_HEIGHT_PX, WKS_MISSION_TITLE_MIN_MARGIN, WKS_MISSION_TITLE_MIN_ZNCC,
+    WKS_MISSION_ULD_DEFAULT_X_PCT, WKS_MISSION_ULD_DEFAULT_Y_PCT, WKS_NB_N22_DIFFICULTY_ROI,
+    WKS_NB_N25_DURABILITY_ROI, WKS_NB_N30_MAX_QUALITY_ROI, WKS_NB_N34_CRAFTABLE_ROI,
+    WKS_NB_N36_HELD_HQ_ROI, WKS_NB_N36_HELD_NQ_ROI, WKS_NB_N43_MAT1_OWNED_HQ_ROI,
+    WKS_NB_N43_MAT1_OWNED_NQ_ROI, WKS_NB_N43_MAT1_REQ_ROI, WKS_NB_N53_DIVIDER_X_LOGICAL,
+    WksMissionBoardDebouncer, WksMissionBoardDetection, WksMissionBoardReader,
+    WksRecipeNotebookReader, WksRecipeNotebookReading,
 };
 pub use craft_log::{
     CRAFT_LOG_CRAFTABLE_LABEL_MIN_ZNCC, CRAFT_LOG_MIN_TITLE_BAR_HEIGHT_PX,

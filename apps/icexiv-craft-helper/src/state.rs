@@ -13,8 +13,8 @@ use craft_rl::{
 };
 use craft_session::{
     ActionConfidence as SessionActionConfidence, COSMIC_DUTY_LIMIT_MAX, CosmicDutyCraftState,
-    RecipeDatabase, SessionPersistOp, SessionPhase, SessionSnapshot, SessionStepRecord,
-    SessionTerminalKind, SessionTransition,
+    CosmicMissionUiSnapshot, RecipeDatabase, SessionPersistOp, SessionPhase, SessionSnapshot,
+    SessionStepRecord, SessionTerminalKind, SessionTransition,
 };
 #[cfg(test)]
 use craft_sim::infer_utility_profile;
@@ -344,6 +344,7 @@ pub struct LiveCraftView {
     pub material_miracle_charges: u8,
     pub material_miracle_max_charges: u8,
     pub cosmic_duty_state: CosmicDutyCraftState,
+    pub cosmic_mission: CosmicMissionUiSnapshot,
     pub duty_action_layout_mode: DutyActionLayoutMode,
     pub step: u16,
     pub condition: CraftCondition,
@@ -403,6 +404,7 @@ impl LiveCraftView {
             material_miracle_charges: 0,
             material_miracle_max_charges: 0,
             cosmic_duty_state: CosmicDutyCraftState::default(),
+            cosmic_mission: CosmicMissionUiSnapshot::default(),
             duty_action_layout_mode: DutyActionLayoutMode::Dual,
             step: 0,
             condition: CraftCondition::Normal,
@@ -966,6 +968,9 @@ pub enum Message {
     ToggleSpecialist(bool),
     SetCosmicDutyLimitEnabled(bool),
     SetCosmicDutyPerCraftLimit(u8),
+    SetExperimentalCosmicMissionMode(bool),
+    FinishCosmicMission,
+    ToggleCosmicMissionExpand(u64),
     #[allow(dead_code)]
     ToggleSplendorous(bool),
     SetGoodMultiplierOverride(GoodMultiplierOverride),
@@ -1169,6 +1174,10 @@ pub struct AppState {
     pub sim_mode: bool,
     pub sim_sandbox: Option<SimSandbox>,
     pub sim_gearset_preset: SimGearsetPreset,
+    // Experimental Cosmic mission UI helpers
+    pub cosmic_mission_finish_seq: u64,
+    pub cosmic_mission_expanded: HashSet<u64>,
+    pub cosmic_mission_collapsed_active: HashSet<u64>,
 }
 
 impl AppState {
@@ -1497,6 +1506,9 @@ impl AppState {
             sim_mode,
             sim_sandbox: sim_mode.then(SimSandbox::new),
             sim_gearset_preset: SimGearsetPreset::None,
+            cosmic_mission_finish_seq: 0,
+            cosmic_mission_expanded: HashSet::new(),
+            cosmic_mission_collapsed_active: HashSet::new(),
         };
 
         state.load_local_models_catalog();
@@ -1947,6 +1959,8 @@ impl AppState {
             collectible_goal_mode: self.config.collectible_goal_mode,
             cosmic_duty_limit_enabled: self.config.cosmic_duty_limit_enabled,
             cosmic_duty_per_craft_limit: self.config.cosmic_duty_per_craft_limit,
+            experimental_cosmic_mission_mode: self.config.experimental_cosmic_mission_mode,
+            cosmic_mission_finish_seq: self.cosmic_mission_finish_seq,
             calibration: self.config.roi_calibration,
             capture_backend_preference: self.config.capture_backend_preference,
             snapshot: self.dat_snapshot.clone(),
@@ -2770,6 +2784,11 @@ impl AppState {
 
     /// Apply a single real/test `RuntimeSamplePayload` to UI state, Overlay, Local API, and Telemetry.
     pub fn apply_runtime_sample(&mut self, payload: RuntimeSamplePayload) {
+        self.live.cosmic_mission = if self.config.experimental_cosmic_mission_mode {
+            payload.cosmic_mission_snapshot.clone()
+        } else {
+            CosmicMissionUiSnapshot::default()
+        };
         let prev_frame_size = self.live.frame_size;
         self.live.window_connected = true;
         self.live.window_temporarily_hidden = false;
@@ -4779,6 +4798,52 @@ impl AppState {
                     self.sync_live_overlay_if_enabled();
                 }
             }
+            Message::SetExperimentalCosmicMissionMode(enabled) => {
+                if self.config.experimental_cosmic_mission_mode != enabled {
+                    self.config.experimental_cosmic_mission_mode = enabled;
+                    if !enabled {
+                        self.live.cosmic_mission = CosmicMissionUiSnapshot::default();
+                    }
+                    self.solver_rev = self.solver_rev.wrapping_add(1);
+                    self.push_worker_config();
+                    self.persist_config();
+                    if self.sim_mode {
+                        self.sim_sync_config_and_resolve();
+                    }
+                    self.sync_live_overlay_if_enabled();
+                }
+            }
+            Message::FinishCosmicMission => {
+                self.cosmic_mission_finish_seq = self.cosmic_mission_finish_seq.wrapping_add(1);
+                self.solver_rev = self.solver_rev.wrapping_add(1);
+                self.push_worker_config();
+                if self.sim_mode {
+                    if let Some(mut sandbox) = self.sim_sandbox.take() {
+                        let profile = self.effective_profile();
+                        let rl_model =
+                            self.model_store.current().map(|m| Arc::clone(&m.evaluator));
+                        let speed_pref = self.config.speed_mode();
+                        let out = sandbox.finish_cosmic_mission(&profile, rl_model, speed_pref);
+                        self.sim_sandbox = Some(sandbox);
+                        self.apply_sim_frame_output(out);
+                    }
+                }
+            }
+            Message::ToggleCosmicMissionExpand(instance_id) => {
+                let is_active_instance = self
+                    .live
+                    .cosmic_mission
+                    .state
+                    .active()
+                    .is_some_and(|m| m.instance_id == instance_id);
+                if is_active_instance {
+                    if !self.cosmic_mission_collapsed_active.remove(&instance_id) {
+                        self.cosmic_mission_collapsed_active.insert(instance_id);
+                    }
+                } else if !self.cosmic_mission_expanded.remove(&instance_id) {
+                    self.cosmic_mission_expanded.insert(instance_id);
+                }
+            }
             Message::ToggleSplendorous(v) => {
                 let mode = if v {
                     GoodMultiplierOverride::Force175
@@ -5392,9 +5457,13 @@ impl AppState {
         let profile = self.effective_profile();
         let rl_model = self.model_store.current().map(|m| Arc::clone(&m.evaluator));
         let speed_pref = self.config.speed_mode();
+        if scene.is_cosmic_mission_preset() {
+            self.config.experimental_cosmic_mission_mode = true;
+        }
         sandbox.collectible_goal_mode = self.config.collectible_goal_mode;
         sandbox.cosmic_duty_limit_enabled = self.config.cosmic_duty_limit_enabled;
         sandbox.cosmic_duty_per_craft_limit = self.config.cosmic_duty_per_craft_limit;
+        sandbox.experimental_cosmic_mission_mode = self.config.experimental_cosmic_mission_mode;
         let out = sandbox.load_scene(scene, job, &profile, rl_model, speed_pref);
         self.sim_sandbox = Some(sandbox);
         self.page = NavPage::Live;
@@ -5466,6 +5535,7 @@ impl AppState {
         sandbox.collectible_goal_mode = self.config.collectible_goal_mode;
         sandbox.cosmic_duty_limit_enabled = self.config.cosmic_duty_limit_enabled;
         sandbox.cosmic_duty_per_craft_limit = self.config.cosmic_duty_per_craft_limit;
+        sandbox.experimental_cosmic_mission_mode = self.config.experimental_cosmic_mission_mode;
         let out = sandbox.sync_config_and_resolve(&profile, rl_model, speed_pref);
         self.sim_sandbox = Some(sandbox);
         self.apply_sim_frame_output(out);
@@ -6957,6 +7027,7 @@ impl AppState {
             material_miracle_charges: 0,
             material_miracle_max_charges: 0,
             cosmic_duty_state: CosmicDutyCraftState::default(),
+            cosmic_mission: CosmicMissionUiSnapshot::default(),
             duty_action_layout_mode: DutyActionLayoutMode::Dual,
             step: 14,
             condition: CraftCondition::Sturdy,

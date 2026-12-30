@@ -682,6 +682,10 @@ pub struct AppConfig {
         deserialize_with = "deserialize_cosmic_duty_per_craft_limit"
     )]
     pub cosmic_duty_per_craft_limit: u8,
+    /// Experimental Cosmic Exploration mission-level tracking & automatic duty-action / target-quality
+    /// scheduling (`false` by default; when `false`, 100% identical to single-craft mode).
+    #[serde(default)]
+    pub experimental_cosmic_mission_mode: bool,
     pub active_model_id: Option<String>,
     #[serde(default)]
     pub active_model_path: Option<PathBuf>,
@@ -775,6 +779,7 @@ impl Default for AppConfig {
             collectible_goal_mode: CollectibleGoalMode::MultiTier,
             cosmic_duty_limit_enabled: true,
             cosmic_duty_per_craft_limit: COSMIC_DUTY_LIMIT_DEFAULT,
+            experimental_cosmic_mission_mode: false,
             active_model_id: None,
             active_model_path: None,
             local_api_enabled: false,

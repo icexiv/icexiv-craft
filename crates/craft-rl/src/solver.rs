@@ -582,7 +582,7 @@ pub fn root_safety_floor_for_goal(u_best: f32, quality_met: bool) -> f32 {
 pub struct ExpertSolverConfig {
     /// 单次求解时间预算（毫秒，默认 300ms）
     pub budget_ms: u64,
-    /// 并行根搜索线程数（默认 4，兼顾多核速度与内存占用）
+    /// 并行根搜索线程数（默认 1，单线程零后台线程池开销；可显式配置多线程）
     pub num_threads: usize,
     /// PUCT 探索系数
     pub c_puct: f32,
@@ -619,7 +619,7 @@ impl Default for ExpertSolverConfig {
     fn default() -> Self {
         Self {
             budget_ms: 300,
-            num_threads: 4,
+            num_threads: 1,
             c_puct: 1.25,
             rollout_depth: 56,
             top_k: 3,
@@ -12990,6 +12990,64 @@ mod tests {
         assert_eq!(
             p_tids_1, p_tids_2,
             "RlPuct must reuse persistent worker threads across solves"
+        );
+    }
+
+    #[test]
+    fn default_single_thread_config_never_spawns_background_solver_pool() {
+        let default_cfg = ExpertSolverConfig::default();
+        assert_eq!(
+            default_cfg.num_threads, 1,
+            "ExpertSolverConfig::default() must default to single-threaded (1T)"
+        );
+
+        let spec = test_recipe_spec(12000, 30000);
+        let init_state = ExpertState::initial(&spec);
+        let net = make_zero_icxv_evaluator(32, 1);
+
+        let puct_solver = ExpertOnlineSolver::rl_puct(
+            Arc::clone(&net),
+            ExpertSolverConfig {
+                budget_ms: 15,
+                seed: 8101,
+                ..Default::default()
+            },
+        );
+        let out_puct = puct_solver.solve(&init_state, &spec);
+        assert!(!out_puct.recommendations.is_empty());
+        assert!(out_puct.simulations > 0);
+        assert!(
+            puct_solver.par_pool.lock().unwrap().is_none(),
+            "1T RlPuct must never initialize PersistentSearchPool / icexiv-solver-* workers"
+        );
+
+        let sh_solver = ExpertOnlineSolver::rl_sh_det(
+            Arc::clone(&net),
+            ExpertSolverConfig {
+                budget_ms: 15,
+                seed: 8102,
+                ..Default::default()
+            },
+        );
+        let out_sh = sh_solver.solve(&init_state, &spec);
+        assert!(!out_sh.recommendations.is_empty());
+        assert!(out_sh.simulations > 0);
+        assert!(
+            sh_solver.par_pool.lock().unwrap().is_none(),
+            "1T RlShDet must never initialize PersistentSearchPool / icexiv-solver-* workers"
+        );
+
+        let heur_solver = ExpertOnlineSolver::heuristic(ExpertSolverConfig {
+            budget_ms: 15,
+            seed: 8103,
+            ..Default::default()
+        });
+        let out_heur = heur_solver.solve(&init_state, &spec);
+        assert!(!out_heur.recommendations.is_empty());
+        assert!(out_heur.simulations > 0);
+        assert!(
+            heur_solver.par_pool.lock().unwrap().is_none(),
+            "1T HeuristicMcts must never initialize PersistentSearchPool / icexiv-solver-* workers"
         );
     }
 

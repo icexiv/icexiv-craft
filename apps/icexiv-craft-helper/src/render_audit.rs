@@ -1435,7 +1435,7 @@ pub fn render_suspended_ui_png(out_path: &Path, dark: bool) -> Result<(), String
         root_u: Some(0.98),
         root_est_steps: Some(2.0),
         solve_ms: Some(19.6),
-        solve_sims: Some(4260),
+        solve_sims: Some(2120),
     };
     let _ = state.history_db.update_session_progress(
         &new_sess.id,

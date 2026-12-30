@@ -167,7 +167,13 @@ pub enum CosmicDutyActionPerCraftLimit {
 }
 
 impl CosmicDutyActionPerCraftLimit {
-    pub const ALL: [Self; 5] = [Self::Auto, Self::Zero, Self::One, Self::Two, Self::Unlimited];
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Zero,
+        Self::One,
+        Self::Two,
+        Self::Unlimited,
+    ];
 
     #[inline]
     pub const fn short_label_cn(self) -> &'static str {

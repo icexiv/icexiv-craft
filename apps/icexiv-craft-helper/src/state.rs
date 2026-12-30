@@ -6253,15 +6253,11 @@ impl AppState {
 
     fn launch_replaced_update_plan(&mut self, version: String, plan: RelaunchPlan) {
         self.update_apply_was_monitoring = false;
-        let fallback_dir = plan
-            .executable
-            .parent()
-            .map(Path::to_path_buf)
-            .or_else(|| {
-                self.staged_update
-                    .as_ref()
-                    .and_then(|s| s.archive_path.parent().map(Path::to_path_buf))
-            });
+        let fallback_dir = plan.executable.parent().map(Path::to_path_buf).or_else(|| {
+            self.staged_update
+                .as_ref()
+                .and_then(|s| s.archive_path.parent().map(Path::to_path_buf))
+        });
         if self.isolated_mode {
             self.flush_pending_config_save();
             self.updater_state = UpdaterUiState::Staged {
@@ -6984,7 +6980,7 @@ impl AppState {
             splendorous_auto_detected: true,
             solve_elapsed_ms: 19.8,
             solve_elapsed_us: 19_800,
-            simulations: 4_320,
+            simulations: 2_160,
             effective_speed_u: Some(0.48),
             auto_stance_label: Some("自动·均衡".to_string()),
             expected_remaining_steps: Some(18.0),
@@ -6999,7 +6995,7 @@ impl AppState {
                     win_prob: 0.942,
                     expected_quality: 31520,
                     completion_prob: 0.986,
-                    visits: 1_680,
+                    visits: 1_120,
                     policy_prior: Some(0.68),
                     delta_cp: -40,
                     delta_durability: -10,
@@ -7015,7 +7011,7 @@ impl AppState {
                     win_prob: 0.918,
                     expected_quality: 31180,
                     completion_prob: 0.991,
-                    visits: 650,
+                    visits: 420,
                     policy_prior: Some(0.21),
                     delta_cp: -25,
                     delta_durability: -3,
@@ -7031,7 +7027,7 @@ impl AppState {
                     win_prob: 0.889,
                     expected_quality: 30640,
                     completion_prob: 0.988,
-                    visits: 260,
+                    visits: 180,
                     policy_prior: Some(0.08),
                     delta_cp: -32,
                     delta_durability: -5,
@@ -8308,7 +8304,7 @@ fn populate_audit_history_db(db: &HistoryDb) {
         root_u: Some(0.90),
         root_est_steps: Some(18.0),
         solve_ms: Some(19.2),
-        solve_sims: Some(4180),
+        solve_sims: Some(2080),
     });
     for (i, &(st, p, q, d, cp, cond, act, win)) in full_curve.iter().enumerate() {
         let seq = (steps_full.len() + 1) as u16;
@@ -8354,7 +8350,7 @@ fn populate_audit_history_db(db: &HistoryDb) {
             root_u: Some(win),
             root_est_steps: Some((18usize.saturating_sub(i)) as f32),
             solve_ms: Some(19.8),
-            solve_sims: Some(4320),
+            solve_sims: Some(2160),
         });
     }
     // Final standalone terminal outcome entry (`is_terminal = true`, `inferred_action = None`)
@@ -8518,7 +8514,7 @@ fn populate_audit_history_db(db: &HistoryDb) {
             root_u: Some(win),
             root_est_steps: Some((8usize.saturating_sub(i)) as f32),
             solve_ms: Some(19.4),
-            solve_sims: Some(4120),
+            solve_sims: Some(2040),
         })
         .collect();
     steps_partial.push(HistoryStep {
@@ -9077,10 +9073,8 @@ mod dat_reload_tests {
 
     #[test]
     fn async_apply_staged_update_is_non_blocking_guards_reentry_and_handles_results() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "icexiv_async_apply_update_{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("icexiv_async_apply_update_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
 
@@ -9145,7 +9139,10 @@ mod dat_reload_tests {
         // 2. Re-entrant ConfirmApplyStagedUpdate, ToggleMonitoring, and ToggleLocalApi(true)
         //    while Applying are all ignored cleanly.
         state.update(Message::ConfirmApplyStagedUpdate);
-        assert!(matches!(state.updater_state, UpdaterUiState::Applying { .. }));
+        assert!(matches!(
+            state.updater_state,
+            UpdaterUiState::Applying { .. }
+        ));
         state.update(Message::ToggleMonitoring);
         assert!(
             !state.live.monitoring,

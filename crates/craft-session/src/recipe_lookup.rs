@@ -545,7 +545,7 @@ struct ObservedCpContextKey {
 
 /// 实测 `obs_cp` 防抖高水位器：
 /// - 在同一 `(limits, job, profile)` 上下文内，若单帧或多帧 `_ParameterWidget` OCR 瞬时漏读（`obs_cp == None`），
-///   保持已观测到的食物/药水有效 CP 上限，绝不回落到裸档案 CP 导致 `cfg_sig` 反复翻转与 4 线程求解风暴；
+///   保持已观测到的食物/药水有效 CP 上限，绝不回落到裸档案 CP 导致 `cfg_sig` 反复翻转与高频重复求解风暴；
 /// - 只要配方上限、职业或玩家档案三围/等级/CP 发生显式变更（调高或调低），立即清空旧高水位并采用新档案 CP。
 #[derive(Debug, Clone, Default)]
 pub struct ObservedCpDebouncer {

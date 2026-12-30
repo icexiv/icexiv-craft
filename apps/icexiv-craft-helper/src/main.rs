@@ -1982,7 +1982,7 @@ mod tests {
         s1.live.step = 15;
         s1.live.solve_elapsed_ms = 20.3;
         s1.live.solve_elapsed_us = 20_300;
-        s1.live.simulations = 4_580;
+        s1.live.simulations = 2_280;
         if let Some(top1) = s1.live.recommendations.first_mut() {
             top1.win_prob = 0.873;
             top1.expected_quality = 30980;
@@ -2078,7 +2078,7 @@ mod tests {
             root_u: Some(0.91),
             root_est_steps: Some(12.0),
             solve_ms: Some(19.5),
-            solve_sims: Some(4200),
+            solve_sims: Some(2100),
         };
         let steps: Vec<_> = (1..=4).map(mk_step).collect();
         let now_s = telemetry::unix_now_secs();
@@ -8477,7 +8477,7 @@ mod tests {
                     root_u: Some(0.9),
                     root_est_steps: Some(4.0),
                     solve_ms: Some(19.2),
-                    solve_sims: Some(4150),
+                    solve_sims: Some(2060),
                 })
                 .collect()
         };
@@ -8666,7 +8666,7 @@ mod tests {
                 root_u: Some(0.89),
                 root_est_steps: Some(14.5),
                 solve_ms: Some(19.8),
-                solve_sims: Some(4320),
+                solve_sims: Some(2160),
             }
         };
         let steps = vec![
@@ -8734,9 +8734,9 @@ mod tests {
             rep.crafter.available_actions_mask,
             state.dat_available_actions_mask
         );
-        assert_eq!(rep.solver.threads, 4);
+        assert_eq!(rep.solver.threads, 1);
         assert!((rep.solver.mean_step_ms - 19.8).abs() < 0.01);
-        assert_eq!(rep.solver.mean_sims_per_step, 4320);
+        assert_eq!(rep.solver.mean_sims_per_step, 2160);
         assert_eq!(rep.outcome.start_step, 1);
         assert_eq!(rep.outcome.user_override_count, 1);
         assert_eq!(rep.steps[1].action_succeeded, Some(false));
@@ -13569,25 +13569,29 @@ mod tests {
     }
 
     #[test]
-    fn default_rl_solver_budget_is_20ms_4t() {
+    fn default_rl_solver_budget_is_20ms_1t() {
         assert_eq!(runtime::DEFAULT_RL_SOLVER_BUDGET_MS, 20);
         assert_eq!(runtime::DEFAULT_HEURISTIC_SOLVER_BUDGET_MS, 180);
-        assert_eq!(runtime::DEFAULT_SOLVER_THREADS, 4);
+        assert_eq!(runtime::DEFAULT_SOLVER_THREADS, 1);
 
         let state = AppState::audit_live_state(false, false);
         assert!((state.live.solve_elapsed_ms - 19.8).abs() < 0.01);
         assert_eq!(state.live.solve_elapsed_us, 19_800);
-        assert_eq!(state.live.simulations, 4_320);
+        assert_eq!(state.live.simulations, 2_160);
         let visits_sum: u64 = state.live.recommendations.iter().map(|r| r.visits).sum();
         assert!(
             visits_sum <= state.live.simulations,
             "audit recommendation visits ({visits_sum}) must not exceed simulations ({})",
             state.live.simulations
         );
+        let preview_parsed: telemetry::CraftTelemetryReportV1 =
+            serde_json::from_str(&state.telemetry_preview_json()).expect("parse preview");
+        assert_eq!(preview_parsed.solver.threads, 1);
+
         state.model_store.clear();
         let heur_info = state.telemetry_solver_info();
         assert_eq!(heur_info.budget_ms, 180);
-        assert_eq!(heur_info.threads, 4);
+        assert_eq!(heur_info.threads, 1);
     }
 
     #[test]
@@ -15721,7 +15725,7 @@ mod tests {
 
     #[test]
     fn cosmic_duty_pipeline_staging_sync_use_decrement_manual_override_dimmed_override_and_next_craft_reset()
-    {
+     {
         use craft_session::{
             CosmicDutyActionKind, CosmicDutyActionPerCraftLimit, DutyCraftBudget,
             recipe_spec_from_id,
@@ -16061,7 +16065,10 @@ mod tests {
             )
             .expect("manual override while dimmed");
         assert!(p_ov.cosmic_duty_state.manual_override);
-        assert!(p_ov.cosmic_duty_state.manual_override_allows_while_exhausted);
+        assert!(
+            p_ov.cosmic_duty_state
+                .manual_override_allows_while_exhausted
+        );
         assert_eq!(
             p_ov.cosmic_duty_state.current_craft_budget,
             DutyCraftBudget::Count(1)
@@ -16211,8 +16218,8 @@ mod tests {
 
     #[test]
     fn cosmic_duty_ui_controls_layout_zero_shift_and_headless_verify_pngs() {
-        use craft_session::{CosmicDutyActionPerCraftLimit, DutyCraftBudget};
         use crate::sim_sandbox::SimRecipeKind;
+        use craft_session::{CosmicDutyActionPerCraftLimit, DutyCraftBudget};
 
         fn assert_no_overlap(label: &str, texts: &[render_audit::CollectedText], w: f32, h: f32) {
             for t in texts {
@@ -16299,11 +16306,20 @@ mod tests {
         );
         assert!(cosmic_light.live.cosmic_duty_state.effective_usable());
 
-        for (lbl, w, h) in [("cosmic-1180x780", 1180u32, 780u32), ("cosmic-800x640", 800, 640)] {
+        for (lbl, w, h) in [
+            ("cosmic-1180x780", 1180u32, 780u32),
+            ("cosmic-800x640", 800, 640),
+        ] {
             let (_, out_c) = render_audit::render_state_to_image(&mut cosmic_light, w, h);
             let tc = render_audit::collect_text_shapes(&out_c);
             assert_no_overlap(lbl, &tc, w as f32, h as f32);
-            for needle in ["宇宙技能每炉上限", "专家技能", "宇宙稳手", "本炉剩余", "不限"] {
+            for needle in [
+                "宇宙技能每炉上限",
+                "专家技能",
+                "宇宙稳手",
+                "本炉剩余",
+                "不限",
+            ] {
                 assert!(
                     tc.iter()
                         .any(|t| t.text == needle && t.rect.min.x > crate::ui::SIDEBAR_WIDTH),
@@ -16313,7 +16329,9 @@ mod tests {
         }
 
         // Clicking manual override to 0 immediately updates & re-solves without stellar steady hand
-        cosmic_light.update(Message::SetCurrentCraftDutyBudget(DutyCraftBudget::Count(0)));
+        cosmic_light.update(Message::SetCurrentCraftDutyBudget(DutyCraftBudget::Count(
+            0,
+        )));
         assert_eq!(
             cosmic_light.live.cosmic_duty_state.current_craft_budget,
             DutyCraftBudget::Count(0)
@@ -16343,8 +16361,8 @@ mod tests {
         c_dark.live.cosmic_steady_hand_max_charges = 0;
         c_dark.live.material_miracle_charges = 4;
         c_dark.live.material_miracle_max_charges = 4;
-        let u1397_spec =
-            craft_session::recipe_spec_from_id(38_200, &c_dark.effective_profile()).expect("r38200");
+        let u1397_spec = craft_session::recipe_spec_from_id(38_200, &c_dark.effective_profile())
+            .expect("r38200");
         c_dark.live.cosmic_duty_state = craft_session::CosmicDutyCraftState::for_spec(
             &u1397_spec,
             db.cosmic_mission_for_recipe(38_200),

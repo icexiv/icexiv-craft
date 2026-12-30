@@ -2525,7 +2525,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     solver_strategy TEXT,
     speed_pref REAL,
     budget_ms INTEGER,
-    solver_threads INTEGER NOT NULL DEFAULT 4,
+    solver_threads INTEGER NOT NULL DEFAULT 1,
     cpu_isa TEXT NOT NULL DEFAULT 'scalar',
     mean_step_ms REAL NOT NULL DEFAULT 0.0,
     mean_sims_per_step INTEGER NOT NULL DEFAULT 0,

@@ -863,9 +863,21 @@ fn cosmic_duty_per_craft_limit_auto_resolution_across_all_mission_archetypes() {
     let base_st = craft_sim::ExpertState::initial(&spec);
 
     for (limit, expected_budget, expected_lit) in [
-        (CosmicDutyActionPerCraftLimit::Zero, DutyCraftBudget::Count(0), 0u8),
-        (CosmicDutyActionPerCraftLimit::One, DutyCraftBudget::Count(1), 1),
-        (CosmicDutyActionPerCraftLimit::Two, DutyCraftBudget::Count(2), 1),
+        (
+            CosmicDutyActionPerCraftLimit::Zero,
+            DutyCraftBudget::Count(0),
+            0u8,
+        ),
+        (
+            CosmicDutyActionPerCraftLimit::One,
+            DutyCraftBudget::Count(1),
+            1,
+        ),
+        (
+            CosmicDutyActionPerCraftLimit::Two,
+            DutyCraftBudget::Count(2),
+            1,
+        ),
         (
             CosmicDutyActionPerCraftLimit::Unlimited,
             DutyCraftBudget::Unlimited,
@@ -873,7 +885,10 @@ fn cosmic_duty_per_craft_limit_auto_resolution_across_all_mission_archetypes() {
         ),
     ] {
         let mut cs = CosmicDutyCraftState::for_spec(&spec, Some(u1392), limit);
-        assert_eq!(cs.action_kind, Some(CosmicDutyActionKind::StellarSteadyHand));
+        assert_eq!(
+            cs.action_kind,
+            Some(CosmicDutyActionKind::StellarSteadyHand)
+        );
         assert_eq!(cs.current_craft_budget, expected_budget);
         let solver_st = cs.apply_lit_as_1_to_solver_state(base_st);
         assert_eq!(solver_st.steady_hand_charges, expected_lit);
@@ -882,7 +897,8 @@ fn cosmic_duty_per_craft_limit_auto_resolution_across_all_mission_archetypes() {
         // When _ActionContents dims -> effective_usable becomes false (0)
         assert!(cs.set_action_contents_exhausted(true));
         assert_eq!(
-            cs.apply_lit_as_1_to_solver_state(base_st).steady_hand_charges,
+            cs.apply_lit_as_1_to_solver_state(base_st)
+                .steady_hand_charges,
             0
         );
 
@@ -891,14 +907,16 @@ fn cosmic_duty_per_craft_limit_auto_resolution_across_all_mission_archetypes() {
         assert!(cs.manual_override);
         assert!(cs.manual_override_allows_while_exhausted);
         assert_eq!(
-            cs.apply_lit_as_1_to_solver_state(base_st).steady_hand_charges,
+            cs.apply_lit_as_1_to_solver_state(base_st)
+                .steady_hand_charges,
             1
         );
 
         // Subsequent dimmed observation does not fight manual override
         assert!(!cs.set_action_contents_exhausted(true));
         assert_eq!(
-            cs.apply_lit_as_1_to_solver_state(base_st).steady_hand_charges,
+            cs.apply_lit_as_1_to_solver_state(base_st)
+                .steady_hand_charges,
             1
         );
 
@@ -918,7 +936,10 @@ fn cosmic_duty_per_craft_limit_auto_resolution_across_all_mission_archetypes() {
         db.cosmic_mission(1397),
         CosmicDutyActionPerCraftLimit::Unlimited,
     );
-    assert_eq!(cs_mm.action_kind, Some(CosmicDutyActionKind::MaterialMiracle));
+    assert_eq!(
+        cs_mm.action_kind,
+        Some(CosmicDutyActionKind::MaterialMiracle)
+    );
     let solver_mm = cs_mm.apply_lit_as_1_to_solver_state(mm_st);
     assert_eq!(solver_mm.material_miracle_charges, 1);
     assert_eq!(solver_mm.steady_hand_charges, 0);
@@ -927,8 +948,8 @@ fn cosmic_duty_per_craft_limit_auto_resolution_across_all_mission_archetypes() {
 #[test]
 fn tracker_duty_uses_single_decrement_rollback_recovery_and_manual_use_at_zero_budget() {
     use craft_session::{
-        CosmicDutyActionKind, CosmicDutyActionPerCraftLimit, CosmicDutyCraftState,
-        DutyCraftBudget, ExpertStateTracker,
+        CosmicDutyActionKind, CosmicDutyActionPerCraftLimit, CosmicDutyCraftState, DutyCraftBudget,
+        ExpertStateTracker,
     };
     use craft_sim::ExpertAction;
     use vision::{ObservedCraftingBuffs, SynthesisObservation};

@@ -1115,11 +1115,11 @@ pub fn sample_default_report_preview_json() -> String {
             mode: TelemetrySolverMode::RlPuct,
             strategy: TelemetrySolverStrategy::Auto,
             speed_pref: 0.48,
-            budget_ms: 50,
-            threads: 4,
+            budget_ms: 20,
+            threads: 1,
             cpu_isa: TelemetryCpuIsa::Avx2,
-            mean_step_ms: 42.5,
-            mean_sims_per_step: 4800,
+            mean_step_ms: 19.6,
+            mean_sims_per_step: 2160,
         },
     )
 }

@@ -1,6 +1,6 @@
 //! Pure-local interactive UI debugging sandbox (`--sim`).
 //!
-//! Drives the real `ExpertOnlineSolver` (`RL-PUCT` 20ms + local `craft-rl-v1` weights when
+//! Drives the real `ExpertOnlineSolver` (`RL-PUCT` 1T 20ms + local `craft-rl-v1` weights when
 //! present, graceful `HeuristicMcts` fallback otherwise), real `ExpertSim` physics + `CN 7.55`
 //! orb transition model (`CalibratedOrbModel::cn_live_755` with 2-Turn Robust HMM), real
 //! `Overlay` HUD pipeline, and an isolated in-memory SQLite `HistoryDb` — strictly zero writes
@@ -236,7 +236,8 @@ impl SimSandbox {
         budget_ms: u64,
     ) -> ExpertSolveOutput {
         let solver_state = if self.cosmic_duty_state.action_kind.is_some() {
-            self.cosmic_duty_state.apply_lit_as_1_to_solver_state(*state)
+            self.cosmic_duty_state
+                .apply_lit_as_1_to_solver_state(*state)
         } else {
             *state
         };
@@ -310,13 +311,14 @@ impl SimSandbox {
         match kind {
             SimRecipeKind::ExpertWaterway => damaged_waterway_component_preset(profile),
             SimRecipeKind::Normal750 => normal_750_recipe_preset(job, profile),
-            SimRecipeKind::CosmicSteadyHand => recipe_spec_from_id(37_984, profile)
-                .unwrap_or_else(|| {
+            SimRecipeKind::CosmicSteadyHand => {
+                recipe_spec_from_id(37_984, profile).unwrap_or_else(|| {
                     let mut s = damaged_waterway_component_preset(profile);
                     s.recipe_id = Some(37_984);
                     s.stellar_steady_hand_charges = 2;
                     s
-                }),
+                })
+            }
             SimRecipeKind::CosmicMaterialMiracle => recipe_spec_from_id(38_200, profile)
                 .unwrap_or_else(|| {
                     let mut s = damaged_waterway_component_preset(profile);
@@ -1520,7 +1522,7 @@ pub fn populate_sim_history_db(db: &HistoryDb) {
                 root_u: Some(win),
                 root_est_steps: None,
                 solve_ms: Some(19.6),
-                solve_sims: Some(4260),
+                solve_sims: Some(2120),
             })
             .collect()
     };

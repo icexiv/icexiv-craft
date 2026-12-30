@@ -1205,11 +1205,7 @@ pub fn is_retryable_rename_error(err: &std::io::Error) -> bool {
     matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
-fn retry_rename_op<F>(
-    max_attempts: usize,
-    retry_delay: Duration,
-    mut op: F,
-) -> std::io::Result<()>
+fn retry_rename_op<F>(max_attempts: usize, retry_delay: Duration, mut op: F) -> std::io::Result<()>
 where
     F: FnMut() -> std::io::Result<()>,
 {

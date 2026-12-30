@@ -18,9 +18,9 @@ use craft_rl::{
 };
 use craft_session::{
     ActionConfidence, CosmicDutyActionKind, CosmicDutyActionPerCraftLimit, CosmicDutyCraftState,
-    CraftSessionMachine, DutyActionDisambiguationHint, DutyCraftBudget,
-    EfficiencyCalibrationAlert, ExpertStateTracker, LimitsDecision, RecipeCollisionInfo,
-    RecipeDatabase, RecipeDisambiguationHints, RecipeLimitsStabilizer, SESSION_CLOSED_CLEAR_STREAK,
+    CraftSessionMachine, DutyActionDisambiguationHint, DutyCraftBudget, EfficiencyCalibrationAlert,
+    ExpertStateTracker, LimitsDecision, RecipeCollisionInfo, RecipeDatabase,
+    RecipeDisambiguationHints, RecipeLimitsStabilizer, SESSION_CLOSED_CLEAR_STREAK,
     SESSION_REOPEN_CHANGE_CONFIRM_STREAK, SESSION_REOPEN_OPENING_CONFIRM_STREAK, SessionInput,
     SessionPersistOp, SessionPhase, SessionSnapshot, SessionTopAction, SessionTransition,
     identify_recipe_detailed, identify_recipe_detailed_with_cp_floor,
@@ -80,8 +80,8 @@ pub const DEFAULT_RL_SOLVER_BUDGET_MS: u64 = 20;
 /// Default per-step solver time budget (ms) for heuristic MCTS fallback without RL weights.
 pub const DEFAULT_HEURISTIC_SOLVER_BUDGET_MS: u64 = 180;
 
-/// Default solver search worker thread count.
-pub const DEFAULT_SOLVER_THREADS: usize = 4;
+/// Default solver search thread count (`1T` single-threaded zero-pool path).
+pub const DEFAULT_SOLVER_THREADS: usize = 1;
 /// Background capture polling interval while synthesis window is open (active crafting).
 pub(crate) const CAPTURE_POLL_ACTIVE_MS: u64 = 220;
 /// Background capture polling interval while FF14 is connected/visible but not crafting.
@@ -646,8 +646,8 @@ impl LiveCopilotPipeline {
     fn cosmic_duty_recipe_key_for_spec(
         spec: &ExpertRecipeSpec,
     ) -> (Option<u32>, Option<CosmicDutyActionKind>, u8) {
-        let (kind, max_c) = CosmicDutyActionKind::from_spec(spec)
-            .map_or((None, 0), |(k, m)| (Some(k), m));
+        let (kind, max_c) =
+            CosmicDutyActionKind::from_spec(spec).map_or((None, 0), |(k, m)| (Some(k), m));
         (spec.recipe_id, kind, max_c)
     }
 

@@ -435,6 +435,52 @@ impl LiveCraftView {
     pub fn top1(&self) -> Option<&RecommendationView> {
         self.recommendations.first()
     }
+
+    /// Whether a `Suspended` session has preserved recipe/craft telemetry that should stay visible
+    /// in the bottom-left live card (changing status dot/badge only, with zero layout shift).
+    pub fn has_suspended_craft_data(&self) -> bool {
+        self.session_phase == SessionPhase::Suspended
+            && ((!self.recipe_name.is_empty() && self.recipe_name != "正在识别配方…")
+                || self.progress.max > 0)
+    }
+
+    /// Populate/refresh the live craft telemetry snapshot from an identified `spec` + `ExpertState`.
+    pub fn apply_identified_craft_telemetry(&mut self, spec: &ExpertRecipeSpec, st: &ExpertState) {
+        self.recipe_id = spec.recipe_id;
+        self.item_icon_id = resolve_recipe_icon_id(spec.recipe_id, &spec.name_cn);
+        self.recipe_name = spec.name_cn.clone();
+        let is_cosmic_recipe = spec.stellar_steady_hand_charges > 0
+            || spec.material_miracle_charges > 0
+            || spec
+                .recipe_id
+                .and_then(|id| craft_session::RecipeDatabase::global().recipe(id))
+                .is_some_and(|r| r.is_cosmic);
+        self.recipe_category = RecipeCategory::from_spec(spec, is_cosmic_recipe);
+        self.cosmic_steady_hand_charges = st.steady_hand_charges;
+        self.cosmic_steady_hand_max_charges = spec.stellar_steady_hand_charges;
+        self.material_miracle_charges = st.material_miracle_charges;
+        self.material_miracle_max_charges = spec.material_miracle_charges;
+        self.step = st.step;
+        self.condition = st.condition;
+        self.progress = ValuePair {
+            current: st.progress,
+            max: spec.max_progress,
+        };
+        self.quality = ValuePair {
+            current: st.quality,
+            max: spec.max_quality,
+        };
+        self.target_quality = spec.target_quality.unwrap_or(spec.max_quality);
+        self.durability = ValuePair {
+            current: u32::from(st.durability),
+            max: u32::from(spec.max_durability),
+        };
+        self.cp = ValuePair {
+            current: u32::from(st.cp),
+            max: u32::from(spec.max_cp),
+        };
+        self.active_buffs = st.active_buff_capsules();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2759,7 +2805,6 @@ impl AppState {
             }
 
             self.live.is_crafting = false;
-            self.live.recipe_identified = false;
             self.live.is_settling = false;
             self.live.settling_detail = None;
             self.live.terminal_outcome = None;
@@ -2768,6 +2813,14 @@ impl AppState {
             self.live.recommendations.clear();
             self.live.low_winrate_warning = None;
             if payload.session_snapshot.phase == SessionPhase::Suspended {
+                // Preserve the last valid craft snapshot in `self.live` during Suspended
+                // (hydrating from `payload.spec` + `payload.tracked_state` if identified so even
+                // an immediate transition never blanks the bottom-left live card).
+                if payload.recipe_identified && payload.spec.max_progress > 0 {
+                    self.live
+                        .apply_identified_craft_telemetry(&payload.spec, &payload.tracked_state);
+                    self.live.recipe_identified = true;
+                }
                 self.live.window_status_text = format!(
                     "制作挂起 · 等待制作窗恢复 (#{})",
                     self.live
@@ -2775,6 +2828,7 @@ impl AppState {
                         .max(payload.session_snapshot.state.map_or(0, |s| s.step))
                 );
             } else {
+                self.live.recipe_identified = false;
                 self.live.window_status_text = format!(
                     "已连接 FF14（{}×{}）· 准备就绪",
                     payload.frame_size.0, payload.frame_size.1
@@ -2863,40 +2917,7 @@ impl AppState {
             "已连接 FF14（{}×{} · {:.1}ms）",
             payload.frame_size.0, payload.frame_size.1, payload.capture_ms
         );
-        self.live.recipe_id = spec.recipe_id;
-        self.live.item_icon_id = resolve_recipe_icon_id(spec.recipe_id, &spec.name_cn);
-        self.live.recipe_name = spec.name_cn.clone();
-        let is_cosmic_recipe = spec.stellar_steady_hand_charges > 0
-            || spec.material_miracle_charges > 0
-            || spec
-                .recipe_id
-                .and_then(|id| craft_session::RecipeDatabase::global().recipe(id))
-                .is_some_and(|r| r.is_cosmic);
-        self.live.recipe_category = RecipeCategory::from_spec(spec, is_cosmic_recipe);
-        self.live.cosmic_steady_hand_charges = st.steady_hand_charges;
-        self.live.cosmic_steady_hand_max_charges = spec.stellar_steady_hand_charges;
-        self.live.material_miracle_charges = st.material_miracle_charges;
-        self.live.material_miracle_max_charges = spec.material_miracle_charges;
-        self.live.step = st.step;
-        self.live.condition = st.condition;
-        self.live.progress = ValuePair {
-            current: st.progress,
-            max: spec.max_progress,
-        };
-        self.live.quality = ValuePair {
-            current: st.quality,
-            max: spec.max_quality,
-        };
-        self.live.target_quality = spec.target_quality.unwrap_or(spec.max_quality);
-        self.live.durability = ValuePair {
-            current: u32::from(st.durability),
-            max: u32::from(spec.max_durability),
-        };
-        self.live.cp = ValuePair {
-            current: u32::from(st.cp),
-            max: u32::from(spec.max_cp),
-        };
-        self.live.active_buffs = st.active_buff_capsules();
+        self.live.apply_identified_craft_telemetry(spec, &st);
 
         // Build real SkillDispatchTable for keycaps + Overlay hotbar highlight rects (with DPI scale).
         let dat_loaded = self.dat_snapshot.is_some();

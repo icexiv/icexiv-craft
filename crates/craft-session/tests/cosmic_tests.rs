@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
 
 use craft_session::{
-    CosmicMissionArchetype, CosmicMissionRecipeEntry, CosmicRecipeRole,
-    MATERIAL_MIRACLE_ACTION_ID, RecipeDatabase, STELLAR_STEADY_HAND_ACTION_ID,
-    apply_stage_multiplier, classify_mission_archetype, expected_single_craft_score,
-    identify_recipe_detailed, max_single_craft_score, min_quality_for_target_score,
-    score_collectable, score_collectable_pct, score_normal_hq, score_required_quality,
-    score_single_craft, score_single_craft_with_multiplier,
+    CosmicMissionArchetype, CosmicMissionRecipeEntry, CosmicRecipeRole, MATERIAL_MIRACLE_ACTION_ID,
+    RecipeDatabase, STELLAR_STEADY_HAND_ACTION_ID, apply_stage_multiplier,
+    classify_mission_archetype, expected_single_craft_score, identify_recipe_detailed,
+    max_single_craft_score, min_quality_for_target_score, score_collectable, score_collectable_pct,
+    score_normal_hq, score_required_quality, score_single_craft,
+    score_single_craft_with_multiplier,
 };
 use craft_sim::{CraftCondition, CrafterProfile, DoHJob};
 use vision::ValuePair;
@@ -36,7 +36,11 @@ fn embedded_icxr_v5_exhaustive_cosmic_mission_integrity() {
         prev_id = m.mission_id;
         assert!(!m.name_cn.is_empty());
         assert_eq!(db.cosmic_mission(m.mission_id), Some(m));
-        assert!(m.doh_job().is_some(), "U{} must map to a DoH job", m.mission_id);
+        assert!(
+            m.doh_job().is_some(),
+            "U{} must map to a DoH job",
+            m.mission_id
+        );
         assert!(
             !m.recipes.is_empty(),
             "U{} must link at least one valid crafting recipe",
@@ -243,7 +247,10 @@ fn embedded_icxr_v5_spot_checks_representative_missions() {
         let m = db.cosmic_mission(mid).expect("U1060/U1390");
         assert_eq!(m.todo_mode, 4);
         assert_eq!(m.supply_count, 2);
-        assert_eq!((m.bronze_score, m.silver_score, m.gold_score), (400, 800, 1000));
+        assert_eq!(
+            (m.bronze_score, m.silver_score, m.gold_score),
+            (400, 800, 1000)
+        );
         assert_eq!(m.duty_action_id, STELLAR_STEADY_HAND_ACTION_ID);
         assert_eq!(m.duty_action_charges, 1);
         assert!(m.deliverables.is_empty());
@@ -302,7 +309,10 @@ fn embedded_icxr_v5_spot_checks_representative_missions() {
     assert_eq!(u1392.duty_action_charges, 2);
     assert_eq!(u1392.recipes[0].recipe_id, 37984);
     assert_eq!(u1392.recipes[0].refin_thresholds, Some([50, 60, 85]));
-    assert_eq!(u1392.archetype(), CosmicMissionArchetype::FixedZeroSpareMulti);
+    assert_eq!(
+        u1392.archetype(),
+        CosmicMissionArchetype::FixedZeroSpareMulti
+    );
 
     // U1395 / U1396 / U1397: Mastery3Stage
     let u1395 = db.cosmic_mission(1395).expect("U1395");
@@ -337,7 +347,10 @@ fn embedded_icxr_v5_spot_checks_representative_missions() {
     assert_eq!(u1523.duty_action_id, 0);
     assert!(u1523.recipes[0].can_be_hq);
     assert!(!u1523.recipes[0].is_collectable);
-    assert_eq!(u1523.archetype(), CosmicMissionArchetype::FixedZeroSpareMulti);
+    assert_eq!(
+        u1523.archetype(),
+        CosmicMissionArchetype::FixedZeroSpareMulti
+    );
 
     let u1527 = db.cosmic_mission(1527).expect("U1527");
     assert_eq!(u1527.primary_job, 14);
@@ -347,7 +360,10 @@ fn embedded_icxr_v5_spot_checks_representative_missions() {
     assert_eq!(u1527.duty_action_id, MATERIAL_MIRACLE_ACTION_ID);
     assert_eq!(u1527.duty_action_charges, 2);
     assert!(u1527.recipes[0].can_be_hq);
-    assert_eq!(u1527.archetype(), CosmicMissionArchetype::FixedZeroSpareMulti);
+    assert_eq!(
+        u1527.archetype(),
+        CosmicMissionArchetype::FixedZeroSpareMulti
+    );
 }
 
 #[test]
@@ -478,7 +494,10 @@ fn cosmic_min_quality_for_target_score_exact_inverse_boundaries() {
         };
         for max_q in [2470u32, 17300, 22100] {
             for mult in [100u16, 150, 200] {
-                assert_eq!(min_quality_for_target_score(max_q, &entry, mult, 0), Some(0));
+                assert_eq!(
+                    min_quality_for_target_score(max_q, &entry, mult, 0),
+                    Some(0)
+                );
                 assert_eq!(
                     min_quality_for_target_score(
                         max_q,
@@ -488,8 +507,9 @@ fn cosmic_min_quality_for_target_score_exact_inverse_boundaries() {
                     ),
                     None
                 );
-                for target in [1u32, 100, 101, 300, 301, 700, 760, 840, 900, 1000, 1260, 1500, 2000]
-                {
+                for target in [
+                    1u32, 100, 101, 300, 301, 700, 760, 840, 900, 1000, 1260, 1500, 2000,
+                ] {
                     let max_possible = apply_stage_multiplier(1000, mult);
                     let res = min_quality_for_target_score(max_q, &entry, mult, target);
                     if target > max_possible {
@@ -542,17 +562,41 @@ fn cosmic_min_quality_for_target_score_exact_inverse_boundaries() {
     let u1067 = db.cosmic_mission(1067).unwrap();
     let req_inter = &u1067.recipes[0];
     let req_final = &u1067.recipes[1];
-    assert_eq!(min_quality_for_target_score(23000, req_inter, 100, 80), Some(23000));
-    assert_eq!(min_quality_for_target_score(23000, req_inter, 100, 81), None);
-    assert_eq!(min_quality_for_target_score(33500, req_final, 100, 1000), Some(33500));
-    assert_eq!(min_quality_for_target_score(33500, req_final, 100, 1001), None);
+    assert_eq!(
+        min_quality_for_target_score(23000, req_inter, 100, 80),
+        Some(23000)
+    );
+    assert_eq!(
+        min_quality_for_target_score(23000, req_inter, 100, 81),
+        None
+    );
+    assert_eq!(
+        min_quality_for_target_score(33500, req_final, 100, 1000),
+        Some(33500)
+    );
+    assert_eq!(
+        min_quality_for_target_score(33500, req_final, 100, 1001),
+        None
+    );
 
     // 3. Normal HQ final & intermediate
     let u1527_entry = &db.cosmic_mission(1527).unwrap().recipes[0];
-    assert_eq!(min_quality_for_target_score(9200, u1527_entry, 100, 200), Some(0));
-    assert_eq!(min_quality_for_target_score(9200, u1527_entry, 100, 201), Some(9200));
-    assert_eq!(min_quality_for_target_score(9200, u1527_entry, 100, 800), Some(9200));
-    assert_eq!(min_quality_for_target_score(9200, u1527_entry, 100, 801), None);
+    assert_eq!(
+        min_quality_for_target_score(9200, u1527_entry, 100, 200),
+        Some(0)
+    );
+    assert_eq!(
+        min_quality_for_target_score(9200, u1527_entry, 100, 201),
+        Some(9200)
+    );
+    assert_eq!(
+        min_quality_for_target_score(9200, u1527_entry, 100, 800),
+        Some(9200)
+    );
+    assert_eq!(
+        min_quality_for_target_score(9200, u1527_entry, 100, 801),
+        None
+    );
 
     let hq_inter = CosmicMissionRecipeEntry {
         recipe_id: 2,
@@ -566,10 +610,22 @@ fn cosmic_min_quality_for_target_score_exact_inverse_boundaries() {
         eval_category: 3,
         refin_thresholds: None,
     };
-    assert_eq!(min_quality_for_target_score(5000, &hq_inter, 100, 80), Some(0));
-    assert_eq!(min_quality_for_target_score(5000, &hq_inter, 100, 81), Some(5000));
-    assert_eq!(min_quality_for_target_score(5000, &hq_inter, 100, 250), Some(5000));
-    assert_eq!(min_quality_for_target_score(5000, &hq_inter, 100, 251), None);
+    assert_eq!(
+        min_quality_for_target_score(5000, &hq_inter, 100, 80),
+        Some(0)
+    );
+    assert_eq!(
+        min_quality_for_target_score(5000, &hq_inter, 100, 81),
+        Some(5000)
+    );
+    assert_eq!(
+        min_quality_for_target_score(5000, &hq_inter, 100, 250),
+        Some(5000)
+    );
+    assert_eq!(
+        min_quality_for_target_score(5000, &hq_inter, 100, 251),
+        None
+    );
 }
 
 #[test]
@@ -626,7 +682,10 @@ fn recipe_lookup_result_exposes_cosmic_mission_lookup() {
     assert_eq!(u1396_res.cosmic_mission_id, Some(1396));
     let u1396_meta = u1396_res.cosmic_mission().expect("U1396 CosmicMissionMeta");
     assert_eq!(u1396_meta.mission_id, 1396);
-    assert_eq!(u1396_meta.archetype(), CosmicMissionArchetype::Mastery3Stage);
+    assert_eq!(
+        u1396_meta.archetype(),
+        CosmicMissionArchetype::Mastery3Stage
+    );
     assert_eq!(u1396_meta.duty_action_charges, 4);
 
     // 2. Non-Cosmic recipe (WVR waterway 38251: 11250 / 31520 / 60) -> cosmic_mission_id == None

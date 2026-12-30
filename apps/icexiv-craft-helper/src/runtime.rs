@@ -1741,15 +1741,11 @@ impl LiveCopilotPipeline {
             //     (a) Synthesis N47 配方标题：单帧高置信 (score>=0.60 && margin>=0.12) 或连续 2 帧一致即锁定；
             //     (b) _ActionContents 任务指令 1：连续 2 帧兼容观测即锁定（单槽无技能 / 双槽图标 + 上限 y）。
             let pre_gcd_dimmed = hotbar_gcd.is_some_and(|g| g.gcd_active);
-            let pre_terminal = self.recipe_initialized
-                && self.tracker.state().is_terminal(self.tracker.spec());
+            let pre_terminal =
+                self.recipe_initialized && self.tracker.state().is_terminal(self.tracker.spec());
             let name_hint_updated = self.advance_recipe_name_disambiguation(recipe_title_match);
             let (duty_hint_updated, confirmed_duty_charges) = self
-                .advance_duty_action_disambiguation(
-                    duty_steady_hand,
-                    pre_gcd_dimmed,
-                    pre_terminal,
-                );
+                .advance_duty_action_disambiguation(duty_steady_hand, pre_gcd_dimmed, pre_terminal);
             let disambiguation_updated = name_hint_updated || duty_hint_updated;
 
             if matches!(decision, LimitsDecision::Keep { .. })
@@ -1802,9 +1798,7 @@ impl LiveCopilotPipeline {
                         self.reset_solver_search_cache();
                         forced_resolve = true;
                     }
-                    if duty_hint_updated
-                        && let Some(raw_c) = confirmed_duty_charges
-                    {
+                    if duty_hint_updated && let Some(raw_c) = confirmed_duty_charges {
                         let ssh_max = self.tracker.spec().stellar_steady_hand_charges;
                         let mm_max = self.tracker.spec().material_miracle_charges;
                         if ssh_max > 0 {
@@ -2746,6 +2740,7 @@ impl LiveCopilotPipeline {
     /// 推进 `Synthesis` N47 配方标题确认状态机：
     /// - 单帧高置信（`score >= 0.60 && margin >= 0.12`）立即锁定；
     /// - 常规安全命中（`score >= 0.45 && margin >= 0.020`）连续 2 帧一致后锁定。
+    ///
     /// 返回本帧是否新锁定了配方名提示。
     fn advance_recipe_name_disambiguation(
         &mut self,
@@ -2802,8 +2797,7 @@ impl LiveCopilotPipeline {
             && d_obs.layout_confidence >= 0.55
         {
             Some(DutyActionDisambiguationHint::SingleSlotNoDutyAction)
-        } else if d_obs.layout_mode == DutyActionLayoutMode::Dual
-            && d_obs.layout_confidence >= 0.55
+        } else if d_obs.layout_mode == DutyActionLayoutMode::Dual && d_obs.layout_confidence >= 0.55
         {
             let kind = (d_obs.detected_icon_kind != DutyActionIconKind::Unknown)
                 .then_some(d_obs.detected_icon_kind);

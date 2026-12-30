@@ -1502,7 +1502,8 @@ async fn load_wks_cosmic_missions(
                 } else {
                     todo0.map_or(0, |t| t.mode)
                 };
-                let bronze_score = todo0.map_or(0, |t| if t.mode == 4 { t.target_score } else { 0 });
+                let bronze_score =
+                    todo0.map_or(0, |t| if t.mode == 4 { t.target_score } else { 0 });
 
                 let mut ssh_charges = 0u8;
                 let mut mm_charges = 0u8;
@@ -1545,10 +1546,8 @@ async fn load_wks_cosmic_missions(
                 let mut stages = Vec::new();
                 if is_mastery_3stage {
                     for t in &todo_slots {
-                        let (recover_time_secs, recover_charges) = wks_recovers
-                            .get(&t.recover_id)
-                            .copied()
-                            .unwrap_or((0, 0));
+                        let (recover_time_secs, recover_charges) =
+                            wks_recovers.get(&t.recover_id).copied().unwrap_or((0, 0));
                         stages.push(CosmicMissionStage {
                             target_score: t.target_score,
                             score_multiplier_pct: t.score_multiplier_pct,
@@ -1627,8 +1626,10 @@ async fn load_wks_cosmic_missions(
                 let mut mission_recipes = Vec::with_capacity(valid_rids.len());
                 for &rid in &valid_rids {
                     let extra = &recipe_extras[&rid];
-                    let (can_be_hq, is_collectable) =
-                        item_flags.get(&extra.item_id).copied().unwrap_or((false, false));
+                    let (can_be_hq, is_collectable) = item_flags
+                        .get(&extra.item_id)
+                        .copied()
+                        .unwrap_or((false, false));
                     let eval_category = eval_category_by_item
                         .get(&extra.item_id)
                         .copied()

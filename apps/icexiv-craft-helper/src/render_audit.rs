@@ -691,6 +691,10 @@ pub fn run_render_audit(out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     render_refactor_suspended_ui_png(&refactor_suspended_path)?;
     written.push(refactor_suspended_path);
 
+    let refactor_suspended_dark_path = out_dir.join("refactor-suspended-ui-dark.png");
+    render_suspended_ui_png(&refactor_suspended_dark_path, true)?;
+    written.push(refactor_suspended_dark_path);
+
     let fix821_clean_path = out_dir.join("fix821-overlay-clean.png");
     let fix821_debug_path = out_dir.join("fix821-overlay-debug.png");
     render_fix821_overlay_comparison_pair(&fix821_clean_path, &fix821_debug_path)?;
@@ -1323,10 +1327,15 @@ pub fn render_refactor_duty_overlay_png(out_path: &Path) -> Result<(), String> {
 }
 
 /// Headless render (`1180×820`) verifying `SessionPhase::Suspended` consistency between
-/// sidebar bottom unified「当前实时」(`挂起` / `制作挂起 (#21)`), top status badge (`挂起中`), and
-/// sidebar「最近记录」top row (`统一规格的强化纤维 · 21步 · 制作中`).
+/// sidebar bottom unified live card (full preserved craft telemetry with amber dot + `挂起` pill),
+/// top status badge (`挂起中`), and sidebar「最近记录」top row (`统一规格的强化纤维 · 21步 · 制作中`).
 pub fn render_refactor_suspended_ui_png(out_path: &Path) -> Result<(), String> {
-    let mut state = AppState::audit_live_state(false, false);
+    render_suspended_ui_png(out_path, false)
+}
+
+/// Theme-parameterized headless render (`1180×820`) of the `Suspended` UI state (light or dark).
+pub fn render_suspended_ui_png(out_path: &Path, dark: bool) -> Result<(), String> {
+    let mut state = AppState::audit_live_state(dark, false);
     if let Some(ref mut snap) = state.dat_snapshot {
         snap.cfg =
             icexiv_data::dat::FfxivCfg::parse("UiBaseScale\t2\nUiHighScale\t0\nScreenMode\t2\n")
@@ -1336,11 +1345,27 @@ pub fn render_refactor_suspended_ui_png(out_path: &Path) -> Result<(), String> {
     state.live.window_connected = true;
     state.live.session_phase = craft_session::SessionPhase::Suspended;
     state.live.is_crafting = false;
+    state.live.recipe_identified = true;
     state.live.is_settling = false;
     state.live.terminal_outcome = None;
     state.live.recipe_id = Some(38124);
+    state.live.item_icon_id =
+        crate::icon_cache::resolve_recipe_icon_id(Some(38124), "统一规格的强化纤维");
     state.live.recipe_name = "统一规格的强化纤维".to_string();
+    state.live.recipe_category = crate::state::RecipeCategory::Expert;
+    state.live.cosmic_steady_hand_charges = 2;
+    state.live.cosmic_steady_hand_max_charges = 2;
     state.live.step = 21;
+    state.live.progress = vision::ValuePair::new(9200, 12300);
+    state.live.quality = vision::ValuePair::new(2500, 2500);
+    state.live.target_quality = 2500;
+    state.live.durability = vision::ValuePair::new(30, 60);
+    state.live.cp = vision::ValuePair::new(240, 664);
+    state.live.active_buffs = vec![
+        "内静 10".to_string(),
+        "改革 2".to_string(),
+        "掌握 4".to_string(),
+    ];
     state.live.window_status_text = "制作挂起 · 等待制作窗恢复 (#21)".to_string();
     state.live.recommendations.clear();
 
@@ -1422,6 +1447,7 @@ pub fn render_refactor_suspended_ui_png(out_path: &Path) -> Result<(), String> {
         },
     );
     state.refresh_history_cache();
+    state.prefetch_visible_icons_blocking(std::time::Duration::from_secs(4));
 
     let (img, _) = render_state_to_image(&mut state, 1180, 820);
     img.save(out_path).map_err(|e| e.to_string())

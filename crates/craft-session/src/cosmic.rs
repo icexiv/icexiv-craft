@@ -482,8 +482,12 @@ pub fn min_quality_for_target_score(
     }
 
     if entry.required_quality > 0 {
-        let clear_base =
-            score_required_quality(entry.eval_category, entry.required_quality, entry.required_quality, true);
+        let clear_base = score_required_quality(
+            entry.eval_category,
+            entry.required_quality,
+            entry.required_quality,
+            true,
+        );
         if apply_stage_multiplier(clear_base, multiplier_pct) >= target_score
             && entry.required_quality <= max_quality
         {
@@ -493,7 +497,8 @@ pub fn min_quality_for_target_score(
     }
 
     if entry.can_be_hq {
-        let nq = apply_stage_multiplier(score_normal_hq(entry.eval_category, false), multiplier_pct);
+        let nq =
+            apply_stage_multiplier(score_normal_hq(entry.eval_category, false), multiplier_pct);
         if nq >= target_score {
             return Some(0);
         }

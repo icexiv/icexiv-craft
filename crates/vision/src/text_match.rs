@@ -116,12 +116,11 @@ fn load_cjk_font() -> Option<FontArc> {
     None
 }
 
+type TightGlyphBitmap = (Vec<f32>, usize, usize, Vec<(f32, f32)>);
+
 /// 将给定文本用 `font` 光栅化为紧致裁剪后的灰度覆盖图（值域 `[0.0, 1.0]`），
 /// 返回 `(pixels, width, height, char_x_spans_in_tight_crop)`。
-fn rasterize_tight_glyph_bitmap(
-    font: &FontArc,
-    label: &str,
-) -> Option<(Vec<f32>, usize, usize, Vec<(f32, f32)>)> {
+fn rasterize_tight_glyph_bitmap(font: &FontArc, label: &str) -> Option<TightGlyphBitmap> {
     let px_size = 36.0f32;
     let scale = PxScale::from(px_size);
     let scaled = font.as_scaled(scale);
@@ -491,7 +490,8 @@ pub fn extract_dark_panel_text_crop_with_gap(
         }
         col_counts[x] = cnt;
     }
-    let (min_x, max_x) = find_dominant_horizontal_cluster(&col_counts, line_h, max_inter_gap_ratio)?;
+    let (min_x, max_x) =
+        find_dominant_horizontal_cluster(&col_counts, line_h, max_inter_gap_ratio)?;
 
     // 5. 紧致裁剪主文字团块的垂直边界
     let mut min_y = band_y1;
@@ -618,11 +618,7 @@ pub struct TextTemplate {
     pub char_x_spans: Vec<(usize, usize)>,
 }
 
-fn scale_char_x_spans(
-    raw_spans: &[(f32, f32)],
-    cw: usize,
-    target_w: usize,
-) -> Vec<(usize, usize)> {
+fn scale_char_x_spans(raw_spans: &[(f32, f32)], cw: usize, target_w: usize) -> Vec<(usize, usize)> {
     let scale_x = target_w as f32 / cw.max(1) as f32;
     raw_spans
         .iter()
@@ -1078,18 +1074,21 @@ fn merge_char_x_span(
     (min_x < max_x).then_some((min_x, max_x))
 }
 
-static RECIPE_TITLE_MATCHER_CACHE: OnceLock<Mutex<VecDeque<(Vec<String>, Arc<ClosedVocabMatcher>)>>> =
+type RecipeTitleMatcherCacheEntry = (Vec<String>, Arc<ClosedVocabMatcher>);
+
+static RECIPE_TITLE_MATCHER_CACHE: OnceLock<Mutex<VecDeque<RecipeTitleMatcherCacheEntry>>> =
     OnceLock::new();
 
 fn cached_recipe_title_matcher(candidate_names: &[String]) -> Option<Arc<ClosedVocabMatcher>> {
     if candidate_names.len() <= 1 || shared_cjk_font().is_none() {
         return None;
     }
-    let cache = RECIPE_TITLE_MATCHER_CACHE.get_or_init(|| {
-        Mutex::new(VecDeque::with_capacity(RECIPE_TITLE_MATCHER_CACHE_CAPACITY))
-    });
+    let cache = RECIPE_TITLE_MATCHER_CACHE
+        .get_or_init(|| Mutex::new(VecDeque::with_capacity(RECIPE_TITLE_MATCHER_CACHE_CAPACITY)));
     if let Ok(mut guard) = cache.lock()
-        && let Some(pos) = guard.iter().position(|(k, _)| k.as_slice() == candidate_names)
+        && let Some(pos) = guard
+            .iter()
+            .position(|(k, _)| k.as_slice() == candidate_names)
         && let Some(entry) = guard.remove(pos)
     {
         let matcher = Arc::clone(&entry.1);
@@ -1104,7 +1103,10 @@ fn cached_recipe_title_matcher(candidate_names: &[String]) -> Option<Arc<ClosedV
     }
     let built = Arc::new(built);
     if let Ok(mut guard) = cache.lock() {
-        if let Some(pos) = guard.iter().position(|(k, _)| k.as_slice() == candidate_names) {
+        if let Some(pos) = guard
+            .iter()
+            .position(|(k, _)| k.as_slice() == candidate_names)
+        {
             guard.remove(pos);
         }
         guard.push_front((candidate_names.to_vec(), Arc::clone(&built)));
@@ -1469,7 +1471,10 @@ mod tests {
             width: 40,
             height: 5,
         };
-        let cands = vec!["宇宙探索用的名匠药".to_string(), "宇宙探索用的巨匠药".to_string()];
+        let cands = vec![
+            "宇宙探索用的名匠药".to_string(),
+            "宇宙探索用的巨匠药".to_string(),
+        ];
         assert!(match_recipe_title_candidates(&tiny_crop, &cands).is_none());
 
         // 若封闭词表中有候选包含字体缺失字形（如 PUA 字符），绝不可构建残缺单候选词表并误锁另一候选

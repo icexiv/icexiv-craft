@@ -451,24 +451,23 @@ pub fn detect_duty_action_charges_for_candidates(
 ) -> DutySteadyHandObservation {
     let (layout_mode, layout_confidence) =
         detect_duty_action_layout_mode(frame, widget_rect, prior_layout);
-    let make_unknown = |mode,
-                        lconf,
-                        stats: IconLuminanceChroma,
-                        icon_kind: DutyActionIconKind,
-                        icon_conf: f32| DutySteadyHandObservation {
-        layout_mode: mode,
-        layout_confidence: lconf,
-        observed_charges: None,
-        ocr_fraction: None,
-        icon_mean_value: stats.mean_v,
-        icon_p90_value: stats.p90_v,
-        icon_mean_chroma: stats.mean_chroma,
-        icon_p90_chroma: stats.p90_chroma,
-        source: DutySteadyHandObservationSource::Unknown,
-        confidence: 0.0,
-        detected_icon_kind: icon_kind,
-        icon_kind_confidence: icon_conf,
-    };
+    let make_unknown =
+        |mode, lconf, stats: IconLuminanceChroma, icon_kind: DutyActionIconKind, icon_conf: f32| {
+            DutySteadyHandObservation {
+                layout_mode: mode,
+                layout_confidence: lconf,
+                observed_charges: None,
+                ocr_fraction: None,
+                icon_mean_value: stats.mean_v,
+                icon_p90_value: stats.p90_v,
+                icon_mean_chroma: stats.mean_chroma,
+                icon_p90_chroma: stats.p90_chroma,
+                source: DutySteadyHandObservationSource::Unknown,
+                confidence: 0.0,
+                detected_icon_kind: icon_kind,
+                icon_kind_confidence: icon_conf,
+            }
+        };
 
     let mut allowed_maxes: Vec<u8> = Vec::new();
     let mut distinct_actions: Vec<ExpertAction> = Vec::new();
@@ -653,9 +652,8 @@ pub fn detect_duty_action_charges_for_candidates(
     };
 
     // 3. 裁切左格右下角 `x/y` 充能数字区（支持多候选 `max_charges` 集合）
-    let matches_allowed_max = |m: u32| -> bool {
-        u8::try_from(m).is_ok_and(|m8| allowed_maxes.contains(&m8))
-    };
+    let matches_allowed_max =
+        |m: u32| -> bool { u8::try_from(m).is_ok_and(|m8| allowed_maxes.contains(&m8)) };
     let matches_detected_kind_max = |m: u32| -> bool {
         let Some(act) = detected_icon_kind.as_expert_action() else {
             return false;

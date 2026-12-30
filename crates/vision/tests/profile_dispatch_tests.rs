@@ -1583,8 +1583,8 @@ fn duty_action_left_slot_icon_classification_and_multi_candidate_max_charges() {
     use ffprofile::{DutyActionLayoutMode, PixelRect};
     use image::{Rgba, RgbaImage};
     use vision::{
-        DutyActionIconKind, DutySteadyHandObservationSource,
-        classify_duty_action_left_slot_icon, detect_duty_action_charges_for_candidates,
+        DutyActionIconKind, DutySteadyHandObservationSource, classify_duty_action_left_slot_icon,
+        detect_duty_action_charges_for_candidates,
     };
 
     let scale = 1.5f32;
@@ -1771,8 +1771,14 @@ fn duty_action_left_slot_icon_classification_and_multi_candidate_max_charges() {
         None,
     );
     assert_eq!(obs_mm.layout_mode, DutyActionLayoutMode::Dual);
-    assert_eq!(obs_mm.detected_icon_kind, DutyActionIconKind::MaterialMiracle);
-    assert_eq!(obs_mm.source, DutySteadyHandObservationSource::ChargeFractionOcr);
+    assert_eq!(
+        obs_mm.detected_icon_kind,
+        DutyActionIconKind::MaterialMiracle
+    );
+    assert_eq!(
+        obs_mm.source,
+        DutySteadyHandObservationSource::ChargeFractionOcr
+    );
     assert_eq!(obs_mm.ocr_fraction, Some((1, 1)));
     assert_eq!(obs_mm.observed_charges, Some(1));
 
@@ -1792,8 +1798,14 @@ fn duty_action_left_slot_icon_classification_and_multi_candidate_max_charges() {
         None,
     );
     assert_eq!(obs_ssh.layout_mode, DutyActionLayoutMode::Dual);
-    assert_eq!(obs_ssh.detected_icon_kind, DutyActionIconKind::StellarSteadyHand);
-    assert_eq!(obs_ssh.source, DutySteadyHandObservationSource::ChargeFractionOcr);
+    assert_eq!(
+        obs_ssh.detected_icon_kind,
+        DutyActionIconKind::StellarSteadyHand
+    );
+    assert_eq!(
+        obs_ssh.source,
+        DutySteadyHandObservationSource::ChargeFractionOcr
+    );
     assert_eq!(obs_ssh.ocr_fraction, Some((2, 2)));
     assert_eq!(obs_ssh.observed_charges, Some(2));
 
@@ -1813,7 +1825,10 @@ fn duty_action_left_slot_icon_classification_and_multi_candidate_max_charges() {
         None,
         None,
     );
-    assert_eq!(obs_dim.source, DutySteadyHandObservationSource::GreyedOutIcon);
+    assert_eq!(
+        obs_dim.source,
+        DutySteadyHandObservationSource::GreyedOutIcon
+    );
     assert_eq!(obs_dim.observed_charges, Some(0));
     assert_eq!(obs_dim.detected_icon_kind, DutyActionIconKind::Unknown);
 
@@ -1838,7 +1853,10 @@ fn duty_action_left_slot_icon_classification_and_multi_candidate_max_charges() {
         None,
     );
     assert_eq!(obs_single.layout_mode, DutyActionLayoutMode::Single);
-    assert_eq!(obs_single.source, DutySteadyHandObservationSource::SingleSlotLayout);
+    assert_eq!(
+        obs_single.source,
+        DutySteadyHandObservationSource::SingleSlotLayout
+    );
     assert_eq!(obs_single.observed_charges, Some(0));
     assert_eq!(obs_single.detected_icon_kind, DutyActionIconKind::Unknown);
 }

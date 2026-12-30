@@ -15058,4 +15058,299 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn suspended_preserves_live_craft_telemetry_in_state_layer() {
+        use craft_rl::SpeedPreferenceMode;
+        use craft_session::SessionPhase;
+        use craft_sim::{
+            CraftCondition, CrafterProfile, DoHJob, damaged_waterway_component_preset,
+        };
+        use ffprofile::GeometryCalibration;
+        use runtime::{LiveCopilotPipeline, SharedWorkerConfig};
+        use state::AppState;
+        use vision::{
+            ExpBarReading, ObservedCraftingBuffs, SynthesisObservation, SynthesisWindowRois,
+            ValuePair,
+        };
+
+        let profile = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+        let init_spec = damaged_waterway_component_preset(&profile);
+        let worker_cfg = SharedWorkerConfig {
+            job: DoHJob::Wvr,
+            profile,
+            pinned_spec: None,
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 0,
+            reset_seq: 0,
+            local_api: None,
+        };
+
+        let mut pipeline = LiveCopilotPipeline::new(init_spec, 0);
+        let mut app_state = AppState::new_isolated(None);
+        app_state.live.monitoring = true;
+        app_state.live.window_connected = true;
+        app_state.config.overlay_hide_when_idle = true;
+
+        let open_obs = |step: u16, prog: u32, qual: u32, dur: u32, cp: u32| SynthesisObservation {
+            window_open: true,
+            step: Some(step),
+            durability: Some(ValuePair::new(dur, 60)),
+            progress: Some(ValuePair::new(prog, 11250)),
+            quality: Some(ValuePair::new(qual, 31520)),
+            cp: Some(ValuePair::new(cp, 764)),
+            condition: Some(CraftCondition::Sturdy),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        // Feed step 1 + 2 consecutive frames at step 2 so session enters Active cleanly.
+        for (ts, obs) in [
+            (1_000u64, open_obs(1, 0, 0, 60, 764)),
+            (1_500u64, open_obs(2, 1800, 4200, 50, 708)),
+            (2_000u64, open_obs(2, 1800, 4200, 50, 708)),
+        ] {
+            let p = pipeline
+                .ingest_sample(
+                    "test",
+                    "FFXIV",
+                    obs,
+                    None,
+                    None,
+                    4.0,
+                    2.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    None,
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("ingest active frame");
+            app_state.apply_runtime_sample(p);
+        }
+        assert_eq!(app_state.live.session_phase, SessionPhase::Active);
+        assert!(app_state.live.is_crafting);
+        assert!(app_state.live.recipe_identified);
+        let active_name = app_state.live.recipe_name.clone();
+        let active_icon = app_state.live.item_icon_id;
+        let active_cat = app_state.live.recipe_category;
+        let active_step = app_state.live.step;
+        let active_prog = app_state.live.progress;
+        let active_qual = app_state.live.quality;
+        let active_dur = app_state.live.durability;
+        let active_cp = app_state.live.cp;
+        let active_buffs = app_state.live.active_buffs.clone();
+        assert!(!active_name.is_empty());
+        assert_eq!(active_prog, ValuePair::new(1800, 11250));
+        assert_eq!(active_qual, ValuePair::new(4200, 31520));
+
+        // Cover/hide crafting window -> enters SessionPhase::Suspended
+        let closed_obs = SynthesisObservation {
+            window_open: false,
+            ..SynthesisObservation::default()
+        };
+        let mut entered_suspended = false;
+        for ts in [3_500u64, 4_500, 5_500, 6_500] {
+            let p = pipeline
+                .ingest_sample(
+                    "test",
+                    "FFXIV",
+                    closed_obs.clone(),
+                    None,
+                    None,
+                    4.0,
+                    2.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    None,
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &worker_cfg,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("ingest closed frame");
+            app_state.apply_runtime_sample(p);
+            if app_state.live.session_phase == SessionPhase::Suspended {
+                entered_suspended = true;
+                break;
+            }
+        }
+        assert!(entered_suspended, "must enter SessionPhase::Suspended");
+        assert!(!app_state.live.is_crafting);
+        assert!(app_state.live.has_suspended_craft_data());
+        assert_eq!(app_state.live.recipe_name, active_name);
+        assert_eq!(app_state.live.item_icon_id, active_icon);
+        assert_eq!(app_state.live.recipe_category, active_cat);
+        assert_eq!(app_state.live.step, active_step);
+        assert_eq!(app_state.live.progress, active_prog);
+        assert_eq!(app_state.live.quality, active_qual);
+        assert_eq!(app_state.live.durability, active_dur);
+        assert_eq!(app_state.live.cp, active_cp);
+        assert_eq!(app_state.live.active_buffs, active_buffs);
+
+        // Floating HUD must still stay hidden with zero stale sparkline while Suspended
+        let hud = app_state.build_overlay_hud_snapshot();
+        assert!(!hud.is_crafting);
+        assert!(hud.recommendations.is_empty());
+        assert!(hud.sparkline.is_none());
+    }
+
+    #[test]
+    fn suspended_bottom_left_card_keeps_full_content_with_zero_layout_shift_light_and_dark() {
+        use craft_session::SessionPhase;
+        use state::{AppState, NavPage};
+
+        for dark in [false, true] {
+            let theme_lbl = if dark { "dark" } else { "light" };
+            let mut active = AppState::audit_live_state(dark, false);
+            let (_, out_active) = render_audit::render_state_to_image(&mut active, 1180, 820);
+            let active_texts = render_audit::collect_text_shapes(&out_active);
+
+            let mut suspended = AppState::audit_live_state(dark, false);
+            suspended.live.session_phase = SessionPhase::Suspended;
+            suspended.live.is_crafting = false;
+            suspended.live.recommendations.clear();
+            suspended.live.window_status_text = "制作挂起 · 等待制作窗恢复 (#14)".to_string();
+            let (_, out_susp) = render_audit::render_state_to_image(&mut suspended, 1180, 820);
+            let susp_texts = render_audit::collect_text_shapes(&out_susp);
+
+            fn sidebar_texts(
+                texts: &[render_audit::CollectedText],
+            ) -> Vec<&render_audit::CollectedText> {
+                texts
+                    .iter()
+                    .filter(|t| t.rect.min.x < 240.0 && t.rect.min.y > 520.0)
+                    .collect()
+            }
+            let active_bot = sidebar_texts(&active_texts);
+            let susp_bot = sidebar_texts(&susp_texts);
+
+            // Top bar switches 制作中 -> 挂起中
+            assert!(
+                susp_texts
+                    .iter()
+                    .any(|t| t.rect.min.y < 48.0 && t.text == "挂起中"),
+                "{theme_lbl}: top bar must show 挂起中 badge"
+            );
+
+            // Bottom-left card preserves ALL live fields and swaps condition badge to 挂起
+            for expected in [
+                "损毁的水道部件",
+                "#14",
+                "挂起",
+                "进展",
+                "6840/11250 (61%)",
+                "品质",
+                "17420/31520 (55%)",
+                "耐 35/60 · CP 446/764",
+                "高难配方",
+                "内静 7",
+                "改革 3",
+                "掌握 5",
+            ] {
+                assert!(
+                    susp_bot.iter().any(|t| t.text == expected),
+                    "{theme_lbl}: suspended bottom-left card must preserve `{expected}` (got: {:?})",
+                    susp_bot.iter().map(|t| t.text.as_str()).collect::<Vec<_>>()
+                );
+            }
+            assert!(
+                susp_bot.iter().all(|t| t.text != "等待制作窗恢复"
+                    && t.text != "当前实时"
+                    && t.text != "结实"),
+                "{theme_lbl}: suspended bottom-left card must not collapse to idle placeholder or show active condition"
+            );
+
+            // Zero vertical layout shift between Active and Suspended across card rows + footer
+            for anchor in [
+                "损毁的水道部件",
+                "进展",
+                "品质",
+                "耐 35/60 · CP 446/764",
+                "高难配方",
+                "裁衣匠 Lv.100",
+            ] {
+                let ay = active_bot
+                    .iter()
+                    .find(|t| t.text == anchor)
+                    .unwrap_or_else(|| panic!("{theme_lbl}: missing active `{anchor}`"))
+                    .rect
+                    .min
+                    .y;
+                let sy = susp_bot
+                    .iter()
+                    .find(|t| t.text == anchor)
+                    .unwrap_or_else(|| panic!("{theme_lbl}: missing suspended `{anchor}`"))
+                    .rect
+                    .min
+                    .y;
+                assert!(
+                    (ay - sy).abs() <= 0.1,
+                    "{theme_lbl}: `{anchor}` shifted vertically from {ay:.2} to {sy:.2} (delta {:.2}px)",
+                    (ay - sy).abs()
+                );
+            }
+
+            // Collapsed live pill on non-live page preserves recipe name + step with Suspended status
+            suspended.page = NavPage::Settings;
+            let (_, out_collapsed) = render_audit::render_state_to_image(&mut suspended, 1180, 820);
+            let collapsed_texts = render_audit::collect_text_shapes(&out_collapsed);
+            assert!(
+                collapsed_texts.iter().any(|t| {
+                    t.rect.min.x < 240.0
+                        && t.text.contains("挂起")
+                        && t.text.contains("损毁的水道部件")
+                }),
+                "{theme_lbl}: collapsed live pill must show suspended recipe name"
+            );
+        }
+
+        // Empty-data Suspended fallback still degrades gracefully to compact placeholder
+        let mut empty_susp = AppState::new_isolated(None);
+        empty_susp.live.monitoring = true;
+        empty_susp.live.window_connected = true;
+        empty_susp.live.session_phase = SessionPhase::Suspended;
+        empty_susp.live.is_crafting = false;
+        assert!(!empty_susp.live.has_suspended_craft_data());
+        let (_, out_empty) = render_audit::render_state_to_image(&mut empty_susp, 1180, 820);
+        let empty_texts = render_audit::collect_text_shapes(&out_empty);
+        assert!(
+            empty_texts
+                .iter()
+                .any(|t| t.rect.min.x < 240.0 && t.text == "当前实时")
+        );
+        assert!(
+            empty_texts
+                .iter()
+                .any(|t| t.rect.min.x < 240.0 && t.text == "挂起 #0")
+        );
+        assert!(
+            empty_texts
+                .iter()
+                .any(|t| t.rect.min.x < 240.0 && t.text == "等待制作窗恢复")
+        );
+    }
 }

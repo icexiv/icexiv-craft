@@ -115,7 +115,10 @@ fn recipe_title_n47_roi_is_layout_invariant_and_avoids_step_labels() {
     let default_rois = SynthesisWindowRois::default();
     let normal_rois = default_rois.with_normal_hq_offset();
     assert!(default_rois.recipe_title.is_valid());
-    assert_eq!(default_rois.recipe_title, NormalizedRect::new(0.122, 0.034, 0.693, 0.069));
+    assert_eq!(
+        default_rois.recipe_title,
+        NormalizedRect::new(0.122, 0.034, 0.693, 0.069)
+    );
     // N47 位于 TimelineId=0，跨普通 HQ / 收藏品 Compact / 折叠态 / 制作模拟器 100% 不变
     assert_eq!(normal_rois.recipe_title, default_rois.recipe_title);
     // 严格位于「工次」标签 (y >= 38 / 379) 上方与工次数字 / Debug `#step` (x >= 390 / 476) 左侧

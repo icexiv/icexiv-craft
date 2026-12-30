@@ -310,7 +310,8 @@ pub(crate) fn topbar_card(
                     dot_badge(ui, "制作中", p.progress, p.progress, p.progress_soft);
                 }
             } else if state.live.session_phase == craft_session::SessionPhase::Suspended {
-                dot_badge(ui, "挂起中", p.winrate, p.winrate, p.winrate_soft);
+                dot_badge(ui, "挂起中", p.winrate, p.winrate, p.winrate_soft)
+                    .on_hover_text("制作窗暂时被遮挡，等待恢复");
             } else if state.live.window_connected {
                 dot_badge(ui, "待机中", p.accent, p.accent_text, p.accent_soft);
             } else if state.live.monitoring {
@@ -1056,9 +1057,17 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                 ui.set_min_size(egui::vec2(hw, HERO_INNER_H));
                                 ui.set_max_height(HERO_INNER_H);
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                let top_pad = if state.live.window_connected { 6.0 } else { 13.0 };
+                                let is_suspended = state.live.session_phase
+                                    == craft_session::SessionPhase::Suspended;
+                                let top_pad = if is_suspended || state.live.window_connected {
+                                    6.0
+                                } else {
+                                    13.0
+                                };
                                 ui.add_space(top_pad);
-                                let headline = if state.live.window_connected {
+                                let headline = if is_suspended {
+                                    "制作已挂起…"
+                                } else if state.live.window_connected {
                                     "等待进入制作界面…"
                                 } else if state.live.monitoring {
                                     "等待 FF14 游戏窗口…"
@@ -1077,7 +1086,14 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                         .size(11.5)
                                         .color(p.text_muted),
                                 );
-                                if state.live.window_connected {
+                                if is_suspended {
+                                    ui.add_space(3.0);
+                                    ui.label(
+                                        egui::RichText::new("制作窗恢复可见后自动继续推荐")
+                                            .size(11.0)
+                                            .color(p.text_muted),
+                                    );
+                                } else if state.live.window_connected {
                                     ui.add_space(3.0);
                                     ui.label(
                                         egui::RichText::new("打开制作窗口即自动开始推荐")

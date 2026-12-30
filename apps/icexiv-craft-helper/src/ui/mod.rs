@@ -669,15 +669,20 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
     // Measure/estimate bottom zone (merged clickable Live Status Card + compact Profile Summary)
     let on_live_page = state.page == NavPage::Live && state.chart_mode == ChartSourceMode::Live;
     let is_suspended = state.live.session_phase == craft_session::SessionPhase::Suspended;
+    let has_suspended_card = state.live.has_suspended_craft_data();
+    let show_full_live_card =
+        (state.live.is_crafting && state.live.recipe_identified) || has_suspended_card;
+    let is_identifying = state.live.is_crafting && !state.live.recipe_identified;
+    let is_idle_suspended = is_suspended && !has_suspended_card;
     let zone3_mem_id = ui.id().with((
         "sidebar_bottom_zone_h",
         nav_w.round() as i32,
         state.live.active_buffs.len(),
         [
             on_live_page,
-            state.live.is_crafting,
-            state.live.recipe_identified,
-            is_suspended,
+            show_full_live_card,
+            is_identifying,
+            is_idle_suspended,
             state.live.window_connected,
             state.live.monitoring,
             state.dat_mapped_skill_count > 0,
@@ -692,7 +697,11 @@ fn render_sidebar(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: 
         ],
     ));
     let default_zone3_h = if on_live_page {
-        if state.live.is_crafting { 196.0 } else { 116.0 }
+        if show_full_live_card || is_identifying {
+            196.0
+        } else {
+            116.0
+        }
     } else {
         98.0
     };
@@ -834,10 +843,25 @@ fn render_sidebar_bottom_panel(
 
         // Merged Clickable「当前实时」Live Status Card
         if on_live_page {
-            let card_fill = p
-                .accent_soft
-                .gamma_multiply(if p.dark { 0.45 } else { 0.55 });
-            let card_stroke = egui::Stroke::new(1.0_f32, p.accent.gamma_multiply(0.45));
+            let is_suspended = !state.live.is_crafting
+                && state.live.session_phase == craft_session::SessionPhase::Suspended;
+            let show_suspended_card = state.live.has_suspended_craft_data();
+            let (card_fill, card_stroke) = if is_suspended {
+                (
+                    p.winrate_soft
+                        .gamma_multiply(if p.dark { 0.45 } else { 0.65 }),
+                    egui::Stroke::new(
+                        1.0_f32,
+                        p.winrate.gamma_multiply(if p.dark { 0.50 } else { 0.45 }),
+                    ),
+                )
+            } else {
+                (
+                    p.accent_soft
+                        .gamma_multiply(if p.dark { 0.45 } else { 0.55 }),
+                    egui::Stroke::new(1.0_f32, p.accent.gamma_multiply(0.45)),
+                )
+            };
             egui::Frame::new()
                 .fill(card_fill)
                 .stroke(card_stroke)
@@ -851,7 +875,9 @@ fn render_sidebar_bottom_panel(
                     // ratchet wider on every repaint!
                     let card_w = ui.available_width().max(1.0);
                     ui.set_width(card_w);
-                    if state.live.is_crafting && state.live.recipe_identified {
+                    if (state.live.is_crafting && state.live.recipe_identified)
+                        || show_suspended_card
+                    {
                         render_sidebar_active_craft(ui, state, card_w, p);
                     } else if state.live.is_crafting {
                         render_sidebar_identifying_craft(ui, state, card_w, p);
@@ -869,34 +895,56 @@ fn render_sidebar_bottom_panel(
 }
 
 fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: f32, p: Palette) {
-    let (cond_bg, cond_fg) = condition_colors(state.live.condition, p.dark);
+    let is_suspended = !state.live.is_crafting
+        && state.live.session_phase == craft_session::SessionPhase::Suspended;
+    let (badge_bg, badge_fg, badge_stroke, badge_txt) = if is_suspended {
+        (
+            if p.dark { p.winrate_soft } else { p.warning_bg },
+            p.winrate,
+            Some(egui::Stroke::new(
+                1.0_f32,
+                p.winrate.gamma_multiply(if p.dark { 0.48 } else { 0.38 }),
+            )),
+            "挂起",
+        )
+    } else {
+        let (cond_bg, cond_fg) = condition_colors(state.live.condition, p.dark);
+        (
+            cond_bg,
+            cond_fg,
+            None,
+            condition_label_cn(state.live.condition),
+        )
+    };
     let dot_col = live_session_dot_color(state, p);
     let live_icon_id = state
         .live
         .item_icon_id
         .or_else(|| resolve_recipe_icon_id(state.live.recipe_id, &state.live.recipe_name));
 
-    // Row 1 (18px): ● live dot + 16px icon + elided recipe name + right-aligned #step & condition pill
+    // Row 1 (18px): ● live dot + 16px icon + elided recipe name + right-aligned #step & condition/suspended pill
     let step_txt = format!("#{}", state.live.step);
-    let cond_txt = condition_label_cn(state.live.condition);
     let step_galley =
         ui.fonts_mut(|f| f.layout_no_wrap(step_txt.clone(), egui::FontId::monospace(10.0), p.text));
-    let cond_galley = ui.fonts_mut(|f| {
+    let badge_galley = ui.fonts_mut(|f| {
         f.layout_no_wrap(
-            cond_txt.to_string(),
+            badge_txt.to_string(),
             egui::FontId::proportional(10.0),
-            cond_fg,
+            badge_fg,
         )
     });
     let step_w = (step_galley.size().x + 8.0).ceil();
-    let cond_w = (cond_galley.size().x + 8.0).ceil();
+    let badge_w = (badge_galley.size().x + 8.0).ceil();
     let pill_h = 16.0_f32;
 
     let (title_rect, title_resp) =
         ui.allocate_exact_size(egui::vec2(card_w, 18.0), egui::Sense::hover());
+    let cy = title_rect.center().y;
+    let badge_rect = egui::Rect::from_min_size(
+        egui::pos2(title_rect.max.x - badge_w, cy - pill_h * 0.5),
+        egui::vec2(badge_w, pill_h),
+    );
     if ui.is_rect_visible(title_rect) {
-        let cy = title_rect.center().y;
-
         // Status dot
         let dot_c = egui::pos2(title_rect.min.x + 3.5, cy);
         ui.painter().circle_filled(dot_c, 3.0, dot_col);
@@ -909,25 +957,31 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
         );
         paint_item_icon_in_rect(ui, &mut state.icon_cache, live_icon_id, icon_rect, p);
 
-        // Right-aligned condition pill + #step pill
-        let cond_rect = egui::Rect::from_min_size(
-            egui::pos2(title_rect.max.x - cond_w, cy - pill_h * 0.5),
-            egui::vec2(cond_w, pill_h),
-        );
+        // Right-aligned condition/suspended pill + #step pill
         let step_rect = egui::Rect::from_min_size(
-            egui::pos2(cond_rect.min.x - 3.0 - step_w, cy - pill_h * 0.5),
+            egui::pos2(badge_rect.min.x - 3.0 - step_w, cy - pill_h * 0.5),
             egui::vec2(step_w, pill_h),
         );
 
         let painter = ui.painter();
-        painter.rect_filled(cond_rect, egui::CornerRadius::same(4), cond_bg);
+        if let Some(stroke) = badge_stroke {
+            painter.rect(
+                badge_rect,
+                egui::CornerRadius::same(4),
+                badge_bg,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            painter.rect_filled(badge_rect, egui::CornerRadius::same(4), badge_bg);
+        }
         painter.galley(
             egui::pos2(
-                cond_rect.center().x - cond_galley.size().x * 0.5,
-                cond_rect.center().y - cond_galley.size().y * 0.5,
+                badge_rect.center().x - badge_galley.size().x * 0.5,
+                badge_rect.center().y - badge_galley.size().y * 0.5,
             ),
-            cond_galley,
-            cond_fg,
+            badge_galley,
+            badge_fg,
         );
         painter.rect_filled(step_rect, egui::CornerRadius::same(4), p.surface);
         painter.galley(
@@ -955,13 +1009,28 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
             p.text,
         );
     }
-    title_resp.on_hover_text(format!(
-        "当前实时 · {} (#{})\n{}：{}",
-        state.live.recipe_name,
-        state.live.step,
-        cond_txt,
-        condition_effect_cn(state.live.condition)
-    ));
+    let title_tip = if is_suspended {
+        if title_resp
+            .hover_pos()
+            .is_some_and(|pos| badge_rect.contains(pos))
+        {
+            "制作窗暂时被遮挡，等待恢复".to_string()
+        } else {
+            format!(
+                "当前实时 · {} (#{})\n挂起：制作窗暂时被遮挡，等待恢复",
+                state.live.recipe_name, state.live.step
+            )
+        }
+    } else {
+        format!(
+            "当前实时 · {} (#{})\n{}：{}",
+            state.live.recipe_name,
+            state.live.step,
+            badge_txt,
+            condition_effect_cn(state.live.condition)
+        )
+    };
+    title_resp.on_hover_text(title_tip);
 
     // Slim Progress & Quality bars
     let prog_pct = (state.live.progress.current as f32 / state.live.progress.max.max(1) as f32)
@@ -1304,6 +1373,19 @@ fn render_sidebar_collapsed_live_pill(
             format!("{prefix} · #{}", state.live.step)
         };
         (bg, border, fg, txt, "点击返回当前实时制作")
+    } else if state.live.has_suspended_craft_data() {
+        let txt = if !state.live.recipe_name.is_empty() {
+            format!("挂起 · {} #{}", state.live.recipe_name, state.live.step)
+        } else {
+            format!("挂起 · #{}", state.live.step)
+        };
+        (
+            p.winrate_soft,
+            p.winrate.gamma_multiply(0.45),
+            p.winrate,
+            txt,
+            "制作已挂起，点击返回当前实时制作",
+        )
     } else {
         let sub = if is_suspended {
             format!("挂起 #{}", state.live.step)

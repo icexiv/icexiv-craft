@@ -9192,29 +9192,58 @@ mod tests {
             "clicking commit hash pill must emit OpenUrl for commit d3b78de, got: {collected_urls:?}"
         );
 
-        // 3b. Light theme: Real embedded CHANGELOG.md tab renders cleanly (both [Unreleased] when
-        //     populated and v0.1.0 with clickable commit hash pills upon scrolling into view) and
-        //     uses consistent 浮层 terminology (no brittle historic hash pins).
+        // 3b. Light theme: Real embedded CHANGELOG.md tab renders cleanly (every parsed section of
+        //     the selected release entry, v0.1.0 in the version list, and clickable commit hash
+        //     pills upon scrolling into view) and uses consistent 浮层 terminology (no brittle
+        //     hardcoded section names or historic hash pins).
         modal_state.update(Message::SetChangelogModalTab(
             state::ChangelogModalTab::CurrentHistory,
         ));
+        let embedded_entries = changelog::embedded_changelog_versions();
+        let selected_idx = modal_state
+            .changelog_selected_version
+            .as_deref()
+            .and_then(|id| embedded_entries.iter().position(|e| e.id == id))
+            .or_else(|| {
+                changelog::resolve_default_version_index(
+                    embedded_entries,
+                    &modal_state.identity.version,
+                )
+            })
+            .expect("embedded changelog must contain at least one release entry");
+        let selected_entry = &embedded_entries[selected_idx];
+        let expected_sections: Vec<&str> = selected_entry
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                changelog::ChangelogBlock::H3(heading) => Some(heading.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !expected_sections.is_empty(),
+            "selected embedded changelog entry {} must contain at least one section",
+            selected_entry.id
+        );
+
         let (img_modal, out_modal) = render_audit::render_state_to_image(&mut modal_state, w, h);
         let modal_texts = render_audit::collect_text_shapes(&out_modal);
         assert!(
             modal_texts.iter().any(|t| t.text == "更新日志"),
             "embedded changelog modal header must be visible"
         );
-        assert!(
-            modal_texts.iter().any(|t| t.text == "新增"),
-            "embedded changelog modal must render 新增 section"
-        );
+        let mut seen_sections: std::collections::HashSet<String> = expected_sections
+            .iter()
+            .filter(|section| modal_texts.iter().any(|t| t.text == **section))
+            .map(|section| (*section).to_string())
+            .collect();
         assert!(
             modal_texts.iter().all(|t| !t.text.contains("覆盖层")),
             "embedded changelog modal must consistently use 浮层 rather than 覆盖层"
         );
 
-        // Drive an interactive egui context, scrolling down inside the modal if [Unreleased] pushes
-        // v0.1.0 and its clickable commit hash pills below the initial scroll viewport.
+        // Drive an interactive egui context, scrolling down inside the modal if a long release
+        // pushes later section headings or clickable commit hash pills below the initial viewport.
         let emb_click_ctx = eframe::egui::Context::default();
         crate::theme::setup_fonts(&emb_click_ctx);
         crate::theme::apply_theme(&emb_click_ctx, modal_state.config.theme_mode);
@@ -9227,6 +9256,9 @@ mod tests {
         let mut frame_idx = 0usize;
         for _ in 0..16 {
             frame_idx += 1;
+            let all_sections_seen = expected_sections
+                .iter()
+                .all(|section| seen_sections.contains(*section));
             let mut raw = eframe::egui::RawInput {
                 screen_rect: Some(eframe::egui::Rect::from_min_size(
                     eframe::egui::Pos2::ZERO,
@@ -9235,7 +9267,8 @@ mod tests {
                 time: Some(frame_idx as f64 * 0.016),
                 ..Default::default()
             };
-            if frame_idx >= 3 && (!saw_v010 || visible_commit_pill.is_none()) {
+            if frame_idx >= 3 && (!saw_v010 || visible_commit_pill.is_none() || !all_sections_seen)
+            {
                 raw.events
                     .push(eframe::egui::Event::PointerMoved(modal_center));
                 raw.events.push(eframe::egui::Event::MouseWheel {
@@ -9252,6 +9285,11 @@ mod tests {
                 cur_texts.iter().all(|t| !t.text.contains("覆盖层")),
                 "embedded changelog modal must consistently use 浮层 rather than 覆盖层"
             );
+            for section in &expected_sections {
+                if cur_texts.iter().any(|t| t.text == *section) {
+                    seen_sections.insert((*section).to_string());
+                }
+            }
             if cur_texts.iter().any(|t| t.text == "v0.1.0") {
                 saw_v010 = true;
             }
@@ -9260,7 +9298,13 @@ mod tests {
             }) {
                 visible_commit_pill = Some((pill.text.clone(), pill.rect.center()));
             }
-            if saw_v010 && visible_commit_pill.is_some() && frame_idx >= 3 {
+            if saw_v010
+                && visible_commit_pill.is_some()
+                && expected_sections
+                    .iter()
+                    .all(|section| seen_sections.contains(*section))
+                && frame_idx >= 3
+            {
                 break;
             }
         }
@@ -9280,6 +9324,11 @@ mod tests {
                 ui::show(ctx, &mut modal_state);
             });
             let cur_texts = render_audit::collect_text_shapes(&out);
+            for section in &expected_sections {
+                if cur_texts.iter().any(|t| t.text == *section) {
+                    seen_sections.insert((*section).to_string());
+                }
+            }
             if let Some(pill) = cur_texts.iter().find(|t| {
                 changelog::is_commit_hash_label(&t.text)
                     && t.rect.top() > h as f32 * 0.25
@@ -9287,6 +9336,13 @@ mod tests {
             }) {
                 visible_commit_pill = Some((pill.text.clone(), pill.rect.center()));
             }
+        }
+        for section in &expected_sections {
+            assert!(
+                seen_sections.contains(*section),
+                "embedded changelog modal for {} must render section heading {section:?}, saw: {seen_sections:?}",
+                selected_entry.id
+            );
         }
         assert!(
             saw_v010,

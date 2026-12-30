@@ -69,332 +69,143 @@ impl CosmicDutyActionKind {
     }
 }
 
-/// Remaining per-craft Cosmic duty-action budget (`本炉剩余`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DutyCraftBudget {
-    Count(u8),
-    Unlimited,
-}
+/// Default single-craft Cosmic duty-action usage limit (`1`).
+pub const COSMIC_DUTY_LIMIT_DEFAULT: u8 = 1;
+/// Upper bound of the user-configurable single-craft Cosmic duty-action limit (`99`).
+pub const COSMIC_DUTY_LIMIT_MAX: u8 = 99;
 
-impl Default for DutyCraftBudget {
-    #[inline]
-    fn default() -> Self {
-        Self::Count(0)
-    }
-}
-
-impl DutyCraftBudget {
-    #[inline]
-    pub const fn allows_use(self) -> bool {
-        !matches!(self, Self::Count(0))
-    }
-
-    #[inline]
-    pub const fn consume_one(self) -> Self {
-        self.consume_n(1)
-    }
-
-    #[inline]
-    pub const fn consume_n(self, used: u8) -> Self {
-        match self {
-            Self::Count(n) => Self::Count(n.saturating_sub(used)),
-            Self::Unlimited => Self::Unlimited,
-        }
-    }
-
-    /// Clamp a finite `Count(n)` budget against a recipe/mission's static max charges
-    /// (keeping `Unlimited` as `Unlimited`).
-    #[inline]
-    pub const fn clamp_to_recipe_max(self, max_charges: u8) -> Self {
-        match self {
-            Self::Count(n) => Self::Count(if n > max_charges { max_charges } else { n }),
-            Self::Unlimited => Self::Unlimited,
-        }
-    }
-
-    #[inline]
-    pub const fn short_label_cn(self) -> &'static str {
-        match self {
-            Self::Count(0) => "0",
-            Self::Count(1) => "1",
-            Self::Count(2) => "2",
-            Self::Count(3) => "3",
-            Self::Count(4) => "4",
-            Self::Count(_) => "4+",
-            Self::Unlimited => "不限",
-        }
-    }
-
-    /// Map budget into the 4-option mid-craft segmented selector (`0` / `1` / `2` / `不限`).
-    #[inline]
-    pub const fn selector_index(self) -> usize {
-        match self {
-            Self::Count(0) => 0,
-            Self::Count(1) => 1,
-            Self::Count(2) => 2,
-            Self::Count(_) | Self::Unlimited => 3,
-        }
-    }
-
-    #[inline]
-    pub const fn from_selector_index(idx: usize) -> Self {
-        match idx {
-            0 => Self::Count(0),
-            1 => Self::Count(1),
-            2 => Self::Count(2),
-            _ => Self::Unlimited,
-        }
-    }
-}
-
-/// Persistent per-craft strategy setting for Cosmic duty actions (`宇宙技能每炉上限`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CosmicDutyActionPerCraftLimit {
-    /// Strictly single-craft missions resolve to `Unlimited`; multi-craft, chains,
-    /// `todo_mode == 4`, 3-stage mastery, or unknown missions resolve to `Count(1)`.
-    #[default]
-    Auto,
-    /// Do not use Cosmic duty actions in a craft (`0`).
-    Zero,
-    /// At most 1 use per craft (`1`).
-    One,
-    /// At most 2 uses per craft (`2`).
-    Two,
-    /// Unlimited uses per craft (`不限`).
-    Unlimited,
-}
-
-impl CosmicDutyActionPerCraftLimit {
-    pub const ALL: [Self; 5] = [
-        Self::Auto,
-        Self::Zero,
-        Self::One,
-        Self::Two,
-        Self::Unlimited,
-    ];
-
-    #[inline]
-    pub const fn short_label_cn(self) -> &'static str {
-        match self {
-            Self::Auto => "自动",
-            Self::Zero => "0 次",
-            Self::One => "1 次",
-            Self::Two => "2 次",
-            Self::Unlimited => "不限",
-        }
-    }
-
-    #[inline]
-    pub const fn dropdown_label_cn(self) -> &'static str {
-        match self {
-            Self::Auto => "自动（单炉不限 / 多炉 1 次）",
-            Self::Zero => "0 次（本炉不用）",
-            Self::One => "1 次（每炉最多 1 次）",
-            Self::Two => "2 次（每炉最多 2 次）",
-            Self::Unlimited => "不限（不限制每炉次数）",
-        }
-    }
-
-    #[inline]
-    pub fn resolve(self, mission: Option<&CosmicMissionRecord>) -> DutyCraftBudget {
-        match self {
-            Self::Auto => match mission {
-                Some(m) if m.is_strictly_single_craft() => DutyCraftBudget::Unlimited,
-                _ => DutyCraftBudget::Count(1),
-            },
-            Self::Zero => DutyCraftBudget::Count(0),
-            Self::One => DutyCraftBudget::Count(1),
-            Self::Two => DutyCraftBudget::Count(2),
-            Self::Unlimited => DutyCraftBudget::Unlimited,
-        }
-    }
-}
-
-/// Live per-craft Cosmic duty-action budget state (`本炉剩余`) plus binary `0/1` (`LitAs1`)
+/// Live single-craft Cosmic duty-action limit & usage state plus binary `0/1` (`LitAs1`)
 /// solver-boundary projection.
 ///
-/// Tracks an anchor `(anchor_budget, anchor_uses)` updated on new craft initialization,
-/// `Staging` setting changes, or explicit mid-craft manual overrides so real skill uses
-/// decrement once and speculative zero-CP rollbacks restore cleanly without double-counting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Semantics:
+/// - `limit_enabled = true`: effective single-craft ceiling is `per_craft_limit.min(recipe_max_charges)`.
+/// - `limit_enabled = false`: no user cap; still bounded by the physical recipe ceiling `recipe_max_charges`.
+/// - `action_contents_exhausted = true` (2-frame `_ActionContents` dimming) forces `effective_remaining() == 0`.
+/// - `used_this_craft` is read-only and driven strictly by [`crate::ExpertStateTracker`], resetting to `0`
+///   on every new craft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CosmicDutyCraftState {
     pub action_kind: Option<CosmicDutyActionKind>,
     pub recipe_max_charges: u8,
-    anchor_budget: DutyCraftBudget,
-    anchor_uses: u8,
-    pub current_craft_budget: DutyCraftBudget,
+    pub limit_enabled: bool,
+    pub per_craft_limit: u8,
     pub used_this_craft: u8,
-    pub manual_override: bool,
-    pub manual_override_allows_while_exhausted: bool,
     pub action_contents_exhausted: bool,
 }
 
+impl Default for CosmicDutyCraftState {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            action_kind: None,
+            recipe_max_charges: 0,
+            limit_enabled: true,
+            per_craft_limit: COSMIC_DUTY_LIMIT_DEFAULT,
+            used_this_craft: 0,
+            action_contents_exhausted: false,
+        }
+    }
+}
+
 impl CosmicDutyCraftState {
-    /// Initialize per-craft budget cleanly for a newly started/identified recipe.
-    pub fn for_spec(
-        spec: &ExpertRecipeSpec,
-        mission: Option<&CosmicMissionRecord>,
-        limit: CosmicDutyActionPerCraftLimit,
-    ) -> Self {
-        let Some((kind, max_charges)) = CosmicDutyActionKind::from_spec(spec) else {
-            return Self::default();
+    /// Initialize per-craft duty-action state cleanly for a newly started/identified recipe.
+    pub fn for_spec(spec: &ExpertRecipeSpec, limit_enabled: bool, per_craft_limit: u8) -> Self {
+        let clamped_limit = if per_craft_limit > COSMIC_DUTY_LIMIT_MAX {
+            COSMIC_DUTY_LIMIT_MAX
+        } else {
+            per_craft_limit
         };
-        let budget = limit.resolve(mission).clamp_to_recipe_max(max_charges);
+        let Some((kind, max_charges)) = CosmicDutyActionKind::from_spec(spec) else {
+            return Self {
+                action_kind: None,
+                recipe_max_charges: 0,
+                limit_enabled,
+                per_craft_limit: clamped_limit,
+                used_this_craft: 0,
+                action_contents_exhausted: false,
+            };
+        };
         Self {
             action_kind: Some(kind),
             recipe_max_charges: max_charges,
-            anchor_budget: budget,
-            anchor_uses: 0,
-            current_craft_budget: budget,
+            limit_enabled,
+            per_craft_limit: clamped_limit,
             used_this_craft: 0,
-            manual_override: false,
-            manual_override_allows_while_exhausted: false,
             action_contents_exhausted: false,
         }
     }
 
-    /// Re-sync `current_craft_budget` immediately when the user changes `per_craft_limit`
-    /// while still in `Staging` (`step <= 1 && used_this_craft == 0 && !manual_override`).
-    pub fn sync_per_craft_limit_in_staging(
-        &mut self,
-        mission: Option<&CosmicMissionRecord>,
-        limit: CosmicDutyActionPerCraftLimit,
-        current_step: u16,
-    ) -> bool {
-        if self.action_kind.is_none()
-            || current_step > 1
-            || self.used_this_craft > 0
-            || self.manual_override
-        {
-            return false;
-        }
-        let next_budget = limit
-            .resolve(mission)
-            .clamp_to_recipe_max(self.recipe_max_charges);
-        if self.current_craft_budget == next_budget && self.anchor_budget == next_budget {
-            return false;
-        }
-        self.anchor_budget = next_budget;
-        self.anchor_uses = 0;
-        self.current_craft_budget = next_budget;
-        true
+    /// Immediately apply updated user limit settings (`limit_enabled`, `per_craft_limit`)
+    /// to the active craft (works at Step #1 as well as mid-craft).
+    ///
+    /// Returns `true` if this craft has a Cosmic duty action and either setting changed.
+    pub fn sync_limit_config(&mut self, limit_enabled: bool, per_craft_limit: u8) -> bool {
+        let clamped = if per_craft_limit > COSMIC_DUTY_LIMIT_MAX {
+            COSMIC_DUTY_LIMIT_MAX
+        } else {
+            per_craft_limit
+        };
+        let changed = self.limit_enabled != limit_enabled || self.per_craft_limit != clamped;
+        self.limit_enabled = limit_enabled;
+        self.per_craft_limit = clamped;
+        self.action_kind.is_some() && changed
     }
 
     /// Sync confirmed real in-craft uses from [`crate::ExpertStateTracker`].
     ///
-    /// Monotonic uses decrement `current_craft_budget` once per real execution, while a
-    /// speculative zero-CP rollback (`uses < self.used_this_craft`) cleanly restores the
-    /// rolled-back decrement.
+    /// Monotonic uses increment `used_this_craft`, while a speculative zero-CP rollback
+    /// (`uses < self.used_this_craft`) cleanly restores the previous count.
     pub fn sync_uses_this_craft(&mut self, uses: u8) -> bool {
         if self.action_kind.is_none() || self.used_this_craft == uses {
             return false;
         }
         self.used_this_craft = uses;
-        if uses < self.anchor_uses {
-            self.anchor_uses = uses;
-        }
-        let delta = uses.saturating_sub(self.anchor_uses);
-        self.current_craft_budget = self.anchor_budget.consume_n(delta);
         true
-    }
-
-    /// Apply a user's manual mid-craft adjustment to `本炉剩余` for THIS craft only.
-    ///
-    /// Clamps finite `Count(n)` budgets to the physical remaining charges in this craft
-    /// (`recipe_max_charges - used_this_craft`). If the user explicitly chooses a usable
-    /// budget (`>= 1` or `Unlimited`) while `_ActionContents` is dimmed/exhausted and at
-    /// least 1 physical charge remains, sets `manual_override_allows_while_exhausted = true`
-    /// so a falsely occluded icon never fights the user during this craft.
-    pub fn apply_manual_override(&mut self, budget: DutyCraftBudget) -> bool {
-        if self.action_kind.is_none() {
-            return false;
-        }
-        let physical_rem = self.physical_remaining_charges();
-        let clamped_budget = budget.clamp_to_recipe_max(physical_rem);
-        let allows_while_exhausted =
-            self.action_contents_exhausted && clamped_budget.allows_use() && physical_rem > 0;
-        let changed = self.current_craft_budget != clamped_budget
-            || !self.manual_override
-            || self.manual_override_allows_while_exhausted != allows_while_exhausted;
-        self.anchor_budget = clamped_budget;
-        self.anchor_uses = self.used_this_craft;
-        self.current_craft_budget = clamped_budget;
-        self.manual_override = true;
-        self.manual_override_allows_while_exhausted = allows_while_exhausted;
-        changed
     }
 
     /// Commit a 2-frame debounced `_ActionContents` `0.50×` dimming/bright state update.
     pub fn set_action_contents_exhausted(&mut self, exhausted: bool) -> bool {
-        if self.action_kind.is_none() {
+        if self.action_kind.is_none() || self.action_contents_exhausted == exhausted {
             return false;
         }
-        if exhausted {
-            if !self.action_contents_exhausted {
-                self.action_contents_exhausted = true;
-                return true;
-            }
-            false
-        } else if self.action_contents_exhausted || self.manual_override_allows_while_exhausted {
-            self.action_contents_exhausted = false;
-            self.manual_override_allows_while_exhausted = false;
-            true
-        } else {
-            false
-        }
+        self.action_contents_exhausted = exhausted;
+        true
     }
 
-    /// Physical upper bound on remaining duty-action charges in this craft
-    /// (`recipe_max_charges.saturating_sub(used_this_craft)`).
+    /// Effective per-craft usage cap:
+    /// - When `limit_enabled == true`: `per_craft_limit.min(recipe_max_charges)`;
+    /// - When `limit_enabled == false`: `recipe_max_charges` (physical hard ceiling).
     #[inline]
-    pub const fn physical_remaining_charges(self) -> u8 {
+    pub const fn effective_limit(self) -> u8 {
         if self.action_kind.is_none() {
             return 0;
         }
-        self.recipe_max_charges.saturating_sub(self.used_this_craft)
+        if self.limit_enabled {
+            if self.per_craft_limit < self.recipe_max_charges {
+                self.per_craft_limit
+            } else {
+                self.recipe_max_charges
+            }
+        } else {
+            self.recipe_max_charges
+        }
+    }
+
+    /// Unified effective remaining usable charges for this craft (for Overlay / UI / Solver):
+    /// - Returns `0` when `action_kind.is_none()` or `action_contents_exhausted`;
+    /// - Otherwise returns `effective_limit().saturating_sub(used_this_craft)`.
+    #[inline]
+    pub const fn effective_remaining(self) -> u8 {
+        if self.action_kind.is_none() || self.action_contents_exhausted {
+            return 0;
+        }
+        self.effective_limit().saturating_sub(self.used_this_craft)
     }
 
     /// Binary `0/1` (`LitAs1`) effective usability fed to `ExpertOnlineSolver`.
-    ///
-    /// Hard-enforces the physical single-craft ceiling `used_this_craft < recipe_max_charges`
-    /// (stage charge recovery only occurs after craft settlement, never mid-craft), preventing
-    /// phantom usability under `Unlimited` or manual override when `_ActionContents` is occluded.
     #[inline]
     pub const fn effective_usable(self) -> bool {
-        if self.action_kind.is_none()
-            || self.recipe_max_charges == 0
-            || self.used_this_craft >= self.recipe_max_charges
-        {
-            return false;
-        }
-        let budget_allows = self.current_craft_budget.allows_use();
-        let game_allows =
-            !self.action_contents_exhausted || self.manual_override_allows_while_exhausted;
-        budget_allows && game_allows
-    }
-
-    /// Unified effective remaining usable charges for this craft (for Overlay / UI display):
-    /// - Returns `0` whenever `!self.effective_usable()`;
-    /// - For `DutyCraftBudget::Unlimited`, returns physical remaining `recipe_max_charges - used_this_craft`;
-    /// - For `DutyCraftBudget::Count(n)`, returns `n.min(recipe_max_charges - used_this_craft)`.
-    #[inline]
-    pub const fn effective_remaining_budget(self) -> u8 {
-        if !self.effective_usable() {
-            return 0;
-        }
-        let physical_rem = self.physical_remaining_charges();
-        match self.current_craft_budget {
-            DutyCraftBudget::Unlimited => physical_rem,
-            DutyCraftBudget::Count(n) => {
-                if n < physical_rem {
-                    n
-                } else {
-                    physical_rem
-                }
-            }
-        }
+        self.effective_remaining() > 0
     }
 
     /// Apply binary `0/1` (`LitAs1`) Cosmic duty-action charges at the solver-input boundary

@@ -1,4 +1,4 @@
-use craft_session::{CosmicDutyActionPerCraftLimit, DutyCraftBudget};
+use craft_session::COSMIC_DUTY_LIMIT_MAX;
 use craft_sim::DoHJob;
 use eframe::egui;
 use telemetry::HistoryOutcome;
@@ -8,12 +8,12 @@ use crate::config::OverlayPresetMode;
 use crate::icon_cache::{draw_item_icon, resolve_recipe_icon_id};
 use crate::state::{AppState, Message, SettingsTab, format_history_timestamp};
 use crate::theme::{
-    Palette, STRATEGY_ICON_SIZE, STRATEGY_SLIDER_PAD_X, alt_frame, card_frame, condition_dot_color,
-    condition_label_cn, danger_button, danger_frame, danger_outline_button, disabled_button,
-    dot_badge, draw_kpi_block, draw_strategy_bolt_icon, draw_strategy_shield_icon, keycap_badge,
-    legend_toggle_chip, missing_hotbar_badge, paint_update_red_dot, pill_badge, primary_button,
-    secondary_button, segmented_toggle_2, segmented_toggle_2_ex, segmented_toggle_4_compact,
-    strategy_semantic_colors, strategy_slider, toggle_switch,
+    Palette, STRATEGY_ICON_SIZE, STRATEGY_SLIDER_PAD_X, alt_frame, card_frame, compact_u8_stepper,
+    condition_dot_color, condition_label_cn, custom_checkbox_ex, danger_button, danger_frame,
+    danger_outline_button, disabled_button, dot_badge, draw_kpi_block, draw_strategy_bolt_icon,
+    draw_strategy_shield_icon, keycap_badge, legend_toggle_chip, missing_hotbar_badge,
+    paint_update_red_dot, pill_badge, primary_button, secondary_button, segmented_toggle_2,
+    segmented_toggle_2_ex, strategy_semantic_colors, strategy_slider, toggle_switch,
 };
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut Vec<Message>) {
@@ -626,7 +626,9 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                             actions.push(Message::ToggleSpecialist(!specialist));
                         }
 
-                        let draw_v_sep = |ui: &mut egui::Ui| {
+                        if state.live.is_crafting
+                            && (state.live.simulations > 0 || state.live.solve_elapsed_ms > 0.0)
+                        {
                             let (sep_rect, _) = ui.allocate_exact_size(
                                 egui::vec2(1.0, 12.0),
                                 egui::Sense::hover(),
@@ -638,50 +640,6 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                     egui::Stroke::new(1.0_f32, p.border),
                                 );
                             }
-                        };
-
-                        draw_v_sep(ui);
-
-                        let duty_limit = state.config.cosmic_duty_per_craft_limit;
-                        let duty_tip = "宇宙探索任务技能每炉上限（宇宙稳手 / 奇迹之材）：「自动」模式下单炉任务不限，多炉、连锁与超难任务默认每炉最多 1 次";
-                        let mut selected_limit = duty_limit;
-                        let combo_resp = egui::ComboBox::from_id_salt("decision_cosmic_duty_limit")
-                            .width(56.0)
-                            .selected_text(
-                                egui::RichText::new(duty_limit.short_label_cn())
-                                    .size(11.5)
-                                    .color(p.text),
-                            )
-                            .show_ui(ui, |ui| {
-                                ui.set_min_width(188.0);
-                                for opt in CosmicDutyActionPerCraftLimit::ALL {
-                                    ui.selectable_value(
-                                        &mut selected_limit,
-                                        opt,
-                                        opt.dropdown_label_cn(),
-                                    );
-                                }
-                            })
-                            .response
-                            .on_hover_text(duty_tip);
-                        let _ = combo_resp;
-                        if selected_limit != duty_limit {
-                            actions.push(Message::SetCosmicDutyPerCraftLimit(selected_limit));
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new("宇宙技能每炉上限")
-                                    .size(11.5)
-                                    .color(p.text_secondary),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                        )
-                        .on_hover_text(duty_tip);
-
-                        if state.live.is_crafting
-                            && (state.live.simulations > 0 || state.live.solve_elapsed_ms > 0.0)
-                        {
-                            draw_v_sep(ui);
                             let telemetry = if inner_w >= 580.0 {
                                 format!(
                                     "{:.1}ms · {} 次模拟",
@@ -736,93 +694,9 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                 render_strategy_bar(ui, state, inner_w, p, actions);
             }
 
-            // Row 2b: Active Cosmic craft per-craft duty-action budget (`本炉剩余`) —
-            // strictly hidden on non-Cosmic crafts (zero clutter), height-invariant during GCD.
-            if state.live.is_crafting
-                && state.live.recipe_identified
-                && let Some(duty_kind) = state.live.cosmic_duty_state.action_kind
-            {
-                let duty_st = state.live.cosmic_duty_state;
-                let usable = duty_st.effective_usable();
-                ui.allocate_ui_with_layout(
-                    egui::vec2(inner_w, 24.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.set_min_size(egui::vec2(inner_w, 24.0));
-                        ui.set_max_height(24.0);
-                        ui.spacing_mut().item_spacing.x = 7.0;
-
-                        let (skill_fg, skill_bg) = if usable {
-                            (p.accent_text, p.accent_soft)
-                        } else {
-                            (p.text_muted, p.surface_alt)
-                        };
-                        pill_badge(ui, duty_kind.name_cn(), skill_fg, skill_bg);
-
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new("本炉剩余")
-                                    .size(11.5)
-                                    .color(p.text_secondary),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                        )
-                        .on_hover_text("仅调整本炉剩余可用次数并立即重算推荐，下一炉自动恢复默认");
-
-                        let muted_preset_active = duty_st.action_contents_exhausted
-                            && !duty_st.manual_override_allows_while_exhausted
-                            && duty_st.current_craft_budget.allows_use();
-                        if let Some(clicked_idx) = segmented_toggle_4_compact(
-                            ui,
-                            "live_cosmic_duty_budget",
-                            ["0", "1", "2", "不限"],
-                            duty_st.current_craft_budget.selector_index(),
-                            muted_preset_active,
-                            22.0,
-                            p,
-                        ) {
-                            actions.push(Message::SetCurrentCraftDutyBudget(
-                                DutyCraftBudget::from_selector_index(clicked_idx),
-                            ));
-                        }
-
-                        if duty_st.action_contents_exhausted {
-                            if duty_st.manual_override_allows_while_exhausted {
-                                pill_badge(
-                                    ui,
-                                    "局内灰暗 · 已手动覆盖",
-                                    p.winrate,
-                                    p.winrate_soft,
-                                )
-                                .on_hover_text(
-                                    "检测到游戏内任务技能图标变暗，当前按本炉手动次数继续求解",
-                                );
-                            } else {
-                                pill_badge(ui, "局内已耗尽", p.text_muted, p.surface_alt)
-                                    .on_hover_text(
-                                        "检测到游戏内任务技能图标变暗（0.50×），暂不推荐该技能；若因遮挡误判可手动点选次数覆盖",
-                                    );
-                            }
-                        } else if duty_st.manual_override {
-                            pill_badge(ui, "本炉手动", p.text_muted, p.surface_alt).on_hover_text(
-                                "仅对当前这一炉生效，下一炉自动按「宇宙技能每炉上限」重置",
-                            );
-                        } else if duty_st.used_this_craft > 0 {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(format!(
-                                        "本炉已用 {} 次",
-                                        duty_st.used_this_craft
-                                    ))
-                                    .size(11.0)
-                                    .color(p.text_muted),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                        }
-                    },
-                );
-            }
+            // Row 2b: Always-present single-craft Cosmic duty-action limit control
+            // (0.0px layout shift across Idle / Normal / Cosmic / Limit-Off / Exhausted states).
+            render_cosmic_duty_limit_row(ui, state, inner_w, p, actions);
             ui.add_space(1.0);
 
             // Row 3: Strictly height-invariant Hero #1 Decision Block + fixed-height #2/#3 rows.
@@ -1315,6 +1189,132 @@ pub(crate) fn plan_strategy_bar_layout(
             group_gap,
         }
     }
+}
+
+/// Always-present single-craft Cosmic duty-action limit control row (`宇宙技能限制` +
+/// fixed-width `[-] N [+]` stepper `0..=99` + read-only `已用 N` counter + trailing badges).
+///
+/// Strict 2-layer dimming & zero-jitter rules:
+/// 1. `!has_cosmic_duty` (Idle / Normal / Cosmic without SSH/MM): entire group is greyed out and
+///    non-interactive; the checkbox renders as UNCHECKED without mutating persisted config.
+/// 2. `has_cosmic_duty && limit_enabled`: checkbox is checked & clickable, stepper is clickable
+///    (`-` disabled at `0`, `+` disabled at `99`), read-only `已用 N` highlights normally.
+/// 3. `has_cosmic_duty && !limit_enabled`: checkbox is unchecked & clickable, stepper is greyed out
+///    and non-interactive, read-only `已用 N` still updates live.
+fn render_cosmic_duty_limit_row(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    inner_w: f32,
+    p: Palette,
+    actions: &mut Vec<Message>,
+) {
+    let has_cosmic_duty = state.live.is_crafting
+        && state.live.recipe_identified
+        && state.live.cosmic_duty_state.action_kind.is_some();
+    let limit_enabled = state.config.cosmic_duty_limit_enabled;
+    let per_craft_limit = state
+        .config
+        .cosmic_duty_per_craft_limit
+        .min(COSMIC_DUTY_LIMIT_MAX);
+
+    let mut duty_st = state.live.cosmic_duty_state;
+    let _ = duty_st.sync_limit_config(limit_enabled, per_craft_limit);
+
+    ui.allocate_ui_with_layout(
+        egui::vec2(inner_w, 24.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_size(egui::vec2(inner_w, 24.0));
+            ui.set_max_height(24.0);
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            // 1. Enable-limit checkbox: render unchecked when `!has_cosmic_duty` without
+            //    ever overwriting persisted `config.cosmic_duty_limit_enabled`.
+            let mut display_checked = has_cosmic_duty && limit_enabled;
+            let checkbox_tip = if !has_cosmic_duty {
+                "当前配方不含宇宙稳手或奇迹之材，开启宇宙探索任务技能配方后自动启用"
+            } else if limit_enabled {
+                "已启用本炉宇宙技能次数限制（立即生效并保存）；取消勾选则本炉不限次"
+            } else {
+                "本炉不限次（仍受配方最大充能与局内可用状态约束）；勾选后按右侧次数限制"
+            };
+            let cb_resp = custom_checkbox_ex(
+                ui,
+                "decision_cosmic_duty_limit_enabled",
+                &mut display_checked,
+                "宇宙技能限制",
+                has_cosmic_duty,
+                p,
+            )
+            .on_hover_text(checkbox_tip);
+            if has_cosmic_duty && cb_resp.changed() {
+                actions.push(Message::SetCosmicDutyLimitEnabled(display_checked));
+            }
+
+            // 2. Fixed-width compact numeric stepper `[-] N [+]` (0..=99, default 1)
+            let stepper_enabled = has_cosmic_duty && limit_enabled;
+            let stepper_tip = if !has_cosmic_duty {
+                "仅在含宇宙稳手或奇迹之材的配方中可调整"
+            } else if !limit_enabled {
+                "勾选左侧「宇宙技能限制」后可调整本炉次数上限"
+            } else {
+                "本炉最多使用次数（0~99，受配方最大充能兜底；调整后立即生效并保存）"
+            };
+            if let Some(next_limit) = compact_u8_stepper(
+                ui,
+                "decision_cosmic_duty_limit_stepper",
+                per_craft_limit,
+                0,
+                COSMIC_DUTY_LIMIT_MAX,
+                stepper_enabled,
+                stepper_tip,
+                p,
+            ) {
+                actions.push(Message::SetCosmicDutyPerCraftLimit(next_limit));
+            }
+
+            // 3. Read-only in-craft usage counter (non-interactive plain text, auto-resets on new craft)
+            let disabled_fg = if p.dark {
+                egui::Color32::from_rgb(0x63, 0x6E, 0x7E)
+            } else {
+                egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)
+            };
+            let (used_text, used_col, used_tip) = if !has_cosmic_duty {
+                (
+                    "已用 —".to_string(),
+                    disabled_fg,
+                    "本炉宇宙技能使用次数（只读，每开新炉自动归零）",
+                )
+            } else {
+                (
+                    format!("已用 {}", duty_st.used_this_craft),
+                    p.text_secondary,
+                    "本炉已实际施放次数（只读，不可手动修改，每开新炉自动归零）",
+                )
+            };
+            ui.add(
+                egui::Label::new(egui::RichText::new(used_text).size(11.5).color(used_col))
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            )
+            .on_hover_text(used_tip);
+
+            // 4. Trailing active skill & exhaustion pills (strictly after the fixed-position
+            //    controls so Idle / Normal / Cosmic transitions produce 0.0px layout shift).
+            if has_cosmic_duty && let Some(duty_kind) = duty_st.action_kind {
+                let (skill_fg, skill_bg) = if duty_st.effective_usable() {
+                    (p.accent_text, p.accent_soft)
+                } else {
+                    (p.text_muted, p.surface_alt)
+                };
+                pill_badge(ui, duty_kind.name_cn(), skill_fg, skill_bg);
+
+                if duty_st.action_contents_exhausted {
+                    pill_badge(ui, "局内已耗尽", p.text_muted, p.surface_alt)
+                        .on_hover_text("检测到游戏内任务技能图标变暗（0.50×），暂不推荐该技能");
+                }
+            }
+        },
+    );
 }
 
 /// Flexible single-row Strategy Bar with custom semantic slider, ticks, center detent & vector icons:

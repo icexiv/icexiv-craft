@@ -1116,18 +1116,24 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
             false,
         );
         if let Some(kind) = active_cosmic_duty {
-            let duty_st = state.live.cosmic_duty_state;
+            let mut duty_st = state.live.cosmic_duty_state;
+            let _ = duty_st.sync_limit_config(
+                state.config.cosmic_duty_limit_enabled,
+                state.config.cosmic_duty_per_craft_limit,
+            );
             let badge_text = if duty_st.action_contents_exhausted
-                && !duty_st.manual_override_allows_while_exhausted
+                || duty_st.used_this_craft >= duty_st.recipe_max_charges
             {
                 format!("{} 已耗尽", kind.name_cn())
+            } else if duty_st.limit_enabled {
+                format!(
+                    "{} 已用 {}/{}",
+                    kind.name_cn(),
+                    duty_st.used_this_craft,
+                    duty_st.effective_limit()
+                )
             } else {
-                match duty_st.current_craft_budget {
-                    craft_session::DutyCraftBudget::Unlimited => format!("{} 不限", kind.name_cn()),
-                    craft_session::DutyCraftBudget::Count(n) => {
-                        format!("{} 余{}次", kind.name_cn(), n)
-                    }
-                }
+                format!("{} 已用 {}", kind.name_cn(), duty_st.used_this_craft)
             };
             let (fg, bg) = if duty_st.effective_usable() {
                 (p.accent_text, p.accent_soft)

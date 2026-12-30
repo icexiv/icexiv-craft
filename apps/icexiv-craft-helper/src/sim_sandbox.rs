@@ -14,8 +14,8 @@ use craft_rl::{
     ExpertSolverEngine, MlpPolicyValueEvaluator, SpeedPreferenceMode,
 };
 use craft_session::{
-    CosmicDutyActionKind, CosmicDutyActionPerCraftLimit, CosmicDutyCraftState, DutyCraftBudget,
-    RecipeDatabase, normal_750_recipe_preset, recipe_spec_from_id,
+    COSMIC_DUTY_LIMIT_DEFAULT, CosmicDutyActionKind, CosmicDutyCraftState,
+    normal_750_recipe_preset, recipe_spec_from_id,
 };
 use craft_sim::{
     ActionOutcome, CraftCondition, CrafterProfile, DoHJob, ExpertAction, ExpertRecipeSpec,
@@ -151,7 +151,8 @@ pub struct SimSandbox {
     pub last_solve: Option<ExpertSolveOutput>,
     pub hidden_hotbar_actions: HashSet<ExpertAction>,
     pub collectible_goal_mode: CollectibleGoalMode,
-    pub cosmic_duty_per_craft_limit: CosmicDutyActionPerCraftLimit,
+    pub cosmic_duty_limit_enabled: bool,
+    pub cosmic_duty_per_craft_limit: u8,
     pub cosmic_duty_state: CosmicDutyCraftState,
     cached_solver: Option<CachedSimSolver>,
     chart_points: Vec<ChartPoint>,
@@ -172,7 +173,8 @@ impl SimSandbox {
             last_solve: None,
             hidden_hotbar_actions: HashSet::new(),
             collectible_goal_mode: CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: CosmicDutyActionPerCraftLimit::Auto,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: COSMIC_DUTY_LIMIT_DEFAULT,
             cosmic_duty_state: CosmicDutyCraftState::default(),
             cached_solver: None,
             chart_points: Vec::new(),
@@ -219,12 +221,11 @@ impl SimSandbox {
     }
 
     fn init_cosmic_duty_for_spec(&mut self, spec: &ExpertRecipeSpec) {
-        let db = RecipeDatabase::global();
-        let mission = spec
-            .recipe_id
-            .and_then(|rid| db.cosmic_mission_for_recipe(rid));
-        self.cosmic_duty_state =
-            CosmicDutyCraftState::for_spec(spec, mission, self.cosmic_duty_per_craft_limit);
+        self.cosmic_duty_state = CosmicDutyCraftState::for_spec(
+            spec,
+            self.cosmic_duty_limit_enabled,
+            self.cosmic_duty_per_craft_limit,
+        );
     }
 
     fn solve_state(
@@ -549,20 +550,6 @@ impl SimSandbox {
         self.build_frame_output(profile, false)
     }
 
-    /// Manually override the active craft's Cosmic duty-action remaining budget and re-solve.
-    pub fn set_current_craft_duty_budget(
-        &mut self,
-        budget: DutyCraftBudget,
-        profile: &CrafterProfile,
-        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
-        speed_pref: SpeedPreferenceMode,
-    ) -> SimFrameOutput {
-        if self.cosmic_duty_state.apply_manual_override(budget) {
-            self.reset_solver_search_cache();
-        }
-        self.sync_config_and_resolve(profile, rl_model, speed_pref)
-    }
-
     /// Immediately sync crafter profile / strategy / model changes into active craft and re-solve.
     pub fn sync_config_and_resolve(
         &mut self,
@@ -574,14 +561,9 @@ impl SimSandbox {
             return self.build_frame_output(profile, false);
         };
 
-        let db = RecipeDatabase::global();
-        let mission = spec
-            .recipe_id
-            .and_then(|rid| db.cosmic_mission_for_recipe(rid));
-        if self.cosmic_duty_state.sync_per_craft_limit_in_staging(
-            mission,
+        if self.cosmic_duty_state.sync_limit_config(
+            self.cosmic_duty_limit_enabled,
             self.cosmic_duty_per_craft_limit,
-            state.step,
         ) {
             self.reset_solver_search_cache();
         }

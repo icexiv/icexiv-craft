@@ -1124,10 +1124,39 @@ pub fn custom_checkbox(
     label: &str,
     p: Palette,
 ) -> egui::Response {
-    let box_sz = 15.0_f32;
-    let gap = if label.is_empty() { 0.0 } else { 7.0 };
-    let font_id = egui::FontId::proportional(12.0);
-    let text_col = if *checked { p.text } else { p.text_secondary };
+    custom_checkbox_ex(ui, label, checked, label, true, p)
+}
+
+/// High-contrast square checkbox with explicit `enabled` state (strictly non-interactive and
+/// muted when disabled, with zero layout shift between enabled/disabled).
+pub fn custom_checkbox_ex(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    checked: &mut bool,
+    label: &str,
+    enabled: bool,
+    p: Palette,
+) -> egui::Response {
+    let box_sz = 14.5_f32;
+    let gap = if label.is_empty() { 0.0 } else { 6.0 };
+    let font_id = egui::FontId::proportional(11.5);
+    let disabled_fg = if p.dark {
+        egui::Color32::from_rgb(0x63, 0x6E, 0x7E)
+    } else {
+        egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)
+    };
+    let disabled_border = if p.dark {
+        egui::Color32::from_rgb(0x2E, 0x36, 0x45)
+    } else {
+        egui::Color32::from_rgb(0xD1, 0xD5, 0xDB)
+    };
+    let text_col = if !enabled {
+        disabled_fg
+    } else if *checked {
+        p.text
+    } else {
+        p.text_secondary
+    };
     let galley = (!label.is_empty())
         .then(|| ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, text_col)));
     let label_w = galley.as_ref().map_or(0.0, |g| g.size().x.ceil());
@@ -1137,21 +1166,28 @@ pub fn custom_checkbox(
         .map_or(box_sz, |g| g.size().y.ceil())
         .max(22.0);
 
-    let (rect, mut resp) =
-        ui.allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::click());
-    if resp.hovered() {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(total_w, total_h), sense);
+    let _ = ui.make_persistent_id(("custom_checkbox_ex", id_salt));
+    if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    if resp.clicked() {
+    if enabled && resp.clicked() {
         *checked = !*checked;
         resp.mark_changed();
     }
     if ui.is_rect_visible(rect) {
         let box_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.min.x, rect.center().y - box_sz * 0.5),
+            egui::pos2(rect.min.x, (rect.center().y - box_sz * 0.5).round()),
             egui::vec2(box_sz, box_sz),
         );
-        let (fill, stroke) = if *checked {
+        let (fill, stroke) = if !enabled {
+            (p.disabled_bg, egui::Stroke::new(1.2_f32, disabled_border))
+        } else if *checked {
             (p.accent_solid, egui::Stroke::NONE)
         } else if resp.hovered() {
             (p.surface_hover, egui::Stroke::new(1.4_f32, p.accent))
@@ -1166,17 +1202,25 @@ pub fn custom_checkbox(
             egui::StrokeKind::Inside,
         );
         if *checked {
-            let p0 = egui::pos2(box_rect.min.x + 3.4, box_rect.center().y + 0.3);
-            let p1 = egui::pos2(box_rect.min.x + 6.3, box_rect.max.y - 3.6);
-            let p2 = egui::pos2(box_rect.max.x - 3.2, box_rect.min.y + 4.0);
+            let check_col = if enabled {
+                egui::Color32::WHITE
+            } else {
+                disabled_fg
+            };
+            let p0 = egui::pos2(box_rect.min.x + 3.2, box_rect.center().y + 0.3);
+            let p1 = egui::pos2(box_rect.min.x + 6.0, box_rect.max.y - 3.4);
+            let p2 = egui::pos2(box_rect.max.x - 3.0, box_rect.min.y + 3.8);
             ui.painter().add(egui::Shape::line(
                 vec![p0, p1, p2],
-                egui::Stroke::new(1.8_f32, egui::Color32::WHITE),
+                egui::Stroke::new(1.8_f32, check_col),
             ));
         }
         if let Some(g) = galley {
             ui.painter().galley(
-                egui::pos2(box_rect.max.x + gap, rect.center().y - g.size().y * 0.5),
+                egui::pos2(
+                    box_rect.max.x + gap,
+                    (rect.center().y - g.size().y * 0.5).round(),
+                ),
                 g,
                 text_col,
             );
@@ -1638,100 +1682,221 @@ pub fn segmented_toggle_4_with_dots(
     clicked
 }
 
-/// Compact 4-option segmented toggle for inline single-row controls (e.g. `0 | 1 | 2 | 不限`).
+/// Fixed-width compact numeric stepper `[-] N [+]` (`min..=max`, zero horizontal jitter
+/// across 1-digit and 2-digit values).
 ///
-/// When `muted_active` is `true` (e.g. in-game `_ActionContents` is dimmed and overriding a non-zero
-/// preset budget to effective `0`), the active segment uses a soft neutral muted highlight instead
-/// of primary accent blue while remaining fully clickable for manual override.
-pub fn segmented_toggle_4_compact(
+/// - When `enabled == false`, the entire control renders greyed out and non-interactive.
+/// - When `enabled == true`, `-` disables at `min` and `+` disables at `max`.
+#[allow(clippy::too_many_arguments)]
+pub fn compact_u8_stepper(
     ui: &mut egui::Ui,
     id_salt: &str,
-    labels: [&str; 4],
-    active_idx: usize,
-    muted_active: bool,
-    height: f32,
+    value: u8,
+    min: u8,
+    max: u8,
+    enabled: bool,
+    tooltip: &str,
     p: Palette,
-) -> Option<usize> {
-    let font_id = egui::FontId::proportional(11.5);
-    let seg_pad_x = 8.0;
-    let gap = 2.0;
-    let outer_pad = 2.0;
-    let widths: [f32; 4] = labels.map(|lbl| {
-        let w = ui.fonts_mut(|f| {
-            f.layout_no_wrap(lbl.to_string(), font_id.clone(), p.text)
-                .size()
-                .x
-        });
-        (w + seg_pad_x * 2.0).ceil().max(26.0)
-    });
-    let total_w = outer_pad * 2.0 + widths[0] + widths[1] + widths[2] + widths[3] + gap * 3.0;
-    let inner_h = (height - outer_pad * 2.0).max(18.0);
+) -> Option<u8> {
+    const BTN_W: f32 = 22.0;
+    const VAL_W: f32 = 26.0;
+    const HEIGHT: f32 = 22.0;
+    const TOTAL_W: f32 = BTN_W + VAL_W + BTN_W;
 
-    let (outer_rect, _) = ui.allocate_exact_size(egui::vec2(total_w, height), egui::Sense::hover());
+    let (outer_rect, outer_resp) =
+        ui.allocate_exact_size(egui::vec2(TOTAL_W, HEIGHT), egui::Sense::hover());
+
+    let dec_rect = egui::Rect::from_min_size(outer_rect.min, egui::vec2(BTN_W, HEIGHT));
+    let val_rect = egui::Rect::from_min_size(
+        egui::pos2(dec_rect.max.x, outer_rect.min.y),
+        egui::vec2(VAL_W, HEIGHT),
+    );
+    let inc_rect = egui::Rect::from_min_size(
+        egui::pos2(val_rect.max.x, outer_rect.min.y),
+        egui::vec2(BTN_W, HEIGHT),
+    );
+
+    let dec_enabled = enabled && value > min;
+    let inc_enabled = enabled && value < max;
+
+    let dec_id = ui.make_persistent_id(("u8_stepper", id_salt, "dec"));
+    let inc_id = ui.make_persistent_id(("u8_stepper", id_salt, "inc"));
+    let dec_resp = ui.interact(
+        dec_rect,
+        dec_id,
+        if dec_enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let inc_resp = ui.interact(
+        inc_rect,
+        inc_id,
+        if inc_enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+
+    if (dec_enabled && dec_resp.hovered()) || (inc_enabled && inc_resp.hovered()) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let mut next = None;
+    if dec_enabled && dec_resp.clicked() {
+        next = Some(value.saturating_sub(1).max(min));
+    } else if inc_enabled && inc_resp.clicked() {
+        next = Some(value.saturating_add(1).min(max));
+    }
+
     if ui.is_rect_visible(outer_rect) {
-        ui.painter().rect(
+        let disabled_fg = if p.dark {
+            egui::Color32::from_rgb(0x5A, 0x64, 0x75)
+        } else {
+            egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)
+        };
+        let boundary_disabled_fg = if p.dark {
+            egui::Color32::from_rgb(0x4A, 0x54, 0x64)
+        } else {
+            egui::Color32::from_rgb(0xB8, 0xC0, 0xCC)
+        };
+        let (outer_fill, outer_border, div_col) = if enabled {
+            (
+                if p.dark { p.surface_alt } else { p.surface },
+                p.border_strong,
+                p.border,
+            )
+        } else {
+            (
+                p.disabled_bg,
+                if p.dark {
+                    egui::Color32::from_rgb(0x2A, 0x32, 0x3F)
+                } else {
+                    egui::Color32::from_rgb(0xD8, 0xDE, 0xE7)
+                },
+                if p.dark {
+                    egui::Color32::from_rgb(0x26, 0x2E, 0x3B)
+                } else {
+                    egui::Color32::from_rgb(0xE2, 0xE7, 0xEF)
+                },
+            )
+        };
+
+        // Base rounded pill container
+        ui.painter().rect_filled(
             outer_rect,
             egui::CornerRadius::same(RADIUS_CONTROL),
-            p.surface_alt,
-            egui::Stroke::new(1.0_f32, p.border),
+            outer_fill,
+        );
+
+        // Hover highlights strictly inside left/right button regions
+        if dec_enabled && dec_resp.hovered() {
+            let r = dec_rect.shrink2(egui::vec2(1.0, 1.0));
+            ui.painter().rect_filled(
+                r,
+                egui::CornerRadius {
+                    nw: RADIUS_CONTROL.saturating_sub(1),
+                    sw: RADIUS_CONTROL.saturating_sub(1),
+                    ne: 0,
+                    se: 0,
+                },
+                p.surface_hover,
+            );
+        }
+        if inc_enabled && inc_resp.hovered() {
+            let r = inc_rect.shrink2(egui::vec2(1.0, 1.0));
+            ui.painter().rect_filled(
+                r,
+                egui::CornerRadius {
+                    nw: 0,
+                    sw: 0,
+                    ne: RADIUS_CONTROL.saturating_sub(1),
+                    se: RADIUS_CONTROL.saturating_sub(1),
+                },
+                p.surface_hover,
+            );
+        }
+
+        // Crisp 1px internal dividers
+        let y_range = (outer_rect.min.y + 3.0)..=(outer_rect.max.y - 3.0);
+        ui.painter().vline(
+            dec_rect.max.x,
+            y_range.clone(),
+            egui::Stroke::new(1.0_f32, div_col),
+        );
+        ui.painter()
+            .vline(inc_rect.min.x, y_range, egui::Stroke::new(1.0_f32, div_col));
+
+        // Outer border drawn cleanly on top
+        ui.painter().rect_stroke(
+            outer_rect,
+            egui::CornerRadius::same(RADIUS_CONTROL),
+            egui::Stroke::new(1.0_f32, outer_border),
             egui::StrokeKind::Inside,
+        );
+
+        // Vector `-` glyph (pixel-centered)
+        let dec_col = if !enabled {
+            disabled_fg
+        } else if !dec_enabled {
+            boundary_disabled_fg
+        } else if dec_resp.hovered() {
+            p.text
+        } else {
+            p.text_secondary
+        };
+        let dcy = dec_rect.center().y.round() + 0.5;
+        let dcx = dec_rect.center().x.round() + 0.5;
+        ui.painter().line_segment(
+            [egui::pos2(dcx - 3.5, dcy), egui::pos2(dcx + 3.5, dcy)],
+            egui::Stroke::new(1.5_f32, dec_col),
+        );
+
+        // Vector `+` glyph (pixel-centered)
+        let inc_col = if !enabled {
+            disabled_fg
+        } else if !inc_enabled {
+            boundary_disabled_fg
+        } else if inc_resp.hovered() {
+            p.text
+        } else {
+            p.text_secondary
+        };
+        let icy = inc_rect.center().y.round() + 0.5;
+        let icx = inc_rect.center().x.round() + 0.5;
+        ui.painter().line_segment(
+            [egui::pos2(icx - 3.5, icy), egui::pos2(icx + 3.5, icy)],
+            egui::Stroke::new(1.5_f32, inc_col),
+        );
+        ui.painter().line_segment(
+            [egui::pos2(icx, icy - 3.5), egui::pos2(icx, icy + 3.5)],
+            egui::Stroke::new(1.5_f32, inc_col),
+        );
+
+        // Centered monospace numeric readout
+        let val_col = if enabled { p.text } else { disabled_fg };
+        let val_galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(value.to_string(), egui::FontId::monospace(11.5), val_col)
+        });
+        ui.painter().galley(
+            egui::pos2(
+                val_rect.center().x - val_galley.size().x * 0.5,
+                (val_rect.center().y - val_galley.size().y * 0.5).round(),
+            ),
+            val_galley,
+            val_col,
         );
     }
 
-    let mut clicked = None;
-    let mut x = outer_rect.min.x + outer_pad;
-    for (idx, (lbl, &w)) in labels.iter().zip(widths.iter()).enumerate() {
-        let rect = egui::Rect::from_min_size(
-            egui::pos2(x, outer_rect.min.y + outer_pad),
-            egui::vec2(w, inner_h),
-        );
-        x += w + gap;
-        let id = ui.make_persistent_id(("seg4_compact", id_salt, idx));
-        let resp = ui.interact(rect, id, egui::Sense::click());
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if resp.clicked() {
-            clicked = Some(idx);
-        }
-        if ui.is_rect_visible(rect) {
-            let active = idx == active_idx;
-            let (fill, stroke, text_col) = if active {
-                if muted_active {
-                    (
-                        p.surface_hover,
-                        egui::Stroke::new(1.0_f32, p.border_strong.gamma_multiply(0.75)),
-                        p.text_muted,
-                    )
-                } else {
-                    (
-                        p.accent_soft,
-                        egui::Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)),
-                        p.accent_text,
-                    )
-                }
-            } else if resp.hovered() {
-                (p.surface_hover, egui::Stroke::NONE, p.text)
-            } else {
-                (egui::Color32::TRANSPARENT, egui::Stroke::NONE, p.text_muted)
-            };
-            ui.painter().rect(
-                rect,
-                egui::CornerRadius::same(RADIUS_PILL),
-                fill,
-                stroke,
-                egui::StrokeKind::Inside,
-            );
-            let galley =
-                ui.fonts_mut(|f| f.layout_no_wrap((*lbl).to_string(), font_id.clone(), text_col));
-            let pos = egui::pos2(
-                rect.center().x - galley.size().x * 0.5,
-                rect.center().y - galley.size().y * 0.5,
-            );
-            ui.painter().galley(pos, galley, text_col);
-        }
+    if !tooltip.is_empty() {
+        outer_resp.on_hover_text(tooltip);
+        dec_resp.on_hover_text(tooltip);
+        inc_resp.on_hover_text(tooltip);
     }
-    clicked
+
+    next
 }
 
 /// Atomic single-line primary button (solid accent fill, white text).

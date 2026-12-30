@@ -1264,8 +1264,8 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -1773,8 +1773,8 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -2160,8 +2160,8 @@ mod tests {
             pinned_spec: Some(init_spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -2402,8 +2402,8 @@ mod tests {
             pinned_spec: Some(init_spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -2569,8 +2569,8 @@ mod tests {
             pinned_spec: Some(init_spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -3580,8 +3580,8 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -4755,8 +4755,8 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -4871,8 +4871,8 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -5506,8 +5506,8 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -5665,8 +5665,8 @@ mod tests {
             pinned_spec: Some(cosmic_spec.clone()),
             speed_preference: craft_rl::SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: ffprofile::GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -6099,8 +6099,8 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::default(),
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -6714,8 +6714,8 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -7966,8 +7966,8 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -8811,8 +8811,8 @@ mod tests {
             pinned_spec: None,
             speed_preference: craft_rl::SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::default(),
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -10027,10 +10027,11 @@ mod tests {
                 "{label}: main surface must not contain old inline toggles, verbose 步数权重 prefix, or duplicate top 当前实时 box"
             );
 
-            // Specialist toggle & Cosmic duty per-craft limit sit cleanly on the Decision Recommendation header row
+            // Specialist toggle sits cleanly on the Decision Recommendation header row,
+            // and the permanent Cosmic duty-action limit control sits in the strategy section below it.
             let dec_title = find_exact(&texts, "决策推荐");
             let spec_toggle = find_exact(&texts, "专家技能");
-            let cosmic_limit_lbl = find_exact(&texts, "宇宙技能每炉上限");
+            let cosmic_limit_lbl = find_exact(&texts, "宇宙技能限制");
             assert!(
                 spec_toggle.rect.min.x > crate::ui::SIDEBAR_WIDTH
                     && (spec_toggle.rect.center().y - dec_title.rect.center().y).abs() <= 4.0
@@ -10041,11 +10042,16 @@ mod tests {
             );
             assert!(
                 cosmic_limit_lbl.rect.min.x > crate::ui::SIDEBAR_WIDTH
-                    && (cosmic_limit_lbl.rect.center().y - dec_title.rect.center().y).abs() <= 4.0
-                    && cosmic_limit_lbl.rect.max.x < spec_toggle.rect.min.x,
-                "{label}: 宇宙技能每炉上限 must align on Decision header row alongside 专家技能: limit={:?} spec={:?}",
+                    && cosmic_limit_lbl.rect.min.y > dec_title.rect.max.y,
+                "{label}: permanent 宇宙技能限制 control must sit inside Decision strategy section below header: limit={:?} dec={:?}",
                 cosmic_limit_lbl.rect,
-                spec_toggle.rect
+                dec_title.rect
+            );
+            assert!(
+                texts
+                    .iter()
+                    .all(|t| t.text != "宇宙技能每炉上限" && t.text != "本炉剩余"),
+                "{label}: legacy Cosmic limit dropdown and 本炉剩余 controls must be removed"
             );
             assert!(
                 texts
@@ -10194,8 +10200,8 @@ mod tests {
                 "{label}: expected 2 full-width right-pane cards (Decision + Chart), got {full_cards:?}"
             );
             assert!(
-                full_cards[0].height() <= 215.0,
-                "{label}: Decision card should stay sleek & compact (<=215px), got {:.1}px",
+                full_cards[0].height() <= 245.0,
+                "{label}: Decision card (with permanent Cosmic limit row) should stay sleek & compact (<=245px), got {:.1}px",
                 full_cards[0].height()
             );
             assert!(
@@ -12139,8 +12145,8 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -12361,8 +12367,8 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -12493,8 +12499,8 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -12672,8 +12678,8 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -13055,8 +13061,8 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -13200,8 +13206,8 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -13368,8 +13374,8 @@ mod tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -14071,8 +14077,8 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -14308,8 +14314,8 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -15276,8 +15282,8 @@ mod tests {
             pinned_spec: None,
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: craft_session::CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -15677,8 +15683,6 @@ mod tests {
 
     #[test]
     fn cosmic_duty_config_serde_backward_compat_and_persistence() {
-        use craft_session::CosmicDutyActionPerCraftLimit;
-
         let dir = std::env::temp_dir().join(format!(
             "icexiv-cosmic-cfg-test-{}-{}",
             std::process::id(),
@@ -15690,51 +15694,90 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join("config.json");
 
-        // 1. Legacy JSON without `cosmic_duty_per_craft_limit` defaults to `Auto`
+        // 1. Legacy JSON without Cosmic duty fields defaults to `enabled = true, limit = 1`
         let legacy_json = r#"{"schema_version": 1, "speed_auto": true}"#;
         std::fs::write(&path, legacy_json).expect("write legacy json");
         let (loaded, origin, warn) = AppConfig::load_from_with_status(&path);
         assert_eq!(origin, config::ConfigLoadOrigin::Loaded);
         assert!(warn.is_none());
-        assert_eq!(
-            loaded.cosmic_duty_per_craft_limit,
-            CosmicDutyActionPerCraftLimit::Auto
-        );
+        assert!(loaded.cosmic_duty_limit_enabled);
+        assert_eq!(loaded.cosmic_duty_per_craft_limit, 1);
 
-        // 2. Round-trip every variant cleanly
-        for variant in CosmicDutyActionPerCraftLimit::ALL {
+        // 2. Legacy string enum migration without explicit `cosmic_duty_limit_enabled`
+        for (raw_str, expected_enabled, expected_limit) in [
+            ("unlimited", false, 1u8),
+            ("auto", true, 1),
+            ("one", true, 1),
+            ("zero", true, 0),
+            ("two", true, 2),
+        ] {
+            let json =
+                format!(r#"{{"schema_version": 1, "cosmic_duty_per_craft_limit": "{raw_str}"}}"#);
+            std::fs::write(&path, json).expect("write legacy string json");
+            let (reloaded, orig, w) = AppConfig::load_from_with_status(&path);
+            assert_eq!(orig, config::ConfigLoadOrigin::Loaded);
+            assert!(w.is_none());
+            assert_eq!(
+                reloaded.cosmic_duty_limit_enabled, expected_enabled,
+                "legacy '{raw_str}' enabled mismatch"
+            );
+            assert_eq!(
+                reloaded.cosmic_duty_per_craft_limit, expected_limit,
+                "legacy '{raw_str}' limit mismatch"
+            );
+        }
+
+        // 3. Explicit `cosmic_duty_limit_enabled: true` takes precedence over legacy `"unlimited"`
+        let explicit_json = r#"{"schema_version": 1, "cosmic_duty_limit_enabled": true, "cosmic_duty_per_craft_limit": "unlimited"}"#;
+        std::fs::write(&path, explicit_json).expect("write explicit json");
+        let (reloaded, orig, w) = AppConfig::load_from_with_status(&path);
+        assert_eq!(orig, config::ConfigLoadOrigin::Loaded);
+        assert!(w.is_none());
+        assert!(reloaded.cosmic_duty_limit_enabled);
+        assert_eq!(reloaded.cosmic_duty_per_craft_limit, 1);
+
+        // 4. Numeric values round-trip cleanly and clamp strictly to `0..=99`
+        for (enabled, limit) in [(true, 0u8), (true, 1), (true, 5), (true, 99), (false, 2)] {
             let cfg = AppConfig {
-                cosmic_duty_per_craft_limit: variant,
+                cosmic_duty_limit_enabled: enabled,
+                cosmic_duty_per_craft_limit: limit,
                 ..AppConfig::default()
             };
             cfg.save_to(&path).expect("save config");
             let (reloaded, orig, w) = AppConfig::load_from_with_status(&path);
             assert_eq!(orig, config::ConfigLoadOrigin::Loaded);
             assert!(w.is_none());
-            assert_eq!(reloaded.cosmic_duty_per_craft_limit, variant);
+            assert_eq!(reloaded.cosmic_duty_limit_enabled, enabled);
+            assert_eq!(reloaded.cosmic_duty_per_craft_limit, limit);
         }
 
-        // 3. Unknown future enum value falls back leniently to `Auto` without corrupting config
+        let overflow_json = r#"{"schema_version": 1, "cosmic_duty_limit_enabled": true, "cosmic_duty_per_craft_limit": 250}"#;
+        std::fs::write(&path, overflow_json).expect("write overflow json");
+        let (reloaded, _, w) = AppConfig::load_from_with_status(&path);
+        assert!(w.is_none());
+        assert_eq!(reloaded.cosmic_duty_per_craft_limit, 99);
+
+        let negative_json = r#"{"schema_version": 1, "cosmic_duty_limit_enabled": true, "cosmic_duty_per_craft_limit": -5}"#;
+        std::fs::write(&path, negative_json).expect("write negative json");
+        let (reloaded, _, w) = AppConfig::load_from_with_status(&path);
+        assert!(w.is_none());
+        assert_eq!(reloaded.cosmic_duty_per_craft_limit, 0);
+
+        // 5. Unknown future string falls back leniently to `enabled = true, limit = 1`
         let future_json = r#"{"schema_version": 1, "cosmic_duty_per_craft_limit": "future_mode"}"#;
         std::fs::write(&path, future_json).expect("write future json");
         let (reloaded, orig, w) = AppConfig::load_from_with_status(&path);
         assert_eq!(orig, config::ConfigLoadOrigin::Loaded);
         assert!(w.is_none());
-        assert_eq!(
-            reloaded.cosmic_duty_per_craft_limit,
-            CosmicDutyActionPerCraftLimit::Auto
-        );
+        assert!(reloaded.cosmic_duty_limit_enabled);
+        assert_eq!(reloaded.cosmic_duty_per_craft_limit, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn cosmic_duty_pipeline_staging_sync_use_decrement_manual_override_dimmed_override_and_next_craft_reset()
-     {
-        use craft_session::{
-            CosmicDutyActionKind, CosmicDutyActionPerCraftLimit, DutyCraftBudget,
-            recipe_spec_from_id,
-        };
+    fn cosmic_duty_pipeline_live_limit_toggle_stepper_use_count_dimming_and_next_craft_reset() {
+        use craft_session::{CosmicDutyActionKind, recipe_spec_from_id};
         use craft_sim::{CraftCondition, CrafterProfile, DoHJob, ExpertAction};
         use ffprofile::DutyActionLayoutMode;
         use vision::{
@@ -15751,7 +15794,7 @@ mod tests {
             manipulation: true,
             ..CrafterProfile::default()
         };
-        // Real ICXR v5 multi-craft Cosmic mission U1392 (r37984: SSH x2, deliv=2, sup=2)
+        // Real ICXR v5 Cosmic mission U1392 (r37984: SSH x2)
         let u1392_spec = recipe_spec_from_id(37_984, &prof).expect("r37984 U1392 spec");
         assert_eq!(u1392_spec.stellar_steady_hand_charges, 2);
 
@@ -15761,8 +15804,8 @@ mod tests {
             pinned_spec: Some(u1392_spec.clone()),
             speed_preference: craft_rl::SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: 1,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -15801,7 +15844,7 @@ mod tests {
         let mk_avail_obs = |avail: IconAvailabilityState| DutySteadyHandObservation {
             layout_mode: DutyActionLayoutMode::Dual,
             layout_confidence: 0.92,
-            observed_charges: None, // Intentionally NO x/y digit OCR!
+            observed_charges: None,
             ocr_fraction: None,
             icon_mean_value: if avail == IconAvailabilityState::Disabled {
                 0.29
@@ -15834,7 +15877,7 @@ mod tests {
             availability_state: avail,
         };
 
-        // 1. Craft #1 opening in Staging under `Auto` -> resolves U1392 to Count(1)
+        // 1. Craft #1 opening with default `limit_enabled = true, per_craft_limit = 1`
         let p0 = pipeline
             .ingest_sample_with_duty(
                 "mock",
@@ -15862,15 +15905,12 @@ mod tests {
             p0.cosmic_duty_state.action_kind,
             Some(CosmicDutyActionKind::StellarSteadyHand)
         );
-        assert_eq!(
-            p0.cosmic_duty_state.current_craft_budget,
-            DutyCraftBudget::Count(1)
-        );
+        assert_eq!(p0.cosmic_duty_state.effective_limit(), 1);
+        assert_eq!(p0.cosmic_duty_state.effective_remaining(), 1);
         assert!(p0.cosmic_duty_state.effective_usable());
 
-        // 2. Changing per_craft_limit while in Staging (step <= 1, used == 0, !manual_override)
-        //    immediately re-syncs current_craft_budget & re-solves!
-        cfg.cosmic_duty_per_craft_limit = CosmicDutyActionPerCraftLimit::Zero;
+        // 2. Stepper `-` to `0` at Step #1 immediately blocks StellarSteadyHand & re-solves
+        cfg.cosmic_duty_per_craft_limit = 0;
         cfg.solver_rev += 1;
         let p_zero = pipeline
             .ingest_sample_with_duty(
@@ -15894,11 +15934,8 @@ mod tests {
                 1_250,
                 None,
             )
-            .expect("staging limit -> Zero");
-        assert_eq!(
-            p_zero.cosmic_duty_state.current_craft_budget,
-            DutyCraftBudget::Count(0)
-        );
+            .expect("limit -> 0");
+        assert_eq!(p_zero.cosmic_duty_state.effective_remaining(), 0);
         assert!(!p_zero.cosmic_duty_state.effective_usable());
         assert!(
             p_zero
@@ -15910,10 +15947,10 @@ mod tests {
                 .all(|r| r.action != ExpertAction::StellarSteadyHand)
         );
 
-        // Restore Auto (Count(1)) in Staging
-        cfg.cosmic_duty_per_craft_limit = CosmicDutyActionPerCraftLimit::Auto;
+        // Restore limit = 1
+        cfg.cosmic_duty_per_craft_limit = 1;
         cfg.solver_rev += 1;
-        let p_auto = pipeline
+        let p_one = pipeline
             .ingest_sample_with_duty(
                 "mock",
                 "FFXIV",
@@ -15935,14 +15972,11 @@ mod tests {
                 1_500,
                 None,
             )
-            .expect("staging limit -> Auto");
-        assert_eq!(
-            p_auto.cosmic_duty_state.current_craft_budget,
-            DutyCraftBudget::Count(1)
-        );
-        assert!(p_auto.cosmic_duty_state.effective_usable());
+            .expect("limit -> 1");
+        assert_eq!(p_one.cosmic_duty_state.effective_remaining(), 1);
+        assert!(p_one.cosmic_duty_state.effective_usable());
 
-        // 3. Real in-craft StellarSteadyHand use (2-frame Step-2 transition) decrements ONCE: Count(1) -> Count(0)
+        // 3. Real in-craft StellarSteadyHand cast (2-frame Step-2 transition) increments `used_this_craft` ONCE
         let obs_s2_ssh = SynthesisObservation {
             step: Some(2),
             observed_buffs: Some(ObservedCraftingBuffs {
@@ -15978,13 +16012,10 @@ mod tests {
                 .expect("step 2 ssh");
         }
         assert_eq!(pipeline.cosmic_duty_state().used_this_craft, 1);
-        assert_eq!(
-            pipeline.cosmic_duty_state().current_craft_budget,
-            DutyCraftBudget::Count(0)
-        );
+        assert_eq!(pipeline.cosmic_duty_state().effective_remaining(), 0);
         assert!(!pipeline.cosmic_duty_state().effective_usable());
 
-        // Repeated settled frame on Step 2 does NOT double-decrement
+        // Repeated settled frame on Step 2 does NOT double-increment
         let p_s2_rep = pipeline
             .ingest_sample_with_duty(
                 "mock",
@@ -16009,13 +16040,44 @@ mod tests {
             )
             .expect("step 2 repeat");
         assert_eq!(p_s2_rep.cosmic_duty_state.used_this_craft, 1);
-        assert_eq!(
-            p_s2_rep.cosmic_duty_state.current_craft_budget,
-            DutyCraftBudget::Count(0)
-        );
+        assert_eq!(p_s2_rep.cosmic_duty_state.effective_remaining(), 0);
 
-        // 4. 2-frame _ActionContents dimming sets `action_contents_exhausted = true`
-        for ts in [2_800u64, 3_050] {
+        // 4. Mid-craft `+` from 1 to 2 (and even 5 > max 2) takes immediate effect & re-solves!
+        cfg.cosmic_duty_per_craft_limit = 5;
+        cfg.solver_rev += 1;
+        let p_mid_up = pipeline
+            .ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs_s2_ssh.clone(),
+                None,
+                Some(gcd_off),
+                Some(mk_avail_obs(IconAvailabilityState::Bright)),
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                2_750,
+                None,
+            )
+            .expect("mid-craft bump to 5");
+        assert_eq!(p_mid_up.cosmic_duty_state.per_craft_limit, 5);
+        assert_eq!(p_mid_up.cosmic_duty_state.effective_limit(), 2);
+        assert_eq!(p_mid_up.cosmic_duty_state.effective_remaining(), 1);
+        assert!(p_mid_up.cosmic_duty_state.effective_usable());
+        assert!(p_mid_up.solve_output.is_some());
+
+        // 5. 2-frame `_ActionContents` dimming sets `action_contents_exhausted = true` even when limit_enabled = false
+        cfg.cosmic_duty_limit_enabled = false;
+        cfg.solver_rev += 1;
+        for ts in [3_000u64, 3_250] {
             let _ = pipeline
                 .ingest_sample_with_duty(
                     "mock",
@@ -16041,105 +16103,40 @@ mod tests {
                 .expect("dimmed frame");
         }
         assert!(pipeline.cosmic_duty_state().action_contents_exhausted);
+        assert_eq!(pipeline.cosmic_duty_state().effective_remaining(), 0);
         assert!(!pipeline.cosmic_duty_state().effective_usable());
 
-        // 5. Manual mid-craft override to Count(1) while dimmed respects user choice and re-solves immediately!
-        cfg.manual_duty_budget_override = Some((1, DutyCraftBudget::Count(1)));
-        cfg.solver_rev += 1;
-        let p_ov = pipeline
-            .ingest_sample_with_duty(
-                "mock",
-                "FFXIV",
-                obs_s2_ssh.clone(),
-                None,
-                Some(gcd_off),
-                Some(mk_avail_obs(IconAvailabilityState::Disabled)),
-                1.0,
-                1.0,
-                (1920, 1080),
-                None,
-                SynthesisWindowRois::default(),
-                Some(false),
-                ExpBarReading::default(),
-                false,
-                None,
-                &cfg,
-                None,
-                3_300,
-                None,
-            )
-            .expect("manual override while dimmed");
-        assert!(p_ov.cosmic_duty_state.manual_override);
-        assert!(
-            p_ov.cosmic_duty_state
-                .manual_override_allows_while_exhausted
-        );
-        assert_eq!(
-            p_ov.cosmic_duty_state.current_craft_budget,
-            DutyCraftBudget::Count(1)
-        );
-        assert!(p_ov.cosmic_duty_state.effective_usable());
-        assert!(p_ov.solve_output.is_some());
+        // Bright recovery restores usability cleanly (2-frame debounce)
+        for ts in [3_500u64, 3_750] {
+            let _ = pipeline
+                .ingest_sample_with_duty(
+                    "mock",
+                    "FFXIV",
+                    obs_s2_ssh.clone(),
+                    None,
+                    Some(gcd_off),
+                    Some(mk_avail_obs(IconAvailabilityState::Bright)),
+                    1.0,
+                    1.0,
+                    (1920, 1080),
+                    None,
+                    SynthesisWindowRois::default(),
+                    Some(false),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("bright recovery");
+        }
+        assert!(!pipeline.cosmic_duty_state().action_contents_exhausted);
+        assert_eq!(pipeline.cosmic_duty_state().effective_remaining(), 1);
+        assert!(pipeline.cosmic_duty_state().effective_usable());
 
-        // Subsequent dimmed frames do NOT fight the user's manual override!
-        let p_ov_hold = pipeline
-            .ingest_sample_with_duty(
-                "mock",
-                "FFXIV",
-                obs_s2_ssh.clone(),
-                None,
-                Some(gcd_off),
-                Some(mk_avail_obs(IconAvailabilityState::Disabled)),
-                1.0,
-                1.0,
-                (1920, 1080),
-                None,
-                SynthesisWindowRois::default(),
-                Some(false),
-                ExpBarReading::default(),
-                false,
-                None,
-                &cfg,
-                None,
-                3_550,
-                None,
-            )
-            .expect("dimmed frame after manual override");
-        assert!(p_ov_hold.cosmic_duty_state.effective_usable());
-
-        // Lower manually to 0 -> immediately blocks
-        cfg.manual_duty_budget_override = Some((2, DutyCraftBudget::Count(0)));
-        cfg.solver_rev += 1;
-        let p_ov0 = pipeline
-            .ingest_sample_with_duty(
-                "mock",
-                "FFXIV",
-                obs_s2_ssh.clone(),
-                None,
-                Some(gcd_off),
-                Some(mk_avail_obs(IconAvailabilityState::Bright)),
-                1.0,
-                1.0,
-                (1920, 1080),
-                None,
-                SynthesisWindowRois::default(),
-                Some(false),
-                ExpBarReading::default(),
-                false,
-                None,
-                &cfg,
-                None,
-                3_800,
-                None,
-            )
-            .expect("manual override to 0");
-        assert_eq!(
-            p_ov0.cosmic_duty_state.current_craft_budget,
-            DutyCraftBudget::Count(0)
-        );
-        assert!(!p_ov0.cosmic_duty_state.effective_usable());
-
-        // 6. Manual in-game 2nd StellarSteadyHand while budget == 0 still cleanly infers in tracker!
+        // 6. Manual in-game 2nd StellarSteadyHand hits physical ceiling `recipe_max_charges == 2`
         let obs_s3_manual_ssh = SynthesisObservation {
             step: Some(3),
             observed_buffs: Some(ObservedCraftingBuffs {
@@ -16178,15 +16175,15 @@ mod tests {
             );
         }
         let p_s3 = p_s3.unwrap();
-        assert_eq!(
-            p_s3.inferred_action,
-            Some(ExpertAction::StellarSteadyHand),
-            "tracker must legally infer manual in-game StellarSteadyHand even when budget == 0"
-        );
+        assert_eq!(p_s3.inferred_action, Some(ExpertAction::StellarSteadyHand));
         assert!(p_s3.efficiency_alert.is_none());
         assert_eq!(p_s3.cosmic_duty_state.used_this_craft, 2);
+        assert_eq!(p_s3.cosmic_duty_state.effective_remaining(), 0);
+        assert!(!p_s3.cosmic_duty_state.effective_usable());
 
-        // 7. Starting next craft (reset_seq bumps) auto-resets cleanly (old override seq is NOT re-applied!)
+        // 7. Starting next craft (reset_seq bumps) auto-resets `used_this_craft = 0` & exhaustion cleanly
+        cfg.cosmic_duty_limit_enabled = true;
+        cfg.cosmic_duty_per_craft_limit = 1;
         cfg.reset_seq = 2;
         let p_next = pipeline
             .ingest_sample_with_duty(
@@ -16211,20 +16208,17 @@ mod tests {
                 None,
             )
             .expect("next craft reset");
-        assert!(!p_next.cosmic_duty_state.manual_override);
         assert!(!p_next.cosmic_duty_state.action_contents_exhausted);
         assert_eq!(p_next.cosmic_duty_state.used_this_craft, 0);
-        assert_eq!(
-            p_next.cosmic_duty_state.current_craft_budget,
-            DutyCraftBudget::Count(1)
-        );
+        assert_eq!(p_next.cosmic_duty_state.effective_limit(), 1);
+        assert_eq!(p_next.cosmic_duty_state.effective_remaining(), 1);
         assert!(p_next.cosmic_duty_state.effective_usable());
     }
 
     #[test]
     fn cosmic_duty_ui_controls_layout_zero_shift_and_headless_verify_pngs() {
         use crate::sim_sandbox::SimRecipeKind;
-        use craft_session::{CosmicDutyActionPerCraftLimit, DutyCraftBudget};
+        use craft_session::CosmicDutyCraftState;
 
         fn assert_no_overlap(label: &str, texts: &[render_audit::CollectedText], w: f32, h: f32) {
             for t in texts {
@@ -16255,76 +16249,159 @@ mod tests {
             }
         }
 
-        // 1. Settings / Decision header area (light & dark): `宇宙技能每炉上限` sits right next to `专家技能`,
-        //    NEVER in bottom-left character stats card, and switching limit causes 0.0px layout shift!
-        let mut settings_light = AppState::audit_live_state(false, false);
-        let (_, out_auto) = render_audit::render_state_to_image(&mut settings_light, 1180, 780);
-        let texts_auto = render_audit::collect_text_shapes(&out_auto);
-        assert_no_overlap("settings_light_auto", &texts_auto, 1180.0, 780.0);
-        let lbl_auto = texts_auto
-            .iter()
-            .find(|t| t.text == "宇宙技能每炉上限")
-            .expect("宇宙技能每炉上限 label");
-        let spec_auto = texts_auto
-            .iter()
-            .find(|t| t.text == "专家技能")
-            .expect("专家技能 toggle");
-        assert!(lbl_auto.rect.min.x > crate::ui::SIDEBAR_WIDTH);
-        assert!((lbl_auto.rect.center().y - spec_auto.rect.center().y).abs() <= 4.0);
-        // Zero Cosmic mid-craft clutter on non-Cosmic craft!
+        // 1. Normal craft (light & dark): permanent `宇宙技能限制` row is present, greyed out,
+        //    renders checkbox UNCHECKED without mutating persisted `config.cosmic_duty_limit_enabled == true`,
+        //    and removes legacy `宇宙技能每炉上限` / `本炉剩余` completely.
+        let mut normal_light = AppState::audit_live_state(false, false);
+        normal_light.attach_synthetic_gearset(craft_sim::DoHJob::Wvr, 49_153, false, false);
+        normal_light.live.recipe_category = crate::state::RecipeCategory::NormalHq;
+        normal_light.live.recipe_name = "雀翎巧匠头带".to_string();
+        normal_light.live.cosmic_duty_state = CosmicDutyCraftState::default();
+        assert!(normal_light.config.cosmic_duty_limit_enabled);
+        let (img_norm_light, out_norm_light) =
+            render_audit::render_state_to_image(&mut normal_light, 1180, 780);
+        let tn_l = render_audit::collect_text_shapes(&out_norm_light);
+        let rn_l = render_audit::collect_rect_shapes(&out_norm_light);
+        assert_no_overlap("normal_disabled_light", &tn_l, 1180.0, 780.0);
+        // Persisted config MUST remain untouched (`true`) even though checkbox renders unchecked!
+        assert!(normal_light.config.cosmic_duty_limit_enabled);
         assert!(
-            texts_auto.iter().all(|t| t.text != "本炉剩余"),
-            "non-Cosmic craft must not display 本炉剩余 control"
+            tn_l.iter()
+                .all(|t| t.text != "宇宙技能每炉上限" && t.text != "本炉剩余"),
+            "legacy Cosmic controls must be removed"
         );
-
-        // Switching cosmic_duty_per_craft_limit causes 0.0px layout shift on header controls
-        settings_light.config.cosmic_duty_per_craft_limit =
-            CosmicDutyActionPerCraftLimit::Unlimited;
-        let (_, out_unlim) = render_audit::render_state_to_image(&mut settings_light, 1180, 780);
-        let texts_unlim = render_audit::collect_text_shapes(&out_unlim);
-        let lbl_unlim = texts_unlim
+        let cb_lbl_n = tn_l
             .iter()
-            .find(|t| t.text == "宇宙技能每炉上限")
-            .expect("宇宙技能每炉上限 label (unlim)");
-        let spec_unlim = texts_unlim
+            .find(|t| t.text == "宇宙技能限制")
+            .expect("宇宙技能限制 on normal craft");
+        let used_n = tn_l
             .iter()
-            .find(|t| t.text == "专家技能")
-            .expect("专家技能 toggle (unlim)");
-        assert!(
-            (lbl_auto.rect.min.x - lbl_unlim.rect.min.x).abs() <= 0.5
-                && (lbl_auto.rect.min.y - lbl_unlim.rect.min.y).abs() <= 0.5
-                && (spec_auto.rect.min.x - spec_unlim.rect.min.x).abs() <= 0.5,
-            "changing 宇宙技能每炉上限 must cause 0px layout shift: auto={:?} unlim={:?}",
-            lbl_auto.rect,
-            lbl_unlim.rect
-        );
-        settings_light.config.cosmic_duty_per_craft_limit = CosmicDutyActionPerCraftLimit::Auto;
-
-        // 2. Active Cosmic craft via --sim sandbox (`CosmicSteadyHand` U1392):
-        //    shows `宇宙稳手`, `本炉剩余`, `0`, `1`, `2`, `不限`, and manual adjustment re-solves cleanly!
-        let mut cosmic_light = AppState::new_for_sim(crate::sim_sandbox::SimScene::Live);
-        cosmic_light.config.theme_mode = ThemeMode::Light;
-        cosmic_light.update(Message::SimNewCraft(SimRecipeKind::CosmicSteadyHand));
+            .find(|t| t.text == "已用 —")
+            .expect("已用 — on normal craft");
+        let hero_n = tn_l
+            .iter()
+            .find(|t| t.text == "满品率")
+            .expect("Hero KPI on normal craft");
+        // Verify checkbox box to the left of `宇宙技能限制` uses disabled_bg (NOT accent_solid!)
+        let p_light = normal_light.palette();
+        let cb_box_n = rn_l
+            .iter()
+            .find(|r| {
+                r.rect.max.x <= cb_lbl_n.rect.min.x
+                    && r.rect.min.x >= cb_lbl_n.rect.min.x - 26.0
+                    && (r.rect.center().y - cb_lbl_n.rect.center().y).abs() <= 4.0
+                    && (r.rect.width() - 14.5).abs() <= 1.5
+            })
+            .expect("disabled checkbox rect on normal craft");
         assert_eq!(
-            cosmic_light.live.cosmic_duty_state.current_craft_budget,
-            DutyCraftBudget::Count(1)
+            cb_box_n.fill, p_light.disabled_bg,
+            "normal craft checkbox must render unchecked + disabled_bg"
         );
-        assert!(cosmic_light.live.cosmic_duty_state.effective_usable());
 
+        let mut normal_dark = AppState::audit_live_state(true, false);
+        normal_dark.attach_synthetic_gearset(craft_sim::DoHJob::Wvr, 49_153, false, false);
+        normal_dark.live.recipe_category = crate::state::RecipeCategory::NormalHq;
+        normal_dark.live.recipe_name = "雀翎巧匠头带".to_string();
+        normal_dark.live.cosmic_duty_state = CosmicDutyCraftState::default();
+        let (img_norm_dark, out_norm_dark) =
+            render_audit::render_state_to_image(&mut normal_dark, 1180, 780);
+        let tn_d = render_audit::collect_text_shapes(&out_norm_dark);
+        assert_no_overlap("normal_disabled_dark", &tn_d, 1180.0, 780.0);
+
+        // 2. Cosmic `宇宙稳手` craft (light, limit_enabled = true, limit = 1):
+        //    ZERO (0.0px) layout shift compared to Normal craft on `宇宙技能限制`, `已用`, and Hero KPI!
+        let mut cosmic_en_light = AppState::audit_live_state(false, false);
+        cosmic_en_light.attach_synthetic_gearset(craft_sim::DoHJob::Wvr, 49_153, false, false);
+        cosmic_en_light.live.recipe_id = Some(37_984);
+        cosmic_en_light.live.recipe_name = "应对环境用的折叠帐篷".to_string();
+        cosmic_en_light.live.recipe_category = crate::state::RecipeCategory::Cosmic;
+        cosmic_en_light.live.cosmic_steady_hand_charges = 2;
+        cosmic_en_light.live.cosmic_steady_hand_max_charges = 2;
+        let u1392_spec =
+            craft_session::recipe_spec_from_id(37_984, &cosmic_en_light.effective_profile())
+                .expect("r37984");
+        cosmic_en_light.live.cosmic_duty_state =
+            CosmicDutyCraftState::for_spec(&u1392_spec, true, 1);
+        let (img_cosmic_en_light, out_cosmic_en_light) =
+            render_audit::render_state_to_image(&mut cosmic_en_light, 1180, 780);
+        let tc_l = render_audit::collect_text_shapes(&out_cosmic_en_light);
+        let rc_l = render_audit::collect_rect_shapes(&out_cosmic_en_light);
+        assert_no_overlap("cosmic_enabled_light", &tc_l, 1180.0, 780.0);
+
+        let cb_lbl_c = tc_l
+            .iter()
+            .find(|t| t.text == "宇宙技能限制")
+            .expect("宇宙技能限制 on cosmic craft");
+        let used_c = tc_l
+            .iter()
+            .find(|t| t.text == "已用 0")
+            .expect("已用 0 on cosmic craft");
+        let hero_c = tc_l
+            .iter()
+            .find(|t| t.text == "满品率")
+            .expect("Hero KPI on cosmic craft");
+        assert!(
+            (cb_lbl_n.rect.min.x - cb_lbl_c.rect.min.x).abs() <= 0.5
+                && (cb_lbl_n.rect.min.y - cb_lbl_c.rect.min.y).abs() <= 0.5
+                && (used_n.rect.min.x - used_c.rect.min.x).abs() <= 0.5
+                && (used_n.rect.min.y - used_c.rect.min.y).abs() <= 0.5
+                && (hero_n.rect.min.y - hero_c.rect.min.y).abs() <= 0.5,
+            "Normal <-> Cosmic transition must have 0.0px layout shift: cb_n={:?} cb_c={:?} used_n={:?} used_c={:?} hero_n={:?} hero_c={:?}",
+            cb_lbl_n.rect,
+            cb_lbl_c.rect,
+            used_n.rect,
+            used_c.rect,
+            hero_n.rect,
+            hero_c.rect
+        );
+        // Active checked checkbox uses accent_solid fill; sidebar badge shows `宇宙稳手 已用 0/1`
+        let cb_box_c = rc_l
+            .iter()
+            .find(|r| {
+                r.rect.max.x <= cb_lbl_c.rect.min.x
+                    && r.rect.min.x >= cb_lbl_c.rect.min.x - 26.0
+                    && (r.rect.center().y - cb_lbl_c.rect.center().y).abs() <= 4.0
+                    && (r.rect.width() - 14.5).abs() <= 1.5
+            })
+            .expect("checked checkbox rect on cosmic craft");
+        assert_eq!(cb_box_c.fill, p_light.accent_solid);
+        assert!(
+            tc_l.iter()
+                .any(|t| t.text == "宇宙稳手 已用 0/1" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH),
+            "sidebar must display 宇宙稳手 已用 0/1"
+        );
+
+        // Changing stepper from 1 -> 99 (1 digit -> 2 digits) causes 0.0px shift on `已用 0`!
+        cosmic_en_light.config.cosmic_duty_per_craft_limit = 99;
+        let (_, out_99) = render_audit::render_state_to_image(&mut cosmic_en_light, 1180, 780);
+        let t99 = render_audit::collect_text_shapes(&out_99);
+        let used_99 = t99
+            .iter()
+            .find(|t| t.text == "已用 0")
+            .expect("已用 0 at limit 99");
+        assert!(
+            (used_c.rect.min.x - used_99.rect.min.x).abs() <= 0.5,
+            "1-digit -> 2-digit stepper value must cause 0.0px shift: {:?} vs {:?}",
+            used_c.rect,
+            used_99.rect
+        );
+        cosmic_en_light.config.cosmic_duty_per_craft_limit = 1;
+
+        // 3. Interactive `--sim` CosmicSteadyHand at both 1180x780 & narrow 800x640:
+        //    no overlap, immediate re-solve when setting limit to 0 or toggling limit off.
+        let mut sim_cosmic = AppState::new_for_sim(crate::sim_sandbox::SimScene::Live);
+        sim_cosmic.config.theme_mode = ThemeMode::Light;
+        sim_cosmic.update(Message::SimNewCraft(SimRecipeKind::CosmicSteadyHand));
+        assert!(sim_cosmic.live.cosmic_duty_state.effective_usable());
+        assert_eq!(sim_cosmic.live.cosmic_duty_state.effective_remaining(), 1);
         for (lbl, w, h) in [
             ("cosmic-1180x780", 1180u32, 780u32),
             ("cosmic-800x640", 800, 640),
         ] {
-            let (_, out_c) = render_audit::render_state_to_image(&mut cosmic_light, w, h);
+            let (_, out_c) = render_audit::render_state_to_image(&mut sim_cosmic, w, h);
             let tc = render_audit::collect_text_shapes(&out_c);
             assert_no_overlap(lbl, &tc, w as f32, h as f32);
-            for needle in [
-                "宇宙技能每炉上限",
-                "专家技能",
-                "宇宙稳手",
-                "本炉剩余",
-                "不限",
-            ] {
+            for needle in ["宇宙技能限制", "已用 0", "专家技能", "宇宙稳手"] {
                 assert!(
                     tc.iter()
                         .any(|t| t.text == needle && t.rect.min.x > crate::ui::SIDEBAR_WIDTH),
@@ -16332,244 +16409,139 @@ mod tests {
                 );
             }
         }
-
-        // Clicking manual override to 0 immediately updates & re-solves without stellar steady hand
-        cosmic_light.update(Message::SetCurrentCraftDutyBudget(DutyCraftBudget::Count(
-            0,
-        )));
-        assert_eq!(
-            cosmic_light.live.cosmic_duty_state.current_craft_budget,
-            DutyCraftBudget::Count(0)
-        );
-        assert!(!cosmic_light.live.cosmic_duty_state.effective_usable());
+        sim_cosmic.update(Message::SetCosmicDutyPerCraftLimit(0));
+        assert!(!sim_cosmic.live.cosmic_duty_state.effective_usable());
         assert!(
-            cosmic_light
+            sim_cosmic
                 .live
                 .recommendations
                 .iter()
                 .all(|r| r.action != craft_sim::ExpertAction::StellarSteadyHand)
         );
+        // Unchecking limit switch immediately ignores per_craft_limit == 0 and unlocks SSH
+        sim_cosmic.update(Message::SetCosmicDutyLimitEnabled(false));
+        assert!(sim_cosmic.live.cosmic_duty_state.effective_usable());
+        assert_eq!(sim_cosmic.live.cosmic_duty_state.effective_remaining(), 2);
 
-        // Reset back to Count(1) for clean screenshot if requested
-        cosmic_light.update(Message::SimNewCraft(SimRecipeKind::CosmicSteadyHand));
-
-        // 3. Always verify exhausted dimmed styling (`局内已耗尽`, muted active `[1]`)
-        //    and manual-override restoration (`局内灰暗 · 已手动覆盖`, primary `accent_soft`).
-        let db = craft_session::RecipeDatabase::global();
-        let mut c_dark = AppState::audit_live_state(true, false);
-        c_dark.dat_snapshot = None;
-        c_dark.sim_mode = true;
-        c_dark.live.recipe_id = Some(38_200);
-        c_dark.live.recipe_name = "奥克塞西亚生物样本容器".to_string();
-        c_dark.live.recipe_category = crate::state::RecipeCategory::Cosmic;
-        c_dark.live.cosmic_steady_hand_charges = 0;
-        c_dark.live.cosmic_steady_hand_max_charges = 0;
-        c_dark.live.material_miracle_charges = 4;
-        c_dark.live.material_miracle_max_charges = 4;
-        let u1397_spec = craft_session::recipe_spec_from_id(38_200, &c_dark.effective_profile())
-            .expect("r38200");
-        c_dark.live.cosmic_duty_state = craft_session::CosmicDutyCraftState::for_spec(
-            &u1397_spec,
-            db.cosmic_mission_for_recipe(38_200),
-            CosmicDutyActionPerCraftLimit::Auto,
-        );
-        c_dark
+        // 4. Dark Cosmic craft with limit unchecked + 1 use + `_ActionContents` exhausted:
+        //    checkbox unchecked (clickable, surface fill), stepper greyed out (`disabled_bg`),
+        //    `已用 1` active, `局内已耗尽` badge shown, sidebar shows `宇宙稳手 已耗尽`.
+        let mut cosmic_off_dark = AppState::audit_live_state(true, false);
+        cosmic_off_dark.attach_synthetic_gearset(craft_sim::DoHJob::Wvr, 49_153, false, false);
+        cosmic_off_dark.config.cosmic_duty_limit_enabled = false;
+        cosmic_off_dark.config.cosmic_duty_per_craft_limit = 1;
+        cosmic_off_dark.live.recipe_id = Some(37_984);
+        cosmic_off_dark.live.recipe_name = "应对环境用的折叠帐篷".to_string();
+        cosmic_off_dark.live.recipe_category = crate::state::RecipeCategory::Cosmic;
+        cosmic_off_dark.live.cosmic_steady_hand_charges = 1;
+        cosmic_off_dark.live.cosmic_steady_hand_max_charges = 2;
+        cosmic_off_dark.live.cosmic_duty_state =
+            CosmicDutyCraftState::for_spec(&u1392_spec, false, 1);
+        cosmic_off_dark
+            .live
+            .cosmic_duty_state
+            .sync_uses_this_craft(1);
+        cosmic_off_dark
             .live
             .cosmic_duty_state
             .set_action_contents_exhausted(true);
-        let (img_cd, out_cd) = render_audit::render_state_to_image(&mut c_dark, 1180, 780);
-        let tcd = render_audit::collect_text_shapes(&out_cd);
-        let rcd = render_audit::collect_rect_shapes(&out_cd);
-        assert_no_overlap("cosmic_craft_dark", &tcd, 1180.0, 780.0);
+        let (img_cosmic_off_dark, out_cosmic_off_dark) =
+            render_audit::render_state_to_image(&mut cosmic_off_dark, 1180, 780);
+        let tcd = render_audit::collect_text_shapes(&out_cosmic_off_dark);
+        let rcd = render_audit::collect_rect_shapes(&out_cosmic_off_dark);
+        assert_no_overlap("cosmic_limit_off_or_exhausted_dark", &tcd, 1180.0, 780.0);
+        assert!(tcd.iter().any(|t| t.text == "已用 1"));
+        assert!(tcd.iter().any(|t| t.text == "局内已耗尽"));
         assert!(
-            tcd.iter().any(|t| t.text == "局内已耗尽")
-                && tcd.iter().all(|t| !t.text.contains("任务栏")),
-            "exhausted Cosmic craft must label 局内已耗尽 (never 任务栏)"
+            tcd.iter()
+                .any(|t| t.text == "宇宙稳手 已耗尽" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
         );
-        let p_dark = c_dark.palette();
-        let bud_lbl = tcd.iter().find(|t| t.text == "本炉剩余").expect("本炉剩余");
-        let one_btn = tcd
+        let p_dark = cosmic_off_dark.palette();
+        let cb_lbl_off = tcd
+            .iter()
+            .find(|t| t.text == "宇宙技能限制")
+            .expect("宇宙技能限制 dark off");
+        let stepper_val_off = tcd
             .iter()
             .find(|t| {
                 t.text == "1"
-                    && t.rect.min.x > bud_lbl.rect.max.x
-                    && (t.rect.center().y - bud_lbl.rect.center().y).abs() <= 4.0
+                    && t.rect.min.x > cb_lbl_off.rect.max.x
+                    && (t.rect.center().y - cb_lbl_off.rect.center().y).abs() <= 4.0
             })
-            .expect("segment [1]");
-        let active_seg_rect = rcd
+            .expect("stepper value 1 dark off");
+        let stepper_box_off = rcd
             .iter()
             .find(|r| {
-                r.rect.contains(one_btn.rect.center())
-                    && r.rect.width() <= 40.0
-                    && r.rect.height() <= 24.0
-                    && r.fill != egui::Color32::TRANSPARENT
+                r.rect.contains(stepper_val_off.rect.center())
+                    && (r.rect.width() - 70.0).abs() <= 2.0
+                    && (r.rect.height() - 22.0).abs() <= 2.0
             })
-            .expect("active segment rect for [1]");
+            .expect("stepper outer rect dark off");
         assert_eq!(
-            active_seg_rect.fill, p_dark.surface_hover,
-            "dimmed exhausted preset [1] must use muted surface_hover fill instead of accent_soft"
+            stepper_box_off.fill, p_dark.disabled_bg,
+            "unchecked limit must grey out the stepper with disabled_bg"
         );
 
-        c_dark
-            .live
-            .cosmic_duty_state
-            .apply_manual_override(DutyCraftBudget::Count(1));
-        let (_, out_cd_ov) = render_audit::render_state_to_image(&mut c_dark, 1180, 780);
-        let tcd_ov = render_audit::collect_text_shapes(&out_cd_ov);
-        let rcd_ov = render_audit::collect_rect_shapes(&out_cd_ov);
-        assert!(tcd_ov.iter().any(|t| t.text == "局内灰暗 · 已手动覆盖"));
-        let one_btn_ov = tcd_ov
-            .iter()
-            .find(|t| {
-                t.text == "1"
-                    && t.rect.min.x > bud_lbl.rect.max.x
-                    && (t.rect.center().y - bud_lbl.rect.center().y).abs() <= 4.0
-            })
-            .expect("segment [1] after override");
-        let active_seg_rect_ov = rcd_ov
-            .iter()
-            .find(|r| {
-                r.rect.contains(one_btn_ov.rect.center())
-                    && r.rect.width() <= 40.0
-                    && r.rect.height() <= 24.0
-                    && r.fill != egui::Color32::TRANSPARENT
-            })
-            .expect("active segment rect for [1] after override");
-        assert_eq!(
-            active_seg_rect_ov.fill, p_dark.accent_soft,
-            "manual override during dimming must restore primary accent_soft highlight"
-        );
-
-        // 4. Optional headless PNG dump when `ICEXIV_WRITE_COSMIC_UI_VERIFY_DIR` is set
-        if let Ok(out_dir_str) = std::env::var("ICEXIV_WRITE_COSMIC_UI_VERIFY_DIR") {
+        // 5. Headless 4-PNG capture when `ICEXIV_WRITE_ITEM928_UI_DIR` is set
+        if let Ok(out_dir_str) = std::env::var("ICEXIV_WRITE_ITEM928_UI_DIR") {
             let out_dir = std::path::PathBuf::from(out_dir_str);
-            std::fs::create_dir_all(&out_dir).expect("create ui_verify dir");
-
-            // settings_light.png & settings_dark.png (Decision settings header showing 宇宙技能每炉上限 next to 专家技能)
-            let mut s_light = AppState::audit_live_state(false, false);
-            let (img, _) = render_audit::render_state_to_image(&mut s_light, 1180, 780);
-            img.save(out_dir.join("settings_light.png"))
-                .expect("save settings_light.png");
-
-            let mut s_dark = AppState::audit_live_state(true, false);
-            let (img, _) = render_audit::render_state_to_image(&mut s_dark, 1180, 780);
-            img.save(out_dir.join("settings_dark.png"))
-                .expect("save settings_dark.png");
-
-            // cosmic_craft_light.png (Active Cosmic craft with 宇宙稳手 + Strategy Bar + 本炉剩余)
-            let mut c_light = AppState::audit_live_state(false, false);
-            c_light.dat_snapshot = None;
-            c_light.sim_mode = true;
-            c_light.live.recipe_id = Some(37_984);
-            c_light.live.recipe_name = "应对环境用的折叠帐篷".to_string();
-            c_light.live.recipe_category = crate::state::RecipeCategory::Cosmic;
-            c_light.live.cosmic_steady_hand_charges = 2;
-            c_light.live.cosmic_steady_hand_max_charges = 2;
-            let u1392_spec =
-                craft_session::recipe_spec_from_id(37_984, &c_light.effective_profile())
-                    .expect("r37984");
-            c_light.live.cosmic_duty_state = craft_session::CosmicDutyCraftState::for_spec(
-                &u1392_spec,
-                db.cosmic_mission_for_recipe(37_984),
-                CosmicDutyActionPerCraftLimit::Auto,
-            );
-            let (img, out_cl) = render_audit::render_state_to_image(&mut c_light, 1180, 780);
-            let tcl = render_audit::collect_text_shapes(&out_cl);
-            assert_no_overlap("cosmic_craft_light", &tcl, 1180.0, 780.0);
-            img.save(out_dir.join("cosmic_craft_light.png"))
-                .expect("save cosmic_craft_light.png");
-
-            // cosmic_craft_dark.png (Active Cosmic craft with 奇迹之材 + 局内已耗尽 + muted [1])
-            img_cd
-                .save(out_dir.join("cosmic_craft_dark.png"))
-                .expect("save cosmic_craft_dark.png");
-
-            // normal_craft_light.png (Regular non-Cosmic craft confirming zero extra Cosmic clutter)
-            let mut normal_light = AppState::audit_live_state(false, false);
-            normal_light.sim_mode = true;
-            normal_light.live.recipe_category = crate::state::RecipeCategory::NormalHq;
-            normal_light.live.recipe_name = "雀翎巧匠头带".to_string();
-            normal_light.live.cosmic_duty_state = craft_session::CosmicDutyCraftState::default();
-            let (img, out_n) = render_audit::render_state_to_image(&mut normal_light, 1180, 780);
-            let tn = render_audit::collect_text_shapes(&out_n);
-            assert_no_overlap("normal_craft_light", &tn, 1180.0, 780.0);
-            assert!(tn.iter().all(|t| t.text != "本炉剩余"));
-            img.save(out_dir.join("normal_craft_light.png"))
-                .expect("save normal_craft_light.png");
+            std::fs::create_dir_all(&out_dir).expect("create item928-ui dir");
+            img_norm_light
+                .save(out_dir.join("normal-disabled-light.png"))
+                .expect("save normal-disabled-light.png");
+            img_norm_dark
+                .save(out_dir.join("normal-disabled-dark.png"))
+                .expect("save normal-disabled-dark.png");
+            img_cosmic_en_light
+                .save(out_dir.join("cosmic-enabled-light.png"))
+                .expect("save cosmic-enabled-light.png");
+            img_cosmic_off_dark
+                .save(out_dir.join("cosmic-limit-off-or-exhausted-dark.png"))
+                .expect("save cosmic-limit-off-or-exhausted-dark.png");
         }
     }
 
     #[test]
-    fn cosmic_bug2_stop_and_start_monitoring_clears_pending_manual_duty_budget() {
-        use craft_session::{
-            CosmicDutyActionKind, CosmicDutyActionPerCraftLimit, CosmicDutyCraftState,
-            DutyCraftBudget, RecipeDatabase,
-        };
+    fn cosmic_bug2_stop_and_start_monitoring_clears_live_cosmic_duty_state() {
+        use craft_session::{CosmicDutyActionKind, CosmicDutyCraftState};
 
         let mut state = AppState::new_isolated(None);
-        let db = RecipeDatabase::embedded();
         let u1392_spec = craft_session::recipe_spec_from_id(37_984, &state.effective_profile())
             .expect("U1392 r37984");
-        state.live.cosmic_duty_state = CosmicDutyCraftState::for_spec(
-            &u1392_spec,
-            db.cosmic_mission_for_recipe(37_984),
-            CosmicDutyActionPerCraftLimit::Auto,
-        );
+        state.live.cosmic_duty_state = CosmicDutyCraftState::for_spec(&u1392_spec, true, 1);
+        state.live.cosmic_duty_state.sync_uses_this_craft(1);
         assert_eq!(
             state.live.cosmic_duty_state.action_kind,
             Some(CosmicDutyActionKind::StellarSteadyHand)
         );
+        assert_eq!(state.live.cosmic_duty_state.used_this_craft, 1);
 
-        // User applies manual mid-craft override (Count(0)) during active monitoring
-        state.update(Message::SetCurrentCraftDutyBudget(DutyCraftBudget::Count(
-            0,
-        )));
-        assert!(
-            state
-                .build_worker_config()
-                .manual_duty_budget_override
-                .is_some(),
-            "manual override must be staged before stop_monitoring"
-        );
-        assert!(state.live.cosmic_duty_state.manual_override);
+        // User changes persistent limit to 2 while monitoring
+        state.update(Message::SetCosmicDutyPerCraftLimit(2));
+        assert_eq!(state.config.cosmic_duty_per_craft_limit, 2);
+        assert_eq!(state.live.cosmic_duty_state.per_craft_limit, 2);
+        assert_eq!(state.live.cosmic_duty_state.effective_remaining(), 1);
 
-        // Stopping monitoring MUST clear both `pending_manual_duty_budget` and `live.cosmic_duty_state`
+        // Stopping monitoring resets live.cosmic_duty_state to Default while preserving persisted config
         state.stop_monitoring();
-        assert_eq!(
-            state.build_worker_config().manual_duty_budget_override,
-            None,
-            "stop_monitoring must clear pending_manual_duty_budget"
-        );
         assert_eq!(
             state.live.cosmic_duty_state,
             CosmicDutyCraftState::default(),
             "stop_monitoring must reset live.cosmic_duty_state to Default"
         );
+        assert_eq!(state.config.cosmic_duty_per_craft_limit, 2);
 
-        // Even if a stale override were somehow queued while stopped, `start_monitoring()` clears it
-        // so a brand-new LiveCopilotPipeline (`last_manual_duty_override_seq = 0`) never replays it.
-        state.update(Message::SetCurrentCraftDutyBudget(DutyCraftBudget::Count(
-            0,
-        )));
-        assert!(
-            state
-                .build_worker_config()
-                .manual_duty_budget_override
-                .is_some()
-        );
+        // Starting monitoring starts clean with persisted limit (2) and used = 0
         state.start_monitoring();
         let fresh_cfg = state.build_worker_config();
         state.stop_monitoring();
-        assert_eq!(
-            fresh_cfg.manual_duty_budget_override, None,
-            "start_monitoring must never carry a stale manual override into a fresh worker"
-        );
+        assert!(fresh_cfg.cosmic_duty_limit_enabled);
+        assert_eq!(fresh_cfg.cosmic_duty_per_craft_limit, 2);
 
-        // Feed fresh_cfg into a brand-new LiveCopilotPipeline on U1392: must NOT have manual_override!
+        // Feed fresh_cfg into a brand-new LiveCopilotPipeline on U1392: used == 0, limit == 2
         let mut fresh_pipeline = runtime::LiveCopilotPipeline::new(u1392_spec.clone(), 0);
         let mut pinned_cfg = fresh_cfg;
         pinned_cfg.pinned_spec = Some(u1392_spec.clone());
-        pinned_cfg.cosmic_duty_per_craft_limit = CosmicDutyActionPerCraftLimit::Auto;
         let obs_s1 = SynthesisObservation {
             window_open: true,
             step: Some(1),
@@ -16610,36 +16582,14 @@ mod tests {
                 None,
             )
             .expect("new craft after restart");
-        assert!(
-            !p_new.cosmic_duty_state.manual_override,
-            "new craft after stop/start_monitoring must not inherit old manual_override"
-        );
-        assert_eq!(
-            p_new.cosmic_duty_state.current_craft_budget,
-            DutyCraftBudget::Count(1)
-        );
+        assert_eq!(p_new.cosmic_duty_state.used_this_craft, 0);
+        assert_eq!(p_new.cosmic_duty_state.effective_limit(), 2);
+        assert_eq!(p_new.cosmic_duty_state.effective_remaining(), 2);
         assert!(p_new.cosmic_duty_state.effective_usable());
 
-        // ClearHistoryDb must also clear pending_manual_duty_budget & live.cosmic_duty_state
-        state.live.cosmic_duty_state = CosmicDutyCraftState::for_spec(
-            &u1392_spec,
-            db.cosmic_mission_for_recipe(37_984),
-            CosmicDutyActionPerCraftLimit::Auto,
-        );
-        state.update(Message::SetCurrentCraftDutyBudget(DutyCraftBudget::Count(
-            0,
-        )));
-        assert!(
-            state
-                .build_worker_config()
-                .manual_duty_budget_override
-                .is_some()
-        );
+        // ClearHistoryDb also resets live.cosmic_duty_state cleanly
+        state.live.cosmic_duty_state = CosmicDutyCraftState::for_spec(&u1392_spec, true, 2);
         state.update(Message::ClearHistoryDb);
-        assert_eq!(
-            state.build_worker_config().manual_duty_budget_override,
-            None
-        );
         assert_eq!(
             state.live.cosmic_duty_state,
             CosmicDutyCraftState::default()
@@ -16648,7 +16598,6 @@ mod tests {
 
     #[test]
     fn cosmic_bug3_entering_suspended_clears_duty_availability_pending() {
-        use craft_session::{CosmicDutyActionPerCraftLimit, DutyCraftBudget};
         use ffprofile::DutyActionLayoutMode;
         use vision::{
             DutyActionIconKind, DutySteadyHandObservation, DutySteadyHandObservationSource,
@@ -16670,8 +16619,8 @@ mod tests {
             pinned_spec: Some(u1392_spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: 1,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: platform::CaptureBackendPreference::Auto,
             snapshot: None,
@@ -16771,10 +16720,7 @@ mod tests {
                 None,
             )
             .expect("open");
-        assert_eq!(
-            p0.cosmic_duty_state.current_craft_budget,
-            DutyCraftBudget::Count(1)
-        );
+        assert_eq!(p0.cosmic_duty_state.effective_remaining(), 1);
         assert!(!p0.cosmic_duty_state.action_contents_exhausted);
 
         let obs_step2 = SynthesisObservation {
@@ -16930,7 +16876,7 @@ mod tests {
 
     #[test]
     fn cosmic_bug4_overlay_duty_charges_align_with_per_craft_budget() {
-        use craft_session::{CosmicDutyActionPerCraftLimit, CosmicDutyCraftState, DutyCraftBudget};
+        use craft_session::CosmicDutyCraftState;
         use ffprofile::DutyActionLayoutMode;
 
         let mut s = AppState::new_isolated(None);
@@ -16996,7 +16942,7 @@ mod tests {
         let mut spec = damaged_waterway_component_preset(&s.effective_profile());
         spec.stellar_steady_hand_charges = 3;
         spec.material_miracle_charges = 0;
-        // Simulate raw tracker still showing 3/3 while Auto per-craft cap locks budget to Count(1)
+        // Raw tracker shows 3/3 while per-craft limit caps to 1
         s.live.cosmic_steady_hand_charges = 3;
         s.live.cosmic_steady_hand_max_charges = 3;
 
@@ -17010,46 +16956,41 @@ mod tests {
             })
         };
 
-        // 1. Auto -> Count(1) on 3-charge recipe: overlay MUST show 1/3 (not tracker's 3/3!)
-        s.live.cosmic_duty_state =
-            CosmicDutyCraftState::for_spec(&spec, None, CosmicDutyActionPerCraftLimit::One);
+        // 1. limit_enabled=true, limit=1 on 3-charge recipe: overlay MUST show 1/3 (not 3/3!)
+        s.live.cosmic_duty_state = CosmicDutyCraftState::for_spec(&spec, true, 1);
         assert!(
             overlay_label_contains(&s, "特殊1 · 1/3"),
-            "Count(1) budget must show 特殊1 · 1/3 on overlay"
+            "limit=1 must show 特殊1 · 1/3 on overlay"
         );
         assert!(!overlay_label_contains(&s, "特殊1 · 3/3"));
 
-        // 2. After 1 use (Count(0)), even though tracker still has 2/3, overlay MUST show 不可用(0/3)
+        // 2. After 1 use, overlay MUST show 不可用(0/3); bumping limit to 2 immediately shows 1/3
         s.live.cosmic_steady_hand_charges = 2;
         s.live.cosmic_duty_state.sync_uses_this_craft(1);
         assert!(
             overlay_label_contains(&s, "特殊1 · 不可用(0/3)"),
-            "Exhausted Count(0) per-craft budget must show 特殊1 · 不可用(0/3)"
+            "used=1 at limit=1 must show 特殊1 · 不可用(0/3)"
         );
+        s.live.cosmic_duty_state.sync_limit_config(true, 2);
+        assert!(overlay_label_contains(&s, "特殊1 · 1/3"));
 
-        // 3. Unlimited budget with 1 use -> shows physical remaining 2/3; after 3 uses -> 不可用(0/3)
-        s.live.cosmic_duty_state =
-            CosmicDutyCraftState::for_spec(&spec, None, CosmicDutyActionPerCraftLimit::Unlimited);
+        // 3. limit_enabled=false with 1 use -> shows physical remaining 2/3; after 3 uses -> 不可用(0/3)
+        s.live.cosmic_duty_state = CosmicDutyCraftState::for_spec(&spec, false, 1);
         s.live.cosmic_duty_state.sync_uses_this_craft(1);
         assert!(
             overlay_label_contains(&s, "特殊1 · 2/3"),
-            "Unlimited with used=1/max=3 must show 特殊1 · 2/3"
+            "limit off with used=1/max=3 must show 特殊1 · 2/3"
         );
         s.live.cosmic_duty_state.sync_uses_this_craft(3);
         assert!(
             overlay_label_contains(&s, "特殊1 · 不可用(0/3)"),
-            "Unlimited with used=3/max=3 must show 特殊1 · 不可用(0/3)"
+            "limit off with used=3/max=3 must show 特殊1 · 不可用(0/3)"
         );
 
-        // 4. Exhausted _ActionContents -> 不可用(0/3); manual override Count(1) -> 1/3
-        s.live.cosmic_duty_state =
-            CosmicDutyCraftState::for_spec(&spec, None, CosmicDutyActionPerCraftLimit::Two);
+        // 4. Exhausted `_ActionContents` -> 不可用(0/3) even when limit_enabled=false
+        s.live.cosmic_duty_state = CosmicDutyCraftState::for_spec(&spec, false, 2);
         s.live.cosmic_duty_state.set_action_contents_exhausted(true);
         assert!(overlay_label_contains(&s, "特殊1 · 不可用(0/3)"));
-        s.live
-            .cosmic_duty_state
-            .apply_manual_override(DutyCraftBudget::Count(1));
-        assert!(overlay_label_contains(&s, "特殊1 · 1/3"));
     }
 
     #[test]

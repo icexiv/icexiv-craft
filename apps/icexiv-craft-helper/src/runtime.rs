@@ -17,14 +17,14 @@ use craft_rl::{
     ExpertSolverEngine, MlpPolicyValueEvaluator, SpeedPreferenceMode,
 };
 use craft_session::{
-    ActionConfidence, CosmicDutyActionKind, CosmicDutyActionPerCraftLimit, CosmicDutyCraftState,
-    CraftSessionMachine, DutyActionDisambiguationHint, DutyCraftBudget, EfficiencyCalibrationAlert,
-    ExpertStateTracker, LimitsDecision, RecipeCollisionInfo, RecipeDatabase,
-    RecipeDisambiguationHints, RecipeLimitsStabilizer, SESSION_CLOSED_CLEAR_STREAK,
-    SESSION_REOPEN_CHANGE_CONFIRM_STREAK, SESSION_REOPEN_OPENING_CONFIRM_STREAK, SessionInput,
-    SessionPersistOp, SessionPhase, SessionSnapshot, SessionTopAction, SessionTransition,
-    identify_recipe_detailed, identify_recipe_detailed_with_cp_floor,
-    identify_recipe_from_pq_detailed, is_true_opening_state, reset_observed_cp_debounce,
+    ActionConfidence, CosmicDutyActionKind, CosmicDutyCraftState, CraftSessionMachine,
+    DutyActionDisambiguationHint, EfficiencyCalibrationAlert, ExpertStateTracker, LimitsDecision,
+    RecipeCollisionInfo, RecipeDisambiguationHints, RecipeLimitsStabilizer,
+    SESSION_CLOSED_CLEAR_STREAK, SESSION_REOPEN_CHANGE_CONFIRM_STREAK,
+    SESSION_REOPEN_OPENING_CONFIRM_STREAK, SessionInput, SessionPersistOp, SessionPhase,
+    SessionSnapshot, SessionTopAction, SessionTransition, identify_recipe_detailed,
+    identify_recipe_detailed_with_cp_floor, identify_recipe_from_pq_detailed,
+    is_true_opening_state, reset_observed_cp_debounce,
 };
 use craft_sim::{
     CraftCondition, CraftSessionOutcome, CrafterProfile, DoHJob, ExpertAction, ExpertRecipeSpec,
@@ -279,9 +279,8 @@ pub struct SharedWorkerConfig {
     pub pinned_spec: Option<ExpertRecipeSpec>,
     pub speed_preference: SpeedPreferenceMode,
     pub collectible_goal_mode: CollectibleGoalMode,
-    pub cosmic_duty_per_craft_limit: CosmicDutyActionPerCraftLimit,
-    /// Monotonically-sequenced manual mid-craft budget override request `(seq, budget)`.
-    pub manual_duty_budget_override: Option<(u64, DutyCraftBudget)>,
+    pub cosmic_duty_limit_enabled: bool,
+    pub cosmic_duty_per_craft_limit: u8,
     pub calibration: GeometryCalibration,
     pub capture_backend_preference: CaptureBackendPreference,
     pub snapshot: Option<FfxivProfileSnapshot>,
@@ -575,8 +574,6 @@ pub struct LiveCopilotPipeline {
     last_duty_action_mode: DutyActionLayoutMode,
     cosmic_duty_state: CosmicDutyCraftState,
     cosmic_duty_recipe_key: Option<(Option<u32>, Option<CosmicDutyActionKind>, u8)>,
-    last_per_craft_limit: CosmicDutyActionPerCraftLimit,
-    last_manual_duty_override_seq: u64,
     specialist_debouncer: SpecialistAvailabilityDebouncer,
     need_specialist_baseline_reset: bool,
     stop_flag: Option<Arc<AtomicBool>>,
@@ -625,8 +622,6 @@ impl LiveCopilotPipeline {
             last_duty_action_mode: DutyActionLayoutMode::Dual,
             cosmic_duty_state: CosmicDutyCraftState::default(),
             cosmic_duty_recipe_key: None,
-            last_per_craft_limit: CosmicDutyActionPerCraftLimit::Auto,
-            last_manual_duty_override_seq: 0,
             specialist_debouncer: SpecialistAvailabilityDebouncer::default(),
             need_specialist_baseline_reset: false,
             stop_flag: None,
@@ -662,15 +657,15 @@ impl LiveCopilotPipeline {
         self.duty_availability_pending = None;
     }
 
-    fn init_cosmic_duty_budget_for_current_spec(&mut self, limit: CosmicDutyActionPerCraftLimit) {
+    fn init_cosmic_duty_budget_for_current_spec(
+        &mut self,
+        limit_enabled: bool,
+        per_craft_limit: u8,
+    ) {
         let spec = self.tracker.spec();
-        let db = RecipeDatabase::global();
-        let mission = spec
-            .recipe_id
-            .and_then(|rid| db.cosmic_mission_for_recipe(rid));
-        self.cosmic_duty_state = CosmicDutyCraftState::for_spec(spec, mission, limit);
+        self.cosmic_duty_state =
+            CosmicDutyCraftState::for_spec(spec, limit_enabled, per_craft_limit);
         self.cosmic_duty_recipe_key = Some(Self::cosmic_duty_recipe_key_for_spec(spec));
-        self.last_per_craft_limit = limit;
         self.duty_availability_pending = None;
     }
 
@@ -678,31 +673,16 @@ impl LiveCopilotPipeline {
         let key = Self::cosmic_duty_recipe_key_for_spec(self.tracker.spec());
         let mut changed = false;
         if self.cosmic_duty_recipe_key != Some(key) {
-            self.init_cosmic_duty_budget_for_current_spec(cfg.cosmic_duty_per_craft_limit);
-            changed = true;
-        } else if cfg.cosmic_duty_per_craft_limit != self.last_per_craft_limit {
-            self.last_per_craft_limit = cfg.cosmic_duty_per_craft_limit;
-            let db = RecipeDatabase::global();
-            let mission = self
-                .tracker
-                .spec()
-                .recipe_id
-                .and_then(|rid| db.cosmic_mission_for_recipe(rid));
-            if self.cosmic_duty_state.sync_per_craft_limit_in_staging(
-                mission,
+            self.init_cosmic_duty_budget_for_current_spec(
+                cfg.cosmic_duty_limit_enabled,
                 cfg.cosmic_duty_per_craft_limit,
-                self.tracker.state().step,
-            ) {
-                changed = true;
-            }
-        }
-        if let Some((seq, budget)) = cfg.manual_duty_budget_override
-            && seq != self.last_manual_duty_override_seq
-        {
-            self.last_manual_duty_override_seq = seq;
-            if self.cosmic_duty_state.apply_manual_override(budget) {
-                changed = true;
-            }
+            );
+            changed = true;
+        } else if self.cosmic_duty_state.sync_limit_config(
+            cfg.cosmic_duty_limit_enabled,
+            cfg.cosmic_duty_per_craft_limit,
+        ) {
+            changed = true;
         }
         if changed {
             self.reset_solver_search_cache();
@@ -2158,8 +2138,8 @@ impl LiveCopilotPipeline {
             });
         }
 
-        // 2a-bis. Sync per-craft Cosmic duty-action budget (`本炉剩余`) with identified recipe,
-        //         Staging limit changes, and explicit mid-craft manual overrides.
+        // 2a-bis. Sync single-craft Cosmic duty-action limit state (`limit_enabled` / `per_craft_limit`)
+        //         with the identified recipe and live user config (immediate effect at any step).
         if self.sync_cosmic_duty_budget_with_spec_and_cfg(cfg) {
             forced_resolve = true;
         }
@@ -2478,6 +2458,7 @@ impl LiveCopilotPipeline {
                         self.clear_recipe_disambiguation();
                         self.locked_recipe_lookup = None;
                         self.init_cosmic_duty_budget_for_current_spec(
+                            cfg.cosmic_duty_limit_enabled,
                             cfg.cosmic_duty_per_craft_limit,
                         );
                         self.reset_gcd_watchdog();
@@ -2672,7 +2653,10 @@ impl LiveCopilotPipeline {
         if craft_step_restarted {
             self.clear_recipe_disambiguation();
             self.locked_recipe_lookup = None;
-            self.init_cosmic_duty_budget_for_current_spec(cfg.cosmic_duty_per_craft_limit);
+            self.init_cosmic_duty_budget_for_current_spec(
+                cfg.cosmic_duty_limit_enabled,
+                cfg.cosmic_duty_per_craft_limit,
+            );
             self.reset_specialist_availability_state(true);
             state_changed = true;
         }
@@ -4835,8 +4819,8 @@ mod specialist_availability_tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: CaptureBackendPreference::Auto,
             snapshot: None,
@@ -7478,8 +7462,8 @@ mod specialist_availability_tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::default(),
             collectible_goal_mode: CollectibleGoalMode::default(),
-            cosmic_duty_per_craft_limit: CosmicDutyActionPerCraftLimit::Auto,
-            manual_duty_budget_override: None,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: craft_session::COSMIC_DUTY_LIMIT_DEFAULT,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: CaptureBackendPreference::Auto,
             snapshot: None,

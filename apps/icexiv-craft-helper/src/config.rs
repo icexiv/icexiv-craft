@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use craft_rl::{CollectibleGoalMode, SpeedPreferenceMode};
-use craft_session::CosmicDutyActionPerCraftLimit;
+use craft_session::{COSMIC_DUTY_LIMIT_DEFAULT, COSMIC_DUTY_LIMIT_MAX};
 use craft_sim::{CrafterProfile, CrafterProfileSet, DoHJob};
 use ffprofile::GeometryCalibration;
 use local_api::DEFAULT_LOCAL_API_PORT;
@@ -576,6 +576,61 @@ fn default_true() -> bool {
     true
 }
 
+fn default_cosmic_duty_per_craft_limit() -> u8 {
+    COSMIC_DUTY_LIMIT_DEFAULT
+}
+
+fn deserialize_bool_default_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_or_fallback(deserializer, default_true)
+}
+
+/// Leniently deserialize `cosmic_duty_per_craft_limit` from either a numeric `0..=99`
+/// or a legacy string enum (`"auto"` / `"zero"` / `"one"` / `"two"` / `"unlimited"`).
+fn deserialize_cosmic_duty_per_craft_limit<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    match &raw {
+        serde_json::Value::Null => Ok(COSMIC_DUTY_LIMIT_DEFAULT),
+        serde_json::Value::Number(num) => {
+            if let Some(v) = num.as_u64() {
+                Ok(v.min(u64::from(COSMIC_DUTY_LIMIT_MAX)) as u8)
+            } else if let Some(v) = num.as_i64() {
+                Ok(v.clamp(0, i64::from(COSMIC_DUTY_LIMIT_MAX)) as u8)
+            } else {
+                tracing::warn!(
+                    raw_value = %raw,
+                    "non-integer cosmic_duty_per_craft_limit in config.json; falling back to default"
+                );
+                Ok(COSMIC_DUTY_LIMIT_DEFAULT)
+            }
+        }
+        serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "zero" => Ok(0),
+            "auto" | "one" | "unlimited" => Ok(1),
+            "two" => Ok(2),
+            _ => {
+                tracing::warn!(
+                    raw_value = %raw,
+                    "unknown legacy cosmic_duty_per_craft_limit string in config.json; falling back to default"
+                );
+                Ok(COSMIC_DUTY_LIMIT_DEFAULT)
+            }
+        },
+        _ => {
+            tracing::warn!(
+                raw_value = %raw,
+                "invalid cosmic_duty_per_craft_limit in config.json; falling back to default"
+            );
+            Ok(COSMIC_DUTY_LIMIT_DEFAULT)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -614,9 +669,19 @@ pub struct AppConfig {
     pub speed_manual_u: f32,
     #[serde(default, deserialize_with = "deserialize_or_default")]
     pub collectible_goal_mode: CollectibleGoalMode,
-    /// Persistent per-craft limit policy for Cosmic duty actions (`宇宙技能每炉上限`).
-    #[serde(default, deserialize_with = "deserialize_or_default")]
-    pub cosmic_duty_per_craft_limit: CosmicDutyActionPerCraftLimit,
+    /// Whether the single-craft Cosmic duty-action usage limit is enabled (`宇宙技能限制`, default `true`).
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_bool_default_true"
+    )]
+    pub cosmic_duty_limit_enabled: bool,
+    /// Persistent single-craft usage limit for Cosmic duty actions (`0..=99`, default `1`).
+    /// Seamlessly migrates legacy string values (`"auto"` / `"zero"` / `"one"` / `"two"` / `"unlimited"`).
+    #[serde(
+        default = "default_cosmic_duty_per_craft_limit",
+        deserialize_with = "deserialize_cosmic_duty_per_craft_limit"
+    )]
+    pub cosmic_duty_per_craft_limit: u8,
     pub active_model_id: Option<String>,
     #[serde(default)]
     pub active_model_path: Option<PathBuf>,
@@ -708,7 +773,8 @@ impl Default for AppConfig {
             speed_auto: true,
             speed_manual_u: 0.50,
             collectible_goal_mode: CollectibleGoalMode::MultiTier,
-            cosmic_duty_per_craft_limit: CosmicDutyActionPerCraftLimit::Auto,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: COSMIC_DUTY_LIMIT_DEFAULT,
             active_model_id: None,
             active_model_path: None,
             local_api_enabled: false,
@@ -903,6 +969,7 @@ impl AppConfig {
             return (Self::default(), ConfigLoadOrigin::Empty, None);
         }
 
+        let raw_str = std::str::from_utf8(&raw_bytes).ok();
         let parse_result = std::str::from_utf8(&raw_bytes)
             .map_err(|e| format!("invalid UTF-8: {e}"))
             .and_then(|s| serde_json::from_str::<Self>(s).map_err(|e| e.to_string()));
@@ -938,6 +1005,28 @@ impl AppConfig {
                 );
             }
         };
+
+        // Migrate legacy string `"cosmic_duty_per_craft_limit": "unlimited"` when
+        // `cosmic_duty_limit_enabled` was not explicitly provided in `config.json`.
+        if let Some(s) = raw_str
+            && s.contains("cosmic_duty_per_craft_limit")
+            && let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(s)
+        {
+            let has_explicit_enabled = map
+                .get("cosmic_duty_limit_enabled")
+                .is_some_and(|v| !v.is_null());
+            if !has_explicit_enabled
+                && map
+                    .get("cosmic_duty_per_craft_limit")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("unlimited"))
+            {
+                cfg.cosmic_duty_limit_enabled = false;
+                cfg.cosmic_duty_per_craft_limit = COSMIC_DUTY_LIMIT_DEFAULT;
+            }
+        }
+        cfg.cosmic_duty_per_craft_limit =
+            cfg.cosmic_duty_per_craft_limit.min(COSMIC_DUTY_LIMIT_MAX);
 
         if cfg.schema_version == 0 {
             cfg.schema_version = CONFIG_SCHEMA_VERSION;

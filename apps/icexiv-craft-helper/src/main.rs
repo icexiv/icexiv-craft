@@ -16276,8 +16276,8 @@ mod tests {
             .expect("宇宙技能限制 on normal craft");
         let used_n = tn_l
             .iter()
-            .find(|t| t.text == "已用 —")
-            .expect("已用 — on normal craft");
+            .find(|t| t.text == "已用 — · 可用 —")
+            .expect("已用 — · 可用 — on normal craft");
         let hero_n = tn_l
             .iter()
             .find(|t| t.text == "满品率")
@@ -16303,12 +16303,12 @@ mod tests {
         normal_dark.live.recipe_category = crate::state::RecipeCategory::NormalHq;
         normal_dark.live.recipe_name = "雀翎巧匠头带".to_string();
         normal_dark.live.cosmic_duty_state = CosmicDutyCraftState::default();
-        let (img_norm_dark, out_norm_dark) =
+        let (_img_norm_dark, out_norm_dark) =
             render_audit::render_state_to_image(&mut normal_dark, 1180, 780);
         let tn_d = render_audit::collect_text_shapes(&out_norm_dark);
         assert_no_overlap("normal_disabled_dark", &tn_d, 1180.0, 780.0);
 
-        // 2. Cosmic `宇宙稳手` craft (light, limit_enabled = true, limit = 1):
+        // 2. Cosmic `宇宙稳手` craft (light, limit_enabled = true, limit = 1, pool = 2/2 -> 已用 0 · 可用 1):
         //    ZERO (0.0px) layout shift compared to Normal craft on `宇宙技能限制`, `已用`, and Hero KPI!
         let mut cosmic_en_light = AppState::audit_live_state(false, false);
         cosmic_en_light.attach_synthetic_gearset(craft_sim::DoHJob::Wvr, 49_153, false, false);
@@ -16322,11 +16322,15 @@ mod tests {
                 .expect("r37984");
         cosmic_en_light.live.cosmic_duty_state =
             CosmicDutyCraftState::for_spec(&u1392_spec, true, 1);
+        cosmic_en_light
+            .live
+            .cosmic_duty_state
+            .sync_observed_pool_charges(2);
         let (img_cosmic_en_light, out_cosmic_en_light) =
             render_audit::render_state_to_image(&mut cosmic_en_light, 1180, 780);
         let tc_l = render_audit::collect_text_shapes(&out_cosmic_en_light);
         let rc_l = render_audit::collect_rect_shapes(&out_cosmic_en_light);
-        assert_no_overlap("cosmic_enabled_light", &tc_l, 1180.0, 780.0);
+        assert_no_overlap("cosmic_normal_light", &tc_l, 1180.0, 780.0);
 
         let cb_lbl_c = tc_l
             .iter()
@@ -16334,8 +16338,8 @@ mod tests {
             .expect("宇宙技能限制 on cosmic craft");
         let used_c = tc_l
             .iter()
-            .find(|t| t.text == "已用 0")
-            .expect("已用 0 on cosmic craft");
+            .find(|t| t.text == "已用 0 · 可用 1")
+            .expect("已用 0 · 可用 1 on cosmic craft");
         let hero_c = tc_l
             .iter()
             .find(|t| t.text == "满品率")
@@ -16354,7 +16358,7 @@ mod tests {
             hero_n.rect,
             hero_c.rect
         );
-        // Active checked checkbox uses accent_solid fill; sidebar badge shows `宇宙稳手 已用 0/1`
+        // Active checked checkbox uses accent_solid fill; sidebar badge shows `宇宙稳手 可用 1`
         let cb_box_c = rc_l
             .iter()
             .find(|r| {
@@ -16367,18 +16371,18 @@ mod tests {
         assert_eq!(cb_box_c.fill, p_light.accent_solid);
         assert!(
             tc_l.iter()
-                .any(|t| t.text == "宇宙稳手 已用 0/1" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH),
-            "sidebar must display 宇宙稳手 已用 0/1"
+                .any(|t| t.text == "宇宙稳手 可用 1" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH),
+            "sidebar must display 宇宙稳手 可用 1"
         );
 
-        // Changing stepper from 1 -> 99 (1 digit -> 2 digits) causes 0.0px shift on `已用 0`!
+        // Changing stepper from 1 -> 99 (1 digit -> 2 digits) causes 0.0px shift on `已用 0 · 可用 2`!
         cosmic_en_light.config.cosmic_duty_per_craft_limit = 99;
         let (_, out_99) = render_audit::render_state_to_image(&mut cosmic_en_light, 1180, 780);
         let t99 = render_audit::collect_text_shapes(&out_99);
         let used_99 = t99
             .iter()
-            .find(|t| t.text == "已用 0")
-            .expect("已用 0 at limit 99");
+            .find(|t| t.text == "已用 0 · 可用 2")
+            .expect("已用 0 · 可用 2 at limit 99");
         assert!(
             (used_c.rect.min.x - used_99.rect.min.x).abs() <= 0.5,
             "1-digit -> 2-digit stepper value must cause 0.0px shift: {:?} vs {:?}",
@@ -16386,6 +16390,42 @@ mod tests {
             used_99.rect
         );
         cosmic_en_light.config.cosmic_duty_per_craft_limit = 1;
+
+        // 2b. Core pain-point scenario (light): limit = 1, used = 0, but in-game pool is 0/2 ->
+        //     must clearly show `已用 0 · 可用 0` + `[宇宙稳手]` + `[局内已耗尽]` (0.0px shift!).
+        let mut cosmic_zero_light = AppState::audit_live_state(false, false);
+        cosmic_zero_light.attach_synthetic_gearset(craft_sim::DoHJob::Wvr, 49_153, false, false);
+        cosmic_zero_light.live.recipe_id = Some(37_984);
+        cosmic_zero_light.live.recipe_name = "应对环境用的折叠帐篷".to_string();
+        cosmic_zero_light.live.recipe_category = crate::state::RecipeCategory::Cosmic;
+        cosmic_zero_light.live.cosmic_steady_hand_charges = 0;
+        cosmic_zero_light.live.cosmic_steady_hand_max_charges = 2;
+        cosmic_zero_light.live.cosmic_duty_state =
+            CosmicDutyCraftState::for_spec(&u1392_spec, true, 1);
+        cosmic_zero_light
+            .live
+            .cosmic_duty_state
+            .sync_observed_pool_charges(0);
+        let (img_cosmic_zero_light, out_cosmic_zero_light) =
+            render_audit::render_state_to_image(&mut cosmic_zero_light, 1180, 780);
+        let tcz = render_audit::collect_text_shapes(&out_cosmic_zero_light);
+        assert_no_overlap("cosmic_zero_pool_light", &tcz, 1180.0, 780.0);
+        let used_z = tcz
+            .iter()
+            .find(|t| t.text == "已用 0 · 可用 0")
+            .expect("已用 0 · 可用 0 on zero-pool cosmic craft");
+        assert!(
+            (used_n.rect.min.x - used_z.rect.min.x).abs() <= 0.5
+                && (used_n.rect.min.y - used_z.rect.min.y).abs() <= 0.5,
+            "zero-pool state must have 0.0px shift: {:?} vs {:?}",
+            used_n.rect,
+            used_z.rect
+        );
+        assert!(tcz.iter().any(|t| t.text == "局内已耗尽"));
+        assert!(
+            tcz.iter()
+                .any(|t| t.text == "宇宙稳手 已耗尽" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
+        );
 
         // 3. Interactive `--sim` CosmicSteadyHand at both 1180x780 & narrow 800x640:
         //    no overlap, immediate re-solve when setting limit to 0 or toggling limit off.
@@ -16401,7 +16441,8 @@ mod tests {
             let (_, out_c) = render_audit::render_state_to_image(&mut sim_cosmic, w, h);
             let tc = render_audit::collect_text_shapes(&out_c);
             assert_no_overlap(lbl, &tc, w as f32, h as f32);
-            for needle in ["宇宙技能限制", "已用 0", "专家技能", "宇宙稳手"] {
+            for needle in ["宇宙技能限制", "已用 0 · 可用 1", "专家技能", "宇宙稳手"]
+            {
                 assert!(
                     tc.iter()
                         .any(|t| t.text == needle && t.rect.min.x > crate::ui::SIDEBAR_WIDTH),
@@ -16423,38 +16464,41 @@ mod tests {
         assert!(sim_cosmic.live.cosmic_duty_state.effective_usable());
         assert_eq!(sim_cosmic.live.cosmic_duty_state.effective_remaining(), 2);
 
-        // 4. Dark Cosmic craft with limit unchecked + 1 use + `_ActionContents` exhausted:
-        //    checkbox unchecked (clickable, surface fill), stepper greyed out (`disabled_bg`),
-        //    `已用 1` active, `局内已耗尽` badge shown, sidebar shows `宇宙稳手 已耗尽`.
+        // 4. Dark Cosmic craft with limit unchecked (不限次), 4-charge recipe (U1396 r38199):
+        //    start_x = 4 -> cur_x = 3 => `已用 1 · 可用 3`, checkbox unchecked (clickable),
+        //    stepper greyed out (`disabled_bg`), sidebar shows `宇宙稳手 可用 3`.
         let mut cosmic_off_dark = AppState::audit_live_state(true, false);
         cosmic_off_dark.attach_synthetic_gearset(craft_sim::DoHJob::Wvr, 49_153, false, false);
         cosmic_off_dark.config.cosmic_duty_limit_enabled = false;
         cosmic_off_dark.config.cosmic_duty_per_craft_limit = 1;
-        cosmic_off_dark.live.recipe_id = Some(37_984);
-        cosmic_off_dark.live.recipe_name = "应对环境用的折叠帐篷".to_string();
+        let u1396_spec =
+            craft_session::recipe_spec_from_id(38_199, &cosmic_off_dark.effective_profile())
+                .expect("r38199");
+        cosmic_off_dark.live.recipe_id = Some(38_199);
+        cosmic_off_dark.live.recipe_name = u1396_spec.name_cn.clone();
         cosmic_off_dark.live.recipe_category = crate::state::RecipeCategory::Cosmic;
-        cosmic_off_dark.live.cosmic_steady_hand_charges = 1;
-        cosmic_off_dark.live.cosmic_steady_hand_max_charges = 2;
+        cosmic_off_dark.live.cosmic_steady_hand_charges = 3;
+        cosmic_off_dark.live.cosmic_steady_hand_max_charges = 4;
         cosmic_off_dark.live.cosmic_duty_state =
-            CosmicDutyCraftState::for_spec(&u1392_spec, false, 1);
+            CosmicDutyCraftState::for_spec(&u1396_spec, false, 1);
         cosmic_off_dark
             .live
             .cosmic_duty_state
-            .sync_uses_this_craft(1);
+            .sync_observed_pool_charges(4);
         cosmic_off_dark
             .live
             .cosmic_duty_state
-            .set_action_contents_exhausted(true);
+            .sync_observed_pool_charges(3);
         let (img_cosmic_off_dark, out_cosmic_off_dark) =
             render_audit::render_state_to_image(&mut cosmic_off_dark, 1180, 780);
         let tcd = render_audit::collect_text_shapes(&out_cosmic_off_dark);
         let rcd = render_audit::collect_rect_shapes(&out_cosmic_off_dark);
-        assert_no_overlap("cosmic_limit_off_or_exhausted_dark", &tcd, 1180.0, 780.0);
-        assert!(tcd.iter().any(|t| t.text == "已用 1"));
-        assert!(tcd.iter().any(|t| t.text == "局内已耗尽"));
+        assert_no_overlap("cosmic_limit_off_dark", &tcd, 1180.0, 780.0);
+        assert!(tcd.iter().any(|t| t.text == "已用 1 · 可用 3"));
+        assert!(tcd.iter().all(|t| t.text != "局内已耗尽"));
         assert!(
             tcd.iter()
-                .any(|t| t.text == "宇宙稳手 已耗尽" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
+                .any(|t| t.text == "宇宙稳手 可用 3" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
         );
         let p_dark = cosmic_off_dark.palette();
         let cb_lbl_off = tcd
@@ -16482,22 +16526,22 @@ mod tests {
             "unchecked limit must grey out the stepper with disabled_bg"
         );
 
-        // 5. Headless 4-PNG capture when `ICEXIV_WRITE_ITEM928_UI_DIR` is set
-        if let Ok(out_dir_str) = std::env::var("ICEXIV_WRITE_ITEM928_UI_DIR") {
+        // 5. Headless 4-PNG capture when `ICEXIV_WRITE_ITEM929_UI_DIR` is set
+        if let Ok(out_dir_str) = std::env::var("ICEXIV_WRITE_ITEM929_UI_DIR") {
             let out_dir = std::path::PathBuf::from(out_dir_str);
-            std::fs::create_dir_all(&out_dir).expect("create item928-ui dir");
+            std::fs::create_dir_all(&out_dir).expect("create item929-ui dir");
             img_norm_light
                 .save(out_dir.join("normal-disabled-light.png"))
                 .expect("save normal-disabled-light.png");
-            img_norm_dark
-                .save(out_dir.join("normal-disabled-dark.png"))
-                .expect("save normal-disabled-dark.png");
             img_cosmic_en_light
-                .save(out_dir.join("cosmic-enabled-light.png"))
-                .expect("save cosmic-enabled-light.png");
+                .save(out_dir.join("cosmic-normal-light.png"))
+                .expect("save cosmic-normal-light.png");
+            img_cosmic_zero_light
+                .save(out_dir.join("cosmic-zero-pool-light.png"))
+                .expect("save cosmic-zero-pool-light.png");
             img_cosmic_off_dark
-                .save(out_dir.join("cosmic-limit-off-or-exhausted-dark.png"))
-                .expect("save cosmic-limit-off-or-exhausted-dark.png");
+                .save(out_dir.join("cosmic-limit-off-dark.png"))
+                .expect("save cosmic-limit-off-dark.png");
         }
     }
 
@@ -16872,6 +16916,310 @@ mod tests {
             .expect("resume confirm 2");
         assert!(p_res2.cosmic_duty_state.action_contents_exhausted);
         assert!(!p_res2.cosmic_duty_state.effective_usable());
+    }
+
+    #[test]
+    fn cosmic_xy_diff_pipeline_debouncing_suspended_reset_and_zero_pool() {
+        use ffprofile::DutyActionLayoutMode;
+        use vision::{
+            DutyActionIconKind, DutySteadyHandObservation, DutySteadyHandObservationSource,
+            HotbarGcdReading, IconAvailabilityState, ObservedCraftingBuffs,
+        };
+
+        let prof = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 664,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+        // U1396 (CRP r38199): StellarSteadyHand max_charges = 4
+        let u1396_spec = craft_session::recipe_spec_from_id(38_199, &prof).expect("r38199");
+        assert_eq!(u1396_spec.stellar_steady_hand_charges, 4);
+
+        let mut cfg = SharedWorkerConfig {
+            job: DoHJob::Crp,
+            profile: prof,
+            pinned_spec: Some(u1396_spec.clone()),
+            speed_preference: SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: 2,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 1,
+            solver_rev: 1,
+            reset_seq: 1,
+            local_api: None,
+        };
+        let mut pipeline = runtime::LiveCopilotPipeline::new(u1396_spec.clone(), 0);
+        let gcd_off = HotbarGcdReading {
+            gcd_active: false,
+            dimmed_slots: 0,
+            eligible_slots: 8,
+            dimmed_ratio: 0.0,
+            median_v_ratio: 1.0,
+            baseline_ready: true,
+            elapsed_ms: 0.4,
+        };
+        let mk_frac = |cur: u8, max: u8| DutySteadyHandObservation {
+            layout_mode: DutyActionLayoutMode::Dual,
+            layout_confidence: 0.85,
+            observed_charges: Some(cur),
+            ocr_fraction: Some((cur, max)),
+            icon_mean_value: if cur == 0 { 0.29 } else { 0.56 },
+            icon_p90_value: if cur == 0 { 0.45 } else { 0.85 },
+            icon_mean_chroma: if cur == 0 { 0.10 } else { 0.20 },
+            icon_p90_chroma: if cur == 0 { 0.16 } else { 0.30 },
+            detected_icon_kind: if cur == 0 {
+                DutyActionIconKind::Unknown
+            } else {
+                DutyActionIconKind::StellarSteadyHand
+            },
+            icon_kind_confidence: if cur == 0 { 0.0 } else { 0.80 },
+            availability_state: if cur == 0 {
+                IconAvailabilityState::Disabled
+            } else {
+                IconAvailabilityState::Bright
+            },
+            source: DutySteadyHandObservationSource::ChargeFractionOcr,
+            confidence: 0.88,
+        };
+        let obs_s1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(
+                u32::from(u1396_spec.max_durability),
+                u32::from(u1396_spec.max_durability),
+            )),
+            progress: Some(ValuePair::new(0, u1396_spec.max_progress)),
+            quality: Some(ValuePair::new(0, u1396_spec.max_quality)),
+            cp: Some(ValuePair::new(664, 664)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let obs_s2 = SynthesisObservation {
+            step: Some(2),
+            cp: Some(ValuePair::new(646, 664)),
+            observed_buffs: Some(ObservedCraftingBuffs {
+                veneration: 4,
+                confidence: 0.99,
+                ..Default::default()
+            }),
+            ..obs_s1
+        };
+        let obs_closed = SynthesisObservation {
+            window_open: false,
+            ..Default::default()
+        };
+
+        let feed = |pipe: &mut runtime::LiveCopilotPipeline,
+                    obs: SynthesisObservation,
+                    duty: Option<DutySteadyHandObservation>,
+                    ts: u64,
+                    c: &SharedWorkerConfig| {
+            pipe.ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs,
+                None,
+                Some(gcd_off),
+                duty,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                c,
+                None,
+                ts,
+                None,
+            )
+            .expect("ingest")
+        };
+
+        // 1. Anchor `4/4` over 2 frames: start_x = 4, cur_x = 4, used = 0, effective = 2
+        let p1 = feed(
+            &mut pipeline,
+            obs_s1.clone(),
+            Some(mk_frac(4, 4)),
+            1_000,
+            &cfg,
+        );
+        assert_eq!(p1.cosmic_duty_state.start_charges_observed, None);
+        let p2 = feed(
+            &mut pipeline,
+            obs_s1.clone(),
+            Some(mk_frac(4, 4)),
+            1_100,
+            &cfg,
+        );
+        assert_eq!(p2.cosmic_duty_state.start_charges_observed, Some(4));
+        assert_eq!(p2.cosmic_duty_state.observed_pool_remaining, Some(4));
+        assert_eq!(p2.cosmic_duty_state.used_this_craft, 0);
+        assert_eq!(p2.cosmic_duty_state.effective_remaining(), 2);
+
+        // Advance to Step 2 so `db_opened == true` (allows entering Suspended cleanly)
+        let _ = feed(
+            &mut pipeline,
+            obs_s2.clone(),
+            Some(mk_frac(4, 4)),
+            1_200,
+            &cfg,
+        );
+        let _ = feed(
+            &mut pipeline,
+            obs_s2.clone(),
+            Some(mk_frac(4, 4)),
+            1_300,
+            &cfg,
+        );
+
+        // 2. Single-frame OCR noise `3/4` then back to `4/4` must NOT pollute state
+        let p_n1 = feed(
+            &mut pipeline,
+            obs_s2.clone(),
+            Some(mk_frac(3, 4)),
+            1_400,
+            &cfg,
+        );
+        assert_eq!(p_n1.cosmic_duty_state.used_this_craft, 0);
+        let p_n2 = feed(
+            &mut pipeline,
+            obs_s2.clone(),
+            Some(mk_frac(4, 4)),
+            1_500,
+            &cfg,
+        );
+        assert_eq!(p_n2.cosmic_duty_state.used_this_craft, 0);
+
+        // 3. Genuine 2-frame `3/4` updates used_this_craft = 1, effective_remaining = 1
+        let _ = feed(
+            &mut pipeline,
+            obs_s2.clone(),
+            Some(mk_frac(3, 4)),
+            1_600,
+            &cfg,
+        );
+        let p_u1 = feed(
+            &mut pipeline,
+            obs_s2.clone(),
+            Some(mk_frac(3, 4)),
+            1_700,
+            &cfg,
+        );
+        assert_eq!(p_u1.cosmic_duty_state.observed_pool_remaining, Some(3));
+        assert_eq!(p_u1.cosmic_duty_state.used_this_craft, 1);
+        assert_eq!(p_u1.cosmic_duty_state.effective_remaining(), 1);
+
+        // 4. Upward 2-frame OCR glitch `4/4` is strictly rejected (monotonic non-increasing)
+        let _ = feed(
+            &mut pipeline,
+            obs_s2.clone(),
+            Some(mk_frac(4, 4)),
+            1_800,
+            &cfg,
+        );
+        let p_up = feed(
+            &mut pipeline,
+            obs_s2.clone(),
+            Some(mk_frac(4, 4)),
+            1_900,
+            &cfg,
+        );
+        assert_eq!(p_up.cosmic_duty_state.observed_pool_remaining, Some(3));
+        assert_eq!(p_up.cosmic_duty_state.used_this_craft, 1);
+
+        // 5. 1 pre-occlusion `2/4` frame -> Suspended clears `duty_charge_value_pending` ->
+        //    1 post-resume `2/4` frame must NOT combine across Suspended!
+        let _ = feed(
+            &mut pipeline,
+            obs_s2.clone(),
+            Some(mk_frac(2, 4)),
+            2_000,
+            &cfg,
+        );
+        assert_eq!(pipeline.cosmic_duty_state().used_this_craft, 1);
+        let p_susp = pipeline
+            .ingest_sample_with_duty(
+                "mock",
+                "FFXIV",
+                obs_closed,
+                None,
+                None,
+                None,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                SynthesisWindowRois::default(),
+                Some(false),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                2_100,
+                None,
+            )
+            .expect("suspended");
+        assert_eq!(
+            p_susp.session_snapshot.phase,
+            craft_session::SessionPhase::Suspended
+        );
+
+        let p_res1 = feed(
+            &mut pipeline,
+            obs_s2.clone(),
+            Some(mk_frac(2, 4)),
+            2_200,
+            &cfg,
+        );
+        assert_eq!(
+            p_res1.cosmic_duty_state.used_this_craft, 1,
+            "entering Suspended must clear duty_charge_value_pending"
+        );
+        let p_res2 = feed(&mut pipeline, obs_s2, Some(mk_frac(2, 4)), 2_300, &cfg);
+        assert_eq!(p_res2.cosmic_duty_state.observed_pool_remaining, Some(2));
+        assert_eq!(p_res2.cosmic_duty_state.used_this_craft, 2);
+        assert_eq!(p_res2.cosmic_duty_state.effective_remaining(), 0);
+        assert!(!p_res2.cosmic_duty_state.effective_usable());
+
+        // 6. New craft (reset_seq bumps) with limit = 1 and 2-frame `0/4` at start ->
+        //    used = 0, pool = 0, effective = 0, exhausted = true, solver never recommends SSH!
+        cfg.cosmic_duty_per_craft_limit = 1;
+        cfg.reset_seq = 2;
+        let _ = feed(
+            &mut pipeline,
+            obs_s1.clone(),
+            Some(mk_frac(0, 4)),
+            3_000,
+            &cfg,
+        );
+        let p_zero = feed(&mut pipeline, obs_s1, Some(mk_frac(0, 4)), 3_100, &cfg);
+        assert_eq!(p_zero.cosmic_duty_state.start_charges_observed, Some(0));
+        assert_eq!(p_zero.cosmic_duty_state.observed_pool_remaining, Some(0));
+        assert_eq!(p_zero.cosmic_duty_state.used_this_craft, 0);
+        assert!(p_zero.cosmic_duty_state.action_contents_exhausted);
+        assert_eq!(p_zero.cosmic_duty_state.effective_remaining(), 0);
+        assert!(!p_zero.cosmic_duty_state.effective_usable());
+        if let Some(ref out) = p_zero.solve_output {
+            assert!(
+                out.recommendations
+                    .iter()
+                    .all(|r| r.action != craft_sim::ExpertAction::StellarSteadyHand),
+                "solver must never recommend StellarSteadyHand when pool is 0/4"
+            );
+        }
     }
 
     #[test]

@@ -1263,3 +1263,134 @@ fn cosmic_utility_profile_uses_real_refin_thresholds_hq_and_req_q_exhaustively()
         }
     }
 }
+
+#[test]
+fn cosmic_duty_xy_diff_primary_monotonic_pool_remaining_and_fallback_scenarios() {
+    use craft_session::CosmicDutyCraftState;
+
+    let mut spec4 = craft_sim::damaged_waterway_component_preset(&CrafterProfile::default());
+    spec4.stellar_steady_hand_charges = 4;
+    spec4.material_miracle_charges = 0;
+
+    // 1. Primary x/y diff: start_x = 4 -> 3 -> 2 => used = 0 -> 1 -> 2, strict monotonic non-increasing
+    let mut cs = CosmicDutyCraftState::for_spec(&spec4, true, 2);
+    assert!(cs.sync_observed_pool_charges(4));
+    assert_eq!(cs.start_charges_observed, Some(4));
+    assert_eq!(cs.observed_pool_remaining, Some(4));
+    assert_eq!(cs.used_this_craft, 0);
+    assert_eq!(cs.pool_remaining(), 4);
+    assert_eq!(cs.budget_remaining(), 2);
+    assert_eq!(cs.effective_remaining(), 2);
+    assert!(cs.effective_usable());
+
+    // Spurious tracker increment while x/y is anchored at 4/4 must NOT override x/y diff!
+    assert!(!cs.sync_uses_this_craft(1));
+    assert_eq!(cs.tracker_used_this_craft, 1);
+    assert_eq!(cs.used_this_craft, 0);
+    assert_eq!(cs.effective_remaining(), 2);
+
+    // Real cast: x/y drops 4 -> 3 => used = 1, budget = 1, pool = 3, effective = 1
+    assert!(cs.sync_observed_pool_charges(3));
+    assert_eq!(cs.used_this_craft, 1);
+    assert_eq!(cs.pool_remaining(), 3);
+    assert_eq!(cs.budget_remaining(), 1);
+    assert_eq!(cs.effective_remaining(), 1);
+
+    // Upward OCR glitch (3 -> 4) MUST be ignored (no downward regression on used_this_craft)
+    assert!(!cs.sync_observed_pool_charges(4));
+    assert_eq!(cs.observed_pool_remaining, Some(3));
+    assert_eq!(cs.used_this_craft, 1);
+
+    // Second cast: 3 -> 2 => used = 2, budget = 0, pool = 2, effective = 0
+    assert!(cs.sync_observed_pool_charges(2));
+    assert_eq!(cs.used_this_craft, 2);
+    assert_eq!(cs.pool_remaining(), 2);
+    assert_eq!(cs.budget_remaining(), 0);
+    assert_eq!(cs.effective_remaining(), 0);
+    assert!(!cs.effective_usable());
+
+    // Upward glitch (2 -> 3) ignored; raising limit 2 -> 3 immediately unlocks effective = 1 (min(1, 2))
+    assert!(!cs.sync_observed_pool_charges(3));
+    assert!(cs.sync_limit_config(true, 3));
+    assert_eq!(cs.budget_remaining(), 1);
+    assert_eq!(cs.pool_remaining(), 2);
+    assert_eq!(cs.effective_remaining(), 1);
+    assert!(cs.effective_usable());
+
+    // 2. Core pain-point scenario: 2nd craft starts with limit=1, pool=0/4 (both OCR 0/4 and Disabled dimming)
+    let mut cs_zero_ocr = CosmicDutyCraftState::for_spec(&spec4, true, 1);
+    assert!(cs_zero_ocr.sync_observed_pool_charges(0));
+    assert_eq!(cs_zero_ocr.start_charges_observed, Some(0));
+    assert_eq!(cs_zero_ocr.observed_pool_remaining, Some(0));
+    assert_eq!(cs_zero_ocr.used_this_craft, 0);
+    assert!(cs_zero_ocr.action_contents_exhausted);
+    assert_eq!(cs_zero_ocr.budget_remaining(), 1);
+    assert_eq!(cs_zero_ocr.pool_remaining(), 0);
+    assert_eq!(cs_zero_ocr.effective_remaining(), 0);
+    assert!(!cs_zero_ocr.effective_usable());
+    // Confirmed 0/4 OCR must NOT drift back up on a spurious Bright signal or upward OCR glitch
+    assert!(!cs_zero_ocr.set_action_contents_exhausted(false));
+    assert!(!cs_zero_ocr.sync_observed_pool_charges(1));
+    assert!(cs_zero_ocr.action_contents_exhausted);
+    assert_eq!(cs_zero_ocr.effective_remaining(), 0);
+
+    let mut cs_zero_dim = CosmicDutyCraftState::for_spec(&spec4, true, 1);
+    assert!(cs_zero_dim.set_action_contents_exhausted(true));
+    assert_eq!(cs_zero_dim.start_charges_observed, Some(0));
+    assert_eq!(cs_zero_dim.observed_pool_remaining, Some(0));
+    assert_eq!(cs_zero_dim.used_this_craft, 0);
+    assert_eq!(cs_zero_dim.pool_remaining(), 0);
+    assert_eq!(cs_zero_dim.effective_remaining(), 0);
+    assert!(!cs_zero_dim.effective_usable());
+    // Unanchored false dimming CAN recover cleanly if icon returns Bright & reads 2/4
+    assert!(cs_zero_dim.set_action_contents_exhausted(false));
+    assert_eq!(cs_zero_dim.start_charges_observed, None);
+    assert_eq!(cs_zero_dim.observed_pool_remaining, None);
+    assert!(cs_zero_dim.sync_observed_pool_charges(2));
+    assert_eq!(cs_zero_dim.start_charges_observed, Some(2));
+    assert_eq!(cs_zero_dim.observed_pool_remaining, Some(2));
+    assert_eq!(cs_zero_dim.used_this_craft, 0);
+    assert_eq!(cs_zero_dim.effective_remaining(), 1);
+
+    // 3. Budget > pool: limit = 2, used = 0, cur_x = 1 => effective_remaining = min(2, 1) = 1
+    let mut spec2 = spec4.clone();
+    spec2.stellar_steady_hand_charges = 2;
+    let mut cs_pool_cap = CosmicDutyCraftState::for_spec(&spec2, true, 2);
+    assert!(cs_pool_cap.sync_observed_pool_charges(1));
+    assert_eq!(cs_pool_cap.used_this_craft, 0);
+    assert_eq!(cs_pool_cap.budget_remaining(), 2);
+    assert_eq!(cs_pool_cap.pool_remaining(), 1);
+    assert_eq!(cs_pool_cap.effective_remaining(), 1);
+
+    // 4. Limit disabled: limit_enabled = false, start_x = 4, cur_x = 3 => used = 1, effective_remaining = 3
+    let mut cs_unlim = CosmicDutyCraftState::for_spec(&spec4, false, 1);
+    assert!(cs_unlim.sync_observed_pool_charges(4));
+    assert!(cs_unlim.sync_observed_pool_charges(3));
+    assert_eq!(cs_unlim.used_this_craft, 1);
+    assert_eq!(cs_unlim.pool_remaining(), 3);
+    assert_eq!(cs_unlim.budget_remaining(), 3);
+    assert_eq!(cs_unlim.effective_remaining(), 3);
+    assert!(cs_unlim.effective_usable());
+
+    // 5. Occlusion fallback + late anchoring never regresses `used_this_craft`
+    let mut cs_occ = CosmicDutyCraftState::for_spec(&spec2, true, 2);
+    assert!(cs_occ.sync_uses_this_craft(1));
+    assert_eq!(cs_occ.start_charges_observed, None);
+    assert_eq!(cs_occ.observed_pool_remaining, None);
+    assert_eq!(cs_occ.used_this_craft, 1);
+    assert_eq!(cs_occ.pool_remaining(), 1);
+    assert_eq!(cs_occ.effective_remaining(), 1);
+
+    // Occlusion clears and first x/y reads 1/2 -> anchors start = min(1+1, 2) = 2, cur = 1, used stays 1!
+    assert!(cs_occ.sync_observed_pool_charges(1));
+    assert_eq!(cs_occ.start_charges_observed, Some(2));
+    assert_eq!(cs_occ.observed_pool_remaining, Some(1));
+    assert_eq!(cs_occ.used_this_craft, 1);
+    assert_eq!(cs_occ.effective_remaining(), 1);
+
+    // Subsequent cast drops 1/2 -> 0/2 => used = 2, exhausted = true, effective = 0
+    assert!(cs_occ.sync_observed_pool_charges(0));
+    assert_eq!(cs_occ.used_this_craft, 2);
+    assert!(cs_occ.action_contents_exhausted);
+    assert_eq!(cs_occ.effective_remaining(), 0);
+}

@@ -1121,26 +1121,29 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
                 state.config.cosmic_duty_limit_enabled,
                 state.config.cosmic_duty_per_craft_limit,
             );
-            let badge_text = if duty_st.action_contents_exhausted
-                || duty_st.used_this_craft >= duty_st.recipe_max_charges
-            {
+            let eff_rem = duty_st.effective_remaining();
+            let pool_rem = duty_st.pool_remaining();
+            let badge_text = if duty_st.action_contents_exhausted || pool_rem == 0 {
                 format!("{} 已耗尽", kind.name_cn())
-            } else if duty_st.limit_enabled {
-                format!(
-                    "{} 已用 {}/{}",
-                    kind.name_cn(),
-                    duty_st.used_this_craft,
-                    duty_st.effective_limit()
-                )
             } else {
-                format!("{} 已用 {}", kind.name_cn(), duty_st.used_this_craft)
+                format!("{} 可用 {}", kind.name_cn(), eff_rem)
             };
             let (fg, bg) = if duty_st.effective_usable() {
                 (p.accent_text, p.accent_soft)
+            } else if duty_st.action_contents_exhausted || pool_rem == 0 {
+                (p.winrate, p.winrate_soft)
             } else {
                 (p.text_muted, p.surface)
             };
-            sidebar_compact_badge(ui, &badge_text, fg, bg, false);
+            let tip = format!(
+                "{}：本炉已用 {} · 当前可用 {}（局内剩余 {}/{}）",
+                kind.name_cn(),
+                duty_st.used_this_craft,
+                eff_rem,
+                pool_rem,
+                duty_st.recipe_max_charges,
+            );
+            sidebar_compact_badge(ui, &badge_text, fg, bg, false).on_hover_text(tip);
         }
         if has_cosmic_sh {
             sidebar_compact_badge(

@@ -94,8 +94,10 @@ pub fn detect_duty_action_layout_mode(
     let center_box = band_edge_energy(70.0, 114.0, 26.0, 74.0);
     // 双槽两按钮之间的中缝带（双槽为空隙，单槽为唯一图标正中心）
     let center_gap = band_edge_energy(87.0, 92.0, 30.0, 68.0);
-    // 顶部空白区作为背景噪声基线
-    let bg_noise = band_edge_energy(30.0, 150.0, 4.0, 16.0);
+    // 顶部与底部空白区取较安静一侧作为背景噪声基线（避免紧邻 _ActionContents 上/下方的其他窗口边框抬高 bg_noise）
+    let top_bg = band_edge_energy(30.0, 150.0, 4.0, 16.0);
+    let bot_bg = band_edge_energy(30.0, 150.0, 90.0, 108.0);
+    let bg_noise = top_bg.min(bot_bg);
 
     let min_wing = left_wing.min(right_wing);
     let max_wing = left_wing.max(right_wing);
@@ -706,9 +708,11 @@ pub fn detect_duty_action_charges_for_candidates(
         u8::try_from(m).is_ok_and(|m8| candidate_actions.contains(&(act, m8)))
     };
 
+    // 实机 CN 7.55 DX11 `_ActionContents` 左格右下角 `x/y` 角标底沿延伸至 `y ≈ 0.98`
+    // （旧主框止于 `0.93` 会截断 `2` 的底横导致 `2/2` 误读为 `7/2`），优先使用完整覆盖到底沿的窗口。
     let badge_windows: &[(f32, f32, f32, f32)] = &[
-        (0.42, 0.65, 0.53, 0.28), // 主框 [0.42..0.95, 0.65..0.93]
-        (0.42, 0.66, 0.54, 0.30), // 垂直微偏兜底 [0.42..0.96, 0.66..0.96]
+        (0.42, 0.68, 0.56, 0.32), // 主框 [0.42..0.98, 0.68..1.00]
+        (0.42, 0.65, 0.55, 0.33), // 略靠上兜底 [0.42..0.97, 0.65..0.98]
     ];
     let mut best_ocr: Option<(u8, u8, f32)> = None;
     for &(xf, yf, wf, hf) in badge_windows {

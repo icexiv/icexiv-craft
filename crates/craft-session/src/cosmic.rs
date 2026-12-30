@@ -74,23 +74,50 @@ pub const COSMIC_DUTY_LIMIT_DEFAULT: u8 = 1;
 /// Upper bound of the user-configurable single-craft Cosmic duty-action limit (`99`).
 pub const COSMIC_DUTY_LIMIT_MAX: u8 = 99;
 
+/// Internal snapshot used solely to distinguish a dimming-only exhaustion (`0.50×` icon)
+/// from a confirmed `0/y` OCR reading, so recovering from a false dimming glitch never
+/// deadlocks while genuine in-craft `x/y` readings remain strictly monotonic non-increasing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DimmedFallbackSnapshot {
+    /// Dimmed before any `x/y` OCR anchor was established for this craft.
+    Unanchored,
+    /// Dimmed after `_ActionContents` `x/y` was already anchored at `prev_pool > 0`.
+    FromAnchored(u8),
+}
+
 /// Live single-craft Cosmic duty-action limit & usage state plus binary `0/1` (`LitAs1`)
 /// solver-boundary projection.
 ///
 /// Semantics:
-/// - `limit_enabled = true`: effective single-craft ceiling is `per_craft_limit.min(recipe_max_charges)`.
-/// - `limit_enabled = false`: no user cap; still bounded by the physical recipe ceiling `recipe_max_charges`.
-/// - `action_contents_exhausted = true` (2-frame `_ActionContents` dimming) forces `effective_remaining() == 0`.
-/// - `used_this_craft` is read-only and driven strictly by [`crate::ExpertStateTracker`], resetting to `0`
-///   on every new craft.
+/// - Primary usage source is the 2-frame debounced `_ActionContents` `x/y` numerator delta:
+///   `used_this_craft = start_x.saturating_sub(cur_x)` (monotonically non-increasing `cur_x`).
+/// - Pure fallback when `_ActionContents` is occluded (`start_charges_observed.is_none()`):
+///   `used_this_craft = tracker_used_this_craft` driven by [`crate::ExpertStateTracker`].
+/// - `pool_remaining()` reflects live observed pool charges (or fallback `recipe_max - used`),
+///   forced to `0` when `action_contents_exhausted` is true.
+/// - `budget_remaining()` reflects the per-craft user cap (`per_craft_limit - used` when
+///   `limit_enabled`, otherwise `recipe_max_charges - used`).
+/// - `effective_remaining()` is strictly `budget_remaining().min(pool_remaining())`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CosmicDutyCraftState {
     pub action_kind: Option<CosmicDutyActionKind>,
     pub recipe_max_charges: u8,
     pub limit_enabled: bool,
     pub per_craft_limit: u8,
+    /// First 2-frame confirmed `_ActionContents` numerator (`start_x`) anchored for this craft.
+    /// Anchored to `Some(0)` if 2-frame dimming `Disabled` confirms exhaustion before any `x/y` read.
+    pub start_charges_observed: Option<u8>,
+    /// Latest 2-frame confirmed `_ActionContents` numerator (`cur_x`), strictly non-increasing
+    /// within a single craft (`cur_x <= prev_observed`).
+    pub observed_pool_remaining: Option<u8>,
+    /// Pure fallback in-craft use counter from [`crate::ExpertStateTracker`], used ONLY when
+    /// `start_charges_observed.is_none()`.
+    pub tracker_used_this_craft: u8,
+    /// Exposed read-only in-craft usage count (`start_x - cur_x` when anchored, else `tracker_used_this_craft`).
     pub used_this_craft: u8,
+    /// True when 2-frame dimmed `Disabled` or 2-frame `observed_pool_remaining == Some(0)` is confirmed.
     pub action_contents_exhausted: bool,
+    dimmed_snapshot: Option<DimmedFallbackSnapshot>,
 }
 
 impl Default for CosmicDutyCraftState {
@@ -101,8 +128,12 @@ impl Default for CosmicDutyCraftState {
             recipe_max_charges: 0,
             limit_enabled: true,
             per_craft_limit: COSMIC_DUTY_LIMIT_DEFAULT,
+            start_charges_observed: None,
+            observed_pool_remaining: None,
+            tracker_used_this_craft: 0,
             used_this_craft: 0,
             action_contents_exhausted: false,
+            dimmed_snapshot: None,
         }
     }
 }
@@ -121,8 +152,12 @@ impl CosmicDutyCraftState {
                 recipe_max_charges: 0,
                 limit_enabled,
                 per_craft_limit: clamped_limit,
+                start_charges_observed: None,
+                observed_pool_remaining: None,
+                tracker_used_this_craft: 0,
                 used_this_craft: 0,
                 action_contents_exhausted: false,
+                dimmed_snapshot: None,
             };
         };
         Self {
@@ -130,9 +165,25 @@ impl CosmicDutyCraftState {
             recipe_max_charges: max_charges,
             limit_enabled,
             per_craft_limit: clamped_limit,
+            start_charges_observed: None,
+            observed_pool_remaining: None,
+            tracker_used_this_craft: 0,
             used_this_craft: 0,
             action_contents_exhausted: false,
+            dimmed_snapshot: None,
         }
+    }
+
+    #[inline]
+    fn recompute_used_this_craft(&mut self) {
+        if self.action_kind.is_none() {
+            self.used_this_craft = 0;
+            return;
+        }
+        self.used_this_craft = match (self.start_charges_observed, self.observed_pool_remaining) {
+            (Some(start), Some(cur)) => start.saturating_sub(cur),
+            _ => self.tracker_used_this_craft,
+        };
     }
 
     /// Immediately apply updated user limit settings (`limit_enabled`, `per_craft_limit`)
@@ -151,25 +202,187 @@ impl CosmicDutyCraftState {
         self.action_kind.is_some() && changed
     }
 
-    /// Sync confirmed real in-craft uses from [`crate::ExpertStateTracker`].
+    /// Sync 2-frame confirmed `_ActionContents` `x/y` numerator (`cur_x`) into this craft.
     ///
-    /// Monotonic uses increment `used_this_craft`, while a speculative zero-CP rollback
-    /// (`uses < self.used_this_craft`) cleanly restores the previous count.
-    pub fn sync_uses_this_craft(&mut self, uses: u8) -> bool {
-        if self.action_kind.is_none() || self.used_this_craft == uses {
+    /// - On first anchor (`start_charges_observed.is_none()`): anchors `start_x = (cur_x + tracker_used).min(recipe_max_charges)`
+    ///   so late anchoring after occlusion never causes `used_this_craft` to regress downward.
+    /// - Once anchored: strictly monotonic non-increasing (`cur_x > prev_cur` is ignored).
+    /// - `cur_x == 0` sets `action_contents_exhausted = true`.
+    /// - Returns `true` if any externally observable state changed.
+    pub fn sync_observed_pool_charges(&mut self, observed: u8) -> bool {
+        if self.action_kind.is_none() {
             return false;
         }
-        self.used_this_craft = uses;
-        true
+        let cur = if observed > self.recipe_max_charges {
+            self.recipe_max_charges
+        } else {
+            observed
+        };
+        let prev_state = *self;
+
+        // Recover cleanly if prior `0` came solely from a false dimming glitch (never from `0/y` OCR).
+        match self.dimmed_snapshot {
+            Some(DimmedFallbackSnapshot::Unanchored) if cur > 0 => {
+                self.start_charges_observed = None;
+                self.observed_pool_remaining = None;
+                self.action_contents_exhausted = false;
+                self.dimmed_snapshot = None;
+            }
+            Some(DimmedFallbackSnapshot::FromAnchored(prev_pool)) => {
+                if cur > prev_pool {
+                    return false;
+                }
+                if cur > 0 {
+                    self.observed_pool_remaining = Some(prev_pool);
+                    self.action_contents_exhausted = false;
+                    self.dimmed_snapshot = None;
+                } else {
+                    // Confirmed `0/y` via OCR permanently replaces the dimming-only snapshot.
+                    self.dimmed_snapshot = None;
+                }
+            }
+            _ => {}
+        }
+
+        match (self.start_charges_observed, self.observed_pool_remaining) {
+            (None, _) => {
+                let start = cur
+                    .saturating_add(self.tracker_used_this_craft)
+                    .min(self.recipe_max_charges);
+                self.start_charges_observed = Some(start);
+                self.observed_pool_remaining = Some(cur);
+                if cur == 0 {
+                    self.action_contents_exhausted = true;
+                }
+                self.dimmed_snapshot = None;
+            }
+            (Some(_), Some(prev_cur)) => {
+                if cur > prev_cur {
+                    return false;
+                }
+                self.observed_pool_remaining = Some(cur);
+                if cur == 0 {
+                    self.action_contents_exhausted = true;
+                    self.dimmed_snapshot = None;
+                }
+            }
+            (Some(_), None) => {
+                self.observed_pool_remaining = Some(cur);
+                if cur == 0 {
+                    self.action_contents_exhausted = true;
+                    self.dimmed_snapshot = None;
+                }
+            }
+        }
+
+        self.recompute_used_this_craft();
+        *self != prev_state
+    }
+
+    /// Sync fallback in-craft uses from [`crate::ExpertStateTracker`].
+    ///
+    /// Always updates `tracker_used_this_craft`, but only changes `used_this_craft` when
+    /// `_ActionContents` `x/y` has not been anchored yet (`start_charges_observed.is_none()`).
+    pub fn sync_uses_this_craft(&mut self, uses: u8) -> bool {
+        if self.action_kind.is_none() {
+            return false;
+        }
+        let prev_used = self.used_this_craft;
+        self.tracker_used_this_craft = uses;
+        self.recompute_used_this_craft();
+        self.used_this_craft != prev_used
     }
 
     /// Commit a 2-frame debounced `_ActionContents` `0.50×` dimming/bright state update.
+    ///
+    /// - When `exhausted == true`: marks `action_contents_exhausted = true`, syncs
+    ///   `observed_pool_remaining = Some(0)` (and anchors `start_charges_observed` if unanchored).
+    /// - When `exhausted == false`: only clears exhaustion if it originated from dimming alone
+    ///   (never drifts upward after a genuine 2-frame `0/y` OCR reading).
     pub fn set_action_contents_exhausted(&mut self, exhausted: bool) -> bool {
-        if self.action_kind.is_none() || self.action_contents_exhausted == exhausted {
+        if self.action_kind.is_none() {
             return false;
         }
-        self.action_contents_exhausted = exhausted;
-        true
+        let prev_state = *self;
+        if exhausted {
+            if !self.action_contents_exhausted {
+                self.action_contents_exhausted = true;
+                match (self.start_charges_observed, self.observed_pool_remaining) {
+                    (None, _) => {
+                        let start = self.tracker_used_this_craft.min(self.recipe_max_charges);
+                        self.start_charges_observed = Some(start);
+                        self.observed_pool_remaining = Some(0);
+                        self.dimmed_snapshot = Some(DimmedFallbackSnapshot::Unanchored);
+                    }
+                    (Some(_), Some(0)) => {}
+                    (Some(_), Some(prev_cur)) => {
+                        self.observed_pool_remaining = Some(0);
+                        self.dimmed_snapshot = Some(DimmedFallbackSnapshot::FromAnchored(prev_cur));
+                    }
+                    (Some(_), None) => {
+                        self.observed_pool_remaining = Some(0);
+                        self.dimmed_snapshot = Some(DimmedFallbackSnapshot::Unanchored);
+                    }
+                }
+                self.recompute_used_this_craft();
+            }
+        } else if self.action_contents_exhausted {
+            match self.dimmed_snapshot {
+                Some(DimmedFallbackSnapshot::Unanchored) => {
+                    self.action_contents_exhausted = false;
+                    self.start_charges_observed = None;
+                    self.observed_pool_remaining = None;
+                    self.dimmed_snapshot = None;
+                    self.recompute_used_this_craft();
+                }
+                Some(DimmedFallbackSnapshot::FromAnchored(prev_cur)) => {
+                    self.action_contents_exhausted = false;
+                    self.observed_pool_remaining = Some(prev_cur);
+                    self.dimmed_snapshot = None;
+                    self.recompute_used_this_craft();
+                }
+                None => {}
+            }
+        }
+        *self != prev_state
+    }
+
+    /// Real-time remaining charges in the in-game mission pool:
+    /// - `0` when `action_kind.is_none()` or `action_contents_exhausted`;
+    /// - `cur.min(recipe_max_charges)` when `_ActionContents` `x/y` has been observed;
+    /// - Fallback `recipe_max_charges.saturating_sub(used_this_craft)` when occluded.
+    #[inline]
+    pub const fn pool_remaining(self) -> u8 {
+        if self.action_kind.is_none() || self.action_contents_exhausted {
+            return 0;
+        }
+        match self.observed_pool_remaining {
+            Some(cur) => {
+                if cur < self.recipe_max_charges {
+                    cur
+                } else {
+                    self.recipe_max_charges
+                }
+            }
+            None => self.recipe_max_charges.saturating_sub(self.used_this_craft),
+        }
+    }
+
+    /// Remaining single-craft user budget:
+    /// - `0` when `action_kind.is_none()`;
+    /// - `per_craft_limit.saturating_sub(used_this_craft)` when `limit_enabled`;
+    /// - `recipe_max_charges.saturating_sub(used_this_craft)` when `!limit_enabled`.
+    #[inline]
+    pub const fn budget_remaining(self) -> u8 {
+        if self.action_kind.is_none() {
+            return 0;
+        }
+        let cap = if self.limit_enabled {
+            self.per_craft_limit
+        } else {
+            self.recipe_max_charges
+        };
+        cap.saturating_sub(self.used_this_craft)
     }
 
     /// Effective per-craft usage cap:
@@ -191,15 +404,13 @@ impl CosmicDutyCraftState {
         }
     }
 
-    /// Unified effective remaining usable charges for this craft (for Overlay / UI / Solver):
-    /// - Returns `0` when `action_kind.is_none()` or `action_contents_exhausted`;
-    /// - Otherwise returns `effective_limit().saturating_sub(used_this_craft)`.
+    /// Unified effective remaining usable charges for this craft (`min(budget_remaining, pool_remaining)`).
+    /// Displayed as read-only `可用 M` in the UI and mirrored to Overlay & Solver.
     #[inline]
     pub const fn effective_remaining(self) -> u8 {
-        if self.action_kind.is_none() || self.action_contents_exhausted {
-            return 0;
-        }
-        self.effective_limit().saturating_sub(self.used_this_craft)
+        let budget = self.budget_remaining();
+        let pool = self.pool_remaining();
+        if budget < pool { budget } else { pool }
     }
 
     /// Binary `0/1` (`LitAs1`) effective usability fed to `ExpertOnlineSolver`.

@@ -571,6 +571,7 @@ pub struct LiveCopilotPipeline {
     need_gcd_baseline_reset: bool,
     recent_casting_ts_ms: Option<u64>,
     duty_availability_pending: Option<(IconAvailabilityState, u8)>,
+    duty_charge_value_pending: Option<(u8, u8)>,
     last_duty_action_mode: DutyActionLayoutMode,
     cosmic_duty_state: CosmicDutyCraftState,
     cosmic_duty_recipe_key: Option<(Option<u32>, Option<CosmicDutyActionKind>, u8)>,
@@ -619,6 +620,7 @@ impl LiveCopilotPipeline {
             need_gcd_baseline_reset: false,
             recent_casting_ts_ms: None,
             duty_availability_pending: None,
+            duty_charge_value_pending: None,
             last_duty_action_mode: DutyActionLayoutMode::Dual,
             cosmic_duty_state: CosmicDutyCraftState::default(),
             cosmic_duty_recipe_key: None,
@@ -655,6 +657,7 @@ impl LiveCopilotPipeline {
         self.cosmic_duty_state = CosmicDutyCraftState::default();
         self.cosmic_duty_recipe_key = None;
         self.duty_availability_pending = None;
+        self.duty_charge_value_pending = None;
     }
 
     fn init_cosmic_duty_budget_for_current_spec(
@@ -667,6 +670,7 @@ impl LiveCopilotPipeline {
             CosmicDutyCraftState::for_spec(spec, limit_enabled, per_craft_limit);
         self.cosmic_duty_recipe_key = Some(Self::cosmic_duty_recipe_key_for_spec(spec));
         self.duty_availability_pending = None;
+        self.duty_charge_value_pending = None;
     }
 
     fn sync_cosmic_duty_budget_with_spec_and_cfg(&mut self, cfg: &SharedWorkerConfig) -> bool {
@@ -1019,6 +1023,7 @@ impl LiveCopilotPipeline {
         self.new_craft_open_streak = 0;
         self.gate_suppressed_until_clear = false;
         self.duty_availability_pending = None;
+        self.duty_charge_value_pending = None;
         self.reset_specialist_availability_state(request_gcd_reset);
         if request_gcd_reset {
             self.need_gcd_baseline_reset = true;
@@ -1470,6 +1475,7 @@ impl LiveCopilotPipeline {
                 self.pending_recipe_name_hint = None;
                 self.pending_duty_action_hint = None;
                 self.duty_availability_pending = None;
+                self.duty_charge_value_pending = None;
                 self.new_craft_open_streak = 0;
                 if self.suspended_closed_frames >= SESSION_CLOSED_CLEAR_STREAK
                     && matches!(
@@ -1890,6 +1896,10 @@ impl LiveCopilotPipeline {
             self.tracker.spec().specialist,
             self.tracker.spec().splendorous_good_bonus,
         );
+        let pre_gcd_dimmed = hotbar_gcd.is_some_and(|g| g.gcd_active);
+        let pre_terminal =
+            self.recipe_initialized && self.tracker.state().is_terminal(self.tracker.spec());
+        let mut confirmed_duty_charges: Option<u8> = None;
         if let Some(ref pinned) = cfg.pinned_spec {
             let same_pinned = self.recipe_initialized
                 && self.tracker.spec().recipe_id == pinned.recipe_id
@@ -1957,6 +1967,7 @@ impl LiveCopilotPipeline {
                     self.locked_recipe_lookup = None;
                     self.clear_recipe_disambiguation();
                     self.duty_availability_pending = None;
+                    self.duty_charge_value_pending = None;
                     reset_observed_cp_debounce();
                     self.session_observed_max_cp = obs
                         .cp
@@ -1971,12 +1982,10 @@ impl LiveCopilotPipeline {
             // 2b. 3 路消歧信号确认（仅在非固定配方、非 GCD 变暗、非终态时推进防抖）：
             //     (a) Synthesis N47 配方标题：单帧高置信 (score>=0.60 && margin>=0.12) 或连续 2 帧一致即锁定；
             //     (b) _ActionContents 任务指令 1：连续 2 帧兼容观测即锁定（单槽无技能 / 双槽图标 + 上限 y）。
-            let pre_gcd_dimmed = hotbar_gcd.is_some_and(|g| g.gcd_active);
-            let pre_terminal =
-                self.recipe_initialized && self.tracker.state().is_terminal(self.tracker.spec());
             let name_hint_updated = self.advance_recipe_name_disambiguation(recipe_title_match);
-            let (duty_hint_updated, _confirmed_duty_charges) = self
+            let (duty_hint_updated, disambig_duty_charges) = self
                 .advance_duty_action_disambiguation(duty_steady_hand, pre_gcd_dimmed, pre_terminal);
+            confirmed_duty_charges = disambig_duty_charges;
             let disambiguation_updated = name_hint_updated || duty_hint_updated;
 
             if matches!(decision, LimitsDecision::Keep { .. })
@@ -2143,6 +2152,22 @@ impl LiveCopilotPipeline {
         if self.sync_cosmic_duty_budget_with_spec_and_cfg(cfg) {
             forced_resolve = true;
         }
+        // Apply 2-frame confirmed disambiguation `x/y` charges immediately (especially when
+        // disambiguation just switched recipes on frame 2, avoiding an extra frame of delay).
+        if let Some(cur) = confirmed_duty_charges
+            && !pre_gcd_dimmed
+            && !pre_terminal
+            && self.cosmic_duty_state.action_kind.is_some()
+            && let Some(d_obs) = duty_steady_hand
+            && d_obs.source != DutySteadyHandObservationSource::SingleSlotLayout
+            && let Some((ocr_cur, ocr_max)) = d_obs.ocr_fraction
+            && ocr_cur == cur
+            && ocr_cur <= ocr_max
+            && ocr_max == self.cosmic_duty_state.recipe_max_charges
+            && self.commit_observed_duty_pool_charges(cur)
+        {
+            forced_resolve = true;
+        }
 
         // 2b. Once recipe is locked, enforce ConditionsFlag candidate masking on condition classification
         //     (so even frame 1 of a newly identified recipe benefits from exact flag masking).
@@ -2249,6 +2274,7 @@ impl LiveCopilotPipeline {
             }
             TurnGatePhase::Casting { since_ms } => {
                 self.duty_availability_pending = None;
+                self.duty_charge_value_pending = None;
                 self.specialist_debouncer.clear_streaks();
                 self.recent_casting_ts_ms = Some(ts_ms);
                 if raw_signal_a {
@@ -2379,6 +2405,7 @@ impl LiveCopilotPipeline {
                     self.settled_cond_divergence_streak = None;
                     self.settled_state_divergence_streak = None;
                     self.duty_availability_pending = None;
+                    self.duty_charge_value_pending = None;
                     self.specialist_debouncer.clear_streaks();
                     self.recent_casting_ts_ms = Some(ts_ms);
                     self.turn_gate = TurnGatePhase::Casting { since_ms: ts_ms };
@@ -3172,8 +3199,30 @@ impl LiveCopilotPipeline {
         }
     }
 
-    /// `_ActionContents` 任务指令 1（宇宙稳手 / 奇迹之材）`0.50×` 亮/暗可用性 2 帧防抖同步
-    /// （GCD 压暗与终态期间严格冻结；不以易抖动的 `x/y` 数字 OCR 覆盖本炉计数）
+    fn commit_observed_duty_pool_charges(&mut self, cur: u8) -> bool {
+        let prev_used = self.cosmic_duty_state.used_this_craft;
+        let prev_rem = self.cosmic_duty_state.effective_remaining();
+        let prev_usable = self.cosmic_duty_state.effective_usable();
+        if !self.cosmic_duty_state.sync_observed_pool_charges(cur) {
+            return false;
+        }
+        if self.cosmic_duty_state.used_this_craft != prev_used
+            || self.cosmic_duty_state.effective_remaining() != prev_rem
+            || self.cosmic_duty_state.effective_usable() != prev_usable
+        {
+            self.reset_solver_search_cache();
+            self.cached_solve = None;
+            self.cached_solve_step = None;
+        }
+        true
+    }
+
+    /// `_ActionContents` 任务指令 1（宇宙稳手 / 奇迹之材）双轨 2 帧防抖同步：
+    /// 1. 主源 `x/y` 充能分子（`duty_charge_value_pending`）：非 GCD、非终态、非单槽且
+    ///    `cur <= max && max == recipe_max_charges` 连续 2 帧一致时，同步实时池余量并按
+    ///    `start_x - cur_x` 单调非增更新本炉已用次数；
+    /// 2. `0.50×` 亮/暗可用性（`duty_availability_pending`）：连续 2 帧确认灰暗 `Disabled`
+    ///    时标记 `action_contents_exhausted = true`（并将池余量同步为 `0`），误判灰暗恢复亮态时可自愈。
     fn update_duty_availability_debounced(
         &mut self,
         duty_steady_hand: Option<DutySteadyHandObservation>,
@@ -3184,30 +3233,73 @@ impl LiveCopilotPipeline {
             self.last_duty_action_mode = d_obs.layout_mode;
             if gcd_dimmed || is_terminal_state || self.cosmic_duty_state.action_kind.is_none() {
                 self.duty_availability_pending = None;
+                self.duty_charge_value_pending = None;
                 return false;
             }
+
+            let mut changed = false;
+
+            // Track 1: 2-frame debounced `x/y` numerator (`cur_x`) primary pool & usage delta
+            let valid_ocr_cur = if d_obs.source != DutySteadyHandObservationSource::SingleSlotLayout
+                && let Some((cur, max)) = d_obs.ocr_fraction
+                && cur <= max
+                && max == self.cosmic_duty_state.recipe_max_charges
+            {
+                Some(cur)
+            } else {
+                None
+            };
+            if let Some(cur) = valid_ocr_cur {
+                let count = match self.duty_charge_value_pending {
+                    Some((prev_cur, n)) if prev_cur == cur => n.saturating_add(1),
+                    _ => 1,
+                };
+                self.duty_charge_value_pending = Some((cur, count));
+                if count >= 2 && self.commit_observed_duty_pool_charges(cur) {
+                    changed = true;
+                }
+            } else {
+                self.duty_charge_value_pending = None;
+            }
+
+            // Track 2: 2-frame debounced `0.50×` dimmed / bright availability state
             let avail = d_obs.effective_availability_state();
             if avail == IconAvailabilityState::Unknown {
                 self.duty_availability_pending = None;
-                return false;
-            }
-            let count = match self.duty_availability_pending {
-                Some((prev, n)) if prev == avail => n.saturating_add(1),
-                _ => 1,
-            };
-            self.duty_availability_pending = Some((avail, count));
-            if count >= 2 {
-                let exhausted = avail == IconAvailabilityState::Disabled;
-                if self
-                    .cosmic_duty_state
-                    .set_action_contents_exhausted(exhausted)
-                {
-                    self.reset_solver_search_cache();
-                    return true;
+            } else {
+                let count = match self.duty_availability_pending {
+                    Some((prev, n)) if prev == avail => n.saturating_add(1),
+                    _ => 1,
+                };
+                self.duty_availability_pending = Some((avail, count));
+                if count >= 2 {
+                    let exhausted = avail == IconAvailabilityState::Disabled;
+                    let prev_used = self.cosmic_duty_state.used_this_craft;
+                    let prev_rem = self.cosmic_duty_state.effective_remaining();
+                    let prev_usable = self.cosmic_duty_state.effective_usable();
+                    if self
+                        .cosmic_duty_state
+                        .set_action_contents_exhausted(exhausted)
+                    {
+                        changed = true;
+                        if self.cosmic_duty_state.used_this_craft != prev_used
+                            || self.cosmic_duty_state.effective_remaining() != prev_rem
+                            || self.cosmic_duty_state.effective_usable() != prev_usable
+                        {
+                            self.reset_solver_search_cache();
+                            self.cached_solve = None;
+                            self.cached_solve_step = None;
+                        }
+                    }
                 }
             }
+
+            return changed;
         } else if gcd_dimmed || is_terminal_state {
             self.duty_availability_pending = None;
+            self.duty_charge_value_pending = None;
+        } else {
+            self.duty_charge_value_pending = None;
         }
         false
     }

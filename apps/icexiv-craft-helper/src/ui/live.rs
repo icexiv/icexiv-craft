@@ -1273,30 +1273,70 @@ fn render_cosmic_duty_limit_row(
                 actions.push(Message::SetCosmicDutyPerCraftLimit(next_limit));
             }
 
-            // 3. Read-only in-craft usage counter (non-interactive plain text, auto-resets on new craft)
+            // 3. Read-only in-craft usage & effective remaining counter
+            //    (`已用 — · 可用 —` when greyed out; `已用 N · 可用 M` when active).
             let disabled_fg = if p.dark {
                 egui::Color32::from_rgb(0x63, 0x6E, 0x7E)
             } else {
                 egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)
             };
-            let (used_text, used_col, used_tip) = if !has_cosmic_duty {
-                (
-                    "已用 —".to_string(),
-                    disabled_fg,
-                    "本炉宇宙技能使用次数（只读，每开新炉自动归零）",
-                )
+            let font_id = egui::FontId::proportional(11.5);
+            let mut job = egui::text::LayoutJob::default();
+            let counter_tip = if !has_cosmic_duty {
+                job.append(
+                    "已用 — · 可用 —",
+                    0.0,
+                    egui::TextFormat::simple(font_id, disabled_fg),
+                );
+                "本炉宇宙技能已用与当前可用次数（只读，每开新炉自动归零）".to_string()
             } else {
-                (
-                    format!("已用 {}", duty_st.used_this_craft),
-                    p.text_secondary,
-                    "本炉已实际施放次数（只读，不可手动修改，每开新炉自动归零）",
-                )
+                let eff_rem = duty_st.effective_remaining();
+                let pool_rem = duty_st.pool_remaining();
+                let budget_rem = duty_st.budget_remaining();
+                let avail_col = if eff_rem > 0 {
+                    p.text
+                } else if duty_st.action_contents_exhausted || pool_rem == 0 {
+                    p.winrate
+                } else {
+                    p.text_muted
+                };
+                job.append(
+                    &format!("已用 {}", duty_st.used_this_craft),
+                    0.0,
+                    egui::TextFormat::simple(font_id.clone(), p.text_secondary),
+                );
+                job.append(
+                    " · ",
+                    0.0,
+                    egui::TextFormat::simple(font_id.clone(), p.text_muted),
+                );
+                job.append(
+                    &format!("可用 {eff_rem}"),
+                    0.0,
+                    egui::TextFormat::simple(font_id, avail_col),
+                );
+                if duty_st.observed_pool_remaining.is_some() {
+                    format!(
+                        "本炉已用 {} 次（依据任务指令栏 x/y 实测）· 局内充能剩余 {}/{} · 本炉限制余量 {} → 当前实际可用 {} 次",
+                        duty_st.used_this_craft,
+                        pool_rem,
+                        duty_st.recipe_max_charges,
+                        budget_rem,
+                        eff_rem,
+                    )
+                } else {
+                    format!(
+                        "本炉已用 {} 次（未读到任务指令栏 x/y，暂由状态追踪兜底）· 局内充能预估 {}/{} · 本炉限制余量 {} → 当前实际可用 {} 次",
+                        duty_st.used_this_craft,
+                        pool_rem,
+                        duty_st.recipe_max_charges,
+                        budget_rem,
+                        eff_rem,
+                    )
+                }
             };
-            ui.add(
-                egui::Label::new(egui::RichText::new(used_text).size(11.5).color(used_col))
-                    .wrap_mode(egui::TextWrapMode::Extend),
-            )
-            .on_hover_text(used_tip);
+            ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend))
+                .on_hover_text(counter_tip);
 
             // 4. Trailing active skill & exhaustion pills (strictly after the fixed-position
             //    controls so Idle / Normal / Cosmic transitions produce 0.0px layout shift).
@@ -1309,8 +1349,9 @@ fn render_cosmic_duty_limit_row(
                 pill_badge(ui, duty_kind.name_cn(), skill_fg, skill_bg);
 
                 if duty_st.action_contents_exhausted {
-                    pill_badge(ui, "局内已耗尽", p.text_muted, p.surface_alt)
-                        .on_hover_text("检测到游戏内任务技能图标变暗（0.50×），暂不推荐该技能");
+                    pill_badge(ui, "局内已耗尽", p.winrate, p.winrate_soft).on_hover_text(
+                        "检测到游戏内任务技能充能已耗尽（0/y 或图标变暗），当前实际可用 0 次",
+                    );
                 }
             }
         },

@@ -1870,3 +1870,215 @@ fn duty_action_left_slot_icon_classification_and_multi_candidate_max_charges() {
     assert_eq!(obs_single.observed_charges, Some(0));
     assert_eq!(obs_single.detected_icon_kind, DutyActionIconKind::Unknown);
 }
+
+#[test]
+fn duty_action_dx11_bottom_aligned_badge_and_top_margin_neighbor_border_regression() {
+    use ffprofile::{DutyActionLayoutMode, PixelRect};
+    use image::{Rgba, RgbaImage};
+    use vision::{
+        DutySteadyHandObservationSource, IconAvailabilityState,
+        detect_duty_action_charges_for_candidates,
+    };
+
+    // Real DX11 1.50x `_ActionContents` (270x180 widget, 72x72 slots)
+    let scale = 1.50f32;
+    let wx = 80.0f32;
+    let wy = 60.0f32;
+    let widget = PixelRect::new(wx, wy, 180.0 * scale, 120.0 * scale);
+
+    let draw_slot = |img: &mut RgbaImage, lx: f32, ly: f32, dimmed: bool| -> (u32, u32, u32, u32) {
+        let sx = (wx + lx * scale).round() as u32;
+        let sy = (wy + ly * scale).round() as u32;
+        let sw = (48.0 * scale).round() as u32;
+        let sh = (48.0 * scale).round() as u32;
+        for dy in 0..sh {
+            for dx in 0..sw {
+                let border = dx < 5 || dx + 5 >= sw || dy < 5 || dy + 5 >= sh;
+                let px = if border {
+                    if dimmed {
+                        Rgba([144, 124, 80, 255])
+                    } else {
+                        Rgba([228, 192, 98, 255])
+                    }
+                } else if dimmed {
+                    if (dx + dy) % 7 < 4 {
+                        Rgba([88, 72, 53, 255])
+                    } else {
+                        Rgba([54, 44, 32, 255])
+                    }
+                } else if (dx + dy) % 7 < 4 {
+                    Rgba([178, 144, 106, 255])
+                } else {
+                    Rgba([108, 88, 64, 255])
+                };
+                img.put_pixel(sx + dx, sy + dy, px);
+            }
+        }
+        (sx, sy, sw, sh)
+    };
+
+    // High-contrast neighboring panel bottom border overlapping `_ActionContents` top margin y=[4..16]
+    let draw_top_neighbor_border = |img: &mut RgbaImage| {
+        let x0 = (wx + 20.0 * scale).round() as u32;
+        let x1 = (wx + 160.0 * scale).round() as u32;
+        let y0 = (wy + 3.0 * scale).round() as u32;
+        let y1 = (wy + 18.0 * scale).round() as u32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let stripe = if ((x + y) / 2) % 2 == 0 { 220 } else { 42 };
+                img.put_pixel(x, y, Rgba([stripe, stripe.saturating_sub(15), 40, 255]));
+            }
+        }
+    };
+
+    // Crisp 8x12 outlined digits extending down to y = 0.985 of the slot (matching real CN 7.55 DX11),
+    // which previously lost the bottom bar of `2` under the old [0.42..0.95, 0.65..0.93] crop.
+    const G0: &[&str] = &[
+        "..####..", ".##..##.", "##....##", "##....##", "##....##", "##....##", "##....##",
+        "##....##", "##....##", "##....##", ".##..##.", "..####..",
+    ];
+    const G1: &[&str] = &[
+        "...##...", "..###...", ".####...", "...##...", "...##...", "...##...", "...##...",
+        "...##...", "...##...", "...##...", "...##...", ".######.",
+    ];
+    const G2: &[&str] = &[
+        ".######.", "##....##", "......##", "......##", ".....##.", "....##..", "...##...",
+        "..##....", ".##.....", "##......", "########", "########",
+    ];
+    const G3: &[&str] = &[
+        ".######.", "##....##", "......##", "......##", "...####.", "......##", "......##",
+        "......##", "##....##", "##....##", ".######.", "..####..",
+    ];
+    const G4: &[&str] = &[
+        ".....##.", "....###.", "...####.", "..##.##.", ".##..##.", "##...##.", "########",
+        "########", ".....##.", ".....##.", ".....##.", ".....##.",
+    ];
+    const GSLASH: &[&str] = &[
+        "......##", "......##", ".....##.", ".....##.", "....##..", "....##..", "...##...",
+        "...##...", "..##....", "..##....", ".##.....", "##......",
+    ];
+
+    let glyph_for = |d: u8| -> &'static [&'static str] {
+        match d {
+            0 => G0,
+            1 => G1,
+            2 => G2,
+            3 => G3,
+            _ => G4,
+        }
+    };
+
+    let draw_bottom_aligned_fraction =
+        |img: &mut RgbaImage, sx: u32, sy: u32, sw: u32, sh: u32, cur: u8, max: u8| {
+            let glyphs = [glyph_for(cur), GSLASH, glyph_for(max)];
+            // Place at [0.49..0.94, 0.78..0.985]: old crop stopping at y=0.93 slices off the base of `2`!
+            let base_x = sx + (sw * 49) / 100;
+            let base_y = sy + (sh * 78) / 100;
+            for (gi, g) in glyphs.iter().enumerate() {
+                let gx0 = base_x + (gi as u32) * 10;
+                for (y, row) in g.iter().enumerate() {
+                    for (x, b) in row.bytes().enumerate() {
+                        if b == b'#' {
+                            for oy in -1i32..=1 {
+                                for ox in -1i32..=1 {
+                                    let px = (gx0 + x as u32) as i32 + ox;
+                                    let py = (base_y + y as u32) as i32 + oy;
+                                    if px >= 0 && py >= 0 {
+                                        img.put_pixel(
+                                            px as u32,
+                                            py as u32,
+                                            Rgba([18, 18, 22, 255]),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (y, row) in g.iter().enumerate() {
+                    for (x, b) in row.bytes().enumerate() {
+                        if b == b'#' {
+                            img.put_pixel(
+                                gx0 + x as u32,
+                                base_y + y as u32,
+                                Rgba([248, 248, 250, 255]),
+                            );
+                        }
+                    }
+                }
+            }
+        };
+
+    // 1. Bottom-aligned `2/2`, `1/2`, `0/2` (dimmed), `4/4`, `3/4` with noisy top neighbor border
+    for (cur, max, dimmed) in [
+        (2u8, 2u8, false),
+        (1, 2, false),
+        (0, 2, true),
+        (4, 4, false),
+        (3, 4, false),
+    ] {
+        let mut img = RgbaImage::from_pixel(460, 320, Rgba([34, 38, 44, 255]));
+        draw_top_neighbor_border(&mut img);
+        let (sx, sy, sw, sh) = draw_slot(&mut img, 38.0, 26.0, dimmed);
+        draw_slot(&mut img, 93.0, 26.0, false);
+        draw_bottom_aligned_fraction(&mut img, sx, sy, sw, sh, cur, max);
+
+        let obs = detect_duty_action_charges_for_candidates(
+            &img,
+            widget,
+            &[(Action::StellarSteadyHand, max)],
+            DutyActionLayoutMode::Single, // deliberately wrong prior to prove visual Dual detection!
+            255,
+            None,
+            None,
+        );
+        assert_eq!(
+            obs.layout_mode,
+            DutyActionLayoutMode::Dual,
+            "{cur}/{max}: must detect Dual despite noisy top margin"
+        );
+        assert!(
+            obs.layout_confidence >= 0.70,
+            "{cur}/{max}: Dual confidence must stay >= 0.70 with noisy top margin, got {:.2}",
+            obs.layout_confidence
+        );
+        assert_eq!(
+            obs.source,
+            DutySteadyHandObservationSource::ChargeFractionOcr,
+            "{cur}/{max}: must hit ChargeFractionOcr: {obs:?}"
+        );
+        assert_eq!(
+            obs.ocr_fraction,
+            Some((cur, max)),
+            "{cur}/{max}: exact fraction mismatch: {obs:?}"
+        );
+        assert_eq!(obs.observed_charges, Some(cur));
+        if dimmed {
+            assert_eq!(obs.availability_state, IconAvailabilityState::Disabled);
+        } else {
+            assert_eq!(obs.availability_state, IconAvailabilityState::Bright);
+        }
+    }
+
+    // 2. Dimmed dual-slot with no readable digits + noisy top margin -> still hits GreyedOutIcon
+    let mut dim_img = RgbaImage::from_pixel(460, 320, Rgba([34, 38, 44, 255]));
+    draw_top_neighbor_border(&mut dim_img);
+    draw_slot(&mut dim_img, 38.0, 26.0, true);
+    draw_slot(&mut dim_img, 93.0, 26.0, false);
+    let obs_dim = detect_duty_action_charges_for_candidates(
+        &dim_img,
+        widget,
+        &[(Action::StellarSteadyHand, 2)],
+        DutyActionLayoutMode::Single,
+        255,
+        None,
+        None,
+    );
+    assert_eq!(obs_dim.layout_mode, DutyActionLayoutMode::Dual);
+    assert!(obs_dim.layout_confidence >= 0.65);
+    assert_eq!(
+        obs_dim.source,
+        DutySteadyHandObservationSource::GreyedOutIcon
+    );
+    assert_eq!(obs_dim.observed_charges, Some(0));
+}

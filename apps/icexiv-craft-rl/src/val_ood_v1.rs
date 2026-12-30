@@ -1470,6 +1470,9 @@ pub struct ValOodReport {
     /// Process peak RSS (`VmHWM`) in MiB captured at report aggregation time.
     #[serde(default)]
     pub peak_rss_mib: f64,
+    /// Per-episode outcomes sorted by `case_index` for exact same-seed Paired W/L analysis.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<ValOodEpisodeOutcome>,
 }
 
 fn aggregate_slice(label: &str, items: &[&ValOodEpisodeOutcome]) -> ValOodBucketMetrics {
@@ -1600,6 +1603,8 @@ pub fn aggregate_val_ood_report(outcomes: &[ValOodEpisodeOutcome], wall_secs: f6
         0.0
     };
     let peak_rss_mib = read_peak_rss_mib();
+    let mut sorted_outcomes = outcomes.to_vec();
+    sorted_outcomes.sort_by_key(|o| o.case_index);
     ValOodReport {
         overall,
         buckets,
@@ -1607,6 +1612,7 @@ pub fn aggregate_val_ood_report(outcomes: &[ValOodEpisodeOutcome], wall_secs: f6
         wall_secs,
         sims_per_sec,
         peak_rss_mib,
+        outcomes: sorted_outcomes,
     }
 }
 

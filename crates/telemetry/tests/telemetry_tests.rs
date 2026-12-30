@@ -2521,3 +2521,81 @@ fn export_jsonl_skips_corrupt_and_future_trace_rows_without_aborting() {
         assert_eq!(rec.steps.len(), 4);
     }
 }
+
+#[test]
+fn dropping_telemetry_manager_never_blocks_caller_thread_while_upload_stalled() {
+    let db = Arc::new(HistoryDb::open_in_memory().expect("open in-memory db"));
+    let unlimited = RetentionPolicy {
+        enabled: true,
+        max_days: None,
+        max_mb: None,
+    };
+    db.insert_completed_session(
+        &sample_new_session("drop_nonblocking_1", 1_770_000_000, 1),
+        HistoryOutcome::Completed,
+        1_770_000_030,
+        &sample_history_steps(3, 1),
+        11250,
+        31520,
+        3,
+        &unlimited,
+    )
+    .expect("insert pending session");
+
+    // Local TCP server that accepts a connection and stalls until released so the
+    // background `telemetry-sync` thread is actively blocked inside `reqwest::blocking`.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stall server");
+    let addr = listener.local_addr().expect("local_addr");
+    let accepted = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let accepted_bg = Arc::clone(&accepted);
+    let release_bg = Arc::clone(&release);
+
+    let server_handle = thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            accepted_bg.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !release_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            drop(stream);
+        }
+    });
+
+    let mgr = TelemetryManager::new(
+        Arc::clone(&db),
+        TelemetryConfig {
+            opt_in: true,
+            endpoint_override: Some(format!("http://{addr}/api/telemetry")),
+            allow_insecure_http: true,
+            connect_timeout: Duration::from_secs(2),
+            request_timeout: Duration::from_secs(5),
+            ..TelemetryConfig::default()
+        },
+    )
+    .expect("create TelemetryManager");
+
+    mgr.trigger_background_flush();
+
+    let wait_accept = Instant::now();
+    while !accepted.load(Ordering::Acquire) && wait_accept.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        accepted.load(Ordering::Acquire),
+        "telemetry-sync must connect to local stall server"
+    );
+
+    // Dropping TelemetryManager on the caller thread must return immediately without joining
+    // any internal reqwest/Tokio runtime thread.
+    let drop_start = Instant::now();
+    drop(mgr);
+    let drop_elapsed = drop_start.elapsed();
+    assert!(
+        drop_elapsed < Duration::from_millis(200),
+        "dropping TelemetryManager must be non-blocking (took {drop_elapsed:?})"
+    );
+
+    release.store(true, Ordering::Release);
+    let _ = server_handle.join();
+}

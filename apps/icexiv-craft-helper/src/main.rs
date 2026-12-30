@@ -605,13 +605,32 @@ impl DesktopApp {
         }
         if !self.exit_for_update_dispatched {
             self.exit_for_update_dispatched = true;
+            // Arm the fallback watchdog before any teardown so an unexpected hang can never
+            // leave the old process stuck alive after the new version was launched.
+            spawn_update_exit_watchdog();
             self.state.prepare_for_exit();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            // Do NOT send `ViewportCommand::Visible(false)` here: on Windows `ShowWindow(SW_HIDE)`
+            // suppresses subsequent `WM_PAINT` redraws so `ViewportCommand::Close` is never processed
+            // cleanly on the next frame.
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             ctx.request_repaint();
-            spawn_update_exit_watchdog();
         }
         true
+    }
+
+    fn cancel_close_if_applying(&mut self, ctx: &egui::Context) -> bool {
+        if !self.state.should_exit_for_update
+            && matches!(
+                self.state.updater_state,
+                crate::state::UpdaterUiState::Applying { .. }
+            )
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.state.set_notice("正在替换程序，请稍候…");
+            return true;
+        }
+        false
     }
 }
 
@@ -633,6 +652,7 @@ impl eframe::App for DesktopApp {
             });
             return;
         }
+        let _ = self.cancel_close_if_applying(ctx);
         ui::show(ctx, &mut self.state);
         let _ = self.dispatch_update_exit_if_needed(ctx);
     }
@@ -15515,7 +15535,7 @@ mod tests {
     }
 
     #[test]
-    fn desktop_app_update_exit_dispatches_hide_and_close_once_and_applying_ui_renders() {
+    fn desktop_app_update_exit_close_without_hide_and_applying_cancels_close() {
         let mut s = AppState::audit_live_state(false, false);
         s.updater_state = state::UpdaterUiState::Applying {
             version: "v0.1.4".to_string(),
@@ -15534,7 +15554,80 @@ mod tests {
             "Applying UI must show disabled applying status text"
         );
 
-        // DesktopApp::dispatch_update_exit_if_needed sends Visible(false) + Close once.
+        // RelaunchFailed state renders cleanly in Settings -> Model & Update tab and Update Card.
+        s.updater_state = state::UpdaterUiState::RelaunchFailed {
+            version: "v0.1.4".to_string(),
+            plan: updater::RelaunchPlan {
+                executable: PathBuf::from("/tmp/icexiv-craft-helper"),
+                args: vec!["--updated-from".to_string(), "0.1.3".to_string()],
+            },
+            error: "permission denied".to_string(),
+        };
+        assert!(s.has_app_update());
+        assert!(s.has_pending_update());
+        let (_, out_rf) = render_audit::render_state_to_image(&mut s, 1180, 820);
+        let texts_rf = render_audit::collect_text_shapes(&out_rf);
+        assert!(
+            texts_rf
+                .iter()
+                .any(|t| t.text.contains("新版本已替换完成") && t.text.contains("自动启动失败")),
+            "RelaunchFailed UI must explain disk swap succeeded and auto-relaunch failed"
+        );
+        assert!(
+            texts_rf.iter().any(|t| t.text == "重试启动"),
+            "RelaunchFailed UI must offer retry relaunch action"
+        );
+
+        // Applying state must intercept ViewportEvent::Close with ViewportCommand::CancelClose.
+        let ctx_close = egui::Context::default();
+        let mut app_close = DesktopApp {
+            state: AppState::new_isolated(None),
+            last_theme: ThemeMode::Light,
+            exit_for_update_dispatched: false,
+        };
+        app_close.state.updater_state = state::UpdaterUiState::Applying {
+            version: "v0.1.4".to_string(),
+        };
+        let mut close_input = egui::RawInput::default();
+        close_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let close_out = ctx_close.run(close_input.clone(), |ctx| {
+            assert!(app_close.cancel_close_if_applying(ctx));
+        });
+        let close_cmds = &close_out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .commands;
+        assert!(
+            close_cmds.contains(&egui::ViewportCommand::CancelClose),
+            "Applying state must emit CancelClose when close is requested: {close_cmds:?}"
+        );
+        assert_eq!(
+            app_close.state.notice_banner.as_deref(),
+            Some("正在替换程序，请稍候…")
+        );
+
+        // Non-Applying states must not intercept user close requests.
+        app_close.state.updater_state = state::UpdaterUiState::Idle;
+        let idle_close_out = ctx_close.run(close_input, |ctx| {
+            assert!(!app_close.cancel_close_if_applying(ctx));
+        });
+        let idle_cmds = &idle_close_out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .commands;
+        assert!(
+            !idle_cmds.contains(&egui::ViewportCommand::CancelClose),
+            "Idle state must not emit CancelClose: {idle_cmds:?}"
+        );
+
+        // DesktopApp::dispatch_update_exit_if_needed sends Close once and NEVER Visible(false).
         let ctx = egui::Context::default();
         let mut app = DesktopApp {
             state: AppState::new_isolated(None),
@@ -15557,8 +15650,8 @@ mod tests {
             .expect("root viewport output")
             .commands;
         assert!(
-            cmds.contains(&egui::ViewportCommand::Visible(false)),
-            "update exit must immediately hide old window: {cmds:?}"
+            !cmds.contains(&egui::ViewportCommand::Visible(false)),
+            "update exit must NOT send Visible(false) (suppresses WM_PAINT on Windows): {cmds:?}"
         );
         assert!(
             cmds.contains(&egui::ViewportCommand::Close),
@@ -15601,8 +15694,10 @@ mod tests {
 
         // 2. Round-trip every variant cleanly
         for variant in CosmicDutyActionPerCraftLimit::ALL {
-            let mut cfg = AppConfig::default();
-            cfg.cosmic_duty_per_craft_limit = variant;
+            let cfg = AppConfig {
+                cosmic_duty_per_craft_limit: variant,
+                ..AppConfig::default()
+            };
             cfg.save_to(&path).expect("save config");
             let (reloaded, orig, w) = AppConfig::load_from_with_status(&path);
             assert_eq!(orig, config::ConfigLoadOrigin::Loaded);

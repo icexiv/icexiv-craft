@@ -1922,12 +1922,13 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                     UpdaterUiState::Checking
                         | UpdaterUiState::Downloading { .. }
                         | UpdaterUiState::Applying { .. }
+                        | UpdaterUiState::RelaunchFailed { .. }
                 );
                 if busy {
-                    let label = if matches!(state.updater_state, UpdaterUiState::Applying { .. }) {
-                        "正在更新…"
-                    } else {
-                        "检查中…"
+                    let label = match state.updater_state {
+                        UpdaterUiState::Applying { .. } => "正在更新…",
+                        UpdaterUiState::RelaunchFailed { .. } => "待重启",
+                        _ => "检查中…",
                     };
                     let _ = disabled_button(ui, label, p);
                 } else if secondary_button(ui, "检查更新", p).clicked() {
@@ -2140,6 +2141,42 @@ fn updater_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut V
                         p.progress_soft,
                     );
                     let _ = disabled_button(ui, "正在替换并重启…", p);
+                });
+            }
+            UpdaterUiState::RelaunchFailed {
+                version,
+                plan,
+                error,
+            } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+                    pill_badge(
+                        ui,
+                        &format!("{} 已替换 · 自动启动失败", format_ui_version(version)),
+                        p.danger,
+                        p.danger_soft,
+                    );
+                    if state.sim_mode {
+                        let _ = disabled_button(ui, "重试启动", p);
+                    } else if primary_button(ui, "重试启动", p).clicked() {
+                        actions.push(Message::ConfirmApplyStagedUpdate);
+                    }
+                    if let Some(dir) = plan.executable.parent()
+                        && secondary_button(ui, "打开程序目录", p).clicked()
+                    {
+                        actions.push(Message::OpenDirectory(dir.to_path_buf()));
+                    }
+                });
+                ui.add_space(6.0);
+                danger_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "新版本已替换完成，自动启动失败：{error}，请点击重试启动或手动重新打开"
+                        ))
+                        .size(12.0)
+                        .color(p.danger),
+                    );
                 });
             }
             UpdaterUiState::ManualOnly { version, reason } => {

@@ -53,7 +53,7 @@ use telemetry::{
 use updater::{
     BuildIdentity, ChannelRelease, Distribution, MirrorSource as UpdaterMirror, PlatformAsset,
     RelaunchPlan, StagedUpdate, UpdateAvailable, UpdateChannel, UpdateCheckOutcome, Updater,
-    UpdaterConfig, UpdaterError, apply_staged_with_config, current_platform_key,
+    UpdaterConfig, UpdaterError, apply_staged_with_config, current_platform_key, spawn_relaunch,
 };
 use vision::{
     ActionDispatch, CharacterStatsReading, ExpBarReading, SkillDispatchTable, SynthesisObservation,
@@ -690,6 +690,11 @@ pub enum UpdaterUiState {
     Applying {
         version: String,
     },
+    RelaunchFailed {
+        version: String,
+        plan: RelaunchPlan,
+        error: String,
+    },
     ManualOnly {
         version: String,
         reason: String,
@@ -1130,6 +1135,7 @@ pub struct AppState {
     pub confirm_apply_update: bool,
     pub apply_update_error: Option<(String, Option<PathBuf>)>,
     pub should_exit_for_update: bool,
+    update_apply_was_monitoring: bool,
     // Background async network tasks (manifest / model download / updater)
     net_tx: Sender<NetEvent>,
     net_rx: Receiver<NetEvent>,
@@ -1453,6 +1459,7 @@ impl AppState {
             confirm_apply_update: false,
             apply_update_error: None,
             should_exit_for_update: false,
+            update_apply_was_monitoring: false,
             net_tx,
             net_rx,
             manifest_refreshing: false,
@@ -1976,15 +1983,17 @@ impl AppState {
     /// Flush pending config writes and send shutdown signals to all background subsystems
     /// (`runtime`, `overlay_backend`, `local_api_server`) before process exit.
     ///
-    /// Idempotent and bounded: safe to invoke both when dispatching auto-update exit and
-    /// again from `eframe::App::on_exit`.
+    /// Idempotent and bounded: safe to invoke both before relaunching the updated binary,
+    /// when dispatching auto-update exit, and again from `eframe::App::on_exit`.
+    /// Deliberately suppresses launching background `telemetry-sync` uploads during exit
+    /// so no new thread competes for `history.db` right as the process terminates.
     pub fn prepare_for_exit(&mut self) {
         self.flush_pending_config_save();
         if !self.sim_mode {
             let final_updates = self.runtime.stop_worker();
             for upd in final_updates {
                 if let RuntimeUpdate::SessionDisconnected(tr) = upd {
-                    self.apply_session_disconnect(*tr);
+                    self.apply_session_disconnect_with_options(*tr, false, false);
                 }
             }
             self.live.monitoring = false;
@@ -1996,8 +2005,22 @@ impl AppState {
         }
     }
 
+    /// True while an in-place binary replacement is running, has already swapped the binary
+    /// on disk awaiting relaunch retry, or the app is exiting for the relaunched version.
+    pub fn is_update_apply_or_relaunch_locked(&self) -> bool {
+        self.should_exit_for_update
+            || matches!(
+                self.updater_state,
+                UpdaterUiState::Applying { .. } | UpdaterUiState::RelaunchFailed { .. }
+            )
+    }
+
     /// Start background read-only FF14 window monitoring & real-time solver thread.
     pub fn start_monitoring(&mut self) {
+        if self.is_update_apply_or_relaunch_locked() {
+            self.set_notice("正在应用更新，暂无法启动监控。");
+            return;
+        }
         if self.sim_mode {
             self.live.monitoring = true;
             return;
@@ -2134,6 +2157,7 @@ impl AppState {
             | UpdaterUiState::Downloading { version, .. }
             | UpdaterUiState::Staged { version, .. }
             | UpdaterUiState::Applying { version }
+            | UpdaterUiState::RelaunchFailed { version, .. }
             | UpdaterUiState::ManualOnly { version, .. } => Some(version.clone()),
             _ => None,
         }
@@ -2146,6 +2170,7 @@ impl AppState {
                 | UpdaterUiState::Downloading { .. }
                 | UpdaterUiState::Staged { .. }
                 | UpdaterUiState::Applying { .. }
+                | UpdaterUiState::RelaunchFailed { .. }
                 | UpdaterUiState::ManualOnly { .. }
         )
     }
@@ -2381,6 +2406,7 @@ impl AppState {
             | UpdaterUiState::Downloading { version, .. }
             | UpdaterUiState::Staged { version, .. }
             | UpdaterUiState::Applying { version }
+            | UpdaterUiState::RelaunchFailed { version, .. }
             | UpdaterUiState::ManualOnly { version, .. } => Some(
                 crate::changelog::format_update_card_title(version, None, None),
             ),
@@ -3073,7 +3099,16 @@ impl AppState {
     }
 
     pub fn apply_session_disconnect(&mut self, tr: SessionTransition) {
-        self.execute_session_persist_ops(&tr.persist_ops);
+        self.apply_session_disconnect_with_options(tr, true, true);
+    }
+
+    fn apply_session_disconnect_with_options(
+        &mut self,
+        tr: SessionTransition,
+        notify_telemetry: bool,
+        sync_overlay: bool,
+    ) {
+        self.execute_session_persist_ops_inner(&tr.persist_ops, notify_telemetry);
         self.live.session_phase = tr.snapshot.phase;
         self.live.is_crafting = false;
         self.live.recipe_identified = false;
@@ -3081,7 +3116,9 @@ impl AppState {
         self.live.settling_detail = None;
         self.live.terminal_outcome = None;
         self.live.recommendations.clear();
-        self.sync_live_overlay_if_enabled();
+        if sync_overlay {
+            self.sync_live_overlay_if_enabled();
+        }
     }
 
     /// Display path for local SQLite history database in Settings (never hardcoded Linux paths).
@@ -4182,6 +4219,9 @@ impl AppState {
     }
 
     fn start_local_api(&mut self) {
+        if self.is_update_apply_or_relaunch_locked() {
+            return;
+        }
         match LocalApiServer::start(self.config.local_api_port) {
             Ok(server) => {
                 let addr = server.bound_addr();
@@ -4913,7 +4953,9 @@ impl AppState {
                 }
             }
             Message::ToggleLocalApi(enable) => {
-                if enable {
+                if enable && self.is_update_apply_or_relaunch_locked() {
+                    self.set_notice("正在应用更新，暂无法开启本地 API。");
+                } else if enable {
                     self.start_local_api();
                     self.persist_config();
                 } else {
@@ -5048,6 +5090,8 @@ impl AppState {
             Message::RequestApplyStagedUpdate => {
                 if self.sim_mode {
                     self.set_error_notice("沙盒模式不执行程序替换。");
+                } else if matches!(self.updater_state, UpdaterUiState::RelaunchFailed { .. }) {
+                    self.execute_apply_staged_update();
                 } else if self.staged_update.is_some() {
                     self.confirm_apply_update = true;
                     self.apply_update_error = None;
@@ -5639,6 +5683,14 @@ impl AppState {
     /// Execute ordered [`SessionPersistOp`] instructions produced by the single-source-of-truth
     /// `CraftSessionMachine` against `self.history_db` (zero cross-timeout/cross-restart stitching).
     pub fn execute_session_persist_ops(&mut self, ops: &[SessionPersistOp]) {
+        self.execute_session_persist_ops_inner(ops, true);
+    }
+
+    fn execute_session_persist_ops_inner(
+        &mut self,
+        ops: &[SessionPersistOp],
+        notify_telemetry: bool,
+    ) {
         if ops.is_empty() || !self.config.history_enabled {
             return;
         }
@@ -5753,7 +5805,7 @@ impl AppState {
         if touched_db {
             self.refresh_history_cache();
         }
-        if finalized_any {
+        if finalized_any && notify_telemetry {
             self.telemetry.notify_session_finalized();
         }
     }
@@ -5945,9 +5997,7 @@ impl AppState {
 
     /// Spawn a non-blocking background thread to check for application updates.
     pub fn spawn_update_check(&mut self, silent: bool, delay: Option<Duration>) {
-        if self.should_exit_for_update
-            || matches!(self.updater_state, UpdaterUiState::Applying { .. })
-        {
+        if self.is_update_apply_or_relaunch_locked() {
             return;
         }
         if !silent && matches!(self.updater_state, UpdaterUiState::Checking) {
@@ -5983,11 +6033,8 @@ impl AppState {
 
     /// Spawn a non-blocking background thread to download and stage the update archive.
     pub fn spawn_download_update(&mut self) {
-        if self.should_exit_for_update
-            || matches!(
-                self.updater_state,
-                UpdaterUiState::Downloading { .. } | UpdaterUiState::Applying { .. }
-            )
+        if self.is_update_apply_or_relaunch_locked()
+            || matches!(self.updater_state, UpdaterUiState::Downloading { .. })
         {
             return;
         }
@@ -6116,6 +6163,10 @@ impl AppState {
 
     /// Stop background services, flush pending config, and asynchronously apply the verified
     /// staged update on a dedicated worker thread so the UI message pump never blocks.
+    ///
+    /// When disk replacement already succeeded and only launching the new executable failed
+    /// (`UpdaterUiState::RelaunchFailed`), retries `updater::spawn_relaunch(&plan)` directly
+    /// without re-running binary replacement.
     pub fn execute_apply_staged_update(&mut self) {
         if self.should_exit_for_update
             || matches!(self.updater_state, UpdaterUiState::Applying { .. })
@@ -6125,6 +6176,11 @@ impl AppState {
         self.confirm_apply_update = false;
         if self.sim_mode {
             self.set_error_notice("沙盒模式不执行程序替换。");
+            return;
+        }
+        if let UpdaterUiState::RelaunchFailed { version, plan, .. } = self.updater_state.clone() {
+            self.apply_update_error = None;
+            self.launch_replaced_update_plan(version, plan);
             return;
         }
         let Some(staged) = self.staged_update.clone() else {
@@ -6138,14 +6194,15 @@ impl AppState {
             _ => staged.version.clone(),
         };
 
-        // Perform lightweight flush & service teardown before replacing the binary or spawning
-        // the new version (releases capture/overlay workers and local API TCP port).
+        // Record monitoring state so a failed disk swap can cleanly restore it.
+        // `stop_monitoring()` pauses the overlay host without shutting it down so recovery
+        // remains intact until the binary replacement actually succeeds.
+        self.update_apply_was_monitoring = self.live.monitoring;
         self.flush_pending_config_save();
         self.stop_monitoring();
         if let Some(srv) = self.local_api_server.take() {
             srv.shutdown();
         }
-        self.push_worker_config();
 
         self.updater_state = UpdaterUiState::Applying {
             version: version.clone(),
@@ -6176,30 +6233,74 @@ impl AppState {
             let msg = format!("无法启动更新线程：{err}");
             self.apply_update_error = Some((msg.clone(), fallback_dir));
             self.set_error_notice(msg);
-            if self.config.local_api_enabled
-                && self.local_api_server.is_none()
-                && !self.sim_mode
-                && !self.isolated_mode
-            {
-                self.start_local_api();
-            }
+            self.restore_services_after_failed_update_apply();
         }
     }
 
-    fn spawn_relaunched_process(plan: &RelaunchPlan) -> std::io::Result<std::process::Child> {
-        let mut cmd = std::process::Command::new(&plan.executable);
-        cmd.args(&plan.args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        #[cfg(target_os = "windows")]
+    fn restore_services_after_failed_update_apply(&mut self) {
+        if self.config.local_api_enabled
+            && self.local_api_server.is_none()
+            && !self.sim_mode
+            && !self.isolated_mode
         {
-            use std::os::windows::process::CommandExt;
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+            self.start_local_api();
         }
-        cmd.spawn()
+        let was_monitoring = std::mem::take(&mut self.update_apply_was_monitoring);
+        if was_monitoring && !self.live.monitoring {
+            self.start_monitoring();
+        }
+    }
+
+    fn launch_replaced_update_plan(&mut self, version: String, plan: RelaunchPlan) {
+        self.update_apply_was_monitoring = false;
+        let fallback_dir = plan
+            .executable
+            .parent()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                self.staged_update
+                    .as_ref()
+                    .and_then(|s| s.archive_path.parent().map(Path::to_path_buf))
+            });
+        if self.isolated_mode {
+            self.flush_pending_config_save();
+            self.updater_state = UpdaterUiState::Staged {
+                version,
+                sha256_verified: true,
+            };
+            self.set_notice(format!(
+                "更新替换已就绪（隔离模式跳过实际重启：{}）",
+                plan.executable.display()
+            ));
+            return;
+        }
+        // Complete full teardown (config flush, worker stop without telemetry, overlay shutdown,
+        // local API port release) BEFORE launching the new process so it starts cleanly.
+        self.prepare_for_exit();
+        match spawn_relaunch(&plan) {
+            Ok(()) => {
+                self.apply_update_error = None;
+                self.should_exit_for_update = true;
+                self.set_notice("正在重启至新版本…");
+            }
+            Err(err) => {
+                let err_detail = match err {
+                    UpdaterError::ApplyFailed(inner) => inner,
+                    other => other.to_string(),
+                };
+                let msg = format!(
+                    "新版本已替换完成，自动启动失败：{err_detail}，请点击重试启动或手动重新打开"
+                );
+                self.updater_state = UpdaterUiState::RelaunchFailed {
+                    version,
+                    plan,
+                    error: err_detail,
+                };
+                self.update_card_force_open = true;
+                self.apply_update_error = Some((msg.clone(), fallback_dir));
+                self.set_error_notice(msg);
+            }
+        }
     }
 
     /// Drain completed/in-progress async network events without blocking the UI thread.
@@ -6426,7 +6527,8 @@ impl AppState {
                 NetEvent::UpdateApplyFinished(result) => {
                     let version = match &self.updater_state {
                         UpdaterUiState::Applying { version }
-                        | UpdaterUiState::Staged { version, .. } => version.clone(),
+                        | UpdaterUiState::Staged { version, .. }
+                        | UpdaterUiState::RelaunchFailed { version, .. } => version.clone(),
                         _ => self
                             .staged_update
                             .as_ref()
@@ -6439,42 +6541,7 @@ impl AppState {
                         .and_then(|s| s.archive_path.parent().map(Path::to_path_buf));
                     match result {
                         Ok(plan) => {
-                            self.flush_pending_config_save();
-                            if self.isolated_mode {
-                                self.updater_state = UpdaterUiState::Staged {
-                                    version,
-                                    sha256_verified: true,
-                                };
-                                self.set_notice(format!(
-                                    "更新替换已就绪（隔离模式跳过实际重启：{}）",
-                                    plan.executable.display()
-                                ));
-                            } else {
-                                match Self::spawn_relaunched_process(&plan) {
-                                    Ok(_) => {
-                                        self.should_exit_for_update = true;
-                                        self.set_notice("正在重启至新版本…");
-                                    }
-                                    Err(e) => {
-                                        let msg = format!(
-                                            "已替换程序但自动重启失败：{e}，请手动重新打开应用"
-                                        );
-                                        self.updater_state = UpdaterUiState::Staged {
-                                            version,
-                                            sha256_verified: true,
-                                        };
-                                        self.apply_update_error = Some((msg.clone(), fallback_dir));
-                                        self.set_error_notice(msg);
-                                        if self.config.local_api_enabled
-                                            && self.local_api_server.is_none()
-                                            && !self.sim_mode
-                                            && !self.isolated_mode
-                                        {
-                                            self.start_local_api();
-                                        }
-                                    }
-                                }
-                            }
+                            self.launch_replaced_update_plan(version, plan);
                         }
                         Err(e) => {
                             let msg = format!("应用更新失败：{e}");
@@ -6484,13 +6551,7 @@ impl AppState {
                             };
                             self.apply_update_error = Some((msg.clone(), fallback_dir));
                             self.set_error_notice(msg);
-                            if self.config.local_api_enabled
-                                && self.local_api_server.is_none()
-                                && !self.sim_mode
-                                && !self.isolated_mode
-                            {
-                                self.start_local_api();
-                            }
+                            self.restore_services_after_failed_update_apply();
                         }
                     }
                 }
@@ -6821,6 +6882,7 @@ impl AppState {
             UpdaterUiState::Available { version, .. }
             | UpdaterUiState::Staged { version, .. }
             | UpdaterUiState::Applying { version }
+            | UpdaterUiState::RelaunchFailed { version, .. }
             | UpdaterUiState::ManualOnly { version, .. } => {
                 if version.starts_with('v')
                     || version.starts_with("dev")
@@ -9046,8 +9108,10 @@ mod dat_reload_tests {
         };
         state.confirm_apply_update = true;
 
-        // 1. Triggering ConfirmApplyStagedUpdate immediately flushes config, releases local_api,
+        // 1. Simulate active monitoring before applying update; triggering ConfirmApplyStagedUpdate
+        //    records `was_monitoring`, stops monitoring, flushes config, releases local_api,
         //    and transitions to Applying without blocking.
+        state.live.monitoring = true;
         state.update(Message::ConfirmApplyStagedUpdate);
         assert!(
             matches!(
@@ -9060,6 +9124,14 @@ mod dat_reload_tests {
         assert!(!state.confirm_apply_update);
         assert!(!state.should_exit_for_update);
         assert!(
+            !state.live.monitoring,
+            "monitoring must be stopped during Applying"
+        );
+        assert!(
+            state.update_apply_was_monitoring,
+            "previous monitoring state must be recorded for failure recovery"
+        );
+        assert!(
             state.local_api_server.is_none(),
             "local_api_server must be stopped and released before applying update"
         );
@@ -9070,11 +9142,23 @@ mod dat_reload_tests {
         assert!(state.has_pending_update());
         assert_eq!(state.current_update_id().as_deref(), Some("0.2.0"));
 
-        // 2. Re-entrant ConfirmApplyStagedUpdate while Applying is ignored cleanly.
+        // 2. Re-entrant ConfirmApplyStagedUpdate, ToggleMonitoring, and ToggleLocalApi(true)
+        //    while Applying are all ignored cleanly.
         state.update(Message::ConfirmApplyStagedUpdate);
         assert!(matches!(state.updater_state, UpdaterUiState::Applying { .. }));
+        state.update(Message::ToggleMonitoring);
+        assert!(
+            !state.live.monitoring,
+            "starting monitoring must be blocked while Applying"
+        );
+        state.update(Message::ToggleLocalApi(true));
+        assert!(
+            state.local_api_server.is_none(),
+            "enabling local API must be blocked while Applying"
+        );
 
-        // 3. Poll until the background apply thread delivers its error event and restores Staged.
+        // 3. Poll until the background apply thread delivers its error event, restores Staged,
+        //    and resumes monitoring because `update_apply_was_monitoring` was true.
         let ctx = egui::Context::default();
         let wait_start = Instant::now();
         while matches!(state.updater_state, UpdaterUiState::Applying { .. })
@@ -9096,6 +9180,12 @@ mod dat_reload_tests {
             "failed apply must surface readable error"
         );
         assert!(!state.should_exit_for_update);
+        assert!(
+            state.live.monitoring,
+            "failed apply must restore monitoring when it was active beforehand"
+        );
+        assert!(!state.update_apply_was_monitoring);
+        state.stop_monitoring();
 
         // 4. Simulated UpdateApplyFinished(Ok(plan)) in isolated_mode flushes config and stays alive.
         state.updater_state = UpdaterUiState::Applying {
@@ -9112,7 +9202,54 @@ mod dat_reload_tests {
             UpdaterUiState::Staged { ref version, .. } if version == "0.2.0"
         ));
 
-        // 5. prepare_for_exit() is idempotent and flushes config + shuts down subsystems cleanly.
+        // 5. Simulated UpdateApplyFinished(Ok(plan)) when real spawn_relaunch fails MUST enter
+        //    RelaunchFailed (never falling back to Staged), preserve the RelaunchPlan, and retry
+        //    ONLY via spawn_relaunch without re-running binary replacement even if staged_update is None.
+        let missing_bin_plan = RelaunchPlan {
+            executable: tmp_dir.join("definitely_nonexistent_icexiv_relaunch_bin"),
+            args: vec!["--updated-from".to_string(), "0.1.3".to_string()],
+        };
+        state.isolated_mode = false;
+        state.config.local_api_enabled = false;
+        state.updater_state = UpdaterUiState::Applying {
+            version: "0.2.0".to_string(),
+        };
+        state.push_test_net_event(NetEvent::UpdateApplyFinished(Ok(missing_bin_plan.clone())));
+        state.poll_net_events(&ctx);
+        assert!(!state.should_exit_for_update);
+        assert!(state.update_card_force_open);
+        assert!(
+            matches!(
+                &state.updater_state,
+                UpdaterUiState::RelaunchFailed { version, plan, error }
+                    if version == "0.2.0" && *plan == missing_bin_plan && !error.is_empty()
+            ),
+            "spawn failure after disk swap must enter RelaunchFailed preserving plan, got {:?}",
+            state.updater_state
+        );
+        // Monitoring and Local API stay locked after disk replacement while waiting to relaunch.
+        state.update(Message::ToggleMonitoring);
+        assert!(!state.live.monitoring);
+        state.update(Message::ToggleLocalApi(true));
+        assert!(state.local_api_server.is_none());
+
+        // Clear staged_update so any accidental re-run of apply_staged_with_config would fail with
+        // missing staged update; retrying in RelaunchFailed must invoke spawn_relaunch(&plan) only
+        // and never transition back into Applying or Staged.
+        state.staged_update = None;
+        state.update(Message::ConfirmApplyStagedUpdate);
+        assert!(
+            matches!(
+                &state.updater_state,
+                UpdaterUiState::RelaunchFailed { version, plan, .. }
+                    if version == "0.2.0" && *plan == missing_bin_plan
+            ),
+            "retry from RelaunchFailed must stay in RelaunchFailed with preserved plan, got {:?}",
+            state.updater_state
+        );
+        state.isolated_mode = true;
+
+        // 6. prepare_for_exit() is idempotent and flushes config + shuts down subsystems cleanly.
         state.mark_config_dirty();
         state.prepare_for_exit();
         state.prepare_for_exit();
@@ -9120,5 +9257,107 @@ mod dat_reload_tests {
         assert!(state.local_api_server.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn exit_disconnect_persists_without_triggering_telemetry_upload() {
+        let mut state = AppState::new_isolated(None);
+        state.config.history_enabled = true;
+
+        // Point telemetry at a local TCP listener that counts any connection attempts.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("local_addr");
+        let tele_cfg = TelemetryConfig {
+            opt_in: true,
+            allow_insecure_http: true,
+            endpoint_override: Some(format!("http://{addr}/api/telemetry")),
+            ..TelemetryConfig::default()
+        };
+        state.telemetry =
+            TelemetryManager::new(Arc::clone(&state.history_db), tele_cfg).expect("telemetry");
+
+        let spec = craft_sim::damaged_waterway_component_preset(&state.effective_profile());
+        let final_state = ExpertState::initial(&spec);
+        let now_s = unix_now_secs();
+        let sid = "exit_no_telemetry_sess_1".to_string();
+        let steps: Vec<SessionStepRecord> = (1u16..=4)
+            .map(|step| SessionStepRecord {
+                seq: step,
+                step,
+                dt_ms: u32::from(step) * 2000,
+                condition: CraftCondition::Normal,
+                progress: u32::from(step) * 2500,
+                quality: u32::from(step) * 6000,
+                durability: 60u16.saturating_sub(step * 5),
+                cp: 764u16.saturating_sub(step * 18),
+                buffs: craft_sim::ExpertBuffs::default(),
+                steady_hand_left: 0,
+                steady_hand_charges: 0,
+                material_miracle_left: 0,
+                material_miracle_charges: 0,
+                physics_residual_ok: true,
+                inferred_action: Some(ExpertAction::MuscleMemory),
+                inferred_action_confidence: Some(SessionActionConfidence::Exact),
+                action_succeeded: Some(true),
+                is_terminal: step == 4,
+                terminal_inferred: false,
+                mode: Some("auto".to_string()),
+                speed_pref: Some(0.48),
+                top3: vec![],
+                winrate: Some(0.91),
+                root_u: Some(0.91),
+                root_est_steps: Some(10.0),
+                solve_ms: Some(15.0),
+                solve_sims: Some(3000),
+            })
+            .collect();
+        let tr = SessionTransition {
+            snapshot: SessionSnapshot::default(),
+            persist_ops: vec![
+                SessionPersistOp::Begin {
+                    session_id: sid.clone(),
+                    started_at: now_s.saturating_sub(10),
+                    spec: spec.clone(),
+                    steps: steps.clone(),
+                    final_progress: 10_000,
+                    final_quality: 24_000,
+                    total_steps: 4,
+                },
+                SessionPersistOp::Finalize {
+                    session_id: sid.clone(),
+                    outcome: SessionTerminalKind::Completed,
+                    ended_at: now_s,
+                    spec,
+                    final_state,
+                    steps,
+                    final_progress: 10_000,
+                    final_quality: 24_000,
+                    total_steps: 4,
+                },
+            ],
+            lock_recipe_limits: false,
+        };
+
+        state.apply_session_disconnect_with_options(tr, false, false);
+        assert!(
+            state
+                .history_db
+                .load_session(&sid)
+                .expect("load persisted session")
+                .is_some(),
+            "exit disconnect must still persist finalized session to history.db"
+        );
+        assert!(
+            state.telemetry.pending_count() >= 1,
+            "persisted completed session must remain queued for future upload"
+        );
+
+        // Give any accidental background thread a brief moment; listener must receive 0 connections.
+        thread::sleep(Duration::from_millis(60));
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "exit disconnect must not spawn telemetry-sync upload thread"
+        );
     }
 }

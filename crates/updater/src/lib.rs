@@ -48,7 +48,7 @@ pub enum UpdaterError {
     ArchiveExtract(String),
     #[error("当前环境不支持原地自动替换: {0}")]
     ManualOnly(String),
-    #[error("原子替换失败（已自动回滚原安装）: {0}")]
+    #[error("应用更新失败: {0}")]
     ApplyFailed(String),
     #[error("文件系统 I/O 错误: {0}")]
     Io(String),
@@ -1191,6 +1191,57 @@ pub fn apply_linux_binary(
     })
 }
 
+const WINDOWS_RENAME_MAX_ATTEMPTS: usize = 10;
+const WINDOWS_RENAME_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// Classify whether a rename I/O error is a transient file-lock/sharing failure
+/// (e.g. Windows Defender / antivirus scanning a freshly written `.exe`:
+/// `ErrorKind::PermissionDenied` or Win32 `ERROR_ACCESS_DENIED` (5),
+/// `ERROR_SHARING_VIOLATION` (32), `ERROR_LOCK_VIOLATION` (33)).
+pub fn is_retryable_rename_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn retry_rename_op<F>(
+    max_attempts: usize,
+    retry_delay: Duration,
+    mut op: F,
+) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let attempts = max_attempts.max(1);
+    let mut last_err = None;
+    for attempt in 0..attempts {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = is_retryable_rename_error(&err);
+                last_err = Some(err);
+                if !retryable || attempt + 1 >= attempts {
+                    break;
+                }
+                if !retry_delay.is_zero() {
+                    std::thread::sleep(retry_delay);
+                }
+            }
+        }
+    }
+    Err(last_err.expect("at least one rename attempt executed"))
+}
+
+/// Rename `from` to `to` with bounded backoff retries on transient file-lock errors.
+pub fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_rename_op(
+        WINDOWS_RENAME_MAX_ATTEMPTS,
+        WINDOWS_RENAME_RETRY_DELAY,
+        || fs::rename(from, to),
+    )
+}
+
 /// Windows in-place atomic swap (`current.exe -> current.old.<pid>.exe`, `new -> current.exe`, rollback on failure).
 pub fn apply_windows_binary(
     current_exe: &Path,
@@ -1218,20 +1269,27 @@ pub fn apply_windows_binary(
     copy_file_synced(new_binary, &staged_new)
         .map_err(|e| UpdaterError::ApplyFailed(format!("写入并刷盘新可执行文件失败: {e}")))?;
 
-    if let Err(e) = fs::rename(current_exe, &backup_old) {
+    if let Err(e) = rename_with_retry(current_exe, &backup_old) {
         let _ = fs::remove_file(&staged_new);
         return Err(UpdaterError::ApplyFailed(format!(
             "重命名旧可执行文件失败: {e}"
         )));
     }
 
-    if let Err(e) = fs::rename(&staged_new, current_exe) {
-        // Automatic rollback so the original installation remains intact.
-        let _ = fs::rename(&backup_old, current_exe);
+    if let Err(e) = rename_with_retry(&staged_new, current_exe) {
+        // Automatic rollback so the original installation remains intact; never swallow rollback failure.
+        let rollback_res = rename_with_retry(&backup_old, current_exe);
         let _ = fs::remove_file(&staged_new);
-        return Err(UpdaterError::ApplyFailed(format!(
-            "替换新可执行文件失败（已回滚）: {e}"
-        )));
+        return match rollback_res {
+            Ok(()) => Err(UpdaterError::ApplyFailed(format!(
+                "替换新可执行文件失败（已回滚原程序）: {e}"
+            ))),
+            Err(rollback_err) => Err(UpdaterError::ApplyFailed(format!(
+                "替换新可执行文件失败（{e}），且自动回滚失败（{rollback_err}）；原程序备份位于 {}，请手动将其重命名为 {}",
+                backup_old.display(),
+                current_exe.display()
+            ))),
+        };
     }
 
     Ok(RelaunchPlan {
@@ -2103,5 +2161,70 @@ mod tests {
         );
 
         stop.store(true, AtomicOrdering::Relaxed);
+    }
+
+    #[test]
+    fn retry_rename_op_retries_transient_lock_errors_and_stops_on_non_retryable() {
+        assert!(is_retryable_rename_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "access denied",
+        )));
+        assert!(is_retryable_rename_error(
+            &std::io::Error::from_raw_os_error(5)
+        ));
+        assert!(is_retryable_rename_error(
+            &std::io::Error::from_raw_os_error(32)
+        ));
+        assert!(is_retryable_rename_error(
+            &std::io::Error::from_raw_os_error(33)
+        ));
+        assert!(!is_retryable_rename_error(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing",
+        )));
+        assert!(!is_retryable_rename_error(&std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bad path",
+        )));
+
+        // Succeeds on 4th attempt after 3 transient Defender-style lock errors (5, 32, 33).
+        let mut attempts = 0usize;
+        let ok_res = retry_rename_op(10, Duration::ZERO, || {
+            attempts += 1;
+            match attempts {
+                1 => Err(std::io::Error::from_raw_os_error(5)),
+                2 => Err(std::io::Error::from_raw_os_error(32)),
+                3 => Err(std::io::Error::from_raw_os_error(33)),
+                _ => Ok(()),
+            }
+        });
+        assert!(ok_res.is_ok());
+        assert_eq!(attempts, 4);
+
+        // Non-retryable error stops immediately on attempt 1.
+        let mut non_retryable_attempts = 0usize;
+        let err_not_found = retry_rename_op(10, Duration::ZERO, || {
+            non_retryable_attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing file",
+            ))
+        })
+        .expect_err("NotFound must fail");
+        assert_eq!(err_not_found.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(non_retryable_attempts, 1);
+
+        // Persistent retryable error exhausts max_attempts cleanly.
+        let mut exhausted_attempts = 0usize;
+        let err_exhausted = retry_rename_op(5, Duration::ZERO, || {
+            exhausted_attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "locked",
+            ))
+        })
+        .expect_err("persistent lock must fail after max attempts");
+        assert_eq!(err_exhausted.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(exhausted_attempts, 5);
     }
 }

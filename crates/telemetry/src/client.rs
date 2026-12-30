@@ -117,7 +117,10 @@ struct TelemetryInner {
     batch_size: usize,
     endpoint: String,
     user_agent: String,
-    client: reqwest::blocking::Client,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    https_only: bool,
+    no_proxy: bool,
 }
 
 /// Thread-safe, non-blocking, splitrail-style incremental anonymous telemetry uploader
@@ -146,22 +149,15 @@ impl TelemetryManager {
         }
 
         let user_agent = build_user_agent(config.app_version.as_deref());
-        let mut builder = reqwest::blocking::Client::builder()
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout)
-            .user_agent(&user_agent);
-        if !config.allow_insecure_http && !is_loopback_http {
-            builder = builder.https_only(true);
-        }
-        if config.allow_insecure_http || is_loopback_http {
-            builder = builder.no_proxy();
-        }
-        let client = builder
-            .build()
-            .map_err(|e| TelemetryError::HttpClient(e.to_string()))?;
-
+        let https_only = !config.allow_insecure_http && !is_loopback_http;
+        let no_proxy = config.allow_insecure_http || is_loopback_http;
         let sanitized_install_id = config.install_id.filter(|id| is_valid_uuid_v4(id));
 
+        // Do NOT construct or store a persistent `reqwest::blocking::Client` here:
+        // `reqwest::blocking::Client` spawns an internal Tokio runtime thread whose `Drop`
+        // synchronously `join()`s on the thread dropping `TelemetryManager` (typically the
+        // main UI thread on exit). Instead, `flush_inner` builds and drops the client inside
+        // the `telemetry-sync` worker pass only when pending rows actually exist.
         Ok(Self {
             inner: Arc::new(TelemetryInner {
                 opt_in: AtomicBool::new(config.opt_in),
@@ -172,7 +168,10 @@ impl TelemetryManager {
                 batch_size: config.batch_size.clamp(1, 100),
                 endpoint,
                 user_agent,
-                client,
+                connect_timeout: config.connect_timeout,
+                request_timeout: config.request_timeout,
+                https_only,
+                no_proxy,
             }),
         })
     }
@@ -327,11 +326,29 @@ impl TelemetryManager {
     }
 }
 
+fn build_http_client(inner: &TelemetryInner) -> Result<reqwest::blocking::Client, TelemetryError> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .connect_timeout(inner.connect_timeout)
+        .timeout(inner.request_timeout)
+        .user_agent(&inner.user_agent);
+    if inner.https_only {
+        builder = builder.https_only(true);
+    }
+    if inner.no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| TelemetryError::HttpClient(e.to_string()))
+}
+
 fn flush_inner(inner: &TelemetryInner) -> FlushStats {
     let mut stats = FlushStats::default();
     if !inner.opt_in.load(Ordering::Acquire) {
         return stats;
     }
+
+    let mut client: Option<reqwest::blocking::Client> = None;
 
     // Drain pending rows in bounded batches (safety cap: 50 batches per flush pass).
     for _ in 0..50 {
@@ -350,6 +367,18 @@ fn flush_inner(inner: &TelemetryInner) -> FlushStats {
             break;
         }
 
+        let http_client = match client.as_ref() {
+            Some(c) => c,
+            None => match build_http_client(inner) {
+                Ok(c) => client.insert(c),
+                Err(err) => {
+                    tracing::debug!(error = %err, "failed to build on-demand telemetry HTTP client");
+                    stats.retained += pending.len();
+                    break;
+                }
+            },
+        };
+
         let current_install_id = inner.install_id.read().ok().and_then(|g| g.clone());
         let ids: Vec<String> = pending.iter().map(|r| r.id.clone()).collect();
         let reports = pending
@@ -366,7 +395,7 @@ fn flush_inner(inner: &TelemetryInner) -> FlushStats {
         stats.batches_attempted += 1;
         stats.attempted += batch_len;
 
-        match post_gzip_batch(&inner.client, &inner.endpoint, &batch) {
+        match post_gzip_batch(http_client, &inner.endpoint, &batch) {
             UploadOutcome::Delivered => {
                 let now = unix_now_secs();
                 match inner.history.mark_uploaded(&ids, now) {
@@ -412,7 +441,7 @@ fn flush_inner(inner: &TelemetryInner) -> FlushStats {
                             install_id: current_install_id.clone(),
                             reports: vec![report],
                         };
-                        match post_gzip_batch(&inner.client, &inner.endpoint, &single_batch) {
+                        match post_gzip_batch(http_client, &inner.endpoint, &single_batch) {
                             UploadOutcome::Delivered => {
                                 match inner.history.mark_uploaded(std::slice::from_ref(id), now) {
                                     Ok(marked) => stats.uploaded += marked,

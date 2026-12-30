@@ -219,7 +219,10 @@ fn render_update_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: 
         .unwrap_or_else(|| "发现新版本".to_string());
     let is_staged = matches!(state.updater_state, UpdaterUiState::Staged { .. });
     let is_applying = matches!(state.updater_state, UpdaterUiState::Applying { .. });
-    let accent = if is_staged || is_applying {
+    let is_relaunch_failed = matches!(state.updater_state, UpdaterUiState::RelaunchFailed { .. });
+    let accent = if is_relaunch_failed {
+        p.danger
+    } else if is_staged || is_applying {
         p.progress
     } else {
         p.accent
@@ -255,6 +258,8 @@ fn render_update_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: 
                     pill_badge(ui, "已就绪", p.progress, p.progress_soft);
                 } else if is_applying {
                     pill_badge(ui, "应用中", p.progress, p.progress_soft);
+                } else if is_relaunch_failed {
+                    pill_badge(ui, "重启失败", p.danger, p.danger_soft);
                 }
                 if !is_applying {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -329,6 +334,19 @@ fn render_update_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: 
                             egui::RichText::new("正在替换程序并准备重启，请稍候…")
                                 .size(11.6)
                                 .color(p.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                }
+                UpdaterUiState::RelaunchFailed { error, .. } => {
+                    ui.add_space(5.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "新版本已替换完成，自动启动失败：{error}，请点击重试启动或手动重新打开"
+                            ))
+                            .size(11.6)
+                            .color(p.danger),
                         )
                         .wrap(),
                     );
@@ -430,6 +448,13 @@ fn render_update_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: 
                     UpdaterUiState::Applying { .. } => {
                         let _ = disabled_button(ui, "正在替换并重启…", p);
                     }
+                    UpdaterUiState::RelaunchFailed { .. } => {
+                        if state.sim_mode {
+                            let _ = disabled_button(ui, "重试启动", p);
+                        } else if compact_action_button(ui, "重试启动", true, p).clicked() {
+                            actions.push(Message::ConfirmApplyStagedUpdate);
+                        }
+                    }
                     UpdaterUiState::ManualOnly { .. }
                         if compact_action_button(ui, "更新内容", false, p).clicked() =>
                     {
@@ -471,6 +496,13 @@ pub fn status_bar_update_pill(
             p.progress,
             p.progress_soft,
             p.progress.gamma_multiply(0.45),
+        ),
+        UpdaterUiState::RelaunchFailed { .. } => (
+            "重启失败".to_string(),
+            p.danger,
+            p.danger,
+            p.danger_soft,
+            p.danger.gamma_multiply(0.45),
         ),
         UpdaterUiState::Staged { .. } => (
             "更新就绪".to_string(),

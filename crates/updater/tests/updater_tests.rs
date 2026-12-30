@@ -15,7 +15,7 @@ use updater::{
     StaleCleanupReport, UpdateChannel, UpdateCheckOutcome, Updater, UpdaterConfig, UpdaterError,
     apply_linux_binary, apply_macos_bundle, apply_staged_with_config, apply_windows_binary,
     cleanup_old_binary, cleanup_stale_updater_artifacts, is_readonly_macos_volume, is_remote_newer,
-    sha256_hex, validate_archive_member_path,
+    is_retryable_rename_error, rename_with_retry, sha256_hex, validate_archive_member_path,
 };
 
 struct MockRoute {
@@ -1302,4 +1302,73 @@ fn apply_staged_with_config_works_locally_without_http_client() {
             b"new-binary-v0.1.4"
         );
     }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut cfg = UpdaterConfig::for_app(
+            "icexiv-craft-helper",
+            BuildIdentity::from_metadata(
+                "0.1.3",
+                None,
+                Some("stable"),
+                None,
+                None,
+                false,
+                Some("portable"),
+                Some(&current_exe),
+            ),
+            vec![],
+        );
+        cfg.current_exe = Some(current_exe.clone());
+        cfg.staging_root = tmp.path().join("staging");
+        let plan = apply_staged_with_config(&cfg, &staged)
+            .expect("local apply_staged_with_config on windows");
+        assert_eq!(plan.executable, current_exe);
+        assert_eq!(plan.args.len(), 4);
+        assert_eq!(plan.args[0], "--cleanup-old-binary");
+        assert!(
+            std::path::Path::new(&plan.args[1]).is_file(),
+            "backup old binary must exist after windows swap"
+        );
+        assert_eq!(plan.args[2], "--updated-from");
+        assert_eq!(plan.args[3], "0.1.3");
+        assert_eq!(
+            std::fs::read(&current_exe).expect("read replaced windows binary"),
+            b"new-binary-v0.1.4"
+        );
+    }
+}
+
+#[test]
+fn rename_with_retry_handles_success_and_classifies_lock_errors() {
+    assert!(is_retryable_rename_error(&std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "denied",
+    )));
+    assert!(is_retryable_rename_error(
+        &std::io::Error::from_raw_os_error(5)
+    ));
+    assert!(is_retryable_rename_error(
+        &std::io::Error::from_raw_os_error(32)
+    ));
+    assert!(is_retryable_rename_error(
+        &std::io::Error::from_raw_os_error(33)
+    ));
+    assert!(!is_retryable_rename_error(&std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "not found",
+    )));
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src.exe");
+    let dst = tmp.path().join("dst.exe");
+    std::fs::write(&src, b"payload").expect("write src");
+
+    rename_with_retry(&src, &dst).expect("rename_with_retry succeeds on unlocked file");
+    assert!(!src.exists());
+    assert_eq!(std::fs::read(&dst).expect("read dst"), b"payload");
+
+    let missing_err = rename_with_retry(&tmp.path().join("does_not_exist.exe"), &dst)
+        .expect_err("missing source must fail without hanging");
+    assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
 }

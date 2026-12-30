@@ -474,11 +474,15 @@ impl ExpertStateTracker {
 
         // 同上限配方消歧/重解析时同步任务技能充能（绝不破坏当前工次、进度、品质、耐久、CP 与活跃 Buff）：
         // - 静态上限降为 0 或降低时立即钳制/清零当前剩余次数；
-        // - 从 0 升级为正数（例如高难 rlvl=742 由无技能 36207 消歧为奇迹之材 36205）且当前剩余为 0 时补齐上限。
+        // - 从 0 升级为正数（例如高难 rlvl=742 由无技能 36207 消歧为奇迹之材 36205）且当前剩余为 0 时补齐上限；
+        // - 从较低正上限升为更高正上限（例如 1 -> 2）且尚未使用过时同步抬升至新上限。
         if self.spec.stellar_steady_hand_charges != prev_charges_spec {
             if self.spec.stellar_steady_hand_charges == 0 {
                 self.state.steady_hand_charges = 0;
-            } else if prev_charges_spec == 0 && self.state.steady_hand_charges == 0 {
+            } else if (prev_charges_spec == 0 && self.state.steady_hand_charges == 0)
+                || (self.spec.stellar_steady_hand_charges > prev_charges_spec
+                    && self.state.steady_hand_charges == prev_charges_spec)
+            {
                 self.state.steady_hand_charges = self.spec.stellar_steady_hand_charges;
             } else {
                 self.state.steady_hand_charges = self
@@ -490,7 +494,10 @@ impl ExpertStateTracker {
         if self.spec.material_miracle_charges != prev_mm_charges_spec {
             if self.spec.material_miracle_charges == 0 {
                 self.state.material_miracle_charges = 0;
-            } else if prev_mm_charges_spec == 0 && self.state.material_miracle_charges == 0 {
+            } else if (prev_mm_charges_spec == 0 && self.state.material_miracle_charges == 0)
+                || (self.spec.material_miracle_charges > prev_mm_charges_spec
+                    && self.state.material_miracle_charges == prev_mm_charges_spec)
+            {
                 self.state.material_miracle_charges = self.spec.material_miracle_charges;
             } else {
                 self.state.material_miracle_charges = self

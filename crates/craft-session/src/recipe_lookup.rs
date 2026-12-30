@@ -693,6 +693,38 @@ pub fn identify_recipe_from_limits_with_hints(
 }
 
 /// 无状态显式版本：由调用方显式传入已防抖的 `cp_floor`（例如当前炉已锁定的高水位 `max_cp`），
+/// 不读写线程局部状态，便于并发调用方、会话状态机或只读预览路径显式管理 CP 生命周期。
+#[allow(clippy::too_many_arguments)]
+pub fn identify_recipe_detailed_with_cp_floor(
+    limits: (u32, u32, u16),
+    profile: &CrafterProfile,
+    job: Option<DoHJob>,
+    obs_cp: Option<ValuePair>,
+    cp_floor: Option<u16>,
+    obs_condition: Option<CraftCondition>,
+    treat_unknown_as_expert: bool,
+    is_collectable_layout: Option<bool>,
+    hints: &RecipeDisambiguationHints<'_>,
+) -> Option<RecipeIdentificationResult> {
+    let (max_progress, _, max_durability) = limits;
+    if max_progress == 0 || max_durability == 0 {
+        return None;
+    }
+    let (_, _, cp) = profile.effective_stats();
+    let effective_max_cp = resolve_effective_max_cp_with_floor(cp, obs_cp, cp_floor);
+    identify_recipe_from_limits_with_effective_cp(
+        limits,
+        profile,
+        job,
+        effective_max_cp,
+        obs_condition,
+        treat_unknown_as_expert,
+        is_collectable_layout,
+        hints,
+    )
+}
+
+/// 无状态显式版本：由调用方显式传入已防抖的 `cp_floor`（例如当前炉已锁定的高水位 `max_cp`），
 /// 不读写线程局部状态，便于并发调用方或会话状态机显式管理 CP 生命周期。
 #[allow(clippy::too_many_arguments)]
 pub fn identify_recipe_from_limits_with_layout_and_cp_floor(
@@ -705,17 +737,12 @@ pub fn identify_recipe_from_limits_with_layout_and_cp_floor(
     treat_unknown_as_expert: bool,
     is_collectable_layout: Option<bool>,
 ) -> Option<ExpertRecipeSpec> {
-    let (max_progress, _, max_durability) = limits;
-    if max_progress == 0 || max_durability == 0 {
-        return None;
-    }
-    let (_, _, cp) = profile.effective_stats();
-    let effective_max_cp = resolve_effective_max_cp_with_floor(cp, obs_cp, cp_floor);
-    identify_recipe_from_limits_with_effective_cp(
+    identify_recipe_detailed_with_cp_floor(
         limits,
         profile,
         job,
-        effective_max_cp,
+        obs_cp,
+        cp_floor,
         obs_condition,
         treat_unknown_as_expert,
         is_collectable_layout,

@@ -948,6 +948,8 @@ impl ClosedVocabMatcher {
                     for (slot, item) in reranked.into_iter().enumerate() {
                         scored[slot] = item;
                     }
+                    // Pass 2 可能拉低错误近邻的综合分；整体重排确保 `best` / `second` 严格单调且不虚增 `margin()`
+                    scored.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
                 }
             }
         }
@@ -1095,7 +1097,12 @@ fn cached_recipe_title_matcher(candidate_names: &[String]) -> Option<Arc<ClosedV
         return Some(matcher);
     }
 
-    let built = Arc::new(ClosedVocabMatcher::from_labels(candidate_names)?);
+    let built = ClosedVocabMatcher::from_labels(candidate_names)?;
+    // 严格要求封闭词表中全部候选名均可光栅化，防止缺字导致只剩部分候选（甚至单候选 second=None）而误锁错配方
+    if built.templates().len() != candidate_names.len() {
+        return None;
+    }
+    let built = Arc::new(built);
     if let Ok(mut guard) = cache.lock() {
         if let Some(pos) = guard.iter().position(|(k, _)| k.as_slice() == candidate_names) {
             guard.remove(pos);
@@ -1172,7 +1179,7 @@ pub fn match_recipe_title_in_frame(
     recipe_title_roi: NormalizedRect,
     candidate_names: &[String],
 ) -> Option<TextMatchResult> {
-    if candidate_names.len() <= 1 {
+    if candidate_names.len() <= 1 || shared_cjk_font().is_none() {
         return None;
     }
     let crop = extract_recipe_title_crop(frame, synthesis_window_rect, recipe_title_roi)?;
@@ -1464,5 +1471,19 @@ mod tests {
         };
         let cands = vec!["宇宙探索用的名匠药".to_string(), "宇宙探索用的巨匠药".to_string()];
         assert!(match_recipe_title_candidates(&tiny_crop, &cands).is_none());
+
+        // 若封闭词表中有候选包含字体缺失字形（如 PUA 字符），绝不可构建残缺单候选词表并误锁另一候选
+        let valid_roi = render_label_on_panel(font, "宇宙探索用的名匠药", 20.0, bg, fg);
+        let valid_crop =
+            extract_dark_panel_text_crop_with_gap(&valid_roi, RECIPE_TITLE_INTER_GAP_RATIO)
+                .expect("extract valid crop");
+        let incomplete_cands = vec![
+            "宇宙探索用的名匠药".to_string(),
+            "缺失字形\u{E000}配方".to_string(),
+        ];
+        assert!(
+            match_recipe_title_candidates(&valid_crop, &incomplete_cands).is_none(),
+            "incomplete closed vocab with unrasterizable glyph must safely return None"
+        );
     }
 }

@@ -22,8 +22,8 @@ use craft_session::{
     RecipeDisambiguationHints, RecipeLimitsStabilizer, SESSION_CLOSED_CLEAR_STREAK,
     SESSION_REOPEN_CHANGE_CONFIRM_STREAK, SESSION_REOPEN_OPENING_CONFIRM_STREAK, SessionInput,
     SessionPersistOp, SessionPhase, SessionSnapshot, SessionTopAction, SessionTransition,
-    identify_recipe_detailed, identify_recipe_from_pq_detailed, is_true_opening_state,
-    reset_observed_cp_debounce,
+    identify_recipe_detailed, identify_recipe_detailed_with_cp_floor,
+    identify_recipe_from_pq_detailed, is_true_opening_state, reset_observed_cp_debounce,
 };
 use craft_sim::{
     CraftCondition, CraftSessionOutcome, CrafterProfile, DoHJob, ExpertAction, ExpertRecipeSpec,
@@ -526,8 +526,8 @@ pub struct LiveCopilotPipeline {
     pending_recipe_name_hint: Option<(String, u8)>,
     /// Confirmed `_ActionContents` duty-action disambiguation hint locked for the current craft.
     locked_duty_action_hint: Option<DutyActionDisambiguationHint>,
-    /// Pending 2-frame `_ActionContents` disambiguation hint `(hint, streak)`.
-    pending_duty_action_hint: Option<(DutyActionDisambiguationHint, u8)>,
+    /// Pending 2-frame `_ActionContents` disambiguation hint `(hint, agreed_charges, streak)`.
+    pending_duty_action_hint: Option<(DutyActionDisambiguationHint, Option<u8>, u8)>,
     /// Monotonically observed max CP for the active craft session (survives transient `obs.cp == None`).
     session_observed_max_cp: Option<u16>,
     /// Whether the previous frame used an explicit `cfg.pinned_spec`.
@@ -704,11 +704,12 @@ impl LiveCopilotPipeline {
         } else {
             RecipeDisambiguationHints::default()
         };
-        let res = identify_recipe_detailed(
+        let res = identify_recipe_detailed_with_cp_floor(
             limits,
             &cfg.profile,
             Some(cfg.job),
             obs.cp,
+            self.session_observed_max_cp,
             obs.condition,
             true,
             layout_kind.as_collectable_hint(),
@@ -784,11 +785,12 @@ impl LiveCopilotPipeline {
             } else {
                 RecipeDisambiguationHints::default()
             };
-            if let Some(res) = identify_recipe_detailed(
+            if let Some(res) = identify_recipe_detailed_with_cp_floor(
                 cur_limits,
                 &cfg.profile,
                 Some(cfg.job),
                 obs.cp,
+                self.session_observed_max_cp,
                 obs.condition,
                 true,
                 layout_kind.as_collectable_hint(),
@@ -808,6 +810,14 @@ impl LiveCopilotPipeline {
                     res.spec.material_miracle_charges,
                 );
                 return out;
+            }
+        }
+        if self.recipe_initialized
+            && !self.last_used_pinned_spec
+            && let Some(ref col) = self.locked_recipe_collision
+        {
+            for v in &col.candidate_duty_variants {
+                push_unique(&mut out, v.action, v.max_charges);
             }
         }
         let spec = self.tracker.spec();
@@ -1291,6 +1301,8 @@ impl LiveCopilotPipeline {
                 self.step_advance_streak = None;
                 self.settled_cond_divergence_streak = None;
                 self.settled_state_divergence_streak = None;
+                self.pending_recipe_name_hint = None;
+                self.pending_duty_action_hint = None;
                 self.new_craft_open_streak = 0;
                 if self.suspended_closed_frames >= SESSION_CLOSED_CLEAR_STREAK
                     && matches!(
@@ -1732,11 +1744,12 @@ impl LiveCopilotPipeline {
             let pre_terminal = self.recipe_initialized
                 && self.tracker.state().is_terminal(self.tracker.spec());
             let name_hint_updated = self.advance_recipe_name_disambiguation(recipe_title_match);
-            let duty_hint_updated = self.advance_duty_action_disambiguation(
-                duty_steady_hand,
-                pre_gcd_dimmed,
-                pre_terminal,
-            );
+            let (duty_hint_updated, confirmed_duty_charges) = self
+                .advance_duty_action_disambiguation(
+                    duty_steady_hand,
+                    pre_gcd_dimmed,
+                    pre_terminal,
+                );
             let disambiguation_updated = name_hint_updated || duty_hint_updated;
 
             if matches!(decision, LimitsDecision::Keep { .. })
@@ -1790,8 +1803,7 @@ impl LiveCopilotPipeline {
                         forced_resolve = true;
                     }
                     if duty_hint_updated
-                        && let Some(d_obs) = duty_steady_hand
-                        && let Some(raw_c) = d_obs.observed_charges
+                        && let Some(raw_c) = confirmed_duty_charges
                     {
                         let ssh_max = self.tracker.spec().stellar_steady_hand_charges;
                         let mm_max = self.tracker.spec().material_miracle_charges;
@@ -2197,6 +2209,9 @@ impl LiveCopilotPipeline {
                         self.step_advance_streak = None;
                         self.settled_cond_divergence_streak = None;
                         self.settled_state_divergence_streak = None;
+                        self.clear_recipe_disambiguation();
+                        self.locked_recipe_lookup = None;
+                        self.duty_steady_hand_pending = None;
                         self.reset_gcd_watchdog();
                         self.reset_specialist_availability_state(true);
                         session_reset_this_frame = true;
@@ -2375,6 +2390,9 @@ impl LiveCopilotPipeline {
         let is_terminal_state = self.tracker.state().is_terminal(self.tracker.spec());
         let craft_step_restarted = self.tracker.state().step < prev_state.step;
         if craft_step_restarted {
+            self.clear_recipe_disambiguation();
+            self.locked_recipe_lookup = None;
+            self.duty_steady_hand_pending = None;
             self.reset_specialist_availability_state(true);
         }
 
@@ -2766,19 +2784,19 @@ impl LiveCopilotPipeline {
     }
 
     /// 推进 `_ActionContents` 任务指令 1 配方消歧状态机（2 帧兼容防抖，GCD 变暗与终态期间冻结）。
-    /// 返回本帧是否新锁定或精化了任务技能消歧提示。
+    /// 返回 `(是否新锁定或精化了任务技能消歧提示, 连续两帧一致确认的剩余次数)`。
     fn advance_duty_action_disambiguation(
         &mut self,
         duty_steady_hand: Option<DutySteadyHandObservation>,
         gcd_dimmed: bool,
         is_terminal: bool,
-    ) -> bool {
+    ) -> (bool, Option<u8>) {
         if gcd_dimmed || is_terminal {
             self.pending_duty_action_hint = None;
-            return false;
+            return (false, None);
         }
         let Some(d_obs) = duty_steady_hand else {
-            return false;
+            return (false, None);
         };
         let obs_hint = if d_obs.source == DutySteadyHandObservationSource::SingleSlotLayout
             && d_obs.layout_confidence >= 0.55
@@ -2803,7 +2821,7 @@ impl LiveCopilotPipeline {
         };
         let Some(obs_hint) = obs_hint else {
             self.pending_duty_action_hint = None;
-            return false;
+            return (false, None);
         };
 
         let merge_compatible = |prev: DutyActionDisambiguationHint,
@@ -2840,16 +2858,22 @@ impl LiveCopilotPipeline {
             }
         };
 
-        let (merged, streak) = match self.pending_duty_action_hint {
-            Some((prev, n)) => match merge_compatible(prev, obs_hint) {
-                Some(m) => (m, n.saturating_add(1)),
-                None => (obs_hint, 1),
+        let (merged, agreed_charges, streak) = match self.pending_duty_action_hint {
+            Some((prev, prev_charges, n)) => match merge_compatible(prev, obs_hint) {
+                Some(m) => {
+                    let same_charges = match (prev_charges, d_obs.observed_charges) {
+                        (Some(a), Some(b)) if a == b => Some(a),
+                        _ => None,
+                    };
+                    (m, same_charges, n.saturating_add(1))
+                }
+                None => (obs_hint, d_obs.observed_charges, 1),
             },
-            None => (obs_hint, 1),
+            None => (obs_hint, d_obs.observed_charges, 1),
         };
-        self.pending_duty_action_hint = Some((merged, streak));
+        self.pending_duty_action_hint = Some((merged, agreed_charges, streak));
         if streak < 2 {
-            return false;
+            return (false, None);
         }
 
         let next_locked = match self.locked_duty_action_hint {
@@ -2861,9 +2885,9 @@ impl LiveCopilotPipeline {
         };
         if let Some(new_locked) = next_locked {
             self.locked_duty_action_hint = Some(new_locked);
-            true
+            (true, agreed_charges)
         } else {
-            false
+            (false, None)
         }
     }
 
@@ -6639,5 +6663,472 @@ mod specialist_availability_tests {
         assert_eq!(p_7128_2.spec.material_miracle_charges, 0);
         assert_eq!(p_7128_2.tracked_state.steady_hand_charges, 0);
         assert_eq!(p_7128_2.tracked_state.material_miracle_charges, 0);
+    }
+
+    #[test]
+    fn disambiguation_resets_on_same_limits_new_craft_and_guards_transient_duty_glitches() {
+        use craft_session::RecipeDatabase;
+        use vision::{TextMatchCandidate, TextMatchResult, ValuePair};
+
+        let (_, base_cfg) = specialist_test_cfg();
+        let make_cfg = |job: DoHJob| -> SharedWorkerConfig {
+            let mut c = base_cfg.clone();
+            c.job = job;
+            c.pinned_spec = None;
+            c
+        };
+        let rois_compact = SynthesisWindowRois::default();
+        let layout_compact = SynthesisLayoutKind::from_rois(&rois_compact, true);
+
+        // ── Part 1: Same-limits back-to-back craft restart unlocks N47 name lock! ──
+        let db = RecipeDatabase::embedded();
+        let rid_ming = db
+            .recipes()
+            .iter()
+            .find(|r| {
+                r.job_id == DoHJob::Alc.job_index()
+                    && db.item_name(r.item_id) == Some("宇宙探索用的名匠药")
+            })
+            .expect("名匠药")
+            .id;
+        let rid_ju = db
+            .recipes()
+            .iter()
+            .find(|r| {
+                r.job_id == DoHJob::Alc.job_index()
+                    && db.item_name(r.item_id) == Some("宇宙探索用的巨匠药")
+            })
+            .expect("巨匠药")
+            .id;
+
+        let cfg_alc = make_cfg(DoHJob::Alc);
+        let mut pl = LiveCopilotPipeline::new(
+            damaged_waterway_component_preset(&cfg_alc.profile),
+            cfg_alc.reset_seq,
+        );
+        let obs_alc_s1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(55, 55)),
+            progress: Some(ValuePair::new(0, 10_000)),
+            quality: Some(ValuePair::new(0, 12_000)),
+            cp: Some(ValuePair::new(664, 664)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(vision::ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let make_hi_match = |label: &str| TextMatchResult {
+            best: TextMatchCandidate {
+                index: 0,
+                label: label.to_string(),
+                score: 0.75,
+                raw_zncc: 0.75,
+            },
+            second: Some(TextMatchCandidate {
+                index: 1,
+                label: "宇宙探索用的魔匠药".to_string(),
+                score: 0.50,
+                raw_zncc: 0.50,
+            }),
+            aspect_ratio: 9.0,
+            bbox_size: (180, 20),
+        };
+
+        // Craft 1 locks 名匠药 on Frame 1 (high-conf) and advances to Step 2
+        let ming_match = make_hi_match("宇宙探索用的名匠药");
+        let c1_f1 = pl
+            .ingest_sample_with_full_observations(
+                "mock",
+                "FFXIV",
+                obs_alc_s1.clone(),
+                &[],
+                None,
+                None,
+                None,
+                None,
+                Some(&ming_match),
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                rois_compact,
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg_alc,
+                None,
+                10_000,
+                None,
+            )
+            .expect("c1 f1");
+        assert_eq!(c1_f1.spec.recipe_id, Some(rid_ming));
+        assert!(
+            pl.pending_recipe_title_candidates(&obs_alc_s1, &cfg_alc, layout_compact)
+                .is_none()
+        );
+
+        let obs_alc_s2 = SynthesisObservation {
+            step: Some(2),
+            durability: Some(ValuePair::new(45, 55)),
+            progress: Some(ValuePair::new(1_200, 10_000)),
+            cp: Some(ValuePair::new(646, 664)),
+            ..obs_alc_s1.clone()
+        };
+        for ts in [10_220u64, 10_440] {
+            let _ = pl
+                .ingest_sample_with_full_observations(
+                    "mock",
+                    "FFXIV",
+                    obs_alc_s2.clone(),
+                    &[],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    1.0,
+                    1.0,
+                    (1920, 1080),
+                    None,
+                    rois_compact,
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg_alc,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("c1 s2");
+        }
+        assert_eq!(pl.tracker.state().step, 2);
+
+        // Craft 2 starts back-to-back with the EXACT SAME (10000, 12000, 55) limits (2-frame fresh opening while Active)
+        for ts in [10_660u64, 10_880] {
+            let _ = pl
+                .ingest_sample_with_full_observations(
+                    "mock",
+                    "FFXIV",
+                    obs_alc_s1.clone(),
+                    &[],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    1.0,
+                    1.0,
+                    (1920, 1080),
+                    None,
+                    rois_compact,
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg_alc,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("c2 restart");
+        }
+        // Disambiguation lock MUST have been cleared so Craft 2 re-requests N47 OCR!
+        let c2_cands = pl
+            .pending_recipe_title_candidates(&obs_alc_s1, &cfg_alc, layout_compact)
+            .expect("same-limits Craft 2 must unlock and re-request N47 OCR");
+        assert_eq!(c2_cands.len(), 3);
+
+        // Craft 2 locks 巨匠药 cleanly!
+        let ju_match = make_hi_match("宇宙探索用的巨匠药");
+        let c2_locked = pl
+            .ingest_sample_with_full_observations(
+                "mock",
+                "FFXIV",
+                obs_alc_s1.clone(),
+                &[],
+                None,
+                None,
+                None,
+                None,
+                Some(&ju_match),
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                rois_compact,
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg_alc,
+                None,
+                11_100,
+                None,
+            )
+            .expect("c2 locked");
+        assert_eq!(c2_locked.spec.recipe_id, Some(rid_ju));
+        assert_eq!(c2_locked.spec.name_cn, "宇宙探索用的巨匠药");
+
+        // ── Part 2: Transient durability=None keeps collision duty variants AND 1-frame GreyedOut glitch does NOT zero charges ──
+        let cfg_crp = make_cfg(DoHJob::Crp);
+        let mut pl742 = LiveCopilotPipeline::new(
+            damaged_waterway_component_preset(&cfg_crp.profile),
+            cfg_crp.reset_seq,
+        );
+        let obs_742_s1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(20, 20)),
+            progress: Some(ValuePair::new(0, 4_700)),
+            quality: Some(ValuePair::new(0, 14_900)),
+            cp: Some(ValuePair::new(664, 664)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: Some(vision::ObservedCraftingBuffs::confirmed_empty()),
+            confidence: 0.99,
+        };
+        let dual_mm_bright = DutySteadyHandObservation {
+            layout_mode: DutyActionLayoutMode::Dual,
+            layout_confidence: 0.92,
+            observed_charges: Some(1),
+            ocr_fraction: Some((1, 1)),
+            icon_mean_value: 0.79,
+            icon_p90_value: 0.98,
+            icon_mean_chroma: 0.40,
+            icon_p90_chroma: 0.75,
+            source: DutySteadyHandObservationSource::ChargeFractionOcr,
+            confidence: 0.91,
+            detected_icon_kind: DutyActionIconKind::MaterialMiracle,
+            icon_kind_confidence: 0.88,
+        };
+        let dual_transient_grey_glitch = DutySteadyHandObservation {
+            layout_mode: DutyActionLayoutMode::Dual,
+            layout_confidence: 0.85,
+            observed_charges: Some(0),
+            ocr_fraction: None,
+            icon_mean_value: 0.34,
+            icon_p90_value: 0.42,
+            icon_mean_chroma: 0.14,
+            icon_p90_chroma: 0.22,
+            source: DutySteadyHandObservationSource::GreyedOutIcon,
+            confidence: 0.78,
+            detected_icon_kind: DutyActionIconKind::Unknown,
+            icon_kind_confidence: 0.0,
+        };
+
+        // Frame 1: locks initial 36207 (mm=0) + streak=1 DualSlot(MM, 1, obs=1)
+        let f1 = pl742
+            .ingest_sample_with_full_observations(
+                "mock",
+                "FFXIV",
+                obs_742_s1.clone(),
+                &[],
+                None,
+                None,
+                Some(dual_mm_bright),
+                None,
+                None,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                rois_compact,
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg_crp,
+                None,
+                20_000,
+                None,
+            )
+            .expect("742 f1");
+        assert_eq!(f1.spec.recipe_id, Some(36207));
+
+        // Even if durability is transiently None while locked on 36207, collision duty variants MUST stay visible!
+        let mut obs_742_missing_dur = obs_742_s1.clone();
+        obs_742_missing_dur.durability = None;
+        assert!(
+            pl742
+                .expected_duty_action_candidates(&obs_742_missing_dur, &cfg_crp, layout_compact)
+                .contains(&(ExpertAction::MaterialMiracle, 1)),
+            "transient durability=None must still expose collision duty variants for _ActionContents scanning"
+        );
+
+        // Frame 2: 1-frame transient GreyedOutIcon(0) merges with Frame 1 DualSlot(MM, 1) to lock 36205,
+        // but MUST NOT immediately zero material_miracle_charges on a single disagreeing frame!
+        let f2 = pl742
+            .ingest_sample_with_full_observations(
+                "mock",
+                "FFXIV",
+                obs_742_s1.clone(),
+                &[],
+                None,
+                None,
+                Some(dual_transient_grey_glitch),
+                None,
+                None,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                rois_compact,
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg_crp,
+                None,
+                20_220,
+                None,
+            )
+            .expect("742 f2");
+        assert_eq!(f2.spec.recipe_id, Some(36205));
+        assert_eq!(f2.spec.material_miracle_charges, 1);
+        assert_eq!(
+            f2.tracked_state.material_miracle_charges, 1,
+            "1-frame transient GreyedOutIcon(0) must NOT zero charges on the locking frame"
+        );
+
+        // Advance to Step 2, then start same-limits Craft 2 with SingleSlotLayout -> unlocks DualSlot & resolves 36207!
+        let obs_742_s2 = SynthesisObservation {
+            step: Some(2),
+            durability: Some(ValuePair::new(10, 20)),
+            progress: Some(ValuePair::new(900, 4_700)),
+            cp: Some(ValuePair::new(646, 664)),
+            ..obs_742_s1.clone()
+        };
+        for ts in [20_440u64, 20_660] {
+            let _ = pl742
+                .ingest_sample_with_full_observations(
+                    "mock",
+                    "FFXIV",
+                    obs_742_s2.clone(),
+                    &[],
+                    None,
+                    None,
+                    Some(dual_mm_bright),
+                    None,
+                    None,
+                    1.0,
+                    1.0,
+                    (1920, 1080),
+                    None,
+                    rois_compact,
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg_crp,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("742 s2");
+        }
+        assert_eq!(pl742.tracker.state().step, 2);
+
+        let single_obs = DutySteadyHandObservation {
+            layout_mode: DutyActionLayoutMode::Single,
+            layout_confidence: 0.94,
+            observed_charges: Some(0),
+            ocr_fraction: None,
+            icon_mean_value: 0.0,
+            icon_p90_value: 0.0,
+            icon_mean_chroma: 0.0,
+            icon_p90_chroma: 0.0,
+            source: DutySteadyHandObservationSource::SingleSlotLayout,
+            confidence: 0.94,
+            detected_icon_kind: DutyActionIconKind::Unknown,
+            icon_kind_confidence: 0.0,
+        };
+        // 2-frame opening restarts Craft 2 -> clears old DualSlot lock
+        for ts in [20_880u64, 21_100] {
+            let _ = pl742
+                .ingest_sample_with_full_observations(
+                    "mock",
+                    "FFXIV",
+                    obs_742_s1.clone(),
+                    &[],
+                    None,
+                    None,
+                    Some(single_obs),
+                    None,
+                    None,
+                    1.0,
+                    1.0,
+                    (1920, 1080),
+                    None,
+                    rois_compact,
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg_crp,
+                    None,
+                    ts,
+                    None,
+                )
+                .expect("742 c2 restart");
+        }
+        // Next 2 frames with SingleSlotLayout confirm Craft 2 is 36207 (mm = 0)!
+        let _ = pl742
+            .ingest_sample_with_full_observations(
+                "mock",
+                "FFXIV",
+                obs_742_s1.clone(),
+                &[],
+                None,
+                None,
+                Some(single_obs),
+                None,
+                None,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                rois_compact,
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg_crp,
+                None,
+                21_320,
+                None,
+            )
+            .expect("742 c2 f1");
+        let c2_final = pl742
+            .ingest_sample_with_full_observations(
+                "mock",
+                "FFXIV",
+                obs_742_s1,
+                &[],
+                None,
+                None,
+                Some(single_obs),
+                None,
+                None,
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                rois_compact,
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg_crp,
+                None,
+                21_540,
+                None,
+            )
+            .expect("742 c2 f2");
+        assert_eq!(c2_final.spec.recipe_id, Some(36207));
+        assert_eq!(c2_final.spec.material_miracle_charges, 0);
+        assert_eq!(c2_final.tracked_state.material_miracle_charges, 0);
     }
 }

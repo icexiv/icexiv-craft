@@ -2558,3 +2558,85 @@ fn exhaustive_three_way_disambiguation_resolves_100pct_cosmic_expert_and_duty_ac
     assert_eq!(single_7128.spec.stellar_steady_hand_charges, 0);
     assert_eq!(single_7128.spec.material_miracle_charges, 0);
 }
+
+#[test]
+fn tracker_set_spec_if_changed_upgrades_unused_duty_charges_without_clobbering_mid_craft_state() {
+    use craft_session::ExpertStateTracker;
+    use craft_sim::{CraftCondition, CrafterProfile, damaged_waterway_component_preset};
+    use vision::{ObservedCraftingBuffs, SynthesisObservation, ValuePair};
+
+    let mut base_spec = damaged_waterway_component_preset(&CrafterProfile::default());
+    base_spec.stellar_steady_hand_charges = 1;
+    base_spec.material_miracle_charges = 0;
+
+    let mut tracker = ExpertStateTracker::new(base_spec.clone());
+    // Establish mid-craft state (step 3 with active buffs, progress, quality, CP)
+    tracker.ingest_observation(&SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(
+            u32::from(base_spec.max_durability),
+            u32::from(base_spec.max_durability),
+        )),
+        progress: Some(ValuePair::new(0, base_spec.max_progress)),
+        quality: Some(ValuePair::new(0, base_spec.max_quality)),
+        cp: Some(ValuePair::new(
+            u32::from(base_spec.max_cp),
+            u32::from(base_spec.max_cp),
+        )),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+        confidence: 0.99,
+    });
+    tracker.ingest_observation(&SynthesisObservation {
+        window_open: true,
+        step: Some(3),
+        durability: Some(ValuePair::new(
+            u32::from(base_spec.max_durability.saturating_sub(15)),
+            u32::from(base_spec.max_durability),
+        )),
+        progress: Some(ValuePair::new(1_200, base_spec.max_progress)),
+        quality: Some(ValuePair::new(2_400, base_spec.max_quality)),
+        cp: Some(ValuePair::new(
+            u32::from(base_spec.max_cp.saturating_sub(88)),
+            u32::from(base_spec.max_cp),
+        )),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            inner_quiet: 3,
+            waste_not: 4,
+            veneration: 2,
+            confidence: 0.99,
+            ..Default::default()
+        }),
+        confidence: 0.99,
+    });
+    assert_eq!(tracker.state().step, 3);
+    assert_eq!(tracker.state().steady_hand_charges, 1);
+
+    // 1 -> 2 upgrade while unused (state == prev_charges_spec): must lift to 2 without clobbering craft state!
+    let mut upgraded = base_spec.clone();
+    upgraded.stellar_steady_hand_charges = 2;
+    assert!(tracker.set_spec_if_changed(upgraded));
+    assert_eq!(tracker.state().steady_hand_charges, 2);
+    assert_eq!(tracker.state().step, 3);
+    assert_eq!(tracker.state().progress, 1_200);
+    assert_eq!(tracker.state().quality, 2_400);
+    assert_eq!(tracker.state().buffs.inner_quiet, 3);
+    assert_eq!(tracker.state().buffs.waste_not, 4);
+    assert_eq!(tracker.state().buffs.veneration, 2);
+
+    // Simulate spending 1 charge (2 -> 1), then disambiguation lowers spec to 0: must clamp to 0 while keeping craft state!
+    tracker.set_steady_hand_charges(1);
+    let mut cleared = base_spec.clone();
+    cleared.stellar_steady_hand_charges = 0;
+    cleared.material_miracle_charges = 1;
+    assert!(tracker.set_spec_if_changed(cleared));
+    assert_eq!(tracker.state().steady_hand_charges, 0);
+    assert_eq!(tracker.state().material_miracle_charges, 1);
+    assert_eq!(tracker.state().step, 3);
+    assert_eq!(tracker.state().progress, 1_200);
+    assert_eq!(tracker.state().buffs.inner_quiet, 3);
+}

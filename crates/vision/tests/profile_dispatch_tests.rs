@@ -1232,6 +1232,11 @@ fn duty_action_real_50pct_multiply_dim_catches_steady_hand_and_material_miracle_
         DutySteadyHandObservationSource::GreyedOutIcon,
         "bright Steady Hand without digits must never false-zero: {obs_ssh_bright:?}"
     );
+    assert_eq!(
+        obs_ssh_bright.effective_availability_state(),
+        vision::IconAvailabilityState::Bright,
+        "bright Steady Hand without digits must report Bright availability_state: {obs_ssh_bright:?}"
+    );
 
     let mut ssh_dim_img = RgbaImage::from_pixel(440, 320, Rgba([34, 38, 44, 255]));
     draw_slot_rgb(
@@ -1256,6 +1261,11 @@ fn duty_action_real_50pct_multiply_dim_catches_steady_hand_and_material_miracle_
         obs_ssh_dim.source,
         DutySteadyHandObservationSource::GreyedOutIcon,
         "0.50x multiply dimmed Steady Hand must hit GreyedOutIcon: {obs_ssh_dim:?}"
+    );
+    assert_eq!(
+        obs_ssh_dim.effective_availability_state(),
+        vision::IconAvailabilityState::Disabled,
+        "0.50x multiply dimmed Steady Hand must report Disabled availability_state: {obs_ssh_dim:?}"
     );
     assert_eq!(obs_ssh_dim.observed_charges, Some(0));
     assert!((obs_ssh_dim.icon_mean_value - 0.29).abs() < 0.04);

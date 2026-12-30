@@ -13,7 +13,10 @@ use craft_rl::{
     CollectibleGoalMode, ExpertOnlineSolver, ExpertSolveOutput, ExpertSolverConfig,
     ExpertSolverEngine, MlpPolicyValueEvaluator, SpeedPreferenceMode,
 };
-use craft_session::normal_750_recipe_preset;
+use craft_session::{
+    CosmicDutyActionKind, CosmicDutyActionPerCraftLimit, CosmicDutyCraftState, DutyCraftBudget,
+    RecipeDatabase, normal_750_recipe_preset, recipe_spec_from_id,
+};
 use craft_sim::{
     ActionOutcome, CraftCondition, CrafterProfile, DoHJob, ExpertAction, ExpertRecipeSpec,
     ExpertSim, ExpertState, STANDARD_CONDITIONS_FLAG, conditions_flag_for_rlvl,
@@ -85,6 +88,11 @@ pub enum SimRecipeKind {
     ExpertWaterway,
     /// Lv100 normal 750 HQ recipe (70 durability, standard CN 7.55 4-orb Markov).
     Normal750,
+    /// CN 7.55 Cosmic Exploration recipe with `宇宙稳手` (`U1392`, r37984, SSH x2).
+    CosmicSteadyHand,
+    /// CN 7.55 Cosmic Exploration recipe with `奇迹之材` (`U1397`, r38200, MM x4).
+    #[allow(dead_code)]
+    CosmicMaterialMiracle,
 }
 
 /// All 10 interactive orb conditions exposed in the sandbox dropdown (including observable `Robust` / 强韧).
@@ -143,6 +151,8 @@ pub struct SimSandbox {
     pub last_solve: Option<ExpertSolveOutput>,
     pub hidden_hotbar_actions: HashSet<ExpertAction>,
     pub collectible_goal_mode: CollectibleGoalMode,
+    pub cosmic_duty_per_craft_limit: CosmicDutyActionPerCraftLimit,
+    pub cosmic_duty_state: CosmicDutyCraftState,
     cached_solver: Option<CachedSimSolver>,
     chart_points: Vec<ChartPoint>,
     steps_history: Vec<HistoryStep>,
@@ -162,6 +172,8 @@ impl SimSandbox {
             last_solve: None,
             hidden_hotbar_actions: HashSet::new(),
             collectible_goal_mode: CollectibleGoalMode::MultiTier,
+            cosmic_duty_per_craft_limit: CosmicDutyActionPerCraftLimit::Auto,
+            cosmic_duty_state: CosmicDutyCraftState::default(),
             cached_solver: None,
             chart_points: Vec::new(),
             steps_history: Vec::new(),
@@ -206,6 +218,15 @@ impl SimSandbox {
         }
     }
 
+    fn init_cosmic_duty_for_spec(&mut self, spec: &ExpertRecipeSpec) {
+        let db = RecipeDatabase::global();
+        let mission = spec
+            .recipe_id
+            .and_then(|rid| db.cosmic_mission_for_recipe(rid));
+        self.cosmic_duty_state =
+            CosmicDutyCraftState::for_spec(spec, mission, self.cosmic_duty_per_craft_limit);
+    }
+
     fn solve_state(
         &mut self,
         state: &ExpertState,
@@ -214,6 +235,11 @@ impl SimSandbox {
         speed_pref: SpeedPreferenceMode,
         budget_ms: u64,
     ) -> ExpertSolveOutput {
+        let solver_state = if self.cosmic_duty_state.action_kind.is_some() {
+            self.cosmic_duty_state.apply_lit_as_1_to_solver_state(*state)
+        } else {
+            *state
+        };
         let engine = ExpertSolverEngine::default_for_weights(rl_model.is_some());
         let model_ptr = rl_model
             .as_ref()
@@ -255,7 +281,7 @@ impl SimSandbox {
             .as_ref()
             .expect("sim solver initialized")
             .solver
-            .solve(state, spec)
+            .solve(&solver_state, spec)
     }
 
     fn step_sim_once(
@@ -275,7 +301,7 @@ impl SimSandbox {
         Some((outcome, next_cond))
     }
 
-    /// Build a fresh recipe spec for `ExpertWaterway` or `Normal750`.
+    /// Build a fresh recipe spec for the chosen sandbox recipe archetype.
     pub fn build_recipe_spec(
         kind: SimRecipeKind,
         job: DoHJob,
@@ -284,6 +310,20 @@ impl SimSandbox {
         match kind {
             SimRecipeKind::ExpertWaterway => damaged_waterway_component_preset(profile),
             SimRecipeKind::Normal750 => normal_750_recipe_preset(job, profile),
+            SimRecipeKind::CosmicSteadyHand => recipe_spec_from_id(37_984, profile)
+                .unwrap_or_else(|| {
+                    let mut s = damaged_waterway_component_preset(profile);
+                    s.recipe_id = Some(37_984);
+                    s.stellar_steady_hand_charges = 2;
+                    s
+                }),
+            SimRecipeKind::CosmicMaterialMiracle => recipe_spec_from_id(38_200, profile)
+                .unwrap_or_else(|| {
+                    let mut s = damaged_waterway_component_preset(profile);
+                    s.recipe_id = Some(38_200);
+                    s.material_miracle_charges = 4;
+                    s
+                }),
         }
     }
 
@@ -306,6 +346,7 @@ impl SimSandbox {
                 self.spec = None;
                 self.state = None;
                 self.last_solve = None;
+                self.cosmic_duty_state = CosmicDutyCraftState::default();
                 self.chart_points.clear();
                 self.steps_history.clear();
                 self.build_frame_output(profile, false)
@@ -370,6 +411,7 @@ impl SimSandbox {
         self.steps_history.clear();
 
         let spec = Self::build_recipe_spec(kind, job, profile);
+        self.init_cosmic_duty_for_spec(&spec);
         let state = ExpertState::initial(&spec);
         let budget = if rl_model.is_some() {
             crate::runtime::DEFAULT_RL_SOLVER_BUDGET_MS
@@ -418,6 +460,14 @@ impl SimSandbox {
         let Some((outcome, _)) = self.step_sim_once(&cur_state, &spec, action) else {
             return self.build_frame_output(profile, false);
         };
+        if let Some(used_kind) = CosmicDutyActionKind::from_action(action)
+            && self.cosmic_duty_state.action_kind == Some(used_kind)
+        {
+            let next_uses = self.cosmic_duty_state.used_this_craft.saturating_add(1);
+            if self.cosmic_duty_state.sync_uses_this_craft(next_uses) {
+                self.reset_solver_search_cache();
+            }
+        }
         let next_state = outcome.next_state;
         self.state = Some(next_state);
 
@@ -497,6 +547,20 @@ impl SimSandbox {
         self.build_frame_output(profile, false)
     }
 
+    /// Manually override the active craft's Cosmic duty-action remaining budget and re-solve.
+    pub fn set_current_craft_duty_budget(
+        &mut self,
+        budget: DutyCraftBudget,
+        profile: &CrafterProfile,
+        rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
+        speed_pref: SpeedPreferenceMode,
+    ) -> SimFrameOutput {
+        if self.cosmic_duty_state.apply_manual_override(budget) {
+            self.reset_solver_search_cache();
+        }
+        self.sync_config_and_resolve(profile, rl_model, speed_pref)
+    }
+
     /// Immediately sync crafter profile / strategy / model changes into active craft and re-solve.
     pub fn sync_config_and_resolve(
         &mut self,
@@ -507,6 +571,18 @@ impl SimSandbox {
         let (Some(mut spec), Some(mut state)) = (self.spec.clone(), self.state) else {
             return self.build_frame_output(profile, false);
         };
+
+        let db = RecipeDatabase::global();
+        let mission = spec
+            .recipe_id
+            .and_then(|rid| db.cosmic_mission_for_recipe(rid));
+        if self.cosmic_duty_state.sync_per_craft_limit_in_staging(
+            mission,
+            self.cosmic_duty_per_craft_limit,
+            state.step,
+        ) {
+            self.reset_solver_search_cache();
+        }
 
         let (_, _, cp) = profile.effective_stats();
         let (base_p, base_q) = craft_session::base_efficiency_for_rlvl(spec.recipe_level, profile);
@@ -574,6 +650,7 @@ impl SimSandbox {
         self.started_ms = unix_timestamp_ms();
         self.chart_points.clear();
         self.steps_history.clear();
+        self.init_cosmic_duty_for_spec(&spec);
 
         let mut state = ExpertState::initial(&spec);
         let pre_budget = if rl_model.is_some() { 20 } else { 40 };
@@ -637,6 +714,7 @@ impl SimSandbox {
             self.started_ms = unix_timestamp_ms();
             self.chart_points.clear();
             self.steps_history.clear();
+            self.init_cosmic_duty_for_spec(&spec);
 
             let mut state = ExpertState::initial(&spec);
             let mut last_act: Option<ExpertAction> = None;
@@ -699,6 +777,7 @@ impl SimSandbox {
         self.started_ms = unix_timestamp_ms();
         self.chart_points.clear();
         self.steps_history.clear();
+        self.init_cosmic_duty_for_spec(&spec);
 
         let mut state = ExpertState::initial(&spec);
         let pre_budget = if rl_model.is_some() { 20 } else { 40 };
@@ -870,6 +949,7 @@ impl SimSandbox {
             cosmic_steady_hand_max_charges: spec.stellar_steady_hand_charges,
             material_miracle_charges: st.material_miracle_charges,
             material_miracle_max_charges: spec.material_miracle_charges,
+            cosmic_duty_state: self.cosmic_duty_state,
             duty_action_layout_mode: ffprofile::DutyActionLayoutMode::Dual,
             step: st.step,
             condition: st.condition,

@@ -17,9 +17,10 @@ use craft_rl::{
     ExpertSolverEngine, MlpPolicyValueEvaluator, SpeedPreferenceMode,
 };
 use craft_session::{
-    ActionConfidence, CraftSessionMachine, DutyActionDisambiguationHint,
+    ActionConfidence, CosmicDutyActionKind, CosmicDutyActionPerCraftLimit, CosmicDutyCraftState,
+    CraftSessionMachine, DutyActionDisambiguationHint, DutyCraftBudget,
     EfficiencyCalibrationAlert, ExpertStateTracker, LimitsDecision, RecipeCollisionInfo,
-    RecipeDisambiguationHints, RecipeLimitsStabilizer, SESSION_CLOSED_CLEAR_STREAK,
+    RecipeDatabase, RecipeDisambiguationHints, RecipeLimitsStabilizer, SESSION_CLOSED_CLEAR_STREAK,
     SESSION_REOPEN_CHANGE_CONFIRM_STREAK, SESSION_REOPEN_OPENING_CONFIRM_STREAK, SessionInput,
     SessionPersistOp, SessionPhase, SessionSnapshot, SessionTopAction, SessionTransition,
     identify_recipe_detailed, identify_recipe_detailed_with_cp_floor,
@@ -278,6 +279,9 @@ pub struct SharedWorkerConfig {
     pub pinned_spec: Option<ExpertRecipeSpec>,
     pub speed_preference: SpeedPreferenceMode,
     pub collectible_goal_mode: CollectibleGoalMode,
+    pub cosmic_duty_per_craft_limit: CosmicDutyActionPerCraftLimit,
+    /// Monotonically-sequenced manual mid-craft budget override request `(seq, budget)`.
+    pub manual_duty_budget_override: Option<(u64, DutyCraftBudget)>,
     pub calibration: GeometryCalibration,
     pub capture_backend_preference: CaptureBackendPreference,
     pub snapshot: Option<FfxivProfileSnapshot>,
@@ -312,6 +316,7 @@ pub struct RuntimeSamplePayload {
     pub duty_action_layout_mode: DutyActionLayoutMode,
     #[allow(dead_code)]
     pub duty_steady_hand: Option<DutySteadyHandObservation>,
+    pub cosmic_duty_state: CosmicDutyCraftState,
     /// True once a real recipe has been pinned or identified from live observation limits
     /// (prevents cold-start placeholder specs from ever leaking into solver or UI).
     pub recipe_identified: bool,
@@ -378,6 +383,7 @@ struct SolveConfigSignature {
     recipe_job_level: u8,
     stellar_steady_hand_charges: u8,
     material_miracle_charges: u8,
+    effective_duty_usable: bool,
     is_expert: bool,
     is_collectable: bool,
     specialist: bool,
@@ -561,8 +567,12 @@ pub struct LiveCopilotPipeline {
     gate_suppressed_until_clear: bool,
     need_gcd_baseline_reset: bool,
     recent_casting_ts_ms: Option<u64>,
-    duty_steady_hand_pending: Option<(u8, u8)>,
+    duty_availability_pending: Option<(IconAvailabilityState, u8)>,
     last_duty_action_mode: DutyActionLayoutMode,
+    cosmic_duty_state: CosmicDutyCraftState,
+    cosmic_duty_recipe_key: Option<(Option<u32>, Option<CosmicDutyActionKind>, u8)>,
+    last_per_craft_limit: CosmicDutyActionPerCraftLimit,
+    last_manual_duty_override_seq: u64,
     specialist_debouncer: SpecialistAvailabilityDebouncer,
     need_specialist_baseline_reset: bool,
     stop_flag: Option<Arc<AtomicBool>>,
@@ -606,8 +616,12 @@ impl LiveCopilotPipeline {
             gate_suppressed_until_clear: false,
             need_gcd_baseline_reset: false,
             recent_casting_ts_ms: None,
-            duty_steady_hand_pending: None,
+            duty_availability_pending: None,
             last_duty_action_mode: DutyActionLayoutMode::Dual,
+            cosmic_duty_state: CosmicDutyCraftState::default(),
+            cosmic_duty_recipe_key: None,
+            last_per_craft_limit: CosmicDutyActionPerCraftLimit::Auto,
+            last_manual_duty_override_seq: 0,
             specialist_debouncer: SpecialistAvailabilityDebouncer::default(),
             need_specialist_baseline_reset: false,
             stop_flag: None,
@@ -622,6 +636,90 @@ impl LiveCopilotPipeline {
 
     pub fn last_duty_action_mode(&self) -> DutyActionLayoutMode {
         self.last_duty_action_mode
+    }
+
+    #[allow(dead_code)]
+    pub fn cosmic_duty_state(&self) -> CosmicDutyCraftState {
+        self.cosmic_duty_state
+    }
+
+    fn cosmic_duty_recipe_key_for_spec(
+        spec: &ExpertRecipeSpec,
+    ) -> (Option<u32>, Option<CosmicDutyActionKind>, u8) {
+        let (kind, max_c) = CosmicDutyActionKind::from_spec(spec)
+            .map_or((None, 0), |(k, m)| (Some(k), m));
+        (spec.recipe_id, kind, max_c)
+    }
+
+    fn clear_cosmic_duty_budget(&mut self) {
+        self.cosmic_duty_state = CosmicDutyCraftState::default();
+        self.cosmic_duty_recipe_key = None;
+        self.duty_availability_pending = None;
+    }
+
+    fn init_cosmic_duty_budget_for_current_spec(&mut self, limit: CosmicDutyActionPerCraftLimit) {
+        let spec = self.tracker.spec();
+        let db = RecipeDatabase::global();
+        let mission = spec
+            .recipe_id
+            .and_then(|rid| db.cosmic_mission_for_recipe(rid));
+        self.cosmic_duty_state = CosmicDutyCraftState::for_spec(spec, mission, limit);
+        self.cosmic_duty_recipe_key = Some(Self::cosmic_duty_recipe_key_for_spec(spec));
+        self.last_per_craft_limit = limit;
+        self.duty_availability_pending = None;
+    }
+
+    fn sync_cosmic_duty_budget_with_spec_and_cfg(&mut self, cfg: &SharedWorkerConfig) -> bool {
+        let key = Self::cosmic_duty_recipe_key_for_spec(self.tracker.spec());
+        let mut changed = false;
+        if self.cosmic_duty_recipe_key != Some(key) {
+            self.init_cosmic_duty_budget_for_current_spec(cfg.cosmic_duty_per_craft_limit);
+            changed = true;
+        } else if cfg.cosmic_duty_per_craft_limit != self.last_per_craft_limit {
+            self.last_per_craft_limit = cfg.cosmic_duty_per_craft_limit;
+            let db = RecipeDatabase::global();
+            let mission = self
+                .tracker
+                .spec()
+                .recipe_id
+                .and_then(|rid| db.cosmic_mission_for_recipe(rid));
+            if self.cosmic_duty_state.sync_per_craft_limit_in_staging(
+                mission,
+                cfg.cosmic_duty_per_craft_limit,
+                self.tracker.state().step,
+            ) {
+                changed = true;
+            }
+        }
+        if let Some((seq, budget)) = cfg.manual_duty_budget_override
+            && seq != self.last_manual_duty_override_seq
+        {
+            self.last_manual_duty_override_seq = seq;
+            if self.cosmic_duty_state.apply_manual_override(budget) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.reset_solver_search_cache();
+            self.cached_solve = None;
+            self.cached_solve_step = None;
+        }
+        changed
+    }
+
+    fn sync_cosmic_duty_uses_from_tracker(&mut self) -> bool {
+        let Some(kind) = self.cosmic_duty_state.action_kind else {
+            return false;
+        };
+        let prev_usable = self.cosmic_duty_state.effective_usable();
+        let uses = self.tracker.duty_action_uses_this_craft(kind);
+        let changed = self.cosmic_duty_state.sync_uses_this_craft(uses);
+        if changed && self.cosmic_duty_state.effective_usable() != prev_usable {
+            self.reset_solver_search_cache();
+            self.cached_solve = None;
+            self.cached_solve_step = None;
+        }
+        changed
     }
 
     pub fn turn_gate(&self) -> TurnGatePhase {
@@ -874,6 +972,7 @@ impl LiveCopilotPipeline {
         self.recipe_initialized = false;
         self.locked_recipe_lookup = None;
         self.clear_recipe_disambiguation();
+        self.clear_cosmic_duty_budget();
         self.session_observed_max_cp = None;
         reset_observed_cp_debounce();
         self.last_used_pinned_spec = false;
@@ -933,7 +1032,7 @@ impl LiveCopilotPipeline {
         self.reset_gcd_watchdog();
         self.new_craft_open_streak = 0;
         self.gate_suppressed_until_clear = false;
-        self.duty_steady_hand_pending = None;
+        self.duty_availability_pending = None;
         self.reset_specialist_availability_state(request_gcd_reset);
         if request_gcd_reset {
             self.need_gcd_baseline_reset = true;
@@ -1305,6 +1404,7 @@ impl LiveCopilotPipeline {
                 character_stats_reading: None,
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand: None,
+                cosmic_duty_state: self.cosmic_duty_state,
                 recipe_identified: self.recipe_initialized,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
@@ -1395,6 +1495,7 @@ impl LiveCopilotPipeline {
                 self.recipe_initialized = false;
                 self.locked_recipe_lookup = None;
                 self.clear_recipe_disambiguation();
+                self.clear_cosmic_duty_budget();
                 self.session_observed_max_cp = None;
                 reset_observed_cp_debounce();
                 self.last_used_pinned_spec = false;
@@ -1430,6 +1531,7 @@ impl LiveCopilotPipeline {
                 character_stats_reading: None,
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand: None,
+                cosmic_duty_state: self.cosmic_duty_state,
                 recipe_identified: self.recipe_initialized,
                 spec: self.tracker.spec().clone(),
                 tracked_state: tracked_state_out,
@@ -1626,6 +1728,7 @@ impl LiveCopilotPipeline {
                         character_stats_reading: None,
                         duty_action_layout_mode: self.last_duty_action_mode,
                         duty_steady_hand: None,
+                        cosmic_duty_state: self.cosmic_duty_state,
                         recipe_identified: self.recipe_initialized,
                         spec: self.tracker.spec().clone(),
                         tracked_state: *self.tracker.state(),
@@ -1703,6 +1806,7 @@ impl LiveCopilotPipeline {
                 character_stats_reading: None,
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand,
+                cosmic_duty_state: self.cosmic_duty_state,
                 recipe_identified: self.recipe_initialized,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
@@ -1799,12 +1903,13 @@ impl LiveCopilotPipeline {
                         self.cached_solve = None;
                         self.cached_solve_step = None;
                         self.clear_casting_gate(true);
+                        self.clear_cosmic_duty_budget();
                         forced_resolve = true;
                         session_reset_this_frame = true;
                     }
                     self.locked_recipe_lookup = None;
                     self.clear_recipe_disambiguation();
-                    self.duty_steady_hand_pending = None;
+                    self.duty_availability_pending = None;
                     reset_observed_cp_debounce();
                     self.session_observed_max_cp = obs
                         .cp
@@ -1823,7 +1928,7 @@ impl LiveCopilotPipeline {
             let pre_terminal =
                 self.recipe_initialized && self.tracker.state().is_terminal(self.tracker.spec());
             let name_hint_updated = self.advance_recipe_name_disambiguation(recipe_title_match);
-            let (duty_hint_updated, confirmed_duty_charges) = self
+            let (duty_hint_updated, _confirmed_duty_charges) = self
                 .advance_duty_action_disambiguation(duty_steady_hand, pre_gcd_dimmed, pre_terminal);
             let disambiguation_updated = name_hint_updated || duty_hint_updated;
 
@@ -1876,19 +1981,6 @@ impl LiveCopilotPipeline {
                     if spec_changed {
                         self.reset_solver_search_cache();
                         forced_resolve = true;
-                    }
-                    if duty_hint_updated && let Some(raw_c) = confirmed_duty_charges {
-                        let ssh_max = self.tracker.spec().stellar_steady_hand_charges;
-                        let mm_max = self.tracker.spec().material_miracle_charges;
-                        if ssh_max > 0 {
-                            self.tracker.set_steady_hand_charges(raw_c.min(ssh_max));
-                            self.reset_solver_search_cache();
-                            forced_resolve = true;
-                        } else if mm_max > 0 {
-                            self.tracker.set_material_miracle_charges(raw_c.min(mm_max));
-                            self.reset_solver_search_cache();
-                            forced_resolve = true;
-                        }
                     }
                 } else if !self.recipe_initialized
                     && let (Some(p), Some(q)) = (obs.progress, obs.quality)
@@ -1975,6 +2067,7 @@ impl LiveCopilotPipeline {
                 character_stats_reading: None,
                 duty_action_layout_mode: self.last_duty_action_mode,
                 duty_steady_hand,
+                cosmic_duty_state: CosmicDutyCraftState::default(),
                 recipe_identified: false,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
@@ -1996,6 +2089,12 @@ impl LiveCopilotPipeline {
                 session_snapshot: self.current_snapshot_noop(),
                 persist_ops: preflight_persist_ops,
             });
+        }
+
+        // 2a-bis. Sync per-craft Cosmic duty-action budget (`本炉剩余`) with identified recipe,
+        //         Staging limit changes, and explicit mid-craft manual overrides.
+        if self.sync_cosmic_duty_budget_with_spec_and_cfg(cfg) {
+            forced_resolve = true;
         }
 
         // 2b. Once recipe is locked, enforce ConditionsFlag candidate masking on condition classification
@@ -2098,7 +2197,7 @@ impl LiveCopilotPipeline {
                 self.turn_gate = TurnGatePhase::Settled;
             }
             TurnGatePhase::Casting { since_ms } => {
-                self.duty_steady_hand_pending = None;
+                self.duty_availability_pending = None;
                 self.specialist_debouncer.clear_streaks();
                 self.recent_casting_ts_ms = Some(ts_ms);
                 if raw_signal_a {
@@ -2155,7 +2254,7 @@ impl LiveCopilotPipeline {
                 } else {
                     // GCD recovered to bright -> wait 1 confirmation frame for numbers/buffs to settle.
                     self.turn_gate = TurnGatePhase::PostGcdSettle;
-                    let _ = self.update_duty_charges_debounced(duty_steady_hand, false);
+                    let _ = self.update_duty_availability_debounced(duty_steady_hand, false);
                     return Ok(self.build_frozen_payload(
                         backend_name,
                         window_title,
@@ -2204,7 +2303,7 @@ impl LiveCopilotPipeline {
                         "PostGcdSettle: no panel state change after GCD recovery; returning to Settled with 0 writes"
                     );
                     duty_changed =
-                        self.update_duty_charges_debounced(duty_steady_hand, raw_signal_a);
+                        self.update_duty_availability_debounced(duty_steady_hand, raw_signal_a);
                 }
 
                 self.step_advance_streak = None;
@@ -2226,7 +2325,7 @@ impl LiveCopilotPipeline {
                     self.step_advance_streak = None;
                     self.settled_cond_divergence_streak = None;
                     self.settled_state_divergence_streak = None;
-                    self.duty_steady_hand_pending = None;
+                    self.duty_availability_pending = None;
                     self.specialist_debouncer.clear_streaks();
                     self.recent_casting_ts_ms = Some(ts_ms);
                     self.turn_gate = TurnGatePhase::Casting { since_ms: ts_ms };
@@ -2284,7 +2383,9 @@ impl LiveCopilotPipeline {
                         self.settled_state_divergence_streak = None;
                         self.clear_recipe_disambiguation();
                         self.locked_recipe_lookup = None;
-                        self.duty_steady_hand_pending = None;
+                        self.init_cosmic_duty_budget_for_current_spec(
+                            cfg.cosmic_duty_per_craft_limit,
+                        );
                         self.reset_gcd_watchdog();
                         self.reset_specialist_availability_state(true);
                         session_reset_this_frame = true;
@@ -2414,8 +2515,8 @@ impl LiveCopilotPipeline {
                             should_ingest_tracker = true;
                             call_session_machine = true;
                         } else {
-                            duty_changed =
-                                self.update_duty_charges_debounced(duty_steady_hand, raw_signal_a);
+                            duty_changed = self
+                                .update_duty_availability_debounced(duty_steady_hand, raw_signal_a);
                             if self.session_machine.phase() == SessionPhase::Suspended
                                 && (raw_obs.durability.is_some() || raw_obs.progress.is_some())
                             {
@@ -2455,7 +2556,7 @@ impl LiveCopilotPipeline {
                 self.tracker.notify_buff_panel_empty();
                 state_changed = true;
             }
-            if self.update_duty_charges_debounced(duty_steady_hand, raw_signal_a) {
+            if self.update_duty_availability_debounced(duty_steady_hand, raw_signal_a) {
                 state_changed = true;
             }
         }
@@ -2465,8 +2566,12 @@ impl LiveCopilotPipeline {
         if craft_step_restarted {
             self.clear_recipe_disambiguation();
             self.locked_recipe_lookup = None;
-            self.duty_steady_hand_pending = None;
+            self.init_cosmic_duty_budget_for_current_spec(cfg.cosmic_duty_per_craft_limit);
             self.reset_specialist_availability_state(true);
+            state_changed = true;
+        }
+        if self.sync_cosmic_duty_uses_from_tracker() {
+            state_changed = true;
         }
 
         // 4b. Hotbar availability (CarefulObservation / HeartAndSoul / QuickInnovation / TrainedPerfection):
@@ -2533,6 +2638,7 @@ impl LiveCopilotPipeline {
             recipe_job_level: cur_spec.recipe_job_level,
             stellar_steady_hand_charges: cur_spec.stellar_steady_hand_charges,
             material_miracle_charges: cur_spec.material_miracle_charges,
+            effective_duty_usable: self.cosmic_duty_state.effective_usable(),
             is_expert: cur_spec.is_expert,
             is_collectable: cur_spec.is_collectable,
             specialist: cur_spec.specialist,
@@ -2557,7 +2663,10 @@ impl LiveCopilotPipeline {
         if !is_terminal_state
             && (state_changed || self.cached_solve.is_none() || cfg_changed || forced_resolve)
         {
-            let state_copy = *self.tracker.state();
+            let raw_state_copy = *self.tracker.state();
+            let state_copy = self
+                .cosmic_duty_state
+                .apply_lit_as_1_to_solver_state(raw_state_copy);
             let spec_copy = self.tracker.spec().clone();
             if let Some(cb) = on_solve_start {
                 cb(state_copy.step);
@@ -2736,6 +2845,7 @@ impl LiveCopilotPipeline {
             character_stats_reading: None,
             duty_action_layout_mode: self.last_duty_action_mode,
             duty_steady_hand,
+            cosmic_duty_state: self.cosmic_duty_state,
             recipe_identified: self.recipe_initialized,
             spec: sp,
             tracked_state: st,
@@ -2797,6 +2907,7 @@ impl LiveCopilotPipeline {
             character_stats_reading: None,
             duty_action_layout_mode: self.last_duty_action_mode,
             duty_steady_hand,
+            cosmic_duty_state: self.cosmic_duty_state,
             recipe_identified: self.recipe_initialized,
             spec: self.tracker.spec().clone(),
             tracked_state: *self.tracker.state(),
@@ -2964,9 +3075,9 @@ impl LiveCopilotPipeline {
         }
     }
 
-    /// `_ActionContents` 任务指令 1（宇宙稳手 / 奇迹之材，互斥）剩余次数 2 帧防抖同步
-    /// （GCD 压暗期间严格冻结，防误清零）
-    fn update_duty_charges_debounced(
+    /// `_ActionContents` 任务指令 1（宇宙稳手 / 奇迹之材）`0.50×` 亮/暗可用性 2 帧防抖同步
+    /// （GCD 压暗与终态期间严格冻结；不以易抖动的 `x/y` 数字 OCR 覆盖本炉计数）
+    fn update_duty_availability_debounced(
         &mut self,
         duty_steady_hand: Option<DutySteadyHandObservation>,
         gcd_dimmed: bool,
@@ -2974,36 +3085,32 @@ impl LiveCopilotPipeline {
         let is_terminal_state = self.tracker.state().is_terminal(self.tracker.spec());
         if let Some(d_obs) = duty_steady_hand {
             self.last_duty_action_mode = d_obs.layout_mode;
-            let ssh_max = self.tracker.spec().stellar_steady_hand_charges;
-            let mm_max = self.tracker.spec().material_miracle_charges;
-            let recipe_max = ssh_max.max(mm_max);
-            if gcd_dimmed || is_terminal_state || recipe_max == 0 {
-                self.duty_steady_hand_pending = None;
+            if gcd_dimmed || is_terminal_state || self.cosmic_duty_state.action_kind.is_none() {
+                self.duty_availability_pending = None;
                 return false;
             }
-            if let Some(raw_c) = d_obs.observed_charges {
-                let obs_c = raw_c.min(recipe_max);
-                let count = match self.duty_steady_hand_pending {
-                    Some((prev_c, n)) if prev_c == obs_c => n.saturating_add(1),
-                    _ => 1,
-                };
-                self.duty_steady_hand_pending = Some((obs_c, count));
-                if count >= 2 {
-                    if ssh_max > 0 && self.tracker.state().steady_hand_charges != obs_c {
-                        self.tracker.set_steady_hand_charges(obs_c);
-                        self.reset_solver_search_cache();
-                        return true;
-                    } else if mm_max > 0 && self.tracker.state().material_miracle_charges != obs_c {
-                        self.tracker.set_material_miracle_charges(obs_c);
-                        self.reset_solver_search_cache();
-                        return true;
-                    }
+            let avail = d_obs.effective_availability_state();
+            if avail == IconAvailabilityState::Unknown {
+                self.duty_availability_pending = None;
+                return false;
+            }
+            let count = match self.duty_availability_pending {
+                Some((prev, n)) if prev == avail => n.saturating_add(1),
+                _ => 1,
+            };
+            self.duty_availability_pending = Some((avail, count));
+            if count >= 2 {
+                let exhausted = avail == IconAvailabilityState::Disabled;
+                if self
+                    .cosmic_duty_state
+                    .set_action_contents_exhausted(exhausted)
+                {
+                    self.reset_solver_search_cache();
+                    return true;
                 }
-            } else {
-                self.duty_steady_hand_pending = None;
             }
         } else if gcd_dimmed || is_terminal_state {
-            self.duty_steady_hand_pending = None;
+            self.duty_availability_pending = None;
         }
         false
     }
@@ -4612,6 +4719,8 @@ mod specialist_availability_tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::Auto,
             collectible_goal_mode: CollectibleGoalMode::MultiTier,
+            cosmic_duty_per_craft_limit: CosmicDutyActionPerCraftLimit::Auto,
+            manual_duty_budget_override: None,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: CaptureBackendPreference::Auto,
             snapshot: None,
@@ -6605,6 +6714,7 @@ mod specialist_availability_tests {
             confidence: 0.91,
             detected_icon_kind: DutyActionIconKind::MaterialMiracle,
             icon_kind_confidence: 0.88,
+            availability_state: IconAvailabilityState::Bright,
         };
         // 2 consecutive Step-2 frames advance tracker to Step 2 AND confirm DualSlot(MM, 1/1)
         let _ = pl742
@@ -6701,6 +6811,7 @@ mod specialist_availability_tests {
             confidence: 0.94,
             detected_icon_kind: DutyActionIconKind::Unknown,
             icon_kind_confidence: 0.0,
+            availability_state: IconAvailabilityState::Disabled,
         };
         let p_7128_1 = pl7128
             .ingest_sample_with_full_observations(
@@ -6999,6 +7110,7 @@ mod specialist_availability_tests {
             confidence: 0.91,
             detected_icon_kind: DutyActionIconKind::MaterialMiracle,
             icon_kind_confidence: 0.88,
+            availability_state: IconAvailabilityState::Bright,
         };
         let dual_transient_grey_glitch = DutySteadyHandObservation {
             layout_mode: DutyActionLayoutMode::Dual,
@@ -7013,6 +7125,7 @@ mod specialist_availability_tests {
             confidence: 0.78,
             detected_icon_kind: DutyActionIconKind::Unknown,
             icon_kind_confidence: 0.0,
+            availability_state: IconAvailabilityState::Disabled,
         };
 
         // Frame 1: locks initial 36207 (mm=0) + streak=1 DualSlot(MM, 1, obs=1)
@@ -7140,6 +7253,7 @@ mod specialist_availability_tests {
             confidence: 0.94,
             detected_icon_kind: DutyActionIconKind::Unknown,
             icon_kind_confidence: 0.0,
+            availability_state: IconAvailabilityState::Disabled,
         };
         // 2-frame opening restarts Craft 2 -> clears old DualSlot lock
         for ts in [20_880u64, 21_100] {
@@ -7249,6 +7363,8 @@ mod specialist_availability_tests {
             pinned_spec: Some(spec.clone()),
             speed_preference: SpeedPreferenceMode::default(),
             collectible_goal_mode: CollectibleGoalMode::default(),
+            cosmic_duty_per_craft_limit: CosmicDutyActionPerCraftLimit::Auto,
+            manual_duty_budget_override: None,
             calibration: GeometryCalibration::default(),
             capture_backend_preference: CaptureBackendPreference::Auto,
             snapshot: None,

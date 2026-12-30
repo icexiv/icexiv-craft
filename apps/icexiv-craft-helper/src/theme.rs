@@ -1638,6 +1638,102 @@ pub fn segmented_toggle_4_with_dots(
     clicked
 }
 
+/// Compact 4-option segmented toggle for inline single-row controls (e.g. `0 | 1 | 2 | 不限`).
+///
+/// When `muted_active` is `true` (e.g. in-game `_ActionContents` is dimmed and overriding a non-zero
+/// preset budget to effective `0`), the active segment uses a soft neutral muted highlight instead
+/// of primary accent blue while remaining fully clickable for manual override.
+pub fn segmented_toggle_4_compact(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    labels: [&str; 4],
+    active_idx: usize,
+    muted_active: bool,
+    height: f32,
+    p: Palette,
+) -> Option<usize> {
+    let font_id = egui::FontId::proportional(11.5);
+    let seg_pad_x = 8.0;
+    let gap = 2.0;
+    let outer_pad = 2.0;
+    let widths: [f32; 4] = labels.map(|lbl| {
+        let w = ui.fonts_mut(|f| {
+            f.layout_no_wrap(lbl.to_string(), font_id.clone(), p.text)
+                .size()
+                .x
+        });
+        (w + seg_pad_x * 2.0).ceil().max(26.0)
+    });
+    let total_w = outer_pad * 2.0 + widths[0] + widths[1] + widths[2] + widths[3] + gap * 3.0;
+    let inner_h = (height - outer_pad * 2.0).max(18.0);
+
+    let (outer_rect, _) = ui.allocate_exact_size(egui::vec2(total_w, height), egui::Sense::hover());
+    if ui.is_rect_visible(outer_rect) {
+        ui.painter().rect(
+            outer_rect,
+            egui::CornerRadius::same(RADIUS_CONTROL),
+            p.surface_alt,
+            egui::Stroke::new(1.0_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let mut clicked = None;
+    let mut x = outer_rect.min.x + outer_pad;
+    for (idx, (lbl, &w)) in labels.iter().zip(widths.iter()).enumerate() {
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(x, outer_rect.min.y + outer_pad),
+            egui::vec2(w, inner_h),
+        );
+        x += w + gap;
+        let id = ui.make_persistent_id(("seg4_compact", id_salt, idx));
+        let resp = ui.interact(rect, id, egui::Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            clicked = Some(idx);
+        }
+        if ui.is_rect_visible(rect) {
+            let active = idx == active_idx;
+            let (fill, stroke, text_col) = if active {
+                if muted_active {
+                    (
+                        p.surface_hover,
+                        egui::Stroke::new(1.0_f32, p.border_strong.gamma_multiply(0.75)),
+                        p.text_muted,
+                    )
+                } else {
+                    (
+                        p.accent_soft,
+                        egui::Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)),
+                        p.accent_text,
+                    )
+                }
+            } else if resp.hovered() {
+                (p.surface_hover, egui::Stroke::NONE, p.text)
+            } else {
+                (egui::Color32::TRANSPARENT, egui::Stroke::NONE, p.text_muted)
+            };
+            ui.painter().rect(
+                rect,
+                egui::CornerRadius::same(RADIUS_PILL),
+                fill,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            let galley =
+                ui.fonts_mut(|f| f.layout_no_wrap((*lbl).to_string(), font_id.clone(), text_col));
+            let pos = egui::pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(pos, galley, text_col);
+        }
+    }
+    clicked
+}
+
 /// Atomic single-line primary button (solid accent fill, white text).
 pub fn primary_button(ui: &mut egui::Ui, label: &str, p: Palette) -> egui::Response {
     atomic_button(

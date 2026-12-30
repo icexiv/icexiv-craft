@@ -1,3 +1,4 @@
+use craft_session::{CosmicDutyActionPerCraftLimit, DutyCraftBudget};
 use craft_sim::DoHJob;
 use eframe::egui;
 use telemetry::HistoryOutcome;
@@ -11,8 +12,8 @@ use crate::theme::{
     condition_label_cn, danger_button, danger_frame, danger_outline_button, disabled_button,
     dot_badge, draw_kpi_block, draw_strategy_bolt_icon, draw_strategy_shield_icon, keycap_badge,
     legend_toggle_chip, missing_hotbar_badge, paint_update_red_dot, pill_badge, primary_button,
-    secondary_button, segmented_toggle_2, segmented_toggle_2_ex, strategy_semantic_colors,
-    strategy_slider, toggle_switch,
+    secondary_button, segmented_toggle_2, segmented_toggle_2_ex, segmented_toggle_4_compact,
+    strategy_semantic_colors, strategy_slider, toggle_switch,
 };
 
 pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut Vec<Message>) {
@@ -605,7 +606,7 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.x = 7.0;
 
                         let specialist = state.active_profile().is_specialist();
                         let spec_tip = format!(
@@ -625,9 +626,7 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                             actions.push(Message::ToggleSpecialist(!specialist));
                         }
 
-                        if state.live.is_crafting
-                            && (state.live.simulations > 0 || state.live.solve_elapsed_ms > 0.0)
-                        {
+                        let draw_v_sep = |ui: &mut egui::Ui| {
                             let (sep_rect, _) = ui.allocate_exact_size(
                                 egui::vec2(1.0, 12.0),
                                 egui::Sense::hover(),
@@ -639,10 +638,58 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                     egui::Stroke::new(1.0_f32, p.border),
                                 );
                             }
-                            let telemetry = format!(
-                                "{:.1}ms · {} 次模拟",
-                                state.live.solve_elapsed_ms, state.live.simulations
-                            );
+                        };
+
+                        draw_v_sep(ui);
+
+                        let duty_limit = state.config.cosmic_duty_per_craft_limit;
+                        let duty_tip = "宇宙探索任务技能每炉上限（宇宙稳手 / 奇迹之材）：「自动」模式下单炉任务不限，多炉、连锁与超难任务默认每炉最多 1 次";
+                        let mut selected_limit = duty_limit;
+                        let combo_resp = egui::ComboBox::from_id_salt("decision_cosmic_duty_limit")
+                            .width(56.0)
+                            .selected_text(
+                                egui::RichText::new(duty_limit.short_label_cn())
+                                    .size(11.5)
+                                    .color(p.text),
+                            )
+                            .show_ui(ui, |ui| {
+                                ui.set_min_width(188.0);
+                                for opt in CosmicDutyActionPerCraftLimit::ALL {
+                                    ui.selectable_value(
+                                        &mut selected_limit,
+                                        opt,
+                                        opt.dropdown_label_cn(),
+                                    );
+                                }
+                            })
+                            .response
+                            .on_hover_text(duty_tip);
+                        let _ = combo_resp;
+                        if selected_limit != duty_limit {
+                            actions.push(Message::SetCosmicDutyPerCraftLimit(selected_limit));
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("宇宙技能每炉上限")
+                                    .size(11.5)
+                                    .color(p.text_secondary),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                        .on_hover_text(duty_tip);
+
+                        if state.live.is_crafting
+                            && (state.live.simulations > 0 || state.live.solve_elapsed_ms > 0.0)
+                        {
+                            draw_v_sep(ui);
+                            let telemetry = if inner_w >= 580.0 {
+                                format!(
+                                    "{:.1}ms · {} 次模拟",
+                                    state.live.solve_elapsed_ms, state.live.simulations
+                                )
+                            } else {
+                                format!("{:.1}ms", state.live.solve_elapsed_ms)
+                            };
                             let tel_color = if state.live.is_settling {
                                 p.text_muted.gamma_multiply(0.55)
                             } else {
@@ -658,7 +705,9 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                 .wrap_mode(egui::TextWrapMode::Extend),
                             )
                             .on_hover_text(format!(
-                                "求解引擎：{} · {}",
+                                "{:.1}ms · {} 次模拟 · 求解引擎：{} · {}",
+                                state.live.solve_elapsed_ms,
+                                state.live.simulations,
                                 state.live.engine_badge,
                                 state.active_model.tech_summary()
                             ));
@@ -685,6 +734,94 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                 );
             } else if caps.supports_step_penalty_slider() {
                 render_strategy_bar(ui, state, inner_w, p, actions);
+            }
+
+            // Row 2b: Active Cosmic craft per-craft duty-action budget (`本炉剩余`) —
+            // strictly hidden on non-Cosmic crafts (zero clutter), height-invariant during GCD.
+            if state.live.is_crafting
+                && state.live.recipe_identified
+                && let Some(duty_kind) = state.live.cosmic_duty_state.action_kind
+            {
+                let duty_st = state.live.cosmic_duty_state;
+                let usable = duty_st.effective_usable();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(inner_w, 24.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_size(egui::vec2(inner_w, 24.0));
+                        ui.set_max_height(24.0);
+                        ui.spacing_mut().item_spacing.x = 7.0;
+
+                        let (skill_fg, skill_bg) = if usable {
+                            (p.accent_text, p.accent_soft)
+                        } else {
+                            (p.text_muted, p.surface_alt)
+                        };
+                        pill_badge(ui, duty_kind.name_cn(), skill_fg, skill_bg);
+
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("本炉剩余")
+                                    .size(11.5)
+                                    .color(p.text_secondary),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                        .on_hover_text("仅调整本炉剩余可用次数并立即重算推荐，下一炉自动恢复默认");
+
+                        let muted_preset_active = duty_st.action_contents_exhausted
+                            && !duty_st.manual_override_allows_while_exhausted
+                            && duty_st.current_craft_budget.allows_use();
+                        if let Some(clicked_idx) = segmented_toggle_4_compact(
+                            ui,
+                            "live_cosmic_duty_budget",
+                            ["0", "1", "2", "不限"],
+                            duty_st.current_craft_budget.selector_index(),
+                            muted_preset_active,
+                            22.0,
+                            p,
+                        ) {
+                            actions.push(Message::SetCurrentCraftDutyBudget(
+                                DutyCraftBudget::from_selector_index(clicked_idx),
+                            ));
+                        }
+
+                        if duty_st.action_contents_exhausted {
+                            if duty_st.manual_override_allows_while_exhausted {
+                                pill_badge(
+                                    ui,
+                                    "局内灰暗 · 已手动覆盖",
+                                    p.winrate,
+                                    p.winrate_soft,
+                                )
+                                .on_hover_text(
+                                    "检测到游戏内任务技能图标变暗，当前按本炉手动次数继续求解",
+                                );
+                            } else {
+                                pill_badge(ui, "局内已耗尽", p.text_muted, p.surface_alt)
+                                    .on_hover_text(
+                                        "检测到游戏内任务技能图标变暗（0.50×），暂不推荐该技能；若因遮挡误判可手动点选次数覆盖",
+                                    );
+                            }
+                        } else if duty_st.manual_override {
+                            pill_badge(ui, "本炉手动", p.text_muted, p.surface_alt).on_hover_text(
+                                "仅对当前这一炉生效，下一炉自动按「宇宙技能每炉上限」重置",
+                            );
+                        } else if duty_st.used_this_craft > 0 {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "本炉已用 {} 次",
+                                        duty_st.used_this_craft
+                                    ))
+                                    .size(11.0)
+                                    .color(p.text_muted),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+                        }
+                    },
+                );
             }
             ui.add_space(1.0);
 

@@ -704,3 +704,394 @@ fn recipe_lookup_result_exposes_cosmic_mission_lookup() {
     assert_eq!(waterway_res.cosmic_mission_id, None);
     assert!(waterway_res.cosmic_mission().is_none());
 }
+
+#[test]
+fn cosmic_duty_per_craft_limit_auto_resolution_across_all_mission_archetypes() {
+    use craft_session::{
+        CosmicDeliverable, CosmicDutyActionKind, CosmicDutyActionPerCraftLimit,
+        CosmicDutyCraftState, CosmicMissionRecord, DutyCraftBudget,
+    };
+
+    let db = RecipeDatabase::embedded();
+
+    // Multi-craft FixedZeroSpareMulti (U1392: deliv=2, sup=2, SSH x2) -> Auto resolves to Count(1)
+    let u1392 = db.cosmic_mission(1392).expect("U1392");
+    assert!(!u1392.is_strictly_single_craft());
+    assert_eq!(
+        CosmicDutyActionPerCraftLimit::Auto.resolve(Some(u1392)),
+        DutyCraftBudget::Count(1)
+    );
+
+    // 2-recipe chains (U31 SpareRetryChain, U586/U1067 ZeroRetryChain, U1065) -> Auto resolves to Count(1)
+    for mid in [31u16, 586, 1065, 1067] {
+        let m = db.cosmic_mission(mid).expect("chain mission");
+        assert!(
+            !m.is_strictly_single_craft(),
+            "chain mission U{mid} must not resolve as strictly single-craft"
+        );
+        assert_eq!(
+            CosmicDutyActionPerCraftLimit::Auto.resolve(Some(m)),
+            DutyCraftBudget::Count(1)
+        );
+    }
+
+    // mode=4 DualBoxGold1000 (U1060, U1390) -> Auto resolves to Count(1)
+    for mid in [1060u16, 1390] {
+        let m = db.cosmic_mission(mid).expect("mode=4 mission");
+        assert!(!m.is_strictly_single_craft());
+        assert_eq!(
+            CosmicDutyActionPerCraftLimit::Auto.resolve(Some(m)),
+            DutyCraftBudget::Count(1)
+        );
+    }
+
+    // 3-stage mastery 【超难】 (U1395, U1396, U1397) -> Auto resolves to Count(1)
+    for mid in [1395u16, 1396, 1397] {
+        let m = db.cosmic_mission(mid).expect("3-stage mastery mission");
+        assert!(!m.is_strictly_single_craft());
+        assert_eq!(
+            CosmicDutyActionPerCraftLimit::Auto.resolve(Some(m)),
+            DutyCraftBudget::Count(1)
+        );
+    }
+
+    // 1+1+1 multi-deliverable mission -> Auto resolves to Count(1)
+    let multi_111 = CosmicMissionRecord {
+        mission_id: 9001,
+        name_cn: "1+1+1 测试".to_string(),
+        primary_job: 9,
+        todo_mode: 3,
+        supply_count: 1,
+        duty_action_id: STELLAR_STEADY_HAND_ACTION_ID,
+        duty_action_charges: 2,
+        deliverables: vec![
+            CosmicDeliverable {
+                item_id: 1,
+                required_qty: 1,
+            },
+            CosmicDeliverable {
+                item_id: 2,
+                required_qty: 1,
+            },
+            CosmicDeliverable {
+                item_id: 3,
+                required_qty: 1,
+            },
+        ],
+        recipes: vec![CosmicMissionRecipeEntry {
+            recipe_id: 100,
+            role: CosmicRecipeRole::Final,
+            item_id: 1,
+            amount_result: 1,
+            can_be_hq: true,
+            is_collectable: false,
+            material_quality_factor: 0,
+            required_quality: 0,
+            eval_category: 4,
+            refin_thresholds: None,
+        }],
+        ..CosmicMissionRecord::default()
+    };
+    assert!(!multi_111.is_strictly_single_craft());
+    assert_eq!(
+        CosmicDutyActionPerCraftLimit::Auto.resolve(Some(&multi_111)),
+        DutyCraftBudget::Count(1)
+    );
+
+    // Strictly single-craft mission (!is_mastery, !is_emergency, single-job, todo_mode=3,
+    // total_deliverable_qty=1, supply_count=1, single Final recipe) -> Auto resolves to Unlimited!
+    let strict_single = CosmicMissionRecord {
+        mission_id: 9002,
+        name_cn: "严格单炉测试".to_string(),
+        primary_job: 9,
+        todo_mode: 3,
+        supply_count: 1,
+        duty_action_id: STELLAR_STEADY_HAND_ACTION_ID,
+        duty_action_charges: 2,
+        deliverables: vec![CosmicDeliverable {
+            item_id: 10,
+            required_qty: 1,
+        }],
+        recipes: vec![CosmicMissionRecipeEntry {
+            recipe_id: 200,
+            role: CosmicRecipeRole::Final,
+            item_id: 10,
+            amount_result: 1,
+            can_be_hq: false,
+            is_collectable: true,
+            material_quality_factor: 0,
+            required_quality: 0,
+            eval_category: 4,
+            refin_thresholds: Some([50, 60, 85]),
+        }],
+        ..CosmicMissionRecord::default()
+    };
+    assert!(strict_single.is_strictly_single_craft());
+    assert_eq!(
+        CosmicDutyActionPerCraftLimit::Auto.resolve(Some(&strict_single)),
+        DutyCraftBudget::Unlimited
+    );
+
+    // Missing / unlinked mission metadata -> Auto conservatively resolves to Count(1)
+    assert_eq!(
+        CosmicDutyActionPerCraftLimit::Auto.resolve(None),
+        DutyCraftBudget::Count(1)
+    );
+
+    // Explicit limits override mission archetype unconditionally
+    assert_eq!(
+        CosmicDutyActionPerCraftLimit::Zero.resolve(Some(&strict_single)),
+        DutyCraftBudget::Count(0)
+    );
+    assert_eq!(
+        CosmicDutyActionPerCraftLimit::One.resolve(Some(&strict_single)),
+        DutyCraftBudget::Count(1)
+    );
+    assert_eq!(
+        CosmicDutyActionPerCraftLimit::Two.resolve(Some(u1392)),
+        DutyCraftBudget::Count(2)
+    );
+    assert_eq!(
+        CosmicDutyActionPerCraftLimit::Unlimited.resolve(Some(u1392)),
+        DutyCraftBudget::Unlimited
+    );
+
+    // Verify Binary 0/1 (LitAs1) projection across Count(0/1/2), Unlimited, Bright, Disabled, and override
+    let mut spec = craft_sim::damaged_waterway_component_preset(&CrafterProfile::default());
+    spec.stellar_steady_hand_charges = 4;
+    spec.material_miracle_charges = 0;
+    let base_st = craft_sim::ExpertState::initial(&spec);
+
+    for (limit, expected_budget, expected_lit) in [
+        (CosmicDutyActionPerCraftLimit::Zero, DutyCraftBudget::Count(0), 0u8),
+        (CosmicDutyActionPerCraftLimit::One, DutyCraftBudget::Count(1), 1),
+        (CosmicDutyActionPerCraftLimit::Two, DutyCraftBudget::Count(2), 1),
+        (
+            CosmicDutyActionPerCraftLimit::Unlimited,
+            DutyCraftBudget::Unlimited,
+            1,
+        ),
+    ] {
+        let mut cs = CosmicDutyCraftState::for_spec(&spec, Some(u1392), limit);
+        assert_eq!(cs.action_kind, Some(CosmicDutyActionKind::StellarSteadyHand));
+        assert_eq!(cs.current_craft_budget, expected_budget);
+        let solver_st = cs.apply_lit_as_1_to_solver_state(base_st);
+        assert_eq!(solver_st.steady_hand_charges, expected_lit);
+        assert_eq!(solver_st.material_miracle_charges, 0);
+
+        // When _ActionContents dims -> effective_usable becomes false (0)
+        assert!(cs.set_action_contents_exhausted(true));
+        assert_eq!(
+            cs.apply_lit_as_1_to_solver_state(base_st).steady_hand_charges,
+            0
+        );
+
+        // Manual override >= 1 while dimmed respects user choice (1)
+        assert!(cs.apply_manual_override(DutyCraftBudget::Count(1)));
+        assert!(cs.manual_override);
+        assert!(cs.manual_override_allows_while_exhausted);
+        assert_eq!(
+            cs.apply_lit_as_1_to_solver_state(base_st).steady_hand_charges,
+            1
+        );
+
+        // Subsequent dimmed observation does not fight manual override
+        assert!(!cs.set_action_contents_exhausted(true));
+        assert_eq!(
+            cs.apply_lit_as_1_to_solver_state(base_st).steady_hand_charges,
+            1
+        );
+
+        // Bright recovery clears exhausted and override-while-exhausted cleanly
+        assert!(cs.set_action_contents_exhausted(false));
+        assert!(!cs.action_contents_exhausted);
+        assert!(!cs.manual_override_allows_while_exhausted);
+    }
+
+    // MaterialMiracle binary 0/1 projection
+    let mut mm_spec = craft_sim::damaged_waterway_component_preset(&CrafterProfile::default());
+    mm_spec.stellar_steady_hand_charges = 0;
+    mm_spec.material_miracle_charges = 4;
+    let mm_st = craft_sim::ExpertState::initial(&mm_spec);
+    let cs_mm = CosmicDutyCraftState::for_spec(
+        &mm_spec,
+        db.cosmic_mission(1397),
+        CosmicDutyActionPerCraftLimit::Unlimited,
+    );
+    assert_eq!(cs_mm.action_kind, Some(CosmicDutyActionKind::MaterialMiracle));
+    let solver_mm = cs_mm.apply_lit_as_1_to_solver_state(mm_st);
+    assert_eq!(solver_mm.material_miracle_charges, 1);
+    assert_eq!(solver_mm.steady_hand_charges, 0);
+}
+
+#[test]
+fn tracker_duty_uses_single_decrement_rollback_recovery_and_manual_use_at_zero_budget() {
+    use craft_session::{
+        CosmicDutyActionKind, CosmicDutyActionPerCraftLimit, CosmicDutyCraftState,
+        DutyCraftBudget, ExpertStateTracker,
+    };
+    use craft_sim::ExpertAction;
+    use vision::{ObservedCraftingBuffs, SynthesisObservation};
+
+    let prof = CrafterProfile {
+        level: 100,
+        craftsmanship: 5634,
+        control: 5629,
+        cp: 664,
+        manipulation: true,
+        ..CrafterProfile::default()
+    };
+    let mut spec = craft_sim::damaged_waterway_component_preset(&prof);
+    spec.recipe_id = Some(37984);
+    spec.max_progress = 6900;
+    spec.max_quality = 22100;
+    spec.max_durability = 45;
+    spec.max_cp = 664;
+    spec.stellar_steady_hand_charges = 2;
+    spec.material_miracle_charges = 0;
+
+    let mut tracker = ExpertStateTracker::new(spec.clone());
+    let mut budget = CosmicDutyCraftState::for_spec(
+        &spec,
+        RecipeDatabase::embedded().cosmic_mission(1392),
+        CosmicDutyActionPerCraftLimit::One,
+    );
+    assert_eq!(budget.current_craft_budget, DutyCraftBudget::Count(1));
+
+    // Step 1 open
+    let obs1 = SynthesisObservation {
+        window_open: true,
+        step: Some(1),
+        durability: Some(ValuePair::new(45, 45)),
+        progress: Some(ValuePair::new(0, 6900)),
+        quality: Some(ValuePair::new(0, 22100)),
+        cp: Some(ValuePair::new(664, 664)),
+        condition: Some(CraftCondition::Normal),
+        crafter_level: Some(100),
+        observed_buffs: Some(ObservedCraftingBuffs::confirmed_empty()),
+        confidence: 0.99,
+    };
+    assert!(tracker.ingest_confirmed_observation(&obs1));
+    assert_eq!(
+        tracker.duty_action_uses_this_craft(CosmicDutyActionKind::StellarSteadyHand),
+        0
+    );
+
+    // Step 2: with TrainedPerfection already spent, delayed CP refresh causes speculative
+    // zero-CP StellarSteadyHand inference (no buff yet)
+    tracker.buffs_mut().trained_perfection_available = false;
+    let obs2_delayed_cp = SynthesisObservation {
+        step: Some(2),
+        cp: Some(ValuePair::new(664, 664)),
+        observed_buffs: None,
+        ..obs1.clone()
+    };
+    assert!(tracker.ingest_confirmed_observation(&obs2_delayed_cp));
+    assert_eq!(
+        tracker.last_transition_action().map(|(a, _)| a),
+        Some(ExpertAction::StellarSteadyHand)
+    );
+    assert_eq!(
+        tracker.duty_action_uses_this_craft(CosmicDutyActionKind::StellarSteadyHand),
+        1
+    );
+    assert!(budget.sync_uses_this_craft(1));
+    assert_eq!(budget.current_craft_budget, DutyCraftBudget::Count(0));
+
+    // Same Step 2: CP drops by 18 -> speculative rollback to Veneration! Uses & budget MUST restore cleanly!
+    let obs2_cp_arrived = SynthesisObservation {
+        step: Some(2),
+        cp: Some(ValuePair::new(646, 664)),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            veneration: 4,
+            confidence: 0.99,
+            ..Default::default()
+        }),
+        ..obs1.clone()
+    };
+    assert!(tracker.ingest_confirmed_observation(&obs2_cp_arrived));
+    assert_eq!(
+        tracker.duty_action_uses_this_craft(CosmicDutyActionKind::StellarSteadyHand),
+        0,
+        "speculative zero-CP rollback must restore steady_hand_uses_this_craft to 0"
+    );
+    assert!(budget.sync_uses_this_craft(0));
+    assert_eq!(
+        budget.current_craft_budget,
+        DutyCraftBudget::Count(1),
+        "speculative zero-CP rollback must restore current_craft_budget to Count(1)"
+    );
+
+    // Step 3: genuine StellarSteadyHand cast (buff panel confirms 3 turns) -> decrements ONCE
+    let obs3_ssh = SynthesisObservation {
+        step: Some(3),
+        cp: Some(ValuePair::new(646, 664)),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            veneration: 3,
+            cosmic_steady_hand: 3,
+            confidence: 0.99,
+            ..Default::default()
+        }),
+        ..obs1.clone()
+    };
+    assert!(tracker.ingest_confirmed_observation(&obs3_ssh));
+    assert_eq!(
+        tracker.last_transition_action().map(|(a, _)| a),
+        Some(ExpertAction::StellarSteadyHand)
+    );
+    assert_eq!(
+        tracker.duty_action_uses_this_craft(CosmicDutyActionKind::StellarSteadyHand),
+        1
+    );
+    assert!(budget.sync_uses_this_craft(1));
+    assert_eq!(budget.current_craft_budget, DutyCraftBudget::Count(0));
+    assert!(!budget.effective_usable());
+
+    // Repeated frame on Step 3 MUST NOT double-decrement
+    let _ = tracker.ingest_confirmed_observation(&obs3_ssh);
+    assert_eq!(
+        tracker.duty_action_uses_this_craft(CosmicDutyActionKind::StellarSteadyHand),
+        1
+    );
+    assert!(!budget.sync_uses_this_craft(1));
+    assert_eq!(budget.current_craft_budget, DutyCraftBudget::Count(0));
+
+    // Step 4: Even though budget == Count(0) (solver gets 0), player manually casts a 2nd
+    // StellarSteadyHand in-game -> tracker MUST still legally recognize & infer it with zero breakage!
+    assert_eq!(
+        budget
+            .apply_lit_as_1_to_solver_state(*tracker.state())
+            .steady_hand_charges,
+        0
+    );
+    assert_eq!(
+        tracker.state().steady_hand_charges,
+        1,
+        "tracker must retain remaining in-game legal charges even when per-craft budget is 0"
+    );
+    let obs4_manual_ssh = SynthesisObservation {
+        step: Some(4),
+        cp: Some(ValuePair::new(646, 664)),
+        observed_buffs: Some(ObservedCraftingBuffs {
+            veneration: 2,
+            cosmic_steady_hand: 3,
+            confidence: 0.99,
+            ..Default::default()
+        }),
+        ..obs1.clone()
+    };
+    assert!(tracker.ingest_confirmed_observation(&obs4_manual_ssh));
+    assert_eq!(
+        tracker.last_transition_action().map(|(a, _)| a),
+        Some(ExpertAction::StellarSteadyHand),
+        "manual in-game StellarSteadyHand while budget == 0 must still infer cleanly"
+    );
+    assert!(tracker.efficiency_alert().is_none());
+    assert_eq!(
+        tracker.duty_action_uses_this_craft(CosmicDutyActionKind::StellarSteadyHand),
+        2
+    );
+    assert!(budget.sync_uses_this_craft(2));
+    assert_eq!(budget.current_craft_budget, DutyCraftBudget::Count(0));
+    assert_eq!(budget.used_this_craft, 2);
+}

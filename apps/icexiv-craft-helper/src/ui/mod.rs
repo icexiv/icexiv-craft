@@ -1097,12 +1097,15 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
     }
 
     // Compact wrapped row: recipe category badge (preserving Item 822!) + buff chips
-    let has_cosmic_sh = state.live.cosmic_steady_hand_charges > 0
+    let active_cosmic_duty = state.live.cosmic_duty_state.action_kind;
+    let has_cosmic_sh = active_cosmic_duty.is_none()
+        && state.live.cosmic_steady_hand_charges > 0
         && state
             .active_model
             .capabilities
             .supports_cosmic_steady_hand();
-    let has_material_miracle = state.live.material_miracle_charges > 0;
+    let has_material_miracle =
+        active_cosmic_duty.is_none() && state.live.material_miracle_charges > 0;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(3.5, 3.0);
         sidebar_compact_badge(
@@ -1112,6 +1115,27 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
             p.surface,
             false,
         );
+        if let Some(kind) = active_cosmic_duty {
+            let duty_st = state.live.cosmic_duty_state;
+            let badge_text = if duty_st.action_contents_exhausted
+                && !duty_st.manual_override_allows_while_exhausted
+            {
+                format!("{} 已耗尽", kind.name_cn())
+            } else {
+                match duty_st.current_craft_budget {
+                    craft_session::DutyCraftBudget::Unlimited => format!("{} 不限", kind.name_cn()),
+                    craft_session::DutyCraftBudget::Count(n) => {
+                        format!("{} 余{}次", kind.name_cn(), n)
+                    }
+                }
+            };
+            let (fg, bg) = if duty_st.effective_usable() {
+                (p.accent_text, p.accent_soft)
+            } else {
+                (p.text_muted, p.surface)
+            };
+            sidebar_compact_badge(ui, &badge_text, fg, bg, false);
+        }
         if has_cosmic_sh {
             sidebar_compact_badge(
                 ui,
@@ -1133,7 +1157,11 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
         for buff in &state.live.active_buffs {
             sidebar_compact_badge(ui, buff, p.quality, p.quality_soft, false);
         }
-        if !has_cosmic_sh && !has_material_miracle && state.live.active_buffs.is_empty() {
+        if active_cosmic_duty.is_none()
+            && !has_cosmic_sh
+            && !has_material_miracle
+            && state.live.active_buffs.is_empty()
+        {
             ui.add(
                 egui::Label::new(egui::RichText::new("无增益").size(10.0).color(p.text_muted))
                     .wrap_mode(egui::TextWrapMode::Extend),
@@ -2692,6 +2720,9 @@ fn render_sim_sandbox_bar(
         }
         if chip_button(ui, "新炉(750)", p.surface_alt, p.border, p.text, false).clicked() {
             actions.push(Message::SimNewCraft(SimRecipeKind::Normal750));
+        }
+        if chip_button(ui, "新炉(宇宙)", p.surface_alt, p.border, p.text, false).clicked() {
+            actions.push(Message::SimNewCraft(SimRecipeKind::CosmicSteadyHand));
         }
 
         v_sep(ui);

@@ -366,6 +366,25 @@ pub struct DutySteadyHandObservation {
     /// 左格图标分类置信度（`0.0..=1.0`）
     #[serde(default)]
     pub icon_kind_confidence: f32,
+    /// 左格图标主体基于 `0.50× V + Chroma` 判据的亮/暗可用性状态（与 `x/y` 数字 OCR 解耦；
+    /// 单槽布局与 `GreyedOutIcon` 下为 `Disabled`）。
+    #[serde(default)]
+    pub availability_state: IconAvailabilityState,
+}
+
+impl DutySteadyHandObservation {
+    /// 返回实时 `0.50×` 亮/暗可用性状态（不依赖 `x/y` 数字 OCR 计数）。
+    pub const fn effective_availability_state(&self) -> IconAvailabilityState {
+        if !matches!(self.availability_state, IconAvailabilityState::Unknown) {
+            return self.availability_state;
+        }
+        match self.source {
+            DutySteadyHandObservationSource::SingleSlotLayout
+            | DutySteadyHandObservationSource::GreyedOutIcon => IconAvailabilityState::Disabled,
+            DutySteadyHandObservationSource::ChargeFractionOcr
+            | DutySteadyHandObservationSource::Unknown => IconAvailabilityState::Unknown,
+        }
+    }
 }
 
 /// 检测 `_ActionContents` 宇宙稳手（左格）单/双槽布局、右下角 `x/y` 剩余次数与 `0.50×` 乘暗不可用态（< 0.2ms）。
@@ -419,6 +438,7 @@ pub fn detect_duty_action_charges(
             confidence: 0.0,
             detected_icon_kind: DutyActionIconKind::Unknown,
             icon_kind_confidence: 0.0,
+            availability_state: IconAvailabilityState::Unknown,
         };
     }
     let single = [(duty_action, expected_max_charges)];
@@ -451,23 +471,28 @@ pub fn detect_duty_action_charges_for_candidates(
 ) -> DutySteadyHandObservation {
     let (layout_mode, layout_confidence) =
         detect_duty_action_layout_mode(frame, widget_rect, prior_layout);
-    let make_unknown =
-        |mode, lconf, stats: IconLuminanceChroma, icon_kind: DutyActionIconKind, icon_conf: f32| {
-            DutySteadyHandObservation {
-                layout_mode: mode,
-                layout_confidence: lconf,
-                observed_charges: None,
-                ocr_fraction: None,
-                icon_mean_value: stats.mean_v,
-                icon_p90_value: stats.p90_v,
-                icon_mean_chroma: stats.mean_chroma,
-                icon_p90_chroma: stats.p90_chroma,
-                source: DutySteadyHandObservationSource::Unknown,
-                confidence: 0.0,
-                detected_icon_kind: icon_kind,
-                icon_kind_confidence: icon_conf,
-            }
-        };
+    let make_unknown = |mode,
+                        lconf,
+                        stats: IconLuminanceChroma,
+                        icon_kind: DutyActionIconKind,
+                        icon_conf: f32,
+                        avail_state: IconAvailabilityState| {
+        DutySteadyHandObservation {
+            layout_mode: mode,
+            layout_confidence: lconf,
+            observed_charges: None,
+            ocr_fraction: None,
+            icon_mean_value: stats.mean_v,
+            icon_p90_value: stats.p90_v,
+            icon_mean_chroma: stats.mean_chroma,
+            icon_p90_chroma: stats.p90_chroma,
+            source: DutySteadyHandObservationSource::Unknown,
+            confidence: 0.0,
+            detected_icon_kind: icon_kind,
+            icon_kind_confidence: icon_conf,
+            availability_state: avail_state,
+        }
+    };
 
     let mut allowed_maxes: Vec<u8> = Vec::new();
     let mut distinct_actions: Vec<ExpertAction> = Vec::new();
@@ -489,6 +514,7 @@ pub fn detect_duty_action_charges_for_candidates(
             IconLuminanceChroma::default(),
             DutyActionIconKind::Unknown,
             0.0,
+            IconAvailabilityState::Unknown,
         );
     }
 
@@ -507,6 +533,7 @@ pub fn detect_duty_action_charges_for_candidates(
             confidence: layout_confidence,
             detected_icon_kind: DutyActionIconKind::Unknown,
             icon_kind_confidence: 0.0,
+            availability_state: IconAvailabilityState::Disabled,
         };
     }
 
@@ -517,6 +544,7 @@ pub fn detect_duty_action_charges_for_candidates(
             IconLuminanceChroma::default(),
             DutyActionIconKind::Unknown,
             0.0,
+            IconAvailabilityState::Unknown,
         );
     }
 
@@ -528,6 +556,7 @@ pub fn detect_duty_action_charges_for_candidates(
             IconLuminanceChroma::default(),
             DutyActionIconKind::Unknown,
             0.0,
+            IconAvailabilityState::Unknown,
         );
     };
     let sx = widget_rect.width / DutyActionLayoutMode::WIDGET_BASE_WIDTH;
@@ -549,6 +578,7 @@ pub fn detect_duty_action_charges_for_candidates(
             IconLuminanceChroma::default(),
             DutyActionIconKind::Unknown,
             0.0,
+            IconAvailabilityState::Unknown,
         );
     }
 
@@ -563,6 +593,7 @@ pub fn detect_duty_action_charges_for_candidates(
             IconLuminanceChroma::default(),
             DutyActionIconKind::Unknown,
             0.0,
+            IconAvailabilityState::Unknown,
         );
     }
 
@@ -607,9 +638,11 @@ pub fn detect_duty_action_charges_for_candidates(
             })
             .unwrap_or_default()
     } else {
-        // 碰撞组同时包含稳手与奇迹之材且图标分类未决：保守要求所有候选贴图参考一致判暗，防止亮态稳手被奇迹之材参考误判暗
+        // 碰撞组同时包含稳手与奇迹之材且图标分类未决：保守要求所有候选贴图参考一致判暗或一致判亮，防止亮态稳手被奇迹之材参考误判暗
         let mut all_disabled = true;
-        let mut min_conf = 1.0f32;
+        let mut all_bright = true;
+        let mut min_conf_disabled = 1.0f32;
+        let mut min_conf_bright = 1.0f32;
         let mut any_ref = false;
         let mut last_assess = IconAvailabilityAssessment::default();
         for &act in &distinct_actions {
@@ -628,7 +661,12 @@ pub fn detect_duty_action_charges_for_candidates(
                 if a.state != IconAvailabilityState::Disabled {
                     all_disabled = false;
                 } else {
-                    min_conf = min_conf.min(a.confidence);
+                    min_conf_disabled = min_conf_disabled.min(a.confidence);
+                }
+                if a.state != IconAvailabilityState::Bright {
+                    all_bright = false;
+                } else {
+                    min_conf_bright = min_conf_bright.min(a.confidence);
                 }
                 last_assess = a;
             }
@@ -638,7 +676,14 @@ pub fn detect_duty_action_charges_for_candidates(
                 state: IconAvailabilityState::Disabled,
                 v_ratio: last_assess.v_ratio,
                 chroma_ratio: last_assess.chroma_ratio,
-                confidence: min_conf,
+                confidence: min_conf_disabled,
+            }
+        } else if any_ref && all_bright {
+            IconAvailabilityAssessment {
+                state: IconAvailabilityState::Bright,
+                v_ratio: last_assess.v_ratio,
+                chroma_ratio: last_assess.chroma_ratio,
+                confidence: min_conf_bright,
             }
         } else {
             IconAvailabilityAssessment::default()
@@ -745,6 +790,7 @@ pub fn detect_duty_action_charges_for_candidates(
             confidence: conf,
             detected_icon_kind,
             icon_kind_confidence,
+            availability_state: availability.state,
         };
     }
 
@@ -764,6 +810,7 @@ pub fn detect_duty_action_charges_for_candidates(
             confidence: conf,
             detected_icon_kind: DutyActionIconKind::Unknown,
             icon_kind_confidence: 0.0,
+            availability_state: IconAvailabilityState::Disabled,
         };
     }
 
@@ -773,6 +820,7 @@ pub fn detect_duty_action_charges_for_candidates(
         icon_stats,
         detected_icon_kind,
         icon_kind_confidence,
+        availability.state,
     )
 }
 

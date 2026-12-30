@@ -356,6 +356,29 @@ class PreLnSwiGluBlock(nn.Module):
         return x + h
 
 
+class TrainAuxHead(nn.Module):
+    """Training-only decoupled Top-10 Q_u auxiliary MLP discarded at `.icxv` export (0 ns, 0 B inference cost).
+
+    `h (H) -> Linear(H, aux_hidden) + SiLU -> Linear(aux_hidden, 38)` predicting per-action `Q_u(s, a)`.
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        aux_hidden: int = 128,
+        num_actions: int = NUM_ACTIONS,
+    ):
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.aux_hidden = int(aux_hidden)
+        self.num_actions = int(num_actions)
+        self.fc1 = nn.Linear(self.hidden_dim, self.aux_hidden, bias=True)
+        self.fc2 = nn.Linear(self.aux_hidden, self.num_actions, bias=True)
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        return self.fc2(F.silu(self.fc1(h)))
+
+
 @dataclass
 class CraftV1Config:
     backbone: str = "preln_silu"  # "preln_silu" | "preln_swiglu" (also accepts "pre_ln_silu"/"pre_ln_swiglu")
@@ -382,6 +405,9 @@ class CraftV1Config:
     steps_max: float = 160.0
     steps_sigma_ratio: float = 0.75
     num_aux: int = 6
+    # Training-only export-and-discard Top-10 Q_u auxiliary head (strictly omitted by export_icxv.py)
+    use_train_aux: bool = False
+    train_aux_hidden: int = 128
 
     def __post_init__(self) -> None:
         # Normalize backbone aliases
@@ -560,6 +586,7 @@ class CraftV1Net(nn.Module):
         self.use_film = bool(self.cfg.use_film)
         self.has_film = self.use_film
         self.has_head_act = bool(self.cfg.has_head_act)
+        self.use_train_aux = bool(self.cfg.use_train_aux)
 
         # Stem: linear with bias, NO stem LN and NO stem activation.
         self.stem = nn.Linear(self.feature_dim, self.hidden_dim, bias=True)
@@ -602,6 +629,16 @@ class CraftV1Net(nn.Module):
         # Contiguous heads matching ICXV v1 tensor layout
         self.policy_head = nn.Linear(self.hidden_dim, self.num_actions, bias=True)
         self.value_head = nn.Linear(self.hidden_dim, self.num_value_logits, bias=True)
+
+        # Optional private training-only Top-10 Q_u MLP (strictly omitted by export_icxv.py)
+        if self.use_train_aux:
+            self.train_aux_mlp: Optional[TrainAuxHead] = TrainAuxHead(
+                hidden_dim=self.hidden_dim,
+                aux_hidden=self.cfg.train_aux_hidden,
+                num_actions=self.num_actions,
+            )
+        else:
+            self.train_aux_mlp = None
 
         # HL-Gauss codecs (non-persistent buffers) in hl_gauss mode; None in scalar mode.
         if self.value_head_mode == "hl_gauss":
@@ -671,13 +708,16 @@ class CraftV1Net(nn.Module):
         u_end = self.u_dim
         steps_end = u_end + self.steps_dim
         aux_end = steps_end + self.num_aux
-        return {
+        out = {
             "policy_logits": policy_logits,
             "value_logits": value_logits,
             "u_logits": value_logits[:, 0:u_end],
             "steps_logits": value_logits[:, u_end:steps_end],
             "aux_logits": value_logits[:, steps_end:aux_end],
         }
+        if self.train_aux_mlp is not None:
+            out["train_aux_q_u_logits"] = self.train_aux_mlp(h)
+        return out
 
     def predict_u_mean(self, u_logits: torch.Tensor) -> torch.Tensor:
         """Decode `U_raw` expectation `(B,)` clamped to `[0.0, 1.0]` for both modes."""
@@ -838,6 +878,84 @@ class CraftV1LossConfig:
     # R2 zero-inference-cost HL-Gauss stability regularizers (active strictly in value_head_mode=="hl_gauss")
     hl_ord_smooth_weight: float = 2e-3
     hl_z_loss_weight: float = 5e-4
+    # Pure Stage 2 export-and-discard Top-10 Q_u auxiliary head weight (default 0.0; Run 2 uses 0.04, annealed 1.0->0.0 in Cooldown)
+    w_train_aux_q_u: float = 0.0
+    train_aux_scale: float = 1.0
+    train_aux_q_visits_prior: float = 4.0
+
+
+def compute_train_aux_loss(
+    model: CraftV1Net,
+    outputs: Dict[str, torch.Tensor],
+    *,
+    is_full_search: torch.Tensor,
+    sample_weight: torch.Tensor,
+    train_aux_flags: Optional[torch.Tensor] = None,
+    top_act_idx: Optional[torch.Tensor] = None,
+    top_visits: Optional[torch.Tensor] = None,
+    top_q_u: Optional[torch.Tensor] = None,
+    loss_cfg: Optional[CraftV1LossConfig] = None,
+) -> Dict[str, torch.Tensor]:
+    """Compute masked loss for the pure training-only Top-10 `Q_u` auxiliary MLP.
+
+    Anti-pollution invariants:
+      - Strictly requires `is_full_search == 1`, `(train_aux_flags & 1) != 0`,
+        `0 <= top_act_idx < num_actions`, and `top_visits >= 2`, weighted by
+        `w_a = visits / (visits + 4.0)`. Unvisited actions never receive gradient.
+    """
+    cfg = loss_cfg or CraftV1LossConfig()
+    zero = outputs["policy_logits"].sum() * 0.0
+
+    if (
+        model.train_aux_mlp is None
+        or "train_aux_q_u_logits" not in outputs
+        or float(cfg.train_aux_scale) <= 0.0
+        or float(cfg.w_train_aux_q_u) <= 0.0
+        or train_aux_flags is None
+        or top_act_idx is None
+        or top_visits is None
+        or top_q_u is None
+    ):
+        return {
+            "loss_train_aux": zero,
+            "loss_train_q_u": zero,
+        }
+
+    w = sample_weight.float().clamp_min(0.0)
+    flags_u8 = train_aux_flags.to(dtype=torch.int64)
+    has_top_q = ((flags_u8 & 1) > 0) & (is_full_search > 0)
+    act_i64 = top_act_idx.long()
+    vis_f = top_visits.float()
+    valid_slot = (
+        has_top_q.unsqueeze(1)
+        & (act_i64 >= 0)
+        & (act_i64 < model.num_actions)
+        & (vis_f >= 2.0)
+    )
+    safe_idx = act_i64.clamp(0, model.num_actions - 1)
+    pred_qu_logits = outputs["train_aux_q_u_logits"].float().gather(1, safe_idx)
+
+    conf_w = vis_f.clamp_min(0.0) / (
+        vis_f.clamp_min(0.0) + float(cfg.train_aux_q_visits_prior)
+    )
+    slot_w = torch.where(valid_slot, conf_w * w.unsqueeze(1), torch.zeros_like(conf_w))
+    slot_w_sum = slot_w.sum()
+
+    qu_bce = F.binary_cross_entropy_with_logits(
+        pred_qu_logits,
+        top_q_u.float().clamp(0.0, 1.0),
+        reduction="none",
+    )
+    loss_q_u = torch.where(
+        slot_w_sum > 0.0,
+        (qu_bce * slot_w).sum() / slot_w_sum.clamp_min(1e-8),
+        pred_qu_logits.sum() * 0.0,
+    )
+    loss_train_aux = float(cfg.train_aux_scale) * float(cfg.w_train_aux_q_u) * loss_q_u
+    return {
+        "loss_train_aux": loss_train_aux,
+        "loss_train_q_u": loss_q_u,
+    }
 
 
 def masked_policy_kl_per_sample(
@@ -877,6 +995,10 @@ def compute_v1_loss(
     is_full_search: Optional[torch.Tensor] = None,  # [B] bool or uint8 (1=full search, 0=fast search)
     sample_weight: Optional[torch.Tensor] = None,
     policy_weight: Optional[torch.Tensor] = None,
+    train_aux_flags: Optional[torch.Tensor] = None,
+    top_act_idx: Optional[torch.Tensor] = None,
+    top_visits: Optional[torch.Tensor] = None,
+    top_q_u: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     """Compute balanced v1 loss with KataGo Playout Cap policy masking.
 
@@ -911,6 +1033,14 @@ def compute_v1_loss(
             sample_weight = batch.get("sample_weight")
         if policy_weight is None:
             policy_weight = batch.get("policy_weight")
+        if train_aux_flags is None:
+            train_aux_flags = batch.get("train_aux_flags")
+        if top_act_idx is None:
+            top_act_idx = batch.get("top_act_idx")
+        if top_visits is None:
+            top_visits = batch.get("top_visits")
+        if top_q_u is None:
+            top_q_u = batch.get("top_q_u")
 
     if (
         policy_target is None
@@ -968,13 +1098,32 @@ def compute_v1_loss(
         loss_cfg=cfg,
     )
 
-    total = cfg.w_policy * loss_policy + val_losses["loss_value_total"]
+    # 3. Optional pure Stage 2 export-and-discard Top-10 Q_u auxiliary loss
+    train_aux_losses = compute_train_aux_loss(
+        model,
+        outputs,
+        is_full_search=is_full_search,
+        sample_weight=w,
+        train_aux_flags=train_aux_flags,
+        top_act_idx=top_act_idx,
+        top_visits=top_visits,
+        top_q_u=top_q_u,
+        loss_cfg=cfg,
+    )
+
+    total = (
+        cfg.w_policy * loss_policy
+        + val_losses["loss_value_total"]
+        + train_aux_losses["loss_train_aux"]
+    )
     metrics = {
         "loss_total": total.detach(),
         "loss_policy": loss_policy.detach(),
         "loss_u": val_losses["loss_u"].detach(),
         "loss_steps": val_losses["loss_steps"].detach(),
         "loss_aux": val_losses["loss_aux"].detach(),
+        "loss_train_aux": train_aux_losses["loss_train_aux"].detach(),
+        "loss_train_q_u": train_aux_losses["loss_train_q_u"].detach(),
         "full_search_frac": full_mask.mean().detach(),
     }
     return total, metrics

@@ -949,6 +949,7 @@ class TestUnifiedThreeStageOrchestrator(unittest.TestCase):
                 self.assertIn("fp16", summary["verify_reports"])
                 self.assertIn("cooldown_swa", summary["gate"]["candidates"])
                 self.assertIn("best_stable", summary["gate"]["candidates"])
+                self.assertIn("best_cooldown", summary["gate"]["candidates"])
                 self.assertIn("cooldown_end", summary["gate"]["candidates"])
 
                 # Verify Stage 1 .azppo files were auto-pruned while checkpoints remain

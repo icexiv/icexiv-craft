@@ -19,11 +19,14 @@ Three clean, resumable stages with pure AdamW (no Muon, no 0-sim Phase 3):
       `full_sims=256`, `fast_sims=64`, Reanalyze `192` -> `256` in Cooldown,
       `c_scale=0.30`, `u_search_min=0.18`).
       Pure AdamW (`lr=3.5e-4` constant + `online_ema=0.995` in Stable; per-round linear
-      annealing `3.5e-4 -> 2e-5` with `window_floor = stable_rounds - 1` and
+      annealing `3.5e-4 -> 2e-5` with rollback-safe `window_floor` — `stable_rounds` if
+      rolled back from a drifted tail, else `stable_rounds - 1` — and
       `cd_steps = round_steps` in Cooldown, enabling `TailSWA` strictly on the trailing
-      2 rounds `c_idx >= 2`).
-      Final 3-way Gate (`best_stable` / `cooldown_end` / `cooldown_swa`) -> verified
-      FP32 + FP16 `.icxv` export + final `val-ood-v1` -> `summary.json`.
+      half `c_idx >= cooldown_rounds // 2`).
+      Optional pure Stage 2 export-and-discard Top-10 `Q_u` auxiliary head (`w_train_aux_q_u`,
+      linearly annealed `1.0 -> 0.0` over Cooldown) and optional `weight_row_l2_max` guardrail.
+      Final 4-way Gate (`best_stable` / `best_cooldown` / `cooldown_end` / `cooldown_swa`)
+      -> verified FP32 + FP16 `.icxv` export + final `val-ood-v1` -> `summary.json`.
 """
 
 from __future__ import annotations
@@ -263,6 +266,13 @@ class UnifiedConfig:
     ema_decay: float = 0.995
     val_holdout_frac: float = 0.05
 
+    # Pure Stage 2 export-and-discard Top-10 Q_u auxiliary head + optional row L2 guardrail
+    # Run 1 baseline: w_train_aux_q_u=0.0 (disabled). Run 2: w_train_aux_q_u=0.04, annealed 1.0->0.0 in Cooldown.
+    w_train_aux_q_u: float = 0.0
+    train_aux_hidden: int = 128
+    train_aux_cooldown_end: float = 0.0
+    weight_row_l2_max: float = 0.0
+
     # Validation
     val_pure_sims: int = 0
     val_search_sims: int = 16
@@ -296,11 +306,12 @@ class UnifiedConfig:
         return max(0, int(self.az_stable_rounds)) + max(0, int(self.az_cooldown_rounds))
 
     def resolved_cooldown_swa_start_idx(self) -> int:
-        """Trailing 2 rounds (`c_idx >= 2` for 4 cooldown rounds; `c_idx >= 1` for 2)."""
+        """Trailing half of cooldown rounds (`c_idx >= cd // 2`: 1 for 2, 2 for 4)."""
         cd = max(0, int(self.az_cooldown_rounds))
-        if cd >= 3:
-            return cd - 2
-        return max(0, cd - 1)
+        return cd // 2
+
+    def resolved_stage2_use_train_aux(self) -> bool:
+        return float(self.w_train_aux_q_u) > 0.0
 
 
 def ppo_round_schedule(
@@ -360,6 +371,42 @@ def cooldown_round_lr_bounds(
     return max(min_lr_ratio, start_s), max(min_lr_ratio, end_s)
 
 
+def cooldown_round_aux_scale_bounds(
+    cooldown_idx: int,
+    cooldown_rounds: int,
+    *,
+    end_scale: float = 0.0,
+) -> Tuple[float, float]:
+    """Return contiguous `(start_scale, end_scale)` for Stage 2 Top-10 Q_u aux annealing (`1.0 -> 0.0`)."""
+    if cooldown_rounds <= 0:
+        return 1.0, 1.0
+    floor = max(0.0, float(end_scale))
+    span = 1.0 - floor
+    s0 = 1.0 - span * (float(cooldown_idx) / float(cooldown_rounds))
+    s1 = 1.0 - span * (float(cooldown_idx + 1) / float(cooldown_rounds))
+    return max(floor, s0), max(floor, s1)
+
+
+def resolve_cooldown_window_floor(
+    stable_rounds: int,
+    best_stable_round: Optional[int] = None,
+) -> int:
+    """Resolve Stage 2 Cooldown replay `window_floor` with rollback protection.
+
+    - If Cooldown rolled back to an earlier Stable round (`best_stable_round < stable_rounds - 1`),
+      never mix the drifted `stable_rounds - 1` shard into Cooldown; clamp `window_floor` to
+      `stable_rounds` so Cooldown uses strictly fresh on-policy Cooldown shards.
+    - If there is no rollback (`best_stable_round is None` or `best_stable_round >= stable_rounds - 1`),
+      keep `max(0, stable_rounds - 1)`.
+    """
+    sr = max(0, int(stable_rounds))
+    if sr == 0:
+        return 0
+    if best_stable_round is not None and int(best_stable_round) < sr - 1:
+        return sr
+    return sr - 1
+
+
 def az_reanalyze_sources(
     current_round: int,
     *,
@@ -385,9 +432,15 @@ def _latest_reanalyze_round_for(
     reanalyze_rounds: int,
     replay_window: int,
     stable_rounds: int,
+    cooldown_window_floor: Optional[int] = None,
 ) -> Optional[int]:
+    cd_wf = (
+        max(0, int(stable_rounds) - 1)
+        if cooldown_window_floor is None
+        else max(0, int(cooldown_window_floor))
+    )
     for k in range(current_round, source_round, -1):
-        wf = max(0, stable_rounds - 1) if k >= stable_rounds else 0
+        wf = cd_wf if k >= stable_rounds else 0
         srcs = az_reanalyze_sources(
             k,
             reanalyze_rounds=reanalyze_rounds,
@@ -406,10 +459,16 @@ def compute_az_replay_window_shards(
     replay_window: int,
     reanalyze_rounds: int,
     stable_rounds: int,
+    cooldown_window_floor: Optional[int] = None,
 ) -> List[Path]:
-    """Compute Stage 2 sliding replay window shards with Cooldown `window_floor = stable_rounds - 1`."""
+    """Compute Stage 2 sliding replay window shards with rollback-aware Cooldown `window_floor`."""
     k_win = max(1, int(replay_window))
-    window_floor = max(0, int(stable_rounds) - 1) if current_round >= stable_rounds else 0
+    cd_wf = (
+        max(0, int(stable_rounds) - 1)
+        if cooldown_window_floor is None
+        else max(0, int(cooldown_window_floor))
+    )
+    window_floor = cd_wf if current_round >= stable_rounds else 0
     start_r = max(window_floor, current_round - k_win + 1)
     az_root = run_dir / "stage2_az" / "rounds"
 
@@ -424,6 +483,7 @@ def compute_az_replay_window_shards(
             reanalyze_rounds=reanalyze_rounds,
             replay_window=k_win,
             stable_rounds=stable_rounds,
+            cooldown_window_floor=cd_wf,
         )
         if latest_k is not None:
             shards.append(az_root / f"r{latest_k:02d}" / f"reanalyzed_from_r{j:02d}.azshard")
@@ -508,12 +568,12 @@ def select_best_round(
     return best_r
 
 
-def select_3way_gate_winner(
+def select_4way_gate_winner(
     candidates: Dict[str, Dict[str, Any]],
 ) -> Tuple[str, float]:
-    """Select highest-scoring candidate in the 3-way Gate (`best_stable`, `cooldown_end`, `cooldown_swa`)."""
+    """Select highest-scoring candidate in the 4-way Gate (`best_stable`, `best_cooldown`, `cooldown_end`, `cooldown_swa`)."""
     if not candidates:
-        raise ValueError("select_3way_gate_winner received empty candidates")
+        raise ValueError("select_4way_gate_winner received empty candidates")
     best_name: Optional[str] = None
     best_score = float("-inf")
     for name, info in candidates.items():
@@ -523,6 +583,13 @@ def select_3way_gate_winner(
             best_score = sc
     assert best_name is not None
     return best_name, best_score
+
+
+def select_3way_gate_winner(
+    candidates: Dict[str, Dict[str, Any]],
+) -> Tuple[str, float]:
+    """Backward-compatible alias for `select_4way_gate_winner`."""
+    return select_4way_gate_winner(candidates)
 
 
 def estimate_peak_disk_bytes(cfg: UnifiedConfig) -> int:
@@ -595,11 +662,18 @@ def prune_expired_az_artifacts(
     stable_rounds: int,
     replay_window: int,
     reanalyze_rounds: int,
+    cooldown_window_floor: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Safely prune expired out-of-window Stage 2 `.azshard` and `.aztraj` files."""
     rounds_root = (run_dir / "stage2_az" / "rounds").resolve()
     if not rounds_root.exists():
         return {"deleted_files": [], "freed_bytes": 0}
+
+    cd_wf = (
+        max(0, int(stable_rounds) - 1)
+        if cooldown_window_floor is None
+        else max(0, int(cooldown_window_floor))
+    )
 
     keep: Set[Path] = set()
     for p in compute_az_replay_window_shards(
@@ -608,6 +682,7 @@ def prune_expired_az_artifacts(
         replay_window=replay_window,
         reanalyze_rounds=reanalyze_rounds,
         stable_rounds=stable_rounds,
+        cooldown_window_floor=cd_wf,
     ):
         keep.add(p.resolve())
 
@@ -618,9 +693,10 @@ def prune_expired_az_artifacts(
             replay_window=replay_window,
             reanalyze_rounds=reanalyze_rounds,
             stable_rounds=stable_rounds,
+            cooldown_window_floor=cd_wf,
         ):
             keep.add(p.resolve())
-        wf = max(0, stable_rounds - 1) if r_fut >= stable_rounds else 0
+        wf = cd_wf if r_fut >= stable_rounds else 0
         for src_r in az_reanalyze_sources(
             r_fut,
             reanalyze_rounds=reanalyze_rounds,
@@ -764,6 +840,7 @@ def _load_state(state_path: Path) -> Dict[str, Any]:
         data.setdefault("stage2_completed_rounds", [])
         data.setdefault("stage2_metrics", {})
         data.setdefault("best_stable_round", None)
+        data.setdefault("best_cooldown_round", None)
         data.setdefault("gate_done", False)
         data.setdefault("gate_metrics", None)
         data.setdefault("final_done", False)
@@ -776,6 +853,7 @@ def _load_state(state_path: Path) -> Dict[str, Any]:
         "stage2_completed_rounds": [],
         "stage2_metrics": {},
         "best_stable_round": None,
+        "best_cooldown_round": None,
         "gate_done": False,
         "gate_metrics": None,
         "final_done": False,
@@ -986,11 +1064,15 @@ def build_execution_plan(cfg: UnifiedConfig) -> Dict[str, Any]:
             lr_s, lr_e = cooldown_round_lr_bounds(
                 c_idx, cooldown_rounds, min_lr_ratio=cd_min_ratio
             )
+            aux_s, aux_e = cooldown_round_aux_scale_bounds(
+                c_idx, cooldown_rounds, end_scale=cfg.train_aux_cooldown_end
+            )
             swa_enabled = c_idx >= swa_start_c_idx
             reset_swa = (not swa_enabled) or (c_idx == swa_start_c_idx)
             rean_sims = cfg.az_reanalyze_sims_cooldown
         else:
             lr_s, lr_e = 1.0, 1.0
+            aux_s, aux_e = 1.0, 1.0
             swa_enabled = False
             reset_swa = True
             rean_sims = cfg.az_reanalyze_sims_stable
@@ -1010,6 +1092,7 @@ def build_execution_plan(cfg: UnifiedConfig) -> Dict[str, Any]:
                 "c_scale": cfg.az_c_scale,
                 "u_search_min": cfg.az_u_search_min,
                 "lr_scale_segment": [round(lr_s, 5), round(lr_e, 5)],
+                "train_aux_scale_segment": [round(aux_s, 4), round(aux_e, 4)],
                 "swa_enabled": swa_enabled,
                 "reset_swa": reset_swa,
                 "reanalyze_sources": rean_srcs,
@@ -1038,6 +1121,13 @@ def build_execution_plan(cfg: UnifiedConfig) -> Dict[str, Any]:
             "film_weight_decay": cfg.film_weight_decay,
             "aux_label_smoothing": cfg.aux_label_smoothing,
             "ema_decay": cfg.ema_decay,
+            "weight_row_l2_max": cfg.weight_row_l2_max,
+        },
+        "stage2_train_aux": {
+            "enabled": cfg.resolved_stage2_use_train_aux(),
+            "w_train_aux_q_u": cfg.w_train_aux_q_u,
+            "train_aux_hidden": cfg.train_aux_hidden,
+            "train_aux_cooldown_end": cfg.train_aux_cooldown_end,
         },
         "estimated_peak_disk_gib": round(estimate_peak_disk_bytes(cfg) / (1024**3), 3),
         "stage0_bc": {
@@ -1100,6 +1190,7 @@ def run_unified_pipeline(
             "stage2_completed_rounds": [],
             "stage2_metrics": {},
             "best_stable_round": None,
+            "best_cooldown_round": None,
             "gate_done": False,
             "gate_metrics": None,
             "final_done": False,
@@ -1207,6 +1298,9 @@ def run_unified_pipeline(
             mix_alpha=0.0,
             broken_policy_weight=1.0,
             aux_label_smoothing=cfg.aux_label_smoothing,
+            use_train_aux=False,
+            w_train_aux_q_u=0.0,
+            weight_row_l2_max=cfg.weight_row_l2_max,
             precision=cfg.precision,
             ema_decay=cfg.ema_decay,
             disable_swa=True,
@@ -1351,6 +1445,7 @@ def run_unified_pipeline(
             film_weight_decay=cfg.film_weight_decay,
             value_head_weight_decay=cfg.value_head_weight_decay,
             aux_label_smoothing=cfg.aux_label_smoothing,
+            weight_row_l2_max=cfg.weight_row_l2_max,
             ema_decay=cfg.ema_decay,
             export_source="model",
             export_dtypes=("fp16",),
@@ -1457,23 +1552,27 @@ def run_unified_pipeline(
 
         if in_cooldown and c_idx == 0:
             best_stable_r = state.get("best_stable_round")
-            if best_stable_r is None:
+            if best_stable_r is None and stable_rounds > 0:
                 best_stable_r = select_best_round(state["stage2_metrics"], range(stable_rounds))
                 state["best_stable_round"] = best_stable_r
                 _save_state_atomic(state_path, state)
-            best_m = state["stage2_metrics"][str(best_stable_r)]
-            az_last_ckpt = (
-                run_dir / "stage2_az" / "rounds" / f"r{best_stable_r:02d}" / "train" / "checkpoint_last.pt"
-            )
-            az_last_fp16 = (
-                run_dir / "stage2_az" / "rounds" / f"r{best_stable_r:02d}" / "train" / "model_v1_fp16.icxv"
-            )
-            prev_global_step = int(best_m["train"]["global_step"])
-            print(
-                f"\n[Stage 2 Stable -> Cooldown] Rolled back to best Stable Round {best_stable_r:02d} "
-                f"(score={best_m['val_ood_score']:.4f}, window_floor={max(0, stable_rounds - 1)})",
-                flush=True,
-            )
+            if best_stable_r is not None:
+                best_m = state["stage2_metrics"][str(best_stable_r)]
+                az_last_ckpt = (
+                    run_dir / "stage2_az" / "rounds" / f"r{best_stable_r:02d}" / "train" / "checkpoint_last.pt"
+                )
+                az_last_fp16 = (
+                    run_dir / "stage2_az" / "rounds" / f"r{best_stable_r:02d}" / "train" / "model_v1_fp16.icxv"
+                )
+                prev_global_step = int(best_m["train"]["global_step"])
+                cd_wf_init = resolve_cooldown_window_floor(stable_rounds, best_stable_r)
+                rollback_gap = max(0, (stable_rounds - 1) - int(best_stable_r))
+                print(
+                    f"\n[Stage 2 Stable -> Cooldown] Starting from best Stable Round {best_stable_r:02d} "
+                    f"(score={best_m['val_ood_score']:.4f}, rollback_gap={rollback_gap}, "
+                    f"window_floor={cd_wf_init})",
+                    flush=True,
+                )
 
         r_dir = run_dir / "stage2_az" / "rounds" / f"r{r:02d}"
         train_dir = r_dir / "train"
@@ -1482,7 +1581,13 @@ def run_unified_pipeline(
         r_ckpt = train_dir / "checkpoint_last.pt"
         r_fp16 = train_dir / "model_v1_fp16.icxv"
 
-        wf = max(0, stable_rounds - 1) if in_cooldown else 0
+        cd_wf = (
+            resolve_cooldown_window_floor(stable_rounds, state.get("best_stable_round"))
+            if in_cooldown
+            else None
+        )
+        wf = cd_wf if in_cooldown else 0
+        assert wf is not None
         rean_srcs = az_reanalyze_sources(
             r,
             reanalyze_rounds=cfg.az_reanalyze_rounds,
@@ -1495,6 +1600,7 @@ def run_unified_pipeline(
             replay_window=cfg.az_replay_window,
             reanalyze_rounds=cfg.az_reanalyze_rounds,
             stable_rounds=stable_rounds,
+            cooldown_window_floor=cd_wf,
         )
 
         if (
@@ -1601,6 +1707,9 @@ def run_unified_pipeline(
             lr_seg_start, lr_seg_end = cooldown_round_lr_bounds(
                 c_idx, cooldown_rounds, min_lr_ratio=cd_min_ratio
             )
+            aux_seg_start, aux_seg_end = cooldown_round_aux_scale_bounds(
+                c_idx, cooldown_rounds, end_scale=cfg.train_aux_cooldown_end
+            )
             warmup_steps = 0
             wsd_horizon = 0
             # Per-round exact `cd_steps = round_steps` with exact linear segment bounds
@@ -1613,6 +1722,7 @@ def run_unified_pipeline(
             resume_from = str(az_last_ckpt)
         elif r == 0:
             lr_seg_start, lr_seg_end = None, None
+            aux_seg_start, aux_seg_end = 1.0, 1.0
             warmup_steps = min(200, max(1, round_steps // 4))
             wsd_horizon = max(round_steps * 4, 2000)
             cd_steps = 0
@@ -1624,6 +1734,7 @@ def run_unified_pipeline(
             resume_from = None
         else:
             lr_seg_start, lr_seg_end = None, None
+            aux_seg_start, aux_seg_end = 1.0, 1.0
             warmup_steps = 0
             wsd_horizon = max(prev_global_step + round_steps * 4, 2000)
             cd_steps = 0
@@ -1633,6 +1744,7 @@ def run_unified_pipeline(
             init_from = None
             resume_from = str(az_last_ckpt)
 
+        stage2_use_aux = cfg.resolved_stage2_use_train_aux()
         train_cfg = TrainConfig(
             train_shards=tuple(str(p) for p in replay_shards),
             val_shards=(),
@@ -1658,6 +1770,12 @@ def run_unified_pipeline(
             mix_alpha=cfg.az_mix_alpha,
             broken_policy_weight=cfg.az_broken_policy_weight,
             aux_label_smoothing=cfg.aux_label_smoothing,
+            use_train_aux=stage2_use_aux,
+            train_aux_hidden=cfg.train_aux_hidden,
+            w_train_aux_q_u=cfg.w_train_aux_q_u if stage2_use_aux else 0.0,
+            train_aux_scale_start=aux_seg_start,
+            train_aux_scale_end=aux_seg_end,
+            weight_row_l2_max=cfg.weight_row_l2_max,
             precision=cfg.precision,
             ema_decay=cfg.ema_decay,
             disable_swa=disable_swa,
@@ -1752,6 +1870,7 @@ def run_unified_pipeline(
                 stable_rounds=stable_rounds,
                 replay_window=cfg.az_replay_window,
                 reanalyze_rounds=cfg.az_reanalyze_rounds,
+                cooldown_window_floor=cd_wf,
             )
             if prune_res["deleted_files"]:
                 print(
@@ -1769,8 +1888,14 @@ def run_unified_pipeline(
         )
         _save_state_atomic(state_path, state)
 
+    if state.get("best_cooldown_round") is None and cooldown_rounds > 0:
+        state["best_cooldown_round"] = select_best_round(
+            state["stage2_metrics"], range(stable_rounds, total_az_rounds)
+        )
+        _save_state_atomic(state_path, state)
+
     # =========================================================================
-    # 3-Way Gate (`best_stable` / `cooldown_end` / `cooldown_swa`) + Final Export
+    # 4-Way Gate (`best_stable` / `best_cooldown` / `cooldown_end` / `cooldown_swa`) + Final Export
     # =========================================================================
     gate_dir = run_dir / "gate"
     gate_selected_pt = gate_dir / "selected_model.pt"
@@ -1778,7 +1903,7 @@ def run_unified_pipeline(
     if cfg.resume and state.get("gate_done") and state.get("gate_metrics") and gate_selected_pt.exists():
         gate_metrics = state["gate_metrics"]
         print(
-            f"\n[3-Way Gate Resume] winner={gate_metrics['winner']} "
+            f"\n[4-Way Gate Resume] winner={gate_metrics['winner']} "
             f"(score={gate_metrics['winner_score']:.4f})",
             flush=True,
         )
@@ -1806,6 +1931,51 @@ def run_unified_pipeline(
             candidate_sds["best_stable"] = best_sd
 
         if cooldown_rounds > 0:
+            best_cd_r = int(state["best_cooldown_round"])
+            best_cd_dir = run_dir / "stage2_az" / "rounds" / f"r{best_cd_r:02d}"
+            best_cd_ckpt_path = best_cd_dir / "train" / "checkpoint_last.pt"
+            best_cd_ckpt = torch.load(best_cd_ckpt_path, map_location="cpu", weights_only=False)
+            if model_cfg is None:
+                model_cfg = craft_v1_config_from_dict(best_cd_ckpt["model_config"])
+            best_cd_sd = _extract_checkpoint_state_dict(
+                best_cd_ckpt, "ema_state_dict", best_cd_ckpt_path
+            )
+            best_cd_pure = json.loads(
+                (best_cd_dir / "val_ood_pure.json").read_text(encoding="utf-8")
+            )
+            best_cd_search = json.loads(
+                (best_cd_dir / "val_ood_search.json").read_text(encoding="utf-8")
+            )
+            best_cd_pt = gate_dir / "best_cooldown.pt"
+            best_cd_fp32 = gate_dir / "best_cooldown_fp32.icxv"
+            best_cd_fp16 = gate_dir / "best_cooldown_fp16.icxv"
+            _, best_cd_verify, best_cd_wh = _export_state_dict_to_icxv(
+                model_cfg,
+                best_cd_sd,
+                pt_out=best_cd_pt,
+                icxv_dtypes=[("fp32", best_cd_fp32), ("fp16", best_cd_fp16)],
+                metadata={
+                    "source": f"best_cooldown_r{best_cd_r:02d}",
+                    "round": best_cd_r,
+                    "arch": cfg.arch,
+                    "preset": cfg.preset,
+                },
+                model_factory=model_factory,
+            )
+            candidates["best_cooldown"] = {
+                "round": best_cd_r,
+                "score": compute_val_ood_score(best_cd_pure, best_cd_search),
+                "weight_health": best_cd_wh,
+                "verify_fp32": best_cd_verify["fp32"],
+                "verify_fp16": best_cd_verify["fp16"],
+                "checkpoint": str(best_cd_pt),
+                "fp32_icxv": str(best_cd_fp32),
+                "fp16_icxv": str(best_cd_fp16),
+                "val_ood_pure": best_cd_pure,
+                "val_ood_search": best_cd_search,
+            }
+            candidate_sds["best_cooldown"] = best_cd_sd
+
             end_r = total_az_rounds - 1
             end_dir = run_dir / "stage2_az" / "rounds" / f"r{end_r:02d}"
             end_ckpt_path = end_dir / "train" / "checkpoint_last.pt"
@@ -1848,7 +2018,7 @@ def run_unified_pipeline(
                     search_sims=cfg.val_search_sims,
                     c_scale=cfg.az_c_scale,
                     threads=cfg.threads,
-                    tag=f"3-Way Gate Cooldown SWA ({swa_info['num_averaged']} snaps)",
+                    tag=f"4-Way Gate Cooldown SWA ({swa_info['num_averaged']} snaps)",
                     prefix="val_ood_swa",
                 )
                 candidates["cooldown_swa"] = {
@@ -1897,7 +2067,7 @@ def run_unified_pipeline(
             candidate_sds["stage1_final"] = fb_sd
 
         assert model_cfg is not None
-        winner_name, winner_score = select_3way_gate_winner(candidates)
+        winner_name, winner_score = select_4way_gate_winner(candidates)
         winner_sd = candidate_sds[winner_name]
 
         _export_state_dict_to_icxv(
@@ -1909,7 +2079,7 @@ def run_unified_pipeline(
             model_factory=model_factory,
         )
         print(
-            f"\n[3-Way Gate] winner={winner_name} (score={winner_score:.4f}) | "
+            f"\n[4-Way Gate] winner={winner_name} (score={winner_score:.4f}) | "
             f"candidates={ {k: round(v['score'], 4) for k, v in candidates.items()} }",
             flush=True,
         )
@@ -1919,6 +2089,12 @@ def run_unified_pipeline(
             "selected_pt": str(gate_selected_pt),
             "candidates": {
                 k: {
+                    **({"round": v["round"]} if "round" in v else {}),
+                    **(
+                        {"fp16_icxv": v["fp16_icxv"], "fp32_icxv": v["fp32_icxv"]}
+                        if "fp16_icxv" in v
+                        else {}
+                    ),
                     "score": v["score"],
                     "val_ood_pure": v["val_ood_pure"]["overall"],
                     "val_ood_search": v["val_ood_search"]["overall"],
@@ -1987,6 +2163,12 @@ def run_unified_pipeline(
             "stable_rounds": stable_rounds,
             "cooldown_rounds": cooldown_rounds,
             "best_stable_round": state["best_stable_round"],
+            "best_cooldown_round": state.get("best_cooldown_round"),
+            "cooldown_window_floor": (
+                resolve_cooldown_window_floor(stable_rounds, state.get("best_stable_round"))
+                if cooldown_rounds > 0
+                else None
+            ),
             "rounds": [
                 state["stage2_metrics"][str(r)]
                 for r in range(total_az_rounds)
@@ -2043,7 +2225,28 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> UnifiedConfig:
         "--preset",
         choices=tuple(PRESETS.keys()),
         default="smoke",
-        help="Training schedule preset: smoke or ab_full",
+        help="Training schedule preset: smoke or ab_full (12+4)",
+    )
+    p.add_argument("--stable-rounds", type=int, default=None, help="Override Stage 2 AZ stable rounds")
+    p.add_argument("--cooldown-rounds", type=int, default=None, help="Override Stage 2 AZ cooldown rounds")
+    p.add_argument(
+        "--w-train-aux-q-u",
+        type=float,
+        default=0.0,
+        help="Stage 2 export-and-discard Top-10 Q_u aux weight (0.0=disabled Run 1, 0.04=Run 2)",
+    )
+    p.add_argument("--train-aux-hidden", type=int, default=128)
+    p.add_argument(
+        "--train-aux-cooldown-end",
+        type=float,
+        default=0.0,
+        help="Linear cooldown end scale for Top-10 Q_u aux (default 0.0: strict 1.0 -> 0.0)",
+    )
+    p.add_argument(
+        "--weight-row-l2-max",
+        type=float,
+        default=0.0,
+        help="Optional 2D trunk weight row L2 cap guardrail (e.g. 4.0; 0.0=disabled)",
     )
     p.add_argument("--hidden-dim", type=int, default=None, help="Override arch default hidden_dim")
     p.add_argument("--ff-dim", type=int, default=None, help="Optional override ff_dim")
@@ -2101,8 +2304,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> UnifiedConfig:
         ppo_epochs=pr.ppo_epochs,
         ppo_batch_size=pr.ppo_batch_size,
         ppo_val_every=pr.ppo_val_every,
-        az_stable_rounds=pr.az_stable_rounds,
-        az_cooldown_rounds=pr.az_cooldown_rounds,
+        az_stable_rounds=(
+            pr.az_stable_rounds if args.stable_rounds is None else int(args.stable_rounds)
+        ),
+        az_cooldown_rounds=(
+            pr.az_cooldown_rounds if args.cooldown_rounds is None else int(args.cooldown_rounds)
+        ),
         az_episodes_per_round=pr.az_episodes_per_round,
         az_full_prob=pr.az_full_prob,
         az_full_sims=pr.az_full_sims,
@@ -2113,6 +2320,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> UnifiedConfig:
         az_replay_window=pr.az_replay_window,
         az_epochs=pr.az_epochs,
         az_batch_size=pr.az_batch_size,
+        w_train_aux_q_u=float(args.w_train_aux_q_u),
+        train_aux_hidden=int(args.train_aux_hidden),
+        train_aux_cooldown_end=float(args.train_aux_cooldown_end),
+        weight_row_l2_max=float(args.weight_row_l2_max),
         val_pure_sims=pr.val_pure_sims,
         val_search_sims=pr.val_search_sims,
     )

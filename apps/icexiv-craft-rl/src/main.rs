@@ -3,12 +3,13 @@
 use std::env;
 use std::path::PathBuf;
 
+use craft_rl::ExpertSolverEngine;
 use craft_session::recipe_db::RecipeDatabase;
 use icexiv_craft_rl::actor_v1::{
     ActorV1Config, ActorV1Oracle, BcTeacherConfig, ChancePuctConfig, PpoRolloutConfig,
     run_actor_v1_self_play, run_bc_teacher_v1, run_ppo_rollout_v1,
     run_reanalyze_trajectories_with_u_search_min, run_refresh_shard_values_only,
-    run_val_ood_v1_eval_with_options,
+    run_val_ood_v1_eval_with_options, run_val_ood_v1_prod_eval,
 };
 use icexiv_craft_rl::azppo::read_ppo_file;
 use icexiv_craft_rl::azshard::read_shard_file;
@@ -86,7 +87,7 @@ fn print_usage() {
 
   icexiv-craft-rl actor-v1 [options]
     Run multi-thread KataGo Playout-Cap self-play or Reanalyze over the 0-leakage 2.0-8.0+
-    curriculum, streaming 720-byte 128d/38a records into .azshard format.
+    curriculum, streaming 880-byte v2 128d/38a records into .azshard format.
     --weights <FILE>        ICXV abi=1 (FP32/FP16) or EXPV v5 checkpoint (auto-detected by magic)
     --cold-start            Use uniform 38-action prior with M2 128d features_v1 (default if --weights omitted)
     --hidden <H>            Legacy EXPV fallback hidden width (default: 192)
@@ -108,7 +109,7 @@ fn print_usage() {
     --refresh-value-only <FILE>
                             Explicit value-only refresh on a bare .azshard (updates v_mix ONLY;
                             never overwrites policy_target or is_full_search)
-    --verify                Read back and validate every 720B record in --out-shard
+    --verify                Read back and validate every v2 record in --out-shard
 
   icexiv-craft-rl bc-teacher-v1 [options]
     Stage 0 zero-leakage safe BC teacher collector using strictly the built-in weight-free
@@ -120,7 +121,7 @@ fn print_usage() {
     --sims <N>              Deterministic HeuristicMcts simulation cap per step (default: 192)
     --budget-ms <MS>        Per-step wall budget in ms when --sims is omitted (default: 6)
     --max-steps <N>         Episode step cap (default: 85)
-    --verify                Read back and validate every 720B record in --out
+    --verify                Read back and validate every v2 record in --out
 
   icexiv-craft-rl ppo-rollout-v1 [options]
     Stage 1 high-throughput 28T B=8 lockstep 0-sim Masked PPO rollout collector over
@@ -141,14 +142,18 @@ fn print_usage() {
 
   icexiv-craft-rl val-ood-v1 [options]
     Evaluate an ICXV abi=1 / EXPV v5 checkpoint (or --cold-start uniform oracle) across the
-    frozen 480-episode 8-bucket unseen OOD validation suite (0 overlap with 56-recipe benchmark & curriculum_v1).
+    frozen 530-episode 11-bucket unseen OOD validation suite (0 overlap with benchmark holdout & curriculum_v1).
     --weights <FILE>        ICXV abi=1 (FP32/FP16) or EXPV v5 checkpoint (auto-detected by magic)
     --cold-start            Use uniform 38-action prior with M2 128d features_v1 (default if --weights omitted)
     --hidden <H>            Legacy EXPV fallback hidden width (default: 192)
     --blocks <B>            Legacy EXPV fallback ResBlocks (default: 3)
     --sims <N>              Chance-Node search sims per step, 0 for Pure Oracle (default: 48)
     --c-scale <F>           Completed-Q transformation scale (default: 0.30)
-    --threads <N>           Rayon worker threads, 1..=64 (default: 28)
+    --prod-engine <MODE>    Optional production ExpertOnlineSolver wall-clock mode:
+                            pure-rl | rl-puct | rl-sh-det (overrides --sims / --c-scale)
+    --budget-ms <MS>        Per-step wall-clock budget in ms for --prod-engine (default: 20)
+    --search-threads <N>    Internal search threads per episode for --prod-engine (default: 1)
+    --threads <N>           Rayon episode workers, 1..=64 (default: 28, or 1 in --prod-engine)
     --batch-size <B>        Cross-episode ICXV lockstep micro-batch size, 1..=8 (default: 8)
     --seed <S>              RNG seed (default: 20261227)
     --out-json <FILE>       Optional JSON report output path
@@ -681,7 +686,10 @@ fn run_val_ood_v1_cmd(args: &[String]) -> Result<(), String> {
     let mut blocks = 3usize;
     let mut sims = 48u32;
     let mut c_scale = ChancePuctConfig::default().c_scale;
-    let mut num_threads = 28usize;
+    let mut prod_engine: Option<ExpertSolverEngine> = None;
+    let mut budget_ms = 20u64;
+    let mut search_threads = 1usize;
+    let mut num_threads: Option<usize> = None;
     let mut batch_size = 8usize;
     let mut seed = 20261227u64;
     let mut out_json: Option<PathBuf> = None;
@@ -716,10 +724,37 @@ fn run_val_ood_v1_cmd(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
-            "--threads" => {
-                num_threads = next_val(args, &mut i, key)?
+            "--prod-engine" => {
+                let raw = next_val(args, &mut i, key)?.to_ascii_lowercase();
+                prod_engine = Some(match raw.as_str() {
+                    "pure-rl" | "pure_rl" | "purerl" => ExpertSolverEngine::PureRl,
+                    "rl-puct" | "rl_puct" | "puct" => ExpertSolverEngine::RlPuct,
+                    "rl-sh-det" | "rl_sh_det" | "sh-det" | "sh_det" | "shdet" => {
+                        ExpertSolverEngine::RlShDet
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown --prod-engine `{other}` (expected pure-rl | rl-puct | rl-sh-det)"
+                        ));
+                    }
+                });
+            }
+            "--budget-ms" => {
+                budget_ms = next_val(args, &mut i, key)?
                     .parse()
                     .map_err(|e| format!("{e}"))?
+            }
+            "--search-threads" => {
+                search_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--threads" => {
+                num_threads = Some(
+                    next_val(args, &mut i, key)?
+                        .parse()
+                        .map_err(|e| format!("{e}"))?,
+                );
             }
             "--batch-size" => {
                 batch_size = next_val(args, &mut i, key)?
@@ -737,14 +772,27 @@ fn run_val_ood_v1_cmd(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    num_threads = num_threads.clamp(1, 64);
-    batch_size = batch_size.clamp(1, 8);
-    let (oracle, oracle_desc) =
-        ActorV1Oracle::load(weights_path.as_deref(), cold_start, hidden, blocks, seed)?;
-    println!(
-        "val-ood-v1 oracle: {oracle_desc} | sims/step={sims} | c_scale={c_scale:.3} | threads={num_threads} | batch_size={batch_size}"
-    );
-    let report = run_val_ood_v1_eval_with_options(&oracle, sims, c_scale, num_threads, batch_size);
+    let report = if let Some(engine) = prod_engine {
+        let wp = weights_path
+            .as_deref()
+            .ok_or_else(|| "--prod-engine requires --weights <FILE>".to_string())?;
+        let ep_workers = num_threads.unwrap_or(1).clamp(1, 64);
+        let s_threads = search_threads.clamp(1, 16);
+        println!(
+            "val-ood-v1 prod ExpertOnlineSolver: weights={} | engine={engine:?} | budget_ms={budget_ms} | search_threads={s_threads} | episode_workers={ep_workers}",
+            wp.display()
+        );
+        run_val_ood_v1_prod_eval(wp, engine, budget_ms, s_threads, ep_workers)?
+    } else {
+        let threads = num_threads.unwrap_or(28).clamp(1, 64);
+        batch_size = batch_size.clamp(1, 8);
+        let (oracle, oracle_desc) =
+            ActorV1Oracle::load(weights_path.as_deref(), cold_start, hidden, blocks, seed)?;
+        println!(
+            "val-ood-v1 oracle: {oracle_desc} | sims/step={sims} | c_scale={c_scale:.3} | threads={threads} | batch_size={batch_size}"
+        );
+        run_val_ood_v1_eval_with_options(&oracle, sims, c_scale, threads, batch_size)
+    };
     print!("{}", report.format_table());
 
     if let Some(jp) = out_json {

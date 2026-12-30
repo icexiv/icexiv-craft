@@ -44,6 +44,7 @@ from training.optim import (
     _extract_checkpoint_state_dict,
     build_adamw_optimizer,
     build_muon_adamw_optimizer,
+    project_linear_row_l2_max_,
 )
 from training.ppo_format import (
     AzPpoGpuBatchSampler,
@@ -68,11 +69,21 @@ def build_craft_v1_config(
     has_head_act: bool = True,
     value_head_mode: str = "hl_gauss",
     arch_preset: Optional[str] = None,
+    use_train_aux: bool = False,
+    train_aux_hidden: int = 128,
 ) -> CraftV1Config:
     """Build `CraftV1Config` compatibly across pre-W1 (`has_film`) and post-W1 (`use_film`/`value_head_mode`)."""
     valid_fields = {f.name for f in fields(CraftV1Config)}
+    extra_train_kwargs: Dict[str, Any] = {}
+    if "use_train_aux" in valid_fields:
+        extra_train_kwargs["use_train_aux"] = bool(use_train_aux)
+    if "train_aux_hidden" in valid_fields:
+        extra_train_kwargs["train_aux_hidden"] = int(train_aux_hidden)
+
     if arch_preset == "old_icxv" and hasattr(CraftV1Config, "old_in_icxv"):
-        base = CraftV1Config.old_in_icxv(hidden_dim=hidden_dim, num_blocks=num_blocks)
+        base = CraftV1Config.old_in_icxv(
+            hidden_dim=hidden_dim, num_blocks=num_blocks, **extra_train_kwargs
+        )
         if ff_dim is not None and "ff_dim" in valid_fields:
             base.ff_dim = ff_dim
         if "has_head_act" in valid_fields:
@@ -81,7 +92,9 @@ def build_craft_v1_config(
             base.backbone = backbone
         return base
     if arch_preset == "new_icxv" and hasattr(CraftV1Config, "new_clean_icxv"):
-        base = CraftV1Config.new_clean_icxv(hidden_dim=hidden_dim, num_blocks=num_blocks)
+        base = CraftV1Config.new_clean_icxv(
+            hidden_dim=hidden_dim, num_blocks=num_blocks, **extra_train_kwargs
+        )
         if ff_dim is not None and "ff_dim" in valid_fields:
             base.ff_dim = ff_dim
         if "has_head_act" in valid_fields:
@@ -90,7 +103,7 @@ def build_craft_v1_config(
             base.backbone = backbone
         return base
 
-    kwargs: Dict[str, Any] = {}
+    kwargs: Dict[str, Any] = dict(extra_train_kwargs)
     if "backbone" in valid_fields:
         kwargs["backbone"] = backbone
     if "hidden_dim" in valid_fields:
@@ -133,6 +146,8 @@ def _make_loss_config(
     mix_alpha: float = 0.5,
     broken_policy_weight: float = 0.50,
     aux_label_smoothing: float = 0.02,
+    w_train_aux_q_u: float = 0.0,
+    train_aux_scale: float = 1.0,
 ) -> CraftV1LossConfig:
     valid_fields = {f.name for f in fields(CraftV1LossConfig)}
     kwargs: Dict[str, Any] = {
@@ -145,10 +160,31 @@ def _make_loss_config(
     }
     if "aux_label_smoothing" in valid_fields:
         kwargs["aux_label_smoothing"] = float(aux_label_smoothing)
+    if "w_train_aux_q_u" in valid_fields:
+        kwargs["w_train_aux_q_u"] = float(w_train_aux_q_u)
+    if "train_aux_scale" in valid_fields:
+        kwargs["train_aux_scale"] = float(train_aux_scale)
     cfg = CraftV1LossConfig(**kwargs)
     if "aux_label_smoothing" not in valid_fields:
         setattr(cfg, "aux_label_smoothing", float(aux_label_smoothing))
     return cfg
+
+
+def _load_model_state_dict_allow_train_aux(
+    model: CraftV1Net,
+    state_dict: Dict[str, torch.Tensor],
+    device: torch.device,
+) -> None:
+    """Load inference weights strictly while allowing training-only `train_aux_mlp.*` keys to differ."""
+    moved = {k: v.to(device) for k, v in state_dict.items()}
+    incompat = model.load_state_dict(moved, strict=False)
+    bad_missing = [k for k in incompat.missing_keys if not k.startswith("train_aux_mlp.")]
+    bad_unexpected = [k for k in incompat.unexpected_keys if not k.startswith("train_aux_mlp.")]
+    if bad_missing or bad_unexpected:
+        raise RuntimeError(
+            f"state_dict mismatch (non-train_aux keys): "
+            f"missing={bad_missing}, unexpected={bad_unexpected}"
+        )
 
 
 def _predict_u_mean(model: CraftV1Net, u_logits: torch.Tensor) -> torch.Tensor:
@@ -241,6 +277,10 @@ def _call_compute_v1_loss(
     """Invoke `compute_v1_loss` supporting both keyword-arg and batch-dict signatures."""
     sig = inspect.signature(compute_v1_loss)
     if "policy_target" in sig.parameters:
+        extra_kw: Dict[str, Any] = {}
+        for k in ("train_aux_flags", "top_act_idx", "top_visits", "top_q_u"):
+            if k in sig.parameters and k in batch:
+                extra_kw[k] = batch[k]
         return compute_v1_loss(
             model,
             out,
@@ -254,6 +294,7 @@ def _call_compute_v1_loss(
             sample_weight=batch["sample_weight"],
             policy_weight=batch.get("policy_weight"),
             loss_cfg=loss_cfg,
+            **extra_kw,
         )
     return compute_v1_loss(model, out, batch, loss_cfg)
 
@@ -358,6 +399,14 @@ class TrainConfig:
     w_u: float = 0.18
     w_s: float = 0.12
     w_aux: float = 0.14
+    # Pure Stage 2 export-and-discard Top-10 Q_u auxiliary head + optional row L2 guardrail
+    use_train_aux: bool = False
+    train_aux_hidden: int = 128
+    w_train_aux_q_u: float = 0.0
+    train_aux_scale_start: float = 1.0
+    train_aux_scale_end: Optional[float] = None
+    weight_row_l2_max: float = 0.0
+    weight_row_l2_include_heads: bool = False
     precision: str = "bf16"  # "bf16" | "fp32"
     ema_decay: float = 0.995
     swa_start_frac: Optional[float] = None  # None = default (in_decay_phase or >= 0.80); explicit float strictly gates SWA start
@@ -423,6 +472,8 @@ class PpoTrainConfig:
     w_s: float = 0.12
     w_aux: float = 0.14
     aux_label_smoothing: float = 0.02
+    weight_row_l2_max: float = 0.0
+    weight_row_l2_include_heads: bool = False
     ema_decay: float = 0.995
     export_source: str = "model"  # "model" | "ema"
     export_dtypes: Tuple[str, ...] = ("fp16",)
@@ -493,6 +544,26 @@ def _records_to_tensors(
         if policy_weight is not None
         else None
     )
+    field_names = set(batch.dtype.names or ())
+    has_v2_top_q = {"train_aux_flags", "top_act_idx", "top_visits", "top_q_u"}.issubset(field_names)
+    if has_v2_top_q:
+        train_aux_flags_t = torch.from_numpy(
+            np.ascontiguousarray(batch["train_aux_flags"], dtype=np.uint8)
+        )
+        top_act_idx_t = torch.from_numpy(
+            np.ascontiguousarray(batch["top_act_idx"], dtype=np.uint8)
+        )
+        top_visits_t = torch.from_numpy(
+            np.ascontiguousarray(batch["top_visits"], dtype=np.int32)
+        )
+        top_q_u_t = torch.from_numpy(
+            np.ascontiguousarray(batch["top_q_u"], dtype=np.float32)
+        )
+    else:
+        train_aux_flags_t = None
+        top_act_idx_t = None
+        top_visits_t = None
+        top_q_u_t = None
 
     if device.type == "cuda":
         out = {
@@ -508,6 +579,14 @@ def _records_to_tensors(
         }
         if pol_w is not None:
             out["policy_weight"] = pol_w.pin_memory().to(device, non_blocking=non_blocking)
+        if train_aux_flags_t is not None:
+            assert top_act_idx_t is not None and top_visits_t is not None and top_q_u_t is not None
+            out["train_aux_flags"] = train_aux_flags_t.pin_memory().to(
+                device, non_blocking=non_blocking
+            )
+            out["top_act_idx"] = top_act_idx_t.pin_memory().to(device, non_blocking=non_blocking)
+            out["top_visits"] = top_visits_t.pin_memory().to(device, non_blocking=non_blocking)
+            out["top_q_u"] = top_q_u_t.pin_memory().to(device, non_blocking=non_blocking)
         return out
     out = {
         "features": features.to(device),
@@ -522,6 +601,12 @@ def _records_to_tensors(
     }
     if pol_w is not None:
         out["policy_weight"] = pol_w.to(device)
+    if train_aux_flags_t is not None:
+        assert top_act_idx_t is not None and top_visits_t is not None and top_q_u_t is not None
+        out["train_aux_flags"] = train_aux_flags_t.to(device)
+        out["top_act_idx"] = top_act_idx_t.to(device)
+        out["top_visits"] = top_visits_t.to(device)
+        out["top_q_u"] = top_q_u_t.to(device)
     return out
 
 
@@ -708,6 +793,7 @@ def run_training(
         raise FileNotFoundError(f"no training .azshard files matched: {cfg.train_shards}")
     val_paths = discover_shards(cfg.val_shards) if cfg.val_shards else []
 
+    effective_use_train_aux = bool(cfg.use_train_aux and float(cfg.w_train_aux_q_u) > 0.0)
     model_cfg = build_craft_v1_config(
         backbone=cfg.backbone,
         hidden_dim=cfg.hidden_dim,
@@ -717,6 +803,8 @@ def run_training(
         has_head_act=cfg.has_head_act,
         value_head_mode=cfg.value_head_mode,
         arch_preset=cfg.arch_preset,
+        use_train_aux=effective_use_train_aux,
+        train_aux_hidden=cfg.train_aux_hidden,
     )
     make_model = model_factory or CraftV1Net
     model = make_model(model_cfg).to(device)
@@ -727,7 +815,7 @@ def run_training(
         init_sd = _extract_checkpoint_state_dict(
             init_ckpt, cfg.init_state_key, Path(cfg.init_from)
         )
-        model.load_state_dict({k: v.to(device) for k, v in init_sd.items()}, strict=True)
+        _load_model_state_dict_allow_train_aux(model, init_sd, device)
 
     if cfg.freeze_backbone_value_only:
         # Value-head calibration: freeze stem/film/blocks/head_ln/policy_head;
@@ -739,7 +827,7 @@ def run_training(
             src_sd = _extract_checkpoint_state_dict(
                 ckpt, "model_state_dict", Path(src_ckpt_path)
             )
-            model.load_state_dict({k: v.to(device) for k, v in src_sd.items()}, strict=True)
+            _load_model_state_dict_allow_train_aux(model, src_sd, device)
         for name, p in model.named_parameters():
             p.requires_grad_(name.startswith("value_head."))
         val_2d = [p for n, p in model.named_parameters() if n.startswith("value_head.") and p.ndim >= 2]
@@ -771,6 +859,8 @@ def run_training(
             mix_alpha=effective_mix_alpha,
             broken_policy_weight=1.0,
             aux_label_smoothing=cfg.aux_label_smoothing,
+            w_train_aux_q_u=0.0,
+            train_aux_scale=0.0,
         )
     else:
         opt_mode = cfg.optimizer.lower()
@@ -805,6 +895,8 @@ def run_training(
             mix_alpha=effective_mix_alpha,
             broken_policy_weight=cfg.broken_policy_weight,
             aux_label_smoothing=cfg.aux_label_smoothing,
+            w_train_aux_q_u=cfg.w_train_aux_q_u if effective_use_train_aux else 0.0,
+            train_aux_scale=cfg.train_aux_scale_start,
         )
 
     with MultiShardReader(train_paths) as train_reader:
@@ -1007,7 +1099,15 @@ def run_training(
             acc_u = torch.zeros((), device=device, dtype=torch.float32)
             acc_s = torch.zeros((), device=device, dtype=torch.float32)
             acc_aux = torch.zeros((), device=device, dtype=torch.float32)
+            acc_train_aux = torch.zeros((), device=device, dtype=torch.float32)
             log_every = max(0, int(cfg.log_every))
+            local_step_idx = 0
+            aux_scale_start = float(cfg.train_aux_scale_start)
+            aux_scale_end = (
+                aux_scale_start
+                if cfg.train_aux_scale_end is None
+                else float(cfg.train_aux_scale_end)
+            )
 
             for epoch in range(start_epoch, start_epoch + cfg.epochs):
                 model.train()
@@ -1022,6 +1122,7 @@ def run_training(
                 ep_u_sum = 0.0
                 ep_s_sum = 0.0
                 ep_aux_sum = 0.0
+                ep_train_aux_sum = 0.0
                 ep_batches = 0
                 pending_batches = 0
                 acc_loss.zero_()
@@ -1029,6 +1130,7 @@ def run_training(
                 acc_u.zero_()
                 acc_s.zero_()
                 acc_aux.zero_()
+                acc_train_aux.zero_()
 
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
@@ -1060,6 +1162,15 @@ def run_training(
                             rec_batch, device, non_blocking=True, policy_weight=pol_w_batch
                         )
 
+                    if not cfg.freeze_backbone_value_only and hasattr(loss_cfg, "train_aux_scale"):
+                        if run_steps > 1:
+                            frac_aux = min(1.0, float(local_step_idx) / float(run_steps - 1))
+                        else:
+                            frac_aux = 1.0
+                        loss_cfg.train_aux_scale = (
+                            aux_scale_start + (aux_scale_end - aux_scale_start) * frac_aux
+                        )
+
                     optimizer.zero_grad(set_to_none=True)
                     with torch.amp.autocast(
                         device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16
@@ -1073,9 +1184,16 @@ def run_training(
                         if trainable:
                             torch.nn.utils.clip_grad_norm_(trainable, cfg.grad_clip)
                     optimizer.step()
+                    if cfg.weight_row_l2_max > 0.0:
+                        project_linear_row_l2_max_(
+                            model,
+                            max_row_l2=cfg.weight_row_l2_max,
+                            include_heads=cfg.weight_row_l2_include_heads,
+                        )
                     scheduler.step()
                     ema.update(model)
 
+                    local_step_idx += 1
                     global_step += 1
                     total_samples_processed += end - start
                     ep_batches += 1
@@ -1086,10 +1204,14 @@ def run_training(
                     acc_u.add_(metrics["loss_u"].detach())
                     acc_s.add_(metrics["loss_steps"].detach())
                     acc_aux.add_(metrics["loss_aux"].detach())
+                    if "loss_train_aux" in metrics:
+                        acc_train_aux.add_(metrics["loss_train_aux"].detach())
 
                     if log_every > 0 and (global_step % log_every == 0):
                         vals = (
-                            torch.stack((acc_loss, acc_pol, acc_u, acc_s, acc_aux))
+                            torch.stack(
+                                (acc_loss, acc_pol, acc_u, acc_s, acc_aux, acc_train_aux)
+                            )
                             .cpu()
                             .tolist()
                         )
@@ -1098,22 +1220,27 @@ def run_training(
                         ep_u_sum += vals[2]
                         ep_s_sum += vals[3]
                         ep_aux_sum += vals[4]
+                        ep_train_aux_sum += vals[5]
                         acc_loss.zero_()
                         acc_pol.zero_()
                         acc_u.zero_()
                         acc_s.zero_()
                         acc_aux.zero_()
+                        acc_train_aux.zero_()
                         pending_batches = 0
 
                 if pending_batches > 0:
                     vals = (
-                        torch.stack((acc_loss, acc_pol, acc_u, acc_s, acc_aux)).cpu().tolist()
+                        torch.stack((acc_loss, acc_pol, acc_u, acc_s, acc_aux, acc_train_aux))
+                        .cpu()
+                        .tolist()
                     )
                     ep_loss_sum += vals[0]
                     ep_pol_sum += vals[1]
                     ep_u_sum += vals[2]
                     ep_s_sum += vals[3]
                     ep_aux_sum += vals[4]
+                    ep_train_aux_sum += vals[5]
 
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
@@ -1143,6 +1270,8 @@ def run_training(
                     "train_loss_u": ep_u_sum / max(1, ep_batches),
                     "train_loss_steps": ep_s_sum / max(1, ep_batches),
                     "train_loss_aux": ep_aux_sum / max(1, ep_batches),
+                    "train_loss_q_u_aux": ep_train_aux_sum / max(1, ep_batches),
+                    "train_aux_scale": float(getattr(loss_cfg, "train_aux_scale", 0.0)),
                     "samples_per_sec": ep_sps,
                     "blocks_2d_l2_norm": wh["blocks_2d_l2_norm"],
                     "value_max_abs": wh["value_max_abs"],
@@ -1616,6 +1745,12 @@ def run_ppo_training(
             if cfg.grad_clip > 0.0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             optimizer.step()
+            if cfg.weight_row_l2_max > 0.0:
+                project_linear_row_l2_max_(
+                    model,
+                    max_row_l2=cfg.weight_row_l2_max,
+                    include_heads=cfg.weight_row_l2_include_heads,
+                )
             scheduler.step()
             ema.update(model)
 
@@ -1838,6 +1973,12 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> TrainConfig:
     p.add_argument("--w-u", type=float, default=0.18)
     p.add_argument("--w-s", type=float, default=0.12)
     p.add_argument("--w-aux", type=float, default=0.14)
+    p.add_argument("--enable-train-aux", action="store_true")
+    p.add_argument("--train-aux-hidden", type=int, default=128)
+    p.add_argument("--w-train-aux-q-u", type=float, default=0.0)
+    p.add_argument("--train-aux-scale-start", type=float, default=1.0)
+    p.add_argument("--train-aux-scale-end", type=float, default=None)
+    p.add_argument("--weight-row-l2-max", type=float, default=0.0)
     p.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
     p.add_argument("--ema-decay", type=float, default=0.995)
     p.add_argument("--swa-start-frac", type=float, default=None)
@@ -1912,6 +2053,12 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> TrainConfig:
         w_u=args.w_u,
         w_s=args.w_s,
         w_aux=args.w_aux,
+        use_train_aux=args.enable_train_aux or (float(args.w_train_aux_q_u) > 0.0),
+        train_aux_hidden=args.train_aux_hidden,
+        w_train_aux_q_u=args.w_train_aux_q_u,
+        train_aux_scale_start=args.train_aux_scale_start,
+        train_aux_scale_end=args.train_aux_scale_end,
+        weight_row_l2_max=args.weight_row_l2_max,
         precision=args.precision,
         ema_decay=args.ema_decay,
         swa_start_frac=args.swa_start_frac,

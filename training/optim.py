@@ -65,11 +65,38 @@ def partition_v1_parameters(
             groups["muon_blocks_2d"].append(p)
         elif name.startswith("film."):
             groups["adamw_film_2d"].append(p)
-        elif name.startswith("value_head."):
+        elif name.startswith("value_head.") or name.startswith("train_aux_mlp."):
             groups["adamw_value_head_2d"].append(p)
         else:
             groups["adamw_other_2d"].append(p)
     return groups
+
+
+@torch.no_grad()
+def project_linear_row_l2_max_(
+    model: nn.Module,
+    *,
+    max_row_l2: float = 4.0,
+    include_heads: bool = False,
+    eps: float = 1e-8,
+) -> None:
+    """Zero-sync upper-bound row L2 norm projection guardrail on 2D linear weight matrices.
+
+    Leaves every row with `||w_o||_2 <= max_row_l2` strictly untouched while capping
+    runaway weight norm growth.
+    """
+    cap = float(max_row_l2)
+    if cap <= 0.0:
+        return
+    for name, p in model.named_parameters():
+        if p.ndim != 2 or not p.requires_grad:
+            continue
+        is_trunk = name.startswith("stem.") or name.startswith("blocks.")
+        if not include_heads and not is_trunk:
+            continue
+        row_norms = p.detach().float().norm(dim=1, keepdim=True).clamp_min(eps)
+        scale = (cap / row_norms).clamp_max(1.0)
+        p.mul_(scale.to(dtype=p.dtype))
 
 
 class MuonAdamWHybrid(torch.optim.Optimizer):

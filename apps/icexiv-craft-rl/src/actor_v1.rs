@@ -26,16 +26,17 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use craft_rl::solver::{
-    CollectibleGoalMode, ExpertOnlineSolver, ExpertSolverConfig, ShDetConfig, SpeedPreferenceMode,
-    is_dominated_waste_not,
+    CollectibleGoalMode, ExpertOnlineSolver, ExpertSolverConfig, ExpertSolverEngine, ShDetConfig,
+    SpeedPreferenceMode, is_dominated_waste_not,
 };
 use craft_rl::{
-    FastSearchOutput, ICXV_MAGIC, IcxvModel, IcxvRootContext, ProgressFinishOracle,
-    SIM_ACTION_COUNT, StaticFeatureContextV1, UNLIMITED_FINISH_HORIZON,
+    FastSearchOutput, ICXV_MAGIC, IcxvModel, IcxvRootContext, MlpPolicyValueEvaluator,
+    ProgressFinishOracle, SIM_ACTION_COUNT, StaticFeatureContextV1, UNLIMITED_FINISH_HORIZON,
     compute_completed_q_and_policy, encode_icxv_features_v1_state, is_low_margin_for_finish,
 };
 use rayon::prelude::*;
@@ -46,8 +47,8 @@ use crate::azppo::{
     AzPpoHeader, AzPpoRecord, AzPpoWriter,
 };
 use crate::azshard::{
-    AZSHARD_FEATURE_DIM, AZSHARD_NUM_ACTIONS, AzShardHeader, AzShardReader, AzShardRecord,
-    AzShardWriter,
+    AZSHARD_AUX_FLAG_TOP_Q, AZSHARD_EMPTY_ACTION_IDX, AZSHARD_FEATURE_DIM, AZSHARD_NUM_ACTIONS,
+    AZSHARD_TOP_Q_K, AzShardHeader, AzShardReader, AzShardRecord, AzShardWriter,
 };
 use crate::curriculum_v1::{
     CurriculumTaskV1, LevelTier, MechanicTags, is_b3_tight_cp_four_ball_standard_hq_task,
@@ -891,6 +892,12 @@ pub struct ChanceSearchOutput {
     pub root_features_128: [f32; FEAT_DIM],
     /// Simulations executed.
     pub simulations: u32,
+    /// Root Top-10 visited action indices (`0..37`, or `255` for empty slot; strictly `visits >= 2`).
+    pub top_act_idx: [u8; AZSHARD_TOP_Q_K],
+    /// Root Top-10 action visit counts (`>= 2` for active slots, `0` for empty slots).
+    pub top_visits: [u16; AZSHARD_TOP_Q_K],
+    /// Root Top-10 action `Q_u(s, a)` in `[0.0, 1.0]` (never filled with `v_mix`).
+    pub top_q_u: [f32; AZSHARD_TOP_Q_K],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1283,6 +1290,34 @@ fn finalize_root_search(
         }
     };
 
+    let mut top_candidates: [(u8, u16, f32); NUM_ACTIONS] =
+        [(AZSHARD_EMPTY_ACTION_IDX, 0, 0.0); NUM_ACTIONS];
+    let mut top_len = 0usize;
+    for edge in &arena.edges[root_e_start..root_e_end] {
+        // Strictly require visits >= 2 and never back-fill unvisited actions with v_mix!
+        if edge.visits >= 2 {
+            let ai = action_index(edge.action);
+            if ai < ACT_DIM && ((legal_mask >> ai) & 1) != 0 {
+                let vf = edge.visits as f32;
+                let q_u = (edge.u_sum / vf).clamp(0.0, 1.0);
+                let vis_u16 = edge.visits.min(u32::from(u16::MAX)) as u16;
+                top_candidates[top_len] = (ai as u8, vis_u16, q_u);
+                top_len += 1;
+            }
+        }
+    }
+    top_candidates[..top_len].sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut top_act_idx = [AZSHARD_EMPTY_ACTION_IDX; AZSHARD_TOP_Q_K];
+    let mut top_visits = [0u16; AZSHARD_TOP_Q_K];
+    let mut top_q_u = [0.0f32; AZSHARD_TOP_Q_K];
+    let keep = top_len.min(AZSHARD_TOP_Q_K);
+    for j in 0..keep {
+        top_act_idx[j] = top_candidates[j].0;
+        top_visits[j] = top_candidates[j].1;
+        top_q_u[j] = top_candidates[j].2;
+    }
+
     ChanceSearchOutput {
         best_action,
         selected_action,
@@ -1293,6 +1328,9 @@ fn finalize_root_search(
         root_nn_steps,
         root_features_128: root_feat128,
         simulations: sims,
+        top_act_idx,
+        top_visits,
+        top_q_u,
     }
 }
 
@@ -1626,6 +1664,9 @@ fn chance_puct_search_with_arena(
             root_nn_steps: out.expected_steps,
             root_features_128: root_feat128,
             simulations: 0,
+            top_act_idx: [AZSHARD_EMPTY_ACTION_IDX; AZSHARD_TOP_Q_K],
+            top_visits: [0; AZSHARD_TOP_Q_K],
+            top_q_u: [0.0; AZSHARD_TOP_Q_K],
         });
     }
 
@@ -2141,6 +2182,9 @@ impl StepSearchMachine {
                     root_nn_steps: eval.steps_mean,
                     root_features_128: self.root_feat128,
                     simulations: 0,
+                    top_act_idx: [AZSHARD_EMPTY_ACTION_IDX; AZSHARD_TOP_Q_K],
+                    top_visits: [0; AZSHARD_TOP_Q_K],
+                    top_q_u: [0.0; AZSHARD_TOP_Q_K],
                 })
             }
             PendingEvalTarget::RootNode {
@@ -2633,6 +2677,27 @@ pub struct SavedTrajectory {
     pub step_cap_truncated: bool,
 }
 
+#[inline]
+fn attach_top_q_u_if_full(
+    rec: &mut AzShardRecord,
+    is_full: u8,
+    top_act_idx: [u8; AZSHARD_TOP_Q_K],
+    top_visits: [u16; AZSHARD_TOP_Q_K],
+    top_q_u: [f32; AZSHARD_TOP_Q_K],
+) {
+    if is_full == 1 && top_visits[0] >= 2 {
+        rec.train_aux_flags |= AZSHARD_AUX_FLAG_TOP_Q;
+        rec.top_act_idx = top_act_idx;
+        rec.top_visits = top_visits;
+        rec.top_q_u = top_q_u;
+    } else {
+        rec.train_aux_flags &= !AZSHARD_AUX_FLAG_TOP_Q;
+        rec.top_act_idx = [AZSHARD_EMPTY_ACTION_IDX; AZSHARD_TOP_Q_K];
+        rec.top_visits = [0; AZSHARD_TOP_Q_K];
+        rec.top_q_u = [0.0; AZSHARD_TOP_Q_K];
+    }
+}
+
 /// Summary statistics returned by `run_actor_v1_self_play` or `run_reanalyze_*`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActorRunSummary {
@@ -2702,6 +2767,9 @@ fn play_single_self_play_episode(
     let mut step_v_mix = Vec::with_capacity(32);
     let mut step_is_full = Vec::with_capacity(32);
     let mut step_adv_before = Vec::with_capacity(32);
+    let mut step_top_act = Vec::with_capacity(32);
+    let mut step_top_vis = Vec::with_capacity(32);
+    let mut step_top_qu = Vec::with_capacity(32);
 
     let mut adv_steps = 0usize;
     let mut total_steps = 0usize;
@@ -2803,6 +2871,9 @@ fn play_single_self_play_episode(
         step_v_mix.push(search_out.v_mix);
         step_is_full.push(u8::from(is_full));
         step_adv_before.push(adv_steps);
+        step_top_act.push(search_out.top_act_idx);
+        step_top_vis.push(search_out.top_visits);
+        step_top_qu.push(search_out.top_q_u);
         sims_total += u64::from(search_out.simulations);
 
         let chosen = search_out.selected_action;
@@ -2878,7 +2949,7 @@ fn play_single_self_play_episode(
         } else {
             adv_steps.saturating_sub(step_adv_before[i]) as f32
         };
-        records.push(AzShardRecord {
+        let mut rec = AzShardRecord {
             features: step_features[i],
             policy_target: step_policies[i],
             legal_mask: step_legal_masks[i],
@@ -2900,9 +2971,16 @@ fn play_single_self_play_episode(
                     }
             },
             is_full_search: is_full,
-            pad: [0; 3],
-            pad2: 0,
-        });
+            ..AzShardRecord::default()
+        };
+        attach_top_q_u_if_full(
+            &mut rec,
+            is_full,
+            step_top_act[i],
+            step_top_vis[i],
+            step_top_qu[i],
+        );
+        records.push(rec);
     }
 
     let trajectory = keep_trajectory.then_some(SavedTrajectory {
@@ -2950,6 +3028,9 @@ struct ActiveSelfPlayEpisode {
     step_v_mix: Vec<f32>,
     step_is_full: Vec<u8>,
     step_adv_before: Vec<usize>,
+    step_top_act: Vec<[u8; AZSHARD_TOP_Q_K]>,
+    step_top_vis: Vec<[u16; AZSHARD_TOP_Q_K]>,
+    step_top_qu: Vec<[f32; AZSHARD_TOP_Q_K]>,
     adv_steps: usize,
     total_steps: usize,
     sims_total: u64,
@@ -3000,6 +3081,9 @@ impl ActiveSelfPlayEpisode {
             step_v_mix: Vec::with_capacity(32),
             step_is_full: Vec::with_capacity(32),
             step_adv_before: Vec::with_capacity(32),
+            step_top_act: Vec::with_capacity(32),
+            step_top_vis: Vec::with_capacity(32),
+            step_top_qu: Vec::with_capacity(32),
             adv_steps: 0,
             total_steps: 0,
             sims_total: 0,
@@ -3020,6 +3104,9 @@ impl ActiveSelfPlayEpisode {
         self.step_v_mix.push(search_out.v_mix);
         self.step_is_full.push(u8::from(is_full));
         self.step_adv_before.push(self.adv_steps);
+        self.step_top_act.push(search_out.top_act_idx);
+        self.step_top_vis.push(search_out.top_visits);
+        self.step_top_qu.push(search_out.top_q_u);
         self.sims_total += u64::from(search_out.simulations);
 
         let chosen = search_out.selected_action;
@@ -3097,7 +3184,7 @@ impl ActiveSelfPlayEpisode {
             } else {
                 self.adv_steps.saturating_sub(self.step_adv_before[i]) as f32
             };
-            records.push(AzShardRecord {
+            let mut rec = AzShardRecord {
                 features: self.step_features[i],
                 policy_target: self.step_policies[i],
                 legal_mask: self.step_legal_masks[i],
@@ -3119,9 +3206,16 @@ impl ActiveSelfPlayEpisode {
                         }
                 },
                 is_full_search: is_full,
-                pad: [0; 3],
-                pad2: 0,
-            });
+                ..AzShardRecord::default()
+            };
+            attach_top_q_u_if_full(
+                &mut rec,
+                is_full,
+                self.step_top_act[i],
+                self.step_top_vis[i],
+                self.step_top_qu[i],
+            );
+            records.push(rec);
         }
 
         let trajectory = keep_trajectory.then_some(SavedTrajectory {
@@ -3584,7 +3678,7 @@ impl<'a> ActiveReanalyzeTraj<'a> {
         };
         let sample_weight = if trunc { 1.0 } else { self.tr.ep_sample_weight };
         let is_full_search = if trunc { 0 } else { 1 };
-        self.recs.push(AzShardRecord {
+        let mut rec = AzShardRecord {
             features: out.root_features_128,
             policy_target: out.policy_target,
             legal_mask: out.legal_mask,
@@ -3597,9 +3691,16 @@ impl<'a> ActiveReanalyzeTraj<'a> {
             tiers_hit: self.tr.tiers_hit,
             sample_weight,
             is_full_search,
-            pad: [0; 3],
-            pad2: 0,
-        });
+            ..AzShardRecord::default()
+        };
+        attach_top_q_u_if_full(
+            &mut rec,
+            is_full_search,
+            out.top_act_idx,
+            out.top_visits,
+            out.top_q_u,
+        );
+        self.recs.push(rec);
     }
 }
 
@@ -3981,7 +4082,8 @@ pub fn run_reanalyze_trajectories_with_u_search_min(
                         } else {
                             tr.total_adv_steps.saturating_sub(adv_before) as f32
                         };
-                        ep_recs.push(AzShardRecord {
+                        let is_full_search = if trunc { 0 } else { 1 };
+                        let mut rec = AzShardRecord {
                             features: out.root_features_128,
                             policy_target: out.policy_target,
                             legal_mask: out.legal_mask,
@@ -3993,10 +4095,17 @@ pub fn run_reanalyze_trajectories_with_u_search_min(
                             q_ratio: tr.q_ratio,
                             tiers_hit: tr.tiers_hit,
                             sample_weight: if trunc { 1.0 } else { tr.ep_sample_weight },
-                            is_full_search: if trunc { 0 } else { 1 },
-                            pad: [0; 3],
-                            pad2: 0,
-                        });
+                            is_full_search,
+                            ..AzShardRecord::default()
+                        };
+                        attach_top_q_u_if_full(
+                            &mut rec,
+                            is_full_search,
+                            out.top_act_idx,
+                            out.top_visits,
+                            out.top_q_u,
+                        );
+                        ep_recs.push(rec);
                     }
                     (ep_recs, ep_sims)
                 })
@@ -4644,6 +4753,112 @@ pub fn run_val_ood_v1_eval_with_options(
     aggregate_val_ood_report(&outcomes, wall_secs)
 }
 
+/// Evaluate a production [`ExpertOnlineSolver`] (`PureRl` / `RlPuct` / `RlShDet`) with
+/// wall-clock millisecond budgets across the frozen 530-episode 11-bucket `val_ood_v1` suite.
+///
+/// Uses the exact production `ExpertSolverConfig` defaults (tree reuse + adaptive time +
+/// `ICXV` `c_scale = 0.30` via `effective_sh_det_config`). Set `episode_workers = 1` for
+/// strictly uncontended wall-clock measurements.
+pub fn run_val_ood_v1_prod_eval(
+    weights_path: &Path,
+    engine: ExpertSolverEngine,
+    budget_ms: u64,
+    search_threads: usize,
+    episode_workers: usize,
+) -> Result<ValOodReport, String> {
+    let eval = Arc::new(MlpPolicyValueEvaluator::load_from_file(weights_path)?);
+    let suite = build_frozen_val_ood_v1();
+    let t0 = Instant::now();
+    let workers = episode_workers.clamp(1, 64);
+    let s_threads = search_threads.clamp(1, 16);
+    let run_case = |case: &ValOodCase| -> ValOodEpisodeOutcome {
+        let task = &case.task;
+        let mut spec = task.spec.clone();
+        spec.quality_tiers = task.quality_tiers;
+        spec.utility_weights = task.utility_weights;
+        let solver_cfg = ExpertSolverConfig {
+            budget_ms: budget_ms.max(1),
+            num_threads: s_threads,
+            top_k: 4,
+            seed: case.episode_seed ^ 0x9E37_79B9_7F4A_7C15,
+            speed_preference: SpeedPreferenceMode::Manual(task.step_cost_u.clamp(0.0, 1.0)),
+            max_steps_limit: task.horizon_limit,
+            collectible_goal_mode: CollectibleGoalMode::MultiTier,
+            ..ExpertSolverConfig::default()
+        };
+        let solver = ExpertOnlineSolver::with_engine(engine, Some(Arc::clone(&eval)), solver_cfg);
+        let mut state = ExpertState::initial(&spec);
+        let mut rng = FastRng::new(case.episode_seed);
+        let mut steps = 0usize;
+        let mut adv_steps = 0usize;
+        let mut sims_total = 0u64;
+        let mut truncated = false;
+        let ep_t0 = Instant::now();
+
+        while !state.is_terminal(&spec) {
+            if let Some(h_lim) = task.horizon_limit
+                && adv_steps >= usize::from(h_lim)
+            {
+                truncated = true;
+                break;
+            }
+            if steps >= MAX_EPISODE_STEPS {
+                truncated = true;
+                break;
+            }
+            let out = solver.solve(&state, &spec);
+            sims_total += out.simulations;
+            let chosen = out.recommendations.first().map(|r| r.action).or_else(|| {
+                let (legal, legal_len, _, _) =
+                    legal_actions_and_mask(&state, &spec, &[true; NUM_ACTIONS]);
+                (legal_len > 0).then_some(legal[0])
+            });
+            let Some(act) = chosen else {
+                break;
+            };
+            if act.advances_step() {
+                adv_steps += 1;
+            }
+            steps += 1;
+            let Some(next_st) = sample_next_state(&state, &spec, act, &mut rng) else {
+                break;
+            };
+            state = next_st;
+        }
+
+        let completed = state.is_completed(&spec) && !truncated;
+        let utility = if completed {
+            task.terminal_utility(&state)
+        } else {
+            0.0
+        };
+        let full_goal = completed && task.reached_full_goal(&state);
+        ValOodEpisodeOutcome {
+            case_index: case.case_index,
+            bucket: case.bucket,
+            completed,
+            full_goal,
+            utility,
+            steps,
+            adv_steps,
+            sims_total,
+            elapsed_us: ep_t0.elapsed().as_micros() as u64,
+            u_raw_abs_err_sum: 0.0,
+            e_steps_abs_err_sum: 0.0,
+            cal_samples: 0,
+        }
+    };
+
+    let outcomes: Vec<ValOodEpisodeOutcome> = if workers == 1 {
+        suite.iter().map(run_case).collect()
+    } else {
+        let pool = build_actor_thread_pool(workers);
+        pool.install(|| suite.par_iter().map(run_case).collect())
+    };
+    let wall_secs = t0.elapsed().as_secs_f64();
+    Ok(aggregate_val_ood_report(&outcomes, wall_secs))
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Stage 0: Zero-Leakage Safe BC Teacher Collector (`bc-teacher-v1`)
 // ═══════════════════════════════════════════════════════════════════════════
@@ -4960,8 +5175,7 @@ fn run_single_bc_teacher_episode(ep_idx: usize, cfg: &BcTeacherConfig) -> Episod
             tiers_hit,
             sample_weight: 1.0,
             is_full_search: is_full,
-            pad: [0; 3],
-            pad2: 0,
+            ..AzShardRecord::default()
         });
     }
 
@@ -6174,11 +6388,11 @@ mod tests {
     #[test]
     fn val_ood_v1_eval_runs_cleanly_on_tiny_oracle() {
         let (oracle, _) = ExpvV5Oracle::load_or_cold_start(None, 32, 1, 777).unwrap();
-        let report = run_val_ood_v1_eval(&oracle, 0, 4);
-        assert_eq!(report.overall.episodes, 480);
-        assert_eq!(report.buckets.len(), 8);
+        let report = run_val_ood_v1_eval(&oracle, 0, 2);
+        assert_eq!(report.overall.episodes, 530);
+        assert_eq!(report.buckets.len(), 11);
         let sum_b: usize = report.buckets.iter().map(|b| b.episodes).sum();
-        assert_eq!(sum_b, 480);
+        assert_eq!(sum_b, 530);
         assert!(report.overall.mean_steps > 0.0);
     }
 
@@ -6553,7 +6767,7 @@ mod tests {
         }
         let val_case = ValOodCase {
             case_index: 0,
-            bucket: crate::val_ood_v1::ValOodBucket::DiverseExpertRobustAndNoHmm,
+            bucket: crate::val_ood_v1::ValOodBucket::B4RobustPlusSturdy,
             index_in_bucket: 0,
             pair_id: None,
             episode_seed: 99,
@@ -7261,6 +7475,108 @@ mod tests {
                     assert_eq!(rec.aux_targets[0], 0.0);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn selfplay_reanalyze_and_bc_populate_pure_top10_q_u_v2_records() {
+        let tmp = tempdir().expect("tempdir");
+        let sp_shard = tmp.path().join("sp.azshard");
+        let sp_traj = tmp.path().join("sp.aztraj");
+        let rean_b1 = tmp.path().join("rean_b1.azshard");
+        let rean_b8 = tmp.path().join("rean_b8.azshard");
+        let bc_shard = tmp.path().join("bc.azshard");
+
+        let oracle = make_synthetic_icxv_oracle(false, true);
+        let sp_cfg = ActorV1Config {
+            episodes: 6,
+            num_threads: 2,
+            full_search_prob: 0.5,
+            full_sims: 24,
+            fast_sims: 8,
+            seed: 20261228,
+            batch_size: 4,
+            ..ActorV1Config::default()
+        };
+        let (sp_hdr, _) =
+            run_actor_v1_self_play(&oracle, &sp_cfg, &sp_shard, Some(&sp_traj)).expect("sp");
+        assert_eq!(sp_hdr.version, crate::azshard::AZSHARD_VERSION_V2);
+        let (_, sp_recs) = read_shard_file(&sp_shard).expect("read sp");
+        assert!(!sp_recs.is_empty());
+
+        let mut saw_full_top_q = false;
+        let mut saw_fast = false;
+        for rec in &sp_recs {
+            rec.validate().expect("valid sp v2 record");
+            // KataGo 10d aux is strictly disabled (bit 1 clear, array zero)
+            assert_eq!(
+                rec.train_aux_flags & crate::azshard::AZSHARD_AUX_FLAG_KATAGO,
+                0
+            );
+            assert!(rec.katago_aux.iter().all(|&v| v == 0.0));
+            if rec.is_full_search == 0 {
+                saw_fast = true;
+                assert_eq!(rec.train_aux_flags & AZSHARD_AUX_FLAG_TOP_Q, 0);
+                assert!(rec.top_visits.iter().all(|&v| v == 0));
+                assert!(
+                    rec.top_act_idx
+                        .iter()
+                        .all(|&a| a == AZSHARD_EMPTY_ACTION_IDX)
+                );
+            } else if (rec.train_aux_flags & AZSHARD_AUX_FLAG_TOP_Q) != 0 {
+                saw_full_top_q = true;
+                assert!(rec.top_visits[0] >= 2);
+                for j in 1..AZSHARD_TOP_Q_K {
+                    if rec.top_visits[j] > 0 {
+                        assert!(rec.top_visits[j] >= 2);
+                        assert!(rec.top_visits[j - 1] >= rec.top_visits[j]);
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_full_top_q,
+            "expected full-search records with Top-10 Q_u"
+        );
+        assert!(
+            saw_fast,
+            "expected fast-search records with empty Top-10 Q_u"
+        );
+
+        // Reanalyze in both B=1 and B=8 lockstep modes: must refresh Top-10 Q_u
+        run_reanalyze_trajectories_with_options(&oracle, &sp_traj, &rean_b1, 20, 0.30, 2, 777, 1)
+            .expect("reanalyze b1");
+        run_reanalyze_trajectories_with_options(&oracle, &sp_traj, &rean_b8, 20, 0.30, 2, 777, 8)
+            .expect("reanalyze b8");
+        let (_, rb1) = read_shard_file(&rean_b1).expect("read rean b1");
+        let (_, rb8) = read_shard_file(&rean_b8).expect("read rean b8");
+        assert_eq!(rb1.len(), rb8.len());
+        assert!(!rb1.is_empty());
+        let mut rean_has_top_q = false;
+        for (r1, r8) in rb1.iter().zip(rb8.iter()) {
+            r1.validate().expect("valid rean b1");
+            r8.validate().expect("valid rean b8");
+            if (r8.train_aux_flags & AZSHARD_AUX_FLAG_TOP_Q) != 0 {
+                rean_has_top_q = true;
+            }
+        }
+        assert!(rean_has_top_q, "expected reanalyze to populate Top-10 Q_u");
+
+        // Stage 0 BC Teacher: Top-10 Q_u strictly absent
+        let bc_cfg = BcTeacherConfig {
+            episodes: 2,
+            num_threads: 2,
+            seed: 99,
+            sims: Some(16),
+            ..BcTeacherConfig::default()
+        };
+        run_bc_teacher_v1(&bc_cfg, &bc_shard).expect("bc teacher");
+        let (_, bc_recs) = read_shard_file(&bc_shard).expect("read bc");
+        assert!(!bc_recs.is_empty());
+        for rec in &bc_recs {
+            rec.validate().expect("valid bc v2 record");
+            assert_eq!(rec.train_aux_flags, 0);
+            assert!(rec.top_visits.iter().all(|&v| v == 0));
         }
     }
 }

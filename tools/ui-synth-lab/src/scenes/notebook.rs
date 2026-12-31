@@ -17,6 +17,17 @@ use crate::shader_sw::{
 use crate::uicolor::{UiColorTable, UiTheme};
 use crate::uld::{NineGridNodeData, UldFile, UldNode};
 
+/// One crafting material row in `WKSRecipeNotebook` (`Comp 1028`, `N43..N45`) or `RecipeNoteBook`.
+#[derive(Debug, Clone)]
+pub struct NotebookMaterialSpec {
+    pub name_cn: String,
+    pub icon_id: u32,
+    pub need_per_craft: u32,
+    /// Displayed `持有/需要` fraction text (e.g. `"8/20"`, `"6/44"`).
+    pub owned_need_text: String,
+    pub hq_owned: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct NotebookParams {
     pub kind: NotebookKind,
@@ -28,9 +39,11 @@ pub struct NotebookParams {
     pub difficulty: u32,
     pub durability: u32,
     pub init_quality: u32,
+    pub quality_max: u32,
     pub craftable_count: u32,
     pub owned_count: u32,
     pub list_entries: Vec<String>,
+    pub materials: Vec<NotebookMaterialSpec>,
 }
 
 impl NotebookParams {
@@ -45,6 +58,7 @@ impl NotebookParams {
             difficulty: 6600,
             durability: 70,
             init_quality: 0,
+            quality_max: 14_200,
             craftable_count: 12,
             owned_count: 3,
             list_entries: vec![
@@ -52,6 +66,29 @@ impl NotebookParams {
                 "月面基地用精密合金".to_string(),
                 "星际导航用晶体核心".to_string(),
                 "宇宙服耐压纤维".to_string(),
+            ],
+            materials: vec![
+                NotebookMaterialSpec {
+                    name_cn: "宇宙合金锭".to_string(),
+                    icon_id: 21_201,
+                    need_per_craft: 2,
+                    owned_need_text: "8/20".to_string(),
+                    hq_owned: 4,
+                },
+                NotebookMaterialSpec {
+                    name_cn: "月面高纯硅晶".to_string(),
+                    icon_id: 22_601,
+                    need_per_craft: 4,
+                    owned_need_text: "6/44".to_string(),
+                    hq_owned: 2,
+                },
+                NotebookMaterialSpec {
+                    name_cn: "耐热碳纤维".to_string(),
+                    icon_id: 20_801,
+                    need_per_craft: 1,
+                    owned_need_text: "15/10".to_string(),
+                    hq_owned: 0,
+                },
             ],
         }
     }
@@ -67,6 +104,7 @@ impl NotebookParams {
             difficulty: 2700,
             durability: 40,
             init_quality: 0,
+            quality_max: 10_200,
             craftable_count: 25,
             owned_count: 8,
             list_entries: vec![
@@ -74,6 +112,36 @@ impl NotebookParams {
                 "雷鸣纤维".to_string(),
                 "圣虹布".to_string(),
                 "收藏用犎牛哔叽工作帽".to_string(),
+            ],
+            materials: vec![
+                NotebookMaterialSpec {
+                    name_cn: "犎牛粗毛".to_string(),
+                    icon_id: 21_601,
+                    need_per_craft: 3,
+                    owned_need_text: "8/20".to_string(),
+                    hq_owned: 6,
+                },
+                NotebookMaterialSpec {
+                    name_cn: "雷鸣纤维".to_string(),
+                    icon_id: 21_202,
+                    need_per_craft: 2,
+                    owned_need_text: "6/44".to_string(),
+                    hq_owned: 2,
+                },
+                NotebookMaterialSpec {
+                    name_cn: "炼金纤维".to_string(),
+                    icon_id: 22_601,
+                    need_per_craft: 1,
+                    owned_need_text: "15/10".to_string(),
+                    hq_owned: 0,
+                },
+                NotebookMaterialSpec {
+                    name_cn: "雷之碎晶".to_string(),
+                    icon_id: 20_802,
+                    need_per_craft: 8,
+                    owned_need_text: "99/8".to_string(),
+                    hq_owned: 0,
+                },
             ],
         }
     }
@@ -256,6 +324,7 @@ impl NotebookRenderer {
                 fg_rgba: fg,
                 edge_rgba: ed,
                 has_edge: t.has_edge(),
+                has_shadow: t.has_drop_shadow(),
                 ui_scale,
                 char_spacing: t.char_spacing,
             },
@@ -371,20 +440,49 @@ impl NotebookRenderer {
                 self.draw_uld_text(&mut canvas, wnode(25), &params.durability.to_string(), theme, 442.0, 134.0, None, None, s);
                 self.draw_uld_text(&mut canvas, wnode(27), "初期品质", theme, 532.0, 117.0, None, None, s);
                 self.draw_uld_text(&mut canvas, wnode(28), &params.init_quality.to_string(), theme, 622.0, 114.0, None, None, s);
+                self.draw_uld_text(&mut canvas, wnode(29), "品质上限", theme, 537.0, 134.0, None, None, s);
+                self.draw_uld_text(&mut canvas, wnode(30), &params.quality_max.to_string(), theme, 634.0, 134.0, None, None, s);
                 self.draw_ninegrid(&mut canvas, uld, wnode(31).as_ninegrid().unwrap(), theme, 621.0, 131.0, 93.0, 4.0, s, 255, 0.0);
 
                 // Craftable / owned row (y=160) & materials header (y=192)
                 self.draw_uld_text(&mut canvas, wnode(33), "可制作数量", theme, 358.0, 160.0, None, None, s);
                 self.draw_uld_text(&mut canvas, wnode(34), &params.craftable_count.to_string(), theme, 434.0, 160.0, None, None, s);
                 self.draw_uld_text(&mut canvas, wnode(35), "持有数量", theme, 530.0, 160.0, None, None, s);
-                self.draw_uld_text(&mut canvas, wnode(36), &params.owned_count.to_string(), theme, 634.0, 162.0, None, None, s);
+                self.draw_uld_text(&mut canvas, wnode(36), &params.owned_count.to_string(), theme, 634.0, 162.0, None, Some(20.0), s);
+                self.draw_uld_text(&mut canvas, wnode(36), "(HQ 0)", theme, 634.0, 178.0, None, Some(20.0), s);
                 self.draw_uld_text(&mut canvas, wnode(41), "素材", theme, 346.0, 192.0, None, None, s);
 
-                // Material drag targets N47..N49
-                for nid in [47u32, 48, 49] {
-                    let n = wnode(nid);
-                    let im = n.as_image().unwrap();
-                    self.draw_image_part(&mut canvas, uld, im.parts_list_id, im.part_id as usize, theme, 392.0, 208.0 + f32::from(n.y), 44.0, 44.0, s, None);
+                // Material rows N43..N45 (Comp 1028): per-craft need, icon, owned/needed fraction (e.g. 8/20, 6/44), material name
+                let c1028 = uld.component(1028);
+                let frame_im = uld.component(1006).and_then(|c| c.node(10)).and_then(|n| n.as_image());
+                for (mi, mat) in params.materials.iter().take(3).enumerate() {
+                    let row_x = 346.0;
+                    let row_y = 202.0 + (mi as f32) * 46.0;
+                    // Material slot backdrop & icon
+                    if let Some(icon) = self.tex_cache.get_icon(mat.icon_id) {
+                        self.draw_image_part(&mut canvas, uld, 0, 0, theme, row_x + 48.0, row_y + 6.0, 40.0, 40.0, s, Some(&icon));
+                    }
+                    if let Some(im) = frame_im {
+                        self.draw_image_part(&mut canvas, uld, im.parts_list_id, im.part_id as usize, theme, row_x + 44.0, row_y + 3.0, 48.0, 48.0, s, None);
+                    }
+                    if let Some(c) = c1028 {
+                        // N4: per-craft required quantity
+                        if let Some(n4) = c.node(4) {
+                            self.draw_uld_text(&mut canvas, n4, &mat.need_per_craft.to_string(), theme, row_x, row_y + 13.0, Some(40.0), Some(24.0), s);
+                        }
+                        // N12: owned/needed fraction (e.g. "8/20", "6/44")
+                        if let Some(n12) = c.node(12) {
+                            self.draw_uld_text(&mut canvas, n12, &mat.owned_need_text, theme, row_x + 96.0, row_y + 18.0, Some(54.0), Some(21.0), s);
+                        }
+                        // N15: HQ owned count
+                        if let Some(n15) = c.node(15) {
+                            self.draw_uld_text(&mut canvas, n15, &format!("HQ {}", mat.hq_owned), theme, row_x + 150.0, row_y + 18.0, Some(48.0), Some(21.0), s);
+                        }
+                        // N18: material name
+                        if let Some(n18) = c.node(18) {
+                            self.draw_uld_text(&mut canvas, n18, &mat.name_cn, theme, row_x + 204.0, row_y + 10.0, Some(164.0), Some(34.0), s);
+                        }
+                    }
                 }
 
                 // Bottom-right "开始制作作业" button (Comp 1005 ButtonB at (574, 353, 140x32))
@@ -429,6 +527,8 @@ impl NotebookRenderer {
                 self.draw_uld_text(&mut canvas, wnode(69), &params.durability.to_string(), theme, 612.0, 174.0, None, None, s);
                 self.draw_uld_text(&mut canvas, wnode(71), "初期品质", theme, 702.0, 157.0, None, None, s);
                 self.draw_uld_text(&mut canvas, wnode(72), &params.init_quality.to_string(), theme, 792.0, 154.0, None, None, s);
+                self.draw_uld_text(&mut canvas, wnode(71), "品质上限", theme, 702.0, 174.0, None, None, s);
+                self.draw_uld_text(&mut canvas, wnode(66), &params.quality_max.to_string(), theme, 792.0, 174.0, None, None, s);
 
                 // Craftable / owned row (y=200) & materials header (y=290)
                 self.draw_uld_text(&mut canvas, wnode(77), "可制作数量", theme, 528.0, 200.0, None, None, s);
@@ -437,10 +537,19 @@ impl NotebookRenderer {
                 self.draw_uld_text(&mut canvas, wnode(80), &params.owned_count.to_string(), theme, 804.0, 202.0, None, None, s);
                 self.draw_uld_text(&mut canvas, wnode(87), "素材", theme, 516.0, 290.0, None, None, s);
 
-                for nid in [96u32, 97, 98, 99] {
-                    let n = wnode(nid);
-                    let im = n.as_image().unwrap();
-                    self.draw_image_part(&mut canvas, uld, im.parts_list_id, im.part_id as usize, theme, 562.0, 306.0 + f32::from(n.y), 44.0, 44.0, s, None);
+                let frame_im = uld.component(1006).and_then(|c| c.node(10)).and_then(|n| n.as_image());
+                for (mi, mat) in params.materials.iter().take(4).enumerate() {
+                    let row_x = 516.0;
+                    let row_y = 308.0 + (mi as f32) * 48.0;
+                    if let Some(icon) = self.tex_cache.get_icon(mat.icon_id) {
+                        self.draw_image_part(&mut canvas, uld, 0, 0, theme, row_x + 48.0, row_y + 4.0, 40.0, 40.0, s, Some(&icon));
+                    }
+                    if let Some(im) = frame_im {
+                        self.draw_image_part(&mut canvas, uld, im.parts_list_id, im.part_id as usize, theme, row_x + 44.0, row_y + 1.0, 48.0, 48.0, s, None);
+                    }
+                    self.draw_uld_text(&mut canvas, wnode(66), &mat.need_per_craft.to_string(), theme, row_x + 4.0, row_y + 14.0, Some(34.0), Some(20.0), s);
+                    self.draw_uld_text(&mut canvas, wnode(78), &mat.owned_need_text, theme, row_x + 98.0, row_y + 14.0, Some(58.0), Some(20.0), s);
+                    self.draw_uld_text(&mut canvas, wnode(63), &mat.name_cn, theme, row_x + 168.0, row_y + 10.0, Some(196.0), Some(28.0), s);
                 }
 
                 // Bottom-right buttons: "开始简易制作作业" (Comp 1004 ButtonA at (602, 604, 140x28))
@@ -468,6 +577,7 @@ impl NotebookRenderer {
         frame_w: u32,
         frame_h: u32,
         origin_px: (i32, i32),
+        adversarial_synth_prior_origin: Option<(i32, i32)>,
     ) -> NotebookGroundTruth {
         let (lw, lh) = Self::logical_size(params.kind);
         let ox = origin_px.0 as f32;
@@ -508,6 +618,7 @@ impl NotebookRenderer {
             difficulty: params.difficulty,
             durability: params.durability,
             craftable_count: params.craftable_count,
+            adversarial_synth_prior_origin,
             rois_px,
         }
     }

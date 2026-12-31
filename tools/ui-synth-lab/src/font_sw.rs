@@ -69,8 +69,14 @@ pub fn bilinear_sample_clamped_zero(
 
 /// Exact 2-pass DX11 `FontEdgePS.shcd` + `FontPS.shcd` simulation for a single glyph quad.
 ///
+/// - `has_edge` (`text_flags & 0x04`): full 12-tap dual-ring `FontEdgePS` outline.
+/// - `!has_edge && has_shadow` (`text_flags & 0x80`): 1 logical px downward drop shadow (`Emboss`),
+///   matching real DX11 `N44/N45/N53..N63/N72..N74/N82..N85` without washing out light themes (`T4`).
+/// - Neither: pure core glyph alpha (`Comp 1007` buff names & remaining turns).
+///
 /// Returns `(shaded_straight_rgba, pad_px)` where `pad_px` is the left/top margin added for the
-/// 1.4-texel outline ring.
+/// outline/shadow ring.
+#[allow(clippy::too_many_arguments)]
 pub fn render_glyph_with_fontedge_ps(
     glyph_alpha: &[f32],
     gw: usize,
@@ -79,8 +85,12 @@ pub fn render_glyph_with_fontedge_ps(
     fg_rgba: [u8; 4],
     edge_rgba: [u8; 4],
     has_edge: bool,
+    has_shadow: bool,
+    ui_scale: f32,
 ) -> (ShadedSurface, i32) {
-    let pad: i32 = if has_edge { 2 } else { 0 };
+    let do_edge = has_edge && edge_rgba[3] > 0;
+    let do_shadow = !do_edge && has_shadow && edge_rgba[3] > 0;
+    let pad: i32 = if do_edge || do_shadow { 2 } else { 0 };
     let pad_f = pad as f32;
     let out_w = (((gw as f32 + 2.0 * pad_f) * scale).round() as usize).max(1);
     let out_h = (((gh as f32 + 2.0 * pad_f) * scale).round() as usize).max(1);
@@ -98,8 +108,9 @@ pub fn render_glyph_with_fontedge_ps(
         f32::from(edge_rgba[2]) / 255.0,
         f32::from(edge_rgba[3]) / 255.0,
     ];
-    let do_edge = has_edge && edge_rgba[3] > 0;
     let inv_scale = 1.0 / scale.max(1e-6);
+    // Drop shadow offset: +1 logical pixel downward in glyph texel space
+    let shadow_dy_texel = ui_scale * inv_scale;
 
     for py in 0..out_h {
         let sy = (py as f32 + 0.5) * inv_scale - pad_f - 0.5;
@@ -109,7 +120,7 @@ pub fn render_glyph_with_fontedge_ps(
             let fa = bilinear_sample_clamped_zero(glyph_alpha, gw, gh, sx, sy) * fg[3];
             let di = (row_off + px) * 4;
 
-            if !do_edge {
+            if !do_edge && !do_shadow {
                 out.rgba[di] = fg[0];
                 out.rgba[di + 1] = fg[1];
                 out.rgba[di + 2] = fg[2];
@@ -117,14 +128,21 @@ pub fn render_glyph_with_fontedge_ps(
                 continue;
             }
 
-            // Pass 1: exact FontEdgePS.shcd 12-tap ring sum * 0.2, clamped to 1.0
-            let mut sum = 0.0f32;
-            for &(du, dv) in &FONT_EDGE_12_TAPS {
-                sum += bilinear_sample_clamped_zero(glyph_alpha, gw, gh, sx + du, sy + dv);
-            }
-            let ea = (sum * 0.2).min(1.0) * ed[3];
+            let ea = if do_edge {
+                // Pass 1: exact FontEdgePS.shcd 12-tap ring sum * 0.2, clamped to 1.0
+                let mut sum = 0.0f32;
+                for &(du, dv) in &FONT_EDGE_12_TAPS {
+                    sum += bilinear_sample_clamped_zero(glyph_alpha, gw, gh, sx + du, sy + dv);
+                }
+                (sum * 0.2).min(1.0) * ed[3]
+            } else {
+                // Subtle downward 1-logical-px drop shadow (text_flags & 0x80)
+                bilinear_sample_clamped_zero(glyph_alpha, gw, gh, sx, sy - shadow_dy_texel)
+                    * ed[3]
+                    * 0.55
+            };
 
-            // Pass 2 (core fg) OVER Pass 1 (edge) in straight alpha
+            // Pass 2 (core fg) OVER Pass 1 (edge/shadow) in straight alpha
             let out_a = fa + ea * (1.0 - fa);
             if out_a > 1e-6 {
                 let inv_a = 1.0 / out_a;
@@ -240,6 +258,7 @@ pub struct TextDrawParams {
     pub fg_rgba: [u8; 4],
     pub edge_rgba: [u8; 4],
     pub has_edge: bool,
+    pub has_shadow: bool,
     pub ui_scale: f32,
     pub char_spacing: i8,
 }
@@ -410,6 +429,8 @@ impl NativeFontEngine {
                 params.fg_rgba,
                 params.edge_rgba,
                 params.has_edge,
+                params.has_shadow,
+                params.ui_scale,
             );
             let gx = cursor_x - pad_px as f32;
             let gy = f32::from(g.y_offset) * sc - pad_px as f32;
@@ -440,7 +461,7 @@ impl NativeFontEngine {
         };
         let oy = match v_al {
             0 => box_y,
-            1 => box_y + (box_h - line_h_px) * 0.5,
+            1 => box_y + ((box_h - line_h_px) * 0.5).floor(),
             _ => box_y + (box_h - line_h_px),
         };
 
@@ -477,6 +498,7 @@ impl NativeFontEngine {
                 fg_rgba: [fg_rgb[0], fg_rgb[1], fg_rgb[2], 255],
                 edge_rgba: [0, 0, 0, 220],
                 has_edge: true,
+                has_shadow: false,
                 ui_scale: 1.0,
                 char_spacing: 0,
             },
@@ -517,6 +539,8 @@ mod tests {
             [255, 255, 255, 255],
             [0, 0, 255, 255],
             true,
+            false,
+            1.0,
         );
         assert_eq!(pad_px, 2);
         assert_eq!((surf.width, surf.height), (11, 11));
@@ -547,6 +571,8 @@ mod tests {
             [255, 255, 255, 255],
             [0, 0, 255, 255],
             false,
+            false,
+            1.0,
         );
         assert_eq!(pad0, 0);
         assert_eq!((no_edge.width, no_edge.height), (7, 7));

@@ -98,6 +98,8 @@ struct BucketStats {
     wks_total: usize,
     wks_false_pos_as_synth: usize,
     wks_craftlog_detected: usize,
+    wks_adv_total: usize,
+    wks_adv_false_pos_as_synth: usize,
     recipe_total: usize,
     recipe_false_pos_as_synth: usize,
     recipe_craftlog_detected: usize,
@@ -137,6 +139,8 @@ impl BucketStats {
         self.wks_total += o.wks_total;
         self.wks_false_pos_as_synth += o.wks_false_pos_as_synth;
         self.wks_craftlog_detected += o.wks_craftlog_detected;
+        self.wks_adv_total += o.wks_adv_total;
+        self.wks_adv_false_pos_as_synth += o.wks_adv_false_pos_as_synth;
         self.recipe_total += o.recipe_total;
         self.recipe_false_pos_as_synth += o.recipe_false_pos_as_synth;
         self.recipe_craftlog_detected += o.recipe_craftlog_detected;
@@ -168,6 +172,7 @@ struct NotebookEvalOutcome {
     theme_id: u8,
     ui_scale: f32,
     background: String,
+    adversarial_overlap: bool,
     false_pos_as_synth: bool,
     craftlog_detected: bool,
 }
@@ -274,10 +279,13 @@ fn eval_notebook_sample(ds_dir: &Path, gt: &NotebookGroundTruth) -> Result<Noteb
     //    mistakenly classifies WKSRecipeNotebook / RecipeNoteBook as an open Synthesis window!
     let base_w = 476.0f32;
     let base_h = 379.0f32;
+    let syn_origin = gt
+        .adversarial_synth_prior_origin
+        .unwrap_or(gt.window_origin_px);
     let overlap_prior = WindowCalibration::from_prior(AnchorPrior {
         projected_window: PixelRect::new(
-            gt.window_origin_px.0 as f32,
-            gt.window_origin_px.1 as f32,
+            syn_origin.0 as f32,
+            syn_origin.1 as f32,
             base_w * gt.ui_scale,
             base_h * gt.ui_scale,
         ),
@@ -329,6 +337,7 @@ fn eval_notebook_sample(ds_dir: &Path, gt: &NotebookGroundTruth) -> Result<Noteb
         theme_id: gt.theme_id,
         ui_scale: gt.ui_scale,
         background: gt.background.label_en().to_string(),
+        adversarial_overlap: gt.adversarial_synth_prior_origin.is_some(),
         false_pos_as_synth,
         craftlog_detected,
     })
@@ -362,12 +371,15 @@ fn format_markdown_report(rep: &BaselineReport) -> String {
     let mut md = String::new();
     md.push_str("# `crates/vision` 8-Theme Offline Regression Baseline (Pre-Refactor)\n\n");
     md.push_str(&format!(
-        "- **Game Version**: `{}`\n- **Tool Version**: `ui-synth-lab {}`\n- **Evaluation Time**: `{:.2}s`\n- **Samples**: `{}` Synthesis frames + `{}` WKSRecipeNotebook frames + `{}` RecipeNoteBook frames\n\n",
+        "- **Game Version**: `{}`\n- **Tool Version**: `ui-synth-lab {}`\n- **Evaluation Time**: `{:.2}s`\n- **Samples**: `{}` Synthesis frames + `{}` WKSRecipeNotebook frames (incl. `{}` adversarial-overlap frames, FP `{}/{}`) + `{}` RecipeNoteBook frames\n\n",
         rep.game_version,
         rep.dataset_version,
         rep.elapsed_sec,
         rep.overall.synth_total,
         rep.overall.wks_total,
+        rep.overall.wks_adv_total,
+        rep.overall.wks_adv_false_pos_as_synth,
+        rep.overall.wks_adv_total,
         rep.overall.recipe_total,
     ));
 
@@ -543,6 +555,10 @@ fn main() -> Result<()> {
                 delta.wks_total = 1;
                 delta.wks_false_pos_as_synth = usize::from(o.false_pos_as_synth);
                 delta.wks_craftlog_detected = usize::from(o.craftlog_detected);
+                if o.adversarial_overlap {
+                    delta.wks_adv_total = 1;
+                    delta.wks_adv_false_pos_as_synth = usize::from(o.false_pos_as_synth);
+                }
             }
             NotebookKind::RecipeNoteBook => {
                 delta.recipe_total = 1;

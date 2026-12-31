@@ -174,6 +174,10 @@ pub struct NotebookGroundTruth {
     pub difficulty: u32,
     pub durability: u32,
     pub craftable_count: u32,
+    /// Optional explicit Synthesis prior box origin `(x, y)` for adversarial overlap testing
+    /// (e.g. placing WKSRecipeNotebook right-column `8/20`, `6/44` fractions dead-center in the Synthesis prior).
+    #[serde(default)]
+    pub adversarial_synth_prior_origin: Option<(i32, i32)>,
     pub rois_px: NotebookRoisPx,
 }
 

@@ -130,7 +130,13 @@ impl TextNodeData {
     }
 
     pub const fn has_edge(&self) -> bool {
-        (self.text_flags & 0x84) != 0 || self.uses_uicolor_edge()
+        (self.text_flags & 0x04) != 0
+    }
+
+    /// `text_flags & 0x80` (`Emboss` / DropShadow): renders a 1 logical px downward drop shadow
+    /// without a full 12-tap halo.
+    pub const fn has_drop_shadow(&self) -> bool {
+        (self.text_flags & 0x80) != 0
     }
 
     /// Decode raw straight RGBA when `sheet_flags & 0x02 == 0` (stored as ABGR/RGBA LE u32).

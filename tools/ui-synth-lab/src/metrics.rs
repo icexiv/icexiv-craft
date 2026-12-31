@@ -131,7 +131,7 @@ pub fn locate_synthesis_origin_2x(
 ) -> anyhow::Result<(u32, u32, f32)> {
     let (fw, fh) = full_ss.dimensions();
     let win_w = 952u32;
-    let win_h = 760u32;
+    let win_h = 758u32;
     anyhow::ensure!(
         fw >= win_w && fh >= win_h,
         "screenshot {}x{} smaller than 952x760",
@@ -477,6 +477,7 @@ pub fn build_11_conditions_strip(synth: &SynthesisRenderer) -> RgbImage {
                 fg_rgba: fg,
                 edge_rgba: ed,
                 has_edge: true,
+                has_shadow: false,
                 ui_scale: 1.0,
                 char_spacing: 0,
             },

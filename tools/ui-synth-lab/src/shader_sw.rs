@@ -531,10 +531,31 @@ pub fn resize_rgba_bilinear(src: &RgbaSurface, dst_w: u32, dst_h: u32) -> RgbaSu
             let i11 = (row1 + x1) * 4;
             let di = (dst_row + dx) * 4;
 
-            for c in 0..4 {
-                let top = f32::from(src.data[i00 + c]) * ifx + f32::from(src.data[i01 + c]) * fx;
-                let bot = f32::from(src.data[i10 + c]) * ifx + f32::from(src.data[i11 + c]) * fx;
-                out.data[di + c] = (top * ify + bot * fy).round().clamp(0.0, 255.0) as u8;
+            // Premultiplied-alpha bilinear interpolation avoids RGB bleed from alpha=0 texels
+            // (e.g. img02/Synthesis2_hr1.tex transparent pixels carry RGB=255).
+            let w00 = ifx * ify;
+            let w01 = fx * ify;
+            let w10 = ifx * fy;
+            let w11 = fx * fy;
+            let a00 = f32::from(src.data[i00 + 3]);
+            let a01 = f32::from(src.data[i01 + 3]);
+            let a10 = f32::from(src.data[i10 + 3]);
+            let a11 = f32::from(src.data[i11 + 3]);
+            let out_a = a00 * w00 + a01 * w01 + a10 * w10 + a11 * w11;
+            out.data[di + 3] = out_a.round().clamp(0.0, 255.0) as u8;
+            if out_a > 1e-4 {
+                let inv_a = 1.0 / out_a;
+                for c in 0..3 {
+                    let premul = f32::from(src.data[i00 + c]) * a00 * w00
+                        + f32::from(src.data[i01 + c]) * a01 * w01
+                        + f32::from(src.data[i10 + c]) * a10 * w10
+                        + f32::from(src.data[i11 + c]) * a11 * w11;
+                    out.data[di + c] = (premul * inv_a).round().clamp(0.0, 255.0) as u8;
+                }
+            } else {
+                out.data[di] = 0;
+                out.data[di + 1] = 0;
+                out.data[di + 2] = 0;
             }
         }
     }
@@ -697,12 +718,25 @@ pub fn rotate_rgba_bilinear(src: &RgbaSurface, rot_deg: f32) -> RgbaSurface {
             let i10 = (y1 * sw + x0) * 4;
             let i11 = (y1 * sw + x1) * 4;
             let di = (dy * dw + dx) * 4;
-            for c in 0..4 {
-                let top = f32::from(src.data[i00 + c]) * (1.0 - fx)
-                    + f32::from(src.data[i01 + c]) * fx;
-                let bot = f32::from(src.data[i10 + c]) * (1.0 - fx)
-                    + f32::from(src.data[i11 + c]) * fx;
-                out.data[di + c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w01 = fx * (1.0 - fy);
+            let w10 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            let a00 = f32::from(src.data[i00 + 3]);
+            let a01 = f32::from(src.data[i01 + 3]);
+            let a10 = f32::from(src.data[i10 + 3]);
+            let a11 = f32::from(src.data[i11 + 3]);
+            let out_a = a00 * w00 + a01 * w01 + a10 * w10 + a11 * w11;
+            out.data[di + 3] = out_a.round().clamp(0.0, 255.0) as u8;
+            if out_a > 1e-4 {
+                let inv_a = 1.0 / out_a;
+                for c in 0..3 {
+                    let premul = f32::from(src.data[i00 + c]) * a00 * w00
+                        + f32::from(src.data[i01 + c]) * a01 * w01
+                        + f32::from(src.data[i10 + c]) * a10 * w10
+                        + f32::from(src.data[i11 + c]) * a11 * w11;
+                    out.data[di + c] = (premul * inv_a).round().clamp(0.0, 255.0) as u8;
+                }
             }
         }
     }

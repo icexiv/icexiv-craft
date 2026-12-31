@@ -108,19 +108,63 @@ pub fn generate_background(kind: StressBackground, width: u32, height: u32) -> R
             }
         }
         StressBackground::HighFreqColor => {
+            // Natural complex FFXIV-like outdoor 3D vista: azure sunlit sky with cumulus clouds,
+            // distant mountain silhouettes, sunlit emerald/amber foliage canopy, and warm stone/timber
+            // plaza details with high-frequency multi-octave value noise (zero artificial sine moiré).
             for y in 0..height {
-                let yf = y as f32;
+                let ny = y as f32 / hf;
                 for x in 0..width {
-                    let xf = x as f32;
-                    let checker = ((x / 12) + (y / 12)) & 1;
-                    let sr = ((xf * 0.17 + yf * 0.09).sin() * 0.5 + 0.5) * 220.0;
-                    let sg = ((xf * 0.11 - yf * 0.19).cos() * 0.5 + 0.5) * 220.0;
-                    let sb = (((xf + yf) * 0.14).sin() * 0.5 + 0.5) * 220.0;
-                    let boost = if checker == 0 { 25.0 } else { -20.0 };
-                    let r = (sr + boost).clamp(15.0, 250.0) as u8;
-                    let g = (sg - boost).clamp(15.0, 250.0) as u8;
-                    let b = (sb + boost * 0.5).clamp(15.0, 250.0) as u8;
-                    img.put_pixel(x, y, Rgb([r, g, b]));
+                    let nx = x as f32 / wf;
+                    let n_coarse = fbm2d(nx * 5.0, ny * 4.0, 3);
+                    let n_mid = fbm2d(nx * 18.0 + 7.3, ny * 18.0 - 3.1, 3);
+                    let n_fine = value_noise2d(nx * 72.0 + 11.7, ny * 72.0 + 5.9);
+
+                    // Horizon contour with mountains & spire silhouettes
+                    let horizon = 0.44 + (n_coarse - 0.5) * 0.14;
+                    let (mut r, mut g, mut b) = if ny < horizon {
+                        // Sunlit sky gradient + bright clouds
+                        let t = (ny / horizon.max(0.05)).clamp(0.0, 1.0);
+                        let sky_r = 52.0 + t * 95.0;
+                        let sky_g = 112.0 + t * 82.0;
+                        let sky_b = 188.0 + t * 44.0;
+                        let cloud = ((n_coarse * 0.65 + n_mid * 0.35 - 0.46) * 3.4).clamp(0.0, 1.0);
+                        (
+                            sky_r * (1.0 - cloud) + 248.0 * cloud,
+                            sky_g * (1.0 - cloud) + 244.0 * cloud,
+                            sky_b * (1.0 - cloud) + 236.0 * cloud,
+                        )
+                    } else if ny < horizon + 0.18 + (n_mid - 0.5) * 0.06 {
+                        // Sunlit lush forest canopy & warm autumn/gold blossoms
+                        let canopy = n_mid * 0.65 + n_fine * 0.35;
+                        let blossom = ((n_mid - 0.62) * 5.0).clamp(0.0, 1.0);
+                        let base_r = 28.0 + canopy * 76.0 + blossom * 135.0;
+                        let base_g = 62.0 + canopy * 118.0 + blossom * 48.0;
+                        let base_b = 26.0 + canopy * 44.0;
+                        (base_r, base_g, base_b)
+                    } else {
+                        // Warm sunlit cobblestone & dappled shadow plaza (rich local contrast)
+                        let stone_grid = value_noise2d(nx * 36.0, ny * 26.0);
+                        let sun_dapple = ((n_coarse - 0.42) * 2.8).clamp(0.0, 1.0);
+                        let lum = 42.0 + sun_dapple * 138.0 + (stone_grid - 0.5) * 52.0 + (n_fine - 0.5) * 34.0;
+                        // Warm sandstone / terracotta / cool slate variation
+                        let warm = (n_mid - 0.45) * 48.0;
+                        (lum + warm + 10.0, lum + warm * 0.4, lum - warm * 0.5 + 8.0)
+                    };
+
+                    // Add crisp micro-detail (leaves/stone grain/sunlit speculars)
+                    let grain = (n_fine - 0.5) * 36.0;
+                    r += grain;
+                    g += grain * 0.9;
+                    b += grain * 0.8;
+                    img.put_pixel(
+                        x,
+                        y,
+                        Rgb([
+                            r.clamp(12.0, 252.0) as u8,
+                            g.clamp(14.0, 252.0) as u8,
+                            b.clamp(16.0, 252.0) as u8,
+                        ]),
+                    );
                 }
             }
         }
@@ -177,6 +221,44 @@ fn hash2d(x: u32, y: u32) -> u32 {
     let mut h = x.wrapping_mul(374_761_393).wrapping_add(y.wrapping_mul(668_265_263));
     h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
     h ^ (h >> 16)
+}
+
+#[inline]
+fn hash2d_f32(x: i32, y: i32) -> f32 {
+    (hash2d(x as u32, y as u32) & 0xFFFF) as f32 / 65535.0
+}
+
+#[inline]
+fn value_noise2d(x: f32, y: f32) -> f32 {
+    let xi = x.floor() as i32;
+    let yi = y.floor() as i32;
+    let fx = x - xi as f32;
+    let fy = y - yi as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let v00 = hash2d_f32(xi, yi);
+    let v10 = hash2d_f32(xi + 1, yi);
+    let v01 = hash2d_f32(xi, yi + 1);
+    let v11 = hash2d_f32(xi + 1, yi + 1);
+    let top = v00 + (v10 - v00) * ux;
+    let bot = v01 + (v11 - v01) * ux;
+    top + (bot - top) * uy
+}
+
+fn fbm2d(x: f32, y: f32, octaves: usize) -> f32 {
+    let mut sum = 0.0f32;
+    let mut amp = 0.5f32;
+    let mut norm = 0.0f32;
+    let mut fx = x;
+    let mut fy = y;
+    for _ in 0..octaves {
+        sum += value_noise2d(fx, fy) * amp;
+        norm += amp;
+        fx = fx * 2.03 + 13.7;
+        fy = fy * 2.01 - 7.9;
+        amp *= 0.5;
+    }
+    sum / norm.max(1e-6)
 }
 
 #[cfg(test)]

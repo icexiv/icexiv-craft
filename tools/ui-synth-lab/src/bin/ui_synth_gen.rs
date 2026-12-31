@@ -156,12 +156,12 @@ fn sample_buffs_for_case(case_idx: usize) -> Vec<SynthesisBuffSpec> {
         3 => vec![
             SynthesisBuffSpec::inner_quiet(10),
             SynthesisBuffSpec::new("改革", 211_652, "4"),
-            SynthesisBuffSpec::new("阔步", 211_653, "2"),
+            SynthesisBuffSpec::new("阔步", 216_105, "2"),
             SynthesisBuffSpec::new("掌握", 211_651, "4"),
         ],
         _ => vec![
             SynthesisBuffSpec::inner_quiet(8),
-            SynthesisBuffSpec::new("最终确认", 216_127, "5"),
+            SynthesisBuffSpec::new("最终确认", 216_124, "5"),
             SynthesisBuffSpec::new("改革", 211_652, "3"),
         ],
     }
@@ -183,6 +183,23 @@ struct NotebookTask {
     frame_w: u32,
     frame_h: u32,
     origin_px: (i32, i32),
+    adversarial_synth_prior_origin: Option<(i32, i32)>,
+}
+
+fn render_window_on_padded_backdrop(
+    bg_kind: StressBackground,
+    win_w: u32,
+    win_h: u32,
+    pad_x: u32,
+    pad_y: u32,
+    render_fn: impl FnOnce(&image::RgbImage) -> image::RgbImage,
+) -> image::RgbImage {
+    let full_w = win_w + pad_x * 2;
+    let full_h = win_h + pad_y * 2;
+    let full_bg = generate_background(bg_kind, full_w, full_h);
+    let win_bg = crop_background(&full_bg, pad_x as i32, pad_y as i32, win_w, win_h);
+    let win_img = render_fn(&win_bg);
+    paste_window_onto_frame(&full_bg, &win_img, pad_x as i32, pad_y as i32)
 }
 
 fn run_compare_gt(engine: &SynthEngine, gt_path: &Path, out_dir: &Path) -> Result<()> {
@@ -191,7 +208,8 @@ fn run_compare_gt(engine: &SynthEngine, gt_path: &Path, out_dir: &Path) -> Resul
         .with_context(|| format!("failed to open GT screenshot {}", gt_path.display()))?
         .to_rgb8();
     let (wx, wy, corner_err) = locate_synthesis_origin_2x(&full_ss, &engine.synthesis)?;
-    let gt_win = crop_background(&full_ss, wx as i32, wy as i32, 952, 760);
+    let (pw, ph) = SynthesisRenderer::pixel_size(true, 2.0);
+    let gt_win = crop_background(&full_ss, wx as i32, wy as i32, pw, ph);
     gt_win.save(out_dir.join("gt_t0_exact.png"))?;
 
     let gt_params = SynthesisParams {
@@ -255,14 +273,13 @@ fn generate_galleries(engine: &SynthEngine, out_dir: &Path) -> Result<()> {
         SynthesisBuffSpec::new("崇敬", 216_126, "3"),
     ];
 
-    // 1. All 8 themes panorama (2x4 grid)
+    // 1. All 8 themes panorama (2x4 grid) — full-bleed padded backdrop so backgrounds fill the tile cleanly
     let panorama_panels: Vec<(image::RgbImage, String)> = UiTheme::ALL
         .par_iter()
         .enumerate()
         .map(|(i, &theme)| {
             let bg_kind = StressBackground::ALL[i % StressBackground::ALL.len()];
             let (pw, ph) = SynthesisRenderer::pixel_size(true, 2.0);
-            let bg = generate_background(bg_kind, pw, ph);
             let mode = match i % 3 {
                 0 => SynthesisMode::NormalHq,
                 1 => SynthesisMode::Collectable,
@@ -298,7 +315,9 @@ fn generate_galleries(engine: &SynthEngine, out_dir: &Path) -> Result<()> {
                 condition_phase: if cond_idx == 2 { 0.16 } else { 0.0 },
                 buffs: sample_buffs.clone(),
             };
-            let img = engine.synthesis.render_window(&bg, &params);
+            let img = render_window_on_padded_backdrop(bg_kind, pw, ph, 24, 24, |win_bg| {
+                engine.synthesis.render_window(win_bg, &params)
+            });
             let lbl = format!(
                 "{} ({}) | {} | {}",
                 theme.code(),
@@ -309,16 +328,14 @@ fn generate_galleries(engine: &SynthEngine, out_dir: &Path) -> Result<()> {
             (img, lbl)
         })
         .collect();
-    let panorama = build_grid_contact_sheet(&panorama_panels, 4, 476, 380, &engine.fonts);
+    let panorama = build_grid_contact_sheet(&panorama_panels, 4, 500, 403, &engine.fonts);
     panorama.save(out_dir.join("all_8_themes_panorama.png"))?;
 
     // 2. Modes showcase (T1 Light, T7 ClearPink Collectable+Robust+SplitBW, T0 TrialSynthesis)
     let (pw, ph) = SynthesisRenderer::pixel_size(true, 2.0);
-    let bg_dark = generate_background(StressBackground::DarkNight, pw, ph);
-    let bg_split = generate_background(StressBackground::SharpSplitBw, pw, ph);
     let showcase_specs = [
         (
-            bg_dark.clone(),
+            StressBackground::DarkNight,
             SynthesisParams {
                 theme: UiTheme::Light,
                 ui_scale: 2.0,
@@ -338,7 +355,7 @@ fn generate_galleries(engine: &SynthEngine, out_dir: &Path) -> Result<()> {
             "T1 Light (浅色) | NormalHQ | Good | 30/40 | 4 Buffs".to_string(),
         ),
         (
-            bg_split,
+            StressBackground::SharpSplitBw,
             SynthesisParams {
                 theme: UiTheme::ClearPink,
                 ui_scale: 2.0,
@@ -360,7 +377,7 @@ fn generate_galleries(engine: &SynthEngine, out_dir: &Path) -> Result<()> {
             "T7 ClearPink (透明粉/SplitBW) | Collectable | Robust | 10/40".to_string(),
         ),
         (
-            bg_dark,
+            StressBackground::DarkNight,
             SynthesisParams {
                 theme: UiTheme::Dark,
                 ui_scale: 2.0,
@@ -382,16 +399,21 @@ fn generate_galleries(engine: &SynthEngine, out_dir: &Path) -> Result<()> {
     ];
     let showcase_panels: Vec<(image::RgbImage, String)> = showcase_specs
         .par_iter()
-        .map(|(bg, p, lbl)| (engine.synthesis.render_window(bg, p), lbl.clone()))
+        .map(|(bg_kind, p, lbl)| {
+            let img = render_window_on_padded_backdrop(*bg_kind, pw, ph, 24, 24, |win_bg| {
+                engine.synthesis.render_window(win_bg, p)
+            });
+            (img, lbl.clone())
+        })
         .collect();
-    let showcase = build_grid_contact_sheet(&showcase_panels, 3, 476, 380, &engine.fonts);
+    let showcase = build_grid_contact_sheet(&showcase_panels, 3, 500, 403, &engine.fonts);
     showcase.save(out_dir.join("modes_showcase.png"))?;
 
     // 3. 11-condition orb gallery strip (generous cell width, zero clipping)
     let cond_strip = build_11_conditions_strip(&engine.synthesis);
     cond_strip.save(out_dir.join("conditions_11_strip.png"))?;
 
-    // 4. Notebooks preview (WKSRecipeNotebook + RecipeNoteBook across themes)
+    // 4. Notebooks preview (WKSRecipeNotebook + RecipeNoteBook across themes, preserving exact aspect ratio)
     let nb_specs = [
         (
             NotebookParams::default_wks(UiTheme::Dark, 1.5),
@@ -411,18 +433,33 @@ fn generate_galleries(engine: &SynthEngine, out_dir: &Path) -> Result<()> {
         (
             NotebookParams::default_recipe_note(UiTheme::ClearPink, 1.5),
             StressBackground::HighFreqColor,
-            "RecipeNoteBook | T7 ClearPink (透明粉/HighFreq)".to_string(),
+            "RecipeNoteBook | T7 ClearPink (透明粉/Natural3D)".to_string(),
         ),
     ];
+    // Render each notebook onto a full-bleed backdrop matching the target 640x460 tile aspect ratio
+    // so windows keep their true aspect ratio without stretching or misaligned white blocks.
+    let target_aspect = 640.0f32 / 460.0f32;
     let nb_panels: Vec<(image::RgbImage, String)> = nb_specs
         .par_iter()
         .map(|(p, bg_k, lbl)| {
             let (w, h) = NotebookRenderer::pixel_size(p.kind, p.ui_scale);
-            let bg = generate_background(*bg_k, w, h);
-            (engine.notebook.render_window(&bg, p), lbl.clone())
+            let min_pad = 24u32;
+            let base_w = w + min_pad * 2;
+            let base_h = h + min_pad * 2;
+            let (full_w, full_h) = if (base_w as f32 / base_h as f32) > target_aspect {
+                (base_w, ((base_w as f32) / target_aspect).round() as u32)
+            } else {
+                (((base_h as f32) * target_aspect).round() as u32, base_h)
+            };
+            let pad_x = (full_w.saturating_sub(w)) / 2;
+            let pad_y = (full_h.saturating_sub(h)) / 2;
+            let img = render_window_on_padded_backdrop(*bg_k, w, h, pad_x, pad_y, |win_bg| {
+                engine.notebook.render_window(win_bg, p)
+            });
+            (img, lbl.clone())
         })
         .collect();
-    let nb_sheet = build_grid_contact_sheet(&nb_panels, 2, 640, 420, &engine.fonts);
+    let nb_sheet = build_grid_contact_sheet(&nb_panels, 2, 640, 460, &engine.fonts);
     nb_sheet.save(out_dir.join("notebooks_preview.png"))?;
 
     println!(
@@ -571,7 +608,7 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
             }
         }
 
-        // C. WKSRecipeNotebook (all 4 stress backgrounds at 1.5x + DarkNight at 2.0x)
+        // C. WKSRecipeNotebook (all 4 stress backgrounds at 1.5x + DarkNight at 2.0x + adversarial overlap)
         //    and RecipeNoteBook (DarkNight + BrightSnow at 1.5x)
         let lay15 = frame_layout_for_scale(1.5);
         let (fw15, fh15, wks_o15, rec_o15) =
@@ -584,6 +621,25 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
                 frame_w: fw15,
                 frame_h: fh15,
                 origin_px: wks_o15,
+                adversarial_synth_prior_origin: None,
+            });
+        }
+        // Adversarial overlap group: place WKSRecipeNotebook dead-center over the Synthesis prior box
+        // so WKS's top divider + `8/20` / `6/44` material fractions fall right inside Synthesis numeric ROIs!
+        for &(tag, syn_dx_log, syn_dy_log, bg) in &[
+            ("center", 131.0f32, 19.0f32, StressBackground::DarkNight),
+            ("frac_align", 48.0f32, -20.0f32, StressBackground::SharpSplitBw),
+        ] {
+            let syn_ox = wks_o15.0 + (syn_dx_log * 1.5).round() as i32;
+            let syn_oy = wks_o15.1 + (syn_dy_log * 1.5).round() as i32;
+            nb_tasks.push(NotebookTask {
+                sample_id: format!("{}_wks_adv_{}_s150_{}", theme.code(), tag, bg.slug()),
+                params: NotebookParams::default_wks(theme, 1.5),
+                bg,
+                frame_w: fw15,
+                frame_h: fh15,
+                origin_px: wks_o15,
+                adversarial_synth_prior_origin: Some((syn_ox, syn_oy)),
             });
         }
         if cli.scales.iter().any(|&s| (s - 2.0).abs() < 0.05) {
@@ -595,6 +651,7 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
                 frame_w: lay20.frame_w,
                 frame_h: lay20.frame_h,
                 origin_px: lay20.wks_origin,
+                adversarial_synth_prior_origin: None,
             });
         }
         for &bg in &[StressBackground::DarkNight, StressBackground::BrightSnow] {
@@ -605,6 +662,7 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
                 frame_w: fw15,
                 frame_h: fh15,
                 origin_px: rec_o15,
+                adversarial_synth_prior_origin: None,
             });
         }
     }
@@ -656,6 +714,7 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
                 task.frame_w,
                 task.frame_h,
                 task.origin_px,
+                task.adversarial_synth_prior_origin,
             ))
         })
         .collect::<Result<Vec<_>>>()?;

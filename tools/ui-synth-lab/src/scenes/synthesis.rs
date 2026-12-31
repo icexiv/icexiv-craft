@@ -168,13 +168,14 @@ impl SynthesisBuffSpec {
         }
     }
 
-    /// Inner Quiet (`内静`, stacks `1..=10`), using exact CN 7.55 stack icon IDs `217312..=217321`.
-    /// Note: real FFXIV renders Inner Quiet stacks on the icon badge with no remaining-turns line.
+    /// Inner Quiet (`内静`, stacks `1..=10`), using exact CN 7.55 stack icon IDs `217321..=217330`
+    /// verified from `exd/status_0_chs.exd` (`Status[251]` base icon `217321`).
+    /// Real FFXIV renders Inner Quiet stacks on the icon badge with NO remaining-turns line.
     pub fn inner_quiet(stacks: u8) -> Self {
         let clamped = stacks.clamp(1, 10);
         Self {
             name_cn: "内静".to_string(),
-            icon_id: 217_311 + u32::from(clamped),
+            icon_id: 217_320 + u32::from(clamped),
             remaining: String::new(),
             stacks: Some(clamped),
         }
@@ -257,8 +258,9 @@ pub struct SynthesisRenderer {
 
 impl SynthesisRenderer {
     pub const LOGICAL_WIDTH: f32 = 476.0;
-    pub const LOGICAL_HEIGHT_EXPANDED: f32 = 380.0;
-    pub const LOGICAL_HEIGHT_COLLAPSED: f32 = 244.0;
+    /// Exact expanded logical height verified against CN 7.55 DX11 capture (gold rim at y=731..732 @ 200%).
+    pub const LOGICAL_HEIGHT_EXPANDED: f32 = 379.0;
+    pub const LOGICAL_HEIGHT_COLLAPSED: f32 = 243.0;
 
     pub fn load(
         reader: &Arc<SqPackReader>,
@@ -498,6 +500,7 @@ impl SynthesisRenderer {
                 fg_rgba: fg,
                 edge_rgba: ed,
                 has_edge: t.has_edge(),
+                has_shadow: t.has_drop_shadow(),
                 ui_scale,
                 char_spacing: t.char_spacing,
             },
@@ -869,9 +872,9 @@ impl SynthesisRenderer {
                 255,
             );
         }
-        self.draw_uld_text(&mut canvas, wnode(56), &params.progress.to_string(), theme, 370.0, prog_y + 14.0, None, None, None, None, s);
-        self.draw_uld_text(&mut canvas, wnode(55), "/", theme, 414.0, prog_y + 13.0, None, None, None, None, s);
-        self.draw_uld_text(&mut canvas, wnode(57), &params.progress_max.to_string(), theme, 422.0, prog_y + 14.0, None, None, None, None, s);
+        self.draw_uld_text(&mut canvas, wnode(56), &params.progress.to_string(), theme, 369.5, prog_y + 13.5, None, None, None, None, s);
+        self.draw_uld_text(&mut canvas, wnode(55), "/", theme, 413.5, prog_y + 13.0, None, None, None, None, s);
+        self.draw_uld_text(&mut canvas, wnode(57), &params.progress_max.to_string(), theme, 422.0, prog_y + 13.5, None, None, None, None, s);
 
         // N58 Quality
         self.draw_uld_text(&mut canvas, wnode(59), "品质", theme, 130.0, qual_y, None, None, None, None, s);
@@ -906,9 +909,9 @@ impl SynthesisRenderer {
                 255,
             );
         }
-        self.draw_uld_text(&mut canvas, wnode(62), &params.quality.to_string(), theme, 370.0, qual_y + 14.0, None, None, None, None, s);
-        self.draw_uld_text(&mut canvas, wnode(61), "/", theme, 414.0, qual_y + 13.0, None, None, None, None, s);
-        self.draw_uld_text(&mut canvas, wnode(63), &params.quality_max.to_string(), theme, 422.0, qual_y + 14.0, None, None, None, None, s);
+        self.draw_uld_text(&mut canvas, wnode(62), &params.quality.to_string(), theme, 369.5, qual_y + 13.5, None, None, None, None, s);
+        self.draw_uld_text(&mut canvas, wnode(61), "/", theme, 413.5, qual_y + 13.0, None, None, None, None, s);
+        self.draw_uld_text(&mut canvas, wnode(63), &params.quality_max.to_string(), theme, 422.0, qual_y + 13.5, None, None, None, None, s);
 
         // N69 -> N70 HQ% or Collectability pill box
         if !collectable {

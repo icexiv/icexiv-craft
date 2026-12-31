@@ -1209,7 +1209,7 @@ fn ffxiv_paths_and_dat_card(
                 });
         }
 
-        // CJK font availability warning (surfaces missing PingFang/SC font on macOS instead of silent degradation)
+        // Native game CJK font availability warning (surfaces missing game directory / SqPack activation)
         if let Some(font_warn) = vision::cjk_font_status().warning.as_deref() {
             ui.add_space(7.0);
             egui::Frame::new()
@@ -1221,12 +1221,10 @@ fn ffxiv_paths_and_dat_card(
                     ui.set_width(ui.available_width());
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(
-                                "提示：未检测到可用中文字体，Buff 名称与中文文本识别已降级",
-                            )
-                            .size(12.0)
-                            .strong()
-                            .color(p.warning_text),
+                            egui::RichText::new("提示：未激活游戏原生字体（请配置游戏安装目录）")
+                                .size(12.0)
+                                .strong()
+                                .color(p.warning_text),
                         )
                         .wrap(),
                     );
@@ -1246,71 +1244,12 @@ fn ffxiv_paths_and_dat_card(
         let browse_btn_reserve = 78.0_f32;
         let input_w = (ui.available_width() - browse_btn_reserve - 8.0).max(180.0);
 
-        // Input 1: 角色配置目录（自动命中时直接将真实路径展示在输入框内并标注「自动探测」）
+        // Input 1 (Primary): FF14 游戏安装目录（驱动原生字体、配方库、物品图标与自动推导角色配置目录）
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(7.0, 2.0);
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new("角色配置目录")
-                        .size(12.5)
-                        .strong()
-                        .color(p.text),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
-            );
-            if state.config.ffxiv_config_dir_override.is_some() {
-                pill_badge(ui, "手动指定", p.accent_text, p.accent_soft);
-            } else if let Some(det) = detected_cfg {
-                pill_badge(
-                    ui,
-                    &format!("自动探测 · {}", det.source.label_cn()),
-                    p.progress,
-                    p.progress_soft,
-                );
-            } else {
-                pill_badge(ui, "未探测到", p.warning_text, p.warning_bg);
-            }
-            ui.label(
-                egui::RichText::new(
-                    "支持游戏目录、game 目录、配置根目录或角色文件夹（自动识别层级）",
-                )
-                .size(11.5)
-                .color(p.text_muted),
-            );
-        });
-        ui.add_space(3.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let mut cfg_in = state.config_dir_input.clone();
-            let cfg_resp = ui.add(
-                egui::TextEdit::singleline(&mut cfg_in)
-                    .desired_width(input_w)
-                    .hint_text(
-                        egui::RichText::new(
-                            "未自动探测到，请点击右侧「浏览…」或粘贴游戏/配置目录路径",
-                        )
-                        .color(p.text_muted),
-                    ),
-            );
-            if cfg_resp.changed() {
-                actions.push(Message::SetConfigDirOverride(cfg_in));
-            }
-            if cfg_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                actions.push(Message::ApplyDataPaths);
-            }
-            if secondary_button(ui, "浏览…", p).clicked() {
-                actions.push(Message::BrowseConfigDir);
-            }
-        });
-
-        ui.add_space(8.0);
-
-        // Input 2: 游戏安装目录（可选，自动命中时直接展示真实路径）
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(7.0, 2.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new("游戏安装目录（可选）")
+                    egui::RichText::new("FF14 游戏安装目录")
                         .size(12.5)
                         .strong()
                         .color(p.text),
@@ -1327,12 +1266,37 @@ fn ffxiv_paths_and_dat_card(
                     p.progress_soft,
                 );
             } else {
-                pill_badge(ui, "未探测到（可选）", p.text_muted, p.surface_alt);
+                pill_badge(ui, "未探测到", p.warning_text, p.warning_bg);
             }
+
+            // SqPack 资源就绪状态徽章
+            if state.sqpack_loading {
+                pill_badge(ui, "SqPack 加载中…", p.accent_text, p.accent_soft);
+            } else if state.sqpack_reader.is_some() || vision::is_cjk_font_available() {
+                let ver_suffix = state
+                    .sqpack_game_version
+                    .as_deref()
+                    .filter(|v| !v.is_empty() && *v != "local-sqpack")
+                    .map(|v| format!(" · {v}"))
+                    .unwrap_or_default();
+                pill_badge(
+                    ui,
+                    &format!("SqPack 资源就绪{ver_suffix}"),
+                    p.progress,
+                    p.progress_soft,
+                );
+            } else if state.sqpack_load_error.is_some() {
+                pill_badge(ui, "SqPack 加载失败", p.danger, p.danger_soft);
+            } else {
+                pill_badge(ui, "未加载游戏资源", p.warning_text, p.warning_bg);
+            }
+
             ui.label(
-                egui::RichText::new("用于辅助定位国服配置目录，清空后保存即可恢复自动探测")
-                    .size(11.5)
-                    .color(p.text_muted),
+                egui::RichText::new(
+                    "指向含 game/sqpack 的安装目录，自动加载原版字体、配方库与物品图标",
+                )
+                .size(11.5)
+                .color(p.text_muted),
             );
         });
         ui.add_space(3.0);
@@ -1343,8 +1307,10 @@ fn ffxiv_paths_and_dat_card(
                 egui::TextEdit::singleline(&mut game_in)
                     .desired_width(input_w)
                     .hint_text(
-                        egui::RichText::new("未自动探测到（可选），留空将仅使用上方角色配置目录")
-                            .color(p.text_muted),
+                        egui::RichText::new(
+                            "未自动探测到，请点击右侧「浏览…」或粘贴 FF14 游戏安装目录路径",
+                        )
+                        .color(p.text_muted),
                     ),
             );
             if game_resp.changed() {
@@ -1355,6 +1321,65 @@ fn ffxiv_paths_and_dat_card(
             }
             if secondary_button(ui, "浏览…", p).clicked() {
                 actions.push(Message::BrowseGameDir);
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // Input 2 (Secondary / Optional Override): 角色配置目录（可选覆盖）
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(7.0, 2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("角色配置目录（可选覆盖）")
+                        .size(12.5)
+                        .strong()
+                        .color(p.text),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
+            );
+            if state.config.ffxiv_config_dir_override.is_some() {
+                pill_badge(ui, "手动指定", p.accent_text, p.accent_soft);
+            } else if let Some(det) = detected_cfg {
+                pill_badge(
+                    ui,
+                    &format!("自动探测 · {}", det.source.label_cn()),
+                    p.progress,
+                    p.progress_soft,
+                );
+            } else {
+                pill_badge(ui, "未探测到（可选）", p.text_muted, p.surface_alt);
+            }
+            ui.label(
+                egui::RichText::new(
+                    "留空自动从游戏目录推导；也可手动指定配置根目录或 FFXIV_CHR* 角色文件夹",
+                )
+                .size(11.5)
+                .color(p.text_muted),
+            );
+        });
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let mut cfg_in = state.config_dir_input.clone();
+            let cfg_hint = if let Some(det) = detected_cfg {
+                format!("留空自动推导：{}", det.path.display())
+            } else {
+                "留空将自动推导；如需覆盖请点击右侧「浏览…」或粘贴角色配置目录路径".to_string()
+            };
+            let cfg_resp = ui.add(
+                egui::TextEdit::singleline(&mut cfg_in)
+                    .desired_width(input_w)
+                    .hint_text(egui::RichText::new(cfg_hint).color(p.text_muted)),
+            );
+            if cfg_resp.changed() {
+                actions.push(Message::SetConfigDirOverride(cfg_in));
+            }
+            if cfg_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                actions.push(Message::ApplyDataPaths);
+            }
+            if secondary_button(ui, "浏览…", p).clicked() {
+                actions.push(Message::BrowseConfigDir);
             }
         });
 

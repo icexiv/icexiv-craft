@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::Arc;
 use std::time::Instant;
 
 use craft_sim::DoHJob;
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::calibration::{AnchorPrior, ExpBarRois, WindowCalibration};
 use crate::digit_ocr::{DigitFontFamily, DigitReadMode, read_uint_with_family};
 use crate::text_match::{
-    best_shift_zncc, rasterize_text_template, resample_bilinear, shared_cjk_font,
+    BitmapTextFont, FontGenCache, best_shift_zncc, rasterize_text_template, resample_bilinear,
 };
 
 /// `_Exp` 经验条单帧读取结果
@@ -115,16 +115,13 @@ struct JobTemplateBank {
     templates: Vec<JobTemplate>,
 }
 
-static JOB_TEMPLATE_BANK: OnceLock<Option<JobTemplateBank>> = OnceLock::new();
+static JOB_TEMPLATE_BANK: FontGenCache<JobTemplateBank> = FontGenCache::new();
 
-fn get_job_template_bank() -> Option<&'static JobTemplateBank> {
-    JOB_TEMPLATE_BANK
-        .get_or_init(build_job_template_bank)
-        .as_ref()
+fn get_job_template_bank() -> Option<Arc<JobTemplateBank>> {
+    JOB_TEMPLATE_BANK.get_or_build(build_job_template_bank)
 }
 
-fn build_job_template_bank() -> Option<JobTemplateBank> {
-    let font = shared_cjk_font()?;
+fn build_job_template_bank(font: &dyn BitmapTextFont) -> Option<JobTemplateBank> {
     let mut templates = Vec::with_capacity(DoHJob::ALL.len());
     for job in DoHJob::ALL {
         let label = job.full_name_cn();

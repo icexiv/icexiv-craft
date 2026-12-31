@@ -90,7 +90,7 @@ pub fn read_uint_with_family(
     mode: DigitReadMode,
     family: DigitFontFamily,
 ) -> Option<UintReadResult> {
-    read_uint_with_bank(roi, mode, family, active_font_bank())
+    read_uint_with_bank(roi, mode, family, &active_font_bank())
 }
 
 /// 从 ROI 裁剪图像中按指定字族识别无符号整数并返回 Top-2 备选候选及前景能量解释率 `coverage`
@@ -99,7 +99,7 @@ pub(crate) fn read_uint_with_family_and_coverage(
     mode: DigitReadMode,
     family: DigitFontFamily,
 ) -> Option<(UintReadResult, f32)> {
-    read_uint_with_bank_and_coverage(roi, mode, family, active_font_bank())
+    read_uint_with_bank_and_coverage(roi, mode, family, &active_font_bank())
 }
 
 /// 使用显式模板库按指定字族识别无符号整数（供原生/离线隔离测试调用）
@@ -141,7 +141,7 @@ fn read_uint_with_bank_and_coverage(
 
 /// 使用斜体常规字族（右倾 `AXIS` + 直立 `Regular` 兜底）识别无符号整数（如 FF14「内静」斜体堆叠角标）
 pub fn read_uint_italic_regular(roi: &RgbaImage, mode: DigitReadMode) -> Option<UintReadResult> {
-    read_uint_italic_regular_with_bank(roi, mode, active_font_bank())
+    read_uint_italic_regular_with_bank(roi, mode, &active_font_bank())
 }
 
 /// 使用显式模板库以斜体常规字族（右倾 `AXIS` + 直立 `Regular` 兜底）识别无符号整数
@@ -211,7 +211,7 @@ pub fn read_fraction_with_family(
     mode: DigitReadMode,
     family: DigitFontFamily,
 ) -> Option<FractionReadResult> {
-    read_fraction_with_bank(roi, mode, family, active_font_bank())
+    read_fraction_with_bank(roi, mode, family, &active_font_bank())
 }
 
 /// 从 ROI 裁剪图像中按指定字族识别分数对并返回 Top-2 备选候选及前景能量解释率 `coverage`
@@ -220,7 +220,7 @@ pub(crate) fn read_fraction_with_family_and_coverage(
     mode: DigitReadMode,
     family: DigitFontFamily,
 ) -> Option<(FractionReadResult, f32)> {
-    read_fraction_with_bank_and_coverage(roi, mode, family, active_font_bank())
+    read_fraction_with_bank_and_coverage(roi, mode, family, &active_font_bank())
 }
 
 /// 使用显式模板库按指定字族识别分数对（供原生/离线隔离测试调用）
@@ -307,7 +307,7 @@ pub fn read_digit_string_with_family(
         allow_slash,
         allow_colon,
         family,
-        active_font_bank(),
+        &active_font_bank(),
     )
 }
 
@@ -1829,8 +1829,7 @@ pub fn split_wide_components(
 mod tests {
     use super::*;
     use crate::font_bank::offline_font_bank;
-    use crate::text_match::shared_cjk_font;
-    use ab_glyph::{Font, PxScale, ScaleFont, point};
+    use crate::text_match::resample_bilinear;
     use image::Rgba;
 
     #[allow(clippy::too_many_arguments)]
@@ -1988,43 +1987,61 @@ mod tests {
         px_size: f32,
         bg: Rgba<u8>,
     ) -> Option<RgbaImage> {
-        let font = shared_cjk_font()?;
-        let scale = PxScale::from(px_size);
-        let scaled = font.as_scaled(scale);
-        let baseline = scaled.ascent().ceil() + 8.0;
-        let letter_spacing = px_size * 0.04;
+        let bank = offline_font_bank();
+        let templates = &bank.regular.base_with_slash;
+        let colon_tmpl = bank.regular.base_with_colon.iter().find(|t| t.ch == ':')?;
+        let target_h = (px_size * 0.72).round().max(10.0) as usize;
+        let gap = (px_size * 0.08).round().max(1.0) as usize;
+        let space_w = (px_size * 0.30).round().max(3.0) as usize;
+        let pad_x = 10usize;
+        let pad_y = 8usize;
 
-        let mut pen_x = 10.0f32;
-        let mut glyphs = Vec::new();
+        let mut glyphs: Vec<(usize, usize, Vec<f32>, Rgba<u8>)> = Vec::new();
+        let mut total_w = pad_x * 2;
         for (text, fg) in segments {
             for ch in text.chars() {
-                let gid = font.glyph_id(ch);
-                let g = gid.with_scale_and_position(scale, point(pen_x, baseline));
-                pen_x += scaled.h_advance(gid) + letter_spacing;
-                if let Some(outlined) = font.outline_glyph(g) {
-                    glyphs.push((outlined, *fg));
+                if ch == ' ' {
+                    total_w += space_w;
+                    glyphs.push((space_w, 0, Vec::new(), *fg));
+                    continue;
                 }
+                let tmpl = if ch == ':' {
+                    colon_tmpl
+                } else {
+                    templates.iter().find(|t| t.ch == ch)?
+                };
+                let tw = ((tmpl.w as f32 / crate::font_bank::CANON_H as f32) * target_h as f32)
+                    .round()
+                    .max(2.0) as usize;
+                let resampled =
+                    resample_bilinear(&tmpl.raw, tmpl.w, crate::font_bank::CANON_H, tw, target_h);
+                total_w += tw + gap;
+                glyphs.push((tw, target_h, resampled, *fg));
             }
         }
-        let w = (pen_x.ceil() as u32 + 12).max(24);
-        let h = ((baseline - scaled.descent()).ceil() as u32 + 10).max(20);
+        let w = total_w.max(24) as u32;
+        let h = (target_h + pad_y * 2).max(20) as u32;
         let mut img = RgbaImage::from_pixel(w, h, bg);
-        for (outlined, fg) in glyphs {
-            let bounds = outlined.px_bounds();
-            let ox = bounds.min.x.floor() as i32;
-            let oy = bounds.min.y.floor() as i32;
-            outlined.draw(|gx, gy, cov| {
-                let x = ox + gx as i32;
-                let y = oy + gy as i32;
-                if x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h {
-                    let px = img.get_pixel_mut(x as u32, y as u32);
-                    let a = cov.clamp(0.0, 1.0);
+        let mut pen_x = pad_x;
+        for (gw, gh, buf, fg) in glyphs {
+            if gh == 0 {
+                pen_x += gw;
+                continue;
+            }
+            for dy in 0..gh {
+                for dx in 0..gw {
+                    let a = buf[dy * gw + dx].clamp(0.0, 1.0);
+                    if a <= 0.01 {
+                        continue;
+                    }
+                    let px = img.get_pixel_mut((pen_x + dx) as u32, (pad_y + dy) as u32);
                     for c in 0..3 {
                         let blended = f32::from(px[c]) * (1.0 - a) + f32::from(fg[c]) * a;
                         px[c] = blended.round().clamp(0.0, 255.0) as u8;
                     }
                 }
-            });
+            }
+            pen_x += gw + gap;
         }
         Some(img)
     }

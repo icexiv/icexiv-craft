@@ -17,11 +17,12 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
+use ffprofile::{SqPackError, SqPackReader, SyncLocalPackSource, block_on_ready};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use icexiv_data::excel::{ColumnType, Excel, Exh, Language, Value};
-use icexiv_data::sqpack::{SqPack, local::Local};
+use icexiv_data::sqpack::SqPack;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -55,6 +56,8 @@ const EMBEDDED_SNAPSHOT_GZ: &[u8] = include_bytes!("../data/recipes.icexiv.gz");
 pub enum RecipeDbError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("SqPack error: {0}")]
+    SqPack(#[from] SqPackError),
     #[error("SqPack / Excel read error ({sheet}): {message}")]
     Excel {
         sheet: &'static str,
@@ -204,23 +207,33 @@ impl RecipeDatabase {
         Ok(db)
     }
 
-    /// Load directly from a local FFXIV `game/sqpack` (or `game/` parent) directory using `icexiv-data`.
+    /// Attempt to load live FFXIV Excel sheets from an already-opened [`SqPackReader`]
+    /// and activate them globally.
+    pub fn activate_sqpack_reader(reader: &SqPackReader) -> Result<Arc<Self>, RecipeDbError> {
+        let db = Arc::new(Self::from_sqpack_reader(reader)?);
+        Self::install_global(db.clone());
+        Ok(db)
+    }
+
+    /// Load directly from a local FFXIV `game/sqpack` (or `game/` / game root) directory using
+    /// the unified synchronous [`SqPackReader`].
     pub fn from_sqpack_dir(dir: &Path) -> Result<Self, RecipeDbError> {
-        let sqpack_dir = resolve_sqpack_dir(dir);
-        let game_version = read_game_version(&sqpack_dir);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        rt.block_on(Self::load_from_sqpack_async(&sqpack_dir, game_version))
+        let reader = SqPackReader::open(dir)?;
+        Self::from_sqpack_reader(&reader)
+    }
+
+    /// Load directly from an already-opened [`SqPackReader`] (zero async runtime).
+    pub fn from_sqpack_reader(reader: &SqPackReader) -> Result<Self, RecipeDbError> {
+        block_on_ready(Self::load_from_sqpack_async(
+            reader.raw_pack(),
+            reader.game_version().to_string(),
+        ))
     }
 
     async fn load_from_sqpack_async(
-        sqpack_dir: &Path,
+        pack: &SqPack<SyncLocalPackSource>,
         game_version: String,
     ) -> Result<Self, RecipeDbError> {
-        let source = Local::new(sqpack_dir).await?;
-        let pack = SqPack::new(source);
-
         // 1. RecipeLevelTable
         let rlvl_sheet =
             pack.open_sheet("RecipeLevelTable")
@@ -526,7 +539,7 @@ impl RecipeDatabase {
 
         // 6. Cosmic Exploration missions + recipe linkage
         let (cosmic_missions, cosmic_recipe_links) =
-            load_wks_cosmic_missions(&pack, &recipe_extras, &item_flags).await?;
+            load_wks_cosmic_missions(pack, &recipe_extras, &item_flags).await?;
         for r in &mut recipes {
             if let Some(&(mission_id, ssh_charges, mm_charges)) = cosmic_recipe_links.get(&r.id) {
                 r.is_cosmic = true;
@@ -1165,7 +1178,7 @@ fn build_cosmic_indexes(missions: &[CosmicMissionRecord]) -> (Vec<u16>, HashMap<
 }
 
 async fn load_wks_cosmic_missions(
-    pack: &SqPack<Local>,
+    pack: &SqPack<SyncLocalPackSource>,
     recipe_extras: &HashMap<u32, RawRecipeExtra>,
     item_flags: &HashMap<u32, (bool, bool)>,
 ) -> Result<(Vec<CosmicMissionRecord>, HashMap<u32, (u16, u8, u8)>), RecipeDbError> {
@@ -1689,31 +1702,6 @@ async fn load_wks_cosmic_missions(
 
     missions.sort_by_key(|m| m.mission_id);
     Ok((missions, recipe_links))
-}
-
-fn resolve_sqpack_dir(dir: &Path) -> PathBuf {
-    let nested_game_sqpack = dir.join("game").join("sqpack");
-    if nested_game_sqpack.is_dir() {
-        return nested_game_sqpack;
-    }
-    let nested_sqpack = dir.join("sqpack");
-    if nested_sqpack.is_dir() {
-        return nested_sqpack;
-    }
-    dir.to_path_buf()
-}
-
-fn read_game_version(sqpack_dir: &Path) -> String {
-    if let Some(game_dir) = sqpack_dir.parent() {
-        let ver_path = game_dir.join("ffxivgame.ver");
-        if let Ok(text) = fs::read_to_string(ver_path) {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    "unknown".to_string()
 }
 
 fn choose_preferred_language(header: &Exh) -> Language {

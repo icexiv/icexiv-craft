@@ -10,10 +10,8 @@ publish.workspace = true
 description = "FFXIV crafting window OCR, 10-condition orb/text classifier, buff & hotbar GCD detector, and hotbar skill dispatch"
 
 [dependencies]
-ab_glyph.workspace = true
 craft-sim.workspace = true
 ffprofile.workspace = true
-fontdb.workspace = true
 icexiv-data.workspace = true
 image.workspace = true
 serde.workspace = true

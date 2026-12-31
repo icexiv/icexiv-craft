@@ -252,7 +252,7 @@ fn missing_cjk_font_guidance_banner(ui: &mut egui::Ui, warning: &str, p: Palette
             ui.set_width(ui.available_width());
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new("提示：未检测到可用中文字体，中文文本识别已降级")
+                    egui::RichText::new("提示：未激活游戏原生字体（请配置游戏安装目录）")
                         .size(12.5)
                         .strong()
                         .color(p.warning_text),

@@ -790,9 +790,16 @@ pub enum NetEvent {
         target: FilePickTarget,
         path: Option<PathBuf>,
     },
-    SqpackActivated {
+    GameDirActivated {
         sqpack_dir: PathBuf,
-        result: Result<String, String>,
+        result: Result<
+            (
+                Arc<ffprofile::SqPackReader>,
+                vision::NativeAssetsLoadSummary,
+                String,
+            ),
+            String,
+        >,
     },
 }
 
@@ -901,23 +908,6 @@ impl SimGearsetPreset {
             Self::Unsynced => "未同步",
             Self::None => "无套装",
         }
-    }
-}
-
-/// Resolve an FFXIV `game/sqpack` directory from a game install root, `game/` dir, or `sqpack/` dir.
-pub fn resolve_sqpack_dir_from_candidate(candidate: &Path) -> Option<PathBuf> {
-    if candidate.join("sqpack").is_dir() {
-        Some(candidate.join("sqpack"))
-    } else if candidate.join("game").join("sqpack").is_dir() {
-        Some(candidate.join("game").join("sqpack"))
-    } else if candidate
-        .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case("sqpack"))
-        && candidate.is_dir()
-    {
-        Some(candidate.to_path_buf())
-    } else {
-        None
     }
 }
 
@@ -1109,6 +1099,11 @@ pub struct AppState {
     pub game_dir_input: String,
     pub running_game_process_path: Option<PathBuf>,
     pub activated_sqpack_dir: Option<PathBuf>,
+    pub sqpack_reader: Option<Arc<ffprofile::SqPackReader>>,
+    pub sqpack_game_version: Option<String>,
+    pub sqpack_load_error: Option<String>,
+    pub sqpack_loading: bool,
+    pub native_assets_summary: Option<vision::NativeAssetsLoadSummary>,
     pub scroll_to_ffxiv_paths: bool,
     // Character stats inputs & feedback
     pub stats_editing: bool,
@@ -1451,6 +1446,11 @@ impl AppState {
             dat_diagnostics: Vec::new(),
             running_game_process_path: None,
             activated_sqpack_dir: None,
+            sqpack_reader: None,
+            sqpack_game_version: None,
+            sqpack_load_error: None,
+            sqpack_loading: false,
+            native_assets_summary: None,
             scroll_to_ffxiv_paths: false,
             reset_seq: 0,
             exp_debouncer: ExpJobLevelDebouncer::default(),
@@ -2121,9 +2121,9 @@ impl AppState {
         }
     }
 
-    /// Collect visible recipe item icon IDs (active live craft + recent history + selected replay)
-    /// and synchronously prefetch them from disk cache / CDN for headless QA screenshots.
-    pub fn prefetch_visible_icons_blocking(&mut self, timeout: Duration) {
+    /// Collect currently visible item icon IDs (active live craft, active main-hand tool,
+    /// selected replay, and recent sidebar history rows).
+    pub fn visible_icon_ids(&self) -> Vec<u32> {
         let mut ids: Vec<u32> = Vec::new();
         if let Some(id) = self
             .live
@@ -2147,6 +2147,13 @@ impl AppState {
         }
         ids.sort_unstable();
         ids.dedup();
+        ids
+    }
+
+    /// Collect visible recipe item icon IDs (active live craft + recent history + selected replay)
+    /// and synchronously prefetch them from local SqPack / disk cache / CDN for headless QA screenshots.
+    pub fn prefetch_visible_icons_blocking(&mut self, timeout: Duration) {
+        let ids = self.visible_icon_ids();
         self.icon_cache.prefetch_blocking(&ids, timeout);
     }
 
@@ -3179,9 +3186,8 @@ impl AppState {
                     },
                 );
             }
-            self.try_activate_sqpack_async(&game_dir);
+            self.activate_game_dir_async(&game_dir);
         }
-        self.try_init_native_font_bank();
 
         if self.dat_snapshot.is_some() {
             return;
@@ -3209,27 +3215,46 @@ impl AppState {
         }
     }
 
-    /// Spawn a one-shot background thread to activate live `sqpack` Excel data (including
-    /// `GathererCrafterTool` and `Item` DoH tool metadata) without stalling the UI thread.
-    pub fn try_activate_sqpack_async(&mut self, candidate: &Path) {
+    /// Spawn a single background thread to open `SqPackReader` once and chain:
+    /// 1. `vision::init_native_assets(&reader)` (digit font bank + ChnAXIS CJK font + icon references)
+    /// 2. `RecipeDatabase::activate_sqpack_reader(&reader)` (live Excel recipe + tool catalog)
+    /// 3. Return `Arc<SqPackReader>` to UI thread for `ItemIconCache` direct local icon decoding.
+    pub fn activate_game_dir_async(&mut self, candidate: &Path) {
         if self.isolated_mode || cfg!(test) {
             return;
         }
-        let Some(sqpack_dir) = resolve_sqpack_dir_from_candidate(candidate) else {
+        let Some(sqpack_dir) = ffprofile::resolve_sqpack_dir(candidate) else {
             return;
         };
         if self.activated_sqpack_dir.as_ref() == Some(&sqpack_dir) {
             return;
         }
         self.activated_sqpack_dir = Some(sqpack_dir.clone());
+        self.sqpack_loading = true;
+        self.sqpack_load_error = None;
         let tx = self.net_tx.clone();
         let _ = thread::Builder::new()
-            .name("icexiv-sqpack-loader".to_string())
+            .name("icexiv-game-dir-activator".to_string())
             .spawn(move || {
-                let result = RecipeDatabase::activate_sqpack_dir(&sqpack_dir)
-                    .map(|db| db.game_version().to_string())
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(NetEvent::SqpackActivated { sqpack_dir, result });
+                let result = ffprofile::SqPackReader::open(&sqpack_dir)
+                    .map_err(|e| e.to_string())
+                    .map(|reader| {
+                        let reader = Arc::new(reader);
+                        let assets_summary = vision::init_native_assets(&reader);
+                        let game_ver = match RecipeDatabase::activate_sqpack_reader(&reader) {
+                            Ok(db) => db.game_version().to_string(),
+                            Err(err) => {
+                                tracing::warn!(
+                                    sqpack_dir = %sqpack_dir.display(),
+                                    error = %err,
+                                    "live FFXIV SqPack RecipeDatabase unavailable; continuing with embedded offline snapshot"
+                                );
+                                reader.game_version().to_string()
+                            }
+                        };
+                        (reader, assets_summary, game_ver)
+                    });
+                let _ = tx.send(NetEvent::GameDirActivated { sqpack_dir, result });
             });
     }
 
@@ -3252,61 +3277,6 @@ impl AppState {
                 .map(|d| d.path.display().to_string())
                 .unwrap_or_default()
         };
-        self.try_init_native_font_bank();
-    }
-
-    /// 当配置或自动探测到 FF14 游戏安装目录时，一次性只读热加载原生数字字体库（零阻塞/容错回退）
-    pub fn try_init_native_font_bank(&self) {
-        if vision::is_native_font_bank_loaded() {
-            return;
-        }
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        let mut push_unique = |p: PathBuf| {
-            if p.is_dir() && !candidates.contains(&p) {
-                candidates.push(p);
-            }
-        };
-        if let Some(ref ov) = self.config.ffxiv_game_dir_override {
-            push_unique(ov.clone());
-        }
-        for d in &self.detected_game_dirs {
-            push_unique(d.path.clone());
-        }
-        if let Some(ref proc_path) = self.running_game_process_path
-            && let Some(game_dir) = game_dir_from_process_path(proc_path)
-        {
-            push_unique(game_dir);
-        }
-        if let Some(ref cfg_ov) = self.config.ffxiv_config_dir_override
-            && let Some(game_dir) = ffprofile::game_dir_from_config_dir(cfg_ov)
-        {
-            push_unique(game_dir);
-        }
-        for d in &self.detected_config_dirs {
-            if let Some(game_dir) = ffprofile::game_dir_from_config_dir(&d.path) {
-                push_unique(game_dir);
-            }
-        }
-        for game_dir in candidates {
-            match vision::init_native_font_bank(&game_dir) {
-                Ok(summary) if !summary.already_loaded => {
-                    tracing::info!(
-                        condensed = summary.condensed_glyphs,
-                        geometric = summary.geometric_glyphs,
-                        regular = summary.regular_glyphs,
-                        "loaded native FFXIV OCR digit font bank from local game directory"
-                    );
-                    return;
-                }
-                Ok(_) => return,
-                Err(err) => {
-                    tracing::debug!(
-                        error = %err,
-                        "native FFXIV OCR font bank unavailable from candidate directory; trying next"
-                    );
-                }
-            }
-        }
     }
 
     fn clear_dat_snapshot(&mut self, summary: String, error: Option<String>) {
@@ -3414,14 +3384,24 @@ impl AppState {
         let explicit_game = self.config.ffxiv_game_dir_override.clone();
         self.detected_game_dirs = locator.locate_game_installs(explicit_game.as_deref());
         if !self.isolated_mode && !cfg!(test) {
-            let candidates: Vec<PathBuf> = explicit_game
+            let mut candidates: Vec<PathBuf> = explicit_game
                 .iter()
                 .cloned()
                 .chain(self.detected_game_dirs.iter().map(|lp| lp.path.clone()))
                 .collect();
+            if let Some(ref proc_path) = self.running_game_process_path
+                && let Some(game_dir) = game_dir_from_process_path(proc_path)
+            {
+                candidates.push(game_dir);
+            }
+            if let Some(ref cfg_ov) = self.config.ffxiv_config_dir_override
+                && let Some(game_dir) = ffprofile::game_dir_from_config_dir(cfg_ov)
+            {
+                candidates.push(game_dir);
+            }
             for candidate in candidates {
-                if resolve_sqpack_dir_from_candidate(&candidate).is_some() {
-                    self.try_activate_sqpack_async(&candidate);
+                if ffprofile::resolve_sqpack_dir(&candidate).is_some() {
+                    self.activate_game_dir_async(&candidate);
                     break;
                 }
             }
@@ -6584,26 +6564,39 @@ impl AppState {
                         }
                     }
                 }
-                NetEvent::SqpackActivated { sqpack_dir, result } => match result {
-                    Ok(game_ver) => {
-                        tracing::info!(
-                            sqpack_dir = %sqpack_dir.display(),
-                            game_version = %game_ver,
-                            "activated live FFXIV SqPack RecipeDatabase (including GathererCrafterTool)"
-                        );
-                        if self.sync_gearset_main_hand_state() {
-                            self.solver_rev = self.solver_rev.wrapping_add(1);
-                            self.push_worker_config();
+                NetEvent::GameDirActivated { sqpack_dir, result } => {
+                    self.sqpack_loading = false;
+                    match result {
+                        Ok((reader, assets_summary, game_ver)) => {
+                            tracing::info!(
+                                sqpack_dir = %sqpack_dir.display(),
+                                game_version = %game_ver,
+                                cjk_available = assets_summary.cjk_font.available,
+                                cjk_source = assets_summary.cjk_font.source.as_deref().unwrap_or("none"),
+                                "activated unified FFXIV SqPack resources (vision assets + RecipeDatabase + ItemIconCache)"
+                            );
+                            let visible_ids = self.visible_icon_ids();
+                            self.icon_cache
+                                .set_sqpack_reader(Arc::clone(&reader), &visible_ids);
+                            self.sqpack_reader = Some(reader);
+                            self.sqpack_game_version = Some(game_ver);
+                            self.sqpack_load_error = None;
+                            self.native_assets_summary = Some(assets_summary);
+                            if self.sync_gearset_main_hand_state() {
+                                self.solver_rev = self.solver_rev.wrapping_add(1);
+                                self.push_worker_config();
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                sqpack_dir = %sqpack_dir.display(),
+                                error = %err,
+                                "failed to activate local FFXIV SqPack resources"
+                            );
+                            self.sqpack_load_error = Some(err);
                         }
                     }
-                    Err(err) => {
-                        tracing::debug!(
-                            sqpack_dir = %sqpack_dir.display(),
-                            error = %err,
-                            "live FFXIV SqPack RecipeDatabase unavailable; continuing with embedded offline snapshot"
-                        );
-                    }
-                },
+                }
                 NetEvent::FilePicked { target, path } => {
                     let Some(picked) = path else {
                         continue;

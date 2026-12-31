@@ -1,16 +1,19 @@
-//! Asynchronous FFXIV item icon loader backed by `cdn.icexiv.top` with local disk cache
-//! and per-context `egui` GPU/software texture caching (strictly zero UI-thread blocking).
+//! Asynchronous FFXIV item icon loader preferring local SqPack (`060000`) via a shared
+//! `Arc<SqPackReader>`, falling back to local disk cache / `cdn.icexiv.top` only when no local
+//! game directory is activated (e.g. `--sim`), with per-context `egui` GPU/software texture
+//! caching (strictly zero UI-thread blocking).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use craft_session::RecipeDatabase;
 use eframe::egui;
+use ffprofile::SqPackReader;
 
 use crate::atomic_io::atomic_write_bytes;
 use crate::theme::Palette;
@@ -210,11 +213,25 @@ fn build_http_client(timeout: Duration) -> Option<reqwest::blocking::Client> {
         .ok()
 }
 
-/// Non-blocking item icon cache storing decoded RGBA images in memory and persisting `.webp`
-/// files on disk under `cache_dir`.
+fn decode_icon_from_sqpack(reader: &SqPackReader, icon_id: u32) -> Option<egui::ColorImage> {
+    let tex = reader.read_icon_rgba8(icon_id).ok()?;
+    if tex.width == 0 || tex.height == 0 || tex.width > 512 || tex.height > 512 {
+        return None;
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [tex.width as usize, tex.height as usize],
+        &tex.rgba,
+    ))
+}
+
+/// Non-blocking item icon cache storing decoded RGBA images in memory:
+/// - When an `Arc<SqPackReader>` is attached, decodes local `060000` icons directly in background
+///   (zero network I/O and zero disk cache writes).
+/// - When no game directory is active (e.g. `--sim`), falls back to disk cache (`cache_dir`) / CDN.
 pub struct ItemIconCache {
     cache_dir: PathBuf,
     network_enabled: bool,
+    sqpack_reader: Arc<RwLock<Option<Arc<SqPackReader>>>>,
     decoded: HashMap<u32, Arc<egui::ColorImage>>,
     pending: HashSet<u32>,
     failed: HashMap<u32, Instant>,
@@ -237,12 +254,41 @@ impl ItemIconCache {
         Self {
             cache_dir,
             network_enabled,
+            sqpack_reader: Arc::new(RwLock::new(None)),
             decoded: HashMap::new(),
             pending: HashSet::new(),
             failed: HashMap::new(),
             req_tx: None,
             res_rx: None,
         }
+    }
+
+    /// Attach or replace the shared local [`SqPackReader`] for direct `060000` icon decoding.
+    ///
+    /// Immediately clears the `failed` cooldown map and re-queues previously failed icon IDs
+    /// (plus any caller-supplied `visible_ids`) so offline/CDN failures recover immediately on
+    /// SqPack hot activation.
+    pub fn set_sqpack_reader(&mut self, reader: Arc<SqPackReader>, visible_ids: &[u32]) {
+        if let Ok(mut guard) = self.sqpack_reader.write() {
+            *guard = Some(reader);
+        }
+        let mut requeue: Vec<u32> = self.failed.keys().copied().collect();
+        self.failed.clear();
+        requeue.extend_from_slice(visible_ids);
+        requeue.sort_unstable();
+        requeue.dedup();
+        for id in requeue {
+            self.request_icon(id);
+        }
+    }
+
+    /// Whether a local [`SqPackReader`] is currently attached.
+    #[allow(dead_code)]
+    pub fn has_sqpack_reader(&self) -> bool {
+        self.sqpack_reader
+            .read()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
     }
 
     /// Insert a pre-decoded image directly into memory cache (useful for deterministic tests).
@@ -281,35 +327,42 @@ impl ItemIconCache {
         let (res_tx, res_rx) = mpsc::channel::<(u32, Option<Arc<egui::ColorImage>>)>();
         let cache_dir = self.cache_dir.clone();
         let network_enabled = self.network_enabled;
+        let sqpack_slot = Arc::clone(&self.sqpack_reader);
 
         let _ = thread::Builder::new()
             .name("icexiv-icon-fetcher".to_string())
             .spawn(move || {
                 let _ =
                     prune_icon_cache_dir(&cache_dir, MAX_CACHED_ICON_FILES, MAX_CACHED_ICON_BYTES);
-                let client = if network_enabled {
-                    build_http_client(Duration::from_secs(6))
-                } else {
-                    None
-                };
+                let mut client: Option<reqwest::blocking::Client> = None;
+                let mut client_initialized = false;
                 let mut writes_since_prune = 0usize;
                 while let Ok(icon_id) = req_rx.recv() {
-                    let result = if let Some(img) = load_icon_from_disk(&cache_dir, icon_id) {
+                    let active_sqpack = sqpack_slot.read().ok().and_then(|g| g.clone());
+                    let result = if let Some(ref reader) = active_sqpack {
+                        decode_icon_from_sqpack(reader, icon_id).map(Arc::new)
+                    } else if let Some(img) = load_icon_from_disk(&cache_dir, icon_id) {
                         Some(Arc::new(img))
-                    } else if let Some(ref http) = client {
-                        fetch_and_cache_icon(http, &cache_dir, icon_id).map(|(img, wrote)| {
-                            if wrote {
-                                writes_since_prune += 1;
-                                if writes_since_prune >= PRUNE_EVERY_N_WRITES {
-                                    writes_since_prune = 0;
-                                    let _ = prune_icon_cache_dir(
-                                        &cache_dir,
-                                        MAX_CACHED_ICON_FILES,
-                                        MAX_CACHED_ICON_BYTES,
-                                    );
+                    } else if network_enabled {
+                        if !client_initialized {
+                            client_initialized = true;
+                            client = build_http_client(Duration::from_secs(6));
+                        }
+                        client.as_ref().and_then(|http| {
+                            fetch_and_cache_icon(http, &cache_dir, icon_id).map(|(img, wrote)| {
+                                if wrote {
+                                    writes_since_prune += 1;
+                                    if writes_since_prune >= PRUNE_EVERY_N_WRITES {
+                                        writes_since_prune = 0;
+                                        let _ = prune_icon_cache_dir(
+                                            &cache_dir,
+                                            MAX_CACHED_ICON_FILES,
+                                            MAX_CACHED_ICON_BYTES,
+                                        );
+                                    }
                                 }
-                            }
-                            Arc::new(img)
+                                Arc::new(img)
+                            })
                         })
                     } else {
                         None
@@ -370,9 +423,22 @@ impl ItemIconCache {
     /// bounded by `total_budget` so offline environments fail fast and gracefully.
     pub fn prefetch_blocking(&mut self, icon_ids: &[u32], total_budget: Duration) {
         let start = Instant::now();
-        let client = build_http_client(Duration::from_secs(4));
+        let active_sqpack = self.sqpack_reader.read().ok().and_then(|g| g.clone());
+        let client = if active_sqpack.is_none() && self.network_enabled {
+            build_http_client(Duration::from_secs(4))
+        } else {
+            None
+        };
         for &icon_id in icon_ids {
             if icon_id == 0 || self.decoded.contains_key(&icon_id) {
+                continue;
+            }
+            if let Some(ref reader) = active_sqpack {
+                if let Some(img) = decode_icon_from_sqpack(reader, icon_id) {
+                    self.decoded.insert(icon_id, Arc::new(img));
+                    self.pending.remove(&icon_id);
+                    self.failed.remove(&icon_id);
+                }
                 continue;
             }
             if let Some(img) = load_icon_from_disk(&self.cache_dir, icon_id) {
@@ -594,6 +660,57 @@ mod tests {
             "dropped AtomicTempFile must remove its temporary file"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqpack_hot_activation_clears_failed_cooldowns_and_decodes_local_icons_when_env_set() {
+        let Some(sqpack_dir) = std::env::var_os("ICEXIV_FFXIV_SQPACK_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "icexiv_craft_icon_cache_sqpack_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cache = ItemIconCache::with_dir(dir.clone(), false);
+
+        // Pre-populate failed cooldown as if offline before game directory was activated
+        cache.request_icon(1953);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while cache.is_pending(1953) && Instant::now() < deadline {
+            cache.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cache.is_in_failure_cooldown(1953, Instant::now()));
+
+        // Hot-activate real local SqPack: must clear failed cooldown and decode 1953 + visible 22614
+        let reader = Arc::new(SqPackReader::open(&sqpack_dir).expect("open real SqPack"));
+        cache.set_sqpack_reader(reader, &[22614]);
+        assert!(!cache.is_in_failure_cooldown(1953, Instant::now()));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (cache.get_decoded(1953).is_none() || cache.get_decoded(22614).is_none())
+            && Instant::now() < deadline
+        {
+            cache.poll();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            cache.get_decoded(1953).is_some(),
+            "1953 must decode from SqPack"
+        );
+        assert!(
+            cache.get_decoded(22614).is_some(),
+            "22614 must decode from SqPack"
+        );
+        assert!(
+            !cache_file_path(&dir, 1953).exists(),
+            "SqPack icons must not write CDN webp cache"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

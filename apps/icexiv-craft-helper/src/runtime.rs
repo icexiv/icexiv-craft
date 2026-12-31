@@ -4401,28 +4401,6 @@ fn run_worker_loop(
         if connected_info.is_none() {
             match capturer.connect(&ffxiv_window_selector()) {
                 Ok(info) => {
-                    if !vision::is_native_font_bank_loaded()
-                        && let Some(ref proc_path) = info.process_path
-                        && let Some(game_dir) = ffprofile::game_dir_from_process_path(proc_path)
-                    {
-                        match vision::init_native_font_bank(&game_dir) {
-                            Ok(summary) if !summary.already_loaded => {
-                                tracing::info!(
-                                    condensed = summary.condensed_glyphs,
-                                    geometric = summary.geometric_glyphs,
-                                    regular = summary.regular_glyphs,
-                                    "loaded native FFXIV OCR digit font bank from running game process"
-                                );
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                tracing::debug!(
-                                    error = %err,
-                                    "native FFXIV OCR font bank unavailable from process path; using offline prototypes"
-                                );
-                            }
-                        }
-                    }
                     connected_info = Some((
                         info.native_id.clone(),
                         info.title.clone(),

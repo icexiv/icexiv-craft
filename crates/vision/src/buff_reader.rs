@@ -1,7 +1,6 @@
-use std::sync::OnceLock;
+use std::sync::Arc;
 use std::time::Instant;
 
-use ab_glyph::FontArc;
 use image::{Rgba, RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +8,7 @@ use crate::calibration::{NormalizedRect, WindowCalibration};
 use crate::digit_ocr::{
     DigitFontFamily, DigitReadMode, read_uint_italic_regular, read_uint_with_family,
 };
-use crate::text_match::{rasterize_text_template, resample_bilinear, shared_cjk_font};
+use crate::text_match::{BitmapTextFont, FontGenCache, rasterize_text_template, resample_bilinear};
 
 /// FF14 `Synthesis` 制作窗口 Buff 面板标准网格维度（3 列 × 4 行，共 12 槽）
 pub const BUFF_GRID_COLS: usize = 3;
@@ -1337,16 +1336,13 @@ struct BuffTemplateBank {
     templates: Vec<BuffNameTemplate>,
 }
 
-static BUFF_TEMPLATE_BANK: OnceLock<Option<BuffTemplateBank>> = OnceLock::new();
+static BUFF_TEMPLATE_BANK: FontGenCache<BuffTemplateBank> = FontGenCache::new();
 
-fn get_buff_template_bank() -> Option<&'static BuffTemplateBank> {
-    BUFF_TEMPLATE_BANK
-        .get_or_init(build_buff_template_bank)
-        .as_ref()
+fn get_buff_template_bank() -> Option<Arc<BuffTemplateBank>> {
+    BUFF_TEMPLATE_BANK.get_or_build(build_buff_template_bank)
 }
 
-fn build_buff_template_bank() -> Option<BuffTemplateBank> {
-    let font = shared_cjk_font()?;
+fn build_buff_template_bank(font: &dyn BitmapTextFont) -> Option<BuffTemplateBank> {
     let mut templates = Vec::with_capacity(BUFF_VOCAB.len());
     for &entry in BUFF_VOCAB {
         if let Some(t) = rasterize_buff_template(font, entry) {
@@ -1360,7 +1356,10 @@ fn build_buff_template_bank() -> Option<BuffTemplateBank> {
     }
 }
 
-fn rasterize_buff_template(font: &FontArc, entry: BuffVocabEntry) -> Option<BuffNameTemplate> {
+fn rasterize_buff_template(
+    font: &dyn BitmapTextFont,
+    entry: BuffVocabEntry,
+) -> Option<BuffNameTemplate> {
     let target_h = 16usize;
     let target_w = usize::from(entry.char_count) * 16;
     let norm_pixels = rasterize_text_template(font, entry.label, target_w, target_h)?;

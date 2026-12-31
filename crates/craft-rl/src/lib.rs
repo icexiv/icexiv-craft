@@ -5,6 +5,7 @@
 //! - Online `SH-Det` & `PUCT` search solver ([`ExpertOnlineSolver`])
 //! - Pure `ModelManifest` v1 schema, tiered `vX` / `vX-MMDD` / `vX.Y` / `vX.Y-MMDD` version & `model-*` tag validation
 
+pub mod dualbox;
 pub mod features_v1;
 pub mod finish_oracle;
 pub mod icxv;
@@ -14,6 +15,12 @@ pub mod neural;
 pub mod simd_ops;
 pub mod solver;
 
+pub use dualbox::{
+    CHAIN_BELLMAN_MARGIN, DEFAULT_DUALBOX_SAVE_RATIO, DEFAULT_DUALBOX_TAU, DualBoxCalibKey,
+    DualBoxDutyAction, DualBoxSolveOutput, DualBoxSolverPool, clone_spec_with_duty_charges,
+    clone_state_with_duty_charges, decide_dual_slot_choice, derive_dualbox_slot_seed,
+    estimate_recipe_nn_zero_shot, refine_mastery3_bracket_from_probs, set_spec_duty_charges,
+};
 pub use finish_oracle::{
     FINISH_CACHE_SLOTS, ProgressFinishOracle, SafeActionMaskResult, UNLIMITED_FINISH_HORIZON,
     is_low_margin_for_finish, with_tls_finish_oracle,

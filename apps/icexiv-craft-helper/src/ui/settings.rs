@@ -2254,9 +2254,9 @@ fn experimental_features_card(
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 3.0;
             for line in [
-                "• 开启后按整场宇宙任务追踪材料、评分与技能池，自动决定每炉是否使用宇宙技能与目标品质；",
+                "• 开启后按整场宇宙任务追踪材料、评分与技能池，每步双路比价自动决定是否交出宇宙技能，并按各星级分差调整补分目标；",
                 "• 需在接任务前保持助手开启；若中途开启、漏帧脱轨或状态不完整，将自动回退至默认单炉模式；",
-                "• 不读取透明目的列表（_ToDoList），也不要求手动打开「当前任务」窗口。",
+                "• 不读取透明目的列表（_ToDoList），也不依赖任务倒计时，无需手动打开「当前任务」窗口。",
             ] {
                 ui.add(
                     egui::Label::new(egui::RichText::new(line).size(11.5).color(p.text_secondary))

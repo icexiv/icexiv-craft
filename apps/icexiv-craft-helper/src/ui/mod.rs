@@ -1177,7 +1177,7 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
                     .cosmic_mission
                     .directive
                     .as_ref()
-                    .is_none_or(|d| d.allow_duty_action);
+                    .is_none_or(|d| d.allow_duty_action());
                 let mode_desc = if allow_now {
                     "任务模式自动调度"
                 } else {
@@ -1664,10 +1664,9 @@ fn render_sidebar_profile_summary(
         "作业 {} · 加工 {} · CP {}",
         prof.craftsmanship, prof.control, prof.cp
     );
-    let stats_tip = state
-        .stats_sync_status
-        .as_deref()
-        .unwrap_or("游戏中按 C 打开角色「状态参数」页可自动同步职业、等级与三围，或点「修正」手动设置");
+    let stats_tip = state.stats_sync_status.as_deref().unwrap_or(
+        "游戏中按 C 打开角色「状态参数」页可自动同步职业、等级与三围，或点「修正」手动设置",
+    );
     let (stats_rect, stats_resp) =
         ui.allocate_exact_size(egui::vec2(nav_w, 14.0), egui::Sense::hover());
     if ui.is_rect_visible(stats_rect) {

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use craft_rl::{
-    CollectibleGoalMode, ExpertOnlineSolver, ExpertSolveOutput, ExpertSolverConfig,
+    CollectibleGoalMode, DualBoxDutyAction, DualBoxSolverPool, ExpertSolveOutput,
     ExpertSolverEngine, MlpPolicyValueEvaluator, SpeedPreferenceMode,
 };
 use craft_session::{
@@ -25,11 +25,12 @@ use craft_session::{
     SESSION_REOPEN_CHANGE_CONFIRM_STREAK, SESSION_REOPEN_OPENING_CONFIRM_STREAK, SessionInput,
     SessionPersistOp, SessionPhase, SessionSnapshot, SessionTerminalKind, SessionTopAction,
     SessionTransition, identify_recipe_detailed, identify_recipe_detailed_with_cp_floor,
-    identify_recipe_from_pq_detailed, is_true_opening_state, reset_observed_cp_debounce,
+    identify_recipe_from_pq_detailed, is_true_opening_state, recipe_spec_from_id,
+    reset_observed_cp_debounce,
 };
 use craft_sim::{
     CraftCondition, CraftSessionOutcome, CrafterProfile, DoHJob, ExpertAction, ExpertRecipeSpec,
-    ExpertState, UtilityWeights, damaged_waterway_component_preset, terminal_winrate,
+    ExpertState, damaged_waterway_component_preset, terminal_winrate,
 };
 use ffprofile::{
     AddonGeometryProjector, DatFileWatcher, DutyActionLayoutMode, FfxivProfileSnapshot,
@@ -46,11 +47,12 @@ use vision::{
     CharacterStatsReader, CharacterStatsReading, ConditionClassification, CraftLogReader,
     CraftLogWindowKind, CraftingBuffKind, DutyActionIconKind, DutySteadyHandObservation,
     DutySteadyHandObservationSource, HotbarGcdDetector, HotbarGcdReading,
-    HotbarSpecialistAvailabilityDetector, HotbarSpecialistReading, IconAvailabilityConfig, IconAvailabilityState, RECIPE_TITLE_HIGH_CONF_MARGIN,
-    RECIPE_TITLE_HIGH_CONF_SCORE, RECIPE_TITLE_MIN_MARGIN, RECIPE_TITLE_MIN_SCORE,
-    SkillDispatchTable, SynthesisFrameReader, SynthesisLayoutKind, SynthesisObservation,
-    SynthesisWindowRois, TextMatchResult, WksMissionBoardDebouncer, WksMissionBoardReader,
-    WksRecipeNotebookReader, WksRecipeNotebookReading,
+    HotbarSpecialistAvailabilityDetector, HotbarSpecialistReading, IconAvailabilityConfig,
+    IconAvailabilityState, RECIPE_TITLE_HIGH_CONF_MARGIN, RECIPE_TITLE_HIGH_CONF_SCORE,
+    RECIPE_TITLE_MIN_MARGIN, RECIPE_TITLE_MIN_SCORE, SkillDispatchTable, SynthesisFrameReader,
+    SynthesisLayoutKind, SynthesisObservation, SynthesisWindowRois, TextMatchResult,
+    WksMissionBoardDebouncer, WksMissionBoardReader, WksRecipeNotebookReader,
+    WksRecipeNotebookReading,
 };
 
 use crate::app_meta::{app_platform_host_config, ffxiv_window_selector};
@@ -387,20 +389,14 @@ struct SolveConfigSignature {
     solver_engine: ExpertSolverEngine,
     speed_pref_bits: (bool, u32),
     collectible_goal_mode: CollectibleGoalMode,
-    duty_reserve_penalty_bits: u32,
-    cosmic_target_quality_override: Option<u32>,
+    cosmic_mission_active: bool,
+    cosmic_rem_low: u8,
+    cosmic_rem_high: u8,
+    cosmic_tau_bits: u32,
+    cosmic_goal_tiers: Option<[u32; 3]>,
+    cosmic_goal_weights_bits: Option<[u32; 4]>,
     model_rev: u64,
     solver_rev: u64,
-}
-
-struct CachedOnlineSolver {
-    engine: ExpertSolverEngine,
-    model_rev: u64,
-    budget_ms: u64,
-    speed_sig: (bool, u32),
-    collectible_goal_mode: CollectibleGoalMode,
-    duty_reserve_penalty_bits: u32,
-    solver: ExpertOnlineSolver,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -540,7 +536,8 @@ pub struct LiveCopilotPipeline {
     session_observed_max_cp: Option<u16>,
     /// Whether the previous frame used an explicit `cfg.pinned_spec`.
     last_used_pinned_spec: bool,
-    cached_solver: Option<CachedOnlineSolver>,
+    solver_pool: DualBoxSolverPool,
+    craft_seed_seq: u64,
     session_machine: CraftSessionMachine,
     /// Pre-terminal `ExpertStateTracker` snapshot captured right before ingesting the 1st
     /// terminal frame that arms `pending_terminal` inside `SessionPhase::Crafting`, so a
@@ -604,7 +601,8 @@ impl LiveCopilotPipeline {
             pending_duty_action_hint: None,
             session_observed_max_cp: None,
             last_used_pinned_spec: false,
-            cached_solver: None,
+            solver_pool: DualBoxSolverPool::new(0x5EED_CAFE_1234_5678),
+            craft_seed_seq: 0,
             session_machine: CraftSessionMachine::new(),
             pre_terminal_tracker_snapshot: None,
             cached_solve: None,
@@ -901,7 +899,7 @@ impl LiveCopilotPipeline {
     fn build_cosmic_mission_ui_snapshot(
         &self,
         enabled: bool,
-        now_ms: u64,
+        _now_ms: u64,
     ) -> CosmicMissionUiSnapshot {
         if !enabled {
             return CosmicMissionUiSnapshot::default();
@@ -909,9 +907,9 @@ impl LiveCopilotPipeline {
         let directive = if self.recipe_initialized
             && let Some(rid) = self.tracker.spec().recipe_id
         {
-            let d =
-                self.cosmic_mission
-                    .craft_directive(rid, self.tracker.spec().max_quality, now_ms);
+            let d = self
+                .cosmic_mission
+                .craft_directive(rid, self.tracker.spec().max_quality);
             d.active.then_some(d)
         } else {
             None
@@ -1320,10 +1318,11 @@ impl LiveCopilotPipeline {
         self.gcd_demoted_for_session
     }
 
-    fn reset_solver_search_cache(&self) {
-        if let Some(entry) = &self.cached_solver {
-            entry.solver.reset_search_cache();
-        }
+    fn reset_solver_search_cache(&mut self) {
+        self.craft_seed_seq = self.craft_seed_seq.wrapping_add(1);
+        let next_seed =
+            0x5EED_CAFE_1234_5678u64 ^ self.craft_seed_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.solver_pool.begin_craft(next_seed);
     }
 
     fn reset_gcd_watchdog(&mut self) {
@@ -3233,7 +3232,7 @@ impl LiveCopilotPipeline {
                     && let Some(rid) = spec_ref.recipe_id
                 {
                     self.cosmic_mission
-                        .craft_directive(rid, spec_ref.max_quality, ts_ms)
+                        .craft_directive(rid, spec_ref.max_quality)
                 } else {
                     CosmicCraftDirective::inactive()
                 }
@@ -3245,59 +3244,90 @@ impl LiveCopilotPipeline {
         };
 
         // 5. Solve with `RL-PUCT` (`ExpertSolverEngine::RlPuct`), gracefully falling back to `HeuristicMcts`.
+        //    When experimental Cosmic Mission mode is active, run timeless DualBox two-slot counterfactual
+        //    scheduling (35%/65% budget split, preserving per-slot persistent trees & seeds).
         let effective_engine = ExpertSolverEngine::default_for_weights(rl_model.is_some());
         let budget_ms = if rl_model.is_some() {
             DEFAULT_RL_SOLVER_BUDGET_MS
         } else {
             DEFAULT_HEURISTIC_SOLVER_BUDGET_MS
         };
-        let cur_spec = self.tracker.spec();
-        let conditions_mask = cur_spec.conditions.source_flag.unwrap_or(0);
-        let eff_tiers = cur_spec.effective_quality_tiers();
-        let eff_weights = cur_spec.effective_utility_weights().as_array();
+        let mut spec_copy = self.tracker.spec().clone();
+        if cosmic_directive.active
+            && let Some(goal) = cosmic_directive.quality_goal
+        {
+            goal.apply_to_spec(&mut spec_copy);
+        }
+        let effective_goal_mode =
+            if cosmic_directive.active && cosmic_directive.quality_goal.is_some() {
+                CollectibleGoalMode::MultiTier
+            } else {
+                cfg.collectible_goal_mode
+            };
+        let duty_action_dualbox = match cosmic_directive.duty_action {
+            Some(CosmicDutyActionKind::StellarSteadyHand) => DualBoxDutyAction::StellarSteadyHand,
+            Some(CosmicDutyActionKind::MaterialMiracle) => DualBoxDutyAction::MaterialMiracle,
+            None => DualBoxDutyAction::None,
+        };
+        let live_pool_charges = if self.cosmic_duty_state.action_kind.is_none()
+            || self.cosmic_duty_state.action_contents_exhausted
+        {
+            0
+        } else {
+            self.cosmic_duty_state.pool_remaining()
+        };
+        let (cosmic_rem_low, cosmic_rem_high, cosmic_eff_tau) = if cosmic_directive.active {
+            let (eff_b_low, eff_b_high, eff_tau) =
+                if let Some(stage_idx) = cosmic_directive.mastery_stage_idx {
+                    self.solver_pool.refine_mastery3_bracket(
+                        stage_idx,
+                        cosmic_directive.pool_charges_at_craft_start,
+                        &spec_copy,
+                        duty_action_dualbox,
+                        rl_model.as_ref(),
+                    )
+                } else {
+                    (
+                        cosmic_directive.b_low,
+                        cosmic_directive.b_high,
+                        cosmic_directive.dualbox_tau,
+                    )
+                };
+            let (rl, rh) = cosmic_directive.effective_step_bracket(
+                Some((eff_b_low, eff_b_high)),
+                self.cosmic_duty_state.used_this_craft,
+                live_pool_charges,
+            );
+            (rl, rh, eff_tau)
+        } else {
+            (0, 0, 0.0)
+        };
+        let conditions_mask = spec_copy.conditions.source_flag.unwrap_or(0);
+        let eff_tiers = spec_copy.effective_quality_tiers();
+        let eff_weights = spec_copy.effective_utility_weights().as_array();
         let effective_duty_usable_for_solver = if cosmic_directive.active {
-            cosmic_directive.allow_duty_action
-                && self.cosmic_duty_state.action_kind.is_some()
-                && !self.cosmic_duty_state.action_contents_exhausted
-                && self.cosmic_duty_state.pool_remaining() > 0
+            cosmic_rem_high > 0
         } else {
             self.cosmic_duty_state.effective_usable()
         };
-        let effective_reserve_penalty = if cosmic_directive.active {
-            cosmic_directive.duty_reserve_penalty
-        } else {
-            0.0
-        };
-        let effective_speed_preference = if cosmic_directive.active
-            && let Some(u) = cosmic_directive.speed_pref_override
-        {
-            SpeedPreferenceMode::Manual(u)
-        } else {
-            cfg.speed_preference
-        };
-        let effective_target_quality_override = if cosmic_directive.active {
-            cosmic_directive.target_quality_override
-        } else {
-            None
-        };
         let cfg_sig = SolveConfigSignature {
-            max_progress: cur_spec.max_progress,
-            max_quality: cur_spec.max_quality,
-            max_durability: cur_spec.max_durability,
-            max_cp: cur_spec.max_cp,
-            base_progress: cur_spec.base_progress,
-            base_quality: cur_spec.base_quality,
-            recipe_level: cur_spec.recipe_level,
+            max_progress: spec_copy.max_progress,
+            max_quality: spec_copy.max_quality,
+            max_durability: spec_copy.max_durability,
+            max_cp: spec_copy.max_cp,
+            base_progress: spec_copy.base_progress,
+            base_quality: spec_copy.base_quality,
+            recipe_level: spec_copy.recipe_level,
             conditions_mask,
-            job_level: cur_spec.job_level,
-            recipe_job_level: cur_spec.recipe_job_level,
-            stellar_steady_hand_charges: cur_spec.stellar_steady_hand_charges,
-            material_miracle_charges: cur_spec.material_miracle_charges,
+            job_level: spec_copy.job_level,
+            recipe_job_level: spec_copy.recipe_job_level,
+            stellar_steady_hand_charges: spec_copy.stellar_steady_hand_charges,
+            material_miracle_charges: spec_copy.material_miracle_charges,
             effective_duty_usable: effective_duty_usable_for_solver,
-            is_expert: cur_spec.is_expert,
-            is_collectable: cur_spec.is_collectable,
-            specialist: cur_spec.specialist,
-            splendorous_good_bonus: cur_spec.splendorous_good_bonus,
+            is_expert: spec_copy.is_expert,
+            is_collectable: spec_copy.is_collectable,
+            specialist: spec_copy.specialist,
+            splendorous_good_bonus: spec_copy.splendorous_good_bonus,
             quality_tiers: eff_tiers,
             utility_weight_bits: [
                 eff_weights[0].to_bits(),
@@ -3306,10 +3336,14 @@ impl LiveCopilotPipeline {
                 eff_weights[3].to_bits(),
             ],
             solver_engine: effective_engine,
-            speed_pref_bits: effective_speed_preference.signature_bits(),
-            collectible_goal_mode: cfg.collectible_goal_mode,
-            duty_reserve_penalty_bits: effective_reserve_penalty.to_bits(),
-            cosmic_target_quality_override: effective_target_quality_override,
+            speed_pref_bits: cfg.speed_preference.signature_bits(),
+            collectible_goal_mode: effective_goal_mode,
+            cosmic_mission_active: cosmic_directive.active,
+            cosmic_rem_low,
+            cosmic_rem_high,
+            cosmic_tau_bits: cosmic_eff_tau.to_bits(),
+            cosmic_goal_tiers: cosmic_directive.quality_goal.map(|g| g.quality_tiers),
+            cosmic_goal_weights_bits: cosmic_directive.quality_goal.map(|g| g.weights_bits()),
             model_rev: cfg.model_rev,
             solver_rev: cfg.solver_rev,
         };
@@ -3321,77 +3355,71 @@ impl LiveCopilotPipeline {
             && (state_changed || self.cached_solve.is_none() || cfg_changed || forced_resolve)
         {
             let raw_state_copy = *self.tracker.state();
-            let mut state_copy = self
-                .cosmic_duty_state
-                .apply_lit_as_1_to_solver_state(raw_state_copy);
-            if cosmic_directive.active {
-                let usable = u8::from(effective_duty_usable_for_solver);
-                match self.cosmic_duty_state.action_kind {
-                    Some(CosmicDutyActionKind::StellarSteadyHand) => {
-                        state_copy.steady_hand_charges = usable;
-                        state_copy.material_miracle_charges = 0;
-                    }
-                    Some(CosmicDutyActionKind::MaterialMiracle) => {
-                        state_copy.material_miracle_charges = usable;
-                        state_copy.steady_hand_charges = 0;
-                    }
-                    None => {}
-                }
-            }
-            let mut spec_copy = self.tracker.spec().clone();
-            if let Some(tq) = effective_target_quality_override {
-                apply_cosmic_target_quality_override(&mut spec_copy, tq);
-            }
             if let Some(cb) = on_solve_start {
-                cb(state_copy.step);
+                cb(raw_state_copy.step);
             }
-            let speed_sig = effective_speed_preference.signature_bits();
-            let pen_bits = effective_reserve_penalty.to_bits();
-            let need_rebuild = !matches!(
-                &self.cached_solver,
-                Some(entry)
-                    if entry.engine == effective_engine
-                        && entry.model_rev == cfg.model_rev
-                        && entry.budget_ms == budget_ms
-                        && entry.speed_sig == speed_sig
-                        && entry.collectible_goal_mode == cfg.collectible_goal_mode
-                        && entry.duty_reserve_penalty_bits == pen_bits
-            );
-            if need_rebuild {
-                self.cached_solver = Some(CachedOnlineSolver {
-                    engine: effective_engine,
-                    model_rev: cfg.model_rev,
-                    budget_ms,
-                    speed_sig,
-                    collectible_goal_mode: cfg.collectible_goal_mode,
-                    duty_reserve_penalty_bits: pen_bits,
-                    solver: ExpertOnlineSolver::with_engine(
+            let chain_final_probs = if cosmic_directive.active
+                && cosmic_directive.use_chain_bellman
+                && cosmic_rem_low < cosmic_rem_high
+                && let Some(final_rid) = cosmic_directive.chain_final_recipe_id
+                && let Some(net) = rl_model.as_ref()
+                && let Some(final_spec) = recipe_spec_from_id(final_rid, &cfg.profile)
+            {
+                Some(self.solver_pool.calibrate_chain_final_probs(
+                    &final_spec,
+                    duty_action_dualbox,
+                    cosmic_directive.chain_final_is_normal_hq,
+                    net,
+                ))
+            } else {
+                None
+            };
+            let cancel_flag = self.stop_flag.as_deref();
+            let solve_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if cosmic_directive.active {
+                    self.solver_pool
+                        .solve_dualbox_step(
+                            &raw_state_copy,
+                            &spec_copy,
+                            duty_action_dualbox,
+                            cosmic_rem_low,
+                            cosmic_rem_high,
+                            cosmic_eff_tau,
+                            chain_final_probs,
+                            effective_engine,
+                            rl_model,
+                            budget_ms,
+                            DEFAULT_SOLVER_THREADS,
+                            3,
+                            cfg.speed_preference,
+                            effective_goal_mode,
+                            cancel_flag,
+                        )
+                        .output
+                } else {
+                    let state_copy = self
+                        .cosmic_duty_state
+                        .apply_lit_as_1_to_solver_state(raw_state_copy);
+                    self.solver_pool.solve_slot(
+                        0,
                         effective_engine,
                         rl_model,
-                        ExpertSolverConfig {
-                            budget_ms,
-                            num_threads: DEFAULT_SOLVER_THREADS,
-                            speed_preference: effective_speed_preference,
-                            collectible_goal_mode: cfg.collectible_goal_mode,
-                            duty_action_reserve_penalty: effective_reserve_penalty,
-                            ..Default::default()
-                        },
-                    ),
-                });
-            }
-            let solver = &self
-                .cached_solver
-                .as_ref()
-                .expect("solver initialized")
-                .solver;
-            let cancel_flag = self.stop_flag.as_deref();
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                solver.solve_with_cancel(&state_copy, &spec_copy, cancel_flag)
-            })) {
+                        budget_ms,
+                        DEFAULT_SOLVER_THREADS,
+                        3,
+                        cfg.speed_preference,
+                        cfg.collectible_goal_mode,
+                        &state_copy,
+                        &spec_copy,
+                        cancel_flag,
+                    )
+                }
+            }));
+            match solve_result {
                 Ok(out) => {
                     if !cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                         self.cached_solve = Some(out);
-                        self.cached_solve_step = Some(state_copy.step);
+                        self.cached_solve_step = Some(raw_state_copy.step);
                         self.last_solve_cfg_sig = Some(cfg_sig);
                         solved_this_frame = true;
                     }
@@ -5781,23 +5809,6 @@ pub(crate) fn resolve_cosmic_notebook_observation_detailed(
         material_self_consistent: nb.material_self_consistent,
         observed_duty_charges: None,
     })
-}
-
-/// Apply an automatic Cosmic mission makeup quality target `target_q < spec.max_quality`
-/// onto a local copy of [`ExpertRecipeSpec`] right at the solver-input boundary.
-pub(crate) fn apply_cosmic_target_quality_override(spec: &mut ExpertRecipeSpec, target_q: u32) {
-    if spec.max_quality == 0 || target_q >= spec.max_quality {
-        return;
-    }
-    if target_q == 0 {
-        spec.target_quality = None;
-        spec.quality_tiers = [0, 0, 0];
-        spec.utility_weights = UtilityWeights::pure_completion();
-    } else {
-        spec.target_quality = Some(target_q);
-        spec.quality_tiers = [target_q, target_q, target_q];
-        spec.utility_weights = UtilityWeights::hard_threshold();
-    }
 }
 
 #[cfg(test)]

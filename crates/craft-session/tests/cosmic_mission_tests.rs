@@ -1,10 +1,11 @@
 use craft_session::{
-    COSMIC_COLLECTABLE_TARGET_SAFETY_MARGIN_PCT, COSMIC_MISSION_IDLE_TIMEOUT_MS,
-    CosmicCraftOutcome, CosmicFallbackReason, CosmicMissionArchetype, CosmicMissionInput,
-    CosmicMissionMachine, CosmicMissionRecipeEntry, CosmicMissionRecord, CosmicMissionState,
-    CosmicNotebookObservation, CosmicRecipeRole, CosmicStarTier, RecipeDatabase,
-    classify_mission_archetype, min_quality_for_target_score,
+    COSMIC_MISSION_IDLE_TIMEOUT_MS, CosmicCraftOutcome, CosmicFallbackReason,
+    CosmicMissionArchetype, CosmicMissionInput, CosmicMissionMachine, CosmicMissionRecipeEntry,
+    CosmicMissionRecord, CosmicMissionState, CosmicNotebookObservation, CosmicRecipeRole,
+    CosmicStarTier, RecipeDatabase, build_collectable_deficit_goal, classify_mission_archetype,
+    min_quality_for_collectable_score, min_quality_for_target_score,
 };
+use craft_sim::UtilityWeights;
 
 fn db() -> std::sync::Arc<RecipeDatabase> {
     RecipeDatabase::embedded()
@@ -96,14 +97,15 @@ fn u1060_dual_box_one_shot_gold_and_two_craft_makeup_target_quality() {
         },
         &db,
     );
-    let d1 = sm.craft_directive(rid, max_q, 5_100);
+    let d1 = sm.craft_directive(rid, max_q);
     assert!(d1.active);
-    assert!(d1.allow_duty_action);
+    assert!(d1.allow_duty_action());
     assert_eq!(
-        d1.duty_reserve_penalty, 0.0,
-        "U1060 Craft #1 goes for 1-craft Gold"
+        (d1.b_low, d1.b_high),
+        (0, 1),
+        "U1060 Craft #1 compares 0 vs 1 charge via DualBox"
     );
-    assert_eq!(d1.target_quality_override, None);
+    assert_eq!(d1.display_target_quality(), None);
 
     sm.handle_input(
         CosmicMissionInput::CraftFinished {
@@ -183,7 +185,7 @@ fn u1060_dual_box_one_shot_gold_and_two_craft_makeup_target_quality() {
     assert_eq!(active.crates_left, 1);
     assert_eq!(active.duty_charges_left, 0);
 
-    // Craft #2 opens: gap is 240 pts -> min_quality_for_target_score(240) = 60% + 3% margin = 63%
+    // Craft #2 opens: gap is 240 pts -> exact CN 7.55 inverse = 60% (300 pts) with multi-tier safety floor
     sm2.handle_input(
         CosmicMissionInput::CraftOpened {
             recipe_id: rid,
@@ -194,16 +196,19 @@ fn u1060_dual_box_one_shot_gold_and_two_craft_makeup_target_quality() {
         },
         &db,
     );
-    let d2 = sm2.craft_directive(rid, max_q, 50_100);
+    let d2 = sm2.craft_directive(rid, max_q);
     assert!(d2.active);
-    assert!(!d2.allow_duty_action);
-    let raw_min_q = min_quality_for_target_score(max_q, &r_entry, 100, 240).expect("min q");
-    let expected_margin = (u64::from(max_q)
-        * u64::from(COSMIC_COLLECTABLE_TARGET_SAFETY_MARGIN_PCT))
-    .div_ceil(100) as u32;
-    let expected_tq = (raw_min_q + expected_margin).min(max_q);
-    assert_eq!(d2.target_quality_override, Some(expected_tq));
+    assert!(!d2.allow_duty_action());
+    assert_eq!((d2.b_low, d2.b_high), (0, 0));
+    let expected_tq = min_quality_for_target_score(max_q, &r_entry, 100, 240).expect("min q");
+    assert_eq!(d2.display_target_quality(), Some(expected_tq));
     assert!(expected_tq < max_q);
+    let g2 = d2.quality_goal.expect("makeup multi-tier goal");
+    assert!(
+        g2.utility_weights[1] > 0.0 && g2.utility_weights[3] > 0.5,
+        "makeup craft must keep lower-tier safety weight instead of pure cliff, got {:?}",
+        g2.utility_weights
+    );
 
     // Finish Craft #2 at expected_tq (63% -> 300 pts) -> 760 + 300 = 1060 >= 1000 Gold!
     sm2.handle_input(
@@ -265,15 +270,14 @@ fn u1067_zero_retry_chain_conserves_on_intermediate_and_releases_on_final() {
         &db,
     );
 
-    // Craft #1 (Intermediate): 1 charge shared with harder Final -> positive reserve penalty!
-    let d_inter = sm.craft_directive(inter.recipe_id, inter_q, 3_100);
+    // Craft #1 (Intermediate): 1 charge shared with harder Final -> DualBox (0, 1) + chain Bellman!
+    let d_inter = sm.craft_directive(inter.recipe_id, inter_q);
     assert!(d_inter.active);
-    assert!(d_inter.allow_duty_action);
-    assert!(
-        d_inter.duty_reserve_penalty > 0.08,
-        "Intermediate must carry positive reserve penalty to save SSH for Final, got {}",
-        d_inter.duty_reserve_penalty
-    );
+    assert!(d_inter.allow_duty_action());
+    assert_eq!((d_inter.b_low, d_inter.b_high), (0, 1));
+    assert!(d_inter.use_chain_bellman);
+    assert_eq!(d_inter.chain_final_recipe_id, Some(fin.recipe_id));
+    assert!(!d_inter.chain_final_is_normal_hq);
 
     // Finish Intermediate cleanly without spending SSH (+80 pts)
     sm.handle_input(
@@ -297,7 +301,7 @@ fn u1067_zero_retry_chain_conserves_on_intermediate_and_releases_on_final() {
     assert_eq!(active.total_intermediates_held(), 1);
     assert_eq!(active.duty_charges_left, 1);
 
-    // Craft #2 (Final): last craft -> reserve_penalty == 0.0!
+    // Craft #2 (Final): last craft -> release all remaining charges `(1, 1)`!
     sm.handle_input(
         CosmicMissionInput::CraftOpened {
             recipe_id: fin.recipe_id,
@@ -308,10 +312,11 @@ fn u1067_zero_retry_chain_conserves_on_intermediate_and_releases_on_final() {
         },
         &db,
     );
-    let d_fin = sm.craft_directive(fin.recipe_id, fin_q, 38_100);
+    let d_fin = sm.craft_directive(fin.recipe_id, fin_q);
     assert!(d_fin.active);
-    assert!(d_fin.allow_duty_action);
-    assert_eq!(d_fin.duty_reserve_penalty, 0.0);
+    assert!(d_fin.allow_duty_action());
+    assert_eq!((d_fin.b_low, d_fin.b_high), (1, 1));
+    assert!(!d_fin.use_chain_bellman);
 
     sm.handle_input(
         CosmicMissionInput::CraftFinished {
@@ -362,10 +367,12 @@ fn u1396_mastery_3stage_recovery_refill_and_stage3_timer_policy() {
         &db,
     );
 
-    // Stage 1 (1.0x): gate craft -> 0 reserve penalty
-    let d_s1 = sm.craft_directive(rid, max_q, 2_100);
+    // Stage 1 (1.0x): timeless DualBox directive (no countdown / no rough time)
+    let d_s1 = sm.craft_directive(rid, max_q);
     assert!(d_s1.active);
-    assert_eq!(d_s1.duty_reserve_penalty, 0.0);
+    assert_eq!(d_s1.mastery_stage_idx, Some(0));
+    assert_eq!(d_s1.pool_charges_at_craft_start, 4);
+    assert!(d_s1.b_low < d_s1.b_high);
 
     // Clear Stage 1 with 100% quality (+1000) spending 2 charges -> triggers Stage 1 recovery (+180s, +2 SSH)!
     sm.handle_input(
@@ -415,8 +422,10 @@ fn u1396_mastery_3stage_recovery_refill_and_stage3_timer_policy() {
         },
         &db,
     );
-    let d_s2 = sm.craft_directive(rid, max_q, 55_100);
-    assert_eq!(d_s2.duty_reserve_penalty, 0.0);
+    let d_s2 = sm.craft_directive(rid, max_q);
+    assert_eq!(d_s2.mastery_stage_idx, Some(1));
+    assert_eq!(d_s2.pool_charges_at_craft_start, 4);
+    assert!(d_s2.b_low < d_s2.b_high);
 
     sm.handle_input(
         CosmicMissionInput::CraftFinished {
@@ -441,19 +450,108 @@ fn u1396_mastery_3stage_recovery_refill_and_stage3_timer_policy() {
     assert_eq!(a2.total_recovered_charges, 8); // 2 + 6
     assert_eq!(a2.duty_charges_left, 8); // 4 - 2 + 6 = 8
 
-    // Stage 3 early (plenty of time left: 240+540 - 103 = 677s => ~12 crafts > 8 charges => positive reserve penalty)
-    let d_s3_early = sm.craft_directive(rid, max_q, 106_000);
-    assert!(d_s3_early.active);
-    assert!(
-        d_s3_early.duty_reserve_penalty > 0.0,
-        "Stage 3 with ~12 crafts remaining and 8 charges should conserve modestly"
+    // Stage 3 (2.0x): purely timeless DualBox directive — independent of elapsed clock
+    sm.handle_input(
+        CosmicMissionInput::CraftOpened {
+            recipe_id: rid,
+            max_quality: max_q,
+            is_opening_step1: true,
+            observed_duty_charges: Some(8),
+            now_ms: 106_000,
+        },
+        &db,
     );
-    assert_eq!(d_s3_early.speed_pref_override, None);
+    let d_s3 = sm.craft_directive(rid, max_q);
+    assert!(d_s3.active);
+    assert_eq!(d_s3.mastery_stage_idx, Some(2));
+    assert_eq!(d_s3.pool_charges_at_craft_start, 8);
+    assert_eq!((d_s3.b_low, d_s3.b_high), (1, 1));
+    // Verify `effective_step_bracket` properly subtracts `used_this_craft` for an NN-refined `(1, 2)` bracket:
+    assert_eq!(d_s3.effective_step_bracket(Some((1, 2)), 0, 8), (1, 2));
+    assert_eq!(d_s3.effective_step_bracket(Some((1, 2)), 1, 7), (0, 1));
+    assert_eq!(d_s3.effective_step_bracket(Some((1, 2)), 2, 6), (0, 0));
+}
 
-    // Stage 3 near end (total 780s, elapsed 740s -> 40s left <= 50s): rush mode!
-    let d_s3_rush = sm.craft_directive(rid, max_q, 2_000 + 740_000);
-    assert_eq!(d_s3_rush.duty_reserve_penalty, 0.0);
-    assert_eq!(d_s3_rush.speed_pref_override, Some(0.85));
+#[test]
+fn u1392_fixed_zero_spare_multi_caps_craft1_protects_silver_and_downgrades_craft2_deficit() {
+    let db = db();
+    let m1392 = db.cosmic_mission(1392).expect("U1392 exists");
+    assert_eq!(
+        m1392.archetype(),
+        CosmicMissionArchetype::FixedZeroSpareMulti
+    );
+    let rid = m1392.recipes[0].recipe_id;
+    let max_q = find_mission_recipe_max_q(&db, rid);
+
+    let mut sm = CosmicMissionMachine::new();
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardClosed { now_ms: 1_000 },
+        &db,
+    );
+    sm.handle_input(
+        CosmicMissionInput::CraftOpened {
+            recipe_id: rid,
+            max_quality: max_q,
+            is_opening_step1: true,
+            observed_duty_charges: Some(2),
+            now_ms: 2_000,
+        },
+        &db,
+    );
+    let d1 = sm.craft_directive(rid, max_q);
+    assert!(d1.active);
+    assert_eq!((d1.b_low, d1.b_high), (0, 1));
+    // After Craft #1 uses 1 SSH, remaining bracket MUST drop to (0, 0) so Craft #1 never steals Craft #2's SSH!
+    assert_eq!(d1.effective_step_bracket(None, 0, 2), (0, 1));
+    assert_eq!(d1.effective_step_bracket(None, 1, 1), (0, 0));
+    let g1 = d1.quality_goal.expect("Craft #1 Silver-protecting goal");
+    assert_eq!(
+        g1.utility_weights,
+        UtilityWeights::multi_tier(0.15, 0.0, 0.85).as_array()
+    );
+    assert_eq!(g1.quality_tiers[2], max_q);
+    assert!(g1.quality_tiers[0] < max_q && g1.quality_tiers[0] > (max_q * 85) / 100);
+
+    // Craft #1 finishes at 95% (900 pts) -> Gold 2000 unreachable, Craft #2 downgrades precisely to Silver 1800 (900 pts = 95%)
+    let q95 = min_quality_for_collectable_score(900, max_q, [50, 60, 85]).expect("q95");
+    sm.handle_input(
+        CosmicMissionInput::CraftFinished {
+            recipe_id: rid,
+            outcome: CosmicCraftOutcome::Completed,
+            final_quality: q95,
+            max_quality: max_q,
+            duty_uses: 1,
+            steps: 18,
+            duration_ms: 40_000,
+            observed_pool_remaining: Some(1),
+            session_id: None,
+            now_ms: 42_000,
+        },
+        &db,
+    );
+    sm.handle_input(
+        CosmicMissionInput::CraftOpened {
+            recipe_id: rid,
+            max_quality: max_q,
+            is_opening_step1: true,
+            observed_duty_charges: Some(1),
+            now_ms: 45_000,
+        },
+        &db,
+    );
+    let d2 = sm.craft_directive(rid, max_q);
+    assert!(d2.active);
+    assert_eq!((d2.b_low, d2.b_high), (1, 1));
+    assert_eq!(d2.display_target_quality(), Some(q95));
+
+    // Also verify build_collectable_deficit_goal pure completion when neither Gold nor Silver is reachable
+    let g_unreach = build_collectable_deficit_goal(max_q, [50, 60, 85], 700, 0, 1800, 2000);
+    assert_eq!(g_unreach.target_quality, None);
+    assert_eq!(
+        g_unreach.utility_weights,
+        UtilityWeights::pure_completion().as_array()
+    );
+    assert_eq!(g_unreach.display_target_quality, Some(0));
 }
 
 #[test]
@@ -483,10 +581,10 @@ fn mid_craft_join_and_ledger_mismatch_fallback_and_auto_recover_on_next_clean_st
             ..
         }
     ));
-    let d_fb = sm.craft_directive(rid, max_q, 10_100);
+    let d_fb = sm.craft_directive(rid, max_q);
     assert!(!d_fb.active);
-    assert_eq!(d_fb.duty_reserve_penalty, 0.0);
-    assert_eq!(d_fb.target_quality_override, None);
+    assert_eq!((d_fb.b_low, d_fb.b_high), (0, 0));
+    assert_eq!(d_fb.display_target_quality(), None);
 
     // 2. Cancelling ArmedFromMissionBoard via ManualFinish returns to Idle, so opening a craft
     //    without re-arming or full notebook falls back cleanly.

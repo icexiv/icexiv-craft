@@ -6832,13 +6832,7 @@ mod tests {
             durability: Some(ValuePair::new(45, 60)),
             ..obs_s1.clone()
         };
-        let p_jit = ingest(
-            &mut pipeline,
-            &worker_cfg,
-            obs_jitter,
-            gcd_bright,
-            1_220,
-        );
+        let p_jit = ingest(&mut pipeline, &worker_cfg, obs_jitter, gcd_bright, 1_220);
         assert!(p_jit.persist_ops.is_empty());
         assert_eq!(
             p_jit.tracked_state.progress, 0,
@@ -6852,13 +6846,7 @@ mod tests {
         assert_eq!(state.config.selected_job, DoHJob::Wvr);
 
         // 3. Misclick non-crafting skill: GCD dim -> bright -> PostGcdSettle sees NO panel change -> 0 DB writes!
-        let p_mis1 = ingest(
-            &mut pipeline,
-            &worker_cfg,
-            obs_s1.clone(),
-            gcd_dim,
-            1_500,
-        );
+        let p_mis1 = ingest(&mut pipeline, &worker_cfg, obs_s1.clone(), gcd_dim, 1_500);
         assert!(p_mis1.casting_transition.is_casting_transition);
         assert!(p_mis1.persist_ops.is_empty());
         let p_mis2 = ingest(
@@ -6900,13 +6888,7 @@ mod tests {
             }),
             ..obs_s1.clone()
         };
-        let _ = ingest(
-            &mut pipeline,
-            &worker_cfg,
-            obs_s1.clone(),
-            gcd_dim,
-            2_200,
-        );
+        let _ = ingest(&mut pipeline, &worker_cfg, obs_s1.clone(), gcd_dim, 2_200);
         let _ = ingest(
             &mut pipeline,
             &worker_cfg,
@@ -6914,13 +6896,7 @@ mod tests {
             gcd_bright,
             2_420,
         );
-        let p_qi = ingest(
-            &mut pipeline,
-            &worker_cfg,
-            obs_s1_qi,
-            gcd_bright,
-            2_640,
-        );
+        let p_qi = ingest(&mut pipeline, &worker_cfg, obs_s1_qi, gcd_bright, 2_640);
         assert_eq!(p_qi.inferred_action, Some(ExpertAction::QuickInnovation));
         assert_eq!(p_qi.inferred_action_confidence, Some(SessConf::Exact));
         state.apply_runtime_sample(p_qi);
@@ -6997,13 +6973,7 @@ mod tests {
             p_m1.persist_ops.is_empty(),
             "MissedGcdSync requires 2 consecutive stable frames"
         );
-        let p_m2 = ingest(
-            &mut pipeline,
-            &worker_cfg,
-            obs_s2,
-            gcd_bright,
-            3_320,
-        );
+        let p_m2 = ingest(&mut pipeline, &worker_cfg, obs_s2, gcd_bright, 3_320);
         assert!(p_m2.casting_transition.missed_gcd_sync);
         assert_eq!(p_m2.inferred_action, Some(ExpertAction::MuscleMemory));
         assert_eq!(p_m2.inferred_action_confidence, Some(SessConf::Exact));
@@ -7033,13 +7003,7 @@ mod tests {
             gcd_bright,
             3_600,
         );
-        let p_jump = ingest(
-            &mut pipeline,
-            &worker_cfg,
-            obs_s4,
-            gcd_bright,
-            3_820,
-        );
+        let p_jump = ingest(&mut pipeline, &worker_cfg, obs_s4, gcd_bright, 3_820);
         assert!(p_jump.casting_transition.missed_gcd_sync);
         assert_eq!(
             p_jump.inferred_action, None,
@@ -7103,13 +7067,7 @@ mod tests {
             window_open: false,
             ..Default::default()
         };
-        let pc = ingest(
-            &mut pipeline,
-            &worker_cfg,
-            obs_closed,
-            None,
-            4_200,
-        );
+        let pc = ingest(&mut pipeline, &worker_cfg, obs_closed, None, 4_200);
         state.apply_runtime_sample(pc);
         assert_eq!(
             state.config.selected_job,
@@ -15196,10 +15154,7 @@ mod tests {
         use ffprofile::GeometryCalibration;
         use runtime::{LiveCopilotPipeline, SharedWorkerConfig};
         use state::AppState;
-        use vision::{
-            ObservedCraftingBuffs, SynthesisObservation, SynthesisWindowRois,
-            ValuePair,
-        };
+        use vision::{ObservedCraftingBuffs, SynthesisObservation, SynthesisWindowRois, ValuePair};
 
         let profile = CrafterProfile {
             level: 100,
@@ -17709,8 +17664,8 @@ mod tests {
             );
             assert!(
                 texts_u1060.iter().any(|t| t.text == "预估 / 目标")
-                    && texts_u1060.iter().any(|t| t.text.contains("(63%)")),
-                "Active U1060 Craft #2 hero card must display explicit makeup quality target (63%) ({theme_slug})"
+                    && texts_u1060.iter().any(|t| t.text.contains("(60%)")),
+                "Active U1060 Craft #2 hero card must display explicit makeup quality target (60%) ({theme_slug})"
             );
             assert!(
                 texts_u1060
@@ -18728,7 +18683,7 @@ mod tests {
 
     #[test]
     fn gearset_dat_edge_triggered_job_auto_switch_respects_manual_override_combat_ignore_and_unsaved_hint()
-    {
+     {
         use crate::state::GearsetUnsyncedReason;
         use ffprofile::{GEARSET_FLAG_EXISTS, GEARSET_INDEX_NONE, GearsetData};
 

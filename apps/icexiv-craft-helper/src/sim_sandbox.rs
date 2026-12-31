@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft_rl::{
-    CollectibleGoalMode, ExpertOnlineSolver, ExpertSolveOutput, ExpertSolverConfig,
+    CollectibleGoalMode, DualBoxDutyAction, DualBoxSolverPool, ExpertSolveOutput,
     ExpertSolverEngine, MlpPolicyValueEvaluator, SpeedPreferenceMode,
 };
 use craft_session::{
@@ -164,16 +164,6 @@ pub struct SimFinishedSession {
     pub total_steps: u16,
 }
 
-struct CachedSimSolver {
-    engine: ExpertSolverEngine,
-    model_ptr: usize,
-    budget_ms: u64,
-    speed_sig: (bool, u32),
-    collectible_goal_mode: CollectibleGoalMode,
-    duty_reserve_penalty_bits: u32,
-    solver: ExpertOnlineSolver,
-}
-
 /// Real local interactive simulator + `ExpertOnlineSolver` driver for `--sim` mode.
 pub struct SimSandbox {
     pub scene: SimScene,
@@ -188,7 +178,8 @@ pub struct SimSandbox {
     pub experimental_cosmic_mission_mode: bool,
     pub cosmic_duty_state: CosmicDutyCraftState,
     pub cosmic_mission: CosmicMissionMachine,
-    cached_solver: Option<CachedSimSolver>,
+    solver_pool: DualBoxSolverPool,
+    active_profile: CrafterProfile,
     chart_points: Vec<ChartPoint>,
     steps_history: Vec<HistoryStep>,
     started_at: i64,
@@ -212,7 +203,8 @@ impl SimSandbox {
             experimental_cosmic_mission_mode: false,
             cosmic_duty_state: CosmicDutyCraftState::default(),
             cosmic_mission: CosmicMissionMachine::new(),
-            cached_solver: None,
+            solver_pool: DualBoxSolverPool::new(0x7550_C4AF_71CE_2026),
+            active_profile: CrafterProfile::default(),
             chart_points: Vec::new(),
             steps_history: Vec::new(),
             started_at: unix_now_secs(),
@@ -250,10 +242,9 @@ impl SimSandbox {
         ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
-    fn reset_solver_search_cache(&self) {
-        if let Some(entry) = &self.cached_solver {
-            entry.solver.reset_search_cache();
-        }
+    fn reset_solver_search_cache(&mut self) {
+        let next_seed = self.next_u64();
+        self.solver_pool.begin_craft(next_seed);
     }
 
     fn init_cosmic_duty_for_spec(&mut self, spec: &ExpertRecipeSpec) {
@@ -277,8 +268,7 @@ impl SimSandbox {
         let Some(rid) = spec.recipe_id else {
             return CosmicCraftDirective::inactive();
         };
-        self.cosmic_mission
-            .craft_directive(rid, spec.max_quality, unix_timestamp_ms())
+        self.cosmic_mission.craft_directive(rid, spec.max_quality)
     }
 
     pub fn finish_cosmic_mission(
@@ -306,87 +296,104 @@ impl SimSandbox {
         budget_ms: u64,
     ) -> ExpertSolveOutput {
         let directive = self.active_cosmic_directive(spec);
-        let mut solver_state = if self.cosmic_duty_state.action_kind.is_some() {
+        let engine = ExpertSolverEngine::default_for_weights(rl_model.is_some());
+        if directive.active {
+            let mut eff_spec = spec.clone();
+            if let Some(goal) = directive.quality_goal {
+                goal.apply_to_spec(&mut eff_spec);
+            }
+            let goal_mode = if directive.quality_goal.is_some() {
+                CollectibleGoalMode::MultiTier
+            } else {
+                self.collectible_goal_mode
+            };
+            let duty_action = match directive.duty_action {
+                Some(CosmicDutyActionKind::StellarSteadyHand) => {
+                    DualBoxDutyAction::StellarSteadyHand
+                }
+                Some(CosmicDutyActionKind::MaterialMiracle) => DualBoxDutyAction::MaterialMiracle,
+                None => DualBoxDutyAction::None,
+            };
+            let live_pool = if self.cosmic_duty_state.action_kind.is_none()
+                || self.cosmic_duty_state.action_contents_exhausted
+            {
+                0
+            } else {
+                self.cosmic_duty_state.pool_remaining()
+            };
+            let (eff_b_low, eff_b_high, eff_tau) =
+                if let Some(stage_idx) = directive.mastery_stage_idx {
+                    self.solver_pool.refine_mastery3_bracket(
+                        stage_idx,
+                        directive.pool_charges_at_craft_start,
+                        &eff_spec,
+                        duty_action,
+                        rl_model.as_ref(),
+                    )
+                } else {
+                    (directive.b_low, directive.b_high, directive.dualbox_tau)
+                };
+            let (rem_low, rem_high) = directive.effective_step_bracket(
+                Some((eff_b_low, eff_b_high)),
+                self.cosmic_duty_state.used_this_craft,
+                live_pool,
+            );
+            let chain_final_probs = if directive.use_chain_bellman
+                && rem_low < rem_high
+                && let Some(final_rid) = directive.chain_final_recipe_id
+                && let Some(net) = rl_model.as_ref()
+                && let Some(final_spec) = recipe_spec_from_id(final_rid, &self.active_profile)
+            {
+                Some(self.solver_pool.calibrate_chain_final_probs(
+                    &final_spec,
+                    duty_action,
+                    directive.chain_final_is_normal_hq,
+                    net,
+                ))
+            } else {
+                None
+            };
+            return self
+                .solver_pool
+                .solve_dualbox_step(
+                    state,
+                    &eff_spec,
+                    duty_action,
+                    rem_low,
+                    rem_high,
+                    eff_tau,
+                    chain_final_probs,
+                    engine,
+                    rl_model,
+                    budget_ms,
+                    crate::runtime::DEFAULT_SOLVER_THREADS,
+                    3,
+                    speed_pref,
+                    goal_mode,
+                    None,
+                )
+                .output;
+        }
+
+        let solver_state = if self.cosmic_duty_state.action_kind.is_some() {
             self.cosmic_duty_state
                 .apply_lit_as_1_to_solver_state(*state)
         } else {
             *state
         };
-        let mut eff_spec = spec.clone();
-        let mut eff_speed = speed_pref;
-        let mut reserve_pen = 0.0f32;
-        if directive.active {
-            reserve_pen = directive.duty_reserve_penalty;
-            if let Some(u) = directive.speed_pref_override {
-                eff_speed = SpeedPreferenceMode::Manual(u);
-            }
-            if let Some(tq) = directive.target_quality_override {
-                crate::runtime::apply_cosmic_target_quality_override(&mut eff_spec, tq);
-            }
-            let usable = u8::from(
-                directive.allow_duty_action
-                    && self.cosmic_duty_state.action_kind.is_some()
-                    && !self.cosmic_duty_state.action_contents_exhausted
-                    && self.cosmic_duty_state.pool_remaining() > 0,
-            );
-            match self.cosmic_duty_state.action_kind {
-                Some(CosmicDutyActionKind::StellarSteadyHand) => {
-                    solver_state.steady_hand_charges = usable;
-                    solver_state.material_miracle_charges = 0;
-                }
-                Some(CosmicDutyActionKind::MaterialMiracle) => {
-                    solver_state.material_miracle_charges = usable;
-                    solver_state.steady_hand_charges = 0;
-                }
-                None => {}
-            }
-        }
-        let engine = ExpertSolverEngine::default_for_weights(rl_model.is_some());
-        let model_ptr = rl_model
-            .as_ref()
-            .map_or(0usize, |m| Arc::as_ptr(m) as usize);
-        let speed_sig = eff_speed.signature_bits();
-        let goal_mode = self.collectible_goal_mode;
-        let pen_bits = reserve_pen.to_bits();
-        let need_rebuild = !matches!(
-            &self.cached_solver,
-            Some(entry)
-                if entry.engine == engine
-                    && entry.model_ptr == model_ptr
-                    && entry.budget_ms == budget_ms
-                    && entry.speed_sig == speed_sig
-                    && entry.collectible_goal_mode == goal_mode
-                    && entry.duty_reserve_penalty_bits == pen_bits
-        );
-        if need_rebuild {
-            let seed = self.next_u64();
-            self.cached_solver = Some(CachedSimSolver {
-                engine,
-                model_ptr,
-                budget_ms,
-                speed_sig,
-                collectible_goal_mode: goal_mode,
-                duty_reserve_penalty_bits: pen_bits,
-                solver: ExpertOnlineSolver::with_engine(
-                    engine,
-                    rl_model,
-                    ExpertSolverConfig {
-                        budget_ms,
-                        num_threads: crate::runtime::DEFAULT_SOLVER_THREADS,
-                        speed_preference: eff_speed,
-                        collectible_goal_mode: goal_mode,
-                        duty_action_reserve_penalty: reserve_pen,
-                        seed,
-                        ..Default::default()
-                    },
-                ),
-            });
-        }
-        self.cached_solver
-            .as_ref()
-            .expect("sim solver initialized")
-            .solver
-            .solve(&solver_state, &eff_spec)
+        self.solver_pool.solve_slot(
+            0,
+            engine,
+            rl_model,
+            budget_ms,
+            crate::runtime::DEFAULT_SOLVER_THREADS,
+            3,
+            speed_pref,
+            self.collectible_goal_mode,
+            &solver_state,
+            spec,
+            None,
+        )
     }
 
     fn step_sim_once(
@@ -442,6 +449,7 @@ impl SimSandbox {
         rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
         speed_pref: SpeedPreferenceMode,
     ) -> SimFrameOutput {
+        self.active_profile = profile.clone();
         self.scene = scene;
         self.hidden_hotbar_actions.clear();
         self.recorded_terminal = false;
@@ -482,6 +490,7 @@ impl SimSandbox {
             SimScene::Complete => {
                 self.recipe_kind = SimRecipeKind::ExpertWaterway;
                 let rollout_profile = ensure_endgame_stats_for_complete_preset(profile);
+                self.active_profile = rollout_profile.clone();
                 let spec =
                     Self::build_recipe_spec(SimRecipeKind::ExpertWaterway, job, &rollout_profile);
                 self.rollout_to_full_complete(spec, rl_model, speed_pref);
@@ -525,6 +534,7 @@ impl SimSandbox {
         let db = RecipeDatabase::global();
         let now = unix_timestamp_ms();
         let rollout_profile = ensure_endgame_stats_for_complete_preset(profile);
+        self.active_profile = rollout_profile.clone();
 
         // Pre-seed 1 completed Gold mission in session history so the left sidebar's collapsible
         // mission group + child craft records can be inspected immediately alongside the active run.
@@ -760,6 +770,7 @@ impl SimSandbox {
         rl_model: Option<Arc<MlpPolicyValueEvaluator>>,
         speed_pref: SpeedPreferenceMode,
     ) -> SimFrameOutput {
+        self.active_profile = profile.clone();
         self.scene = SimScene::Live;
         self.recipe_kind = kind;
         self.hidden_hotbar_actions.clear();

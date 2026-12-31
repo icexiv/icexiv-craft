@@ -1,30 +1,30 @@
-//! Pure, zero-UI Cosmic Exploration mission-level state machine and automatic strategy adapter.
+//! Pure, zero-UI Cosmic Exploration mission-level state machine and timeless DualBox adapter.
 //!
 //! Tracks multi-craft Cosmic Exploration missions end-to-end across all 9 CN 7.55 archetypes
 //! (`1,240` crafting missions), certifies clean starts from `WKSMission` board closure and/or
 //! full-stock `WKSRecipeNotebook` snapshots, falls back cleanly to single-craft defaults on
-//! incomplete/mid-craft joins or inventory mismatches, and emits per-craft solver directives
-//! (`duty_reserve_penalty`, `allow_duty_action`, `target_quality_override`).
+//! incomplete/mid-craft joins or inventory mismatches, and emits timeless DualBox per-craft
+//! solver directives (`(b_low, b_high)`, `dualbox_tau`, chain Bellman metadata, and exact
+//! multi-tier Bronze/Silver/Gold collectable deficit goals — zero countdown or rough timer).
 
+use craft_sim::{ExpertRecipeSpec, UtilityWeights};
 use serde::{Deserialize, Serialize};
 
 use crate::cosmic::{
     CosmicDutyActionKind, CosmicMissionArchetype, CosmicMissionRecipeEntry, CosmicMissionRecord,
     CosmicMissionStage, CosmicRecipeRole, apply_stage_multiplier, max_single_craft_score,
-    min_quality_for_target_score, score_normal_hq, score_single_craft_with_multiplier,
+    score_normal_hq, score_single_craft_with_multiplier,
 };
 use crate::recipe_db::RecipeDatabase;
 
 /// Inactivity timeout after which an open/completed Cosmic mission resets to `Idle` (25 minutes).
 pub const COSMIC_MISSION_IDLE_TIMEOUT_MS: u64 = 25 * 60 * 1_000;
 
-/// Conservative safety margin (percentage points of `max_quality`) added on top of
-/// `min_quality_for_target_score` for collectables in makeup crafts, guarding against any minor
-/// server-side segment curve variance before all collectable Tooltip tables are captured in-game.
-pub const COSMIC_COLLECTABLE_TARGET_SAFETY_MARGIN_PCT: u32 = 3;
-
 /// Maximum number of completed missions retained in memory per session for the sidebar tree view.
 pub const COSMIC_MISSION_HISTORY_LIMIT: usize = 24;
+
+/// Default DualBox spending threshold `tau` on `V(b_high) - V(b_low)`.
+pub const COSMIC_DUALBOX_DEFAULT_TAU: f32 = 0.12;
 
 /// Reason why the mission state machine fell back to standard single-craft mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -391,20 +391,6 @@ impl ActiveCosmicMission {
         }
     }
 
-    /// Rough local elapsed seconds since mission start (low-priority auxiliary timer).
-    pub fn rough_elapsed_secs(&self, now_ms: u64) -> u32 {
-        (now_ms.saturating_sub(self.started_at_ms) / 1_000) as u32
-    }
-
-    /// Rough local remaining seconds for timed missions (incorporates `【超难】` stage time refunds).
-    pub fn rough_remaining_secs(&self, now_ms: u64) -> Option<u32> {
-        if self.time_limit_secs == 0 {
-            return None;
-        }
-        let total = u32::from(self.time_limit_secs) + u32::from(self.total_recovered_time_secs);
-        Some(total.saturating_sub(self.rough_elapsed_secs(now_ms)))
-    }
-
     /// Whether all required deliverables (`todo_mode == 3`) have been completed.
     pub fn all_deliverables_met(&self) -> bool {
         if self.todo_mode != 3 {
@@ -458,9 +444,9 @@ impl ActiveCosmicMission {
         hit_bronze || (self.crates_left == 0 && self.total_intermediates_held() == 0)
     }
 
-    /// Count how many *subsequent* crafts after the current `recipe_id` are expected to still
-    /// need a Cosmic duty action in order to finish the mission cleanly.
-    pub fn future_crafts_needing_charge(&self, current_recipe_id: u32, now_ms: u64) -> u8 {
+    /// Count how many *subsequent* crafts after the current `recipe_id` remain in this mission
+    /// based purely on inventory/deliverables (timeless — never consults elapsed or remaining clock).
+    pub fn future_crafts_after_current(&self, current_recipe_id: u32) -> u8 {
         let cur_role = self
             .recipe_progress(current_recipe_id)
             .map(|r| r.role)
@@ -470,32 +456,29 @@ impl ActiveCosmicMission {
             CosmicMissionArchetype::StandardSingle => 0,
             CosmicMissionArchetype::ZeroRetryChain => {
                 if cur_role == CosmicRecipeRole::Intermediate {
-                    1 // Final craft still ahead!
+                    1
                 } else {
-                    0 // On Final craft -> last craft!
+                    0
                 }
             }
             CosmicMissionArchetype::SpareRetryChain => {
                 if cur_role == CosmicRecipeRole::Intermediate {
-                    // At least the Final craft for this round is ahead.
-                    1
+                    // Current round's Final + any spare supply boxes after this craft.
+                    let spare_after = self.crates_left.saturating_sub(1);
+                    1u16.saturating_add(spare_after).min(u16::from(u8::MAX)) as u8
                 } else {
-                    // Currently on Final craft: if crates remain AND we already have score > 0
-                    // (2nd round makeup) or this is the final crate, 0 future crafts need charges
-                    // because a full 100% finish right now wins Gold immediately!
-                    // Wait: if crates_left > 0 on round 1, we still prefer winning in 1 round,
-                    // but if crates_left == 0 this is strictly the last craft.
-                    0
+                    // On Final craft: `crates_left` holds remaining unused spare supply boxes.
+                    self.crates_left.min(u16::from(u8::MAX)) as u8
                 }
             }
             CosmicMissionArchetype::DualBoxGold1000 => {
-                // Craft #1 goes for 1-craft Gold (1000); Craft #2 is the last crate.
-                0
+                self.crates_left.saturating_sub(1).min(u16::from(u8::MAX)) as u8
             }
             CosmicMissionArchetype::FixedZeroSpareMulti => {
                 if self.todo_mode == 3 {
                     self.remaining_deliverables_needed()
                         .saturating_sub(1)
+                        .min(self.crates_left.saturating_sub(1))
                         .min(u16::from(u8::MAX)) as u8
                 } else {
                     self.crates_left.saturating_sub(1).min(u16::from(u8::MAX)) as u8
@@ -505,9 +488,9 @@ impl ActiveCosmicMission {
                 if self.todo_mode == 3 {
                     self.remaining_deliverables_needed()
                         .saturating_sub(1)
+                        .min(self.crates_left.saturating_sub(1))
                         .min(u16::from(u8::MAX)) as u8
                 } else {
-                    // Need enough remaining crafts to hit Gold; if 1 craft can finish Gold, 0 future.
                     let gap = self.gold_score.saturating_sub(self.estimated_score);
                     let single_max = self
                         .recipe_progress(current_recipe_id)
@@ -522,15 +505,7 @@ impl ActiveCosmicMission {
                 }
             }
             CosmicMissionArchetype::Mastery3Stage => {
-                if self.stage_idx < 2 {
-                    // Gate stages (Stage 1 & Stage 2): prioritize clearing the gate immediately
-                    // to unlock time/charge refunds and higher score multiplier!
-                    0
-                } else {
-                    let rem_secs = self.rough_remaining_secs(now_ms).unwrap_or(180);
-                    let est_total_crafts = (rem_secs / 55).max(1);
-                    est_total_crafts.saturating_sub(1).min(u32::from(u8::MAX)) as u8
-                }
+                self.crates_left.saturating_sub(1).min(u16::from(u8::MAX)) as u8
             }
             CosmicMissionArchetype::DualClass | CosmicMissionArchetype::Emergency => {
                 self.crates_left.saturating_sub(1).min(3) as u8
@@ -630,22 +605,270 @@ impl CosmicMissionState {
     }
 }
 
-/// Automatic per-craft solver directive produced by [`CosmicMissionMachine::craft_directive`].
+/// Per-craft solver quality objective emitted by [`CosmicMissionMachine::craft_directive`].
+///
+/// Replaces single-threshold cliff overrides with exact CN 7.55 multi-tier Bronze/Silver/Gold
+/// deficit goals, Silver-protecting Craft #1 weights (`U1392`), Normal HQ weights (`U31`),
+/// and hard `required_quality` thresholds (`U586`/`U1067`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CosmicQualityGoal {
+    /// Primary target quality (`None` for pure completion or Normal HQ).
+    pub target_quality: Option<u32>,
+    /// 3-tier quality thresholds `[t0, t1, t2]`.
+    pub quality_tiers: [u32; 3],
+    /// Utility weights `[w_hq, w_t0, w_t1, w_t2]` matching [`UtilityWeights::as_array`].
+    pub utility_weights: [f32; 4],
+    /// Reduced display target quality for UI KPI (`Some(0)` = pure completion, `Some(q)` =
+    /// makeup target `< max_quality`, `None` = standard full quality).
+    pub display_target_quality: Option<u32>,
+}
+
+impl CosmicQualityGoal {
+    #[inline]
+    pub fn from_weights(
+        target_quality: Option<u32>,
+        quality_tiers: [u32; 3],
+        weights: UtilityWeights,
+        display_target_quality: Option<u32>,
+    ) -> Self {
+        Self {
+            target_quality,
+            quality_tiers,
+            utility_weights: weights.as_array(),
+            display_target_quality,
+        }
+    }
+
+    /// Apply this quality objective onto a local copy of [`ExpertRecipeSpec`] at the solver boundary.
+    pub fn apply_to_spec(self, spec: &mut ExpertRecipeSpec) {
+        spec.target_quality = self.target_quality;
+        spec.quality_tiers = self.quality_tiers;
+        spec.utility_weights = UtilityWeights {
+            w_hq: self.utility_weights[0],
+            w_tiers: [
+                self.utility_weights[1],
+                self.utility_weights[2],
+                self.utility_weights[3],
+            ],
+        };
+    }
+
+    #[inline]
+    pub fn weights_bits(self) -> [u32; 4] {
+        [
+            self.utility_weights[0].to_bits(),
+            self.utility_weights[1].to_bits(),
+            self.utility_weights[2].to_bits(),
+            self.utility_weights[3].to_bits(),
+        ]
+    }
+}
+
+/// Exact CN 7.55 minimum raw quality `Q` required to achieve at least `need_score` on a
+/// collectable with `refin` (`[low, mid, high]` integer percentages, e.g. `[50, 60, 85]`).
+/// Returns `None` if `need_score > 1000` (unreachable in a single craft).
+pub fn min_quality_for_collectable_score(
+    need_score: u32,
+    max_quality: u32,
+    refin: [u16; 3],
+) -> Option<u32> {
+    if need_score == 0 {
+        return Some(0);
+    }
+    if need_score > 1_000 || max_quality == 0 || refin[2] >= 100 {
+        return None;
+    }
+    let pct_to_q = |pct: u32| -> u32 {
+        ((u64::from(pct.min(100)) * u64::from(max_quality)).div_ceil(100) as u32).min(max_quality)
+    };
+    if need_score <= 100 {
+        return Some(pct_to_q(u32::from(refin[0])));
+    }
+    if need_score <= 300 {
+        return Some(pct_to_q(u32::from(refin[1])));
+    }
+    if need_score <= 700 {
+        return Some(pct_to_q(u32::from(refin[2])));
+    }
+    let high = u32::from(refin[2]);
+    let span = 100 - high;
+    let step = 300 / span;
+    if step == 0 {
+        return Some(max_quality);
+    }
+    let extra_steps = (need_score - 700).div_ceil(step);
+    let pct_need = (high + extra_steps).min(100);
+    Some(pct_to_q(pct_need))
+}
+
+/// Build an exact CN 7.55 multi-tier collectable deficit goal (`Bronze` / `Silver` / `Gold`),
+/// preserving soft lower-tier anchors so the solver never collapses to 0-score crafts when
+/// bad RNG puts the top tier out of reach.
+pub fn build_collectable_deficit_goal(
+    max_quality: u32,
+    refin: [u16; 3],
+    current_score: u32,
+    bronze_score: u32,
+    silver_score: u32,
+    gold_score: u32,
+) -> CosmicQualityGoal {
+    let need_gold = gold_score.saturating_sub(current_score);
+    let need_silver = silver_score.saturating_sub(current_score);
+    let need_bronze = bronze_score.saturating_sub(current_score);
+
+    let q_gold_opt = if gold_score > 0 {
+        min_quality_for_collectable_score(need_gold, max_quality, refin)
+    } else {
+        None
+    };
+    let q_silver_opt = if silver_score > 0 {
+        min_quality_for_collectable_score(need_silver, max_quality, refin)
+    } else {
+        None
+    };
+    let q_bronze_opt = if bronze_score > 0 {
+        min_quality_for_collectable_score(need_bronze, max_quality, refin)
+    } else {
+        Some(0)
+    };
+    let low_floor_q = min_quality_for_collectable_score(100, max_quality, refin).unwrap_or(0);
+
+    match (q_gold_opt, q_silver_opt) {
+        (Some(0), _) => CosmicQualityGoal::from_weights(
+            None,
+            [0, 0, 0],
+            UtilityWeights::pure_completion(),
+            Some(0),
+        ),
+        (Some(qg), Some(qs)) if qs > 0 && qs < qg => {
+            let qb = q_bronze_opt.unwrap_or(0).min(qs);
+            let disp = (qg < max_quality).then_some(qg);
+            if qb > 0 && qb < qs {
+                CosmicQualityGoal::from_weights(
+                    Some(qg),
+                    [qb, qs, qg],
+                    UtilityWeights::multi_tier(0.10, 0.25, 0.65),
+                    disp,
+                )
+            } else {
+                CosmicQualityGoal::from_weights(
+                    Some(qg),
+                    [qs, qs, qg],
+                    UtilityWeights::multi_tier(0.25, 0.0, 0.75),
+                    disp,
+                )
+            }
+        }
+        (Some(qg), _) => {
+            let qb = q_bronze_opt.unwrap_or(0).min(qg);
+            let disp = (qg < max_quality).then_some(qg);
+            if qb > 0 && qb < qg {
+                CosmicQualityGoal::from_weights(
+                    Some(qg),
+                    [qb, qg, qg],
+                    UtilityWeights::multi_tier(0.15, 0.0, 0.85),
+                    disp,
+                )
+            } else if low_floor_q > 0 && low_floor_q < qg {
+                CosmicQualityGoal::from_weights(
+                    Some(qg),
+                    [low_floor_q, qg, qg],
+                    UtilityWeights::multi_tier(0.05, 0.0, 0.95),
+                    disp,
+                )
+            } else {
+                CosmicQualityGoal::from_weights(
+                    Some(qg),
+                    [qg, qg, qg],
+                    UtilityWeights::hard_threshold(),
+                    disp,
+                )
+            }
+        }
+        (None, Some(0)) => CosmicQualityGoal::from_weights(
+            None,
+            [0, 0, 0],
+            UtilityWeights::pure_completion(),
+            Some(0),
+        ),
+        (None, Some(qs)) => {
+            let qb = q_bronze_opt.unwrap_or(0).min(qs);
+            let disp = (qs < max_quality).then_some(qs);
+            if qb > 0 && qb < qs {
+                CosmicQualityGoal::from_weights(
+                    Some(qs),
+                    [qb, qs, qs],
+                    UtilityWeights::multi_tier(0.20, 0.0, 0.80),
+                    disp,
+                )
+            } else if low_floor_q > 0 && low_floor_q < qs {
+                CosmicQualityGoal::from_weights(
+                    Some(qs),
+                    [low_floor_q, qs, qs],
+                    UtilityWeights::multi_tier(0.05, 0.0, 0.95),
+                    disp,
+                )
+            } else {
+                CosmicQualityGoal::from_weights(
+                    Some(qs),
+                    [qs, qs, qs],
+                    UtilityWeights::hard_threshold(),
+                    disp,
+                )
+            }
+        }
+        (None, None) => {
+            if let Some(qb) = q_bronze_opt
+                && qb > 0
+            {
+                let disp = (qb < max_quality).then_some(qb);
+                CosmicQualityGoal::from_weights(
+                    Some(qb),
+                    [qb, qb, qb],
+                    UtilityWeights::hard_threshold(),
+                    disp,
+                )
+            } else {
+                CosmicQualityGoal::from_weights(
+                    None,
+                    [0, 0, 0],
+                    UtilityWeights::pure_completion(),
+                    Some(0),
+                )
+            }
+        }
+    }
+}
+
+/// Automatic per-craft timeless DualBox solver directive produced by
+/// [`CosmicMissionMachine::craft_directive`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CosmicCraftDirective {
     /// `true` iff experimental mission mode is actively governing this craft (`State::Active`).
-    /// When `false`, the caller MUST pass `duty_action_reserve_penalty = 0.0` and
-    /// `target_quality_override = None` (100% original single-craft behavior).
+    /// When `false`, the caller MUST use default single-craft behavior (`cap1-litas1` / manual limit).
     pub active: bool,
-    /// Whether the Cosmic duty action may be used on this craft at all.
-    pub allow_duty_action: bool,
-    /// Non-negative reserve penalty fed to `ExpertSolverConfig::duty_action_reserve_penalty`.
-    /// `0.0` = spend freely; `> 0.0` = save for future crafts unless this craft genuinely needs rescue.
-    pub duty_reserve_penalty: f32,
-    /// Optional reduced quality goal for makeup crafts (e.g. `DualBoxGold1000` Craft #2).
-    pub target_quality_override: Option<u32>,
-    /// Optional manual speed preference override (used only for `Mastery3Stage` Stage 3 final rush).
-    pub speed_pref_override: Option<f32>,
+    /// Active Cosmic duty action kind for this mission (`None` if mission has no duty action).
+    pub duty_action: Option<CosmicDutyActionKind>,
+    /// Lower candidate per-craft charge budget (`save` slot, total uses allowed in this craft).
+    pub b_low: u8,
+    /// Upper candidate per-craft charge budget (`spend` slot, total uses allowed in this craft).
+    pub b_high: u8,
+    /// DualBox spending threshold `tau` on `V(b_high) - V(b_low)` when not using chain Bellman.
+    pub dualbox_tau: f32,
+    /// `true` on chain Intermediate crafts that should use multiplicative Bellman
+    /// (`P_inter(b_high) * F_final(0) > P_inter(b_low) * F_final(1) + 0.01`).
+    pub use_chain_bellman: bool,
+    /// Paired Final recipe ID for zero-shot NN calibration when `use_chain_bellman == true`.
+    pub chain_final_recipe_id: Option<u32>,
+    /// `true` when the paired chain Final is a Normal HQ recipe (`hq_with_full_bonus(0.25)`).
+    pub chain_final_is_normal_hq: bool,
+    /// Set on `Mastery3Stage` crafts (`Some(0 | 1 | 2)`) so the solver pool may refine
+    /// `(b_low, b_high, tau)` once per craft using zero-shot NN calibration (timeless).
+    pub mastery_stage_idx: Option<u8>,
+    /// Mission pool charges at the start of the current craft (invariant across steps of a craft).
+    pub pool_charges_at_craft_start: u8,
+    /// Optional per-craft quality objective adjustment (`None` = keep default recipe spec objective).
+    pub quality_goal: Option<CosmicQualityGoal>,
     /// Compact badge rendered in the right-pane Cosmic Mission strip.
     pub decision_badge_cn: String,
     /// Hover tooltip explaining the automatic scheduling decision.
@@ -657,13 +880,52 @@ impl CosmicCraftDirective {
     pub fn inactive() -> Self {
         Self {
             active: false,
-            allow_duty_action: true,
-            duty_reserve_penalty: 0.0,
-            target_quality_override: None,
-            speed_pref_override: None,
+            duty_action: None,
+            b_low: 0,
+            b_high: 0,
+            dualbox_tau: COSMIC_DUALBOX_DEFAULT_TAU,
+            use_chain_bellman: false,
+            chain_final_recipe_id: None,
+            chain_final_is_normal_hq: false,
+            mastery_stage_idx: None,
+            pool_charges_at_craft_start: 0,
+            quality_goal: None,
             decision_badge_cn: String::new(),
             detail_cn: String::new(),
         }
+    }
+
+    /// Whether this craft permits using at least 1 Cosmic duty charge (`b_high > 0`).
+    #[inline]
+    pub const fn allow_duty_action(&self) -> bool {
+        self.b_high > 0
+    }
+
+    /// Optional reduced display target quality (`Some(0)` = pure completion, `Some(q)` = makeup target).
+    #[inline]
+    pub fn display_target_quality(&self) -> Option<u32> {
+        self.quality_goal.and_then(|g| g.display_target_quality)
+    }
+
+    /// Compute the effective remaining charge bracket `(rem_low, rem_high)` for this step,
+    /// subtracting `used_this_craft` from the craft-level `(b_low, b_high)` budgets and clamping
+    /// by live `pool_remaining` (strictly preventing Craft #1 from stealing Craft #2's charges).
+    #[inline]
+    pub fn effective_step_bracket(
+        &self,
+        override_bracket: Option<(u8, u8)>,
+        used_this_craft: u8,
+        live_pool_remaining: u8,
+    ) -> (u8, u8) {
+        let (b_low, b_high) = override_bracket.unwrap_or((self.b_low, self.b_high));
+        let rem_low = b_low
+            .saturating_sub(used_this_craft)
+            .min(live_pool_remaining);
+        let rem_high = b_high
+            .saturating_sub(used_this_craft)
+            .min(live_pool_remaining)
+            .max(rem_low);
+        (rem_low, rem_high)
     }
 }
 
@@ -1646,15 +1908,11 @@ impl CosmicMissionMachine {
         }
     }
 
-    /// Compute the automatic per-craft solver directive for `(recipe_id, max_quality)` at `now_ms`.
+    /// Compute the automatic timeless DualBox per-craft solver directive for `(recipe_id, max_quality)`.
     ///
     /// Strictly returns [`CosmicCraftDirective::inactive`] whenever `self.state` is not `Active`.
-    pub fn craft_directive(
-        &self,
-        recipe_id: u32,
-        max_quality: u32,
-        now_ms: u64,
-    ) -> CosmicCraftDirective {
+    /// Completely independent of wall-clock countdowns or rough remaining time estimates.
+    pub fn craft_directive(&self, recipe_id: u32, max_quality: u32) -> CosmicCraftDirective {
         let CosmicMissionState::Active(ref m) = self.state else {
             return CosmicCraftDirective::inactive();
         };
@@ -1665,174 +1923,372 @@ impl CosmicMissionMachine {
         let cur_role = entry_opt
             .as_ref()
             .map_or(CosmicRecipeRole::Repeatable, |e| e.role);
-        let has_duty = m.duty_action_kind.is_some();
-        let charges_left = m.duty_charges_left;
-        let future_needing = m.future_crafts_needing_charge(recipe_id, now_ms);
+        let duty_action = m.duty_action_kind;
+        let has_duty = duty_action.is_some();
+        let pool_at_start = m
+            .active_craft
+            .as_ref()
+            .map_or(m.duty_charges_left, |s| s.charges_at_craft_start);
+        let rem = if has_duty { pool_at_start } else { 0 };
+        let future_crafts = m.future_crafts_after_current(recipe_id);
 
-        // 1. Dynamic target quality override for makeup crafts (DualBoxGold1000 Craft #2,
-        //    SpareRetryChain 2nd-round Final, SpareSingleOrMulti makeup).
-        let mut target_quality_override: Option<u32> = None;
-        let mut speed_pref_override: Option<f32> = None;
-
+        // 1. Per-craft quality objective (`CosmicQualityGoal`, exact CN 7.55 multi-tier deficit
+        //    / Silver-protecting Craft #1 / Normal HQ / hard reqQ — never raw cliff hard_threshold).
+        let mut quality_goal: Option<CosmicQualityGoal> = None;
         if let Some(ref entry) = entry_opt
             && max_quality > 0
-            && m.gold_score > 0
-            && m.estimated_score > 0
-            && m.estimated_score < m.gold_score
-            && m.archetype != CosmicMissionArchetype::Mastery3Stage
         {
-            let is_makeup_craft = match m.archetype {
-                CosmicMissionArchetype::DualBoxGold1000 => true,
-                CosmicMissionArchetype::SpareRetryChain => cur_role == CosmicRecipeRole::Final,
-                CosmicMissionArchetype::SpareSingleOrMulti => {
-                    m.remaining_deliverables_needed() <= 1
+            let refin = entry.refin_thresholds.unwrap_or([50, 60, 85]);
+            let low_q = min_quality_for_collectable_score(100, max_quality, refin).unwrap_or(0);
+            let high_q =
+                min_quality_for_collectable_score(700, max_quality, refin).unwrap_or(max_quality);
+
+            match m.archetype {
+                CosmicMissionArchetype::DualBoxGold1000 => {
+                    if entry.is_collectable {
+                        if future_crafts == 0 {
+                            quality_goal = Some(build_collectable_deficit_goal(
+                                max_quality,
+                                refin,
+                                m.estimated_score,
+                                m.bronze_score,
+                                m.silver_score,
+                                m.gold_score,
+                            ));
+                        } else {
+                            // Craft #1: chase 1000 (1-shot Gold) with strong 85% (700pt) safety anchor
+                            // so Craft #2 only needs 60% (300pt) to clinch Gold.
+                            quality_goal = Some(CosmicQualityGoal::from_weights(
+                                Some(max_quality),
+                                [low_q, high_q, max_quality],
+                                UtilityWeights::multi_tier(0.10, 0.30, 0.60),
+                                None,
+                            ));
+                        }
+                    }
                 }
-                _ => false,
-            };
-            if is_makeup_craft {
-                let gap = m.gold_score.saturating_sub(m.estimated_score);
-                if let Some(raw_q) =
-                    min_quality_for_target_score(max_quality, entry, m.stage_multiplier_pct, gap)
-                {
-                    let safe_q = if entry.is_collectable && raw_q > 0 {
-                        // Add conservative +3% margin to guard against minor collectable segment
-                        // curve uncertainty until all Tooltip breakpoints are sampled in-game.
-                        let margin = (u64::from(max_quality)
-                            * u64::from(COSMIC_COLLECTABLE_TARGET_SAFETY_MARGIN_PCT))
-                        .div_ceil(100) as u32;
-                        raw_q.saturating_add(margin).min(max_quality)
+                CosmicMissionArchetype::FixedZeroSpareMulti => {
+                    if entry.is_collectable {
+                        if future_crafts == 0 {
+                            quality_goal = Some(build_collectable_deficit_goal(
+                                max_quality,
+                                refin,
+                                m.estimated_score,
+                                m.bronze_score,
+                                m.silver_score,
+                                m.gold_score,
+                            ));
+                        } else {
+                            // Craft #1 (e.g. U1392): push for 1000 (keeps Gold 2000 alive) while
+                            // protecting 900 (95% quality, preserves Silver 1800) with 0.15 weight.
+                            let q900 = min_quality_for_collectable_score(900, max_quality, refin)
+                                .unwrap_or(high_q);
+                            quality_goal = Some(CosmicQualityGoal::from_weights(
+                                Some(max_quality),
+                                [q900, q900, max_quality],
+                                UtilityWeights::multi_tier(0.15, 0.0, 0.85),
+                                None,
+                            ));
+                        }
+                    }
+                }
+                CosmicMissionArchetype::ZeroRetryChain
+                | CosmicMissionArchetype::SpareRetryChain => {
+                    if cur_role == CosmicRecipeRole::Final {
+                        if entry.is_collectable {
+                            if m.crates_left == 0 {
+                                // Terminal Final craft (Round 2 of U1065): exact Bronze/Silver/Gold deficit.
+                                quality_goal = Some(build_collectable_deficit_goal(
+                                    max_quality,
+                                    refin,
+                                    m.estimated_score,
+                                    m.bronze_score,
+                                    m.silver_score,
+                                    m.gold_score,
+                                ));
+                            } else {
+                                // Round 1 Final of U1065: push for 1000 (1-round Gold 1080), value 85% highly.
+                                quality_goal = Some(CosmicQualityGoal::from_weights(
+                                    Some(max_quality),
+                                    [low_q, high_q, max_quality],
+                                    UtilityWeights::multi_tier(0.10, 0.30, 0.60),
+                                    None,
+                                ));
+                            }
+                        } else if entry.required_quality == 0 && entry.can_be_hq {
+                            // Normal HQ Final (`U31` 36206): +800 HQ / +200 NQ.
+                            quality_goal = Some(CosmicQualityGoal::from_weights(
+                                None,
+                                [max_quality; 3],
+                                UtilityWeights::hq_with_full_bonus(0.25),
+                                None,
+                            ));
+                        } else if entry.required_quality > 0 {
+                            let qt = entry.required_quality.min(max_quality);
+                            quality_goal = Some(CosmicQualityGoal::from_weights(
+                                Some(qt),
+                                [qt; 3],
+                                UtilityWeights::hard_threshold(),
+                                None,
+                            ));
+                        }
+                    } else if entry.required_quality > 0 {
+                        let qt = entry.required_quality.min(max_quality);
+                        quality_goal = Some(CosmicQualityGoal::from_weights(
+                            Some(qt),
+                            [qt; 3],
+                            UtilityWeights::hard_threshold(),
+                            None,
+                        ));
+                    }
+                }
+                CosmicMissionArchetype::Mastery3Stage => {
+                    if entry.is_collectable {
+                        quality_goal = Some(CosmicQualityGoal::from_weights(
+                            Some(max_quality),
+                            [low_q, high_q, max_quality],
+                            UtilityWeights::multi_tier(0.10, 0.40, 0.50),
+                            None,
+                        ));
+                    }
+                }
+                CosmicMissionArchetype::SpareSingleOrMulti => {
+                    if entry.is_collectable
+                        && future_crafts == 0
+                        && m.gold_score > 0
+                        && m.estimated_score > 0
+                    {
+                        quality_goal = Some(build_collectable_deficit_goal(
+                            max_quality,
+                            refin,
+                            m.estimated_score,
+                            m.bronze_score,
+                            m.silver_score,
+                            m.gold_score,
+                        ));
+                    }
+                }
+                CosmicMissionArchetype::StandardSingle
+                | CosmicMissionArchetype::DualClass
+                | CosmicMissionArchetype::Emergency => {}
+            }
+        }
+
+        // 2. Timeless DualBox charge bracket `(b_low, b_high, dualbox_tau)` & chain Bellman metadata.
+        let mut use_chain_bellman = false;
+        let mut chain_final_recipe_id: Option<u32> = None;
+        let mut chain_final_is_normal_hq = false;
+        let mastery_stage_idx =
+            (m.archetype == CosmicMissionArchetype::Mastery3Stage).then_some(m.stage_idx);
+
+        let (b_low, b_high, dualbox_tau) = if rem == 0 {
+            (0u8, 0u8, COSMIC_DUALBOX_DEFAULT_TAU)
+        } else {
+            match m.archetype {
+                CosmicMissionArchetype::StandardSingle => (rem, rem, COSMIC_DUALBOX_DEFAULT_TAU),
+                CosmicMissionArchetype::DualBoxGold1000 => {
+                    if future_crafts == 0 {
+                        (rem, rem, COSMIC_DUALBOX_DEFAULT_TAU)
                     } else {
-                        raw_q.min(max_quality)
-                    };
-                    if safe_q < max_quality {
-                        target_quality_override = Some(safe_q);
+                        (0, rem.min(1), 0.14)
+                    }
+                }
+                CosmicMissionArchetype::FixedZeroSpareMulti => {
+                    if future_crafts == 0 {
+                        (rem, rem, COSMIC_DUALBOX_DEFAULT_TAU)
+                    } else {
+                        // Never allow Craft #1 to steal 2 charges; when every craft already has >= 1
+                        // charge (e.g. U1392: rem=2, future=1), use lower tau=0.06 so Craft #1 keeps
+                        // Gold 2000 alive while handing Craft #2 a bonus charge on lucky openings.
+                        let tau = if rem > future_crafts { 0.06 } else { 0.12 };
+                        (0, rem.min(1), tau)
+                    }
+                }
+                CosmicMissionArchetype::ZeroRetryChain
+                | CosmicMissionArchetype::SpareRetryChain => {
+                    if cur_role == CosmicRecipeRole::Final {
+                        if m.crates_left == 0 {
+                            (rem, rem, COSMIC_DUALBOX_DEFAULT_TAU)
+                        } else {
+                            (0, rem.min(1), COSMIC_DUALBOX_DEFAULT_TAU)
+                        }
+                    } else {
+                        // Intermediate craft: multiplicative Bellman against paired Final recipe.
+                        let spare_boxes_after = m.crates_left.saturating_sub(1);
+                        if spare_boxes_after == 0 && m.estimated_score >= 700 {
+                            // Round 2 intermediate of U1065 after Round 1 scored 700+:
+                            // Final only needs 60% quality, so Intermediate is the bottleneck.
+                            (0, rem.min(1), 0.05)
+                        } else {
+                            if let Some(fin) = m
+                                .recipe_progress
+                                .iter()
+                                .find(|r| r.role == CosmicRecipeRole::Final)
+                            {
+                                use_chain_bellman = true;
+                                chain_final_recipe_id = Some(fin.recipe_id);
+                                chain_final_is_normal_hq = fin.can_be_hq
+                                    && !fin.is_collectable
+                                    && fin.required_quality == 0;
+                            }
+                            let tau = if spare_boxes_after == 0 { 0.20 } else { 0.24 };
+                            (0, rem.min(1), tau)
+                        }
+                    }
+                }
+                CosmicMissionArchetype::Mastery3Stage => {
+                    // Base timeless bracket (refined at craft start via zero-shot NN calibration
+                    // in `DualBoxSolverPool::refine_mastery3_bracket` when RL weights are loaded).
+                    // Never hoards down to 0 when `rem >= 1`.
+                    if rem == 1 {
+                        (1, 1, COSMIC_DUALBOX_DEFAULT_TAU)
+                    } else if m.stage_idx < 2 && rem >= 3 {
+                        (1, 2, 0.08)
+                    } else {
+                        (1, 1, COSMIC_DUALBOX_DEFAULT_TAU)
+                    }
+                }
+                CosmicMissionArchetype::SpareSingleOrMulti => {
+                    if future_crafts == 0 {
+                        (rem, rem, COSMIC_DUALBOX_DEFAULT_TAU)
+                    } else {
+                        let hi = (u32::from(rem) / (1 + u32::from(future_crafts)))
+                            .max(1)
+                            .min(u32::from(rem)) as u8;
+                        (hi.saturating_sub(1), hi, COSMIC_DUALBOX_DEFAULT_TAU)
+                    }
+                }
+                CosmicMissionArchetype::DualClass | CosmicMissionArchetype::Emergency => {
+                    if future_crafts == 0 {
+                        (rem, rem, COSMIC_DUALBOX_DEFAULT_TAU)
+                    } else {
+                        let hi = (u32::from(rem) / (1 + u32::from(future_crafts)))
+                            .max(1)
+                            .min(u32::from(rem)) as u8;
+                        (hi.saturating_sub(1), hi, COSMIC_DUALBOX_DEFAULT_TAU)
                     }
                 }
             }
-        }
+        };
 
-        // 2. Duty action scheduling (`allow_duty_action`, `duty_reserve_penalty`) & badge copy.
-        let mut allow_duty_action = has_duty && charges_left > 0;
-        let mut duty_reserve_penalty = 0.0f32;
-        let decision_badge_cn: String;
-        let detail_cn: String;
-
-        if m.archetype == CosmicMissionArchetype::Mastery3Stage {
+        // 3. Plain, stable UI badge & tooltip copy (no countdown estimates, no jargon).
+        let disp_tq = quality_goal.and_then(|g| g.display_target_quality);
+        let (decision_badge_cn, detail_cn) = if m.archetype == CosmicMissionArchetype::Mastery3Stage
+        {
             if m.stage_idx < 2 {
-                // Stage 1 / Stage 2 gate: zero reserve penalty — spend freely to guarantee
-                // 100% gate clear and immediately claim time/charge refunds + 1.5x/2.0x multiplier.
-                duty_reserve_penalty = 0.0;
-                decision_badge_cn = format!("阶段{}门禁 · 冲满品", m.stage_idx + 1);
-                detail_cn = format!(
-                    "当前处于超难第 {} 阶段（{:.1}×），放开任务技能优先一发过段拿时间与次数返还",
-                    m.stage_idx + 1,
-                    f32::from(m.stage_multiplier_pct) / 100.0
-                );
-            } else {
-                // Stage 3 (`2.0x` unbounded): allocate charges dynamically by rough remaining time.
-                let rem_secs = m.rough_remaining_secs(now_ms).unwrap_or(180);
-                if rem_secs <= 50 {
-                    duty_reserve_penalty = 0.0;
-                    speed_pref_override = Some(0.85);
-                    decision_badge_cn = "尾炉提速 · 收尾".to_string();
-                    detail_cn =
-                        format!("本地估算剩余约 {rem_secs}s，放开技能并切入提速收尾避免超时作废");
-                } else if !allow_duty_action {
-                    decision_badge_cn = "2.0× · 无余量".to_string();
-                    detail_cn = "任务技能次数已用尽，按常规最优继续刷分".to_string();
-                } else if charges_left > future_needing {
-                    duty_reserve_penalty = 0.0;
-                    decision_badge_cn = "2.0× · 放开".to_string();
-                    detail_cn = format!(
-                        "本地估算剩余约 {rem_secs}s（约 {} 炉），技能余量充裕（余 {charges_left}）",
-                        usize::from(future_needing) + 1
-                    );
+                if !has_duty || m.duty_charges_left == 0 {
+                    (
+                        format!("阶段{} · 无余量", m.stage_idx + 1),
+                        format!(
+                            "当前处于超难第 {} 阶段（{:.1}×），任务技能次数已用尽",
+                            m.stage_idx + 1,
+                            f32::from(m.stage_multiplier_pct) / 100.0
+                        ),
+                    )
                 } else {
-                    let scarcity = f32::from(future_needing) / f32::from(charges_left.max(1));
-                    duty_reserve_penalty = (0.06 * scarcity).clamp(0.05, 0.18);
-                    decision_badge_cn = "2.0× · 留备".to_string();
-                    detail_cn = format!(
-                        "本地估算剩余约 {rem_secs}s（约 {} 炉），余 {charges_left} 次技能，保留代价 {:.2}（顺手省、危急救）",
-                        usize::from(future_needing) + 1,
-                        duty_reserve_penalty
-                    );
+                    (
+                        format!("阶段{} · 自动权衡", m.stage_idx + 1),
+                        format!(
+                            "当前处于超难第 {} 阶段（{:.1}×，池余 {} 次），每步对比留/用收益按需过段，避免高配空耗工次",
+                            m.stage_idx + 1,
+                            f32::from(m.stage_multiplier_pct) / 100.0,
+                            m.duty_charges_left
+                        ),
+                    )
                 }
+            } else if !has_duty || m.duty_charges_left == 0 {
+                (
+                    "2.0× · 无余量".to_string(),
+                    "任务技能次数已用尽，按常规最优继续刷分".to_string(),
+                )
+            } else {
+                (
+                    "2.0× · 自动权衡".to_string(),
+                    format!(
+                        "当前处于 2.0× 刷分阶段（池余 {} 次），每步实时对比留/用收益自动分配",
+                        m.duty_charges_left
+                    ),
+                )
             }
-        } else if let Some(tq) = target_quality_override {
-            let pct = if max_quality > 0 {
-                ((u64::from(tq) * 100) / u64::from(max_quality)) as u32
+        } else if let Some(tq) = disp_tq {
+            if tq == 0 {
+                (
+                    "补分 · 完工达标".to_string(),
+                    "当前得分已满足本炉目标档位，安全完工即可".to_string(),
+                )
             } else {
-                0
-            };
-            // On low-bar makeup crafts (`<= 65%` target quality), save or forbid duty action if
-            // more crates remain, or apply high reserve penalty so we don't waste it needlessly.
-            if allow_duty_action && pct <= 65 && future_needing > 0 {
-                allow_duty_action = false;
-            } else if allow_duty_action && pct <= 65 {
-                // Even on the last crate, a light penalty keeps the solver from clicking SSH on a
-                // trivial 55%-60% makeup craft unless durability/CP genuinely needs rescue.
-                duty_reserve_penalty = 0.12;
+                let pct = if max_quality > 0 {
+                    ((u64::from(tq) * 100) / u64::from(max_quality)).min(99)
+                } else {
+                    0
+                };
+                (
+                    format!("补分目标 {pct}%"),
+                    format!(
+                        "已按当前得分反算本炉分层补分目标（主目标 {tq}/{max_quality}），并保留低档保底权重"
+                    ),
+                )
             }
-            decision_badge_cn = if tq == 0 {
-                "补分 · 完工即金".to_string()
+        } else if m.archetype == CosmicMissionArchetype::DualBoxGold1000 && future_crafts > 0 {
+            if m.duty_charges_left > 0 {
+                (
+                    "首炉冲金 · 比价".to_string(),
+                    "双箱冲 1000 分任务：第 1 炉最多用 1 次技能，顺手可省则留给第 2 炉".to_string(),
+                )
             } else {
-                format!("补分目标 {pct}%")
-            };
-            detail_cn = format!(
-                "距金星还差 {} 分，已将本炉目标品质调整为 {tq}/{max_quality}（含保守余量）",
-                m.gold_score.saturating_sub(m.estimated_score)
-            );
-        } else if m.archetype == CosmicMissionArchetype::DualBoxGold1000 && m.estimated_score == 0 {
-            duty_reserve_penalty = 0.0;
-            decision_badge_cn = if allow_duty_action {
-                "首炉冲金 · 放开".to_string()
-            } else {
-                "首炉冲金".to_string()
-            };
-            detail_cn =
-                "双箱冲 1000 分任务：第 1 炉满品即可一发金星省掉第 2 炉，放开技能".to_string();
+                (
+                    "首炉冲金".to_string(),
+                    "双箱冲 1000 分任务：第 1 炉满品即可一发金星省掉第 2 炉".to_string(),
+                )
+            }
         } else if !has_duty {
-            decision_badge_cn = if future_needing == 0 {
-                "最后一炉".to_string()
-            } else {
-                "自动追踪中".to_string()
-            };
-            detail_cn = "当前任务无宇宙任务技能，按整场任务自动追踪评分与补给".to_string();
-        } else if !allow_duty_action {
-            decision_badge_cn = "技能已耗尽".to_string();
-            detail_cn = "整场任务技能池余量为 0".to_string();
-        } else if future_needing == 0 {
-            duty_reserve_penalty = 0.0;
-            decision_badge_cn = "最后一炉 · 放开".to_string();
-            detail_cn = format!("本炉为最后关键炉，放开使用剩余 {charges_left} 次技能");
-        } else if charges_left > future_needing {
-            duty_reserve_penalty = 0.0;
-            decision_badge_cn = "余量充裕 · 放开".to_string();
-            detail_cn = format!(
-                "剩余 {charges_left} 次技能多于后续 {future_needing} 炉需求，本炉不设保留代价"
-            );
+            (
+                if future_crafts == 0 {
+                    "最后一炉".to_string()
+                } else {
+                    "自动追踪中".to_string()
+                },
+                "当前任务无宇宙任务技能，按整场任务自动追踪评分与补给".to_string(),
+            )
+        } else if m.duty_charges_left == 0 {
+            (
+                "技能已耗尽".to_string(),
+                "整场任务技能池余量为 0".to_string(),
+            )
+        } else if use_chain_bellman {
+            (
+                "半成品 · 留备比价".to_string(),
+                "每步结合后续成品预估达标率对比留/用收益，半成品顺手时优先留给成品".to_string(),
+            )
+        } else if b_low == b_high {
+            (
+                "末炉 · 全放开".to_string(),
+                format!(
+                    "本炉为最后关键炉，放开使用剩余 {} 次任务技能",
+                    m.duty_charges_left
+                ),
+            )
         } else {
-            // Finite shared charges (`charges_left <= future_needing`): apply reserve penalty so
-            // the solver automatically conserves on smooth crafts and rescues bad-RNG crafts!
-            let scarcity = f32::from(future_needing) / f32::from(charges_left.max(1));
-            duty_reserve_penalty = if cur_role == CosmicRecipeRole::Intermediate {
-                (0.14 * scarcity.sqrt()).clamp(0.12, 0.22)
-            } else {
-                (0.08 * scarcity).clamp(0.06, 0.20)
-            };
-            decision_badge_cn = "自动调度 · 留备".to_string();
-            detail_cn = format!(
-                "后续尚需约 {future_needing} 炉共享余 {charges_left} 次技能，保留代价 {:.2}（顺手省、危急救）",
-                duty_reserve_penalty
-            );
-        }
+            (
+                format!("双路比价 {b_low}/{b_high}"),
+                format!(
+                    "每步实时对比本炉用 {b_low} 次与 {b_high} 次任务技能的收益，按需决定是否交出"
+                ),
+            )
+        };
 
         CosmicCraftDirective {
             active: true,
-            allow_duty_action,
-            duty_reserve_penalty,
-            target_quality_override,
-            speed_pref_override,
+            duty_action,
+            b_low,
+            b_high,
+            dualbox_tau,
+            use_chain_bellman,
+            chain_final_recipe_id,
+            chain_final_is_normal_hq,
+            mastery_stage_idx,
+            pool_charges_at_craft_start: pool_at_start,
+            quality_goal,
             decision_badge_cn,
             detail_cn,
         }

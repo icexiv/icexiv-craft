@@ -263,11 +263,9 @@ fn cosmic_mission_strip_card(
                             if let Some(ref dir) = snap.directive
                                 && !dir.decision_badge_cn.is_empty()
                             {
-                                let (fg, bg) = if dir.target_quality_override.is_some()
-                                    || dir.speed_pref_override.is_some()
-                                {
+                                let (fg, bg) = if dir.display_target_quality().is_some() {
                                     (p.progress, p.progress_soft)
-                                } else if dir.duty_reserve_penalty > 0.0 {
+                                } else if dir.b_low < dir.b_high {
                                     (p.winrate, p.winrate_soft)
                                 } else {
                                     (p.accent_text, p.accent_soft)
@@ -1344,7 +1342,7 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                                     .cosmic_mission
                                     .directive
                                     .as_ref()
-                                    .and_then(|d| d.target_quality_override)
+                                    .and_then(|d| d.display_target_quality())
                                     .filter(|&tq| tq < state.live.quality.max)
                             } else {
                                 None
@@ -1619,7 +1617,7 @@ fn decision_card(ui: &mut egui::Ui, state: &AppState, p: Palette, actions: &mut 
                         .cosmic_mission
                         .directive
                         .as_ref()
-                        .and_then(|d| d.target_quality_override)
+                        .and_then(|d| d.display_target_quality())
                         .is_some_and(|tq| tq < state.live.quality.max);
                 ui.add_space(1.0);
                 ui.allocate_ui_with_layout(
@@ -1743,7 +1741,7 @@ fn render_cosmic_duty_limit_row(
                     ..Default::default()
                 };
                 pill_badge(ui, "任务模式自动调度", p.text_secondary, p.surface_alt).on_hover_text(
-                    "当前处于宇宙探索任务级模式，已自动接管本炉技能保留代价与放行策略（回退单炉或关闭实验开关后恢复手动单炉限制）",
+                    "当前处于宇宙探索任务级模式，每步双路比价自动分配本炉技能次数（回退单炉或关闭实验开关后恢复手动单炉限制）",
                 );
 
                 let active_m = state.live.cosmic_mission.state.active();
@@ -1762,7 +1760,7 @@ fn render_cosmic_duty_limit_row(
                     .cosmic_mission
                     .directive
                     .as_ref()
-                    .is_none_or(|d| d.allow_duty_action);
+                    .is_none_or(|d| d.allow_duty_action());
                 let pool_desc = match pool_obs {
                     Some(0) => format!("游戏内实际充能 0/{pool_max}（已耗尽）"),
                     Some(rem) => format!("游戏内实际充能 {rem}/{pool_max}"),

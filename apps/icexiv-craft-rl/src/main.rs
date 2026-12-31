@@ -3,7 +3,7 @@
 use std::env;
 use std::path::PathBuf;
 
-use craft_rl::ExpertSolverEngine;
+use craft_rl::{AfterstateActivation, AfterstateSearchMode, ExpertSolverEngine};
 use craft_session::recipe_db::RecipeDatabase;
 use icexiv_craft_rl::actor_v1::{
     ActorV1Config, ActorV1Oracle, BcTeacherConfig, ChancePuctConfig, PpoRolloutConfig,
@@ -11,6 +11,7 @@ use icexiv_craft_rl::actor_v1::{
     run_reanalyze_trajectories_with_u_search_min, run_refresh_shard_values_only,
     run_val_ood_v1_eval_with_options, run_val_ood_v1_prod_eval,
 };
+use icexiv_craft_rl::avi_v2::{AviTrainConfig, run_avi_train};
 use icexiv_craft_rl::azppo::read_ppo_file;
 use icexiv_craft_rl::azshard::read_shard_file;
 use icexiv_craft_rl::bench_solvers::run_bench_solvers;
@@ -18,6 +19,9 @@ use icexiv_craft_rl::eval::run_dual_env_eval;
 use icexiv_craft_rl::metrics::StepCostMode;
 use icexiv_craft_rl::perf_bench::run_perf_bench;
 use icexiv_craft_rl::train::{TrainConfig, run_train};
+use icexiv_craft_rl::val_ood_v2_afterstate::{
+    ValOodV2AfterstateConfig, run_bench_v2_afterstate, run_val_ood_v2_afterstate,
+};
 
 const DEFAULT_WEIGHTS: &str = "artifacts/v1/craft-rl-v1.bin";
 
@@ -157,6 +161,49 @@ fn print_usage() {
     --batch-size <B>        Cross-episode ICXV lockstep micro-batch size, 1..=8 (default: 8)
     --seed <S>              RNG seed (default: 20261227)
     --out-json <FILE>       Optional JSON report output path
+
+  icexiv-craft-rl train-v2-afterstate [options]
+    Single-stage pure-CPU 1-ply exact Bellman + TD(lambda) AVI trainer for v2-afterstate NNUE
+    (367 -> 256 -> 32 -> 32 -> 2, zero-leakage curriculum_v1).
+    --activation <relu|screlu>  Hidden activation (relu = Exp B1, screlu = Exp B2, default: relu)
+    --rounds <N>            Total AVI rounds (default: 200)
+    --episodes-per-round <N> Self-play episodes per round (default: 256)
+    --sgd-steps <N>         Adam SGD steps per round (default: 64)
+    --batch-size <N>        Minibatch size (default: 256)
+    --buffer-size <N>       Ring replay buffer capacity (default: 200000)
+    --lr-start <F>          Initial learning rate (default: 1.5e-3)
+    --lr-end <F>            Final exponential-decay learning rate (default: 1e-4)
+    --lambda-start <F>      Initial TD(lambda) (default: 0.95)
+    --lambda-end <F>        Final TD(lambda) (default: 0.70)
+    --eps-start <F>         Initial epsilon-greedy exploration (default: 0.20)
+    --eps-end <F>           Final epsilon-greedy exploration (default: 0.04)
+    --max-steps <N>         Episode max-steps truncation cap (default: 85)
+    --threads <N>           CPU threads, 1..=64 (default: 8)
+    --seed <S>              RNG seed (default: 20261231)
+    --init-weights <FILE>   Optional .axv2 checkpoint to resume from
+    --out <FILE>            Output .axv2 checkpoint path
+    --metrics <FILE>        Optional JSONL metrics log path
+
+  icexiv-craft-rl val-ood-v2-afterstate [options]
+    Evaluate a v2-afterstate .axv2 checkpoint on the frozen 530-episode val_ood_v1 suite
+    using either B-Expectimax or B-Deep sharing the exact same NNUE value net.
+    --weights <FILE>        Experimental .axv2 checkpoint path (required)
+    --search <expectimax|afterstate-deep>  Search engine mode (default: expectimax)
+    --budget-ms <MS>        Per-step wall-clock budget in ms (default: 20)
+    --width <W>             B-Expectimax high-entropy candidate width (default: 12)
+    --selective-top-k <K>   B-Expectimax selective 3-ply top-K count (default: 4)
+    --deep-width <W>        B-Deep interior candidate width (default: 10)
+    --deep-c-ucb <F>        B-Deep UCB exploration constant (default: 0.35)
+    --threads <N>           Episode worker threads (default: 1 for uncontended wall-clock/RSS)
+    --max-episodes <N>      Optional prefix cap for quick smoke checks (default: 530)
+    --out-json <FILE>       Optional ValOodReport JSON output path
+
+  icexiv-craft-rl bench-v2-afterstate [options]
+    Microbenchmark single-leaf NNUE latency (us), B-Expectimax vs B-Deep per-step latency,
+    parameter count, FP32 size, and Peak RSS.
+    --weights <FILE>        Experimental .axv2 checkpoint path (required)
+    --budget-ms <MS>        Per-step search budget in ms (default: 20)
+    --width <W>             B-Expectimax candidate width (default: 12)
 "
     );
 }
@@ -1041,6 +1088,251 @@ fn run_ppo_rollout_v1_cmd(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_train_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
+    let mut cfg = AviTrainConfig::default();
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--activation" => {
+                cfg.activation = AfterstateActivation::parse(next_val(args, &mut i, key)?)?;
+            }
+            "--rounds" => {
+                cfg.rounds = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--episodes-per-round" | "--episodes" => {
+                cfg.episodes_per_round = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--sgd-steps" | "--sgd" => {
+                cfg.sgd_steps_per_round = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--batch-size" => {
+                cfg.batch_size = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--buffer-size" => {
+                cfg.buffer_capacity = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--lr-start" => {
+                cfg.lr_start = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--lr-end" => {
+                cfg.lr_end = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--lambda-start" => {
+                cfg.lambda_start = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--lambda-end" => {
+                cfg.lambda_end = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--eps-start" => {
+                cfg.eps_start = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--eps-end" => {
+                cfg.eps_end = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--max-steps" => {
+                cfg.max_steps = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--threads" => {
+                cfg.num_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--seed" => {
+                cfg.seed = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--init-weights" => {
+                cfg.init_weights = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--out" => cfg.output_path = PathBuf::from(next_val(args, &mut i, key)?),
+            "--metrics" => cfg.metrics_path = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            other => return Err(format!("unknown train-v2-afterstate argument: {other}")),
+        }
+        i += 1;
+    }
+
+    cfg.num_threads = cfg.num_threads.clamp(1, 64);
+    println!(
+        "train-v2-afterstate: act={} rounds={} eps/round={} sgd/round={} batch={} buf={} threads={} lr={:.2e}->{:.2e} lam={:.2}->{:.2} out={}",
+        cfg.activation.name(),
+        cfg.rounds,
+        cfg.episodes_per_round,
+        cfg.sgd_steps_per_round,
+        cfg.batch_size,
+        cfg.buffer_capacity,
+        cfg.num_threads,
+        cfg.lr_start,
+        cfg.lr_end,
+        cfg.lambda_start,
+        cfg.lambda_end,
+        cfg.output_path.display(),
+    );
+    let summary = run_avi_train(&cfg)?;
+    println!(
+        "train-v2-afterstate done -> {} | episodes={} | sgd_steps={} | wall={:.2}s",
+        cfg.output_path.display(),
+        summary.total_episodes,
+        summary.total_sgd_steps,
+        summary.wall_secs,
+    );
+    Ok(())
+}
+
+fn run_val_ood_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
+    let mut weights_path: Option<PathBuf> = None;
+    let mut cfg = ValOodV2AfterstateConfig::default();
+    let mut out_json: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--weights" | "--model" => {
+                weights_path = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--search" => {
+                cfg.search_mode = AfterstateSearchMode::parse(next_val(args, &mut i, key)?)?;
+            }
+            "--budget-ms" => {
+                cfg.budget_ms = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--width" => {
+                cfg.width = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--selective-top-k" => {
+                cfg.selective_top_k = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--deep-width" => {
+                cfg.deep_interior_width = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--deep-c-ucb" => {
+                cfg.deep_c_ucb = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--threads" => {
+                cfg.num_threads = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--max-episodes" => {
+                let n: usize = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?;
+                cfg.max_episodes = Some(n.max(1));
+            }
+            "--out-json" => out_json = Some(PathBuf::from(next_val(args, &mut i, key)?)),
+            other => return Err(format!("unknown val-ood-v2-afterstate argument: {other}")),
+        }
+        i += 1;
+    }
+
+    let wp = weights_path
+        .as_deref()
+        .ok_or_else(|| "val-ood-v2-afterstate requires --weights <FILE>".to_string())?;
+    cfg.num_threads = cfg.num_threads.clamp(1, 64);
+    println!(
+        "val-ood-v2-afterstate: weights={} | search={} | budget_ms={} | width={} | threads={}",
+        wp.display(),
+        cfg.search_mode.name(),
+        cfg.budget_ms,
+        cfg.width,
+        cfg.num_threads,
+    );
+    let report = run_val_ood_v2_afterstate(wp, &cfg)?;
+    print!("{}", report.format_table());
+    if let Some(jp) = out_json {
+        if let Some(parent) = jp.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        std::fs::write(&jp, json).map_err(|e| e.to_string())?;
+        println!(
+            "Saved val-ood-v2-afterstate JSON report to {}",
+            jp.display()
+        );
+    }
+    Ok(())
+}
+
+fn run_bench_v2_afterstate_cmd(args: &[String]) -> Result<(), String> {
+    let mut weights_path: Option<PathBuf> = None;
+    let mut budget_ms = 20u64;
+    let mut width = 12usize;
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "--weights" | "--model" => {
+                weights_path = Some(PathBuf::from(next_val(args, &mut i, key)?))
+            }
+            "--budget-ms" => {
+                budget_ms = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--width" => {
+                width = next_val(args, &mut i, key)?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            other => return Err(format!("unknown bench-v2-afterstate argument: {other}")),
+        }
+        i += 1;
+    }
+    let wp = weights_path
+        .as_deref()
+        .ok_or_else(|| "bench-v2-afterstate requires --weights <FILE>".to_string())?;
+    run_bench_v2_afterstate(wp, budget_ms, width)
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -1058,6 +1350,9 @@ fn main() {
         "bc-teacher-v1" => run_bc_teacher_v1_cmd(&args[1..]),
         "ppo-rollout-v1" => run_ppo_rollout_v1_cmd(&args[1..]),
         "val-ood-v1" => run_val_ood_v1_cmd(&args[1..]),
+        "train-v2-afterstate" => run_train_v2_afterstate_cmd(&args[1..]),
+        "val-ood-v2-afterstate" => run_val_ood_v2_afterstate_cmd(&args[1..]),
+        "bench-v2-afterstate" => run_bench_v2_afterstate_cmd(&args[1..]),
         "-h" | "--help" => {
             print_usage();
             Ok(())

@@ -5,14 +5,40 @@
 //! - Online `SH-Det` & `PUCT` search solver ([`ExpertOnlineSolver`])
 //! - Pure `ModelManifest` v1 schema, tiered `vX` / `vX-MMDD` / `vX.Y` / `vX.Y-MMDD` version & `model-*` tag validation
 
+pub mod afterstate_search;
+pub mod afterstate_v2;
 pub mod features_v1;
+pub mod features_v2_afterstate;
 pub mod finish_oracle;
 pub mod icxv;
 pub mod manifest;
 pub mod model_v1;
 pub mod neural;
+pub mod nnue_v2;
 pub mod simd_ops;
 pub mod solver;
+
+pub use afterstate_search::{
+    AfterstateActionEval, AfterstateSearchConfig, AfterstateSearchMode, AfterstateSolveOutput,
+    AfterstateSolver, ValuePair, eval_action_1ply, eval_afterstate_nnue, eval_state_1ply_best,
+    filter_legal_actions_into, hard_threshold_required_quality, is_under_req_q_early_finish,
+};
+pub use afterstate_v2::{
+    AfterstateBranch, AfterstateV2, NextOrbMode, apply_zero_step_free_action,
+    count_active_orb_outcomes, expand_action_afterstates_into, is_zero_step_free_action,
+};
+pub use features_v2_afterstate::{
+    AFTERSTATE_DYNAMIC_DIM, AFTERSTATE_FEATURE_DIM, AFTERSTATE_STATIC_DIM, AfterstateStaticContext,
+    DynamicSparseFeatures, MAX_DYNAMIC_NONZEROS, MAX_STATIC_NONZEROS, MAX_TOTAL_NONZEROS,
+    OFF_DYN_SENTINELS, SparseFeature, StaticSparseFeatures, UNLOCK_LEVEL_MANIP_INDEX,
+    UNLOCK_LEVELS_35, condition_index_11, encode_afterstate_dense, encode_afterstate_dynamic,
+};
+pub use nnue_v2::{
+    AXV2_FORMAT_VERSION, AXV2_MAGIC, AfterstateActivation, AfterstateNnue, AfterstateNnueGrads,
+    AfterstateValue, Axv2Metadata, ForwardCache, INITIAL_SECONDS_BIAS, NNUE_FP32_BYTES,
+    NNUE_H1_DIM, NNUE_H2_DIM, NNUE_H3_DIM, NNUE_IN_DIM, NNUE_MIN_SECONDS, NNUE_OUT_DIM,
+    NNUE_PARAM_COUNT, NNUE_SECONDS_SCALE, PESSIMISTIC_VALUE_BIAS, StaticHiddenAcc,
+};
 
 pub use finish_oracle::{
     FINISH_CACHE_SLOTS, ProgressFinishOracle, SafeActionMaskResult, UNLIMITED_FINISH_HORIZON,

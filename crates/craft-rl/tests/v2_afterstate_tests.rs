@@ -1,0 +1,662 @@
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+
+use craft_rl::{
+    AFTERSTATE_FEATURE_DIM, AXV2_MAGIC, AfterstateActivation, AfterstateBranch, AfterstateNnue,
+    AfterstateNnueGrads, AfterstateSearchConfig, AfterstateSearchMode, AfterstateSolver,
+    AfterstateStaticContext, AfterstateV2, INITIAL_SECONDS_BIAS, NNUE_FP32_BYTES, NNUE_PARAM_COUNT,
+    NextOrbMode, OFF_DYN_SENTINELS, PESSIMISTIC_VALUE_BIAS, SparseFeature, StaticHiddenAcc,
+    UNLOCK_LEVEL_MANIP_INDEX, apply_zero_step_free_action, encode_afterstate_dense,
+    encode_afterstate_dynamic, eval_action_1ply, expand_action_afterstates_into,
+    filter_legal_actions_into, hard_threshold_required_quality, is_under_req_q_early_finish,
+    is_zero_step_free_action,
+};
+use craft_sim::{
+    CalibratedOrbModel, ConditionWeights, CraftCondition, EXPERT_ACTION_COUNT, ExpertAction,
+    ExpertRecipeSpec, ExpertSim, ExpertState, RecipeMatchSource, UtilityWeights,
+    WATERWAY_CONDITIONS_FLAG,
+};
+
+fn make_expert_11state_spec() -> ExpertRecipeSpec {
+    let cal = CalibratedOrbModel::cn_live_755();
+    let conds =
+        ConditionWeights::calibrated_from_conditions_flag(WATERWAY_CONDITIONS_FLAG, 100, 776, &cal);
+    ExpertRecipeSpec {
+        name_cn: "Test_Expert_11State".to_string(),
+        recipe_level: 776,
+        max_progress: 9600,
+        max_quality: 26000,
+        max_durability: 60,
+        base_progress: 290,
+        base_quality: 330,
+        req_craftsmanship: 0,
+        job_level: 100,
+        max_cp: 720,
+        is_expert: true,
+        is_collectable: false,
+        manipulation_unlocked: true,
+        specialist: true,
+        conditions: conds,
+        recipe_id: None,
+        target_quality: Some(26000),
+        recipe_job_level: 100,
+        stellar_steady_hand_charges: 2,
+        material_miracle_charges: 2,
+        match_source: RecipeMatchSource::ManualPreset,
+        splendorous_good_bonus: true,
+        quality_tiers: [26000, 26000, 26000],
+        utility_weights: UtilityWeights::hard_threshold(),
+    }
+}
+
+fn make_standard_markov_spec() -> ExpertRecipeSpec {
+    let cal = CalibratedOrbModel::cn_live_755();
+    let conds = ConditionWeights::calibrated_standard_for_level(100, 690, &cal);
+    ExpertRecipeSpec {
+        name_cn: "Test_Standard_Markov".to_string(),
+        recipe_level: 690,
+        max_progress: 4800,
+        max_quality: 12000,
+        max_durability: 70,
+        base_progress: 340,
+        base_quality: 380,
+        req_craftsmanship: 0,
+        job_level: 100,
+        max_cp: 680,
+        is_expert: false,
+        is_collectable: false,
+        manipulation_unlocked: true,
+        specialist: true,
+        conditions: conds,
+        recipe_id: None,
+        target_quality: None,
+        recipe_job_level: 85,
+        stellar_steady_hand_charges: 0,
+        material_miracle_charges: 0,
+        match_source: RecipeMatchSource::ManualPreset,
+        splendorous_good_bonus: false,
+        quality_tiers: [12000, 12000, 12000],
+        utility_weights: UtilityWeights::continuous_hq(),
+    }
+}
+
+#[test]
+fn afterstate_physics_sentinels_and_exact_branch_parity_with_craft_sim() {
+    let expert_spec = make_expert_11state_spec();
+    let std_spec = make_standard_markov_spec();
+
+    // 1. Verify all 4 deterministic next-orb sentinels + FreshStatic + MaterialMiracle
+    let mut s_exp = ExpertState::initial(&expert_spec);
+    s_exp.step = 2;
+    let ctx_exp = AfterstateStaticContext::from_spec(&expert_spec, 0.5, false);
+
+    // Robust -> Sturdy (sentinel 0)
+    s_exp.condition = CraftCondition::Robust;
+    let m_robust = NextOrbMode::from_action_transition(&s_exp, &expert_spec, ExpertAction::Observe);
+    assert_eq!(m_robust, NextOrbMode::ForcedSturdy);
+    assert_eq!(m_robust.deterministic_sentinel_index(), Some(0));
+    let mut branches = [AfterstateBranch::Terminal {
+        prob: 0.0,
+        succeeded: false,
+        state: s_exp,
+    }; 2];
+    let n =
+        expand_action_afterstates_into(&s_exp, &expert_spec, ExpertAction::Observe, &mut branches);
+    assert_eq!(n, 1);
+    let AfterstateBranch::NonTerminal { afterstate, .. } = branches[0] else {
+        panic!("expected NonTerminal afterstate");
+    };
+    let dense = encode_afterstate_dense(&afterstate, &expert_spec, &ctx_exp, None);
+    assert_eq!(dense[OFF_DYN_SENTINELS], 1.0);
+    assert_eq!(dense[OFF_DYN_SENTINELS + 1], 0.0);
+    assert_eq!(dense[OFF_DYN_SENTINELS + 2], 0.0);
+    assert_eq!(dense[OFF_DYN_SENTINELS + 3], 0.0);
+
+    // GoodOmen -> Good (sentinel 1)
+    s_exp.condition = CraftCondition::GoodOmen;
+    let m_go = NextOrbMode::from_action_transition(&s_exp, &expert_spec, ExpertAction::Observe);
+    assert_eq!(m_go, NextOrbMode::ForcedGood);
+    assert_eq!(m_go.deterministic_sentinel_index(), Some(1));
+
+    // Excellent -> Poor (sentinel 2)
+    s_exp.condition = CraftCondition::Excellent;
+    let m_ex = NextOrbMode::from_action_transition(&s_exp, &expert_spec, ExpertAction::Observe);
+    assert_eq!(m_ex, NextOrbMode::ForcedPoor);
+    assert_eq!(m_ex.deterministic_sentinel_index(), Some(2));
+
+    // StandardMarkov Good/Poor -> Normal (sentinel 3)
+    let mut s_std = ExpertState::initial(&std_spec);
+    s_std.step = 2;
+    s_std.condition = CraftCondition::Good;
+    let m_gn = NextOrbMode::from_action_transition(&s_std, &std_spec, ExpertAction::Observe);
+    assert_eq!(m_gn, NextOrbMode::ForcedNormal);
+    assert_eq!(m_gn.deterministic_sentinel_index(), Some(3));
+    s_std.condition = CraftCondition::Poor;
+    let m_pn = NextOrbMode::from_action_transition(&s_std, &std_spec, ExpertAction::Observe);
+    assert_eq!(m_pn, NextOrbMode::ForcedNormal);
+    assert_eq!(m_pn.deterministic_sentinel_index(), Some(3));
+
+    // Normal -> FreshStatic (all 4 sentinels 0)
+    s_std.condition = CraftCondition::Normal;
+    let m_fresh = NextOrbMode::from_action_transition(&s_std, &std_spec, ExpertAction::Observe);
+    assert_eq!(m_fresh, NextOrbMode::FreshStatic);
+    assert_eq!(m_fresh.deterministic_sentinel_index(), None);
+
+    // CarefulObservation redraws from fresh static even on Robust/GoodOmen/Excellent
+    s_exp.condition = CraftCondition::Robust;
+    let m_cobs =
+        NextOrbMode::from_action_transition(&s_exp, &expert_spec, ExpertAction::CarefulObservation);
+    assert_eq!(m_cobs, NextOrbMode::FreshStatic);
+
+    // MaterialMiracle switches next orb distribution to 6-ball MATERIAL_MIRACLE_DIST
+    let m_mm =
+        NextOrbMode::from_action_transition(&s_exp, &expert_spec, ExpertAction::MaterialMiracle);
+    assert_eq!(m_mm, NextOrbMode::MaterialMiracle);
+    let mut orb_buf = [(CraftCondition::Normal, 0.0f32); 11];
+    let orb_len = m_mm.write_distribution(&expert_spec, &mut orb_buf);
+    assert_eq!(orb_len, 6);
+    let prob_sum: f32 = orb_buf[..orb_len].iter().map(|(_, p)| *p).sum();
+    assert!((prob_sum - 1.0).abs() < 1e-6);
+
+    // 2. Exact branch parity: Afterstate expansion + orb reveal == ExpertSim::expand_chance_branches
+    for spec in [&expert_spec, &std_spec] {
+        for &cond in &CraftCondition::ALL {
+            let mut st = ExpertState::initial(spec);
+            st.step = 2;
+            st.condition = cond;
+            st.buffs.inner_quiet = 4;
+            for &act in &[
+                ExpertAction::BasicSynthesis,
+                ExpertAction::RapidSynthesis,
+                ExpertAction::HastyTouch,
+                ExpertAction::Observe,
+                ExpertAction::CarefulObservation,
+                ExpertAction::MaterialMiracle,
+            ] {
+                if !ExpertSim::is_legal(&st, spec, act) {
+                    continue;
+                }
+                let mut ref_buf = [craft_sim::StepBranch {
+                    prob: 0.0,
+                    succeeded: false,
+                    state: st,
+                }; 22];
+                let ref_n = ExpertSim::expand_chance_branches_into(&st, spec, act, &mut ref_buf);
+                let mut ref_map: HashMap<(ExpertState, bool), f32> = HashMap::new();
+                for b in &ref_buf[..ref_n] {
+                    *ref_map.entry((b.state, b.succeeded)).or_insert(0.0) += b.prob;
+                }
+
+                let mut as_buf = [AfterstateBranch::Terminal {
+                    prob: 0.0,
+                    succeeded: false,
+                    state: st,
+                }; 2];
+                let as_n = expand_action_afterstates_into(&st, spec, act, &mut as_buf);
+                let mut got_map: HashMap<(ExpertState, bool), f32> = HashMap::new();
+                for b in &as_buf[..as_n] {
+                    match b {
+                        AfterstateBranch::Terminal {
+                            prob,
+                            succeeded,
+                            state,
+                        } => {
+                            *got_map.entry((*state, *succeeded)).or_insert(0.0) += *prob;
+                        }
+                        AfterstateBranch::NonTerminal {
+                            prob,
+                            succeeded,
+                            afterstate,
+                        } => {
+                            let mut ob = [(CraftCondition::Normal, 0.0f32); 11];
+                            let on = afterstate.write_orb_distribution(spec, &mut ob);
+                            for &(nc, cp) in &ob[..on] {
+                                let revealed = afterstate.reveal_condition(nc);
+                                *got_map.entry((revealed, *succeeded)).or_insert(0.0) += prob * cp;
+                            }
+                        }
+                    }
+                }
+
+                assert_eq!(
+                    ref_map.len(),
+                    got_map.len(),
+                    "branch count mismatch for {act:?}/{cond:?}"
+                );
+                for (k, &rp) in &ref_map {
+                    let gp = got_map.get(k).copied().unwrap_or(0.0);
+                    assert!(
+                        (rp - gp).abs() < 1e-6,
+                        "prob mismatch for {act:?}/{cond:?}: ref={rp} got={gp}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_step_free_actions_do_not_cut_afterstate_or_consume_ply() {
+    assert!(is_zero_step_free_action(ExpertAction::FinalAppraisal));
+    assert!(is_zero_step_free_action(ExpertAction::HeartAndSoul));
+    assert!(is_zero_step_free_action(ExpertAction::QuickInnovation));
+    assert!(!is_zero_step_free_action(ExpertAction::CarefulObservation));
+    assert!(!is_zero_step_free_action(ExpertAction::MaterialMiracle));
+    assert!(!is_zero_step_free_action(ExpertAction::BasicSynthesis));
+
+    let spec = make_expert_11state_spec();
+    let mut st = ExpertState::initial(&spec);
+    st.step = 2;
+    st.condition = CraftCondition::Good;
+    let ctx = AfterstateStaticContext::from_spec(&spec, 0.5, false);
+    let model = AfterstateNnue::new_random(AfterstateActivation::Relu, 42);
+    let acc = model.prepare_static(&ctx);
+
+    // Zero-step action must preserve step & orb condition, and eval_action_1ply must still
+    // recurse into legal successor actions (producing non-zero leaf evaluations!)
+    for free_act in [
+        ExpertAction::FinalAppraisal,
+        ExpertAction::HeartAndSoul,
+        ExpertAction::QuickInnovation,
+    ] {
+        let next = apply_zero_step_free_action(&st, &spec, free_act).expect("free action legal");
+        assert_eq!(next.step, st.step);
+        assert_eq!(next.condition, st.condition);
+
+        let mut leaves = 0u64;
+        let vp = eval_action_1ply(
+            &model,
+            &acc,
+            &st,
+            &spec,
+            &ctx,
+            free_act,
+            0.001,
+            None,
+            0,
+            &mut leaves,
+        );
+        assert!(
+            leaves > 0,
+            "0-step free action {free_act:?} must recursively evaluate post-state actions without consuming ply"
+        );
+        assert!(vp.v_craft.is_finite() && vp.seconds >= f32::from(free_act.animation_seconds()));
+    }
+}
+
+#[test]
+fn static_preacc_plus_dynamic_sparse_matches_full_dense_within_1e5() {
+    assert_eq!(std::mem::size_of::<StaticHiddenAcc>(), 1024);
+    assert!(
+        NNUE_FP32_BYTES < 450 * 1024,
+        "FP32 weights should fit well inside 512 KiB L2"
+    );
+    assert_eq!(NNUE_PARAM_COUNT, 103_554);
+
+    let spec = make_expert_11state_spec();
+    let ctx = AfterstateStaticContext::from_spec(&spec, 0.35, true);
+
+    // Check UnlockLevels Lv65 Manipulation gating
+    let mut no_manip_spec = spec.clone();
+    no_manip_spec.manipulation_unlocked = false;
+    let ctx_no_manip = AfterstateStaticContext::from_spec(&no_manip_spec, 0.35, false);
+    let as_dummy = AfterstateV2 {
+        state: ExpertState::initial(&spec),
+        next_orb_mode: NextOrbMode::FreshStatic,
+    };
+    let d_with = encode_afterstate_dense(&as_dummy, &spec, &ctx, Some(20));
+    let d_without = encode_afterstate_dense(&as_dummy, &no_manip_spec, &ctx_no_manip, None);
+    let manip_feat_idx =
+        craft_rl::features_v2_afterstate::OFF_STATIC_UNLOCK_LEVELS + UNLOCK_LEVEL_MANIP_INDEX;
+    assert_eq!(d_with[manip_feat_idx], 1.0);
+    assert_eq!(d_without[manip_feat_idx], 0.0);
+
+    for act in [AfterstateActivation::Relu, AfterstateActivation::Screlu] {
+        let model = AfterstateNnue::new_random(act, 0x1234_5678);
+        assert!((model.b4[0] - PESSIMISTIC_VALUE_BIAS).abs() < 1e-6);
+        assert!((model.b4[1] - INITIAL_SECONDS_BIAS).abs() < 1e-6);
+
+        let static_acc = model.prepare_static(&ctx);
+
+        for (step_idx, mode) in [
+            NextOrbMode::FreshStatic,
+            NextOrbMode::ForcedSturdy,
+            NextOrbMode::ForcedGood,
+            NextOrbMode::ForcedPoor,
+            NextOrbMode::ForcedNormal,
+            NextOrbMode::MaterialMiracle,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut st = ExpertState::initial(&spec);
+            st.step = 3 + step_idx as u16;
+            st.progress = 1200 * (step_idx as u32 + 1);
+            st.quality = 3100 * (step_idx as u32 + 1);
+            st.durability = 45 - (step_idx as u16 * 5);
+            st.cp = 520 - (step_idx as u16 * 60);
+            st.buffs.inner_quiet = (step_idx as u8 + 3).min(10);
+            st.buffs.great_strides = (step_idx as u8) % 4;
+            st.buffs.innovation = (step_idx as u8 + 1) % 5;
+            st.buffs.veneration = (step_idx as u8) % 3;
+            st.buffs.manipulation = 5;
+            st.material_miracle_left = if mode == NextOrbMode::MaterialMiracle {
+                27
+            } else {
+                0
+            };
+
+            let afterstate = AfterstateV2 {
+                state: st,
+                next_orb_mode: mode,
+            };
+            let dyn_f = encode_afterstate_dynamic(&afterstate, &spec, &ctx, Some(25));
+            let dense = encode_afterstate_dense(&afterstate, &spec, &ctx, Some(25));
+
+            let out_sparse = model.eval_sparse(&static_acc, &dyn_f);
+            let out_dense = model.eval_dense(&dense);
+
+            assert!(
+                (out_sparse.raw_v_logit - out_dense.raw_v_logit).abs() < 1e-5,
+                "v_logit mismatch ({act:?}, {mode:?}): sparse={} dense={}",
+                out_sparse.raw_v_logit,
+                out_dense.raw_v_logit
+            );
+            assert!(
+                (out_sparse.raw_s_norm - out_dense.raw_s_norm).abs() < 1e-5,
+                "s_norm mismatch ({act:?}, {mode:?}): sparse={} dense={}",
+                out_sparse.raw_s_norm,
+                out_dense.raw_s_norm
+            );
+            assert!((out_sparse.v_craft - out_dense.v_craft).abs() < 1e-5);
+            assert!((out_sparse.seconds - out_dense.seconds).abs() < 1e-4);
+        }
+    }
+}
+
+#[test]
+fn relu_and_screlu_backward_gradients_match_finite_differences() {
+    let spec = make_expert_11state_spec();
+    let ctx = AfterstateStaticContext::from_spec(&spec, 0.5, false);
+    let mut st = ExpertState::initial(&spec);
+    st.step = 4;
+    st.progress = 2400;
+    st.quality = 6200;
+    st.durability = 35;
+    st.cp = 410;
+    st.buffs.inner_quiet = 6;
+    st.buffs.innovation = 3;
+    st.buffs.great_strides = 2;
+    let afterstate = AfterstateV2 {
+        state: st,
+        next_orb_mode: NextOrbMode::ForcedSturdy,
+    };
+    let dyn_f = encode_afterstate_dynamic(&afterstate, &spec, &ctx, None);
+    let mut feats: Vec<SparseFeature> = Vec::new();
+    feats.extend_from_slice(ctx.static_features.as_slice());
+    feats.extend_from_slice(dyn_f.as_slice());
+
+    let target_v = 0.73f32;
+    let target_s = 32.0f32;
+    let eps = 2e-3f32;
+
+    for act in [AfterstateActivation::Relu, AfterstateActivation::Screlu] {
+        // Use larger non-trivial init so activations stay well away from kinks (0.0 and 1.0)
+        let mut model = AfterstateNnue::new_random(act, 0xCAFE_BABE);
+        model.b4 = [0.25, 0.45];
+
+        let cache = model.forward_train_sparse(&feats);
+        let (_, _, _, d_o0, d_o1) =
+            AfterstateNnue::compute_avi_loss_and_grad(cache.out, target_v, target_s);
+        let mut grads = AfterstateNnueGrads::zeros();
+        model.backward_accumulate_sparse(&feats, &cache, d_o0, d_o1, &mut grads);
+
+        let eval_loss = |m: &AfterstateNnue| -> f32 {
+            let c = m.forward_train_sparse(&feats);
+            AfterstateNnue::compute_avi_loss_and_grad(c.out, target_v, target_s).0
+        };
+
+        // Check b4, w4, b3, w3, b2, w2, b1, and active w1 weights against central finite diff
+        let check_fd = |label: &str,
+                        m: &mut AfterstateNnue,
+                        analytic: f32,
+                        perturb: &dyn Fn(&mut AfterstateNnue, f32)| {
+            perturb(m, eps);
+            let lp = eval_loss(m);
+            perturb(m, -2.0 * eps);
+            let lm = eval_loss(m);
+            perturb(m, eps);
+            let fd = (lp - lm) / (2.0 * eps);
+            let tol = 1e-3 + 2e-2 * analytic.abs().max(fd.abs());
+            assert!(
+                (analytic - fd).abs() <= tol,
+                "[{act:?}] {label} grad mismatch: analytic={analytic:.6} fd={fd:.6} diff={:.6}",
+                (analytic - fd).abs()
+            );
+        };
+
+        for k in 0..2 {
+            check_fd("b4", &mut model, grads.b4[k], &|m, d| m.b4[k] += d);
+        }
+        for k in [0usize, 7, 19, 31, 48, 63] {
+            check_fd("w4", &mut model, grads.w4[k], &|m, d| m.w4[k] += d);
+        }
+        for k in [0usize, 5, 13, 27] {
+            // Skip near non-differentiable kinks at 0.0 / 1.0
+            if cache.z3[k].abs() > 0.02 && (cache.z3[k] - 1.0).abs() > 0.02 {
+                check_fd("b3", &mut model, grads.b3[k], &|m, d| m.b3[k] += d);
+            }
+        }
+        for k in [0usize, 100, 512, 999] {
+            let out_j = k % 32;
+            if cache.z3[out_j].abs() > 0.02 && (cache.z3[out_j] - 1.0).abs() > 0.02 {
+                check_fd("w3", &mut model, grads.w3[k], &|m, d| m.w3[k] += d);
+            }
+        }
+        for k in [0usize, 8, 17, 29] {
+            if cache.z2[k].abs() > 0.02 && (cache.z2[k] - 1.0).abs() > 0.02 {
+                check_fd("b2", &mut model, grads.b2[k], &|m, d| m.b2[k] += d);
+            }
+        }
+        for k in [0usize, 123, 2048, 6001] {
+            let out_j = k % 32;
+            if cache.z2[out_j].abs() > 0.02 && (cache.z2[out_j] - 1.0).abs() > 0.02 {
+                check_fd("w2", &mut model, grads.w2[k], &|m, d| m.w2[k] += d);
+            }
+        }
+        let active_feat = usize::from(feats[0].idx);
+        for h in [0usize, 33, 127, 211] {
+            if cache.z1[h].abs() > 0.02 && (cache.z1[h] - 1.0).abs() > 0.02 {
+                let w_idx = active_feat * 256 + h;
+                check_fd("w1", &mut model, grads.w1[w_idx], &|m, d| m.w1[w_idx] += d);
+                check_fd("b1", &mut model, grads.b1[h], &|m, d| m.b1[h] += d);
+            }
+        }
+    }
+}
+
+#[test]
+fn hard_req_q_prunes_premature_completion_and_preserves_standard_and_final_appraisal() {
+    let spec = make_expert_11state_spec();
+    let ctx = AfterstateStaticContext::from_spec(&spec, 0.5, false);
+
+    let hard_req = hard_threshold_required_quality(&spec, ctx.quality_tiers, ctx.utility_weights);
+    assert_eq!(hard_req, Some(26000));
+
+    // State 1 step away from completing progress, but quality < reqQ (unmet hard threshold)
+    let mut st = ExpertState::initial(&spec);
+    st.step = 10;
+    st.progress = spec.max_progress - 200; // BasicSynthesis (~348) would finish immediately!
+    st.quality = 10_000;
+    st.durability = 30;
+    st.cp = 200;
+
+    assert!(is_under_req_q_early_finish(
+        &st,
+        &spec,
+        ExpertAction::BasicSynthesis,
+        hard_req
+    ));
+    assert!(!is_under_req_q_early_finish(
+        &st,
+        &spec,
+        ExpertAction::BasicTouch,
+        hard_req
+    ));
+
+    let mut filtered = [ExpertAction::BasicSynthesis; EXPERT_ACTION_COUNT];
+    let n = filter_legal_actions_into(&st, &spec, &ctx, None, true, &mut filtered);
+    let kept = &filtered[..n];
+    assert!(
+        !kept.contains(&ExpertAction::BasicSynthesis),
+        "BasicSynthesis must be pruned when reqQ > 0 is unmet"
+    );
+    assert!(
+        !kept.contains(&ExpertAction::CarefulSynthesis),
+        "CarefulSynthesis must be pruned when reqQ > 0 is unmet"
+    );
+    assert!(
+        kept.contains(&ExpertAction::BasicTouch),
+        "quality actions must remain legal"
+    );
+
+    // With FinalAppraisal active, BasicSynthesis caps progress at max_progress - 1 -> MUST be allowed
+    let mut st_fa = st;
+    st_fa.buffs.final_appraisal = 3;
+    assert!(!is_under_req_q_early_finish(
+        &st_fa,
+        &spec,
+        ExpertAction::BasicSynthesis,
+        hard_req
+    ));
+
+    // Once quality >= reqQ, BasicSynthesis MUST be allowed again
+    let mut st_met = st;
+    st_met.quality = 26_000;
+    assert!(!is_under_req_q_early_finish(
+        &st_met,
+        &spec,
+        ExpertAction::BasicSynthesis,
+        hard_req
+    ));
+
+    // Standard HQ (reqQ == 0) must NOT be treated as hard threshold
+    let std_spec = make_standard_markov_spec();
+    let std_ctx = AfterstateStaticContext::from_spec(&std_spec, 0.5, false);
+    assert_eq!(
+        hard_threshold_required_quality(&std_spec, std_ctx.quality_tiers, std_ctx.utility_weights),
+        None
+    );
+
+    // TrainedEye step-1 fast-path check on over-leveled standard craft
+    let te_state = ExpertState::initial(&std_spec);
+    assert!(ExpertSim::is_legal(
+        &te_state,
+        &std_spec,
+        ExpertAction::TrainedEye
+    ));
+    let model = AfterstateNnue::new_random(AfterstateActivation::Relu, 99);
+    let std_acc = model.prepare_static(&std_ctx);
+    let mut solver = AfterstateSolver::new(AfterstateSearchConfig {
+        mode: AfterstateSearchMode::Expectimax,
+        budget_ms: 10,
+        ..AfterstateSearchConfig::default()
+    });
+    let out = solver.solve(&model, &te_state, &std_spec, &std_ctx, &std_acc);
+    assert!(out.in_deterministic_kill_zone);
+    assert_eq!(out.action, ExpertAction::TrainedEye);
+}
+
+#[test]
+fn axv2_checkpoint_roundtrip_and_dual_search_end_to_end_no_panic() {
+    for act in [AfterstateActivation::Relu, AfterstateActivation::Screlu] {
+        let mut model = AfterstateNnue::new_random(act, 0x7777_8888);
+        model.metadata.train_rounds = 12;
+        model.metadata.train_steps = 768;
+        model.metadata.note = "roundtrip-test".to_string();
+
+        let bytes = model.to_bytes().expect("serialize AXV2");
+        assert_eq!(&bytes[0..4], &AXV2_MAGIC);
+        let loaded = AfterstateNnue::from_bytes(&bytes).expect("deserialize AXV2");
+        assert_eq!(loaded.activation, act);
+        assert_eq!(loaded.w1, model.w1);
+        assert_eq!(loaded.b1, model.b1);
+        assert_eq!(loaded.w2, model.w2);
+        assert_eq!(loaded.b2, model.b2);
+        assert_eq!(loaded.w3, model.w3);
+        assert_eq!(loaded.b3, model.b3);
+        assert_eq!(loaded.w4, model.w4);
+        assert_eq!(loaded.b4, model.b4);
+        assert_eq!(loaded.metadata, model.metadata);
+
+        // Tamper 1 byte -> SHA-256 verification must reject
+        let mut bad = bytes.clone();
+        let mid = bad.len() / 2;
+        bad[mid] ^= 0xFF;
+        assert!(AfterstateNnue::from_bytes(&bad).is_err());
+
+        // File save/load roundtrip inside OS temp_dir (never touches ~/.config or ~/.local/share)
+        let tmp_path = std::env::temp_dir().join(format!(
+            "icexiv_v2_afterstate_test_{}_{}.axv2",
+            std::process::id(),
+            act.name()
+        ));
+        model.save_to_file(&tmp_path).expect("save file");
+        let loaded_f = AfterstateNnue::load_from_file(&tmp_path).expect("load file");
+        let _ = std::fs::remove_file(&tmp_path);
+        assert_eq!(loaded_f.b4, model.b4);
+        assert_eq!(loaded_f.activation, act);
+    }
+
+    // End-to-end single-episode rollout with BOTH B-Expectimax and B-Deep on expert & standard specs
+    let model = AfterstateNnue::new_random(AfterstateActivation::Screlu, 2026);
+    for spec in [make_expert_11state_spec(), make_standard_markov_spec()] {
+        let ctx = AfterstateStaticContext::from_spec(&spec, 0.5, false);
+        let static_acc = model.prepare_static(&ctx);
+
+        for mode in [
+            AfterstateSearchMode::Expectimax,
+            AfterstateSearchMode::AfterstateDeep,
+        ] {
+            let mut solver = AfterstateSolver::new(AfterstateSearchConfig {
+                mode,
+                budget_ms: 4,
+                width: 8,
+                selective_top_k: 2,
+                deep_interior_width: 6,
+                deep_max_iters: Some(32),
+                step_cost_u: 0.5,
+                ..AfterstateSearchConfig::default()
+            });
+            let mut state = ExpertState::initial(&spec);
+            let mut steps = 0usize;
+            while !state.is_terminal(&spec) && steps < 40 {
+                let out = solver.solve(&model, &state, &spec, &ctx, &static_acc);
+                assert!(out.v_craft.is_finite());
+                assert!(out.seconds.is_finite());
+                assert!(ExpertSim::is_legal(&state, &spec, out.action));
+
+                let next = if is_zero_step_free_action(out.action) {
+                    apply_zero_step_free_action(&state, &spec, out.action)
+                } else {
+                    let nc = spec
+                        .conditions
+                        .sample_next_for_action(&state, out.action, 0.37);
+                    ExpertSim::apply_step(&state, &spec, out.action, true, nc).map(|o| o.next_state)
+                };
+                let Some(ns) = next else {
+                    break;
+                };
+                state = ns;
+                steps += 1;
+            }
+            assert!(
+                steps > 0,
+                "episode with {mode:?} must execute at least 1 step"
+            );
+        }
+    }
+
+    assert_eq!(AFTERSTATE_FEATURE_DIM, 367);
+}

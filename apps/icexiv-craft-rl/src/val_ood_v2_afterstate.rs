@@ -1,0 +1,410 @@
+#![forbid(unsafe_code)]
+
+//! `val_ood_v1` evaluation entrypoint & microbenchmark for `v2-afterstate` dual search engines
+//! (**B-Expectimax** vs **B-Deep**) sharing the exact same NNUE value network.
+//!
+//! Produces standard [`ValOodReport`] tables and JSON reports (with sorted per-episode outcomes)
+//! directly comparable side-by-side against `model-v1-1231` and `v2-mcts`.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use craft_rl::simd_ops::detected_simd_isa;
+use craft_rl::{
+    AfterstateNnue, AfterstateSearchConfig, AfterstateSearchMode, AfterstateSolver,
+    AfterstateStaticContext, AfterstateV2, NNUE_FP32_BYTES, NNUE_PARAM_COUNT, NextOrbMode,
+    apply_zero_step_free_action, encode_afterstate_dynamic, is_zero_step_free_action,
+};
+use craft_sim::{ExpertAction, ExpertSim, ExpertState};
+use rayon::prelude::*;
+
+use crate::curriculum_v1::UtilityCorner;
+use crate::rng::FastRng;
+use crate::val_ood_v1::{
+    ValOodCase, ValOodEpisodeOutcome, ValOodReport, aggregate_val_ood_report,
+    build_frozen_val_ood_v1, read_peak_rss_mib,
+};
+
+const MAX_EVAL_STEPS: usize = 85;
+
+/// Options for `val-ood-v2-afterstate`.
+#[derive(Debug, Clone)]
+pub struct ValOodV2AfterstateConfig {
+    pub search_mode: AfterstateSearchMode,
+    pub budget_ms: u64,
+    pub width: usize,
+    pub selective_top_k: usize,
+    pub deep_interior_width: usize,
+    pub deep_c_ucb: f32,
+    pub num_threads: usize,
+    /// Optional cap on how many cases from the 530-episode suite to evaluate (`None` = all 530).
+    pub max_episodes: Option<usize>,
+}
+
+impl Default for ValOodV2AfterstateConfig {
+    fn default() -> Self {
+        Self {
+            search_mode: AfterstateSearchMode::Expectimax,
+            budget_ms: 20,
+            width: 12,
+            selective_top_k: 4,
+            deep_interior_width: 10,
+            deep_c_ucb: 0.35,
+            num_threads: 1,
+            max_episodes: None,
+        }
+    }
+}
+
+fn sample_env_step(
+    state: &ExpertState,
+    spec: &craft_sim::ExpertRecipeSpec,
+    action: ExpertAction,
+    rng: &mut FastRng,
+) -> Option<ExpertState> {
+    if is_zero_step_free_action(action) {
+        return apply_zero_step_free_action(state, spec, action);
+    }
+    let sr = f32::from(ExpertSim::success_rate(state, action)) / 100.0;
+    let succ = sr >= 1.0 || rng.next_f32() < sr;
+    let next_cond = spec
+        .conditions
+        .sample_next_for_action(state, action, rng.next_f32());
+    ExpertSim::apply_step(state, spec, action, succ, next_cond).map(|o| o.next_state)
+}
+
+fn eval_single_case(
+    model: &AfterstateNnue,
+    solver: &mut AfterstateSolver,
+    case: &ValOodCase,
+    cfg: &ValOodV2AfterstateConfig,
+) -> ValOodEpisodeOutcome {
+    let task = &case.task;
+    let mut spec = task.spec.clone();
+    spec.quality_tiers = task.quality_tiers;
+    spec.utility_weights = task.utility_weights;
+
+    let ctx = AfterstateStaticContext::new(
+        &spec,
+        task.quality_tiers,
+        task.utility_weights,
+        task.step_cost_u,
+        task.horizon_limit.is_some(),
+    );
+    let static_acc = model.prepare_static(&ctx);
+
+    let mut state = ExpertState::initial(&spec);
+    let mut rng = FastRng::new(case.episode_seed);
+
+    let mut preds_u = Vec::with_capacity(40);
+    let mut preds_s = Vec::with_capacity(40);
+    let mut adv_before = Vec::with_capacity(40);
+    let mut step50_preds_u = Vec::new();
+    let req_q = if task.utility_corner == UtilityCorner::HardThreshold {
+        task.quality_tiers[0]
+    } else {
+        0
+    };
+    let req_q_episode = req_q > 0;
+
+    let mut steps = 0usize;
+    let mut adv_steps = 0usize;
+    let mut leaf_evals_total = 0u64;
+    let mut solve_elapsed_us = 0u64;
+    let mut step50_steps = 0usize;
+    let mut step50_observe_steps = 0usize;
+    let mut step50_careful_obs_steps = 0usize;
+    let mut premature_byregot = false;
+    let mut truncated = false;
+    let ep_t0 = Instant::now();
+
+    while !state.is_terminal(&spec) {
+        if let Some(h_lim) = task.horizon_limit
+            && adv_steps >= usize::from(h_lim)
+        {
+            truncated = true;
+            break;
+        }
+        if steps >= MAX_EVAL_STEPS {
+            truncated = true;
+            break;
+        }
+
+        let rem_h = task
+            .horizon_limit
+            .map(|h| h.saturating_sub(adv_steps as u16));
+        solver.config = AfterstateSearchConfig {
+            mode: cfg.search_mode,
+            budget_ms: cfg.budget_ms.max(1),
+            width: cfg.width,
+            selective_top_k: cfg.selective_top_k,
+            deep_interior_width: cfg.deep_interior_width,
+            deep_c_ucb: cfg.deep_c_ucb,
+            deep_max_iters: None,
+            step_cost_u: task.step_cost_u.clamp(0.0, 1.0),
+            horizon_rem: rem_h,
+        };
+
+        let out = solver.solve(model, &state, &spec, &ctx, &static_acc);
+        leaf_evals_total += out.leaf_evals;
+        solve_elapsed_us += out.elapsed_us;
+        let pred_u = if out.v_craft.is_finite() {
+            out.v_craft.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        preds_u.push(pred_u);
+        preds_s.push(
+            out.expected_remaining_steps
+                .is_finite()
+                .then_some(out.expected_remaining_steps),
+        );
+        adv_before.push(adv_steps);
+
+        let act = out.action;
+        if steps >= 50 {
+            step50_steps += 1;
+            step50_preds_u.push(pred_u);
+            if act == ExpertAction::Observe {
+                step50_observe_steps += 1;
+            } else if act == ExpertAction::CarefulObservation {
+                step50_careful_obs_steps += 1;
+            }
+        }
+
+        let pre_quality = state.quality;
+        if act.advances_step() {
+            adv_steps += 1;
+        }
+        steps += 1;
+
+        let Some(next_st) = sample_env_step(&state, &spec, act, &mut rng) else {
+            break;
+        };
+        if req_q_episode
+            && pre_quality < req_q
+            && act == ExpertAction::ByregotsBlessing
+            && next_st.quality < req_q
+        {
+            premature_byregot = true;
+        }
+        state = next_st;
+    }
+
+    let broken = state.is_broken(&spec);
+    let completed = state.is_completed(&spec) && !truncated;
+    let utility = if completed {
+        task.terminal_utility(&state)
+    } else {
+        0.0
+    };
+    let full_goal = completed && task.reached_full_goal(&state);
+
+    let mut u_err_sum = 0.0f64;
+    let mut s_err_sum = 0.0f64;
+    let mut s_cal_samples = 0usize;
+    for i in 0..preds_u.len() {
+        u_err_sum += f64::from((preds_u[i] - utility).abs());
+        if let Some(ps) = preds_s[i] {
+            let true_rem = adv_steps.saturating_sub(adv_before[i]) as f32;
+            s_err_sum += f64::from((ps - true_rem).abs());
+            s_cal_samples += 1;
+        }
+    }
+    let step50_u_signed_err_sum: f64 = step50_preds_u.iter().map(|&p| f64::from(p - utility)).sum();
+
+    ValOodEpisodeOutcome {
+        case_index: case.case_index,
+        bucket: case.bucket,
+        completed,
+        broken,
+        truncated,
+        full_goal,
+        utility,
+        steps,
+        adv_steps,
+        sims_total: leaf_evals_total,
+        elapsed_us: ep_t0.elapsed().as_micros() as u64,
+        solve_elapsed_us,
+        u_raw_abs_err_sum: u_err_sum,
+        e_steps_abs_err_sum: s_err_sum,
+        cal_samples: preds_u.len(),
+        e_steps_cal_samples: s_cal_samples,
+        step50_steps,
+        step50_u_signed_err_sum,
+        step50_u_cal_samples: step50_preds_u.len(),
+        step50_observe_steps,
+        step50_careful_obs_steps,
+        req_q_episode,
+        premature_byregot,
+    }
+}
+
+/// Evaluate an `.axv2` checkpoint on the frozen 530-episode `val_ood_v1` suite using either
+/// **B-Expectimax** or **B-Deep**.
+pub fn run_val_ood_v2_afterstate(
+    weights_path: &Path,
+    cfg: &ValOodV2AfterstateConfig,
+) -> Result<ValOodReport, String> {
+    let model = Arc::new(AfterstateNnue::load_from_file(weights_path)?);
+    let mut suite = build_frozen_val_ood_v1();
+    if let Some(limit) = cfg.max_episodes {
+        suite.truncate(limit.min(suite.len()));
+    }
+    let t0 = Instant::now();
+    let workers = cfg.num_threads.clamp(1, 64);
+
+    let outcomes: Vec<ValOodEpisodeOutcome> = if workers == 1 {
+        let mut solver = AfterstateSolver::new(AfterstateSearchConfig::default());
+        suite
+            .iter()
+            .map(|c| eval_single_case(&model, &mut solver, c, cfg))
+            .collect()
+    } else {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .map_err(|e| format!("build eval pool: {e}"))?;
+        pool.install(|| {
+            suite
+                .par_iter()
+                .map_init(
+                    || AfterstateSolver::new(AfterstateSearchConfig::default()),
+                    |solver, c| eval_single_case(&model, solver, c, cfg),
+                )
+                .collect()
+        })
+    };
+
+    let wall_secs = t0.elapsed().as_secs_f64();
+    Ok(aggregate_val_ood_report(&outcomes, wall_secs))
+}
+
+/// Lightweight microbenchmark measuring single-leaf NNUE inference latency (μs), parameter count,
+/// FP32 footprint, B-Expectimax vs B-Deep single-step latency & leaves, and Peak RSS (MiB).
+pub fn run_bench_v2_afterstate(
+    weights_path: &Path,
+    budget_ms: u64,
+    width: usize,
+) -> Result<(), String> {
+    let model = AfterstateNnue::load_from_file(weights_path)?;
+    let suite = build_frozen_val_ood_v1();
+    // Pick a high-entropy 11-state expert case (Bucket 4a: Robust+Sturdy) and a 4-ball standard case
+    let expert_case = suite
+        .iter()
+        .find(|c| c.bucket == crate::val_ood_v1::ValOodBucket::B4RobustPlusSturdy)
+        .unwrap_or(&suite[0]);
+    let std_case = suite
+        .iter()
+        .find(|c| c.bucket == crate::val_ood_v1::ValOodBucket::UndergearedFourBallSpecial)
+        .unwrap_or(&suite[0]);
+
+    let spec = &expert_case.task.spec;
+    let ctx = AfterstateStaticContext::new(
+        spec,
+        expert_case.task.quality_tiers,
+        expert_case.task.utility_weights,
+        expert_case.task.step_cost_u,
+        false,
+    );
+    let static_acc = model.prepare_static(&ctx);
+    let init_st = ExpertState::initial(spec);
+    let afterstate = AfterstateV2 {
+        state: init_st,
+        next_orb_mode: NextOrbMode::FreshStatic,
+    };
+    let dyn_f = encode_afterstate_dynamic(&afterstate, spec, &ctx, None);
+
+    // Warmup + single-leaf NNUE microbenchmark (pure eval_sparse & encode+eval_sparse)
+    let iters = 100_000usize;
+    let mut acc_v = 0.0f32;
+    for _ in 0..5_000 {
+        acc_v += model.eval_sparse(&static_acc, &dyn_f).v_craft;
+    }
+
+    let t_eval = Instant::now();
+    for _ in 0..iters {
+        acc_v += std::hint::black_box(model.eval_sparse(&static_acc, &dyn_f).v_craft);
+    }
+    let eval_ns = t_eval.elapsed().as_nanos() as f64 / iters as f64;
+
+    let t_enc_eval = Instant::now();
+    for _ in 0..iters {
+        let df = encode_afterstate_dynamic(&afterstate, spec, &ctx, None);
+        acc_v += std::hint::black_box(model.eval_sparse(&static_acc, &df).v_craft);
+    }
+    let enc_eval_ns = t_enc_eval.elapsed().as_nanos() as f64 / iters as f64;
+    let _ = std::hint::black_box(acc_v);
+
+    // Benchmark B-Expectimax and B-Deep on both high-entropy (K>=5) and low-entropy (K<=4) roots
+    let bench_solver = |label: &str, mode: AfterstateSearchMode, case: &ValOodCase| {
+        let s = &case.task.spec;
+        let c = AfterstateStaticContext::new(
+            s,
+            case.task.quality_tiers,
+            case.task.utility_weights,
+            case.task.step_cost_u,
+            false,
+        );
+        let sa = model.prepare_static(&c);
+        let st = ExpertState::initial(s);
+        let mut solver = AfterstateSolver::new(AfterstateSearchConfig {
+            mode,
+            budget_ms,
+            width,
+            step_cost_u: case.task.step_cost_u,
+            ..AfterstateSearchConfig::default()
+        });
+        let out = solver.solve(&model, &st, s, &c, &sa);
+        println!(
+            "  {:<32} | act={:<20} | v={:.4} sec={:.1}s | leaves={:>6} | wall={:.2} ms",
+            label,
+            out.action.canonical_name(),
+            out.v_craft,
+            out.seconds,
+            out.leaf_evals,
+            out.elapsed_us as f64 / 1000.0,
+        );
+    };
+
+    println!("=== v2-afterstate Microbenchmark ===");
+    println!(
+        "Model: {} | act={} | params={} | FP32={:.2} KiB | SIMD={:?}",
+        weights_path.display(),
+        model.activation.name(),
+        NNUE_PARAM_COUNT,
+        NNUE_FP32_BYTES as f64 / 1024.0,
+        detected_simd_isa(),
+    );
+    println!(
+        "Single-leaf NNUE: eval_sparse = {:.3} us ({:.0} ns) | encode+eval_sparse = {:.3} us ({:.0} ns)",
+        eval_ns / 1000.0,
+        eval_ns,
+        enc_eval_ns / 1000.0,
+        enc_eval_ns,
+    );
+    bench_solver(
+        "B-Expectimax (Expert K>=5)",
+        AfterstateSearchMode::Expectimax,
+        expert_case,
+    );
+    bench_solver(
+        "B-Deep       (Expert K>=5)",
+        AfterstateSearchMode::AfterstateDeep,
+        expert_case,
+    );
+    bench_solver(
+        "B-Expectimax (4-ball K<=4)",
+        AfterstateSearchMode::Expectimax,
+        std_case,
+    );
+    bench_solver(
+        "B-Deep       (4-ball K<=4)",
+        AfterstateSearchMode::AfterstateDeep,
+        std_case,
+    );
+    println!("Peak RSS (VmHWM): {:.2} MiB", read_peak_rss_mib());
+
+    Ok(())
+}

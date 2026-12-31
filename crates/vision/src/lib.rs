@@ -5,6 +5,7 @@ use std::sync::Arc;
 use ffprofile::SqPackReader;
 
 pub mod actions;
+pub mod arbiter;
 pub mod buff_reader;
 pub mod calibration;
 pub mod character_stats;
@@ -17,6 +18,7 @@ pub mod font_bank;
 pub mod gcd_detector;
 pub mod icon_availability;
 pub mod observation;
+pub mod primitives;
 pub mod reader;
 pub mod text_match;
 
@@ -24,9 +26,14 @@ pub use actions::{
     action_binding_id, action_level_requirement, auxiliary_craft_action_name_cn,
     resolve_hotbar_action,
 };
+pub use arbiter::{
+    ArbitratedWindowKind, WindowArbiter, WindowArbitrationDecision, WindowHypothesis,
+    rect_overlap_iou,
+};
 pub use buff_reader::{
     BUFF_GRID_COLS, BUFF_GRID_ROWS, BuffSlotLayout, CraftingBuffKind, ObservedBuffSlot,
-    ObservedCraftingBuffs, SynthesisBuffReader, match_buff_name,
+    ObservedCraftingBuffs, SynthesisBuffReader, init_native_buff_icon_templates, match_buff_name,
+    match_buff_name_with_polarity,
 };
 pub use calibration::{
     AnchorPrior, CharacterWindowRois, ExpBarRois, NormalizedRect, ParameterWidgetRois,
@@ -36,10 +43,11 @@ pub use character_stats::{CharacterStatsReader, CharacterStatsReading};
 pub use condition::{
     ALL_CONDITIONS, ConditionClassification, ConditionTextAnalysis, ConditionTextCandidate,
     ConditionTextHint, OrbClassification, OrbHsvStats, analyze_condition_text,
-    analyze_condition_text_without_templates, classify_condition_joint,
-    classify_condition_joint_with_flag, classify_condition_orb, fuse_condition_signals,
-    fuse_condition_signals_with_flag, observable_condition_mask, orb_condition_likelihoods,
-    parse_condition_text, rgb_to_hsv, verify_condition_with_text,
+    analyze_condition_text_with_polarity, analyze_condition_text_without_templates,
+    classify_condition_joint, classify_condition_joint_with_flag,
+    classify_condition_joint_with_flag_and_polarity, classify_condition_orb,
+    fuse_condition_signals, fuse_condition_signals_with_flag, observable_condition_mask,
+    orb_condition_likelihoods, parse_condition_text, rgb_to_hsv, verify_condition_with_text,
 };
 pub use craft_log::{
     CRAFT_LOG_CRAFTABLE_LABEL_MIN_ZNCC, CRAFT_LOG_MIN_TITLE_BAR_HEIGHT_PX,
@@ -90,6 +98,13 @@ pub use icon_availability::{
     shipped_job_invariant_hotbar_bright_v_offline, update_self_baseline_guarded,
 };
 pub use observation::{FrameObserver, SynthesisObservation, ValuePair, VisionError};
+pub use primitives::{
+    EmptyPanelMedianDiff, MaskedIconTemplate, PanelBgMode, PanelTextForeground, PreparedIconRoi,
+    StructuralLine1D, TextPolarity, UnsignedGradTemplate, compute_scaled_rgb_sobel,
+    detect_empty_panel_median_diff, detect_structural_line_1d, extract_panel_text_foreground,
+    init_native_ui_color_polarities, masked_icon_rgb_grad_zncc, score_unsigned_grad_vectors,
+    trace_structural_line_x_span, unsigned_gradient_orientation_score,
+};
 pub use reader::{
     DEFAULT_RELOCATE_COOLDOWN, FrameReadOutput, SynthesisFrameReader, count_lit_durability_blocks,
     measure_cp_bar_fill_ratio, reconcile_cp_with_bar, reconcile_durability_with_blocks,
@@ -102,10 +117,11 @@ pub use text_match::{
     TextForegroundCrop, TextMatchCandidate, TextMatchResult, TextTemplate, active_cjk_font,
     active_cjk_font_with_gen, best_shift_zncc, best_shift_zncc_range,
     best_shift_zncc_range_with_max_shift, cjk_font_generation, cjk_font_status,
-    extract_dark_panel_text_crop, extract_dark_panel_text_crop_with_gap, extract_recipe_title_crop,
-    has_required_cjk_glyphs, init_native_cjk_font_from_reader, is_cjk_font_available,
-    match_recipe_title_candidates, match_recipe_title_in_frame, normalize_zero_mean_unit,
-    rasterize_text_template, resample_bilinear, with_scoped_cjk_font,
+    extract_dark_panel_text_crop, extract_dark_panel_text_crop_with_gap, extract_panel_text_crop,
+    extract_panel_text_crop_with_gap, extract_recipe_title_crop, has_required_cjk_glyphs,
+    init_native_cjk_font_from_reader, is_cjk_font_available, match_recipe_title_candidates,
+    match_recipe_title_in_frame, match_recipe_title_in_frame_with_polarity,
+    normalize_zero_mean_unit, rasterize_text_template, resample_bilinear, with_scoped_cjk_font,
 };
 
 /// 一次初始化本机 SqPack 原生视觉资产（数字字库 + ChnAXIS 中文字库 + 技能/任务技图标参考）的结果摘要。
@@ -152,6 +168,8 @@ pub fn init_native_assets(reader: &Arc<SqPackReader>) -> NativeAssetsLoadSummary
 
     let (specialist_icon_refs, hotbar_bright_icon_refs) = init_native_icon_references(reader);
     let duty_icon_descriptors = init_native_duty_icon_descriptors(reader);
+    let buff_icon_templates = init_native_buff_icon_templates(reader);
+    let ui_color_polarities = init_native_ui_color_polarities(reader);
 
     tracing::info!(
         cjk_available = cjk_font.available,
@@ -159,6 +177,8 @@ pub fn init_native_assets(reader: &Arc<SqPackReader>) -> NativeAssetsLoadSummary
         specialist_icon_refs,
         hotbar_bright_icon_refs,
         duty_icon_descriptors,
+        buff_icon_templates,
+        ui_color_polarities,
         "finished vision native SqPack asset initialization"
     );
 

@@ -111,6 +111,52 @@ pub fn icon_tex_path(icon_id: u32, high_res: bool) -> String {
     }
 }
 
+/// Apply `_hr1.tex` suffix to a `.tex` resource path when `high_res` is true.
+fn with_tex_hr_suffix(path: &str, high_res: bool) -> String {
+    if !high_res {
+        return path.to_string();
+    }
+    if path.ends_with("_hr1.tex") {
+        path.to_string()
+    } else if let Some(stem) = path.strip_suffix(".tex") {
+        format!("{stem}_hr1.tex")
+    } else {
+        format!("{path}_hr1.tex")
+    }
+}
+
+/// Resolve an `.uld` `ashd0101` asset path with FFXIV's exact 7-bit `theme_flag` bitmask
+/// redirection (`%simg%02d/%s`, verified at `ffxiv_dx11.exe@0x140668e31`).
+pub fn resolve_themed_uld_tex_path(
+    base_path: &str,
+    theme_flag: u32,
+    theme_id: u8,
+    high_res: bool,
+) -> String {
+    let redirected =
+        if theme_id > 0 && theme_id <= 7 && (theme_flag & (1u32 << (theme_id - 1))) != 0 {
+            if let Some((dir, file)) = base_path.rsplit_once('/') {
+                format!("{dir}/img{theme_id:02}/{file}")
+            } else {
+                format!("img{theme_id:02}/{base_path}")
+            }
+        } else {
+            base_path.to_string()
+        };
+    with_tex_hr_suffix(&redirected, high_res)
+}
+
+/// Build an `ui/uld/` texture path from a texture stem (e.g. `"Synthesis"` or `"WindowA_Line"`).
+pub fn uld_tex_path(stem: &str, theme_id: u8, high_res: bool) -> String {
+    let base = format!("ui/uld/{stem}.tex");
+    let flag = if theme_id > 0 && theme_id <= 7 {
+        1u32 << (theme_id - 1)
+    } else {
+        0
+    };
+    resolve_themed_uld_tex_path(&base, flag, theme_id, high_res)
+}
+
 /// Read `<game>/ffxivgame.ver` adjacent to `sqpack_dir`, falling back to `"local-sqpack"`.
 pub fn read_game_version(sqpack_dir: &Path) -> String {
     if let Some(game_dir) = sqpack_dir.parent()
@@ -402,6 +448,45 @@ impl SqPackReader {
         }
     }
 
+    /// Synchronously decode an FFXIV `.uld` texture (`060000`) into RGBA8 using the exact
+    /// `ashd0101` 7-bit `theme_flag` redirection (`%simg%02d/%s`), preferring `_hr1.tex` when
+    /// `high_res` is true and returning `(texture, scale_div)` where `scale_div` is `2` for
+    /// `_hr1.tex` and `1` for standard `.tex`.
+    pub fn read_uld_tex_rgba8(
+        &self,
+        base_path: &str,
+        theme_flag: u32,
+        theme_id: u8,
+        high_res: bool,
+    ) -> Result<(DecodedTexture, u32), SqPackError> {
+        let is_redirected =
+            theme_id > 0 && theme_id <= 7 && (theme_flag & (1u32 << (theme_id - 1))) != 0;
+
+        if high_res {
+            let p = resolve_themed_uld_tex_path(base_path, theme_flag, theme_id, true);
+            if let Ok(tex) = self.read_tex_rgba8(&p) {
+                return Ok((tex, 2));
+            }
+        }
+        let sd_path = resolve_themed_uld_tex_path(base_path, theme_flag, theme_id, false);
+        let sd_err = match self.read_tex_rgba8(&sd_path) {
+            Ok(tex) => return Ok((tex, 1)),
+            Err(err) => err,
+        };
+        if is_redirected {
+            if high_res {
+                let p = with_tex_hr_suffix(base_path, true);
+                if let Ok(tex) = self.read_tex_rgba8(&p) {
+                    return Ok((tex, 2));
+                }
+            }
+            if let Ok(tex) = self.read_tex_rgba8(base_path) {
+                return Ok((tex, 1));
+            }
+        }
+        Err(sd_err)
+    }
+
     /// Synchronously read and parse an FFXIV `.fdt` (`fcsv0100`) bitmap font index.
     pub fn read_fdt(&self, resource: &str) -> Result<Fdt, SqPackError> {
         let bytes = self.read_bytes(resource)?;
@@ -452,6 +537,45 @@ mod tests {
         assert_eq!(icon_tex_path(1953, false), "ui/icon/001000/001953.tex");
         assert_eq!(icon_tex_path(61277, true), "ui/icon/061000/061277_hr1.tex");
         assert_eq!(icon_tex_path(22614, false), "ui/icon/022000/022614.tex");
+    }
+
+    #[test]
+    fn themed_uld_tex_path_follows_7bit_theme_flag_bitmask() {
+        // WindowA_Gradation.tex has theme_flag = 0x7c (bits 2..6 -> themes 3..7 only)
+        assert_eq!(
+            resolve_themed_uld_tex_path("ui/uld/WindowA_Gradation.tex", 0x7c, 0, true),
+            "ui/uld/WindowA_Gradation_hr1.tex"
+        );
+        assert_eq!(
+            resolve_themed_uld_tex_path("ui/uld/WindowA_Gradation.tex", 0x7c, 1, true),
+            "ui/uld/WindowA_Gradation_hr1.tex"
+        );
+        assert_eq!(
+            resolve_themed_uld_tex_path("ui/uld/WindowA_Gradation.tex", 0x7c, 2, true),
+            "ui/uld/WindowA_Gradation_hr1.tex"
+        );
+        assert_eq!(
+            resolve_themed_uld_tex_path("ui/uld/WindowA_Gradation.tex", 0x7c, 3, true),
+            "ui/uld/img03/WindowA_Gradation_hr1.tex"
+        );
+        assert_eq!(
+            resolve_themed_uld_tex_path("ui/uld/WindowA_Gradation.tex", 0x7c, 7, false),
+            "ui/uld/img07/WindowA_Gradation.tex"
+        );
+        // OperationGuide.tex has theme_flag = 0x00 -> never redirects
+        assert_eq!(
+            resolve_themed_uld_tex_path("ui/uld/OperationGuide.tex", 0x00, 7, true),
+            "ui/uld/OperationGuide_hr1.tex"
+        );
+        // Helper by stem
+        assert_eq!(
+            uld_tex_path("Synthesis", 0, true),
+            "ui/uld/Synthesis_hr1.tex"
+        );
+        assert_eq!(
+            uld_tex_path("Synthesis", 7, true),
+            "ui/uld/img07/Synthesis_hr1.tex"
+        );
     }
 
     #[test]

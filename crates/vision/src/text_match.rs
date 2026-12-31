@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use ffprofile::{GlyphBitmap, LazyFontAtlas, PixelRect, SqPackError, SqPackReader};
@@ -6,6 +8,7 @@ use image::{RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::NormalizedRect;
+use crate::primitives::{PanelBgMode, TextPolarity, extract_panel_text_foreground};
 
 /// 暗底面板文字提取的默认水平字块合并最大间距倍率（相对行高 `line_h`），
 /// 保持状态/Buff/经验条等既有调用方行为完全不变。
@@ -192,8 +195,20 @@ pub fn init_native_cjk_font_from_reader(
     }
 }
 
+const THREAD_SCOPED_GEN_BASE: u64 = 1u64 << 60;
+static NEXT_THREAD_SCOPED_GEN: AtomicU64 = AtomicU64::new(THREAD_SCOPED_GEN_BASE);
+
+type ScopedFontSlot = Option<(u64, Option<Arc<dyn BitmapTextFont>>)>;
+
+thread_local! {
+    static SCOPED_CJK_FONT: RefCell<ScopedFontSlot> = const { RefCell::new(None) };
+}
+
 /// 返回当前进程生效的原生 CJK 位图字体（未激活时返回 `None`，严格 fail-closed）。
 pub fn active_cjk_font() -> Option<Arc<dyn BitmapTextFont>> {
+    if let Some(opt) = SCOPED_CJK_FONT.with(|cell| cell.borrow().as_ref().map(|(_, f)| f.clone())) {
+        return opt;
+    }
     ACTIVE_CJK_FONT
         .read()
         .ok()
@@ -202,6 +217,13 @@ pub fn active_cjk_font() -> Option<Arc<dyn BitmapTextFont>> {
 
 /// 返回当前进程生效的原生 CJK 字体及其单调代际号；未激活时返回 `None`。
 pub fn active_cjk_font_with_gen() -> Option<(u64, Arc<dyn BitmapTextFont>)> {
+    if let Some(opt) = SCOPED_CJK_FONT.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|(g, f)| f.as_ref().map(|font| (*g, Arc::clone(font))))
+    }) {
+        return opt;
+    }
     ACTIVE_CJK_FONT.read().ok().and_then(|guard| {
         guard
             .font
@@ -212,6 +234,9 @@ pub fn active_cjk_font_with_gen() -> Option<(u64, Arc<dyn BitmapTextFont>)> {
 
 /// 返回当前 CJK 字体代际号（每次激活、热替换或测试切换均单调递增）。
 pub fn cjk_font_generation() -> u64 {
+    if let Some(g) = SCOPED_CJK_FONT.with(|cell| cell.borrow().as_ref().map(|(g, _)| *g)) {
+        return g;
+    }
     ACTIVE_CJK_FONT
         .read()
         .map(|guard| guard.generation)
@@ -220,9 +245,7 @@ pub fn cjk_font_generation() -> u64 {
 
 /// 返回进程内原生 CJK 字体的加载状态（含来源或未激活告警文案），供 UI 与诊断面板展示。
 pub fn cjk_font_status() -> CjkFontStatus {
-    if let Ok(guard) = ACTIVE_CJK_FONT.read()
-        && let Some(ref font) = guard.font
-    {
+    if let Some(font) = active_cjk_font() {
         return CjkFontStatus {
             available: true,
             source: Some(font.source_label().to_string()),
@@ -238,10 +261,7 @@ pub fn cjk_font_status() -> CjkFontStatus {
 
 /// 进程内是否已激活可用原生 CJK 字体。
 pub fn is_cjk_font_available() -> bool {
-    ACTIVE_CJK_FONT
-        .read()
-        .map(|guard| guard.font.is_some())
-        .unwrap_or(false)
+    active_cjk_font().is_some()
 }
 
 /// 校验给定字体是否包含制作窗口 Buff / 状态识别所需的基础简体中文字形。
@@ -279,6 +299,10 @@ impl<T> FontGenCache<T> {
         build: impl FnOnce(&dyn BitmapTextFont) -> Option<T>,
     ) -> Option<Arc<T>> {
         let (font_gen, font) = active_cjk_font_with_gen()?;
+        if font_gen >= THREAD_SCOPED_GEN_BASE {
+            // Thread-local test override: never overwrite or race with global production cache.
+            return Some(Arc::new(build(font.as_ref())?));
+        }
         if let Ok(guard) = self.inner.read()
             && let Some((cached_gen, ref cached)) = *guard
             && cached_gen == font_gen
@@ -293,9 +317,28 @@ impl<T> FontGenCache<T> {
     }
 }
 
-/// 测试辅助：串行化临时替换全局 CJK 字体并在闭包结束（含 panic）时自动恢复原字体与代际。
+/// 测试辅助：线程隔离地临时替换当前线程 CJK 字体（`Some(font)` 绝不污染并发测试线程），
+/// 当传入 `None` 时串行化保存并恢复进程全局 CJK 字体状态。
 #[doc(hidden)]
 pub fn with_scoped_cjk_font<R>(font: Option<Arc<dyn BitmapTextFont>>, f: impl FnOnce() -> R) -> R {
+    if let Some(local_font) = font {
+        struct LocalRestoreGuard {
+            prev: ScopedFontSlot,
+        }
+        impl Drop for LocalRestoreGuard {
+            fn drop(&mut self) {
+                SCOPED_CJK_FONT.with(|cell| {
+                    *cell.borrow_mut() = self.prev.take();
+                });
+            }
+        }
+        let font_gen = NEXT_THREAD_SCOPED_GEN.fetch_add(1, Ordering::Relaxed);
+        let prev =
+            SCOPED_CJK_FONT.with(|cell| cell.borrow_mut().replace((font_gen, Some(local_font))));
+        let _guard = LocalRestoreGuard { prev };
+        return f();
+    }
+
     static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let _serial = TEST_LOCK
         .get_or_init(|| Mutex::new(()))
@@ -304,9 +347,13 @@ pub fn with_scoped_cjk_font<R>(font: Option<Arc<dyn BitmapTextFont>>, f: impl Fn
 
     struct RestoreGuard {
         prev: Option<Arc<dyn BitmapTextFont>>,
+        prev_local: ScopedFontSlot,
     }
     impl Drop for RestoreGuard {
         fn drop(&mut self) {
+            SCOPED_CJK_FONT.with(|cell| {
+                *cell.borrow_mut() = self.prev_local.take();
+            });
             if let Ok(mut guard) = ACTIVE_CJK_FONT.write() {
                 guard.generation = guard.generation.wrapping_add(1).max(1);
                 guard.font = self.prev.take();
@@ -314,13 +361,14 @@ pub fn with_scoped_cjk_font<R>(font: Option<Arc<dyn BitmapTextFont>>, f: impl Fn
         }
     }
 
+    let prev_local = SCOPED_CJK_FONT.with(|cell| cell.borrow_mut().take());
     let prev = if let Ok(mut guard) = ACTIVE_CJK_FONT.write() {
         guard.generation = guard.generation.wrapping_add(1).max(1);
-        std::mem::replace(&mut guard.font, font)
+        guard.font.take()
     } else {
         None
     };
-    let _restore = RestoreGuard { prev };
+    let _restore = RestoreGuard { prev, prev_local };
     f()
 }
 
@@ -634,10 +682,18 @@ impl TextForegroundCrop {
     }
 }
 
-/// 从暗底面板 ROI 提取单行亮色（白/金/红/青/绿）前景文字的紧致归一化灰度图，
+/// 从全 8 主题面板 ROI 提取单行前景文字的紧致归一化灰度图（默认 `AutoBlind` 兼容旧调用方），
 /// 可直接送入 [`ClosedVocabMatcher::match_crop`] 或 [`resample_bilinear`] + [`best_shift_zncc`]。
 pub fn extract_dark_panel_text_crop(roi: &RgbaImage) -> Option<TextForegroundCrop> {
-    extract_dark_panel_text_crop_with_gap(roi, DEFAULT_TEXT_INTER_GAP_RATIO)
+    extract_panel_text_crop_with_gap(roi, DEFAULT_TEXT_INTER_GAP_RATIO, TextPolarity::AutoBlind)
+}
+
+/// 同 [`extract_dark_panel_text_crop`]，允许显式传入 L1 可选 1-bit 极性位 [`TextPolarity`]。
+pub fn extract_panel_text_crop(
+    roi: &RgbaImage,
+    polarity: TextPolarity,
+) -> Option<TextForegroundCrop> {
+    extract_panel_text_crop_with_gap(roi, DEFAULT_TEXT_INTER_GAP_RATIO, polarity)
 }
 
 /// 同 [`extract_dark_panel_text_crop`]，允许自定义水平字块合并最大间距倍率 `max_inter_gap_ratio`
@@ -647,57 +703,30 @@ pub fn extract_dark_panel_text_crop_with_gap(
     roi: &RgbaImage,
     max_inter_gap_ratio: f32,
 ) -> Option<TextForegroundCrop> {
+    extract_panel_text_crop_with_gap(roi, max_inter_gap_ratio, TextPolarity::AutoBlind)
+}
+
+/// 基于 L1 2D 局部中值去底（`P6` / `P1b`）的全 8 主题面板文字提取。
+pub fn extract_panel_text_crop_with_gap(
+    roi: &RgbaImage,
+    max_inter_gap_ratio: f32,
+    polarity: TextPolarity,
+) -> Option<TextForegroundCrop> {
     let (w, h) = roi.dimensions();
     if w < 8 || h < 6 {
         return None;
     }
-    let w_usize = w as usize;
-    let h_usize = h as usize;
-    let len = w_usize * h_usize;
-
-    // 1. 分通道 25% 分位数估计面板背景色（兼容中性深灰及深蓝/青灰等带色暗底面板）
-    let mut rs = Vec::with_capacity(len);
-    let mut gs = Vec::with_capacity(len);
-    let mut bs = Vec::with_capacity(len);
-    for px in roi.pixels() {
-        rs.push(px[0]);
-        gs.push(px[1]);
-        bs.push(px[2]);
-    }
-    let q25 = len / 4;
-    let (_, bg_r_ref, _) = rs.select_nth_unstable(q25);
-    let (_, bg_g_ref, _) = gs.select_nth_unstable(q25);
-    let (_, bg_b_ref, _) = bs.select_nth_unstable(q25);
-    let bg_r = f32::from(*bg_r_ref);
-    let bg_g = f32::from(*bg_g_ref);
-    let bg_b = f32::from(*bg_b_ref);
-    let bg_lum = 0.299 * bg_r + 0.587 * bg_g + 0.114 * bg_b;
-
-    // 2. 前景对比度图（同时覆盖高亮白字与高饱和彩色字）
-    let mut sig = vec![0.0f32; len];
-    let mut peak_sig = 0.0f32;
-    for y in 0..h_usize {
-        for x in 0..w_usize {
-            let px = roi.get_pixel(x as u32, y as u32);
-            let r = f32::from(px[0]);
-            let g = f32::from(px[1]);
-            let b = f32::from(px[2]);
-            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
-            let lum_diff = (lum - bg_lum).max(0.0);
-            let ch_diff = (r - bg_r).max(g - bg_g).max(b - bg_b).max(0.0);
-            let val = lum_diff.max(ch_diff);
-            sig[y * w_usize + x] = val;
-            if val > peak_sig {
-                peak_sig = val;
-            }
-        }
-    }
-    if peak_sig < 42.0 {
+    let fg = extract_panel_text_foreground(roi, PanelBgMode::LocalMedian2D, polarity)?;
+    let w_usize = fg.width;
+    let h_usize = fg.height;
+    let sig = fg.data;
+    let peak_sig = fg.peak;
+    if peak_sig < 38.0 {
         return None;
     }
 
     // 3. 主水平文字带
-    let thr = (peak_sig * 0.34).max(36.0);
+    let thr = (peak_sig * 0.34).max(32.0);
     let mut row_counts = vec![0usize; h_usize];
     for y in 0..h_usize {
         let mut cnt = 0usize;
@@ -1370,6 +1399,20 @@ pub fn extract_recipe_title_crop(
     synthesis_window_rect: PixelRect,
     recipe_title_roi: NormalizedRect,
 ) -> Option<TextForegroundCrop> {
+    extract_recipe_title_crop_with_polarity(
+        frame,
+        synthesis_window_rect,
+        recipe_title_roi,
+        TextPolarity::AutoBlind,
+    )
+}
+
+pub fn extract_recipe_title_crop_with_polarity(
+    frame: &RgbaImage,
+    synthesis_window_rect: PixelRect,
+    recipe_title_roi: NormalizedRect,
+    polarity: TextPolarity,
+) -> Option<TextForegroundCrop> {
     if synthesis_window_rect.width < 64.0 || synthesis_window_rect.height < 48.0 {
         return None;
     }
@@ -1395,7 +1438,7 @@ pub fn extract_recipe_title_crop(
         return None;
     }
     let sub = imageops::crop_imm(frame, x, y, w, h).to_image();
-    let crop = extract_dark_panel_text_crop_with_gap(&sub, RECIPE_TITLE_INTER_GAP_RATIO)?;
+    let crop = extract_panel_text_crop_with_gap(&sub, RECIPE_TITLE_INTER_GAP_RATIO, polarity)?;
     (crop.height >= RECIPE_TITLE_MIN_CROP_HEIGHT).then_some(crop)
 }
 
@@ -1427,10 +1470,32 @@ pub fn match_recipe_title_in_frame(
     recipe_title_roi: NormalizedRect,
     candidate_names: &[String],
 ) -> Option<TextMatchResult> {
+    match_recipe_title_in_frame_with_polarity(
+        frame,
+        synthesis_window_rect,
+        recipe_title_roi,
+        candidate_names,
+        TextPolarity::AutoBlind,
+    )
+}
+
+/// 同 [`match_recipe_title_in_frame`]，显式透传 L1 1-bit 极性提示 [`TextPolarity`]。
+pub fn match_recipe_title_in_frame_with_polarity(
+    frame: &RgbaImage,
+    synthesis_window_rect: PixelRect,
+    recipe_title_roi: NormalizedRect,
+    candidate_names: &[String],
+    polarity: TextPolarity,
+) -> Option<TextMatchResult> {
     if candidate_names.len() <= 1 || !is_cjk_font_available() {
         return None;
     }
-    let crop = extract_recipe_title_crop(frame, synthesis_window_rect, recipe_title_roi)?;
+    let crop = extract_recipe_title_crop_with_polarity(
+        frame,
+        synthesis_window_rect,
+        recipe_title_roi,
+        polarity,
+    )?;
     match_recipe_title_candidates(&crop, candidate_names)
 }
 

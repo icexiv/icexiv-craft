@@ -64,14 +64,15 @@ pub use locator::{
 #[cfg(feature = "profile")]
 pub use profile::{
     DEFAULT_RELOAD_MAX_RETRIES, DEFAULT_RELOAD_RETRY_BACKOFF, DatFile, FfxivProfileSnapshot,
-    FileStamp, FileTimestamps, ProfileLoadError, ProfileResult,
+    FileStamp, FileTimestamps, ProfileLoadError, ProfileResult, color_theme_type_from_cfg,
+    ui_asset_type_from_cfg,
 };
 #[cfg(feature = "sqpack")]
 pub use sqpack::{
     DEFAULT_INDEX_CACHE_BYTES, DEFAULT_MAX_READ_BYTES, DEFAULT_MAX_TEX_DECODE_BYTES,
     DecodedTexture, FontAtlasLayout, GlyphBitmap, LazyFontAtlas, SqPackError, SqPackReader,
     SyncLocalFile, SyncLocalPackSource, block_on_ready, icon_tex_path, read_game_version,
-    resolve_sqpack_dir,
+    resolve_sqpack_dir, resolve_themed_uld_tex_path, uld_tex_path,
 };
 #[cfg(feature = "profile")]
 pub use watcher::{

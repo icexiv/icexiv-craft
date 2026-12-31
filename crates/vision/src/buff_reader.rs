@@ -1,12 +1,17 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+use ffprofile::SqPackReader;
 use image::{Rgba, RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::{NormalizedRect, WindowCalibration};
 use crate::digit_ocr::{
     DigitFontFamily, DigitReadMode, read_uint_italic_regular, read_uint_with_family,
+};
+use crate::primitives::{
+    EmptyPanelMedianDiff, MaskedIconTemplate, PanelBgMode, PreparedIconRoi, TextPolarity,
+    detect_empty_panel_median_diff, extract_panel_text_foreground,
 };
 use crate::text_match::{BitmapTextFont, FontGenCache, rasterize_text_template, resample_bilinear};
 
@@ -17,7 +22,9 @@ pub const BUFF_GRID_ROWS: usize = 4;
 /// 制作窗口下半区 Buff 面板归一化几何常量（基于实机 476×379 基准分辨率与 150% 实帧精确标定）
 const PANEL_X0: f32 = 0.016;
 const PANEL_X1: f32 = 0.984;
-const PANEL_Y0: f32 = 0.514;
+// Stay strictly below the Synthesis2 top bevel/divider (y ≈ 190..197 -> 0.501..0.520)
+// so colored/light/classic theme bevels never merge into Buff Row 0 (ROW_Y0 = 0.525).
+const PANEL_Y0: f32 = 0.521;
 const PANEL_Y1: f32 = 0.842;
 
 const COL_X0: f32 = 0.020;
@@ -483,20 +490,101 @@ impl ObservedCraftingBuffs {
     }
 }
 
-/// FF14 `Synthesis` 制作窗口 Buff 面板多槽无状态读取器（纯 CPU，单帧 `< 3ms`）
+/// Official CN 7.55 SqPack Status icon IDs (`exd/status_0_chs.exd`) for crafting buffs.
+/// `InnerQuiet` stacks `1..=10` occupy `217321..=217330` sequentially.
+const BUFF_ICON_W: usize = 16;
+const BUFF_ICON_H: usize = 22;
+
+struct BuffIconEntry {
+    kind: CraftingBuffKind,
+    /// Present (`Some(1..=10)`) for `InnerQuiet` stack icons `217321..=217330`.
+    iq_stack: Option<u8>,
+    template: MaskedIconTemplate,
+}
+
+static NATIVE_BUFF_ICON_BANK: RwLock<Option<Arc<Vec<BuffIconEntry>>>> = RwLock::new(None);
+
+/// Load and cache all official crafting Buff status icons from SqPack (`ui/icon/..._hr1.tex`)
+/// as Alpha-masked RGB + Gradient ZNCC (`M6`) templates.
+pub fn init_native_buff_icon_templates(reader: &SqPackReader) -> usize {
+    const SINGLE_ICONS: &[(CraftingBuffKind, u32)] = &[
+        (CraftingBuffKind::MuscleMemory, 216_125),
+        (CraftingBuffKind::Manipulation, 211_651),
+        (CraftingBuffKind::WasteNot, 211_701),
+        (CraftingBuffKind::WasteNot2, 211_702),
+        (CraftingBuffKind::Veneration, 216_126),
+        (CraftingBuffKind::Innovation, 211_652),
+        (CraftingBuffKind::GreatStrides, 216_105),
+        (CraftingBuffKind::HeartAndSoul, 216_127),
+        (CraftingBuffKind::TrainedPerfection, 216_129),
+        (CraftingBuffKind::Expedience, 216_128),
+        (CraftingBuffKind::FinalAppraisal, 216_124),
+        (CraftingBuffKind::CosmicSteadyHand, 211_551),
+        (CraftingBuffKind::MaterialMiracle, 216_254),
+    ];
+
+    let mut entries = Vec::with_capacity(SINGLE_ICONS.len() + 10);
+    // Load all 10 InnerQuiet stack icons (217321..=217330)
+    for stack in 1u8..=10u8 {
+        let icon_id = 217_320 + u32::from(stack);
+        if let Ok(tex) = reader.read_icon_rgba8(icon_id)
+            && let Some(img) = RgbaImage::from_raw(tex.width, tex.height, tex.rgba)
+            && let Some(template) =
+                MaskedIconTemplate::from_rgba(&img, BUFF_ICON_W, BUFF_ICON_H, |_, _| false)
+        {
+            entries.push(BuffIconEntry {
+                kind: CraftingBuffKind::InnerQuiet,
+                iq_stack: Some(stack),
+                template,
+            });
+        }
+    }
+    for &(kind, icon_id) in SINGLE_ICONS {
+        if let Ok(tex) = reader.read_icon_rgba8(icon_id)
+            && let Some(img) = RgbaImage::from_raw(tex.width, tex.height, tex.rgba)
+            && let Some(template) =
+                MaskedIconTemplate::from_rgba(&img, BUFF_ICON_W, BUFF_ICON_H, |_, _| false)
+        {
+            entries.push(BuffIconEntry {
+                kind,
+                iq_stack: None,
+                template,
+            });
+        }
+    }
+    let count = entries.len();
+    if count > 0
+        && let Ok(mut guard) = NATIVE_BUFF_ICON_BANK.write()
+    {
+        *guard = Some(Arc::new(entries));
+    }
+    count
+}
+
+fn active_buff_icon_bank() -> Option<Arc<Vec<BuffIconEntry>>> {
+    NATIVE_BUFF_ICON_BANK.read().ok().and_then(|g| g.clone())
+}
+
+/// FF14 `Synthesis` 制作窗口 Buff 面板多槽无状态读取器（纯 CPU，全 8 主题 L1 `B1` + `M6` + 双极性中文模板）
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SynthesisBuffReader;
 
 impl SynthesisBuffReader {
-    /// 从已标定的 `Synthesis` 制作窗口中直接读取全部活跃 Buff 及层数/剩余回合。
-    ///
-    /// - 返回 `None`：窗口尺寸过小或面板区域超出画面无法读取；
-    /// - 返回 `Some(buffs)` 且 `buffs.is_empty()`：确认面板无任何活跃 Buff；
-    /// - 返回 `Some(buffs)` 且 `!buffs.is_empty()`：返回所有识别出的活跃 Buff 明细与结构化数值。
+    /// 从已标定的 `Synthesis` 制作窗口中直接读取全部活跃 Buff 及层数/剩余回合（全盲全主题模式）。
     pub fn read_calibrated(
         &self,
         frame: &RgbaImage,
         syn_cal: &WindowCalibration,
+    ) -> Option<ObservedCraftingBuffs> {
+        self.read_calibrated_with_polarity(frame, syn_cal, TextPolarity::AutoBlind)
+    }
+
+    /// 从已标定的 `Synthesis` 制作窗口中直接读取全部活跃 Buff（显式传入 L1 1-bit 极性提示）。
+    pub fn read_calibrated_with_polarity(
+        &self,
+        frame: &RgbaImage,
+        syn_cal: &WindowCalibration,
+        polarity: TextPolarity,
     ) -> Option<ObservedCraftingBuffs> {
         let start = Instant::now();
         let (fw, fh) = frame.dimensions();
@@ -514,14 +602,23 @@ impl SynthesisBuffReader {
             return None;
         }
 
-        // 1. 极速行扫描：以 2px 步长定位 Buff 面板内的非空水平带，空面板 < 0.05ms 直接返回
-        let active_row_ys = detect_active_row_ys(frame, syn_cal);
+        // 1. L1 B1 (2× downsampled 2D local-median color deviation >= 34): 0% empty FPR across all 8 themes!
+        let panel_diff = detect_empty_panel_median_diff(frame, panel_rect, 34.0)?;
+        if panel_diff.active_ratio < 0.0025 {
+            let mut empty = ObservedCraftingBuffs::confirmed_empty();
+            empty.elapsed_ms = start.elapsed().as_secs_f32() * 1000.0;
+            return Some(empty);
+        }
+
+        // 2. Locate active horizontal buff bands directly from `panel_diff.diff_map`
+        let active_row_ys = detect_active_row_ys_from_diff(&panel_diff, syn_cal);
         if active_row_ys.is_empty() {
             let mut empty = ObservedCraftingBuffs::confirmed_empty();
             empty.elapsed_ms = start.elapsed().as_secs_f32() * 1000.0;
             return Some(empty);
         }
 
+        let icon_bank = active_buff_icon_bank();
         let mut out = ObservedCraftingBuffs::default();
         let mut slot_conf_sum = 0.0f32;
         let mut slot_conf_cnt = 0.0f32;
@@ -530,36 +627,52 @@ impl SynthesisBuffReader {
             let mut row_has_any = false;
             for col in 0..BUFF_GRID_COLS {
                 let layout = BuffSlotLayout::at_row_y(row_idx as u8, col as u8, row_y);
-                if !is_slot_occupied(frame, syn_cal, &layout) {
+                if !is_slot_occupied_from_diff(&panel_diff, syn_cal, &layout, fw, fh) {
                     continue;
                 }
                 row_has_any = true;
 
                 let name_px = syn_cal.to_clamped_pixel_rect(layout.name_rect, fw, fh);
-                let Some(name_crop) = crop_rect(frame, name_px) else {
+                let name_crop = crop_rect(frame, name_px);
+                // Official Buff icons in Synthesis.uld Comp 1007 are 24×32 logical px
+                // (24/476 = 0.0504, 32/379 = 0.0844); use exact full aspect ratio for M6 matching.
+                let full_icon_rect = NormalizedRect::new(
+                    layout.icon_rect.x,
+                    layout.icon_rect.y,
+                    0.0504f32.min(1.0 - layout.icon_rect.x),
+                    0.0844f32.min(1.0 - layout.icon_rect.y),
+                );
+                let icon_px = syn_cal.to_clamped_pixel_rect(full_icon_rect, fw, fh);
+                let icon_crop = crop_rect(frame, icon_px);
+
+                let Some((mut kind, name_score, iq_icon_stack)) = classify_buff_slot_joint(
+                    name_crop.as_ref(),
+                    icon_crop.as_ref(),
+                    icon_bank.as_deref().map(Vec::as_slice),
+                    polarity,
+                ) else {
                     out.unrecognized_slots = out.unrecognized_slots.saturating_add(1);
                     continue;
                 };
 
-                let Some((mut kind, name_score)) = match_buff_name(&name_crop) else {
-                    out.unrecognized_slots = out.unrecognized_slots.saturating_add(1);
-                    continue;
-                };
-
-                // 强安全消歧：「工匠的良机」(Expedience，必带下方回合数 1..=3 且为粉紫手图标)
-                // 与「工匠的绝技」(TrainedPerfection，无下方回合数、金/银徽图标) 共享前缀「工匠的」。
-                // 绝不允许把带回合数或粉紫手图标的「工匠的良机」误判为「工匠的绝技」导致低耐久炸炉！
+                // Safety disambiguation between same-prefix 5-char buffs ("工匠的绝技" vs "工匠的良机"):
+                // Expedience carries a 1..=3 turn duration below the name; TrainedPerfection has none.
                 if kind == CraftingBuffKind::TrainedPerfection
-                    && (probe_small_duration(frame, syn_cal, &layout).is_some()
-                        || has_expedience_magenta_icon(frame, syn_cal, &layout))
+                    && probe_small_duration(frame, syn_cal, &layout, polarity).is_some()
                 {
                     kind = CraftingBuffKind::Expedience;
                 }
 
-                let (value, val_conf, value_ok) =
-                    read_slot_value(frame, syn_cal, &layout, kind, name_score);
+                let (value, val_conf, value_ok) = read_slot_value(
+                    frame,
+                    syn_cal,
+                    &layout,
+                    kind,
+                    name_score,
+                    polarity,
+                    iq_icon_stack,
+                );
                 if !value_ok {
-                    // 定时 Buff 读不出有效回合数时标记降置信，避免写入 0 或错误层数
                     out.unrecognized_slots = out.unrecognized_slots.saturating_add(1);
                     continue;
                 }
@@ -586,9 +699,6 @@ impl SynthesisBuffReader {
 
         if slot_conf_cnt > 0.0 {
             let base_conf = slot_conf_sum / slot_conf_cnt;
-            // 当面板内已清晰识别出任意高置信 Buff 槽时，不因其他无关未识别槽位过度扣减综合置信度，
-            // 让已高置信识别的槽位可稳定参与逐槽容错同步
-            // （整面板覆写仍由 `is_high_confidence()` 严格要求 `unrecognized_slots == 0` 守门）。
             let has_clean_slot = out.slots.iter().any(ObservedBuffSlot::is_high_confidence);
             let penalty = if has_clean_slot {
                 0.0
@@ -607,65 +717,201 @@ impl SynthesisBuffReader {
     }
 }
 
-/// 扫描制作窗口下半区暗灰面板，返回每一行包含活跃 Buff 的归一化纵坐标起点 `row_y`
-fn detect_active_row_ys(frame: &RgbaImage, syn_cal: &WindowCalibration) -> Vec<f32> {
-    let (fw, fh) = frame.dimensions();
+type BuffSlotJointMatch = (CraftingBuffKind, f32, Option<(u8, f32)>);
+type BuffIconScores = ([f32; 15], Option<(u8, f32)>);
+
+/// Fuse M6 official Alpha-masked icon matching (`icon_bank`) with L1 dual-polarity `ChnAXIS`
+/// name ZNCC. Gracefully degrades to pure name ZNCC when native SqPack icons are unavailable.
+fn classify_buff_slot_joint(
+    name_crop: Option<&RgbaImage>,
+    icon_crop: Option<&RgbaImage>,
+    icon_bank: Option<&[BuffIconEntry]>,
+    polarity: TextPolarity,
+) -> Option<BuffSlotJointMatch> {
+    let name_scores = name_crop.and_then(|nc| match_buff_name_all_scores(nc, polarity));
+
+    // Score icon crop against all 14 official SqPack buff icons (M6) if available
+    let mut icon_best_per_kind: Option<BuffIconScores> = None;
+    if let (Some(ic), Some(bank)) = (icon_crop, icon_bank)
+        && let Some(prep) = PreparedIconRoi::from_rgba(ic, BUFF_ICON_W, BUFF_ICON_H)
+    {
+        let mut scores = [-1.0f32; 15];
+        let mut best_iq_stack: Option<(u8, f32)> = None;
+        let mut second_iq_score = -1.0f32;
+        for entry in bank {
+            let sc = prep.score_template(&entry.template);
+            let idx = buff_kind_index(entry.kind);
+            if sc > scores[idx] {
+                scores[idx] = sc;
+            }
+            if let Some(st) = entry.iq_stack {
+                match best_iq_stack {
+                    None => best_iq_stack = Some((st, sc)),
+                    Some((_, bsc)) if sc > bsc => {
+                        second_iq_score = bsc;
+                        best_iq_stack = Some((st, sc));
+                    }
+                    Some(_) if sc > second_iq_score => {
+                        second_iq_score = sc;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Trust icon-derived InnerQuiet stack hint when M6 official-icon correlation is strong
+        let iq_hint = best_iq_stack.filter(|&(_, sc)| sc >= 0.52).map(|(st, sc)| {
+            let margin = (sc - second_iq_score).max(0.0);
+            (st, (sc * 0.85 + margin * 1.5).clamp(0.55, 0.99))
+        });
+        icon_best_per_kind = Some((scores, iq_hint));
+    }
+
+    match (name_scores, icon_best_per_kind) {
+        (Some(n_sc), Some((i_sc, iq_hint))) => {
+            let mut best: Option<(CraftingBuffKind, f32)> = None;
+            let mut best_icon_only: Option<(CraftingBuffKind, f32)> = None;
+            for (idx, entry) in BUFF_VOCAB.iter().enumerate() {
+                let kind_idx = buff_kind_index(entry.kind);
+                let ns = n_sc[kind_idx];
+                let is = i_sc[kind_idx];
+                if is > best_icon_only.map_or(-1.0, |(_, s)| s) {
+                    best_icon_only = Some((entry.kind, is));
+                }
+                let fused = if is > -0.5 && ns > -0.5 {
+                    0.55 * is + 0.45 * ns
+                } else if is > -0.5 {
+                    is * 0.85
+                } else if ns > -0.5 {
+                    ns * 0.90
+                } else {
+                    -1.0
+                };
+                if best.is_none_or(|(_, bs)| fused > bs) {
+                    best = Some((entry.kind, fused));
+                }
+                let _ = idx;
+            }
+            if let Some((k, sc)) = best
+                && sc >= 0.48
+            {
+                let hint = if k == CraftingBuffKind::InnerQuiet {
+                    iq_hint
+                } else {
+                    None
+                };
+                return Some((k, sc, hint));
+            }
+            // Fallback to strong M6 official icon match if text was obscured
+            if let Some((k, is)) = best_icon_only
+                && is >= 0.68
+            {
+                let hint = if k == CraftingBuffKind::InnerQuiet {
+                    iq_hint
+                } else {
+                    None
+                };
+                return Some((k, is, hint));
+            }
+            None
+        }
+        (Some(n_sc), None) => {
+            let mut best: Option<(CraftingBuffKind, f32)> = None;
+            for entry in BUFF_VOCAB {
+                let sc = n_sc[buff_kind_index(entry.kind)];
+                if best.is_none_or(|(_, bs)| sc > bs) {
+                    best = Some((entry.kind, sc));
+                }
+            }
+            best.filter(|&(_, sc)| sc >= 0.48)
+                .map(|(k, sc)| (k, sc, None))
+        }
+        (None, Some((i_sc, iq_hint))) => {
+            let mut best: Option<(CraftingBuffKind, f32)> = None;
+            for entry in BUFF_VOCAB {
+                let sc = i_sc[buff_kind_index(entry.kind)];
+                if best.is_none_or(|(_, bs)| sc > bs) {
+                    best = Some((entry.kind, sc));
+                }
+            }
+            best.filter(|&(_, sc)| sc >= 0.65).map(|(k, sc)| {
+                let hint = if k == CraftingBuffKind::InnerQuiet {
+                    iq_hint
+                } else {
+                    None
+                };
+                (k, sc, hint)
+            })
+        }
+        (None, None) => None,
+    }
+}
+
+const fn buff_kind_index(kind: CraftingBuffKind) -> usize {
+    match kind {
+        CraftingBuffKind::InnerQuiet => 0,
+        CraftingBuffKind::MuscleMemory => 1,
+        CraftingBuffKind::Manipulation => 2,
+        CraftingBuffKind::WasteNot => 3,
+        CraftingBuffKind::WasteNot2 => 4,
+        CraftingBuffKind::Veneration => 5,
+        CraftingBuffKind::Innovation => 6,
+        CraftingBuffKind::GreatStrides => 7,
+        CraftingBuffKind::Observed => 8,
+        CraftingBuffKind::HeartAndSoul => 9,
+        CraftingBuffKind::TrainedPerfection => 10,
+        CraftingBuffKind::Expedience => 11,
+        CraftingBuffKind::FinalAppraisal => 12,
+        CraftingBuffKind::CosmicSteadyHand => 13,
+        CraftingBuffKind::MaterialMiracle => 14,
+    }
+}
+
+/// 扫描 L1 `B1` 局部中值色差图，返回每一行包含活跃 Buff 的归一化纵坐标起点 `row_y`（全 8 主题通用）
+fn detect_active_row_ys_from_diff(
+    diff: &EmptyPanelMedianDiff,
+    syn_cal: &WindowCalibration,
+) -> Vec<f32> {
     let win_h = (syn_cal.base_height * syn_cal.eff_scale).max(1.0);
-    let panel = syn_cal.to_clamped_pixel_rect(
-        NormalizedRect::new(PANEL_X0, PANEL_Y0, PANEL_X1 - PANEL_X0, PANEL_Y1 - PANEL_Y0),
-        fw,
-        fh,
-    );
-    let x0 = panel.x.round().max(0.0) as u32;
-    let y0 = panel.y.round().max(0.0) as u32;
-    let x1 = (panel.x + panel.width).round().min(fw as f32) as u32;
-    let y1 = (panel.y + panel.height).round().min(fh as f32) as u32;
-    if x1 <= x0 + 16 || y1 <= y0 + 12 {
+    let ds_w = diff.ds_w;
+    let ds_h = diff.ds_h;
+    if ds_w < 8 || ds_h < 6 {
         return Vec::new();
     }
 
-    let rows_len = (y1 - y0) as usize;
-    let sampled_rows = rows_len.div_ceil(2);
-    let cols_len = (x1 - x0) as usize;
-    let sampled_cols = cols_len.div_ceil(2);
-    let mut col_hits = vec![0usize; sampled_cols];
-    let mut active_grid = vec![false; sampled_rows * sampled_cols];
-
-    for r in 0..sampled_rows {
-        let py = y0 + (r * 2) as u32;
-        let row_off = r * sampled_cols;
-        for c in 0..sampled_cols {
-            let px_x = x0 + (c * 2) as u32;
-            let px = frame.get_pixel(px_x, py);
-            let max_c = px[0].max(px[1]).max(px[2]);
-            let min_c = px[0].min(px[1]).min(px[2]);
-            let chroma = max_c - min_c;
-            if max_c >= 125 || (chroma >= 34 && max_c >= 82) {
-                active_grid[row_off + c] = true;
+    let thr = 34.0f32;
+    let mut col_hits = vec![0usize; ds_w];
+    for r in 0..ds_h {
+        let row_off = r * ds_w;
+        for c in 0..ds_w {
+            if diff.diff_map[row_off + c] >= thr {
                 col_hits[c] += 1;
             }
         }
     }
 
-    // 过滤贯穿整个 Buff 面板高度（>= 85% 行均高亮）的细竖线（如叠加 Overlay 边框），不影响正常 Buff 行扫描
-    let col_line_thr = (sampled_rows * 85) / 100;
+    let col_line_thr = (ds_h * 80) / 100;
+    // Also reject full-width horizontal bevel/border lines (> 72% of panel width continuously active)
+    let row_bevel_thr = ((ds_w * 72) / 100) as u32;
+    let ds_step = diff.ds_step.max(1);
+    let rows_len = ds_h * ds_step;
     let mut row_active = vec![0u32; rows_len];
-    for r in 0..sampled_rows {
-        let row_off = r * sampled_cols;
+    for r in 0..ds_h {
+        let row_off = r * ds_w;
         let mut cnt = 0u32;
-        for c in 0..sampled_cols {
-            if active_grid[row_off + c] && (sampled_rows < 20 || col_hits[c] < col_line_thr) {
+        for c in 0..ds_w {
+            if diff.diff_map[row_off + c] >= thr && (ds_h < 16 || col_hits[c] < col_line_thr) {
                 cnt += 1;
             }
         }
-        let dy = r * 2;
-        row_active[dy] = cnt;
-        if dy + 1 < rows_len {
-            row_active[dy + 1] = cnt;
+        let filtered_cnt = if cnt > row_bevel_thr { 0 } else { cnt };
+        let dy0 = r * ds_step;
+        for k in 0..ds_step {
+            if dy0 + k < rows_len {
+                row_active[dy0 + k] = filtered_cnt;
+            }
         }
     }
 
-    // 合并行内微缝（中文名称与下方回合数字之间存在 4~6px 空隙）
     let max_inner_gap = ((win_h * 0.016).round() as usize).max(3);
     let min_band_h = ((win_h * 0.022).round() as usize).max(6);
     let min_row_hits = 4u32;
@@ -706,12 +952,11 @@ fn detect_active_row_ys(frame: &RgbaImage, syn_cal: &WindowCalibration) -> Vec<f
         if bh < min_band_h {
             continue;
         }
-        let abs_top = y0 as f32 + s as f32;
+        let abs_top = diff.origin_y as f32 + s as f32;
         let norm_top = ((abs_top - syn_cal.origin_y) / win_h - 0.002).clamp(PANEL_Y0, 0.775);
         if (bh as f32) <= single_row_max_h {
             row_ys.push(norm_top);
         } else {
-            // 若上下两行紧密相连导致合并为高带，则按标准行距拆分
             let sub_rows = ((bh as f32) / (win_h * ROW_PITCH_Y)).round().max(1.0) as usize;
             for k in 0..sub_rows {
                 let ry = norm_top + k as f32 * ROW_PITCH_Y;
@@ -728,62 +973,46 @@ fn detect_active_row_ys(frame: &RgbaImage, syn_cal: &WindowCalibration) -> Vec<f
     row_ys
 }
 
-/// 快速判断单个 Buff 槽位是否有可见图标或中文名内容（2px 步长，< 0.005ms）
-fn is_slot_occupied(
-    frame: &RgbaImage,
+/// 基于 L1 `B1` 局部中值色差图判断单个 Buff 槽位是否有可见图标或文字内容（全 8 主题通用）
+fn is_slot_occupied_from_diff(
+    diff: &EmptyPanelMedianDiff,
     syn_cal: &WindowCalibration,
     layout: &BuffSlotLayout,
+    fw: u32,
+    fh: u32,
 ) -> bool {
-    let (fw, fh) = frame.dimensions();
-    let icon_px = syn_cal.to_clamped_pixel_rect(layout.icon_rect, fw, fh);
-    let ix0 = icon_px.x.round().max(0.0) as u32;
-    let iy0 = icon_px.y.round().max(0.0) as u32;
-    let ix1 = (icon_px.x + icon_px.width).round().min(fw as f32) as u32;
-    let iy1 = (icon_px.y + icon_px.height).round().min(fh as f32) as u32;
-    if ix1 > ix0 + 4 && iy1 > iy0 + 4 {
-        let mut total = 0u32;
-        let mut active = 0u32;
-        for y in (iy0..iy1).step_by(2) {
-            for x in (ix0..ix1).step_by(2) {
-                let px = frame.get_pixel(x, y);
-                let max_c = px[0].max(px[1]).max(px[2]);
-                let min_c = px[0].min(px[1]).min(px[2]);
-                let chroma = max_c - min_c;
+    let check_sub = |norm_rect: NormalizedRect, min_ratio: f32| -> bool {
+        let px = syn_cal.to_clamped_pixel_rect(norm_rect, fw, fh);
+        let rx0 = px.x.round().max(diff.origin_x as f32) as u32;
+        let ry0 = px.y.round().max(diff.origin_y as f32) as u32;
+        let rx1 = (px.x + px.width).round().min(fw as f32) as u32;
+        let ry1 = (px.y + px.height).round().min(fh as f32) as u32;
+        if rx1 <= rx0 + 4 || ry1 <= ry0 + 4 {
+            return false;
+        }
+        let ds_step = diff.ds_step.max(1);
+        let c0 = ((rx0 - diff.origin_x) as usize / ds_step).min(diff.ds_w);
+        let c1 = (((rx1 - diff.origin_x) as usize).div_ceil(ds_step)).min(diff.ds_w);
+        let r0 = ((ry0 - diff.origin_y) as usize / ds_step).min(diff.ds_h);
+        let r1 = (((ry1 - diff.origin_y) as usize).div_ceil(ds_step)).min(diff.ds_h);
+        if c1 <= c0 || r1 <= r0 {
+            return false;
+        }
+        let mut total = 0usize;
+        let mut active = 0usize;
+        for r in r0..r1 {
+            let row = r * diff.ds_w;
+            for c in c0..c1 {
                 total += 1;
-                if max_c >= 120 || (chroma >= 32 && max_c >= 76) {
+                if diff.diff_map[row + c] >= 34.0 {
                     active += 1;
                 }
             }
         }
-        if total > 0 && (active as f32 / total as f32) >= 0.06 {
-            return true;
-        }
-    }
+        total > 0 && (active as f32 / total as f32) >= min_ratio
+    };
 
-    let name_px = syn_cal.to_clamped_pixel_rect(layout.name_rect, fw, fh);
-    let nx0 = name_px.x.round().max(0.0) as u32;
-    let ny0 = name_px.y.round().max(0.0) as u32;
-    let nx1 = (name_px.x + name_px.width).round().min(fw as f32) as u32;
-    let ny1 = (name_px.y + name_px.height).round().min(fh as f32) as u32;
-    if nx1 > nx0 + 6 && ny1 > ny0 + 4 {
-        let mut total = 0u32;
-        let mut bright = 0u32;
-        for y in (ny0..ny1).step_by(2) {
-            for x in (nx0..nx1).step_by(2) {
-                let px = frame.get_pixel(x, y);
-                let max_c = px[0].max(px[1]).max(px[2]);
-                total += 1;
-                if max_c >= 140 {
-                    bright += 1;
-                }
-            }
-        }
-        if total > 0 && (bright as f32 / total as f32) >= 0.025 {
-            return true;
-        }
-    }
-
-    false
+    check_sub(layout.icon_rect, 0.08) || check_sub(layout.name_rect, 0.035)
 }
 
 /// 探测槽位下方是否存在有效的小回合数字（`1..=3`，用于将「工匠的良机」与无回合数的「工匠的绝技」硬隔离）
@@ -791,13 +1020,14 @@ fn probe_small_duration(
     frame: &RgbaImage,
     syn_cal: &WindowCalibration,
     layout: &BuffSlotLayout,
+    polarity: TextPolarity,
 ) -> Option<(u8, f32)> {
     let (fw, fh) = frame.dimensions();
     let dur_px = syn_cal.to_clamped_pixel_rect(layout.duration_rect, fw, fh);
     let dur_crop = crop_rect(frame, dur_px)?;
     let res = read_uint_with_family(
         &dur_crop,
-        DigitReadMode::DarkPanel,
+        DigitReadMode::Panel(polarity),
         DigitFontFamily::Regular,
     )?;
     let (v, conf) = (res.value, res.confidence);
@@ -808,82 +1038,59 @@ fn probe_small_duration(
     }
 }
 
-/// 探测槽位图标是否呈现「工匠的良机」标志性的粉紫色发光手掌特征
-fn has_expedience_magenta_icon(
-    frame: &RgbaImage,
-    syn_cal: &WindowCalibration,
-    layout: &BuffSlotLayout,
-) -> bool {
-    let (fw, fh) = frame.dimensions();
-    let icon_px = syn_cal.to_clamped_pixel_rect(layout.icon_rect, fw, fh);
-    let ix0 = icon_px.x.round().max(0.0) as u32;
-    let iy0 = icon_px.y.round().max(0.0) as u32;
-    let ix1 = (icon_px.x + icon_px.width).round().min(fw as f32) as u32;
-    let iy1 = (icon_px.y + icon_px.height).round().min(fh as f32) as u32;
-    if ix1 <= ix0 + 4 || iy1 <= iy0 + 4 {
-        return false;
-    }
-    let mut total = 0u32;
-    let mut magenta = 0u32;
-    for y in (iy0..iy1).step_by(2) {
-        for x in (ix0..ix1).step_by(2) {
-            let p = frame.get_pixel(x, y);
-            let r = i32::from(p[0]);
-            let g = i32::from(p[1]);
-            let b = i32::from(p[2]);
-            total += 1;
-            if r >= 145 && b >= 135 && (r - g) >= 35 && (b - g) >= 20 {
-                magenta += 1;
-            }
-        }
-    }
-    total > 0 && (magenta as f32 / total as f32) >= 0.08
-}
-
 /// 读取单个槽位对应的层数或剩余回合数，返回 `(value, confidence, valid)`
+#[allow(clippy::too_many_arguments)]
 fn read_slot_value(
     frame: &RgbaImage,
     syn_cal: &WindowCalibration,
     layout: &BuffSlotLayout,
     kind: CraftingBuffKind,
     name_score: f32,
+    polarity: TextPolarity,
+    iq_icon_stack: Option<(u8, f32)>,
 ) -> (Option<u8>, f32, bool) {
     let (fw, fh) = frame.dimensions();
+    let panel_mode = DigitReadMode::Panel(polarity);
     match kind {
         CraftingBuffKind::InnerQuiet => {
             let badge_px = syn_cal.to_clamped_pixel_rect(layout.stack_badge_rect, fw, fh);
-            if let Some(badge_crop) = crop_rect(frame, badge_px)
-                && let Some((v, conf)) = read_inner_quiet_stack(&badge_crop)
-            {
-                return (Some(v), conf, true);
+            let ocr_res = badge_px
+                .width
+                .is_finite()
+                .then(|| crop_rect(frame, badge_px))
+                .flatten()
+                .and_then(|badge_crop| read_inner_quiet_stack(&badge_crop, polarity));
+            match (ocr_res, iq_icon_stack) {
+                (Some((ov, oc)), Some((iv, ic))) if ov == iv => {
+                    return (Some(ov), oc.max(ic).min(0.99), true);
+                }
+                (Some((ov, oc)), Some((iv, ic))) => {
+                    if ic >= 0.72 && ic >= oc + 0.05 {
+                        return (Some(iv), ic, true);
+                    }
+                    return (Some(ov), oc, true);
+                }
+                (Some((ov, oc)), None) => return (Some(ov), oc, true),
+                (None, Some((iv, ic))) => return (Some(iv), ic, true),
+                (None, None) => {}
             }
-            // 某些简化测试图可能把层数画在名称下方，顺手做一次兜底检查
+            // Fallback: simplified test images that place stack count under the name
             let dur_px = syn_cal.to_clamped_pixel_rect(layout.duration_rect, fw, fh);
             if let Some(dur_crop) = crop_rect(frame, dur_px)
-                && let Some(res) = read_uint_with_family(
-                    &dur_crop,
-                    DigitReadMode::DarkPanel,
-                    DigitFontFamily::Regular,
-                )
+                && let Some(res) =
+                    read_uint_with_family(&dur_crop, panel_mode, DigitFontFamily::Regular)
                 && (1..=10).contains(&res.value)
             {
                 return (Some(res.value as u8), res.confidence, true);
             }
             (None, 0.0, false)
         }
-        CraftingBuffKind::HeartAndSoul | CraftingBuffKind::TrainedPerfection => {
-            // 一次性无数字 Buff：匹配到名称即确认激活
-            (None, 1.0, true)
-        }
+        CraftingBuffKind::HeartAndSoul | CraftingBuffKind::TrainedPerfection => (None, 1.0, true),
         CraftingBuffKind::Expedience | CraftingBuffKind::Observed => {
-            // 可带 1 回合数字也可视作布尔激活态
             let dur_px = syn_cal.to_clamped_pixel_rect(layout.duration_rect, fw, fh);
             if let Some(dur_crop) = crop_rect(frame, dur_px)
-                && let Some(res) = read_uint_with_family(
-                    &dur_crop,
-                    DigitReadMode::DarkPanel,
-                    DigitFontFamily::Regular,
-                )
+                && let Some(res) =
+                    read_uint_with_family(&dur_crop, panel_mode, DigitFontFamily::Regular)
                 && (1..=3).contains(&res.value)
             {
                 return (Some(res.value as u8), res.confidence, true);
@@ -891,23 +1098,18 @@ fn read_slot_value(
             (None, 0.95, true)
         }
         CraftingBuffKind::MaterialMiracle => {
-            // 「奇迹之材」在实机中为 45s 实时倒计时，可能显示为纯数字 `"45"` 或带单位 `"45s"` / `"45秒"`。
-            // 1) 先直接读标准 duration_rect（兼容纯数字测试图与窄后缀）；
             let dur_px = syn_cal.to_clamped_pixel_rect(layout.duration_rect, fw, fh);
             if let Some(dur_crop) = crop_rect(frame, dur_px) {
-                if let Some(res) = read_uint_with_family(
-                    &dur_crop,
-                    DigitReadMode::DarkPanel,
-                    DigitFontFamily::Regular,
-                ) && (1..=45).contains(&res.value)
+                if let Some(res) =
+                    read_uint_with_family(&dur_crop, panel_mode, DigitFontFamily::Regular)
+                    && (1..=45).contains(&res.value)
                 {
                     return (Some(res.value as u8), res.confidence, true);
                 }
-                if let Some((val, conf)) = read_seconds_prefix_digits(&dur_crop, 45) {
+                if let Some((val, conf)) = read_seconds_prefix_digits(&dur_crop, 45, polarity) {
                     return (Some(val), conf, true);
                 }
             }
-            // 2) 加宽右侧以容纳两位数 + `"秒"` / `"s"` 后缀，剥离尾字后再识别纯数字前缀
             let wide_rect = NormalizedRect {
                 x: layout.duration_rect.x,
                 y: layout.duration_rect.y,
@@ -916,12 +1118,10 @@ fn read_slot_value(
             };
             let wide_px = syn_cal.to_clamped_pixel_rect(wide_rect, fw, fh);
             if let Some(wide_crop) = crop_rect(frame, wide_px)
-                && let Some((val, conf)) = read_seconds_prefix_digits(&wide_crop, 45)
+                && let Some((val, conf)) = read_seconds_prefix_digits(&wide_crop, 45, polarity)
             {
                 return (Some(val), conf, true);
             }
-            // 3) 若中文名已高置信命中但秒数读不出来，安全回退为 value=None 且不计 unrecognized_slots，
-            //    避免拖低整张 Buff 面板置信度连带破坏其他 Buff 直读（tracker 沿用动画秒数衰减）。
             if name_score >= 0.72 {
                 (None, 0.85, true)
             } else {
@@ -934,11 +1134,9 @@ fn read_slot_value(
             let Some(dur_crop) = crop_rect(frame, dur_px) else {
                 return (None, 0.0, false);
             };
-            if let Some(res) = read_uint_with_family(
-                &dur_crop,
-                DigitReadMode::DarkPanel,
-                DigitFontFamily::Regular,
-            ) && (1..=max_v).contains(&res.value)
+            if let Some(res) =
+                read_uint_with_family(&dur_crop, panel_mode, DigitFontFamily::Regular)
+                && (1..=max_v).contains(&res.value)
             {
                 return (Some(res.value as u8), res.confidence, true);
             }
@@ -948,25 +1146,31 @@ fn read_slot_value(
 }
 
 /// 从带 `"s"` / `"秒"` 后缀的实时秒数裁剪图（如 `"45s"`、`"45秒"`、`"8秒"`）中剥离尾缀并读取前导整数 `1..=max_val`。
-fn read_seconds_prefix_digits(crop: &RgbaImage, max_val: u32) -> Option<(u8, f32)> {
+fn read_seconds_prefix_digits(
+    crop: &RgbaImage,
+    max_val: u32,
+    polarity: TextPolarity,
+) -> Option<(u8, f32)> {
     let (w, h) = crop.dimensions();
     if w < 6 || h < 6 {
         return None;
     }
+    let fg = extract_panel_text_foreground(crop, PanelBgMode::BlockColMedian1D, polarity)?;
+    if fg.peak < 30.0 {
+        return None;
+    }
+    let thr = (fg.peak * 0.34).max(24.0);
+    let panel_mode = DigitReadMode::Panel(polarity);
 
-    // 计算每列是否存在明亮前景像素，识别连续字块 (x_start, x_end)
     let mut col_active = vec![false; w as usize];
-    for x in 0..w {
-        let mut bright = 0u32;
-        for y in 0..h {
-            let p = crop.get_pixel(x, y);
-            let lum =
-                (u32::from(p[0]) * 299 + u32::from(p[1]) * 587 + u32::from(p[2]) * 114) / 1000;
-            if lum >= 115 {
-                bright += 1;
+    for x in 0..(w as usize) {
+        let mut active_px = 0u32;
+        for y in 0..(h as usize) {
+            if fg.data[y * fg.width + x] >= thr {
+                active_px += 1;
             }
         }
-        col_active[x as usize] = bright >= 2;
+        col_active[x] = active_px >= 2;
     }
 
     let mut runs: Vec<(u32, u32)> = Vec::new();
@@ -983,8 +1187,6 @@ fn read_seconds_prefix_digits(crop: &RgbaImage, max_val: u32) -> Option<(u8, f32
         }
     }
 
-    // 若检测到 >= 2 个字块（如 `"45"` + `"s"` / `"4"` + `"5"` + `"秒"` / `"9"` + `"秒"`），
-    // 按从右向左逐个剥离最右尾字块（保留前 k 个字块）尝试纯数字 OCR
     if runs.len() >= 2 {
         let mut best: Option<(u8, f32)> = None;
         for keep in (1..runs.len()).rev() {
@@ -993,14 +1195,12 @@ fn read_seconds_prefix_digits(crop: &RgbaImage, max_val: u32) -> Option<(u8, f32
                 continue;
             }
             let sub = image::imageops::crop_imm(crop, 0, 0, end_x, h).to_image();
-            if let Some(res) =
-                read_uint_with_family(&sub, DigitReadMode::DarkPanel, DigitFontFamily::Regular)
+            if let Some(res) = read_uint_with_family(&sub, panel_mode, DigitFontFamily::Regular)
                 && (1..=max_val).contains(&res.value)
                 && res.confidence >= 0.55
                 && best.is_none_or(|(_, bc)| res.confidence > bc)
             {
                 best = Some((res.value as u8, res.confidence));
-                // 优先采纳保留最多有效数字块的合法识别（避免把 "45秒" 误截成 "4"）
                 break;
             }
         }
@@ -1009,7 +1209,6 @@ fn read_seconds_prefix_digits(crop: &RgbaImage, max_val: u32) -> Option<(u8, f32
         }
     }
 
-    // 兜底：若数字与 `"s"`/`"秒"` 轻微粘连成单块，按右侧比例渐进裁剪重试
     if let (Some(&(first_x, _)), Some(&(_, last_x))) = (runs.first(), runs.last()) {
         let span = last_x.saturating_sub(first_x);
         if span >= 8 {
@@ -1019,8 +1218,7 @@ fn read_seconds_prefix_digits(crop: &RgbaImage, max_val: u32) -> Option<(u8, f32
                     continue;
                 }
                 let sub = image::imageops::crop_imm(crop, 0, 0, end_x, h).to_image();
-                if let Some(res) =
-                    read_uint_with_family(&sub, DigitReadMode::DarkPanel, DigitFontFamily::Regular)
+                if let Some(res) = read_uint_with_family(&sub, panel_mode, DigitFontFamily::Regular)
                     && (1..=max_val).contains(&res.value)
                     && res.confidence >= 0.62
                 {
@@ -1033,19 +1231,15 @@ fn read_seconds_prefix_digits(crop: &RgbaImage, max_val: u32) -> Option<(u8, f32
     None
 }
 
-/// 从「内静」图标右上角读出堆叠层数 `1..=10`：
-/// 1. 自动剥离右侧紧贴 Buff 中文首字（`内`）由暗缝隔开的残边；
-/// 2. 在暗描边 + 相对自适应亮白掩码上使用斜体常规字族（右倾 `AXIS` + 直立兜底）识别，
-///    保留 1.0×~1.1× 抗锯齿细笔画并滤除暖色/亮白工匠帽底纹；
-/// 3. 对单位数（`1..=9`）按左半暗谷智能定位角标左界（避免硬裁 `42%` 切掉右倾 `8` 的左下弧）。
-fn read_inner_quiet_stack(badge_crop: &RgbaImage) -> Option<(u8, f32)> {
+/// 从「内静」图标右上角读出堆叠层数 `1..=10`（全 8 主题通用：相对局部背景色差右切边 + 暗描边白字提取）
+fn read_inner_quiet_stack(badge_crop: &RgbaImage, polarity: TextPolarity) -> Option<(u8, f32)> {
     let (raw_w, raw_h) = badge_crop.dimensions();
     if raw_w < 6 || raw_h < 6 {
         return None;
     }
 
-    // 1. 剥离右侧可能擦入的 Buff 中文名首字（`内`）残边：仅当右侧 28% 区间内存在完整暗间隙时裁切
-    let clean_right_w = trim_disconnected_right_bleed(badge_crop);
+    // 1. 剥离右侧可能擦入的 Buff 中文名首字（`内`）残边（使用相对局部背景色差谷底，免疫浅底 T1/T4/T7）
+    let clean_right_w = trim_disconnected_right_bleed(badge_crop, polarity);
     let clean_crop = if clean_right_w < raw_w {
         imageops::crop_imm(badge_crop, 0, 0, clean_right_w, raw_h).to_image()
     } else {
@@ -1062,7 +1256,8 @@ fn read_inner_quiet_stack(badge_crop: &RgbaImage) -> Option<(u8, f32)> {
 
         // 通道 A：紧致暗描边白字连续提取 + 右倾 AXIS 斜体/直立模板匹配（保留 1.0× 抗锯齿细笔画）
         if let Some(outlined) = extract_iq_outlined_badge_image(crop)
-            && let Some(res) = read_uint_italic_regular(&outlined, DigitReadMode::DarkPanel)
+            && let Some(res) =
+                read_uint_italic_regular(&outlined, DigitReadMode::Panel(TextPolarity::LightOnDark))
         {
             update_best(&mut best, res.value, res.confidence);
         }
@@ -1092,7 +1287,10 @@ fn read_inner_quiet_stack(badge_crop: &RgbaImage) -> Option<(u8, f32)> {
                 }
             }
             if white_cnt >= 8
-                && let Some(res) = read_uint_italic_regular(&clean, DigitReadMode::DarkPanel)
+                && let Some(res) = read_uint_italic_regular(
+                    &clean,
+                    DigitReadMode::Panel(TextPolarity::LightOnDark),
+                )
             {
                 update_best(&mut best, res.value, res.confidence * 0.92);
             }
@@ -1191,37 +1389,45 @@ fn read_inner_quiet_stack(badge_crop: &RgbaImage) -> Option<(u8, f32)> {
     }
 }
 
-/// 剥离 `stack_badge_rect` 最右侧因紧邻 `NAME_REL_X` 而擦入的中文首字竖画（仅在存在明确暗缝时裁切）
-fn trim_disconnected_right_bleed(crop: &RgbaImage) -> u32 {
+/// 剥离 `stack_badge_rect` 最右侧因紧邻 `NAME_REL_X` 而擦入的中文首字竖画（全 8 主题相对背景色差谷底）
+fn trim_disconnected_right_bleed(crop: &RgbaImage, polarity: TextPolarity) -> u32 {
     let (w, h) = crop.dimensions();
     if w < 12 || h < 6 {
         return w;
     }
-    let y0 = (h * 10) / 100;
-    let y1 = ((h * 90) / 100).max(y0 + 1).min(h);
-    let col_peak = |x: u32| -> f32 {
+    let Some(fg) = extract_panel_text_foreground(crop, PanelBgMode::BlockColMedian1D, polarity)
+    else {
+        return w;
+    };
+    if fg.peak < 30.0 {
+        return w;
+    }
+    let y0 = (h as usize * 10) / 100;
+    let y1 = ((h as usize * 90) / 100).max(y0 + 1).min(h as usize);
+    let col_energy = |x: u32| -> f32 {
         let mut mx = 0.0f32;
         for y in y0..y1 {
-            let p = crop.get_pixel(x, y);
-            let l = 0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]);
-            if l > mx {
-                mx = l;
+            let v = fg.data[y * fg.width + x as usize];
+            if v > mx {
+                mx = v;
             }
         }
         mx
     };
 
     let search_start = ((w as f32) * 0.72).floor() as u32;
-    let right_edge_bright = (w.saturating_sub(2)..w).any(|x| col_peak(x) >= 95.0);
-    if !right_edge_bright {
+    let edge_thr = (fg.peak * 0.30).max(28.0);
+    let valley_thr = (fg.peak * 0.16).max(16.0);
+    let digit_thr = (fg.peak * 0.45).max(40.0);
+    let right_edge_active = (w.saturating_sub(2)..w).any(|x| col_energy(x) >= edge_thr);
+    if !right_edge_active {
         return w;
     }
 
-    // 从右向左在 [72%..w-2] 寻找暗缝（峰值亮度 < 92），且暗缝左侧确有数字亮像素
     for x in (search_start..w.saturating_sub(1)).rev() {
-        if col_peak(x) < 92.0 {
+        if col_energy(x) < valley_thr {
             let has_left_digit =
-                (search_start.saturating_sub(6)..x).any(|lx| col_peak(lx) >= 120.0);
+                (search_start.saturating_sub(6)..x).any(|lx| col_energy(lx) >= digit_thr);
             if has_left_digit {
                 return (x + 1).min(w);
             }
@@ -1372,59 +1578,44 @@ fn rasterize_buff_template(
     })
 }
 
-/// 封闭词表中文 Buff 名称 ZNCC 匹配（复用 `condition.rs` CJK 字体模板引擎）
+/// 封闭词表中文 Buff 名称 ZNCC 匹配（全 8 主题 L1 `P6/P1b` 提取 + `ChnAXIS` 模板）
 pub fn match_buff_name(name_rgba: &RgbaImage) -> Option<(CraftingBuffKind, f32)> {
+    match_buff_name_with_polarity(name_rgba, TextPolarity::AutoBlind)
+}
+
+/// 同 [`match_buff_name`]，显式传入 L1 1-bit 极性提示 [`TextPolarity`]。
+pub fn match_buff_name_with_polarity(
+    name_rgba: &RgbaImage,
+    polarity: TextPolarity,
+) -> Option<(CraftingBuffKind, f32)> {
+    let scores = match_buff_name_all_scores(name_rgba, polarity)?;
+    let mut best: Option<(CraftingBuffKind, f32)> = None;
+    for entry in BUFF_VOCAB {
+        let sc = scores[buff_kind_index(entry.kind)];
+        if best.is_none_or(|(_, s)| sc > s) {
+            best = Some((entry.kind, sc));
+        }
+    }
+    best.filter(|&(_, score)| score >= 0.48)
+}
+
+fn match_buff_name_all_scores(name_rgba: &RgbaImage, polarity: TextPolarity) -> Option<[f32; 15]> {
     let bank = get_buff_template_bank()?;
     let (w, h) = name_rgba.dimensions();
     if w < 12 || h < 8 {
         return None;
     }
-    let w_usize = w as usize;
-    let h_usize = h as usize;
-    let raw = name_rgba.as_raw();
-
-    // 1. 4× 隔点估计面板暗底背景亮度（25% 分位数，零三通道额外分配）
-    let mut lums = Vec::with_capacity((w_usize * h_usize) / 4 + 1);
-    for y in (0..h_usize).step_by(2) {
-        let row_off = y * w_usize * 4;
-        for x in (0..w_usize).step_by(2) {
-            let off = row_off + x * 4;
-            let lum = (77u32 * u32::from(raw[off])
-                + 150u32 * u32::from(raw[off + 1])
-                + 29u32 * u32::from(raw[off + 2]))
-                >> 8;
-            lums.push(lum as u8);
-        }
-    }
-    let q25 = lums.len() / 4;
-    let (_, bg_lum_ref, _) = lums.select_nth_unstable(q25);
-    let bg_lum = f32::from(*bg_lum_ref);
-
-    // 2. 提取亮白前景对比度图
-    let mut sig = vec![0.0f32; w_usize * h_usize];
-    let mut peak_sig = 0.0f32;
-    for y in 0..h_usize {
-        let row_off = y * w_usize * 4;
-        let sig_row = y * w_usize;
-        for x in 0..w_usize {
-            let off = row_off + x * 4;
-            let lum = ((77u32 * u32::from(raw[off])
-                + 150u32 * u32::from(raw[off + 1])
-                + 29u32 * u32::from(raw[off + 2]))
-                >> 8) as f32;
-            let val = (lum - bg_lum).max(0.0);
-            sig[sig_row + x] = val;
-            if val > peak_sig {
-                peak_sig = val;
-            }
-        }
-    }
-    if peak_sig < 55.0 {
+    let fg = extract_panel_text_foreground(name_rgba, PanelBgMode::LocalMedian2D, polarity)?;
+    let w_usize = fg.width;
+    let h_usize = fg.height;
+    let sig = fg.data;
+    let peak_sig = fg.peak;
+    if peak_sig < 40.0 {
         return None;
     }
 
     // 3. 提取紧致主文字行包围盒
-    let thr = (peak_sig * 0.34).max(40.0);
+    let thr = (peak_sig * 0.34).max(32.0);
     let mut row_counts = vec![0usize; h_usize];
     for y in 0..h_usize {
         let mut cnt = 0usize;
@@ -1470,9 +1661,8 @@ pub fn match_buff_name(name_rgba: &RgbaImage) -> Option<(CraftingBuffKind, f32)>
         }
     }
 
-    // 按字数（2 / 4 / 5）缓存双线性重采样结果，避免重复缩放
     let mut resampled: [Option<Vec<f32>>; 6] = [None, None, None, None, None, None];
-    let mut best: Option<(CraftingBuffKind, f32)> = None;
+    let mut scores = [-1.0f32; 15];
 
     for tmpl in &bank.templates {
         let cc = tmpl.char_count as usize;
@@ -1491,8 +1681,6 @@ pub fn match_buff_name(name_rgba: &RgbaImage) -> Option<(CraftingBuffKind, f32)>
             0,
             tmpl.width,
         );
-        // 对同前缀 5 字 Buff（「工匠的良机」vs「工匠的绝技」）额外计算后两字区分区（x >= 55%）ZNCC，
-        // 避免前 3 字「工匠的」占比过高掩盖尾字差异。
         let raw_zncc = if matches!(
             tmpl.kind,
             CraftingBuffKind::TrainedPerfection | CraftingBuffKind::Expedience
@@ -1517,12 +1705,13 @@ pub fn match_buff_name(name_rgba: &RgbaImage) -> Option<(CraftingBuffKind, f32)>
             0.0
         };
         let adj = (raw_zncc - ar_penalty).clamp(-1.0, 1.0);
-        if best.is_none_or(|(_, s)| adj > s) {
-            best = Some((tmpl.kind, adj));
+        let idx = buff_kind_index(tmpl.kind);
+        if adj > scores[idx] {
+            scores[idx] = adj;
         }
     }
 
-    best.filter(|&(_, score)| score >= 0.48)
+    Some(scores)
 }
 
 /// 单遍五向微移（中心 + 上下左右 ±1px）子区间 ZNCC，保留 16×16 清晰汉字分辨率同时支持尾字局部强化区分

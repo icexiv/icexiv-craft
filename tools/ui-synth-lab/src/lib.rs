@@ -16,8 +16,10 @@ use ffprofile::SqPackReader;
 
 use crate::font_sw::NativeFontEngine;
 use crate::scenes::UldTextureCache;
+use crate::scenes::character::CharacterRenderer;
 use crate::scenes::notebook::NotebookRenderer;
 use crate::scenes::synthesis::SynthesisRenderer;
+use crate::scenes::wks_mission::WksMissionRenderer;
 use crate::uicolor::UiColorTable;
 
 /// Unified offline UI synthesis engine loaded from a read-only local FFXIV `sqpack/`.
@@ -28,6 +30,8 @@ pub struct SynthEngine {
     pub tex_cache: Arc<UldTextureCache>,
     pub synthesis: SynthesisRenderer,
     pub notebook: NotebookRenderer,
+    pub character: CharacterRenderer,
+    pub wks_mission: WksMissionRenderer,
 }
 
 impl SynthEngine {
@@ -42,6 +46,10 @@ impl SynthEngine {
             SynthesisRenderer::load(&reader, uicolors.clone(), fonts.clone(), tex_cache.clone())?;
         let notebook =
             NotebookRenderer::load(&reader, uicolors.clone(), fonts.clone(), tex_cache.clone())?;
+        let character =
+            CharacterRenderer::load(&reader, uicolors.clone(), fonts.clone(), tex_cache.clone())?;
+        let wks_mission =
+            WksMissionRenderer::load(&reader, uicolors.clone(), fonts.clone(), tex_cache.clone())?;
         Ok(Self {
             reader,
             uicolors,
@@ -49,6 +57,8 @@ impl SynthEngine {
             tex_cache,
             synthesis,
             notebook,
+            character,
+            wks_mission,
         })
     }
 }

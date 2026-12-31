@@ -881,10 +881,10 @@ fn detect_active_row_ys_from_diff(
     let thr = 34.0f32;
     let mut col_hits = vec![0usize; ds_w];
     for r in 0..ds_h {
-        let row_off = r * ds_w;
-        for c in 0..ds_w {
-            if diff.diff_map[row_off + c] >= thr {
-                col_hits[c] += 1;
+        let row_slice = &diff.diff_map[r * ds_w..(r + 1) * ds_w];
+        for (hit, &val) in col_hits.iter_mut().zip(row_slice.iter()) {
+            if val >= thr {
+                *hit += 1;
             }
         }
     }
@@ -896,10 +896,10 @@ fn detect_active_row_ys_from_diff(
     let rows_len = ds_h * ds_step;
     let mut row_active = vec![0u32; rows_len];
     for r in 0..ds_h {
-        let row_off = r * ds_w;
+        let row_slice = &diff.diff_map[r * ds_w..(r + 1) * ds_w];
         let mut cnt = 0u32;
-        for c in 0..ds_w {
-            if diff.diff_map[row_off + c] >= thr && (ds_h < 16 || col_hits[c] < col_line_thr) {
+        for (&val, &hits) in row_slice.iter().zip(col_hits.iter()) {
+            if val >= thr && (ds_h < 16 || hits < col_line_thr) {
                 cnt += 1;
             }
         }
@@ -1163,14 +1163,14 @@ fn read_seconds_prefix_digits(
     let panel_mode = DigitReadMode::Panel(polarity);
 
     let mut col_active = vec![false; w as usize];
-    for x in 0..(w as usize) {
+    for (x, active) in col_active.iter_mut().enumerate() {
         let mut active_px = 0u32;
         for y in 0..(h as usize) {
             if fg.data[y * fg.width + x] >= thr {
                 active_px += 1;
             }
         }
-        col_active[x] = active_px >= 2;
+        *active = active_px >= 2;
     }
 
     let mut runs: Vec<(u32, u32)> = Vec::new();

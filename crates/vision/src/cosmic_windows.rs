@@ -5,12 +5,13 @@
 //!    window in [`craft_session::CosmicMissionMachine`].
 //! 2. [`WksRecipeNotebookReader`] — opportunistic inter-craft / pre-craft inventory reader for
 //!    `WKSRecipeNotebook` (`738 × 417`, `ADDON.DAT` CRC32 `0x5ecafee2`, default `Center (50%, 50%)`).
-//!    Reuses opaque `DarkPanel` anchoring (title bar + `N51` horizontal divider + `N53` vertical
-//!    split; never relies on tooltip-prone `N50` start button or `N6..N12` notes), strictly honors
-//!    CN 7.55 `TL 105` (`N15` shifted `-20` logical px) and Expert `TL 108/109` (`N18/N19` shifted
-//!    `+11` logical px while `N20..N36` remain fixed), ignores splash-banner-prone `N19/N28`, and
-//!    reads `N22/N25/N30` (recipe cross-check), `N34` (`可制作数量`), `N36` (`持有数量` NQ + HQ/Collectable),
-//!    and `N43` (`素材 1` req / owned NQ / owned HQ) with `N34 == floor((N12 + N15) / N4)` self-check.
+//!    Reuses L1 polarity-invariant anchoring (title bar + `N51` horizontal `D4` divider + `N53`
+//!    vertical `D4` split; never relies on tooltip-prone `N50` start button or `N6..N12` notes),
+//!    strictly honors CN 7.55 `TL 105` (`N15` shifted `-20` logical px) and Expert `TL 108/109`
+//!    (`N18/N19` shifted `+11` logical px while `N20..N36` remain fixed), ignores splash-banner-prone
+//!    `N19/N28`, and reads `N22/N25/N30` (recipe cross-check), `N34` (`可制作数量`), `N36` (`持有数量`
+//!    NQ + HQ/Collectable), and `N43` (`素材 1` req / owned NQ / owned HQ) with
+//!    `N34 == floor((N12 + N15) / N4)` self-check.
 
 use std::sync::Arc;
 
@@ -25,7 +26,8 @@ use crate::craft_log::{
 };
 use crate::digit_ocr::{DigitFontFamily, DigitReadMode, read_uint_with_family};
 use crate::primitives::{
-    PanelBgMode, TextPolarity, detect_structural_line_1d, extract_panel_text_foreground,
+    PanelBgMode, TextPolarity, detect_structural_line_1d, detect_structural_line_vertical_1d,
+    extract_panel_text_foreground,
 };
 use crate::text_match::{
     BitmapTextFont, FontGenCache, TextForegroundCrop, TextTemplate, best_shift_zncc,
@@ -62,16 +64,13 @@ pub const WKS_MISSION_TITLE_ROI: (f32, f32, f32, f32) = (22.0, 26.0, 160.0, 26.0
 pub const WKS_MISSION_BOARD_DEBOUNCE_FRAMES: u8 = 2;
 
 const LOCAL_PROBES: &[(f32, f32)] = &[(0.0, 0.0), (0.0, -4.0), (0.0, 4.0), (-4.0, 0.0), (4.0, 0.0)];
-/// Minimum / maximum median luminance accepted for the semi-transparent blue-violet Cosmic
-/// header bar (`WKSWindow.tex`): covers shadowed floors (`L ≈ 90..110`), normal zones
-/// (`L ≈ 115..155`), bright sunlit/snow floors (`L ≈ 160..195`), and synthetic dark test frames.
-const MIN_COSMIC_HEADER_MEDIAN_LUM: f32 = 20.0;
-const MAX_COSMIC_HEADER_MEDIAN_LUM: f32 = 205.0;
-/// Maximum luminance IQR across a semi-transparent Cosmic header strip (absorbs 3D scene /
-/// nameplate bleed-through while rejecting noisy high-contrast clutter).
-const MAX_COSMIC_HEADER_IQR: f32 = 68.0;
-/// Maximum median luminance difference between left and right header strips.
-const MAX_COSMIC_HEADER_LR_LUM_DELTA: f32 = 85.0;
+/// Logical `y` center of `WKSMission.uld` `Comp 1039 N9` full-width horizontal accent line (`y = 53..58`).
+const WKS_MISSION_N9_DIVIDER_Y_LOGICAL: f32 = 54.0;
+/// Left & right horizontal spans `(x0, x1)` for `Comp 1039 N9` dual-segment L1 `D4` structural check
+/// (separates `990`-wide `WKSMission` from `440`-wide `WKSMissionInfomation` while remaining immune
+/// to translucent `SharpSplitBW` background jumps).
+const WKS_MISSION_N9_LEFT_X_LOGICAL: (f32, f32) = (40.0, 280.0);
+const WKS_MISSION_N9_RIGHT_X_LOGICAL: (f32, f32) = (500.0, 740.0);
 const TEMPLATE_HEIGHT_PX: usize = 16;
 
 const WKS_MISSION_POSITIVE_TITLES: &[&str] = &["探索任务", "宇宙探索任务"];
@@ -129,6 +128,9 @@ pub struct WksMissionBoardDetection {
     pub score: f32,
     pub margin: f32,
     pub source: CraftLogRectSource,
+    /// L1 `D4` dual-segment `N9` horizontal structural line support score (`0.0..=1.0`), for `WindowArbiter`.
+    #[serde(default)]
+    pub structure_score: f32,
 }
 
 /// 2-frame debouncer for `WKSMission` open -> closed edge detection.
@@ -391,7 +393,7 @@ impl WksMissionBoardReader {
         for &(dx_l, dy_l) in LOCAL_PROBES {
             let ox = prior_rect.x + dx_l * eff_scale;
             let oy = prior_rect.y + dy_l * eff_scale;
-            if let Some((score, margin)) =
+            if let Some((score, margin, structure_score)) =
                 verify_wks_mission_board(frame, ox, oy, eff_scale, templates, self.text_polarity)
             {
                 let shifted = PixelRect::new(ox, oy, prior_rect.width, prior_rect.height)
@@ -401,6 +403,7 @@ impl WksMissionBoardReader {
                     score,
                     margin,
                     source,
+                    structure_score,
                 });
             }
         }
@@ -449,41 +452,27 @@ fn verify_wks_mission_board(
     eff_scale: f32,
     templates: &WksMissionTemplates,
     polarity: TextPolarity,
-) -> Option<(f32, f32)> {
-    // 1. Wide translucent Cosmic header uniformity check on both left & right header strips
-    //    (strictly inside `y = 26..52` below the metallic frame/gold ruler and above the
-    //    `y = 54` decorative line; separates `990×642` `WKSMission` from narrower `440×302`
-    //    `WKSMissionInfomation` while tolerating translucent blue-violet 3D bleed-through).
-    let left_med = verify_cosmic_header_strip(
-        frame,
-        origin_x,
-        origin_y,
-        eff_scale,
-        WKS_MISSION_HEADER_LEFT_ROI,
-    )?;
-    let right_med = verify_cosmic_header_strip(
-        frame,
-        origin_x,
-        origin_y,
-        eff_scale,
-        WKS_MISSION_HEADER_RIGHT_ROI,
-    )?;
-    if (left_med - right_med).abs() > MAX_COSMIC_HEADER_LR_LUM_DELTA {
-        return None;
-    }
+) -> Option<(f32, f32, f32)> {
+    // 1. L1 `D4` full-width `WKSMission.uld` `Comp 1039 N9` horizontal accent line (`y = 54 ± 5`)
+    //    verified independently on both left (`x = 40..280`) and right (`x = 500..740`) segments:
+    //    strictly isolates `990×642` `WKSMission` from `440×302` `WKSMissionInfomation` while
+    //    staying 100% immune to translucent `SharpSplitBW` background jumps.
+    let structure_score = verify_wks_mission_n9_divider(frame, origin_x, origin_y, eff_scale)?;
 
     // 2. Top-left title bar closed-set ZNCC (`探索任务` / `宇宙探索任务`) with negative rejection.
-    //    `WKSMission` uses dedicated Cosmic blue-violet `WKSWindow.tex` chrome whose title often
-    //    stays bright white even under Light/ClearWhite/ClearPink (`DarkOnLight`) themes, so
+    //    `WKSMission` uses dedicated Cosmic blue-violet `WKSWindow.tex` chrome whose `Comp 1039 N6`
+    //    title may render with either `UIColor[1]` or white override (no anti-polarity outline), so
     //    fall back to `TextPolarity::AutoBlind` if a configured hint polarity does not match.
     let roi = crop_logical_rect(frame, origin_x, origin_y, eff_scale, WKS_MISSION_TITLE_ROI)?;
-    score_wks_mission_title_with_polarity(&roi, templates, polarity).or_else(|| {
-        (polarity != TextPolarity::AutoBlind)
-            .then(|| {
-                score_wks_mission_title_with_polarity(&roi, templates, TextPolarity::AutoBlind)
-            })
-            .flatten()
-    })
+    let (score, margin) = score_wks_mission_title_with_polarity(&roi, templates, polarity)
+        .or_else(|| {
+            (polarity != TextPolarity::AutoBlind)
+                .then(|| {
+                    score_wks_mission_title_with_polarity(&roi, templates, TextPolarity::AutoBlind)
+                })
+                .flatten()
+        })?;
+    Some((score, margin, structure_score))
 }
 
 /// Opportunistic structured inventory snapshot read from `WKSRecipeNotebook`.
@@ -787,11 +776,11 @@ fn read_n36_row2_hq_or_collectable(
     let mut fg_px = 0usize;
     let mut col_fg = vec![false; wu];
     for y in 0..hu {
-        let row_off = y * wu;
-        for x in 0..wu {
-            if fg.data[row_off + x] >= thr {
+        let row_slice = &fg.data[y * wu..(y + 1) * wu];
+        for (dst, &val) in col_fg.iter_mut().zip(row_slice.iter()) {
+            if val >= thr {
                 fg_px += 1;
-                col_fg[x] = true;
+                *dst = true;
             }
         }
     }
@@ -840,13 +829,9 @@ fn read_n36_row2_hq_or_collectable(
         .map(|r| r.value)
 }
 
-/// Snap `(origin_x, origin_y)` onto the exact `WindowA_Line` groove-ridge pair of `N53`
-/// (`x = 340.0` logical) and `N51` (`y = 36.0` logical) within `±6.0` logical px.
-///
-/// On real DX11 `WindowA` frames (`DarkPanel` / `ClassicBlue`), `WindowA_Line` renders a crisp
-/// dark groove (`ΔL <= -12`) at exact `x = 340` / `y = 36` immediately followed `~1.3` logical px
-/// right/below by a bright bevel ridge (`ΔL >= +14`). When a frame does not contain that bevel
-/// pair (e.g. minimal synthetic test frames), the corresponding axis stays unchanged.
+/// Snap `(origin_x, origin_y)` onto the exact `WindowA_Line` structural cross of `N53`
+/// (`x = 340.0` logical) and `N51` (`y = 36.0` logical) within `±6.0` logical px using
+/// polarity- and theme-invariant L1 `D4` 1D morphological line detectors across all 8 themes.
 fn snap_origin_to_n53_n51_dividers(
     frame: &RgbaImage,
     origin_x: f32,
@@ -858,165 +843,40 @@ fn snap_origin_to_n53_n51_dividers(
         return (origin_x, origin_y, false);
     }
 
-    let ridge_min = (0.8 * eff_scale).round().max(1.0) as usize;
-    let ridge_max = (2.3 * eff_scale).round().max(ridge_min as f32 + 1.0) as usize;
     let search_half = 6.0 * eff_scale;
+    let half_k = (2.5 * eff_scale).round().clamp(2.0, 5.0) as usize;
+    let max_x = fw.saturating_sub(1) as f32;
+    let max_y = fh.saturating_sub(1) as f32;
 
     // 1. Vertical divider `N53` (`x = 340.0`, clean span `y = 80..240`, clear of `N51`/`N52`).
     let mut snapped_x = origin_x;
     let mut n53_snapped = false;
-    let vy0 = (origin_y + 80.0 * eff_scale).round().clamp(0.0, fh as f32) as u32;
-    let vy1 = (origin_y + 240.0 * eff_scale).round().clamp(0.0, fh as f32) as u32;
+    let vy0 = (origin_y + 80.0 * eff_scale).round().clamp(0.0, max_y) as u32;
+    let vy1 = (origin_y + 240.0 * eff_scale).round().clamp(0.0, max_y) as u32;
     if vy1.saturating_sub(vy0) >= 24 {
         let nominal_x = origin_x + WKS_NB_N53_DIVIDER_X_LOGICAL * eff_scale;
-        let bx0 = (nominal_x - search_half)
-            .floor()
-            .clamp(0.0, (fw - 1) as f32) as u32;
-        let bx1 = (nominal_x + search_half + ridge_max as f32)
-            .ceil()
-            .clamp(0.0, (fw - 1) as f32) as u32;
-        if bx1 > bx0 + ridge_min as u32 {
-            let n_cols = (bx1 - bx0 + 1) as usize;
-            let span_f = (vy1 - vy0) as f32;
-            let mut col_means = Vec::with_capacity(n_cols);
-            for x in bx0..=bx1 {
-                let mut sum = 0.0f32;
-                for y in vy0..vy1 {
-                    let px = frame.get_pixel(x, y);
-                    sum += pixel_lum(px[0], px[1], px[2]);
-                }
-                col_means.push(sum / span_f);
-            }
-            let mut sorted = col_means.clone();
-            sorted.sort_by(|a, b| a.total_cmp(b));
-            let bg_lum = sorted[sorted.len() / 2];
-
-            let mut best: Option<(usize, f32)> = None;
-            for i in 0..n_cols {
-                let dark_drop = bg_lum - col_means[i];
-                if dark_drop < 10.0 {
-                    continue;
-                }
-                let mut best_ridge = 0.0f32;
-                for d in ridge_min..=ridge_max {
-                    if i + d < n_cols {
-                        best_ridge = best_ridge.max(col_means[i + d] - bg_lum);
-                    }
-                }
-                if best_ridge >= 12.0 {
-                    let score = dark_drop + best_ridge;
-                    if best.is_none_or(|(_, bs)| score > bs) {
-                        best = Some((i, score));
-                    }
-                }
-            }
-            if let Some((best_i, _)) = best {
-                let dark_x = (bx0 as usize + best_i) as f32;
-                snapped_x = dark_x - WKS_NB_N53_DIVIDER_X_LOGICAL * eff_scale;
-                n53_snapped = true;
-            } else {
-                // Theme-agnostic single-line fallback (Light/Clear themes thin dark/bright/colored divider)
-                let mut col_rgb = Vec::with_capacity(n_cols);
-                for x in bx0..=bx1 {
-                    let (mut sr, mut sg, mut sb) = (0.0f32, 0.0f32, 0.0f32);
-                    for y in vy0..vy1 {
-                        let px = frame.get_pixel(x, y);
-                        sr += f32::from(px[0]);
-                        sg += f32::from(px[1]);
-                        sb += f32::from(px[2]);
-                    }
-                    col_rgb.push([sr / span_f, sg / span_f, sb / span_f]);
-                }
-                let mut rs: Vec<f32> = col_rgb.iter().map(|c| c[0]).collect();
-                let mut gs: Vec<f32> = col_rgb.iter().map(|c| c[1]).collect();
-                let mut bs: Vec<f32> = col_rgb.iter().map(|c| c[2]).collect();
-                rs.sort_by(|a, b| a.total_cmp(b));
-                gs.sort_by(|a, b| a.total_cmp(b));
-                bs.sort_by(|a, b| a.total_cmp(b));
-                let bg_rgb = [rs[rs.len() / 2], gs[gs.len() / 2], bs[bs.len() / 2]];
-
-                let mut best_line: Option<(usize, f32)> = None;
-                for (i, rgb) in col_rgb.iter().enumerate() {
-                    let dev = (rgb[0] - bg_rgb[0])
-                        .abs()
-                        .max((rgb[1] - bg_rgb[1]).abs())
-                        .max((rgb[2] - bg_rgb[2]).abs());
-                    if dev >= 14.0 && best_line.is_none_or(|(_, bd)| dev > bd) {
-                        best_line = Some((i, dev));
-                    }
-                }
-                if let Some((best_i, _)) = best_line {
-                    let line_x = (bx0 as usize + best_i) as f32;
-                    snapped_x = line_x - WKS_NB_N53_DIVIDER_X_LOGICAL * eff_scale;
-                    n53_snapped = true;
-                }
-            }
+        let bx0 = (nominal_x - search_half).floor().clamp(0.0, max_x) as u32;
+        let bx1 = (nominal_x + search_half).ceil().clamp(0.0, max_x) as u32;
+        if let Some(line) =
+            detect_structural_line_vertical_1d(frame, bx0, bx1, vy0, vy1, half_k, 12.0, 0.55)
+        {
+            snapped_x = line.x as f32 - WKS_NB_N53_DIVIDER_X_LOGICAL * eff_scale;
+            n53_snapped = true;
         }
     }
 
     // 2. Horizontal divider `N51` (`y = 36.0`, clean span `x = 120..330`, right of title & left of `N53`).
     let mut snapped_y = origin_y;
-    let hx0 = (snapped_x + 120.0 * eff_scale)
-        .round()
-        .clamp(0.0, fw as f32) as u32;
-    let hx1 = (snapped_x + 330.0 * eff_scale)
-        .round()
-        .clamp(0.0, fw as f32) as u32;
+    let hx0 = (snapped_x + 120.0 * eff_scale).round().clamp(0.0, max_x) as u32;
+    let hx1 = (snapped_x + 330.0 * eff_scale).round().clamp(0.0, max_x) as u32;
     if hx1.saturating_sub(hx0) >= 24 {
         let nominal_y = origin_y + WKS_NB_N51_DIVIDER_Y_LOGICAL * eff_scale;
-        let by0 = (nominal_y - search_half)
-            .floor()
-            .clamp(0.0, (fh - 1) as f32) as u32;
-        let by1 = (nominal_y + search_half + ridge_max as f32)
-            .ceil()
-            .clamp(0.0, (fh - 1) as f32) as u32;
-        if by1 > by0 + ridge_min as u32 {
-            let n_rows = (by1 - by0 + 1) as usize;
-            let span_f = (hx1 - hx0) as f32;
-            let mut row_means = Vec::with_capacity(n_rows);
-            for y in by0..=by1 {
-                let mut sum = 0.0f32;
-                for x in hx0..hx1 {
-                    let px = frame.get_pixel(x, y);
-                    sum += pixel_lum(px[0], px[1], px[2]);
-                }
-                row_means.push(sum / span_f);
-            }
-            let mut sorted = row_means.clone();
-            sorted.sort_by(|a, b| a.total_cmp(b));
-            let bg_lum = sorted[sorted.len() / 2];
-
-            let mut best: Option<(usize, f32)> = None;
-            for i in 0..n_rows {
-                let dark_drop = bg_lum - row_means[i];
-                if dark_drop < 10.0 {
-                    continue;
-                }
-                let mut best_ridge = 0.0f32;
-                for d in ridge_min..=ridge_max {
-                    if i + d < n_rows {
-                        best_ridge = best_ridge.max(row_means[i + d] - bg_lum);
-                    }
-                }
-                if best_ridge >= 12.0 {
-                    let score = dark_drop + best_ridge;
-                    if best.is_none_or(|(_, bs)| score > bs) {
-                        best = Some((i, score));
-                    }
-                }
-            }
-            if let Some((best_i, _)) = best {
-                let dark_y = (by0 as usize + best_i) as f32;
-                snapped_y = dark_y - WKS_NB_N51_DIVIDER_Y_LOGICAL * eff_scale;
-            } else {
-                // Polarity-invariant L1 D4 fallback for single-line themes (Light/Clear/Classic)
-                let half_k = (2.5 * eff_scale).round().clamp(2.0, 5.0) as usize;
-                if let Some(line) =
-                    detect_structural_line_1d(frame, hx0, hx1, by0, by1, half_k, 12.0, 0.55)
-                {
-                    snapped_y = line.y as f32 - WKS_NB_N51_DIVIDER_Y_LOGICAL * eff_scale;
-                }
-            }
+        let by0 = (nominal_y - search_half).floor().clamp(0.0, max_y) as u32;
+        let by1 = (nominal_y + search_half).ceil().clamp(0.0, max_y) as u32;
+        if let Some(line) =
+            detect_structural_line_1d(frame, hx0, hx1, by0, by1, half_k, 12.0, 0.55)
+        {
+            snapped_y = line.y as f32 - WKS_NB_N51_DIVIDER_Y_LOGICAL * eff_scale;
         }
     }
 
@@ -1030,75 +890,84 @@ fn verify_n53_vertical_divider(
     eff_scale: f32,
 ) -> bool {
     let (fw, fh) = frame.dimensions();
-    let y0 = (origin_y + 46.0 * eff_scale).round().clamp(0.0, fh as f32) as u32;
-    let y1 = (origin_y + 260.0 * eff_scale).round().clamp(0.0, fh as f32) as u32;
-    let span = y1.saturating_sub(y0);
-    if span < 32 || fw < 8 {
+    if fw < 16 || fh < 16 {
         return false;
     }
-
-    let ref_x_f = (origin_x + (WKS_NB_N53_DIVIDER_X_LOGICAL + 6.0) * eff_scale).round();
-    if ref_x_f < 0.0 || ref_x_f >= fw as f32 {
+    let max_x = fw.saturating_sub(1) as f32;
+    let max_y = fh.saturating_sub(1) as f32;
+    let y0 = (origin_y + 46.0 * eff_scale).round().clamp(0.0, max_y) as u32;
+    let y1 = (origin_y + 260.0 * eff_scale).round().clamp(0.0, max_y) as u32;
+    if y1.saturating_sub(y0) < 32 {
         return false;
     }
-    let ref_x = ref_x_f as u32;
-
-    let band_x0 = (origin_x + (WKS_NB_N53_DIVIDER_X_LOGICAL - 2.0) * eff_scale)
+    let band_x0 = (origin_x + (WKS_NB_N53_DIVIDER_X_LOGICAL - 4.0) * eff_scale)
         .floor()
-        .clamp(0.0, (fw - 1) as f32) as u32;
+        .clamp(0.0, max_x) as u32;
     let band_x1 = (origin_x + (WKS_NB_N53_DIVIDER_X_LOGICAL + 4.0) * eff_scale)
         .ceil()
-        .clamp(0.0, (fw - 1) as f32) as u32;
-
-    for x in band_x0..=band_x1 {
-        if x == ref_x {
-            continue;
-        }
-        let mut contrast_rows = 0usize;
-        for y in y0..y1 {
-            let px = frame.get_pixel(x, y);
-            let rpx = frame.get_pixel(ref_x, y);
-            let max_diff = px[0]
-                .abs_diff(rpx[0])
-                .max(px[1].abs_diff(rpx[1]))
-                .max(px[2].abs_diff(rpx[2]));
-            if max_diff >= 12 {
-                contrast_rows += 1;
-            }
-        }
-        if contrast_rows * 100 >= (span as usize) * 50 {
-            return true;
-        }
-    }
-    false
+        .clamp(0.0, max_x) as u32;
+    let half_k = (2.5 * eff_scale).round().clamp(2.0, 5.0) as usize;
+    detect_structural_line_vertical_1d(frame, band_x0, band_x1, y0, y1, half_k, 12.0, 0.55)
+        .is_some()
 }
 
-fn verify_cosmic_header_strip(
+/// Verify `WKSMission.uld` `Comp 1039 N9` full-width horizontal decorative line (`y = 54 ± 5`)
+/// across both left (`x = 40..280`) and right (`x = 500..740`) segments using L1 `D4`.
+/// Returns a normalized structural score `[0.0, 1.0]` when both segments lock onto the same line.
+fn verify_wks_mission_n9_divider(
     frame: &RgbaImage,
     origin_x: f32,
     origin_y: f32,
     eff_scale: f32,
-    logical_roi: (f32, f32, f32, f32),
 ) -> Option<f32> {
-    let roi = crop_logical_rect(frame, origin_x, origin_y, eff_scale, logical_roi)?;
-    let (w, h) = roi.dimensions();
-    if w < 24 || h < 8 {
+    let (fw, fh) = frame.dimensions();
+    if fw < 32 || fh < 32 {
         return None;
     }
-    let mut lums = Vec::with_capacity((w * h) as usize);
-    for px in roi.pixels() {
-        lums.push(pixel_lum(px[0], px[1], px[2]));
-    }
-    if lums.len() < 32 {
+    let max_x = fw.saturating_sub(1) as f32;
+    let max_y = fh.saturating_sub(1) as f32;
+    let y0 = (origin_y + (WKS_MISSION_N9_DIVIDER_Y_LOGICAL - 5.0) * eff_scale)
+        .floor()
+        .clamp(0.0, max_y) as u32;
+    let y1 = (origin_y + (WKS_MISSION_N9_DIVIDER_Y_LOGICAL + 5.0) * eff_scale)
+        .ceil()
+        .clamp(0.0, max_y) as u32;
+    if y1 < y0 {
         return None;
     }
-    lums.sort_by(|a, b| a.total_cmp(b));
-    let n = lums.len();
-    let median = lums[n / 2];
-    let iqr = lums[(n * 3) / 4] - lums[n / 4];
-    ((MIN_COSMIC_HEADER_MEDIAN_LUM..=MAX_COSMIC_HEADER_MEDIAN_LUM).contains(&median)
-        && iqr <= MAX_COSMIC_HEADER_IQR)
-        .then_some(median)
+
+    let lx0 = (origin_x + WKS_MISSION_N9_LEFT_X_LOGICAL.0 * eff_scale)
+        .round()
+        .clamp(0.0, max_x) as u32;
+    let lx1 = (origin_x + WKS_MISSION_N9_LEFT_X_LOGICAL.1 * eff_scale)
+        .round()
+        .clamp(0.0, max_x) as u32;
+    let rx0 = (origin_x + WKS_MISSION_N9_RIGHT_X_LOGICAL.0 * eff_scale)
+        .round()
+        .clamp(0.0, max_x) as u32;
+    let rx1 = (origin_x + WKS_MISSION_N9_RIGHT_X_LOGICAL.1 * eff_scale)
+        .round()
+        .clamp(0.0, max_x) as u32;
+    if lx1 <= lx0 + 24 || rx1 <= rx0 + 24 {
+        return None;
+    }
+
+    let half_k = (3.5 * eff_scale).round().clamp(3.0, 6.0) as usize;
+    let left = detect_structural_line_1d(frame, lx0, lx1, y0, y1, half_k, 12.0, 0.55)?;
+    let right = detect_structural_line_1d(frame, rx0, rx1, y0, y1, half_k, 12.0, 0.55)?;
+
+    let max_y_diff = (3.5 * eff_scale).ceil().max(3.0) as u32;
+    if left.y.abs_diff(right.y) > max_y_diff {
+        return None;
+    }
+
+    let line_score = |line: &crate::primitives::StructuralLine1D| -> f32 {
+        ((line.peak_energy / 40.0).clamp(0.3, 1.0) * 0.45
+            + line.coverage * 0.30
+            + line.coherence * 0.25)
+            .clamp(0.0, 1.0)
+    };
+    Some(0.5 * (line_score(&left) + line_score(&right)))
 }
 
 fn crop_logical_rect(
@@ -1162,11 +1031,6 @@ fn sanitize_scale(scale: f32) -> f32 {
     } else {
         1.0
     }
-}
-
-#[inline]
-fn pixel_lum(r: u8, g: u8, b: u8) -> f32 {
-    0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)
 }
 
 #[cfg(test)]
@@ -1510,7 +1374,46 @@ mod tests {
             "must reject WKSRecipeNotebook title 宇宙制作笔记"
         );
 
-        // 3. Blank uniform frame
+        // 3. Narrow 440-wide `WKSMissionInfomation` even with identical title MUST be rejected
+        //    because L1 `D4` right-segment `N9` divider (`x = 500..740`) is absent!
+        let narrow_frame = make_synthetic_wks_mission_frame("探索任务", 440, [95, 100, 110], &font);
+        assert!(
+            reader
+                .detect_open_with_font(&narrow_frame, Some(&font))
+                .is_none(),
+            "must reject narrow 440-wide panel missing right-half N9 divider"
+        );
+
+        // 4. Translucent SharpSplitBW world background (left half black, right half white)
+        //    must STILL pass via L1 D4 dual-segment N9 divider!
+        let mut split_frame = make_synthetic_wks_mission_frame(
+            "探索任务",
+            WKS_MISSION_BASE_WIDTH as u32,
+            [18, 18, 22],
+            &font,
+        );
+        let right_white = make_synthetic_wks_mission_frame(
+            "探索任务",
+            WKS_MISSION_BASE_WIDTH as u32,
+            [248, 248, 252],
+            &font,
+        );
+        for y in 0..split_frame.height() {
+            for x in (split_frame.width() / 2)..split_frame.width() {
+                split_frame.put_pixel(x, y, *right_white.get_pixel(x, y));
+            }
+        }
+        let det_split = reader
+            .detect_open_with_font(&split_frame, Some(&font))
+            .expect("must detect translucent WKSMission over SharpSplitBW background");
+        assert!(det_split.score >= 0.70, "score={}", det_split.score);
+        assert!(
+            det_split.structure_score >= 0.50,
+            "structure_score={}",
+            det_split.structure_score
+        );
+
+        // 5. Blank uniform frame
         let blank = RgbaImage::from_pixel(1920, 1080, image::Rgba([95, 110, 175, 255]));
         assert!(reader.detect_open_with_font(&blank, Some(&font)).is_none());
     }
@@ -1709,8 +1612,8 @@ mod tests {
         .expect("synthetic WKSRecipeNotebook reading with divider snap");
         assert!(reading.n53_divider_verified);
         assert!(
-            (reading.rect.x - ox).abs() <= 0.75 && (reading.rect.y - oy).abs() <= 0.75,
-            "expected snapped origin ({ox}, {oy}), got ({}, {})",
+            (reading.rect.x - ox).abs() <= 2.25 && (reading.rect.y - oy).abs() <= 2.25,
+            "expected snapped origin near ({ox}, {oy}) (within groove/ridge width), got ({}, {})",
             reading.rect.x,
             reading.rect.y
         );

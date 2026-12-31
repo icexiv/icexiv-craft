@@ -13,7 +13,7 @@ use vision::font_bank::{CANON_H, FamilyBank, GlyphTemplate};
 use vision::{
     ActionDispatch, BuffSlotLayout, CraftingBuffKind, DigitFontFamily, DigitReadMode,
     HotbarGcdConfig, HotbarGcdDetector, HotbarGcdSlot, SkillDispatchTable, SynthesisBuffReader,
-    SynthesisFrameReader, SynthesisWindowRois, WindowCalibration, action_binding_id,
+    SynthesisFrameReader, SynthesisWindowRois, TextPolarity, WindowCalibration, action_binding_id,
     measure_slot_inner_mean_v, offline_font_bank, read_uint_with_bank, read_uint_with_family,
     resample_bilinear, with_scoped_cjk_font,
 };
@@ -121,7 +121,7 @@ fn geometric_fallback_uses_blocky_wide_without_splitting_55_into_four_digits() {
         }
         let res = read_uint_with_bank(
             &img,
-            DigitReadMode::DarkPanel,
+            DigitReadMode::Panel(TextPolarity::AutoBlind),
             DigitFontFamily::Geometric,
             bank,
         )
@@ -173,7 +173,7 @@ fn geometric_fallback_uses_blocky_wide_without_splitting_55_into_four_digits() {
         }
         let res = read_uint_with_bank(
             &img,
-            DigitReadMode::DarkPanel,
+            DigitReadMode::Panel(TextPolarity::AutoBlind),
             DigitFontFamily::Geometric,
             bank,
         )
@@ -225,7 +225,7 @@ fn widened_step_count_roi_reads_55_and_exposes_step_alternatives() {
         )
         .to_image();
         let res =
-            read_uint_with_family(&crop, DigitReadMode::DarkPanel, DigitFontFamily::Geometric)
+            read_uint_with_family(&crop, DigitReadMode::Panel(TextPolarity::AutoBlind), DigitFontFamily::Geometric)
                 .unwrap_or_else(|| panic!("widened step_count ROI failed at scale={scale}"));
         assert_eq!(
             res.value, 55,
@@ -1054,7 +1054,7 @@ fn optional_real_item841_screenshot_step55_and_inner_quiet8_regression() {
         let resized = imageops::resize(&step_crop, nw, nh, imageops::FilterType::CatmullRom);
         let res = read_uint_with_family(
             &resized,
-            DigitReadMode::DarkPanel,
+            DigitReadMode::Panel(TextPolarity::AutoBlind),
             DigitFontFamily::Geometric,
         )
         .unwrap_or_else(|| panic!("real step 55 failed at scale={target_scale}"));

@@ -1,17 +1,18 @@
 //! Unified Multi-Window Competition Arbiter (`WindowArbiter`, Layer L3).
 //!
 //! Eliminates one-way short-circuiting (`if !synthesis_window_open`) between mutually exclusive
-//! crafting windows (`{Synthesis} ⊥ {WKSRecipeNotebook, RecipeNote}`):
+//! crafting windows (`{Synthesis} ⊥ {WKSRecipeNotebook, RecipeNote, WksMission}`):
 //! - Evaluates each candidate window hypothesis using three normalized signals:
 //!   `identity_score`, `negative_margin`, and `structure_score`.
 //! - When `Synthesis` has weak positive identity (`< 0.72`) or an unrecognized recipe while
-//!   overlapping a projected notebook prior rectangle, triggers same-frame notebook evaluation
-//!   and resolves competition deterministically so `WKSRecipeNotebook` / `RecipeNote` can never
-//!   hijack `Synthesis`.
+//!   overlapping a projected rival prior rectangle, triggers same-frame rival evaluation
+//!   and resolves competition deterministically so `WKSRecipeNotebook` / `RecipeNote` /
+//!   `WKSMission` can never hijack `Synthesis`.
 
 use ffprofile::PixelRect;
 use serde::{Deserialize, Serialize};
 
+use crate::cosmic_windows::WksMissionBoardDetection;
 use crate::craft_log::{CraftLogDetection, CraftLogWindowKind};
 use crate::reader::FrameReadOutput;
 
@@ -21,11 +22,20 @@ pub enum ArbitratedWindowKind {
     Synthesis,
     WksRecipeNotebook,
     RecipeNote,
+    WksMission,
 }
 
 impl ArbitratedWindowKind {
     pub const fn is_notebook(self) -> bool {
         matches!(self, Self::WksRecipeNotebook | Self::RecipeNote)
+    }
+
+    pub const fn is_wks_mission(self) -> bool {
+        matches!(self, Self::WksMission)
+    }
+
+    pub const fn is_rival_of_synthesis(self) -> bool {
+        !matches!(self, Self::Synthesis)
     }
 
     pub const fn from_craft_log_kind(kind: CraftLogWindowKind) -> Self {
@@ -99,6 +109,17 @@ impl WindowHypothesis {
             det.structure_score,
         )
     }
+
+    /// Build a `WksMission` hypothesis from a [`WksMissionBoardDetection`].
+    pub fn from_wks_mission_detection(det: &WksMissionBoardDetection) -> Self {
+        Self::new(
+            ArbitratedWindowKind::WksMission,
+            det.rect,
+            det.score,
+            det.margin,
+            det.structure_score,
+        )
+    }
 }
 
 /// Output of [`WindowArbiter::arbitrate`].
@@ -119,6 +140,10 @@ impl WindowArbitrationDecision {
             self.active,
             Some(ArbitratedWindowKind::WksRecipeNotebook | ArbitratedWindowKind::RecipeNote)
         )
+    }
+
+    pub const fn wks_mission_active(&self) -> bool {
+        matches!(self.active, Some(ArbitratedWindowKind::WksMission))
     }
 }
 
@@ -217,39 +242,40 @@ impl WindowArbiter {
         false
     }
 
-    /// Arbitrate between an optional `Synthesis` hypothesis and zero or more notebook hypotheses.
+    /// Arbitrate between an optional `Synthesis` hypothesis and zero or more mutually exclusive
+    /// rival hypotheses (`WksRecipeNotebook`, `RecipeNote`, `WksMission`).
     ///
-    /// In FFXIV, `Synthesis` and `RecipeNote`/`WKSRecipeNotebook` are mutually exclusive in the
-    /// live crafting flow: when a craft log window passes its strict CJK positive landmark
-    /// (`identity_score >= notebook_veto_identity_min`), it vetoes any competing `Synthesis`
-    /// hypothesis unless `Synthesis` both clears strong identity AND decisively outscores the
-    /// notebook hypothesis by `synthesis_override_margin` without spatial overlap.
+    /// In FFXIV, `Synthesis` and `RecipeNote`/`WKSRecipeNotebook`/`WKSMission` are mutually
+    /// exclusive in the live crafting flow: when a rival window passes its strict CJK positive
+    /// landmark (`identity_score >= notebook_veto_identity_min`), it vetoes any competing
+    /// `Synthesis` hypothesis unless `Synthesis` both clears strong identity AND decisively
+    /// outscores the rival hypothesis by `synthesis_override_margin` without spatial overlap.
     pub fn arbitrate(
         &self,
         synthesis_hyp: Option<WindowHypothesis>,
-        notebook_hyps: &[WindowHypothesis],
+        rival_hyps: &[WindowHypothesis],
     ) -> WindowArbitrationDecision {
-        let mut best_nb: Option<WindowHypothesis> = None;
+        let mut best_rival: Option<WindowHypothesis> = None;
         let mut rejected: Vec<(WindowHypothesis, String)> = Vec::new();
 
-        for &hyp in notebook_hyps {
-            if !hyp.kind.is_notebook() {
-                rejected.push((hyp, "non_notebook_in_notebook_list".to_string()));
+        for &hyp in rival_hyps {
+            if !hyp.kind.is_rival_of_synthesis() {
+                rejected.push((hyp, "non_rival_in_rival_list".to_string()));
                 continue;
             }
-            match best_nb {
-                None => best_nb = Some(hyp),
+            match best_rival {
+                None => best_rival = Some(hyp),
                 Some(cur) if hyp.combined_score > cur.combined_score => {
-                    rejected.push((cur, "outscored_by_rival_notebook".to_string()));
-                    best_nb = Some(hyp);
+                    rejected.push((cur, "outscored_by_rival_window".to_string()));
+                    best_rival = Some(hyp);
                 }
                 Some(_) => {
-                    rejected.push((hyp, "outscored_by_rival_notebook".to_string()));
+                    rejected.push((hyp, "outscored_by_rival_window".to_string()));
                 }
             }
         }
 
-        match (synthesis_hyp, best_nb) {
+        match (synthesis_hyp, best_rival) {
             (None, None) => WindowArbitrationDecision {
                 active: None,
                 winner: None,
@@ -260,54 +286,53 @@ impl WindowArbiter {
                 winner: Some(syn),
                 rejected,
             },
-            (None, Some(nb)) => WindowArbitrationDecision {
-                active: Some(nb.kind),
-                winner: Some(nb),
+            (None, Some(rival)) => WindowArbitrationDecision {
+                active: Some(rival.kind),
+                winner: Some(rival),
                 rejected,
             },
-            (Some(syn), Some(nb)) => {
-                let overlapping = rect_overlap_iou(syn.rect, nb.rect)
+            (Some(syn), Some(rival)) => {
+                let overlapping = rect_overlap_iou(syn.rect, rival.rect)
                     >= self.overlap_challenge_iou_min
-                    || rect_containment_ratio(syn.rect, nb.rect) >= 0.25;
-                let notebook_confirmed = nb.identity_score >= self.notebook_veto_identity_min;
+                    || rect_containment_ratio(syn.rect, rival.rect) >= 0.25;
+                let rival_confirmed = rival.identity_score >= self.notebook_veto_identity_min;
                 let synthesis_decisive = syn.identity_score >= self.strong_synthesis_identity_min
-                    && syn.combined_score >= nb.combined_score + self.synthesis_override_margin;
+                    && syn.combined_score >= rival.combined_score + self.synthesis_override_margin;
 
-                if notebook_confirmed && (!synthesis_decisive || overlapping) {
-                    // When overlapping, only allow Synthesis to beat a confirmed notebook if
+                if rival_confirmed && (!synthesis_decisive || overlapping) {
+                    // When overlapping, only allow Synthesis to beat a confirmed rival window if
                     // Synthesis has overwhelmingly stronger identity & combined score (e.g.
-                    // genuine Synthesis sitting over stale notebook memory, impossible in FFXIV
-                    // except during 1-frame fade transitions).
+                    // genuine Synthesis sitting over stale frame memory during 1-frame fade).
                     if overlapping
                         && syn.identity_score >= 0.85
-                        && syn.combined_score >= nb.combined_score + 0.18
+                        && syn.combined_score >= rival.combined_score + 0.18
                     {
-                        rejected.push((nb, "vetoed_by_decisive_synthesis".to_string()));
+                        rejected.push((rival, "vetoed_by_decisive_synthesis".to_string()));
                         WindowArbitrationDecision {
                             active: Some(syn.kind),
                             winner: Some(syn),
                             rejected,
                         }
                     } else {
-                        rejected.push((syn, "vetoed_by_confirmed_notebook".to_string()));
+                        rejected.push((syn, "vetoed_by_confirmed_rival".to_string()));
                         WindowArbitrationDecision {
-                            active: Some(nb.kind),
-                            winner: Some(nb),
+                            active: Some(rival.kind),
+                            winner: Some(rival),
                             rejected,
                         }
                     }
-                } else if syn.combined_score >= nb.combined_score {
-                    rejected.push((nb, "outscored_by_synthesis".to_string()));
+                } else if syn.combined_score >= rival.combined_score {
+                    rejected.push((rival, "outscored_by_synthesis".to_string()));
                     WindowArbitrationDecision {
                         active: Some(syn.kind),
                         winner: Some(syn),
                         rejected,
                     }
                 } else {
-                    rejected.push((syn, "outscored_by_notebook".to_string()));
+                    rejected.push((syn, "outscored_by_rival".to_string()));
                     WindowArbitrationDecision {
-                        active: Some(nb.kind),
-                        winner: Some(nb),
+                        active: Some(rival.kind),
+                        winner: Some(rival),
                         rejected,
                     }
                 }
@@ -386,5 +411,30 @@ mod tests {
         assert_eq!(decision.active, Some(ArbitratedWindowKind::Synthesis));
         assert!(decision.synthesis_active());
         assert!(decision.rejected.is_empty());
+    }
+
+    #[test]
+    fn confirmed_wks_mission_vetoes_overlapping_synthesis_false_positive() {
+        let arbiter = WindowArbiter::default();
+        let syn_rect = PixelRect::new(500.0, 260.0, 476.0, 379.0);
+        let mission_rect = PixelRect::new(465.0, 219.0, 990.0, 642.0);
+
+        let syn_fp =
+            WindowHypothesis::new(ArbitratedWindowKind::Synthesis, syn_rect, 0.48, 0.12, 0.60);
+        let mission_true = WindowHypothesis::new(
+            ArbitratedWindowKind::WksMission,
+            mission_rect,
+            0.80,
+            0.32,
+            0.88,
+        );
+
+        let decision = arbiter.arbitrate(Some(syn_fp), &[mission_true]);
+        assert_eq!(decision.active, Some(ArbitratedWindowKind::WksMission));
+        assert!(decision.wks_mission_active());
+        assert!(!decision.synthesis_active());
+        assert!(!decision.notebook_active());
+        assert_eq!(decision.rejected.len(), 1);
+        assert_eq!(decision.rejected[0].0.kind, ArbitratedWindowKind::Synthesis);
     }
 }

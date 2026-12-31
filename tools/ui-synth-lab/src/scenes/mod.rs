@@ -1,6 +1,8 @@
 pub mod backgrounds;
+pub mod character;
 pub mod notebook;
 pub mod synthesis;
+pub mod wks_mission;
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};

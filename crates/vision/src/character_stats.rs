@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::calibration::{AnchorPrior, CharacterWindowRois, NormalizedRect, WindowCalibration};
 use crate::digit_ocr::{DigitFontFamily, DigitReadMode, read_uint_with_family};
-use crate::primitives::{PanelBgMode, TextPolarity, extract_panel_text_foreground};
+use crate::primitives::{
+    PanelBgMode, TextPolarity, detect_structural_line_1d, extract_panel_text_foreground,
+};
 use crate::reader::{CoarseFrameSignature, DEFAULT_RELOCATE_COOLDOWN};
 use crate::text_match::{
     FontGenCache, best_shift_zncc, rasterize_text_template, resample_bilinear,
@@ -311,24 +313,23 @@ impl CharacterStatsReader {
         polarity: TextPolarity,
     ) -> Option<CharacterStatsReading> {
         let (fw, fh) = frame.dimensions();
-        // 1. 校验左侧「状态参数」面板均匀底板特征（兼容全部 8 套官方深/浅/经典/透明主题）
-        if !verify_panel_backdrop(frame, cal, self.rois.panel_body, polarity) {
+        // 1. 校验 `Character.uld` N8 顶部分割线 + `CharacterStatus.uld` N77/N30 横向分割线
+        //    （纯 L1 `D4` 极性/主题无关结构门控，零主题分支，全 8 套深/浅/经典/透明主题统一）
+        if !verify_character_structural_dividers(frame, cal, 4.5) {
             return None;
         }
-        // 2. 校验「状态参数」标签页激活指示角标（拒绝停留在「个人信息 / 职业&特职」页）
-        if !verify_stats_tab_active_indicator(frame, cal, self.rois.stats_tab_indicator) {
-            return None;
-        }
-        // 3. 校验「制作力」紫色进度条存在（拒绝非生产职业或其它窗口）
+        // 2. 校验「制作力」紫色进度条存在（`Character.tex part=45` 跨 8 主题逐像素恒定不透明紫，
+        //    天然拒绝非生产职业或其它非属性页窗口）
         if !verify_purple_cp_bar(frame, cal, self.rois.cp_bar) {
             return None;
         }
-        // 4. 校验「作业精度」「加工精度」中文标签（基于 L1 无极性前景提取，严格 fail-closed）
+        // 3. 校验「作业精度」「加工精度」中文标签（基于 L1 前景提取，严格 fail-closed，
+        //    同时拒绝「个人信息 / 职业&特职」页与战斗/采集职业）
         if !verify_craft_stat_labels(frame, cal, &self.rois, polarity) {
             return None;
         }
 
-        // 5. 分别用 `digit_ocr`（全 8 主题 L1 管线）读出 `craftsmanship`、`control`、`max_cp`
+        // 4. 分别用 `digit_ocr`（全 8 主题 L1 管线）读出 `craftsmanship`、`control`、`max_cp`
         let craft_crop = crop_rect(
             frame,
             cal.to_clamped_pixel_rect(self.rois.craftsmanship, fw, fh),
@@ -432,12 +433,8 @@ impl CharacterStatsReader {
                                         origin_y: oy,
                                         ..*prior
                                     };
-                                    if verify_panel_backdrop(
-                                        frame,
-                                        &probe_cal,
-                                        self.rois.panel_body,
-                                        polarity,
-                                    ) {
+                                    if verify_character_structural_dividers(frame, &probe_cal, 8.0)
+                                    {
                                         candidates.push((ox, oy));
                                         if candidates.len() >= 12 {
                                             break;
@@ -546,10 +543,10 @@ pub fn read_character_job_name_with_polarity(
     }
 
     let mut fg_mask = vec![0u8; wu * hu];
-    for i in 0..(wu * hu) {
-        let v = (fg.data[i] / peak).clamp(0.0, 1.0);
+    for (dst, &val) in fg_mask.iter_mut().zip(fg.data.iter()) {
+        let v = (val / peak).clamp(0.0, 1.0);
         if v >= 0.34 {
-            fg_mask[i] = 1;
+            *dst = 1;
         }
     }
 
@@ -664,7 +661,9 @@ pub fn read_character_level_with_polarity(crop: &RgbaImage, polarity: TextPolari
     if w < 14 || h < 8 {
         return None;
     }
-    let fg = extract_panel_text_foreground(crop, PanelBgMode::BlockColMedian1D, polarity)?;
+    // Use `LocalMedian2D` for segmentation so the `N69` top border line inside `job_level`
+    // cannot perturb border-anchored 1D quantiles under `AutoBlind` on light/translucent themes.
+    let fg = extract_panel_text_foreground(crop, PanelBgMode::LocalMedian2D, polarity)?;
     let wu = fg.width;
     let hu = fg.height;
     let peak = fg.peak;
@@ -674,9 +673,9 @@ pub fn read_character_level_with_polarity(crop: &RgbaImage, polarity: TextPolari
 
     let thr = (peak * 0.35).max(24.0);
     let mut fg_mask = vec![0u8; wu * hu];
-    for i in 0..(wu * hu) {
-        if fg.data[i] >= thr {
-            fg_mask[i] = 1;
+    for (dst, &val) in fg_mask.iter_mut().zip(fg.data.iter()) {
+        if val >= thr {
+            *dst = 1;
         }
     }
 
@@ -719,53 +718,83 @@ pub fn read_character_level_with_polarity(crop: &RgbaImage, polarity: TextPolari
         .find(|t| (t.end - t.start + 1) as f32 >= line_h * 1.10)
         .or_else(|| tokens.last())?;
 
-    // 剥离末尾 `级` 字：单个汉字宽度约 `0.85..1.15 * line_h`，在 `[end-1.20h .. end-0.72h]` 找最小列谷底
-    let ji_est = (line_h * 0.98).round() as usize;
-    let search_lo = lvl_tok
-        .end
-        .saturating_sub((line_h * 1.20).ceil() as usize)
-        .max(lvl_tok.start + 2);
-    let search_hi = lvl_tok
-        .end
-        .saturating_sub((line_h * 0.72).floor() as usize)
-        .max(search_lo);
-    let target_cut = lvl_tok.end.saturating_sub(ji_est);
-
-    let mut best_cut: Option<(usize, usize, usize)> = None;
-    for (x, &cnt) in col_counts
-        .iter()
-        .enumerate()
-        .take(search_hi.min(col_counts.len().saturating_sub(1)) + 1)
-        .skip(search_lo)
-    {
-        let dist = x.abs_diff(target_cut);
-        let cand = (cnt, dist, x);
-        if best_cut.is_none_or(|b| cand < b) {
-            best_cut = Some(cand);
+    // 剥离末尾 `级` 字：汉字 `级` 由 `纟` + `及` 构成，总宽约 `0.95..1.35 * line_h`；
+    // 在 `[end-1.45h .. end-0.88h]` 找最小列谷底（避开 `0.65..0.80h` 处的 `纟|及` 字内裂谷）。
+    let find_best_valley = |lo_mult: f32, hi_mult: f32, target_mult: f32| -> Option<usize> {
+        let search_lo = lvl_tok
+            .end
+            .saturating_sub((line_h * lo_mult).ceil() as usize)
+            .max(lvl_tok.start + 2);
+        let search_hi = lvl_tok
+            .end
+            .saturating_sub((line_h * hi_mult).floor() as usize)
+            .max(search_lo);
+        let target_cut = lvl_tok
+            .end
+            .saturating_sub((line_h * target_mult).round() as usize);
+        let mut best_cut: Option<(usize, usize, usize)> = None;
+        for (x, &cnt) in col_counts
+            .iter()
+            .enumerate()
+            .take(search_hi.min(col_counts.len().saturating_sub(1)) + 1)
+            .skip(search_lo)
+        {
+            let dist = x.abs_diff(target_cut);
+            let cand = (cnt, dist, x);
+            if best_cut.is_none_or(|b| cand < b) {
+                best_cut = Some(cand);
+            }
         }
-    }
-    let cut_x = best_cut.map(|(_, _, x)| x).unwrap_or(target_cut);
-    if cut_x <= lvl_tok.start + 1 {
-        return None;
-    }
+        let cut_x = best_cut.map(|(_, _, x)| x).unwrap_or(target_cut);
+        (cut_x > lvl_tok.start + 1).then_some(cut_x)
+    };
 
-    let pad_x = 3usize;
-    let pad_y = 3usize;
-    let cx0 = lvl_tok.start.saturating_sub(pad_x) as u32;
-    let cx1 = (cut_x + 1).min(wu) as u32;
-    let cy0 = y0.saturating_sub(pad_y) as u32;
-    let cy1 = (y1 + pad_y + 1).min(hu) as u32;
-    if cx1 <= cx0 + 3 || cy1 <= cy0 + 5 {
-        return None;
-    }
+    let try_read_cut = |cut_x: usize| -> Option<u8> {
+        let pad_x = 3usize;
+        let pad_y_top = 3usize;
+        let pad_y_bot = 6usize;
+        let cx0 = lvl_tok.start.saturating_sub(pad_x) as u32;
+        let cx1 = (cut_x + 1).min(wu) as u32;
+        let cy0 = y0.saturating_sub(pad_y_top) as u32;
+        let cy1 = (y1 + pad_y_bot + 1).min(hu) as u32;
+        if cx1 <= cx0 + 3 || cy1 <= cy0 + 5 {
+            return None;
+        }
+        let sub = imageops::crop_imm(crop, cx0, cy0, cx1 - cx0, cy1 - cy0).to_image();
+        let mode = DigitReadMode::Panel(polarity);
+        // `Character.uld` N64 uses `ft=1` (`MiedingerMid` = Geometric) for digits while some client
+        // builds use `AXIS` (`Regular`). Try `Geometric` and `Regular` directly (excluding narrow
+        // `Condensed` which can over-split wide `8`/`6` Miedinger glyphs into `> 100` 3-digit strings).
+        let geo = read_uint_with_family(&sub, mode, DigitFontFamily::Geometric)
+            .filter(|r| (1..=100).contains(&r.value));
+        let reg = read_uint_with_family(&sub, mode, DigitFontFamily::Regular)
+            .filter(|r| (1..=100).contains(&r.value));
+        let best = match (geo, reg) {
+            (Some(g), Some(r)) => {
+                if g.confidence >= r.confidence {
+                    Some(g)
+                } else {
+                    Some(r)
+                }
+            }
+            (Some(g), None) => Some(g),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        }?;
+        Some(best.value as u8)
+    };
 
-    let sub = imageops::crop_imm(crop, cx0, cy0, cx1 - cx0, cy1 - cy0).to_image();
-    let read = read_uint_with_family(
-        &sub,
-        DigitReadMode::Panel(polarity),
-        DigitFontFamily::Regular,
-    )?;
-    (1..=100).contains(&read.value).then_some(read.value as u8)
+    if let Some(cut_x) = find_best_valley(1.45, 0.88, 1.08)
+        && let Some(val) = try_read_cut(cut_x)
+    {
+        return Some(val);
+    }
+    if let Some(cut_x) = find_best_valley(1.20, 0.72, 0.98)
+        && let Some(val) = try_read_cut(cut_x)
+    {
+        return Some(val);
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -953,79 +982,58 @@ fn match_panel_cjk_label(
     best_shift_zncc(&resampled, tmpl_norm, tw, th)
 }
 
-fn verify_panel_backdrop(
+/// 校验 `Character.uld` `Comp 1004 N8` 顶部全宽水平分割线（`y = 33.0`, `x = 120..680`）
+/// 以及 `CharacterStatus.uld` 内部横向分组分割线 `N77`（`y = 329.0`, `x = 210..382`）或
+/// `N30`（`y = 149.0`, `x = 30..380`）。
+///
+/// 全程基于 L1 `D4` 1D 形态学 Top-Hat + Black-Hat，零主题/极性分支，覆盖全部 8 套官方主题及
+/// 透明透底高对比背景（`SharpSplitBW`）。
+fn verify_character_structural_dividers(
     frame: &RgbaImage,
     cal: &WindowCalibration,
-    roi: NormalizedRect,
-    polarity: TextPolarity,
+    y_tol_logical: f32,
 ) -> bool {
     let (fw, fh) = frame.dimensions();
-    let r = cal.to_clamped_pixel_rect(roi, fw, fh);
-    let x0 = r.x.round().max(0.0) as u32;
-    let y0 = r.y.round().max(0.0) as u32;
-    let x1 = (r.x + r.width).round().min(fw as f32) as u32;
-    let y1 = (r.y + r.height).round().min(fh as f32) as u32;
-    if x1 <= x0 + 20 || y1 <= y0 + 20 {
+    if fw < 32 || fh < 32 || cal.eff_scale < 0.35 {
         return false;
     }
-    let mut lums = Vec::new();
-    let mut dark_neutral = 0u32;
-    for y in (y0..y1).step_by(4) {
-        for x in (x0..x1).step_by(4) {
-            let px = frame.get_pixel(x, y);
-            let max_c = px[0].max(px[1]).max(px[2]);
-            let min_c = px[0].min(px[1]).min(px[2]);
-            if (max_c - min_c) <= 24 && (18..=95).contains(&max_c) {
-                dark_neutral += 1;
-            }
-            lums.push(
-                0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]),
-            );
-        }
-    }
-    let total = lums.len();
-    if total < 16 {
-        return false;
-    }
-    if polarity != TextPolarity::DarkOnLight && (dark_neutral as f32 / total as f32) >= 0.62 {
-        return true;
-    }
-    lums.sort_by(|a, b| a.total_cmp(b));
-    let median = lums[total / 2];
-    let iqr = lums[(total * 3) / 4] - lums[total / 4];
-    match polarity {
-        TextPolarity::DarkOnLight => (115.0..=252.0).contains(&median) && iqr <= 62.0,
-        TextPolarity::LightOnDark | TextPolarity::AutoBlind => {
-            (15.0..=252.0).contains(&median) && iqr <= 62.0
-        }
-    }
-}
+    let scale = cal.eff_scale;
+    let half_k = (2.5 * scale).round().clamp(2.0, 5.0) as usize;
+    let max_x = fw.saturating_sub(1) as f32;
+    let max_y = fh.saturating_sub(1) as f32;
 
-fn verify_stats_tab_active_indicator(
-    frame: &RgbaImage,
-    cal: &WindowCalibration,
-    roi: NormalizedRect,
-) -> bool {
-    let (fw, fh) = frame.dimensions();
-    let Some(crop) = crop_rect(frame, cal.to_clamped_pixel_rect(roi, fw, fh)) else {
-        return false;
-    };
-    let mut accent = 0u32;
-    for px in crop.pixels() {
-        let is_gold = px[0] >= 165 && px[1] >= 110 && px[0] >= px[2].saturating_add(45);
-        let max_c = px[0].max(px[1]).max(px[2]);
-        let min_c = px[0].min(px[1]).min(px[2]);
-        let is_chromatic_accent = max_c >= 120 && (max_c - min_c) >= 42;
-        if is_gold || is_chromatic_accent {
-            accent += 1;
+    let check_line = |lx0: f32, lx1: f32, ly: f32| -> bool {
+        let x0 = (cal.origin_x + lx0 * scale).round().clamp(0.0, max_x) as u32;
+        let x1 = (cal.origin_x + lx1 * scale).round().clamp(0.0, max_x) as u32;
+        let y0 = (cal.origin_y + (ly - y_tol_logical) * scale)
+            .floor()
+            .clamp(0.0, max_y) as u32;
+        let y1 = (cal.origin_y + (ly + y_tol_logical) * scale)
+            .ceil()
+            .clamp(0.0, max_y) as u32;
+        if x1 <= x0 + 24 || y1 < y0 {
+            return false;
         }
+        detect_structural_line_1d(frame, x0, x1, y0, y1, half_k, 12.0, 0.55).is_some()
+    };
+
+    // 1. `Character.uld` `Comp 1004 N8` 顶部全宽水平分割线（避开左侧「角色」标题与右侧关闭按钮）
+    if !check_line(120.0, 680.0, 33.0) {
+        return false;
     }
-    accent >= 6
+    // 2. `CharacterStatus.uld` `N77`（制作属性组顶线）或 `N30`（体力/制作力底部分割线）
+    check_line(210.0, 382.0, 329.0) || check_line(30.0, 380.0, 149.0)
 }
 
 #[inline]
 fn is_purple_cp_bar_pixel(r: u8, g: u8, b: u8) -> bool {
-    r >= 100 && b >= 145 && b >= g.saturating_add(28) && r >= g.saturating_add(12)
+    // `Character.tex part=45` CP bar is opaque blue-violet `(165, 130, 220)` across all 8 themes:
+    // `b >= r + 18` cleanly separates true purple CP bar from `T7 ClearPink` (`r > b`) panels.
+    r >= 100
+        && b >= 145
+        && b >= g.saturating_add(28)
+        && r >= g.saturating_add(12)
+        && b >= r.saturating_add(18)
 }
 
 fn verify_purple_cp_bar(frame: &RgbaImage, cal: &WindowCalibration, roi: NormalizedRect) -> bool {

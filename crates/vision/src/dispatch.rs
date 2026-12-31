@@ -16,6 +16,7 @@ use crate::icon_availability::{
     IconSampleRegion, IconSampleRegionKind, classify_icon_against_baseline,
     classify_icon_cold_start, sample_icon_luminance_chroma, shipped_icon_reference,
 };
+use crate::primitives::TextPolarity;
 
 /// 直接从 `KEYBIND.DAT` 的公开 `bindings` 字段读取任务指令 1（左格 / 宇宙稳手）快捷键：
 /// 优先 `HOTBAR_CONTENTS_ACT_L`，兼容回退 `CONTENT_ACTION_1` / `CONTENTS_ACTION_1`。
@@ -832,10 +833,11 @@ pub fn detect_duty_action_charges_for_candidates(
         let cand = try_read(DigitReadMode::HudOverlay, DigitFontFamily::Regular)
             .or_else(|| try_read(DigitReadMode::HudOverlay, DigitFontFamily::Auto))
             .or_else(|| {
-                // 仅在置暗或暗底合成图上回退 DarkPanel，避免亮色背景误触发
+                // 仅在置暗或暗底图标上回退 L1 LightOnDark 面板提取，避免亮色背景误触发
                 if is_disabled || icon_stats.mean_v < 0.48 {
-                    try_read(DigitReadMode::DarkPanel, DigitFontFamily::Regular)
-                        .or_else(|| try_read(DigitReadMode::DarkPanel, DigitFontFamily::Auto))
+                    let light_on_dark = DigitReadMode::Panel(TextPolarity::LightOnDark);
+                    try_read(light_on_dark, DigitFontFamily::Regular)
+                        .or_else(|| try_read(light_on_dark, DigitFontFamily::Auto))
                 } else {
                     None
                 }

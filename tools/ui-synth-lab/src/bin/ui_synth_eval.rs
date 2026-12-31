@@ -19,12 +19,14 @@ use icexiv_data::dat::{AddonAnchor, AddonData, FfxivCfg, addon_name_crc};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use vision::{
-    ALL_CONDITIONS, AnchorPrior, CraftLogReader, CraftLogWindowKind, SynthesisFrameReader,
-    TextPolarity, WindowArbiter, WindowCalibration, WindowHypothesis, init_native_assets,
+    ALL_CONDITIONS, AnchorPrior, CharacterStatsReader, CraftLogReader, CraftLogWindowKind,
+    SynthesisFrameReader, TextPolarity, WindowArbiter, WindowCalibration, WindowHypothesis,
+    WksMissionBoardReader, WksRecipeNotebookReader, init_native_assets,
 };
 
 use ui_synth_lab::ground_truth::{
-    DatasetManifest, NotebookGroundTruth, NotebookKind, SynthesisGroundTruth,
+    CharacterGroundTruth, DatasetManifest, NotebookGroundTruth, NotebookKind, SynthesisGroundTruth,
+    WksMissionGroundTruth,
 };
 use ui_synth_lab::uicolor::UiTheme;
 
@@ -147,11 +149,33 @@ struct BucketStats {
     wks_total: usize,
     wks_false_pos_as_synth: usize,
     wks_craftlog_detected: usize,
+    wks_nb_read_ok: usize,
+    wks_nb_all_fields_ok: usize,
+    wks_nb_n22_ok: usize,
+    wks_nb_n25_ok: usize,
+    wks_nb_n30_ok: usize,
+    wks_nb_n34_ok: usize,
+    wks_nb_n36_ok: usize,
+    wks_nb_n43_ok: usize,
     wks_adv_total: usize,
     wks_adv_false_pos_as_synth: usize,
     recipe_total: usize,
     recipe_false_pos_as_synth: usize,
     recipe_craftlog_detected: usize,
+    char_pos_total: usize,
+    char_pos_open: usize,
+    char_stats_exact: usize,
+    char_job_exact: usize,
+    char_level_exact: usize,
+    char_all_exact: usize,
+    char_relocate_total: usize,
+    char_relocate_ok: usize,
+    char_neg_total: usize,
+    char_neg_fp: usize,
+    wks_mission_pos_total: usize,
+    wks_mission_pos_detected: usize,
+    wks_mission_neg_total: usize,
+    wks_mission_neg_fp: usize,
 }
 
 impl BucketStats {
@@ -188,11 +212,33 @@ impl BucketStats {
         self.wks_total += o.wks_total;
         self.wks_false_pos_as_synth += o.wks_false_pos_as_synth;
         self.wks_craftlog_detected += o.wks_craftlog_detected;
+        self.wks_nb_read_ok += o.wks_nb_read_ok;
+        self.wks_nb_all_fields_ok += o.wks_nb_all_fields_ok;
+        self.wks_nb_n22_ok += o.wks_nb_n22_ok;
+        self.wks_nb_n25_ok += o.wks_nb_n25_ok;
+        self.wks_nb_n30_ok += o.wks_nb_n30_ok;
+        self.wks_nb_n34_ok += o.wks_nb_n34_ok;
+        self.wks_nb_n36_ok += o.wks_nb_n36_ok;
+        self.wks_nb_n43_ok += o.wks_nb_n43_ok;
         self.wks_adv_total += o.wks_adv_total;
         self.wks_adv_false_pos_as_synth += o.wks_adv_false_pos_as_synth;
         self.recipe_total += o.recipe_total;
         self.recipe_false_pos_as_synth += o.recipe_false_pos_as_synth;
         self.recipe_craftlog_detected += o.recipe_craftlog_detected;
+        self.char_pos_total += o.char_pos_total;
+        self.char_pos_open += o.char_pos_open;
+        self.char_stats_exact += o.char_stats_exact;
+        self.char_job_exact += o.char_job_exact;
+        self.char_level_exact += o.char_level_exact;
+        self.char_all_exact += o.char_all_exact;
+        self.char_relocate_total += o.char_relocate_total;
+        self.char_relocate_ok += o.char_relocate_ok;
+        self.char_neg_total += o.char_neg_total;
+        self.char_neg_fp += o.char_neg_fp;
+        self.wks_mission_pos_total += o.wks_mission_pos_total;
+        self.wks_mission_pos_detected += o.wks_mission_pos_detected;
+        self.wks_mission_neg_total += o.wks_mission_neg_total;
+        self.wks_mission_neg_fp += o.wks_mission_neg_fp;
     }
 }
 
@@ -228,6 +274,45 @@ struct NotebookEvalOutcome {
     false_pos_as_synth: bool,
     arbiter_false_pos_as_synth: bool,
     craftlog_detected: bool,
+    wks_nb_read_ok: bool,
+    wks_nb_n22_ok: bool,
+    wks_nb_n25_ok: bool,
+    wks_nb_n30_ok: bool,
+    wks_nb_n34_ok: bool,
+    wks_nb_n36_ok: bool,
+    wks_nb_n43_ok: bool,
+    wks_nb_all_fields_ok: bool,
+    #[serde(skip)]
+    debug_detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CharacterEvalOutcome {
+    sample_id: String,
+    theme_id: u8,
+    ui_scale: f32,
+    background: String,
+    expected_open: bool,
+    detected_open: bool,
+    stats_exact: bool,
+    job_exact: bool,
+    level_exact: bool,
+    relocate_tested: bool,
+    relocate_ok: bool,
+    #[serde(skip)]
+    debug_detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WksMissionEvalOutcome {
+    sample_id: String,
+    theme_id: u8,
+    ui_scale: f32,
+    background: String,
+    expected_open: bool,
+    detected_open: bool,
+    #[serde(skip)]
+    debug_detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -457,6 +542,67 @@ fn eval_notebook_sample(
     let decision = arbiter.arbitrate(syn_hyp, &nb_hyps);
     let arbiter_false_pos_as_synth = decision.synthesis_active();
 
+    // 4. For WKSRecipeNotebook, also evaluate WksRecipeNotebookReader full-field OCR (N22/N25/N30/N34/N36/N43)
+    let mut wks_nb_read_ok = false;
+    let mut wks_nb_n22_ok = false;
+    let mut wks_nb_n25_ok = false;
+    let mut wks_nb_n30_ok = false;
+    let mut wks_nb_n34_ok = false;
+    let mut wks_nb_n36_ok = false;
+    let mut wks_nb_n43_ok = false;
+    let mut wks_nb_all_fields_ok = false;
+    let mut debug_detail = String::new();
+    if gt.kind == NotebookKind::WksRecipeNotebook {
+        let reading = WksRecipeNotebookReader::detect_and_read(&cl_reader, &img);
+        if let Some(r) = reading {
+            wks_nb_read_ok = true;
+            wks_nb_n22_ok = r.difficulty == gt.difficulty;
+            wks_nb_n25_ok = u32::from(r.durability) == gt.durability;
+            wks_nb_n30_ok = r.max_quality == gt.max_quality;
+            wks_nb_n34_ok = u32::from(r.craftable_count) == gt.craftable_count;
+            wks_nb_n36_ok = u32::from(r.held_nq) == gt.owned_nq
+                && u32::from(r.held_hq_or_collectable) == gt.owned_hq;
+            wks_nb_n43_ok = r.material_req_per_craft.map(u32::from) == gt.mat1_req
+                && r.material_owned_nq.map(u32::from) == gt.mat1_owned_nq
+                && r.material_owned_hq.map(u32::from) == gt.mat1_owned_hq
+                && r.material_self_consistent;
+            wks_nb_all_fields_ok = wks_nb_n22_ok
+                && wks_nb_n25_ok
+                && wks_nb_n30_ok
+                && wks_nb_n34_ok
+                && wks_nb_n36_ok
+                && wks_nb_n43_ok;
+            if !wks_nb_all_fields_ok {
+                debug_detail = format!(
+                    "wks_nb_read: diff={}/{} dur={}/{} maxq={}/{} craft={}/{} n36=({},{})/({},{}) n43=({:?},{:?},{:?} sc={})/({:?},{:?},{:?})",
+                    r.difficulty,
+                    gt.difficulty,
+                    r.durability,
+                    gt.durability,
+                    r.max_quality,
+                    gt.max_quality,
+                    r.craftable_count,
+                    gt.craftable_count,
+                    r.held_nq,
+                    r.held_hq_or_collectable,
+                    gt.owned_nq,
+                    gt.owned_hq,
+                    r.material_req_per_craft,
+                    r.material_owned_nq,
+                    r.material_owned_hq,
+                    r.material_self_consistent,
+                    gt.mat1_req,
+                    gt.mat1_owned_nq,
+                    gt.mat1_owned_hq,
+                );
+            }
+        } else {
+            debug_detail = format!(
+                "wks_nb_read=None (craftlog_detected={craftlog_detected}, det={cl_det:?})"
+            );
+        }
+    }
+
     Ok(NotebookEvalOutcome {
         sample_id: gt.sample_id.clone(),
         kind: gt.kind,
@@ -467,6 +613,190 @@ fn eval_notebook_sample(
         false_pos_as_synth,
         arbiter_false_pos_as_synth,
         craftlog_detected,
+        wks_nb_read_ok,
+        wks_nb_n22_ok,
+        wks_nb_n25_ok,
+        wks_nb_n30_ok,
+        wks_nb_n34_ok,
+        wks_nb_n36_ok,
+        wks_nb_n43_ok,
+        wks_nb_all_fields_ok,
+        debug_detail,
+    })
+}
+
+fn eval_character_sample(
+    ds_dir: &Path,
+    gt: &CharacterGroundTruth,
+    blind: bool,
+    test_relocate: bool,
+) -> Result<CharacterEvalOutcome> {
+    let img = image::open(ds_dir.join(&gt.image_rel_path))
+        .with_context(|| format!("open {}", gt.image_rel_path))?
+        .to_rgba8();
+
+    let polarity = if blind {
+        TextPolarity::AutoBlind
+    } else {
+        TextPolarity::from_color_theme_type(gt.theme_id)
+    };
+    let base_w = 736.0f32;
+    let base_h = 622.0f32;
+    let cal = WindowCalibration::from_prior(AnchorPrior {
+        projected_window: PixelRect::new(
+            gt.window_origin_px.0 as f32,
+            gt.window_origin_px.1 as f32,
+            base_w * gt.ui_scale,
+            base_h * gt.ui_scale,
+        ),
+        base_width: base_w,
+        base_height: base_h,
+    });
+    let reader = CharacterStatsReader::default()
+        .with_auto_relocate(false)
+        .with_relocate_cooldown(Duration::ZERO)
+        .with_text_polarity(polarity);
+    let res = reader.read_calibrated_with_polarity(&img, &cal, polarity);
+
+    let stats_exact = res.window_open
+        && res.craftsmanship == gt.craftsmanship
+        && res.control == gt.control
+        && res.max_cp == gt.max_cp;
+    let job_exact = res.window_open
+        && res
+            .job
+            .map(|j| j.full_name_cn().to_string())
+            == gt.job_name_cn;
+    let level_exact = res.window_open && res.level == gt.level;
+
+    let mut relocate_tested = false;
+    let mut relocate_ok = false;
+    if test_relocate && gt.expected_open {
+        relocate_tested = true;
+        let shifted_cal = WindowCalibration::from_prior(AnchorPrior {
+            projected_window: PixelRect::new(
+                (gt.window_origin_px.0 as f32 + 120.0).min(gt.frame_width as f32 - 200.0),
+                (gt.window_origin_px.1 as f32 + 80.0).min(gt.frame_height as f32 - 200.0),
+                base_w * gt.ui_scale,
+                base_h * gt.ui_scale,
+            ),
+            base_width: base_w,
+            base_height: base_h,
+        });
+        let reloc_reader = CharacterStatsReader::default()
+            .with_auto_relocate(true)
+            .with_relocate_cooldown(Duration::ZERO)
+            .with_text_polarity(polarity);
+        let r2 = reloc_reader.read_calibrated_with_polarity(&img, &shifted_cal, polarity);
+        relocate_ok = r2.window_open
+            && r2.craftsmanship == gt.craftsmanship
+            && r2.control == gt.control
+            && r2.max_cp == gt.max_cp;
+    }
+
+    let debug_detail = if gt.expected_open && !(stats_exact && job_exact && level_exact) {
+        format!(
+            "char_pos: open={} craft={:?}/{:?} ctrl={:?}/{:?} cp={:?}/{:?} job={:?}/{:?} lvl={:?}/{:?}",
+            res.window_open,
+            res.craftsmanship,
+            gt.craftsmanship,
+            res.control,
+            gt.control,
+            res.max_cp,
+            gt.max_cp,
+            res.job.map(|j| j.full_name_cn()),
+            gt.job_name_cn,
+            res.level,
+            gt.level,
+        )
+    } else if !gt.expected_open && res.window_open {
+        format!(
+            "char_neg_FP: page={:?} craft={:?} ctrl={:?} cp={:?} job={:?} lvl={:?}",
+            gt.page, res.craftsmanship, res.control, res.max_cp, res.job, res.level
+        )
+    } else if relocate_tested && !relocate_ok {
+        "char_relocate_failed".to_string()
+    } else {
+        String::new()
+    };
+
+    Ok(CharacterEvalOutcome {
+        sample_id: gt.sample_id.clone(),
+        theme_id: gt.theme_id,
+        ui_scale: gt.ui_scale,
+        background: gt.background.label_en().to_string(),
+        expected_open: gt.expected_open,
+        detected_open: res.window_open,
+        stats_exact,
+        job_exact,
+        level_exact,
+        relocate_tested,
+        relocate_ok,
+        debug_detail,
+    })
+}
+
+fn eval_wks_mission_sample(
+    ds_dir: &Path,
+    gt: &WksMissionGroundTruth,
+    blind: bool,
+) -> Result<WksMissionEvalOutcome> {
+    let img = image::open(ds_dir.join(&gt.image_rel_path))
+        .with_context(|| format!("open {}", gt.image_rel_path))?
+        .to_rgba8();
+
+    let polarity = if blind {
+        TextPolarity::AutoBlind
+    } else {
+        TextPolarity::from_color_theme_type(gt.theme_id)
+    };
+    let ui_high_scale = if (gt.ui_scale - 2.0).abs() < 0.1 {
+        2
+    } else if (gt.ui_scale - 1.5).abs() < 0.1 {
+        1
+    } else {
+        0
+    };
+    let cfg = FfxivCfg {
+        ui_base_scale: 2,
+        ui_high_scale,
+        screen_width: gt.frame_width,
+        screen_height: gt.frame_height,
+        ..FfxivCfg::default()
+    };
+    let x_pct = (gt.window_origin_px.0 as f32 / gt.frame_width as f32) * 100.0;
+    let y_pct = (gt.window_origin_px.1 as f32 / gt.frame_height as f32) * 100.0;
+    let addon = build_single_entry_addon_dat(
+        "WKSMission",
+        x_pct,
+        y_pct,
+        1.0,
+        990,
+        642,
+        AddonAnchor::TopLeft,
+    );
+    let reader = WksMissionBoardReader::new(addon, cfg, GeometryCalibration::default(), 1.0)
+        .with_text_polarity(polarity);
+    let det = reader.detect_open(&img);
+    let detected_open = det.is_some();
+
+    let debug_detail = if gt.expected_open != detected_open {
+        format!(
+            "wks_mission mismatch: variant={:?} expected={} got={} det={det:?}",
+            gt.variant, gt.expected_open, detected_open
+        )
+    } else {
+        String::new()
+    };
+
+    Ok(WksMissionEvalOutcome {
+        sample_id: gt.sample_id.clone(),
+        theme_id: gt.theme_id,
+        ui_scale: gt.ui_scale,
+        background: gt.background.label_en().to_string(),
+        expected_open: gt.expected_open,
+        detected_open,
+        debug_detail,
     })
 }
 
@@ -501,7 +831,7 @@ fn format_markdown_report(rep: &BaselineReport) -> String {
         rep.mode
     ));
     md.push_str(&format!(
-        "- **Mode**: `{}`\n- **Game Version**: `{}`\n- **Tool Version**: `ui-synth-lab {}`\n- **Evaluation Time**: `{:.2}s` (Steady-state per-frame: mean `{:.2} ms`, p95 `{:.2} ms`, max `{:.2} ms`)\n- **Samples**: `{}` Synthesis frames + `{}` WKSRecipeNotebook frames (incl. `{}` adversarial-overlap frames, FP `{}/{}`) + `{}` RecipeNoteBook frames\n\n",
+        "- **Mode**: `{}`\n- **Game Version**: `{}`\n- **Tool Version**: `ui-synth-lab {}`\n- **Evaluation Time**: `{:.2}s` (Steady-state per-frame: mean `{:.2} ms`, p95 `{:.2} ms`, max `{:.2} ms`)\n- **Samples**: `{}` Synthesis + `{}` WKSRecipeNotebook (incl. `{}` adv-overlap, FP `{}/{}`) + `{}` RecipeNoteBook + `{}` Character (`{}` pos / `{}` neg) + `{}` WKSMission (`{}` pos / `{}` neg)\n\n",
         rep.mode,
         rep.game_version,
         rep.dataset_version,
@@ -515,6 +845,12 @@ fn format_markdown_report(rep: &BaselineReport) -> String {
         rep.overall.wks_adv_false_pos_as_synth,
         rep.overall.wks_adv_total,
         rep.overall.recipe_total,
+        rep.overall.char_pos_total + rep.overall.char_neg_total,
+        rep.overall.char_pos_total,
+        rep.overall.char_neg_total,
+        rep.overall.wks_mission_pos_total + rep.overall.wks_mission_neg_total,
+        rep.overall.wks_mission_pos_total,
+        rep.overall.wks_mission_neg_total,
     ));
 
     md.push_str("## 1. Per-Theme Breakdown (`T0..T7`)\n\n");
@@ -558,6 +894,58 @@ fn format_markdown_report(rep: &BaselineReport) -> String {
         o.wks_total,
         BucketStats::pct(o.wks_craftlog_detected, o.wks_total),
         BucketStats::pct(o.recipe_craftlog_detected, o.recipe_total),
+    ));
+
+    md.push_str("## 1b. Extended Modules Per-Theme (`CharacterStats`, `WksMission`, `WksRecipeNotebookReader`)\n\n");
+    md.push_str("| Theme | Char Pos Open% | Char Stats% | Char Job% | Char Lvl% | Char All% | Char Reloc | Char Neg FP% | Mission Pos% | Mission Neg FP% | WKS NB Read% | WKS NB AllFields% (N22/25/30/34/36/43) |\n");
+    md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+    for (k, b) in &rep.by_theme {
+        md.push_str(&format!(
+            "| `{k}` | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {:.1}% | {}/{} | {:.1}% ({}/{}) | {:.1}% ({}/{}) | {:.1}% ({}/{}) | {:.1}% | {:.1}% ({}/{}) |\n",
+            BucketStats::pct(b.char_pos_open, b.char_pos_total),
+            BucketStats::pct(b.char_stats_exact, b.char_pos_total),
+            BucketStats::pct(b.char_job_exact, b.char_pos_total),
+            BucketStats::pct(b.char_level_exact, b.char_pos_total),
+            BucketStats::pct(b.char_all_exact, b.char_pos_total),
+            b.char_relocate_ok,
+            b.char_relocate_total,
+            BucketStats::pct(b.char_neg_fp, b.char_neg_total),
+            b.char_neg_fp,
+            b.char_neg_total,
+            BucketStats::pct(b.wks_mission_pos_detected, b.wks_mission_pos_total),
+            b.wks_mission_pos_detected,
+            b.wks_mission_pos_total,
+            BucketStats::pct(b.wks_mission_neg_fp, b.wks_mission_neg_total),
+            b.wks_mission_neg_fp,
+            b.wks_mission_neg_total,
+            BucketStats::pct(b.wks_nb_read_ok, b.wks_total),
+            BucketStats::pct(b.wks_nb_all_fields_ok, b.wks_total),
+            b.wks_nb_all_fields_ok,
+            b.wks_total,
+        ));
+    }
+    md.push_str(&format!(
+        "| **OVERALL** | **{:.1}%** | **{:.1}%** | **{:.1}%** | **{:.1}%** | **{:.1}%** | **{}/{}** | **{:.1}% ({}/{})** | **{:.1}% ({}/{})** | **{:.1}% ({}/{})** | **{:.1}%** | **{:.1}% ({}/{})** |\n\n",
+        BucketStats::pct(o.char_pos_open, o.char_pos_total),
+        BucketStats::pct(o.char_stats_exact, o.char_pos_total),
+        BucketStats::pct(o.char_job_exact, o.char_pos_total),
+        BucketStats::pct(o.char_level_exact, o.char_pos_total),
+        BucketStats::pct(o.char_all_exact, o.char_pos_total),
+        o.char_relocate_ok,
+        o.char_relocate_total,
+        BucketStats::pct(o.char_neg_fp, o.char_neg_total),
+        o.char_neg_fp,
+        o.char_neg_total,
+        BucketStats::pct(o.wks_mission_pos_detected, o.wks_mission_pos_total),
+        o.wks_mission_pos_detected,
+        o.wks_mission_pos_total,
+        BucketStats::pct(o.wks_mission_neg_fp, o.wks_mission_neg_total),
+        o.wks_mission_neg_fp,
+        o.wks_mission_neg_total,
+        BucketStats::pct(o.wks_nb_read_ok, o.wks_total),
+        BucketStats::pct(o.wks_nb_all_fields_ok, o.wks_total),
+        o.wks_nb_all_fields_ok,
+        o.wks_total,
     ));
 
     md.push_str("## 2. By Stress Background\n\n");
@@ -664,6 +1052,23 @@ fn main() -> Result<()> {
         .map(|gt| eval_notebook_sample(dataset_dir, gt, cli.blind))
         .collect::<Result<Vec<_>>>()?;
 
+    let char_outcomes: Vec<CharacterEvalOutcome> = manifest
+        .character_samples
+        .par_iter()
+        .enumerate()
+        .map(|(idx, gt)| {
+            // Test full-screen relocation on the first positive sample of every theme
+            let test_relocate = gt.expected_open && (idx % 12 == 0);
+            eval_character_sample(dataset_dir, gt, cli.blind, test_relocate)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mission_outcomes: Vec<WksMissionEvalOutcome> = manifest
+        .wks_mission_samples
+        .par_iter()
+        .map(|gt| eval_wks_mission_sample(dataset_dir, gt, cli.blind))
+        .collect::<Result<Vec<_>>>()?;
+
     // Also measure sequential single-threaded steady-state frame latency on a representative
     // subset (32 frames spanning all 8 themes) so rayon thread contention does not inflate ms/frame.
     let mut frame_ms_samples: Vec<f32> = Vec::new();
@@ -747,6 +1152,14 @@ fn main() -> Result<()> {
                 delta.wks_total = 1;
                 delta.wks_false_pos_as_synth = usize::from(o.false_pos_as_synth);
                 delta.wks_craftlog_detected = usize::from(o.craftlog_detected);
+                delta.wks_nb_read_ok = usize::from(o.wks_nb_read_ok);
+                delta.wks_nb_all_fields_ok = usize::from(o.wks_nb_all_fields_ok);
+                delta.wks_nb_n22_ok = usize::from(o.wks_nb_n22_ok);
+                delta.wks_nb_n25_ok = usize::from(o.wks_nb_n25_ok);
+                delta.wks_nb_n30_ok = usize::from(o.wks_nb_n30_ok);
+                delta.wks_nb_n34_ok = usize::from(o.wks_nb_n34_ok);
+                delta.wks_nb_n36_ok = usize::from(o.wks_nb_n36_ok);
+                delta.wks_nb_n43_ok = usize::from(o.wks_nb_n43_ok);
                 if o.adversarial_overlap {
                     delta.wks_adv_total = 1;
                     delta.wks_adv_false_pos_as_synth = usize::from(o.false_pos_as_synth);
@@ -757,6 +1170,52 @@ fn main() -> Result<()> {
                 delta.recipe_false_pos_as_synth = usize::from(o.false_pos_as_synth);
                 delta.recipe_craftlog_detected = usize::from(o.craftlog_detected);
             }
+        }
+        overall.merge(&delta);
+        by_theme.entry(theme_key).or_default().merge(&delta);
+        by_bg.entry(o.background.clone()).or_default().merge(&delta);
+        by_scale.entry(scale_key).or_default().merge(&delta);
+    }
+
+    for o in &char_outcomes {
+        let theme_key = UiTheme::from_id(o.theme_id)
+            .map(|t| format!("{} ({})", t.code(), t.name_cn()))
+            .unwrap_or_else(|| format!("T{}", o.theme_id));
+        let scale_key = format!("{}%", (o.ui_scale * 100.0).round() as u32);
+        let mut delta = BucketStats::default();
+        if o.expected_open {
+            delta.char_pos_total = 1;
+            delta.char_pos_open = usize::from(o.detected_open);
+            delta.char_stats_exact = usize::from(o.stats_exact);
+            delta.char_job_exact = usize::from(o.job_exact);
+            delta.char_level_exact = usize::from(o.level_exact);
+            delta.char_all_exact = usize::from(o.stats_exact && o.job_exact && o.level_exact);
+            if o.relocate_tested {
+                delta.char_relocate_total = 1;
+                delta.char_relocate_ok = usize::from(o.relocate_ok);
+            }
+        } else {
+            delta.char_neg_total = 1;
+            delta.char_neg_fp = usize::from(o.detected_open);
+        }
+        overall.merge(&delta);
+        by_theme.entry(theme_key).or_default().merge(&delta);
+        by_bg.entry(o.background.clone()).or_default().merge(&delta);
+        by_scale.entry(scale_key).or_default().merge(&delta);
+    }
+
+    for o in &mission_outcomes {
+        let theme_key = UiTheme::from_id(o.theme_id)
+            .map(|t| format!("{} ({})", t.code(), t.name_cn()))
+            .unwrap_or_else(|| format!("T{}", o.theme_id));
+        let scale_key = format!("{}%", (o.ui_scale * 100.0).round() as u32);
+        let mut delta = BucketStats::default();
+        if o.expected_open {
+            delta.wks_mission_pos_total = 1;
+            delta.wks_mission_pos_detected = usize::from(o.detected_open);
+        } else {
+            delta.wks_mission_neg_total = 1;
+            delta.wks_mission_neg_fp = usize::from(o.detected_open);
         }
         overall.merge(&delta);
         by_theme.entry(theme_key).or_default().merge(&delta);
@@ -806,6 +1265,25 @@ fn main() -> Result<()> {
                     o.debug_detail
                 );
                 shown += 1;
+            }
+        }
+        let mut shown_ext = 0usize;
+        for o in &nb_outcomes {
+            if !o.debug_detail.is_empty() && shown_ext < 25 {
+                eprintln!("[MISS:WKS_NB] {} T{}: {}", o.sample_id, o.theme_id, o.debug_detail);
+                shown_ext += 1;
+            }
+        }
+        for o in &char_outcomes {
+            if !o.debug_detail.is_empty() && shown_ext < 50 {
+                eprintln!("[MISS:CHAR] {} T{}: {}", o.sample_id, o.theme_id, o.debug_detail);
+                shown_ext += 1;
+            }
+        }
+        for o in &mission_outcomes {
+            if !o.debug_detail.is_empty() && shown_ext < 75 {
+                eprintln!("[MISS:MISSION] {} T{}: {}", o.sample_id, o.theme_id, o.debug_detail);
+                shown_ext += 1;
             }
         }
     }

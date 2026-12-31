@@ -715,12 +715,13 @@ impl SynthesisFrameReader {
 
         // Fast pruning:
         // - Without divider confirmation, strictly require both durability and progress;
-        // - With divider + positive identity (or offline dark-panel signature fallback), require at least one.
+        // - With divider + positive identity (or theme-agnostic L1 `D4` divider when offline without CJK font),
+        //   allow one core field to proceed to full `core_fields_ok` gating below.
         let has_dur_and_prog = dur_read.is_some() && prog_read.is_some();
         let panel_confirmed = if identity_opt.is_some() {
             identity_evidence.identity_score >= 0.52
         } else {
-            detect_synthesis_panel_signature(frame, syn_cal, &effective_rois)
+            divider_found
         };
         if !has_dur_and_prog
             && !(divider_found && panel_confirmed && (dur_read.is_some() || prog_read.is_some()))
@@ -1101,11 +1102,6 @@ struct CoreSynthesisFields {
     identity_score: f32,
     negative_margin: f32,
     structure_score: f32,
-}
-
-#[inline]
-fn rgb_luma(r: u8, g: u8, b: u8) -> f32 {
-    0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)
 }
 
 /// 基于 L1 `D4` 无极性 1D 垂直 Top-Hat + Black-Hat 对 `Synthesis` 水平分割线做 1px 级纵/横向精对准。
@@ -1786,171 +1782,6 @@ pub fn reconcile_cp_with_bar(
     }
 
     None
-}
-
-/// 辅助检测右下角 `abort_button` 暗底亮字特征（仅作为展开态辅助信号，绝不单独判为窗口已开）
-fn detect_abort_button_signature(
-    frame: &RgbaImage,
-    syn_cal: &WindowCalibration,
-    rois: &SynthesisWindowRois,
-) -> bool {
-    let (fw, fh) = frame.dimensions();
-    let abort_rect = syn_cal.to_clamped_pixel_rect(rois.abort_button, fw, fh);
-    let Some(crop) = crop_rect(frame, abort_rect) else {
-        return false;
-    };
-
-    let mut dark_neutral = 0u32;
-    let mut bright_neutral = 0u32;
-    let mut total = 0u32;
-    for px in crop.pixels() {
-        let max_c = px[0].max(px[1]).max(px[2]);
-        let min_c = px[0].min(px[1]).min(px[2]);
-        let chroma = max_c - min_c;
-        total += 1;
-        if chroma <= 26 {
-            if (24..=125).contains(&max_c) {
-                dark_neutral += 1;
-            } else if max_c >= 165 {
-                bright_neutral += 1;
-            }
-        }
-    }
-    if total == 0 {
-        return false;
-    }
-    let dark_ratio = dark_neutral as f32 / total as f32;
-    let bright_ratio = bright_neutral as f32 / total as f32;
-    dark_ratio >= 0.55 && bright_ratio >= 0.015
-}
-
-/// 通过制作窗口上半区（`y ∈ [0.03..0.48]`，避开文字/状态球/数值区）的暗灰中性面板底色与四象限均匀度特征，
-/// 判断制作窗口是否打开。该特征在普通 HQ、收藏品、制作模拟器与折叠窗口（`▲▲` 隐藏下半区）下恒定成立，
-/// 彻底摆脱旧版仅依赖 1.3% 面积 `abort_button` 导致夜间主城误判与折叠窗漏判的问题。
-fn detect_synthesis_panel_signature(
-    frame: &RgbaImage,
-    syn_cal: &WindowCalibration,
-    rois: &SynthesisWindowRois,
-) -> bool {
-    let (fw, fh) = frame.dimensions();
-    let win_w = syn_cal.base_width * syn_cal.eff_scale;
-    let win_h = syn_cal.base_height * syn_cal.eff_scale;
-    if win_w < 96.0 || win_h < 72.0 {
-        return false;
-    }
-
-    let exclude_rois = [
-        rois.durability,
-        rois.durability_blocks,
-        rois.progress,
-        rois.quality,
-        rois.hq_rate,
-        rois.condition_orb,
-        rois.condition_text,
-        rois.step_count,
-    ];
-    let in_excluded_roi = |nx: f32, ny: f32| -> bool {
-        exclude_rois
-            .iter()
-            .any(|r| nx >= r.x && nx <= r.x + r.width && ny >= r.y && ny <= r.y + r.height)
-    };
-
-    const COLS: usize = 24;
-    const ROWS: usize = 12;
-    let mut candidate_points = 0u32;
-    let mut in_frame_points = 0u32;
-    let mut dark_count = 0u32;
-    let mut luma_sum = 0.0f64;
-    let mut luma_sq_sum = 0.0f64;
-    let mut quad_total = [0u32; 4];
-    let mut quad_dark = [0u32; 4];
-    let mut quad_luma_sum = [0.0f64; 4];
-
-    for r in 0..ROWS {
-        let ny = 0.03 + ((r as f32 + 0.5) / ROWS as f32) * (0.48 - 0.03);
-        let qy = usize::from(ny >= 0.255);
-        for c in 0..COLS {
-            let nx = 0.04 + ((c as f32 + 0.5) / COLS as f32) * (0.96 - 0.04);
-            if in_excluded_roi(nx, ny) {
-                continue;
-            }
-            candidate_points += 1;
-            let px_f = syn_cal.origin_x + nx * win_w;
-            let py_f = syn_cal.origin_y + ny * win_h;
-            if px_f < 0.0 || py_f < 0.0 || px_f >= fw as f32 || py_f >= fh as f32 {
-                continue;
-            }
-            in_frame_points += 1;
-            let q_idx = qy * 2 + usize::from(nx >= 0.50);
-            quad_total[q_idx] += 1;
-
-            let p = frame.get_pixel(px_f as u32, py_f as u32);
-            let max_c = p[0].max(p[1]).max(p[2]);
-            let min_c = p[0].min(p[1]).min(p[2]);
-            let chroma = max_c - min_c;
-            if chroma <= 26 && (18..=95).contains(&max_c) {
-                let luma = f64::from(rgb_luma(p[0], p[1], p[2]));
-                dark_count += 1;
-                luma_sum += luma;
-                luma_sq_sum += luma * luma;
-                quad_dark[q_idx] += 1;
-                quad_luma_sum[q_idx] += luma;
-            }
-        }
-    }
-
-    if candidate_points == 0
-        || in_frame_points < 32
-        || (in_frame_points as f32 / candidate_points as f32) < 0.75
-        || dark_count == 0
-    {
-        return false;
-    }
-
-    let dark_ratio = dark_count as f32 / in_frame_points as f32;
-    let mean_luma = (luma_sum / f64::from(dark_count)) as f32;
-    let var_luma = ((luma_sq_sum / f64::from(dark_count)) - f64::from(mean_luma).powi(2)).max(0.0);
-    let std_luma = (var_luma as f32).sqrt();
-
-    let mut min_quad_ratio = 1.0f32;
-    let mut min_quad_mean = f32::INFINITY;
-    let mut max_quad_mean = f32::NEG_INFINITY;
-    for q in 0..4 {
-        if quad_total[q] == 0 {
-            return false;
-        }
-        let qr = quad_dark[q] as f32 / quad_total[q] as f32;
-        min_quad_ratio = min_quad_ratio.min(qr);
-        if quad_dark[q] > 0 {
-            let qm = (quad_luma_sum[q] / f64::from(quad_dark[q])) as f32;
-            min_quad_mean = min_quad_mean.min(qm);
-            max_quad_mean = max_quad_mean.max(qm);
-        } else {
-            return false;
-        }
-    }
-    let quad_mean_spread = (max_quad_mean - min_quad_mean).max(0.0);
-
-    if !(18.0..=92.0).contains(&mean_luma) {
-        return false;
-    }
-
-    // 严格上半区面板签名：独立于下半区（兼容折叠制作窗、普通 HQ、收藏品、制作模拟器）
-    let upper_panel_strict = dark_ratio >= 0.55
-        && min_quad_ratio >= 0.40
-        && std_luma <= 14.0
-        && quad_mean_spread <= 18.0;
-    if upper_panel_strict {
-        return true;
-    }
-
-    // 展开态轻度放宽：当上半区存在较大高亮元素（如收藏品橙框/进度条）时，允许结合 `abort_button` 辅助确认，
-    // 但 `abort_button` 绝不能在缺乏上半区暗灰均匀底色时单独放行。
-    let upper_panel_relaxed = dark_ratio >= 0.46
-        && min_quad_ratio >= 0.30
-        && std_luma <= 16.0
-        && quad_mean_spread <= 22.0;
-    upper_panel_relaxed && detect_abort_button_signature(frame, syn_cal, rois)
 }
 
 /// 测量 `_ParameterWidget` 紫色 CP 进度条的填充比例（`0.0..=1.0`）。

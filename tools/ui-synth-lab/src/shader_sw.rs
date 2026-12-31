@@ -371,8 +371,8 @@ impl RemapParams {
     #[inline]
     pub fn apply(&self, tex: [f32; 4]) -> [f32; 4] {
         let mut out = [0.0f32; 4];
-        for r in 0..4 {
-            out[r] = self.matrix[r][0] * tex[0]
+        for (r, slot) in out.iter_mut().enumerate() {
+            *slot = self.matrix[r][0] * tex[0]
                 + self.matrix[r][1] * tex[1]
                 + self.matrix[r][2] * tex[2]
                 + self.matrix[r][3] * tex[3]

@@ -246,23 +246,23 @@ fn render_synthetic_text(text: &str, scale_pct: u32) -> RgbaImage {
 fn synthetic_digits_across_100_150_200_scales() {
     for scale in [100u32, 150, 200] {
         let img = render_synthetic_text("900/5622", scale);
-        let (pair, conf) = read_fraction(&img, DigitReadMode::DarkPanel)
+        let (pair, conf) = read_fraction(&img, DigitReadMode::Panel(TextPolarity::AutoBlind))
             .unwrap_or_else(|| panic!("failed to read 900/5622 at scale {scale}%"));
         assert_eq!(pair, ValuePair::new(900, 5622), "scale={scale}%");
         assert!(conf > 0.55);
 
         let img2 = render_synthetic_text("0/14204", scale);
-        let (pair2, _) = read_fraction(&img2, DigitReadMode::DarkPanel)
+        let (pair2, _) = read_fraction(&img2, DigitReadMode::Panel(TextPolarity::AutoBlind))
             .unwrap_or_else(|| panic!("failed to read 0/14204 at scale {scale}%"));
         assert_eq!(pair2, ValuePair::new(0, 14204), "scale={scale}%");
 
         let img3 = render_synthetic_text("758", scale);
-        let (cp, _) = read_uint(&img3, DigitReadMode::DarkPanel)
+        let (cp, _) = read_uint(&img3, DigitReadMode::Panel(TextPolarity::AutoBlind))
             .unwrap_or_else(|| panic!("failed to read 758 at scale {scale}%"));
         assert_eq!(cp, 758, "scale={scale}%");
 
         let img4 = render_synthetic_text("30 / 35", scale);
-        let (dur, _) = read_fraction(&img4, DigitReadMode::DarkPanel)
+        let (dur, _) = read_fraction(&img4, DigitReadMode::Panel(TextPolarity::AutoBlind))
             .unwrap_or_else(|| panic!("failed to read 30/35 at scale {scale}%"));
         assert_eq!(dur, ValuePair::new(30, 35), "scale={scale}%");
     }
@@ -1035,7 +1035,7 @@ fn low_and_single_digit_durability_ocr_regression() {
             (10, 35, cyan),
         ] {
             let img = render_ff14_wide_durability(cur, max, color, scale);
-            let (pair, conf) = read_fraction(&img, DigitReadMode::DarkPanel)
+            let (pair, conf) = read_fraction(&img, DigitReadMode::Panel(TextPolarity::AutoBlind))
                 .unwrap_or_else(|| panic!("wide durability {cur}/{max} failed at scale={scale}%"));
             assert_eq!(
                 pair,
@@ -1055,14 +1055,14 @@ fn low_and_single_digit_durability_ocr_regression() {
             ("315/11250", ValuePair::new(315, 11250)),
         ] {
             let img = render_synthetic_text(txt, scale);
-            let (pair, _) = read_fraction(&img, DigitReadMode::DarkPanel)
+            let (pair, _) = read_fraction(&img, DigitReadMode::Panel(TextPolarity::AutoBlind))
                 .unwrap_or_else(|| panic!("failed to read {txt} at scale={scale}%"));
             assert_eq!(pair, expected, "text={txt} scale={scale}%");
         }
 
         for cp in [0u32, 5, 8, 56, 112] {
             let img = render_synthetic_text(&cp.to_string(), scale);
-            let (val, _) = read_uint(&img, DigitReadMode::DarkPanel)
+            let (val, _) = read_uint(&img, DigitReadMode::Panel(TextPolarity::AutoBlind))
                 .unwrap_or_else(|| panic!("failed to read CP {cp} at scale={scale}%"));
             assert_eq!(val, cp, "cp={cp} scale={scale}%");
         }
@@ -2556,7 +2556,7 @@ fn one_vs_seven_synthetic_and_real_frame_discrimination_regression() {
 
     // 1. FF14 大字工次单字 `1`、双字 `11`、单字 `7`、双字 `77`、`17`、`71`
     let img_1 = render_ascii_bitmap(FF14_STEP_ONE, fg_light, dark_bg, 6);
-    let (v1, c1) = read_uint(&img_1, DigitReadMode::DarkPanel).expect("read FF14 step 1");
+    let (v1, c1) = read_uint(&img_1, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 step 1");
     assert_eq!(
         v1, 1,
         "FF14 大字工次 `1` 绝不能误读为 7 (got {v1}, conf={c1:.3})"
@@ -2564,33 +2564,33 @@ fn one_vs_seven_synthetic_and_real_frame_discrimination_regression() {
     assert!(c1 >= 0.80, "FF14 大字 `1` 置信度应高: {c1:.3}");
 
     let img_11 = render_ascii_sequence(&[FF14_STEP_ONE, FF14_STEP_ONE], 4, fg_light, dark_bg, 6);
-    let (v11, c11) = read_uint(&img_11, DigitReadMode::DarkPanel).expect("read FF14 step 11");
+    let (v11, c11) = read_uint(&img_11, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 step 11");
     assert_eq!(
         v11, 11,
         "FF14 大字工次 `11` 绝不能误读为 77 (got {v11}, conf={c11:.3})"
     );
 
     let img_7 = render_ascii_bitmap(FF14_SEVEN, fg_light, dark_bg, 6);
-    let (v7, _) = read_uint(&img_7, DigitReadMode::DarkPanel).expect("read FF14 7");
+    let (v7, _) = read_uint(&img_7, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 7");
     assert_eq!(v7, 7, "真实 `7` 必须保持识别为 7");
 
     let img_77 = render_ascii_sequence(&[FF14_SEVEN, FF14_SEVEN], 4, fg_light, dark_bg, 6);
-    let (v77, _) = read_uint(&img_77, DigitReadMode::DarkPanel).expect("read FF14 77");
+    let (v77, _) = read_uint(&img_77, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 77");
     assert_eq!(v77, 77, "真实 `77` 必须保持识别为 77");
 
     let img_17 = render_ascii_sequence(&[FF14_STEP_ONE, FF14_SEVEN], 4, fg_light, dark_bg, 6);
-    let (v17, _) = read_uint(&img_17, DigitReadMode::DarkPanel).expect("read FF14 17");
+    let (v17, _) = read_uint(&img_17, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 17");
     assert_eq!(v17, 17, "混合串 `17` 必须精确识别");
 
     let img_71 = render_ascii_sequence(&[FF14_SEVEN, FF14_STEP_ONE], 4, fg_light, dark_bg, 6);
-    let (v71, _) = read_uint(&img_71, DigitReadMode::DarkPanel).expect("read FF14 71");
+    let (v71, _) = read_uint(&img_71, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read FF14 71");
     assert_eq!(v71, 71, "混合串 `71` 必须精确识别");
 
     // 2. 合成常规多缩放测试：`1`, `11`, `7`, `77`, `764`, `7242`, `17`
     for scale in [100u32, 150, 200] {
         for expected in [1u32, 11, 7, 77, 764, 7242, 17] {
             let img = render_synthetic_text(&expected.to_string(), scale);
-            let (val, _) = read_uint(&img, DigitReadMode::DarkPanel)
+            let (val, _) = read_uint(&img, DigitReadMode::Panel(TextPolarity::AutoBlind))
                 .unwrap_or_else(|| panic!("read synthetic {expected} at scale={scale}%"));
             assert_eq!(
                 val, expected,
@@ -2648,7 +2648,7 @@ fn one_vs_seven_synthetic_and_real_frame_discrimination_regression() {
         let real_step_one =
             image::imageops::crop_imm(&step_crop, 0, 0, split_x, step_crop.height()).to_image();
         let (v_one, c_one) =
-            read_uint(&real_step_one, DigitReadMode::DarkPanel).expect("read real cropped step 1");
+            read_uint(&real_step_one, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read real cropped step 1");
         assert_eq!(
             v_one, 1,
             "真实 FF14 截图扣出的单字工次 `1` 必须识别为 1 (got {v_one}, conf={c_one:.3})"
@@ -2667,7 +2667,7 @@ fn one_vs_seven_synthetic_and_real_frame_discrimination_regression() {
             0,
         );
         let (v_11, _) =
-            read_uint(&real_step_11, DigitReadMode::DarkPanel).expect("read real cropped step 11");
+            read_uint(&real_step_11, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("read real cropped step 11");
         assert_eq!(v_11, 11, "真实 FF14 截图拼出的 `11` 必须识别为 11");
     }
 
@@ -2969,7 +2969,7 @@ fn condensed_touching_double_four_and_progress_fractions_regression() {
         ("410/5130 真3位数", "410/5130", false, 410, 5130),
     ] {
         let roi = render_condensed(text, touch);
-        let (pair, _conf) = read_fraction(&roi, DigitReadMode::DarkPanel)
+        let (pair, _conf) = read_fraction(&roi, DigitReadMode::Panel(TextPolarity::AutoBlind))
             .unwrap_or_else(|| panic!("{label}: read_fraction 返回 None"));
         assert_eq!(
             pair,
@@ -3007,7 +3007,7 @@ fn condensed_touching_double_four_and_progress_fractions_regression() {
         ("10 / 35", 10, 35),
     ] {
         let roi = render_wide_dur(text);
-        let (pair, _) = read_fraction(&roi, DigitReadMode::DarkPanel)
+        let (pair, _) = read_fraction(&roi, DigitReadMode::Panel(TextPolarity::AutoBlind))
             .unwrap_or_else(|| panic!("wide durability {text} failed"));
         assert_eq!(pair, ValuePair::new(cur, max), "宽方体耐久 {text} 被误切");
     }
@@ -3050,7 +3050,7 @@ fn digit_ocr_splits_touching_character_panel_four_digit_stats() {
         ("5629 正常无粘连", "5629", None, 5629),
     ] {
         let roi = render_char_stat(text, touch_idx);
-        let (val, _conf) = read_uint(&roi, DigitReadMode::DarkPanel)
+        let (val, _conf) = read_uint(&roi, DigitReadMode::Panel(TextPolarity::AutoBlind))
             .unwrap_or_else(|| panic!("{label}: read_uint 返回 None"));
         assert_eq!(
             val, expected,

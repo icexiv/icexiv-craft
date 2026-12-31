@@ -2,10 +2,11 @@ use ffprofile::PixelRect;
 use image::{Rgba, RgbaImage};
 use vision::font_bank::{CANON_H, FamilyBank, GlyphTemplate};
 use vision::{
-    DigitFontFamily, DigitReadMode, FontBankError, FractionReadResult, UintReadResult, ValuePair,
-    count_lit_durability_blocks, load_native_font_bank_from_dir, measure_cp_bar_fill_ratio,
-    offline_font_bank, read_fraction_with_bank, read_mmss, read_uint_with_bank,
-    reconcile_cp_with_bar, reconcile_durability_with_blocks, resample_bilinear,
+    DigitFontFamily, DigitReadMode, FontBankError, FractionReadResult, TextPolarity,
+    UintReadResult, ValuePair, count_lit_durability_blocks, load_native_font_bank_from_dir,
+    measure_cp_bar_fill_ratio, offline_font_bank, read_fraction_with_bank, read_mmss,
+    read_uint_with_bank, reconcile_cp_with_bar, reconcile_durability_with_blocks,
+    resample_bilinear,
 };
 
 fn find_glyph(bank: &FamilyBank, ch: char) -> &GlyphTemplate {
@@ -254,7 +255,7 @@ fn multiscale_60_to_200_dark_panel_condensed_and_regular() {
         );
         let prog = read_fraction_with_bank(
             &prog_img,
-            DigitReadMode::DarkPanel,
+            DigitReadMode::Panel(TextPolarity::AutoBlind),
             DigitFontFamily::Condensed,
             bank,
         )
@@ -269,7 +270,7 @@ fn multiscale_60_to_200_dark_panel_condensed_and_regular() {
             render_dark_panel_text(&bank.condensed, "903/2500", scale, [244, 244, 240], spacing);
         let qual = read_fraction_with_bank(
             &qual_img,
-            DigitReadMode::DarkPanel,
+            DigitReadMode::Panel(TextPolarity::AutoBlind),
             DigitFontFamily::Condensed,
             bank,
         )
@@ -284,7 +285,7 @@ fn multiscale_60_to_200_dark_panel_condensed_and_regular() {
             render_dark_panel_text(&bank.regular, "5420", scale, [242, 240, 232], spacing);
         let stat = read_uint_with_bank(
             &stat_img,
-            DigitReadMode::DarkPanel,
+            DigitReadMode::Panel(TextPolarity::AutoBlind),
             DigitFontFamily::Regular,
             bank,
         )
@@ -301,7 +302,7 @@ fn touching_yellow_durability_30_of_60_and_block_cross_validation() {
         let img = render_dark_panel_text(&bank.geometric, "30/60", scale, [252, 218, 86], 0);
         let read = read_fraction_with_bank(
             &img,
-            DigitReadMode::DarkPanel,
+            DigitReadMode::Panel(TextPolarity::AutoBlind),
             DigitFontFamily::Geometric,
             bank,
         )
@@ -430,7 +431,7 @@ fn thousand_commas_and_mmss_countdown_compatibility() {
         render_dark_panel_text(&bank.condensed, "3,313/30,000", 120, [244, 244, 240], 2);
     let parsed = read_fraction_with_bank(
         &comma_frac,
-        DigitReadMode::DarkPanel,
+        DigitReadMode::Panel(TextPolarity::AutoBlind),
         DigitFontFamily::Condensed,
         bank,
     )
@@ -440,7 +441,7 @@ fn thousand_commas_and_mmss_countdown_compatibility() {
     let comma_frac2 = render_dark_panel_text(&bank.regular, "8,000/7,900", 120, [242, 242, 242], 2);
     let parsed2 = read_fraction_with_bank(
         &comma_frac2,
-        DigitReadMode::DarkPanel,
+        DigitReadMode::Panel(TextPolarity::AutoBlind),
         DigitFontFamily::Regular,
         bank,
     )
@@ -448,17 +449,17 @@ fn thousand_commas_and_mmss_countdown_compatibility() {
     assert_eq!(parsed2.pair, ValuePair::new(8000, 7900));
 
     let mmss_valid = render_dark_panel_text(&bank.regular, "04:30", 120, [244, 244, 244], 2);
-    let (secs, conf) = read_mmss(&mmss_valid, DigitReadMode::DarkPanel).expect("04:30 must parse");
+    let (secs, conf) = read_mmss(&mmss_valid, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("04:30 must parse");
     assert_eq!(secs, 270);
     assert!(conf > 0.5);
 
     let mmss_zero = render_dark_panel_text(&bank.regular, "00:00", 120, [244, 244, 244], 2);
-    let (secs0, _) = read_mmss(&mmss_zero, DigitReadMode::DarkPanel).expect("00:00 must parse");
+    let (secs0, _) = read_mmss(&mmss_zero, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("00:00 must parse");
     assert_eq!(secs0, 0);
 
     let mmss_invalid = render_dark_panel_text(&bank.regular, "04:75", 120, [244, 244, 244], 2);
     assert!(
-        read_mmss(&mmss_invalid, DigitReadMode::DarkPanel).is_none(),
+        read_mmss(&mmss_invalid, DigitReadMode::Panel(TextPolarity::AutoBlind)).is_none(),
         "04:75 must be rejected by read_mmss"
     );
 }
@@ -650,7 +651,7 @@ fn multiscale_60_to_200_non_multiple_of_10_durability_fractions_and_two_tone_asy
             );
             let read = read_fraction_with_bank(
                 &img,
-                DigitReadMode::DarkPanel,
+                DigitReadMode::Panel(TextPolarity::AutoBlind),
                 DigitFontFamily::Geometric,
                 bank,
             )
@@ -678,7 +679,7 @@ fn multiscale_60_to_200_non_multiple_of_10_durability_fractions_and_two_tone_asy
                     );
                     let down_read = read_fraction_with_bank(
                         &down,
-                        DigitReadMode::DarkPanel,
+                        DigitReadMode::Panel(TextPolarity::AutoBlind),
                         DigitFontFamily::Geometric,
                         bank,
                     )
@@ -780,7 +781,7 @@ fn dark_panel_edge_vertical_border_suppression_keeps_real_trailing_one() {
             }
             let read = read_fraction_with_bank(
                 &img,
-                DigitReadMode::DarkPanel,
+                DigitReadMode::Panel(TextPolarity::AutoBlind),
                 DigitFontFamily::Condensed,
                 bank,
             )
@@ -826,7 +827,7 @@ fn dark_panel_edge_vertical_border_suppression_keeps_real_trailing_one() {
             let tight = image::imageops::crop_imm(&full, 0, 0, tight_w, fh).to_image();
             let read = read_fraction_with_bank(
                 &tight,
-                DigitReadMode::DarkPanel,
+                DigitReadMode::Panel(TextPolarity::AutoBlind),
                 DigitFontFamily::Condensed,
                 bank,
             )
@@ -851,7 +852,7 @@ fn dark_panel_edge_vertical_border_suppression_keeps_real_trailing_one() {
         }
         let read = read_fraction_with_bank(
             &img,
-            DigitReadMode::DarkPanel,
+            DigitReadMode::Panel(TextPolarity::AutoBlind),
             DigitFontFamily::Condensed,
             bank,
         )

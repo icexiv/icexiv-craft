@@ -1374,8 +1374,12 @@ mod tests {
         for &(glyphs, expected) in cases {
             let img = render_ascii_seq(glyphs, 4, fg, bg, 6);
             for family in [DigitFontFamily::Auto, DigitFontFamily::Regular] {
-                let res =
-                    read_uint_with_bank(&img, DigitReadMode::DarkPanel, family, &sdf_only_bank)
+                let res = read_uint_with_bank(
+                    &img,
+                    DigitReadMode::Panel(crate::primitives::TextPolarity::AutoBlind),
+                    family,
+                    &sdf_only_bank,
+                )
                         .unwrap_or_else(|| {
                             panic!("SDF-only bank failed to read {expected} ({family:?})")
                         });

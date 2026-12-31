@@ -2,7 +2,8 @@
 //!
 //! 链路分层：
 //! 1. **连续前景信号提取**：
-//!    - `DarkPanel`：分通道 `q25` 背景减除 `[0.0, 1.0]`，保留抗锯齿灰度与字间谷底；
+//!    - `Panel(TextPolarity)`：全 8 主题统一 L1 1D 块列中值背景减除（`P6`/`P1b`）`[0.0, 1.0]`，
+//!      保留抗锯齿灰度与字间谷底；
 //!    - `HudOverlay`：紧致 `r = 2..3px` 暗描边脊线 + 局部均值超额 + 3×3 笔画厚度恢复，
 //!      根治纯白/亮灰 3D 地板吞字与 `5`/`6` 空腔粘连；
 //! 2. **字族分流模板库**（[`crate::font_bank`]）：
@@ -30,6 +31,7 @@ use crate::text_match::resample_bilinear;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DigitReadMode {
     /// 面板内通用数字（兼容旧调用方，等价于 `Panel(TextPolarity::AutoBlind)` 全盲全主题提取）
+    #[deprecated(note = "use DigitReadMode::Panel(polarity)")]
     DarkPanel,
     /// 全 8 主题统一面板数字模式（携带可选 1-bit L1 极性提示 `P6`，`AutoBlind` 时退化为 `P1b`）
     Panel(TextPolarity),
@@ -717,7 +719,7 @@ fn parse_mmss_text(text: &str) -> Option<u32> {
 }
 
 // ═══════════════════════════════════════════════════════════
-// Step 1: 连续前景信号提取（DarkPanel + 紧致描边 HudOverlay）
+// Step 1: 连续前景信号提取（L1 全主题 Panel + 紧致描边 HudOverlay）
 // ═══════════════════════════════════════════════════════════
 
 struct GrayMap {
@@ -733,6 +735,7 @@ impl GrayMap {
     }
 }
 
+#[allow(deprecated)]
 fn extract_continuous_signal(
     roi: &RgbaImage,
     mode: DigitReadMode,
@@ -1666,6 +1669,7 @@ impl ConnectedComponent {
 }
 
 /// 将 ROI 裁剪图二值化为前景掩码（`0` 背景 / `1` 前景，保留公开 API 供版式对齐评估与工具使用）
+#[allow(deprecated)]
 pub fn binarize_roi(roi: &RgbaImage, mode: DigitReadMode) -> Option<Vec<u8>> {
     let (w, h) = roi.dimensions();
     let len = (w as usize) * (h as usize);
@@ -2144,7 +2148,7 @@ mod tests {
                 (dark_navy, deep_red),
             ] {
                 let img = render_colored_segments(&[("8,000", fg)], bg, scale);
-                let (val, conf) = read_uint(&img, DigitReadMode::DarkPanel)
+                let (val, conf) = read_uint(&img, DigitReadMode::Panel(TextPolarity::AutoBlind))
                     .unwrap_or_else(|| panic!("red 8,000 failed at scale={scale}%"));
                 assert_eq!(val, 8000, "scale={scale}%");
                 assert!(conf > 0.55);
@@ -2152,25 +2156,29 @@ mod tests {
 
             let yellow_img = render_colored_segments(&[("2,400", bright_yellow)], dark_navy, scale);
             assert_eq!(
-                read_uint(&yellow_img, DigitReadMode::DarkPanel).map(|(v, _)| v),
+                read_uint(&yellow_img, DigitReadMode::Panel(TextPolarity::AutoBlind))
+                    .map(|(v, _)| v),
                 Some(2400)
             );
             let green_img = render_colored_segments(&[("3,313", bright_green)], dark_gray, scale);
             assert_eq!(
-                read_uint(&green_img, DigitReadMode::DarkPanel).map(|(v, _)| v),
+                read_uint(&green_img, DigitReadMode::Panel(TextPolarity::AutoBlind))
+                    .map(|(v, _)| v),
                 Some(3313)
             );
 
             let credit_img =
                 render_colored_segments(&[("3,313 / 30,000", white)], dark_gray, scale);
-            let (credit_pair, _) = read_fraction(&credit_img, DigitReadMode::DarkPanel)
-                .unwrap_or_else(|| panic!("3,313 / 30,000 failed at scale={scale}%"));
+            let (credit_pair, _) =
+                read_fraction(&credit_img, DigitReadMode::Panel(TextPolarity::AutoBlind))
+                    .unwrap_or_else(|| panic!("3,313 / 30,000 failed at scale={scale}%"));
             assert_eq!(credit_pair, ValuePair::new(3313, 30000));
 
             let research_img =
                 render_colored_segments(&[("7,323 / 7,900", white)], dark_navy, scale);
-            let (research_pair, _) = read_fraction(&research_img, DigitReadMode::DarkPanel)
-                .unwrap_or_else(|| panic!("7,323 / 7,900 failed at scale={scale}%"));
+            let (research_pair, _) =
+                read_fraction(&research_img, DigitReadMode::Panel(TextPolarity::AutoBlind))
+                    .unwrap_or_else(|| panic!("7,323 / 7,900 failed at scale={scale}%"));
             assert_eq!(research_pair, ValuePair::new(7323, 7900));
 
             let capped_img = render_colored_segments(
@@ -2178,10 +2186,11 @@ mod tests {
                 dark_navy,
                 scale,
             );
-            let (capped_pair, _) = read_fraction(&capped_img, DigitReadMode::DarkPanel)
-                .unwrap_or_else(|| {
-                    panic!("mixed red/white 8,000 / 7,900 failed at scale={scale}%")
-                });
+            let (capped_pair, _) =
+                read_fraction(&capped_img, DigitReadMode::Panel(TextPolarity::AutoBlind))
+                    .unwrap_or_else(|| {
+                        panic!("mixed red/white 8,000 / 7,900 failed at scale={scale}%")
+                    });
             assert_eq!(capped_pair, ValuePair::new(8000, 7900));
         }
 
@@ -2191,19 +2200,19 @@ mod tests {
                 px_size,
                 dark_navy,
             ) {
-                let (pair, _) = read_fraction(&img, DigitReadMode::DarkPanel)
+                let (pair, _) = read_fraction(&img, DigitReadMode::Panel(TextPolarity::AutoBlind))
                     .unwrap_or_else(|| panic!("TTF red 8,000 / 7,900 failed at {px_size}px"));
                 assert_eq!(pair, ValuePair::new(8000, 7900), "px_size={px_size}");
             }
             if let Some(img) = render_ttf_segments(&[("3,313 / 30,000", white)], px_size, dark_gray)
             {
-                let (pair, _) = read_fraction(&img, DigitReadMode::DarkPanel)
+                let (pair, _) = read_fraction(&img, DigitReadMode::Panel(TextPolarity::AutoBlind))
                     .unwrap_or_else(|| panic!("TTF 3,313 / 30,000 failed at {px_size}px"));
                 assert_eq!(pair, ValuePair::new(3313, 30000), "px_size={px_size}");
             }
             if let Some(img) = render_ttf_segments(&[("2,400", bright_yellow)], px_size, dark_navy)
             {
-                let (val, _) = read_uint(&img, DigitReadMode::DarkPanel)
+                let (val, _) = read_uint(&img, DigitReadMode::Panel(TextPolarity::AutoBlind))
                     .unwrap_or_else(|| panic!("TTF 2,400 failed at {px_size}px"));
                 assert_eq!(val, 2400, "px_size={px_size}");
             }
@@ -2217,6 +2226,7 @@ mod tests {
         let white = Rgba([238, 240, 244, 255]);
         let bright_red = Rgba([248, 66, 66, 255]);
         let bright_yellow = Rgba([252, 218, 68, 255]);
+        let mode = DigitReadMode::Panel(TextPolarity::AutoBlind);
 
         for scale in [100u32, 150, 200] {
             for (text, fg, bg, expected_secs) in [
@@ -2226,34 +2236,32 @@ mod tests {
                 ("5:07", white, dark_gray, 307u32),
             ] {
                 let img = render_colored_segments(&[(text, fg)], bg, scale);
-                let raw =
-                    read_digit_string_with_delimiters(&img, DigitReadMode::DarkPanel, false, true)
-                        .unwrap_or_else(|| {
-                            panic!("raw colon string failed for {text} at scale={scale}%")
-                        });
+                let raw = read_digit_string_with_delimiters(&img, mode, false, true)
+                    .unwrap_or_else(|| {
+                        panic!("raw colon string failed for {text} at scale={scale}%")
+                    });
                 assert_eq!(raw.text, text, "scale={scale}%");
 
-                let (secs, conf) = read_mmss(&img, DigitReadMode::DarkPanel)
+                let (secs, conf) = read_mmss(&img, mode)
                     .unwrap_or_else(|| panic!("read_mmss failed for {text} at scale={scale}%"));
                 assert_eq!(secs, expected_secs, "text={text}, scale={scale}%");
                 assert!(conf > 0.55);
             }
 
             let plain_num = render_colored_segments(&[("2400", white)], dark_gray, scale);
-            assert!(read_mmss(&plain_num, DigitReadMode::DarkPanel).is_none());
+            assert!(read_mmss(&plain_num, mode).is_none());
 
             let invalid_sec = render_colored_segments(&[("04:75", white)], dark_gray, scale);
-            assert!(read_mmss(&invalid_sec, DigitReadMode::DarkPanel).is_none());
+            assert!(read_mmss(&invalid_sec, mode).is_none());
         }
 
         for px_size in [18.0f32, 24.0, 30.0] {
             if let Some(img) = render_ttf_segments(&[("04:30", bright_yellow)], px_size, dark_navy)
             {
-                let raw =
-                    read_digit_string_with_delimiters(&img, DigitReadMode::DarkPanel, false, true)
-                        .unwrap_or_else(|| panic!("TTF raw 04:30 failed at {px_size}px"));
+                let raw = read_digit_string_with_delimiters(&img, mode, false, true)
+                    .unwrap_or_else(|| panic!("TTF raw 04:30 failed at {px_size}px"));
                 assert_eq!(raw.text, "04:30", "TTF raw text mismatch at {px_size}px");
-                let (secs, _) = read_mmss(&img, DigitReadMode::DarkPanel)
+                let (secs, _) = read_mmss(&img, mode)
                     .unwrap_or_else(|| panic!("TTF 04:30 failed at {px_size}px"));
                 assert_eq!(secs, 270, "px_size={px_size}");
             }
@@ -2268,7 +2276,8 @@ mod tests {
             150,
         );
         let (w, h) = img.dimensions();
-        let mask = binarize_roi(&img, DigitReadMode::DarkPanel).expect("binarize_roi");
+        let mask =
+            binarize_roi(&img, DigitReadMode::Panel(TextPolarity::AutoBlind)).expect("binarize_roi");
         assert_eq!(mask.len(), (w * h) as usize);
 
         let comps = extract_components(&mask, w as usize, h as usize);
@@ -2290,6 +2299,7 @@ mod tests {
         let white = Rgba([238, 240, 244, 255]);
         let bright_red = Rgba([248, 62, 62, 255]);
         let bright_yellow = Rgba([252, 218, 68, 255]);
+        let mode = DigitReadMode::Panel(TextPolarity::AutoBlind);
 
         let pad_vertical = |src: &RgbaImage, extra_top: u32, extra_bot: u32, bg: Rgba<u8>| {
             let (w, h) = src.dimensions();
@@ -2313,20 +2323,16 @@ mod tests {
                 padded_frac.put_pixel(x, y, white);
             }
         }
-        let (pair, _) = read_fraction(&padded_frac, DigitReadMode::DarkPanel)
-            .expect("padded fraction with top bar must parse");
+        let (pair, _) =
+            read_fraction(&padded_frac, mode).expect("padded fraction with top bar must parse");
         assert_eq!(pair, ValuePair::new(8000, 7900));
 
         let raw_mmss = render_colored_segments(&[("04:30", bright_yellow)], dark_navy, 100);
         let padded_mmss = pad_vertical(&raw_mmss, 16, 14, dark_navy);
-        let raw =
-            read_digit_string_with_delimiters(&padded_mmss, DigitReadMode::DarkPanel, false, true)
-                .expect("padded mmss raw text");
+        let raw = read_digit_string_with_delimiters(&padded_mmss, mode, false, true)
+            .expect("padded mmss raw text");
         assert_eq!(raw.text, "04:30");
-        assert_eq!(
-            read_mmss(&padded_mmss, DigitReadMode::DarkPanel).map(|(s, _)| s),
-            Some(270)
-        );
+        assert_eq!(read_mmss(&padded_mmss, mode).map(|(s, _)| s), Some(270));
 
         for px_size in [16.0f32, 18.0] {
             if let Some(img) = render_ttf_segments(
@@ -2335,16 +2341,15 @@ mod tests {
                 dark_navy,
             ) {
                 let tall = pad_vertical(&img, 8, 8, dark_navy);
-                let (pair, _) = read_fraction(&tall, DigitReadMode::DarkPanel)
+                let (pair, _) = read_fraction(&tall, mode)
                     .unwrap_or_else(|| panic!("tall padded TTF fraction failed at {px_size}px"));
                 assert_eq!(pair, ValuePair::new(8000, 7900), "px_size={px_size}");
             }
             if let Some(img) = render_ttf_segments(&[("04:30", bright_yellow)], px_size, dark_navy)
             {
                 let tall = pad_vertical(&img, 8, 8, dark_navy);
-                let raw =
-                    read_digit_string_with_delimiters(&tall, DigitReadMode::DarkPanel, false, true)
-                        .unwrap_or_else(|| panic!("tall padded TTF 04:30 failed at {px_size}px"));
+                let raw = read_digit_string_with_delimiters(&tall, mode, false, true)
+                    .unwrap_or_else(|| panic!("tall padded TTF 04:30 failed at {px_size}px"));
                 assert_eq!(raw.text, "04:30", "px_size={px_size}");
             }
         }
@@ -2469,7 +2474,7 @@ mod tests {
                 let roi = render_line(text);
                 let res = read_fraction_with_bank(
                     &roi,
-                    DigitReadMode::DarkPanel,
+                    DigitReadMode::Panel(TextPolarity::AutoBlind),
                     DigitFontFamily::Condensed,
                     bank,
                 )
@@ -2486,7 +2491,7 @@ mod tests {
             let all_digits = render_line("0123456789");
             let res = read_digit_string_with_bank(
                 &all_digits,
-                DigitReadMode::DarkPanel,
+                DigitReadMode::Panel(TextPolarity::AutoBlind),
                 false,
                 false,
                 DigitFontFamily::Condensed,

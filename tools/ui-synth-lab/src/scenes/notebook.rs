@@ -23,8 +23,10 @@ pub struct NotebookMaterialSpec {
     pub name_cn: String,
     pub icon_id: u32,
     pub need_per_craft: u32,
-    /// Displayed `持有/需要` fraction text (e.g. `"8/20"`, `"6/44"`).
+    /// Displayed `持有/需要` fraction text for `RecipeNoteBook` (e.g. `"8/20"`, `"6/44"`).
     pub owned_need_text: String,
+    /// Separate NQ owned count for `WKSRecipeNotebook` `Comp 1028 N12`.
+    pub nq_owned: u32,
     pub hq_owned: u32,
 }
 
@@ -42,6 +44,8 @@ pub struct NotebookParams {
     pub quality_max: u32,
     pub craftable_count: u32,
     pub owned_count: u32,
+    /// Row 2 HQ / Collectable held count (`WKSRecipeNotebook` `N36` row 2 `\ue03c<n>`).
+    pub owned_hq_count: u32,
     pub list_entries: Vec<String>,
     pub materials: Vec<NotebookMaterialSpec>,
 }
@@ -61,6 +65,7 @@ impl NotebookParams {
             quality_max: 14_200,
             craftable_count: 12,
             owned_count: 3,
+            owned_hq_count: 2,
             list_entries: vec![
                 "宇宙探索用高精度复合板".to_string(),
                 "月面基地用精密合金".to_string(),
@@ -73,6 +78,7 @@ impl NotebookParams {
                     icon_id: 21_201,
                     need_per_craft: 2,
                     owned_need_text: "8/20".to_string(),
+                    nq_owned: 20,
                     hq_owned: 4,
                 },
                 NotebookMaterialSpec {
@@ -80,6 +86,7 @@ impl NotebookParams {
                     icon_id: 22_601,
                     need_per_craft: 4,
                     owned_need_text: "6/44".to_string(),
+                    nq_owned: 48,
                     hq_owned: 2,
                 },
                 NotebookMaterialSpec {
@@ -87,6 +94,7 @@ impl NotebookParams {
                     icon_id: 20_801,
                     need_per_craft: 1,
                     owned_need_text: "15/10".to_string(),
+                    nq_owned: 15,
                     hq_owned: 0,
                 },
             ],
@@ -107,6 +115,7 @@ impl NotebookParams {
             quality_max: 10_200,
             craftable_count: 25,
             owned_count: 8,
+            owned_hq_count: 0,
             list_entries: vec![
                 "犎牛哔叽".to_string(),
                 "雷鸣纤维".to_string(),
@@ -119,6 +128,7 @@ impl NotebookParams {
                     icon_id: 21_601,
                     need_per_craft: 3,
                     owned_need_text: "8/20".to_string(),
+                    nq_owned: 8,
                     hq_owned: 6,
                 },
                 NotebookMaterialSpec {
@@ -126,6 +136,7 @@ impl NotebookParams {
                     icon_id: 21_202,
                     need_per_craft: 2,
                     owned_need_text: "6/44".to_string(),
+                    nq_owned: 6,
                     hq_owned: 2,
                 },
                 NotebookMaterialSpec {
@@ -133,6 +144,7 @@ impl NotebookParams {
                     icon_id: 22_601,
                     need_per_craft: 1,
                     owned_need_text: "15/10".to_string(),
+                    nq_owned: 15,
                     hq_owned: 0,
                 },
                 NotebookMaterialSpec {
@@ -140,6 +152,7 @@ impl NotebookParams {
                     icon_id: 20_802,
                     need_per_craft: 8,
                     owned_need_text: "99/8".to_string(),
+                    nq_owned: 99,
                     hq_owned: 0,
                 },
             ],
@@ -394,18 +407,58 @@ impl NotebookRenderer {
             s,
             None,
         );
-        // Title text (N3 at (12, 7), expanded width to hold full CN title without clipping)
-        self.draw_uld_text(
-            &mut canvas,
-            win_comp.node(3).unwrap(),
-            title_str,
-            theme,
-            12.0,
-            7.0,
-            Some(220.0),
-            Some(31.0),
-            s,
-        );
+        // Title text: `WKSRecipeNotebook` renders CN 7.55 compact `fs=14` title at `(12, 11)`
+        // (measured real DX11 ink `x = 12.4..94.8, y = 13.2..26.7`); `RecipeNoteBook` uses ULD N3.
+        match params.kind {
+            NotebookKind::WksRecipeNotebook => {
+                let title_node = win_comp.node(3).unwrap();
+                if let Some(t) = title_node.as_text() {
+                    let fg = if t.uses_uicolor_fg() {
+                        self.uicolors
+                            .get_or(t.color_raw, theme, [255, 255, 255, 255])
+                    } else {
+                        crate::uld::TextNodeData::raw_color_rgba(t.color_raw)
+                    };
+                    let ed = if t.uses_uicolor_edge() {
+                        self.uicolors.get_or(t.edge_raw, theme, [0, 0, 0, 255])
+                    } else {
+                        crate::uld::TextNodeData::raw_color_rgba(t.edge_raw)
+                    };
+                    self.fonts.draw_text(
+                        &mut canvas,
+                        title_str,
+                        TextDrawParams {
+                            x_log: 12.0,
+                            y_log: 9.0,
+                            w_log: 100.0,
+                            h_log: 22.0,
+                            font_type: 0,
+                            font_size: 14,
+                            alignment: t.alignment,
+                            fg_rgba: fg,
+                            edge_rgba: ed,
+                            has_edge: t.has_edge(),
+                            has_shadow: t.has_drop_shadow(),
+                            ui_scale: s,
+                            char_spacing: t.char_spacing,
+                        },
+                    );
+                }
+            }
+            NotebookKind::RecipeNoteBook => {
+                self.draw_uld_text(
+                    &mut canvas,
+                    win_comp.node(3).unwrap(),
+                    title_str,
+                    theme,
+                    12.0,
+                    7.0,
+                    Some(220.0),
+                    Some(31.0),
+                    s,
+                );
+            }
+        }
         // Top-right close button (WindowA_Button)
         let close_comp_id = match params.kind {
             NotebookKind::WksRecipeNotebook => 1009,
@@ -515,14 +568,14 @@ impl NotebookRenderer {
                     s,
                 );
 
-                // Right column header & detail box N37 (348, 60, 372x100, alpha=153)
+                // Right column header & detail box N37 (CN 7.55 runtime TL 105 shifted -20px: y=40, 372x100, alpha=153)
                 self.draw_ninegrid(
                     &mut canvas,
                     uld,
                     wnode(37).as_ninegrid().unwrap(),
                     theme,
                     348.0,
-                    60.0,
+                    40.0,
                     372.0,
                     100.0,
                     s,
@@ -537,7 +590,7 @@ impl NotebookRenderer {
                         0,
                         theme,
                         356.0,
-                        69.0,
+                        49.0,
                         40.0,
                         40.0,
                         s,
@@ -554,7 +607,7 @@ impl NotebookRenderer {
                         im.part_id as usize,
                         theme,
                         352.0,
-                        66.0,
+                        46.0,
                         48.0,
                         48.0,
                         s,
@@ -567,7 +620,7 @@ impl NotebookRenderer {
                     &params.recipe_name,
                     theme,
                     402.0,
-                    68.0,
+                    48.0,
                     None,
                     None,
                     s,
@@ -578,7 +631,7 @@ impl NotebookRenderer {
                     "难度",
                     theme,
                     358.0,
-                    118.0,
+                    98.0,
                     None,
                     None,
                     s,
@@ -589,9 +642,9 @@ impl NotebookRenderer {
                     &params.difficulty.to_string(),
                     theme,
                     442.0,
-                    118.0,
-                    None,
-                    None,
+                    98.0,
+                    Some(64.0),
+                    Some(14.0),
                     s,
                 );
                 self.draw_uld_text(
@@ -600,7 +653,7 @@ impl NotebookRenderer {
                     "耐久",
                     theme,
                     358.0,
-                    134.0,
+                    114.0,
                     None,
                     None,
                     s,
@@ -611,9 +664,9 @@ impl NotebookRenderer {
                     &params.durability.to_string(),
                     theme,
                     442.0,
-                    134.0,
-                    None,
-                    None,
+                    114.0,
+                    Some(64.0),
+                    Some(14.0),
                     s,
                 );
                 self.draw_uld_text(
@@ -622,7 +675,7 @@ impl NotebookRenderer {
                     "初期品质",
                     theme,
                     532.0,
-                    117.0,
+                    97.0,
                     None,
                     None,
                     s,
@@ -633,7 +686,7 @@ impl NotebookRenderer {
                     &params.init_quality.to_string(),
                     theme,
                     622.0,
-                    114.0,
+                    94.0,
                     None,
                     None,
                     s,
@@ -644,18 +697,7 @@ impl NotebookRenderer {
                     "品质上限",
                     theme,
                     537.0,
-                    134.0,
-                    None,
-                    None,
-                    s,
-                );
-                self.draw_uld_text(
-                    &mut canvas,
-                    wnode(30),
-                    &params.quality_max.to_string(),
-                    theme,
-                    634.0,
-                    134.0,
+                    114.0,
                     None,
                     None,
                     s,
@@ -666,22 +708,33 @@ impl NotebookRenderer {
                     wnode(31).as_ninegrid().unwrap(),
                     theme,
                     621.0,
-                    131.0,
+                    110.5,
                     93.0,
-                    4.0,
+                    3.0,
                     s,
                     255,
                     0.0,
                 );
+                self.draw_uld_text(
+                    &mut canvas,
+                    wnode(30),
+                    &params.quality_max.to_string(),
+                    theme,
+                    634.0,
+                    114.5,
+                    Some(75.0),
+                    Some(14.0),
+                    s,
+                );
 
-                // Craftable / owned row (y=160) & materials header (y=192)
+                // Craftable / owned row (TL 105: y=142) & materials header (y=182)
                 self.draw_uld_text(
                     &mut canvas,
                     wnode(33),
                     "可制作数量",
                     theme,
                     358.0,
-                    160.0,
+                    142.0,
                     None,
                     None,
                     s,
@@ -691,10 +744,10 @@ impl NotebookRenderer {
                     wnode(34),
                     &params.craftable_count.to_string(),
                     theme,
-                    434.0,
-                    160.0,
-                    None,
-                    None,
+                    442.0,
+                    142.0,
+                    Some(64.0),
+                    Some(14.0),
                     s,
                 );
                 self.draw_uld_text(
@@ -703,46 +756,52 @@ impl NotebookRenderer {
                     "持有数量",
                     theme,
                     530.0,
-                    160.0,
+                    142.0,
                     None,
                     None,
                     s,
                 );
+                // N36 Row 1: NQ held count (right-aligned to x=709)
                 self.draw_uld_text(
                     &mut canvas,
                     wnode(36),
                     &params.owned_count.to_string(),
                     theme,
                     634.0,
-                    162.0,
-                    None,
-                    Some(20.0),
+                    142.0,
+                    Some(75.0),
+                    Some(14.0),
                     s,
                 );
-                self.draw_uld_text(
-                    &mut canvas,
-                    wnode(36),
-                    "(HQ 0)",
-                    theme,
-                    634.0,
-                    178.0,
-                    None,
-                    Some(20.0),
-                    s,
-                );
+                // N36 Row 2: separated `\ue03c<HQ>` held count flush below Row 1 (y=157..171)
+                if params.owned_hq_count > 0 {
+                    let row2_text = format!("\u{e03c}{}", params.owned_hq_count);
+                    self.draw_uld_text(
+                        &mut canvas,
+                        wnode(36),
+                        &row2_text,
+                        theme,
+                        634.0,
+                        157.0,
+                        Some(75.0),
+                        Some(14.0),
+                        s,
+                    );
+                }
                 self.draw_uld_text(
                     &mut canvas,
                     wnode(41),
                     "素材",
                     theme,
                     346.0,
-                    192.0,
+                    182.0,
                     None,
                     None,
                     s,
                 );
 
-                // Material rows N43..N45 (Comp 1028): per-craft need, icon, owned/needed fraction (e.g. 8/20, 6/44), material name
+                // Material rows N43..N45 (Comp 1028, aligned to CN 7.55 runtime TL 105):
+                // separated N4 (req/craft), N19 divider ridge, N12 (owned NQ), N15 (owned HQ), N18 (name)
                 let c1028 = uld.component(1028);
                 let frame_im = uld
                     .component(1006)
@@ -750,7 +809,7 @@ impl NotebookRenderer {
                     .and_then(|n| n.as_image());
                 for (mi, mat) in params.materials.iter().take(3).enumerate() {
                     let row_x = 346.0;
-                    let row_y = 202.0 + (mi as f32) * 46.0;
+                    let row_y = 194.0 + (mi as f32) * 46.0;
                     // Material slot backdrop & icon
                     if let Some(icon) = self.tex_cache.get_icon(mat.icon_id) {
                         self.draw_image_part(
@@ -760,7 +819,7 @@ impl NotebookRenderer {
                             0,
                             theme,
                             row_x + 48.0,
-                            row_y + 6.0,
+                            row_y + 4.0,
                             40.0,
                             40.0,
                             s,
@@ -775,7 +834,7 @@ impl NotebookRenderer {
                             im.part_id as usize,
                             theme,
                             row_x + 44.0,
-                            row_y + 3.0,
+                            row_y + 1.0,
                             48.0,
                             48.0,
                             s,
@@ -783,45 +842,61 @@ impl NotebookRenderer {
                         );
                     }
                     if let Some(c) = c1028 {
-                        // N4: per-craft required quantity
+                        // N4: per-craft required quantity (`Miedinger 20pt TopRight`, x=354..386, y=205..223)
                         if let Some(n4) = c.node(4) {
                             self.draw_uld_text(
                                 &mut canvas,
                                 n4,
                                 &mat.need_per_craft.to_string(),
                                 theme,
-                                row_x,
-                                row_y + 13.0,
-                                Some(40.0),
-                                Some(24.0),
+                                row_x + 6.0,
+                                row_y + 11.5,
+                                Some(34.0),
+                                Some(20.0),
                                 s,
                             );
                         }
-                        // N12: owned/needed fraction (e.g. "8/20", "6/44")
+                        // N19: thin horizontal divider above owned NQ/HQ (y=224..227, strictly above 227.5)
+                        if let Some(n19_ng) = c.node(19).and_then(|n| n.as_ninegrid()) {
+                            self.draw_ninegrid(
+                                &mut canvas,
+                                uld,
+                                n19_ng,
+                                theme,
+                                row_x + 100.0,
+                                row_y + 30.0,
+                                94.0,
+                                3.0,
+                                s,
+                                255,
+                                0.0,
+                            );
+                        }
+                        // N12: separated owned NQ count (`Axis 12pt Center`, x=448..488, y=228..242)
                         if let Some(n12) = c.node(12) {
                             self.draw_uld_text(
                                 &mut canvas,
                                 n12,
-                                &mat.owned_need_text,
+                                &mat.nq_owned.to_string(),
                                 theme,
-                                row_x + 96.0,
-                                row_y + 18.0,
-                                Some(54.0),
-                                Some(21.0),
+                                448.0,
+                                row_y + 34.5,
+                                Some(40.0),
+                                Some(14.0),
                                 s,
                             );
                         }
-                        // N15: HQ owned count
+                        // N15: separated owned HQ count (`Axis 12pt Center`, x=496..536, y=228..242)
                         if let Some(n15) = c.node(15) {
                             self.draw_uld_text(
                                 &mut canvas,
                                 n15,
-                                &format!("HQ {}", mat.hq_owned),
+                                &mat.hq_owned.to_string(),
                                 theme,
-                                row_x + 150.0,
-                                row_y + 18.0,
-                                Some(48.0),
-                                Some(21.0),
+                                496.0,
+                                row_y + 34.5,
+                                Some(40.0),
+                                Some(14.0),
                                 s,
                             );
                         }
@@ -832,9 +907,9 @@ impl NotebookRenderer {
                                 n18,
                                 &mat.name_cn,
                                 theme,
-                                row_x + 204.0,
-                                row_y + 10.0,
-                                Some(164.0),
+                                row_x + 196.0,
+                                row_y + 8.0,
+                                Some(172.0),
                                 Some(34.0),
                                 s,
                             );
@@ -1346,7 +1421,7 @@ impl NotebookRenderer {
                 window: RectPx::from_logical(ox, oy, 0.0, 0.0, lw, lh, s),
                 title_text: RectPx::from_logical(ox, oy, 10.0, 5.0, 155.0, 32.0, s),
                 top_divider: RectPx::from_logical(ox, oy, 10.0, 36.0, 718.0, 4.0, s),
-                craftable_label: RectPx::from_logical(ox, oy, 358.0, 160.0, 80.0, 20.0, s),
+                craftable_label: RectPx::from_logical(ox, oy, 358.0, 142.0, 80.0, 20.0, s),
                 start_button: RectPx::from_logical(ox, oy, 574.0, 353.0, 140.0, 32.0, s),
                 quick_synth_button: None,
             },
@@ -1362,6 +1437,7 @@ impl NotebookRenderer {
             },
         };
 
+        let mat1 = params.materials.first();
         NotebookGroundTruth {
             sample_id,
             image_rel_path,
@@ -1377,7 +1453,13 @@ impl NotebookRenderer {
             recipe_name: params.recipe_name.clone(),
             difficulty: params.difficulty,
             durability: params.durability,
+            max_quality: params.quality_max,
             craftable_count: params.craftable_count,
+            owned_nq: params.owned_count,
+            owned_hq: params.owned_hq_count,
+            mat1_req: mat1.map(|m| m.need_per_craft),
+            mat1_owned_nq: mat1.map(|m| m.nq_owned),
+            mat1_owned_hq: mat1.map(|m| m.hq_owned),
             adversarial_synth_prior_origin,
             rois_px,
         }

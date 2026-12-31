@@ -667,7 +667,7 @@ pub fn best_shift_zncc_range_with_max_shift(
     best
 }
 
-/// 从暗底面板 ROI 提取出的紧致前景文字灰度裁剪图（值域 `[0.0, 1.0]`）。
+/// 从面板 ROI 提取出的紧致前景文字灰度裁剪图（值域 `[0.0, 1.0]`）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextForegroundCrop {
     pub pixels: Vec<f32>,
@@ -684,11 +684,12 @@ impl TextForegroundCrop {
 
 /// 从全 8 主题面板 ROI 提取单行前景文字的紧致归一化灰度图（默认 `AutoBlind` 兼容旧调用方），
 /// 可直接送入 [`ClosedVocabMatcher::match_crop`] 或 [`resample_bilinear`] + [`best_shift_zncc`]。
+#[deprecated(note = "use extract_panel_text_crop(roi, polarity)")]
 pub fn extract_dark_panel_text_crop(roi: &RgbaImage) -> Option<TextForegroundCrop> {
     extract_panel_text_crop_with_gap(roi, DEFAULT_TEXT_INTER_GAP_RATIO, TextPolarity::AutoBlind)
 }
 
-/// 同 [`extract_dark_panel_text_crop`]，允许显式传入 L1 可选 1-bit 极性位 [`TextPolarity`]。
+/// 从全 8 主题面板 ROI 提取单行前景文字的紧致归一化灰度图，允许显式传入 L1 1-bit 极性位 [`TextPolarity`]。
 pub fn extract_panel_text_crop(
     roi: &RgbaImage,
     polarity: TextPolarity,
@@ -696,9 +697,8 @@ pub fn extract_panel_text_crop(
     extract_panel_text_crop_with_gap(roi, DEFAULT_TEXT_INTER_GAP_RATIO, polarity)
 }
 
-/// 同 [`extract_dark_panel_text_crop`]，允许自定义水平字块合并最大间距倍率 `max_inter_gap_ratio`
-/// （以主行高 `line_h` 为单位，例如配方标题传 [`RECIPE_TITLE_INTER_GAP_RATIO`] = `1.8` 以桥接全角/ASCII 空格，
-/// 同时拒绝右侧远端角标）。
+/// 同 [`extract_panel_text_crop_with_gap`]（默认 `AutoBlind` 兼容旧调用方）。
+#[deprecated(note = "use extract_panel_text_crop_with_gap(roi, max_inter_gap_ratio, polarity)")]
 pub fn extract_dark_panel_text_crop_with_gap(
     roi: &RgbaImage,
     max_inter_gap_ratio: f32,
@@ -1228,20 +1228,37 @@ impl ClosedVocabMatcher {
         })
     }
 
-    /// 直接从暗底面板 ROI 图像提取前景文字并执行封闭词表 ZNCC 匹配。
-    pub fn match_dark_panel_roi(&self, roi: &RgbaImage) -> Option<TextMatchResult> {
-        let crop = extract_dark_panel_text_crop(roi)?;
+    /// 直接从全 8 主题面板 ROI 图像提取前景文字并执行封闭词表 ZNCC 匹配。
+    pub fn match_panel_roi(&self, roi: &RgbaImage, polarity: TextPolarity) -> Option<TextMatchResult> {
+        let crop = extract_panel_text_crop(roi, polarity)?;
         self.match_crop(&crop)
     }
 
-    /// 直接从暗底面板 ROI 图像（使用指定 `max_inter_gap_ratio`）提取前景文字并执行 2-Pass Hybrid Diff-Span 匹配。
+    /// 直接从全 8 主题面板 ROI 图像（使用指定 `max_inter_gap_ratio`）提取前景文字并执行 2-Pass Hybrid Diff-Span 匹配。
+    pub fn match_panel_roi_hybrid(
+        &self,
+        roi: &RgbaImage,
+        max_inter_gap_ratio: f32,
+        polarity: TextPolarity,
+    ) -> Option<TextMatchResult> {
+        let crop = extract_panel_text_crop_with_gap(roi, max_inter_gap_ratio, polarity)?;
+        self.match_crop_hybrid(&crop)
+    }
+
+    /// 直接从面板 ROI 图像提取前景文字并执行封闭词表 ZNCC 匹配（兼容旧调用方，等价于 `AutoBlind`）。
+    #[deprecated(note = "use ClosedVocabMatcher::match_panel_roi(roi, polarity)")]
+    pub fn match_dark_panel_roi(&self, roi: &RgbaImage) -> Option<TextMatchResult> {
+        self.match_panel_roi(roi, TextPolarity::AutoBlind)
+    }
+
+    /// 直接从面板 ROI 图像（使用指定 `max_inter_gap_ratio`）提取前景文字并执行 2-Pass Hybrid Diff-Span 匹配（兼容旧调用方）。
+    #[deprecated(note = "use ClosedVocabMatcher::match_panel_roi_hybrid(roi, max_inter_gap_ratio, polarity)")]
     pub fn match_dark_panel_roi_hybrid(
         &self,
         roi: &RgbaImage,
         max_inter_gap_ratio: f32,
     ) -> Option<TextMatchResult> {
-        let crop = extract_dark_panel_text_crop_with_gap(roi, max_inter_gap_ratio)?;
-        self.match_crop_hybrid(&crop)
+        self.match_panel_roi_hybrid(roi, max_inter_gap_ratio, TextPolarity::AutoBlind)
     }
 }
 
@@ -1814,7 +1831,7 @@ mod tests {
                 let roi =
                     render_label_on_panel(font.as_ref(), vocab[expected_idx], px_size, bg, fg);
                 let res = matcher
-                    .match_dark_panel_roi(&roi)
+                    .match_panel_roi(&roi, TextPolarity::AutoBlind)
                     .unwrap_or_else(|| panic!("match failed for {}", vocab[expected_idx]));
                 assert_eq!(
                     res.best.index,
@@ -1841,7 +1858,7 @@ mod tests {
 
             // 空白暗底面板应安全返回 None
             let blank = RgbaImage::from_pixel(120, 28, Rgba([36, 36, 40, 255]));
-            assert!(matcher.match_dark_panel_roi(&blank).is_none());
+            assert!(matcher.match_panel_roi(&blank, TextPolarity::AutoBlind).is_none());
         });
     }
 
@@ -1854,10 +1871,14 @@ mod tests {
         // 1. 全角空格 `\u{3000}` 桥接测试：默认 0.95*line_h 会截断，而 1.8*line_h 完整保留全串
         let spaced_title = "管弦乐琴乐谱：高贝扎四天王之战\u{3000}～禁断的记忆～";
         let roi = render_label_on_panel(&font, spaced_title, 20.0, bg, fg);
-        let default_crop = extract_dark_panel_text_crop(&roi).expect("default crop");
-        let bridged_crop =
-            extract_dark_panel_text_crop_with_gap(&roi, RECIPE_TITLE_INTER_GAP_RATIO)
-                .expect("bridged crop");
+        let default_crop =
+            extract_panel_text_crop(&roi, TextPolarity::AutoBlind).expect("default crop");
+        let bridged_crop = extract_panel_text_crop_with_gap(
+            &roi,
+            RECIPE_TITLE_INTER_GAP_RATIO,
+            TextPolarity::AutoBlind,
+        )
+        .expect("bridged crop");
         assert!(
             bridged_crop.width > default_crop.width + 40,
             "1.8*line_h must bridge full-width space (bridged_w={} vs default_w={})",
@@ -1880,12 +1901,18 @@ mod tests {
             0,
         );
 
-        let clean_ref =
-            extract_dark_panel_text_crop_with_gap(&title_img, RECIPE_TITLE_INTER_GAP_RATIO)
-                .expect("clean title crop");
-        let cropped =
-            extract_dark_panel_text_crop_with_gap(&combined, RECIPE_TITLE_INTER_GAP_RATIO)
-                .expect("combined crop");
+        let clean_ref = extract_panel_text_crop_with_gap(
+            &title_img,
+            RECIPE_TITLE_INTER_GAP_RATIO,
+            TextPolarity::AutoBlind,
+        )
+        .expect("clean title crop");
+        let cropped = extract_panel_text_crop_with_gap(
+            &combined,
+            RECIPE_TITLE_INTER_GAP_RATIO,
+            TextPolarity::AutoBlind,
+        )
+        .expect("combined crop");
         assert!(
             cropped.width.abs_diff(clean_ref.width) <= 2,
             "far-right badge must be rejected: cropped_w={} vs clean_w={}",
@@ -1921,9 +1948,10 @@ mod tests {
                 for px_size in [16.0f32, 22.0f32] {
                     for (expected_idx, &label) in triple.iter().enumerate() {
                         let roi = render_label_on_panel(font.as_ref(), label, px_size, bg, fg);
-                        let crop = extract_dark_panel_text_crop_with_gap(
+                        let crop = extract_panel_text_crop_with_gap(
                             &roi,
                             RECIPE_TITLE_INTER_GAP_RATIO,
+                            TextPolarity::AutoBlind,
                         )
                         .expect("extract crop");
                         let res = matcher.match_crop_hybrid(&crop).unwrap_or_else(|| {
@@ -1968,9 +1996,12 @@ mod tests {
             // 若封闭词表中有候选包含字体缺失字形（如 PUA 字符），绝不可构建残缺单候选词表并误锁另一候选
             let valid_roi =
                 render_label_on_panel(font.as_ref(), "宇宙探索用的名匠药", 20.0, bg, fg);
-            let valid_crop =
-                extract_dark_panel_text_crop_with_gap(&valid_roi, RECIPE_TITLE_INTER_GAP_RATIO)
-                    .expect("extract valid crop");
+            let valid_crop = extract_panel_text_crop_with_gap(
+                &valid_roi,
+                RECIPE_TITLE_INTER_GAP_RATIO,
+                TextPolarity::AutoBlind,
+            )
+            .expect("extract valid crop");
             let incomplete_cands = vec![
                 "宇宙探索用的名匠药".to_string(),
                 "缺失字形\u{E000}配方".to_string(),
@@ -2077,9 +2108,11 @@ mod tests {
             ] {
                 for (idx, &label) in buff_vocab.iter().enumerate() {
                     let roi = render_label_on_panel(src_font, label, px, bg, fg);
-                    let res = buff_matcher.match_dark_panel_roi(&roi).unwrap_or_else(|| {
-                        panic!("{tmpl_name} failed on buff {label} @ {src_name}")
-                    });
+                    let res = buff_matcher
+                        .match_panel_roi(&roi, TextPolarity::AutoBlind)
+                        .unwrap_or_else(|| {
+                            panic!("{tmpl_name} failed on buff {label} @ {src_name}")
+                        });
                     assert_eq!(
                         res.best.index, idx,
                         "{tmpl_name} misclassified {label} @ {src_name} as {}",
@@ -2094,7 +2127,11 @@ mod tests {
                 for (idx, &label) in recipe_triple.iter().enumerate() {
                     let roi = render_label_on_panel(src_font, label, px, bg, fg);
                     let res = recipe_matcher
-                        .match_dark_panel_roi_hybrid(&roi, RECIPE_TITLE_INTER_GAP_RATIO)
+                        .match_panel_roi_hybrid(
+                            &roi,
+                            RECIPE_TITLE_INTER_GAP_RATIO,
+                            TextPolarity::AutoBlind,
+                        )
                         .unwrap_or_else(|| {
                             panic!("{tmpl_name} failed on recipe {label} @ {src_name}")
                         });

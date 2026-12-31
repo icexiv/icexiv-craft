@@ -115,8 +115,9 @@ pub use icon_availability::{
 pub use observation::{FrameObserver, SynthesisObservation, ValuePair, VisionError};
 pub use primitives::{
     EmptyPanelMedianDiff, MaskedIconTemplate, PanelBgMode, PanelTextForeground, PreparedIconRoi,
-    StructuralLine1D, TextPolarity, UnsignedGradTemplate, compute_scaled_rgb_sobel,
-    detect_empty_panel_median_diff, detect_structural_line_1d, extract_panel_text_foreground,
+    StructuralLine1D, StructuralLineVertical1D, TextPolarity, UnsignedGradTemplate,
+    compute_scaled_rgb_sobel, detect_empty_panel_median_diff, detect_structural_line_1d,
+    detect_structural_line_vertical_1d, extract_panel_text_foreground,
     init_native_ui_color_polarities, masked_icon_rgb_grad_zncc, score_unsigned_grad_vectors,
     trace_structural_line_x_span, unsigned_gradient_orientation_score,
 };
@@ -124,6 +125,8 @@ pub use reader::{
     DEFAULT_RELOCATE_COOLDOWN, FrameReadOutput, SynthesisFrameReader, count_lit_durability_blocks,
     measure_cp_bar_fill_ratio, reconcile_cp_with_bar, reconcile_durability_with_blocks,
 };
+#[allow(deprecated)]
+pub use text_match::{extract_dark_panel_text_crop, extract_dark_panel_text_crop_with_gap};
 pub use text_match::{
     BitmapTextFont, CjkFontStatus, ClosedVocabMatcher, DEFAULT_TEXT_INTER_GAP_RATIO, FontGenCache,
     MISSING_CJK_FONT_WARNING_CN, NativeCjkFont, PREFERRED_CHN_FDT_PATHS,
@@ -132,11 +135,11 @@ pub use text_match::{
     TextForegroundCrop, TextMatchCandidate, TextMatchResult, TextTemplate, active_cjk_font,
     active_cjk_font_with_gen, best_shift_zncc, best_shift_zncc_range,
     best_shift_zncc_range_with_max_shift, cjk_font_generation, cjk_font_status,
-    extract_dark_panel_text_crop, extract_dark_panel_text_crop_with_gap, extract_panel_text_crop,
-    extract_panel_text_crop_with_gap, extract_recipe_title_crop, has_required_cjk_glyphs,
-    init_native_cjk_font_from_reader, is_cjk_font_available, match_recipe_title_candidates,
-    match_recipe_title_in_frame, match_recipe_title_in_frame_with_polarity,
-    normalize_zero_mean_unit, rasterize_text_template, resample_bilinear, with_scoped_cjk_font,
+    extract_panel_text_crop, extract_panel_text_crop_with_gap, extract_recipe_title_crop,
+    has_required_cjk_glyphs, init_native_cjk_font_from_reader, is_cjk_font_available,
+    match_recipe_title_candidates, match_recipe_title_in_frame,
+    match_recipe_title_in_frame_with_polarity, normalize_zero_mean_unit, rasterize_text_template,
+    resample_bilinear, with_scoped_cjk_font,
 };
 
 /// 一次初始化本机 SqPack 原生视觉资产（数字字库 + ChnAXIS 中文字库 + 技能/任务技图标参考）的结果摘要。

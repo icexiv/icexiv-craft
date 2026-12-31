@@ -4843,7 +4843,7 @@ fn run_worker_loop(
         default_window_capturer_with_preference(app_platform_host_config(), applied_capture_pref);
     capturer.set_stop_flag(Some(Arc::clone(&stop)));
     let mut reader = SynthesisFrameReader::default();
-    let char_stats_reader = CharacterStatsReader::default();
+    let mut char_stats_reader = CharacterStatsReader::default();
     let mut char_stats_debouncer = CharacterStatsDebouncer::default();
 
     let mut local_snapshot: Option<FfxivProfileSnapshot> = init_cfg.snapshot.clone();
@@ -5208,7 +5208,9 @@ fn run_worker_loop(
             continue;
         };
 
-        // 4. Vision readers: Synthesis window + Hotbar GCD (no per-frame `_Exp` OCR).
+        // 4. Vision readers: derive shared L1 1-bit text polarity once from FFXIV.cfg,
+        //    then run Synthesis window + Hotbar GCD (no per-frame `_Exp` OCR).
+        let text_polarity = TextPolarity::from_cfg_optional(&snap.cfg);
         reader.conditions_flag = pipeline.active_vision_conditions_flag(cfg.pinned_spec.as_ref());
         let mut read_out = reader.read_frame_with_scale(
             &captured.image,
@@ -5217,37 +5219,6 @@ fn run_worker_loop(
             buffer_to_game_scale,
             None,
         );
-
-        // 4b. Passive idle auto-sync for Character window (`C`) job/level/stats (~500ms throttled + 2-frame debounce).
-        if !read_out.observation.window_open {
-            if last_char_stats_poll.elapsed() >= CHARACTER_STATS_POLL_INTERVAL {
-                last_char_stats_poll = Instant::now();
-                let char_reading = char_stats_reader.read_frame_with_scale(
-                    &captured.image,
-                    snap,
-                    cfg.calibration,
-                    buffer_to_game_scale,
-                );
-                character_panel_open = char_reading.window_open;
-                last_character_stats = char_reading.window_open.then(|| char_reading.clone());
-                if let Some(synced) =
-                    char_stats_debouncer.observe(cfg.job, cfg.profile.level, &char_reading)
-                {
-                    let _ = send_worker_update(
-                        &tx,
-                        &wake_ctx,
-                        RuntimeUpdate::AutoSyncedCharacterStats {
-                            job: synced.job,
-                            stats: synced,
-                        },
-                    );
-                }
-            }
-        } else {
-            character_panel_open = false;
-            last_character_stats = None;
-            char_stats_debouncer.reset_pending();
-        }
 
         let gcd_key = (
             cfg.job,
@@ -5374,7 +5345,6 @@ fn run_worker_loop(
             None
         };
 
-        let text_polarity = TextPolarity::from_cfg_optional(&snap.cfg);
         let recipe_title_match = if read_out.observation.window_open
             && let Some(syn_rect) = read_out.synthesis_window_rect
             && let Some(candidate_names) =
@@ -5391,24 +5361,31 @@ fn run_worker_loop(
             None
         };
 
-        // Layer-L3 Unified Window Competition Arbiter ({Synthesis} ⊥ {WKSRecipeNotebook, RecipeNote}):
+        // Layer-L3 Unified Window Competition Arbiter
+        // ({Synthesis} ⊥ {WKSRecipeNotebook, RecipeNote, WksMission}):
         // Breaks the old one-way `if !synthesis_window_open` short-circuit!
         // - Zero steady-state overhead when Synthesis has strong positive identity (>= 0.72) AND
-        //   either the recipe is locked or it does not overlap a projected notebook prior;
+        //   either the recipe is locked or it does not overlap a projected rival prior;
         // - When Synthesis identity is weak OR recipe is not yet recognized and overlaps a projected
-        //   notebook prior, run CraftLogReader in the SAME frame and let WindowArbiter adjudicate
-        //   so WKSRecipeNotebook / RecipeNote can veto a Synthesis false positive immediately.
+        //   rival prior, run CraftLogReader (and WksMissionBoardReader when Cosmic mode is active)
+        //   in the SAME frame and let WindowArbiter adjudicate deterministically.
         let arbiter = WindowArbiter::default();
         craft_log_reader.set_calibration(cfg.calibration);
         craft_log_reader.set_buffer_to_game_scale(buffer_to_game_scale);
         craft_log_reader.set_text_polarity(text_polarity);
+        if cfg.experimental_cosmic_mission_mode {
+            wks_mission_board_reader.set_calibration(cfg.calibration);
+            wks_mission_board_reader.set_buffer_to_game_scale(buffer_to_game_scale);
+            wks_mission_board_reader.set_text_polarity(text_polarity);
+        }
 
         let mut arbiter_confirmed_nb: Option<vision::CraftLogDetection> = None;
+        let mut arbiter_confirmed_wks_board: Option<vision::WksMissionBoardDetection> = None;
         let mut arbiter_vetoed_craft_log = false;
         if read_out.observation.window_open
             && let Some(syn_rect) = read_out.synthesis_window_rect
         {
-            let mut nb_priors: Vec<PixelRect> = Vec::with_capacity(2);
+            let mut rival_priors: Vec<PixelRect> = Vec::with_capacity(3);
             for kind in [
                 CraftLogWindowKind::WKSRecipeNotebook,
                 CraftLogWindowKind::RecipeNote,
@@ -5416,51 +5393,107 @@ fn run_worker_loop(
                 if let Some((rect, _, _)) =
                     craft_log_reader.project_window_rect(kind, frame_size.0, frame_size.1)
                 {
-                    nb_priors.push(rect);
+                    rival_priors.push(rect);
                 }
+            }
+            if cfg.experimental_cosmic_mission_mode
+                && let Some((rect, _, _)) =
+                    wks_mission_board_reader.project_window_rect(frame_size.0, frame_size.1)
+            {
+                rival_priors.push(rect);
             }
             let recipe_recognized = cfg.pinned_spec.is_some() || pipeline.is_recipe_initialized();
             if arbiter.should_challenge_synthesis(
                 syn_rect,
                 read_out.identity_score,
                 recipe_recognized,
-                &nb_priors,
-            ) && let Some(nb_det) = craft_log_reader.detect_open(&captured.image)
-            {
-                let syn_hyp = WindowHypothesis::from_synthesis_read(&read_out);
-                let nb_hyp = WindowHypothesis::from_craft_log_detection(&nb_det);
-                let decision = arbiter.arbitrate(syn_hyp, &[nb_hyp]);
-                if !decision.synthesis_active() {
-                    tracing::debug!(
-                        winner = ?decision.active,
-                        syn_id = read_out.identity_score,
-                        nb_score = nb_det.score,
-                        "WindowArbiter vetoed weak/overlapping Synthesis hypothesis in favor of confirmed craft log"
-                    );
-                    read_out.observation.window_open = false;
-                    arbiter_vetoed_craft_log = true;
-                    arbiter_confirmed_nb = Some(nb_det);
+                &rival_priors,
+            ) {
+                let nb_det = craft_log_reader.detect_open(&captured.image);
+                let board_det = if cfg.experimental_cosmic_mission_mode {
+                    wks_mission_board_reader.detect_open(&captured.image)
+                } else {
+                    None
+                };
+                let mut rival_hyps: Vec<WindowHypothesis> = Vec::with_capacity(2);
+                if let Some(det) = nb_det {
+                    rival_hyps.push(WindowHypothesis::from_craft_log_detection(&det));
+                }
+                if let Some(det) = board_det {
+                    rival_hyps.push(WindowHypothesis::from_wks_mission_detection(&det));
+                }
+                if !rival_hyps.is_empty() {
+                    let syn_hyp = WindowHypothesis::from_synthesis_read(&read_out);
+                    let decision = arbiter.arbitrate(syn_hyp, &rival_hyps);
+                    if !decision.synthesis_active() {
+                        tracing::debug!(
+                            winner = ?decision.active,
+                            syn_id = read_out.identity_score,
+                            nb_score = nb_det.map(|d| d.score),
+                            wks_board_score = board_det.map(|d| d.score),
+                            "WindowArbiter vetoed weak/overlapping Synthesis hypothesis in favor of confirmed rival window"
+                        );
+                        read_out.observation.window_open = false;
+                        if decision.notebook_active() {
+                            arbiter_vetoed_craft_log = true;
+                            arbiter_confirmed_nb = nb_det;
+                        } else if decision.wks_mission_active() {
+                            arbiter_confirmed_wks_board = board_det;
+                        }
+                    }
                 }
             }
         }
 
         let synthesis_window_open = read_out.observation.window_open;
+
+        // 4b. Passive idle auto-sync for Character window (`C`) job/level/stats (~500ms throttled + 2-frame debounce).
+        //     Runs strictly AFTER WindowArbiter so a vetoed Synthesis false positive never suppresses Character stats sync!
+        if !synthesis_window_open {
+            if last_char_stats_poll.elapsed() >= CHARACTER_STATS_POLL_INTERVAL {
+                last_char_stats_poll = Instant::now();
+                char_stats_reader.set_text_polarity(text_polarity);
+                let char_reading = char_stats_reader.read_frame_with_scale(
+                    &captured.image,
+                    snap,
+                    cfg.calibration,
+                    buffer_to_game_scale,
+                );
+                character_panel_open = char_reading.window_open;
+                last_character_stats = char_reading.window_open.then(|| char_reading.clone());
+                if let Some(synced) =
+                    char_stats_debouncer.observe(cfg.job, cfg.profile.level, &char_reading)
+                {
+                    let _ = send_worker_update(
+                        &tx,
+                        &wake_ctx,
+                        RuntimeUpdate::AutoSyncedCharacterStats {
+                            job: synced.job,
+                            stats: synced,
+                        },
+                    );
+                }
+            }
+        } else {
+            character_panel_open = false;
+            last_character_stats = None;
+            char_stats_debouncer.reset_pending();
+        }
+
         let sample_now_ms = unix_timestamp_ms();
         // Experimental Cosmic Exploration out-of-craft observers (WKSMission presence +
         // WKSRecipeNotebook opportunistic inventory): strictly 0.00 ms when toggle is OFF
         // or while Synthesis is open! Runs AFTER WindowArbiter so a vetoed Synthesis false
-        // positive over WKSRecipeNotebook still flows cleanly into the Cosmic observer.
+        // positive over WKSRecipeNotebook or WKSMission still flows cleanly into the Cosmic observer.
         let mut wks_notebook_detected_open = false;
         let mut wks_board_detected_open = false;
         let mut cosmic_windows_debug: Option<CosmicWindowsDebugSnapshot> = None;
         if cfg.experimental_cosmic_mission_mode {
             if !synthesis_window_open {
-                wks_mission_board_reader.set_calibration(cfg.calibration);
-                wks_mission_board_reader.set_buffer_to_game_scale(buffer_to_game_scale);
-                wks_mission_board_reader.set_text_polarity(text_polarity);
                 let board_proj =
                     wks_mission_board_reader.project_window_rect(frame_size.0, frame_size.1);
-                let board_det = wks_mission_board_reader.detect_open(&captured.image);
+                let board_det = arbiter_confirmed_wks_board
+                    .or_else(|| wks_mission_board_reader.detect_open(&captured.image));
                 wks_board_detected_open = board_det.is_some();
                 if let Some(det) = board_det
                     && !pipeline.is_cosmic_mission_board_tracking_active()

@@ -9,14 +9,13 @@
 //! - Never performs full-screen scanning; probes only 5 small micro-offsets around the prior rect.
 //! - Strictly fail-closed when no CJK font is available (`shared_cjk_font().is_none()`): never
 //!   degrades to pure dark-panel color heuristics.
-//! - Uses two independent strict landmarks:
-//!   - **Landmark A (Primary)**: Top-left title bar dark/classic-blue panel uniformity + local
-//!     horizontal divider line + closed-set ZNCC (`>= 0.58`, margin `>= 0.10` over confusable
-//!     window titles).
+//! - Uses two independent strict landmarks (theme-agnostic across all 8 official FFXIV themes):
+//!   - **Landmark A (Primary)**: Top-left title bar L1 `D4` horizontal divider line + polarity-
+//!     invariant closed-set ZNCC (`>= 0.58`, margin `>= 0.10` over confusable window titles).
 //!   - **Landmark B (Fallback, executed only when Landmark A misses)**: Bottom-right
-//!     `"开始制作作业"` button (`>= 0.58`, bright-text contrast supporting both warm-gold enabled
-//!     and muted-grey disabled states) corroborated by either right-column `"可制作数量"`
-//!     (`>= 0.54`) or (`RecipeNote` only) `"开始简易制作作业"` (`>= 0.56`).
+//!     `"开始制作作业"` button (`>= 0.58`, polarity-invariant button text contrast supporting both
+//!     warm-gold enabled and muted-grey disabled states) corroborated by either right-column
+//!     `"可制作数量"` (`>= 0.54`) or (`RecipeNote` only) `"开始简易制作作业"` (`>= 0.56`).
 
 use std::sync::Arc;
 
@@ -180,7 +179,7 @@ impl CraftLogWindowKind {
 /// Which independent landmark confirmed the craft log window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CraftLogLandmark {
-    /// Primary top-left title bar (`"制作笔记"` / `"宇宙制作笔记"` + dark panel + horizontal divider).
+    /// Primary top-left title bar (`"制作笔记"` / `"宇宙制作笔记"` + L1 `D4` horizontal divider).
     TitleBar,
     /// Backup `"开始制作作业"` button corroborated by `"可制作数量"` or `"开始简易制作作业"`.
     StartButtonCorroborated,
@@ -641,7 +640,7 @@ fn verify_landmark_b(
         eff_scale,
         kind.start_button_roi_logical(),
     )?;
-    let btn_zncc = match_button_text(&btn_roi, &templates.start_button, 3.6, 7.8)?;
+    let btn_zncc = match_button_text(&btn_roi, &templates.start_button, 3.6, 7.8, polarity)?;
     if btn_zncc < CRAFT_LOG_START_BUTTON_MIN_ZNCC {
         return None;
     }
@@ -663,7 +662,9 @@ fn verify_landmark_b(
             .and_then(|qs_logical| {
                 crop_logical_rect(frame, origin_x, origin_y, eff_scale, qs_logical)
             })
-            .and_then(|qs_roi| match_button_text(&qs_roi, &templates.quick_synth_button, 4.8, 10.5))
+            .and_then(|qs_roi| {
+                match_button_text(&qs_roi, &templates.quick_synth_button, 4.8, 10.5, polarity)
+            })
             .filter(|&s| s >= CRAFT_LOG_QUICK_SYNTH_MIN_ZNCC)
     })?;
     Some(btn_zncc.min(corrob_zncc))
@@ -697,7 +698,7 @@ fn verify_top_horizontal_divider(
             .ceil()
             .clamp(0.0, fh.saturating_sub(1) as f32) as u32;
         if let Some(line) =
-            detect_structural_line_1d(frame, x0, x1, band_y0, band_y1, half_k, 12.0, 0.55)
+            detect_structural_line_1d(frame, x0, x1, band_y0, band_y1, half_k, 10.0, 0.55)
         {
             let sc = ((line.peak_energy / 40.0).clamp(0.3, 1.0) * 0.45
                 + line.coverage * 0.30
@@ -714,10 +715,11 @@ fn match_button_text(
     template: &TextTemplate,
     min_ar: f32,
     max_ar: f32,
+    polarity: TextPolarity,
 ) -> Option<f32> {
     let mut best: Option<f32> = None;
 
-    if let Some(crop) = extract_button_bright_text_crop(roi) {
+    if let Some(crop) = extract_button_text_crop(roi) {
         let ar = crop.aspect_ratio();
         if crop.height >= 6 && ar >= min_ar && ar <= max_ar {
             let score = score_crop_against_template(&crop, template);
@@ -725,7 +727,17 @@ fn match_button_text(
         }
     }
 
-    if let Some(crop) = extract_panel_text_crop(roi, TextPolarity::AutoBlind) {
+    if let Some(crop) = extract_panel_text_crop(roi, polarity) {
+        let ar = crop.aspect_ratio();
+        if crop.height >= 6 && ar >= min_ar && ar <= max_ar {
+            let score = score_crop_against_template(&crop, template);
+            best = Some(best.map_or(score, |prev| prev.max(score)));
+        }
+    }
+
+    if polarity != TextPolarity::AutoBlind
+        && let Some(crop) = extract_panel_text_crop(roi, TextPolarity::AutoBlind)
+    {
         let ar = crop.aspect_ratio();
         if crop.height >= 6 && ar >= min_ar && ar <= max_ar {
             let score = score_crop_against_template(&crop, template);
@@ -736,11 +748,11 @@ fn match_button_text(
     best
 }
 
-/// Extract bright foreground text inside an FFXIV button (`ButtonB` warm gold enabled OR
-/// muted grey disabled), excluding outer bevel/rounded corners and subtracting per-row median
-/// background so strong vertical specular gradients (`ButtonB.tex` top-to-bottom lum 251 -> 98)
-/// never leak into foreground text strokes.
-fn extract_button_bright_text_crop(roi: &RgbaImage) -> Option<TextForegroundCrop> {
+/// Extract polarity-invariant foreground text inside an FFXIV button (`ButtonB` warm gold enabled OR
+/// muted grey disabled across all 8 themes), excluding outer bevel/rounded corners and subtracting
+/// per-row median background so strong vertical specular gradients (`ButtonB.tex` top-to-bottom
+/// lum 251 -> 98) never leak into foreground text strokes.
+fn extract_button_text_crop(roi: &RgbaImage) -> Option<TextForegroundCrop> {
     let (rw, rh) = roi.dimensions();
     if rw < 16 || rh < 8 {
         return None;
@@ -1160,15 +1172,15 @@ mod tests {
                     15.0 * eff_scale,
                 ),
             };
-            draw_text(
-                frame,
-                font,
-                title,
-                tx,
-                ty,
-                title_px,
-                Rgba([242, 238, 228, 255]),
-            );
+            let bg_lum = 0.299 * f32::from(bg_color[0])
+                + 0.587 * f32::from(bg_color[1])
+                + 0.114 * f32::from(bg_color[2]);
+            let title_col = if bg_lum >= 140.0 {
+                Rgba([38, 32, 26, 255])
+            } else {
+                Rgba([242, 238, 228, 255])
+            };
+            draw_text(frame, font, title, tx, ty, title_px, title_col);
         }
 
         if include_start_button {
@@ -1341,7 +1353,7 @@ mod tests {
     }
 
     #[test]
-    fn landmark_a_hits_dark_and_classic_blue_and_rejects_negatives_and_light_theme() {
+    fn landmark_a_hits_dark_classic_blue_and_light_theme_and_rejects_negatives() {
         let reader = CraftLogReader::default();
 
         // Strictly fail-closed when native CJK font is not loaded
@@ -1454,7 +1466,8 @@ mod tests {
             );
             assert!(reader.detect_open(&blank_dark).is_none());
 
-            // 5. Light theme panel (bright cream background) -> None
+            // 5. Light theme panel (bright cream background + dark text) -> positive Hit,
+            //    and negative title on Light theme -> rejected
             let mut light_frame = RgbaImage::from_pixel(1920, 1080, Rgba([220, 215, 200, 255]));
             render_synthetic_window(
                 &mut light_frame,
@@ -1470,7 +1483,38 @@ mod tests {
                 false,
                 false,
             );
-            assert!(reader.detect_open(&light_frame).is_none());
+            for pol in [TextPolarity::AutoBlind, TextPolarity::DarkOnLight] {
+                let light_reader = CraftLogReader::default().with_text_polarity(pol);
+                let det_light = light_reader
+                    .detect_open(&light_frame)
+                    .unwrap_or_else(|| panic!("Light theme Landmark A must hit under {pol:?}"));
+                assert_eq!(det_light.kind, CraftLogWindowKind::RecipeNote);
+                assert_eq!(det_light.landmark, CraftLogLandmark::TitleBar);
+                assert!(det_light.score >= CRAFT_LOG_TITLE_MIN_ZNCC);
+            }
+
+            let mut light_neg = RgbaImage::from_pixel(1920, 1080, Rgba([220, 215, 200, 255]));
+            render_synthetic_window(
+                &mut light_neg,
+                font,
+                CraftLogWindowKind::RecipeNote,
+                rn_rect,
+                rn_scale,
+                Rgba([232, 224, 206, 255]),
+                Some(Rgba([160, 145, 120, 255])),
+                Some("采集笔记"),
+                false,
+                false,
+                false,
+                false,
+            );
+            assert!(
+                CraftLogReader::default()
+                    .with_text_polarity(TextPolarity::DarkOnLight)
+                    .detect_open(&light_neg)
+                    .is_none(),
+                "Light theme negative window title must be rejected"
+            );
         });
     }
 

@@ -13,7 +13,8 @@ use rayon::prelude::*;
 
 use ui_synth_lab::SynthEngine;
 use ui_synth_lab::ground_truth::{
-    DatasetManifest, NotebookGroundTruth, NotebookKind, SynthesisGroundTruth, SynthesisMode,
+    CharacterGroundTruth, CharacterPageKind, DatasetManifest, NotebookGroundTruth, NotebookKind,
+    SynthesisGroundTruth, SynthesisMode, WksMissionGroundTruth,
 };
 use ui_synth_lab::metrics::{
     build_11_conditions_strip, build_comparison_panel, build_grid_contact_sheet,
@@ -22,8 +23,10 @@ use ui_synth_lab::metrics::{
 use ui_synth_lab::scenes::backgrounds::{
     StressBackground, crop_background, generate_background, paste_window_onto_frame,
 };
+use ui_synth_lab::scenes::character::{CharacterParams, CharacterRenderer};
 use ui_synth_lab::scenes::notebook::{NotebookParams, NotebookRenderer};
 use ui_synth_lab::scenes::synthesis::{SynthesisBuffSpec, SynthesisParams, SynthesisRenderer};
+use ui_synth_lab::scenes::wks_mission::{WksMissionParams, WksMissionRenderer};
 use ui_synth_lab::uicolor::UiTheme;
 
 struct CliArgs {
@@ -182,6 +185,24 @@ struct NotebookTask {
     frame_h: u32,
     origin_px: (i32, i32),
     adversarial_synth_prior_origin: Option<(i32, i32)>,
+}
+
+struct CharacterTask {
+    sample_id: String,
+    params: CharacterParams,
+    bg: StressBackground,
+    frame_w: u32,
+    frame_h: u32,
+    origin_px: (i32, i32),
+}
+
+struct WksMissionTask {
+    sample_id: String,
+    params: WksMissionParams,
+    bg: StressBackground,
+    frame_w: u32,
+    frame_h: u32,
+    origin_px: (i32, i32),
 }
 
 fn render_window_on_padded_backdrop(
@@ -460,8 +481,99 @@ fn generate_galleries(engine: &SynthEngine, out_dir: &Path) -> Result<()> {
     let nb_sheet = build_grid_contact_sheet(&nb_panels, 2, 640, 460, &engine.fonts);
     nb_sheet.save(out_dir.join("notebooks_preview.png"))?;
 
+    // 5. Character window 8-theme preview (2x4 grid, 8 DoH jobs across 4 stress backgrounds)
+    let char_stat_presets: &[(u8, u16, u16, u16)] = &[
+        (100, 5634, 5629, 764),
+        (100, 5412, 5280, 742),
+        (90, 4210, 4055, 658),
+        (86, 3840, 3620, 612),
+        (100, 5580, 5495, 756),
+        (100, 5634, 5629, 764),
+        (95, 4890, 4710, 704),
+        (70, 2150, 1980, 512),
+    ];
+    let char_panels: Vec<(image::RgbImage, String)> = UiTheme::ALL
+        .par_iter()
+        .enumerate()
+        .map(|(i, &theme)| {
+            let bg_kind = StressBackground::ALL[i % StressBackground::ALL.len()];
+            let (lvl, craft, ctrl, cp) = char_stat_presets[i];
+            let p = CharacterParams::doh_status(theme, 1.5, i, lvl, craft, ctrl, cp);
+            let (w, h) = CharacterRenderer::pixel_size(p.ui_scale);
+            let img = render_window_on_padded_backdrop(bg_kind, w, h, 24, 24, |win_bg| {
+                engine.character.render_window(win_bg, &p)
+            });
+            let lbl = format!(
+                "{} ({}) | {} Lv.{} | {}/{}/{} | {}",
+                theme.code(),
+                theme.name_cn(),
+                p.job_name_cn,
+                lvl,
+                craft,
+                ctrl,
+                cp,
+                bg_kind.label_en()
+            );
+            (img, lbl)
+        })
+        .collect();
+    let char_sheet = build_grid_contact_sheet(&char_panels, 4, 560, 480, &engine.fonts);
+    char_sheet.save(out_dir.join("character_8_themes.png"))?;
+
+    // 6. WKSMission 8-theme preview (2x4 grid, alternating UIColor[1] & WhiteTitle across 4 backgrounds)
+    let mission_panels: Vec<(image::RgbImage, String)> = UiTheme::ALL
+        .par_iter()
+        .enumerate()
+        .map(|(i, &theme)| {
+            let bg_kind = StressBackground::ALL[i % StressBackground::ALL.len()];
+            let p = if i % 2 == 0 {
+                WksMissionParams::positive_uicolor1(theme, 1.0)
+            } else {
+                WksMissionParams::positive_white_title(theme, 1.0)
+            };
+            let (w, h) =
+                WksMissionRenderer::pixel_size(p.panel_width_log, p.panel_height_log, p.ui_scale);
+            let img = render_window_on_padded_backdrop(bg_kind, w, h, 24, 24, |win_bg| {
+                engine.wks_mission.render_window(win_bg, &p)
+            });
+            let lbl = format!(
+                "{} ({}) | {} | {}",
+                theme.code(),
+                theme.name_cn(),
+                p.variant.slug(),
+                bg_kind.label_en()
+            );
+            (img, lbl)
+        })
+        .collect();
+    let mission_sheet = build_grid_contact_sheet(&mission_panels, 4, 600, 400, &engine.fonts);
+    mission_sheet.save(out_dir.join("wks_mission_8_themes.png"))?;
+
+    // 7. WKSRecipeNotebook TL 105 8-theme preview (2x4 grid showing separated N36 Row2 & N43 N4/N12/N15)
+    let wks_tl105_panels: Vec<(image::RgbImage, String)> = UiTheme::ALL
+        .par_iter()
+        .enumerate()
+        .map(|(i, &theme)| {
+            let bg_kind = StressBackground::ALL[i % StressBackground::ALL.len()];
+            let p = NotebookParams::default_wks(theme, 1.5);
+            let (w, h) = NotebookRenderer::pixel_size(p.kind, p.ui_scale);
+            let img = render_window_on_padded_backdrop(bg_kind, w, h, 24, 24, |win_bg| {
+                engine.notebook.render_window(win_bg, &p)
+            });
+            let lbl = format!(
+                "{} ({}) | WKSRecipeNotebook TL105 | {}",
+                theme.code(),
+                theme.name_cn(),
+                bg_kind.label_en()
+            );
+            (img, lbl)
+        })
+        .collect();
+    let wks_tl105_sheet = build_grid_contact_sheet(&wks_tl105_panels, 4, 580, 340, &engine.fonts);
+    wks_tl105_sheet.save(out_dir.join("wks_notebook_tl105.png"))?;
+
     println!(
-        "[galleries] saved panorama, modes_showcase, conditions_11_strip, notebooks_preview ({:.2}s)",
+        "[galleries] saved panorama, modes_showcase, conditions_11_strip, notebooks_preview, character_8_themes, wks_mission_8_themes, wks_notebook_tl105 ({:.2}s)",
         t0.elapsed().as_secs_f32()
     );
     Ok(())
@@ -472,11 +584,17 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
     let ds_dir = cli.out_dir.join("dataset");
     let synth_img_dir = ds_dir.join("synthesis");
     let nb_img_dir = ds_dir.join("notebooks");
+    let char_img_dir = ds_dir.join("character");
+    let mission_img_dir = ds_dir.join("wks_mission");
     fs::create_dir_all(&synth_img_dir)?;
     fs::create_dir_all(&nb_img_dir)?;
+    fs::create_dir_all(&char_img_dir)?;
+    fs::create_dir_all(&mission_img_dir)?;
 
     let mut synth_tasks = Vec::new();
     let mut nb_tasks = Vec::new();
+    let mut char_tasks = Vec::new();
+    let mut mission_tasks = Vec::new();
 
     // Canonical 1.5x 11-condition sweep per theme + multi-scale (1.0x / 2.0x) stress sweep
     let dur_presets: [(u32, u32); 6] = [(40, 40), (30, 40), (20, 40), (10, 40), (50, 70), (15, 70)];
@@ -665,6 +783,104 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
                 adversarial_synth_prior_origin: None,
             });
         }
+
+        // D. Character (`Character.uld` + `CharacterStatus/Profile/Class.uld`) at 1.5x (1920x1080):
+        //    8 positive DoH jobs (covering all 4 backgrounds, varied levels & stats)
+        //    + 4 negative non-status tabs (`Profile` & `Classes`, must yield 0.0% FP)
+        let char_origin = (408, 72);
+        let char_cases: &[(usize, u8, u16, u16, u16)] = &[
+            (0, 100, 5634, 5629, 764),
+            (1, 100, 5412, 5280, 742),
+            (2, 90, 4210, 4055, 658),
+            (3, 86, 3840, 3620, 612),
+            (4, 100, 5580, 5495, 756),
+            (5, 100, 5634, 5629, 764),
+            (6, 95, 4890, 4710, 704),
+            (7, 70, 2150, 1980, 512),
+        ];
+        for (ci, &(job_idx, lvl, craft, ctrl, cp)) in char_cases.iter().enumerate() {
+            let bg = StressBackground::ALL[(ci + theme.id() as usize) % 4];
+            let p = CharacterParams::doh_status(theme, 1.5, job_idx, lvl, craft, ctrl, cp);
+            char_tasks.push(CharacterTask {
+                sample_id: format!("{}_char_pos_{}_{}", theme.code(), p.job_code, bg.slug()),
+                params: p,
+                bg,
+                frame_w: fw15,
+                frame_h: fh15,
+                origin_px: char_origin,
+            });
+        }
+        for (ni, &(page, bg)) in [
+            (CharacterPageKind::Profile, StressBackground::DarkNight),
+            (CharacterPageKind::Profile, StressBackground::SharpSplitBw),
+            (CharacterPageKind::Classes, StressBackground::BrightSnow),
+            (CharacterPageKind::Classes, StressBackground::HighFreqColor),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let p = CharacterParams::negative_page(page, theme, 1.5);
+            char_tasks.push(CharacterTask {
+                sample_id: format!(
+                    "{}_char_{}_{}_{}",
+                    theme.code(),
+                    page.slug(),
+                    ni,
+                    bg.slug()
+                ),
+                params: p,
+                bg,
+                frame_w: fw15,
+                frame_h: fh15,
+                origin_px: char_origin,
+            });
+        }
+
+        // E. WKSMission (`WKSMission.uld`) at 1.5x (1920x1080):
+        //    4 positive UIColor[1] + 4 positive WhiteTitle (all 4 stress backgrounds)
+        //    + 2 negative narrow 440x302 + 2 negative confusable titles (`当前任务`, `宇宙制作笔记`)
+        let mission_origin = (218, 58);
+        for &bg in &StressBackground::ALL {
+            mission_tasks.push(WksMissionTask {
+                sample_id: format!("{}_mission_uicolor1_{}", theme.code(), bg.slug()),
+                params: WksMissionParams::positive_uicolor1(theme, 1.5),
+                bg,
+                frame_w: fw15,
+                frame_h: fh15,
+                origin_px: mission_origin,
+            });
+            mission_tasks.push(WksMissionTask {
+                sample_id: format!("{}_mission_white_{}", theme.code(), bg.slug()),
+                params: WksMissionParams::positive_white_title(theme, 1.5),
+                bg,
+                frame_w: fw15,
+                frame_h: fh15,
+                origin_px: mission_origin,
+            });
+        }
+        for &bg in &[StressBackground::DarkNight, StressBackground::SharpSplitBw] {
+            mission_tasks.push(WksMissionTask {
+                sample_id: format!("{}_mission_neg_narrow440_{}", theme.code(), bg.slug()),
+                params: WksMissionParams::negative_narrow_info(theme, 1.5),
+                bg,
+                frame_w: fw15,
+                frame_h: fh15,
+                origin_px: mission_origin,
+            });
+        }
+        for &(tag, title, bg) in &[
+            ("cur", "当前任务", StressBackground::BrightSnow),
+            ("nb", "宇宙制作笔记", StressBackground::HighFreqColor),
+        ] {
+            mission_tasks.push(WksMissionTask {
+                sample_id: format!("{}_mission_neg_{}_{}", theme.code(), tag, bg.slug()),
+                params: WksMissionParams::negative_confusable_title(theme, 1.5, title),
+                bg,
+                frame_w: fw15,
+                frame_h: fh15,
+                origin_px: mission_origin,
+            });
+        }
     }
 
     // Render all Synthesis samples in parallel
@@ -717,11 +933,65 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
 
+    // Render all Character samples in parallel
+    let char_gts: Vec<CharacterGroundTruth> = char_tasks
+        .par_iter()
+        .map(|task| -> Result<CharacterGroundTruth> {
+            let full_bg = generate_background(task.bg, task.frame_w, task.frame_h);
+            let (ww, wh) = CharacterRenderer::pixel_size(task.params.ui_scale);
+            let win_bg = crop_background(&full_bg, task.origin_px.0, task.origin_px.1, ww, wh);
+            let win_img = engine.character.render_window(&win_bg, &task.params);
+            let full_frame =
+                paste_window_onto_frame(&full_bg, &win_img, task.origin_px.0, task.origin_px.1);
+            let rel_path = format!("character/{}.png", task.sample_id);
+            full_frame.save(ds_dir.join(&rel_path))?;
+            Ok(engine.character.build_ground_truth(
+                task.sample_id.clone(),
+                rel_path,
+                &task.params,
+                task.bg,
+                task.frame_w,
+                task.frame_h,
+                task.origin_px,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    // Render all WKSMission samples in parallel
+    let mission_gts: Vec<WksMissionGroundTruth> = mission_tasks
+        .par_iter()
+        .map(|task| -> Result<WksMissionGroundTruth> {
+            let full_bg = generate_background(task.bg, task.frame_w, task.frame_h);
+            let (ww, wh) = WksMissionRenderer::pixel_size(
+                task.params.panel_width_log,
+                task.params.panel_height_log,
+                task.params.ui_scale,
+            );
+            let win_bg = crop_background(&full_bg, task.origin_px.0, task.origin_px.1, ww, wh);
+            let win_img = engine.wks_mission.render_window(&win_bg, &task.params);
+            let full_frame =
+                paste_window_onto_frame(&full_bg, &win_img, task.origin_px.0, task.origin_px.1);
+            let rel_path = format!("wks_mission/{}.png", task.sample_id);
+            full_frame.save(ds_dir.join(&rel_path))?;
+            Ok(engine.wks_mission.build_ground_truth(
+                task.sample_id.clone(),
+                rel_path,
+                &task.params,
+                task.bg,
+                task.frame_w,
+                task.frame_h,
+                task.origin_px,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
     let manifest = DatasetManifest {
         version: env!("CARGO_PKG_VERSION").to_string(),
         game_version: engine.reader.game_version().to_string(),
         synthesis_samples: synth_gts,
         notebook_samples: nb_gts,
+        character_samples: char_gts,
+        wks_mission_samples: mission_gts,
     };
     fs::write(
         ds_dir.join("manifest.json"),
@@ -735,10 +1005,12 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
         .count();
     let rec_cnt = manifest.notebook_samples.len() - wks_cnt;
     println!(
-        "[dataset] generated {} synthesis + {} WKSRecipeNotebook + {} RecipeNoteBook frames -> {} ({:.2}s)",
+        "[dataset] generated {} synthesis + {} WKSRecipeNotebook + {} RecipeNoteBook + {} Character + {} WKSMission frames -> {} ({:.2}s)",
         manifest.synthesis_samples.len(),
         wks_cnt,
         rec_cnt,
+        manifest.character_samples.len(),
+        manifest.wks_mission_samples.len(),
         ds_dir.display(),
         t0.elapsed().as_secs_f32()
     );
@@ -752,13 +1024,18 @@ fn main() -> Result<()> {
     let t0 = Instant::now();
     let engine = SynthEngine::open(&cli.game_dir)?;
     println!(
-        "[init] opened SqPack {} (game_ver={}) in {:.2}s | ULD leftovers: Synthesis={} WKS={} RecipeNote={}",
+        "[init] opened SqPack {} (game_ver={}) in {:.2}s | ULD leftovers: Synthesis={} WKS={} RecipeNote={} Char={} CharStatus={} CharProf={} CharClass={} WKSMission={}",
         engine.reader.sqpack_dir().display(),
         engine.reader.game_version(),
         t0.elapsed().as_secs_f32(),
         engine.synthesis.uld.total_leftover_bytes(),
         engine.notebook.wks_uld.total_leftover_bytes(),
         engine.notebook.recipe_uld.total_leftover_bytes(),
+        engine.character.char_uld.total_leftover_bytes(),
+        engine.character.status_uld.total_leftover_bytes(),
+        engine.character.profile_uld.total_leftover_bytes(),
+        engine.character.class_uld.total_leftover_bytes(),
+        engine.wks_mission.uld.total_leftover_bytes(),
     );
     anyhow::ensure!(
         engine.synthesis.uld.total_leftover_bytes() == 0,
@@ -771,6 +1048,17 @@ fn main() -> Result<()> {
     anyhow::ensure!(
         engine.notebook.recipe_uld.total_leftover_bytes() == 0,
         "RecipeNoteBook.uld had non-zero leftover bytes!"
+    );
+    anyhow::ensure!(
+        engine.character.char_uld.total_leftover_bytes() == 0
+            && engine.character.status_uld.total_leftover_bytes() == 0
+            && engine.character.profile_uld.total_leftover_bytes() == 0
+            && engine.character.class_uld.total_leftover_bytes() == 0,
+        "Character*.uld had non-zero leftover bytes!"
+    );
+    anyhow::ensure!(
+        engine.wks_mission.uld.total_leftover_bytes() == 0,
+        "WKSMission.uld had non-zero leftover bytes!"
     );
 
     // Verify translucent themes T3..T7 achieve authentic ~88-92% upper-window effective opacity

@@ -11,8 +11,8 @@
 //! 2. [`unsigned_gradient_orientation_score`] (Steger `P4 + M4b`):
 //!    - Resizes RGB ROI to canonical template dimensions **before** computing max-channel Sobel
 //!      orientations, scored via polarity-invariant unsigned dot product `|u · t|`.
-//! 3. [`detect_structural_line_1d`] (`D4`):
-//!    - Polarity-invariant 1D vertical Top-Hat + Black-Hat across RGB channels + cross-column
+//! 3. [`detect_structural_line_1d`] & [`detect_structural_line_vertical_1d`] (`D4`):
+//!    - Polarity-invariant 1D vertical/horizontal Top-Hat + Black-Hat across RGB channels + cross-axis
 //!      median + along-line coherence check (100% `<= 1` logical px across all 8 themes).
 //! 4. [`detect_empty_panel_median_diff`] (`B1`):
 //!    - 2× downsampled 2D local median color deviation (`‖RGB - med15‖_∞ >= 34`), 0% empty FPR
@@ -892,6 +892,208 @@ pub fn detect_structural_line_1d(
     })
 }
 
+/// Output of [`detect_structural_line_vertical_1d`] (vertical `D4` morphological Top-Hat + Black-Hat).
+#[derive(Debug, Clone)]
+pub struct StructuralLineVertical1D {
+    /// Absolute frame column coordinate of the strongest vertical structural line peak.
+    pub x: u32,
+    /// Cross-row median morphological line energy at `x` (`0.0..=255.0`).
+    pub peak_energy: f32,
+    /// Fraction of sampled rows exceeding the contrast threshold at `x` (`0.0..=1.0`).
+    pub coverage: f32,
+    /// Fraction of adjacent sampled row pairs along `x` that are color-coherent (`0.0..=1.0`).
+    pub coherence: f32,
+}
+
+/// Compute 1D horizontal morphological Top-Hat + Black-Hat (`max_c max(I - open, close - I)`)
+/// along row `y` for columns `[x0..=x1]`, writing results into `out`.
+fn row_morph_line_response(
+    frame: &RgbaImage,
+    y: u32,
+    x0: u32,
+    x1: u32,
+    half_k: usize,
+    out: &mut [f32],
+) {
+    let fw = frame.width();
+    let pad = half_k as i32;
+    let ext_x0 = (x0 as i32 - pad).max(0) as u32;
+    let ext_x1 = (x1 as i32 + pad).min(fw.saturating_sub(1) as i32) as u32;
+    let ext_len = (ext_x1 - ext_x0 + 1) as usize;
+    let out_len = (x1 - x0 + 1) as usize;
+    debug_assert!(out.len() >= out_len);
+
+    // Fetch single row RGB values once
+    let mut rows_stack = [[0u8; 3]; 512];
+    let mut dyn_rows: Vec<[u8; 3]>;
+    let row_slice: &mut [[u8; 3]] = if ext_len <= rows_stack.len() {
+        &mut rows_stack[..ext_len]
+    } else {
+        dyn_rows = vec![[0u8; 3]; ext_len];
+        &mut dyn_rows[..]
+    };
+    for (i, slot) in row_slice.iter_mut().enumerate() {
+        let p = frame.get_pixel(ext_x0 + i as u32, y);
+        *slot = [p[0], p[1], p[2]];
+    }
+
+    let mut buf_min = vec![0u8; ext_len];
+    let mut buf_max = vec![0u8; ext_len];
+    for v in out.iter_mut().take(out_len) {
+        *v = 0.0;
+    }
+
+    let base_off = (x0 - ext_x0) as usize;
+    for c in 0..3 {
+        for i in 0..ext_len {
+            let lo = i.saturating_sub(half_k);
+            let hi = (i + half_k).min(ext_len - 1);
+            let mut mn = 255u8;
+            let mut mx = 0u8;
+            for item in &row_slice[lo..=hi] {
+                let v = item[c];
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+            }
+            buf_min[i] = mn;
+            buf_max[i] = mx;
+        }
+
+        for (col, slot) in out.iter_mut().enumerate().take(out_len) {
+            let i = base_off + col;
+            let lo = i.saturating_sub(half_k);
+            let hi = (i + half_k).min(ext_len - 1);
+            let mut open_v = 0u8;
+            let mut close_v = 255u8;
+            for k in lo..=hi {
+                if buf_min[k] > open_v {
+                    open_v = buf_min[k];
+                }
+                if buf_max[k] < close_v {
+                    close_v = buf_max[k];
+                }
+            }
+            let val = row_slice[i][c];
+            let tophat = f32::from(val.saturating_sub(open_v));
+            let blackhat = f32::from(close_v.saturating_sub(val));
+            let resp = tophat.max(blackhat);
+            if resp > *slot {
+                *slot = resp;
+            }
+        }
+    }
+}
+
+/// Polarity- and theme-invariant 1D vertical structural line detector (vertical `D4`).
+///
+/// Exact vertical counterpart of [`detect_structural_line_1d`]: maps embossed vertical dividers
+/// (`T0`), dark thin dividers (`T1/T4/T7`), pure white dividers (`T2`), and high-chroma colored
+/// dividers (`T3/T5/T7`) onto a single positive-peak 1D energy profile while rejecting flat regions
+/// and translucent background steps (`SharpSplitBW`).
+#[allow(clippy::too_many_arguments)]
+pub fn detect_structural_line_vertical_1d(
+    frame: &RgbaImage,
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+    half_kernel: usize,
+    min_peak_energy: f32,
+    min_coverage: f32,
+) -> Option<StructuralLineVertical1D> {
+    let (fw, fh) = frame.dimensions();
+    if fw < 8 || fh < 8 {
+        return None;
+    }
+    let x0 = x0.min(fw - 1);
+    let x1 = x1.min(fw - 1);
+    let y0 = y0.min(fh - 1);
+    let y1 = y1.min(fh - 1);
+    if y1 <= y0 + 16 || x1 < x0 {
+        return None;
+    }
+
+    let half_k = half_kernel.clamp(2, 6);
+    let cols = (x1 - x0 + 1) as usize;
+    let span = (y1 - y0 + 1) as usize;
+    let step_y = (span / 48).max(1) as u32;
+    let mut ys = Vec::with_capacity(64);
+    let mut cy = y0;
+    while cy <= y1 {
+        ys.push(cy);
+        cy = cy.saturating_add(step_y);
+    }
+    let n_rows = ys.len();
+    if n_rows < 8 {
+        return None;
+    }
+
+    // Store row responses transposed as [col][row] for fast per-column median.
+    let mut grid = vec![0.0f32; cols * n_rows];
+    let mut row_buf = vec![0.0f32; cols];
+    for (ri, &y) in ys.iter().enumerate() {
+        row_morph_line_response(frame, y, x0, x1, half_k, &mut row_buf);
+        for c in 0..cols {
+            grid[c * n_rows + ri] = row_buf[c];
+        }
+    }
+
+    let mut scratch = vec![0.0f32; n_rows];
+    let mut best: Option<(f32, usize, f32, f32, f32)> = None; // (score, col_idx, peak_e, cov, coh)
+
+    for c in 0..cols {
+        let col_slice = &grid[c * n_rows..(c + 1) * n_rows];
+        scratch.copy_from_slice(col_slice);
+        let med = *scratch.select_nth_unstable_by(n_rows / 2, f32::total_cmp).1;
+        if med < min_peak_energy {
+            continue;
+        }
+        let row_thr = (med * 0.45).max(min_peak_energy * 0.60);
+        let passed = col_slice.iter().filter(|&&v| v >= row_thr).count();
+        let coverage = passed as f32 / n_rows as f32;
+        if coverage < min_coverage {
+            continue;
+        }
+
+        // Along-line vertical coherence: consecutive sampled rows on the divider have smooth color
+        // (even over horizontal SharpSplitBW translucent themes, only 1 of ~48 adjacent pairs jumps).
+        let x_abs = x0 + c as u32;
+        let mut coh_ok = 0usize;
+        for ri in 0..(n_rows - 1) {
+            let p0 = frame.get_pixel(x_abs, ys[ri]);
+            let p1 = frame.get_pixel(x_abs, ys[ri + 1]);
+            let diff = p0[0]
+                .abs_diff(p1[0])
+                .max(p0[1].abs_diff(p1[1]))
+                .max(p0[2].abs_diff(p1[2]));
+            if diff <= 36 {
+                coh_ok += 1;
+            }
+        }
+        let coherence = coh_ok as f32 / (n_rows - 1).max(1) as f32;
+        if coherence < 0.68 {
+            continue;
+        }
+
+        let score = med * coverage * (0.5 + 0.5 * coherence);
+        if best.is_none_or(|(bs, _, _, _, _)| score > bs) {
+            best = Some((score, c, med, coverage, coherence));
+        }
+    }
+
+    let (_, c_idx, peak_energy, coverage, coherence) = best?;
+    Some(StructuralLineVertical1D {
+        x: x0 + c_idx as u32,
+        peak_energy,
+        coverage,
+        coherence,
+    })
+}
+
 /// Trace the horizontal extent `[x_left, x_right]` of a structural line previously locked at row `div_y`
 /// by walking outward from `mid_x` using the same polarity-invariant vertical morphological energy.
 pub fn trace_structural_line_x_span(
@@ -1545,6 +1747,100 @@ mod tests {
         // Flat uniform panel -> None
         let flat = RgbaImage::from_pixel(120, 40, Rgba([246, 218, 182, 255]));
         assert!(detect_structural_line_1d(&flat, 12, 108, 10, 30, 3, 18.0, 0.65).is_none());
+    }
+
+    #[test]
+    fn structural_line_vertical_1d_detects_all_themes_and_sharp_split_bw_and_rejects_flat() {
+        // 1. All 8-theme representative divider styles (single & embossed bevel)
+        type DividerThemeCase = (&'static str, [u8; 3], [u8; 3], Option<[u8; 3]>);
+        let themes: &[DividerThemeCase] = &[
+            (
+                "T0_Dark_Embossed",
+                [49, 48, 49],
+                [22, 22, 22],
+                Some([92, 92, 92]),
+            ),
+            ("T1_Light_ThinDark", [246, 218, 182], [170, 140, 110], None),
+            ("T2_Classic_White", [32, 0, 156], [255, 255, 255], None),
+            ("T3_ClearBlue_Cyan", [36, 72, 130], [135, 198, 250], None),
+            ("T4_ClearWhite_Gray", [220, 222, 226], [130, 132, 138], None),
+            ("T5_ClearGreen_Green", [32, 72, 24], [80, 196, 68], None),
+            (
+                "T6_ClearBlack_Bevel",
+                [28, 30, 34],
+                [10, 10, 12],
+                Some([82, 86, 94]),
+            ),
+            ("T7_ClearPink_Magenta", [255, 178, 230], [180, 60, 150], None),
+        ];
+        for &(name, bg, line1, line2) in themes {
+            let mut img = RgbaImage::from_pixel(40, 120, Rgba([bg[0], bg[1], bg[2], 255]));
+            for y in 10..110 {
+                img.put_pixel(20, y, Rgba([line1[0], line1[1], line1[2], 255]));
+                if let Some(l2) = line2 {
+                    img.put_pixel(21, y, Rgba([l2[0], l2[1], l2[2], 255]));
+                } else {
+                    img.put_pixel(21, y, Rgba([line1[0], line1[1], line1[2], 255]));
+                }
+            }
+            let det = detect_structural_line_vertical_1d(&img, 10, 30, 12, 108, 3, 14.0, 0.65)
+                .unwrap_or_else(|| panic!("{name}: should detect vertical structural line"));
+            assert!(
+                det.x == 20 || det.x == 21,
+                "{name}: expected x=20..=21, got {}",
+                det.x
+            );
+            assert!(det.coherence >= 0.90, "{name}: coherence={}", det.coherence);
+        }
+
+        // 2. Translucent SharpSplitBW: top half over pure black, bottom half over pure white,
+        //    plus a vertical structural line at x=20..=21 -> must lock onto x=20..=21.
+        let mut split_with_line = RgbaImage::new(40, 120);
+        for y in 0..120 {
+            let bg = if y < 60 {
+                [150u8, 152, 156] // translucent ClearWhite over black
+            } else {
+                [238u8, 240, 244] // translucent ClearWhite over white
+            };
+            let line = if y < 60 {
+                [92u8, 94, 98]
+            } else {
+                [176u8, 178, 182]
+            };
+            for x in 0..40 {
+                let col = if x == 20 || x == 21 { line } else { bg };
+                split_with_line.put_pixel(x, y, Rgba([col[0], col[1], col[2], 255]));
+            }
+        }
+        let det_split =
+            detect_structural_line_vertical_1d(&split_with_line, 10, 30, 12, 108, 3, 14.0, 0.65)
+                .expect("SharpSplitBW vertical line must be detected");
+        assert!(
+            det_split.x == 20 || det_split.x == 21,
+            "SharpSplitBW expected x=20..=21, got {}",
+            det_split.x
+        );
+
+        // 3. Sharp vertical background step (left dark, right bright, NO thin structural line)
+        //    must be rejected by morphological Top-Hat + Black-Hat (step edge has 0 open/close residue)!
+        let mut step_only = RgbaImage::new(40, 120);
+        for y in 0..120 {
+            for x in 0..40 {
+                let col = if x < 20 { [20u8, 20, 20] } else { [235u8, 235, 235] };
+                step_only.put_pixel(x, y, Rgba([col[0], col[1], col[2], 255]));
+            }
+        }
+        assert!(
+            detect_structural_line_vertical_1d(&step_only, 10, 30, 12, 108, 3, 14.0, 0.65)
+                .is_none(),
+            "pure background step edge must NOT trigger vertical D4 line"
+        );
+
+        // 4. Flat uniform panel -> None
+        let flat = RgbaImage::from_pixel(40, 120, Rgba([246, 218, 182, 255]));
+        assert!(
+            detect_structural_line_vertical_1d(&flat, 10, 30, 12, 108, 3, 14.0, 0.65).is_none()
+        );
     }
 
     #[test]

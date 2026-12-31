@@ -299,6 +299,7 @@ struct CachedSlotSolver {
 
 impl CachedSlotSolver {
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn matches(
         &self,
         engine: ExpertSolverEngine,
@@ -354,10 +355,8 @@ impl DualBoxSolverPool {
 
     /// Clear search trees of both slots without altering seeds or dropping allocated arenas.
     pub fn reset_search_cache(&self) {
-        for slot in &self.slots {
-            if let Some(entry) = slot {
-                entry.solver.reset_search_cache();
-            }
+        for entry in self.slots.iter().flatten() {
+            entry.solver.reset_search_cache();
         }
     }
 

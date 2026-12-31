@@ -1394,3 +1394,47 @@ fn cosmic_duty_xy_diff_primary_monotonic_pool_remaining_and_fallback_scenarios()
     assert!(cs_occ.action_contents_exhausted);
     assert_eq!(cs_occ.effective_remaining(), 0);
 }
+
+#[test]
+fn cosmic_duty_pool_display_reports_observed_unknown_exhausted_and_denominator_priority() {
+    use craft_session::CosmicDutyCraftState;
+
+    // 1. Non-cosmic craft => (None, 0)
+    assert_eq!(CosmicDutyCraftState::default().pool_display(), (None, 0));
+
+    let mut spec2 = craft_sim::damaged_waterway_component_preset(&CrafterProfile::default());
+    spec2.stellar_steady_hand_charges = 2;
+    spec2.material_miracle_charges = 0;
+
+    // 2. Occluded / unread `_ActionContents`: MUST return `(None, 2)`, never fabricate a number
+    //    even after tracker-based fallback usage increments.
+    let mut cs = CosmicDutyCraftState::for_spec(&spec2, true, 1);
+    assert_eq!(cs.pool_display(), (None, 2));
+    assert!(cs.sync_uses_this_craft(1));
+    assert_eq!(cs.pool_display(), (None, 2));
+
+    // 3. Observed `_ActionContents` `2/2` and `1/2` => `Some(rem)` with recipe / observed denominator
+    let mut cs_obs = CosmicDutyCraftState::for_spec(&spec2, true, 1);
+    assert!(cs_obs.sync_observed_pool_fraction(2, 2));
+    assert_eq!(cs_obs.pool_display(), (Some(2), 2));
+    assert!(cs_obs.sync_observed_pool_fraction(1, 2));
+    assert_eq!(cs_obs.pool_display(), (Some(1), 2));
+
+    // 4. Exhausted via OCR `0/2` => `(Some(0), 2)`
+    assert!(cs_obs.sync_observed_pool_fraction(0, 2));
+    assert_eq!(cs_obs.pool_display(), (Some(0), 2));
+
+    // 5. Exhausted via dimming fallback (`Disabled`) => `(Some(0), 2)`, recovering unanchored -> `(None, 2)`
+    let mut cs_dim = CosmicDutyCraftState::for_spec(&spec2, true, 1);
+    assert!(cs_dim.set_action_contents_exhausted(true));
+    assert_eq!(cs_dim.pool_display(), (Some(0), 2));
+    assert!(cs_dim.set_action_contents_exhausted(false));
+    assert_eq!(cs_dim.pool_display(), (None, 2));
+
+    // 6. Observed denominator takes priority over `recipe_max_charges` when present
+    let mut cs_denom = CosmicDutyCraftState::for_spec(&spec2, true, 1);
+    assert!(cs_denom.sync_observed_pool_fraction(1, 3));
+    assert_eq!(cs_denom.pool_display(), (Some(1), 3));
+    // Solver gating still respects `recipe_max_charges` & `per_craft_limit`
+    assert_eq!(cs_denom.effective_remaining(), 1);
+}

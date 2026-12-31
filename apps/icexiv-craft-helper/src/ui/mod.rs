@@ -1121,27 +1121,34 @@ fn render_sidebar_active_craft(ui: &mut egui::Ui, state: &mut AppState, card_w: 
                 state.config.cosmic_duty_limit_enabled,
                 state.config.cosmic_duty_per_craft_limit,
             );
-            let eff_rem = duty_st.effective_remaining();
-            let pool_rem = duty_st.pool_remaining();
-            let badge_text = if duty_st.action_contents_exhausted || pool_rem == 0 {
-                format!("{} 已耗尽", kind.name_cn())
-            } else {
-                format!("{} 可用 {}", kind.name_cn(), eff_rem)
+            let (pool_obs, pool_max) = duty_st.pool_display();
+            let badge_text = match pool_obs {
+                Some(rem) => format!("{} {rem}/{pool_max}", kind.name_cn()),
+                None => format!("{} —/{pool_max}", kind.name_cn()),
             };
-            let (fg, bg) = if duty_st.effective_usable() {
-                (p.accent_text, p.accent_soft)
-            } else if duty_st.action_contents_exhausted || pool_rem == 0 {
-                (p.winrate, p.winrate_soft)
+            let (fg, bg) = match pool_obs {
+                Some(0) => (p.winrate, p.winrate_soft),
+                Some(_) if duty_st.effective_usable() => (p.accent_text, p.accent_soft),
+                _ => (p.text_muted, p.surface),
+            };
+            let limit_desc = if duty_st.limit_enabled {
+                format!(
+                    "每炉限制 {} 次（本炉余量 {}）",
+                    duty_st.per_craft_limit,
+                    duty_st.budget_remaining()
+                )
             } else {
-                (p.text_muted, p.surface)
+                "每炉不限次".to_string()
+            };
+            let pool_desc = match pool_obs {
+                Some(0) => format!("游戏内实际充能 0/{pool_max}（已耗尽）"),
+                Some(rem) => format!("游戏内实际充能 {rem}/{pool_max}"),
+                None => format!("游戏内实际充能 —/{pool_max}（未读到任务指令栏）"),
             };
             let tip = format!(
-                "{}：本炉已用 {} · 当前可用 {}（局内剩余 {}/{}）",
+                "{}：本炉已用 {} 次 · {limit_desc} · {pool_desc}",
                 kind.name_cn(),
                 duty_st.used_this_craft,
-                eff_rem,
-                pool_rem,
-                duty_st.recipe_max_charges,
             );
             sidebar_compact_badge(ui, &badge_text, fg, bg, false).on_hover_text(tip);
         }

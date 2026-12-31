@@ -226,6 +226,12 @@ impl SimSandbox {
             self.cosmic_duty_limit_enabled,
             self.cosmic_duty_per_craft_limit,
         );
+        if self.cosmic_duty_state.action_kind.is_some() {
+            let max_charges = self.cosmic_duty_state.recipe_max_charges;
+            let _ = self
+                .cosmic_duty_state
+                .sync_observed_pool_fraction(max_charges, max_charges);
+        }
     }
 
     fn solve_state(
@@ -467,7 +473,12 @@ impl SimSandbox {
             && self.cosmic_duty_state.action_kind == Some(used_kind)
         {
             let next_uses = self.cosmic_duty_state.used_this_craft.saturating_add(1);
-            if self.cosmic_duty_state.sync_uses_this_craft(next_uses) {
+            let next_pool = self.cosmic_duty_state.pool_remaining().saturating_sub(1);
+            let mut changed = self.cosmic_duty_state.sync_uses_this_craft(next_uses);
+            if self.cosmic_duty_state.sync_observed_pool_charges(next_pool) {
+                changed = true;
+            }
+            if changed {
                 self.reset_solver_search_cache();
             }
         }

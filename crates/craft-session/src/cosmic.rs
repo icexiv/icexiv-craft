@@ -110,6 +110,8 @@ pub struct CosmicDutyCraftState {
     /// Latest 2-frame confirmed `_ActionContents` numerator (`cur_x`), strictly non-increasing
     /// within a single craft (`cur_x <= prev_observed`).
     pub observed_pool_remaining: Option<u8>,
+    /// Latest 2-frame confirmed `_ActionContents` denominator (`max_y`), when observed.
+    pub observed_pool_max: Option<u8>,
     /// Pure fallback in-craft use counter from [`crate::ExpertStateTracker`], used ONLY when
     /// `start_charges_observed.is_none()`.
     pub tracker_used_this_craft: u8,
@@ -130,6 +132,7 @@ impl Default for CosmicDutyCraftState {
             per_craft_limit: COSMIC_DUTY_LIMIT_DEFAULT,
             start_charges_observed: None,
             observed_pool_remaining: None,
+            observed_pool_max: None,
             tracker_used_this_craft: 0,
             used_this_craft: 0,
             action_contents_exhausted: false,
@@ -154,6 +157,7 @@ impl CosmicDutyCraftState {
                 per_craft_limit: clamped_limit,
                 start_charges_observed: None,
                 observed_pool_remaining: None,
+                observed_pool_max: None,
                 tracker_used_this_craft: 0,
                 used_this_craft: 0,
                 action_contents_exhausted: false,
@@ -167,6 +171,7 @@ impl CosmicDutyCraftState {
             per_craft_limit: clamped_limit,
             start_charges_observed: None,
             observed_pool_remaining: None,
+            observed_pool_max: None,
             tracker_used_this_craft: 0,
             used_this_craft: 0,
             action_contents_exhausted: false,
@@ -210,11 +215,33 @@ impl CosmicDutyCraftState {
     /// - `cur_x == 0` sets `action_contents_exhausted = true`.
     /// - Returns `true` if any externally observable state changed.
     pub fn sync_observed_pool_charges(&mut self, observed: u8) -> bool {
+        self.sync_observed_pool_inner(observed, None)
+    }
+
+    /// Sync 2-frame confirmed `_ActionContents` `x/y` fraction (`cur_x`, `max_y`) into this craft.
+    ///
+    /// Behaves identically to [`Self::sync_observed_pool_charges`] for usage delta and solver
+    /// gating while also recording the observed denominator `max_y` (when `> 0`) for UI display
+    /// via [`Self::pool_display`].
+    pub fn sync_observed_pool_fraction(&mut self, observed: u8, observed_max: u8) -> bool {
+        let obs_max = if observed_max > 0 {
+            Some(observed_max)
+        } else {
+            None
+        };
+        self.sync_observed_pool_inner(observed, obs_max)
+    }
+
+    fn sync_observed_pool_inner(&mut self, observed: u8, observed_max: Option<u8>) -> bool {
         if self.action_kind.is_none() {
             return false;
         }
-        let cur = if observed > self.recipe_max_charges {
-            self.recipe_max_charges
+        let clamp_max = match observed_max {
+            Some(m) if m > self.recipe_max_charges => m,
+            _ => self.recipe_max_charges,
+        };
+        let cur = if observed > clamp_max {
+            clamp_max
         } else {
             observed
         };
@@ -248,7 +275,7 @@ impl CosmicDutyCraftState {
             (None, _) => {
                 let start = cur
                     .saturating_add(self.tracker_used_this_craft)
-                    .min(self.recipe_max_charges);
+                    .min(clamp_max);
                 self.start_charges_observed = Some(start);
                 self.observed_pool_remaining = Some(cur);
                 if cur == 0 {
@@ -273,6 +300,10 @@ impl CosmicDutyCraftState {
                     self.dimmed_snapshot = None;
                 }
             }
+        }
+
+        if let Some(m) = observed_max {
+            self.observed_pool_max = Some(m);
         }
 
         self.recompute_used_this_craft();
@@ -332,6 +363,7 @@ impl CosmicDutyCraftState {
                     self.action_contents_exhausted = false;
                     self.start_charges_observed = None;
                     self.observed_pool_remaining = None;
+                    self.observed_pool_max = None;
                     self.dimmed_snapshot = None;
                     self.recompute_used_this_craft();
                 }
@@ -404,8 +436,35 @@ impl CosmicDutyCraftState {
         }
     }
 
+    /// Read-only in-game pool charge pair `(observed_remaining, max_charges)` for UI skill pills:
+    /// - Returns `(None, 0)` when this recipe has no Cosmic duty action.
+    /// - `max` prefers the observed `_ActionContents` denominator (`observed_pool_max`), falling
+    ///   back to `recipe_max_charges`.
+    /// - `observed_remaining` is `Some(0)` when `action_contents_exhausted`, `Some(cur.min(max))`
+    ///   when `_ActionContents` has been observed, or `None` when occluded/unread (never fabricated).
+    #[inline]
+    pub const fn pool_display(self) -> (Option<u8>, u8) {
+        if self.action_kind.is_none() {
+            return (None, 0);
+        }
+        let max = match self.observed_pool_max {
+            Some(m) if m > 0 => m,
+            _ => self.recipe_max_charges,
+        };
+        if self.action_contents_exhausted {
+            return (Some(0), max);
+        }
+        match self.observed_pool_remaining {
+            Some(cur) => {
+                let clamped = if cur < max { cur } else { max };
+                (Some(clamped), max)
+            }
+            None => (None, max),
+        }
+    }
+
     /// Unified effective remaining usable charges for this craft (`min(budget_remaining, pool_remaining)`).
-    /// Displayed as read-only `可用 M` in the UI and mirrored to Overlay & Solver.
+    /// Used for Solver gating and Overlay slot availability.
     #[inline]
     pub const fn effective_remaining(self) -> u8 {
         let budget = self.budget_remaining();

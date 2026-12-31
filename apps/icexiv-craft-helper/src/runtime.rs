@@ -2164,7 +2164,7 @@ impl LiveCopilotPipeline {
             && ocr_cur == cur
             && ocr_cur <= ocr_max
             && ocr_max == self.cosmic_duty_state.recipe_max_charges
-            && self.commit_observed_duty_pool_charges(cur)
+            && self.commit_observed_duty_pool_charges(ocr_cur, ocr_max)
         {
             forced_resolve = true;
         }
@@ -3199,11 +3199,11 @@ impl LiveCopilotPipeline {
         }
     }
 
-    fn commit_observed_duty_pool_charges(&mut self, cur: u8) -> bool {
+    fn commit_observed_duty_pool_charges(&mut self, cur: u8, max: u8) -> bool {
         let prev_used = self.cosmic_duty_state.used_this_craft;
         let prev_rem = self.cosmic_duty_state.effective_remaining();
         let prev_usable = self.cosmic_duty_state.effective_usable();
-        if !self.cosmic_duty_state.sync_observed_pool_charges(cur) {
+        if !self.cosmic_duty_state.sync_observed_pool_fraction(cur, max) {
             return false;
         }
         if self.cosmic_duty_state.used_this_craft != prev_used
@@ -3240,22 +3240,23 @@ impl LiveCopilotPipeline {
             let mut changed = false;
 
             // Track 1: 2-frame debounced `x/y` numerator (`cur_x`) primary pool & usage delta
-            let valid_ocr_cur = if d_obs.source != DutySteadyHandObservationSource::SingleSlotLayout
+            let valid_ocr_fraction = if d_obs.source
+                != DutySteadyHandObservationSource::SingleSlotLayout
                 && let Some((cur, max)) = d_obs.ocr_fraction
                 && cur <= max
                 && max == self.cosmic_duty_state.recipe_max_charges
             {
-                Some(cur)
+                Some((cur, max))
             } else {
                 None
             };
-            if let Some(cur) = valid_ocr_cur {
+            if let Some((cur, max)) = valid_ocr_fraction {
                 let count = match self.duty_charge_value_pending {
                     Some((prev_cur, n)) if prev_cur == cur => n.saturating_add(1),
                     _ => 1,
                 };
                 self.duty_charge_value_pending = Some((cur, count));
-                if count >= 2 && self.commit_observed_duty_pool_charges(cur) {
+                if count >= 2 && self.commit_observed_duty_pool_charges(cur, max) {
                     changed = true;
                 }
             } else {

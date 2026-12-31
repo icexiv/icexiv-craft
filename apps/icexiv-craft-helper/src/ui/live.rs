@@ -1273,8 +1273,7 @@ fn render_cosmic_duty_limit_row(
                 actions.push(Message::SetCosmicDutyPerCraftLimit(next_limit));
             }
 
-            // 3. Read-only in-craft usage & effective remaining counter
-            //    (`已用 — · 可用 —` when greyed out; `已用 N · 可用 M` when active).
+            // 3. Read-only in-craft usage counter (`已用 —` when greyed out; `已用 N` when active).
             let disabled_fg = if p.dark {
                 egui::Color32::from_rgb(0x63, 0x6E, 0x7E)
             } else {
@@ -1290,66 +1289,81 @@ fn render_cosmic_duty_limit_row(
                 line_height: Some(14.0),
                 ..Default::default()
             };
+            let (pool_obs, pool_max) = duty_st.pool_display();
+            let limit_desc = if duty_st.limit_enabled {
+                format!(
+                    "每炉限制 {} 次（本炉余量 {}）",
+                    duty_st.per_craft_limit,
+                    duty_st.budget_remaining()
+                )
+            } else {
+                "每炉不限次".to_string()
+            };
+            let pool_desc = match pool_obs {
+                Some(0) => format!("游戏内实际充能 0/{pool_max}（已耗尽）"),
+                Some(rem) => format!("游戏内实际充能 {rem}/{pool_max}"),
+                None => format!("游戏内实际充能 —/{pool_max}（未读到任务指令栏）"),
+            };
             let mut job = egui::text::LayoutJob::default();
             let counter_tip = if !has_cosmic_duty {
-                job.append("已用 — · 可用 —", 0.0, mk_fmt(disabled_fg));
-                "本炉宇宙技能已用与当前可用次数（只读，每开新炉自动归零）".to_string()
+                job.append("已用 —", 0.0, mk_fmt(disabled_fg));
+                "本炉宇宙技能已用次数（只读，每开新炉自动归零）".to_string()
             } else {
-                let eff_rem = duty_st.effective_remaining();
-                let pool_rem = duty_st.pool_remaining();
-                let budget_rem = duty_st.budget_remaining();
-                let avail_col = if eff_rem > 0 {
-                    p.text
-                } else if duty_st.action_contents_exhausted || pool_rem == 0 {
-                    p.winrate
-                } else {
-                    p.text_muted
-                };
                 job.append(
                     &format!("已用 {}", duty_st.used_this_craft),
                     0.0,
                     mk_fmt(p.text_secondary),
                 );
-                job.append(" · ", 0.0, mk_fmt(p.text_muted));
-                job.append(&format!("可用 {eff_rem}"), 0.0, mk_fmt(avail_col));
-                if duty_st.observed_pool_remaining.is_some() {
-                    format!(
-                        "本炉已用 {} 次（依据任务指令栏 x/y 实测）· 局内充能剩余 {}/{} · 本炉限制余量 {} → 当前实际可用 {} 次",
-                        duty_st.used_this_craft,
-                        pool_rem,
-                        duty_st.recipe_max_charges,
-                        budget_rem,
-                        eff_rem,
-                    )
+                let src_desc = if duty_st.observed_pool_remaining.is_some() {
+                    "依据任务指令栏 x/y 实测"
                 } else {
-                    format!(
-                        "本炉已用 {} 次（未读到任务指令栏 x/y，暂由状态追踪兜底）· 局内充能预估 {}/{} · 本炉限制余量 {} → 当前实际可用 {} 次",
-                        duty_st.used_this_craft,
-                        pool_rem,
-                        duty_st.recipe_max_charges,
-                        budget_rem,
-                        eff_rem,
-                    )
-                }
+                    "未读到任务指令栏 x/y，暂由状态追踪兜底"
+                };
+                format!(
+                    "本炉已用 {} 次（{src_desc}）· {limit_desc} · {pool_desc}（求解器同时受每炉限制与游戏内实际充能约束）",
+                    duty_st.used_this_craft,
+                )
             };
             ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend))
                 .on_hover_text(counter_tip);
 
-            // 4. Trailing active skill & exhaustion pills (strictly after the fixed-position
-            //    controls so Idle / Normal / Cosmic transitions produce 0.0px layout shift).
+            // 4. Trailing active skill + live in-game pool charge pill (strictly after the
+            //    fixed-position controls so Idle / Normal / Cosmic transitions produce 0.0px
+            //    layout shift).
             if has_cosmic_duty && let Some(duty_kind) = duty_st.action_kind {
-                let (skill_fg, skill_bg) = if duty_st.effective_usable() {
-                    (p.accent_text, p.accent_soft)
-                } else {
-                    (p.text_muted, p.surface_alt)
+                let skill_text = match pool_obs {
+                    Some(rem) => format!("{} {rem}/{pool_max}", duty_kind.name_cn()),
+                    None => format!("{} —/{pool_max}", duty_kind.name_cn()),
                 };
-                pill_badge(ui, duty_kind.name_cn(), skill_fg, skill_bg);
-
-                if duty_st.action_contents_exhausted {
-                    pill_badge(ui, "局内已耗尽", p.winrate, p.winrate_soft).on_hover_text(
-                        "检测到游戏内任务技能充能已耗尽（0/y 或图标变暗），当前实际可用 0 次",
-                    );
-                }
+                let (skill_fg, skill_bg) = match pool_obs {
+                    Some(0) => (p.winrate, p.winrate_soft),
+                    Some(_) if duty_st.effective_usable() => (p.accent_text, p.accent_soft),
+                    _ => (p.text_muted, p.surface_alt),
+                };
+                let skill_tip = match pool_obs {
+                    Some(0) => format!(
+                        "{}：游戏内实际充能 0/{pool_max}（已耗尽）· 本炉已用 {} 次 · {limit_desc}（当前无可用充能，暂不推荐）",
+                        duty_kind.name_cn(),
+                        duty_st.used_this_craft,
+                    ),
+                    Some(rem) if duty_st.effective_usable() => format!(
+                        "{}：游戏内实际充能 {rem}/{pool_max} · 本炉已用 {} 次 · {limit_desc}（求解器同时受每炉限制与实际充能约束）",
+                        duty_kind.name_cn(),
+                        duty_st.used_this_craft,
+                    ),
+                    Some(rem) => format!(
+                        "{}：游戏内实际充能 {rem}/{pool_max} · 已达本炉限制（已用 {} / 上限 {}），本炉暂不再推荐",
+                        duty_kind.name_cn(),
+                        duty_st.used_this_craft,
+                        duty_st.per_craft_limit,
+                    ),
+                    None => format!(
+                        "{}：未读到任务指令栏实际充能（上限 {pool_max}）· 本炉已用 {} 次 · {limit_desc}（暂由状态追踪兜底）",
+                        duty_kind.name_cn(),
+                        duty_st.used_this_craft,
+                    ),
+                };
+                pill_badge(ui, &skill_text, skill_fg, skill_bg).on_hover_text(skill_tip);
             }
         },
     );

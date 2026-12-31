@@ -16276,12 +16276,17 @@ mod tests {
             .expect("宇宙技能限制 on normal craft");
         let used_n = tn_l
             .iter()
-            .find(|t| t.text == "已用 — · 可用 —")
-            .expect("已用 — · 可用 — on normal craft");
+            .find(|t| t.text == "已用 —")
+            .expect("已用 — on normal craft");
         let hero_n = tn_l
             .iter()
             .find(|t| t.text == "满品率")
             .expect("Hero KPI on normal craft");
+        assert!(
+            tn_l.iter()
+                .all(|t| !t.text.starts_with("宇宙稳手") && !t.text.starts_with("奇迹之材")),
+            "normal craft must not render Cosmic skill badge"
+        );
         // Verify checkbox box to the left of `宇宙技能限制` uses disabled_bg (NOT accent_solid!)
         let p_light = normal_light.palette();
         let cb_box_n = rn_l
@@ -16303,12 +16308,16 @@ mod tests {
         normal_dark.live.recipe_category = crate::state::RecipeCategory::NormalHq;
         normal_dark.live.recipe_name = "雀翎巧匠头带".to_string();
         normal_dark.live.cosmic_duty_state = CosmicDutyCraftState::default();
-        let (_img_norm_dark, out_norm_dark) =
+        let (img_norm_dark, out_norm_dark) =
             render_audit::render_state_to_image(&mut normal_dark, 1180, 780);
         let tn_d = render_audit::collect_text_shapes(&out_norm_dark);
         assert_no_overlap("normal_disabled_dark", &tn_d, 1180.0, 780.0);
+        let used_nd = tn_d
+            .iter()
+            .find(|t| t.text == "已用 —")
+            .expect("已用 — on dark normal craft");
 
-        // 2. Cosmic `宇宙稳手` craft (light, limit_enabled = true, limit = 1, pool = 2/2 -> 已用 0 · 可用 1):
+        // 2. Cosmic `宇宙稳手` craft (light, limit_enabled = true, limit = 1, pool = 2/2 -> `已用 0 [宇宙稳手 2/2]`):
         //    ZERO (0.0px) layout shift compared to Normal craft on `宇宙技能限制`, `已用`, and Hero KPI!
         let mut cosmic_en_light = AppState::audit_live_state(false, false);
         cosmic_en_light.attach_synthetic_gearset(craft_sim::DoHJob::Wvr, 49_153, false, false);
@@ -16325,7 +16334,7 @@ mod tests {
         cosmic_en_light
             .live
             .cosmic_duty_state
-            .sync_observed_pool_charges(2);
+            .sync_observed_pool_fraction(2, 2);
         let (img_cosmic_en_light, out_cosmic_en_light) =
             render_audit::render_state_to_image(&mut cosmic_en_light, 1180, 780);
         let tc_l = render_audit::collect_text_shapes(&out_cosmic_en_light);
@@ -16338,8 +16347,8 @@ mod tests {
             .expect("宇宙技能限制 on cosmic craft");
         let used_c = tc_l
             .iter()
-            .find(|t| t.text == "已用 0 · 可用 1")
-            .expect("已用 0 · 可用 1 on cosmic craft");
+            .find(|t| t.text == "已用 0")
+            .expect("已用 0 on cosmic craft");
         let hero_c = tc_l
             .iter()
             .find(|t| t.text == "满品率")
@@ -16358,7 +16367,7 @@ mod tests {
             hero_n.rect,
             hero_c.rect
         );
-        // Active checked checkbox uses accent_solid fill; sidebar badge shows `宇宙稳手 可用 1`
+        // Active checked checkbox uses accent_solid fill; decision & sidebar pills show `宇宙稳手 2/2`
         let cb_box_c = rc_l
             .iter()
             .find(|r| {
@@ -16371,18 +16380,27 @@ mod tests {
         assert_eq!(cb_box_c.fill, p_light.accent_solid);
         assert!(
             tc_l.iter()
-                .any(|t| t.text == "宇宙稳手 可用 1" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH),
-            "sidebar must display 宇宙稳手 可用 1"
+                .any(|t| t.text == "宇宙稳手 2/2" && t.rect.min.x > crate::ui::SIDEBAR_WIDTH),
+            "decision row must display [宇宙稳手 2/2]"
+        );
+        assert!(
+            tc_l.iter()
+                .any(|t| t.text == "宇宙稳手 2/2" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH),
+            "sidebar must display 宇宙稳手 2/2"
+        );
+        assert!(
+            tc_l.iter().all(|t| !t.text.contains("可用")),
+            "no Cosmic UI label should display 可用 M anymore"
         );
 
-        // Changing stepper from 1 -> 99 (1 digit -> 2 digits) causes 0.0px shift on `已用 0 · 可用 2`!
+        // Changing stepper from 1 -> 99 (1 digit -> 2 digits) causes 0.0px shift on `已用 0`!
         cosmic_en_light.config.cosmic_duty_per_craft_limit = 99;
         let (_, out_99) = render_audit::render_state_to_image(&mut cosmic_en_light, 1180, 780);
         let t99 = render_audit::collect_text_shapes(&out_99);
         let used_99 = t99
             .iter()
-            .find(|t| t.text == "已用 0 · 可用 2")
-            .expect("已用 0 · 可用 2 at limit 99");
+            .find(|t| t.text == "已用 0")
+            .expect("已用 0 at limit 99");
         assert!(
             (used_c.rect.min.x - used_99.rect.min.x).abs() <= 0.5,
             "1-digit -> 2-digit stepper value must cause 0.0px shift: {:?} vs {:?}",
@@ -16392,7 +16410,7 @@ mod tests {
         cosmic_en_light.config.cosmic_duty_per_craft_limit = 1;
 
         // 2b. Core pain-point scenario (light): limit = 1, used = 0, but in-game pool is 0/2 ->
-        //     must clearly show `已用 0 · 可用 0` + `[宇宙稳手]` + `[局内已耗尽]` (0.0px shift!).
+        //     must clearly show `已用 0 [宇宙稳手 0/2]` in amber warning style (0.0px shift!).
         let mut cosmic_zero_light = AppState::audit_live_state(false, false);
         cosmic_zero_light.attach_synthetic_gearset(craft_sim::DoHJob::Wvr, 49_153, false, false);
         cosmic_zero_light.live.recipe_id = Some(37_984);
@@ -16405,15 +16423,16 @@ mod tests {
         cosmic_zero_light
             .live
             .cosmic_duty_state
-            .sync_observed_pool_charges(0);
+            .sync_observed_pool_fraction(0, 2);
         let (img_cosmic_zero_light, out_cosmic_zero_light) =
             render_audit::render_state_to_image(&mut cosmic_zero_light, 1180, 780);
         let tcz = render_audit::collect_text_shapes(&out_cosmic_zero_light);
+        let rcz = render_audit::collect_rect_shapes(&out_cosmic_zero_light);
         assert_no_overlap("cosmic_zero_pool_light", &tcz, 1180.0, 780.0);
         let used_z = tcz
             .iter()
-            .find(|t| t.text == "已用 0 · 可用 0")
-            .expect("已用 0 · 可用 0 on zero-pool cosmic craft");
+            .find(|t| t.text == "已用 0")
+            .expect("已用 0 on zero-pool cosmic craft");
         assert!(
             (used_n.rect.min.x - used_z.rect.min.x).abs() <= 0.5
                 && (used_c.rect.min.y - used_z.rect.min.y).abs() <= 0.5
@@ -16423,10 +16442,63 @@ mod tests {
             used_c.rect,
             used_z.rect
         );
-        assert!(tcz.iter().any(|t| t.text == "局内已耗尽"));
+        let zero_pill_txt = tcz
+            .iter()
+            .find(|t| t.text == "宇宙稳手 0/2" && t.rect.min.x > crate::ui::SIDEBAR_WIDTH)
+            .expect("decision row must display [宇宙稳手 0/2]");
+        let zero_pill_bg = rcz.iter().find(|r| {
+            r.rect.contains(zero_pill_txt.rect.center()) && r.fill == p_light.winrate_soft
+        });
+        assert!(
+            zero_pill_bg.is_some(),
+            "[宇宙稳手 0/2] must render in amber warning fill (winrate_soft)"
+        );
         assert!(
             tcz.iter()
-                .any(|t| t.text == "宇宙稳手 已耗尽" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
+                .any(|t| t.text == "宇宙稳手 0/2" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH),
+            "sidebar must display 宇宙稳手 0/2"
+        );
+        assert!(
+            tcz.iter().all(|t| t.text != "局内已耗尽"),
+            "redundant separate 局内已耗尽 pill should not be rendered alongside [宇宙稳手 0/2]"
+        );
+
+        // 2c. Occluded / unknown `_ActionContents` scenario (dark): limit = 1, used = 0,
+        //     `observed_pool_remaining == None` -> must show `已用 0 [宇宙稳手 —/2]` without
+        //     fabricating a charge count, with 0.0px layout shift vs dark normal craft!
+        let mut cosmic_unknown_dark = AppState::audit_live_state(true, false);
+        cosmic_unknown_dark.attach_synthetic_gearset(craft_sim::DoHJob::Wvr, 49_153, false, false);
+        cosmic_unknown_dark.live.recipe_id = Some(37_984);
+        cosmic_unknown_dark.live.recipe_name = "应对环境用的折叠帐篷".to_string();
+        cosmic_unknown_dark.live.recipe_category = crate::state::RecipeCategory::Cosmic;
+        cosmic_unknown_dark.live.cosmic_steady_hand_charges = 2;
+        cosmic_unknown_dark.live.cosmic_steady_hand_max_charges = 2;
+        cosmic_unknown_dark.live.cosmic_duty_state =
+            CosmicDutyCraftState::for_spec(&u1392_spec, true, 1);
+        let (img_cosmic_unknown_dark, out_cosmic_unknown_dark) =
+            render_audit::render_state_to_image(&mut cosmic_unknown_dark, 1180, 780);
+        let tcu = render_audit::collect_text_shapes(&out_cosmic_unknown_dark);
+        assert_no_overlap("cosmic_unknown_pool_dark", &tcu, 1180.0, 780.0);
+        let used_u = tcu
+            .iter()
+            .find(|t| t.text == "已用 0")
+            .expect("已用 0 on unknown-pool cosmic craft");
+        assert!(
+            (used_nd.rect.min.x - used_u.rect.min.x).abs() <= 0.5
+                && (used_nd.rect.center().y - used_u.rect.center().y).abs() <= 2.0,
+            "unknown-pool dark state must have 0.0px shift: used_nd={:?} used_u={:?}",
+            used_nd.rect,
+            used_u.rect
+        );
+        assert!(
+            tcu.iter()
+                .any(|t| t.text == "宇宙稳手 —/2" && t.rect.min.x > crate::ui::SIDEBAR_WIDTH),
+            "decision row must display [宇宙稳手 —/2] when _ActionContents is occluded"
+        );
+        assert!(
+            tcu.iter()
+                .any(|t| t.text == "宇宙稳手 —/2" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH),
+            "sidebar must display 宇宙稳手 —/2 when _ActionContents is occluded"
         );
 
         // 3. Interactive `--sim` CosmicSteadyHand at both 1180x780 & narrow 800x640:
@@ -16443,8 +16515,7 @@ mod tests {
             let (_, out_c) = render_audit::render_state_to_image(&mut sim_cosmic, w, h);
             let tc = render_audit::collect_text_shapes(&out_c);
             assert_no_overlap(lbl, &tc, w as f32, h as f32);
-            for needle in ["宇宙技能限制", "已用 0 · 可用 1", "专家技能", "宇宙稳手"]
-            {
+            for needle in ["宇宙技能限制", "已用 0", "专家技能", "宇宙稳手 2/2"] {
                 assert!(
                     tc.iter()
                         .any(|t| t.text == needle && t.rect.min.x > crate::ui::SIDEBAR_WIDTH),
@@ -16467,8 +16538,8 @@ mod tests {
         assert_eq!(sim_cosmic.live.cosmic_duty_state.effective_remaining(), 2);
 
         // 4. Dark Cosmic craft with limit unchecked (不限次), 4-charge recipe (U1396 r38199):
-        //    start_x = 4 -> cur_x = 3 => `已用 1 · 可用 3`, checkbox unchecked (clickable),
-        //    stepper greyed out (`disabled_bg`), sidebar shows `宇宙稳手 可用 3`.
+        //    start_x = 4 -> cur_x = 3 => `已用 1 [宇宙稳手 3/4]`, checkbox unchecked (clickable),
+        //    stepper greyed out (`disabled_bg`), sidebar shows `宇宙稳手 3/4`.
         let mut cosmic_off_dark = AppState::audit_live_state(true, false);
         cosmic_off_dark.attach_synthetic_gearset(craft_sim::DoHJob::Wvr, 49_153, false, false);
         cosmic_off_dark.config.cosmic_duty_limit_enabled = false;
@@ -16486,21 +16557,24 @@ mod tests {
         cosmic_off_dark
             .live
             .cosmic_duty_state
-            .sync_observed_pool_charges(4);
+            .sync_observed_pool_fraction(4, 4);
         cosmic_off_dark
             .live
             .cosmic_duty_state
-            .sync_observed_pool_charges(3);
-        let (img_cosmic_off_dark, out_cosmic_off_dark) =
+            .sync_observed_pool_fraction(3, 4);
+        let (_img_cosmic_off_dark, out_cosmic_off_dark) =
             render_audit::render_state_to_image(&mut cosmic_off_dark, 1180, 780);
         let tcd = render_audit::collect_text_shapes(&out_cosmic_off_dark);
         let rcd = render_audit::collect_rect_shapes(&out_cosmic_off_dark);
         assert_no_overlap("cosmic_limit_off_dark", &tcd, 1180.0, 780.0);
-        assert!(tcd.iter().any(|t| t.text == "已用 1 · 可用 3"));
-        assert!(tcd.iter().all(|t| t.text != "局内已耗尽"));
+        assert!(tcd.iter().any(|t| t.text == "已用 1"));
         assert!(
             tcd.iter()
-                .any(|t| t.text == "宇宙稳手 可用 3" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
+                .any(|t| t.text == "宇宙稳手 3/4" && t.rect.min.x > crate::ui::SIDEBAR_WIDTH)
+        );
+        assert!(
+            tcd.iter()
+                .any(|t| t.text == "宇宙稳手 3/4" && t.rect.max.x <= crate::ui::SIDEBAR_WIDTH)
         );
         let p_dark = cosmic_off_dark.palette();
         let cb_lbl_off = tcd
@@ -16527,23 +16601,25 @@ mod tests {
             stepper_box_off.fill, p_dark.disabled_bg,
             "unchecked limit must grey out the stepper with disabled_bg"
         );
+        let _ = img_norm_light;
 
-        // 5. Headless 4-PNG capture when `ICEXIV_WRITE_ITEM929_UI_DIR` is set
-        if let Ok(out_dir_str) = std::env::var("ICEXIV_WRITE_ITEM929_UI_DIR") {
+        // 5. Headless 4-PNG capture when `ICEXIV_WRITE_ITEM944_UI_DIR` is set
+        //    (2 light + 2 dark covering 2/2, amber 0/2, unknown —/2, and non-cosmic disabled 已用 —).
+        if let Ok(out_dir_str) = std::env::var("ICEXIV_WRITE_ITEM944_UI_DIR") {
             let out_dir = std::path::PathBuf::from(out_dir_str);
-            std::fs::create_dir_all(&out_dir).expect("create item929-ui dir");
-            img_norm_light
-                .save(out_dir.join("normal-disabled-light.png"))
-                .expect("save normal-disabled-light.png");
+            std::fs::create_dir_all(&out_dir).expect("create item944-ui dir");
             img_cosmic_en_light
                 .save(out_dir.join("cosmic-normal-light.png"))
                 .expect("save cosmic-normal-light.png");
             img_cosmic_zero_light
                 .save(out_dir.join("cosmic-zero-pool-light.png"))
                 .expect("save cosmic-zero-pool-light.png");
-            img_cosmic_off_dark
-                .save(out_dir.join("cosmic-limit-off-dark.png"))
-                .expect("save cosmic-limit-off-dark.png");
+            img_cosmic_unknown_dark
+                .save(out_dir.join("cosmic-unknown-pool-dark.png"))
+                .expect("save cosmic-unknown-pool-dark.png");
+            img_norm_dark
+                .save(out_dir.join("normal-disabled-dark.png"))
+                .expect("save normal-disabled-dark.png");
         }
     }
 

@@ -16,15 +16,26 @@ use icexiv_craft_rl::manifest::{
     verify_manifest_struct_for_release,
 };
 
-const CANONICAL_EXPECTED: &[(&str, &str, &str, u32, u64, &str, &str)] = &[(
-    "craft-rl-v1",
-    "v1",
-    "craft-rl-v1.icxv",
-    1,
-    522_032,
-    "89c2706bff044cdb38f8a70aff5123ea63cb18fae8145d5271f05e482261bf3a",
-    "0521ad1744f066ce",
-)];
+const CANONICAL_EXPECTED: &[(&str, &str, &str, u32, u64, &str, &str)] = &[
+    (
+        "craft-rl-v1",
+        "v1",
+        "craft-rl-v1.icxv",
+        1,
+        522_032,
+        "89c2706bff044cdb38f8a70aff5123ea63cb18fae8145d5271f05e482261bf3a",
+        "0521ad1744f066ce",
+    ),
+    (
+        "craft-rl-v1-1231",
+        "v1-1231",
+        "craft-rl-v1-1231.icxv",
+        1,
+        522_032,
+        "609ab4ae67c7cbeb361bc010d4bcb33fe4b1e76573232878f16b5dc8a2526882",
+        "b635775f6d99e7bc",
+    ),
+];
 
 fn workspace_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -180,8 +191,8 @@ fn test_committed_manifest_matches_registry_and_contract() {
     .expect("committed models/manifest.json must pass verification");
 
     assert_eq!(verified.schema_version, MANIFEST_SCHEMA_VERSION);
-    assert_eq!(registry.release_tag, "model-v1");
-    assert_eq!(verified.default_model_id, "craft-rl-v1");
+    assert_eq!(registry.release_tag, "model-v1-1231");
+    assert_eq!(verified.default_model_id, "craft-rl-v1-1231");
     assert_eq!(verified.models.len(), CANONICAL_EXPECTED.len());
     assert_eq!(
         verified.base_mirrors.cn_cdn.as_deref(),

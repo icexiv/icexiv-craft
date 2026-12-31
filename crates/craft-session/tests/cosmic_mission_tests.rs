@@ -900,3 +900,91 @@ fn armed_from_mission_board_shows_strip_tracks_remaining_secs_and_clears_on_reop
     sm.handle_input(CosmicMissionInput::MissionBoardOpened, &db);
     assert!(sm.state().is_active());
 }
+
+#[test]
+fn mission_board_opened_clears_fallback_and_completed_then_closed_rearms() {
+    let db = db();
+    let m1060 = db.cosmic_mission(1060).expect("U1060 exists");
+    let rid = m1060.recipes[0].recipe_id;
+    let max_q = find_mission_recipe_max_q(&db, rid);
+
+    // 1. FallbackSingleCraft -> MissionBoardOpened -> Idle -> MissionBoardClosed -> ArmedFromMissionBoard
+    let mut sm = CosmicMissionMachine::new();
+    sm.handle_input(
+        CosmicMissionInput::CraftOpened {
+            recipe_id: rid,
+            max_quality: max_q,
+            is_opening_step1: false,
+            observed_duty_charges: Some(m1060.duty_action_charges),
+            now_ms: 1_000,
+        },
+        &db,
+    );
+    assert!(matches!(
+        sm.state(),
+        CosmicMissionState::FallbackSingleCraft {
+            mission_id: Some(1060),
+            reason: CosmicFallbackReason::MidCraftJoin,
+            ..
+        }
+    ));
+    assert!(sm.state().should_show_strip());
+
+    sm.handle_input(CosmicMissionInput::MissionBoardOpened, &db);
+    assert_eq!(*sm.state(), CosmicMissionState::Idle);
+    assert!(!sm.state().should_show_strip());
+
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardClosed { now_ms: 5_000 },
+        &db,
+    );
+    assert!(matches!(
+        sm.state(),
+        CosmicMissionState::ArmedFromMissionBoard { armed_at_ms: 5_000 }
+    ));
+    assert!(sm.state().should_show_strip());
+
+    // 2. Completed -> MissionBoardOpened -> Idle -> MissionBoardClosed -> ArmedFromMissionBoard
+    sm.handle_input(
+        CosmicMissionInput::CraftOpened {
+            recipe_id: rid,
+            max_quality: max_q,
+            is_opening_step1: true,
+            observed_duty_charges: Some(m1060.duty_action_charges),
+            now_ms: 7_000,
+        },
+        &db,
+    );
+    sm.handle_input(
+        CosmicMissionInput::CraftFinished {
+            recipe_id: rid,
+            outcome: CosmicCraftOutcome::Completed,
+            final_quality: max_q,
+            max_quality: max_q,
+            duty_uses: 1,
+            steps: 16,
+            duration_ms: 30_000,
+            observed_pool_remaining: Some(0),
+            session_id: Some("done-1".to_string()),
+            now_ms: 37_000,
+        },
+        &db,
+    );
+    assert!(matches!(sm.state(), CosmicMissionState::Completed(_)));
+    assert!(sm.state().should_show_strip());
+
+    sm.handle_input(CosmicMissionInput::MissionBoardOpened, &db);
+    assert_eq!(*sm.state(), CosmicMissionState::Idle);
+    assert!(!sm.state().should_show_strip());
+
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardClosed { now_ms: 42_000 },
+        &db,
+    );
+    assert!(matches!(
+        sm.state(),
+        CosmicMissionState::ArmedFromMissionBoard {
+            armed_at_ms: 42_000
+        }
+    ));
+}

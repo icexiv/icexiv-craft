@@ -17665,9 +17665,14 @@ mod tests {
         ));
         assert!(p_fb.cosmic_mission_snapshot.directive.is_none());
 
-        // 3. WKSMission board 2f open -> 2f closed arms clean start -> Step #1 enters Active!
+        // 3. WKSMission board 2f open clears stale FallbackSingleCraft -> Idle immediately,
+        //    then 2f closed arms clean start -> Step #1 enters Active!
         pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 5_000);
         pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 5_200);
+        assert_eq!(
+            *pl.cosmic_mission_machine().state(),
+            CosmicMissionState::Idle
+        );
         pl.ingest_cosmic_out_of_craft(false, None, DoHJob::Crp, 5_400);
         pl.ingest_cosmic_out_of_craft(false, None, DoHJob::Crp, 5_600);
         assert!(matches!(

@@ -802,17 +802,42 @@ impl LiveCopilotPipeline {
         if !was_board_open && is_board_open {
             tracing::info!("WKSMission board confirmed open (2-frame debounce)");
         }
-        if is_board_open
-            && matches!(
-                self.cosmic_mission.state(),
-                craft_session::CosmicMissionState::ArmedFromMissionBoard { .. }
-            )
-        {
-            self.cosmic_mission
-                .handle_input(CosmicMissionInput::MissionBoardOpened, &db);
-            tracing::info!(
-                "WKSMission board reopened while armed; cleared stale armed timer until board closes"
-            );
+        if is_board_open {
+            match self.cosmic_mission.state() {
+                craft_session::CosmicMissionState::ArmedFromMissionBoard { .. } => {
+                    self.cosmic_mission
+                        .handle_input(CosmicMissionInput::MissionBoardOpened, &db);
+                    tracing::info!(
+                        "WKSMission board reopened while armed; cleared stale armed timer until board closes"
+                    );
+                }
+                craft_session::CosmicMissionState::FallbackSingleCraft {
+                    mission_id,
+                    reason,
+                    ..
+                } => {
+                    let cleared_mission_id = *mission_id;
+                    let cleared_reason = *reason;
+                    self.cosmic_mission
+                        .handle_input(CosmicMissionInput::MissionBoardOpened, &db);
+                    tracing::info!(
+                        mission_id = ?cleared_mission_id,
+                        reason = ?cleared_reason,
+                        "WKSMission board confirmed open; cleared stale FallbackSingleCraft banner back to Idle"
+                    );
+                }
+                craft_session::CosmicMissionState::Completed(done) => {
+                    let cleared_mission_id = done.mission_id;
+                    self.cosmic_mission
+                        .handle_input(CosmicMissionInput::MissionBoardOpened, &db);
+                    tracing::info!(
+                        mission_id = cleared_mission_id,
+                        "WKSMission board confirmed open; cleared Completed banner back to Idle"
+                    );
+                }
+                craft_session::CosmicMissionState::Idle
+                | craft_session::CosmicMissionState::Active(_) => {}
+            }
         }
         if closed_edge {
             self.cosmic_mission

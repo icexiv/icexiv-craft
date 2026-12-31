@@ -686,7 +686,8 @@ impl CosmicCraftDirective {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CosmicMissionInput {
     /// 2-frame debounced `WKSMission` (mission board) is confirmed open.
-    /// Clears any stale `ArmedFromMissionBoard` countdown until the board closes again.
+    /// Clears any stale `ArmedFromMissionBoard`, `FallbackSingleCraft`, or `Completed` banner
+    /// back to `Idle` until the board closes again (while leaving `Active` untouched).
     MissionBoardOpened,
     /// 2-frame debounced `WKSMission` (mission board) transitioned from open -> closed.
     MissionBoardClosed { now_ms: u64 },
@@ -877,7 +878,12 @@ impl CosmicMissionMachine {
                 self.state = CosmicMissionState::Idle;
             }
             CosmicMissionInput::MissionBoardOpened => {
-                if matches!(self.state, CosmicMissionState::ArmedFromMissionBoard { .. }) {
+                if matches!(
+                    self.state,
+                    CosmicMissionState::ArmedFromMissionBoard { .. }
+                        | CosmicMissionState::FallbackSingleCraft { .. }
+                        | CosmicMissionState::Completed(_)
+                ) {
                     self.state = CosmicMissionState::Idle;
                 }
             }

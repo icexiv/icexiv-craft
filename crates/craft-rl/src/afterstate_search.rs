@@ -48,6 +48,9 @@ pub enum AfterstateSearchMode {
     Expectimax,
     /// B-Deep: top-level exact orb expansion + asymmetric UCB/Best-First deep drilling.
     AfterstateDeep,
+    /// Zero-retrain regime-adaptive hybrid router: `K <= 4` uses `Expectimax` (exact 3/4-ply),
+    /// `K >= 5` uses `AfterstateDeep` (exact top-level orb expansion + asymmetric deep drilling).
+    Hybrid,
 }
 
 impl AfterstateSearchMode {
@@ -55,8 +58,9 @@ impl AfterstateSearchMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "expectimax" | "b-expectimax" => Ok(Self::Expectimax),
             "afterstate-deep" | "afterstate_deep" | "deep" | "b-deep" => Ok(Self::AfterstateDeep),
+            "hybrid" | "b-hybrid" => Ok(Self::Hybrid),
             other => Err(format!(
-                "unknown search mode `{other}` (expected `expectimax` or `afterstate-deep`)"
+                "unknown search mode `{other}` (expected `expectimax`, `afterstate-deep`, or `hybrid`)"
             )),
         }
     }
@@ -65,6 +69,23 @@ impl AfterstateSearchMode {
         match self {
             Self::Expectimax => "expectimax",
             Self::AfterstateDeep => "afterstate-deep",
+            Self::Hybrid => "hybrid",
+        }
+    }
+
+    /// Resolve concrete search engine for `spec`: `Hybrid` routes `K <= 4` to `Expectimax` and
+    /// `K >= 5` to `AfterstateDeep` based on active fresh orb outcome count `K`.
+    #[inline]
+    pub fn resolve_for_spec(self, spec: &ExpertRecipeSpec) -> Self {
+        match self {
+            Self::Hybrid => {
+                if count_active_orb_outcomes(spec) <= 4 {
+                    Self::Expectimax
+                } else {
+                    Self::AfterstateDeep
+                }
+            }
+            other => other,
         }
     }
 }
@@ -527,6 +548,7 @@ impl AfterstateSolver {
         let mut leaf_evals = 0u64;
         let sec_cost = speed_pref_to_lambda(self.config.step_cost_u) / 2.5;
         let horizon_rem = self.config.horizon_rem;
+        let resolved_mode = self.config.mode.resolve_for_spec(spec);
 
         // ── Shared Guardrail 1 & 2: Quality-Met Oracle & TrainedEye 1-step Kill ──
         if let Some((kill_act, adv_steps, kill_u)) =
@@ -541,7 +563,7 @@ impl AfterstateSolver {
                 leaf_evals: 0,
                 elapsed_us: t0.elapsed().as_micros() as u64,
                 in_deterministic_kill_zone: true,
-                mode_used: self.config.mode,
+                mode_used: resolved_mode,
                 top_actions: vec![AfterstateActionEval {
                     action: kill_act,
                     v_craft: kill_u,
@@ -566,7 +588,7 @@ impl AfterstateSolver {
                 leaf_evals: 0,
                 elapsed_us: t0.elapsed().as_micros() as u64,
                 in_deterministic_kill_zone: false,
-                mode_used: self.config.mode,
+                mode_used: resolved_mode,
                 top_actions: Vec::new(),
             };
         }
@@ -592,7 +614,7 @@ impl AfterstateSolver {
                 leaf_evals,
                 elapsed_us: t0.elapsed().as_micros() as u64,
                 in_deterministic_kill_zone: false,
-                mode_used: self.config.mode,
+                mode_used: resolved_mode,
                 top_actions: vec![AfterstateActionEval {
                     action: a,
                     v_craft: vp.v_craft,
@@ -606,8 +628,8 @@ impl AfterstateSolver {
 
         let deadline = t0 + Duration::from_millis(self.config.budget_ms.max(1));
 
-        let mut ranked = match self.config.mode {
-            AfterstateSearchMode::Expectimax => solve_expectimax(
+        let mut ranked = match resolved_mode {
+            AfterstateSearchMode::Expectimax | AfterstateSearchMode::Hybrid => solve_expectimax(
                 model,
                 static_acc,
                 state,
@@ -646,7 +668,7 @@ impl AfterstateSolver {
             leaf_evals,
             elapsed_us: t0.elapsed().as_micros() as u64,
             in_deterministic_kill_zone: false,
-            mode_used: self.config.mode,
+            mode_used: resolved_mode,
             top_actions: ranked,
         }
     }

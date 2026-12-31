@@ -650,13 +650,23 @@ pub fn run_avi_train(cfg: &AviTrainConfig) -> Result<AviTrainSummary, String> {
     let mut total_episodes = 0u64;
     let mut total_sgd_steps = 0u64;
 
-    if let Some(mp) = cfg.metrics_path.as_deref()
-        && let Some(parent) = mp.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create metrics dir {}: {e}", parent.display()))?;
-    }
+    let mut metrics_file = if let Some(mp) = cfg.metrics_path.as_deref() {
+        if let Some(parent) = mp.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create metrics dir {}: {e}", parent.display()))?;
+        }
+        Some(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(mp)
+                .map_err(|e| format!("open metrics {}: {e}", mp.display()))?,
+        )
+    } else {
+        None
+    };
 
     let rounds = cfg.rounds.max(1);
     for r in 0..rounds {
@@ -790,8 +800,7 @@ pub fn run_avi_train(cfg: &AviTrainConfig) -> Result<AviTrainSummary, String> {
             return Err(format!("NaN/Inf loss at round {}", r + 1));
         }
 
-        if let Some(mp) = cfg.metrics_path.as_deref()
-            && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(mp)
+        if let Some(f) = metrics_file.as_mut()
             && let Ok(line) = serde_json::to_string(&metrics)
         {
             let _ = writeln!(f, "{line}");

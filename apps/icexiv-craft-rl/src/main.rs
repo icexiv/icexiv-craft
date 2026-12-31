@@ -188,7 +188,7 @@ fn print_usage() {
     Evaluate a v2-afterstate .axv2 checkpoint on the frozen 530-episode val_ood_v1 suite
     using either B-Expectimax or B-Deep sharing the exact same NNUE value net.
     --weights <FILE>        Experimental .axv2 checkpoint path (required)
-    --search <expectimax|afterstate-deep>  Search engine mode (default: expectimax)
+    --search <expectimax|afterstate-deep|hybrid>  Search engine mode (default: expectimax)
     --budget-ms <MS>        Per-step wall-clock budget in ms (default: 20)
     --width <W>             B-Expectimax high-entropy candidate width (default: 12)
     --selective-top-k <K>   B-Expectimax selective 3-ply top-K count (default: 4)

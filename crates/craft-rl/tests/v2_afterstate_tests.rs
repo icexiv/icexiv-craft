@@ -660,3 +660,75 @@ fn axv2_checkpoint_roundtrip_and_dual_search_end_to_end_no_panic() {
 
     assert_eq!(AFTERSTATE_FEATURE_DIM, 367);
 }
+
+#[test]
+fn hybrid_search_routes_low_entropy_to_expectimax_and_high_entropy_to_deep() {
+    assert_eq!(
+        AfterstateSearchMode::parse("hybrid").expect("parse hybrid"),
+        AfterstateSearchMode::Hybrid
+    );
+    assert_eq!(AfterstateSearchMode::Hybrid.name(), "hybrid");
+
+    let std_spec = make_standard_markov_spec(); // K = 3 <= 4
+    let exp_spec = make_expert_11state_spec(); // K = 8 >= 5
+
+    assert_eq!(
+        AfterstateSearchMode::Hybrid.resolve_for_spec(&std_spec),
+        AfterstateSearchMode::Expectimax
+    );
+    assert_eq!(
+        AfterstateSearchMode::Hybrid.resolve_for_spec(&exp_spec),
+        AfterstateSearchMode::AfterstateDeep
+    );
+
+    // Boundary K = 4 -> Expectimax, K = 5 -> AfterstateDeep
+    let mut k4_spec = exp_spec.clone();
+    k4_spec.conditions = ConditionWeights::from_entries(vec![
+        (CraftCondition::Normal, 0.4),
+        (CraftCondition::Good, 0.2),
+        (CraftCondition::Centered, 0.2),
+        (CraftCondition::Pliant, 0.2),
+    ]);
+    assert_eq!(
+        AfterstateSearchMode::Hybrid.resolve_for_spec(&k4_spec),
+        AfterstateSearchMode::Expectimax
+    );
+    let mut k5_spec = exp_spec.clone();
+    k5_spec.conditions = ConditionWeights::from_entries(vec![
+        (CraftCondition::Normal, 0.2),
+        (CraftCondition::Good, 0.2),
+        (CraftCondition::Centered, 0.2),
+        (CraftCondition::Pliant, 0.2),
+        (CraftCondition::Sturdy, 0.2),
+    ]);
+    assert_eq!(
+        AfterstateSearchMode::Hybrid.resolve_for_spec(&k5_spec),
+        AfterstateSearchMode::AfterstateDeep
+    );
+
+    // Verify end-to-end solver.solve reports resolved engine in mode_used
+    let model = AfterstateNnue::new_random(AfterstateActivation::Relu, 2026);
+    let mut solver = AfterstateSolver::new(AfterstateSearchConfig {
+        mode: AfterstateSearchMode::Hybrid,
+        budget_ms: 4,
+        width: 8,
+        deep_max_iters: Some(16),
+        ..AfterstateSearchConfig::default()
+    });
+
+    // Step 2 on std_spec avoids step-1 TrainedEye kill so actual search executes
+    let mut std_st = ExpertState::initial(&std_spec);
+    std_st.step = 2;
+    let std_ctx = AfterstateStaticContext::from_spec(&std_spec, 0.5, false);
+    let std_acc = model.prepare_static(&std_ctx);
+    let std_out = solver.solve(&model, &std_st, &std_spec, &std_ctx, &std_acc);
+    assert_eq!(std_out.mode_used, AfterstateSearchMode::Expectimax);
+    assert!(ExpertSim::is_legal(&std_st, &std_spec, std_out.action));
+
+    let exp_st = ExpertState::initial(&exp_spec);
+    let exp_ctx = AfterstateStaticContext::from_spec(&exp_spec, 0.5, false);
+    let exp_acc = model.prepare_static(&exp_ctx);
+    let exp_out = solver.solve(&model, &exp_st, &exp_spec, &exp_ctx, &exp_acc);
+    assert_eq!(exp_out.mode_used, AfterstateSearchMode::AfterstateDeep);
+    assert!(ExpertSim::is_legal(&exp_st, &exp_spec, exp_out.action));
+}

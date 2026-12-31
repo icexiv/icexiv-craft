@@ -625,6 +625,7 @@ pub struct LiveCopilotPipeline {
     cosmic_duty_recipe_key: Option<(Option<u32>, Option<CosmicDutyActionKind>, u8)>,
     cosmic_mission: CosmicMissionMachine,
     cosmic_mission_board_debouncer: WksMissionBoardDebouncer,
+    cosmic_board_arm_suppressed_until_close: bool,
     last_experimental_cosmic_mode: bool,
     last_cosmic_mission_finish_seq: u64,
     cosmic_craft_opened_announced: bool,
@@ -685,6 +686,7 @@ impl LiveCopilotPipeline {
             cosmic_duty_recipe_key: None,
             cosmic_mission: CosmicMissionMachine::new(),
             cosmic_mission_board_debouncer: WksMissionBoardDebouncer::default(),
+            cosmic_board_arm_suppressed_until_close: false,
             last_experimental_cosmic_mode: false,
             last_cosmic_mission_finish_seq: 0,
             cosmic_craft_opened_announced: false,
@@ -734,6 +736,10 @@ impl LiveCopilotPipeline {
             return false;
         }
         self.cosmic_mission_board_debouncer.reset();
+        if self.cosmic_board_arm_suppressed_until_close {
+            self.cosmic_board_arm_suppressed_until_close = false;
+            return false;
+        }
         let db = RecipeDatabase::global();
         self.cosmic_mission
             .handle_input(CosmicMissionInput::MissionBoardClosed { now_ms }, &db);
@@ -799,16 +805,23 @@ impl LiveCopilotPipeline {
             .cosmic_mission_board_debouncer
             .observe(mission_board_open);
         let is_board_open = self.cosmic_mission_board_debouncer.is_confirmed_open();
-        if !was_board_open && is_board_open {
+        let opened_edge = !was_board_open && is_board_open;
+        if opened_edge {
+            self.cosmic_board_arm_suppressed_until_close = false;
             tracing::info!("WKSMission board confirmed open (2-frame debounce)");
-        }
-        if is_board_open {
             match self.cosmic_mission.state() {
+                craft_session::CosmicMissionState::Idle => {
+                    self.cosmic_mission
+                        .handle_input(CosmicMissionInput::MissionBoardOpened { now_ms }, &db);
+                    tracing::info!(
+                        "WKSMission board confirmed open; armed ready state (no TTL while open)"
+                    );
+                }
                 craft_session::CosmicMissionState::ArmedFromMissionBoard { .. } => {
                     self.cosmic_mission
-                        .handle_input(CosmicMissionInput::MissionBoardOpened, &db);
+                        .handle_input(CosmicMissionInput::MissionBoardOpened { now_ms }, &db);
                     tracing::info!(
-                        "WKSMission board reopened while armed; cleared stale armed timer until board closes"
+                        "WKSMission board reopened while armed; refreshed ready state without TTL"
                     );
                 }
                 craft_session::CosmicMissionState::FallbackSingleCraft {
@@ -819,33 +832,39 @@ impl LiveCopilotPipeline {
                     let cleared_mission_id = *mission_id;
                     let cleared_reason = *reason;
                     self.cosmic_mission
-                        .handle_input(CosmicMissionInput::MissionBoardOpened, &db);
+                        .handle_input(CosmicMissionInput::MissionBoardOpened { now_ms }, &db);
                     tracing::info!(
                         mission_id = ?cleared_mission_id,
                         reason = ?cleared_reason,
-                        "WKSMission board confirmed open; cleared stale FallbackSingleCraft banner back to Idle"
+                        "WKSMission board confirmed open; cleared stale FallbackSingleCraft banner and armed ready state"
                     );
                 }
                 craft_session::CosmicMissionState::Completed(done) => {
                     let cleared_mission_id = done.mission_id;
                     self.cosmic_mission
-                        .handle_input(CosmicMissionInput::MissionBoardOpened, &db);
+                        .handle_input(CosmicMissionInput::MissionBoardOpened { now_ms }, &db);
                     tracing::info!(
                         mission_id = cleared_mission_id,
-                        "WKSMission board confirmed open; cleared Completed banner back to Idle"
+                        "WKSMission board confirmed open; cleared Completed banner and armed ready state"
                     );
                 }
-                craft_session::CosmicMissionState::Idle
-                | craft_session::CosmicMissionState::Active(_) => {}
+                craft_session::CosmicMissionState::Active(_) => {}
             }
         }
         if closed_edge {
-            self.cosmic_mission
-                .handle_input(CosmicMissionInput::MissionBoardClosed { now_ms }, &db);
-            tracing::info!(
-                trigger = "board_closed_debounce",
-                "WKSMission board closed; armed fresh-start window"
-            );
+            if self.cosmic_board_arm_suppressed_until_close {
+                self.cosmic_board_arm_suppressed_until_close = false;
+                tracing::info!(
+                    "WKSMission board closed after manual cancel; staying Idle until next open"
+                );
+            } else {
+                self.cosmic_mission
+                    .handle_input(CosmicMissionInput::MissionBoardClosed { now_ms }, &db);
+                tracing::info!(
+                    trigger = "board_closed_debounce",
+                    "WKSMission board closed; armed 45s fresh-start countdown"
+                );
+            }
         }
 
         let mut notebook_resolution_tag: Option<String> = None;
@@ -1718,6 +1737,7 @@ impl LiveCopilotPipeline {
                 self.cosmic_mission
                     .handle_input(CosmicMissionInput::Reset, &db);
                 self.cosmic_mission_board_debouncer.reset();
+                self.cosmic_board_arm_suppressed_until_close = false;
                 self.reset_cosmic_craft_open_tracking();
                 self.last_cosmic_notebook_log_state = CosmicNotebookLogState::Absent;
                 self.last_experimental_cosmic_mode = false;
@@ -1737,8 +1757,19 @@ impl LiveCopilotPipeline {
             if cfg.cosmic_mission_finish_seq != self.last_cosmic_mission_finish_seq {
                 self.last_cosmic_mission_finish_seq = cfg.cosmic_mission_finish_seq;
                 let db = RecipeDatabase::global();
+                let cancelling_open_board = matches!(
+                    self.cosmic_mission.state(),
+                    craft_session::CosmicMissionState::ArmedFromMissionBoard {
+                        board_open: true,
+                        ..
+                    }
+                );
                 self.cosmic_mission
                     .handle_input(CosmicMissionInput::ManualFinish { now_ms: ts_ms }, &db);
+                if cancelling_open_board && self.cosmic_mission_board_debouncer.is_confirmed_open()
+                {
+                    self.cosmic_board_arm_suppressed_until_close = true;
+                }
                 self.last_solve_cfg_sig = None;
                 forced_resolve = true;
             }
@@ -5603,7 +5634,12 @@ fn run_worker_loop(
 fn cosmic_mission_state_tag(state: &craft_session::CosmicMissionState) -> &'static str {
     match state {
         craft_session::CosmicMissionState::Idle => "Idle",
-        craft_session::CosmicMissionState::ArmedFromMissionBoard { .. } => "ArmedFromMissionBoard",
+        craft_session::CosmicMissionState::ArmedFromMissionBoard {
+            board_open: true, ..
+        } => "ArmedFromMissionBoard(open)",
+        craft_session::CosmicMissionState::ArmedFromMissionBoard {
+            board_open: false, ..
+        } => "ArmedFromMissionBoard(closed)",
         craft_session::CosmicMissionState::Active(_) => "Active",
         craft_session::CosmicMissionState::FallbackSingleCraft { .. } => "FallbackSingleCraft",
         craft_session::CosmicMissionState::Completed(_) => "Completed",

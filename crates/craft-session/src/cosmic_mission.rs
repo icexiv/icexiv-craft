@@ -591,8 +591,9 @@ pub struct CompletedCosmicMission {
 pub enum CosmicMissionState {
     #[default]
     Idle,
-    /// `WKSMission` board was seen opening and closing within the arming TTL (`45s`).
-    ArmedFromMissionBoard { armed_at_ms: u64 },
+    /// `WKSMission` board is currently open (`board_open: true`, no TTL expiry) or was recently
+    /// closed (`board_open: false`, armed for the 45s fresh-start TTL window).
+    ArmedFromMissionBoard { board_open: bool, armed_at_ms: u64 },
     /// Certified clean-start Cosmic mission actively tracked across crafts.
     Active(ActiveCosmicMission),
     /// Incomplete start or ledger divergence: transparently falls back to default single-craft logic.
@@ -616,11 +617,14 @@ impl CosmicMissionState {
         )
     }
 
-    /// Remaining seconds in the `ArmedFromMissionBoard` fresh-start window at `now_ms`,
-    /// or `None` when not currently armed.
+    /// Remaining seconds in the post-close `ArmedFromMissionBoard` fresh-start countdown at
+    /// `now_ms`, or `None` when not armed or while `WKSMission` is still open (`board_open == true`).
     pub fn armed_remaining_secs(&self, now_ms: u64) -> Option<u64> {
         match self {
-            Self::ArmedFromMissionBoard { armed_at_ms } => {
+            Self::ArmedFromMissionBoard {
+                board_open: false,
+                armed_at_ms,
+            } => {
                 let elapsed = now_ms.saturating_sub(*armed_at_ms);
                 let rem_ms = COSMIC_MISSION_BOARD_ARM_TTL_MS.saturating_sub(elapsed);
                 Some(rem_ms.div_ceil(1_000))
@@ -686,9 +690,10 @@ impl CosmicCraftDirective {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CosmicMissionInput {
     /// 2-frame debounced `WKSMission` (mission board) is confirmed open.
-    /// Clears any stale `ArmedFromMissionBoard`, `FallbackSingleCraft`, or `Completed` banner
-    /// back to `Idle` until the board closes again (while leaving `Active` untouched).
-    MissionBoardOpened,
+    /// Immediately enters `ArmedFromMissionBoard { board_open: true, armed_at_ms: now_ms }`
+    /// from `Idle`, `ArmedFromMissionBoard`, `FallbackSingleCraft`, or `Completed` (clearing
+    /// any stale banner with no TTL expiry while open), while leaving `Active` untouched.
+    MissionBoardOpened { now_ms: u64 },
     /// 2-frame debounced `WKSMission` (mission board) transitioned from open -> closed.
     MissionBoardClosed { now_ms: u64 },
     /// Opportunistic `WKSRecipeNotebook` reading observed while out of craft.
@@ -818,18 +823,24 @@ impl CosmicMissionMachine {
     }
 
     fn is_armed_valid(&self, now_ms: u64) -> bool {
-        matches!(
-            self.state,
-            CosmicMissionState::ArmedFromMissionBoard { armed_at_ms }
-                if now_ms.saturating_sub(armed_at_ms) <= COSMIC_MISSION_BOARD_ARM_TTL_MS
-        )
+        match self.state {
+            CosmicMissionState::ArmedFromMissionBoard {
+                board_open: true, ..
+            } => true,
+            CosmicMissionState::ArmedFromMissionBoard {
+                board_open: false,
+                armed_at_ms,
+            } => now_ms.saturating_sub(armed_at_ms) <= COSMIC_MISSION_BOARD_ARM_TTL_MS,
+            _ => false,
+        }
     }
 
     fn expire_stale_state(&mut self, now_ms: u64) {
         match &self.state {
-            CosmicMissionState::ArmedFromMissionBoard { armed_at_ms }
-                if now_ms.saturating_sub(*armed_at_ms) > COSMIC_MISSION_BOARD_ARM_TTL_MS =>
-            {
+            CosmicMissionState::ArmedFromMissionBoard {
+                board_open: false,
+                armed_at_ms,
+            } if now_ms.saturating_sub(*armed_at_ms) > COSMIC_MISSION_BOARD_ARM_TTL_MS => {
                 self.state = CosmicMissionState::Idle;
             }
             CosmicMissionState::Active(m)
@@ -877,19 +888,24 @@ impl CosmicMissionMachine {
                 self.archive_active(now_ms, false);
                 self.state = CosmicMissionState::Idle;
             }
-            CosmicMissionInput::MissionBoardOpened => {
+            CosmicMissionInput::MissionBoardOpened { now_ms } => {
                 if matches!(
                     self.state,
-                    CosmicMissionState::ArmedFromMissionBoard { .. }
+                    CosmicMissionState::Idle
+                        | CosmicMissionState::ArmedFromMissionBoard { .. }
                         | CosmicMissionState::FallbackSingleCraft { .. }
                         | CosmicMissionState::Completed(_)
                 ) {
-                    self.state = CosmicMissionState::Idle;
+                    self.state = CosmicMissionState::ArmedFromMissionBoard {
+                        board_open: true,
+                        armed_at_ms: now_ms,
+                    };
                 }
             }
             CosmicMissionInput::MissionBoardClosed { now_ms } => {
                 self.archive_active(now_ms, false);
                 self.state = CosmicMissionState::ArmedFromMissionBoard {
+                    board_open: false,
                     armed_at_ms: now_ms,
                 };
             }

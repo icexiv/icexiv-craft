@@ -156,11 +156,10 @@ fn cosmic_mission_strip_card(
             const STRIP_INNER_H: f32 = 24.0;
 
             match &snap.state {
-                CosmicMissionState::ArmedFromMissionBoard { .. } => {
+                CosmicMissionState::ArmedFromMissionBoard { board_open, .. } => {
                     let rem_secs = snap
                         .state
-                        .armed_remaining_secs(telemetry::unix_timestamp_ms())
-                        .unwrap_or(0);
+                        .armed_remaining_secs(telemetry::unix_timestamp_ms());
                     ui.allocate_ui_with_layout(
                         egui::vec2(inner_w, STRIP_INNER_H),
                         egui::Layout::right_to_left(egui::Align::Center),
@@ -178,7 +177,7 @@ fn cosmic_mission_strip_card(
                                 false,
                             )
                             .on_hover_text(
-                                "取消本次宇宙任务就绪状态（重新关闭「探索任务」面板将再次就绪）",
+                                "取消本次宇宙任务就绪状态（重新打开「探索任务」面板将再次就绪）",
                             )
                             .clicked()
                             {
@@ -186,11 +185,14 @@ fn cosmic_mission_strip_card(
                             }
 
                             if inner_w >= 540.0 {
+                                let hint = if *board_open {
+                                    "点击「开始」接取任务后自动追踪"
+                                } else {
+                                    "打开宇宙制作笔记或直接开炉即可追踪"
+                                };
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new("打开宇宙制作笔记或直接开炉即可追踪")
-                                            .size(11.0)
-                                            .color(p.text_muted),
+                                        egui::RichText::new(hint).size(11.0).color(p.text_muted),
                                     )
                                     .wrap_mode(egui::TextWrapMode::Extend),
                                 );
@@ -206,27 +208,43 @@ fn cosmic_mission_strip_card(
                                     ui.spacing_mut().item_spacing.x = 7.0;
 
                                     pill_badge(ui, "宇宙任务", p.accent_text, p.accent_soft);
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new("已就绪 · 等待开炉")
-                                                .size(12.2)
-                                                .strong()
-                                                .color(p.text),
+                                    if *board_open {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new("已就绪 · 检测到探索任务面板")
+                                                    .size(12.2)
+                                                    .strong()
+                                                    .color(p.text),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend),
                                         )
-                                        .wrap_mode(egui::TextWrapMode::Extend),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(format!("（剩余 {rem_secs}s）"))
-                                                .size(11.5)
-                                                .monospace()
-                                                .color(p.text_muted),
+                                        .on_hover_text(
+                                            "已识别「探索任务」面板打开，接取任务并开炉后将自动开启整场宇宙任务追踪",
+                                        );
+                                    } else {
+                                        let secs = rem_secs.unwrap_or(0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new("已就绪 · 等待开炉")
+                                                    .size(12.2)
+                                                    .strong()
+                                                    .color(p.text),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!("（剩余 {secs}s）"))
+                                                    .size(11.5)
+                                                    .monospace()
+                                                    .color(p.text_muted),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend),
                                         )
-                                        .wrap_mode(egui::TextWrapMode::Extend),
-                                    )
-                                    .on_hover_text(
-                                        "已识别「探索任务」面板关闭，在倒计时内开炉将自动开启整场宇宙任务追踪",
-                                    );
+                                        .on_hover_text(
+                                            "已识别「探索任务」面板关闭，在倒计时内开炉将自动开启整场宇宙任务追踪",
+                                        );
+                                    }
                                 },
                             );
                         },

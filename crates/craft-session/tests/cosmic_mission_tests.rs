@@ -859,15 +859,53 @@ fn three_recipe_parallel_mission_tracks_all_three_recipes() {
 }
 
 #[test]
-fn armed_from_mission_board_shows_strip_tracks_remaining_secs_and_clears_on_reopen() {
+fn armed_from_mission_board_shows_strip_tracks_open_and_closed_countdown_without_expiring_open() {
     let db = db();
     let mut sm = CosmicMissionMachine::new();
     assert!(!sm.state().should_show_strip());
     assert_eq!(sm.state().armed_remaining_secs(1_000), None);
 
+    // 1. Opening WKSMission from Idle immediately enters ArmedFromMissionBoard { board_open: true }
+    //    with NO TTL expiry while the panel stays open.
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardOpened { now_ms: 2_000 },
+        &db,
+    );
+    assert_eq!(
+        *sm.state(),
+        CosmicMissionState::ArmedFromMissionBoard {
+            board_open: true,
+            armed_at_ms: 2_000,
+        }
+    );
+    assert!(sm.state().should_show_strip());
+    assert_eq!(sm.state().armed_remaining_secs(2_000), None);
+    sm.handle_input(
+        CosmicMissionInput::Tick {
+            now_ms: 2_000 + COSMIC_MISSION_BOARD_ARM_TTL_MS + 60_000,
+        },
+        &db,
+    );
+    assert_eq!(
+        *sm.state(),
+        CosmicMissionState::ArmedFromMissionBoard {
+            board_open: true,
+            armed_at_ms: 2_000,
+        },
+        "Tick must NOT expire ArmedFromMissionBoard while board_open == true"
+    );
+
+    // 2. Closing WKSMission transitions smoothly to board_open == false and starts 45s countdown.
     sm.handle_input(
         CosmicMissionInput::MissionBoardClosed { now_ms: 10_000 },
         &db,
+    );
+    assert_eq!(
+        *sm.state(),
+        CosmicMissionState::ArmedFromMissionBoard {
+            board_open: false,
+            armed_at_ms: 10_000,
+        }
     );
     assert!(sm.state().should_show_strip());
     assert_eq!(sm.state().armed_remaining_secs(10_000), Some(45));
@@ -875,16 +913,36 @@ fn armed_from_mission_board_shows_strip_tracks_remaining_secs_and_clears_on_reop
     assert_eq!(sm.state().armed_remaining_secs(54_500), Some(1));
     assert_eq!(sm.state().armed_remaining_secs(55_000), Some(0));
 
-    // Reopening WKSMission clears stale ArmedFromMissionBoard cleanly so Tick never expires it.
-    sm.handle_input(CosmicMissionInput::MissionBoardOpened, &db);
-    assert_eq!(*sm.state(), CosmicMissionState::Idle);
-    assert!(!sm.state().should_show_strip());
-
-    // Re-closing arms a fresh 45s window; opening WKSMission while Active must NOT clear Active.
+    // 3. Reopening WKSMission while in countdown transitions back to board_open == true (no TTL).
     sm.handle_input(
-        CosmicMissionInput::MissionBoardClosed { now_ms: 60_000 },
+        CosmicMissionInput::MissionBoardOpened { now_ms: 20_000 },
         &db,
     );
+    assert_eq!(
+        *sm.state(),
+        CosmicMissionState::ArmedFromMissionBoard {
+            board_open: true,
+            armed_at_ms: 20_000,
+        }
+    );
+    assert!(sm.state().should_show_strip());
+    assert_eq!(sm.state().armed_remaining_secs(20_000), None);
+    sm.handle_input(
+        CosmicMissionInput::Tick {
+            now_ms: 20_000 + COSMIC_MISSION_BOARD_ARM_TTL_MS + 30_000,
+        },
+        &db,
+    );
+    assert_eq!(
+        *sm.state(),
+        CosmicMissionState::ArmedFromMissionBoard {
+            board_open: true,
+            armed_at_ms: 20_000,
+        }
+    );
+
+    // 4. CraftOpened works seamlessly directly from board_open == true (even past 45s since open),
+    //    and opening WKSMission while Active must NOT clear Active.
     let max_q = find_mission_recipe_max_q(&db, 37_520);
     sm.handle_input(
         CosmicMissionInput::CraftOpened {
@@ -892,23 +950,100 @@ fn armed_from_mission_board_shows_strip_tracks_remaining_secs_and_clears_on_reop
             max_quality: max_q,
             is_opening_step1: true,
             observed_duty_charges: Some(1),
-            now_ms: 62_000,
+            now_ms: 20_000 + COSMIC_MISSION_BOARD_ARM_TTL_MS + 35_000,
         },
         &db,
     );
     assert!(sm.state().is_active());
-    sm.handle_input(CosmicMissionInput::MissionBoardOpened, &db);
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardOpened { now_ms: 110_000 },
+        &db,
+    );
     assert!(sm.state().is_active());
+
+    // 5. NotebookObserved works seamlessly from board_open == true (both unstarted chain Final
+    //    preservation and full-stock entry activation), and closed TTL expires back to Idle.
+    let m1067 = db.cosmic_mission(1067).expect("U1067 exists");
+    let fin = m1067
+        .recipes
+        .iter()
+        .find(|r| r.role == CosmicRecipeRole::Final)
+        .expect("final");
+    let mut sm_nb = CosmicMissionMachine::new();
+    sm_nb.handle_input(
+        CosmicMissionInput::MissionBoardOpened { now_ms: 1_000 },
+        &db,
+    );
+    sm_nb.handle_input(
+        CosmicMissionInput::NotebookObserved {
+            obs: CosmicNotebookObservation {
+                mission_id: 1067,
+                recipe_id: fin.recipe_id,
+                craftable_count: 0,
+                held_nq: 0,
+                held_hq_or_collectable: 0,
+                material_req_per_craft: Some(1),
+                material_owned_nq: Some(0),
+                material_owned_hq: Some(0),
+                material_self_consistent: true,
+                observed_duty_charges: Some(m1067.duty_action_charges),
+            },
+            now_ms: 1_000 + COSMIC_MISSION_BOARD_ARM_TTL_MS + 5_000,
+        },
+        &db,
+    );
+    assert_eq!(
+        *sm_nb.state(),
+        CosmicMissionState::ArmedFromMissionBoard {
+            board_open: true,
+            armed_at_ms: 1_000,
+        },
+        "unstarted chain Final glimpse must preserve ArmedFromMissionBoard(board_open=true)"
+    );
+    let m1060 = db.cosmic_mission(1060).expect("U1060 exists");
+    sm_nb.handle_input(
+        CosmicMissionInput::NotebookObserved {
+            obs: CosmicNotebookObservation {
+                mission_id: 1060,
+                recipe_id: m1060.recipes[0].recipe_id,
+                craftable_count: 2,
+                held_nq: 0,
+                held_hq_or_collectable: 0,
+                material_req_per_craft: Some(1),
+                material_owned_nq: Some(2),
+                material_owned_hq: Some(0),
+                material_self_consistent: true,
+                observed_duty_charges: Some(m1060.duty_action_charges),
+            },
+            now_ms: 1_000 + COSMIC_MISSION_BOARD_ARM_TTL_MS + 10_000,
+        },
+        &db,
+    );
+    assert!(sm_nb.state().is_active());
+
+    let mut sm_exp = CosmicMissionMachine::new();
+    sm_exp.handle_input(
+        CosmicMissionInput::MissionBoardClosed { now_ms: 1_000 },
+        &db,
+    );
+    sm_exp.handle_input(
+        CosmicMissionInput::Tick {
+            now_ms: 1_000 + COSMIC_MISSION_BOARD_ARM_TTL_MS + 1,
+        },
+        &db,
+    );
+    assert_eq!(*sm_exp.state(), CosmicMissionState::Idle);
 }
 
 #[test]
-fn mission_board_opened_clears_fallback_and_completed_then_closed_rearms() {
+fn mission_board_opened_clears_fallback_and_completed_and_immediately_arms_open_ready() {
     let db = db();
     let m1060 = db.cosmic_mission(1060).expect("U1060 exists");
     let rid = m1060.recipes[0].recipe_id;
     let max_q = find_mission_recipe_max_q(&db, rid);
 
-    // 1. FallbackSingleCraft -> MissionBoardOpened -> Idle -> MissionBoardClosed -> ArmedFromMissionBoard
+    // 1. FallbackSingleCraft -> MissionBoardOpened -> ArmedFromMissionBoard(open)
+    //    -> MissionBoardClosed -> ArmedFromMissionBoard(closed)
     let mut sm = CosmicMissionMachine::new();
     sm.handle_input(
         CosmicMissionInput::CraftOpened {
@@ -930,21 +1065,36 @@ fn mission_board_opened_clears_fallback_and_completed_then_closed_rearms() {
     ));
     assert!(sm.state().should_show_strip());
 
-    sm.handle_input(CosmicMissionInput::MissionBoardOpened, &db);
-    assert_eq!(*sm.state(), CosmicMissionState::Idle);
-    assert!(!sm.state().should_show_strip());
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardOpened { now_ms: 3_000 },
+        &db,
+    );
+    assert_eq!(
+        *sm.state(),
+        CosmicMissionState::ArmedFromMissionBoard {
+            board_open: true,
+            armed_at_ms: 3_000,
+        }
+    );
+    assert!(sm.state().should_show_strip());
+    assert_eq!(sm.state().armed_remaining_secs(3_000), None);
 
     sm.handle_input(
         CosmicMissionInput::MissionBoardClosed { now_ms: 5_000 },
         &db,
     );
-    assert!(matches!(
-        sm.state(),
-        CosmicMissionState::ArmedFromMissionBoard { armed_at_ms: 5_000 }
-    ));
+    assert_eq!(
+        *sm.state(),
+        CosmicMissionState::ArmedFromMissionBoard {
+            board_open: false,
+            armed_at_ms: 5_000,
+        }
+    );
     assert!(sm.state().should_show_strip());
+    assert_eq!(sm.state().armed_remaining_secs(5_000), Some(45));
 
-    // 2. Completed -> MissionBoardOpened -> Idle -> MissionBoardClosed -> ArmedFromMissionBoard
+    // 2. Completed -> MissionBoardOpened -> ArmedFromMissionBoard(open)
+    //    -> MissionBoardClosed -> ArmedFromMissionBoard(closed)
     sm.handle_input(
         CosmicMissionInput::CraftOpened {
             recipe_id: rid,
@@ -973,18 +1123,30 @@ fn mission_board_opened_clears_fallback_and_completed_then_closed_rearms() {
     assert!(matches!(sm.state(), CosmicMissionState::Completed(_)));
     assert!(sm.state().should_show_strip());
 
-    sm.handle_input(CosmicMissionInput::MissionBoardOpened, &db);
-    assert_eq!(*sm.state(), CosmicMissionState::Idle);
-    assert!(!sm.state().should_show_strip());
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardOpened { now_ms: 40_000 },
+        &db,
+    );
+    assert_eq!(
+        *sm.state(),
+        CosmicMissionState::ArmedFromMissionBoard {
+            board_open: true,
+            armed_at_ms: 40_000,
+        }
+    );
+    assert!(sm.state().should_show_strip());
+    assert_eq!(sm.state().armed_remaining_secs(40_000), None);
 
     sm.handle_input(
         CosmicMissionInput::MissionBoardClosed { now_ms: 42_000 },
         &db,
     );
-    assert!(matches!(
-        sm.state(),
+    assert_eq!(
+        *sm.state(),
         CosmicMissionState::ArmedFromMissionBoard {
-            armed_at_ms: 42_000
+            board_open: false,
+            armed_at_ms: 42_000,
         }
-    ));
+    );
+    assert_eq!(sm.state().armed_remaining_secs(42_000), Some(45));
 }

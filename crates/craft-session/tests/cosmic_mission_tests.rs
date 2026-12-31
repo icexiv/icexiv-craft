@@ -857,3 +857,46 @@ fn three_recipe_parallel_mission_tracks_all_three_recipes() {
         other => panic!("expected Completed(3000 Gold), got {other:?}"),
     }
 }
+
+#[test]
+fn armed_from_mission_board_shows_strip_tracks_remaining_secs_and_clears_on_reopen() {
+    let db = db();
+    let mut sm = CosmicMissionMachine::new();
+    assert!(!sm.state().should_show_strip());
+    assert_eq!(sm.state().armed_remaining_secs(1_000), None);
+
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardClosed { now_ms: 10_000 },
+        &db,
+    );
+    assert!(sm.state().should_show_strip());
+    assert_eq!(sm.state().armed_remaining_secs(10_000), Some(45));
+    assert_eq!(sm.state().armed_remaining_secs(17_000), Some(38));
+    assert_eq!(sm.state().armed_remaining_secs(54_500), Some(1));
+    assert_eq!(sm.state().armed_remaining_secs(55_000), Some(0));
+
+    // Reopening WKSMission clears stale ArmedFromMissionBoard cleanly so Tick never expires it.
+    sm.handle_input(CosmicMissionInput::MissionBoardOpened, &db);
+    assert_eq!(*sm.state(), CosmicMissionState::Idle);
+    assert!(!sm.state().should_show_strip());
+
+    // Re-closing arms a fresh 45s window; opening WKSMission while Active must NOT clear Active.
+    sm.handle_input(
+        CosmicMissionInput::MissionBoardClosed { now_ms: 60_000 },
+        &db,
+    );
+    let max_q = find_mission_recipe_max_q(&db, 37_520);
+    sm.handle_input(
+        CosmicMissionInput::CraftOpened {
+            recipe_id: 37_520,
+            max_quality: max_q,
+            is_opening_step1: true,
+            observed_duty_charges: Some(1),
+            now_ms: 62_000,
+        },
+        &db,
+    );
+    assert!(sm.state().is_active());
+    sm.handle_input(CosmicMissionInput::MissionBoardOpened, &db);
+    assert!(sm.state().is_active());
+}

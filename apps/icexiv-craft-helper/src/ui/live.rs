@@ -112,7 +112,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState, p: Palette, actions: &mut V
     }
 
     // 2e. Experimental slim Cosmic Mission strip (~38px, Scheme B): shown ONLY when the
-    //     experimental toggle is enabled AND a Cosmic mission is Active / Fallback / Completed.
+    //     experimental toggle is enabled AND a Cosmic mission is Armed / Active / Fallback / Completed.
     if state.config.experimental_cosmic_mission_mode
         && state.live.cosmic_mission.state.should_show_strip()
     {
@@ -138,6 +138,7 @@ fn cosmic_mission_strip_card(
 ) {
     let snap = &state.live.cosmic_mission;
     let border_col = match &snap.state {
+        CosmicMissionState::ArmedFromMissionBoard { .. } => p.accent.gamma_multiply(0.50),
         CosmicMissionState::Active(_) => p.accent.gamma_multiply(0.60),
         CosmicMissionState::FallbackSingleCraft { .. } => p.warning_border,
         CosmicMissionState::Completed(_) => p.progress.gamma_multiply(0.65),
@@ -155,6 +156,82 @@ fn cosmic_mission_strip_card(
             const STRIP_INNER_H: f32 = 24.0;
 
             match &snap.state {
+                CosmicMissionState::ArmedFromMissionBoard { .. } => {
+                    let rem_secs = snap
+                        .state
+                        .armed_remaining_secs(telemetry::unix_timestamp_ms())
+                        .unwrap_or(0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(inner_w, STRIP_INNER_H),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_size(egui::vec2(inner_w, STRIP_INNER_H));
+                            ui.set_max_height(STRIP_INNER_H);
+                            ui.spacing_mut().item_spacing.x = 8.0;
+
+                            if crate::theme::chip_button(
+                                ui,
+                                "取消",
+                                p.surface_alt,
+                                p.border,
+                                p.text_muted,
+                                false,
+                            )
+                            .on_hover_text(
+                                "取消本次宇宙任务就绪状态（重新关闭「探索任务」面板将再次就绪）",
+                            )
+                            .clicked()
+                            {
+                                actions.push(Message::FinishCosmicMission);
+                            }
+
+                            if inner_w >= 540.0 {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new("打开宇宙制作笔记或直接开炉即可追踪")
+                                            .size(11.0)
+                                            .color(p.text_muted),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            }
+
+                            let left_w = ui.available_width().max(80.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(left_w, STRIP_INNER_H),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_size(egui::vec2(left_w, STRIP_INNER_H));
+                                    ui.set_max_height(STRIP_INNER_H);
+                                    ui.spacing_mut().item_spacing.x = 7.0;
+
+                                    pill_badge(ui, "宇宙任务", p.accent_text, p.accent_soft);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new("已就绪 · 等待开炉")
+                                                .size(12.2)
+                                                .strong()
+                                                .color(p.text),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!("（剩余 {rem_secs}s）"))
+                                                .size(11.5)
+                                                .monospace()
+                                                .color(p.text_muted),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    )
+                                    .on_hover_text(
+                                        "已识别「探索任务」面板关闭，在倒计时内开炉将自动开启整场宇宙任务追踪",
+                                    );
+                                },
+                            );
+                        },
+                    );
+                }
                 CosmicMissionState::Active(m) => {
                     ui.allocate_ui_with_layout(
                         egui::vec2(inner_w, STRIP_INNER_H),

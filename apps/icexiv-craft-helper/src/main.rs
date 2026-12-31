@@ -17946,6 +17946,84 @@ mod tests {
                     .expect("save fallback png");
             }
 
+            // 4b. Live ArmedFromMissionBoard (slim ready strip on idle live screen, light & dark)
+            let mut s_armed = state::AppState::audit_live_idle_state(dark);
+            s_armed.dat_snapshot = Some(ffprofile::FfxivProfileSnapshot {
+                config_dir: std::path::PathBuf::from("mock"),
+                character_dir: std::path::PathBuf::from("mock/ARMED"),
+                character_id: "ARMED".to_string(),
+                cfg: icexiv_data::dat::FfxivCfg {
+                    screen_width: 3357,
+                    screen_height: 1284,
+                    screen_mode: 2,
+                    ..Default::default()
+                },
+                addon: Default::default(),
+                hotbar: Default::default(),
+                common: Default::default(),
+                keybind: Default::default(),
+                control_mode: ffprofile::ControlMode::KeyboardMouse,
+                control0: None,
+                control1: None,
+                gearset: None,
+                file_timestamps: Default::default(),
+                loaded_at: std::time::SystemTime::now(),
+            });
+            s_armed.config.experimental_cosmic_mission_mode = true;
+            s_armed.live.cosmic_mission = craft_session::CosmicMissionUiSnapshot {
+                state: craft_session::CosmicMissionState::ArmedFromMissionBoard {
+                    armed_at_ms: telemetry::unix_timestamp_ms().saturating_sub(7_000),
+                },
+                directive: None,
+                history: Vec::new(),
+            };
+            let (img_armed, out_armed) =
+                render_audit::render_state_to_image(&mut s_armed, 1180, 820);
+            let texts_armed = render_audit::collect_text_shapes(&out_armed);
+            let armed_tag = texts_armed
+                .iter()
+                .find(|t| t.text == "宇宙任务")
+                .unwrap_or_else(|| panic!("Armed strip must render 宇宙任务 badge ({theme_slug})"));
+            let armed_msg = texts_armed
+                .iter()
+                .find(|t| t.text.contains("已就绪 · 等待开炉"))
+                .unwrap_or_else(|| {
+                    panic!("Armed strip must render 已就绪 · 等待开炉 ({theme_slug})")
+                });
+            let armed_rem = texts_armed
+                .iter()
+                .find(|t| t.text.contains("剩余") && t.text.ends_with("s）"))
+                .unwrap_or_else(|| {
+                    panic!("Armed strip must render countdown 剩余 Xs ({theme_slug})")
+                });
+            let armed_cancel = texts_armed
+                .iter()
+                .find(|t| t.text == "取消")
+                .unwrap_or_else(|| panic!("Armed strip must render 取消 button ({theme_slug})"));
+            let armed_ys = [
+                armed_tag.rect.center().y,
+                armed_msg.rect.center().y,
+                armed_rem.rect.center().y,
+                armed_cancel.rect.center().y,
+            ];
+            let armed_min_y = armed_ys.iter().copied().fold(f32::INFINITY, f32::min);
+            let armed_max_y = armed_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                (armed_max_y - armed_min_y) <= 2.5,
+                "Armed strip elements must align on one horizontal row ({theme_slug}): {armed_ys:?}"
+            );
+            assert!(
+                armed_cancel.rect.max.x <= 1180.0 && armed_rem.rect.max.x < armed_cancel.rect.min.x,
+                "Armed strip must not overlap or overflow ({theme_slug}): rem={:?} cancel={:?}",
+                armed_rem.rect,
+                armed_cancel.rect
+            );
+            if let Some(ref d) = out_dir {
+                img_armed
+                    .save(d.join(format!("cosmic-armed-{theme_slug}.png")))
+                    .expect("save armed png");
+            }
+
             // 5. Toggle OFF: zero mission strip, zero extra UI
             s_u1060.update(state::Message::SetExperimentalCosmicMissionMode(false));
             let (_, out_off) = render_audit::render_state_to_image(&mut s_u1060, 1180, 820);
@@ -17957,5 +18035,703 @@ mod tests {
                 "When experimental toggle is OFF, cosmic mission strip must be completely hidden ({theme_slug})"
             );
         }
+    }
+
+    #[test]
+    fn experimental_cosmic_mission_reopen_board_clears_stale_armed_ttl() {
+        use craft_session::CosmicMissionState;
+        use craft_sim::DoHJob;
+        use runtime::LiveCopilotPipeline;
+
+        let prof = craft_sim::CrafterProfile::default();
+        let u1060_spec = craft_session::recipe_spec_from_id(37_520, &prof).expect("r37520");
+        let mut pl = LiveCopilotPipeline::new(u1060_spec, 1);
+
+        // 1. Open (2f) -> Close (2f) arms 45s window.
+        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 1_000);
+        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 1_200);
+        pl.ingest_cosmic_out_of_craft(false, None, DoHJob::Crp, 1_400);
+        pl.ingest_cosmic_out_of_craft(false, None, DoHJob::Crp, 1_600);
+        assert!(matches!(
+            pl.cosmic_mission_machine().state(),
+            CosmicMissionState::ArmedFromMissionBoard { armed_at_ms: 1_600 }
+        ));
+
+        // 2. Re-open WKSMission (2f): stale ArmedFromMissionBoard clears back to Idle immediately,
+        //    so keeping the board open past 45s never triggers a stale expiration.
+        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 2_000);
+        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 2_200);
+        assert!(pl.is_cosmic_mission_board_tracking_active());
+        assert_eq!(
+            *pl.cosmic_mission_machine().state(),
+            CosmicMissionState::Idle
+        );
+        pl.ingest_cosmic_out_of_craft(true, None, DoHJob::Crp, 55_000);
+        assert_eq!(
+            *pl.cosmic_mission_machine().state(),
+            CosmicMissionState::Idle
+        );
+
+        // 3. Close again (2f) freshly arms a full 45s window from the new close timestamp.
+        pl.ingest_cosmic_out_of_craft(false, None, DoHJob::Crp, 60_000);
+        pl.ingest_cosmic_out_of_craft(false, None, DoHJob::Crp, 60_200);
+        assert!(matches!(
+            pl.cosmic_mission_machine().state(),
+            CosmicMissionState::ArmedFromMissionBoard {
+                armed_at_ms: 60_200
+            }
+        ));
+    }
+
+    #[test]
+    fn experimental_cosmic_mission_craft_opened_disambiguation_race_recovery() {
+        use std::collections::BTreeMap;
+
+        use craft_session::{
+            CosmicMissionState, RecipeDatabase, RecipeDisambiguationHints, identify_recipe_detailed,
+        };
+        use craft_sim::{CraftCondition, CrafterProfile, DoHJob};
+        use ffprofile::{DutyActionLayoutMode, GeometryCalibration};
+        use runtime::{LiveCopilotPipeline, SharedWorkerConfig};
+        use vision::{
+            DutyActionIconKind, DutySteadyHandObservation, DutySteadyHandObservationSource,
+            ExpBarReading, IconAvailabilityState, SynthesisObservation, SynthesisWindowRois,
+            TextMatchCandidate, TextMatchResult, ValuePair,
+        };
+
+        let db = RecipeDatabase::embedded();
+        let prof = CrafterProfile {
+            level: 100,
+            craftsmanship: 5634,
+            control: 5629,
+            cp: 764,
+            manipulation: true,
+            ..CrafterProfile::default()
+        };
+
+        // Find a real (job, P, Q, D) Cosmic collision group where:
+        // - Multiple distinct Cosmic missions share (job, P, Q, D) and non-collectable layout,
+        // - The default Frame-1 recipe guess belongs to mission A,
+        // - A second colliding Cosmic recipe belongs to mission B with a distinct name AND
+        //   different duty charges (the exact case that used to lock wrong mission or hit
+        //   `DutyChargeMismatch -> FallbackSingleCraft` on Frame 1!).
+        type CollisionKey = (u8, u32, u32, u16, bool);
+        type CollisionEntry = (u32, u16, u8, u8, String);
+        let mut groups: BTreeMap<CollisionKey, Vec<CollisionEntry>> = BTreeMap::new();
+        for r in db.recipes() {
+            let Some(mid) = r.cosmic_mission_id else {
+                continue;
+            };
+            if r.max_level_scaling != 0 {
+                continue;
+            }
+            let Some(rl) = db.rlvl(r.recipe_level) else {
+                continue;
+            };
+            let max_p = rl.max_progress * u32::from(r.progress_factor) / 100;
+            let max_q = rl.max_quality * u32::from(r.quality_factor) / 100;
+            let max_d =
+                (u32::from(rl.max_durability) * u32::from(r.durability_factor) / 100) as u16;
+            if max_p == 0 || max_d == 0 {
+                continue;
+            }
+            let is_col = db.is_item_collectable(r.item_id);
+            let name = db.item_name(r.item_id).unwrap_or("").to_string();
+            if name.is_empty() {
+                continue;
+            }
+            groups
+                .entry((r.job_id, max_p, max_q, max_d, is_col))
+                .or_default()
+                .push((
+                    r.id,
+                    mid,
+                    r.stellar_steady_hand_charges,
+                    r.material_miracle_charges,
+                    name,
+                ));
+        }
+
+        let mut picked = None;
+        for ((job_idx, max_p, max_q, max_d, is_col), list) in groups {
+            if list.len() < 2 {
+                continue;
+            }
+            let Some(job) = DoHJob::from_job_index(job_idx) else {
+                continue;
+            };
+            let Some(default_res) = identify_recipe_detailed(
+                (max_p, max_q, max_d),
+                &prof,
+                Some(job),
+                Some(ValuePair::new(764, 764)),
+                Some(CraftCondition::Normal),
+                true,
+                Some(is_col),
+                &RecipeDisambiguationHints::default(),
+            ) else {
+                continue;
+            };
+            let Some(default_rid) = default_res.spec.recipe_id else {
+                continue;
+            };
+            let default_mid = db
+                .cosmic_mission_for_recipe(default_rid)
+                .map(|m| m.mission_id);
+            let default_charges = (
+                default_res.spec.stellar_steady_hand_charges,
+                default_res.spec.material_miracle_charges,
+            );
+            let default_name = default_res.spec.name_cn.clone();
+
+            if let Some((true_rid, true_mid, true_ssh, true_mm, true_name)) =
+                list.into_iter().find(|&(rid, mid, ssh, mm, ref name)| {
+                    rid != default_rid
+                        && Some(mid) != default_mid
+                        && *name != default_name
+                        && (ssh, mm) != default_charges
+                        && (ssh > 0 || mm > 0)
+                        && db
+                            .cosmic_mission(mid)
+                            .and_then(|m| m.recipe_entry(rid))
+                            .is_some_and(|e| {
+                                e.role != craft_session::CosmicRecipeRole::Final
+                                    || !db.cosmic_mission(mid).unwrap().recipes.iter().any(|x| {
+                                        x.role == craft_session::CosmicRecipeRole::Intermediate
+                                    })
+                            })
+                })
+            {
+                picked = Some((
+                    job,
+                    is_col,
+                    max_p,
+                    max_q,
+                    max_d,
+                    default_rid,
+                    true_rid,
+                    true_mid,
+                    true_ssh,
+                    true_mm,
+                    true_name,
+                ));
+                break;
+            }
+        }
+
+        let (
+            job,
+            is_col,
+            max_p,
+            max_q,
+            max_d,
+            default_rid,
+            true_rid,
+            true_mid,
+            true_ssh,
+            true_mm,
+            true_name,
+        ) = picked
+            .expect("RecipeDatabase must contain a duty-charge-divergent Cosmic collision group");
+
+        let mut test_rois = SynthesisWindowRois::default();
+        if !is_col {
+            test_rois.progress.y += SynthesisWindowRois::NORMAL_HQ_PQ_DY;
+        }
+        let (true_duty_charges, true_icon_kind) = if true_ssh > 0 {
+            (true_ssh, DutyActionIconKind::StellarSteadyHand)
+        } else {
+            (true_mm, DutyActionIconKind::MaterialMiracle)
+        };
+
+        let mut cfg = SharedWorkerConfig {
+            job,
+            profile: prof.clone(),
+            pinned_spec: None,
+            speed_preference: craft_rl::SpeedPreferenceMode::Auto,
+            collectible_goal_mode: craft_rl::CollectibleGoalMode::MultiTier,
+            cosmic_duty_limit_enabled: true,
+            cosmic_duty_per_craft_limit: 1,
+            experimental_cosmic_mission_mode: true,
+            cosmic_mission_finish_seq: 0,
+            calibration: GeometryCalibration::default(),
+            capture_backend_preference: platform::CaptureBackendPreference::Auto,
+            snapshot: None,
+            snapshot_rev: 0,
+            model_rev: 0,
+            solver_rev: 1,
+            reset_seq: 1,
+            local_api: None,
+        };
+        let obs_step1 = SynthesisObservation {
+            window_open: true,
+            step: Some(1),
+            durability: Some(ValuePair::new(u32::from(max_d), u32::from(max_d))),
+            progress: Some(ValuePair::new(0, max_p)),
+            quality: Some(ValuePair::new(0, max_q)),
+            cp: Some(ValuePair::new(764, 764)),
+            condition: Some(CraftCondition::Normal),
+            crafter_level: Some(100),
+            observed_buffs: None,
+            confidence: 0.99,
+        };
+        let duty_obs = DutySteadyHandObservation {
+            layout_mode: DutyActionLayoutMode::Dual,
+            layout_confidence: 0.88,
+            observed_charges: Some(true_duty_charges),
+            ocr_fraction: Some((true_duty_charges, true_duty_charges)),
+            icon_mean_value: 0.56,
+            icon_p90_value: 0.85,
+            icon_mean_chroma: 0.20,
+            icon_p90_chroma: 0.30,
+            detected_icon_kind: true_icon_kind,
+            icon_kind_confidence: 0.88,
+            availability_state: IconAvailabilityState::Bright,
+            source: DutySteadyHandObservationSource::ChargeFractionOcr,
+            confidence: 0.92,
+        };
+        // Moderate-confidence N47 match (requires 2 consecutive frames to lock!)
+        let title_2f = TextMatchResult {
+            best: TextMatchCandidate {
+                index: 0,
+                label: true_name.clone(),
+                score: 0.52,
+                raw_zncc: 0.52,
+            },
+            second: Some(TextMatchCandidate {
+                index: 1,
+                label: "次佳候选".to_string(),
+                score: 0.44,
+                raw_zncc: 0.44,
+            }),
+            aspect_ratio: 4.0,
+            bbox_size: (96, 24),
+        };
+
+        // Scenario 1: Frame 1 collides -> deferred while 2-frame disambiguation resolves on Frame 2.
+        let init_spec = craft_session::recipe_spec_from_id(default_rid, &prof).unwrap();
+        let mut pl = LiveCopilotPipeline::new(init_spec.clone(), cfg.reset_seq);
+        pl.ingest_cosmic_out_of_craft(true, None, job, 1_000);
+        pl.ingest_cosmic_out_of_craft(true, None, job, 1_200);
+        pl.ingest_cosmic_out_of_craft(false, None, job, 1_400);
+        pl.ingest_cosmic_out_of_craft(false, None, job, 1_600);
+
+        let p1 = pl
+            .ingest_sample_with_full_observations(
+                "mock",
+                "FFXIV",
+                obs_step1.clone(),
+                &[],
+                None,
+                None,
+                Some(duty_obs),
+                None,
+                Some(&title_2f),
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                test_rois,
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                2_000,
+                None,
+            )
+            .expect("frame 1");
+        assert!(
+            !p1.cosmic_mission_snapshot.state.is_fallback(),
+            "Frame 1 must NOT spuriously fallback before 2-frame disambiguation locks: {:?}",
+            p1.cosmic_mission_snapshot.state
+        );
+        assert!(
+            matches!(
+                p1.cosmic_mission_snapshot.state,
+                CosmicMissionState::ArmedFromMissionBoard { .. }
+            ),
+            "Frame 1 must defer CraftOpened while collision disambiguation is pending: {:?}",
+            p1.cosmic_mission_snapshot.state
+        );
+
+        let p2 = pl
+            .ingest_sample_with_full_observations(
+                "mock",
+                "FFXIV",
+                obs_step1.clone(),
+                &[],
+                None,
+                None,
+                Some(duty_obs),
+                None,
+                Some(&title_2f),
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                test_rois,
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                2_220,
+                None,
+            )
+            .expect("frame 2");
+        assert_eq!(p2.spec.recipe_id, Some(true_rid));
+        let active = p2
+            .cosmic_mission_snapshot
+            .state
+            .active()
+            .expect("Frame 2 must transition cleanly to Active after disambiguation");
+        assert_eq!(active.mission_id, true_mid);
+        assert!(p2.cosmic_mission_snapshot.directive.is_some());
+
+        // Scenario 2: Deferral elapses (3 frames with no hints -> Frame 3 opens wrong default recipe),
+        // then Frame 4 (still Step #1, progress == 0) receives high-conf N47 title for true recipe ->
+        // pipeline restores pre-open snapshot and cleanly re-runs CraftOpened into the true mission!
+        cfg.reset_seq = 2;
+        let mut pl2 = LiveCopilotPipeline::new(init_spec, cfg.reset_seq);
+        pl2.ingest_cosmic_out_of_craft(true, None, job, 10_000);
+        pl2.ingest_cosmic_out_of_craft(true, None, job, 10_200);
+        pl2.ingest_cosmic_out_of_craft(false, None, job, 10_400);
+        pl2.ingest_cosmic_out_of_craft(false, None, job, 10_600);
+
+        for f in 0..3u64 {
+            let _ = pl2
+                .ingest_sample_with_full_observations(
+                    "mock",
+                    "FFXIV",
+                    obs_step1.clone(),
+                    &[],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    1.0,
+                    1.0,
+                    (1920, 1080),
+                    None,
+                    test_rois,
+                    Some(true),
+                    ExpBarReading::default(),
+                    false,
+                    None,
+                    &cfg,
+                    None,
+                    11_000 + f * 220,
+                    None,
+                )
+                .expect("pre-hint frame");
+        }
+        // Frame 3 committed the default (wrong) colliding recipe.
+        assert_ne!(
+            pl2.cosmic_mission_machine()
+                .state()
+                .active()
+                .map(|m| m.mission_id),
+            Some(true_mid)
+        );
+
+        let title_high_conf = TextMatchResult {
+            best: TextMatchCandidate {
+                index: 0,
+                label: true_name,
+                score: 0.78,
+                raw_zncc: 0.78,
+            },
+            second: Some(TextMatchCandidate {
+                index: 1,
+                label: "次佳候选".to_string(),
+                score: 0.42,
+                raw_zncc: 0.42,
+            }),
+            aspect_ratio: 4.0,
+            bbox_size: (96, 24),
+        };
+        let _p4 = pl2
+            .ingest_sample_with_full_observations(
+                "mock",
+                "FFXIV",
+                obs_step1.clone(),
+                &[],
+                None,
+                None,
+                Some(duty_obs),
+                None,
+                Some(&title_high_conf),
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                test_rois,
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                11_800,
+                None,
+            )
+            .expect("late disambiguation frame 1");
+        let p5 = pl2
+            .ingest_sample_with_full_observations(
+                "mock",
+                "FFXIV",
+                obs_step1,
+                &[],
+                None,
+                None,
+                Some(duty_obs),
+                None,
+                Some(&title_high_conf),
+                1.0,
+                1.0,
+                (1920, 1080),
+                None,
+                test_rois,
+                Some(true),
+                ExpBarReading::default(),
+                false,
+                None,
+                &cfg,
+                None,
+                12_020,
+                None,
+            )
+            .expect("late disambiguation frame 2");
+        assert_eq!(p5.spec.recipe_id, Some(true_rid));
+        let active2 = p5.cosmic_mission_snapshot.state.active().expect(
+            "Late Step #1 disambiguation must restore snapshot and enter true Active mission",
+        );
+        assert_eq!(active2.mission_id, true_mid);
+        assert!(p5.cosmic_mission_snapshot.directive.is_some());
+    }
+
+    #[test]
+    fn experimental_cosmic_notebook_collision_narrowing() {
+        use std::collections::BTreeMap;
+
+        use craft_session::{CosmicRecipeRole, RecipeDatabase};
+        use craft_sim::DoHJob;
+        use ffprofile::PixelRect;
+        use runtime::{CosmicNotebookResolveOutcome, resolve_cosmic_notebook_observation_detailed};
+        use vision::WksRecipeNotebookReading;
+
+        let db = RecipeDatabase::embedded();
+        // Find a real same-job (P, D, Q) Cosmic collision group where one mission has a unique
+        // `supply_count` among colliding non-final recipes.
+        type NotebookKey = (u8, u32, u16, u32);
+        type NotebookEntry = (u16, u32, u16);
+        let mut groups: BTreeMap<NotebookKey, Vec<NotebookEntry>> = BTreeMap::new();
+        for r in db.recipes() {
+            let Some(mid) = r.cosmic_mission_id else {
+                continue;
+            };
+            let Some(mission) = db.cosmic_mission(mid) else {
+                continue;
+            };
+            let Some(entry) = mission.recipe_entry(r.id) else {
+                continue;
+            };
+            let has_inter = mission
+                .recipes
+                .iter()
+                .any(|e| e.role == CosmicRecipeRole::Intermediate);
+            if has_inter && entry.role == CosmicRecipeRole::Final {
+                continue;
+            }
+            let Some(rl) = db.rlvl(r.recipe_level) else {
+                continue;
+            };
+            let max_p = rl.max_progress * u32::from(r.progress_factor) / 100;
+            let max_d =
+                (u32::from(rl.max_durability) * u32::from(r.durability_factor) / 100) as u16;
+            let max_q = rl.max_quality * u32::from(r.quality_factor) / 100;
+            if max_p == 0 || max_d == 0 || mission.supply_count == 0 {
+                continue;
+            }
+            groups
+                .entry((r.job_id, max_p, max_d, max_q))
+                .or_default()
+                .push((mid, r.id, mission.supply_count));
+        }
+
+        let mut picked = None;
+        for ((job_idx, max_p, max_d, max_q), list) in groups {
+            let mut distinct_mids: Vec<u16> = list.iter().map(|&(m, _, _)| m).collect();
+            distinct_mids.sort_unstable();
+            distinct_mids.dedup();
+            if distinct_mids.len() < 2 {
+                continue;
+            }
+            // Pick a candidate whose `supply_count` is strictly unique in this collision group.
+            if let Some(&(target_mid, target_rid, target_supply)) =
+                list.iter().find(|&&(m, _, sup)| {
+                    list.iter()
+                        .filter(|&&(om, _, osup)| om != m && osup == sup)
+                        .count()
+                        == 0
+                })
+                && let Some(job) = DoHJob::from_job_index(job_idx)
+            {
+                picked = Some((
+                    job,
+                    max_p,
+                    max_d,
+                    max_q,
+                    target_mid,
+                    target_rid,
+                    target_supply,
+                ));
+                break;
+            }
+        }
+
+        let (job, max_p, max_d, max_q, target_mid, target_rid, target_supply) = picked
+            .expect("RecipeDatabase must contain a supply-distinguishable Cosmic collision group");
+
+        let nb = WksRecipeNotebookReading {
+            rect: PixelRect::new(100.0, 100.0, 738.0, 417.0),
+            eff_scale: 1.0,
+            title_score: 0.88,
+            n53_divider_verified: true,
+            difficulty: max_p,
+            durability: max_d,
+            max_quality: max_q,
+            craftable_count: target_supply,
+            held_nq: 0,
+            held_hq_or_collectable: 0,
+            material_req_per_craft: Some(1),
+            material_owned_nq: Some(target_supply),
+            material_owned_hq: Some(0),
+            material_self_consistent: true,
+        };
+        match resolve_cosmic_notebook_observation_detailed(&nb, job, &db, None) {
+            CosmicNotebookResolveOutcome::Matched(obs) => {
+                assert_eq!(obs.mission_id, target_mid);
+                assert_eq!(obs.recipe_id, target_rid);
+                assert_eq!(obs.craftable_count, target_supply);
+            }
+            other => panic!(
+                "expected supply_count narrowing to converge to mission U{target_mid}, got {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn experimental_cosmic_debug_overlay_draws_mission_and_notebook_boxes_only_in_debug() {
+        use config::{OverlayLayerFlags, OverlayPresetMode};
+        use ffprofile::{FfxivProfileSnapshot, PixelRect};
+        use overlay::OverlayPrimitive;
+        use runtime::CosmicWindowsDebugSnapshot;
+        use vision::WksRecipeNotebookReading;
+
+        let mut s = state::AppState::audit_live_idle_state(true);
+        s.dat_snapshot = Some(FfxivProfileSnapshot {
+            config_dir: std::path::PathBuf::from("mock"),
+            character_dir: std::path::PathBuf::from("mock/DBG"),
+            character_id: "DBG".to_string(),
+            cfg: icexiv_data::dat::FfxivCfg {
+                screen_width: 1920,
+                screen_height: 1080,
+                screen_mode: 2,
+                ..Default::default()
+            },
+            addon: Default::default(),
+            hotbar: Default::default(),
+            common: Default::default(),
+            keybind: Default::default(),
+            control_mode: ffprofile::ControlMode::KeyboardMouse,
+            control0: None,
+            control1: None,
+            gearset: None,
+            file_timestamps: Default::default(),
+            loaded_at: std::time::SystemTime::now(),
+        });
+        s.live.frame_size = Some((1920, 1080));
+        s.live.is_crafting = false;
+        s.live.last_observation = None;
+        s.config.experimental_cosmic_mission_mode = true;
+        s.live.cosmic_windows_debug = Some(CosmicWindowsDebugSnapshot {
+            mission_board_rect: Some(PixelRect::new(465.0, 219.0, 990.0, 642.0)),
+            mission_board_scale: 1.0,
+            mission_board_detection: Some((0.74, 0.22)),
+            mission_board_confirmed_open: true,
+            notebook_rect: Some(PixelRect::new(591.0, 331.0, 738.0, 417.0)),
+            notebook_scale: 1.0,
+            notebook_reading: Some(WksRecipeNotebookReading {
+                rect: PixelRect::new(591.0, 331.0, 738.0, 417.0),
+                eff_scale: 1.0,
+                title_score: 0.85,
+                n53_divider_verified: true,
+                difficulty: 5600,
+                durability: 60,
+                max_quality: 10800,
+                craftable_count: 2,
+                held_nq: 0,
+                held_hq_or_collectable: 1,
+                material_req_per_craft: Some(1),
+                material_owned_nq: Some(2),
+                material_owned_hq: Some(0),
+                material_self_consistent: true,
+            }),
+            notebook_resolution_tag: Some("U1060".to_string()),
+        });
+
+        let collect_labels = |scene: &overlay::OverlayScene| -> Vec<String> {
+            scene
+                .items
+                .iter()
+                .filter_map(|p| match &p.primitive {
+                    OverlayPrimitive::Label { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. Clean overlay mode: NEVER draws WKSMission / WKSRecipeNotebook debug boxes.
+        s.config.overlay_preset = OverlayPresetMode::Clean;
+        s.config.overlay_layers = OverlayLayerFlags::from_preset(OverlayPresetMode::Clean);
+        let clean_labels = collect_labels(&s.build_live_overlay_scene());
+        assert!(
+            clean_labels
+                .iter()
+                .all(|t| !t.contains("探索任务") && !t.contains("宇宙笔记")),
+            "Clean overlay mode must NOT draw cosmic debug boxes: {clean_labels:?}"
+        );
+
+        // 2. Debug overlay mode while Idle: draws BOTH WKSMission & WKSRecipeNotebook boxes & labels!
+        s.config.overlay_preset = OverlayPresetMode::Debug;
+        s.config.overlay_layers = OverlayLayerFlags::from_preset(OverlayPresetMode::Debug);
+        let debug_labels = collect_labels(&s.build_live_overlay_scene());
+        assert!(
+            debug_labels
+                .iter()
+                .any(|t| t.contains("探索任务") && t.contains("已识别 0.74")),
+            "Debug overlay must show WKSMission detection label: {debug_labels:?}"
+        );
+        assert!(
+            debug_labels.iter().any(|t| t.contains("宇宙笔记")
+                && t.contains("可做 2 / 持有 1")
+                && t.contains("U1060")),
+            "Debug overlay must show WKSRecipeNotebook live reading label: {debug_labels:?}"
+        );
+
+        // 3. Experimental cosmic toggle OFF in Debug mode: draws ZERO cosmic debug boxes.
+        s.config.experimental_cosmic_mission_mode = false;
+        let off_labels = collect_labels(&s.build_live_overlay_scene());
+        assert!(
+            off_labels
+                .iter()
+                .all(|t| !t.contains("探索任务") && !t.contains("宇宙笔记")),
+            "Debug overlay must NOT draw cosmic boxes when experimental mode is OFF: {off_labels:?}"
+        );
     }
 }

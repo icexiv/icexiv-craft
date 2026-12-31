@@ -74,11 +74,13 @@ use crate::local_api_bridge;
 use crate::overlay_builders::{
     CalibrationOffset, DebugOverlayWindowVisibility, ExpertHudRecommendation, ExpertHudSnapshot,
     KeyReadingsInput, build_addon_layout_scene_with_visibility, build_auxiliary_vision_roi_scene,
-    build_craft_sparkline, build_expert_copilot_scene_with_placement, build_key_readings_scene,
-    build_vision_roi_scene, collect_addon_hud_obstacles,
+    build_cosmic_windows_debug_scene, build_craft_sparkline,
+    build_expert_copilot_scene_with_placement, build_key_readings_scene, build_vision_roi_scene,
+    collect_addon_hud_obstacles,
 };
 use crate::runtime::{
-    ExpJobLevelDebouncer, LiveCraftRuntime, RuntimeSamplePayload, RuntimeUpdate, SharedWorkerConfig,
+    CosmicWindowsDebugSnapshot, ExpJobLevelDebouncer, LiveCraftRuntime, RuntimeSamplePayload,
+    RuntimeUpdate, SharedWorkerConfig,
 };
 use crate::sim_sandbox::{
     SimFrameOutput, SimRecipeKind, SimSandbox, SimScene, populate_sim_history_db,
@@ -353,6 +355,7 @@ pub struct LiveCraftView {
     pub material_miracle_max_charges: u8,
     pub cosmic_duty_state: CosmicDutyCraftState,
     pub cosmic_mission: CosmicMissionUiSnapshot,
+    pub cosmic_windows_debug: Option<CosmicWindowsDebugSnapshot>,
     pub duty_action_layout_mode: DutyActionLayoutMode,
     pub step: u16,
     pub condition: CraftCondition,
@@ -413,6 +416,7 @@ impl LiveCraftView {
             material_miracle_max_charges: 0,
             cosmic_duty_state: CosmicDutyCraftState::default(),
             cosmic_mission: CosmicMissionUiSnapshot::default(),
+            cosmic_windows_debug: None,
             duty_action_layout_mode: DutyActionLayoutMode::Dual,
             step: 0,
             condition: CraftCondition::Normal,
@@ -2797,6 +2801,11 @@ impl AppState {
         } else {
             CosmicMissionUiSnapshot::default()
         };
+        self.live.cosmic_windows_debug = if self.config.experimental_cosmic_mission_mode {
+            payload.cosmic_windows_debug.clone()
+        } else {
+            None
+        };
         let prev_frame_size = self.live.frame_size;
         self.live.window_connected = true;
         self.live.window_temporarily_hidden = false;
@@ -4212,6 +4221,17 @@ impl AppState {
             ));
         }
 
+        // 1b. 实验性宇宙探索调试框（仅在调试模式且开启实验性宇宙任务模式、非制作中绘制，简洁模式绝不绘制）
+        if self.config.experimental_cosmic_mission_mode && layers.vision_roi && !synthesis_open {
+            scene.extend_from(build_cosmic_windows_debug_scene(
+                self.dat_snapshot.as_ref(),
+                frame_size,
+                &self.config.roi_calibration,
+                self.live.buffer_to_game_scale,
+                self.live.cosmic_windows_debug.as_ref(),
+            ));
+        }
+
         // 2. 共享关键识别框与实时读数层（简洁模式默认开启，与调试模式完全共用，零重复实现）
         if layers.key_readings {
             let duty_action_recommended = self.live.recommendations.iter().take(2).any(|r| {
@@ -4826,6 +4846,7 @@ impl AppState {
                     self.config.experimental_cosmic_mission_mode = enabled;
                     if !enabled {
                         self.live.cosmic_mission = CosmicMissionUiSnapshot::default();
+                        self.live.cosmic_windows_debug = None;
                     }
                     self.solver_rev = self.solver_rev.wrapping_add(1);
                     self.push_worker_config();
@@ -4838,6 +4859,14 @@ impl AppState {
             }
             Message::FinishCosmicMission => {
                 self.cosmic_mission_finish_seq = self.cosmic_mission_finish_seq.wrapping_add(1);
+                if matches!(
+                    self.live.cosmic_mission.state,
+                    craft_session::CosmicMissionState::ArmedFromMissionBoard { .. }
+                        | craft_session::CosmicMissionState::Completed(_)
+                ) {
+                    self.live.cosmic_mission.state = craft_session::CosmicMissionState::Idle;
+                    self.live.cosmic_mission.directive = None;
+                }
                 self.solver_rev = self.solver_rev.wrapping_add(1);
                 self.push_worker_config();
                 if self.sim_mode
@@ -7050,6 +7079,7 @@ impl AppState {
             material_miracle_max_charges: 0,
             cosmic_duty_state: CosmicDutyCraftState::default(),
             cosmic_mission: CosmicMissionUiSnapshot::default(),
+            cosmic_windows_debug: None,
             duty_action_layout_mode: DutyActionLayoutMode::Dual,
             step: 14,
             condition: CraftCondition::Sturdy,

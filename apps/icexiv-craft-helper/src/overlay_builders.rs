@@ -11,12 +11,16 @@ use overlay::{
     SparklineSeries, StrokeStyle,
 };
 use vision::{
-    ActionDispatch, AnchorPrior, CharacterStatsReading, CharacterWindowRois, ExpBarReading,
-    ExpBarRois, ParameterWidgetRois, SkillDispatchTable, SynthesisObservation, SynthesisWindowRois,
-    ValuePair, WindowCalibration, resolve_hotbar_action,
+    ActionDispatch, AnchorPrior, CharacterStatsReading, CharacterWindowRois, CraftLogReader,
+    CraftLogWindowKind, ExpBarReading, ExpBarRois, ParameterWidgetRois, SkillDispatchTable,
+    SynthesisObservation, SynthesisWindowRois, ValuePair, WKS_MISSION_HEADER_RIGHT_ROI,
+    WKS_MISSION_TITLE_ROI, WKS_NB_N22_DIFFICULTY_ROI, WKS_NB_N25_DURABILITY_ROI,
+    WKS_NB_N30_MAX_QUALITY_ROI, WKS_NB_N34_CRAFTABLE_ROI, WKS_NB_N36_HELD_NQ_ROI,
+    WKS_NB_N43_MAT1_REQ_ROI, WindowCalibration, WksMissionBoardReader, resolve_hotbar_action,
 };
 
 use crate::config::{HudDockSide, HudMode, ResolvedDockSide};
+use crate::runtime::CosmicWindowsDebugSnapshot;
 
 /// 业务图层常量（映射至通用 `overlay::OverlayLayer(u8)` 编号）
 pub const LAYER_ADDON_LAYOUT: OverlayLayer = OverlayLayer::new(0);
@@ -1050,6 +1054,337 @@ pub fn build_auxiliary_vision_roi_scene(
             accent,
             StrokeStyle::Solid,
         );
+    }
+
+    scene
+}
+
+#[inline]
+fn cosmic_logical_sub_rect(
+    origin_x: f32,
+    origin_y: f32,
+    eff_scale: f32,
+    roi: (f32, f32, f32, f32),
+) -> PixelRect {
+    PixelRect::new(
+        origin_x + roi.0 * eff_scale,
+        origin_y + roi.1 * eff_scale,
+        roi.2 * eff_scale,
+        roi.3 * eff_scale,
+    )
+}
+
+fn push_cosmic_debug_roi_box(
+    scene: &mut OverlayScene,
+    rect: PixelRect,
+    label: &str,
+    color: Color,
+    style: StrokeStyle,
+    label_below: bool,
+) {
+    let label_y = if label_below {
+        rect.y + rect.height + 2.0
+    } else {
+        (rect.y - 16.5).max(2.0)
+    };
+    scene.push(
+        LAYER_VISION_ROIS,
+        OverlayPrimitive::Rect {
+            space: CoordSpace::WindowFramePixel,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            // Keep inner ROI transparent (fill: None) to avoid capture bleed even in GDI fallback.
+            fill: None,
+            stroke: Some((color.with_alpha(230), 1.5, style)),
+            radius: 2.0,
+        },
+    );
+    scene.push(
+        LAYER_VISION_ROIS,
+        OverlayPrimitive::Label {
+            space: CoordSpace::WindowFramePixel,
+            x: rect.x,
+            y: label_y,
+            text: label.to_string(),
+            text_color: color,
+            bg_color: Color::LABEL_BG,
+            font_size: 10.5,
+            padding: (3.5, 1.5),
+            radius: 2.5,
+        },
+    );
+}
+
+/// 在调试浮层（`LAYER_VISION_ROIS`）上实时绘制宇宙探索 `WKSMission`（探索任务）与
+/// `WKSRecipeNotebook`（宇宙制作笔记）的投影外框、标题/关键子 ROI 框和实时识别状态标签。
+///
+/// 仅在开启「悬浮浮层 → 调试」且 `experimental_cosmic_mission_mode == true`、非制作中调用；
+/// 简洁模式绝不绘制这些调试框。
+pub fn build_cosmic_windows_debug_scene(
+    snapshot: Option<&DatSnapshot>,
+    frame_size: (u32, u32),
+    calibration: &CalibrationOffset,
+    buffer_to_game_scale: f32,
+    debug_snap: Option<&CosmicWindowsDebugSnapshot>,
+) -> OverlayScene {
+    let mut scene = OverlayScene::new();
+
+    // 1. `WKSMission`（探索任务）投影外框 + 标题/右栏子 ROI + 实时状态标签
+    let mission_proj = debug_snap
+        .and_then(|d| {
+            d.mission_board_rect
+                .map(|r| (r, d.mission_board_scale.max(0.1)))
+        })
+        .or_else(|| {
+            snapshot.and_then(|snap| {
+                WksMissionBoardReader::from_profile_snapshot(
+                    snap,
+                    *calibration,
+                    buffer_to_game_scale,
+                )
+                .project_window_rect(frame_size.0, frame_size.1)
+                .map(|(r, _, s)| (r, s))
+            })
+        });
+
+    if let Some((rect, scale)) = mission_proj {
+        let detection = debug_snap.and_then(|d| d.mission_board_detection);
+        let confirmed_open = debug_snap.is_some_and(|d| d.mission_board_confirmed_open);
+        let detected = detection.is_some();
+        let (color, stroke_w, stroke_style) = if detected {
+            (Color::GREEN, 2.0, StrokeStyle::Solid)
+        } else {
+            (
+                Color::rgb(138, 174, 248),
+                1.6,
+                StrokeStyle::Dashed {
+                    dash: 6.0,
+                    gap: 4.0,
+                },
+            )
+        };
+
+        scene.push(
+            LAYER_VISION_ROIS,
+            OverlayPrimitive::Rect {
+                space: CoordSpace::WindowFramePixel,
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                fill: None,
+                stroke: Some((color.with_alpha(225), stroke_w, stroke_style)),
+                radius: 3.0,
+            },
+        );
+        let status_label = match detection {
+            Some((score, _margin)) if confirmed_open => {
+                format!("探索任务 · 已识别 {score:.2} [已确认]")
+            }
+            Some((score, _margin)) => format!("探索任务 · 已识别 {score:.2}"),
+            None => format!("探索任务 · 未命中 · scale {scale:.2}"),
+        };
+        scene.push(
+            LAYER_VISION_ROIS,
+            OverlayPrimitive::Label {
+                space: CoordSpace::WindowFramePixel,
+                x: rect.x + 4.0,
+                y: (rect.y - 20.0).max(2.0),
+                text: status_label,
+                text_color: color,
+                bg_color: Color::LABEL_BG,
+                font_size: 11.5,
+                padding: (5.0, 2.0),
+                radius: 3.0,
+            },
+        );
+
+        let sub_style = if detected {
+            StrokeStyle::Solid
+        } else {
+            StrokeStyle::Dashed {
+                dash: 4.0,
+                gap: 3.0,
+            }
+        };
+        push_cosmic_debug_roi_box(
+            &mut scene,
+            cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_MISSION_TITLE_ROI),
+            "标题: 探索任务",
+            color,
+            sub_style,
+            true,
+        );
+        push_cosmic_debug_roi_box(
+            &mut scene,
+            cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_MISSION_HEADER_RIGHT_ROI),
+            "右栏校验",
+            color,
+            StrokeStyle::Dashed {
+                dash: 4.0,
+                gap: 3.0,
+            },
+            true,
+        );
+    }
+
+    // 2. `WKSRecipeNotebook`（宇宙制作笔记）投影外框 + 标题/关键子 ROI + 实时状态标签
+    let notebook_proj = debug_snap
+        .and_then(|d| d.notebook_rect.map(|r| (r, d.notebook_scale.max(0.1))))
+        .or_else(|| {
+            snapshot.and_then(|snap| {
+                CraftLogReader::from_profile_snapshot(snap, *calibration, buffer_to_game_scale)
+                    .project_window_rect(
+                        CraftLogWindowKind::WKSRecipeNotebook,
+                        frame_size.0,
+                        frame_size.1,
+                    )
+                    .map(|(r, _, s)| (r, s))
+            })
+        });
+
+    if let Some((rect, scale)) = notebook_proj {
+        let nb_reading = debug_snap.and_then(|d| d.notebook_reading);
+        let nb_tag = debug_snap.and_then(|d| d.notebook_resolution_tag.as_deref());
+        let detected = nb_reading.is_some();
+        let (color, stroke_w, stroke_style) = if detected {
+            (Color::CYAN, 2.0, StrokeStyle::Solid)
+        } else {
+            (
+                Color::rgb(176, 152, 240),
+                1.6,
+                StrokeStyle::Dashed {
+                    dash: 6.0,
+                    gap: 4.0,
+                },
+            )
+        };
+
+        scene.push(
+            LAYER_VISION_ROIS,
+            OverlayPrimitive::Rect {
+                space: CoordSpace::WindowFramePixel,
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                fill: None,
+                stroke: Some((color.with_alpha(225), stroke_w, stroke_style)),
+                radius: 3.0,
+            },
+        );
+        let status_label = if let Some(nb) = nb_reading {
+            let held = nb.held_nq.saturating_add(nb.held_hq_or_collectable);
+            let tag_suffix = nb_tag.map(|t| format!(" · {t}")).unwrap_or_default();
+            format!(
+                "宇宙笔记 · 可做 {} / 持有 {}{tag_suffix}",
+                nb.craftable_count, held
+            )
+        } else {
+            format!("宇宙笔记 · 未命中 · scale {scale:.2}")
+        };
+        scene.push(
+            LAYER_VISION_ROIS,
+            OverlayPrimitive::Label {
+                space: CoordSpace::WindowFramePixel,
+                x: rect.x + 4.0,
+                y: (rect.y - 20.0).max(2.0),
+                text: status_label,
+                text_color: color,
+                bg_color: Color::LABEL_BG,
+                font_size: 11.5,
+                padding: (5.0, 2.0),
+                radius: 3.0,
+            },
+        );
+
+        let sub_style = if detected {
+            StrokeStyle::Solid
+        } else {
+            StrokeStyle::Dashed {
+                dash: 4.0,
+                gap: 3.0,
+            }
+        };
+        push_cosmic_debug_roi_box(
+            &mut scene,
+            cosmic_logical_sub_rect(rect.x, rect.y, scale, (6.0, 4.0, 210.0, 32.0)),
+            "标题: 宇宙制作笔记",
+            color,
+            sub_style,
+            true,
+        );
+        if let Some(nb) = nb_reading {
+            push_cosmic_debug_roi_box(
+                &mut scene,
+                cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_NB_N22_DIFFICULTY_ROI),
+                &format!("进展 {}", nb.difficulty),
+                Color::GREEN,
+                StrokeStyle::Solid,
+                false,
+            );
+            push_cosmic_debug_roi_box(
+                &mut scene,
+                cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_NB_N25_DURABILITY_ROI),
+                &format!("耐久 {}", nb.durability),
+                Color::CYAN,
+                StrokeStyle::Solid,
+                true,
+            );
+            push_cosmic_debug_roi_box(
+                &mut scene,
+                cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_NB_N30_MAX_QUALITY_ROI),
+                &format!("品质 {}", nb.max_quality),
+                Color::VIOLET,
+                StrokeStyle::Solid,
+                false,
+            );
+            push_cosmic_debug_roi_box(
+                &mut scene,
+                cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_NB_N34_CRAFTABLE_ROI),
+                &format!("可做 {}", nb.craftable_count),
+                Color::AMBER,
+                StrokeStyle::Solid,
+                true,
+            );
+            push_cosmic_debug_roi_box(
+                &mut scene,
+                cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_NB_N36_HELD_NQ_ROI),
+                &format!("持有 {}/{}", nb.held_nq, nb.held_hq_or_collectable),
+                Color::rgb(206, 168, 255),
+                StrokeStyle::Solid,
+                true,
+            );
+            let req_lbl = nb
+                .material_req_per_craft
+                .map(|r| format!("单耗 {r}"))
+                .unwrap_or_else(|| "ROI: 单耗".to_string());
+            push_cosmic_debug_roi_box(
+                &mut scene,
+                cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_NB_N43_MAT1_REQ_ROI),
+                &req_lbl,
+                color,
+                StrokeStyle::Dashed {
+                    dash: 4.0,
+                    gap: 3.0,
+                },
+                true,
+            );
+        } else {
+            push_cosmic_debug_roi_box(
+                &mut scene,
+                cosmic_logical_sub_rect(rect.x, rect.y, scale, WKS_NB_N34_CRAFTABLE_ROI),
+                "ROI: 可制作数量",
+                color,
+                StrokeStyle::Dashed {
+                    dash: 4.0,
+                    gap: 3.0,
+                },
+                true,
+            );
+        }
     }
 
     scene

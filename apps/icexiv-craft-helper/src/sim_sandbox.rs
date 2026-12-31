@@ -1302,6 +1302,7 @@ impl SimSandbox {
             } else {
                 CosmicMissionUiSnapshot::default()
             },
+            cosmic_windows_debug: None,
             duty_action_layout_mode: ffprofile::DutyActionLayoutMode::Dual,
             step: st.step,
             condition: st.condition,

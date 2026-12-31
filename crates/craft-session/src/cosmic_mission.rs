@@ -609,8 +609,24 @@ impl CosmicMissionState {
     pub fn should_show_strip(&self) -> bool {
         matches!(
             self,
-            Self::Active(_) | Self::FallbackSingleCraft { .. } | Self::Completed(_)
+            Self::ArmedFromMissionBoard { .. }
+                | Self::Active(_)
+                | Self::FallbackSingleCraft { .. }
+                | Self::Completed(_)
         )
+    }
+
+    /// Remaining seconds in the `ArmedFromMissionBoard` fresh-start window at `now_ms`,
+    /// or `None` when not currently armed.
+    pub fn armed_remaining_secs(&self, now_ms: u64) -> Option<u64> {
+        match self {
+            Self::ArmedFromMissionBoard { armed_at_ms } => {
+                let elapsed = now_ms.saturating_sub(*armed_at_ms);
+                let rem_ms = COSMIC_MISSION_BOARD_ARM_TTL_MS.saturating_sub(elapsed);
+                Some(rem_ms.div_ceil(1_000))
+            }
+            _ => None,
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -669,6 +685,9 @@ impl CosmicCraftDirective {
 /// Input events fed into [`CosmicMissionMachine::handle_input`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CosmicMissionInput {
+    /// 2-frame debounced `WKSMission` (mission board) is confirmed open.
+    /// Clears any stale `ArmedFromMissionBoard` countdown until the board closes again.
+    MissionBoardOpened,
     /// 2-frame debounced `WKSMission` (mission board) transitioned from open -> closed.
     MissionBoardClosed { now_ms: u64 },
     /// Opportunistic `WKSRecipeNotebook` reading observed while out of craft.
@@ -856,6 +875,11 @@ impl CosmicMissionMachine {
             CosmicMissionInput::NonCosmicCraftOpened { now_ms } => {
                 self.archive_active(now_ms, false);
                 self.state = CosmicMissionState::Idle;
+            }
+            CosmicMissionInput::MissionBoardOpened => {
+                if matches!(self.state, CosmicMissionState::ArmedFromMissionBoard { .. }) {
+                    self.state = CosmicMissionState::Idle;
+                }
             }
             CosmicMissionInput::MissionBoardClosed { now_ms } => {
                 self.archive_active(now_ms, false);

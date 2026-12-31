@@ -19,7 +19,7 @@ use craft_rl::{
 use craft_session::{
     ActionConfidence, CosmicCraftDirective, CosmicCraftOutcome, CosmicDutyActionKind,
     CosmicDutyCraftState, CosmicMissionInput, CosmicMissionMachine, CosmicMissionUiSnapshot,
-    CosmicNotebookObservation, CraftSessionMachine, DutyActionDisambiguationHint,
+    CosmicNotebookObservation, CosmicRecipeRole, CraftSessionMachine, DutyActionDisambiguationHint,
     EfficiencyCalibrationAlert, ExpertStateTracker, LimitsDecision, RecipeCollisionInfo,
     RecipeDatabase, RecipeDisambiguationHints, RecipeLimitsStabilizer, SESSION_CLOSED_CLEAR_STREAK,
     SESSION_REOPEN_CHANGE_CONFIRM_STREAK, SESSION_REOPEN_OPENING_CONFIRM_STREAK, SessionInput,
@@ -44,7 +44,7 @@ use rl_models::ActiveModelStore;
 use telemetry::{unix_now_secs, unix_timestamp_ms};
 use vision::{
     CharacterStatsReader, CharacterStatsReading, ConditionClassification, CraftLogReader,
-    CraftingBuffKind, DutyActionIconKind, DutySteadyHandObservation,
+    CraftLogWindowKind, CraftingBuffKind, DutyActionIconKind, DutySteadyHandObservation,
     DutySteadyHandObservationSource, ExpBarReader, ExpBarReading, HotbarGcdDetector,
     HotbarGcdReading, HotbarSpecialistAvailabilityDetector, HotbarSpecialistReading,
     IconAvailabilityConfig, IconAvailabilityState, RECIPE_TITLE_HIGH_CONF_MARGIN,
@@ -295,6 +295,45 @@ pub struct SharedWorkerConfig {
     pub local_api: Option<Arc<LocalApiServer>>,
 }
 
+/// Real-time out-of-craft detection diagnostics for `WKSMission` and `WKSRecipeNotebook`
+/// (populated only when `experimental_cosmic_mission_mode == true` for Debug Overlay rendering).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CosmicWindowsDebugSnapshot {
+    pub mission_board_rect: Option<PixelRect>,
+    pub mission_board_scale: f32,
+    pub mission_board_detection: Option<(f32, f32)>,
+    pub mission_board_confirmed_open: bool,
+    pub notebook_rect: Option<PixelRect>,
+    pub notebook_scale: f32,
+    pub notebook_reading: Option<WksRecipeNotebookReading>,
+    pub notebook_resolution_tag: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CosmicNotebookLogState {
+    #[default]
+    Absent,
+    Matched {
+        mission_id: u16,
+        recipe_id: u32,
+        craftable: u16,
+        held: u16,
+    },
+    Ambiguous {
+        difficulty: u32,
+        durability: u16,
+        max_quality: u32,
+        craftable: u16,
+        candidate_missions: usize,
+    },
+    Unmatched {
+        difficulty: u32,
+        durability: u16,
+        max_quality: u32,
+        craftable: u16,
+    },
+}
+
 /// Complete sampled frame + tracker + solver payload emitted by the background worker.
 #[derive(Debug, Clone)]
 pub struct RuntimeSamplePayload {
@@ -321,6 +360,7 @@ pub struct RuntimeSamplePayload {
     pub duty_steady_hand: Option<DutySteadyHandObservation>,
     pub cosmic_duty_state: CosmicDutyCraftState,
     pub cosmic_mission_snapshot: CosmicMissionUiSnapshot,
+    pub cosmic_windows_debug: Option<CosmicWindowsDebugSnapshot>,
     /// True once a real recipe has been pinned or identified from live observation limits
     /// (prevents cold-start placeholder specs from ever leaking into solver or UI).
     pub recipe_identified: bool,
@@ -589,6 +629,11 @@ pub struct LiveCopilotPipeline {
     last_cosmic_mission_finish_seq: u64,
     cosmic_craft_opened_announced: bool,
     cosmic_craft_opened_ms: u64,
+    cosmic_craft_opened_recipe_id: Option<u32>,
+    cosmic_pre_craft_open_snapshot: Option<CosmicMissionMachine>,
+    cosmic_craft_open_defer_frames: u8,
+    cosmic_craft_open_first_seen_ms: Option<u64>,
+    last_cosmic_notebook_log_state: CosmicNotebookLogState,
     specialist_debouncer: SpecialistAvailabilityDebouncer,
     need_specialist_baseline_reset: bool,
     stop_flag: Option<Arc<AtomicBool>>,
@@ -644,6 +689,11 @@ impl LiveCopilotPipeline {
             last_cosmic_mission_finish_seq: 0,
             cosmic_craft_opened_announced: false,
             cosmic_craft_opened_ms: 0,
+            cosmic_craft_opened_recipe_id: None,
+            cosmic_pre_craft_open_snapshot: None,
+            cosmic_craft_open_defer_frames: 0,
+            cosmic_craft_open_first_seen_ms: None,
+            last_cosmic_notebook_log_state: CosmicNotebookLogState::Absent,
             specialist_debouncer: SpecialistAvailabilityDebouncer::default(),
             need_specialist_baseline_reset: false,
             stop_flag: None,
@@ -694,15 +744,55 @@ impl LiveCopilotPipeline {
         true
     }
 
+    fn reset_cosmic_craft_open_tracking(&mut self) {
+        self.cosmic_craft_opened_announced = false;
+        self.cosmic_craft_opened_recipe_id = None;
+        self.cosmic_pre_craft_open_snapshot = None;
+        self.cosmic_craft_open_defer_frames = 0;
+        self.cosmic_craft_open_first_seen_ms = None;
+    }
+
+    fn has_pending_cosmic_disambiguation(
+        &self,
+        spec: &ExpertRecipeSpec,
+        db: &RecipeDatabase,
+    ) -> bool {
+        if self.last_used_pinned_spec {
+            return false;
+        }
+        let Some(ref col) = self.locked_recipe_collision else {
+            return false;
+        };
+        if col.matched_count <= 1 {
+            return false;
+        }
+        let name_pending =
+            col.distinct_candidate_names.len() > 1 && self.locked_recipe_name_hint.is_none();
+        let duty_pending = col.has_duty_action_ambiguity && self.locked_duty_action_hint.is_none();
+        if !name_pending && !duty_pending {
+            return false;
+        }
+        spec.recipe_id
+            .is_some_and(|rid| db.cosmic_mission_for_recipe(rid).is_some())
+            || col.any_candidate_has_duty_charges
+            || matches!(
+                self.cosmic_mission.state(),
+                craft_session::CosmicMissionState::ArmedFromMissionBoard { .. }
+                    | craft_session::CosmicMissionState::Active(_)
+            )
+    }
+
     /// Out-of-craft Cosmic Exploration vision hook (invoked ONLY when
     /// `experimental_cosmic_mission_mode == true` AND `!synthesis_window_open`, zero in-craft cost).
+    ///
+    /// Returns an optional short status tag for `WKSRecipeNotebook` resolution (used by Debug Overlay).
     pub fn ingest_cosmic_out_of_craft(
         &mut self,
         mission_board_open: bool,
         notebook: Option<&WksRecipeNotebookReading>,
         job: DoHJob,
         now_ms: u64,
-    ) {
+    ) -> Option<String> {
         let db = RecipeDatabase::global();
         let was_board_open = self.cosmic_mission_board_debouncer.is_confirmed_open();
         let closed_edge = self
@@ -712,6 +802,18 @@ impl LiveCopilotPipeline {
         if !was_board_open && is_board_open {
             tracing::info!("WKSMission board confirmed open (2-frame debounce)");
         }
+        if is_board_open
+            && matches!(
+                self.cosmic_mission.state(),
+                craft_session::CosmicMissionState::ArmedFromMissionBoard { .. }
+            )
+        {
+            self.cosmic_mission
+                .handle_input(CosmicMissionInput::MissionBoardOpened, &db);
+            tracing::info!(
+                "WKSMission board reopened while armed; cleared stale armed timer until board closes"
+            );
+        }
         if closed_edge {
             self.cosmic_mission
                 .handle_input(CosmicMissionInput::MissionBoardClosed { now_ms }, &db);
@@ -720,31 +822,87 @@ impl LiveCopilotPipeline {
                 "WKSMission board closed; armed fresh-start window"
             );
         }
+
+        let mut notebook_resolution_tag: Option<String> = None;
         if let Some(nb) = notebook {
-            if let Some(obs) = resolve_cosmic_notebook_observation(nb, job, &db) {
-                let prev_disc = std::mem::discriminant(self.cosmic_mission.state());
-                self.cosmic_mission
-                    .handle_input(CosmicMissionInput::NotebookObserved { obs, now_ms }, &db);
-                if std::mem::discriminant(self.cosmic_mission.state()) != prev_disc {
-                    tracing::info!(
-                        mission_id = obs.mission_id,
-                        recipe_id = obs.recipe_id,
-                        craftable = obs.craftable_count,
-                        held = obs.total_held(),
-                        next_state = ?cosmic_mission_state_tag(self.cosmic_mission.state()),
-                        "cosmic mission state updated from WKSRecipeNotebook"
-                    );
+            let active_mission_id = self.cosmic_mission.state().active().map(|m| m.mission_id);
+            match resolve_cosmic_notebook_observation_detailed(nb, job, &db, active_mission_id) {
+                CosmicNotebookResolveOutcome::Matched(obs) => {
+                    notebook_resolution_tag = Some(format!("U{}", obs.mission_id));
+                    let prev_disc = std::mem::discriminant(self.cosmic_mission.state());
+                    self.cosmic_mission
+                        .handle_input(CosmicMissionInput::NotebookObserved { obs, now_ms }, &db);
+                    let next_log = CosmicNotebookLogState::Matched {
+                        mission_id: obs.mission_id,
+                        recipe_id: obs.recipe_id,
+                        craftable: obs.craftable_count,
+                        held: obs.total_held(),
+                    };
+                    if std::mem::discriminant(self.cosmic_mission.state()) != prev_disc
+                        || self.last_cosmic_notebook_log_state != next_log
+                    {
+                        self.last_cosmic_notebook_log_state = next_log;
+                        tracing::info!(
+                            mission_id = obs.mission_id,
+                            recipe_id = obs.recipe_id,
+                            craftable = obs.craftable_count,
+                            held = obs.total_held(),
+                            req_per_craft = ?obs.material_req_per_craft,
+                            next_state = ?cosmic_mission_state_tag(self.cosmic_mission.state()),
+                            "WKSRecipeNotebook matched Cosmic mission"
+                        );
+                    }
                 }
-            } else {
-                tracing::debug!(
-                    difficulty = nb.difficulty,
-                    durability = nb.durability,
-                    max_quality = nb.max_quality,
-                    craftable = nb.craftable_count,
-                    "WKSRecipeNotebook reading ambiguous across Cosmic missions; relying on WKSMission arming"
-                );
+                CosmicNotebookResolveOutcome::Ambiguous { candidate_missions } => {
+                    notebook_resolution_tag = Some(format!("撞重({candidate_missions})"));
+                    let next_log = CosmicNotebookLogState::Ambiguous {
+                        difficulty: nb.difficulty,
+                        durability: nb.durability,
+                        max_quality: nb.max_quality,
+                        craftable: nb.craftable_count,
+                        candidate_missions,
+                    };
+                    if self.last_cosmic_notebook_log_state != next_log {
+                        self.last_cosmic_notebook_log_state = next_log;
+                        tracing::info!(
+                            job = ?job,
+                            difficulty = nb.difficulty,
+                            durability = nb.durability,
+                            max_quality = nb.max_quality,
+                            craftable = nb.craftable_count,
+                            held_nq = nb.held_nq,
+                            held_hq_or_collectable = nb.held_hq_or_collectable,
+                            req_per_craft = ?nb.material_req_per_craft,
+                            candidate_missions,
+                            "WKSRecipeNotebook reading ambiguous across Cosmic missions; relying on WKSMission arming"
+                        );
+                    }
+                }
+                CosmicNotebookResolveOutcome::Unmatched => {
+                    notebook_resolution_tag = Some("未匹配任务".to_string());
+                    let next_log = CosmicNotebookLogState::Unmatched {
+                        difficulty: nb.difficulty,
+                        durability: nb.durability,
+                        max_quality: nb.max_quality,
+                        craftable: nb.craftable_count,
+                    };
+                    if self.last_cosmic_notebook_log_state != next_log {
+                        self.last_cosmic_notebook_log_state = next_log;
+                        tracing::info!(
+                            job = ?job,
+                            difficulty = nb.difficulty,
+                            durability = nb.durability,
+                            max_quality = nb.max_quality,
+                            craftable = nb.craftable_count,
+                            "WKSRecipeNotebook reading did not match any Cosmic mission"
+                        );
+                    }
+                }
             }
+        } else {
+            self.last_cosmic_notebook_log_state = CosmicNotebookLogState::Absent;
         }
+
         let prev_armed = matches!(
             self.cosmic_mission.state(),
             craft_session::CosmicMissionState::ArmedFromMissionBoard { .. }
@@ -759,6 +917,7 @@ impl LiveCopilotPipeline {
         {
             tracing::info!("WKSMission armed fresh-start window expired back to Idle");
         }
+        notebook_resolution_tag
     }
 
     fn build_cosmic_mission_ui_snapshot(
@@ -820,7 +979,7 @@ impl LiveCopilotPipeline {
                         &db,
                     );
                 }
-                self.cosmic_craft_opened_announced = false;
+                self.reset_cosmic_craft_open_tracking();
             }
         }
     }
@@ -1143,7 +1302,8 @@ impl LiveCopilotPipeline {
         self.locked_recipe_lookup = None;
         self.clear_recipe_disambiguation();
         self.clear_cosmic_duty_budget();
-        self.cosmic_craft_opened_announced = false;
+        self.reset_cosmic_craft_open_tracking();
+        self.last_cosmic_notebook_log_state = CosmicNotebookLogState::Absent;
         self.session_observed_max_cp = None;
         reset_observed_cp_debounce();
         self.last_used_pinned_spec = false;
@@ -1522,7 +1682,7 @@ impl LiveCopilotPipeline {
             if tr.snapshot.finished_session.is_some() {
                 preflight_finished_session = tr.snapshot.finished_session;
             }
-            self.cosmic_craft_opened_announced = false;
+            self.reset_cosmic_craft_open_tracking();
             forced_resolve = true;
             session_reset_this_frame = true;
         }
@@ -1533,7 +1693,8 @@ impl LiveCopilotPipeline {
                 self.cosmic_mission
                     .handle_input(CosmicMissionInput::Reset, &db);
                 self.cosmic_mission_board_debouncer.reset();
-                self.cosmic_craft_opened_announced = false;
+                self.reset_cosmic_craft_open_tracking();
+                self.last_cosmic_notebook_log_state = CosmicNotebookLogState::Absent;
                 self.last_experimental_cosmic_mode = false;
                 self.reset_solver_search_cache();
                 self.cached_solve = None;
@@ -1544,7 +1705,7 @@ impl LiveCopilotPipeline {
         } else {
             if !self.last_experimental_cosmic_mode {
                 self.last_experimental_cosmic_mode = true;
-                self.cosmic_craft_opened_announced = false;
+                self.reset_cosmic_craft_open_tracking();
                 self.last_solve_cfg_sig = None;
                 forced_resolve = true;
             }
@@ -1611,6 +1772,7 @@ impl LiveCopilotPipeline {
                 cosmic_duty_state: self.cosmic_duty_state,
                 cosmic_mission_snapshot: self
                     .build_cosmic_mission_ui_snapshot(cfg.experimental_cosmic_mission_mode, ts_ms),
+                cosmic_windows_debug: None,
                 recipe_identified: self.recipe_initialized,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
@@ -1726,7 +1888,7 @@ impl LiveCopilotPipeline {
             if cfg.experimental_cosmic_mission_mode {
                 self.apply_cosmic_mission_finalized_ops(&persist_ops, ts_ms);
                 if tr.snapshot.phase == SessionPhase::Idle {
-                    self.cosmic_craft_opened_announced = false;
+                    self.reset_cosmic_craft_open_tracking();
                 }
             }
 
@@ -1751,6 +1913,7 @@ impl LiveCopilotPipeline {
                 cosmic_duty_state: self.cosmic_duty_state,
                 cosmic_mission_snapshot: self
                     .build_cosmic_mission_ui_snapshot(cfg.experimental_cosmic_mission_mode, ts_ms),
+                cosmic_windows_debug: None,
                 recipe_identified: self.recipe_initialized,
                 spec: self.tracker.spec().clone(),
                 tracked_state: tracked_state_out,
@@ -1952,6 +2115,7 @@ impl LiveCopilotPipeline {
                             cfg.experimental_cosmic_mission_mode,
                             ts_ms,
                         ),
+                        cosmic_windows_debug: None,
                         recipe_identified: self.recipe_initialized,
                         spec: self.tracker.spec().clone(),
                         tracked_state: *self.tracker.state(),
@@ -2032,6 +2196,7 @@ impl LiveCopilotPipeline {
                 cosmic_duty_state: self.cosmic_duty_state,
                 cosmic_mission_snapshot: self
                     .build_cosmic_mission_ui_snapshot(cfg.experimental_cosmic_mission_mode, ts_ms),
+                cosmic_windows_debug: None,
                 recipe_identified: self.recipe_initialized,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
@@ -2355,6 +2520,7 @@ impl LiveCopilotPipeline {
                 cosmic_duty_state: CosmicDutyCraftState::default(),
                 cosmic_mission_snapshot: self
                     .build_cosmic_mission_ui_snapshot(cfg.experimental_cosmic_mission_mode, ts_ms),
+                cosmic_windows_debug: None,
                 recipe_identified: false,
                 spec: self.tracker.spec().clone(),
                 tracked_state: *self.tracker.state(),
@@ -2915,6 +3081,7 @@ impl LiveCopilotPipeline {
                 cfg.cosmic_duty_limit_enabled,
                 cfg.cosmic_duty_per_craft_limit,
             );
+            self.reset_cosmic_craft_open_tracking();
             self.reset_specialist_availability_state(true);
             state_changed = true;
         }
@@ -2968,13 +3135,56 @@ impl LiveCopilotPipeline {
             if self.recipe_initialized {
                 let spec_ref = self.tracker.spec();
                 let st_ref = self.tracker.state();
-                if !self.cosmic_craft_opened_announced {
+                let is_opening_step1 = st_ref.step <= 1 && st_ref.progress == 0;
+                if !is_opening_step1 {
+                    self.cosmic_pre_craft_open_snapshot = None;
+                    self.cosmic_craft_open_defer_frames = 0;
+                    self.cosmic_craft_open_first_seen_ms = None;
+                }
+
+                // If `CraftOpened` already ran on an earlier Step #1 frame with a pre-disambiguation
+                // `recipe_id` and 2-frame N47 / `_ActionContents` disambiguation just changed
+                // `spec.recipe_id`, restore the pre-open CosmicMissionMachine snapshot and re-run
+                // `CraftOpened` cleanly with the resolved `recipe_id`.
+                if self.cosmic_craft_opened_announced
+                    && is_opening_step1
+                    && spec_ref.recipe_id != self.cosmic_craft_opened_recipe_id
+                    && let Some(ref pre_open_snapshot) = self.cosmic_pre_craft_open_snapshot
+                {
+                    tracing::info!(
+                        prev_recipe_id = ?self.cosmic_craft_opened_recipe_id,
+                        next_recipe_id = ?spec_ref.recipe_id,
+                        "cosmic mission re-evaluating CraftOpened after Step #1 recipe disambiguation"
+                    );
+                    self.cosmic_mission = pre_open_snapshot.clone();
+                    self.cosmic_craft_opened_announced = false;
+                    self.last_solve_cfg_sig = None;
+                    forced_resolve = true;
+                }
+
+                let should_defer_open = !self.cosmic_craft_opened_announced
+                    && is_opening_step1
+                    && self.cosmic_craft_open_defer_frames < 2
+                    && self.has_pending_cosmic_disambiguation(spec_ref, &db);
+
+                if should_defer_open {
+                    if self.cosmic_craft_open_first_seen_ms.is_none() {
+                        self.cosmic_craft_open_first_seen_ms = Some(ts_ms);
+                    }
+                    self.cosmic_craft_open_defer_frames =
+                        self.cosmic_craft_open_defer_frames.saturating_add(1);
+                } else if !self.cosmic_craft_opened_announced {
+                    if is_opening_step1 && self.cosmic_pre_craft_open_snapshot.is_none() {
+                        self.cosmic_pre_craft_open_snapshot = Some(self.cosmic_mission.clone());
+                    }
+                    let open_ts_ms = self.cosmic_craft_open_first_seen_ms.unwrap_or(ts_ms);
                     self.cosmic_craft_opened_announced = true;
-                    self.cosmic_craft_opened_ms = ts_ms;
+                    self.cosmic_craft_opened_ms = open_ts_ms;
+                    self.cosmic_craft_opened_recipe_id = spec_ref.recipe_id;
+                    self.cosmic_craft_open_defer_frames = 0;
                     if let Some(rid) = spec_ref.recipe_id
                         && db.cosmic_mission_for_recipe(rid).is_some()
                     {
-                        let is_opening_step1 = st_ref.step <= 1 && st_ref.progress == 0;
                         let prev_tag = cosmic_mission_state_tag(self.cosmic_mission.state());
                         self.cosmic_mission.handle_input(
                             CosmicMissionInput::CraftOpened {
@@ -2984,7 +3194,7 @@ impl LiveCopilotPipeline {
                                 observed_duty_charges: self
                                     .cosmic_duty_state
                                     .observed_pool_remaining,
-                                now_ms: ts_ms,
+                                now_ms: open_ts_ms,
                             },
                             &db,
                         );
@@ -3020,12 +3230,14 @@ impl LiveCopilotPipeline {
                         }
                     } else {
                         self.cosmic_mission.handle_input(
-                            CosmicMissionInput::NonCosmicCraftOpened { now_ms: ts_ms },
+                            CosmicMissionInput::NonCosmicCraftOpened { now_ms: open_ts_ms },
                             &db,
                         );
                     }
                 }
-                if let Some(kind) = self.cosmic_duty_state.action_kind {
+                if self.cosmic_craft_opened_announced
+                    && let Some(kind) = self.cosmic_duty_state.action_kind
+                {
                     self.cosmic_mission.handle_input(
                         CosmicMissionInput::CraftDutyUsed {
                             kind,
@@ -3036,7 +3248,9 @@ impl LiveCopilotPipeline {
                         &db,
                     );
                 }
-                if let Some(rid) = spec_ref.recipe_id {
+                if self.cosmic_craft_opened_announced
+                    && let Some(rid) = spec_ref.recipe_id
+                {
                     self.cosmic_mission
                         .craft_directive(rid, spec_ref.max_quality, ts_ms)
                 } else {
@@ -3341,6 +3555,7 @@ impl LiveCopilotPipeline {
             cosmic_duty_state: self.cosmic_duty_state,
             cosmic_mission_snapshot: self
                 .build_cosmic_mission_ui_snapshot(cfg.experimental_cosmic_mission_mode, ts_ms),
+            cosmic_windows_debug: None,
             recipe_identified: self.recipe_initialized,
             spec: sp,
             tracked_state: st,
@@ -3407,6 +3622,7 @@ impl LiveCopilotPipeline {
                 self.last_experimental_cosmic_mode,
                 unix_timestamp_ms(),
             ),
+            cosmic_windows_debug: None,
             recipe_identified: self.recipe_initialized,
             spec: self.tracker.spec().clone(),
             tracked_state: *self.tracker.state(),
@@ -5164,12 +5380,15 @@ fn run_worker_loop(
         // or while Synthesis is open!
         let mut wks_notebook_detected_open = false;
         let mut wks_board_detected_open = false;
+        let mut cosmic_windows_debug: Option<CosmicWindowsDebugSnapshot> = None;
         if cfg.experimental_cosmic_mission_mode {
             if !synthesis_window_open {
                 wks_mission_board_reader.set_calibration(cfg.calibration);
                 wks_mission_board_reader.set_buffer_to_game_scale(buffer_to_game_scale);
                 craft_log_reader.set_calibration(cfg.calibration);
                 craft_log_reader.set_buffer_to_game_scale(buffer_to_game_scale);
+                let board_proj =
+                    wks_mission_board_reader.project_window_rect(frame_size.0, frame_size.1);
                 let board_det = wks_mission_board_reader.detect_open(&captured.image);
                 wks_board_detected_open = board_det.is_some();
                 if let Some(det) = board_det
@@ -5186,15 +5405,38 @@ fn run_worker_loop(
                         "WKSMission board candidate frame detected"
                     );
                 }
+                let nb_proj = craft_log_reader.project_window_rect(
+                    CraftLogWindowKind::WKSRecipeNotebook,
+                    frame_size.0,
+                    frame_size.1,
+                );
                 let nb_reading =
                     WksRecipeNotebookReader::detect_and_read(&craft_log_reader, &captured.image);
                 wks_notebook_detected_open = nb_reading.is_some();
-                pipeline.ingest_cosmic_out_of_craft(
+                let nb_resolution_tag = pipeline.ingest_cosmic_out_of_craft(
                     wks_board_detected_open,
                     nb_reading.as_ref(),
                     cfg.job,
                     sample_now_ms,
                 );
+                cosmic_windows_debug = Some(CosmicWindowsDebugSnapshot {
+                    mission_board_rect: board_det
+                        .map(|d| d.rect)
+                        .or_else(|| board_proj.map(|(r, _, _)| r)),
+                    mission_board_scale: board_proj.map_or(1.0, |(_, _, s)| s),
+                    mission_board_detection: board_det.map(|d| (d.score, d.margin)),
+                    mission_board_confirmed_open: pipeline
+                        .is_cosmic_mission_board_tracking_active(),
+                    notebook_rect: nb_reading
+                        .map(|r| r.rect)
+                        .or_else(|| nb_proj.map(|(r, _, _)| r)),
+                    notebook_scale: nb_reading
+                        .map(|r| r.eff_scale)
+                        .or_else(|| nb_proj.map(|(_, _, s)| s))
+                        .unwrap_or(1.0),
+                    notebook_reading: nb_reading,
+                    notebook_resolution_tag: nb_resolution_tag,
+                });
             } else {
                 // If Synthesis opened immediately after WKSMission was confirmed open (before
                 // 2 idle closed frames could elapse), flush the board-closed edge right away.
@@ -5245,6 +5487,7 @@ fn run_worker_loop(
                 payload.synthesis_relocation_offset = read_relocation_offset;
                 payload.character_panel_open = character_panel_open;
                 payload.character_stats_reading = last_character_stats.clone();
+                payload.cosmic_windows_debug = cosmic_windows_debug;
                 if payload.duty_steady_hand.is_none()
                     && (payload.spec.stellar_steady_hand_charges > 0
                         || payload.tracked_state.steady_hand_charges > 0
@@ -5342,14 +5585,193 @@ fn cosmic_mission_state_tag(state: &craft_session::CosmicMissionState) -> &'stat
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CosmicNotebookResolveOutcome {
+    Matched(CosmicNotebookObservation),
+    Ambiguous { candidate_missions: usize },
+    Unmatched,
+}
+
+fn count_distinct_missions(list: &[(u16, u32)]) -> usize {
+    let mut ids: Vec<u16> = list.iter().map(|&(m, _)| m).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.len()
+}
+
+fn narrow_cosmic_notebook_candidates(
+    candidates: &[(u16, u32)],
+    nb: &WksRecipeNotebookReading,
+    db: &RecipeDatabase,
+    active_mission_id: Option<u16>,
+) -> Option<(u16, u32)> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        return Some(candidates[0]);
+    }
+    if count_distinct_missions(candidates) == 1 {
+        return Some(candidates[0]);
+    }
+
+    // 1. Filter by collectable / HQ held consistency (`is_collectable` / `can_be_hq`)
+    //    and physical supply upper bounds (`supply_count` vs `craftable_count` & `material_req_per_craft`).
+    let req = nb.material_req_per_craft.unwrap_or(1).max(1);
+    let needed_crates = nb.craftable_count.saturating_mul(req);
+    let total_owned = if nb.material_self_consistent {
+        Some(
+            nb.material_owned_nq
+                .unwrap_or(0)
+                .saturating_add(nb.material_owned_hq.unwrap_or(0)),
+        )
+    } else {
+        None
+    };
+
+    let mut filtered: Vec<(u16, u32)> = candidates
+        .iter()
+        .copied()
+        .filter(|&(mid, rid)| {
+            let Some(mission) = db.cosmic_mission(mid) else {
+                return false;
+            };
+            let Some(entry) = mission.recipe_entry(rid) else {
+                return false;
+            };
+            // Collectable items cannot be held in the NQ row (`held_nq > 0`).
+            if nb.held_nq > 0 && entry.is_collectable {
+                return false;
+            }
+            // Row 2 (`held_hq_or_collectable > 0`) requires either `can_be_hq` or `is_collectable`.
+            if nb.held_hq_or_collectable > 0 && !entry.can_be_hq && !entry.is_collectable {
+                return false;
+            }
+            let has_intermediate = mission
+                .recipes
+                .iter()
+                .any(|r| r.role == CosmicRecipeRole::Intermediate);
+            let is_chain_final = has_intermediate && entry.role == CosmicRecipeRole::Final;
+
+            if mission.supply_count > 0 && !is_chain_final {
+                if nb.craftable_count > 0 && needed_crates > mission.supply_count {
+                    return false;
+                }
+                if let Some(owned) = total_owned
+                    && owned > mission.supply_count
+                {
+                    return false;
+                }
+                if !has_intermediate && entry.amount_result <= 1 {
+                    let total_accounted = nb
+                        .craftable_count
+                        .saturating_add(nb.held_nq)
+                        .saturating_add(nb.held_hq_or_collectable);
+                    if total_accounted > mission.supply_count {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .collect();
+
+    if filtered.is_empty() {
+        return None;
+    }
+    if count_distinct_missions(&filtered) == 1 {
+        return Some(filtered[0]);
+    }
+
+    // 2. If we are already tracking an active mission and it survives the physical filters,
+    //    bind inter-craft notebook readings to that active mission.
+    if let Some(aid) = active_mission_id {
+        let active_only: Vec<(u16, u32)> = filtered
+            .iter()
+            .copied()
+            .filter(|&(mid, _)| mid == aid)
+            .collect();
+        if !active_only.is_empty() {
+            return Some(active_only[0]);
+        }
+    }
+
+    // 3. Fresh-start exact `supply_count` convergence (`held == 0 && craftable_count > 0`):
+    //    match `craftable_count == supply_count` or `craftable_count * req == supply_count`.
+    if nb.held_nq == 0 && nb.held_hq_or_collectable == 0 && nb.craftable_count > 0 {
+        let exact_supply: Vec<(u16, u32)> = filtered
+            .iter()
+            .copied()
+            .filter(|&(mid, rid)| {
+                let Some(mission) = db.cosmic_mission(mid) else {
+                    return false;
+                };
+                let Some(entry) = mission.recipe_entry(rid) else {
+                    return false;
+                };
+                let has_intermediate = mission
+                    .recipes
+                    .iter()
+                    .any(|r| r.role == CosmicRecipeRole::Intermediate);
+                if has_intermediate && entry.role == CosmicRecipeRole::Final {
+                    return false;
+                }
+                mission.supply_count > 0
+                    && (nb.craftable_count == mission.supply_count
+                        || nb.material_req_per_craft.is_some_and(|r| {
+                            r > 0 && nb.craftable_count.saturating_mul(r) == mission.supply_count
+                        }))
+            })
+            .collect();
+        if !exact_supply.is_empty() && count_distinct_missions(&exact_supply) == 1 {
+            return Some(exact_supply[0]);
+        }
+        if !exact_supply.is_empty() {
+            filtered = exact_supply;
+        }
+    }
+
+    // 4. If `max_quality == 0` explicitly (pure progress recipe), prefer non-collectable
+    //    candidates with `max_quality == 0`.
+    if nb.max_quality == 0 {
+        let no_q: Vec<(u16, u32)> = filtered
+            .iter()
+            .copied()
+            .filter(|&(mid, rid)| {
+                db.cosmic_mission(mid)
+                    .and_then(|m| m.recipe_entry(rid))
+                    .is_some_and(|e| !e.is_collectable)
+            })
+            .collect();
+        if !no_q.is_empty() && count_distinct_missions(&no_q) == 1 {
+            return Some(no_q[0]);
+        }
+    }
+
+    None
+}
+
 /// Cross-validate a [`WksRecipeNotebookReading`] (`N22` difficulty, `N25` durability, `N30` max_quality)
 /// against [`RecipeDatabase`] Cosmic recipes (never relying on `N19/N28` which the post-accept blue
 /// splash banner sweeps across!) to produce a structured [`CosmicNotebookObservation`].
+#[allow(dead_code)]
 pub(crate) fn resolve_cosmic_notebook_observation(
     nb: &WksRecipeNotebookReading,
     job: DoHJob,
     db: &RecipeDatabase,
 ) -> Option<CosmicNotebookObservation> {
+    match resolve_cosmic_notebook_observation_detailed(nb, job, db, None) {
+        CosmicNotebookResolveOutcome::Matched(obs) => Some(obs),
+        _ => None,
+    }
+}
+
+pub(crate) fn resolve_cosmic_notebook_observation_detailed(
+    nb: &WksRecipeNotebookReading,
+    job: DoHJob,
+    db: &RecipeDatabase,
+    active_mission_id: Option<u16>,
+) -> CosmicNotebookResolveOutcome {
     let job_idx = job.job_index();
     let mut job_matches: Vec<(u16, u32)> = Vec::new();
     let mut any_matches: Vec<(u16, u32)> = Vec::new();
@@ -5375,24 +5797,31 @@ pub(crate) fn resolve_cosmic_notebook_observation(
         }
     }
 
-    let chosen = if job_matches.len() == 1 {
-        job_matches[0]
-    } else if !job_matches.is_empty() {
-        // If multiple recipes in the same job share (P, Q, D), only accept if they all belong
-        // to the same mission (or if craftable/held uniquely disambiguates).
-        let first_m = job_matches[0].0;
-        if job_matches.iter().all(|&(m, _)| m == first_m) {
-            job_matches[0]
+    let chosen = if !job_matches.is_empty() {
+        if let Some(hit) =
+            narrow_cosmic_notebook_candidates(&job_matches, nb, db, active_mission_id)
+        {
+            hit
         } else {
-            return None;
+            return CosmicNotebookResolveOutcome::Ambiguous {
+                candidate_missions: count_distinct_missions(&job_matches),
+            };
         }
-    } else if any_matches.len() == 1 {
-        any_matches[0]
+    } else if !any_matches.is_empty() {
+        if let Some(hit) =
+            narrow_cosmic_notebook_candidates(&any_matches, nb, db, active_mission_id)
+        {
+            hit
+        } else {
+            return CosmicNotebookResolveOutcome::Ambiguous {
+                candidate_missions: count_distinct_missions(&any_matches),
+            };
+        }
     } else {
-        return None;
+        return CosmicNotebookResolveOutcome::Unmatched;
     };
 
-    Some(CosmicNotebookObservation {
+    CosmicNotebookResolveOutcome::Matched(CosmicNotebookObservation {
         mission_id: chosen.0,
         recipe_id: chosen.1,
         craftable_count: nb.craftable_count,

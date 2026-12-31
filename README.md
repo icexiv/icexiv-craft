@@ -81,7 +81,7 @@ python3 scripts/release.py --dry-run
 python3 scripts/publish_models.py --metadata-only --manifest models/manifest.json
 
 # 文档检查与构建
-cd docs && notist check && notist ssg build
+notist check docs/ && notist ssg build
 ```
 
 ## 致谢

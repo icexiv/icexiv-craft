@@ -93,11 +93,10 @@ cargo run -p icexiv-craft-rl --bin model_manifest -- --verify models/manifest.js
 
 ## 本地预览文档
 
-文档用 Notist（`docs/Notist.toml`）构建：
+文档用 Notist（`Notist.toml`）构建：
 
 ```sh
-cd docs
-notist check
+notist check docs/
 notist ssg build
 notist ssg serve
 ```

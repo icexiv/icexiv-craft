@@ -1,0 +1,164 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 498" role="img" aria-label="icexiv-craft v1 网络结构与根静态折叠">
+  <defs>
+    <marker id="v1a-arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1.5 1.8 L 8.5 5 L 1.5 8.2 z" fill="var(--fig-arrow, #8590a2)"/>
+    </marker>
+    <marker id="v1a-arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1.5 1.8 L 8.5 5 L 1.5 8.2 z" fill="var(--fig-blue, #2563eb)"/>
+    </marker>
+  </defs>
+
+  <style>
+    .t-title { font-size: 13.5px; font-weight: 650; fill: var(--fig-fg, #1f2430); }
+    .t-sec { font-size: 12px; font-weight: 650; fill: var(--fig-fg, #1f2430); }
+    .t-node { font-size: 11.5px; font-weight: 600; fill: var(--fig-fg, #1f2430); }
+    .t-sub { font-size: 10.5px; fill: var(--fig-muted-fg, #5c6675); }
+    .t-mono { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 10.5px; fill: var(--fig-fg, #1f2430); }
+    .t-mono-muted { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 10.5px; fill: var(--fig-muted-fg, #5c6675); }
+    .t-pill-blue { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 10px; font-weight: 600; fill: var(--fig-blue, #2563eb); }
+    .t-pill-teal { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 10px; font-weight: 600; fill: var(--fig-teal, #0f766e); }
+    .t-pill-teal-sm { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 9.6px; font-weight: 600; fill: var(--fig-teal, #0f766e); }
+    .panel { fill: var(--fig-muted, #f7f8fa); stroke: var(--fig-border, #dfe4ec); stroke-width: 1; }
+    .card { fill: var(--fig-node, #ffffff); stroke: var(--fig-border, #dfe4ec); stroke-width: 1; }
+    .pill { fill: var(--fig-pill, #eef1f6); }
+    .pill-blue { fill: var(--fig-blue-bg, #eff6ff); stroke: var(--fig-blue-bd, #bfd8fe); stroke-width: 1; }
+    .pill-teal { fill: var(--fig-teal-bg, #eefbf8); stroke: var(--fig-teal-bd, #9be5d8); stroke-width: 1; }
+    .conn { fill: none; stroke: var(--fig-arrow, #8590a2); stroke-width: 1.3; }
+    .conn-blue { fill: none; stroke: var(--fig-blue, #2563eb); stroke-width: 1.3; }
+  </style>
+
+  <!-- Header -->
+  <circle cx="22" cy="24" r="4.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="34" y="28.5" class="t-title">icexiv-craft v1 推理拓扑（128d / 192h / 3B · ICXV abi=1）</text>
+
+  <rect x="442" y="13" width="84" height="21" rx="10.5" class="pill"/>
+  <text x="484" y="27" text-anchor="middle" class="t-mono-muted">257,518 参</text>
+
+  <rect x="532" y="13" width="102" height="21" rx="10.5" class="pill-blue"/>
+  <text x="583" y="27" text-anchor="middle" class="t-pill-blue">248.6k MACs/叶</text>
+
+  <rect x="640" y="13" width="64" height="21" rx="10.5" class="pill-teal"/>
+  <text x="672" y="27" text-anchor="middle" class="t-pill-teal">~6.1 μs</text>
+
+  <line x1="16" y1="43" x2="704" y2="43" stroke="var(--fig-border, #dfe4ec)" stroke-width="1"/>
+
+  <!-- Stage 1: Input Features -->
+  <rect x="16" y="54" width="688" height="74" rx="8" class="panel"/>
+  <text x="28" y="73" class="t-sec">1. 物理无饱和输入特征 x ∈ R¹²⁸</text>
+  <text x="692" y="73" text-anchor="end" class="t-mono-muted">0 params · 无全局归一化 · 对齐 8 × f32x16</text>
+
+  <rect x="28" y="82" width="224" height="36" rx="6" class="card"/>
+  <rect x="28" y="82" width="3.5" height="36" rx="1.5" fill="var(--fig-teal, #0f766e)"/>
+  <text x="40" y="97" class="t-node">27 维根静态特征</text>
+  <text x="242" y="97" text-anchor="end" class="t-pill-teal">整局恒定</text>
+  <text x="40" y="111.5" class="t-sub">配方规格 · 平稳球表 · 效用权重与 u</text>
+
+  <rect x="264" y="82" width="428" height="36" rx="6" class="card"/>
+  <rect x="264" y="82" width="3.5" height="36" rx="1.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="276" y="97" class="t-node">101 维动态特征</text>
+  <text x="682" y="97" text-anchor="end" class="t-mono-muted">ln_1p 剥皮 + 100 ns 解析界</text>
+  <text x="276" y="111.5" class="t-sub">进展 / 3 档品质 · 耐久 / CP · 限时 Buff · 11 态球色 · 12 维 1 步预览</text>
+
+  <!-- Connectors Stage 1 -> Stage 2 -->
+  <line x1="140" y1="128" x2="140" y2="146" class="conn" marker-end="url(#v1a-arr)"/>
+  <line x1="416" y1="128" x2="416" y2="146" class="conn" marker-end="url(#v1a-arr)"/>
+
+  <!-- Stage 2: Stem -->
+  <rect x="16" y="148" width="688" height="68" rx="8" class="panel"/>
+  <text x="28" y="167" class="t-sec">2. Stem 入口层（裸线性 · 根静态偏置折叠）</text>
+  <text x="692" y="167" text-anchor="end" class="t-mono-muted">24,768 参 (9.6%) · Linear(128 → 192)</text>
+
+  <rect x="28" y="176" width="224" height="30" rx="6" class="pill-teal"/>
+  <text x="140" y="195" text-anchor="middle" class="t-pill-teal">开局一次折叠为 768 B 偏置（叶开销 0）</text>
+
+  <circle cx="270" cy="191" r="10" class="card"/>
+  <text x="270" y="195" text-anchor="middle" class="t-sec">+</text>
+  <line x1="252" y1="191" x2="260" y2="191" class="conn"/>
+  <line x1="280" y1="191" x2="288" y2="191" class="conn"/>
+
+  <rect x="288" y="176" width="246" height="30" rx="6" class="card"/>
+  <text x="411" y="195" text-anchor="middle" class="t-mono">101 动态列 o16 GEMV (101 → 192)</text>
+
+  <line x1="534" y1="191" x2="554" y2="191" class="conn" marker-end="url(#v1a-arr)"/>
+
+  <rect x="558" y="176" width="134" height="30" rx="6" class="pill-blue"/>
+  <text x="625" y="195" text-anchor="middle" class="t-pill-blue">h₀ ∈ R¹⁹²</text>
+
+  <!-- Connector Stage 2 -> Stage 3 -->
+  <line x1="360" y1="216" x2="360" y2="234" class="conn" marker-end="url(#v1a-arr)"/>
+
+  <!-- Stage 3: Residual Trunk -->
+  <rect x="16" y="236" width="688" height="100" rx="8" class="panel"/>
+  <text x="28" y="255" class="t-sec">3. 残差主干（3 × PreLnSiluBlock）</text>
+  <rect x="268" y="241" width="234" height="20" rx="5" class="card"/>
+  <text x="385" y="254.5" text-anchor="middle" class="t-mono">x ← x + fc2(SiLU(fc1(LN(x))))</text>
+  <text x="692" y="255" text-anchor="end" class="t-mono-muted">223,488 参 (86.8%)</text>
+
+  <!-- Block 0 -->
+  <path d="M 48 282 L 48 271 L 204 271 L 204 282" class="conn-blue" opacity="0.65"/>
+  <circle cx="126" cy="271" r="7" class="card" stroke="var(--fig-blue, #2563eb)"/>
+  <text x="126" y="274.5" text-anchor="middle" class="t-pill-blue">+</text>
+  <rect x="28" y="282" width="196" height="44" rx="6" class="card"/>
+  <rect x="28" y="282" width="3.5" height="44" rx="1.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="40" y="299" class="t-node">Block 0</text>
+  <text x="214" y="299" text-anchor="end" class="t-mono-muted">74.5k 参</text>
+  <text x="40" y="316" class="t-mono-muted">LN → 192 → SiLU → 192</text>
+
+  <line x1="224" y1="304" x2="258" y2="304" class="conn" marker-end="url(#v1a-arr)"/>
+
+  <!-- Block 1 -->
+  <path d="M 282 282 L 282 271 L 438 271 L 438 282" class="conn-blue" opacity="0.65"/>
+  <circle cx="360" cy="271" r="7" class="card" stroke="var(--fig-blue, #2563eb)"/>
+  <text x="360" y="274.5" text-anchor="middle" class="t-pill-blue">+</text>
+  <rect x="262" y="282" width="196" height="44" rx="6" class="card"/>
+  <rect x="262" y="282" width="3.5" height="44" rx="1.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="274" y="299" class="t-node">Block 1</text>
+  <text x="448" y="299" text-anchor="end" class="t-mono-muted">74.5k 参</text>
+  <text x="274" y="316" class="t-mono-muted">LN → 192 → SiLU → 192</text>
+
+  <line x1="458" y1="304" x2="492" y2="304" class="conn" marker-end="url(#v1a-arr)"/>
+
+  <!-- Block 2 -->
+  <path d="M 516 282 L 516 271 L 672 271 L 672 282" class="conn-blue" opacity="0.65"/>
+  <circle cx="594" cy="271" r="7" class="card" stroke="var(--fig-blue, #2563eb)"/>
+  <text x="594" y="274.5" text-anchor="middle" class="t-pill-blue">+</text>
+  <rect x="496" y="282" width="196" height="44" rx="6" class="card"/>
+  <rect x="496" y="282" width="3.5" height="44" rx="1.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="508" y="299" class="t-node">Block 2</text>
+  <text x="682" y="299" text-anchor="end" class="t-mono-muted">74.5k 参</text>
+  <text x="508" y="316" class="t-mono-muted">LN → 192 → SiLU → 192</text>
+
+  <!-- Connector Stage 3 -> Stage 4 -->
+  <line x1="360" y1="336" x2="360" y2="354" class="conn" marker-end="url(#v1a-arr)"/>
+
+  <!-- Stage 4: Head LN + Dual Linear Heads -->
+  <rect x="16" y="356" width="688" height="84" rx="8" class="panel"/>
+  <text x="28" y="375" class="t-sec">4. 末端归一化与单层线性输出头</text>
+  <text x="692" y="375" text-anchor="end" class="t-mono-muted">9,262 参 (3.6%) · 256 栈缓冲零堆分配</text>
+
+  <rect x="28" y="384" width="124" height="46" rx="6" class="card"/>
+  <text x="40" y="401" class="t-node">head_ln + SiLU</text>
+  <text x="40" y="418" class="t-mono-muted">LN(192) · 384 参</text>
+
+  <line x1="152" y1="407" x2="170" y2="407" class="conn" marker-end="url(#v1a-arr)"/>
+
+  <rect x="174" y="384" width="214" height="46" rx="6" class="card"/>
+  <rect x="174" y="384" width="3.5" height="46" rx="1.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="186" y="401" class="t-node">Policy Head</text>
+  <text x="378" y="401" text-anchor="end" class="t-mono-muted">192 → 38 (7.3k)</text>
+  <text x="186" y="419" class="t-sub">全 38 制作技（含最终确认 / 匠神 / 奇迹）</text>
+
+  <rect x="398" y="384" width="294" height="46" rx="6" class="card"/>
+  <rect x="398" y="384" width="3.5" height="46" rx="1.5" fill="var(--fig-teal, #0f766e)"/>
+  <text x="410" y="401" class="t-node">Value Head（8 标量）</text>
+  <text x="682" y="401" text-anchor="end" class="t-mono-muted">192 → 8 (1.5k)</text>
+  <text x="410" y="419" class="t-pill-teal-sm">快路径仅算前 4 头：U / E_steps / P_comp / P_full</text>
+
+  <!-- Footer hardware strip -->
+  <rect x="16" y="452" width="688" height="34" rx="7" class="card"/>
+  <text x="30" y="473" class="t-mono-muted">FP16 落盘 <tspan class="t-mono">509.8 KiB</tspan></text>
+  <text x="190" y="473" class="t-sub">·</text>
+  <text x="204" y="473" class="t-mono-muted">单拷贝 o16 FP32 <tspan class="t-mono">1,019 KiB</tspan></text>
+  <text x="404" y="473" class="t-sub">·</text>
+  <text x="418" y="473" class="t-sub">纯安全 Rust 自动派发 AVX-512 / AVX2 / SSE2 / NEON</text>
+</svg>

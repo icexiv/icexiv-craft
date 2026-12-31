@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 544" role="img" aria-label="icexiv-craft 全主题统一视觉识别管线与多窗口竞争仲裁">
+  <defs>
+    <marker id="ta-arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1.5 1.8 L 8.5 5 L 1.5 8.2 z" fill="var(--fig-arrow, #8590a2)"/>
+    </marker>
+    <marker id="ta-arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1.5 1.8 L 8.5 5 L 1.5 8.2 z" fill="var(--fig-blue, #2563eb)"/>
+    </marker>
+    <marker id="ta-arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1.5 1.8 L 8.5 5 L 1.5 8.2 z" fill="var(--fig-teal, #0f766e)"/>
+    </marker>
+  </defs>
+
+  <style>
+    text { font-family: var(--fig-font, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif); }
+    .t-title { font-size: 13.5px; font-weight: 650; fill: var(--fig-fg, #1f2430); }
+    .t-sec { font-size: 12px; font-weight: 650; fill: var(--fig-fg, #1f2430); }
+    .t-node { font-size: 10.8px; font-weight: 600; fill: var(--fig-fg, #1f2430); }
+    .t-sub { font-size: 9.6px; fill: var(--fig-muted-fg, #5c6675); }
+    .t-mono { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", monospace); font-size: 9.4px; fill: var(--fig-fg, #1f2430); }
+    .t-mono-muted { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", monospace); font-size: 9.4px; fill: var(--fig-muted-fg, #5c6675); }
+    .t-pill-blue { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", monospace); font-size: 9.4px; font-weight: 600; fill: var(--fig-blue, #2563eb); }
+    .t-pill-teal { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", monospace); font-size: 9.4px; font-weight: 600; fill: var(--fig-teal, #0f766e); }
+    .t-pill-amber { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", monospace); font-size: 9.4px; font-weight: 600; fill: var(--fig-amber, #c26d06); }
+    .panel { fill: var(--fig-muted, #f7f8fa); stroke: var(--fig-border, #dfe4ec); stroke-width: 1; }
+    .card { fill: var(--fig-node, #ffffff); stroke: var(--fig-border, #dfe4ec); stroke-width: 1; }
+    .pill { fill: var(--fig-pill, #eef1f6); }
+    .pill-blue { fill: var(--fig-blue-bg, #eff6ff); stroke: var(--fig-blue-bd, #bfd8fe); stroke-width: 1; }
+    .pill-teal { fill: var(--fig-teal-bg, #eefbf8); stroke: var(--fig-teal-bd, #9be5d8); stroke-width: 1; }
+    .pill-amber { fill: var(--fig-amber-bg, #fff8eb); stroke: var(--fig-amber-bd, #f5d491); stroke-width: 1; }
+    .conn { fill: none; stroke: var(--fig-arrow, #8590a2); stroke-width: 1.3; }
+    .conn-blue { fill: none; stroke: var(--fig-blue, #2563eb); stroke-width: 1.35; }
+    .conn-teal { fill: none; stroke: var(--fig-teal, #0f766e); stroke-width: 1.35; }
+  </style>
+
+  <!-- Header -->
+  <circle cx="22" cy="24" r="4.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="34" y="28.5" class="t-title">全主题统一视觉识别管线与多窗口竞争仲裁</text>
+
+  <rect x="462" y="13" width="76" height="21" rx="10.5" class="pill-teal"/>
+  <text x="500" y="27" text-anchor="middle" class="t-pill-teal">零主题分支</text>
+
+  <rect x="544" y="13" width="74" height="21" rx="10.5" class="pill-blue"/>
+  <text x="581" y="27" text-anchor="middle" class="t-pill-blue">零神经 OCR</text>
+
+  <rect x="624" y="13" width="80" height="21" rx="10.5" class="pill-amber"/>
+  <text x="664" y="27" text-anchor="middle" class="t-pill-amber">稳态 ~5.8 ms</text>
+
+  <line x1="16" y1="43" x2="704" y2="43" stroke="var(--fig-border, #dfe4ec)" stroke-width="1"/>
+
+  <!-- L0: Geometry & Asset Context -->
+  <rect x="16" y="54" width="688" height="92" rx="8" class="panel"/>
+  <rect x="16" y="54" width="3.5" height="92" rx="1.5" fill="var(--fig-amber, #c26d06)"/>
+  <text x="28" y="73" class="t-sec">L0 · 几何先验与本地游戏资产上下文</text>
+  <rect x="252" y="60" width="144" height="18" rx="9" class="pill-amber"/>
+  <text x="324" y="72.5" text-anchor="middle" class="t-pill-amber">ffprofile · FfxivGameFiles</text>
+  <text x="692" y="73" text-anchor="end" class="t-mono-muted">generation 令牌热重载 · 无静态 OnceLock</text>
+
+  <rect x="28" y="84" width="214" height="52" rx="6" class="card"/>
+  <text x="38" y="100" class="t-node">ADDON.DAT + ULD 坐标投影</text>
+  <text x="38" y="114" class="t-sub">UiHighScale 门槛回退 · 窗口先验框</text>
+  <text x="38" y="128" class="t-mono-muted">FrameGeometryContext（每帧只读）</text>
+
+  <rect x="253" y="84" width="214" height="52" rx="6" class="card"/>
+  <text x="263" y="100" class="t-node">SqPackResources 原生资产</text>
+  <text x="263" y="114" class="t-sub">ChnAXIS / 数字 FDT · ui/icon 遮罩</text>
+  <text x="263" y="128" class="t-mono-muted">FontGenCache&lt;T&gt; 按需缓存模板</text>
+
+  <rect x="478" y="84" width="214" height="52" rx="6" class="card"/>
+  <text x="488" y="100" class="t-node">FFXIV.cfg 可选极性位</text>
+  <text x="488" y="114" class="t-sub">ColorThemeType → UIColor[1] 符号 s</text>
+  <text x="488" y="128" class="t-mono-muted">仅 1-bit s ∈ {+1,-1} · 缺失自动盲模式</text>
+
+  <!-- Connector L0 -> L1 with RGB8 Frame badge -->
+  <line x1="360" y1="146" x2="360" y2="164" class="conn-blue" marker-end="url(#ta-arr-blue)"/>
+  <rect x="372" y="148" width="132" height="16" rx="8" class="pill"/>
+  <text x="438" y="159.5" text-anchor="middle" class="t-mono-muted">+ 客户区 RGB8 游戏截帧</text>
+
+  <!-- L1: Unified Normalization -->
+  <rect x="16" y="168" width="688" height="110" rx="8" class="panel"/>
+  <rect x="16" y="168" width="3.5" height="110" rx="1.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="28" y="187" class="t-sec">L1 · 统一预处理归一化层（将全部 8 套主题映射到同一信号空间）</text>
+  <text x="692" y="187" text-anchor="end" class="t-mono-muted">vision::primitives</text>
+
+  <!-- L1 Channel A -->
+  <rect x="28" y="197" width="214" height="71" rx="6" class="card"/>
+  <rect x="28" y="197" width="3" height="71" rx="1.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="38" y="212" class="t-node">通道 A · 文字与数字前景 F_text</text>
+  <text x="38" y="226" class="t-sub">局部中值去底（宽标题 2D / 数字 1D）</text>
+  <text x="38" y="240" class="t-mono">P6: max(0, max_c(s·(RGB−bg)))</text>
+  <text x="38" y="254" class="t-sub">盲回退 P1b · 统一输出「黑底亮字」</text>
+
+  <!-- L1 Channel B -->
+  <rect x="253" y="197" width="214" height="71" rx="6" class="card"/>
+  <rect x="253" y="197" width="3" height="71" rx="1.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="263" y="212" class="t-node">通道 B · 无极性结构线 F_line</text>
+  <text x="263" y="226" class="t-sub">1D 垂直 Top-Hat + Black-Hat</text>
+  <text x="263" y="240" class="t-mono">median_x(max_c max(TH, BH)) [D4]</text>
+  <text x="263" y="254" class="t-sub">浮雕/亮/暗/彩线统一为单峰能量</text>
+
+  <!-- L1 Channel C -->
+  <rect x="478" y="197" width="214" height="71" rx="6" class="card"/>
+  <rect x="478" y="197" width="3" height="71" rx="1.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="488" y="212" class="t-node">通道 C · 图标、空面板与状态球</text>
+  <text x="488" y="226" class="t-sub">空 Buff 判别：2× 降采样中值色差 B1</text>
+  <text x="488" y="240" class="t-mono">图标 Alpha≥128 · 球心 r≤0.40–0.42</text>
+  <text x="488" y="254" class="t-sub">严格隔离底色与半透明 3D 透底</text>
+
+  <!-- Connectors L1 -> L2 -->
+  <line x1="135" y1="278" x2="135" y2="294" class="conn-teal" marker-end="url(#ta-arr-teal)"/>
+  <line x1="360" y1="278" x2="360" y2="294" class="conn-teal" marker-end="url(#ta-arr-teal)"/>
+  <line x1="585" y1="278" x2="585" y2="294" class="conn-teal" marker-end="url(#ta-arr-teal)"/>
+
+  <!-- L2: Unified Operators -->
+  <rect x="16" y="298" width="688" height="106" rx="8" class="panel"/>
+  <rect x="16" y="298" width="3.5" height="106" rx="1.5" fill="var(--fig-teal, #0f766e)"/>
+  <text x="28" y="317" class="t-sec">L2 · 统一匹配与检测算子层（下游完全无主题分支）</text>
+  <text x="692" y="317" text-anchor="end" class="t-mono-muted">vision::readers（纯只读无状态）</text>
+
+  <rect x="28" y="327" width="214" height="67" rx="6" class="card"/>
+  <rect x="28" y="327" width="3" height="67" rx="1.5" fill="var(--fig-teal, #0f766e)"/>
+  <text x="38" y="343" class="t-node">文字与数字识别</text>
+  <text x="38" y="357" class="t-sub">• 窗口/词表：ChnAXIS ZNCC (M1)</text>
+  <text x="38" y="371" class="t-sub">• 数字主路：1D-DP 连续灰度解码</text>
+  <text x="38" y="385" class="t-sub">• 灰区仲裁：同尺度 P4+M4b 梯度方向</text>
+
+  <rect x="253" y="327" width="214" height="67" rx="6" class="card"/>
+  <rect x="253" y="327" width="3" height="67" rx="1.5" fill="var(--fig-teal, #0f766e)"/>
+  <text x="263" y="343" class="t-node">对准、版式与整屏重定位</text>
+  <text x="263" y="357" class="t-sub">• D4 精对准（100% ≤1 逻辑 px）</text>
+  <text x="263" y="371" class="t-sub">• 收藏品判别：进展/品质标签纵坐标差</text>
+  <text x="263" y="385" class="t-sub">• 失锁重定位：边缘梯度积分图 Top-6</text>
+
+  <rect x="478" y="327" width="214" height="67" rx="6" class="card"/>
+  <rect x="478" y="327" width="3" height="67" rx="1.5" fill="var(--fig-teal, #0f766e)"/>
+  <text x="488" y="343" class="t-node">Buff 图标与状态球识别</text>
+  <text x="488" y="357" class="t-sub">• 15 Buff / 任务技：M6 RGB+梯度 ZNCC</text>
+  <text x="488" y="371" class="t-sub">• 11 状态球：核心 HSV/RGB (O1/O2)</text>
+  <text x="488" y="385" class="t-sub">• 结合状态词 ZNCC + ConditionsFlag</text>
+
+  <!-- Connectors L2 -> L3 -->
+  <line x1="190" y1="404" x2="190" y2="420" class="conn" marker-end="url(#ta-arr)"/>
+  <line x1="360" y1="404" x2="360" y2="420" class="conn" marker-end="url(#ta-arr)"/>
+  <line x1="530" y1="404" x2="530" y2="420" class="conn" marker-end="url(#ta-arr)"/>
+
+  <!-- L3: Window Identity Gate, Arbitration & Physical Checks -->
+  <rect x="16" y="424" width="688" height="108" rx="8" class="panel"/>
+  <rect x="16" y="424" width="3.5" height="108" rx="1.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="28" y="443" class="t-sec">L3 · 窗口正身份门控、竞争仲裁与物理自校验</text>
+  <rect x="290" y="430" width="110" height="18" rx="9" class="pill-blue"/>
+  <text x="345" y="442.5" text-anchor="middle" class="t-pill-blue">WindowArbiter</text>
+  <text x="692" y="443" text-anchor="end" class="t-mono-muted">输出 FrameVisionSnapshot → runtime</text>
+
+  <rect x="28" y="454" width="326" height="68" rx="6" class="card"/>
+  <rect x="28" y="454" width="3" height="68" rx="1.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="38" y="470" class="t-node">正身份门控与多窗口竞争仲裁（无单向短路）</text>
+  <text x="38" y="484" class="t-sub">• Synthesis 强制验证 ≥2 独有标签（工次/耐久/进展/品质）+ 负词表</text>
+  <text x="38" y="498" class="t-sub">• 重叠 (IoU&gt;0.10) 或置信度下降时强制同帧复核笔记窗口假设</text>
+  <text x="38" y="512" class="t-mono-muted">仲裁分 = 0.55·identity + 0.30·neg_margin + 0.15·structure</text>
+
+  <rect x="366" y="454" width="326" height="68" rx="6" class="card"/>
+  <rect x="366" y="454" width="3" height="68" rx="1.5" fill="var(--fig-teal, #0f766e)"/>
+  <text x="376" y="470" class="t-node">领域物理自校验与下游解耦</text>
+  <text x="376" y="484" class="t-sub">• 耐久 8 方块局部差分校验 · 紫色 CP 条填充比例交叉纠偏</text>
+  <text x="376" y="498" class="t-sub">• 宇宙制作笔记 N34 == floor((N12 + N15) / N4) 数学恒等式</text>
+  <text x="376" y="512" class="t-sub">• 产出不可变观测快照，状态机与回合门控保留在 session/runtime</text>
+</svg>

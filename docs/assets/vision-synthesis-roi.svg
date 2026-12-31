@@ -1,0 +1,166 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 434" role="img" aria-label="Synthesis 制作窗口与 _ParameterWidget 参数条归一化 ROI 分区示意">
+  <style>
+    text { font-family: var(--fig-font, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif); }
+    .t-title { font-size: 13.5px; font-weight: 650; fill: var(--fig-fg, #1f2430); }
+    .t-sec { font-size: 11.5px; font-weight: 650; fill: var(--fig-fg, #1f2430); }
+    .t-node { font-size: 10.5px; font-weight: 600; fill: var(--fig-fg, #1f2430); }
+    .t-sub { font-size: 9.6px; fill: var(--fig-muted-fg, #5c6675); }
+    .t-tag { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 9.2px; font-weight: 600; fill: var(--fig-fg, #1f2430); }
+    .t-tag-blue { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 9.2px; font-weight: 600; fill: var(--fig-blue, #2563eb); }
+    .t-tag-teal { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 9.2px; font-weight: 600; fill: var(--fig-teal, #0f766e); }
+    .t-tag-amber { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 9.2px; font-weight: 600; fill: var(--fig-amber, #c26d06); }
+    .t-tag-red { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 9.2px; font-weight: 600; fill: var(--fig-red, #dc2626); }
+    .panel { fill: var(--fig-muted, #f7f8fa); stroke: var(--fig-border, #dfe4ec); stroke-width: 1; }
+    .win-bg { fill: var(--fig-node, #ffffff); stroke: var(--fig-border-strong, #cbd3df); stroke-width: 1.3; }
+    .roi-blue { fill: var(--fig-blue-bg, #eff6ff); stroke: var(--fig-blue, #2563eb); stroke-width: 1.1; }
+    .roi-teal { fill: var(--fig-teal-bg, #eefbf8); stroke: var(--fig-teal, #0f766e); stroke-width: 1.1; }
+    .roi-amber { fill: var(--fig-amber-bg, #fff8eb); stroke: var(--fig-amber, #c26d06); stroke-width: 1.1; }
+    .roi-red { fill: var(--fig-red-bg, #fef2f2); stroke: var(--fig-red, #dc2626); stroke-width: 1.2; }
+    .roi-slot { fill: var(--fig-muted, #f7f8fa); stroke: var(--fig-border-strong, #cbd3df); stroke-width: 0.9; }
+    .card { fill: var(--fig-node, #ffffff); stroke: var(--fig-border, #dfe4ec); stroke-width: 1; }
+    .pill-blue { fill: var(--fig-blue-bg, #eff6ff); stroke: var(--fig-blue-bd, #bfd8fe); stroke-width: 1; }
+    .pill-teal { fill: var(--fig-teal-bg, #eefbf8); stroke: var(--fig-teal-bd, #9be5d8); stroke-width: 1; }
+    .pill-amber { fill: var(--fig-amber-bg, #fff8eb); stroke: var(--fig-amber-bd, #f5d491); stroke-width: 1; }
+    .pill-red { fill: var(--fig-red-bg, #fef2f2); stroke: var(--fig-red-bd, #fecaca); stroke-width: 1; }
+  </style>
+
+  <!-- Header -->
+  <circle cx="22" cy="24" r="4.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="34" y="28.5" class="t-title">Synthesis（476×379）与 _ParameterWidget（512×44）归一化 ROI 分区</text>
+
+  <rect x="614" y="13" width="90" height="20" rx="10" class="pill-amber"/>
+  <text x="659" y="26.5" text-anchor="middle" class="t-tag-amber">按真实比例绘制</text>
+
+  <line x1="16" y1="43" x2="704" y2="43" stroke="var(--fig-border, #dfe4ec)" stroke-width="1"/>
+
+  <!-- Left side: Scaled Window Wireframes (scale = 0.78 => Synthesis = 371 x 296 at x=22, y=68) -->
+  <text x="22" y="61" class="t-sec">Synthesis 制作窗口（基准 476×379）</text>
+
+  <rect x="22" y="68" width="371" height="296" rx="7" class="win-bg"/>
+
+  <!-- 1. recipe_title: (0.122, 0.034, 0.693, 0.069) => (45.3, 10.1, 257.1, 20.4) -->
+  <rect x="67" y="78" width="257" height="20" rx="3" class="roi-teal"/>
+  <text x="195.5" y="91.5" text-anchor="middle" class="t-tag-teal">① recipe_title (N47 配方标题)</text>
+
+  <!-- 2. step_count: (0.838, 0.080, 0.114, 0.066) => (310.9, 23.7, 42.3, 19.5) -->
+  <rect x="333" y="92" width="42" height="20" rx="3" class="roi-blue"/>
+  <text x="354" y="105" text-anchor="middle" class="t-tag-blue">② 工次</text>
+
+  <!-- Divider anchor line: y = 0.155 * 296 = 45.9 => y=114 -->
+  <line x1="28" y1="115" x2="387" y2="115" stroke="var(--fig-amber, #c26d06)" stroke-width="1.2" stroke-dasharray="5 3"/>
+  <text x="176" y="110.5" text-anchor="middle" class="t-tag-amber">水平分割线（y≈0.155 · D4 1px 精对准）</text>
+
+  <!-- 3. durability: (0.029, 0.222, 0.224, 0.064) => (10.8, 65.7, 83.1, 18.9) -->
+  <rect x="33" y="134" width="83" height="19" rx="3" class="roi-blue"/>
+  <text x="74.5" y="146.5" text-anchor="middle" class="t-tag-blue">③ 耐久 OCR</text>
+
+  <!-- 4. durability_blocks: (0.025, 0.288, 0.221, 0.042) => (9.3, 85.2, 82.0, 12.4) -->
+  <rect x="31" y="154" width="82" height="13" rx="2" class="roi-amber"/>
+  <!-- 8 small durability blocks inside -->
+  <rect x="34" y="157" width="7" height="7" rx="1" fill="var(--fig-amber, #c26d06)" opacity="0.65"/>
+  <rect x="43.5" y="157" width="7" height="7" rx="1" fill="var(--fig-amber, #c26d06)" opacity="0.65"/>
+  <rect x="53" y="157" width="7" height="7" rx="1" fill="var(--fig-amber, #c26d06)" opacity="0.65"/>
+  <rect x="62.5" y="157" width="7" height="7" rx="1" fill="var(--fig-amber, #c26d06)" opacity="0.65"/>
+  <rect x="72" y="157" width="7" height="7" rx="1" fill="var(--fig-amber, #c26d06)" opacity="0.65"/>
+  <rect x="81.5" y="157" width="7" height="7" rx="1" fill="var(--fig-amber, #c26d06)" opacity="0.65"/>
+  <rect x="91" y="157" width="7" height="7" rx="1" fill="var(--fig-amber, #c26d06)" opacity="0.25"/>
+  <rect x="100.5" y="157" width="7" height="7" rx="1" fill="var(--fig-amber, #c26d06)" opacity="0.25"/>
+  <text x="118" y="164" class="t-tag-amber">④ 8 耐久方块校验</text>
+
+  <!-- 5. progress: (0.780, 0.186, 0.196, 0.070) => (289.4, 55.1, 72.7, 20.7) -->
+  <rect x="311" y="123" width="73" height="21" rx="3" class="roi-blue"/>
+  <text x="347.5" y="136.5" text-anchor="middle" class="t-tag-blue">⑤ 进展</text>
+
+  <!-- 6. quality: (0.780, 0.292, 0.196, 0.072) => (289.4, 86.4, 72.7, 21.3) -->
+  <rect x="311" y="154" width="73" height="21" rx="3" class="roi-blue"/>
+  <text x="347.5" y="168" text-anchor="middle" class="t-tag-blue">⑥ 品质</text>
+
+  <!-- 7. hq_rate: (0.278, 0.364, 0.235, 0.070) => (103.1, 107.7, 87.2, 20.7) -->
+  <rect x="125" y="176" width="87" height="21" rx="3" class="roi-blue"/>
+  <text x="168.5" y="189.5" text-anchor="middle" class="t-tag-blue">⑦ 优质率/收藏</text>
+  <text x="220" y="190" class="t-sub">普通 HQ 自动下移</text>
+
+  <!-- 8. condition_orb: (0.023, 0.426, 0.034, 0.042) => (8.5, 126.1, 12.6, 12.4) -->
+  <circle cx="37" cy="200" r="6.5" class="roi-red"/>
+
+  <!-- 9. condition_text: (0.058, 0.419, 0.154, 0.056) => (21.5, 124.0, 57.1, 16.6) -->
+  <rect x="46" y="192" width="60" height="17" rx="3" class="roi-teal"/>
+  <text x="76" y="203.5" text-anchor="middle" class="t-tag-teal">⑧ 球+字</text>
+
+  <!-- 10. Buff Panel: (0.016..0.984, 0.514..0.842) => (5.9..365.1, 152.1..249.2) => x=28, y=220, w=359, h=97 -->
+  <rect x="28" y="220" width="359" height="97" rx="4" class="panel"/>
+  <text x="36" y="233" class="t-tag">⑨ 制作 Buff 面板（3×4 = 12 槽 · B1 判空 + M6 图标）</text>
+
+  <!-- 3x4 Buff slot grid -->
+  <!-- Row 1 (y=238, h=17) -->
+  <rect x="34" y="238" width="112" height="17" rx="2.5" class="roi-teal"/>
+  <text x="90" y="249.5" text-anchor="middle" class="t-tag-teal">图标 · 名称 / 回合</text>
+  <rect x="151" y="238" width="112" height="17" rx="2.5" class="roi-slot"/>
+  <rect x="268" y="238" width="112" height="17" rx="2.5" class="roi-slot"/>
+  <!-- Row 2 (y=258) -->
+  <rect x="34" y="258" width="112" height="16" rx="2.5" class="roi-slot"/>
+  <rect x="151" y="258" width="112" height="16" rx="2.5" class="roi-slot"/>
+  <rect x="268" y="258" width="112" height="16" rx="2.5" class="roi-slot"/>
+  <!-- Row 3 (y=277) -->
+  <rect x="34" y="277" width="112" height="16" rx="2.5" class="roi-slot"/>
+  <rect x="151" y="277" width="112" height="16" rx="2.5" class="roi-slot"/>
+  <rect x="268" y="277" width="112" height="16" rx="2.5" class="roi-slot"/>
+  <!-- Row 4 (y=296) -->
+  <rect x="34" y="296" width="112" height="16" rx="2.5" class="roi-slot"/>
+  <rect x="151" y="296" width="112" height="16" rx="2.5" class="roi-slot"/>
+  <rect x="268" y="296" width="112" height="16" rx="2.5" class="roi-slot"/>
+
+  <!-- Bottom abort_button: (0.736, 0.890, 0.235, 0.055) => (273.1, 263.4, 87.2, 16.3) -->
+  <rect x="34" y="332" width="154" height="19" rx="3" class="roi-teal"/>
+  <text x="111" y="344.5" text-anchor="middle" class="t-tag-teal">正身份门控：≥2 独有标签</text>
+
+  <rect x="295" y="332" width="87" height="19" rx="3" class="card"/>
+  <text x="338.5" y="344.5" text-anchor="middle" class="t-sub">⑩ abort_button</text>
+
+  <!-- Separate _ParameterWidget below (512 x 44 scaled to 371 x 32 at x=22, y=388) -->
+  <text x="22" y="381" class="t-sec">独立 _ParameterWidget 参数条（基准 512×44 · 不在制作窗内）</text>
+  <rect x="22" y="388" width="371" height="34" rx="5" class="win-bg"/>
+  <text x="86" y="408" text-anchor="middle" class="t-sub">左侧：体力（不读取）</text>
+  <!-- cp_bar: (0.512, 0.375, 0.292, 0.182) => (190, 12.8, 108, 6.2) -->
+  <rect x="212" y="396" width="108" height="7" rx="2" class="roi-amber"/>
+  <!-- cp_value: (0.596, 0.485, 0.169, 0.455) => (221, 16.5, 63, 15.5) -->
+  <rect x="242" y="405" width="64" height="14" rx="2.5" class="roi-blue"/>
+  <text x="274" y="415" text-anchor="middle" class="t-tag-blue">⑪ CP 数值</text>
+  <text x="326" y="403" class="t-tag-amber">CP 紫条</text>
+
+  <!-- Right Side: Legend & Method Cards (x=412..704, w=292) -->
+  <text x="412" y="61" class="t-sec">各分区识别方法与物理校验说明</text>
+
+  <!-- Legend 1: 1D-DP Digit OCR -->
+  <rect x="412" y="68" width="292" height="96" rx="7" class="card"/>
+  <rect x="412" y="68" width="3.5" height="96" rx="1.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="424" y="86" class="t-node">1D-DP 连续灰度数字 OCR（蓝色区）</text>
+  <text x="424" y="103" class="t-sub">• ⑤ 进展、⑥ 品质：TrumpGothic 窄高字族</text>
+  <text x="424" y="119" class="t-sub">• ② 工次、③ 耐久、⑦ 优质率、⑪ CP：Meidinger</text>
+  <text x="424" y="135" class="t-sub">• ⑨ Buff 回合/秒数：AXIS 常规；内静层数：斜体</text>
+  <text x="424" y="151" class="t-sub">• L1 P6/P1b 去底 + 灰区 P4+M4b 梯度方向复核</text>
+
+  <!-- Legend 2: ZNCC Chinese Matching -->
+  <rect x="412" y="174" width="292" height="76" rx="7" class="card"/>
+  <rect x="412" y="174" width="3.5" height="76" rx="1.5" fill="var(--fig-teal, #0f766e)"/>
+  <text x="424" y="192" class="t-node">原生中文词表 ZNCC（青色区）</text>
+  <text x="424" y="209" class="t-sub">• ① N47 配方标题：2-Pass 差分列重排 + 32 槽 LRU</text>
+  <text x="424" y="225" class="t-sub">• ⑧ 状态文字（12 词）+ ⑨ 15 Buff + 窗口身份标签</text>
+  <text x="424" y="241" class="t-sub">• 仅用 SqPack ChnAXIS_180/360（无系统字体回退）</text>
+
+  <!-- Legend 3: Condition Orb -->
+  <rect x="412" y="260" width="292" height="62" rx="7" class="card"/>
+  <rect x="412" y="260" width="3.5" height="62" rx="1.5" fill="var(--fig-red, #dc2626)"/>
+  <text x="424" y="278" class="t-node">11 态状态球 HSV 联合分类（红色区）</text>
+  <text x="424" y="295" class="t-sub">• ⑧ 四角背景扣除 + 不透明内芯（r_c ≤ 0.44/0.46）</text>
+  <text x="424" y="311" class="t-sub">• 联合原生状态文字与配方 ConditionsFlag 掩码消歧</text>
+
+  <!-- Legend 4: Physical Cross-checks -->
+  <rect x="412" y="332" width="292" height="90" rx="7" class="card"/>
+  <rect x="412" y="332" width="3.5" height="90" rx="1.5" fill="var(--fig-amber, #c26d06)"/>
+  <text x="424" y="350" class="t-node">几何精对准与物理交叉校验（琥珀区）</text>
+  <text x="424" y="367" class="t-sub">• D4 水平分割线 1px 对准 + 4× 梯度积分图重定位</text>
+  <text x="424" y="383" class="t-sub">• ④ 8 耐久方块相对干净底色 bg_rgb 校验，防假炸炉</text>
+  <text x="424" y="399" class="t-sub">• ⑪ 紫色 CP 条填充比例校验读数或估算未知上限</text>
+  <text x="424" y="415" class="t-sub">• 比较「进展/品质」标签位置区分 Collectable/NormalHq</text>
+</svg>

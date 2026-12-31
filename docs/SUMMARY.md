@@ -1,6 +1,8 @@
 # Summary
 
 - [简介](index.md)
+- [视觉与图像基础能力](vision.md)
+  - [全主题统一视觉识别](vision/theme-agnostic.md)
 
 # 多平台支持
 
@@ -16,3 +18,4 @@
 # 模型与发布
 
 - [模型与更新](distribution/rl-and-release.md)
+- [v1 系列技术报告](models/v1.md)

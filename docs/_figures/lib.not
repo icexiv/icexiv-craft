@@ -1,0 +1,10 @@
+fn svg_view(markup: String, caption: String = "") -> Block;
+fn metric_grid(items: List<Data>) -> Block;
+
+fn svg(src: Path, caption: String = "") -> Block {
+    svg_view(read_text(src), caption)
+}
+
+fn metrics(items: List<Data>) -> Block {
+    metric_grid(items)
+}

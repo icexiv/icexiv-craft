@@ -1,0 +1,186 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 422" role="img" aria-label="FFXIV 多主题三值文字结构与预处理归一化">
+  <defs>
+    <marker id="tv-arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1.5 1.8 L 8.5 5 L 1.5 8.2 z" fill="var(--fig-arrow, #8590a2)"/>
+    </marker>
+    <marker id="tv-arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1.5 1.8 L 8.5 5 L 1.5 8.2 z" fill="var(--fig-blue, #2563eb)"/>
+    </marker>
+  </defs>
+
+  <style>
+    text { font-family: var(--fig-font, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif); }
+    .t-title { font-size: 13.5px; font-weight: 650; fill: var(--fig-fg, #1f2430); }
+    .t-sec { font-size: 12px; font-weight: 650; fill: var(--fig-fg, #1f2430); }
+    .t-node { font-size: 10.8px; font-weight: 600; fill: var(--fig-fg, #1f2430); }
+    .t-sub { font-size: 9.6px; fill: var(--fig-muted-fg, #5c6675); }
+    .t-tiny { font-size: 8.8px; fill: var(--fig-muted-fg, #5c6675); }
+    .t-mono { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", monospace); font-size: 9.4px; fill: var(--fig-fg, #1f2430); }
+    .t-mono-muted { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", monospace); font-size: 9.2px; fill: var(--fig-muted-fg, #5c6675); }
+    .t-pill-blue { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", monospace); font-size: 9.2px; font-weight: 600; fill: var(--fig-blue, #2563eb); }
+    .t-pill-teal { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", monospace); font-size: 9.2px; font-weight: 600; fill: var(--fig-teal, #0f766e); }
+    .t-pill-amber { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", monospace); font-size: 9.2px; font-weight: 600; fill: var(--fig-amber, #c26d06); }
+    .t-pill-red { font-family: var(--fig-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC", monospace); font-size: 9.2px; font-weight: 600; fill: var(--fig-red, #dc2626); }
+    .panel { fill: var(--fig-muted, #f7f8fa); stroke: var(--fig-border, #dfe4ec); stroke-width: 1; }
+    .card { fill: var(--fig-node, #ffffff); stroke: var(--fig-border, #dfe4ec); stroke-width: 1; }
+    .plot-bg { fill: var(--fig-muted, #f7f8fa); stroke: var(--fig-border, #dfe4ec); stroke-width: 1; }
+    .pill-blue { fill: var(--fig-blue-bg, #eff6ff); stroke: var(--fig-blue-bd, #bfd8fe); stroke-width: 1; }
+    .pill-teal { fill: var(--fig-teal-bg, #eefbf8); stroke: var(--fig-teal-bd, #9be5d8); stroke-width: 1; }
+    .pill-amber { fill: var(--fig-amber-bg, #fff8eb); stroke: var(--fig-amber-bd, #f5d491); stroke-width: 1; }
+    .pill-red { fill: var(--fig-red-bg, #fef2f2); stroke: var(--fig-red-bd, #fecaca); stroke-width: 1; }
+    .conn-blue { fill: none; stroke: var(--fig-blue, #2563eb); stroke-width: 1.35; }
+    .axis { stroke: var(--fig-border-strong, #cbd3df); stroke-width: 1; }
+    .dash { stroke: var(--fig-arrow, #8590a2); stroke-width: 1; stroke-dasharray: 3 2.5; fill: none; }
+    .curve-red { fill: var(--fig-red-bg, #fef2f2); stroke: var(--fig-red, #dc2626); stroke-width: 1.6; }
+    .curve-blue { fill: var(--fig-blue-bg, #eff6ff); stroke: var(--fig-blue, #2563eb); stroke-width: 1.6; }
+    .curve-teal { fill: var(--fig-teal-bg, #eefbf8); stroke: var(--fig-teal, #0f766e); stroke-width: 1.6; }
+    .sample-glyph { font-size: 16px; font-weight: 700; }
+  </style>
+
+  <!-- Header -->
+  <circle cx="22" cy="24" r="4.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="34" y="28.5" class="t-title">FFXIV 多主题「字芯 + 描边 + 背景」三值结构与预处理归一化</text>
+
+  <rect x="466" y="13" width="114" height="21" rx="10.5" class="pill-teal"/>
+  <text x="523" y="27" text-anchor="middle" class="t-pill-teal">T4 描边截断 +0.139</text>
+
+  <rect x="586" y="13" width="118" height="21" rx="10.5" class="pill-blue"/>
+  <text x="645" y="27" text-anchor="middle" class="t-pill-blue">T5 红字 78.7→99.6%</text>
+
+  <line x1="16" y1="43" x2="704" y2="43" stroke="var(--fig-border, #dfe4ec)" stroke-width="1"/>
+
+  <!-- Section 1: 4 representative themes -->
+  <rect x="16" y="54" width="688" height="152" rx="8" class="panel"/>
+  <text x="28" y="73" class="t-sec">1. 四类典型主题的文字光学结构（背景 · 12-tap 描边 · 字芯）</text>
+  <text x="692" y="73" text-anchor="end" class="t-mono-muted">UIColor[1] / UIColor[7] · WindowA_BgNormal</text>
+
+  <!-- Card T0 -->
+  <rect x="28" y="84" width="158" height="112" rx="6" class="card"/>
+  <text x="38" y="100" class="t-node">T0 深色（不透明）</text>
+  <rect x="38" y="107" width="138" height="36" rx="4" fill="#313031" stroke="var(--fig-border-strong, #cbd3df)" stroke-width="0.9"/>
+  <!-- simulated black outline + white glyph -->
+  <text x="107" y="131" text-anchor="middle" class="sample-glyph" fill="#000000" dx="-1" dy="0">品质</text>
+  <text x="107" y="131" text-anchor="middle" class="sample-glyph" fill="#000000" dx="1" dy="0">品质</text>
+  <text x="107" y="131" text-anchor="middle" class="sample-glyph" fill="#000000" dx="0" dy="-1">品质</text>
+  <text x="107" y="131" text-anchor="middle" class="sample-glyph" fill="#000000" dx="0" dy="1">品质</text>
+  <text x="107" y="131" text-anchor="middle" class="sample-glyph" fill="#ffffff">品质</text>
+  <text x="38" y="157" class="t-mono-muted">底 (49,48,49) α=100%</text>
+  <text x="38" y="171" class="t-sub">白字 (255) + 黑描边 (0)</text>
+  <text x="38" y="186" class="t-pill-teal">极性 s = +1 · 暗底亮字</text>
+
+  <!-- Card T1 -->
+  <rect x="196" y="84" width="158" height="112" rx="6" class="card"/>
+  <text x="206" y="100" class="t-node">T1 浅色（反色）</text>
+  <rect x="206" y="107" width="138" height="36" rx="4" fill="#f6dab6" stroke="var(--fig-border-strong, #cbd3df)" stroke-width="0.9"/>
+  <text x="275" y="131" text-anchor="middle" class="sample-glyph" fill="#fff3e7" dx="-1" dy="0">品质</text>
+  <text x="275" y="131" text-anchor="middle" class="sample-glyph" fill="#fff3e7" dx="1" dy="0">品质</text>
+  <text x="275" y="131" text-anchor="middle" class="sample-glyph" fill="#fff3e7" dx="0" dy="-1">品质</text>
+  <text x="275" y="131" text-anchor="middle" class="sample-glyph" fill="#fff3e7" dx="0" dy="1">品质</text>
+  <text x="275" y="131" text-anchor="middle" class="sample-glyph" fill="#4c342f">品质</text>
+  <text x="206" y="157" class="t-mono-muted">底 (246,218,182) 暖米</text>
+  <text x="206" y="171" class="t-sub">深棕字 + 浅米描边</text>
+  <text x="206" y="186" class="t-pill-amber">极性 s = -1 · 易误判橙框</text>
+
+  <!-- Card T4 -->
+  <rect x="364" y="84" width="158" height="112" rx="6" class="card"/>
+  <text x="374" y="100" class="t-node">T4 透明白（强白边）</text>
+  <clipPath id="clip-t4"><rect x="374" y="107" width="138" height="36" rx="4"/></clipPath>
+  <g clip-path="url(#clip-t4)">
+    <rect x="374" y="107" width="69" height="36" fill="#9ea2aa"/>
+    <rect x="443" y="107" width="69" height="36" fill="#c7cad1"/>
+  </g>
+  <rect x="374" y="107" width="138" height="36" rx="4" fill="none" stroke="var(--fig-border-strong, #cbd3df)" stroke-width="0.9"/>
+  <text x="443" y="131" text-anchor="middle" class="sample-glyph" fill="#ffffff" dx="-1.2" dy="0">品质</text>
+  <text x="443" y="131" text-anchor="middle" class="sample-glyph" fill="#ffffff" dx="1.2" dy="0">品质</text>
+  <text x="443" y="131" text-anchor="middle" class="sample-glyph" fill="#ffffff" dx="0" dy="-1.2">品质</text>
+  <text x="443" y="131" text-anchor="middle" class="sample-glyph" fill="#ffffff" dx="0" dy="1.2">品质</text>
+  <text x="443" y="131" text-anchor="middle" class="sample-glyph" fill="#000000">品质</text>
+  <text x="374" y="157" class="t-mono-muted">底 (180,182,189) α=87.8%</text>
+  <text x="374" y="171" class="t-sub">纯黑字 (0) + 纯白边 (255)</text>
+  <text x="374" y="186" class="t-pill-red">描边对比度达字芯 40%</text>
+
+  <!-- Card T5 -->
+  <rect x="532" y="84" width="158" height="112" rx="6" class="card"/>
+  <text x="542" y="100" class="t-node">T5 透明绿（暗底红字）</text>
+  <clipPath id="clip-t5"><rect x="542" y="107" width="138" height="36" rx="4"/></clipPath>
+  <g clip-path="url(#clip-t5)">
+    <rect x="542" y="107" width="69" height="36" fill="#1c3f15"/>
+    <rect x="611" y="107" width="69" height="36" fill="#2d5b24"/>
+  </g>
+  <rect x="542" y="107" width="138" height="36" rx="4" fill="none" stroke="var(--fig-border-strong, #cbd3df)" stroke-width="0.9"/>
+  <text x="611" y="131" text-anchor="middle" class="sample-glyph" fill="#000000" dx="-1" dy="0">40</text>
+  <text x="611" y="131" text-anchor="middle" class="sample-glyph" fill="#000000" dx="1" dy="0">40</text>
+  <text x="611" y="131" text-anchor="middle" class="sample-glyph" fill="#000000" dx="0" dy="-1">40</text>
+  <text x="611" y="131" text-anchor="middle" class="sample-glyph" fill="#000000" dx="0" dy="1">40</text>
+  <text x="611" y="131" text-anchor="middle" class="sample-glyph" fill="#9c1414">40</text>
+  <text x="542" y="157" class="t-mono-muted">底 (32,72,24) α=87.8%</text>
+  <text x="542" y="171" class="t-sub">警示红 (133,0,0) + 黑边</text>
+  <text x="542" y="186" class="t-pill-blue">灰度近底 · RGB 差分显著</text>
+
+  <!-- Connector -->
+  <line x1="360" y1="206" x2="360" y2="224" class="conn-blue" marker-end="url(#tv-arr-blue)"/>
+
+  <!-- Section 2: 1D profile comparison on T4 -->
+  <rect x="16" y="228" width="688" height="182" rx="8" class="panel"/>
+  <text x="28" y="247" class="t-sec">2. 以 T4 透明白（背景 182 · 纯白描边 255 · 纯黑字芯 0）为例的 1D 笔画提取响应</text>
+
+  <!-- Card A: P0 / q25 -->
+  <rect x="28" y="257" width="214" height="143" rx="6" class="card"/>
+  <rect x="28" y="257" width="3" height="143" rx="1.5" fill="var(--fig-red, #dc2626)"/>
+  <text x="39" y="273" class="t-node">q25 单向正差（原暗底假设）</text>
+
+  <!-- Plot A -->
+  <rect x="39" y="281" width="192" height="62" rx="4" class="plot-bg"/>
+  <line x1="45" y1="335" x2="225" y2="335" class="axis"/>
+  <!-- original raw curve (dashed) showing bg=182, outline=255, core=0 -->
+  <path d="M 48 302 L 92 302 L 103 288 L 114 334 L 156 334 L 167 288 L 178 302 L 222 302" class="dash"/>
+  <!-- extracted positive signal above bg: only the two white outline spikes! -->
+  <path d="M 92 335 L 103 317 L 112 335 Z M 158 335 L 167 317 L 178 335 Z" class="curve-red"/>
+  <text x="50" y="297" class="t-tiny">原灰度 182</text>
+  <text x="135" y="328" text-anchor="middle" class="t-pill-red">字芯归零</text>
+
+  <text x="39" y="357" class="t-sub">• 浅底深字下 q25 落到笔画本体上</text>
+  <text x="39" y="371" class="t-sub">• 正向截断把字芯挖空，仅剩白描边</text>
+  <rect x="39" y="378" width="192" height="16" rx="4" class="pill-red"/>
+  <text x="135" y="389.5" text-anchor="middle" class="t-pill-red">浅底身份 13.3% · 数字 38.4%</text>
+
+  <!-- Card B: P1b blind -->
+  <rect x="253" y="257" width="214" height="143" rx="6" class="card"/>
+  <rect x="253" y="257" width="3" height="143" rx="1.5" fill="var(--fig-blue, #2563eb)"/>
+  <text x="264" y="273" class="t-node">P1b: max_c |RGB − bg|（盲回退）</text>
+
+  <!-- Plot B -->
+  <rect x="264" y="281" width="192" height="62" rx="4" class="plot-bg"/>
+  <line x1="270" y1="335" x2="450" y2="335" class="axis"/>
+  <!-- extracted abs diff: shoulders 73 + core 182 + shoulders 73 -->
+  <path d="M 273 335 L 316 335 L 327 316 L 336 335 L 341 290 L 379 290 L 384 335 L 393 316 L 404 335 L 447 335" class="curve-blue"/>
+  <text x="360" y="309" text-anchor="middle" class="t-pill-blue">字芯 182</text>
+  <text x="307" y="313" text-anchor="middle" class="t-tiny">边晕 73</text>
+  <text x="414" y="313" text-anchor="middle" class="t-tiny">边晕 73</text>
+
+  <text x="264" y="357" class="t-sub">• 零配置全盲，多通道保住 T5 红字</text>
+  <text x="264" y="371" class="t-sub">• 绝对值将白描边翻正，笔画略增粗</text>
+  <rect x="264" y="378" width="192" height="16" rx="4" class="pill-blue"/>
+  <text x="360" y="389.5" text-anchor="middle" class="t-pill-blue">T4 ZNCC 0.705 · 身份 99.4%</text>
+
+  <!-- Card C: P6 with 1-bit polarity -->
+  <rect x="478" y="257" width="214" height="143" rx="6" class="card"/>
+  <rect x="478" y="257" width="3" height="143" rx="1.5" fill="var(--fig-teal, #0f766e)"/>
+  <text x="489" y="273" class="t-node">P6: max(0, max_c(s·(RGB − bg)))</text>
+
+  <!-- Plot C -->
+  <rect x="489" y="281" width="192" height="62" rx="4" class="plot-bg"/>
+  <line x1="495" y1="335" x2="675" y2="335" class="axis"/>
+  <!-- clipped shoulders hint (dashed below baseline) -->
+  <path d="M 526 335 L 536 341 L 545 335 M 625 335 L 634 341 L 644 335" class="dash"/>
+  <!-- clean core pulse only (wider so label sits comfortably inside) -->
+  <path d="M 498 335 L 545 335 L 550 290 L 620 290 L 625 335 L 672 335" class="curve-teal"/>
+  <text x="585" y="310" text-anchor="middle" class="t-pill-teal">纯净字芯 182</text>
+  <text x="521" y="328" text-anchor="middle" class="t-tiny">白边=0</text>
+  <text x="649" y="328" text-anchor="middle" class="t-tiny">白边=0</text>
+
+  <text x="489" y="357" class="t-sub">• 1-bit 极性位 s 裁掉反极性描边</text>
+  <text x="489" y="371" class="t-sub">• 8 主题统一输出为「黑底亮字」</text>
+  <rect x="489" y="378" width="192" height="16" rx="4" class="pill-teal"/>
+  <text x="585" y="389.5" text-anchor="middle" class="t-pill-teal">T4 ZNCC 0.844 · 身份 100.0%</text>
+</svg>

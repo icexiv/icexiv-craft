@@ -65,11 +65,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798027552,
-        "narHash": "sha256-XuFqzz7yzLx+ZHvYg2aDyRG3zBwIaCzFmQKv5TtQZl4=",
+        "lastModified": 1798644222,
+        "narHash": "sha256-fEmEFsbmQO2yIRtW/TrAs8tlogb215ArQ2Xi8v1TUeQ=",
         "owner": "AzurIce",
         "repo": "notist",
-        "rev": "d7bc119fe1903bcc8f0a97e5de8f307d929c2942",
+        "rev": "a104a92d5c8fa7e642fa5fe915c7f4b739bb15d0",
         "type": "github"
       },
       "original": {

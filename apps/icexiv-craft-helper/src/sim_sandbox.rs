@@ -1285,6 +1285,8 @@ impl SimSandbox {
             window_temporarily_hidden: false,
             window_status_text: "SIM 沙盒 · CN 7.55 球表 + SH-Det 实时模拟".to_string(),
             frame_size: Some((1920, 1080)),
+            raw_frame_size: None,
+            client_crop: None,
             buffer_to_game_scale: 1.0,
             capture_ms: Some(0.4),
             capture_backend_label: "sim-sandbox".to_string(),

@@ -20,13 +20,19 @@ use crate::ValuePair;
 use crate::condition::rgb_to_hsv;
 pub use crate::font_bank::DigitFontFamily;
 use crate::font_bank::{CANON_H, FamilyBank, FontBank, GlyphTemplate, active_font_bank};
+use crate::primitives::{
+    PanelBgMode, TextPolarity, UnsignedGradTemplate, extract_panel_text_foreground,
+    unsigned_gradient_orientation_score,
+};
 use crate::text_match::resample_bilinear;
 
-/// 数值读取模式：区分面板内部暗底数字与叠加在 3D 画面上的 HUD 数字
+/// 数值读取模式：区分面板内部数字（全 8 主题统一 L1 管线）与叠加在 3D 画面上的 HUD 数字
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DigitReadMode {
-    /// 面板内深灰/带色暗底上的亮色数字（白/浅青/亮红/亮黄/亮绿，支持工次、耐久、进展、品质及通用面板数值）
+    /// 面板内通用数字（兼容旧调用方，等价于 `Panel(TextPolarity::AutoBlind)` 全盲全主题提取）
     DarkPanel,
+    /// 全 8 主题统一面板数字模式（携带可选 1-bit L1 极性提示 `P6`，`AutoBlind` 时退化为 `P1b`）
+    Panel(TextPolarity),
     /// `_ParameterWidget` 等叠加在 3D 场景上的带暗描边高亮白字（如 CP 数值、内静角标）
     HudOverlay,
 }
@@ -90,7 +96,7 @@ pub fn read_uint_with_family(
     mode: DigitReadMode,
     family: DigitFontFamily,
 ) -> Option<UintReadResult> {
-    read_uint_with_bank(roi, mode, family, active_font_bank())
+    read_uint_with_bank(roi, mode, family, &active_font_bank())
 }
 
 /// 从 ROI 裁剪图像中按指定字族识别无符号整数并返回 Top-2 备选候选及前景能量解释率 `coverage`
@@ -99,7 +105,7 @@ pub(crate) fn read_uint_with_family_and_coverage(
     mode: DigitReadMode,
     family: DigitFontFamily,
 ) -> Option<(UintReadResult, f32)> {
-    read_uint_with_bank_and_coverage(roi, mode, family, active_font_bank())
+    read_uint_with_bank_and_coverage(roi, mode, family, &active_font_bank())
 }
 
 /// 使用显式模板库按指定字族识别无符号整数（供原生/离线隔离测试调用）
@@ -141,7 +147,7 @@ fn read_uint_with_bank_and_coverage(
 
 /// 使用斜体常规字族（右倾 `AXIS` + 直立 `Regular` 兜底）识别无符号整数（如 FF14「内静」斜体堆叠角标）
 pub fn read_uint_italic_regular(roi: &RgbaImage, mode: DigitReadMode) -> Option<UintReadResult> {
-    read_uint_italic_regular_with_bank(roi, mode, active_font_bank())
+    read_uint_italic_regular_with_bank(roi, mode, &active_font_bank())
 }
 
 /// 使用显式模板库以斜体常规字族（右倾 `AXIS` + 直立 `Regular` 兜底）识别无符号整数
@@ -211,7 +217,7 @@ pub fn read_fraction_with_family(
     mode: DigitReadMode,
     family: DigitFontFamily,
 ) -> Option<FractionReadResult> {
-    read_fraction_with_bank(roi, mode, family, active_font_bank())
+    read_fraction_with_bank(roi, mode, family, &active_font_bank())
 }
 
 /// 从 ROI 裁剪图像中按指定字族识别分数对并返回 Top-2 备选候选及前景能量解释率 `coverage`
@@ -220,7 +226,7 @@ pub(crate) fn read_fraction_with_family_and_coverage(
     mode: DigitReadMode,
     family: DigitFontFamily,
 ) -> Option<(FractionReadResult, f32)> {
-    read_fraction_with_bank_and_coverage(roi, mode, family, active_font_bank())
+    read_fraction_with_bank_and_coverage(roi, mode, family, &active_font_bank())
 }
 
 /// 使用显式模板库按指定字族识别分数对（供原生/离线隔离测试调用）
@@ -307,7 +313,7 @@ pub fn read_digit_string_with_family(
         allow_slash,
         allow_colon,
         family,
-        active_font_bank(),
+        &active_font_bank(),
     )
 }
 
@@ -328,7 +334,7 @@ pub fn read_digit_string_with_bank(
     let (strip, sw) = extract_canonical_strip(roi, mode, allow_slash)?;
     let (col_sq, sq_prefix) = precompute_strip_energy(&strip, sw);
 
-    match family {
+    let decoded = match family {
         DigitFontFamily::Condensed => {
             let primary = decode_family_with_refine(
                 &strip,
@@ -341,30 +347,31 @@ pub fn read_digit_string_with_bank(
                 false,
             );
             if is_confident_decode(&primary, allow_slash, allow_colon, 0.89, 0.65) {
-                return primary;
+                primary
+            } else {
+                let fb1 = decode_family_with_refine(
+                    &strip,
+                    sw,
+                    &col_sq,
+                    &sq_prefix,
+                    allow_slash,
+                    allow_colon,
+                    &bank.blocky_condensed,
+                    true,
+                );
+                let best = pick_better_decode(primary, fb1, allow_slash, allow_colon);
+                let fb2 = decode_family_with_refine(
+                    &strip,
+                    sw,
+                    &col_sq,
+                    &sq_prefix,
+                    allow_slash,
+                    allow_colon,
+                    &bank.blocky_regular,
+                    true,
+                );
+                pick_better_decode(best, fb2, allow_slash, allow_colon)
             }
-            let fb1 = decode_family_with_refine(
-                &strip,
-                sw,
-                &col_sq,
-                &sq_prefix,
-                allow_slash,
-                allow_colon,
-                &bank.blocky_condensed,
-                true,
-            );
-            let best = pick_better_decode(primary, fb1, allow_slash, allow_colon);
-            let fb2 = decode_family_with_refine(
-                &strip,
-                sw,
-                &col_sq,
-                &sq_prefix,
-                allow_slash,
-                allow_colon,
-                &bank.blocky_regular,
-                true,
-            );
-            pick_better_decode(best, fb2, allow_slash, allow_colon)
         }
         DigitFontFamily::Regular => {
             let primary = decode_family_with_refine(
@@ -378,19 +385,20 @@ pub fn read_digit_string_with_bank(
                 false,
             );
             if is_confident_decode(&primary, allow_slash, allow_colon, 0.76, 0.65) {
-                return primary;
+                primary
+            } else {
+                let fb = decode_family_with_refine(
+                    &strip,
+                    sw,
+                    &col_sq,
+                    &sq_prefix,
+                    allow_slash,
+                    allow_colon,
+                    &bank.blocky_regular,
+                    true,
+                );
+                pick_better_decode(primary, fb, allow_slash, allow_colon)
             }
-            let fb = decode_family_with_refine(
-                &strip,
-                sw,
-                &col_sq,
-                &sq_prefix,
-                allow_slash,
-                allow_colon,
-                &bank.blocky_regular,
-                true,
-            );
-            pick_better_decode(primary, fb, allow_slash, allow_colon)
         }
         DigitFontFamily::Geometric => {
             let primary = if mode == DigitReadMode::HudOverlay {
@@ -407,19 +415,20 @@ pub fn read_digit_string_with_bank(
                     false,
                 );
                 if is_confident_decode(&it, allow_slash, allow_colon, 0.80, 0.52) {
-                    return it;
+                    it
+                } else {
+                    let up = decode_family_with_refine(
+                        &strip,
+                        sw,
+                        &col_sq,
+                        &sq_prefix,
+                        allow_slash,
+                        allow_colon,
+                        &bank.geometric,
+                        false,
+                    );
+                    pick_better_decode(it, up, allow_slash, allow_colon)
                 }
-                let up = decode_family_with_refine(
-                    &strip,
-                    sw,
-                    &col_sq,
-                    &sq_prefix,
-                    allow_slash,
-                    allow_colon,
-                    &bank.geometric,
-                    false,
-                );
-                pick_better_decode(it, up, allow_slash, allow_colon)
             } else {
                 decode_family_with_refine(
                     &strip,
@@ -433,49 +442,48 @@ pub fn read_digit_string_with_bank(
                 )
             };
             if is_confident_decode(&primary, allow_slash, allow_colon, 0.72, 0.52) {
-                return primary;
-            }
-            let fb_wide = decode_family_with_refine(
-                &strip,
-                sw,
-                &col_sq,
-                &sq_prefix,
-                allow_slash,
-                allow_colon,
-                &bank.blocky_wide,
-                true,
-            );
-            let primary_is_clean = |d: &DigitReadDetailed| -> bool {
-                d.coverage >= 0.60
-                    && d.confidence >= 0.55
-                    && (!allow_slash || parse_fraction_text(&d.text).is_some())
-                    && (!allow_colon || d.text.contains(':'))
-            };
-            // 若主 `Geometric` 解码已覆盖前景主体且格式合法，禁止回退模板以更多字位切碎宽体 Meidinger 数字
-            // （例如将宽体 `"55"` 切碎成 `"4545"` / `"5851"`）。
-            let best_wide = match (&primary, &fb_wide) {
-                (Some(p), Some(f)) if primary_is_clean(p) && f.glyph_count > p.glyph_count => {
-                    primary
+                primary
+            } else {
+                let fb_wide = decode_family_with_refine(
+                    &strip,
+                    sw,
+                    &col_sq,
+                    &sq_prefix,
+                    allow_slash,
+                    allow_colon,
+                    &bank.blocky_wide,
+                    true,
+                );
+                let primary_is_clean = |d: &DigitReadDetailed| -> bool {
+                    d.coverage >= 0.60
+                        && d.confidence >= 0.55
+                        && (!allow_slash || parse_fraction_text(&d.text).is_some())
+                        && (!allow_colon || d.text.contains(':'))
+                };
+                let best_wide = match (&primary, &fb_wide) {
+                    (Some(p), Some(f)) if primary_is_clean(p) && f.glyph_count > p.glyph_count => {
+                        primary
+                    }
+                    _ => pick_better_decode(primary, fb_wide, allow_slash, allow_colon),
+                };
+                if !allow_slash
+                    || is_confident_decode(&best_wide, allow_slash, allow_colon, 0.72, 0.65)
+                {
+                    best_wide
+                } else {
+                    let fb_reg = decode_family_with_refine(
+                        &strip,
+                        sw,
+                        &col_sq,
+                        &sq_prefix,
+                        allow_slash,
+                        allow_colon,
+                        &bank.blocky_regular,
+                        true,
+                    );
+                    pick_better_decode(best_wide, fb_reg, allow_slash, allow_colon)
                 }
-                _ => pick_better_decode(primary, fb_wide, allow_slash, allow_colon),
-            };
-            // 纯整数（如工次 `step_count`）严禁回退至窄体 `blocky_regular`（避免宽体 Meidinger 被拆成 4 位）；
-            // 仅在分数模式（如合成 0.62 窄体回归图 `"80/80"`）下且宽体字族未能高置信解析出有效 `/` 分数时才兜底 `blocky_regular`。
-            if !allow_slash || is_confident_decode(&best_wide, allow_slash, allow_colon, 0.72, 0.65)
-            {
-                return best_wide;
             }
-            let fb_reg = decode_family_with_refine(
-                &strip,
-                sw,
-                &col_sq,
-                &sq_prefix,
-                allow_slash,
-                allow_colon,
-                &bank.blocky_regular,
-                true,
-            );
-            pick_better_decode(best_wide, fb_reg, allow_slash, allow_colon)
         }
         DigitFontFamily::Auto => {
             let mut best: Option<DigitReadDetailed> = None;
@@ -531,6 +539,90 @@ pub fn read_digit_string_with_bank(
             }
             best
         }
+    };
+
+    // Gray-zone Steger P4+M4b unsigned gradient orientation arbitration for single-digit /
+    // tight-margin low-confidence panel decodes (e.g. red text on translucent dark-green split).
+    if mode != DigitReadMode::HudOverlay
+        && let Some(mut res) = decoded
+    {
+        if res.glyph_count == 1
+            && !allow_slash
+            && !allow_colon
+            && (res.confidence < 0.72 || res.alternatives.first().is_some_and(|a| a.margin < 0.04))
+        {
+            maybe_rescore_single_digit_grad_ori(roi, &mut res, family, bank);
+        }
+        return Some(res);
+    }
+
+    decoded
+}
+
+/// Secondary gray-zone arbiter using same-scale Steger `P4 + M4b` unsigned gradient orientation
+/// correlation on single-digit ROIs when 1D-DP primary decode is uncertain or has a razor-thin margin.
+fn maybe_rescore_single_digit_grad_ori(
+    roi: &RgbaImage,
+    res: &mut DigitReadDetailed,
+    family: DigitFontFamily,
+    bank: &FontBank,
+) {
+    let fb = match family {
+        DigitFontFamily::Condensed => &bank.condensed,
+        DigitFontFamily::Geometric => &bank.geometric,
+        DigitFontFamily::Regular | DigitFontFamily::Auto => &bank.regular,
+    };
+    let Some(top_ch) = res.text.chars().next() else {
+        return;
+    };
+    let mut cands: Vec<char> = vec![top_ch];
+    for alt in &res.alternatives {
+        if alt.text.chars().count() == 1
+            && let Some(ch) = alt.text.chars().next()
+            && ch.is_ascii_digit()
+            && !cands.contains(&ch)
+        {
+            cands.push(ch);
+        }
+    }
+    if cands.len() < 2 {
+        return;
+    }
+
+    let mut scored: Vec<(char, f32)> = Vec::with_capacity(cands.len());
+    for &ch in &cands {
+        let Some(tmpl) = fb.base_digits.iter().find(|t| t.ch == ch) else {
+            continue;
+        };
+        let Some(g_tmpl) = UnsignedGradTemplate::from_gray(&tmpl.raw, tmpl.w, CANON_H) else {
+            continue;
+        };
+        let sc = unsigned_gradient_orientation_score(roi, &g_tmpl);
+        scored.push((ch, sc));
+    }
+    if scored.len() < 2 {
+        return;
+    }
+    let top_sc = scored[0].1;
+    let mut best_idx = 0usize;
+    for (i, &(_, sc)) in scored.iter().enumerate().skip(1) {
+        if sc > scored[best_idx].1 {
+            best_idx = i;
+        }
+    }
+    // Only override DP when P4+M4b shows a decisive margin (>= +0.08) over the original top-1
+    if best_idx != 0 && scored[best_idx].1 >= top_sc + 0.08 && scored[best_idx].1 >= 0.55 {
+        let old_text = res.text.clone();
+        res.text = scored[best_idx].0.to_string();
+        res.confidence = res.confidence.max(scored[best_idx].1);
+        res.alternatives.retain(|a| a.text != res.text);
+        res.alternatives.insert(
+            0,
+            DigitAltCandidate {
+                text: old_text,
+                margin: (scored[best_idx].1 - top_sc).max(0.01),
+            },
+        );
     }
 }
 
@@ -647,41 +739,26 @@ fn extract_continuous_signal(
     allow_slash: bool,
 ) -> Option<GrayMap> {
     match mode {
-        DigitReadMode::DarkPanel => extract_dark_panel_signal(roi, allow_slash),
+        DigitReadMode::DarkPanel => extract_panel_signal(roi, TextPolarity::AutoBlind, allow_slash),
+        DigitReadMode::Panel(polarity) => extract_panel_signal(roi, polarity, allow_slash),
         DigitReadMode::HudOverlay => extract_hud_overlay_signal(roi),
     }
 }
 
-fn extract_dark_panel_signal(roi: &RgbaImage, allow_slash: bool) -> Option<GrayMap> {
-    let (w_u, h_u) = roi.dimensions();
-    let w = w_u as usize;
-    let h = h_u as usize;
+fn extract_panel_signal(
+    roi: &RgbaImage,
+    polarity: TextPolarity,
+    allow_slash: bool,
+) -> Option<GrayMap> {
+    let fg = extract_panel_text_foreground(roi, PanelBgMode::BlockColMedian1D, polarity)?;
+    let w = fg.width;
+    let h = fg.height;
     let len = w * h;
     if w < 4 || h < 6 || len == 0 {
         return None;
     }
 
-    let mut rs = Vec::with_capacity(len);
-    let mut gs = Vec::with_capacity(len);
-    let mut bs = Vec::with_capacity(len);
-    for p in roi.pixels() {
-        rs.push(p[0]);
-        gs.push(p[1]);
-        bs.push(p[2]);
-    }
-    let q25 = len / 4;
-    let bg_r = f32::from(*rs.select_nth_unstable(q25).1);
-    let bg_g = f32::from(*gs.select_nth_unstable(q25).1);
-    let bg_b = f32::from(*bs.select_nth_unstable(q25).1);
-
-    let mut diffs = Vec::with_capacity(len);
-    for p in roi.pixels() {
-        let dr = (f32::from(p[0]) - bg_r).max(0.0);
-        let dg = (f32::from(p[1]) - bg_g).max(0.0);
-        let db = (f32::from(p[2]) - bg_b).max(0.0);
-        diffs.push(dr.max(dg).max(db));
-    }
-
+    let mut diffs = fg.data;
     let mut sorted = diffs.clone();
     let p99_idx = (len * 99) / 100;
     let p98_idx = (len * 98) / 100;
@@ -1597,8 +1674,12 @@ pub fn binarize_roi(roi: &RgbaImage, mode: DigitReadMode) -> Option<Vec<u8>> {
     }
 
     match mode {
-        DigitReadMode::DarkPanel => {
-            let sig = extract_dark_panel_signal(roi, false)?;
+        DigitReadMode::DarkPanel | DigitReadMode::Panel(_) => {
+            let polarity = match mode {
+                DigitReadMode::Panel(p) => p,
+                _ => TextPolarity::AutoBlind,
+            };
+            let sig = extract_panel_signal(roi, polarity, false)?;
             let mut mask = vec![0u8; len];
             let mut fg = 0usize;
             for (i, &v) in sig.data.iter().enumerate() {
@@ -1829,8 +1910,7 @@ pub fn split_wide_components(
 mod tests {
     use super::*;
     use crate::font_bank::offline_font_bank;
-    use crate::text_match::shared_cjk_font;
-    use ab_glyph::{Font, PxScale, ScaleFont, point};
+    use crate::text_match::resample_bilinear;
     use image::Rgba;
 
     #[allow(clippy::too_many_arguments)]
@@ -1988,43 +2068,61 @@ mod tests {
         px_size: f32,
         bg: Rgba<u8>,
     ) -> Option<RgbaImage> {
-        let font = shared_cjk_font()?;
-        let scale = PxScale::from(px_size);
-        let scaled = font.as_scaled(scale);
-        let baseline = scaled.ascent().ceil() + 8.0;
-        let letter_spacing = px_size * 0.04;
+        let bank = offline_font_bank();
+        let templates = &bank.regular.base_with_slash;
+        let colon_tmpl = bank.regular.base_with_colon.iter().find(|t| t.ch == ':')?;
+        let target_h = (px_size * 0.72).round().max(10.0) as usize;
+        let gap = (px_size * 0.08).round().max(1.0) as usize;
+        let space_w = (px_size * 0.30).round().max(3.0) as usize;
+        let pad_x = 10usize;
+        let pad_y = 8usize;
 
-        let mut pen_x = 10.0f32;
-        let mut glyphs = Vec::new();
+        let mut glyphs: Vec<(usize, usize, Vec<f32>, Rgba<u8>)> = Vec::new();
+        let mut total_w = pad_x * 2;
         for (text, fg) in segments {
             for ch in text.chars() {
-                let gid = font.glyph_id(ch);
-                let g = gid.with_scale_and_position(scale, point(pen_x, baseline));
-                pen_x += scaled.h_advance(gid) + letter_spacing;
-                if let Some(outlined) = font.outline_glyph(g) {
-                    glyphs.push((outlined, *fg));
+                if ch == ' ' {
+                    total_w += space_w;
+                    glyphs.push((space_w, 0, Vec::new(), *fg));
+                    continue;
                 }
+                let tmpl = if ch == ':' {
+                    colon_tmpl
+                } else {
+                    templates.iter().find(|t| t.ch == ch)?
+                };
+                let tw = ((tmpl.w as f32 / crate::font_bank::CANON_H as f32) * target_h as f32)
+                    .round()
+                    .max(2.0) as usize;
+                let resampled =
+                    resample_bilinear(&tmpl.raw, tmpl.w, crate::font_bank::CANON_H, tw, target_h);
+                total_w += tw + gap;
+                glyphs.push((tw, target_h, resampled, *fg));
             }
         }
-        let w = (pen_x.ceil() as u32 + 12).max(24);
-        let h = ((baseline - scaled.descent()).ceil() as u32 + 10).max(20);
+        let w = total_w.max(24) as u32;
+        let h = (target_h + pad_y * 2).max(20) as u32;
         let mut img = RgbaImage::from_pixel(w, h, bg);
-        for (outlined, fg) in glyphs {
-            let bounds = outlined.px_bounds();
-            let ox = bounds.min.x.floor() as i32;
-            let oy = bounds.min.y.floor() as i32;
-            outlined.draw(|gx, gy, cov| {
-                let x = ox + gx as i32;
-                let y = oy + gy as i32;
-                if x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h {
-                    let px = img.get_pixel_mut(x as u32, y as u32);
-                    let a = cov.clamp(0.0, 1.0);
+        let mut pen_x = pad_x;
+        for (gw, gh, buf, fg) in glyphs {
+            if gh == 0 {
+                pen_x += gw;
+                continue;
+            }
+            for dy in 0..gh {
+                for dx in 0..gw {
+                    let a = buf[dy * gw + dx].clamp(0.0, 1.0);
+                    if a <= 0.01 {
+                        continue;
+                    }
+                    let px = img.get_pixel_mut((pen_x + dx) as u32, (pad_y + dy) as u32);
                     for c in 0..3 {
                         let blended = f32::from(px[c]) * (1.0 - a) + f32::from(fg[c]) * a;
                         px[c] = blended.round().clamp(0.0, 255.0) as u8;
                     }
                 }
-            });
+            }
+            pen_x += gw + gap;
         }
         Some(img)
     }

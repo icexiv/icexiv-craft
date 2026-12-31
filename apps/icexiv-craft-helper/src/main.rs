@@ -5330,6 +5330,53 @@ mod tests {
     }
 
     #[test]
+    fn settings_game_dir_primary_above_optional_config_dir_and_native_font_warning() {
+        let mut state = AppState::audit_settings_state(false);
+        state.settings_tab = crate::state::SettingsTab::Game;
+        state.config.ffxiv_game_dir_override = None;
+        state.config.ffxiv_config_dir_override = None;
+        state.detected_game_dirs = vec![ffprofile::LocatedPath {
+            path: PathBuf::from(r"D:\Games\FFXIV"),
+            source: ffprofile::LocationSource::StandardPath,
+        }];
+        state.detected_config_dirs = vec![ffprofile::LocatedPath {
+            path: PathBuf::from(r"D:\Games\FFXIV\game\My Games\FINAL FANTASY XIV - A Realm Reborn"),
+            source: ffprofile::LocationSource::StandardPath,
+        }];
+        state.sync_detected_path_inputs();
+
+        let (_, out) = render_audit::render_state_to_image(&mut state, 1180, 960);
+        let texts = render_audit::collect_text_shapes(&out);
+
+        let game_label = texts
+            .iter()
+            .find(|t| t.text == "FF14 游戏安装目录")
+            .expect("primary FF14 游戏安装目录 label must render");
+        let cfg_label = texts
+            .iter()
+            .find(|t| t.text == "角色配置目录（可选覆盖）")
+            .expect("secondary optional 角色配置目录 label must render");
+        assert!(
+            game_label.rect.min.y < cfg_label.rect.min.y,
+            "FF14 游戏安装目录 (y={}) must be placed above 角色配置目录（可选覆盖）(y={})",
+            game_label.rect.min.y,
+            cfg_label.rect.min.y
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.text.contains("未加载游戏资源") || t.text.contains("SqPack")),
+            "expected SqPack resource readiness badge next to game directory input"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.text.contains("未激活游戏原生字体（请配置游戏安装目录）")),
+            "expected native game font warning copy when SqPack native font is unloaded"
+        );
+    }
+
+    #[test]
     fn winfix3_exclusive_fullscreen_screenmode1_detection_and_banners() {
         let mk_snap = |mode: u32| {
             let cfg = icexiv_data::dat::FfxivCfg::parse(&format!(

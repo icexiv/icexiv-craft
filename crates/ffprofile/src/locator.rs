@@ -219,24 +219,38 @@ pub fn config_dir_from_process_path(process_path: &Path) -> Option<PathBuf> {
     config_dirs_from_game_dir(exe_dir).into_iter().next()
 }
 
+fn resolve_sqpack_dir_compat(dir: &Path) -> Option<PathBuf> {
+    #[cfg(feature = "sqpack")]
+    {
+        crate::sqpack::resolve_sqpack_dir(dir)
+    }
+    #[cfg(not(feature = "sqpack"))]
+    {
+        let clean = sanitize_path_ref(dir);
+        [
+            clean.join("game").join("sqpack"),
+            clean.join("sqpack"),
+            clean,
+        ]
+        .into_iter()
+        .find(|cand| cand.is_dir() && cand.join("ffxiv").is_dir())
+    }
+}
+
 /// Derive the FFXIV game root directory from a running `ffxiv_dx11.exe` executable path.
 pub fn game_dir_from_process_path(process_path: &Path) -> Option<PathBuf> {
     let exe_dir = process_path.parent()?;
-    if exe_dir.join("sqpack").is_dir() {
-        if exe_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("game"))
-            && let Some(parent) = exe_dir.parent()
-        {
-            return Some(parent.to_path_buf());
-        }
-        return Some(exe_dir.to_path_buf());
+    let sqpack = resolve_sqpack_dir_compat(exe_dir)?;
+    let parent = sqpack.parent()?;
+    if parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("game"))
+        && let Some(root) = parent.parent()
+    {
+        return Some(root.to_path_buf());
     }
-    if exe_dir.join("game").join("sqpack").is_dir() {
-        return Some(exe_dir.to_path_buf());
-    }
-    None
+    Some(parent.to_path_buf())
 }
 
 /// Cross-platform Windows config-dir assembly helper (shared by [`WindowsDataLocator`] and unit tests).
@@ -419,15 +433,7 @@ pub trait FfxivDataLocator: Send + Sync {
     }
 
     fn locate_sqpack_dir(&self, game_root: &Path) -> Option<PathBuf> {
-        let nested = game_root.join("game").join("sqpack");
-        if nested.is_dir() {
-            return Some(nested);
-        }
-        let direct = game_root.join("sqpack");
-        if direct.is_dir() {
-            return Some(direct);
-        }
-        None
+        resolve_sqpack_dir_compat(game_root)
     }
 
     fn best_config_dir(&self, explicit_override: Option<&Path>) -> Option<PathBuf> {
@@ -567,23 +573,22 @@ pub fn parse_xlcore_launcher_ini_game_path(raw: &str) -> Option<PathBuf> {
 
 /// Derive an FFXIV game root directory from a CN/co-located character config directory
 /// (e.g. `<game_root>/game/My Games/FINAL FANTASY XIV - A Realm Reborn` -> `<game_root>`)
-/// by walking ancestors and checking for `<ancestor>/game/sqpack` or `<ancestor>/sqpack`.
+/// by walking ancestors and validating `<sqpack>/ffxiv`.
 pub fn game_dir_from_config_dir(config_dir: &Path) -> Option<PathBuf> {
     let clean = sanitize_path_ref(config_dir);
     for ancestor in clean.ancestors().take(6) {
-        if ancestor.join("game").join("sqpack").is_dir() {
-            return Some(ancestor.to_path_buf());
-        }
-        if ancestor.join("sqpack").is_dir() {
-            if ancestor
+        if let Some(sqpack) = resolve_sqpack_dir_compat(ancestor)
+            && let Some(parent) = sqpack.parent()
+        {
+            if parent
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.eq_ignore_ascii_case("game"))
-                && let Some(parent) = ancestor.parent()
+                && let Some(root) = parent.parent()
             {
-                return Some(parent.to_path_buf());
+                return Some(root.to_path_buf());
             }
-            return Some(ancestor.to_path_buf());
+            return Some(parent.to_path_buf());
         }
     }
     None

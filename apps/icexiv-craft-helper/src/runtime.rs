@@ -38,19 +38,20 @@ use ffprofile::{
 };
 use local_api::LocalApiServer;
 use platform::{
-    CaptureBackendPreference, PlatformError, default_window_capturer_with_config,
-    default_window_capturer_with_preference,
+    CaptureBackendPreference, ClientSizeHint, CropRect, PlatformError,
+    default_window_capturer_with_config, default_window_capturer_with_preference,
 };
 use rl_models::ActiveModelStore;
 use telemetry::{unix_now_secs, unix_timestamp_ms};
 use vision::{
-    CharacterStatsReader, CharacterStatsReading, ConditionClassification, CraftLogReader,
-    CraftLogWindowKind, CraftingBuffKind, DutyActionIconKind, DutySteadyHandObservation,
-    DutySteadyHandObservationSource, HotbarGcdDetector, HotbarGcdReading,
-    HotbarSpecialistAvailabilityDetector, HotbarSpecialistReading, IconAvailabilityConfig,
-    IconAvailabilityState, RECIPE_TITLE_HIGH_CONF_MARGIN, RECIPE_TITLE_HIGH_CONF_SCORE,
-    RECIPE_TITLE_MIN_MARGIN, RECIPE_TITLE_MIN_SCORE, SkillDispatchTable, SynthesisFrameReader,
-    SynthesisLayoutKind, SynthesisObservation, SynthesisWindowRois, TextMatchResult,
+    CharacterStatsReader, CharacterStatsReading, ConditionClassification, CraftLogLandmark,
+    CraftLogReader, CraftLogWindowKind, CraftingBuffKind, DutyActionIconKind,
+    DutySteadyHandObservation, DutySteadyHandObservationSource, HotbarGcdDetector,
+    HotbarGcdReading, HotbarSpecialistAvailabilityDetector, HotbarSpecialistReading,
+    IconAvailabilityConfig, IconAvailabilityState, RECIPE_TITLE_HIGH_CONF_MARGIN,
+    RECIPE_TITLE_HIGH_CONF_SCORE, RECIPE_TITLE_MIN_MARGIN, RECIPE_TITLE_MIN_SCORE,
+    SkillDispatchTable, SynthesisFrameReader, SynthesisLayoutKind, SynthesisObservation,
+    SynthesisWindowRois, TextMatchResult, TextPolarity, WindowArbiter, WindowHypothesis,
     WksMissionBoardDebouncer, WksMissionBoardReader, WksRecipeNotebookReader,
     WksRecipeNotebookReading,
 };
@@ -297,6 +298,8 @@ pub struct RuntimeSamplePayload {
     #[allow(dead_code)]
     pub read_ms: f32,
     pub frame_size: (u32, u32),
+    pub raw_frame_size: Option<(u32, u32)>,
+    pub client_crop: Option<CropRect>,
     pub buffer_to_game_scale: f32,
     pub target_is_foreground: bool,
     pub observation: SynthesisObservation,
@@ -1070,6 +1073,11 @@ impl LiveCopilotPipeline {
         }
     }
 
+    /// Whether the current active crafting session has locked/initialized a recognized recipe.
+    pub fn is_recipe_initialized(&self) -> bool {
+        self.recipe_initialized
+    }
+
     /// 返回当前帧是否需要按需执行 `Synthesis` N47 配方标题封闭词表消歧：
     /// - 稳态已通过 N47 锁定配方名、单配方无多名称碰撞、或手动固定配方时严格返回 `None`（0.00 ms OCR）；
     /// - 仅在同 `(job, P, Q, D, layout)` 碰撞组包含 `> 1` 个不同配方名且尚未锁定时返回去重候选名列表。
@@ -1735,6 +1743,8 @@ impl LiveCopilotPipeline {
                 capture_ms,
                 read_ms,
                 frame_size,
+                raw_frame_size: None,
+                client_crop: None,
                 buffer_to_game_scale: 1.0,
                 target_is_foreground: true,
                 observation: suppressed_obs,
@@ -1875,6 +1885,8 @@ impl LiveCopilotPipeline {
                 capture_ms,
                 read_ms,
                 frame_size,
+                raw_frame_size: None,
+                client_crop: None,
                 buffer_to_game_scale: 1.0,
                 target_is_foreground: true,
                 observation: obs,
@@ -2074,6 +2086,8 @@ impl LiveCopilotPipeline {
                         capture_ms,
                         read_ms,
                         frame_size,
+                        raw_frame_size: None,
+                        client_crop: None,
                         buffer_to_game_scale: 1.0,
                         target_is_foreground: true,
                         observation: suppressed_obs,
@@ -2156,6 +2170,8 @@ impl LiveCopilotPipeline {
                 capture_ms,
                 read_ms,
                 frame_size,
+                raw_frame_size: None,
+                client_crop: None,
                 buffer_to_game_scale: 1.0,
                 target_is_foreground: true,
                 observation: obs,
@@ -2479,6 +2495,8 @@ impl LiveCopilotPipeline {
                 capture_ms,
                 read_ms,
                 frame_size,
+                raw_frame_size: None,
+                client_crop: None,
                 buffer_to_game_scale: 1.0,
                 target_is_foreground: true,
                 observation: raw_obs,
@@ -3014,6 +3032,11 @@ impl LiveCopilotPipeline {
         let mut transition_action: Option<(ExpertAction, ActionConfidence)> = None;
         let mut transition_succeeded: Option<bool> = None;
         if should_ingest_tracker {
+            let expected_hint = self
+                .cached_solve
+                .as_ref()
+                .and_then(|s| s.recommendations.first().map(|r| r.action));
+            self.tracker.set_expected_action_hint(expected_hint);
             if self
                 .tracker
                 .ingest_confirmed_observation_with_step_alternatives(
@@ -3030,7 +3053,7 @@ impl LiveCopilotPipeline {
             if obs
                 .observed_buffs
                 .as_ref()
-                .is_none_or(|b| !b.is_high_confidence() && !b.has_confident_inner_quiet())
+                .is_none_or(|b| !b.is_high_confidence() && !b.has_any_confident_slot())
                 && buff_panel_empty == Some(true)
                 && !self.tracker.state().active_buff_capsules().is_empty()
             {
@@ -3549,6 +3572,8 @@ impl LiveCopilotPipeline {
             capture_ms,
             read_ms,
             frame_size,
+            raw_frame_size: None,
+            client_crop: None,
             buffer_to_game_scale: 1.0,
             target_is_foreground: true,
             observation: obs,
@@ -3612,6 +3637,8 @@ impl LiveCopilotPipeline {
             capture_ms,
             read_ms,
             frame_size,
+            raw_frame_size: None,
+            client_crop: None,
             buffer_to_game_scale: 1.0,
             target_is_foreground: true,
             observation: obs,
@@ -4208,37 +4235,63 @@ fn detect_settled_state_divergence(
             }
         } else {
             let slot_inno = b
-                .slots
-                .iter()
-                .find(|s| s.kind == CraftingBuffKind::Innovation && s.name_score >= 0.55)
-                .and_then(|s| s.value)
+                .confident_slot_value(CraftingBuffKind::Innovation)
                 .unwrap_or(0);
-            let slot_hs = b
-                .slots
-                .iter()
-                .any(|s| s.kind == CraftingBuffKind::HeartAndSoul && s.name_score >= 0.55);
+            let slot_ven = b
+                .confident_slot_value(CraftingBuffKind::Veneration)
+                .unwrap_or(0);
+            let slot_wn = b
+                .confident_slot_value(CraftingBuffKind::WasteNot)
+                .max(b.confident_slot_value(CraftingBuffKind::WasteNot2))
+                .unwrap_or(0);
+            let slot_manip = b
+                .confident_slot_value(CraftingBuffKind::Manipulation)
+                .unwrap_or(0);
+            let slot_gs = b
+                .confident_slot_value(CraftingBuffKind::GreatStrides)
+                .unwrap_or(0);
+            let slot_mm_open = b
+                .confident_slot_value(CraftingBuffKind::MuscleMemory)
+                .unwrap_or(0);
+            let slot_hs = b.has_confident_slot(CraftingBuffKind::HeartAndSoul);
+            let slot_tp = b.has_confident_slot(CraftingBuffKind::TrainedPerfection);
+            let slot_exp = b.has_confident_slot(CraftingBuffKind::Expedience);
             let slot_fa = b
-                .slots
-                .iter()
-                .find(|s| s.kind == CraftingBuffKind::FinalAppraisal && s.name_score >= 0.55)
-                .and_then(|s| s.value)
+                .confident_slot_value(CraftingBuffKind::FinalAppraisal)
                 .unwrap_or(0);
-            let slot_mm = b
-                .slots
-                .iter()
-                .any(|s| s.kind == CraftingBuffKind::MaterialMiracle && s.name_score >= 0.55);
-            let changed = slot_inno > prev.buffs.innovation
+            let slot_ssh = b
+                .confident_slot(CraftingBuffKind::CosmicSteadyHand)
+                .map(|s| s.value.unwrap_or(1).clamp(1, 5))
+                .unwrap_or(0);
+            let slot_mm = b.has_confident_slot(CraftingBuffKind::MaterialMiracle);
+            let changed = (slot_inno > 0 && slot_inno != prev.buffs.innovation)
+                || (slot_ven > 0 && slot_ven != prev.buffs.veneration)
+                || (slot_wn > 0 && slot_wn != prev.buffs.waste_not)
+                || (slot_manip > 0 && slot_manip != prev.buffs.manipulation)
+                || (slot_gs > 0 && slot_gs != prev.buffs.great_strides)
+                || (slot_mm_open > 0 && slot_mm_open != prev.buffs.muscle_memory)
                 || (slot_hs && !prev.buffs.heart_and_soul_active)
-                || slot_fa > prev.buffs.final_appraisal
+                || (slot_tp && !prev.buffs.trained_perfection_active)
+                || (slot_exp && !prev.buffs.expedience)
+                || (slot_fa > 0 && slot_fa != prev.buffs.final_appraisal)
+                || (slot_ssh > 0 && slot_ssh != prev.steady_hand_left)
                 || (slot_mm && prev.material_miracle_left == 0);
             if !changed {
                 0
             } else {
                 let mut sig = 1u64 << 63;
                 sig |= u64::from(slot_hs) << 1;
+                sig |= u64::from(slot_tp) << 2;
+                sig |= u64::from(slot_exp) << 3;
                 sig |= u64::from(slot_mm) << 4;
                 sig |= u64::from(slot_inno & 0xF) << 8;
+                sig |= u64::from(slot_ven & 0xF) << 12;
+                sig |= u64::from(slot_wn & 0xF) << 16;
+                sig |= u64::from(slot_manip & 0xF) << 20;
+                sig |= u64::from(slot_gs & 0xF) << 24;
+                sig |= u64::from(slot_mm_open & 0xF) << 28;
                 sig |= u64::from(slot_fa & 0xF) << 32;
+                sig |= u64::from(slot_ssh & 0xF) << 36;
                 sig
             }
         }
@@ -4618,6 +4671,7 @@ impl LiveCraftRuntime {
         max_cp: u32,
     ) -> Result<LiveProbeReport, String> {
         let mut cap = default_window_capturer_with_config(app_platform_host_config());
+        cap.set_client_size_hint(Some(client_size_hint_from_snapshot(snapshot)));
         let info = cap
             .connect(&ffxiv_window_selector())
             .map_err(|e| e.to_string())?;
@@ -4767,6 +4821,14 @@ fn send_worker_update(
     ok
 }
 
+fn client_size_hint_from_snapshot(snap: &FfxivProfileSnapshot) -> ClientSizeHint {
+    ClientSizeHint {
+        screen_mode: snap.cfg.screen_mode,
+        width: snap.cfg.screen_width,
+        height: snap.cfg.screen_height,
+    }
+}
+
 fn run_worker_loop(
     wake: Arc<WorkerWakeSignal>,
     shared_cfg: Arc<Mutex<SharedWorkerConfig>>,
@@ -4785,6 +4847,7 @@ fn run_worker_loop(
     let mut char_stats_debouncer = CharacterStatsDebouncer::default();
 
     let mut local_snapshot: Option<FfxivProfileSnapshot> = init_cfg.snapshot.clone();
+    capturer.set_client_size_hint(local_snapshot.as_ref().map(client_size_hint_from_snapshot));
     let mut craft_log_reader = local_snapshot
         .as_ref()
         .map(|snap| CraftLogReader::from_profile_snapshot(snap, init_cfg.calibration, 1.0))
@@ -4842,6 +4905,8 @@ fn run_worker_loop(
             drop(dat_watcher.take());
             wake.clear_dat_dirty();
             local_snapshot = cfg.snapshot.clone();
+            capturer
+                .set_client_size_hint(local_snapshot.as_ref().map(client_size_hint_from_snapshot));
             if let Some(ref snap) = local_snapshot {
                 craft_log_reader.update_from_snapshot(snap, cfg.calibration, 1.0);
                 wks_mission_board_reader.update_from_snapshot(snap, cfg.calibration, 1.0);
@@ -4922,6 +4987,7 @@ fn run_worker_loop(
                 }
             }
             if dat_reloaded {
+                capturer.set_client_size_hint(Some(client_size_hint_from_snapshot(snap)));
                 reader.reset_live_offset();
                 craft_log_reader.update_addon_and_cfg(snap.addon.clone(), snap.cfg.clone());
                 wks_mission_board_reader.update_addon_and_cfg(snap.addon.clone(), snap.cfg.clone());
@@ -4938,28 +5004,6 @@ fn run_worker_loop(
         if connected_info.is_none() {
             match capturer.connect(&ffxiv_window_selector()) {
                 Ok(info) => {
-                    if !vision::is_native_font_bank_loaded()
-                        && let Some(ref proc_path) = info.process_path
-                        && let Some(game_dir) = ffprofile::game_dir_from_process_path(proc_path)
-                    {
-                        match vision::init_native_font_bank(&game_dir) {
-                            Ok(summary) if !summary.already_loaded => {
-                                tracing::info!(
-                                    condensed = summary.condensed_glyphs,
-                                    geometric = summary.geometric_glyphs,
-                                    regular = summary.regular_glyphs,
-                                    "loaded native FFXIV OCR digit font bank from running game process"
-                                );
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                tracing::debug!(
-                                    error = %err,
-                                    "native FFXIV OCR font bank unavailable from process path; using offline prototypes"
-                                );
-                            }
-                        }
-                    }
                     connected_info = Some((
                         info.native_id.clone(),
                         info.title.clone(),
@@ -5166,7 +5210,7 @@ fn run_worker_loop(
 
         // 4. Vision readers: Synthesis window + Hotbar GCD (no per-frame `_Exp` OCR).
         reader.conditions_flag = pipeline.active_vision_conditions_flag(cfg.pinned_spec.as_ref());
-        let read_out = reader.read_frame_with_scale(
+        let mut read_out = reader.read_frame_with_scale(
             &captured.image,
             snap,
             cfg.calibration,
@@ -5330,26 +5374,82 @@ fn run_worker_loop(
             None
         };
 
+        let text_polarity = TextPolarity::from_cfg_optional(&snap.cfg);
         let recipe_title_match = if read_out.observation.window_open
             && let Some(syn_rect) = read_out.synthesis_window_rect
             && let Some(candidate_names) =
                 pipeline.pending_recipe_title_candidates(&read_out.observation, &cfg, layout_kind)
         {
-            vision::match_recipe_title_in_frame(
+            vision::match_recipe_title_in_frame_with_polarity(
                 &captured.image,
                 syn_rect,
                 read_out.effective_rois.recipe_title,
                 &candidate_names,
+                text_polarity,
             )
         } else {
             None
         };
 
+        // Layer-L3 Unified Window Competition Arbiter ({Synthesis} ⊥ {WKSRecipeNotebook, RecipeNote}):
+        // Breaks the old one-way `if !synthesis_window_open` short-circuit!
+        // - Zero steady-state overhead when Synthesis has strong positive identity (>= 0.72) AND
+        //   either the recipe is locked or it does not overlap a projected notebook prior;
+        // - When Synthesis identity is weak OR recipe is not yet recognized and overlaps a projected
+        //   notebook prior, run CraftLogReader in the SAME frame and let WindowArbiter adjudicate
+        //   so WKSRecipeNotebook / RecipeNote can veto a Synthesis false positive immediately.
+        let arbiter = WindowArbiter::default();
+        craft_log_reader.set_calibration(cfg.calibration);
+        craft_log_reader.set_buffer_to_game_scale(buffer_to_game_scale);
+        craft_log_reader.set_text_polarity(text_polarity);
+
+        let mut arbiter_confirmed_nb: Option<vision::CraftLogDetection> = None;
+        let mut arbiter_vetoed_craft_log = false;
+        if read_out.observation.window_open
+            && let Some(syn_rect) = read_out.synthesis_window_rect
+        {
+            let mut nb_priors: Vec<PixelRect> = Vec::with_capacity(2);
+            for kind in [
+                CraftLogWindowKind::WKSRecipeNotebook,
+                CraftLogWindowKind::RecipeNote,
+            ] {
+                if let Some((rect, _, _)) =
+                    craft_log_reader.project_window_rect(kind, frame_size.0, frame_size.1)
+                {
+                    nb_priors.push(rect);
+                }
+            }
+            let recipe_recognized = cfg.pinned_spec.is_some() || pipeline.is_recipe_initialized();
+            if arbiter.should_challenge_synthesis(
+                syn_rect,
+                read_out.identity_score,
+                recipe_recognized,
+                &nb_priors,
+            ) && let Some(nb_det) = craft_log_reader.detect_open(&captured.image)
+            {
+                let syn_hyp = WindowHypothesis::from_synthesis_read(&read_out);
+                let nb_hyp = WindowHypothesis::from_craft_log_detection(&nb_det);
+                let decision = arbiter.arbitrate(syn_hyp, &[nb_hyp]);
+                if !decision.synthesis_active() {
+                    tracing::debug!(
+                        winner = ?decision.active,
+                        syn_id = read_out.identity_score,
+                        nb_score = nb_det.score,
+                        "WindowArbiter vetoed weak/overlapping Synthesis hypothesis in favor of confirmed craft log"
+                    );
+                    read_out.observation.window_open = false;
+                    arbiter_vetoed_craft_log = true;
+                    arbiter_confirmed_nb = Some(nb_det);
+                }
+            }
+        }
+
         let synthesis_window_open = read_out.observation.window_open;
         let sample_now_ms = unix_timestamp_ms();
         // Experimental Cosmic Exploration out-of-craft observers (WKSMission presence +
         // WKSRecipeNotebook opportunistic inventory): strictly 0.00 ms when toggle is OFF
-        // or while Synthesis is open!
+        // or while Synthesis is open! Runs AFTER WindowArbiter so a vetoed Synthesis false
+        // positive over WKSRecipeNotebook still flows cleanly into the Cosmic observer.
         let mut wks_notebook_detected_open = false;
         let mut wks_board_detected_open = false;
         let mut cosmic_windows_debug: Option<CosmicWindowsDebugSnapshot> = None;
@@ -5357,8 +5457,7 @@ fn run_worker_loop(
             if !synthesis_window_open {
                 wks_mission_board_reader.set_calibration(cfg.calibration);
                 wks_mission_board_reader.set_buffer_to_game_scale(buffer_to_game_scale);
-                craft_log_reader.set_calibration(cfg.calibration);
-                craft_log_reader.set_buffer_to_game_scale(buffer_to_game_scale);
+                wks_mission_board_reader.set_text_polarity(text_polarity);
                 let board_proj =
                     wks_mission_board_reader.project_window_rect(frame_size.0, frame_size.1);
                 let board_det = wks_mission_board_reader.detect_open(&captured.image);
@@ -5382,8 +5481,18 @@ fn run_worker_loop(
                     frame_size.0,
                     frame_size.1,
                 );
-                let nb_reading =
-                    WksRecipeNotebookReader::detect_and_read(&craft_log_reader, &captured.image);
+                let nb_reading = if let Some(nb_det) = arbiter_confirmed_nb
+                    && nb_det.kind == CraftLogWindowKind::WKSRecipeNotebook
+                    && nb_det.landmark == CraftLogLandmark::TitleBar
+                {
+                    WksRecipeNotebookReader::read_from_detection_with_polarity(
+                        &captured.image,
+                        &nb_det,
+                        text_polarity,
+                    )
+                } else {
+                    WksRecipeNotebookReader::detect_and_read(&craft_log_reader, &captured.image)
+                };
                 wks_notebook_detected_open = nb_reading.is_some();
                 let nb_resolution_tag = pipeline.ingest_cosmic_out_of_craft(
                     wks_board_detected_open,
@@ -5418,11 +5527,9 @@ fn run_worker_loop(
 
         // Zero steady-state overhead gate: ONLY run CraftLogReader when synthesis window is
         // closed AND the session is not already Idle (0.00 ms during active craft & idle).
-        let craft_log_open = if wks_notebook_detected_open {
+        let craft_log_open = if arbiter_vetoed_craft_log || wks_notebook_detected_open {
             true
         } else if !synthesis_window_open && pipeline.session_phase() != SessionPhase::Idle {
-            craft_log_reader.set_calibration(cfg.calibration);
-            craft_log_reader.set_buffer_to_game_scale(buffer_to_game_scale);
             craft_log_reader.detect_open(&captured.image).is_some()
         } else {
             false
@@ -5453,6 +5560,8 @@ fn run_worker_loop(
             Some(&on_solve_start),
         ) {
             Ok(mut payload) => {
+                payload.raw_frame_size = Some(captured.raw_frame_size);
+                payload.client_crop = captured.client_crop;
                 payload.buffer_to_game_scale = buffer_to_game_scale;
                 payload.target_is_foreground = target_is_foreground;
                 payload.synthesis_relocation_offset = read_relocation_offset;

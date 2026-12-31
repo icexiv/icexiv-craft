@@ -1,7 +1,9 @@
+use std::sync::RwLock;
+
 use craft_sim::{CraftActionMask, DoHJob, ExpertAction};
 use ffprofile::{
     AddonGeometryProjector, DutyActionLayoutMode, FfxivProfileSnapshot, GeometryCalibration,
-    PixelRect, Shortcut,
+    PixelRect, Shortcut, SqPackReader,
 };
 use icexiv_data::dat::KeybindData;
 use image::RgbaImage;
@@ -178,24 +180,29 @@ const MATERIAL_MIRACLE_ICON_DESC: [f32; 30] = [
     0.1721, 0.4721, -0.2652, 0.1236, 0.0914, 0.0382, -0.0138, -0.0224,
 ];
 
+const STELLAR_STEADY_HAND_ICON_ID: u32 = 1953;
+const MATERIAL_MIRACLE_ICON_ID: u32 = 61277;
+
+#[derive(Debug, Clone, Copy)]
+struct DynamicDutyIconDescriptors {
+    stellar_steady_hand: [f32; 30],
+    material_miracle: [f32; 30],
+}
+
+static DYNAMIC_DUTY_ICON_DESCRIPTORS: RwLock<Option<DynamicDutyIconDescriptors>> =
+    RwLock::new(None);
+
 const DUTY_ICON_MIN_SCORE: f32 = 0.72;
 const DUTY_ICON_MIN_MARGIN: f32 = 0.10;
 const DUTY_ICON_MIN_MEAN_V: f32 = 0.32;
 const DUTY_ICON_MIN_MEAN_CHROMA: f32 = 0.08;
 
-/// 使用离线 10 格归一化亮度 + 拮抗色度统计签名分类 `_ActionContents` 左格任务制作技能图标
-/// （`StellarSteadyHand` vs `MaterialMiracle`，严格排除外金框与右下角 `x/y` 充能角标区）。
-///
-/// 当图标处于灰暗不可用态（`is_disabled` 或明度/色度过低）、区域越界、得分 `< 0.72` 或
-/// 双类边际 `< 0.10` 时，安全返回 `(DutyActionIconKind::Unknown, 0.0)`。
-pub fn classify_duty_action_left_slot_icon(
+/// 计算给定图像槽位区域内 10 个干净采样格的 30 维归一化亮度 + 拮抗色度描述符，
+/// 同时返回 `(desc, mean_v, mean_chroma)`。
+fn compute_duty_action_icon_descriptor(
     frame: &RgbaImage,
     slot_rect: PixelRect,
-    is_disabled: bool,
-) -> (DutyActionIconKind, f32) {
-    if is_disabled {
-        return (DutyActionIconKind::Unknown, 0.0);
-    }
+) -> Option<([f32; 30], f32, f32)> {
     let (fw, fh) = frame.dimensions();
     if slot_rect.width < 20.0
         || slot_rect.height < 20.0
@@ -204,7 +211,7 @@ pub fn classify_duty_action_left_slot_icon(
         || slot_rect.x + slot_rect.width > fw as f32 + 1.0
         || slot_rect.y + slot_rect.height > fh as f32 + 1.0
     {
-        return (DutyActionIconKind::Unknown, 0.0);
+        return None;
     }
 
     const X_START: f32 = 0.14;
@@ -237,7 +244,7 @@ pub fn classify_duty_action_left_slot_icon(
             .clamp(0.0, fh as f32) as u32;
 
         if px0 >= px1 || py0 >= py1 {
-            return (DutyActionIconKind::Unknown, 0.0);
+            return None;
         }
 
         let mut sr = 0.0f32;
@@ -261,7 +268,7 @@ pub fn classify_duty_action_left_slot_icon(
             }
         }
         if n == 0 {
-            return (DutyActionIconKind::Unknown, 0.0);
+            return None;
         }
         total_px += n;
         let inv_n = 1.0 / n as f32;
@@ -274,13 +281,10 @@ pub fn classify_duty_action_left_slot_icon(
     }
 
     if total_px == 0 {
-        return (DutyActionIconKind::Unknown, 0.0);
+        return None;
     }
     let mean_v = sum_v / total_px as f32;
     let mean_chroma = sum_chroma / total_px as f32;
-    if mean_v < DUTY_ICON_MIN_MEAN_V || mean_chroma < DUTY_ICON_MIN_MEAN_CHROMA {
-        return (DutyActionIconKind::Unknown, 0.0);
-    }
 
     let luma_mean: f32 = (0..10).map(|i| raw[i * 3]).sum::<f32>() / 10.0;
     let luma_norm = (0..10)
@@ -292,7 +296,7 @@ pub fn classify_duty_action_left_slot_icon(
         .sum::<f32>()
         .sqrt();
     if luma_norm < 0.05 || chroma_norm < 0.05 {
-        return (DutyActionIconKind::Unknown, 0.0);
+        return None;
     }
 
     let mut desc = [0.0f32; 30];
@@ -300,6 +304,64 @@ pub fn classify_duty_action_left_slot_icon(
         desc[i * 3] = (raw[i * 3] - luma_mean) / luma_norm;
         desc[i * 3 + 1] = raw[i * 3 + 1] / chroma_norm;
         desc[i * 3 + 2] = raw[i * 3 + 2] / chroma_norm;
+    }
+    Some((desc, mean_v, mean_chroma))
+}
+
+/// 从已打开的 [`SqPackReader`] 运行期动态解码宇宙稳手（`001953`）与奇迹之材（`061277`）
+/// 图标并现算 30 维描述符；未调用或读取失败时自动回退离线常量。
+///
+/// 返回成功从 SqPack 现算的描述符数量（`0..=2`）。
+pub fn init_native_duty_icon_descriptors(reader: &SqPackReader) -> usize {
+    let decode_desc = |icon_id: u32| -> Option<[f32; 30]> {
+        let tex = reader.read_icon_rgba8(icon_id).ok()?;
+        let img = RgbaImage::from_raw(tex.width, tex.height, tex.rgba)?;
+        let rect = PixelRect::new(0.0, 0.0, img.width() as f32, img.height() as f32);
+        compute_duty_action_icon_descriptor(&img, rect).map(|(desc, _, _)| desc)
+    };
+
+    let ssh = decode_desc(STELLAR_STEADY_HAND_ICON_ID);
+    let mm = decode_desc(MATERIAL_MIRACLE_ICON_ID);
+    let loaded = usize::from(ssh.is_some()) + usize::from(mm.is_some());
+    if loaded > 0
+        && let Ok(mut guard) = DYNAMIC_DUTY_ICON_DESCRIPTORS.write()
+    {
+        *guard = Some(DynamicDutyIconDescriptors {
+            stellar_steady_hand: ssh.unwrap_or(STELLAR_STEADY_HAND_ICON_DESC),
+            material_miracle: mm.unwrap_or(MATERIAL_MIRACLE_ICON_DESC),
+        });
+    }
+    loaded
+}
+
+fn active_duty_icon_descriptors() -> ([f32; 30], [f32; 30]) {
+    if let Ok(guard) = DYNAMIC_DUTY_ICON_DESCRIPTORS.read()
+        && let Some(descs) = *guard
+    {
+        return (descs.stellar_steady_hand, descs.material_miracle);
+    }
+    (STELLAR_STEADY_HAND_ICON_DESC, MATERIAL_MIRACLE_ICON_DESC)
+}
+
+/// 使用 10 格归一化亮度 + 拮抗色度统计签名分类 `_ActionContents` 左格任务制作技能图标
+/// （`StellarSteadyHand` vs `MaterialMiracle`，严格排除外金框与右下角 `x/y` 充能角标区）。
+///
+/// 当图标处于灰暗不可用态（`is_disabled` 或明度/色度过低）、区域越界、得分 `< 0.72` 或
+/// 双类边际 `< 0.10` 时，安全返回 `(DutyActionIconKind::Unknown, 0.0)`。
+pub fn classify_duty_action_left_slot_icon(
+    frame: &RgbaImage,
+    slot_rect: PixelRect,
+    is_disabled: bool,
+) -> (DutyActionIconKind, f32) {
+    if is_disabled {
+        return (DutyActionIconKind::Unknown, 0.0);
+    }
+    let Some((desc, mean_v, mean_chroma)) = compute_duty_action_icon_descriptor(frame, slot_rect)
+    else {
+        return (DutyActionIconKind::Unknown, 0.0);
+    };
+    if mean_v < DUTY_ICON_MIN_MEAN_V || mean_chroma < DUTY_ICON_MIN_MEAN_CHROMA {
+        return (DutyActionIconKind::Unknown, 0.0);
     }
 
     let score_against = |ref_desc: &[f32; 30]| -> f32 {
@@ -310,8 +372,9 @@ pub fn classify_duty_action_left_slot_icon(
         0.45 * luma_dot + 0.55 * chroma_dot
     };
 
-    let ssh_score = score_against(&STELLAR_STEADY_HAND_ICON_DESC);
-    let mm_score = score_against(&MATERIAL_MIRACLE_ICON_DESC);
+    let (ssh_ref, mm_ref) = active_duty_icon_descriptors();
+    let ssh_score = score_against(&ssh_ref);
+    let mm_score = score_against(&mm_ref);
 
     let (best_kind, best_score, second_score) = if ssh_score >= mm_score {
         (DutyActionIconKind::StellarSteadyHand, ssh_score, mm_score)

@@ -12,7 +12,7 @@
 //!    reads `N22/N25/N30` (recipe cross-check), `N34` (`可制作数量`), `N36` (`持有数量` NQ + HQ/Collectable),
 //!    and `N43` (`素材 1` req / owned NQ / owned HQ) with `N34 == floor((N12 + N15) / N4)` self-check.
 
-use std::sync::OnceLock;
+use std::sync::Arc;
 
 use ffprofile::{AddonGeometryProjector, FfxivProfileSnapshot, GeometryCalibration, PixelRect};
 use icexiv_data::dat::{AddonAnchor, AddonData, FfxivCfg};
@@ -24,9 +24,12 @@ use crate::craft_log::{
     WKS_RECIPE_NOTEBOOK_BASE_WIDTH,
 };
 use crate::digit_ocr::{DigitFontFamily, DigitReadMode, read_uint_with_family};
+use crate::primitives::{
+    PanelBgMode, TextPolarity, detect_structural_line_1d, extract_panel_text_foreground,
+};
 use crate::text_match::{
-    FontArc, TextForegroundCrop, TextTemplate, best_shift_zncc, extract_dark_panel_text_crop,
-    resample_bilinear, shared_cjk_font,
+    BitmapTextFont, FontGenCache, TextForegroundCrop, TextTemplate, best_shift_zncc,
+    extract_panel_text_crop, resample_bilinear,
 };
 
 /// `WKSMission` logical base dimensions (`ui/uld/wksmission.uld` `N1`, CRC32 `0x968b3803`).
@@ -180,7 +183,7 @@ struct WksMissionTemplates {
 }
 
 impl WksMissionTemplates {
-    fn build(font: &FontArc) -> Option<Self> {
+    fn build(font: &dyn BitmapTextFont) -> Option<Self> {
         let mut positives = Vec::with_capacity(WKS_MISSION_POSITIVE_TITLES.len());
         for &lbl in WKS_MISSION_POSITIVE_TITLES {
             positives.push(TextTemplate::rasterize(font, lbl, TEMPLATE_HEIGHT_PX)?);
@@ -196,15 +199,10 @@ impl WksMissionTemplates {
     }
 }
 
-static SHARED_WKS_MISSION_TEMPLATES: OnceLock<Option<WksMissionTemplates>> = OnceLock::new();
+static SHARED_WKS_MISSION_TEMPLATES: FontGenCache<WksMissionTemplates> = FontGenCache::new();
 
-fn shared_mission_templates() -> Option<&'static WksMissionTemplates> {
-    SHARED_WKS_MISSION_TEMPLATES
-        .get_or_init(|| {
-            let font = shared_cjk_font()?;
-            WksMissionTemplates::build(font)
-        })
-        .as_ref()
+fn shared_mission_templates() -> Option<Arc<WksMissionTemplates>> {
+    SHARED_WKS_MISSION_TEMPLATES.get_or_build(WksMissionTemplates::build)
 }
 
 /// Lightweight presence-only detector for `WKSMission` (`990×642`, `0x968b3803`).
@@ -214,6 +212,7 @@ pub struct WksMissionBoardReader {
     cfg: FfxivCfg,
     calibration: GeometryCalibration,
     buffer_to_game_scale: f32,
+    text_polarity: TextPolarity,
 }
 
 impl Default for WksMissionBoardReader {
@@ -223,6 +222,7 @@ impl Default for WksMissionBoardReader {
             cfg: FfxivCfg::default(),
             calibration: GeometryCalibration::default(),
             buffer_to_game_scale: 1.0,
+            text_polarity: TextPolarity::AutoBlind,
         }
     }
 }
@@ -234,12 +234,27 @@ impl WksMissionBoardReader {
         calibration: GeometryCalibration,
         buffer_to_game_scale: f32,
     ) -> Self {
+        let text_polarity = TextPolarity::from_cfg_optional(&cfg);
         Self {
             addon,
             cfg,
             calibration,
             buffer_to_game_scale: sanitize_scale(buffer_to_game_scale),
+            text_polarity,
         }
+    }
+
+    pub fn with_text_polarity(mut self, polarity: TextPolarity) -> Self {
+        self.text_polarity = polarity;
+        self
+    }
+
+    pub fn set_text_polarity(&mut self, polarity: TextPolarity) {
+        self.text_polarity = polarity;
+    }
+
+    pub const fn text_polarity(&self) -> TextPolarity {
+        self.text_polarity
     }
 
     pub fn from_profile_snapshot(
@@ -265,9 +280,11 @@ impl WksMissionBoardReader {
         self.cfg = snapshot.cfg.clone();
         self.calibration = calibration;
         self.buffer_to_game_scale = sanitize_scale(buffer_to_game_scale);
+        self.text_polarity = TextPolarity::from_cfg_optional(&self.cfg);
     }
 
     pub fn update_addon_and_cfg(&mut self, addon: AddonData, cfg: FfxivCfg) {
+        self.text_polarity = TextPolarity::from_cfg_optional(&cfg);
         self.addon = addon;
         self.cfg = cfg;
     }
@@ -346,20 +363,16 @@ impl WksMissionBoardReader {
     /// Detect whether `WKSMission` is currently open (lightweight presence check; never reads list text).
     pub fn detect_open(&self, frame: &RgbaImage) -> Option<WksMissionBoardDetection> {
         let templates = shared_mission_templates()?;
-        self.detect_open_with_templates(frame, templates)
+        self.detect_open_with_templates(frame, templates.as_ref())
     }
 
     /// Detect using an explicit optional font (strictly fail-closed when `font` is `None`).
     pub fn detect_open_with_font(
         &self,
         frame: &RgbaImage,
-        font: Option<&FontArc>,
+        font: Option<&dyn BitmapTextFont>,
     ) -> Option<WksMissionBoardDetection> {
         let font = font?;
-        if shared_cjk_font().is_some_and(|shared| std::ptr::eq(font, shared)) {
-            let templates = shared_mission_templates()?;
-            return self.detect_open_with_templates(frame, templates);
-        }
         let templates = WksMissionTemplates::build(font)?;
         self.detect_open_with_templates(frame, &templates)
     }
@@ -379,7 +392,7 @@ impl WksMissionBoardReader {
             let ox = prior_rect.x + dx_l * eff_scale;
             let oy = prior_rect.y + dy_l * eff_scale;
             if let Some((score, margin)) =
-                verify_wks_mission_board(frame, ox, oy, eff_scale, templates)
+                verify_wks_mission_board(frame, ox, oy, eff_scale, templates, self.text_polarity)
             {
                 let shifted = PixelRect::new(ox, oy, prior_rect.width, prior_rect.height)
                     .clamp_to_frame(fw, fh);
@@ -395,38 +408,12 @@ impl WksMissionBoardReader {
     }
 }
 
-fn verify_wks_mission_board(
-    frame: &RgbaImage,
-    origin_x: f32,
-    origin_y: f32,
-    eff_scale: f32,
+fn score_wks_mission_title_with_polarity(
+    roi: &RgbaImage,
     templates: &WksMissionTemplates,
+    polarity: TextPolarity,
 ) -> Option<(f32, f32)> {
-    // 1. Wide translucent Cosmic header uniformity check on both left & right header strips
-    //    (strictly inside `y = 26..52` below the metallic frame/gold ruler and above the
-    //    `y = 54` decorative line; separates `990×642` `WKSMission` from narrower `440×302`
-    //    `WKSMissionInfomation` while tolerating translucent blue-violet 3D bleed-through).
-    let left_med = verify_cosmic_header_strip(
-        frame,
-        origin_x,
-        origin_y,
-        eff_scale,
-        WKS_MISSION_HEADER_LEFT_ROI,
-    )?;
-    let right_med = verify_cosmic_header_strip(
-        frame,
-        origin_x,
-        origin_y,
-        eff_scale,
-        WKS_MISSION_HEADER_RIGHT_ROI,
-    )?;
-    if (left_med - right_med).abs() > MAX_COSMIC_HEADER_LR_LUM_DELTA {
-        return None;
-    }
-
-    // 2. Top-left title bar closed-set ZNCC (`探索任务` / `宇宙探索任务`) with negative rejection.
-    let roi = crop_logical_rect(frame, origin_x, origin_y, eff_scale, WKS_MISSION_TITLE_ROI)?;
-    let crop = extract_dark_panel_text_crop(&roi)?;
+    let crop = extract_panel_text_crop(roi, polarity)?;
     if crop.height < 6 {
         return None;
     }
@@ -453,6 +440,50 @@ fn verify_wks_mission_board(
     }
 
     Some((best_pos, margin))
+}
+
+fn verify_wks_mission_board(
+    frame: &RgbaImage,
+    origin_x: f32,
+    origin_y: f32,
+    eff_scale: f32,
+    templates: &WksMissionTemplates,
+    polarity: TextPolarity,
+) -> Option<(f32, f32)> {
+    // 1. Wide translucent Cosmic header uniformity check on both left & right header strips
+    //    (strictly inside `y = 26..52` below the metallic frame/gold ruler and above the
+    //    `y = 54` decorative line; separates `990×642` `WKSMission` from narrower `440×302`
+    //    `WKSMissionInfomation` while tolerating translucent blue-violet 3D bleed-through).
+    let left_med = verify_cosmic_header_strip(
+        frame,
+        origin_x,
+        origin_y,
+        eff_scale,
+        WKS_MISSION_HEADER_LEFT_ROI,
+    )?;
+    let right_med = verify_cosmic_header_strip(
+        frame,
+        origin_x,
+        origin_y,
+        eff_scale,
+        WKS_MISSION_HEADER_RIGHT_ROI,
+    )?;
+    if (left_med - right_med).abs() > MAX_COSMIC_HEADER_LR_LUM_DELTA {
+        return None;
+    }
+
+    // 2. Top-left title bar closed-set ZNCC (`探索任务` / `宇宙探索任务`) with negative rejection.
+    //    `WKSMission` uses dedicated Cosmic blue-violet `WKSWindow.tex` chrome whose title often
+    //    stays bright white even under Light/ClearWhite/ClearPink (`DarkOnLight`) themes, so
+    //    fall back to `TextPolarity::AutoBlind` if a configured hint polarity does not match.
+    let roi = crop_logical_rect(frame, origin_x, origin_y, eff_scale, WKS_MISSION_TITLE_ROI)?;
+    score_wks_mission_title_with_polarity(&roi, templates, polarity).or_else(|| {
+        (polarity != TextPolarity::AutoBlind)
+            .then(|| {
+                score_wks_mission_title_with_polarity(&roi, templates, TextPolarity::AutoBlind)
+            })
+            .flatten()
+    })
 }
 
 /// Opportunistic structured inventory snapshot read from `WKSRecipeNotebook`.
@@ -500,24 +531,36 @@ impl WksRecipeNotebookReader {
         if det.landmark != CraftLogLandmark::TitleBar {
             return None;
         }
-        Self::read_from_detection(frame, &det)
+        Self::read_from_detection_with_polarity(frame, &det, craft_log_reader.text_polarity())
     }
 
-    /// Read `WKSRecipeNotebook` fields directly from an already-locked [`CraftLogDetection`].
+    /// Read `WKSRecipeNotebook` fields directly from an already-locked [`CraftLogDetection`]
+    /// using `TextPolarity::AutoBlind` (all 8 themes).
     pub fn read_from_detection(
         frame: &RgbaImage,
         det: &CraftLogDetection,
+    ) -> Option<WksRecipeNotebookReading> {
+        Self::read_from_detection_with_polarity(frame, det, TextPolarity::AutoBlind)
+    }
+
+    /// Read `WKSRecipeNotebook` fields directly from an already-locked [`CraftLogDetection`]
+    /// with an explicit L1 1-bit [`TextPolarity`] hint.
+    pub fn read_from_detection_with_polarity(
+        frame: &RgbaImage,
+        det: &CraftLogDetection,
+        polarity: TextPolarity,
     ) -> Option<WksRecipeNotebookReading> {
         if det.kind != CraftLogWindowKind::WKSRecipeNotebook {
             return None;
         }
         let eff_scale = (det.rect.width / WKS_RECIPE_NOTEBOOK_BASE_WIDTH).max(0.1);
-        Self::read_at_origin(
-            frame, det.rect, det.rect.x, det.rect.y, eff_scale, det.score,
+        Self::read_at_origin_with_polarity(
+            frame, det.rect, det.rect.x, det.rect.y, eff_scale, det.score, polarity,
         )
     }
 
-    /// Read `WKSRecipeNotebook` fields given an explicit window origin and effective UI scale.
+    /// Read `WKSRecipeNotebook` fields given an explicit window origin and effective UI scale
+    /// (defaults to `TextPolarity::AutoBlind` across all 8 themes).
     pub fn read_at_origin(
         frame: &RgbaImage,
         rect: PixelRect,
@@ -525,6 +568,29 @@ impl WksRecipeNotebookReader {
         origin_y: f32,
         eff_scale: f32,
         title_score: f32,
+    ) -> Option<WksRecipeNotebookReading> {
+        Self::read_at_origin_with_polarity(
+            frame,
+            rect,
+            origin_x,
+            origin_y,
+            eff_scale,
+            title_score,
+            TextPolarity::AutoBlind,
+        )
+    }
+
+    /// Read `WKSRecipeNotebook` fields given an explicit window origin, effective UI scale,
+    /// and L1 1-bit [`TextPolarity`] hint.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_at_origin_with_polarity(
+        frame: &RgbaImage,
+        rect: PixelRect,
+        origin_x: f32,
+        origin_y: f32,
+        eff_scale: f32,
+        title_score: f32,
+        polarity: TextPolarity,
     ) -> Option<WksRecipeNotebookReading> {
         if eff_scale < 0.45 {
             return None;
@@ -552,6 +618,7 @@ impl WksRecipeNotebookReader {
             eff_scale,
             WKS_NB_N22_DIFFICULTY_ROI,
             DigitFontFamily::Regular,
+            polarity,
         )?;
         let durability_u32 = read_roi_uint(
             frame,
@@ -560,6 +627,7 @@ impl WksRecipeNotebookReader {
             eff_scale,
             WKS_NB_N25_DURABILITY_ROI,
             DigitFontFamily::Regular,
+            polarity,
         )?;
         if difficulty == 0 || durability_u32 == 0 || durability_u32 > 120 {
             return None;
@@ -571,6 +639,7 @@ impl WksRecipeNotebookReader {
             eff_scale,
             WKS_NB_N30_MAX_QUALITY_ROI,
             DigitFontFamily::Regular,
+            polarity,
         )
         .unwrap_or(0);
 
@@ -582,6 +651,7 @@ impl WksRecipeNotebookReader {
             eff_scale,
             WKS_NB_N34_CRAFTABLE_ROI,
             DigitFontFamily::Regular,
+            polarity,
         )?;
         if craftable_u32 > 999 {
             return None;
@@ -593,6 +663,7 @@ impl WksRecipeNotebookReader {
             eff_scale,
             WKS_NB_N36_HELD_NQ_ROI,
             DigitFontFamily::Regular,
+            polarity,
         )
         .filter(|&v| v <= 999)
         .unwrap_or(0) as u16;
@@ -602,6 +673,7 @@ impl WksRecipeNotebookReader {
             origin_y,
             eff_scale,
             WKS_NB_N36_HELD_HQ_ROI,
+            polarity,
         )
         .filter(|&v| v <= 999)
         .unwrap_or(0) as u16;
@@ -615,6 +687,7 @@ impl WksRecipeNotebookReader {
             eff_scale,
             WKS_NB_N43_MAT1_REQ_ROI,
             DigitFontFamily::Geometric,
+            polarity,
         )
         .filter(|&v| (1..=99).contains(&v))
         .map(|v| v as u16);
@@ -626,6 +699,7 @@ impl WksRecipeNotebookReader {
             eff_scale,
             WKS_NB_N43_MAT1_OWNED_NQ_ROI,
             DigitFontFamily::Regular,
+            polarity,
         )
         .filter(|&v| v <= 999)
         .map(|v| v as u16);
@@ -637,6 +711,7 @@ impl WksRecipeNotebookReader {
             eff_scale,
             WKS_NB_N43_MAT1_OWNED_HQ_ROI,
             DigitFontFamily::Regular,
+            polarity,
         )
         .filter(|&v| v <= 999)
         .map(|v| v as u16);
@@ -675,23 +750,25 @@ fn read_roi_uint(
     eff_scale: f32,
     logical_roi: (f32, f32, f32, f32),
     family: DigitFontFamily,
+    polarity: TextPolarity,
 ) -> Option<u32> {
     let roi = crop_logical_rect(frame, origin_x, origin_y, eff_scale, logical_roi)?;
-    read_uint_with_family(&roi, DigitReadMode::DarkPanel, family)
+    read_uint_with_family(&roi, DigitReadMode::Panel(polarity), family)
         .filter(|r| r.confidence >= 0.45)
         .map(|r| r.value)
 }
 
 /// Read `N36` row 2 (`\ue03c<HQ>` or `\ue03d<Collectable>`): because the right-aligned text has a
 /// leading special glyph icon (`\ue03c` HQ diamond or `\ue03d` collectable cube) right before the
-/// digits, scan the right sub-strip (trimmed past the leading glyph gap) when full-ROI OCR misses
-/// or returns low confidence.
+/// digits, scan the right sub-strip (trimmed past the leading glyph gap) using polarity-invariant
+/// L1 foreground extraction (`P6` / `P1b`) so Light/Classic/Clear themes work identically to Dark.
 fn read_n36_row2_hq_or_collectable(
     frame: &RgbaImage,
     origin_x: f32,
     origin_y: f32,
     eff_scale: f32,
     logical_roi: (f32, f32, f32, f32),
+    polarity: TextPolarity,
 ) -> Option<u32> {
     let roi = crop_logical_rect(frame, origin_x, origin_y, eff_scale, logical_roi)?;
     let (w, h) = roi.dimensions();
@@ -699,44 +776,45 @@ fn read_n36_row2_hq_or_collectable(
         return None;
     }
 
-    // Check if row 2 actually has bright foreground text (otherwise non-HQ / non-collectable).
-    let mut bright_px = 0usize;
-    for px in roi.pixels() {
-        if pixel_lum(px[0], px[1], px[2]) >= 105.0 {
-            bright_px += 1;
+    let fg = extract_panel_text_foreground(&roi, PanelBgMode::BlockColMedian1D, polarity)?;
+    if fg.peak < 36.0 {
+        return None;
+    }
+    let thr = (fg.peak * 0.34).max(26.0);
+    let wu = fg.width;
+    let hu = fg.height;
+
+    let mut fg_px = 0usize;
+    let mut col_fg = vec![false; wu];
+    for y in 0..hu {
+        let row_off = y * wu;
+        for x in 0..wu {
+            if fg.data[row_off + x] >= thr {
+                fg_px += 1;
+                col_fg[x] = true;
+            }
         }
     }
-    if bright_px < 4 {
+    if fg_px < 4 {
         return None;
     }
 
-    // First try trimming the left leading icon: find rightmost contiguous digit group separated
-    // from the leading `\ue03c`/`\ue03d` symbol by a vertical gap or keep right 55% of active span.
-    let mut col_bright = vec![false; w as usize];
-    for x in 0..w {
-        for y in 0..h {
-            let px = roi.get_pixel(x, y);
-            if pixel_lum(px[0], px[1], px[2]) >= 95.0 {
-                col_bright[x as usize] = true;
-                break;
-            }
-        }
-    }
-    // Find connected horizontal spans of bright columns.
+    // Find connected horizontal spans of foreground columns.
     let mut spans: Vec<(u32, u32)> = Vec::new();
-    let mut x = 0u32;
-    while x < w {
-        if col_bright[x as usize] {
-            let start = x;
-            while x < w && col_bright[x as usize] {
+    let mut x = 0usize;
+    while x < wu {
+        if col_fg[x] {
+            let start = x as u32;
+            while x < wu && col_fg[x] {
                 x += 1;
             }
-            spans.push((start, x));
+            spans.push((start, x as u32));
         } else {
             x += 1;
         }
     }
 
+    let digit_mode = DigitReadMode::Panel(polarity);
     // If there are >=2 spans and the leftmost span looks like the ~10-14px wide `\ue03c`/`\ue03d`
     // icon, crop strictly after the first span!
     if spans.len() >= 2 {
@@ -748,8 +826,7 @@ fn read_n36_row2_hq_or_collectable(
             let digit_w = w.saturating_sub(digit_x0);
             if digit_w >= 4 {
                 let sub = imageops::crop_imm(&roi, digit_x0, 0, digit_w, h).to_image();
-                if let Some(res) =
-                    read_uint_with_family(&sub, DigitReadMode::DarkPanel, DigitFontFamily::Regular)
+                if let Some(res) = read_uint_with_family(&sub, digit_mode, DigitFontFamily::Regular)
                     && res.confidence >= 0.45
                 {
                     return Some(res.value);
@@ -758,7 +835,7 @@ fn read_n36_row2_hq_or_collectable(
         }
     }
 
-    read_uint_with_family(&roi, DigitReadMode::DarkPanel, DigitFontFamily::Regular)
+    read_uint_with_family(&roi, digit_mode, DigitFontFamily::Regular)
         .filter(|r| r.confidence >= 0.50)
         .map(|r| r.value)
 }
@@ -837,6 +914,42 @@ fn snap_origin_to_n53_n51_dividers(
                 let dark_x = (bx0 as usize + best_i) as f32;
                 snapped_x = dark_x - WKS_NB_N53_DIVIDER_X_LOGICAL * eff_scale;
                 n53_snapped = true;
+            } else {
+                // Theme-agnostic single-line fallback (Light/Clear themes thin dark/bright/colored divider)
+                let mut col_rgb = Vec::with_capacity(n_cols);
+                for x in bx0..=bx1 {
+                    let (mut sr, mut sg, mut sb) = (0.0f32, 0.0f32, 0.0f32);
+                    for y in vy0..vy1 {
+                        let px = frame.get_pixel(x, y);
+                        sr += f32::from(px[0]);
+                        sg += f32::from(px[1]);
+                        sb += f32::from(px[2]);
+                    }
+                    col_rgb.push([sr / span_f, sg / span_f, sb / span_f]);
+                }
+                let mut rs: Vec<f32> = col_rgb.iter().map(|c| c[0]).collect();
+                let mut gs: Vec<f32> = col_rgb.iter().map(|c| c[1]).collect();
+                let mut bs: Vec<f32> = col_rgb.iter().map(|c| c[2]).collect();
+                rs.sort_by(|a, b| a.total_cmp(b));
+                gs.sort_by(|a, b| a.total_cmp(b));
+                bs.sort_by(|a, b| a.total_cmp(b));
+                let bg_rgb = [rs[rs.len() / 2], gs[gs.len() / 2], bs[bs.len() / 2]];
+
+                let mut best_line: Option<(usize, f32)> = None;
+                for (i, rgb) in col_rgb.iter().enumerate() {
+                    let dev = (rgb[0] - bg_rgb[0])
+                        .abs()
+                        .max((rgb[1] - bg_rgb[1]).abs())
+                        .max((rgb[2] - bg_rgb[2]).abs());
+                    if dev >= 14.0 && best_line.is_none_or(|(_, bd)| dev > bd) {
+                        best_line = Some((i, dev));
+                    }
+                }
+                if let Some((best_i, _)) = best_line {
+                    let line_x = (bx0 as usize + best_i) as f32;
+                    snapped_x = line_x - WKS_NB_N53_DIVIDER_X_LOGICAL * eff_scale;
+                    n53_snapped = true;
+                }
             }
         }
     }
@@ -895,6 +1008,14 @@ fn snap_origin_to_n53_n51_dividers(
             if let Some((best_i, _)) = best {
                 let dark_y = (by0 as usize + best_i) as f32;
                 snapped_y = dark_y - WKS_NB_N51_DIVIDER_Y_LOGICAL * eff_scale;
+            } else {
+                // Polarity-invariant L1 D4 fallback for single-line themes (Light/Clear/Classic)
+                let half_k = (2.5 * eff_scale).round().clamp(2.0, 5.0) as usize;
+                if let Some(line) =
+                    detect_structural_line_1d(frame, hx0, hx1, by0, by1, half_k, 12.0, 0.55)
+                {
+                    snapped_y = line.y as f32 - WKS_NB_N51_DIVIDER_Y_LOGICAL * eff_scale;
+                }
             }
         }
     }
@@ -937,9 +1058,11 @@ fn verify_n53_vertical_divider(
         for y in y0..y1 {
             let px = frame.get_pixel(x, y);
             let rpx = frame.get_pixel(ref_x, y);
-            let lum_diff =
-                (pixel_lum(px[0], px[1], px[2]) - pixel_lum(rpx[0], rpx[1], rpx[2])).abs();
-            if lum_diff >= 10.0 {
+            let max_diff = px[0]
+                .abs_diff(rpx[0])
+                .max(px[1].abs_diff(rpx[1]))
+                .max(px[2].abs_diff(rpx[2]));
+            if max_diff >= 12 {
                 contrast_rows += 1;
             }
         }
@@ -1085,44 +1208,158 @@ mod tests {
         assert!((cy - 540.0).abs() < 1.0);
     }
 
+    #[derive(Debug, Clone, Copy, Default)]
+    struct TestBitmapFont;
+
+    impl TestBitmapFont {
+        fn hash64(mut x: u64) -> u64 {
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            x ^ (x >> 33)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn draw_seg(
+            buf: &mut [f32],
+            w: usize,
+            h: usize,
+            x0: f32,
+            y0: f32,
+            x1: f32,
+            y1: f32,
+            rad: f32,
+        ) {
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let len2 = (dx * dx + dy * dy).max(1e-5);
+            for y in 0..h {
+                let py = y as f32 + 0.5;
+                for x in 0..w {
+                    let px = x as f32 + 0.5;
+                    let t = (((px - x0) * dx + (py - y0) * dy) / len2).clamp(0.0, 1.0);
+                    let dist = ((px - (x0 + t * dx)).powi(2) + (py - (y0 + t * dy)).powi(2)).sqrt();
+                    let cov = (rad + 0.6 - dist).clamp(0.0, 1.0);
+                    let idx = y * w + x;
+                    if cov > buf[idx] {
+                        buf[idx] = cov;
+                    }
+                }
+            }
+        }
+    }
+
+    impl BitmapTextFont for TestBitmapFont {
+        fn source_label(&self) -> &str {
+            "cosmic-test-font"
+        }
+
+        fn line_height(&self) -> u32 {
+            24
+        }
+
+        fn has_glyph(&self, ch: char) -> bool {
+            !ch.is_control()
+        }
+
+        fn glyph_bitmap(&self, ch: char) -> Option<ffprofile::GlyphBitmap> {
+            if ch.is_control() || ch.is_whitespace() {
+                return None;
+            }
+            let w = if ch.is_ascii() { 12usize } else { 20usize };
+            let h = 20usize;
+            let mut buf = vec![0.0f32; w * h];
+            let mut seed = Self::hash64(
+                (ch as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517c_c1b7_2722_0a95,
+            );
+            for stroke in 0..5 {
+                seed = Self::hash64(
+                    seed.wrapping_add((stroke as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                );
+                let x0 = 1.5 + ((seed & 0xFF) as f32 / 255.0) * (w as f32 - 3.0);
+                let y0 = 1.5 + (((seed >> 8) & 0xFF) as f32 / 255.0) * (h as f32 - 3.0);
+                let x1 = 1.5 + (((seed >> 16) & 0xFF) as f32 / 255.0) * (w as f32 - 3.0);
+                let y1 = 1.5 + (((seed >> 24) & 0xFF) as f32 / 255.0) * (h as f32 - 3.0);
+                Self::draw_seg(&mut buf, w, h, x0, y0, x1, y1, 1.15);
+            }
+            Self::draw_seg(&mut buf, w, h, 2.0, 2.0, 3.5, 2.0, 0.9);
+            Self::draw_seg(
+                &mut buf,
+                w,
+                h,
+                w as f32 - 3.5,
+                h as f32 - 2.0,
+                w as f32 - 2.0,
+                h as f32 - 2.0,
+                0.9,
+            );
+            let alpha = buf
+                .into_iter()
+                .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+                .collect();
+            Some(ffprofile::GlyphBitmap {
+                codepoint: ch,
+                width: w,
+                height: h,
+                advance_x: (w as i32) + 1,
+                y_offset: 1,
+                alpha,
+            })
+        }
+    }
+
     fn paint_cjk_title(
         img: &mut RgbaImage,
-        font: &FontArc,
+        font: &dyn BitmapTextFont,
         x0: f32,
         y0: f32,
         px_size: f32,
         text: &str,
         color: [u8; 3],
     ) {
-        use ab_glyph::{Font, PxScale, ScaleFont, point};
-
-        let scale = PxScale::from(px_size);
-        let scaled = font.as_scaled(scale);
-        let baseline = y0 + scaled.ascent();
+        let base_line_h = font.line_height().max(8) as f32;
+        let scale = (px_size / base_line_h).clamp(0.35, 3.0);
         let mut pen_x = x0;
         for ch in text.chars() {
-            let gid = font.glyph_id(ch);
-            let g = gid.with_scale_and_position(scale, point(pen_x, baseline));
-            if let Some(outlined) = font.outline_glyph(g) {
-                let bounds = outlined.px_bounds();
-                let ox = bounds.min.x.floor() as i32;
-                let oy = bounds.min.y.floor() as i32;
-                outlined.draw(|gx, gy, cov| {
-                    let px = ox + gx as i32;
-                    let py = oy + gy as i32;
-                    if px >= 0 && py >= 0 && (px as u32) < img.width() && (py as u32) < img.height()
-                    {
-                        let dst = img.get_pixel_mut(px as u32, py as u32);
-                        for c in 0..3 {
-                            dst[c] = (f32::from(dst[c]) * (1.0 - cov) + f32::from(color[c]) * cov)
-                                .round()
-                                .clamp(0.0, 255.0) as u8;
-                        }
-                        dst[3] = 255;
-                    }
-                });
+            if ch.is_whitespace() {
+                pen_x += px_size * 0.4;
+                continue;
             }
-            pen_x += scaled.h_advance(gid) + px_size * 0.04;
+            if let Some(bm) = font.glyph_bitmap(ch) {
+                let dst_w = ((bm.width as f32) * scale).round().max(1.0) as usize;
+                let dst_h = ((bm.height as f32) * scale).round().max(1.0) as usize;
+                let src: Vec<f32> = bm.alpha.iter().map(|&a| f32::from(a) / 255.0).collect();
+                let resampled = resample_bilinear(&src, bm.width, bm.height, dst_w, dst_h);
+                let ox = pen_x.round() as i32;
+                let oy = (y0 + f32::from(bm.y_offset) * scale).round() as i32;
+                for gy in 0..dst_h {
+                    for gx in 0..dst_w {
+                        let cov = resampled[gy * dst_w + gx];
+                        if cov <= 0.01 {
+                            continue;
+                        }
+                        let px = ox + gx as i32;
+                        let py = oy + gy as i32;
+                        if px >= 0
+                            && py >= 0
+                            && (px as u32) < img.width()
+                            && (py as u32) < img.height()
+                        {
+                            let dst = img.get_pixel_mut(px as u32, py as u32);
+                            for c in 0..3 {
+                                dst[c] = (f32::from(dst[c]) * (1.0 - cov)
+                                    + f32::from(color[c]) * cov)
+                                    .round()
+                                    .clamp(0.0, 255.0)
+                                    as u8;
+                            }
+                            dst[3] = 255;
+                        }
+                    }
+                }
+                pen_x += (bm.advance_x.max(1) as f32) * scale;
+            }
         }
     }
 
@@ -1134,7 +1371,7 @@ mod tests {
         title: &str,
         panel_width: u32,
         world_bg: [u8; 3],
-        font: &FontArc,
+        font: &dyn BitmapTextFont,
     ) -> RgbaImage {
         let mut frame = RgbaImage::from_pixel(
             1920,
@@ -1201,9 +1438,7 @@ mod tests {
 
     #[test]
     fn wks_mission_board_detects_translucent_blue_violet_panel_over_dark_and_bright_backgrounds() {
-        let Some(font) = shared_cjk_font() else {
-            return;
-        };
+        let font = TestBitmapFont;
         let reader = WksMissionBoardReader::default();
 
         // Dark shadowed ground (L ≈ 68 -> blended header L ≈ 108)
@@ -1211,10 +1446,10 @@ mod tests {
             "探索任务",
             WKS_MISSION_BASE_WIDTH as u32,
             [68, 72, 48],
-            font,
+            &font,
         );
         let det_dark = reader
-            .detect_open_with_font(&dark_bg_frame, Some(font))
+            .detect_open_with_font(&dark_bg_frame, Some(&font))
             .expect("must detect translucent WKSMission over shadowed background");
         assert!(det_dark.score >= 0.70, "score={}", det_dark.score);
         assert!(det_dark.margin >= 0.15, "margin={}", det_dark.margin);
@@ -1224,20 +1459,27 @@ mod tests {
             "探索任务",
             WKS_MISSION_BASE_WIDTH as u32,
             [235, 238, 240],
-            font,
+            &font,
         );
         let det_bright = reader
-            .detect_open_with_font(&bright_bg_frame, Some(font))
+            .detect_open_with_font(&bright_bg_frame, Some(&font))
             .expect("must detect translucent WKSMission over bright sunlit background");
         assert!(det_bright.score >= 0.70, "score={}", det_bright.score);
         assert!(det_bright.margin >= 0.15, "margin={}", det_bright.margin);
+
+        // Even when FFXIV.cfg uses Light/ClearWhite/ClearPink (`DarkOnLight`), WKSMission's
+        // dedicated white-on-blue-violet title still detects cleanly via AutoBlind fallback!
+        let light_theme_reader =
+            WksMissionBoardReader::default().with_text_polarity(TextPolarity::DarkOnLight);
+        let det_light_cfg = light_theme_reader
+            .detect_open_with_font(&dark_bg_frame, Some(&font))
+            .expect("must detect WKSMission even when FFXIV.cfg polarity is DarkOnLight");
+        assert!(det_light_cfg.score >= 0.70, "score={}", det_light_cfg.score);
     }
 
     #[test]
     fn wks_mission_board_rejects_confusable_cosmic_windows_and_blank_frames() {
-        let Some(font) = shared_cjk_font() else {
-            return;
-        };
+        let font = TestBitmapFont;
         let reader = WksMissionBoardReader::default();
 
         // 1. Confusable title "当前任务" (`WKSMissionInfomation`) even on same blue-violet chrome
@@ -1245,11 +1487,11 @@ mod tests {
             "当前任务",
             WKS_MISSION_BASE_WIDTH as u32,
             [95, 100, 110],
-            font,
+            &font,
         );
         assert!(
             reader
-                .detect_open_with_font(&info_frame, Some(font))
+                .detect_open_with_font(&info_frame, Some(&font))
                 .is_none(),
             "must reject WKSMissionInfomation title 当前任务"
         );
@@ -1259,18 +1501,18 @@ mod tests {
             "宇宙制作笔记",
             WKS_MISSION_BASE_WIDTH as u32,
             [60, 62, 68],
-            font,
+            &font,
         );
         assert!(
             reader
-                .detect_open_with_font(&nb_frame, Some(font))
+                .detect_open_with_font(&nb_frame, Some(&font))
                 .is_none(),
             "must reject WKSRecipeNotebook title 宇宙制作笔记"
         );
 
         // 3. Blank uniform frame
         let blank = RgbaImage::from_pixel(1920, 1080, image::Rgba([95, 110, 175, 255]));
-        assert!(reader.detect_open_with_font(&blank, Some(font)).is_none());
+        assert!(reader.detect_open_with_font(&blank, Some(&font)).is_none());
     }
 
     fn paint_offline_digits(
@@ -1482,6 +1724,144 @@ mod tests {
         assert_eq!(reading.material_owned_nq, Some(2));
         assert_eq!(reading.material_owned_hq, Some(0));
         assert!(reading.material_self_consistent);
+    }
+
+    #[test]
+    fn wks_recipe_notebook_reader_supports_light_theme_inverted_polarity_and_thin_dividers() {
+        // Light theme (T1 warm beige panel `[235, 229, 214]`, dark text `[38, 34, 30]`,
+        // single thin dark N53/N51 structural dividers without bright bevel ridge).
+        let sc = 1.5f32;
+        let mut frame = RgbaImage::from_pixel(1280, 720, image::Rgba([235, 229, 214, 255]));
+        let ox = 60.0f32;
+        let oy = 40.0f32;
+
+        // Paint thin dark N53 vertical & N51 horizontal dividers
+        let div_x = (ox + WKS_NB_N53_DIVIDER_X_LOGICAL * sc).round() as u32;
+        for y in ((oy + 40.0 * sc) as u32)..((oy + 300.0 * sc) as u32) {
+            frame.put_pixel(div_x, y, image::Rgba([165, 156, 138, 255]));
+        }
+        let div_y = (oy + WKS_NB_N51_DIVIDER_Y_LOGICAL * sc).round() as u32;
+        for x in ((ox + 20.0 * sc) as u32)..((ox + 700.0 * sc) as u32) {
+            frame.put_pixel(x, div_y, image::Rgba([165, 156, 138, 255]));
+        }
+
+        let dark_ink = [38, 34, 30, 255];
+        paint_offline_digits(
+            &mut frame,
+            (ox + 505.0 * sc).round() as i32,
+            (oy + 100.0 * sc).round() as i32,
+            "9800",
+            DigitFontFamily::Regular,
+            dark_ink,
+        );
+        paint_offline_digits(
+            &mut frame,
+            (ox + 505.0 * sc).round() as i32,
+            (oy + 116.0 * sc).round() as i32,
+            "55",
+            DigitFontFamily::Regular,
+            dark_ink,
+        );
+        paint_offline_digits(
+            &mut frame,
+            (ox + 709.0 * sc).round() as i32,
+            (oy + 116.0 * sc).round() as i32,
+            "4200",
+            DigitFontFamily::Regular,
+            dark_ink,
+        );
+        paint_offline_digits(
+            &mut frame,
+            (ox + 505.0 * sc).round() as i32,
+            (oy + 144.0 * sc).round() as i32,
+            "3",
+            DigitFontFamily::Regular,
+            dark_ink,
+        );
+        paint_offline_digits(
+            &mut frame,
+            (ox + 709.0 * sc).round() as i32,
+            (oy + 144.0 * sc).round() as i32,
+            "1",
+            DigitFontFamily::Regular,
+            dark_ink,
+        );
+        // Dark HQ/Collectable glyph + digit "2" on Light theme row 2
+        for py in ((oy + 158.0 * sc) as u32)..((oy + 168.0 * sc) as u32) {
+            for px in ((ox + 684.0 * sc) as u32)..((ox + 694.0 * sc) as u32) {
+                frame.put_pixel(px, py, image::Rgba(dark_ink));
+            }
+        }
+        paint_offline_digits(
+            &mut frame,
+            (ox + 709.0 * sc).round() as i32,
+            (oy + 158.0 * sc).round() as i32,
+            "2",
+            DigitFontFamily::Regular,
+            dark_ink,
+        );
+        paint_offline_digits(
+            &mut frame,
+            (ox + 384.0 * sc).round() as i32,
+            (oy + 207.5 * sc).round() as i32,
+            "1",
+            DigitFontFamily::Geometric,
+            dark_ink,
+        );
+        paint_offline_digits(
+            &mut frame,
+            (ox + 471.0 * sc).round() as i32,
+            (oy + 230.0 * sc).round() as i32,
+            "3",
+            DigitFontFamily::Regular,
+            dark_ink,
+        );
+        paint_offline_digits(
+            &mut frame,
+            (ox + 519.0 * sc).round() as i32,
+            (oy + 230.0 * sc).round() as i32,
+            "0",
+            DigitFontFamily::Regular,
+            dark_ink,
+        );
+
+        let drifted_x = ox + 2.0 * sc;
+        let drifted_y = oy - 2.0 * sc;
+        let drifted_rect = PixelRect::new(
+            drifted_x,
+            drifted_y,
+            WKS_RECIPE_NOTEBOOK_BASE_WIDTH * sc,
+            417.0 * sc,
+        );
+        for polarity in [TextPolarity::AutoBlind, TextPolarity::DarkOnLight] {
+            let reading = WksRecipeNotebookReader::read_at_origin_with_polarity(
+                &frame,
+                drifted_rect,
+                drifted_x,
+                drifted_y,
+                sc,
+                0.88,
+                polarity,
+            )
+            .expect("Light-theme WKSRecipeNotebook reading must succeed");
+            assert!(reading.n53_divider_verified);
+            assert!(
+                (reading.rect.x - ox).abs() <= 1.0 && (reading.rect.y - oy).abs() <= 1.0,
+                "polarity={polarity:?} expected snapped origin ({ox}, {oy}), got ({}, {})",
+                reading.rect.x,
+                reading.rect.y
+            );
+            assert_eq!(reading.difficulty, 9800);
+            assert_eq!(reading.durability, 55);
+            assert_eq!(reading.max_quality, 4200);
+            assert_eq!(reading.craftable_count, 3);
+            assert_eq!(reading.held_nq, 1);
+            assert_eq!(reading.held_hq_or_collectable, 2);
+            assert_eq!(reading.material_req_per_craft, Some(1));
+            assert_eq!(reading.material_owned_nq, Some(3));
+            assert_eq!(reading.material_owned_hq, Some(0));
+            assert!(reading.material_self_consistent);
+        }
     }
 
     #[test]

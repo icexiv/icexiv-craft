@@ -3,21 +3,15 @@
 //!
 //! 仓库与发行包不携带任何 FF14 版权字体/纹理资产。
 
-use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
-use std::future::Future;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
-use std::sync::OnceLock;
-use std::task::{Context, Poll, Waker};
+use std::sync::{Arc, OnceLock, RwLock};
 
-use icexiv_data::sqpack::{PackSource, ReadAt, SqPack};
-use icexiv_data::tex::Tex;
+use ffprofile::{LazyFontAtlas, SqPackError, SqPackReader};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::text_match::{resample_bilinear, shared_cjk_font};
+use crate::text_match::resample_bilinear;
 
 /// DP 解码器规范化高度（16px，平衡抗锯齿细节与 ~1ms 单帧性能预算）
 pub const CANON_H: usize = 16;
@@ -235,30 +229,63 @@ pub enum FontBankError {
     IncompleteFamily { family: &'static str, count: usize },
 }
 
-static NATIVE_FONT_BANK: OnceLock<FontBank> = OnceLock::new();
-static OFFLINE_FONT_BANK: OnceLock<FontBank> = OnceLock::new();
+static NATIVE_FONT_BANK: RwLock<Option<Arc<FontBank>>> = RwLock::new(None);
+static OFFLINE_FONT_BANK: OnceLock<Arc<FontBank>> = OnceLock::new();
 
 /// 获取当前生效的数字模板库（若已热加载原生游戏字体则优先返回，否则自动返回零版权离线规范原型）
-pub fn active_font_bank() -> &'static FontBank {
-    NATIVE_FONT_BANK.get().unwrap_or_else(offline_font_bank)
+pub fn active_font_bank() -> Arc<FontBank> {
+    if let Ok(guard) = NATIVE_FONT_BANK.read()
+        && let Some(ref bank) = *guard
+    {
+        return bank.clone();
+    }
+    OFFLINE_FONT_BANK
+        .get_or_init(|| Arc::new(build_offline_font_bank()))
+        .clone()
 }
 
 /// 获取零版权离线规范原型模板库（供离线回归测试显式调用）
 pub fn offline_font_bank() -> &'static FontBank {
-    OFFLINE_FONT_BANK.get_or_init(build_offline_font_bank)
+    OFFLINE_FONT_BANK
+        .get_or_init(|| Arc::new(build_offline_font_bank()))
+        .as_ref()
 }
 
 /// 当前是否已成功加载本机游戏原生 `.fdt` + `.tex` 字体库
 pub fn is_native_font_bank_loaded() -> bool {
-    NATIVE_FONT_BANK.get().is_some()
+    NATIVE_FONT_BANK
+        .read()
+        .map(|g| g.is_some())
+        .unwrap_or(false)
+}
+
+/// 从已打开的统一 [`SqPackReader`] 只读提取 `TrumpGothic`、`Meidinger`、`AXIS` 三组数字灰度位图
+/// 并热加载写入 `NATIVE_FONT_BANK`（支持更换游戏目录时安全热替换）。
+pub fn init_native_font_bank_from_reader(
+    reader: &Arc<SqPackReader>,
+) -> Result<NativeFontLoadSummary, FontBankError> {
+    let already_loaded = is_native_font_bank_loaded();
+    let bank = load_native_font_bank_from_reader(reader)?;
+    let summary = NativeFontLoadSummary {
+        already_loaded,
+        condensed_glyphs: bank.condensed.base_digits.len(),
+        geometric_glyphs: bank.geometric.base_digits.len(),
+        regular_glyphs: bank.regular.base_digits.len(),
+    };
+    if let Ok(mut guard) = NATIVE_FONT_BANK.write() {
+        *guard = Some(Arc::new(bank));
+    }
+    Ok(summary)
 }
 
 /// 从用户本机 FF14 游戏目录（支持传入游戏根目录、`game/` 或 `game/sqpack/`）只读提取
-/// `TrumpGothic`、`Meidinger`、`AXIS` 三组数字灰度位图并一次性热加载进 `OnceLock`。
+/// `TrumpGothic`、`Meidinger`、`AXIS` 三组数字灰度位图并热加载进全局字体库。
 pub fn init_native_font_bank(
     game_or_sqpack_dir: &Path,
 ) -> Result<NativeFontLoadSummary, FontBankError> {
-    if let Some(existing) = NATIVE_FONT_BANK.get() {
+    if let Ok(guard) = NATIVE_FONT_BANK.read()
+        && let Some(ref existing) = *guard
+    {
         return Ok(NativeFontLoadSummary {
             already_loaded: true,
             condensed_glyphs: existing.condensed.base_digits.len(),
@@ -267,115 +294,65 @@ pub fn init_native_font_bank(
         });
     }
 
-    let bank = load_native_font_bank_from_dir(game_or_sqpack_dir)?;
-    let summary = NativeFontLoadSummary {
-        already_loaded: false,
-        condensed_glyphs: bank.condensed.base_digits.len(),
-        geometric_glyphs: bank.geometric.base_digits.len(),
-        regular_glyphs: bank.regular.base_digits.len(),
-    };
-    let _ = NATIVE_FONT_BANK.set(bank);
-    Ok(summary)
+    let reader = Arc::new(SqPackReader::open(game_or_sqpack_dir).map_err(map_sqpack_err)?);
+    init_native_font_bank_from_reader(&reader)
 }
 
-/// 纯函数加载本机 SqPack 原生字体库（不写入全局 `OnceLock`，便于隔离测试与基准评测）
+/// 纯函数加载本机 SqPack 原生字体库（不写入全局状态，便于隔离测试与基准评测）
 pub fn load_native_font_bank_from_dir(
     game_or_sqpack_dir: &Path,
 ) -> Result<FontBank, FontBankError> {
-    let sqpack_dir = resolve_sqpack_dir(game_or_sqpack_dir)
-        .ok_or_else(|| FontBankError::MissingSqpackDir(game_or_sqpack_dir.to_path_buf()))?;
-    let source = SyncLocalSource::new(&sqpack_dir)?;
-    let sqpack = SqPack::new(source)
-        .with_index_cache(Some(32 * 1024 * 1024))
-        .with_max_read_bytes(Some(32 * 1024 * 1024));
+    let reader = Arc::new(SqPackReader::open(game_or_sqpack_dir).map_err(map_sqpack_err)?);
+    load_native_font_bank_from_reader(&reader)
+}
 
-    let read_res = |path: &str| -> Result<Vec<u8>, FontBankError> {
-        block_on_ready(sqpack.read(path)).map_err(|e| FontBankError::SqPackRead {
-            resource: path.to_string(),
-            message: e.to_string(),
-        })
+/// 纯函数从已打开的 [`SqPackReader`] 加载原生三字族数字模板库（复用 `ffprofile::LazyFontAtlas`）。
+pub fn load_native_font_bank_from_reader(
+    reader: &Arc<SqPackReader>,
+) -> Result<FontBank, FontBankError> {
+    let load_atlas_candidates = |candidates: &[&str]| -> Result<LazyFontAtlas, FontBankError> {
+        let mut last_err = None;
+        for &path in candidates {
+            match LazyFontAtlas::open(reader.clone(), path) {
+                Ok(atlas) => {
+                    let digit_count = ('0'..='9').filter(|&ch| atlas.glyph(ch).is_some()).count();
+                    if digit_count == 10 {
+                        return Ok(atlas);
+                    }
+                    last_err = Some(FontBankError::InvalidFdt {
+                        resource: path.to_string(),
+                    });
+                }
+                Err(err) => last_err = Some(map_sqpack_err(err)),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| FontBankError::InvalidFdt {
+            resource: candidates.first().copied().unwrap_or_default().to_string(),
+        }))
     };
 
-    let load_fdt_candidates =
-        |candidates: &[&str]| -> Result<BTreeMap<char, FdtGlyphEntry>, FontBankError> {
-            let mut last_err = None;
-            for &path in candidates {
-                match read_res(path) {
-                    Ok(bytes) => {
-                        if let Some(entries) = parse_fdt_glyphs(&bytes)
-                            && entries.keys().filter(|c| c.is_ascii_digit()).count() == 10
-                        {
-                            return Ok(entries);
-                        }
-                        last_err = Some(FontBankError::InvalidFdt {
-                            resource: path.to_string(),
-                        });
-                    }
-                    Err(e) => last_err = Some(e),
-                }
-            }
-            Err(last_err.unwrap_or_else(|| FontBankError::InvalidFdt {
-                resource: candidates.first().copied().unwrap_or_default().to_string(),
-            }))
-        };
-
-    let tg_fdt = load_fdt_candidates(&[
+    let tg_atlas = load_atlas_candidates(&[
         "common/font/TrumpGothic_34.fdt",
         "common/font/TrumpGothic_23.fdt",
         "common/font/TrumpGothic_68.fdt",
     ])?;
-    let md_fdt = load_fdt_candidates(&[
+    let md_atlas = load_atlas_candidates(&[
         "common/font/Meidinger_20.fdt",
         "common/font/Meidinger_40.fdt",
         "common/font/Meidinger_16.fdt",
     ])?;
-    let ax_fdt = load_fdt_candidates(&[
+    let ax_atlas = load_atlas_candidates(&[
         "common/font/AXIS_18.fdt",
         "common/font/AXIS_14.fdt",
         "common/font/AXIS_36.fdt",
     ])?;
 
-    // 按需只解码用到的 font{1..=7}.tex 页（通常仅 2 页，耗时 < 15ms）
-    let mut needed_sheets = Vec::new();
-    for map in [&tg_fdt, &md_fdt, &ax_fdt] {
-        for g in map.values() {
-            let sheet = usize::from(g.tex_idx / 4) + 1;
-            if (1..=7).contains(&sheet) && !needed_sheets.contains(&sheet) {
-                needed_sheets.push(sheet);
-            }
-        }
-    }
-
-    let mut tex_cache: HashMap<usize, (usize, usize, Vec<u8>)> = HashMap::new();
-    for sheet in needed_sheets {
-        let path = format!("common/font/font{sheet}.tex");
-        let bytes = read_res(&path)?;
-        let mip =
-            Tex::parse(&bytes)
-                .and_then(|t| t.mip(0))
-                .map_err(|e| FontBankError::InvalidTex {
-                    resource: path.clone(),
-                    message: e.to_string(),
-                })?;
-        let rgba = mip
-            .decode_rgba8(32 * 1024 * 1024)
-            .map_err(|e| FontBankError::InvalidTex {
-                resource: path,
-                message: e.to_string(),
-            })?;
-        tex_cache.insert(
-            sheet,
-            (usize::from(mip.width()), usize::from(mip.height()), rgba),
-        );
-    }
-
-    let condensed = extract_native_family_bank(&tg_fdt, None, &tex_cache, 0.0, "TrumpGothic")?;
-    let geometric =
-        extract_native_family_bank(&md_fdt, Some(&tg_fdt), &tex_cache, 0.0, "Meidinger")?;
+    let condensed = extract_native_family_bank(&tg_atlas, None, 0.0, "TrumpGothic")?;
+    let geometric = extract_native_family_bank(&md_atlas, Some(&tg_atlas), 0.0, "Meidinger")?;
     let geometric_italic =
-        extract_native_family_bank(&md_fdt, Some(&tg_fdt), &tex_cache, 0.20, "MeidingerItalic")?;
-    let regular = extract_native_family_bank(&ax_fdt, None, &tex_cache, 0.0, "AXIS")?;
-    let regular_italic = extract_native_family_bank(&ax_fdt, None, &tex_cache, 0.20, "AXISItalic")?;
+        extract_native_family_bank(&md_atlas, Some(&tg_atlas), 0.20, "MeidingerItalic")?;
+    let regular = extract_native_family_bank(&ax_atlas, None, 0.0, "AXIS")?;
+    let regular_italic = extract_native_family_bank(&ax_atlas, None, 0.20, "AXISItalic")?;
 
     Ok(FontBank {
         is_native: true,
@@ -390,218 +367,23 @@ pub fn load_native_font_bank_from_dir(
     })
 }
 
-fn resolve_sqpack_dir(dir: &Path) -> Option<PathBuf> {
-    let candidates = [
-        dir.join("game").join("sqpack"),
-        dir.join("sqpack"),
-        dir.to_path_buf(),
-    ];
-    candidates
-        .into_iter()
-        .find(|cand| cand.is_dir() && cand.join("ffxiv").is_dir())
-}
-
-// ═══════════════════════════════════════════════════════════
-// Sync local PackSource for icexiv-data (zero tokio dependency!)
-// ═══════════════════════════════════════════════════════════
-
-#[derive(Clone, Debug)]
-struct SyncLocalSource {
-    root: PathBuf,
-}
-
-impl SyncLocalSource {
-    fn new(root: &Path) -> io::Result<Self> {
-        let root = root.canonicalize()?;
-        if !root.metadata()?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "sqpack root must be a directory",
-            ));
-        }
-        Ok(Self { root })
+fn map_sqpack_err(err: SqPackError) -> FontBankError {
+    match err {
+        SqPackError::MissingSqpackDir(p) => FontBankError::MissingSqpackDir(p),
+        SqPackError::Io(e) => FontBankError::Io(e),
+        SqPackError::InvalidIconId(id) => FontBankError::SqPackRead {
+            resource: format!("icon:{id}"),
+            message: "invalid icon id".to_string(),
+        },
+        SqPackError::Read { resource, message } => FontBankError::SqPackRead { resource, message },
+        SqPackError::Tex { resource, message } => FontBankError::InvalidTex { resource, message },
+        SqPackError::Fdt { resource, .. } => FontBankError::InvalidFdt { resource },
     }
-}
-
-#[derive(Clone, Debug)]
-struct SyncLocalFile {
-    path: PathBuf,
-    size: u64,
-}
-
-impl ReadAt for SyncLocalFile {
-    type Error = io::Error;
-
-    fn len(&self) -> u64 {
-        self.size
-    }
-
-    async fn read_at(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-        let count = u64::try_from(length)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "length overflow"))?;
-        if offset.checked_add(count).is_none_or(|end| end > self.size) {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "read exceeds container length",
-            ));
-        }
-        let mut file = File::open(&self.path)?;
-        file.seek(SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; length];
-        file.read_exact(&mut buf)?;
-        Ok(buf)
-    }
-}
-
-impl PackSource for SyncLocalSource {
-    type Error = io::Error;
-    type File = SyncLocalFile;
-
-    async fn open(&self, name: &str) -> io::Result<Option<SyncLocalFile>> {
-        if name.is_empty()
-            || !name.split('/').all(|part| {
-                !part.is_empty()
-                    && part != "."
-                    && part != ".."
-                    && part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-            })
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid container path",
-            ));
-        }
-        let path = match self.root.join(name).canonicalize() {
-            Ok(p) => p,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        if !path.starts_with(&self.root) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "container escapes sqpack root",
-            ));
-        }
-        let meta = match path.metadata() {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        if !meta.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "container must be a regular file",
-            ));
-        }
-        Ok(Some(SyncLocalFile {
-            path,
-            size: meta.len(),
-        }))
-    }
-}
-
-fn block_on_ready<F: Future>(fut: F) -> F::Output {
-    let mut pinned = pin!(fut);
-    let mut cx = Context::from_waker(Waker::noop());
-    match pinned.as_mut().poll(&mut cx) {
-        Poll::Ready(out) => out,
-        Poll::Pending => unreachable!("SyncLocalSource futures always resolve immediately"),
-    }
-}
-
-// ═══════════════════════════════════════════════════════════
-// FFXIV `.fdt` + `font1..7.tex` glyph parser
-// ═══════════════════════════════════════════════════════════
-
-#[derive(Debug, Clone, Copy)]
-struct FdtGlyphEntry {
-    tex_idx: u16,
-    u: usize,
-    v: usize,
-    w: usize,
-    h: usize,
-}
-
-fn read_u16_le(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
-}
-
-fn read_u32_le(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
-}
-
-fn parse_fdt_glyphs(data: &[u8]) -> Option<BTreeMap<char, FdtGlyphEntry>> {
-    if data.len() < 0x60 || &data[0..8] != b"fcsv0100" {
-        return None;
-    }
-    let fthd_off = read_u32_le(data, 0x08) as usize;
-    if fthd_off + 32 > data.len() || &data[fthd_off..fthd_off + 4] != b"fthd" {
-        return None;
-    }
-    let font_count = read_u32_le(data, fthd_off + 4) as usize;
-    let mut pos = fthd_off + 32;
-    let mut map = BTreeMap::new();
-    for _ in 0..font_count {
-        if pos + 16 > data.len() {
-            break;
-        }
-        let raw_cp = read_u32_le(data, pos);
-        let tex_idx = read_u16_le(data, pos + 6);
-        let u = usize::from(read_u16_le(data, pos + 8));
-        let v = usize::from(read_u16_le(data, pos + 10));
-        let w = usize::from(data[pos + 12]);
-        let h = usize::from(data[pos + 13]);
-        pos += 16;
-
-        if raw_cp > 0 && raw_cp < 0x80 {
-            let ch = (raw_cp as u8) as char;
-            if ch.is_ascii_digit() || matches!(ch, '/' | ',' | ':') {
-                map.insert(
-                    ch,
-                    FdtGlyphEntry {
-                        tex_idx,
-                        u,
-                        v,
-                        w,
-                        h,
-                    },
-                );
-            }
-        }
-    }
-    Some(map)
-}
-
-fn extract_glyph_bitmap(
-    g: FdtGlyphEntry,
-    tex_cache: &HashMap<usize, (usize, usize, Vec<u8>)>,
-) -> Option<(usize, usize, Vec<u8>)> {
-    if g.w == 0 || g.h == 0 {
-        return None;
-    }
-    let sheet = usize::from(g.tex_idx / 4) + 1;
-    let ch_idx = usize::from(g.tex_idx % 4);
-    let (tw, th, rgba) = tex_cache.get(&sheet)?;
-    if g.u + g.w > *tw || g.v + g.h > *th {
-        return None;
-    }
-    let mut buf = vec![0u8; g.w * g.h];
-    for y in 0..g.h {
-        let src_row = (g.v + y) * *tw + g.u;
-        let dst_row = y * g.w;
-        for x in 0..g.w {
-            buf[dst_row + x] = rgba[(src_row + x) * 4 + ch_idx];
-        }
-    }
-    Some((g.w, g.h, buf))
 }
 
 fn extract_native_family_bank(
-    primary: &BTreeMap<char, FdtGlyphEntry>,
-    slash_override: Option<&BTreeMap<char, FdtGlyphEntry>>,
-    tex_cache: &HashMap<usize, (usize, usize, Vec<u8>)>,
+    primary: &LazyFontAtlas,
+    slash_override: Option<&LazyFontAtlas>,
     shear: f32,
     family_name: &'static str,
 ) -> Result<FamilyBank, FontBankError> {
@@ -610,16 +392,15 @@ fn extract_native_family_bank(
     let mut global_max_y = 0usize;
 
     for ch in DIGIT_SYMBOLS {
-        let entry = if ch == '/' {
+        let bm = if ch == '/' {
             slash_override
-                .and_then(|m| m.get(&'/'))
-                .or_else(|| primary.get(&'/'))
+                .and_then(|atlas| atlas.extract_glyph_bitmap('/'))
+                .or_else(|| primary.extract_glyph_bitmap('/'))
         } else {
-            primary.get(&ch)
+            primary.extract_glyph_bitmap(ch)
         };
-        if let Some(&g) = entry
-            && let Some((gw, gh, buf)) = extract_glyph_bitmap(g, tex_cache)
-        {
+        if let Some(bm) = bm {
+            let (gw, gh, buf) = (bm.width, bm.height, bm.alpha);
             if ch.is_ascii_digit() {
                 for y in 0..gh {
                     for x in 0..gw {
@@ -1357,77 +1138,14 @@ fn build_offline_geometric_banks() -> (FamilyBank, FamilyBank) {
     (FamilyBank::build(upright), FamilyBank::build(italic))
 }
 
-/// 精调的离线标准无衬线字族（含直立与右倾 0.20 斜体变体，优先开源 CJK/无衬线字体，缺字体时无缝回退 SDF）
+/// 精调的离线标准无衬线字族（含直立与右倾 0.20 斜体变体，纯 SDF 零外部字体依赖）
 fn build_offline_regular_banks() -> (FamilyBank, FamilyBank) {
-    build_offline_regular_banks_with_font(shared_cjk_font())
-}
-
-fn build_offline_regular_banks_with_font(
-    font: Option<&ab_glyph::FontArc>,
-) -> (FamilyBank, FamilyBank) {
     let mut out = Vec::new();
     let mut italic = Vec::new();
-    let mut ttf_digit_y_bounds: Option<(f32, f32)> = None;
-    if let Some(f) = font {
-        use ab_glyph::{Font, PxScale, ScaleFont, point};
-        let scale = PxScale::from(48.0f32);
-        let scaled = f.as_scaled(scale);
-        let baseline = scaled.ascent().ceil() + 4.0;
-        let mut min_y = f32::INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for ch in '0'..='9' {
-            let gid = f.glyph_id(ch);
-            let g = gid.with_scale_and_position(scale, point(4.0, baseline));
-            if let Some(outlined) = f.outline_glyph(g) {
-                let b = outlined.px_bounds();
-                min_y = min_y.min(b.min.y);
-                max_y = max_y.max(b.max.y);
-            }
-        }
-        if min_y.is_finite() && max_y > min_y + 4.0 {
-            ttf_digit_y_bounds = Some((min_y, max_y));
-        }
-    }
 
     for ch in DIGIT_SYMBOLS {
-        if let Some(f) = font
-            && let Some((y_top, y_bot)) = ttf_digit_y_bounds
-        {
-            use ab_glyph::{Font, PxScale, ScaleFont, point};
-            let scale = PxScale::from(48.0f32);
-            let scaled = f.as_scaled(scale);
-            let baseline = scaled.ascent().ceil() + 4.0;
-            let gid = f.glyph_id(ch);
-            let g = gid.with_scale_and_position(scale, point(4.0, baseline));
-            if let Some(outlined) = f.outline_glyph(g) {
-                let b = outlined.px_bounds();
-                let bw = (b.max.x - b.min.x).ceil().max(4.0) as usize;
-                let bh = (y_bot - y_top).ceil().max(4.0) as usize;
-                let y_off = (b.min.y - y_top).round() as i32;
-                let mut buf = vec![0.0f32; bw * bh];
-                outlined.draw(|gx, gy, cov| {
-                    let x = gx as usize;
-                    let y = gy as i32 + y_off;
-                    if x < bw && y >= 0 && (y as usize) < bh {
-                        let idx = y as usize * bw + x;
-                        buf[idx] = buf[idx].max(cov);
-                    }
-                });
-                let tw = ((bw as f32 / bh as f32).clamp(0.28, 0.78) * CANON_H as f32)
-                    .round()
-                    .max(4.0) as usize;
-                out.push(GlyphTemplate::from_gray(ch, &buf, bw, bh, tw));
-                let (ibuf, isw) = shear_gray_buf(&buf, bw, bh, 0.20);
-                let itw = ((isw as f32 / bh as f32).clamp(0.32, 0.96) * CANON_H as f32)
-                    .round()
-                    .max(4.0) as usize;
-                italic.push(GlyphTemplate::from_gray(ch, &ibuf, isw, bh, itw));
-                continue;
-            }
-        }
-
-        // 无系统字体时的纯 SDF 常规无衬线回退（几何比例与笔划粗细对齐 AXIS/无衬线，
-        // 避免无 CJK 字体的 Linux CI 环境下 `1`/`7` 匹配得分过低而被窄体误切为 3 位）
+        // 纯 SDF 常规无衬线回退（几何比例与笔划粗细对齐 AXIS/无衬线，
+        // 避免无外部字体的离线/CI 环境下 `1`/`7` 匹配得分过低而被窄体误切为 3 位）
         let bh = 36usize;
         let (w_norm, bw, r) = match ch {
             '1' => (0.48, 18usize, 2.35f32),
@@ -1530,33 +1248,6 @@ fn build_offline_regular_banks_with_font(
         italic.push(GlyphTemplate::from_gray(ch, &ibuf, isw, bh, itw));
     }
 
-    if let Some(f) = font
-        && let Some((y_top, y_bot)) = ttf_digit_y_bounds
-    {
-        use ab_glyph::{Font, PxScale, ScaleFont, point};
-        let scale = PxScale::from(48.0f32);
-        let scaled = f.as_scaled(scale);
-        let baseline = scaled.ascent().ceil() + 4.0;
-        let gid = f.glyph_id(':');
-        let g = gid.with_scale_and_position(scale, point(4.0, baseline));
-        if let Some(outlined) = f.outline_glyph(g) {
-            let b = outlined.px_bounds();
-            let bw = (b.max.x - b.min.x).ceil().max(4.0) as usize;
-            let bh = (y_bot - y_top).ceil().max(4.0) as usize;
-            let y_off = (b.min.y - y_top).round() as i32;
-            let mut buf = vec![0.0f32; bw * bh];
-            outlined.draw(|gx, gy, cov| {
-                let x = gx as usize;
-                let y = gy as i32 + y_off;
-                if x < bw && y >= 0 && (y as usize) < bh {
-                    let idx = y as usize * bw + x;
-                    buf[idx] = buf[idx].max(cov);
-                }
-            });
-            out.push(GlyphTemplate::from_gray(':', &buf, bw, bh, 3));
-        }
-    }
-
     out.push(make_italic_serif_one_template());
     out.push(make_comma_template());
     out.push(make_colon_template());
@@ -1609,7 +1300,7 @@ mod tests {
     fn offline_sdf_regular_bank_without_system_font_discriminates_1_and_7_and_17() {
         let condensed = build_offline_condensed_bank();
         let (geometric, geometric_italic) = build_offline_geometric_banks();
-        let (regular_sdf, regular_italic_sdf) = build_offline_regular_banks_with_font(None);
+        let (regular_sdf, regular_italic_sdf) = build_offline_regular_banks();
         let sdf_only_bank = FontBank {
             is_native: false,
             condensed,
@@ -1703,7 +1394,7 @@ mod tests {
 
         let condensed = build_offline_condensed_bank();
         let (geometric, geometric_italic) = build_offline_geometric_banks();
-        let (regular_sdf, regular_italic_sdf) = build_offline_regular_banks_with_font(None);
+        let (regular_sdf, regular_italic_sdf) = build_offline_regular_banks();
         let sdf_only_bank = FontBank {
             is_native: false,
             condensed,

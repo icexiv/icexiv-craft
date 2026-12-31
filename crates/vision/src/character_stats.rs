@@ -1,4 +1,4 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use craft_sim::DoHJob;
@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::calibration::{AnchorPrior, CharacterWindowRois, NormalizedRect, WindowCalibration};
 use crate::digit_ocr::{DigitFontFamily, DigitReadMode, read_uint_with_family};
+use crate::primitives::{PanelBgMode, TextPolarity, extract_panel_text_foreground};
 use crate::reader::{CoarseFrameSignature, DEFAULT_RELOCATE_COOLDOWN};
 use crate::text_match::{
-    best_shift_zncc, rasterize_text_template, resample_bilinear, shared_cjk_font,
+    FontGenCache, best_shift_zncc, rasterize_text_template, resample_bilinear,
 };
 
 /// `Character`（角色「状态参数」页）单帧职业、等级与三围读取结果
@@ -62,12 +63,14 @@ struct CharRelocateThrottleState {
     relocate_scans: u64,
 }
 
-/// FF14 `Character` 角色窗口「状态参数」页无头三围读取器
+/// FF14 `Character` 角色窗口「状态参数」页无头三围读取器（全 8 套官方主题兼容）
 #[derive(Debug)]
 pub struct CharacterStatsReader {
     pub rois: CharacterWindowRois,
     /// 若先验框未命中（如刚拖动角色窗未落盘 `ADDON.DAT`），是否尝试轻量重定位（默认开启）
     pub auto_relocate: bool,
+    /// 可选 L1 1-bit 文字极性提示（默认 `AutoBlind` 全主题盲识别，`read_frame_with_scale` 自动从 `FFXIV.cfg` 推导）
+    pub text_polarity: TextPolarity,
     /// 角色窗未打开时全屏重定位的最小冷却间隔（默认 1.5s）
     relocate_cooldown: Duration,
     /// 空闲态全屏重定位节流态（与 `SynthesisFrameReader` 对称）
@@ -79,6 +82,7 @@ impl Default for CharacterStatsReader {
         Self {
             rois: CharacterWindowRois::default(),
             auto_relocate: true,
+            text_polarity: TextPolarity::AutoBlind,
             relocate_cooldown: DEFAULT_RELOCATE_COOLDOWN,
             relocate_throttle: Mutex::new(CharRelocateThrottleState::default()),
         }
@@ -96,6 +100,7 @@ impl Clone for CharacterStatsReader {
         Self {
             rois: self.rois,
             auto_relocate: self.auto_relocate,
+            text_polarity: self.text_polarity,
             relocate_cooldown: self.relocate_cooldown,
             relocate_throttle: Mutex::new(cached),
         }
@@ -106,6 +111,15 @@ impl CharacterStatsReader {
     pub fn with_auto_relocate(mut self, enabled: bool) -> Self {
         self.auto_relocate = enabled;
         self
+    }
+
+    pub fn with_text_polarity(mut self, polarity: TextPolarity) -> Self {
+        self.text_polarity = polarity;
+        self
+    }
+
+    pub fn set_text_polarity(&mut self, polarity: TextPolarity) {
+        self.text_polarity = polarity;
     }
 
     /// 自定义空闲态全屏重定位冷却间隔（设为 `Duration::ZERO` 可关闭节流）
@@ -225,7 +239,12 @@ impl CharacterStatsReader {
             base_width: f32::from(entry.width).max(1.0),
             base_height: f32::from(entry.height).max(1.0),
         });
-        self.read_calibrated(frame, &char_cal)
+        let eff_polarity = if self.text_polarity == TextPolarity::AutoBlind {
+            TextPolarity::from_cfg_optional(&snapshot.cfg)
+        } else {
+            self.text_polarity
+        };
+        self.read_calibrated_with_polarity(frame, &char_cal, eff_polarity)
     }
 
     /// 使用显式 `Character` 窗口标定读取三围（支持轻量容错微移与全帧兜底重定位）
@@ -234,6 +253,16 @@ impl CharacterStatsReader {
         frame: &RgbaImage,
         char_cal: &WindowCalibration,
     ) -> CharacterStatsReading {
+        self.read_calibrated_with_polarity(frame, char_cal, self.text_polarity)
+    }
+
+    /// 使用显式 `Character` 窗口标定与 L1 1-bit 极性提示 [`TextPolarity`] 读取职业、等级与三围
+    pub fn read_calibrated_with_polarity(
+        &self,
+        frame: &RgbaImage,
+        char_cal: &WindowCalibration,
+        polarity: TextPolarity,
+    ) -> CharacterStatsReading {
         let start = Instant::now();
 
         // 1. 优先在 `ADDON.DAT` 先验框及 ±6px 微移处直接校验读取
@@ -241,7 +270,7 @@ impl CharacterStatsReader {
             &[(0.0, 0.0), (0.0, -4.0), (0.0, 4.0), (-4.0, 0.0), (4.0, 0.0)];
         for &(dx, dy) in LOCAL_PROBES {
             let shifted = shift_cal(char_cal, dx, dy);
-            if let Some(mut res) = self.try_read_at(frame, &shifted, (dx, dy)) {
+            if let Some(mut res) = self.try_read_at(frame, &shifted, (dx, dy), polarity) {
                 self.record_window_open();
                 res.elapsed_ms = start.elapsed().as_secs_f32() * 1000.0;
                 return res;
@@ -255,7 +284,7 @@ impl CharacterStatsReader {
             let now = Instant::now();
             if self.should_attempt_relocate(now, cur_sig) {
                 self.record_relocate_scan_started();
-                if let Some(mut res) = self.relocate_and_read(frame, char_cal) {
+                if let Some(mut res) = self.relocate_and_read(frame, char_cal, polarity) {
                     self.record_window_open();
                     res.elapsed_ms = start.elapsed().as_secs_f32() * 1000.0;
                     return res;
@@ -279,26 +308,27 @@ impl CharacterStatsReader {
         frame: &RgbaImage,
         cal: &WindowCalibration,
         offset: (f32, f32),
+        polarity: TextPolarity,
     ) -> Option<CharacterStatsReading> {
         let (fw, fh) = frame.dimensions();
-        // 1. 校验左侧「状态参数」深灰底色面板特征
-        if !verify_dark_panel(frame, cal, self.rois.panel_body) {
+        // 1. 校验左侧「状态参数」面板均匀底板特征（兼容全部 8 套官方深/浅/经典/透明主题）
+        if !verify_panel_backdrop(frame, cal, self.rois.panel_body, polarity) {
             return None;
         }
-        // 2. 校验「状态参数」标签页金色激活指示角标（拒绝停留在「个人信息 / 职业&特职」页）
-        if !verify_stats_tab_gold_indicator(frame, cal, self.rois.stats_tab_indicator) {
+        // 2. 校验「状态参数」标签页激活指示角标（拒绝停留在「个人信息 / 职业&特职」页）
+        if !verify_stats_tab_active_indicator(frame, cal, self.rois.stats_tab_indicator) {
             return None;
         }
         // 3. 校验「制作力」紫色进度条存在（拒绝非生产职业或其它窗口）
         if !verify_purple_cp_bar(frame, cal, self.rois.cp_bar) {
             return None;
         }
-        // 4. 校验「作业精度」「加工精度」中文标签（有 CJK 字体时强校验，拒绝战斗/采集职业）
-        if !verify_craft_stat_labels(frame, cal, &self.rois) {
+        // 4. 校验「作业精度」「加工精度」中文标签（基于 L1 无极性前景提取，严格 fail-closed）
+        if !verify_craft_stat_labels(frame, cal, &self.rois, polarity) {
             return None;
         }
 
-        // 5. 分别用 `digit_ocr` 读出 `craftsmanship`、`control`、`max_cp`
+        // 5. 分别用 `digit_ocr`（全 8 主题 L1 管线）读出 `craftsmanship`、`control`、`max_cp`
         let craft_crop = crop_rect(
             frame,
             cal.to_clamped_pixel_rect(self.rois.craftsmanship, fw, fh),
@@ -306,18 +336,10 @@ impl CharacterStatsReader {
         let ctrl_crop = crop_rect(frame, cal.to_clamped_pixel_rect(self.rois.control, fw, fh))?;
         let cp_crop = crop_rect(frame, cal.to_clamped_pixel_rect(self.rois.max_cp, fw, fh))?;
 
-        let craft = read_uint_with_family(
-            &craft_crop,
-            DigitReadMode::DarkPanel,
-            DigitFontFamily::Regular,
-        )?;
-        let ctrl = read_uint_with_family(
-            &ctrl_crop,
-            DigitReadMode::DarkPanel,
-            DigitFontFamily::Regular,
-        )?;
-        let cp =
-            read_uint_with_family(&cp_crop, DigitReadMode::DarkPanel, DigitFontFamily::Regular)?;
+        let digit_mode = DigitReadMode::Panel(polarity);
+        let craft = read_uint_with_family(&craft_crop, digit_mode, DigitFontFamily::Regular)?;
+        let ctrl = read_uint_with_family(&ctrl_crop, digit_mode, DigitFontFamily::Regular)?;
+        let cp = read_uint_with_family(&cp_crop, digit_mode, DigitFontFamily::Regular)?;
         let (craft_val, craft_conf) = (craft.value, craft.confidence);
         let (ctrl_val, ctrl_conf) = (ctrl.value, ctrl.confidence);
         let (cp_val, cp_conf) = (cp.value, cp.confidence);
@@ -331,12 +353,12 @@ impl CharacterStatsReader {
 
         // 6. 读取右侧角色预览上方的当前职业名（N65）与当前职业等级（N64：`1..=100级`）
         let job = crop_rect(frame, cal.to_clamped_pixel_rect(self.rois.job_name, fw, fh))
-            .and_then(|crop| read_character_job_name(&crop));
+            .and_then(|crop| read_character_job_name_with_polarity(&crop, polarity));
         let level = crop_rect(
             frame,
             cal.to_clamped_pixel_rect(self.rois.job_level, fw, fh),
         )
-        .and_then(|crop| read_character_level(&crop));
+        .and_then(|crop| read_character_level_with_polarity(&crop, polarity));
 
         let confidence = ((craft_conf + ctrl_conf + cp_conf) / 3.0).clamp(0.0, 1.0);
         Some(CharacterStatsReading {
@@ -356,6 +378,7 @@ impl CharacterStatsReader {
         &self,
         frame: &RgbaImage,
         prior: &WindowCalibration,
+        polarity: TextPolarity,
     ) -> Option<CharacterStatsReading> {
         let (fw, fh) = frame.dimensions();
         let win_w = prior.base_width * prior.eff_scale;
@@ -409,7 +432,12 @@ impl CharacterStatsReader {
                                         origin_y: oy,
                                         ..*prior
                                     };
-                                    if verify_dark_panel(frame, &probe_cal, self.rois.panel_body) {
+                                    if verify_panel_backdrop(
+                                        frame,
+                                        &probe_cal,
+                                        self.rois.panel_body,
+                                        polarity,
+                                    ) {
                                         candidates.push((ox, oy));
                                         if candidates.len() >= 12 {
                                             break;
@@ -448,7 +476,7 @@ impl CharacterStatsReader {
                     ..*prior
                 };
                 let off = (ox - prior.origin_x, oy - prior.origin_y);
-                if let Some(res) = self.try_read_at(frame, &cand_cal, off) {
+                if let Some(res) = self.try_read_at(frame, &cand_cal, off, polarity) {
                     return Some(res);
                 }
             }
@@ -469,64 +497,59 @@ struct JobNameTemplateBank {
     templates: Vec<JobNameTemplate>,
 }
 
-static JOB_NAME_TEMPLATE_BANK: OnceLock<Option<JobNameTemplateBank>> = OnceLock::new();
+static JOB_NAME_TEMPLATE_BANK: FontGenCache<JobNameTemplateBank> = FontGenCache::new();
 
-fn get_job_name_template_bank() -> Option<&'static JobNameTemplateBank> {
-    JOB_NAME_TEMPLATE_BANK
-        .get_or_init(|| {
-            let font = shared_cjk_font()?;
-            let mut templates = Vec::with_capacity(DoHJob::ALL.len());
-            for job in DoHJob::ALL {
-                let label = job.full_name_cn();
-                let char_count = label.chars().count() as u8;
-                let target_h = 16usize;
-                let target_w = usize::from(char_count) * 16;
-                if let Some(norm_pixels) = rasterize_text_template(font, label, target_w, target_h)
-                {
-                    templates.push(JobNameTemplate {
-                        job,
-                        char_count,
-                        width: target_w,
-                        height: target_h,
-                        norm_pixels,
-                    });
-                }
+fn get_job_name_template_bank() -> Option<Arc<JobNameTemplateBank>> {
+    JOB_NAME_TEMPLATE_BANK.get_or_build(|font| {
+        let mut templates = Vec::with_capacity(DoHJob::ALL.len());
+        for job in DoHJob::ALL {
+            let label = job.full_name_cn();
+            let char_count = label.chars().count() as u8;
+            let target_h = 16usize;
+            let target_w = usize::from(char_count) * 16;
+            if let Some(norm_pixels) = rasterize_text_template(font, label, target_w, target_h) {
+                templates.push(JobNameTemplate {
+                    job,
+                    char_count,
+                    width: target_w,
+                    height: target_h,
+                    norm_pixels,
+                });
             }
-            (templates.len() == DoHJob::ALL.len()).then_some(JobNameTemplateBank { templates })
-        })
-        .as_ref()
+        }
+        (templates.len() == DoHJob::ALL.len()).then_some(JobNameTemplateBank { templates })
+    })
 }
 
 /// 从裁剪后的角色面板右侧职业名区域（`character.uld` N65，如 `裁衣匠` / `炼金术士`）识别 8 个能工巧匠职业
+/// （默认 `TextPolarity::AutoBlind`，兼容全部 8 套官方深/浅/经典/透明主题）
 pub fn read_character_job_name(crop: &RgbaImage) -> Option<DoHJob> {
+    read_character_job_name_with_polarity(crop, TextPolarity::AutoBlind)
+}
+
+/// 同 [`read_character_job_name`]，显式传入 L1 1-bit 极性提示 [`TextPolarity`]
+pub fn read_character_job_name_with_polarity(
+    crop: &RgbaImage,
+    polarity: TextPolarity,
+) -> Option<DoHJob> {
     let bank = get_job_name_template_bank()?;
     let (w, h) = crop.dimensions();
     if w < 16 || h < 8 {
         return None;
     }
-    let wu = w as usize;
-    let hu = h as usize;
-
-    let mut lums = Vec::with_capacity(wu * hu);
-    for px in crop.pixels() {
-        lums.push(px[0].max(px[1]).max(px[2]));
-    }
-    let mut sorted = lums.clone();
-    sorted.sort_unstable();
-    let bg = f32::from(sorted[sorted.len() / 4]);
-    let peak = f32::from(sorted[(sorted.len() * 99) / 100]);
-    if peak - bg < 42.0 {
+    let fg = extract_panel_text_foreground(crop, PanelBgMode::LocalMedian2D, polarity)?;
+    let wu = fg.width;
+    let hu = fg.height;
+    let peak = fg.peak;
+    if peak < 42.0 {
         return None;
     }
 
-    let denom = (peak - bg).max(1.0);
     let mut fg_mask = vec![0u8; wu * hu];
-    let mut fg_val = vec![0.0f32; wu * hu];
     for i in 0..(wu * hu) {
-        let v = ((f32::from(lums[i]) - bg) / denom).clamp(0.0, 1.0);
+        let v = (fg.data[i] / peak).clamp(0.0, 1.0);
         if v >= 0.34 {
             fg_mask[i] = 1;
-            fg_val[i] = v;
         }
     }
 
@@ -591,8 +614,7 @@ pub fn read_character_job_name(crop: &RgbaImage) -> Option<DoHJob> {
     let mut tight = vec![0.0f32; bw * bh];
     for dy in 0..bh {
         for dx in 0..bw {
-            let v = ((f32::from(lums[(ty0 + dy) * wu + (main_tok.start + dx)]) - bg) / denom)
-                .clamp(0.0, 1.0);
+            let v = (fg.data[(ty0 + dy) * wu + (main_tok.start + dx)] / peak).clamp(0.0, 1.0);
             tight[dy * bw + dx] = if v >= 0.20 { v } else { 0.0 };
         }
     }
@@ -626,34 +648,34 @@ pub fn read_character_job_name(crop: &RgbaImage) -> Option<DoHJob> {
     let &(best_job, best_score) = scored.first()?;
     let second_score = scored.get(1).map(|&(_, s)| s).unwrap_or(0.0);
     let margin = best_score - second_score;
-    (best_score >= 0.45 && margin >= 0.07).then_some(best_job)
+    // 严格门控：确保非生产职业（如 暗黑骑士/白魔法师/占星术士 等同字数后缀重叠职业）绝不误匹配为生产职业
+    (best_score >= 0.52 && margin >= 0.07).then_some(best_job)
 }
 
 /// 从裁剪后的角色面板右侧职业等级区域（`character.uld` N64，如 `100级` / `86级`）读出 `1..=100`
+/// （默认 `TextPolarity::AutoBlind`，兼容全部 8 套官方深/浅/经典/透明主题）
 pub fn read_character_level(crop: &RgbaImage) -> Option<u8> {
+    read_character_level_with_polarity(crop, TextPolarity::AutoBlind)
+}
+
+/// 同 [`read_character_level`]，显式传入 L1 1-bit 极性提示 [`TextPolarity`]
+pub fn read_character_level_with_polarity(crop: &RgbaImage, polarity: TextPolarity) -> Option<u8> {
     let (w, h) = crop.dimensions();
     if w < 14 || h < 8 {
         return None;
     }
-    let wu = w as usize;
-    let hu = h as usize;
-
-    let mut lums = Vec::with_capacity(wu * hu);
-    for px in crop.pixels() {
-        lums.push(px[0].max(px[1]).max(px[2]));
-    }
-    let mut sorted = lums.clone();
-    sorted.sort_unstable();
-    let bg = f32::from(sorted[sorted.len() / 4]);
-    let peak = f32::from(sorted[(sorted.len() * 99) / 100]);
-    if peak - bg < 36.0 {
+    let fg = extract_panel_text_foreground(crop, PanelBgMode::BlockColMedian1D, polarity)?;
+    let wu = fg.width;
+    let hu = fg.height;
+    let peak = fg.peak;
+    if peak < 36.0 {
         return None;
     }
 
-    let thr = bg + (peak - bg) * 0.35;
+    let thr = (peak * 0.35).max(24.0);
     let mut fg_mask = vec![0u8; wu * hu];
     for i in 0..(wu * hu) {
-        if f32::from(lums[i]) >= thr {
+        if fg.data[i] >= thr {
             fg_mask[i] = 1;
         }
     }
@@ -738,7 +760,11 @@ pub fn read_character_level(crop: &RgbaImage) -> Option<u8> {
     }
 
     let sub = imageops::crop_imm(crop, cx0, cy0, cx1 - cx0, cy1 - cy0).to_image();
-    let read = read_uint_with_family(&sub, DigitReadMode::DarkPanel, DigitFontFamily::Regular)?;
+    let read = read_uint_with_family(
+        &sub,
+        DigitReadMode::Panel(polarity),
+        DigitFontFamily::Regular,
+    )?;
     (1..=100).contains(&read.value).then_some(read.value as u8)
 }
 
@@ -819,34 +845,32 @@ struct StatLabelTemplates {
     height: usize,
 }
 
-static STAT_LABEL_TEMPLATES: OnceLock<Option<StatLabelTemplates>> = OnceLock::new();
+static STAT_LABEL_TEMPLATES: FontGenCache<StatLabelTemplates> = FontGenCache::new();
 
-fn get_stat_label_templates() -> Option<&'static StatLabelTemplates> {
-    STAT_LABEL_TEMPLATES
-        .get_or_init(|| {
-            let font = shared_cjk_font()?;
-            let width = 64usize;
-            let height = 16usize;
-            let craftsmanship = rasterize_text_template(font, "作业精度", width, height)?;
-            let control = rasterize_text_template(font, "加工精度", width, height)?;
-            Some(StatLabelTemplates {
-                craftsmanship,
-                control,
-                width,
-                height,
-            })
+fn get_stat_label_templates() -> Option<Arc<StatLabelTemplates>> {
+    STAT_LABEL_TEMPLATES.get_or_build(|font| {
+        let width = 64usize;
+        let height = 16usize;
+        let craftsmanship = rasterize_text_template(font, "作业精度", width, height)?;
+        let control = rasterize_text_template(font, "加工精度", width, height)?;
+        Some(StatLabelTemplates {
+            craftsmanship,
+            control,
+            width,
+            height,
         })
-        .as_ref()
+    })
 }
 
 fn verify_craft_stat_labels(
     frame: &RgbaImage,
     cal: &WindowCalibration,
     rois: &CharacterWindowRois,
+    polarity: TextPolarity,
 ) -> bool {
     let Some(tmpls) = get_stat_label_templates() else {
-        // 无系统 CJK 字体时平滑降级，依赖暗灰面板 + 金色激活点 + 紫色制作力条 + 数字读数校验
-        return true;
+        // 未加载游戏原生中文字体时严格 fail-closed，绝不跳过中文标签校验
+        return false;
     };
     let (fw, fh) = frame.dimensions();
     let Some(c_crop) = crop_rect(
@@ -860,39 +884,46 @@ fn verify_craft_stat_labels(
         return false;
     };
 
-    let s1 = match_dark_panel_cjk_label(&c_crop, &tmpls.craftsmanship, tmpls.width, tmpls.height);
-    let s2 = match_dark_panel_cjk_label(&q_crop, &tmpls.control, tmpls.width, tmpls.height);
+    let s1 = match_panel_cjk_label(
+        &c_crop,
+        &tmpls.craftsmanship,
+        tmpls.width,
+        tmpls.height,
+        polarity,
+    );
+    let s2 = match_panel_cjk_label(&q_crop, &tmpls.control, tmpls.width, tmpls.height, polarity);
     s1 >= 0.42 && s2 >= 0.42
 }
 
-fn match_dark_panel_cjk_label(crop: &RgbaImage, tmpl_norm: &[f32], tw: usize, th: usize) -> f32 {
+fn match_panel_cjk_label(
+    crop: &RgbaImage,
+    tmpl_norm: &[f32],
+    tw: usize,
+    th: usize,
+    polarity: TextPolarity,
+) -> f32 {
     let (w, h) = crop.dimensions();
     if w < 12 || h < 6 {
         return -1.0;
     }
-    let wu = w as usize;
-    let hu = h as usize;
-
-    let mut lums = Vec::with_capacity(wu * hu);
-    for px in crop.pixels() {
-        lums.push(px[0].max(px[1]).max(px[2]));
-    }
-    let mut sorted = lums.clone();
-    sorted.sort_unstable();
-    let bg = f32::from(sorted[sorted.len() / 4]);
-    let peak = f32::from(sorted[(sorted.len() * 98) / 100]);
-    if peak - bg < 40.0 {
+    let Some(fg) = extract_panel_text_foreground(crop, PanelBgMode::LocalMedian2D, polarity) else {
+        return -1.0;
+    };
+    let wu = fg.width;
+    let hu = fg.height;
+    let peak = fg.peak;
+    if peak < 40.0 {
         return -1.0;
     }
 
-    let thr = bg + (peak - bg) * 0.35;
+    let thr = (peak * 0.35).max(26.0);
     let mut min_x = wu;
     let mut max_x = 0usize;
     let mut min_y = hu;
     let mut max_y = 0usize;
     for y in 0..hu {
         for x in 0..wu {
-            if f32::from(lums[y * wu + x]) >= thr {
+            if fg.data[y * wu + x] >= thr {
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
                 min_y = min_y.min(y);
@@ -911,11 +942,9 @@ fn match_dark_panel_cjk_label(crop: &RgbaImage, tmpl_norm: &[f32], tw: usize, th
     }
 
     let mut tight = vec![0.0f32; bw * bh];
-    let denom = (peak - bg).max(1.0);
     for dy in 0..bh {
         for dx in 0..bw {
-            let v =
-                ((f32::from(lums[(min_y + dy) * wu + (min_x + dx)]) - bg) / denom).clamp(0.0, 1.0);
+            let v = (fg.data[(min_y + dy) * wu + (min_x + dx)] / peak).clamp(0.0, 1.0);
             tight[dy * bw + dx] = if v >= 0.20 { v } else { 0.0 };
         }
     }
@@ -924,7 +953,12 @@ fn match_dark_panel_cjk_label(crop: &RgbaImage, tmpl_norm: &[f32], tw: usize, th
     best_shift_zncc(&resampled, tmpl_norm, tw, th)
 }
 
-fn verify_dark_panel(frame: &RgbaImage, cal: &WindowCalibration, roi: NormalizedRect) -> bool {
+fn verify_panel_backdrop(
+    frame: &RgbaImage,
+    cal: &WindowCalibration,
+    roi: NormalizedRect,
+    polarity: TextPolarity,
+) -> bool {
     let (fw, fh) = frame.dimensions();
     let r = cal.to_clamped_pixel_rect(roi, fw, fh);
     let x0 = r.x.round().max(0.0) as u32;
@@ -934,23 +968,40 @@ fn verify_dark_panel(frame: &RgbaImage, cal: &WindowCalibration, roi: Normalized
     if x1 <= x0 + 20 || y1 <= y0 + 20 {
         return false;
     }
-    let mut total = 0u32;
+    let mut lums = Vec::new();
     let mut dark_neutral = 0u32;
     for y in (y0..y1).step_by(4) {
         for x in (x0..x1).step_by(4) {
             let px = frame.get_pixel(x, y);
             let max_c = px[0].max(px[1]).max(px[2]);
             let min_c = px[0].min(px[1]).min(px[2]);
-            total += 1;
             if (max_c - min_c) <= 24 && (18..=95).contains(&max_c) {
                 dark_neutral += 1;
             }
+            lums.push(
+                0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]),
+            );
         }
     }
-    total > 0 && (dark_neutral as f32 / total as f32) >= 0.62
+    let total = lums.len();
+    if total < 16 {
+        return false;
+    }
+    if polarity != TextPolarity::DarkOnLight && (dark_neutral as f32 / total as f32) >= 0.62 {
+        return true;
+    }
+    lums.sort_by(|a, b| a.total_cmp(b));
+    let median = lums[total / 2];
+    let iqr = lums[(total * 3) / 4] - lums[total / 4];
+    match polarity {
+        TextPolarity::DarkOnLight => (115.0..=252.0).contains(&median) && iqr <= 62.0,
+        TextPolarity::LightOnDark | TextPolarity::AutoBlind => {
+            (15.0..=252.0).contains(&median) && iqr <= 62.0
+        }
+    }
 }
 
-fn verify_stats_tab_gold_indicator(
+fn verify_stats_tab_active_indicator(
     frame: &RgbaImage,
     cal: &WindowCalibration,
     roi: NormalizedRect,
@@ -959,13 +1010,17 @@ fn verify_stats_tab_gold_indicator(
     let Some(crop) = crop_rect(frame, cal.to_clamped_pixel_rect(roi, fw, fh)) else {
         return false;
     };
-    let mut gold = 0u32;
+    let mut accent = 0u32;
     for px in crop.pixels() {
-        if px[0] >= 165 && px[1] >= 110 && px[0] >= px[2].saturating_add(45) {
-            gold += 1;
+        let is_gold = px[0] >= 165 && px[1] >= 110 && px[0] >= px[2].saturating_add(45);
+        let max_c = px[0].max(px[1]).max(px[2]);
+        let min_c = px[0].min(px[1]).min(px[2]);
+        let is_chromatic_accent = max_c >= 120 && (max_c - min_c) >= 42;
+        if is_gold || is_chromatic_accent {
+            accent += 1;
         }
     }
-    gold >= 6
+    accent >= 6
 }
 
 #[inline]

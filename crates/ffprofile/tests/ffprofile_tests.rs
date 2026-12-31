@@ -46,7 +46,7 @@ fn linux_locator_discovers_eorzea_prefix_and_sqpack() {
 
     std::fs::create_dir_all(&prefix_cfg).expect("mkdir cfg");
     std::fs::write(prefix_cfg.join("FFXIV.cfg"), b"dummy").expect("write cfg");
-    std::fs::create_dir_all(&sqpack).expect("mkdir sqpack");
+    std::fs::create_dir_all(sqpack.join("ffxiv")).expect("mkdir sqpack/ffxiv");
     std::fs::write(
         eorzea_dir.join("config.toml"),
         format!("game_path = \"{}\"\n", game_dir.display()),
@@ -231,7 +231,7 @@ fn windows_locator_links_game_dirs_and_running_process_path() {
     let game_dir = game_root.join("game");
     let sqpack_dir = game_dir.join("sqpack");
     let cn_cfg_dir = game_dir.join("My Games/FINAL FANTASY XIV - A Realm Reborn");
-    std::fs::create_dir_all(&sqpack_dir).expect("mkdir sqpack");
+    std::fs::create_dir_all(sqpack_dir.join("ffxiv")).expect("mkdir sqpack/ffxiv");
     std::fs::create_dir_all(&cn_cfg_dir).expect("mkdir cn cfg");
     std::fs::write(cn_cfg_dir.join("FFXIV.cfg"), b"cfg").expect("write cfg");
 
@@ -285,7 +285,7 @@ fn xlcore_ini_and_config_dir_reverse_locate_game_sqpack() {
         .join("game")
         .join("My Games")
         .join("FINAL FANTASY XIV - A Realm Reborn");
-    std::fs::create_dir_all(&sqpack).expect("mkdir sqpack");
+    std::fs::create_dir_all(sqpack.join("ffxiv")).expect("mkdir sqpack/ffxiv");
     std::fs::create_dir_all(&cn_cfg).expect("mkdir cn_cfg");
 
     // 1. game_dir_from_config_dir climbs from CN config dir to game root
@@ -318,7 +318,8 @@ fn xlcore_ini_and_config_dir_reverse_locate_game_sqpack() {
 
         let steam_lib = tmp.path().join("steam_lib");
         let steam_game = steam_lib.join("steamapps/common/FINAL FANTASY XIV Online");
-        std::fs::create_dir_all(steam_game.join("game/sqpack")).expect("mkdir steam sqpack");
+        std::fs::create_dir_all(steam_game.join("game/sqpack/ffxiv"))
+            .expect("mkdir steam sqpack/ffxiv");
         let steam_vdf_dir = fake_home.join(".local/share/Steam/steamapps");
         std::fs::create_dir_all(&steam_vdf_dir).expect("mkdir vdf dir");
         std::fs::write(

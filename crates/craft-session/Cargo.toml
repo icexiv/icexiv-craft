@@ -15,11 +15,11 @@ vision = ["dep:vision"]
 
 [dependencies]
 craft-sim.workspace = true
+ffprofile = { path = "../ffprofile", default-features = false, features = ["sqpack"] }
 flate2.workspace = true
-icexiv-data = { git = "https://github.com/icexiv/icexiv-data", rev = "1ebc84acb165c46d74c51f02b84d8483d05f1128", default-features = false, features = ["local", "serde"] }
+icexiv-data = { workspace = true }
 serde.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
 vision = { workspace = true, optional = true }
 
 [dev-dependencies]

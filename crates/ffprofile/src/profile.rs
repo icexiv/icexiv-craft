@@ -19,6 +19,20 @@ pub const DEFAULT_RELOAD_MAX_RETRIES: usize = 3;
 /// Default backoff between transient `.DAT` / `FFXIV.cfg` reload retries.
 pub const DEFAULT_RELOAD_RETRY_BACKOFF: Duration = Duration::from_millis(30);
 
+/// Read FFXIV UI color theme (`ColorThemeType`, `0..=7`) from `FFXIV.cfg`.
+/// Defaults to `0` (Dark) when absent or out of range.
+pub fn color_theme_type_from_cfg(cfg: &FfxivCfg) -> u8 {
+    cfg.get("ColorThemeType")
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|&t| t <= 7)
+        .unwrap_or(0)
+}
+
+/// Read FFXIV UI asset resolution setting (`UiAssetType`, `0` = SD, `1` = HD) from `FFXIV.cfg`.
+pub const fn ui_asset_type_from_cfg(cfg: &FfxivCfg) -> u32 {
+    cfg.ui_asset_type
+}
+
 const FILE_BIT_FFXIV_CFG: u16 = 1 << 0;
 const FILE_BIT_COMMON_DAT: u16 = 1 << 1;
 const FILE_BIT_HOTBAR_DAT: u16 = 1 << 2;
@@ -1200,6 +1214,20 @@ mod tests {
             Some(new_content.len() as u64)
         );
         assert!(!snap.has_any_file_changed());
+    }
+
+    #[test]
+    fn color_theme_and_ui_asset_type_parse_from_cfg() {
+        let cfg = FfxivCfg::parse("ColorThemeType\t7\nUiAssetType\t1\n").expect("parse cfg");
+        assert_eq!(color_theme_type_from_cfg(&cfg), 7);
+        assert_eq!(ui_asset_type_from_cfg(&cfg), 1);
+
+        let missing = FfxivCfg::parse("ScreenWidth\t1920\n").expect("parse cfg");
+        assert_eq!(color_theme_type_from_cfg(&missing), 0);
+        assert_eq!(ui_asset_type_from_cfg(&missing), 0);
+
+        let out_of_range = FfxivCfg::parse("ColorThemeType\t99\n").expect("parse cfg");
+        assert_eq!(color_theme_type_from_cfg(&out_of_range), 0);
     }
 
     #[test]

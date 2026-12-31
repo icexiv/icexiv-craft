@@ -1,7 +1,11 @@
+use std::collections::HashMap;
+use std::sync::RwLock;
 use std::time::Instant;
 
 use craft_sim::{DoHJob, ExpertAction};
-use ffprofile::{AddonGeometryProjector, FfxivProfileSnapshot, GeometryCalibration, PixelRect};
+use ffprofile::{
+    AddonGeometryProjector, FfxivProfileSnapshot, GeometryCalibration, PixelRect, SqPackReader,
+};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
@@ -138,17 +142,8 @@ pub struct IconShippedReference {
     pub disabled_50pct: IconLuminanceChroma,
 }
 
-/// 查询已知制作/宇宙任务图标在对应 ROI 下的客户端原生贴图亮/暗参考统计量。
-///
-/// 全部数据均直接从国服 7.x 客户端 `sqpack/ffxiv/060000.win32.dat*` 解码原生 `_hr1.tex`
-/// （`80×80`，`B5G5R5A1` / `BC7`）并在与线上完全一致的 ROI 上实测得到：
-/// - 宇宙稳手 (`46843` / `001953_hr1.tex`)
-/// - 奇迹之材 (`41269` / `061277_hr1.tex`, BC7)
-/// - 设计变动 (`100395..100402` / `001984_hr1.tex`)
-/// - 专心致志 (`100419..100426` / `001996_hr1.tex`)
-/// - 工匠的绝技 (`100475..=100482` / `001998_hr1.tex`)
-/// - 快速改革 (`100459..100466` / `001999_hr1.tex`)
-pub const fn shipped_icon_reference(
+/// 离线回退：已知制作/宇宙任务图标在对应 ROI 下的参考统计量（无本机 SqPack 或离线测试兜底）。
+pub const fn shipped_icon_reference_offline(
     action: ExpertAction,
     region_kind: IconSampleRegionKind,
 ) -> Option<IconShippedReference> {
@@ -433,9 +428,8 @@ pub const fn shipped_icon_reference(
     }
 }
 
-/// 8 个生产职业共用同一贴图的常驻制作技能在 `HOTBAR_INNER` (`[22%..78%, 28%..72%]`) 下的
-/// 客户端实测亮态 `mean_v`（供 `HotbarGcdDetector::bright_reference_gain()` 计算同屏亮态参照增益）。
-pub const fn shipped_job_invariant_hotbar_bright_v(action: ExpertAction) -> Option<f32> {
+/// 离线回退：8 个生产职业共用同一贴图的常驻制作技能在 `HOTBAR_INNER` 下的亮态 `mean_v`。
+pub const fn shipped_job_invariant_hotbar_bright_v_offline(action: ExpertAction) -> Option<f32> {
     match action {
         ExpertAction::HastyTouch => Some(0.4177),     // 001989_hr1
         ExpertAction::RapidSynthesis => Some(0.6627), // 001988_hr1
@@ -450,6 +444,147 @@ pub const fn shipped_job_invariant_hotbar_bright_v(action: ExpertAction) -> Opti
         ExpertAction::WasteNot2 => Some(0.6567),      // 001993_hr1
         _ => None,
     }
+}
+
+const RUNTIME_SPECIALIST_ICON_IDS: &[(ExpertAction, u32)] = &[
+    (ExpertAction::StellarSteadyHand, 1953),
+    (ExpertAction::MaterialMiracle, 61277),
+    (ExpertAction::CarefulObservation, 1984),
+    (ExpertAction::HeartAndSoul, 1996),
+    (ExpertAction::TrainedPerfection, 1998),
+    (ExpertAction::QuickInnovation, 1999),
+];
+
+const RUNTIME_JOB_INVARIANT_HOTBAR_ICON_IDS: &[(ExpertAction, u32)] = &[
+    (ExpertAction::HastyTouch, 1989),
+    (ExpertAction::RapidSynthesis, 1988),
+    (ExpertAction::CarefulSynthesis, 1986),
+    (ExpertAction::Observe, 1954),
+    (ExpertAction::Veneration, 1995),
+    (ExpertAction::Innovation, 1987),
+    (ExpertAction::GreatStrides, 1955),
+    (ExpertAction::WasteNot, 1992),
+    (ExpertAction::MasterMend, 1952),
+    (ExpertAction::Manipulation, 1985),
+    (ExpertAction::WasteNot2, 1993),
+];
+
+#[derive(Debug, Default)]
+struct DynamicIconReferenceBank {
+    specialist_refs: HashMap<(ExpertAction, IconSampleRegionKind), IconShippedReference>,
+    hotbar_bright_v: HashMap<ExpertAction, f32>,
+}
+
+static DYNAMIC_ICON_REFERENCES: RwLock<Option<DynamicIconReferenceBank>> = RwLock::new(None);
+
+fn compute_50pct_multiply_rgb_image(src: &RgbaImage) -> RgbaImage {
+    let mut dst = src.clone();
+    for px in dst.pixels_mut() {
+        px[0] = (f32::from(px[0]) * 0.50).round().clamp(0.0, 255.0) as u8;
+        px[1] = (f32::from(px[1]) * 0.50).round().clamp(0.0, 255.0) as u8;
+        px[2] = (f32::from(px[2]) * 0.50).round().clamp(0.0, 255.0) as u8;
+    }
+    dst
+}
+
+fn compute_icon_reference_from_rgba(
+    action: ExpertAction,
+    icon_id: u32,
+    region_kind: IconSampleRegionKind,
+    rgba: &RgbaImage,
+    dimmed: &RgbaImage,
+) -> Option<IconShippedReference> {
+    let rect = PixelRect::new(0.0, 0.0, rgba.width() as f32, rgba.height() as f32);
+    let region = region_kind.region();
+    let bright = sample_icon_luminance_chroma(rgba, rect, region)?;
+    let disabled_50pct = sample_icon_luminance_chroma(dimmed, rect, region)?;
+    Some(IconShippedReference {
+        action,
+        icon_id,
+        region_kind,
+        bright,
+        disabled_50pct,
+    })
+}
+
+/// 从已打开的 [`SqPackReader`] 运行期动态解码本机 `060000` 技能图标并现算亮态与 `0.50× MultiplyRGB`
+/// 参考统计量，写入全局热更新表（供 `icon_availability` 与 `gcd_detector` 复用）。
+///
+/// 返回成功现算的 `(specialist_region_refs, job_invariant_hotbar_refs)` 数量。
+pub fn init_native_icon_references(reader: &SqPackReader) -> (usize, usize) {
+    let mut bank = DynamicIconReferenceBank::default();
+
+    for &(action, icon_id) in RUNTIME_SPECIALIST_ICON_IDS {
+        let Ok(tex) = reader.read_icon_rgba8(icon_id) else {
+            continue;
+        };
+        let Some(rgba) = RgbaImage::from_raw(tex.width, tex.height, tex.rgba) else {
+            continue;
+        };
+        let dimmed = compute_50pct_multiply_rgb_image(&rgba);
+        for region_kind in [
+            IconSampleRegionKind::HotbarInner,
+            IconSampleRegionKind::DutyActionBody,
+        ] {
+            if let Some(reference) =
+                compute_icon_reference_from_rgba(action, icon_id, region_kind, &rgba, &dimmed)
+            {
+                bank.specialist_refs
+                    .insert((action, region_kind), reference);
+            }
+        }
+    }
+
+    for &(action, icon_id) in RUNTIME_JOB_INVARIANT_HOTBAR_ICON_IDS {
+        let Ok(tex) = reader.read_icon_rgba8(icon_id) else {
+            continue;
+        };
+        let Some(rgba) = RgbaImage::from_raw(tex.width, tex.height, tex.rgba) else {
+            continue;
+        };
+        let rect = PixelRect::new(0.0, 0.0, rgba.width() as f32, rgba.height() as f32);
+        if let Some(stats) =
+            sample_icon_luminance_chroma(&rgba, rect, IconSampleRegion::HOTBAR_INNER)
+        {
+            bank.hotbar_bright_v.insert(action, stats.mean_v);
+        }
+    }
+
+    let counts = (bank.specialist_refs.len(), bank.hotbar_bright_v.len());
+    if (counts.0 > 0 || counts.1 > 0)
+        && let Ok(mut guard) = DYNAMIC_ICON_REFERENCES.write()
+    {
+        *guard = Some(bank);
+    }
+    counts
+}
+
+/// 查询已知制作/宇宙任务图标在对应 ROI 下的亮/暗参考统计量：
+/// 优先使用本机 SqPack 运行期现算统计量，未加载时无缝回退至离线参考常量。
+pub fn shipped_icon_reference(
+    action: ExpertAction,
+    region_kind: IconSampleRegionKind,
+) -> Option<IconShippedReference> {
+    if let Ok(guard) = DYNAMIC_ICON_REFERENCES.read()
+        && let Some(ref bank) = *guard
+        && let Some(reference) = bank.specialist_refs.get(&(action, region_kind))
+    {
+        return Some(*reference);
+    }
+    shipped_icon_reference_offline(action, region_kind)
+}
+
+/// 8 个生产职业共用同一贴图的常驻制作技能在 `HOTBAR_INNER` (`[22%..78%, 28%..72%]`) 下的
+/// 亮态 `mean_v`（供 `HotbarGcdDetector::bright_reference_gain()` 计算同屏亮态参照增益）：
+/// 优先使用本机 SqPack 运行期现算值，未加载时无缝回退至离线参考常量。
+pub fn shipped_job_invariant_hotbar_bright_v(action: ExpertAction) -> Option<f32> {
+    if let Ok(guard) = DYNAMIC_ICON_REFERENCES.read()
+        && let Some(ref bank) = *guard
+        && let Some(&v) = bank.hotbar_bright_v.get(&action)
+    {
+        return Some(v);
+    }
+    shipped_job_invariant_hotbar_bright_v_offline(action)
 }
 
 /// 图标可用性视觉判定结果

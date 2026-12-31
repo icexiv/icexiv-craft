@@ -602,7 +602,11 @@ pub fn mirror_tile_rgba(src: &RgbaSurface, dst_w: u32, dst_h: u32) -> RgbaSurfac
             for x in 0..dw {
                 let period = x / sw;
                 let rem = x % sw;
-                let sx = if period.is_multiple_of(2) { rem } else { sw - 1 - rem };
+                let sx = if period.is_multiple_of(2) {
+                    rem
+                } else {
+                    sw - 1 - rem
+                };
                 let si = (srow + sx) * 4;
                 let di = (drow + x) * 4;
                 tmp.data[di..di + 4].copy_from_slice(&src.data[si..si + 4]);
@@ -621,7 +625,11 @@ pub fn mirror_tile_rgba(src: &RgbaSurface, dst_w: u32, dst_h: u32) -> RgbaSurfac
         for y in 0..dh {
             let period = y / sh;
             let rem = y % sh;
-            let sy = if period.is_multiple_of(2) { rem } else { sh - 1 - rem };
+            let sy = if period.is_multiple_of(2) {
+                rem
+            } else {
+                sh - 1 - rem
+            };
             let src_off = sy * w * 4;
             let dst_off = y * w * 4;
             out.data[dst_off..dst_off + w * 4]

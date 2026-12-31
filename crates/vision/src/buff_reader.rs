@@ -759,12 +759,10 @@ fn classify_buff_slot_joint(
             }
         }
         // Trust icon-derived InnerQuiet stack hint when M6 official-icon correlation is strong
-        let iq_hint = best_iq_stack
-            .filter(|&(_, sc)| sc >= 0.52)
-            .map(|(st, sc)| {
-                let margin = (sc - second_iq_score).max(0.0);
-                (st, (sc * 0.85 + margin * 1.5).clamp(0.55, 0.99))
-            });
+        let iq_hint = best_iq_stack.filter(|&(_, sc)| sc >= 0.52).map(|(st, sc)| {
+            let margin = (sc - second_iq_score).max(0.0);
+            (st, (sc * 0.85 + margin * 1.5).clamp(0.55, 0.99))
+        });
         icon_best_per_kind = Some((scores, iq_hint));
     }
 
@@ -1258,10 +1256,8 @@ fn read_inner_quiet_stack(badge_crop: &RgbaImage, polarity: TextPolarity) -> Opt
 
         // 通道 A：紧致暗描边白字连续提取 + 右倾 AXIS 斜体/直立模板匹配（保留 1.0× 抗锯齿细笔画）
         if let Some(outlined) = extract_iq_outlined_badge_image(crop)
-            && let Some(res) = read_uint_italic_regular(
-                &outlined,
-                DigitReadMode::Panel(TextPolarity::LightOnDark),
-            )
+            && let Some(res) =
+                read_uint_italic_regular(&outlined, DigitReadMode::Panel(TextPolarity::LightOnDark))
         {
             update_best(&mut best, res.value, res.confidence);
         }

@@ -9,7 +9,9 @@ use ffprofile::SqPackReader;
 use thiserror::Error;
 
 /// Canonical FFXIV UI theme identifier (`ColorThemeType` `0..=7`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[repr(u8)]
 pub enum UiTheme {
     Dark = 0,
@@ -149,7 +151,9 @@ impl UiColorTable {
             }
         }
         if u32_col_offsets.is_empty() {
-            return Err(UiColorError::InvalidFormat("no UInt32 columns in uicolor.exh"));
+            return Err(UiColorError::InvalidFormat(
+                "no UInt32 columns in uicolor.exh",
+            ));
         }
 
         let index_size = u32::from_be_bytes([exd[8], exd[9], exd[10], exd[11]]) as usize;

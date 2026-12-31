@@ -53,7 +53,8 @@ impl SynthesisIdentityTemplates {
         let lbl_quality = TextTemplate::rasterize(font, "品质", H)?;
         let lbl_step = TextTemplate::rasterize(font, "工次", H)?;
         let mut neg_titles = Vec::new();
-        for &neg in &["制作笔记", "宇宙制作笔记", "探索任务", "角色", "采集笔记"] {
+        for &neg in &["制作笔记", "宇宙制作笔记", "探索任务", "角色", "采集笔记"]
+        {
             if let Some(t) = TextTemplate::rasterize(font, neg, H) {
                 neg_titles.push(t);
             }
@@ -561,32 +562,26 @@ impl SynthesisFrameReader {
         }
 
         // 2. 尝试原始 `ADDON.DAT` 先验位置：优先 ±8 逻辑像素紧搜，失败再扩至 ±40px，最后兜底原始先验
-        let try_prior_candidate = |cal: &WindowCalibration, div_score: f32| -> Option<FrameReadOutput> {
-            let fields = self.read_core_fields_at(frame, cal, div_score, polarity)?;
-            let live_dx = cal.origin_x - syn_cal.origin_x;
-            let live_dy = cal.origin_y - syn_cal.origin_y;
-            let offset = if live_dx.abs() < 0.5 && live_dy.abs() < 0.5 {
-                if cached_offset.is_some() {
-                    self.set_live_offset_open(None);
+        let try_prior_candidate =
+            |cal: &WindowCalibration, div_score: f32| -> Option<FrameReadOutput> {
+                let fields = self.read_core_fields_at(frame, cal, div_score, polarity)?;
+                let live_dx = cal.origin_x - syn_cal.origin_x;
+                let live_dy = cal.origin_y - syn_cal.origin_y;
+                let offset = if live_dx.abs() < 0.5 && live_dy.abs() < 0.5 {
+                    if cached_offset.is_some() {
+                        self.set_live_offset_open(None);
+                    } else {
+                        self.record_window_open();
+                    }
+                    (0.0, 0.0)
                 } else {
-                    self.record_window_open();
-                }
-                (0.0, 0.0)
-            } else {
-                self.set_live_offset_open(Some((live_dx, live_dy)));
-                (live_dx, live_dy)
+                    self.set_live_offset_open(Some((live_dx, live_dy)));
+                    (live_dx, live_dy)
+                };
+                Some(self.finalize_open_output(
+                    frame, cal, fields, cp_read, text_hint, offset, polarity, start,
+                ))
             };
-            Some(self.finalize_open_output(
-                frame,
-                cal,
-                fields,
-                cp_read,
-                text_hint,
-                offset,
-                polarity,
-                start,
-            ))
-        };
 
         if let Some((aligned_cal, divider_score)) =
             refine_origin_via_divider(frame, syn_cal, tight_search_y)
@@ -623,14 +618,7 @@ impl SynthesisFrameReader {
                         (live_dx, live_dy)
                     };
                     return self.finalize_open_output(
-                        frame,
-                        &found_cal,
-                        fields,
-                        cp_read,
-                        text_hint,
-                        offset,
-                        polarity,
-                        start,
+                        frame, &found_cal, fields, cp_read, text_hint, offset, polarity, start,
                     );
                 }
                 self.record_relocate_miss(now, cur_sig);
@@ -678,7 +666,14 @@ impl SynthesisFrameReader {
         // AND reject negative notebook/mission titles ("宇宙制作笔记"/"制作笔记"/"探索任务"/"角色").
         let identity_opt = shared_synth_identity();
         let identity_evidence = if let Some(ref tmpls) = identity_opt {
-            verify_synthesis_identity(frame, syn_cal, &effective_rois, tmpls, polarity, precomputed_pq)?
+            verify_synthesis_identity(
+                frame,
+                syn_cal,
+                &effective_rois,
+                tmpls,
+                polarity,
+                precomputed_pq,
+            )?
         } else {
             IdentityEvidence {
                 identity_score: if divider_found { 0.72 } else { 0.55 },
@@ -1045,7 +1040,8 @@ impl SynthesisFrameReader {
                 let int_v = box_mean(&sat_v, ox, oy, r_quiet_buf);
                 // Strongly reward clean rectangular frame + horizontal divider/bevel over quiet
                 // panel interior (suppresses noisy 3D grass/trees/hotbars on full 4K frames).
-                let border_edge = 1.6 * h_div + 1.2 * h_top + 1.0 * h_bev + 0.9 * h_bot + 1.3 * v_lr;
+                let border_edge =
+                    1.6 * h_div + 1.2 * h_top + 1.0 * h_bev + 0.9 * h_bot + 1.3 * v_lr;
                 let score = border_edge - 2.2 * int_h - 1.8 * int_v;
                 if score > 16.0 {
                     peaks.push((score, (ox * DS) as f32, (oy * DS) as f32));
@@ -1217,8 +1213,19 @@ fn score_logical_label_zncc(
     if ar_diff > (tmpl.aspect_ratio * 0.55).max(1.1) {
         return None;
     }
-    let obs_vec = resample_bilinear(&crop.pixels, crop.width, crop.height, tmpl.width, tmpl.height);
-    Some(best_shift_zncc(&obs_vec, &tmpl.norm_pixels, tmpl.width, tmpl.height))
+    let obs_vec = resample_bilinear(
+        &crop.pixels,
+        crop.width,
+        crop.height,
+        tmpl.width,
+        tmpl.height,
+    );
+    Some(best_shift_zncc(
+        &obs_vec,
+        &tmpl.norm_pixels,
+        tmpl.width,
+        tmpl.height,
+    ))
 }
 
 /// `Synthesis` 正身份门控：

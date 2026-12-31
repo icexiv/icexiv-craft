@@ -78,8 +78,8 @@ pub fn generate_background(kind: StressBackground, width: u32, height: u32) -> R
                 let ny = y as f32 / hf;
                 for x in 0..width {
                     let nx = x as f32 / wf;
-                    let drift = (nx * 7.5 + ny * 2.5).sin() * 4.0
-                        + (nx * 19.0 - ny * 11.0).cos() * 2.5;
+                    let drift =
+                        (nx * 7.5 + ny * 2.5).sin() * 4.0 + (nx * 19.0 - ny * 11.0).cos() * 2.5;
                     let r = (242.0 + drift).clamp(232.0, 255.0) as u8;
                     let g = (245.0 + drift).clamp(235.0, 255.0) as u8;
                     let b = (250.0 + drift * 0.7).clamp(240.0, 255.0) as u8;
@@ -145,7 +145,10 @@ pub fn generate_background(kind: StressBackground, width: u32, height: u32) -> R
                         // Warm sunlit cobblestone & dappled shadow plaza (rich local contrast)
                         let stone_grid = value_noise2d(nx * 36.0, ny * 26.0);
                         let sun_dapple = ((n_coarse - 0.42) * 2.8).clamp(0.0, 1.0);
-                        let lum = 42.0 + sun_dapple * 138.0 + (stone_grid - 0.5) * 52.0 + (n_fine - 0.5) * 34.0;
+                        let lum = 42.0
+                            + sun_dapple * 138.0
+                            + (stone_grid - 0.5) * 52.0
+                            + (n_fine - 0.5) * 34.0;
                         // Warm sandstone / terracotta / cool slate variation
                         let warm = (n_mid - 0.45) * 48.0;
                         (lum + warm + 10.0, lum + warm * 0.4, lum - warm * 0.5 + 8.0)
@@ -218,7 +221,9 @@ pub fn paste_window_onto_frame(
 
 #[inline]
 fn hash2d(x: u32, y: u32) -> u32 {
-    let mut h = x.wrapping_mul(374_761_393).wrapping_add(y.wrapping_mul(668_265_263));
+    let mut h = x
+        .wrapping_mul(374_761_393)
+        .wrapping_add(y.wrapping_mul(668_265_263));
     h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
     h ^ (h >> 16)
 }

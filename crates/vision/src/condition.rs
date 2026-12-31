@@ -466,7 +466,13 @@ pub fn classify_condition_orb(orb_rgba: &RgbaImage) -> OrbClassification {
             }
 
             // 独立统计内环边缘光晕（仅在暗底或高背景色差区域，避开浅底/高饱和彩底半透明外缘污染）
-            if !bg_is_light && r_c >= 0.36 && r_c <= outer_max_r && val >= 0.38 && sat >= 0.28 && dev >= 48.0 {
+            if !bg_is_light
+                && r_c >= 0.36
+                && r_c <= outer_max_r
+                && val >= 0.38
+                && sat >= 0.28
+                && dev >= 48.0
+            {
                 let flare_pen = if bloom_clipped {
                     0.10
                 } else if flash_core {

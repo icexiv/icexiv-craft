@@ -354,7 +354,8 @@ mod tests {
         let syn_rect = PixelRect::new(400.0, 300.0, 476.0, 379.0);
         let wks_rect = PixelRect::new(320.0, 260.0, 738.0, 417.0);
 
-        let syn_fp = WindowHypothesis::new(ArbitratedWindowKind::Synthesis, syn_rect, 0.45, 0.10, 0.65);
+        let syn_fp =
+            WindowHypothesis::new(ArbitratedWindowKind::Synthesis, syn_rect, 0.45, 0.10, 0.65);
         let wks_true = WindowHypothesis::new(
             ArbitratedWindowKind::WksRecipeNotebook,
             wks_rect,
@@ -364,7 +365,10 @@ mod tests {
         );
 
         let decision = arbiter.arbitrate(Some(syn_fp), &[wks_true]);
-        assert_eq!(decision.active, Some(ArbitratedWindowKind::WksRecipeNotebook));
+        assert_eq!(
+            decision.active,
+            Some(ArbitratedWindowKind::WksRecipeNotebook)
+        );
         assert!(decision.notebook_active());
         assert!(!decision.synthesis_active());
         assert_eq!(decision.rejected.len(), 1);
@@ -375,7 +379,8 @@ mod tests {
     fn decisive_synthesis_wins_when_no_notebook_is_detected() {
         let arbiter = WindowArbiter::default();
         let syn_rect = PixelRect::new(400.0, 300.0, 476.0, 379.0);
-        let syn = WindowHypothesis::new(ArbitratedWindowKind::Synthesis, syn_rect, 0.86, 0.42, 0.92);
+        let syn =
+            WindowHypothesis::new(ArbitratedWindowKind::Synthesis, syn_rect, 0.86, 0.42, 0.92);
 
         let decision = arbiter.arbitrate(Some(syn), &[]);
         assert_eq!(decision.active, Some(ArbitratedWindowKind::Synthesis));

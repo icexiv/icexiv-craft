@@ -408,7 +408,13 @@ pub fn build_11_conditions_strip(synth: &SynthesisRenderer) -> RgbImage {
         let cy0 = hdr_h as f32;
         // Subtle cell divider
         if ci > 0 {
-            canvas.fill_rect_rgba(cx0 as i32, hdr_h as i32 + 6, 1, cell_h - 12, [60, 62, 70, 255]);
+            canvas.fill_rect_rgba(
+                cx0 as i32,
+                hdr_h as i32 + 6,
+                1,
+                cell_h - 12,
+                [60, 62, 70, 255],
+            );
         }
         // Sample Excellent at phase=0.16 (bright warm gold/orange) or start frame for others
         let phase = if meta.index == 2 { 0.16 } else { 0.0 };
@@ -457,12 +463,16 @@ pub fn build_11_conditions_strip(synth: &SynthesisRenderer) -> RgbImage {
             );
         }
 
-        let fg = synth
-            .uicolors
-            .get_or(if meta.special_text_color { 527 } else { 1 }, UiTheme::Dark, [255, 255, 255, 255]);
-        let ed = synth
-            .uicolors
-            .get_or(if meta.special_text_color { 54 } else { 7 }, UiTheme::Dark, [0, 0, 0, 255]);
+        let fg = synth.uicolors.get_or(
+            if meta.special_text_color { 527 } else { 1 },
+            UiTheme::Dark,
+            [255, 255, 255, 255],
+        );
+        let ed = synth.uicolors.get_or(
+            if meta.special_text_color { 54 } else { 7 },
+            UiTheme::Dark,
+            [0, 0, 0, 255],
+        );
         synth.fonts.draw_text(
             &mut canvas,
             meta.name_cn,

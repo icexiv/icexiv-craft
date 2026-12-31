@@ -39,13 +39,7 @@ pub const FONT_EDGE_12_TAPS: [(f32, f32); 12] = [
 /// Exact DX11 bilinear sample with per-glyph UV bounds check (`FontEdgePS.shcd`):
 /// samples outside `[0, w-1] x [0, h-1]` return `0.0` (eliminates cross-glyph atlas bleed).
 #[inline]
-pub fn bilinear_sample_clamped_zero(
-    alpha: &[f32],
-    w: usize,
-    h: usize,
-    x: f32,
-    y: f32,
-) -> f32 {
+pub fn bilinear_sample_clamped_zero(alpha: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
     if w == 0 || h == 0 {
         return 0.0;
     }
@@ -356,7 +350,14 @@ impl NativeFontEngine {
     }
 
     /// Measure rendered pixel width & line height of `text` under `params`.
-    pub fn measure_text(&self, text: &str, font_type: u8, font_size: u8, ui_scale: f32, char_spacing: i8) -> (f32, f32) {
+    pub fn measure_text(
+        &self,
+        text: &str,
+        font_type: u8,
+        font_size: u8,
+        ui_scale: f32,
+        char_spacing: i8,
+    ) -> (f32, f32) {
         let eff = f32::from(font_size) * ui_scale;
         let (prim, cjk) = self.pick_fonts(font_type, eff);
         let mut cursor_x = 0.0f32;
@@ -436,7 +437,8 @@ impl NativeFontEngine {
             let gy = f32::from(g.y_offset) * sc - pad_px as f32;
             items.push((gx, gy, rgba_g));
 
-            cursor_x += (g.advance_x as f32) * sc + f32::from(params.char_spacing) * params.ui_scale;
+            cursor_x +=
+                (g.advance_x as f32) * sc + f32::from(params.char_spacing) * params.ui_scale;
             line_h_px = line_h_px.max((fnt.line_height() as f32) * sc);
             prev_ch = Some(ch);
             prev_ptr = fnt_ptr;

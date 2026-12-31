@@ -461,14 +461,13 @@ pub fn read_digit_string_with_bank(
                         && (!allow_colon || d.text.contains(':'))
                 };
                 let best_wide = match (&primary, &fb_wide) {
-                    (Some(p), Some(f))
-                        if primary_is_clean(p) && f.glyph_count > p.glyph_count =>
-                    {
+                    (Some(p), Some(f)) if primary_is_clean(p) && f.glyph_count > p.glyph_count => {
                         primary
                     }
                     _ => pick_better_decode(primary, fb_wide, allow_slash, allow_colon),
                 };
-                if !allow_slash || is_confident_decode(&best_wide, allow_slash, allow_colon, 0.72, 0.65)
+                if !allow_slash
+                    || is_confident_decode(&best_wide, allow_slash, allow_colon, 0.72, 0.65)
                 {
                     best_wide
                 } else {
@@ -550,8 +549,7 @@ pub fn read_digit_string_with_bank(
         if res.glyph_count == 1
             && !allow_slash
             && !allow_colon
-            && (res.confidence < 0.72
-                || res.alternatives.first().is_some_and(|a| a.margin < 0.04))
+            && (res.confidence < 0.72 || res.alternatives.first().is_some_and(|a| a.margin < 0.04))
         {
             maybe_rescore_single_digit_grad_ori(roi, &mut res, family, bank);
         }
@@ -741,9 +739,7 @@ fn extract_continuous_signal(
     allow_slash: bool,
 ) -> Option<GrayMap> {
     match mode {
-        DigitReadMode::DarkPanel => {
-            extract_panel_signal(roi, TextPolarity::AutoBlind, allow_slash)
-        }
+        DigitReadMode::DarkPanel => extract_panel_signal(roi, TextPolarity::AutoBlind, allow_slash),
         DigitReadMode::Panel(polarity) => extract_panel_signal(roi, polarity, allow_slash),
         DigitReadMode::HudOverlay => extract_hud_overlay_signal(roi),
     }

@@ -314,19 +314,37 @@ fn eval_synthesis_sample(
         }
     }
     let buff_set_ok = obs.window_open && tp == gt_names.len() && pred_names.len() == gt_names.len();
-    let debug_detail = if !obs.window_open || !step_ok || !dur_ok || !prog_ok || !qual_ok || !cond_ok || !buff_set_ok {
+    let debug_detail = if !obs.window_open
+        || !step_ok
+        || !dur_ok
+        || !prog_ok
+        || !qual_ok
+        || !cond_ok
+        || !buff_set_ok
+    {
         format!(
             "open={} id={:.2} st={:.2} step={:?}/{} dur={:?}/{}/{} prog={:?}/{}/{} qual={:?}/{}/{} cond={:?}/{:?} buffs={:?}(unrec={},empty={:?})/gt={:?}",
             obs.window_open,
             out.identity_score,
             out.structure_score,
-            obs.step, gt.step,
-            obs.durability, gt.durability, gt.durability_max,
-            obs.progress, gt.progress, gt.progress_max,
-            obs.quality, gt.quality, gt.quality_max,
-            obs.condition, expected_cond,
+            obs.step,
+            gt.step,
+            obs.durability,
+            gt.durability,
+            gt.durability_max,
+            obs.progress,
+            gt.progress,
+            gt.progress_max,
+            obs.quality,
+            gt.quality,
+            gt.quality_max,
+            obs.condition,
+            expected_cond,
             pred_names,
-            obs.observed_buffs.as_ref().map(|b| b.unrecognized_slots).unwrap_or(0),
+            obs.observed_buffs
+                .as_ref()
+                .map(|b| b.unrecognized_slots)
+                .unwrap_or(0),
             out.buff_panel_empty,
             gt_names,
         )
@@ -559,7 +577,9 @@ fn format_markdown_report(rep: &BaselineReport) -> String {
     }
 
     md.push_str("\n## 3. By UI Scale\n\n");
-    md.push_str("| UI Scale | Synth N | Win Det% | Step% | Dur% | Prog% | Qual% | Cond% | Buff F1% |\n");
+    md.push_str(
+        "| UI Scale | Synth N | Win Det% | Step% | Dur% | Prog% | Qual% | Cond% | Buff F1% |\n",
+    );
     md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
     for (k, b) in &rep.by_scale {
         md.push_str(&format!(
@@ -647,9 +667,11 @@ fn main() -> Result<()> {
     // Also measure sequential single-threaded steady-state frame latency on a representative
     // subset (32 frames spanning all 8 themes) so rayon thread contention does not inflate ms/frame.
     let mut frame_ms_samples: Vec<f32> = Vec::new();
-    for gt in manifest.synthesis_samples.iter().step_by(
-        (manifest.synthesis_samples.len() / 32).max(1),
-    ) {
+    for gt in manifest
+        .synthesis_samples
+        .iter()
+        .step_by((manifest.synthesis_samples.len() / 32).max(1))
+    {
         if let Ok(o) = eval_synthesis_sample(dataset_dir, gt, cli.blind) {
             frame_ms_samples.push(o.elapsed_ms);
         }
@@ -672,7 +694,9 @@ fn main() -> Result<()> {
         .filter(|o| o.arbiter_false_pos_as_synth)
         .count();
     if arbiter_fp_total > 0 {
-        eprintln!("[eval] WARNING: WindowArbiter false positives as Synthesis = {arbiter_fp_total}");
+        eprintln!(
+            "[eval] WARNING: WindowArbiter false positives as Synthesis = {arbiter_fp_total}"
+        );
     }
 
     let mut by_theme: BTreeMap<String, BucketStats> = BTreeMap::new();
@@ -825,8 +849,8 @@ fn run_real_screenshots_regression(
     files.sort();
 
     let cal = GeometryCalibration::default();
-    let cl_reader = CraftLogReader::from_profile_snapshot(&snapshot, cal, 1.0)
-        .with_text_polarity(polarity);
+    let cl_reader =
+        CraftLogReader::from_profile_snapshot(&snapshot, cal, 1.0).with_text_polarity(polarity);
     let arbiter = WindowArbiter::default();
     if debug_misses {
         let proj = ffprofile::AddonGeometryProjector::new(
@@ -891,14 +915,30 @@ fn run_real_screenshots_regression(
                 let cand = r.read_frame_calibrated(&img, &prior, None, None);
                 if cand.observation.window_open {
                     let score_cand = cand.identity_score
-                        + if cand.observation.step.is_some() { 0.15 } else { 0.0 }
-                        + if cand.observation.quality.is_some() { 0.15 } else { 0.0 };
+                        + if cand.observation.step.is_some() {
+                            0.15
+                        } else {
+                            0.0
+                        }
+                        + if cand.observation.quality.is_some() {
+                            0.15
+                        } else {
+                            0.0
+                        };
                     let better = match &best_out {
                         None => true,
                         Some((_, cur)) => {
                             let score_cur = cur.identity_score
-                                + if cur.observation.step.is_some() { 0.15 } else { 0.0 }
-                                + if cur.observation.quality.is_some() { 0.15 } else { 0.0 };
+                                + if cur.observation.step.is_some() {
+                                    0.15
+                                } else {
+                                    0.0
+                                }
+                                + if cur.observation.quality.is_some() {
+                                    0.15
+                                } else {
+                                    0.0
+                                };
                             score_cand > score_cur
                         }
                     };
@@ -962,7 +1002,12 @@ fn run_real_screenshots_regression(
             }
             println!(
                 "  [CRAFTLOG:{:?}] {name}: score={:.2} neg_m={:.2} st={:.2} landmark={:?} winner={:?}",
-                det.kind, det.score, det.negative_margin, det.structure_score, det.landmark, decision.active
+                det.kind,
+                det.score,
+                det.negative_margin,
+                det.structure_score,
+                det.landmark,
+                decision.active
             );
         }
     }

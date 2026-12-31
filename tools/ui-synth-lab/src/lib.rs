@@ -38,18 +38,10 @@ impl SynthEngine {
         let uicolors = Arc::new(UiColorTable::load(&reader)?);
         let fonts = Arc::new(NativeFontEngine::open(&reader)?);
         let tex_cache = Arc::new(UldTextureCache::new(reader.clone()));
-        let synthesis = SynthesisRenderer::load(
-            &reader,
-            uicolors.clone(),
-            fonts.clone(),
-            tex_cache.clone(),
-        )?;
-        let notebook = NotebookRenderer::load(
-            &reader,
-            uicolors.clone(),
-            fonts.clone(),
-            tex_cache.clone(),
-        )?;
+        let synthesis =
+            SynthesisRenderer::load(&reader, uicolors.clone(), fonts.clone(), tex_cache.clone())?;
+        let notebook =
+            NotebookRenderer::load(&reader, uicolors.clone(), fonts.clone(), tex_cache.clone())?;
         Ok(Self {
             reader,
             uicolors,

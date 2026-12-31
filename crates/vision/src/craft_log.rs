@@ -482,9 +482,15 @@ impl CraftLogReader {
         for &(dx_l, dy_l) in LOCAL_PROBES {
             let ox = prior_rect.x + dx_l * eff_scale;
             let oy = prior_rect.y + dy_l * eff_scale;
-            if let Some((score, neg_margin, struct_sc)) =
-                verify_landmark_a(frame, kind, ox, oy, eff_scale, templates, self.text_polarity)
-            {
+            if let Some((score, neg_margin, struct_sc)) = verify_landmark_a(
+                frame,
+                kind,
+                ox,
+                oy,
+                eff_scale,
+                templates,
+                self.text_polarity,
+            ) {
                 let shifted = PixelRect::new(ox, oy, prior_rect.width, prior_rect.height)
                     .clamp_to_frame(frame_w, frame_h);
                 return Some(CraftLogDetection {
@@ -503,9 +509,15 @@ impl CraftLogReader {
         for &(dx_l, dy_l) in LOCAL_PROBES {
             let ox = prior_rect.x + dx_l * eff_scale;
             let oy = prior_rect.y + dy_l * eff_scale;
-            if let Some(score) =
-                verify_landmark_b(frame, kind, ox, oy, eff_scale, templates, self.text_polarity)
-            {
+            if let Some(score) = verify_landmark_b(
+                frame,
+                kind,
+                ox,
+                oy,
+                eff_scale,
+                templates,
+                self.text_polarity,
+            ) {
                 let shifted = PixelRect::new(ox, oy, prior_rect.width, prior_rect.height)
                     .clamp_to_frame(frame_w, frame_h);
                 return Some(CraftLogDetection {

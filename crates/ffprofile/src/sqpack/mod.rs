@@ -133,16 +133,16 @@ pub fn resolve_themed_uld_tex_path(
     theme_id: u8,
     high_res: bool,
 ) -> String {
-    let redirected = if theme_id > 0 && theme_id <= 7 && (theme_flag & (1u32 << (theme_id - 1))) != 0
-    {
-        if let Some((dir, file)) = base_path.rsplit_once('/') {
-            format!("{dir}/img{theme_id:02}/{file}")
+    let redirected =
+        if theme_id > 0 && theme_id <= 7 && (theme_flag & (1u32 << (theme_id - 1))) != 0 {
+            if let Some((dir, file)) = base_path.rsplit_once('/') {
+                format!("{dir}/img{theme_id:02}/{file}")
+            } else {
+                format!("img{theme_id:02}/{base_path}")
+            }
         } else {
-            format!("img{theme_id:02}/{base_path}")
-        }
-    } else {
-        base_path.to_string()
-    };
+            base_path.to_string()
+        };
     with_tex_hr_suffix(&redirected, high_res)
 }
 

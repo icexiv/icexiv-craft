@@ -328,7 +328,11 @@ impl SynthesisRenderer {
                 .and_then(|e| e.mul_rgb)
                 .unwrap_or([100, 100, 100]);
             let g_add = ev.as_ref().and_then(|e| e.add_rgb).unwrap_or([0, 50, 150]);
-            let g_scale = ev.as_ref().and_then(|e| e.scale).map(|(sx, _)| sx).unwrap_or(1.0);
+            let g_scale = ev
+                .as_ref()
+                .and_then(|e| e.scale)
+                .map(|(sx, _)| sx)
+                .unwrap_or(1.0);
             Some(OrbGlowEval {
                 mul_rgb: g_mul,
                 add_rgb: g_add,
@@ -369,9 +373,9 @@ impl SynthesisRenderer {
     ) {
         let base_spr = if let Some(ov) = override_rgba {
             ov.clone()
-        } else if let Some((p, _)) = self
-            .tex_cache
-            .get_part_rgba(&self.uld, parts_list_id, part_idx, theme)
+        } else if let Some((p, _)) =
+            self.tex_cache
+                .get_part_rgba(&self.uld, parts_list_id, part_idx, theme)
         {
             p
         } else {
@@ -667,7 +671,19 @@ impl SynthesisRenderer {
             255,
         );
 
-        self.draw_uld_text(&mut canvas, wnode(82), "耐久", theme, 12.0, 67.0, None, None, None, None, s);
+        self.draw_uld_text(
+            &mut canvas,
+            wnode(82),
+            "耐久",
+            theme,
+            12.0,
+            67.0,
+            None,
+            None,
+            None,
+            None,
+            s,
+        );
 
         let dur_ratio = params.durability as f32 / params.durability_max.max(1) as f32;
         let (dur_uc, blk_add) = if dur_ratio > 0.5 {
@@ -691,7 +707,19 @@ impl SynthesisRenderer {
             None,
             s,
         );
-        self.draw_uld_text(&mut canvas, wnode(84), "/", theme, 59.0, 88.0, None, None, None, None, s);
+        self.draw_uld_text(
+            &mut canvas,
+            wnode(84),
+            "/",
+            theme,
+            59.0,
+            88.0,
+            None,
+            None,
+            None,
+            None,
+            s,
+        );
         self.draw_uld_text(
             &mut canvas,
             wnode(85),
@@ -746,9 +774,22 @@ impl SynthesisRenderer {
         }
 
         // Condition header N96 + Comp 1014 (Orb + Glow + Text)
-        self.draw_uld_text(&mut canvas, wnode(96), "状态", theme, 12.0, 136.0, None, None, None, None, s);
+        self.draw_uld_text(
+            &mut canvas,
+            wnode(96),
+            "状态",
+            theme,
+            12.0,
+            136.0,
+            None,
+            None,
+            None,
+            None,
+            s,
+        );
         let c1014 = self.uld.component(1014).expect("Comp 1014");
-        let meta = &CRAFT_CONDITIONS[(params.condition_idx as usize).min(CRAFT_CONDITIONS.len() - 1)];
+        let meta =
+            &CRAFT_CONDITIONS[(params.condition_idx as usize).min(CRAFT_CONDITIONS.len() - 1)];
         let orb = self.evaluate_condition_orb(params.condition_idx, params.condition_phase);
         let im4 = c1014.node(4).unwrap().as_image().unwrap();
         self.draw_image_part(
@@ -840,7 +881,19 @@ impl SynthesisRenderer {
         let hq_y = if collectable { 152.0 } else { 148.0 };
 
         // N52 Progress
-        self.draw_uld_text(&mut canvas, wnode(53), "进展", theme, 130.0, prog_y, None, None, None, None, s);
+        self.draw_uld_text(
+            &mut canvas,
+            wnode(53),
+            "进展",
+            theme,
+            130.0,
+            prog_y,
+            None,
+            None,
+            None,
+            None,
+            s,
+        );
         let c1011 = self.uld.component(1011).expect("Comp 1011");
         self.draw_ninegrid(
             &mut canvas,
@@ -872,12 +925,60 @@ impl SynthesisRenderer {
                 255,
             );
         }
-        self.draw_uld_text(&mut canvas, wnode(56), &params.progress.to_string(), theme, 369.5, prog_y + 13.5, None, None, None, None, s);
-        self.draw_uld_text(&mut canvas, wnode(55), "/", theme, 413.5, prog_y + 13.0, None, None, None, None, s);
-        self.draw_uld_text(&mut canvas, wnode(57), &params.progress_max.to_string(), theme, 422.0, prog_y + 13.5, None, None, None, None, s);
+        self.draw_uld_text(
+            &mut canvas,
+            wnode(56),
+            &params.progress.to_string(),
+            theme,
+            369.5,
+            prog_y + 13.5,
+            None,
+            None,
+            None,
+            None,
+            s,
+        );
+        self.draw_uld_text(
+            &mut canvas,
+            wnode(55),
+            "/",
+            theme,
+            413.5,
+            prog_y + 13.0,
+            None,
+            None,
+            None,
+            None,
+            s,
+        );
+        self.draw_uld_text(
+            &mut canvas,
+            wnode(57),
+            &params.progress_max.to_string(),
+            theme,
+            422.0,
+            prog_y + 13.5,
+            None,
+            None,
+            None,
+            None,
+            s,
+        );
 
         // N58 Quality
-        self.draw_uld_text(&mut canvas, wnode(59), "品质", theme, 130.0, qual_y, None, None, None, None, s);
+        self.draw_uld_text(
+            &mut canvas,
+            wnode(59),
+            "品质",
+            theme,
+            130.0,
+            qual_y,
+            None,
+            None,
+            None,
+            None,
+            s,
+        );
         let c1012 = self.uld.component(1012).expect("Comp 1012");
         self.draw_ninegrid(
             &mut canvas,
@@ -909,9 +1010,45 @@ impl SynthesisRenderer {
                 255,
             );
         }
-        self.draw_uld_text(&mut canvas, wnode(62), &params.quality.to_string(), theme, 369.5, qual_y + 13.5, None, None, None, None, s);
-        self.draw_uld_text(&mut canvas, wnode(61), "/", theme, 413.5, qual_y + 13.0, None, None, None, None, s);
-        self.draw_uld_text(&mut canvas, wnode(63), &params.quality_max.to_string(), theme, 422.0, qual_y + 13.5, None, None, None, None, s);
+        self.draw_uld_text(
+            &mut canvas,
+            wnode(62),
+            &params.quality.to_string(),
+            theme,
+            369.5,
+            qual_y + 13.5,
+            None,
+            None,
+            None,
+            None,
+            s,
+        );
+        self.draw_uld_text(
+            &mut canvas,
+            wnode(61),
+            "/",
+            theme,
+            413.5,
+            qual_y + 13.0,
+            None,
+            None,
+            None,
+            None,
+            s,
+        );
+        self.draw_uld_text(
+            &mut canvas,
+            wnode(63),
+            &params.quality_max.to_string(),
+            theme,
+            422.0,
+            qual_y + 13.5,
+            None,
+            None,
+            None,
+            None,
+            s,
+        );
 
         // N69 -> N70 HQ% or Collectability pill box
         if !collectable {
@@ -928,9 +1065,45 @@ impl SynthesisRenderer {
                 [0, 0, 0],
                 255,
             );
-            self.draw_uld_text(&mut canvas, wnode(72), "优质率", theme, 136.0, hq_y + 2.0, None, None, None, None, s);
-            self.draw_uld_text(&mut canvas, wnode(73), &params.hq_pct.to_string(), theme, 189.0, hq_y + 2.0, None, None, None, None, s);
-            self.draw_uld_text(&mut canvas, wnode(74), "%", theme, 241.0, hq_y + 4.0, None, None, None, None, s);
+            self.draw_uld_text(
+                &mut canvas,
+                wnode(72),
+                "优质率",
+                theme,
+                136.0,
+                hq_y + 2.0,
+                None,
+                None,
+                None,
+                None,
+                s,
+            );
+            self.draw_uld_text(
+                &mut canvas,
+                wnode(73),
+                &params.hq_pct.to_string(),
+                theme,
+                189.0,
+                hq_y + 2.0,
+                None,
+                None,
+                None,
+                None,
+                s,
+            );
+            self.draw_uld_text(
+                &mut canvas,
+                wnode(74),
+                "%",
+                theme,
+                241.0,
+                hq_y + 4.0,
+                None,
+                None,
+                None,
+                None,
+                s,
+            );
         } else {
             self.draw_ninegrid(
                 &mut canvas,
@@ -945,8 +1118,32 @@ impl SynthesisRenderer {
                 [0, 0, 0],
                 255,
             );
-            self.draw_uld_text(&mut canvas, wnode(72), "收藏价值", theme, 136.0, hq_y + 2.0, Some(64.0), None, None, None, s);
-            self.draw_uld_text(&mut canvas, wnode(73), &(params.quality / 10).to_string(), theme, 247.0, hq_y + 2.0, None, None, None, None, s);
+            self.draw_uld_text(
+                &mut canvas,
+                wnode(72),
+                "收藏价值",
+                theme,
+                136.0,
+                hq_y + 2.0,
+                Some(64.0),
+                None,
+                None,
+                None,
+                s,
+            );
+            self.draw_uld_text(
+                &mut canvas,
+                wnode(73),
+                &(params.quality / 10).to_string(),
+                theme,
+                247.0,
+                hq_y + 2.0,
+                None,
+                None,
+                None,
+                None,
+                s,
+            );
         }
 
         // === 4. N50 Header Horizontal Divider ===
@@ -1009,9 +1206,45 @@ impl SynthesisRenderer {
             im_fr.blend_mode,
             None,
         );
-        self.draw_uld_text(&mut canvas, wnode(47), &params.recipe_name, theme, 61.0, 16.0, None, None, None, None, s);
-        self.draw_uld_text(&mut canvas, wnode(44), "工次", theme, 220.0, 38.0, None, None, None, None, s);
-        self.draw_uld_text(&mut canvas, wnode(45), &params.step.to_string(), theme, 396.0, 30.0, None, None, None, None, s);
+        self.draw_uld_text(
+            &mut canvas,
+            wnode(47),
+            &params.recipe_name,
+            theme,
+            61.0,
+            16.0,
+            None,
+            None,
+            None,
+            None,
+            s,
+        );
+        self.draw_uld_text(
+            &mut canvas,
+            wnode(44),
+            "工次",
+            theme,
+            220.0,
+            38.0,
+            None,
+            None,
+            None,
+            None,
+            s,
+        );
+        self.draw_uld_text(
+            &mut canvas,
+            wnode(45),
+            &params.step.to_string(),
+            theme,
+            396.0,
+            30.0,
+            None,
+            None,
+            None,
+            None,
+            s,
+        );
 
         // === 6. N6 Bottom Buff Panel + Bevel Trims + Buttons + Double Chevron ===
         let dy_exp = if params.buff_expanded { 136.0 } else { 0.0 };
@@ -1059,9 +1292,33 @@ impl SynthesisRenderer {
                             Some(&icon),
                         );
                     }
-                    self.draw_uld_text(&mut canvas, c1007.node(3).unwrap(), &b.name_cn, theme, sx + 24.0, sy + 2.0, None, None, None, None, s);
+                    self.draw_uld_text(
+                        &mut canvas,
+                        c1007.node(3).unwrap(),
+                        &b.name_cn,
+                        theme,
+                        sx + 24.0,
+                        sy + 2.0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        s,
+                    );
                     if !b.remaining.is_empty() {
-                        self.draw_uld_text(&mut canvas, c1007.node(4).unwrap(), &b.remaining, theme, sx + 24.0, sy + 16.0, None, None, None, None, s);
+                        self.draw_uld_text(
+                            &mut canvas,
+                            c1007.node(4).unwrap(),
+                            &b.remaining,
+                            theme,
+                            sx + 24.0,
+                            sy + 16.0,
+                            None,
+                            None,
+                            None,
+                            None,
+                            s,
+                        );
                     }
                 }
             }
@@ -1070,22 +1327,111 @@ impl SynthesisRenderer {
         // N8 Bevel lines & trapezoid notches (wrap=3 Mirror)
         let top_part = if trial { 9 } else { 0 };
         let bot_part = if trial { 10 } else { 1 };
-        self.draw_ninegrid(&mut canvas, wnode(13).as_ninegrid().unwrap(), theme, 6.0, 181.0, 140.0, 16.0, s, [100, 100, 100], [0, 0, 0], 255);
-        self.draw_ninegrid(&mut canvas, wnode(14).as_ninegrid().unwrap(), theme, 330.0, 181.0, 140.0, 16.0, s, [100, 100, 100], [0, 0, 0], 255);
+        self.draw_ninegrid(
+            &mut canvas,
+            wnode(13).as_ninegrid().unwrap(),
+            theme,
+            6.0,
+            181.0,
+            140.0,
+            16.0,
+            s,
+            [100, 100, 100],
+            [0, 0, 0],
+            255,
+        );
+        self.draw_ninegrid(
+            &mut canvas,
+            wnode(14).as_ninegrid().unwrap(),
+            theme,
+            330.0,
+            181.0,
+            140.0,
+            16.0,
+            s,
+            [100, 100, 100],
+            [0, 0, 0],
+            255,
+        );
         let n12_wrap = wnode(12).as_image().unwrap().wrap;
-        self.draw_image_part(&mut canvas, 12, top_part, theme, 142.0, 181.0, 192.0, 16.0, s, [100, 100, 100], [0, 0, 0], 255, false, false, 0.0, n12_wrap, 0, None);
+        self.draw_image_part(
+            &mut canvas,
+            12,
+            top_part,
+            theme,
+            142.0,
+            181.0,
+            192.0,
+            16.0,
+            s,
+            [100, 100, 100],
+            [0, 0, 0],
+            255,
+            false,
+            false,
+            0.0,
+            n12_wrap,
+            0,
+            None,
+        );
 
         if params.buff_expanded {
-            self.draw_ninegrid(&mut canvas, wnode(15).as_ninegrid().unwrap(), theme, 6.0, 184.0 + dy_exp, 140.0, 16.0, s, [100, 100, 100], [0, 0, 0], 255);
-            self.draw_ninegrid(&mut canvas, wnode(16).as_ninegrid().unwrap(), theme, 330.0, 184.0 + dy_exp, 140.0, 16.0, s, [100, 100, 100], [0, 0, 0], 255);
+            self.draw_ninegrid(
+                &mut canvas,
+                wnode(15).as_ninegrid().unwrap(),
+                theme,
+                6.0,
+                184.0 + dy_exp,
+                140.0,
+                16.0,
+                s,
+                [100, 100, 100],
+                [0, 0, 0],
+                255,
+            );
+            self.draw_ninegrid(
+                &mut canvas,
+                wnode(16).as_ninegrid().unwrap(),
+                theme,
+                330.0,
+                184.0 + dy_exp,
+                140.0,
+                16.0,
+                s,
+                [100, 100, 100],
+                [0, 0, 0],
+                255,
+            );
             let n11_wrap = wnode(11).as_image().unwrap().wrap;
-            self.draw_image_part(&mut canvas, 12, bot_part, theme, 142.0, 184.0 + dy_exp, 192.0, 16.0, s, [100, 100, 100], [0, 0, 0], 255, false, false, 0.0, n11_wrap, 0, None);
+            self.draw_image_part(
+                &mut canvas,
+                12,
+                bot_part,
+                theme,
+                142.0,
+                184.0 + dy_exp,
+                192.0,
+                16.0,
+                s,
+                [100, 100, 100],
+                [0, 0, 0],
+                255,
+                false,
+                false,
+                0.0,
+                n11_wrap,
+                0,
+                None,
+            );
         }
 
         // N39 & N40 Buttons (Comp 1001)
         let c1001 = self.uld.component(1001).expect("Comp 1001");
         let btn_y = 200.0 + dy_exp;
-        for &(bx, bw, lbl) in &[(10.0f32, 140.0f32, "显示效率预测"), (348.0, 118.0, "作业中止")] {
+        for &(bx, bw, lbl) in &[
+            (10.0f32, 140.0f32, "显示效率预测"),
+            (348.0, 118.0, "作业中止"),
+        ] {
             self.draw_ninegrid(
                 &mut canvas,
                 c1001.node(3).unwrap().as_ninegrid().unwrap(),
@@ -1169,7 +1515,8 @@ impl SynthesisRenderer {
         let dy_exp = if params.buff_expanded { 136.0 } else { 0.0 };
         let chevron_y = 190.0 + dy_exp;
 
-        let meta = &CRAFT_CONDITIONS[(params.condition_idx as usize).min(CRAFT_CONDITIONS.len() - 1)];
+        let meta =
+            &CRAFT_CONDITIONS[(params.condition_idx as usize).min(CRAFT_CONDITIONS.len() - 1)];
         let widget = self.uld.primary_widget().expect("Synthesis widget");
         let slot_ids = [29u32, 30, 31, 32, 33, 34, 35, 36, 37];
         let buffs = params

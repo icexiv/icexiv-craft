@@ -313,7 +313,10 @@ pub enum KeyValue {
     /// `usage=3, type=6` -> `0..=255` alpha.
     Alpha(u8),
     /// `usage=4, type=24` -> `(mul_rgb, add_rgb)`.
-    Color { mul_rgb: [u16; 3], add_rgb: [i16; 3] },
+    Color {
+        mul_rgb: [u16; 3],
+        add_rgb: [i16; 3],
+    },
     /// `usage=5, type=12` -> part index override.
     PartId(u32),
     /// `usage=5/6, type=18` -> `UIColor` row or direct color ref `(uicolor_row, flag)`.
@@ -388,9 +391,7 @@ impl UldTimeline {
         for fs in &self.fs2 {
             for kg in &fs.keygroups {
                 for kf in &kg.keyframes {
-                    if let KeyValue::Label {
-                        label_id: lid, ..
-                    } = kf.value
+                    if let KeyValue::Label { label_id: lid, .. } = kf.value
                         && lid == label_id
                     {
                         return Some(kf.time);
@@ -578,11 +579,7 @@ impl UldFile {
             }
         }
 
-        let asset_index = assets
-            .iter()
-            .enumerate()
-            .map(|(i, a)| (a.id, i))
-            .collect();
+        let asset_index = assets.iter().enumerate().map(|(i, a)| (a.id, i)).collect();
         let parts_list_index = parts_lists
             .iter()
             .enumerate()
@@ -626,10 +623,7 @@ impl UldFile {
     }
 
     pub fn part(&self, parts_list_id: u32, part_idx: usize) -> Option<UldPart> {
-        self.parts_list(parts_list_id)?
-            .parts
-            .get(part_idx)
-            .copied()
+        self.parts_list(parts_list_id)?.parts.get(part_idx).copied()
     }
 
     pub fn component(&self, id: u32) -> Option<&UldComponent> {

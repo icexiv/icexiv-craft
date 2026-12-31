@@ -23,9 +23,7 @@ use ui_synth_lab::scenes::backgrounds::{
     StressBackground, crop_background, generate_background, paste_window_onto_frame,
 };
 use ui_synth_lab::scenes::notebook::{NotebookParams, NotebookRenderer};
-use ui_synth_lab::scenes::synthesis::{
-    SynthesisBuffSpec, SynthesisParams, SynthesisRenderer,
-};
+use ui_synth_lab::scenes::synthesis::{SynthesisBuffSpec, SynthesisParams, SynthesisRenderer};
 use ui_synth_lab::uicolor::UiTheme;
 
 struct CliArgs {
@@ -481,14 +479,7 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
     let mut nb_tasks = Vec::new();
 
     // Canonical 1.5x 11-condition sweep per theme + multi-scale (1.0x / 2.0x) stress sweep
-    let dur_presets: [(u32, u32); 6] = [
-        (40, 40),
-        (30, 40),
-        (20, 40),
-        (10, 40),
-        (50, 70),
-        (15, 70),
-    ];
+    let dur_presets: [(u32, u32); 6] = [(40, 40), (30, 40), (20, 40), (10, 40), (50, 70), (15, 70)];
     let modes_cycle = [
         SynthesisMode::NormalHq,
         SynthesisMode::NormalHq,
@@ -611,8 +602,12 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
         // C. WKSRecipeNotebook (all 4 stress backgrounds at 1.5x + DarkNight at 2.0x + adversarial overlap)
         //    and RecipeNoteBook (DarkNight + BrightSnow at 1.5x)
         let lay15 = frame_layout_for_scale(1.5);
-        let (fw15, fh15, wks_o15, rec_o15) =
-            (lay15.frame_w, lay15.frame_h, lay15.wks_origin, lay15.recipe_origin);
+        let (fw15, fh15, wks_o15, rec_o15) = (
+            lay15.frame_w,
+            lay15.frame_h,
+            lay15.wks_origin,
+            lay15.recipe_origin,
+        );
         for &bg in &StressBackground::ALL {
             nb_tasks.push(NotebookTask {
                 sample_id: format!("{}_wks_s150_{}", theme.code(), bg.slug()),
@@ -628,7 +623,12 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
         // so WKS's top divider + `8/20` / `6/44` material fractions fall right inside Synthesis numeric ROIs!
         for &(tag, syn_dx_log, syn_dy_log, bg) in &[
             ("center", 131.0f32, 19.0f32, StressBackground::DarkNight),
-            ("frac_align", 48.0f32, -20.0f32, StressBackground::SharpSplitBw),
+            (
+                "frac_align",
+                48.0f32,
+                -20.0f32,
+                StressBackground::SharpSplitBw,
+            ),
         ] {
             let syn_ox = wks_o15.0 + (syn_dx_log * 1.5).round() as i32;
             let syn_oy = wks_o15.1 + (syn_dy_log * 1.5).round() as i32;
@@ -674,8 +674,7 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
             let full_bg = generate_background(task.bg, task.frame_w, task.frame_h);
             let (ww, wh) =
                 SynthesisRenderer::pixel_size(task.params.buff_expanded, task.params.ui_scale);
-            let win_bg =
-                crop_background(&full_bg, task.origin_px.0, task.origin_px.1, ww, wh);
+            let win_bg = crop_background(&full_bg, task.origin_px.0, task.origin_px.1, ww, wh);
             let win_img = engine.synthesis.render_window(&win_bg, &task.params);
             let full_frame =
                 paste_window_onto_frame(&full_bg, &win_img, task.origin_px.0, task.origin_px.1);
@@ -699,8 +698,7 @@ fn generate_dataset(engine: &SynthEngine, cli: &CliArgs) -> Result<()> {
         .map(|task| -> Result<NotebookGroundTruth> {
             let full_bg = generate_background(task.bg, task.frame_w, task.frame_h);
             let (ww, wh) = NotebookRenderer::pixel_size(task.params.kind, task.params.ui_scale);
-            let win_bg =
-                crop_background(&full_bg, task.origin_px.0, task.origin_px.1, ww, wh);
+            let win_bg = crop_background(&full_bg, task.origin_px.0, task.origin_px.1, ww, wh);
             let win_img = engine.notebook.render_window(&win_bg, &task.params);
             let full_frame =
                 paste_window_onto_frame(&full_bg, &win_img, task.origin_px.0, task.origin_px.1);
@@ -795,7 +793,10 @@ fn main() -> Result<()> {
         );
         opacities.push(format!("T{}={:.3}", theme.id(), op));
     }
-    println!("[opacity] T3..T7 upper-window effective opacity: {}", opacities.join(" "));
+    println!(
+        "[opacity] T3..T7 upper-window effective opacity: {}",
+        opacities.join(" ")
+    );
 
     if let Some(gt_path) = &cli.compare_gt {
         run_compare_gt(&engine, gt_path, &cli.out_dir)?;

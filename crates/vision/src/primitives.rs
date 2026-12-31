@@ -136,9 +136,8 @@ fn parse_uicolor_row1_polarities(exh: &[u8], exd: &[u8]) -> Option<[TextPolarity
         if rid != 1 {
             continue;
         }
-        let roff =
-            u32::from_be_bytes([exd[eoff + 4], exd[eoff + 5], exd[eoff + 6], exd[eoff + 7]])
-                as usize;
+        let roff = u32::from_be_bytes([exd[eoff + 4], exd[eoff + 5], exd[eoff + 6], exd[eoff + 7]])
+            as usize;
         let payload = roff.checked_add(6)?;
         let mut out = [TextPolarity::LightOnDark; 8];
         for (ti, &coff) in u32_offs.iter().take(8).enumerate() {
@@ -482,8 +481,7 @@ impl UnsignedGradTemplate {
         for y in 1..(height - 1) {
             for x in 1..(width - 1) {
                 let g = |xx: usize, yy: usize| gray[yy * width + xx];
-                let gx = -g(x - 1, y - 1) + g(x + 1, y - 1) - 2.0 * g(x - 1, y)
-                    + 2.0 * g(x + 1, y)
+                let gx = -g(x - 1, y - 1) + g(x + 1, y - 1) - 2.0 * g(x - 1, y) + 2.0 * g(x + 1, y)
                     - g(x - 1, y + 1)
                     + g(x + 1, y + 1);
                 let gy = -g(x - 1, y - 1) - 2.0 * g(x, y - 1) - g(x + 1, y - 1)
@@ -1439,9 +1437,21 @@ mod tests {
     #[test]
     fn panel_text_foreground_extracts_dark_light_classic_and_red_on_green() {
         // Test across Dark, Light (T4 black+white outline!), Classic Blue, and T5 Red-on-Green
-        type ThemeCase = (&'static str, [u8; 3], [u8; 3], Option<[u8; 3]>, TextPolarity);
+        type ThemeCase = (
+            &'static str,
+            [u8; 3],
+            [u8; 3],
+            Option<[u8; 3]>,
+            TextPolarity,
+        );
         let cases: &[ThemeCase] = &[
-            ("T0_Dark", [49, 48, 49], [255, 255, 255], None, TextPolarity::LightOnDark),
+            (
+                "T0_Dark",
+                [49, 48, 49],
+                [255, 255, 255],
+                None,
+                TextPolarity::LightOnDark,
+            ),
             (
                 "T4_ClearWhite_WhiteHalo",
                 [182, 182, 189],
@@ -1449,9 +1459,27 @@ mod tests {
                 Some([255, 255, 255]),
                 TextPolarity::DarkOnLight,
             ),
-            ("T2_Classic", [32, 0, 156], [255, 255, 255], None, TextPolarity::LightOnDark),
-            ("T5_RedOnGreen", [32, 72, 24], [133, 0, 0], None, TextPolarity::LightOnDark),
-            ("T7_ClearPink_Blind", [255, 178, 230], [76, 40, 76], None, TextPolarity::AutoBlind),
+            (
+                "T2_Classic",
+                [32, 0, 156],
+                [255, 255, 255],
+                None,
+                TextPolarity::LightOnDark,
+            ),
+            (
+                "T5_RedOnGreen",
+                [32, 72, 24],
+                [133, 0, 0],
+                None,
+                TextPolarity::LightOnDark,
+            ),
+            (
+                "T7_ClearPink_Blind",
+                [255, 178, 230],
+                [76, 40, 76],
+                None,
+                TextPolarity::AutoBlind,
+            ),
         ];
 
         for &(name, bg, fg, halo, pol) in cases {
@@ -1493,11 +1521,11 @@ mod tests {
     #[test]
     fn structural_line_1d_detects_bright_dark_colored_and_rejects_flat() {
         let themes: &[([u8; 3], [u8; 3])] = &[
-            ([49, 48, 49], [86, 86, 86]),     // T0 bright ridge
+            ([49, 48, 49], [86, 86, 86]),       // T0 bright ridge
             ([246, 218, 182], [170, 140, 110]), // T1 dark line
-            ([32, 0, 156], [255, 255, 255]),  // T2 pure white line
-            ([32, 72, 24], [80, 196, 68]),    // T5 saturated green line
-            ([255, 178, 230], [180, 60, 150]), // T7 saturated pink line
+            ([32, 0, 156], [255, 255, 255]),    // T2 pure white line
+            ([32, 72, 24], [80, 196, 68]),      // T5 saturated green line
+            ([255, 178, 230], [180, 60, 150]),  // T7 saturated pink line
         ];
         for &(bg, line) in themes {
             let mut img = RgbaImage::from_pixel(120, 40, Rgba([bg[0], bg[1], bg[2], 255]));
